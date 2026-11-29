@@ -52,7 +52,7 @@ if [[ "${PELICAN_E2E_RELEASE:-0}" == 1 ]]; then
   fi
   [[ -z "$(left "$T/dist")" ]] || fail "release: failed gate still wrote: $(left "$T/dist")"
   bash "$repo/scripts/release.sh" --out "$T/dist" --arch "$(uname -m)" >"$T/log" 2>&1 || fail "release: build failed"
-  (cd "$T/dist" && sha256sum -c --quiet sha256sums) || fail "release: sha256sums do not verify"
+  (cd "$T/dist/current" && sha256sum -c --quiet sha256sums) || fail "release: sha256sums do not verify"
 fi
 for f in bin/pelican install.sh pelican.toml pelican.service pelican-user.service LICENSE README; do
   [[ -e "$T/pkg/$f" ]] || fail "stage: missing $f"
