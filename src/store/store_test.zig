@@ -505,3 +505,139 @@ test "evict past the manifest cap commits a session-only checkpoint; resume work
     defer testing.allocator.free(sess);
     try testing.expectEqualStrings("the-session", sess);
 }
+
+test "h-c4: a checkpoint at cursor 0 keeps every event through compaction" {
+    var td: TestDir = .{};
+    const dd = try td.make("ck0");
+    defer td.remove();
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("z"));
+        try s.transition("z", .active);
+        for (0..3) |_| _ = try s.appendEvent("ev");
+        _ = try s.checkpoint("z", "s0", 0);
+        try testing.expectEqual(@as(?u64, 0), (try s.get("z")).ckpt_keep_cursor);
+        try s.setCursor("z", s.j.next_seq);
+        try s.compact();
+        var c: EventCount = .{ .from = 0 };
+        try s.j.replay(0, &c);
+        try testing.expectEqual(@as(u32, 3), c.n);
+    }
+    // Survives a restart (meta snapshot + replay) and a second compaction.
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    try testing.expectEqual(@as(?u64, 0), (try s.get("z")).ckpt_keep_cursor);
+    try s.compact();
+    var c: EventCount = .{ .from = 0 };
+    try s.j.replay(0, &c);
+    try testing.expectEqual(@as(u32, 3), c.n);
+}
+
+test "h-c4: a checkpoint committed ahead of its journal record still bounds compaction" {
+    var td: TestDir = .{};
+    const dd = try td.make("ckahead");
+    defer td.remove();
+    var first: u64 = 0;
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("a"));
+        try s.transition("a", .active);
+        first = try s.appendEvent("e1");
+        for (0..3) |_| _ = try s.appendEvent("ev");
+        // checkpoint.json commits, then the crash point before the journal
+        // record: the index still knows no checkpoint.
+        s.faults.point = .ckpt_journal;
+        try testing.expectError(error.InjectedFault, s.checkpoint("a", "sess", first));
+        s.faults.point = .none;
+        try testing.expectEqual(@as(?u64, null), (try s.get("a")).ckpt_keep_cursor);
+        try s.setCursor("a", s.j.next_seq);
+        try s.sync();
+    }
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    try s.compact();
+    var c: EventCount = .{ .from = first };
+    try s.j.replay(0, &c);
+    try testing.expectEqual(@as(u32, 4), c.n);
+    // Resume adopts the file's cursor, and its events are still there.
+    try s.transition("a", .idle);
+    _ = try s.evict("a", null);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const r = try s.resumeInstance(arena.allocator(), "a");
+    try testing.expect(r.has_session);
+}
+
+test "h-c4: compaction aborts when a checkpoint.json cannot be read" {
+    var td: TestDir = .{};
+    const dd = try td.make("ckio");
+    defer td.remove();
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    _ = try s.create(mk("b"));
+    try s.transition("b", .active);
+    for (0..3) |_| _ = try s.appendEvent("ev");
+    _ = try s.checkpoint("b", "s", 1);
+    try s.setCursor("b", s.j.next_seq);
+    const gens_before = s.j.gens.items.len;
+    const gen_before = s.j.gen;
+    s.faults.point = .compact_ckpt_read;
+    try testing.expectError(error.InjectedFault, s.compact());
+    s.faults.point = .none;
+    try testing.expectEqual(gens_before, s.j.gens.items.len);
+    try testing.expectEqual(gen_before, s.j.gen);
+    var c: EventCount = .{ .from = 0 };
+    try s.j.replay(0, &c);
+    try testing.expectEqual(@as(u32, 3), c.n);
+}
+
+test "h-c4: a legacy checkpoint record without a keep cursor retains every event" {
+    var td: TestDir = .{};
+    const dd = try td.make("cklegacy");
+    defer td.remove();
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("l"));
+        for (0..3) |_| _ = try s.appendEvent("ev");
+        // What an older build journaled: gen + cursor, no keep.
+        _ = try s.j.appendDurable(.checkpoint, "{\"id\":\"l\",\"gen\":1,\"cursor\":3}");
+    }
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    try testing.expectEqual(@as(?u64, 0), (try s.get("l")).ckpt_keep_cursor);
+    try s.compact();
+    var c: EventCount = .{ .from = 0 };
+    try s.j.replay(0, &c);
+    try testing.expectEqual(@as(u32, 3), c.n);
+}
+
+test "h-c4: quota scan is bounded; a dir-only tree hits the inode budget" {
+    var td: TestDir = .{};
+    const dd = try td.make("qscan");
+    defer td.remove();
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{ .inode_max = 5 });
+        defer s.close();
+        _ = try s.create(mk("q"));
+        var d = try s.inst.openDir(testing.io, "q", .{});
+        defer d.close(testing.io);
+        for (0..20) |i| {
+            var nb: [32]u8 = undefined;
+            try d.createDirPath(testing.io, try std.fmt.bufPrint(&nb, "workspace/d{d}", .{i}));
+        }
+        const q = try s.quota("q");
+        try testing.expect(q.files_over);
+        // The walk stopped one entry past the budget, not at 20.
+        try testing.expectEqual(@as(u64, 6), q.files);
+        try testing.expectError(error.QuotaExceeded, s.checkQuota("q"));
+    }
+    // Inode budget off: the scan cap fails loudly instead of walking on.
+    var s = try Store.open(testing.allocator, testing.io, dd, .{ .inode_max = 0, .scan_max_entries = 8 });
+    defer s.close();
+    try testing.expectError(error.TooManyFiles, s.quota("q"));
+    const r = try s.refreshUsage();
+    try testing.expectEqual(@as(u32, 1), r.failed);
+}

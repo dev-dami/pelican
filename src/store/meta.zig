@@ -21,7 +21,8 @@ pub const MetaJson = struct {
     awaiting_topic: []const u8 = "",
     checkpoint_gen: u64 = 0,
     event_cursor: u64 = 0,
-    ckpt_keep_cursor: u64 = 0,
+    /// null = absent (legacy records, or no checkpoint).
+    ckpt_keep_cursor: ?u64 = null,
 };
 
 pub fn toJsonStruct(m: *const Metadata) MetaJson {
@@ -73,7 +74,10 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) !Metadata {
     m.setAwaiting(j.awaiting_topic) catch return error.Corrupt;
     m.checkpoint_gen = j.checkpoint_gen;
     m.event_cursor = j.event_cursor;
-    m.ckpt_keep_cursor = j.ckpt_keep_cursor;
+    // No checkpoint: no keep cursor, whatever an old encoder wrote (it
+    // emitted 0 for "none"). A checkpoint with no recorded keep cursor
+    // (written before the field existed) keeps every event: 0.
+    m.ckpt_keep_cursor = if (j.checkpoint_gen == 0) null else (j.ckpt_keep_cursor orelse 0);
     return m;
 }
 
@@ -94,4 +98,21 @@ test "meta json roundtrip" {
     try std.testing.expectEqualStrings("pr.opened", back.awaitingSlice());
     try std.testing.expectError(error.Corrupt, decode(std.testing.allocator, "{\"id\":\"../x\"}"));
     try std.testing.expectError(error.Corrupt, decode(std.testing.allocator, "not json"));
+}
+
+test "h-c4: keep cursor absence is distinct from cursor 0" {
+    const gpa = std.testing.allocator;
+    // Legacy: a checkpoint but no keep field -> keep everything (0).
+    const legacy = try decode(gpa, "{\"id\":\"a\",\"checkpoint_gen\":3,\"event_cursor\":40}");
+    try std.testing.expectEqual(@as(?u64, 0), legacy.ckpt_keep_cursor);
+    // Old encoder's "none" (0 with no checkpoint) -> absent.
+    const none = try decode(gpa, "{\"id\":\"a\",\"checkpoint_gen\":0,\"ckpt_keep_cursor\":0}");
+    try std.testing.expectEqual(@as(?u64, null), none.ckpt_keep_cursor);
+    // A real cursor 0 round-trips.
+    var m = try Metadata.init("b", "img", "");
+    m.checkpoint_gen = 1;
+    m.ckpt_keep_cursor = 0;
+    const s = try encode(gpa, &m);
+    defer gpa.free(s);
+    try std.testing.expectEqual(@as(?u64, 0), (try decode(gpa, s)).ckpt_keep_cursor);
 }
