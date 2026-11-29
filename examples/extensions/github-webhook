@@ -1,0 +1,100 @@
+#!/bin/sh
+# github-webhook: a Pelican portable extension in POSIX sh that is also an
+# event source. It listens on 127.0.0.1:$GITHUB_WEBHOOK_PORT (default 8787)
+# with busybox nc and turns each POSTed GitHub webhook into an event:
+#
+#   X-GitHub-Event: pull_request, body {"action":"opened",...}
+#     -> topic github.pull_request.opened, payload = the body
+#   X-GitHub-Event: push (no "action") -> topic github.push
+#
+#   [extensions.github-webhook]
+#   command = ["/path/to/examples/extensions/github-webhook"]
+#   env = { GITHUB_WEBHOOK_PORT = "8787" }
+#
+# Needs: busybox (nc, head, sed, tr). Loopback only and no signature check:
+# put a TLS proxy that verifies X-Hub-Signature-256 in front of it.
+set -u
+port=${GITHUB_WEBHOOK_PORT:-8787}
+max_body=1048576
+lockdir=${TMPDIR:-/tmp}/pelican-github-webhook.$port.lock
+
+reply() { # status text
+  printf 'HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1"
+  exit 0
+}
+
+# ---- one HTTP connection: stdin/stdout = the socket, fd 3 = the daemon.
+if [ "${1:-}" = "--handle" ]; then
+  cr=$(printf '\r')
+  IFS= read -r reqline || exit 0
+  reqline=${reqline%"$cr"}
+  case "$reqline" in
+    "POST "*) ;;
+    *) reply "405 Method Not Allowed" ;;
+  esac
+  len=0 event=""
+  while IFS= read -r h; do
+    h=${h%"$cr"}
+    [ -z "$h" ] && break
+    name=$(printf '%s' "${h%%:*}" | tr 'A-Z' 'a-z')
+    value=${h#*:}
+    value=${value# }
+    case "$name" in
+      content-length) len=$value ;;
+      x-github-event) event=$value ;;
+    esac
+  done
+  case "$len" in ''|*[!0-9]*) reply "411 Length Required" ;; esac
+  [ "$len" -gt "$max_body" ] && reply "413 Payload Too Large"
+  event=$(printf '%s' "$event" | tr -cd 'a-z0-9_')
+  [ -n "$event" ] || reply "400 Bad Request"
+  body=$(head -c "$len" | tr -d '\r\n')
+  case "$body" in
+    '{'*'}') ;;
+    *) reply "400 Bad Request" ;;
+  esac
+  action=$(printf '%s' "$body" | sed -n 's/^{[[:space:]]*"action"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p')
+  [ -z "$action" ] && action=$(printf '%s' "$body" | sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p')
+  topic="github.$event"
+  [ -n "$action" ] && topic="$topic.$action"
+  # One writer at a time so concurrent deliveries never interleave lines.
+  n=0
+  until mkdir "$lockdir" 2>/dev/null; do
+    n=$((n + 1)); [ "$n" -gt 200 ] && reply "503 Service Unavailable"
+    sleep 0.05
+  done
+  printf '{"pelican":1,"type":"emit","topic":"%s","payload":%s}\n' "$topic" "$body" >&3
+  rmdir "$lockdir"
+  echo "github-webhook: $topic ($len bytes)" >&2
+  reply "202 Accepted"
+fi
+
+# ---- the extension itself.
+IFS= read -r hello || exit 0
+case "$hello" in
+  *'"pelican":1'*'"type":"hello"'*) ;;
+  *) echo "github-webhook: unexpected first line: $hello" >&2; exit 1 ;;
+esac
+if ! command -v busybox >/dev/null 2>&1; then
+  echo "github-webhook: busybox not found in PATH" >&2
+  exit 1
+fi
+printf '%s\n' '{"pelican":1,"type":"hello","name":"github-webhook","version":"0.1.0","subscribe":[],"hooks":[],"commands":[],"emits":["github.*"]}'
+
+rmdir "$lockdir" 2>/dev/null
+self=$0
+case "$self" in /*) ;; *) self="$(pwd)/$self" ;; esac
+# fd 3 = our stdout (the daemon); each handler inherits it through nc -e.
+exec 3>&1
+busybox nc -ll -p "$port" 127.0.0.1 -e "$self" --handle &
+nc_pid=$!
+echo "github-webhook: listening on 127.0.0.1:$port" >&2
+trap 'kill "$nc_pid" 2>/dev/null; exit 0' TERM INT
+
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"shutdown"'*) break ;;
+  esac
+done
+kill "$nc_pid" 2>/dev/null
+exit 0
