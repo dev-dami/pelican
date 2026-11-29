@@ -30,9 +30,19 @@ PELICAN_RUN_DIR=/tmp/p/run pelican status        # client finds the socket via t
 
 `--foreground` stays attached and logs to stderr (without it the daemon forks
 and logs to `<run dir>/pelican.log`). The dir flags override
-`PELICAN_CONFIG_DIR`, `PELICAN_DATA_DIR`, `PELICAN_RUN_DIR`. Stop it with
+`PELICAN_CONFIG_DIR`, `PELICAN_DATA_DIR`, `PELICAN_RUN_DIR`; without them
+`PELICAN_CONFIG` (a dir or a `.toml` file) picks the config. Stop it with
 SIGTERM (pid in `<run dir>/pelican.pid`). `tests/e2e/t_i1_lifecycle.sh` is a
-full lifecycle example (`--rootless` re-runs it as a temp user).
+full lifecycle example (`--rootless` re-runs it as a temp user `pti1<pid>`).
+
+Daemon invariants (src/daemon): lifecycle topics (`<id>.*`, `*.completed`,
+`*.failed`) are published by the daemon only; awaiters see only events about
+instances they own (admins see all); actions run with the publisher's rights.
+A program runs only where the daemon can stop all of it (instance cgroup, or
+its own pid namespace). Governor plans apply evict -> decreases -> (only if
+those succeeded) increases, admits, parent. A cgroup that cannot be removed
+keeps its instance recorded so destroy can be retried. Per-instance memory
+lives in an arena freed on destroy.
 
 ## Reference notes (gitignored, on this host only)
 

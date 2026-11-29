@@ -185,7 +185,6 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         .log = ctx.err,
         .socket_path = paths.socket,
         // Peers inside any instance cgroup are refused (sandbox -> socket).
-        .instance_cgroup_prefix = if (mods.tree) |t| t.base.rel() else null,
         .cgroup_base = if (mods.tree) |t| t.base else null,
     });
     defer srv.deinit();

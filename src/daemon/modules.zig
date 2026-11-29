@@ -193,6 +193,9 @@ pub const Modules = struct {
         m.settleAfterRestart();
         // 3. cgroup tree (c2): probe -> setup -> move ourselves to runtime.
         if (settings.use_cgroup) try m.setupCgroup();
+        // Without a cgroup tree, instance inits of a crashed daemon are
+        // found by their pid records (pid + start time) and killed.
+        m.killRecordedLeftovers();
         // 4. images: the default image must exist for the full rung.
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
             try m.degrade("images: no image built; run `pelican image create minimal` before spawning");
@@ -276,7 +279,9 @@ pub const Modules = struct {
             .memory = self.cfg.host.memory,
             .high_watermark = self.cfg.scheduler.memory_high_watermark,
             .low_watermark = self.cfg.scheduler.memory_low_watermark,
-            .max_active = self.cfg.runtime.max_active_instances,
+            // Rootless: the kernel keeps at most 127 records per delegated
+            // base (createInstance fails NoSpace past that); stay well under.
+            .max_active = if (self.mode == .rootless) @min(self.cfg.runtime.max_active_instances, rootless_max_active) else self.cfg.runtime.max_active_instances,
             .cpu = self.cfg.host.cpu,
         };
     }
@@ -334,7 +339,7 @@ pub const Modules = struct {
             b.deinit();
             // Policy: never adopt a tree that still holds processes or that
             // we did not mark; the operator stops/cleans it first.
-            if (e == error.NotOwned or e == error.Exists) {
+            if (e == error.NotOwned or e == error.Exists or e == error.Busy) {
                 self.say("cgroup: {s} exists and is not ours to adopt ({s}): instances from a previous daemon may still run. Run `pelican daemon stop`, or kill and remove that cgroup tree, then start again", .{ base.path, @errorName(e) });
                 return error.CgroupNotOwned;
             }
@@ -342,6 +347,14 @@ pub const Modules = struct {
         };
         b.deinit();
         self.tree = tree;
+        // Crash recovery: nothing survives a restart (settleAfterRestart
+        // evicted every instance), so every provable leftover is killed.
+        if (tree.adoptOrKill(pa, &.{}, 5000)) |rec| {
+            for (rec.killed) |l| self.say("cgroup: killed leftover {s}/{s} from an earlier daemon", .{ tree.base.path, l });
+            for (rec.failed) |f| self.say("cgroup: leftover {s}/{s} could not be removed: {s}", .{ tree.base.path, f.leaf, @errorName(f.err) });
+            for (rec.foreign) |l| self.say("cgroup: {s}/{s} is not provably ours; left untouched", .{ tree.base.path, l });
+            for (rec.adopted) |*g| g.close();
+        } else |e| self.say("cgroup: crash recovery under {s} failed: {s}", .{ tree.base.path, @errorName(e) });
         tree.moveSelfToRuntime() catch |e|
             try self.degrade(try std.fmt.allocPrint(pa, "cgroup: cannot move the daemon into {s} ({s})", .{ tree.runtime.path, @errorName(e) }));
         self.say("cgroup: {s} (instances under {s}/i-<id>)", .{ @tagName(tree.mode), tree.base.path });
@@ -713,6 +726,7 @@ pub const Modules = struct {
         if (self.procs.contains(name)) return error.Exists;
         try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa });
         if (self.failed.fetchRemove(name)) |_| {}
+        if (g == null) self.writePidRecord(name, child.pid);
         if (meta.state == .created or meta.state == .evicted) {
             _ = self.st.resumeInstance(a, name) catch |e| self.say("store: resume {s}: {s}", .{ name, @errorName(e) });
         } else if (meta.state != .active) {
@@ -811,6 +825,7 @@ pub const Modules = struct {
     /// a zombie of ours the server has not reaped yet. A child not gone
     /// within 2 s is reaped on a later tick instead.
     fn killChild(self: *Modules, child: isolation.Child, name: []const u8) void {
+        defer self.dropPidRecord(name);
         isolation.kill(child) catch {};
         if (self.groupFor(name)) |g| cgroup.killAll(g.*) catch |e| self.say("cgroup: kill {s}: {s}", .{ g.path, @errorName(e) });
         var waited: u32 = 0;
@@ -972,7 +987,7 @@ pub const Modules = struct {
             }
         } else {
             // Workspace-only instance: cgroup now, a process on first resume.
-            _ = self.ensureGroup(spec.name) catch |e| return be.fromError(R, a, "cgroup", "create instance group", e);
+            _ = self.ensureGroup(spec.name) catch |e| return if (e == error.NoSpace) be.fail(R, protocol.code.limit_reached, no_space_msg) else be.fromError(R, a, "cgroup", "create instance group", e);
         }
         ok = true;
         const m = self.st.get(spec.name) catch return .{ .ok = .{ .name = spec.name, .state = "created", .memory_max = mem } };
@@ -1270,6 +1285,73 @@ pub const Modules = struct {
         }
     }
 
+    // ---- no-cgroup crash recovery: pid records in the run dir ----
+
+    const pid_record_prefix = "instance-pid-";
+
+    fn pidRecordPath(self: *Modules, buf: []u8, name: []const u8) ?[:0]const u8 {
+        return std.fmt.bufPrintZ(buf, "{s}/{s}{s}", .{ self.paths.run_dir, pid_record_prefix, name }) catch null;
+    }
+
+    /// `<run_dir>/instance-pid-<id>` = "<pid> <start time>": lets the next
+    /// daemon kill this instance's init if we crash (no cgroup to do it).
+    fn writePidRecord(self: *Modules, name: []const u8, pid: i32) void {
+        const st = procStartTime(pid) orelse return;
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const path = self.pidRecordPath(&pb, name) orelse return;
+        var tb: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&tb, "{d} {d}\n", .{ pid, st }) catch return;
+        const r = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
+        if (linux.errno(r) != .SUCCESS) return self.say("instance {s}: cannot write pid record {s}", .{ name, path });
+        const fd: i32 = @intCast(r);
+        defer fsx.closeFd(fd);
+        _ = linux.write(fd, text.ptr, text.len);
+    }
+
+    fn dropPidRecord(self: *Modules, name: []const u8) void {
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const path = self.pidRecordPath(&pb, name) orelse return;
+        _ = linux.unlink(path);
+    }
+
+    fn killRecordedLeftovers(self: *Modules) void {
+        var d = std.Io.Dir.cwd().openDir(self.io, self.paths.run_dir, .{ .iterate = true }) catch return;
+        defer d.close(self.io);
+        var names: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (names.items) |n| self.gpa.free(n);
+            names.deinit(self.gpa);
+        }
+        var it = d.iterate();
+        while (it.next(self.io) catch null) |e| {
+            if (!std.mem.startsWith(u8, e.name, pid_record_prefix)) continue;
+            const n = self.gpa.dupe(u8, e.name[pid_record_prefix.len..]) catch continue;
+            names.append(self.gpa, n) catch self.gpa.free(n);
+        }
+        for (names.items) |name| {
+            var pb: [std.fs.max_path_bytes]u8 = undefined;
+            const path = self.pidRecordPath(&pb, name) orelse continue;
+            var buf: [64]u8 = undefined;
+            const text = d.readFile(self.io, path[self.paths.run_dir.len + 1 ..], &buf) catch "";
+            var f = std.mem.tokenizeAny(u8, text, " \n");
+            const pid = std.fmt.parseInt(i32, f.next() orelse "", 10) catch 0;
+            const st = std.fmt.parseInt(u64, f.next() orelse "", 10) catch 0;
+            if (pid > 0) {
+                const pr = linux.pidfd_open(pid, 0);
+                if (linux.errno(pr) == .SUCCESS) {
+                    const pfd: i32 = @intCast(pr);
+                    defer fsx.closeFd(pfd);
+                    // Same process (start time pinned after the pidfd)?
+                    if (procStartTime(pid) == st) {
+                        _ = linux.pidfd_send_signal(pfd, .KILL, null, 0);
+                        self.say("restart: killed leftover init pid {d} of instance {s} from an earlier daemon", .{ pid, name });
+                    }
+                }
+            }
+            _ = linux.unlink(path);
+        }
+    }
+
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
         const self = me(p);
         self.reap(a);
@@ -1299,6 +1381,7 @@ pub const Modules = struct {
             // Out of procs (and the cgroup emptied) before publishing, so
             // an action targeting this instance sees it stopped.
             const kv = self.procs.fetchRemove(x.name) orelse continue;
+            self.dropPidRecord(x.name);
             if (self.groupFor(x.name)) |g| cgroup.killAll(g.*) catch {};
             isolation.release(kv.value.child);
             kv.value.arena.deinit();
@@ -1346,6 +1429,7 @@ fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: anyer
         error.RungUnknown => be.fail(T, protocol.code.unsupported, hostexec.Decision.refuse_unknown_rung.message()),
         error.HostExecOff => be.fail(T, protocol.code.permission_denied, hostexec.Decision.refuse_not_opted_in.message()),
         error.NoContainment => be.fail(T, protocol.code.unsupported, no_containment_msg),
+        error.NoSpace => be.fail(T, protocol.code.limit_reached, no_space_msg),
         else => be.fromError(T, a, "isolation", what, e),
     };
 }
@@ -1431,6 +1515,28 @@ fn describeReduced(a: std.mem.Allocator, r: isolation.Reduced) []const u8 {
     var buf: [isolation.Reduced.describe_max]u8 = undefined;
     return a.dupe(u8, r.describe(&buf)) catch "";
 }
+
+/// Field 22 of /proc/<pid>/stat (start time in clock ticks).
+fn procStartTime(pid: i32) ?u64 {
+    var pb: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return null;
+    const r = linux.open(path, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    var buf: [1024]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    const text = buf[0..n];
+    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
+    var i: usize = 3; // field 3 (state) is the first after ')'
+    while (it.next()) |tok| : (i += 1) if (i == 22) return std.fmt.parseInt(u64, tok, 10) catch null;
+    return null;
+}
+
+const rootless_max_active = 100;
+const no_space_msg = "no room for another instance cgroup under the daemon's base (rootless: at most ~127 per delegated base); hibernate or destroy an instance and retry";
 
 const no_containment_msg = "no instance cgroup and no pid namespace: the daemon could not stop what this program starts, so it is refused. Run the daemon with a delegated cgroup (systemd Delegate=yes) or where pid namespaces are allowed";
 

@@ -755,7 +755,11 @@ fn ownCgroup(buf: []u8) ![]const u8 {
 test "in-process daemon: a peer inside the instance cgroup tree is refused" {
     var buf: [4096]u8 = undefined;
     const own = ownCgroup(&buf) catch return error.SkipZigTest;
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .instance_cgroup_prefix = own });
+    var gar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer gar.deinit();
+    var base = @import("../cgroup/root.zig").openGroup(gar.allocator(), "/sys/fs/cgroup", try std.fs.path.join(gar.allocator(), &.{ "/sys/fs/cgroup", own })) catch return error.SkipZigTest;
+    defer base.close();
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .cgroup_base = base, .check_peer_ns = false });
     hs.direct_stop = true; // its own shutdown request would be refused too
     defer hs.stop();
     var c = try Conn.open(hs.sock);
