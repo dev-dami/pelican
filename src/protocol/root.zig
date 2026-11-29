@@ -80,7 +80,30 @@ pub const code = struct {
     pub const shutting_down = "shutting_down";
     /// Not possible on this host or build (e.g. exec with an unknown rung).
     pub const unsupported = "unsupported";
+    /// The daemon refused this socket peer itself: it runs inside the
+    /// pelican cgroup tree (an instance) or another pid/user namespace, or
+    /// its identity could not be verified. Sent at accept, with id 0.
+    pub const peer_rejected = "peer_rejected";
 };
+
+/// Lifecycle event names the daemon publishes as `<instance>.<verb>`.
+pub const lifecycle_verbs = [_][]const u8{ "completed", "failed" };
+
+/// True for `<name>.<verb>` with a lifecycle verb: only the daemon
+/// publishes these, whether or not instance `<name>` exists yet.
+pub fn isLifecycleTopic(topic: []const u8) bool {
+    const dot = std.mem.indexOfScalar(u8, topic, '.') orelse return false;
+    if (dot == 0) return false;
+    const rest = topic[dot + 1 ..];
+    for (lifecycle_verbs) |v| if (std.mem.eql(u8, rest, v)) return true;
+    return false;
+}
+
+/// The instance-name segment of a topic (`web` in `web.completed`).
+pub fn topicHead(topic: []const u8) []const u8 {
+    const dot = std.mem.indexOfScalar(u8, topic, '.') orelse return topic;
+    return topic[0..dot];
+}
 
 /// Client -> daemon. `{"v":1,"id":7,"method":"spawn","params":{...}}`
 pub const Request = struct {
@@ -473,6 +496,15 @@ pub fn topicMatches(pattern: []const u8, topic: []const u8) bool {
     if (pattern.len > 0 and pattern[pattern.len - 1] == '*')
         return std.mem.startsWith(u8, topic, pattern[0 .. pattern.len - 1]);
     return std.mem.eql(u8, pattern, topic);
+}
+
+test "isLifecycleTopic" {
+    try std.testing.expect(isLifecycleTopic("web.completed"));
+    try std.testing.expect(isLifecycleTopic("x.failed"));
+    try std.testing.expect(!isLifecycleTopic("web.completed.x"));
+    try std.testing.expect(!isLifecycleTopic(".completed"));
+    try std.testing.expect(!isLifecycleTopic("job.done"));
+    try std.testing.expectEqualStrings("web", topicHead("web.completed"));
 }
 
 /// Valid topic: 1..127 bytes of [A-Za-z0-9._-], optional trailing '*' for patterns.

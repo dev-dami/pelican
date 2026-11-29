@@ -8,7 +8,6 @@ const cli_version = @import("../cli/root.zig").version;
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
 const Loop = loop_mod.Loop;
-const peer = @import("peer.zig");
 const isolation = @import("../isolation/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const so_peerpidfd: u32 = 77; // SO_PEERPIDFD, Linux >= 6.5
@@ -70,6 +69,9 @@ pub const Options = struct {
     handshake_timeout_ms: i64 = 5_000,
     /// A connection with no input and nothing streaming is closed after this.
     idle_timeout_ms: i64 = 60_000,
+    /// A closing connection whose last output the peer does not read is
+    /// dropped after this (its buffers and slot freed).
+    close_timeout_ms: i64 = 5_000,
     /// The pelican cgroup base as /proc/self/cgroup shows it (e.g.
     /// "/pelican"): a peer at or under it (instances, runtime) is refused.
     /// null = unknown: only admins are admitted (pid namespace still checked).
@@ -116,11 +118,17 @@ const Conn = struct {
     /// Monotonic ms: accepted, and last input.
     opened_ms: i64 = 0,
     last_input_ms: i64 = 0,
+    /// Monotonic ms when `closing` was first seen; 0 = not yet.
+    closing_ms: i64 = 0,
 };
 
 const Waiter = struct {
     conn_id: u32,
     req_id: u64,
+    /// The awaiting peer: admins see every event, others only events
+    /// whose owner is their uid (Event.owner / the emitter).
+    uid: u32,
+    admin: bool,
     pattern: []u8,
     /// Monotonic ms; maxInt = no timeout.
     deadline: i64,
@@ -139,6 +147,8 @@ const Exec = struct {
     exited: bool = false,
     exit_code: i32 = -1,
     signal: i32 = 0,
+    /// Reduced-isolation warning for the final result (gpa); "" = none.
+    warning: []u8 = &.{},
     /// waitid failed: the exit status is unknown; answered as an error.
     wait_errno: linux.E = .SUCCESS,
 };
@@ -185,7 +195,7 @@ pub const Server = struct {
             reapBlocking(e.pidfd);
             self.loop.remove(e.pidfd);
             closeFd(e.pidfd);
-            self.gpa.destroy(e);
+            self.destroyExec(e);
         }
         self.reaping.deinit(self.gpa);
         self.loop.deinit();
@@ -211,8 +221,12 @@ pub const Server = struct {
 
     /// Run until stopped by a signal or a `shutdown` request.
     pub fn run(self: *Server) !void {
-        while (!self.stopping) try self.step(-1);
-        self.gracefulStop();
+        // A reactor error still stops the instances: never strand them.
+        defer self.gracefulStop();
+        while (!self.stopping) self.step(-1) catch |e| {
+            self.log("event loop failed ({s}); stopping", .{@errorName(e)});
+            return e;
+        };
     }
 
     /// One loop iteration. `max_wait_ms` caps the wait (-1 = until due work).
@@ -364,7 +378,7 @@ pub const Server = struct {
                 self.log("refused sandboxed peer uid={d} pid={d}: {s}", .{ cred.uid, cred.pid, why });
                 var mb: [192]u8 = undefined;
                 const msg = std.fmt.bufPrint(&mb, "sandboxed peers may not use the pelican daemon: {s}", .{why}) catch "sandboxed peers may not use the pelican daemon";
-                self.sendError(c, 0, protocol.code.permission_denied, msg);
+                self.sendError(c, 0, protocol.code.peer_rejected, msg);
                 c.closing = true;
                 self.flush(c);
                 return;
@@ -470,7 +484,7 @@ pub const Server = struct {
 
     /// When `c` must be closed for idling or a missing handshake.
     fn connDeadline(self: *Server, c: *const Conn) i64 {
-        if (c.closing) return std.math.maxInt(i64);
+        if (c.closing) return if (c.closing_ms == 0) loop_mod.nowMs() else c.closing_ms +| self.opts.close_timeout_ms;
         if (!c.hello) return c.opened_ms +| self.opts.handshake_timeout_ms;
         if (self.busyConn(c.id)) return std.math.maxInt(i64);
         return c.last_input_ms +| self.opts.idle_timeout_ms;
@@ -484,9 +498,22 @@ pub const Server = struct {
     }
 
     fn expireConns(self: *Server, now: i64) void {
+        // Closing conns: start their close clock, drop those past it.
+        while (true) {
+            var cit = self.conns.valueIterator();
+            const stale = while (cit.next()) |cp| {
+                const c = cp.*;
+                if (!c.closing) continue;
+                if (c.closing_ms == 0) c.closing_ms = now;
+                if (now - c.closing_ms >= self.opts.close_timeout_ms) break c;
+            } else break;
+            self.log("client {d}: closing for {d} ms without taking its output; dropped", .{ stale.id, self.opts.close_timeout_ms });
+            self.drop(stale);
+        }
         var it = self.conns.valueIterator();
         while (it.next()) |cp| {
             const c = cp.*;
+            if (c.closing) continue;
             if (now < self.connDeadline(c)) continue;
             if (!c.hello) {
                 self.log("client {d}: no hello within {d} ms; closing", .{ c.id, self.opts.handshake_timeout_ms });
@@ -877,17 +904,24 @@ pub const Server = struct {
                 // them but never forge them.
                 if (std.mem.startsWith(u8, topic, "pelican.") or std.mem.startsWith(u8, topic, "instance."))
                     return self.sendError(c, req.id, protocol.code.permission_denied, "topics under pelican.* and instance.* are reserved for the daemon");
+                // Lifecycle events (`<id>.completed`, `<id>.failed`) come only
+                // from the daemon: a forged one would wake awaiters and fire
+                // actions. The backend also refuses any `<id>.*` of an
+                // existing instance.
+                if (protocol.isLifecycleTopic(topic))
+                    return self.sendError(c, req.id, protocol.code.permission_denied, try std.fmt.allocPrint(a, "'{s}' is a lifecycle topic; only the daemon publishes <instance>.completed/.failed", .{topic}));
                 // The source is who sent it, not what the client claims: a
                 // client-supplied params.source is ignored (not rejected, so
                 // older clients keep working).
                 const source = try std.fmt.allocPrint(a, "uid:{d}", .{c.uid});
                 const payload = protocol.getField(p, "payload");
-                switch (self.backend.emit(a, topic, source, payload)) {
+                switch (self.backend.emit(a, .{ .uid = c.uid, .gid = c.gid }, topic, source, payload)) {
                     .fail => |f| self.sendFail(c, req.id, f),
                     .ok => |r| {
                         self.emitted += 1;
                         const seq = if (r.seq != 0) r.seq else self.emitted;
-                        const delivered = self.deliver(topic, source, seq, payload);
+                        // A client event is visible to its emitter and admins.
+                        const delivered = self.deliver(topic, source, seq, payload, c.uid);
                         var o = Obj.init(a);
                         try o.int(a, "seq", seq);
                         try o.boolean(a, "durable", r.durable);
@@ -909,6 +943,8 @@ pub const Server = struct {
                 try self.waiters.append(self.gpa, .{
                     .conn_id = c.id,
                     .req_id = req.id,
+                    .uid = c.uid,
+                    .admin = self.isAdmin(c),
                     .pattern = try self.gpa.dupe(u8, topic),
                     .deadline = if (timeout) |t| loop_mod.nowMs() +| @as(i64, @intCast(@min(t, 365 * 24 * 3600 * 1000))) else std.math.maxInt(i64),
                     .remaining = @intCast(@min(count, std.math.maxInt(u32))),
@@ -945,12 +981,16 @@ pub const Server = struct {
 
     // ---- await / emit ----
 
-    fn deliver(self: *Server, topic: []const u8, source: []const u8, seq: u64, payload: ?std.json.Value) u32 {
+    /// Hand an event to every matching waiter allowed to see it: admins
+    /// always, others only when `owner` (the instance owner, or the client
+    /// that emitted it) is their uid. null owner = admins only.
+    fn deliver(self: *Server, topic: []const u8, source: []const u8, seq: u64, payload: ?std.json.Value, owner: ?u32) u32 {
         var n: u32 = 0;
         var i: usize = 0;
         while (i < self.waiters.items.len) {
             const w = &self.waiters.items[i];
-            if (!protocol.topicMatches(w.pattern, topic)) {
+            const allowed = w.admin or (if (owner) |o| o == w.uid else false);
+            if (!allowed or !protocol.topicMatches(w.pattern, topic)) {
                 i += 1;
                 continue;
             }
@@ -974,7 +1014,7 @@ pub const Server = struct {
     fn drainBackend(self: *Server, a: std.mem.Allocator) void {
         for (self.backend.drain(a)) |ev| {
             self.emitted += 1;
-            _ = self.deliver(ev.topic, ev.source, if (ev.seq != 0) ev.seq else self.emitted, ev.payload);
+            _ = self.deliver(ev.topic, ev.source, if (ev.seq != 0) ev.seq else self.emitted, ev.payload, ev.owner);
         }
     }
 
@@ -1008,8 +1048,9 @@ pub const Server = struct {
             return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
         };
         e.* = .{ .id = self.newId(), .conn_id = c.id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd };
+        if (h.warning.len > 0) e.warning = self.gpa.dupe(u8, h.warning) catch &.{};
         self.execs.append(self.gpa, e) catch {
-            self.gpa.destroy(e);
+            self.destroyExec(e);
             killReapClose(h);
             return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
         };
@@ -1017,7 +1058,7 @@ pub const Server = struct {
             // Roll back: unregister, kill, reap, report.
             _ = self.execs.pop();
             for ([_]i32{ e.out_fd, e.err_fd, e.pidfd }) |fd| if (fd >= 0) self.loop.remove(fd);
-            self.gpa.destroy(e);
+            self.destroyExec(e);
             killReapClose(h);
             return self.sendError(c, req_id, protocol.code.internal, "cannot watch the process; killed");
         }
@@ -1039,19 +1080,19 @@ pub const Server = struct {
             closeFd(fd.*);
             fd.* = -1;
         };
-        if (e.pidfd < 0) return self.gpa.destroy(e);
+        if (e.pidfd < 0) return self.destroyExec(e);
         if (!e.exited) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
         if (e.exited or tryReap(e.pidfd) != .pending) {
             self.loop.remove(e.pidfd);
             closeFd(e.pidfd);
-            return self.gpa.destroy(e);
+            return self.destroyExec(e);
         }
         self.reaping.append(self.gpa, e) catch {
             // No room to track it: wait now (SIGKILL is already sent).
             reapBlocking(e.pidfd);
             self.loop.remove(e.pidfd);
             closeFd(e.pidfd);
-            self.gpa.destroy(e);
+            self.destroyExec(e);
         };
     }
 
@@ -1067,8 +1108,13 @@ pub const Server = struct {
             _ = self.reaping.swapRemove(i);
             self.loop.remove(e.pidfd);
             closeFd(e.pidfd);
-            self.gpa.destroy(e);
+            self.destroyExec(e);
         }
+    }
+
+    fn destroyExec(self: *Server, e: *Exec) void {
+        self.gpa.free(e.warning);
+        self.gpa.destroy(e);
     }
 
     /// Execs being reaped (tests).
@@ -1083,7 +1129,7 @@ pub const Server = struct {
             _ = linux.close(fd.*);
             fd.* = -1;
         };
-        self.gpa.destroy(e);
+        self.destroyExec(e);
     }
 
     fn onExec(self: *Server, e: *Exec, kind: Kind) void {
@@ -1133,12 +1179,13 @@ pub const Server = struct {
                     const msg = std.fmt.bufPrint(&mb, "exec: could not collect the exit status ({s})", .{@tagName(e.wait_errno)}) catch "exec: could not collect the exit status";
                     self.sendError(conn, e.req_id, protocol.code.internal, msg);
                 } else {
-                    var buf: [256]u8 = undefined;
+                    var buf: [1024]u8 = undefined;
                     var fba = std.heap.FixedBufferAllocator.init(&buf);
                     const a = fba.allocator();
                     var o = Obj.init(a);
                     o.int(a, "exit_code", e.exit_code) catch {};
                     if (e.signal != 0) o.int(a, "signal", e.signal) catch {};
+                    if (e.warning.len > 0) o.str(a, "warning", e.warning) catch {};
                     self.sendResult(conn, e.req_id, o.value());
                 }
             }
@@ -1233,11 +1280,8 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "memory_current", r.memory_current);
     try o.int(a, "memory_max", r.memory_max);
     try o.int(a, "last_active_ms", r.last_active_ms);
+    if (r.warning.len > 0) try o.str(a, "warning", r.warning);
     return o.value();
-}
-
-test {
-    _ = peer;
 }
 
 test "peer policy" {
