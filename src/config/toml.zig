@@ -124,6 +124,9 @@ const Parser = struct {
     table_index: std.StringHashMapUnmanaged(usize) = .empty,
     /// How each table path was made (TOML 1.0 redefinition rules).
     kinds: std.StringHashMapUnmanaged(TableKind) = .empty,
+    /// > 0 while parsing an inline table: its values (arrays too) must stay
+    /// on one line, or an in-place edit of the table could eat a comment.
+    inline_depth: u32 = 0,
 
     fn col(p: *const Parser) u32 {
         return @intCast(p.i - p.line_start + 1);
@@ -275,6 +278,8 @@ const Parser = struct {
         const ol = p.line;
         const oc = p.col();
         p.i += 1;
+        p.inline_depth += 1;
+        defer p.inline_depth -= 1;
         p.skipWs();
         if (p.peek() == '}') {
             p.i += 1;
@@ -434,6 +439,11 @@ const Parser = struct {
     fn arrayGap(p: *Parser) Error!void {
         while (true) {
             p.skipWs();
+            if (p.inline_depth > 0) switch (p.peek() orelse return) {
+                '\n', '\r' => return p.fail("newline in an array inside an inline table; it must stay on one line", .{}),
+                '#' => return p.fail("comment in an array inside an inline table; it must stay on one line", .{}),
+                else => return,
+            };
             try p.skipComment();
             if (!try p.newline()) return;
         }
@@ -766,6 +776,13 @@ test "inline tables: one line, no trailing comma, closed afterwards" {
     try expectFail("k = { a.b = 1 }\n[k.a.c]\n", 2, 1, "inline table and cannot be extended");
     try expectFail("k = { b = { c = 1 }, b.d = 2 }\n", 1, 22, "inline table and cannot be extended");
     try expectFail("k = {}\nk = 1\n", 2, 1, "redefines a table");
+    // Arrays inside an inline table stay on one line too (no newline, no comment).
+    try expectFail("k = { a = [\"x\",\n \"y\"] }\n", 1, 16, "newline in an array inside an inline table");
+    try expectFail("k = { a = [\"x\", # c\n \"y\"] }\n", 1, 17, "comment in an array inside an inline table");
+    try expectFail("k = { a = [\n] }\n", 1, 12, "newline in an array inside an inline table");
+    // Top-level arrays may still span lines with comments.
+    const ml = try parseOk(a, "a = [\"x\", # c\n  \"y\",\n]\nk = { b = [\"p\", \"q\"] }\n");
+    try t.expectEqual(@as(usize, 2), ml.find("a").?.value.string_array.len);
 }
 
 test "number edge cases" {
