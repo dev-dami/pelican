@@ -61,8 +61,33 @@ fn z(buf: *NameBuf, name: []const u8) Error![:0]const u8 {
     return buf[0..name.len :0];
 }
 
+/// Test builds count closes of fds that were not open (EBADF): a double
+/// close is a bug (it can close an fd another thread just opened).
+pub var bad_closes: std.atomic.Value(u32) = .init(0);
+
 pub fn close(fd: i32) void {
-    if (fd >= 0) _ = linux.close(fd);
+    if (fd < 0) return;
+    const r = linux.close(fd);
+    if (@import("builtin").is_test and linux.errno(r) == .BADF) _ = bad_closes.fetchAdd(1, .monotonic);
+}
+
+/// Number of open fds of this process (tests: leak checks).
+pub fn countOpenFds() usize {
+    const dfd = openAbsDir("/proc/self/fd") catch return 0;
+    defer close(dfd);
+    var n: usize = 0;
+    var buf: [4096]u8 align(8) = undefined;
+    while (true) {
+        const r = linux.getdents64(dfd, &buf, buf.len);
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        var off: usize = 0;
+        while (off < r) {
+            const d: *align(1) linux.dirent64 = @ptrCast(&buf[off]);
+            off += d.reclen;
+            if (d.type != linux.DT.DIR) n += 1;
+        }
+    }
+    return n - 1; // the /proc/self/fd dir fd itself
 }
 
 /// Open an absolute directory path (only for the configured mount point).
