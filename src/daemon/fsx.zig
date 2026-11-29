@@ -90,6 +90,143 @@ pub fn openDirNoFollow(path: []const u8) Error!i32 {
     return @intCast(r);
 }
 
+pub const TrustError = error{ Untrusted, Missing, KernelTooOld, IoFailed, BadPath };
+
+/// Probe openat2 once at startup, before anything is created. ENOSYS
+/// (kernel < 5.6) means workspace access cannot be confined: fail closed.
+pub fn probeOpenat2() TrustError!void {
+    const r = openat2(linux.AT.FDCWD, "/", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0, 0);
+    if (linux.errno(r) == .SUCCESS) closeFd(@intCast(r));
+    return probeResult(linux.errno(r));
+}
+
+pub fn probeResult(e: linux.E) TrustError!void {
+    return switch (e) {
+        .SUCCESS => {},
+        .NOSYS => error.KernelTooOld,
+        else => error.IoFailed,
+    };
+}
+
+/// What `probeOpenat2` says about ENOSYS.
+pub const kernel_too_old_msg = "kernel too old: openat2(2) is missing (needs Linux 5.6+); refusing to start because workspace access could not be confined";
+
+/// A directory on the trusted chain may be changed only by root or us:
+/// owned by root or `euid`, and not group/other writable unless it is
+/// sticky and root-owned (like /tmp).
+pub fn trustedAncestor(st: Stat, euid: u32) bool {
+    if (!linux.S.ISDIR(st.mode)) return false;
+    if (st.uid != 0 and st.uid != euid) return false;
+    if (st.mode & 0o022 != 0) return st.mode & 0o1000 != 0 and st.uid == 0;
+    return true;
+}
+
+/// Open absolute `path` as a dir fd by walking from "/" one component at
+/// a time with O_NOFOLLOW, checking every ancestor with `trustedAncestor`.
+/// Missing components are created (mode `mode`) when `create`. The final
+/// dir must be owned by our euid; it is chmod'ed to `mode` and must end up
+/// without group/other write.
+pub fn openTrustedDir(path: []const u8, mode: u32, create: bool, why: ?*[]const u8) TrustError!i32 {
+    const euid = linux.geteuid();
+    const say = struct {
+        fn f(w: ?*[]const u8, m: []const u8) void {
+            if (w) |p| p.* = m;
+        }
+    }.f;
+    if (path.len == 0 or path[0] != '/') {
+        say(why, "path must be absolute");
+        return error.BadPath;
+    }
+    const r0 = linux.open("/", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(r0) != .SUCCESS) return error.IoFailed;
+    var cur: i32 = @intCast(r0);
+    errdefer closeFd(cur);
+    var b: [256]u8 = undefined;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |comp| {
+        if (std.mem.eql(u8, comp, ".")) continue;
+        if (std.mem.eql(u8, comp, "..")) {
+            say(why, "path contains '..'");
+            return error.BadPath;
+        }
+        const st = fstat(cur) catch return error.IoFailed;
+        if (!trustedAncestor(st, euid)) {
+            say(why, "an ancestor dir is writable by other users (or owned by another user)");
+            return error.Untrusted;
+        }
+        const zn = (std.fmt.bufPrintZ(&b, "{s}", .{comp}) catch return error.BadPath).ptr;
+        const flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+        var r = linux.openat(cur, zn, flags, 0);
+        if (linux.errno(r) == .NOENT and create) {
+            const m = linux.mkdirat(cur, zn, mode);
+            if (linux.errno(m) != .SUCCESS and linux.errno(m) != .EXIST) {
+                say(why, "cannot create a path component");
+                return error.Missing;
+            }
+            r = linux.openat(cur, zn, flags, 0);
+        }
+        switch (linux.errno(r)) {
+            .SUCCESS => {},
+            .NOENT => {
+                say(why, "does not exist");
+                return error.Missing;
+            },
+            .NOTDIR, .LOOP => {
+                say(why, "a path component is a symlink or not a directory");
+                return error.Untrusted;
+            },
+            else => return error.IoFailed,
+        }
+        closeFd(cur);
+        cur = @intCast(r);
+    }
+    var st = fstat(cur) catch return error.IoFailed;
+    if (st.uid != euid) {
+        say(why, "owned by another user");
+        return error.Untrusted;
+    }
+    if (st.mode & 0o7777 != mode) _ = linux.fchmod(cur, mode);
+    st = fstat(cur) catch return error.IoFailed;
+    if (st.mode & 0o022 != 0) {
+        say(why, "group or world writable");
+        return error.Untrusted;
+    }
+    return cur;
+}
+
+/// Open (creating when `create`) `instances/<id>/workspace` under the
+/// trusted data dir fd. Each missing component is made with mkdirat and
+/// re-opened O_NOFOLLOW from the previous fd; the final fd comes from one
+/// openat2(RESOLVE_BENEATH|NO_SYMLINKS) off `data_fd`.
+pub fn openWorkspace(data_fd: i32, id: []const u8, create: bool) Error!i32 {
+    if (id.len == 0 or id.len > 64 or std.mem.indexOfAny(u8, id, "/\x00") != null or std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return error.BadPath;
+    var b: [128]u8 = undefined;
+    if (create) {
+        var cur = data_fd;
+        defer if (cur != data_fd) closeFd(cur);
+        for ([_][]const u8{ "instances", id, "workspace" }, [_]u32{ 0o700, 0o755, 0o755 }) |comp, m| {
+            const zn = try toZ(&b, comp);
+            const mk = linux.mkdirat(cur, zn, m);
+            if (linux.errno(mk) != .SUCCESS and linux.errno(mk) != .EXIST) return mapErrno(linux.errno(mk));
+            const r = linux.openat(cur, zn, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+            switch (linux.errno(r)) {
+                .SUCCESS => {},
+                .NOTDIR, .LOOP => return error.PathEscapes,
+                else => |e| return mapErrno(e),
+            }
+            if (cur != data_fd) closeFd(cur);
+            cur = @intCast(r);
+        }
+    }
+    const rel = std.fmt.bufPrintZ(&b, "instances/{s}/workspace", .{id}) catch return error.BadPath;
+    const r = openat2(data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, resolve_strict);
+    switch (linux.errno(r)) {
+        .SUCCESS => return @intCast(r),
+        .NOTDIR => return error.PathEscapes,
+        else => |e| return mapErrno(e),
+    }
+}
+
 /// Open `rel` beneath `dirfd` with no symlinks anywhere on the way. The
 /// result must be a regular file with one link (no hardlinks to elsewhere).
 fn openRegular(dirfd: i32, rel: []const u8, flags: linux.O, mode: u32) Error!i32 {
@@ -138,17 +275,15 @@ fn failFor(comptime T: type, a: std.mem.Allocator, what: []const u8, rel: []cons
     return .{ .fail = .{ .code = c, .message = std.fmt.allocPrint(a, "workspace: {s} '{s}': {s}", .{ what, rel[0..@min(rel.len, 200)], why }) catch why } };
 }
 
-/// Read from `rel` inside the workspace at `ws` (absolute path).
-pub fn readIn(a: std.mem.Allocator, ws: []const u8, rel: []const u8, offset: u64, max: usize) be.Outcome(be.ReadResult) {
+/// Read from `rel` inside the workspace dir fd `ws` (from openWorkspace).
+pub fn readIn(a: std.mem.Allocator, ws: i32, rel: []const u8, offset: u64, max: usize) be.Outcome(be.ReadResult) {
     const r = readInner(a, ws, rel, offset, max) catch |e| return failFor(be.ReadResult, a, "read", rel, e);
     return .{ .ok = r };
 }
 
-fn readInner(a: std.mem.Allocator, ws: []const u8, rel_in: []const u8, offset: u64, max: usize) Error!be.ReadResult {
+fn readInner(a: std.mem.Allocator, ws: i32, rel_in: []const u8, offset: u64, max: usize) Error!be.ReadResult {
     const rel = try checkRel(rel_in);
-    const dfd = try openDirNoFollow(ws);
-    defer closeFd(dfd);
-    const fd = try openRegular(dfd, rel, .{ .ACCMODE = .RDONLY }, 0);
+    const fd = try openRegular(ws, rel, .{ .ACCMODE = .RDONLY }, 0);
     defer closeFd(fd);
     const st = try fstat(fd);
     if (offset >= st.size) return .{ .data = "", .size = st.size, .eof = true };
@@ -168,17 +303,19 @@ fn readInner(a: std.mem.Allocator, ws: []const u8, rel_in: []const u8, offset: u
     return .{ .data = buf[0..n], .size = st.size, .eof = offset + n >= st.size };
 }
 
-/// Write (or append) `data` to `rel` inside the workspace at `ws`,
+/// Write (or append) `data` to `rel` inside the workspace dir fd `ws`,
 /// creating missing parent dirs (each one checked: no links).
-pub fn writeIn(a: std.mem.Allocator, ws: []const u8, rel: []const u8, data: []const u8, append: bool) be.Outcome(u64) {
+pub fn writeIn(a: std.mem.Allocator, ws: i32, rel: []const u8, data: []const u8, append: bool) be.Outcome(u64) {
     writeInner(ws, rel, data, append) catch |e| return failFor(u64, a, "write", rel, e);
     return .{ .ok = data.len };
 }
 
-fn writeInner(ws: []const u8, rel_in: []const u8, data: []const u8, append: bool) Error!void {
+fn writeInner(ws: i32, rel_in: []const u8, data: []const u8, append: bool) Error!void {
     const rel = try checkRel(rel_in);
-    var cur = try openDirNoFollow(ws);
-    defer closeFd(cur);
+    // Walk from the original workspace fd, one component at a time; never
+    // re-resolve from the top.
+    var cur = ws;
+    defer if (cur != ws) closeFd(cur);
     var b: [4097]u8 = undefined;
     var it = std.mem.splitScalar(u8, rel, '/');
     var name = it.next().?;
@@ -189,7 +326,7 @@ fn writeInner(ws: []const u8, rel_in: []const u8, data: []const u8, append: bool
             if (linux.errno(m) != .SUCCESS and linux.errno(m) != .EXIST) return mapErrno(linux.errno(m));
             const r = openat2(cur, zn, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, resolve_strict);
             if (linux.errno(r) != .SUCCESS) return mapErrno(linux.errno(r));
-            closeFd(cur);
+            if (cur != ws) closeFd(cur);
             cur = @intCast(r);
         }
         name = next;
@@ -240,6 +377,8 @@ test "workspace read/write refuses symlink escapes, .. and absolute paths" {
     const ws = try std.fs.path.join(a, &.{ root, "workspace" });
     const outside = try std.fs.path.join(a, &.{ root, "outside.txt" });
     try std.Io.Dir.cwd().createDirPath(io, ws);
+    const wsfd = try openDirNoFollow(ws);
+    defer closeFd(wsfd);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = outside, .data = "secret" });
     try symlink("/etc/passwd", try std.fs.path.join(a, &.{ ws, "passwd" }));
     try symlink(outside, try std.fs.path.join(a, &.{ ws, "out" }));
@@ -248,7 +387,7 @@ test "workspace read/write refuses symlink escapes, .. and absolute paths" {
 
     // Reads through a symlink (file or dir component) are refused.
     for ([_][]const u8{ "passwd", "out", "etc/passwd", "up/outside.txt", "../outside.txt", "a/../../outside.txt", "/etc/passwd" }) |p| {
-        const r = readIn(a, ws, p, 0, 4096);
+        const r = readIn(a, wsfd, p, 0, 4096);
         if (r != .fail) {
             std.debug.print("read of '{s}' was allowed: {s}\n", .{ p, r.ok.data[0..@min(r.ok.data.len, 40)] });
             return error.EscapeAllowed;
@@ -256,27 +395,27 @@ test "workspace read/write refuses symlink escapes, .. and absolute paths" {
     }
     // Writes through a symlink are refused and the target is unchanged.
     for ([_][]const u8{ "out", "up/outside.txt", "../outside.txt", "/tmp/x", "up/new.txt" }) |p| {
-        const r = writeIn(a, ws, p, "pwned", false);
+        const r = writeIn(a, wsfd, p, "pwned", false);
         if (r != .fail) {
             std.debug.print("write of '{s}' was allowed\n", .{p});
             return error.EscapeAllowed;
         }
-        try testing.expect(writeIn(a, ws, p, "pwned", true) == .fail);
+        try testing.expect(writeIn(a, wsfd, p, "pwned", true) == .fail);
     }
     const after = try std.Io.Dir.cwd().readFileAlloc(io, outside, a, .limited(64));
     try testing.expectEqualStrings("secret", after);
     try testing.expect(std.Io.Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ root, "new.txt" }), .{}) == error.FileNotFound);
 
     // Normal files still work, including nested dirs created on write.
-    try testing.expectEqual(@as(u64, 5), writeIn(a, ws, "sub/dir/f.bin", "hello", false).ok);
-    try testing.expectEqual(@as(u64, 3), writeIn(a, ws, "sub/dir/f.bin", "\x00\xff!", true).ok);
-    const r = readIn(a, ws, "sub/dir/f.bin", 4, 100).ok;
+    try testing.expectEqual(@as(u64, 5), writeIn(a, wsfd, "sub/dir/f.bin", "hello", false).ok);
+    try testing.expectEqual(@as(u64, 3), writeIn(a, wsfd, "sub/dir/f.bin", "\x00\xff!", true).ok);
+    const r = readIn(a, wsfd, "sub/dir/f.bin", 4, 100).ok;
     try testing.expectEqualSlices(u8, "o\x00\xff!", r.data);
     try testing.expect(r.eof);
     try testing.expectEqual(@as(u64, 8), r.size);
-    try testing.expectEqual(@as(u64, 2), writeIn(a, ws, "sub/dir/f.bin", "ok", false).ok);
-    try testing.expectEqualSlices(u8, "ok", readIn(a, ws, "sub/dir/f.bin", 0, 100).ok.data);
-    try testing.expectEqualStrings(protocol.code.not_found, readIn(a, ws, "missing", 0, 1).fail.code);
+    try testing.expectEqual(@as(u64, 2), writeIn(a, wsfd, "sub/dir/f.bin", "ok", false).ok);
+    try testing.expectEqualSlices(u8, "ok", readIn(a, wsfd, "sub/dir/f.bin", 0, 100).ok.data);
+    try testing.expectEqualStrings(protocol.code.not_found, readIn(a, wsfd, "missing", 0, 1).fail.code);
 }
 
 test "workspace read/write refuses FIFOs and directories without blocking" {
@@ -286,12 +425,83 @@ test "workspace read/write refuses FIFOs and directories without blocking" {
     const io = testing.io;
     const ws = try tmpDir(a, "fifo");
     defer std.Io.Dir.cwd().deleteTree(io, ws) catch {};
+    const wsfd = try openDirNoFollow(ws);
+    defer closeFd(wsfd);
     var b: [512]u8 = undefined;
     const fifo = try std.fs.path.join(a, &.{ ws, "pipe" });
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, z(&b, fifo), linux.S.IFIFO | 0o600, 0)));
     try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ ws, "d" }));
-    try testing.expect(readIn(a, ws, "pipe", 0, 10) == .fail);
-    try testing.expect(writeIn(a, ws, "pipe", "x", true) == .fail);
-    try testing.expect(readIn(a, ws, "d", 0, 10) == .fail);
-    try testing.expect(writeIn(a, ws, "d", "x", false) == .fail);
+    try testing.expect(readIn(a, wsfd, "pipe", 0, 10) == .fail);
+    try testing.expect(writeIn(a, wsfd, "pipe", "x", true) == .fail);
+    try testing.expect(readIn(a, wsfd, "d", 0, 10) == .fail);
+    try testing.expect(writeIn(a, wsfd, "d", "x", false) == .fail);
+}
+
+test "openat2 probe: ENOSYS fails closed as kernel too old" {
+    try probeOpenat2(); // this host has it
+    try testing.expectError(error.KernelTooOld, probeResult(.NOSYS));
+    try probeResult(.SUCCESS);
+}
+
+test "trusted dir walk: creates, refuses symlinks, foreign owners and writable ancestors" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "trust");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    var b1: [512]u8 = undefined;
+    _ = linux.chmod(z(&b1, root), 0o700);
+    // Creates missing components; final dir gets the mode.
+    const fd = try openTrustedDir(try std.fs.path.join(a, &.{ root, "x/y" }), 0o700, true, null);
+    try testing.expectEqual(@as(u32, 0o700), (try fstat(fd)).mode & 0o7777);
+    closeFd(fd);
+    // A symlinked component is refused.
+    try symlink(try std.fs.path.join(a, &.{ root, "x" }), try std.fs.path.join(a, &.{ root, "lnk" }));
+    try testing.expectError(error.Untrusted, openTrustedDir(try std.fs.path.join(a, &.{ root, "lnk/y" }), 0o700, false, null));
+    try testing.expectError(error.BadPath, openTrustedDir("rel/path", 0o700, true, null));
+    try testing.expectError(error.BadPath, openTrustedDir(try std.fs.path.join(a, &.{ root, "x/../x" }), 0o700, true, null));
+    // A world-writable, non-sticky ancestor is refused.
+    const ww = try std.fs.path.join(a, &.{ root, "ww" });
+    try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ ww, "d" }));
+    _ = linux.chmod(z(&b1, ww), 0o777);
+    var why: []const u8 = "";
+    try testing.expectError(error.Untrusted, openTrustedDir(try std.fs.path.join(a, &.{ ww, "d" }), 0o700, false, &why));
+    try testing.expect(std.mem.indexOf(u8, why, "ancestor") != null);
+    // Sticky + root-owned (like /tmp) is fine; sticky but ours is not.
+    try testing.expect(trustedAncestor(.{ .mode = linux.S.IFDIR | 0o1777, .uid = 0, .nlink = 2, .ino = 1, .dev_major = 0, .dev_minor = 0, .size = 0 }, 1000));
+    try testing.expect(!trustedAncestor(.{ .mode = linux.S.IFDIR | 0o1777, .uid = 1000, .nlink = 2, .ino = 1, .dev_major = 0, .dev_minor = 0, .size = 0 }, 1000));
+    try testing.expect(!trustedAncestor(.{ .mode = linux.S.IFDIR | 0o755, .uid = 1234, .nlink = 2, .ino = 1, .dev_major = 0, .dev_minor = 0, .size = 0 }, 1000));
+    if (linux.geteuid() == 0) {
+        const other = try std.fs.path.join(a, &.{ root, "other" });
+        try std.Io.Dir.cwd().createDirPath(io, other);
+        _ = linux.chown(z(&b1, other), 65534, 65534);
+        try testing.expectError(error.Untrusted, openTrustedDir(other, 0o700, false, null));
+    }
+}
+
+test "workspace opens from the data dir fd; a symlinked instance dir is refused" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const root = try tmpDir(a, "wsfd");
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const data = try openTrustedDir(try std.fs.path.join(a, &.{ root, "data" }), 0o700, true, null);
+    defer closeFd(data);
+    const ws = try openWorkspace(data, "web", true);
+    try testing.expectEqual(@as(u64, 2), writeIn(a, ws, "a/b/c.txt", "hi", false).ok);
+    closeFd(ws);
+    const ws2 = try openWorkspace(data, "web", false);
+    try testing.expectEqualSlices(u8, "hi", readIn(a, ws2, "a/b/c.txt", 0, 10).ok.data);
+    closeFd(ws2);
+    // instances/evil -> outside: refused on open and on create.
+    const outside = try std.fs.path.join(a, &.{ root, "outside" });
+    try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ outside, "workspace" }));
+    try symlink(outside, try std.fs.path.join(a, &.{ root, "data/instances/evil" }));
+    try testing.expectError(error.PathEscapes, openWorkspace(data, "evil", false));
+    try testing.expectError(error.PathEscapes, openWorkspace(data, "evil", true));
+    try testing.expectError(error.BadPath, openWorkspace(data, "..", true));
+    try testing.expectError(error.BadPath, openWorkspace(data, "a/b", true));
+    try testing.expectError(error.NotFound, openWorkspace(data, "missing", false));
 }
