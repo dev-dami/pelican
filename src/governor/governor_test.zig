@@ -284,10 +284,13 @@ test "fair share by weight when demand exceeds the pool" {
         .{ .id = "w100", .state = .running, .memory_min = 0, .memory_default = 1 * GiB, .cpu_weight = 100 },
         .{ .id = "w300", .state = .running, .memory_min = 0, .memory_default = 1 * GiB, .cpu_weight = 300 },
     };
-    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .instances = &insts });
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .settings = .{ .lend_reserve = 0 }, .instances = &insts });
     try t.expectEqual(@as(usize, 2), p.limits.len);
     try t.expectEqual(@as(u64, 256 * MiB), p.limits[0].high);
     try t.expectEqual(@as(u64, 768 * MiB), p.limits[1].high);
+    // Default lend_reserve keeps 10% of the pool unallocated.
+    const p2 = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .instances = &insts });
+    try t.expect(p2.allocated <= p2.pool - p2.pool / 10 + 1);
 }
 
 test "hysteresis: a repeated snapshot emits no limit changes; decreases wait out the cooldown" {
@@ -451,4 +454,30 @@ test "legacy tick and canAdmit still work" {
     try t.expect(!try g.canAdmit(900 * MiB, &samples));
     const two = [_]gov.Sample{ samples[0], samples[0] };
     try t.expect(!try g.canAdmit(1, &two));
+}
+
+test "an arrival reclaims lent memory inside the cooldown, marked forced" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{}, gov.policy.fair_share);
+    defer g.deinit();
+    const b: gov.Budget = .{ .memory = 1 * GiB };
+    var insts = [_]gov.Instance{.{ .id = "a", .state = .running, .memory_current = 800 * MiB, .memory_peak = 800 * MiB, .memory_default = 256 * MiB, .memory_max = 1 * GiB, .psi = .{ .some_avg10 = 50 } }};
+    const p0 = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .instances = &insts });
+    try t.expectEqual(@as(usize, 1), p0.limits.len);
+    insts[0].memory_high = p0.limits[0].high;
+    try t.expect(insts[0].memory_high > 800 * MiB);
+    // 1 s later a calms down and r arrives needing a 200 MiB guarantee.
+    insts[0].psi = .{};
+    insts[0].memory_current = 100 * MiB;
+    const reqs = [_]gov.Request{.{ .id = "r", .memory_min = 200 * MiB, .memory_default = 256 * MiB }};
+    const snap: gov.Snapshot = .{ .now_ms = 1000, .budget = b, .instances = &insts, .requests = &reqs };
+    const p1 = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p1);
+    try t.expectEqual(@as(usize, 1), p1.admit.len);
+    try t.expectEqual(@as(u64, 200 * MiB), p1.admit[0].high);
+    try t.expectEqual(@as(usize, 1), p1.limits.len);
+    try t.expect(p1.limits[0].forced);
+    try t.expect(p1.limits[0].high < insts[0].memory_high);
+    try t.expectEqual(@as(u32, 1), p1.forced_decreases);
 }
