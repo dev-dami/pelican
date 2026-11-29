@@ -13,12 +13,12 @@ fi
 
 work="$(mktemp -d /tmp/pelican-c6-e2e.XXXXXX)"
 cg="/sys/fs/cgroup/pelican-test-c6-$$"
-rl_pid="" root_pid=""
+rl_pid="" root_pid="" cg_created=0
 cleanup() {
   [[ -n "$root_pid" ]] && kill "$root_pid" 2>/dev/null || true
   [[ -n "$rl_pid" ]] && kill "$rl_pid" 2>/dev/null || true
   sleep 0.2
-  if [[ -d "$cg" ]]; then
+  if [[ $cg_created -eq 1 && -d "$cg" ]]; then
     find "$cg" -depth -type d -exec rmdir {} \; 2>/dev/null || true
   fi
   rm -rf "$work"
@@ -28,7 +28,7 @@ trap cleanup EXIT
 # ---------------- root ----------------
 export PELICAN_RUN_DIR="$work/root/run" PELICAN_DATA_DIR="$work/root/data" PELICAN_CONFIG_DIR="$work/root/etc"
 # Keep any cgroup work away from the real /sys/fs/cgroup/pelican.
-if [[ -w /sys/fs/cgroup ]]; then mkdir -p "$cg"; export PELICAN_CGROUP_BASE="$cg"; fi
+if [[ -w /sys/fs/cgroup && ! -e "$cg" ]]; then mkdir "$cg"; cg_created=1; export PELICAN_CGROUP_BASE="$cg"; fi
 
 out="$("$PELICAN" status 2>&1)" && fail "status should fail with no daemon"
 [[ "$out" == *"daemon is not running"* ]] || fail "unfriendly message: $out"
@@ -83,6 +83,37 @@ root_pid=""
 [[ ! -e "$PELICAN_RUN_DIR/pelican.sock" && ! -e "$PELICAN_RUN_DIR/pelican.pid" ]] || fail "stale socket/pid after stop"
 grep -q "stopped" "$PELICAN_RUN_DIR/pelican.log" || fail "no graceful stop in log"
 
+stop_root() {
+  kill -TERM "$root_pid"
+  for _ in $(seq 50); do kill -0 "$root_pid" 2>/dev/null || break; sleep 0.1; done
+  kill -0 "$root_pid" 2>/dev/null && fail "daemon still running after SIGTERM"
+  root_pid=""
+}
+
+# Startup race: two concurrent starts give exactly one daemon (flock).
+set +e
+"$PELICAN" daemon >"$work/race1.out" 2>&1 & r1=$!
+"$PELICAN" daemon >"$work/race2.out" 2>&1 & r2=$!
+wait $r1; rc1=$?; wait $r2; rc2=$?
+set -e
+root_pid="$(cat "$PELICAN_RUN_DIR/pelican.pid")"
+(( (rc1 == 0) + (rc2 == 0) == 1 )) || fail "race: rc1=$rc1 rc2=$rc2 $(cat "$work"/race*.out)"
+cat "$work"/race*.out | grep -q "already running" || fail "race: loser did not say already running"
+"$PELICAN" status >/dev/null || fail "race: winner not serving"
+
+# Cleanup removes only the inode it bound: a file swapped in survives.
+mv "$PELICAN_RUN_DIR/pelican.sock" "$work/moved.sock"
+echo keep >"$PELICAN_RUN_DIR/pelican.sock"
+stop_root
+[[ "$(cat "$PELICAN_RUN_DIR/pelican.sock")" == keep ]] || fail "daemon unlinked a socket path it did not create"
+
+# A non-socket at the socket path is refused, not removed.
+set +e; ns="$("$PELICAN" daemon 2>&1)"; rc=$?; set -e
+[[ $rc -ne 0 ]] || { root_pid="$(cat "$PELICAN_RUN_DIR/pelican.pid")"; fail "started over a regular file"; }
+grep -q "not a socket" "$PELICAN_RUN_DIR/pelican.log" || fail "no 'not a socket' message: $ns"
+[[ -f "$PELICAN_RUN_DIR/pelican.sock" ]] || fail "regular file at socket path was removed"
+rm -f "$PELICAN_RUN_DIR/pelican.sock" "$work/moved.sock"
+
 # ---------------- rootless ----------------
 if ! command -v setpriv >/dev/null; then echo "skip rootless: no setpriv"; exit 0; fi
 rl="$work/rl"
@@ -104,8 +135,10 @@ st="$(as_nobody "$rl/pelican" status)" || fail "rootless status: $st"
 echo "$st"
 [[ "$st" == *"mode:    rootless"* ]] || fail "rootless mode"
 as_nobody "$rl/pelican" emit rl.ok | grep -q "seq=" || fail "rootless emit"
-# Root may connect (uid 0 passes the peer check).
-PELICAN_SOCKET="$rl/run/pelican/pelican.sock" "$PELICAN" status >/dev/null || fail "root to rootless daemon"
+# The client trusts only a daemon running as root or as itself: root refuses
+# to talk to a daemon owned by uid 65534 (SO_PEERCRED, before any request).
+set +e; ur="$(PELICAN_SOCKET="$rl/run/pelican/pelican.sock" "$PELICAN" status 2>&1)"; rc=$?; set -e
+[[ $rc -ne 0 && "$ur" == *"runs as another user"* ]] || fail "root client trusted a uid-65534 daemon: $ur"
 kill -TERM "$rl_pid"
 for _ in $(seq 50); do kill -0 "$rl_pid" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$rl_pid" 2>/dev/null && fail "rootless daemon still running"
