@@ -1,0 +1,572 @@
+//! In-process test: starts the server on a temp socket with a fake backend
+//! in a thread, then talks to it over the real unix socket.
+const std = @import("std");
+const linux = std.os.linux;
+const protocol = @import("../protocol/root.zig");
+const be = @import("backend.zig");
+const server = @import("server.zig");
+const daemon = @import("root.zig");
+
+const testing = std.testing;
+
+const Fake = struct {
+    names: std.ArrayList([]const u8) = .empty,
+    gpa: std.mem.Allocator,
+    seq: u64 = 100,
+    shut: bool = false,
+    last_pid: i32 = 0,
+    last_caller_uid: u32 = 0,
+
+    const vt: be.Backend.VTable = .{
+        .list = list,
+        .spawn = spawn,
+        .exec = exec,
+        .read = read,
+        .write = write,
+        .lifecycle = lifecycle,
+        .emit = emit,
+        .status = status,
+        .reload = reload,
+        .tick = tick,
+        .shutdown = shutdown,
+    };
+    fn me(p: *anyopaque) *Fake {
+        return @ptrCast(@alignCast(p));
+    }
+    fn list(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const be.InstanceRow) {
+        const self = me(p);
+        const rows = a.alloc(be.InstanceRow, self.names.items.len) catch unreachable;
+        for (self.names.items, 0..) |n, i| rows[i] = .{ .name = n, .state = "active", .memory_max = 256 << 20, .memory_current = 1 << 20, .last_active_ms = 1 };
+        return .{ .ok = rows };
+    }
+    fn spawn(p: *anyopaque, a: std.mem.Allocator, s: be.SpawnSpec) be.Outcome(be.InstanceRow) {
+        _ = a;
+        const self = me(p);
+        for (self.names.items) |n| if (std.mem.eql(u8, n, s.name)) return be.fail(be.InstanceRow, protocol.code.exists, "exists");
+        self.names.append(self.gpa, self.gpa.dupe(u8, s.name) catch unreachable) catch unreachable;
+        return .{ .ok = .{ .name = s.name, .state = "created", .memory_max = s.memory_max orelse 0 } };
+    }
+    fn exec(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
+        _ = name;
+        const self = me(p);
+        self.last_caller_uid = caller.uid;
+        if (std.mem.eql(u8, argv[0], "@orphan")) return orphan(a);
+        // Real host process with pipes: exercises the streaming path.
+        const child = std.process.spawn(testing.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.ExecHandle, a, "fake", "spawn", e);
+        self.last_pid = child.id.?;
+        const pfd = linux.pidfd_open(child.id.?, 0);
+        return .{ .ok = .{ .stdout_fd = child.stdout.?.handle, .stderr_fd = child.stderr.?.handle, .pidfd = @intCast(pfd) } };
+    }
+    /// A pidfd for a process that is not our child: waitid gives ECHILD.
+    fn orphan(a: std.mem.Allocator) be.Outcome(be.ExecHandle) {
+        var child = std.process.spawn(testing.io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 0.3 >/dev/null & echo $!" }, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore }) catch |e| return be.fromError(be.ExecHandle, a, "fake", "spawn", e);
+        var buf: [32]u8 = undefined;
+        const n = linux.read(child.stdout.?.handle, &buf, buf.len);
+        _ = child.wait(testing.io) catch {};
+        if (linux.errno(n) != .SUCCESS) return be.fail(be.ExecHandle, "internal", "no pid");
+        const pid = std.fmt.parseInt(i32, std.mem.trim(u8, buf[0..n], " \n"), 10) catch return be.fail(be.ExecHandle, "internal", "no pid");
+        const pfd = linux.pidfd_open(pid, 0);
+        return .{ .ok = .{ .pidfd = @intCast(pfd) } };
+    }
+    fn read(p: *anyopaque, a: std.mem.Allocator, n: []const u8, path: []const u8, off: u64, max: usize) be.Outcome(be.ReadResult) {
+        _ = p;
+        _ = n;
+        _ = path;
+        _ = off;
+        _ = max;
+        return be.fromError(be.ReadResult, a, "instance", "read", error.NotImplemented);
+    }
+    fn write(p: *anyopaque, a: std.mem.Allocator, n: []const u8, path: []const u8, d: []const u8, ap: bool) be.Outcome(u64) {
+        _ = p;
+        _ = a;
+        _ = n;
+        _ = path;
+        _ = ap;
+        return .{ .ok = d.len };
+    }
+    fn lifecycle(p: *anyopaque, a: std.mem.Allocator, n: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
+        _ = p;
+        _ = a;
+        _ = n;
+        return .{ .ok = @tagName(op) };
+    }
+    fn emit(p: *anyopaque, a: std.mem.Allocator, t: []const u8, s: []const u8, pl: ?std.json.Value) be.Outcome(be.EmitResult) {
+        _ = a;
+        _ = t;
+        _ = s;
+        _ = pl;
+        const self = me(p);
+        self.seq += 1;
+        return .{ .ok = .{ .seq = self.seq, .durable = false } };
+    }
+    fn status(p: *anyopaque, a: std.mem.Allocator) be.Outcome(be.Status) {
+        _ = a;
+        const self = me(p);
+        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len) } };
+    }
+    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome(void) {
+        _ = p;
+        return be.fromError(void, a, "config", "reload", error.NotImplemented);
+    }
+    fn tick(p: *anyopaque, a: std.mem.Allocator) void {
+        _ = p;
+        _ = a;
+    }
+    fn shutdown(p: *anyopaque, a: std.mem.Allocator) void {
+        _ = a;
+        me(p).shut = true;
+    }
+};
+
+/// Blocking test client over a raw fd.
+const Conn = struct {
+    fd: i32,
+    lb: protocol.LineBuffer = .{},
+    arena: std.heap.ArenaAllocator,
+    next: u64 = 1,
+
+    fn open(path: []const u8) !Conn {
+        const fd = try daemon.connectUnix(path);
+        // A test must fail, never hang: reads give up after 5 s.
+        const tv: linux.timeval = .{ .sec = 5, .usec = 0 };
+        _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
+        return .{ .fd = fd, .arena = .init(testing.allocator) };
+    }
+    fn close(self: *Conn) void {
+        _ = linux.close(self.fd);
+        self.lb.deinit(testing.allocator);
+        self.arena.deinit();
+    }
+    fn sendRaw(self: *Conn, bytes: []const u8) void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const r = linux.sendto(self.fd, bytes[off..].ptr, bytes.len - off, linux.MSG.NOSIGNAL, null, 0);
+            if (linux.errno(r) != .SUCCESS) return;
+            off += r;
+        }
+    }
+    fn send(self: *Conn, method: protocol.Method, params: ?std.json.Value) !u64 {
+        const id = self.next;
+        self.next += 1;
+        const line = try protocol.encodeAlloc(self.arena.allocator(), .{ .request = .{ .id = id, .method = method, .params = params } });
+        self.sendRaw(line);
+        return id;
+    }
+    fn recv(self: *Conn) !protocol.Message {
+        while (true) {
+            if (try self.lb.nextLine()) |line| return protocol.decode(self.arena.allocator(), line);
+            const room = try self.lb.writable(testing.allocator, 4096);
+            const r = linux.read(self.fd, room.ptr, room.len);
+            if (linux.errno(r) != .SUCCESS or r == 0) return error.Closed;
+            self.lb.commit(r);
+        }
+    }
+    fn call(self: *Conn, method: protocol.Method, params: ?std.json.Value) !protocol.Response {
+        const id = try self.send(method, params);
+        const m = try self.recv();
+        try testing.expectEqual(id, m.response.id);
+        return m.response;
+    }
+    fn obj(self: *Conn) protocol.Obj {
+        return protocol.Obj.init(self.arena.allocator());
+    }
+};
+
+fn serve(srv: *server.Server) void {
+    srv.run() catch {};
+}
+
+/// A server on a socket in a private temp run dir, running in a thread.
+const Harness = struct {
+    dir: []const u8,
+    dfd: i32,
+    lock_fd: i32,
+    bound: daemon.rundir.Bound,
+    sock: []const u8,
+    fake: Fake,
+    srv: server.Server,
+    th: ?std.Thread = null,
+    arena: std.heap.ArenaAllocator,
+
+    fn start(opts: server.Options) !*Harness {
+        const gpa = testing.allocator;
+        const h = try gpa.create(Harness);
+        errdefer gpa.destroy(h);
+        h.arena = .init(gpa);
+        const a = h.arena.allocator();
+        h.dir = try std.fmt.allocPrint(a, "/tmp/pelican-c6-ip-{d}-{d}", .{ linux.getpid(), @import("loop.zig").nowMs() });
+        h.dfd = try daemon.rundir.openRunDir(testing.io, h.dir, 0o700, null);
+        h.lock_fd = try daemon.rundir.lock(h.dfd);
+        h.bound = try daemon.rundir.bindSocket(h.dfd, 0o600, null);
+        h.sock = try std.fs.path.join(a, &.{ h.dir, daemon.rundir.sock_name });
+        h.fake = .{ .gpa = gpa };
+        var o = opts;
+        o.listen_fd = h.bound.listen_fd;
+        o.socket_path = h.sock;
+        h.srv = try server.Server.init(gpa, .{ .ptr = &h.fake, .vt = &Fake.vt }, o);
+        h.th = try std.Thread.spawn(.{}, serve, .{&h.srv});
+        return h;
+    }
+
+    /// Stops the server (via a shutdown request) and frees everything.
+    fn stop(h: *Harness) void {
+        const gpa = testing.allocator;
+        if (h.th) |th| {
+            if (Conn.open(h.sock)) |c0| {
+                var c = c0;
+                defer c.close();
+                var hp = c.obj();
+                hp.int(c.arena.allocator(), "version", protocol.version) catch {};
+                _ = c.call(.hello, hp.value()) catch {};
+                _ = c.call(.shutdown, null) catch {};
+            } else |_| h.srv.requestStop();
+            th.join();
+        }
+        h.srv.deinit();
+        _ = linux.close(h.bound.listen_fd);
+        _ = linux.close(h.lock_fd);
+        _ = linux.close(h.dfd);
+        std.Io.Dir.cwd().deleteTree(testing.io, h.dir) catch {};
+        for (h.fake.names.items) |n| gpa.free(n);
+        h.fake.names.deinit(gpa);
+        h.arena.deinit();
+        gpa.destroy(h);
+    }
+
+    /// Connect and complete the handshake.
+    fn client(h: *Harness) !Conn {
+        var c = try Conn.open(h.sock);
+        errdefer c.close();
+        var hp = c.obj();
+        try hp.int(c.arena.allocator(), "version", protocol.version);
+        const r = try c.call(.hello, hp.value());
+        if (r.@"error" != null) return error.HelloFailed;
+        return c;
+    }
+};
+
+test "in-process daemon: handshake, ping, list, emit, await, exec, errors" {
+    const gpa = testing.allocator;
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    var stopped = false;
+    defer if (!stopped) hs.stop();
+    const sock = hs.sock;
+
+
+    var c = try Conn.open(sock);
+    defer c.close();
+    const a = c.arena.allocator();
+
+    // Before hello: refused.
+    const pre = try c.call(.ping, null);
+    try testing.expectEqualStrings(protocol.code.handshake_required, pre.@"error".?.code);
+    // Handshake.
+    var h = c.obj();
+    try h.int(a, "version", protocol.version);
+    const hello = try c.call(.hello, h.value());
+    try testing.expectEqual(@as(u64, protocol.version), protocol.getU64(hello.result, "version").?);
+    // Ping.
+    try testing.expect(protocol.getBool((try c.call(.ping, null)).result, "pong").?);
+    // List (empty), spawn, list again.
+    const l0 = try c.call(.list, null);
+    try testing.expectEqual(@as(usize, 0), protocol.getField(l0.result, "instances").?.array.items.len);
+    var sp = c.obj();
+    try sp.str(a, "name", "web");
+    try sp.int(a, "memory_max", 256 << 20);
+    _ = (try c.call(.spawn, sp.value())).result.?;
+    const l1 = try c.call(.list, null);
+    const rows = protocol.getField(l1.result, "instances").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("web", protocol.getStr(rows[0], "name").?);
+    // Duplicate spawn -> error with code.
+    try testing.expectEqualStrings("exists", (try c.call(.spawn, sp.value())).@"error".?.code);
+    // Module stub -> clear not_implemented.
+    const rd = c.obj();
+    var rdp = rd;
+    try rdp.str(a, "name", "web");
+    try rdp.str(a, "path", "x");
+    const rr = try c.call(.read, rdp.value());
+    try testing.expectEqualStrings("not_implemented", rr.@"error".?.code);
+    try testing.expect(std.mem.indexOf(u8, rr.@"error".?.message, "instance") != null);
+
+    // Await on a second connection, emit from the first.
+    var w = try Conn.open(sock);
+    defer w.close();
+    const wa = w.arena.allocator();
+    var wh = w.obj();
+    try wh.int(wa, "version", protocol.version);
+    _ = try w.call(.hello, wh.value());
+    var aw = w.obj();
+    try aw.str(wa, "topic", "review.*");
+    try aw.int(wa, "count", 2);
+    try aw.int(wa, "timeout_ms", 5000);
+    const await_id = try w.send(.await, aw.value());
+    _ = try w.call(.ping, null); // ensures the await is registered first
+    for ([_][]const u8{ "review.failed", "other.topic", "review.passed" }) |t| {
+        var em = c.obj();
+        try em.str(a, "topic", t);
+        try em.put(a, "payload", .{ .integer = 7 });
+        const er = try c.call(.emit, em.value());
+        try testing.expect(protocol.getU64(er.result, "seq").? > 100);
+    }
+    const e1 = try w.recv();
+    try testing.expectEqualStrings("review.failed", e1.event.topic);
+    try testing.expectEqual(await_id, e1.event.id);
+    try testing.expectEqual(@as(i64, 7), e1.event.payload.?.integer);
+    const e2 = try w.recv();
+    try testing.expectEqualStrings("review.passed", e2.event.topic);
+    const done = try w.recv();
+    try testing.expectEqual(await_id, done.response.id);
+    try testing.expectEqual(@as(u64, 2), protocol.getU64(done.response.result, "events").?);
+    try testing.expectEqual(false, protocol.getBool(done.response.result, "timed_out").?);
+    // Await timeout.
+    var at = w.obj();
+    try at.str(wa, "topic", "never");
+    try at.int(wa, "timeout_ms", 100);
+    const to = try w.call(.await, at.value());
+    try testing.expect(protocol.getBool(to.result, "timed_out").?);
+
+    // Exec streams stdout/stderr and the exit code.
+    var ex = c.obj();
+    try ex.str(a, "name", "web");
+    var argv = std.json.Array.init(a);
+    for ([_][]const u8{ "/bin/sh", "-c", "printf out; printf err >&2; exit 3" }) |s| try argv.append(.{ .string = s });
+    try ex.put(a, "argv", .{ .array = argv });
+    const xid = try c.send(.exec, ex.value());
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var errb: std.ArrayList(u8) = .empty;
+    defer errb.deinit(gpa);
+    const code = while (true) {
+        const m = try c.recv();
+        switch (m) {
+            .chunk => |ch| try (if (ch.stream == .stdout) &out else &errb).appendSlice(gpa, ch.data),
+            .response => |r| {
+                try testing.expectEqual(xid, r.id);
+                break protocol.getU64(r.result, "exit_code").?;
+            },
+            else => return error.Unexpected,
+        }
+    };
+    try testing.expectEqual(@as(u64, 3), code);
+    try testing.expectEqualStrings("out", out.items);
+    try testing.expectEqualStrings("err", errb.items);
+
+    // Bad JSON and version mismatch get coded errors.
+    c.sendRaw("this is not json\n");
+    try testing.expectEqualStrings("bad_request", (try c.recv()).response.@"error".?.code);
+    var bad = try Conn.open(sock);
+    defer bad.close();
+    bad.sendRaw("{\"v\":99,\"id\":5,\"method\":\"hello\"}\n");
+    const vm = (try bad.recv()).response;
+    try testing.expectEqual(@as(u64, 5), vm.id);
+    try testing.expectEqualStrings("version_mismatch", vm.@"error".?.code);
+    try testing.expectError(error.Closed, bad.recv());
+
+    // Oversized line: error then close.
+    var big = try Conn.open(sock);
+    defer big.close();
+    const junk = try gpa.alloc(u8, protocol.max_line + 10);
+    defer gpa.free(junk);
+    @memset(junk, 'a');
+    big.sendRaw(junk);
+    try testing.expectEqualStrings("line_too_long", (try big.recv()).response.@"error".?.code);
+
+    // Graceful shutdown.
+    const sd = try c.call(.shutdown, null);
+    try testing.expect(protocol.getBool(sd.result, "stopping").?);
+    hs.th.?.join();
+    hs.th = null;
+    try testing.expect(hs.fake.shut);
+    stopped = true;
+    hs.stop();
+}
+
+fn awaitParams(c: *Conn, topic: []const u8) !std.json.Value {
+    const a = c.arena.allocator();
+    var o = c.obj();
+    try o.str(a, "topic", topic);
+    try o.int(a, "timeout_ms", 10_000);
+    return o.value();
+}
+
+test "in-process daemon: duplicate in-flight ids are rejected, waiter caps hold" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .max_waiters_per_conn = 2, .max_waiters = 3 });
+    defer hs.stop();
+    // Two awaits with the same id: a connection-level (id 0) error, then
+    // the connection is closed.
+    var x = try hs.client();
+    defer x.close();
+    const id = try x.send(.await, try awaitParams(&x, "x.one"));
+    x.next = id; // reuse the id on purpose
+    _ = try x.send(.await, try awaitParams(&x, "x.two"));
+    const dup = (try x.recv()).response;
+    try testing.expectEqual(@as(u64, 0), dup.id);
+    try testing.expectEqualStrings(protocol.code.bad_request, dup.@"error".?.code);
+    try testing.expect(std.mem.indexOf(u8, dup.@"error".?.message, "in flight") != null);
+    try testing.expectError(error.Closed, x.recv());
+    // id 0 and a missing id are refused at connection level.
+    var z = try hs.client();
+    defer z.close();
+    z.sendRaw("{\"v\":1,\"id\":0,\"method\":\"ping\"}\n{\"v\":1,\"method\":\"ping\"}\n");
+    for (0..2) |_| {
+        const r = (try z.recv()).response;
+        try testing.expectEqual(@as(u64, 0), r.id);
+        try testing.expectEqualStrings(protocol.code.bad_request, r.@"error".?.code);
+    }
+    var c = try hs.client();
+    defer c.close();
+    _ = try c.send(.await, try awaitParams(&c, "x.one"));
+    // Second await (fresh id) fits, third hits the per-connection cap.
+    _ = try c.send(.await, try awaitParams(&c, "x.two"));
+    const over = try c.call(.await, try awaitParams(&c, "x.three"));
+    try testing.expectEqualStrings(protocol.code.limit_reached, over.@"error".?.code);
+    // Global cap: another connection gets one, then busy.
+    var d = try hs.client();
+    defer d.close();
+    _ = try d.send(.await, try awaitParams(&d, "y.one"));
+    const busy = try d.call(.await, try awaitParams(&d, "y.two"));
+    try testing.expectEqualStrings(protocol.code.busy, busy.@"error".?.code);
+}
+
+test "in-process daemon: unfinished request times out; buffer budget and output cap drop the client" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .body_timeout_ms = 200, .max_buffered = 256 << 10, .max_out = 200, .sndbuf = 4096 });
+    defer hs.stop();
+    // Partial line, never finished: timeout error, then closed.
+    var c = try hs.client();
+    defer c.close();
+    c.sendRaw("{\"v\":1,\"id\":9,\"meth");
+    const to = (try c.recv()).response;
+    try testing.expectEqualStrings(protocol.code.timeout, to.@"error".?.code);
+    try testing.expectError(error.Closed, c.recv());
+    // Raw body promised but never sent: same, answered on the write's id.
+    var r = try hs.client();
+    defer r.close();
+    r.sendRaw("{\"v\":1,\"id\":4,\"method\":\"write\",\"params\":{\"name\":\"w\",\"path\":\"f\",\"raw_len\":100}}\nabc");
+    const rto = (try r.recv()).response;
+    try testing.expectEqual(@as(u64, 4), rto.id);
+    try testing.expectEqualStrings(protocol.code.timeout, rto.@"error".?.code);
+    // More unparsed input than the global budget: busy, then closed.
+    var b = try hs.client();
+    defer b.close();
+    const big = try testing.allocator.alloc(u8, 300 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, ' ');
+    b.sendRaw("{\"v\":1,\"id\":5,\"method\":\"write\",\"params\":{\"name\":\"w\",\"path\":\"f\",\"raw_len\":1000000}}\n");
+    b.sendRaw(big);
+    try testing.expectEqualStrings(protocol.code.busy, (try b.recv()).response.@"error".?.code);
+    try testing.expectError(error.Closed, b.recv());
+    // A client that never reads: once the kernel buffer is full, the
+    // encoded backlog passes max_out (200 bytes) and the client is dropped
+    // instead of its buffer growing.
+    var s = try hs.client();
+    defer s.close();
+    const n_req = 3000;
+    var reqs: std.ArrayList(u8) = .empty;
+    defer reqs.deinit(testing.allocator);
+    for (0..n_req) |i| try reqs.print(testing.allocator, "{{\"v\":1,\"id\":{d},\"method\":\"status\"}}\n", .{i + 10});
+    s.sendRaw(reqs.items);
+    var got: usize = 0;
+    while (got < n_req) {
+        _ = s.recv() catch break;
+        got += 1;
+    }
+    if (got >= n_req) std.debug.print("output cap: all {d} replies arrived; client not dropped\n", .{got});
+    try testing.expect(got < n_req);
+}
+
+fn gone(pid: i32) bool {
+    // ESRCH only once the process is reaped (a zombie still exists).
+    return linux.errno(linux.kill(pid, @enumFromInt(0))) == .SRCH;
+}
+
+fn waitGone(pid: i32, ms: i64) bool {
+    const until = @import("loop.zig").nowMs() + ms;
+    while (@import("loop.zig").nowMs() < until) {
+        if (gone(pid)) return true;
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
+    return gone(pid);
+}
+
+fn execParams(c: *Conn, argv: []const []const u8) !std.json.Value {
+    const a = c.arena.allocator();
+    var o = c.obj();
+    try o.str(a, "name", "web");
+    var arr = std.json.Array.init(a);
+    for (argv) |s| try arr.append(.{ .string = s });
+    try o.put(a, "argv", .{ .array = arr });
+    return o.value();
+}
+
+test "in-process daemon: exec cancelled by disconnect is killed and reaped" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    _ = try c.send(.exec, try execParams(&c, &.{ "/bin/sleep", "30" }));
+    _ = try c.call(.ping, null); // exec registered
+    const pid = hs.fake.last_pid;
+    try testing.expect(pid > 0);
+    try testing.expectEqual(linux.geteuid(), hs.fake.last_caller_uid);
+    c.close();
+    if (!waitGone(pid, 3000)) {
+        _ = linux.kill(pid, .KILL);
+        return error.ChildLeaked;
+    }
+}
+
+test "in-process daemon: exec registration failure kills and reaps; wait error is an error" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() } });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    hs.srv.fail_watch = true;
+    const r = try c.call(.exec, try execParams(&c, &.{ "/bin/sleep", "30" }));
+    hs.srv.fail_watch = false;
+    try testing.expectEqualStrings(protocol.code.internal, r.@"error".?.code);
+    const pid = hs.fake.last_pid;
+    if (!gone(pid)) {
+        _ = linux.kill(pid, .KILL);
+        return error.ChildLeaked;
+    }
+    // A pidfd whose process is not our child: waitid fails (ECHILD); the
+    // answer is an error, never an exit_code.
+    const o = try c.call(.exec, try execParams(&c, &.{"@orphan"}));
+    try testing.expect(o.@"error" != null);
+    try testing.expect(std.mem.indexOf(u8, o.@"error".?.message, "exit status") != null);
+}
+
+test "in-process daemon: connection cap before allocation, handshake and idle deadlines" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .max_conns = 2, .max_accepts_per_turn = 1, .handshake_timeout_ms = 200, .idle_timeout_ms = 300, .tick_ms = 50 });
+    defer hs.stop();
+    var a1 = try hs.client();
+    defer a1.close();
+    var a2 = try hs.client();
+    // Third: busy at connection level, then closed.
+    var a3 = try Conn.open(hs.sock);
+    defer a3.close();
+    const b = (try a3.recv()).response;
+    try testing.expectEqual(@as(u64, 0), b.id);
+    try testing.expectEqualStrings(protocol.code.busy, b.@"error".?.code);
+    try testing.expectError(error.Closed, a3.recv());
+    a2.close();
+    // a1 stays busy with an await longer than the idle timeout: kept.
+    var ap = a1.obj();
+    try ap.str(a1.arena.allocator(), "topic", "never");
+    try ap.int(a1.arena.allocator(), "timeout_ms", 500);
+    const awr = try a1.call(.await, ap.value());
+    try testing.expect(protocol.getBool(awr.result, "timed_out").?);
+    // a1, now idle: closed (its last input is older than idle_timeout_ms).
+    const idle = (try a1.recv()).response;
+    try testing.expectEqual(@as(u64, 0), idle.id);
+    try testing.expect(std.mem.indexOf(u8, idle.@"error".?.message, "idle") != null);
+    try testing.expectError(error.Closed, a1.recv());
+    // Silent new connection: handshake deadline.
+    var s = try Conn.open(hs.sock);
+    defer s.close();
+    const hs_to = (try s.recv()).response;
+    try testing.expectEqual(@as(u64, 0), hs_to.id);
+    try testing.expectEqualStrings(protocol.code.timeout, hs_to.@"error".?.code);
+    try testing.expectError(error.Closed, s.recv());
+}

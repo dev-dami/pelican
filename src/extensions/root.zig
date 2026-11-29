@@ -1,18 +1,56 @@
-//! extensions: hook host (§6). v0.1 ships Portable (external executable over
-//! the versioned JSON-lines protocol) and Declarative (config). Native is
-//! later; the struct below is internal and never an external ABI.
+//! extensions: hook host (§6). v0.1 ships Portable (an external executable
+//! speaking versioned JSON lines on stdin/stdout, docs/EXTENSIONS.md) and
+//! Declarative (`[policies.*]` and the `[actions]` glue). Native is later;
+//! the `Extension` struct below is internal and never an external ABI.
+//!
+//! Daemon use:
+//!   var host = extensions.Host.init(gpa, .{ .log = log_writer });
+//!   try host.loadAll(io, config_dir);          // start + handshake
+//!   host.dispatchEvent(ev);                    // fire and forget
+//!   const o = try host.callHook(arena, .on_spawn, .{ .instance = .{ .id = id, .name = name } });
+//!   host.pump(0);                              // from the loop, when pollFds are readable or on a tick
+//!   for (try host.takeEvents(arena)) |e| ...   // events emitted by extensions
+//!   const plans = try extensions.planEvent(&dispatcher, host.policies, arena, ev);
 const std = @import("std");
 const events = @import("../events/root.zig");
 
+const host = @import("host.zig");
+const extconfig = @import("extconfig.zig");
+const declarative = @import("declarative.zig");
+const portable = @import("portable.zig");
+
+pub const Host = host.Host;
+pub const Options = host.Options;
+pub const Info = host.Info;
+pub const InstanceRef = host.InstanceRef;
+pub const HookInput = host.HookInput;
+pub const HookKind = host.HookKind;
+pub const State = host.State;
+pub const Outcome = host.Outcome;
+pub const Manifest = host.Manifest;
+pub const Error = host.Error;
+
+pub const ExtConfig = extconfig.ExtConfig;
+pub const PolicyConfig = extconfig.PolicyConfig;
+pub const Parsed = extconfig.Parsed;
+pub const Diag = extconfig.Diag;
+/// Parse `[extensions.*]`/`[policies.*]` from one TOML text.
+pub const parseConfig = extconfig.parse;
+/// Read pelican.toml and extensions.d/*.toml from a config dir.
+pub const loadConfig = extconfig.load;
+
+/// `[actions]` glue: dispatcher.match, then policies on each plan.
+pub const planEvent = declarative.planEvent;
+
+/// Wire protocol version (`"pelican":1`).
+pub const protocol_version = portable.protocol_version;
+
 pub const Kind = enum { native, portable, declarative };
 
-pub const Error = error{ NotImplemented, LoadFailed, VersionMismatch, OutOfMemory };
-
-/// Opaque per-hook context; filled in by the daemon.
+/// Opaque per-hook context; filled in by the daemon (native, later).
 pub const Context = opaque {};
-/// Instance handle passed to lifecycle hooks (instance id).
-pub const InstanceRef = struct { id: []const u8 };
 
+/// Native extensions (later). Internal only, never an external ABI.
 pub const Extension = struct {
     name: []const u8,
     version: u32,
@@ -25,48 +63,13 @@ pub const Extension = struct {
     on_unload: ?*const fn () void = null,
 };
 
-/// Portable extension manifest: `<config_dir>/extensions/<name>.toml`.
-pub const Manifest = struct {
-    name: []const u8,
-    /// Executable started by the daemon; speaks protocol on stdin/stdout.
-    exec: []const []const u8,
-    /// Topics forwarded to it.
-    subscribe: []const []const u8 = &.{},
-};
-
-pub const Host = struct {
-    gpa: std.mem.Allocator,
-
-    pub fn init(gpa: std.mem.Allocator) Host {
-        return .{ .gpa = gpa };
-    }
-
-    pub fn deinit(self: *Host) void {
-        _ = self;
-    }
-
-    /// Start a portable extension. Stub.
-    pub fn loadPortable(self: *Host, io: std.Io, m: Manifest) Error!void {
-        _ = self;
-        _ = io;
-        _ = m;
-        return error.NotImplemented;
-    }
-
-    /// Deliver an event to every subscriber. Stub.
-    pub fn broadcast(self: *Host, ev: events.Event) Error!void {
-        _ = self;
-        _ = ev;
-        return error.NotImplemented;
-    }
-};
-
-test "host broadcast is a stub" {
-    var h = Host.init(std.testing.allocator);
-    defer h.deinit();
-    try std.testing.expectError(error.NotImplemented, h.broadcast(.{ .topic = "x" }));
-}
-
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("glob.zig");
+    _ = @import("extconfig.zig");
+    _ = @import("proc.zig");
+    _ = @import("portable.zig");
+    _ = @import("declarative.zig");
+    _ = @import("host.zig");
+    _ = @import("host_test.zig");
 }

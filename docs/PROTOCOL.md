@@ -1,0 +1,341 @@
+# Pelican wire protocol (v1)
+
+The client (`pelican <command>`), the daemon (`pelican daemon`) and portable
+extensions talk over a unix stream socket using JSON lines. Source of truth:
+`src/protocol/root.zig`; the server is `src/daemon/server.zig`.
+
+## Transport
+
+| Item | Value |
+| --- | --- |
+| Socket | `<run dir>/pelican.sock`. Root: `/run/pelican/pelican.sock`. Rootless: `$XDG_RUNTIME_DIR/pelican/pelican.sock` |
+| Overrides | `PELICAN_SOCKET` (client), `PELICAN_RUN_DIR` (both), `pelican daemon --run-dir` |
+| Socket mode | root: `0660`, group `pelican` if that group exists, else `0600`. Rootless: `0600` |
+| Peer check | `SO_PEERCRED` on accept. Allowed: uid 0, the daemon's own uid, primary gid `pelican`, or members of `pelican` in `/etc/group` |
+| Server check | The client reads `SO_PEERCRED` right after `connect` and sends nothing unless the daemon runs as uid 0 or as the client's own euid |
+| Framing | One JSON object per line, UTF-8, ending in `\n` (`\r\n` accepted) |
+| Max line | 1 MiB (`max_line`), counting the `\n`. A longer line gets `line_too_long`, then the daemon closes the connection |
+| Max binary per message | 512 KiB (`max_data`) of raw bytes, base64-encoded on the wire |
+| Max raw write body | 16 MiB (`max_raw`) |
+
+Every message carries `"v": 1`. Each request has a client-chosen `id`
+(a positive integer), which the daemon echoes in the response and in every
+event or chunk it streams for that request. `id` 0 is reserved for
+connection-level errors from the daemon: a request with a missing or zero
+`id` gets a `bad_request` error with `id: 0`. Requests on one connection may
+be pipelined. Streaming requests (`exec`, `await`) stay open while other
+requests on the same connection are answered. Replies may arrive in any
+order; match them by `id`. Reusing an `id` still in flight on the connection
+(an open `await` or `exec`) is a protocol violation: the daemon sends a
+`bad_request` error with `id: 0`, then closes the connection.
+
+### Limits
+
+| Limit | Value | When exceeded |
+| --- | --- | --- |
+| Unfinished request line or raw body | 30 s from its first byte | `timeout` error, connection closed |
+| Bytes buffered across all connections (unparsed input + unsent output) | 64 MiB | input side: `busy`, connection closed; output side: slow client dropped |
+| Unsent output per connection (checked after encoding each message) | 8 MiB | client dropped |
+| Open `await`s per connection / in total | 64 / 4096 | `limit_reached` / `busy` |
+| Running `exec`s per connection | 16 | `limit_reached` |
+| Connections | 128, checked before anything is allocated for the new one | `busy` (id 0), connection closed |
+| Accepts per loop turn | 32 (the rest are accepted on the next turn) | - |
+| `hello` after connecting | 5 s | `timeout` (id 0), connection closed |
+| Idle connection (no input, no open `await`/`exec`) | 60 s | `timeout` (id 0), connection closed |
+
+What stays synchronous on the daemon's single loop: workspace `read`/`write`
+(bounded by `max_data` / `max_raw`, opened `O_NONBLOCK`, regular files only,
+so a FIFO or device can never block it), journal appends, checkpoint files,
+cgroup file writes and config reloads. These are small local file operations;
+a slow disk slows every client while one runs.
+
+## Message kinds
+
+A message's kind depends on which key it has:
+
+| Kind | Direction | Key | Shape |
+| --- | --- | --- | --- |
+| request | client to daemon | `method` | `{"v":1,"id":7,"method":"spawn","params":{...}}` |
+| response (ok) | daemon to client | `result` | `{"v":1,"id":7,"result":{...}}` |
+| response (error) | daemon to client | `error` | `{"v":1,"id":7,"error":{"code":"not_found","message":"..."}}` |
+| event | daemon to client | `event` | `{"v":1,"id":7,"event":{"topic":"t","source":"","seq":3,"payload":...}}` |
+| chunk | daemon to client | `chunk` | `{"v":1,"id":7,"chunk":{"stream":"stdout","data":"aGkK"}}` |
+
+`params` is optional and, when present, must be an object. Each request gets
+exactly one final response. Events and chunks for that request come before it.
+
+## Handshake
+
+`hello` must be the first request on a connection. Any other request before it
+gets `handshake_required`.
+
+```
+> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.1.0-dev"}}
+< {"v":1,"id":1,"result":{"server":"pelican 0.1.0-dev","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
+```
+
+There are two kinds of version mismatch, and in both the daemon answers and
+then closes the connection:
+
+```
+> {"v":2,"id":1,"method":"hello"}
+< {"v":1,"id":1,"error":{"code":"version_mismatch","message":"peer speaks protocol v2, this side speaks v1; upgrade the older side"}}
+> {"v":1,"id":1,"method":"hello","params":{"version":2}}
+< {"v":1,"id":1,"error":{"code":"version_mismatch","message":"client speaks protocol v2, daemon speaks v1; use matching pelican client and daemon versions"}}
+```
+
+## Errors
+
+`error.code` is stable and machine-readable. `error.message` is for people.
+An error for a line whose id could not be read uses `id: 0`.
+
+| Code | Meaning |
+| --- | --- |
+| `bad_request` | Not JSON, not an object, missing `v`, or a malformed field |
+| `bad_params` | Missing or invalid params (name, path, topic, size...) |
+| `unknown_method` | No such method |
+| `version_mismatch` | Different protocol version (connection closed) |
+| `handshake_required` | Request sent before `hello` |
+| `line_too_long` | Line over `max_line` (connection closed) |
+| `not_found` | No such instance or file |
+| `exists` | Instance name already taken |
+| `not_implemented` | The module that serves this is not built yet. The message names the module, e.g. `instance: register is not implemented yet in this build` |
+| `invalid_state` | Lifecycle move not allowed now (e.g. exec on an evicted instance) |
+| `limit_reached` | Budget, instance count or queue limit hit |
+| `too_large` | Payload over a limit |
+| `permission_denied` | Peer not allowed (id 0, connection closed) or the module was refused access |
+| `busy` | Too many connections |
+| `unsupported` | Not possible on this host or build (e.g. `exec` while the isolation rung is unknown) |
+| `timeout` | Handshake, idle or unfinished-request deadline passed (connection closed) |
+| `shutting_down` | Daemon is stopping. Pending awaits and execs end with this |
+| `internal` | Anything else, e.g. out of memory |
+
+The CLI prints `pelican <cmd>: <message> (<code>)`. It exits with 2 for
+`not_implemented` and 1 for any other error.
+
+## Methods
+
+Wire names match the CLI words. `config.reload` is the one name with a dot.
+Sizes are in bytes and durations in milliseconds.
+
+### ping
+
+```
+> {"v":1,"id":2,"method":"ping"}
+< {"v":1,"id":2,"result":{"pong":true,"uptime_ms":5021}}
+```
+
+### status
+
+```
+> {"v":1,"id":3,"method":"status"}
+< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.1.0-dev","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
+   "mode":"root","rung":"full","budget":6442450944,"used":73400320,"active":1,"total":3,"data_dir":"/var/lib/pelican",
+   "degraded":["store: journal unavailable (not implemented); events are not durable"]}}
+```
+
+`degraded` lists modules that are stubs or failed at startup. The daemon keeps
+running without them.
+
+### list
+
+```
+> {"v":1,"id":4,"method":"list"}
+< {"v":1,"id":4,"result":{"instances":[{"name":"web","state":"active","image":"base","memory_current":1048576,"memory_max":268435456,"last_active_ms":1764427000000}]}}
+```
+
+States: `created active idle awaiting evicted destroyed`. `last_active_ms` is
+wall-clock milliseconds since the epoch, and 0 means never active.
+
+### spawn
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `name` | string | required, `[a-z0-9-]{1,63}` |
+| `image` | string | optional image name |
+| `memory_max` | int | bytes; default `instance.memory_default`, must lie within `instance.memory_min`..`memory_max` |
+| `cpu_weight` | int | 1..10000 |
+| `argv` | string[] | optional; when given, the instance is launched and its state becomes `active` |
+
+```
+> {"v":1,"id":5,"method":"spawn","params":{"name":"web","memory_max":268435456,"argv":["sleep","600"]}}
+< {"v":1,"id":5,"result":{"name":"web","state":"active","image":"","memory_current":0,"memory_max":268435456,"last_active_ms":1764427000000}}
+```
+
+### exec (streamed)
+
+Runs `argv` inside a running instance. The daemon streams `chunk` messages as
+output arrives, then sends the exit code. Exec fails closed:
+
+| Rung | Behaviour |
+| --- | --- |
+| unknown (host probe unavailable) | refused, `unsupported` |
+| `full`, `light` | enters the instance; needs `stdout_fd`/`stderr_fd` from the isolation module, else `unsupported` (never a host fallback) |
+| `limits_only` | host exec, only if config `security.allow_host_exec = true` (default false) AND the caller is root or the daemon's own uid (never a `pelican` group member); else `permission_denied` |
+
+A host exec is NOT a security boundary. It starts with clone3
+`CLONE_INTO_CGROUP` directly inside the instance cgroup (if that fails,
+nothing runs), drops to uid/gid 65534 when the daemon is root, sets
+`no_new_privs`, gets a minimal env (`PATH`, `HOME=/`) and cwd = the instance
+workspace. Without an instance cgroup it is refused (`unsupported`).
+
+```
+> {"v":1,"id":6,"method":"exec","params":{"name":"web","argv":["/bin/sh","-c","echo hi; echo oops >&2; exit 3"]}}
+< {"v":1,"id":6,"chunk":{"stream":"stdout","data":"aGkK"}}
+< {"v":1,"id":6,"chunk":{"stream":"stderr","data":"b29wcwo="}}
+< {"v":1,"id":6,"result":{"exit_code":3}}
+```
+
+A process killed by a signal reports `{"exit_code":137,"signal":9}`
+(128 + signal). If the exit status cannot be collected, the final reply is an
+`internal` error, never an exit code. If the client disconnects (or the
+daemon stops), the process is killed through its pidfd and reaped.
+`pelican exec` exits with the child's exit code.
+
+### read
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `name`, `path` | string | path is relative to the instance workspace. Absolute paths, `..`, and any symlink or hardlink on the way are refused (`bad_params` / `permission_denied`); only regular files are read or written. The daemon opens with `openat2(RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_MAGICLINKS)` on the workspace dir fd |
+| `offset` | int | default 0 |
+| `length` | int | default and cap: `max_data` (512 KiB) |
+
+```
+> {"v":1,"id":7,"method":"read","params":{"name":"web","path":"notes.txt"}}
+< {"v":1,"id":7,"result":{"data":"aGVsbG8K","offset":0,"length":6,"size":6,"eof":true}}
+```
+
+To read a larger file, the client sends more requests with a higher `offset`
+until `eof` is true. `pelican read` does this for you and writes raw bytes to
+stdout.
+
+### write
+
+There are two forms. Both accept `append: true`.
+
+The base64 form fits in one line:
+
+```
+> {"v":1,"id":8,"method":"write","params":{"name":"web","path":"a.bin","data":"AAH/"}}
+< {"v":1,"id":8,"result":{"written":3}}
+```
+
+The raw-with-length form carries binary data up to `max_raw`. The request
+line has `raw_len`, and exactly that many raw bytes follow right after its
+`\n`. These bytes are not JSON and not framed by lines.
+
+```
+> {"v":1,"id":9,"method":"write","params":{"name":"web","path":"big.tar","raw_len":5}}\n
+> hello
+< {"v":1,"id":9,"result":{"written":5}}
+```
+
+If `raw_len` is over `max_raw`, the daemon answers `too_large` and closes the
+connection, because it cannot skip the body safely. `pelican write NAME PATH`
+sends stdin this way.
+
+### emit
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `topic` | string | `[A-Za-z0-9._-]{1,127}` |
+| `payload` | any JSON | optional |
+| `source` | string | optional; the emitting instance's name, or empty if the event comes from outside |
+
+```
+> {"v":1,"id":10,"method":"emit","params":{"topic":"review.failed","payload":{"pr":7}}}
+< {"v":1,"id":10,"result":{"seq":41,"durable":true,"delivered":1,"actions":0}}
+```
+
+`durable` is true when the event reached the store journal. `delivered`
+counts the awaiters that got the event. `actions` counts the `[actions]` rules
+it matched.
+
+### await (long-poll, streamed)
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `topic` | string | exact topic, `prefix.*`, `prefix*`, or `*` |
+| `timeout_ms` | int | optional; no timeout if absent |
+| `count` | int | events to wait for; default 1; 0 = stream until timeout or disconnect |
+
+```
+> {"v":1,"id":11,"method":"await","params":{"topic":"review.*","count":2,"timeout_ms":30000}}
+< {"v":1,"id":11,"event":{"topic":"review.failed","source":"","seq":41,"payload":{"pr":7}}}
+< {"v":1,"id":11,"event":{"topic":"review.passed","source":"ci","seq":42,"payload":null}}
+< {"v":1,"id":11,"result":{"events":2,"timed_out":false}}
+```
+
+On timeout the result is `{"events":N,"timed_out":true}`. `pelican await`
+prints each event as one JSON line. It exits 0 if at least one event came and
+124 if the wait timed out with none.
+
+### checkpoint, hibernate, resume, destroy
+
+```
+> {"v":1,"id":12,"method":"hibernate","params":{"name":"web"}}
+< {"v":1,"id":12,"result":{"name":"web","state":"evicted"}}
+```
+
+- `checkpoint` saves the session and leaves the instance running.
+- `hibernate` checkpoints, stops the processes, evicts, and sets the state to `evicted`.
+- `resume` restores the checkpoint, relaunches, and sets the state to `active`.
+- `destroy` kills, removes the cgroup, purges the files, and unregisters.
+
+### config.reload
+
+```
+> {"v":1,"id":13,"method":"config.reload"}
+< {"v":1,"id":13,"result":{"reloaded":true}}
+```
+
+`SIGHUP` to the daemon does the same thing. An invalid file keeps the old
+config.
+
+### shutdown
+
+```
+> {"v":1,"id":14,"method":"shutdown"}
+< {"v":1,"id":14,"result":{"stopping":true}}
+```
+
+This is a graceful stop, the same as `SIGTERM`: every instance is
+checkpointed and stopped, pending awaits and execs end with `shutting_down`,
+and the socket and PID file are removed.
+
+## Daemon lifecycle
+
+- `pelican daemon` forks into the background, waits until the socket accepts
+  connections, prints the PID, and returns. With `--foreground` it stays
+  attached and logs to stderr. In the background it logs to
+  `<run dir>/pelican.log`.
+- The parent waits on a pipe the child writes once it listens (not on a
+  connect), so "started" means ready.
+- Startup first probes `openat2(2)`; on a kernel without it (ENOSYS) the
+  daemon refuses to start ("kernel too old") before creating anything.
+- The run dir and data dir are opened by walking from `/` one component at a
+  time with `O_NOFOLLOW`. Every ancestor must be a real dir owned by root or
+  the daemon's uid, and not group/other writable unless it is sticky and
+  root-owned (like `/tmp`). The final dir must be owned by the daemon's uid
+  with no group/other write. Instance workspaces are opened from the data
+  dir fd (`openat2` with `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`), never by a
+  path. The background log is opened relative to the run dir fd
+  (`O_NOFOLLOW|O_APPEND`) and must be a regular file the daemon owns.
+- The daemon takes an exclusive
+  `flock` on `<run dir>/pelican.lock` before it touches the socket and holds
+  it for its lifetime: a second daemon prints `already running` and exits.
+- The socket is bound inside a fresh `0700` subdir, given its mode and group
+  there, then renamed to `pelican.sock` with `RENAME_NOREPLACE`. If a socket
+  is already there, the daemon first connects to it: if something answers,
+  it refuses ("another daemon is running"); if not, it unlinks the stale
+  socket under the lock and then renames. Any other file at that name is
+  refused. If the background daemon is not ready within 10 s, the starting
+  command kills and reaps it. On exit the daemon unlinks the socket
+  and `pelican.pid` only if they are still the inodes it created.
+- Signals: `SIGTERM` or `SIGINT` stop the daemon gracefully. `SIGHUP` reloads
+  the config.
+- Path overrides, applied in this order: flags (`--config-dir`,
+  `--data-dir`, `--run-dir`), then env (`PELICAN_CONFIG_DIR`,
+  `PELICAN_DATA_DIR`, `PELICAN_RUN_DIR`), then platform defaults.
+  `PELICAN_CGROUP_BASE` points the cgroup tree somewhere other than the
+  detected base (tests use this).

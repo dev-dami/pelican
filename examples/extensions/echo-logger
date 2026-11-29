@@ -1,0 +1,35 @@
+#!/bin/sh
+# echo-logger: a Pelican portable extension in POSIX sh, no dependencies.
+# Logs every event the daemon forwards to a file, one JSON line per event.
+#
+#   [extensions.echo-logger]
+#   command = ["/path/to/examples/extensions/echo-logger"]
+#   env = { ECHO_LOGGER_FILE = "/tmp/pelican-events.log" }
+#
+# Protocol: docs/EXTENSIONS.md. stdin/stdout carry JSON lines; stderr goes
+# to the daemon log.
+set -u
+log=${ECHO_LOGGER_FILE:-/tmp/pelican-echo-logger.log}
+log_json=$(printf '%s' "$log" | sed 's/[\\"]/\\&/g')
+
+# 1. Handshake: the daemon speaks first.
+IFS= read -r hello || exit 0
+case "$hello" in
+  *'"pelican":1'*'"type":"hello"'*) ;;
+  *) echo "echo-logger: unexpected first line: $hello" >&2; exit 1 ;;
+esac
+printf '%s\n' '{"pelican":1,"type":"hello","name":"echo-logger","version":"0.1.0","subscribe":["*"],"hooks":[],"commands":["echo-logger.path"],"emits":[]}'
+echo "echo-logger: logging events to $log" >&2
+
+# 2. Main loop: one message per line.
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"event"'*)
+      printf '%s\n' "$line" >> "$log" || echo "echo-logger: cannot write $log" >&2 ;;
+    *'"type":"command"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"pelican":1,"type":"command_result","id":%s,"ok":true,"output":"%s"}\n' "${id:-0}" "$log_json" ;;
+    *'"type":"shutdown"'*)
+      exit 0 ;;
+  esac
+done
