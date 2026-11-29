@@ -175,6 +175,23 @@ systemd-analyze --user verify "$uunit" >"$T/log" 2>&1 || fail "user staged: unit
 extra=(--prefix "$U/st" --uninstall --purge); asuser || fail "user staged: uninstall exited $?"
 rmdir "$U/st" 2>/dev/null || true
 
+# --start reports a unit that does not stay active, and exits non-zero.
+# A fake systemctl stands in for the user manager (no real units touched).
+mkdir -p "$T/fake"
+cat >"$T/fake/systemctl" <<'EOF'
+#!/bin/sh
+case "$*" in *is-active*) exit "${FAKE_ACTIVE_RC:-3}" ;; esac
+exit 0
+EOF
+chmod 0755 "$T/fake/systemctl"
+fpath="PATH=$T/fake:/usr/local/bin:/usr/bin:/bin"
+extra=(--start)
+if asuser "$fpath" PELICAN_START_WAIT=0; then fail "user --start: dead unit reported as success"; fi
+grep -q 'did not stay running' "$T/log" || fail "user --start: failure not reported: $(cat "$T/log")"
+asuser "$fpath" PELICAN_START_WAIT=0 FAKE_ACTIVE_RC=0 || fail "user --start: active unit reported as failure"
+grep -q 'enabled and active' "$T/log" || fail "user --start: success not reported"
+[[ -f "$U/.config/systemd/user/pelican.service" ]] || fail "user --start: unit not installed"
+
 # Root-only flag is refused.
 extra=(--apparmor-userns); if asuser; then fail "user: --apparmor-userns accepted"; fi
 

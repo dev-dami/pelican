@@ -550,22 +550,40 @@ state_body() {
 state_body >"$WORK/state"
 put "$WORK/state" "$STATE" 0644
 
+# start_unit [--user]: enable --now, wait, then check the unit is still
+# active. The daemon is Type=simple until it sends READY=1, so systemd calls
+# it started as soon as it forks; only a later is-active shows a crash.
+START_RC=0
+start_unit() {
+	if ! systemctl ${1:+"$1"} enable --now pelican.service; then
+		warn "systemctl ${1:+$1 }enable --now pelican.service failed"
+		START_RC=1
+		return 0
+	fi
+	sleep "${PELICAN_START_WAIT:-3}"
+	if systemctl ${1:+"$1"} is-active --quiet pelican.service; then
+		say "pelican.service is enabled and active"
+	else
+		warn "pelican.service did not stay running; see: systemctl ${1:+$1 }status pelican.service"
+		warn "and: journalctl ${1:+$1 }-u pelican.service -n 50"
+		START_RC=1
+	fi
+}
+
 # Start, or say how.
 if [ "$STAGED" = 1 ]; then
 	[ "$START" = 1 ] && say "--start ignored for a staged install"
 elif [ "$UNIT_INSTALLED" = 1 ] && [ "$MODE" = root ]; then
 	systemctl daemon-reload
 	if [ "$START" = 1 ]; then
-		systemctl enable --now pelican.service
-		say "pelican.service enabled and started"
+		start_unit
 	else
 		say "start it with: systemctl enable --now pelican"
 	fi
 elif [ "$UNIT_INSTALLED" = 1 ]; then
 	systemctl --user daemon-reload
 	if [ "$START" = 1 ]; then
-		systemctl --user enable --now pelican.service
-		say "user unit pelican.service enabled and started"
+		start_unit --user
 	else
 		say "start it with: systemctl --user enable --now pelican"
 	fi
@@ -592,4 +610,8 @@ elif [ "$APPARMOR" = 0 ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivil
 	say "note: the root daemon gets the 'full' isolation rung. Rootless users on this"
 	say "      host get 'light' unless you re-run with --apparmor-userns (read its note)"
 fi
-say "done. Check the host with: $BIN doctor"
+[ "$START_RC" = 0 ] && say "done. Check the host with: $BIN doctor"
+if [ "$START_RC" != 0 ]; then
+	warn "installed, but the service is not running (see above)"
+	exit 1
+fi
