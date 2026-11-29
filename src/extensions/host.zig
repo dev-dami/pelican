@@ -42,6 +42,8 @@ pub const Info = struct {
     pid: i32 = 0,
     restarts: u32 = 0,
     dropped: u64 = 0,
+    /// Lines over 1 MiB seen (each killed and restarted the extension).
+    frame_violations: u32 = 0,
     subscribe: []const []const u8 = &.{},
     hooks: []const []const u8 = &.{},
     commands: []const []const u8 = &.{},
@@ -351,7 +353,7 @@ pub const Host = struct {
             if (fds[i].revents & linux.POLL.OUT != 0) e.flush();
             if (fds[i].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0) {
                 const rr = e.readSock();
-                self.processLines(e);
+                if (rr != .overflow) self.processLines(e);
                 if (e.child == null) continue;
                 switch (rr) {
                     .more => {},
@@ -360,6 +362,7 @@ pub const Host = struct {
                         continue;
                     },
                     .overflow => {
+                        e.frame_violations += 1;
                         self.fail(e, "protocol error: line longer than 1 MiB");
                         continue;
                     },
@@ -600,6 +603,7 @@ pub const Host = struct {
                 .pid = if (e.child) |c| c.pid else 0,
                 .restarts = e.restarts,
                 .dropped = e.dropped,
+                .frame_violations = e.frame_violations,
                 .subscribe = e.subscribe,
                 .hooks = hooks.items,
                 .commands = e.commands,

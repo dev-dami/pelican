@@ -17,6 +17,11 @@ const fake_ext =
     \\echo 'not json, ignored'
     \\echo '{"pelican":1,"type":"hello","name":"fake","version":"1.2.3","subscribe":["t.*"],"hooks":["on_spawn","on_destroy"],"commands":["ping"],"emits":["fake.*"]}'
     \\echo "fake stderr line" >&2
+    \\if echo "$MODE" | grep -q big && [ ! -e "$OUT/big-done" ]; then
+    \\  : > "$OUT/big-done"
+    \\  p='{"pelican":1,"type":"emit","topic":"fake.big","payload":"'
+    \\  printf '%s' "$p"; head -c $((1048576 - 1 - ${#p})) /dev/zero | tr '\0' a; printf '"}\n'
+    \\fi
     \\while IFS= read -r line; do
     \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
     \\  case "$line" in
@@ -223,6 +228,30 @@ test "a hung hook times out without blocking and the ext is restarted" {
         }
     };
     try std.testing.expect(pumpUntil(&h, 3000, Ctx{ .h = &h }, Ctx.ready));
+}
+
+test "a terminated line over 1 MiB is refused, counted, and the ext restarted" {
+    var fx: Fixture = undefined;
+    try fx.init("frame");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 50 });
+    defer h.deinit();
+    try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "big", 2000)} });
+    const Ctx = struct {
+        h: *Host,
+        fn back(c: @This()) bool {
+            const e = c.h.exts.items[0];
+            return e.frame_violations >= 1 and e.state == .ready;
+        }
+    };
+    try std.testing.expect(pumpUntil(&h, 5000, Ctx{ .h = &h }, Ctx.back));
+    for (try h.takeEvents(a)) |ev| try std.testing.expect(!std.mem.eql(u8, ev.topic, "fake.big"));
+    try std.testing.expectEqual(@as(u32, 1), (try h.list(a))[0].frame_violations);
+    try std.testing.expect(fx.logHas("line longer than 1 MiB"));
+    try std.testing.expectEqualStrings("pong", try h.callCommand(a, "ping", &.{}));
 }
 
 test "silent ext: handshake timeout; bad version: disabled; missing command: disabled" {
