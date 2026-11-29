@@ -12,6 +12,7 @@ extensions talk over a unix stream socket using JSON lines. Source of truth:
 | Overrides | `PELICAN_SOCKET` (client), `PELICAN_RUN_DIR` (both), `pelican daemon --run-dir` |
 | Socket mode | root: `0660`, group `pelican` if that group exists, else `0600`. Rootless: `0600` |
 | Peer check | `SO_PEERCRED` on accept. Allowed: uid 0, the daemon's own uid, primary gid `pelican`, or members of `pelican` in `/etc/group` |
+| Server check | The client reads `SO_PEERCRED` right after `connect` and sends nothing unless the daemon runs as uid 0 or as the client's own euid |
 | Framing | One JSON object per line, UTF-8, ending in `\n` (`\r\n` accepted) |
 | Max line | 1 MiB (`max_line`), counting the `\n`. A longer line gets `line_too_long`, then the daemon closes the connection |
 | Max binary per message | 512 KiB (`max_data`) of raw bytes, base64-encoded on the wire |
@@ -21,7 +22,26 @@ Every message carries `"v": 1`. Each request has a client-chosen `id`
 (a non-negative integer), which the daemon echoes in the response and in every
 event or chunk it streams for that request. Requests on one connection may be
 pipelined. Streaming requests (`exec`, `await`) stay open while other requests
-on the same connection are answered.
+on the same connection are answered. Replies may arrive in any order; match
+them by `id`. An `id` still in flight on the connection (an open `await` or
+`exec`) cannot be reused: the daemon answers `bad_request`.
+
+### Limits
+
+| Limit | Value | When exceeded |
+| --- | --- | --- |
+| Unfinished request line or raw body | 30 s from its first byte | `timeout` error, connection closed |
+| Bytes buffered across all connections (unparsed input + unsent output) | 64 MiB | input side: `busy`, connection closed; output side: slow client dropped |
+| Unsent output per connection (checked after encoding each message) | 8 MiB | client dropped |
+| Open `await`s per connection / in total | 64 / 4096 | `limit_reached` / `busy` |
+| Running `exec`s per connection | 16 | `limit_reached` |
+| Connections | 128 | `busy`, connection closed |
+
+What stays synchronous on the daemon's single loop: workspace `read`/`write`
+(bounded by `max_data` / `max_raw`, opened `O_NONBLOCK`, regular files only,
+so a FIFO or device can never block it), journal appends, checkpoint files,
+cgroup file writes and config reloads. These are small local file operations;
+a slow disk slows every client while one runs.
 
 ## Message kinds
 
@@ -137,7 +157,12 @@ wall-clock milliseconds since the epoch, and 0 means never active.
 ### exec (streamed)
 
 Runs `argv` inside a running instance. The daemon streams `chunk` messages as
-output arrives, then sends the exit code.
+output arrives, then sends the exit code. On the `limits_only` rung (and while
+the host probe is unavailable) the command runs on the host with pipes, cwd
+set to the instance workspace, in the instance cgroup: not a security
+boundary. On the isolated rungs it enters the instance; output streams once
+the isolation module hands back `stdout_fd`/`stderr_fd`, otherwise only the
+exit code is reported.
 
 ```
 > {"v":1,"id":6,"method":"exec","params":{"name":"web","argv":["/bin/sh","-c","echo hi; echo oops >&2; exit 3"]}}
@@ -267,8 +292,16 @@ and the socket and PID file are removed.
   connections, prints the PID, and returns. With `--foreground` it stays
   attached and logs to stderr. In the background it logs to
   `<run dir>/pelican.log`.
-- The PID file is `<run dir>/pelican.pid`. A second daemon refuses to start
-  while the first one answers on the socket. Stale files are removed.
+- The parent waits on a pipe the child writes once it listens (not on a
+  connect), so "started" means ready.
+- The run dir is opened once (`O_DIRECTORY|O_NOFOLLOW`) and must be owned by
+  the daemon's uid with no group/other write. The daemon takes an exclusive
+  `flock` on `<run dir>/pelican.lock` before it touches the socket and holds
+  it for its lifetime: a second daemon prints `already running` and exits.
+- The socket is bound inside a fresh `0700` subdir, given its mode and group
+  there, then renamed to `pelican.sock`. A stale socket is replaced; any
+  other file at that name is refused. On exit the daemon unlinks the socket
+  and `pelican.pid` only if they are still the inodes it created.
 - Signals: `SIGTERM` or `SIGINT` stop the daemon gracefully. `SIGHUP` reloads
   the config.
 - Path overrides, applied in this order: flags (`--config-dir`,
