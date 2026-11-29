@@ -94,6 +94,10 @@ pub const EmitResult = struct {
     durable: bool,
     /// Number of `[actions]` plans this event started.
     actions: u32 = 0,
+    /// The topic is in the namespace of an instance the publisher does not
+    /// own: the event goes to the publisher only (not admins, not the
+    /// instance's owner), and the answer looks like any other emit.
+    scoped: bool = false,
 };
 
 pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
@@ -111,6 +115,11 @@ pub const Status = struct {
     /// Extra status lines: journal health, governor capacity, queue,
     /// rung warnings (Child.reduced).
     details: []const []const u8 = &.{},
+    /// Queued spawns: the server shows each only to who may touch it.
+    queued: []const Queued = &.{},
+    /// Live instance count per owner uid is not exposed; `active` and
+    /// `total` are host-wide counters.
+    pub const Queued = struct { name: []const u8, reason: []const u8 };
 };
 
 /// An event the backend produced on its own (instance exit

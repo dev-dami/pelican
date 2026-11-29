@@ -109,6 +109,8 @@ const Conn = struct {
     closing: bool = false,
     raw: ?RawWrite = null,
     want_write: bool = false,
+    /// Read interest registered (dropped once the conn is closing).
+    want_read: bool = true,
     /// Monotonic ms when the current unfinished request started; 0 = none.
     partial_since: i64 = 0,
     /// Peer credentials from SO_PEERCRED.
@@ -574,8 +576,10 @@ pub const Server = struct {
             c.closing = true;
             if (c.out.items.len == 0) {
                 self.drop(c);
+                return;
             }
         }
+        if (c.closing) self.syncInterest(c);
     }
 
     fn processInput(self: *Server, c: *Conn) void {
@@ -666,10 +670,18 @@ pub const Server = struct {
             std.mem.copyForwards(u8, c.out.items[0..left], c.out.items[off..]);
             c.out.items.len = left;
         }
+        self.syncInterest(c);
+    }
+
+    /// Register what `c` waits for: output while it has some; input only
+    /// until it is closing (terminal drain: nothing more is read).
+    fn syncInterest(self: *Server, c: *Conn) void {
         const want = c.out.items.len > 0;
-        if (want != c.want_write) {
-            self.loop.modify(c.fd, tagOf(.conn, c.id), want) catch {};
+        const read = !c.closing;
+        if (want != c.want_write or read != c.want_read) {
+            self.loop.modifyEx(c.fd, tagOf(.conn, c.id), read, want) catch {};
             c.want_write = want;
+            c.want_read = read;
         }
     }
 
@@ -790,6 +802,14 @@ pub const Server = struct {
                     try o.put(a, "degraded", .{ .array = deg });
                     var det = std.json.Array.init(a);
                     for (s.details) |x| try det.append(.{ .string = x });
+                    // Queued names: only those this caller may touch.
+                    var nq: usize = 0;
+                    for (s.queued) |q| if (self.mayTouch(c, q.name)) {
+                        nq += 1;
+                    };
+                    try det.append(.{ .string = try std.fmt.allocPrint(a, "queue: {d}", .{nq}) });
+                    for (s.queued) |q| if (self.mayTouch(c, q.name))
+                        try det.append(.{ .string = try std.fmt.allocPrint(a, "  queued {s} ({s})", .{ q.name, q.reason }) });
                     try o.put(a, "details", .{ .array = det });
                     self.sendResult(c, req.id, o.value());
                 },
@@ -920,7 +940,9 @@ pub const Server = struct {
                         self.emitted += 1;
                         const seq = if (r.seq != 0) r.seq else self.emitted;
                         // A client event is visible to its emitter and admins.
-                        const delivered = self.deliver(topic, source, seq, payload, c.uid);
+                        // Scoped (another owner's instance namespace): the
+                        // publisher alone, admins excluded.
+                        const delivered = self.deliver(topic, source, seq, payload, c.uid, !r.scoped);
                         var o = Obj.init(a);
                         try o.int(a, "seq", seq);
                         try o.boolean(a, "durable", r.durable);
@@ -983,12 +1005,12 @@ pub const Server = struct {
     /// Hand an event to every matching waiter allowed to see it: admins
     /// always, others only when `owner` (the instance owner, or the client
     /// that emitted it) is their uid. null owner = admins only.
-    fn deliver(self: *Server, topic: []const u8, source: []const u8, seq: u64, payload: ?std.json.Value, owner: ?u32) u32 {
+    fn deliver(self: *Server, topic: []const u8, source: []const u8, seq: u64, payload: ?std.json.Value, owner: ?u32, admins: bool) u32 {
         var n: u32 = 0;
         var i: usize = 0;
         while (i < self.waiters.items.len) {
             const w = &self.waiters.items[i];
-            const allowed = w.admin or (if (owner) |o| o == w.uid else false);
+            const allowed = (admins and w.admin) or (if (owner) |o| o == w.uid else false);
             if (!allowed or !protocol.topicMatches(w.pattern, topic)) {
                 i += 1;
                 continue;
@@ -1013,7 +1035,7 @@ pub const Server = struct {
     fn drainBackend(self: *Server, a: std.mem.Allocator) void {
         for (self.backend.drain(a)) |ev| {
             self.emitted += 1;
-            _ = self.deliver(ev.topic, ev.source, if (ev.seq != 0) ev.seq else self.emitted, ev.payload, ev.owner);
+            _ = self.deliver(ev.topic, ev.source, if (ev.seq != 0) ev.seq else self.emitted, ev.payload, ev.owner, true);
         }
     }
 

@@ -1234,6 +1234,15 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
             return if (e == .ACCES or e == .PERM) error.PermissionDenied else error.InvalidSpec;
         }
     }
+    // Containment barrier: the program must not run before we know we can
+    // stop everything it starts. A pid namespace was asked for and there
+    // is no cgroup, yet the fallback dropped the namespace: killing the
+    // child would not reach its descendants. Refused while the child
+    // still waits for "go" (the errdefer kills and reaps it).
+    if (cg < 0 and ns & linux.CLONE.NEWPID != 0 and child.ns_flags & linux.CLONE.NEWPID == 0) {
+        diagSet(diag, "isolation ({s}): no pid namespace and no cgroup: its descendants could not be stopped, so it is not started", .{@tagName(rung)});
+        return error.PermissionDenied;
+    }
     const fin = finish(diag, rung, child.pidfd, err_rd, sync_wr);
     err_rd = -1;
     sync_wr = -1;
@@ -1939,6 +1948,23 @@ test "light: refused net namespace keeps the others, denies inet sockets, report
     try testing.expectEqual(landlock.abiVersion() < 6, c.reduced.unix_denied);
     try testing.expect(!c.reduced.host_abstract_unix);
     try testing.expect(c.policy.?.no_net);
+}
+
+test "light: no pid namespace and no cgroup is refused before the program runs (real, root)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "nopid");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    const marker = try std.fmt.allocPrint(a, "{s}/ran", .{ws});
+    hooks.refuse_ns = linux.CLONE.NEWPID;
+    defer hooks.refuse_ns = 0;
+    var d: root.Diag = .{};
+    try testing.expectError(error.PermissionDenied, launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .workspace = ws, .argv = &.{ "/bin/sh", "-c", try std.fmt.allocPrint(a, "touch {s}", .{marker}) }, .stdout = .devnull, .stderr = .devnull, .diag = &d }));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "no pid namespace and no cgroup") != null);
+    try testing.expect(linux.errno(linux.access(try a.dupeZ(u8, marker), 0)) == .NOENT);
 }
 
 test "enter: policy carries rlimits; a helper dying after clone neither hangs nor leaks (real, root)" {

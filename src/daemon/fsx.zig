@@ -143,8 +143,10 @@ pub fn openTrustedDir(path: []const u8, mode: u32, create: bool, why: ?*[]const 
     errdefer closeFd(cur);
     var b: [256]u8 = undefined;
     var it = std.mem.tokenizeScalar(u8, path, '/');
+    var created = false;
     while (it.next()) |comp| {
         if (std.mem.eql(u8, comp, ".")) continue;
+        created = false;
         if (std.mem.eql(u8, comp, "..")) {
             say(why, "path contains '..'");
             return error.BadPath;
@@ -163,6 +165,7 @@ pub fn openTrustedDir(path: []const u8, mode: u32, create: bool, why: ?*[]const 
                 say(why, "cannot create a path component");
                 return error.Missing;
             }
+            created = linux.errno(m) == .SUCCESS;
             r = linux.openat(cur, zn, flags, 0);
         }
         switch (linux.errno(r)) {
@@ -183,6 +186,12 @@ pub fn openTrustedDir(path: []const u8, mode: u32, create: bool, why: ?*[]const 
     var st = fstat(cur) catch return error.IoFailed;
     if (st.uid != euid) {
         say(why, "owned by another user");
+        return error.Untrusted;
+    }
+    // A dir that already existed writable by group/other may hold files
+    // someone else planted: chmod would not make its contents ours.
+    if (!created and st.mode & 0o022 != 0) {
+        say(why, "it already existed group or world writable, so its contents cannot be trusted; remove it (or fix its mode and contents) and start again");
         return error.Untrusted;
     }
     if (st.mode & 0o7777 != mode) _ = linux.fchmod(cur, mode);
@@ -460,6 +469,12 @@ test "trusted dir walk: creates, refuses symlinks, foreign owners and writable a
     try symlink(try std.fs.path.join(a, &.{ root, "x" }), try std.fs.path.join(a, &.{ root, "lnk" }));
     try testing.expectError(error.Untrusted, openTrustedDir(try std.fs.path.join(a, &.{ root, "lnk/y" }), 0o700, false, null));
     try testing.expectError(error.BadPath, openTrustedDir("rel/path", 0o700, true, null));
+    // An existing leaf that was group/other writable is refused, not chmod'ed into trust.
+    _ = linux.chmod(z(&b1, try std.fs.path.join(a, &.{ root, "x/y" })), 0o777);
+    var why0: []const u8 = "";
+    try testing.expectError(error.Untrusted, openTrustedDir(try std.fs.path.join(a, &.{ root, "x/y" }), 0o700, true, &why0));
+    try testing.expect(std.mem.indexOf(u8, why0, "already existed") != null);
+    _ = linux.chmod(z(&b1, try std.fs.path.join(a, &.{ root, "x/y" })), 0o700);
     try testing.expectError(error.BadPath, openTrustedDir(try std.fs.path.join(a, &.{ root, "x/../x" }), 0o700, true, null));
     // A world-writable, non-sticky ancestor is refused.
     const ww = try std.fs.path.join(a, &.{ root, "ww" });
