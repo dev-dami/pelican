@@ -13,7 +13,8 @@ Type=simple
 ExecStart=%h/.local/bin/pelican daemon --foreground
 Restart=on-failure
 RestartSec=2s
-KillMode=mixed
+# Default KillMode (control-group): every process in the unit's cgroup tree is
+# signalled on stop. No Environment= lines: PELICAN_* overrides are for tests.
 TimeoutStopSec=30s
 
 # Gives the daemon a cgroup subtree it owns. Which controllers it gets depends
