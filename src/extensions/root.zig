@@ -69,4 +69,7 @@ test "host broadcast is a stub" {
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("glob.zig");
+    _ = @import("extconfig.zig");
+    _ = @import("proc.zig");
 }
