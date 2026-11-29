@@ -148,17 +148,17 @@ mkd() {
 $1"
 }
 
-# put SRC DEST MODE: install SRC (or stdin for -) as DEST, through a fresh
-# mktemp file in DEST's directory, with an explicit mode (and root:root as
-# root), then rename it into place.
+# put SRC DEST MODE [GID]: install SRC (or stdin for -) as DEST, through a
+# fresh mktemp file in DEST's directory, with an explicit mode (and owner
+# root, group GID or 0, as root), then rename it into place.
 TMPF=
 trap 'if [ -n "$TMPF" ]; then rm -f "$TMPF"; fi' EXIT
 put() {
 	no_links "$2"
 	TMPF=$(mktemp "$(dirname "$2")/.pelican.XXXXXX") || die "cannot create a temp file next to $2"
 	if [ "$1" = - ]; then cat >"$TMPF"; else cat "$1" >"$TMPF"; fi
+	if [ "$MODE" = root ]; then chown "0:${4:-0}" "$TMPF"; fi
 	chmod "$3" "$TMPF"
-	if [ "$MODE" = root ]; then chown 0:0 "$TMPF"; fi
 	mv -f "$TMPF" "$2"
 	TMPF=
 }
@@ -194,10 +194,13 @@ $PROG:   isolation; a root daemon does not need it. To limit who can use it:
 $PROG:     chgrp pelican $BIN && chmod 0750 $BIN
 $PROG:   Remove it with: sh install.sh --uninstall (or delete the file and run
 $PROG:   apparmor_parser -R).
+$PROG: Only $BIN is covered. A rootless install's own copy in
+$PROG:   ~/.local/bin gets no exception; rootless users must run $BIN.
 EOF
 }
 
 # ---- uninstall ----
+RC=0
 if [ "$UNINSTALL" = 1 ]; then
 	[ "$STAGED" = 1 ] && say "staged uninstall under $PREFIX"
 	# Read the state first: --purge deletes it with the data dir.
@@ -213,7 +216,11 @@ if [ "$UNINSTALL" = 1 ]; then
 	fi
 	if [ -n "$AAFILE" ] && [ -f "$AAFILE" ]; then
 		if [ "$STAGED" = 0 ] && command -v apparmor_parser >/dev/null 2>&1; then
-			apparmor_parser -R "$AAFILE" >/dev/null 2>&1 || true
+			# Unload only a loaded profile, and report a failed unload.
+			if grep -q '^pelican (' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+				apparmor_parser -R "$AAFILE" ||
+					{ warn "could not unload AppArmor profile pelican; it stays active until reboot (apparmor_parser -R $AAFILE)"; RC=1; }
+			fi
 		fi
 		rm -f "$AAFILE"
 		say "removed $AAFILE"
@@ -249,8 +256,8 @@ if [ "$UNINSTALL" = 1 ]; then
 		if command -v groupdel >/dev/null 2>&1; then groupdel pelican || true; else delgroup pelican || true; fi
 		say "removed group pelican"
 	fi
-	say "uninstalled"
-	exit 0
+	if [ "$RC" = 0 ]; then say "uninstalled"; else warn "uninstalled, with the errors above"; fi
+	exit "$RC"
 fi
 
 # ---- install ----
@@ -282,7 +289,17 @@ CONFIG_SUM=$(state_get config_sum)
 GROUP_CREATED=$(state_get group_created)
 
 mkd "$BINDIR"
-put "$SRC_BIN" "$BIN" 0755
+# An upgrade keeps a restricted mode and group on the binary (the AppArmor
+# note suggests chgrp pelican + chmod 0750), so reinstalling never widens who
+# may use the user-namespace exception.
+BIN_MODE=0755 BIN_GID=0
+if [ "$MODE" = root ] && [ -f "$BIN" ] && [ ! -L "$BIN" ]; then
+	case "$(stat -c %a "$BIN")" in
+	750 | 710 | 700) BIN_MODE=0$(stat -c %a "$BIN") BIN_GID=$(stat -c %g "$BIN")
+		say "keeping restricted mode $BIN_MODE and group $BIN_GID on $BIN" ;;
+	esac
+fi
+put "$SRC_BIN" "$BIN" "$BIN_MODE" "$BIN_GID"
 say "installed $BIN"
 
 mkd "$CONFDIR"
@@ -349,7 +366,9 @@ if [ "$APPARMOR" = 1 ]; then
 	mkd "$(dirname "$AAFILE")"
 	# Quoted attachment path; AppArmor glob characters escaped so a path with
 	# spaces, braces or * matches only itself.
-	AA_BIN=$(printf '%s' "$BIN" | sed 's/[][\\"*?{}^]/\\&/g')
+	# AppArmor attaches by the resolved path of the executable.
+	REAL_BIN=$(realpath "$BIN" 2>/dev/null || readlink -f "$BIN" 2>/dev/null || printf '%s' "$BIN")
+	AA_BIN=$(printf '%s' "$REAL_BIN" | sed 's/[][\\"*?{}^]/\\&/g')
 	put - "$AAFILE" 0644 <<EOF
 # Installed by pelican install.sh --apparmor-userns. Lets the pelican binary
 # create user namespaces under kernel.apparmor_restrict_unprivileged_userns=1.
