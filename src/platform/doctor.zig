@@ -84,15 +84,18 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
     else if (p.user_namespaces)
         .{ .name = "user namespaces", .status = .warn, .detail = "user namespace works but net/pid/ipc/uts unshare failed" }
     else
-        .{ .name = "user namespaces", .status = .warn, .detail = try f(arena, "cannot create a user namespace (user.max_user_namespaces={?d})", .{p.max_user_namespaces}), .hint = "sysctl user.max_user_namespaces=15000 (and kernel.unprivileged_userns_clone=1 on Debian kernels)" });
+        .{ .name = "user namespaces", .status = .warn, .detail = try f(arena, "cannot create a user namespace: creation is blocked entirely (user.max_user_namespaces={?d})", .{p.max_user_namespaces}), .hint = "sysctl user.max_user_namespaces=15000 (and kernel.unprivileged_userns_clone=1 on Debian kernels)" });
     if (p.user_namespaces)
-        try l.append(arena, if (p.userns_uid_map)
-            .{ .name = "uid_map", .status = .ok, .detail = "uid/gid map writes succeed in a new user namespace" }
+        try l.append(arena, if (p.userns_mapped)
+            .{ .name = "uid_map", .status = .ok, .detail = "setgroups, uid_map and gid_map writes succeed in a new user namespace" }
         else
             .{
                 .name = "uid_map",
                 .status = .warn,
-                .detail = if (p.apparmor_restrict_userns orelse 0 != 0) "uid_map write denied: user namespace has no capabilities (AppArmor restriction, see above)" else "uid_map write denied in a new user namespace",
+                .detail = try f(arena, "user namespace created but id mapping denied ({s}){s}", .{
+                    try probe_mod.deniedMaps(arena, p),
+                    if (p.apparmor_restrict_userns orelse 0 != 0) ": it has no capabilities (AppArmor restriction, see above)" else "",
+                }),
                 // The sysctl line above already carries the AppArmor fix.
                 .hint = if (p.apparmor_restrict_userns == null) "check the LSM policy for user namespaces (AppArmor/SELinux)" else null,
             });
@@ -104,27 +107,32 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
         .{ .name = "overlayfs", .status = .warn, .detail = "overlay filesystem missing", .hint = "sudo modprobe overlay" });
 
     // confinement
-    if (p.user_namespaces and p.userns_uid_map)
-        try l.append(arena, if (p.pivot_root)
-            .{ .name = "pivot_root", .status = .ok, .detail = "pivot_root into an overlay works in a private mount namespace" }
+    // Each sentence below states only what the probe child did.
+    if (p.user_namespaces and p.userns_mapped)
+        try l.append(arena, if (p.pivot_root_overlay)
+            .{ .name = "pivot_root", .status = .ok, .detail = "pivot_root into an overlay worked in a private mount namespace; the old root was detached" }
+        else if (p.pivot_root)
+            .{ .name = "pivot_root", .status = .warn, .detail = "pivot_root worked only into the tmpfs fallback (the overlay mount failed); no overlay pivot" }
         else if (!p.mount_private)
             .{ .name = "pivot_root", .status = .warn, .detail = "mount propagation could not be made private; no mounts were tried" }
+        else if (!p.userns_mount)
+            .{ .name = "pivot_root", .status = .warn, .detail = "tmpfs mount denied in the user namespace; pivot_root not tried" }
         else
-            .{ .name = "pivot_root", .status = .warn, .detail = "pivot_root into the overlay failed" });
+            .{ .name = "pivot_root", .status = .warn, .detail = "pivot_root, or detaching the old root after it, failed" });
     try l.append(arena, if (p.landlock_enforced)
-        .{ .name = "landlock", .status = .ok, .detail = try f(arena, "ABI {d}{s}, ruleset enforced", .{ p.landlock_abi, if (p.landlock_abi >= 4) " (fs + tcp)" else " (fs only)" }) }
+        .{ .name = "landlock", .status = .ok, .detail = try f(arena, "ABI {d}; a filesystem ruleset was enforced (network rules not probed)", .{p.landlock_abi}) }
     else if (p.landlock_abi > 0)
         .{ .name = "landlock", .status = .warn, .detail = try f(arena, "ABI {d} reported but enforcing a ruleset failed", .{p.landlock_abi}) }
     else
         .{ .name = "landlock", .status = .warn, .detail = "unavailable", .hint = "kernel 5.13+ with landlock in the lsm= boot parameter" });
     try l.append(arena, if (p.seccomp)
-        .{ .name = "seccomp", .status = .ok, .detail = "a seccomp filter installs after no_new_privs" }
+        .{ .name = "seccomp", .status = .ok, .detail = "seccomp filters can be installed (an allow-all test filter after no_new_privs)" }
     else
         .{ .name = "seccomp", .status = .warn, .detail = "installing a seccomp filter failed; no syscall denylist" });
     try l.append(arena, .{
         .name = "io_uring",
         .status = .ok,
-        .detail = try f(arena, "{s} (kernel.io_uring_disabled={?d}); denied inside instances by seccomp", .{ if (p.io_uring) "available" else "unavailable", p.io_uring_disabled }),
+        .detail = try f(arena, "{s} on the host (kernel.io_uring_disabled={?d})", .{ if (p.io_uring) "available" else "unavailable", p.io_uring_disabled }),
     });
 
     // systemd
@@ -241,7 +249,12 @@ test "report: rootless light host with hints" {
     try testing.expect(std.mem.indexOf(u8, out, "NO private filesystem view") != null);
     try testing.expect(std.mem.indexOf(u8, out, "sudo loginctl enable-linger $USER") != null);
     try testing.expect(std.mem.indexOf(u8, out, "--apparmor-userns") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "✓ landlock: ABI 4 (fs + tcp), ruleset enforced") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "✓ landlock: ABI 4; a filesystem ruleset was enforced (network rules not probed)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "tcp") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "denied inside instances") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "✓ seccomp: seccomp filters can be installed") != null);
+    // userns created, mapping denied (AppArmor): said as such, per write.
+    try testing.expect(std.mem.indexOf(u8, out, "! uid_map: user namespace created but id mapping denied (setgroups write denied, uid_map write denied, gid_map write denied): it has no capabilities") != null);
 
     p.run_dir_state = .not_owned;
     p.rung = .limits_only;
@@ -286,4 +299,47 @@ test "cmdDoctor: bad flag and real run" {
     try testing.expectEqual(exit.usage, try cmdDoctor(&ctx, &.{"--bogus"}));
     try testing.expectEqual(exit.ok, try cmdDoctor(&ctx, &.{"--json"}));
     try testing.expect(std.mem.indexOf(u8, out.buffered(), "\"rung\":") != null);
+}
+
+fn textOf(buf: []u8, p: Probe) ![]const u8 {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var w: std.Io.Writer = .fixed(buf);
+    try writeText(&w, try buildReport(a.allocator(), p));
+    return w.buffered();
+}
+
+test "report: userns blocked vs created-but-unmapped, and which pivot ran" {
+    var buf: [8192]u8 = undefined;
+    var p: Probe = .{ .mode = .rootless, .uid = 1000, .reasons = &.{"x"} };
+    // Creation blocked entirely: no uid_map line at all.
+    var out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "cannot create a user namespace: creation is blocked entirely") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "uid_map") == null);
+    // Created, only gid_map denied.
+    p.user_namespaces = true;
+    p.userns_setgroups = true;
+    p.userns_uid_map = true;
+    out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "user namespace created but id mapping denied (gid_map write denied)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pivot_root") == null);
+    // Mapped; pivot only into the tmpfs fallback is never called an overlay pivot.
+    p.userns_gid_map = true;
+    p.userns_mapped = true;
+    p.mount_private = true;
+    p.userns_mount = true;
+    p.pivot_root = true;
+    out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "✓ uid_map: setgroups, uid_map and gid_map writes succeed") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "! pivot_root: pivot_root worked only into the tmpfs fallback") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "pivot_root into an overlay") == null);
+    p.overlay_userns = true;
+    p.pivot_root_overlay = true;
+    out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "✓ pivot_root: pivot_root into an overlay worked") != null);
+    p.pivot_root = false;
+    p.pivot_root_overlay = false;
+    p.userns_mount = false;
+    out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "tmpfs mount denied in the user namespace; pivot_root not tried") != null);
 }
