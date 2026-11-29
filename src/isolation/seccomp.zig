@@ -46,11 +46,21 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) SockFilter {
     return .{ .code = code, .jt = jt, .jf = jf, .k = k };
 }
 
-/// Socket policy added to the filter when the sandbox has no net namespace
-/// but must not reach the network.
+/// Socket policy added to the filter. Unix sockets are denied by default in
+/// every rung: Landlock ABI 4 does not mediate connect() on a pathname unix
+/// socket and rung light has no mount namespace, so a sandbox could reach
+/// the operator's systemd user bus (/run/user/<uid>/bus) and start a
+/// transient unit outside the sandbox; any sandbox in the host net
+/// namespace also reaches host abstract sockets. socketpair(AF_UNIX,
+/// stream/seqpacket) stays: it is connected at birth and names no address.
 pub const NetFilter = enum {
-    /// No socket rules (a net namespace isolates, or network is allowed).
+    /// No socket rules: network allowed or isolated by a net namespace,
+    /// and `Spec.allow_unix` keeps AF_UNIX.
     none,
+    /// The default when network needs no seccomp: socket(AF_UNIX) fails
+    /// with EPERM, every other family passes; socketpair() only AF_UNIX
+    /// stream/seqpacket.
+    no_unix,
     /// socket() and socketpair() only for AF_UNIX; every other family
     /// (inet, inet6, packet, netlink, vsock, ...) fails with EPERM.
     unix_only,
@@ -71,6 +81,7 @@ const base_len = 6 + 2 * (deny_eperm.len + deny_enosys.len) + 1;
 fn netLen(comptime f: NetFilter) usize {
     return switch (f) {
         .none => 0,
+        .no_unix => 5 + 8,
         .unix_only => 5 + 5,
         .no_sockets => 2 + 8,
     };
@@ -81,6 +92,22 @@ fn sysNr(comptime name: []const u8) u32 {
 }
 
 const ret_eperm = SECCOMP.RET.ERRNO | @as(u32, @intFromEnum(linux.E.PERM));
+
+/// socketpair(AF_UNIX, type & 0xf != SOCK_DGRAM, ...) only: a datagram
+/// socket could sendto() any host socket address. 8 instructions; every
+/// branch returns, so a fall-through still holds nr.
+fn socketpairStreamOnly(p: []SockFilter, at: usize) usize {
+    const i = at;
+    p[i] = jump(BPF_JMP_JEQ_K, sysNr("socketpair"), 0, 7);
+    p[i + 1] = stmt(BPF_LD_W_ABS, off_arg0);
+    p[i + 2] = jump(BPF_JMP_JEQ_K, linux.AF.UNIX, 0, 4);
+    p[i + 3] = stmt(BPF_LD_W_ABS, off_arg1);
+    p[i + 4] = stmt(BPF_ALU_AND_K, sock_type_mask);
+    p[i + 5] = jump(BPF_JMP_JEQ_K, linux.SOCK.DGRAM, 1, 0);
+    p[i + 6] = stmt(BPF_RET_K, SECCOMP.RET.ALLOW);
+    p[i + 7] = stmt(BPF_RET_K, ret_eperm);
+    return i + 8;
+}
 
 fn build(comptime f: NetFilter) [base_len + netLen(f)]SockFilter {
     @setEvalBranchQuota(10_000);
@@ -103,6 +130,16 @@ fn build(comptime f: NetFilter) [base_len + netLen(f)]SockFilter {
     // fall-through.
     switch (f) {
         .none => {},
+        .no_unix => {
+            // socket(family, ...): every family but AF_UNIX.
+            p[i] = jump(BPF_JMP_JEQ_K, sysNr("socket"), 0, 4);
+            p[i + 1] = stmt(BPF_LD_W_ABS, off_arg0);
+            p[i + 2] = jump(BPF_JMP_JEQ_K, linux.AF.UNIX, 0, 1);
+            p[i + 3] = stmt(BPF_RET_K, ret_eperm);
+            p[i + 4] = stmt(BPF_RET_K, SECCOMP.RET.ALLOW);
+            i += 5;
+            i = socketpairStreamOnly(&p, i);
+        },
         .unix_only => {
             // socket(family, ...): AF_UNIX only.
             p[i] = jump(BPF_JMP_JEQ_K, sysNr("socket"), 0, 4);
@@ -122,17 +159,7 @@ fn build(comptime f: NetFilter) [base_len + netLen(f)]SockFilter {
             p[i] = jump(BPF_JMP_JEQ_K, sysNr("socket"), 0, 1);
             p[i + 1] = stmt(BPF_RET_K, ret_eperm);
             i += 2;
-            // socketpair(AF_UNIX, type & 0xf != SOCK_DGRAM, ...) only: a
-            // datagram socket could sendto() a host abstract address.
-            p[i] = jump(BPF_JMP_JEQ_K, sysNr("socketpair"), 0, 7);
-            p[i + 1] = stmt(BPF_LD_W_ABS, off_arg0);
-            p[i + 2] = jump(BPF_JMP_JEQ_K, linux.AF.UNIX, 0, 4);
-            p[i + 3] = stmt(BPF_LD_W_ABS, off_arg1);
-            p[i + 4] = stmt(BPF_ALU_AND_K, sock_type_mask);
-            p[i + 5] = jump(BPF_JMP_JEQ_K, linux.SOCK.DGRAM, 1, 0);
-            p[i + 6] = stmt(BPF_RET_K, SECCOMP.RET.ALLOW);
-            p[i + 7] = stmt(BPF_RET_K, ret_eperm);
-            i += 8;
+            i = socketpairStreamOnly(&p, i);
         },
     }
     for (deny_eperm) |name| {
@@ -153,6 +180,7 @@ fn build(comptime f: NetFilter) [base_len + netLen(f)]SockFilter {
 
 /// The filter programs, computed at compile time.
 pub const program = build(.none);
+pub const program_no_unix = build(.no_unix);
 pub const program_unix_only = build(.unix_only);
 pub const program_no_sockets = build(.no_sockets);
 
@@ -161,6 +189,7 @@ pub const program_no_sockets = build(.no_sockets);
 pub fn install(f: NetFilter) linux.E {
     const fprog: SockFprog = switch (f) {
         .none => .{ .len = program.len, .filter = &program },
+        .no_unix => .{ .len = program_no_unix.len, .filter = &program_no_unix },
         .unix_only => .{ .len = program_unix_only.len, .filter = &program_unix_only },
         .no_sockets => .{ .len = program_no_sockets.len, .filter = &program_no_sockets },
     };
@@ -209,13 +238,25 @@ fn checkFilter(f: NetFilter) !void {
         if (install(f) != .SUCCESS) linux.exit_group(11);
         const fams = [_]u32{ linux.AF.INET, linux.AF.INET6, linux.AF.PACKET, linux.AF.NETLINK, linux.AF.VSOCK, linux.AF.TIPC, linux.AF.BLUETOOTH, 63 };
         for (fams) |fam| {
-            if (linux.errno(linux.socket(fam, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0)) != .PERM) linux.exit_group(12);
+            // no_unix leaves other families to the kernel (EAFNOSUPPORT,
+            // EPERM for packet without caps, ...).
+            const s = linux.socket(fam, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+            if (f != .no_unix and linux.errno(s) != .PERM) linux.exit_group(12);
+            if (sys.ok(s)) _ = linux.close(@intCast(s));
             var pair: [2]i32 = undefined;
             if (linux.errno(linux.socketpair(fam, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)) != .PERM) linux.exit_group(13);
         }
-        const u = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        if (f == .no_unix) {
+            const in = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+            if (!sys.ok(in)) linux.exit_group(19);
+            _ = linux.close(@intCast(in));
+        }
+        // AF_LOCAL is AF_UNIX: one number, one rule.
+        const u = linux.socket(linux.AF.LOCAL, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
         if (sys.ok(u) != (f == .unix_only)) linux.exit_group(14);
-        if (f == .no_sockets and linux.errno(u) != .PERM) linux.exit_group(15);
+        if (f != .unix_only and linux.errno(u) != .PERM) linux.exit_group(15);
+        const ud = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        if (sys.ok(ud) != (f == .unix_only)) linux.exit_group(20);
         var pair: [2]i32 = undefined;
         if (!sys.ok(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair))) linux.exit_group(16);
         const dg = linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0, &pair);
@@ -225,6 +266,10 @@ fn checkFilter(f: NetFilter) !void {
     }
     const status = try sys.waitPid(@intCast(rc));
     try std.testing.expectEqual(@as(u32, 0), sys.exitCode(status));
+}
+
+test "no_unix filter (the default): socket(AF_UNIX/AF_LOCAL) denied, inet allowed, socketpair only AF_UNIX stream (real, forked)" {
+    try checkFilter(.no_unix);
 }
 
 test "unix_only filter: only AF_UNIX for socket and socketpair; vsock and inet socketpair denied (real, forked)" {
