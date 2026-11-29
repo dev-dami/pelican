@@ -99,6 +99,9 @@ pub const Status = struct {
     data_dir: []const u8 = "",
     /// Modules that are still stubs or failed to start ("cgroup: ...").
     degraded: []const []const u8 = &.{},
+    /// Extra status lines: journal health, governor capacity, queue,
+    /// rung warnings (Child.reduced).
+    details: []const []const u8 = &.{},
 };
 
 pub const Backend = struct {
