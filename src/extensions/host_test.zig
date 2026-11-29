@@ -429,36 +429,46 @@ test "loadAll reads extensions.d; reload keeps the old set on a bad config" {
     var fx: Fixture = undefined;
     try fx.init("dir");
     defer fx.deinit();
+    // The config dir must pass the trusted walk (no group/other-writable
+    // ancestor), so it sits beside the 0777 fixture dir, not inside it.
+    var cb: [256]u8 = undefined;
+    const cfg_dir = try std.fmt.bufPrint(&cb, "{s}-cfg", .{fx.dir});
     var zb: [256]u8 = undefined;
-    _ = linux.mkdir(try std.fmt.bufPrintZ(&zb, "{s}/extensions.d", .{fx.dir}), 0o755);
+    _ = linux.mkdir(try std.fmt.bufPrintZ(&zb, "{s}", .{cfg_dir}), 0o755);
+    _ = linux.mkdir(try std.fmt.bufPrintZ(&zb, "{s}/extensions.d", .{cfg_dir}), 0o755);
+    defer if (std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "rm", "-rf", cfg_dir } })) |r| {
+        std.testing.allocator.free(r.stdout);
+        std.testing.allocator.free(r.stderr);
+    } else |_| {};
+    var nb: [256]u8 = undefined;
     var tb: [512]u8 = undefined;
     const toml = try std.fmt.bufPrint(&tb,
         \\[extensions.fake]
-        \\command = ["../fake.sh"]
-        \\timeout = "2s"
+        \\command = ["{s}/fake.sh"]
+        \\timeout = "{d}ms"
         \\env = {{ OUT = "{s}" }}
         \\
-    , .{fx.dir});
-    try fx.write("extensions.d/10-fake.toml", toml, 0o644);
-    try fx.write("pelican.toml", "[policies.p]\nmatch = \"*\"\nmemory_max = \"1GiB\"\n", 0o644);
+    , .{ fx.dir, ms(2000), fx.dir });
+    try fx.write(try std.fmt.bufPrint(&nb, "../{s}-cfg/extensions.d/10-fake.toml", .{std.fs.path.basename(fx.dir)}), toml, 0o644);
+    try fx.write(try std.fmt.bufPrint(&nb, "../{s}-cfg/pelican.toml", .{std.fs.path.basename(fx.dir)}), "[policies.p]\nmatch = \"*\"\nmemory_max = \"1GiB\"\n", 0o644);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
     defer h.deinit();
-    try h.loadAll(std.testing.io, fx.dir);
+    try h.loadAll(std.testing.io, cfg_dir);
     try std.testing.expectEqual(@as(usize, 1), h.exts.items.len);
     try std.testing.expectEqual(.ready, h.exts.items[0].state);
     try std.testing.expectEqual(@as(usize, 1), h.policies.len);
 
-    try fx.write("extensions.d/20-bad.toml", "[extensions.bad]\ncomand = [\"x\"]\n", 0o644);
-    try std.testing.expectError(error.UnknownKey, h.reload(std.testing.io, fx.dir));
+    try fx.write(try std.fmt.bufPrint(&nb, "../{s}-cfg/extensions.d/20-bad.toml", .{std.fs.path.basename(fx.dir)}), "[extensions.bad]\ncomand = [\"x\"]\n", 0o644);
+    try std.testing.expectError(error.UnknownKey, h.reload(std.testing.io, cfg_dir));
     try std.testing.expectEqual(.ready, h.exts.items[0].state);
     try std.testing.expectEqual(@as(usize, 2), h.diag.line);
 
-    try fx.write("extensions.d/20-bad.toml", "# fixed\n", 0o644);
-    try h.reload(std.testing.io, fx.dir);
+    try fx.write(try std.fmt.bufPrint(&nb, "../{s}-cfg/extensions.d/20-bad.toml", .{std.fs.path.basename(fx.dir)}), "# fixed\n", 0o644);
+    try h.reload(std.testing.io, cfg_dir);
     try std.testing.expectEqual(.ready, h.exts.items[0].state);
     _ = a;
 }
