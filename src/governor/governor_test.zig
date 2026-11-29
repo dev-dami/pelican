@@ -663,3 +663,82 @@ test "aging: a long-waiting low-priority request is not starved by newer high-pr
     const p2 = try g.plan(arena.allocator(), snap);
     try t.expectEqualStrings("new-high", p2.admit[0].id);
 }
+
+test "admission does not spend eviction reclaim before a snapshot shows it" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB };
+    var insts = [_]gov.Instance{.{ .id = "i", .state = .idle, .last_active_ms = 0, .memory_current = 600 * MiB }};
+    const reqs = [_]gov.Request{.{ .id = "r", .memory_min = 64 * MiB, .memory_default = 300 * MiB, .arrived_ms = 1 }};
+    const snap: gov.Snapshot = .{ .now_ms = 2, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts, .requests = &reqs };
+    // anon unknown: i is evicted, r waits for the reclaim to show.
+    const p = try g.plan(arena.allocator(), snap);
+    try expectIds(&.{"i"}, try ids(arena.allocator(), p.evict));
+    try t.expectEqual(@as(usize, 0), p.admit.len);
+    try t.expectEqual(gov.QueueReason.reclaiming, p.queue[0].reason);
+    // anon known (dies with the process): that much is credited at once.
+    insts[0].memory_anon = 500 * MiB;
+    const p2 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 1), p2.evict.len);
+    try t.expectEqual(@as(usize, 1), p2.admit.len);
+}
+
+test "admission is gated while global PSI some is high, with hysteresis; NaN counts as pressure" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const reqs = [_]gov.Request{.{ .id = "r", .memory_default = 256 * MiB }};
+    var snap: gov.Snapshot = .{ .now_ms = 0, .budget = budget6, .settings = .{ .admit_psi_some = 50, .admit_psi_resume = 25 }, .instances = &.{}, .requests = &reqs };
+    snap.psi.some_avg10 = 60;
+    const p0 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), p0.admit.len);
+    try t.expectEqual(gov.QueueReason.pressure, p0.queue[0].reason);
+    snap.psi.some_avg10 = 30; // under the gate, above resume: still gated
+    try t.expectEqual(@as(usize, 0), (try g.plan(arena.allocator(), snap)).admit.len);
+    snap.psi.some_avg10 = 10;
+    try t.expectEqual(@as(usize, 1), (try g.plan(arena.allocator(), snap)).admit.len);
+    snap.psi.some_avg10 = 30; // ungated and under the gate: stays open
+    try t.expectEqual(@as(usize, 1), (try g.plan(arena.allocator(), snap)).admit.len);
+    snap.psi.some_avg10 = std.math.nan(f32);
+    try t.expectEqual(gov.QueueReason.pressure, (try g.plan(arena.allocator(), snap)).queue[0].reason);
+}
+
+test "anti-thrash: a pressure-evicted instance backs off before resuming, longer each cycle" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{}, gov.policy.fair_share);
+    defer g.deinit();
+    const b: gov.Budget = .{ .memory = 1 * GiB };
+    const st: gov.Settings = .{ .hibernation = false, .resume_backoff_ms = 30_000 };
+    // y runs at 700 MiB (between the watermarks); x idles at 300 MiB.
+    var insts = [_]gov.Instance{
+        .{ .id = "y", .state = .running, .memory_current = 700 * MiB },
+        .{ .id = "x", .state = .idle, .last_active_ms = 0, .memory_current = 300 * MiB },
+    };
+    const p0 = try g.plan(arena.allocator(), .{ .now_ms = 1000, .budget = b, .settings = st, .instances = &insts });
+    try expectIds(&.{"x"}, try ids(arena.allocator(), p0.evict));
+    try t.expectEqual(gov.EvictReason.pressure, p0.evict[0].reason);
+    insts[1].state = .evicted;
+    insts[1].memory_current = 0;
+    const want = [_]gov.Request{.{ .id = "x", .kind = .@"resume", .memory_default = 128 * MiB, .arrived_ms = 2000 }};
+    var snap: gov.Snapshot = .{ .now_ms = 2000, .budget = b, .settings = st, .instances = &insts, .requests = &want };
+    // Still above the low watermark: x must wait out its backoff.
+    const p1 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), p1.admit.len);
+    try t.expectEqual(gov.QueueReason.backoff, p1.queue[0].reason);
+    snap.now_ms = 31_001;
+    const p2 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 1), p2.admit.len);
+    // Evicted for pressure again: the next backoff is longer (2x).
+    insts[1] = .{ .id = "x", .state = .idle, .last_active_ms = 0, .memory_current = 300 * MiB };
+    const p3 = try g.plan(arena.allocator(), .{ .now_ms = 50_000, .budget = b, .settings = st, .instances = &insts });
+    try expectIds(&.{"x"}, try ids(arena.allocator(), p3.evict));
+    insts[1].state = .evicted;
+    insts[1].memory_current = 0;
+    snap.now_ms = 50_000 + 45_000; // past 1x, inside 2x
+    try t.expectEqual(gov.QueueReason.backoff, (try g.plan(arena.allocator(), snap)).queue[0].reason);
+    // Once pressure clears (under the low watermark), the backoff is waived.
+    insts[0].memory_current = 200 * MiB;
+    try t.expectEqual(@as(usize, 1), (try g.plan(arena.allocator(), snap)).admit.len);
+}
