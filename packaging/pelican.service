@@ -1,0 +1,57 @@
+# Pelican Core daemon, system-wide (root). install.sh puts it at
+# /etc/systemd/system/pelican.service. Override with `systemctl edit pelican`.
+[Unit]
+Description=Pelican Core execution runtime
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Switch to Type=notify once the daemon sends READY=1.
+Type=simple
+ExecStart=/usr/local/bin/pelican daemon --foreground
+Restart=on-failure
+RestartSec=2s
+# SIGTERM to the daemon first so it can checkpoint, then SIGKILL the rest.
+KillMode=mixed
+TimeoutStopSec=30s
+
+# The daemon manages the cgroup subtree below its unit: per-instance children
+# with memory/cpu/pids limits.
+Delegate=yes
+# Instances are bounded by the daemon's own budget, not by systemd defaults.
+TasksMax=infinity
+LimitNOFILE=1048576
+
+# Socket group: members of `pelican` may talk to the daemon.
+User=root
+Group=pelican
+RuntimeDirectory=pelican
+RuntimeDirectoryMode=0750
+StateDirectory=pelican
+StateDirectoryMode=0750
+ConfigurationDirectory=pelican
+
+# Hardening, limited to what still lets the daemon create namespaces, mount
+# overlays, pivot_root and write its cgroup tree. Seccomp-based options are
+# inherited by every instance, so only harmless ones are set.
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+UMask=0027
+# Deliberately NOT set (each breaks isolation or instances):
+#   RestrictNamespaces       instances need user/pid/mount/net/ipc/uts ns
+#   ProtectControlGroups     the daemon writes /sys/fs/cgroup
+#   ProtectKernelTunables    makes /sys read-only, including the cgroup tree
+#   ProtectHostname          seccomp-blocks sethostname inside instances
+#   MemoryDenyWriteExecute   breaks JIT runtimes (node, java) in instances
+#   PrivateDevices, CapabilityBoundingSet   rootfs setup needs CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target
