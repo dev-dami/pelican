@@ -12,11 +12,11 @@ pub const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
 
 /// Fail with EPERM once the sandbox is set up.
 pub const deny_eperm = [_][]const u8{
-    "kexec_load",     "kexec_file_load", "init_module",  "finit_module", "delete_module",
-    "bpf",            "perf_event_open", "keyctl",       "add_key",      "request_key",
-    "userfaultfd",    "mount",           "umount2",      "pivot_root",   "swapon",
-    "swapoff",        "reboot",          "open_by_handle_at", "fsopen",  "fsconfig",
-    "fsmount",        "fspick",          "move_mount",   "open_tree",    "mount_setattr",
+    "kexec_load",  "kexec_file_load", "init_module",       "finit_module", "delete_module",
+    "bpf",         "perf_event_open", "keyctl",            "add_key",      "request_key",
+    "userfaultfd", "mount",           "umount2",           "pivot_root",   "swapon",
+    "swapoff",     "reboot",          "open_by_handle_at", "fsopen",       "fsconfig",
+    "fsmount",     "fspick",          "move_mount",        "open_tree",    "mount_setattr",
 };
 /// Fail with ENOSYS (callers treat it as "not supported" and fall back).
 pub const deny_enosys = [_][]const u8{ "io_uring_setup", "io_uring_enter", "io_uring_register" };

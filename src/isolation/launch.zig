@@ -21,26 +21,25 @@ const default_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
 
 /// Devices bound from the host into the minimal /dev of rung full.
 const dev_nodes = [_][2]Z{
-    .{ "/dev/null", "dev/null" },     .{ "/dev/zero", "dev/zero" },
-    .{ "/dev/full", "dev/full" },     .{ "/dev/random", "dev/random" },
+    .{ "/dev/null", "dev/null" },       .{ "/dev/zero", "dev/zero" },
+    .{ "/dev/full", "dev/full" },       .{ "/dev/random", "dev/random" },
     .{ "/dev/urandom", "dev/urandom" }, .{ "/dev/tty", "dev/tty" },
 };
 const dev_links = [_][2]Z{
-    .{ "/proc/self/fd", "dev/fd" },     .{ "/proc/self/fd/0", "dev/stdin" },
+    .{ "/proc/self/fd", "dev/fd" },       .{ "/proc/self/fd/0", "dev/stdin" },
     .{ "/proc/self/fd/1", "dev/stdout" }, .{ "/proc/self/fd/2", "dev/stderr" },
 };
 
 /// Light rung: read+execute system paths. /etc is a short list of files a
 /// program needs to start and resolve names, not the whole dir.
 const light_ro = [_]Z{
-    "/usr",                "/bin",                "/sbin",          "/lib",
-    "/lib64",              "/lib32",              "/etc/passwd",    "/etc/group",
-    "/etc/hosts",          "/etc/resolv.conf",    "/etc/nsswitch.conf", "/etc/host.conf",
-    "/etc/ld.so.cache",    "/etc/ld.so.conf",     "/etc/ld.so.conf.d", "/etc/localtime",
-    "/etc/ssl",            "/etc/ca-certificates", "/etc/alternatives", "/etc/os-release",
+    "/usr",             "/bin",                 "/sbin",              "/lib",
+    "/lib64",           "/lib32",               "/etc/passwd",        "/etc/group",
+    "/etc/hosts",       "/etc/resolv.conf",     "/etc/nsswitch.conf", "/etc/host.conf",
+    "/etc/ld.so.cache", "/etc/ld.so.conf",      "/etc/ld.so.conf.d",  "/etc/localtime",
+    "/etc/ssl",         "/etc/ca-certificates", "/etc/alternatives",  "/etc/os-release",
 };
 const light_dev = [_]Z{ "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty" };
-
 
 /// Namespaces in setns order (user first: it grants the caps for the rest).
 const ns_kinds = [_]struct { flag: u64, name: []const u8 }{
