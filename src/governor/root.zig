@@ -204,6 +204,9 @@ pub const Plan = struct {
     /// Running execs that may not be evicted hold guarantees above the pool;
     /// their memory.high was scaled below memory_min to keep the budget.
     overcommitted: bool = false,
+    /// Unscaled sum(memory_min) minus the pool when overcommitted (0
+    /// otherwise): how far guarantees could not be honoured.
+    shortfall_bytes: u64 = 0,
     /// Limits lowered inside their cooldown because the pool required it.
     forced_decreases: u32 = 0,
 
@@ -528,8 +531,12 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                 while (i < cands.running.len and (acct.used > target or acct.guaranteed > pool)) : (i += 1) {
                     const w = cands.running[i];
                     if (w.evict != null or (pass == 0 and w.protected)) continue;
-                    if (!mayPreempt(s, w, beneficiary)) break; // sorted by priority
-                    try doEvict(arena, &evicts, &acct, w, .preempted);
+                    // Sorted by priority. Guarantees above the pool are a hard
+                    // limit: with preemption on, running execs go in policy
+                    // order rather than being squeezed toward an OOM kill.
+                    const hard_g = acct.guaranteed > pool;
+                    if (!(mayPreempt(s, w, beneficiary) or (s.preemption and hard_g))) break;
+                    try doEvict(arena, &evicts, &acct, w, if (hard_g) .budget else .preempted);
                 }
                 const hard = acct.guaranteed > pool or acct.used > bud.memory;
                 if (!hard) break;
@@ -617,14 +624,14 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     for (works.items) |*w| {
         if (w.evict == null) n += 1;
     }
-    const A = struct { id: []const u8, b: Bounds, want: u64, weight: u64, busy: bool, alloc: u64 = 0, prev: u64 = 0, prev_max: u64 = 0, limit_ms: ?i64 = null, admitted: bool = false };
+    const A = struct { id: []const u8, b: Bounds, cur: u64 = 0, want: u64, weight: u64, busy: bool, alloc: u64 = 0, prev: u64 = 0, prev_max: u64 = 0, limit_ms: ?i64 = null, admitted: bool = false };
     const items = try arena.alloc(A, n);
     {
         var k: usize = 0;
         for (works.items) |*w| {
             if (w.evict != null) continue;
             const d = if (s.memory_elastic) pol.demand(pol.ctx, w.inst, s) else w.b.def;
-            items[k] = .{ .id = w.inst.id, .b = w.b, .want = std.math.clamp(d, w.b.min, w.b.max), .weight = @max(1, pol.weight(pol.ctx, w.inst)), .busy = s.memory_elastic and w.inst.isBusy(s), .prev = w.prev_high, .prev_max = w.prev_max, .limit_ms = w.limit_ms };
+            items[k] = .{ .id = w.inst.id, .b = w.b, .cur = w.inst.memory_current, .want = std.math.clamp(d, w.b.min, w.b.max), .weight = @max(1, pol.weight(pol.ctx, w.inst)), .busy = s.memory_elastic and w.inst.isBusy(s), .prev = w.prev_high, .prev_max = w.prev_max, .limit_ms = w.limit_ms };
             k += 1;
         }
         for (admit_bounds.items) |ab| {
@@ -635,8 +642,12 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     }
     var guaranteed: u64 = 0;
     for (items) |*it| guaranteed +|= it.b.min;
-    // Only possible when unevictable running execs alone exceed the pool:
-    // the budget wins, guarantees are scaled down and the plan is flagged.
+    // Only possible when running execs that may not be evicted (preemption
+    // off, or protected) alone exceed the pool: memory.high is scaled below
+    // the guarantees so the kernel throttles and reclaims, memory.max stays
+    // at or above current usage (no OOM kill), and the plan reports the
+    // unscaled total plus the shortfall.
+    const unscaled_guaranteed = guaranteed;
     const overcommitted = guaranteed > pool;
     for (items) |*it| {
         it.alloc = if (overcommitted) @intCast(@as(u128, it.b.min) * pool / guaranteed) else it.b.min;
@@ -646,7 +657,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         it.want = @max(it.want, it.alloc);
     };
     guaranteed = 0;
-    for (items) |it| guaranteed += it.b.min;
+    for (items) |it| guaranteed +|= it.b.min;
     var remaining = pool -| guaranteed;
     {
         const caps = try arena.alloc(u64, n);
@@ -743,7 +754,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         for (items, final, was_forced) |it, f, wf| {
             allocated +|= f;
             if (it.admitted) continue;
-            const mx = ceiling(it.b, f, guaranteed, pool);
+            const mx = @max(it.cur, ceiling(it.b, f, guaranteed, pool));
             if (f != it.prev or mx != it.prev_max) try limits.append(arena, .{ .id = it.id, .high = f, .max = mx, .forced = wf });
         }
         for (admit_bounds.items) |ab| {
@@ -761,7 +772,8 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             .pool = pool,
             .used_before = used_before,
             .used_after = acct.used,
-            .guaranteed = guaranteed,
+            .guaranteed = unscaled_guaranteed,
+            .shortfall_bytes = unscaled_guaranteed -| pool,
             .allocated = allocated,
             .active = acct.active,
             .overcommitted = overcommitted,
@@ -772,7 +784,9 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
 
 /// memory.max for one resident: its own max, but never so high that it could
 /// eat into the other residents' guarantees (sum_min includes its own min),
-/// and never below the memory.high it is given.
+/// and never below the memory.high it is given. Callers also keep it at or
+/// above current usage: lowering max under usage is an OOM kill, which only
+/// eviction (preemption) may cause.
 fn ceiling(b: Bounds, high: u64, sum_min: u64, pool: u64) u64 {
     const others = sum_min -| b.min;
     return @max(high, @min(b.max, pool -| others));
