@@ -261,11 +261,18 @@ pub const Modules = struct {
             .idle_timeout_ms = c.hibernation.idle_timeout_ms,
             .hibernate_on_await = c.hibernation.hibernate_on_await,
         };
-        // Tuning keys land with h-c1; read them only once they exist.
-        inline for (.{ "cooldown_ms", "lend_reserve", "head_timeout_ms", "backfill_window_ms", "aging_ms" }) |k| {
-            if (@hasField(config.Scheduler, k)) @field(s, k) = @field(c.scheduler, k);
-        }
-        if (@hasField(config.Hibernation, "suspend_enabled")) s.suspend_enabled = c.hibernation.suspend_enabled;
+        // [scheduler] tuning (config defaults win over governor defaults,
+        // e.g. head_timeout 3m).
+        s.cooldown_ms = c.scheduler.cooldown_ms;
+        s.lend_reserve = c.scheduler.lend_reserve;
+        s.backfill_window_ms = c.scheduler.backfill_window_ms;
+        s.head_timeout_ms = c.scheduler.head_timeout_ms;
+        s.resume_backoff_ms = c.scheduler.resume_backoff_ms;
+        s.resume_calm_ticks = c.scheduler.calm_ticks;
+        s.hard_limit_mode = switch (c.scheduler.hard_limit_mode) {
+            inline else => |m| @field(governor.HardLimitMode, @tagName(m)),
+        };
+        s.suspend_enabled = c.hibernation.suspend_enabled;
         return s;
     }
 
@@ -1133,22 +1140,13 @@ fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?ins
 /// file itself must be owned by root or us and not group/other-writable;
 /// as root a symlinked pelican.toml is refused. Missing file = defaults.
 pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8) !config.Config {
-    _ = io;
-    const path = try std.fs.path.join(arena, &.{ config_dir, config.file_name });
-    var f: config.safefile.Fail = .{};
-    var tg = config.safefile.open(arena, path, false, &f) catch |e| {
-        if (e == error.FileNotFound) return .{};
-        last_config_why = f.msg;
-        return e;
-    };
-    defer tg.close();
-    const text = (tg.read(arena, config.max_file_bytes, &f) catch |e| {
-        last_config_why = f.msg;
-        return e;
-    }) orelse return .{};
+    // c1's load: trusted chain as root (error.UntrustedConfig otherwise).
     var d: config.Diag = .{};
-    return config.parseDiag(arena, text, &d) catch |e| {
-        last_config_why = d.msg;
+    return config.loadDiag(arena, io, config_dir, &d) catch |e| {
+        last_config_why = if (d.line > 0)
+            std.fmt.allocPrint(arena, "line {d}:{d}: {s}", .{ d.line, d.col, d.msg }) catch d.msg
+        else
+            d.msg;
         return e;
     };
 }
