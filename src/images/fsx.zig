@@ -264,6 +264,19 @@ pub const AnchorError = Error || error{UntrustedAncestor};
 /// The result is a pinned O_DIRECTORY fd: everything below is reached
 /// relative to it, so no ancestor rename or swap can redirect later opens.
 pub fn openAnchored(path: []const u8) AnchorError!Fd {
+    return openAnchoredMode(path, null);
+}
+
+/// `openAnchored` that creates missing components (`mode`, before umask)
+/// with mkdirat on the already validated parent fd, then opens and checks
+/// the new dir like any other: nothing is created under an ancestor that
+/// failed `anchoredOk`, and no path is re-resolved. `path` is the realpath
+/// of the longest existing prefix followed by the missing names.
+pub fn openAnchoredCreate(path: []const u8, mode: u32) AnchorError!Fd {
+    return openAnchoredMode(path, mode);
+}
+
+fn openAnchoredMode(path: []const u8, create: ?u32) AnchorError!Fd {
     if (path.len == 0 or path[0] != '/') return error.BadPath;
     var cur = try openat(linux.AT.FDCWD, "/", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
     errdefer close(cur);
@@ -273,7 +286,11 @@ pub fn openAnchored(path: []const u8) AnchorError!Fd {
     while (name) |c| {
         if (!validComponent(c)) return error.BadPath;
         const nxt = it.next();
-        const fd = openat(cur, c, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |e| {
+        const fd = openat(cur, c, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |e| retry: {
+            if (e == error.NotFound) if (create) |m| {
+                mkdirAt(cur, c, m) catch |me| if (me != error.Exists) return me;
+                break :retry try openat(cur, c, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+            };
             if (e == error.NotDir) {
                 const ls = lstatAt(cur, c) catch return e;
                 if (ls.isLink()) return error.SymlinkInPath;

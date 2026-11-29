@@ -6,11 +6,13 @@
 set -euo pipefail
 D="$(mktemp -d /tmp/pelican-c7-e2e.XXXXXX)"
 RL="" created_user=0
+# Unique per run: parallel e2e runs must not share (or delete) a temp user.
+TU="ptc7$$"; TU="${TU:0:31}"
 cleanup() {
   rm -rf "$D"
   if [[ -n "$RL" ]]; then rm -rf "$RL"; fi
   # Remove the temp user only if this run created it (never a pre-existing one).
-  if [[ $created_user == 1 ]]; then userdel ptc7 2>/dev/null || true; fi
+  if [[ $created_user == 1 ]]; then userdel "$TU" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 img() { "$PELICAN" image "$@" --data-dir "$D/data"; }
@@ -74,6 +76,16 @@ err="$(PELICAN_IMAGE_BUDGET_MB=0 img extend host --with "dir:$D/tool" --name hos
 img rm host-b >/dev/null
 err="$(img rm host-tool 2>&1 || true)"
 [[ "$err" == *"no image"* ]] || fail "rm missing: $err"
+# h2-c7: an image dir others could rewrite is refused; rm still removes it.
+img extend host --with "dir:$D/tool" --name host-u >/dev/null || fail "extend host-u"
+chmod 0777 "$D/data/images/host-u"
+err="$(img inspect host-u 2>&1 || true)"
+[[ "$err" == *"UntrustedImage"* ]] || fail "untrusted image not refused: $err"
+img rm host-u | grep -q "removed host-u" || fail "rm untrusted image"
+# h2-c7: nothing is created under a replaceable (0777, non-sticky) ancestor.
+mkdir -p "$D/open"; chmod 0777 "$D/open"
+if "$PELICAN" image create host --data-dir "$D/open/data" >/dev/null 2>&1; then fail "store under an untrusted ancestor accepted"; fi
+[[ ! -e "$D/open/data" ]] || fail "store created under an untrusted ancestor"
 
 # --- real rootfs assembly (root only)
 # The interpreter the builder would bind: first python3, then python, in PATH
@@ -184,20 +196,20 @@ PY
 fi
 # --- rootless: the same store operations as an unprivileged user
 if [[ $(id -u) == 0 ]] && command -v useradd >/dev/null && command -v runuser >/dev/null; then
-  if ! id ptc7 >/dev/null 2>&1; then
-    useradd --no-create-home --shell /usr/sbin/nologin ptc7 && created_user=1
+  if ! id "$TU" >/dev/null 2>&1; then
+    useradd --no-create-home --shell /usr/sbin/nologin "$TU" && created_user=1
   fi
-  if id ptc7 >/dev/null 2>&1; then
+  if [[ $created_user == 1 ]]; then
     RL="$(mktemp -d /tmp/pelican-c7-rl.XXXXXX)"
     cp "$PELICAN" "$RL/pelican"; mkdir -p "$RL/tool"; echo hi > "$RL/tool/x"
-    chmod 755 "$RL" "$RL/pelican"; chmod -R a+rX "$RL/tool"; mkdir "$RL/data"; chown ptc7 "$RL/data"
+    chmod 755 "$RL" "$RL/pelican"; chmod -R a+rX "$RL/tool"; mkdir "$RL/data"; chown "$TU" "$RL/data"
     # A read-only dir in the copy: rootless rm must still delete it.
     mkdir "$RL/tool/ro"; echo r > "$RL/tool/ro/f"; chmod 555 "$RL/tool/ro"
-    rl() { runuser -u ptc7 -- env -i PATH=/usr/bin:/bin HOME="$RL/data" "$RL/pelican" image "$@" --data-dir "$RL/data"; }
+    rl() { runuser -u "$TU" -- env -i PATH=/usr/bin:/bin HOME="$RL/data" "$RL/pelican" image "$@" --data-dir "$RL/data"; }
     if [[ $have_bb == 1 ]]; then rl create minimal | grep -q "created minimal" || fail "rootless create minimal"; fi
     rl create host | grep -q "created host" || fail "rootless create host"
     rl extend host --with "dir:$RL/tool" --name host-tool | grep -q "created host-tool" || fail "rootless extend"
-    # An owner-unreadable dir in the layer (mode 000, still ptc7's): rm must
+    # An owner-unreadable dir in the layer (mode 000, still the temp user's): rm must
     # restore owner perms through the pinned inode before listing it.
     chmod 000 "$RL/data/images/host-tool/layer$RL/tool/ro"
     # A world-writable ancestor of the store is refused (anyone could swap it).
