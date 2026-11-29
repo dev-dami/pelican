@@ -331,7 +331,8 @@ pub const Modules = struct {
         });
     }
 
-    fn exec(p: *anyopaque, a: std.mem.Allocator, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
+    fn exec(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
+        _ = caller;
         const self = me(p);
         const H = be.ExecHandle;
         const meta = self.registry.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);

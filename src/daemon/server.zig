@@ -52,6 +52,13 @@ pub const Options = struct {
     max_execs_per_conn: usize = 16,
     /// Kernel send buffer per client socket (SO_SNDBUF); null = default.
     sndbuf: ?u32 = null,
+    /// Connections accepted per loop turn; the rest wait for the next turn
+    /// (the listen fd stays readable), so a flood cannot starve clients.
+    max_accepts_per_turn: usize = 32,
+    /// A new connection must complete `hello` within this.
+    handshake_timeout_ms: i64 = 5_000,
+    /// A connection with no input and nothing streaming is closed after this.
+    idle_timeout_ms: i64 = 60_000,
 };
 
 /// Buffers above this are released once empty, so idle conns stay small.
@@ -84,6 +91,12 @@ const Conn = struct {
     want_write: bool = false,
     /// Monotonic ms when the current unfinished request started; 0 = none.
     partial_since: i64 = 0,
+    /// Peer credentials from SO_PEERCRED.
+    uid: u32 = 0,
+    gid: u32 = 0,
+    /// Monotonic ms: accepted, and last input.
+    opened_ms: i64 = 0,
+    last_input_ms: i64 = 0,
 };
 
 const Waiter = struct {
@@ -107,6 +120,8 @@ const Exec = struct {
     exited: bool = false,
     exit_code: i32 = -1,
     signal: i32 = 0,
+    /// waitid failed: the exit status is unknown; answered as an error.
+    wait_errno: linux.E = .SUCCESS,
 };
 
 pub const Server = struct {
@@ -117,11 +132,15 @@ pub const Server = struct {
     conns: std.AutoHashMapUnmanaged(u32, *Conn) = .empty,
     waiters: std.ArrayList(Waiter) = .empty,
     execs: std.ArrayList(*Exec) = .empty,
+    /// Killed execs not reaped yet (pidfd still open, retried each turn).
+    reaping: std.ArrayList(*Exec) = .empty,
     next_id: u32 = 1,
     stopping: bool = false,
     started_ms: i64,
     next_tick: i64,
     emitted: u64 = 0,
+    /// Test hook: make registering an exec's fds fail.
+    fail_watch: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, backend: be.Backend, opts: Options) !Server {
         var l = try Loop.init();
@@ -138,8 +157,16 @@ pub const Server = struct {
         self.conns.deinit(self.gpa);
         for (self.waiters.items) |w| self.gpa.free(w.pattern);
         self.waiters.deinit(self.gpa);
-        for (self.execs.items) |e| self.freeExec(e, true);
+        for (self.execs.items) |e| self.cancelExec(e);
         self.execs.deinit(self.gpa);
+        // Last chance: the processes were SIGKILLed; wait for each.
+        for (self.reaping.items) |e| {
+            reapBlocking(e.pidfd);
+            self.loop.remove(e.pidfd);
+            closeFd(e.pidfd);
+            self.gpa.destroy(e);
+        }
+        self.reaping.deinit(self.gpa);
         self.loop.deinit();
     }
 
@@ -173,15 +200,19 @@ pub const Server = struct {
         var due = self.next_tick;
         for (self.waiters.items) |w| due = @min(due, w.deadline);
         var cit = self.conns.valueIterator();
-        while (cit.next()) |c| if (c.*.partial_since != 0) {
-            due = @min(due, c.*.partial_since + self.opts.body_timeout_ms);
-        };
+        while (cit.next()) |c| {
+            if (c.*.partial_since != 0) due = @min(due, c.*.partial_since + self.opts.body_timeout_ms);
+            due = @min(due, self.connDeadline(c.*));
+        }
+        if (self.reaping.items.len > 0) due = @min(due, now + 50);
         var timeout: i32 = @intCast(std.math.clamp(due - now, 0, 60_000));
         if (max_wait_ms >= 0) timeout = @min(timeout, max_wait_ms);
         const ready = try self.loop.wait(timeout);
         for (ready) |r| self.onReady(r);
         self.expireWaiters(loop_mod.nowMs());
         self.expireBodies(loop_mod.nowMs());
+        self.expireConns(loop_mod.nowMs());
+        self.retryReap();
         if (loop_mod.nowMs() >= self.next_tick) {
             self.next_tick = loop_mod.nowMs() + self.opts.tick_ms;
             var ar = std.heap.ArenaAllocator.init(self.gpa);
@@ -207,6 +238,7 @@ pub const Server = struct {
                     self.onExec(e, kind);
                     break;
                 };
+                if (kind == .exec_pid) self.retryReap();
             },
         }
     }
@@ -239,7 +271,8 @@ pub const Server = struct {
     // ---- connections ----
 
     fn acceptAll(self: *Server) void {
-        while (true) {
+        var n: usize = 0;
+        while (n < self.opts.max_accepts_per_turn) : (n += 1) {
             const r = linux.accept4(self.opts.listen_fd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
             switch (linux.errno(r)) {
                 .SUCCESS => {},
@@ -251,6 +284,13 @@ pub const Server = struct {
                 },
             }
             const fd: i32 = @intCast(r);
+            // The connection cap is checked before anything is allocated.
+            if (self.conns.count() >= self.opts.max_conns) {
+                const line = "{\"v\":1,\"id\":0,\"error\":{\"code\":\"busy\",\"message\":\"too many connections\"}}\n";
+                _ = linux.sendto(fd, line, line.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+                _ = linux.close(fd);
+                continue;
+            }
             self.admit(fd) catch {
                 _ = linux.close(fd);
             };
@@ -266,7 +306,8 @@ pub const Server = struct {
         if (linux.errno(r) != .SUCCESS) return error.NoPeerCred;
         if (self.opts.sndbuf) |sb| _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&sb), @sizeOf(u32));
         const c = try self.gpa.create(Conn);
-        c.* = .{ .id = self.newId(), .fd = fd };
+        const now = loop_mod.nowMs();
+        c.* = .{ .id = self.newId(), .fd = fd, .uid = cred.uid, .gid = cred.gid, .opened_ms = now, .last_input_ms = now };
         errdefer self.gpa.destroy(c);
         try self.conns.put(self.gpa, c.id, c);
         errdefer _ = self.conns.remove(c.id);
@@ -277,11 +318,6 @@ pub const Server = struct {
             c.closing = true;
             self.flush(c);
             return;
-        }
-        if (self.conns.count() > self.opts.max_conns) {
-            self.sendError(c, 0, protocol.code.busy, "too many connections");
-            c.closing = true;
-            self.flush(c);
         }
     }
 
@@ -311,7 +347,7 @@ pub const Server = struct {
             const e = self.execs.items[i];
             if (e.conn_id == c.id) {
                 _ = self.execs.swapRemove(i);
-                self.freeExec(e, true);
+                self.cancelExec(e);
             } else i += 1;
         }
         _ = self.conns.remove(c.id);
@@ -349,6 +385,37 @@ pub const Server = struct {
         }
     }
 
+    /// When `c` must be closed for idling or a missing handshake.
+    fn connDeadline(self: *Server, c: *const Conn) i64 {
+        if (c.closing) return std.math.maxInt(i64);
+        if (!c.hello) return c.opened_ms +| self.opts.handshake_timeout_ms;
+        if (self.busyConn(c.id)) return std.math.maxInt(i64);
+        return c.last_input_ms +| self.opts.idle_timeout_ms;
+    }
+
+    /// True while `conn_id` has an await or exec streaming.
+    fn busyConn(self: *Server, conn_id: u32) bool {
+        for (self.waiters.items) |w| if (w.conn_id == conn_id) return true;
+        for (self.execs.items) |e| if (e.conn_id == conn_id) return true;
+        return false;
+    }
+
+    fn expireConns(self: *Server, now: i64) void {
+        var it = self.conns.valueIterator();
+        while (it.next()) |cp| {
+            const c = cp.*;
+            if (now < self.connDeadline(c)) continue;
+            if (!c.hello) {
+                self.log("client {d}: no hello within {d} ms; closing", .{ c.id, self.opts.handshake_timeout_ms });
+                self.sendError(c, 0, protocol.code.timeout, "handshake not completed in time; closing");
+            } else {
+                self.log("client {d}: idle for {d} ms; closing", .{ c.id, self.opts.idle_timeout_ms });
+                self.sendError(c, 0, protocol.code.timeout, "connection idle too long; closing");
+            }
+            c.closing = true;
+        }
+    }
+
     fn onReadable(self: *Server, c: *Conn) void {
         var eof = false;
         var budget: usize = 4 * read_chunk;
@@ -381,6 +448,7 @@ pub const Server = struct {
                 break;
             }
             c.inbuf.commit(r);
+            c.last_input_ms = loop_mod.nowMs();
             budget -|= r;
             self.processInput(c);
         }
@@ -520,8 +588,12 @@ pub const Server = struct {
             return;
         }
         if (self.inFlight(c.id, req.id)) {
-            const msg = std.fmt.allocPrint(arena, "request id {d} is already in flight on this connection; use a fresh id", .{req.id}) catch "duplicate request id";
-            self.sendError(c, req.id, protocol.code.bad_request, msg);
+            // Answering on that id would mix two streams: a protocol
+            // violation, reported at connection level (id 0), then closed.
+            const msg = std.fmt.allocPrint(arena, "request id {d} is already in flight on this connection; closing", .{req.id}) catch "duplicate request id; closing";
+            self.log("client {d}: duplicate in-flight id {d}; closing", .{ c.id, req.id });
+            self.sendError(c, 0, protocol.code.bad_request, msg);
+            c.closing = true;
             return;
         }
         self.serve(c, arena, req) catch {
@@ -750,7 +822,7 @@ pub const Server = struct {
                 if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
                 if (self.countFor(c.id).execs >= self.opts.max_execs_per_conn)
                     return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs on this connection (max {d})", .{self.opts.max_execs_per_conn}));
-                switch (self.backend.exec(a, name, argv)) {
+                switch (self.backend.exec(a, .{ .uid = c.uid, .gid = c.gid }, name, argv)) {
                     .fail => |f| self.sendFail(c, req.id, f),
                     .ok => |h| self.startExec(c, req.id, h),
                 }
@@ -822,23 +894,80 @@ pub const Server = struct {
 
     fn startExec(self: *Server, c: *Conn, req_id: u64, h: be.ExecHandle) void {
         const e = self.gpa.create(Exec) catch {
-            closeFd(h.stdout_fd);
-            closeFd(h.stderr_fd);
-            closeFd(h.pidfd);
-            return self.sendError(c, req_id, protocol.code.internal, "out of memory");
+            killReapClose(h);
+            return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
         };
         e.* = .{ .id = self.newId(), .conn_id = c.id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd };
         self.execs.append(self.gpa, e) catch {
-            self.freeExec(e, true);
-            return self.sendError(c, req_id, protocol.code.internal, "out of memory");
+            self.gpa.destroy(e);
+            killReapClose(h);
+            return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
         };
-        if (e.out_fd >= 0) self.loop.add(e.out_fd, tagOf(.exec_out, e.id), false) catch {};
-        if (e.err_fd >= 0) self.loop.add(e.err_fd, tagOf(.exec_err, e.id), false) catch {};
-        self.loop.add(e.pidfd, tagOf(.exec_pid, e.id), false) catch {};
+        if (!self.watchExec(e)) {
+            // Roll back: unregister, kill, reap, report.
+            _ = self.execs.pop();
+            for ([_]i32{ e.out_fd, e.err_fd, e.pidfd }) |fd| if (fd >= 0) self.loop.remove(fd);
+            self.gpa.destroy(e);
+            killReapClose(h);
+            return self.sendError(c, req_id, protocol.code.internal, "cannot watch the process; killed");
+        }
     }
 
-    fn freeExec(self: *Server, e: *Exec, kill: bool) void {
-        if (kill and !e.exited and e.pidfd >= 0) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+    fn watchExec(self: *Server, e: *Exec) bool {
+        if (self.fail_watch) return false;
+        if (e.out_fd >= 0) self.loop.add(e.out_fd, tagOf(.exec_out, e.id), false) catch return false;
+        if (e.err_fd >= 0) self.loop.add(e.err_fd, tagOf(.exec_err, e.id), false) catch return false;
+        self.loop.add(e.pidfd, tagOf(.exec_pid, e.id), false) catch return false;
+        return true;
+    }
+
+    /// Stop an exec whose client is gone or the daemon is stopping: kill
+    /// via the pidfd, close its pipes, and keep the pidfd until reaped.
+    fn cancelExec(self: *Server, e: *Exec) void {
+        for ([_]*i32{ &e.out_fd, &e.err_fd }) |fd| if (fd.* >= 0) {
+            self.loop.remove(fd.*);
+            closeFd(fd.*);
+            fd.* = -1;
+        };
+        if (e.pidfd < 0) return self.gpa.destroy(e);
+        if (!e.exited) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+        if (e.exited or tryReap(e.pidfd) != .pending) {
+            self.loop.remove(e.pidfd);
+            closeFd(e.pidfd);
+            return self.gpa.destroy(e);
+        }
+        self.reaping.append(self.gpa, e) catch {
+            // No room to track it: wait now (SIGKILL is already sent).
+            reapBlocking(e.pidfd);
+            self.loop.remove(e.pidfd);
+            closeFd(e.pidfd);
+            self.gpa.destroy(e);
+        };
+    }
+
+    /// Non-blocking waitid on every killed exec; frees those reaped.
+    fn retryReap(self: *Server) void {
+        var i: usize = 0;
+        while (i < self.reaping.items.len) {
+            const e = self.reaping.items[i];
+            if (tryReap(e.pidfd) == .pending) {
+                i += 1;
+                continue;
+            }
+            _ = self.reaping.swapRemove(i);
+            self.loop.remove(e.pidfd);
+            closeFd(e.pidfd);
+            self.gpa.destroy(e);
+        }
+    }
+
+    /// Execs being reaped (tests).
+    pub fn reapingCount(self: *const Server) usize {
+        return self.reaping.items.len;
+    }
+
+    /// Free a finished exec (exited and reaped, pipes at EOF).
+    fn freeExec(self: *Server, e: *Exec) void {
         for ([_]*i32{ &e.out_fd, &e.err_fd, &e.pidfd }) |fd| if (fd.* >= 0) {
             self.loop.remove(fd.*);
             _ = linux.close(fd.*);
@@ -869,8 +998,10 @@ pub const Server = struct {
                 var info: linux.siginfo_t = undefined;
                 @memset(std.mem.asBytes(&info), 0);
                 const r = linux.waitid(.PIDFD, e.pidfd, &info, linux.W.EXITED | linux.W.NOHANG, null);
+                if (linux.errno(r) == .INTR) return; // retried on the next readiness
                 if (linux.errno(r) == .SUCCESS and info.fields.common.first.piduid.pid == 0) return; // not yet
                 e.exited = true;
+                e.wait_errno = linux.errno(r);
                 if (linux.errno(r) == .SUCCESS) {
                     const st = info.fields.common.second.sigchld.status;
                     switch (info.code) {
@@ -887,19 +1018,25 @@ pub const Server = struct {
         }
         if (e.exited and e.out_fd < 0 and e.err_fd < 0) {
             if (c) |conn| {
-                var buf: [256]u8 = undefined;
-                var fba = std.heap.FixedBufferAllocator.init(&buf);
-                const a = fba.allocator();
-                var o = Obj.init(a);
-                o.int(a, "exit_code", e.exit_code) catch {};
-                if (e.signal != 0) o.int(a, "signal", e.signal) catch {};
-                self.sendResult(conn, e.req_id, o.value());
+                if (e.wait_errno != .SUCCESS) {
+                    var mb: [128]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&mb, "exec: could not collect the exit status ({s})", .{@tagName(e.wait_errno)}) catch "exec: could not collect the exit status";
+                    self.sendError(conn, e.req_id, protocol.code.internal, msg);
+                } else {
+                    var buf: [256]u8 = undefined;
+                    var fba = std.heap.FixedBufferAllocator.init(&buf);
+                    const a = fba.allocator();
+                    var o = Obj.init(a);
+                    o.int(a, "exit_code", e.exit_code) catch {};
+                    if (e.signal != 0) o.int(a, "signal", e.signal) catch {};
+                    self.sendResult(conn, e.req_id, o.value());
+                }
             }
             for (self.execs.items, 0..) |x, i| if (x == e) {
                 _ = self.execs.swapRemove(i);
                 break;
             };
-            self.freeExec(e, false);
+            self.freeExec(e);
         }
     }
 
@@ -917,7 +1054,7 @@ pub const Server = struct {
         self.waiters.clearRetainingCapacity();
         for (self.execs.items) |e| {
             if (self.conns.get(e.conn_id)) |c| self.sendError(c, e.req_id, protocol.code.shutting_down, "daemon is shutting down; process killed");
-            self.freeExec(e, true);
+            self.cancelExec(e);
         }
         self.execs.clearRetainingCapacity();
         // Best effort: give clients up to ~200 ms to take their last lines.
@@ -942,6 +1079,40 @@ pub const Server = struct {
 
 fn closeFd(fd: i32) void {
     if (fd >= 0) _ = linux.close(fd);
+}
+
+const Reap = enum { reaped, pending, failed };
+
+/// waitid(P_PIDFD, WNOHANG). `failed` (e.g. ECHILD) also ends tracking.
+fn tryReap(pidfd: i32) Reap {
+    var info: linux.siginfo_t = undefined;
+    @memset(std.mem.asBytes(&info), 0);
+    const r = linux.waitid(.PIDFD, pidfd, &info, linux.W.EXITED | linux.W.NOHANG, null);
+    return switch (linux.errno(r)) {
+        .SUCCESS => if (info.fields.common.first.piduid.pid == 0) .pending else .reaped,
+        .INTR => .pending,
+        else => .failed,
+    };
+}
+
+/// Blocking waitid; only after SIGKILL, so it returns promptly.
+fn reapBlocking(pidfd: i32) void {
+    var info: linux.siginfo_t = undefined;
+    while (true) {
+        const r = linux.waitid(.PIDFD, pidfd, &info, linux.W.EXITED, null);
+        if (linux.errno(r) != .INTR) return;
+    }
+}
+
+/// Kill, reap, and close an exec the server could not take on.
+fn killReapClose(h: be.ExecHandle) void {
+    if (h.pidfd >= 0) {
+        _ = linux.pidfd_send_signal(h.pidfd, .KILL, null, 0);
+        reapBlocking(h.pidfd);
+    }
+    closeFd(h.stdout_fd);
+    closeFd(h.stderr_fd);
+    closeFd(h.pidfd);
 }
 
 fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
