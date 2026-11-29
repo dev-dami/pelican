@@ -15,7 +15,8 @@ const fake_ext =
     \\echo "$MODE" | grep -q badver && { echo '{"pelican":2,"type":"hello","name":"fake"}'; sleep 5; exit 0; }
     \\echo "$MODE" | grep -q silent && { sleep 30; exit 0; }
     \\echo 'not json, ignored'
-    \\echo '{"pelican":1,"type":"hello","name":"fake","version":"1.2.3","subscribe":["t.*"],"hooks":["on_spawn","on_destroy"],"commands":["ping"],"emits":["fake.*"]}'
+    \\em='["fake.*"]'; echo "$MODE" | grep -q emitres && em='["*"]'
+    \\printf '{"pelican":1,"type":"hello","name":"fake","version":"1.2.3","subscribe":["t.*"],"hooks":["on_spawn","on_destroy"],"commands":["ping"],"emits":%s}\n' "$em"
     \\echo "fake stderr line" >&2
     \\if echo "$MODE" | grep -q big && [ ! -e "$OUT/big-done" ]; then
     \\  : > "$OUT/big-done"
@@ -29,7 +30,9 @@ const fake_ext =
     \\    *'"type":"event"'*)
     \\      printf '%s\n' "$line" >> "$OUT/events"
     \\      echo '{"pelican":1,"type":"emit","topic":"fake.seen","payload":{"n":1}}'
-    \\      echo '{"pelican":1,"type":"emit","topic":"other.nope"}' ;;
+    \\      echo '{"pelican":1,"type":"emit","topic":"other.nope"}'
+    \\      echo '{"pelican":1,"type":"emit","topic":"pelican.boom"}'
+    \\      echo '{"pelican":1,"type":"emit","topic":"x.failed"}' ;;
     \\    *'"type":"hook"'*'hang-me'*) sleep 30 ;;
     \\    *'"type":"hook"'*'deny-me'*) printf '{"pelican":1,"type":"hook_result","id":%s,"allow":false,"reason":"fake says no"}\n' "$id" ;;
     \\    *'"type":"hook"'*) printf '{"pelican":1,"type":"hook_result","id":%s,"allow":true}\n' "$id" ;;
@@ -83,7 +86,7 @@ const Fixture = struct {
         env[1] = .{ .key = "MODE", .value = mode };
         const cmd = try a.alloc([]const u8, 1);
         cmd[0] = try std.fmt.allocPrint(a, "{s}/fake.sh", .{self.dir});
-        return .{ .name = name, .command = cmd, .env = env, .timeout_ms = timeout_ms };
+        return .{ .name = name, .command = cmd, .env = env, .timeout_ms = timeout_ms, .emits = &.{"fake.*"} };
     }
 
     fn deinit(self: *Fixture) void {
@@ -170,6 +173,49 @@ test "handshake, events, emit, hooks, command, list" {
 
     try h.unload("fake");
     try std.testing.expectError(error.NotFound, h.unload("fake"));
+}
+
+test "emit rights come from the operator config; the hello only narrows; reserved topics never" {
+    var fx: Fixture = undefined;
+    try fx.init("emits");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
+    defer h.deinit();
+    // wide: config grants everything, hello claims "*".
+    var wide = try fx.cfg(a, "wide", "emitres", 2000);
+    wide.emits = &.{"*"};
+    // narrow: config grants everything, hello claims only fake.*.
+    var narrow = try fx.cfg(a, "narrow", "", 2000);
+    narrow.emits = &.{"*"};
+    // none: hello claims "*" but the operator granted nothing.
+    var none = try fx.cfg(a, "none", "emitres", 2000);
+    none.emits = &.{};
+    try h.load(.{ .extensions = &.{ wide, narrow, none } });
+    h.dispatchEvent(.{ .topic = "t.go" });
+    const Ctx = struct {
+        h: *Host,
+        fn got(c: @This()) bool {
+            return c.h.outbox.items.len >= 3;
+        }
+    };
+    _ = pumpUntil(&h, 3000, Ctx{ .h = &h }, Ctx.got);
+    h.pump(100);
+    var seen: std.ArrayList([]const u8) = .empty;
+    for (try h.takeEvents(a)) |ev| try seen.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ ev.source, ev.topic }));
+    const want = [_][]const u8{ "ext:wide fake.seen", "ext:wide other.nope", "ext:narrow fake.seen" };
+    try std.testing.expectEqual(want.len, seen.items.len);
+    for (want) |w| {
+        var found = false;
+        for (seen.items) |s| found = found or std.mem.eql(u8, s, w);
+        try std.testing.expect(found);
+    }
+    try std.testing.expect(fx.logHas("wide: emit of pelican.boom rejected: reserved topic"));
+    try std.testing.expect(fx.logHas("wide: emit of x.failed rejected: reserved topic"));
+    try std.testing.expect(fx.logHas("narrow: emit of other.nope rejected: not in its hello emits"));
+    try std.testing.expect(fx.logHas("none: emit of fake.seen rejected: not in [extensions.none] emits"));
 }
 
 test "a crash leads to a restart with backoff" {
@@ -398,7 +444,7 @@ test "shipped examples through the host: echo-logger logs, github-webhook emits"
     defer h.deinit();
     try h.load(.{ .extensions = &.{
         .{ .name = "echo-logger", .command = &.{try std.fmt.allocPrint(a, "{s}/echo-logger", .{fx.dir})}, .env = &.{.{ .key = "ECHO_LOGGER_FILE", .value = log_path }} },
-        .{ .name = "github-webhook", .command = &.{try std.fmt.allocPrint(a, "{s}/github-webhook", .{fx.dir})}, .env = &.{ .{ .key = "GITHUB_WEBHOOK_PORT", .value = port_s }, .{ .key = "TMPDIR", .value = fx.dir } } },
+        .{ .name = "github-webhook", .emits = &.{"github.*"}, .command = &.{try std.fmt.allocPrint(a, "{s}/github-webhook", .{fx.dir})}, .env = &.{ .{ .key = "GITHUB_WEBHOOK_PORT", .value = port_s }, .{ .key = "TMPDIR", .value = fx.dir } } },
     } });
     try std.testing.expectEqual(.ready, h.exts.items[0].state);
     try std.testing.expectEqual(.ready, h.exts.items[1].state);
