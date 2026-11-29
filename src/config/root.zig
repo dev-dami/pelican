@@ -717,6 +717,19 @@ fn writeTarget(io: std.Io, arena: std.mem.Allocator, path: []const u8) ![]const 
     };
 }
 
+/// Take an exclusive flock on `<target>.lock` beside the real config file,
+/// creating the directory and lock file if needed. Writers hold it across
+/// read, validate and write, so concurrent `config set`s never lose an
+/// update. The lock file is left in place (removing it would race).
+/// Release with `close`.
+pub fn lockConfig(io: std.Io, arena: std.mem.Allocator, path: []const u8) !std.Io.File {
+    const cwd = std.Io.Dir.cwd();
+    const target = try writeTarget(io, arena, path);
+    try cwd.createDirPath(io, std.fs.path.dirname(target) orelse ".");
+    const lock_path = try std.fmt.allocPrint(arena, "{s}.lock", .{target});
+    return cwd.createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
+}
+
 /// Write `data` to `path` atomically: temp file next to the real target,
 /// fsync, rename over it, fsync the directory. A symlinked `path` keeps its
 /// link: the target is replaced in its own directory. An existing file keeps
@@ -922,6 +935,12 @@ pub fn cmdSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const key = a.pos[0];
     const value = a.pos[1];
     const path = try pathOrFail(ctx, arena, a, "set") orelse return exit.failure;
+    // Read under the lock so a concurrent set's write is seen, not lost.
+    const lock = lockConfig(ctx.io, arena, path) catch |e| {
+        try ctx.err.print("pelican: config set: {s}: cannot lock: {s}\n", .{ path, @errorName(e) });
+        return exit.failure;
+    };
+    defer lock.close(ctx.io);
     const text: []const u8 = readFile(arena, ctx.io, path) catch |e| {
         try ctx.err.print("pelican: config set: {s}: cannot read: {s}\n", .{ path, @errorName(e) });
         return exit.failure;
@@ -989,6 +1008,11 @@ pub fn cmdInit(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         return exit.usage;
     }
     const path = try pathOrFail(ctx, arena, a, "init") orelse return exit.failure;
+    const lock = lockConfig(ctx.io, arena, path) catch |e| {
+        try ctx.err.print("pelican: config init: {s}: cannot lock: {s}\n", .{ path, @errorName(e) });
+        return exit.failure;
+    };
+    defer lock.close(ctx.io);
     if (!a.force) {
         if (std.Io.Dir.cwd().statFile(ctx.io, path, .{})) |_| {
             try ctx.err.print("pelican: config init: {s} already exists (use --force to overwrite)\n", .{path});

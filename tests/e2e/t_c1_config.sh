@@ -66,6 +66,27 @@ if "$P" config set --config "$cfg" host.colour red 2>"$tmp/err"; then fail "acce
 grep -q "unknown key 'host.colour'" "$tmp/err" || fail "unknown key message"
 [[ "$(sha256sum "$cfg")" == "$before" ]] || fail "file changed by a refused set"
 
+# Concurrent sets of different keys: none may be lost (flock on <config>.lock).
+conc="$tmp/conc/pelican.toml"
+for round in 1 2 3 4 5 6; do
+  rm -f "$conc"
+  pids=()
+  "$P" config set --config "$conc" host.cpu 2 & pids+=($!)
+  "$P" config set --config "$conc" host.storage 50GiB & pids+=($!)
+  "$P" config set --config "$conc" host.swap 1GiB & pids+=($!)
+  "$P" config set --config "$conc" runtime.max_instances 100 & pids+=($!)
+  "$P" config set --config "$conc" security.network allow & pids+=($!)
+  "$P" config set --config "$conc" hibernation.idle_timeout 30s & pids+=($!)
+  "$P" config set --config "$conc" instance.cpu_weight 150 & pids+=($!)
+  "$P" config set --config "$conc" host.memory 7GiB & pids+=($!)
+  for p in "${pids[@]}"; do wait "$p" || fail "concurrent set failed (round $round)"; done
+  got="$("$P" config get --config "$conc")"
+  for want in 'cpu = 2.0' 'storage = "50GiB"' 'swap = "1GiB"' 'max_instances = 100' 'network = "allow"' \
+    'idle_timeout = "30s"' 'cpu_weight = 150' 'memory = "7GiB"'; do
+    grep -qF "$want" <<<"$got" || fail "lost update '$want' in round $round"
+  done
+done
+
 # Usage errors exit 64.
 set +e
 "$P" config set --config "$cfg" host.memory >/dev/null 2>&1; [[ $? -eq 64 ]] || fail "set usage exit"
