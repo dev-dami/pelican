@@ -513,11 +513,14 @@ test "shipped examples through the host: echo-logger logs, github-webhook emits"
     const port = 20000 + @as(u32, @intCast(@mod(linux.getpid(), 20000)));
     const log_path = try std.fmt.allocPrint(a, "{s}/events.log", .{fx.dir});
     const port_s = try std.fmt.allocPrint(a, "{d}", .{port});
+    // 0644 only because the test ext runs as uid 65534 here; real ones: 0600, owned by its uid.
+    try fx.write("secret", "k\n", 0o644);
+    const secret_path = try std.fmt.allocPrint(a, "{s}/secret", .{fx.dir});
     var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
     defer h.deinit();
     try h.load(.{ .extensions = &.{
         .{ .name = "echo-logger", .command = &.{try std.fmt.allocPrint(a, "{s}/echo-logger", .{fx.dir})}, .env = &.{.{ .key = "ECHO_LOGGER_FILE", .value = log_path }} },
-        .{ .name = "github-webhook", .emits = &.{"github.*"}, .command = &.{try std.fmt.allocPrint(a, "{s}/github-webhook", .{fx.dir})}, .env = &.{ .{ .key = "GITHUB_WEBHOOK_PORT", .value = port_s }, .{ .key = "TMPDIR", .value = fx.dir }, .{ .key = "GITHUB_WEBHOOK_SECRET", .value = "k" } } },
+        .{ .name = "github-webhook", .emits = &.{"github.*"}, .command = &.{try std.fmt.allocPrint(a, "{s}/github-webhook", .{fx.dir})}, .env = &.{ .{ .key = "GITHUB_WEBHOOK_PORT", .value = port_s }, .{ .key = "TMPDIR", .value = fx.dir }, .{ .key = "GITHUB_WEBHOOK_SECRET_FILE", .value = secret_path } } },
     } });
     try std.testing.expectEqual(.ready, h.exts.items[0].state);
     try std.testing.expectEqual(.ready, h.exts.items[1].state);
@@ -529,10 +532,10 @@ test "shipped examples through the host: echo-logger logs, github-webhook emits"
     // POST a signed webhook with busybox nc; retry while the listener comes up.
     const script = try std.fmt.allocPrint(a,
         \\command -v openssl >/dev/null || exit 1
-        \\body='{{"action":"opened","number":7}}'
+        \\body='{{"action":"opened","number":7,"pull_request":{{"number":7}}}}'
         \\sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac k | awk '{{print $NF}}')
         \\for i in 1 2 3 4 5 6 7 8 9 10; do
-        \\  out=$(printf 'POST / HTTP/1.1\r\nX-GitHub-Event: pull_request\r\nX-Hub-Signature-256: sha256=%s\r\nContent-Length: %d\r\n\r\n%s' "$sig" "${{#body}}" "$body" | timeout 5 busybox nc 127.0.0.1 {d} 2>/dev/null | head -1)
+        \\  out=$(printf 'POST / HTTP/1.1\r\nX-GitHub-Event: pull_request\r\nX-GitHub-Delivery: d-'"$i"'\r\nX-Hub-Signature-256: sha256=%s\r\nContent-Length: %d\r\n\r\n%s' "$sig" "${{#body}}" "$body" | timeout 5 busybox nc 127.0.0.1 {d} 2>/dev/null | head -1)
         \\  case "$out" in *202*) exit 0 ;; esac
         \\  sleep 0.2
         \\done

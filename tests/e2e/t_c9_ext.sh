@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # c9: the example portable extensions speak the protocol for real.
 # - echo-logger: handshake, logs every event, answers a command, exits on shutdown.
-# - github-webhook: refuses to start without a secret; handshake; signed
-#   POSTs on 127.0.0.1 become github.* emit lines; unsigned or badly signed
-#   ones get 401 and emit nothing; the listener goes away on shutdown.
+# - github-webhook: refuses to start without a secret file (an env secret is
+#   ignored); handshake; signed POSTs on 127.0.0.1 become github.* emit
+#   lines; unsigned or badly signed ones get 401; an X-GitHub-Event that
+#   does not match the signed body's shape gets 400; a repeated
+#   X-GitHub-Delivery gets 409; none of those emit; the listener goes away
+#   on shutdown.
 # The host side (restart, timeouts, hooks) is covered by the Zig unit tests
 # in src/extensions/host_test.zig; this checks the shipped scripts.
 set -euo pipefail
@@ -55,6 +58,11 @@ if echo '{"pelican":1,"type":"hello"}' | GITHUB_WEBHOOK_PORT="$port" TMPDIR="$tm
   fail "github-webhook started without a secret"
 fi
 grep -q "no secret" "$tmp/nosecret.err" || fail "no clear error without a secret: $(cat "$tmp/nosecret.err")"
+# An environment secret is not a fallback: still refuses.
+if echo '{"pelican":1,"type":"hello"}' | GITHUB_WEBHOOK_SECRET=k GITHUB_WEBHOOK_PORT="$port" TMPDIR="$tmp" timeout 5 "$ex/github-webhook" >"$tmp/envsecret.out" 2>"$tmp/envsecret.err"; then
+  fail "github-webhook started with only GITHUB_WEBHOOK_SECRET"
+fi
+grep -q "GITHUB_WEBHOOK_SECRET is ignored" "$tmp/envsecret.err" || fail "no warning for the env secret: $(cat "$tmp/envsecret.err")"
 secret='s3cret-6666'
 printf '%s\n' "$secret" > "$tmp/secret"
 chmod 600 "$tmp/secret"
@@ -66,17 +74,20 @@ IFS= read -r -t 5 hello <&"${WH[0]}" || fail "github-webhook: no hello reply"
 for _ in $(seq 50); do ss -ltn 2>/dev/null | grep -q "127.0.0.1:$port " && break; sleep 0.1; done
 
 sign() { printf '%s' "$1" | openssl dgst -sha256 -hmac "$2" | awk '{print "sha256=" $NF}'; }
-post() { # event body [signature header value|-] -> HTTP status line
-  local ev="$1" body="$2" sig="${3:-$(sign "$2" "$secret")}" sh=""
+post() { # event body [signature header value|-|""] [delivery id|-] -> HTTP status line
+  local ev="$1" body="$2" sig="${3:-}" dl="${4:-d-$RANDOM$RANDOM$RANDOM}" sh="" dh=""
+  [[ -z "$sig" ]] && sig="$(sign "$2" "$secret")"
   [[ "$sig" != "-" ]] && sh="X-Hub-Signature-256: $sig"$'\r\n'
-  printf 'POST /hook HTTP/1.1\r\nHost: localhost\r\nX-GitHub-Event: %s\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s' \
-    "$ev" "$sh" "${#body}" "$body" | timeout 5 busybox nc 127.0.0.1 "$port" | head -1 | tr -d '\r'
+  [[ "$dl" != "-" ]] && dh="X-GitHub-Delivery: $dl"$'\r\n'
+  printf 'POST /hook HTTP/1.1\r\nHost: localhost\r\nX-GitHub-Event: %s\r\n%s%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s' \
+    "$ev" "$sh" "$dh" "${#body}" "$body" | timeout 5 busybox nc 127.0.0.1 "$port" | head -1 | tr -d '\r'
 }
 st="$(post pull_request $'{"action":"opened",\n "number":7,"pull_request":{"title":"Fix it"}}')"
 [[ "$st" == "HTTP/1.1 202 Accepted" ]] || fail "POST pull_request: $st"
 IFS= read -r -t 5 ev <&"${WH[0]}" || fail "no emit for pull_request"
 [[ "$ev" == '{"pelican":1,"type":"emit","topic":"github.pull_request.opened","payload":{"action":"opened", "number":7,"pull_request":{"title":"Fix it"}}}' ]] || fail "bad emit: $ev"
-st="$(post push '{"ref":"refs/heads/main"}')"
+pushbody='{"ref":"refs/heads/main","commits":[],"pusher":{"name":"x"}}'
+st="$(post push "$pushbody")"
 [[ "$st" == "HTTP/1.1 202 Accepted" ]] || fail "POST push: $st"
 IFS= read -r -t 5 ev <&"${WH[0]}" || fail "no emit for push"
 [[ "$ev" == *'"topic":"github.push"'* ]] || fail "bad emit: $ev"
@@ -91,6 +102,31 @@ st="$(post push '{"ref":"x"}' 'sha1=0000')"
 [[ "$st" == "HTTP/1.1 401 Unauthorized" ]] || fail "non-sha256 signature: $st"
 st="$(post push 'not json')"
 [[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "non-JSON body: $st"
+# The event header is not signed: it must match the signed body's shape.
+review='{"action":"submitted","review":{"id":1},"pull_request":{"number":7}}'
+st="$(post pull_request "$review")"
+[[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "review body sent as pull_request: $st"
+st="$(post push '{"action":"opened","pull_request":{"number":7}}')"
+[[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "pull_request body sent as push: $st"
+st="$(post nosuchevent '{"zen":"x"}')"
+[[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "unknown event: $st"
+# A nested key does not count as a top-level one.
+st="$(post pull_request '{"action":"opened","x":{"pull_request":1}}')"
+[[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "nested pull_request key: $st"
+# Delivery ids: required, and a repeat is refused (409) without an emit.
+st="$(post push "$pushbody" "" -)"
+[[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "no delivery id: $st"
+st="$(post pull_request_review "$review" "" fixed-id-1)"
+[[ "$st" == "HTTP/1.1 202 Accepted" ]] || fail "POST review: $st"
+IFS= read -r -t 5 ev <&"${WH[0]}" || fail "no emit for pull_request_review"
+[[ "$ev" == *'"topic":"github.pull_request_review.submitted"'* ]] || fail "bad emit: $ev"
+st="$(post pull_request_review "$review" "" fixed-id-1)"
+[[ "$st" == "HTTP/1.1 409 Conflict" ]] || fail "replayed delivery: $st"
+grep -q "fixed-id-1" "$tmp/pelican-github-webhook.$port.seen" || fail "delivery id not recorded"
+# Upper-case hex in the signature is the same digest.
+st="$(post push "$pushbody" "sha256=$(sign "$pushbody" "$secret" | cut -d= -f2 | tr 'a-f' 'A-F')")"
+[[ "$st" == "HTTP/1.1 202 Accepted" ]] || fail "upper-case signature: $st"
+IFS= read -r -t 5 ev <&"${WH[0]}" || fail "no emit for the upper-case signed push"
 st="$(printf 'GET / HTTP/1.1\r\n\r\n' | timeout 5 busybox nc 127.0.0.1 "$port" | head -1 | tr -d '\r')"
 [[ "$st" == "HTTP/1.1 405 Method Not Allowed" ]] || fail "GET: $st"
 if IFS= read -r -t 0.5 extra <&"${WH[0]}"; then fail "unexpected emit: $extra"; fi
