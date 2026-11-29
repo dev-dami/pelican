@@ -395,6 +395,8 @@ pub const Tree = struct {
         errdefer fs.close(fd);
         if (!fs.isCgroup2(fd)) return error.NoCgroup2;
         const id_fd = try fsE(fs.ident(fd, ""));
+        // Swapped between mkdirat and open? What we made is fresh.
+        if (created and (try eventsKey(fd, "populated") != 0 or try hasSubdir(fd))) return error.NotOwned;
         if (created) {
             fs.setXattrCreate(fd, markerName(t.mode), owner_value) catch |e| switch (e) {
                 // Rootless the marker is informational only (ownership is
@@ -1733,6 +1735,143 @@ test "probe delegated from a fake /proc/self/cgroup" {
     }
     const r = probe(a, .{ .mode = .root, .root_path = "/nonexistent-pelican-c2/x" });
     try std.testing.expect(r == .unavailable);
+}
+
+test "cpu.max: cores below 0.001 are refused before any int conversion (no overflow)" {
+    var b: [64]u8 = undefined;
+    for ([_]f64{ 1e-300, 5e-324, std.math.floatMin(f64), 0.000999, 0.0009999999 }) |c|
+        try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, c, 100_000));
+    try std.testing.expectEqualStrings("1000 1000000", try fmtCpuMax(&b, 0.001, 1000));
+}
+
+test "ApplyReport: a skipped optional write is reported as skipped, not committed" {
+    var db: [64]u8 = undefined;
+    const d = tmpName(&db, "report");
+    try std.testing.expect(linux.errno(linux.mkdir(d, 0o700)) == .SUCCESS);
+    defer _ = linux.rmdir(d);
+    const dfd = try fsE(fs.openAbsDir(d));
+    defer fs.close(dfd);
+    // memory.high exists, memory.swap.max does not (no swap accounting).
+    const ffd = linux.openat(dfd, "memory.high", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+    try std.testing.expect(linux.errno(ffd) == .SUCCESS);
+    _ = linux.close(@intCast(ffd));
+    defer _ = linux.unlinkat(dfd, "memory.high", 0);
+
+    var p: Plan = .{};
+    p.add("memory.high", "{d}", .{4096});
+    p.addMax("memory.swap.max", null);
+    p.ops[p.n - 1].optional = true;
+    var r: ApplyReport = .{};
+    try applyPlan(dfd, &p, &r);
+    try std.testing.expectEqual(@as(usize, 1), r.committed().len);
+    try std.testing.expectEqualStrings("memory.high", r.committed()[0]);
+    try std.testing.expectEqual(@as(usize, 1), r.skipped().len);
+    try std.testing.expectEqualStrings("memory.swap.max", r.skipped()[0]);
+    try std.testing.expect(r.failed == null);
+
+    // A required write to a missing file fails and is not committed.
+    var q: Plan = .{};
+    q.add("memory.high", "{d}", .{8192});
+    q.addMax("memory.swap.max", 0);
+    var r2: ApplyReport = .{};
+    try std.testing.expectError(error.ControllerUnavailable, applyPlan(dfd, &q, &r2));
+    try std.testing.expectEqual(@as(usize, 1), r2.committed().len);
+    try std.testing.expectEqual(@as(usize, 0), r2.skipped().len);
+    try std.testing.expectEqualStrings("memory.swap.max", r2.failed.?);
+}
+
+test "relWithin and refuseSelf: own group or below is refused, prefixes are not" {
+    try std.testing.expect(relWithin("/a/b", "/a/b"));
+    try std.testing.expect(relWithin("/a/b/c", "/a/b"));
+    try std.testing.expect(relWithin("/a/b/c", "/a/b/"));
+    try std.testing.expect(!relWithin("/a/bc", "/a/b"));
+    try std.testing.expect(!relWithin("/a", "/a/b"));
+    try std.testing.expect(relWithin("/x", "/"));
+    const g: Group = .{ .path = "/sys/fs/cgroup/a/b", .rel_start = "/sys/fs/cgroup".len };
+    try std.testing.expectError(error.Busy, refuseSelf(g, "/a/b"));
+    try std.testing.expectError(error.Busy, refuseSelf(g, "/a/b/runtime"));
+    try refuseSelf(g, "/a/bc");
+    try refuseSelf(g, "/a");
+    // Unknown caller cgroup: fail closed.
+    try std.testing.expectError(error.Unexpected, refuseSelf(g, null));
+    // freeze writes nothing when refused (the group path does not even exist).
+    try std.testing.expectError(error.Busy, freezeAs(g, 10, waitFrozen, "/a/b/c"));
+}
+
+test "parsePidLine" {
+    try std.testing.expectEqual(@as(?linux.pid_t, 42), parsePidLine("pos:\t0\nflags:\t02000002\nPid:\t42\nNSpid:\t42\n"));
+    try std.testing.expectEqual(@as(?linux.pid_t, -1), parsePidLine("Pid:\t-1\n"));
+    try std.testing.expectEqual(@as(?linux.pid_t, null), parsePidLine("pos:\t0\nflags:\t02\n"));
+}
+
+/// The test process's own cgroup ("/a/b"), or null when unknown/root.
+fn ownRel(buf: []u8) ?[]const u8 {
+    const r = selfCgroupRel(buf) orelse return null;
+    if (r.len < 2) return null;
+    return r;
+}
+
+fn groupAt(buf: []u8, rel: []const u8) Group {
+    const m = "/sys/fs/cgroup";
+    const p = std.fmt.bufPrint(buf, m ++ "{s}", .{rel}) catch unreachable;
+    return .{ .path = p, .rel_start = m.len };
+}
+
+test "openGroup closes its fd when allocation fails" {
+    var sb: [fs.max_path]u8 = undefined;
+    const own = ownRel(&sb) orelse return error.SkipZigTest;
+    var pb: [fs.max_path + 32]u8 = undefined;
+    const g = groupAt(&pb, own);
+    const before = fs.countOpenFds();
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, openGroup(fa.allocator(), "/sys/fs/cgroup", g.path));
+    try std.testing.expectEqual(before, fs.countOpenFds());
+}
+
+test "pidInSubtree: by pid and pidfd, ancestors, siblings, prefixes, reaped and bad refs" {
+    var sb: [fs.max_path]u8 = undefined;
+    const own = ownRel(&sb) orelse return error.SkipZigTest;
+    var pb: [fs.max_path + 32]u8 = undefined;
+    const g = groupAt(&pb, own);
+    const me = linux.getpid();
+    try std.testing.expect(try pidInSubtree(.{ .pid = me }, g));
+    // An ancestor contains us.
+    if (std.fs.path.dirname(own)) |parent| if (parent.len > 1) {
+        var qb: [fs.max_path + 32]u8 = undefined;
+        try std.testing.expect(try pidInSubtree(.{ .pid = me }, groupAt(&qb, parent)));
+    };
+    // A sibling that merely shares a name prefix does not.
+    var xb: [fs.max_path + 32]u8 = undefined;
+    try std.testing.expect(!try pidInSubtree(.{ .pid = me }, groupAt(&xb, own[0 .. own.len - 1])));
+    var yb: [fs.max_path + 32]u8 = undefined;
+    try std.testing.expect(!try pidInSubtree(.{ .pid = me }, groupAt(&yb, "/pelican-c2-no-such-group")));
+    // By pidfd.
+    const pfd_r = linux.pidfd_open(me, 0);
+    try std.testing.expect(linux.errno(pfd_r) == .SUCCESS);
+    const pfd: i32 = @intCast(pfd_r);
+    defer fs.close(pfd);
+    try std.testing.expect(try pidInSubtree(.{ .pidfd = pfd }, g));
+    // Not a pidfd.
+    const nfd = try fsE(fs.openAbsDir("/proc"));
+    defer fs.close(nfd);
+    try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pidfd = nfd }, g));
+    // Bad refs and the root as base.
+    try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pid = 0 }, g));
+    try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pidfd = -1 }, g));
+    var rb: [64]u8 = undefined;
+    try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pid = me }, groupAt(&rb, "/")));
+    // A reaped child's pidfd is refused, never judged by a reused pid.
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{ .argv = &.{"true"}, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const cfd_r = linux.pidfd_open(child.id.?, 0);
+    if (linux.errno(cfd_r) != .SUCCESS) {
+        child.kill(io);
+        return error.TestUnexpectedResult;
+    }
+    const cfd: i32 = @intCast(cfd_r);
+    defer fs.close(cfd);
+    _ = try child.wait(io);
+    try std.testing.expectError(error.NotFound, pidInSubtree(.{ .pidfd = cfd }, g));
 }
 
 test {

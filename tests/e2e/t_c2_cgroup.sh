@@ -2,8 +2,9 @@
 # c2 cgroup e2e: builds the cgroup module's test binary and runs it against
 # the real kernel.
 #  1. root: tree under a per-run subtree /sys/fs/cgroup/pelican-test-c2-run.XXXXXX
-#     (limits, move, pids.max, PSI, freeze, remove), then checks nothing is
-#     left behind in it and no helper process survived.
+#     (limits, move, pids.max, PSI, freeze, remove, the rootless layout on a
+#     stand-in delegated group), then checks nothing is left behind in it and
+#     no helper process of THIS run (markers carry its run id) survived.
 #  2. rootless, delegated: temp user ptc2 inside
 #     `systemd-run --user --scope -p Delegate=yes`.
 #  3. rootless, not delegated: same user outside a scope -> "unavailable".
@@ -15,14 +16,16 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 user=ptc2
-# Helper argv markers are pelican-c2-<tag>-<pid> (see live_test.zig).
-helper_re='pelican-c2-(main|pids|psihot|nokill|frz|midway|foreign|rootless)-[0-9]+'
 
 if [[ $(id -u) -ne 0 || ! -e /sys/fs/cgroup/cgroup.controllers ]] || ! command -v zig >/dev/null; then
   echo "SKIP: needs root, cgroup v2 and zig"; exit 0
 fi
 
 work="$(mktemp -d /tmp/pelican-c2-e2e.XXXXXX)"
+# Helper argv markers are pelican-c2-<tag>-<run id> (see live_test.zig);
+# the survivor scan matches only this run's id, never other runs' helpers.
+run_id="r$$${work##*.}"
+helper_re="pelican-c2-[a-z]+-${run_id}( |\$)"
 run=""
 created_user=0
 cleanup() {
@@ -56,7 +59,7 @@ done
 echo "${ctl# }" > "$run/cgroup.subtree_control"
 
 echo "== root ($run)"
-out="$(PELICAN_C2_MARKERS=1 PELICAN_C2_TEST_ROOT="$run/base" timeout 300 "$bin" 2>&1)" || { echo "$out" | tail -n 30; exit 1; }
+out="$(PELICAN_C2_RUN_ID="$run_id" PELICAN_C2_MARKERS=1 PELICAN_C2_TEST_ROOT="$run/base" timeout 300 "$bin" 2>&1)" || { echo "$out" | tail -n 30; exit 1; }
 echo "$out" | tail -n 4
 # Skipped root cases must not pass silently: every `test "live root:` case
 # prints a marker when it finishes.
@@ -84,7 +87,7 @@ as_user=(setpriv --reuid="$user" --regid="$user" --clear-groups env -i HOME="$wo
   XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus")
 
 echo "== rootless, delegated scope"
-out="$(timeout 120 "${as_user[@]}" PELICAN_C2_ROOTLESS=1 systemd-run --user --scope -q -p Delegate=yes "$bin" 2>&1)" || { echo "$out" | tail -n 20; exit 1; }
+out="$(timeout 120 "${as_user[@]}" PELICAN_C2_RUN_ID="$run_id" PELICAN_C2_ROOTLESS=1 systemd-run --user --scope -q -p Delegate=yes "$bin" 2>&1)" || { echo "$out" | tail -n 20; exit 1; }
 echo "$out" | grep -E "rootless ok|passed"
 echo "$out" | grep -q "rootless ok" || { echo "FAIL: rootless test did not run"; exit 1; }
 
