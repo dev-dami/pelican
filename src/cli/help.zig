@@ -77,13 +77,17 @@ pub const commands = [_]Command{
     \\
     },
     // Daemon.
-    .{ .name = "daemon", .group = .daemon, .summary = "run the runtime daemon", .usage = "daemon [--foreground] [--config-dir DIR]", .body =
+    .{ .name = "daemon", .group = .daemon, .summary = "run the runtime daemon", .usage = "daemon [--foreground] [--config-dir DIR] [--data-dir DIR] [--run-dir DIR] [--cgroup-root PATH] | daemon stop", .body =
     \\Starts the daemon that owns the cgroup tree, the instances and the
     \\socket. Normally started by systemd (pelican.service, or the user
     \\unit pelican-user.service when rootless).
     \\
     \\  --foreground     stay attached to the terminal (always true in v0.1)
     \\  --config-dir DIR read pelican.toml from DIR
+    \\  --data-dir DIR   instances, images and the journal
+    \\  --run-dir DIR    socket and pid file
+    \\  --cgroup-root P  root only: cgroup base (default /sys/fs/cgroup/pelican)
+    \\  stop             ask the running daemon to stop
     \\
     \\Paths:
     \\  root      /etc/pelican, /var/lib/pelican, /run/pelican/pelican.sock
@@ -97,6 +101,11 @@ pub const commands = [_]Command{
     \\
     \\Example:
     \\  pelican config get host.memory
+    \\
+    },
+    .{ .name = "config init", .group = .config, .summary = "write a commented default pelican.toml", .usage = "config init [--config PATH] [--force]", .body =
+    \\Writes the built-in defaults, with comments, to pelican.toml.
+    \\Refuses to overwrite an existing file unless --force is given.
     \\
     },
     .{ .name = "config set", .group = .config, .summary = "change a setting in pelican.toml", .usage = "config set <key> <value>", .body =

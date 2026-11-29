@@ -8,6 +8,10 @@ const cli_version = @import("../cli/root.zig").version;
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
 const Loop = loop_mod.Loop;
+const peer = @import("peer.zig");
+const isolation = @import("../isolation/root.zig");
+const cgroup = @import("../cgroup/root.zig");
+const so_peerpidfd: u32 = 77; // SO_PEERPIDFD, Linux >= 6.5
 
 const Obj = protocol.Obj;
 
@@ -15,7 +19,8 @@ const Obj = protocol.Obj;
 pub const PeerPolicy = struct {
     /// The daemon's own euid: always allowed. uid 0 is always allowed.
     euid: u32,
-    /// Members of this group (primary gid) are allowed (root mode: `pelican`).
+    /// Members of this group (primary gid) are allowed. Set only when the
+    /// operator opted in (config `security.socket_group`); null = nobody else.
     gid: ?u32 = null,
     /// Users listed as members of that group in /etc/group.
     uids: []const u32 = &.{},
@@ -24,6 +29,12 @@ pub const PeerPolicy = struct {
         if (uid == 0 or uid == p.euid) return true;
         if (p.gid) |g| if (g == gid) return true;
         return std.mem.indexOfScalar(u32, p.uids, uid) != null;
+    }
+
+    /// Admins: uid 0 and the daemon's euid. They may shut down, reload, and
+    /// act on any instance; group members only on their own.
+    pub fn isAdmin(p: PeerPolicy, uid: u32) bool {
+        return uid == 0 or uid == p.euid;
     }
 };
 
@@ -59,6 +70,14 @@ pub const Options = struct {
     handshake_timeout_ms: i64 = 5_000,
     /// A connection with no input and nothing streaming is closed after this.
     idle_timeout_ms: i64 = 60_000,
+    /// The pelican cgroup base as /proc/self/cgroup shows it (e.g.
+    /// "/pelican"): a peer at or under it (instances, runtime) is refused.
+    /// null = unknown: only admins are admitted (pid namespace still checked).
+    instance_cgroup_prefix: ?[]const u8 = null,
+    /// Refuse peers in another pid or user namespace than the daemon.
+    check_peer_ns: bool = true,
+    /// c2 base group: cgroup.pidInSubtree must also say "not inside".
+    cgroup_base: ?cgroup.Group = null,
 };
 
 /// Buffers above this are released once empty, so idle conns stay small.
@@ -141,6 +160,8 @@ pub const Server = struct {
     emitted: u64 = 0,
     /// Test hook: make registering an exec's fds fail.
     fail_watch: bool = false,
+    /// Test hook: treat every new peer as this uid (after the peer checks).
+    test_peer_uid: ?u32 = null,
 
     pub fn init(gpa: std.mem.Allocator, backend: be.Backend, opts: Options) !Server {
         var l = try Loop.init();
@@ -218,6 +239,7 @@ pub const Server = struct {
             var ar = std.heap.ArenaAllocator.init(self.gpa);
             defer ar.deinit();
             self.backend.tick(ar.allocator());
+            self.drainBackend(ar.allocator());
         }
         self.reapClosed();
     }
@@ -314,11 +336,72 @@ pub const Server = struct {
         try self.loop.add(fd, tagOf(.conn, c.id), false);
         if (!self.opts.policy.allows(cred.uid, cred.gid)) {
             self.log("refused peer uid={d} gid={d} pid={d}", .{ cred.uid, cred.gid, cred.pid });
-            self.sendError(c, 0, protocol.code.permission_denied, "this user may not use the pelican daemon (needs root, the daemon's user, or group pelican)");
+            self.sendError(c, 0, protocol.code.permission_denied, "this user may not use the pelican daemon (needs root, the daemon's user, or the configured security.socket_group)");
             c.closing = true;
             self.flush(c);
             return;
         }
+        if (self.opts.instance_cgroup_prefix != null or self.opts.check_peer_ns) {
+            // Identity by SO_PEERPIDFD (never pidfd_open of a recyclable
+            // pid); no pidfd = deny. isSandboxed fails closed.
+            var pidfd: i32 = -1;
+            var plen: linux.socklen_t = @sizeOf(i32);
+            const pr = linux.getsockopt(fd, linux.SOL.SOCKET, so_peerpidfd, std.mem.asBytes(&pidfd), &plen);
+            const got = linux.errno(pr) == .SUCCESS and pidfd >= 0;
+            defer if (got) {
+                _ = linux.close(pidfd);
+            };
+            const verdict: ?[]const u8 = if (!got)
+                "SO_PEERPIDFD unavailable (kernel >= 6.5 required)"
+            else if (self.opts.instance_cgroup_prefix == null and !self.opts.policy.isAdmin(cred.uid))
+                "instance cgroup root unknown; only root and the daemon user are admitted"
+            else if (isolation.isSandboxed(.{ .pidfd = pidfd }, self.opts.instance_cgroup_prefix) or
+                (if (self.opts.cgroup_base) |b| (cgroup.pidInSubtree(.{ .pidfd = pidfd }, b) catch true) else false))
+                "peer runs inside the pelican cgroup tree or another pid namespace"
+            else
+                null;
+            if (verdict) |why| {
+                self.log("refused sandboxed peer uid={d} pid={d}: {s}", .{ cred.uid, cred.pid, why });
+                var mb: [192]u8 = undefined;
+                const msg = std.fmt.bufPrint(&mb, "sandboxed peers may not use the pelican daemon: {s}", .{why}) catch "sandboxed peers may not use the pelican daemon";
+                self.sendError(c, 0, protocol.code.permission_denied, msg);
+                c.closing = true;
+                self.flush(c);
+                return;
+            }
+        }
+        if (self.test_peer_uid) |u| c.uid = u;
+    }
+
+    fn isAdmin(self: *const Server, c: *const Conn) bool {
+        return self.opts.policy.isAdmin(c.uid);
+    }
+
+    /// Admin-only request: answers permission_denied and returns false for others.
+    fn requireAdmin(self: *Server, c: *Conn, id: u64, what: []const u8) bool {
+        if (self.isAdmin(c)) return true;
+        var mb: [160]u8 = undefined;
+        const msg = std.fmt.bufPrint(&mb, "{s} needs root or the daemon's user (you are uid {d})", .{ what, c.uid }) catch "permission denied";
+        self.log("client {d}: uid {d} denied {s}", .{ c.id, c.uid, what });
+        self.sendError(c, id, protocol.code.permission_denied, msg);
+        return false;
+    }
+
+    /// May `c` act on instance `name`? Admins always; others only on
+    /// instances whose recorded owner is their uid (unknown = admin only).
+    fn mayTouch(self: *Server, c: *const Conn, name: []const u8) bool {
+        if (self.isAdmin(c)) return true;
+        const o = self.backend.owner(name) orelse return false;
+        return o == c.uid;
+    }
+
+    /// Owner ACL: answers permission_denied and returns false when denied.
+    fn requireOwner(self: *Server, c: *Conn, id: u64, name: []const u8) bool {
+        if (self.mayTouch(c, name)) return true;
+        var mb: [192]u8 = undefined;
+        const msg = std.fmt.bufPrint(&mb, "instance '{s}' is not yours (uid {d}); only its creator or an admin may use it", .{ name[0..@min(name.len, 64)], c.uid }) catch "permission denied";
+        self.sendError(c, id, protocol.code.permission_denied, msg);
+        return false;
     }
 
     fn freeConn(self: *Server, c: *Conn) void {
@@ -650,6 +733,7 @@ pub const Server = struct {
                 self.sendResult(c, req.id, o.value());
             },
             .shutdown => {
+                if (!self.requireAdmin(c, req.id, "shutdown")) return;
                 var o = Obj.init(a);
                 try o.boolean(a, "stopping", true);
                 self.sendResult(c, req.id, o.value());
@@ -678,6 +762,9 @@ pub const Server = struct {
                     var deg = std.json.Array.init(a);
                     for (s.degraded) |x| try deg.append(.{ .string = x });
                     try o.put(a, "degraded", .{ .array = deg });
+                    var det = std.json.Array.init(a);
+                    for (s.details) |x| try det.append(.{ .string = x });
+                    try o.put(a, "details", .{ .array = det });
                     self.sendResult(c, req.id, o.value());
                 },
             },
@@ -685,13 +772,14 @@ pub const Server = struct {
                 .fail => |f| self.sendFail(c, req.id, f),
                 .ok => |rows| {
                     var arr = std.json.Array.init(a);
-                    for (rows) |r| try arr.append(try rowJson(a, r));
+                    // Non-admins see only their own instances.
+                    for (rows) |r| if (self.mayTouch(c, r.name)) try arr.append(try rowJson(a, r));
                     var o = Obj.init(a);
                     try o.put(a, "instances", .{ .array = arr });
                     self.sendResult(c, req.id, o.value());
                 },
             },
-            .config_reload => switch (self.backend.reload(a)) {
+            .config_reload => if (self.requireAdmin(c, req.id, "config_reload")) switch (self.backend.reload(a)) {
                 .fail => |f| self.sendFail(c, req.id, f),
                 .ok => {
                     var o = Obj.init(a);
@@ -719,6 +807,7 @@ pub const Server = struct {
             },
             .checkpoint, .hibernate, .@"resume", .destroy => {
                 const name = self.requireName(c, req) orelse return;
+                if (!self.requireOwner(c, req.id, name)) return;
                 const op: be.Lifecycle = switch (req.method) {
                     .checkpoint => .checkpoint,
                     .hibernate => .hibernate,
@@ -737,6 +826,7 @@ pub const Server = struct {
             },
             .read => {
                 const name = self.requireName(c, req) orelse return;
+                if (!self.requireOwner(c, req.id, name)) return;
                 const path = protocol.getStr(p, "path") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.path is required");
                 const offset = protocol.getU64(p, "offset") orelse 0;
                 const len = @min(protocol.getU64(p, "length") orelse protocol.max_data, protocol.max_data);
@@ -783,7 +873,14 @@ pub const Server = struct {
             .emit => {
                 const topic = protocol.getStr(p, "topic") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.topic is required");
                 if (!protocol.validTopic(topic, false)) return self.sendError(c, req.id, protocol.code.bad_params, "topic must be 1..127 chars of [A-Za-z0-9._-]");
-                const source = protocol.getStr(p, "source") orelse "";
+                // Reserved namespaces carry daemon events; clients may await
+                // them but never forge them.
+                if (std.mem.startsWith(u8, topic, "pelican.") or std.mem.startsWith(u8, topic, "instance."))
+                    return self.sendError(c, req.id, protocol.code.permission_denied, "topics under pelican.* and instance.* are reserved for the daemon");
+                // The source is who sent it, not what the client claims: a
+                // client-supplied params.source is ignored (not rejected, so
+                // older clients keep working).
+                const source = try std.fmt.allocPrint(a, "uid:{d}", .{c.uid});
                 const payload = protocol.getField(p, "payload");
                 switch (self.backend.emit(a, topic, source, payload)) {
                     .fail => |f| self.sendFail(c, req.id, f),
@@ -819,6 +916,7 @@ pub const Server = struct {
             },
             .exec => {
                 const name = self.requireName(c, req) orelse return;
+                if (!self.requireOwner(c, req.id, name)) return;
                 const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
                 if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
                 if (self.countFor(c.id).execs >= self.opts.max_execs_per_conn)
@@ -831,7 +929,10 @@ pub const Server = struct {
         }
     }
 
+    /// Both write forms end here (raw bodies once fully read, so a denied
+    /// raw write still consumes its body), so the owner check lives here.
     fn finishWrite(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, path: []const u8, data: []const u8, append: bool) void {
+        if (!self.requireOwner(c, id, name)) return;
         switch (self.backend.write(a, name, path, data, append)) {
             .fail => |f| self.sendFail(c, id, f),
             .ok => |n| {
@@ -867,6 +968,14 @@ pub const Server = struct {
             } else i += 1;
         }
         return n;
+    }
+
+    /// Deliver the events the backend produced on its own since the last tick.
+    fn drainBackend(self: *Server, a: std.mem.Allocator) void {
+        for (self.backend.drain(a)) |ev| {
+            self.emitted += 1;
+            _ = self.deliver(ev.topic, ev.source, if (ev.seq != 0) ev.seq else self.emitted, ev.payload);
+        }
     }
 
     fn finishWaiter(self: *Server, c: *Conn, w: Waiter, timed_out: bool) void {
@@ -1127,6 +1236,10 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     return o.value();
 }
 
+test {
+    _ = peer;
+}
+
 test "peer policy" {
     const p: PeerPolicy = .{ .euid = 1000, .gid = 50, .uids = &.{1234} };
     try std.testing.expect(p.allows(0, 0));
@@ -1134,4 +1247,9 @@ test "peer policy" {
     try std.testing.expect(p.allows(77, 50));
     try std.testing.expect(p.allows(1234, 9));
     try std.testing.expect(!p.allows(65534, 65534));
+    try std.testing.expect(p.isAdmin(0) and p.isAdmin(1000));
+    try std.testing.expect(!p.isAdmin(77) and !p.isAdmin(1234));
+    // No group configured: only root and the daemon user.
+    const solo: PeerPolicy = .{ .euid = 1000 };
+    try std.testing.expect(!solo.allows(77, 50));
 }

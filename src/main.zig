@@ -20,6 +20,7 @@ pub const client = @import("client/root.zig");
 pub const extensions = @import("extensions/root.zig");
 pub const images = @import("images/root.zig");
 pub const cli = @import("cli/root.zig");
+pub const build_options = @import("build_options");
 
 pub const Route = struct {
     /// One or two command words, e.g. "spawn" or "config get".
@@ -52,6 +53,7 @@ pub const routes = [_]Route{
     .{ .name = "status", .run = viaClient(.status) },
     .{ .name = "config get", .run = config.cmdGet },
     .{ .name = "config set", .run = config.cmdSet },
+    .{ .name = "config init", .run = config.cmdInit },
     .{ .name = "config reload", .run = viaClient(.config_reload) },
     .{ .name = "image", .run = images.cmd },
     .{ .name = "doctor", .run = platform.cmdDoctor },
@@ -84,11 +86,19 @@ pub fn dispatch(ctx: *Ctx, argv: []const []const u8) u8 {
         cli.writeUsage(ctx.err) catch {};
         return exit.usage;
     }
+    if (argv.len == 1 and (std.mem.eql(u8, argv[0], "--help") or std.mem.eql(u8, argv[0], "-h")))
+        return cli.cmdHelp(ctx, &.{}) catch exit.failure;
+    if (argv.len == 1 and std.mem.eql(u8, argv[0], "--version"))
+        return cli.cmdVersion(ctx, &.{}) catch exit.failure;
     const m = match(argv) orelse {
         ctx.err.print("pelican: unknown command '{s}'\n", .{argv[0]}) catch {};
         cli.writeUsage(ctx.err) catch {};
         return exit.usage;
     };
+    if (cli.wantsHelp(m.rest)) {
+        _ = cli.writeCommandHelp(ctx.out, m.route.name) catch {};
+        return exit.ok;
+    }
     return m.route.run(ctx, m.rest) catch |e| switch (e) {
         error.NotImplemented => {
             ctx.err.print("pelican: {s}: not implemented\n", .{m.route.name}) catch {};
@@ -130,7 +140,7 @@ test "every documented command routes" {
         &.{"daemon"},     &.{"spawn"},   &.{"exec"},          &.{"read"},
         &.{"write"},      &.{"emit"},    &.{"await"},         &.{"checkpoint"},
         &.{"hibernate"},  &.{"resume"},  &.{"destroy"},       &.{"list"},
-        &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" },
+        &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" }, &.{ "config", "init" },
         &.{"image"},      &.{"doctor"},  &.{"version"},
     };
     for (want) |argv| try std.testing.expect(match(argv) != null);
@@ -138,16 +148,24 @@ test "every documented command routes" {
     try std.testing.expect(match(&.{"config"}) == null);
 }
 
-test "stub command exits 2 with not implemented" {
-    var ob: [256]u8 = undefined;
-    var eb: [256]u8 = undefined;
+test "spawn without a name is a usage error; --help, -h and --version answer" {
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
     var out: std.Io.Writer = .fixed(&ob);
     var err: std.Io.Writer = .fixed(&eb);
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
     var ctx = @import("ctx.zig").testing(&out, &err, &env);
-    try std.testing.expectEqual(exit.not_implemented, dispatch(&ctx, &.{"spawn"}));
-    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "not implemented") != null);
+    try std.testing.expectEqual(exit.usage, dispatch(&ctx, &.{"spawn"}));
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "usage") != null);
+    for ([_][]const u8{ "--help", "-h", "--version" }) |flag| {
+        out.end = 0;
+        try std.testing.expectEqual(exit.ok, dispatch(&ctx, &.{flag}));
+        try std.testing.expect(out.buffered().len > 0);
+    }
+    out.end = 0;
+    try std.testing.expectEqual(exit.ok, dispatch(&ctx, &.{ "spawn", "--help" }));
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "spawn") != null);
 }
 
 test {
