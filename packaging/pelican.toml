@@ -1,60 +1,75 @@
-# Pelican Core configuration.
-#
-# Root install:     /etc/pelican/pelican.toml
+# Root install:     /etc/pelican/pelican.toml (root-owned, mode 0644, in a 0755 root dir;
+#                   the daemon refuses a config others can write)
 # Rootless install: $XDG_CONFIG_HOME/pelican/pelican.toml (~/.config/pelican)
-#
-# Every key is optional; the values shown are the defaults. Change a value with
-# `pelican config set <key> <value>` and apply it with `pelican config reload`.
-# Sizes take KiB/MiB/GiB, durations take ms/s/m/h.
+# Below this header the file equals config.default_template (src/config).
+# pelican.toml: Pelican Core configuration.
+# Every key is optional; the values below are the built-in defaults.
+# Sizes: B, KiB/MiB/GiB/TiB (or K/M/G/T), KB/MB/GB/TB. Durations: ms, s, m, h.
+#   K/M/G/T and KiB/MiB/GiB/TiB are binary: x1024, x1024^2, x1024^3, x1024^4.
+#   KB/MB/GB/TB are decimal: x1000, x1000^2, x1000^3, x1000^4.
+#   So "512M" = "512MiB" = 536870912 bytes, but "512MB" = 512000000 bytes.
+# Rates: bps, Kbps, Mbps, Gbps. Edit live with `pelican config set <key> <value>`.
 
 [host]
-# The slice of this machine Pelican may use. Pelican never assumes it owns
-# the box: these cap the parent cgroup that holds every instance.
-memory = "6GiB"
-cpu = 3.0                         # cores
-storage = "60GiB"
+# The share of this machine Pelican may use. It never assumes it owns the host.
+memory = "6GiB"            # aggregate memory limit of the pelican cgroup
+cpu = 3.0                  # CPUs (fractions allowed)
+storage = "60GiB"          # disk for instances, checkpoints and images
 swap = "2GiB"
-network_bandwidth = "100Mbps"
+network_bandwidth = "100Mbps"   # 0 = unlimited
 
 [runtime]
-max_instances = 1000              # registered, including dormant ones
-max_active_instances = 64         # running at the same time
+max_instances = 1000       # persistent instances, active or not
+max_active_instances = 64  # running at once; must be <= max_instances
 max_pending_events = 100000
-# Instances, journal, checkpoints and images. Empty = platform default:
-#   root:     /var/lib/pelican
-#   rootless: $XDG_DATA_HOME/pelican (~/.local/share/pelican)
-# data_dir = "/var/lib/pelican"
+data_dir = ""              # empty = platform default
 
 [instance]
-# Defaults for each instance; an action can override memory_max.
+# Per-instance limits. Need memory_min <= memory_default <= memory_max <= host.memory.
 memory_default = "1GiB"
 memory_min = "32MiB"
 memory_max = "4GiB"
 memory_elastic = true
-cpu_weight = 100
+cpu_weight = 100           # cgroup cpu.weight, 1..10000
 storage_max = "5GiB"
 
 [scheduler]
 policy = "fair-share"
-memory_high_watermark = 0.85      # start evicting idle instances above this
-memory_low_watermark = 0.65       # stop evicting below this
-preemption = true
+memory_high_watermark = 0.85   # need 0 < low < high < 1
+memory_low_watermark = 0.65
+# Defaults below suit one VPS with about 20 active agents.
+preemption = false         # true lets a starved request stop running work
+hard_limit_mode = "overcommit"  # or "strict": sum of hard caps always fits the host
+cooldown = "10s"           # no limit cut / eviction this soon after a change
+lend_reserve = 0.1         # share of memory never lent out, 0 <= x < 1
+backfill_window = "1m"     # small requests may pass a blocked one this long
+head_timeout = "3m"        # then a blocked request preempts or fails; "0s" = never
+resume_backoff = "30s"     # an evicted instance waits this long to resume (doubles)
+calm_ticks = 3             # calm samples that waive the resume backoff
 
 [hibernation]
 enabled = true
 idle_timeout = "15s"
 hibernate_on_await = true
-compression = "lz4"               # lz4 | none
+compression = "lz4"        # "lz4" or "none"
 lazy_restore = true
+suspend_enabled = false    # freeze idle instances in memory before hibernating
 
 [security]
-network = "deny"                  # deny | allow (instance network access)
+network = "deny"           # "deny" or "allow"
 privileged = false
+allow_host_exec = false    # true runs exec on the host when no isolation is available
+sandbox_user = "pelican-sandbox"   # account sandboxed commands run as (root mode)
+# socket_group = "pelican"   # opt-in: this group may use the daemon socket
+#                            # (default: only root and the daemon's own user)
 
-# Actions run instances when events arrive. Example:
-#
+# Actions run a command in an instance when an event arrives. Example:
 # [actions.review]
 # on = "github.pull_request.opened"
 # instance = "review-agent"
 # command = ["agent", "review"]
 # hibernate_after = true
+# memory_max = "3GiB"      # optional, overrides instance.memory_max
+# cpu_weight = 200         # optional, overrides instance.cpu_weight
+# allow_unsafe_operands = false   # true: allow ${...} operands without a "--" before them
+
