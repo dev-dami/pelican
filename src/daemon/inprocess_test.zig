@@ -110,7 +110,11 @@ const Conn = struct {
     next: u64 = 1,
 
     fn open(path: []const u8) !Conn {
-        return .{ .fd = try daemon.connectUnix(path), .arena = .init(testing.allocator) };
+        const fd = try daemon.connectUnix(path);
+        // A test must fail, never hang: reads give up after 5 s.
+        const tv: linux.timeval = .{ .sec = 5, .usec = 0 };
+        _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&tv), @sizeOf(linux.timeval));
+        return .{ .fd = fd, .arena = .init(testing.allocator) };
     }
     fn close(self: *Conn) void {
         _ = linux.close(self.fd);
@@ -360,4 +364,83 @@ test "in-process daemon: handshake, ping, list, emit, await, exec, errors" {
     try testing.expect(hs.fake.shut);
     stopped = true;
     hs.stop();
+}
+
+fn awaitParams(c: *Conn, topic: []const u8) !std.json.Value {
+    const a = c.arena.allocator();
+    var o = c.obj();
+    try o.str(a, "topic", topic);
+    try o.int(a, "timeout_ms", 10_000);
+    return o.value();
+}
+
+test "in-process daemon: duplicate in-flight ids are rejected, waiter caps hold" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .max_waiters_per_conn = 2, .max_waiters = 3 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    // Two awaits with the same id: the second is refused.
+    const id = try c.send(.await, try awaitParams(&c, "x.one"));
+    c.next = id; // reuse the id on purpose
+    _ = try c.send(.await, try awaitParams(&c, "x.two"));
+    const dup = (try c.recv()).response;
+    try testing.expectEqual(id, dup.id);
+    try testing.expectEqualStrings(protocol.code.bad_request, dup.@"error".?.code);
+    try testing.expect(std.mem.indexOf(u8, dup.@"error".?.message, "in flight") != null);
+    // Second await (fresh id) fits, third hits the per-connection cap.
+    _ = try c.send(.await, try awaitParams(&c, "x.two"));
+    const over = try c.call(.await, try awaitParams(&c, "x.three"));
+    try testing.expectEqualStrings(protocol.code.limit_reached, over.@"error".?.code);
+    // Global cap: another connection gets one, then busy.
+    var d = try hs.client();
+    defer d.close();
+    _ = try d.send(.await, try awaitParams(&d, "y.one"));
+    const busy = try d.call(.await, try awaitParams(&d, "y.two"));
+    try testing.expectEqualStrings(protocol.code.busy, busy.@"error".?.code);
+}
+
+test "in-process daemon: unfinished request times out; buffer budget and output cap drop the client" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .body_timeout_ms = 200, .max_buffered = 256 << 10, .max_out = 200, .sndbuf = 4096 });
+    defer hs.stop();
+    // Partial line, never finished: timeout error, then closed.
+    var c = try hs.client();
+    defer c.close();
+    c.sendRaw("{\"v\":1,\"id\":9,\"meth");
+    const to = (try c.recv()).response;
+    try testing.expectEqualStrings(protocol.code.timeout, to.@"error".?.code);
+    try testing.expectError(error.Closed, c.recv());
+    // Raw body promised but never sent: same, answered on the write's id.
+    var r = try hs.client();
+    defer r.close();
+    r.sendRaw("{\"v\":1,\"id\":4,\"method\":\"write\",\"params\":{\"name\":\"w\",\"path\":\"f\",\"raw_len\":100}}\nabc");
+    const rto = (try r.recv()).response;
+    try testing.expectEqual(@as(u64, 4), rto.id);
+    try testing.expectEqualStrings(protocol.code.timeout, rto.@"error".?.code);
+    // More unparsed input than the global budget: busy, then closed.
+    var b = try hs.client();
+    defer b.close();
+    const big = try testing.allocator.alloc(u8, 300 << 10);
+    defer testing.allocator.free(big);
+    @memset(big, ' ');
+    b.sendRaw("{\"v\":1,\"id\":5,\"method\":\"write\",\"params\":{\"name\":\"w\",\"path\":\"f\",\"raw_len\":1000000}}\n");
+    b.sendRaw(big);
+    try testing.expectEqualStrings(protocol.code.busy, (try b.recv()).response.@"error".?.code);
+    try testing.expectError(error.Closed, b.recv());
+    // A client that never reads: once the kernel buffer is full, the
+    // encoded backlog passes max_out (200 bytes) and the client is dropped
+    // instead of its buffer growing.
+    var s = try hs.client();
+    defer s.close();
+    const n_req = 3000;
+    var reqs: std.ArrayList(u8) = .empty;
+    defer reqs.deinit(testing.allocator);
+    for (0..n_req) |i| try reqs.print(testing.allocator, "{{\"v\":1,\"id\":{d},\"method\":\"status\"}}\n", .{i + 10});
+    s.sendRaw(reqs.items);
+    var got: usize = 0;
+    while (got < n_req) {
+        _ = s.recv() catch break;
+        got += 1;
+    }
+    if (got >= n_req) std.debug.print("output cap: all {d} replies arrived; client not dropped\n", .{got});
+    try testing.expect(got < n_req);
 }
