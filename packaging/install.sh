@@ -42,13 +42,16 @@ Options:
   --uninstall        remove only what <data dir>/.install-state records; keeps
                      data and a config you edited
   --purge            with --uninstall: also remove the data dir, config and
-                     pelican group, if this script created them
+                     pelican group, if this script created them (the
+                     pelican-sandbox user goes with any --uninstall, again
+                     only if this script created it)
   --force            with --uninstall and no install record: remove the
                      known files anyway (it lists them first without --force)
   -h, --help         show this help
 
 Root:  /usr/local/bin/pelican, /etc/pelican/pelican.toml, /var/lib/pelican,
-       /etc/systemd/system/pelican.service, group 'pelican'
+       /etc/systemd/system/pelican.service, group 'pelican',
+       user 'pelican-sandbox' (system, nologin, no home)
 User:  ~/.local/bin/pelican, $XDG_CONFIG_HOME/pelican/pelican.toml,
        $XDG_DATA_HOME/pelican, ~/.config/systemd/user/pelican.service
 EOF
@@ -106,6 +109,14 @@ esac
 # the one --runtime-unit it was asked to put under /run/systemd/system.
 LIVE=1
 if [ "$STAGED" = 1 ] && [ "$RUNTIME_UNIT" = 0 ]; then LIVE=0; fi
+# ACCOUNTS: this run may add or remove the pelican group and the sandbox user.
+# Only a real (unstaged) root install does. PELICAN_INSTALL_TEST_ACCOUNTS=1 is
+# a test hook: a staged root install then runs the account steps too, against
+# whatever useradd/groupadd/getent the test puts first on PATH.
+ACCOUNTS=0
+if [ "$MODE" = root ] && { [ "$STAGED" = 0 ] || [ "${PELICAN_INSTALL_TEST_ACCOUNTS:-0}" = 1 ]; }; then ACCOUNTS=1; fi
+# Unprivileged account instances drop to; no login, no home.
+SANDBOX_USER=pelican-sandbox
 
 # ---- layout ----
 if [ "$MODE" = root ]; then
@@ -255,10 +266,17 @@ load_state() {
 	PARSED=$WORK/state.parsed
 	# The \001 sentinel line catches an unterminated last line: it merges into
 	# that line, which then holds a control character.
-	if ! { cat "$snap"; printf '\001end\n'; } | KNOWN="$BINDIR$NL$CONFDIR$NL$DATADIR$NL$UNITDIR${AAFILE:+$NL$(dirname "$AAFILE")}" awk \
-		-v bin="$BIN" -v conf="$CONF" -v unit="$UNIT" -v aa="$AAFILE" \
-		-v staged="$STAGED" -v prefix="$PREFIX" -v mode="$MODE" \
-		-v home="${HOME:-}" -v cfg="${cfg:-}" -v dat="${dat:-}" '
+	# Paths reach awk through ENVIRON: awk -v would turn backslashes in them
+	# into escape sequences.
+	if ! { cat "$snap"; printf '\001end\n'; } | KNOWN="$BINDIR$NL$CONFDIR$NL$DATADIR$NL$UNITDIR${AAFILE:+$NL$(dirname "$AAFILE")}" \
+		P_BIN="$BIN" P_CONF="$CONF" P_UNIT="$UNIT" P_AA="$AAFILE" \
+		P_STAGED="$STAGED" P_PREFIX="$PREFIX" P_MODE="$MODE" \
+		P_HOME="${HOME:-}" P_CFG="${cfg:-}" P_DAT="${dat:-}" awk '
+		BEGIN {
+			bin = ENVIRON["P_BIN"]; conf = ENVIRON["P_CONF"]; unit = ENVIRON["P_UNIT"]; aa = ENVIRON["P_AA"]
+			staged = ENVIRON["P_STAGED"]; prefix = ENVIRON["P_PREFIX"]; mode = ENVIRON["P_MODE"]
+			home = ENVIRON["P_HOME"]; cfg = ENVIRON["P_CFG"]; dat = ENVIRON["P_DAT"]
+		}
 		function bad(why) { printf "refusing install record: line %d: %s\n", NR, why > "/dev/stderr"; failed = 1; exit 1 }
 		function under(p, d) { return d != "" && substr(p "/", 1, length(d) + 1) == d "/" }
 		function okdir(p,   i, n, k, known) {
@@ -284,8 +302,8 @@ load_state() {
 				if (key == "dir" && !okdir(val)) bad("unexpected directory " val)
 			} else if (key == "config_sum") {
 				if (val !~ /^[0-9]+-[0-9]+$/) bad("bad config_sum " val)
-			} else if (key == "group_created") {
-				if (val != "1") bad("bad group_created " val)
+			} else if (key == "group_created" || key == "sandbox_user_created") {
+				if (val != "1") bad("bad " key " " val)
 			} else if (key != "version") {
 				bad("unknown line: " $0)
 			}
@@ -299,7 +317,7 @@ load_state() {
 state_get() { # state_get KEY -> values, one per line
 	load_state
 	[ -n "$PARSED" ] || return 0
-	awk -v k="$1" 'substr($0, 1, length(k) + 1) == k " " { print substr($0, length(k) + 2) }' "$PARSED"
+	K="$1" awk 'BEGIN { k = ENVIRON["K"] } substr($0, 1, length(k) + 1) == k " " { print substr($0, length(k) + 2) }' "$PARSED"
 }
 
 have_systemd_system() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
@@ -331,7 +349,27 @@ $PROG:   ~/.local/bin gets no exception; rootless users must run $BIN.
 EOF
 }
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/pelican-install.XXXXXX") || die "cannot create a temp dir"
+# Scratch space: TMPDIR only if its whole chain passes the trusted-path rule
+# (otherwise someone could swap a parent and reach the record snapshot or the
+# unit we build), else /tmp, which must pass it too. The new dir must be a
+# real directory owned by us.
+TMPBASE=/tmp
+if [ -n "${TMPDIR:-}" ] && [ "$TMPDIR" != /tmp ]; then
+	case "$TMPDIR" in
+	*"$NL"*) _why="it contains a newline" ;;
+	/*) if [ -d "$TMPDIR" ]; then _why=$( (trusted_chain "$TMPDIR") 2>&1 >/dev/null) || :; else _why="not a directory"; fi ;;
+	*) _why="not an absolute path" ;;
+	esac
+	if [ -z "$_why" ]; then
+		TMPBASE=${TMPDIR%/}
+	else
+		warn "ignoring TMPDIR=$TMPDIR: ${_why#"$PROG: error: "}; using /tmp"
+	fi
+fi
+trusted_chain "$TMPBASE"
+WORK=$(mktemp -d "$TMPBASE/pelican-install.XXXXXX") || die "cannot create a temp dir in $TMPBASE"
+[ ! -L "$WORK" ] && [ -d "$WORK" ] && [ "$(stat -c '%u %a' "$WORK")" = "$MYUID 700" ] ||
+	die "temp dir $WORK is not a private directory owned by uid $MYUID"
 trap 'if [ -n "$TMPF" ]; then rm -f "$TMPF"; fi; rm -rf "$WORK"' EXIT
 UNIT_TMP=$WORK/unit
 
@@ -356,7 +394,8 @@ rm_recorded() {
 # table cannot be read: the caller then fails closed.
 mounts_at_or_below() {
 	[ -r /proc/self/mountinfo ] || return 2
-	awk -v p="$1" '
+	MNT_P="$1" awk '
+		BEGIN { p = ENVIRON["MNT_P"] }
 		function unesc(s,   o, i, c, d) {
 			o = ""
 			for (i = 1; i <= length(s); i++) {
@@ -410,9 +449,10 @@ if [ "$UNINSTALL" = 1 ]; then
 		dirs=$(state_get dir)
 		config_sum=$(state_get config_sum)
 		group_created=$(state_get group_created)
+		sandbox_created=$(state_get sandbox_user_created)
 	else
 		# No record: remove only the known files, and only when told to.
-		files= dirs= config_sum= group_created=
+		files= dirs= config_sum= group_created= sandbox_created=
 		for f in "$BIN" "$UNIT" ${AAFILE:+"$AAFILE"}; do
 			if [ -e "$f" ] || [ -L "$f" ]; then files="$files$f$NL"; fi
 		done
@@ -425,8 +465,21 @@ if [ "$UNINSTALL" = 1 ]; then
 		warn "no install record; --force: removing the files listed above"
 	fi
 	recorded() { printf '%s\n' "$files" | grep -qxF "$1"; }
+	# Validate first: every recorded file's parent chain and leaf type is
+	# checked before anything acts on it (systemctl, apparmor_parser, the
+	# config checksum, rm), so a bad path stops the run with nothing done.
+	for f in "$BIN" "$UNIT" "$CONF" ${AAFILE:+"$AAFILE"}; do
+		recorded "$f" || continue
+		trusted_chain "$(dirname "$f")"
+		if [ -L "$f" ]; then
+			warn "$f is now a symbolic link; it will be left alone"
+		elif [ -e "$f" ] && [ ! -f "$f" ]; then
+			warn "$f is not a regular file; it will be left alone"
+		fi
+	done
+	[ "$PURGE" = 1 ] && trusted_chain "$(dirname "$DATADIR")"
 
-	if [ "$LIVE" = 1 ] && recorded "$UNIT" && [ -f "$UNIT" ]; then
+	if [ "$LIVE" = 1 ] && recorded "$UNIT" && [ -f "$UNIT" ] && [ ! -L "$UNIT" ]; then
 		if [ "$MODE" = root ] && have_systemd_system; then
 			rt=; [ "$RUNTIME_UNIT" = 1 ] && rt=--runtime
 			systemctl disable $rt --now "$SVC" >/dev/null 2>&1 || warn "could not stop $SVC"
@@ -452,6 +505,21 @@ if [ "$UNINSTALL" = 1 ]; then
 	elif [ "$LIVE" = 1 ] && [ "$MODE" = user ] && have_user_bus; then
 		systemctl --user daemon-reload >/dev/null 2>&1 || true
 		systemctl --user reset-failed "$SVC" >/dev/null 2>&1 || true
+	fi
+	# The sandbox user goes with the install, but only if this script made it.
+	if [ "$ACCOUNTS" = 1 ] && [ "$sandbox_created" = 1 ]; then
+		if getent passwd "$SANDBOX_USER" >/dev/null 2>&1; then
+			if command -v userdel >/dev/null 2>&1; then _ud=userdel; else _ud=deluser; fi
+			if "$_ud" "$SANDBOX_USER"; then
+				sandbox_created=
+				say "removed user $SANDBOX_USER"
+			else
+				warn "could not remove user $SANDBOX_USER (processes still running as it?); the record keeps it"
+				RC=1
+			fi
+		else
+			sandbox_created=
+		fi
 	fi
 	conf_kept=0
 	if recorded "$CONF" && { [ -e "$CONF" ] || [ -L "$CONF" ]; }; then
@@ -480,6 +548,7 @@ if [ "$UNINSTALL" = 1 ]; then
 			done
 			if [ "$conf_kept" = 1 ]; then printf 'file %s\nconfig_sum %s\n' "$CONF" "$config_sum"; fi
 			if [ "$group_created" = 1 ]; then printf 'group_created 1\n'; fi
+			if [ "$sandbox_created" = 1 ]; then printf 'sandbox_user_created 1\n'; fi
 		} >"$WORK/state"
 		put "$WORK/state" "$STATE" 0644
 		say "kept data in $DATADIR (--purge removes it)"
@@ -488,7 +557,7 @@ if [ "$UNINSTALL" = 1 ]; then
 	# and only if empty.
 	printf '%s\n' "$dirs" | awk 'NF { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- >"$WORK/dirs"
 	while IFS= read -r d; do rm_dir "$d"; done <"$WORK/dirs"
-	if [ "$PURGE" = 1 ] && [ "$STAGED" = 0 ] && [ "$MODE" = root ] && [ "$group_created" = 1 ]; then
+	if [ "$PURGE" = 1 ] && [ "$ACCOUNTS" = 1 ] && [ "$group_created" = 1 ]; then
 		if command -v groupdel >/dev/null 2>&1; then groupdel pelican || true; else delgroup pelican || true; fi
 		say "removed group pelican"
 	fi
@@ -525,6 +594,7 @@ OLD_FILES=$(state_get file)
 NEWFILES=
 CONFIG_SUM=$(state_get config_sum)
 GROUP_CREATED=$(state_get group_created)
+SANDBOX_CREATED=$(state_get sandbox_user_created)
 
 mkd "$BINDIR"
 # An upgrade keeps any mode on the binary that grants no more than 0755, and
@@ -542,6 +612,10 @@ if [ -f "$BIN" ]; then
 		say "resetting mode $old_mode on $BIN to 0755"
 	fi
 fi
+# An upgrade (a different binary over an existing one) restarts a running
+# service below, so the daemon never keeps running the old code.
+BIN_CHANGED=0
+if [ -f "$BIN" ] && ! cmp -s "$SRC_BIN" "$BIN"; then BIN_CHANGED=1; fi
 put "$SRC_BIN" "$BIN" "$BIN_MODE" "$BIN_GID"
 NEWFILES="$NEWFILES$BIN$NL"
 say "installed $BIN"
@@ -566,7 +640,7 @@ mkd "$DATADIR"
 trusted_chain "$DATADIR"
 if [ "$MODE" = root ]; then
 	chmod 0750 "$DATADIR"
-	if [ "$STAGED" = 0 ]; then
+	if [ "$ACCOUNTS" = 1 ]; then
 		if ! getent group pelican >/dev/null 2>&1; then
 			if command -v groupadd >/dev/null 2>&1; then
 				groupadd --system pelican
@@ -578,6 +652,25 @@ if [ "$MODE" = root ]; then
 		fi
 		trusted_chain "$DATADIR"
 		chgrp pelican "$DATADIR"
+		if ! getent passwd "$SANDBOX_USER" >/dev/null 2>&1; then
+			NOLOGIN=$(command -v nologin 2>/dev/null) || NOLOGIN=
+			if [ -z "$NOLOGIN" ]; then
+				for c in /usr/sbin/nologin /sbin/nologin /bin/false; do
+					if [ -x "$c" ]; then NOLOGIN=$c; break; fi
+				done
+			fi
+			[ -n "$NOLOGIN" ] || NOLOGIN=/bin/false
+			if command -v useradd >/dev/null 2>&1; then
+				useradd --system --no-create-home --home-dir /nonexistent \
+					--shell "$NOLOGIN" --user-group "$SANDBOX_USER" ||
+					die "could not create user $SANDBOX_USER"
+			else
+				adduser -S -D -H -h /nonexistent -s "$NOLOGIN" "$SANDBOX_USER" ||
+					die "could not create user $SANDBOX_USER"
+			fi
+			SANDBOX_CREATED=1
+			say "created user $SANDBOX_USER (unprivileged; instances run as it; no login, no home)"
+		fi
 	fi
 else
 	chmod 0700 "$DATADIR"
@@ -654,6 +747,7 @@ state_body() {
 	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
 	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
 	[ "$GROUP_CREATED" = 1 ] && printf 'group_created 1\n'
+	[ "$SANDBOX_CREATED" = 1 ] && printf 'sandbox_user_created 1\n'
 	printf 'version %s\n' "$VERSION"
 }
 state_body >"$WORK/state"
@@ -703,11 +797,24 @@ start_unit() {
 	START_RC=1
 }
 
+# restart_if_upgraded [--user]: after a binary upgrade, restart the service
+# only if it is running (try-restart never starts a stopped unit).
+restart_if_upgraded() {
+	[ "$BIN_CHANGED" = 1 ] || return 0
+	if systemctl ${1:-} try-restart "$SVC"; then
+		say "binary changed: restarted $SVC if it was running"
+	else
+		warn "systemctl ${1:+$1 }try-restart $SVC failed; restart it by hand"
+		START_RC=1
+	fi
+}
+
 # Start, or say how.
 if [ "$LIVE" = 0 ]; then
 	[ "$START" = 1 ] && say "--start ignored for a staged install (see --runtime-unit)"
 elif [ "$UNIT_INSTALLED" = 1 ] && [ "$MODE" = root ]; then
 	systemctl daemon-reload
+	restart_if_upgraded
 	if [ "$START" = 1 ]; then
 		start_unit
 	elif [ "$RUNTIME_UNIT" = 1 ]; then
@@ -717,6 +824,7 @@ elif [ "$UNIT_INSTALLED" = 1 ] && [ "$MODE" = root ]; then
 	fi
 elif [ "$UNIT_INSTALLED" = 1 ]; then
 	systemctl --user daemon-reload
+	restart_if_upgraded --user
 	if [ "$START" = 1 ]; then
 		start_unit --user
 	else

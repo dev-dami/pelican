@@ -14,8 +14,11 @@ Type=simple
 ExecStart=/usr/local/bin/pelican daemon --foreground
 Restart=on-failure
 RestartSec=2s
-# SIGTERM to the daemon first so it can checkpoint, then SIGKILL the rest.
-KillMode=mixed
+# KillMode stays the default (control-group): stop, restart or a daemon crash
+# signals every process in the unit's cgroup tree, so instances and extension
+# grandchildren never outlive the daemon. Do not set KillMode=mixed, process
+# or none. No Environment= lines either: PELICAN_* overrides are for tests
+# only; configure the daemon in /etc/pelican/pelican.toml.
 TimeoutStopSec=30s
 
 # The daemon manages the cgroup subtree below its unit: per-instance children
