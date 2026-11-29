@@ -305,7 +305,9 @@ pub const Store = struct {
             // by the next checkpoint/resume, keeping open() O(readdir).
             if (self.reg.get(id)) |_| continue else |_| {}
             if (self.tombstones.contains(id)) {
-                try self.removeInstanceDir(id);
+                // On failure the tombstone stays, so it is retried and never
+                // adopted.
+                self.removeInstanceDir(id) catch {};
                 self.repair.half_destroyed += 1;
                 continue;
             }
@@ -338,8 +340,16 @@ pub const Store = struct {
             self.reg.remove(id) catch {};
             self.repair.dropped += 1;
         }
-        // Every tombstoned dir is gone now.
-        self.clearTombstones();
+        // Keep a tombstone only while its dir still exists (a failed
+        // removal); compaction re-journals those.
+        var drop: std.ArrayList([]const u8) = .empty;
+        defer drop.deinit(self.gpa);
+        var tit = self.tombstones.keyIterator();
+        while (tit.next()) |k| {
+            const known = if (self.reg.get(k.*)) |_| true else |_| false;
+            if (!seen.contains(k.*) or known) try drop.append(self.gpa, k.*);
+        }
+        for (drop.items) |k| self.dropTombstone(k);
     }
 
     /// Rename `instances/<id>` to `.trash-<id>` (durably), then remove it.
@@ -461,6 +471,7 @@ pub const Store = struct {
         if (self.opts.durable_create) try fsutil.fsyncDir(self.inst);
         try self.journalMeta(&m, false);
         try self.reg.register(m);
+        self.dropTombstone(id);
         return self.reg.get(id);
     }
 
@@ -695,7 +706,10 @@ pub const Store = struct {
     }
 
     fn maybeCompact(self: *Store) !void {
-        if (self.opts.compact_segments != 0 and self.j.stats.segments >= self.opts.compact_segments) try self.compact();
+        // Counted from the size the last compaction left, so a journal that
+        // legitimately retains many segments is not recompacted every time.
+        const n = self.opts.compact_segments;
+        if (n != 0 and self.j.stats.segments >= self.j.stats.compacted_segments + n) try self.compact();
     }
 
     /// Rewrite the journal as one meta snapshot per instance (streamed, one

@@ -75,6 +75,8 @@ pub const Stats = struct {
     repaired_bytes: u64 = 0,
     /// Superseded segment files deleted on open.
     stale_segments: u32 = 0,
+    /// Active segments right after the last compaction (or open).
+    compacted_segments: u32 = 0,
 };
 
 pub const Error = error{ Corrupt, RecordTooLarge, OutOfMemory, Locked } || anyerror;
@@ -240,6 +242,7 @@ pub const Journal = struct {
             j.file_off = try f.length(io);
         }
         j.stats.segments = @intCast(j.gens.items.len);
+        j.stats.compacted_segments = j.stats.segments;
         j.last_sync_ms = nowMs(io);
         return j;
     }
@@ -578,6 +581,7 @@ pub const Journal = struct {
         for (old_list.items) |g| self.deleteGen(g) catch {};
         fsutil.fsyncDir(self.dir) catch {};
         self.stats.segments = @intCast(self.gens.items.len);
+        self.stats.compacted_segments = self.stats.segments;
     }
 };
 
