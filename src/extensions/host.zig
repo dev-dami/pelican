@@ -429,7 +429,7 @@ pub const Host = struct {
                 if (proc.execStatus(&e.child.?, &sd) == .failed) {
                     e.readErr(self, logErrLine);
                     var mb: [128]u8 = undefined;
-                    self.fail(e, std.fmt.bufPrint(&mb, "spawn failed at {s} (errno {d})", .{ sd.step, sd.errno }) catch "spawn failed");
+                    self.fail(e, std.fmt.bufPrint(&mb, "child setup failed at {s} (errno {d}), seen on the exec-status pipe", .{ sd.step, sd.errno }) catch "child setup failed");
                     continue;
                 }
             }

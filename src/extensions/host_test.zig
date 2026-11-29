@@ -16,8 +16,13 @@ const fake_ext =
     \\echo "$MODE" | grep -q silent && { sleep 30; exit 0; }
     \\echo 'not json, ignored'
     \\em='["fake.*"]'; echo "$MODE" | grep -q emitres && em='["*"]'
-    \\printf '{"pelican":1,"type":"hello","name":"fake","version":"1.2.3","subscribe":["t.*"],"hooks":["on_spawn","on_destroy"],"commands":["ping"],"emits":%s}\n' "$em"
+    \\hk='["on_spawn","on_destroy"]'; echo "$MODE" | grep -q nospawnhook && hk='["on_destroy"]'
+    \\printf '{"pelican":1,"type":"hello","name":"fake","version":"1.2.3","subscribe":["t.*"],"hooks":%s,"commands":["ping"],"emits":%s}\n' "$hk" "$em"
     \\echo "fake stderr line" >&2
+    \\if echo "$MODE" | grep -q escape; then
+    \\  setsid sleep 3171 </dev/null >/dev/null 2>&1 &
+    \\  echo $! > "$OUT/escaped"
+    \\fi
     \\if echo "$MODE" | grep -q spam; then
     \\  ( while :; do echo "spam spam spam spam spam spam spam spam spam spam spam spam spam spam"; done ) >&2 &
     \\fi
@@ -38,7 +43,10 @@ const fake_ext =
     \\      echo '{"pelican":1,"type":"emit","topic":"x.failed"}' ;;
     \\    *'"type":"hook"'*'hang-me'*) sleep 30 ;;
     \\    *'"type":"hook"'*'deny-me'*) printf '{"pelican":1,"type":"hook_result","id":%s,"allow":false,"reason":"fake says no"}\n' "$id" ;;
-    \\    *'"type":"hook"'*) printf '{"pelican":1,"type":"hook_result","id":%s,"allow":true}\n' "$id" ;;
+    \\    *'"type":"hook"'*)
+    \\      if echo "$MODE" | grep -q noallow; then printf '{"pelican":1,"type":"hook_result","id":%s}\n' "$id"
+    \\      elif echo "$MODE" | grep -q strallow; then printf '{"pelican":1,"type":"hook_result","id":%s,"allow":"yes"}\n' "$id"
+    \\      else printf '{"pelican":1,"type":"hook_result","id":%s,"allow":true}\n' "$id"; fi ;;
     \\    *'"type":"command"'*) printf '{"pelican":1,"type":"command_result","id":%s,"ok":true,"output":"pong"}\n' "$id" ;;
     \\    *'"type":"shutdown"'*) exit 0 ;;
     \\  esac
@@ -200,11 +208,12 @@ test "emit rights come from the operator config; the hello only narrows; reserve
     h.dispatchEvent(.{ .topic = "t.go" });
     const Ctx = struct {
         h: *Host,
+        fx: *Fixture,
         fn got(c: @This()) bool {
-            return c.h.outbox.items.len >= 3;
+            return c.h.outbox.items.len >= 3 and c.fx.logHas("none: emit of fake.seen") and c.fx.logHas("x.failed rejected");
         }
     };
-    _ = pumpUntil(&h, 3000, Ctx{ .h = &h }, Ctx.got);
+    _ = pumpUntil(&h, 3000, Ctx{ .h = &h, .fx = &fx }, Ctx.got);
     h.pump(100);
     var seen: std.ArrayList([]const u8) = .empty;
     for (try h.takeEvents(a)) |ev| try seen.append(a, try std.fmt.allocPrint(a, "{s} {s}", .{ ev.source, ev.topic }));
@@ -547,4 +556,150 @@ test "shipped examples through the host: echo-logger logs, github-webhook emits"
     h.dispatchEvent(evs[0]);
     _ = try h.callCommand(a, "echo-logger.path", &.{});
     try std.testing.expectEqual(@as(usize, 2), fx.count("events.log"));
+}
+
+test "a required extension without on_spawn fails its handshake and spawns stay denied" {
+    var fx: Fixture = undefined;
+    try fx.init("nospawn");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    defer h.deinit();
+    var req = try fx.cfg(a, "req", "nospawnhook", 1000);
+    req.required = true;
+    try h.load(.{ .extensions = &.{ req, try fx.cfg(a, "opt", "nospawnhook", 1000) } });
+    // The optional one without on_spawn is fine; the required one is not.
+    try std.testing.expectEqual(.backoff, h.exts.items[0].state);
+    try std.testing.expectEqual(.ready, h.exts.items[1].state);
+    try std.testing.expect(fx.logHas("required extension did not register on_spawn"));
+    const o = try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i", .name = "ok" } });
+    try std.testing.expect(!o.allow);
+    try std.testing.expect(std.mem.indexOf(u8, o.reason, "req: required extension is backoff") != null);
+}
+
+test "a hook reply without a boolean allow: required denies, optional is ignored" {
+    var fx: Fixture = undefined;
+    try fx.init("noallow");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    defer h.deinit();
+    for ([_][]const u8{ "noallow", "strallow" }) |mode| {
+        var req = try fx.cfg(a, "req", mode, 1000);
+        req.required = true;
+        try h.load(.{ .extensions = &.{req} });
+        const o = try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i", .name = "ok" } });
+        try std.testing.expect(!o.allow);
+        try std.testing.expect(std.mem.indexOf(u8, o.reason, "req: required hook reply has no boolean \"allow\"") != null);
+        try h.unload("req");
+        try h.load(.{ .extensions = &.{try fx.cfg(a, "opt", mode, 1000)} });
+        try std.testing.expect((try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i", .name = "ok" } })).allow);
+        try h.unload("opt");
+    }
+    try std.testing.expect(fx.logHas("opt: hook reply has no boolean \"allow\"; ignored"));
+}
+
+test "a reply read after the extension's deadline is rejected at receipt" {
+    var fx: Fixture = undefined;
+    try fx.init("late");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    defer h.deinit();
+    try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 1000)} });
+    const e = h.exts.items[0];
+    try std.testing.expectEqual(.ready, e.state);
+    // Ask by hand, then let the deadline pass before the reply is read.
+    var line: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer line.deinit();
+    try @import("portable.zig").encodeHook(&line.writer, 77, .on_spawn, "i", "ok", null);
+    try std.testing.expect(e.send(line.written()));
+    e.waiting_id = 77;
+    e.deadline_ms = proc.nowMs() + 1;
+    proc.sleepMs(300); // the fake has answered by now; nothing has read it
+    h.pump(0);
+    try std.testing.expect(e.reply == null);
+    try std.testing.expect(fx.logHas("fake: reply id 77 arrived after its deadline; rejected"));
+    e.clearReply();
+}
+
+test "an exec failure is seen by the pump, not by a blocking spawn" {
+    var fx: Fixture = undefined;
+    try fx.init("noexec");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Executable bit but no #! and not ELF: execve fails with ENOEXEC.
+    try fx.write("bad.bin", "\x00\x01\x02garbage", 0o755);
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    defer h.deinit();
+    var c = try fx.cfg(a, "bad", "", 2000);
+    c.command = &.{try std.fmt.allocPrint(a, "{s}/bad.bin", .{fx.dir})};
+    const t0 = proc.nowMs();
+    try h.load(.{ .extensions = &.{c} });
+    try std.testing.expect(proc.nowMs() - t0 < 1500); // not the 2 s handshake timeout
+    try std.testing.expectEqual(.backoff, h.exts.items[0].state);
+    try std.testing.expect(fx.logHas("bad: child setup failed at exec (errno 8), seen on the exec-status pipe"));
+}
+
+test "root: a grandchild that left the process group dies with its extension (cgroup.kill)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init("tree");
+    defer fx.deinit();
+    var pb: [128]u8 = undefined;
+    const parent = try std.fmt.bufPrintZ(&pb, "/sys/fs/cgroup/pelican-test-c9-tree-{d}", .{linux.getpid()});
+    if (linux.errno(linux.mkdir(parent, 0o755)) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.rmdir(parent);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .cgroup_parent = parent, .backoff_min_ms = 50 });
+    defer h.deinit();
+    try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "escape", 2000)} });
+    try std.testing.expectEqual(.ready, h.exts.items[0].state);
+    const Ctx = struct {
+        fx: *Fixture,
+        fn has(c: @This()) bool {
+            return c.fx.count("escaped") >= 1;
+        }
+    };
+    try std.testing.expect(pumpUntil(&h, 2000, Ctx{ .fx = &fx }, Ctx.has));
+    const pid = blk: {
+        const d = fx.read("escaped");
+        defer std.testing.allocator.free(d);
+        break :blk try std.fmt.parseInt(i32, std.mem.trim(u8, d, " \n"), 10);
+    };
+    // It really left the extension's process group.
+    try std.testing.expect(alive(pid));
+    defer if (alive(pid)) {
+        _ = linux.kill(pid, .KILL);
+    };
+    // Crash the extension: the host kills the tree, cgroup.kill included.
+    h.dispatchEvent(.{ .topic = "t.crash", .source = "test", .payload = "" });
+    const Gone = struct {
+        pid: i32,
+        fn gone(c: @This()) bool {
+            return !alive(c.pid);
+        }
+    };
+    try std.testing.expect(pumpUntil(&h, 2000, Gone{ .pid = pid }, Gone.gone));
+    try h.unload("fake"); // removes ext-fake so the parent rmdir succeeds
+}
+
+/// True while `pid` exists and is not a zombie.
+fn alive(pid: i32) bool {
+    var b: [64]u8 = undefined;
+    var sb: [512]u8 = undefined;
+    const st = readRaw(std.fmt.bufPrint(&b, "/proc/{d}/stat", .{pid}) catch return false, &sb);
+    if (st.len == 0) return false;
+    const rp = std.mem.lastIndexOfScalar(u8, st, ')') orelse return false;
+    return !(st.len > rp + 2 and (st[rp + 2] == 'Z' or st[rp + 2] == 'X'));
 }
