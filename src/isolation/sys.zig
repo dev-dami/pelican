@@ -133,8 +133,123 @@ pub fn exitCode(status: u32) u32 {
     return 255;
 }
 
+/// struct open_how for openat2(2).
+const OpenHow = extern struct { flags: u64, mode: u64 = 0, resolve: u64 };
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+
+/// Open an existing directory as an O_PATH fd, refusing a symlink in any
+/// component (openat2 RESOLVE_NO_SYMLINKS). The fd pins the directory: a
+/// later rename or symlink swap of the path does not change what it names.
+pub fn pinDir(path: [*:0]const u8) union(enum) { fd: fd_t, err: linux.E } {
+    const how: OpenHow = .{
+        .flags = @as(u32, @bitCast(linux.O{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true })),
+        .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    };
+    const rc = linux.syscall4(.openat2, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(path), @intFromPtr(&how), @sizeOf(OpenHow));
+    if (linux.errno(rc) != .SUCCESS) return .{ .err = linux.errno(rc) };
+    return .{ .fd = @intCast(rc) };
+}
+
+/// Same file (device and inode)? False if either statx fails.
+pub fn sameFile(a: fd_t, b: fd_t) bool {
+    var sa: linux.Statx = undefined;
+    var sb: linux.Statx = undefined;
+    const mask: linux.STATX = .{ .INO = true };
+    if (linux.errno(linux.statx(a, "", linux.AT.EMPTY_PATH, mask, &sa)) != .SUCCESS) return false;
+    if (linux.errno(linux.statx(b, "", linux.AT.EMPTY_PATH, mask, &sb)) != .SUCCESS) return false;
+    return sa.ino == sb.ino and sa.dev_major == sb.dev_major and sa.dev_minor == sb.dev_minor;
+}
+
+/// Make sure fds 0, 1 and 2 are open (on /dev/null), so pipes and other fds
+/// the launcher creates never land on a stdio slot.
+pub fn reserveStdio() void {
+    var fd: fd_t = 0;
+    while (fd < 3) : (fd += 1) {
+        if (linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) != .BADF) continue;
+        const rc = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(rc) != .SUCCESS) return;
+        // Lowest free fd: it is `fd` unless another thread raced us.
+        if (@as(fd_t, @intCast(rc)) != fd) _ = linux.close(@intCast(rc));
+    }
+}
+
+/// Block every signal in the calling thread; returns the previous mask.
+pub fn blockAll() linux.sigset_t {
+    const all = linux.sigfillset();
+    var old: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.SETMASK, &all, &old);
+    return old;
+}
+
+pub fn setMask(m: *const linux.sigset_t) void {
+    _ = linux.sigprocmask(linux.SIG.SETMASK, m, null);
+}
+
+/// Child side: every signal disposition back to SIG_DFL. Raw rt_sigaction
+/// (std's wrapper asserts on KILL/STOP and needs a restorer).
+pub fn resetSignals() void {
+    const KSigaction = extern struct { handler: usize = 0, flags: usize = 0, restorer: usize = 0, mask: u64 = 0 };
+    const dfl: KSigaction = .{};
+    var sig: usize = 1;
+    while (sig < linux.NSIG) : (sig += 1) {
+        _ = linux.syscall4(.rt_sigaction, sig, @intFromPtr(&dfl), 0, 8);
+    }
+}
+
+/// capget/capset header; std's cap_user_header_t has pid: usize, so the
+/// kernel would read padding as the pid.
+pub const CapHeader = extern struct { version: u32 = 0x20080522, pid: i32 = 0 };
+pub const CapData = extern struct { effective: u32 = 0, permitted: u32 = 0, inheritable: u32 = 0 };
+
+/// True when the calling thread holds any effective, permitted or
+/// inheritable capability (or capget fails).
+pub fn holdsCaps() bool {
+    var hdr: CapHeader = .{};
+    var data = [2]CapData{ .{}, .{} };
+    if (linux.errno(linux.syscall2(.capget, @intFromPtr(&hdr), @intFromPtr(&data))) != .SUCCESS) return true;
+    for (data) |d| if (d.effective | d.permitted | d.inheritable != 0) return true;
+    return false;
+}
+
+pub fn clearCaps() usize {
+    var hdr: CapHeader = .{};
+    const data = [2]CapData{ .{}, .{} };
+    return linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data));
+}
+
+/// Pid of the caller as seen by the procfs `proc_dir` belongs to.
+pub fn pidVia(proc_dir: fd_t) ?i32 {
+    var buf: [24]u8 = undefined;
+    const rc = linux.readlinkat(proc_dir, "self", &buf, buf.len);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return std.fmt.parseInt(i32, buf[0..rc], 10) catch null;
+}
+
 test "exit code decoding" {
     try std.testing.expectEqual(@as(u32, 3), exitCode(3 << 8));
     try std.testing.expectEqual(@as(u32, 128 + 9), exitCode(9));
     try std.testing.expectEqual(@as(u32, 0), exitCode(0));
+}
+
+test "pinDir refuses a symlinked path and pins a real dir" {
+    var buf: [64]u8 = undefined;
+    const base = try std.fmt.bufPrintZ(&buf, "/tmp/pelican-c3-pin-{d}", .{linux.getpid()});
+    var lb: [80]u8 = undefined;
+    const link = try std.fmt.bufPrintZ(&lb, "{s}/link", .{base});
+    var db: [80]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&db, "{s}/dir", .{base});
+    try std.testing.expect(ok(linux.mkdirat(linux.AT.FDCWD, base, 0o700)));
+    defer _ = linux.unlinkat(linux.AT.FDCWD, base, linux.AT.REMOVEDIR);
+    try std.testing.expect(ok(linux.mkdirat(linux.AT.FDCWD, dir, 0o700)));
+    defer _ = linux.unlinkat(linux.AT.FDCWD, dir, linux.AT.REMOVEDIR);
+    try std.testing.expect(ok(linux.symlinkat("/etc", linux.AT.FDCWD, link)));
+    defer _ = linux.unlinkat(linux.AT.FDCWD, link, 0);
+    try std.testing.expectEqual(linux.E.LOOP, pinDir(link).err);
+    close(pinDir(dir).fd);
+}
+
+test "holdsCaps sees root's capabilities" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    try std.testing.expect(holdsCaps());
 }
