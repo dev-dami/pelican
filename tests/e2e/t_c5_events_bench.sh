@@ -14,7 +14,9 @@ if ! command -v zig >/dev/null 2>&1; then
 fi
 scratch="$(mktemp -d /tmp/pelican-c5.XXXXXX)"
 trap 'rm -rf "$scratch"' EXIT
-(cd "$repo" && zig test -OReleaseFast src/main.zig --test-filter "c5 " \
+# main.zig imports the build_options module (-Dcommit); supply a stub.
+printf 'pub const commit: []const u8 = "bench";\n' >"$scratch/build_options.zig"
+(cd "$repo" && zig test -OReleaseFast --dep build_options -Mroot=src/main.zig -Mbuild_options="$scratch/build_options.zig" --test-filter "c5 " \
   --test-no-exec -femit-bin="$scratch/bench" --cache-dir "$repo/.zig-cache")
 out="$("$scratch/bench" 2>&1)" || { echo "$out"; exit 1; }
 line="$(printf '%s\n' "$out" | grep 'c5 bench (ReleaseFast')" || { echo "$out"; exit 1; }
