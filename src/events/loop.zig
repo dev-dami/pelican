@@ -348,14 +348,17 @@ test "timers fire in deadline order; cancel and repeat work" {
     };
     var rec: Rec = .{};
     const ms = std.time.ns_per_ms;
-    const t_last = try loop.addTimer(100 * ms, 0, &rec, Rec.cb);
+    // Absolute deadlines from one base: a preemption between the adds (host
+    // load) cannot reorder them or shorten `took`, so the asserts below do
+    // not depend on scheduling.
+    const t0 = nowNs();
+    const t_last = try loop.addTimerAt(t0 + 100 * ms, 0, &rec, Rec.cb);
     rec.stop_on = t_last;
-    const t10 = try loop.addTimer(10 * ms, 0, &rec, Rec.cb);
-    const dead = try loop.addTimer(5 * ms, 0, &rec, Rec.cb);
-    const rep = try loop.addTimer(15 * ms, 7 * ms, &rec, Rec.cb);
+    const t10 = try loop.addTimerAt(t0 + 10 * ms, 0, &rec, Rec.cb);
+    const dead = try loop.addTimerAt(t0 + 5 * ms, 0, &rec, Rec.cb);
+    const rep = try loop.addTimerAt(t0 + 15 * ms, 7 * ms, &rec, Rec.cb);
     try testing.expect(loop.cancelTimer(dead));
     try testing.expect(!loop.cancelTimer(dead));
-    const t0 = nowNs();
     try loop.run({});
     const took = nowNs() - t0;
     try testing.expectEqual(t10, rec.order[0]);
@@ -365,10 +368,10 @@ test "timers fire in deadline order; cancel and repeat work" {
         try testing.expectEqual(rep, id);
         reps += 1;
     }
-    // ~12 ticks between 15ms and 100ms; missed ticks are skipped under host
-    // load, so only bound loosely.
+    // At most 13 ticks fit in [15ms, 100ms]; missed ticks are skipped under
+    // host load, but the first (deadline 15 < 100) always precedes t_last.
     try testing.expect(reps >= 1 and reps <= 13);
-    try testing.expect(took >= 99 * ms);
+    try testing.expect(took >= 100 * ms);
     try testing.expect(loop.cancelTimer(rep));
     try testing.expectEqual(@as(usize, 0), loop.timerCount());
 }
