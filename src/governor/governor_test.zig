@@ -742,3 +742,59 @@ test "anti-thrash: a pressure-evicted instance backs off before resuming, longer
     insts[0].memory_current = 200 * MiB;
     try t.expectEqual(@as(usize, 1), (try g.plan(arena.allocator(), snap)).admit.len);
 }
+
+test "max_active is enforced against residents already over the cap" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    var b = budget6;
+    b.max_active = 1;
+    const insts = [_]gov.Instance{
+        .{ .id = "new", .state = .idle, .last_active_ms = 9 },
+        .{ .id = "old", .state = .idle, .last_active_ms = 1 },
+        .{ .id = "run", .state = .running, .last_active_ms = 9 },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 10, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try expectIds(&.{ "old", "new" }, try ids(arena.allocator(), p.evict));
+    for (p.evict) |e| try t.expectEqual(gov.EvictReason.slot, e.reason);
+    try t.expectEqual(@as(u32, 1), p.active);
+}
+
+test "byte sums saturate instead of overflowing" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const big = std.math.maxInt(u64) / 2 + 1;
+    const b: gov.Budget = .{ .memory = std.math.maxInt(u64), .high_watermark = 1, .low_watermark = 1 };
+    const insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_min = big, .memory_default = big, .memory_max = big, .memory_high = big },
+        .{ .id = "b", .state = .running, .memory_min = big, .memory_default = big, .memory_max = big, .memory_high = big },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .settings = .{ .preemption = false }, .instances = &insts });
+    try t.expect(p.allocated <= p.pool);
+}
+
+test "NaN or infinite PSI is treated as pressure, not as calm" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const insts = [_]gov.Instance{
+        .{ .id = "i1", .state = .idle, .last_active_ms = 5, .memory_current = 64 * MiB },
+        .{ .id = "i2", .state = .idle, .last_active_ms = 2, .memory_current = 64 * MiB },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 6, .budget = budget6, .settings = .{ .hibernation = false }, .instances = &insts, .psi = .{ .full_avg10 = std.math.nan(f32) } });
+    try expectIds(&.{"i2"}, try ids(arena.allocator(), p.evict));
+    const busy: gov.Instance = .{ .id = "x", .state = .running, .psi = .{ .some_avg10 = std.math.nan(f32) } };
+    try t.expect(busy.isBusy(&.{}));
+}
+
+test "watermarks use exact integer math" {
+    const m: u64 = (1 << 53) + 1; // not representable as f64
+    const b: gov.Budget = .{ .memory = m, .high_watermark = 1, .low_watermark = 0.5 };
+    try t.expectEqual(m, b.highBytes());
+    try t.expectEqual(m / 2, b.lowBytes());
+    const nan: gov.Budget = .{ .memory = m, .high_watermark = std.math.nan(f64) };
+    try t.expectEqual(@as(u64, 0), nan.highBytes());
+}
