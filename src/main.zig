@@ -1,0 +1,156 @@
+//! Integrator-owned. Parses the command words and routes to a module.
+//! Module workers fill in the routed functions; they never edit this file.
+const std = @import("std");
+const Ctx = @import("ctx.zig").Ctx;
+const CmdFn = @import("ctx.zig").CmdFn;
+const exit = @import("ctx.zig").exit;
+
+pub const platform = @import("platform/root.zig");
+pub const config = @import("config/root.zig");
+pub const cgroup = @import("cgroup/root.zig");
+pub const isolation = @import("isolation/root.zig");
+pub const instance = @import("instance/root.zig");
+pub const store = @import("store/root.zig");
+pub const events = @import("events/root.zig");
+pub const actions = @import("actions/root.zig");
+pub const governor = @import("governor/root.zig");
+pub const protocol = @import("protocol/root.zig");
+pub const daemon = @import("daemon/root.zig");
+pub const client = @import("client/root.zig");
+pub const extensions = @import("extensions/root.zig");
+pub const images = @import("images/root.zig");
+pub const cli = @import("cli/root.zig");
+
+pub const Route = struct {
+    /// One or two command words, e.g. "spawn" or "config get".
+    name: []const u8,
+    run: CmdFn,
+};
+
+/// A client-side primitive: the CLI command sends `method` to the daemon.
+fn viaClient(comptime method: protocol.Method) CmdFn {
+    return struct {
+        fn run(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+            return client.cmd(ctx, method, args);
+        }
+    }.run;
+}
+
+pub const routes = [_]Route{
+    .{ .name = "daemon", .run = daemon.cmd },
+    .{ .name = "spawn", .run = viaClient(.spawn) },
+    .{ .name = "exec", .run = viaClient(.exec) },
+    .{ .name = "read", .run = viaClient(.read) },
+    .{ .name = "write", .run = viaClient(.write) },
+    .{ .name = "emit", .run = viaClient(.emit) },
+    .{ .name = "await", .run = viaClient(.await) },
+    .{ .name = "checkpoint", .run = viaClient(.checkpoint) },
+    .{ .name = "hibernate", .run = viaClient(.hibernate) },
+    .{ .name = "resume", .run = viaClient(.@"resume") },
+    .{ .name = "destroy", .run = viaClient(.destroy) },
+    .{ .name = "list", .run = viaClient(.list) },
+    .{ .name = "status", .run = viaClient(.status) },
+    .{ .name = "config get", .run = config.cmdGet },
+    .{ .name = "config set", .run = config.cmdSet },
+    .{ .name = "config reload", .run = viaClient(.config_reload) },
+    .{ .name = "image", .run = images.cmd },
+    .{ .name = "doctor", .run = platform.cmdDoctor },
+    .{ .name = "version", .run = cli.cmdVersion },
+    .{ .name = "help", .run = cli.cmdHelp },
+};
+
+pub const Match = struct { route: Route, rest: []const []const u8 };
+
+/// Longest match on the leading command words.
+pub fn match(argv: []const []const u8) ?Match {
+    if (argv.len >= 2) {
+        for (routes) |r| {
+            const sp = std.mem.indexOfScalar(u8, r.name, ' ') orelse continue;
+            if (std.mem.eql(u8, r.name[0..sp], argv[0]) and std.mem.eql(u8, r.name[sp + 1 ..], argv[1]))
+                return .{ .route = r, .rest = argv[2..] };
+        }
+    }
+    if (argv.len >= 1) {
+        for (routes) |r| {
+            if (std.mem.eql(u8, r.name, argv[0])) return .{ .route = r, .rest = argv[1..] };
+        }
+    }
+    return null;
+}
+
+/// Runs one command and maps errors to exit codes. Separate from main for tests.
+pub fn dispatch(ctx: *Ctx, argv: []const []const u8) u8 {
+    if (argv.len == 0) {
+        cli.writeUsage(ctx.err) catch {};
+        return exit.usage;
+    }
+    const m = match(argv) orelse {
+        ctx.err.print("pelican: unknown command '{s}'\n", .{argv[0]}) catch {};
+        cli.writeUsage(ctx.err) catch {};
+        return exit.usage;
+    };
+    return m.route.run(ctx, m.rest) catch |e| switch (e) {
+        error.NotImplemented => {
+            ctx.err.print("pelican: {s}: not implemented\n", .{m.route.name}) catch {};
+            return exit.not_implemented;
+        },
+        else => {
+            ctx.err.print("pelican: {s}: {s}\n", .{ m.route.name, @errorName(e) }) catch {};
+            return exit.failure;
+        },
+    };
+}
+
+pub fn main(init: std.process.Init) u8 {
+    const io = init.io;
+    var out_buf: [4096]u8 = undefined;
+    var err_buf: [1024]u8 = undefined;
+    var out_w: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
+    var err_w: std.Io.File.Writer = .init(.stderr(), io, &err_buf);
+
+    const arena = init.arena.allocator();
+    const all = init.minimal.args.toSlice(arena) catch return exit.failure;
+    var ctx: Ctx = .{
+        .gpa = init.gpa,
+        .arena = arena,
+        .io = io,
+        .env = init.environ_map,
+        .out = &out_w.interface,
+        .err = &err_w.interface,
+    };
+    const argv: []const []const u8 = if (all.len > 0) all[1..] else &.{};
+    const code = dispatch(&ctx, argv);
+    out_w.interface.flush() catch {};
+    err_w.interface.flush() catch {};
+    return code;
+}
+
+test "every documented command routes" {
+    const want = [_][]const []const u8{
+        &.{"daemon"},     &.{"spawn"},   &.{"exec"},          &.{"read"},
+        &.{"write"},      &.{"emit"},    &.{"await"},         &.{"checkpoint"},
+        &.{"hibernate"},  &.{"resume"},  &.{"destroy"},       &.{"list"},
+        &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" },
+        &.{"image"},      &.{"doctor"},  &.{"version"},
+    };
+    for (want) |argv| try std.testing.expect(match(argv) != null);
+    try std.testing.expect(match(&.{"nope"}) == null);
+    try std.testing.expect(match(&.{"config"}) == null);
+}
+
+test "stub command exits 2 with not implemented" {
+    var ob: [256]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var err: std.Io.Writer = .fixed(&eb);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var ctx = @import("ctx.zig").testing(&out, &err, &env);
+    try std.testing.expectEqual(exit.not_implemented, dispatch(&ctx, &.{"spawn"}));
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "not implemented") != null);
+}
+
+test {
+    // Pull in every module's tests.
+    std.testing.refAllDecls(@This());
+}
