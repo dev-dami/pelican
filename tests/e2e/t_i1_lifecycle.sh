@@ -360,9 +360,18 @@ cat >>"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
 idle_timeout = "3s"
 EOF
 P config reload >/dev/null 2>&1 || { m_ok=0; m_why+=" reload"; }
+m_t0=$SECONDS
 P spawn busy1 --image minimal -- /bin/sh -c "while :; do :; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-busy"; }
 P spawn nap1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-nap"; }
-sleep 10
+# Wait for the sleeping instance's eviction (3 s idle + governor tick + load)
+# instead of sampling once; the busy loop must still be alive afterwards and
+# must have lasted at least 10 s.
+for _ in $(seq 1 25); do
+  sleep 1
+  lst="$(P list 2>&1)"
+  grep -Eq '^nap1[[:space:]].*(evicted|hibernated)' <<<"$lst" && [[ $SECONDS -ge ${m_t0:=$SECONDS} ]] && break
+done
+while [[ $((SECONDS - m_t0)) -lt 10 ]]; do sleep 1; done
 lst="$(P list 2>&1)"
 grep -Eq '^busy1[[:space:]].*(running|active|idle)' <<<"$lst" || { m_ok=0; m_why+=" busy-evicted"; }
 # Without an instance cgroup (rootless, no delegation) idle eviction does not
