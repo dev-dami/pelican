@@ -7,8 +7,12 @@
 //!   1. idle detection: idle_timeout / hibernate_on_await -> evict
 //!   2. pressure: above the high watermark (or global PSI full spike, or
 //!      guarantees > pool) evict until the low watermark
-//!   3. admission: spawn/resume requests by policy order; may evict idle
-//!      instances (or preempt lower-priority running ones) to make room
+//!   3. admission: spawn/resume requests by policy order (with aging);
+//!      never-fitting ones rejected; gated while global PSI is high; may
+//!      evict idle instances (or preempt lower-priority running ones) only
+//!      when that admits the request. Reclaim is credited only as known
+//!      anon; the rest counts once a later snapshot shows it. A blocked
+//!      head may be passed by smaller requests for a bounded window.
 //!   4. suspend: freeze candidates, when configured
 //!   5. elastic split: min guaranteed, weighted fair share of demand,
 //!      leftover lent to busy instances; sum(memory.high) <= pool always
@@ -99,6 +103,14 @@ pub const Settings = struct {
     /// may pass it (without preempting anything) until the head has waited
     /// this long; then nothing passes it.
     backfill_window_ms: u64 = 60_000,
+    /// Global PSI some avg10 (%) at or above which admission stops, and
+    /// below which it starts again (hysteresis). Unknown (NaN) = pressure.
+    admit_psi_some: f32 = 50,
+    admit_psi_resume: f32 = 25,
+    /// Anti-thrash: an instance evicted for pressure may not resume within
+    /// this long (doubling per repeated cycle, up to 8x) unless pressure has
+    /// cleared (admission open and usage under the low watermark).
+    resume_backoff_ms: u64 = 30_000,
 };
 
 pub const Pressure = struct { some_avg10: f32 = 0, full_avg10: f32 = 0 };
@@ -131,6 +143,10 @@ pub const Instance = struct {
     /// memory.max currently applied; 0 = unknown (the governor then uses
     /// what it last decided).
     limit_max: u64 = 0,
+    /// memory.stat anon: freed as soon as the process dies, so admission may
+    /// count it on eviction. 0 = unknown; then reclaim counts only once a
+    /// later snapshot shows it (file cache can stay charged for a while).
+    memory_anon: u64 = 0,
     cpu_weight: u32 = 100,
     priority: i8 = 0,
     last_active_ms: i64 = 0,
@@ -190,7 +206,19 @@ pub const Limit = struct {
 pub const EvictReason = enum { idle_timeout, awaiting, pressure, budget, slot, preempted };
 pub const Evict = struct { id: []const u8, reason: EvictReason, freed: u64 };
 pub const Admit = struct { id: []const u8, kind: RequestKind, high: u64, max: u64 };
-pub const QueueReason = enum { max_active, memory, behind };
+pub const QueueReason = enum {
+    max_active,
+    memory,
+    /// Blocked behind an older request past its backfill window.
+    behind,
+    /// Evictions for it were issued; admitted once a snapshot shows the
+    /// memory actually came back.
+    reclaiming,
+    /// Admission is gated by global memory pressure (PSI).
+    pressure,
+    /// Evicted for pressure recently; waiting out its resume backoff.
+    backoff,
+};
 pub const Queued = struct { id: []const u8, kind: RequestKind, reason: QueueReason };
 pub const RejectReason = enum {
     /// Default above the instance max (or min above max), or more than the
@@ -262,6 +290,10 @@ const Memo = struct {
     max: u64 = 0,
     limit_ms: ?i64 = null,
     admit_ms: ?i64 = null,
+    /// Last eviction for pressure/budget/preemption, and how many such
+    /// evictions came in close succession (anti-thrash backoff).
+    pevict_ms: ?i64 = null,
+    pcycles: u8 = 0,
 };
 const MemoMap = std.StringHashMapUnmanaged(Memo);
 
@@ -273,6 +305,8 @@ pub const Governor = struct {
     gpa: ?std.mem.Allocator = null,
     memo: MemoMap = .empty,
     gen: u64 = 0,
+    /// Admission gated by global PSI (hysteresis state).
+    psi_gated: bool = false,
 
     /// Stateless governor: deadband only, no cooldown memory.
     pub fn init(budget: Budget) Governor {
@@ -302,13 +336,14 @@ pub const Governor = struct {
         self.settings = snap.settings;
         self.gen +%= 1;
         const memo: ?*MemoMap = if (self.gpa != null) &self.memo else null;
-        const p = try planImpl(arena, snap, &self.policy, memo);
+        const p = try planImpl(arena, snap, &self.policy, memo, &self.psi_gated);
         if (self.gpa) |gpa| try self.remember(gpa, snap, p);
         return p;
     }
 
     fn remember(self: *Governor, gpa: std.mem.Allocator, snap: Snapshot, p: Plan) Error!void {
         for (snap.instances) |*inst| (try self.memoFor(gpa, inst.id)).gen = self.gen;
+        for (snap.requests) |*r| (try self.memoFor(gpa, r.id)).gen = self.gen;
         for (p.limits) |l| {
             const m = try self.memoFor(gpa, l.id);
             m.high = l.high;
@@ -326,6 +361,14 @@ pub const Governor = struct {
         }
         for (p.evict) |e| {
             const m = try self.memoFor(gpa, e.id);
+            switch (e.reason) {
+                .pressure, .budget, .preempted => {
+                    const close = if (m.pevict_ms) |t| elapsed(t, snap.now_ms) < snap.settings.resume_backoff_ms *| 16 else false;
+                    m.pcycles = if (close) m.pcycles +| 1 else 1;
+                    m.pevict_ms = snap.now_ms;
+                },
+                else => {},
+            }
             m.high = 0;
             m.max = 0;
             m.limit_ms = null;
@@ -445,6 +488,12 @@ fn agedPriority(p: i8, arrived_ms: i64, now: i64, aging_ms: u64) i8 {
     return @intCast(@min(@as(i64, p) + @as(i64, @intCast(steps)), std.math.maxInt(i8)));
 }
 
+/// Bytes an eviction frees that admission may not count yet: everything but
+/// known anon (file cache can stay charged after the process is gone).
+fn unverified(inst: *const Instance) u64 {
+    return inst.memory_current -| @min(inst.memory_anon, inst.memory_current);
+}
+
 /// True if no amount of eviction could ever admit `r` under this budget.
 fn neverFits(r: *const Request, bud: Budget, pool: u64, high_b: u64) bool {
     if (r.memory_min > r.memory_max or r.memory_default > r.memory_max) return true;
@@ -467,11 +516,14 @@ fn mayPreempt(s: *const Settings, w: *const Work, beneficiary: i32) bool {
 
 const Acct = struct {
     used: u64,
+    /// Evicted bytes not yet seen to come back (all but known anon).
+    /// Projections may count them, admission may not.
+    pending: u64 = 0,
     guaranteed: u64,
     active: u32,
 };
 
-fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: ?*MemoMap) Error!Plan {
+fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: ?*MemoMap, psi_gated: *bool) Error!Plan {
     const s = &snap.settings;
     const bud = snap.budget;
     const pool = bud.pool();
@@ -512,6 +564,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         fn f(a: std.mem.Allocator, list: *std.ArrayList(Evict), ac: *Acct, w: *Work, why: EvictReason) Error!void {
             w.evict = why;
             ac.used -|= w.inst.memory_current;
+            ac.pending +|= unverified(w.inst);
             ac.guaranteed -|= w.b.min;
             ac.active -|= 1;
             try list.append(a, .{ .id = w.inst.id, .reason = why, .freed = w.inst.memory_current });
@@ -589,6 +642,11 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         ranked.appendAssumeCapacity(.{ .r = r, .key = key });
     }
     std.mem.sort(Ranked, ranked.items, c, admitLess);
+    // PSI gate with hysteresis; unknown (NaN) counts as pressure.
+    const some = snap.psi.some_avg10;
+    const gated = !(some < (if (psi_gated.*) s.admit_psi_resume else s.admit_psi_some));
+    psi_gated.* = gated;
+    const pressure_cleared = !gated and used_before <= low_b;
     var admit_bounds: std.ArrayList(struct { r: *const Request, b: Bounds }) = .empty;
     // Wait of the first blocked request. While set and under the backfill
     // window, later requests may pass it but preempt nothing; past the
@@ -597,6 +655,17 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     var picks: std.ArrayList(*Work) = .empty;
     for (ranked.items) |rk| {
         const r = rk.r;
+        if (gated) {
+            try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .pressure });
+            continue;
+        }
+        if (!pressure_cleared) if (memo) |m| if (m.get(r.id)) |mm| if (mm.pevict_ms) |t| {
+            const shift: u6 = @intCast(@min(mm.pcycles -| 1, 3));
+            if (elapsed(t, now) < s.resume_backoff_ms *| (@as(u64, 1) << shift)) {
+                try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .backoff });
+                continue;
+            }
+        };
         const backfill = head_wait != null;
         if (head_wait) |hw| if (hw >= s.backfill_window_ms) {
             try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .behind });
@@ -607,6 +676,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         // Plan the evictions needed, commit only if they suffice.
         picks.clearRetainingCapacity();
         var sim_used = acct.used;
+        var sim_pending = acct.pending;
         var sim_g = acct.guaranteed;
         var sim_active = acct.active;
         var pi = cands.pi;
@@ -638,6 +708,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             const w = pick orelse break;
             try picks.append(arena, w);
             sim_used -|= w.inst.memory_current;
+            sim_pending +|= unverified(w.inst);
             sim_g -|= w.b.min;
             sim_active -|= 1;
         }
@@ -649,10 +720,17 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             }
             cands.pi = pi;
             cands.ri = ri;
-            acct.used +|= want;
-            acct.guaranteed +|= rb.min;
-            acct.active += 1;
-            try admit_bounds.append(arena, .{ .r = r, .b = rb });
+            if (fits(sim_used +| sim_pending, sim_g, sim_active, want, rb.min, high_b, pool, bud.max_active)) {
+                acct.used +|= want;
+                acct.guaranteed +|= rb.min;
+                acct.active += 1;
+                try admit_bounds.append(arena, .{ .r = r, .b = rb });
+            } else {
+                // Fits once the reclaim lands: hold its room this tick and
+                // admit when a snapshot shows the memory back.
+                acct.used +|= want;
+                try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .reclaiming });
+            }
         } else {
             const reason: QueueReason = if (sim_active >= bud.max_active) .max_active else .memory;
             try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = reason });
