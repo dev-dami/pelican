@@ -38,7 +38,7 @@ stage_out="$work/out"
 mkdir "$stage_out"
 mtime="${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct 2>/dev/null || date +%s)}"
 
-human() { awk -v b="$1" 'BEGIN { split("B KiB MiB GiB", u); i = 1; while (b >= 1024 && i < 4) { b /= 1024; i++ } printf "%.1f %s", b, u[i] }'; }
+human() { B="$1" awk 'BEGIN { b = ENVIRON["B"] + 0; split("B KiB MiB GiB", u); i = 1; while (b >= 1024 && i < 4) { b /= 1024; i++ } printf "%.1f %s", b, u[i] }'; }
 
 echo "pelican $ver ($commit$dirty)"
 printf '%-8s %12s %12s %12s\n' arch binary unpacked tarball
