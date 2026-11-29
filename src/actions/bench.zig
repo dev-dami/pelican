@@ -1,6 +1,13 @@
-//! In-memory dispatch benchmark: emit -> bus -> Router (32 compiled rules,
-//! templated argv from JSON payload) -> plan sink. Prints numbers.
-//! Fast run: `zig test -OReleaseFast src/main.zig --test-filter "c5 bench"`.
+//! Dispatch benchmarks over 32 compiled rules with templated argv from a JSON
+//! payload. Two checks, both printed:
+//! - "c5 bench": CPU-second microbench. One thread emits and calls
+//!   `dispatch` directly; the gate is events per CPU-second of that thread
+//!   (load-independent), plus p99 latency. It does not exercise the loop.
+//! - "c5 loop": loop-driven. Producer threads emit through the bus, the epoll
+//!   loop is woken by the bus eventfd and dispatches to a Router; delivery and
+//!   plan counts must be exact. Reports wall-clock ev/s, gated at a modest
+//!   floor (host load moves it).
+//! Fast run: `zig test -OReleaseFast src/main.zig --test-filter "c5 "`.
 const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("../config/root.zig");
@@ -19,10 +26,13 @@ pub const Result = struct {
 };
 
 const Sink = struct {
+    /// argv strings seen (keeps the rendered output live).
     plans: u64 = 0,
+    plan_count: u64 = 0,
     fn onPlan(ctx: ?*anyopaque, p: *const actions.Plan, _: *const events.Event) void {
         const s: *Sink = @ptrCast(@alignCast(ctx.?));
         s.plans += p.command.len;
+        s.plan_count += 1;
     }
 };
 
@@ -90,11 +100,111 @@ pub fn run(gpa: std.mem.Allocator, n_latency: usize, n_throughput: usize) !Resul
     };
 }
 
+pub const LoopResult = struct {
+    delivered: u64,
+    expected_events: u64,
+    plans: u64,
+    expected_plans: u64,
+    /// Wall clock, emit start to last delivery: depends on host load.
+    events_per_s: u64,
+    pending_after: u32,
+};
+
+/// End-to-end through the real loop: `producers` threads emit `per` events
+/// each into the bus (retrying on QueueFull), the epoll loop is woken by the
+/// bus eventfd and dispatches in batches to a Router. Counts must be exact.
+pub fn runLoop(producers: usize, per: usize) !LoopResult {
+    const gpa = std.heap.smp_allocator; // producers allocate concurrently
+    var rbuf: [32]config.Action = undefined;
+    var d = try actions.Dispatcher.init(gpa, rules(&rbuf));
+    defer d.deinit(gpa);
+    const payload = "{\"number\":42,\"repo\":{\"name\":\"sail\"},\"action\":\"opened\"}";
+    const topics = [_][]const u8{ "github.pull_request.opened", "github.push", "ci.build.ok", "unmatched.topic" };
+    // Expected plans per topic, from the dispatcher itself.
+    var per_topic: [topics.len]u64 = undefined;
+    {
+        var a = std.heap.ArenaAllocator.init(gpa);
+        defer a.deinit();
+        for (topics, &per_topic) |t, *n| n.* = (try d.match(a.allocator(), .{ .topic = t, .payload = payload })).len;
+    }
+    var loop = try events.loop.Loop.initAlloc(gpa);
+    defer loop.deinit();
+    var bus = try events.Bus.init(gpa, .{ .max_pending = 10_000 });
+    defer bus.deinit();
+    try bus.attach(&loop);
+    var sink: Sink = .{};
+    var router = actions.Router.init(gpa, &d, .{ .ctx = &sink, .on_plan = Sink.onPlan });
+    defer router.deinit();
+    try bus.subscribe(router.subscriber());
+    const Counter = struct {
+        n: u64 = 0,
+        fn on(ctx: ?*anyopaque, _: *const events.Event) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.n += 1;
+        }
+    };
+    var count: Counter = .{};
+    try bus.subscribe(.{ .ctx = &count, .on_event = Counter.on });
+
+    const P = struct {
+        fn run(b: *events.Bus, k: usize, n: usize) void {
+            var i: usize = 0;
+            while (i < n) {
+                const t = topics[(k + i) % topics.len];
+                if (b.emit(.{ .topic = t, .payload = payload, .source = "http" })) |_| {
+                    i += 1;
+                } else |_| _ = std.os.linux.sched_yield();
+            }
+        }
+    };
+    var expected_plans: u64 = 0;
+    for (0..producers) |k| for (0..per) |i| {
+        expected_plans += per_topic[(k + i) % topics.len];
+    };
+    const total: u64 = producers * per;
+    const threads = try gpa.alloc(std.Thread, producers);
+    defer gpa.free(threads);
+    const t0 = events.loop.nowNs();
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |t| t.join();
+    for (threads, 0..) |*t, k| {
+        t.* = try std.Thread.spawn(.{}, P.run, .{ &bus, k, per });
+        spawned += 1;
+    }
+    while (count.n < total and events.loop.nowNs() - t0 < 120 * std.time.ns_per_s) _ = try loop.poll({}, 100);
+    const el = @max(events.loop.nowNs() - t0, 1);
+    return .{
+        .delivered = count.n,
+        .expected_events = total,
+        .plans = sink.plan_count,
+        .expected_plans = expected_plans,
+        .events_per_s = @intCast(@as(u128, count.n) * std.time.ns_per_s / el),
+        .pending_after = bus.pendingCount(),
+    };
+}
+
+test "c5 loop: producers -> bus -> epoll loop -> router, exact counts, wall-clock rate" {
+    const fast = builtin.mode != .Debug;
+    const producers: usize = if (fast) 4 else 2;
+    const per: usize = if (fast) 50_000 else 2_500;
+    // Modest floors so a loaded host does not flake; the real number prints.
+    const floor: u64 = if (builtin.mode == .ReleaseFast) 20_000 else 200;
+    const r = try runLoop(producers, per);
+    std.debug.print(
+        "\nc5 loop ({s}): delivered={d}/{d} plans={d}/{d} wall={d} ev/s (floor {d})\n",
+        .{ @tagName(builtin.mode), r.delivered, r.expected_events, r.plans, r.expected_plans, r.events_per_s, floor },
+    );
+    try std.testing.expectEqual(r.expected_events, r.delivered);
+    try std.testing.expectEqual(r.expected_plans, r.plans);
+    try std.testing.expectEqual(@as(u32, 0), r.pending_after);
+    try std.testing.expect(r.events_per_s >= floor);
+}
+
 test "c5 bench: dispatch latency and throughput" {
     const fast = builtin.mode != .Debug;
     const r = try run(if (fast) std.heap.smp_allocator else std.testing.allocator, if (fast) 100_000 else 5_000, if (fast) 1_000_000 else 50_000);
     std.debug.print(
-        "\nc5 bench ({s}): dispatch p50={d}ns p99={d}ns max={d}ns throughput={d} ev/s wall, {d} ev/s per cpu-second (targets: p99<100000ns, >=100000 ev/s)\n",
+        "\nc5 bench ({s}, cpu-second microbench): dispatch p50={d}ns p99={d}ns max={d}ns throughput={d} ev/s wall, {d} ev/s per cpu-second (targets: p99<100000ns, >=100000 ev/cpu-s)\n",
         .{ @tagName(builtin.mode), r.p50_ns, r.p99_ns, r.max_ns, r.events_per_s, r.events_per_cpu_s },
     );
     try std.testing.expect(r.plans > 0);
