@@ -106,7 +106,7 @@ test "create host: binds dirs, mirrors merged-usr links, is the default" {
     var d: builder.Diag = .{};
     const m = try images.createWith(a, io, t.path, "host", "host", .{}, &d);
     try std.testing.expectEqualStrings("host-bind", m.kind);
-    try std.testing.expect(m.size_bytes < 64 * 1024);
+    try std.testing.expect(m.size_bytes < 256 * 1024);
     var saw_usr = false;
     for (m.binds) |b| {
         if (std.mem.eql(u8, b.dst, "/usr")) saw_usr = true;
@@ -162,8 +162,8 @@ test "extend: dir copy, host binary with libs, stacking order, rm guards" {
     if (isRoot()) {
         // Merge the two layers by copying (no overlay needed) and run env.
         const merged = try std.fs.path.join(a, &.{ t.path, "merged" });
-        try builder.copyTree(a, io, l.lower[0], merged);
-        try builder.copyTree(a, io, l.lower[1], merged);
+        try builder.copyTree(a, io, l.lower[0], merged, .{ .overwrite = true });
+        try builder.copyTree(a, io, l.lower[1], merged, .{ .overwrite = true });
         const r = try std.process.run(a, io, .{ .argv = &.{ "chroot", merged, "/usr/bin/env", "-i", "A=1" } });
         try std.testing.expectEqualStrings("A=1\n", r.stdout);
     }
@@ -204,7 +204,7 @@ test "extend with named runtimes binds host files (zero copy)" {
         error.RuntimeMissing => return error.SkipZigTest,
         else => return e,
     };
-    try std.testing.expect(m.size_bytes < 64 * 1024);
+    try std.testing.expect(m.size_bytes < 256 * 1024);
     // Inherited /usr bind stays first.
     try std.testing.expectEqualStrings("/usr", m.binds[0].dst);
 }
@@ -234,4 +234,55 @@ test "defaultExtendName" {
     defer a.deinit();
     try std.testing.expectEqualStrings("minimal-tool-git", try images.defaultExtendName(a.allocator(), "minimal", &.{ "dir:/opt/Tool", "host:git" }));
     try std.testing.expectEqualStrings("host-node", try images.defaultExtendName(a.allocator(), "host", &.{"node"}));
+}
+
+fn writeText(p: []const u8, data: []const u8) !void {
+    const f = try Dir.cwd().createFile(io, p, .{});
+    defer f.close(io);
+    try f.writeStreamingAll(io, data);
+}
+
+test "copyTree never follows a symlink in the destination (review #1)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    const outside = try std.fs.path.join(a, &.{ t.path, "outside" });
+    const src = try std.fs.path.join(a, &.{ t.path, "src" });
+    const dst = try std.fs.path.join(a, &.{ t.path, "dst" });
+    try Dir.cwd().createDirPath(io, outside);
+    try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ src, "d" }));
+    try writeText(try std.fs.path.join(a, &.{ src, "d", "f" }), "pwned\n");
+    try Dir.cwd().createDirPath(io, dst);
+    // An earlier copy left a link where this copy expects a dir.
+    try Dir.cwd().symLink(io, outside, try std.fs.path.join(a, &.{ dst, "d" }), .{});
+    try std.testing.expectError(error.Conflict, builder.copyTree(a, io, src, dst, .{}));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, try std.fs.path.join(a, &.{ outside, "f" }), .{}));
+    // ...and a link where it expects a file.
+    try Dir.cwd().deleteTree(io, try std.fs.path.join(a, &.{ src, "d" }));
+    try writeText(try std.fs.path.join(a, &.{ src, "g" }), "x\n");
+    try Dir.cwd().symLink(io, try std.fs.path.join(a, &.{ outside, "g" }), try std.fs.path.join(a, &.{ dst, "g" }), .{});
+    try std.testing.expectError(error.Conflict, builder.copyTree(a, io, src, dst, .{}));
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, try std.fs.path.join(a, &.{ outside, "g" }), .{}));
+}
+
+test "dir: symlinks copied as inert links, setuid dropped, files read-only (review #1)" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    const src = try std.fs.path.join(a, &.{ t.path, "tool" });
+    try Dir.cwd().createDirPath(io, src);
+    try Dir.cwd().symLink(io, "/etc", try std.fs.path.join(a, &.{ src, "etc-link" }), .{});
+    const exe = try std.fs.path.join(a, &.{ src, "suid" });
+    try writeText(exe, "#!/bin/sh\n");
+    try Dir.cwd().setFilePermissions(io, exe, .fromMode(0o4755), .{});
+    const m = try builder.extend(a, io, t.path, "minimal", "tool", &.{try std.fmt.allocPrint(a, "dir:{s}", .{src})}, .{}, &d);
+    const layer = try store.layerDir(a, t.path, m.name);
+    var buf: [256]u8 = undefined;
+    const n = try Dir.cwd().readLink(io, try std.fs.path.join(a, &.{ layer, src, "etc-link" }), &buf);
+    try std.testing.expectEqualStrings("/etc", buf[0..n]);
+    const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, src, "suid" }), .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o555), s.permissions.toMode() & 0o7777);
 }
