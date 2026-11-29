@@ -13,8 +13,13 @@
 #                kept; pinned namespaces survive an unshare inside; a dead
 #                helper fails cleanly.
 #   limits_only: cgroup join, rlimits.
+#   network fallback: with no net ns only AF_UNIX (or no socket at all)
+#                passes seccomp; vsock and inet socketpair are denied; host
+#                abstract sockets are out of reach unless --allow-unix.
+#   refusals:    ruid 0 with euid != 0, a path overlapping the run dir.
 # Rootless rung full must fail with a clear message on this host.
-# Cleans up its temp dir, cgroup and listener; verifies no mounts leak.
+# Cleans up its temp dir, cgroup and listeners; verifies none of its own
+# mounts (matched by its mktemp path) leak.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,8 +35,10 @@ CGNAME="${CG##*/}"
 CG_CREATED=0
 B=""
 LPID=""
+APID=""
 cleanup() {
   [[ -n "$LPID" ]] && kill "$LPID" 2>/dev/null || true
+  [[ -n "$APID" ]] && kill "$APID" 2>/dev/null || true
   if [[ $CG_CREATED == 1 && -d "$CG" ]]; then
     echo 1 >"$CG/cgroup.kill" 2>/dev/null || true
     for _ in $(seq 50); do rmdir "$CG" 2>/dev/null && break; sleep 0.1; done
@@ -61,7 +68,6 @@ cp "$repo/src/isolation/testbin.zig" "$B/src/c3h.zig"
     --global-cache-dir "${ZIG_GLOBAL_CACHE_DIR:-$repo/.zig-cache/c3-global}" ) \
   || fail "harness build"
 H="$T/c3h"
-mounts_before="$(wc -l </proc/self/mountinfo)"
 
 # --- host listener: inside a sandbox 127.0.0.1 must not reach it
 PORT=$((20000 + RANDOM % 20000))
@@ -183,6 +189,9 @@ expect "light root needs uid" "spec.uid" "$out"
 for who in root nobody; do
   pre=()
   [[ $who == nobody ]] && pre=(setpriv --reuid=65534 --regid=65534 --clear-groups)
+  # Landlock's /etc/passwd rule is per inode: a concurrent useradd/userdel
+  # elsewhere on the host replaces the file and the probe sees ACCES.
+  pw_ino="$(stat -c %i /etc/passwd)"
   out="$("${pre[@]}" "$H" run --rung light --uid 65534 --gid 65534 --ws "$T/lws-$who" --tmp "$T/ltmp-$who" --ro "$H" --ro /proc/self -- /bin/sh -c "
 echo uid=\$(id -u)
 $H probe open /etc/shadow
@@ -201,7 +210,11 @@ echo groups=\$(id -G)
 " 2>&1)" || fail "light $who: $out"
   expect "light $who shadow" "open: ACCES" "$(echo "$out" | sed -n 2p)"
   expect "light $who /root" "open: ACCES" "$(echo "$out" | sed -n 3p)"
-  expect "light $who passwd" "open: OK" "$(echo "$out" | sed -n 4p)"
+  if [[ "$(stat -c %i /etc/passwd)" == "$pw_ino" ]]; then
+    expect "light $who passwd" "open: OK" "$(echo "$out" | sed -n 4p)"
+  else
+    echo "note: /etc/passwd replaced during the light $who run; passwd check skipped"
+  fi
   expect "light $who tmp rw" "write: OK" "$(echo "$out" | sed -n 6p)"
   expect "light $who outside ro" "write: ACCES" "$(echo "$out" | sed -n 7p)"
   reject "light $who net" "connect: OK" "$(echo "$out" | sed -n 8p)"
@@ -228,6 +241,46 @@ expect "light no-netns inet seccomp" "inet_seccomp=1" "$out"
 expect "light no-netns udp" "udp socket: PERM" "$out"
 expect "light no-netns tcp" "socket: PERM" "$out"
 expect "light no-netns keeps pidns" "pid=1" "$out"
+
+# no net ns: an allowlist, not a denylist. vsock and inet socketpair fail;
+# without Landlock ABI 6 (this host has 4) even socket(AF_UNIX) fails, so a
+# host abstract socket is out of reach; socketpair(AF_UNIX) still works.
+ABS="pelican-c3-e2e-$$-$RANDOM"
+"$H" listen-abstract "$ABS" >"$T/abs.out" 2>&1 &
+APID=$!
+for _ in $(seq 30); do grep -q listening "$T/abs.out" && break; sleep 0.1; done
+"$H" probe abstract "$ABS" 2>&1 | grep -q "unix connect: OK" || fail "abstract listener not reachable from host"
+NOSOCK="$H probe socket vsock; $H probe socketpair inet stream; $H probe socket inet6; $H probe socketpair unix stream; $H probe socket unix; $H probe abstract $ABS; true"
+out="$("$H" run --rung light --uid 65534 --gid 65534 --refuse-ns net --ws "$T/lws-root" --ro "$H" -- /bin/sh -c "$NOSOCK" 2>&1)" || fail "light no-netns families: $out"
+expect "no-netns vsock" "socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 1p)"
+expect "no-netns inet socketpair" "socketpair: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 2p)"
+expect "no-netns inet6" "socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 3p)"
+expect "no-netns unix socketpair" "socketpair: OK" "$(echo "$out" | grep -v '^c3h' | sed -n 4p)"
+if [[ "$out" == *"unix_denied=1"* ]]; then
+  expect "no-netns unix denied" "socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 5p)"
+  expect "no-netns abstract out of reach" "unix socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 6p)"
+else
+  expect "no-netns abi6 abstract scoped" "unix connect: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 6p)"
+fi
+# --allow-unix keeps AF_UNIX (reported), the other families stay denied
+out="$("$H" run --rung light --uid 65534 --gid 65534 --refuse-ns net --allow-unix --ws "$T/lws-root" --ro "$H" -- /bin/sh -c "$NOSOCK" 2>&1)" || fail "light no-netns allow-unix: $out"
+expect "allow-unix vsock" "socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 1p)"
+expect "allow-unix unix" "socket: OK" "$(echo "$out" | grep -v '^c3h' | sed -n 5p)"
+if [[ "$out" == *"host_abstract_unix=1"* ]]; then
+  expect "allow-unix reports abstract reach" "unix connect: OK" "$(echo "$out" | grep -v '^c3h' | sed -n 6p)"
+fi
+kill "$APID" 2>/dev/null || true
+wait "$APID" 2>/dev/null || true
+APID=""
+
+# ruid 0 with euid 65534: refused, never run with uid 0 left over
+out="$(setpriv --euid=65534 "$H" run --rung light --uid 65534 --gid 65534 --ws "$T/lws-root" -- /bin/true 2>&1)" && fail "ruid 0 / euid 65534 accepted: $out"
+expect "light ruid 0 refused" "cannot be dropped" "$out"
+
+# a granted path that contains the daemon run dir is refused
+mkdir -p "$T/rundir"
+out="$("$H" run --rung light --uid 65534 --gid 65534 --run-dir "$T/rundir" --rw "$T" -- /bin/true 2>&1)" && fail "path over the run dir accepted: $out"
+expect "light run dir" "overlaps the daemon run dir" "$out"
 
 # a workspace replaced by a symlink is refused, for light and full
 ln -s /etc "$T/lws-link"
@@ -260,8 +313,7 @@ if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null 
   expect "rootless full message" "use rung light" "$out"
 fi
 
-# --- no mounts leaked into the host namespace
-mounts_after="$(wc -l </proc/self/mountinfo)"
-[[ "$mounts_before" == "$mounts_after" ]] || fail "mount table changed: $mounts_before -> $mounts_after"
-grep -q "pelican-c3-e2e" /proc/self/mountinfo && fail "sandbox mount leaked to host"
+# --- none of this run's mounts leaked into the host namespace (only our
+# own mktemp path counts: other tests may mount things concurrently)
+if grep -F -- "$T" /proc/self/mountinfo; then fail "sandbox mount under $T leaked to host"; fi
 echo "c3 isolation: all checks passed"
