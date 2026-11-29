@@ -14,6 +14,8 @@ const Fake = struct {
     gpa: std.mem.Allocator,
     seq: u64 = 100,
     shut: bool = false,
+    last_pid: i32 = 0,
+    last_caller_uid: u32 = 0,
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -44,13 +46,27 @@ const Fake = struct {
         self.names.append(self.gpa, self.gpa.dupe(u8, s.name) catch unreachable) catch unreachable;
         return .{ .ok = .{ .name = s.name, .state = "created", .memory_max = s.memory_max orelse 0 } };
     }
-    fn exec(p: *anyopaque, a: std.mem.Allocator, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
-        _ = p;
+    fn exec(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
         _ = name;
+        const self = me(p);
+        self.last_caller_uid = caller.uid;
+        if (std.mem.eql(u8, argv[0], "@orphan")) return orphan(a);
         // Real host process with pipes: exercises the streaming path.
         const child = std.process.spawn(testing.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.ExecHandle, a, "fake", "spawn", e);
+        self.last_pid = child.id.?;
         const pfd = linux.pidfd_open(child.id.?, 0);
         return .{ .ok = .{ .stdout_fd = child.stdout.?.handle, .stderr_fd = child.stderr.?.handle, .pidfd = @intCast(pfd) } };
+    }
+    /// A pidfd for a process that is not our child: waitid gives ECHILD.
+    fn orphan(a: std.mem.Allocator) be.Outcome(be.ExecHandle) {
+        var child = std.process.spawn(testing.io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 0.3 >/dev/null & echo $!" }, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore }) catch |e| return be.fromError(be.ExecHandle, a, "fake", "spawn", e);
+        var buf: [32]u8 = undefined;
+        const n = linux.read(child.stdout.?.handle, &buf, buf.len);
+        _ = child.wait(testing.io) catch {};
+        if (linux.errno(n) != .SUCCESS) return be.fail(be.ExecHandle, "internal", "no pid");
+        const pid = std.fmt.parseInt(i32, std.mem.trim(u8, buf[0..n], " \n"), 10) catch return be.fail(be.ExecHandle, "internal", "no pid");
+        const pfd = linux.pidfd_open(pid, 0);
+        return .{ .ok = .{ .pidfd = @intCast(pfd) } };
     }
     fn read(p: *anyopaque, a: std.mem.Allocator, n: []const u8, path: []const u8, off: u64, max: usize) be.Outcome(be.ReadResult) {
         _ = p;
@@ -377,16 +393,30 @@ fn awaitParams(c: *Conn, topic: []const u8) !std.json.Value {
 test "in-process daemon: duplicate in-flight ids are rejected, waiter caps hold" {
     var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .max_waiters_per_conn = 2, .max_waiters = 3 });
     defer hs.stop();
-    var c = try hs.client();
-    defer c.close();
-    // Two awaits with the same id: the second is refused.
-    const id = try c.send(.await, try awaitParams(&c, "x.one"));
-    c.next = id; // reuse the id on purpose
-    _ = try c.send(.await, try awaitParams(&c, "x.two"));
-    const dup = (try c.recv()).response;
-    try testing.expectEqual(id, dup.id);
+    // Two awaits with the same id: a connection-level (id 0) error, then
+    // the connection is closed.
+    var x = try hs.client();
+    defer x.close();
+    const id = try x.send(.await, try awaitParams(&x, "x.one"));
+    x.next = id; // reuse the id on purpose
+    _ = try x.send(.await, try awaitParams(&x, "x.two"));
+    const dup = (try x.recv()).response;
+    try testing.expectEqual(@as(u64, 0), dup.id);
     try testing.expectEqualStrings(protocol.code.bad_request, dup.@"error".?.code);
     try testing.expect(std.mem.indexOf(u8, dup.@"error".?.message, "in flight") != null);
+    try testing.expectError(error.Closed, x.recv());
+    // id 0 and a missing id are refused at connection level.
+    var z = try hs.client();
+    defer z.close();
+    z.sendRaw("{\"v\":1,\"id\":0,\"method\":\"ping\"}\n{\"v\":1,\"method\":\"ping\"}\n");
+    for (0..2) |_| {
+        const r = (try z.recv()).response;
+        try testing.expectEqual(@as(u64, 0), r.id);
+        try testing.expectEqualStrings(protocol.code.bad_request, r.@"error".?.code);
+    }
+    var c = try hs.client();
+    defer c.close();
+    _ = try c.send(.await, try awaitParams(&c, "x.one"));
     // Second await (fresh id) fits, third hits the per-connection cap.
     _ = try c.send(.await, try awaitParams(&c, "x.two"));
     const over = try c.call(.await, try awaitParams(&c, "x.three"));
@@ -443,4 +473,100 @@ test "in-process daemon: unfinished request times out; buffer budget and output 
     }
     if (got >= n_req) std.debug.print("output cap: all {d} replies arrived; client not dropped\n", .{got});
     try testing.expect(got < n_req);
+}
+
+fn gone(pid: i32) bool {
+    // ESRCH only once the process is reaped (a zombie still exists).
+    return linux.errno(linux.kill(pid, @enumFromInt(0))) == .SRCH;
+}
+
+fn waitGone(pid: i32, ms: i64) bool {
+    const until = @import("loop.zig").nowMs() + ms;
+    while (@import("loop.zig").nowMs() < until) {
+        if (gone(pid)) return true;
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 10_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
+    return gone(pid);
+}
+
+fn execParams(c: *Conn, argv: []const []const u8) !std.json.Value {
+    const a = c.arena.allocator();
+    var o = c.obj();
+    try o.str(a, "name", "web");
+    var arr = std.json.Array.init(a);
+    for (argv) |s| try arr.append(.{ .string = s });
+    try o.put(a, "argv", .{ .array = arr });
+    return o.value();
+}
+
+test "in-process daemon: exec cancelled by disconnect is killed and reaped" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    _ = try c.send(.exec, try execParams(&c, &.{ "/bin/sleep", "30" }));
+    _ = try c.call(.ping, null); // exec registered
+    const pid = hs.fake.last_pid;
+    try testing.expect(pid > 0);
+    try testing.expectEqual(linux.geteuid(), hs.fake.last_caller_uid);
+    c.close();
+    if (!waitGone(pid, 3000)) {
+        _ = linux.kill(pid, .KILL);
+        return error.ChildLeaked;
+    }
+}
+
+test "in-process daemon: exec registration failure kills and reaps; wait error is an error" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() } });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    hs.srv.fail_watch = true;
+    const r = try c.call(.exec, try execParams(&c, &.{ "/bin/sleep", "30" }));
+    hs.srv.fail_watch = false;
+    try testing.expectEqualStrings(protocol.code.internal, r.@"error".?.code);
+    const pid = hs.fake.last_pid;
+    if (!gone(pid)) {
+        _ = linux.kill(pid, .KILL);
+        return error.ChildLeaked;
+    }
+    // A pidfd whose process is not our child: waitid fails (ECHILD); the
+    // answer is an error, never an exit_code.
+    const o = try c.call(.exec, try execParams(&c, &.{"@orphan"}));
+    try testing.expect(o.@"error" != null);
+    try testing.expect(std.mem.indexOf(u8, o.@"error".?.message, "exit status") != null);
+}
+
+test "in-process daemon: connection cap before allocation, handshake and idle deadlines" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .max_conns = 2, .max_accepts_per_turn = 1, .handshake_timeout_ms = 200, .idle_timeout_ms = 300, .tick_ms = 50 });
+    defer hs.stop();
+    var a1 = try hs.client();
+    defer a1.close();
+    var a2 = try hs.client();
+    // Third: busy at connection level, then closed.
+    var a3 = try Conn.open(hs.sock);
+    defer a3.close();
+    const b = (try a3.recv()).response;
+    try testing.expectEqual(@as(u64, 0), b.id);
+    try testing.expectEqualStrings(protocol.code.busy, b.@"error".?.code);
+    try testing.expectError(error.Closed, a3.recv());
+    a2.close();
+    // a1 stays busy with an await longer than the idle timeout: kept.
+    var ap = a1.obj();
+    try ap.str(a1.arena.allocator(), "topic", "never");
+    try ap.int(a1.arena.allocator(), "timeout_ms", 500);
+    const awr = try a1.call(.await, ap.value());
+    try testing.expect(protocol.getBool(awr.result, "timed_out").?);
+    // a1, now idle: closed (its last input is older than idle_timeout_ms).
+    const idle = (try a1.recv()).response;
+    try testing.expectEqual(@as(u64, 0), idle.id);
+    try testing.expect(std.mem.indexOf(u8, idle.@"error".?.message, "idle") != null);
+    try testing.expectError(error.Closed, a1.recv());
+    // Silent new connection: handshake deadline.
+    var s = try Conn.open(hs.sock);
+    defer s.close();
+    const hs_to = (try s.recv()).response;
+    try testing.expectEqual(@as(u64, 0), hs_to.id);
+    try testing.expectEqualStrings(protocol.code.timeout, hs_to.@"error".?.code);
+    try testing.expectError(error.Closed, s.recv());
 }

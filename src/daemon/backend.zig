@@ -58,6 +58,9 @@ pub const SpawnSpec = struct {
     argv: []const []const u8 = &.{},
 };
 
+/// The socket peer behind a request (SO_PEERCRED).
+pub const Caller = struct { uid: u32, gid: u32 };
+
 /// A running exec. fds are -1 when that stream is not available. The server
 /// takes ownership of every fd and closes it.
 pub const ExecHandle = struct {
@@ -102,7 +105,8 @@ pub const Backend = struct {
     pub const VTable = struct {
         list: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome([]const InstanceRow),
         spawn: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, spec: SpawnSpec) Outcome(InstanceRow),
-        exec: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, argv: []const []const u8) Outcome(ExecHandle),
+        /// `caller` is the peer (SO_PEERCRED) that asked; host exec is gated on it.
+        exec: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, name: []const u8, argv: []const []const u8) Outcome(ExecHandle),
         read: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) Outcome(ReadResult),
         write: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) Outcome(u64),
         lifecycle: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: Lifecycle) Outcome([]const u8),
@@ -121,8 +125,8 @@ pub const Backend = struct {
     pub fn spawn(b: Backend, a: std.mem.Allocator, s: SpawnSpec) Outcome(InstanceRow) {
         return b.vt.spawn(b.ptr, a, s);
     }
-    pub fn exec(b: Backend, a: std.mem.Allocator, n: []const u8, argv: []const []const u8) Outcome(ExecHandle) {
-        return b.vt.exec(b.ptr, a, n, argv);
+    pub fn exec(b: Backend, a: std.mem.Allocator, caller: Caller, n: []const u8, argv: []const []const u8) Outcome(ExecHandle) {
+        return b.vt.exec(b.ptr, a, caller, n, argv);
     }
     pub fn read(b: Backend, a: std.mem.Allocator, n: []const u8, p: []const u8, off: u64, max: usize) Outcome(ReadResult) {
         return b.vt.read(b.ptr, a, n, p, off, max);
