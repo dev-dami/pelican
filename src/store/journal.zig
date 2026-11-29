@@ -17,20 +17,28 @@
 //! sync (checked on append and by `tick`), or on an explicit `sync`.
 //!
 //! Commit boundary: after every successful flush (write + fsync) the
-//! durable length of the active segment is written to `COMMIT`
-//! ("PJC1" | u64 gen | u64 offset | u32 crc). It is pwritten without its own
-//! fsync (one fsync per group commit stays the cost) and fsynced on close, so
-//! after a power loss it may lag the data by the kernel writeback window; it
-//! is never ahead of it, because it is written only after the data fsync.
+//! durable length of the active segment is written to `COMMIT` and fsynced
+//! before `sync` returns, so every acknowledged frame lies inside the
+//! durable boundary. COMMIT holds two 32-byte slots
+//! ("PJC2" | u64 counter | u64 gen | u64 offset | u32 crc) written
+//! alternately; recovery uses the valid slot with the highest counter, so a
+//! write torn by a crash leaves the previous (still durable) boundary. A
+//! legacy single "PJC1" record is read as counter 0. The boundary is never
+//! ahead of the data: it is written only after the data fsync, and open
+//! fsyncs the recovered segment before it records the scanned length. A
+//! failed marker write turns the journal read-only: that batch is durable
+//! but `sync` reports the error, so it is never acknowledged.
 //!
 //! Recovery: a bad frame in a non-final segment, a bad frame inside the
 //! committed boundary of the newest segment, a newest segment shorter than
-//! its boundary, or a bad frame followed by any valid frame is
-//! `error.Corrupt` (segment + offset in the diag). Only a verified
-//! incomplete tail past the boundary at the end of the newest segment (no
-//! valid frame after it, within one write batch) is truncated. Every
-//! referenced segment is verified, and MANIFEST durably republished, before
-//! any unreferenced segment file is deleted.
+//! its boundary, a COMMIT naming a segment newer than MANIFEST, or a bad
+//! frame followed by any valid frame is `error.Corrupt` (segment + offset in
+//! the diag). Only a verified incomplete tail past the boundary at the end
+//! of the newest segment (no valid frame after it, within one write batch)
+//! is truncated, and only when a valid COMMIT slot exists: with none, a bad
+//! tail fails closed (Corrupt) instead of being cut. Every referenced
+//! segment is verified, and MANIFEST durably republished, before any
+//! unreferenced segment file is deleted.
 //!
 //! MANIFEST publication has three outcomes (`Commit`): committed;
 //! not_committed (failed before the rename: the old MANIFEST stands, the new
@@ -103,7 +111,11 @@ pub const Commit = enum { committed, not_committed, uncertain };
 pub const Health = enum { ok, blocked, failed };
 
 pub const commit_name = "COMMIT";
-const commit_len = 24;
+const marker_slot = 32;
+const legacy_marker_len = 24;
+
+/// A durable commit boundary read from COMMIT.
+pub const Boundary = struct { gen: u64, off: u64, ctr: u64 };
 
 pub const Stats = struct {
     appended: u64 = 0,
@@ -116,8 +128,6 @@ pub const Stats = struct {
     stale_segments: u32 = 0,
     /// Active segments right after the last compaction (or open).
     compacted_segments: u32 = 0,
-    /// COMMIT marker writes that failed (the boundary then lags; safe).
-    marker_errors: u32 = 0,
 };
 
 pub const Error = error{ Corrupt, RecordTooLarge, OutOfMemory, Locked, JournalFailed } || anyerror;
@@ -131,6 +141,38 @@ pub fn encodeHeader(out: *[header_len]u8, kind: Kind, seq: u64, payload: []const
     crc.update(out[8..17]);
     crc.update(payload);
     std.mem.writeInt(u32, out[4..8], crc.final(), .little);
+}
+
+pub fn encodeMarker(out: *[marker_slot]u8, ctr: u64, gen: u64, off: u64) void {
+    @memcpy(out[0..4], "PJC2");
+    std.mem.writeInt(u64, out[4..12], ctr, .little);
+    std.mem.writeInt(u64, out[12..20], gen, .little);
+    std.mem.writeInt(u64, out[20..28], off, .little);
+    std.mem.writeInt(u32, out[28..32], std.hash.Crc32.hash(out[0..28]), .little);
+}
+
+/// Newest valid slot of a COMMIT file's bytes (see the file comment).
+pub fn parseMarker(b: []const u8) ?Boundary {
+    var best: ?Boundary = null;
+    for (0..2) |i| {
+        const at = i * marker_slot;
+        if (b.len < at + marker_slot) break;
+        const s = b[at..][0..marker_slot];
+        if (!std.mem.eql(u8, s[0..4], "PJC2")) continue;
+        if (std.hash.Crc32.hash(s[0..28]) != std.mem.readInt(u32, s[28..32], .little)) continue;
+        const c: Boundary = .{
+            .ctr = std.mem.readInt(u64, s[4..12], .little),
+            .gen = std.mem.readInt(u64, s[12..20], .little),
+            .off = std.mem.readInt(u64, s[20..28], .little),
+        };
+        if (best == null or c.ctr > best.?.ctr) best = c;
+    }
+    if (best == null and b.len >= legacy_marker_len and std.mem.eql(u8, b[0..4], "PJC1") and
+        std.hash.Crc32.hash(b[0..20]) == std.mem.readInt(u32, b[20..24], .little))
+    {
+        best = .{ .ctr = 0, .gen = std.mem.readInt(u64, b[4..12], .little), .off = std.mem.readInt(u64, b[12..20], .little) };
+    }
+    return best;
 }
 
 fn frameOk(buf: []const u8, off: usize, len: u32) bool {
@@ -236,6 +278,8 @@ pub const Journal = struct {
     health: Health = .ok,
     /// `COMMIT` marker file.
     marker: ?Io.File = null,
+    /// Counter of the newest COMMIT slot written or read.
+    marker_ctr: u64 = 0,
     /// Error behind the last not_committed / uncertain publication.
     last_err: anyerror = error.Unexpected,
 
@@ -273,6 +317,7 @@ pub const Journal = struct {
             j.file = f;
             j.gen = 1;
             try j.openMarker();
+            try j.writeMarker();
             try fsutil.fsyncDir(dir);
             try j.gens.append(gpa, 1);
             try j.publishOrFail(j.gens.items, j.next_seq);
@@ -280,8 +325,15 @@ pub const Journal = struct {
             try j.openMarker();
             const boundary = try j.readMarker();
             const last = j.gens.items[j.gens.items.len - 1];
+            if (boundary) |b| {
+                if (b.gen > last) return j.corrupt(b.gen, b.off, "COMMIT names a segment newer than MANIFEST");
+                j.marker_ctr = b.ctr;
+            }
             // 1. Verify the whole referenced set (nothing is deleted yet).
-            for (j.gens.items) |g| try j.scanSegment(g, g == last, if (boundary.gen == g) boundary.off else 0);
+            for (j.gens.items) |g| {
+                const committed: u64 = if (boundary) |b| (if (b.gen == g) b.off else 0) else 0;
+                try j.scanSegment(g, g == last, committed, boundary != null);
+            }
             // 2. Make the MANIFEST we verified durable (it may be one whose
             // publication was uncertain).
             try j.publishOrFail(j.gens.items, j.next_seq);
@@ -298,7 +350,13 @@ pub const Journal = struct {
             const f = try dir.openFile(io, segName(&nb, j.gen), .{ .mode = .read_write });
             j.file = f;
             j.file_off = try f.length(io);
-            j.writeMarker();
+            // Frames past the old boundary (written, never fsynced, by a
+            // process that died) may sit only in the page cache: make them
+            // durable before the boundary moves over them.
+            try j.faults.hit(.open_sync);
+            try f.sync(io);
+            try j.writeMarker();
+            try fsutil.fsyncDir(dir);
         }
         j.stats.segments = @intCast(j.gens.items.len);
         j.stats.compacted_segments = j.stats.segments;
@@ -307,11 +365,9 @@ pub const Journal = struct {
     }
 
     pub fn close(self: *Journal) void {
+        // Every marker write is already fsynced with its batch.
         self.sync() catch {};
-        if (self.marker) |m| {
-            if (self.health != .failed) m.sync(self.io) catch {};
-            m.close(self.io);
-        }
+        if (self.marker) |m| m.close(self.io);
         if (self.file) |f| f.close(self.io);
         self.dir.close(self.io);
         self.buf.deinit(self.gpa);
@@ -357,28 +413,25 @@ pub const Journal = struct {
         self.marker = try self.dir.createFile(self.io, commit_name, .{ .truncate = false, .read = true });
     }
 
-    /// The last committed (gen, offset); zeros if absent or unreadable
-    /// (a torn marker only weakens the check to the plain torn-tail rule).
-    fn readMarker(self: *Journal) !struct { gen: u64, off: u64 } {
-        var b: [commit_len]u8 = undefined;
+    /// The newest valid COMMIT slot; null if none is valid (absent, empty,
+    /// torn or damaged), in which case recovery refuses to cut any tail.
+    fn readMarker(self: *Journal) !?Boundary {
+        var b: [2 * marker_slot]u8 = undefined;
         const n = try self.marker.?.readPositionalAll(self.io, &b, 0);
-        if (n != commit_len or !std.mem.eql(u8, b[0..4], "PJC1")) return .{ .gen = 0, .off = 0 };
-        if (std.hash.Crc32.hash(b[0..20]) != std.mem.readInt(u32, b[20..24], .little)) return .{ .gen = 0, .off = 0 };
-        return .{ .gen = std.mem.readInt(u64, b[4..12], .little), .off = std.mem.readInt(u64, b[12..20], .little) };
+        return parseMarker(b[0..n]);
     }
 
-    /// Record the durable length of the active segment (no fsync; see the
-    /// file comment). Called only after the data fsync succeeded.
-    fn writeMarker(self: *Journal) void {
+    /// Record the durable length of the active segment in the next COMMIT
+    /// slot and fsync it. Called only after the data fsync succeeded.
+    fn writeMarker(self: *Journal) !void {
         const m = self.marker orelse return;
-        var b: [commit_len]u8 = undefined;
-        @memcpy(b[0..4], "PJC1");
-        std.mem.writeInt(u64, b[4..12], self.gen, .little);
-        std.mem.writeInt(u64, b[12..20], self.file_off, .little);
-        std.mem.writeInt(u32, b[20..24], std.hash.Crc32.hash(b[0..20]), .little);
-        m.writePositionalAll(self.io, &b, 0) catch {
-            self.stats.marker_errors += 1;
-        };
+        const ctr = self.marker_ctr + 1;
+        var b: [marker_slot]u8 = undefined;
+        encodeMarker(&b, ctr, self.gen, self.file_off);
+        try self.faults.hit(.marker_write);
+        try m.writePositionalAll(self.io, &b, (ctr % 2) * marker_slot);
+        try m.sync(self.io);
+        self.marker_ctr = ctr;
     }
 
     fn listGens(self: *Journal) Error![]u64 {
@@ -492,9 +545,10 @@ pub const Journal = struct {
     }
 
     /// Validate a segment and track the max seq. Only the newest segment may
-    /// end in a torn frame, and only past `committed` (its COMMIT boundary);
-    /// such a tail is cut off.
-    fn scanSegment(self: *Journal, gen: u64, is_last: bool, committed: u64) Error!void {
+    /// end in a torn frame, only past `committed` (its COMMIT boundary), and
+    /// only when a valid COMMIT slot exists (`have_marker`); such a tail is
+    /// cut off. Without a boundary a bad tail fails closed.
+    fn scanSegment(self: *Journal, gen: u64, is_last: bool, committed: u64, have_marker: bool) Error!void {
         var r = try self.openReader(gen);
         defer {
             r.file.close(self.io);
@@ -513,6 +567,7 @@ pub const Journal = struct {
         const off = r.off;
         if (!is_last) return self.corrupt(gen, off, "bad frame in a non-final segment");
         if (off < committed) return self.corrupt(gen, off, "bad frame inside the committed (fsynced) part of the segment");
+        if (!have_marker) return self.corrupt(gen, off, "bad tail and no valid COMMIT boundary: cannot tell a torn write from a damaged acknowledged frame");
         const len = try r.file.length(self.io);
         if (!try self.isTornTail(r.file, off, len)) return self.corrupt(gen, off, "bad frame followed by valid data");
         var nb: [32]u8 = undefined;
@@ -576,8 +631,8 @@ pub const Journal = struct {
         self.file = f;
         self.gen = ng;
         self.file_off = 0;
-        self.writeMarker();
         self.stats.segments = @intCast(self.gens.items.len);
+        self.writeMarker() catch |e| return self.fail("COMMIT marker update failed after rotation", e);
     }
 
     fn frame(self: *Journal, kind: Kind, seq: u64, bytes: []const u8) Error!void {
@@ -669,8 +724,10 @@ pub const Journal = struct {
         self.file_off += self.buf.items.len;
         self.buf.clearRetainingCapacity();
         self.stats.syncs += 1;
+        // The batch is durable but not acknowledged until its boundary is:
+        // a failure here reports the error and never retries the batch.
+        self.writeMarker() catch |e| return self.fail("COMMIT marker update failed; the last batch is durable but was not acknowledged", e);
         self.health = .ok;
-        self.writeMarker();
     }
 
     /// Call `ctx.onRecord(Record)` for each durable record with seq >= from,
@@ -774,7 +831,10 @@ pub const Journal = struct {
         self.file = af;
         self.gen = ag;
         self.file_off = 0;
-        self.writeMarker();
+        var marker_err: ?error{JournalFailed} = null;
+        self.writeMarker() catch |e| {
+            marker_err = self.fail("COMMIT marker update failed after compaction", e);
+        };
         const old = self.gens;
         self.gens = w.gens;
         w.gens = .empty;
@@ -785,6 +845,7 @@ pub const Journal = struct {
         fsutil.fsyncDir(self.dir) catch {};
         self.stats.segments = @intCast(self.gens.items.len);
         self.stats.compacted_segments = self.stats.segments;
+        if (marker_err) |e| return e;
     }
 };
 
@@ -1439,4 +1500,176 @@ test "a failed flush blocks appends until sync succeeds; pending stays bounded" 
     var j = try Journal.open(testing.allocator, testing.io, dd, .{});
     defer j.close();
     try testing.expectEqual(@as(usize, 2), try countRecords(&j));
+}
+
+fn markerBytes(dd: []const u8, out: *[2 * marker_slot]u8) ![]u8 {
+    var pb: [128]u8 = undefined;
+    const f = try Dir.cwd().openFile(testing.io, try std.fmt.bufPrint(&pb, "{s}/journal/" ++ commit_name, .{dd}), .{});
+    defer f.close(testing.io);
+    const n = try f.readPositionalAll(testing.io, out, 0);
+    return out[0..n];
+}
+
+fn diskMarker(dd: []const u8) !?Boundary {
+    var b: [2 * marker_slot]u8 = undefined;
+    return parseMarker(try markerBytes(dd, &b));
+}
+
+fn patchFile(path: []const u8, off: u64, bytes: []const u8) !void {
+    const f = try Dir.cwd().openFile(testing.io, path, .{ .mode = .read_write });
+    defer f.close(testing.io);
+    try f.writePositionalAll(testing.io, bytes, off);
+}
+
+fn fileLen(path: []const u8) !u64 {
+    const f = try Dir.cwd().openFile(testing.io, path, .{});
+    defer f.close(testing.io);
+    return f.length(testing.io);
+}
+
+test "h-c4: every acknowledged batch is inside the fsynced COMMIT boundary" {
+    var td: TestDir = .{};
+    const dd = try td.make("jack");
+    defer td.remove();
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{ .segment_max = 128 });
+        defer j.close();
+        // A fresh journal already has a durable boundary.
+        const b0 = (try diskMarker(dd)).?;
+        try testing.expectEqual(@as(u64, 1), b0.gen);
+        try testing.expectEqual(@as(u64, 0), b0.off);
+        for (0..6) |_| {
+            _ = try j.appendDurable(.event, "0123456789abcdef0123456789abcdef");
+            const b = (try diskMarker(dd)).?;
+            try testing.expectEqual(j.gen, b.gen);
+            try testing.expectEqual(j.file_off, b.off);
+        }
+        try testing.expect(j.gens.items.len > 1); // rotation moved it too
+        // A failed marker update is never an acknowledgement.
+        j.faults.point = .marker_write;
+        try testing.expectError(error.JournalFailed, j.appendDurable(.event, "unacked"));
+        try testing.expectEqual(Health.failed, j.healthState());
+        j.faults.point = .none;
+    }
+    // The unacknowledged batch was durable; reopen keeps it and moves the
+    // boundary over it.
+    var j = try Journal.open(testing.allocator, testing.io, dd, .{ .segment_max = 128 });
+    defer j.close();
+    try testing.expectEqual(@as(usize, 7), try countRecords(&j));
+    try testing.expectEqual(j.file_off, (try diskMarker(dd)).?.off);
+}
+
+test "h-c4: open fsyncs the recovered segment before COMMIT covers it" {
+    var td: TestDir = .{};
+    const dd = try td.make("jopen");
+    defer td.remove();
+    var len: u64 = 0;
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+        defer j.close();
+        for (0..2) |_| _ = try j.appendDurable(.event, "payload!");
+        len = j.file_off;
+    }
+    // A process wrote one more frame and died before its fsync.
+    var pb: [128]u8 = undefined;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try appendFrame(testing.allocator, &out, .event, 3, "unsynced");
+    try patchFile(segPath(&pb, dd, 1), len, out.items);
+    var before: [2 * marker_slot]u8 = undefined;
+    const mb = try testing.allocator.dupe(u8, try markerBytes(dd, &before));
+    defer testing.allocator.free(mb);
+    // If that fsync fails, open fails and COMMIT does not move.
+    try testing.expectError(error.InjectedFault, Journal.open(testing.allocator, testing.io, dd, .{ .faults = .{ .point = .open_sync } }));
+    var after: [2 * marker_slot]u8 = undefined;
+    try testing.expectEqualSlices(u8, mb, try markerBytes(dd, &after));
+    try testing.expectEqual(len, (try diskMarker(dd)).?.off);
+    var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+    defer j.close();
+    try testing.expectEqual(len + out.items.len, (try diskMarker(dd)).?.off);
+    try testing.expectEqual(@as(usize, 3), try countRecords(&j));
+}
+
+test "h-c4: a torn COMMIT slot falls back to the previous one; no valid slot fails closed" {
+    var td: TestDir = .{};
+    const dd = try td.make("jtorn");
+    defer td.remove();
+    var len: u64 = 0;
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+        defer j.close();
+        for (0..3) |_| _ = try j.appendDurable(.event, "payload!");
+        len = j.file_off;
+    }
+    var mp: [128]u8 = undefined;
+    const mpath = try std.fmt.bufPrint(&mp, "{s}/journal/" ++ commit_name, .{dd});
+    var pb: [128]u8 = undefined;
+    const spath = segPath(&pb, dd, 1);
+    const newest = (try diskMarker(dd)).?;
+    // Tear the newest slot: the older slot (the previous batch) is used.
+    try patchFile(mpath, (newest.ctr % 2) * marker_slot + 16, "\xde\xad\xbe");
+    const older = (try diskMarker(dd)).?;
+    try testing.expectEqual(newest.ctr - 1, older.ctr);
+    try testing.expect(older.off < len);
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+        defer j.close();
+        try testing.expectEqual(@as(usize, 3), try countRecords(&j));
+        try testing.expectEqual(@as(u64, 0), j.stats.repaired_bytes);
+    }
+    // Both slots damaged plus a bad last frame: refuse to truncate.
+    try patchFile(mpath, 0, &([_]u8{0xee} ** (2 * marker_slot)));
+    var b: [1]u8 = undefined;
+    {
+        const f = try Dir.cwd().openFile(testing.io, spath, .{});
+        defer f.close(testing.io);
+        _ = try f.readPositionalAll(testing.io, &b, len - 1);
+    }
+    b[0] ^= 0x10;
+    try patchFile(spath, len - 1, &b);
+    var diag: fsutil.Diag = .{};
+    try testing.expectError(error.Corrupt, Journal.open(testing.allocator, testing.io, dd, .{ .diag = &diag }));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "no valid COMMIT") != null);
+    try testing.expectEqual(len, try fileLen(spath));
+    // A clean journal with an unreadable COMMIT still opens and rewrites it.
+    b[0] ^= 0x10;
+    try patchFile(spath, len - 1, &b);
+    var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+    defer j.close();
+    try testing.expectEqual(@as(usize, 3), try countRecords(&j));
+    try testing.expectEqual(len, (try diskMarker(dd)).?.off);
+}
+
+test "h-c4: COMMIT newer than MANIFEST is Corrupt; a legacy PJC1 marker is honoured" {
+    var td: TestDir = .{};
+    const dd = try td.make("jleg");
+    defer td.remove();
+    var len: u64 = 0;
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+        defer j.close();
+        for (0..3) |_| _ = try j.appendDurable(.event, "payload!");
+        len = j.file_off;
+    }
+    var mp: [128]u8 = undefined;
+    const mpath = try std.fmt.bufPrint(&mp, "{s}/journal/" ++ commit_name, .{dd});
+    var slot: [marker_slot]u8 = undefined;
+    encodeMarker(&slot, 1000, 9, 0);
+    try patchFile(mpath, 0, &slot);
+    try testing.expectError(error.Corrupt, Journal.open(testing.allocator, testing.io, dd, .{}));
+    // Legacy single record at the full length: a bit flip in the last frame
+    // stays Corrupt (inside the boundary), never a torn tail.
+    var leg: [2 * marker_slot]u8 = @splat(0);
+    @memcpy(leg[0..4], "PJC1");
+    std.mem.writeInt(u64, leg[4..12], 1, .little);
+    std.mem.writeInt(u64, leg[12..20], len, .little);
+    std.mem.writeInt(u32, leg[20..24], std.hash.Crc32.hash(leg[0..20]), .little);
+    try patchFile(mpath, 0, &leg);
+    const lb = (try diskMarker(dd)).?;
+    try testing.expectEqual(len, lb.off);
+    var pb: [128]u8 = undefined;
+    const spath = segPath(&pb, dd, 1);
+    try patchFile(spath, len - 2, "\x7f");
+    try testing.expectError(error.Corrupt, Journal.open(testing.allocator, testing.io, dd, .{}));
+    try testing.expectEqual(len, try fileLen(spath));
 }

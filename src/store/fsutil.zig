@@ -77,6 +77,14 @@ pub const Fault = enum {
     journal_read,
     /// Reading a checkpoint generation file fails with an I/O error.
     ckpt_read,
+    /// Writing or fsyncing the journal COMMIT marker fails.
+    marker_write,
+    /// fsync of the recovered newest segment on open fails.
+    open_sync,
+    /// The quota scan root is replaced by a mount between stat and open.
+    walk_root_swap,
+    /// Reading checkpoint.json during compaction fails with an I/O error.
+    compact_ckpt_read,
 };
 
 pub const Faults = struct {
