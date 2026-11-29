@@ -279,6 +279,23 @@ test "setText refuses invalid results and invalid files" {
     try t.expectError(error.UnknownKey, c.setText(f.a(), "", "nope.key", "1", &f.d));
 }
 
+test "setText on a quoted action name keeps the file valid" {
+    var f = Fx.init();
+    defer f.deinit();
+    // Action defined by dotted keys under [actions]: the new key goes there too.
+    const dotted = "[actions]\n\"fix]\".on = \"a\"\n\"fix]\".instance = \"i\"\n\"fix]\".command = [\"x\"]\n";
+    const out = try c.setText(f.a(), dotted, "actions.fix].cpu_weight", "200", &f.d);
+    try t.expectEqualStrings(dotted ++ "\"fix]\".cpu_weight = 200\n", out);
+    // Same at the root.
+    const root = "actions.\"fix]\".on = \"a\"\nactions.\"fix]\".instance = \"i\"\nactions.\"fix]\".command = [\"x\"]\n[host]\ncpu = 2.0\n";
+    const out2 = try c.setText(f.a(), root, "actions.fix].cpu_weight", "200", &f.d);
+    try t.expect(std.mem.indexOf(u8, out2, "\nactions.\"fix]\".cpu_weight = 200\n[host]") != null);
+    // Quoted [header] table: plain insert.
+    const hdr = "[actions.\"fix]\"]\non = \"a\"\ninstance = \"i\"\ncommand = [\"x\"]\n";
+    const out3 = try c.setText(f.a(), hdr, "actions.fix].cpu_weight", "200", &f.d);
+    try t.expectEqualStrings(hdr ++ "cpu_weight = 200\n", out3);
+}
+
 test "diff names changed sections" {
     var f = Fx.init();
     defer f.deinit();
