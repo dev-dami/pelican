@@ -28,15 +28,23 @@ left() { [[ -d "$1" ]] || return 0; (cd "$1" && find . -mindepth 1 | sort | tr '
 # Tarball layout, built by the same script release.sh uses.
 bash "$repo/scripts/stage.sh" "$PELICAN" "$T/pkg" >/dev/null
 chmod -R a+rX "$T/pkg"
-# stage.sh replaces only its own trees: re-staging works, a foreign dir or a
-# symlink is refused untouched.
-bash "$repo/scripts/stage.sh" "$PELICAN" "$T/pkg" >/dev/null || fail "stage: cannot re-stage its own tree"
-mkdir "$T/foreign"; echo keep >"$T/foreign/keep"; ln -s "$T/foreign" "$T/stageln"
-for d in "$T/foreign" "$T/stageln"; do
-  if bash "$repo/scripts/stage.sh" "$PELICAN" "$d" >"$T/log" 2>&1; then fail "stage: replaced $d"; fi
+# stage.sh replaces only its own trees, and only with an explicit --out (or
+# below dist/): re-staging works; a positional existing dir, a foreign dir, a
+# symlink (even with a trailing slash), a tree owned by someone else, or one
+# below a group-writable dir is refused untouched.
+bash "$repo/scripts/stage.sh" "$PELICAN" --out "$T/pkg/" >/dev/null || fail "stage: cannot re-stage its own tree"
+[[ -z "$(find "$T" -maxdepth 1 -name '.pelican-*')" ]] || fail "stage: left temp dirs: $(find "$T" -maxdepth 1 -name '.pelican-*')"
+if bash "$repo/scripts/stage.sh" "$PELICAN" "$T/pkg" >"$T/log" 2>&1; then fail "stage: replaced a positional out-dir outside dist/"; fi
+mkdir -p "$T/foreign" "$T/gw"; echo keep >"$T/foreign/keep"; ln -s "$T/foreign" "$T/stageln"
+cp -a "$T/pkg" "$T/theirs"; chown 65534 "$T/theirs"
+bash "$repo/scripts/stage.sh" "$PELICAN" --out "$T/gw/own" >/dev/null || fail "stage: cannot stage into a fresh dir"
+chmod 0775 "$T/gw"
+for d in "$T/foreign" "$T/stageln" "$T/stageln/" "$T/theirs" "$T/gw/own"; do
+  if bash "$repo/scripts/stage.sh" "$PELICAN" --out "$d" >"$T/log" 2>&1; then fail "stage: replaced $d"; fi
 done
-[[ -f "$T/foreign/keep" && ! -e "$T/foreign/bin" ]] || fail "stage: touched a foreign dir"
-rm -rf "$T/foreign" "$T/stageln"
+[[ -f "$T/foreign/keep" && ! -e "$T/foreign/bin" && -L "$T/stageln" ]] || fail "stage: touched a foreign dir"
+[[ "$(stat -c %u "$T/theirs")" == 65534 ]] || fail "stage: replaced a tree owned by someone else"
+rm -rf "$T/foreign" "$T/stageln" "$T/theirs" "$T/gw"
 # Optional (slow: cross-builds): a failed size gate publishes nothing.
 if [[ "${PELICAN_E2E_RELEASE:-0}" == 1 ]]; then
   if PELICAN_SIZE_LIMIT=1000 bash "$repo/scripts/release.sh" --out "$T/dist" --arch "$(uname -m)" >"$T/log" 2>&1; then
