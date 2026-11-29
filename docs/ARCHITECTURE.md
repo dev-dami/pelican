@@ -1,0 +1,257 @@
+# Project Sail: architecture
+
+> Status: proposal. Numbers below are stretch targets, not measurements.
+
+Sail aims to be the **Pi of self-hosted agent execution infrastructure**: a minimal, extensible, event-driven execution runtime written entirely in Zig. It can run thousands of persistent coding-agent instances within a hardware budget the user sets.
+
+Users don't provision a server for every agent. Sail turns the resources of an existing VPS into a shared pool of isolated execution environments.
+
+## 1. Related projects
+
+| Project | Relevant capability | What Sail should learn |
+| --- | --- | --- |
+| [Boat.dev](https://boat.dev/) | Persistent Linux environments, agent control APIs | Developer experience, instance management |
+| [Pi](https://pi.dev/) | Minimal, extensible coding-agent harness | Extension architecture, user-controlled workflows |
+| [Agent OS](https://github.com/adaptivecontext/agent-os) | Lightweight agent environment on Wasm and V8 isolates | Startup speed, memory efficiency |
+| [AgentENV](https://github.com/kvcache-ai/AgentENV) | Self-hosted agent environments, snapshot restore | Fast hibernation, image management |
+| [OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) | Open-source execution infrastructure for agents | Runtime APIs, environment management |
+| [Daytona](https://github.com/daytonaio/daytona) | Elastic coding-agent sandboxes | Resource management, parallel execution |
+| [Anthropic Sandbox Runtime](https://github.com/anthropics/sandbox-runtime) | OS-level command isolation without containers | Running native tools without a hypervisor |
+| [AgentFS](https://github.com/tursodatabase/agentfs) | Persistent, queryable agent filesystems on SQLite | Portable workspace state, snapshots |
+| [nono](https://github.com/nolabs-ai/nono) | Capability-based sandboxing for coding agents, no container or VM | Isolation model |
+
+Agent OS reports about 6 ms cold starts and about 131 MB for a full Pi coding-agent workload. Those numbers are reported by the project and come from a different execution model. They still show why Sail should not boot a full Linux distribution per instance.
+
+**Naming conflict:** Sail Research runs a directly competing product, Sailboxes: persistent agent environments billed by CPU, memory and storage use. "Project Sail" works as a codename. Public branding may need to change.
+
+## 2. Host-controlled resource budget
+
+Sail never assumes it owns the whole server. The operator decides exactly how much hardware Sail may use.
+
+```toml
+[host]
+memory = "6GiB"
+cpu = 3.0
+storage = "60GiB"
+swap = "2GiB"
+network_bandwidth = "100Mbps"
+
+[runtime]
+max_instances = 1000
+max_active_instances = 64
+max_pending_events = 100000
+data_dir = "/var/lib/sail"
+
+[instance]
+memory_default = "1GiB"
+memory_min = "32MiB"
+memory_max = "4GiB"
+memory_elastic = true
+cpu_weight = 100
+storage_max = "5GiB"
+
+[scheduler]
+policy = "fair-share"
+memory_high_watermark = 0.85
+memory_low_watermark = 0.65
+preemption = true
+
+[hibernation]
+enabled = true
+idle_timeout = "15s"
+hibernate_on_await = true
+compression = "lz4"
+lazy_restore = true
+
+[security]
+network = "deny"
+privileged = false
+```
+
+Settings can be edited while Sail runs. Existing workloads are reconciled safely, with no full restart:
+
+```sh
+sail config set host.memory 6GiB
+sail config set host.cpu 3
+sail config set runtime.max_instances 1000
+sail config set instance.memory_max 4GiB
+sail config reload
+```
+
+## 3. Global elastic memory governor
+
+Worked example: an 8 GiB VPS with 75% given to Sail gives a 6 GiB budget and leaves 2 GiB for other services. Take out 128 MiB for the runtime and assume an average of 256 MiB per active instance: about 23 instances can be active at once. The other 977 of 1,000 persistent instances sleep or wait in a queue. Real capacity also depends on CPU, storage, concurrency limits and how workloads behave.
+
+A parent cgroup enforces the budget, with one child cgroup per instance:
+
+```
+Host
+└── sail                  6 GiB aggregate limit
+    ├── runtime
+    ├── instance-001      128 MiB used
+    ├── instance-002      2.4 GiB used
+    ├── instance-003      64 MiB used
+    └── instance-004      Hibernated
+```
+
+The governor splits memory using pressure signals (PSI), actual use and instance priority. cgroups v2 already provide adjustable memory limits, pressure-based throttling and hierarchical accounting. Sail puts its own policy on top.
+
+## 4. Pi-inspired minimalism
+
+The core provides only these primitives:
+
+| Primitive | Purpose |
+| --- | --- |
+| `spawn` | Create an isolated instance |
+| `exec` | Run a command |
+| `read` | Read files |
+| `write` | Write files |
+| `emit` | Deliver an event |
+| `await` | Wait for an event |
+| `checkpoint` | Persist execution state |
+| `hibernate` | Release compute resources |
+| `resume` | Restore an instance |
+| `fork` | Clone an environment |
+| `destroy` | Remove an instance |
+
+Everything else is an extension or a user-defined workflow. Sail requires no AI framework, model provider, dashboard, database service, agent hierarchy or orchestration method.
+
+## 5. User-action-driven execution
+
+Sail doesn't decide how agents behave. Users define the actions and conditions that drive instances:
+
+```toml
+[actions.review]
+on = "github.pull_request.opened"
+instance = "review-agent"
+command = ["agent", "review"]
+hibernate_after = true
+
+[actions.fix]
+on = "review.failed"
+instance = "coding-agent"
+command = ["agent", "fix"]
+memory_max = "3GiB"
+
+[actions.test]
+on = "coding.completed"
+instance = "test-agent"
+command = ["make", "test"]
+```
+
+Actions can come from HTTP requests, Unix sockets, the terminal, schedules, extensions or other instances.
+
+## 6. Extension system
+
+| Type | Implementation |
+| --- | --- |
+| Native | Zig modules compiled into Sail |
+| Portable | External executable speaking a versioned IPC protocol |
+| Declarative | Actions, policies and workflows defined in config |
+
+Extensions can register event handlers, custom schedulers, storage backends, model providers, agent adapters, network policies and resource allocation rules.
+
+```zig
+pub const Extension = struct {
+    name: []const u8,
+    version: u32,
+
+    on_load: ?*const fn (*Context) anyerror!void,
+    on_event: ?*const fn (*Event) anyerror!void,
+    on_spawn: ?*const fn (*Instance) anyerror!void,
+    on_sleep: ?*const fn (*Instance) anyerror!void,
+    on_resume: ?*const fn (*Instance) anyerror!void,
+    on_unload: ?*const fn () void,
+};
+```
+
+This is a conceptual internal API. External extensions use IPC or a stable ABI, never Zig's internal struct layout.
+
+## 7. Minimal coding environment
+
+Sail doesn't boot an OS per agent. The plan is one minimal Linux host, with an isolated root filesystem per instance and native process execution:
+
+```
+sail-root/
+├── bin/  lib/  usr/
+├── dev/  proc/  tmp/
+├── workspace/
+└── runtime/
+```
+
+The base has a minimal shell, filesystem utilities, a Zig init program and an event interface. Language runtimes are optional layers:
+
+```sh
+sail image create minimal
+sail image extend minimal --with node
+sail image extend minimal --with python
+sail image extend minimal --with rust
+sail image extend minimal --with zig
+```
+
+Instances share read-only toolchain layers. Each one keeps its own writable workspace.
+
+## 8. Performance-first design
+
+One second is the most a normal startup may take. It is a ceiling, not the average to aim for.
+
+| Operation | Target |
+| --- | --- |
+| Register dormant instance | < 1 ms |
+| Dispatch in-memory event | < 100 µs |
+| Start minimal sandbox, warm image | < 25 ms |
+| Start minimal sandbox, cold image | < 100 ms |
+| Resume serialized agent session | < 50 ms |
+| Coding environment ready | < 500 ms |
+| Initial sandbox overhead | < 10 MiB |
+| Dormant instance metadata | < 16 KiB (excluding persisted state) |
+| Persistent instances per node | 10,000+ |
+| Sustained event throughput | 100,000 events/s |
+
+How Sail gets there: direct Linux syscalls from Zig, an `io_uring`/`epoll` event loop, shared read-only filesystem layers, arena allocators for short-lived work, bounded queues with batched journal writes, lazily loaded metadata and memory, incremental checkpoints, and no extra background processes per instance.
+
+Benchmarks must report these separately: raw sandbox start vs full agent start, durable vs in-memory event throughput, and serialized session restore vs full process restore.
+
+## 9. Three levels of hibernation
+
+| Mode | State kept | Memory released |
+| --- | --- | --- |
+| Suspend | Live process state stays in RAM | Partial or none |
+| Hibernate | Process checkpoint + workspace | Most instance RAM |
+| Evict | Durable agent session, events, workspace | All instance process RAM |
+
+When an agent is waiting on an external event and doesn't need its native processes kept, eviction is the default, because it packs the most agents onto a host. Full process hibernation comes later, since it is much harder than resuming a session.
+
+## 10. Repository layout (target)
+
+```
+src/
+  core/ runtime/
+  instance/{execution,isolation,lifecycle,capabilities}/
+  memory/{pool,governor,accounting,borrowing,pressure}/
+  resources/{cpu,storage,network,limits}/
+  scheduler/
+  events/{loop,queue,journal,dispatch}/
+  actions/
+  checkpoint/{snapshot,restore,compression,eviction}/
+  filesystem/ images/ extensions/ networking/ security/
+  configuration/ telemetry/ protocol/ api/ cli/
+system/{kernel,init,rootfs,toolchains}/
+extensions/ examples/ benchmarks/ tests/ docs/
+```
+
+One project, one Zig codebase, one distributed binary that can launch its own worker processes.
+
+## 11. Principles
+
+- **Minimal:** primitives, not imposed workflows.
+- **Extensible:** users control policies, actions and integrations.
+- **Elastic:** instances borrow unused resources.
+- **Persistent:** instances survive inactivity and runtime restarts.
+- **Event-driven:** idle agents use no compute they don't need.
+- **Self-hosted:** runs on ordinary Linux VPS infrastructure.
+- **Fast:** starts execution in milliseconds.
+- **Isolated:** each instance has its own filesystem, memory, processes and permissions.
+- **Standalone:** no Docker, KVM, Firecracker, Redis or Kubernetes required.
+
+**Isolation limit:** without hardware virtualization or a separate userspace kernel, the first version shares the host Linux kernel. It must never be advertised as microVM-grade or hardware isolation.

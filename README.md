@@ -1,0 +1,58 @@
+# Project Sail
+
+> Codename. Pre-alpha: design only, no code yet.
+
+**Sail is a minimal, extensible execution runtime for AI coding agents, written in Zig.** It turns ordinary Linux servers into elastic pools of persistent, isolated coding environments, with event-driven scheduling, dynamic resource allocation and automatic hibernation. You define how your instances behave. Sail decides when and where they run.
+
+A server per agent is wasteful. Sail takes the slice of a VPS that you give it and runs thousands of agent instances in it. Idle agents sleep and hold no RAM, so only the ones doing work use compute.
+
+```
+Host (8 GiB VPS)
+└── sail                  6 GiB budget you set
+    ├── runtime
+    ├── instance-001      128 MiB   active
+    ├── instance-002      2.4 GiB   active
+    ├── instance-003      64 MiB    active
+    └── instance-004…1000           evicted, 0 RAM
+```
+
+## Core ideas
+
+- **You set the budget.** Sail never assumes it owns the box. A parent cgroup v2 caps memory, CPU, storage and network, and each instance gets its own child cgroup.
+- **Primitives, not a platform.** `spawn` `exec` `read` `write` `emit` `await` `checkpoint` `hibernate` `resume` `fork` `destroy`. Everything else is an extension.
+- **Event-driven.** Actions fire on events from HTTP, sockets, schedules, extensions or other instances. When an agent waits on an event, it is evicted.
+- **No OS per agent.** Agents run as native processes on shared read-only toolchain layers, each with its own writable workspace. Sail needs no Docker, KVM, Firecracker, Redis or Kubernetes.
+- **Extensible three ways:** native Zig modules, portable executables over versioned IPC, and declarative config.
+
+```toml
+[actions.review]
+on = "github.pull_request.opened"
+instance = "review-agent"
+command = ["agent", "review"]
+hibernate_after = true
+```
+
+## v0.1 scope
+
+| Milestone | Delivers | Must report |
+| --- | --- | --- |
+| M0 | `[host]` config, `sail` cgroup, spawn/exec/destroy | sandbox start: warm <25 ms, cold <100 ms; overhead <10 MiB |
+| M1 | read/write/checkpoint; 1,000 dormant instances | register <1 ms; metadata <16 KiB |
+| M2 | emit/await, journal, `[actions]` | in-memory dispatch <100 µs; durable throughput reported separately |
+| M3 | memory governor, evict/resume | 1,000 instances in 6 GiB, about 23 active; session resume <50 ms |
+| M4 | portable and declarative extensions; review→fix→test chain | coding env ready <500 ms |
+
+The targets are stretch goals, not measurements. Not in v0.1: `fork`, suspend/hibernate levels (eviction only), native extensions, live config reload. See [docs/SCOPE.md](docs/SCOPE.md).
+
+## Security: read this
+
+v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock and seccomp. **Instances share the host kernel.** One kernel privilege-escalation bug can let an instance escape. Sail is **not** a microVM and does not offer hardware isolation. If you run untrusted code, put Sail inside a VM.
+
+## Docs
+
+- [Architecture](docs/ARCHITECTURE.md): the full design, related projects, performance targets, repo layout
+- [v0.1 scope](docs/SCOPE.md): MVP cut, milestones, risks, open questions
+
+## Status
+
+Design phase. Open questions: public name (it clashes with Sail Research's *Sailboxes*), license, minimum kernel, Zig version pin, and whether the daemon runs rootless.
