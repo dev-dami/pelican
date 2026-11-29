@@ -28,12 +28,13 @@ trap cleanup EXIT
 # ---------------- root ----------------
 export PELICAN_RUN_DIR="$work/root/run" PELICAN_DATA_DIR="$work/root/data" PELICAN_CONFIG_DIR="$work/root/etc"
 # Keep any cgroup work away from the real /sys/fs/cgroup/pelican.
-if [[ -w /sys/fs/cgroup && ! -e "$cg" ]]; then mkdir "$cg"; cg_created=1; export PELICAN_CGROUP_BASE="$cg"; fi
+# The daemon creates $cg itself (--cgroup-root); recorded only if absent now.
+[[ ! -e "$cg" ]] && cg_created=1
 
 out="$("$PELICAN" status 2>&1)" && fail "status should fail with no daemon"
 [[ "$out" == *"daemon is not running"* ]] || fail "unfriendly message: $out"
 
-"$PELICAN" daemon >"$work/start.out" 2>&1 || { cat "$work/start.out" "$PELICAN_RUN_DIR/pelican.log" 2>/dev/null; fail "daemon start"; }
+"$PELICAN" daemon --cgroup-root "$cg" >"$work/start.out" 2>&1 || { cat "$work/start.out" "$PELICAN_RUN_DIR/pelican.log" 2>/dev/null; fail "daemon start"; }
 root_pid="$(cat "$PELICAN_RUN_DIR/pelican.pid")"
 [[ -S "$PELICAN_RUN_DIR/pelican.sock" ]] || fail "no socket"
 mode="$(stat -c %a "$PELICAN_RUN_DIR/pelican.sock")"
@@ -67,7 +68,7 @@ set +e; "$PELICAN" await nothing --timeout 100ms 2>/dev/null; rc=$?; set -e
 [[ $rc -eq 124 ]] || fail "await timeout rc $rc"
 
 # Second start refuses.
-set +e; again="$("$PELICAN" daemon 2>&1)"; rc=$?; set -e
+set +e; again="$("$PELICAN" daemon --cgroup-root "$cg" 2>&1)"; rc=$?; set -e
 [[ $rc -ne 0 && "$again" == *"already running"* ]] || fail "second daemon: $again"
 
 # SIGHUP = config reload (logged, daemon stays up).
@@ -92,8 +93,8 @@ stop_root() {
 
 # Startup race: two concurrent starts give exactly one daemon (flock).
 set +e
-"$PELICAN" daemon >"$work/race1.out" 2>&1 & r1=$!
-"$PELICAN" daemon >"$work/race2.out" 2>&1 & r2=$!
+"$PELICAN" daemon --cgroup-root "$cg" >"$work/race1.out" 2>&1 & r1=$!
+"$PELICAN" daemon --cgroup-root "$cg" >"$work/race2.out" 2>&1 & r2=$!
 wait $r1; rc1=$?; wait $r2; rc2=$?
 set -e
 root_pid="$(cat "$PELICAN_RUN_DIR/pelican.pid")"
@@ -108,7 +109,7 @@ stop_root
 [[ "$(cat "$PELICAN_RUN_DIR/pelican.sock")" == keep ]] || fail "daemon unlinked a socket path it did not create"
 
 # A non-socket at the socket path is refused, not removed.
-set +e; ns="$("$PELICAN" daemon 2>&1)"; rc=$?; set -e
+set +e; ns="$("$PELICAN" daemon --cgroup-root "$cg" 2>&1)"; rc=$?; set -e
 [[ $rc -ne 0 ]] || { root_pid="$(cat "$PELICAN_RUN_DIR/pelican.pid")"; fail "started over a regular file"; }
 grep -q "not a socket" "$PELICAN_RUN_DIR/pelican.log" || fail "no 'not a socket' message: $ns"
 [[ -f "$PELICAN_RUN_DIR/pelican.sock" ]] || fail "regular file at socket path was removed"
