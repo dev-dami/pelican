@@ -1,0 +1,255 @@
+//! Tests for store.zig against a real filesystem under /tmp/pelican-c4-*.
+const std = @import("std");
+const Dir = std.Io.Dir;
+const testing = std.testing;
+const instance = @import("../instance/root.zig");
+const Metadata = instance.Metadata;
+const State = instance.State;
+const journal = @import("journal.zig");
+const meta = @import("meta.zig");
+const store = @import("store.zig");
+const Store = store.Store;
+const RepairStats = store.RepairStats;
+const TestDir = journal.TestDir;
+
+fn mk(id: []const u8) Metadata {
+    var m = Metadata.init(id, "base", "") catch unreachable;
+    m.memory_max = 256 << 20;
+    m.storage_max = 1 << 20;
+    return m;
+}
+
+fn exists(dir: Dir, p: []const u8) bool {
+    _ = dir.statFile(testing.io, p, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
+test "lifecycle: create, run, checkpoint, evict, resume, destroy" {
+    var td: TestDir = .{};
+    const dd = try td.make("life");
+    defer td.remove();
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+
+    _ = try s.create(mk("agent-1"));
+    try testing.expectError(error.Exists, s.create(mk("agent-1")));
+    var bad = mk("x");
+    bad.id[0] = '.';
+    try testing.expectError(error.InvalidId, s.create(bad));
+    for ([_][]const u8{ "agent-1/meta.json", "agent-1/workspace", "agent-1/upper", "agent-1/work", "agent-1/session" }) |p|
+        try testing.expect(exists(s.inst, p));
+    try testing.expect(exists(s.root, "journal"));
+    try testing.expect(exists(s.root, "images"));
+
+    // Evict needs a live instance.
+    try testing.expectError(error.InvalidTransition, s.evict("agent-1", "x"));
+    try s.transition("agent-1", .active);
+    try s.transition("agent-1", .idle);
+    try testing.expectError(error.InvalidTransition, s.transition("agent-1", .created));
+
+    try s.inst.writeFile(testing.io, .{ .sub_path = "agent-1/workspace/main.c", .data = "int main(){}" });
+    const c1 = try s.checkpoint("agent-1", "session-v1", 7);
+    try testing.expectEqual(@as(u64, 1), c1.generation);
+    const c2 = try s.evict("agent-1", "session-v2");
+    try testing.expectEqual(@as(u64, 2), c2.generation);
+    try testing.expectEqual(@as(u64, 0), c2.added + c2.removed);
+    try testing.expect(c2.changed >= 1); // session.bin
+    const m = try s.get("agent-1");
+    try testing.expectEqual(State.evicted, m.state);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const r = try s.resumeInstance(arena.allocator(), "agent-1");
+    try testing.expectEqual(@as(u64, 7), r.event_cursor);
+    try testing.expectEqual(@as(u64, 2), r.checkpoint_gen);
+    try testing.expectEqual(@as(u64, 256 << 20), r.memory_max);
+    try testing.expect(r.has_session);
+    try testing.expect(std.mem.endsWith(u8, r.workspace, "/instances/agent-1/workspace"));
+    try testing.expect(r.session_file[0] == '/');
+    try testing.expectEqual(State.active, m.state);
+    const sess = try s.readSession(testing.allocator, "agent-1");
+    defer testing.allocator.free(sess);
+    try testing.expectEqualStrings("session-v2", sess);
+    try testing.expectError(error.InvalidTransition, s.resumeInstance(arena.allocator(), "agent-1"));
+
+    try s.destroy("agent-1");
+    try testing.expect(!exists(s.inst, "agent-1"));
+    try testing.expectError(error.NotFound, s.get("agent-1"));
+    try testing.expectError(error.NotFound, s.destroy("agent-1"));
+}
+
+test "restart rebuilds the index from the journal" {
+    var td: TestDir = .{};
+    const dd = try td.make("restart");
+    defer td.remove();
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("a"));
+        _ = try s.create(mk("b"));
+        _ = try s.create(mk("c"));
+        try s.transition("a", .active);
+        try s.setPriority("a", 5);
+        try s.transition("b", .active);
+        _ = try s.evict("b", "sb");
+        try s.destroy("c");
+        // Plain transitions are buffered; close() syncs them.
+    }
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    try testing.expectEqual(@as(u32, 2), s.count());
+    const a = try s.get("a");
+    try testing.expectEqual(State.active, a.state);
+    try testing.expectEqual(@as(i8, 5), a.priority);
+    try testing.expect(a.last_active_ms > 0);
+    const b = try s.get("b");
+    try testing.expectEqual(State.evicted, b.state);
+    try testing.expectEqual(@as(u64, 1), b.checkpoint_gen);
+    try testing.expectError(error.NotFound, s.get("c"));
+    try testing.expectEqual(RepairStats{}, s.repair);
+}
+
+test "open repairs half-written state" {
+    var td: TestDir = .{};
+    const dd = try td.make("repair");
+    defer td.remove();
+    const io = testing.io;
+    {
+        var s = try Store.open(testing.allocator, io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("keep"));
+        _ = try s.create(mk("vanish"));
+        _ = try s.create(mk("nometa"));
+        // Crash leftovers.
+        try s.inst.createDirPath(io, ".new-half/workspace");
+        try s.inst.createDirPath(io, ".trash-old/upper");
+        try s.inst.writeFile(io, .{ .sub_path = "keep/meta.json.tmp", .data = "{" });
+        // Dir created and meta.json written, journal record lost.
+        try s.inst.createDirPath(io, "lost/workspace");
+        var lm = mk("lost");
+        lm.priority = 3;
+        const enc = try meta.encode(testing.allocator, &lm);
+        defer testing.allocator.free(enc);
+        try s.inst.writeFile(io, .{ .sub_path = "lost/meta.json", .data = enc });
+        // Junk dir with no meta, a deleted instance dir, a missing meta.json.
+        try s.inst.createDirPath(io, "junk/workspace");
+        try s.inst.deleteTree(io, "vanish");
+        try s.inst.deleteFile(io, "nometa/meta.json");
+        try s.inst.symLink(io, "/etc", "evil", .{});
+    }
+    var s = try Store.open(testing.allocator, io, dd, .{});
+    defer s.close();
+    try testing.expectEqual(@as(u32, 1), s.repair.half_created);
+    try testing.expectEqual(@as(u32, 1), s.repair.half_destroyed);
+    try testing.expectEqual(@as(u32, 1), s.repair.from_meta);
+    try testing.expectEqual(@as(u32, 1), s.repair.dropped);
+    try testing.expectEqual(@as(u32, 1), s.repair.orphaned);
+    try testing.expectEqual(@as(u32, 1), s.repair.meta_rewritten);
+    try testing.expectEqual(@as(u32, 1), s.repair.stray_links);
+    try testing.expect(!exists(s.inst, ".new-half"));
+    try testing.expect(!exists(s.inst, ".trash-old"));
+    try testing.expect(!exists(s.inst, "evil"));
+    try testing.expect(exists(Dir.cwd(), "/etc/hostname"));
+    try testing.expect(exists(s.inst, "nometa/meta.json"));
+    try testing.expectEqual(@as(i8, 3), (try s.get("lost")).priority);
+    try testing.expectError(error.NotFound, s.get("vanish"));
+    try testing.expectError(error.NotFound, s.get("junk"));
+    // .tmp swept lazily on next use of the instance.
+    _ = try s.checkpoint("keep", null, null);
+    try testing.expect(!exists(s.inst, "keep/meta.json.tmp"));
+    // The repair is itself durable: a second open finds nothing to fix.
+    s.close();
+    s = try Store.open(testing.allocator, io, dd, .{});
+    try testing.expectEqual(RepairStats{}, s.repair);
+    try testing.expectEqual(@as(u32, 3), s.count());
+}
+
+test "destroy refuses symlinks and escapes" {
+    var td: TestDir = .{};
+    const dd = try td.make("escape");
+    defer td.remove();
+    var outside: TestDir = .{};
+    const od = try outside.make("outside");
+    defer outside.remove();
+    const io = testing.io;
+    var o = try Dir.cwd().openDir(io, od, .{});
+    defer o.close(io);
+    try o.writeFile(io, .{ .sub_path = "precious", .data = "keep me" });
+
+    var s = try Store.open(testing.allocator, io, dd, .{});
+    defer s.close();
+    try testing.expectError(error.InvalidId, s.destroy("../outside"));
+    try testing.expectError(error.InvalidId, s.destroy("a/b"));
+    try testing.expectError(error.InvalidId, s.destroy(""));
+    try s.inst.symLink(io, od, "evil", .{});
+    try testing.expectError(error.PathEscape, s.destroy("evil"));
+    try testing.expectError(error.PathEscape, s.checkpoint("evil", null, null) catch |e| switch (e) {
+        error.NotFound => error.PathEscape, // not in the index: also refused
+        else => e,
+    });
+    // A symlink inside an instance is removed, not followed.
+    _ = try s.create(mk("box"));
+    try s.inst.symLink(io, od, "box/workspace/link", .{});
+    try s.destroy("box");
+    try testing.expect(exists(o, "precious"));
+}
+
+test "storage quota per instance and host" {
+    var td: TestDir = .{};
+    const dd = try td.make("quota");
+    defer td.remove();
+    var s = try Store.open(testing.allocator, testing.io, dd, .{ .host_storage_max = 300 * 1024 });
+    defer s.close();
+    var m = mk("q1");
+    m.storage_max = 200 * 1024;
+    _ = try s.create(m);
+    _ = try s.create(mk("q2"));
+    const io = testing.io;
+    const blob = try testing.allocator.alloc(u8, 150 * 1024);
+    defer testing.allocator.free(blob);
+    @memset(blob, 'z');
+    try s.inst.writeFile(io, .{ .sub_path = "q1/upper/f", .data = blob });
+    const q = try s.checkQuota("q1");
+    try testing.expect(q.used >= 150 * 1024);
+    try testing.expect(!q.over);
+    try s.inst.writeFile(io, .{ .sub_path = "q1/workspace/g", .data = blob });
+    try testing.expectError(error.QuotaExceeded, s.checkQuota("q1"));
+    try s.inst.deleteFile(io, "q1/workspace/g");
+    _ = try s.checkQuota("q1");
+    try s.inst.writeFile(io, .{ .sub_path = "q2/workspace/h", .data = blob });
+    const q2 = try s.quota("q2");
+    try testing.expect(q2.host_over); // 300 KiB+ across both
+    try testing.expect(!q2.over); // q2 storage_max 1 MiB
+    try testing.expect(try s.refreshUsage() >= 300 * 1024);
+}
+
+test "compaction keeps state and unconsumed events" {
+    var td: TestDir = .{};
+    const dd = try td.make("compact");
+    defer td.remove();
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("c1"));
+        try s.transition("c1", .active);
+        _ = try s.appendEvent("ev1");
+        const e2 = try s.appendEvent("ev2");
+        try s.setCursor("c1", e2);
+        try s.compact();
+        try s.transition("c1", .idle);
+    }
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    const m = try s.get("c1");
+    try testing.expectEqual(State.idle, m.state);
+    try testing.expectEqual(@as(u32, 1), s.count());
+    const Ev = struct {
+        n: u32 = 0,
+        pub fn onRecord(self: *@This(), r: journal.Record) void {
+            if (r.kind == .event) self.n += 1;
+        }
+    };
+    var ev: Ev = .{};
+    try s.j.replay(0, &ev);
+    try testing.expectEqual(@as(u32, 1), ev.n); // ev1 consumed and dropped
+}
