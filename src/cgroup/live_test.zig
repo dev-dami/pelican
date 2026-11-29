@@ -263,6 +263,72 @@ test "live root: soft update defers lowering memory.max" {
     done("soft-update-defers-lowering-memory-max");
 }
 
+test "live root: teardown without cgroup.kill kills a forking group and removes it" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    const g = try t.createInstance(a, "nokill");
+    // Nested group with a process, plus a parent that keeps forking.
+    const sub = try cg.createChild(a, io, g, "sub");
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "sleep 0.1; while :; do sleep 30 & sleep 0.01; done" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) child.kill(io);
+    try cg.addPid(sub, child.id.?);
+    cg.fs.sleepMs(300);
+    try cg.removeWaitWith(g, 5000, .{ .use_cgroup_kill = false });
+    try std.testing.expect(!cg.fs.exists(g.path, ""));
+    _ = try child.wait(io);
+    child.id = null;
+    done("teardown-without-cgroup-kill");
+}
+
+test "live root: freeze timeout thaws the group and returns Timeout" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    const g = try t.createInstance(a, "frz");
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "for i in 1 2 3 4 5 6 7 8; do (while :; do :; done) & done; wait" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) child.kill(io);
+    try cg.addPid(g, child.id.?);
+    cg.fs.sleepMs(100);
+    // A zero timeout cannot see 8 busy tasks frozen in the same instant.
+    var timeouts: u32 = 0;
+    var i: u32 = 0;
+    while (i < 20) : (i += 1) {
+        cg.freeze(g, 0) catch |e| switch (e) {
+            error.Timeout => {
+                timeouts += 1;
+                try expectFile(g.path, "cgroup.freeze", "0");
+                continue;
+            },
+            else => return e,
+        };
+        try cg.thaw(g, 2000);
+    }
+    try std.testing.expect(timeouts > 0);
+    try cg.removeWait(g, 5000);
+    _ = try child.wait(io);
+    child.id = null;
+    done("freeze-timeout-thaws");
+}
+
 test "live root: bad input is an error, not a panic" {
     const base = try rootOrSkip();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

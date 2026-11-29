@@ -627,20 +627,31 @@ fn eventsKey(g: Group, key: []const u8) Error!u64 {
     return parse.keyed(t, key) orelse error.InvalidFormat;
 }
 
+/// Monotonic milliseconds (CLOCK_MONOTONIC: immune to wall-clock jumps).
+fn nowMs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
+}
+
 fn waitEvent(g: Group, key: []const u8, want: u64, timeout_ms: u32) Error!void {
-    var waited: u32 = 0;
+    const deadline = nowMs() + timeout_ms;
     while (true) {
         if (try eventsKey(g, key) == want) return;
-        if (waited >= timeout_ms) return error.Timeout;
+        if (nowMs() >= deadline) return error.Timeout;
         fs.sleepMs(5);
-        waited += 5;
     }
 }
 
 /// Freeze every process in the group (Suspend level); waits until frozen.
+/// On timeout the freeze is undone (cgroup.freeze = 0) and Timeout is
+/// returned, so a failed freeze never leaves the group half-frozen.
 pub fn freeze(g: Group, timeout_ms: u32) Error!void {
     try writeE(g.path, "cgroup.freeze", "1");
-    try waitEvent(g, "frozen", 1, timeout_ms);
+    waitEvent(g, "frozen", 1, timeout_ms) catch |e| {
+        writeE(g.path, "cgroup.freeze", "0") catch {};
+        return e;
+    };
 }
 
 pub fn thaw(g: Group, timeout_ms: u32) Error!void {
@@ -657,48 +668,102 @@ pub fn killAll(g: Group) Error!void {
     try writeE(g.path, "cgroup.kill", "1");
 }
 
-/// Kill all, wait until empty (up to timeout_ms), remove descendants and
-/// the group. A missing group counts as removed. Never call it on the base
-/// or runtime group from the daemon: cgroup.kill would kill the caller too.
+pub const RemoveOptions = struct {
+    /// false forces the fallback (tests): SIGKILL each pid listed in
+    /// cgroup.procs of the group and every descendant.
+    use_cgroup_kill: bool = true,
+};
+
+/// Kill all, wait until empty, remove descendants and the group, retrying
+/// kill -> rmdir until the directory is gone or `timeout_ms` (monotonic
+/// clock) passes (Timeout). Kernels without cgroup.kill (< 5.14) get
+/// SIGKILL per pid. A missing group counts as removed.
+/// Never call it on the base or runtime group from the daemon: it would
+/// kill the caller too (`Tree.removeInstance` enforces this).
 pub fn removeWait(g: Group, timeout_ms: u32) Error!void {
-    if (!fs.exists(g.path, "")) return;
-    killAll(g) catch |e| switch (e) {
-        error.NotFound => return,
-        else => return e,
-    };
-    try waitEvent(g, "populated", 0, timeout_ms);
-    try rmTree(g.path);
+    return removeWaitWith(g, timeout_ms, .{});
 }
 
-fn rmTree(path: []const u8) Error!void {
+pub fn removeWaitWith(g: Group, timeout_ms: u32, opts: RemoveOptions) Error!void {
+    const deadline = nowMs() + timeout_ms;
+    var use_kill = opts.use_cgroup_kill;
+    while (fs.exists(g.path, "")) {
+        if (use_kill) {
+            killAll(g) catch |e| switch (e) {
+                // Dir present but no cgroup.kill: old kernel.
+                error.NotFound => use_kill = false,
+                else => return e,
+            };
+        }
+        if (!use_kill) try killPidsTree(g.path);
+        rmTreeOnce(g.path) catch |e| switch (e) {
+            error.Busy => {}, // tasks still exiting
+            else => return e,
+        };
+        if (!fs.exists(g.path, "")) return;
+        if (nowMs() >= deadline) return error.Timeout;
+        fs.sleepMs(5);
+    }
+}
+
+/// SIGKILL every pid in cgroup.procs of `path` and its descendants.
+fn killPidsTree(path: []const u8) Error!void {
     const Ctx = struct {
         parent: []const u8,
         fn each(c: @This(), child: []const u8) fs.Error!void {
             var pb: [fs.max_path]u8 = undefined;
-            const p = try fs.join(&pb, c.parent, child);
-            rmTree(p) catch |e| return switch (e) {
-                error.Timeout, error.InvalidFormat, error.OutOfMemory, error.NotImplemented, error.NoCgroup2, error.NotDelegated, error.InvalidId, error.ControllerUnavailable => error.Unexpected,
-                else => |x| x,
-            };
+            killPidsTree(try fs.join(&pb, c.parent, child)) catch |e| return toFs(e);
+        }
+    };
+    var b: [16 * 1024]u8 = undefined;
+    const listed = fs.read(path, "cgroup.procs", &b) catch |e| switch (e) {
+        error.NotFound => return,
+        // More pids than fit: kill what we read; the caller loops.
+        error.NoSpace => b[0..],
+        else => return fsE(@as(fs.Error!void, e)),
+    };
+    var it = std.mem.tokenizeScalar(u8, listed, '\n');
+    while (it.next()) |s| {
+        const pid = std.fmt.parseInt(linux.pid_t, s, 10) catch continue;
+        if (pid > 0) _ = linux.kill(pid, .KILL);
+    }
+    fsE(fs.eachSubdir(path, Ctx{ .parent = path }, Ctx.each)) catch |e| switch (e) {
+        error.NotFound => return,
+        else => return e,
+    };
+}
+
+fn toFs(e: Error) fs.Error {
+    return switch (e) {
+        error.AccessDenied => error.AccessDenied,
+        error.NotFound => error.NotFound,
+        error.Busy => error.Busy,
+        error.InvalidArgument => error.InvalidArgument,
+        error.Unsupported => error.Unsupported,
+        error.NameTooLong => error.NameTooLong,
+        error.NoSpace => error.NoSpace,
+        else => error.Unexpected,
+    };
+}
+
+/// One pass: rmdir descendants depth-first, then `path`. Busy if any is
+/// still populated. A missing dir counts as removed.
+fn rmTreeOnce(path: []const u8) Error!void {
+    const Ctx = struct {
+        parent: []const u8,
+        fn each(c: @This(), child: []const u8) fs.Error!void {
+            var pb: [fs.max_path]u8 = undefined;
+            rmTreeOnce(try fs.join(&pb, c.parent, child)) catch |e| return toFs(e);
         }
     };
     fsE(fs.eachSubdir(path, Ctx{ .parent = path }, Ctx.each)) catch |e| switch (e) {
         error.NotFound => return,
         else => return e,
     };
-    var tries: u32 = 0;
-    while (true) : (tries += 1) {
-        fs.rmdir(path) catch |e| switch (e) {
-            error.NotFound => return,
-            // Briefly busy right after the last task exits.
-            error.Busy => if (tries < 200) {
-                fs.sleepMs(5);
-                continue;
-            } else return error.Busy,
-            else => return e,
-        };
-        return;
-    }
+    fs.rmdir(path) catch |e| switch (e) {
+        error.NotFound => return,
+        else => return fsE(@as(fs.Error!void, e)),
+    };
 }
 
 // ---- Legacy entry points (pre-card signatures, kept for callers). ----
