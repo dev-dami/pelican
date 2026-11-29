@@ -13,15 +13,13 @@
 #   - it is owned by you and holds the .pelican-stage marker this script
 #     writes (release.sh drops the marker from tarballs).
 # A symlink (with or without a trailing slash) is never replaced, and an
-# out-dir that appears after these checks is never moved or deleted: the
-# final step claims the name with mkdir, which fails if anything is there.
+# out-dir that appears after these checks is never moved or deleted: both the
+# promotion and the rollback are no-replace renames (mv -T -n, which is
+# renameat2 RENAME_NOREPLACE), so they fail if anything is at the name.
 # The old tree waits in a backup dir until the new one is in place; if the
 # promotion fails it goes back, or, if the name was taken meanwhile, stays in
 # the backup dir named in the error.
-#
-# PELICAN_STAGE_HOOK (tests only): run as "$PELICAN_STAGE_HOOK <point> <out>"
-# at before-promote (status ignored) and promote (non-zero fails the
-# promotion), to inject races and failures.
+# No environment variable changes what this script does.
 set -euo pipefail
 umask 022
 usage() { echo "usage: $0 <pelican-binary> [--out] <out-dir>" >&2; exit 64; }
@@ -39,11 +37,13 @@ die() { echo "stage.sh: $*" >&2; exit 1; }
 [[ -f "$bin" ]] || die "no binary at $bin"
 [[ -n "$out" ]] || usage
 nl=$'\n'
-# A newline would cut the chain walk below short (read stops at it).
-[[ "$out" != *"$nl"* ]] || die "refusing out-dir with a newline in it"
 
 # Normalise: absolute, no trailing slashes, no . or .. components.
 [[ "$out" == /* ]] || out="$PWD/$out"
+# Checked after the $PWD join, so a newline in the current directory counts
+# too: a newline would cut the chain walk below short (read stops at it).
+[[ "$out" != *"$nl"* ]] || die "refusing out-dir with a newline in it"
+[[ "$out" == /* ]] || die "refusing out-dir $out: not an absolute path"
 while [[ "$out" == */ && "$out" != / ]]; do out="${out%/}"; done
 case "$out/" in
   / | */../* | */./*) die "refusing out-dir $out" ;;
@@ -103,7 +103,9 @@ elif [[ -e "$out" ]]; then
   existed=1
 fi
 
-stage_hook() { if [[ -n "${PELICAN_STAGE_HOOK:-}" ]]; then "$PELICAN_STAGE_HOOK" "$1" "$out"; fi; }
+# nr_rename SRC DST: rename SRC to DST only if nothing is at DST, in one
+# syscall. Older mv -n exits 0 when it skips, so success also needs SRC gone.
+nr_rename() { mv -T -n "$1" "$2" 2>/dev/null && [[ ! -e "$1" && ! -L "$1" ]]; }
 
 tmp="$(mktemp -d "$parent/.pelican-stage.XXXXXX")"
 backup="" promoted=0
@@ -114,7 +116,7 @@ cleanup() {
     rmdir "$backup" 2>/dev/null || true
   elif (( promoted )); then
     rm -rf "$backup"
-  elif [[ ! -e "$out" && ! -L "$out" ]] && mv -T "$backup/tree" "$out" 2>/dev/null; then
+  elif nr_rename "$backup/tree" "$out"; then
     rmdir "$backup" 2>/dev/null || true
     echo "stage.sh: put the old tree back at $out" >&2
   else
@@ -138,12 +140,9 @@ if (( existed )); then
   mv -T "$out" "$backup/tree" || die "cannot move $out aside"
   ours "$backup/tree" || die "refusing to replace $out: it changed during staging ($why)"
 fi
-stage_hook before-promote || true
-# Claim the name: mkdir fails if anything appeared there since the checks.
-mkdir "$out" 2>/dev/null || die "refusing $out: something appeared there during staging; left it alone"
-if ! stage_hook promote || ! mv -T "$tmp" "$out"; then
-  rmdir "$out" 2>/dev/null || true
-  die "could not move the new tree into $out"
+if [[ -e "$out" || -L "$out" ]]; then
+  die "refusing $out: something appeared there during staging; left it alone"
 fi
+nr_rename "$tmp" "$out" || die "could not move the new tree into $out (something there now is left alone)"
 promoted=1
 echo "$out"
