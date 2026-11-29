@@ -701,28 +701,62 @@ fn deepEql(a: anytype, b: @TypeOf(a)) bool {
 
 // ------------------------------------------------------------ files
 
-/// Write `data` to `path` atomically: temp file in the same directory,
-/// fsync, rename over the target, fsync the directory. Keeps the old mode.
-pub fn writeAtomic(io: std.Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+/// The file a write to `path` must replace: `path` itself, or the final
+/// target when `path` is a symlink (so the link survives). A dangling
+/// symlink is an error rather than silently becoming a regular file.
+fn writeTarget(io: std.Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
-    const dir = std.fs.path.dirname(path) orelse ".";
+    var lb: [std.fs.max_path_bytes]u8 = undefined;
+    _ = cwd.readLink(io, path, &lb) catch |e| switch (e) {
+        error.NotLink, error.FileNotFound => return path,
+        else => return e,
+    };
+    return cwd.realPathFileAlloc(io, path, arena) catch |e| switch (e) {
+        error.FileNotFound => error.DanglingSymlink,
+        else => e,
+    };
+}
+
+/// Write `data` to `path` atomically: temp file next to the real target,
+/// fsync, rename over it, fsync the directory. A symlinked `path` keeps its
+/// link: the target is replaced in its own directory. An existing file keeps
+/// its exact mode (fchmod, not umask-dependent) and, when run as root, its
+/// owner and group (fchown). A new file gets the default mode minus umask.
+pub fn writeAtomic(io: std.Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) !void {
+    const linux = std.os.linux;
+    const cwd = std.Io.Dir.cwd();
+    const target = try writeTarget(io, arena, path);
+    const dir = std.fs.path.dirname(target) orelse ".";
     try cwd.createDirPath(io, dir);
-    const perm: std.Io.File.Permissions = if (cwd.statFile(io, path, .{})) |st| st.permissions else |_| .default_file;
-    const tmp = try std.fmt.allocPrint(arena, "{s}.tmp.{d}", .{ path, std.os.linux.getpid() });
+    const target_z = try arena.dupeZ(u8, target);
+    var sx: linux.Statx = undefined;
+    const exists = switch (linux.errno(linux.statx(linux.AT.FDCWD, target_z, 0, .{ .MODE = true, .UID = true, .GID = true }, &sx))) {
+        .SUCCESS => true,
+        .NOENT => false,
+        else => return error.StatFailed,
+    };
+    const tmp = try std.fmt.allocPrint(arena, "{s}.tmp.{d}", .{ target, linux.getpid() });
     cwd.deleteFile(io, tmp) catch {};
-    const f = try cwd.createFile(io, tmp, .{ .exclusive = true, .permissions = perm });
+    const f = try cwd.createFile(io, tmp, .{ .exclusive = true });
     var ok = false;
     defer if (!ok) cwd.deleteFile(io, tmp) catch {};
     {
         defer f.close(io);
+        if (exists) {
+            // chown first: it clears set-id bits that fchmod then restores.
+            if (linux.geteuid() == 0 and linux.errno(linux.fchown(f.handle, sx.uid, sx.gid)) != .SUCCESS) return error.ChownFailed;
+            if (linux.errno(linux.fchmod(f.handle, sx.mode & 0o7777)) != .SUCCESS) return error.ChmodFailed;
+        }
         try f.writeStreamingAll(io, data);
         try f.sync(io);
     }
-    try std.Io.Dir.rename(cwd, tmp, cwd, path, io);
+    try std.Io.Dir.rename(cwd, tmp, cwd, target, io);
     ok = true;
-    const d = try cwd.openDir(io, dir, .{});
+    // iterate=true opens O_RDONLY; the default is O_PATH, where fsync fails
+    // with EBADF (the old code ignored that and never synced the directory).
+    const d = try cwd.openDir(io, dir, .{ .iterate = true });
     defer d.close(io);
-    _ = std.os.linux.fsync(d.handle);
+    if (linux.errno(linux.fsync(d.handle)) != .SUCCESS) return error.DirSyncFailed;
 }
 
 /// Commented default file written by `config init`. A test keeps it equal to
