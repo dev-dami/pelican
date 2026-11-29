@@ -11,6 +11,9 @@ const Ctx = @import("../ctx.zig").Ctx;
 const protocol = @import("../protocol/root.zig");
 const platform = @import("../platform/root.zig");
 const cli = @import("../cli/root.zig");
+const client = @import("../client/root.zig");
+const events = @import("../events/root.zig");
+const isolation = @import("../isolation/root.zig");
 
 pub const loop = @import("loop.zig");
 pub const backend = @import("backend.zig");
@@ -19,7 +22,6 @@ pub const modules = @import("modules.zig");
 pub const fsx = @import("fsx.zig");
 pub const rundir = @import("rundir.zig");
 pub const hostexec = @import("hostexec.zig");
-pub const cg = @import("cg.zig");
 
 pub const Options = struct {
     /// Override config dir (default: platform paths).
@@ -29,6 +31,8 @@ pub const Options = struct {
     foreground: bool = true,
     data_dir: ?[]const u8 = null,
     run_dir: ?[]const u8 = null,
+    /// Root: cgroup base path (`--cgroup-root`), verified by cgroup.probe.
+    cgroup_root: ?[]const u8 = null,
     /// Settings not (yet) in the config file; see modules.Settings.
     settings: modules.Settings = .{},
 };
@@ -41,7 +45,7 @@ pub const ready_timeout_ms: i64 = 10_000;
 pub const log_file = "pelican.log";
 
 /// Resolved daemon paths: flags > env (PELICAN_CONFIG_DIR, PELICAN_DATA_DIR,
-/// PELICAN_RUN_DIR, PELICAN_CGROUP_BASE) > platform defaults.
+/// PELICAN_RUN_DIR) > platform defaults.
 pub fn resolve(arena: std.mem.Allocator, env: *const std.process.Environ.Map, opts: Options) !modules.Paths {
     const base = try platform.resolvePaths(arena, platform.detectMode(), env);
     const run_dir = opts.run_dir orelse nonEmpty(env.get("PELICAN_RUN_DIR")) orelse base.run_dir;
@@ -50,7 +54,7 @@ pub fn resolve(arena: std.mem.Allocator, env: *const std.process.Environ.Map, op
         .data_dir = opts.data_dir orelse nonEmpty(env.get("PELICAN_DATA_DIR")) orelse base.data_dir,
         .run_dir = run_dir,
         .socket = try std.fs.path.join(arena, &.{ run_dir, platform.socket_name }),
-        .cgroup_base = nonEmpty(env.get("PELICAN_CGROUP_BASE")),
+        .cgroup_root = opts.cgroup_root,
     };
 }
 
@@ -78,6 +82,14 @@ pub fn run(ctx: *Ctx, opts: Options) Error!void {
 
 fn runChecked(ctx: *Ctx, opts: Options) !void {
     const a = ctx.arena;
+    // 1. Managed signals blocked first, while still single-threaded, so
+    // TERM/INT/HUP only ever reach the signalfd (children unblock them).
+    _ = events.fds.blockManagedSignals() catch |e| {
+        ctx.err.print("pelican daemon: {s}: signals must be blocked before any thread starts\n", .{@errorName(e)}) catch {};
+        return e;
+    };
+    // 2. Every instance costs fds (namespaces, pipes, pidfds).
+    const nofile = isolation.raiseNofile();
     const paths = try resolve(a, ctx.env, opts);
     const mode = platform.detectMode();
     // Nothing is created before this: without openat2 the workspace cannot
@@ -114,19 +126,20 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         if (try daemonize(ctx, paths, dfd, &ready_fd)) return; // parent: child is up
     }
 
-    // Signals go through a signalfd; the default actions must not fire.
-    var mask = linux.sigemptyset();
-    for ([_]linux.SIG{ .TERM, .INT, .HUP, .PIPE }) |s| linux.sigaddset(&mask, s);
-    _ = linux.sigprocmask(linux.SIG.BLOCK, &mask, null);
-    var sigs = linux.sigemptyset();
-    for ([_]linux.SIG{ .TERM, .INT, .HUP }) |s| linux.sigaddset(&sigs, s);
-    const sfd_r = linux.signalfd(-1, &sigs, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC);
-    if (linux.errno(sfd_r) != .SUCCESS) return error.SignalFdFailed;
-    const sfd: i32 = @intCast(sfd_r);
+    // SIGPIPE: a peer closing mid-write must not kill the daemon.
+    var pipe_mask = linux.sigemptyset();
+    linux.sigaddset(&pipe_mask, .PIPE);
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &pipe_mask, null);
+    // The signalfd takes the same set blockManagedSignals blocked.
+    const sfd = try events.fds.signalFd(&events.fds.managed_signals);
     defer _ = linux.close(sfd);
 
-    // Wiring: config -> cgroup base -> registry/journal replay -> governor -> actions.
-    const mods = try modules.Modules.init(ctx.gpa, ctx.io, paths, mode, ctx.err, opts.settings);
+    // 3-8. config (trusted chain) -> store (lock + replay) -> cgroup tree
+    // (probe, setup, moveSelfToRuntime) -> images -> governor -> actions.
+    var settings = opts.settings;
+    if (paths.cgroup_root == null and mode == .root and nonEmpty(ctx.env.get("INVOCATION_ID")) != null and settings.cgroup_mode == null)
+        settings.cgroup_mode = .delegated; // systemd unit with Delegate=yes
+    const mods = try modules.Modules.init(ctx.gpa, ctx.io, paths, mode, ctx.err, settings);
     defer mods.deinit();
 
     // Socket: 0660 + group pelican (root, if the group exists) or 0600.
@@ -162,13 +175,29 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         .socket_path = paths.socket,
     });
     defer srv.deinit();
-    logLine(ctx.err, "listening on {s} (mode {s}, pid {d}, socket {o})", .{ paths.socket, @tagName(mode), linux.getpid(), sock_mode });
+    logLine(ctx.err, "listening on {s} (mode {s}, rung {s}, pid {d}, socket {o}, nofile {d})", .{ paths.socket, @tagName(mode), if (mods.rung) |r| @tagName(r) else "unknown", linux.getpid(), sock_mode, nofile });
+    notifyReady(ctx.env);
     if (ready_fd >= 0) {
         _ = linux.write(ready_fd, "1", 1);
         _ = linux.close(ready_fd);
         ready_fd = -1;
     }
     try srv.run();
+}
+
+/// sd_notify READY=1 when started by systemd (Type=notify).
+fn notifyReady(env: *const std.process.Environ.Map) void {
+    const path = nonEmpty(env.get("NOTIFY_SOCKET")) orelse return;
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len >= addr.path.len) return;
+    @memcpy(addr.path[0..path.len], path);
+    if (path[0] == '@') addr.path[0] = 0; // abstract namespace
+    const fd_r = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(fd_r) != .SUCCESS) return;
+    const fd: i32 = @intCast(fd_r);
+    defer _ = linux.close(fd);
+    const msg = "READY=1";
+    _ = linux.sendto(fd, msg, msg.len, 0, @ptrCast(&addr), @intCast(@offsetOf(linux.sockaddr.un, "path") + path.len));
 }
 
 fn sockAddr(path: []const u8) !linux.sockaddr.un {
@@ -306,15 +335,19 @@ pub fn handle(arena: std.mem.Allocator, req: protocol.Request) Error!protocol.Re
 }
 
 const usage =
-    \\usage: pelican daemon [--foreground] [--config-dir D] [--data-dir D] [--run-dir D]
+    \\usage: pelican daemon [--foreground] [--config-dir D] [--data-dir D] [--run-dir D] [--cgroup-root P]
+    \\       pelican daemon stop
     \\  Without --foreground, forks, waits for the socket, and returns.
-    \\  Env overrides: PELICAN_CONFIG_DIR PELICAN_DATA_DIR PELICAN_RUN_DIR PELICAN_CGROUP_BASE
+    \\  --cgroup-root (root only): cgroup base, default /sys/fs/cgroup/pelican
+    \\  (under systemd: the unit's delegated cgroup).
+    \\  Env overrides: PELICAN_CONFIG_DIR PELICAN_DATA_DIR PELICAN_RUN_DIR
     \\
 ;
 
 /// `pelican daemon [--foreground] [--config-dir DIR] [--data-dir DIR] [--run-dir DIR]`.
 pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var opts: Options = .{ .foreground = false };
+    if (args.len >= 1 and std.mem.eql(u8, args[0], "stop")) return client.cmd(ctx, .shutdown, args[1..]);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -323,6 +356,13 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             try ctx.out.writeAll(usage);
             return 0;
+        } else if (std.mem.eql(u8, arg, "--cgroup-root")) {
+            if (i + 1 >= args.len) {
+                try ctx.err.print("pelican daemon: {s} needs a value\n{s}", .{ arg, usage });
+                return 64;
+            }
+            i += 1;
+            opts.cgroup_root = args[i];
         } else if (std.mem.eql(u8, arg, "--config-dir") or std.mem.eql(u8, arg, "--data-dir") or std.mem.eql(u8, arg, "--run-dir")) {
             if (i + 1 >= args.len) {
                 try ctx.err.print("pelican daemon: {s} needs a value\n{s}", .{ arg, usage });
