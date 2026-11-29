@@ -502,7 +502,8 @@ pub fn killAll(g: Group) Error!void {
 }
 
 /// Kill all, wait until empty (up to timeout_ms), remove descendants and
-/// the group. A missing group counts as removed.
+/// the group. A missing group counts as removed. Never call it on the base
+/// or runtime group from the daemon: cgroup.kill would kill the caller too.
 pub fn removeWait(g: Group, timeout_ms: u32) Error!void {
     if (!fs.exists(g.path, "")) return;
     killAll(g) catch |e| switch (e) {
