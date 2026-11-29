@@ -107,6 +107,43 @@ out="$("$P" config get --config "$warn" host.memory 2>"$tmp/err")"
 [[ "$out" == "6GiB" ]] || fail "warned file value"
 grep -q "warning: $warn:2:1: unknown key 'host.memroy'" "$tmp/err" || fail "warning text: $(cat "$tmp/err")"
 
+# Inline tables parse (c9 writes env = { ... }); a [host.future]-only file
+# gets a real [host] header on set.
+inl="$tmp/inline.toml"
+printf 'host = { cpu = 2, memory = "8GiB" }\n' >"$inl"
+[[ "$("$P" config get --config "$inl" host.memory)" == "8GiB" ]] || fail "inline table get"
+printf '[host.future]\nx = 1\n' >"$inl"
+"$P" config set --config "$inl" host.cpu 2 2>/dev/null
+grep -q '^\[host\]$' "$inl" || fail "implicit [host] header: $(cat "$inl")"
+[[ "$("$P" config get --config "$inl" host.cpu 2>/dev/null)" == "2.0" ]] || fail "implicit table round trip"
+
+# Trusted path chain (root): no writes through symlinks or untrusted dirs.
+if [[ "$(id -u)" -eq 0 ]]; then
+  victim="$(mktemp "$tmp/victim.XXXXXX")" # stand-in for an /etc file
+  echo 'secret' >"$victim"
+  ln -s "$victim" "$tmp/link.toml"
+  if "$P" config set --config "$tmp/link.toml" host.cpu 2 2>"$tmp/err"; then fail "root wrote through a symlink"; fi
+  grep -q 'will not write through symlinks' "$tmp/err" || fail "symlink message: $(cat "$tmp/err")"
+  [[ "$(cat "$victim")" == "secret" && -L "$tmp/link.toml" ]] || fail "symlink target changed"
+  if "$P" config init --config "$tmp/link.toml" --force 2>/dev/null; then fail "init wrote through a symlink"; fi
+  [[ "$(cat "$victim")" == "secret" ]] || fail "init changed symlink target"
+  mkdir "$tmp/nobody"
+  chown 65534:65534 "$tmp/nobody"
+  if "$P" config set --config "$tmp/nobody/pelican.toml" host.cpu 2 2>"$tmp/err"; then fail "root wrote in a uid 65534 dir"; fi
+  grep -q "nobody is not trusted (owner uid 65534" "$tmp/err" || fail "untrusted dir message: $(cat "$tmp/err")"
+  [[ -z "$(ls -A "$tmp/nobody")" ]] || fail "files created in the untrusted dir"
+  ln -s "$tmp/etc" "$tmp/etclink"
+  if "$P" config set --config "$tmp/etclink/pelican.toml" host.cpu 2 2>"$tmp/err"; then fail "root wrote via a symlinked dir"; fi
+  grep -q 'is a symlink; config writes need a path of real directories' "$tmp/err" || fail "symlinked dir message: $(cat "$tmp/err")"
+  # A pre-planted lock that is not ours is refused.
+  mkdir "$tmp/lk"
+  touch "$tmp/lk/pelican.toml.lock"
+  chown 65534 "$tmp/lk/pelican.toml.lock"
+  if "$P" config set --config "$tmp/lk/pelican.toml" host.cpu 2 2>"$tmp/err"; then fail "accepted a foreign lock file"; fi
+  grep -q 'refusing lock file' "$tmp/err" || fail "lock message: $(cat "$tmp/err")"
+fi
+ls "$tmp" "$tmp/etc" | grep -q '\.tmp\.' && fail "temp file left behind"
+
 # Rootless: the default location is $XDG_CONFIG_HOME/pelican/pelican.toml.
 if [[ "$(id -u)" -eq 0 ]] && command -v useradd >/dev/null && command -v runuser >/dev/null; then
   id "$user" >/dev/null 2>&1 && fail "temp user $user already exists (not ours; left untouched)"
@@ -123,6 +160,11 @@ grep -q "xdg/pelican/pelican.toml: instance.memory_max (4GiB) exceeds the host b
   [[ -f "$tmp/home/xdg/pelican/pelican.toml" ]] || fail "rootless file not at XDG path"
   [[ "$(stat -c %U "$tmp/home/xdg/pelican/pelican.toml")" == "$user" ]] || fail "rootless file owner"
   [[ "$(as_user config get security.network)" == "allow" ]] || fail "rootless get"
+  # Without root a symlinked config is followed and the link kept.
+  runuser -u "$user" -- sh -c "mkdir -p '$tmp/home/dots' && echo '[host]' >'$tmp/home/dots/p.toml' && ln -s '$tmp/home/dots/p.toml' '$tmp/home/xdg/linked.toml'"
+  runuser -u "$user" -- env -i HOME="$tmp/home" "$tmp/bin/pelican" config set --config "$tmp/home/xdg/linked.toml" host.cpu 2
+  [[ -L "$tmp/home/xdg/linked.toml" ]] || fail "rootless: symlink replaced"
+  grep -q '^cpu = 2.0$' "$tmp/home/dots/p.toml" || fail "rootless: symlink target not written"
   userdel "$user"
   user_created=0
   id "$user" >/dev/null 2>&1 && fail "temp user not removed"
