@@ -144,12 +144,13 @@ test "open repairs half-written state" {
     try testing.expectEqual(@as(u32, 1), s.repair.from_meta);
     try testing.expectEqual(@as(u32, 1), s.repair.dropped);
     try testing.expectEqual(@as(u32, 1), s.repair.orphaned);
-    try testing.expectEqual(@as(u32, 1), s.repair.meta_rewritten);
     try testing.expectEqual(@as(u32, 1), s.repair.stray_links);
     try testing.expect(!exists(s.inst, ".new-half"));
     try testing.expect(!exists(s.inst, ".trash-old"));
     try testing.expect(!exists(s.inst, "evil"));
     try testing.expect(exists(Dir.cwd(), "/etc/hostname"));
+    try testing.expect(!exists(s.inst, "nometa/meta.json"));
+    _ = try s.checkpoint("nometa", null, null); // rewritten lazily
     try testing.expect(exists(s.inst, "nometa/meta.json"));
     try testing.expectEqual(@as(i8, 3), (try s.get("lost")).priority);
     try testing.expectError(error.NotFound, s.get("vanish"));
