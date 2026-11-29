@@ -11,10 +11,13 @@ T="$(mktemp -d /tmp/pelican-c10-XXXXXX)"
 chmod 755 "$T"
 SD_CREATED=0 SDNAME=
 cleanup() {
-  # Only a transient unit this run created (section 5) is touched.
+  # Only a transient unit this run created (section 5) is touched: its unit
+  # file and its drop-in dir, both under /run/systemd/system.
   if [[ "$SD_CREATED" == 1 && -n "$SDNAME" ]]; then
     systemctl disable --runtime --now "$SDNAME.service" >/dev/null 2>&1 || true
+    systemctl kill --signal=KILL "$SDNAME.service" >/dev/null 2>&1 || true
     rm -f "/run/systemd/system/$SDNAME.service"
+    rm -rf "/run/systemd/system/$SDNAME.service.d"
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl reset-failed "$SDNAME.service" >/dev/null 2>&1 || true
   fi
@@ -337,25 +340,81 @@ grep -q 'start ignored for a staged install' "$T/log" || fail "staged --start: n
 inst --prefix "$R" --uninstall --purge
 if [[ -d /run/systemd/system ]] && systemctl show-environment >/dev/null 2>&1; then
   SDNAME="pelican-e2e-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
-  if [[ -e "/run/systemd/system/$SDNAME.service" || -e "/etc/systemd/system/$SDNAME.service" ]]; then
-    fail "unit name $SDNAME already taken"
-  fi
+  for p in "/run/systemd/system/$SDNAME.service" "/run/systemd/system/$SDNAME.service.d" "/etc/systemd/system/$SDNAME.service"; do
+    [[ ! -e "$p" ]] || fail "unit name $SDNAME already taken ($p)"
+  done
   SD_CREATED=1
   R="$T/sd"
-  # The daemon is still a stub that exits 2, so the unit cannot stay up:
-  # the installer must poll, see that, and exit non-zero.
-  if PELICAN_START_WAIT=12 sh "$T/pkg/install.sh" --prefix "$R" --unit-name "$SDNAME" --runtime-unit --start >"$T/log" 2>&1; then
+  # Isolation from live state. The real daemon never runs here: --binary is
+  # a stand-in script that only records each exec in $T/sd-ran (its pid and
+  # argv) and then exits 3 or stays up, as $T/sd-mode says. A drop-in this
+  # test owns strips the unit's shared state: no RuntimeDirectory=pelican,
+  # StateDirectory=pelican or ConfigurationDirectory=pelican (systemd would
+  # create or chown /run, /var/lib and /etc/pelican), no Group=pelican, and
+  # PrivateTmp=no so the staged binary under /tmp is reachable at all.
+  live_state() { local d; for d in /run/pelican /var/lib/pelican /etc/pelican; do
+    if [[ -e "$d" ]]; then stat -c "%n %i %U:%G %a %Y" "$d"; else echo "$d absent"; fi; done; }
+  live_before="$(live_state)"
+  cat >"$T/sd-bin" <<EOF
+#!/bin/sh
+case "\$1" in version) echo "pelican 0.0.0-e2e"; exit 0 ;; esac
+echo "\$\$ \$*" >>"$T/sd-ran"
+[ "\$(cat "$T/sd-mode")" = stay ] && exec sleep 600
+exit 3
+EOF
+  chmod 0755 "$T/sd-bin"
+  mkdir "/run/systemd/system/$SDNAME.service.d"
+  cat >"/run/systemd/system/$SDNAME.service.d/e2e-isolation.conf" <<EOF
+[Service]
+RuntimeDirectory=
+StateDirectory=
+ConfigurationDirectory=
+Group=root
+PrivateTmp=no
+EOF
+  sdinst() { sh "$T/pkg/install.sh" --prefix "$R" --binary "$T/sd-bin" --unit-name "$SDNAME" --runtime-unit "$@" >"$T/log" 2>&1; }
+  waitfor() { local i; for i in $(seq 100); do if eval "$1"; then return 0; fi; sleep 0.2; done; return 1; }
+
+  # A unit whose daemon exits: the installer polls, sees it, exits non-zero,
+  # and the exec really happened (not a 203/EXEC or a group error).
+  echo exit >"$T/sd-mode"
+  if PELICAN_START_WAIT=12 sdinst --start; then
     fail "systemd --start: a unit that cannot run was reported as started: $(cat "$T/log")"
   fi
   grep -q "$SDNAME.service did not stay running" "$T/log" || fail "systemd --start: failure not explained: $(cat "$T/log")"
   [[ -f "/run/systemd/system/$SDNAME.service" ]] || fail "systemd --start: runtime unit not installed"
+  grep -q " daemon --foreground$" "$T/sd-ran" 2>/dev/null \
+    || fail "systemd --start: the unit's ExecStart never ran: $(systemctl status "$SDNAME.service" 2>&1 | tail -n 5)"
   inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall --purge
+
+  # A unit that stays up: --start succeeds; an upgrade try-restarts it (a new
+  # exec, new pid); uninstall stops it and the process is gone.
+  : >"$T/sd-ran"; echo stay >"$T/sd-mode"
+  PELICAN_START_SETTLE=1 sdinst --start || fail "systemd --start: a running unit was reported as failed: $(cat "$T/log")"
+  grep -q "$SDNAME.service is enabled and active" "$T/log" || fail "systemd --start: success not reported"
+  pid1="$(sed -n '1s/ .*//p' "$T/sd-ran")"
+  [[ -n "$pid1" ]] && kill -0 "$pid1" 2>/dev/null || fail "systemd --start: daemon stand-in not running"
+  echo "# upgraded" >>"$T/sd-bin"
+  sdinst || fail "systemd upgrade: install failed: $(cat "$T/log")"
+  grep -q "restarted $SDNAME.service if it was running" "$T/log" || fail "systemd upgrade: no try-restart: $(cat "$T/log")"
+  waitfor '[[ "$(wc -l <"$T/sd-ran")" -ge 2 ]]' || fail "systemd upgrade: try-restart did not exec the new binary: $(cat "$T/sd-ran")"
+  pid2="$(sed -n '2s/ .*//p' "$T/sd-ran")"
+  [[ "$pid2" != "$pid1" ]] && ! kill -0 "$pid1" 2>/dev/null || fail "systemd upgrade: old process survived the restart"
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall --purge
+
+  # Teardown: unit file, links and loaded unit gone; no process survived;
+  # the live pelican dirs are exactly as before.
+  waitfor '! kill -0 "$pid2" 2>/dev/null' || fail "systemd: uninstall left the daemon stand-in running (pid $pid2)"
+  ! pgrep -f "$T/sd-bin" >/dev/null || fail "systemd: stand-in processes survived: $(pgrep -af "$T/sd-bin")"
   [[ ! -e "/run/systemd/system/$SDNAME.service" ]] || fail "systemd: uninstall left the runtime unit"
+  rm -rf "/run/systemd/system/$SDNAME.service.d"
+  systemctl daemon-reload
   [[ -z "$(find /run/systemd/system /etc/systemd/system -name "$SDNAME*" 2>/dev/null)" ]] \
     || fail "systemd: uninstall left links: $(find /run/systemd/system /etc/systemd/system -name "$SDNAME*")"
   [[ -z "$(systemctl list-units --all --no-legend "$SDNAME.service" 2>/dev/null)" ]] \
     || fail "systemd: unit still loaded: $(systemctl list-units --all --no-legend "$SDNAME.service")"
   [[ -z "$(left "$R")" ]] || fail "systemd: purge left: $(left "$R")"
+  [[ "$(live_state)" == "$live_before" ]] || fail "systemd: live pelican dirs changed: before: $live_before after: $(live_state)"
   SD_CREATED=0
 else
   echo "[untested] --start against real systemd: no usable system manager here"
