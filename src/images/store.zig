@@ -18,10 +18,13 @@ pub const max_name_len = 63;
 pub const staging_prefix = ".staging-";
 pub const lock_name = ".lock";
 
-/// Exclusive flock on `<data_dir>/images/.lock`. `dir` is the images dir.
+/// flock on `<data_dir>/images/.lock`. `dir` is the pinned images dir fd:
+/// staging, publish and rm are relative to it.
 pub const Lock = struct {
     fd: fsx.Fd,
     dir: fsx.Fd,
+    /// Stale staging dirs that could not be removed (exclusive lock only).
+    warning: ?[]const u8 = null,
 
     pub fn release(self: *Lock) void {
         fsx.close(self.dir);
@@ -29,29 +32,93 @@ pub const Lock = struct {
     }
 };
 
-/// Take the store lock (blocking) and clean stale staging dirs.
+pub const LockMode = enum { exclusive, shared };
+
+pub const LockError = error{
+    /// images/ is not owned by us or is group/other-writable.
+    UntrustedStore,
+    /// images/.lock is not a regular 0600 file with one link owned by us.
+    UntrustedLock,
+};
+
+/// Take the exclusive store lock (blocking) and clean stale staging dirs.
 pub fn lock(arena: std.mem.Allocator, io: Io, data_dir: []const u8) !Lock {
+    return lockMode(arena, io, data_dir, .exclusive);
+}
+
+/// Take the store lock. The images dir is opened with no symlink in its
+/// realpath, must be owned by us and not group/other-writable, and stays
+/// pinned as `Lock.dir`. `.lock` is opened O_NOFOLLOW relative to it and
+/// must be a regular file, nlink 1, owned by us, mode 0600.
+pub fn lockMode(arena: std.mem.Allocator, io: Io, data_dir: []const u8, mode: LockMode) !Lock {
     const root = try imagesDir(arena, data_dir);
     try Dir.cwd().createDirPath(io, root);
-    var d = try Dir.cwd().openDir(io, root, .{ .iterate = true });
-    const dir = d.handle;
+    const real = try Dir.cwd().realPathFileAlloc(io, root, arena);
+    const dir = try fsx.openNoLinks(real, true);
     errdefer fsx.close(dir);
+    const dst = try fsx.fstat(dir);
+    if (!dst.isDir() or dst.uid != std.os.linux.geteuid() or dst.mode & 0o022 != 0) return error.UntrustedStore;
     const fd = try openLockFile(dir);
     errdefer fsx.close(fd);
-    try fsx.flockEx(fd);
+    switch (mode) {
+        .exclusive => try fsx.flockEx(fd),
+        .shared => try fsx.flockSh(fd),
+    }
+    var l: Lock = .{ .fd = fd, .dir = dir };
+    if (mode == .shared) return l;
+    var failed: std.ArrayList(u8) = .empty;
     for (try fsx.listDir(arena, dir)) |n| {
         if (!std.mem.startsWith(u8, n, staging_prefix) and !std.mem.startsWith(u8, n, ".tmp-")) continue;
-        d.deleteTree(io, n) catch {};
+        fsx.deleteTreeAt(arena, dir, n) catch |e| {
+            if (failed.items.len < 512) try failed.print(arena, "{s}{s}/{s} ({s})", .{ if (failed.items.len == 0) "" else ", ", real, n, @errorName(e) });
+        };
     }
-    return .{ .fd = fd, .dir = dir };
+    if (failed.items.len > 0) l.warning = try std.fmt.allocPrint(arena, "cannot remove stale staging dir(s): {s}", .{failed.items});
+    return l;
 }
 
 fn openLockFile(dir: fsx.Fd) !fsx.Fd {
-    const f = fsx.createExcl(dir, lock_name, 0o600) catch |e| switch (e) {
-        error.Exists => return fsx.openFileAt(dir, lock_name),
-        else => return e,
+    const fd = blk: {
+        const f = fsx.createExcl(dir, lock_name, 0o600) catch |e| switch (e) {
+            error.Exists => break :blk try fsx.openFileAt(dir, lock_name), // O_NOFOLLOW
+            else => return e,
+        };
+        fsx.fchmod(f, 0o600) catch {}; // umask-proof
+        break :blk f;
     };
-    return f;
+    errdefer fsx.close(fd);
+    const st = try fsx.fstat(fd);
+    if (!st.isReg() or st.nlink != 1 or st.uid != std.os.linux.geteuid() or st.mode & 0o7777 != 0o600) return error.UntrustedLock;
+    return fd;
+}
+
+/// A held reference to an image for instance creation (c4). While held,
+/// the store is locked shared: no build publishes and no rm runs. The
+/// caller writes its durable reference (instances/<id>/meta.json naming
+/// the image) before `release`; rm takes the lock exclusively and scans
+/// references under it, so it either sees that meta.json or ran first (and
+/// then acquireRef fails with NotFound).
+pub const Ref = struct {
+    lock: Lock,
+    name: []const u8,
+    manifest: Manifest,
+    layers: Layers,
+
+    pub fn release(self: *Ref) void {
+        self.lock.release();
+    }
+};
+
+/// Lock the store shared and check `name` exists with every layer present.
+/// Do not build or rm images (exclusive lock) from the same process while
+/// holding a Ref: that would deadlock.
+pub fn acquireRef(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8) !Ref {
+    if (!validName(name)) return error.InvalidName;
+    var l = try lockMode(arena, io, data_dir, .shared);
+    errdefer l.release();
+    const m = try readManifest(arena, io, data_dir, name);
+    const lay = try layersFor(arena, io, data_dir, name);
+    return .{ .lock = l, .name = name, .manifest = m, .layers = lay };
 }
 
 /// A read-only bind mount from the host into the rootfs. Always read-only.
@@ -91,6 +158,70 @@ pub const Layers = struct {
     lower: []const []const u8,
     binds: []const Bind,
 };
+
+/// Mount flags for a bind. Every pelican bind is read-only, nosuid, nodev.
+pub const BindFlags = struct {
+    readonly: bool = true,
+    nosuid: bool = true,
+    nodev: bool = true,
+};
+
+/// A bind ready for isolation to mount (see `openBinds`).
+pub const OpenBind = struct {
+    /// O_PATH|O_NOFOLLOW fd of the host source, opened component by
+    /// component with no symlink and fstat-checked (dir, or regular file
+    /// when `file`). Privileged callers also get a trusted chain: every
+    /// component root-owned and not group/other-writable.
+    src_fd: fsx.Fd,
+    /// For messages only; never re-resolve it.
+    src: []const u8,
+    /// Destination relative to the merged root ("usr/lib/x"), no "..".
+    dst_rel: []const u8,
+    file: bool,
+    flags: BindFlags = .{},
+};
+
+pub const OpenBindError = error{ BadBind, BindSourceMismatch } || fsx.Error || error{OutOfMemory};
+
+/// Open and validate every bind source. On error, fds opened so far are
+/// closed and `failed` (if given) names the bad entry.
+pub fn openBinds(arena: std.mem.Allocator, binds: []const Bind, failed: ?*[]const u8) OpenBindError![]OpenBind {
+    const out = try arena.alloc(OpenBind, binds.len);
+    var n: usize = 0;
+    errdefer closeBinds(out[0..n]);
+    const privileged = std.os.linux.geteuid() == 0;
+    for (binds) |b| {
+        if (failed) |f| f.* = b.src;
+        if (!validAbs(b.src) or !validAbs(b.dst) or std.mem.eql(u8, b.dst, "/")) return error.BadBind;
+        const fd = try fsx.openTrusted(b.src, .path, privileged);
+        const st = fsx.fstat(fd) catch |e| {
+            fsx.close(fd);
+            return e;
+        };
+        if (if (b.file) !st.isReg() else !st.isDir()) {
+            fsx.close(fd);
+            return error.BindSourceMismatch;
+        }
+        out[n] = .{ .src_fd = fd, .src = b.src, .dst_rel = std.mem.trimStart(u8, b.dst, "/"), .file = b.file };
+        n += 1;
+    }
+    return out;
+}
+
+pub fn closeBinds(list: []const OpenBind) void {
+    for (list) |b| fsx.close(b.src_fd);
+}
+
+/// Absolute, every component valid (no "", ".", "..").
+fn validAbs(p: []const u8) bool {
+    if (p.len == 0 or p[0] != '/') return false;
+    var it = std.mem.splitScalar(u8, p[1..], '/');
+    while (it.next()) |c| {
+        if (c.len == 0 and p.len == 1) return true;
+        if (!fsx.validComponent(c)) return false;
+    }
+    return true;
+}
 
 pub fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name_len) return false;
@@ -221,19 +352,20 @@ pub const RemoveResult = union(enum) {
 /// Delete an image unless an instance or another image uses it. Holds the
 /// store lock; the image dir is first renamed aside so a crash mid-delete
 /// leaves only a stale staging dir, never a half image.
-pub fn remove(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8, users: Users) !RemoveResult {
+/// `warning` (optional) receives stale-cleanup failures from the lock.
+pub fn remove(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8, users: Users, warning: ?*?[]const u8) !RemoveResult {
     if (!validName(name)) return error.InvalidName;
     var l = try lock(arena, io, data_dir);
     defer l.release();
+    if (warning) |w| w.* = l.warning;
     if (!exists(io, arena, data_dir, name)) return error.NotFound;
     const u = try users.usersOf(users.ptr, arena, name);
     if (u.len > 0) return .{ .in_use = u };
     const deps = try dependents(arena, io, data_dir, name);
     if (deps.len > 0) return .{ .has_dependents = deps };
-    const p = try imageDir(arena, data_dir, name);
-    const aside = try std.fmt.allocPrint(arena, "{s}/{s}rm-{s}-{d}", .{ try imagesDir(arena, data_dir), staging_prefix, name, std.os.linux.getpid() });
-    try fsx.renameNoReplace(p, aside);
-    try Dir.cwd().deleteTree(io, aside);
+    const aside = try std.fmt.allocPrint(arena, "{s}rm-{s}-{d}", .{ staging_prefix, name, std.os.linux.getpid() });
+    try fsx.renameNoReplaceAt(l.dir, name, l.dir, aside);
+    try fsx.deleteTreeAt(arena, l.dir, aside);
     return .removed;
 }
 

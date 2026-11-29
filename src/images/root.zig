@@ -20,6 +20,9 @@ pub const Bind = store.Bind;
 pub const Manifest = store.Manifest;
 pub const Layers = store.Layers;
 pub const Users = store.Users;
+pub const Ref = store.Ref;
+pub const OpenBind = store.OpenBind;
+pub const BindFlags = store.BindFlags;
 pub const Options = builder.Options;
 pub const Diag = builder.Diag;
 
@@ -129,6 +132,39 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) Error![]
 pub fn layersFor(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8) Error!Layers {
     return store.layersFor(arena, io, data_dir, name);
 }
+
+/// Hold a reference to image `name` while creating an instance (c4).
+/// Locks `<data_dir>/images/.lock` shared and checks the image and all its
+/// layers exist. While the Ref is held, write the instance's durable
+/// reference (instances/<id>/meta.json with `"image": name`), then call
+/// `Ref.release()`. rm locks exclusively and re-scans meta.json under the
+/// lock, so it can never delete an image between the check and the write.
+pub fn acquireRef(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8) !Ref {
+    return store.acquireRef(arena, io, data_dir, name);
+}
+
+/// `layersFor` plus every bind opened for mounting (isolation, c3/c6).
+/// Contract for each `OpenBind`:
+/// - `src_fd` is O_PATH|O_NOFOLLOW, opened from "/" one component at a time
+///   with no symlink anywhere and fstat-checked (dir, or regular file when
+///   `file`); as root every component is root-owned and not
+///   group/other-writable. Mount FROM THIS FD (open_tree(src_fd, "",
+///   OPEN_TREE_CLONE|AT_EMPTY_PATH) + move_mount, or mount(2) with source
+///   "/proc/self/fd/<src_fd>"); never re-resolve `src`.
+/// - `dst_rel` is relative to the merged root. Resolve it with
+///   openat2(root_fd, dst_rel, O_PATH|O_NOFOLLOW, RESOLVE_IN_ROOT|
+///   RESOLVE_NO_MAGICLINKS) and mount ONTO that fd (move_mount with
+///   MOVE_MOUNT_T_EMPTY_PATH, or target "/proc/self/fd/<dst_fd>"). Never
+///   join it onto a host path: an instance-writable upper could make a
+///   component a symlink to a host dir.
+/// - `flags`: always readonly+nosuid+nodev (mount_setattr, or remount).
+/// - Mount in list order; `closeBinds` when done.
+pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8, failed: ?*[]const u8) !struct { lower: []const []const u8, binds: []OpenBind } {
+    const l = try store.layersFor(arena, io, data_dir, name);
+    return .{ .lower = l.lower, .binds = try store.openBinds(arena, l.binds, failed) };
+}
+
+pub const closeBinds = store.closeBinds;
 
 /// Image to use when the caller names none: `host` if built, else `minimal`.
 pub fn defaultImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) ?[]const u8 {
@@ -270,7 +306,9 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
     }
     if (std.mem.eql(u8, sub, "rm")) {
         if (rest.len != 1) return usageErr(ctx, "rm takes one image name");
-        const r = store.remove(a, ctx.io, dd, rest[0], users) catch |e| return notFound(ctx, rest[0], e);
+        var rm_warn: ?[]const u8 = null;
+        const r = store.remove(a, ctx.io, dd, rest[0], users, &rm_warn) catch |e| return notFound(ctx, rest[0], e);
+        if (rm_warn) |w| try ctx.err.print("pelican image: warning: {s}\n", .{w});
         switch (r) {
             .removed => {
                 try ctx.out.print("removed {s}\n", .{rest[0]});
