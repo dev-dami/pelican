@@ -16,18 +16,23 @@ work="$(mktemp -d /tmp/pelican-c4-e2e.XXXXXX)"
 pid=""
 cleanup() {
   if [[ -n "$pid" ]]; then kill -9 "$pid" 2>/dev/null || true; fi
+  if [[ -n "${cg:-}" && -d "$cg" ]]; then
+    for _ in $(seq 40); do [[ -s "$cg/cgroup.procs" ]] || break; sleep 0.05; done
+    find "$cg" -depth -type d -exec rmdir {} \; 2>/dev/null || true
+  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
 
 export PELICAN_RUN_DIR="$work/run" PELICAN_DATA_DIR="$work/data" PELICAN_CONFIG_DIR="$work/etc"
-# No cgroup base: keep the test off /sys/fs/cgroup entirely.
-export PELICAN_CGROUP_BASE="$work/no-cgroup"
+# Keep the daemon off the real /sys/fs/cgroup/pelican: give it a test-owned root.
+cg="/sys/fs/cgroup/pelican-test-c4-$$"
+[[ -e "$cg" ]] && { echo "Bail out! $cg already exists"; exit 1; }
 seg="$work/data/journal/seg-0000000000000001.log"
 commit="$work/data/journal/COMMIT"
 
 start() {
-  "$PELICAN" daemon >"$work/start.out" 2>&1 || { cat "$work/start.out"; fail "daemon start"; }
+  "$PELICAN" daemon --cgroup-root "$cg" >"$work/start.out" 2>&1 || { cat "$work/start.out"; fail "daemon start"; }
   pid="$(cat "$PELICAN_RUN_DIR/pelican.pid")"
 }
 crash() {
@@ -53,6 +58,14 @@ flip_byte() { # file offset
   b="$(od -A n -t u1 -j "$2" -N 1 "$1" | tr -d ' ')"
   printf "$(printf '\\%03o' $(( b ^ 0x10 )))" | dd of="$1" bs=1 seek="$2" conv=notrunc status=none
 }
+# A corrupt journal makes the daemon refuse to start (fail closed) and name it.
+start_refused_corrupt() {
+  if "$PELICAN" daemon --cgroup-root "$cg" >"$work/start.out" 2>&1; then
+    pid="$(cat "$PELICAN_RUN_DIR/pelican.pid")"; fail "$1: daemon started on a corrupt journal"
+  fi
+  cat "$work/start.out" "$PELICAN_RUN_DIR/pelican.log" 2>/dev/null | grep -q 'Corrupt' || fail "$1: refusal does not name the corruption: $(cat "$work/start.out")"
+  pid=""
+}
 emit_seq() { "$PELICAN" emit c4.e2e "$1" | sed -n 's/.*seq=\([0-9]*\).*/\1/p'; }
 store_degraded() { "$PELICAN" status 2>&1 | grep -E 'store: journal' || true; }
 
@@ -77,10 +90,7 @@ size="$(stat -c %s "$seg")"
 
 # ---- 3: bit flip in the last acknowledged frame: corrupt, not truncated
 flip_byte "$seg" $(( size - 1 ))
-start
-d="$(store_degraded)"
-[[ "$d" == *Corrupt* ]] || fail "bit flip in an acknowledged frame not reported: '$d'"
-crash
+start_refused_corrupt "bit flip in an acknowledged frame"
 [[ "$(stat -c %s "$seg")" == "$size" ]] || fail "damaged acknowledged frame was truncated"
 flip_byte "$seg" $(( size - 1 )) # repair
 
@@ -97,10 +107,7 @@ size="$(stat -c %s "$seg")"
 # ---- 4b: no valid slot + bad tail: fail closed, file untouched
 head -c 64 /dev/zero | tr '\0' '\356' | dd of="$commit" bs=1 conv=notrunc status=none
 flip_byte "$seg" $(( size - 1 ))
-start
-d="$(store_degraded)"
-[[ "$d" == *Corrupt* ]] || fail "bad tail without a COMMIT boundary was not refused: '$d'"
-crash
+start_refused_corrupt "bad tail without a COMMIT boundary"
 [[ "$(stat -c %s "$seg")" == "$size" ]] || fail "tail cut without a boundary"
 # A clean journal with an unreadable COMMIT opens and rewrites it.
 flip_byte "$seg" $(( size - 1 ))
