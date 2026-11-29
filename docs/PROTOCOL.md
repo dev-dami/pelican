@@ -64,9 +64,17 @@ Connecting:
   group. Without the key there is no group access, whatever groups exist.
 - Rejected whatever their uid, even root: a peer whose pid is inside an
   instance cgroup (any cgroup under the daemon's instance tree), or whose pid
-  or user namespace differs from the daemon's. A process in a sandbox can
+  or user namespace differs from the daemon's, or whose identity cannot be
+  verified (no `SO_PEERPIDFD`). These get the distinct code
+  `peer_rejected` (id 0, connection closed) and the daemon logs
+  `refused sandboxed peer uid=N pid=N: <reason>`. A process in a sandbox can
   therefore never drive the daemon, even if the socket path is reachable
   from inside (the light rung shares the host filesystem).
+- Containment: the daemon runs a program only where it can stop everything
+  it starts: inside the instance cgroup, or (without a cgroup) as the init
+  of its own pid namespace. With neither, `spawn`/`exec` are refused
+  (`unsupported`). This also keeps sandboxed processes in another pid
+  namespace, so the check above rejects them.
 
 Per request:
 
@@ -81,7 +89,18 @@ Per request:
   uid); events the daemon raises itself carry a daemon-chosen source such as
   `instance:<id>`.
 - Reserved topics: `pelican.*` and `instance.*` are emitted only by the
-  daemon. An `emit` on them gets `permission_denied`.
+  daemon. An `emit` on them gets `permission_denied`. So are lifecycle
+  topics: `<name>.completed` and `<name>.failed` for any name, and every
+  `<id>.*` topic whose `<id>` is an existing instance, admin or not.
+- `await` delivery: admins receive every matching event. Any other peer
+  receives only events about instances it owns (lifecycle and
+  `pelican.instance.*` events carry the instance owner) and events it
+  emitted itself; daemon events about no instance go to admins only.
+- `[actions]`: an action runs with its publisher's rights. A client event
+  from a non-admin fires an action only if that uid owns the target
+  instance (never a fresh spawn, which the daemon would own); a daemon
+  event about instance `<id>` acts with `<id>`'s owner's rights. Refused
+  actions are logged (`action <name>: refused: ...`) and not counted.
 
 Daemon-generated events:
 
@@ -158,7 +177,8 @@ An error for a line whose id could not be read uses `id: 0`.
 | `invalid_state` | Lifecycle move not allowed now (e.g. exec on an evicted instance) |
 | `limit_reached` | Budget, instance count or queue limit hit. Governor rejects name a reason: `admission_disabled`, `starved_timeout`, `never_fits`, `slot_shortfall` |
 | `too_large` | Payload over a limit |
-| `permission_denied` | Peer not allowed (id 0, connection closed), admin-only method, an instance owned by another uid, a reserved topic, or the module was refused access. See [Authorization](#authorization) |
+| `permission_denied` | Peer not allowed (id 0, connection closed), admin-only method, an instance owned by another uid, a reserved or lifecycle topic, or the module was refused access. See [Authorization](#authorization) |
+| `peer_rejected` | The daemon refused this process itself: it runs inside the pelican cgroup tree or another pid/user namespace, or its identity could not be verified (id 0, connection closed) |
 | `busy` | Too many connections |
 | `unsupported` | Not possible on this host or build (e.g. `exec` while the isolation rung is unknown) |
 | `timeout` | Handshake, idle or unfinished-request deadline passed (connection closed) |
@@ -293,12 +313,12 @@ sends stdin this way.
 
 | Param | Type | Notes |
 | --- | --- | --- |
-| `topic` | string | `[A-Za-z0-9._-]{1,127}`; `pelican.*` and `instance.*` are reserved |
+| `topic` | string | `[A-Za-z0-9._-]{1,127}`; `pelican.*`, `instance.*`, `<name>.completed`, `<name>.failed` and `<existing instance>.*` are reserved |
 | `payload` | any JSON | optional |
 | `source` | string | ignored; the server assigns it (`uid:<n>` for a socket peer). See [Authorization](#authorization) |
 
 ```
-> {"v":1,"id":10,"method":"emit","params":{"topic":"review.failed","payload":{"pr":7}}}
+> {"v":1,"id":10,"method":"emit","params":{"topic":"review.flagged","payload":{"pr":7}}}
 < {"v":1,"id":10,"result":{"seq":41,"durable":true,"delivered":1,"actions":0}}
 ```
 
@@ -316,7 +336,7 @@ it matched.
 
 ```
 > {"v":1,"id":11,"method":"await","params":{"topic":"review.*","count":2,"timeout_ms":30000}}
-< {"v":1,"id":11,"event":{"topic":"review.failed","source":"","seq":41,"payload":{"pr":7}}}
+< {"v":1,"id":11,"event":{"topic":"review.flagged","source":"uid:0","seq":41,"payload":{"pr":7}}}
 < {"v":1,"id":11,"event":{"topic":"review.passed","source":"ci","seq":42,"payload":null}}
 < {"v":1,"id":11,"result":{"events":2,"timed_out":false}}
 ```
@@ -392,6 +412,8 @@ and the socket and PID file are removed.
 - Path overrides, applied in this order: flags (`--config-dir`,
   `--data-dir`, `--run-dir`), then env (`PELICAN_CONFIG_DIR`,
   `PELICAN_DATA_DIR`, `PELICAN_RUN_DIR`), then platform defaults.
+  Without a config dir override, `PELICAN_CONFIG` picks the config: a dir,
+  or a file ending in `.toml` (read through the same trusted chain).
   `--cgroup-root DIR` puts the daemon's cgroup tree (`runtime`, `i-<id>`)
   under DIR instead of the detected base; tests use
   `/sys/fs/cgroup/pelican-test-<card>-<pid>` so they never touch the real

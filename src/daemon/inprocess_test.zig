@@ -22,6 +22,8 @@ const Fake = struct {
     exit_on_tick: std.atomic.Value(bool) = .init(false),
     pending_exit: bool = false,
     last_source: [32]u8 = @splat(0),
+    /// Owner stamped on the drained `web.completed` (null = admins only).
+    web_owner: ?u32 = null,
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -50,8 +52,10 @@ const Fake = struct {
         const self = me(p);
         if (!self.pending_exit) return &.{};
         self.pending_exit = false;
-        const evs = a.alloc(be.Event, 1) catch return &.{};
-        evs[0] = .{ .topic = "web.completed", .source = "instance:web", .payload = .{ .integer = 0 } };
+        const evs = a.alloc(be.Event, 2) catch return &.{};
+        // Someone else's lifecycle event first: never delivered to others.
+        evs[0] = .{ .topic = "theirs.completed", .source = "pelican", .owner = 777 };
+        evs[1] = .{ .topic = "web.completed", .source = "instance:web", .payload = .{ .integer = 0 }, .owner = self.web_owner };
         return evs;
     }
     fn me(p: *anyopaque) *Fake {
@@ -698,6 +702,23 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
     try testing.expectEqual(await_id, ev.id);
     try testing.expectEqualStrings("uid:4242", ev.source);
     try testing.expectEqualStrings("uid:4242", std.mem.sliceTo(&hs.fake.last_source, 0));
+    _ = (try w.recv()).response; // count 1: the await ends
+    // Lifecycle topics are the daemon's: a forged one is refused.
+    for ([_][]const u8{ "web.completed", "theirs.failed" }) |t| {
+        var lf = c.obj();
+        try lf.str(a, "topic", t);
+        try testing.expect(denied(try c.call(.emit, lf.value())));
+    }
+    // A wildcard await sees only events about the peer's own instances:
+    // `theirs.completed` (owner 777) is skipped, `web.completed` (owner
+    // 4242) delivered.
+    hs.fake.web_owner = uid;
+    const wid = try w.send(.await, try awaitParams(&w, "*"));
+    _ = try w.call(.ping, null);
+    hs.fake.exit_on_tick.store(true, .release);
+    const got = (try w.recv()).event;
+    try testing.expectEqual(wid, got.id);
+    try testing.expectEqualStrings("web.completed", got.topic);
 }
 
 test "in-process daemon: admins act on any instance; backend events are drained to awaiters" {
@@ -744,4 +765,42 @@ test "in-process daemon: a peer inside the instance cgroup tree is refused" {
     try testing.expectEqualStrings(protocol.code.peer_rejected, r.@"error".?.code);
     try testing.expect(std.mem.indexOf(u8, r.@"error".?.message, "sandboxed") != null);
     try testing.expectError(error.Closed, c.recv());
+}
+
+test "in-process daemon: a closing connection that never reads is dropped after close_timeout_ms" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .sndbuf = 4096, .close_timeout_ms = 200 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    const a = c.arena.allocator();
+    // A small kernel receive buffer too, so output stays queued in the daemon.
+    const rb: u32 = 4096;
+    _ = linux.setsockopt(c.fd, linux.SOL.SOCKET, linux.SO.RCVBUF, std.mem.asBytes(&rb), @sizeOf(u32));
+    var ex = c.obj();
+    try ex.str(a, "name", "w");
+    var argv = std.json.Array.init(a);
+    for ([_][]const u8{ "/bin/sh", "-c", "head -c 400000 /dev/zero" }) |s| try argv.append(.{ .string = s });
+    try ex.put(a, "argv", .{ .array = argv });
+    _ = try c.send(.exec, ex.value());
+    sleepMs(200);
+    // Half-close: the daemon sees EOF with output still queued -> closing.
+    _ = linux.shutdown(c.fd, linux.SHUT.WR);
+    var s = try hs.client();
+    defer s.close();
+    var dropped = false;
+    for (0..40) |_| {
+        sleepMs(50);
+        const st = (try s.call(.status, null)).result;
+        const n = protocol.getU64(protocol.getField(st, "daemon"), "connections").?;
+        if (n == 1) {
+            dropped = true;
+            break;
+        }
+    }
+    try testing.expect(dropped);
+}
+
+fn sleepMs(ms: u64) void {
+    const ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = linux.nanosleep(&ts, null);
 }
