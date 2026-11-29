@@ -5,47 +5,47 @@ const std = @import("std");
 
 pub const Error = error{ NotImplemented, Corrupt, NotFound, OutOfMemory, NoSpace };
 
-/// One journal record. Opaque bytes to the store; events module encodes.
-pub const Record = struct {
-    seq: u64,
-    bytes: []const u8,
-};
+pub const journal = @import("journal.zig");
 
+/// One journal record. `bytes` are opaque to the store for `.event`; the
+/// events module encodes them. Other kinds are store-internal lifecycle data.
+pub const Record = journal.Record;
+pub const RecordKind = journal.Kind;
+pub const JournalOptions = journal.Options;
+
+/// Append-only, length+crc32 framed, group-committed journal. See journal.zig.
+/// `Journal.open(arena, io, data_dir)` keeps the original signature; it uses
+/// a process gpa (not `arena`) for its buffers so a long-lived journal stays
+/// bounded. Use `Journal.openOptions` to pick the allocator and options.
 pub const Journal = struct {
-    io: std.Io,
-    next_seq: u64 = 0,
+    inner: journal.Journal,
 
-    /// Open or create `<data_dir>/journal`. Stub.
-    pub fn open(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) Error!Journal {
+    pub fn open(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) journal.Error!Journal {
         _ = arena;
-        _ = data_dir;
-        _ = io;
-        return error.NotImplemented;
+        return openOptions(std.heap.smp_allocator, io, data_dir, .{});
     }
 
-    /// Buffer a record; durable after `sync`. Returns its seq. Stub.
-    pub fn append(self: *Journal, bytes: []const u8) Error!u64 {
-        _ = self;
-        _ = bytes;
-        return error.NotImplemented;
+    pub fn openOptions(gpa: std.mem.Allocator, io: std.Io, data_dir: []const u8, opts: JournalOptions) journal.Error!Journal {
+        return .{ .inner = try journal.Journal.open(gpa, io, data_dir, opts) };
     }
 
-    /// Flush buffered records and fsync. Stub.
-    pub fn sync(self: *Journal) Error!void {
-        _ = self;
-        return error.NotImplemented;
+    /// Buffer a record; durable after `sync` (or the group-commit interval).
+    pub fn append(self: *Journal, bytes: []const u8) journal.Error!u64 {
+        return self.inner.append(bytes);
     }
 
-    /// Call `ctx.onRecord(Record)` for each record with seq >= from. Stub.
-    pub fn replay(self: *Journal, from: u64, ctx: anytype) Error!void {
-        _ = self;
-        _ = from;
-        _ = ctx;
-        return error.NotImplemented;
+    /// Flush buffered records and fsync.
+    pub fn sync(self: *Journal) journal.Error!void {
+        return self.inner.sync();
+    }
+
+    /// Call `ctx.onRecord(Record)` for each record with seq >= from.
+    pub fn replay(self: *Journal, from: u64, ctx: anytype) journal.Error!void {
+        return self.inner.replay(from, ctx);
     }
 
     pub fn close(self: *Journal) void {
-        _ = self;
+        self.inner.close();
     }
 };
 
