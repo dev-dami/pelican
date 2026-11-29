@@ -300,6 +300,41 @@ test "a terminated line over 1 MiB is refused, counted, and the ext restarted" {
     try std.testing.expectEqualStrings("pong", try h.callCommand(a, "ping", &.{}));
 }
 
+test "required on_spawn hooks fail closed; non-required fail open; policies stay authoritative" {
+    var fx: Fixture = undefined;
+    try fx.init("req");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    defer h.deinit();
+    var req = try fx.cfg(a, "req", "", 300);
+    req.required = true;
+    try h.load(.{
+        .extensions = &.{ req, try fx.cfg(a, "opt", "", 300) },
+        .policies = &.{.{ .name = "no", .match = "banned-*", .deny_spawn = true }},
+    });
+    // Both answer: allowed.
+    try std.testing.expect((try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i", .name = "ok" } })).allow);
+    // Policy denial stands even though both extensions allow.
+    try std.testing.expect(!(try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i", .name = "banned-1" } })).allow);
+    // Timeout: the required one denies, naming itself.
+    const o = try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i", .name = "hang-me" } });
+    try std.testing.expect(!o.allow);
+    try std.testing.expect(std.mem.indexOf(u8, o.reason, "req: required hook gave no answer") != null);
+    // Both are now in backoff (5 s). Down: required denies, optional is skipped.
+    try std.testing.expectEqual(.backoff, h.exts.items[0].state);
+    const d = try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i", .name = "ok" } });
+    try std.testing.expect(!d.allow);
+    try std.testing.expect(std.mem.indexOf(u8, d.reason, "req: required extension is backoff") != null);
+    // Other hook kinds still fail open.
+    try std.testing.expect((try h.callHook(a, .on_destroy, .{ .instance = .{ .id = "i", .name = "ok" } })).allow);
+    // Without the required one, the same downtime fails open.
+    try h.unload("req");
+    try std.testing.expect((try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i", .name = "ok" } })).allow);
+}
+
 test "silent ext: handshake timeout; bad version: disabled; missing command: disabled" {
     var fx: Fixture = undefined;
     try fx.init("bad");
