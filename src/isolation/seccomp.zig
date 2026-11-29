@@ -46,16 +46,22 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) SockFilter {
     return .{ .code = code, .jt = jt, .jf = jf, .k = k };
 }
 
-const prog_len = 6 + 2 * (deny_eperm.len + deny_enosys.len) + 1;
+/// Address families denied by `program_no_inet` (rung light when the kernel
+/// refused a net namespace but the spec asked for no network).
+pub const denied_families = [_]u32{ linux.AF.INET, linux.AF.INET6, linux.AF.PACKET, linux.AF.NETLINK };
+const off_arg0 = 16; // seccomp_data.args[0], low 32 bits on little endian
+
+const inet_len = 2 + denied_families.len + 2;
+const base_len = 6 + 2 * (deny_eperm.len + deny_enosys.len) + 1;
 
 fn sysNr(comptime name: []const u8) u32 {
     return @intCast(@intFromEnum(@field(linux.SYS, name)));
 }
 
-/// The filter program, computed at compile time.
-pub const program: [prog_len]SockFilter = blk: {
+fn build(comptime no_inet: bool) [base_len + if (no_inet) inet_len else 0]SockFilter {
     @setEvalBranchQuota(10_000);
-    var p: [prog_len]SockFilter = undefined;
+    const len = base_len + if (no_inet) inet_len else 0;
+    var p: [len]SockFilter = undefined;
     var i: usize = 0;
     p[i] = stmt(BPF_LD_W_ABS, off_arch);
     i += 1;
@@ -69,6 +75,17 @@ pub const program: [prog_len]SockFilter = blk: {
     p[i] = jump(BPF_JMP_JGE_K, x32_bit, 0, 1);
     p[i + 1] = stmt(BPF_RET_K, SECCOMP.RET.KILL_PROCESS);
     i += 2;
+    if (no_inet) {
+        // socket(family, ...): deny the listed families, allow the rest.
+        p[i] = jump(BPF_JMP_JEQ_K, sysNr("socket"), 0, inet_len - 1);
+        p[i + 1] = stmt(BPF_LD_W_ABS, off_arg0);
+        for (denied_families, 0..) |fam, k| {
+            p[i + 2 + k] = jump(BPF_JMP_JEQ_K, fam, @intCast(denied_families.len - k), 0);
+        }
+        p[i + 2 + denied_families.len] = stmt(BPF_RET_K, SECCOMP.RET.ALLOW);
+        p[i + 3 + denied_families.len] = stmt(BPF_RET_K, SECCOMP.RET.ERRNO | @as(u32, @intFromEnum(linux.E.PERM)));
+        i += inet_len;
+    }
     for (deny_eperm) |name| {
         p[i] = jump(BPF_JMP_JEQ_K, sysNr(name), 0, 1);
         p[i + 1] = stmt(BPF_RET_K, SECCOMP.RET.ERRNO | @as(u32, @intFromEnum(linux.E.PERM)));
@@ -81,14 +98,22 @@ pub const program: [prog_len]SockFilter = blk: {
     }
     p[i] = stmt(BPF_RET_K, SECCOMP.RET.ALLOW);
     i += 1;
-    std.debug.assert(i == prog_len);
-    break :blk p;
-};
+    std.debug.assert(i == len);
+    return p;
+}
+
+/// The filter program, computed at compile time.
+pub const program = build(false);
+/// `program` plus socket() denied for AF_INET, AF_INET6, AF_PACKET, AF_NETLINK.
+pub const program_no_inet = build(true);
 
 /// Install the filter on the calling thread. Needs no_new_privs (or
 /// CAP_SYS_ADMIN). Safe in a forked child.
-pub fn install() linux.E {
-    const fprog: SockFprog = .{ .len = program.len, .filter = &program };
+pub fn install(no_inet: bool) linux.E {
+    const fprog: SockFprog = if (no_inet)
+        .{ .len = program_no_inet.len, .filter = &program_no_inet }
+    else
+        .{ .len = program.len, .filter = &program };
     return linux.errno(linux.seccomp(SECCOMP.SET_MODE_FILTER, 0, &fprog));
 }
 
@@ -112,11 +137,30 @@ test "installed filter denies keyctl and mount but allows getpid (real, forked)"
     if (rc == 0) {
         // Child: only raw syscalls from here.
         if (!sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0))) linux.exit_group(10);
-        if (install() != .SUCCESS) linux.exit_group(11);
+        if (install(false) != .SUCCESS) linux.exit_group(11);
         if (linux.errno(linux.syscall1(.keyctl, 0)) != .PERM) linux.exit_group(12);
         if (linux.errno(linux.mount("none", "/", null, 0, 0)) != .PERM) linux.exit_group(13);
         if (linux.errno(linux.syscall2(.io_uring_setup, 1, 0)) != .NOSYS) linux.exit_group(14);
         if (linux.getpid() <= 0) linux.exit_group(15);
+        linux.exit_group(0);
+    }
+    const status = try sys.waitPid(@intCast(rc));
+    try std.testing.expectEqual(@as(u32, 0), sys.exitCode(status));
+}
+
+test "no_inet filter denies inet, inet6, packet and netlink sockets only (real, forked)" {
+    var args: sys.CloneArgs = .{ .exit_signal = @intFromEnum(linux.SIG.CHLD) };
+    const rc = sys.clone3(&args);
+    if (!sys.ok(rc)) return error.SkipZigTest;
+    if (rc == 0) {
+        if (!sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0))) linux.exit_group(10);
+        if (install(true) != .SUCCESS) linux.exit_group(11);
+        for (denied_families) |fam| {
+            if (linux.errno(linux.socket(fam, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0)) != .PERM) linux.exit_group(12);
+        }
+        const u = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        if (!sys.ok(u)) linux.exit_group(13);
+        if (linux.errno(linux.syscall1(.keyctl, 0)) != .PERM) linux.exit_group(14);
         linux.exit_group(0);
     }
     const status = try sys.waitPid(@intCast(rc));
