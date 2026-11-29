@@ -387,14 +387,13 @@ pub fn capacity(budget: u64, avg_active_mem: u64, runtime_reserve: u64) u64 {
     return (budget -| runtime_reserve) / avg_active_mem;
 }
 
-/// Legacy flat view of a plan (kept for the original `tick` signature).
+/// Legacy flat view of a plan: exactly the variants of the original stub,
+/// which the daemon switches over exhaustively. Lossy (no memory.max, parent
+/// limits, oom.group, freezes or rejects): new callers use `plan`.
 pub const Decision = union(enum) {
     set_memory_high: struct { id: []const u8, bytes: u64 },
-    set_memory_max: struct { id: []const u8, bytes: u64 },
     evict: []const u8,
     admit: []const u8,
-    queue: []const u8,
-    freeze: []const u8,
 };
 
 /// Legacy per-instance input for `tick`. Prefer `Instance` + `plan`.
@@ -570,11 +569,8 @@ pub const Governor = struct {
         const p = try self.plan(arena, .{ .now_ms = 0, .budget = self.budget, .settings = self.settings, .instances = insts });
         var out: std.ArrayList(Decision) = .empty;
         for (p.evict) |e| try out.append(arena, .{ .evict = e.id });
-        for (p.freeze) |id| try out.append(arena, .{ .freeze = id });
-        for (p.limits) |l| {
-            try out.append(arena, .{ .set_memory_high = .{ .id = l.id, .bytes = l.high } });
-            try out.append(arena, .{ .set_memory_max = .{ .id = l.id, .bytes = l.max } });
-        }
+        for (p.limits) |l| try out.append(arena, .{ .set_memory_high = .{ .id = l.id, .bytes = l.high } });
+        for (p.admit) |a| try out.append(arena, .{ .admit = a.id });
         return out.items;
     }
 

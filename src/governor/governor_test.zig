@@ -480,7 +480,7 @@ test "legacy tick and canAdmit still work" {
     var g = gov.Governor.init(.{ .memory = 1 * GiB, .max_active = 2 });
     const samples = [_]gov.Sample{.{ .id = "a", .memory_current = 100 * MiB, .memory_max = 512 * MiB }};
     const ds = try g.tick(arena.allocator(), &samples);
-    try t.expect(ds.len >= 2);
+    try t.expect(ds.len >= 1);
     try t.expect(ds[0] == .set_memory_high);
     try t.expect(try g.canAdmit(256 * MiB, &samples));
     try t.expect(!try g.canAdmit(900 * MiB, &samples));
