@@ -1,0 +1,263 @@
+#!/bin/sh
+# github-webhook: a Pelican portable extension in POSIX sh that is also an
+# event source. It listens on 127.0.0.1:$GITHUB_WEBHOOK_PORT (default 8787)
+# with busybox nc and turns each POSTed GitHub webhook into an event:
+#
+#   X-GitHub-Event: pull_request, body {"action":"opened",...}
+#     -> topic github.pull_request.opened, payload = the body
+#   X-GitHub-Event: push (no "action") -> topic github.push
+#
+#   [extensions.github-webhook]
+#   command = ["/path/to/examples/extensions/github-webhook"]
+#   env = { GITHUB_WEBHOOK_PORT = "8787", GITHUB_WEBHOOK_SECRET_FILE = "/etc/pelican/github-webhook.secret" }
+#   emits = ["github.*"]
+#
+# Authentication: every request must carry X-Hub-Signature-256:
+# sha256=HMAC-SHA256(secret, body), as GitHub sends when the webhook has a
+# secret; the digest is compared in constant time (XOR of every byte).
+# Unsigned or badly signed requests get 401 and emit nothing. The secret is
+# read from the file GITHUB_WEBHOOK_SECRET_FILE names (keep it 0600) inside
+# the verifier, per request; there is no environment fallback. Without a
+# readable, non-empty file the extension refuses to start.
+#
+# The HMAC covers the body only, not the headers, so:
+# - X-GitHub-Event must match the shape of the authenticated body (its
+#   top-level keys, e.g. "pull_request" present and no "review"/"comment"
+#   for pull_request); a mismatch, or an event not listed in shape_ok,
+#   gets 400. This stops a signed body being replayed under another topic.
+# - X-GitHub-Delivery ids are remembered (last 4096, for
+#   GITHUB_WEBHOOK_REPLAY_WINDOW seconds, default 86400) in
+#   $GITHUB_WEBHOOK_STATE_DIR (default $TMPDIR or /tmp); a repeat gets 409.
+#   The id is not authenticated either: this limits accidental replays
+#   (GitHub redeliveries, proxies retrying), not a deliberate attacker who
+#   captured a signed body and sends it with a fresh id.
+#
+# Needs: busybox (nc, awk, head, od, sed, tr, sha256sum, mktemp, date).
+# Loopback only: put a TLS proxy in front of it for GitHub to reach.
+set -u
+port=${GITHUB_WEBHOOK_PORT:-8787}
+# Stays under the daemon's 1 MiB line cap once wrapped in an emit message.
+max_body=1000000
+statedir=${GITHUB_WEBHOOK_STATE_DIR:-${TMPDIR:-/tmp}}
+lockdir=$statedir/pelican-github-webhook.$port.lock
+seenfile=$statedir/pelican-github-webhook.$port.seen
+window=${GITHUB_WEBHOOK_REPLAY_WINDOW:-86400}
+case "$window" in ''|*[!0-9]*) window=86400 ;; esac
+max_seen=4096
+bodyfile=""
+locked=0
+
+reply() { # status text
+  [ -n "$bodyfile" ] && rm -f "$bodyfile"
+  [ "$locked" = 1 ] && rmdir "$lockdir" 2>/dev/null
+  printf 'HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1"
+  exit 0
+}
+
+# The secret from GITHUB_WEBHOOK_SECRET_FILE, without a trailing newline.
+# Empty = none configured or unreadable.
+load_secret() {
+  f=${GITHUB_WEBHOOK_SECRET_FILE:-}
+  [ -n "$f" ] && [ -f "$f" ] && [ -r "$f" ] && cat "$f" 2>/dev/null
+}
+
+# Hex string -> octal escapes for printf, XORing each byte with $2; pads
+# with $2 to $3 bytes (0 = no padding). No forks.
+hex_to_oct() {
+  h=$1 x=$2 n=$3 out='' i=0
+  while [ -n "$h" ] || [ "$i" -lt "$n" ]; do
+    if [ -n "$h" ]; then b=${h%"${h#??}"}; h=${h#??}; else b=00; fi
+    v=$(( 0x$b ^ x ))
+    out="$out\\$((v / 64))$((v / 8 % 8))$((v % 8))"
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+
+sha256_hex() { busybox sha256sum | cut -c1-64; }
+
+# HMAC-SHA256(key = $1, message = file $2) as lowercase hex (RFC 2104).
+hmac_sha256() {
+  khex=$(printf '%s' "$1" | busybox od -An -v -tx1 | tr -d ' \n')
+  [ "${#khex}" -gt 128 ] && khex=$(printf '%s' "$1" | sha256_hex)
+  ipad=$(hex_to_oct "$khex" 54 64)
+  opad=$(hex_to_oct "$khex" 92 64)
+  inner=$({ printf "$ipad"; cat "$2"; } | sha256_hex)
+  { printf "$opad"; printf "$(hex_to_oct "$inner" 0 0)"; } | sha256_hex
+}
+
+# Constant-time equality of two 64-digit lowercase hex strings: XOR every
+# digit pair into one accumulator, decide once at the end. No forks.
+ct_eq_hex() {
+  a=$1 b=$2 d=0
+  [ "${#a}" -eq 64 ] && [ "${#b}" -eq 64 ] || return 1
+  while [ -n "$a" ]; do
+    ca=${a%"${a#?}"}; a=${a#?}
+    cb=${b%"${b#?}"}; b=${b#?}
+    d=$(( d | (0x$ca ^ 0x$cb) ))
+  done
+  [ "$d" -eq 0 ]
+}
+
+# Top-level keys of the JSON object in file $1, one per line (depth
+# tracking over strings, so nested keys are not reported).
+top_keys() {
+  busybox awk 'BEGIN { RS = "\001" } {
+    s = $0; n = length(s); d = 0; i = 1
+    while (i <= n) {
+      c = substr(s, i, 1)
+      if (c == "\"") {
+        j = i + 1
+        while (j <= n) { e = substr(s, j, 1); if (e == "\\") { j += 2; continue }; if (e == "\"") break; j++ }
+        k = substr(s, i + 1, j - i - 1); i = j + 1
+        if (d == 1) {
+          while (i <= n && index(" \t\r\n", substr(s, i, 1)) > 0) i++
+          if (substr(s, i, 1) == ":") print k
+        }
+        continue
+      }
+      if (c == "{" || c == "[") d++
+      else if (c == "}" || c == "]") d--
+      i++
+    }
+  }' "$1"
+}
+
+has() { printf '%s\n' "$keys" | grep -qxF "$1"; }
+
+# Does the authenticated body have the shape event $1 implies? Unknown
+# events are refused.
+shape_ok() {
+  case "$1" in
+    ping) has zen && has hook_id ;;
+    push) has ref && has commits && has pusher && ! has ref_type ;;
+    create) has ref && has ref_type && has master_branch ;;
+    delete) has ref && has ref_type && ! has master_branch ;;
+    pull_request) has pull_request && ! has review && ! has comment && ! has thread ;;
+    pull_request_review) has pull_request && has review ;;
+    pull_request_review_comment) has pull_request && has comment ;;
+    issues) has issue && ! has comment ;;
+    issue_comment) has issue && has comment ;;
+    check_run) has check_run ;;
+    check_suite) has check_suite && ! has check_run ;;
+    workflow_run) has workflow_run && ! has workflow_job ;;
+    workflow_job) has workflow_job ;;
+    release) has release ;;
+    *) return 1 ;;
+  esac
+}
+
+# ---- one HTTP connection: stdin/stdout = the socket, fd 3 = the daemon.
+if [ "${1:-}" = "--handle" ]; then
+  cr=$(printf '\r')
+  IFS= read -r reqline || exit 0
+  reqline=${reqline%"$cr"}
+  case "$reqline" in
+    "POST "*) ;;
+    *) reply "405 Method Not Allowed" ;;
+  esac
+  len=0 event="" sig="" delivery=""
+  while IFS= read -r h; do
+    h=${h%"$cr"}
+    [ -z "$h" ] && break
+    name=$(printf '%s' "${h%%:*}" | tr 'A-Z' 'a-z')
+    value=${h#*:}
+    value=${value# }
+    case "$name" in
+      content-length) len=$value ;;
+      x-github-event) event=$value ;;
+      x-github-delivery) delivery=$value ;;
+      x-hub-signature-256) sig=$value ;;
+    esac
+  done
+  case "$len" in ''|*[!0-9]*) reply "411 Length Required" ;; esac
+  [ "$len" -gt "$max_body" ] && reply "413 Payload Too Large"
+  case "$event" in ''|*[!a-z0-9_]*) reply "400 Bad Request" ;; esac
+  case "$delivery" in ''|*[!A-Za-z0-9-]*) reply "400 Bad Request" ;; esac
+  [ "${#delivery}" -le 64 ] || reply "400 Bad Request"
+  bodyfile=$(busybox mktemp "${TMPDIR:-/tmp}/pelican-github-webhook.XXXXXX") || reply "503 Service Unavailable"
+  head -c "$len" > "$bodyfile"
+  [ "$(wc -c < "$bodyfile")" -eq "$len" ] || reply "400 Bad Request"
+  # Authenticate before anything else looks at the body. The format
+  # check below depends only on the request, never on the secret.
+  case "$sig" in sha256=*) ;; *) reply "401 Unauthorized" ;; esac
+  got=$(printf '%s' "${sig#sha256=}" | tr 'A-F' 'a-f')
+  case "$got" in *[!0-9a-f]*) reply "401 Unauthorized" ;; esac
+  [ "${#got}" -eq 64 ] || reply "401 Unauthorized"
+  secret=$(load_secret)
+  [ -n "$secret" ] || reply "401 Unauthorized"
+  want=$(hmac_sha256 "$secret" "$bodyfile")
+  secret=""
+  ct_eq_hex "$want" "$got" || reply "401 Unauthorized"
+  body=$(tr -d '\r\n' < "$bodyfile")
+  case "$body" in
+    '{'*'}') ;;
+    *) reply "400 Bad Request" ;;
+  esac
+  # The header is not signed: it must agree with the signed body.
+  keys=$(top_keys "$bodyfile")
+  shape_ok "$event" || reply "400 Bad Request"
+  action=$(printf '%s' "$body" | sed -n 's/^{[[:space:]]*"action"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p')
+  [ -z "$action" ] && has action && action=$(printf '%s' "$body" | sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p')
+  topic="github.$event"
+  [ -n "$action" ] && topic="$topic.$action"
+  # One handler at a time: the replay record and the emit line.
+  n=0
+  until mkdir "$lockdir" 2>/dev/null; do
+    n=$((n + 1)); [ "$n" -gt 200 ] && reply "503 Service Unavailable"
+    sleep 0.05
+  done
+  locked=1
+  now=$(date +%s)
+  min=$((now - window))
+  if [ -f "$seenfile" ] && busybox awk -v id="$delivery" -v min="$min" '$1 >= min && $2 == id { f = 1 } END { exit !f }' "$seenfile"; then
+    echo "github-webhook: delivery $delivery seen before; refused as a replay" >&2
+    reply "409 Conflict"
+  fi
+  {
+    [ -f "$seenfile" ] && busybox awk -v min="$min" '$1 >= min' "$seenfile" | tail -n $((max_seen - 1))
+    printf '%s %s\n' "$now" "$delivery"
+  } > "$seenfile.tmp" && mv "$seenfile.tmp" "$seenfile"
+  printf '{"pelican":1,"type":"emit","topic":"%s","payload":%s}\n' "$topic" "$body" >&3
+  rmdir "$lockdir"
+  locked=0
+  echo "github-webhook: $topic ($len bytes, delivery $delivery)" >&2
+  reply "202 Accepted"
+fi
+
+# ---- the extension itself.
+IFS= read -r hello || exit 0
+case "$hello" in
+  *'"pelican":1'*'"type":"hello"'*) ;;
+  *) echo "github-webhook: unexpected first line: $hello" >&2; exit 1 ;;
+esac
+if ! command -v busybox >/dev/null 2>&1; then
+  echo "github-webhook: busybox not found in PATH" >&2
+  exit 1
+fi
+if [ -n "${GITHUB_WEBHOOK_SECRET:-}" ]; then
+  echo "github-webhook: GITHUB_WEBHOOK_SECRET is ignored (no environment secrets); use GITHUB_WEBHOOK_SECRET_FILE" >&2
+fi
+if [ -z "$(load_secret)" ]; then
+  echo "github-webhook: no secret: set GITHUB_WEBHOOK_SECRET_FILE to a readable, non-empty file; refusing to accept unsigned webhooks" >&2
+  exit 1
+fi
+printf '%s\n' '{"pelican":1,"type":"hello","name":"github-webhook","version":"0.2.0","subscribe":[],"hooks":[],"commands":[],"emits":["github.*"]}'
+
+rmdir "$lockdir" 2>/dev/null
+self=$0
+case "$self" in /*) ;; *) self="$(pwd)/$self" ;; esac
+# fd 3 = our stdout (the daemon); each handler inherits it through nc -e.
+exec 3>&1
+busybox nc -ll -p "$port" 127.0.0.1 -e "$self" --handle &
+nc_pid=$!
+echo "github-webhook: listening on 127.0.0.1:$port" >&2
+trap 'kill "$nc_pid" 2>/dev/null; exit 0' TERM INT
+
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"shutdown"'*) break ;;
+  esac
+done
+kill "$nc_pid" 2>/dev/null
+exit 0
