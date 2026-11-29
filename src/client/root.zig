@@ -552,6 +552,10 @@ pub fn writeStatus(w: *std.Io.Writer, r: std.json.Value) !void {
         try w.writeAll("degraded:\n");
         for (dg.array.items) |x| if (x == .string) try w.print("  - {s}\n", .{x.string});
     };
+    // Journal health, governor capacity, queue, rung warnings.
+    if (protocol.getField(r, "details")) |dt| if (dt == .array) {
+        for (dt.array.items) |x| if (x == .string) try w.print("{s}\n", .{x.string});
+    };
 }
 
 fn writeJson(w: *std.Io.Writer, v: std.json.Value) !void {

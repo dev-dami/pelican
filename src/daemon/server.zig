@@ -738,6 +738,9 @@ pub const Server = struct {
                     var deg = std.json.Array.init(a);
                     for (s.degraded) |x| try deg.append(.{ .string = x });
                     try o.put(a, "degraded", .{ .array = deg });
+                    var det = std.json.Array.init(a);
+                    for (s.details) |x| try det.append(.{ .string = x });
+                    try o.put(a, "details", .{ .array = det });
                     self.sendResult(c, req.id, o.value());
                 },
             },
