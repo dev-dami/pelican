@@ -107,7 +107,13 @@ sudo sh install.sh --uninstall --purge   # removes everything, including the dat
 ```
 
 The installer writes what it created to `<data dir>/.install-state` and removes
-only those files and directories.
+only those files and directories. It refuses a record that is a symlink, is
+not owned by the uninstalling user, is group- or other-writable, or names a
+path outside the expected locations. Directories that existed before the
+install are never removed. `--purge` removes the data dir only if the install
+created it, it resolves to exactly the expected path, and it is on the same
+filesystem as its parent. With no record, `--uninstall` lists the files it
+would remove and needs `--force`.
 
 ## Isolation rungs
 
