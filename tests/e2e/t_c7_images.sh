@@ -74,6 +74,16 @@ err="$(PELICAN_IMAGE_BUDGET_MB=0 img extend host --with "dir:$D/tool" --name hos
 img rm host-b >/dev/null
 err="$(img rm host-tool 2>&1 || true)"
 [[ "$err" == *"no image"* ]] || fail "rm missing: $err"
+# h2-c7: an image dir others could rewrite is refused; rm still removes it.
+img extend host --with "dir:$D/tool" --name host-u >/dev/null || fail "extend host-u"
+chmod 0777 "$D/data/images/host-u"
+err="$(img inspect host-u 2>&1 || true)"
+[[ "$err" == *"UntrustedImage"* ]] || fail "untrusted image not refused: $err"
+img rm host-u | grep -q "removed host-u" || fail "rm untrusted image"
+# h2-c7: nothing is created under a replaceable (0777, non-sticky) ancestor.
+mkdir -p "$D/open"; chmod 0777 "$D/open"
+if "$PELICAN" image create host --data-dir "$D/open/data" >/dev/null 2>&1; then fail "store under an untrusted ancestor accepted"; fi
+[[ ! -e "$D/open/data" ]] || fail "store created under an untrusted ancestor"
 
 # --- real rootfs assembly (root only)
 # The interpreter the builder would bind: first python3, then python, in PATH
