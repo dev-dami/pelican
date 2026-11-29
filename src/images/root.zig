@@ -320,7 +320,10 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
     }
     if (std.mem.eql(u8, sub, "list")) {
         if (rest.len != 0) return usageErr(ctx, "list takes no arguments");
-        const names = try store.listNames(a, ctx.io, dd);
+        const names = store.listNames(a, ctx.io, dd) catch |e| switch (e) {
+            error.UntrustedStore => return untrusted(ctx, dd),
+            else => return e,
+        };
         const def = defaultImage(a, ctx.io, dd);
         try ctx.out.print("{s:<24} {s:<10} {s:>10}  {s}\n", .{ "NAME", "KIND", "SIZE", "LAYERS" });
         for (names) |n| {
@@ -383,8 +386,14 @@ fn fail(ctx: *Ctx, diag: *const Diag, e: anyerror) !u8 {
     return exit.failure;
 }
 
+fn untrusted(ctx: *Ctx, dd: []const u8) !u8 {
+    try ctx.err.print("pelican image: {s}/images or one of its parent dirs is not owned by root or you, or is group/other-writable (UntrustedStore); fix its ownership or mode\n", .{dd});
+    return exit.failure;
+}
+
 fn notFound(ctx: *Ctx, name: []const u8, e: anyerror) !u8 {
     switch (e) {
+        error.UntrustedStore => try ctx.err.print("pelican image: {s}: the image store or one of its parent dirs is not owned by root or you, or is group/other-writable (UntrustedStore)\n", .{name}),
         error.NotFound => try ctx.err.print("pelican image: no image '{s}' (pelican image list)\n", .{name}),
         error.InvalidName => try ctx.err.print("pelican image: invalid image name '{s}'\n", .{name}),
         error.BadManifest => try ctx.err.print("pelican image: {s}: corrupt manifest.json\n", .{name}),

@@ -108,12 +108,32 @@ v = json.load(open(sys.argv[1])); rt = sys.argv[2]; cmd = sys.argv[3:]
 mount(None, "/", None, MS_REC | MS_PRIVATE)
 for d in ("up", "work", "root"):
     os.makedirs(f"{rt}/{d}", exist_ok=True)
-lower = v["lower"]
+class MountAttr(ctypes.Structure):
+    _fields_ = [("attr_set", ctypes.c_uint64), ("attr_clr", ctypes.c_uint64), ("propagation", ctypes.c_uint64), ("userns_fd", ctypes.c_uint64)]
+OPEN_TREE_CLONE, AT_EMPTY_PATH = 1, 0x1000
+MOVE_MOUNT_F_EMPTY_PATH, MOVE_MOUNT_T_EMPTY_PATH = 0x4, 0x40
+MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV = 1, 2, 4
+def bind_ro(src_fd, dst_fd, what):
+    # images.openLayers contract: clone the source, set ro/nosuid/nodev on
+    # the detached tree, move it onto the ONE dst fd. dst is never reopened.
+    tree = libc.syscall(428, ctypes.c_int(src_fd), b"", ctypes.c_uint(OPEN_TREE_CLONE | os.O_CLOEXEC | AT_EMPTY_PATH))
+    if tree < 0: die(f"open_tree {what}: {os.strerror(ctypes.get_errno())}")
+    attr = MountAttr(MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV, 0, 0, 0)
+    if libc.syscall(442, ctypes.c_int(tree), b"", ctypes.c_uint(AT_EMPTY_PATH), ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr))) != 0:
+        die(f"mount_setattr {what}: {os.strerror(ctypes.get_errno())}")
+    if libc.syscall(429, ctypes.c_int(tree), b"", ctypes.c_int(dst_fd), b"", ctypes.c_uint(MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)) != 0:
+        die(f"move_mount {what}: {os.strerror(ctypes.get_errno())}")
+    os.close(tree)
+# Lower layers as pinned no-symlink dir fds (openLayers hands isolation
+# these fds); overlay and the single-layer bind use only /proc/self/fd/N.
+lower = [openat2(-100, p, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS) for p in v["lower"]]
+rootfd = os.open(f"{rt}/root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
 if len(lower) == 1:
-    mount(lower[0], f"{rt}/root", None, MS_BIND)
-    mount(None, f"{rt}/root", None, MS_REMOUNT | MS_BIND | MS_RDONLY)
+    bind_ro(lower[0], rootfd, "layer")
 else:
-    mount("overlay", f"{rt}/root", "overlay", 0, "lowerdir=" + ":".join(reversed(lower)) + f",upperdir={rt}/up,workdir={rt}/work")
+    mount("overlay", f"{rt}/root", "overlay", 0, "lowerdir=" + ":".join(f"/proc/self/fd/{fd}" for fd in reversed(lower)) + f",upperdir={rt}/up,workdir={rt}/work")
+os.close(rootfd)
+for fd in lower: os.close(fd)
 root = os.open(f"{rt}/root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
 for b in v["binds"]:
     src = openat2(-100, b["src"], os.O_PATH | os.O_NOFOLLOW, RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)
@@ -122,11 +142,11 @@ for b in v["binds"]:
         die(f"bind source {b['src']} has the wrong type")
     rel = b["dst"].lstrip("/")
     dst = openat2(root, rel, os.O_PATH, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)
-    mount(f"/proc/self/fd/{src}", f"/proc/self/fd/{dst}", None, MS_BIND)
-    os.close(dst)
-    dst = openat2(root, rel, os.O_PATH, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)
-    mount(None, f"/proc/self/fd/{dst}", None, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV)
-    os.close(dst); os.close(src)
+    bind_ro(src, dst, b["src"])
+    # The flags landed on the mount now at dst (checked via the new mount).
+    chk = openat2(root, rel, os.O_PATH, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)
+    if not os.statvfs(f"/proc/self/fd/{chk}").f_flag & os.ST_RDONLY: die(f"bind {b['dst']} is not read-only")
+    os.close(chk); os.close(dst); os.close(src)
 os.chroot(f"{rt}/root"); os.chdir("/")
 os.execvp(cmd[0], cmd)
 PY
@@ -177,6 +197,14 @@ if [[ $(id -u) == 0 ]] && command -v useradd >/dev/null && command -v runuser >/
     if [[ $have_bb == 1 ]]; then rl create minimal | grep -q "created minimal" || fail "rootless create minimal"; fi
     rl create host | grep -q "created host" || fail "rootless create host"
     rl extend host --with "dir:$RL/tool" --name host-tool | grep -q "created host-tool" || fail "rootless extend"
+    # An owner-unreadable dir in the layer (mode 000, still ptc7's): rm must
+    # restore owner perms through the pinned inode before listing it.
+    chmod 000 "$RL/data/images/host-tool/layer$RL/tool/ro"
+    # A world-writable ancestor of the store is refused (anyone could swap it).
+    chmod 777 "$RL"
+    err="$(rl list 2>&1 || true)"
+    chmod 755 "$RL"
+    [[ "$err" == *"UntrustedStore"* ]] || fail "writable store ancestor accepted: $err"
     rl extend host --with host:env --name host-env >/dev/null || fail "rootless host:env"
     rl list | grep -q "^host-tool " || fail "rootless list"
     rl rm host-tool | grep -q removed || fail "rootless rm"
