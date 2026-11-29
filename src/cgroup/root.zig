@@ -41,6 +41,10 @@ pub const Error = error{
     NoSpace,
     Timeout,
     InvalidFormat,
+    /// A requested limit needs a controller that is not enabled on the
+    /// group (not offered by the parent, or not delegated). Nothing was
+    /// written.
+    ControllerUnavailable,
     Unexpected,
 };
 
@@ -187,6 +191,8 @@ pub fn validateId(id: []const u8) Error!void {
 /// Root mode does not move the caller; call `Tree.moveSelfToRuntime`.
 pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     if (base.mode == .root) _ = try mkdirE(base.path);
+    // Refuse before changing anything if the host limits cannot be applied.
+    try checkControllers(baseOwnControllers(base), host);
     const rt_path = try std.fmt.allocPrint(arena, "{s}/" ++ runtime_child, .{base.path});
     _ = try mkdirE(rt_path);
 
@@ -254,9 +260,10 @@ fn baseOwnControllers(base: Base) Controllers {
 }
 
 /// Apply [host] limits to the base (at setup and on live update). The
-/// base's own limit files belong to its parent's controllers; only those
-/// this process may write are written. In delegated mode systemd owns them,
-/// so check `hostLimitsSettable`.
+/// base's own limit files belong to its parent's controllers and are used
+/// only if this process may write them. In delegated mode systemd owns
+/// them, so a non-default host limit returns ControllerUnavailable (see
+/// `hostLimitsSettable`).
 pub fn setHostLimits(t: Tree, host: Limits) Error!void {
     try applyLimits(.{ .path = t.base.path, .ctl = baseOwnControllers(.{ .path = t.base.path, .mode = t.mode }) }, host);
 }
@@ -266,7 +273,8 @@ pub fn hostLimitsSettable(t: Tree) bool {
     return fs.writable(t.base.path, "memory.max");
 }
 
-/// Write every limit in `limits` for the controllers enabled on `g`.
+/// Write every limit in `limits` on `g`. A non-default limit for a
+/// controller not enabled on `g` is error.ControllerUnavailable.
 pub fn setLimits(io: std.Io, g: Group, limits: Limits) Error!void {
     _ = io;
     try applyLimits(g, limits);
@@ -318,6 +326,15 @@ pub const Plan = struct {
     }
 };
 
+/// ControllerUnavailable if `limits` asks for anything (a non-default
+/// value) that needs a controller `ctl` lacks.
+pub fn checkControllers(ctl: Controllers, limits: Limits) Error!void {
+    const mem = limits.memory_max != null or limits.memory_high != null or limits.memory_low != null or limits.swap_max != null;
+    const cpu = limits.cpu != null or limits.cpu_weight != null;
+    if ((mem and !ctl.memory) or (cpu and !ctl.cpu) or (limits.pids_max != null and !ctl.pids) or
+        (limits.io_max.len > 0 and !ctl.io)) return error.ControllerUnavailable;
+}
+
 /// a < b where null means "max".
 fn lessMax(a: ?u64, b: ?u64) bool {
     const x = a orelse return false;
@@ -338,6 +355,7 @@ pub fn planLimits(g: Group, limits: Limits, cur_max: ?u64, mode: ApplyMode) Erro
     const weight = limits.cpu_weight orelse 100;
     if (weight < 1 or weight > 10000) return error.InvalidArgument;
     if (limits.io_max.len > max_io_rules) return error.InvalidArgument;
+    try checkControllers(g.ctl, limits);
 
     if (g.ctl.memory) {
         const lowering = lessMax(limits.memory_max, cur_max);
@@ -659,7 +677,7 @@ fn rmTree(path: []const u8) Error!void {
             var pb: [fs.max_path]u8 = undefined;
             const p = try fs.join(&pb, c.parent, child);
             rmTree(p) catch |e| return switch (e) {
-                error.Timeout, error.InvalidFormat, error.OutOfMemory, error.NotImplemented, error.NoCgroup2, error.NotDelegated, error.InvalidId => error.Unexpected,
+                error.Timeout, error.InvalidFormat, error.OutOfMemory, error.NotImplemented, error.NoCgroup2, error.NotDelegated, error.InvalidId, error.ControllerUnavailable => error.Unexpected,
                 else => |x| x,
             };
         }
@@ -795,6 +813,23 @@ test "soft plan defers a memory.max lowering and caps high instead" {
 test "plan validates every field before anything is written" {
     try std.testing.expectError(error.InvalidArgument, planLimits(.{ .path = "/x" }, .{ .memory_max = 1 << 20, .cpu_weight = 0 }, null, .full));
     try std.testing.expectError(error.InvalidArgument, planLimits(.{ .path = "/x" }, .{ .memory_max = 1 << 20, .cpu = -1 }, null, .full));
+}
+
+test "a limit whose controller is not enabled is an error, not a silent skip" {
+    const no_mem: Group = .{ .path = "/x", .ctl = .{ .memory = false } };
+    try std.testing.expectError(error.ControllerUnavailable, planLimits(no_mem, .{ .memory_max = 1 << 20 }, null, .full));
+    try std.testing.expectError(error.ControllerUnavailable, planLimits(no_mem, .{ .swap_max = 0 }, null, .full));
+    const no_cpu: Group = .{ .path = "/x", .ctl = .{ .cpu = false } };
+    try std.testing.expectError(error.ControllerUnavailable, planLimits(no_cpu, .{ .cpu = 1.0 }, null, .full));
+    try std.testing.expectError(error.ControllerUnavailable, planLimits(no_cpu, .{ .cpu_weight = 50 }, null, .full));
+    const no_pids: Group = .{ .path = "/x", .ctl = .{ .pids = false } };
+    try std.testing.expectError(error.ControllerUnavailable, planLimits(no_pids, .{ .pids_max = 5 }, null, .full));
+    const no_io: Group = .{ .path = "/x", .ctl = .{ .io = false } };
+    try std.testing.expectError(error.ControllerUnavailable, planLimits(no_io, .{ .io_max = &.{.{ .major = 8, .minor = 0, .rbps = 1 }} }, null, .full));
+    // Defaults (nulls) need no controller.
+    const none: Group = .{ .path = "/x", .ctl = .{ .memory = false, .cpu = false, .pids = false } };
+    const p = try planLimits(none, .{}, null, .full);
+    try std.testing.expectEqual(@as(usize, 0), p.n);
 }
 
 test "io.max line" {

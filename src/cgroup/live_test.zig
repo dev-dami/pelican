@@ -35,6 +35,12 @@ fn spawnSleep(io: std.Io) !std.process.Child {
     return std.process.spawn(io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
 }
 
+/// Marker the e2e counts: every root case must print it, so a run where
+/// root cases were skipped fails there.
+fn done(case: []const u8) void {
+    std.debug.print("c2-root-case ok: {s}\n", .{case});
+}
+
 fn cleanupBase(t: cg.Tree) void {
     cg.removeWait(t.base, 5000) catch |e| std.debug.print("cleanup {s}: {s}\n", .{ t.base.path, @errorName(e) });
 }
@@ -110,6 +116,7 @@ test "live root: tree, host limits, instance limits, move, freeze, remove" {
     try std.testing.expect(term == .signal);
     // Removing again is a no-op.
     try cg.remove(io, g);
+    done("tree-host-limits-instance-limits-move-fr");
 }
 
 test "live root: pids.max is enforced" {
@@ -140,6 +147,7 @@ test "live root: pids.max is enforced" {
     try cg.removeWait(g, 5000);
     _ = try child.wait(io);
     child.id = null;
+    done("pids-max-is-enforced");
 }
 
 test "live root: PSI trigger fd" {
@@ -158,6 +166,7 @@ test "live root: PSI trigger fd" {
     try std.testing.expectError(error.InvalidArgument, cg.openPsiTrigger(g, .memory, .some, 2_000_000, 1_000_000));
     const p = try cg.readPsi(g, .memory);
     try std.testing.expect(p.some.avg10 >= 0);
+    done("psi-trigger-fd");
 }
 
 test "live root: PSI trigger fires under memory.high pressure" {
@@ -189,6 +198,7 @@ test "live root: PSI trigger fires under memory.high pressure" {
     try cg.removeWait(g, 5000);
     _ = try child.wait(io);
     child.id = null;
+    done("psi-trigger-fires-under-memory-high-pres");
 }
 
 test "live root: a bad field leaves every limit untouched" {
@@ -204,6 +214,7 @@ test "live root: a bad field leaves every limit untouched" {
     try expectFile(g.path, "memory.max", "67108864");
     try expectFile(g.path, "memory.high", "50331648");
     try expectFile(g.path, "pids.max", "10");
+    done("a-bad-field-leaves-every-limit-untouched");
 }
 
 test "live root: updates to one group are serialised (flock on the group dir)" {
@@ -233,6 +244,7 @@ test "live root: updates to one group are serialised (flock on the group dir)" {
     th.join();
     try std.testing.expect(res == null);
     try expectFile(g.path, "pids.max", "7");
+    done("updates-to-one-group-are-serialised-floc");
 }
 
 test "live root: soft update defers lowering memory.max" {
@@ -248,6 +260,7 @@ test "live root: soft update defers lowering memory.max" {
     try std.testing.expect(r.memory_max_deferred);
     try expectFile(g.path, "memory.max", "67108864");
     try expectFile(g.path, "memory.high", "33554432");
+    done("soft-update-defers-lowering-memory-max");
 }
 
 test "live root: bad input is an error, not a panic" {
@@ -262,6 +275,7 @@ test "live root: bad input is an error, not a panic" {
     try std.testing.expectError(error.InvalidArgument, cg.applyLimits(g, .{ .cpu_weight = 0 }));
     try std.testing.expectError(error.InvalidArgument, cg.addPid(g, -5));
     try std.testing.expectError(error.NotFound, cg.addPid(g, 0x3fffffff));
+    done("bad-input-is-an-error-not-a-panic");
 }
 
 test "live rootless: delegated cgroup from /proc/self/cgroup" {
@@ -276,7 +290,15 @@ test "live rootless: delegated cgroup from /proc/self/cgroup" {
         return error.TestUnexpectedResult;
     }
     try std.testing.expectEqual(cg.Mode.delegated, p.available.mode);
-    const t = try cg.setup(a, p.available, .{ .memory_max = 256 * MiB });
+    // The host budget lives in the base's own memory.max, which systemd
+    // keeps for itself under Delegate=yes: asking for it must fail loudly.
+    const t = cg.setup(a, p.available, .{ .memory_max = 256 * MiB }) catch |e| switch (e) {
+        error.ControllerUnavailable => blk: {
+            std.debug.print("rootless host limit refused: ControllerUnavailable\n", .{});
+            break :blk try cg.setup(a, p.available, .{});
+        },
+        else => return e,
+    };
     // We moved ourselves into runtime.
     var b: [4096]u8 = undefined;
     const self = cg.parse.selfCgroupV2(try cg.fs.read("/proc/self/cgroup", "", &b)).?;
