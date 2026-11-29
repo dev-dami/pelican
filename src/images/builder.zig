@@ -1210,3 +1210,84 @@ test "rpathDirs: inside allowed dirs kept, missing skipped, outside or tokens re
     try std.testing.expectError(error.LibMissing, rpathDirs(ar, io, "foo", obj, &.{"$LIB/x"}, roots, &d));
     try std.testing.expectError(error.LibMissing, rpathDirs(ar, io, "foo", obj, &.{"lib"}, roots, &d));
 }
+
+test "rpath: empty entries refused; DT_RPATH inherited down the chain, DT_RUNPATH not (h-c7 #3)" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const io = std.testing.io;
+    var d: Diag = .{};
+    const usr_lib = std.Io.Dir.cwd().realPathFileAlloc(io, "/usr/lib", ar) catch return error.SkipZigTest;
+    const roots: []const []const u8 = &.{usr_lib};
+    const obj = try std.fs.path.join(ar, &.{ usr_lib, "x86_64-linux-gnu", "libfoo.so" });
+    std.Io.Dir.cwd().access(io, std.fs.path.dirname(obj).?, .{}) catch return error.SkipZigTest;
+    // ld.so reads an empty entry as the cwd: "a::b", ":a", "a:" and "".
+    for ([_][]const u8{ "$ORIGIN/..::/usr/lib", ":$ORIGIN/..", "$ORIGIN/..:", "" }) |r| {
+        d = .{};
+        try std.testing.expectError(error.LibMissing, rpathDirs(ar, io, "foo", obj, &.{r}, roots, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.msg(), "empty entry") != null);
+    }
+    const lib_rpath: elf.Deps = .{ .class64 = true, .machine = 62, .interp = null, .needed = &.{}, .rpath = &.{"$ORIGIN/.."} };
+    const parent_chain: []const []const u8 = &.{"/parent/rpath"};
+    // No RUNPATH: own RPATH first, then every ancestor's; the chain passes on.
+    const s1 = try depSearch(ar, io, "lib", obj, lib_rpath, parent_chain, roots, &d);
+    try std.testing.expectEqual(@as(usize, 2), s1.search.len);
+    try std.testing.expectEqualStrings(usr_lib, s1.search[0]);
+    try std.testing.expectEqualStrings("/parent/rpath", s1.search[1]);
+    try std.testing.expectEqual(@as(usize, 2), s1.chain.len);
+    // A child without its own paths still searches the inherited chain.
+    const leaf: elf.Deps = .{ .class64 = true, .machine = 62, .interp = null, .needed = &.{} };
+    const s2 = try depSearch(ar, io, "leaf", obj, leaf, s1.chain, roots, &d);
+    try std.testing.expectEqual(@as(usize, 2), s2.search.len);
+    // With RUNPATH: only its own RUNPATH; its DT_RPATH and the chain are not
+    // searched for its deps, but its children still inherit the chain.
+    const run: elf.Deps = .{ .class64 = true, .machine = 62, .interp = null, .needed = &.{}, .rpath = &.{"/etc"}, .runpath = &.{"$ORIGIN"} };
+    const s3 = try depSearch(ar, io, "run", obj, run, parent_chain, roots, &d);
+    try std.testing.expectEqual(@as(usize, 1), s3.search.len);
+    try std.testing.expectEqualStrings(std.fs.path.dirname(obj).?, s3.search[0]);
+    try std.testing.expectEqual(@as(usize, 1), s3.chain.len);
+    try std.testing.expectEqualStrings("/parent/rpath", s3.chain[0]);
+}
+
+test "loader: a loader dir outside the allowed lib dirs is refused even if the loader file is inside (h-c7 #3)" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const io = std.testing.io;
+    const real_ld = std.Io.Dir.cwd().realPathFileAlloc(io, "/lib64/ld-linux-x86-64.so.2", ar) catch return error.SkipZigTest;
+    const env = std.Io.Dir.cwd().readFileAlloc(io, "/usr/bin/env", ar, .limited(8 << 20)) catch return error.SkipZigTest;
+    // Short scratch dir so the new PT_INTERP fits in the old one.
+    const dir = try std.fmt.allocPrint(ar, "/tmp/pc7l-{d}", .{std.os.linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const interp = try std.fmt.allocPrint(ar, "{s}/ld", .{dir});
+    try std.Io.Dir.cwd().symLink(io, real_ld, interp, .{});
+    // Patch PT_INTERP of a copy of env (ELF64 LE).
+    if (env.len < 64 or !std.mem.eql(u8, env[0..4], "\x7fELF") or env[4] != 2) return error.SkipZigTest;
+    const phoff = std.mem.readInt(u64, env[0x20..][0..8], .little);
+    const phentsize = std.mem.readInt(u16, env[0x36..][0..2], .little);
+    const phnum = std.mem.readInt(u16, env[0x38..][0..2], .little);
+    var patched = false;
+    var i: usize = 0;
+    while (i < phnum) : (i += 1) {
+        const ph = env[@intCast(phoff + i * phentsize)..][0..56];
+        if (std.mem.readInt(u32, ph[0..4], .little) != 3) continue;
+        const off: usize = @intCast(std.mem.readInt(u64, ph[8..16], .little));
+        const sz: usize = @intCast(std.mem.readInt(u64, ph[32..40], .little));
+        if (interp.len + 1 > sz) return error.SkipZigTest;
+        @memset(env[off .. off + sz], 0);
+        @memcpy(env[off .. off + interp.len], interp);
+        patched = true;
+    }
+    if (!patched) return error.SkipZigTest;
+    const bin = try std.fmt.allocPrint(ar, "{s}/bin", .{dir});
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, bin, .{ .permissions = .fromMode(0o755) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, env);
+    }
+    var d: Diag = .{};
+    try std.testing.expectError(error.LibMissing, resolveLibs(ar, io, bin, &lib_dirs, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "outside the allowed lib dirs") != null);
+}
