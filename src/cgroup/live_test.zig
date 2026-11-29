@@ -42,7 +42,7 @@ fn done(case: []const u8) void {
 }
 
 fn cleanupBase(t: cg.Tree) void {
-    cg.removeWait(t.base, 5000) catch |e| std.debug.print("cleanup {s}: {s}\n", .{ t.base.path, @errorName(e) });
+    t.destroy(5000) catch |e| std.debug.print("cleanup {s}: {s}\n", .{ t.base.path, @errorName(e) });
 }
 
 test "live root: tree, host limits, instance limits, move, freeze, remove" {
@@ -327,6 +327,55 @@ test "live root: freeze timeout thaws the group and returns Timeout" {
     _ = try child.wait(io);
     child.id = null;
     done("freeze-timeout-thaws");
+}
+
+const foreign = "/sys/fs/cgroup/pelican-test-c2-foreign";
+
+test "live root: setup refuses an existing cgroup it does not own" {
+    const base = try rootOrSkip();
+    _ = base;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    _ = try cg.fs.mkdir(foreign);
+    defer cg.fs.rmdir(foreign) catch {};
+    var child = try spawnSleep(io);
+    defer if (child.id != null) child.kill(io);
+    try cg.addPid(.{ .path = foreign }, child.id.?);
+    var b: [64]u8 = undefined;
+    const before = try readTrim(foreign, "memory.max", &b);
+    try std.testing.expectError(error.NotOwned, cg.setup(a, .{ .path = foreign, .mode = .root }, .{ .memory_max = 64 * MiB }));
+    // Nothing moved, nothing created, no limit written.
+    var pb: [8]linux.pid_t = undefined;
+    try std.testing.expectEqual(@as(usize, 1), (try cg.procs(.{ .path = foreign }, &pb)).len);
+    try std.testing.expect(!cg.fs.exists(foreign, "runtime"));
+    var b2: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(before, try readTrim(foreign, "memory.max", &b2));
+    // removeWait refuses it too (not inside a pelican base).
+    try std.testing.expectError(error.NotOwned, cg.removeWait(.{ .path = foreign }, 1000));
+    try std.testing.expect(child.id != null);
+    child.kill(io);
+    child.id = null;
+    done("setup-refuses-foreign-cgroup");
+}
+
+test "live root: setup re-adopts its own marked base; removeWait guards base and runtime" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    const t2 = try cg.setup(a, base, .{});
+    try std.testing.expectEqualStrings(t.base.path, t2.base.path);
+    try std.testing.expectError(error.NotOwned, cg.removeWait(t.base, 1000));
+    try std.testing.expectError(error.NotOwned, cg.removeWait(t.runtime, 1000));
+    try std.testing.expect(cg.fs.exists(t.runtime.path, ""));
+    const g = try t.createInstance(a, "guard");
+    try cg.removeWait(g, 5000);
+    try std.testing.expect(!cg.fs.exists(g.path, ""));
+    done("re-adopt-and-guard");
 }
 
 test "live root: bad input is an error, not a panic" {

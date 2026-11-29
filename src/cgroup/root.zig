@@ -45,6 +45,9 @@ pub const Error = error{
     /// group (not offered by the parent, or not delegated). Nothing was
     /// written.
     ControllerUnavailable,
+    /// The cgroup exists but is not ours (root base without the ownership
+    /// marker, or a group outside our base, or the base/runtime itself).
+    NotOwned,
     Unexpected,
 };
 
@@ -117,7 +120,120 @@ pub const Options = struct {
     mode: ?Mode = null,
 };
 
-pub const Base = struct { path: []const u8, mode: Mode };
+pub const Base = struct {
+    path: []const u8,
+    mode: Mode,
+    /// cgroup2 mount the root-mode base must sit inside.
+    mount: []const u8 = "/sys/fs/cgroup",
+};
+
+/// statfs f_type of cgroup2 (include/uapi/linux/magic.h).
+pub const cgroup2_super_magic: u32 = 0x63677270;
+/// Ownership marker on a root-mode base. cgroupfs (kernfs) stores trusted.*
+/// xattrs in memory; only CAP_SYS_ADMIN can set or read them, so a marker
+/// cannot be forged by an unprivileged user. It lives as long as the
+/// directory (lost on reboot, together with the cgroup).
+pub const owner_xattr = "trusted.pelican.owner";
+pub const owner_value = "pelican";
+
+fn fsMagic(path: []const u8) ?u32 {
+    var pb: [fs.max_path]u8 = undefined;
+    const p = fs.join(&pb, path, "") catch return null;
+    var buf: [128]u8 align(8) = undefined;
+    const r = linux.syscall2(.statfs, @intFromPtr(p.ptr), @intFromPtr(&buf));
+    if (linux.errno(r) != .SUCCESS) return null;
+    // struct statfs starts with `long f_type` on 64-bit Linux.
+    const v = std.mem.readInt(usize, buf[0..@sizeOf(usize)], @import("builtin").cpu.arch.endian());
+    return @truncate(v);
+}
+
+fn isSymlink(path: []const u8) Error!bool {
+    var pb: [fs.max_path]u8 = undefined;
+    const p = try fsE(fs.join(&pb, path, ""));
+    var st: linux.Statx = undefined;
+    const r = linux.statx(linux.AT.FDCWD, p.ptr, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st);
+    switch (linux.errno(r)) {
+        .SUCCESS => return st.mode & linux.S.IFMT == linux.S.IFLNK,
+        .NOENT => return false,
+        else => |e| return fs.mapErrno(e),
+    }
+}
+
+/// A root-mode base must be a plain absolute path strictly inside `mount`
+/// (no "", ".", ".." components), no component may be a symlink, and its
+/// parent must be on cgroup2 (statfs magic). InvalidArgument / NoCgroup2.
+pub fn checkBasePath(path: []const u8, mount_in: []const u8) Error!void {
+    const mount = std.mem.trimEnd(u8, mount_in, "/");
+    if (mount.len == 0 or mount[0] != '/') return error.InvalidArgument;
+    if (path.len <= mount.len + 1 or !std.mem.startsWith(u8, path, mount) or path[mount.len] != '/')
+        return error.InvalidArgument;
+    var it = std.mem.splitScalar(u8, path[1..], '/');
+    while (it.next()) |c| {
+        if (c.len == 0 or std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) return error.InvalidArgument;
+    }
+    var i: usize = 1;
+    while (i <= path.len) : (i += 1) {
+        if (i == path.len or path[i] == '/') {
+            if (try isSymlink(path[0..i])) return error.InvalidArgument;
+        }
+    }
+    const parent = std.fs.path.dirname(path) orelse return error.InvalidArgument;
+    if (fsMagic(parent) != cgroup2_super_magic) return error.NoCgroup2;
+}
+
+fn isOwned(path: []const u8) bool {
+    var pb: [fs.max_path]u8 = undefined;
+    const p = fs.join(&pb, path, "") catch return false;
+    var v: [32]u8 = undefined;
+    const r = linux.getxattr(p.ptr, owner_xattr, &v, v.len);
+    if (linux.errno(r) != .SUCCESS) return false;
+    return std.mem.eql(u8, v[0..r], owner_value);
+}
+
+/// Create the root-mode base exclusively and mark it, or adopt it only if
+/// it already carries our marker. Anything else is NotOwned.
+fn claimBase(path: []const u8) Error!void {
+    if (!try mkdirE(path)) {
+        if (isOwned(path)) return;
+        return error.NotOwned;
+    }
+    var pb: [fs.max_path]u8 = undefined;
+    const p = try fsE(fs.join(&pb, path, ""));
+    const r = linux.setxattr(p.ptr, owner_xattr, owner_value, owner_value.len, 1); // XATTR_CREATE
+    const e = linux.errno(r);
+    if (e != .SUCCESS) {
+        fs.rmdir(path) catch {};
+        return fs.mapErrno(e);
+    }
+}
+
+/// The calling process's cgroup as an absolute path under `mount`.
+fn selfCgroupPath(buf: []u8, mount: []const u8) ?[]const u8 {
+    var tb: [4096]u8 = undefined;
+    const text = fs.read("/proc/self/cgroup", "", &tb) catch return null;
+    const rel = std.mem.trimEnd(u8, parse.selfCgroupV2(text) orelse return null, "\n");
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ mount, rel }) catch null;
+}
+
+/// removeWait guard: `path` must be a direct child of our base (a root base
+/// carrying the marker, or the delegated base whose runtime we sit in) and
+/// must not be the base or runtime themselves.
+fn checkRemovable(path: []const u8) Error!void {
+    var it = std.mem.splitScalar(u8, if (path.len > 0) path[1..] else path, '/');
+    while (it.next()) |c| {
+        if (c.len == 0 or std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) return error.InvalidArgument;
+    }
+    if (path.len == 0 or path[0] != '/') return error.InvalidArgument;
+    const parent = std.fs.path.dirname(path) orelse return error.NotOwned;
+    if (std.mem.eql(u8, std.fs.path.basename(path), runtime_child)) return error.NotOwned;
+    if (isOwned(path)) return error.NotOwned; // a base itself
+    if (isOwned(parent)) return;
+    var sb: [fs.max_path]u8 = undefined;
+    if (selfCgroupPath(&sb, "/sys/fs/cgroup")) |self| {
+        if (std.mem.startsWith(u8, self, parent) and std.mem.eql(u8, self[parent.len..], "/" ++ runtime_child)) return;
+    }
+    return error.NotOwned;
+}
 
 pub const Probe = union(enum) {
     available: Base,
@@ -133,10 +249,14 @@ pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
     const mode = opts.mode orelse (if (linux.geteuid() == 0) Mode.root else Mode.delegated);
     switch (mode) {
         .root => {
+            checkBasePath(opts.root_path, opts.mount) catch |e| return .{ .unavailable = switch (e) {
+                error.NoCgroup2 => "cgroup root is not on a cgroup2 filesystem",
+                else => "cgroup root must be a plain path (no .., no symlinks) inside the cgroup2 mount",
+            } };
             const parent = std.fs.path.dirname(opts.root_path) orelse return .{ .unavailable = "bad cgroup root path" };
             if (!fs.writable(parent, ""))
                 return .{ .unavailable = "cgroup root parent is not writable" };
-            return .{ .available = .{ .path = opts.root_path, .mode = .root } };
+            return .{ .available = .{ .path = opts.root_path, .mode = .root, .mount = opts.mount } };
         },
         .delegated => {
             var buf: [4096]u8 = undefined;
@@ -170,6 +290,27 @@ pub const Tree = struct {
         return g;
     }
 
+    /// Remove an instance group of this tree (see `removeWait`).
+    pub fn removeInstance(t: Tree, g: Group, timeout_ms: u32) Error!void {
+        const dir = std.fs.path.dirname(g.path) orelse return error.NotOwned;
+        if (!std.mem.eql(u8, dir, t.base.path)) return error.NotOwned;
+        return removeWait(g, timeout_ms);
+    }
+
+    /// Remove the whole root-mode tree (uninstall, tests). Refuses in
+    /// delegated mode, on an unmarked base, and when the caller sits inside.
+    pub fn destroy(t: Tree, timeout_ms: u32) Error!void {
+        if (t.mode != .root) return error.Unsupported;
+        if (!fs.exists(t.base.path, "")) return;
+        if (!isOwned(t.base.path)) return error.NotOwned;
+        var sb: [fs.max_path]u8 = undefined;
+        if (selfCgroupPath(&sb, "/sys/fs/cgroup")) |self| {
+            if (std.mem.startsWith(u8, self, t.base.path) and (self.len == t.base.path.len or self[t.base.path.len] == '/'))
+                return error.Busy;
+        }
+        return removeUnchecked(t.base, timeout_ms, .{});
+    }
+
     /// Move the calling process into `<base>/runtime`.
     pub fn moveSelfToRuntime(t: Tree) Error!void {
         try addPid(t.runtime, linux.getpid());
@@ -189,8 +330,17 @@ pub fn validateId(id: []const u8) Error!void {
 /// processes sitting in base into runtime, enable +memory +cpu +pids (+io if
 /// offered) in subtree_control, and apply `host` limits to the base.
 /// Root mode does not move the caller; call `Tree.moveSelfToRuntime`.
+///
+/// Root mode never takes over a cgroup it did not make: the base must pass
+/// `checkBasePath`, and is created exclusively and marked with the
+/// `owner_xattr` xattr, or adopted only when it already has that marker.
+/// Otherwise NotOwned, before anything is moved or written. A crash between
+/// mkdir and marking leaves an unmarked dir: remove it by hand (rmdir).
 pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
-    if (base.mode == .root) _ = try mkdirE(base.path);
+    if (base.mode == .root) {
+        try checkBasePath(base.path, base.mount);
+        try claimBase(base.path);
+    }
     // Refuse before changing anything if the host limits cannot be applied.
     try checkControllers(baseOwnControllers(base), host);
     const rt_path = try std.fmt.allocPrint(arena, "{s}/" ++ runtime_child, .{base.path});
@@ -678,13 +828,19 @@ pub const RemoveOptions = struct {
 /// kill -> rmdir until the directory is gone or `timeout_ms` (monotonic
 /// clock) passes (Timeout). Kernels without cgroup.kill (< 5.14) get
 /// SIGKILL per pid. A missing group counts as removed.
-/// Never call it on the base or runtime group from the daemon: it would
-/// kill the caller too (`Tree.removeInstance` enforces this).
+/// Only direct children of our base are accepted (NotOwned otherwise, and
+/// always for the base and runtime groups themselves).
 pub fn removeWait(g: Group, timeout_ms: u32) Error!void {
     return removeWaitWith(g, timeout_ms, .{});
 }
 
 pub fn removeWaitWith(g: Group, timeout_ms: u32, opts: RemoveOptions) Error!void {
+    if (!fs.exists(g.path, "")) return;
+    try checkRemovable(g.path);
+    return removeUnchecked(g, timeout_ms, opts);
+}
+
+fn removeUnchecked(g: Group, timeout_ms: u32, opts: RemoveOptions) Error!void {
     const deadline = nowMs() + timeout_ms;
     var use_kill = opts.use_cgroup_kill;
     while (fs.exists(g.path, "")) {
@@ -895,6 +1051,33 @@ test "a limit whose controller is not enabled is an error, not a silent skip" {
     const none: Group = .{ .path = "/x", .ctl = .{ .memory = false, .cpu = false, .pids = false } };
     const p = try planLimits(none, .{}, null, .full);
     try std.testing.expectEqual(@as(usize, 0), p.n);
+}
+
+test "root base path must sit inside the cgroup2 mount" {
+    const m = "/sys/fs/cgroup";
+    try std.testing.expectError(error.InvalidArgument, checkBasePath("/sys/fs/cgroup/a/../b", m));
+    try std.testing.expectError(error.InvalidArgument, checkBasePath("/sys/fs/cgroup/./b", m));
+    try std.testing.expectError(error.InvalidArgument, checkBasePath("/sys/fs/cgroup//b", m));
+    try std.testing.expectError(error.InvalidArgument, checkBasePath("/sys/fs/cgroup", m));
+    try std.testing.expectError(error.InvalidArgument, checkBasePath("/sys/fs/cgroupx/b", m));
+    try std.testing.expectError(error.InvalidArgument, checkBasePath("relative/b", m));
+    try std.testing.expectError(error.InvalidArgument, checkBasePath("/tmp/pelican-c2-x", m));
+}
+
+test "probe root refuses a mount that is not cgroup2" {
+    // A fake "mount" with a cgroup.controllers file but tmpfs/ext4 magic.
+    const d = "/tmp/pelican-c2-fakemount";
+    _ = linux.mkdir(d, 0o700);
+    defer _ = linux.rmdir(d);
+    const f = d ++ "/cgroup.controllers";
+    const fd: i32 = @intCast(linux.open(f, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o600));
+    _ = linux.close(fd);
+    defer _ = linux.unlink(f);
+    const p = probe(std.testing.allocator, .{ .mode = .root, .mount = d, .root_path = d ++ "/x" });
+    try std.testing.expect(p == .unavailable);
+    try std.testing.expectEqualStrings("cgroup root is not on a cgroup2 filesystem", p.unavailable);
+    const q = probe(std.testing.allocator, .{ .mode = .root, .root_path = "/sys/fs/cgroup/../../tmp/pelican-c2-x" });
+    try std.testing.expect(q == .unavailable);
 }
 
 test "io.max line" {
