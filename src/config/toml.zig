@@ -78,6 +78,11 @@ pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) Error!Doc {
     return p.run();
 }
 
+/// header: [x] itself. implicit: a prefix of a header ([x.y] makes x), may
+/// be defined by a header later. dotted: made by a dotted key (a.b = 1
+/// makes a); closed to headers.
+const TableKind = enum { header, implicit, dotted };
+
 const Parser = struct {
     arena: Allocator,
     text: []const u8,
@@ -88,7 +93,8 @@ const Parser = struct {
     entries: std.ArrayList(Entry) = .empty,
     tables: std.ArrayList(Table) = .empty,
     values: std.StringHashMapUnmanaged(void) = .empty,
-    table_set: std.StringHashMapUnmanaged(void) = .empty,
+    /// How each table path was made (TOML 1.0 redefinition rules).
+    kinds: std.StringHashMapUnmanaged(TableKind) = .empty,
 
     fn col(p: *const Parser) u32 {
         return @intCast(p.i - p.line_start + 1);
@@ -161,7 +167,7 @@ const Parser = struct {
             p.line_start = 3;
         }
         try p.tables.append(p.arena, .{ .path = "", .line = 1, .end = 0 });
-        try p.table_set.put(p.arena, "", {});
+        try p.kinds.put(p.arena, "", .header);
         var cur: []const u8 = "";
         while (true) {
             p.skipWs();
@@ -179,10 +185,14 @@ const Parser = struct {
                 if (p.peek() != ']') return p.fail("expected ']' to close table header", .{});
                 p.i += 1;
                 try p.endOfLine("table header");
-                if (p.table_set.contains(path)) return p.failAt(hl, hc, "duplicate table [{s}]", .{path});
                 if (p.values.contains(path)) return p.failAt(hl, hc, "table [{s}] redefines a key", .{path});
-                try p.checkPrefixes(path, hl, hc);
-                try p.table_set.put(p.arena, path, {});
+                if (p.kinds.get(path)) |k| switch (k) {
+                    .header => return p.failAt(hl, hc, "duplicate table [{s}]", .{path}),
+                    .dotted => return p.failAt(hl, hc, "table [{s}] is already defined by dotted keys", .{path}),
+                    .implicit => {}, // a super-table defined after its sub-table: allowed
+                };
+                try p.definePrefixes(path, 0, .implicit, hl, hc);
+                try p.kinds.put(p.arena, path, .header);
                 try p.tables.append(p.arena, .{ .path = path, .line = hl, .end = p.prevLineEnd() });
                 cur = path;
                 continue;
@@ -201,8 +211,8 @@ const Parser = struct {
             if (depth(cur) + depth(key) > max_key_depth) return p.failAt(kl, kc, "key has more than {d} parts including its table [{s}]", .{ max_key_depth, cur });
             const full = if (cur.len == 0) key else try std.fmt.allocPrint(p.arena, "{s}.{s}", .{ cur, key });
             if (p.values.contains(full)) return p.failAt(kl, kc, "duplicate key '{s}'", .{full});
-            if (p.table_set.contains(full)) return p.failAt(kl, kc, "key '{s}' redefines a table", .{full});
-            try p.checkPrefixes(full, kl, kc);
+            if (p.kinds.contains(full)) return p.failAt(kl, kc, "key '{s}' redefines a table", .{full});
+            try p.definePrefixes(full, if (cur.len == 0) 0 else cur.len + 1, .dotted, kl, kc);
             try p.values.put(p.arena, full, {});
             try p.entries.append(p.arena, .{ .path = full, .value = v, .line = kl, .col = kc, .value_start = vs, .value_end = ve });
             p.tables.items[p.tables.items.len - 1].end = p.prevLineEnd();
@@ -210,11 +220,24 @@ const Parser = struct {
         return .{ .entries = p.entries.items, .tables = p.tables.items };
     }
 
-    /// No proper prefix of `path` may already be a value.
-    fn checkPrefixes(p: *Parser, path: []const u8, l: u32, c: u32) Error!void {
-        var idx: usize = 0;
+    /// Walk the proper prefixes of `path` (tables it lives in), from byte
+    /// `from` on (the current header's own prefixes were checked by the
+    /// header). None may be a value. Dotted keys (as=.dotted) may not pass
+    /// through a table made by a header; a header (as=.implicit) may pass
+    /// through a dotted table to add a sub-table ([fruit.apple.texture]
+    /// after apple.color = ...). New prefixes get kind `as`.
+    fn definePrefixes(p: *Parser, path: []const u8, from: usize, as: TableKind, l: u32, c: u32) Error!void {
+        var idx = from;
         while (std.mem.indexOfScalarPos(u8, path, idx, '.')) |dot| : (idx = dot + 1) {
-            if (p.values.contains(path[0..dot])) return p.failAt(l, c, "'{s}' is a value, not a table", .{path[0..dot]});
+            const pre = path[0..dot];
+            if (p.values.contains(pre)) return p.failAt(l, c, "'{s}' is a value, not a table", .{pre});
+            const gop = try p.kinds.getOrPut(p.arena, pre);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = as;
+                continue;
+            }
+            if (as == .dotted and gop.value_ptr.* != .dotted)
+                return p.failAt(l, c, "cannot add to table [{s}] with dotted keys: it is defined by a [header]", .{pre});
         }
     }
 
@@ -641,4 +664,33 @@ test "key depth and length are capped: a 100k-segment key fails fast" {
     var a = std.heap.ArenaAllocator.init(t.allocator);
     defer a.deinit();
     _ = try parseOk(a.allocator(), "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p = 1\n");
+}
+
+test "TOML 1.0 table definition rules" {
+    // A table made by dotted keys cannot be opened again with a header.
+    try expectFail("host.cpu = 2\n[host]\n", 2, 1, "defined by dotted keys");
+    try expectFail("[fruit]\napple.color = \"red\"\n[fruit.apple]\n", 3, 1, "defined by dotted keys");
+    try expectFail("[fruit]\napple.taste.sweet = true\n[fruit.apple.taste]\n", 3, 1, "defined by dotted keys");
+    // Dotted keys cannot add to a table that a header defined.
+    try expectFail("[a.b]\nz = 1\n[a]\nb.y = 2\n", 4, 1, "defined by a [header]");
+    try expectFail("[a.b.c]\nz = 9\n[a]\nb.c.t = 1\n", 4, 1, "defined by a [header]");
+    // Still errors: duplicate headers, a header over a value, a value over a table.
+    try expectFail("[a]\n[a]\n", 2, 1, "duplicate table");
+    try expectFail("[a.b]\n[a]\n[a]\n", 3, 1, "duplicate table");
+    try expectFail("a = 1\n[a]\n", 2, 1, "redefines a key");
+    try expectFail("[a.b]\n[a]\nb = 1\n", 3, 1, "redefines a table");
+    try expectFail("a.b = 1\na = 2\n", 2, 1, "redefines a table");
+    try expectFail("a.b = 1\na.b.c = 2\n", 2, 1, "is a value");
+
+    // Valid per TOML 1.0.
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // A super-table may be defined after its sub-table.
+    _ = try parseOk(a, "[x.y.z]\nk = 1\n[x]\nm = 2\n");
+    // Dotted keys may extend their own dotted table in the same section.
+    const d = try parseOk(a, "[fruit]\napple.color = \"red\"\napple.taste.sweet = true\n[fruit.apple.texture]\nsmooth = true\n");
+    try t.expect(d.find("fruit.apple.texture.smooth").?.value.boolean);
+    _ = try parseOk(a, "a.b.c = 1\na.b.d = 2\na.e = 3\n");
+    _ = try parseOk(a, "a.b = 1\n[a.c]\nd = 2\n");
 }
