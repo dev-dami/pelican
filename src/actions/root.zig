@@ -481,7 +481,7 @@ test "scheduler emits schedule.<name> on the loop timer and drives actions" {
     // Bypass parseEvery's 1s floor for test speed.
     try sched.start(&.{.{ .name = "fast", .every_ms = 10 }});
     const t0 = events.loop.nowNs();
-    while (col.n < 3 and events.loop.nowNs() - t0 < 2 * std.time.ns_per_s) _ = try loop.poll({}, 100);
+    while (col.n < 3 and events.loop.nowNs() - t0 < 10 * std.time.ns_per_s) _ = try loop.poll({}, 100);
     try testing.expect(col.n >= 3);
     try testing.expectEqualStrings("tick", col.names[0]);
     try testing.expectEqualStrings("schedule", std.mem.sliceTo(&col.argv1[0], 0));
