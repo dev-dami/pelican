@@ -133,8 +133,7 @@ pub fn validSource(s: []const u8) bool {
     const fixed = [_][]const u8{ "http", "socket", "cli", "schedule", "extension" };
     for (fixed) |f| if (std.mem.eql(u8, s, f)) return true;
     if (std.mem.startsWith(u8, s, "instance:")) {
-        const id = s["instance:".len..];
-        return id.len > 0 and s.len <= max_source_len and validTopic(id) and std.mem.indexOfScalar(u8, id, '.') == null;
+        return validInstanceId(s["instance:".len..]);
     }
     return false;
 }
@@ -154,9 +153,13 @@ fn realtimeNs() i64 {
 ///   lives until `deinit`, so a producer never writes to a closed fd.
 /// - Callbacks (awaiters, subscribers) may call `emit` (it only enqueues),
 ///   `awaitTopic`, `cancelAwait`, `subscribe` and `unsubscribe`. A nested
-///   `dispatch` or `expire` from a callback returns 0 and does nothing.
-///   Awaiters registered from a callback wait for the next event; subscribers
-///   added from a callback start with the next `dispatch` call; an
+///   `dispatch` or `expire` from a callback returns 0; the refused work is
+///   owed, not dropped: the outer round runs the expiry when it ends and
+///   re-signals the wake for queued events. A nested `Loop.poll`/`run` from
+///   a callback fails with error.Reentrant before consuming any readiness.
+///   Awaiters registered from a callback wait for the next event;
+///   subscribers added from a callback receive the next event, even inside
+///   the same batch (so subscribe-then-emit never loses the trigger); an
 ///   unsubscribed subscriber gets no further callbacks, even in this round.
 pub const Bus = struct {
     gpa: std.mem.Allocator,
@@ -175,6 +178,10 @@ pub const Bus = struct {
     subs_dirty: bool = false,
     /// Inside dispatch/expire: guards against recursive delivery.
     busy: bool = false,
+    /// A nested `dispatch` was refused while busy: re-signal when done.
+    dispatch_owed: bool = false,
+    /// A nested `expire` was refused while busy: run it when done.
+    expire_owed: bool = false,
     hooks: Hooks = .{},
     // Counters (atomics: emit can race).
     emitted: std.atomic.Value(u64) = .init(0),
@@ -222,10 +229,11 @@ pub const Bus = struct {
         self.q.deinit(self.gpa);
     }
 
-    /// Add a subscriber. From inside a callback it takes effect with the next
-    /// `dispatch` call.
+    /// Add a subscriber. From inside a callback it is activated before the
+    /// next event is delivered (it never sees the current one).
     pub fn subscribe(self: *Bus, s: Subscriber) error{OutOfMemory}!void {
         try self.subscribers.append(self.gpa, .{ .sub = s, .state = if (self.busy) .pending else .live });
+        if (self.busy) self.subs_dirty = true;
     }
 
     /// Remove the subscriber with the same ctx and callback. It gets no
@@ -337,12 +345,16 @@ pub const Bus = struct {
         return id;
     }
 
-    /// Producer side of the wakeup. Invariant: after an event is published,
-    /// either this call writes the eventfd, or `wake_pending` was already
-    /// true, which means a write happened that the consumer has not yet
-    /// answered with its clearing exchange (onWake clears, then dispatches,
-    /// so it sees this event). A failed write clears the flag again so the
-    /// next emit retries instead of leaving it stuck.
+    /// Producer side of the wakeup. `wake_pending` true means one wake write
+    /// is owed or already made, by whichever thread flipped it false->true,
+    /// and the consumer has not yet answered it with its clearing exchange.
+    /// - Our swap returns false: this thread now owes the write and makes it
+    ///   below (on failure it clears the flag so the next emit owes it).
+    /// - Our swap returns true: another thread owes the write or has already
+    ///   made it; either way the eventfd becomes readable, and onWake clears
+    ///   the flag before it dispatches, so it sees this event.
+    /// Invariant: after an event is published, a wake write is made after
+    /// the last clearing exchange that precedes the publish.
     fn signal(self: *Bus) void {
         const fd = self.wakefd.load(.seq_cst);
         if (fd < 0) return; // never attached: attach wakes for queued events
@@ -368,14 +380,14 @@ pub const Bus = struct {
     }
 
     /// Deliver up to `max` queued events. Returns how many were delivered.
-    /// Returns 0 when called from inside a callback.
+    /// Returns 0 when called from inside a callback (the call is owed: the
+    /// outer round re-signals the wake when it ends).
     pub fn dispatch(self: *Bus, max: usize) usize {
-        if (self.busy) return 0;
-        self.busy = true;
-        defer {
-            self.busy = false;
-            self.settleSubscribers();
+        if (self.busy) {
+            self.dispatch_owed = true;
+            return 0;
         }
+        self.busy = true;
         var n: usize = 0;
         while (n < max) : (n += 1) {
             const ev = self.q.tryPop() orelse break;
@@ -383,9 +395,27 @@ pub const Bus = struct {
             freeEvent(self.gpa, ev);
             _ = self.pending_bytes.fetchSub(ev.topic.len + ev.source.len + ev.payload.len, .acq_rel);
             _ = self.pending.fetchSub(1, .acq_rel);
+            // Membership changed in a callback: apply it before the next
+            // event, so a subscribe-then-emit in one batch is not lost.
+            if (self.subs_dirty) self.settleSubscribers();
         }
         self.dispatched += n;
+        self.endRound();
         return n;
+    }
+
+    /// Leave a dispatch/expire round and pay work refused during it.
+    fn endRound(self: *Bus) void {
+        self.settleSubscribers();
+        self.busy = false;
+        if (self.expire_owed) {
+            self.expire_owed = false;
+            _ = self.expire(loop_mod.nowNs());
+        }
+        if (self.dispatch_owed) {
+            self.dispatch_owed = false;
+            if (self.pendingCount() > 0) self.signal();
+        }
     }
 
     fn findAwaiter(self: *const Bus, id: u64) ?usize {
@@ -417,14 +447,15 @@ pub const Bus = struct {
         for (self.awaiters.items) |a| {
             if (a.id < limit and topicMatches(a.pattern, ev.topic)) self.snap.appendAssumeCapacity(a.id);
         }
-        var now: u64 = 0;
         var k: usize = 0;
         // Index loop: awaitTopic from a callback may grow `snap`'s buffer.
         while (k < self.snap.items.len) : (k += 1) {
             const idx = self.findAwaiter(self.snap.items[k]) orelse continue;
             const deadline = self.awaiters.items[idx].deadline;
-            if (deadline != no_deadline and now == 0) now = loop_mod.nowNs();
-            self.finish(idx, if (deadline != no_deadline and deadline <= now) .timeout else .{ .event = ev });
+            // Clock read per waiter at its delivery: an earlier slow callback
+            // must not let a since-expired waiter take the event.
+            const expired = deadline != no_deadline and deadline <= loop_mod.nowNs();
+            self.finish(idx, if (expired) .timeout else .{ .event = ev });
         }
         // Entries appended during this loop are .pending; none are removed.
         var i: usize = 0;
@@ -468,7 +499,7 @@ pub const Bus = struct {
             .cb = cb,
         };
         if (timeout_ms != 0) if (self.loop) |l| {
-            a.timer = try l.addTimer(timeout_ns, 0, self, onAwaitTimer);
+            a.timer = try l.addTimerAt(deadline, 0, self, onAwaitTimer);
         };
         self.next_await += 1;
         self.awaiters.appendAssumeCapacity(a);
@@ -483,14 +514,15 @@ pub const Bus = struct {
     }
 
     /// Time out every awaiter whose deadline is <= `now_ns`. Returns count.
-    /// Returns 0 when called from inside a callback.
+    /// Returns 0 when called from inside a callback (owed: the outer round
+    /// runs an expiry with a fresh clock when it ends).
     pub fn expire(self: *Bus, now_ns: u64) usize {
-        if (self.busy) return 0;
-        self.busy = true;
-        defer {
-            self.busy = false;
-            self.settleSubscribers();
+        if (self.busy) {
+            self.expire_owed = true;
+            return 0;
         }
+        self.busy = true;
+        defer self.endRound();
         self.snap.clearRetainingCapacity();
         for (self.awaiters.items) |a| if (a.deadline <= now_ns) self.snap.appendAssumeCapacity(a.id);
         var n: usize = 0;
@@ -532,9 +564,8 @@ pub const Bus = struct {
                 a.timer = 0;
             };
         }
-        const now = loop_mod.nowNs();
         for (self.awaiters.items) |*a| if (a.deadline != no_deadline) {
-            a.timer = try loop.addTimer(a.deadline -| now, 0, self, onAwaitTimer);
+            a.timer = try loop.addTimerAt(a.deadline, 0, self, onAwaitTimer);
         };
         self.loop = loop;
         // Wake once unconditionally: covers events queued before the fd
@@ -749,26 +780,44 @@ test "stress: producers + loop consumer, nothing stranded after producers stop" 
     const producers = 4;
     const per = 5_000;
     var finished: std.atomic.Value(u32) = .init(0);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var failed: std.atomic.Value(bool) = .init(false);
     const P = struct {
-        fn run(b: *Bus, done: *std.atomic.Value(u32)) void {
+        fn run(b: *Bus, done: *std.atomic.Value(u32), stop: *std.atomic.Value(bool), bad: *std.atomic.Value(bool)) void {
+            defer _ = done.fetchAdd(1, .release);
             var i: usize = 0;
-            while (i < per) {
+            while (i < per and !stop.load(.acquire)) {
                 if (b.emit(.{ .topic = "s.t", .payload = "{}" })) |_| {
                     i += 1;
-                } else |_| _ = linux.sched_yield();
+                } else |e| switch (e) {
+                    error.QueueFull => _ = linux.sched_yield(),
+                    else => {
+                        bad.store(true, .release);
+                        return;
+                    },
+                }
             }
-            _ = done.fetchAdd(1, .release);
         }
     };
     // Producers start before attach: the first attach must pick up their events.
     var threads: [producers]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, P.run, .{ &bus, &finished });
+    var spawned: usize = 0;
+    // Every exit path (including a failed `try` below) cancels, then joins.
+    defer {
+        cancel.store(true, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, P.run, .{ &bus, &finished, &cancel, &failed });
+        spawned += 1;
+    }
     try bus.attach(&loop);
     const total = producers * per;
     const t0 = loop_mod.nowNs();
     var churn: usize = 0;
     var stranded = false;
     while (count.n < total and loop_mod.nowNs() - t0 < 60 * std.time.ns_per_s) {
+        if (failed.load(.acquire)) return error.ProducerFailed;
         const all_done = finished.load(.acquire) == producers;
         const ready = try loop.poll({}, if (all_done) 1000 else 50);
         if (all_done and ready == 0 and count.n < total) {
@@ -783,7 +832,6 @@ test "stress: producers + loop consumer, nothing stranded after producers stop" 
             try bus.attach(&loop);
         }
     }
-    for (threads) |t| t.join();
     try testing.expect(!stranded);
     try testing.expectEqual(@as(usize, total), count.n);
     try testing.expectEqual(@as(u32, 0), bus.pendingCount());
@@ -834,12 +882,13 @@ test "re-entrancy: nested dispatch is a no-op, emit enqueues, sub changes deferr
     try testing.expectEqual(@as(usize, 2), s.seen);
     // Victim was unsubscribed before its turn on "first": no callbacks at all.
     try testing.expectEqual(@as(usize, 0), s.victim_seen);
-    // Late subscriber starts with the next dispatch call.
-    try testing.expectEqual(@as(usize, 0), s.late_seen);
+    // Late subscriber missed "first" (added during it) but got "second",
+    // the next event of the same batch.
+    try testing.expectEqual(@as(usize, 1), s.late_seen);
     try testing.expectEqual(@as(usize, 2), bus.subscriberCount());
     _ = try bus.emit(.{ .topic = "third" });
     _ = bus.dispatch(100);
-    try testing.expectEqual(@as(usize, 1), s.late_seen);
+    try testing.expectEqual(@as(usize, 2), s.late_seen);
     try testing.expect(bus.unsubscribe(s.late));
     try testing.expect(!bus.unsubscribe(s.late));
 }
@@ -940,4 +989,143 @@ test "max_pending_bytes: aggregate admission returns QueueFull and recovers" {
     _ = bus.dispatch(10);
     try testing.expectEqual(@as(usize, 0), bus.pendingBytes());
     _ = try bus.emit(.{ .topic = "a.b", .payload = "12" });
+}
+
+// ---- c5-fix2 regression tests ----
+
+test "fix2: loop.poll/run from a dispatching callback is Reentrant; nothing stranded" {
+    var loop = try Loop.initAlloc(testing.allocator);
+    defer loop.deinit();
+    var bus = try Bus.init(testing.allocator, .{});
+    defer bus.deinit();
+    try bus.attach(&loop);
+    const S = struct {
+        bus: *Bus,
+        loop: *Loop,
+        poll_err: ?anyerror = null,
+        run_err: ?anyerror = null,
+        seen: usize = 0,
+        fn on(ctx: ?*anyopaque, ev: *const Event) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.seen += 1;
+            if (!std.mem.eql(u8, ev.topic, "first")) return;
+            // Queue more work (wakefd readable), then try to pump.
+            _ = s.bus.emit(.{ .topic = "second" }) catch unreachable;
+            if (s.loop.poll({}, 0)) |_| {} else |e| s.poll_err = e;
+            if (s.loop.run({})) |_| {} else |e| s.run_err = e;
+        }
+    };
+    var s: S = .{ .bus = &bus, .loop = &loop };
+    try bus.subscribe(.{ .ctx = &s, .on_event = S.on });
+    _ = try bus.emit(.{ .topic = "first" });
+    const t0 = loop_mod.nowNs();
+    while (s.seen < 2 and loop_mod.nowNs() - t0 < 5 * std.time.ns_per_s) _ = try loop.poll({}, 100);
+    try testing.expectEqual(@as(?anyerror, error.Reentrant), s.poll_err);
+    try testing.expectEqual(@as(?anyerror, error.Reentrant), s.run_err);
+    try testing.expectEqual(@as(usize, 2), s.seen);
+    try testing.expectEqual(@as(u32, 0), bus.pendingCount());
+}
+
+test "fix2: subscribe then emit the trigger in one batch: trigger not lost" {
+    var loop = try Loop.initAlloc(testing.allocator);
+    defer loop.deinit();
+    var bus = try Bus.init(testing.allocator, .{ .batch = 256 });
+    defer bus.deinit();
+    try bus.attach(&loop);
+    const S = struct {
+        bus: *Bus,
+        late: Subscriber = undefined,
+        triggers: usize = 0,
+        fn first(ctx: ?*anyopaque, ev: *const Event) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (!std.mem.eql(u8, ev.topic, "setup")) return;
+            s.bus.subscribe(s.late) catch unreachable;
+            _ = s.bus.emit(.{ .topic = "trigger" }) catch unreachable;
+        }
+        fn lateCb(ctx: ?*anyopaque, ev: *const Event) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, ev.topic, "trigger")) s.triggers += 1;
+        }
+    };
+    var s: S = .{ .bus = &bus };
+    s.late = .{ .ctx = &s, .on_event = S.lateCb };
+    try bus.subscribe(.{ .ctx = &s, .on_event = S.first });
+    _ = try bus.emit(.{ .topic = "setup" });
+    // Direct: one dispatch call covers "setup" and the "trigger" it queued.
+    try testing.expectEqual(@as(usize, 2), bus.dispatch(100));
+    try testing.expectEqual(@as(usize, 1), s.triggers);
+    // Loop-driven, with the setup in the middle of a batch.
+    try testing.expect(bus.unsubscribe(s.late));
+    _ = try bus.emit(.{ .topic = "noise" });
+    _ = try bus.emit(.{ .topic = "setup" });
+    _ = try bus.emit(.{ .topic = "noise" });
+    const t0 = loop_mod.nowNs();
+    while (s.triggers < 2 and loop_mod.nowNs() - t0 < 5 * std.time.ns_per_s) _ = try loop.poll({}, 100);
+    try testing.expectEqual(@as(usize, 2), s.triggers);
+}
+
+test "fix2: slow first callback: second waiter past its deadline gets timeout" {
+    var bus = try Bus.init(testing.allocator, .{});
+    defer bus.deinit();
+    const Tag = std.meta.Tag(AwaitResult);
+    const S = struct {
+        r1: ?Tag = null,
+        r2: ?Tag = null,
+        fn cb(ctx: ?*anyopaque, _: u64, w: Waiter, r: AwaitResult) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (w.client == 1) {
+                s.r1 = r;
+                // Sleep well past waiter 2's 30 ms deadline.
+                var ts: linux.timespec = .{ .sec = 0, .nsec = 80 * std.time.ns_per_ms };
+                _ = linux.nanosleep(&ts, null);
+            } else s.r2 = r;
+        }
+    };
+    var s: S = .{};
+    _ = try bus.awaitTopic("x", .{ .client = 1 }, 60_000, &s, S.cb);
+    _ = try bus.awaitTopic("x", .{ .client = 2 }, 30, &s, S.cb);
+    _ = try bus.emit(.{ .topic = "x" });
+    _ = bus.dispatch(10);
+    try testing.expectEqual(@as(?Tag, .event), s.r1);
+    try testing.expectEqual(@as(?Tag, .timeout), s.r2);
+}
+
+test "fix2: timers armed at absolute deadlines; expire refused in a callback is owed" {
+    var loop = try Loop.initAlloc(testing.allocator);
+    defer loop.deinit();
+    var bus = try Bus.init(testing.allocator, .{});
+    defer bus.deinit();
+    try bus.attach(&loop);
+    var rec: Rec = .{};
+    _ = try bus.awaitTopic("never", .{ .client = 1 }, 25, &rec, Rec.cb);
+    // The loop's heap holds exactly the awaiter's absolute deadline.
+    try testing.expectEqual(bus.awaiters.items[0].deadline, loop.heap.items[0].deadline);
+    // A callback that calls expire after the deadline: refused (busy), then
+    // paid when the round ends.
+    const S = struct {
+        bus: *Bus,
+        got: usize = 99,
+        fn on(ctx: ?*anyopaque, _: *const Event) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            var ts: linux.timespec = .{ .sec = 0, .nsec = 40 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+            s.got = s.bus.expire(loop_mod.nowNs());
+        }
+    };
+    var s: S = .{ .bus = &bus };
+    try bus.subscribe(.{ .ctx = &s, .on_event = S.on });
+    _ = try bus.emit(.{ .topic = "go" });
+    try testing.expectEqual(@as(usize, 1), bus.dispatch(1));
+    try testing.expectEqual(@as(usize, 0), s.got);
+    try testing.expectEqual(@as(usize, 1), rec.timeouts);
+    try testing.expectEqual(@as(usize, 0), bus.awaiterCount());
+    try testing.expectEqual(@as(usize, 0), loop.timerCount());
+}
+
+test "fix2: instance sources follow instance id rules" {
+    try testing.expect(validSource("instance:rev-1"));
+    try testing.expect(!validSource("instance:Rev1"));
+    try testing.expect(!validSource("instance:a_b"));
+    try testing.expect(!validSource("instance:" ++ "a" ** 64));
+    try testing.expect(validSource("instance:" ++ "a" ** 63));
 }

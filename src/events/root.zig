@@ -42,7 +42,7 @@ pub const Event = struct {
     timestamp_ns: i64 = 0,
 };
 
-pub const Error = error{ NotImplemented, QueueFull, OutOfMemory, SyscallFailed, NotWatched, TimerOverflow };
+pub const Error = error{ NotImplemented, QueueFull, OutOfMemory, SyscallFailed, NotWatched, TimerOverflow, Reentrant };
 
 /// Fixed-capacity single-threaded FIFO. Push fails with QueueFull, never
 /// blocks or grows. (The bus uses the thread-safe `MpscQueue`.)

@@ -5,7 +5,10 @@ const std = @import("std");
 const linux = std.os.linux;
 
 pub const fd_t = linux.fd_t;
-pub const Error = error{ OutOfMemory, SyscallFailed, NotWatched, TimerOverflow };
+/// Reentrant: `poll`/`run` called from a callback of the same loop.
+pub const SysError = error{ OutOfMemory, SyscallFailed };
+pub const TimerError = SysError || error{TimerOverflow};
+pub const Error = TimerError || error{ NotWatched, Reentrant };
 
 /// Called on readiness. `revents` is the epoll mask (EPOLL.IN, .PRI, .HUP...).
 pub const Callback = *const fn (ctx: ?*anyopaque, loop: *Loop, fd: fd_t, revents: u32) void;
@@ -42,7 +45,7 @@ pub fn nowNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
-pub fn check(r: usize) Error!usize {
+pub fn check(r: usize) SysError!usize {
     return switch (linux.errno(r)) {
         .SUCCESS => r,
         .NOMEM => error.OutOfMemory,
@@ -66,6 +69,8 @@ pub const Loop = struct {
     live: std.AutoHashMapUnmanaged(TimerId, void) = .empty,
     next_timer: TimerId = 1,
     armed_deadline: u64 = 0,
+    /// Inside `poll`: a nested `poll`/`run` from a callback is refused.
+    polling: bool = false,
 
     pub fn initAlloc(gpa: std.mem.Allocator) Error!Loop {
         const epfd: fd_t = @intCast(try check(linux.epoll_create1(linux.EPOLL.CLOEXEC)));
@@ -90,7 +95,7 @@ pub const Loop = struct {
         self.epfd = -1;
     }
 
-    fn ctlAdd(epfd: fd_t, fd: fd_t, mask: u32, key: u64) Error!void {
+    fn ctlAdd(epfd: fd_t, fd: fd_t, mask: u32, key: u64) SysError!void {
         var ev: linux.epoll_event = .{ .events = mask, .data = .{ .u64 = key } };
         _ = try check(linux.epoll_ctl(epfd, linux.EPOLL.CTL_ADD, fd, &ev));
     }
@@ -150,8 +155,14 @@ pub const Loop = struct {
     /// error.TimerOverflow if the first deadline does not fit in u64 ns. A
     /// repeating timer whose next deadline overflows is stopped (logged,
     /// counted in `timer_overflows`) after its last tick.
-    pub fn addTimer(self: *Loop, delay_ns: u64, interval_ns: u64, ctx: ?*anyopaque, cb: TimerCallback) Error!TimerId {
+    pub fn addTimer(self: *Loop, delay_ns: u64, interval_ns: u64, ctx: ?*anyopaque, cb: TimerCallback) TimerError!TimerId {
         const deadline = std.math.add(u64, nowNs(), delay_ns) catch return error.TimerOverflow;
+        return self.addTimerAt(deadline, interval_ns, ctx, cb);
+    }
+
+    /// Fire `cb` at absolute CLOCK_MONOTONIC `deadline` (`nowNs` scale;
+    /// already passed = next round), then every `interval_ns` if non-zero.
+    pub fn addTimerAt(self: *Loop, deadline: u64, interval_ns: u64, ctx: ?*anyopaque, cb: TimerCallback) TimerError!TimerId {
         const id = self.next_timer;
         self.next_timer += 1;
         try self.live.put(self.gpa, id, {});
@@ -187,7 +198,7 @@ pub const Loop = struct {
         }
     }
 
-    fn heapPush(self: *Loop, t: Timer) Error!void {
+    fn heapPush(self: *Loop, t: Timer) TimerError!void {
         try self.heap.append(self.gpa, t);
         var i = self.heap.items.len - 1;
         const h = self.heap.items;
@@ -222,7 +233,7 @@ pub const Loop = struct {
         }
     }
 
-    fn rearm(self: *Loop) Error!void {
+    fn rearm(self: *Loop) TimerError!void {
         const want: u64 = if (self.heap.items.len == 0) 0 else @max(self.heap.items[0].deadline, 1);
         if (want == self.armed_deadline) return;
         self.armed_deadline = want;
@@ -265,7 +276,13 @@ pub const Loop = struct {
     // ---- running ----
 
     /// One epoll round. `timeout_ms` -1 blocks. Returns ready count.
+    /// error.Reentrant, before any readiness is consumed, when called (or
+    /// via `run`) from inside a callback of this loop: nested pumping would
+    /// run other callbacks mid-dispatch and strand the outer round's work.
     pub fn poll(self: *Loop, handler: anytype, timeout_ms: i32) Error!usize {
+        if (self.polling) return error.Reentrant;
+        self.polling = true;
+        defer self.polling = false;
         var evs: [64]linux.epoll_event = undefined;
         const r = linux.epoll_wait(self.epfd, &evs, evs.len, timeout_ms);
         if (linux.errno(r) == .INTR) return 0;
