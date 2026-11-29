@@ -1731,6 +1731,9 @@ test "light: refused net namespace keeps the others, denies inet sockets, report
     try testing.expect(c.ns_flags & linux.CLONE.NEWPID != 0);
     try testing.expect(c.reduced.missing.net and !c.reduced.missing.pid);
     try testing.expect(c.reduced.inet_seccomp);
+    // No net ns and no Landlock ABI 6: AF_UNIX socket() is denied too.
+    try testing.expectEqual(landlock.abiVersion() < 6, c.reduced.unix_denied);
+    try testing.expect(!c.reduced.host_abstract_unix);
     try testing.expect(c.policy.?.no_net);
 }
 
@@ -1742,6 +1745,7 @@ test "enter: policy carries rlimits; a helper dying after clone neither hangs no
     defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
     const j = std.fs.path.join;
     var d: root.Diag = .{};
+    const fds_before = openFdCount();
     const inst = launch(a, .{
         .rung = .full,
         .rootfs = .{ .lower = &.{try j(a, &.{ base, "low" })}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
@@ -1758,6 +1762,10 @@ test "enter: policy carries rlimits; a helper dying after clone neither hangs no
         _ = root.wait(inst) catch {};
         root.release(inst);
     }
+    // Held per instance: pidfd, policy pidfd, 7 ns fds (no cgroup here);
+    // the workspace pin is gone after setup.
+    try testing.expectEqual(@as(usize, 2 + ns_count), openFdCount() - fds_before);
+    try testing.expect(openFdCount() - fds_before <= fdsPerInstance(.full));
     const e = root.enterWith(a, inst, .{ .argv = &.{ "/bin/busybox", "sh", "-c", "ulimit -n" }, .stdout = .pipe, .diag = &d }) catch |err| {
         std.debug.print("enter: {s}: {s}\n", .{ @errorName(err), d.message() });
         return err;
@@ -1776,4 +1784,197 @@ test "enter: policy carries rlimits; a helper dying after clone neither hangs no
     // wait4(-1, WNOHANG) is 0 while children exist and none is a zombie.
     var st: u32 = 0;
     try testing.expectEqual(@as(usize, 0), linux.wait4(-1, &st, linux.W.NOHANG, null));
+}
+
+fn openFdCount() usize {
+    var n: usize = 0;
+    var fd: i32 = 0;
+    while (fd < 4096) : (fd += 1) {
+        if (sys.ok(linux.fcntl(fd, linux.F.GETFD, 0))) n += 1;
+    }
+    return n;
+}
+
+/// Run `body` in a forked child (fresh copy of this process). The child
+/// must end with exit_group; returns its exit code.
+fn forked(comptime body: fn () noreturn) !u32 {
+    var args: sys.CloneArgs = .{ .exit_signal = @intFromEnum(linux.SIG.CHLD) };
+    const rc = sys.clone3(&args);
+    if (!sys.ok(rc)) return error.SkipZigTest;
+    if (rc == 0) body();
+    return sys.exitCode(try sys.waitPid(@intCast(rc)));
+}
+
+test "light with ruid 0 but euid != 0 is refused, not run with uid 0 (real, forked, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    const T = struct {
+        fn body() noreturn {
+            if (!sys.ok(linux.setresuid(0, 65534, 65534))) linux.exit_group(10);
+            if (linux.geteuid() == 0 or linux.getuid() != 0) linux.exit_group(11);
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            var d: root.Diag = .{};
+            if (launch(arena.allocator(), .{ .rung = .light, .uid = 65534, .gid = 65534, .argv = &.{"/bin/true"}, .cwd = "/", .diag = &d })) |c| {
+                _ = root.wait(c) catch {};
+                linux.exit_group(12);
+            } else |e| if (e != error.PermissionDenied) linux.exit_group(13);
+            if (std.mem.indexOf(u8, d.message(), "cannot be dropped") == null) linux.exit_group(14);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "a non-unix socket as stdio is refused when the policy denies network" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const s = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (!sys.ok(s)) return error.SkipZigTest;
+    defer sys.close(@intCast(s));
+    var d: root.Diag = .{};
+    try testing.expectError(error.InvalidSpec, launch(a.allocator(), .{ .rung = .light, .uid = 65534, .gid = 65534, .argv = &.{"/bin/true"}, .cwd = "/", .stdout = .{ .fd = @intCast(s) }, .diag = &d }));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "non-unix socket") != null);
+    // limits_only has no network policy: the same fd is accepted.
+    const c = try launch(a.allocator(), .{ .rung = .limits_only, .argv = &.{"/bin/true"}, .cwd = "/", .stdout = .{ .fd = @intCast(s) } });
+    defer root.release(c);
+    try testing.expectEqual(@as(u32, 0), try root.wait(c));
+}
+
+test "a granted path overlapping the daemon run dir is refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmpDir(a, "rundir");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
+    const run = try std.fmt.allocPrintSentinel(a, "{s}/run", .{base}, 0);
+    const sub = try std.fmt.allocPrintSentinel(a, "{s}/run/sub", .{base}, 0);
+    try testing.expect(sys.ok(linux.mkdirat(linux.AT.FDCWD, run, 0o755)));
+    try testing.expect(sys.ok(linux.mkdirat(linux.AT.FDCWD, sub, 0o755)));
+    var d: root.Diag = .{};
+    // An ancestor (rw) and a dir inside (ro) are both refused.
+    try testing.expectError(error.InvalidSpec, launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .run_dir = run, .rw_paths = &.{base}, .argv = &.{"/bin/true"}, .cwd = "/", .diag = &d }));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "run dir") != null);
+    try testing.expectError(error.InvalidSpec, launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .run_dir = run, .ro_paths = &.{sub}, .argv = &.{"/bin/true"}, .cwd = "/", .diag = &d }));
+    try testing.expect(pathsOverlap("/run/pelican", "/run"));
+    try testing.expect(pathsOverlap("/run/pelican/x", "/run/pelican"));
+    try testing.expect(!pathsOverlap("/run/pelican2", "/run/pelican"));
+    try testing.expect(pathsOverlap("/", "/run/pelican"));
+}
+
+test "1000 paths: InvalidSpec, not a crash" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const paths: [1000][]const u8 = @splat("/tmp");
+    var d: root.Diag = .{};
+    try testing.expectError(error.InvalidSpec, launch(a.allocator(), .{ .rung = .light, .uid = 65534, .gid = 65534, .rw_paths = &paths, .argv = &.{"/bin/true"}, .diag = &d }));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "at most 64") != null);
+    try testing.expectError(error.InvalidSpec, launch(a.allocator(), .{ .rung = .light, .uid = 65534, .gid = 65534, .ro_paths = &paths, .argv = &.{"/bin/true"} }));
+}
+
+test "a child killed before go: EPIPE not SIGPIPE, reaped, launcher survives (real, forked)" {
+    const T = struct {
+        fn body() noreturn {
+            sys.resetSignals(); // SIGPIPE back to its default: terminate
+            hooks.kill_before_go = true;
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            var d: root.Diag = .{};
+            if (launch(arena.allocator(), .{ .rung = .limits_only, .argv = &.{"/bin/true"}, .cwd = "/", .diag = &d })) |c| {
+                _ = root.wait(c) catch {};
+                linux.exit_group(10);
+            } else |e| if (e != error.SetupFailed) linux.exit_group(11);
+            if (std.mem.indexOf(u8, d.message(), "died before") == null) linux.exit_group(12);
+            // Reaped: no child left at all.
+            var st: u32 = 0;
+            if (sys.errnoOf(linux.wait4(-1, &st, linux.W.NOHANG, null)) != .CHILD) linux.exit_group(13);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "stdio .fd is validated and snapshotted before fds 0-2 are reserved (real, forked)" {
+    const T = struct {
+        fn body() noreturn {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            var d: root.Diag = .{};
+            // fd 0 closed and passed as stdin: refused, not silently our
+            // /dev/null reservation.
+            _ = linux.close(0);
+            if (launch(arena.allocator(), .{ .rung = .limits_only, .argv = &.{"/bin/true"}, .cwd = "/", .stdin = .{ .fd = 0 }, .diag = &d })) |c| {
+                _ = root.wait(c) catch {};
+                linux.exit_group(10);
+            } else |e| if (e != error.InvalidSpec) linux.exit_group(11);
+            if (std.mem.indexOf(u8, d.message(), "not open") == null) linux.exit_group(12);
+            if (launch(arena.allocator(), .{ .rung = .limits_only, .argv = &.{"/bin/true"}, .cwd = "/", .stdout = .{ .fd = 999 } })) |_| linux.exit_group(13) else |_| {}
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "a stdio pipe already made is closed when a later one fails (real, forked)" {
+    const T = struct {
+        fn body() noreturn {
+            // No holes below the highest open fd, then room for 3 more: the
+            // stdin pipe fits, the stdout pipe does not.
+            var top: i32 = 0;
+            var fd: i32 = 0;
+            while (fd < 4096) : (fd += 1) {
+                if (sys.ok(linux.fcntl(fd, linux.F.GETFD, 0))) top = fd;
+            }
+            fd = 0;
+            while (fd < top) : (fd += 1) {
+                if (!sys.ok(linux.fcntl(fd, linux.F.GETFD, 0))) _ = linux.openat(linux.AT.FDCWD, "/dev/null", .{}, 0);
+            }
+            const before = openFdCount();
+            const lim: linux.rlimit = .{ .cur = @intCast(top + 1 + 3), .max = 4096 };
+            if (!sys.ok(linux.prlimit(0, .NOFILE, &lim, null))) linux.exit_group(10);
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            if (launch(arena.allocator(), .{ .rung = .limits_only, .argv = &.{"/bin/true"}, .cwd = "/", .stdin = .pipe, .stdout = .pipe })) |c| {
+                _ = root.wait(c) catch {};
+                linux.exit_group(11);
+            } else |e| if (e != error.SystemResources) linux.exit_group(12);
+            if (openFdCount() != before) linux.exit_group(13);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "release racing enter: no use after free, policy freed, no fd leak (real, threads)" {
+    const live0 = liveCount();
+    const fds0 = openFdCount();
+    var round: usize = 0;
+    while (round < 20) : (round += 1) {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const inst = try launch(arena.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/" });
+        const T = struct {
+            fn run(c: Child, ok_count: *std.atomic.Value(u32)) void {
+                var i: usize = 0;
+                while (i < 4) : (i += 1) {
+                    var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                    defer ar.deinit();
+                    const e = enter(ar.allocator(), c, .{ .argv = &.{"/bin/true"}, .cwd = "/" }) catch continue;
+                    _ = root.wait(e) catch {};
+                    root.release(e);
+                    _ = ok_count.fetchAdd(1, .monotonic);
+                }
+            }
+        };
+        var oks: std.atomic.Value(u32) = .init(0);
+        const th = try std.Thread.spawn(.{}, T.run, .{ inst, &oks });
+        if (round % 2 == 1) {
+            var ts: linux.timespec = .{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+        }
+        root.release(inst); // races the thread's enters
+        th.join();
+        // The instance is ours and unreaped: its pid cannot be reused.
+        _ = linux.kill(inst.pid, .KILL);
+        _ = sys.waitPid(inst.pid) catch {};
+        // A released instance refuses enter.
+        try testing.expectError(error.NoSuchProcess, enter(arena.allocator(), inst, .{ .argv = &.{"/bin/true"} }));
+    }
+    try testing.expectEqual(live0, liveCount());
+    try testing.expectEqual(fds0, openFdCount());
 }
