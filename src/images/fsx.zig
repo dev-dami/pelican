@@ -21,6 +21,13 @@ pub const Error = error{
     TooDeep,
     /// The source changed between classification and open.
     SourceChanged,
+    /// An offset or size outside what the syscall can take.
+    OutOfRange,
+    /// A copy went past its byte or entry limit.
+    LimitExceeded,
+    /// A path component is not root-owned, or is group/other-writable,
+    /// where a privileged build requires a trusted chain.
+    Untrusted,
     Unexpected,
 };
 
@@ -63,6 +70,8 @@ pub const Stat = struct {
     ino: u64,
     dev_major: u32,
     dev_minor: u32,
+    uid: u32 = 0,
+    nlink: u32 = 1,
 
     pub fn isDir(s: Stat) bool {
         return s.mode & S.IFMT == S.IFDIR;
@@ -82,8 +91,8 @@ const AT_EMPTY_PATH = 0x1000;
 
 fn statxAt(dir: Fd, name: [*:0]const u8, flags: u32) Error!Stat {
     var sx: linux.Statx = undefined;
-    _ = try check(linux.statx(dir, name, flags, .{ .TYPE = true, .MODE = true, .SIZE = true, .BLOCKS = true, .INO = true }, &sx));
-    return .{ .mode = sx.mode, .size = sx.size, .blocks = sx.blocks, .ino = sx.ino, .dev_major = sx.dev_major, .dev_minor = sx.dev_minor };
+    _ = try check(linux.statx(dir, name, flags, .{ .TYPE = true, .MODE = true, .SIZE = true, .BLOCKS = true, .INO = true, .UID = true, .NLINK = true }, &sx));
+    return .{ .mode = sx.mode, .size = sx.size, .blocks = sx.blocks, .ino = sx.ino, .dev_major = sx.dev_major, .dev_minor = sx.dev_minor, .uid = sx.uid, .nlink = sx.nlink };
 }
 
 /// fstat of an open fd (works for O_PATH fds too).
@@ -125,8 +134,91 @@ pub fn createExcl(dir: Fd, name: []const u8, mode: u32) Error!Fd {
 }
 
 const OpenHow = extern struct { flags: u64, mode: u64, resolve: u64 };
-const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+
+/// openat2(dir, rel, flags, resolve). `rel` must be relative unless dir
+/// is AT_FDCWD. O_CLOEXEC is always added.
+pub fn openat2(dir: Fd, rel: []const u8, flags: linux.O, resolve: u64) Error!Fd {
+    var b: [4096]u8 = undefined;
+    const p = try z(&b, rel);
+    var f = flags;
+    f.CLOEXEC = true;
+    var how: OpenHow = .{ .flags = @as(u32, @bitCast(f)), .mode = 0, .resolve = resolve };
+    const r = linux.syscall4(.openat2, @bitCast(@as(isize, dir)), @intFromPtr(p.ptr), @intFromPtr(&how), @sizeOf(OpenHow));
+    return @intCast(try check(r));
+}
+
+/// Does `rel` exist inside the tree rooted at `root` (an open dir fd)?
+/// Resolved with RESOLVE_IN_ROOT: symlinks (absolute or `..`) stay inside
+/// `root` and never reach host files. The last component is not followed.
+pub fn existsInRoot(root: Fd, rel: []const u8) bool {
+    const r = std.mem.trimStart(u8, rel, "/");
+    if (r.len == 0) return true;
+    const fd = openat2(root, r, .{ .PATH = true, .NOFOLLOW = true }, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV) catch return false;
+    close(fd);
+    return true;
+}
+
+pub const OpenKind = enum { path, dir, file };
+
+/// A trusted component for privileged imports: root-owned and not
+/// group/other-writable (a sticky dir like /tmp is accepted as an ancestor;
+/// its root-owned child is what pins the chain).
+pub fn trusted(st: Stat, last: bool) bool {
+    if (st.uid != 0) return false;
+    if (st.mode & 0o022 == 0) return true;
+    return !last and st.isDir() and st.mode & S.ISVTX != 0;
+}
+
+/// Open absolute `path` walking it from "/" one component at a time with
+/// O_NOFOLLOW (a symlink anywhere is SymlinkInPath). With `require_trusted`
+/// every component, the target included, must pass `trusted`. Returns the
+/// target opened as `kind`, classified by fstat on that fd.
+pub fn openTrusted(path: []const u8, kind: OpenKind, require_trusted: bool) Error!Fd {
+    if (path.len == 0 or path[0] != '/') return error.BadPath;
+    var cur = try openat(linux.AT.FDCWD, "/", .{ .PATH = true, .DIRECTORY = true }, 0);
+    errdefer close(cur);
+    if (require_trusted and !trusted(try fstat(cur), false)) return error.Untrusted;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    var name: ?[]const u8 = it.next();
+    if (name == null) {
+        if (kind == .file) return error.BadPath;
+        const fd = try openat(cur, ".", .{ .DIRECTORY = kind == .dir, .PATH = kind == .path }, 0);
+        close(cur);
+        return fd;
+    }
+    while (name) |c| {
+        if (!validComponent(c)) return error.BadPath;
+        const nxt = it.next();
+        const last = nxt == null;
+        const flags: linux.O = if (!last) .{ .PATH = true, .NOFOLLOW = true, .DIRECTORY = true } else switch (kind) {
+            .path => .{ .PATH = true, .NOFOLLOW = true },
+            .dir => .{ .DIRECTORY = true, .NOFOLLOW = true },
+            .file => .{ .NOFOLLOW = true, .NONBLOCK = true },
+        };
+        // O_NOFOLLOW on a link gives ELOOP (file) or ENOTDIR (O_DIRECTORY).
+        const fd = openat(cur, c, flags, 0) catch |e| {
+            if (e == error.NotDir) {
+                const ls = lstatAt(cur, c) catch return e;
+                if (ls.isLink()) return error.SymlinkInPath;
+            }
+            return e;
+        };
+        errdefer close(fd);
+        const st = try fstat(fd);
+        if (st.isLink()) return error.SymlinkInPath;
+        if (require_trusted and !trusted(st, last)) return error.Untrusted;
+        if (last and kind == .file and !st.isReg()) return error.BadPath;
+        close(cur);
+        cur = fd;
+        name = nxt;
+    }
+    return cur;
+}
 
 /// Open absolute `path` refusing a symlink in ANY component (openat2
 /// RESOLVE_NO_SYMLINKS). Pass a realpath. `dir` selects O_DIRECTORY.
@@ -178,19 +270,38 @@ pub fn writeAll(fd: Fd, data: []const u8) Error!void {
 
 /// Copy all bytes of `src` to `dst` (both plain fds).
 pub fn copyFd(src: Fd, dst: Fd) Error!void {
+    var left: u64 = std.math.maxInt(u64);
+    _ = try copyFdLimit(src, dst, &left);
+}
+
+/// Copy `src` to `dst`, charging every byte to `left`; stops with
+/// LimitExceeded before writing past it (a file growing mid-copy included).
+pub fn copyFdLimit(src: Fd, dst: Fd, left: *u64) Error!u64 {
     var buf: [64 * 1024]u8 = undefined;
+    var total: u64 = 0;
     while (true) {
         const r = linux.read(src, &buf, buf.len);
         if (linux.errno(r) == .INTR) continue;
         const n = try check(r);
-        if (n == 0) return;
+        if (n == 0) return total;
+        if (n > left.*) return error.LimitExceeded;
+        left.* -= n;
         try writeAll(dst, buf[0..n]);
+        total += n;
     }
 }
 
 pub fn flockEx(fd: Fd) Error!void {
+    return flock(fd, std.posix.LOCK.EX);
+}
+
+pub fn flockSh(fd: Fd) Error!void {
+    return flock(fd, std.posix.LOCK.SH);
+}
+
+fn flock(fd: Fd, op: i32) Error!void {
     while (true) {
-        const r = linux.flock(fd, std.posix.LOCK.EX);
+        const r = linux.flock(fd, op);
         if (linux.errno(r) == .INTR) continue;
         _ = try check(r);
         return;
@@ -202,6 +313,47 @@ pub fn renameNoReplace(old: []const u8, new: []const u8) Error!void {
     var b1: [4096]u8 = undefined;
     var b2: [4096]u8 = undefined;
     _ = try check(linux.renameat2(linux.AT.FDCWD, (try z(&b1, old)).ptr, linux.AT.FDCWD, (try z(&b2, new)).ptr, .{ .NOREPLACE = true }));
+}
+
+/// renameat2(RENAME_NOREPLACE) relative to directory fds.
+pub fn renameNoReplaceAt(odir: Fd, old: []const u8, ndir: Fd, new: []const u8) Error!void {
+    var b1: [4096]u8 = undefined;
+    var b2: [4096]u8 = undefined;
+    _ = try check(linux.renameat2(odir, (try z(&b1, old)).ptr, ndir, (try z(&b2, new)).ptr, .{ .NOREPLACE = true }));
+}
+
+/// Remove entry `name` of `dir` and everything below it, never following a
+/// symlink. Dirs we own get u+rwx first (via the opened no-follow fd), so a
+/// rootless store can delete read-only copied dirs. Returns the first error.
+pub fn deleteTreeAt(arena: std.mem.Allocator, dir: Fd, name: []const u8) (Error || error{OutOfMemory})!void {
+    return deleteTreeDepth(arena, dir, name, 0);
+}
+
+fn deleteTreeDepth(arena: std.mem.Allocator, dir: Fd, name: []const u8, depth: u32) (Error || error{OutOfMemory})!void {
+    if (depth > 512) return error.TooDeep;
+    const p = openPathAt(dir, name) catch |e| switch (e) {
+        error.NotFound => return,
+        else => return e,
+    };
+    const st = fstat(p) catch |e| {
+        close(p);
+        return e;
+    };
+    close(p);
+    if (!st.isDir()) return unlinkAt(dir, name, false) catch |e| switch (e) {
+        error.NotFound => {},
+        else => e,
+    };
+    const d = try openDirAt(dir, name);
+    defer close(d);
+    const dst = try fstat(d);
+    if (!dst.same(st)) return error.SourceChanged;
+    if (dst.uid == linux.geteuid() and dst.mode & 0o700 != 0o700) try fchmod(d, (dst.mode & 0o7777) | 0o700);
+    for (try listDir(arena, d)) |n| try deleteTreeDepth(arena, d, n, depth + 1);
+    unlinkAt(dir, name, true) catch |e| switch (e) {
+        error.NotFound => {},
+        else => return e,
+    };
 }
 
 /// Names in an open directory fd (excluding . and ..), arena-allocated.
@@ -229,9 +381,15 @@ pub fn listDir(arena: std.mem.Allocator, dir: Fd) (Error || error{OutOfMemory})!
 pub const FdSource = struct {
     fd: Fd,
     pub fn readAt(self: FdSource, buf: []u8, off: u64) anyerror!usize {
+        // pread takes a signed offset: check the whole range [off, off+len)
+        // fits before the syscall (an attacker-controlled offset above
+        // i64 max must be an error, not a trap).
+        const end = std.math.add(u64, off, buf.len) catch return error.OutOfRange;
+        if (end > std.math.maxInt(i64)) return error.OutOfRange;
         var done: usize = 0;
         while (done < buf.len) {
-            const r = linux.pread(self.fd, buf[done..].ptr, buf.len - done, @intCast(off + done));
+            const pos: i64 = @intCast(off + done);
+            const r = linux.pread(self.fd, buf[done..].ptr, buf.len - done, pos);
             if (linux.errno(r) == .INTR) continue;
             const n = try check(r);
             if (n == 0) break;

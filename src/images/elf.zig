@@ -4,6 +4,7 @@
 //! overflow-safe math against the data actually read; bad input is an
 //! error, never a trap.
 const std = @import("std");
+const fsx = @import("fsx.zig");
 
 pub const Info = struct {
     class64: bool,
@@ -20,6 +21,8 @@ const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
 const DT_STRTAB: u64 = 5;
 const DT_STRSZ: u64 = 10;
+const DT_RPATH: u64 = 15;
+const DT_RUNPATH: u64 = 29;
 
 /// Caps on what we read from one file (keeps memory bounded).
 const max_phdr_bytes: u64 = 1 << 20;
@@ -93,6 +96,8 @@ pub const Deps = struct {
     interp: ?[]const u8,
     /// DT_NEEDED sonames (plain file names, never containing '/').
     needed: []const []const u8,
+    /// DT_RPATH and DT_RUNPATH strings (colon lists, raw).
+    rpath: []const []const u8 = &.{},
 };
 
 pub const DepsError = ParseError || error{ OutOfMemory, ReadFailed, BadName };
@@ -172,10 +177,12 @@ pub fn deps(arena: std.mem.Allocator, src: anytype) DepsError!Deps {
         }
     }
     var needed: std.ArrayList([]const u8) = .empty;
+    var rpath: std.ArrayList([]const u8) = .empty;
     if (dyn) |d| {
         const ent: u64 = if (h.class64) 16 else 8;
         const raw = try readExact(arena, src, d.offset, d.filesz, max_dynamic);
         var offs: std.ArrayList(u64) = .empty;
+        var roffs: std.ArrayList(u64) = .empty;
         var strtab: ?u64 = null;
         var strsz: ?u64 = null;
         var k: u64 = 0;
@@ -189,12 +196,16 @@ pub fn deps(arena: std.mem.Allocator, src: anytype) DepsError!Deps {
                     if (offs.items.len >= max_needed) return error.Truncated;
                     try offs.append(arena, val);
                 },
+                DT_RPATH, DT_RUNPATH => {
+                    if (roffs.items.len >= 16) return error.Truncated;
+                    try roffs.append(arena, val);
+                },
                 DT_STRTAB => strtab = val,
                 DT_STRSZ => strsz = val,
                 else => {},
             }
         }
-        if (offs.items.len > 0) {
+        if (offs.items.len > 0 or roffs.items.len > 0) {
             const va = strtab orelse return error.Truncated;
             // Map the string table's vaddr to a file offset via PT_LOAD.
             var file_off: ?u64 = null;
@@ -219,9 +230,14 @@ pub fn deps(arena: std.mem.Allocator, src: anytype) DepsError!Deps {
                 if (name.len == 0 or name.len > 255 or std.mem.indexOfScalar(u8, name, '/') != null or name[0] == '.') return error.BadName;
                 try needed.append(arena, name);
             }
+            for (roffs.items) |o| {
+                if (o >= strs.len) return error.Truncated;
+                const rest = strs[@intCast(o)..];
+                try rpath.append(arena, rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return error.Truncated]);
+            }
         }
     }
-    return .{ .class64 = h.class64, .machine = h.machine, .interp = interp, .needed = needed.items };
+    return .{ .class64 = h.class64, .machine = h.machine, .interp = interp, .needed = needed.items, .rpath = rpath.items };
 }
 
 /// Read the first 64 KiB of `path` and parse it.
@@ -337,6 +353,109 @@ test "fuzz: random, truncated and mutated input never traps" {
         _ = parse(buf[0..len]) catch {};
         _ = deps(a.allocator(), SliceSource{ .bytes = buf[0..len] }) catch {};
     }
+}
+
+/// A mktemp-style scratch file: /tmp/pelican-c7-fuzz-<pid>-<random>,
+/// created O_EXCL, unlinked right away (the fd keeps it alive).
+fn scratchFd() !fsx.Fd {
+    var tries: usize = 0;
+    while (tries < 16) : (tries += 1) {
+        var nb: [64]u8 = undefined;
+        var rnd: u64 = undefined;
+        _ = std.os.linux.getrandom(std.mem.asBytes(&rnd).ptr, 8, 0);
+        const name = try std.fmt.bufPrint(&nb, "pelican-c7-fuzz-{d}-{x}", .{ std.os.linux.getpid(), rnd });
+        const dir = try fsx.openTrusted("/tmp", .dir, false);
+        defer fsx.close(dir);
+        const w = fsx.createExcl(dir, name, 0o600) catch |e| switch (e) {
+            error.Exists => continue,
+            else => return e,
+        };
+        fsx.close(w);
+        const fd = try fsx.openFileAt(dir, name);
+        try fsx.unlinkAt(dir, name, false);
+        return fd;
+    }
+    return error.Exists;
+}
+
+fn writeFuzz(path_fd: fsx.Fd, data: []const u8) !void {
+    // Same inode via /proc: rewrite from offset 0 and truncate.
+    var pb: [64]u8 = undefined;
+    const p = try std.fmt.bufPrintZ(&pb, "/proc/self/fd/{d}", .{path_fd});
+    const r = std.os.linux.open(p.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(r) != .SUCCESS) return error.Unexpected;
+    const w: fsx.Fd = @intCast(r);
+    defer fsx.close(w);
+    try fsx.writeAll(w, data);
+}
+
+test "FdSource: offsets above i64 max are an error, not a trap" {
+    const fd = try scratchFd();
+    defer fsx.close(fd);
+    var b: [0x200]u8 = undefined;
+    synth(&b);
+    try writeFuzz(fd, &b);
+    var out: [16]u8 = undefined;
+    const src = fsx.FdSource{ .fd = fd };
+    try std.testing.expectError(error.OutOfRange, src.readAt(&out, std.math.maxInt(u64) - 4));
+    try std.testing.expectError(error.OutOfRange, src.readAt(&out, std.math.maxInt(i64) - 4));
+    try std.testing.expectError(error.OutOfRange, src.readAt(&out, @as(u64, std.math.maxInt(i64)) + 1));
+    try std.testing.expectEqual(@as(usize, 16), try src.readAt(&out, 0));
+    // phoff and PT_INTERP offset past i64 max through deps().
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    std.mem.writeInt(u64, b[0x40 + 56 + 8 ..][0..8], std.math.maxInt(u64) - 8, .little);
+    try writeFuzz(fd, &b);
+    try std.testing.expectError(error.ReadFailed, deps(a.allocator(), src));
+    synth(&b);
+    std.mem.writeInt(u64, b[0x20..0x28], @as(u64, 1) << 63, .little);
+    try writeFuzz(fd, &b);
+    try std.testing.expectError(error.ReadFailed, deps(a.allocator(), src));
+}
+
+test "fuzz: FdSource over a scratch file never traps" {
+    const fd = try scratchFd();
+    defer fsx.close(fd);
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    var prng = std.Random.DefaultPrng.init(0xF7);
+    const r = prng.random();
+    var good: [0x200]u8 = undefined;
+    synth(&good);
+    var buf: [0x200]u8 = undefined;
+    var iter: usize = 0;
+    while (iter < 1500) : (iter += 1) {
+        _ = a.reset(.retain_capacity);
+        buf = good;
+        switch (iter % 3) {
+            0 => r.bytes(&buf),
+            1 => {
+                var k: usize = 0;
+                while (k < 1 + r.uintLessThan(usize, 8)) : (k += 1) buf[r.uintLessThan(usize, buf.len)] = r.int(u8);
+            },
+            else => {
+                const at = r.uintLessThan(usize, buf.len - 8);
+                // Bias toward huge values: the signed-offset edge.
+                const v: u64 = if (r.boolean()) r.int(u64) | (@as(u64, 1) << 63) else r.int(u64);
+                std.mem.writeInt(u64, buf[at..][0..8], v, .little);
+            },
+        }
+        const len = r.uintAtMost(usize, buf.len);
+        try writeFuzz(fd, buf[0..len]);
+        _ = deps(a.allocator(), fsx.FdSource{ .fd = fd }) catch {};
+    }
+}
+
+test "deps: DT_RUNPATH strings are reported" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    var b: [0x200]u8 = undefined;
+    synth(&b);
+    // Turn the second DT_NEEDED into DT_RUNPATH pointing at "libm.so".
+    std.mem.writeInt(u64, b[0x120 + 16 ..][0..8], DT_RUNPATH, .little);
+    const d = try deps(a.allocator(), SliceSource{ .bytes = &b });
+    try std.testing.expectEqual(@as(usize, 1), d.needed.len);
+    try std.testing.expectEqualStrings("libm.so", d.rpath[0]);
 }
 
 test "deps of a real dynamic host binary" {
