@@ -2,7 +2,7 @@
 # i1: full instance lifecycle against a real daemon, end to end.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as root (full rung)
-#   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh --rootless  # root re-runs it as temp user pti1
+#   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh --rootless  # root re-runs it as temp user pti1<pid>
 #   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as any non-root user (light rung)
 #
 # Steps (TAP-style "ok N - what" / "not ok N - what"; exit 1 if any fail):
@@ -29,15 +29,15 @@ PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/
 [[ -x "$PELICAN" ]] || { echo "t_i1: no binary at $PELICAN" >&2; exit 2; }
 
 # ---------------------------------------------------------------------------
-# --rootless (as root): re-run this script as unprivileged temp user pti1.
+# --rootless (as root): re-run this script as unprivileged temp user pti1<pid> (unique per run, so concurrent runs never share it).
 # ---------------------------------------------------------------------------
 if [[ "${1:-}" == "--rootless" ]]; then
   if [[ $(id -u) -ne 0 ]]; then
-    echo "t_i1: --rootless is run as root (it drops to user pti1); as non-root just run without it" >&2
+    echo "t_i1: --rootless is run as root (it drops to a temp user pti1<pid>); as non-root just run without it" >&2
     exit 2
   fi
   command -v setpriv >/dev/null || { echo "skip: no setpriv"; exit 0; }
-  rl_user=pti1 rl_created=0 rl_home="" rl_work="" rl_cg="" rl_cg_created=0
+  rl_user="pti1$$"; rl_user="${rl_user:0:31}"; rl_created=0 rl_home="" rl_work="" rl_cg="" rl_cg_created=0
   rl_cleanup() {
     if [[ $rl_cg_created -eq 1 && -d "$rl_cg" ]]; then
       echo 1 >"$rl_cg/cgroup.kill" 2>/dev/null || true
@@ -234,7 +234,14 @@ if [[ $g_ok -eq 1 ]]; then ok "checkpoint/hibernate/resume keeps note.txt"
 else notok "checkpoint/hibernate/resume keeps note.txt; failed:$g_why"; fi
 
 # --- h. a process inside an instance cannot use the daemon socket ----------------
+# Proof is the daemon's own verdict: the peer_rejected code (never a generic
+# EPERM from connect or the socket mode) plus a new "refused sandboxed peer"
+# line in the daemon log.
 sock="$PELICAN_RUN_DIR/pelican.sock"
+refusals() { grep -c 'refused sandboxed peer' "$logf" 2>/dev/null || true; }
+daemon_rejected() { # $1 = client output, $2 = refusals before
+  grep -q 'peer_rejected' <<<"$1" && [[ "$(refusals)" -gt "$2" ]]
+}
 if [[ $is_root -eq 1 ]]; then
   # Full rung: private rootfs; the socket should not even exist inside.
   out="$(P exec w1 -- /bin/sh -c "if test -e '$sock'; then echo VISIBLE; else echo HIDDEN; fi" 2>&1)"
@@ -245,24 +252,68 @@ if [[ $is_root -eq 1 ]]; then
   esac
   # The daemon's own check: a host-side client placed in the instance
   # cgroup (as if it escaped the rootfs) is refused by SO_PEERCRED.
+  before="$(refusals)"
   out="$(sh -c 'echo $$ > "$1/cgroup.procs" && exec "$2" status' _ "$cg/i-w1" "$PELICAN" 2>&1)"; hrc=$?
-  if [[ $hrc -ne 0 ]] && grep -Eqi 'permission|denied|refused' <<<"$out"; then
-    ok "peer inside instance cgroup rejected by the daemon"
+  if [[ $hrc -ne 0 ]] && daemon_rejected "$out" "$before"; then
+    ok "peer inside instance cgroup rejected by the daemon (peer_rejected + log line)"
   else
-    notok "peer inside instance cgroup rejected by the daemon"; diag "rc=$hrc: $out"
+    notok "peer inside instance cgroup rejected by the daemon (peer_rejected + log line)"; diag "rc=$hrc: $out"; diag "$(tail -n 5 "$logf")"
   fi
 else
-  # Light rung: host fs is visible, so try the real client from inside.
-  out="$(P exec w1 -- /usr/bin/env "PELICAN_SOCKET=$sock" "$PELICAN" status 2>&1)"; hrc=$?
-  if [[ $hrc -ne 0 ]] && grep -Eqi 'permission|denied' <<<"$out"; then
-    ok "sandbox->socket rejected (light rung)"
+  # Light rung: host fs is visible but Landlock refuses to exec the pelican
+  # binary from outside the allowlist (a generic EPERM that proves nothing),
+  # so speak the protocol from an allowed interpreter: connect + hello.
+  # shellcheck disable=SC2016
+  py='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+try: s.sendall(b"{\"v\":1,\"id\":1,\"method\":\"hello\",\"params\":{\"version\":1}}\n")
+except OSError: pass
+print(s.makefile().readline().strip())
+sys.exit(1)'
+  before="$(refusals)"
+  if [[ -x /usr/bin/python3 ]]; then
+    out="$(P exec w1 -- /usr/bin/python3 -c "$py" "$sock" 2>&1)"; hrc=$?
   else
-    notok "sandbox->socket rejected (light rung)"; diag "rc=$hrc: $out"
+    out="$(P exec w1 -- /usr/bin/env "PELICAN_SOCKET=$sock" "$PELICAN" status 2>&1)"; hrc=$?
+  fi
+  if [[ $hrc -ne 0 ]] && daemon_rejected "$out" "$before"; then
+    ok "sandbox->socket rejected by the daemon (light rung; peer_rejected + log line)"
+  else
+    notok "sandbox->socket rejected by the daemon (light rung; peer_rejected + log line)"; diag "rc=$hrc: $out"; diag "$(tail -n 5 "$logf")"
   fi
 fi
 
+# --- k. crash: SIGKILL the daemon with w1 running, restart, nothing stranded ------
+# A restarted daemon evicts every instance (no process survives a restart), so
+# w1's leftover process must be killed (root: adoptOrKill on the old cgroup;
+# rootless without a cgroup: w1 is the init of its pid namespace) and its
+# cgroup removed; w1 itself stays, evicted, for step i.
+k_ok=1 k_why=""
+pgrep -f "$mark" >/dev/null || { k_ok=0; k_why+=" w1-not-running-before"; }
+kill -KILL "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+"$PELICAN" "${dargs[@]}" >>"$logf" 2>&1 </dev/null &
+daemon_pid=$!
+up=0
+for _ in $(seq 100); do
+  if P status >/dev/null 2>&1; then up=1; break; fi
+  kill -0 "$daemon_pid" 2>/dev/null || break
+  sleep 0.1
+done
+[[ $up -eq 1 ]] || { k_ok=0; k_why+=" restart"; }
+for _ in $(seq 50); do pgrep -f "$mark" >/dev/null || break; sleep 0.1; done
+if pgrep -f "$mark" >/dev/null; then k_ok=0; k_why+=" stranded:$(pgrep -f "$mark" | tr '\n' ,)"; fi
+if [[ $is_root -eq 1 ]]; then
+  [[ ! -e "$cg/i-w1" ]] || { k_ok=0; k_why+=" cgroup-i-w1-left"; }
+fi
+P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(evicted|hibernated)' || { k_ok=0; k_why+=" w1-not-evicted"; }
+if [[ $k_ok -eq 1 ]]; then ok "daemon SIGKILLed with w1 running: restart kills the leftover, nothing stranded"
+else notok "daemon SIGKILLed with w1 running: restart kills the leftover, nothing stranded;$k_why"; diag "$(tail -n 8 "$logf")"; fi
+
 # --- i. destroy removes cgroup and instance dir ----------------------------------
 i_cg_before=0 i_dir_before=0
+# After the crash step w1 is evicted with no process or cgroup (its argv is
+# not kept across restarts); destroy must still leave nothing behind.
 [[ $is_root -eq 1 && -d "$cg/i-w1" ]] && i_cg_before=1
 [[ -d "$PELICAN_DATA_DIR/instances/w1" ]] && i_dir_before=1
 out="$(P destroy w1 2>&1)"; drc=$?
@@ -271,7 +322,6 @@ i_ok=1 i_why=""
 [[ $i_dir_before -eq 1 ]] || { i_ok=0; i_why+=" no-instance-dir-before"; }
 [[ ! -e "$PELICAN_DATA_DIR/instances/w1" ]] || { i_ok=0; i_why+=" instance-dir-left"; }
 if [[ $is_root -eq 1 ]]; then
-  [[ $i_cg_before -eq 1 ]] || { i_ok=0; i_why+=" no-cgroup-before"; }
   [[ ! -e "$cg/i-w1" ]] || { i_ok=0; i_why+=" cgroup-left"; }
 fi
 if [[ $i_ok -eq 1 ]]; then ok "destroy w1 removes cgroup and instance dir"

@@ -45,12 +45,15 @@ pub const ready_timeout_ms: i64 = 10_000;
 pub const log_file = "pelican.log";
 
 /// Resolved daemon paths: flags > env (PELICAN_CONFIG_DIR, PELICAN_DATA_DIR,
-/// PELICAN_RUN_DIR) > platform defaults.
+/// PELICAN_RUN_DIR) > platform defaults. PELICAN_CONFIG (a dir, or a file
+/// ending in .toml) picks the config when no config dir is given.
 pub fn resolve(arena: std.mem.Allocator, env: *const std.process.Environ.Map, opts: Options) !modules.Paths {
     const base = try platform.resolvePaths(arena, platform.detectMode(), env);
     const run_dir = opts.run_dir orelse nonEmpty(env.get("PELICAN_RUN_DIR")) orelse base.run_dir;
+    const dir_override = opts.config_dir orelse nonEmpty(env.get("PELICAN_CONFIG_DIR"));
     return .{
-        .config_dir = opts.config_dir orelse nonEmpty(env.get("PELICAN_CONFIG_DIR")) orelse base.config_dir,
+        .config_dir = dir_override orelse base.config_dir,
+        .config_file = if (dir_override != null) "" else base.config_file,
         .data_dir = opts.data_dir orelse nonEmpty(env.get("PELICAN_DATA_DIR")) orelse base.data_dir,
         .run_dir = run_dir,
         .socket = try std.fs.path.join(arena, &.{ run_dir, platform.socket_name }),
@@ -182,7 +185,6 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         .log = ctx.err,
         .socket_path = paths.socket,
         // Peers inside any instance cgroup are refused (sandbox -> socket).
-        .instance_cgroup_prefix = if (mods.tree) |t| t.base.rel() else null,
         .cgroup_base = if (mods.tree) |t| t.base else null,
     });
     defer srv.deinit();
