@@ -247,6 +247,23 @@ pub fn setXattrCreate(fd: i32, name: [:0]const u8, value: []const u8) Error!void
     _ = try check(linux.fsetxattr(fd, name.ptr, value.ptr, value.len, 1));
 }
 
+/// fsetxattr with no flags: create or replace.
+pub fn setXattr(fd: i32, name: [:0]const u8, value: []const u8) Error!void {
+    _ = try check(linux.fsetxattr(fd, name.ptr, value.ptr, value.len, 0));
+}
+
+/// fremovexattr; NotFound/Unsupported (ENODATA) when it is not set.
+pub fn removeXattr(fd: i32, name: [:0]const u8) Error!void {
+    _ = try check(linux.fremovexattr(@intCast(fd), name.ptr));
+}
+
+/// flistxattr into buf: NUL-separated names. NoSpace if buf is too small.
+pub fn listXattr(fd: i32, buf: []u8) Error![]const u8 {
+    const r = linux.flistxattr(fd, buf.ptr, buf.len);
+    if (linux.errno(r) == .RANGE) return error.NoSpace;
+    return buf[0..try check(r)];
+}
+
 /// Calls f(ctx, name) for each subdirectory of dirfd (via a fresh open
 /// file description, so dirfd's offset is untouched).
 pub fn eachSubdir(dirfd: i32, ctx: anytype, comptime f: fn (@TypeOf(ctx), []const u8) Error!void) Error!void {

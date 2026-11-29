@@ -14,18 +14,27 @@
 //! the fd) and every group is reached by walking one component at a time
 //! with openat(O_DIRECTORY|O_NOFOLLOW). Handles (`Base`, `Group`, `Tree`)
 //! hold those dir fds, and every mkdir, control-file open, xattr, write and
-//! rmdir is made relative to a held fd. Paths in handles are for display and
-//! for /proc/<pid>/cgroup comparison only; they are never re-resolved.
-//! Handles own their fds: call `deinit`/`close`.
+//! rmdir is made relative to a held fd. Paths in handles are for display
+//! only; no decision compares path strings. Membership questions ("is this
+//! process inside that group?") are answered by identity: see
+//! `pidInSubtree`. Handles own their fds: call `deinit`/`close`.
 //!
 //! Ownership is explicit: a `Group` may be removed only when its handle says
 //! `owned` and its held parent is the tree's base. Nothing is inferred from
-//! names. Root mode: owned = created exclusively, or marked with trusted.*
-//! (only CAP_SYS_ADMIN can set it). Rootless: a user.* marker can be forged
-//! by anyone who can write the delegated cgroup, so it is never enough:
-//! owned = created exclusively by this `Tree` (kept in memory by cgroup
-//! inode), and a management subtree left by an earlier run is reused only
-//! after it was removed while empty (a populated one is NotOwned).
+//! names. A marker on an instance dir is never enough rootless (the user.*
+//! marker can be forged). Ownership is durable and verified instead:
+//!  - one writer: a live `Tree` holds an exclusive flock on `<base>/runtime`
+//!    for its whole life, so a second daemon gets Busy and a crashed one
+//!    releases it with its last fd;
+//!  - records: every instance group this tree creates is recorded as an
+//!    xattr on the base dir, `<prefix>i.<id>` = its cgroup inode (kernfs ids
+//!    are never reused within a boot). Root: trusted.* (CAP_SYS_ADMIN only).
+//!    Rootless: user.* on the management subtree `<delegated>/pelican`,
+//!    which only the delegated uid can write and which instances never see
+//!    (they run in `i-<id>` below it, behind their own cgroup namespace);
+//!  - after a crash, `Tree.adoptOrKill` re-adopts or cgroup.kills exactly the
+//!    groups whose inode matches their record, and leaves anything else
+//!    alone.
 const std = @import("std");
 const linux = std.os.linux;
 pub const fs = @import("fs.zig");
@@ -119,12 +128,15 @@ pub const Pressure = struct { some_avg10: f32 = 0, full_avg10: f32 = 0 };
 
 /// A cgroup directory handle. Owns `fd` and `parent_fd`.
 pub const Group = struct {
-    /// Absolute path (display, and /proc/<pid>/cgroup checks via `rel`).
+    /// Absolute path (display only; `path[0..rel_start]` is the mount).
     path: []const u8,
     /// Index in `path` where the mount-relative cgroup path starts.
     rel_start: usize = 0,
     /// O_RDONLY|O_DIRECTORY fd of the group itself.
     fd: i32 = -1,
+    /// Held cgroup2 mount root (tree base and `openGroup` handles; -1 for
+    /// instances, whose checks reopen the mount from `path[0..rel_start]`).
+    mount_fd: i32 = -1,
     /// Held parent dir (instances only; -1 for base/runtime/opened groups).
     parent_fd: i32 = -1,
     /// Leaf name in parent.
@@ -134,7 +146,12 @@ pub const Group = struct {
     /// may be removed.
     owned: bool = false,
 
-    /// The cgroup path as /proc/<pid>/cgroup shows it ("/a/b").
+    /// The cgroup path as /proc/<pid>/cgroup shows it in the daemon's own
+    /// cgroup namespace ("/a/b"). For a tree base and runtime, `setup`
+    /// verified that this path, opened under the held mount fd, is the very
+    /// directory `fd` holds and that the mount is this process's cgroupns
+    /// view (`verifyView`). Display and logs only: membership checks use
+    /// `pidInSubtree`, never this string.
     pub fn rel(g: Group) []const u8 {
         return g.path[g.rel_start..];
     }
@@ -142,8 +159,10 @@ pub const Group = struct {
     pub fn close(g: *Group) void {
         fs.close(g.fd);
         fs.close(g.parent_fd);
+        fs.close(g.mount_fd);
         g.fd = -1;
         g.parent_fd = -1;
+        g.mount_fd = -1;
     }
 };
 
@@ -202,6 +221,45 @@ fn hasMarker(fd: i32, mode: Mode) bool {
     var v: [32]u8 = undefined;
     const got = fs.getXattr(fd, markerName(mode), &v) catch return false;
     return std.mem.eql(u8, got, owner_value);
+}
+
+/// Ownership records live on the tree's base dir: `<prefix><id>` = the
+/// instance group's cgroup inode in decimal. Root: trusted.* (only
+/// CAP_SYS_ADMIN can write or read it). Rootless: user.* on the management
+/// subtree (only the delegated uid can write it; instances never see it).
+pub const record_prefix_root = "trusted.pelican.i.";
+pub const record_prefix_user = "user.pelican.i.";
+
+fn recordPrefix(mode: Mode) []const u8 {
+    return if (mode == .root) record_prefix_root else record_prefix_user;
+}
+
+const RecordName = [96]u8;
+
+fn recordName(buf: *RecordName, mode: Mode, id: []const u8) [:0]const u8 {
+    // ids are validated (<= 64 bytes), so this always fits.
+    return std.fmt.bufPrintZ(buf, "{s}{s}", .{ recordPrefix(mode), id }) catch unreachable;
+}
+
+fn writeRecord(base_fd: i32, mode: Mode, id: []const u8, ino: u64) Error!void {
+    var nb: RecordName = undefined;
+    var vb: [24]u8 = undefined;
+    try fsE(fs.setXattr(base_fd, recordName(&nb, mode, id), std.fmt.bufPrint(&vb, "{d}", .{ino}) catch unreachable));
+}
+
+/// The recorded inode for `id`, or null (none, unreadable or malformed).
+fn recordedIno(base_fd: i32, mode: Mode, id: []const u8) ?u64 {
+    var nb: RecordName = undefined;
+    var vb: [32]u8 = undefined;
+    const v = fs.getXattr(base_fd, recordName(&nb, mode, id), &vb) catch return null;
+    return std.fmt.parseInt(u64, v, 10) catch null;
+}
+
+/// Drop `id`'s record if it still names `ino` (never another group's).
+fn dropRecord(base_fd: i32, mode: Mode, id: []const u8, ino: u64) void {
+    if (recordedIno(base_fd, mode, id) != ino) return;
+    var nb: RecordName = undefined;
+    fs.removeXattr(base_fd, recordName(&nb, mode, id)) catch {};
 }
 
 /// `path` relative to `mount`: plain components strictly inside it.
@@ -367,21 +425,36 @@ pub const Tree = struct {
     /// Held parent of the base: root mode the dir holding `root_path`
     /// (for `destroy`), rootless the delegated cgroup; else -1.
     base_parent_fd: i32 = -1,
-    /// Instances this tree created (rootless adoption needs this; root mode
-    /// also accepts the trusted.* marker).
+    /// Instances this tree created or adopted in this run.
     owned_set: ?*OwnedSet = null,
+    /// Exclusive flock on `<base>/runtime`, held for the Tree's life: the
+    /// one-writer guarantee. Released by `deinit`, or by the kernel when
+    /// the process dies.
+    lock_fd: i32 = -1,
 
     pub fn deinit(t: *Tree) void {
         t.base.close();
         t.runtime.close();
         fs.close(t.base_parent_fd);
         t.base_parent_fd = -1;
+        fs.close(t.lock_fd);
+        t.lock_fd = -1;
     }
 
-    /// Create `<base>/i-<id>` exclusively and mark it as ours. If it
-    /// already exists it is adopted only when this tree created it (any
-    /// mode) or, as root, when it carries the trusted.* marker. A rootless
-    /// user.* marker alone is never enough: NotOwned.
+    /// Is `fd` (instance `id` under the base) provably ours? Created or
+    /// adopted by this tree, or its inode matches the durable record, or
+    /// (root mode, trees from before records) it has the trusted.* marker.
+    fn provenOwned(t: Tree, id: []const u8, fd: i32, id_fd: fs.Ident) bool {
+        if (t.owned_set) |set| if (set.has(id_fd)) return true;
+        if (recordedIno(t.base.fd, t.mode, id) == id_fd.ino) return true;
+        return t.mode == .root and hasMarker(fd, .root);
+    }
+
+    /// Create `<base>/i-<id>` exclusively, mark it, and record its inode
+    /// on the base. If it already exists it is adopted only when it is
+    /// provably ours (`provenOwned`; a rootless user.* marker alone is never
+    /// enough: NotOwned). One left populated by an earlier run is Busy:
+    /// `adoptOrKill` decides about those.
     /// The returned handle owns fds: `close` it.
     pub fn createInstance(t: Tree, arena: std.mem.Allocator, id: []const u8) Error!Group {
         try validateId(id);
@@ -400,14 +473,16 @@ pub const Tree = struct {
         if (created) {
             fs.setXattrCreate(fd, markerName(t.mode), owner_value) catch |e| switch (e) {
                 // Rootless the marker is informational only (ownership is
-                // the in-memory set), so any failure there is fine.
+                // the record), so any failure there is fine.
                 else => if (t.mode == .root) return errE(e),
             };
-            if (t.owned_set) |set| try set.add(id_fd);
         } else {
-            const mine = if (t.owned_set) |set| set.has(id_fd) else false;
-            if (!mine and !(t.mode == .root and hasMarker(fd, .root))) return error.NotOwned;
+            if (!t.provenOwned(id, fd, id_fd)) return error.NotOwned;
+            const this_run = if (t.owned_set) |set| set.has(id_fd) else false;
+            if (!this_run and try eventsKey(fd, "populated") != 0) return error.Busy;
         }
+        try writeRecord(t.base.fd, t.mode, id, id_fd.ino);
+        if (t.owned_set) |set| try set.add(id_fd);
         return .{
             .path = path,
             .rel_start = t.base.rel_start,
@@ -428,6 +503,102 @@ pub const Tree = struct {
         const self_id = try fsE(fs.ident(g.fd, ""));
         try removeWait(g, timeout_ms);
         if (t.owned_set) |set| set.remove(self_id);
+        if (std.mem.startsWith(u8, g.leaf, instance_prefix))
+            dropRecord(t.base.fd, t.mode, g.leaf[instance_prefix.len..], self_id.ino);
+    }
+
+    /// Crash recovery: settle what an earlier daemon left under the base.
+    /// Call once after `setup` (the tree lock proves no other daemon is
+    /// live). For every child `i-<id>`:
+    ///  - provably ours (`provenOwned`: inode matches its record, or root's
+    ///    trusted.* marker) and `id` is in `keep`: re-adopted, returned in
+    ///    `adopted` as an owned handle (the caller closes it);
+    ///  - provably ours, not kept: cgroup.kill, wait, rmdir (`removeWait`),
+    ///    record dropped; listed in `killed` (or `failed` with its error);
+    ///  - anything else (no or mismatching record, other names): left
+    ///    untouched and listed in `foreign`.
+    /// Records whose group is gone or replaced are dropped (`stale_records`).
+    /// `runtime` is never touched.
+    pub fn adoptOrKill(t: Tree, arena: std.mem.Allocator, keep: []const []const u8, timeout_ms: u32) Error!Recovery {
+        var rec: Recovery = .{};
+        var adopted: std.ArrayList(Group) = .empty;
+        errdefer for (adopted.items) |*g| g.close();
+        var killed: std.ArrayList([]const u8) = .empty;
+        var failed: std.ArrayList(Recovery.Failure) = .empty;
+        var foreign: std.ArrayList([]const u8) = .empty;
+        const names = try subdirNames(arena, t.base.fd);
+        for (names) |leaf| {
+            if (std.mem.eql(u8, leaf, runtime_child)) continue;
+            const id = if (std.mem.startsWith(u8, leaf, instance_prefix)) leaf[instance_prefix.len..] else "";
+            validateId(id) catch {
+                try foreign.append(arena, leaf);
+                continue;
+            };
+            const fd = fs.openDir(t.base.fd, leaf) catch |e| switch (e) {
+                error.NotFound => continue, // removed meanwhile
+                else => return errE(e),
+            };
+            var g: Group = .{
+                .path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ t.base.path, leaf }),
+                .rel_start = t.base.rel_start,
+                .fd = fd,
+                .leaf = leaf,
+                .ctl = t.base.ctl,
+            };
+            errdefer g.close();
+            const id_fd = try fsE(fs.ident(fd, ""));
+            if (!fs.isCgroup2(fd) or !t.provenOwned(id, fd, id_fd)) {
+                g.close();
+                try foreign.append(arena, leaf);
+                continue;
+            }
+            g.parent_fd = try fsE(fs.dup(t.base.fd));
+            g.owned = true;
+            if (contains(keep, id)) {
+                try writeRecord(t.base.fd, t.mode, id, id_fd.ino);
+                if (t.owned_set) |set| try set.add(id_fd);
+                try adopted.append(arena, g);
+                continue;
+            }
+            removeWait(g, timeout_ms) catch |e| {
+                g.close();
+                try failed.append(arena, .{ .leaf = leaf, .err = e });
+                continue;
+            };
+            g.close();
+            dropRecord(t.base.fd, t.mode, id, id_fd.ino);
+            try killed.append(arena, leaf);
+        }
+        rec.stale_records = try t.dropStaleRecords(arena);
+        rec.adopted = adopted.items;
+        rec.killed = killed.items;
+        rec.failed = failed.items;
+        rec.foreign = foreign.items;
+        return rec;
+    }
+
+    /// Drop every record on the base whose `i-<id>` is gone or is not the
+    /// recorded inode. Returns how many were dropped.
+    fn dropStaleRecords(t: Tree, arena: std.mem.Allocator) Error!u32 {
+        const buf = try arena.alloc(u8, 64 * 1024);
+        const list = try fsE(fs.listXattr(t.base.fd, buf));
+        const pfx = recordPrefix(t.mode);
+        var n: u32 = 0;
+        var it = std.mem.splitScalar(u8, list, 0);
+        while (it.next()) |nm| {
+            if (!std.mem.startsWith(u8, nm, pfx)) continue;
+            const id = nm[pfx.len..];
+            var lb: [80]u8 = undefined;
+            const leaf = std.fmt.bufPrint(&lb, instance_prefix ++ "{s}", .{id}) catch continue;
+            const want = recordedIno(t.base.fd, t.mode, id);
+            const have: ?u64 = if (fs.ident(t.base.fd, leaf)) |x| x.ino else |_| null;
+            if (want != null and have != null and want.? == have.?) continue;
+            var nb: RecordName = undefined;
+            const name_z = std.fmt.bufPrintZ(&nb, "{s}", .{nm}) catch continue;
+            fs.removeXattr(t.base.fd, name_z) catch continue;
+            n += 1;
+        }
+        return n;
     }
 
     /// Remove the whole root-mode tree (uninstall, tests). Refuses in
@@ -436,12 +607,7 @@ pub const Tree = struct {
     pub fn destroy(t: Tree, timeout_ms: u32) Error!void {
         if (t.mode != .root or t.base_parent_fd < 0) return error.Unsupported;
         if (!hasMarker(t.base.fd, .root)) return error.NotOwned;
-        var sb: [fs.max_path]u8 = undefined;
-        if (selfCgroupRel(&sb)) |self| {
-            const r = t.base.rel();
-            if (std.mem.startsWith(u8, self, r) and (self.len == r.len or self[r.len] == '/'))
-                return error.Busy;
-        }
+        try refuseSelf(t.base, .{ .pid = linux.getpid() });
         var g = t.base;
         g.parent_fd = t.base_parent_fd;
         g.leaf = std.fs.path.basename(t.base.path);
@@ -453,6 +619,51 @@ pub const Tree = struct {
         try addPid(t.runtime, linux.getpid());
     }
 };
+
+/// What `Tree.adoptOrKill` did. Slices live in the arena given to it.
+pub const Recovery = struct {
+    pub const Failure = struct { leaf: []const u8, err: Error };
+    /// Re-adopted, owned handles (close them).
+    adopted: []Group = &.{},
+    /// Leaves killed and removed.
+    killed: []const []const u8 = &.{},
+    /// Provably ours, not kept, but removal failed (left in place).
+    failed: []const Failure = &.{},
+    /// Not provably ours: left untouched.
+    foreign: []const []const u8 = &.{},
+    stale_records: u32 = 0,
+};
+
+fn contains(list: []const []const u8, x: []const u8) bool {
+    for (list) |y| if (std.mem.eql(u8, x, y)) return true;
+    return false;
+}
+
+/// Names of `fd`'s subdirectories (copied into `arena`).
+fn subdirNames(arena: std.mem.Allocator, fd: i32) Error![]const []const u8 {
+    const C = struct {
+        a: std.mem.Allocator,
+        list: *std.ArrayList([]const u8),
+        oom: *bool,
+        fn each(c: @This(), nm: []const u8) fs.Error!void {
+            const d = c.a.dupe(u8, nm) catch {
+                c.oom.* = true;
+                return error.NoSpace;
+            };
+            c.list.append(c.a, d) catch {
+                c.oom.* = true;
+                return error.NoSpace;
+            };
+        }
+    };
+    var list: std.ArrayList([]const u8) = .empty;
+    var oom = false;
+    fs.eachSubdir(fd, C{ .a = arena, .list = &list, .oom = &oom }, C.each) catch |e| {
+        if (oom) return error.OutOfMemory;
+        return errE(e);
+    };
+    return list.items;
+}
 
 /// The calling process's cgroup path ("/a/b") from /proc/self/cgroup.
 fn selfCgroupRel(buf: []u8) ?[]const u8 {
@@ -479,11 +690,11 @@ pub fn validateId(id: []const u8) Error!void {
 pub fn openGroup(arena: std.mem.Allocator, mount: []const u8, path: []const u8) Error!Group {
     const rel = try relInside(path, mount);
     const mfd = try openMount(mount);
-    defer fs.close(mfd);
+    errdefer fs.close(mfd);
     const fd = try walk(mfd, rel);
     errdefer fs.close(fd);
     const m = std.mem.trimEnd(u8, mount, "/");
-    return .{ .path = try arena.dupe(u8, path), .rel_start = m.len, .fd = fd, .ctl = readEnabled(fd) };
+    return .{ .path = try arena.dupe(u8, path), .rel_start = m.len, .fd = fd, .mount_fd = mfd, .ctl = readEnabled(fd) };
 }
 
 fn readEnabled(fd: i32) Controllers {
@@ -509,9 +720,16 @@ fn readEnabled(fd: i32) Controllers {
 /// that marker. Otherwise NotOwned, before anything is moved or written. A
 /// crash between mkdir and marking leaves an unmarked dir: rmdir it by hand.
 ///
-/// Rootless: the tree base is `<delegated>/pelican`, created exclusively.
-/// If one exists (earlier run) it is removed first, but only while nothing
-/// runs in it; populated -> NotOwned, nothing moved or written.
+/// Rootless: the tree base is the management subtree `<delegated>/pelican`.
+/// A fresh one is created exclusively; one left by an earlier run is reused
+/// (it sits inside our own delegated cgroup, which only our uid may write).
+///
+/// Both modes then take the tree lock (exclusive flock on `runtime`): a
+/// live second tree on the same base is Busy, before anything is moved or
+/// written. Groups an earlier (crashed) run left behind stay as they are
+/// until `Tree.adoptOrKill`. Finally the handle strings are checked
+/// against the held fds (`verifyView`): Unsupported if the cgroup2 mount is
+/// not this process's cgroup-namespace view.
 pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     if (base.dir_fd < 0) return error.InvalidArgument;
     const m = std.mem.trimEnd(u8, base.mount, "/");
@@ -521,10 +739,15 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     var base_fd: i32 = -1;
     var parent_fd: i32 = -1;
     var rt_fd: i32 = -1;
+    var lock_fd: i32 = -1;
+    var mount_fd: i32 = -1;
+    errdefer fs.close(mount_fd);
+    errdefer fs.close(lock_fd);
     errdefer fs.close(rt_fd);
     errdefer fs.close(base_fd);
     errdefer fs.close(parent_fd);
     parent_fd = try fsE(fs.dup(base.dir_fd));
+    mount_fd = try openMount(base.mount);
     var base_path = base.path;
     // Where processes sit that must move to runtime before controllers can
     // be enabled.
@@ -547,6 +770,8 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     const rt_path = try std.fmt.allocPrint(arena, "{s}/" ++ runtime_child, .{base_path});
     _ = try fsE(fs.mkdirAt(base_fd, runtime_child));
     rt_fd = try fsE(fs.openDir(base_fd, runtime_child));
+    if (!fs.isCgroup2(rt_fd)) return error.NoCgroup2;
+    lock_fd = try lockTree(rt_fd);
 
     // No-internal-process rule: the parent must hold no processes before its
     // subtree_control can enable controllers. (Moves stay inside the tree.)
@@ -557,13 +782,32 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     const t: Tree = .{
         .mode = base.mode,
         .mount = base.mount,
-        .base = .{ .path = base_path, .rel_start = m.len, .fd = base_fd, .ctl = ctl },
+        .base = .{ .path = base_path, .rel_start = m.len, .fd = base_fd, .mount_fd = mount_fd, .ctl = ctl },
         .runtime = .{ .path = rt_path, .rel_start = m.len, .fd = rt_fd, .ctl = ctl },
         .base_parent_fd = parent_fd,
         .owned_set = set,
+        .lock_fd = lock_fd,
     };
+    try verifyView(t.base);
+    try verifyView(t.runtime);
     try setHostLimits(t, host);
     return t;
+}
+
+/// Take the tree lock: an exclusive, non-blocking flock on a fresh open
+/// file description of `rt_fd`. Busy if another live tree holds it.
+fn lockTree(rt_fd: i32) Error!i32 {
+    const fd = try fsE(fs.reopenDir(rt_fd));
+    errdefer fs.close(fd);
+    while (true) {
+        const e = linux.errno(linux.flock(fd, lock_ex | lock_nb));
+        switch (e) {
+            .SUCCESS => return fd,
+            .INTR => continue,
+            .AGAIN => return error.Busy,
+            else => return errE(fs.mapErrno(e)),
+        }
+    }
 }
 
 fn offeredControllers(text: []const u8) Controllers {
@@ -645,41 +889,23 @@ fn claimBase(parent_fd: i32, leaf: []const u8) Error!i32 {
     return fd;
 }
 
-/// Rootless: create `<delegated>/pelican` exclusively. One left by an
-/// earlier run is never adopted by its marker: it is removed while empty
-/// (no process anywhere below), else NotOwned.
+/// Rootless: the management subtree `<delegated>/pelican`. A fresh one is
+/// created exclusively and must still be empty when opened; one left by an
+/// earlier run is reused as is (its leftovers are `adoptOrKill`'s job, and
+/// the tree lock taken next proves no live tree uses it).
 fn claimManaged(parent_fd: i32) Error!i32 {
-    if (!try fsE(fs.mkdirAt(parent_fd, managed_child))) {
-        try reclaimEmpty(parent_fd, managed_child);
-        if (!try fsE(fs.mkdirAt(parent_fd, managed_child))) return error.NotOwned; // raced
-    }
-    errdefer fs.rmdirAt(parent_fd, managed_child) catch {};
+    const created = try fsE(fs.mkdirAt(parent_fd, managed_child));
+    errdefer if (created) fs.rmdirAt(parent_fd, managed_child) catch {};
     const fd = try fsE(fs.openDir(parent_fd, managed_child));
     errdefer fs.close(fd);
     if (!fs.isCgroup2(fd)) return error.NoCgroup2;
-    // Swapped between mkdirat and open? Ours is fresh: empty, unpopulated.
-    if (try eventsKey(fd, "populated") != 0 or try hasSubdir(fd)) return error.NotOwned;
-    // Informational only (see `OwnedSet`).
-    fs.setXattrCreate(fd, owner_xattr_user, owner_value) catch {};
+    if (created) {
+        // Swapped between mkdirat and open? Ours is fresh: empty, unpopulated.
+        if (try eventsKey(fd, "populated") != 0 or try hasSubdir(fd)) return error.NotOwned;
+        // Informational only (ownership is the tree lock plus records).
+        fs.setXattrCreate(fd, owner_xattr_user, owner_value) catch {};
+    }
     return fd;
-}
-
-/// Remove `leaf` and its descendants only if no process runs anywhere in
-/// it; rmdir never kills or moves anything. NotOwned if populated.
-fn reclaimEmpty(parent_fd: i32, leaf: []const u8) Error!void {
-    const fd = try fsE(fs.openDir(parent_fd, leaf));
-    defer fs.close(fd);
-    if (!fs.isCgroup2(fd)) return error.NoCgroup2;
-    if (try eventsKey(fd, "populated") != 0) return error.NotOwned;
-    rmChildren(fd) catch |e| return switch (e) {
-        error.Busy => error.NotOwned,
-        else => e,
-    };
-    fs.rmdirAt(parent_fd, leaf) catch |e| return switch (e) {
-        error.Busy => error.NotOwned,
-        error.NotFound => {},
-        else => errE(e),
-    };
 }
 
 fn hasSubdir(fd: i32) Error!bool {
@@ -1022,9 +1248,9 @@ pub fn fmtCpuMax(b: []u8, cores: ?f64, period_us: u32) Error![]const u8 {
 fn fmtIoMax(b: []u8, r: IoMax) []const u8 {
     var tb: [4][24]u8 = undefined;
     return std.fmt.bufPrint(b, "{d}:{d} rbps={s} wbps={s} riops={s} wiops={s}", .{
-        r.major,                  r.minor,
-        fmtMax(&tb[0], r.rbps),   fmtMax(&tb[1], r.wbps),
-        fmtMax(&tb[2], r.riops),  fmtMax(&tb[3], r.wiops),
+        r.major,                 r.minor,
+        fmtMax(&tb[0], r.rbps),  fmtMax(&tb[1], r.wbps),
+        fmtMax(&tb[2], r.riops), fmtMax(&tb[3], r.wiops),
     }) catch unreachable;
 }
 
@@ -1205,19 +1431,11 @@ pub fn freeze(g: Group, timeout_ms: u32) Error!void {
     return freezeWith(g, timeout_ms, waitFrozen);
 }
 
-/// Is cgroup path `cur` ("/a/b") `rel` itself or below it?
-pub fn relWithin(cur: []const u8, rel: []const u8) bool {
-    const r = std.mem.trimEnd(u8, rel, "/");
-    if (r.len == 0) return cur.len > 0 and cur[0] == '/';
-    if (!std.mem.startsWith(u8, cur, r)) return false;
-    return cur.len == r.len or cur[r.len] == '/';
-}
-
-/// Busy if `self_rel` (the caller's cgroup) is `g` or below it. An
-/// unknown caller cgroup (null) fails closed.
-fn refuseSelf(g: Group, self_rel: ?[]const u8) Error!void {
-    const self = self_rel orelse return error.Unexpected;
-    if (relWithin(self, g.rel())) return error.Busy;
+/// Busy if process `self` (normally the caller) sits in `g` or below it,
+/// judged by identity (`pidInSubtree`). Any doubt fails closed with its
+/// error.
+fn refuseSelf(g: Group, self: PidRef) Error!void {
+    if (try pidInSubtree(self, g)) return error.Busy;
 }
 
 /// Wait step: `dfd` is the locked group dir; `deadline` is monotonic ms.
@@ -1229,13 +1447,12 @@ fn waitFrozen(dfd: i32, deadline: u64) Error!void {
 
 /// `freeze` with a custom wait step (tests inject a timeout).
 pub fn freezeWith(g: Group, timeout_ms: u32, wait: WaitFn) Error!void {
-    var sb: [fs.max_path]u8 = undefined;
-    return freezeAs(g, timeout_ms, wait, selfCgroupRel(&sb));
+    return freezeAs(g, timeout_ms, wait, .{ .pid = linux.getpid() });
 }
 
-/// `freezeWith` judged as if the caller sat in `self_rel` (tests).
-pub fn freezeAs(g: Group, timeout_ms: u32, wait: WaitFn, self_rel: ?[]const u8) Error!void {
-    try refuseSelf(g, self_rel);
+/// `freezeWith` judged as if the caller were process `self` (tests).
+pub fn freezeAs(g: Group, timeout_ms: u32, wait: WaitFn, self: PidRef) Error!void {
+    try refuseSelf(g, self);
     const deadline = fs.nowMs() + timeout_ms;
     const lk = try lockGroup(g, timeout_ms);
     defer unlockGroup(lk);
@@ -1302,17 +1519,12 @@ fn stillLinked(g: Group) Error!bool {
 
 fn removeLocked(g: Group, timeout_ms: u32, opts: RemoveOptions) Error!void {
     const deadline = fs.nowMs() + timeout_ms;
-    var sb: [fs.max_path]u8 = undefined;
-    // Never kill the caller's own subtree.
-    try refuseSelf(g, selfCgroupRel(&sb));
     if (!try stillLinked(g)) return;
+    // Never kill the caller's own subtree.
+    try refuseSelf(g, .{ .pid = linux.getpid() });
     const lk = try lockGroup(g, timeout_ms);
     defer unlockGroup(lk);
     var use_kill = opts.use_cgroup_kill and fs.exists(lk, "cgroup.kill");
-    var rel_buf: [fs.max_path]u8 = undefined;
-    const rel = g.rel();
-    if (rel.len > rel_buf.len) return error.NameTooLong;
-    @memcpy(rel_buf[0..rel.len], rel);
     while (true) {
         if (!try stillLinked(g)) return;
         if (use_kill) {
@@ -1327,7 +1539,7 @@ fn removeLocked(g: Group, timeout_ms: u32, opts: RemoveOptions) Error!void {
             // runs only once the kernel confirms frozen=1: a failed or
             // unconfirmed freeze is an error, never a racy kill.
             try freezeConfirmed(lk, deadline, opts.wait_frozen);
-            try killPidsTree(lk, &rel_buf, rel.len);
+            try killPidsTree(lk);
         }
         rmChildren(lk) catch |e| switch (e) {
             error.Busy => {}, // tasks still exiting
@@ -1356,54 +1568,41 @@ fn freezeConfirmed(lk: i32, deadline: u64, wait: WaitFn) Error!void {
 }
 
 /// SIGKILL every pid in cgroup.procs of `dfd` and its descendants. Each pid
-/// is pinned with pidfd_open, its membership re-checked in
-/// /proc/<pid>/cgroup against `rel_buf[0..rel_len]`, then signalled via
+/// is pinned with pidfd_open, then must still be listed in that very
+/// group's cgroup.procs (held fd, no path), then is signalled via
 /// pidfd_send_signal, so a reused pid is never hit.
-fn killPidsTree(dfd: i32, rel_buf: *[fs.max_path]u8, rel_len: usize) Error!void {
+fn killPidsTree(dfd: i32) Error!void {
     const K = struct {
-        rel: []const u8,
+        dfd: i32,
         fn each(c: @This(), line: []const u8) void {
             const pid = std.fmt.parseInt(linux.pid_t, line, 10) catch return;
-            if (pid > 0) killVerified(pid, c.rel);
+            if (pid > 0) killVerified(c.dfd, pid);
         }
     };
-    fsE(fs.eachLine(dfd, "cgroup.procs", K{ .rel = rel_buf[0..rel_len] }, K.each)) catch |e| switch (e) {
+    fsE(fs.eachLine(dfd, "cgroup.procs", K{ .dfd = dfd }, K.each)) catch |e| switch (e) {
         error.NotFound => return,
         else => return e,
     };
     const D = struct {
-        dfd: i32,
-        rel_buf: *[fs.max_path]u8,
-        rel_len: usize,
-        fn each(c: @This(), child: []const u8) fs.Error!void {
-            const n = c.rel_len + 1 + child.len;
-            if (n > c.rel_buf.len) return error.NameTooLong;
-            c.rel_buf[c.rel_len] = '/';
-            @memcpy(c.rel_buf[c.rel_len + 1 ..][0..child.len], child);
-            const cfd = try fs.openDir(c.dfd, child);
+        fn each(parent: i32, child: []const u8) fs.Error!void {
+            const cfd = try fs.openDir(parent, child);
             defer fs.close(cfd);
-            killPidsTree(cfd, c.rel_buf, n) catch |e| return toFs(e);
+            killPidsTree(cfd) catch |e| return toFs(e);
         }
     };
-    fsE(fs.eachSubdir(dfd, D{ .dfd = dfd, .rel_buf = rel_buf, .rel_len = rel_len }, D.each)) catch |e| switch (e) {
+    fsE(fs.eachSubdir(dfd, dfd, D.each)) catch |e| switch (e) {
         error.NotFound => return,
         else => return e,
     };
 }
 
-fn killVerified(pid: linux.pid_t, rel: []const u8) void {
+fn killVerified(dfd: i32, pid: linux.pid_t) void {
     const r = linux.pidfd_open(pid, 0);
     if (linux.errno(r) != .SUCCESS) return; // gone
     const pfd: i32 = @intCast(r);
     defer fs.close(pfd);
-    var pb: [32]u8 = undefined;
-    const dir = std.fmt.bufPrint(&pb, "/proc/{d}", .{pid}) catch return;
-    const dfd = fs.openAbsDir(dir) catch return;
-    defer fs.close(dfd);
-    var b: [4096]u8 = undefined;
-    const text = fs.read(dfd, "cgroup", &b) catch return;
-    const cur = std.mem.trimEnd(u8, parse.selfCgroupV2(text) orelse return, "\n");
-    if (!std.mem.eql(u8, cur, rel)) return; // moved away or pid reused
+    // Pinned now: if `pid` is still a member, it is this process.
+    if (!(procsContains(dfd, pid) catch return)) return; // moved away or reused
     _ = linux.pidfd_send_signal(pfd, .KILL, null, 0);
 }
 
@@ -1448,48 +1647,160 @@ fn rmChildren(dfd: i32) Error!void {
 pub const PidRef = union(enum) { pid: linux.pid_t, pidfd: i32 };
 
 /// Is the process in `base` or any group below it? For daemon peer checks
-/// (e.g. SO_PEERCRED / SO_PEERPIDFD): reject peers that run inside the
-/// instance tree. Reads /proc/<pid>/cgroup, and the pid is verified
-/// through a pidfd: a pid is pinned with pidfd_open first, a pidfd is
-/// mapped to its pid via /proc/self/fdinfo, and after the read the pidfd
-/// must still name a live (unreaped) process, so a reused pid is never
-/// judged. Callers must treat any error as "reject":
-///  - NotFound: exited/reaped, or not visible in our pid namespace;
-///  - InvalidArgument: bad pid, fd not a pidfd, or `base` is the root.
+/// (SO_PEERPIDFD) and the self-freeze/self-kill refusals. Identity only, no
+/// path-string comparison:
+///  1. the process is pinned by a pidfd (`pidfd_open` for a pid; a given
+///     pidfd is mapped to its pid through /proc/self/fdinfo, after checking
+///     that /proc is this process's own pid namespace);
+///  2. /proc/<pid>/cgroup is read (it shows the path in OUR cgroupns);
+///  3. that path is opened one component at a time under the held cgroup2
+///     mount fd (no prefix stripping), comparing every directory's inode
+///     with `base.fd`'s: a match means `base` is that group or an ancestor;
+///  4. the process must be listed in the reached group's cgroup.procs (so
+///     the path really named its cgroup in this mount and pid namespace),
+///  5. and the pidfd must still name the same live pid afterwards.
+/// Any doubt is an error, never `false`: callers must treat every error as
+/// "reject". NotFound: exited/reaped, not visible to us, moved meanwhile,
+/// or its cgroup is " (deleted)"; InvalidArgument: bad pid, not a pidfd,
+/// `base` is the mount root or has no fd; InvalidFormat: a path that is not
+/// plain components (e.g. outside our cgroupns, "/../x"); Unsupported:
+/// /proc belongs to another pid namespace.
 /// A pid given as a number can still be reused before this call pins it;
 /// prefer a pidfd (SO_PEERPIDFD) when the kernel has one.
 pub fn pidInSubtree(who: PidRef, base: Group) Error!bool {
-    const rel = base.rel();
-    if (rel.len < 2 or rel[0] != '/') return error.InvalidArgument;
-    var own: i32 = -1;
-    defer fs.close(own);
-    var pfd: i32 = -1;
-    var pid: linux.pid_t = 0;
-    switch (who) {
-        .pid => |p| {
-            if (p <= 0) return error.InvalidArgument;
-            const r = linux.pidfd_open(p, 0);
-            const e = linux.errno(r);
-            if (e != .SUCCESS) return errE(fs.mapErrno(e));
-            own = @intCast(r);
-            pfd = own;
-            pid = p;
-        },
-        .pidfd => |fd| {
-            if (fd < 0) return error.InvalidArgument;
-            pfd = fd;
-            pid = try pidOfPidfd(fd);
-        },
+    if (base.fd < 0) return error.InvalidArgument;
+    var own_m: i32 = -1;
+    defer fs.close(own_m);
+    const mfd = try mountOf(base, &own_m);
+    const base_id = try fsE(fs.ident(base.fd, ""));
+    if (fs.sameIdent(base_id, try fsE(fs.ident(mfd, "")))) return error.InvalidArgument;
+    var pin = try Pinned.open(who);
+    defer pin.deinit();
+    return pin.within(mfd, base_id);
+}
+
+/// A process pinned by a pidfd (owned only when we opened it).
+const Pinned = struct {
+    pfd: i32,
+    own: i32 = -1,
+    pid: linux.pid_t,
+
+    fn open(who: PidRef) Error!Pinned {
+        try procIsOurPidns();
+        switch (who) {
+            .pid => |p| {
+                if (p <= 0) return error.InvalidArgument;
+                const r = linux.pidfd_open(p, 0);
+                const e = linux.errno(r);
+                if (e != .SUCCESS) return errE(fs.mapErrno(e));
+                const fd: i32 = @intCast(r);
+                return .{ .pfd = fd, .own = fd, .pid = p };
+            },
+            .pidfd => |fd| {
+                if (fd < 0) return error.InvalidArgument;
+                return .{ .pfd = fd, .pid = try pidOfPidfd(fd) };
+            },
+        }
     }
-    var pb: [40]u8 = undefined;
-    const path = std.fmt.bufPrint(&pb, "/proc/{d}/cgroup", .{pid}) catch unreachable;
-    var b: [4096]u8 = undefined;
-    const text = try readAbs(path, &b);
-    // Still the same process? (a reaped one gives ESRCH; its pid may be
-    // someone else's by now.)
-    if (linux.errno(linux.pidfd_send_signal(pfd, @enumFromInt(0), null, 0)) != .SUCCESS) return error.NotFound;
-    const cur = std.mem.trimEnd(u8, parse.selfCgroupV2(text) orelse return error.InvalidFormat, "\n");
-    return relWithin(cur, rel);
+
+    fn deinit(p: *Pinned) void {
+        fs.close(p.own);
+        p.own = -1;
+    }
+
+    /// Still the very process (not reaped, so its pid is not reused)? The
+    /// fdinfo Pid of a pidfd turns -1 once the task is released; no signal
+    /// is sent, so another uid's process (EPERM) is judged the same way.
+    fn alive(p: Pinned) Error!void {
+        if (try pidOfPidfd(p.pfd) != p.pid) return error.NotFound;
+    }
+
+    /// Steps 2-5 of `pidInSubtree`.
+    fn within(p: Pinned, mfd: i32, base_id: fs.Ident) Error!bool {
+        var pb: [40]u8 = undefined;
+        const path = std.fmt.bufPrint(&pb, "/proc/{d}/cgroup", .{p.pid}) catch unreachable;
+        var b: [fs.max_path + 64]u8 = undefined;
+        const text = try readAbs(path, &b);
+        const cur = std.mem.trimEnd(u8, parse.selfCgroupV2(text) orelse return error.InvalidFormat, "\n");
+        return p.judge(cur, mfd, base_id);
+    }
+
+    /// Steps 3-5 for the cgroup path `cur` as /proc showed it.
+    fn judge(p: Pinned, cur: []const u8, mfd: i32, base_id: fs.Ident) Error!bool {
+        // A removed cgroup: its name may now belong to another group.
+        if (std.mem.endsWith(u8, cur, " (deleted)")) return error.NotFound;
+        if (cur.len == 0 or cur[0] != '/') return error.InvalidFormat;
+        var dir = try fsE(fs.reopenDir(mfd));
+        defer fs.close(dir);
+        var inside = false;
+        if (cur.len > 1) {
+            var it = std.mem.splitScalar(u8, cur[1..], '/');
+            while (it.next()) |c| {
+                if (!fs.validName(c)) return error.InvalidFormat;
+                const next = try fsE(fs.openDir(dir, c));
+                fs.close(dir);
+                dir = next;
+                if (!fs.isCgroup2(dir)) return error.NoCgroup2;
+                if (!inside and fs.sameIdent(try fsE(fs.ident(dir, "")), base_id)) inside = true;
+            }
+        }
+        if (!try procsContains(dir, p.pid)) return error.NotFound;
+        try p.alive();
+        return inside;
+    }
+};
+
+/// Is `pid` (in our pid namespace) listed in `dfd`'s cgroup.procs?
+fn procsContains(dfd: i32, pid: linux.pid_t) Error!bool {
+    const C = struct {
+        pid: linux.pid_t,
+        found: *bool,
+        fn each(c: @This(), line: []const u8) void {
+            const v = std.fmt.parseInt(linux.pid_t, line, 10) catch return;
+            if (v == c.pid) c.found.* = true;
+        }
+    };
+    var found = false;
+    try fsE(fs.eachLine(dfd, "cgroup.procs", C{ .pid = pid, .found = &found }, C.each));
+    return found;
+}
+
+/// /proc must be this process's pid namespace: /proc/self names getpid().
+/// Otherwise fdinfo and /proc/<pid> would speak of other processes' pids.
+fn procIsOurPidns() Error!void {
+    var b: [32]u8 = undefined;
+    const r = linux.readlinkat(linux.AT.FDCWD, "/proc/self", &b, b.len);
+    if (linux.errno(r) != .SUCCESS) return error.Unsupported;
+    const v = std.fmt.parseInt(linux.pid_t, b[0..r], 10) catch return error.Unsupported;
+    if (v != linux.getpid()) return error.Unsupported;
+}
+
+/// The mount fd `g`'s checks use: its held one, else a fresh open of
+/// `path[0..rel_start]` (returned in `own`, close it).
+fn mountOf(g: Group, own: *i32) Error!i32 {
+    if (g.mount_fd >= 0) return g.mount_fd;
+    if (g.rel_start == 0) return error.InvalidArgument;
+    own.* = try openMount(g.path[0..g.rel_start]);
+    return own.*;
+}
+
+/// `setup`'s check that the handle strings mean what they say: the mount is
+/// this process's cgroupns view (our own /proc/self/cgroup, opened under
+/// it, lists us) and `g.rel()` opened under it is the very dir `g.fd`.
+fn verifyView(g: Group) Error!void {
+    var own_m: i32 = -1;
+    defer fs.close(own_m);
+    const mfd = try mountOf(g, &own_m);
+    const gid = try fsE(fs.ident(g.fd, ""));
+    var pin = try Pinned.open(.{ .pid = linux.getpid() });
+    defer pin.deinit();
+    _ = pin.within(mfd, gid) catch |e| return switch (e) {
+        error.OutOfMemory, error.AccessDenied => e,
+        else => error.Unsupported,
+    };
+    const fd = walk(mfd, g.rel()) catch return error.Unsupported;
+    defer fs.close(fd);
+    if (!fs.sameIdent(try fsE(fs.ident(fd, "")), gid)) return error.Unsupported;
 }
 
 /// The pid a pidfd refers to, from /proc/self/fdinfo/<fd> ("Pid:").
@@ -1780,24 +2091,6 @@ test "ApplyReport: a skipped optional write is reported as skipped, not committe
     try std.testing.expectEqualStrings("memory.swap.max", r2.failed.?);
 }
 
-test "relWithin and refuseSelf: own group or below is refused, prefixes are not" {
-    try std.testing.expect(relWithin("/a/b", "/a/b"));
-    try std.testing.expect(relWithin("/a/b/c", "/a/b"));
-    try std.testing.expect(relWithin("/a/b/c", "/a/b/"));
-    try std.testing.expect(!relWithin("/a/bc", "/a/b"));
-    try std.testing.expect(!relWithin("/a", "/a/b"));
-    try std.testing.expect(relWithin("/x", "/"));
-    const g: Group = .{ .path = "/sys/fs/cgroup/a/b", .rel_start = "/sys/fs/cgroup".len };
-    try std.testing.expectError(error.Busy, refuseSelf(g, "/a/b"));
-    try std.testing.expectError(error.Busy, refuseSelf(g, "/a/b/runtime"));
-    try refuseSelf(g, "/a/bc");
-    try refuseSelf(g, "/a");
-    // Unknown caller cgroup: fail closed.
-    try std.testing.expectError(error.Unexpected, refuseSelf(g, null));
-    // freeze writes nothing when refused (the group path does not even exist).
-    try std.testing.expectError(error.Busy, freezeAs(g, 10, waitFrozen, "/a/b/c"));
-}
-
 test "parsePidLine" {
     try std.testing.expectEqual(@as(?linux.pid_t, 42), parsePidLine("pos:\t0\nflags:\t02000002\nPid:\t42\nNSpid:\t42\n"));
     try std.testing.expectEqual(@as(?linux.pid_t, -1), parsePidLine("Pid:\t-1\n"));
@@ -1811,40 +2104,65 @@ fn ownRel(buf: []u8) ?[]const u8 {
     return r;
 }
 
-fn groupAt(buf: []u8, rel: []const u8) Group {
-    const m = "/sys/fs/cgroup";
-    const p = std.fmt.bufPrint(buf, m ++ "{s}", .{rel}) catch unreachable;
-    return .{ .path = p, .rel_start = m.len };
+/// Our own cgroup, opened (held fds; close it), or null when unknown/root.
+fn ownGroup(a: std.mem.Allocator, buf: []u8) ?Group {
+    const own = ownRel(buf) orelse return null;
+    const p = std.fmt.allocPrint(a, "/sys/fs/cgroup{s}", .{own}) catch return null;
+    return openGroup(a, "/sys/fs/cgroup", p) catch null;
 }
 
-test "openGroup closes its fd when allocation fails" {
+/// A top-level group that does not contain us (opened), or null.
+fn strangerGroup(a: std.mem.Allocator, own: []const u8) ?Group {
+    const m = openMount("/sys/fs/cgroup") catch return null;
+    defer fs.close(m);
+    const names = subdirNames(a, m) catch return null;
+    for (names) |n| {
+        if (std.mem.startsWith(u8, own[1..], n) and (own.len == n.len + 1 or own[n.len + 1] == '/')) continue;
+        const p = std.fmt.allocPrint(a, "/sys/fs/cgroup/{s}", .{n}) catch return null;
+        return openGroup(a, "/sys/fs/cgroup", p) catch continue;
+    }
+    return null;
+}
+
+test "openGroup closes its fds when allocation fails" {
     var sb: [fs.max_path]u8 = undefined;
     const own = ownRel(&sb) orelse return error.SkipZigTest;
     var pb: [fs.max_path + 32]u8 = undefined;
-    const g = groupAt(&pb, own);
+    const p = try std.fmt.bufPrint(&pb, "/sys/fs/cgroup{s}", .{own});
     const before = fs.countOpenFds();
     var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, openGroup(fa.allocator(), "/sys/fs/cgroup", g.path));
+    try std.testing.expectError(error.OutOfMemory, openGroup(fa.allocator(), "/sys/fs/cgroup", p));
     try std.testing.expectEqual(before, fs.countOpenFds());
 }
 
-test "pidInSubtree: by pid and pidfd, ancestors, siblings, prefixes, reaped and bad refs" {
+test "pidInSubtree: identity by held fds, ancestors, strangers, reaped and bad refs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
     var sb: [fs.max_path]u8 = undefined;
-    const own = ownRel(&sb) orelse return error.SkipZigTest;
-    var pb: [fs.max_path + 32]u8 = undefined;
-    const g = groupAt(&pb, own);
+    var g = ownGroup(a, &sb) orelse return error.SkipZigTest;
+    defer g.close();
+    const own = g.rel();
     const me = linux.getpid();
     try std.testing.expect(try pidInSubtree(.{ .pid = me }, g));
+    // Without a held mount fd the mount is reopened from the path.
+    var nomount = g;
+    nomount.mount_fd = -1;
+    try std.testing.expect(try pidInSubtree(.{ .pid = me }, nomount));
     // An ancestor contains us.
     if (std.fs.path.dirname(own)) |parent| if (parent.len > 1) {
-        var qb: [fs.max_path + 32]u8 = undefined;
-        try std.testing.expect(try pidInSubtree(.{ .pid = me }, groupAt(&qb, parent)));
+        var anc = try openGroup(a, "/sys/fs/cgroup", try std.fmt.allocPrint(a, "/sys/fs/cgroup{s}", .{parent}));
+        defer anc.close();
+        try std.testing.expect(try pidInSubtree(.{ .pid = me }, anc));
     };
-    // A sibling that merely shares a name prefix does not.
-    var xb: [fs.max_path + 32]u8 = undefined;
-    try std.testing.expect(!try pidInSubtree(.{ .pid = me }, groupAt(&xb, own[0 .. own.len - 1])));
-    var yb: [fs.max_path + 32]u8 = undefined;
-    try std.testing.expect(!try pidInSubtree(.{ .pid = me }, groupAt(&yb, "/pelican-c2-no-such-group")));
+    // A group that does not contain us: false, not an error.
+    if (strangerGroup(a, own)) |x| {
+        var st = x;
+        defer st.close();
+        try std.testing.expect(!try pidInSubtree(.{ .pid = me }, st));
+    }
+    // Another uid's process (no signal is sent, so no EPERM): judged.
+    _ = try pidInSubtree(.{ .pid = 1 }, g);
     // By pidfd.
     const pfd_r = linux.pidfd_open(me, 0);
     try std.testing.expect(linux.errno(pfd_r) == .SUCCESS);
@@ -1855,11 +2173,12 @@ test "pidInSubtree: by pid and pidfd, ancestors, siblings, prefixes, reaped and 
     const nfd = try fsE(fs.openAbsDir("/proc"));
     defer fs.close(nfd);
     try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pidfd = nfd }, g));
-    // Bad refs and the root as base.
+    // Bad refs, no fd, and the mount root as base.
     try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pid = 0 }, g));
     try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pidfd = -1 }, g));
-    var rb: [64]u8 = undefined;
-    try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pid = me }, groupAt(&rb, "/")));
+    try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pid = me }, .{ .path = g.path, .rel_start = g.rel_start }));
+    const root: Group = .{ .path = "/sys/fs/cgroup", .rel_start = "/sys/fs/cgroup".len, .fd = g.mount_fd };
+    try std.testing.expectError(error.InvalidArgument, pidInSubtree(.{ .pid = me }, root));
     // A reaped child's pidfd is refused, never judged by a reused pid.
     const io = std.testing.io;
     var child = try std.process.spawn(io, .{ .argv = &.{"true"}, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
@@ -1872,6 +2191,55 @@ test "pidInSubtree: by pid and pidfd, ancestors, siblings, prefixes, reaped and 
     defer fs.close(cfd);
     _ = try child.wait(io);
     try std.testing.expectError(error.NotFound, pidInSubtree(.{ .pidfd = cfd }, g));
+}
+
+test "pidInSubtree judge: denies deleted, non-plain and mismatching paths instead of answering" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb: [fs.max_path]u8 = undefined;
+    var g = ownGroup(a, &sb) orelse return error.SkipZigTest;
+    defer g.close();
+    var pin = try Pinned.open(.{ .pid = linux.getpid() });
+    defer pin.deinit();
+    const gid = try fsE(fs.ident(g.fd, ""));
+    try std.testing.expect(try pin.judge(g.rel(), g.mount_fd, gid));
+    // " (deleted)": the name may belong to a new group by now.
+    try std.testing.expectError(error.NotFound, pin.judge(try std.fmt.allocPrint(a, "{s} (deleted)", .{g.rel()}), g.mount_fd, gid));
+    // Outside our cgroupns, relative, or with empty components.
+    try std.testing.expectError(error.InvalidFormat, pin.judge("/../x", g.mount_fd, gid));
+    try std.testing.expectError(error.InvalidFormat, pin.judge("x/y", g.mount_fd, gid));
+    try std.testing.expectError(error.InvalidFormat, pin.judge("", g.mount_fd, gid));
+    try std.testing.expectError(error.InvalidFormat, pin.judge(try std.fmt.allocPrint(a, "{s}//", .{g.rel()}), g.mount_fd, gid));
+    // A path that names some other group (e.g. a cgroupns or mount view
+    // mismatch, or a wrongly stripped prefix): the process is not listed
+    // there, so the answer is "deny", never "outside".
+    if (std.fs.path.dirname(g.rel())) |parent| {
+        try std.testing.expectError(error.NotFound, pin.judge(parent, g.mount_fd, gid));
+    }
+    try std.testing.expectError(error.NotFound, pin.judge("/pelican-c2-no-such-group", g.mount_fd, gid));
+}
+
+test "refuseSelf: the caller's own group and its ancestors are refused, by identity" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb: [fs.max_path]u8 = undefined;
+    var g = ownGroup(a, &sb) orelse return error.SkipZigTest;
+    defer g.close();
+    const me: PidRef = .{ .pid = linux.getpid() };
+    try std.testing.expectError(error.Busy, refuseSelf(g, me));
+    // Even when the handle's path string lies, the fd decides.
+    var lying = g;
+    lying.path = try std.fmt.allocPrint(a, "/sys/fs/cgroup/pelican-c2-elsewhere-{d}", .{linux.getpid()});
+    try std.testing.expectError(error.Busy, refuseSelf(lying, me));
+    if (strangerGroup(a, g.rel())) |x| {
+        var st = x;
+        defer st.close();
+        try refuseSelf(st, me);
+    }
+    // Unknown process: fail closed with its error.
+    try std.testing.expectError(error.InvalidArgument, refuseSelf(g, .{ .pid = 0 }));
 }
 
 test {
