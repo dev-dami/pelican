@@ -340,7 +340,6 @@ pub fn nowMs() i64 {
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
 }
 
-
 fn readAll(fd: linux.fd_t, buf: []u8, want_nl: bool) []u8 {
     var n: usize = 0;
     var tries: u32 = 0;
