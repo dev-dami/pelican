@@ -215,8 +215,31 @@ pub fn exitCode(status: u32) u32 {
 
 /// struct open_how for openat2(2).
 const OpenHow = extern struct { flags: u64, mode: u64 = 0, resolve: u64 };
-const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
-const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_NO_XDEV: u64 = 0x01;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+pub const RESOLVE_BENEATH: u64 = 0x08;
+
+/// openat2(2): open `path` relative to `dir` with RESOLVE_* `resolve` flags.
+pub fn openat2(dir: fd_t, path: [*:0]const u8, flags: linux.O, resolve: u64) union(enum) { fd: fd_t, err: linux.E } {
+    const how: OpenHow = .{ .flags = @as(u32, @bitCast(flags)), .resolve = resolve };
+    const rc = linux.syscall4(.openat2, @bitCast(@as(isize, dir)), @intFromPtr(path), @intFromPtr(&how), @sizeOf(OpenHow));
+    return switch (liftRc(rc)) {
+        .fd => |fd| .{ .fd = fd },
+        .err => |e| .{ .err = e },
+    };
+}
+
+pub const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
+pub const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+
+/// Filesystem magic (statfs f_type) of the file `fd` names; null on error.
+pub fn fsMagic(fd: fd_t) ?u64 {
+    // struct statfs starts with `long f_type` on every 64-bit Linux ABI.
+    var buf: [256]u8 align(8) = undefined;
+    if (!ok(linux.syscall2(.fstatfs, @bitCast(@as(isize, fd)), @intFromPtr(&buf)))) return null;
+    return std.mem.readInt(u64, buf[0..8], @import("builtin").cpu.arch.endian()) & 0xffff_ffff;
+}
 
 /// Open an existing directory as an O_PATH fd, refusing a symlink in any
 /// component (openat2 RESOLVE_NO_SYMLINKS). The fd pins the directory: a
