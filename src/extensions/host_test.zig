@@ -343,3 +343,67 @@ fn readRaw(path: []const u8, buf: []u8) []const u8 {
     }
     return buf[0..n];
 }
+
+fn copyExample(fx: *Fixture, name: []const u8) !bool {
+    var pb: [128]u8 = undefined;
+    const src = try std.fmt.bufPrint(&pb, "examples/extensions/{s}", .{name});
+    const data = std.Io.Dir.cwd().readFileAlloc(std.testing.io, src, std.testing.allocator, .limited(1 << 20)) catch return false;
+    defer std.testing.allocator.free(data);
+    try fx.write(name, data, 0o755);
+    return true;
+}
+
+test "shipped examples through the host: echo-logger logs, github-webhook emits" {
+    var fx: Fixture = undefined;
+    try fx.init("ex");
+    defer fx.deinit();
+    if (!try copyExample(&fx, "echo-logger") or !try copyExample(&fx, "github-webhook")) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const port = 20000 + @as(u32, @intCast(@mod(linux.getpid(), 20000)));
+    const log_path = try std.fmt.allocPrint(a, "{s}/events.log", .{fx.dir});
+    const port_s = try std.fmt.allocPrint(a, "{d}", .{port});
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
+    defer h.deinit();
+    try h.load(.{ .extensions = &.{
+        .{ .name = "echo-logger", .command = &.{try std.fmt.allocPrint(a, "{s}/echo-logger", .{fx.dir})}, .env = &.{.{ .key = "ECHO_LOGGER_FILE", .value = log_path }} },
+        .{ .name = "github-webhook", .command = &.{try std.fmt.allocPrint(a, "{s}/github-webhook", .{fx.dir})}, .env = &.{ .{ .key = "GITHUB_WEBHOOK_PORT", .value = port_s }, .{ .key = "TMPDIR", .value = fx.dir } } },
+    } });
+    try std.testing.expectEqual(.ready, h.exts.items[0].state);
+    try std.testing.expectEqual(.ready, h.exts.items[1].state);
+
+    h.dispatchEvent(.{ .topic = "review.failed", .source = "i1", .payload = "{\"pr\":7}" });
+    try std.testing.expectEqualStrings(log_path, try h.callCommand(a, "echo-logger.path", &.{}));
+    try std.testing.expectEqual(@as(usize, 1), fx.count("events.log"));
+
+    // POST a webhook with busybox nc; retry while the listener comes up.
+    const script = try std.fmt.allocPrint(a,
+        \\body='{{"action":"opened","number":7}}'
+        \\for i in 1 2 3 4 5 6 7 8 9 10; do
+        \\  out=$(printf 'POST / HTTP/1.1\r\nX-GitHub-Event: pull_request\r\nContent-Length: %d\r\n\r\n%s' "${{#body}}" "$body" | timeout 5 busybox nc 127.0.0.1 {d} 2>/dev/null | head -1)
+        \\  case "$out" in *202*) exit 0 ;; esac
+        \\  sleep 0.2
+        \\done
+        \\exit 1
+    , .{port});
+    const r = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", script } });
+    std.testing.allocator.free(r.stdout);
+    std.testing.allocator.free(r.stderr);
+    if (r.term != .exited or r.term.exited != 0) return error.SkipZigTest; // no busybox nc here
+    const Ctx = struct {
+        h: *Host,
+        fn got(c: @This()) bool {
+            return c.h.outbox.items.len >= 1;
+        }
+    };
+    try std.testing.expect(pumpUntil(&h, 3000, Ctx{ .h = &h }, Ctx.got));
+    const evs = try h.takeEvents(a);
+    try std.testing.expectEqualStrings("github.pull_request.opened", evs[0].topic);
+    try std.testing.expectEqualStrings("ext:github-webhook", evs[0].source);
+    // Feeding it back: echo-logger (subscribed to *) logs it too.
+    h.dispatchEvent(evs[0]);
+    _ = try h.callCommand(a, "echo-logger.path", &.{});
+    try std.testing.expectEqual(@as(usize, 2), fx.count("events.log"));
+}
