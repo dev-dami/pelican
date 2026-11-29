@@ -1,0 +1,180 @@
+//! argv templates: `${event.payload.<a>.<b>}`, `${event.topic}`,
+//! `${event.id}`, `${event.source}`. `$$` is a literal `$`. Substituted text
+//! is never re-scanned, and argv is never passed through a shell.
+const std = @import("std");
+const events = @import("../events/root.zig");
+
+pub const CompileError = error{ InvalidTemplate, OutOfMemory };
+pub const RenderError = error{ MissingField, InvalidPayload, OutOfMemory };
+
+pub const max_path_depth = 16;
+
+pub const Segment = union(enum) {
+    lit: []const u8,
+    /// Keys (or decimal array indexes) under the payload root.
+    payload: []const []const u8,
+    topic,
+    id,
+    source,
+};
+
+pub const Template = struct {
+    segs: []const Segment,
+    /// True if any segment needs the parsed payload.
+    uses_payload: bool,
+    /// Plain literal: render returns it without allocating.
+    literal: ?[]const u8,
+};
+
+/// Parse `s` into segments allocated in `arena`.
+pub fn compile(arena: std.mem.Allocator, s: []const u8) CompileError!Template {
+    var segs: std.ArrayList(Segment) = .empty;
+    var lit: std.ArrayList(u8) = .empty;
+    var uses_payload = false;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] != '$') {
+            try lit.append(arena, s[i]);
+            i += 1;
+            continue;
+        }
+        if (i + 1 < s.len and s[i + 1] == '$') {
+            try lit.append(arena, '$');
+            i += 2;
+            continue;
+        }
+        if (i + 1 >= s.len or s[i + 1] != '{') {
+            try lit.append(arena, '$');
+            i += 1;
+            continue;
+        }
+        const close = std.mem.indexOfScalarPos(u8, s, i + 2, '}') orelse return error.InvalidTemplate;
+        const expr = s[i + 2 .. close];
+        if (lit.items.len > 0) {
+            try segs.append(arena, .{ .lit = try lit.toOwnedSlice(arena) });
+        }
+        const seg = try parseExpr(arena, expr);
+        if (seg == .payload) uses_payload = true;
+        try segs.append(arena, seg);
+        i = close + 1;
+    }
+    if (lit.items.len > 0) try segs.append(arena, .{ .lit = try lit.toOwnedSlice(arena) });
+    const out = try segs.toOwnedSlice(arena);
+    const literal: ?[]const u8 = if (out.len == 0) "" else if (out.len == 1 and out[0] == .lit) out[0].lit else null;
+    return .{ .segs = out, .uses_payload = uses_payload, .literal = literal };
+}
+
+fn parseExpr(arena: std.mem.Allocator, expr: []const u8) CompileError!Segment {
+    if (std.mem.eql(u8, expr, "event.topic")) return .topic;
+    if (std.mem.eql(u8, expr, "event.id")) return .id;
+    if (std.mem.eql(u8, expr, "event.source")) return .source;
+    const pre = "event.payload.";
+    if (!std.mem.startsWith(u8, expr, pre)) return error.InvalidTemplate;
+    var keys: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, expr[pre.len..], '.');
+    while (it.next()) |k| {
+        if (k.len == 0 or keys.items.len >= max_path_depth) return error.InvalidTemplate;
+        for (k) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-')) return error.InvalidTemplate;
+        try keys.append(arena, k);
+    }
+    return .{ .payload = try keys.toOwnedSlice(arena) };
+}
+
+/// Render into `arena`. `payload` is the parsed event payload, required when
+/// `tpl.uses_payload`; missing keys and JSON nulls are error.MissingField.
+pub fn render(arena: std.mem.Allocator, tpl: Template, ev: *const events.Event, payload: ?std.json.Value) RenderError![]const u8 {
+    if (tpl.literal) |l| return l;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    for (tpl.segs) |seg| switch (seg) {
+        .lit => |l| w.writeAll(l) catch return error.OutOfMemory,
+        .topic => w.writeAll(ev.topic) catch return error.OutOfMemory,
+        .source => w.writeAll(ev.source) catch return error.OutOfMemory,
+        .id => w.print("{d}", .{ev.id}) catch return error.OutOfMemory,
+        .payload => |path| {
+            var v = payload orelse return error.InvalidPayload;
+            for (path) |k| v = try step(v, k);
+            switch (v) {
+                .null => return error.MissingField,
+                .string => |s| w.writeAll(s) catch return error.OutOfMemory,
+                .number_string => |s| w.writeAll(s) catch return error.OutOfMemory,
+                .integer => |n| w.print("{d}", .{n}) catch return error.OutOfMemory,
+                .float => |f| w.print("{d}", .{f}) catch return error.OutOfMemory,
+                .bool => |b| w.writeAll(if (b) "true" else "false") catch return error.OutOfMemory,
+                .array, .object => std.json.Stringify.value(v, .{}, w) catch return error.OutOfMemory,
+            }
+        },
+    };
+    return out.written();
+}
+
+fn step(v: std.json.Value, key: []const u8) RenderError!std.json.Value {
+    switch (v) {
+        .object => |o| return o.get(key) orelse error.MissingField,
+        .array => |a| {
+            const idx = std.fmt.parseInt(usize, key, 10) catch return error.MissingField;
+            if (idx >= a.items.len) return error.MissingField;
+            return a.items[idx];
+        },
+        else => return error.MissingField,
+    }
+}
+
+/// Parse payload JSON for rendering. Empty payload parses as null.
+pub fn parsePayload(arena: std.mem.Allocator, payload: []const u8) RenderError!std.json.Value {
+    if (payload.len == 0) return .null;
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidPayload,
+    };
+}
+
+// ---- tests ----
+
+const testing = std.testing;
+
+test "compile: literals, escapes, fields, errors" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const t = try compile(ar, "plain");
+    try testing.expectEqualStrings("plain", t.literal.?);
+    const e = try compile(ar, "cost $$5 and $x");
+    try testing.expectEqualStrings("cost $5 and $x", e.literal.?);
+    const f = try compile(ar, "--pr=${event.payload.pull_request.number}");
+    try testing.expect(f.uses_payload);
+    try testing.expectEqual(@as(usize, 2), f.segs.len);
+    try testing.expectError(error.InvalidTemplate, compile(ar, "${event.payload.a"));
+    try testing.expectError(error.InvalidTemplate, compile(ar, "${env.HOME}"));
+    try testing.expectError(error.InvalidTemplate, compile(ar, "${event.payload.}"));
+    try testing.expectError(error.InvalidTemplate, compile(ar, "${event.payload.a..b}"));
+    try testing.expectError(error.InvalidTemplate, compile(ar, "${event.payload.a b}"));
+}
+
+test "render: nested fields, numbers, arrays, objects, missing" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const ev: events.Event = .{ .topic = "github.pull_request.opened", .source = "http", .id = 77, .payload =
+    \\{"pull_request":{"number":42,"title":"Fix $(rm -rf /) ${event.topic}","draft":false},"labels":["a","b"],"n":null,"f":1.5}
+    };
+    const p = try parsePayload(ar, ev.payload);
+    const R = struct {
+        fn r(ar2: std.mem.Allocator, s: []const u8, e: *const events.Event, pv: std.json.Value) ![]const u8 {
+            return render(ar2, try compile(ar2, s), e, pv);
+        }
+    };
+    try testing.expectEqualStrings("--pr=42", try R.r(ar, "--pr=${event.payload.pull_request.number}", &ev, p));
+    // Substituted text is not re-expanded or shell-interpreted.
+    try testing.expectEqualStrings("Fix $(rm -rf /) ${event.topic}", try R.r(ar, "${event.payload.pull_request.title}", &ev, p));
+    try testing.expectEqualStrings("false", try R.r(ar, "${event.payload.pull_request.draft}", &ev, p));
+    try testing.expectEqualStrings("b", try R.r(ar, "${event.payload.labels.1}", &ev, p));
+    try testing.expectEqualStrings("[\"a\",\"b\"]", try R.r(ar, "${event.payload.labels}", &ev, p));
+    try testing.expectEqualStrings("1.5", try R.r(ar, "${event.payload.f}", &ev, p));
+    try testing.expectEqualStrings("github.pull_request.opened#77@http", try R.r(ar, "${event.topic}#${event.id}@${event.source}", &ev, p));
+    try testing.expectError(error.MissingField, R.r(ar, "${event.payload.nope}", &ev, p));
+    try testing.expectError(error.MissingField, R.r(ar, "${event.payload.n}", &ev, p));
+    try testing.expectError(error.MissingField, R.r(ar, "${event.payload.labels.9}", &ev, p));
+    try testing.expectError(error.MissingField, R.r(ar, "${event.payload.f.x}", &ev, p));
+    try testing.expectError(error.InvalidPayload, parsePayload(ar, "{not json"));
+}
