@@ -296,6 +296,24 @@ test "setText on a quoted action name keeps the file valid" {
     try t.expectEqualStrings(hdr ++ "cpu_weight = 200\n", out3);
 }
 
+test "set never writes a file the reader would reject (1 MiB cap)" {
+    var f = Fx.init();
+    defer f.deinit();
+    const big = try f.a().alloc(u8, c.max_file_bytes);
+    @memset(big, '#');
+    big[big.len - 1] = '\n';
+    // Exactly at the cap: the reader takes it.
+    const io = t.io;
+    const dir = try std.fmt.allocPrint(f.a(), "/tmp/pelican-c1-cap-{d}", .{std.os.linux.getpid()});
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const path = try std.fmt.allocPrint(f.a(), "{s}/pelican.toml", .{dir});
+    try c.writeAtomic(io, f.a(), path, big);
+    _ = try c.loadFile(f.a(), io, path, &f.d);
+    // One byte more would be refused on read, so set refuses to write it.
+    try t.expectError(error.InvalidConfig, c.setText(f.a(), big, "host.memory", "8GiB", &f.d));
+    try t.expect(std.mem.indexOf(u8, f.d.msg, "1 MiB") != null);
+}
+
 test "diff names changed sections" {
     var f = Fx.init();
     defer f.deinit();

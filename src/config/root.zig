@@ -516,9 +516,10 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     return null;
 }
 
-/// Read a file, at most max_file_bytes. Missing file = null.
+/// Read a file of at most max_file_bytes (inclusive). Missing file = null.
 fn readFile(arena: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_file_bytes)) catch |e| switch (e) {
+    // The limit errors when reached, so allow one byte past the cap.
+    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_file_bytes + 1)) catch |e| switch (e) {
         error.FileNotFound => null,
         else => e,
     };
@@ -528,7 +529,7 @@ fn readFile(arena: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
 /// than "not found" are reported in `diag` as InvalidConfig.
 pub fn loadFile(arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diag) Error!Config {
     const text = readFile(arena, io, path) catch |e| {
-        diag.* = .{ .msg = try std.fmt.allocPrint(arena, "cannot read: {s}", .{@errorName(e)}) };
+        diag.* = .{ .msg = if (e == error.StreamTooLong) "cannot read: file is larger than 1 MiB" else try std.fmt.allocPrint(arena, "cannot read: {s}", .{@errorName(e)}) };
         return error.InvalidConfig;
     } orelse return .{};
     return parseDiag(arena, text, diag);
@@ -923,6 +924,10 @@ pub fn setText(arena: std.mem.Allocator, text: []const u8, key: []const u8, valu
     try validate(arena, &cfg, d);
     const lit = try literalKey(arena, &cfg, key);
     const out = try edit.setValue(arena, text, doc, key, lit);
+    if (out.len > max_file_bytes) {
+        d.* = .{ .msg = try std.fmt.allocPrint(arena, "refusing to write {d} bytes: config files are limited to 1 MiB ({d} bytes)", .{ out.len, max_file_bytes }) };
+        return error.InvalidConfig;
+    }
     // Re-parse what we will write: it must give exactly the new config.
     var d2: Diag = .{};
     const check = parseDiag(arena, out, &d2) catch {
