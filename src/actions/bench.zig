@@ -113,7 +113,25 @@ pub const LoopResult = struct {
 /// End-to-end through the real loop: `producers` threads emit `per` events
 /// each into the bus (retrying on QueueFull), the epoll loop is woken by the
 /// bus eventfd and dispatches in batches to a Router. Counts must be exact.
+///
+/// Failure path: producers retry only on QueueFull; any other emit error
+/// stops that producer and fails the run (error.ProducerFailed). Every exit
+/// path, including a failed poll, sets the cancel flag and joins all
+/// producers, so a failure never hangs on producers stuck retrying a full
+/// queue nobody drains.
 pub fn runLoop(producers: usize, per: usize) !LoopResult {
+    return runLoopOpts(producers, per, .{});
+}
+
+pub const LoopOpts = struct {
+    /// Test hook: fail with error.InjectedFailure after this many polls.
+    fail_after_polls: ?usize = null,
+    /// Test hook: producer 0 emits an invalid topic after this many events.
+    bad_emit_after: ?usize = null,
+    max_pending: u32 = 10_000,
+};
+
+pub fn runLoopOpts(producers: usize, per: usize, opts: LoopOpts) !LoopResult {
     const gpa = std.heap.smp_allocator; // producers allocate concurrently
     var rbuf: [32]config.Action = undefined;
     var d = try actions.Dispatcher.init(gpa, rules(&rbuf));
@@ -129,7 +147,7 @@ pub fn runLoop(producers: usize, per: usize) !LoopResult {
     }
     var loop = try events.loop.Loop.initAlloc(gpa);
     defer loop.deinit();
-    var bus = try events.Bus.init(gpa, .{ .max_pending = 10_000 });
+    var bus = try events.Bus.init(gpa, .{ .max_pending = opts.max_pending });
     defer bus.deinit();
     try bus.attach(&loop);
     var sink: Sink = .{};
@@ -146,14 +164,26 @@ pub fn runLoop(producers: usize, per: usize) !LoopResult {
     var count: Counter = .{};
     try bus.subscribe(.{ .ctx = &count, .on_event = Counter.on });
 
+    const Ctl = struct {
+        cancel: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+    };
+    var ctl: Ctl = .{};
     const P = struct {
-        fn run(b: *events.Bus, k: usize, n: usize) void {
+        fn run(b: *events.Bus, c: *Ctl, k: usize, n: usize, bad_after: ?usize) void {
             var i: usize = 0;
-            while (i < n) {
-                const t = topics[(k + i) % topics.len];
+            while (i < n and !c.cancel.load(.acquire)) {
+                const bad = k == 0 and bad_after != null and i == bad_after.?;
+                const t = if (bad) "bad topic" else topics[(k + i) % topics.len];
                 if (b.emit(.{ .topic = t, .payload = payload, .source = "http" })) |_| {
                     i += 1;
-                } else |_| _ = std.os.linux.sched_yield();
+                } else |e| switch (e) {
+                    error.QueueFull => _ = std.os.linux.sched_yield(),
+                    else => {
+                        c.failed.store(true, .release);
+                        return;
+                    },
+                }
             }
         }
     };
@@ -166,12 +196,23 @@ pub fn runLoop(producers: usize, per: usize) !LoopResult {
     defer gpa.free(threads);
     const t0 = events.loop.nowNs();
     var spawned: usize = 0;
-    defer for (threads[0..spawned]) |t| t.join();
+    // Runs on every exit path: cancel first, so producers spinning on
+    // QueueFull stop, then join.
+    defer {
+        ctl.cancel.store(true, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
     for (threads, 0..) |*t, k| {
-        t.* = try std.Thread.spawn(.{}, P.run, .{ &bus, k, per });
+        t.* = try std.Thread.spawn(.{}, P.run, .{ &bus, &ctl, k, per, opts.bad_emit_after });
         spawned += 1;
     }
-    while (count.n < total and events.loop.nowNs() - t0 < 120 * std.time.ns_per_s) _ = try loop.poll({}, 100);
+    var polls: usize = 0;
+    while (count.n < total and events.loop.nowNs() - t0 < 120 * std.time.ns_per_s) {
+        if (ctl.failed.load(.acquire)) return error.ProducerFailed;
+        if (opts.fail_after_polls) |lim| if (polls >= lim) return error.InjectedFailure;
+        _ = try loop.poll({}, 100);
+        polls += 1;
+    }
     const el = @max(events.loop.nowNs() - t0, 1);
     return .{
         .delivered = count.n,
@@ -198,6 +239,15 @@ test "c5 loop: producers -> bus -> epoll loop -> router, exact counts, wall-cloc
     try std.testing.expectEqual(r.expected_plans, r.plans);
     try std.testing.expectEqual(@as(u32, 0), r.pending_after);
     try std.testing.expect(r.events_per_s >= floor);
+}
+
+test "fix2: loop bench failure paths cancel and join in bounded time" {
+    // Consumer fails early while producers are stuck on a tiny full queue.
+    const t0 = events.loop.nowNs();
+    try std.testing.expectError(error.InjectedFailure, runLoopOpts(4, 1_000_000, .{ .fail_after_polls = 2, .max_pending = 8 }));
+    // A producer hits a non-QueueFull error: the run fails, nothing hangs.
+    try std.testing.expectError(error.ProducerFailed, runLoopOpts(4, 1_000_000, .{ .bad_emit_after = 10, .max_pending = 8 }));
+    try std.testing.expect(events.loop.nowNs() - t0 < 20 * std.time.ns_per_s);
 }
 
 test "c5 bench: dispatch latency and throughput" {
