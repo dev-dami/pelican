@@ -751,7 +751,7 @@ test "anti-thrash: a pressure-evicted instance backs off before resuming, longer
     insts[1].state = .evicted;
     insts[1].memory_current = 0;
     const want = [_]gov.Request{.{ .id = "x", .kind = .@"resume", .memory_default = 128 * MiB, .arrived_ms = 2000 }};
-    var snap: gov.Snapshot = .{ .now_ms = 2000, .budget = b, .settings = st, .instances = &insts, .requests = &want };
+    var snap: gov.Snapshot = .{ .now_ms = 2000, .budget = b, .settings = st, .instances = &insts, .requests = &want, .parent_memory_current = 700 * MiB };
     // Still above the low watermark: x must wait out its backoff.
     const p1 = try g.plan(arena.allocator(), snap);
     try t.expectEqual(@as(usize, 0), p1.admit.len);
@@ -770,6 +770,7 @@ test "anti-thrash: a pressure-evicted instance backs off before resuming, longer
     // Once pressure clears (under the low watermark, PSI calm) for
     // resume_calm_ticks consecutive ticks, the backoff is waived.
     insts[0].memory_current = 200 * MiB;
+    snap.parent_memory_current = 200 * MiB;
     var k: u32 = 1;
     while (k < st.resume_calm_ticks) : (k += 1)
         try t.expectEqual(gov.QueueReason.backoff, (try g.plan(arena.allocator(), snap)).queue[0].reason);
@@ -830,4 +831,342 @@ test "watermarks use exact integer math" {
     try t.expectEqual(m / 2, b.lowBytes());
     const nan: gov.Budget = .{ .memory = m, .high_watermark = std.math.nan(f64) };
     try t.expectEqual(@as(u64, 0), nan.highBytes());
+}
+
+// ------------------------------------------------ r43 regression tests
+
+test "F1 overcommit: parent max = pool, high = pool - headroom, oom.group on every instance" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const reqs = [_]gov.Request{.{ .id = "n", .memory_default = 256 * MiB }};
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = budget6, .instances = &.{}, .requests = &reqs, .parent_memory_current = 0 });
+    try t.expectEqual(budget6.pool(), p.parent.max);
+    try t.expectEqual(budget6.pool() - (gov.Settings{}).parent_headroom, p.parent.high);
+    try t.expect(p.oom_group);
+    try t.expect(p.admit[0].oom_group);
+}
+
+test "F1 overcommit: a kernel OOM kill (memory.events) evicts that one instance and is counted" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{ .hibernation = false }, gov.policy.fair_share);
+    defer g.deinit();
+    var insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_current = 512 * MiB, .oom_kill = 2 },
+        .{ .id = "b", .state = .running, .memory_current = 512 * MiB },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 0, .budget = budget6, .settings = .{ .hibernation = false }, .instances = &insts };
+    // First sight: the existing count is the baseline, not a new kill.
+    try t.expectEqual(@as(usize, 0), (try g.plan(arena.allocator(), snap)).oom_kills.len);
+    insts[0].oom_kill = 3;
+    insts[0].memory_current = 0;
+    const p = try g.plan(arena.allocator(), snap);
+    try expectIds(&.{"a"}, p.oom_kills);
+    try expectIds(&.{"a"}, try ids(arena.allocator(), p.evict));
+    try t.expectEqual(gov.EvictReason.oom_killed, p.evict[0].reason);
+    try t.expectEqual(@as(u64, 1), g.oom_kills_total);
+    // Same count again: not counted twice.
+    try t.expectEqual(@as(usize, 0), (try g.plan(arena.allocator(), snap)).oom_kills.len);
+    try t.expectEqual(@as(u64, 1), g.oom_kills_total);
+}
+
+test "F1 strict: sum(memory.max) <= pool - parent_reserve across ticks, overshoot and arrivals" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const st: gov.Settings = .{ .hard_limit_mode = .strict, .hibernation = false };
+    var g = gov.Governor.initAlloc(t.allocator, budget6, st, gov.policy.fair_share);
+    defer g.deinit();
+    const cap = budget6.pool() - st.parent_reserve;
+    var insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_current = 900 * MiB, .memory_default = 1 * GiB, .psi = .{ .some_avg10 = 50 } },
+        .{ .id = "b", .state = .running, .memory_current = 2 * GiB, .memory_default = 1 * GiB, .psi = .{ .some_avg10 = 50 } },
+        .{ .id = "c", .state = .idle, .last_active_ms = 0, .memory_current = 100 * MiB },
+    };
+    const reqs = [_]gov.Request{.{ .id = "n", .memory_default = 1 * GiB }};
+    var now: i64 = 0;
+    var maxes = std.StringHashMap(u64).init(t.allocator);
+    defer maxes.deinit();
+    while (now < 60_000) : (now += 1000) {
+        const p = try g.plan(arena.allocator(), .{ .now_ms = now, .budget = budget6, .settings = st, .instances = &insts, .requests = if (now == 5000) &reqs else &.{}, .parent_memory_current = 3 * GiB });
+        try t.expect(p.hard_max_total <= cap);
+        try t.expect(p.allocated <= cap);
+        // Applying the plan in order (evictions, then limits in list order)
+        // never exceeds the cap either.
+        for (p.evict) |e| {
+            _ = maxes.remove(e.id);
+            for (&insts) |*i| if (std.mem.eql(u8, i.id, e.id)) {
+                i.state = .evicted;
+                i.memory_current = 0;
+            };
+        }
+        for (p.limits) |l| {
+            try maxes.put(l.id, l.max);
+            var sum: u128 = 0;
+            var it = maxes.valueIterator();
+            while (it.next()) |v| sum += v.*;
+            try t.expect(sum <= cap);
+        }
+        for (&insts) |*i| if (i.state != .evicted) if (maxes.get(i.id)) |m| {
+            i.limit_max = m;
+            i.memory_current = @min(i.memory_current + 64 * MiB, m); // keeps growing up to its cap
+        };
+    }
+}
+
+test "F2: a parent shrink is staged until a fresh charge reading fits, then applied" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{}, gov.policy.fair_share);
+    defer g.deinit();
+    const insts = [_]gov.Instance{.{ .id = "r", .state = .running, .memory_current = 1 * GiB, .memory_min = 64 * MiB, .memory_high = 3 * GiB, .limit_max = 4 * GiB }};
+    var snap: gov.Snapshot = .{ .now_ms = 0, .budget = budget6, .instances = &insts, .parent_memory_current = 2 * GiB };
+    const p0 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(budget6.pool(), p0.parent.max);
+    snap.parent_memory_max = p0.parent.max;
+    // Shrink to 1.5 GiB while 2 GiB is charged: parent max stays, the target
+    // is pending, the child's limits come down first.
+    snap.budget = .{ .memory = 1536 * MiB };
+    snap.now_ms = 1000;
+    const p1 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(p0.parent.max, p1.parent.max);
+    try t.expectEqual(@as(u64, 1536 * MiB), p1.pending_parent_max);
+    try t.expect(p1.parent.high < 1536 * MiB);
+    try t.expectEqual(@as(usize, 1), p1.limits.len);
+    try t.expect(p1.limits[0].high <= 1536 * MiB);
+    try t.expect(p1.limits[0].max >= 1 * GiB); // never under usage (no OOM)
+    // Fresh reading at the new budget: applied.
+    snap.parent_memory_current = 1400 * MiB;
+    snap.now_ms = 2000;
+    const p2 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(u64, 1536 * MiB), p2.parent.max);
+    try t.expectEqual(@as(u64, 0), p2.pending_parent_max);
+}
+
+test "F2: a shrink that does not converge evicts by policy (preemption on) or reports shrink_blocked (off)" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]bool{ true, false }) |preempt| {
+        const st: gov.Settings = .{ .preemption = preempt, .hibernation = false, .shrink_converge_ticks = 3 };
+        var g = gov.Governor.initAlloc(t.allocator, budget6, st, gov.policy.fair_share);
+        defer g.deinit();
+        // Equal priorities (pressure never preempts a peer), and the charge
+        // (file cache etc.) stays above the new pool.
+        const insts = [_]gov.Instance{
+            .{ .id = "lo", .state = .running, .last_active_ms = 1, .memory_current = 100 * MiB, .memory_min = 16 * MiB },
+            .{ .id = "hi", .state = .running, .last_active_ms = 2, .memory_current = 100 * MiB, .memory_min = 16 * MiB },
+        };
+        const b: gov.Budget = .{ .memory = 1 * GiB };
+        var snap: gov.Snapshot = .{ .now_ms = 0, .budget = b, .settings = st, .instances = &insts, .parent_memory_current = 1100 * MiB, .parent_memory_max = 2 * GiB };
+        var tick: u32 = 0;
+        while (tick < 3) : (tick += 1) {
+            snap.now_ms += 1000;
+            const p = try g.plan(arena.allocator(), snap);
+            try t.expectEqual(@as(u64, 1 * GiB), p.pending_parent_max);
+            try t.expectEqual(@as(usize, 0), p.evict.len);
+            try t.expect(!p.shrink_blocked);
+        }
+        snap.now_ms += 1000;
+        const p = try g.plan(arena.allocator(), snap);
+        if (preempt) {
+            try t.expect(p.evict.len > 0);
+            try t.expectEqualStrings("lo", p.evict[0].id);
+            try t.expectEqual(gov.EvictReason.shrink, p.evict[0].reason);
+            try t.expect(!p.shrink_blocked);
+        } else {
+            try t.expectEqual(@as(usize, 0), p.evict.len);
+            try t.expect(p.shrink_blocked);
+        }
+    }
+}
+
+test "F3: max_active = 0 disables admission: rejected, not queued" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    var b = budget6;
+    b.max_active = 0;
+    const insts = [_]gov.Instance{.{ .id = "keep", .state = .running }};
+    const reqs = [_]gov.Request{ .{ .id = "x" }, .{ .id = "y", .kind = .@"resume" } };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .instances = &insts, .requests = &reqs });
+    try t.expectEqual(@as(usize, 0), p.queue.len);
+    try t.expectEqual(@as(usize, 0), p.admit.len);
+    try t.expectEqual(@as(usize, 2), p.reject.len);
+    for (p.reject) |r| try t.expectEqual(gov.RejectReason.admission_disabled, r.reason);
+    try t.expectEqual(@as(usize, 0), p.evict.len); // residents left alone
+}
+
+test "F4: running execs are never speculative reclaim victims" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB };
+    const insts = [_]gov.Instance{.{ .id = "run", .state = .running, .priority = -5, .memory_current = 700 * MiB }};
+    const reqs = [_]gov.Request{.{ .id = "vip", .priority = 9, .memory_default = 400 * MiB, .arrived_ms = 0 }};
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 1000, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts, .requests = &reqs });
+    try t.expectEqual(@as(usize, 0), p.evict.len);
+    try t.expectEqual(gov.QueueReason.memory, p.queue[0].reason);
+}
+
+test "F4: victims are not committed unless their bytes would suffice" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB };
+    const insts = [_]gov.Instance{
+        .{ .id = "run", .state = .running, .memory_current = 600 * MiB },
+        .{ .id = "i1", .state = .idle, .last_active_ms = 0, .memory_current = 50 * MiB },
+        .{ .id = "i2", .state = .idle, .last_active_ms = 0, .memory_current = 50 * MiB },
+    };
+    // Needs ~430 MiB freed; the idle ones hold 100 MiB: evict nothing.
+    const reqs = [_]gov.Request{.{ .id = "r", .memory_default = 600 * MiB, .arrived_ms = 0 }};
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 1000, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts, .requests = &reqs });
+    try t.expectEqual(@as(usize, 0), p.evict.len);
+    try t.expectEqual(@as(usize, 1), p.queue.len);
+}
+
+test "F4: victims in flight are neither re-evicted nor credited before they are gone" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{ .hibernation = false }, gov.policy.fair_share);
+    defer g.deinit();
+    const b: gov.Budget = .{ .memory = 1 * GiB };
+    var insts = [_]gov.Instance{.{ .id = "i", .state = .idle, .last_active_ms = 0, .memory_current = 600 * MiB }};
+    const reqs = [_]gov.Request{.{ .id = "r", .memory_default = 300 * MiB, .arrived_ms = 0 }};
+    var snap: gov.Snapshot = .{ .now_ms = 1000, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts, .requests = &reqs };
+    const p0 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 1), p0.evict.len);
+    // Next snapshot still shows i resident (teardown in progress).
+    snap.now_ms = 2000;
+    const p1 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), p1.evict.len);
+    try t.expectEqual(@as(usize, 0), p1.admit.len);
+    try t.expectEqual(gov.QueueReason.reclaiming, p1.queue[0].reason);
+    // Gone, but no fresh charge reading yet: still not credited.
+    insts[0] = .{ .id = "i", .state = .evicted };
+    snap.now_ms = 3000;
+    try t.expectEqual(@as(usize, 0), (try g.plan(arena.allocator(), snap)).admit.len);
+    snap.parent_memory_current = 50 * MiB;
+    snap.now_ms = 4000;
+    try t.expectEqual(@as(usize, 1), (try g.plan(arena.allocator(), snap)).admit.len);
+}
+
+test "F5: max_active lowered below the running count, preemption off: slot_shortfall reported" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    var b = budget6;
+    b.max_active = 1;
+    const insts = [_]gov.Instance{
+        .{ .id = "r1", .state = .running },
+        .{ .id = "r2", .state = .running },
+        .{ .id = "r3", .state = .running },
+        .{ .id = "i", .state = .idle, .last_active_ms = 0 },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 1, .budget = b, .settings = .{ .preemption = false, .hibernation = false }, .instances = &insts });
+    try expectIds(&.{"i"}, try ids(arena.allocator(), p.evict));
+    try t.expectEqual(@as(u32, 3), p.active);
+    try t.expectEqual(@as(u32, 2), p.slot_shortfall);
+    // Preemption on: no shortfall.
+    const p2 = try g.plan(arena.allocator(), .{ .now_ms = 1, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts });
+    try t.expectEqual(@as(u32, 0), p2.slot_shortfall);
+    try t.expectEqual(@as(u32, 1), p2.active);
+}
+
+test "F5: u64-max minima: exact u128 totals, no wrap, no saturation" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const M = std.math.maxInt(u64);
+    const b: gov.Budget = .{ .memory = M, .high_watermark = 1, .low_watermark = 1 };
+    const insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_min = M, .memory_default = M, .memory_max = M, .memory_high = M, .memory_current = M },
+        .{ .id = "b", .state = .running, .memory_min = M, .memory_default = M, .memory_max = M, .memory_high = M, .memory_current = M },
+        .{ .id = "c", .state = .running, .memory_min = M, .memory_default = M, .memory_max = M, .memory_current = M },
+    };
+    const reqs = [_]gov.Request{.{ .id = "r", .memory_min = M, .memory_default = M, .memory_max = M }};
+    for ([_]gov.HardLimitMode{ .overcommit, .strict }) |mode| {
+        const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .settings = .{ .preemption = false, .hard_limit_mode = mode }, .instances = &insts, .requests = &reqs });
+        try t.expectEqual(@as(u128, 3) * M, p.guaranteed);
+        try t.expectEqual(@as(u128, 3) * M, p.used_before);
+        const spool: u128 = if (mode == .strict) M - (gov.Settings{}).parent_reserve else M;
+        try t.expectEqual(@as(u128, 3) * M - spool, p.shortfall_bytes);
+        try t.expect(p.overcommitted);
+        try t.expect(p.allocated <= spool);
+        if (mode == .strict) try t.expect(p.hard_max_total <= spool);
+        try t.expectEqual(@as(usize, 0), p.admit.len);
+    }
+}
+
+test "HIGH: a large head gets reserved room after the backfill window, then preempts or is rejected at the timeout" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const b: gov.Budget = .{ .memory = 4 * GiB };
+    const st: gov.Settings = .{ .hibernation = false, .backfill_window_ms = 10_000, .head_timeout_ms = 30_000, .aging_ms = 0 };
+    var g = gov.Governor.init(b);
+    var insts = [_]gov.Instance{
+        .{ .id = "r1", .state = .running, .priority = -1, .memory_current = 1 * GiB, .memory_default = 1 * GiB },
+        .{ .id = "r2", .state = .running, .priority = 0, .memory_current = 1 * GiB, .memory_default = 1 * GiB },
+    };
+    const reqs = [_]gov.Request{
+        .{ .id = "big", .memory_default = 2 * GiB, .memory_max = 4 * GiB, .arrived_ms = 0 },
+        .{ .id = "small", .priority = -2, .memory_default = 256 * MiB, .arrived_ms = 1 },
+    };
+    var snap: gov.Snapshot = .{ .now_ms = 1000, .budget = b, .settings = st, .instances = &insts, .requests = &reqs };
+    // Inside the window: small backfills past big.
+    const p0 = try g.plan(arena.allocator(), snap);
+    try t.expectEqualStrings("small", p0.admit[0].id);
+    // Past the window: nothing passes big, and the split leaves its room.
+    snap.now_ms = 11_000;
+    const p1 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), p1.admit.len);
+    try t.expectEqual(gov.QueueReason.behind, p1.queue[1].reason);
+    try t.expect(p1.allocated + 2 * GiB <= b.pool());
+    // r1 finishes: its room goes to big, not to small.
+    insts[0] = .{ .id = "r1", .state = .evicted };
+    snap.now_ms = 12_000;
+    const p2 = try g.plan(arena.allocator(), snap);
+    try t.expectEqualStrings("big", p2.admit[0].id);
+    // Never-finishing residents: at the timeout big preempts the lowest
+    // priority runner below its own priority...
+    insts[0] = .{ .id = "r1", .state = .running, .priority = -1, .memory_current = 1 * GiB, .memory_default = 1 * GiB };
+    snap.now_ms = 30_000;
+    const p3 = try g.plan(arena.allocator(), snap);
+    try expectIds(&.{"r1"}, try ids(arena.allocator(), p3.evict));
+    try t.expectEqual(gov.EvictReason.preempted, p3.evict[0].reason);
+    try t.expectEqual(gov.QueueReason.reclaiming, p3.queue[0].reason);
+    // ...and with preemption off it is rejected instead of stalling the queue,
+    // after which small proceeds.
+    snap.settings.preemption = false;
+    const p4 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(gov.RejectReason.starved_timeout, p4.reject[0].reason);
+    try t.expectEqualStrings("small", p4.admit[0].id);
+}
+
+test "MEDIUM: never shed a passive resident and waive a backoff in the same tick" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const st: gov.Settings = .{ .hibernation = false, .resume_calm_ticks = 1, .resume_backoff_ms = 60_000 };
+    var g = gov.Governor.initAlloc(t.allocator, budget6, st, gov.policy.fair_share);
+    defer g.deinit();
+    const b: gov.Budget = .{ .memory = 1 * GiB };
+    // x is evicted for pressure.
+    var insts = [_]gov.Instance{
+        .{ .id = "x", .state = .idle, .last_active_ms = 0, .memory_current = 700 * MiB },
+        .{ .id = "y", .state = .idle, .last_active_ms = 5, .memory_current = 300 * MiB },
+    };
+    const p0 = try g.plan(arena.allocator(), .{ .now_ms = 1000, .budget = b, .settings = st, .instances = &insts });
+    try expectIds(&.{"x"}, try ids(arena.allocator(), p0.evict));
+    insts[0] = .{ .id = "x", .state = .evicted };
+    // Calm (300 MiB used), but resuming x at 700 MiB needs y shed: the
+    // waiver and the shed may not happen in the same tick.
+    const want = [_]gov.Request{.{ .id = "x", .kind = .@"resume", .memory_default = 700 * MiB, .arrived_ms = 2000 }};
+    const p1 = try g.plan(arena.allocator(), .{ .now_ms = 2000, .budget = b, .settings = st, .instances = &insts, .requests = &want, .parent_memory_current = 300 * MiB });
+    try t.expectEqual(@as(usize, 0), p1.evict.len);
+    try t.expectEqual(@as(usize, 0), p1.admit.len);
+    // A smaller resume fits without shedding: waived and admitted.
+    const small = [_]gov.Request{.{ .id = "x", .kind = .@"resume", .memory_default = 300 * MiB, .arrived_ms = 2000 }};
+    const p2 = try g.plan(arena.allocator(), .{ .now_ms = 3000, .budget = b, .settings = st, .instances = &insts, .requests = &small, .parent_memory_current = 300 * MiB });
+    try t.expectEqual(@as(usize, 0), p2.evict.len);
+    try t.expectEqual(@as(usize, 1), p2.admit.len);
 }
