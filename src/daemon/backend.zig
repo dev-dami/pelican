@@ -150,13 +150,13 @@ pub const Backend = struct {
     }
 };
 
-/// Instance-relative path check: no absolute escapes, no "..", no NUL.
-/// Leading '/' is allowed and means the workspace root.
+/// Workspace-relative path check: not absolute, no "..", no NUL. This is a
+/// fast first filter; fsx opens with RESOLVE_BENEATH|NO_SYMLINKS anyway.
 pub fn safeRelPath(path: []const u8) ?[]const u8 {
     if (path.len == 0 or path.len > 4096) return null;
     if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
-    const rel = std.mem.trimStart(u8, path, "/");
-    if (rel.len == 0) return null;
+    if (path[0] == '/') return null;
+    const rel = path;
     var it = std.mem.splitScalar(u8, rel, '/');
     while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return null;
     return rel;
@@ -172,7 +172,8 @@ test "fromError names the module for NotImplemented" {
 }
 
 test "safeRelPath" {
-    try std.testing.expectEqualStrings("a/b", safeRelPath("/a/b").?);
+    try std.testing.expectEqualStrings("a/b", safeRelPath("a/b").?);
+    try std.testing.expect(safeRelPath("/a/b") == null);
     try std.testing.expect(safeRelPath("../etc/passwd") == null);
     try std.testing.expect(safeRelPath("a/../../b") == null);
     try std.testing.expect(safeRelPath("/") == null);

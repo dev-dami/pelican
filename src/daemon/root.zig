@@ -16,6 +16,7 @@ pub const loop = @import("loop.zig");
 pub const backend = @import("backend.zig");
 pub const server = @import("server.zig");
 pub const modules = @import("modules.zig");
+pub const fsx = @import("fsx.zig");
 
 pub const Options = struct {
     /// Override config dir (default: platform paths).

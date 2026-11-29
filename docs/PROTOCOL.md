@@ -154,12 +154,12 @@ A process killed by a signal reports `{"exit_code":137,"signal":9}`
 
 | Param | Type | Notes |
 | --- | --- | --- |
-| `name`, `path` | string | path is relative to the instance workspace; a leading `/` means the workspace root; `..` is rejected |
+| `name`, `path` | string | path is relative to the instance workspace. Absolute paths, `..`, and any symlink or hardlink on the way are refused (`bad_params` / `permission_denied`); only regular files are read or written. The daemon opens with `openat2(RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_MAGICLINKS)` on the workspace dir fd |
 | `offset` | int | default 0 |
 | `length` | int | default and cap: `max_data` (512 KiB) |
 
 ```
-> {"v":1,"id":7,"method":"read","params":{"name":"web","path":"/notes.txt"}}
+> {"v":1,"id":7,"method":"read","params":{"name":"web","path":"notes.txt"}}
 < {"v":1,"id":7,"result":{"data":"aGVsbG8K","offset":0,"length":6,"size":6,"eof":true}}
 ```
 
@@ -174,7 +174,7 @@ There are two forms. Both accept `append: true`.
 The base64 form fits in one line:
 
 ```
-> {"v":1,"id":8,"method":"write","params":{"name":"web","path":"/a.bin","data":"AAH/"}}
+> {"v":1,"id":8,"method":"write","params":{"name":"web","path":"a.bin","data":"AAH/"}}
 < {"v":1,"id":8,"result":{"written":3}}
 ```
 
@@ -183,7 +183,7 @@ line has `raw_len`, and exactly that many raw bytes follow right after its
 `\n`. These bytes are not JSON and not framed by lines.
 
 ```
-> {"v":1,"id":9,"method":"write","params":{"name":"web","path":"/big.tar","raw_len":5}}\n
+> {"v":1,"id":9,"method":"write","params":{"name":"web","path":"big.tar","raw_len":5}}\n
 > hello
 < {"v":1,"id":9,"result":{"written":5}}
 ```
