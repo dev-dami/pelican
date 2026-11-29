@@ -77,8 +77,12 @@ pub fn openStore(arena: std.mem.Allocator, io: Io, data_dir: []const u8, create:
 /// realpath of the longest existing prefix of `p`, followed by the missing
 /// components (for `openAnchoredCreate`). Nothing is created here.
 fn existingPrefixReal(arena: std.mem.Allocator, io: Io, p: []const u8) ![]const u8 {
-    const cwd = try Dir.cwd().realPathFileAlloc(io, ".", arena);
-    const abs = try std.fs.path.resolve(arena, &.{ cwd, p });
+    // The cwd is consulted only for a relative path: it may be unreadable
+    // (runuser from a root-only dir) while an absolute data_dir is fine.
+    const abs = if (std.fs.path.isAbsolute(p))
+        try std.fs.path.resolve(arena, &.{p})
+    else
+        try std.fs.path.resolve(arena, &.{ try Dir.cwd().realPathFileAlloc(io, ".", arena), p });
     var head: []const u8 = abs;
     while (true) {
         const r = Dir.cwd().realPathFileAlloc(io, head, arena) catch |e| switch (e) {
