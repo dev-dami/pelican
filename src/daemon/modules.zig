@@ -132,6 +132,7 @@ pub const Modules = struct {
             m.cfg_arena.deinit();
             m.perm.deinit();
             m.out_arena.deinit();
+            m.degraded.deinit(gpa);
         }
         const pa = m.perm.allocator();
         // 1. config, through the trusted chain (as root a symlinked or

@@ -103,6 +103,11 @@ pub const commands = [_]Command{
     \\  pelican config get host.memory
     \\
     },
+    .{ .name = "config init", .group = .config, .summary = "write a commented default pelican.toml", .usage = "config init [--config PATH] [--force]", .body =
+    \\Writes the built-in defaults, with comments, to pelican.toml.
+    \\Refuses to overwrite an existing file unless --force is given.
+    \\
+    },
     .{ .name = "config set", .group = .config, .summary = "change a setting in pelican.toml", .usage = "config set <key> <value>", .body =
     \\Edits pelican.toml on disk. Run `pelican config reload` to apply the
     \\change to a running daemon.
