@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# c3 isolation, real Linux behaviour. Builds the c3h harness from
+# src/isolation/testbin.zig and checks every rung:
+#   full (root): id, hostname, private / (no host files), pid 1, no network,
+#                writes land in upper, workspace bind, seccomp, cgroup join,
+#                exec-into via pidfd setns.
+#   light (root and uid 65534 via setpriv): landlock blocks /etc/shadow and
+#                /root, workspace rw, network denied, seccomp; as root the
+#                child drops to uid 65534 with no capabilities (chmod of a
+#                root file fails); a refused netns still denies UDP; a
+#                symlinked workspace is refused.
+#   enter:       instance policy (cgroup, rlimits, Landlock, seccomp) is
+#                kept; pinned namespaces survive an unshare inside; a dead
+#                helper fails cleanly.
+#   limits_only: cgroup join, rlimits.
+#   network fallback: with no net ns only AF_UNIX (or no socket at all)
+#                passes seccomp; vsock and inet socketpair are denied; host
+#                abstract sockets are out of reach unless --allow-unix.
+#   refusals:    ruid 0 with euid != 0, a path overlapping the run dir.
+# Rootless rung full must fail with a clear message on this host.
+# Cleans up its temp dir, cgroup and listeners; verifies none of its own
+# mounts (matched by its mktemp path) leak.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+if ! command -v zig >/dev/null; then echo "skip: zig not on PATH"; exit 0; fi
+if [[ $(id -u) -ne 0 ]]; then echo "skip: needs root (it also tests rootless via setpriv)"; exit 0; fi
+if [[ ! -x /usr/bin/busybox ]]; then echo "skip: needs static /usr/bin/busybox for the rootfs"; exit 0; fi
+
+T="$(mktemp -d /tmp/pelican-c3-e2e.XXXXXX)"
+# Unique cgroup and build dir; cleanup removes only what this run created.
+CG="$(mktemp -u /sys/fs/cgroup/pelican-test-c3-XXXXXX)"
+CGNAME="${CG##*/}"
+CG_CREATED=0
+B=""
+LPID=""
+APID=""
+cleanup() {
+  [[ -n "$LPID" ]] && kill "$LPID" 2>/dev/null || true
+  [[ -n "$APID" ]] && kill "$APID" 2>/dev/null || true
+  if [[ $CG_CREATED == 1 && -d "$CG" ]]; then
+    echo 1 >"$CG/cgroup.kill" 2>/dev/null || true
+    for _ in $(seq 50); do rmdir "$CG" 2>/dev/null && break; sleep 0.1; done
+  fi
+  [[ -n "$B" ]] && rm -rf "$B"
+  rm -rf "$T"
+}
+trap cleanup EXIT
+chmod 755 "$T"
+
+fail() { echo "FAIL: $*"; exit 1; }
+expect() { # expect <label> <needle> <haystack>
+  [[ "$3" == *"$2"* ]] || { printf 'FAIL: %s: want %q in:\n%s\n' "$1" "$2" "$3"; exit 1; }
+}
+reject() {
+  [[ "$3" != *"$2"* ]] || { printf 'FAIL: %s: did not want %q in:\n%s\n' "$1" "$2" "$3"; exit 1; }
+}
+
+# --- build the harness from a copy of src/ (it imports across module dirs)
+# A per-run dir under the gitignored .zig-cache; the shared cache stays warm.
+mkdir -p "$repo/.zig-cache"
+B="$(mktemp -d "$repo/.zig-cache/c3h-build.XXXXXX")"
+cp -r "$repo/src" "$B/src"
+cp "$repo/src/isolation/testbin.zig" "$B/src/c3h.zig"
+( cd "$B" && zig build-exe src/c3h.zig -O Debug -femit-bin="$T/c3h" \
+    --cache-dir "$repo/.zig-cache" \
+    --global-cache-dir "${ZIG_GLOBAL_CACHE_DIR:-$repo/.zig-cache/c3-global}" ) \
+  || fail "harness build"
+H="$T/c3h"
+
+# --- host listener: inside a sandbox 127.0.0.1 must not reach it
+PORT=$((20000 + RANDOM % 20000))
+nc -lk 127.0.0.1 "$PORT" >/dev/null 2>&1 &
+LPID=$!
+sleep 0.3
+"$H" probe connect 127.0.0.1 "$PORT" 2>&1 | grep -q "connect: OK" || fail "host listener not reachable from host"
+
+# --- rung full (root)
+mkdir -p "$T/low/bin" "$T/up" "$T/wk" "$T/ws"
+cp /usr/bin/busybox "$T/low/bin/busybox"
+cp "$H" "$T/low/bin/c3h"
+FULL=(--rung full --lower "$T/low" --upper "$T/up" --work "$T/wk" --ws "$T/ws" --hostname sbx-e2e)
+out="$("$H" run "${FULL[@]}" -- /bin/busybox sh -c '
+B=/bin/busybox
+echo "id=$($B id)"
+echo "host=$($B hostname)"
+echo "root=$($B ls / | $B tr "\n" " ")"
+echo "pid=$$"
+echo "ifaces=$($B ip -o link 2>/dev/null | $B cut -d: -f2 | $B tr -d " \n")"
+/bin/c3h probe connect 127.0.0.1 '"$PORT"'
+/bin/c3h probe syscall keyctl
+/bin/c3h probe syscall mount
+/bin/c3h probe syscall bpf
+echo up > /in-upper; echo ws > /workspace/in-ws
+$B grep CapEff /proc/self/status
+$B grep NoNewPrivs /proc/self/status
+$B grep Seccomp: /proc/self/status
+' 2>&1)" || fail "rung full run: $out"
+expect "full id" "id=uid=0 gid=0" "$out"
+expect "full hostname" "host=sbx-e2e" "$out"
+expect "full private root" "root=bin dev proc tmp workspace " "$out"
+reject "full no host files" "etc" "$(echo "$out" | grep '^root=')"
+expect "full pid 1" "pid=1" "$out"
+expect "full only lo" "ifaces=lo" "$out"
+expect "full net denied" "connect: CONNREFUSED" "$out"
+expect "full seccomp keyctl" "keyctl: PERM" "$out"
+expect "full seccomp mount" "mount: PERM" "$out"
+expect "full seccomp bpf" "bpf: PERM" "$out"
+expect "full caps dropped" "CapEff:	0000000000000000" "$out"
+expect "full nnp" "NoNewPrivs:	1" "$out"
+expect "full seccomp mode" "Seccomp:	2" "$out"
+[[ "$(cat "$T/up/in-upper")" == up ]] || fail "write did not land in upper"
+[[ "$(cat "$T/ws/in-ws")" == ws ]] || fail "write did not land in workspace"
+[[ ! -e "$T/low/in-upper" ]] || fail "lower layer was modified"
+
+# uid inside
+out="$("$H" run "${FULL[@]}" --uid 1000 --gid 1000 -- /bin/busybox id 2>&1)" || fail "uid inside: $out"
+expect "full uid inside" "uid=1000 gid=1000" "$out"
+
+# setup error comes back with a clear message
+out="$("$H" run "${FULL[@]}" -- /bin/does-not-exist 2>&1)" && fail "missing program should fail"
+expect "full exec error" "exec /bin/does-not-exist: NOENT" "$out"
+out="$("$H" run --rung full --upper "$T/up" --work "$T/wk" -- /bin/true 2>&1)" && fail "no lower should fail"
+expect "full spec error" "rootfs.lower" "$out"
+
+# --- exec-into a running full instance (setns via pidfd)
+out="$("$H" enter "${FULL[@]}" \
+  --exec /bin/busybox --exec sh --exec -c \
+  --exec 'echo "host=$(/bin/busybox hostname)"; echo "init=$(/bin/busybox tr "\0" " " </proc/1/cmdline)"; echo "root=$(/bin/busybox ls / | /bin/busybox tr "\n" " ")"; /bin/busybox grep Seccomp: /proc/self/status; /bin/c3h probe connect 127.0.0.1 '"$PORT"'; true' \
+  -- /bin/busybox sleep 30 2>&1)" || fail "enter: $out"
+expect "enter hostname" "host=sbx-e2e" "$out"
+expect "enter sees instance pid 1" "init=/bin/busybox sleep 30" "$out"
+expect "enter private root" "root=bin dev in-upper proc tmp workspace " "$out"
+expect "enter seccomp" "Seccomp:	2" "$out"
+expect "enter net denied" "connect: CONNREFUSED" "$out"
+
+# enter joins the namespaces pinned at launch, even after the instance's
+# pid 1 moved into a nested user namespace.
+out="$(timeout 60 "$H" enter "${FULL[@]}" \
+  --exec /bin/busybox --exec sh --exec -c \
+  --exec 'B=/bin/busybox; for i in $($B seq 50); do [ "$($B readlink /proc/1/ns/user)" != "$($B readlink /proc/self/ns/user)" ] && break; $B sleep 0.1; done; echo "self=$($B readlink /proc/self/ns/user) init=$($B readlink /proc/1/ns/user) id=$($B id -u)"' \
+  -- /bin/busybox unshare -U /bin/busybox sleep 30 2>&1)" || fail "enter after unshare: $out"
+self_ns="$(echo "$out" | sed -n 's/.*self=\([^ ]*\).*/\1/p')"
+init_ns="$(echo "$out" | sed -n 's/.*init=\([^ ]*\).*/\1/p')"
+[[ -n "$self_ns" && "$self_ns" != "$init_ns" ]] || fail "enter followed the nested userns: $out"
+expect "enter after unshare uid" "id=0" "$out"
+
+# a helper that dies after cloning: clean failure, no hang
+rc=0
+out="$(timeout 60 "$H" enter "${FULL[@]}" --enter-fault --exec /bin/busybox --exec true -- /bin/busybox sleep 30 2>&1)" || rc=$?
+[[ $rc == 4 ]] || fail "enter fault: want exit 4, got $rc: $out"
+expect "enter fault message" "helper exited 1" "$out"
+
+# --- cgroup join (CLONE_INTO_CGROUP)
+mkdir "$CG"
+CG_CREATED=1
+out="$("$H" run --rung limits_only --cgroup "$CG" --cwd / -- /bin/cat /proc/self/cgroup 2>&1)" || fail "limits cgroup: $out"
+expect "limits_only cgroup" "0::/$CGNAME" "$out"
+"$H" run "${FULL[@]}" --cgroup "$CG" -- /bin/busybox sh -c 'cat /proc/self/cgroup; /bin/busybox sleep 3' >"$T/cg.out" 2>&1 &
+cgpid=$!
+procs=""
+for _ in $(seq 30); do procs="$(cat "$CG/cgroup.procs")"; [[ -n "$procs" ]] && break; sleep 0.1; done
+wait "$cgpid" || fail "full cgroup run: $(cat "$T/cg.out")"
+[[ -n "$procs" ]] || fail "full rung process not in $CG"
+expect "full cgroup ns root" "0::/" "$(cat "$T/cg.out")"
+# exec-into keeps the instance policy without being told: same cgroup (at
+# the cgroup-ns root, not "/../<caller's>"), rlimits and seccomp.
+out="$(timeout 60 "$H" enter "${FULL[@]}" --cgroup "$CG" --nofile 77 \
+  --exec /bin/busybox --exec sh --exec -c \
+  --exec 'cat /proc/self/cgroup; echo "nofile=$(ulimit -n)"; /bin/busybox grep Seccomp: /proc/self/status' \
+  -- /bin/busybox sleep 30 2>&1)" || fail "enter cgroup: $out"
+expect "enter cgroup" "0::/" "$(echo "$out" | head -1)"
+[[ "$(echo "$out" | head -1)" == "0::/" ]] || fail "enter cgroup: got $out"
+expect "enter rlimit" "nofile=77" "$out"
+expect "enter seccomp policy" "Seccomp:	2" "$out"
+
+# --- limits_only rlimits
+out="$("$H" run --rung limits_only --cwd / --nofile 99 -- /bin/sh -c 'ulimit -n' 2>&1)" || fail "rlimit: $out"
+expect "limits_only rlimit" "99" "$out"
+
+# --- rung light, as root and as uid 65534 (rootless)
+mkdir -p "$T/lws-root" "$T/ltmp-root" "$T/lws-nobody" "$T/ltmp-nobody"
+chown 65534:65534 "$T/lws-root" "$T/ltmp-root" "$T/lws-nobody" "$T/ltmp-nobody"
+echo victim >"$T/victim"; chmod 644 "$T/victim"
+# light as root without a drop uid is refused
+out="$("$H" run --rung light --ws "$T/lws-root" -- /bin/true 2>&1)" && fail "light as root without --uid should fail"
+expect "light root needs uid" "spec.uid" "$out"
+for who in root nobody; do
+  pre=()
+  [[ $who == nobody ]] && pre=(setpriv --reuid=65534 --regid=65534 --clear-groups)
+  # Landlock's /etc/passwd rule is per inode: a concurrent useradd/userdel
+  # elsewhere on the host replaces the file and the probe sees ACCES.
+  pw_ino="$(stat -c %i /etc/passwd)"
+  out="$("${pre[@]}" "$H" run --rung light --uid 65534 --gid 65534 --ws "$T/lws-$who" --tmp "$T/ltmp-$who" --ro "$H" --ro /proc/self -- /bin/sh -c "
+echo uid=\$(id -u)
+$H probe open /etc/shadow
+$H probe open /root
+$H probe open /etc/passwd
+$H probe write /workspace/x
+$H probe write $T/ltmp-$who/t
+$H probe write $T/outside
+$H probe connect 127.0.0.1 $PORT
+$H probe syscall keyctl
+pwd
+echo hello > in-ws
+while read -r l; do case \"\$l\" in Cap*) echo \"\$l\";; esac; done </proc/self/status
+$H probe chmod $T/victim
+echo groups=\$(id -G)
+" 2>&1)" || fail "light $who: $out"
+  expect "light $who shadow" "open: ACCES" "$(echo "$out" | sed -n 2p)"
+  expect "light $who /root" "open: ACCES" "$(echo "$out" | sed -n 3p)"
+  if [[ "$(stat -c %i /etc/passwd)" == "$pw_ino" ]]; then
+    expect "light $who passwd" "open: OK" "$(echo "$out" | sed -n 4p)"
+  else
+    echo "note: /etc/passwd replaced during the light $who run; passwd check skipped"
+  fi
+  expect "light $who tmp rw" "write: OK" "$(echo "$out" | sed -n 6p)"
+  expect "light $who outside ro" "write: ACCES" "$(echo "$out" | sed -n 7p)"
+  reject "light $who net" "connect: OK" "$(echo "$out" | sed -n 8p)"
+  expect "light $who seccomp" "keyctl: PERM" "$out"
+  expect "light $who cwd" "$T/lws-$who" "$out"
+  [[ "$(cat "$T/lws-$who/in-ws")" == hello ]] || fail "light $who workspace write"
+  [[ ! -e "$T/outside" ]] || fail "light $who wrote outside"
+  expect "light $who uid" "uid=65534" "$out"
+  for cap in CapEff CapPrm CapInh CapAmb; do expect "light $who $cap" "$cap:	0000000000000000" "$out"; done
+  [[ $who == root ]] && expect "light root CapBnd" "CapBnd:	0000000000000000" "$out"
+  expect "light $who chmod" "chmod: PERM" "$out"
+  [[ "$(stat -c %a "$T/victim")" == 644 ]] || fail "light $who changed a host file's mode"
+  expect "light $who groups" "groups=65534" "$out"
+done
+
+# a refused net namespace (test hook) keeps the rest and still denies UDP/TCP
+out="$("$H" run --rung light --uid 65534 --gid 65534 --refuse-ns net --ws "$T/lws-root" --ro "$H" -- /bin/sh -c "
+$H probe udp
+$H probe connect 127.0.0.1 $PORT
+echo pid=\$\$
+" 2>&1)" || fail "light no-netns: $out"
+expect "light no-netns reported" "missing=net," "$out"
+expect "light no-netns inet seccomp" "inet_seccomp=1" "$out"
+expect "light no-netns udp" "udp socket: PERM" "$out"
+expect "light no-netns tcp" "socket: PERM" "$out"
+expect "light no-netns keeps pidns" "pid=1" "$out"
+
+# no net ns: an allowlist, not a denylist. vsock and inet socketpair fail;
+# without Landlock ABI 6 (this host has 4) even socket(AF_UNIX) fails, so a
+# host abstract socket is out of reach; socketpair(AF_UNIX) still works.
+ABS="pelican-c3-e2e-$$-$RANDOM"
+"$H" listen-abstract "$ABS" >"$T/abs.out" 2>&1 &
+APID=$!
+for _ in $(seq 30); do grep -q listening "$T/abs.out" && break; sleep 0.1; done
+"$H" probe abstract "$ABS" 2>&1 | grep -q "unix connect: OK" || fail "abstract listener not reachable from host"
+NOSOCK="$H probe socket vsock; $H probe socketpair inet stream; $H probe socket inet6; $H probe socketpair unix stream; $H probe socket unix; $H probe abstract $ABS; true"
+out="$("$H" run --rung light --uid 65534 --gid 65534 --refuse-ns net --ws "$T/lws-root" --ro "$H" -- /bin/sh -c "$NOSOCK" 2>&1)" || fail "light no-netns families: $out"
+expect "no-netns vsock" "socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 1p)"
+expect "no-netns inet socketpair" "socketpair: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 2p)"
+expect "no-netns inet6" "socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 3p)"
+expect "no-netns unix socketpair" "socketpair: OK" "$(echo "$out" | grep -v '^c3h' | sed -n 4p)"
+if [[ "$out" == *"unix_denied=1"* ]]; then
+  expect "no-netns unix denied" "socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 5p)"
+  expect "no-netns abstract out of reach" "unix socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 6p)"
+else
+  expect "no-netns abi6 abstract scoped" "unix connect: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 6p)"
+fi
+# --allow-unix keeps AF_UNIX (reported), the other families stay denied
+out="$("$H" run --rung light --uid 65534 --gid 65534 --refuse-ns net --allow-unix --ws "$T/lws-root" --ro "$H" -- /bin/sh -c "$NOSOCK" 2>&1)" || fail "light no-netns allow-unix: $out"
+expect "allow-unix vsock" "socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 1p)"
+expect "allow-unix unix" "socket: OK" "$(echo "$out" | grep -v '^c3h' | sed -n 5p)"
+if [[ "$out" == *"host_abstract_unix=1"* ]]; then
+  expect "allow-unix reports abstract reach" "unix connect: OK" "$(echo "$out" | grep -v '^c3h' | sed -n 6p)"
+fi
+kill "$APID" 2>/dev/null || true
+wait "$APID" 2>/dev/null || true
+APID=""
+
+# ruid 0 with euid 65534: refused, never run with uid 0 left over
+out="$(setpriv --euid=65534 "$H" run --rung light --uid 65534 --gid 65534 --ws "$T/lws-root" -- /bin/true 2>&1)" && fail "ruid 0 / euid 65534 accepted: $out"
+expect "light ruid 0 refused" "cannot be dropped" "$out"
+
+# a granted path that contains the daemon run dir is refused
+mkdir -p "$T/rundir"
+out="$("$H" run --rung light --uid 65534 --gid 65534 --run-dir "$T/rundir" --rw "$T" -- /bin/true 2>&1)" && fail "path over the run dir accepted: $out"
+expect "light run dir" "overlaps the daemon run dir" "$out"
+
+# a workspace replaced by a symlink is refused, for light and full
+ln -s /etc "$T/lws-link"
+out="$("$H" run --rung light --uid 65534 --gid 65534 --ws "$T/lws-link" -- /bin/true 2>&1)" && fail "symlinked workspace accepted (light)"
+expect "light symlink ws" "symlink is not allowed" "$out"
+out="$("$H" run --rung full --lower "$T/low" --upper "$T/up" --work "$T/wk" --ws "$T/lws-link" -- /bin/busybox true 2>&1)" && fail "symlinked workspace accepted (full)"
+expect "full symlink ws" "symlink is not allowed" "$out"
+
+# enter on a light instance: same cgroup, rlimits, Landlock and seccomp
+out="$(timeout 60 "$H" enter --rung light --uid 65534 --gid 65534 --ws "$T/lws-root" --ro "$H" --ro /proc/self --cgroup "$CG" --nofile 66 \
+  --exec /bin/sh --exec -c --exec "while read -r l; do echo \"\$l\"; done </proc/self/cgroup; echo nofile=\$(ulimit -n); id -u; $H probe open /etc/shadow; $H probe syscall keyctl; true" \
+  -- /bin/sleep 30 2>&1)" || fail "light enter: $out"
+expect "light enter cgroup" "0::/$CGNAME" "$out"
+expect "light enter rlimit" "nofile=66" "$out"
+expect "light enter uid" "65534" "$out"
+expect "light enter landlock" "open: ACCES" "$out"
+expect "light enter seccomp" "keyctl: PERM" "$out"
+
+# --- fds 0 and 1 closed: output and setup errors still work
+out="$("$H" run --rung limits_only --cwd / -- /bin/sh -c 'echo ok-stderr >&2' 2>&1 0<&- 1>&-)" || fail "closed stdio run: $out"
+expect "closed stdio output" "ok-stderr" "$out"
+out="$("$H" run --rung limits_only --cwd / -- /nonexistent/pelican-prog 2>&1 0<&- 1>&-)" && fail "closed stdio: missing program should fail"
+expect "closed stdio setup error" "exec /nonexistent/pelican-prog: NOENT" "$out"
+
+# --- rootless rung full fails clearly on this AppArmor-restricted host
+mkdir -p "$T/nb/up" "$T/nb/wk"; chown -R 65534:65534 "$T/nb"
+if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == 1 ]]; then
+  out="$(setpriv --reuid=65534 --regid=65534 --clear-groups "$H" run --rung full --lower "$T/low" --upper "$T/nb/up" --work "$T/nb/wk" -- /bin/busybox true 2>&1)" \
+    && fail "rootless full should fail here"
+  expect "rootless full message" "use rung light" "$out"
+fi
+
+# --- none of this run's mounts leaked into the host namespace (only our
+# own mktemp path counts: other tests may mount things concurrently)
+if grep -F -- "$T" /proc/self/mountinfo; then fail "sandbox mount under $T leaked to host"; fi
+echo "c3 isolation: all checks passed"
