@@ -63,6 +63,9 @@ pub const hooks = struct {
     pub var kill_before_go: bool = false;
     /// No-net stdio inspection (statx) fails with EIO.
     pub var stdio_inspect_fail: bool = false;
+    /// The child's re-opened lower layer counts as a different dir (a
+    /// swap between the parent's check and the child's re-open).
+    pub var lower_swapped: bool = false;
 };
 
 /// Most `ro_paths` + `rw_paths` a light launch accepts.
@@ -252,6 +255,9 @@ const Plan = struct {
     merged: Z = "",
     overlay: Z = "",
     overlay_ux: Z = "",
+    /// Rootfs.lower_fds: the child re-opens each path, checks it against
+    /// the pin and dup3s it over `fd`, which `overlay` names.
+    lower_pins: []const LowerPin = &.{},
     /// Workspace path and the dir the parent pinned for it.
     workspace: ?Z = null,
     ws_pin: fd_t = -1,
@@ -273,6 +279,8 @@ const Plan = struct {
     proc_fd: fd_t = -1,
     cgroup_fd: fd_t = -1,
 };
+
+const LowerPin = struct { path: Z, fd: fd_t, ino: u64, major: u32, minor: u32 };
 
 // ---------------------------------------------------------------- child side
 
@@ -312,8 +320,26 @@ fn becomeRootInNs(p: *const Plan) void {
     check(p, linux.setresuid(0, 0, 0), "setresuid 0 in user namespace");
 }
 
+/// In our own mount namespace: re-open every pinned lower layer by path,
+/// require the pinned dir (device + inode), and put the fresh fd (whose
+/// mount is in this namespace, as overlayfs requires) at the pin's number.
+fn repinLowers(p: *const Plan) void {
+    for (p.lower_pins) |lp| {
+        const rc = linux.openat(linux.AT.FDCWD, lp.path, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        check(p, rc, "re-open rootfs lower layer");
+        const nfd: fd_t = @intCast(rc);
+        var st: linux.Statx = undefined;
+        check(p, linux.statx(nfd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st), "stat rootfs lower layer");
+        if (hooks.lower_swapped or !st.mask.INO or st.ino != lp.ino or st.dev_major != lp.major or st.dev_minor != lp.minor)
+            fail(p, "rootfs lower layer path no longer names the pinned dir", .STALE);
+        check(p, linux.dup3(nfd, lp.fd, @as(u32, @bitCast(linux.O{ .CLOEXEC = true }))), "dup3 rootfs lower layer");
+        sys.close(nfd);
+    }
+}
+
 fn setupRootfs(p: *const Plan) void {
     check(p, linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0), "make / rprivate");
+    repinLowers(p);
     var rc = linux.mount("overlay", p.merged, "overlay", 0, @intFromPtr(p.overlay));
     if (sys.errnoOf(rc) == .INVAL) rc = linux.mount("overlay", p.merged, "overlay", 0, @intFromPtr(p.overlay_ux));
     check(p, rc, "mount overlay rootfs");
@@ -718,6 +744,32 @@ fn execCandidates(arena: std.mem.Allocator, argv0: []const u8, env: []const []co
     var it = std.mem.tokenizeScalar(u8, path, ':');
     while (it.next()) |dir| try list.append(arena, try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, argv0 }, 0));
     return list.items;
+}
+
+/// Rootfs.lower_fds checked against `lower`: same length, fds >= 3 that
+/// name directories, and each path names its pin right now (a clear early
+/// error; the child checks again in its own mount namespace).
+fn lowerPins(arena: std.mem.Allocator, diag: ?*root.Diag, rf: root.Rootfs) Error![]const LowerPin {
+    if (rf.lower_fds.len != rf.lower.len) {
+        diagSet(diag, "isolation: rootfs.lower_fds has {d} fds for {d} lower layers", .{ rf.lower_fds.len, rf.lower.len });
+        return error.InvalidSpec;
+    }
+    const out = try arena.alloc(LowerPin, rf.lower.len);
+    for (rf.lower, rf.lower_fds, out) |path, fd, *lp| {
+        var st: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .INO = true };
+        if (fd < 3 or !sys.ok(linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &st)) or !st.mask.INO or !linux.S.ISDIR(st.mode)) {
+            diagSet(diag, "isolation: rootfs.lower_fds: fd {d} for {s} is not an open directory (>= 3)", .{ fd, path });
+            return error.InvalidSpec;
+        }
+        lp.* = .{ .path = try arena.dupeZ(u8, path), .fd = fd, .ino = st.ino, .major = st.dev_major, .minor = st.dev_minor };
+        var now: linux.Statx = undefined;
+        if (!sys.ok(linux.statx(linux.AT.FDCWD, lp.path, 0, mask, &now)) or now.ino != lp.ino or now.dev_major != lp.major or now.dev_minor != lp.minor) {
+            diagSet(diag, "isolation: rootfs layer {s} no longer names its pinned dir (replaced since it was opened)", .{path});
+            return error.InvalidSpec;
+        }
+    }
+    return out;
 }
 
 /// `lowerdir=top:...:bottom,upperdir=U,workdir=W[,userxattr]`.
@@ -1266,11 +1318,18 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     defer sys.close(ws_pin);
     var o: SpawnOpts = .{ .want_ns = if (mode == .limits) 0 else nsFlags(spec.namespaces, mode) };
     if (mode == .full) {
-        plan.overlay = overlayOptions(arena, spec.rootfs, false) catch |e| {
+        var opt_rf = spec.rootfs;
+        if (spec.rootfs.lower_fds.len > 0) {
+            plan.lower_pins = try lowerPins(arena, spec.diag, spec.rootfs);
+            const names = try arena.alloc([]const u8, plan.lower_pins.len);
+            for (plan.lower_pins, names) |lp, *n| n.* = try std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{lp.fd});
+            opt_rf.lower = names;
+        }
+        plan.overlay = overlayOptions(arena, opt_rf, false) catch |e| {
             diagSet(spec.diag, "isolation: rung full needs rootfs.lower (no ':' or ','), upper and work", .{});
             return e;
         };
-        plan.overlay_ux = try overlayOptions(arena, spec.rootfs, true);
+        plan.overlay_ux = try overlayOptions(arena, opt_rf, true);
         const merged = spec.rootfs.merged orelse try std.fs.path.join(arena, &.{ std.fs.path.dirname(spec.rootfs.upper) orelse "/", "merged" });
         plan.merged = try arena.dupeZ(u8, merged);
         const mrc = linux.mkdirat(linux.AT.FDCWD, plan.merged, 0o755);
@@ -1631,6 +1690,70 @@ fn runCapture(a: std.mem.Allocator, spec: Spec) !struct { out: []const u8, code:
     const buf = try a.alloc(u8, 8192);
     const n = sys.readAll(c.stdout.?, buf);
     return .{ .out = buf[0..n], .code = try root.wait(c) };
+}
+
+test "rung full: overlay assembled from pinned lower fds; a swapped layer path is refused (real, root)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = (try testRootfs(a)) orelse return error.SkipZigTest;
+    defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
+    const j = std.fs.path.join;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    // Two layers, lowest first: busybox, then a top layer that shadows a file.
+    try cwd.createDirPath(io, try j(a, &.{ base, "top" }));
+    try cwd.writeFile(io, .{ .sub_path = try j(a, &.{ base, "low/marker" }), .data = "low\n" });
+    try cwd.writeFile(io, .{ .sub_path = try j(a, &.{ base, "top/marker" }), .data = "top\n" });
+    const low = try j(a, &.{ base, "low" });
+    const top = try j(a, &.{ base, "top" });
+    var fds: [2]fd_t = undefined;
+    for ([_][]const u8{ low, top }, &fds) |p, *f| f.* = switch (sys.pinDir(try a.dupeZ(u8, p))) {
+        .fd => |x| x,
+        .err => return error.SkipZigTest,
+    };
+    defer for (fds) |f| sys.close(f);
+    const lowers = [_][]const u8{ low, top };
+    const spec: Spec = .{
+        .rung = .full,
+        .rootfs = .{ .lower = &lowers, .lower_fds = &fds, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
+        .argv = &.{ "/bin/busybox", "cat", "/marker" },
+        .cwd = "/",
+    };
+    const r = try runCapture(a, spec);
+    try testing.expectEqual(@as(u32, 0), r.code);
+    try testing.expectEqualStrings("top\n", r.out);
+
+    // Mismatched lengths and a non-directory fd are spec errors.
+    var d: root.Diag = .{};
+    var bad = spec;
+    bad.diag = &d;
+    bad.rootfs.lower_fds = fds[0..1];
+    try testing.expectError(error.InvalidSpec, launch(a, bad));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "1 fds for 2 lower layers") != null);
+    const p = try sys.pipe(true);
+    defer for (p) |f| sys.close(f);
+    bad.rootfs.lower_fds = &.{ fds[0], p[0] };
+    try testing.expectError(error.InvalidSpec, launch(a, bad));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "not an open directory") != null);
+
+    // The child re-checks in its own mount namespace (swap after the
+    // parent's check, simulated).
+    hooks.lower_swapped = true;
+    bad = spec;
+    bad.diag = &d;
+    const hr = launch(a, bad);
+    hooks.lower_swapped = false;
+    try testing.expectError(error.SetupFailed, hr);
+    try testing.expect(std.mem.indexOf(u8, d.message(), "no longer names the pinned dir: STALE") != null);
+
+    // A real swap: the top layer path now names a decoy dir.
+    const moved = try j(a, &.{ base, "top.pinned" });
+    try cwd.rename(top, cwd, moved, io);
+    try cwd.createDirPath(io, top);
+    try cwd.writeFile(io, .{ .sub_path = try j(a, &.{ base, "top/marker" }), .data = "decoy\n" });
+    try testing.expectError(error.InvalidSpec, launch(a, bad));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "no longer names its pinned dir") != null);
 }
 
 test "rung full: root in ns, own hostname, private root, no net, writes land in upper (real, root)" {
