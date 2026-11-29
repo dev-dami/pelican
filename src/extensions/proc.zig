@@ -2,10 +2,11 @@
 //! stdin+stdout: one end of an AF_UNIX socketpair (so the daemon writes with
 //! MSG_NOSIGNAL and never takes SIGPIPE). stderr: a pipe the host drains to
 //! the log. The child gets its own session (so the whole group can be
-//! killed), only fds 0-2, rlimits, an optional cgroup, no_new_privs, a
-//! parent-death signal, and drops root. Setup errors come back to the parent
-//! over a CLOEXEC pipe and fail the launch. Exits are watched via a pidfd;
-//! nothing here blocks in waitpid.
+//! killed), only fds 0-2, rlimits, an optional cgroup (born inside it via
+//! clone3 CLONE_INTO_CGROUP), no_new_privs, a
+//! parent-death signal, and drops root. Setup errors come back over a
+//! CLOEXEC status pipe the host polls (spawn never waits for the child).
+//! Exits are watched and signalled via a pidfd; nothing blocks in waitpid.
 const std = @import("std");
 const linux = std.os.linux;
 
@@ -26,22 +27,29 @@ pub const Spec = struct {
     limits: Limits = .{},
     /// If set and we are root: setgroups([]), setgid, setuid before exec.
     drop_to: ?struct { uid: u32, gid: u32 } = null,
-    /// If set: the child writes itself into this `cgroup.procs` file first;
-    /// failing that fails the launch.
-    cgroup_procs: ?[]const u8 = null,
-    /// Filled in when spawn fails in the child's sandbox setup or exec.
+    /// If set: a cgroup v2 directory fd; the child is born inside it
+    /// (clone3 CLONE_INTO_CGROUP), so no process of the tree ever runs
+    /// outside it. Failing that fails the launch.
+    cgroup_fd: ?linux.fd_t = null,
+    /// Filled in when spawn fails before the child exists.
     diag: ?*SpawnDiag = null,
 };
 
 pub const Child = struct {
     pid: linux.pid_t,
-    /// pidfd for the child: readable once it exits; reap with `reaped`.
+    /// pidfd for the child (from clone3, so it can never name another
+    /// process): readable once it exits. Signal through it; reap with
+    /// `reaped`; never use `pid` for a signal once reaped.
     pidfd: linux.fd_t,
     /// Daemon end of the socketpair (non-blocking): write = child stdin,
     /// read = child stdout.
     sock: linux.fd_t,
     /// Read end of the child's stderr pipe (non-blocking).
     err: linux.fd_t,
+    /// Read end of the exec-status pipe (non-blocking, CLOEXEC in the
+    /// child): EOF = exec succeeded, 3 bytes = a setup step failed. -1 once
+    /// settled. Poll it with the other fds and call `execStatus`.
+    status: linux.fd_t = -1,
 };
 
 /// Which sandbox step failed in the child, reported through a CLOEXEC pipe
@@ -94,11 +102,12 @@ fn zlist(arena: std.mem.Allocator, items: []const []const u8) Error![*:null]cons
     return out.ptr;
 }
 
-/// In the child: report the failed step on fd 3 and exit.
-fn childFail(code: u8, r: usize) noreturn {
+/// In the child: report the failed step on `fd` (the exec-status pipe,
+/// wherever it is at that moment) and exit.
+fn childFail(fd: usize, code: u8, r: usize) noreturn {
     const e: u16 = @intFromEnum(linux.errno(r));
     const msg = [3]u8{ code, @truncate(e), @truncate(e >> 8) };
-    _ = linux.write(3, &msg, 3);
+    _ = linux.write(@intCast(fd), &msg, 3);
     linux.exit_group(127);
 }
 
@@ -107,17 +116,34 @@ fn dupAbove(fd: linux.fd_t, min: usize, cloexec: bool) usize {
     return linux.fcntl(fd, if (cloexec) linux.F.DUPFD_CLOEXEC else linux.F.DUPFD, min);
 }
 
-/// Fork and exec. All allocation happens before fork; the child only makes
-/// syscalls. In the child: fds 0/1/2 are the socket and stderr pipe and
-/// every other fd is closed; a failing sandbox step (cgroup join, rlimits,
-/// dropping root, no_new_privs, pdeathsig) or exec fails the launch with
-/// error.SpawnFailed and `spec.diag` says which. `arena` must outlive the
-/// call only.
+/// struct clone_args (linux/sched.h), CLONE_ARGS_SIZE_VER2.
+const CloneArgs = extern struct {
+    flags: u64 = 0,
+    pidfd: u64 = 0,
+    child_tid: u64 = 0,
+    parent_tid: u64 = 0,
+    exit_signal: u64 = 0,
+    stack: u64 = 0,
+    stack_size: u64 = 0,
+    tls: u64 = 0,
+    set_tid: u64 = 0,
+    set_tid_size: u64 = 0,
+    cgroup: u64 = 0,
+};
+
+/// Fork (clone3, fork-like: no CLONE_VM) and exec. Never waits on the
+/// child: it returns as soon as the child exists, and the outcome of the
+/// sandbox setup and exec arrives later on `Child.status` (see
+/// `execStatus`). All allocation happens before the clone; the child only
+/// makes syscalls. In the child: fds 0/1/2 are the socket and stderr pipe
+/// and every other fd is closed; every failing step, fd setup included,
+/// is written to the exec-status pipe, so EOF there means exec succeeded.
+/// Errors here: allocation, pipes, or the clone itself (with `cgroup_fd`,
+/// diag step "cgroup join"). `arena` must outlive the call only.
 pub fn spawn(arena: std.mem.Allocator, spec: Spec) Error!Child {
     const exe_z = try arena.dupeZ(u8, spec.exe);
     const argv = try zlist(arena, spec.argv);
     const envp = try zlist(arena, spec.env);
-    const cg_z: ?[:0]const u8 = if (spec.cgroup_procs) |p| try arena.dupeZ(u8, p) else null;
 
     var sv: [2]i32 = undefined;
     if (!ok(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv))) return error.SpawnFailed;
@@ -127,112 +153,133 @@ pub fn spawn(arena: std.mem.Allocator, spec: Spec) Error!Child {
         _ = linux.close(sv[1]);
         return error.SpawnFailed;
     }
-    var xp: [2]i32 = undefined; // sandbox error pipe
+    var xp: [2]i32 = undefined; // exec-status pipe
     if (!ok(linux.pipe2(&xp, .{ .CLOEXEC = true }))) {
         for ([_]i32{ sv[0], sv[1], ep[0], ep[1] }) |fd| _ = linux.close(fd);
         return error.SpawnFailed;
     }
     const parent = linux.getpid();
 
-    const r = linux.fork();
+    var pidfd: i32 = -1;
+    var args: CloneArgs = .{
+        .flags = linux.CLONE.PIDFD,
+        .pidfd = @intFromPtr(&pidfd),
+        .exit_signal = @intFromEnum(linux.SIG.CHLD),
+    };
+    if (spec.cgroup_fd) |cg| {
+        args.flags |= linux.CLONE.INTO_CGROUP;
+        args.cgroup = @intCast(cg);
+    }
+    const r = linux.syscall2(.clone3, @intFromPtr(&args), @sizeOf(CloneArgs));
     if (!ok(r)) {
+        if (spec.diag) |d| d.* = .{ .step = if (spec.cgroup_fd != null) "cgroup join" else "clone3", .errno = @intFromEnum(linux.errno(r)) };
         for ([_]i32{ sv[0], sv[1], ep[0], ep[1], xp[0], xp[1] }) |fd| _ = linux.close(fd);
         return error.SpawnFailed;
     }
     if (r == 0) {
         // Child: only syscalls from here on. Move our three fds above 3 so
         // the dup2s below cannot clobber one another, then close the rest.
-        const s = dupAbove(sv[1], 4, false);
-        const e = dupAbove(ep[1], 4, false);
+        // Until the status pipe sits on fd 3, failures go to wherever it is.
+        const fdset = stepCode("fd setup");
+        const xo: usize = @intCast(xp[1]);
         const x = dupAbove(xp[1], 4, true);
-        if (!ok(s) or !ok(e) or !ok(x)) linux.exit_group(127);
-        if (!ok(linux.dup3(@intCast(x), 3, @as(u32, @bitCast(linux.O{ .CLOEXEC = true }))))) linux.exit_group(127);
-        if (!ok(linux.dup2(@intCast(s), 0)) or !ok(linux.dup2(@intCast(s), 1)) or !ok(linux.dup2(@intCast(e), 2)))
-            childFail(stepCode("fd setup"), linux.dup2(@intCast(s), 0));
-        const cr = linux.close_range(4, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
-        if (!ok(cr)) childFail(stepCode("fd setup"), cr);
-        _ = linux.setsid();
-        if (cg_z) |p| {
-            const fd = linux.open(p, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-            if (!ok(fd)) childFail(stepCode("cgroup join"), fd);
-            const w = linux.write(@intCast(fd), "0\n", 2);
-            if (!ok(w)) childFail(stepCode("cgroup join"), w);
-            _ = linux.close(@intCast(fd));
+        if (!ok(x)) childFail(xo, fdset, x);
+        const s = dupAbove(sv[1], 4, false);
+        if (!ok(s)) childFail(x, fdset, s);
+        const e = dupAbove(ep[1], 4, false);
+        if (!ok(e)) childFail(x, fdset, e);
+        const d3 = linux.dup3(@intCast(x), 3, @as(u32, @bitCast(linux.O{ .CLOEXEC = true })));
+        if (!ok(d3)) childFail(x, fdset, d3);
+        const pairs = [_][2]usize{ .{ s, 0 }, .{ s, 1 }, .{ e, 2 } };
+        for (pairs) |p| {
+            const dr = linux.dup2(@intCast(p[0]), @intCast(p[1]));
+            if (!ok(dr)) childFail(3, fdset, dr);
         }
+        const cr = linux.close_range(4, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
+        if (!ok(cr)) childFail(3, fdset, cr);
+        _ = linux.setsid();
         _ = linux.setrlimit(.CORE, &.{ .cur = 0, .max = 0 });
         if (spec.limits.nofile != 0) {
             const lr = linux.setrlimit(.NOFILE, &.{ .cur = spec.limits.nofile, .max = spec.limits.nofile });
-            if (!ok(lr)) childFail(stepCode("rlimit"), lr);
+            if (!ok(lr)) childFail(3, stepCode("rlimit"), lr);
         }
         if (spec.limits.address_space != 0) {
             const lr = linux.setrlimit(.AS, &.{ .cur = spec.limits.address_space, .max = spec.limits.address_space });
-            if (!ok(lr)) childFail(stepCode("rlimit"), lr);
+            if (!ok(lr)) childFail(3, stepCode("rlimit"), lr);
         }
         if (spec.drop_to) |d| {
             if (linux.geteuid() == 0) {
                 const none = [_]linux.gid_t{};
                 const g = linux.setgroups(0, &none);
-                if (!ok(g)) childFail(stepCode("setgroups"), g);
+                if (!ok(g)) childFail(3, stepCode("setgroups"), g);
                 const gi = linux.setgid(d.gid);
-                if (!ok(gi)) childFail(stepCode("setgid"), gi);
+                if (!ok(gi)) childFail(3, stepCode("setgid"), gi);
                 const ui = linux.setuid(d.uid);
-                if (!ok(ui)) childFail(stepCode("setuid"), ui);
+                if (!ok(ui)) childFail(3, stepCode("setuid"), ui);
             }
         }
         const nn = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
-        if (!ok(nn)) childFail(stepCode("no_new_privs"), nn);
+        if (!ok(nn)) childFail(3, stepCode("no_new_privs"), nn);
         // After the uid change (which clears it), so it sticks.
         const pd = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.KILL), 0, 0, 0);
-        if (!ok(pd)) childFail(stepCode("pdeathsig"), pd);
+        if (!ok(pd)) childFail(3, stepCode("pdeathsig"), pd);
         // The parent may have died before PDEATHSIG was armed.
-        if (linux.getppid() != parent) linux.exit_group(127);
+        if (linux.getppid() != parent) childFail(3, stepCode("parent exited"), 0);
         _ = linux.chdir("/");
         const ex = linux.execve(exe_z.ptr, argv, envp);
-        childFail(stepCode("exec"), ex);
+        childFail(3, stepCode("exec"), ex);
     }
-    const pid: linux.pid_t = @intCast(r);
     _ = linux.close(sv[1]);
     _ = linux.close(ep[1]);
     _ = linux.close(xp[1]);
-    // EOF = exec succeeded (CLOEXEC); 3 bytes = a step failed.
-    var msg: [3]u8 = undefined;
-    var got: usize = 0;
-    while (got < msg.len) {
-        const n = linux.read(xp[0], msg[got..].ptr, msg.len - got);
-        if (linux.errno(n) == .INTR) continue;
-        if (!ok(n) or n == 0) break;
-        got += n;
-    }
-    _ = linux.close(xp[0]);
-    const pfd = linux.pidfd_open(pid, 0);
-    if (got != 0 or !ok(pfd)) {
-        if (spec.diag) |d| d.* = if (got == msg.len)
-            .{ .step = if (msg[0] < steps.len) steps[msg[0]] else "unknown", .errno = @as(u16, msg[1]) | @as(u16, msg[2]) << 8 }
-        else
-            .{ .step = "pidfd_open", .errno = @intFromEnum(linux.errno(pfd)) };
-        _ = linux.kill(pid, .KILL);
-        var status: u32 = 0;
-        _ = linux.waitpid(pid, &status, 0); // it is exiting already
-        if (ok(pfd)) _ = linux.close(@intCast(pfd));
-        _ = linux.close(sv[0]);
-        _ = linux.close(ep[0]);
-        return error.SpawnFailed;
-    }
     setNonblock(sv[0]);
     setNonblock(ep[0]);
-    return .{ .pid = pid, .pidfd = @intCast(pfd), .sock = sv[0], .err = ep[0] };
+    setNonblock(xp[0]);
+    return .{ .pid = @intCast(r), .pidfd = pidfd, .sock = sv[0], .err = ep[0], .status = xp[0] };
+}
+
+pub const ExecStatus = enum { pending, ok, failed };
+
+/// Non-blocking: has the child exec'd yet? On `.failed`, `diag` names the
+/// step; the child is exiting and must be reaped through its pidfd (kill +
+/// `reaped`, or the host's zombie list), never with a blocking waitpid.
+/// Closes `c.status` once settled.
+pub fn execStatus(c: *Child, diag: ?*SpawnDiag) ExecStatus {
+    if (c.status < 0) return .ok;
+    var msg: [3]u8 = undefined;
+    const n = linux.read(c.status, &msg, msg.len);
+    switch (linux.errno(n)) {
+        .AGAIN, .INTR => return .pending,
+        else => {},
+    }
+    _ = linux.close(c.status);
+    c.status = -1;
+    if (ok(n) and n == 0) return .ok;
+    if (diag) |d| d.* = if (ok(n) and n == msg.len)
+        .{ .step = if (msg[0] < steps.len) steps[msg[0]] else "unknown", .errno = @as(u16, msg[1]) | @as(u16, msg[2]) << 8 }
+    else
+        .{ .step = "unknown" };
+    return .failed;
+}
+
+/// Close the daemon-side fds except the pidfd (kept until reaped).
+pub fn closeIo(c: *Child) void {
+    _ = linux.close(c.sock);
+    _ = linux.close(c.err);
+    if (c.status >= 0) _ = linux.close(c.status);
+    c.status = -1;
 }
 
 /// Non-blocking reap: poll the pidfd and, once readable, waitid(P_PIDFD,
-/// WNOHANG). Returns true if the child is gone (and reaped).
-pub fn reaped(pid: linux.pid_t, pidfd: linux.fd_t) bool {
-    _ = pid;
-    var pfd = [1]linux.pollfd{.{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 }};
+/// WNOHANG). Returns true if the child is gone (and reaped). After true,
+/// `c.pid` must not be used for any signal.
+pub fn reaped(c: Child) bool {
+    var pfd = [1]linux.pollfd{.{ .fd = c.pidfd, .events = linux.POLL.IN, .revents = 0 }};
     const pr = linux.poll(&pfd, 1, 0);
     if (!ok(pr)) return false;
     if (pr == 0) return false;
     var info: linux.siginfo_t = undefined;
-    const r = linux.waitid(.PIDFD, pidfd, &info, linux.W.EXITED | linux.W.NOHANG, null);
+    const r = linux.waitid(.PIDFD, c.pidfd, &info, linux.W.EXITED | linux.W.NOHANG, null);
     return switch (linux.errno(r)) {
         .SUCCESS => true,
         .CHILD => true,
@@ -241,33 +288,45 @@ pub fn reaped(pid: linux.pid_t, pidfd: linux.fd_t) bool {
 }
 
 /// Wait up to `ms` for the pidfd to become readable (child exited).
-fn waitExit(pidfd: linux.fd_t, ms: u32) void {
+pub fn waitExit(pidfd: linux.fd_t, ms: u32) void {
     var pfd = [1]linux.pollfd{.{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 }};
     _ = linux.poll(&pfd, 1, @intCast(ms));
 }
 
-/// SIGKILL the child's whole session/group. Never blocks: returns true if it
-/// is already reaped, else the caller keeps the pidfd and reaps it later.
+/// Signal the leader through its pidfd and the rest of its process group.
+/// Only valid before the leader is reaped: until then the kernel keeps its
+/// pid (= the group id) reserved, so `-pid` cannot name anyone else's group.
+/// Members that left the group (setsid) are reached only by a cgroup kill.
+fn signalTree(c: Child, sig: linux.SIG) void {
+    _ = linux.pidfd_send_signal(c.pidfd, sig, null, 0);
+    _ = linux.kill(-c.pid, sig);
+}
+
+/// SIGKILL the child's whole group, then try a non-blocking reap. Returns
+/// true if reaped, else the caller keeps the pidfd and reaps it later.
 pub fn kill(c: Child) bool {
-    _ = linux.kill(-c.pid, .KILL);
-    _ = linux.kill(c.pid, .KILL);
-    waitExit(c.pidfd, 0);
-    return reaped(c.pid, c.pidfd);
+    signalTree(c, .KILL);
+    return reaped(c);
 }
 
 /// SIGTERM the group, wait (poll on the pidfd, not waitpid) up to
-/// `grace_ms`, then SIGKILL. Returns true if reaped.
+/// `grace_ms`, SIGKILL the group (stragglers too), then reap. Returns true
+/// if reaped.
 pub fn stop(c: Child, grace_ms: u32) bool {
-    _ = linux.kill(-c.pid, .TERM);
+    signalTree(c, .TERM);
     waitExit(c.pidfd, grace_ms);
-    if (reaped(c.pid, c.pidfd)) {
-        _ = linux.kill(-c.pid, .KILL); // leftover group members
-        return true;
-    }
-    _ = linux.kill(-c.pid, .KILL);
-    _ = linux.kill(c.pid, .KILL);
+    signalTree(c, .KILL);
     waitExit(c.pidfd, 100);
-    return reaped(c.pid, c.pidfd);
+    return reaped(c);
+}
+
+/// Write "1" to `<cgroup_fd>/cgroup.kill`: SIGKILL every process in that
+/// cgroup, including ones that left the process group. Best effort.
+pub fn cgroupKill(cgroup_fd: linux.fd_t) void {
+    const fd = linux.openat(cgroup_fd, "cgroup.kill", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    if (!ok(fd)) return;
+    _ = linux.write(@intCast(fd), "1", 1);
+    _ = linux.close(@intCast(fd));
 }
 
 pub fn sleepMs(ms: u32) void {
@@ -315,7 +374,7 @@ test "spawn sh, talk over the socket, capture stderr" {
     try std.testing.expectEqualStrings("oops\n", readAll(c.err, &ebuf, true));
     if (!kill(c)) {
         waitExit(c.pidfd, 1000);
-        try std.testing.expect(reaped(c.pid, c.pidfd));
+        try std.testing.expect(reaped(c));
     }
     _ = linux.close(c.pidfd);
 }
@@ -341,23 +400,59 @@ test "child: every inherited fd but 0, 1, 2 is closed across exec" {
     try std.testing.expectEqualStrings("closed\n", readAll(c.sock, &buf, true));
 }
 
-test "sandbox setup errors fail the launch and name the step" {
+/// Test helper: poll the exec-status pipe for up to `ms`.
+fn settle(c: *Child, diag: *SpawnDiag, ms: u32) ExecStatus {
+    const end = nowMs() + ms;
+    while (true) {
+        var pfd = [1]linux.pollfd{.{ .fd = c.status, .events = linux.POLL.IN, .revents = 0 }};
+        if (c.status >= 0) _ = linux.poll(&pfd, 1, 20);
+        const st = execStatus(c, diag);
+        if (st != .pending or nowMs() >= end) return st;
+    }
+}
+
+test "spawn returns before exec; a failed step arrives on the status pipe, reaped via the pidfd" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     var diag: SpawnDiag = .{};
+    // A failed exec is no longer a spawn error: spawn never waits on the child.
+    var c = try spawn(a, .{ .exe = "/nonexistent/pelican-ext", .argv = &.{"x"}, .env = &.{} });
+    try std.testing.expectEqual(ExecStatus.failed, settle(&c, &diag, 2000));
+    try std.testing.expectEqualStrings("exec", diag.step);
+    try std.testing.expectEqual(@as(u16, @intFromEnum(linux.E.NOENT)), diag.errno);
+    try std.testing.expectEqual(@as(linux.fd_t, -1), c.status);
+    // Reaped through the pidfd (no waitpid anywhere).
+    waitExit(c.pidfd, 2000);
+    try std.testing.expect(kill(c));
+    closeIo(&c);
+    _ = linux.close(c.pidfd);
+
+    // A good exec: EOF on the status pipe.
+    diag = .{};
+    var g = try spawn(a, .{ .exe = "/bin/sleep", .argv = &.{ "sleep", "5" }, .env = &.{} });
+    try std.testing.expectEqual(ExecStatus.ok, settle(&g, &diag, 2000));
+    try std.testing.expect(stop(g, 1000));
+    closeIo(&g);
+    _ = linux.close(g.pidfd);
+}
+
+test "a cgroup that cannot be joined fails the launch before the child exists" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diag: SpawnDiag = .{};
+    const d = linux.open("/tmp", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    try std.testing.expect(ok(d));
+    defer _ = linux.close(@intCast(d));
     try std.testing.expectError(error.SpawnFailed, spawn(a, .{
         .exe = "/bin/sh",
         .argv = &.{ "sh", "-c", "exit 0" },
         .env = &.{},
-        .cgroup_procs = "/nonexistent/pelican-c9/cgroup.procs",
+        .cgroup_fd = @intCast(d),
         .diag = &diag,
     }));
     try std.testing.expectEqualStrings("cgroup join", diag.step);
-    try std.testing.expectEqual(@as(u16, @intFromEnum(linux.E.NOENT)), diag.errno);
-    diag = .{};
-    try std.testing.expectError(error.SpawnFailed, spawn(a, .{ .exe = "/nonexistent/pelican-ext", .argv = &.{"x"}, .env = &.{}, .diag = &diag }));
-    try std.testing.expectEqualStrings("exec", diag.step);
 }
 
 test "an orphaned extension exits when the daemon dies" {
