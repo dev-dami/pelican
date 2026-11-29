@@ -1,0 +1,52 @@
+# review -> fix -> test (ARCHITECTURE.md §5), wired to GitHub through the
+# github-webhook portable extension and bounded by declarative policies.
+# Drop this into pelican.toml (or extensions.d/ for the [extensions] and
+# [policies] parts) and adjust the paths.
+#
+#   GitHub --POST--> github-webhook --emit github.pull_request.opened-->
+#   [actions.review] review-agent --emit review.failed-->
+#   [actions.fix]    coding-agent --emit coding.completed-->
+#   [actions.test]   test-agent
+
+# --- event source: GitHub webhooks on 127.0.0.1:8787
+[extensions.github-webhook]
+command = ["/usr/share/pelican/examples/extensions/github-webhook"]
+# The webhook secret configured on GitHub; keep the file 0600.
+env = { GITHUB_WEBHOOK_PORT = "8787", GITHUB_WEBHOOK_SECRET_FILE = "/etc/pelican/github-webhook.secret" }
+timeout = "2s"
+# What it may emit is granted here; its hello can only narrow it.
+emits = ["github.*"]
+
+# --- audit trail: every event, one JSON line each
+[extensions.echo-logger]
+command = ["/usr/share/pelican/examples/extensions/echo-logger"]
+env = { ECHO_LOGGER_FILE = "/tmp/pelican-events.log" }
+
+# --- the chain
+[actions.review]
+on = "github.pull_request.opened"
+instance = "review-agent"
+command = ["agent", "review"]
+hibernate_after = true
+
+[actions.fix]
+on = "review.failed"
+instance = "coding-agent"
+command = ["agent", "fix"]
+memory_max = "3GiB"
+
+[actions.test]
+on = "coding.completed"
+instance = "test-agent"
+command = ["make", "test"]
+
+# --- declarative policies, applied as on_spawn hooks
+[policies.agents]
+match = "*-agent"
+memory_max = "3GiB"
+
+[policies.reviewers]
+match = "review-*"
+memory_max = "1GiB"
+# Placeholder in v0.1: reported with the spawn outcome, not enforced.
+network = ["api.github.com"]
