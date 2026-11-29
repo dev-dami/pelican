@@ -8,7 +8,8 @@ const linux = std.os.linux;
 const protocol = @import("../protocol/root.zig");
 const platform = @import("../platform/root.zig");
 const config = @import("../config/root.zig");
-const cgroup = @import("../cgroup/root.zig");
+const cg = @import("cg.zig");
+const hostexec = @import("hostexec.zig");
 const instance = @import("../instance/root.zig");
 const store = @import("../store/root.zig");
 const events = @import("../events/root.zig");
@@ -29,6 +30,19 @@ pub const Paths = struct {
     cgroup_base: ?[]const u8 = null,
 };
 
+/// Daemon settings that do not come from (or are not yet in) the config.
+pub const Settings = struct {
+    /// Allow `exec` on the host when the rung is limits_only. Also on when
+    /// config `security.allow_host_exec = true` (once c1 has that key).
+    allow_host_exec: bool = false,
+    /// uid/gid a root daemon drops host-exec processes to (until instances
+    /// carry their own uid/gid).
+    exec_uid: u32 = 65534,
+    exec_gid: u32 = 65534,
+    /// Test override for the probed rung.
+    rung: ?platform.Rung = null,
+};
+
 const Proc = struct {
     child: isolation.Child,
     argv: []const []const u8,
@@ -40,6 +54,10 @@ pub const Modules = struct {
     paths: Paths,
     mode: platform.Mode,
     log: ?*std.Io.Writer,
+    settings: Settings,
+    /// Trusted data dir fd (owner checked, no group/other write); every
+    /// instance path is opened relative to it.
+    data_fd: i32 = -1,
 
     cfg_arena: std.heap.ArenaAllocator,
     cfg: config.Config = .{},
@@ -47,7 +65,7 @@ pub const Modules = struct {
     perm: std.heap.ArenaAllocator,
 
     rung: ?platform.Rung = null,
-    parent: ?cgroup.Group = null,
+    parent: ?cg.Group = null,
     registry: instance.Registry,
     journal: ?store.Journal = null,
     gov: governor.Governor,
@@ -57,7 +75,7 @@ pub const Modules = struct {
     degraded: std.ArrayList([]const u8) = .empty,
     warned_tick: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, paths: Paths, mode: platform.Mode, log: ?*std.Io.Writer) error{ OutOfMemory, InvalidConfig }!*Modules {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, paths: Paths, mode: platform.Mode, log: ?*std.Io.Writer, settings: Settings) error{ OutOfMemory, InvalidConfig, DataDirUnsafe }!*Modules {
         const m = try gpa.create(Modules);
         errdefer gpa.destroy(m);
         m.* = .{
@@ -66,10 +84,19 @@ pub const Modules = struct {
             .paths = paths,
             .mode = mode,
             .log = log,
+            .settings = settings,
             .cfg_arena = .init(gpa),
             .perm = .init(gpa),
             .registry = undefined,
             .gov = undefined,
+        };
+        // 0. data dir: opened once through a verified chain.
+        var why: []const u8 = "";
+        m.data_fd = fsx.openTrustedDir(paths.data_dir, 0o700, true, &why) catch |e| {
+            m.say("data dir {s}: {s} ({s})", .{ paths.data_dir, why, @errorName(e) });
+            m.cfg_arena.deinit();
+            m.perm.deinit();
+            return error.DataDirUnsafe;
         };
         // 1. config
         const pa = m.perm.allocator();
@@ -82,6 +109,7 @@ pub const Modules = struct {
                 m.say("config: {s}/{s}: {s}", .{ paths.config_dir, config.file_name, @errorName(e) });
                 m.cfg_arena.deinit();
                 m.perm.deinit();
+                fsx.closeFd(m.data_fd);
                 return error.InvalidConfig;
             },
         }
@@ -89,7 +117,8 @@ pub const Modules = struct {
         if (platform.probe(pa)) |p| {
             m.rung = platform.rungFor(p) catch null;
         } else |_| {}
-        if (m.rung == null) try m.degrade("platform: host probe not implemented, isolation rung unknown");
+        if (settings.rung) |r| m.rung = r;
+        if (m.rung == null) try m.degrade("platform: host probe not implemented, isolation rung unknown; exec refused");
         // 2. cgroup base
         m.setupCgroup() catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -121,6 +150,7 @@ pub const Modules = struct {
         self.registry.deinit();
         self.procs.deinit(self.gpa);
         self.degraded.deinit(self.gpa);
+        fsx.closeFd(self.data_fd);
         self.cfg_arena.deinit();
         self.perm.deinit();
         self.gpa.destroy(self);
@@ -152,18 +182,26 @@ pub const Modules = struct {
 
     fn setupCgroup(self: *Modules) error{OutOfMemory}!void {
         const pa = self.perm.allocator();
-        const base = if (self.paths.cgroup_base) |b| b else cgroup.findBase(pa, self.io) catch |e| {
+        const base = cg.findBase(pa, self.io, self.paths.cgroup_base) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
-            return self.degrade(try std.fmt.allocPrint(pa, "cgroup: no base ({s}); memory limits off", .{if (e == error.NotImplemented) "not implemented" else @errorName(e)}));
+            return self.degrade("cgroup: no base found; memory limits off, host exec unavailable");
         };
-        self.parent = cgroup.ensureParent(pa, self.io, base, .{
-            .memory_max = self.cfg.host.memory,
-            .swap_max = self.cfg.host.swap,
-            .cpu = self.cfg.host.cpu,
-        }) catch |e| {
+        self.parent = cg.ensureParent(pa, base, self.hostLimits(self.cfg)) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
-            return self.degrade(try std.fmt.allocPrint(pa, "cgroup: cannot create parent under {s} ({s}); memory limits off", .{ base, if (e == error.NotImplemented) "not implemented" else @errorName(e) }));
+            return self.degrade(try std.fmt.allocPrint(pa, "cgroup: cannot create parent under {s} ({s}); memory limits off", .{ base, @errorName(e) }));
         };
+    }
+
+    fn hostLimits(_: *Modules, c: config.Config) cg.Limits {
+        return .{ .memory_max = c.host.memory, .swap_max = c.host.swap, .cpu = c.host.cpu };
+    }
+
+    /// Host exec opt-in: the setting, or config `security.allow_host_exec`
+    /// once c1 defines it.
+    fn allowHostExec(self: *Modules) bool {
+        if (self.settings.allow_host_exec) return true;
+        if (@hasField(config.Security, "allow_host_exec")) return self.cfg.security.allow_host_exec;
+        return false;
     }
 
     /// Journal replay callback (store.Journal.replay): rebuild the registry
@@ -197,15 +235,15 @@ pub const Modules = struct {
         return std.fs.path.join(a, &.{ self.paths.data_dir, "instances", name, sub });
     }
 
-    fn groupFor(self: *Modules, a: std.mem.Allocator, name: []const u8) ?cgroup.Group {
+    fn groupFor(self: *Modules, a: std.mem.Allocator, name: []const u8) ?cg.Group {
         const p = self.parent orelse return null;
-        return .{ .path = std.fmt.allocPrint(a, "{s}/instance-{s}", .{ p.path, name }) catch return null };
+        return cg.childPath(a, p, name) catch null;
     }
 
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         const name = meta.idSlice();
         var cur: u64 = 0;
-        if (self.groupFor(a, name)) |g| cur = cgroup.memoryCurrent(self.io, g) catch 0;
+        if (self.groupFor(a, name)) |g| cur = cg.memoryCurrent(g) catch 0;
         return .{
             .name = a.dupe(u8, name) catch name,
             .state = @tagName(meta.state),
@@ -225,8 +263,8 @@ pub const Modules = struct {
             if (meta.state != .active and meta.state != .idle) continue;
             var s: governor.Sample = .{ .id = id, .memory_current = 0, .memory_max = meta.memory_max, .priority = meta.priority, .idle_ms = @intCast(@max(0, now - meta.last_active_ms)) };
             if (self.groupFor(a, id)) |g| {
-                s.memory_current = cgroup.memoryCurrent(self.io, g) catch 0;
-                s.psi_some_avg10 = (cgroup.readPressure(self.io, g) catch cgroup.Pressure{}).some_avg10;
+                s.memory_current = cg.memoryCurrent(g) catch 0;
+                s.psi_some_avg10 = cg.pressureSome(g);
             }
             try out.append(a, s);
         }
@@ -290,8 +328,7 @@ pub const Modules = struct {
         };
         var cg_path: ?[]const u8 = null;
         if (self.parent) |parent| {
-            if (cgroup.createChild(a, self.io, parent, std.fmt.allocPrint(a, "instance-{s}", .{spec.name}) catch return be.fail(R, protocol.code.internal, "out of memory"))) |g| {
-                cgroup.setLimits(self.io, g, .{ .memory_max = mem, .cpu_weight = meta.cpu_weight }) catch |e| return be.fromError(R, a, "cgroup", "set limits", e);
+            if (cg.createChild(a, parent, spec.name, .{ .memory_max = mem, .cpu_weight = meta.cpu_weight })) |g| {
                 cg_path = g.path;
             } else |e| return be.fromError(R, a, "cgroup", "create instance group", e);
         }
@@ -316,63 +353,88 @@ pub const Modules = struct {
         return .{ .ok = self.row(a, m) };
     }
 
-    fn launch(self: *Modules, a: std.mem.Allocator, name: []const u8, image: []const u8, cg: ?[]const u8, argv: []const []const u8) !isolation.Child {
+    fn launch(self: *Modules, a: std.mem.Allocator, name: []const u8, image: []const u8, cg_dir: ?[]const u8, argv: []const []const u8) !isolation.Child {
         const upper = try self.instanceDir(a, name, "workspace");
         const work = try self.instanceDir(a, name, "work");
-        std.Io.Dir.cwd().createDirPath(self.io, upper) catch {};
-        std.Io.Dir.cwd().createDirPath(self.io, work) catch {};
+        // Created through the trusted data dir fd, never by path.
+        fsx.closeFd(try fsx.openWorkspace(self.data_fd, name, true));
         const layers: []const []const u8 = if (image.len > 0) (try images.open(a, self.io, self.paths.data_dir, image)).layers else &.{};
         return isolation.launch(a, .{
             .rung = self.rung orelse .limits_only,
             .rootfs = .{ .lower = layers, .upper = upper, .work = work },
-            .cgroup_path = cg,
+            .cgroup_path = cg_dir,
             .argv = argv,
             .namespaces = .{ .net = self.cfg.security.network == .deny },
         });
     }
 
     fn exec(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
-        _ = caller;
         const self = me(p);
         const H = be.ExecHandle;
+        // Policy first, before touching anything (fail closed).
+        const d = hostexec.decide(self.rung, self.allowHostExec(), caller.uid, linux.geteuid());
+        switch (d) {
+            .refuse_unknown_rung => return be.fail(H, protocol.code.unsupported, d.message()),
+            .refuse_not_opted_in, .refuse_caller => return be.fail(H, protocol.code.permission_denied, d.message()),
+            .host, .isolated => {},
+        }
         const meta = self.registry.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
         if (meta.state == .evicted)
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
-        const rung = self.rung orelse .limits_only;
-        if (rung == .limits_only) {
-            // No isolation to enter: run on the host with pipes, cwd = the
-            // workspace, in the instance cgroup. NOT a security boundary.
-            const ws = self.instanceDir(a, name, "workspace") catch return be.fail(H, protocol.code.internal, "out of memory");
-            std.Io.Dir.cwd().createDirPath(self.io, ws) catch |e| return be.fromError(H, a, "workspace", "mkdir", e);
-            const sp = spawnPiped(self.io, argv, ws) catch |e| return be.fromError(H, a, "exec", "spawn", e);
-            if (self.groupFor(a, name)) |g| cgroup.addProcess(self.io, g, sp.pid) catch |e|
-                self.say("exec {s}: not placed in cgroup: {s}", .{ name, @errorName(e) });
+        if (d == .host) {
+            const h = self.hostExec(a, name, argv) catch |e| return hostExecFail(a, e);
             meta.last_active_ms = loop_mod.wallMs();
-            return .{ .ok = sp.handle };
+            return .{ .ok = h };
         }
         const proc = self.procs.get(name) orelse
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' has no running process (state {s}); resume it first", .{ name, @tagName(meta.state) }) catch "instance not running");
         const child = isolation.enter(a, proc.child, argv) catch |e| return be.fromError(H, a, "isolation", "exec (enter)", e);
+        const h = handleFromChild(child) orelse {
+            // No streams from isolation yet (c3): never fall back to host.
+            _ = linux.pidfd_send_signal(child.pidfd, .KILL, null, 0);
+            var info: linux.siginfo_t = undefined;
+            _ = linux.waitid(.PIDFD, child.pidfd, &info, linux.W.EXITED, null);
+            _ = linux.close(child.pidfd);
+            return be.fail(H, protocol.code.unsupported, "exec in an isolated instance needs stdout/stderr from isolation (not in this build)");
+        };
         meta.last_active_ms = loop_mod.wallMs();
-        return .{ .ok = handleFromChild(child) };
+        return .{ .ok = h };
     }
 
-    fn workspaceDir(self: *Modules, a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    /// limits_only host exec: cwd = the workspace (opened from the trusted
+    /// data dir fd), started inside the instance cgroup, creds dropped when
+    /// the daemon is root. NOT a security boundary; gated by `decide`.
+    fn hostExec(self: *Modules, a: std.mem.Allocator, name: []const u8, argv: []const []const u8) !be.ExecHandle {
+        const g = self.groupFor(a, name) orelse return error.NoCgroup;
+        const ws = try fsx.openWorkspace(self.data_fd, name, true);
+        defer fsx.closeFd(ws);
+        const cfd = cg.openFd(g) catch return error.NoCgroup;
+        defer fsx.closeFd(cfd);
+        return hostexec.spawn(a, .{
+            .argv = argv,
+            .cwd_fd = ws,
+            .cgroup_fd = cfd,
+            .creds = if (linux.geteuid() == 0) .{ .uid = self.settings.exec_uid, .gid = self.settings.exec_gid } else null,
+        });
+    }
+
+    fn workspaceFd(self: *Modules, name: []const u8, create: bool) !i32 {
         _ = try self.registry.get(name);
-        return self.instanceDir(a, name, "workspace");
+        return fsx.openWorkspace(self.data_fd, name, create);
     }
 
     fn read(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) be.Outcome(be.ReadResult) {
         const self = me(p);
-        const ws = self.workspaceDir(a, name) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
+        const ws = self.workspaceFd(name, false) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
+        defer fsx.closeFd(ws);
         return fsx.readIn(a, ws, path, offset, max);
     }
 
     fn write(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) be.Outcome(u64) {
         const self = me(p);
-        const ws = self.workspaceDir(a, name) catch |e| return be.fromError(u64, a, "instance", "write", e);
-        // The workspace dir itself is daemon-owned; create it if missing.
-        std.Io.Dir.cwd().createDirPath(self.io, ws) catch |e| return be.fromError(u64, a, "workspace", "mkdir", e);
+        // The workspace dir itself is daemon-owned; created if missing.
+        const ws = self.workspaceFd(name, true) catch |e| return be.fromError(u64, a, "instance", "write", e);
+        defer fsx.closeFd(ws);
         return fsx.writeIn(a, ws, path, data, append);
     }
 
@@ -401,7 +463,7 @@ pub const Modules = struct {
             },
             .destroy => {
                 if (self.procs.fetchRemove(name)) |kv| isolation.kill(kv.value.child) catch {};
-                if (self.groupFor(a, name)) |g| cgroup.remove(self.io, g) catch {};
+                if (self.groupFor(a, name)) |g| cg.remove(a, g);
                 store.purge(self.io, self.paths.data_dir, name) catch |e| if (e != error.NotFound) return be.fromError(S, a, "store", "purge", e);
                 self.registry.remove(name) catch |e| return be.fromError(S, a, "instance", "remove", e);
                 var rec = protocol.Obj.init(a);
@@ -440,7 +502,7 @@ pub const Modules = struct {
     fn status(p: *anyopaque, a: std.mem.Allocator) be.Outcome(be.Status) {
         const self = me(p);
         var used: u64 = 0;
-        if (self.parent) |g| used = cgroup.memoryCurrent(self.io, g) catch 0;
+        if (self.parent) |g| used = cg.memoryCurrent(g) catch 0;
         var active: u32 = 0;
         var total: u32 = 0;
         if (self.registry.list(a)) |ids| {
@@ -475,7 +537,7 @@ pub const Modules = struct {
         self.cfg = cfg;
         self.gov.budget = self.budget();
         self.dispatcher = actions.Dispatcher.init(self.gpa, self.cfg.actions) catch null;
-        if (self.parent) |g| cgroup.setLimits(self.io, g, .{ .memory_max = cfg.host.memory, .swap_max = cfg.host.swap, .cpu = cfg.host.cpu }) catch {};
+        if (self.parent) |g| cg.setLimits(a, g, self.hostLimits(cfg)) catch {};
         self.say("config reloaded from {s}", .{self.paths.config_dir});
         return .{ .ok = {} };
     }
@@ -490,7 +552,7 @@ pub const Modules = struct {
         };
         for (decisions) |d| switch (d) {
             .set_memory_high => |s| if (self.groupFor(a, s.id)) |g| {
-                cgroup.setLimits(self.io, g, .{ .memory_high = s.bytes }) catch {};
+                cg.setLimits(a, g, .{ .memory_high = s.bytes }) catch {};
             },
             .evict => |id| {
                 const r = lifecycle(p, a, id, .hibernate);
@@ -516,44 +578,27 @@ pub const Modules = struct {
     }
 };
 
-/// ExecHandle from an isolation.Child. Streams stdout/stderr when the
-/// Child carries `stdout_fd` / `stderr_fd` (plain or optional fd); until
-/// c3 adds them the exec reports the exit code only.
-pub fn handleFromChild(child: anytype) be.ExecHandle {
+/// ExecHandle from an isolation.Child, or null when the Child has no
+/// `stdout_fd`/`stderr_fd` yet (c3): the caller then refuses the exec.
+pub fn handleFromChild(child: anytype) ?be.ExecHandle {
     const T = @TypeOf(child);
-    var h: be.ExecHandle = .{ .pidfd = child.pidfd };
-    if (@hasField(T, "stdout_fd")) h.stdout_fd = fdOrNone(child.stdout_fd);
-    if (@hasField(T, "stderr_fd")) h.stderr_fd = fdOrNone(child.stderr_fd);
-    return h;
+    if (!@hasField(T, "stdout_fd") or !@hasField(T, "stderr_fd")) return null;
+    return .{ .pidfd = child.pidfd, .stdout_fd = fdOrNone(child.stdout_fd), .stderr_fd = fdOrNone(child.stderr_fd) };
 }
 
 fn fdOrNone(v: anytype) i32 {
     return if (@typeInfo(@TypeOf(v)) == .optional) (if (v) |x| @intCast(x) else -1) else @intCast(v);
 }
 
-pub const Piped = struct { pid: std.posix.pid_t, handle: be.ExecHandle };
-
-/// Start `argv` on the host in `cwd` with stdout/stderr pipes (non-blocking
-/// read ends) and a pidfd. The server owns the fds and reaps via the pidfd.
-pub fn spawnPiped(io: std.Io, argv: []const []const u8, cwd: []const u8) !Piped {
-    const child = try std.process.spawn(io, .{ .argv = argv, .cwd = .{ .path = cwd }, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
-    const out = child.stdout.?.handle;
-    const err = child.stderr.?.handle;
-    const pid = child.id.?;
-    const pr = linux.pidfd_open(pid, 0);
-    if (linux.errno(pr) != .SUCCESS) {
-        _ = linux.kill(pid, .KILL);
-        var st: u32 = 0;
-        _ = linux.waitpid(pid, &st, 0);
-        _ = linux.close(out);
-        _ = linux.close(err);
-        return error.PidfdFailed;
-    }
-    for ([_]i32{ out, err }) |fd| {
-        const fl = linux.fcntl(fd, linux.F.GETFL, 0);
-        _ = linux.fcntl(fd, linux.F.SETFL, fl | @as(usize, @as(u32, @bitCast(linux.O{ .NONBLOCK = true }))));
-    }
-    return .{ .pid = pid, .handle = .{ .stdout_fd = out, .stderr_fd = err, .pidfd = @intCast(pr) } };
+fn hostExecFail(a: std.mem.Allocator, e: anyerror) be.Outcome(be.ExecHandle) {
+    const H = be.ExecHandle;
+    return switch (e) {
+        error.NoCgroup => be.fail(H, protocol.code.unsupported, "host exec needs the instance cgroup (limits), which is unavailable; refused"),
+        error.CgroupPlacementFailed => be.fail(H, protocol.code.internal, "exec aborted: could not start the process inside the instance cgroup"),
+        error.CredsFailed => be.fail(H, protocol.code.internal, "exec aborted: could not drop to the exec uid/gid"),
+        error.NotFound => be.fail(H, protocol.code.not_found, "exec: program not found"),
+        else => be.fromError(H, a, "exec", "spawn", e),
+    };
 }
 
 fn dupeArgv(a: std.mem.Allocator, argv: []const []const u8) ![]const []const u8 {
@@ -588,43 +633,92 @@ test "makeMeta validates names" {
     try std.testing.expectEqualStrings("abc", m.idSlice());
 }
 
-test "spawnPiped streams stdout/stderr through fds and exits via the pidfd" {
-    const io = std.testing.io;
-    const sp = try spawnPiped(io, &.{ "/bin/sh", "-c", "pwd; printf err >&2; exit 5" }, "/tmp");
-    defer for ([_]i32{ sp.handle.stdout_fd, sp.handle.stderr_fd, sp.handle.pidfd }) |fd| {
-        _ = linux.close(fd);
-    };
-    var bufs: [2][64]u8 = undefined;
-    var lens = [2]usize{ 0, 0 };
-    var open = [2]bool{ true, true };
-    const fds = [2]i32{ sp.handle.stdout_fd, sp.handle.stderr_fd };
-    const deadline = loop_mod.nowMs() + 5000;
-    while ((open[0] or open[1]) and loop_mod.nowMs() < deadline) {
-        for (0..2) |k| if (open[k]) {
-            const r = linux.read(fds[k], bufs[k][lens[k]..].ptr, bufs[k].len - lens[k]);
-            if (linux.errno(r) == .AGAIN) continue;
-            if (linux.errno(r) != .SUCCESS or r == 0) open[k] = false else lens[k] += r;
-        };
-        var ts: linux.timespec = .{ .sec = 0, .nsec = 5_000_000 };
-        _ = linux.nanosleep(&ts, null);
-    }
-    try std.testing.expectEqualStrings("/tmp\n", bufs[0][0..lens[0]]);
-    try std.testing.expectEqualStrings("err", bufs[1][0..lens[1]]);
-    var info: linux.siginfo_t = undefined;
-    @memset(std.mem.asBytes(&info), 0);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.waitid(.PIDFD, sp.handle.pidfd, &info, linux.W.EXITED, null)));
-    try std.testing.expectEqual(@as(i32, 5), info.fields.common.second.sigchld.status);
-}
-
-test "handleFromChild picks up stdout_fd/stderr_fd when the Child has them" {
+test "handleFromChild needs stdout_fd/stderr_fd on the Child" {
     const Old = struct { pid: i32, pidfd: i32 };
     const New = struct { pid: i32, pidfd: i32, stdout_fd: ?i32, stderr_fd: i32 };
-    const a = handleFromChild(Old{ .pid = 1, .pidfd = 9 });
-    try std.testing.expectEqual(@as(i32, -1), a.stdout_fd);
-    try std.testing.expectEqual(@as(i32, 9), a.pidfd);
-    const b = handleFromChild(New{ .pid = 1, .pidfd = 9, .stdout_fd = 4, .stderr_fd = 5 });
+    // Without streams: null, so isolated exec is refused (no host fallback).
+    try std.testing.expect(handleFromChild(Old{ .pid = 1, .pidfd = 9 }) == null);
+    const b = handleFromChild(New{ .pid = 1, .pidfd = 9, .stdout_fd = 4, .stderr_fd = 5 }).?;
     try std.testing.expectEqual(@as(i32, 4), b.stdout_fd);
     try std.testing.expectEqual(@as(i32, 5), b.stderr_fd);
-    const c = handleFromChild(New{ .pid = 1, .pidfd = 9, .stdout_fd = null, .stderr_fd = 5 });
+    const c = handleFromChild(New{ .pid = 1, .pidfd = 9, .stdout_fd = null, .stderr_fd = 5 }).?;
     try std.testing.expectEqual(@as(i32, -1), c.stdout_fd);
+}
+
+fn tmpRoot(a: std.mem.Allocator) ![]const u8 {
+    const d = try std.fmt.allocPrint(a, "/tmp/pelican-c6-mod-{d}-{d}", .{ linux.getpid(), loop_mod.nowMs() });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, d);
+    return d;
+}
+
+fn testPaths(a: std.mem.Allocator, root: []const u8, cg_base: ?[]const u8) !Paths {
+    return .{
+        .config_dir = try std.fs.path.join(a, &.{ root, "etc" }),
+        .data_dir = try std.fs.path.join(a, &.{ root, "data" }),
+        .run_dir = try std.fs.path.join(a, &.{ root, "run" }),
+        .socket = try std.fs.path.join(a, &.{ root, "run/pelican.sock" }),
+        .cgroup_base = cg_base,
+    };
+}
+
+test "exec gate: unknown rung, no opt-in, and group-member callers are refused" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root = try tmpRoot(a);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
+    const paths = try testPaths(a, root, "/nonexistent-cgroup-base");
+    const euid = linux.geteuid();
+    const argv: []const []const u8 = &.{ "/bin/sh", "-c", "touch /tmp/pelican-c6-gate-ran" };
+    const Case = struct { s: Settings, uid: u32, code: []const u8 };
+    const cases = [_]Case{
+        // platform probe is a stub: rung unknown -> refused, even with opt-in.
+        .{ .s = .{ .allow_host_exec = true }, .uid = euid, .code = protocol.code.unsupported },
+        .{ .s = .{ .rung = .limits_only }, .uid = euid, .code = protocol.code.permission_denied },
+        .{ .s = .{ .rung = .limits_only, .allow_host_exec = true }, .uid = 4242, .code = protocol.code.permission_denied },
+        // Gate passed: the (stub) registry answers next.
+        .{ .s = .{ .rung = .limits_only, .allow_host_exec = true }, .uid = euid, .code = protocol.code.not_implemented },
+    };
+    for (cases) |cs| {
+        const m = try Modules.init(gpa, std.testing.io, paths, .rootless, null, cs.s);
+        defer m.deinit();
+        const r = m.backend().exec(a, .{ .uid = cs.uid, .gid = cs.uid }, "web", argv);
+        try std.testing.expectEqualStrings(cs.code, r.fail.code);
+    }
+    try std.testing.expect(linux.errno(linux.access("/tmp/pelican-c6-gate-ran", 0)) == .NOENT);
+}
+
+test "host exec with opt-in as the daemon user runs in the workspace inside the instance cgroup" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root = try tmpRoot(a);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
+    const base = try std.fmt.allocPrint(a, "/sys/fs/cgroup/pelican-test-c6-mod-{d}", .{linux.getpid()});
+    const bz = try a.dupeZ(u8, base);
+    if (linux.errno(linux.mkdir(bz, 0o755)) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.rmdir(bz);
+    const m = try Modules.init(gpa, std.testing.io, try testPaths(a, root, base), .root, null, .{ .rung = .limits_only, .allow_host_exec = true });
+    defer m.deinit();
+    defer if (m.parent) |p| cg.remove(a, p);
+    const g = try cg.createChild(a, m.parent.?, "web", .{});
+    defer cg.remove(a, g);
+    const h = try m.hostExec(a, "web", &.{ "sh", "-c", "cat /proc/self/cgroup; id -u; pwd" });
+    defer for ([_]i32{ h.stdout_fd, h.stderr_fd, h.pidfd }) |fd| fsx.closeFd(fd);
+    var buf: [512]u8 = undefined;
+    var n: usize = 0;
+    var pfd = [1]linux.pollfd{.{ .fd = h.stdout_fd, .events = linux.POLL.IN, .revents = 0 }};
+    while (n < buf.len and linux.poll(&pfd, 1, 5000) > 0) {
+        const r = linux.read(h.stdout_fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(r) == .AGAIN) continue;
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        n += r;
+    }
+    var info: linux.siginfo_t = undefined;
+    _ = linux.waitid(.PIDFD, h.pidfd, &info, linux.W.EXITED, null);
+    const want = try std.fmt.allocPrint(a, "0::{s}\n65534\n{s}/data/instances/web/workspace\n", .{ g.path["/sys/fs/cgroup".len..], root });
+    try std.testing.expectEqualStrings(want, buf[0..n]);
 }
