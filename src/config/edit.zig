@@ -12,13 +12,59 @@ pub fn setValue(arena: std.mem.Allocator, text: []const u8, doc: toml.Doc, key: 
     const dot = std.mem.lastIndexOfScalar(u8, key, '.') orelse {
         // A root-level key: insert at the end of the root table.
         const at = doc.tables[0].end;
-        return insert(arena, text, at, key, literal, at == 0);
+        return insert(arena, text, at, try quoteKey(arena, key), literal, at == 0);
     };
     const table = key[0..dot];
     const sub = key[dot + 1 ..];
-    if (doc.findTable(table)) |tb| return insert(arena, text, tb.end, sub, literal, false);
+    if (doc.findTable(table)) |tb| return insert(arena, text, tb.end, try quoteKey(arena, sub), literal, tb.end == 0 and tb.path.len == 0);
+    if (definedByDottedKeys(doc, table)) {
+        // TOML forbids a [header] for a table made by dotted keys: add the
+        // key as a dotted key to the deepest [header] table that holds it.
+        var cut = dot;
+        const tb = while (true) {
+            cut = std.mem.lastIndexOfScalar(u8, key[0..cut], '.') orelse break &doc.tables[0];
+            if (doc.findTable(key[0..cut])) |found| break found;
+        };
+        const rel = if (tb.path.len == 0) key else key[tb.path.len + 1 ..];
+        return insert(arena, text, tb.end, try quoteKey(arena, rel), literal, tb.end == 0 and tb.path.len == 0);
+    }
     const sep: []const u8 = if (text.len == 0) "" else if (text[text.len - 1] == '\n') "\n" else "\n\n";
-    return std.fmt.allocPrint(arena, "{s}{s}[{s}]\n{s} = {s}\n", .{ text, sep, table, sub, literal });
+    return std.fmt.allocPrint(arena, "{s}{s}[{s}]\n{s} = {s}\n", .{ text, sep, try quoteKey(arena, table), try quoteKey(arena, sub), literal });
+}
+
+fn definedByDottedKeys(doc: toml.Doc, table: []const u8) bool {
+    for (doc.entries) |e| {
+        if (e.path.len > table.len and e.path[table.len] == '.' and std.mem.startsWith(u8, e.path, table)) return true;
+    }
+    return false;
+}
+
+/// Dotted `key` as TOML: each part bare if it is [A-Za-z0-9_-]+, else a
+/// basic string with escapes. Parts never contain '.' (the parser rejects it).
+pub fn quoteKey(arena: std.mem.Allocator, key: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, key, '.');
+    var first = true;
+    while (it.next()) |seg| {
+        if (!first) try out.append(arena, '.');
+        first = false;
+        const bare = seg.len > 0 and for (seg) |ch| {
+            if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-')) break false;
+        } else true;
+        if (bare) {
+            try out.appendSlice(arena, seg);
+            continue;
+        }
+        try out.append(arena, '"');
+        for (seg) |ch| switch (ch) {
+            '"' => try out.appendSlice(arena, "\\\""),
+            '\\' => try out.appendSlice(arena, "\\\\"),
+            0...0x1f, 0x7f => try out.print(arena, "\\u{X:0>4}", .{ch}),
+            else => try out.append(arena, ch),
+        };
+        try out.append(arena, '"');
+    }
+    return out.items;
 }
 
 fn insert(arena: std.mem.Allocator, text: []const u8, at: usize, sub: []const u8, literal: []const u8, at_start: bool) error{OutOfMemory}![]u8 {
@@ -61,6 +107,18 @@ test "append a missing table; empty file; no trailing newline" {
     const doc = try toml.parse(a, text, &d);
     try t.expectEqualStrings("[host]\ncpu = 3.0\n\n[runtime]\nmax_instances = 5\n", try setValue(a, text, doc, "runtime.max_instances", "5"));
     try t.expectEqualStrings("[host]\ncpu = 3.0\nswap = 1", try setValue(a, text, doc, "host.swap", "1"));
+}
+
+test "segments that are not bare keys are written quoted" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var d: toml.Diag = .{};
+    const empty = try toml.parse(a, "", &d);
+    const out = try setValue(a, "", empty, "actions.fix]\"\\ x.on", "1");
+    try t.expectEqualStrings("[actions.\"fix]\\\"\\\\ x\"]\non = 1\n", out);
+    const back = try toml.parse(a, out, &d);
+    try t.expectEqual(@as(i64, 1), back.find("actions.fix]\"\\ x.on").?.value.int);
 }
 
 test "multi-line array value is replaced whole" {
