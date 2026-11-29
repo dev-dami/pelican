@@ -128,6 +128,21 @@ expect "full exec error" "exec /bin/does-not-exist: NOENT" "$out"
 out="$("$H" run --rung full --upper "$T/up" --work "$T/wk" -- /bin/true 2>&1)" && fail "no lower should fail"
 expect "full spec error" "rootfs.lower" "$out"
 
+# --- overlay assembled from pinned lower fds (Rootfs.lower_fds), the path
+# the daemon uses for images.openLayers: three layers, the top one shadows
+# the middle one; a layer path swapped after the pin is refused.
+mkdir -p "$T/mid" "$T/top" "$T/pup" "$T/pwk"
+echo mid >"$T/mid/marker"
+echo top >"$T/top/marker"
+PIN=(--rung full --lower "$T/low" --lower "$T/mid" --lower "$T/top" --upper "$T/pup" --work "$T/pwk" --cwd /)
+out="$("$H" run "${PIN[@]}" --pin-lower -- /bin/busybox sh -c '/bin/busybox cat /marker /proc/self/mountinfo' 2>&1)" || fail "pinned lowers: $out"
+[[ "$(echo "$out" | head -1)" == top ]] || fail "pinned lowers: top layer should win: $out"
+expect "pinned lowers mounted via fds" "lowerdir=/proc/self/fd/" "$out"
+out="$("$H" run "${PIN[@]}" --swap-lower-after-pin -- /bin/busybox cat /marker 2>&1)" && fail "swapped layer must be refused: $out"
+expect "pinned lower swap refused" "no longer names its pinned dir" "$out"
+rmdir "$T/top"
+mv "$T/top.pinned" "$T/top"
+
 # --- exec-into a running full instance (setns via pidfd)
 out="$("$H" enter "${FULL[@]}" \
   --exec /bin/busybox --exec sh --exec -c \
@@ -191,6 +206,8 @@ expect "peer in instance cgroup" "sandboxed=1" "$("$H" sandboxed "$inst" "$CG" 2
 expect "peer in instance cgroup (hierarchy path)" "sandboxed=1" "$("$H" sandboxed "$inst" "/$CGNAME" 2>&1)"
 expect "peer in instance pid ns" "sandboxed=1" "$("$H" sandboxed "$inst" 2>&1)"
 expect "host shell is not sandboxed" "sandboxed=0" "$("$H" sandboxed $$ "$CG" 2>&1)"
+expect "unresolvable root fails closed" "sandboxed=1" "$("$H" sandboxed $$ "$CG-missing" 2>&1)"
+expect "dot-dot root fails closed" "sandboxed=1" "$("$H" sandboxed $$ "$CG/.." 2>&1)"
 echo 1 >"$CG/cgroup.kill"
 wait "$peerpid" || true
 expect "gone pid fails closed" "sandboxed=1" "$("$H" sandboxed "$inst" 2>&1)"

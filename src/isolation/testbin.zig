@@ -22,6 +22,9 @@
 //!       --rw P (repeat) --run-dir D --allow-unix
 //!       --refuse-ns net|pid|user  (test hook: pretend the kernel refused it)
 //!       --enter-fault             (test hook: enter helper dies after clone)
+//!       --pin-lower               (pin each --lower, pass Rootfs.lower_fds)
+//!       --swap-lower-after-pin    (pin, then replace the top --lower path
+//!                                  with an empty decoy dir: must refuse)
 //! `run`/`enter` print "c3h: reduced missing=..." on stderr when a light
 //! launch did not get every namespace, and "c3h: warning: <describe>".
 const std = @import("std");
@@ -58,6 +61,8 @@ pub fn main(init: std.process.Init) !u8 {
     var env: std.ArrayList([]const u8) = .empty;
     var exec_argv: std.ArrayList([]const u8) = .empty;
     var rl: std.ArrayList(iso.Rlimit) = .empty;
+    var pin_lower = false;
+    var swap_lower = false;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const o = args[i];
@@ -113,6 +118,13 @@ pub fn main(init: std.process.Init) !u8 {
                 linux.CLONE.NEWUSER
             else
                 die("bad --refuse-ns {s}", .{v});
+        } else if (std.mem.eql(u8, o, "--pin-lower")) {
+            i -= 1; // no value
+            pin_lower = true;
+        } else if (std.mem.eql(u8, o, "--swap-lower-after-pin")) {
+            i -= 1; // no value
+            pin_lower = true;
+            swap_lower = true;
         } else if (std.mem.eql(u8, o, "--enter-fault")) {
             i -= 1; // no value
             iso.test_hooks.enter_helper_dies = true;
@@ -122,6 +134,24 @@ pub fn main(init: std.process.Init) !u8 {
         } else die("unknown option {s}", .{o});
     }
     spec.rootfs.lower = lower.items;
+    if (pin_lower) {
+        // Pinned like images.openLayers does, then fed via lowerFds.
+        const Layer = struct { fd: linux.fd_t, path: []const u8 };
+        const layers = try a.alloc(Layer, lower.items.len);
+        for (lower.items, layers) |p, *l| l.* = .{ .path = p, .fd = switch (iso.sys.pinDir(try a.dupeZ(u8, p))) {
+            .fd => |f| f,
+            .err => |e| die("pin {s}: {s}", .{ p, @tagName(e) }),
+        } };
+        spec.rootfs.lower_fds = try iso.lowerFds(a, layers);
+        if (swap_lower and lower.items.len > 0) {
+            // After the pin, the top layer path is moved away and a decoy
+            // takes its place: the launch must refuse, never mount it.
+            const top = lower.items[lower.items.len - 1];
+            const moved = try std.fmt.allocPrintSentinel(a, "{s}.pinned", .{top}, 0);
+            if (linux.errno(linux.rename(try a.dupeZ(u8, top), moved)) != .SUCCESS) die("rename {s}", .{top});
+            if (linux.errno(linux.mkdir(try a.dupeZ(u8, top), 0o755)) != .SUCCESS) die("mkdir decoy {s}", .{top});
+        }
+    }
     spec.ro_paths = ro.items;
     spec.rw_paths = rw.items;
     spec.env = env.items;
