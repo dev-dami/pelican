@@ -61,12 +61,12 @@ pub const Budget = struct {
     pub fn pool(self: Budget) u64 {
         return self.memory -| self.runtime_reserve;
     }
+    /// Integer math (memory * permille / 1000): no f64 rounding of bytes.
     pub fn highBytes(self: Budget) u64 {
-        return fracOf(self.memory, std.math.clamp(self.high_watermark, 0, 1));
+        return mulPermille(self.memory, permille(self.high_watermark));
     }
     pub fn lowBytes(self: Budget) u64 {
-        const hi = std.math.clamp(self.high_watermark, 0, 1);
-        return fracOf(self.memory, std.math.clamp(self.low_watermark, 0, hi));
+        return mulPermille(self.memory, @min(permille(self.low_watermark), permille(self.high_watermark)));
     }
 };
 
@@ -163,7 +163,8 @@ pub const Instance = struct {
     /// Wants more memory than it has.
     pub fn isBusy(self: *const Instance, s: *const Settings) bool {
         if (self.state != .running) return false;
-        if (self.psi.some_avg10 >= s.busy_psi_some) return true;
+        // Unknown (NaN) pressure counts as pressure.
+        if (!(self.psi.some_avg10 < s.busy_psi_some)) return true;
         return self.memory_high > 0 and self.memory_current >= self.memory_high - self.memory_high / 10;
     }
 };
@@ -435,11 +436,19 @@ pub const Governor = struct {
 
 // ---------------------------------------------------------------- core
 
+/// A config fraction as an integer permille in [0, 1000]; NaN/negative = 0.
+fn permille(f: f64) u64 {
+    if (!(f > 0)) return 0;
+    if (f >= 1) return 1000;
+    return @intFromFloat(@round(f * 1000));
+}
+
+fn mulPermille(x: u64, pm: u64) u64 {
+    return @intCast(@as(u128, x) * @min(pm, 1000) / 1000);
+}
+
 fn fracOf(x: u64, f: f64) u64 {
-    const v = @as(f64, @floatFromInt(x)) * f;
-    if (!(v > 0)) return 0; // also NaN
-    if (v >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
-    return @intFromFloat(v);
+    return mulPermille(x, permille(f));
 }
 
 /// Sanitized [min, default, max].
@@ -592,13 +601,32 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     std.mem.sort(*Work, running.items, c, runLess);
     var cands: Cands = .{ .passive = passive.items, .running = running.items };
 
+    // Residents over max_active (the cap was lowered, or state drifted):
+    // evict the excess, idle first, running only with preemption on.
+    if (acct.active > bud.max_active) {
+        var pass: u8 = 0;
+        while (pass < 2 and acct.active > bud.max_active) : (pass += 1) {
+            for (cands.passive) |w| {
+                if (acct.active <= bud.max_active) break;
+                if (w.evict != null or (pass == 0 and w.protected)) continue;
+                try doEvict(arena, &evicts, &acct, w, .slot);
+            }
+            if (s.preemption) for (cands.running) |w| {
+                if (acct.active <= bud.max_active) break;
+                if (w.evict != null or (pass == 0 and w.protected)) continue;
+                try doEvict(arena, &evicts, &acct, w, .slot);
+            };
+        }
+    }
+
     // 2. Pressure / budget.
     // Pressure preempts only on behalf of a higher-priority running exec.
     // Requests get room through admission, which simulates first and only
     // evicts when the request is then admitted.
     const beneficiary = top_running;
     {
-        const psi_spike = snap.psi.full_avg10 >= s.evict_psi_full;
+        // Unknown (NaN) pressure is treated as a spike: conservative.
+        const psi_spike = !(snap.psi.full_avg10 < s.evict_psi_full);
         var target = low_b;
         if (psi_spike and acct.used <= low_b) target = acct.used -| 1; // shed one
         if (acct.used > high_b or psi_spike or acct.guaranteed > pool) {
@@ -796,12 +824,12 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         // take it first, so kept limits rarely have to be forced down.
         const keep = if (s.memory_elastic) @min(remaining, fracOf(pool, std.math.clamp(s.lend_reserve, 0, 1))) else 0;
         remaining -= try waterFill(arena, remaining - keep, caps, ws, got);
-        for (items, got) |*it, g| it.alloc += g;
+        for (items, got) |*it, g| it.alloc +|= g;
         if (s.memory_elastic and remaining > keep) {
             // Lend leftover headroom to busy instances, up to their max.
             for (items, caps) |it, *cp| cp.* = if (it.busy) it.b.max - it.alloc else 0;
             remaining -= try waterFill(arena, remaining - keep, caps, ws, got);
-            for (items, got) |*it, g| it.alloc += g;
+            for (items, got) |*it, g| it.alloc +|= g;
         }
     }
 
@@ -840,14 +868,14 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                 fl.* = it.b.min;
             }
             fl.* = @min(fl.*, f.*);
-            total += f.*;
+            total +|= f.*;
         }
         if (total > pool) {
             var over = total - pool;
             // Trim growth (and new arrivals down to their min).
             var trimmable: u64 = 0;
             for (final, floor, kept_dec) |f, fl, kd| {
-                if (!kd) trimmable += f - fl;
+                if (!kd) trimmable +|= f - fl;
             }
             if (trimmable > 0) {
                 const need = @min(over, trimmable);
@@ -857,7 +885,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                     const room = f.* - fl;
                     const cut = @min(room, @as(u64, @intCast((@as(u128, need) * room + trimmable - 1) / trimmable)));
                     f.* -= cut;
-                    cut_total += cut;
+                    cut_total +|= cut;
                 }
                 over -|= cut_total;
             }
