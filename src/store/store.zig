@@ -54,8 +54,6 @@ pub const RepairStats = struct {
     dropped: u32 = 0,
     /// Dirs with no usable meta.json and no journal entry.
     orphaned: u32 = 0,
-    /// meta.json rewritten from the index.
-    meta_rewritten: u32 = 0,
     stray_links: u32 = 0,
 };
 
@@ -245,15 +243,9 @@ pub const Store = struct {
         var sit = seen.keyIterator();
         while (sit.next()) |k| {
             const id = k.*;
-            if (self.reg.get(id)) |m| {
-                var pb: [96]u8 = undefined;
-                const st = self.inst.statFile(io, try metaPath(&pb, id), .{ .follow_symlinks = false }) catch null;
-                if (st == null) {
-                    try self.writeMeta(m, .full);
-                    self.repair.meta_rewritten += 1;
-                }
-                continue;
-            } else |_| {}
+            // Known: nothing to read. A missing meta.json is rewritten lazily
+            // by the next checkpoint/resume, keeping open() O(readdir).
+            if (self.reg.get(id)) |_| continue else |_| {}
             const loaded = self.loadMetaFile(id) catch null;
             if (loaded) |m| {
                 if (std.mem.eql(u8, m.idSlice(), id)) {
