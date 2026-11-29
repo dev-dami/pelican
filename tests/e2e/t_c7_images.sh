@@ -5,7 +5,13 @@
 # namespace and run commands inside them.
 set -euo pipefail
 D="$(mktemp -d /tmp/pelican-c7-e2e.XXXXXX)"
-cleanup() { rm -rf "$D"; }
+RL="" created_user=0
+cleanup() {
+  rm -rf "$D"
+  if [[ -n "$RL" ]]; then rm -rf "$RL"; fi
+  # Remove the temp user only if this run created it (never a pre-existing one).
+  if [[ $created_user == 1 ]]; then userdel ptc7 2>/dev/null || true; fi
+}
 trap cleanup EXIT
 img() { "$PELICAN" image "$@" --data-dir "$D/data"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -15,7 +21,7 @@ if file_out="$(od -An -c -N4 /usr/bin/busybox 2>/dev/null)" && [[ "$file_out" ==
 if [[ $have_bb == 1 ]]; then
   img create minimal | grep -q "created minimal" || fail "create minimal"
   L="$D/data/images/minimal/layer"
-  size=$(du -sb "$L" | cut -f1)
+  size=$(du -s --block-size=1 "$L" | cut -f1)  # real disk use
   (( size < 5 * 1024 * 1024 )) || fail "minimal is $size bytes (want < 5 MiB)"
   [[ "$(readlink "$L/bin/sh")" == busybox ]] || fail "bin/sh not a busybox applet link"
   [[ -f "$D/data/images/minimal/manifest.json" ]] || fail "no manifest"
@@ -37,6 +43,12 @@ img list | grep -q "^host .*(default)" || fail "host is the default"
 mkdir -p "$D/tool/sub"; echo hi > "$D/tool/sub/x.txt"
 img extend host --with "dir:$D/tool" --name host-tool | grep -q "created host-tool" || fail "extend dir"
 [[ "$(cat "$D/data/images/host-tool/layer$D/tool/sub/x.txt")" == hi ]] || fail "dir copy"
+# Symlinks are copied as links, never followed (absolute ones stay inert).
+mkdir -p "$D/tool2"; ln -s /etc "$D/tool2/etc-link"
+img extend host --with "dir:$D/tool2" --name host-tool2 >/dev/null || fail "extend dir with link"
+[[ -L "$D/data/images/host-tool2/layer$D/tool2/etc-link" ]] || fail "link not kept as link"
+[[ "$(readlink "$D/data/images/host-tool2/layer$D/tool2/etc-link")" == /etc ]] || fail "link target changed"
+img rm host-tool2 >/dev/null || fail "rm host-tool2"
 err="$(img extend host --with frobnicate 2>&1 || true)"
 [[ "$err" == *"unknown --with"* ]] || fail "bad spec message: $err"
 err="$(PATH=/nonexistent img extend host --with node 2>&1 || true)"
@@ -45,9 +57,21 @@ err="$(img extend nosuch --with node 2>&1 || true)"
 [[ "$err" == *"not found"* ]] || fail "missing base message: $err"
 
 # --- rm guards
+# An instance meta.json naming the image blocks rm, even with no daemon.
+mkdir -p "$D/data/instances/i1"
+echo '{"v":1,"id":"i1","image":"host-tool","state":"dormant"}' > "$D/data/instances/i1/meta.json"
+err="$(img rm host-tool 2>&1 || true)"
+[[ "$err" == *"in use by 1 instance(s): i1"* ]] || fail "rm should refuse an image in use: $err"
+rm -rf "$D/data/instances"
+# Stale staging dirs are cleaned when the store lock is taken.
+mkdir -p "$D/data/images/.staging-ghost-1/layer"
 err="$(img rm host 2>&1 || true)"
 [[ "$err" == *"base of: host-tool"* ]] || fail "rm should refuse a base: $err"
 img rm host-tool | grep -q "removed host-tool" || fail "rm host-tool"
+[[ ! -e "$D/data/images/.staging-ghost-1" ]] || fail "stale staging dir left"
+err="$(PELICAN_IMAGE_BUDGET_MB=0 img extend host --with "dir:$D/tool" --name host-b 2>&1)" || fail "budget build"
+[[ "$err" == *"warning:"*"budget"* ]] || fail "budget warning: $err"
+img rm host-b >/dev/null
 err="$(img rm host-tool 2>&1 || true)"
 [[ "$err" == *"no image"* ]] || fail "rm missing: $err"
 
@@ -85,6 +109,25 @@ PY
   fi
   if [[ $have_bb == 1 ]] && img extend minimal --with node --name mini-node >/dev/null 2>&1; then
     [[ "$(run_in mini-node /usr/bin/node -e 'console.log(1+1)')" == 2 ]] || fail "node in mini-node"
+  fi
+fi
+# --- rootless: the same store operations as an unprivileged user
+if [[ $(id -u) == 0 ]] && command -v useradd >/dev/null && command -v runuser >/dev/null; then
+  if ! id ptc7 >/dev/null 2>&1; then
+    useradd --no-create-home --shell /usr/sbin/nologin ptc7 && created_user=1
+  fi
+  if id ptc7 >/dev/null 2>&1; then
+    RL="$(mktemp -d /tmp/pelican-c7-rl.XXXXXX)"
+    cp "$PELICAN" "$RL/pelican"; mkdir -p "$RL/tool"; echo hi > "$RL/tool/x"
+    chmod 755 "$RL" "$RL/pelican"; chmod -R a+rX "$RL/tool"; mkdir "$RL/data"; chown ptc7 "$RL/data"
+    rl() { runuser -u ptc7 -- env -i PATH=/usr/bin:/bin HOME="$RL/data" "$RL/pelican" image "$@" --data-dir "$RL/data"; }
+    if [[ $have_bb == 1 ]]; then rl create minimal | grep -q "created minimal" || fail "rootless create minimal"; fi
+    rl create host | grep -q "created host" || fail "rootless create host"
+    rl extend host --with "dir:$RL/tool" --name host-tool | grep -q "created host-tool" || fail "rootless extend"
+    rl extend host --with host:env --name host-env >/dev/null || fail "rootless host:env"
+    rl list | grep -q "^host-tool " || fail "rootless list"
+    rl rm host-tool | grep -q removed || fail "rootless rm"
+    rl rm host-env | grep -q removed || fail "rootless rm env"
   fi
 fi
 echo "c7 images ok"
