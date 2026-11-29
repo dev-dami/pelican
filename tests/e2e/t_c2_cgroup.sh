@@ -36,8 +36,17 @@ bin="$work/cgtest"
 chmod 755 "$work" "$bin"
 
 echo "== root"
-"$bin" 2>&1 | tail -n 8
-[[ ! -e "$test_cg" ]] || { echo "FAIL: $test_cg left behind"; exit 1; }
+out="$("$bin" 2>&1)" || { echo "$out" | tail -n 30; exit 1; }
+echo "$out" | tail -n 4
+# Skipped root cases must not pass silently: every `test "live root:` case
+# prints a marker when it finishes.
+want="$(grep -c '^test "live root:' "$repo/src/cgroup/live_test.zig")"
+got="$(echo "$out" | grep -o 'c2-root-case ok: [a-z0-9-]*' | sort -u | wc -l || true)"
+echo "ran $got root cases (want $want)"
+[[ "$got" -eq "$want" && "$want" -gt 0 ]] || { echo "FAIL: root cases skipped or missing"; exit 1; }
+for d in /sys/fs/cgroup/pelican-test-c2*; do
+  [[ ! -e "$d" ]] || { echo "FAIL: $d left behind"; exit 1; }
+done
 
 if ! command -v setpriv >/dev/null || ! command -v systemd-run >/dev/null || ! command -v useradd >/dev/null; then
   echo "SKIP rootless: missing setpriv/systemd-run/useradd"; exit 0
