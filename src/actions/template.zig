@@ -88,27 +88,120 @@ fn parseExpr(arena: std.mem.Allocator, expr: []const u8) CompileError!Segment {
 pub fn render(arena: std.mem.Allocator, tpl: Template, ev: *const events.Event, payload: ?std.json.Value) RenderError![]const u8 {
     if (tpl.literal) |l| return l;
     var out: std.Io.Writer.Allocating = .init(arena);
-    const w = &out.writer;
+    renderTo(&out.writer, tpl, ev, payload) catch |e| switch (e) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |x| return x,
+    };
+    return out.written();
+}
+
+/// Render `tpl` by appending to `w`. error.WriteFailed comes from the writer
+/// (out of memory, or a `Bounded` writer at its limit).
+pub fn renderTo(w: *std.Io.Writer, tpl: Template, ev: *const events.Event, payload: ?std.json.Value) (RenderError || error{WriteFailed})!void {
     for (tpl.segs) |seg| switch (seg) {
-        .lit => |l| w.writeAll(l) catch return error.OutOfMemory,
-        .topic => w.writeAll(ev.topic) catch return error.OutOfMemory,
-        .source => w.writeAll(ev.source) catch return error.OutOfMemory,
-        .id => w.print("{d}", .{ev.id}) catch return error.OutOfMemory,
+        .lit => |l| try w.writeAll(l),
+        .topic => try w.writeAll(ev.topic),
+        .source => try w.writeAll(ev.source),
+        .id => try w.print("{d}", .{ev.id}),
         .payload => |path| {
             var v = payload orelse return error.InvalidPayload;
             for (path) |k| v = try step(v, k);
             switch (v) {
                 .null => return error.MissingField,
-                .string => |s| w.writeAll(s) catch return error.OutOfMemory,
-                .number_string => |s| w.writeAll(s) catch return error.OutOfMemory,
-                .integer => |n| w.print("{d}", .{n}) catch return error.OutOfMemory,
-                .float => |f| w.print("{d}", .{f}) catch return error.OutOfMemory,
-                .bool => |b| w.writeAll(if (b) "true" else "false") catch return error.OutOfMemory,
-                .array, .object => std.json.Stringify.value(v, .{}, w) catch return error.OutOfMemory,
+                .string => |s| try w.writeAll(s),
+                .number_string => |s| try w.writeAll(s),
+                .integer => |n| try w.print("{d}", .{n}),
+                .float => |f| try w.print("{d}", .{f}),
+                .bool => |b| try w.writeAll(if (b) "true" else "false"),
+                .array, .object => try std.json.Stringify.value(v, .{}, w),
             }
         },
     };
-    return out.written();
+}
+
+/// Growable byte buffer behind a `std.Io.Writer` that refuses to hold more
+/// than `limit` bytes: a write that would pass it fails (error.WriteFailed)
+/// with `over` set, before anything past the limit is allocated or copied.
+/// Capacity never exceeds `limit`, so memory is bounded by it. Reuse with
+/// `reset`; free with `deinit`.
+pub const Bounded = struct {
+    gpa: std.mem.Allocator,
+    mem: []u8 = &.{},
+    limit: usize,
+    over: bool = false,
+    oom: bool = false,
+    writer: std.Io.Writer,
+
+    const vtable: std.Io.Writer.VTable = .{ .drain = drain };
+
+    pub fn init(gpa: std.mem.Allocator, limit: usize) Bounded {
+        return .{ .gpa = gpa, .limit = limit, .writer = .{ .buffer = &.{}, .vtable = &vtable } };
+    }
+
+    pub fn deinit(self: *Bounded) void {
+        self.gpa.free(self.mem);
+        self.* = undefined;
+    }
+
+    /// Empty the buffer (capacity kept, but never visible past `limit`).
+    pub fn reset(self: *Bounded, limit: usize) void {
+        self.limit = limit;
+        self.over = false;
+        self.oom = false;
+        self.writer.end = 0;
+        self.writer.buffer = self.mem[0..@min(self.mem.len, limit)];
+    }
+
+    pub fn written(self: *const Bounded) []u8 {
+        return self.writer.buffer[0..self.writer.end];
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Bounded = @fieldParentPtr("writer", w);
+        const pattern = data[data.len - 1];
+        var total: usize = 0;
+        for (data[0 .. data.len - 1]) |d| total +|= d.len;
+        total +|= pattern.len *| splat;
+        const need = w.end +| total;
+        if (need > self.limit) {
+            self.over = true;
+            return error.WriteFailed;
+        }
+        if (need > self.mem.len) {
+            const want = @min(self.limit, @max(need, self.mem.len *| 2, 256));
+            self.mem = self.gpa.realloc(self.mem, want) catch {
+                self.oom = true;
+                return error.WriteFailed;
+            };
+        }
+        w.buffer = self.mem[0..@min(self.mem.len, self.limit)];
+        for (data[0 .. data.len - 1]) |d| {
+            @memcpy(w.buffer[w.end..][0..d.len], d);
+            w.end += d.len;
+        }
+        for (0..splat) |_| {
+            @memcpy(w.buffer[w.end..][0..pattern.len], pattern);
+            w.end += pattern.len;
+        }
+        return total;
+    }
+};
+
+test "Bounded: stops at the limit without allocating past it" {
+    var b = Bounded.init(testing.allocator, 10);
+    defer b.deinit();
+    try b.writer.writeAll("12345");
+    try b.writer.writeAll("67890");
+    try testing.expectEqualStrings("1234567890", b.written());
+    try testing.expectError(error.WriteFailed, b.writer.writeAll("x"));
+    try testing.expect(b.over);
+    try testing.expect(b.mem.len <= 10);
+    b.reset(4);
+    try testing.expectError(error.WriteFailed, b.writer.writeAll("12345"));
+    try testing.expectEqual(@as(usize, 0), b.written().len);
+    b.reset(100);
+    try b.writer.splatByteAll('a', 50);
+    try testing.expectEqual(@as(usize, 50), b.written().len);
 }
 
 fn step(v: std.json.Value, key: []const u8) RenderError!std.json.Value {

@@ -188,6 +188,15 @@ pub const Dispatcher = struct {
         var payload_err: ?template.RenderError = null;
         var plans: std.ArrayList(Plan) = .empty;
         var rendered: usize = 0;
+        // Per-rule scratch, bounded by the budget still left for this event.
+        // A rule is rendered here first and copied into `arena` only once it
+        // fits, so a rejected rule costs at most the remaining budget, once,
+        // and its bytes are discarded by the next `reset`.
+        const gpa = self.arena.child_allocator;
+        var scratch = template.Bounded.init(gpa, 0);
+        defer scratch.deinit();
+        var ends: std.ArrayList(usize) = .empty;
+        defer ends.deinit(gpa);
         for (idxs) |i| {
             const r = &self.rules[i];
             const c = self.compiled[i];
@@ -197,25 +206,15 @@ pub const Dispatcher = struct {
                     break :blk null;
                 };
             }
-            const argv = renderArgv(arena, c, &ev, payload, payload_err) catch |e| switch (e) {
+            const remaining = self.max_rendered_bytes -| rendered;
+            const argv = renderArgv(arena, gpa, c, &ev, payload, payload_err, &scratch, &ends, remaining) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     if (failures) |f| try f.append(arena, .{ .action = r.name, .err = e });
                     continue;
                 },
             };
-            var size: usize = 0;
-            var nul = false;
-            for (argv) |a| {
-                size +|= a.len + 1;
-                nul = nul or std.mem.indexOfScalar(u8, a, 0) != null;
-            }
-            const why: ?FailReason = if (nul) error.NulByte else if (rendered +| size > self.max_rendered_bytes) error.EventTooLarge else null;
-            if (why) |e| {
-                if (failures) |f| try f.append(arena, .{ .action = r.name, .err = e });
-                continue;
-            }
-            rendered += size;
+            rendered += scratch.written().len + argv.len;
             try plans.append(arena, .{
                 .action = r,
                 .instance = r.instance,
@@ -243,10 +242,40 @@ pub const Dispatcher = struct {
         return plans.items;
     }
 
-    fn renderArgv(arena: std.mem.Allocator, c: Compiled, ev: *const events.Event, payload: ?std.json.Value, perr: ?template.RenderError) template.RenderError![]const []const u8 {
+    /// Render one rule's argv into `scratch` (each argument costs len + 1
+    /// against `budget`); the writer stops with EventTooLarge as soon as the
+    /// budget is reached. On success the bytes are copied into `arena`.
+    fn renderArgv(
+        arena: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        c: Compiled,
+        ev: *const events.Event,
+        payload: ?std.json.Value,
+        perr: ?template.RenderError,
+        scratch: *template.Bounded,
+        ends: *std.ArrayList(usize),
+        budget: usize,
+    ) FailReason![]const []const u8 {
         if (c.uses_payload) if (perr) |e| return e;
+        if (budget < c.argv.len) return error.EventTooLarge;
+        scratch.reset(budget - c.argv.len);
+        ends.clearRetainingCapacity();
+        for (c.argv) |t| {
+            template.renderTo(&scratch.writer, t, ev, payload) catch |e| switch (e) {
+                error.WriteFailed => return if (scratch.oom) error.OutOfMemory else error.EventTooLarge,
+                else => |x| return x,
+            };
+            try ends.append(gpa, scratch.writer.end);
+        }
+        const bytes = scratch.written();
+        if (std.mem.indexOfScalar(u8, bytes, 0) != null) return error.NulByte;
+        const copy = try arena.dupe(u8, bytes);
         const argv = try arena.alloc([]const u8, c.argv.len);
-        for (c.argv, argv) |t, *out| out.* = try template.render(arena, t, ev, payload);
+        var start: usize = 0;
+        for (argv, ends.items) |*a, end| {
+            a.* = copy[start..end];
+            start = end;
+        }
         return argv;
     }
 
@@ -766,6 +795,81 @@ test "rendered bytes per event are capped across rules" {
     try testing.expectEqual(@as(usize, 1), fails.items.len);
     try testing.expectEqual(@as(FailReason, error.EventTooLarge), fails.items[0].err);
     try testing.expectEqual(default_max_rendered_bytes, (Dispatcher{ .rules = &.{}, .arena = undefined }).max_rendered_bytes);
+}
+
+/// Test allocator wrapper that records live and peak bytes.
+const Counting = struct {
+    child: std.mem.Allocator,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(self: *Counting) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn add(self: *Counting, n: usize) void {
+        self.live += n;
+        self.peak = @max(self.peak, self.live);
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawAlloc(len, al, ra) orelse return null;
+        self.add(len);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        if (!self.child.rawResize(m, al, n, ra)) return false;
+        self.live -= m.len;
+        self.add(n);
+        return true;
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        const p = self.child.rawRemap(m, al, n, ra) orelse return null;
+        self.live -= m.len;
+        self.add(n);
+        return p;
+    }
+    fn free(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const self: *Counting = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, al, ra);
+        self.live -= m.len;
+    }
+};
+
+test "fix2: 1000 rules each rendering 1 MiB keep peak memory under the cap" {
+    const cap = default_max_rendered_bytes;
+    // 16 x 64 KiB substitutions = 1 MiB per rule: every one is over the cap.
+    const big_cmd = [_][]const u8{ "run", "--" } ++ [_][]const u8{"${event.payload.s}"} ** 16;
+    var rules: [1001]config.Action = undefined;
+    for (rules[0..1000]) |*r| r.* = .{ .name = "big", .on = "a", .instance = "i", .command = &big_cmd };
+    rules[1000] = .{ .name = "small", .on = "a", .instance = "i", .command = &.{ "run", "--", "${event.id}" } };
+    var gpa_count: Counting = .{ .child = testing.allocator };
+    var d = try Dispatcher.init(gpa_count.allocator(), &rules);
+    defer d.deinit(testing.allocator);
+    const s = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(s);
+    @memset(s, 'x');
+    const payload = try std.fmt.allocPrint(testing.allocator, "{{\"s\":\"{s}\"}}", .{s});
+    defer testing.allocator.free(payload);
+    var arena_count: Counting = .{ .child = testing.allocator };
+    var a = std.heap.ArenaAllocator.init(arena_count.allocator());
+    defer a.deinit();
+    const ar = a.allocator();
+    var fails: std.ArrayList(Failure) = .empty;
+    const gpa_base = gpa_count.live;
+    gpa_count.peak = gpa_base;
+    const plans = try d.matchReport(ar, .{ .topic = "a", .id = 7, .payload = payload }, &fails);
+    // The small rule after 1000 rejected ones still fits.
+    try testing.expectEqual(@as(usize, 1), plans.len);
+    try testing.expectEqualStrings("7", plans[0].command[2]);
+    try testing.expectEqual(@as(usize, 1000), fails.items.len);
+    for (fails.items) |f| try testing.expectEqual(@as(FailReason, error.EventTooLarge), f.err);
+    // Arena: payload parse + bookkeeping only, no rejected renders.
+    try testing.expect(arena_count.peak < cap);
+    // Scratch: one buffer, never past the remaining budget.
+    try testing.expect(gpa_count.peak - gpa_base <= cap + 64 * 1024);
+    try testing.expectEqual(gpa_base, gpa_count.live);
 }
 
 test "router: a sink re-entering the router does not reset the outer arena" {
