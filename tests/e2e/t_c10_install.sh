@@ -66,6 +66,49 @@ inst --prefix "$R" --no-systemd
 [[ -z "$(find "$R" -name '.pelican.*')" ]] || fail "temp files left: $(find "$R" -name '.pelican.*')"
 rm -rf "$R" "$T/prefixln"
 
+# ---- 1c. uninstall removes only what the record lists ----
+R="$T/rootrec" O="$T/outside"
+st="$R/var/lib/pelican/.install-state"
+# A directory that existed before the install is never rmdir'd, even empty.
+mkdir -p "$R/usr/local/bin" "$R/etc/systemd/system"
+inst --prefix "$R" --no-systemd
+inst --prefix "$R" --uninstall --purge
+[[ -d "$R/usr/local/bin" && -d "$R/etc/systemd/system" ]] || fail "purge removed directories it did not create"
+[[ ! -e "$R/var/lib/pelican" && ! -e "$R/usr/local/bin/pelican" ]] || fail "purge left its own files: $(left "$R")"
+# No record: list, refuse without --force; --force removes only known files.
+echo foreign >"$R/usr/local/bin/pelican"; mkdir -p "$R/var/lib/pelican/keep"
+noun() { if sh "$T/pkg/install.sh" "$@" >"$T/log" 2>&1; then fail "install.sh $* should have refused"; fi; }
+noun --prefix "$R" --uninstall
+grep -qF "$R/usr/local/bin/pelican" "$T/log" || fail "no-record uninstall did not list what it would remove"
+[[ -e "$R/usr/local/bin/pelican" ]] || fail "no-record uninstall removed a file without --force"
+inst --prefix "$R" --uninstall --force
+[[ ! -e "$R/usr/local/bin/pelican" && -d "$R/var/lib/pelican/keep" ]] || fail "--force: wrong removals: $(left "$R")"
+rm -rf "$R"
+# A tampered record is refused and nothing outside is touched.
+mkdir -p "$O"; echo keep >"$O/victim"
+for bad in "file $O/victim" "dir $O" "dir $T" "dir /" "dir $R/var/lib/pelican/../../.." "file relative/path" "rm -rf /"; do
+  inst --prefix "$R" --no-systemd
+  echo "$bad" >>"$st"
+  noun --prefix "$R" --uninstall --purge
+  grep -q 'refusing install record' "$T/log" || fail "tampered record ($bad) not refused: $(cat "$T/log")"
+  [[ -f "$O/victim" && -x "$R/usr/local/bin/pelican" ]] || fail "tampered record ($bad) removed files"
+  rm -rf "$R"
+done
+inst --prefix "$R" --no-systemd
+chmod 0666 "$st"
+noun --prefix "$R" --uninstall
+grep -q 'group or other writable' "$T/log" || fail "writable record not refused"
+chmod 0644 "$st"; chown 65534 "$st"
+noun --prefix "$R" --uninstall
+grep -q 'not owned by uid' "$T/log" || fail "foreign-owned record not refused"
+rm -rf "$R"
+# --purge never follows a symlinked data dir.
+inst --prefix "$R" --no-systemd
+mv "$R/var/lib/pelican" "$O/data"; ln -s "$O/data" "$R/var/lib/pelican"
+noun --prefix "$R" --uninstall --purge
+[[ -f "$O/data/.install-state" ]] || fail "purge followed a symlinked data dir"
+rm -rf "$R" "$O"
+
 # ---- 2. root, staged, with units and the AppArmor profile ----
 # The prefix has a space, & and % in it: units and profile must still be valid.
 R="$T/root 2&x%y"

@@ -33,10 +33,12 @@ Options:
   --apparmor-userns  root only, opt-in: install an AppArmor profile that lets
                      the pelican binary create user namespaces, so rootless
                      users get the full isolation rung (see the note it prints)
-  --uninstall        remove what this script installed; keeps data and a
-                     config you edited
-  --purge            with --uninstall: also remove data, config and the
-                     pelican group
+  --uninstall        remove only what <data dir>/.install-state records; keeps
+                     data and a config you edited
+  --purge            with --uninstall: also remove the data dir, config and
+                     pelican group, if this script created them
+  --force            with --uninstall and no install record: remove the
+                     known files anyway (it lists them first without --force)
   -h, --help         show this help
 
 Root:  /usr/local/bin/pelican, /etc/pelican/pelican.toml, /var/lib/pelican,
@@ -47,7 +49,7 @@ EOF
 }
 
 # ---- arguments ----
-PREFIX= SRC_BIN= START=0 SYSTEMD=1 APPARMOR=0 UNINSTALL=0 PURGE=0
+PREFIX= SRC_BIN= START=0 SYSTEMD=1 APPARMOR=0 UNINSTALL=0 PURGE=0 FORCE=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; PREFIX=$2; shift ;;
@@ -59,6 +61,7 @@ while [ $# -gt 0 ]; do
 	--apparmor-userns) APPARMOR=1 ;;
 	--uninstall) UNINSTALL=1 ;;
 	--purge) PURGE=1 ;;
+	--force) FORCE=1 ;;
 	-h | --help) usage; exit 0 ;;
 	*) printf '%s: error: unknown option %s\n\n' "$PROG" "$1" >&2; usage >&2; exit 64 ;;
 	esac
@@ -141,6 +144,9 @@ NEWDIRS=
 mkd() {
 	no_links "$1"
 	[ -d "$1" ] && return 0
+	if [ "$STAGED" = 1 ]; then
+		case "$1/" in "$PREFIX"/*) ;; *) die "the parent of --prefix $PREFIX does not exist" ;; esac
+	fi
 	mkd "$(dirname "$1")"
 	mkdir -m 0755 "$1"
 	if [ "$MODE" = root ]; then chown 0:0 "$1"; fi
@@ -165,7 +171,67 @@ put() {
 
 sum() { cksum <"$1" | awk '{print $1 "-" $2}'; }
 
+# ok_dir DIR: DIR is one of our directories or a parent of one, inside the
+# expected root: the prefix (staged), below HOME or the XDG base dirs (user),
+# or at least two levels deep (root: /usr/local, never /usr or /).
+ok_dir() {
+	known=0
+	for k in "$BINDIR" "$CONFDIR" "$DATADIR" "$UNITDIR" ${AAFILE:+"$(dirname "$AAFILE")"}; do
+		case "$k/" in "$1"/*) known=1 ;; esac
+	done
+	[ "$known" = 1 ] || return 1
+	if [ "$STAGED" = 1 ]; then
+		case "$1/" in "$PREFIX"/*) return 0 ;; esac
+	elif [ "$MODE" = root ]; then
+		case "$1" in /*/*) return 0 ;; esac
+	else
+		case "$1" in "$HOME"/* | "$cfg" | "$cfg"/* | "$dat" | "$dat"/*) return 0 ;; esac
+	fi
+	return 1
+}
+
+# state_check: the record decides what --uninstall deletes, so trust it only
+# if it is a regular file owned by us, not group/other-writable, and every
+# path in it is one this script could have created.
+STATE_OK=0
+state_check() {
+	[ "$STATE_OK" = 1 ] && return 0
+	no_links "$STATE"
+	[ -f "$STATE" ] || return 0
+	[ "$(stat -c %u "$STATE")" = "$(id -u)" ] || die "refusing install record $STATE: not owned by uid $(id -u)"
+	case "$(stat -c %A "$STATE")" in
+	?????w???? | ????????w?) die "refusing install record $STATE: group or other writable" ;;
+	esac
+	while IFS= read -r line; do
+		key=${line%% *} val=${line#* }
+		case "$key" in
+		"" | "#"*) continue ;;
+		file | dir) ;;
+		config_sum | group_created | version) continue ;;
+		*) die "refusing install record $STATE: unknown line: $line" ;;
+		esac
+		case "$val" in
+		/*) ;;
+		*) die "refusing install record $STATE: not an absolute path: $val" ;;
+		esac
+		case "$val/" in
+		*/../* | */./* | *//*) die "refusing install record $STATE: . or .. in $val" ;;
+		esac
+		if [ "$key" = file ]; then
+			case "$val" in
+			"$BIN" | "$CONF" | "$UNIT") ;;
+			*) [ -n "$AAFILE" ] && [ "$val" = "$AAFILE" ] ||
+				die "refusing install record $STATE: unexpected file $val" ;;
+			esac
+		else
+			ok_dir "$val" || die "refusing install record $STATE: unexpected directory $val"
+		fi
+	done <"$STATE"
+	STATE_OK=1
+}
+
 state_get() { # state_get KEY -> values, one per line
+	state_check
 	[ -f "$STATE" ] || return 0
 	awk -v k="$1" '$1 == k { sub(/^[^ ]+ /, ""); print }' "$STATE"
 }
@@ -199,22 +265,79 @@ $PROG:   ~/.local/bin gets no exception; rootless users must run $BIN.
 EOF
 }
 
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/pelican-install.XXXXXX") || die "cannot create a temp dir"
+trap 'if [ -n "$TMPF" ]; then rm -f "$TMPF"; fi; rm -rf "$WORK"' EXIT
+UNIT_TMP=$WORK/unit
+
 # ---- uninstall ----
 RC=0
+# rm_recorded FILE: remove a file the state says we installed, unless it has
+# since become something else.
+rm_recorded() {
+	if [ -L "$1" ]; then
+		warn "not removing $1: it is now a symbolic link"
+	elif [ -f "$1" ]; then
+		rm -f "$1"
+		say "removed $1"
+	elif [ -e "$1" ]; then
+		warn "not removing $1: it is not a regular file"
+	fi
+}
+
+# purge_data: rm -rf the data dir only if it is exactly the expected path,
+# a real directory on the same filesystem as its parent, and not /.
+purge_data() {
+	[ -e "$DATADIR" ] || [ -L "$DATADIR" ] || return 0
+	[ ! -L "$DATADIR" ] || die "refusing to purge $DATADIR: it is a symbolic link"
+	[ -d "$DATADIR" ] || die "refusing to purge $DATADIR: not a directory"
+	parent=$(dirname "$DATADIR")
+	real=$(realpath "$DATADIR") || die "cannot resolve $DATADIR"
+	want=$(realpath "$parent")/pelican || die "cannot resolve $parent"
+	[ "$real" = "$want" ] && [ "$real" != / ] && [ "${real##*/}" = pelican ] ||
+		die "refusing to purge $DATADIR: resolves to $real, expected $want"
+	[ "$(stat -c %d "$real")" = "$(stat -c %d "$parent")" ] ||
+		die "refusing to purge $DATADIR: it is a mount point (other filesystem than $parent)"
+	if rm --help 2>&1 | grep -q one-file-system; then
+		rm -rf --one-file-system "$real"
+	else
+		rm -rf "$real"
+	fi
+	say "removed $DATADIR"
+}
+
 if [ "$UNINSTALL" = 1 ]; then
 	[ "$STAGED" = 1 ] && say "staged uninstall under $PREFIX"
-	# Read the state first: --purge deletes it with the data dir.
-	dirs=$(state_get dir)
-	config_sum=$(state_get config_sum)
-	group_created=$(state_get group_created)
-	if [ "$STAGED" = 0 ] && [ -f "$UNIT" ]; then
+	state_check
+	if [ -f "$STATE" ]; then
+		# Read the state first: --purge deletes it with the data dir.
+		files=$(state_get file)
+		dirs=$(state_get dir)
+		config_sum=$(state_get config_sum)
+		group_created=$(state_get group_created)
+	else
+		# No record: remove only the known files, and only when told to.
+		files= dirs= config_sum= group_created=
+		for f in "$BIN" "$UNIT" ${AAFILE:+"$AAFILE"}; do
+			if [ -e "$f" ] || [ -L "$f" ]; then files="$files$f$NL"; fi
+		done
+		[ "$PURGE" = 1 ] && [ -d "$DATADIR" ] && dirs=$DATADIR
+		if [ "$FORCE" = 0 ]; then
+			say "no install record at $STATE; would remove:"
+			printf '%s\n%s\n' "$files" "$dirs" | awk 'NF { print "    " $0 }'
+			die "re-run with --force to remove these"
+		fi
+		warn "no install record; --force: removing the files listed above"
+	fi
+	recorded() { printf '%s\n' "$files" | grep -qxF "$1"; }
+
+	if [ "$STAGED" = 0 ] && recorded "$UNIT" && [ -f "$UNIT" ]; then
 		if [ "$MODE" = root ] && have_systemd_system; then
-			systemctl disable --now pelican.service >/dev/null 2>&1 || true
+			systemctl disable --now pelican.service >/dev/null 2>&1 || warn "could not stop pelican.service"
 		elif [ "$MODE" = user ] && have_user_bus; then
-			systemctl --user disable --now pelican.service >/dev/null 2>&1 || true
+			systemctl --user disable --now pelican.service >/dev/null 2>&1 || warn "could not stop the pelican user unit"
 		fi
 	fi
-	if [ -n "$AAFILE" ] && [ -f "$AAFILE" ]; then
+	if [ -n "$AAFILE" ] && recorded "$AAFILE" && [ -f "$AAFILE" ] && [ ! -L "$AAFILE" ]; then
 		if [ "$STAGED" = 0 ] && command -v apparmor_parser >/dev/null 2>&1; then
 			# Unload only a loaded profile, and report a failed unload.
 			if grep -q '^pelican (' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
@@ -222,36 +345,52 @@ if [ "$UNINSTALL" = 1 ]; then
 					{ warn "could not unload AppArmor profile pelican; it stays active until reboot (apparmor_parser -R $AAFILE)"; RC=1; }
 			fi
 		fi
-		rm -f "$AAFILE"
-		say "removed $AAFILE"
 	fi
-	for f in "$BIN" "$UNIT"; do
-		if [ -e "$f" ]; then rm -f "$f"; say "removed $f"; fi
+	for f in "$BIN" "$UNIT" ${AAFILE:+"$AAFILE"}; do
+		if recorded "$f"; then rm_recorded "$f"; fi
 	done
 	if [ "$STAGED" = 0 ] && [ "$MODE" = root ] && have_systemd_system; then
 		systemctl daemon-reload >/dev/null 2>&1 || true
 	elif [ "$STAGED" = 0 ] && [ "$MODE" = user ] && have_user_bus; then
 		systemctl --user daemon-reload >/dev/null 2>&1 || true
 	fi
-	if [ -f "$CONF" ]; then
-		if [ "$PURGE" = 1 ] || [ "$config_sum" = "$(sum "$CONF")" ]; then
-			rm -f "$CONF"
-			say "removed $CONF"
+	conf_kept=0
+	if recorded "$CONF" && { [ -e "$CONF" ] || [ -L "$CONF" ]; }; then
+		if [ ! -L "$CONF" ] && { [ "$PURGE" = 1 ] || [ "$config_sum" = "$(sum "$CONF")" ]; }; then
+			rm_recorded "$CONF"
 		else
+			conf_kept=1
 			say "kept $CONF (changed since install; --purge removes it)"
 		fi
+	elif [ -e "$CONF" ]; then
+		say "kept $CONF (not installed by this script)"
 	fi
 	if [ "$PURGE" = 1 ]; then
-		case "$DATADIR" in
-		*/pelican) rm -rf "$DATADIR"; say "removed $DATADIR" ;;
-		*) die "refusing to remove unexpected data dir $DATADIR" ;;
-		esac
-	else
-		[ -d "$DATADIR" ] && say "kept data in $DATADIR (--purge removes it)"
+		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then
+			purge_data
+		elif [ -d "$DATADIR" ]; then
+			say "kept $DATADIR (not created by this script)"
+		fi
+	elif [ -d "$DATADIR" ] && [ -f "$STATE" ]; then
+		# Rewrite the record to what is left, so a later uninstall never
+		# removes files someone else put at the same paths.
+		{
+			printf '# pelican install state; read by install.sh --uninstall\n'
+			printf '%s\n' "$dirs" | while IFS= read -r d; do
+				if [ -n "$d" ] && [ -d "$d" ]; then printf 'dir %s\n' "$d"; fi
+			done
+			if [ "$conf_kept" = 1 ]; then printf 'file %s\nconfig_sum %s\n' "$CONF" "$config_sum"; fi
+			if [ "$group_created" = 1 ]; then printf 'group_created 1\n'; fi
+		} >"$WORK/state"
+		put "$WORK/state" "$STATE" 0644
+		say "kept data in $DATADIR (--purge removes it)"
 	fi
-	# Remove directories this script created, deepest first, if empty.
+	# Remove only directories this script recorded creating, deepest first,
+	# and only if empty.
 	printf '%s\n' "$dirs" | awk 'NF { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- |
-		while IFS= read -r d; do rmdir "$d" 2>/dev/null || true; done
+		while IFS= read -r d; do
+			if [ -d "$d" ] && [ ! -L "$d" ]; then rmdir "$d" 2>/dev/null || true; fi
+		done
 	if [ "$PURGE" = 1 ] && [ "$STAGED" = 0 ] && [ "$MODE" = root ] && [ "$group_created" = 1 ]; then
 		if command -v groupdel >/dev/null 2>&1; then groupdel pelican || true; else delgroup pelican || true; fi
 		say "removed group pelican"
@@ -281,10 +420,10 @@ else
 	say "$MODE install of $VERSION"
 fi
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/pelican-install.XXXXXX") || die "cannot create a temp dir"
-trap 'if [ -n "$TMPF" ]; then rm -f "$TMPF"; fi; rm -rf "$WORK"' EXIT
-UNIT_TMP=$WORK/unit
+state_check
 OLD_DIRS=$(state_get dir)
+OLD_FILES=$(state_get file)
+NEWFILES=
 CONFIG_SUM=$(state_get config_sum)
 GROUP_CREATED=$(state_get group_created)
 
@@ -300,6 +439,7 @@ if [ "$MODE" = root ] && [ -f "$BIN" ] && [ ! -L "$BIN" ]; then
 	esac
 fi
 put "$SRC_BIN" "$BIN" "$BIN_MODE" "$BIN_GID"
+NEWFILES="$NEWFILES$BIN$NL"
 say "installed $BIN"
 
 mkd "$CONFDIR"
@@ -313,6 +453,7 @@ elif [ -e "$CONF" ]; then
 	fi
 else
 	put "$HERE/pelican.toml" "$CONF" 0644
+	NEWFILES="$NEWFILES$CONF$NL"
 	CONFIG_SUM=$(sum "$CONF")
 	say "installed $CONF"
 fi
@@ -352,6 +493,7 @@ if [ "$SYSTEMD" = 1 ]; then
 			{ print }' "$HERE/$UNIT_SRC" >"$UNIT_TMP"
 		grep -q '^ExecStart="' "$UNIT_TMP" || die "$HERE/$UNIT_SRC has no ExecStart line"
 		put "$UNIT_TMP" "$UNIT" 0644
+		NEWFILES="$NEWFILES$UNIT$NL"
 		UNIT_INSTALLED=1
 		say "installed $UNIT"
 	elif [ "$MODE" = user ]; then
@@ -369,6 +511,7 @@ if [ "$APPARMOR" = 1 ]; then
 	# AppArmor attaches by the resolved path of the executable.
 	REAL_BIN=$(realpath "$BIN" 2>/dev/null || readlink -f "$BIN" 2>/dev/null || printf '%s' "$BIN")
 	AA_BIN=$(printf '%s' "$REAL_BIN" | sed 's/[][\\"*?{}^]/\\&/g')
+	NEWFILES="$NEWFILES$AAFILE$NL"
 	put - "$AAFILE" 0644 <<EOF
 # Installed by pelican install.sh --apparmor-userns. Lets the pelican binary
 # create user namespaces under kernel.apparmor_restrict_unprivileged_userns=1.
@@ -395,6 +538,11 @@ fi
 state_body() {
 	printf '# pelican install state; read by install.sh --uninstall\n'
 	printf '%s\n%s\n' "$OLD_DIRS" "$NEWDIRS" | awk 'NF && !seen[$0]++ { print "dir " $0 }'
+	# Files from earlier runs stay recorded while they still exist.
+	printf '%s\n' "$OLD_FILES" | while IFS= read -r f; do
+		if [ -n "$f" ] && { [ -e "$f" ] || [ -L "$f" ]; }; then printf '%s\n' "$f"; fi
+	done >"$WORK/oldfiles"
+	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
 	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
 	[ "$GROUP_CREATED" = 1 ] && printf 'group_created 1\n'
 	printf 'version %s\n' "$VERSION"
