@@ -64,6 +64,15 @@ pub const Diag = struct {
 
 pub const Error = error{ OutOfMemory, InvalidConfig };
 
+/// Limits that keep key handling linear: parts per full path (table path +
+/// key path) and bytes per part.
+pub const max_key_depth = 16;
+pub const max_key_len = 256;
+
+fn depth(path: []const u8) usize {
+    return if (path.len == 0) 0 else std.mem.count(u8, path, ".") + 1;
+}
+
 pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) Error!Doc {
     var p: Parser = .{ .arena = arena, .text = text, .diag = diag };
     return p.run();
@@ -189,6 +198,7 @@ const Parser = struct {
             const v = try p.value();
             const ve = p.i;
             try p.endOfLine("value");
+            if (depth(cur) + depth(key) > max_key_depth) return p.failAt(kl, kc, "key has more than {d} parts including its table [{s}]", .{ max_key_depth, cur });
             const full = if (cur.len == 0) key else try std.fmt.allocPrint(p.arena, "{s}.{s}", .{ cur, key });
             if (p.values.contains(full)) return p.failAt(kl, kc, "duplicate key '{s}'", .{full});
             if (p.table_set.contains(full)) return p.failAt(kl, kc, "key '{s}' redefines a table", .{full});
@@ -215,8 +225,10 @@ const Parser = struct {
         var nseg: usize = 0;
         while (true) {
             const sc = p.col();
+            if (nseg == max_key_depth) return p.fail("key has more than {d} parts", .{max_key_depth});
             const seg = try p.keySeg();
             if (seg.len == 0) return p.failAt(p.line, sc, "empty key (\"\") is not supported", .{});
+            if (seg.len > max_key_len) return p.failAt(p.line, sc, "key part longer than {d} bytes", .{max_key_len});
             if (std.mem.indexOfScalar(u8, seg, '.') != null) return p.fail("keys containing '.' are not supported", .{});
             if (nseg > 0) try out.append(p.arena, '.');
             try out.appendSlice(p.arena, seg);
@@ -608,4 +620,25 @@ test "empty key segments are rejected, never folded into another path" {
     try expectFail("a.\"\" = 1\n", 1, 3, "empty key");
     try expectFail("[\"\"]\n", 1, 2, "empty key");
     try expectFail("[\"\".security]\nnetwork = \"allow\"\n", 1, 2, "empty key");
+}
+
+test "key depth and length are capped: a 100k-segment key fails fast" {
+    const n = 100_000;
+    const huge = try t.allocator.alloc(u8, n * 2 + 4);
+    defer t.allocator.free(huge);
+    for (0..n) |k| {
+        huge[2 * k] = 'a';
+        huge[2 * k + 1] = '.';
+    }
+    @memcpy(huge[2 * n - 1 ..][0..5], " = 1\n");
+    const t0 = std.Io.Clock.awake.now(t.io).toNanoseconds();
+    try expectFail(huge[0 .. 2 * n + 4], 1, 33, "more than 16 parts");
+    try t.expect(std.Io.Clock.awake.now(t.io).toNanoseconds() - t0 < std.time.ns_per_s);
+    // Header path + key path together count against the cap.
+    try expectFail("[a.b.c.d.e.f.g.h]\ni.j.k.l.m.n.o.p.q = 1\n", 2, 1, "more than 16 parts");
+    const long = "k" ** 300 ++ " = 1\n";
+    try expectFail(long, 1, 1, "longer than 256");
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    _ = try parseOk(a.allocator(), "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p = 1\n");
 }
