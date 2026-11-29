@@ -13,6 +13,12 @@ if [[ "$(id -u)" -ne 0 ]] || ! command -v useradd >/dev/null; then echo "skip: n
 if id "$user" >/dev/null 2>&1; then echo "skip: $user exists and is not ours"; exit 0; fi
 useradd --no-create-home --shell /usr/sbin/nologin "$user"
 created=1
-bash "$here/t_c1_config.sh" >/dev/null 2>&1 || true # expected to refuse; must not delete
+# Expected: t_c1_config.sh refuses with exit 1 and names the account it left alone.
+set +e
+out="$(bash "$here/t_c1_config.sh" 2>&1)"
+st=$?
+set -e
+[[ $st -eq 1 ]] || fail "t_c1_config.sh exit status $st, want 1: $out"
+grep -qF "FAIL: temp user $user already exists (not ours; left untouched)" <<<"$out" || fail "missing pre-existing-user diagnostic: $out"
 id "$user" >/dev/null 2>&1 || fail "t_c1_config.sh deleted a pre-existing user $user"
 echo ok
