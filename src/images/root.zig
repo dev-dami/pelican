@@ -14,6 +14,7 @@ const instance = @import("../instance/root.zig");
 pub const store = @import("store.zig");
 pub const builder = @import("builder.zig");
 pub const elf = @import("elf.zig");
+pub const fsx = @import("fsx.zig");
 
 pub const Bind = store.Bind;
 pub const Manifest = store.Manifest;
@@ -115,7 +116,16 @@ pub fn list(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) Error![]
     return out.items;
 }
 
-/// For isolation: ordered lower dirs (lowest first) plus read-only binds.
+/// For isolation. Contract (c3 owns the mounting):
+/// - `lower`: absolute layer dirs, bottom -> top (overlay `lowerdir=` takes
+///   them reversed, top first, colon separated). All are read-only.
+/// - `binds`: host paths to bind read-only over the assembled rootfs, in
+///   list order (parents before children). `file = true` binds a single
+///   file onto an empty file mountpoint the layer already has; otherwise
+///   the layer has the directory mountpoint. The list is complete: a
+///   rootfs is runnable only with every bind mounted (host images bind
+///   /usr etc.; node/python layers bind the interpreter, its lib dirs and
+///   stdlib/module dirs, including /usr/local layouts).
 pub fn layersFor(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8) Error!Layers {
     return store.layersFor(arena, io, data_dir, name);
 }
@@ -156,16 +166,19 @@ const usage =
     \\  list                                 images, kind, size, layers
     \\  inspect NAME                         manifest and resolved layers
     \\  rm NAME                              refuses while in use
+    \\env: PELICAN_IMAGE_BUDGET_MB=N  warn when the image store would exceed N MiB
     \\
 ;
 
 /// `pelican image <create|extend|list|inspect|rm> ...`.
+/// Without a daemon handle, rm checks instance metadata on disk
+/// (`<data_dir>/instances/*/meta.json`), so it is safe offline too.
 pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
-    return cmdWith(ctx, args, Users.none);
+    return cmdWith(ctx, args, null);
 }
 
-/// `cmd` with an explicit users source (tests, daemon).
-pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users: Users) anyerror!u8 {
+/// `cmd` with an explicit users source (tests, daemon); null = meta.json scan.
+pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!u8 {
     const a = ctx.arena;
     var data_dir: ?[]const u8 = null;
     var name: ?[]const u8 = null;
@@ -205,12 +218,22 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users: Users) anyerror!u8 {
     const rest = pos.items[1..];
     var opts: Options = .{};
     if (ctx.env.get("PATH")) |p| opts.path_env = p;
+    if (ctx.env.get("PELICAN_IMAGE_BUDGET_MB")) |b| {
+        const mb = std.fmt.parseInt(u64, b, 10) catch {
+            try ctx.err.print("pelican image: PELICAN_IMAGE_BUDGET_MB must be a whole number of MiB, got '{s}'\n", .{b});
+            return exit.usage;
+        };
+        opts.store_budget_bytes = std.math.mul(u64, mb, 1024 * 1024) catch std.math.maxInt(u64);
+    }
+    var meta_users: store.MetaUsers = .{ .io = ctx.io, .data_dir = dd };
+    const users = users_opt orelse meta_users.users();
     var diag: Diag = .{};
 
     if (std.mem.eql(u8, sub, "create")) {
         if (rest.len != 1) return usageErr(ctx, "create takes one base: minimal or host");
         const m = createWith(a, ctx.io, dd, rest[0], name orelse rest[0], opts, &diag) catch |e| return fail(ctx, &diag, e);
         try ctx.out.print("created {s} ({s}, {d} bytes)\n", .{ m.name, m.kind, m.size_bytes });
+        try warnDiag(ctx, &diag);
         return exit.ok;
     }
     if (std.mem.eql(u8, sub, "extend")) {
@@ -219,6 +242,7 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users: Users) anyerror!u8 {
         const n = name orelse try defaultExtendName(a, rest[0], withs.items);
         const m = builder.extend(a, ctx.io, dd, rest[0], n, withs.items, opts, &diag) catch |e| return fail(ctx, &diag, e);
         try ctx.out.print("created {s} (layer on {s}, {d} bytes, {d} binds)\n", .{ m.name, rest[0], m.size_bytes, m.binds.len });
+        try warnDiag(ctx, &diag);
         return exit.ok;
     }
     if (std.mem.eql(u8, sub, "list")) {
@@ -268,6 +292,10 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users: Users) anyerror!u8 {
     }
     try ctx.err.print("pelican image: unknown command '{s}'\n{s}", .{ sub, usage });
     return exit.usage;
+}
+
+fn warnDiag(ctx: *Ctx, diag: *const Diag) !void {
+    if (diag.warning()) |w| try ctx.err.print("pelican image: warning: {s}\n", .{w});
 }
 
 fn usageErr(ctx: *Ctx, msg: []const u8) !u8 {

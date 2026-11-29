@@ -286,3 +286,180 @@ test "dir: symlinks copied as inert links, setuid dropped, files read-only (revi
     const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, src, "suid" }), .{ .follow_symlinks = false });
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o555), s.permissions.toMode() & 0o7777);
 }
+
+fn covered(path: []const u8, binds: []const store.Bind) bool {
+    for (binds) |b| {
+        if (std.mem.eql(u8, b.dst, path)) return true;
+        if (!b.file and std.mem.startsWith(u8, path, b.dst) and path.len > b.dst.len and path[b.dst.len] == '/') return true;
+    }
+    return false;
+}
+
+/// Every runtime file the host interpreter loads must be reachable via a bind.
+fn expectRuntimeCovered(a: std.mem.Allocator, bin: []const u8, binds: []const store.Bind, extra: []const []const u8) !void {
+    const real = try Dir.cwd().realPathFileAlloc(io, bin, a);
+    try std.testing.expect(covered(real, binds));
+    var d: builder.Diag = .{};
+    for (try builder.resolveLibs(a, io, real, &builder.lib_dirs, &d)) |lib| {
+        const rdir = try Dir.cwd().realPathFileAlloc(io, std.fs.path.dirname(lib.path).?, a);
+        try std.testing.expect(covered(try std.fs.path.join(a, &.{ rdir, std.fs.path.basename(lib.path) }), binds));
+    }
+    for (extra) |e| try std.testing.expect(covered(e, binds));
+}
+
+fn hostOut(a: std.mem.Allocator, argv: []const []const u8) ?[]const u8 {
+    const r = std.process.run(a, io, .{ .argv = argv }) catch return null;
+    switch (r.term) {
+        .exited => |c| if (c != 0) return null,
+        else => return null,
+    }
+    return std.mem.trim(u8, r.stdout, " \n");
+}
+
+test "binds list is complete for host, python and node images (review #3)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    const host = try images.createWith(a, io, t.path, "host", "host", .{}, &d);
+    try std.testing.expect(covered("/usr/bin/env", host.binds));
+    for (host.binds) |b| try Dir.cwd().access(io, b.src, .{});
+    if (hostOut(a, &.{ "python3", "-I", "-c", "import os,sys;print(sys.executable);print(os.path.dirname(os.__file__))" })) |out| {
+        var it = std.mem.splitScalar(u8, out, '\n');
+        const exe = it.next().?;
+        const stdlib = it.next().?;
+        for ([_][]const u8{ "host", "minimal" }) |base| {
+            if (!store.exists(io, a, t.path, base)) {
+                if (!haveStaticBusybox()) continue;
+                _ = try images.createWith(a, io, t.path, base, base, .{}, &d);
+            }
+            const name = try std.fmt.allocPrint(a, "{s}-py", .{base});
+            _ = try builder.extend(a, io, t.path, base, name, &.{"python"}, .{}, &d);
+            const l = try images.layersFor(a, io, t.path, name);
+            try expectRuntimeCovered(a, exe, l.binds, &.{stdlib});
+        }
+    }
+    if (hostOut(a, &.{ "node", "-p", "process.execPath" })) |exe| if (haveStaticBusybox()) {
+        if (!store.exists(io, a, t.path, "minimal")) _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+        _ = try builder.extend(a, io, t.path, "minimal", "minimal-node", &.{"node"}, .{}, &d);
+        const l = try images.layersFor(a, io, t.path, "minimal-node");
+        try expectRuntimeCovered(a, exe, l.binds, &.{});
+    };
+}
+
+test "python under a /usr/local-style prefix binds that prefix's stdlib (review #3)" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    const host_py = Dir.cwd().realPathFileAlloc(io, "/usr/bin/python3", a) catch return error.SkipZigTest;
+    const pre = try std.fs.path.join(a, &.{ t.path, "local" });
+    const base = std.fs.path.basename(host_py);
+    try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ pre, "bin" }));
+    try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ pre, "lib", base }));
+    const exe = try std.fs.path.join(a, &.{ pre, "bin", base });
+    try Dir.cwd().copyFile(host_py, Dir.cwd(), exe, io, .{ .permissions = .fromMode(0o755) });
+    try Dir.cwd().symLink(io, base, try std.fs.path.join(a, &.{ pre, "bin", "python3" }), .{});
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    const m = try builder.extend(a, io, t.path, "minimal", "mpy", &.{"python"}, .{ .path_env = try std.fs.path.join(a, &.{ pre, "bin" }) }, &d);
+    try std.testing.expect(covered(exe, m.binds));
+    try std.testing.expect(covered(try std.fs.path.join(a, &.{ pre, "lib", base, "os.py" }), m.binds));
+}
+
+test "store: stale staging cleaned under the lock, publish never replaces (review #4/#6)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    const stale = try std.fs.path.join(a, &.{ t.path, "images", ".staging-ghost-1", "layer" });
+    try Dir.cwd().createDirPath(io, stale);
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "host", "host", .{}, &d);
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, try std.fs.path.join(a, &.{ t.path, "images", ".staging-ghost-1" }), .{}));
+    // A competing published image is never replaced.
+    const other = try std.fs.path.join(a, &.{ t.path, "other" });
+    try Dir.cwd().createDirPath(io, other);
+    const host_dir = try store.imageDir(a, t.path, "host");
+    try std.testing.expectError(error.Exists, images.fsx.renameNoReplace(other, host_dir));
+    try std.testing.expect(store.exists(io, a, t.path, "host"));
+    // A dir squatting on the final name (no manifest) is refused, not deleted.
+    const squat = try store.imageDir(a, t.path, "squat");
+    try Dir.cwd().createDirPath(io, squat);
+    try std.testing.expectError(error.Exists, images.createWith(a, io, t.path, "host", "squat", .{}, &d));
+    try Dir.cwd().access(io, squat, .{});
+}
+
+test "store: a build waits for the store lock (review #4)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var l = try store.lock(a, io, t.path);
+    const Job = struct {
+        path: []const u8,
+        err: ?anyerror = null,
+        fn run(c: *@This()) void {
+            var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer ar.deinit();
+            var d: builder.Diag = .{};
+            _ = images.createWith(ar.allocator(), io, c.path, "host", "host", .{}, &d) catch |e| {
+                c.err = e;
+            };
+        }
+    };
+    var c: Job = .{ .path = t.path };
+    const th = try std.Thread.spawn(.{}, Job.run, .{&c});
+    var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    _ = std.os.linux.nanosleep(&ts, null);
+    try std.testing.expect(!store.exists(io, a, t.path, "host"));
+    l.release();
+    th.join();
+    try std.testing.expect(c.err == null);
+    try std.testing.expect(store.exists(io, a, t.path, "host"));
+}
+
+test "rm refuses an image referenced by an instance meta.json (review #4)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "host", "host", .{}, &d);
+    const idir = try std.fs.path.join(a, &.{ t.path, "instances", "i1" });
+    try Dir.cwd().createDirPath(io, idir);
+    const meta = try std.fs.path.join(a, &.{ idir, "meta.json" });
+    try writeText(meta, "{\"v\":1,\"id\":\"i1\",\"image\":\"host\",\"state\":\"dormant\"}\n");
+    var ob: [4096]u8 = undefined;
+    var eb: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var err: std.Io.Writer = .fixed(&eb);
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var ctx = @import("../ctx.zig").testing(&out, &err, &env);
+    ctx.arena = a;
+    try std.testing.expectEqual(@as(u8, 1), try images.cmd(&ctx, &.{ "rm", "host", "--data-dir", t.path }));
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "in use by 1 instance(s): i1") != null);
+    try std.testing.expect(store.exists(io, a, t.path, "host"));
+    try Dir.cwd().deleteFile(io, meta);
+    try writeText(meta, "{\"image\":\"host\",\"state\":\"destroyed\"}\n");
+    try std.testing.expectEqual(@as(u8, 0), try images.cmd(&ctx, &.{ "rm", "host", "--data-dir", t.path }));
+    try std.testing.expect(!store.exists(io, a, t.path, "host"));
+}
+
+test "limits: minimal size cap enforced, budget warns, du counts blocks (review #6)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    if (haveStaticBusybox()) {
+        try std.testing.expectError(error.BuildFailed, images.createWith(a, io, t.path, "minimal", "minimal", .{ .minimal_max_bytes = 1024 * 1024 }, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.msg(), "limit") != null);
+        try std.testing.expect(!store.exists(io, a, t.path, "minimal"));
+    }
+    d = .{};
+    _ = try images.createWith(a, io, t.path, "host", "host", .{ .store_budget_bytes = 1 }, &d);
+    try std.testing.expect(d.warning() != null);
+    try std.testing.expect(store.exists(io, a, t.path, "host"));
+    const sub = try std.fs.path.join(a, &.{ t.path, "du" });
+    try Dir.cwd().createDirPath(io, sub);
+    try writeText(try std.fs.path.join(a, &.{ sub, "one" }), "x");
+    try std.testing.expect(try store.treeSize(a, io, sub) >= 4096);
+}
