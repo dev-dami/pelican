@@ -188,7 +188,7 @@ pub fn write(w: *Io.Writer, r: Results) !void {
         \\Store.create durable (meta.json + dir fsync): {d:.1} us each
         \\Store.create dormant (group commit):         {d:.1} us each   [target < 1000 us]
         \\Store.open with {d} instances:               {d:.2} ms
-        \\Store.create bulk (no fsync), 10,000:        {d:.1} ms total   (0 = skipped; excludes the close-time journal flush)
+        \\Store.create bulk (durable_create=false: no per-create fsync; the journal still fsyncs per 64 KiB or 1 s group), 10,000: {d:.1} ms total   (0 = skipped; excludes the close-time journal flush)
         \\Store.open with 10,000 instances (lazy):     {d:.2} ms, RSS +{d} KiB (end-state sample after open, not peak)
         \\journal append buffered (group commit, 128 B): {d:.0} rec/s ({d} fsyncs)
         \\journal append durable (fsync each, 128 B):    {d:.0} rec/s
