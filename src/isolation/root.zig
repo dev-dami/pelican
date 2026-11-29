@@ -9,9 +9,12 @@
 //!   /workspace bind, fresh /proc, minimal /dev, tmpfs /tmp, pivot_root,
 //!   hostname, caps dropped, no_new_privs, seccomp. Needs root, or a host
 //!   that lets unprivileged user namespaces keep their caps.
-//! - light: unmapped userns + net/pid/ipc/uts where allowed, Landlock
-//!   allowlist (workspace and tmp_dir rw, system dirs ro), no_new_privs,
-//!   seccomp, rlimits. Host filesystem paths, no private view.
+//! - light: userns + net/pid/ipc/uts, each kept where the kernel allows it
+//!   (what is missing is reported in `Child.reduced`), Landlock allowlist
+//!   (workspace and tmp_dir rw via pinned fds, system dirs ro),
+//!   no_new_privs, seccomp, rlimits. As root it drops to `Spec.uid/gid`
+//!   (required) with no groups and no capabilities. Without a net ns, inet
+//!   sockets are denied by seccomp. Host filesystem paths, no private view.
 //! - limits_only: setsid, rlimits, cgroup. NOT a security boundary.
 const std = @import("std");
 const linux = std.os.linux;
@@ -102,6 +105,8 @@ pub const Spec = struct {
     cwd: []const u8 = "/workspace",
     hostname: []const u8 = "pelican",
     /// Rung full: uid/gid the program runs as inside the sandbox.
+    /// Rung light launched as root: the dedicated unprivileged uid/gid the
+    /// child drops to (required, not 0). Ignored for rootless light.
     uid: u32 = 0,
     gid: u32 = 0,
     /// Rung full: user namespace maps. Default: inside 0 -> caller's euid
@@ -118,6 +123,50 @@ pub const Spec = struct {
     diag: ?*Diag = null,
 };
 
+/// A set of namespaces (no defaults).
+pub const NsSet = packed struct {
+    user: bool = false,
+    pid: bool = false,
+    mount: bool = false,
+    ipc: bool = false,
+    uts: bool = false,
+    net: bool = false,
+    cgroup: bool = false,
+
+    pub fn any(s: NsSet) bool {
+        return @as(u7, @bitCast(s)) != 0;
+    }
+};
+
+/// Isolation a light launch asked for but did not get (for doctor/daemon).
+pub const Reduced = struct {
+    /// Requested namespaces the kernel refused.
+    missing: NsSet = .{},
+    /// `missing.net` and no network wanted: socket(AF_INET, AF_INET6,
+    /// AF_PACKET, AF_NETLINK) fails with EPERM via seccomp instead.
+    inet_seccomp: bool = false,
+    /// `missing.pid`: Landlock ABI 6 signal scoping blocks signals to
+    /// processes outside the sandbox. False = same-uid host processes can be
+    /// signalled.
+    signal_scope: bool = false,
+};
+
+/// The trusted launch policy kept by a Child; see `enterWith`.
+pub const Policy = impl.Policy;
+
+/// What `enterWith` takes from the caller. Everything else (rung, uid/gid,
+/// namespaces, cgroup, rlimits, Landlock, seccomp) comes from the instance's
+/// launch policy and cannot be overridden.
+pub const Exec = struct {
+    argv: []const []const u8,
+    env: []const []const u8 = &.{},
+    cwd: []const u8 = "/workspace",
+    stdin: Stdio = .inherit,
+    stdout: Stdio = .inherit,
+    stderr: Stdio = .inherit,
+    diag: ?*Diag = null,
+};
+
 pub const Child = struct {
     pid: std.posix.pid_t,
     /// pidfd for waiting and signalling without races.
@@ -127,9 +176,17 @@ pub const Child = struct {
     stdout: ?std.posix.fd_t = null,
     stderr: ?std.posix.fd_t = null,
     rung: Rung = .full,
-    /// CLONE_NEW* flags actually applied (light may drop them on hosts that
-    /// refuse user namespaces).
+    /// CLONE_NEW* flags actually applied (light keeps only those the kernel
+    /// allows).
     ns_flags: u64 = 0,
+    /// What a light launch is missing; empty for full / limits_only.
+    reduced: Reduced = .{},
+    /// Trusted launch policy (lives in the launch arena: keep that arena
+    /// alive as long as the Child). Null for a Child not made by launch.
+    policy: ?*Policy = null,
+    /// The instance owns the policy fds (closed by `release`); entered
+    /// children share the instance's policy and do not.
+    owns_policy: bool = false,
 };
 
 pub const Error = error{
@@ -149,24 +206,24 @@ pub const Error = error{
 };
 
 /// Spawn `spec.argv` isolated by `spec.rung`. On error, `spec.diag` (if set)
-/// says which step failed and why.
+/// says which step failed and why. `arena` must outlive the Child (it holds
+/// the launch policy).
 pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     return impl.launch(arena, spec);
 }
 
-/// Run argv inside an already running rung-full instance's namespaces
-/// (setns via pidfd), as uid 0 in /workspace with no env.
+/// Run argv in a running instance, in /workspace with no env.
 pub fn enter(arena: std.mem.Allocator, target: Child, argv: []const []const u8) Error!Child {
-    return enterWith(arena, target, .{ .argv = argv, .rung = target.rung });
+    return enterWith(arena, target, .{ .argv = argv });
 }
 
-/// The `exec` primitive. Rung full: setns into `target` and start
-/// `spec.argv` there (spec.argv/env/cwd/uid/gid/rlimits/stdio/cgroup used;
-/// rootfs and namespaces come from the target). Other rungs: launch a sibling
-/// with the same rules (`spec` should be the instance's spec with new argv).
-pub fn enterWith(arena: std.mem.Allocator, target: Child, spec: Spec) Error!Child {
-    if (target.rung != .full or spec.rung != .full) return impl.launch(arena, spec);
-    return impl.enter(arena, target, spec);
+/// The `exec` primitive, under the instance's own launch policy. Rung full:
+/// join the namespaces pinned at launch (a later unshare inside the
+/// instance does not redirect it), the instance cgroup, same rlimits,
+/// uid/gid and seccomp. Light / limits_only: a sibling with the same pinned
+/// Landlock dirs, uid drop, namespaces, cgroup, rlimits and seccomp.
+pub fn enterWith(arena: std.mem.Allocator, target: Child, x: Exec) Error!Child {
+    return impl.enter(arena, target, x);
 }
 
 /// Wait for exit; returns the exit code, or 128+signal if killed.
@@ -188,6 +245,7 @@ pub fn kill(c: Child) Error!void {
 
 /// Close the pidfd and any parent stdio ends still held in `c`.
 pub fn release(c: Child) void {
+    if (c.owns_policy) if (c.policy) |p| p.close();
     sys.close(c.pidfd);
     if (c.stdin) |fd| sys.close(fd);
     if (c.stdout) |fd| sys.close(fd);
@@ -197,6 +255,8 @@ pub fn release(c: Child) void {
 pub const sys = @import("sys.zig");
 pub const seccomp = @import("seccomp.zig");
 pub const landlock = @import("landlock.zig");
+/// Test-only fault injection (refused namespaces, enter helper death).
+pub const test_hooks = impl.hooks;
 
 test "default spec denies network" {
     const ns: Namespaces = .{};
