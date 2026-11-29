@@ -29,15 +29,27 @@ check_rung() {
   local r; r="$(rung_of "$out")"
   [[ -n "$r" && "$r" == "$(json_rung "$json")" ]] || fail "$label: text rung '$r' != json rung"
   if command -v unshare >/dev/null; then
-    if (cd / && "$@" unshare -Ur true) >/dev/null 2>&1; then
+    # Two independent observations: can a userns be created at all
+    # (unshare -U), and can it map ids (unshare -Ur)?
+    local created=0 mapped=0
+    if (cd / && "$@" unshare -U true) >/dev/null 2>&1; then created=1; fi
+    if (cd / && "$@" unshare -Ur true) >/dev/null 2>&1; then mapped=1; fi
+    if [[ $mapped -eq 1 ]]; then
       has "$out" "✓ uid_map" "$label (uid_map observed working)"
       if [[ "$r" != full ]]; then has "$out" "  - full: " "$label (why not full)"; fi
     else
       [[ "$r" != full ]] || fail "$label: rung full but unshare -Ur fails here"
-      has "$out" "uid_map write denied" "$label (uid_map observed denied)"
+      if [[ $created -eq 1 ]]; then
+        has "$out" "user namespace created but id mapping denied" "$label (userns created, mapping observed denied)"
+        hasnt "$out" "creation is blocked entirely" "$label"
+      else
+        has "$out" "cannot create a user namespace: creation is blocked entirely" "$label (userns creation observed blocked)"
+        hasnt "$out" "id mapping denied" "$label"
+      fi
+      echo "  $label: userns created=$created mapped=$mapped, rung $r"
       if [[ "$r" == light ]]; then
         has "$out" "NO private filesystem view" "$label"
-        has "$out" "ruleset enforced" "$label (light needs enforced Landlock)"
+        has "$out" "ruleset was enforced" "$label (light needs enforced Landlock)"
       fi
       if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == 1 ]]; then
         has "$out" "--apparmor-userns" "$label fix hint"
