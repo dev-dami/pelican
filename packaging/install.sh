@@ -106,6 +106,14 @@ esac
 # the one --runtime-unit it was asked to put under /run/systemd/system.
 LIVE=1
 if [ "$STAGED" = 1 ] && [ "$RUNTIME_UNIT" = 0 ]; then LIVE=0; fi
+# ACCOUNTS: this run may add or remove the pelican group and the sandbox user.
+# Only a real (unstaged) root install does. PELICAN_INSTALL_TEST_ACCOUNTS=1 is
+# a test hook: a staged root install then runs the account steps too, against
+# whatever useradd/groupadd/getent the test puts first on PATH.
+ACCOUNTS=0
+if [ "$MODE" = root ] && { [ "$STAGED" = 0 ] || [ "${PELICAN_INSTALL_TEST_ACCOUNTS:-0}" = 1 ]; }; then ACCOUNTS=1; fi
+# Unprivileged account instances drop to; no login, no home.
+SANDBOX_USER=pelican-sandbox
 
 # ---- layout ----
 if [ "$MODE" = root ]; then
@@ -291,8 +299,8 @@ load_state() {
 				if (key == "dir" && !okdir(val)) bad("unexpected directory " val)
 			} else if (key == "config_sum") {
 				if (val !~ /^[0-9]+-[0-9]+$/) bad("bad config_sum " val)
-			} else if (key == "group_created") {
-				if (val != "1") bad("bad group_created " val)
+			} else if (key == "group_created" || key == "sandbox_user_created") {
+				if (val != "1") bad("bad " key " " val)
 			} else if (key != "version") {
 				bad("unknown line: " $0)
 			}
@@ -438,9 +446,10 @@ if [ "$UNINSTALL" = 1 ]; then
 		dirs=$(state_get dir)
 		config_sum=$(state_get config_sum)
 		group_created=$(state_get group_created)
+		sandbox_created=$(state_get sandbox_user_created)
 	else
 		# No record: remove only the known files, and only when told to.
-		files= dirs= config_sum= group_created=
+		files= dirs= config_sum= group_created= sandbox_created=
 		for f in "$BIN" "$UNIT" ${AAFILE:+"$AAFILE"}; do
 			if [ -e "$f" ] || [ -L "$f" ]; then files="$files$f$NL"; fi
 		done
@@ -494,6 +503,21 @@ if [ "$UNINSTALL" = 1 ]; then
 		systemctl --user daemon-reload >/dev/null 2>&1 || true
 		systemctl --user reset-failed "$SVC" >/dev/null 2>&1 || true
 	fi
+	# The sandbox user goes with the install, but only if this script made it.
+	if [ "$ACCOUNTS" = 1 ] && [ "$sandbox_created" = 1 ]; then
+		if getent passwd "$SANDBOX_USER" >/dev/null 2>&1; then
+			if command -v userdel >/dev/null 2>&1; then _ud=userdel; else _ud=deluser; fi
+			if "$_ud" "$SANDBOX_USER"; then
+				sandbox_created=
+				say "removed user $SANDBOX_USER"
+			else
+				warn "could not remove user $SANDBOX_USER (processes still running as it?); the record keeps it"
+				RC=1
+			fi
+		else
+			sandbox_created=
+		fi
+	fi
 	conf_kept=0
 	if recorded "$CONF" && { [ -e "$CONF" ] || [ -L "$CONF" ]; }; then
 		if [ ! -L "$CONF" ] && [ -f "$CONF" ] && { [ "$PURGE" = 1 ] || [ "$config_sum" = "$(sum "$CONF")" ]; }; then
@@ -521,6 +545,7 @@ if [ "$UNINSTALL" = 1 ]; then
 			done
 			if [ "$conf_kept" = 1 ]; then printf 'file %s\nconfig_sum %s\n' "$CONF" "$config_sum"; fi
 			if [ "$group_created" = 1 ]; then printf 'group_created 1\n'; fi
+			if [ "$sandbox_created" = 1 ]; then printf 'sandbox_user_created 1\n'; fi
 		} >"$WORK/state"
 		put "$WORK/state" "$STATE" 0644
 		say "kept data in $DATADIR (--purge removes it)"
@@ -529,7 +554,7 @@ if [ "$UNINSTALL" = 1 ]; then
 	# and only if empty.
 	printf '%s\n' "$dirs" | awk 'NF { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- >"$WORK/dirs"
 	while IFS= read -r d; do rm_dir "$d"; done <"$WORK/dirs"
-	if [ "$PURGE" = 1 ] && [ "$STAGED" = 0 ] && [ "$MODE" = root ] && [ "$group_created" = 1 ]; then
+	if [ "$PURGE" = 1 ] && [ "$ACCOUNTS" = 1 ] && [ "$group_created" = 1 ]; then
 		if command -v groupdel >/dev/null 2>&1; then groupdel pelican || true; else delgroup pelican || true; fi
 		say "removed group pelican"
 	fi
@@ -566,6 +591,7 @@ OLD_FILES=$(state_get file)
 NEWFILES=
 CONFIG_SUM=$(state_get config_sum)
 GROUP_CREATED=$(state_get group_created)
+SANDBOX_CREATED=$(state_get sandbox_user_created)
 
 mkd "$BINDIR"
 # An upgrade keeps any mode on the binary that grants no more than 0755, and
@@ -611,7 +637,7 @@ mkd "$DATADIR"
 trusted_chain "$DATADIR"
 if [ "$MODE" = root ]; then
 	chmod 0750 "$DATADIR"
-	if [ "$STAGED" = 0 ]; then
+	if [ "$ACCOUNTS" = 1 ]; then
 		if ! getent group pelican >/dev/null 2>&1; then
 			if command -v groupadd >/dev/null 2>&1; then
 				groupadd --system pelican
@@ -623,6 +649,25 @@ if [ "$MODE" = root ]; then
 		fi
 		trusted_chain "$DATADIR"
 		chgrp pelican "$DATADIR"
+		if ! getent passwd "$SANDBOX_USER" >/dev/null 2>&1; then
+			NOLOGIN=$(command -v nologin 2>/dev/null) || NOLOGIN=
+			if [ -z "$NOLOGIN" ]; then
+				for c in /usr/sbin/nologin /sbin/nologin /bin/false; do
+					if [ -x "$c" ]; then NOLOGIN=$c; break; fi
+				done
+			fi
+			[ -n "$NOLOGIN" ] || NOLOGIN=/bin/false
+			if command -v useradd >/dev/null 2>&1; then
+				useradd --system --no-create-home --home-dir /nonexistent \
+					--shell "$NOLOGIN" --user-group "$SANDBOX_USER" ||
+					die "could not create user $SANDBOX_USER"
+			else
+				adduser -S -D -H -h /nonexistent -s "$NOLOGIN" "$SANDBOX_USER" ||
+					die "could not create user $SANDBOX_USER"
+			fi
+			SANDBOX_CREATED=1
+			say "created user $SANDBOX_USER (unprivileged; instances run as it; no login, no home)"
+		fi
 	fi
 else
 	chmod 0700 "$DATADIR"
@@ -699,6 +744,7 @@ state_body() {
 	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
 	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
 	[ "$GROUP_CREATED" = 1 ] && printf 'group_created 1\n'
+	[ "$SANDBOX_CREATED" = 1 ] && printf 'sandbox_user_created 1\n'
 	printf 'version %s\n' "$VERSION"
 }
 state_body >"$WORK/state"
