@@ -23,7 +23,11 @@ pub const Options = struct {
     /// $PATH used to find commands and passed to extensions.
     path_env: []const u8 = "/usr/local/bin:/usr/bin:/bin",
     /// If set, each extension gets `<cgroup_parent>/ext-<name>` with
-    /// memory.max and pids.max. The daemon passes a dir it owns.
+    /// memory.max and pids.max, and is born inside it (CLONE_INTO_CGROUP).
+    /// On a crash, restart, disable or stop the host writes its
+    /// cgroup.kill, which reaches processes that left the process group.
+    /// The daemon passes a cgroup v2 dir it owns. Without it, containment
+    /// is the process group only (see docs/EXTENSIONS.md).
     cgroup_parent: ?[]const u8 = null,
     /// Emitted events held until the daemon calls `takeEvents`.
     max_outbox: usize = 1024,
@@ -80,6 +84,8 @@ pub const Host = struct {
     /// Set by a failed `loadAll` parse: file and line of the problem.
     diag: extconfig.Diag = .{},
     diag_file: []const u8 = "",
+    /// `opts.cgroup_parent` opened as a directory, on first use.
+    cg_parent: ?linux.fd_t = null,
 
     pub fn init(gpa: std.mem.Allocator, opts: Options) Host {
         return .{ .gpa = gpa, .opts = opts, .cfg_arena = .init(gpa) };
@@ -96,6 +102,8 @@ pub const Host = struct {
         for (self.outbox.items) |p| self.freePending(p);
         self.outbox.deinit(self.gpa);
         self.cfg_arena.deinit();
+        if (self.cg_parent) |fd| _ = linux.close(fd);
+        self.cg_parent = null;
     }
 
     fn freePending(self: *Host, p: Pending) void {
@@ -203,7 +211,7 @@ pub const Host = struct {
             ext.why = "out of memory";
             return;
         };
-        const cg_procs = self.setupCgroup(a, ext);
+        const cg_fd = self.setupCgroup(ext);
         var sd: proc.SpawnDiag = .{};
         const child = proc.spawn(a, .{
             .exe = exe,
@@ -211,10 +219,10 @@ pub const Host = struct {
             .env = env,
             .limits = .{ .address_space = ext.cfg.memory_max },
             .drop_to = if (ext.cfg.privileged) null else .{ .uid = ext.cfg.uid, .gid = ext.cfg.gid },
-            .cgroup_procs = cg_procs,
+            .cgroup_fd = cg_fd,
             .diag = &sd,
         }) catch {
-            self.log("{s}: spawn failed at {s} (errno {d})", .{ ext.cfg.name, if (sd.step.len > 0) sd.step else "fork", sd.errno });
+            self.log("{s}: spawn failed at {s} (errno {d})", .{ ext.cfg.name, if (sd.step.len > 0) sd.step else "setup", sd.errno });
             self.scheduleRestart(ext);
             return;
         };
@@ -244,48 +252,65 @@ pub const Host = struct {
         return vars.items;
     }
 
-    /// Best effort: create the extension's cgroup and set limits. Returns
-    /// the cgroup.procs path for the child, or null (rlimits still apply).
-    fn setupCgroup(self: *Host, a: std.mem.Allocator, ext: *portable.Ext) ?[]const u8 {
-        const parent = self.opts.cgroup_parent orelse return null;
-        const dir = std.fmt.allocPrint(a, "{s}/ext-{s}", .{ parent, ext.cfg.name }) catch return null;
-        const dz = a.dupeZ(u8, dir) catch return null;
-        const r = linux.mkdir(dz, 0o755);
+    /// Best effort: create the extension's cgroup (under the parent dir fd)
+    /// and set limits. Returns its dir fd for CLONE_INTO_CGROUP, or null
+    /// (rlimits and the process group still apply).
+    fn setupCgroup(self: *Host, ext: *portable.Ext) ?linux.fd_t {
+        if (ext.cgroup_fd) |fd| return fd;
+        const parent_path = self.opts.cgroup_parent orelse return null;
+        const pfd = self.cg_parent orelse blk: {
+            var pb: [4096]u8 = undefined;
+            const pz = std.fmt.bufPrintZ(&pb, "{s}", .{parent_path}) catch return null;
+            const r = linux.open(pz, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+            if (linux.errno(r) != .SUCCESS) {
+                self.log("cannot open cgroup parent {s}; using rlimits and process groups only", .{parent_path});
+                return null;
+            }
+            self.cg_parent = @intCast(r);
+            break :blk self.cg_parent.?;
+        };
+        var nb: [300]u8 = undefined;
+        const name = std.fmt.bufPrintZ(&nb, "ext-{s}", .{ext.cfg.name}) catch return null;
+        const r = linux.mkdirat(pfd, name, 0o755);
         if (linux.errno(r) != .SUCCESS and linux.errno(r) != .EXIST) {
-            self.log("{s}: cannot create cgroup {s}; using rlimits only", .{ ext.cfg.name, dir });
+            self.log("{s}: cannot create cgroup {s}/{s}; using rlimits only", .{ ext.cfg.name, parent_path, name });
             return null;
         }
-        if (ext.cgroup_dir == null) ext.cgroup_dir = self.gpa.dupe(u8, dir) catch null;
-        var nb: [32]u8 = undefined;
-        writeFile(a, dir, "memory.max", std.fmt.bufPrint(&nb, "{d}", .{ext.cfg.memory_max}) catch "max");
-        writeFile(a, dir, "pids.max", "64");
-        return std.fmt.allocPrint(a, "{s}/cgroup.procs", .{dir}) catch null;
+        const d = linux.openat(pfd, name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        if (linux.errno(d) != .SUCCESS) return null;
+        const fd: linux.fd_t = @intCast(d);
+        ext.cgroup_fd = fd;
+        var vb: [32]u8 = undefined;
+        writeAt(fd, "memory.max", std.fmt.bufPrint(&vb, "{d}", .{ext.cfg.memory_max}) catch "max");
+        writeAt(fd, "pids.max", "64");
+        return fd;
     }
 
-    fn writeFile(a: std.mem.Allocator, dir: []const u8, name: []const u8, data: []const u8) void {
-        const p = std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0) catch return;
-        const fd = linux.open(p, .{ .ACCMODE = .WRONLY }, 0);
+    fn writeAt(dir: linux.fd_t, name: [*:0]const u8, data: []const u8) void {
+        const fd = linux.openat(dir, name, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
         if (linux.errno(fd) != .SUCCESS) return;
         _ = linux.write(@intCast(fd), data.ptr, data.len);
         _ = linux.close(@intCast(fd));
     }
 
-    fn removeCgroup(ext: *portable.Ext) void {
-        const d = ext.cgroup_dir orelse return;
-        var buf: [4096]u8 = undefined;
-        // Kill stragglers that left the process group, then wait for the
-        // kernel to empty the cgroup (rmdir is EBUSY until then).
-        var kb: [4096]u8 = undefined;
-        const kz = std.fmt.bufPrintZ(&kb, "{s}/cgroup.kill", .{d}) catch return;
-        const fd = linux.open(kz, .{ .ACCMODE = .WRONLY }, 0);
-        if (linux.errno(fd) == .SUCCESS) {
-            _ = linux.write(@intCast(fd), "1", 1);
-            _ = linux.close(@intCast(fd));
-        }
-        const z = std.fmt.bufPrintZ(&buf, "{s}", .{d}) catch return;
+    /// Kill everything in the extension's cgroup (also processes that left
+    /// its process group). No-op without a cgroup.
+    fn killCgroup(ext: *portable.Ext) void {
+        if (ext.cgroup_fd) |fd| proc.cgroupKill(fd);
+    }
+
+    fn removeCgroup(self: *Host, ext: *portable.Ext) void {
+        const fd = ext.cgroup_fd orelse return;
+        proc.cgroupKill(fd);
+        _ = linux.close(fd);
+        ext.cgroup_fd = null;
+        const pfd = self.cg_parent orelse return;
+        var nb: [300]u8 = undefined;
+        const name = std.fmt.bufPrintZ(&nb, "ext-{s}", .{ext.cfg.name}) catch return;
+        // rmdir is EBUSY until the kernel has emptied the cgroup.
         var tries: u32 = 0;
         while (tries < 100) : (tries += 1) {
-            const r = linux.rmdir(z);
+            const r = linux.unlinkat(pfd, name, linux.AT.REMOVEDIR);
             if (linux.errno(r) != .BUSY) return;
             proc.sleepMs(10);
         }
@@ -318,18 +343,21 @@ pub const Host = struct {
         while (i > 0) {
             i -= 1;
             const z = self.zombies.items[i];
-            if (!proc.reaped(z.pid, z.pidfd)) continue;
+            if (!proc.reaped(z)) continue;
             _ = linux.close(z.pidfd);
             _ = self.zombies.swapRemove(i);
         }
     }
 
-    /// Kill a crashed/hung extension and schedule its restart.
+    /// Kill a crashed/hung extension's whole tree and schedule its restart.
+    /// The leader is signalled (pidfd, then its group) before it is reaped.
     fn fail(self: *Host, ext: *portable.Ext, why: []const u8) void {
         self.log("{s}: {s}", .{ ext.cfg.name, why });
         if (ext.child) |c| {
             ext.readErr(self, logErrLine);
-            self.bury(c, proc.kill(c));
+            const gone = proc.kill(c);
+            killCgroup(ext);
+            self.bury(c, gone);
         }
         if (ext.errbuf.items.len > 0) self.logErrLine(ext, ext.errbuf.items);
         ext.closeChild();
@@ -339,7 +367,11 @@ pub const Host = struct {
 
     fn disable(self: *Host, ext: *portable.Ext, why: []const u8) void {
         self.log("{s}: disabled: {s}", .{ ext.cfg.name, why });
-        if (ext.child) |c| self.bury(c, proc.kill(c));
+        if (ext.child) |c| {
+            const gone = proc.kill(c);
+            killCgroup(ext);
+            self.bury(c, gone);
+        }
         ext.closeChild();
         ext.clearReply();
         ext.state = .disabled;
@@ -363,7 +395,7 @@ pub const Host = struct {
                 else => {},
             }
         }
-        const per = 3;
+        const per = 4;
         var fds: [max_extensions * per]linux.pollfd = undefined;
         var owner: [max_extensions]*portable.Ext = undefined;
         var n: usize = 0;
@@ -378,6 +410,8 @@ pub const Host = struct {
             fds[n * per] = .{ .fd = c.sock, .events = linux.POLL.IN | (if (e.outq.items.len > 0) @as(i16, linux.POLL.OUT) else 0), .revents = 0 };
             fds[n * per + 1] = .{ .fd = c.err, .events = linux.POLL.IN, .revents = 0 };
             fds[n * per + 2] = .{ .fd = c.pidfd, .events = linux.POLL.IN, .revents = 0 };
+            // fd -1 is ignored by poll once the exec status has settled.
+            fds[n * per + 3] = .{ .fd = c.status, .events = linux.POLL.IN, .revents = 0 };
             owner[n] = e;
             n += 1;
         }
@@ -390,6 +424,15 @@ pub const Host = struct {
         for (owner[0..n], 0..) |e, k| {
             const f = fds[k * per ..][0..per];
             if (e.child == null) continue;
+            if (f[3].revents != 0) {
+                var sd: proc.SpawnDiag = .{};
+                if (proc.execStatus(&e.child.?, &sd) == .failed) {
+                    e.readErr(self, logErrLine);
+                    var mb: [128]u8 = undefined;
+                    self.fail(e, std.fmt.bufPrint(&mb, "spawn failed at {s} (errno {d})", .{ sd.step, sd.errno }) catch "spawn failed");
+                    continue;
+                }
+            }
             if (f[1].revents != 0) e.readErr(self, logErrLine);
             if (f[0].revents & linux.POLL.OUT != 0) e.flush();
             if (f[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0) {
@@ -409,9 +452,9 @@ pub const Host = struct {
                     },
                 }
             }
-            if (f[2].revents != 0 and e.state == .ready) {
-                if (e.child) |c| if (proc.reaped(c.pid, c.pidfd)) self.fail(e, "process exited");
-            }
+            // Exited: kill what is left of the tree while the leader is
+            // still unreaped (its pid stays reserved), then reap via `fail`.
+            if (f[2].revents != 0 and e.child != null) self.fail(e, "process exited");
         }
     }
 
@@ -450,6 +493,11 @@ pub const Host = struct {
                     return;
                 };
                 if (unknown > 0) self.log("{s}: ignored {d} unknown hook name(s)", .{ e.cfg.name, unknown });
+                if (e.cfg.required and !e.hooks.contains(.on_spawn)) {
+                    // A required veto that never gets asked is no veto.
+                    self.fail(e, "handshake failed: required extension did not register on_spawn; spawns denied until it does");
+                    return;
+                }
                 e.state = .ready;
                 e.ready_since_ms = proc.nowMs();
                 self.log("{s}: ready, version {s}", .{ e.cfg.name, e.version });
@@ -464,6 +512,12 @@ pub const Host = struct {
     fn acceptReply(self: *Host, e: *portable.Ext, id: u64, r: portable.Reply, text: []const u8) void {
         if (id == 0 or id != e.waiting_id or e.reply != null) {
             self.log("{s}: late or unknown reply id {d} ignored", .{ e.cfg.name, id });
+            return;
+        }
+        // Checked at receipt: a reply read after this extension's own
+        // deadline never counts, however the wait loop is scheduled.
+        if (proc.nowMs() > e.deadline_ms) {
+            self.log("{s}: reply id {d} arrived after its deadline; rejected", .{ e.cfg.name, id });
             return;
         }
         var rr = r;
@@ -569,7 +623,11 @@ pub const Host = struct {
                 if (closed) declarative.merge(&out, false, try std.fmt.allocPrint(arena, "{s}: required extension is {s}; spawn denied", .{ e.cfg.name, @tagName(e.state) }));
                 continue;
             }
-            if (!e.hooks.contains(kind)) continue;
+            if (!e.hooks.contains(kind)) {
+                // The handshake refuses this; kept as a second lock.
+                if (closed) declarative.merge(&out, false, try std.fmt.allocPrint(arena, "{s}: required extension has no on_spawn hook; spawn denied", .{e.cfg.name}));
+                continue;
+            }
             line.clearRetainingCapacity();
             e.clearReply();
             const id = e.next_id;
@@ -591,7 +649,13 @@ pub const Host = struct {
             const closed = kind == .on_spawn and e.cfg.required;
             if (e.waiting_id == asked[i] and e.reply != null) {
                 const r = e.reply.?;
-                if (!r.allow) declarative.merge(&out, false, try std.fmt.allocPrint(arena, "{s}: {s}", .{ e.cfg.name, r.text }));
+                if (r.allow) |allow| {
+                    if (!allow) declarative.merge(&out, false, try std.fmt.allocPrint(arena, "{s}: {s}", .{ e.cfg.name, r.text }));
+                } else if (closed) {
+                    declarative.merge(&out, false, try std.fmt.allocPrint(arena, "{s}: required hook reply has no boolean \"allow\"; spawn denied", .{e.cfg.name}));
+                } else {
+                    self.log("{s}: hook reply has no boolean \"allow\"; ignored", .{e.cfg.name});
+                }
                 e.clearReply();
                 continue;
             }
@@ -692,11 +756,12 @@ pub const Host = struct {
             _ = e.send(w.buffered());
             _ = linux.shutdown(c.sock, linux.SHUT.WR);
             const gone = proc.stop(c, 500);
+            killCgroup(e);
             e.readErr(self, logErrLine);
             self.bury(c, gone);
         }
         e.closeChild();
-        removeCgroup(e);
+        self.removeCgroup(e);
         e.state = .stopped;
     }
 
@@ -749,18 +814,23 @@ pub const Host = struct {
         try self.load(parsed);
     }
 
-    /// Fds the daemon may add to its event loop (socket, stderr and pidfd
-    /// per extension); when any is readable, call `pump(0)`. Also call
-    /// `pump(0)` periodically (restarts, timeouts).
+    /// Fds the daemon may add to its event loop (socket, stderr, pidfd and,
+    /// until exec is confirmed, the exec-status pipe per extension); when
+    /// any is readable, call `pump(0)`. Also call `pump(0)` periodically
+    /// (restarts, timeouts). The set changes after each pump.
     pub fn pollFds(self: *Host, buf: []linux.fd_t) []linux.fd_t {
         var n: usize = 0;
         for (self.exts.items) |e| {
             const c = e.child orelse continue;
-            if (n + 3 > buf.len) break;
+            if (n + 4 > buf.len) break;
             buf[n] = c.sock;
             buf[n + 1] = c.err;
             buf[n + 2] = c.pidfd;
             n += 3;
+            if (c.status >= 0) {
+                buf[n] = c.status;
+                n += 1;
+            }
         }
         return buf[0..n];
     }
