@@ -171,9 +171,8 @@ if [[ $is_root -eq 1 ]]; then
   if "$PELICAN" daemon --help 2>&1 | grep -q -- '--cgroup-root'; then
     dargs+=(--cgroup-root "$cg")
   else
-    # Older daemon without --cgroup-root: keep it off the real tree anyway.
-    diag "daemon has no --cgroup-root; using PELICAN_CGROUP_BASE=$cg"
-    mkdir -p "$cg" && export PELICAN_CGROUP_BASE="$cg"
+    # Never let a root daemon fall back to the real pelican cgroup.
+    echo "Bail out! daemon has no --cgroup-root; refusing to run as root"; exit 1
   fi
 fi
 "$PELICAN" "${dargs[@]}" >"$logf" 2>&1 </dev/null &
@@ -285,6 +284,11 @@ fi
 sleep 0.3
 if pgrep -f "$mark" >/dev/null; then j_ok=0; j_why+=" processes:$(pgrep -f "$mark" | tr '\n' ,)"; fi
 if [[ $is_root -eq 1 && -d "$cg" ]]; then
+  # The daemon's own runtime/ cgroup outlives it (it cannot rmdir the
+  # cgroup it sits in); it must be empty. Instance cgroups must be gone.
+  if [[ -d "$cg/runtime" ]]; then
+    [[ -z "$(cat "$cg/runtime/cgroup.procs" 2>/dev/null)" ]] && rmdir "$cg/runtime" 2>/dev/null
+  fi
   left="$(find "$cg" -mindepth 1 -type d 2>/dev/null)"
   [[ -z "$left" ]] || { j_ok=0; j_why+=" cgroups:$(tr '\n' , <<<"$left")"; }
   if [[ $cg_ours -eq 1 && -z "$left" ]]; then rmdir "$cg" 2>/dev/null || { j_ok=0; j_why+=" rmdir-test-root"; }; fi
