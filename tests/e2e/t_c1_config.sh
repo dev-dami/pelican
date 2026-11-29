@@ -123,7 +123,7 @@ if [[ "$(id -u)" -eq 0 ]]; then
   echo 'secret' >"$victim"
   ln -s "$victim" "$tmp/link.toml"
   if "$P" config set --config "$tmp/link.toml" host.cpu 2 2>"$tmp/err"; then fail "root wrote through a symlink"; fi
-  grep -q 'will not write through symlinks' "$tmp/err" || fail "symlink message: $(cat "$tmp/err")"
+  grep -q 'will not read or write a config through a symlink' "$tmp/err" || fail "symlink message: $(cat "$tmp/err")"
   [[ "$(cat "$victim")" == "secret" && -L "$tmp/link.toml" ]] || fail "symlink target changed"
   if "$P" config init --config "$tmp/link.toml" --force 2>/dev/null; then fail "init wrote through a symlink"; fi
   [[ "$(cat "$victim")" == "secret" ]] || fail "init changed symlink target"

@@ -457,6 +457,131 @@ test "writeAtomic keeps exact mode, (as root) owner, and xattrs; new file is 066
     try t.expectEqual(@as(usize, 1), count);
 }
 
+test "rewrite drops set-id bits and xattrs outside the allowlist (security.capability, trusted.*)" {
+    var f = Fx.init();
+    defer f.deinit();
+    const io = t.io;
+    const linux = std.os.linux;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try tmpDir(&f, "attrs");
+    defer cwd.deleteTree(io, dir) catch {};
+    const real = try z(&f, "{s}/pelican.toml", .{dir});
+    try c.writeAtomic(io, f.a(), real, "a = 1\n");
+    try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, real, 0o6755));
+    const root = linux.geteuid() == 0;
+    // vfs_cap_data revision 2: CAP_NET_BIND_SERVICE permitted + effective.
+    const cap = [_]u32{ 0x02000001, 1 << 10, 0, 0, 0 };
+    const have_cap = root and linux.errno(linux.setxattr(real, "security.capability", @ptrCast(&cap), @sizeOf(@TypeOf(cap)), 0)) == .SUCCESS;
+    const have_trusted = root and linux.errno(linux.setxattr(real, "trusted.pelican", "t", 1, 0)) == .SUCCESS;
+    const have_user = linux.errno(linux.setxattr(real, "user.pelican", "kept", 4, 0)) == .SUCCESS;
+    // Setting security.capability clears set-id bits; put them back.
+    try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, real, 0o6755));
+
+    try c.writeAtomic(io, f.a(), real, "a = 2\n");
+    try t.expectEqual(@as(u16, 0o755), (try statOf(real)).mode & 0o7777);
+    var vb: [64]u8 = undefined;
+    if (have_cap) try t.expectEqual(linux.E.NODATA, linux.errno(linux.getxattr(real, "security.capability", &vb, vb.len)));
+    if (have_trusted) try t.expectEqual(linux.E.NODATA, linux.errno(linux.getxattr(real, "trusted.pelican", &vb, vb.len)));
+    if (have_user) {
+        const n = linux.getxattr(real, "user.pelican", &vb, vb.len);
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(n));
+        try t.expectEqualStrings("kept", vb[0..n]);
+    }
+    try t.expect(c.safefile.xattrPreserved("system.posix_acl_access"));
+    try t.expect(!c.safefile.xattrPreserved("system.posix_acl_default"));
+    try t.expect(!c.safefile.xattrPreserved("security.capability"));
+}
+
+/// Fault injection for copyXattrsWith: a getxattr that reports more bytes
+/// than the buffer holds (what a size race looked like to the old code).
+const FakeXattr = struct {
+    var get_len: usize = 0;
+    var sets: usize = 0;
+    var max_set_len: usize = 0;
+    var set_names: [8][]const u8 = undefined;
+    const names = "security.capability\x00user.a\x00trusted.x\x00system.posix_acl_access\x00";
+    pub fn list(_: i32, buf: []u8) usize {
+        @memcpy(buf[0..names.len], names);
+        return names.len;
+    }
+    pub fn get(_: i32, _: [*:0]const u8, buf: []u8) usize {
+        if (get_len <= buf.len) @memset(buf[0..get_len], 'v');
+        return get_len;
+    }
+    pub fn set(_: i32, name: [*:0]const u8, val: []const u8) usize {
+        set_names[sets] = std.mem.span(name);
+        sets += 1;
+        max_set_len = @max(max_set_len, val.len);
+        return 0;
+    }
+};
+
+test "xattr copy: one bounded read per value; an oversized length is refused, never over-read" {
+    var f = Fx.init();
+    defer f.deinit();
+    var fl: c.safefile.Fail = .{};
+    // A value longer than the buffer: refused before any fsetxattr.
+    FakeXattr.get_len = c.safefile.xattr_buf_len + 1;
+    FakeXattr.sets = 0;
+    try t.expectError(error.XattrCopyFailed, c.safefile.copyXattrsWith(FakeXattr, f.a(), 3, 4, "p", &fl));
+    try t.expect(std.mem.indexOf(u8, fl.msg, "returned 65537 bytes for a 65536-byte buffer") != null);
+    try t.expectEqual(@as(usize, 0), FakeXattr.sets);
+    // In bounds: only the allowlisted names are set, with the length read.
+    FakeXattr.get_len = 5;
+    FakeXattr.max_set_len = 0;
+    try c.safefile.copyXattrsWith(FakeXattr, f.a(), 3, 4, "p", &fl);
+    try t.expectEqual(@as(usize, 2), FakeXattr.sets);
+    try t.expectEqualStrings("user.a", FakeXattr.set_names[0]);
+    try t.expectEqualStrings("system.posix_acl_access", FakeXattr.set_names[1]);
+    try t.expectEqual(@as(usize, 5), FakeXattr.max_set_len);
+}
+
+test "as root, load uses the trusted chain: symlinked, foreign or writable config is refused" {
+    if (std.os.linux.geteuid() != 0) return error.SkipZigTest;
+    var f = Fx.init();
+    defer f.deinit();
+    const io = t.io;
+    const linux = std.os.linux;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try tmpDir(&f, "load");
+    defer cwd.deleteTree(io, dir) catch {};
+    // Missing file (and missing dir): defaults.
+    _ = try c.load(f.a(), io, try z(&f, "{s}/none", .{dir}));
+    const cdir = try z(&f, "{s}/etc", .{dir});
+    const path = try z(&f, "{s}/pelican.toml", .{cdir});
+    try c.writeAtomic(io, f.a(), path, "[host]\ncpu = 2\n");
+    try t.expectEqual(@as(f64, 2), (try c.load(f.a(), io, cdir)).host.cpu);
+
+    var d: c.Diag = .{};
+    // A file owned by another user.
+    try t.expectEqual(@as(usize, 0), linux.fchownat(linux.AT.FDCWD, path, 65534, 65534, 0));
+    try t.expectError(error.UntrustedConfig, c.loadDiag(f.a(), io, cdir, &d));
+    try t.expect(std.mem.indexOf(u8, d.msg, "owner uid 65534") != null);
+    try t.expectEqual(@as(usize, 0), linux.fchownat(linux.AT.FDCWD, path, 0, 0, 0));
+    // A group-writable file.
+    try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, path, 0o664));
+    try t.expectError(error.UntrustedConfig, c.loadDiag(f.a(), io, cdir, &d));
+    try t.expect(std.mem.indexOf(u8, d.msg, "mode 0664") != null);
+    try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, path, 0o644));
+    // A symlinked pelican.toml (pointing at a valid, root-owned file).
+    const ldir = try z(&f, "{s}/linked", .{dir});
+    try cwd.createDirPath(io, ldir);
+    try cwd.symLink(io, path, try z(&f, "{s}/pelican.toml", .{ldir}), .{});
+    try t.expectError(error.UntrustedConfig, c.loadDiag(f.a(), io, ldir, &d));
+    try t.expect(std.mem.indexOf(u8, d.msg, "is a symlink") != null);
+    // An untrusted dir on the path, and a sticky world-writable config dir.
+    const other = try z(&f, "{s}/nobody", .{dir});
+    try cwd.createDirPath(io, other);
+    try c.writeAtomic(io, f.a(), try z(&f, "{s}/pelican.toml", .{other}), "a = 1\n");
+    try t.expectEqual(@as(usize, 0), linux.fchownat(linux.AT.FDCWD, other, 65534, 65534, 0));
+    try t.expectError(error.UntrustedConfig, c.loadDiag(f.a(), io, other, &d));
+    try t.expect(std.mem.indexOf(u8, d.msg, "is not trusted (owner uid 65534") != null);
+    try t.expectEqual(@as(usize, 0), linux.fchownat(linux.AT.FDCWD, other, 0, 0, 0));
+    try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, other, 0o1777));
+    try t.expectError(error.UntrustedConfig, c.loadDiag(f.a(), io, other, &d));
+    try t.expect(std.mem.indexOf(u8, d.msg, "writable by others") != null);
+}
+
 test "trusted path chain: symlinked file (as root), symlinked dir, untrusted dirs are refused" {
     var f = Fx.init();
     defer f.deinit();
@@ -475,7 +600,7 @@ test "trusted path chain: symlinked file (as root), symlinked dir, untrusted dir
     try cwd.symLink(io, victim, link, .{});
     if (root) {
         try t.expectError(error.SymlinkRefused, c.safefile.open(f.a(), link, true, &fl));
-        try t.expect(std.mem.indexOf(u8, fl.msg, "will not write through symlinks") != null);
+        try t.expect(std.mem.indexOf(u8, fl.msg, "will not read or write a config through a symlink") != null);
         try t.expectError(error.SymlinkRefused, c.writeAtomic(io, f.a(), link, "pwned\n"));
         try t.expectEqualStrings("secret\n", try cwd.readFileAlloc(io, victim, f.a(), .limited(64)));
         try t.expectEqual(@as(u16, linux.S.IFLNK), (try statOf(link)).mode & linux.S.IFMT);
@@ -491,14 +616,18 @@ test "trusted path chain: symlinked file (as root), symlinked dir, untrusted dir
     try cwd.symLink(io, dir, ldir, .{});
     try t.expectError(error.SymlinkInPath, c.writeAtomic(io, f.a(), try z(&f, "{s}/x.toml", .{ldir}), "a = 1\n"));
 
-    // A world-writable, non-sticky dir; then a sticky one (allowed when root-owned).
+    // A world-writable, non-sticky dir; then a sticky one: root-owned sticky
+    // is fine on the way (like /tmp), never as the file's own directory.
     const ww = try z(&f, "{s}/ww", .{dir});
     try cwd.createDirPath(io, ww);
     try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, ww, 0o777));
     try t.expectError(error.UntrustedDirectory, c.writeAtomic(io, f.a(), try z(&f, "{s}/p.toml", .{ww}), "a = 1\n"));
     if (root) {
         try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, ww, 0o1777));
-        try c.writeAtomic(io, f.a(), try z(&f, "{s}/p.toml", .{ww}), "a = 1\n");
+        try t.expectError(error.UntrustedDirectory, c.safefile.open(f.a(), try z(&f, "{s}/p.toml", .{ww}), true, &fl));
+        try t.expect(std.mem.indexOf(u8, fl.msg, "writable by others (mode 1777)") != null);
+        try t.expectError(error.FileNotFound, cwd.statFile(io, try z(&f, "{s}/p.toml", .{ww}), .{}));
+        try c.writeAtomic(io, f.a(), try z(&f, "{s}/private/p.toml", .{ww}), "a = 1\n");
         // A dir owned by another user (uid 65534), even 0755, as root.
         const other = try z(&f, "{s}/nobody", .{dir});
         try cwd.createDirPath(io, other);
@@ -545,6 +674,16 @@ test "lock: private regular file only, bounded wait" {
     try t.expectError(error.LockUntrusted, a.lock(f.a(), 100, &fl));
     try t.expectError(error.FileNotFound, cwd.statFile(io, other, .{}));
     try t.expectEqual(@as(usize, 0), linux.unlinkat(linux.AT.FDCWD, lpath, 0));
+    // Our own lock but readable by others (0644): anyone could flock a
+    // read-only fd and stall writers, so it is refused too.
+    {
+        const r = linux.openat(linux.AT.FDCWD, lpath, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o600);
+        _ = linux.close(@intCast(r));
+        try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, lpath, 0o644));
+        try t.expectError(error.LockUntrusted, a.lock(f.a(), 100, &fl));
+        try t.expect(std.mem.indexOf(u8, fl.msg, "mode 0644") != null);
+        try t.expectEqual(@as(usize, 0), linux.unlinkat(linux.AT.FDCWD, lpath, 0));
+    }
     // A lock owned by someone else is refused (root only can set that up).
     if (linux.geteuid() == 0) {
         const r = linux.openat(linux.AT.FDCWD, lpath, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o600);
