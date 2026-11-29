@@ -104,6 +104,17 @@ pub const Status = struct {
     details: []const []const u8 = &.{},
 };
 
+/// An event the backend produced on its own (instance exit
+/// `<id>.completed`/`<id>.failed`, governor notices). The server drains
+/// these after each tick and delivers them to awaiters like a client emit.
+pub const Event = struct {
+    topic: []const u8,
+    source: []const u8,
+    /// 0 = the server assigns one.
+    seq: u64 = 0,
+    payload: ?std.json.Value = null,
+};
+
 pub const Backend = struct {
     ptr: *anyopaque,
     vt: *const VTable,
@@ -123,6 +134,13 @@ pub const Backend = struct {
         tick: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) void,
         /// Graceful stop: checkpoint and stop every instance.
         shutdown: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) void,
+        /// Creator uid of instance `name` (from SpawnSpec.caller); null =
+        /// unknown instance or unknown owner (then only admins may touch it).
+        /// Optional: a null entry means no owner is ever known.
+        owner: ?*const fn (ptr: *anyopaque, name: []const u8) ?u32 = null,
+        /// Events produced since the last call, allocated in `arena`.
+        /// Optional: a null entry means none.
+        drain: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const Event = null,
     };
 
     pub fn list(b: Backend, a: std.mem.Allocator) Outcome([]const InstanceRow) {
@@ -157,6 +175,14 @@ pub const Backend = struct {
     }
     pub fn shutdown(b: Backend, a: std.mem.Allocator) void {
         b.vt.shutdown(b.ptr, a);
+    }
+    pub fn owner(b: Backend, n: []const u8) ?u32 {
+        const f = b.vt.owner orelse return null;
+        return f(b.ptr, n);
+    }
+    pub fn drain(b: Backend, a: std.mem.Allocator) []const Event {
+        const f = b.vt.drain orelse return &.{};
+        return f(b.ptr, a);
     }
 };
 
