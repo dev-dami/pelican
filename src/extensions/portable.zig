@@ -226,13 +226,17 @@ pub const Ext = struct {
         return null;
     }
 
-    /// Drain stderr; calls `sink(ctx, line)` per line. Long lines are split.
+    /// Drain stderr, at most `read_budget` bytes per call (a spamming
+    /// extension cannot hold the loop); calls `sink(ctx, line)` per line.
+    /// Long lines are split.
     pub fn readErr(self: *Ext, ctx: anytype, comptime sink: fn (@TypeOf(ctx), *Ext, []const u8) void) void {
         const c = self.child orelse return;
         var buf: [4096]u8 = undefined;
-        while (true) {
-            const r = linux.read(c.err, &buf, buf.len);
+        var budget: usize = read_budget;
+        while (budget > 0) {
+            const r = linux.read(c.err, &buf, @min(buf.len, budget));
             if (linux.errno(r) != .SUCCESS or r == 0) break;
+            budget -= r;
             for (buf[0..r]) |b| {
                 if (b == '\n' or self.errbuf.items.len >= max_err_line) {
                     sink(ctx, self, self.errbuf.items);

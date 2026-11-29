@@ -75,6 +75,8 @@ pub const Host = struct {
     policies: []const extconfig.PolicyConfig = &.{},
     outbox: std.ArrayList(Pending) = .empty,
     outbox_dropped: u64 = 0,
+    /// Killed children not yet reaped; `pump` reaps them via their pidfds.
+    zombies: std.ArrayList(proc.Child) = .empty,
     /// Set by a failed `loadAll` parse: file and line of the problem.
     diag: extconfig.Diag = .{},
     diag_file: []const u8 = "",
@@ -85,6 +87,11 @@ pub const Host = struct {
 
     pub fn deinit(self: *Host) void {
         self.unloadAll();
+        for (self.zombies.items) |z| {
+            _ = proc.stop(z, 100);
+            _ = linux.close(z.pidfd);
+        }
+        self.zombies.deinit(self.gpa);
         self.exts.deinit(self.gpa);
         for (self.outbox.items) |p| self.freePending(p);
         self.outbox.deinit(self.gpa);
@@ -197,6 +204,7 @@ pub const Host = struct {
             return;
         };
         const cg_procs = self.setupCgroup(a, ext);
+        var sd: proc.SpawnDiag = .{};
         const child = proc.spawn(a, .{
             .exe = exe,
             .argv = ext.cfg.command,
@@ -204,8 +212,9 @@ pub const Host = struct {
             .limits = .{ .address_space = ext.cfg.memory_max },
             .drop_to = if (ext.cfg.privileged) null else .{ .uid = ext.cfg.uid, .gid = ext.cfg.gid },
             .cgroup_procs = cg_procs,
+            .diag = &sd,
         }) catch {
-            self.log("{s}: spawn failed", .{ext.cfg.name});
+            self.log("{s}: spawn failed at {s} (errno {d})", .{ ext.cfg.name, if (sd.step.len > 0) sd.step else "fork", sd.errno });
             self.scheduleRestart(ext);
             return;
         };
@@ -293,12 +302,34 @@ pub const Host = struct {
         self.log("{s}: restarting in {d} ms (restart #{d})", .{ ext.cfg.name, ext.backoff_ms, ext.restarts });
     }
 
+    /// Close a dead child's pidfd, or keep it for `pump` to reap later.
+    fn bury(self: *Host, c: proc.Child, is_reaped: bool) void {
+        if (!is_reaped) {
+            self.zombies.append(self.gpa, c) catch {
+                _ = linux.close(c.pidfd); // init reaps it once we are gone
+            };
+            return;
+        }
+        _ = linux.close(c.pidfd);
+    }
+
+    fn reapZombies(self: *Host) void {
+        var i: usize = self.zombies.items.len;
+        while (i > 0) {
+            i -= 1;
+            const z = self.zombies.items[i];
+            if (!proc.reaped(z.pid, z.pidfd)) continue;
+            _ = linux.close(z.pidfd);
+            _ = self.zombies.swapRemove(i);
+        }
+    }
+
     /// Kill a crashed/hung extension and schedule its restart.
     fn fail(self: *Host, ext: *portable.Ext, why: []const u8) void {
         self.log("{s}: {s}", .{ ext.cfg.name, why });
         if (ext.child) |c| {
             ext.readErr(self, logErrLine);
-            proc.kill(c.pid);
+            self.bury(c, proc.kill(c));
         }
         if (ext.errbuf.items.len > 0) self.logErrLine(ext, ext.errbuf.items);
         ext.closeChild();
@@ -308,7 +339,7 @@ pub const Host = struct {
 
     fn disable(self: *Host, ext: *portable.Ext, why: []const u8) void {
         self.log("{s}: disabled: {s}", .{ ext.cfg.name, why });
-        if (ext.child) |c| proc.kill(c.pid);
+        if (ext.child) |c| self.bury(c, proc.kill(c));
         ext.closeChild();
         ext.clearReply();
         ext.state = .disabled;
@@ -319,12 +350,23 @@ pub const Host = struct {
 
     /// Do all pending I/O: read lines, drain stderr, flush queued writes,
     /// detect crashes and handshake timeouts, restart due extensions.
-    /// Waits at most `timeout_ms` (0 = just poll).
+    /// Waits at most `timeout_ms` (0 = just poll). Deadlines are handled
+    /// first; each extension gets at most 64 KiB of stdout and 64 KiB of
+    /// stderr per call; exits are seen through pidfds (never waitpid).
     pub fn pump(self: *Host, timeout_ms: u32) void {
-        var fds: [max_extensions * 2]linux.pollfd = undefined;
-        var owner: [max_extensions * 2]*portable.Ext = undefined;
-        var n: usize = 0;
+        self.reapZombies();
         const now0 = proc.nowMs();
+        for (self.exts.items) |e| {
+            switch (e.state) {
+                .handshaking => if (now0 >= e.deadline_ms) self.fail(e, "handshake timed out"),
+                .backoff => if (now0 >= e.next_start_ms) self.start(e),
+                else => {},
+            }
+        }
+        const per = 3;
+        var fds: [max_extensions * per]linux.pollfd = undefined;
+        var owner: [max_extensions]*portable.Ext = undefined;
+        var n: usize = 0;
         var wait: i64 = timeout_ms;
         for (self.exts.items) |e| {
             switch (e.state) {
@@ -333,25 +375,24 @@ pub const Host = struct {
                 else => {},
             }
             const c = e.child orelse continue;
-            fds[n] = .{ .fd = c.sock, .events = linux.POLL.IN | (if (e.outq.items.len > 0) @as(i16, linux.POLL.OUT) else 0), .revents = 0 };
-            owner[n] = e;
-            n += 1;
-            fds[n] = .{ .fd = c.err, .events = linux.POLL.IN, .revents = 0 };
+            fds[n * per] = .{ .fd = c.sock, .events = linux.POLL.IN | (if (e.outq.items.len > 0) @as(i16, linux.POLL.OUT) else 0), .revents = 0 };
+            fds[n * per + 1] = .{ .fd = c.err, .events = linux.POLL.IN, .revents = 0 };
+            fds[n * per + 2] = .{ .fd = c.pidfd, .events = linux.POLL.IN, .revents = 0 };
             owner[n] = e;
             n += 1;
         }
+        if (self.zombies.items.len > 0) wait = @min(wait, 50);
         if (n > 0 or wait > 0) {
             if (n == 0) {
                 proc.sleepMs(@intCast(wait));
-            } else _ = linux.poll(&fds, n, @intCast(wait));
+            } else _ = linux.poll(&fds, n * per, @intCast(wait));
         }
-        var i: usize = 0;
-        while (i < n) : (i += 2) {
-            const e = owner[i];
+        for (owner[0..n], 0..) |e, k| {
+            const f = fds[k * per ..][0..per];
             if (e.child == null) continue;
-            if (fds[i + 1].revents != 0) e.readErr(self, logErrLine);
-            if (fds[i].revents & linux.POLL.OUT != 0) e.flush();
-            if (fds[i].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0) {
+            if (f[1].revents != 0) e.readErr(self, logErrLine);
+            if (f[0].revents & linux.POLL.OUT != 0) e.flush();
+            if (f[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR) != 0) {
                 const rr = e.readSock();
                 if (rr != .overflow) self.processLines(e);
                 if (e.child == null) continue;
@@ -368,14 +409,8 @@ pub const Host = struct {
                     },
                 }
             }
-        }
-        const now = proc.nowMs();
-        for (self.exts.items) |e| {
-            switch (e.state) {
-                .handshaking => if (now >= e.deadline_ms) self.fail(e, "handshake timed out"),
-                .ready => if (e.child) |c| if (proc.reaped(c.pid)) self.fail(e, "process exited"),
-                .backoff => if (now >= e.next_start_ms) self.start(e),
-                else => {},
+            if (f[2].revents != 0 and e.state == .ready) {
+                if (e.child) |c| if (proc.reaped(c.pid, c.pidfd)) self.fail(e, "process exited");
             }
         }
     }
@@ -656,8 +691,9 @@ pub const Host = struct {
             portable.encodeShutdown(&w) catch unreachable;
             _ = e.send(w.buffered());
             _ = linux.shutdown(c.sock, linux.SHUT.WR);
-            proc.stop(c.pid, 500);
+            const gone = proc.stop(c, 500);
             e.readErr(self, logErrLine);
+            self.bury(c, gone);
         }
         e.closeChild();
         removeCgroup(e);
@@ -713,16 +749,18 @@ pub const Host = struct {
         try self.load(parsed);
     }
 
-    /// Fds the daemon may add to its event loop; when any is readable, call
-    /// `pump(0)`. Also call `pump(0)` periodically (restarts, timeouts).
+    /// Fds the daemon may add to its event loop (socket, stderr and pidfd
+    /// per extension); when any is readable, call `pump(0)`. Also call
+    /// `pump(0)` periodically (restarts, timeouts).
     pub fn pollFds(self: *Host, buf: []linux.fd_t) []linux.fd_t {
         var n: usize = 0;
         for (self.exts.items) |e| {
             const c = e.child orelse continue;
-            if (n + 2 > buf.len) break;
+            if (n + 3 > buf.len) break;
             buf[n] = c.sock;
             buf[n + 1] = c.err;
-            n += 2;
+            buf[n + 2] = c.pidfd;
+            n += 3;
         }
         return buf[0..n];
     }
