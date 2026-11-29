@@ -7,24 +7,42 @@ dependencies: no Docker, no libc, no package manager.
 Needs Linux with cgroup v2, on x86_64 or aarch64. The minimum kernel version
 is not settled yet. Tested on Ubuntu 24.04 (kernel 6.8).
 
-## One-line install
+## Quick install
 
 Releases are not published yet (see [Open questions](#open-questions)).
-Once they are, set `URL` to the release download directory and run:
+Once they are, set `URL` to the release download directory and `VER` to the
+release version. `scripts/release.sh` names tarballs
+`pelican-<VER>-<arch>-linux.tar.gz`, where `<VER>` is `.version` in
+`build.zig.zon` (currently `0.1.0-dev`).
+
+The steps download into a fresh temp dir, check the tarball against
+`sha256sums` before unpacking anything, and only then run the installer. Do
+not pipe a download into a shell.
 
 ```sh
+set -eu
+URL=https://example.invalid/pelican/releases/0.1.0-dev   # the real download dir
+VER=0.1.0-dev
+NAME="pelican-$VER-$(uname -m)-linux"
+DIR="$(mktemp -d)"
+curl -fsSL -o "$DIR/$NAME.tar.gz" "$URL/$NAME.tar.gz"
+curl -fsSL -o "$DIR/sha256sums"   "$URL/sha256sums"
+# Keep only our tarball's line; a missing line fails here.
+grep -F "  $NAME.tar.gz" "$DIR/sha256sums" >"$DIR/$NAME.sha256"
+(cd "$DIR" && sha256sum -c "$NAME.sha256")
+tar -xzf "$DIR/$NAME.tar.gz" -C "$DIR"
+
 # As root: system service, started now
-curl -fsSL "$URL/pelican-0.1.0-$(uname -m)-linux.tar.gz" | tar xz && sudo sh pelican-*/install.sh --start
+sudo sh "$DIR/$NAME/install.sh" --start
+# Or as a normal user: rootless, no sudo
+sh "$DIR/$NAME/install.sh" --start
 
-# As a normal user: rootless, no sudo
-curl -fsSL "$URL/pelican-0.1.0-$(uname -m)-linux.tar.gz" | tar xz && sh pelican-*/install.sh --start
+rm -rf "$DIR"
 ```
 
-Check the download first if you can: every release has a `sha256sums` file.
-
-```sh
-sha256sum -c --ignore-missing sha256sums
-```
+`sha256sums` only proves the tarball matches the list from the same server.
+It does not prove who published it. Get the checksums over a channel you
+trust if you can (signed releases are an open question).
 
 From a source tree, build first and run the installer from `packaging/`:
 
