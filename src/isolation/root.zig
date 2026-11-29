@@ -14,12 +14,20 @@
 //!   (workspace and tmp_dir rw via pinned fds, system dirs ro),
 //!   no_new_privs, seccomp, rlimits. As root it drops to `Spec.uid/gid`
 //!   (required) with no groups and no capabilities; not root but holding
-//!   uid/gid 0 in any real/saved slot is refused. Without a net ns, seccomp
-//!   allows only AF_UNIX sockets, and none at all (socketpair only) unless
-//!   Landlock ABI 6 scopes abstract sockets or `Spec.allow_unix`. Host
-//!   filesystem paths, no private view; no granted path may overlap the
-//!   daemon run dir.
+//!   uid/gid 0 in any real/saved slot is refused. Without a net ns and no
+//!   network wanted, seccomp denies every socket() family. Host filesystem
+//!   paths, no private view; no granted path may overlap the daemon run dir.
 //! - limits_only: setsid, rlimits, cgroup. NOT a security boundary.
+//!
+//! Unix sockets (full and light, every network policy): seccomp fails
+//! socket(AF_UNIX) with EPERM unless `Spec.allow_unix`; socketpair(AF_UNIX,
+//! stream/seqpacket) still works. Landlock ABI 4 does not mediate connect()
+//! on a pathname unix socket and light has no mount namespace, so without
+//! this a sandbox reaches the operator's systemd user bus and runs commands
+//! outside it via StartTransientUnit; a sandbox in the host net namespace
+//! also reaches host abstract sockets. An AF_UNIX socket on stdio is
+//! refused in every rung (SCM_RIGHTS could pass one in), and every other
+//! inherited fd is closed at exec.
 const std = @import("std");
 const linux = std.os.linux;
 const impl = @import("launch.zig");
@@ -113,9 +121,11 @@ pub const Spec = struct {
     /// workspace, may contain it or lie inside it. Null = "/run/pelican";
     /// rootless daemons must pass theirs.
     run_dir: ?[]const u8 = null,
-    /// Light without a net ns and without Landlock ABI 6: keep AF_UNIX
-    /// sockets (host abstract unix sockets become reachable; reported in
-    /// `Child.reduced.host_abstract_unix`). Default: socket() denied.
+    /// Keep socket(AF_UNIX) and accept AF_UNIX stdio. Default false: seccomp
+    /// denies socket(AF_UNIX) in every rung, because host unix sockets (the
+    /// operator's D-Bus user bus, systemd's private socket, abstract
+    /// sockets in a shared net ns) are a way out of the sandbox. Light
+    /// reports it in `Child.reduced.host_unix`.
     allow_unix: bool = false,
     /// Absolute cgroup dir to start in; null = inherit.
     cgroup_path: ?[]const u8 = null,
@@ -167,13 +177,14 @@ pub const Reduced = struct {
     /// `missing.net` and no network wanted: seccomp allows socket() and
     /// socketpair() for AF_UNIX only; every other family fails with EPERM.
     inet_seccomp: bool = false,
-    /// Also socket(AF_UNIX) fails (no net ns, no Landlock ABI 6, no
-    /// `Spec.allow_unix`): host abstract sockets stay out of reach.
-    /// socketpair(AF_UNIX, stream/seqpacket) still works.
+    /// With `inet_seccomp`: socket(AF_UNIX) fails too (the default; it
+    /// does in every rung without `Spec.allow_unix`, but only here does it
+    /// change what the warning says). socketpair(AF_UNIX, stream/seqpacket)
+    /// still works.
     unix_denied: bool = false,
-    /// `Spec.allow_unix` with no net ns and no ABI 6: host abstract unix
-    /// sockets are reachable from the sandbox.
-    host_abstract_unix: bool = false,
+    /// `Spec.allow_unix`: host unix sockets (pathname ones always, as light
+    /// has no mount ns; abstract ones too without a net ns) are reachable.
+    host_unix: bool = false,
     /// `missing.pid`: Landlock ABI 6 signal scoping blocks signals to
     /// processes outside the sandbox. False = same-uid host processes can be
     /// signalled.
@@ -184,7 +195,7 @@ pub const Reduced = struct {
 
     /// Anything to warn about.
     pub fn any(r: Reduced) bool {
-        return r.missing.any() or r.inet_seccomp or r.unix_denied or r.host_abstract_unix;
+        return r.missing.any() or r.inet_seccomp or r.unix_denied or r.host_unix;
     }
 
     /// One short sentence for an operator warning, clauses joined by "; ",
@@ -196,7 +207,7 @@ pub const Reduced = struct {
         const clauses = [_]struct { bool, []const u8 }{
             .{ r.missing.net and r.unix_denied, "no network namespace: outbound sockets are blocked (unix sockets too, socketpair only); git over ssh and curl will fail" },
             .{ r.missing.net and r.inet_seccomp and !r.unix_denied, "no network namespace: outbound sockets are blocked (unix sockets only); git over ssh and curl will fail" },
-            .{ r.host_abstract_unix, "host abstract unix sockets are reachable from the sandbox" },
+            .{ r.host_unix, "unix sockets allowed: host unix sockets (D-Bus, systemd) are reachable from the sandbox" },
             .{ r.missing.pid and r.signal_scope, "no pid namespace: host processes are visible (signals to them are blocked by Landlock)" },
             .{ r.missing.pid and !r.signal_scope, "no pid namespace: host processes are visible and same-uid ones can be signalled" },
             .{ r.missing.user, "no user namespace" },
@@ -421,6 +432,9 @@ test "Reduced.describe: actionable sentence per gap, empty when complete, trunca
     var tiny: [8]u8 = undefined;
     try std.testing.expectEqualStrings("no netwo", all.describe(&tiny));
     try std.testing.expectEqualStrings("", all.describe(&.{}));
+    const unix: Reduced = .{ .host_unix = true };
+    try std.testing.expect(unix.any());
+    try std.testing.expectEqualStrings("unix sockets allowed: host unix sockets (D-Bus, systemd) are reachable from the sandbox", unix.describe(&buf));
 }
 
 test "fd budget per rung" {

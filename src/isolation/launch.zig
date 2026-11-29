@@ -101,10 +101,11 @@ pub const Policy = struct {
     gid: u32 = 0,
     /// Light launched by root: map uid/gid 1:1 and drop to them.
     drop_uid: bool = false,
-    /// The spec asked for no network (namespaces.net): stdio sockets other
-    /// than AF_UNIX are refused.
+    /// The spec asked for no network (namespaces.net): no stdio socket of
+    /// any family is accepted.
     no_net: bool = false,
-    /// Light, no net ns, no Landlock ABI 6: keep AF_UNIX sockets anyway.
+    /// `Spec.allow_unix`: seccomp keeps socket(AF_UNIX) and AF_UNIX stdio
+    /// is accepted (when the network is allowed).
     allow_unix: bool = false,
     /// Light: Landlock rules; workspace/tmp/rw entries carry pinned fds.
     rules: []const landlock.Rule = &.{},
@@ -266,7 +267,9 @@ const Plan = struct {
     // rung light
     rules: []const landlock.Rule = &.{},
     drop_uid: bool = false,
-    net_filter: seccomp.NetFilter = .none,
+    /// Default-deny: every path that forgets to choose still blocks
+    /// socket(AF_UNIX).
+    net_filter: seccomp.NetFilter = .no_unix,
     rlimits: []const root.Rlimit = &.{},
     /// Child ends for fd 0,1,2; -1 = inherit.
     stdio: [3]fd_t = .{ -1, -1, -1 },
@@ -643,13 +646,17 @@ const StdioSet = struct {
         return set;
     }
 
-    /// No network: no stdio fd may be a socket. Pipes, files, ttys and
-    /// /dev/null pass. Refused: every family (a TCP socket as stdout is a
-    /// way out), and every AF_UNIX socket too, connected stream pairs
-    /// included: SCM_RIGHTS lets the other end hand the sandbox a network
-    /// socket, and datagram/listening/unconnected ones reach host paths.
-    /// An fd that cannot be inspected is refused.
-    fn checkNoNet(set: *const StdioSet, diag: ?*root.Diag) Error!void {
+    /// Every rung, every policy: no AF_UNIX socket on stdio unless
+    /// `Spec.allow_unix`, connected stream pairs included: SCM_RIGHTS lets
+    /// the other end hand the sandbox a host socket (the user bus, say),
+    /// and datagram/listening/unconnected ones reach host paths. No
+    /// network (`pol.no_net`): no socket of any family either (a TCP
+    /// socket as stdout is a way out), `allow_unix` or not. Pipes, files,
+    /// ttys and /dev/null pass. An fd that cannot be inspected is refused.
+    /// Every other inherited fd is closed at exec (close_range CLOEXEC).
+    fn checkSockets(set: *const StdioSet, diag: ?*root.Diag, pol: *const Policy) Error!void {
+        if (!pol.no_net and pol.allow_unix) return;
+        const why: []const u8 = if (pol.no_net) "the policy denies network" else "unix sockets are denied unless spec.allow_unix";
         for (set.s, 0..) |x, i| {
             const fd: fd_t = switch (x) {
                 .fd => |f| f,
@@ -660,15 +667,15 @@ const StdioSet = struct {
             switch (noNetStdio(fd)) {
                 .ok => {},
                 .inspect => |e| {
-                    diagSet(diag, "isolation: stdio {d}: cannot inspect fd ({s}) and the policy denies network; refusing", .{ i, @tagName(e) });
+                    diagSet(diag, "isolation: stdio {d}: cannot inspect fd ({s}) and {s}; refusing", .{ i, @tagName(e), why });
                     return error.InvalidSpec;
                 },
-                .family => |dom| {
+                .family => |dom| if (pol.no_net) {
                     diagSet(diag, "isolation: stdio {d} is a non-unix socket (family {d}) but the policy denies network", .{ i, dom });
                     return error.InvalidSpec;
                 },
-                .refused => |why| {
-                    diagSet(diag, "isolation: stdio {d} is a unix socket ({s}), but the policy denies network; pass .pipe, .devnull, a pipe or a file", .{ i, why });
+                .refused => |kind| {
+                    diagSet(diag, "isolation: stdio {d} is a unix socket ({s}), but {s}; pass .pipe, .devnull, a pipe or a file", .{ i, kind, why });
                     return error.InvalidSpec;
                 },
             }
@@ -690,7 +697,7 @@ const NoNetVerdict = union(enum) {
     refused: []const u8,
 };
 
-/// See `StdioSet.checkNoNet`.
+/// See `StdioSet.checkSockets`.
 fn noNetStdio(fd: fd_t) NoNetVerdict {
     var st: linux.Statx = undefined;
     const src = if (hooks.stdio_inspect_fail) @as(usize, @bitCast(-@as(isize, @intFromEnum(linux.E.IO)))) else linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st);
@@ -707,7 +714,7 @@ fn noNetStdio(fd: fd_t) NoNetVerdict {
     if (dom != linux.AF.UNIX) return .{ .family = dom };
     if (listening != 0) return .{ .refused = "listening: accept reaches host clients" };
     if (ty == linux.SOCK.DGRAM) return .{ .refused = "datagram: sendto reaches any host socket path" };
-    return .{ .refused = "SCM_RIGHTS over it can pass in a network socket" };
+    return .{ .refused = "SCM_RIGHTS over it can pass in a host or network socket" };
 }
 
 fn sockOpt(fd: fd_t, opt: u32, v: *u32) linux.E {
@@ -958,10 +965,15 @@ fn probeNamespaces(want: u64) u64 {
     return allowed;
 }
 
+/// Seccomp socket rules for one child. socket(AF_UNIX) is denied in every
+/// rung unless `allow_unix` (see seccomp.NetFilter for why; Landlock ABI 6
+/// abstract scoping does not cover pathname sockets, so it earns no
+/// exemption). Without a net namespace and no network wanted, every other
+/// family is denied too.
 fn netFilterFor(want_no_net: bool, got_netns: bool, allow_unix: bool) seccomp.NetFilter {
-    if (!want_no_net or got_netns) return .none;
-    if (allow_unix or landlock.abiVersion() >= 6) return .unix_only;
-    return .no_sockets;
+    const inet_blocked = want_no_net and !got_netns;
+    if (inet_blocked) return if (allow_unix) .unix_only else .no_sockets;
+    return if (allow_unix) .none else .no_unix;
 }
 
 /// Child end of a stdio slot (-1 = inherit). A `.pipe` parent end goes into
@@ -1135,7 +1147,7 @@ const SpawnOpts = struct {
     pin_ns: bool = false,
     /// Light, the spec asked for no network.
     want_no_net: bool = false,
-    /// Light: keep AF_UNIX when only seccomp guards the network.
+    /// `Spec.allow_unix`: seccomp keeps socket(AF_UNIX).
     allow_unix: bool = false,
 };
 
@@ -1250,14 +1262,14 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     return child;
 }
 
-fn reducedFor(want: u64, got: u64, want_no_net: bool, filter: seccomp.NetFilter) root.Reduced {
+fn reducedFor(want: u64, got: u64, filter: seccomp.NetFilter) root.Reduced {
     const missing = nsSet(want & ~got);
     const abi6 = landlock.abiVersion() >= 6;
     return .{
         .missing = missing,
-        .inet_seccomp = filter != .none,
+        .inet_seccomp = filter == .unix_only or filter == .no_sockets,
         .unix_denied = filter == .no_sockets,
-        .host_abstract_unix = missing.net and want_no_net and filter == .unix_only and !abi6,
+        .host_unix = filter == .none or filter == .unix_only,
         .signal_scope = missing.pid and abi6,
     };
 }
@@ -1317,7 +1329,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     pol.drop_uid = mode == .light and euid == 0;
     pol.no_net = mode != .limits and spec.namespaces.net;
     pol.allow_unix = spec.allow_unix;
-    if (pol.no_net) try stdio.checkNoNet(spec.diag);
+    try stdio.checkSockets(spec.diag, pol);
     // Validate argv before touching the filesystem.
     var plan = try preparePlan(arena, .{ .argv = spec.argv, .diag = spec.diag, .cwd = "/" }, mode, pol);
 
@@ -1325,7 +1337,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     // it; the child has its own copy from clone, so ours goes at the end.
     var ws_pin: fd_t = -1;
     defer sys.close(ws_pin);
-    var o: SpawnOpts = .{ .want_ns = if (mode == .limits) 0 else nsFlags(spec.namespaces, mode) };
+    var o: SpawnOpts = .{ .want_ns = if (mode == .limits) 0 else nsFlags(spec.namespaces, mode), .allow_unix = spec.allow_unix };
     if (mode == .full) {
         var opt_rf = spec.rootfs;
         if (spec.rootfs.lower_fds.len > 0) {
@@ -1366,7 +1378,6 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
         try checkRunDir(spec.diag, spec.run_dir, pol.rules);
         o.fallback = true;
         o.want_no_net = spec.namespaces.net;
-        o.allow_unix = spec.allow_unix;
         // Root: map the drop target 1:1 so the child can switch to it.
         if (pol.drop_uid) o.maps = .{
             .uid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ spec.uid, spec.uid }),
@@ -1395,7 +1406,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     };
     pol.pidfd = @intCast(dup);
     pol.ns_flags = child.ns_flags;
-    if (mode == .light) pol.reduced = reducedFor(o.want_ns, child.ns_flags, o.want_no_net, plan.net_filter);
+    if (mode == .light) pol.reduced = reducedFor(o.want_ns, child.ns_flags, plan.net_filter);
     child.reduced = pol.reduced;
     register(pol);
     child.policy = pol;
@@ -1464,7 +1475,7 @@ pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child 
             return error.NoSuchProcess;
         },
     }
-    if (pol.no_net) try stdio.checkNoNet(x.diag);
+    try stdio.checkSockets(x.diag, pol);
     var child = if (pol.rung != .full) try enterSibling(arena, pol, x, stdio.s) else try enterFull(arena, pol, x, stdio.s);
     child.policy = pol;
     child.policy_id = pol.id;
@@ -1478,6 +1489,7 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
         return error.InvalidSpec;
     }
     var plan = try preparePlan(arena, x, .enter, pol);
+    plan.net_filter = netFilterFor(false, true, pol.allow_unix);
     plan.ns_fds = pol.ns_fds;
     plan.userns = pol.ns_flags & linux.CLONE.NEWUSER != 0;
     plan.cgroup_fd = pol.cgroup_fd;
@@ -1944,9 +1956,10 @@ test "light: refused net namespace keeps the others, denies inet sockets, report
     try testing.expect(c.ns_flags & linux.CLONE.NEWPID != 0);
     try testing.expect(c.reduced.missing.net and !c.reduced.missing.pid);
     try testing.expect(c.reduced.inet_seccomp);
-    // No net ns and no Landlock ABI 6: AF_UNIX socket() is denied too.
-    try testing.expectEqual(landlock.abiVersion() < 6, c.reduced.unix_denied);
-    try testing.expect(!c.reduced.host_abstract_unix);
+    // No net ns: AF_UNIX socket() is denied too, Landlock ABI 6 or not
+    // (abstract scoping does not cover pathname sockets).
+    try testing.expect(c.reduced.unix_denied);
+    try testing.expect(!c.reduced.host_unix);
     try testing.expect(c.policy.?.no_net);
 }
 
@@ -2116,6 +2129,97 @@ test "no-net stdio: every unix socket is refused, even a connected stream pair (
             try testing.expectError(error.InvalidSpec, r);
             try testing.expect(std.mem.indexOf(u8, d.message(), cs.needle) != null);
         }
+    }
+}
+
+test "netFilterFor: socket(AF_UNIX) denied in every combination unless allow_unix" {
+    // want_no_net, got_netns, allow_unix -> filter
+    const C = struct { bool, bool, bool, seccomp.NetFilter };
+    const cases = [_]C{
+        .{ false, false, false, .no_unix }, // network allowed, host netns (the full+network hole)
+        .{ false, true, false, .no_unix },
+        .{ true, true, false, .no_unix }, // own net ns: pathname sockets still reachable in light
+        .{ true, false, false, .no_sockets },
+        .{ true, false, true, .unix_only },
+        .{ false, false, true, .none },
+        .{ true, true, true, .none },
+    };
+    for (cases) |c| try testing.expectEqual(c[3], netFilterFor(c[0], c[1], c[2]));
+    // A plan nobody configured still denies unix sockets.
+    try testing.expectEqual(seccomp.NetFilter.no_unix, std.meta.fieldInfo(Plan, .net_filter).defaultValue().?);
+}
+
+test "unix stdio is refused in every rung with network allowed; allow_unix accepts it (real)" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var fds: [2]i32 = .{ -1, -1 };
+    try testing.expect(sys.ok(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer for (fds) |f| sys.close(f);
+    const net_ok: root.Namespaces = .{ .net = false };
+    const specs = [_]root.Spec{
+        .{ .rung = .limits_only, .argv = &.{"/bin/true"}, .cwd = "/" },
+        .{ .rung = .light, .uid = 65534, .gid = 65534, .namespaces = net_ok, .argv = &.{"/bin/true"}, .cwd = "/" },
+        .{ .rung = .full, .namespaces = net_ok, .argv = &.{"/bin/true"}, .cwd = "/" },
+    };
+    for (specs) |base| {
+        var sp = base;
+        var d: root.Diag = .{};
+        sp.stdin = .devnull;
+        sp.stdout = .{ .fd = fds[0] };
+        sp.stderr = .devnull;
+        sp.diag = &d;
+        try testing.expectError(error.InvalidSpec, launch(a.allocator(), sp));
+        try testing.expect(std.mem.indexOf(u8, d.message(), "is a unix socket") != null);
+        try testing.expect(std.mem.indexOf(u8, d.message(), "spec.allow_unix") != null);
+    }
+    // Opt-in: limits_only with allow_unix accepts the same fd.
+    const c = try launch(a.allocator(), .{ .rung = .limits_only, .allow_unix = true, .argv = &.{"/bin/true"}, .cwd = "/", .stdin = .devnull, .stdout = .{ .fd = fds[0] }, .stderr = .devnull });
+    defer root.release(c);
+    try testing.expectEqual(@as(u32, 0), try root.wait(c));
+}
+
+test "an inherited AF_UNIX fd above stdio never reaches the child (real)" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    var fds: [2]i32 = .{ -1, -1 };
+    // No CLOEXEC: as if the daemon leaked a connected socket.
+    try testing.expect(sys.ok(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &fds)));
+    defer for (fds) |f| sys.close(f);
+    const script = try std.fmt.allocPrint(a.allocator(), "test ! -e /proc/self/fd/{d} && test ! -e /proc/self/fd/{d}", .{ fds[0], fds[1] });
+    const c = try launch(a.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sh", "-c", script }, .cwd = "/", .stdin = .devnull, .stdout = .devnull, .stderr = .devnull });
+    defer root.release(c);
+    try testing.expectEqual(@as(u32, 0), try root.wait(c));
+}
+
+test "light with network allowed: socket(AF_UNIX) is EPERM, socketpair and inet work (real, root, python3)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    if (!sys.ok(linux.access("/usr/bin/python3", linux.X_OK))) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "unixdeny");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    const py =
+        \\import socket, errno, sys
+        \\for fam in (socket.AF_UNIX,):
+        \\    try:
+        \\        socket.socket(fam, socket.SOCK_STREAM); sys.exit(3)
+        \\    except PermissionError as e:
+        \\        assert e.errno == errno.EPERM
+        \\a, b = socket.socketpair(); a.send(b"x"); assert b.recv(1) == b"x"
+        \\socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close()
+    ;
+    for ([_]bool{ false, true }) |allow| {
+        var d: root.Diag = .{};
+        const c = launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .namespaces = .{ .net = false }, .allow_unix = allow, .workspace = ws, .argv = &.{ "/usr/bin/python3", "-c", py }, .stdout = .devnull, .stderr = .devnull, .diag = &d }) catch |e| {
+            std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+            return e;
+        };
+        defer root.release(c);
+        // allow_unix: socket() succeeds, so the script exits 3.
+        try testing.expectEqual(@as(u32, if (allow) 3 else 0), try root.wait(c));
+        try testing.expectEqual(allow, c.reduced.host_unix);
     }
 }
 
