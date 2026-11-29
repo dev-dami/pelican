@@ -1118,3 +1118,23 @@ test "resolveLibs: env needs libc and the loader, all inside lib dirs" {
     try std.testing.expectError(error.LibMissing, resolveLibs(a.allocator(), std.testing.io, "/usr/bin/env", &.{"/nonexistent"}, &d));
     try std.testing.expect(std.mem.indexOf(u8, d.msg(), "outside the allowed lib dirs") != null);
 }
+
+test "rpathDirs: inside allowed dirs kept, missing skipped, outside or tokens rejected" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const io = std.testing.io;
+    var d: Diag = .{};
+    const usr_lib = std.Io.Dir.cwd().realPathFileAlloc(io, "/usr/lib", ar) catch return error.SkipZigTest;
+    const roots: []const []const u8 = &.{usr_lib};
+    const obj = try std.fs.path.join(ar, &.{ usr_lib, "x86_64-linux-gnu", "libfoo.so" });
+    std.Io.Dir.cwd().access(io, std.fs.path.dirname(obj).?, .{}) catch return error.SkipZigTest;
+    // $ORIGIN/.. is /usr/lib itself: allowed; a missing dir is skipped.
+    const ok = try rpathDirs(ar, io, "foo", obj, &.{"$ORIGIN/..:/nonexistent-rpath"}, roots, &d);
+    try std.testing.expectEqual(@as(usize, 1), ok.len);
+    try std.testing.expectEqualStrings(usr_lib, ok[0]);
+    try std.testing.expectError(error.LibMissing, rpathDirs(ar, io, "foo", obj, &.{"/etc"}, roots, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "outside the allowed lib dirs") != null);
+    try std.testing.expectError(error.LibMissing, rpathDirs(ar, io, "foo", obj, &.{"$LIB/x"}, roots, &d));
+    try std.testing.expectError(error.LibMissing, rpathDirs(ar, io, "foo", obj, &.{"lib"}, roots, &d));
+}
