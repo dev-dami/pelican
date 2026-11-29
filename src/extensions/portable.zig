@@ -37,7 +37,8 @@ pub const State = enum {
 };
 
 pub const Reply = struct {
-    allow: bool = true,
+    /// Hook verdict; null = missing or not a boolean (never approval).
+    allow: ?bool = null,
     ok: bool = true,
     /// Owned by the Ext's gpa until taken.
     text: []u8 = &.{},
@@ -53,7 +54,9 @@ pub const Ext = struct {
     /// Why it is disabled, for `list`.
     why: []const u8 = "",
     child: ?proc.Child = null,
-    cgroup_dir: ?[]u8 = null,
+    /// The extension's own cgroup dir (kept across restarts, closed and
+    /// removed on stop).
+    cgroup_fd: ?linux.fd_t = null,
 
     inbuf: std.ArrayList(u8) = .empty,
     /// inbuf[0..scanned] holds no '\n'.
@@ -95,7 +98,8 @@ pub const Ext = struct {
         self.outq.deinit(self.gpa);
         self.clearReply();
         self.meta.deinit();
-        if (self.cgroup_dir) |d| self.gpa.free(d);
+        if (self.cgroup_fd) |fd| _ = linux.close(fd);
+        self.cgroup_fd = null;
     }
 
     pub fn running(self: *const Ext) bool {
@@ -131,10 +135,7 @@ pub const Ext = struct {
 
     /// Close fds and reap after the process is (being) killed.
     pub fn closeChild(self: *Ext) void {
-        if (self.child) |c| {
-            _ = linux.close(c.sock);
-            _ = linux.close(c.err);
-        }
+        if (self.child) |*c| proc.closeIo(c);
         self.child = null;
         self.inbuf.clearRetainingCapacity();
         self.scanned = 0;
@@ -305,7 +306,8 @@ pub fn encodeCommand(w: *std.Io.Writer, id: u64, name: []const u8, args: []const
 pub const Incoming = union(enum) {
     hello,
     emit: struct { topic: []const u8, payload: ?std.json.Value },
-    hook_result: struct { id: u64, allow: bool, reason: []const u8 },
+    /// `allow` is null when missing or not a boolean.
+    hook_result: struct { id: u64, allow: ?bool, reason: []const u8 },
     command_result: struct { id: u64, ok: bool, output: []const u8 },
     log: struct { level: []const u8, msg: []const u8 },
 };
@@ -329,6 +331,14 @@ fn fbool(obj: std.json.ObjectMap, k: []const u8, default: bool) bool {
     return switch (v) {
         .bool => |b| b,
         else => default,
+    };
+}
+
+fn fboolOpt(obj: std.json.ObjectMap, k: []const u8) ?bool {
+    const v = obj.get(k) orelse return null;
+    return switch (v) {
+        .bool => |b| b,
+        else => null,
     };
 }
 
@@ -389,7 +399,7 @@ pub fn decode(root: std.json.Value) DecodeError!Incoming {
         if (!validTopic(topic)) return error.BadMessage;
         return .{ .emit = .{ .topic = topic, .payload = field(obj, "payload") } };
     }
-    if (eq(u8, t, "hook_result")) return .{ .hook_result = .{ .id = try fid(obj), .allow = fbool(obj, "allow", true), .reason = fstr(obj, "reason") orelse "" } };
+    if (eq(u8, t, "hook_result")) return .{ .hook_result = .{ .id = try fid(obj), .allow = fboolOpt(obj, "allow"), .reason = fstr(obj, "reason") orelse "" } };
     if (eq(u8, t, "command_result")) return .{ .command_result = .{ .id = try fid(obj), .ok = fbool(obj, "ok", true), .output = fstr(obj, "output") orelse "" } };
     if (eq(u8, t, "log")) return .{ .log = .{ .level = fstr(obj, "level") orelse "info", .msg = fstr(obj, "msg") orelse "" } };
     return error.BadMessage;
