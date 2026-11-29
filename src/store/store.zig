@@ -54,9 +54,17 @@ pub const Options = struct {
     checkpoint_max_entries: u32 = 200_000,
     /// Aggregate path-key bytes a checkpoint manifest may hold (RAM bound).
     checkpoint_max_key_bytes: u64 = 64 * 1024 * 1024,
-    /// Inode budget of upper+workspace per instance (quota reports
-    /// `files_over`; checkQuota fails). 0 = off.
+    /// Inode budget of upper+workspace per instance, dirs included (quota
+    /// reports `files_over`; checkQuota fails). 0 = off. The scan stops one
+    /// entry past it, so a huge tree costs no more than the budget.
     inode_max: u64 = 200_000,
+    /// Scan cap when `inode_max` is 0: past it quota fails with
+    /// TooManyFiles instead of walking on.
+    scan_max_entries: u64 = 4_000_000,
+    /// Hard-linked inodes a scan remembers for dedup (RAM bound).
+    scan_max_links: u32 = 65_536,
+    /// Test hook for the scan root (see fsutil.WalkOptions.root_hook).
+    scan_root_hook: ?fsutil.WalkHook = null,
 };
 
 pub const DestroyOptions = struct {
@@ -751,13 +759,21 @@ pub const Store = struct {
         return (try self.measureUsage(id)).bytes;
     }
 
-    /// Allocated bytes (st_blocks) and inodes of upper + workspace.
+    /// Allocated bytes (st_blocks) and inodes of upper + workspace. The
+    /// walk is bounded: it stops one entry past `inode_max` (the result
+    /// then reports files_over), or at `scan_max_entries` when the inode
+    /// budget is off (error.TooManyFiles).
     fn measureUsage(self: *Store, id: []const u8) !fsutil.Usage {
         var d = try self.openInst(id);
         defer d.close(self.io);
-        const a = try fsutil.du(self.io, self.gpa, d, "upper");
-        const b = try fsutil.du(self.io, self.gpa, d, "workspace");
-        return .{ .bytes = a.bytes + b.bytes, .files = a.files + b.files };
+        const cap: u64 = if (self.opts.inode_max != 0) self.opts.inode_max + 1 else self.opts.scan_max_entries;
+        var o: fsutil.DuOptions = .{ .max_entries = cap, .max_links = self.opts.scan_max_links, .root_hook = self.opts.scan_root_hook };
+        const a = try fsutil.duOpts(self.io, self.gpa, d, "upper", o);
+        o.max_entries = cap -| a.files;
+        const b: fsutil.Usage = if (a.truncated) .{ .truncated = true } else try fsutil.duOpts(self.io, self.gpa, d, "workspace", o);
+        const u: fsutil.Usage = .{ .bytes = a.bytes + b.bytes, .files = a.files + b.files, .truncated = a.truncated or b.truncated };
+        if (u.truncated and self.opts.inode_max == 0) return error.TooManyFiles;
+        return u;
     }
 
     /// Append an opaque event (group-committed). Returns its seq.

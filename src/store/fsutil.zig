@@ -81,8 +81,6 @@ pub const Fault = enum {
     marker_write,
     /// fsync of the recovered newest segment on open fails.
     open_sync,
-    /// The quota scan root is replaced by a mount between stat and open.
-    walk_root_swap,
     /// Reading checkpoint.json during compaction fails with an I/O error.
     compact_ckpt_read,
 };
@@ -309,6 +307,8 @@ pub const WalkOptions = struct {
     fix_perms: bool = false,
     /// Also report each descended dir again after its contents (removal).
     post_order: bool = false,
+    /// Test hook: runs between the root's stat and its open.
+    root_hook: ?WalkHook = null,
 };
 
 /// Test hook: runs right before a child dir is opened.
@@ -367,10 +367,14 @@ pub const Walker = struct {
         const st = try statAt(parent.handle, name_z);
         if (st.kind != .dir) return error.NotDir;
         if (opts.same_fs and otherMount(pst, st)) return error.CrossDevice;
+        if (opts.root_hook) |h| h.before_open(h.ctx, parent.handle, name_z);
         const fd = try openDirAt(parent.handle, name_z, opts.fix_perms);
         errdefer _ = linux.close(fd);
         const fst = try statFd(fd);
         if (fst.kind != .dir or fst.ino != st.ino or fst.dev != st.dev) return error.NotDir;
+        // Recheck what was opened: a mount placed on the path after the stat
+        // (even a bind of the same dir: same dev and ino, new mount id).
+        if (opts.same_fs and (otherMount(pst, fst) or otherMount(st, fst))) return error.CrossDevice;
         var w: Walker = .{ .gpa = gpa, .io = io, .opts = opts, .root = fst };
         try w.push(fd, name, fst);
         return w;
@@ -528,14 +532,33 @@ fn unlinkAt(fd: fd_t, name: [*:0]const u8, flags: u32) !void {
 pub const Usage = struct {
     /// Allocated bytes (st_blocks * 512), like `du`.
     bytes: u64 = 0,
+    /// Inodes below the root: files, dirs, symlinks, others (a hard-linked
+    /// inode once).
     files: u64 = 0,
+    /// The scan stopped at `DuOptions.max_entries`: both counts are lower
+    /// bounds.
+    truncated: bool = false,
+};
+
+pub const DuOptions = struct {
+    /// Stop after this many entries (bounds the scan's time).
+    max_entries: u64 = 4_000_000,
+    /// Hard-linked inodes remembered for dedup (bounds RAM). Past it, more
+    /// links are counted each time: an over-count, never an under-count.
+    max_links: u32 = 65_536,
+    /// Test hook, see `WalkOptions.root_hook`.
+    root_hook: ?WalkHook = null,
 };
 
 /// du of `parent/name` (missing dir = 0). Symlinks are counted, never
 /// followed; other filesystems are skipped; hard links count once per
-/// (dev, ino).
+/// (dev, ino) while the link table has room.
 pub fn du(io: Io, gpa: std.mem.Allocator, parent: Dir, name: []const u8) !Usage {
-    var w = Walker.init(gpa, io, parent, name, .{}) catch |e| switch (e) {
+    return duOpts(io, gpa, parent, name, .{});
+}
+
+pub fn duOpts(io: Io, gpa: std.mem.Allocator, parent: Dir, name: []const u8, opts: DuOptions) !Usage {
+    var w = Walker.init(gpa, io, parent, name, .{ .root_hook = opts.root_hook }) catch |e| switch (e) {
         error.FileNotFound => return .{},
         error.NotDir, error.CrossDevice => return error.PathEscape,
         else => return e,
@@ -544,14 +567,21 @@ pub fn du(io: Io, gpa: std.mem.Allocator, parent: Dir, name: []const u8) !Usage 
     var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
     defer seen.deinit(gpa);
     var u: Usage = .{};
+    var n: u64 = 0;
     while (try w.next()) |e| {
+        if (n == opts.max_entries) {
+            u.truncated = true;
+            break;
+        }
+        n += 1;
         if (otherMount(w.root, e.stat)) continue;
         if (e.stat.nlink > 1 and e.stat.kind != .dir) {
-            const gop = try seen.getOrPut(gpa, .{ e.stat.dev, e.stat.ino });
-            if (gop.found_existing) continue;
+            const key: [2]u64 = .{ e.stat.dev, e.stat.ino };
+            if (seen.contains(key)) continue;
+            if (seen.count() < opts.max_links) try seen.put(gpa, key, {});
         }
         u.bytes += e.stat.blocks * 512;
-        if (e.stat.kind != .dir) u.files += 1;
+        u.files += 1;
     }
     return u;
 }
@@ -684,7 +714,7 @@ test "du counts allocated bytes; hard links once" {
     try tmp.dir.writeFile(io, .{ .sub_path = "w/sub/f", .data = "x" ** 10000 });
     const u = try du(io, testing.allocator, tmp.dir, "w");
     try testing.expect(u.bytes >= 10000);
-    try testing.expectEqual(@as(u64, 1), u.files);
+    try testing.expectEqual(@as(u64, 2), u.files); // sub + f
     try tmp.dir.hardLink("w/sub/f", tmp.dir, "w/f2", io, .{});
     const uh = try du(io, testing.allocator, tmp.dir, "w");
     try testing.expectEqual(u.bytes, uh.bytes);
@@ -755,4 +785,70 @@ test "walker and removal refuse a same-filesystem bind mount (mount id)" {
     }
     try testing.expectError(error.CrossDevice, removeTreeSafe(io, testing.allocator, root, "tree"));
     _ = try root.statFile(io, "src/precious", .{});
+}
+
+test "h-c4: du is bounded; dirs count as inodes; a full link table over-counts" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Dir-only tree: 1 + 10 dirs, no files.
+    try tmp.dir.createDirPath(io, "d");
+    for (0..10) |i| {
+        var nb: [32]u8 = undefined;
+        try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&nb, "d/x{d}", .{i}));
+    }
+    const all = try du(io, testing.allocator, tmp.dir, "d");
+    try testing.expectEqual(@as(u64, 10), all.files);
+    try testing.expect(!all.truncated);
+    // The entry cap stops the walk.
+    const cut = try duOpts(io, testing.allocator, tmp.dir, "d", .{ .max_entries = 4 });
+    try testing.expect(cut.truncated);
+    try testing.expectEqual(@as(u64, 4), cut.files);
+    // Hard links: deduped while the table has room, over-counted past it.
+    try tmp.dir.createDirPath(io, "h");
+    try tmp.dir.writeFile(io, .{ .sub_path = "h/a", .data = "x" ** 5000 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "h/b", .data = "y" ** 5000 });
+    try tmp.dir.hardLink("h/a", tmp.dir, "h/a2", io, .{});
+    try tmp.dir.hardLink("h/b", tmp.dir, "h/b2", io, .{});
+    const dedup = try du(io, testing.allocator, tmp.dir, "h");
+    try testing.expectEqual(@as(u64, 2), dedup.files);
+    const tight = try duOpts(io, testing.allocator, tmp.dir, "h", .{ .max_links = 1 });
+    try testing.expectEqual(@as(u64, 3), tight.files);
+    try testing.expect(tight.bytes > dedup.bytes);
+}
+
+const BindCtx = struct {
+    path: [:0]const u8,
+    mounted: bool = false,
+    fn before(ctx: *anyopaque, parent_fd: fd_t, name: [:0]const u8) void {
+        _ = parent_fd;
+        _ = name;
+        const self: *BindCtx = @ptrCast(@alignCast(ctx));
+        self.mounted = linux.errno(linux.mount(self.path, self.path, null, linux.MS.BIND, 0)) == .SUCCESS;
+    }
+};
+
+test "h-c4: walker rechecks the root fd: a mount placed between stat and open is refused" {
+    const io = testing.io;
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var td_buf: [80]u8 = undefined;
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const base = try std.fmt.bufPrint(&td_buf, "/tmp/pelican-c4-rootmnt-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try Dir.cwd().createDir(io, base, .default_dir);
+    defer Dir.cwd().deleteTree(io, base) catch {};
+    var root = try Dir.cwd().openDir(io, base, .{ .iterate = true });
+    defer root.close(io);
+    try root.createDirPath(io, "tree");
+    try root.writeFile(io, .{ .sub_path = "tree/f", .data = "x" });
+    var tp: [128:0]u8 = undefined;
+    var ctx: BindCtx = .{ .path = try std.fmt.bufPrintZ(&tp, "{s}/tree", .{base}) };
+    defer if (ctx.mounted) {
+        _ = linux.umount2(ctx.path, linux.MNT.DETACH);
+    };
+    const hook: WalkHook = .{ .ctx = &ctx, .before_open = BindCtx.before };
+    // A bind of the same dir: same dev and ino, only the mount id differs.
+    const r = duOpts(io, testing.allocator, root, "tree", .{ .root_hook = hook });
+    if (!ctx.mounted) return error.SkipZigTest;
+    try testing.expectError(error.PathEscape, r);
 }
