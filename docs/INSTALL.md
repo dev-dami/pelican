@@ -1,0 +1,161 @@
+# Installing Pelican Core
+
+Pelican Core is one static binary (about 150 KiB) plus a config file and a
+systemd unit. A release tarball unpacks to under 200 KiB. It has no runtime
+dependencies: no Docker, no libc, no package manager.
+
+Needs Linux with cgroup v2, on x86_64 or aarch64. The minimum kernel version
+is not settled yet. Tested on Ubuntu 24.04 (kernel 6.8).
+
+## One-line install
+
+Releases are not published yet (see [Open questions](#open-questions)).
+Once they are, set `URL` to the release download directory and run:
+
+```sh
+# As root: system service, started now
+curl -fsSL "$URL/pelican-0.1.0-$(uname -m)-linux.tar.gz" | tar xz && sudo sh pelican-*/install.sh --start
+
+# As a normal user: rootless, no sudo
+curl -fsSL "$URL/pelican-0.1.0-$(uname -m)-linux.tar.gz" | tar xz && sh pelican-*/install.sh --start
+```
+
+Check the download first if you can: every release has a `sha256sums` file.
+
+```sh
+sha256sum -c --ignore-missing sha256sums
+```
+
+From a source tree, build first and run the installer from `packaging/`:
+
+```sh
+zig build -Doptimize=ReleaseSmall
+sudo sh packaging/install.sh            # or without sudo for rootless
+```
+
+The installer is idempotent. Run it again to upgrade. It never overwrites a
+`pelican.toml` that already exists.
+
+## Root or rootless
+
+`install.sh` checks who runs it.
+
+| | Root | Rootless (any user) |
+| --- | --- | --- |
+| Binary | `/usr/local/bin/pelican` | `~/.local/bin/pelican` |
+| Config | `/etc/pelican/pelican.toml` | `$XDG_CONFIG_HOME/pelican/pelican.toml` (`~/.config/pelican`) |
+| Data | `/var/lib/pelican` | `$XDG_DATA_HOME/pelican` (`~/.local/share/pelican`) |
+| Socket | `/run/pelican/pelican.sock` | `$XDG_RUNTIME_DIR/pelican/pelican.sock` |
+| Service | `pelican.service` (system) | `pelican.service` (systemd `--user`) |
+| Group | `pelican`: members may use the socket | none |
+| Isolation | `full` | `full`, `light` or `limits_only`; see below |
+
+**Root.** The unit sets `Delegate=yes`, so the daemon owns the cgroup subtree
+below its unit and can give each instance its own limits. It also sets
+`Restart=on-failure` and a hardening subset that still allows namespaces,
+overlay mounts and cgroup writes. The unit file lists the options it leaves
+out and why. The installer starts nothing unless you pass `--start`.
+
+**Rootless.** If you have a systemd user session, the installer adds a
+`systemd --user` unit with `Delegate=yes`. On a headless VPS the user manager
+stops when you log out. To keep it running, an admin runs this once:
+
+```sh
+sudo loginctl enable-linger <user>
+```
+
+With no user session (for example inside `su` or a container), there is no
+unit. Run the daemon yourself:
+
+```sh
+~/.local/bin/pelican daemon --foreground
+```
+
+Add `~/.local/bin` to your `PATH` if it is not there already.
+
+### Installer options
+
+```text
+--start            enable and start the service after installing
+--no-systemd       do not install a systemd unit
+--prefix DIR       stage the files under DIR (for packaging and tests); a staged
+                   install never runs systemctl, groupadd or apparmor_parser
+--binary PATH      install this binary instead of the bundled one
+--apparmor-userns  root only, opt-in; see "Rootless on Ubuntu" below
+--uninstall        remove what was installed; keeps data and an edited config
+--purge            with --uninstall: also remove data, config and the group
+```
+
+## Uninstall
+
+```sh
+sudo sh install.sh --uninstall           # keeps /var/lib/pelican and an edited config
+sudo sh install.sh --uninstall --purge   # removes everything, including the data
+```
+
+The installer writes what it created to `<data dir>/.install-state` and removes
+only those files and directories.
+
+## Isolation rungs
+
+Pelican picks the strongest isolation the host allows when the daemon starts.
+`pelican doctor` and `pelican status` report the result.
+
+| Rung | When | What an instance gets |
+| --- | --- | --- |
+| `full` | root, or rootless where unprivileged user namespaces keep their capabilities | user, pid, mount, net, ipc and uts namespaces; a private overlay rootfs with `pivot_root`; Landlock; seccomp; cgroup limits |
+| `light` | rootless where user namespaces are restricted (Ubuntu 24.04 by default) | user (unmapped), pid, net, ipc and uts namespaces; no private filesystem view, so Landlock pins the workspace; seccomp; `no_new_privs`; rlimits; cgroup limits if delegated |
+| `limits_only` | no usable namespaces | resource limits only. **This is not a security boundary.** Instances can see and touch everything the daemon's user can. |
+
+### Rootless on Ubuntu
+
+Ubuntu 23.10 and later set `kernel.apparmor_restrict_unprivileged_userns=1`.
+Rootless instances then get `light`. A root install can opt in to `full` for
+rootless users:
+
+```sh
+sudo sh install.sh --apparmor-userns
+```
+
+This adds `/etc/apparmor.d/pelican`, which lets the pelican binary create
+user namespaces. Know the cost before you use it:
+
+- Ubuntu restricts user namespaces because they give unprivileged code access
+  to kernel features that used to need root. Many recent local root exploits
+  go through them.
+- With the profile, **any local user who can run the pelican binary**, and
+  every process an instance starts, gets that access back.
+- A root daemon does not need it. Use it only if you need rootless `full` and
+  you trust the local users. To limit who can use it:
+  `sudo chgrp pelican /usr/local/bin/pelican && sudo chmod 0750 /usr/local/bin/pelican`.
+
+`--uninstall` removes and unloads the profile. The installer never changes
+sysctls.
+
+## Security: the honest version
+
+- **Instances share the host kernel.** Namespaces, cgroups, Landlock and
+  seccomp reduce what an instance can do, but one kernel bug can let it
+  escape. Pelican Core is not a VM and gives no hardware isolation.
+- **Untrusted code belongs in a VM.** If you run code from strangers, run
+  Pelican Core inside a VM and treat the whole VM as the boundary.
+- The root daemon runs as root. Anyone in the `pelican` group can drive it
+  through the socket, so treat membership like sudo for instance workloads.
+- `limits_only` is a resource limit, not isolation.
+- Keep the kernel patched. Everything above depends on it.
+
+## Building releases
+
+```sh
+scripts/release.sh                 # dist/pelican-<ver>-{x86_64,aarch64}-linux.tar.gz + sha256sums
+scripts/release.sh --arch x86_64   # one arch only
+```
+
+The script cross-compiles static musl `ReleaseSmall` binaries with Zig, packs
+the binary, the default config, both units, `install.sh`, `LICENSE`, `README`
+and `BUILD-INFO`, and fails if an unpacked tree is over 300 MB.
+
+## Open questions
+
+- Release hosting and the final download URL.
+- License: `LICENSE` is a placeholder.
