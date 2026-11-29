@@ -72,13 +72,12 @@ pub const Options = struct {
     /// A closing connection whose last output the peer does not read is
     /// dropped after this (its buffers and slot freed).
     close_timeout_ms: i64 = 5_000,
-    /// The pelican cgroup base as /proc/self/cgroup shows it (e.g.
-    /// "/pelican"): a peer at or under it (instances, runtime) is refused.
-    /// null = unknown: only admins are admitted (pid namespace still checked).
-    instance_cgroup_prefix: ?[]const u8 = null,
     /// Refuse peers in another pid or user namespace than the daemon.
     check_peer_ns: bool = true,
-    /// c2 base group: cgroup.pidInSubtree must also say "not inside".
+    /// The pelican cgroup base (held fd): a peer at or under it
+    /// (instances, runtime) is refused, by cgroup.pidInSubtree (inode walk,
+    /// no path strings). null = unknown: only admins are admitted (the
+    /// namespace check still applies).
     cgroup_base: ?cgroup.Group = null,
 };
 
@@ -355,7 +354,7 @@ pub const Server = struct {
             self.flush(c);
             return;
         }
-        if (self.opts.instance_cgroup_prefix != null or self.opts.check_peer_ns) {
+        if (self.opts.cgroup_base != null or self.opts.check_peer_ns) {
             // Identity by SO_PEERPIDFD (never pidfd_open of a recyclable
             // pid); no pidfd = deny. isSandboxed fails closed.
             var pidfd: i32 = -1;
@@ -367,9 +366,9 @@ pub const Server = struct {
             };
             const verdict: ?[]const u8 = if (!got)
                 "SO_PEERPIDFD unavailable (kernel >= 6.5 required)"
-            else if (self.opts.instance_cgroup_prefix == null and !self.opts.policy.isAdmin(cred.uid))
+            else if (self.opts.cgroup_base == null and !self.opts.policy.isAdmin(cred.uid))
                 "instance cgroup root unknown; only root and the daemon user are admitted"
-            else if (isolation.isSandboxed(.{ .pidfd = pidfd }, self.opts.instance_cgroup_prefix) or
+            else if ((self.opts.check_peer_ns and isolation.isSandboxed(.{ .pidfd = pidfd }, null)) or
                 (if (self.opts.cgroup_base) |b| (cgroup.pidInSubtree(.{ .pidfd = pidfd }, b) catch true) else false))
                 "peer runs inside the pelican cgroup tree or another pid namespace"
             else

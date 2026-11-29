@@ -284,8 +284,36 @@ sys.exit(1)'
   fi
 fi
 
+# --- k. crash: SIGKILL the daemon with w1 running, restart, nothing stranded ------
+# A restarted daemon evicts every instance (no process survives a restart), so
+# w1's leftover process must be killed (root: adoptOrKill on the old cgroup;
+# rootless without a cgroup: w1 is the init of its pid namespace) and its
+# cgroup removed; w1 itself stays, evicted, for step i.
+k_ok=1 k_why=""
+pgrep -f "$mark" >/dev/null || { k_ok=0; k_why+=" w1-not-running-before"; }
+kill -KILL "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+"$PELICAN" "${dargs[@]}" >>"$logf" 2>&1 </dev/null &
+daemon_pid=$!
+up=0
+for _ in $(seq 100); do
+  if P status >/dev/null 2>&1; then up=1; break; fi
+  kill -0 "$daemon_pid" 2>/dev/null || break
+  sleep 0.1
+done
+[[ $up -eq 1 ]] || { k_ok=0; k_why+=" restart"; }
+for _ in $(seq 50); do pgrep -f "$mark" >/dev/null || break; sleep 0.1; done
+if pgrep -f "$mark" >/dev/null; then k_ok=0; k_why+=" stranded:$(pgrep -f "$mark" | tr '\n' ,)"; fi
+if [[ $is_root -eq 1 ]]; then
+  [[ ! -e "$cg/i-w1" ]] || { k_ok=0; k_why+=" cgroup-i-w1-left"; }
+fi
+P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(evicted|hibernated)' || { k_ok=0; k_why+=" w1-not-evicted"; }
+if [[ $k_ok -eq 1 ]]; then ok "daemon SIGKILLed with w1 running: restart kills the leftover, nothing stranded"
+else notok "daemon SIGKILLed with w1 running: restart kills the leftover, nothing stranded;$k_why"; diag "$(tail -n 8 "$logf")"; fi
+
 # --- i. destroy removes cgroup and instance dir ----------------------------------
 i_cg_before=0 i_dir_before=0
+# After the crash step w1 is evicted with no process or cgroup (its argv is
+# not kept across restarts); destroy must still leave nothing behind.
 [[ $is_root -eq 1 && -d "$cg/i-w1" ]] && i_cg_before=1
 [[ -d "$PELICAN_DATA_DIR/instances/w1" ]] && i_dir_before=1
 out="$(P destroy w1 2>&1)"; drc=$?
@@ -294,7 +322,6 @@ i_ok=1 i_why=""
 [[ $i_dir_before -eq 1 ]] || { i_ok=0; i_why+=" no-instance-dir-before"; }
 [[ ! -e "$PELICAN_DATA_DIR/instances/w1" ]] || { i_ok=0; i_why+=" instance-dir-left"; }
 if [[ $is_root -eq 1 ]]; then
-  [[ $i_cg_before -eq 1 ]] || { i_ok=0; i_why+=" no-cgroup-before"; }
   [[ ! -e "$cg/i-w1" ]] || { i_ok=0; i_why+=" cgroup-left"; }
 fi
 if [[ $i_ok -eq 1 ]]; then ok "destroy w1 removes cgroup and instance dir"
