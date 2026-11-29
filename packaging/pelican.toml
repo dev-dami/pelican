@@ -1,0 +1,60 @@
+# Pelican Core configuration.
+#
+# Root install:     /etc/pelican/pelican.toml
+# Rootless install: $XDG_CONFIG_HOME/pelican/pelican.toml (~/.config/pelican)
+#
+# Every key is optional; the values shown are the defaults. Change a value with
+# `pelican config set <key> <value>` and apply it with `pelican config reload`.
+# Sizes take KiB/MiB/GiB, durations take ms/s/m/h.
+
+[host]
+# The slice of this machine Pelican may use. Pelican never assumes it owns
+# the box: these cap the parent cgroup that holds every instance.
+memory = "6GiB"
+cpu = 3.0                         # cores
+storage = "60GiB"
+swap = "2GiB"
+network_bandwidth = "100Mbps"
+
+[runtime]
+max_instances = 1000              # registered, including dormant ones
+max_active_instances = 64         # running at the same time
+max_pending_events = 100000
+# Instances, journal, checkpoints and images. Empty = platform default:
+#   root:     /var/lib/pelican
+#   rootless: $XDG_DATA_HOME/pelican (~/.local/share/pelican)
+# data_dir = "/var/lib/pelican"
+
+[instance]
+# Defaults for each instance; an action can override memory_max.
+memory_default = "1GiB"
+memory_min = "32MiB"
+memory_max = "4GiB"
+memory_elastic = true
+cpu_weight = 100
+storage_max = "5GiB"
+
+[scheduler]
+policy = "fair-share"
+memory_high_watermark = 0.85      # start evicting idle instances above this
+memory_low_watermark = 0.65       # stop evicting below this
+preemption = true
+
+[hibernation]
+enabled = true
+idle_timeout = "15s"
+hibernate_on_await = true
+compression = "lz4"               # lz4 | none
+lazy_restore = true
+
+[security]
+network = "deny"                  # deny | allow (instance network access)
+privileged = false
+
+# Actions run instances when events arrive. Example:
+#
+# [actions.review]
+# on = "github.pull_request.opened"
+# instance = "review-agent"
+# command = ["agent", "review"]
+# hibernate_after = true
