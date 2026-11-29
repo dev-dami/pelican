@@ -9,7 +9,18 @@ if [[ "$(id -u)" != 0 ]]; then echo "skip: needs root (setpriv to 65534)"; exit 
 
 T="$(mktemp -d /tmp/pelican-c10-XXXXXX)"
 chmod 755 "$T"
-trap 'rm -rf "$T"' EXIT
+SD_CREATED=0 SDNAME=
+cleanup() {
+  # Only a transient unit this run created (section 5) is touched.
+  if [[ "$SD_CREATED" == 1 && -n "$SDNAME" ]]; then
+    systemctl disable --runtime --now "$SDNAME.service" >/dev/null 2>&1 || true
+    rm -f "/run/systemd/system/$SDNAME.service"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl reset-failed "$SDNAME.service" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$T"
+}
+trap cleanup EXIT
 fail() { echo "FAIL: $*"; [[ -f "$T/log" ]] && sed 's/^/  | /' "$T/log"; exit 1; }
 inst() { sh "$T/pkg/install.sh" "$@" >"$T/log" 2>&1 || fail "install.sh $* exited $?"; }
 left() { [[ -d "$1" ]] || return 0; (cd "$1" && find . -mindepth 1 | sort | tr '\n' ' '); }
@@ -127,6 +138,71 @@ noun --prefix "$R" --uninstall --purge
 [[ -f "$O/data/.install-state" ]] || fail "purge followed a symlinked data dir"
 rm -rf "$R" "$O"
 
+# Malformed records: an unterminated last line, a control character, a
+# second space-separated value are each refused; nothing is removed.
+mkdir -p "$O"
+for bad in 'version x' 'dir /tmp\001x\n' 'bogus\n'; do
+  inst --prefix "$R" --no-systemd
+  printf "$bad" >>"$st"
+  noun --prefix "$R" --uninstall --purge
+  grep -q 'refusing install record' "$T/log" || fail "malformed record ($bad) not refused: $(cat "$T/log")"
+  [[ -x "$R/usr/local/bin/pelican" ]] || fail "malformed record ($bad) removed files"
+  rm -rf "$R"
+done
+rm -rf "$O"
+
+# ---- 1d. trusted path chain: every directory from / down must be a real
+# directory owned by root, not group/other-writable unless root sticky ----
+refuse() { # refuse WHY ARGS...: install.sh must fail and say WHY
+  local why="$1"; shift
+  if sh "$T/pkg/install.sh" "$@" >"$T/log" 2>&1; then fail "install.sh $* accepted: $why"; fi
+  grep -q "$why" "$T/log" || fail "install.sh $*: expected '$why': $(cat "$T/log")"
+}
+R="$T/chain"
+mkdir -p "$R/usr"
+chmod 0775 "$R/usr"
+refuse 'group- or other-writable' --prefix "$R" --no-systemd
+[[ ! -e "$R/usr/local" && ! -e "$R/etc" ]] || fail "chain: wrote below a group-writable dir: $(left "$R")"
+chmod 0755 "$R/usr"; chown 65534 "$R/usr"
+refuse 'owned by uid 65534' --prefix "$R" --no-systemd
+[[ ! -e "$R/usr/local" ]] || fail "chain: wrote below a dir owned by 65534: $(left "$R")"
+chown 0 "$R/usr"
+mkdir "$T/realtop"; ln -s "$T/realtop" "$T/toplink"
+refuse 'symbolic link' --prefix "$T/toplink/sub" --no-systemd
+[[ -z "$(left "$T/realtop")" ]] || fail "chain: wrote through a symlink above the prefix: $(left "$T/realtop")"
+rm -rf "$T/realtop" "$T/toplink"
+# Sticky + root-owned (like /tmp) is fine; sticky but owned by someone else is not.
+mkdir "$R/sticky"; chmod 1777 "$R/sticky"
+inst --prefix "$R/sticky/p" --no-systemd
+inst --prefix "$R/sticky/p" --uninstall --purge
+chown 65534 "$R/sticky"
+refuse 'owned by uid 65534' --prefix "$R/sticky/p" --no-systemd
+# Uninstall checks the chain too: a record below an untrusted dir is refused.
+inst --prefix "$R/ok" --no-systemd
+chown 65534 "$R/ok/var"
+refuse 'owned by uid 65534' --prefix "$R/ok" --uninstall --purge
+[[ -x "$R/ok/usr/local/bin/pelican" ]] || fail "chain: uninstall removed files below an untrusted dir"
+rm -rf "$R"
+
+# ---- 1e. --purge never removes a mount point, same-device bind mounts too ----
+R="$T/rootmnt"
+if unshare -m --propagation private true 2>/dev/null; then
+  for sub in "" /sub; do
+    inst --prefix "$R" --no-systemd
+    mkdir -p "$R/var/lib/pelican$sub"
+    # The bind mount lives in a private mount namespace and dies with it.
+    if unshare -m --propagation private sh -c 'mount --bind "$1" "$1" && exec sh "$2" --prefix "$3" --uninstall --purge' \
+        _ "$R/var/lib/pelican$sub" "$T/pkg/install.sh" "$R" >"$T/log" 2>&1; then
+      fail "purge removed a bind-mounted data dir ($sub)"
+    fi
+    grep -q 'mount point at or below' "$T/log" || fail "purge: mount point ($sub) not reported: $(cat "$T/log")"
+    [[ -f "$R/var/lib/pelican/.install-state" ]] || fail "purge: touched data under a mount point ($sub)"
+    rm -rf "$R"
+  done
+else
+  echo "[untested] purge vs bind mount: unshare -m not usable here"
+fi
+
 # ---- 2. root, staged, with units and the AppArmor profile ----
 # The prefix has a space, & and % in it: units and profile must still be valid.
 R="$T/root 2&x%y"
@@ -150,6 +226,14 @@ grep -qi 'kernel' "$T/log" || fail "root2: no security tradeoff explained"
 grep -q 'rootless users must run' "$T/log" || fail "root2: note does not say a user-local copy gets no exception"
 [[ "$(stat -c '%a %g %u' "$R/usr/local/bin/pelican")" == "750 65534 0" ]] \
   || fail "root2: reinstall widened the binary: $(stat -c '%a %g %u' "$R/usr/local/bin/pelican")"
+# Any mode inside 0755 is kept as is; anything wider is reset to 0755, group 0.
+for m in 711:711 550:550 500:500 775:755 4755:755 757:755; do
+  chmod "${m%%:*}" "$R/usr/local/bin/pelican"
+  inst --prefix "$R" --no-systemd
+  got="$(stat -c %a "$R/usr/local/bin/pelican")"
+  [[ "$got" == "${m#*:}" ]] || fail "root2: reinstall over mode ${m%%:*} gave $got, want ${m#*:}"
+done
+[[ "$(stat -c %g "$R/usr/local/bin/pelican")" == 0 ]] || fail "root2: a reset mode kept a foreign group"
 # Unchanged config goes with uninstall; only data stays.
 inst --prefix "$R" --uninstall
 [[ "$(left "$R")" == "./var ./var/lib ./var/lib/pelican ./var/lib/pelican/.install-state " ]] \
@@ -214,6 +298,10 @@ asuser "$fpath" PELICAN_START_WAIT=0 PELICAN_START_SETTLE=0 FAKE_ACTIVE_RC=0 || 
 grep -q 'enabled and active' "$T/log" || fail "user --start: success not reported"
 [[ -f "$U/.config/systemd/user/pelican.service" ]] || fail "user --start: unit not installed"
 
+# --start with no user bus (and so no unit) is an error, not a silent skip.
+extra=(--start); if asuser; then fail "user --start without a user bus exited 0"; fi
+grep -q 'not started' "$T/log" || fail "user --start without a bus: not reported: $(cat "$T/log")"
+
 # Root-only flag is refused.
 extra=(--apparmor-userns); if asuser; then fail "user: --apparmor-userns accepted"; fi
 
@@ -232,6 +320,39 @@ sh "$repo/packaging/install.sh" --prefix "$R" --no-systemd --binary "$PELICAN" >
 [[ -x "$R/usr/local/bin/pelican" ]] || fail "local: binary not installed"
 sh "$repo/packaging/install.sh" --prefix "$R" --uninstall --purge >"$T/log" 2>&1 || fail "local: uninstall"
 [[ -z "$(left "$R")" ]] || fail "local: purge left: $(left "$R")"
+
+# ---- 5. --start against the real systemd, with a transient runtime unit ----
+# A staged --start is documented as a no-op and exits 0.
+R="$T/sdstaged"
+inst --prefix "$R" --start
+grep -q 'start ignored for a staged install' "$T/log" || fail "staged --start: not reported as ignored"
+inst --prefix "$R" --uninstall --purge
+if [[ -d /run/systemd/system ]] && systemctl show-environment >/dev/null 2>&1; then
+  SDNAME="pelican-e2e-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+  if [[ -e "/run/systemd/system/$SDNAME.service" || -e "/etc/systemd/system/$SDNAME.service" ]]; then
+    fail "unit name $SDNAME already taken"
+  fi
+  SD_CREATED=1
+  R="$T/sd"
+  # The daemon is still a stub that exits 2, so the unit cannot stay up:
+  # the installer must poll, see that, and exit non-zero.
+  if PELICAN_START_WAIT=12 sh "$T/pkg/install.sh" --prefix "$R" --unit-name "$SDNAME" --runtime-unit --start >"$T/log" 2>&1; then
+    fail "systemd --start: a unit that cannot run was reported as started: $(cat "$T/log")"
+  fi
+  grep -q "$SDNAME.service did not stay running" "$T/log" || fail "systemd --start: failure not explained: $(cat "$T/log")"
+  [[ -f "/run/systemd/system/$SDNAME.service" ]] || fail "systemd --start: runtime unit not installed"
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall --purge
+  [[ ! -e "/run/systemd/system/$SDNAME.service" ]] || fail "systemd: uninstall left the runtime unit"
+  [[ -z "$(find /run/systemd/system /etc/systemd/system -name "$SDNAME*" 2>/dev/null)" ]] \
+    || fail "systemd: uninstall left links: $(find /run/systemd/system /etc/systemd/system -name "$SDNAME*")"
+  [[ -z "$(systemctl list-units --all --no-legend "$SDNAME.service" 2>/dev/null)" ]] \
+    || fail "systemd: unit still loaded: $(systemctl list-units --all --no-legend "$SDNAME.service")"
+  [[ -z "$(left "$R")" ]] || fail "systemd: purge left: $(left "$R")"
+  SD_CREATED=0
+else
+  echo "[untested] --start against real systemd: no usable system manager here"
+fi
+
 
 # Bad flag: usage error, nothing installed.
 if sh "$T/pkg/install.sh" --prefix "$T/bad" --bogus >"$T/log" 2>&1; then fail "bad flag accepted"; fi
