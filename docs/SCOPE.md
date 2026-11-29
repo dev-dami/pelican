@@ -1,4 +1,4 @@
-# Project Sail: v0.1 scope
+# Pelican Core (codename Project Sail): v0.1 scope
 Source: docs/ARCHITECTURE.md (§n = its sections). Its numbers are stretch targets, not measurements. Host facts below are from this box only (kernel 6.8, Zig 0.16.0, cgroup2 with memory+PSI, io_uring on, landlock, no criu, AppArmor limits unprivileged userns). [observed]
 
 ## (a) Pitch and problem
@@ -37,7 +37,7 @@ Honest claim: instances share the host kernel. One kernel privilege-escalation b
 7. 10,000+ instances per node and live reconcile (§2, §8). [untested]
 
 ## (f) Open questions
-1. Public name, given the Sailboxes conflict (§1)?
+1. ~~Public name~~ Decided: Pelican Core; Project Sail stays the codename.
 2. License (doc silent)?
 3. Minimum kernel: 6.1? [assumed]
 4. Pin Zig 0.16.0?

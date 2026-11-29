@@ -1,10 +1,10 @@
-# Project Sail
+# Pelican Core
 
-> Codename. Pre-alpha: design only, no code yet.
+> Codename: **Project Sail**. Pre-alpha: design only, no code yet.
 
-**Sail is a minimal, extensible execution runtime for AI coding agents, written in Zig.** It turns ordinary Linux servers into elastic pools of persistent, isolated coding environments, with event-driven scheduling, dynamic resource allocation and automatic hibernation. You define how your instances behave. Sail decides when and where they run.
+**Pelican Core is a minimal, extensible execution runtime for AI coding agents, written in Zig.** It turns ordinary Linux servers into elastic pools of persistent, isolated coding environments, with event-driven scheduling, dynamic resource allocation and automatic hibernation. You define how your instances behave. Pelican Core decides when and where they run.
 
-A server per agent is wasteful. Sail takes the slice of a VPS that you give it and runs thousands of agent instances in it. Idle agents sleep and hold no RAM, so only the ones doing work use compute.
+A server per agent is wasteful. Pelican Core takes the slice of a VPS that you give it and runs thousands of agent instances in it. Idle agents sleep and hold no RAM, so only the ones doing work use compute.
 
 ```
 Host (8 GiB VPS)
@@ -18,10 +18,10 @@ Host (8 GiB VPS)
 
 ## Core ideas
 
-- **You set the budget.** Sail never assumes it owns the box. A parent cgroup v2 caps memory, CPU, storage and network, and each instance gets its own child cgroup.
+- **You set the budget.** Pelican Core never assumes it owns the box. A parent cgroup v2 caps memory, CPU, storage and network, and each instance gets its own child cgroup.
 - **Primitives, not a platform.** `spawn` `exec` `read` `write` `emit` `await` `checkpoint` `hibernate` `resume` `fork` `destroy`. Everything else is an extension.
 - **Event-driven.** Actions fire on events from HTTP, sockets, schedules, extensions or other instances. When an agent waits on an event, it is evicted.
-- **No OS per agent.** Agents run as native processes on shared read-only toolchain layers, each with its own writable workspace. Sail needs no Docker, KVM, Firecracker, Redis or Kubernetes.
+- **No OS per agent.** Agents run as native processes on shared read-only toolchain layers, each with its own writable workspace. Pelican Core needs no Docker, KVM, Firecracker, Redis or Kubernetes.
 - **Extensible three ways:** native Zig modules, portable executables over versioned IPC, and declarative config.
 
 ```toml
@@ -46,7 +46,7 @@ The targets are stretch goals, not measurements. Not in v0.1: `fork`, suspend/hi
 
 ## Security: read this
 
-v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock and seccomp. **Instances share the host kernel.** One kernel privilege-escalation bug can let an instance escape. Sail is **not** a microVM and does not offer hardware isolation. If you run untrusted code, put Sail inside a VM.
+v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock and seccomp. **Instances share the host kernel.** One kernel privilege-escalation bug can let an instance escape. Pelican Core is **not** a microVM and does not offer hardware isolation. If you run untrusted code, put Pelican Core inside a VM.
 
 ## Docs
 
@@ -55,4 +55,4 @@ v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock a
 
 ## Status
 
-Design phase. Open questions: public name (it clashes with Sail Research's *Sailboxes*), license, minimum kernel, Zig version pin, and whether the daemon runs rootless.
+Design phase. Open questions: license, minimum kernel, Zig version pin, and whether the daemon runs rootless.
