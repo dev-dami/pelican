@@ -44,7 +44,10 @@ pub const Kind = enum {
     dev,
 };
 
-pub const Rule = struct { path: [*:0]const u8, kind: Kind };
+/// A path rule. With `fd` >= 0 (a pinned O_PATH dir fd, owned by the caller)
+/// the rule uses that fd and `path` is only for messages; otherwise `path`
+/// is opened (following symlinks: only for root-owned system paths).
+pub const Rule = struct { path: [*:0]const u8, kind: Kind, fd: sys.fd_t = -1 };
 
 /// All fs rights this ABI can handle.
 pub fn handledFs(abi: u32) u64 {
@@ -106,10 +109,15 @@ pub fn restrict(rules: []const Rule) ?Failure {
     defer sys.close(ruleset);
 
     for (rules) |r| {
-        const orc = linux.openat(linux.AT.FDCWD, r.path, .{ .PATH = true, .CLOEXEC = true }, 0);
-        if (!sys.ok(orc)) continue; // missing path: nothing to allow
-        const fd: sys.fd_t = @intCast(orc);
-        defer sys.close(fd);
+        var fd: sys.fd_t = r.fd;
+        var opened = false;
+        if (fd < 0) {
+            const orc = linux.openat(linux.AT.FDCWD, r.path, .{ .PATH = true, .CLOEXEC = true }, 0);
+            if (!sys.ok(orc)) continue; // missing path: nothing to allow
+            fd = @intCast(orc);
+            opened = true;
+        }
+        defer if (opened) sys.close(fd);
         var st: linux.Statx = undefined;
         const src = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st);
         if (!sys.ok(src)) return .{ .step = "landlock statx", .err = sys.errnoOf(src) };
