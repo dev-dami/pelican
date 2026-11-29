@@ -72,6 +72,8 @@ pub const Options = struct {
     /// Optional budget for the whole image store (sum of image disk use).
     /// A build that pushes the total past it succeeds with a warning.
     store_budget_bytes: ?u64 = null,
+    /// The minimal image must stay under this (§7: < 5 MiB).
+    minimal_max_bytes: u64 = minimal_max_bytes,
 };
 
 pub const default_host_paths = [_][]const u8{ "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ssl", "/etc/alternatives" };
@@ -448,7 +450,7 @@ pub fn createMinimal(arena: std.mem.Allocator, io: Io, data_dir: []const u8, nam
         .name = name,
         .kind = store.kind_base,
         .layers = try arena.dupe([]const u8, &.{name}),
-    }, minimal_max_bytes, opts.store_budget_bytes);
+    }, opts.minimal_max_bytes, opts.store_budget_bytes);
 }
 
 fn buildMinimal(st: *Stage, bb: HostFile, applets: []const []const u8) !void {
