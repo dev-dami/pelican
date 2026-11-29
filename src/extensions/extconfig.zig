@@ -1016,7 +1016,8 @@ test "h-c5c9: the config path goes through c1's trusted walk" {
     try std.testing.expectEqual(@as(usize, 0), (try load(a, std.testing.io, missing, &d, &file)).extensions.len);
     var zb: [256]u8 = undefined;
     // A symlinked directory on the path: refused, whole load fails.
-    const link = try std.fmt.bufPrintZ(&zb, "{s}-link", .{td.path});
+    var lb: [256]u8 = undefined;
+    const link = try std.fmt.bufPrintZ(&lb, "{s}-link", .{td.path});
     _ = linux.unlink(link);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(try a.dupeZ(u8, td.path), link)));
     defer _ = linux.unlink(link);
