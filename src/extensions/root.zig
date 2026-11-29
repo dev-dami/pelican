@@ -4,7 +4,9 @@
 //! the `Extension` struct below is internal and never an external ABI.
 //!
 //! Daemon use:
-//!   var host = extensions.Host.init(gpa, .{ .log = log_writer });
+//!   // cg = a delegated cgroup v2 dir fd the daemon verified (required:
+//!   // without it extensions are disabled, fail closed).
+//!   var host = extensions.Host.init(gpa, .{ .log = log_writer, .cgroup_parent_fd = cg });
 //!   try host.loadAll(io, config_dir);          // start + handshake
 //!   host.dispatchEvent(ev);                    // fire and forget
 //!   const o = try host.callHook(arena, .on_spawn, .{ .instance = .{ .id = id, .name = name } });

@@ -12,6 +12,11 @@ const portable = @import("portable.zig");
 const declarative = @import("declarative.zig");
 
 pub const HookKind = portable.HookKind;
+const cgroup = @import("../cgroup/root.zig");
+
+/// Test hook: make cgroup.kill fail (fault injection for containment loss).
+pub var test_fail_kill: bool = false;
+
 pub const State = portable.State;
 pub const Outcome = declarative.Outcome;
 
@@ -22,13 +27,19 @@ pub const Options = struct {
     log: ?*std.Io.Writer = null,
     /// $PATH used to find commands and passed to extensions.
     path_env: []const u8 = "/usr/local/bin:/usr/bin:/bin",
-    /// If set, each extension gets `<cgroup_parent>/ext-<name>` with
-    /// memory.max and pids.max, and is born inside it (CLONE_INTO_CGROUP).
-    /// On a crash, restart, disable or stop the host writes its
-    /// cgroup.kill, which reaches processes that left the process group.
-    /// The daemon passes a cgroup v2 dir it owns. Without it, containment
-    /// is the process group only (see docs/EXTENSIONS.md).
-    cgroup_parent: ?[]const u8 = null,
+    /// Delegated cgroup v2 directory fd the daemon owns and has verified
+    /// (borrowed: the daemon closes it after `deinit`). Each extension gets
+    /// `ext-<name>/` under it with memory.max and pids.max, and is born
+    /// inside it (CLONE_INTO_CGROUP). On a crash, restart, disable or stop
+    /// the host writes its cgroup.kill, which reaches processes that left
+    /// the process group. Containment is required: the host checks the fd
+    /// is a cgroup2 directory, and an extension whose cgroup cannot be
+    /// created, limited or killed is disabled, never run uncontained.
+    cgroup_parent_fd: ?linux.fd_t = null,
+    /// Without `cgroup_parent_fd`, extensions refuse to start (fail closed)
+    /// unless this is set. Dev/tests only: containment is then the process
+    /// group alone (see docs/EXTENSIONS.md).
+    allow_uncontained: bool = false,
     /// Emitted events held until the daemon calls `takeEvents`.
     max_outbox: usize = 1024,
     backoff_min_ms: u32 = 250,
@@ -84,8 +95,6 @@ pub const Host = struct {
     /// Set by a failed `loadAll` parse: file and line of the problem.
     diag: extconfig.Diag = .{},
     diag_file: []const u8 = "",
-    /// `opts.cgroup_parent` opened as a directory, on first use.
-    cg_parent: ?linux.fd_t = null,
 
     pub fn init(gpa: std.mem.Allocator, opts: Options) Host {
         return .{ .gpa = gpa, .opts = opts, .cfg_arena = .init(gpa) };
@@ -102,8 +111,6 @@ pub const Host = struct {
         for (self.outbox.items) |p| self.freePending(p);
         self.outbox.deinit(self.gpa);
         self.cfg_arena.deinit();
-        if (self.cg_parent) |fd| _ = linux.close(fd);
-        self.cg_parent = null;
     }
 
     fn freePending(self: *Host, p: Pending) void {
@@ -211,7 +218,14 @@ pub const Host = struct {
             ext.why = "out of memory";
             return;
         };
-        const cg_fd = self.setupCgroup(ext);
+        const cg_fd = self.setupCgroup(ext) catch |e| {
+            self.disable(ext, switch (e) {
+                error.NoHandle => "no verified cgroup handle; extensions need containment (fail closed)",
+                error.NotCgroup2 => "cgroup handle is not a cgroup v2 directory (fail closed)",
+                error.SetupFailed => "cannot create or limit its cgroup (fail closed)",
+            });
+            return;
+        };
         var sd: proc.SpawnDiag = .{};
         const child = proc.spawn(a, .{
             .exe = exe,
@@ -252,68 +266,98 @@ pub const Host = struct {
         return vars.items;
     }
 
-    /// Best effort: create the extension's cgroup (under the parent dir fd)
-    /// and set limits. Returns its dir fd for CLONE_INTO_CGROUP, or null
-    /// (rlimits and the process group still apply).
-    fn setupCgroup(self: *Host, ext: *portable.Ext) ?linux.fd_t {
+    /// Create the extension's cgroup under the verified parent handle and
+    /// set its limits. Returns its dir fd for CLONE_INTO_CGROUP, or null only
+    /// when `allow_uncontained` permits running without one. Any failure is
+    /// an error: the caller disables the extension, never runs it outside.
+    fn setupCgroup(self: *Host, ext: *portable.Ext) error{ NoHandle, NotCgroup2, SetupFailed }!?linux.fd_t {
         if (ext.cgroup_fd) |fd| return fd;
-        const parent_path = self.opts.cgroup_parent orelse return null;
-        const pfd = self.cg_parent orelse blk: {
-            var pb: [4096]u8 = undefined;
-            const pz = std.fmt.bufPrintZ(&pb, "{s}", .{parent_path}) catch return null;
-            const r = linux.open(pz, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-            if (linux.errno(r) != .SUCCESS) {
-                self.log("cannot open cgroup parent {s}; using rlimits and process groups only", .{parent_path});
-                return null;
-            }
-            self.cg_parent = @intCast(r);
-            break :blk self.cg_parent.?;
+        const pfd = self.opts.cgroup_parent_fd orelse {
+            if (self.opts.allow_uncontained) return null;
+            return error.NoHandle;
         };
+        if (!isCgroup2Dir(pfd)) return error.NotCgroup2;
         var nb: [300]u8 = undefined;
-        const name = std.fmt.bufPrintZ(&nb, "ext-{s}", .{ext.cfg.name}) catch return null;
+        const name = std.fmt.bufPrintZ(&nb, "ext-{s}", .{ext.cfg.name}) catch return error.SetupFailed;
         const r = linux.mkdirat(pfd, name, 0o755);
         if (linux.errno(r) != .SUCCESS and linux.errno(r) != .EXIST) {
-            self.log("{s}: cannot create cgroup {s}/{s}; using rlimits only", .{ ext.cfg.name, parent_path, name });
-            return null;
+            self.log("{s}: cannot create cgroup ext-{s}: {s}", .{ ext.cfg.name, ext.cfg.name, @tagName(linux.errno(r)) });
+            return error.SetupFailed;
         }
         const d = linux.openat(pfd, name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
-        if (linux.errno(d) != .SUCCESS) return null;
+        if (linux.errno(d) != .SUCCESS) return error.SetupFailed;
         const fd: linux.fd_t = @intCast(d);
+        // Kept even on a limit failure so `removeCgroup` cleans it up.
         ext.cgroup_fd = fd;
+        if (!isCgroup2Dir(fd)) return error.SetupFailed;
         var vb: [32]u8 = undefined;
-        writeAt(fd, "memory.max", std.fmt.bufPrint(&vb, "{d}", .{ext.cfg.memory_max}) catch "max");
-        writeAt(fd, "pids.max", "64");
+        const mem = std.fmt.bufPrint(&vb, "{d}", .{ext.cfg.memory_max}) catch return error.SetupFailed;
+        inline for (.{ .{ "memory.max", mem }, .{ "pids.max", "64" } }) |kv| {
+            if (writeAt(fd, kv[0], kv[1])) |errno| {
+                self.log("{s}: cannot write ext-{s}/{s}: {s} (is the controller enabled in the parent's cgroup.subtree_control?)", .{ ext.cfg.name, ext.cfg.name, kv[0], @tagName(errno) });
+                return error.SetupFailed;
+            }
+        }
         return fd;
     }
 
-    fn writeAt(dir: linux.fd_t, name: [*:0]const u8, data: []const u8) void {
+    fn isCgroup2Dir(fd: linux.fd_t) bool {
+        if (!cgroup.fs.isCgroup2(fd)) return false;
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) != .SUCCESS) return false;
+        return linux.S.ISDIR(st.mode);
+    }
+
+    /// Write `data` to `dir/name`; null on success, else the errno.
+    fn writeAt(dir: linux.fd_t, name: [*:0]const u8, data: []const u8) ?linux.E {
         const fd = linux.openat(dir, name, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-        if (linux.errno(fd) != .SUCCESS) return;
-        _ = linux.write(@intCast(fd), data.ptr, data.len);
-        _ = linux.close(@intCast(fd));
+        if (linux.errno(fd) != .SUCCESS) return linux.errno(fd);
+        defer _ = linux.close(@intCast(fd));
+        const w = linux.write(@intCast(fd), data.ptr, data.len);
+        if (linux.errno(w) != .SUCCESS) return linux.errno(w);
+        if (w != data.len) return .IO;
+        return null;
     }
 
     /// Kill everything in the extension's cgroup (also processes that left
-    /// its process group). No-op without a cgroup.
-    fn killCgroup(ext: *portable.Ext) void {
-        if (ext.cgroup_fd) |fd| proc.cgroupKill(fd);
+    /// its process group). True if there is no cgroup or the kill was
+    /// written; false = containment lost (logged; the caller must not
+    /// restart the extension).
+    fn killCgroup(self: *Host, ext: *portable.Ext) bool {
+        const fd = ext.cgroup_fd orelse return true;
+        if (test_fail_kill) {
+            self.log("{s}: cgroup.kill failed: injected; containment lost", .{ext.cfg.name});
+            return false;
+        }
+        if (writeAt(fd, "cgroup.kill", "1")) |errno| {
+            self.log("{s}: cgroup.kill failed: {s}; containment lost", .{ ext.cfg.name, @tagName(errno) });
+            return false;
+        }
+        return true;
     }
 
     fn removeCgroup(self: *Host, ext: *portable.Ext) void {
         const fd = ext.cgroup_fd orelse return;
-        proc.cgroupKill(fd);
+        _ = self.killCgroup(ext);
         _ = linux.close(fd);
         ext.cgroup_fd = null;
-        const pfd = self.cg_parent orelse return;
+        const pfd = self.opts.cgroup_parent_fd orelse return;
         var nb: [300]u8 = undefined;
         const name = std.fmt.bufPrintZ(&nb, "ext-{s}", .{ext.cfg.name}) catch return;
         // rmdir is EBUSY until the kernel has emptied the cgroup.
         var tries: u32 = 0;
         while (tries < 100) : (tries += 1) {
             const r = linux.unlinkat(pfd, name, linux.AT.REMOVEDIR);
-            if (linux.errno(r) != .BUSY) return;
-            proc.sleepMs(10);
+            switch (linux.errno(r)) {
+                .SUCCESS, .NOENT => return,
+                .BUSY => proc.sleepMs(10),
+                else => |e| {
+                    self.log("{s}: cannot remove cgroup ext-{s}: {s}", .{ ext.cfg.name, ext.cfg.name, @tagName(e) });
+                    return;
+                },
+            }
         }
+        self.log("{s}: cgroup ext-{s} still busy after 1 s; left in place", .{ ext.cfg.name, ext.cfg.name });
     }
 
     fn scheduleRestart(self: *Host, ext: *portable.Ext) void {
@@ -356,8 +400,12 @@ pub const Host = struct {
         if (ext.child) |c| {
             ext.readErr(self, logErrLine);
             const gone = proc.kill(c);
-            killCgroup(ext);
+            const contained = self.killCgroup(ext);
             self.bury(c, gone);
+            if (!contained) {
+                if (ext.errbuf.items.len > 0) self.logErrLine(ext, ext.errbuf.items);
+                return self.disable(ext, "cgroup.kill failed; containment lost, not restarted");
+            }
         }
         if (ext.errbuf.items.len > 0) self.logErrLine(ext, ext.errbuf.items);
         ext.closeChild();
@@ -369,7 +417,7 @@ pub const Host = struct {
         self.log("{s}: disabled: {s}", .{ ext.cfg.name, why });
         if (ext.child) |c| {
             const gone = proc.kill(c);
-            killCgroup(ext);
+            _ = self.killCgroup(ext);
             self.bury(c, gone);
         }
         ext.closeChild();
@@ -756,7 +804,7 @@ pub const Host = struct {
             _ = e.send(w.buffered());
             _ = linux.shutdown(c.sock, linux.SHUT.WR);
             const gone = proc.stop(c, 500);
-            killCgroup(e);
+            _ = self.killCgroup(e);
             e.readErr(self, logErrLine);
             self.bury(c, gone);
         }

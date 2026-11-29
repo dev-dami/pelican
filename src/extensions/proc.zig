@@ -320,15 +320,6 @@ pub fn stop(c: Child, grace_ms: u32) bool {
     return reaped(c);
 }
 
-/// Write "1" to `<cgroup_fd>/cgroup.kill`: SIGKILL every process in that
-/// cgroup, including ones that left the process group. Best effort.
-pub fn cgroupKill(cgroup_fd: linux.fd_t) void {
-    const fd = linux.openat(cgroup_fd, "cgroup.kill", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
-    if (!ok(fd)) return;
-    _ = linux.write(@intCast(fd), "1", 1);
-    _ = linux.close(@intCast(fd));
-}
-
 pub fn sleepMs(ms: u32) void {
     var ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(@as(u64, ms % 1000) * std.time.ns_per_ms) };
     _ = linux.nanosleep(&ts, null);
