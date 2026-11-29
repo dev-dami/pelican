@@ -56,6 +56,9 @@ pub const SpawnSpec = struct {
     memory_max: ?u64 = null,
     cpu_weight: ?u32 = null,
     argv: []const []const u8 = &.{},
+    /// Who asked (SO_PEERCRED); a host process (limits_only) needs root or
+    /// the daemon user, like exec. null = internal (tests, replay).
+    caller: ?Caller = null,
 };
 
 /// The socket peer behind a request (SO_PEERCRED).

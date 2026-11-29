@@ -710,6 +710,7 @@ pub const Server = struct {
                     .memory_max = protocol.getU64(p, "memory_max"),
                     .cpu_weight = if (cw) |w| @intCast(w) else null,
                     .argv = argv,
+                    .caller = .{ .uid = c.uid, .gid = c.gid },
                 };
                 switch (self.backend.spawn(a, spec)) {
                     .fail => |f| self.sendFail(c, req.id, f),
