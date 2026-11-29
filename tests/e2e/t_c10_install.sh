@@ -82,8 +82,13 @@ grep -qF "profile pelican \"$R/usr/local/bin/pelican\"" "$prof" || fail "root2: 
 if command -v apparmor_parser >/dev/null; then
   apparmor_parser --skip-kernel-load --skip-cache "$prof" >"$T/log" 2>&1 || fail "root2: profile does not parse"
 fi
+# The operator restricts the binary as the note suggests; an upgrade keeps it.
+chgrp 65534 "$R/usr/local/bin/pelican"; chmod 0750 "$R/usr/local/bin/pelican"
 inst --prefix "$R" --apparmor-userns
 grep -qi 'kernel' "$T/log" || fail "root2: no security tradeoff explained"
+grep -q 'rootless users must run' "$T/log" || fail "root2: note does not say a user-local copy gets no exception"
+[[ "$(stat -c '%a %g %u' "$R/usr/local/bin/pelican")" == "750 65534 0" ]] \
+  || fail "root2: reinstall widened the binary: $(stat -c '%a %g %u' "$R/usr/local/bin/pelican")"
 # Unchanged config goes with uninstall; only data stays.
 inst --prefix "$R" --uninstall
 [[ "$(left "$R")" == "./var ./var/lib ./var/lib/pelican ./var/lib/pelican/.install-state " ]] \

@@ -142,8 +142,15 @@ user namespaces. Know the cost before you use it:
   you trust the local users. To limit who can use it:
   `sudo chgrp pelican /usr/local/bin/pelican && sudo chmod 0750 /usr/local/bin/pelican`.
 
-`--uninstall` removes and unloads the profile. The installer never changes
-sysctls.
+- The profile attaches to the resolved path of `/usr/local/bin/pelican` only.
+  A rootless install's own copy in `~/.local/bin` gets no exception, so
+  rootless users who want `full` must run the root-installed binary.
+- Re-running the installer keeps a restricted mode (`0750`, `0710`, `0700`)
+  and group on the binary, so an upgrade does not widen who may use it.
+
+`--uninstall` removes the profile and unloads it if it is loaded. A failed
+unload is reported and makes `--uninstall` exit non-zero. The installer never
+changes sysctls.
 
 ## Security: the honest version
 
