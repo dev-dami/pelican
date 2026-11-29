@@ -465,3 +465,174 @@ test "limits: minimal size cap enforced, budget warns, du counts blocks (review 
     try writeText(try std.fs.path.join(a, &.{ sub, "one" }), "x");
     try std.testing.expect(try store.treeSize(a, io, sub) >= 4096);
 }
+
+const fsx = images.fsx;
+
+test "store lock: refuses a symlinked, hard-linked or loose-mode .lock (r30 #6)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var l = try store.lock(a, io, t.path);
+    l.release();
+    const lk = try std.fs.path.join(a, &.{ t.path, "images", ".lock" });
+    try Dir.cwd().setFilePermissions(io, lk, .fromMode(0o644), .{});
+    try std.testing.expectError(error.UntrustedLock, store.lock(a, io, t.path));
+    try Dir.cwd().deleteFile(io, lk);
+    const victim = try std.fs.path.join(a, &.{ t.path, "victim" });
+    try writeText(victim, "");
+    try Dir.cwd().setFilePermissions(io, victim, .fromMode(0o600), .{});
+    try Dir.cwd().symLink(io, victim, lk, .{});
+    try std.testing.expect(std.meta.isError(store.lock(a, io, t.path)));
+    try Dir.cwd().deleteFile(io, lk);
+    try Dir.cwd().hardLink(victim, Dir.cwd(), lk, io, .{});
+    try std.testing.expectError(error.UntrustedLock, store.lock(a, io, t.path));
+    try Dir.cwd().deleteFile(io, lk);
+    // A group/other-writable images dir is refused too.
+    try Dir.cwd().setFilePermissions(io, try std.fs.path.join(a, &.{ t.path, "images" }), .fromMode(0o777), .{});
+    try std.testing.expectError(error.UntrustedStore, store.lock(a, io, t.path));
+}
+
+test "copy limits abort during the copy; setgid/sticky dirs stripped (r30 #7)" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    const src = try std.fs.path.join(a, &.{ t.path, "big" });
+    try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ src, "g" }));
+    try writeText(try std.fs.path.join(a, &.{ src, "blob" }), "x" ** 4096);
+    try Dir.cwd().setFilePermissions(io, try std.fs.path.join(a, &.{ src, "g" }), .fromMode(0o3755), .{});
+    const spec = try std.fmt.allocPrint(a, "dir:{s}", .{src});
+    d = .{};
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "b1", &.{spec}, .{ .copy_max_bytes = 1000 }, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "limit") != null);
+    d = .{};
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "b2", &.{spec}, .{ .copy_max_entries = 3 }, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "limit") != null);
+    try std.testing.expect(!store.exists(io, a, t.path, "b1") and !store.exists(io, a, t.path, "b2"));
+    d = .{};
+    const m = try builder.extend(a, io, t.path, "minimal", "b3", &.{spec}, .{}, &d);
+    const g = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ try store.layerDir(a, t.path, m.name), src, "g" }), .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), g.permissions.toMode() & 0o7777);
+}
+
+test "privileged dir: untrusted owner and hard-linked files are refused (r30 #5)" {
+    if (!isRoot() or !haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    const src = try std.fs.path.join(a, &.{ t.path, "u" });
+    try Dir.cwd().createDirPath(io, src);
+    try writeText(try std.fs.path.join(a, &.{ src, "f" }), "x");
+    const srcz = try a.dupeZ(u8, src);
+    // Owned by nobody: not a trusted chain.
+    _ = std.os.linux.chown(srcz.ptr, 65534, 65534);
+    const spec = try std.fmt.allocPrint(a, "dir:{s}", .{src});
+    d = .{};
+    try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "u1", &.{spec}, .{}, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "untrusted") != null);
+    _ = std.os.linux.chown(srcz.ptr, 0, 0);
+    // A hard link inside the tree (outside the system dirs) is refused.
+    try Dir.cwd().hardLink(try std.fs.path.join(a, &.{ src, "f" }), Dir.cwd(), try std.fs.path.join(a, &.{ t.path, "f2" }), io, .{});
+    d = .{};
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "u2", &.{spec}, .{}, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "hard link") != null);
+}
+
+test "deleteTreeAt restores u+rwx on read-only dirs and never follows links (r30 #7)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    const outside = try std.fs.path.join(a, &.{ t.path, "outside" });
+    try Dir.cwd().createDirPath(io, outside);
+    try writeText(try std.fs.path.join(a, &.{ outside, "keep" }), "k");
+    const victim = try std.fs.path.join(a, &.{ t.path, "tree", "ro" });
+    try Dir.cwd().createDirPath(io, victim);
+    try writeText(try std.fs.path.join(a, &.{ victim, "f" }), "x");
+    try Dir.cwd().symLink(io, outside, try std.fs.path.join(a, &.{ victim, "out" }), .{});
+    try Dir.cwd().setFilePermissions(io, victim, .fromMode(0o555), .{});
+    const root = try fsx.openNoLinks(t.path, true);
+    defer fsx.close(root);
+    try fsx.deleteTreeAt(a, root, "tree");
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, try std.fs.path.join(a, &.{ t.path, "tree" }), .{}));
+    try Dir.cwd().access(io, try std.fs.path.join(a, &.{ outside, "keep" }), .{});
+}
+
+test "existsInRoot resolves links inside the layer, never on the host (r30 #2)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    const layer = try std.fs.path.join(a, &.{ t.path, "layer" });
+    try Dir.cwd().createDirPath(io, layer);
+    try Dir.cwd().symLink(io, "/etc", try std.fs.path.join(a, &.{ layer, "e" }), .{});
+    try Dir.cwd().symLink(io, "../../../../../etc", try std.fs.path.join(a, &.{ layer, "up" }), .{});
+    const fd = try fsx.openNoLinks(layer, true);
+    defer fsx.close(fd);
+    try std.testing.expect(fsx.existsInRoot(fd, "/e")); // the link itself
+    try std.testing.expect(!fsx.existsInRoot(fd, "/e/passwd")); // host /etc/passwd is not reachable
+    try std.testing.expect(!fsx.existsInRoot(fd, "up/passwd"));
+}
+
+test "acquireRef holds rm off until the reference is published (r30 a)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "host", "host", .{}, &d);
+    try std.testing.expectError(error.NotFound, images.acquireRef(a, io, t.path, "ghost"));
+    var ref = try images.acquireRef(a, io, t.path, "host");
+    const Job = struct {
+        path: []const u8,
+        done: bool = false,
+        in_use: bool = false,
+        fn run(c: *@This()) void {
+            var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer ar.deinit();
+            var mu: store.MetaUsers = .{ .io = io, .data_dir = c.path };
+            const r = store.remove(ar.allocator(), io, c.path, "host", mu.users(), null) catch {
+                c.done = true;
+                return;
+            };
+            c.in_use = r == .in_use;
+            c.done = true;
+        }
+    };
+    var c: Job = .{ .path = t.path };
+    const th = try std.Thread.spawn(.{}, Job.run, .{&c});
+    var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    _ = std.os.linux.nanosleep(&ts, null);
+    try std.testing.expect(!@atomicLoad(bool, &c.done, .seq_cst)); // rm waits for the shared lock
+    const idir = try std.fs.path.join(a, &.{ t.path, "instances", "i1" });
+    try Dir.cwd().createDirPath(io, idir);
+    try writeText(try std.fs.path.join(a, &.{ idir, "meta.json" }), "{\"image\":\"host\",\"state\":\"creating\"}\n");
+    ref.release();
+    th.join();
+    try std.testing.expect(c.done and c.in_use);
+    try std.testing.expect(store.exists(io, a, t.path, "host"));
+}
+
+test "openLayers: bind sources opened O_PATH and validated (r30 b)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "host", "host", .{}, &d);
+    const ol = try images.openLayers(a, io, t.path, "host", null);
+    defer images.closeBinds(ol.binds);
+    try std.testing.expect(ol.binds.len > 0);
+    for (ol.binds) |b| {
+        try std.testing.expect(b.dst_rel.len > 0 and b.dst_rel[0] != '/');
+        try std.testing.expect((try fsx.fstat(b.src_fd)).isDir());
+        try std.testing.expect(b.flags.readonly and b.flags.nosuid and b.flags.nodev);
+    }
+    // A symlink in a source path, a type mismatch, or ".." in dst is refused.
+    const link = try std.fs.path.join(a, &.{ t.path, "lnk" });
+    try Dir.cwd().symLink(io, "/usr", link, .{});
+    var bad: []const u8 = "";
+    try std.testing.expectError(error.SymlinkInPath, store.openBinds(a, &.{.{ .src = try std.fs.path.join(a, &.{ link, "lib" }), .dst = "/usr/lib" }}, &bad));
+    try std.testing.expectError(error.BindSourceMismatch, store.openBinds(a, &.{.{ .src = "/usr", .dst = "/usr", .file = true }}, &bad));
+    try std.testing.expectError(error.BadBind, store.openBinds(a, &.{.{ .src = "/usr", .dst = "/usr/../etc" }}, &bad));
+}
