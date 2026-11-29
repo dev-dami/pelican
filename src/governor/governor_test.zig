@@ -1,0 +1,454 @@
+//! Deterministic unit tests for the governor's plan().
+const std = @import("std");
+const gov = @import("root.zig");
+const t = std.testing;
+
+const MiB: u64 = 1 << 20;
+const GiB: u64 = 1 << 30;
+
+const Arena = std.heap.ArenaAllocator;
+
+fn ids(arena: std.mem.Allocator, ev: []const gov.Evict) ![]const []const u8 {
+    const out = try arena.alloc([]const u8, ev.len);
+    for (ev, out) |e, *o| o.* = e.id;
+    return out;
+}
+
+fn expectIds(want: []const []const u8, got: []const []const u8) !void {
+    if (want.len != got.len) {
+        std.debug.print("want {d} ids, got {d}:", .{ want.len, got.len });
+        for (got) |g| std.debug.print(" {s}", .{g});
+        std.debug.print("\n", .{});
+        return error.TestExpectedEqual;
+    }
+    for (want, got) |w, g| try t.expectEqualStrings(w, g);
+}
+
+fn checkInvariants(snap: gov.Snapshot, p: gov.Plan) !void {
+    try t.expect(p.allocated <= p.pool);
+    try t.expect(p.guaranteed <= p.pool);
+    try t.expect(p.active <= snap.budget.max_active);
+    for (p.limits) |l| try t.expect(l.high <= l.max);
+}
+
+const budget6: gov.Budget = .{ .memory = 6 * GiB, .runtime_reserve = 128 * MiB, .max_active = 64 };
+
+test "idle_timeout and hibernate_on_await produce evictions; running never" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const insts = [_]gov.Instance{
+        .{ .id = "idle-old", .state = .idle, .last_active_ms = 0, .memory_current = 100 * MiB },
+        .{ .id = "idle-new", .state = .idle, .last_active_ms = 50_000, .memory_current = 100 * MiB },
+        .{ .id = "await", .state = .awaiting, .last_active_ms = 59_000, .memory_current = 50 * MiB },
+        .{ .id = "await-flag", .state = .idle, .awaiting = true, .last_active_ms = 59_000 },
+        .{ .id = "run-old", .state = .running, .last_active_ms = 0 },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 60_000, .budget = budget6, .instances = &insts };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try expectIds(&.{ "idle-old", "await", "await-flag" }, try ids(arena.allocator(), p.evict));
+    try t.expectEqual(gov.EvictReason.idle_timeout, p.evict[0].reason);
+    try t.expectEqual(gov.EvictReason.awaiting, p.evict[1].reason);
+
+    // hibernate_on_await off: awaiting ones stay.
+    var s2 = snap;
+    s2.settings.hibernate_on_await = false;
+    const p2 = try g.plan(arena.allocator(), s2);
+    try expectIds(&.{"idle-old"}, try ids(arena.allocator(), p2.evict));
+
+    // hibernation disabled: nothing.
+    s2.settings.hibernation = false;
+    const p3 = try g.plan(arena.allocator(), s2);
+    try t.expectEqual(@as(usize, 0), p3.evict.len);
+}
+
+/// A mixed population used by the shrink tests. Every instance holds 512 MiB.
+fn mixed() [8]gov.Instance {
+    const m = 512 * MiB;
+    return .{
+        .{ .id = "run-p5", .state = .running, .priority = 5, .memory_current = m, .memory_min = 64 * MiB, .last_active_ms = 90 },
+        .{ .id = "idle-b", .state = .idle, .last_active_ms = 20, .memory_current = m, .memory_min = 64 * MiB },
+        .{ .id = "await-a", .state = .awaiting, .last_active_ms = 10, .memory_current = m, .memory_min = 64 * MiB },
+        .{ .id = "run-p1", .state = .running, .priority = 1, .memory_current = m, .memory_min = 64 * MiB, .last_active_ms = 90 },
+        .{ .id = "idle-a", .state = .idle, .last_active_ms = 5, .memory_current = m, .memory_min = 64 * MiB },
+        .{ .id = "frozen", .state = .frozen, .last_active_ms = 30, .memory_current = m, .memory_min = 64 * MiB },
+        .{ .id = "run-p3", .state = .running, .priority = 3, .memory_current = m, .memory_min = 64 * MiB, .last_active_ms = 90 },
+        .{ .id = "await-b", .state = .awaiting, .last_active_ms = 1, .memory_current = m, .memory_min = 64 * MiB },
+    };
+}
+
+test "budget shrink mid-run evicts idle LRU, then awaiting, then lowest priority (preemption on)" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{}, gov.policy.fair_share);
+    defer g.deinit();
+    const insts = mixed();
+    var settings: gov.Settings = .{ .hibernation = false };
+    // 4 GiB used of 6 GiB: under the 85% watermark, nothing to do.
+    var snap: gov.Snapshot = .{ .now_ms = 100, .budget = budget6, .settings = settings, .instances = &insts };
+    const p0 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), p0.evict.len);
+    try checkInvariants(snap, p0);
+
+    // Shrink to 1.5 GiB: low watermark ~ 998 MiB -> keep at most one 512 MiB
+    // instance. Order: idle-a, idle-b, frozen (idle tier, LRU), await-b,
+    // await-a (awaiting, LRU), then running lowest priority: run-p1, run-p3.
+    // run-p5 is the beneficiary (top running priority) and stays.
+    snap.budget.memory = 1536 * MiB;
+    const p1 = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p1);
+    try expectIds(&.{ "idle-a", "idle-b", "frozen", "await-b", "await-a", "run-p1", "run-p3" }, try ids(arena.allocator(), p1.evict));
+    try t.expectEqual(gov.EvictReason.preempted, p1.evict[5].reason);
+    try t.expect(p1.used_after <= snap.budget.lowBytes());
+
+    // Preemption off: running execs are never evicted.
+    settings.preemption = false;
+    snap.settings = settings;
+    const p2 = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p2);
+    try expectIds(&.{ "idle-a", "idle-b", "frozen", "await-b", "await-a" }, try ids(arena.allocator(), p2.evict));
+    for (p2.evict) |e| try t.expect(e.reason != .preempted);
+}
+
+test "equal-priority running instances are never preempted by pressure" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const insts = [_]gov.Instance{
+        .{ .id = "r1", .state = .running, .memory_current = 3 * GiB },
+        .{ .id = "r2", .state = .running, .memory_current = 3 * GiB },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = budget6, .instances = &insts });
+    try t.expectEqual(@as(usize, 0), p.evict.len);
+}
+
+test "guarantees above pool force evictions (budget reason)" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB, .max_active = 64 };
+    const insts = [_]gov.Instance{
+        .{ .id = "a", .state = .idle, .last_active_ms = 1, .memory_min = 400 * MiB },
+        .{ .id = "b", .state = .idle, .last_active_ms = 2, .memory_min = 400 * MiB },
+        .{ .id = "c", .state = .idle, .last_active_ms = 3, .memory_min = 400 * MiB },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 4, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try expectIds(&.{"a"}, try ids(arena.allocator(), p.evict));
+    try t.expectEqual(gov.EvictReason.budget, p.evict[0].reason);
+}
+
+test "admission: priority first, FIFO within a priority, max_active respected" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    var b = budget6;
+    b.max_active = 3;
+    const insts = [_]gov.Instance{.{ .id = "busy", .state = .running, .memory_current = 256 * MiB }};
+    const reqs = [_]gov.Request{
+        .{ .id = "low-early", .priority = 0, .arrived_ms = 1, .memory_default = 256 * MiB },
+        .{ .id = "high", .priority = 9, .arrived_ms = 5, .memory_default = 256 * MiB, .kind = .@"resume" },
+        .{ .id = "low-late", .priority = 0, .arrived_ms = 3, .memory_default = 256 * MiB },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 10, .budget = b, .settings = .{ .preemption = false }, .instances = &insts, .requests = &reqs };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try t.expectEqual(@as(usize, 2), p.admit.len);
+    try t.expectEqualStrings("high", p.admit[0].id);
+    try t.expectEqual(gov.RequestKind.@"resume", p.admit[0].kind);
+    try t.expectEqualStrings("low-early", p.admit[1].id);
+    try t.expectEqual(@as(usize, 1), p.queue.len);
+    try t.expectEqualStrings("low-late", p.queue[0].id);
+    try t.expectEqual(gov.QueueReason.max_active, p.queue[0].reason);
+    for (p.admit) |a| try t.expect(a.high >= 32 * MiB and a.high <= a.max);
+}
+
+test "admission evicts LRU idle for a slot before queueing" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    var b = budget6;
+    b.max_active = 2;
+    const insts = [_]gov.Instance{
+        .{ .id = "idle-new", .state = .idle, .last_active_ms = 9 },
+        .{ .id = "idle-old", .state = .idle, .last_active_ms = 1 },
+    };
+    const reqs = [_]gov.Request{.{ .id = "new", .memory_default = 256 * MiB }};
+    const snap: gov.Snapshot = .{ .now_ms = 10, .budget = b, .instances = &insts, .requests = &reqs };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try expectIds(&.{"idle-old"}, try ids(arena.allocator(), p.evict));
+    try t.expectEqual(gov.EvictReason.slot, p.evict[0].reason);
+    try t.expectEqual(@as(usize, 1), p.admit.len);
+}
+
+test "preemption off/on for a higher-priority request" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    var b = budget6;
+    b.max_active = 2;
+    const insts = [_]gov.Instance{
+        .{ .id = "r-p2", .state = .running, .priority = 2 },
+        .{ .id = "r-p0", .state = .running, .priority = 0 },
+    };
+    const urgent = [_]gov.Request{.{ .id = "urgent", .priority = 5, .memory_default = 256 * MiB }};
+    var snap: gov.Snapshot = .{ .now_ms = 10, .budget = b, .settings = .{ .preemption = false }, .instances = &insts, .requests = &urgent };
+    const off = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), off.evict.len);
+    try t.expectEqual(@as(usize, 0), off.admit.len);
+    try t.expectEqual(gov.QueueReason.max_active, off.queue[0].reason);
+
+    snap.settings.preemption = true;
+    const on = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, on);
+    try expectIds(&.{"r-p0"}, try ids(arena.allocator(), on.evict));
+    try t.expectEqual(gov.EvictReason.preempted, on.evict[0].reason);
+    try t.expectEqualStrings("urgent", on.admit[0].id);
+
+    // Same priority as the lowest running: not lower, so no preemption.
+    const peer = [_]gov.Request{.{ .id = "peer", .priority = 0 }};
+    snap.requests = &peer;
+    const eq = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), eq.evict.len);
+    try t.expectEqual(@as(usize, 1), eq.queue.len);
+}
+
+test "memory fit: request queued when it cannot fit, later ones wait behind" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB };
+    const insts = [_]gov.Instance{.{ .id = "r", .state = .running, .memory_current = 600 * MiB }};
+    const reqs = [_]gov.Request{
+        .{ .id = "big", .memory_default = 512 * MiB, .arrived_ms = 1 },
+        .{ .id = "small", .memory_default = 16 * MiB, .memory_min = 8 * MiB, .arrived_ms = 2 },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 3, .budget = b, .instances = &insts, .requests = &reqs });
+    try t.expectEqual(@as(usize, 0), p.admit.len);
+    try t.expectEqual(gov.QueueReason.memory, p.queue[0].reason);
+    try t.expectEqual(gov.QueueReason.behind, p.queue[1].reason);
+}
+
+test "elastic: idle headroom is lent to a busy instance, bounded by max" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 4 * GiB };
+    const insts = [_]gov.Instance{
+        .{ .id = "busy", .state = .running, .memory_current = 900 * MiB, .memory_peak = 1 * GiB, .memory_default = 512 * MiB, .memory_max = 2 * GiB, .psi = .{ .some_avg10 = 40 } },
+        .{ .id = "idle", .state = .idle, .memory_current = 100 * MiB, .memory_default = 1 * GiB, .last_active_ms = 0 },
+        .{ .id = "busy-capped", .state = .running, .memory_current = 300 * MiB, .memory_default = 256 * MiB, .memory_max = 400 * MiB, .psi = .{ .some_avg10 = 40 } },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 1, .budget = b, .instances = &insts };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try t.expectEqual(@as(usize, 3), p.limits.len);
+    var busy: u64 = 0;
+    var idle: u64 = 0;
+    var capped: u64 = 0;
+    for (p.limits) |l| {
+        if (std.mem.eql(u8, l.id, "busy")) busy = l.high;
+        if (std.mem.eql(u8, l.id, "idle")) idle = l.high;
+        if (std.mem.eql(u8, l.id, "busy-capped")) capped = l.high;
+    }
+    try t.expect(busy > 512 * MiB); // above its default: borrowed
+    try t.expect(busy <= 2 * GiB);
+    try t.expectEqual(@as(u64, 2 * GiB), busy); // pool is large enough to reach max
+    try t.expect(idle < 1 * GiB); // shrunk below its default: lent
+    try t.expect(idle >= 32 * MiB);
+    try t.expectEqual(@as(u64, 400 * MiB), capped);
+}
+
+test "non-elastic: each instance gets its default" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_default = 256 * MiB, .psi = .{ .some_avg10 = 90 } },
+        .{ .id = "b", .state = .idle, .memory_default = 512 * MiB },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = budget6, .settings = .{ .memory_elastic = false, .hibernation = false }, .instances = &insts });
+    try t.expectEqual(@as(u64, 256 * MiB), p.limits[0].high);
+    try t.expectEqual(@as(u64, 512 * MiB), p.limits[1].high);
+}
+
+test "fair share by weight when demand exceeds the pool" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB, .high_watermark = 1, .low_watermark = 1 };
+    const insts = [_]gov.Instance{
+        .{ .id = "w100", .state = .running, .memory_min = 0, .memory_default = 1 * GiB, .cpu_weight = 100 },
+        .{ .id = "w300", .state = .running, .memory_min = 0, .memory_default = 1 * GiB, .cpu_weight = 300 },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .instances = &insts });
+    try t.expectEqual(@as(usize, 2), p.limits.len);
+    try t.expectEqual(@as(u64, 256 * MiB), p.limits[0].high);
+    try t.expectEqual(@as(u64, 768 * MiB), p.limits[1].high);
+}
+
+test "hysteresis: a repeated snapshot emits no limit changes; decreases wait out the cooldown" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{}, gov.policy.fair_share);
+    defer g.deinit();
+    const b: gov.Budget = .{ .memory = 2 * GiB };
+    var insts = [_]gov.Instance{
+        .{ .id = "x", .state = .running, .memory_current = 600 * MiB, .memory_peak = 700 * MiB, .memory_default = 256 * MiB, .memory_max = 2 * GiB, .psi = .{ .some_avg10 = 50 } },
+        .{ .id = "y", .state = .running, .memory_current = 100 * MiB, .memory_default = 256 * MiB },
+    };
+    var snap: gov.Snapshot = .{ .now_ms = 0, .budget = b, .settings = .{ .cooldown_ms = 10_000 }, .instances = &insts };
+    const p0 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 2), p0.limits.len);
+    for (p0.limits) |l| {
+        for (&insts) |*i| if (std.mem.eql(u8, i.id, l.id)) {
+            i.memory_high = l.high;
+        };
+    }
+    snap.now_ms = 1000;
+    const p1 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), p1.limits.len);
+
+    // x stops being busy: its demand drops, but within the cooldown its
+    // limit is kept (the total still fits).
+    insts[0].psi.some_avg10 = 0;
+    insts[0].memory_current = 100 * MiB;
+    snap.now_ms = 2000;
+    const p2 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), p2.limits.len);
+    try t.expect(p2.allocated <= p2.pool);
+    // After the cooldown, it shrinks.
+    snap.now_ms = 20_000;
+    const p3 = try g.plan(arena.allocator(), snap);
+    try t.expect(p3.limits.len >= 1);
+    try t.expectEqualStrings("x", p3.limits[0].id);
+    try t.expect(p3.limits[0].high < insts[0].memory_high);
+}
+
+test "cooldown protects a freshly admitted instance from slot eviction" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{}, gov.policy.fair_share);
+    defer g.deinit();
+    var b = budget6;
+    b.max_active = 1;
+    const first = [_]gov.Request{.{ .id = "a", .memory_default = 256 * MiB }};
+    const p0 = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .instances = &.{}, .requests = &first });
+    try t.expectEqual(@as(usize, 1), p0.admit.len);
+    // a is now idle; b wants the only slot 1 s later: a is protected.
+    const insts = [_]gov.Instance{.{ .id = "a", .state = .idle, .last_active_ms = 0, .memory_high = p0.admit[0].high }};
+    const second = [_]gov.Request{.{ .id = "b", .memory_default = 256 * MiB }};
+    const p1 = try g.plan(arena.allocator(), .{ .now_ms = 1000, .budget = b, .instances = &insts, .requests = &second });
+    try t.expectEqual(@as(usize, 0), p1.evict.len);
+    try t.expectEqual(@as(usize, 1), p1.queue.len);
+    // After the cooldown, a gives way.
+    const p2 = try g.plan(arena.allocator(), .{ .now_ms = 11_000, .budget = b, .instances = &insts, .requests = &second });
+    try t.expectEqual(@as(usize, 1), p2.evict.len);
+    try t.expectEqual(@as(usize, 1), p2.admit.len);
+}
+
+test "global PSI full spike sheds one idle instance even below the watermarks" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const insts = [_]gov.Instance{
+        .{ .id = "i1", .state = .idle, .last_active_ms = 5, .memory_current = 64 * MiB },
+        .{ .id = "i2", .state = .idle, .last_active_ms = 2, .memory_current = 64 * MiB },
+        .{ .id = "r", .state = .running, .memory_current = 64 * MiB },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 6, .budget = budget6, .settings = .{ .hibernation = false }, .instances = &insts, .psi = .{ .full_avg10 = 35 } });
+    try expectIds(&.{"i2"}, try ids(arena.allocator(), p.evict));
+}
+
+test "base cgroup memory.current counts unattributed usage" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB };
+    const insts = [_]gov.Instance{.{ .id = "i", .state = .idle, .memory_current = 64 * MiB }};
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts, .base_memory_current = 950 * MiB });
+    try t.expectEqual(@as(usize, 1), p.evict.len);
+    try t.expectEqual(@as(u64, 950 * MiB), p.used_before);
+}
+
+test "suspend: idle instances become freeze candidates only when enabled" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const insts = [_]gov.Instance{
+        .{ .id = "idle", .state = .idle, .last_active_ms = 0 },
+        .{ .id = "fresh", .state = .idle, .last_active_ms = 9_000 },
+        .{ .id = "run", .state = .running, .last_active_ms = 0 },
+    };
+    var snap: gov.Snapshot = .{ .now_ms = 10_000, .budget = budget6, .instances = &insts };
+    try t.expectEqual(@as(usize, 0), (try g.plan(arena.allocator(), snap)).freeze.len);
+    snap.settings.suspend_enabled = true;
+    const p = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 1), p.freeze.len);
+    try t.expectEqualStrings("idle", p.freeze[0]);
+}
+
+test "bad input is sanitized, not a panic" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 64 * MiB, .runtime_reserve = 1 * GiB, .high_watermark = 7, .low_watermark = -3, .max_active = 0 };
+    const insts = [_]gov.Instance{.{ .id = "x", .state = .running, .memory_min = 1 * GiB, .memory_max = 1, .memory_default = 0 }};
+    const reqs = [_]gov.Request{.{ .id = "r", .memory_min = 5, .memory_max = 1 }};
+    const p = try g.plan(arena.allocator(), .{ .now_ms = -5, .budget = b, .instances = &insts, .requests = &reqs });
+    try t.expectEqual(@as(u64, 0), p.pool);
+    try t.expectEqual(@as(usize, 0), p.admit.len);
+    try t.expect(p.overcommitted);
+    try t.expect(p.allocated <= p.pool);
+}
+
+test "custom Policy via the vtable changes ordering, not safety" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const Mru = struct {
+        fn weight(_: ?*anyopaque, _: *const gov.Instance) u64 {
+            return 1;
+        }
+        fn demand(_: ?*anyopaque, _: *const gov.Instance, _: *const gov.Settings) u64 {
+            return std.math.maxInt(u64); // greedy: the core still clamps
+        }
+        fn evictBefore(_: ?*anyopaque, a: *const gov.Instance, b: *const gov.Instance, _: i64) bool {
+            return a.last_active_ms > b.last_active_ms; // most recent first
+        }
+        fn admitBefore(_: ?*anyopaque, a: *const gov.Request, b: *const gov.Request) bool {
+            return a.arrived_ms > b.arrived_ms; // LIFO
+        }
+    };
+    const pol: gov.Policy = .{ .name = "mru", .weight = Mru.weight, .demand = Mru.demand, .evictBefore = Mru.evictBefore, .admitBefore = Mru.admitBefore };
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{}, pol);
+    defer g.deinit();
+    const b: gov.Budget = .{ .memory = 1 * GiB, .max_active = 3 };
+    const insts = [_]gov.Instance{
+        .{ .id = "old", .state = .idle, .last_active_ms = 1 },
+        .{ .id = "new", .state = .idle, .last_active_ms = 9 },
+    };
+    const reqs = [_]gov.Request{ .{ .id = "first", .arrived_ms = 1, .memory_default = 64 * MiB }, .{ .id = "second", .arrived_ms = 2, .memory_default = 64 * MiB } };
+    const snap: gov.Snapshot = .{ .now_ms = 10, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts, .requests = &reqs };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try t.expectEqualStrings("second", p.admit[0].id);
+    try expectIds(&.{"new"}, try ids(arena.allocator(), p.evict));
+    for (p.limits) |l| try t.expect(l.high <= 4 * GiB and l.high <= p.pool);
+}
+
+test "legacy tick and canAdmit still work" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(.{ .memory = 1 * GiB, .max_active = 2 });
+    const samples = [_]gov.Sample{.{ .id = "a", .memory_current = 100 * MiB, .memory_max = 512 * MiB }};
+    const ds = try g.tick(arena.allocator(), &samples);
+    try t.expect(ds.len >= 2);
+    try t.expect(ds[0] == .set_memory_high);
+    try t.expect(try g.canAdmit(256 * MiB, &samples));
+    try t.expect(!try g.canAdmit(900 * MiB, &samples));
+    const two = [_]gov.Sample{ samples[0], samples[0] };
+    try t.expect(!try g.canAdmit(1, &two));
+}
