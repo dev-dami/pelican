@@ -481,3 +481,21 @@ test "an arrival reclaims lent memory inside the cooldown, marked forced" {
     try t.expect(p1.limits[0].high < insts[0].memory_high);
     try t.expectEqual(@as(u32, 1), p1.forced_decreases);
 }
+
+test "extreme times, NaN watermarks and huge cooldowns do not panic" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{}, gov.policy.fair_share);
+    defer g.deinit();
+    const nan = std.math.nan(f64);
+    const b: gov.Budget = .{ .memory = 1 * GiB, .high_watermark = nan, .low_watermark = nan };
+    const insts = [_]gov.Instance{
+        .{ .id = "past", .state = .idle, .last_active_ms = std.math.minInt(i64) },
+        .{ .id = "future", .state = .idle, .last_active_ms = std.math.maxInt(i64) },
+    };
+    const reqs = [_]gov.Request{.{ .id = "r", .arrived_ms = std.math.minInt(i64) }};
+    const st: gov.Settings = .{ .cooldown_ms = std.math.maxInt(u64), .idle_timeout_ms = std.math.maxInt(u64), .lend_reserve = nan, .deadband = nan };
+    _ = try g.plan(arena.allocator(), .{ .now_ms = std.math.maxInt(i64), .budget = b, .settings = st, .instances = &insts, .requests = &reqs });
+    const p = try g.plan(arena.allocator(), .{ .now_ms = std.math.minInt(i64), .budget = b, .settings = st, .instances = &insts, .requests = &reqs });
+    try t.expect(p.allocated <= p.pool);
+}
