@@ -72,4 +72,5 @@ test {
     _ = @import("glob.zig");
     _ = @import("extconfig.zig");
     _ = @import("proc.zig");
+    _ = @import("portable.zig");
 }
