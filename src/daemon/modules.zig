@@ -851,6 +851,7 @@ pub const Modules = struct {
             .source = a.dupe(u8, e.source) catch "",
             .seq = e.seq,
             .payload = if (e.payload) |pl| cloneJson(a, pl) else null,
+            .owner = e.owner,
         };
         self.out.clearRetainingCapacity();
         _ = self.out_arena.reset(.retain_capacity);
@@ -1584,4 +1585,118 @@ test "a bad action rule fails a reload and keeps the old config" {
     try std.testing.expect(r == .fail);
     try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "old config kept") != null);
     try std.testing.expectEqualStrings("ok", m.cfg.actions[0].name);
+}
+
+fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
+    const root = try tmpRoot(a);
+    const paths = try testPaths(a, root);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(std.testing.io, paths.config_dir);
+    const cfg_path = try std.fs.path.join(a, &.{ paths.config_dir, config.file_name });
+    try cwd.writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = toml });
+    return Modules.init(std.testing.allocator, std.testing.io, paths, .rootless, null, s);
+}
+
+/// deinit and remove the temp root (paths live in the test's arena).
+fn dropTestModules(m: *Modules) void {
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    m.deinit();
+    std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
+}
+
+test "event ACL: <id>.* of an existing instance is refused; actions need the publisher to own the target" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const toml =
+        \\[actions.mine]
+        \\on = "go"
+        \\instance = "mine"
+        \\command = ["/bin/true"]
+        \\
+        \\[actions.sys]
+        \\on = "go"
+        \\instance = "sys"
+        \\command = ["/bin/true"]
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const user: be.Caller = .{ .uid = 4242, .gid = 4242 };
+    try std.testing.expect(b.spawn(a, .{ .name = "mine", .caller = user }) == .ok);
+    // Lifecycle space of an existing instance: refused, admin or not.
+    for ([_]be.Caller{ user, .{ .uid = 0, .gid = 0 } }) |c| {
+        const r = b.emit(a, c, "mine.started", "uid:x", null);
+        try std.testing.expectEqualStrings(protocol.code.permission_denied, r.fail.code);
+    }
+    // A non-admin publisher fires only the action on its own instance
+    // (`sys` would be a fresh, daemon-owned spawn).
+    const r = b.emit(a, user, "go", "uid:4242", null);
+    try std.testing.expectEqual(@as(u32, 1), r.ok.actions);
+    // Daemon events about `mine` are for its owner (and admins) only.
+    m.publish("mine.completed", "pelican", null, "mine");
+    const evs = b.drain(a);
+    try std.testing.expectEqual(@as(usize, 1), evs.len);
+    try std.testing.expectEqual(@as(?u32, 4242), evs[0].owner);
+    m.publish("pelican.daemon.note", "pelican", null, "");
+    try std.testing.expectEqual(@as(?u32, null), b.drain(a)[0].owner);
+}
+
+test "governor apply: a failed eviction publishes nothing and holds admits; a failed queued launch stays visible" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "q" }) == .ok);
+    try m.pending.append(m.gpa, .{ .name = try (try m.instAlloc("q")).dupe(u8, "q"), .mem = 1 << 20, .cpu_weight = 100, .arrived_ms = 0 });
+    const admit = [_]governor.Admit{.{ .id = "q", .kind = .spawn, .high = 1 << 20, .max = 1 << 20 }};
+    const evict = [_]governor.Evict{.{ .id = "ghost", .reason = .shrink, .freed = 1 << 30 }};
+    _ = m.apply(a, .{ .evict = &evict, .admit = &admit }, null);
+    try std.testing.expect(m.pendingIndex("q") != null); // held, still queued
+    for (b.drain(a)) |e| try std.testing.expect(std.mem.indexOf(u8, e.topic, "evicted") == null);
+    // Next plan: no eviction; the admitted launch fails (no command).
+    _ = m.apply(a, .{ .admit = &admit }, null);
+    try std.testing.expect(m.pendingIndex("q") == null);
+    const rows = b.list(a).ok;
+    try std.testing.expectEqualStrings("launch_failed", rows[0].state);
+    var saw = false;
+    for (b.drain(a)) |e| saw = saw or std.mem.eql(u8, e.topic, "pelican.instance.launch_failed");
+    try std.testing.expect(saw);
+    // Destroy frees the per-instance memory.
+    try std.testing.expect(b.lifecycle(a, "q", .destroy) == .ok);
+    try std.testing.expect(!m.inst_mem.contains("q") and !m.failed.contains("q"));
+}
+
+fn markerAlive(marker: []const u8) bool {
+    var d = std.Io.Dir.cwd().openDir(std.testing.io, "/proc", .{ .iterate = true }) catch return false;
+    defer d.close(std.testing.io);
+    var it = d.iterate();
+    var buf: [4096]u8 = undefined;
+    while (it.next(std.testing.io) catch null) |e| {
+        _ = std.fmt.parseInt(i32, e.name, 10) catch continue;
+        var pb: [64]u8 = undefined;
+        const p = std.fmt.bufPrint(&pb, "{s}/cmdline", .{e.name}) catch continue;
+        const t = d.readFile(std.testing.io, p, &buf) catch continue;
+        if (std.mem.indexOf(u8, t, marker) != null) return true;
+    }
+    return false;
+}
+
+test "no cgroup and no pid namespace: spawn refused and the process killed" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false, .rung = .limits_only, .allow_host_exec = true });
+    defer dropTestModules(m);
+    const marker = try std.fmt.allocPrint(a, "pelican-i1fix-nocont-{d}", .{linux.getpid()});
+    const script = try std.fmt.allocPrint(a, "sleep 30; : {s}", .{marker});
+    const r = m.backend().spawn(a, .{ .name = "loose", .argv = &.{ "/bin/sh", "-c", script }, .caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() } });
+    try std.testing.expectEqualStrings(protocol.code.unsupported, r.fail.code);
+    try std.testing.expect(!markerAlive(marker));
+    // The rollback left nothing behind.
+    try std.testing.expect(std.meta.isError(m.st.get("loose")));
+    try std.testing.expect(!m.inst_mem.contains("loose") and m.procs.count() == 0);
 }

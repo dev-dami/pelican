@@ -29,10 +29,24 @@ pub const Client = struct {
     const Stashed = struct { id: u64, line: []u8 };
     const max_stash_bytes: usize = 16 << 20;
 
-    pub const Error = error{ NotImplemented, DaemonNotRunning, OutOfMemory, PermissionDenied, ConnectionClosed, DaemonError, UntrustedDaemon } || protocol.Error;
+    pub const Error = error{ NotImplemented, DaemonNotRunning, OutOfMemory, PermissionDenied, ConnectionClosed, DaemonError, UntrustedDaemon, PeerRejected } || protocol.Error;
+
+    /// Why the daemon refused this process (code peer_rejected).
+    pub const Rejection = struct {
+        buf: [256]u8 = undefined,
+        len: usize = 0,
+        pub fn message(r: *const Rejection) []const u8 {
+            return r.buf[0..r.len];
+        }
+    };
 
     /// Connect to `socket_path` and do the version handshake.
     pub fn connect(io: std.Io, socket_path: []const u8) Error!Client {
+        return connectWith(io, socket_path, null);
+    }
+
+    /// `connect`; on error.PeerRejected the daemon's reason goes to `rej`.
+    pub fn connectWith(io: std.Io, socket_path: []const u8, rej: ?*Rejection) Error!Client {
         var c: Client = .{ .io = io };
         c.fd = connectUnix(socket_path) catch |e| return switch (e) {
             error.AccessDenied => error.PermissionDenied,
@@ -50,6 +64,13 @@ pub const Client = struct {
         if (r.@"error") |e| {
             if (std.mem.eql(u8, e.code, protocol.code.version_mismatch)) return error.VersionMismatch;
             if (std.mem.eql(u8, e.code, protocol.code.permission_denied)) return error.PermissionDenied;
+            if (std.mem.eql(u8, e.code, protocol.code.peer_rejected)) {
+                if (rej) |out| {
+                    out.len = @min(e.message.len, out.buf.len);
+                    @memcpy(out.buf[0..out.len], e.message[0..out.len]);
+                }
+                return error.PeerRejected;
+            }
             return error.DaemonError;
         }
         return c;
@@ -669,8 +690,9 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     var client: Client = undefined;
     var connected = false;
     var denied = false;
+    var rej: Client.Rejection = .{};
     for (socks) |s| {
-        client = Client.connect(ctx.io, s) catch |e| switch (e) {
+        client = Client.connectWith(ctx.io, s, &rej) catch |e| switch (e) {
             error.DaemonNotRunning => continue,
             error.PermissionDenied => {
                 denied = true;
@@ -678,6 +700,10 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             },
             error.UntrustedDaemon => {
                 try ctx.err.print("pelican: refusing the daemon at {s}: it runs as another user (not root, not you)\n", .{s});
+                return 1;
+            },
+            error.PeerRejected => {
+                try ctx.err.print("pelican: the daemon at {s} rejected this process: {s} ({s})\n", .{ s, rej.message(), protocol.code.peer_rejected });
                 return 1;
             },
             error.VersionMismatch => {
@@ -715,6 +741,9 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         return 1;
     }
     const r = resp.result orelse std.json.Value.null;
+    // Reduced isolation (spawn, exec): actionable, so always on stderr.
+    if (protocol.getStr(r, "warning")) |w| if (w.len > 0)
+        try ctx.err.print("pelican {s}: warning: reduced isolation: {s}\n", .{ cmd_name, w });
     switch (method) {
         .list => {
             if (json_out) try writeJson(ctx.out, r) else {

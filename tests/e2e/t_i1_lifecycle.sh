@@ -234,7 +234,14 @@ if [[ $g_ok -eq 1 ]]; then ok "checkpoint/hibernate/resume keeps note.txt"
 else notok "checkpoint/hibernate/resume keeps note.txt; failed:$g_why"; fi
 
 # --- h. a process inside an instance cannot use the daemon socket ----------------
+# Proof is the daemon's own verdict: the peer_rejected code (never a generic
+# EPERM from connect or the socket mode) plus a new "refused sandboxed peer"
+# line in the daemon log.
 sock="$PELICAN_RUN_DIR/pelican.sock"
+refusals() { grep -c 'refused sandboxed peer' "$logf" 2>/dev/null || true; }
+daemon_rejected() { # $1 = client output, $2 = refusals before
+  grep -q 'peer_rejected' <<<"$1" && [[ "$(refusals)" -gt "$2" ]]
+}
 if [[ $is_root -eq 1 ]]; then
   # Full rung: private rootfs; the socket should not even exist inside.
   out="$(P exec w1 -- /bin/sh -c "if test -e '$sock'; then echo VISIBLE; else echo HIDDEN; fi" 2>&1)"
@@ -245,19 +252,21 @@ if [[ $is_root -eq 1 ]]; then
   esac
   # The daemon's own check: a host-side client placed in the instance
   # cgroup (as if it escaped the rootfs) is refused by SO_PEERCRED.
+  before="$(refusals)"
   out="$(sh -c 'echo $$ > "$1/cgroup.procs" && exec "$2" status' _ "$cg/i-w1" "$PELICAN" 2>&1)"; hrc=$?
-  if [[ $hrc -ne 0 ]] && grep -Eqi 'permission|denied|refused' <<<"$out"; then
-    ok "peer inside instance cgroup rejected by the daemon"
+  if [[ $hrc -ne 0 ]] && daemon_rejected "$out" "$before"; then
+    ok "peer inside instance cgroup rejected by the daemon (peer_rejected + log line)"
   else
-    notok "peer inside instance cgroup rejected by the daemon"; diag "rc=$hrc: $out"
+    notok "peer inside instance cgroup rejected by the daemon (peer_rejected + log line)"; diag "rc=$hrc: $out"; diag "$(tail -n 5 "$logf")"
   fi
 else
   # Light rung: host fs is visible, so try the real client from inside.
+  before="$(refusals)"
   out="$(P exec w1 -- /usr/bin/env "PELICAN_SOCKET=$sock" "$PELICAN" status 2>&1)"; hrc=$?
-  if [[ $hrc -ne 0 ]] && grep -Eqi 'permission|denied' <<<"$out"; then
-    ok "sandbox->socket rejected (light rung)"
+  if [[ $hrc -ne 0 ]] && daemon_rejected "$out" "$before"; then
+    ok "sandbox->socket rejected by the daemon (light rung; peer_rejected + log line)"
   else
-    notok "sandbox->socket rejected (light rung)"; diag "rc=$hrc: $out"
+    notok "sandbox->socket rejected by the daemon (light rung; peer_rejected + log line)"; diag "rc=$hrc: $out"; diag "$(tail -n 5 "$logf")"
   fi
 fi
 
