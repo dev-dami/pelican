@@ -13,6 +13,8 @@
 command = ["/usr/share/pelican/examples/extensions/github-webhook"]
 env = { GITHUB_WEBHOOK_PORT = "8787" }
 timeout = "2s"
+# What it may emit is granted here; its hello can only narrow it.
+emits = ["github.*"]
 
 # --- audit trail: every event, one JSON line each
 [extensions.echo-logger]

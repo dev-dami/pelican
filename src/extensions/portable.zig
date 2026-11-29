@@ -67,7 +67,9 @@ pub const Ext = struct {
     subscribe: []const []const u8 = &.{},
     hooks: std.EnumSet(HookKind) = .initEmpty(),
     commands: []const []const u8 = &.{},
-    emits: []const []const u8 = &.{},
+    /// Emits the hello claimed (null = none claimed). Only narrows
+    /// `cfg.emits`; see `mayEmit`.
+    hello_emits: ?[]const []const u8 = null,
 
     deadline_ms: i64 = 0,
     next_start_ms: i64 = 0,
@@ -112,7 +114,19 @@ pub const Ext = struct {
         self.subscribe = &.{};
         self.hooks = .initEmpty();
         self.commands = &.{};
-        self.emits = &.{};
+        self.hello_emits = null;
+    }
+
+    pub const EmitVerdict = enum { ok, reserved, not_granted, not_claimed };
+
+    /// Whether this extension may emit `topic`: never a reserved topic;
+    /// the operator's `emits` must match; if the hello listed emits, they
+    /// must match too.
+    pub fn mayEmit(self: *const Ext, topic: []const u8) EmitVerdict {
+        if (reservedTopic(topic)) return .reserved;
+        if (!glob.any(self.cfg.emits, topic)) return .not_granted;
+        if (self.hello_emits) |h| if (!glob.any(h, topic)) return .not_claimed;
+        return .ok;
     }
 
     /// Close fds and reap after the process is (being) killed.
@@ -322,6 +336,23 @@ fn fid(obj: std.json.ObjectMap) DecodeError!u64 {
     };
 }
 
+/// Topics only the daemon and instances emit: `pelican.*`, `instance.*`,
+/// and `<instance>.completed` / `<instance>.failed`.
+pub fn reservedTopic(t: []const u8) bool {
+    if (std.mem.startsWith(u8, t, "pelican.") or std.mem.startsWith(u8, t, "instance.")) return true;
+    if (std.mem.eql(u8, t, "pelican") or std.mem.eql(u8, t, "instance")) return true;
+    const dot = std.mem.indexOfScalar(u8, t, '.') orelse return false;
+    const rest = t[dot + 1 ..];
+    return std.mem.eql(u8, rest, "completed") or std.mem.eql(u8, rest, "failed");
+}
+
+test "reserved topics" {
+    for ([_][]const u8{ "pelican.started", "instance.created", "review.failed", "coding-agent.completed", "pelican" }) |t|
+        try std.testing.expect(reservedTopic(t));
+    for ([_][]const u8{ "github.push", "github.check_run.completed", "fake.seen", "pelicans.x" }) |t|
+        try std.testing.expect(!reservedTopic(t));
+}
+
 /// Topics: 1..255 bytes of [A-Za-z0-9._-], no empty segment.
 pub fn validTopic(t: []const u8) bool {
     if (t.len == 0 or t.len > 255 or t[0] == '.' or t[t.len - 1] == '.') return false;
@@ -384,7 +415,7 @@ pub fn applyHello(ext: *Ext, root: std.json.Value) DecodeError!usize {
     ext.version = try a.dupe(u8, fstr(obj, "version") orelse "");
     ext.subscribe = try strList(a, obj, "subscribe");
     ext.commands = try strList(a, obj, "commands");
-    ext.emits = try strList(a, obj, "emits");
+    if (obj.get("emits") != null) ext.hello_emits = try strList(a, obj, "emits");
     var unknown: usize = 0;
     for (try strList(a, obj, "hooks")) |h| {
         if (std.meta.stringToEnum(HookKind, h)) |k| ext.hooks.insert(k) else unknown += 1;
@@ -439,7 +470,7 @@ test "decode checks version, type and topics" {
 }
 
 test "applyHello registers hooks and lists" {
-    var e = Ext.init(std.testing.allocator, .{ .name = "x", .command = &.{"/bin/true"} });
+    var e = Ext.init(std.testing.allocator, .{ .name = "x", .command = &.{"/bin/true"}, .emits = &.{"*"} });
     defer e.deinit();
     const p = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
         \\{"pelican":1,"type":"hello","name":"x","version":"0.2","subscribe":["github.*"],"hooks":["on_spawn","on_bogus"],"commands":["ping"],"emits":["x.*"]}
@@ -449,5 +480,7 @@ test "applyHello registers hooks and lists" {
     try std.testing.expect(e.hooks.contains(.on_spawn));
     try std.testing.expect(!e.hooks.contains(.on_sleep));
     try std.testing.expectEqualStrings("github.*", e.subscribe[0]);
-    try std.testing.expect(glob.any(e.emits, "x.done"));
+    try std.testing.expectEqual(.ok, e.mayEmit("x.done"));
+    try std.testing.expectEqual(.not_claimed, e.mayEmit("y.done"));
+    try std.testing.expectEqual(.reserved, e.mayEmit("x.failed"));
 }

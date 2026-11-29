@@ -438,9 +438,20 @@ pub const Host = struct {
 
     fn acceptEmit(self: *Host, e: *portable.Ext, topic: []const u8, payload: ?std.json.Value) void {
         if (e.state != .ready) return;
-        if (!glob.any(e.emits, topic)) {
-            self.log("{s}: emit of {s} rejected: not in its declared emits", .{ e.cfg.name, topic });
-            return;
+        switch (e.mayEmit(topic)) {
+            .ok => {},
+            .reserved => {
+                self.log("{s}: emit of {s} rejected: reserved topic", .{ e.cfg.name, topic });
+                return;
+            },
+            .not_granted => {
+                self.log("{s}: emit of {s} rejected: not in [extensions.{s}] emits", .{ e.cfg.name, topic, e.cfg.name });
+                return;
+            },
+            .not_claimed => {
+                self.log("{s}: emit of {s} rejected: not in its hello emits", .{ e.cfg.name, topic });
+                return;
+            },
         }
         if (self.outbox.items.len >= self.opts.max_outbox) {
             self.outbox_dropped += 1;
@@ -607,7 +618,7 @@ pub const Host = struct {
                 .subscribe = e.subscribe,
                 .hooks = hooks.items,
                 .commands = e.commands,
-                .emits = e.emits,
+                .emits = e.cfg.emits,
             };
         }
         for (self.policies, 0..) |p, j| {
@@ -718,6 +729,7 @@ fn dupeExt(a: std.mem.Allocator, e: extconfig.ExtConfig) !extconfig.ExtConfig {
     var c = e;
     c.name = try a.dupe(u8, e.name);
     c.command = try dupeStrs(a, e.command);
+    c.emits = try dupeStrs(a, e.emits);
     c.base_dir = try a.dupe(u8, e.base_dir);
     const env = try a.alloc(extconfig.EnvVar, e.env.len);
     for (e.env, 0..) |kv, i| env[i] = .{ .key = try a.dupe(u8, kv.key), .value = try a.dupe(u8, kv.value) };
