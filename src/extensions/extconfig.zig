@@ -24,6 +24,9 @@ pub const ExtConfig = struct {
     /// Topics (globs) this extension may emit; the operator grants them
     /// here, the hello can only narrow them. Empty = may emit nothing.
     emits: []const []const u8 = &.{},
+    /// on_spawn fails closed: if this extension is down, its queue is full
+    /// or its hook times out, the spawn is denied. false = fail open.
+    required: bool = false,
     /// Directory relative commands resolve against (the declaring file's dir).
     base_dir: []const u8 = "",
     /// Root daemon only: keep root instead of dropping to uid/gid.
@@ -369,6 +372,8 @@ fn setExt(p: *Parser, e: *ExtConfig, k: []const u8, v: Value) Error!void {
             else => return p.fail("timeout must be ms or a duration string"),
         };
         if (e.timeout_ms == 0) return p.fail("timeout must be > 0");
+    } else if (eq(u8, k, "required")) {
+        e.required = try boolean(p, v);
     } else if (eq(u8, k, "emits")) {
         e.emits = try strArray(p, v);
     } else if (eq(u8, k, "privileged")) {

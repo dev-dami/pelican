@@ -511,9 +511,11 @@ pub const Host = struct {
 
     /// Run a lifecycle hook: declarative policies first (on_spawn), then
     /// every ready portable extension registered for `kind`, in parallel.
-    /// Waits at most the largest involved `timeout`; an extension that times
-    /// out or crashes is restarted and does not veto (fail-open). Strings in
-    /// the outcome live in `arena`.
+    /// Waits at most the largest involved `timeout`. An extension that times
+    /// out or crashes is restarted. Declarative denials always stand. For
+    /// on_spawn, a `required` extension fails closed (down, queue full,
+    /// timeout or crash = deny, with the reason); others fail open. Strings
+    /// in the outcome live in `arena`.
     pub fn callHook(self: *Host, arena: std.mem.Allocator, kind: HookKind, in: HookInput) error{OutOfMemory}!Outcome {
         const name = if (in.instance.name.len > 0) in.instance.name else in.instance.id;
         var out: Outcome = if (kind == .on_spawn)
@@ -524,29 +526,44 @@ pub const Host = struct {
         var line: std.Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         var deadline: i64 = proc.nowMs();
+        var asked: [max_extensions]u64 = @splat(0);
         var any = false;
-        for (self.exts.items) |e| {
-            if (e.state != .ready or !e.hooks.contains(kind)) continue;
+        for (self.exts.items, 0..) |e, i| {
+            const closed = kind == .on_spawn and e.cfg.required and e.cfg.enabled;
+            if (e.state != .ready) {
+                if (closed) declarative.merge(&out, false, try std.fmt.allocPrint(arena, "{s}: required extension is {s}; spawn denied", .{ e.cfg.name, @tagName(e.state) }));
+                continue;
+            }
+            if (!e.hooks.contains(kind)) continue;
             line.clearRetainingCapacity();
             e.clearReply();
             const id = e.next_id;
             e.next_id += 1;
             portable.encodeHook(&line.writer, id, kind, in.instance.id, name, out.memory_max) catch return error.OutOfMemory;
-            if (!e.send(line.written())) continue;
+            if (!e.send(line.written())) {
+                if (closed) declarative.merge(&out, false, try std.fmt.allocPrint(arena, "{s}: required extension's queue is full; spawn denied", .{e.cfg.name}));
+                continue;
+            }
             e.waiting_id = id;
+            asked[i] = id;
             e.deadline_ms = proc.nowMs() + e.cfg.timeout_ms;
             deadline = @max(deadline, e.deadline_ms);
             any = true;
         }
         if (any) self.waitReplies(deadline);
-        for (self.exts.items) |e| {
-            if (e.waiting_id == 0) continue;
-            if (e.reply) |r| {
+        for (self.exts.items, 0..) |e, i| {
+            if (asked[i] == 0) continue;
+            const closed = kind == .on_spawn and e.cfg.required;
+            if (e.waiting_id == asked[i] and e.reply != null) {
+                const r = e.reply.?;
                 if (!r.allow) declarative.merge(&out, false, try std.fmt.allocPrint(arena, "{s}: {s}", .{ e.cfg.name, r.text }));
                 e.clearReply();
-            } else {
+                continue;
+            }
+            if (closed) declarative.merge(&out, false, try std.fmt.allocPrint(arena, "{s}: required hook gave no answer (timed out or crashed); spawn denied", .{e.cfg.name}));
+            if (e.waiting_id == asked[i]) {
                 e.clearReply();
-                self.fail(e, "hook timed out (hung); not blocking");
+                self.fail(e, if (closed) "hook timed out (hung); spawn denied" else "hook timed out (hung); not blocking");
             }
         }
         return out;
