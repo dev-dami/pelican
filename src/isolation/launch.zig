@@ -465,7 +465,13 @@ fn finish(spec: Spec, err_rd: fd_t, sync_wr: fd_t, pid: linux.pid_t) Error!void 
     sys.close(err_rd);
     if (n == 0) return;
     _ = sys.waitPid(pid) catch {};
-    diagSet(spec, "isolation ({s}): {s}", .{ @tagName(spec.rung), buf[0..n] });
+    const msg = buf[0..n];
+    const denied = std.mem.endsWith(u8, msg, ": PERM") or std.mem.endsWith(u8, msg, ": ACCES");
+    const hint = if (spec.rung == .full and linux.geteuid() != 0 and denied and !std.mem.startsWith(u8, msg, "exec "))
+        "; this host strips capabilities from unprivileged user namespaces, use rung light"
+    else
+        "";
+    diagSet(spec, "isolation ({s}): {s}{s}", .{ @tagName(spec.rung), msg, hint });
     return error.SetupFailed;
 }
 
