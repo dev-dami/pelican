@@ -142,6 +142,21 @@ const Fixture = struct {
     }
 };
 
+fn openDir(path: [*:0]const u8) !linux.fd_t {
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return error.OpenFailed;
+    return @intCast(r);
+}
+
+fn enableControllers(parent: []const u8) void {
+    var sb: [160]u8 = undefined;
+    const sc = std.fmt.bufPrintZ(&sb, "{s}/cgroup.subtree_control", .{parent}) catch return;
+    const fd = linux.open(sc, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(fd) != .SUCCESS) return;
+    _ = linux.write(@intCast(fd), "+memory +pids", 13);
+    _ = linux.close(@intCast(fd));
+}
+
 /// Pump until `cond` holds or `budget_ms` (scaled by `slow`) pass.
 fn pumpUntil(h: *Host, budget_ms: u32, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) bool {
     const end = proc.nowMs() + ms(budget_ms);
@@ -160,7 +175,7 @@ test "handshake, events, emit, hooks, command, list" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer });
     defer h.deinit();
     try h.load(.{
         .extensions = &.{try fx.cfg(a, "fake", "", 2000)},
@@ -223,7 +238,7 @@ test "emit rights come from the operator config; the hello only narrows; reserve
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer });
     defer h.deinit();
     // wide: config grants everything, hello claims "*".
     var wide = try fx.cfg(a, "wide", "emitres", 2000);
@@ -267,7 +282,7 @@ test "a crash leads to a restart with backoff" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 100 });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = 100 });
     defer h.deinit();
     try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 2000)} });
     try std.testing.expectEqual(.ready, h.exts.items[0].state);
@@ -298,7 +313,7 @@ test "a hung hook times out without blocking and the ext is restarted" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 50 });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = 50 });
     defer h.deinit();
     try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 300)} });
 
@@ -327,7 +342,7 @@ test "a stderr flood cannot stall the loop" {
     const a = arena_state.allocator();
     var dbuf: [256]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&dbuf);
-    var h = Host.init(std.testing.allocator, .{ .log = &discard.writer });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &discard.writer });
     defer h.deinit();
     try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "spam", 2000)} });
     try std.testing.expectEqual(.ready, h.exts.items[0].state);
@@ -351,7 +366,7 @@ test "a terminated line over 1 MiB is refused, counted, and the ext restarted" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 50 });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = 50 });
     defer h.deinit();
     try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "big", 2000)} });
     const Ctx = struct {
@@ -375,7 +390,7 @@ test "required on_spawn hooks fail closed; non-required fail open; policies stay
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     var req = try fx.cfg(a, "req", "", 300);
     req.required = true;
@@ -410,7 +425,7 @@ test "silent ext: handshake timeout; bad version: disabled; missing command: dis
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     var missing = try fx.cfg(a, "missing", "", 200);
     missing.command = &.{"/nonexistent/pelican-ext"};
@@ -455,7 +470,7 @@ test "loadAll reads extensions.d; reload keeps the old set on a bad config" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer });
     defer h.deinit();
     try h.loadAll(std.testing.io, cfg_dir);
     try std.testing.expectEqual(@as(usize, 1), h.exts.items.len);
@@ -494,7 +509,9 @@ test "root: runs as uid 65534 inside its own cgroup with memory.max" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .cgroup_parent = parent });
+    const pfd = try openDir(parent);
+    defer _ = linux.close(pfd);
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .cgroup_parent_fd = pfd });
     defer h.deinit();
     var c = try fx.cfg(a, "fake", "", 2000);
     c.memory_max = 64 << 20;
@@ -556,7 +573,7 @@ test "shipped examples through the host: echo-logger logs, github-webhook emits"
     // 0644 only because the test ext runs as uid 65534 here; real ones: 0600, owned by its uid.
     try fx.write("secret", "k\n", 0o644);
     const secret_path = try std.fmt.allocPrint(a, "{s}/secret", .{fx.dir});
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer });
     defer h.deinit();
     try h.load(.{ .extensions = &.{
         .{ .name = "echo-logger", .command = &.{try std.fmt.allocPrint(a, "{s}/echo-logger", .{fx.dir})}, .env = &.{.{ .key = "ECHO_LOGGER_FILE", .value = log_path }} },
@@ -608,7 +625,7 @@ test "a required extension without on_spawn fails its handshake and spawns stay 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     var req = try fx.cfg(a, "req", "nospawnhook", 1000);
     req.required = true;
@@ -629,7 +646,7 @@ test "a hook reply without a boolean allow: required denies, optional is ignored
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     for ([_][]const u8{ "noallow", "strallow" }) |mode| {
         var req = try fx.cfg(a, "req", mode, 1000);
@@ -653,7 +670,7 @@ test "a reply read after the extension's deadline is rejected at receipt" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 1000)} });
     const e = h.exts.items[0];
@@ -686,7 +703,7 @@ test "an exec failure is seen by the pump, not by a blocking spawn" {
     const a = arena_state.allocator();
     // Executable bit but no #! and not ELF: execve fails with ENOEXEC.
     try fx.write("bad.bin", "\x00\x01\x02garbage", 0o755);
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     var c = try fx.cfg(a, "bad", "", 2000);
     c.command = &.{try std.fmt.allocPrint(a, "{s}/bad.bin", .{fx.dir})};
@@ -706,10 +723,13 @@ test "root: a grandchild that left the process group dies with its extension (cg
     const parent = try std.fmt.bufPrintZ(&pb, "/sys/fs/cgroup/pelican-test-c9-tree-{d}", .{linux.getpid()});
     if (linux.errno(linux.mkdir(parent, 0o755)) != .SUCCESS) return error.SkipZigTest;
     defer _ = linux.rmdir(parent);
+    enableControllers(parent);
+    const pfd = try openDir(parent);
+    defer _ = linux.close(pfd);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .cgroup_parent = parent, .backoff_min_ms = 50 });
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .cgroup_parent_fd = pfd, .backoff_min_ms = 50 });
     defer h.deinit();
     try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "escape", 2000)} });
     try std.testing.expectEqual(.ready, h.exts.items[0].state);
@@ -750,4 +770,82 @@ fn alive(pid: i32) bool {
     if (st.len == 0) return false;
     const rp = std.mem.lastIndexOfScalar(u8, st, ')') orelse return false;
     return !(st.len > rp + 2 and (st[rp + 2] == 'Z' or st[rp + 2] == 'X'));
+}
+
+test "h-c5c9: containment is required: no handle or a non-cgroup handle disables, never runs" {
+    var fx: Fixture = undefined;
+    try fx.init("nocg");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
+        defer h.deinit();
+        try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 2000)} });
+        try std.testing.expectEqual(.disabled, h.exts.items[0].state);
+        try std.testing.expect(std.mem.indexOf(u8, h.exts.items[0].why, "no verified cgroup handle") != null);
+    }
+    {
+        // A plain directory is not a cgroup: refused, not used as one.
+        var zb: [160]u8 = undefined;
+        const dfd = try openDir(try std.fmt.bufPrintZ(&zb, "{s}", .{fx.dir}));
+        defer _ = linux.close(dfd);
+        var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .cgroup_parent_fd = dfd });
+        defer h.deinit();
+        try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 2000)} });
+        try std.testing.expectEqual(.disabled, h.exts.items[0].state);
+        try std.testing.expect(std.mem.indexOf(u8, h.exts.items[0].why, "not a cgroup v2 directory") != null);
+    }
+    // Nothing ever started.
+    try std.testing.expectEqual(@as(usize, 0), fx.count("starts"));
+}
+
+test "h-c5c9: root: a cgroup that cannot be limited, or a failed cgroup.kill, disables the extension" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init("cgfail");
+    defer fx.deinit();
+    var pb: [128]u8 = undefined;
+    const parent = try std.fmt.bufPrintZ(&pb, "/sys/fs/cgroup/pelican-test-c9-cgfail-{d}", .{linux.getpid()});
+    if (linux.errno(linux.mkdir(parent, 0o755)) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.rmdir(parent);
+    const pfd = try openDir(parent);
+    defer _ = linux.close(pfd);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        // No controllers enabled in the parent: memory.max does not exist.
+        var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .cgroup_parent_fd = pfd });
+        defer h.deinit();
+        try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 2000)} });
+        try std.testing.expectEqual(.disabled, h.exts.items[0].state);
+        try std.testing.expect(fx.logHas("cannot write ext-fake/memory.max"));
+        try std.testing.expectEqual(@as(usize, 0), fx.count("starts"));
+    }
+    enableControllers(parent);
+    {
+        var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .cgroup_parent_fd = pfd, .backoff_min_ms = 50 });
+        defer h.deinit();
+        try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 2000)} });
+        try std.testing.expectEqual(.ready, h.exts.items[0].state);
+        // Crash it while cgroup.kill fails: disabled, not restarted.
+        @import("host.zig").test_fail_kill = true;
+        h.dispatchEvent(.{ .topic = "t.crash" });
+        const Ctx = struct {
+            h: *Host,
+            fn down(c: @This()) bool {
+                return c.h.exts.items[0].state == .disabled;
+            }
+        };
+        const ok = pumpUntil(&h, 3000, Ctx{ .h = &h }, Ctx.down);
+        @import("host.zig").test_fail_kill = false;
+        try std.testing.expect(ok);
+        try std.testing.expect(fx.logHas("cgroup.kill failed: injected; containment lost"));
+        try std.testing.expect(std.mem.indexOf(u8, h.exts.items[0].why, "containment lost") != null);
+        h.pump(ms(200));
+        try std.testing.expectEqual(.disabled, h.exts.items[0].state);
+        try std.testing.expectEqual(@as(usize, 1), fx.count("starts"));
+    }
 }
