@@ -15,8 +15,9 @@
 //! know (repair path). Per-instance manifests and sessions are read only on
 //! checkpoint/resume.
 //!
-//! Durability: create, checkpoint, evict, resume and destroy fsync the
-//! journal before returning. Plain transitions are group-committed (lost at
+//! Durability: create fsyncs meta.json + instances/ (the journal record is
+//! group-committed; open() adopts from meta.json if it is lost);
+//! checkpoint, evict, resume and destroy fsync the journal before returning. Plain transitions are group-committed (lost at
 //! most `journal.sync_interval_ms` of them on power loss).
 const std = @import("std");
 const Io = std.Io;
@@ -37,7 +38,8 @@ pub const Options = struct {
     host_storage_max: u64 = 0,
     /// Largest session blob resume will read.
     session_max: usize = 64 * 1024 * 1024,
-    /// fsync meta.json and the journal on create. Off only for bulk tests.
+    /// fsync meta.json and instances/ on create (2 fsyncs). Off only for
+    /// bulk loads that can afford to lose recent creates on power failure.
     durable_create: bool = true,
     /// Compact when the journal has this many segments (0 = never auto).
     compact_segments: u32 = 8,
@@ -247,7 +249,7 @@ pub const Store = struct {
                 var pb: [96]u8 = undefined;
                 const st = self.inst.statFile(io, try metaPath(&pb, id), .{ .follow_symlinks = false }) catch null;
                 if (st == null) {
-                    try self.writeMeta(m, true);
+                    try self.writeMeta(m, .full);
                     self.repair.meta_rewritten += 1;
                 }
                 continue;
@@ -304,12 +306,12 @@ pub const Store = struct {
         };
     }
 
-    fn writeMeta(self: *Store, m: *const Metadata, durable: bool) !void {
+    fn writeMeta(self: *Store, m: *const Metadata, mode: fsutil.Sync) !void {
         const enc = try meta.encode(self.gpa, m);
         defer self.gpa.free(enc);
         var d = try self.openInst(m.idSlice());
         defer d.close(self.io);
-        try fsutil.atomicWriteOpts(self.io, d, "meta.json", enc, durable);
+        try fsutil.atomicWriteOpts(self.io, d, "meta.json", enc, mode);
     }
 
     fn journalPatch(self: *Store, kind: journal.Kind, p: Patch, durable: bool) !void {
@@ -361,12 +363,19 @@ pub const Store = struct {
             for (subdirs) |sd| try d.createDir(io, sd, .default_dir);
             const enc = try meta.encode(self.gpa, &m);
             defer self.gpa.free(enc);
-            try fsutil.atomicWriteOpts(io, d, "meta.json", enc, self.opts.durable_create);
+            // Written in place: the whole dir appears atomically on rename.
+            const f = try d.createFile(io, "meta.json", .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io, enc);
+            if (self.opts.durable_create) try f.sync(io);
         }
         try Dir.rename(self.inst, tmp, self.inst, id, io);
+        // meta.json + this dir fsync make the create durable on their own:
+        // if the group-committed journal record is lost, open() adopts the
+        // instance from meta.json. So the journal record need not fsync.
         if (self.opts.durable_create) fsutil.fsyncDir(self.inst);
         errdefer fsutil.removeTreeSafe(io, self.inst, id) catch {};
-        try self.journalMeta(&m, self.opts.durable_create);
+        try self.journalMeta(&m, false);
         try self.reg.register(m);
         return self.reg.get(id);
     }
@@ -396,6 +405,14 @@ pub const Store = struct {
     /// under session/) and an incremental workspace manifest. `cursor` null
     /// keeps the current event cursor.
     pub fn checkpoint(self: *Store, id: []const u8, session: ?[]const u8, cursor: ?u64) !ckpt.Info {
+        const info = try self.checkpointInner(id, session, cursor);
+        try self.j.sync();
+        try self.writeMeta(try self.reg.get(id), .full);
+        try self.maybeCompact();
+        return info;
+    }
+
+    fn checkpointInner(self: *Store, id: []const u8, session: ?[]const u8, cursor: ?u64) !ckpt.Info {
         const m = try self.reg.get(id);
         if (session) |s| if (s.len > self.opts.session_max) return error.QuotaExceeded;
         var d = try self.openInst(id);
@@ -406,9 +423,7 @@ pub const Store = struct {
         const info = try ckpt.write(self.io, self.gpa, d, gen, session, cur, self.now());
         m.checkpoint_gen = gen;
         m.event_cursor = cur;
-        try self.journalPatch(.checkpoint, .{ .id = id, .gen = gen, .cursor = cur }, true);
-        try self.writeMeta(m, true);
-        try self.maybeCompact();
+        try self.journalPatch(.checkpoint, .{ .id = id, .gen = gen, .cursor = cur }, false);
         return info;
     }
 
@@ -417,11 +432,13 @@ pub const Store = struct {
     pub fn evict(self: *Store, id: []const u8, session: ?[]const u8) !ckpt.Info {
         const m = try self.reg.get(id);
         if (!(instance.canTransition(m.state, .evicted) catch false)) return error.InvalidTransition;
-        const info = try self.checkpoint(id, session, null);
+        const info = try self.checkpointInner(id, session, null);
         const t = self.now();
         try self.reg.transitionAt(id, .evicted, t);
+        // One fsync covers the checkpoint record and the transition.
         try self.journalPatch(.transition, .{ .id = id, .state = .evicted, .ts = t }, true);
-        try self.writeMeta(m, true);
+        try self.writeMeta(m, .full);
+        try self.maybeCompact();
         return info;
     }
 
@@ -461,7 +478,7 @@ pub const Store = struct {
         const t = self.now();
         try self.reg.transitionAt(id, .active, t);
         try self.journalPatch(.transition, .{ .id = id, .state = .active, .ts = t }, true);
-        try self.writeMeta(m, false);
+        try self.writeMeta(m, .none);
         return info;
     }
 

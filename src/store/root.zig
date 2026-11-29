@@ -146,6 +146,7 @@ pub const store = @import("store.zig");
 pub const Store = store.Store;
 test {
     _ = @import("store_test.zig");
+    _ = @import("bench.zig");
 }
 
 test "path-only helpers: save/load checkpoint, evict, purge" {

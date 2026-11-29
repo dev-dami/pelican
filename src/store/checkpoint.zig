@@ -129,7 +129,8 @@ pub fn write(io: Io, gpa: std.mem.Allocator, inst: Dir, generation: u64, session
         if (!same) {
             var sd = try inst.openDir(io, "session", .{ .follow_symlinks = false });
             defer sd.close(io);
-            try fsutil.atomicWrite(io, sd, session_file, blob);
+            try fsutil.atomicWriteOpts(io, sd, session_file, blob, .file);
+            fsutil.fsyncDir(sd);
         }
         info.session_len = blob.len;
         info.session_crc = crc;
@@ -167,11 +168,12 @@ pub fn write(io: Io, gpa: std.mem.Allocator, inst: Dir, generation: u64, session
         try delta.writer.print("- {s}\n", .{k.*});
     }
 
-    try fsutil.atomicWrite(io, inst, "manifest.txt", man.written());
-    try fsutil.atomicWrite(io, inst, "delta.txt", delta.written());
+    try fsutil.atomicWriteOpts(io, inst, "manifest.txt", man.written(), .file);
+    try fsutil.atomicWriteOpts(io, inst, "delta.txt", delta.written(), .file);
     var js: Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(info, .{}, &js.writer);
     // Marker last: a crash before this leaves the previous checkpoint valid.
+    // Its dir fsync also makes the manifest/delta renames durable.
     try fsutil.atomicWrite(io, inst, "checkpoint.json", js.written());
     return info;
 }
