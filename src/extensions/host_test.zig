@@ -681,6 +681,7 @@ test "a reply read after the extension's deadline is rejected at receipt" {
     try @import("portable.zig").encodeHook(&line.writer, 77, .on_spawn, "i", "ok", null);
     try std.testing.expect(e.send(line.written()));
     e.waiting_id = 77;
+    e.waiting_kind = .hook;
     e.deadline_ms = proc.nowMs() + 1;
     // Wait for the answer to be readable (event, not a fixed sleep); nothing
     // has read it yet, so its receipt is past the deadline.
@@ -848,4 +849,43 @@ test "h-c5c9: root: a cgroup that cannot be limited, or a failed cgroup.kill, di
         try std.testing.expectEqual(.disabled, h.exts.items[0].state);
         try std.testing.expectEqual(@as(usize, 1), fx.count("starts"));
     }
+}
+
+test "h-c5c9: a reply of the wrong kind is rejected; a late hello never makes an ext ready" {
+    var fx: Fixture = undefined;
+    try fx.init("kind");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .allow_uncontained = true, .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
+    defer h.deinit();
+    try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 1000)} });
+    const e = h.exts.items[0];
+    try std.testing.expectEqual(.ready, e.state);
+    // Ask a command by hand but mark the wait as a hook: the fake's
+    // command_result must not count as the hook's answer.
+    var line: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer line.deinit();
+    try line.writer.writeAll("{\"pelican\":1,\"type\":\"command\",\"id\":91,\"name\":\"ping\",\"args\":[]}");
+    try std.testing.expect(e.send(line.written()));
+    e.waiting_id = 91;
+    e.waiting_kind = .hook;
+    e.deadline_ms = proc.nowMs() + ms(5000);
+    const Ctx = struct {
+        fx: *Fixture,
+        fn got(c: @This()) bool {
+            return c.fx.logHas("reply id 91 is a command_result but a hook_result was asked for; rejected");
+        }
+    };
+    try std.testing.expect(pumpUntil(&h, 3000, Ctx{ .fx = &fx }, Ctx.got));
+    try std.testing.expect(e.reply == null);
+    e.clearReply();
+    // Late hello: a hello read after the handshake deadline fails the
+    // handshake (checked at receipt), it never marks the extension ready.
+    e.state = .handshaking;
+    e.deadline_ms = proc.nowMs() - 1;
+    h.handleLine(e, "{\"pelican\":1,\"type\":\"hello\",\"name\":\"fake\",\"version\":\"9\"}");
+    try std.testing.expectEqual(.backoff, e.state);
+    try std.testing.expect(fx.logHas("hello arrived after the deadline"));
 }

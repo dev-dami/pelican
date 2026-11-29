@@ -514,7 +514,8 @@ pub const Host = struct {
         }
     }
 
-    fn handleLine(self: *Host, e: *portable.Ext, line: []const u8) void {
+    /// pub for tests (receipt-time checks); the pump is the only caller.
+    pub fn handleLine(self: *Host, e: *portable.Ext, line: []const u8) void {
         const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, line, .{}) catch {
             self.log("{s}: protocol error: not JSON: {s}", .{ e.cfg.name, line[0..@min(line.len, 200)] });
             return;
@@ -536,6 +537,12 @@ pub const Host = struct {
                     self.log("{s}: protocol error: unexpected hello", .{e.cfg.name});
                     return;
                 }
+                // Checked at receipt, like replies: a hello read after the
+                // handshake deadline never makes the extension ready.
+                if (proc.nowMs() > e.deadline_ms) {
+                    self.fail(e, "handshake timed out (hello arrived after the deadline)");
+                    return;
+                }
                 const unknown = portable.applyHello(e, parsed.value) catch {
                     self.fail(e, "protocol error: bad hello");
                     return;
@@ -551,15 +558,21 @@ pub const Host = struct {
                 self.log("{s}: ready, version {s}", .{ e.cfg.name, e.version });
             },
             .emit => |em| self.acceptEmit(e, em.topic, em.payload),
-            .hook_result => |r| self.acceptReply(e, r.id, .{ .allow = r.allow }, r.reason),
-            .command_result => |r| self.acceptReply(e, r.id, .{ .ok = r.ok }, r.output),
+            .hook_result => |r| self.acceptReply(e, .hook, r.id, .{ .allow = r.allow }, r.reason),
+            .command_result => |r| self.acceptReply(e, .command, r.id, .{ .ok = r.ok }, r.output),
             .log => |l| self.log("{s}: [{s}] {s}", .{ e.cfg.name, l.level, l.msg }),
         }
     }
 
-    fn acceptReply(self: *Host, e: *portable.Ext, id: u64, r: portable.Reply, text: []const u8) void {
+    fn acceptReply(self: *Host, e: *portable.Ext, kind: portable.ReplyKind, id: u64, r: portable.Reply, text: []const u8) void {
         if (id == 0 or id != e.waiting_id or e.reply != null) {
             self.log("{s}: late or unknown reply id {d} ignored", .{ e.cfg.name, id });
+            return;
+        }
+        // A command_result must not answer a hook (and the reverse): its
+        // missing `allow` would be read as the hook's verdict.
+        if (kind != e.waiting_kind) {
+            self.log("{s}: reply id {d} is a {s}_result but a {s}_result was asked for; rejected", .{ e.cfg.name, id, @tagName(kind), @tagName(e.waiting_kind) });
             return;
         }
         // Checked at receipt: a reply read after this extension's own
@@ -686,6 +699,7 @@ pub const Host = struct {
                 continue;
             }
             e.waiting_id = id;
+            e.waiting_kind = .hook;
             asked[i] = id;
             e.deadline_ms = proc.nowMs() + e.cfg.timeout_ms;
             deadline = @max(deadline, e.deadline_ms);
@@ -744,6 +758,7 @@ pub const Host = struct {
         portable.encodeCommand(&line.writer, id, name, args) catch return error.OutOfMemory;
         if (!e.send(line.written())) return error.Failed;
         e.waiting_id = id;
+        e.waiting_kind = .command;
         e.deadline_ms = proc.nowMs() + e.cfg.timeout_ms;
         self.waitReplies(e.deadline_ms);
         if (e.waiting_id != id) return error.Failed; // crashed meanwhile
