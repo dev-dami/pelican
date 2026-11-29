@@ -78,6 +78,8 @@ pub const code = struct {
     pub const timeout = "timeout";
     pub const internal = "internal";
     pub const shutting_down = "shutting_down";
+    /// Not possible on this host or build (e.g. exec with an unknown rung).
+    pub const unsupported = "unsupported";
 };
 
 /// Client -> daemon. `{"v":1,"id":7,"method":"spawn","params":{...}}`
