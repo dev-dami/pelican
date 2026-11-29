@@ -5,12 +5,28 @@
 //!
 //! Chains: the daemon emits `events.exitEvent(<instance>, code)` when an
 //! instance exits, so `on = "review.failed"` fires after `review` fails.
+//!
+//! argv safety: argv is never passed through a shell, `command[0]` must be a
+//! literal (compile error otherwise), and a rendered argument or env value
+//! containing NUL skips that plan (reported). Payload text can still start
+//! with `-`, so put `--` before templated operands:
+//! `command = ["git", "checkout", "--", "${event.payload.branch}"]`. Option
+//! forms like `--pr=${...}` are fine. `Dispatcher.warnings` lists templated
+//! operands that are not preceded by `--`.
 const std = @import("std");
+const linux = std.os.linux;
+const builtin = @import("builtin");
+
+/// Test hook: make PayloadDir.write fail after the file is created.
+var test_fail_write: bool = false;
 const config = @import("../config/root.zig");
 const events = @import("../events/root.zig");
 pub const template = @import("template.zig");
 
 pub const Error = error{ NotImplemented, OutOfMemory, InvalidAction };
+
+/// Default cap on rendered argv bytes per event, summed across all rules.
+pub const default_max_rendered_bytes: usize = 1024 * 1024;
 
 pub const EnvVar = struct { name: []const u8, value: []const u8 };
 
@@ -23,10 +39,13 @@ pub const Plan = struct {
     /// Per-action override; null = inherit instance.memory_max.
     memory_max: ?u64,
     hibernate_after: bool,
-    /// PELICAN_EVENT_TOPIC, _ID, _SOURCE, and _PAYLOAD (a file path, only when
-    /// `Dispatcher.payload_dir` is set; the daemon writes it with `writePayloadFile`).
+    /// PELICAN_EVENT_TOPIC, _ID, _SOURCE, and _PAYLOAD (path of the payload
+    /// file, only when `Dispatcher.payload_dir` is set).
     env: []const EnvVar = &.{},
     event_id: u64 = 0,
+    /// Payload file written for this event ("" if none). Shared by every plan
+    /// of the event; the daemon removes it (`PayloadDir.remove`) when done.
+    payload_file: []const u8 = "",
 };
 
 /// Why an action was rejected at compile time or skipped at match time.
@@ -35,7 +54,17 @@ pub const Diag = struct {
     reason: []const u8 = "",
 };
 
-pub const Failure = struct { action: []const u8, err: template.RenderError };
+/// Why a matched rule produced no plan.
+pub const FailReason = template.RenderError || error{
+    /// A rendered argument or env value contained a NUL byte.
+    NulByte,
+    /// Rendered argv bytes for this event passed `max_rendered_bytes`.
+    EventTooLarge,
+    /// The payload file could not be written.
+    PayloadWrite,
+};
+
+pub const Failure = struct { action: []const u8, err: FailReason };
 
 const Compiled = struct {
     argv: []const template.Template,
@@ -49,8 +78,12 @@ pub const Dispatcher = struct {
     exact: std.StringHashMapUnmanaged([]const u32) = .empty,
     prefixes: []const PrefixRule = &.{},
     star: []const u32 = &.{},
-    /// Directory where payload files live; empty = no PELICAN_EVENT_PAYLOAD.
-    payload_dir: []const u8 = "",
+    /// Where payload files are written; null = no PELICAN_EVENT_PAYLOAD.
+    payload_dir: ?*const PayloadDir = null,
+    /// Cap on rendered argv bytes per event across all matching rules.
+    max_rendered_bytes: usize = default_max_rendered_bytes,
+    /// Non-fatal lint from compile (e.g. templated operand without `--`).
+    warnings: []const Diag = &.{},
 
     const PrefixRule = struct { prefix: []const u8, idx: u32 };
 
@@ -68,6 +101,7 @@ pub const Dispatcher = struct {
         var exact: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty;
         var prefixes: std.ArrayList(PrefixRule) = .empty;
         var star: std.ArrayList(u32) = .empty;
+        var warnings: std.ArrayList(Diag) = .empty;
         for (rules, 0..) |*r, i| {
             const idx: u32 = @intCast(i);
             const fail = struct {
@@ -88,6 +122,10 @@ pub const Dispatcher = struct {
                 };
                 uses = uses or t.uses_payload;
             }
+            if (argv[0].literal == null) return fail(diag, r.name, "command[0] must be a literal program name (no ${...})");
+            if (unguardedOperand(argv[1..])) {
+                try warnings.append(ar, .{ .action = r.name, .reason = "templated operand not preceded by \"--\"; payload text starting with '-' would be read as an option" });
+            }
             compiled[i] = .{ .argv = argv, .uses_payload = uses };
             if (std.mem.eql(u8, r.on, "*")) {
                 try star.append(ar, idx);
@@ -104,7 +142,21 @@ pub const Dispatcher = struct {
         d.compiled = compiled;
         d.prefixes = prefixes.items;
         d.star = star.items;
+        d.warnings = warnings.items;
         return d;
+    }
+
+    /// True if some argument begins with substituted text (so its first byte
+    /// is payload-controlled) and no literal "--" comes before it.
+    fn unguardedOperand(tpls: []const template.Template) bool {
+        for (tpls) |t| {
+            if (t.literal) |l| {
+                if (std.mem.eql(u8, l, "--")) return false;
+                continue;
+            }
+            if (t.segs.len > 0 and t.segs[0] != .lit) return true;
+        }
+        return false;
     }
 
     pub fn deinit(self: *Dispatcher, gpa: std.mem.Allocator) void {
@@ -134,8 +186,8 @@ pub const Dispatcher = struct {
         if (idxs.len == 0) return &.{};
         var payload: ?std.json.Value = null;
         var payload_err: ?template.RenderError = null;
-        const env = try self.eventEnv(arena, &ev);
         var plans: std.ArrayList(Plan) = .empty;
+        var rendered: usize = 0;
         for (idxs) |i| {
             const r = &self.rules[i];
             const c = self.compiled[i];
@@ -152,15 +204,41 @@ pub const Dispatcher = struct {
                     continue;
                 },
             };
+            var size: usize = 0;
+            var nul = false;
+            for (argv) |a| {
+                size +|= a.len + 1;
+                nul = nul or std.mem.indexOfScalar(u8, a, 0) != null;
+            }
+            const why: ?FailReason = if (nul) error.NulByte else if (rendered +| size > self.max_rendered_bytes) error.EventTooLarge else null;
+            if (why) |e| {
+                if (failures) |f| try f.append(arena, .{ .action = r.name, .err = e });
+                continue;
+            }
+            rendered += size;
             try plans.append(arena, .{
                 .action = r,
                 .instance = r.instance,
                 .command = argv,
                 .memory_max = r.memory_max,
                 .hibernate_after = r.hibernate_after,
-                .env = env,
                 .event_id = ev.id,
             });
+        }
+        if (plans.items.len == 0) return &.{};
+        // Env is shared by every plan of the event; a NUL or an unwritable
+        // payload file fails them all (no plan runs with partial env).
+        var payload_file: []const u8 = "";
+        const env = self.eventEnv(arena, &ev, &payload_file) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NulByte, error.PayloadWrite => |why| {
+                if (failures) |f| for (plans.items) |p| try f.append(arena, .{ .action = p.action.name, .err = why });
+                return &.{};
+            },
+        };
+        for (plans.items) |*p| {
+            p.env = env;
+            p.payload_file = payload_file;
         }
         return plans.items;
     }
@@ -172,30 +250,113 @@ pub const Dispatcher = struct {
         return argv;
     }
 
-    fn eventEnv(self: *const Dispatcher, arena: std.mem.Allocator, ev: *const events.Event) Error![]const EnvVar {
+    fn eventEnv(self: *const Dispatcher, arena: std.mem.Allocator, ev: *const events.Event, payload_file: *[]const u8) error{ OutOfMemory, NulByte, PayloadWrite }![]const EnvVar {
         var env: std.ArrayList(EnvVar) = .empty;
         try env.append(arena, .{ .name = "PELICAN_EVENT_TOPIC", .value = ev.topic });
         try env.append(arena, .{ .name = "PELICAN_EVENT_ID", .value = try std.fmt.allocPrint(arena, "{d}", .{ev.id}) });
         try env.append(arena, .{ .name = "PELICAN_EVENT_SOURCE", .value = ev.source });
-        if (self.payload_dir.len > 0) {
-            try env.append(arena, .{ .name = "PELICAN_EVENT_PAYLOAD", .value = try payloadPath(arena, self.payload_dir, ev.id) });
+        for (env.items) |e| if (std.mem.indexOfScalar(u8, e.value, 0) != null) return error.NulByte;
+        if (self.payload_dir) |pd| {
+            const path = pd.write(arena, ev) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.PayloadWrite,
+            };
+            payload_file.* = path;
+            try env.append(arena, .{ .name = "PELICAN_EVENT_PAYLOAD", .value = path });
         }
         return env.items;
     }
 };
 
-pub fn payloadPath(arena: std.mem.Allocator, dir: []const u8, id: u64) error{OutOfMemory}![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}/event-{d}.json", .{ dir, id });
-}
+/// Daemon-owned directory for event payload files. Opened once (O_DIRECTORY
+/// | O_NOFOLLOW) and verified: a real directory, owned by our euid, mode
+/// exactly 0700. Files are created relative to that fd with O_CREAT|O_EXCL|
+/// O_NOFOLLOW, mode 0600, named `event-<id>-<16 hex random>.json`, so a
+/// pre-planted file or symlink can never be written through.
+pub const PayloadDir = struct {
+    fd: linux.fd_t,
+    /// Borrowed; must outlive the PayloadDir.
+    path: []const u8,
 
-/// Write the event payload to `payloadPath(dir, ev.id)`, mode 0600.
-pub fn writePayloadFile(io: std.Io, arena: std.mem.Allocator, dir: []const u8, ev: *const events.Event) ![]const u8 {
-    const path = try payloadPath(arena, dir, ev.id);
-    const f = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = .fromMode(0o600) });
-    defer f.close(io);
-    try f.writeStreamingAll(io, ev.payload);
-    return path;
-}
+    pub const OpenError = error{ NameTooLong, NotDirectory, NotOwned, BadMode, SyscallFailed };
+    pub const WriteError = error{ OutOfMemory, CreateFailed, WriteFailed };
+
+    /// Opens `path`, creating it with mode 0700 if missing (parent must exist).
+    pub fn open(path: []const u8) OpenError!PayloadDir {
+        var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+        if (path.len == 0 or path.len >= zbuf.len) return error.NameTooLong;
+        @memcpy(zbuf[0..path.len], path);
+        zbuf[path.len] = 0;
+        const z: [*:0]const u8 = @ptrCast(&zbuf);
+        const mk = linux.mkdirat(linux.AT.FDCWD, z, 0o700);
+        if (linux.errno(mk) != .SUCCESS and linux.errno(mk) != .EXIST) return error.SyscallFailed;
+        const r = linux.openat(linux.AT.FDCWD, z, .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        switch (linux.errno(r)) {
+            .SUCCESS => {},
+            .NOTDIR, .LOOP => return error.NotDirectory,
+            else => return error.SyscallFailed,
+        }
+        const fd: linux.fd_t = @intCast(r);
+        errdefer _ = linux.close(fd);
+        var st: linux.Statx = undefined;
+        const AT_EMPTY_PATH = 0x1000;
+        if (linux.errno(linux.statx(fd, "", AT_EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true }, &st)) != .SUCCESS) return error.SyscallFailed;
+        if (!linux.S.ISDIR(st.mode)) return error.NotDirectory;
+        if (st.uid != linux.geteuid()) return error.NotOwned;
+        if (st.mode & 0o7777 != 0o700) return error.BadMode;
+        return .{ .fd = fd, .path = path };
+    }
+
+    pub fn close(self: *PayloadDir) void {
+        _ = linux.close(self.fd);
+        self.fd = -1;
+    }
+
+    /// Write `ev.payload` to a fresh file; returns its full path (in `arena`).
+    /// A failed or short write unlinks the file.
+    pub fn write(self: *const PayloadDir, arena: std.mem.Allocator, ev: *const events.Event) WriteError![]const u8 {
+        var name_buf: [64]u8 = undefined;
+        var fd: linux.fd_t = -1;
+        var name: [:0]const u8 = undefined;
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            var rnd: u64 = 0;
+            if (linux.getrandom(std.mem.asBytes(&rnd).ptr, 8, 0) != 8) return error.CreateFailed;
+            name = std.fmt.bufPrintZ(&name_buf, "event-{d}-{x:0>16}.json", .{ ev.id, rnd }) catch unreachable;
+            const r = linux.openat(self.fd, name.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+            switch (linux.errno(r)) {
+                .SUCCESS => {
+                    fd = @intCast(r);
+                    break;
+                },
+                .EXIST => if (tries < 4) continue else return error.CreateFailed,
+                .INTR => continue,
+                else => return error.CreateFailed,
+            }
+        }
+        defer _ = linux.close(fd);
+        errdefer _ = linux.unlinkat(self.fd, name.ptr, 0);
+        if (builtin.is_test and test_fail_write) return error.WriteFailed;
+        var off: usize = 0;
+        while (off < ev.payload.len) {
+            const w = linux.write(fd, ev.payload[off..].ptr, ev.payload.len - off);
+            switch (linux.errno(w)) {
+                .SUCCESS => off += w,
+                .INTR => {},
+                else => return error.WriteFailed,
+            }
+        }
+        return std.fmt.allocPrint(arena, "{s}/{s}", .{ self.path, name }) catch return error.OutOfMemory;
+    }
+
+    /// Remove a file returned by `write` (only its base name is used).
+    pub fn remove(self: *const PayloadDir, path: []const u8) void {
+        const base = std.fs.path.basename(path);
+        var buf: [64]u8 = undefined;
+        const z = std.fmt.bufPrintZ(&buf, "{s}", .{base}) catch return;
+        _ = linux.unlinkat(self.fd, z.ptr, 0);
+    }
+};
 
 /// Receives plans from a `Router`. Pointers are valid only during the call.
 pub const PlanSink = struct {
@@ -211,6 +372,7 @@ pub const Router = struct {
     sink: PlanSink,
     scratch: std.heap.ArenaAllocator,
     oom: u64 = 0,
+    depth: u32 = 0,
 
     pub fn init(gpa: std.mem.Allocator, d: *const Dispatcher, sink: PlanSink) Router {
         return .{ .dispatcher = d, .sink = sink, .scratch = .init(gpa) };
@@ -226,8 +388,23 @@ pub const Router = struct {
 
     fn onEvent(ctx: ?*anyopaque, ev: *const events.Event) void {
         const self: *Router = @ptrCast(@alignCast(ctx.?));
-        defer _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
-        const ar = self.scratch.allocator();
+        // Re-entered from a sink (directly; the bus refuses nested dispatch):
+        // the outer call's plans live in `scratch`, so never reset it here.
+        if (self.depth > 0) {
+            var tmp = std.heap.ArenaAllocator.init(self.scratch.child_allocator);
+            defer tmp.deinit();
+            self.route(tmp.allocator(), ev);
+            return;
+        }
+        self.depth += 1;
+        defer {
+            self.depth -= 1;
+            _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        }
+        self.route(self.scratch.allocator(), ev);
+    }
+
+    fn route(self: *Router, ar: std.mem.Allocator, ev: *const events.Event) void {
         var fails: std.ArrayList(Failure) = .empty;
         const plans = self.dispatcher.matchReport(ar, ev.*, &fails) catch {
             self.oom += 1;
@@ -241,15 +418,22 @@ pub const Router = struct {
 // ---- schedules ----
 
 /// "30s", "5m", "2h", "1d", "500ms" -> milliseconds. Minimum 1s.
-pub fn parseEvery(s: []const u8) error{InvalidDuration}!u64 {
+/// Longest schedule interval: 365 days.
+pub const max_every_ms: u64 = 365 * std.time.ms_per_day;
+
+/// "30s", "5m", "2h", "1d", "500ms" -> milliseconds, 1s..365d.
+/// error.DurationTooLong above `max_every_ms`; error.InvalidDuration for
+/// anything malformed or under 1s.
+pub fn parseEvery(s: []const u8) error{ InvalidDuration, DurationTooLong }!u64 {
     var end: usize = 0;
     while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
     if (end == 0 or end > 12) return error.InvalidDuration;
     const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidDuration;
     const unit = s[end..];
     const mult: u64 = if (std.mem.eql(u8, unit, "ms")) 1 else if (std.mem.eql(u8, unit, "s")) 1000 else if (std.mem.eql(u8, unit, "m")) 60_000 else if (std.mem.eql(u8, unit, "h")) 3_600_000 else if (std.mem.eql(u8, unit, "d")) 86_400_000 else return error.InvalidDuration;
-    const ms = std.math.mul(u64, n, mult) catch return error.InvalidDuration;
+    const ms = std.math.mul(u64, n, mult) catch return error.DurationTooLong;
     if (ms < 1000) return error.InvalidDuration;
+    if (ms > max_every_ms) return error.DurationTooLong;
     return ms;
 }
 
@@ -291,12 +475,12 @@ pub const Scheduler = struct {
         }
         for (schedules) |s| {
             const topic = try std.fmt.allocPrint(self.gpa, "schedule.{s}", .{s.name});
-            if (!events.validTopic(topic) or s.every_ms == 0) {
+            const ns = std.math.mul(u64, s.every_ms, std.time.ns_per_ms) catch 0;
+            if (!events.validTopic(topic) or s.every_ms == 0 or s.every_ms > max_every_ms or ns == 0) {
                 self.gpa.free(topic);
                 return error.InvalidSchedule;
             }
             entries[n] = .{ .owner = self, .topic = topic };
-            const ns = s.every_ms * std.time.ns_per_ms;
             entries[n].timer = self.loop.addTimer(ns, ns, &entries[n], onTick) catch |e| {
                 self.gpa.free(topic);
                 return e;
@@ -352,7 +536,6 @@ test "matching: exact, prefix, star, config order" {
 test "plans: templated argv, env, overrides, failures reported" {
     var d = try Dispatcher.init(testing.allocator, &test_rules);
     defer d.deinit(testing.allocator);
-    d.payload_dir = "/run/pelican/events";
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
     const ar = a.allocator();
@@ -368,7 +551,8 @@ test "plans: templated argv, env, overrides, failures reported" {
     try testing.expectEqualStrings("PELICAN_EVENT_TOPIC", env[0].name);
     try testing.expectEqualStrings("github.pull_request.opened", env[0].value);
     try testing.expectEqualStrings("9", env[1].value);
-    try testing.expectEqualStrings("/run/pelican/events/event-9.json", env[3].value);
+    try testing.expectEqual(@as(usize, 3), env.len);
+    try testing.expectEqualStrings("", plans[0].payload_file);
 
     // Missing field: that rule is skipped and reported; others still plan.
     var fails: std.ArrayList(Failure) = .empty;
@@ -436,21 +620,181 @@ test "chain: instance exit event routes review.failed to fix through the bus" {
     try testing.expectEqual(@as(usize, 0), col.fails);
 }
 
-test "payload file is written 0600 at the env path" {
+fn countEntries(io: std.Io, path: []const u8) !usize {
+    var d = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    return n;
+}
+
+fn zpath(buf: []u8, a: []const u8, b: []const u8) [*:0]const u8 {
+    return (std.fmt.bufPrintZ(buf, "{s}/{s}", .{ a, b }) catch unreachable).ptr;
+}
+
+test "payload dir: 0700 owned dir, O_EXCL 0600 files, unique names, unlink on failed write" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
     const ar = a.allocator();
     const io = testing.io;
-    const dir = try tmp.dir.realPathFileAlloc(io, ".", ar);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", ar);
+    const dir = try std.fmt.allocPrint(ar, "{s}/pd", .{base});
+    var pd = try PayloadDir.open(dir);
+    defer pd.close();
     const ev: events.Event = .{ .topic = "a.b", .id = 5, .payload = "{\"k\":1}" };
-    const path = try writePayloadFile(io, ar, dir, &ev);
-    try testing.expect(std.mem.endsWith(u8, path, "/event-5.json"));
-    const got = try std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1024));
-    try testing.expectEqualStrings("{\"k\":1}", got);
-    const st = try std.Io.Dir.cwd().statFile(io, path, .{});
+    const p1 = try pd.write(ar, &ev);
+    const p2 = try pd.write(ar, &ev);
+    try testing.expect(!std.mem.eql(u8, p1, p2));
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(p1), "event-5-"));
+    try testing.expectEqualStrings("{\"k\":1}", try std.Io.Dir.cwd().readFileAlloc(io, p1, ar, .limited(1024)));
+    const st = try std.Io.Dir.cwd().statFile(io, p1, .{});
     try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+    pd.remove(p1);
+    pd.remove(p2);
+    try testing.expectEqual(@as(usize, 0), try countEntries(io, dir));
+    // A failed write leaves nothing behind.
+    test_fail_write = true;
+    defer test_fail_write = false;
+    try testing.expectError(error.WriteFailed, pd.write(ar, &ev));
+    try testing.expectEqual(@as(usize, 0), try countEntries(io, dir));
+}
+
+test "payload dir: refuses wrong mode, symlinks, and dirs owned by another uid" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", ar);
+    var zb: [std.fs.max_path_bytes]u8 = undefined;
+    _ = linux.mkdirat(linux.AT.FDCWD, zpath(&zb, base, "open"), 0o700);
+    _ = linux.fchmodat(linux.AT.FDCWD, zpath(&zb, base, "open"), 0o755);
+    try testing.expectError(error.BadMode, PayloadDir.open(try std.fmt.allocPrint(ar, "{s}/open", .{base})));
+    _ = linux.symlinkat("pd-real", linux.AT.FDCWD, zpath(&zb, base, "link"));
+    _ = linux.mkdirat(linux.AT.FDCWD, zpath(&zb, base, "pd-real"), 0o700);
+    try testing.expectError(error.NotDirectory, PayloadDir.open(try std.fmt.allocPrint(ar, "{s}/link", .{base})));
+    if (linux.geteuid() == 0) {
+        _ = linux.mkdirat(linux.AT.FDCWD, zpath(&zb, base, "other"), 0o700);
+        _ = linux.fchownat(linux.AT.FDCWD, zpath(&zb, base, "other"), 65534, 65534, 0);
+        try testing.expectError(error.NotOwned, PayloadDir.open(try std.fmt.allocPrint(ar, "{s}/other", .{base})));
+    }
+}
+
+test "dispatcher writes one payload file per event and points env at it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const io = testing.io;
+    const dir = try std.fmt.allocPrint(ar, "{s}/pd", .{try tmp.dir.realPathFileAlloc(io, ".", ar)});
+    var pd = try PayloadDir.open(dir);
+    defer pd.close();
+    var d = try Dispatcher.init(testing.allocator, &test_rules);
+    defer d.deinit(testing.allocator);
+    d.payload_dir = &pd;
+    const ev: events.Event = .{ .topic = "github.pull_request.opened", .source = "http", .id = 9, .payload = "{\"number\":42}" };
+    const plans = try d.match(ar, ev);
+    try testing.expectEqual(@as(usize, 4), plans.len);
+    try testing.expectEqualStrings("PELICAN_EVENT_PAYLOAD", plans[0].env[3].name);
+    try testing.expectEqualStrings(plans[0].payload_file, plans[0].env[3].value);
+    try testing.expectEqualStrings(plans[0].payload_file, plans[3].payload_file);
+    try testing.expectEqual(@as(usize, 1), try countEntries(io, dir));
+    pd.remove(plans[0].payload_file);
+    // Events with no plan write nothing.
+    const only = [_]config.Action{.{ .name = "o", .on = "x", .instance = "i", .command = &.{"run"} }};
+    var d2 = try Dispatcher.init(testing.allocator, &only);
+    defer d2.deinit(testing.allocator);
+    d2.payload_dir = &pd;
+    try testing.expectEqual(@as(usize, 0), (try d2.match(ar, .{ .topic = "y", .id = 10 })).len);
+    try testing.expectEqual(@as(usize, 0), try countEntries(io, dir));
+}
+
+test "argv safety: literal argv[0], NUL skips the plan, -- lint" {
+    var diag: Diag = .{};
+    const bad0 = [_]config.Action{.{ .name = "p", .on = "a", .instance = "i", .command = &.{"${event.payload.prog}"} }};
+    try testing.expectError(error.InvalidAction, Dispatcher.compile(testing.allocator, &bad0, &diag));
+    try testing.expectEqualStrings("p", diag.action);
+    const bad1 = [_]config.Action{.{ .name = "q", .on = "a", .instance = "i", .command = &.{"/bin/${event.topic}"} }};
+    try testing.expectError(error.InvalidAction, Dispatcher.compile(testing.allocator, &bad1, &diag));
+    const rules = [_]config.Action{
+        .{ .name = "unguarded", .on = "a", .instance = "i", .command = &.{ "git", "checkout", "${event.payload.b}" } },
+        .{ .name = "guarded", .on = "a", .instance = "i", .command = &.{ "git", "checkout", "--", "${event.payload.b}" } },
+        .{ .name = "option", .on = "a", .instance = "i", .command = &.{ "tool", "--b=${event.payload.b}" } },
+    };
+    var d = try Dispatcher.init(testing.allocator, &rules);
+    defer d.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), d.warnings.len);
+    try testing.expectEqualStrings("unguarded", d.warnings[0].action);
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    var fails: std.ArrayList(Failure) = .empty;
+    // JSON "\u0000" decodes to a NUL byte.
+    const plans = try d.matchReport(ar, .{ .topic = "a", .payload = "{\"b\":\"x\\u0000y\"}" }, &fails);
+    try testing.expectEqual(@as(usize, 0), plans.len);
+    try testing.expectEqual(@as(usize, 3), fails.items.len);
+    for (fails.items) |f| try testing.expectEqual(@as(FailReason, error.NulByte), f.err);
+    // NUL in an env value (event built outside the bus) fails every plan.
+    fails.clearRetainingCapacity();
+    const lit = [_]config.Action{.{ .name = "l", .on = "a", .instance = "i", .command = &.{"run"} }};
+    var d2 = try Dispatcher.init(testing.allocator, &lit);
+    defer d2.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), (try d2.matchReport(ar, .{ .topic = "a", .source = "x\x00" }, &fails)).len);
+    try testing.expectEqual(@as(FailReason, error.NulByte), fails.items[0].err);
+}
+
+test "rendered bytes per event are capped across rules" {
+    const rules = [_]config.Action{
+        .{ .name = "one", .on = "a", .instance = "i", .command = &.{ "run", "--", "${event.payload.s}" } },
+        .{ .name = "two", .on = "a", .instance = "i", .command = &.{ "run", "--", "${event.payload.s}" } },
+    };
+    var d = try Dispatcher.init(testing.allocator, &rules);
+    defer d.deinit(testing.allocator);
+    d.max_rendered_bytes = 150;
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const payload = try std.fmt.allocPrint(ar, "{{\"s\":\"{s}\"}}", .{"x" ** 100});
+    var fails: std.ArrayList(Failure) = .empty;
+    const plans = try d.matchReport(ar, .{ .topic = "a", .payload = payload }, &fails);
+    try testing.expectEqual(@as(usize, 1), plans.len);
+    try testing.expectEqualStrings("one", plans[0].action.name);
+    try testing.expectEqual(@as(usize, 1), fails.items.len);
+    try testing.expectEqual(@as(FailReason, error.EventTooLarge), fails.items[0].err);
+    try testing.expectEqual(default_max_rendered_bytes, (Dispatcher{ .rules = &.{}, .arena = undefined }).max_rendered_bytes);
+}
+
+test "router: a sink re-entering the router does not reset the outer arena" {
+    const rules = [_]config.Action{.{ .name = "r", .on = "a.*", .instance = "i", .command = &.{ "run", "${event.topic}" } }};
+    var d = try Dispatcher.init(testing.allocator, &rules);
+    defer d.deinit(testing.allocator);
+    const S = struct {
+        router: *Router = undefined,
+        outer_ok: bool = false,
+        inner: usize = 0,
+        fn onPlan(ctx: ?*anyopaque, p: *const Plan, ev: *const events.Event) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, ev.topic, "a.outer")) {
+                const sub = s.router.subscriber();
+                // Re-enter with enough work to reuse freed arena memory.
+                for (0..50) |_| sub.on_event(sub.ctx, &.{ .topic = "a.inner-event-with-a-long-topic" });
+                s.outer_ok = std.mem.eql(u8, p.command[1], "a.outer");
+            } else s.inner += 1;
+        }
+    };
+    var s: S = .{};
+    var router = Router.init(testing.allocator, &d, .{ .ctx = &s, .on_plan = S.onPlan });
+    defer router.deinit();
+    s.router = &router;
+    const sub = router.subscriber();
+    sub.on_event(sub.ctx, &.{ .topic = "a.outer" });
+    try testing.expect(s.outer_ok);
+    try testing.expectEqual(@as(usize, 50), s.inner);
+    try testing.expectEqual(@as(u32, 0), router.depth);
 }
 
 test "parseEvery" {
@@ -459,8 +803,23 @@ test "parseEvery" {
     try testing.expectEqual(@as(u64, 7_200_000), try parseEvery("2h"));
     try testing.expectEqual(@as(u64, 86_400_000), try parseEvery("1d"));
     try testing.expectEqual(@as(u64, 1500), try parseEvery("1500ms"));
-    for ([_][]const u8{ "", "5", "m", "5x", "500ms", "0s", "-1m", "99999999999999d" }) |s|
+    try testing.expectEqual(max_every_ms, try parseEvery("365d"));
+    for ([_][]const u8{ "", "5", "m", "5x", "500ms", "0s", "-1m", "1000000000000d" }) |s|
         try testing.expectError(error.InvalidDuration, parseEvery(s));
+    for ([_][]const u8{ "366d", "8761h", "99999999999d", "999999999999d" }) |s|
+        try testing.expectError(error.DurationTooLong, parseEvery(s));
+}
+
+test "scheduler rejects intervals that cannot be represented" {
+    var loop = try events.loop.Loop.initAlloc(testing.allocator);
+    defer loop.deinit();
+    var bus = try events.Bus.init(testing.allocator, .{});
+    defer bus.deinit();
+    var sched = Scheduler.init(testing.allocator, &loop, &bus);
+    defer sched.stop();
+    try testing.expectError(error.InvalidSchedule, sched.start(&.{.{ .name = "big", .every_ms = std.math.maxInt(u64) }}));
+    try testing.expectError(error.InvalidSchedule, sched.start(&.{.{ .name = "big", .every_ms = max_every_ms + 1 }}));
+    try testing.expectEqual(@as(usize, 0), loop.timerCount());
 }
 
 test "scheduler emits schedule.<name> on the loop timer and drives actions" {
