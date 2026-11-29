@@ -305,4 +305,6 @@ One project, one Zig codebase, one distributed binary that can launch its own wo
 - **Isolated:** each instance has its own filesystem, memory, processes and permissions.
 - **Standalone:** no Docker, KVM, Firecracker, Redis or Kubernetes required.
 
+**Unix sockets:** every rung that installs seccomp (full and light, whatever the network policy) fails `socket(AF_UNIX)` with EPERM; `socketpair(AF_UNIX)` stream/seqpacket still works because it is connected at birth and names no address. Why: Landlock ABI 4 limits file opens but does not mediate `connect()` on a pathname unix socket, and the light rung has no mount namespace, so an instance could otherwise reach the operator's systemd user bus (`/run/user/<uid>/bus`) and run commands outside the sandbox via `StartTransientUnit`; any instance in the host network namespace would also reach host abstract sockets. An AF_UNIX socket passed as stdio is refused (SCM_RIGHTS could hand in a host socket) and every other inherited fd is closed at exec. The only opt-in is the isolation `Spec.allow_unix` flag, off by default and not exposed in config. `limits_only` installs no seccomp and is not a boundary.
+
 **Isolation limit:** without hardware virtualization or a separate userspace kernel, the first version shares the host Linux kernel. It must never be advertised as microVM-grade or hardware isolation.

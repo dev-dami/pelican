@@ -12,7 +12,8 @@
 //!   c3h probe connect IP PORT | udp | open PATH | write PATH | chmod PATH
 //!             | syscall NAME | socket FAM | socketpair FAM stream|dgram
 //!             | unixconnect PATH | abstract NAME
-//!   c3h listen-unix PATH | listen-abstract NAME   (bind, listen, sleep 60)
+//!   c3h listen-unix PATH | listen-abstract NAME   (bind, listen; for 60 s
+//!                                      accept and print "accepted" per client)
 //!   c3h sandboxed PID [CGROUP_ROOT]   print sandboxed=0|1 (isSandboxed)
 //!   FAM: unix inet inet6 netlink packet vsock
 //!
@@ -20,6 +21,7 @@
 //!       --ws D --tmp D --ro P (repeat) --cgroup D --uid N --gid N
 //!       --hostname H --cwd D --env K=V (repeat) --nofile N
 //!       --rw P (repeat) --run-dir D --allow-unix
+//!       --share-net               (namespaces.net = false: network allowed)
 //!       --refuse-ns net|pid|user  (test hook: pretend the kernel refused it)
 //!       --enter-fault             (test hook: enter helper dies after clone)
 //!       --pin-lower               (pin each --lower, pass Rootfs.lower_fds)
@@ -72,6 +74,10 @@ pub fn main(init: std.process.Init) !u8 {
         }
         if (std.mem.eql(u8, o, "--allow-unix")) {
             spec.allow_unix = true;
+            continue;
+        }
+        if (std.mem.eql(u8, o, "--share-net")) {
+            spec.namespaces.net = false;
             continue;
         }
         if (i + 1 >= args.len) die("missing value for {s}", .{o});
@@ -281,7 +287,16 @@ fn listen(name: []const u8, abstract: bool) u8 {
     rc = linux.listen(@intCast(s), 8);
     if (linux.errno(rc) != .SUCCESS) return report("listen", linux.errno(rc));
     std.debug.print("listening\n", .{});
-    var ts: linux.timespec = .{ .sec = 60, .nsec = 0 };
-    _ = linux.nanosleep(&ts, null);
+    // Log every connection so a test can prove none came from a sandbox.
+    var left: u32 = 600;
+    while (left > 0) : (left -= 1) {
+        var pfd = [1]linux.pollfd{.{ .fd = @intCast(s), .events = linux.POLL.IN, .revents = 0 }};
+        const n = linux.poll(&pfd, 1, 100);
+        if (linux.errno(n) != .SUCCESS or n == 0) continue;
+        const cfd = linux.accept4(@intCast(s), null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(cfd) != .SUCCESS) continue;
+        std.debug.print("accepted\n", .{});
+        _ = linux.close(@intCast(cfd));
+    }
     return 0;
 }

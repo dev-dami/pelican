@@ -16,6 +16,14 @@
 #   network fallback: with no net ns only AF_UNIX (or no socket at all)
 #                passes seccomp; vsock and inet socketpair are denied; host
 #                abstract sockets are out of reach unless --allow-unix.
+#   unix sockets: the judge's D-Bus escape shape. A host listener on a
+#                pathname socket the instance can reach (a /run/user/<uid>/bus
+#                stand-in owned by a rootless temp user; a socket in the full
+#                workspace) and a host abstract socket: socket(AF_UNIX) is
+#                EPERM inside full (root) and light (rootless), with and
+#                without --share-net, python3 included; the listeners log no
+#                sandbox connection; socketpair() still works. A unix socket
+#                as stdio is refused and an inherited one is closed.
 #   refusals:    ruid 0 with euid != 0, a path overlapping the run dir,
 #                an inherited TCP stdout under a no-network policy.
 #   peer check:  isSandboxed says yes for a process in the instance cgroup
@@ -43,9 +51,14 @@ CG_CREATED=0
 B=""
 LPID=""
 APID=""
+BPID=""
+WPID=""
+A2PID=""
+TU=""
+TU_CREATED=0
 cleanup() {
-  [[ -n "$LPID" ]] && kill "$LPID" 2>/dev/null || true
-  [[ -n "$APID" ]] && kill "$APID" 2>/dev/null || true
+  for p in "$LPID" "$APID" "$BPID" "$WPID" "$A2PID"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
+  if [[ $TU_CREATED == 1 && -n "$TU" ]]; then userdel "$TU" 2>/dev/null || true; fi
   if [[ $CG_CREATED == 1 && -d "$CG" ]]; then
     echo 1 >"$CG/cgroup.kill" 2>/dev/null || true
     for _ in $(seq 50); do rmdir "$CG" 2>/dev/null && break; sleep 0.1; done
@@ -308,12 +321,105 @@ fi
 out="$("$H" run --rung light --uid 65534 --gid 65534 --refuse-ns net --allow-unix --ws "$T/lws-root" --ro "$H" -- /bin/sh -c "$NOSOCK" 2>&1)" || fail "light no-netns allow-unix: $out"
 expect "allow-unix vsock" "socket: PERM" "$(echo "$out" | grep -v '^c3h' | sed -n 1p)"
 expect "allow-unix unix" "socket: OK" "$(echo "$out" | grep -v '^c3h' | sed -n 5p)"
-if [[ "$out" == *"host_abstract_unix=1"* ]]; then
+if [[ "$out" == *"host_unix=1"* ]]; then
   expect "allow-unix reports abstract reach" "unix connect: OK" "$(echo "$out" | grep -v '^c3h' | sed -n 6p)"
 fi
 kill "$APID" 2>/dev/null || true
 wait "$APID" 2>/dev/null || true
 APID=""
+
+# --- unix-socket escape (the judge's D-Bus attack shape). A host listener on
+# a pathname socket the instance's uid/path can reach (like
+# /run/user/<uid>/bus) plus a host abstract socket. From inside, socket(AF_UNIX)
+# fails with EPERM in full (root) and light (rootless temp user), network
+# allowed or not, and the listeners log no connection. socketpair still works.
+TU="ptjfsec$(printf '%04x' $((RANDOM)))"
+id "$TU" >/dev/null 2>&1 && fail "temp user $TU already exists"
+useradd --system --no-create-home --shell /usr/sbin/nologin "$TU" || fail "useradd $TU"
+TU_CREATED=1
+TUID="$(id -u "$TU")"; TGID="$(id -g "$TU")"
+ASU=(setpriv --reuid="$TUID" --regid="$TGID" --clear-groups)
+UB="$T/run-user"; mkdir -p "$UB" "$T/lws-tu"; chown "$TU:" "$UB" "$T/lws-tu"; chmod 700 "$UB"
+"${ASU[@]}" "$H" listen-unix "$UB/bus" >"$T/bus.log" 2>&1 &
+BPID=$!
+"$H" listen-unix "$T/ws/bus" >"$T/wsbus.log" 2>&1 &
+WPID=$!
+ABS2="pelican-c3-bus-$$-$RANDOM"
+"$H" listen-abstract "$ABS2" >"$T/abs2.log" 2>&1 &
+A2PID=$!
+for f in bus wsbus abs2; do
+  for _ in $(seq 30); do grep -q listening "$T/$f.log" && break; sleep 0.1; done
+  grep -q listening "$T/$f.log" || fail "listener $f did not start: $(cat "$T/$f.log")"
+done
+# Sanity: from the host each listener is reachable and logs the connection.
+"${ASU[@]}" "$H" probe unixconnect "$UB/bus" 2>&1 | grep -q "unix connect: OK" || fail "host cannot reach the bus socket"
+"$H" probe unixconnect "$T/ws/bus" 2>&1 | grep -q "unix connect: OK" || fail "host cannot reach the workspace socket"
+"$H" probe abstract "$ABS2" 2>&1 | grep -q "unix connect: OK" || fail "host cannot reach the abstract socket"
+sleep 0.3
+for f in bus wsbus abs2; do [[ "$(grep -c accepted "$T/$f.log")" == 1 ]] || fail "listener $f did not log the host connection"; done
+cat >"$T/attack.py" <<EOF
+import socket, errno
+for addr in ("$UB/bus", "\0$ABS2"):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(addr)
+        print("py connect: OK")
+    except OSError as e:
+        print("py connect:", errno.errorcode.get(e.errno, e.errno))
+a, b = socket.socketpair()
+a.sendall(b"x")
+print("py socketpair:", "OK" if b.recv(1) == b"x" else "BAD")
+EOF
+chmod 644 "$T/attack.py"
+for net in "" --share-net; do
+  out="$("${ASU[@]}" "$H" run --rung light $net --ws "$T/lws-tu" --ro "$H" --ro "$T/attack.py" -- /bin/sh -c "
+id -u
+$H probe unixconnect $UB/bus
+$H probe abstract $ABS2
+$H probe socketpair unix stream
+python3 $T/attack.py
+" 2>&1)" || true
+  # Unmapped user namespace: the operator uid shows as the overflow uid.
+  expect "light rootless ${net:-netns} unmapped uid" "65534" "$(echo "$out" | sed -n 1p)"
+  expect "light rootless ${net:-netns} bus socket" "unix socket: PERM" "$(echo "$out" | sed -n 2p)"
+  expect "light rootless ${net:-netns} abstract" "unix socket: PERM" "$(echo "$out" | sed -n 3p)"
+  expect "light rootless ${net:-netns} socketpair" "socketpair: OK" "$(echo "$out" | sed -n 4p)"
+  expect "light rootless ${net:-netns} python bus" "py connect: EPERM" "$(echo "$out" | sed -n 5p)"
+  expect "light rootless ${net:-netns} python abstract" "py connect: EPERM" "$(echo "$out" | sed -n 6p)"
+  expect "light rootless ${net:-netns} python socketpair" "py socketpair: OK" "$out"
+done
+for net in "" --share-net; do
+  out="$("$H" run "${FULL[@]}" $net -- /bin/busybox sh -c "
+/bin/c3h probe unixconnect /workspace/bus
+/bin/c3h probe abstract $ABS2
+/bin/c3h probe socketpair unix stream
+/bin/c3h probe socketpair unix dgram
+" 2>&1)" || true
+  expect "full ${net:-netns} workspace socket" "unix socket: PERM" "$(echo "$out" | sed -n 1p)"
+  expect "full ${net:-netns} abstract" "unix socket: PERM" "$(echo "$out" | sed -n 2p)"
+  expect "full ${net:-netns} socketpair" "socketpair: OK" "$(echo "$out" | sed -n 3p)"
+  expect "full ${net:-netns} dgram socketpair" "socketpair: PERM" "$(echo "$out" | sed -n 4p)"
+done
+sleep 0.3
+for f in bus wsbus abs2; do
+  [[ "$(grep -c accepted "$T/$f.log")" == 1 ]] || fail "listener $f logged a connection from a sandbox: $(cat "$T/$f.log")"
+done
+# An inherited AF_UNIX fd: refused as stdio, closed when above stdio.
+out="$(python3 - "$H" "$T/lws-root" <<'EOF' 2>&1
+import socket, subprocess, sys
+h, ws = sys.argv[1], sys.argv[2]
+a, b = socket.socketpair()
+r = subprocess.run([h, "run", "--rung", "light", "--uid", "65534", "--gid", "65534", "--share-net", "--ws", ws, "--", "/bin/true"], stdout=b, stderr=subprocess.PIPE)
+print("stdio rc=%d %s" % (r.returncode, r.stderr.decode().strip()))
+fd = b.fileno()
+r = subprocess.run([h, "run", "--rung", "light", "--uid", "65534", "--gid", "65534", "--share-net", "--ws", ws, "--", "/bin/sh", "-c", "test ! -e /proc/self/fd/%d && echo fd-closed" % fd], pass_fds=(fd,), capture_output=True)
+print("inherit rc=%d %s" % (r.returncode, r.stdout.decode().strip()))
+EOF
+)"
+expect "unix stdio refused (network allowed)" "is a unix socket" "$out"
+reject "unix stdio refused rc" "stdio rc=0" "$out"
+expect "inherited unix fd closed" "inherit rc=0 fd-closed" "$out"
+for p in BPID WPID A2PID; do kill "${!p}" 2>/dev/null || true; wait "${!p}" 2>/dev/null || true; eval "$p=''"; done
 
 # ruid 0 with euid 65534: refused, never run with uid 0 left over
 out="$(setpriv --euid=65534 "$H" run --rung light --uid 65534 --gid 65534 --ws "$T/lws-root" -- /bin/true 2>&1)" && fail "ruid 0 / euid 65534 accepted: $out"

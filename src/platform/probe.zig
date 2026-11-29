@@ -24,8 +24,8 @@ pub const Rung = enum {
     /// One honest line about what the rung protects.
     pub fn claim(r: Rung) []const u8 {
         return switch (r) {
-            .full => "separate namespaces, a private overlay rootfs (pivot_root) and a seccomp filter per instance; still shares the host kernel",
-            .light => "own net/pid/ipc/uts namespaces and a seccomp filter but NO private filesystem view; Landlock pins the paths an instance may touch; shares the host kernel",
+            .full => "separate namespaces, a private overlay rootfs (pivot_root) and a seccomp filter per instance (unix sockets blocked); still shares the host kernel",
+            .light => "own net/pid/ipc/uts namespaces and a seccomp filter but NO private filesystem view; Landlock limits which files an instance may open but not unix-socket connects, so seccomp blocks unix sockets (the host D-Bus/systemd sockets stay out of reach); shares the host kernel",
             .limits_only => "resource limits only: NO security boundary; instances run as you and can reach everything you can",
         };
     }
