@@ -21,8 +21,12 @@ zrun() { zig run -OReleaseFast --cache-dir "$cache/local" --global-cache-dir "${
 field() { grep -oE "$1 [0-9]+" <<<"$2" | head -n1 | awk '{print $NF}'; }
 fail() { echo "FAIL: $*"; exit 1; }
 
-# Starvation threshold for this run: below the 600 ticks simulated, above
-# 2 x head_timeout (40 s = 40 ticks in the scenarios).
+# Starvation thresholds. Normal runs (overcommit/strict, head_timeout 40 s):
+# above the absolute deadline 2 x head_timeout + 8 x resume_backoff
+# (80 + 240 = 320 ticks; time gated by PSI or in backoff does not count
+# toward the head timeout), below the 600 ticks simulated. Starving runs
+# (300 ticks): 100, which the no-timeout workload must reach.
+NORMAL_STARVE=330
 STARVE=100
 clean='invariant violations: budget 0, bounds 0, max_active 0, flaps 0, strict_max 0, unaccounted_ooms 0'
 
@@ -36,7 +40,7 @@ grep -q 'peak active 64' <<<"$out" || fail "expected max_active (64) to be reach
 
 # 2. Overcommit (default mode) with leaky execs and bursts: OOM kills happen,
 #    each kills exactly one instance, and the governor accounts every one.
-out="$(zrun 600 1000 overcommit "$STARVE")"
+out="$(zrun 600 1000 overcommit "$NORMAL_STARVE")"
 echo "$out"
 grep -q "$clean" <<<"$out" || fail "overcommit: invariant violated"
 grep -q 'multi-instance 0' <<<"$out" || fail "overcommit: an OOM event killed more than one instance"
@@ -49,7 +53,7 @@ cyc="$(field 'max' "$(grep 'evict-resume' <<<"$out")")"
 
 # 3. Strict mode, same workload: zero parent OOMs, sum(memory.max) never over
 #    pool - parent_reserve.
-out="$(zrun 600 1000 strict "$STARVE")"
+out="$(zrun 600 1000 strict "$NORMAL_STARVE")"
 echo "$out"
 grep -q "$clean" <<<"$out" || fail "strict: invariant violated"
 [[ "$(field 'parent' "$out")" == 0 ]] || fail "strict: parent OOM"
