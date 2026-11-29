@@ -338,7 +338,27 @@ $PROG:   ~/.local/bin gets no exception; rootless users must run $BIN.
 EOF
 }
 
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/pelican-install.XXXXXX") || die "cannot create a temp dir"
+# Scratch space: TMPDIR only if its whole chain passes the trusted-path rule
+# (otherwise someone could swap a parent and reach the record snapshot or the
+# unit we build), else /tmp, which must pass it too. The new dir must be a
+# real directory owned by us.
+TMPBASE=/tmp
+if [ -n "${TMPDIR:-}" ] && [ "$TMPDIR" != /tmp ]; then
+	case "$TMPDIR" in
+	*"$NL"*) _why="it contains a newline" ;;
+	/*) if [ -d "$TMPDIR" ]; then _why=$( (trusted_chain "$TMPDIR") 2>&1 >/dev/null) || :; else _why="not a directory"; fi ;;
+	*) _why="not an absolute path" ;;
+	esac
+	if [ -z "$_why" ]; then
+		TMPBASE=${TMPDIR%/}
+	else
+		warn "ignoring TMPDIR=$TMPDIR: ${_why#"$PROG: error: "}; using /tmp"
+	fi
+fi
+trusted_chain "$TMPBASE"
+WORK=$(mktemp -d "$TMPBASE/pelican-install.XXXXXX") || die "cannot create a temp dir in $TMPBASE"
+[ ! -L "$WORK" ] && [ -d "$WORK" ] && [ "$(stat -c '%u %a' "$WORK")" = "$MYUID 700" ] ||
+	die "temp dir $WORK is not a private directory owned by uid $MYUID"
 trap 'if [ -n "$TMPF" ]; then rm -f "$TMPF"; fi; rm -rf "$WORK"' EXIT
 UNIT_TMP=$WORK/unit
 
@@ -433,8 +453,21 @@ if [ "$UNINSTALL" = 1 ]; then
 		warn "no install record; --force: removing the files listed above"
 	fi
 	recorded() { printf '%s\n' "$files" | grep -qxF "$1"; }
+	# Validate first: every recorded file's parent chain and leaf type is
+	# checked before anything acts on it (systemctl, apparmor_parser, the
+	# config checksum, rm), so a bad path stops the run with nothing done.
+	for f in "$BIN" "$UNIT" "$CONF" ${AAFILE:+"$AAFILE"}; do
+		recorded "$f" || continue
+		trusted_chain "$(dirname "$f")"
+		if [ -L "$f" ]; then
+			warn "$f is now a symbolic link; it will be left alone"
+		elif [ -e "$f" ] && [ ! -f "$f" ]; then
+			warn "$f is not a regular file; it will be left alone"
+		fi
+	done
+	[ "$PURGE" = 1 ] && trusted_chain "$(dirname "$DATADIR")"
 
-	if [ "$LIVE" = 1 ] && recorded "$UNIT" && [ -f "$UNIT" ]; then
+	if [ "$LIVE" = 1 ] && recorded "$UNIT" && [ -f "$UNIT" ] && [ ! -L "$UNIT" ]; then
 		if [ "$MODE" = root ] && have_systemd_system; then
 			rt=; [ "$RUNTIME_UNIT" = 1 ] && rt=--runtime
 			systemctl disable $rt --now "$SVC" >/dev/null 2>&1 || warn "could not stop $SVC"
@@ -550,6 +583,10 @@ if [ -f "$BIN" ]; then
 		say "resetting mode $old_mode on $BIN to 0755"
 	fi
 fi
+# An upgrade (a different binary over an existing one) restarts a running
+# service below, so the daemon never keeps running the old code.
+BIN_CHANGED=0
+if [ -f "$BIN" ] && ! cmp -s "$SRC_BIN" "$BIN"; then BIN_CHANGED=1; fi
 put "$SRC_BIN" "$BIN" "$BIN_MODE" "$BIN_GID"
 NEWFILES="$NEWFILES$BIN$NL"
 say "installed $BIN"
@@ -711,11 +748,24 @@ start_unit() {
 	START_RC=1
 }
 
+# restart_if_upgraded [--user]: after a binary upgrade, restart the service
+# only if it is running (try-restart never starts a stopped unit).
+restart_if_upgraded() {
+	[ "$BIN_CHANGED" = 1 ] || return 0
+	if systemctl ${1:-} try-restart "$SVC"; then
+		say "binary changed: restarted $SVC if it was running"
+	else
+		warn "systemctl ${1:+$1 }try-restart $SVC failed; restart it by hand"
+		START_RC=1
+	fi
+}
+
 # Start, or say how.
 if [ "$LIVE" = 0 ]; then
 	[ "$START" = 1 ] && say "--start ignored for a staged install (see --runtime-unit)"
 elif [ "$UNIT_INSTALLED" = 1 ] && [ "$MODE" = root ]; then
 	systemctl daemon-reload
+	restart_if_upgraded
 	if [ "$START" = 1 ]; then
 		start_unit
 	elif [ "$RUNTIME_UNIT" = 1 ]; then
@@ -725,6 +775,7 @@ elif [ "$UNIT_INSTALLED" = 1 ] && [ "$MODE" = root ]; then
 	fi
 elif [ "$UNIT_INSTALLED" = 1 ]; then
 	systemctl --user daemon-reload
+	restart_if_upgraded --user
 	if [ "$START" = 1 ]; then
 		start_unit --user
 	else
