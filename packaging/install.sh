@@ -1,0 +1,755 @@
+#!/bin/sh
+# Pelican Core installer. POSIX sh, idempotent. Run from an unpacked release
+# tarball, or from packaging/ in a source tree after `zig build`.
+#
+#   sh install.sh [--start] [--no-systemd] [--prefix DIR] [--binary PATH]
+#   sh install.sh --apparmor-userns          (root only, opt-in)
+#   sh install.sh --uninstall [--purge]
+#
+# As root it installs a system service; as any other user it installs into
+# your home directory. Run with --help for details.
+set -eu
+
+PROG=pelican-install
+say() { printf '%s: %s\n' "$PROG" "$*"; }
+warn() { printf '%s: warning: %s\n' "$PROG" "$*" >&2; }
+die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+usage() {
+	cat <<'EOF'
+Usage: sh install.sh [options]
+
+Installs Pelican Core. As root: a system service. As a normal user: into your
+home directory with a systemd --user service (rootless).
+
+Options:
+  --start            enable and start the service after installing
+  --no-systemd       do not install a systemd unit
+  --prefix DIR       stage the install under DIR instead of / (root) or
+                     $HOME (user); a staged install never runs systemctl,
+                     groupadd or apparmor_parser
+  --binary PATH      install this pelican binary (default: bin/pelican next to
+                     this script, or ../zig-out/bin/pelican in a source tree)
+  --unit-name NAME   install the unit as NAME.service (default: pelican);
+                     letters, digits, '-' and '_' only
+  --runtime-unit     root only: put the unit in /run/systemd/system (gone at
+                     reboot) and enable it with --runtime. Works with --prefix:
+                     the files stay staged, but systemctl runs for this unit,
+                     so you can try a staged tree under systemd
+  --apparmor-userns  root only, opt-in: install an AppArmor profile that lets
+                     the pelican binary create user namespaces, so rootless
+                     users get the full isolation rung (see the note it prints)
+  --uninstall        remove only what <data dir>/.install-state records; keeps
+                     data and a config you edited
+  --purge            with --uninstall: also remove the data dir, config and
+                     pelican group, if this script created them
+  --force            with --uninstall and no install record: remove the
+                     known files anyway (it lists them first without --force)
+  -h, --help         show this help
+
+Root:  /usr/local/bin/pelican, /etc/pelican/pelican.toml, /var/lib/pelican,
+       /etc/systemd/system/pelican.service, group 'pelican'
+User:  ~/.local/bin/pelican, $XDG_CONFIG_HOME/pelican/pelican.toml,
+       $XDG_DATA_HOME/pelican, ~/.config/systemd/user/pelican.service
+EOF
+}
+
+# ---- arguments ----
+PREFIX= SRC_BIN= START=0 SYSTEMD=1 APPARMOR=0 UNINSTALL=0 PURGE=0 FORCE=0
+UNIT_NAME=pelican RUNTIME_UNIT=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--prefix) [ $# -ge 2 ] || die "--prefix needs a directory"; PREFIX=$2; shift ;;
+	--prefix=*) PREFIX=${1#--prefix=} ;;
+	--binary) [ $# -ge 2 ] || die "--binary needs a path"; SRC_BIN=$2; shift ;;
+	--binary=*) SRC_BIN=${1#--binary=} ;;
+	--start) START=1 ;;
+	--unit-name) [ $# -ge 2 ] || die "--unit-name needs a name"; UNIT_NAME=$2; shift ;;
+	--unit-name=*) UNIT_NAME=${1#--unit-name=} ;;
+	--runtime-unit) RUNTIME_UNIT=1 ;;
+	--no-systemd) SYSTEMD=0 ;;
+	--apparmor-userns) APPARMOR=1 ;;
+	--uninstall) UNINSTALL=1 ;;
+	--purge) PURGE=1 ;;
+	--force) FORCE=1 ;;
+	-h | --help) usage; exit 0 ;;
+	*) printf '%s: error: unknown option %s\n\n' "$PROG" "$1" >&2; usage >&2; exit 64 ;;
+	esac
+	shift
+done
+[ "$PURGE" = 0 ] || [ "$UNINSTALL" = 1 ] || { echo "$PROG: error: --purge needs --uninstall" >&2; exit 64; }
+
+if [ "$(id -u)" = 0 ]; then MODE=root; else MODE=user; fi
+if [ "$APPARMOR" = 1 ] && [ "$MODE" != root ]; then
+	echo "$PROG: error: --apparmor-userns changes host security policy and needs root" >&2
+	exit 64
+fi
+if [ "$RUNTIME_UNIT" = 1 ] && [ "$MODE" != root ]; then
+	echo "$PROG: error: --runtime-unit needs root" >&2
+	exit 64
+fi
+case "$UNIT_NAME" in
+"" | *[!A-Za-z0-9_-]* | -*) echo "$PROG: error: bad --unit-name '$UNIT_NAME': use letters, digits, - and _" >&2; exit 64 ;;
+esac
+
+# Staged: files only, no changes to the running system.
+STAGED=0
+case "$PREFIX" in
+"" | /) PREFIX= ;;
+/*) STAGED=1; PREFIX=${PREFIX%/} ;;
+*) PREFIX=$(pwd)/$PREFIX; STAGED=1 ;;
+esac
+case "$PREFIX" in
+*/../* | */.. | */./* | */.) die "--prefix must not contain . or .. components: $PREFIX" ;;
+esac
+# LIVE: this run may call systemctl. A staged install never does, except for
+# the one --runtime-unit it was asked to put under /run/systemd/system.
+LIVE=1
+if [ "$STAGED" = 1 ] && [ "$RUNTIME_UNIT" = 0 ]; then LIVE=0; fi
+
+# ---- layout ----
+if [ "$MODE" = root ]; then
+	BINDIR=$PREFIX/usr/local/bin
+	CONFDIR=$PREFIX/etc/pelican
+	DATADIR=$PREFIX/var/lib/pelican
+	UNITDIR=$PREFIX/etc/systemd/system
+	if [ "$RUNTIME_UNIT" = 1 ]; then UNITDIR=/run/systemd/system; fi
+	UNIT_SRC=pelican.service
+	AAFILE=$PREFIX/etc/apparmor.d/pelican
+else
+	[ -n "${HOME:-}" ] || die "HOME is not set"
+	case "$HOME" in /*) ;; *) die "HOME must be an absolute path" ;; esac
+	HOME=${HOME%/}
+	if [ "$STAGED" = 1 ]; then
+		base=$PREFIX cfg=$PREFIX/.config dat=$PREFIX/.local/share
+	else
+		base=$HOME cfg=${XDG_CONFIG_HOME:-$HOME/.config} dat=${XDG_DATA_HOME:-$HOME/.local/share}
+	fi
+	BINDIR=$base/.local/bin
+	CONFDIR=$cfg/pelican
+	DATADIR=$dat/pelican
+	UNITDIR=$cfg/systemd/user
+	UNIT_SRC=pelican-user.service
+	AAFILE=
+fi
+BIN=$BINDIR/pelican
+CONF=$CONFDIR/pelican.toml
+UNIT=$UNITDIR/$UNIT_NAME.service
+SVC=$UNIT_NAME.service
+STATE=$DATADIR/.install-state
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+NL='
+'
+for p in "$BIN" "$CONF" "$UNIT" "$DATADIR"; do
+	case "$p" in *"$NL"*) die "install paths must not contain a newline" ;; esac
+	case "$p" in /*) ;; *) die "install path is not absolute: $p (check HOME and XDG_*_HOME)" ;; esac
+	case "$p/" in */../* | */./* | *//*) die "install path has . or .. or // in it: $p" ;; esac
+done
+
+# ---- helpers ----
+# Trusted path chain (the sudo/sshd secure-path rule). A POSIX shell cannot
+# open a directory and work relative to it, so a check-then-write is only safe
+# if nobody else can change the path between the two. That holds when every
+# existing directory from / down is a real directory (not a symlink), owned by
+# root (or, for a user install, by you), and not group- or other-writable
+# unless it is sticky and root-owned like /tmp. trusted_chain runs before every
+# mkdir, mv, chown, chmod and rm below.
+MYUID=$(id -u)
+trusted_dir() {
+	_td=$1
+	[ ! -L "$_td" ] || die "refusing $_td: it is a symbolic link; every directory above an install path must be a real directory"
+	[ -d "$_td" ] || die "refusing $_td: not a directory"
+	_tdst=$(stat -c '%u %a' "$_td") || die "cannot stat $_td"
+	_tdu=${_tdst% *} _tdm=${_tdst#* }
+	if [ "$_tdu" != 0 ] && { [ "$MODE" != user ] || [ "$_tdu" != "$MYUID" ]; }; then
+		if [ "$MODE" = user ]; then _tdw="root or uid $MYUID"; else _tdw=root; fi
+		die "refusing $_td: owned by uid $_tdu, not $_tdw; another user could swap paths under the installer"
+	fi
+	if [ $((0$_tdm & 022)) != 0 ] && { [ $((0$_tdm & 01000)) = 0 ] || [ "$_tdu" != 0 ]; }; then
+		die "refusing $_td: group- or other-writable (mode $_tdm) and not a root-owned sticky dir; another user could swap paths under the installer"
+	fi
+}
+# trusted_chain PATH: check every existing directory from / down to PATH,
+# PATH included (so pass a directory, or the parent of a file).
+trusted_chain() {
+	case "$1" in /*) ;; *) die "internal error: trusted_chain needs an absolute path, got $1" ;; esac
+	_tcrest=${1#/} _tccur=
+	trusted_dir /
+	while [ -n "$_tcrest" ]; do
+		_tccomp=${_tcrest%%/*}
+		case "$_tcrest" in */*) _tcrest=${_tcrest#*/} ;; *) _tcrest= ;; esac
+		[ -n "$_tccomp" ] || continue
+		_tccur=$_tccur/$_tccomp
+		if [ -e "$_tccur" ] || [ -L "$_tccur" ]; then trusted_dir "$_tccur"; else return 0; fi
+	done
+}
+
+NEWDIRS=
+# mkd DIR: mkdir -p, remembering every directory this run created.
+mkd() {
+	trusted_chain "$1"
+	[ -d "$1" ] && return 0
+	if [ "$STAGED" = 1 ]; then
+		case "$1/" in "$PREFIX"/*) ;; *) die "the parent of --prefix $PREFIX does not exist" ;; esac
+	fi
+	mkd "$(dirname "$1")"
+	trusted_chain "$(dirname "$1")"
+	mkdir -m 0755 "$1"
+	if [ "$MODE" = root ]; then chown 0:0 "$1"; fi
+	NEWDIRS="$NEWDIRS
+$1"
+}
+
+# A rename that never lands inside a directory at the destination.
+if mv --help 2>&1 | grep -q -- --no-target-directory; then MV_T=-T; else MV_T=; fi
+
+# leaf_ok PATH: PATH is missing or a regular file; never a symlink, directory,
+# fifo or device.
+leaf_ok() {
+	[ ! -L "$1" ] || die "refusing to replace $1: it is a symbolic link"
+	if [ -e "$1" ] && [ ! -f "$1" ]; then die "refusing to replace $1: not a regular file"; fi
+}
+
+# put SRC DEST MODE [GID]: install SRC (or stdin for -) as DEST, through a
+# fresh mktemp file in DEST's directory, with an explicit mode (and owner
+# root, group GID or 0, as root), then rename it onto exactly DEST.
+TMPF=
+trap 'if [ -n "$TMPF" ]; then rm -f "$TMPF"; fi' EXIT
+put() {
+	trusted_chain "$(dirname "$2")"
+	leaf_ok "$2"
+	TMPF=$(mktemp "$(dirname "$2")/.pelican.XXXXXX") || die "cannot create a temp file next to $2"
+	if [ "$1" = - ]; then cat >"$TMPF"; else cat "$1" >"$TMPF"; fi
+	if [ "$MODE" = root ]; then chown "0:${4:-0}" "$TMPF"; fi
+	chmod "$3" "$TMPF"
+	if [ -z "$MV_T" ] && [ -d "$2" ]; then die "refusing to replace $2: it is a directory"; fi
+	mv -f $MV_T "$TMPF" "$2" || die "cannot rename into $2"
+	TMPF=
+}
+
+sum() { cksum <"$1" | awk '{print $1 "-" $2}'; }
+
+# ---- install record ----
+# The record decides what --uninstall deletes. It is read exactly once: after
+# checking the chain, owner and mode, it is copied to a private snapshot and
+# one awk parser validates every line of the snapshot (a line it does not
+# know, a control character, an unterminated last line, or a path this script
+# could not have created rejects the whole record). Everything later reads
+# only the parsed copy.
+STATE_LOADED=0 PARSED=
+load_state() {
+	[ "$STATE_LOADED" = 1 ] && return 0
+	STATE_LOADED=1
+	trusted_chain "$(dirname "$STATE")"
+	[ ! -L "$STATE" ] || die "refusing install record $STATE: it is a symbolic link"
+	[ -e "$STATE" ] || return 0
+	[ -f "$STATE" ] || die "refusing install record $STATE: not a regular file"
+	[ "$(stat -c %u "$STATE")" = "$MYUID" ] || die "refusing install record $STATE: not owned by uid $MYUID"
+	case "$(stat -c %A "$STATE")" in
+	?????w???? | ????????w?) die "refusing install record $STATE: group or other writable" ;;
+	esac
+	snap=$(mktemp "$WORK/state.XXXXXX") || die "cannot snapshot $STATE"
+	cp "$STATE" "$snap" || die "cannot snapshot $STATE"
+	PARSED=$WORK/state.parsed
+	# The \001 sentinel line catches an unterminated last line: it merges into
+	# that line, which then holds a control character.
+	if ! { cat "$snap"; printf '\001end\n'; } | KNOWN="$BINDIR$NL$CONFDIR$NL$DATADIR$NL$UNITDIR${AAFILE:+$NL$(dirname "$AAFILE")}" awk \
+		-v bin="$BIN" -v conf="$CONF" -v unit="$UNIT" -v aa="$AAFILE" \
+		-v staged="$STAGED" -v prefix="$PREFIX" -v mode="$MODE" \
+		-v home="${HOME:-}" -v cfg="${cfg:-}" -v dat="${dat:-}" '
+		function bad(why) { printf "refusing install record: line %d: %s\n", NR, why > "/dev/stderr"; failed = 1; exit 1 }
+		function under(p, d) { return d != "" && substr(p "/", 1, length(d) + 1) == d "/" }
+		function okdir(p,   i, n, k, known) {
+			n = split(ENVIRON["KNOWN"], k, "\n"); known = 0
+			for (i = 1; i <= n; i++) if (under(k[i], p)) known = 1
+			if (!known) return 0
+			if (staged == 1) return under(p, prefix)
+			if (mode == "root") return p ~ /^\/[^\/]+\/./
+			return (under(p, home) && p != home) || under(p, cfg) || under(p, dat)
+		}
+		done { bad("data after the end marker") }
+		$0 == "\001end" { done = 1; next }
+		/[\001-\037\177]/ { bad("control character or unterminated last line") }
+		/^#/ { next }
+		{
+			sp = index($0, " ")
+			if (sp < 2) bad("no key")
+			key = substr($0, 1, sp - 1); val = substr($0, sp + 1)
+			if (key == "file" || key == "dir") {
+				if (val !~ /^\//) bad("not an absolute path: " val)
+				if ((val "/") ~ /\/\.\.?\// || val ~ /\/\// || val ~ /\/$/) bad(". or .. or // in " val)
+				if (key == "file" && val != bin && val != conf && val != unit && (aa == "" || val != aa)) bad("unexpected file " val)
+				if (key == "dir" && !okdir(val)) bad("unexpected directory " val)
+			} else if (key == "config_sum") {
+				if (val !~ /^[0-9]+-[0-9]+$/) bad("bad config_sum " val)
+			} else if (key == "group_created") {
+				if (val != "1") bad("bad group_created " val)
+			} else if (key != "version") {
+				bad("unknown line: " $0)
+			}
+			print key " " val
+		}
+		END { if (!failed && !done) bad("missing end of record") }' >"$PARSED"; then
+		die "refusing install record $STATE (see above)"
+	fi
+}
+
+state_get() { # state_get KEY -> values, one per line
+	load_state
+	[ -n "$PARSED" ] || return 0
+	awk -v k="$1" 'substr($0, 1, length(k) + 1) == k " " { print substr($0, length(k) + 2) }' "$PARSED"
+}
+
+have_systemd_system() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
+have_user_bus() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
+
+foreground_hint() {
+	say "start the daemon by hand with:"
+	say "    $BIN daemon --foreground"
+}
+
+apparmor_note() {
+	cat <<EOF
+$PROG: AppArmor profile installed: $AAFILE
+$PROG:   It allows $BIN to create user namespaces with full capabilities
+$PROG:   inside them, which Ubuntu otherwise blocks for unprivileged users
+$PROG:   (kernel.apparmor_restrict_unprivileged_userns=1). Rootless users then
+$PROG:   reach the 'full' isolation rung: private rootfs, overlay, pivot_root.
+$PROG: Security tradeoff:
+$PROG:   Any local user who can run $BIN, and every process an instance
+$PROG:   starts, can reach kernel code that user namespaces expose. Kernel bugs
+$PROG:   in that code have led to local privilege escalation. Install this only
+$PROG:   if you trust the users of this machine or need rootless 'full'
+$PROG:   isolation; a root daemon does not need it. To limit who can use it:
+$PROG:     chgrp pelican $BIN && chmod 0750 $BIN
+$PROG:   Remove it with: sh install.sh --uninstall (or delete the file and run
+$PROG:   apparmor_parser -R).
+$PROG: Only $BIN is covered. A rootless install's own copy in
+$PROG:   ~/.local/bin gets no exception; rootless users must run $BIN.
+EOF
+}
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/pelican-install.XXXXXX") || die "cannot create a temp dir"
+trap 'if [ -n "$TMPF" ]; then rm -f "$TMPF"; fi; rm -rf "$WORK"' EXIT
+UNIT_TMP=$WORK/unit
+
+# ---- uninstall ----
+RC=0
+# rm_recorded FILE: remove a file the record says we installed, after checking
+# the chain above it, and only while it is still a regular file.
+rm_recorded() {
+	trusted_chain "$(dirname "$1")"
+	if [ -L "$1" ]; then
+		warn "not removing $1: it is now a symbolic link"
+	elif [ -f "$1" ]; then
+		rm -f "$1"
+		say "removed $1"
+	elif [ -e "$1" ]; then
+		warn "not removing $1: it is not a regular file"
+	fi
+}
+
+# mounts_at_or_below DIR: print every mount point at DIR or below it, from
+# /proc/self/mountinfo, so same-device bind mounts count too. Exit 2 if the
+# table cannot be read: the caller then fails closed.
+mounts_at_or_below() {
+	[ -r /proc/self/mountinfo ] || return 2
+	awk -v p="$1" '
+		function unesc(s,   o, i, c, d) {
+			o = ""
+			for (i = 1; i <= length(s); i++) {
+				c = substr(s, i, 1); d = substr(s, i + 1, 3)
+				if (c == "\\" && d ~ /^[0-7][0-7][0-7]$/) {
+					o = o sprintf("%c", substr(d, 1, 1) * 64 + substr(d, 2, 1) * 8 + substr(d, 3, 1)); i += 3
+				} else o = o c
+			}
+			return o
+		}
+		{ m = unesc($5); if (m == p || substr(m, 1, length(p) + 1) == p "/") print m; n++ }
+		END { if (n == 0) exit 2 }' /proc/self/mountinfo
+}
+
+# purge_data: rm -rf the data dir only if its chain is trusted, it is a real
+# directory, and neither it nor anything below it is a mount point.
+purge_data() {
+	trusted_chain "$(dirname "$DATADIR")"
+	[ -e "$DATADIR" ] || [ -L "$DATADIR" ] || return 0
+	[ ! -L "$DATADIR" ] || die "refusing to purge $DATADIR: it is a symbolic link"
+	[ -d "$DATADIR" ] || die "refusing to purge $DATADIR: not a directory"
+	trusted_chain "$DATADIR"
+	[ "${DATADIR##*/}" = pelican ] || die "refusing to purge $DATADIR: not a pelican data dir"
+	if mnt=$(mounts_at_or_below "$DATADIR"); then :; else
+		die "refusing to purge $DATADIR: cannot read /proc/self/mountinfo to rule out mount points"
+	fi
+	[ -z "$mnt" ] || die "refusing to purge $DATADIR: mount point at or below it: $(printf '%s' "$mnt" | tr '\n' ' ')"
+	if rm --help 2>&1 | grep -q one-file-system; then
+		rm -rf --one-file-system "$DATADIR"
+	else
+		rm -rf "$DATADIR"
+	fi
+	say "removed $DATADIR"
+}
+
+# rm_dir DIR: rmdir a directory the record says we created, if still empty.
+rm_dir() {
+	trusted_chain "$(dirname "$1")"
+	if [ -d "$1" ] && [ ! -L "$1" ]; then
+		trusted_dir "$1"
+		rmdir "$1" 2>/dev/null || true
+	fi
+}
+
+if [ "$UNINSTALL" = 1 ]; then
+	[ "$STAGED" = 1 ] && say "staged uninstall under $PREFIX"
+	load_state
+	if [ -n "$PARSED" ]; then
+		# Read the parsed snapshot first: --purge deletes the record.
+		files=$(state_get file)
+		dirs=$(state_get dir)
+		config_sum=$(state_get config_sum)
+		group_created=$(state_get group_created)
+	else
+		# No record: remove only the known files, and only when told to.
+		files= dirs= config_sum= group_created=
+		for f in "$BIN" "$UNIT" ${AAFILE:+"$AAFILE"}; do
+			if [ -e "$f" ] || [ -L "$f" ]; then files="$files$f$NL"; fi
+		done
+		[ "$PURGE" = 1 ] && [ -d "$DATADIR" ] && dirs=$DATADIR
+		if [ "$FORCE" = 0 ]; then
+			say "no install record at $STATE; would remove:"
+			printf '%s\n%s\n' "$files" "$dirs" | awk 'NF { print "    " $0 }'
+			die "re-run with --force to remove these"
+		fi
+		warn "no install record; --force: removing the files listed above"
+	fi
+	recorded() { printf '%s\n' "$files" | grep -qxF "$1"; }
+
+	if [ "$LIVE" = 1 ] && recorded "$UNIT" && [ -f "$UNIT" ]; then
+		if [ "$MODE" = root ] && have_systemd_system; then
+			rt=; [ "$RUNTIME_UNIT" = 1 ] && rt=--runtime
+			systemctl disable $rt --now "$SVC" >/dev/null 2>&1 || warn "could not stop $SVC"
+		elif [ "$MODE" = user ] && have_user_bus; then
+			systemctl --user disable --now "$SVC" >/dev/null 2>&1 || warn "could not stop the $SVC user unit"
+		fi
+	fi
+	if [ -n "$AAFILE" ] && recorded "$AAFILE" && [ -f "$AAFILE" ] && [ ! -L "$AAFILE" ]; then
+		if [ "$STAGED" = 0 ] && command -v apparmor_parser >/dev/null 2>&1; then
+			# Unload only a loaded profile, and report a failed unload.
+			if grep -q '^pelican (' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+				apparmor_parser -R "$AAFILE" ||
+					{ warn "could not unload AppArmor profile pelican; it stays active until reboot (apparmor_parser -R $AAFILE)"; RC=1; }
+			fi
+		fi
+	fi
+	for f in "$BIN" "$UNIT" ${AAFILE:+"$AAFILE"}; do
+		if recorded "$f"; then rm_recorded "$f"; fi
+	done
+	if [ "$LIVE" = 1 ] && [ "$MODE" = root ] && have_systemd_system; then
+		systemctl daemon-reload >/dev/null 2>&1 || true
+		systemctl reset-failed "$SVC" >/dev/null 2>&1 || true
+	elif [ "$LIVE" = 1 ] && [ "$MODE" = user ] && have_user_bus; then
+		systemctl --user daemon-reload >/dev/null 2>&1 || true
+		systemctl --user reset-failed "$SVC" >/dev/null 2>&1 || true
+	fi
+	conf_kept=0
+	if recorded "$CONF" && { [ -e "$CONF" ] || [ -L "$CONF" ]; }; then
+		if [ ! -L "$CONF" ] && [ -f "$CONF" ] && { [ "$PURGE" = 1 ] || [ "$config_sum" = "$(sum "$CONF")" ]; }; then
+			rm_recorded "$CONF"
+		else
+			conf_kept=1
+			say "kept $CONF (changed since install; --purge removes it)"
+		fi
+	elif [ -e "$CONF" ]; then
+		say "kept $CONF (not installed by this script)"
+	fi
+	if [ "$PURGE" = 1 ]; then
+		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then
+			purge_data
+		elif [ -d "$DATADIR" ]; then
+			say "kept $DATADIR (not created by this script)"
+		fi
+	elif [ -d "$DATADIR" ] && [ -n "$PARSED" ]; then
+		# Rewrite the record to what is left, so a later uninstall never
+		# removes files someone else put at the same paths.
+		{
+			printf '# pelican install state; read by install.sh --uninstall\n'
+			printf '%s\n' "$dirs" | while IFS= read -r d; do
+				if [ -n "$d" ] && [ -d "$d" ]; then printf 'dir %s\n' "$d"; fi
+			done
+			if [ "$conf_kept" = 1 ]; then printf 'file %s\nconfig_sum %s\n' "$CONF" "$config_sum"; fi
+			if [ "$group_created" = 1 ]; then printf 'group_created 1\n'; fi
+		} >"$WORK/state"
+		put "$WORK/state" "$STATE" 0644
+		say "kept data in $DATADIR (--purge removes it)"
+	fi
+	# Remove only directories this script recorded creating, deepest first,
+	# and only if empty.
+	printf '%s\n' "$dirs" | awk 'NF { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- >"$WORK/dirs"
+	while IFS= read -r d; do rm_dir "$d"; done <"$WORK/dirs"
+	if [ "$PURGE" = 1 ] && [ "$STAGED" = 0 ] && [ "$MODE" = root ] && [ "$group_created" = 1 ]; then
+		if command -v groupdel >/dev/null 2>&1; then groupdel pelican || true; else delgroup pelican || true; fi
+		say "removed group pelican"
+	fi
+	if [ "$RC" = 0 ]; then say "uninstalled"; else warn "uninstalled, with the errors above"; fi
+	exit "$RC"
+fi
+
+# ---- install ----
+if [ -z "$SRC_BIN" ]; then
+	for c in "$HERE/bin/pelican" "$HERE/../zig-out/bin/pelican"; do
+		if [ -f "$c" ]; then SRC_BIN=$c; break; fi
+	done
+	[ -n "$SRC_BIN" ] || die "no pelican binary next to this script; pass --binary PATH (or run 'zig build')"
+fi
+[ -f "$SRC_BIN" ] || die "no binary at $SRC_BIN"
+"$SRC_BIN" version >/dev/null 2>&1 ||
+	die "$SRC_BIN does not run on this machine (wrong architecture? $(uname -m) here)"
+for f in pelican.toml "$UNIT_SRC"; do
+	[ -f "$HERE/$f" ] || die "missing $HERE/$f; run install.sh from the release tree or packaging/"
+done
+
+VERSION=$("$SRC_BIN" version | head -n 1)
+if [ "$STAGED" = 1 ] && [ "$RUNTIME_UNIT" = 1 ]; then
+	say "staged $MODE install of $VERSION under $PREFIX, with runtime unit $UNIT (no groupadd or AppArmor load)"
+elif [ "$STAGED" = 1 ]; then
+	say "staged $MODE install of $VERSION under $PREFIX (no systemctl, groupadd or AppArmor load)"
+else
+	say "$MODE install of $VERSION"
+fi
+
+load_state
+OLD_DIRS=$(state_get dir)
+OLD_FILES=$(state_get file)
+NEWFILES=
+CONFIG_SUM=$(state_get config_sum)
+GROUP_CREATED=$(state_get group_created)
+
+mkd "$BINDIR"
+# An upgrade keeps any mode on the binary that grants no more than 0755, and
+# its group (the AppArmor note suggests chgrp pelican + chmod 0750), so
+# reinstalling never widens who may use it. A wider mode is reset to 0755.
+BIN_MODE=0755 BIN_GID=0
+trusted_chain "$BINDIR"
+leaf_ok "$BIN"
+if [ -f "$BIN" ]; then
+	old_mode=$(stat -c %a "$BIN") || die "cannot stat $BIN"
+	if [ $((0$old_mode & ~0755)) = 0 ]; then
+		BIN_MODE=0$old_mode BIN_GID=$(stat -c %g "$BIN")
+		[ "$BIN_MODE" = 0755 ] || say "keeping mode $BIN_MODE and group $BIN_GID on $BIN"
+	else
+		say "resetting mode $old_mode on $BIN to 0755"
+	fi
+fi
+put "$SRC_BIN" "$BIN" "$BIN_MODE" "$BIN_GID"
+NEWFILES="$NEWFILES$BIN$NL"
+say "installed $BIN"
+
+mkd "$CONFDIR"
+if [ -L "$CONF" ]; then
+	say "kept existing $CONF (a symbolic link; not followed or replaced)"
+elif [ -e "$CONF" ]; then
+	if cmp -s "$HERE/pelican.toml" "$CONF"; then
+		say "config $CONF is current"
+	else
+		say "kept existing $CONF (new defaults: $HERE/pelican.toml)"
+	fi
+else
+	put "$HERE/pelican.toml" "$CONF" 0644
+	NEWFILES="$NEWFILES$CONF$NL"
+	CONFIG_SUM=$(sum "$CONF")
+	say "installed $CONF"
+fi
+
+mkd "$DATADIR"
+trusted_chain "$DATADIR"
+if [ "$MODE" = root ]; then
+	chmod 0750 "$DATADIR"
+	if [ "$STAGED" = 0 ]; then
+		if ! getent group pelican >/dev/null 2>&1; then
+			if command -v groupadd >/dev/null 2>&1; then
+				groupadd --system pelican
+			else
+				addgroup -S pelican
+			fi
+			GROUP_CREATED=1
+			say "created group pelican (members may use the daemon socket)"
+		fi
+		trusted_chain "$DATADIR"
+		chgrp pelican "$DATADIR"
+	fi
+else
+	chmod 0700 "$DATADIR"
+fi
+say "data in $DATADIR"
+
+# systemd unit
+UNIT_INSTALLED=0
+if [ "$RUNTIME_UNIT" = 1 ] && { [ "$SYSTEMD" = 0 ] || ! have_systemd_system; }; then
+	die "--runtime-unit needs a running systemd (and no --no-systemd)"
+fi
+if [ "$SYSTEMD" = 1 ]; then
+	if [ "$STAGED" = 1 ] || { [ "$MODE" = root ] && have_systemd_system; } || { [ "$MODE" = user ] && have_user_bus; }; then
+		# systemd rejects these in an executable name, even quoted.
+		case "$BIN" in *[\"\'\\]*) die "cannot write a systemd unit for $BIN: systemd allows no quotes or backslashes in an ExecStart path (use --no-systemd or another --prefix)" ;; esac
+		mkd "$UNITDIR"
+		# Quote ExecStart per systemd.service(5): "..." around the path, % as %%.
+		# awk takes the path from the environment, so & # and spaces need no
+		# sed escaping.
+		EXEC=$(printf '%s' "$BIN" | sed 's/%/%%/g') awk '
+			/^ExecStart=/ { print "ExecStart=\"" ENVIRON["EXEC"] "\" daemon --foreground"; next }
+			{ print }' "$HERE/$UNIT_SRC" >"$UNIT_TMP"
+		grep -q '^ExecStart="' "$UNIT_TMP" || die "$HERE/$UNIT_SRC has no ExecStart line"
+		put "$UNIT_TMP" "$UNIT" 0644
+		NEWFILES="$NEWFILES$UNIT$NL"
+		UNIT_INSTALLED=1
+		say "installed $UNIT"
+	elif [ "$MODE" = user ]; then
+		say "no systemd user session (no user bus); not installing a user unit"
+	else
+		say "systemd is not running; not installing a unit"
+	fi
+fi
+
+# AppArmor (root, opt-in)
+if [ "$APPARMOR" = 1 ]; then
+	mkd "$(dirname "$AAFILE")"
+	# Quoted attachment path; AppArmor glob characters escaped so a path with
+	# spaces, braces or * matches only itself.
+	# AppArmor attaches by the resolved path of the executable.
+	REAL_BIN=$(realpath "$BIN" 2>/dev/null || readlink -f "$BIN" 2>/dev/null || printf '%s' "$BIN")
+	AA_BIN=$(printf '%s' "$REAL_BIN" | sed 's/[][\\"*?{}^]/\\&/g')
+	NEWFILES="$NEWFILES$AAFILE$NL"
+	put - "$AAFILE" 0644 <<EOF
+# Installed by pelican install.sh --apparmor-userns. Lets the pelican binary
+# create user namespaces under kernel.apparmor_restrict_unprivileged_userns=1.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile pelican "$AA_BIN" flags=(unconfined) {
+  userns,
+
+  include if exists <local/pelican>
+}
+EOF
+	if [ "$STAGED" = 0 ]; then
+		if command -v apparmor_parser >/dev/null 2>&1; then
+			apparmor_parser -r "$AAFILE" || die "apparmor_parser could not load $AAFILE"
+		else
+			warn "apparmor_parser not found; profile written but not loaded"
+		fi
+	fi
+	apparmor_note
+fi
+
+# Record what we did, for --uninstall.
+state_body() {
+	printf '# pelican install state; read by install.sh --uninstall\n'
+	printf '%s\n%s\n' "$OLD_DIRS" "$NEWDIRS" | awk 'NF && !seen[$0]++ { print "dir " $0 }'
+	# Files from earlier runs stay recorded while they still exist.
+	printf '%s\n' "$OLD_FILES" | while IFS= read -r f; do
+		if [ -n "$f" ] && { [ -e "$f" ] || [ -L "$f" ]; }; then printf '%s\n' "$f"; fi
+	done >"$WORK/oldfiles"
+	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
+	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
+	[ "$GROUP_CREATED" = 1 ] && printf 'group_created 1\n'
+	printf 'version %s\n' "$VERSION"
+}
+state_body >"$WORK/state"
+put "$WORK/state" "$STATE" 0644
+
+# start_unit [--user]: enable --now, then poll the unit until it has been
+# active, with the same main PID and no restart, for PELICAN_START_SETTLE
+# seconds (default 3), or give up at PELICAN_START_WAIT seconds (default 15).
+# The daemon is Type=simple until it sends READY=1, so systemd calls it active
+# as soon as it forks; only a settled state shows it did not crash.
+START_RC=0
+start_unit() {
+	_sc=${1:-} _rt=
+	[ "$RUNTIME_UNIT" = 1 ] && _rt=--runtime
+	if ! systemctl $_sc enable $_rt --now "$SVC"; then
+		warn "systemctl ${_sc:+$_sc }enable${_rt:+ $_rt} --now $SVC failed"
+		START_RC=1
+		return 0
+	fi
+	_deadline=${PELICAN_START_WAIT:-15} _settle=${PELICAN_START_SETTLE:-3}
+	_waited=0 _streak=0 _pid0= _r0=
+	while :; do
+		_show=$(systemctl $_sc show -p ActiveState -p NRestarts -p MainPID "$SVC" 2>/dev/null) || _show=
+		_st=$(printf '%s\n' "$_show" | sed -n 's/^ActiveState=//p')
+		_nr=$(printf '%s\n' "$_show" | sed -n 's/^NRestarts=//p')
+		_pid=$(printf '%s\n' "$_show" | sed -n 's/^MainPID=//p')
+		[ -n "$_r0" ] || _r0=${_nr:-0}
+		case "$_st" in
+		active)
+			if [ "${_nr:-0}" != "$_r0" ]; then _why="it restarted"; break; fi
+			if [ "$_pid" = "$_pid0" ]; then _streak=$((_streak + 1)); else _streak=1 _pid0=$_pid; fi
+			if [ "$_streak" -gt "$_settle" ]; then
+				say "$SVC is enabled and active"
+				return 0
+			fi
+			;;
+		failed | inactive) _why="it is $_st"; break ;;
+		"") _why="systemctl show gave no state"; break ;;
+		*) _streak=0 ;;
+		esac
+		if [ "$_waited" -ge "$_deadline" ]; then _why="not settled active after ${_deadline}s (state: $_st)"; break; fi
+		sleep 1
+		_waited=$((_waited + 1))
+	done
+	warn "$SVC did not stay running: $_why; see: systemctl ${_sc:+$_sc }status $SVC"
+	warn "and: journalctl ${_sc:+$_sc }-u $SVC -n 50"
+	START_RC=1
+}
+
+# Start, or say how.
+if [ "$LIVE" = 0 ]; then
+	[ "$START" = 1 ] && say "--start ignored for a staged install (see --runtime-unit)"
+elif [ "$UNIT_INSTALLED" = 1 ] && [ "$MODE" = root ]; then
+	systemctl daemon-reload
+	if [ "$START" = 1 ]; then
+		start_unit
+	elif [ "$RUNTIME_UNIT" = 1 ]; then
+		say "start it with: systemctl enable --runtime --now $UNIT_NAME"
+	else
+		say "start it with: systemctl enable --now $UNIT_NAME"
+	fi
+elif [ "$UNIT_INSTALLED" = 1 ]; then
+	systemctl --user daemon-reload
+	if [ "$START" = 1 ]; then
+		start_unit --user
+	else
+		say "start it with: systemctl --user enable --now $UNIT_NAME"
+	fi
+	if command -v loginctl >/dev/null 2>&1 &&
+		! loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q 'Linger=yes'; then
+		say "to keep it running after you log out, an admin runs once:"
+		say "    sudo loginctl enable-linger $(id -un)"
+	fi
+else
+	if [ "$START" = 1 ]; then
+		warn "--start needs a systemd unit (systemd running, a user bus for a user install, no --no-systemd); not started"
+		START_RC=1
+	fi
+	foreground_hint
+fi
+
+if [ "$MODE" = user ]; then
+	case ":${PATH:-}:" in
+	*":$BINDIR:"*) ;;
+	*) say "note: $BINDIR is not on your PATH; add it to use 'pelican' directly" ;;
+	esac
+	if [ "$APPARMOR" = 0 ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+		say "note: this host restricts unprivileged user namespaces; rootless"
+		say "      instances get the 'light' isolation rung (see 'pelican doctor')"
+	fi
+elif [ "$APPARMOR" = 0 ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+	say "note: the root daemon gets the 'full' isolation rung. Rootless users on this"
+	say "      host get 'light' unless you re-run with --apparmor-userns (read its note)"
+fi
+[ "$START_RC" = 0 ] && say "done. Check the host with: $BIN doctor"
+if [ "$START_RC" != 0 ]; then
+	warn "installed, but the service is not running (see above)"
+	exit 1
+fi
