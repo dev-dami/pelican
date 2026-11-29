@@ -1,0 +1,188 @@
+//! The seam between the socket server and the modules that do the work.
+//! The server speaks protocol; a Backend serves each primitive. The real
+//! backend (modules.zig) calls the other modules' root.zig interfaces; tests
+//! plug in fakes.
+const std = @import("std");
+const protocol = @import("../protocol/root.zig");
+
+pub const ErrorBody = protocol.ErrorBody;
+
+/// Success value or a protocol error to send back.
+pub fn Outcome(comptime T: type) type {
+    return union(enum) {
+        ok: T,
+        fail: ErrorBody,
+    };
+}
+
+pub fn fail(comptime T: type, c: []const u8, msg: []const u8) Outcome(T) {
+    return .{ .fail = .{ .code = c, .message = msg } };
+}
+
+/// Map a module error to a protocol error. `module` names who failed, so a
+/// NotImplemented reads e.g. "instance: not implemented yet".
+pub fn fromError(comptime T: type, arena: std.mem.Allocator, module: []const u8, what: []const u8, err: anyerror) Outcome(T) {
+    const c: []const u8 = switch (err) {
+        error.NotImplemented => protocol.code.not_implemented,
+        error.NotFound, error.FileNotFound => protocol.code.not_found,
+        error.Exists, error.PathAlreadyExists => protocol.code.exists,
+        error.InvalidId, error.InvalidConfig, error.UnknownKey, error.BadPath => protocol.code.bad_params,
+        error.InvalidTransition => protocol.code.invalid_state,
+        error.LimitReached, error.QueueFull, error.NoSpace => protocol.code.limit_reached,
+        error.AccessDenied, error.PermissionDenied, error.NotDelegated => protocol.code.permission_denied,
+        error.TooLarge, error.FileTooBig => protocol.code.too_large,
+        else => protocol.code.internal,
+    };
+    const msg = if (err == error.NotImplemented)
+        std.fmt.allocPrint(arena, "{s}: {s} is not implemented yet in this build", .{ module, what }) catch "not implemented"
+    else
+        std.fmt.allocPrint(arena, "{s}: {s} failed: {s}", .{ module, what, @errorName(err) }) catch @errorName(err);
+    return .{ .fail = .{ .code = c, .message = msg } };
+}
+
+pub const InstanceRow = struct {
+    name: []const u8,
+    state: []const u8,
+    image: []const u8 = "",
+    memory_current: u64 = 0,
+    memory_max: u64 = 0,
+    /// Wall-clock ms; 0 = never.
+    last_active_ms: i64 = 0,
+};
+
+pub const SpawnSpec = struct {
+    name: []const u8,
+    image: []const u8 = "",
+    memory_max: ?u64 = null,
+    cpu_weight: ?u32 = null,
+    argv: []const []const u8 = &.{},
+    /// Who asked (SO_PEERCRED); a host process (limits_only) needs root or
+    /// the daemon user, like exec. null = internal (tests, replay).
+    caller: ?Caller = null,
+};
+
+/// The socket peer behind a request (SO_PEERCRED).
+pub const Caller = struct { uid: u32, gid: u32 };
+
+/// A running exec. fds are -1 when that stream is not available. The server
+/// takes ownership of every fd and closes it.
+pub const ExecHandle = struct {
+    stdout_fd: i32 = -1,
+    stderr_fd: i32 = -1,
+    /// pidfd of the process; readable when it exits.
+    pidfd: i32,
+};
+
+pub const ReadResult = struct {
+    data: []const u8,
+    /// Total file size.
+    size: u64,
+    eof: bool,
+};
+
+pub const EmitResult = struct {
+    seq: u64,
+    durable: bool,
+    /// Number of `[actions]` plans this event started.
+    actions: u32 = 0,
+};
+
+pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
+
+pub const Status = struct {
+    mode: []const u8,
+    rung: []const u8,
+    budget: u64,
+    used: u64,
+    active: u32,
+    total: u32,
+    data_dir: []const u8 = "",
+    /// Modules that are still stubs or failed to start ("cgroup: ...").
+    degraded: []const []const u8 = &.{},
+};
+
+pub const Backend = struct {
+    ptr: *anyopaque,
+    vt: *const VTable,
+
+    pub const VTable = struct {
+        list: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome([]const InstanceRow),
+        spawn: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, spec: SpawnSpec) Outcome(InstanceRow),
+        /// `caller` is the peer (SO_PEERCRED) that asked; host exec is gated on it.
+        exec: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, name: []const u8, argv: []const []const u8) Outcome(ExecHandle),
+        read: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) Outcome(ReadResult),
+        write: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) Outcome(u64),
+        lifecycle: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: Lifecycle) Outcome([]const u8),
+        emit: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, topic: []const u8, source: []const u8, payload: ?std.json.Value) Outcome(EmitResult),
+        status: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome(Status),
+        reload: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome(void),
+        /// Governor tick; called about once a second.
+        tick: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) void,
+        /// Graceful stop: checkpoint and stop every instance.
+        shutdown: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) void,
+    };
+
+    pub fn list(b: Backend, a: std.mem.Allocator) Outcome([]const InstanceRow) {
+        return b.vt.list(b.ptr, a);
+    }
+    pub fn spawn(b: Backend, a: std.mem.Allocator, s: SpawnSpec) Outcome(InstanceRow) {
+        return b.vt.spawn(b.ptr, a, s);
+    }
+    pub fn exec(b: Backend, a: std.mem.Allocator, caller: Caller, n: []const u8, argv: []const []const u8) Outcome(ExecHandle) {
+        return b.vt.exec(b.ptr, a, caller, n, argv);
+    }
+    pub fn read(b: Backend, a: std.mem.Allocator, n: []const u8, p: []const u8, off: u64, max: usize) Outcome(ReadResult) {
+        return b.vt.read(b.ptr, a, n, p, off, max);
+    }
+    pub fn write(b: Backend, a: std.mem.Allocator, n: []const u8, p: []const u8, d: []const u8, append: bool) Outcome(u64) {
+        return b.vt.write(b.ptr, a, n, p, d, append);
+    }
+    pub fn lifecycle(b: Backend, a: std.mem.Allocator, n: []const u8, op: Lifecycle) Outcome([]const u8) {
+        return b.vt.lifecycle(b.ptr, a, n, op);
+    }
+    pub fn emit(b: Backend, a: std.mem.Allocator, t: []const u8, s: []const u8, p: ?std.json.Value) Outcome(EmitResult) {
+        return b.vt.emit(b.ptr, a, t, s, p);
+    }
+    pub fn status(b: Backend, a: std.mem.Allocator) Outcome(Status) {
+        return b.vt.status(b.ptr, a);
+    }
+    pub fn reload(b: Backend, a: std.mem.Allocator) Outcome(void) {
+        return b.vt.reload(b.ptr, a);
+    }
+    pub fn tick(b: Backend, a: std.mem.Allocator) void {
+        b.vt.tick(b.ptr, a);
+    }
+    pub fn shutdown(b: Backend, a: std.mem.Allocator) void {
+        b.vt.shutdown(b.ptr, a);
+    }
+};
+
+/// Workspace-relative path check: not absolute, no "..", no NUL. This is a
+/// fast first filter; fsx opens with RESOLVE_BENEATH|NO_SYMLINKS anyway.
+pub fn safeRelPath(path: []const u8) ?[]const u8 {
+    if (path.len == 0 or path.len > 4096) return null;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    if (path[0] == '/') return null;
+    const rel = path;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return null;
+    return rel;
+}
+
+test "fromError names the module for NotImplemented" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const o = fromError(void, ar.allocator(), "instance", "list", error.NotImplemented);
+    try std.testing.expectEqualStrings("not_implemented", o.fail.code);
+    try std.testing.expect(std.mem.startsWith(u8, o.fail.message, "instance: list"));
+    try std.testing.expectEqualStrings("not_found", fromError(void, ar.allocator(), "x", "y", error.NotFound).fail.code);
+}
+
+test "safeRelPath" {
+    try std.testing.expectEqualStrings("a/b", safeRelPath("a/b").?);
+    try std.testing.expect(safeRelPath("/a/b") == null);
+    try std.testing.expect(safeRelPath("../etc/passwd") == null);
+    try std.testing.expect(safeRelPath("a/../../b") == null);
+    try std.testing.expect(safeRelPath("/") == null);
+    try std.testing.expect(safeRelPath("") == null);
+}

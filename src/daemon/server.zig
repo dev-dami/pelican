@@ -1,0 +1,1137 @@
+//! Socket server: accepts clients on the listening unix socket, frames
+//! JSON lines, enforces the handshake and peer policy, and routes each
+//! request to the Backend. Single-threaded on one readiness loop.
+const std = @import("std");
+const linux = std.os.linux;
+const protocol = @import("../protocol/root.zig");
+const cli_version = @import("../cli/root.zig").version;
+const be = @import("backend.zig");
+const loop_mod = @import("loop.zig");
+const Loop = loop_mod.Loop;
+
+const Obj = protocol.Obj;
+
+/// Who may talk to the daemon (checked with SO_PEERCRED on accept).
+pub const PeerPolicy = struct {
+    /// The daemon's own euid: always allowed. uid 0 is always allowed.
+    euid: u32,
+    /// Members of this group (primary gid) are allowed (root mode: `pelican`).
+    gid: ?u32 = null,
+    /// Users listed as members of that group in /etc/group.
+    uids: []const u32 = &.{},
+
+    pub fn allows(p: PeerPolicy, uid: u32, gid: u32) bool {
+        if (uid == 0 or uid == p.euid) return true;
+        if (p.gid) |g| if (g == gid) return true;
+        return std.mem.indexOfScalar(u32, p.uids, uid) != null;
+    }
+};
+
+pub const Options = struct {
+    listen_fd: i32,
+    /// signalfd for SIGTERM/SIGINT/SIGHUP, or -1.
+    signal_fd: i32 = -1,
+    policy: PeerPolicy,
+    tick_ms: i64 = 1000,
+    /// Log lines (flushed per line); null = quiet.
+    log: ?*std.Io.Writer = null,
+    max_conns: usize = 128,
+    socket_path: []const u8 = "",
+    /// Per-connection output cap, checked after encoding; a client that
+    /// falls this far behind is dropped.
+    max_out: usize = 8 << 20,
+    /// Bytes buffered (unparsed input + unsent output) across all
+    /// connections. Past it, the connection that pushes over is dropped.
+    max_buffered: usize = 64 << 20,
+    /// A started request line or raw body must complete within this.
+    body_timeout_ms: i64 = 30_000,
+    /// `await` streams open at once, per connection and in total.
+    max_waiters_per_conn: usize = 64,
+    max_waiters: usize = 4096,
+    /// `exec` streams open at once per connection.
+    max_execs_per_conn: usize = 16,
+    /// Kernel send buffer per client socket (SO_SNDBUF); null = default.
+    sndbuf: ?u32 = null,
+    /// Connections accepted per loop turn; the rest wait for the next turn
+    /// (the listen fd stays readable), so a flood cannot starve clients.
+    max_accepts_per_turn: usize = 32,
+    /// A new connection must complete `hello` within this.
+    handshake_timeout_ms: i64 = 5_000,
+    /// A connection with no input and nothing streaming is closed after this.
+    idle_timeout_ms: i64 = 60_000,
+};
+
+/// Buffers above this are released once empty, so idle conns stay small.
+const shrink_above: usize = 1 << 20;
+const read_chunk: usize = 64 * 1024;
+
+const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6 };
+
+fn tagOf(kind: Kind, id: u32) u64 {
+    return (@as(u64, @intFromEnum(kind)) << 32) | id;
+}
+
+const RawWrite = struct {
+    req_id: u64,
+    name: []u8,
+    path: []u8,
+    len: usize,
+    append: bool,
+};
+
+const Conn = struct {
+    id: u32,
+    fd: i32,
+    inbuf: protocol.LineBuffer = .{},
+    out: std.ArrayList(u8) = .empty,
+    hello: bool = false,
+    /// Close once `out` drains.
+    closing: bool = false,
+    raw: ?RawWrite = null,
+    want_write: bool = false,
+    /// Monotonic ms when the current unfinished request started; 0 = none.
+    partial_since: i64 = 0,
+    /// Peer credentials from SO_PEERCRED.
+    uid: u32 = 0,
+    gid: u32 = 0,
+    /// Monotonic ms: accepted, and last input.
+    opened_ms: i64 = 0,
+    last_input_ms: i64 = 0,
+};
+
+const Waiter = struct {
+    conn_id: u32,
+    req_id: u64,
+    pattern: []u8,
+    /// Monotonic ms; maxInt = no timeout.
+    deadline: i64,
+    /// 0 = stream until timeout or disconnect.
+    remaining: u32,
+    delivered: u32 = 0,
+};
+
+const Exec = struct {
+    id: u32,
+    conn_id: u32,
+    req_id: u64,
+    out_fd: i32,
+    err_fd: i32,
+    pidfd: i32,
+    exited: bool = false,
+    exit_code: i32 = -1,
+    signal: i32 = 0,
+    /// waitid failed: the exit status is unknown; answered as an error.
+    wait_errno: linux.E = .SUCCESS,
+};
+
+pub const Server = struct {
+    gpa: std.mem.Allocator,
+    backend: be.Backend,
+    opts: Options,
+    loop: Loop,
+    conns: std.AutoHashMapUnmanaged(u32, *Conn) = .empty,
+    waiters: std.ArrayList(Waiter) = .empty,
+    execs: std.ArrayList(*Exec) = .empty,
+    /// Killed execs not reaped yet (pidfd still open, retried each turn).
+    reaping: std.ArrayList(*Exec) = .empty,
+    next_id: u32 = 1,
+    stopping: bool = false,
+    started_ms: i64,
+    next_tick: i64,
+    emitted: u64 = 0,
+    /// Test hook: make registering an exec's fds fail.
+    fail_watch: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, backend: be.Backend, opts: Options) !Server {
+        var l = try Loop.init();
+        errdefer l.deinit();
+        try l.add(opts.listen_fd, tagOf(.listen, 0), false);
+        if (opts.signal_fd >= 0) try l.add(opts.signal_fd, tagOf(.signal, 0), false);
+        const now = loop_mod.nowMs();
+        return .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms };
+    }
+
+    pub fn deinit(self: *Server) void {
+        var it = self.conns.valueIterator();
+        while (it.next()) |c| self.freeConn(c.*);
+        self.conns.deinit(self.gpa);
+        for (self.waiters.items) |w| self.gpa.free(w.pattern);
+        self.waiters.deinit(self.gpa);
+        for (self.execs.items) |e| self.cancelExec(e);
+        self.execs.deinit(self.gpa);
+        // Last chance: the processes were SIGKILLed; wait for each.
+        for (self.reaping.items) |e| {
+            reapBlocking(e.pidfd);
+            self.loop.remove(e.pidfd);
+            closeFd(e.pidfd);
+            self.gpa.destroy(e);
+        }
+        self.reaping.deinit(self.gpa);
+        self.loop.deinit();
+    }
+
+    fn log(self: *Server, comptime fmt: []const u8, args: anytype) void {
+        const w = self.opts.log orelse return;
+        w.print("pelican daemon: " ++ fmt ++ "\n", args) catch {};
+        w.flush() catch {};
+    }
+
+    fn newId(self: *Server) u32 {
+        const id = self.next_id;
+        self.next_id +%= 1;
+        if (self.next_id == 0) self.next_id = 1;
+        return id;
+    }
+
+    /// Ask the loop to stop after the current iteration.
+    pub fn requestStop(self: *Server) void {
+        self.stopping = true;
+    }
+
+    /// Run until stopped by a signal or a `shutdown` request.
+    pub fn run(self: *Server) !void {
+        while (!self.stopping) try self.step(-1);
+        self.gracefulStop();
+    }
+
+    /// One loop iteration. `max_wait_ms` caps the wait (-1 = until due work).
+    pub fn step(self: *Server, max_wait_ms: i32) !void {
+        const now = loop_mod.nowMs();
+        var due = self.next_tick;
+        for (self.waiters.items) |w| due = @min(due, w.deadline);
+        var cit = self.conns.valueIterator();
+        while (cit.next()) |c| {
+            if (c.*.partial_since != 0) due = @min(due, c.*.partial_since + self.opts.body_timeout_ms);
+            due = @min(due, self.connDeadline(c.*));
+        }
+        if (self.reaping.items.len > 0) due = @min(due, now + 50);
+        var timeout: i32 = @intCast(std.math.clamp(due - now, 0, 60_000));
+        if (max_wait_ms >= 0) timeout = @min(timeout, max_wait_ms);
+        const ready = try self.loop.wait(timeout);
+        for (ready) |r| self.onReady(r);
+        self.expireWaiters(loop_mod.nowMs());
+        self.expireBodies(loop_mod.nowMs());
+        self.expireConns(loop_mod.nowMs());
+        self.retryReap();
+        if (loop_mod.nowMs() >= self.next_tick) {
+            self.next_tick = loop_mod.nowMs() + self.opts.tick_ms;
+            var ar = std.heap.ArenaAllocator.init(self.gpa);
+            defer ar.deinit();
+            self.backend.tick(ar.allocator());
+        }
+        self.reapClosed();
+    }
+
+    fn onReady(self: *Server, r: loop_mod.Ready) void {
+        const kind: Kind = std.enums.fromInt(Kind, @as(u8, @truncate(r.tag >> 32))) orelse return;
+        const id: u32 = @truncate(r.tag);
+        switch (kind) {
+            .listen => self.acceptAll(),
+            .signal => self.onSignal(),
+            .conn => {
+                const c = self.conns.get(id) orelse return;
+                if (r.writable) self.flush(c);
+                if (r.readable or r.hangup) self.onReadable(c);
+            },
+            .exec_out, .exec_err, .exec_pid => {
+                for (self.execs.items) |e| if (e.id == id) {
+                    self.onExec(e, kind);
+                    break;
+                };
+                if (kind == .exec_pid) self.retryReap();
+            },
+        }
+    }
+
+    // ---- signals ----
+
+    fn onSignal(self: *Server) void {
+        var info: linux.signalfd_siginfo = undefined;
+        while (true) {
+            const n = linux.read(self.opts.signal_fd, std.mem.asBytes(&info), @sizeOf(linux.signalfd_siginfo));
+            if (linux.errno(n) != .SUCCESS or n != @sizeOf(linux.signalfd_siginfo)) return;
+            switch (info.signo) {
+                @intFromEnum(linux.SIG.TERM), @intFromEnum(linux.SIG.INT) => {
+                    self.log("signal {d}: stopping", .{info.signo});
+                    self.stopping = true;
+                },
+                @intFromEnum(linux.SIG.HUP) => {
+                    var ar = std.heap.ArenaAllocator.init(self.gpa);
+                    defer ar.deinit();
+                    switch (self.backend.reload(ar.allocator())) {
+                        .ok => self.log("SIGHUP: config reloaded", .{}),
+                        .fail => |f| self.log("SIGHUP: config reload failed ({s}): {s}", .{ f.code, f.message }),
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    // ---- connections ----
+
+    fn acceptAll(self: *Server) void {
+        var n: usize = 0;
+        while (n < self.opts.max_accepts_per_turn) : (n += 1) {
+            const r = linux.accept4(self.opts.listen_fd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
+            switch (linux.errno(r)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                .AGAIN => return,
+                else => |e| {
+                    self.log("accept failed: {s}", .{@tagName(e)});
+                    return;
+                },
+            }
+            const fd: i32 = @intCast(r);
+            // The connection cap is checked before anything is allocated.
+            if (self.conns.count() >= self.opts.max_conns) {
+                const line = "{\"v\":1,\"id\":0,\"error\":{\"code\":\"busy\",\"message\":\"too many connections\"}}\n";
+                _ = linux.sendto(fd, line, line.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+                _ = linux.close(fd);
+                continue;
+            }
+            self.admit(fd) catch {
+                _ = linux.close(fd);
+            };
+        }
+    }
+
+    const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+    fn admit(self: *Server, fd: i32) !void {
+        var cred: Ucred = undefined;
+        var len: linux.socklen_t = @sizeOf(Ucred);
+        const r = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len);
+        if (linux.errno(r) != .SUCCESS) return error.NoPeerCred;
+        if (self.opts.sndbuf) |sb| _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&sb), @sizeOf(u32));
+        const c = try self.gpa.create(Conn);
+        const now = loop_mod.nowMs();
+        c.* = .{ .id = self.newId(), .fd = fd, .uid = cred.uid, .gid = cred.gid, .opened_ms = now, .last_input_ms = now };
+        errdefer self.gpa.destroy(c);
+        try self.conns.put(self.gpa, c.id, c);
+        errdefer _ = self.conns.remove(c.id);
+        try self.loop.add(fd, tagOf(.conn, c.id), false);
+        if (!self.opts.policy.allows(cred.uid, cred.gid)) {
+            self.log("refused peer uid={d} gid={d} pid={d}", .{ cred.uid, cred.gid, cred.pid });
+            self.sendError(c, 0, protocol.code.permission_denied, "this user may not use the pelican daemon (needs root, the daemon's user, or group pelican)");
+            c.closing = true;
+            self.flush(c);
+            return;
+        }
+    }
+
+    fn freeConn(self: *Server, c: *Conn) void {
+        self.loop.remove(c.fd);
+        _ = linux.close(c.fd);
+        c.inbuf.deinit(self.gpa);
+        c.out.deinit(self.gpa);
+        if (c.raw) |r| {
+            self.gpa.free(r.name);
+            self.gpa.free(r.path);
+        }
+        self.gpa.destroy(c);
+    }
+
+    /// Drop a connection now, with its waiters and execs.
+    fn drop(self: *Server, c: *Conn) void {
+        var i: usize = 0;
+        while (i < self.waiters.items.len) {
+            if (self.waiters.items[i].conn_id == c.id) {
+                self.gpa.free(self.waiters.items[i].pattern);
+                _ = self.waiters.swapRemove(i);
+            } else i += 1;
+        }
+        i = 0;
+        while (i < self.execs.items.len) {
+            const e = self.execs.items[i];
+            if (e.conn_id == c.id) {
+                _ = self.execs.swapRemove(i);
+                self.cancelExec(e);
+            } else i += 1;
+        }
+        _ = self.conns.remove(c.id);
+        self.freeConn(c);
+    }
+
+    fn reapClosed(self: *Server) void {
+        while (true) {
+            var it = self.conns.valueIterator();
+            const victim = while (it.next()) |c| {
+                if (c.*.closing and c.*.out.items.len == 0) break c.*;
+            } else return;
+            self.drop(victim);
+        }
+    }
+
+    /// Live buffered bytes across all connections.
+    fn buffered(self: *Server) usize {
+        var n: usize = 0;
+        var it = self.conns.valueIterator();
+        while (it.next()) |c| n += c.*.inbuf.pending() + c.*.out.items.len;
+        return n;
+    }
+
+    fn expireBodies(self: *Server, now: i64) void {
+        var it = self.conns.valueIterator();
+        while (it.next()) |cp| {
+            const c = cp.*;
+            if (c.partial_since == 0 or c.closing or now - c.partial_since < self.opts.body_timeout_ms) continue;
+            const id: u64 = if (c.raw) |r| r.req_id else 0;
+            self.log("client {d}: request not completed in {d} ms; closing", .{ c.id, self.opts.body_timeout_ms });
+            self.sendError(c, id, protocol.code.timeout, "request line or raw body not completed in time; closing");
+            c.partial_since = 0;
+            c.closing = true;
+        }
+    }
+
+    /// When `c` must be closed for idling or a missing handshake.
+    fn connDeadline(self: *Server, c: *const Conn) i64 {
+        if (c.closing) return std.math.maxInt(i64);
+        if (!c.hello) return c.opened_ms +| self.opts.handshake_timeout_ms;
+        if (self.busyConn(c.id)) return std.math.maxInt(i64);
+        return c.last_input_ms +| self.opts.idle_timeout_ms;
+    }
+
+    /// True while `conn_id` has an await or exec streaming.
+    fn busyConn(self: *Server, conn_id: u32) bool {
+        for (self.waiters.items) |w| if (w.conn_id == conn_id) return true;
+        for (self.execs.items) |e| if (e.conn_id == conn_id) return true;
+        return false;
+    }
+
+    fn expireConns(self: *Server, now: i64) void {
+        var it = self.conns.valueIterator();
+        while (it.next()) |cp| {
+            const c = cp.*;
+            if (now < self.connDeadline(c)) continue;
+            if (!c.hello) {
+                self.log("client {d}: no hello within {d} ms; closing", .{ c.id, self.opts.handshake_timeout_ms });
+                self.sendError(c, 0, protocol.code.timeout, "handshake not completed in time; closing");
+            } else {
+                self.log("client {d}: idle for {d} ms; closing", .{ c.id, self.opts.idle_timeout_ms });
+                self.sendError(c, 0, protocol.code.timeout, "connection idle too long; closing");
+            }
+            c.closing = true;
+        }
+    }
+
+    fn onReadable(self: *Server, c: *Conn) void {
+        var eof = false;
+        var budget: usize = 4 * read_chunk;
+        while (budget > 0 and !c.closing) {
+            if (self.buffered() + read_chunk > self.opts.max_buffered) {
+                self.log("client {d}: daemon buffer budget ({d} bytes) exhausted; closing", .{ c.id, self.opts.max_buffered });
+                // Its unparsed input is dropped; only the error goes out.
+                c.inbuf.deinit(self.gpa);
+                c.inbuf = .{};
+                self.sendError(c, if (c.raw) |r| r.req_id else 0, protocol.code.busy, "daemon is out of buffer space; retry later");
+                c.closing = true;
+                break;
+            }
+            const room = c.inbuf.writable(self.gpa, read_chunk) catch {
+                c.closing = true;
+                break;
+            };
+            const r = linux.read(c.fd, room.ptr, @min(room.len, read_chunk));
+            switch (linux.errno(r)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                .AGAIN => break,
+                else => {
+                    eof = true;
+                    break;
+                },
+            }
+            if (r == 0) {
+                eof = true;
+                break;
+            }
+            c.inbuf.commit(r);
+            c.last_input_ms = loop_mod.nowMs();
+            budget -|= r;
+            self.processInput(c);
+        }
+        self.processInput(c);
+        if (c.inbuf.pending() == 0 and c.raw == null) {
+            c.partial_since = 0;
+            if (c.inbuf.buf.capacity > shrink_above) {
+                c.inbuf.deinit(self.gpa);
+                c.inbuf = .{};
+            }
+        } else if (c.partial_since == 0) c.partial_since = loop_mod.nowMs();
+        if (eof) {
+            // Keep the conn while it has streaming requests or output pending.
+            c.closing = true;
+            if (c.out.items.len == 0) {
+                self.drop(c);
+            }
+        }
+    }
+
+    fn processInput(self: *Server, c: *Conn) void {
+        while (!c.closing) {
+            if (c.raw) |raw| {
+                const body = c.inbuf.takeRaw(raw.len) orelse return;
+                c.raw = null;
+                defer {
+                    self.gpa.free(raw.name);
+                    self.gpa.free(raw.path);
+                }
+                var ar = std.heap.ArenaAllocator.init(self.gpa);
+                defer ar.deinit();
+                c.partial_since = 0;
+                self.finishWrite(c, ar.allocator(), raw.req_id, raw.name, raw.path, body, raw.append);
+                continue;
+            }
+            const line = c.inbuf.nextLine() catch {
+                self.sendError(c, 0, protocol.code.line_too_long, "line exceeds the protocol max_line (1 MiB); send large data with write raw_len");
+                c.closing = true;
+                return;
+            } orelse return;
+            c.partial_since = 0;
+            if (line.len == 0) continue;
+            var ar = std.heap.ArenaAllocator.init(self.gpa);
+            defer ar.deinit();
+            self.onLine(c, ar.allocator(), line);
+        }
+    }
+
+    fn onLine(self: *Server, c: *Conn, arena: std.mem.Allocator, line: []const u8) void {
+        const d = protocol.decodeDetailed(arena, line) catch {
+            self.sendError(c, 0, protocol.code.internal, "out of memory");
+            return;
+        };
+        switch (d) {
+            .fail => |f| {
+                self.sendError(c, f.id, f.code, f.message);
+                if (std.mem.eql(u8, f.code, protocol.code.version_mismatch)) c.closing = true;
+            },
+            .ok => |m| switch (m) {
+                .request => |req| self.onRequest(c, arena, req),
+                else => self.sendError(c, 0, protocol.code.bad_request, "clients send requests only"),
+            },
+        }
+    }
+
+    // ---- output ----
+
+    fn queue(self: *Server, c: *Conn, msg: protocol.Message) void {
+        var aw: std.Io.Writer.Allocating = .fromArrayList(self.gpa, &c.out);
+        protocol.encode(&aw.writer, msg) catch {
+            c.out = aw.toArrayList();
+            c.closing = true;
+            return;
+        };
+        c.out = aw.toArrayList();
+        self.flush(c);
+        // Caps apply to what is left after a flush attempt, so one large
+        // message to a reader that keeps up is fine.
+        if (c.out.items.len > self.opts.max_out or (c.out.items.len > 0 and self.buffered() > self.opts.max_buffered)) {
+            self.log("dropping slow client {d} ({d} bytes queued)", .{ c.id, c.out.items.len });
+            c.out.clearAndFree(self.gpa);
+            c.closing = true;
+            return;
+        }
+        if (c.out.items.len == 0 and c.out.capacity > shrink_above) c.out.clearAndFree(self.gpa);
+    }
+
+    fn flush(self: *Server, c: *Conn) void {
+        var off: usize = 0;
+        while (off < c.out.items.len) {
+            const rest = c.out.items[off..];
+            const r = linux.sendto(c.fd, rest.ptr, rest.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+            switch (linux.errno(r)) {
+                .SUCCESS => off += r,
+                .INTR => continue,
+                .AGAIN => break,
+                else => {
+                    c.out.clearRetainingCapacity();
+                    c.closing = true;
+                    return;
+                },
+            }
+        }
+        if (off > 0) {
+            const left = c.out.items.len - off;
+            std.mem.copyForwards(u8, c.out.items[0..left], c.out.items[off..]);
+            c.out.items.len = left;
+        }
+        const want = c.out.items.len > 0;
+        if (want != c.want_write) {
+            self.loop.modify(c.fd, tagOf(.conn, c.id), want) catch {};
+            c.want_write = want;
+        }
+    }
+
+    fn sendError(self: *Server, c: *Conn, id: u64, code: []const u8, message: []const u8) void {
+        self.queue(c, .{ .response = .{ .id = id, .@"error" = .{ .code = code, .message = message } } });
+    }
+
+    fn sendResult(self: *Server, c: *Conn, id: u64, result: std.json.Value) void {
+        self.queue(c, .{ .response = .{ .id = id, .result = result } });
+    }
+
+    fn sendFail(self: *Server, c: *Conn, id: u64, f: be.ErrorBody) void {
+        self.sendError(c, id, f.code, f.message);
+    }
+
+    // ---- requests ----
+
+    fn onRequest(self: *Server, c: *Conn, arena: std.mem.Allocator, req: protocol.Request) void {
+        if (!c.hello and req.method != .hello) {
+            self.sendError(c, req.id, protocol.code.handshake_required, "send a hello request with your protocol version first");
+            return;
+        }
+        if (self.stopping) {
+            self.sendError(c, req.id, protocol.code.shutting_down, "daemon is shutting down");
+            return;
+        }
+        if (self.inFlight(c.id, req.id)) {
+            // Answering on that id would mix two streams: a protocol
+            // violation, reported at connection level (id 0), then closed.
+            const msg = std.fmt.allocPrint(arena, "request id {d} is already in flight on this connection; closing", .{req.id}) catch "duplicate request id; closing";
+            self.log("client {d}: duplicate in-flight id {d}; closing", .{ c.id, req.id });
+            self.sendError(c, 0, protocol.code.bad_request, msg);
+            c.closing = true;
+            return;
+        }
+        self.serve(c, arena, req) catch {
+            self.sendError(c, req.id, protocol.code.internal, "out of memory");
+        };
+    }
+
+    /// True if `id` names an await or exec still streaming on `conn_id`.
+    fn inFlight(self: *Server, conn_id: u32, id: u64) bool {
+        for (self.waiters.items) |w| if (w.conn_id == conn_id and w.req_id == id) return true;
+        for (self.execs.items) |e| if (e.conn_id == conn_id and e.req_id == id) return true;
+        return false;
+    }
+
+    fn countFor(self: *Server, conn_id: u32) struct { waiters: usize, execs: usize } {
+        var w: usize = 0;
+        var e: usize = 0;
+        for (self.waiters.items) |x| w += @intFromBool(x.conn_id == conn_id);
+        for (self.execs.items) |x| e += @intFromBool(x.conn_id == conn_id);
+        return .{ .waiters = w, .execs = e };
+    }
+
+    fn requireName(self: *Server, c: *Conn, req: protocol.Request) ?[]const u8 {
+        const n = protocol.getStr(req.params, "name") orelse {
+            self.sendError(c, req.id, protocol.code.bad_params, "params.name (instance name) is required");
+            return null;
+        };
+        return n;
+    }
+
+    fn serve(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request) error{OutOfMemory}!void {
+        const p = req.params;
+        switch (req.method) {
+            .hello => {
+                const want = protocol.getU64(p, "version") orelse protocol.version;
+                if (want != protocol.version) {
+                    self.sendError(c, req.id, protocol.code.version_mismatch, try std.fmt.allocPrint(a, "client speaks protocol v{d}, daemon speaks v{d}; use matching pelican client and daemon versions", .{ want, protocol.version }));
+                    c.closing = true;
+                    return;
+                }
+                c.hello = true;
+                var o = Obj.init(a);
+                try o.str(a, "server", "pelican " ++ cli_version);
+                try o.int(a, "version", protocol.version);
+                try o.int(a, "max_line", protocol.max_line);
+                try o.int(a, "max_data", protocol.max_data);
+                try o.int(a, "max_raw", protocol.max_raw);
+                self.sendResult(c, req.id, o.value());
+            },
+            .ping => {
+                var o = Obj.init(a);
+                try o.boolean(a, "pong", true);
+                try o.int(a, "uptime_ms", loop_mod.nowMs() - self.started_ms);
+                self.sendResult(c, req.id, o.value());
+            },
+            .shutdown => {
+                var o = Obj.init(a);
+                try o.boolean(a, "stopping", true);
+                self.sendResult(c, req.id, o.value());
+                self.log("shutdown requested by client", .{});
+                self.stopping = true;
+            },
+            .status => switch (self.backend.status(a)) {
+                .fail => |f| self.sendFail(c, req.id, f),
+                .ok => |s| {
+                    var d = Obj.init(a);
+                    try d.int(a, "pid", linux.getpid());
+                    try d.str(a, "version", cli_version);
+                    try d.int(a, "uptime_ms", loop_mod.nowMs() - self.started_ms);
+                    try d.str(a, "socket", self.opts.socket_path);
+                    try d.int(a, "connections", self.conns.count());
+                    try d.int(a, "waiters", self.waiters.items.len);
+                    var o = Obj.init(a);
+                    try o.put(a, "daemon", d.value());
+                    try o.str(a, "mode", s.mode);
+                    try o.str(a, "rung", s.rung);
+                    try o.int(a, "budget", s.budget);
+                    try o.int(a, "used", s.used);
+                    try o.int(a, "active", s.active);
+                    try o.int(a, "total", s.total);
+                    try o.str(a, "data_dir", s.data_dir);
+                    var deg = std.json.Array.init(a);
+                    for (s.degraded) |x| try deg.append(.{ .string = x });
+                    try o.put(a, "degraded", .{ .array = deg });
+                    self.sendResult(c, req.id, o.value());
+                },
+            },
+            .list => switch (self.backend.list(a)) {
+                .fail => |f| self.sendFail(c, req.id, f),
+                .ok => |rows| {
+                    var arr = std.json.Array.init(a);
+                    for (rows) |r| try arr.append(try rowJson(a, r));
+                    var o = Obj.init(a);
+                    try o.put(a, "instances", .{ .array = arr });
+                    self.sendResult(c, req.id, o.value());
+                },
+            },
+            .config_reload => switch (self.backend.reload(a)) {
+                .fail => |f| self.sendFail(c, req.id, f),
+                .ok => {
+                    var o = Obj.init(a);
+                    try o.boolean(a, "reloaded", true);
+                    self.sendResult(c, req.id, o.value());
+                },
+            },
+            .spawn => {
+                const name = self.requireName(c, req) orelse return;
+                const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
+                const cw = protocol.getU64(p, "cpu_weight");
+                if (cw) |w| if (w < 1 or w > 10000) return self.sendError(c, req.id, protocol.code.bad_params, "cpu_weight must be 1..10000");
+                const spec: be.SpawnSpec = .{
+                    .name = name,
+                    .image = protocol.getStr(p, "image") orelse "",
+                    .memory_max = protocol.getU64(p, "memory_max"),
+                    .cpu_weight = if (cw) |w| @intCast(w) else null,
+                    .argv = argv,
+                    .caller = .{ .uid = c.uid, .gid = c.gid },
+                };
+                switch (self.backend.spawn(a, spec)) {
+                    .fail => |f| self.sendFail(c, req.id, f),
+                    .ok => |row| self.sendResult(c, req.id, try rowJson(a, row)),
+                }
+            },
+            .checkpoint, .hibernate, .@"resume", .destroy => {
+                const name = self.requireName(c, req) orelse return;
+                const op: be.Lifecycle = switch (req.method) {
+                    .checkpoint => .checkpoint,
+                    .hibernate => .hibernate,
+                    .@"resume" => .@"resume",
+                    else => .destroy,
+                };
+                switch (self.backend.lifecycle(a, name, op)) {
+                    .fail => |f| self.sendFail(c, req.id, f),
+                    .ok => |state| {
+                        var o = Obj.init(a);
+                        try o.str(a, "name", name);
+                        try o.str(a, "state", state);
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .read => {
+                const name = self.requireName(c, req) orelse return;
+                const path = protocol.getStr(p, "path") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.path is required");
+                const offset = protocol.getU64(p, "offset") orelse 0;
+                const len = @min(protocol.getU64(p, "length") orelse protocol.max_data, protocol.max_data);
+                switch (self.backend.read(a, name, path, offset, @intCast(len))) {
+                    .fail => |f| self.sendFail(c, req.id, f),
+                    .ok => |r| {
+                        var o = Obj.init(a);
+                        try o.str(a, "data", try protocol.encodeBase64(a, r.data));
+                        try o.int(a, "offset", offset);
+                        try o.int(a, "length", r.data.len);
+                        try o.int(a, "size", r.size);
+                        try o.boolean(a, "eof", r.eof);
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .write => {
+                const name = self.requireName(c, req) orelse return;
+                const path = protocol.getStr(p, "path") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.path is required");
+                const append = protocol.getBool(p, "append") orelse false;
+                if (protocol.getU64(p, "raw_len")) |n| {
+                    if (n > protocol.max_raw) {
+                        // Cannot skip the body safely: answer and close.
+                        self.sendError(c, req.id, protocol.code.too_large, "raw_len exceeds max_raw (16 MiB)");
+                        c.closing = true;
+                        return;
+                    }
+                    c.raw = .{
+                        .req_id = req.id,
+                        .name = try self.gpa.dupe(u8, name),
+                        .path = try self.gpa.dupe(u8, path),
+                        .len = @intCast(n),
+                        .append = append,
+                    };
+                    return;
+                }
+                const b64 = protocol.getStr(p, "data") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.data (base64) or params.raw_len is required");
+                const data = protocol.decodeBase64(a, b64) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return self.sendError(c, req.id, protocol.code.bad_params, "params.data is not valid base64"),
+                };
+                self.finishWrite(c, a, req.id, name, path, data, append);
+            },
+            .emit => {
+                const topic = protocol.getStr(p, "topic") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.topic is required");
+                if (!protocol.validTopic(topic, false)) return self.sendError(c, req.id, protocol.code.bad_params, "topic must be 1..127 chars of [A-Za-z0-9._-]");
+                const source = protocol.getStr(p, "source") orelse "";
+                const payload = protocol.getField(p, "payload");
+                switch (self.backend.emit(a, topic, source, payload)) {
+                    .fail => |f| self.sendFail(c, req.id, f),
+                    .ok => |r| {
+                        self.emitted += 1;
+                        const seq = if (r.seq != 0) r.seq else self.emitted;
+                        const delivered = self.deliver(topic, source, seq, payload);
+                        var o = Obj.init(a);
+                        try o.int(a, "seq", seq);
+                        try o.boolean(a, "durable", r.durable);
+                        try o.int(a, "delivered", delivered);
+                        try o.int(a, "actions", r.actions);
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .await => {
+                const topic = protocol.getStr(p, "topic") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.topic is required");
+                if (!protocol.validTopic(topic, true)) return self.sendError(c, req.id, protocol.code.bad_params, "topic must be 1..127 chars of [A-Za-z0-9._-], optional trailing *");
+                const timeout = protocol.getU64(p, "timeout_ms");
+                const count = protocol.getU64(p, "count") orelse 1;
+                if (self.countFor(c.id).waiters >= self.opts.max_waiters_per_conn)
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many open awaits on this connection (max {d})", .{self.opts.max_waiters_per_conn}));
+                if (self.waiters.items.len >= self.opts.max_waiters)
+                    return self.sendError(c, req.id, protocol.code.busy, try std.fmt.allocPrint(a, "daemon has too many open awaits (max {d}); retry later", .{self.opts.max_waiters}));
+                try self.waiters.append(self.gpa, .{
+                    .conn_id = c.id,
+                    .req_id = req.id,
+                    .pattern = try self.gpa.dupe(u8, topic),
+                    .deadline = if (timeout) |t| loop_mod.nowMs() +| @as(i64, @intCast(@min(t, 365 * 24 * 3600 * 1000))) else std.math.maxInt(i64),
+                    .remaining = @intCast(@min(count, std.math.maxInt(u32))),
+                });
+            },
+            .exec => {
+                const name = self.requireName(c, req) orelse return;
+                const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
+                if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
+                if (self.countFor(c.id).execs >= self.opts.max_execs_per_conn)
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs on this connection (max {d})", .{self.opts.max_execs_per_conn}));
+                switch (self.backend.exec(a, .{ .uid = c.uid, .gid = c.gid }, name, argv)) {
+                    .fail => |f| self.sendFail(c, req.id, f),
+                    .ok => |h| self.startExec(c, req.id, h),
+                }
+            },
+        }
+    }
+
+    fn finishWrite(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, path: []const u8, data: []const u8, append: bool) void {
+        switch (self.backend.write(a, name, path, data, append)) {
+            .fail => |f| self.sendFail(c, id, f),
+            .ok => |n| {
+                var o = Obj.init(a);
+                o.int(a, "written", n) catch return self.sendError(c, id, protocol.code.internal, "out of memory");
+                self.sendResult(c, id, o.value());
+            },
+        }
+    }
+
+    // ---- await / emit ----
+
+    fn deliver(self: *Server, topic: []const u8, source: []const u8, seq: u64, payload: ?std.json.Value) u32 {
+        var n: u32 = 0;
+        var i: usize = 0;
+        while (i < self.waiters.items.len) {
+            const w = &self.waiters.items[i];
+            if (!protocol.topicMatches(w.pattern, topic)) {
+                i += 1;
+                continue;
+            }
+            const c = self.conns.get(w.conn_id) orelse {
+                i += 1;
+                continue;
+            };
+            self.queue(c, .{ .event = .{ .id = w.req_id, .topic = topic, .source = source, .seq = seq, .payload = payload } });
+            n += 1;
+            w.delivered += 1;
+            if (w.remaining != 0 and w.delivered >= w.remaining) {
+                self.finishWaiter(c, w.*, false);
+                self.gpa.free(w.pattern);
+                _ = self.waiters.swapRemove(i);
+            } else i += 1;
+        }
+        return n;
+    }
+
+    fn finishWaiter(self: *Server, c: *Conn, w: Waiter, timed_out: bool) void {
+        var buf: [256]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        const a = fba.allocator();
+        var o = Obj.init(a);
+        o.int(a, "events", w.delivered) catch {};
+        o.boolean(a, "timed_out", timed_out) catch {};
+        self.sendResult(c, w.req_id, o.value());
+    }
+
+    fn expireWaiters(self: *Server, now: i64) void {
+        var i: usize = 0;
+        while (i < self.waiters.items.len) {
+            const w = self.waiters.items[i];
+            if (w.deadline <= now) {
+                if (self.conns.get(w.conn_id)) |c| self.finishWaiter(c, w, true);
+                self.gpa.free(w.pattern);
+                _ = self.waiters.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
+    // ---- exec ----
+
+    fn startExec(self: *Server, c: *Conn, req_id: u64, h: be.ExecHandle) void {
+        const e = self.gpa.create(Exec) catch {
+            killReapClose(h);
+            return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
+        };
+        e.* = .{ .id = self.newId(), .conn_id = c.id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd };
+        self.execs.append(self.gpa, e) catch {
+            self.gpa.destroy(e);
+            killReapClose(h);
+            return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
+        };
+        if (!self.watchExec(e)) {
+            // Roll back: unregister, kill, reap, report.
+            _ = self.execs.pop();
+            for ([_]i32{ e.out_fd, e.err_fd, e.pidfd }) |fd| if (fd >= 0) self.loop.remove(fd);
+            self.gpa.destroy(e);
+            killReapClose(h);
+            return self.sendError(c, req_id, protocol.code.internal, "cannot watch the process; killed");
+        }
+    }
+
+    fn watchExec(self: *Server, e: *Exec) bool {
+        if (self.fail_watch) return false;
+        if (e.out_fd >= 0) self.loop.add(e.out_fd, tagOf(.exec_out, e.id), false) catch return false;
+        if (e.err_fd >= 0) self.loop.add(e.err_fd, tagOf(.exec_err, e.id), false) catch return false;
+        self.loop.add(e.pidfd, tagOf(.exec_pid, e.id), false) catch return false;
+        return true;
+    }
+
+    /// Stop an exec whose client is gone or the daemon is stopping: kill
+    /// via the pidfd, close its pipes, and keep the pidfd until reaped.
+    fn cancelExec(self: *Server, e: *Exec) void {
+        for ([_]*i32{ &e.out_fd, &e.err_fd }) |fd| if (fd.* >= 0) {
+            self.loop.remove(fd.*);
+            closeFd(fd.*);
+            fd.* = -1;
+        };
+        if (e.pidfd < 0) return self.gpa.destroy(e);
+        if (!e.exited) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+        if (e.exited or tryReap(e.pidfd) != .pending) {
+            self.loop.remove(e.pidfd);
+            closeFd(e.pidfd);
+            return self.gpa.destroy(e);
+        }
+        self.reaping.append(self.gpa, e) catch {
+            // No room to track it: wait now (SIGKILL is already sent).
+            reapBlocking(e.pidfd);
+            self.loop.remove(e.pidfd);
+            closeFd(e.pidfd);
+            self.gpa.destroy(e);
+        };
+    }
+
+    /// Non-blocking waitid on every killed exec; frees those reaped.
+    fn retryReap(self: *Server) void {
+        var i: usize = 0;
+        while (i < self.reaping.items.len) {
+            const e = self.reaping.items[i];
+            if (tryReap(e.pidfd) == .pending) {
+                i += 1;
+                continue;
+            }
+            _ = self.reaping.swapRemove(i);
+            self.loop.remove(e.pidfd);
+            closeFd(e.pidfd);
+            self.gpa.destroy(e);
+        }
+    }
+
+    /// Execs being reaped (tests).
+    pub fn reapingCount(self: *const Server) usize {
+        return self.reaping.items.len;
+    }
+
+    /// Free a finished exec (exited and reaped, pipes at EOF).
+    fn freeExec(self: *Server, e: *Exec) void {
+        for ([_]*i32{ &e.out_fd, &e.err_fd, &e.pidfd }) |fd| if (fd.* >= 0) {
+            self.loop.remove(fd.*);
+            _ = linux.close(fd.*);
+            fd.* = -1;
+        };
+        self.gpa.destroy(e);
+    }
+
+    fn onExec(self: *Server, e: *Exec, kind: Kind) void {
+        const c = self.conns.get(e.conn_id);
+        switch (kind) {
+            .exec_out, .exec_err => {
+                const fdp = if (kind == .exec_out) &e.out_fd else &e.err_fd;
+                if (fdp.* < 0) return;
+                var buf: [read_chunk]u8 = undefined;
+                const r = linux.read(fdp.*, &buf, buf.len);
+                const err = linux.errno(r);
+                if (err == .AGAIN or err == .INTR) return;
+                if (err != .SUCCESS or r == 0) {
+                    self.loop.remove(fdp.*);
+                    _ = linux.close(fdp.*);
+                    fdp.* = -1;
+                } else if (c) |conn| {
+                    self.queue(conn, .{ .chunk = .{ .id = e.req_id, .stream = if (kind == .exec_out) .stdout else .stderr, .data = buf[0..r] } });
+                }
+            },
+            .exec_pid => {
+                var info: linux.siginfo_t = undefined;
+                @memset(std.mem.asBytes(&info), 0);
+                const r = linux.waitid(.PIDFD, e.pidfd, &info, linux.W.EXITED | linux.W.NOHANG, null);
+                if (linux.errno(r) == .INTR) return; // retried on the next readiness
+                if (linux.errno(r) == .SUCCESS and info.fields.common.first.piduid.pid == 0) return; // not yet
+                e.exited = true;
+                e.wait_errno = linux.errno(r);
+                if (linux.errno(r) == .SUCCESS) {
+                    const st = info.fields.common.second.sigchld.status;
+                    switch (info.code) {
+                        @intFromEnum(linux.CLD.EXITED) => e.exit_code = st,
+                        else => {
+                            e.signal = st;
+                            e.exit_code = 128 + st;
+                        },
+                    }
+                }
+                self.loop.remove(e.pidfd);
+            },
+            else => {},
+        }
+        if (e.exited and e.out_fd < 0 and e.err_fd < 0) {
+            if (c) |conn| {
+                if (e.wait_errno != .SUCCESS) {
+                    var mb: [128]u8 = undefined;
+                    const msg = std.fmt.bufPrint(&mb, "exec: could not collect the exit status ({s})", .{@tagName(e.wait_errno)}) catch "exec: could not collect the exit status";
+                    self.sendError(conn, e.req_id, protocol.code.internal, msg);
+                } else {
+                    var buf: [256]u8 = undefined;
+                    var fba = std.heap.FixedBufferAllocator.init(&buf);
+                    const a = fba.allocator();
+                    var o = Obj.init(a);
+                    o.int(a, "exit_code", e.exit_code) catch {};
+                    if (e.signal != 0) o.int(a, "signal", e.signal) catch {};
+                    self.sendResult(conn, e.req_id, o.value());
+                }
+            }
+            for (self.execs.items, 0..) |x, i| if (x == e) {
+                _ = self.execs.swapRemove(i);
+                break;
+            };
+            self.freeExec(e);
+        }
+    }
+
+    // ---- stop ----
+
+    fn gracefulStop(self: *Server) void {
+        self.log("stopping: checkpointing and stopping instances", .{});
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        self.backend.shutdown(ar.allocator());
+        for (self.waiters.items) |w| {
+            if (self.conns.get(w.conn_id)) |c| self.sendError(c, w.req_id, protocol.code.shutting_down, "daemon is shutting down");
+            self.gpa.free(w.pattern);
+        }
+        self.waiters.clearRetainingCapacity();
+        for (self.execs.items) |e| {
+            if (self.conns.get(e.conn_id)) |c| self.sendError(c, e.req_id, protocol.code.shutting_down, "daemon is shutting down; process killed");
+            self.cancelExec(e);
+        }
+        self.execs.clearRetainingCapacity();
+        // Best effort: give clients up to ~200 ms to take their last lines.
+        const until = loop_mod.nowMs() + 200;
+        while (loop_mod.nowMs() < until) {
+            var pending = false;
+            var it = self.conns.valueIterator();
+            while (it.next()) |c| if (c.*.out.items.len > 0) {
+                pending = true;
+            };
+            if (!pending) break;
+            const ready = self.loop.wait(20) catch break;
+            for (ready) |r| {
+                const kind: Kind = std.enums.fromInt(Kind, @as(u8, @truncate(r.tag >> 32))) orelse continue;
+                if (kind != .conn or !r.writable) continue;
+                if (self.conns.get(@truncate(r.tag))) |c| self.flush(c);
+            }
+        }
+        self.log("stopped", .{});
+    }
+};
+
+fn closeFd(fd: i32) void {
+    if (fd >= 0) _ = linux.close(fd);
+}
+
+const Reap = enum { reaped, pending, failed };
+
+/// waitid(P_PIDFD, WNOHANG). `failed` (e.g. ECHILD) also ends tracking.
+fn tryReap(pidfd: i32) Reap {
+    var info: linux.siginfo_t = undefined;
+    @memset(std.mem.asBytes(&info), 0);
+    const r = linux.waitid(.PIDFD, pidfd, &info, linux.W.EXITED | linux.W.NOHANG, null);
+    return switch (linux.errno(r)) {
+        .SUCCESS => if (info.fields.common.first.piduid.pid == 0) .pending else .reaped,
+        .INTR => .pending,
+        else => .failed,
+    };
+}
+
+/// Blocking waitid; only after SIGKILL, so it returns promptly.
+fn reapBlocking(pidfd: i32) void {
+    var info: linux.siginfo_t = undefined;
+    while (true) {
+        const r = linux.waitid(.PIDFD, pidfd, &info, linux.W.EXITED, null);
+        if (linux.errno(r) != .INTR) return;
+    }
+}
+
+/// Kill, reap, and close an exec the server could not take on.
+fn killReapClose(h: be.ExecHandle) void {
+    if (h.pidfd >= 0) {
+        _ = linux.pidfd_send_signal(h.pidfd, .KILL, null, 0);
+        reapBlocking(h.pidfd);
+    }
+    closeFd(h.stdout_fd);
+    closeFd(h.stderr_fd);
+    closeFd(h.pidfd);
+}
+
+fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
+    var o = Obj.init(a);
+    try o.str(a, "name", r.name);
+    try o.str(a, "state", r.state);
+    try o.str(a, "image", r.image);
+    try o.int(a, "memory_current", r.memory_current);
+    try o.int(a, "memory_max", r.memory_max);
+    try o.int(a, "last_active_ms", r.last_active_ms);
+    return o.value();
+}
+
+test "peer policy" {
+    const p: PeerPolicy = .{ .euid = 1000, .gid = 50, .uids = &.{1234} };
+    try std.testing.expect(p.allows(0, 0));
+    try std.testing.expect(p.allows(1000, 1000));
+    try std.testing.expect(p.allows(77, 50));
+    try std.testing.expect(p.allows(1234, 9));
+    try std.testing.expect(!p.allows(65534, 65534));
+}

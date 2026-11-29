@@ -1,57 +1,936 @@
 //! client: connects to the daemon socket, sends one protocol Request per CLI
 //! primitive, prints the Response. Owns argv -> params for each Method.
 const std = @import("std");
+const linux = std.os.linux;
 const Ctx = @import("../ctx.zig").Ctx;
 const protocol = @import("../protocol/root.zig");
+const platform = @import("../platform/root.zig");
+const cli_version = @import("../cli/root.zig").version;
 
 pub const Client = struct {
     io: std.Io,
     next_id: u64 = 1,
+    fd: i32 = -1,
+    lb: protocol.LineBuffer = .{},
+    /// Owns the line buffer.
+    buf_gpa: std.mem.Allocator = std.heap.page_allocator,
+    /// Last error the daemon sent (code + message), copied here.
+    err_code: [32]u8 = undefined,
+    err_code_len: usize = 0,
+    err_msg: [512]u8 = undefined,
+    err_msg_len: usize = 0,
+    /// Ids sent and not yet answered.
+    pending: std.ArrayList(u64) = .empty,
+    /// Lines that arrived for another pending id while waiting on one id;
+    /// handed out when that id is waited on (replies may come out of order).
+    stash: std.ArrayList(Stashed) = .empty,
+    stash_bytes: usize = 0,
 
-    pub const Error = error{ NotImplemented, DaemonNotRunning, OutOfMemory } || protocol.Error;
+    const Stashed = struct { id: u64, line: []u8 };
+    const max_stash_bytes: usize = 16 << 20;
 
-    /// Connect to `socket_path`. Stub.
+    pub const Error = error{ NotImplemented, DaemonNotRunning, OutOfMemory, PermissionDenied, ConnectionClosed, DaemonError, UntrustedDaemon } || protocol.Error;
+
+    /// Connect to `socket_path` and do the version handshake.
     pub fn connect(io: std.Io, socket_path: []const u8) Error!Client {
-        _ = io;
-        _ = socket_path;
-        return error.NotImplemented;
+        var c: Client = .{ .io = io };
+        c.fd = connectUnix(socket_path) catch |e| return switch (e) {
+            error.AccessDenied => error.PermissionDenied,
+            error.UntrustedDaemon => error.UntrustedDaemon,
+            else => error.DaemonNotRunning,
+        };
+        errdefer c.close();
+        var ab: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&ab);
+        const a = fba.allocator();
+        var p = protocol.Obj.init(a);
+        try p.int(a, "version", protocol.version);
+        try p.str(a, "client", "pelican " ++ cli_version);
+        const r = try c.call(a, .hello, p.value());
+        if (r.@"error") |e| {
+            if (std.mem.eql(u8, e.code, protocol.code.version_mismatch)) return error.VersionMismatch;
+            if (std.mem.eql(u8, e.code, protocol.code.permission_denied)) return error.PermissionDenied;
+            return error.DaemonError;
+        }
+        return c;
     }
 
-    /// Send one request, wait for its response. Stub.
+    /// Send one request, wait for its response. Streamed events and chunks
+    /// for it are skipped; use `callStream` to see them.
     pub fn call(self: *Client, arena: std.mem.Allocator, method: protocol.Method, params: ?std.json.Value) Error!protocol.Response {
-        _ = self;
-        _ = arena;
-        _ = method;
-        _ = params;
-        return error.NotImplemented;
+        return self.callStream(arena, method, params, null, struct {
+            fn f(_: ?*anyopaque, _: protocol.Message) void {}
+        }.f);
+    }
+
+    pub const Handler = *const fn (ctx: ?*anyopaque, msg: protocol.Message) void;
+
+    /// Like `call`, handing every event/chunk for this request to `on`.
+    pub fn callStream(self: *Client, arena: std.mem.Allocator, method: protocol.Method, params: ?std.json.Value, hctx: ?*anyopaque, on: Handler) Error!protocol.Response {
+        const id = try self.send(arena, method, params);
+        return self.wait(arena, id, hctx, on);
+    }
+
+    pub fn send(self: *Client, arena: std.mem.Allocator, method: protocol.Method, params: ?std.json.Value) Error!u64 {
+        const id = self.next_id;
+        self.next_id += 1;
+        const line = try protocol.encodeAlloc(arena, .{ .request = .{ .id = id, .method = method, .params = params } });
+        if (line.len > protocol.max_line) return error.LineTooLong;
+        try self.pending.append(self.buf_gpa, id);
+        try self.sendBytes(line);
+        return id;
+    }
+
+    pub fn sendBytes(self: *Client, bytes: []const u8) Error!void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const r = linux.sendto(self.fd, bytes[off..].ptr, bytes.len - off, linux.MSG.NOSIGNAL, null, 0);
+            switch (linux.errno(r)) {
+                .SUCCESS => off += r,
+                .INTR => continue,
+                else => return error.ConnectionClosed,
+            }
+        }
+    }
+
+    /// Read until the response to `id`. Messages for other pending ids are
+    /// kept for their own `wait`, not dropped.
+    pub fn wait(self: *Client, arena: std.mem.Allocator, id: u64, hctx: ?*anyopaque, on: Handler) Error!protocol.Response {
+        // Stashed lines for this id first, in arrival order.
+        var i: usize = 0;
+        while (i < self.stash.items.len) {
+            if (self.stash.items[i].id != id) {
+                i += 1;
+                continue;
+            }
+            const st = self.stash.orderedRemove(i);
+            self.stash_bytes -= st.line.len;
+            const line = arena.dupe(u8, st.line) catch |e| {
+                self.buf_gpa.free(st.line);
+                return e;
+            };
+            self.buf_gpa.free(st.line);
+            if (self.handle(try self.decodeLine(arena, line), id, hctx, on)) |r| return r;
+        }
+        while (true) {
+            const line = try arena.dupe(u8, try self.recvLine());
+            const m = try self.decodeLine(arena, line);
+            const mid = msgId(m);
+            if (mid != id and mid != 0 and std.mem.indexOfScalar(u64, self.pending.items, mid) != null) {
+                if (self.stash_bytes + line.len > max_stash_bytes) return error.LineTooLong;
+                const copy = try self.buf_gpa.dupe(u8, line);
+                self.stash.append(self.buf_gpa, .{ .id = mid, .line = copy }) catch |e| {
+                    self.buf_gpa.free(copy);
+                    return e;
+                };
+                self.stash_bytes += copy.len;
+                continue;
+            }
+            if (self.handle(m, id, hctx, on)) |r| return r;
+        }
+    }
+
+    fn msgId(m: protocol.Message) u64 {
+        return switch (m) {
+            .response => |r| r.id,
+            .event => |e| e.id,
+            .chunk => |c| c.id,
+            .request => 0,
+        };
+    }
+
+    /// The response that ends `wait(id)`, or null after passing a stream
+    /// message to `on`.
+    fn handle(self: *Client, m: protocol.Message, id: u64, hctx: ?*anyopaque, on: Handler) ?protocol.Response {
+        switch (m) {
+            .response => |r| {
+                if (r.@"error") |e| self.keepError(e);
+                // id 0 = connection-level error (e.g. permission denied).
+                if (r.id == id or r.id == 0) {
+                    if (std.mem.indexOfScalar(u64, self.pending.items, r.id)) |k| _ = self.pending.swapRemove(k);
+                    return r;
+                }
+            },
+            .event => |e| if (e.id == id) on(hctx, m),
+            .chunk => |c| if (c.id == id) on(hctx, m),
+            .request => {},
+        }
+        return null;
+    }
+
+    fn keepError(self: *Client, e: protocol.ErrorBody) void {
+        self.err_code_len = @min(e.code.len, self.err_code.len);
+        @memcpy(self.err_code[0..self.err_code_len], e.code[0..self.err_code_len]);
+        self.err_msg_len = @min(e.message.len, self.err_msg.len);
+        @memcpy(self.err_msg[0..self.err_msg_len], e.message[0..self.err_msg_len]);
+    }
+
+    pub fn lastError(self: *const Client) protocol.ErrorBody {
+        return .{ .code = self.err_code[0..self.err_code_len], .message = self.err_msg[0..self.err_msg_len] };
+    }
+
+    fn decodeLine(self: *Client, arena: std.mem.Allocator, line: []const u8) Error!protocol.Message {
+        const d = try protocol.decodeDetailed(arena, line);
+        switch (d) {
+            .ok => |m| return m,
+            .fail => |f| {
+                self.keepError(.{ .code = f.code, .message = f.message });
+                return if (std.mem.eql(u8, f.code, protocol.code.version_mismatch)) error.VersionMismatch else error.BadMessage;
+            },
+        }
+    }
+
+    /// Next line from the socket; valid until the next read.
+    fn recvLine(self: *Client) Error![]const u8 {
+        while (true) {
+            if (self.lb.nextLine() catch return error.LineTooLong) |line| return line;
+            const room = try self.lb.writable(self.buf_gpa, 64 * 1024);
+            const r = linux.read(self.fd, room.ptr, room.len);
+            switch (linux.errno(r)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return error.ConnectionClosed,
+            }
+            if (r == 0) return error.ConnectionClosed;
+            self.lb.commit(r);
+        }
     }
 
     pub fn close(self: *Client) void {
-        _ = self;
+        if (self.fd >= 0) _ = linux.close(self.fd);
+        self.fd = -1;
+        self.lb.deinit(self.buf_gpa);
+        self.lb = .{};
+        for (self.stash.items) |st| self.buf_gpa.free(st.line);
+        self.stash.deinit(self.buf_gpa);
+        self.stash_bytes = 0;
+        self.pending.deinit(self.buf_gpa);
     }
 };
 
-/// Build `params` for `method` from CLI args. Stub.
+fn connectUnix(path: []const u8) !i32 {
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    if (path.len >= addr.path.len) return error.NameTooLong;
+    @memcpy(addr.path[0..path.len], path);
+    const r = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(r) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(r);
+    const c = linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un));
+    switch (linux.errno(c)) {
+        .SUCCESS => {
+            // Nothing is sent before the server proves it is root or us.
+            const uid = peerUid(fd) orelse {
+                _ = linux.close(fd);
+                return error.UntrustedDaemon;
+            };
+            if (!peerTrusted(uid, linux.geteuid())) {
+                _ = linux.close(fd);
+                return error.UntrustedDaemon;
+            }
+            return fd;
+        },
+        .ACCES, .PERM => {
+            _ = linux.close(fd);
+            return error.AccessDenied;
+        },
+        else => {
+            _ = linux.close(fd);
+            return error.ConnectFailed;
+        },
+    }
+}
+
+const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+/// uid of the process on the other end of a connected unix socket.
+pub fn peerUid(fd: i32) ?u32 {
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    const r = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len);
+    if (linux.errno(r) != .SUCCESS or len != @sizeOf(Ucred)) return null;
+    return cred.uid;
+}
+
+/// A daemon is trusted only if it runs as root or as the client's own euid.
+pub fn peerTrusted(server_uid: u32, my_euid: u32) bool {
+    return server_uid == 0 or server_uid == my_euid;
+}
+
+/// Socket to use: $PELICAN_SOCKET, else $PELICAN_RUN_DIR/pelican.sock, else
+/// the platform path for this user's mode. Rootless users fall back to the
+/// system socket when they have no daemon of their own.
+pub fn socketCandidates(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ![]const []const u8 {
+    if (nonEmpty(env.get("PELICAN_SOCKET"))) |s| return arena.dupe([]const u8, &.{s});
+    if (nonEmpty(env.get("PELICAN_RUN_DIR"))) |d| return arena.dupe([]const u8, &.{try std.fs.path.join(arena, &.{ d, platform.socket_name })});
+    const mode = platform.detectMode();
+    const own = (try platform.resolvePaths(arena, mode, env)).socket;
+    if (mode == .root) return arena.dupe([]const u8, &.{own});
+    const sys = (try platform.resolvePaths(arena, .root, env)).socket;
+    return arena.dupe([]const u8, &.{ own, sys });
+}
+
+fn nonEmpty(s: ?[]const u8) ?[]const u8 {
+    const v = s orelse return null;
+    return if (v.len == 0) null else v;
+}
+
+// ---- argument parsing ----
+
+pub const ArgError = error{ NotImplemented, OutOfMemory, BadArgs };
+
+/// "256MiB", "1G", "512k", "1.5GiB", "1048576" -> bytes.
+pub fn parseSize(s: []const u8) ?u64 {
+    if (s.len == 0) return null;
+    var end: usize = 0;
+    while (end < s.len and (std.ascii.isDigit(s[end]) or s[end] == '.')) end += 1;
+    if (end == 0) return null;
+    const num = std.fmt.parseFloat(f64, s[0..end]) catch return null;
+    var ub: [8]u8 = undefined;
+    const rest = s[end..];
+    if (rest.len > ub.len) return null;
+    const u = std.ascii.lowerString(&ub, rest);
+    const mult: f64 = if (u.len == 0 or std.mem.eql(u8, u, "b"))
+        1
+    else if (std.mem.eql(u8, u, "k") or std.mem.eql(u8, u, "kb") or std.mem.eql(u8, u, "kib"))
+        1024
+    else if (std.mem.eql(u8, u, "m") or std.mem.eql(u8, u, "mb") or std.mem.eql(u8, u, "mib"))
+        1024 * 1024
+    else if (std.mem.eql(u8, u, "g") or std.mem.eql(u8, u, "gb") or std.mem.eql(u8, u, "gib"))
+        1024 * 1024 * 1024
+    else
+        return null;
+    const v = num * mult;
+    if (!(v >= 0) or v > 1e18) return null;
+    return @intFromFloat(v);
+}
+
+/// "30s", "500ms", "2m", "1h", "10" (seconds) -> milliseconds.
+pub fn parseDuration(s: []const u8) ?u64 {
+    var end: usize = 0;
+    while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
+    if (end == 0) return null;
+    const n = std.fmt.parseInt(u64, s[0..end], 10) catch return null;
+    const u = s[end..];
+    const mult: u64 = if (u.len == 0 or std.mem.eql(u8, u, "s"))
+        1000
+    else if (std.mem.eql(u8, u, "ms"))
+        1
+    else if (std.mem.eql(u8, u, "m"))
+        60_000
+    else if (std.mem.eql(u8, u, "h"))
+        3_600_000
+    else
+        return null;
+    return std.math.mul(u64, n, mult) catch null;
+}
+
+/// Splits `args` into positionals, `--flag value` pairs (for names in
+/// `valued`), boolean flags, and everything after `--`.
+const Parsed = struct {
+    pos: std.ArrayList([]const u8) = .empty,
+    flags: std.StringHashMapUnmanaged([]const u8) = .empty,
+    rest: []const []const u8 = &.{},
+    has_dashdash: bool = false,
+
+    fn get(self: *const Parsed, name: []const u8) ?[]const u8 {
+        return self.flags.get(name);
+    }
+};
+
+fn parseArgs(a: std.mem.Allocator, args: []const []const u8, valued: []const []const u8, booleans: []const []const u8) ArgError!Parsed {
+    var p: Parsed = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--")) {
+            p.rest = args[i + 1 ..];
+            p.has_dashdash = true;
+            break;
+        }
+        if (std.mem.startsWith(u8, arg, "--") and arg.len > 2) {
+            var name = arg[2..];
+            var val: ?[]const u8 = null;
+            if (std.mem.indexOfScalar(u8, name, '=')) |eq| {
+                val = name[eq + 1 ..];
+                name = name[0..eq];
+            }
+            if (inList(valued, name)) {
+                if (val == null) {
+                    if (i + 1 >= args.len) return error.BadArgs;
+                    i += 1;
+                    val = args[i];
+                }
+                try p.flags.put(a, name, val.?);
+            } else if (inList(booleans, name)) {
+                try p.flags.put(a, name, "true");
+            } else return error.BadArgs;
+            continue;
+        }
+        try p.pos.append(a, arg);
+    }
+    return p;
+}
+
+fn inList(list: []const []const u8, s: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, s)) return true;
+    return false;
+}
+
+fn strArray(a: std.mem.Allocator, items: []const []const u8) !std.json.Value {
+    var arr = std.json.Array.init(a);
+    for (items) |s| try arr.append(.{ .string = s });
+    return .{ .array = arr };
+}
+
+/// Build `params` for `method` from CLI args.
 pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: []const []const u8) error{ NotImplemented, OutOfMemory, BadArgs }!?std.json.Value {
-    _ = arena;
-    _ = method;
-    _ = args;
-    return error.NotImplemented;
+    const a = arena;
+    var o = protocol.Obj.init(a);
+    switch (method) {
+        .spawn => {
+            const p = try parseArgs(a, args, &.{ "image", "memory", "cpu-weight" }, &.{});
+            if (p.pos.items.len != 1) return error.BadArgs;
+            try o.str(a, "name", p.pos.items[0]);
+            if (p.get("image")) |v| try o.str(a, "image", v);
+            if (p.get("memory")) |v| try o.int(a, "memory_max", parseSize(v) orelse return error.BadArgs);
+            if (p.get("cpu-weight")) |v| try o.int(a, "cpu_weight", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
+            if (p.rest.len > 0) try o.put(a, "argv", try strArray(a, p.rest));
+        },
+        .exec => {
+            const p = try parseArgs(a, args, &.{}, &.{});
+            if (p.has_dashdash) {
+                if (p.pos.items.len != 1 or p.rest.len == 0) return error.BadArgs;
+                try o.str(a, "name", p.pos.items[0]);
+                try o.put(a, "argv", try strArray(a, p.rest));
+            } else {
+                if (p.pos.items.len < 2) return error.BadArgs;
+                try o.str(a, "name", p.pos.items[0]);
+                try o.put(a, "argv", try strArray(a, p.pos.items[1..]));
+            }
+        },
+        .read => {
+            const p = try parseArgs(a, args, &.{ "offset", "length" }, &.{});
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "name", p.pos.items[0]);
+            try o.str(a, "path", p.pos.items[1]);
+            if (p.get("offset")) |v| try o.int(a, "offset", std.fmt.parseInt(u64, v, 10) catch return error.BadArgs);
+            if (p.get("length")) |v| try o.int(a, "length", std.fmt.parseInt(u64, v, 10) catch return error.BadArgs);
+        },
+        .write => {
+            const p = try parseArgs(a, args, &.{}, &.{"append"});
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "name", p.pos.items[0]);
+            try o.str(a, "path", p.pos.items[1]);
+            if (p.get("append") != null) try o.boolean(a, "append", true);
+        },
+        .emit => {
+            const p = try parseArgs(a, args, &.{"source"}, &.{});
+            if (p.pos.items.len < 1 or p.pos.items.len > 2) return error.BadArgs;
+            if (!protocol.validTopic(p.pos.items[0], false)) return error.BadArgs;
+            try o.str(a, "topic", p.pos.items[0]);
+            if (p.get("source")) |v| try o.str(a, "source", v);
+            if (p.pos.items.len == 2) {
+                const v = std.json.parseFromSliceLeaky(std.json.Value, a, p.pos.items[1], .{}) catch return error.BadArgs;
+                try o.put(a, "payload", v);
+            }
+        },
+        .await => {
+            const p = try parseArgs(a, args, &.{ "timeout", "count" }, &.{"json"});
+            if (p.pos.items.len != 1) return error.BadArgs;
+            if (!protocol.validTopic(p.pos.items[0], true)) return error.BadArgs;
+            try o.str(a, "topic", p.pos.items[0]);
+            if (p.get("timeout")) |v| try o.int(a, "timeout_ms", parseDuration(v) orelse return error.BadArgs);
+            if (p.get("count")) |v| try o.int(a, "count", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
+        },
+        .checkpoint, .hibernate, .@"resume", .destroy => {
+            const p = try parseArgs(a, args, &.{}, &.{});
+            if (p.pos.items.len != 1) return error.BadArgs;
+            try o.str(a, "name", p.pos.items[0]);
+        },
+        .list => {
+            const p = try parseArgs(a, args, &.{}, &.{"json"});
+            if (p.pos.items.len != 0) return error.BadArgs;
+            return null;
+        },
+        .status => {
+            const p = try parseArgs(a, args, &.{}, &.{"json"});
+            if (p.pos.items.len != 0) return error.BadArgs;
+            return null;
+        },
+        .config_reload, .ping, .shutdown, .hello => {
+            if (args.len != 0) return error.BadArgs;
+            return null;
+        },
+    }
+    return o.value();
+}
+
+fn usageFor(method: protocol.Method) []const u8 {
+    return switch (method) {
+        .spawn => "pelican spawn NAME [--image I] [--memory 256MiB] [--cpu-weight N] [-- cmd...]",
+        .exec => "pelican exec NAME -- cmd...",
+        .read => "pelican read NAME PATH [--offset N] [--length N]",
+        .write => "pelican write NAME PATH [--append] < data",
+        .emit => "pelican emit TOPIC [JSON|@file] [--source S]",
+        .await => "pelican await TOPIC [--timeout 30s] [--count N] [--json]",
+        .checkpoint => "pelican checkpoint NAME",
+        .hibernate => "pelican hibernate NAME",
+        .@"resume" => "pelican resume NAME",
+        .destroy => "pelican destroy NAME",
+        .list => "pelican list [--json]",
+        .status => "pelican status [--json]",
+        .config_reload => "pelican config reload",
+        .ping, .shutdown, .hello => "pelican",
+    };
+}
+
+// ---- output formatting ----
+
+pub fn fmtBytes(buf: []u8, n: u64) []const u8 {
+    const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
+    var v: f64 = @floatFromInt(n);
+    var i: usize = 0;
+    while (v >= 1024 and i + 1 < units.len) : (i += 1) v /= 1024;
+    if (i == 0) return std.fmt.bufPrint(buf, "{d}B", .{n}) catch "?";
+    if (v == @floor(v)) return std.fmt.bufPrint(buf, "{d}{s}", .{ @as(u64, @intFromFloat(v)), units[i] }) catch "?";
+    return std.fmt.bufPrint(buf, "{d:.1}{s}", .{ v, units[i] }) catch "?";
+}
+
+pub fn fmtAgo(buf: []u8, then_ms: i64, now_ms: i64) []const u8 {
+    if (then_ms <= 0) return "never";
+    const s = @divTrunc(@max(0, now_ms - then_ms), 1000);
+    if (s < 60) return std.fmt.bufPrint(buf, "{d}s ago", .{s}) catch "?";
+    if (s < 3600) return std.fmt.bufPrint(buf, "{d}m ago", .{@divTrunc(s, 60)}) catch "?";
+    if (s < 86400) return std.fmt.bufPrint(buf, "{d}h ago", .{@divTrunc(s, 3600)}) catch "?";
+    return std.fmt.bufPrint(buf, "{d}d ago", .{@divTrunc(s, 86400)}) catch "?";
+}
+
+fn wallMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+/// The `list` table: NAME STATE MEM LAST ACTIVE.
+pub fn writeTable(w: *std.Io.Writer, instances: []const std.json.Value, now_ms: i64) !void {
+    try w.print("{s:<24} {s:<10} {s:<22} {s}\n", .{ "NAME", "STATE", "MEM", "LAST ACTIVE" });
+    for (instances) |row| {
+        var b1: [32]u8 = undefined;
+        var b2: [32]u8 = undefined;
+        var b3: [64]u8 = undefined;
+        var b4: [32]u8 = undefined;
+        const cur = fmtBytes(&b1, protocol.getU64(row, "memory_current") orelse 0);
+        const max = fmtBytes(&b2, protocol.getU64(row, "memory_max") orelse 0);
+        const mem = std.fmt.bufPrint(&b3, "{s}/{s}", .{ cur, max }) catch "?";
+        const last: i64 = if (protocol.getField(row, "last_active_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
+        try w.print("{s:<24} {s:<10} {s:<22} {s}\n", .{
+            protocol.getStr(row, "name") orelse "?",
+            protocol.getStr(row, "state") orelse "?",
+            mem,
+            fmtAgo(&b4, last, now_ms),
+        });
+    }
+}
+
+pub fn writeStatus(w: *std.Io.Writer, r: std.json.Value) !void {
+    const d = protocol.getField(r, "daemon");
+    var b1: [32]u8 = undefined;
+    var b2: [32]u8 = undefined;
+    try w.print("daemon:  running (pid {d}, pelican {s}, up {d}s)\n", .{
+        protocol.getU64(d, "pid") orelse 0,
+        protocol.getStr(d, "version") orelse "?",
+        (protocol.getU64(d, "uptime_ms") orelse 0) / 1000,
+    });
+    try w.print("socket:  {s}\n", .{protocol.getStr(d, "socket") orelse "?"});
+    try w.print("mode:    {s}\n", .{protocol.getStr(r, "mode") orelse "?"});
+    const rung = protocol.getStr(r, "rung") orelse "?";
+    try w.print("rung:    {s}{s}\n", .{ rung, if (std.mem.eql(u8, rung, "limits_only")) " (NOT a security boundary)" else "" });
+    try w.print("budget:  {s}\n", .{fmtBytes(&b1, protocol.getU64(r, "budget") orelse 0)});
+    try w.print("used:    {s}\n", .{fmtBytes(&b2, protocol.getU64(r, "used") orelse 0)});
+    try w.print("active:  {d}/{d}\n", .{ protocol.getU64(r, "active") orelse 0, protocol.getU64(r, "total") orelse 0 });
+    if (protocol.getField(r, "degraded")) |dg| if (dg == .array and dg.array.items.len > 0) {
+        try w.writeAll("degraded:\n");
+        for (dg.array.items) |x| if (x == .string) try w.print("  - {s}\n", .{x.string});
+    };
+}
+
+fn writeJson(w: *std.Io.Writer, v: std.json.Value) !void {
+    try std.json.Stringify.value(v, .{}, w);
+    try w.writeByte('\n');
+}
+
+// ---- command entry ----
+
+const exit_timeout: u8 = 124;
+
+fn readAllFd(a: std.mem.Allocator, fd: i32, limit: usize) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    while (true) {
+        try list.ensureUnusedCapacity(a, 64 * 1024);
+        const room = list.unusedCapacitySlice();
+        const r = linux.read(fd, room.ptr, room.len);
+        switch (linux.errno(r)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.ReadFailed,
+        }
+        if (r == 0) break;
+        list.items.len += r;
+        if (list.items.len > limit) return error.TooLarge;
+    }
+    return list.items;
+}
+
+const StreamCtx = struct {
+    out: *std.Io.Writer,
+    err: *std.Io.Writer,
+    json: bool = false,
+    events: u32 = 0,
+};
+
+fn onStream(p: ?*anyopaque, m: protocol.Message) void {
+    const s: *StreamCtx = @ptrCast(@alignCast(p.?));
+    switch (m) {
+        .chunk => |c| {
+            const w = if (c.stream == .stdout) s.out else s.err;
+            w.writeAll(c.data) catch {};
+            w.flush() catch {};
+        },
+        .event => |e| {
+            s.events += 1;
+            var js: std.json.Stringify = .{ .writer = s.out };
+            js.beginObject() catch return;
+            js.objectField("topic") catch return;
+            js.write(e.topic) catch return;
+            js.objectField("source") catch return;
+            js.write(e.source) catch return;
+            js.objectField("seq") catch return;
+            js.write(e.seq) catch return;
+            js.objectField("payload") catch return;
+            js.write(e.payload orelse std.json.Value.null) catch return;
+            js.endObject() catch return;
+            s.out.writeByte('\n') catch {};
+            s.out.flush() catch {};
+        },
+        else => {},
+    }
 }
 
 /// Entry for every CLI primitive routed through the daemon.
 pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerror!u8 {
-    _ = try paramsFromArgs(ctx.arena, method, args);
-    return error.NotImplemented;
+    const a = ctx.arena;
+    const name = method.wireName();
+    const cmd_name: []const u8 = if (method == .config_reload) "config reload" else name;
+    for (args) |x| {
+        if (std.mem.eql(u8, x, "--")) break;
+        if (std.mem.eql(u8, x, "--help") or std.mem.eql(u8, x, "-h")) {
+            try ctx.out.print("usage: {s}\n", .{usageFor(method)});
+            return 0;
+        }
+    }
+    // emit TOPIC @file: payload from a file.
+    var eff_args = args;
+    if (method == .emit and args.len >= 2 and args[1].len > 1 and args[1][0] == '@') {
+        const text = std.Io.Dir.cwd().readFileAlloc(ctx.io, args[1][1..], a, .limited(protocol.max_line / 2)) catch |e| {
+            try ctx.err.print("pelican emit: cannot read {s}: {s}\n", .{ args[1][1..], @errorName(e) });
+            return 1;
+        };
+        const copy = try a.dupe([]const u8, args);
+        copy[1] = text;
+        eff_args = copy;
+    }
+    var params = paramsFromArgs(a, method, eff_args) catch |e| switch (e) {
+        error.BadArgs => {
+            try ctx.err.print("pelican {s}: bad arguments\nusage: {s}\n", .{ cmd_name, usageFor(method) });
+            return 64;
+        },
+        else => return e,
+    };
+    const json_out = for (args) |x| {
+        if (std.mem.eql(u8, x, "--")) break false;
+        if (std.mem.eql(u8, x, "--json")) break true;
+    } else false;
+
+    // write: body from stdin, sent raw after the request line.
+    var raw: ?[]const u8 = null;
+    if (method == .write) {
+        raw = readAllFd(a, 0, protocol.max_raw) catch |e| {
+            try ctx.err.print("pelican write: reading stdin: {s} (limit {d} bytes)\n", .{ if (e == error.TooLarge) "too large" else @errorName(e), protocol.max_raw });
+            return 1;
+        };
+        try params.?.object.put(a, "raw_len", .{ .integer = @intCast(raw.?.len) });
+    }
+
+    const socks = try socketCandidates(a, ctx.env);
+    var client: Client = undefined;
+    var connected = false;
+    var denied = false;
+    for (socks) |s| {
+        client = Client.connect(ctx.io, s) catch |e| switch (e) {
+            error.DaemonNotRunning => continue,
+            error.PermissionDenied => {
+                denied = true;
+                continue;
+            },
+            error.UntrustedDaemon => {
+                try ctx.err.print("pelican: refusing the daemon at {s}: it runs as another user (not root, not you)\n", .{s});
+                return 1;
+            },
+            error.VersionMismatch => {
+                try ctx.err.print("pelican: protocol version mismatch with the daemon at {s}: this client speaks v{d}. Restart the daemon with this pelican build.\n", .{ s, protocol.version });
+                return 1;
+            },
+            else => {
+                try ctx.err.print("pelican: talking to the daemon at {s}: {s}\n", .{ s, @errorName(e) });
+                return 1;
+            },
+        };
+        connected = true;
+        break;
+    }
+    if (!connected) {
+        if (denied) {
+            try ctx.err.print("pelican: permission denied on the daemon socket ({s}). Run as root, as the daemon's user, or join group 'pelican'.\n", .{socks[0]});
+        } else {
+            try ctx.err.print("pelican: the daemon is not running (no socket at {s}).\nStart it with: pelican daemon\n", .{socks[0]});
+        }
+        return 1;
+    }
+    defer client.close();
+
+    var sc: StreamCtx = .{ .out = ctx.out, .err = ctx.err, .json = json_out };
+    const resp = if (method == .write) blk: {
+        const id = try client.send(a, method, params);
+        try client.sendBytes(raw.?);
+        break :blk try client.wait(a, id, &sc, onStream);
+    } else try client.callStream(a, method, params, &sc, onStream);
+
+    if (resp.@"error") |e| {
+        try ctx.err.print("pelican {s}: {s} ({s})\n", .{ cmd_name, e.message, e.code });
+        if (std.mem.eql(u8, e.code, protocol.code.not_implemented)) return 2;
+        return 1;
+    }
+    const r = resp.result orelse std.json.Value.null;
+    switch (method) {
+        .list => {
+            if (json_out) try writeJson(ctx.out, r) else {
+                const items = if (protocol.getField(r, "instances")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
+                try writeTable(ctx.out, items, wallMs());
+            }
+        },
+        .status => if (json_out) try writeJson(ctx.out, r) else try writeStatus(ctx.out, r),
+        .exec => {
+            const code = protocol.getField(r, "exit_code");
+            if (code) |c| if (c == .integer) return @intCast(std.math.clamp(c.integer, 0, 255));
+            return 1;
+        },
+        .read => {
+            // First chunk came back; fetch the rest until eof.
+            var res = r;
+            var offset: u64 = protocol.getU64(params, "offset") orelse 0;
+            const limit = protocol.getU64(params, "length");
+            var got: u64 = 0;
+            while (true) {
+                const data = try protocol.decodeBase64(a, protocol.getStr(res, "data") orelse "");
+                try ctx.out.writeAll(data);
+                got += data.len;
+                offset += data.len;
+                if (protocol.getBool(res, "eof") orelse true or data.len == 0) break;
+                if (limit) |l| if (got >= l) break;
+                try params.?.object.put(a, "offset", .{ .integer = @intCast(offset) });
+                const next = try client.call(a, .read, params);
+                if (next.@"error") |e| {
+                    try ctx.err.print("pelican read: {s} ({s})\n", .{ e.message, e.code });
+                    return 1;
+                }
+                res = next.result orelse break;
+            }
+        },
+        .await => {
+            const n = protocol.getU64(r, "events") orelse 0;
+            if ((protocol.getBool(r, "timed_out") orelse false) and n == 0) {
+                try ctx.err.print("pelican await: timed out waiting for {s}\n", .{protocol.getStr(params, "topic") orelse "?"});
+                return exit_timeout;
+            }
+        },
+        .emit => try ctx.out.print("emitted {s} seq={d} delivered={d}{s}\n", .{
+            protocol.getStr(params, "topic") orelse "?",
+            protocol.getU64(r, "seq") orelse 0,
+            protocol.getU64(r, "delivered") orelse 0,
+            if (protocol.getBool(r, "durable") orelse false) "" else " (not durable)",
+        }),
+        .spawn => try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" }),
+        .checkpoint, .hibernate, .@"resume", .destroy => try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" }),
+        .write => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
+        .config_reload => try ctx.out.writeAll("config reloaded\n"),
+        else => try writeJson(ctx.out, r),
+    }
+    return 0;
 }
 
-test "cmd is a stub" {
-    var ob: [16]u8 = undefined;
+// ---- tests ----
+
+const testing = std.testing;
+
+test "paramsFromArgs: spawn with flags and command" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const p = (try paramsFromArgs(ar.allocator(), .spawn, &.{ "web", "--image", "base", "--memory", "256MiB", "--cpu-weight=50", "--", "sleep", "9" })).?;
+    try testing.expectEqualStrings("web", protocol.getStr(p, "name").?);
+    try testing.expectEqualStrings("base", protocol.getStr(p, "image").?);
+    try testing.expectEqual(@as(u64, 256 << 20), protocol.getU64(p, "memory_max").?);
+    try testing.expectEqual(@as(u64, 50), protocol.getU64(p, "cpu_weight").?);
+    const argv = (try protocol.getStrArray(ar.allocator(), p, "argv")).?;
+    try testing.expectEqualStrings("sleep", argv[0]);
+    try testing.expectError(error.BadArgs, paramsFromArgs(ar.allocator(), .spawn, &.{}));
+    try testing.expectError(error.BadArgs, paramsFromArgs(ar.allocator(), .spawn, &.{ "web", "--memory", "lots" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(ar.allocator(), .spawn, &.{ "web", "--bogus" }));
+}
+
+test "paramsFromArgs: exec, emit, await, read, list" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ex = (try paramsFromArgs(a, .exec, &.{ "web", "--", "ls", "-la" })).?;
+    try testing.expectEqualStrings("-la", (try protocol.getStrArray(a, ex, "argv")).?[1]);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .exec, &.{ "web", "--" }));
+    const em = (try paramsFromArgs(a, .emit, &.{ "review.failed", "{\"pr\":7}" })).?;
+    try testing.expectEqual(@as(u64, 7), protocol.getU64(protocol.getField(em, "payload"), "pr").?);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .emit, &.{ "t", "{not json" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .emit, &.{"bad topic"}));
+    const aw = (try paramsFromArgs(a, .await, &.{ "review.*", "--timeout", "2s" })).?;
+    try testing.expectEqual(@as(u64, 2000), protocol.getU64(aw, "timeout_ms").?);
+    const rd = (try paramsFromArgs(a, .read, &.{ "web", "/etc/x", "--offset", "4" })).?;
+    try testing.expectEqual(@as(u64, 4), protocol.getU64(rd, "offset").?);
+    try testing.expect((try paramsFromArgs(a, .list, &.{"--json"})) == null);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .list, &.{"x"}));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .config_reload, &.{"x"}));
+}
+
+test "size and duration parsing" {
+    try testing.expectEqual(@as(u64, 256 << 20), parseSize("256MiB").?);
+    try testing.expectEqual(@as(u64, 1 << 30), parseSize("1G").?);
+    try testing.expectEqual(@as(u64, 1536 << 20), parseSize("1.5gib").?);
+    try testing.expectEqual(@as(u64, 42), parseSize("42").?);
+    try testing.expect(parseSize("MiB") == null);
+    try testing.expect(parseSize("5x") == null);
+    try testing.expectEqual(@as(u64, 30_000), parseDuration("30s").?);
+    try testing.expectEqual(@as(u64, 250), parseDuration("250ms").?);
+    try testing.expectEqual(@as(u64, 120_000), parseDuration("2m").?);
+    try testing.expectEqual(@as(u64, 5000), parseDuration("5").?);
+    try testing.expect(parseDuration("soon") == null);
+}
+
+test "list table and status rendering" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"web\",\"state\":\"active\",\"memory_current\":1048576,\"memory_max\":268435456,\"last_active_ms\":1000}]", .{});
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeTable(&w, v.array.items, 6000);
+    const out = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, out, "NAME") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "web") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "1MiB/256MiB") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "5s ago") != null);
+    const st = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"daemon\":{\"pid\":9},\"mode\":\"root\",\"rung\":\"limits_only\",\"budget\":1073741824,\"used\":0,\"active\":1,\"total\":3}", .{});
+    var w2: std.Io.Writer = .fixed(&buf);
+    try writeStatus(&w2, st);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "active:  1/3") != null);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "NOT a security boundary") != null);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "budget:  1GiB") != null);
+}
+
+test "friendly message when the daemon is not running" {
+    var ob: [512]u8 = undefined;
+    var eb: [512]u8 = undefined;
     var out: std.Io.Writer = .fixed(&ob);
-    var env = std.process.Environ.Map.init(std.testing.allocator);
+    var err: std.Io.Writer = .fixed(&eb);
+    var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
-    var ctx = @import("../ctx.zig").testing(&out, &out, &env);
-    try std.testing.expectError(error.NotImplemented, cmd(&ctx, .list, &.{}));
+    try env.put("PELICAN_SOCKET", "/tmp/pelican-c6-nonexistent/pelican.sock");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var ctx = @import("../ctx.zig").testing(&out, &err, &env);
+    ctx.arena = ar.allocator();
+    try testing.expectEqual(@as(u8, 1), try cmd(&ctx, .list, &.{}));
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "daemon is not running") != null);
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "pelican daemon") != null);
+    try testing.expectError(error.DaemonNotRunning, Client.connect(testing.io, "/tmp/pelican-c6-nonexistent/x.sock"));
+    err.end = 0;
+    try testing.expectEqual(@as(u8, 64), try cmd(&ctx, .spawn, &.{}));
+}
+
+test "client keeps out-of-order replies for their own wait" {
+    var sv: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
+    var c: Client = .{ .io = testing.io, .fd = sv[0], .buf_gpa = testing.allocator };
+    defer c.close();
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const id1 = try c.send(a, .ping, null);
+    const id2 = try c.send(a, .status, null);
+    // Server answers 2 before 1 (plus a stray id it never sent), then hangs up.
+    const reply = try std.fmt.allocPrint(a, "{{\"v\":1,\"id\":{d},\"result\":{{\"n\":2}}}}\n{{\"v\":1,\"id\":77,\"result\":{{}}}}\n{{\"v\":1,\"id\":{d},\"result\":{{\"n\":1}}}}\n", .{ id2, id1 });
+    _ = linux.write(sv[1], reply.ptr, reply.len);
+    _ = linux.close(sv[1]);
+    const nop = struct {
+        fn f(_: ?*anyopaque, _: protocol.Message) void {}
+    }.f;
+    const r1 = try c.wait(a, id1, null, nop);
+    try testing.expectEqual(id1, r1.id);
+    try testing.expectEqual(@as(u64, 1), protocol.getU64(r1.result, "n").?);
+    const r2 = try c.wait(a, id2, null, nop);
+    try testing.expectEqual(id2, r2.id);
+    try testing.expectEqual(@as(u64, 2), protocol.getU64(r2.result, "n").?);
+    try testing.expectEqual(@as(usize, 0), c.pending.items.len);
+    try testing.expectEqual(@as(usize, 0), c.stash.items.len);
+}
+
+test "client refuses a daemon that is neither root nor us" {
+    try testing.expect(peerTrusted(0, 1000));
+    try testing.expect(peerTrusted(1000, 1000));
+    try testing.expect(!peerTrusted(65534, 1000));
+    try testing.expect(!peerTrusted(65534, 0));
+    // Real socket: a listener owned by uid 65534 (forked child, root only).
+    if (linux.geteuid() != 0) return;
+    var pb: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "/tmp/pelican-c6-peer-{d}.sock", .{linux.getpid()});
+    var zb: [97]u8 = undefined;
+    const zp = try std.fmt.bufPrintZ(&zb, "{s}", .{path});
+    _ = linux.unlink(zp);
+    defer _ = linux.unlink(zp);
+    var sync: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&sync, .{ .CLOEXEC = true })));
+    const pid = linux.fork();
+    if (pid == 0) {
+        _ = linux.close(sync[0]);
+        if (linux.errno(linux.setresgid(65534, 65534, 65534)) != .SUCCESS) linux.exit(1);
+        if (linux.errno(linux.setresuid(65534, 65534, 65534)) != .SUCCESS) linux.exit(1);
+        var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+        @memcpy(addr.path[0..path.len], path);
+        const fd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0));
+        // /tmp is world-writable, so uid 65534 can bind there.
+        if (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) != .SUCCESS) linux.exit(2);
+        _ = linux.chmod(zp, 0o666);
+        _ = linux.listen(fd, 4);
+        _ = linux.write(sync[1], "1", 1);
+        const cfd = linux.accept4(fd, null, null, 0);
+        var b: [16]u8 = undefined;
+        // Exit 3 if the client sent anything before giving up.
+        const n = linux.read(@intCast(cfd), &b, b.len);
+        linux.exit(if (linux.errno(n) == .SUCCESS and n > 0) 3 else 0);
+    }
+    _ = linux.close(sync[1]);
+    var b: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), linux.read(sync[0], &b, 1));
+    _ = linux.close(sync[0]);
+    try testing.expectError(error.UntrustedDaemon, Client.connect(testing.io, path));
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(pid), &status, 0);
+    try testing.expectEqual(@as(u32, 0), status);
 }
 
 test {
