@@ -4,10 +4,11 @@
 //!   <base>/i-<id>    one leaf per instance
 //!
 //! Base: root -> `Options.root_path` (default /sys/fs/cgroup/pelican).
-//! Rootless -> the delegated cgroup we already sit in (from /proc/self/cgroup,
-//! e.g. a systemd --user scope/service with Delegate=yes), if we can write it.
-//! Otherwise `probe` says `.unavailable` with a reason: callers keep running
-//! with no limits.
+//! Rootless -> a management subtree `<delegated>/pelican` that `setup`
+//! creates exclusively inside the delegated cgroup we already sit in (from
+//! /proc/self/cgroup, e.g. a systemd --user scope/service with
+//! Delegate=yes), if we can write it. Otherwise `probe` says `.unavailable`
+//! with a reason: callers keep running with no limits.
 //!
 //! Path safety: the cgroup2 mount is opened once (fstatfs magic checked on
 //! the fd) and every group is reached by walking one component at a time
@@ -18,8 +19,13 @@
 //! Handles own their fds: call `deinit`/`close`.
 //!
 //! Ownership is explicit: a `Group` may be removed only when its handle says
-//! `owned` (we created it exclusively, or it carries our marker xattr) and
-//! its held parent is the tree's base. Nothing is inferred from names.
+//! `owned` and its held parent is the tree's base. Nothing is inferred from
+//! names. Root mode: owned = created exclusively, or marked with trusted.*
+//! (only CAP_SYS_ADMIN can set it). Rootless: a user.* marker can be forged
+//! by anyone who can write the delegated cgroup, so it is never enough:
+//! owned = created exclusively by this `Tree` (kept in memory by cgroup
+//! inode), and a management subtree left by an earlier run is reused only
+//! after it was removed while empty (a populated one is NotOwned).
 const std = @import("std");
 const linux = std.os.linux;
 pub const fs = @import("fs.zig");
@@ -28,6 +34,8 @@ pub const parse = @import("parse.zig");
 /// Default parent group name under /sys/fs/cgroup.
 pub const name = "pelican";
 pub const runtime_child = "runtime";
+/// Rootless management subtree inside the delegated cgroup.
+pub const managed_child = name;
 /// Instance leaf prefix: `<base>/i-<id>`.
 pub const instance_prefix = "i-";
 pub const default_root_path = "/sys/fs/cgroup/" ++ name;
@@ -329,13 +337,39 @@ fn readAbs(p: []const u8, buf: []u8) Error![]const u8 {
     return fsE(fs.read(dfd, std.fs.path.basename(p), buf));
 }
 
+/// Instance groups a Tree created itself, by cgroup inode (kernfs ids are
+/// not reused). Lives in the arena given to `setup`. One thread at a time.
+pub const OwnedSet = struct {
+    gpa: std.mem.Allocator,
+    ids: std.ArrayList(fs.Ident) = .empty,
+
+    pub fn has(s: *const OwnedSet, id: fs.Ident) bool {
+        for (s.ids.items) |x| if (fs.sameIdent(x, id)) return true;
+        return false;
+    }
+    fn add(s: *OwnedSet, id: fs.Ident) Error!void {
+        if (s.has(id)) return;
+        try s.ids.append(s.gpa, id);
+    }
+    fn remove(s: *OwnedSet, id: fs.Ident) void {
+        for (s.ids.items, 0..) |x, i| if (fs.sameIdent(x, id)) {
+            _ = s.ids.swapRemove(i);
+            return;
+        };
+    }
+};
+
 pub const Tree = struct {
     mode: Mode,
     mount: []const u8,
     base: Group,
     runtime: Group,
-    /// Root mode: held parent of the base (for `destroy`); else -1.
+    /// Held parent of the base: root mode the dir holding `root_path`
+    /// (for `destroy`), rootless the delegated cgroup; else -1.
     base_parent_fd: i32 = -1,
+    /// Instances this tree created (rootless adoption needs this; root mode
+    /// also accepts the trusted.* marker).
+    owned_set: ?*OwnedSet = null,
 
     pub fn deinit(t: *Tree) void {
         t.base.close();
@@ -345,8 +379,9 @@ pub const Tree = struct {
     }
 
     /// Create `<base>/i-<id>` exclusively and mark it as ours. If it
-    /// already exists it is adopted only when it carries our marker
-    /// (trusted.* as root, user.* rootless); otherwise NotOwned.
+    /// already exists it is adopted only when this tree created it (any
+    /// mode) or, as root, when it carries the trusted.* marker. A rootless
+    /// user.* marker alone is never enough: NotOwned.
     /// The returned handle owns fds: `close` it.
     pub fn createInstance(t: Tree, arena: std.mem.Allocator, id: []const u8) Error!Group {
         try validateId(id);
@@ -355,27 +390,22 @@ pub const Tree = struct {
         const parent = try fsE(fs.dup(t.base.fd));
         errdefer fs.close(parent);
         const created = try fsE(fs.mkdirAt(parent, leaf));
-        const fd = fs.openDir(parent, leaf) catch |e| {
-            if (created) fs.rmdirAt(parent, leaf) catch {};
-            return errE(e);
-        };
+        errdefer if (created) fs.rmdirAt(parent, leaf) catch {};
+        const fd = try fsE(fs.openDir(parent, leaf));
         errdefer fs.close(fd);
         if (!fs.isCgroup2(fd)) return error.NoCgroup2;
+        const id_fd = try fsE(fs.ident(fd, ""));
         if (created) {
             fs.setXattrCreate(fd, markerName(t.mode), owner_value) catch |e| switch (e) {
-                // Kernel without user.* xattrs on cgroupfs (< 5.7): the group is
-                // still ours (created exclusively by this handle) but cannot be
-                // re-adopted after a restart.
-                error.Unsupported => if (t.mode == .root) {
-                    fs.rmdirAt(parent, leaf) catch {};
-                    return error.Unsupported;
-                },
-                else => {
-                    fs.rmdirAt(parent, leaf) catch {};
-                    return errE(e);
-                },
+                // Rootless the marker is informational only (ownership is
+                // the in-memory set), so any failure there is fine.
+                else => if (t.mode == .root) return errE(e),
             };
-        } else if (!hasMarker(fd, t.mode)) return error.NotOwned;
+            if (t.owned_set) |set| try set.add(id_fd);
+        } else {
+            const mine = if (t.owned_set) |set| set.has(id_fd) else false;
+            if (!mine and !(t.mode == .root and hasMarker(fd, .root))) return error.NotOwned;
+        }
         return .{
             .path = path,
             .rel_start = t.base.rel_start,
@@ -393,7 +423,9 @@ pub const Tree = struct {
         const a = try fsE(fs.ident(g.parent_fd, ""));
         const b = try fsE(fs.ident(t.base.fd, ""));
         if (!fs.sameIdent(a, b)) return error.NotOwned;
-        return removeWait(g, timeout_ms);
+        const self_id = try fsE(fs.ident(g.fd, ""));
+        try removeWait(g, timeout_ms);
+        if (t.owned_set) |set| set.remove(self_id);
     }
 
     /// Remove the whole root-mode tree (uninstall, tests). Refuses in
@@ -447,6 +479,7 @@ pub fn openGroup(arena: std.mem.Allocator, mount: []const u8, path: []const u8) 
     const mfd = try openMount(mount);
     defer fs.close(mfd);
     const fd = try walk(mfd, rel);
+    errdefer fs.close(fd);
     const m = std.mem.trimEnd(u8, mount, "/");
     return .{ .path = try arena.dupe(u8, path), .rel_start = m.len, .fd = fd, .ctl = readEnabled(fd) };
 }
@@ -460,40 +493,89 @@ fn readEnabled(fd: i32) Controllers {
     };
 }
 
-/// Build the tree on `base`: create it (root mode), create runtime, move any
-/// processes sitting in base into runtime, enable +memory +cpu +pids (+io if
-/// offered) in subtree_control, and apply `host` limits to the base.
+/// Build the tree on `base`: create it, create runtime, move any processes
+/// sitting in the parent-to-be (root: the base; rootless: the delegated
+/// cgroup) into runtime, enable +memory +cpu +pids (+io if offered) in
+/// subtree_control, and apply `host` limits to the base.
 /// Root mode does not move the caller; call `Tree.moveSelfToRuntime`.
-/// `base` keeps its own fd; the Tree gets its own (deinit both).
+/// `base` keeps its own fd; the Tree gets its own (deinit both). `arena`
+/// must outlive the Tree (paths and the owned set live there).
 ///
 /// Root mode never takes over a cgroup it did not make: the base is created
 /// exclusively (mkdirat on the held parent fd), opened O_NOFOLLOW and marked
 /// with `owner_xattr` through that fd, or adopted only when it already has
 /// that marker. Otherwise NotOwned, before anything is moved or written. A
 /// crash between mkdir and marking leaves an unmarked dir: rmdir it by hand.
+///
+/// Rootless: the tree base is `<delegated>/pelican`, created exclusively.
+/// If one exists (earlier run) it is removed first, but only while nothing
+/// runs in it; populated -> NotOwned, nothing moved or written.
 pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     if (base.dir_fd < 0) return error.InvalidArgument;
     const m = std.mem.trimEnd(u8, base.mount, "/");
     _ = try relInside(base.path, base.mount);
+    // Every fd below is closed exactly once: by these errdefers on failure,
+    // by Tree.deinit on success.
     var base_fd: i32 = -1;
     var parent_fd: i32 = -1;
+    var rt_fd: i32 = -1;
+    errdefer fs.close(rt_fd);
     errdefer fs.close(base_fd);
     errdefer fs.close(parent_fd);
+    parent_fd = try fsE(fs.dup(base.dir_fd));
+    var base_path = base.path;
+    // Where processes sit that must move to runtime before controllers can
+    // be enabled.
+    var src_fd: i32 = undefined;
     if (base.mode == .root) {
-        parent_fd = try fsE(fs.dup(base.dir_fd));
         base_fd = try claimBase(parent_fd, base.leaf());
+        // Refuse before changing anything if the host limits cannot be applied.
+        try checkControllers(readEnabled(base_fd), host);
+        src_fd = base_fd;
     } else {
-        base_fd = try fsE(fs.dup(base.dir_fd));
+        // The management subtree gets what the delegated cgroup offers.
+        var cb: [512]u8 = undefined;
+        try checkControllers(offeredControllers(try fsE(fs.read(parent_fd, "cgroup.controllers", &cb))), host);
+        base_fd = try claimManaged(parent_fd);
+        base_path = try std.fmt.allocPrint(arena, "{s}/" ++ managed_child, .{base.path});
+        src_fd = parent_fd;
     }
-    // Refuse before changing anything if the host limits cannot be applied.
-    try checkControllers(readEnabled(base_fd), host);
-    const rt_path = try std.fmt.allocPrint(arena, "{s}/" ++ runtime_child, .{base.path});
+    const set = try arena.create(OwnedSet);
+    set.* = .{ .gpa = arena };
+    const rt_path = try std.fmt.allocPrint(arena, "{s}/" ++ runtime_child, .{base_path});
     _ = try fsE(fs.mkdirAt(base_fd, runtime_child));
-    const rt_fd = try fsE(fs.openDir(base_fd, runtime_child));
-    errdefer fs.close(rt_fd);
+    rt_fd = try fsE(fs.openDir(base_fd, runtime_child));
 
-    // No-internal-process rule: base must hold no processes before its
-    // subtree_control can enable controllers. (Moves stay inside the base.)
+    // No-internal-process rule: the parent must hold no processes before its
+    // subtree_control can enable controllers. (Moves stay inside the tree.)
+    try moveAll(src_fd, rt_fd);
+    if (base.mode == .delegated) _ = try enableControllers(parent_fd);
+    const ctl = try enableControllers(base_fd);
+
+    const t: Tree = .{
+        .mode = base.mode,
+        .mount = base.mount,
+        .base = .{ .path = base_path, .rel_start = m.len, .fd = base_fd, .ctl = ctl },
+        .runtime = .{ .path = rt_path, .rel_start = m.len, .fd = rt_fd, .ctl = ctl },
+        .base_parent_fd = parent_fd,
+        .owned_set = set,
+    };
+    try setHostLimits(t, host);
+    return t;
+}
+
+fn offeredControllers(text: []const u8) Controllers {
+    return .{
+        .memory = parse.hasWord(text, "memory"),
+        .cpu = parse.hasWord(text, "cpu"),
+        .pids = parse.hasWord(text, "pids"),
+        .io = parse.hasWord(text, "io"),
+    };
+}
+
+/// Move every process in `from_fd`'s cgroup.procs into `to_fd` (a few
+/// rounds, for processes forked meanwhile).
+fn moveAll(from_fd: i32, to_fd: i32) Error!void {
     var round: u32 = 0;
     while (round < 8) : (round += 1) {
         const Mv = struct {
@@ -514,19 +596,17 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
         };
         var moved: u32 = 0;
         var err: ?Error = null;
-        try fsE(fs.eachLine(base_fd, "cgroup.procs", Mv{ .to = rt_fd, .moved = &moved, .err = &err }, Mv.each));
+        try fsE(fs.eachLine(from_fd, "cgroup.procs", Mv{ .to = to_fd, .moved = &moved, .err = &err }, Mv.each));
         if (err) |e| return e;
-        if (moved == 0) break;
+        if (moved == 0) return;
     }
+}
 
+/// Enable every offered controller of memory/cpu/pids/io in `fd`'s
+/// subtree_control; io is dropped if refused. Returns what is enabled.
+fn enableControllers(fd: i32) Error!Controllers {
     var cbuf: [512]u8 = undefined;
-    const offered = try fsE(fs.read(base_fd, "cgroup.controllers", &cbuf));
-    var ctl: Controllers = .{
-        .memory = parse.hasWord(offered, "memory"),
-        .cpu = parse.hasWord(offered, "cpu"),
-        .pids = parse.hasWord(offered, "pids"),
-        .io = parse.hasWord(offered, "io"),
-    };
+    var ctl = offeredControllers(try fsE(fs.read(fd, "cgroup.controllers", &cbuf)));
     var line_buf: [64]u8 = undefined;
     var w = std.Io.Writer.fixed(&line_buf);
     if (ctl.memory) w.writeAll("+memory ") catch unreachable;
@@ -535,49 +615,82 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     if (ctl.io) w.writeAll("+io ") catch unreachable;
     const line = std.mem.trimEnd(u8, w.buffered(), " ");
     if (line.len > 0) {
-        fs.write(base_fd, "cgroup.subtree_control", line) catch |e| {
+        fs.write(fd, "cgroup.subtree_control", line) catch |e| {
             // io may be offered but refused (e.g. delegation lists only some):
             // retry without it.
             if (!ctl.io) return errE(e);
             ctl.io = false;
             const no_io = std.mem.trimEnd(u8, line[0 .. line.len - "+io".len], " ");
-            if (no_io.len > 0) try fsE(fs.write(base_fd, "cgroup.subtree_control", no_io));
+            if (no_io.len > 0) try fsE(fs.write(fd, "cgroup.subtree_control", no_io));
         };
     }
-
-    var t: Tree = .{
-        .mode = base.mode,
-        .mount = base.mount,
-        .base = .{ .path = base.path, .rel_start = m.len, .fd = base_fd, .ctl = ctl },
-        .runtime = .{ .path = rt_path, .rel_start = m.len, .fd = rt_fd, .ctl = ctl },
-        .base_parent_fd = parent_fd,
-    };
-    setHostLimits(t, host) catch |e| {
-        t.deinit();
-        return e;
-    };
-    return t;
+    return ctl;
 }
 
 /// Create the root-mode base exclusively and mark it through its own
 /// O_NOFOLLOW fd, or adopt it only if it already carries our marker.
 fn claimBase(parent_fd: i32, leaf: []const u8) Error!i32 {
     const created = try fsE(fs.mkdirAt(parent_fd, leaf));
-    const fd = fs.openDir(parent_fd, leaf) catch |e| {
-        if (created) fs.rmdirAt(parent_fd, leaf) catch {};
-        return errE(e);
-    };
+    errdefer if (created) fs.rmdirAt(parent_fd, leaf) catch {};
+    const fd = try fsE(fs.openDir(parent_fd, leaf));
     errdefer fs.close(fd);
     if (!fs.isCgroup2(fd)) return error.NoCgroup2;
     if (!created) {
         if (hasMarker(fd, .root)) return fd;
         return error.NotOwned;
     }
-    fs.setXattrCreate(fd, owner_xattr, owner_value) catch |e| {
-        fs.rmdirAt(parent_fd, leaf) catch {};
-        return errE(e);
-    };
+    try fsE(fs.setXattrCreate(fd, owner_xattr, owner_value));
     return fd;
+}
+
+/// Rootless: create `<delegated>/pelican` exclusively. One left by an
+/// earlier run is never adopted by its marker: it is removed while empty
+/// (no process anywhere below), else NotOwned.
+fn claimManaged(parent_fd: i32) Error!i32 {
+    if (!try fsE(fs.mkdirAt(parent_fd, managed_child))) {
+        try reclaimEmpty(parent_fd, managed_child);
+        if (!try fsE(fs.mkdirAt(parent_fd, managed_child))) return error.NotOwned; // raced
+    }
+    errdefer fs.rmdirAt(parent_fd, managed_child) catch {};
+    const fd = try fsE(fs.openDir(parent_fd, managed_child));
+    errdefer fs.close(fd);
+    if (!fs.isCgroup2(fd)) return error.NoCgroup2;
+    // Swapped between mkdirat and open? Ours is fresh: empty, unpopulated.
+    if (try eventsKey(fd, "populated") != 0 or try hasSubdir(fd)) return error.NotOwned;
+    // Informational only (see `OwnedSet`).
+    fs.setXattrCreate(fd, owner_xattr_user, owner_value) catch {};
+    return fd;
+}
+
+/// Remove `leaf` and its descendants only if no process runs anywhere in
+/// it; rmdir never kills or moves anything. NotOwned if populated.
+fn reclaimEmpty(parent_fd: i32, leaf: []const u8) Error!void {
+    const fd = try fsE(fs.openDir(parent_fd, leaf));
+    defer fs.close(fd);
+    if (!fs.isCgroup2(fd)) return error.NoCgroup2;
+    if (try eventsKey(fd, "populated") != 0) return error.NotOwned;
+    rmChildren(fd) catch |e| return switch (e) {
+        error.Busy => error.NotOwned,
+        else => e,
+    };
+    fs.rmdirAt(parent_fd, leaf) catch |e| return switch (e) {
+        error.Busy => error.NotOwned,
+        error.NotFound => {},
+        else => errE(e),
+    };
+}
+
+fn hasSubdir(fd: i32) Error!bool {
+    const C = struct {
+        fn each(_: void, _: []const u8) fs.Error!void {
+            return error.Exists;
+        }
+    };
+    fs.eachSubdir(fd, {}, C.each) catch |e| return switch (e) {
+        error.Exists => true,
+        else => errE(e),
+    };
+    return false;
 }
 
 /// Apply [host] limits to the base (at setup and on live update). The
@@ -646,11 +759,19 @@ pub const ApplyReport = struct {
     memory_max_deferred: bool = false,
     files: [max_ops][]const u8 = undefined,
     n_committed: usize = 0,
+    /// Optional writes that were not made because the file does not exist
+    /// (the default memory.swap.max reset without swap accounting). Never
+    /// listed in `committed()`.
+    skipped_files: [max_ops][]const u8 = undefined,
+    n_skipped: usize = 0,
     /// The write the kernel refused (null on success or a pre-write error).
     failed: ?[]const u8 = null,
 
     pub fn committed(r: *const ApplyReport) []const []const u8 {
         return r.files[0..r.n_committed];
+    }
+    pub fn skipped(r: *const ApplyReport) []const []const u8 {
+        return r.skipped_files[0..r.n_skipped];
     }
 };
 
@@ -788,9 +909,19 @@ pub fn applyLimitsWith(g: Group, limits: Limits, opts: ApplyOptions, report: *Ap
     if (limits.swap_max != null and g.ctl.memory and !fs.exists(lk, "memory.swap.max"))
         return error.ControllerUnavailable;
     report.memory_max_deferred = plan.applied.memory_max_deferred;
+    try applyPlan(lk, &plan, report);
+}
+
+/// Make the plan's writes in order relative to `dfd`, recording each in
+/// `report`: committed only when the write happened.
+fn applyPlan(dfd: i32, plan: *const Plan, report: *ApplyReport) Error!void {
     for (plan.ops[0..plan.n]) |*op| {
-        fs.write(lk, op.file, op.value()) catch |e| switch (e) {
-            error.NotFound => if (!op.optional) {
+        fs.write(dfd, op.file, op.value()) catch |e| switch (e) {
+            error.NotFound => if (op.optional) {
+                report.skipped_files[report.n_skipped] = op.file;
+                report.n_skipped += 1;
+                continue;
+            } else {
                 report.failed = op.file;
                 return error.ControllerUnavailable;
             },
@@ -869,6 +1000,9 @@ pub fn fmtCpuMax(b: []u8, cores: ?f64, period_us: u32) Error![]const u8 {
     if (period_us < 1000 or period_us > cpu_period_max_us) return error.InvalidArgument;
     const c = cores orelse return std.fmt.bufPrint(b, "max {d}", .{period_us}) catch unreachable;
     if (!(c > 0) or c > 1_000_000) return error.InvalidArgument;
+    // Below 1000us per 1s nothing is expressible; refuse before any
+    // float -> int conversion (a tiny c would overflow it).
+    if (c * @as(f64, cpu_period_max_us) < @as(f64, cpu_quota_min_us)) return error.InvalidArgument;
     const per: f64 = @floatFromInt(period_us);
     var q: u64 = @intFromFloat(@floor(c * per));
     // Fix float noise on either side, judged by the ratio itself.
@@ -1062,8 +1196,26 @@ fn waitEvent(dfd: i32, key: []const u8, want: u64, deadline: u64) Error!void {
 /// undo itself fails, ThawFailed. Freeze, thaw and removal of one group are
 /// serialised by the group lock, so a timed-out freeze cannot undo another
 /// caller's freeze.
+///
+/// Refuses (Busy, nothing written) when the calling process sits in `g` or
+/// below it: a frozen caller could never thaw itself.
 pub fn freeze(g: Group, timeout_ms: u32) Error!void {
     return freezeWith(g, timeout_ms, waitFrozen);
+}
+
+/// Is cgroup path `cur` ("/a/b") `rel` itself or below it?
+pub fn relWithin(cur: []const u8, rel: []const u8) bool {
+    const r = std.mem.trimEnd(u8, rel, "/");
+    if (r.len == 0) return cur.len > 0 and cur[0] == '/';
+    if (!std.mem.startsWith(u8, cur, r)) return false;
+    return cur.len == r.len or cur[r.len] == '/';
+}
+
+/// Busy if `self_rel` (the caller's cgroup) is `g` or below it. An
+/// unknown caller cgroup (null) fails closed.
+fn refuseSelf(g: Group, self_rel: ?[]const u8) Error!void {
+    const self = self_rel orelse return error.Unexpected;
+    if (relWithin(self, g.rel())) return error.Busy;
 }
 
 /// Wait step: `dfd` is the locked group dir; `deadline` is monotonic ms.
@@ -1075,6 +1227,13 @@ fn waitFrozen(dfd: i32, deadline: u64) Error!void {
 
 /// `freeze` with a custom wait step (tests inject a timeout).
 pub fn freezeWith(g: Group, timeout_ms: u32, wait: WaitFn) Error!void {
+    var sb: [fs.max_path]u8 = undefined;
+    return freezeAs(g, timeout_ms, wait, selfCgroupRel(&sb));
+}
+
+/// `freezeWith` judged as if the caller sat in `self_rel` (tests).
+pub fn freezeAs(g: Group, timeout_ms: u32, wait: WaitFn, self_rel: ?[]const u8) Error!void {
+    try refuseSelf(g, self_rel);
     const deadline = fs.nowMs() + timeout_ms;
     const lk = try lockGroup(g, timeout_ms);
     defer unlockGroup(lk);
@@ -1107,6 +1266,9 @@ pub const RemoveOptions = struct {
     /// the group and every descendant through a pidfd, after re-checking
     /// its membership.
     use_cgroup_kill: bool = true,
+    /// Fallback only: confirms the freeze before any pid is signalled
+    /// (tests inject a timeout).
+    wait_frozen: WaitFn = waitFrozen,
 };
 
 /// Kill all, wait until empty, remove descendants and the group, retrying
@@ -1138,6 +1300,9 @@ fn stillLinked(g: Group) Error!bool {
 
 fn removeLocked(g: Group, timeout_ms: u32, opts: RemoveOptions) Error!void {
     const deadline = fs.nowMs() + timeout_ms;
+    var sb: [fs.max_path]u8 = undefined;
+    // Never kill the caller's own subtree.
+    try refuseSelf(g, selfCgroupRel(&sb));
     if (!try stillLinked(g)) return;
     const lk = try lockGroup(g, timeout_ms);
     defer unlockGroup(lk);
@@ -1156,8 +1321,10 @@ fn removeLocked(g: Group, timeout_ms: u32, opts: RemoveOptions) Error!void {
         }
         if (!use_kill) {
             // Freeze first so membership cannot change (no forks) while we
-            // walk the pids; SIGKILL still reaches frozen tasks.
-            fs.write(lk, "cgroup.freeze", "1") catch {};
+            // walk the pids; SIGKILL still reaches frozen tasks. The walk
+            // runs only once the kernel confirms frozen=1: a failed or
+            // unconfirmed freeze is an error, never a racy kill.
+            try freezeConfirmed(lk, deadline, opts.wait_frozen);
             try killPidsTree(lk, &rel_buf, rel.len);
         }
         rmChildren(lk) catch |e| switch (e) {
@@ -1174,6 +1341,16 @@ fn removeLocked(g: Group, timeout_ms: u32, opts: RemoveOptions) Error!void {
         if (fs.nowMs() >= deadline) return error.Timeout;
         fs.sleepMs(5);
     }
+}
+
+/// Write cgroup.freeze=1 on the locked dir and wait for frozen=1. On any
+/// failure the freeze is undone (best effort) and the error returned.
+fn freezeConfirmed(lk: i32, deadline: u64, wait: WaitFn) Error!void {
+    try fsE(fs.write(lk, "cgroup.freeze", "1"));
+    wait(lk, deadline) catch |e| {
+        fs.write(lk, "cgroup.freeze", "0") catch return error.ThawFailed;
+        return e;
+    };
 }
 
 /// SIGKILL every pid in cgroup.procs of `dfd` and its descendants. Each pid
@@ -1263,6 +1440,75 @@ fn rmChildren(dfd: i32) Error!void {
         error.NotFound => return,
         else => return e,
     };
+}
+
+/// A process named by pid or by pidfd.
+pub const PidRef = union(enum) { pid: linux.pid_t, pidfd: i32 };
+
+/// Is the process in `base` or any group below it? For daemon peer checks
+/// (e.g. SO_PEERCRED / SO_PEERPIDFD): reject peers that run inside the
+/// instance tree. Reads /proc/<pid>/cgroup, and the pid is verified
+/// through a pidfd: a pid is pinned with pidfd_open first, a pidfd is
+/// mapped to its pid via /proc/self/fdinfo, and after the read the pidfd
+/// must still name a live (unreaped) process, so a reused pid is never
+/// judged. Callers must treat any error as "reject":
+///  - NotFound: exited/reaped, or not visible in our pid namespace;
+///  - InvalidArgument: bad pid, fd not a pidfd, or `base` is the root.
+/// A pid given as a number can still be reused before this call pins it;
+/// prefer a pidfd (SO_PEERPIDFD) when the kernel has one.
+pub fn pidInSubtree(who: PidRef, base: Group) Error!bool {
+    const rel = base.rel();
+    if (rel.len < 2 or rel[0] != '/') return error.InvalidArgument;
+    var own: i32 = -1;
+    defer fs.close(own);
+    var pfd: i32 = -1;
+    var pid: linux.pid_t = 0;
+    switch (who) {
+        .pid => |p| {
+            if (p <= 0) return error.InvalidArgument;
+            const r = linux.pidfd_open(p, 0);
+            const e = linux.errno(r);
+            if (e != .SUCCESS) return errE(fs.mapErrno(e));
+            own = @intCast(r);
+            pfd = own;
+            pid = p;
+        },
+        .pidfd => |fd| {
+            if (fd < 0) return error.InvalidArgument;
+            pfd = fd;
+            pid = try pidOfPidfd(fd);
+        },
+    }
+    var pb: [40]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "/proc/{d}/cgroup", .{pid}) catch unreachable;
+    var b: [4096]u8 = undefined;
+    const text = try readAbs(path, &b);
+    // Still the same process? (a reaped one gives ESRCH; its pid may be
+    // someone else's by now.)
+    if (linux.errno(linux.pidfd_send_signal(pfd, @enumFromInt(0), null, 0)) != .SUCCESS) return error.NotFound;
+    const cur = std.mem.trimEnd(u8, parse.selfCgroupV2(text) orelse return error.InvalidFormat, "\n");
+    return relWithin(cur, rel);
+}
+
+/// The pid a pidfd refers to, from /proc/self/fdinfo/<fd> ("Pid:").
+fn pidOfPidfd(fd: i32) Error!linux.pid_t {
+    var pb: [48]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "/proc/self/fdinfo/{d}", .{fd}) catch unreachable;
+    var b: [1024]u8 = undefined;
+    const text = try readAbs(path, &b);
+    const v = parsePidLine(text) orelse return error.InvalidArgument; // not a pidfd
+    // -1: exited; 0: not in our pid namespace.
+    if (v <= 0) return error.NotFound;
+    return v;
+}
+
+fn parsePidLine(text: []const u8) ?linux.pid_t {
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "Pid:")) continue;
+        return std.fmt.parseInt(linux.pid_t, std.mem.trim(u8, line[4..], " \t"), 10) catch null;
+    }
+    return null;
 }
 
 // ---- error plumbing ----
