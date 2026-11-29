@@ -18,6 +18,9 @@ const fake_ext =
     \\em='["fake.*"]'; echo "$MODE" | grep -q emitres && em='["*"]'
     \\printf '{"pelican":1,"type":"hello","name":"fake","version":"1.2.3","subscribe":["t.*"],"hooks":["on_spawn","on_destroy"],"commands":["ping"],"emits":%s}\n' "$em"
     \\echo "fake stderr line" >&2
+    \\if echo "$MODE" | grep -q spam; then
+    \\  ( while :; do echo "spam spam spam spam spam spam spam spam spam spam spam spam spam spam"; done ) >&2 &
+    \\fi
     \\if echo "$MODE" | grep -q big && [ ! -e "$OUT/big-done" ]; then
     \\  : > "$OUT/big-done"
     \\  p='{"pelican":1,"type":"emit","topic":"fake.big","payload":"'
@@ -274,6 +277,32 @@ test "a hung hook times out without blocking and the ext is restarted" {
         }
     };
     try std.testing.expect(pumpUntil(&h, 3000, Ctx{ .h = &h }, Ctx.ready));
+}
+
+test "a stderr flood cannot stall the loop" {
+    var fx: Fixture = undefined;
+    try fx.init("spam");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var dbuf: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&dbuf);
+    var h = Host.init(std.testing.allocator, .{ .log = &discard.writer });
+    defer h.deinit();
+    try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "spam", 2000)} });
+    try std.testing.expectEqual(.ready, h.exts.items[0].state);
+    var worst: i64 = 0;
+    var i: u32 = 0;
+    while (i < 50) : (i += 1) {
+        const t0 = proc.nowMs();
+        h.pump(0);
+        worst = @max(worst, proc.nowMs() - t0);
+    }
+    try std.testing.expect(worst < 200);
+    const t0 = proc.nowMs();
+    try std.testing.expectEqualStrings("pong", try h.callCommand(a, "ping", &.{}));
+    try std.testing.expect(proc.nowMs() - t0 < 1500);
 }
 
 test "a terminated line over 1 MiB is refused, counted, and the ext restarted" {
