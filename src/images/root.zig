@@ -152,13 +152,16 @@ pub fn acquireRef(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
 ///   OPEN_TREE_CLONE|AT_EMPTY_PATH) + move_mount, or mount(2) with source
 ///   "/proc/self/fd/<src_fd>"); never re-resolve `src`.
 /// - `dst_rel` is relative to the merged root. Resolve it with
-///   openat2(root_fd, dst_rel, O_PATH|O_NOFOLLOW, RESOLVE_IN_ROOT|
-///   RESOLVE_NO_MAGICLINKS) and mount ONTO that fd (move_mount with
+///   openat2(root_fd, dst_rel, O_PATH, RESOLVE_IN_ROOT|
+///   RESOLVE_NO_MAGICLINKS) (every symlink, the last one included, stays
+///   inside the root) and mount ONTO that fd (move_mount with
 ///   MOVE_MOUNT_T_EMPTY_PATH, or target "/proc/self/fd/<dst_fd>"). Never
 ///   join it onto a host path: an instance-writable upper could make a
-///   component a symlink to a host dir.
+///   component a symlink to a host dir. For the ro remount, reopen dst the
+///   same way (the new fd sees the bind) and remount through it.
 /// - `flags`: always readonly+nosuid+nodev (mount_setattr, or remount).
-/// - Mount in list order; `closeBinds` when done.
+/// - Mount in list order; `closeBinds` when done. tests/e2e/t_c7_images.sh
+///   (assemble.py) is a working reference, including a symlinked-dst case.
 pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8, failed: ?*[]const u8) !struct { lower: []const []const u8, binds: []OpenBind } {
     const l = try store.layersFor(arena, io, data_dir, name);
     return .{ .lower = l.lower, .binds = try store.openBinds(arena, l.binds, failed) };

@@ -354,7 +354,9 @@ test "python under a /usr/local-style prefix binds that prefix's stdlib (review 
     var t = try Tmp.init();
     defer t.deinit();
     const a = t.arena();
-    const host_py = Dir.cwd().realPathFileAlloc(io, "/usr/bin/python3", a) catch return error.SkipZigTest;
+    // The interpreter PATH finds (as the builder does), not a fixed path.
+    const found = hostOut(a, &.{ "python3", "-I", "-c", "import sys;print(sys.executable)" }) orelse return error.SkipZigTest;
+    const host_py = Dir.cwd().realPathFileAlloc(io, found, a) catch return error.SkipZigTest;
     const pre = try std.fs.path.join(a, &.{ t.path, "local" });
     const base = std.fs.path.basename(host_py);
     try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ pre, "bin" }));
