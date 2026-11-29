@@ -1,0 +1,286 @@
+//! Host tests against real processes: fake extensions written in POSIX sh
+//! into /tmp/pelican-c9-*. As root they also run dropped to uid 65534.
+const std = @import("std");
+const linux = std.os.linux;
+const Host = @import("host.zig").Host;
+const extconfig = @import("extconfig.zig");
+const proc = @import("proc.zig");
+
+const fake_ext =
+    \\#!/bin/sh
+    \\# Fake portable extension for host tests. $OUT is a writable dir.
+    \\echo start >> "$OUT/starts"
+    \\IFS= read -r hello
+    \\case "$hello" in *'"type":"hello"'*) ;; *) exit 9 ;; esac
+    \\echo "$MODE" | grep -q badver && { echo '{"pelican":2,"type":"hello","name":"fake"}'; sleep 5; exit 0; }
+    \\echo "$MODE" | grep -q silent && { sleep 30; exit 0; }
+    \\echo 'not json, ignored'
+    \\echo '{"pelican":1,"type":"hello","name":"fake","version":"1.2.3","subscribe":["t.*"],"hooks":["on_spawn","on_destroy"],"commands":["ping"],"emits":["fake.*"]}'
+    \\echo "fake stderr line" >&2
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"topic":"t.crash"'*) exit 3 ;;
+    \\    *'"type":"event"'*)
+    \\      printf '%s\n' "$line" >> "$OUT/events"
+    \\      echo '{"pelican":1,"type":"emit","topic":"fake.seen","payload":{"n":1}}'
+    \\      echo '{"pelican":1,"type":"emit","topic":"other.nope"}' ;;
+    \\    *'"type":"hook"'*'hang-me'*) sleep 30 ;;
+    \\    *'"type":"hook"'*'deny-me'*) printf '{"pelican":1,"type":"hook_result","id":%s,"allow":false,"reason":"fake says no"}\n' "$id" ;;
+    \\    *'"type":"hook"'*) printf '{"pelican":1,"type":"hook_result","id":%s,"allow":true}\n' "$id" ;;
+    \\    *'"type":"command"'*) printf '{"pelican":1,"type":"command_result","id":%s,"ok":true,"output":"pong"}\n' "$id" ;;
+    \\    *'"type":"shutdown"'*) exit 0 ;;
+    \\  esac
+    \\done
+    \\
+;
+
+const Fixture = struct {
+    dir: []const u8,
+    buf: [128]u8 = undefined,
+    log_buf: std.Io.Writer.Allocating,
+
+    fn init(self: *Fixture, tag: []const u8) !void {
+        self.dir = try std.fmt.bufPrint(&self.buf, "/tmp/pelican-c9-{s}-{d}", .{ tag, linux.getpid() });
+        self.log_buf = .init(std.testing.allocator);
+        var zb: [160]u8 = undefined;
+        const z = try std.fmt.bufPrintZ(&zb, "{s}", .{self.dir});
+        _ = linux.mkdir(z, 0o777);
+        _ = linux.chmod(z, 0o777);
+        try self.write("fake.sh", fake_ext, 0o755);
+    }
+
+    fn write(self: *Fixture, name: []const u8, data: []const u8, mode: linux.mode_t) !void {
+        var pb: [256]u8 = undefined;
+        const p = try std.fmt.bufPrintZ(&pb, "{s}/{s}", .{ self.dir, name });
+        const io = std.testing.io;
+        const f = try std.Io.Dir.cwd().createFile(io, p, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, data);
+        _ = linux.chmod(p, mode);
+    }
+
+    fn read(self: *Fixture, name: []const u8) []u8 {
+        var pb: [256]u8 = undefined;
+        const p = std.fmt.bufPrint(&pb, "{s}/{s}", .{ self.dir, name }) catch return &.{};
+        return std.Io.Dir.cwd().readFileAlloc(std.testing.io, p, std.testing.allocator, .limited(1 << 20)) catch &.{};
+    }
+
+    fn count(self: *Fixture, name: []const u8) usize {
+        const d = self.read(name);
+        defer std.testing.allocator.free(d);
+        return std.mem.count(u8, d, "\n");
+    }
+
+    fn cfg(self: *Fixture, a: std.mem.Allocator, name: []const u8, mode: []const u8, timeout_ms: u32) !extconfig.ExtConfig {
+        const env = try a.alloc(extconfig.EnvVar, 2);
+        env[0] = .{ .key = "OUT", .value = self.dir };
+        env[1] = .{ .key = "MODE", .value = mode };
+        const cmd = try a.alloc([]const u8, 1);
+        cmd[0] = try std.fmt.allocPrint(a, "{s}/fake.sh", .{self.dir});
+        return .{ .name = name, .command = cmd, .env = env, .timeout_ms = timeout_ms };
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.log_buf.deinit();
+        const r = std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "rm", "-rf", self.dir } }) catch return;
+        std.testing.allocator.free(r.stdout);
+        std.testing.allocator.free(r.stderr);
+    }
+
+    fn logHas(self: *Fixture, needle: []const u8) bool {
+        return std.mem.indexOf(u8, self.log_buf.written(), needle) != null;
+    }
+};
+
+/// Pump until `cond` holds or `ms` pass.
+fn pumpUntil(h: *Host, ms: i64, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) bool {
+    const end = proc.nowMs() + ms;
+    while (proc.nowMs() < end) {
+        if (cond(ctx)) return true;
+        h.pump(20);
+    }
+    return cond(ctx);
+}
+
+test "handshake, events, emit, hooks, command, list" {
+    var fx: Fixture = undefined;
+    try fx.init("rt");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
+    defer h.deinit();
+    try h.load(.{
+        .extensions = &.{try fx.cfg(a, "fake", "", 2000)},
+        .policies = &.{.{ .name = "cap", .match = "review-*", .memory_max = 1 << 30 }},
+    });
+
+    const infos = try h.list(a);
+    try std.testing.expectEqual(@as(usize, 2), infos.len);
+    try std.testing.expectEqual(.ready, infos[0].state);
+    try std.testing.expectEqualStrings("1.2.3", infos[0].version);
+    try std.testing.expectEqualStrings("t.*", infos[0].subscribe[0]);
+    try std.testing.expectEqual(.declarative, infos[1].kind);
+
+    h.dispatchEvent(.{ .topic = "t.one", .source = "inst-1", .payload = "{\"k\":\"v\"}" });
+    h.dispatchEvent(.{ .topic = "unsubscribed.topic" });
+    const Ctx = struct {
+        h: *Host,
+        fn got(c: @This()) bool {
+            return c.h.outbox.items.len >= 1;
+        }
+    };
+    try std.testing.expect(pumpUntil(&h, 3000, Ctx{ .h = &h }, Ctx.got));
+    h.pump(50);
+    const evs = try h.takeEvents(a);
+    try std.testing.expectEqual(@as(usize, 1), evs.len); // other.nope was rejected
+    try std.testing.expectEqualStrings("fake.seen", evs[0].topic);
+    try std.testing.expectEqualStrings("ext:fake", evs[0].source);
+    try std.testing.expectEqualStrings("{\"n\":1}", evs[0].payload);
+    try std.testing.expectEqual(@as(usize, 1), fx.count("events"));
+    {
+        const d = fx.read("events");
+        defer std.testing.allocator.free(d);
+        try std.testing.expect(std.mem.indexOf(u8, d, "\"payload\":{\"k\":\"v\"}") != null);
+    }
+
+    const ok = try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i1", .name = "review-agent" }, .memory_max = 2 << 30 });
+    try std.testing.expect(ok.allow);
+    try std.testing.expectEqual(@as(?u64, 1 << 30), ok.memory_max);
+    const no = try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "i2", .name = "deny-me" } });
+    try std.testing.expect(!no.allow);
+    try std.testing.expect(std.mem.indexOf(u8, no.reason, "fake says no") != null);
+    // Not registered for on_sleep: no round trip, allowed.
+    try std.testing.expect((try h.callHook(a, .on_sleep, .{ .instance = .{ .id = "deny-me" } })).allow);
+
+    try std.testing.expectEqualStrings("pong", try h.callCommand(a, "ping", &.{"x"}));
+    try std.testing.expectError(error.NotFound, h.callCommand(a, "nope", &.{}));
+
+    try std.testing.expect(fx.logHas("fake: stderr: fake stderr line"));
+    try std.testing.expect(fx.logHas("not JSON"));
+    try std.testing.expect(fx.logHas("emit of other.nope rejected"));
+
+    try h.unload("fake");
+    try std.testing.expectError(error.NotFound, h.unload("fake"));
+}
+
+test "a crash leads to a restart with backoff" {
+    var fx: Fixture = undefined;
+    try fx.init("crash");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 100 });
+    defer h.deinit();
+    try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 2000)} });
+    try std.testing.expectEqual(.ready, h.exts.items[0].state);
+    const pid1 = h.exts.items[0].child.?.pid;
+
+    h.dispatchEvent(.{ .topic = "t.crash" });
+    const Ctx = struct {
+        h: *Host,
+        pid: i32,
+        fn back(c: @This()) bool {
+            const e = c.h.exts.items[0];
+            return e.state == .ready and e.restarts >= 1 and e.child != null and e.child.?.pid != c.pid;
+        }
+    };
+    try std.testing.expect(pumpUntil(&h, 5000, Ctx{ .h = &h, .pid = pid1 }, Ctx.back));
+    try std.testing.expectEqual(@as(usize, 2), fx.count("starts"));
+    try std.testing.expect(fx.logHas("restarting in 100 ms"));
+    // The old process is gone.
+    try std.testing.expect(linux.errno(linux.kill(pid1, @enumFromInt(0))) == .SRCH);
+    // And it still works.
+    try std.testing.expectEqualStrings("pong", try h.callCommand(a, "ping", &.{}));
+}
+
+test "a hung hook times out without blocking and the ext is restarted" {
+    var fx: Fixture = undefined;
+    try fx.init("hang");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 50 });
+    defer h.deinit();
+    try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 300)} });
+
+    const t0 = proc.nowMs();
+    const o = try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "x", .name = "hang-me" } });
+    const took = proc.nowMs() - t0;
+    try std.testing.expect(o.allow); // fail-open
+    try std.testing.expect(took >= 250 and took < 1500);
+    try std.testing.expect(fx.logHas("hook timed out"));
+    try std.testing.expectEqual(.backoff, h.exts.items[0].state);
+    const Ctx = struct {
+        h: *Host,
+        fn ready(c: @This()) bool {
+            return c.h.exts.items[0].state == .ready;
+        }
+    };
+    try std.testing.expect(pumpUntil(&h, 3000, Ctx{ .h = &h }, Ctx.ready));
+}
+
+test "silent ext: handshake timeout; bad version: disabled; missing command: disabled" {
+    var fx: Fixture = undefined;
+    try fx.init("bad");
+    defer fx.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    defer h.deinit();
+    var missing = try fx.cfg(a, "missing", "", 200);
+    missing.command = &.{"/nonexistent/pelican-ext"};
+    const t0 = proc.nowMs();
+    try h.load(.{ .extensions = &.{ try fx.cfg(a, "silent", "silent", 200), try fx.cfg(a, "badver", "badver", 1000), missing } });
+    try std.testing.expect(proc.nowMs() - t0 < 1500);
+    try std.testing.expectEqual(.backoff, h.exts.items[0].state);
+    try std.testing.expect(fx.logHas("silent: handshake timed out"));
+    try std.testing.expectEqual(.disabled, h.exts.items[1].state);
+    try std.testing.expect(fx.logHas("version mismatch"));
+    try std.testing.expectEqual(.disabled, h.exts.items[2].state);
+    try std.testing.expectEqualStrings("command not found", h.exts.items[2].why);
+}
+
+test "loadAll reads extensions.d; reload keeps the old set on a bad config" {
+    var fx: Fixture = undefined;
+    try fx.init("dir");
+    defer fx.deinit();
+    var zb: [256]u8 = undefined;
+    _ = linux.mkdir(try std.fmt.bufPrintZ(&zb, "{s}/extensions.d", .{fx.dir}), 0o755);
+    var tb: [512]u8 = undefined;
+    const toml = try std.fmt.bufPrint(&tb,
+        \\[extensions.fake]
+        \\command = ["../fake.sh"]
+        \\timeout = "2s"
+        \\env = {{ OUT = "{s}" }}
+        \\
+    , .{fx.dir});
+    try fx.write("extensions.d/10-fake.toml", toml, 0o644);
+    try fx.write("pelican.toml", "[policies.p]\nmatch = \"*\"\nmemory_max = \"1GiB\"\n", 0o644);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer });
+    defer h.deinit();
+    try h.loadAll(std.testing.io, fx.dir);
+    try std.testing.expectEqual(@as(usize, 1), h.exts.items.len);
+    try std.testing.expectEqual(.ready, h.exts.items[0].state);
+    try std.testing.expectEqual(@as(usize, 1), h.policies.len);
+
+    try fx.write("extensions.d/20-bad.toml", "[extensions.bad]\ncomand = [\"x\"]\n", 0o644);
+    try std.testing.expectError(error.UnknownKey, h.reload(std.testing.io, fx.dir));
+    try std.testing.expectEqual(.ready, h.exts.items[0].state);
+    try std.testing.expectEqual(@as(usize, 2), h.diag.line);
+
+    try fx.write("extensions.d/20-bad.toml", "# fixed\n", 0o644);
+    try h.reload(std.testing.io, fx.dir);
+    try std.testing.expectEqual(.ready, h.exts.items[0].state);
+    _ = a;
+}

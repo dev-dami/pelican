@@ -239,11 +239,11 @@ pub fn encodeEvent(w: *std.Io.Writer, topic: []const u8, source: []const u8, seq
 }
 
 pub fn encodeHook(w: *std.Io.Writer, id: u64, kind: HookKind, inst_id: []const u8, inst_name: []const u8, memory_max: ?u64) !void {
-    try w.print("{{\"pelican\":1,\"type\":\"hook\",\"id\":{d},\"hook\":\"{s}\",\"instance\":{{\"id\":", .{ id, @tagName(kind) });
+    try w.print("{{\"pelican\":1,\"type\":\"hook\",\"id\":{d},\"hook\":\"{s}\",\"instance_id\":", .{ id, @tagName(kind) });
     try jstr(w, inst_id);
-    try w.writeAll(",\"name\":");
+    try w.writeAll(",\"instance_name\":");
     try jstr(w, inst_name);
-    if (memory_max) |m| try w.print(",\"memory_max\":{d}}}}}", .{m}) else try w.writeAll(",\"memory_max\":null}}");
+    if (memory_max) |m| try w.print(",\"memory_max\":{d}}}", .{m}) else try w.writeAll(",\"memory_max\":null}");
 }
 
 pub fn encodeCommand(w: *std.Io.Writer, id: u64, name: []const u8, args: []const []const u8) !void {
@@ -381,7 +381,7 @@ test "encode messages are single JSON lines" {
     try encodeHook(&w, 3, .on_spawn, "i\"d", "review-agent", 1024);
     const p2 = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
     defer p2.deinit();
-    try std.testing.expectEqualStrings("i\"d", p2.value.object.get("instance").?.object.get("id").?.string);
+    try std.testing.expectEqualStrings("i\"d", p2.value.object.get("instance_id").?.string);
 
     w = .fixed(&buf);
     try encodeCommand(&w, 4, "ping", &.{ "a", "b c" });
