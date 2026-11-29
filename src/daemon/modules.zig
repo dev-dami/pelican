@@ -18,6 +18,7 @@ const isolation = @import("../isolation/root.zig");
 const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
+const fsx = @import("fsx.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -342,22 +343,23 @@ pub const Modules = struct {
         return .{ .ok = .{ .pidfd = child.pidfd } };
     }
 
-    fn workspacePath(self: *Modules, a: std.mem.Allocator, name: []const u8, path: []const u8) ![]const u8 {
+    fn workspaceDir(self: *Modules, a: std.mem.Allocator, name: []const u8) ![]const u8 {
         _ = try self.registry.get(name);
-        const rel = be.safeRelPath(path) orelse return error.BadPath;
-        return std.fs.path.join(a, &.{ try self.instanceDir(a, name, "workspace"), rel });
+        return self.instanceDir(a, name, "workspace");
     }
 
     fn read(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) be.Outcome(be.ReadResult) {
         const self = me(p);
-        const full = self.workspacePath(a, name, path) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
-        return readFile(a, self.io, full, offset, max);
+        const ws = self.workspaceDir(a, name) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
+        return fsx.readIn(a, ws, path, offset, max);
     }
 
     fn write(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) be.Outcome(u64) {
         const self = me(p);
-        const full = self.workspacePath(a, name, path) catch |e| return be.fromError(u64, a, "instance", "write", e);
-        return writeFile(self.io, full, data, append);
+        const ws = self.workspaceDir(a, name) catch |e| return be.fromError(u64, a, "instance", "write", e);
+        // The workspace dir itself is daemon-owned; create it if missing.
+        std.Io.Dir.cwd().createDirPath(self.io, ws) catch |e| return be.fromError(u64, a, "workspace", "mkdir", e);
+        return fsx.writeIn(a, ws, path, data, append);
     }
 
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
@@ -523,34 +525,6 @@ fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?ins
     return m;
 }
 
-/// Read up to `max` bytes at `offset` from an absolute path.
-pub fn readFile(a: std.mem.Allocator, io: std.Io, full: []const u8, offset: u64, max: usize) be.Outcome(be.ReadResult) {
-    const R = be.ReadResult;
-    const f = std.Io.Dir.cwd().openFile(io, full, .{}) catch |e| return be.fromError(R, a, "workspace", "open", e);
-    defer f.close(io);
-    const st = f.stat(io) catch |e| return be.fromError(R, a, "workspace", "stat", e);
-    if (st.kind == .directory) return be.fail(R, protocol.code.bad_params, "path is a directory");
-    if (offset >= st.size) return .{ .ok = .{ .data = "", .size = st.size, .eof = true } };
-    const want: usize = @intCast(@min(@as(u64, max), st.size - offset));
-    const buf = a.alloc(u8, want) catch return be.fail(R, protocol.code.internal, "out of memory");
-    const n = f.readPositionalAll(io, buf, offset) catch |e| return be.fromError(R, a, "workspace", "read", e);
-    return .{ .ok = .{ .data = buf[0..n], .size = st.size, .eof = offset + n >= st.size } };
-}
-
-/// Write (or append) `data` to an absolute path, creating parent dirs.
-pub fn writeFile(io: std.Io, full: []const u8, data: []const u8, append: bool) be.Outcome(u64) {
-    var buf: [128]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
-    if (std.fs.path.dirname(full)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch |e| return be.fromError(u64, a, "workspace", "mkdir", e);
-    const f = std.Io.Dir.cwd().createFile(io, full, .{ .truncate = !append }) catch |e| return be.fromError(u64, a, "workspace", "create", e);
-    defer f.close(io);
-    var off: u64 = 0;
-    if (append) off = (f.stat(io) catch |e| return be.fromError(u64, a, "workspace", "stat", e)).size;
-    f.writePositionalAll(io, data, off) catch |e| return be.fromError(u64, a, "workspace", "write", e);
-    return .{ .ok = data.len };
-}
-
 test "makeMeta validates names" {
     try std.testing.expect(makeMeta("web-1", "", 1, 100) != null);
     try std.testing.expect(makeMeta("Web", "", 1, 100) == null);
@@ -558,21 +532,4 @@ test "makeMeta validates names" {
     try std.testing.expect(makeMeta("a/b", "", 1, 100) == null);
     const m = makeMeta("abc", "base", 5, 7).?;
     try std.testing.expectEqualStrings("abc", m.idSlice());
-}
-
-test "readFile and writeFile round trip with offset and append" {
-    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const io = std.testing.io;
-    const dir = try std.fmt.allocPrint(a, "/tmp/pelican-c6-unit-{d}", .{linux.getpid()});
-    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    const path = try std.fs.path.join(a, &.{ dir, "sub", "f.bin" });
-    try std.testing.expectEqual(@as(u64, 5), writeFile(io, path, "hello", false).ok);
-    try std.testing.expectEqual(@as(u64, 3), writeFile(io, path, "\x00\xff!", true).ok);
-    const r = readFile(a, io, path, 4, 100).ok;
-    try std.testing.expectEqualSlices(u8, "o\x00\xff!", r.data);
-    try std.testing.expect(r.eof);
-    try std.testing.expectEqual(@as(u64, 8), r.size);
-    try std.testing.expectEqualStrings("not_found", readFile(a, io, "/nonexistent/x", 0, 1).fail.code);
 }
