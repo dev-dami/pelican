@@ -142,14 +142,28 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     const mods = try modules.Modules.init(ctx.gpa, ctx.io, paths, mode, ctx.err, settings);
     defer mods.deinit();
 
-    // Socket: 0660 + group pelican (root, if the group exists) or 0600.
+    // Socket: 0600 (root + the daemon user) unless the operator opted in to
+    // a group with `security.socket_group`; then 0660 + that group (root
+    // mode only, and only if the group exists; otherwise 0600, logged).
     var policy: server.PeerPolicy = .{ .euid = linux.geteuid() };
     var sock_gid: ?u32 = null;
-    if (mode == .root) {
-        if (lookupGroup(a, ctx.io, "pelican")) |g| {
+    const group_name: []const u8 = blk: {
+        const config = @import("../config/root.zig");
+        if (comptime @hasField(config.Security, "socket_group")) {
+            const cfg = config.load(a, ctx.io, paths.config_dir) catch break :blk "";
+            break :blk cfg.security.socket_group;
+        }
+        break :blk "";
+    };
+    if (group_name.len > 0) {
+        if (mode != .root) {
+            logLine(ctx.err, "security.socket_group={s} ignored in rootless mode; socket stays 0600", .{group_name});
+        } else if (lookupGroup(a, ctx.io, group_name)) |g| {
             policy.gid = g.gid;
             policy.uids = g.uids;
             sock_gid = g.gid;
+        } else {
+            logLine(ctx.err, "security.socket_group={s}: no such group; socket stays 0600", .{group_name});
         }
     }
     const sock_mode: u32 = if (sock_gid != null) 0o660 else 0o600;
