@@ -16,7 +16,11 @@
 #   network fallback: with no net ns only AF_UNIX (or no socket at all)
 #                passes seccomp; vsock and inet socketpair are denied; host
 #                abstract sockets are out of reach unless --allow-unix.
-#   refusals:    ruid 0 with euid != 0, a path overlapping the run dir.
+#   refusals:    ruid 0 with euid != 0, a path overlapping the run dir,
+#                an inherited TCP stdout under a no-network policy.
+#   peer check:  isSandboxed says yes for a process in the instance cgroup
+#                or pid ns, no for the host shell, yes (fail closed) when
+#                the pid is gone. Reduced warnings are actionable.
 # Rootless rung full must fail with a clear message on this host.
 # Cleans up its temp dir, cgroup and listeners; verifies none of its own
 # mounts (matched by its mktemp path) leak.
@@ -175,6 +179,22 @@ expect "enter cgroup" "0::/" "$(echo "$out" | head -1)"
 expect "enter rlimit" "nofile=77" "$out"
 expect "enter seccomp policy" "Seccomp:	2" "$out"
 
+# --- peer check (isolation.isSandboxed) for daemon socket authorization:
+# a process in the instance cgroup / another pid ns is sandboxed, the host
+# shell is not, a gone pid fails closed.
+"$H" run "${FULL[@]}" --cgroup "$CG" -- /bin/busybox sleep 20 >"$T/peer.out" 2>&1 &
+peerpid=$!
+inst=""
+for _ in $(seq 50); do inst="$(head -n1 "$CG/cgroup.procs")"; [[ -n "$inst" ]] && break; sleep 0.1; done
+[[ -n "$inst" ]] || fail "peer: instance not in $CG: $(cat "$T/peer.out")"
+expect "peer in instance cgroup" "sandboxed=1" "$("$H" sandboxed "$inst" "$CG" 2>&1)"
+expect "peer in instance cgroup (hierarchy path)" "sandboxed=1" "$("$H" sandboxed "$inst" "/$CGNAME" 2>&1)"
+expect "peer in instance pid ns" "sandboxed=1" "$("$H" sandboxed "$inst" 2>&1)"
+expect "host shell is not sandboxed" "sandboxed=0" "$("$H" sandboxed $$ "$CG" 2>&1)"
+echo 1 >"$CG/cgroup.kill"
+wait "$peerpid" || true
+expect "gone pid fails closed" "sandboxed=1" "$("$H" sandboxed "$inst" 2>&1)"
+
 # --- limits_only rlimits
 out="$("$H" run --rung limits_only --cwd / --nofile 99 -- /bin/sh -c 'ulimit -n' 2>&1)" || fail "rlimit: $out"
 expect "limits_only rlimit" "99" "$out"
@@ -237,6 +257,8 @@ $H probe connect 127.0.0.1 $PORT
 echo pid=\$\$
 " 2>&1)" || fail "light no-netns: $out"
 expect "light no-netns reported" "missing=net," "$out"
+expect "light no-netns warning" "c3h: warning: no network namespace: outbound sockets are blocked" "$out"
+expect "light no-netns warning is actionable" "git over ssh and curl will fail" "$out"
 expect "light no-netns inet seccomp" "inet_seccomp=1" "$out"
 expect "light no-netns udp" "udp socket: PERM" "$out"
 expect "light no-netns tcp" "socket: PERM" "$out"
@@ -298,6 +320,13 @@ expect "light enter rlimit" "nofile=66" "$out"
 expect "light enter uid" "65534" "$out"
 expect "light enter landlock" "open: ACCES" "$out"
 expect "light enter seccomp" "keyctl: PERM" "$out"
+
+# --- no-net stdio: an inherited TCP socket as stdout is refused (the
+# inherited fd is snapshotted and checked); limits_only has no net policy
+out="$("$H" run --rung light --uid 65534 --gid 65534 --ws "$T/lws-root" --ro "$H" -- /bin/true 2>&1 >/dev/tcp/127.0.0.1/"$PORT")" \
+  && fail "light with an inherited tcp stdout should be refused"
+expect "no-net inherited tcp stdout" "stdio 1 is a non-unix socket" "$out"
+"$H" run --rung limits_only --cwd / -- /bin/true >/dev/tcp/127.0.0.1/"$PORT" || fail "limits_only tcp stdout"
 
 # --- fds 0 and 1 closed: output and setup errors still work
 out="$("$H" run --rung limits_only --cwd / -- /bin/sh -c 'echo ok-stderr >&2' 2>&1 0<&- 1>&-)" || fail "closed stdio run: $out"
