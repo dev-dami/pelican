@@ -48,7 +48,8 @@ pub const UsernsResult = packed struct(u16) {
     mount: bool = false,
     /// overlay mount inside that userns.
     overlay: bool = false,
-    /// pivot_root into the overlay (or the tmpfs when overlay failed).
+    /// pivot_root into the overlay (or the tmpfs when overlay failed), set
+    /// only after the old root was detached and its mount point removed.
     pivot_root: bool = false,
     /// An allow-all seccomp filter was installed after no_new_privs.
     seccomp: bool = false,
@@ -56,16 +57,34 @@ pub const UsernsResult = packed struct(u16) {
     landlock: bool = false,
     /// Set by the child on exit so a crash (signal) is not read as results.
     valid: bool = false,
-    _pad: u4 = 0,
+    /// The pivot above went into the overlay, not the tmpfs fallback.
+    pivot_overlay: bool = false,
+    _pad: u3 = 0,
 };
 
-/// Prefix of the probe child's scratch dir (`<prefix><pid>`). The dir is
-/// created fresh by the child after its mounts are private, and removed by
-/// the parent. Tests point it under /tmp/pelican-c11*.
+/// What the probe child sends back: result bits plus the scratch dir it
+/// created (name relative to the scratch parent, and its dev/inode), so the
+/// parent removes exactly that dir and nothing else.
+const ChildMsg = extern struct {
+    bits: u16 = 0,
+    name_len: u8 = 0,
+    _r: u8 = 0,
+    dev_major: u32 = 0,
+    dev_minor: u32 = 0,
+    ino: u64 = 0,
+    name: [64]u8 = @splat(0),
+};
+
+/// Prefix of the probe child's scratch dir (`<prefix><pid>-<16 hex>`, the
+/// suffix random, mkdtemp-style). The dir is created fresh by the child
+/// after its mounts are private, and removed by the parent. Tests point it
+/// under /tmp/pelican-c11*.
 pub var scratch_prefix: []const u8 = "/tmp/pelican-probe-";
 
 /// Tests only: behave as if MS_REC|MS_PRIVATE failed in the child.
 var test_fail_private: bool = false;
+/// Tests only: behave as if detaching the old root failed after pivot_root.
+var test_fail_detach: bool = false;
 
 /// What the host supports. Filled by `probe` / `probeWith`.
 pub const Probe = struct {
@@ -91,16 +110,25 @@ pub const Probe = struct {
     psi: bool = false,
 
     // namespaces
+    /// unshare(CLONE_NEWUSER) worked (creation not blocked entirely).
     user_namespaces: bool = false,
     namespaces: bool = false,
+    /// Each id-mapping write in the new user namespace, tracked separately.
+    userns_setgroups: bool = false,
     userns_uid_map: bool = false,
+    userns_gid_map: bool = false,
+    /// setgroups, uid_map and gid_map all succeeded.
+    userns_mapped: bool = false,
     /// Mount propagation could be made private in the probe's mount ns.
     mount_private: bool = false,
     userns_mount: bool = false,
     overlayfs: bool = false,
     overlay_userns: bool = false,
-    /// pivot_root into the overlay worked in the probe's mount ns.
+    /// pivot_root worked in the probe's mount ns and the old root was
+    /// detached and removed (into the overlay or the tmpfs fallback).
     pivot_root: bool = false,
+    /// That pivot went into the overlay, not the tmpfs fallback.
+    pivot_root_overlay: bool = false,
     /// kernel.apparmor_restrict_unprivileged_userns; null when absent.
     apparmor_restrict_userns: ?u8 = null,
     /// user.max_user_namespaces; null when absent.
@@ -202,11 +230,15 @@ fn probeHost(arena: std.mem.Allocator) error{OutOfMemory}!Probe {
     const ur = tryUserns();
     p.user_namespaces = ur.userns;
     p.namespaces = ur.namespaces;
-    p.userns_uid_map = ur.uid_map and ur.gid_map;
+    p.userns_setgroups = ur.setgroups;
+    p.userns_uid_map = ur.uid_map;
+    p.userns_gid_map = ur.gid_map;
+    p.userns_mapped = ur.setgroups and ur.uid_map and ur.gid_map;
     p.mount_private = ur.private_mounts;
     p.userns_mount = ur.mount;
     p.overlay_userns = ur.overlay;
     p.pivot_root = ur.pivot_root;
+    p.pivot_root_overlay = ur.pivot_root and ur.pivot_overlay;
 
     p.landlock_abi = sys.landlock.abiVersion();
     p.landlock_enforced = ur.landlock;
@@ -320,6 +352,100 @@ fn ioUringWorks() bool {
     return true;
 }
 
+/// Split `scratch_prefix` into its parent dir and the name prefix.
+fn splitPrefix(buf: []u8, prefix: []const u8) ?struct { dir: [:0]const u8, base: []const u8 } {
+    const slash = std.mem.lastIndexOfScalar(u8, prefix, '/') orelse return null;
+    const base = prefix[slash + 1 ..];
+    if (base.len == 0 or base.len > 32) return null;
+    const dir = std.fmt.bufPrintSentinel(buf, "{s}", .{if (slash == 0) "/" else prefix[0..slash]}, 0) catch return null;
+    return .{ .dir = dir, .base = base };
+}
+
+/// Pid encoded in a scratch dir name `<base><pid>` or `<base><pid>-<hex>`.
+pub fn stalePid(name: []const u8, base: []const u8) ?linux.pid_t {
+    if (!std.mem.startsWith(u8, name, base)) return null;
+    const rest = name[base.len..];
+    const dash = std.mem.indexOfScalar(u8, rest, '-') orelse rest.len;
+    if (dash < rest.len) {
+        const sfx = rest[dash + 1 ..];
+        if (sfx.len == 0) return null;
+        for (sfx) |c| if (!std.ascii.isHex(c)) return null;
+    }
+    const pid = std.fmt.parseInt(linux.pid_t, rest[0..dash], 10) catch return null;
+    return if (pid > 0) pid else null;
+}
+
+/// Best effort: remove empty scratch dirs left by probe children that died
+/// before their parent could clean up. Only dirs (not symlinks) owned by us
+/// whose pid is gone; rmdir fails harmlessly on anything non-empty.
+fn sweepStale(dir: [:0]const u8, base: []const u8) void {
+    const euid = linux.geteuid();
+    const fd_rc = linux.open(dir, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return;
+    const dfd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(dfd);
+    var buf: [8192]u8 align(8) = undefined;
+    var rounds: usize = 0;
+    while (rounds < 4096) : (rounds += 1) {
+        const r = linux.getdents64(dfd, &buf, buf.len);
+        if (linux.errno(r) != .SUCCESS or r == 0) return;
+        var off: usize = 0;
+        while (off + 19 < r) {
+            const reclen = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
+            if (reclen == 0) return;
+            const name = std.mem.sliceTo(buf[off + 19 .. off + reclen], 0);
+            off += reclen;
+            const pid = stalePid(name, base) orelse continue;
+            if (linux.errno(linux.syscall2(.kill, @as(usize, @bitCast(@as(isize, pid))), 0)) != .SRCH) continue;
+            var nb: [128]u8 = undefined;
+            const nz = std.fmt.bufPrintSentinel(&nb, "{s}", .{name}, 0) catch continue;
+            var st: linux.Statx = undefined;
+            if (linux.errno(linux.statx(dfd, nz, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &st)) != .SUCCESS) continue;
+            if (!linux.S.ISDIR(st.mode) or st.uid != euid) continue;
+            _ = linux.unlinkat(dfd, nz, linux.AT.REMOVEDIR);
+        }
+    }
+}
+
+/// mkdtemp-style: create `<base><pid>-<16 random hex>` under `pfd` with mode
+/// 0700, retrying on EEXIST. Fills `msg` with the name and its dev/inode.
+fn makeScratch(pfd: i32, base: []const u8, msg: *ChildMsg) ?[:0]const u8 {
+    var tries: usize = 0;
+    while (tries < 16) : (tries += 1) {
+        var rnd: [8]u8 = undefined;
+        if (linux.getrandom(&rnd, rnd.len, 0) != rnd.len) return null;
+        const name = std.fmt.bufPrintSentinel(msg.name[0 .. msg.name.len - 1], "{s}{d}-{x}", .{ base, linux.getpid(), &rnd }, 0) catch return null;
+        switch (linux.errno(linux.mkdirat(pfd, name, 0o700))) {
+            .SUCCESS => {},
+            .EXIST => continue,
+            else => return null,
+        }
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(pfd, name, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &st)) != .SUCCESS) return null;
+        msg.name_len = @intCast(name.len);
+        msg.dev_major = st.dev_major;
+        msg.dev_minor = st.dev_minor;
+        msg.ino = st.ino;
+        return name;
+    }
+    return null;
+}
+
+/// Remove the scratch dir the child reported, only if it is still that very
+/// dir: a real directory, ours, same dev and inode.
+fn removeReported(pfd: i32, msg: *const ChildMsg, base: []const u8) bool {
+    if (msg.name_len == 0 or msg.name_len >= msg.name.len) return false;
+    const name = msg.name[0..msg.name_len];
+    if (std.mem.indexOfScalar(u8, name, '/') != null or stalePid(name, base) == null) return false;
+    var nb: [64]u8 = undefined;
+    const nz = std.fmt.bufPrintSentinel(&nb, "{s}", .{name}, 0) catch return false;
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(pfd, nz, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &st)) != .SUCCESS) return false;
+    if (!linux.S.ISDIR(st.mode) or st.uid != linux.geteuid()) return false;
+    if (st.dev_major != msg.dev_major or st.dev_minor != msg.dev_minor or st.ino != msg.ino) return false;
+    return linux.errno(linux.unlinkat(pfd, nz, linux.AT.REMOVEDIR)) == .SUCCESS;
+}
+
 /// Fork a child that tries user namespaces, uid/gid maps and mounts inside
 /// its own namespaces, then exits. The host sees no change.
 pub fn tryUserns() UsernsResult {
@@ -327,10 +453,15 @@ pub fn tryUserns() UsernsResult {
     const gid = linux.getegid();
     var ubuf: [32]u8 = undefined;
     var gbuf: [32]u8 = undefined;
-    var sbuf: [192]u8 = undefined;
+    var dbuf: [160]u8 = undefined;
     const umap = std.fmt.bufPrint(&ubuf, "0 {d} 1\n", .{uid}) catch return .{};
     const gmap = std.fmt.bufPrint(&gbuf, "0 {d} 1\n", .{gid}) catch return .{};
-    const scratch = std.fmt.bufPrintSentinel(&sbuf, "{s}{d}", .{ scratch_prefix, linux.getpid() }, 0) catch return .{};
+    const sp = splitPrefix(&dbuf, scratch_prefix) orelse return .{};
+    sweepStale(sp.dir, sp.base);
+    const pfd_rc = linux.open(sp.dir, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(pfd_rc) != .SUCCESS) return .{};
+    const pfd: i32 = @intCast(pfd_rc);
+    defer _ = linux.close(pfd);
 
     var fds: [2]i32 = undefined;
     if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return .{};
@@ -342,7 +473,7 @@ pub fn tryUserns() UsernsResult {
     }
     if (pid_rc == 0) {
         _ = linux.close(fds[0]);
-        usernsChild(fds[1], umap, gmap, scratch);
+        usernsChild(fds[1], umap, gmap, pfd, sp.dir, sp.base);
     }
     _ = linux.close(fds[1]);
     const pid: linux.pid_t = @intCast(pid_rc);
@@ -354,7 +485,8 @@ pub fn tryUserns() UsernsResult {
         waited = linux.errno(r) == .SUCCESS;
         break;
     }
-    var raw: [2]u8 = .{ 0, 0 };
+    var msg: ChildMsg = .{};
+    const raw = std.mem.asBytes(&msg);
     var n: usize = 0;
     while (n < raw.len) {
         const r = linux.read(fds[0], raw[n..].ptr, raw.len - n);
@@ -364,11 +496,9 @@ pub fn tryUserns() UsernsResult {
     }
     _ = linux.close(fds[0]);
     // The child's mounts died with its namespace; the dir it made is empty.
-    if (sys.statPath(scratch, true)) |st| {
-        if (linux.S.ISDIR(st.mode) and st.uid == uid) _ = linux.rmdir(scratch);
-    }
+    if (n == raw.len) _ = removeReported(pfd, &msg, sp.base);
     if (!waited or n != raw.len or status & 0x7f != 0) return .{};
-    const res: UsernsResult = @bitCast(std.mem.readInt(u16, &raw, .little));
+    const res: UsernsResult = @bitCast(msg.bits);
     return if (res.valid) res else .{};
 }
 
@@ -392,15 +522,16 @@ fn enforceLandlock() bool {
     return true;
 }
 
-fn report(wfd: i32, r: UsernsResult) noreturn {
-    var raw: [2]u8 = undefined;
-    std.mem.writeInt(u16, &raw, @bitCast(r), .little);
-    _ = linux.write(wfd, &raw, raw.len);
+fn report(wfd: i32, r: UsernsResult, msg: *ChildMsg) noreturn {
+    msg.bits = @bitCast(r);
+    const raw = std.mem.asBytes(msg);
+    _ = linux.write(wfd, raw.ptr, raw.len);
     linux.exit_group(0);
 }
 
-fn usernsChild(wfd: i32, umap: []const u8, gmap: []const u8, scratch: [:0]const u8) noreturn {
+fn usernsChild(wfd: i32, umap: []const u8, gmap: []const u8, pfd: i32, dir: [:0]const u8, base: []const u8) noreturn {
     var r: UsernsResult = .{ .valid = true };
+    var msg: ChildMsg = .{};
     r.seccomp = installAllowAllSeccomp();
     const C = linux.CLONE;
     if (linux.errno(linux.unshare(C.NEWUSER | C.NEWNET | C.NEWPID | C.NEWIPC | C.NEWUTS)) == .SUCCESS) {
@@ -419,43 +550,62 @@ fn usernsChild(wfd: i32, umap: []const u8, gmap: []const u8, scratch: [:0]const 
                 linux.errno(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0)) == .SUCCESS;
             if (private_ok) {
                 r.private_mounts = true;
-                scratchMounts(&r, scratch);
+                scratchMounts(&r, pfd, dir, base, &msg);
             }
         }
     }
     // Last: the ruleset would get in the way of the mkdirs above.
     r.landlock = enforceLandlock();
-    report(wfd, r);
+    report(wfd, r, &msg);
 }
 
 /// Mount tmpfs on a dir made fresh here (never over an existing path),
-/// overlay inside it, then pivot_root into it.
-fn scratchMounts(r: *UsernsResult, scratch: [:0]const u8) void {
-    if (linux.errno(linux.mkdir(scratch, 0o700)) != .SUCCESS) return;
-    const dfd_rc = linux.open(scratch, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+/// overlay inside it, then pivot_root into it and drop the old root.
+fn scratchMounts(r: *UsernsResult, pfd: i32, dir: [:0]const u8, base: []const u8, msg: *ChildMsg) void {
+    const name = makeScratch(pfd, base, msg) orelse return;
+    var pbuf: [256]u8 = undefined;
+    const scratch = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}", .{ if (std.mem.eql(u8, dir, "/")) "" else dir, name }, 0) catch return;
+    const dfd_rc = linux.openat(pfd, name, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
     if (linux.errno(dfd_rc) != .SUCCESS) return;
     var vbuf: [64]u8 = undefined;
     const via = std.fmt.bufPrintSentinel(&vbuf, "/proc/self/fd/{d}", .{dfd_rc}, 0) catch return;
     if (linux.errno(linux.mount("none", via, "tmpfs", 0, @intFromPtr("size=1m,mode=0700"))) != .SUCCESS) return;
     r.mount = true;
-    var b: [4][256]u8 = undefined;
+    var b: [4][320]u8 = undefined;
     const names = [_][]const u8{ "l", "u", "w", "m" };
     var sub: [4][:0]const u8 = undefined;
     for (names, 0..) |nm, i| {
         sub[i] = std.fmt.bufPrintSentinel(&b[i], "{s}/{s}", .{ scratch, nm }, 0) catch return;
         _ = linux.mkdir(sub[i], 0o700);
     }
-    var obuf: [900]u8 = undefined;
+    var obuf: [1100]u8 = undefined;
     const opts = std.fmt.bufPrintSentinel(&obuf, "lowerdir={s},upperdir={s},workdir={s}", .{ sub[0], sub[1], sub[2] }, 0) catch return;
     r.overlay = linux.errno(linux.mount("overlay", sub[3], "overlay", 0, @intFromPtr(opts.ptr))) == .SUCCESS;
     const new_root: [:0]const u8 = if (r.overlay) sub[3] else scratch;
     if (linux.errno(linux.chdir(new_root)) != .SUCCESS) return;
-    if (linux.errno(linux.pivot_root(".", ".")) != .SUCCESS) return;
+    if (linux.errno(linux.mkdir("old", 0o700)) != .SUCCESS) return;
+    if (linux.errno(linux.pivot_root(".", "old")) != .SUCCESS) return;
+    if (linux.errno(linux.chdir("/")) != .SUCCESS) return;
+    // Only a pivot whose old root is gone counts.
+    if (test_fail_detach or linux.errno(linux.umount2("/old", 2)) != .SUCCESS) return; // MNT_DETACH
+    if (linux.errno(linux.rmdir("/old")) != .SUCCESS) return;
     r.pivot_root = true;
-    _ = linux.umount2(".", 2); // MNT_DETACH: drop the old root
+    r.pivot_overlay = r.overlay;
 }
 
 pub const Selection = struct { rung: Rung, reasons: []const []const u8 };
+
+/// "uid_map write denied, gid_map write denied" etc. for the writes that failed.
+pub fn deniedMaps(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}![]const u8 {
+    var l: std.ArrayList(u8) = .empty;
+    inline for (.{ .{ p.userns_setgroups, "setgroups" }, .{ p.userns_uid_map, "uid_map" }, .{ p.userns_gid_map, "gid_map" } }) |e| {
+        if (!e[0]) {
+            if (l.items.len > 0) try l.appendSlice(arena, ", ");
+            try l.appendSlice(arena, e[1] ++ " write denied");
+        }
+    }
+    return l.toOwnedSlice(arena);
+}
 
 /// Highest rung the probe results allow, with the reasons recorded. Every
 /// input is something the probe child actually did, not a feature flag.
@@ -476,12 +626,13 @@ pub fn select(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Selection {
     if (!p.namespaces) {
         full_ok = false;
         try A.add(arena, &why, "full: cannot create user+net+pid+ipc+uts namespaces", .{});
-    } else if (!p.userns_uid_map) {
+    } else if (!p.userns_mapped) {
         full_ok = false;
+        const which = try deniedMaps(arena, p);
         if (p.apparmor_restrict_userns orelse 0 != 0)
-            try A.add(arena, &why, "full: uid_map write denied in new user namespace (kernel.apparmor_restrict_unprivileged_userns={d} strips its capabilities)", .{p.apparmor_restrict_userns.?})
+            try A.add(arena, &why, "full: user namespace created but id mapping denied ({s}; kernel.apparmor_restrict_unprivileged_userns={d} strips its capabilities)", .{ which, p.apparmor_restrict_userns.? })
         else
-            try A.add(arena, &why, "full: uid_map write denied in new user namespace", .{});
+            try A.add(arena, &why, "full: user namespace created but id mapping denied ({s})", .{which});
     } else if (!p.mount_private) {
         full_ok = false;
         try A.add(arena, &why, "full: could not make mount propagation private in the user namespace; no mounts were attempted", .{});
@@ -491,9 +642,9 @@ pub fn select(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Selection {
     } else if (!p.overlay_userns) {
         full_ok = false;
         try A.add(arena, &why, "full: overlayfs mount inside the user namespace failed{s}", .{if (p.overlayfs) "" else " (overlay filesystem not available)"});
-    } else if (!p.pivot_root) {
+    } else if (!p.pivot_root_overlay) {
         full_ok = false;
-        try A.add(arena, &why, "full: pivot_root into the overlay failed", .{});
+        try A.add(arena, &why, "full: pivot_root into the overlay (with the old root detached) failed", .{});
     }
     if (!p.seccomp) {
         full_ok = false;
@@ -540,7 +691,7 @@ test "select: rungs and reasons" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
     const ar = a.allocator();
-    const full: Probe = .{ .mode = .root, .namespaces = true, .user_namespaces = true, .userns_uid_map = true, .mount_private = true, .userns_mount = true, .overlay_userns = true, .overlayfs = true, .pivot_root = true, .seccomp = true, .landlock_abi = 4, .landlock_enforced = true };
+    const full: Probe = .{ .mode = .root, .namespaces = true, .user_namespaces = true, .userns_setgroups = true, .userns_uid_map = true, .userns_gid_map = true, .userns_mapped = true, .mount_private = true, .userns_mount = true, .overlay_userns = true, .overlayfs = true, .pivot_root = true, .pivot_root_overlay = true, .seccomp = true, .landlock_abi = 4, .landlock_enforced = true };
     const fs = try select(ar, full);
     try testing.expectEqual(Rung.full, fs.rung);
     try testing.expect(std.mem.indexOf(u8, fs.reasons[fs.reasons.len - 1], "Landlock ABI 4 enforced as an extra layer") != null);
@@ -554,7 +705,7 @@ test "select: rungs and reasons" {
     try testing.expect(std.mem.indexOf(u8, nl.reasons[nl.reasons.len - 1], "Landlock could not be enforced") != null);
 
     // Each proven step is required for full.
-    inline for (.{ "mount_private", "userns_mount", "overlay_userns", "pivot_root", "seccomp" }) |field| {
+    inline for (.{ "userns_mapped", "mount_private", "userns_mount", "overlay_userns", "pivot_root_overlay", "seccomp" }) |field| {
         var q = full;
         @field(q, field) = false;
         try testing.expect((try select(ar, q)).rung != .full);
@@ -563,8 +714,9 @@ test "select: rungs and reasons" {
     var no_sc = full;
     no_sc.seccomp = false;
     try testing.expectEqual(Rung.limits_only, (try select(ar, no_sc)).rung);
+    // A pivot that only reached the tmpfs fallback is not the overlay pivot.
     var no_pr = full;
-    no_pr.pivot_root = false;
+    no_pr.pivot_root_overlay = false;
     const ps = try select(ar, no_pr);
     try testing.expectEqual(Rung.light, ps.rung);
     try testing.expect(std.mem.indexOf(u8, ps.reasons[0], "pivot_root") != null);
@@ -575,10 +727,19 @@ test "select: rungs and reasons" {
     var light = full;
     light.mode = .rootless;
     light.userns_uid_map = false;
+    light.userns_mapped = false;
     light.apparmor_restrict_userns = 1;
     const s = try select(ar, light);
     try testing.expectEqual(Rung.light, s.rung);
     try testing.expect(std.mem.indexOf(u8, s.reasons[0], "apparmor_restrict_unprivileged_userns=1") != null);
+    try testing.expect(std.mem.indexOf(u8, s.reasons[0], "created but id mapping denied (uid_map write denied;") != null);
+    // uid_map alone succeeding is not "mapped": each write is reported.
+    var gid_only = full;
+    gid_only.userns_gid_map = false;
+    gid_only.userns_mapped = false;
+    const gs = try select(ar, gid_only);
+    try testing.expect(gs.rung != .full);
+    try testing.expect(std.mem.indexOf(u8, gs.reasons[0], "(gid_map write denied)") != null);
 
     // Landlock ABI reported but not enforceable: not light.
     var lim = light;
@@ -600,28 +761,68 @@ test "parsers" {
     try testing.expect(isStaticElf("/proc/self/exe")); // our test binary is static (no libc)
 }
 
-/// Independent of the probe: can a fresh user namespace write its uid_map?
-/// 1 yes, 0 no, null when the fork itself failed.
-fn observeUidMap() ?bool {
+const Observed = struct { created: bool, mapped: bool };
+
+/// Independent of the probe, like `unshare -U true` vs `unshare -Ur true`:
+/// can a user namespace be created, and can it write setgroups, uid_map and
+/// gid_map? Null when the fork itself failed.
+fn observeUserns() ?Observed {
     const uid = linux.geteuid();
+    const gid = linux.getegid();
     const pid_rc = linux.fork();
     if (linux.errno(pid_rc) != .SUCCESS) return null;
     if (pid_rc == 0) {
-        if (linux.errno(linux.unshare(linux.CLONE.NEWUSER)) != .SUCCESS) linux.exit_group(1);
+        if (linux.errno(linux.unshare(linux.CLONE.NEWUSER)) != .SUCCESS) linux.exit_group(2);
         var b: [32]u8 = undefined;
-        const m = std.fmt.bufPrint(&b, "0 {d} 1\n", .{uid}) catch linux.exit_group(1);
-        sys.writeFile("/proc/self/uid_map", m) catch linux.exit_group(1);
+        sys.writeFile("/proc/self/setgroups", "deny") catch linux.exit_group(1);
+        sys.writeFile("/proc/self/uid_map", std.fmt.bufPrint(&b, "0 {d} 1\n", .{uid}) catch linux.exit_group(1)) catch linux.exit_group(1);
+        sys.writeFile("/proc/self/gid_map", std.fmt.bufPrint(&b, "0 {d} 1\n", .{gid}) catch linux.exit_group(1)) catch linux.exit_group(1);
         linux.exit_group(0);
     }
     var status: u32 = 0;
     while (linux.errno(linux.waitpid(@intCast(pid_rc), &status, 0)) == .INTR) {}
-    return status == 0;
+    if (status & 0x7f != 0) return null;
+    const code = (status >> 8) & 0xff;
+    return .{ .created = code != 2, .mapped = code == 0 };
+}
+
+/// Entries in the scratch parent dir whose name starts with the prefix base.
+fn scratchCount() usize {
+    var dbuf: [160]u8 = undefined;
+    const sp = splitPrefix(&dbuf, scratch_prefix) orelse return 999;
+    const fd_rc = linux.open(sp.dir, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return 999;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var buf: [8192]u8 align(8) = undefined;
+    var n: usize = 0;
+    while (true) {
+        const r = linux.getdents64(fd, &buf, buf.len);
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        var off: usize = 0;
+        while (off < r) {
+            const reclen = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
+            if (std.mem.startsWith(u8, std.mem.sliceTo(buf[off + 19 .. off + reclen], 0), sp.base)) n += 1;
+            off += reclen;
+        }
+    }
+    return n;
 }
 
 fn scratchLeft() bool {
-    var b: [128]u8 = undefined;
-    const s = std.fmt.bufPrintSentinel(&b, "{s}{d}", .{ scratch_prefix, linux.getpid() }, 0) catch return true;
-    return sys.exists(s);
+    return scratchCount() != 0;
+}
+
+/// CPU time (user+sys) of this process and its waited-for children, in us.
+fn cpuUs() u64 {
+    var t: u64 = 0;
+    for ([_]i32{ 0, -1 }) |who| { // RUSAGE_SELF, RUSAGE_CHILDREN
+        var ru: linux.rusage = undefined;
+        if (linux.errno(linux.getrusage(who, &ru)) != .SUCCESS) continue;
+        for ([_]linux.timeval{ ru.utime, ru.stime }) |tv|
+            t += @as(u64, @intCast(tv.sec)) * 1_000_000 + @as(u64, @intCast(tv.usec));
+    }
+    return t;
 }
 
 test "probe the real host" {
@@ -632,16 +833,16 @@ test "probe the real host" {
     const saved = scratch_prefix;
     scratch_prefix = "/tmp/pelican-c11-probe-";
     defer scratch_prefix = saved;
-    // Best of three: the bound is on the probe's own cost, not on scheduler
-    // noise from a loaded host.
+    // Best of three, in CPU time (ours plus the probe child's): the bound is
+    // on the probe's own cost, not on scheduler noise from a loaded host.
     var best: u64 = std.math.maxInt(u64);
     var p: Probe = undefined;
     for (0..3) |_| {
-        const t0 = sys.monoNs();
+        const c0 = cpuUs();
         p = try probeWith(a.allocator(), &env);
-        best = @min(best, (sys.monoNs() - t0) / std.time.ns_per_ms);
+        best = @min(best, (cpuUs() - c0) / 1000);
     }
-    if (best >= 50) std.debug.print("probe took {d} ms at best\n", .{best});
+    if (best >= 50) std.debug.print("probe used {d} ms CPU at best\n", .{best});
     try testing.expect(best < 50);
     try testing.expect(!scratchLeft());
     try testing.expect(p.kernel_release.len > 0);
@@ -649,9 +850,15 @@ test "probe the real host" {
     try testing.expect(p.reasons.len > 0);
     // Consistency with an independent observation, whatever this host's
     // policy is.
-    if (observeUidMap()) |uidmap| try testing.expectEqual(uidmap, p.userns_uid_map);
+    if (observeUserns()) |o| {
+        try testing.expectEqual(o.created, p.user_namespaces);
+        try testing.expectEqual(o.mapped, p.userns_mapped);
+    }
+    try testing.expectEqual(p.userns_setgroups and p.userns_uid_map and p.userns_gid_map, p.userns_mapped);
+    if (p.pivot_root) try testing.expect(p.userns_mount);
+    if (p.pivot_root_overlay) try testing.expect(p.pivot_root and p.overlay_userns);
     try testing.expectEqual((try select(a.allocator(), p)).rung, p.rung);
-    if (p.rung == .full) try testing.expect(p.userns_uid_map and p.mount_private and p.overlay_userns and p.pivot_root and p.seccomp);
+    if (p.rung == .full) try testing.expect(p.userns_mapped and p.mount_private and p.overlay_userns and p.pivot_root_overlay and p.seccomp);
     if (p.rung == .light) try testing.expect(p.namespaces and p.landlock_enforced and p.seccomp);
     if (p.landlock_enforced) try testing.expect(p.landlock_abi > 0);
     if (p.userns_mount) try testing.expect(p.mount_private);
@@ -667,4 +874,98 @@ test "probe child: failed MS_PRIVATE means no mount at all" {
     try testing.expect(r.valid);
     try testing.expect(!r.private_mounts and !r.mount and !r.overlay and !r.pivot_root);
     try testing.expect(!scratchLeft());
+}
+
+test "probe child: pivot counts only once the old root is detached" {
+    const saved = scratch_prefix;
+    scratch_prefix = "/tmp/pelican-c11-probe-dt-";
+    defer scratch_prefix = saved;
+    const ok = tryUserns();
+    try testing.expect(ok.valid);
+    try testing.expect(!scratchLeft());
+    test_fail_detach = true;
+    defer test_fail_detach = false;
+    const r = tryUserns();
+    try testing.expect(r.valid);
+    try testing.expect(!r.pivot_root and !r.pivot_overlay);
+    // Everything before the detach still happened where the host allows it.
+    try testing.expectEqual(ok.mount, r.mount);
+    try testing.expectEqual(ok.overlay, r.overlay);
+    try testing.expect(!scratchLeft());
+}
+
+test "stalePid parses scratch names" {
+    try testing.expectEqual(@as(?linux.pid_t, 42), stalePid("pp-42-00ff", "pp-"));
+    try testing.expectEqual(@as(?linux.pid_t, 42), stalePid("pp-42", "pp-"));
+    try testing.expect(stalePid("pp-42-", "pp-") == null);
+    try testing.expect(stalePid("pp-42-xyz", "pp-") == null);
+    try testing.expect(stalePid("pp-0-ab", "pp-") == null);
+    try testing.expect(stalePid("qq-42-ab", "pp-") == null);
+    try testing.expect(stalePid("pp-x-ab", "pp-") == null);
+}
+
+test "scratch dir: random names, exact removal, stale sweep" {
+    var dbuf: [160]u8 = undefined;
+    const sp = splitPrefix(&dbuf, "/tmp/pelican-c11-sc-").?;
+    try testing.expectEqualStrings("/tmp", sp.dir);
+    try testing.expectEqualStrings("pelican-c11-sc-", sp.base);
+    // Own parent dir made with a random name, so nothing outside it is touched.
+    var pb: [64]u8 = undefined;
+    var rnd: [6]u8 = undefined;
+    _ = linux.getrandom(&rnd, rnd.len, 0);
+    const parent = try std.fmt.bufPrintSentinel(&pb, "/tmp/pelican-c11-sc.{x}", .{&rnd}, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdir(parent, 0o700)));
+    const pfd: i32 = @intCast(linux.open(parent, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
+    defer {
+        _ = linux.close(pfd);
+        for ([_][:0]const u8{ "pp-1-ab", "pp-2147483646-ab", "pp-2147483645-ab", "pp-2147483644-ab/x", "pp-2147483644-ab", "target" }) |n|
+            _ = linux.unlinkat(pfd, n, linux.AT.REMOVEDIR);
+        _ = linux.unlinkat(pfd, "pp-2147483645-ab", 0);
+        _ = linux.rmdir(parent);
+    }
+
+    var m1: ChildMsg = .{};
+    var m2: ChildMsg = .{};
+    const n1 = makeScratch(pfd, "pp-", &m1).?;
+    const n2 = makeScratch(pfd, "pp-", &m2).?;
+    try testing.expect(!std.mem.eql(u8, n1, n2));
+    try testing.expectEqual(@as(usize, "pp-".len + 1 + 16), n1.len - std.fmt.count("{d}", .{linux.getpid()}));
+    // Same name but a different inode (dir swapped): not removed.
+    var swapped = m1;
+    swapped.ino +%= 1;
+    try testing.expect(!removeReported(pfd, &swapped, "pp-"));
+    try testing.expect(removeReported(pfd, &m1, "pp-"));
+    // Replaced by a symlink after the child reported it: left alone.
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlinkat(pfd, n2, linux.AT.REMOVEDIR)));
+    _ = linux.mkdirat(pfd, "target", 0o700);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlinkat("target", pfd, n2)));
+    try testing.expect(!removeReported(pfd, &m2, "pp-"));
+    _ = linux.unlinkat(pfd, n2, 0);
+    // A name with a slash or a foreign prefix is never acted on.
+    var bad = m1;
+    @memcpy(bad.name[0..6], "../etc");
+    bad.name_len = 6;
+    try testing.expect(!removeReported(pfd, &bad, "pp-"));
+
+    // Stale sweep: dead pid + empty dir of ours goes; live pid, symlink,
+    // and non-empty dirs stay.
+    _ = linux.mkdirat(pfd, "pp-2147483646-ab", 0o700);
+    _ = linux.mkdirat(pfd, "pp-1-ab", 0o700);
+    _ = linux.symlinkat("target", pfd, "pp-2147483645-ab");
+    _ = linux.mkdirat(pfd, "pp-2147483644-ab", 0o700);
+    _ = linux.mkdirat(pfd, "pp-2147483644-ab/x", 0o700);
+
+    sweepStale(parent, "pp-");
+
+    var st: linux.Statx = undefined;
+    const S = struct {
+        fn there(fd: i32, n: [*:0]const u8, out: *linux.Statx) bool {
+            return linux.errno(linux.statx(fd, n, linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, out)) == .SUCCESS;
+        }
+    };
+    try testing.expect(!S.there(pfd, "pp-2147483646-ab", &st));
+    try testing.expect(S.there(pfd, "pp-1-ab", &st));
+    try testing.expect(S.there(pfd, "pp-2147483645-ab", &st));
+    try testing.expect(S.there(pfd, "pp-2147483644-ab", &st));
+    try testing.expect(S.there(pfd, "target", &st));
 }
