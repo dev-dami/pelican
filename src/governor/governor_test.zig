@@ -1170,3 +1170,41 @@ test "MEDIUM: never shed a passive resident and waive a backoff in the same tick
     try t.expectEqual(@as(usize, 0), p2.evict.len);
     try t.expectEqual(@as(usize, 1), p2.admit.len);
 }
+
+const Load = struct { ns: u64, admits: usize, evicts: usize, queued: usize };
+
+/// One plan over `n` residents and `n` requests built so that a quadratic
+/// planner scans the whole victim list per request: n-1 small idle victims,
+/// one hog; half the requests are too big to fit even after evicting every
+/// victim (each one searches again), half are small and consume victims.
+fn planLoad(n: usize) !Load {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b: gov.Budget = .{ .memory = 64 * GiB, .max_active = @intCast(4 * n) };
+    const insts = try a.alloc(gov.Instance, n);
+    const reqs = try a.alloc(gov.Request, n);
+    for (insts, 0..) |*i, k| i.* = .{ .id = try std.fmt.allocPrint(a, "i{d}", .{k}), .state = .idle, .last_active_ms = @intCast(k), .memory_current = 1 * MiB, .memory_min = 1 * MiB, .memory_default = 2 * MiB };
+    insts[0] = .{ .id = "hog", .state = .running, .memory_current = 40 * GiB, .memory_min = 1 * GiB, .memory_default = 40 * GiB, .memory_max = 48 * GiB };
+    for (reqs, 0..) |*r, k| {
+        const big = k % 2 == 0;
+        r.* = .{ .id = try std.fmt.allocPrint(a, "r{d}", .{k}), .arrived_ms = 1000, .memory_min = 1 * MiB, .memory_default = if (big) 20 * GiB else 2 * MiB, .memory_max = 32 * GiB };
+    }
+    var g = gov.Governor.init(b);
+    const t0 = std.Io.Clock.cpu_thread.now(t.io).toNanoseconds();
+    const p = try g.plan(a, .{ .now_ms = 2000, .budget = b, .settings = .{ .hibernation = false }, .instances = insts, .requests = reqs, .parent_memory_current = 40 * GiB });
+    const t1 = std.Io.Clock.cpu_thread.now(t.io).toNanoseconds();
+    return .{ .ns = @intCast(@max(0, t1 - t0)), .admits = p.admit.len, .evicts = p.evict.len, .queued = p.queue.len };
+}
+
+test "bench: 10k instances x 10k requests plan within a CPU-time bound" {
+    const r = try planLoad(10_000);
+    try t.expect(r.admits > 0);
+    try t.expect(r.evicts > 0); // the cursor really moved
+    try t.expect(r.queued >= 5_000); // every big request searched and failed
+    // Measured on this host (Debug build, thread CPU time): ~40 ms; the
+    // pre-fix planner (per-request rescan from the cursor) took ~2.66 s on
+    // the same load. 500 ms leaves >10x headroom for slower machines and
+    // stays 5x below the quadratic cost. CPU time, not wall time.
+    try t.expect(r.ns < 500 * std.time.ns_per_ms);
+}
