@@ -77,6 +77,13 @@ json="$("$P" doctor --json)"
 has "$json" '"usable":true' "doctor --json"
 check_rung "$out" "$json" "doctor as $(id -u)"
 [[ $(id -u) -ne 0 ]] || has "$out" "mode: root" "root doctor"
+if [[ $(id -u) -eq 0 && -d /sys/module/overlay ]]; then
+  # Root with overlay loaded (this host): every step works, so full. Guards
+  # against the probe mounting on a target from the host mount namespace.
+  [[ "$(rung_of "$out")" == full ]] || fail "root doctor: rung '$(rung_of "$out")', want full"
+  has "$out" "✓ overlayfs" "root doctor"
+  has "$out" "✓ pivot_root: pivot_root into an overlay worked" "root doctor"
+fi
 
 # expect_bad <run dir> <text>: doctor refuses the run dir with exit 1.
 expect_bad() {
