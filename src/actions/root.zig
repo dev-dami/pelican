@@ -62,6 +62,13 @@ pub const Plan = struct {
     /// Payload file written for this event ("" if none). Shared by every plan
     /// of the event; the daemon removes it (`PayloadDir.remove`) when done.
     payload_file: []const u8 = "",
+    /// With `Dispatcher.payload_fd`: an O_RDONLY|O_CLOEXEC fd on
+    /// `payload_file`, else -1. Shared by every plan of the event. The
+    /// daemon dup2s it to a fixed fd in each child between fork and exec
+    /// (the dup2 copy has CLOEXEC cleared; the original stays CLOEXEC), and
+    /// closes it once when the event's plans are spawned. `Router` closes
+    /// it itself after the sink returns, so a sink keeps it only by dup.
+    payload_fd: linux.fd_t = -1,
 };
 
 /// Why an action was rejected at compile time or skipped at match time.
@@ -96,6 +103,9 @@ pub const Dispatcher = struct {
     star: []const u32 = &.{},
     /// Where payload files are written; null = no PELICAN_EVENT_PAYLOAD.
     payload_dir: ?*const PayloadDir = null,
+    /// Also hand out `Plan.payload_fd` (needs `payload_dir`). The daemon
+    /// chooses: path in env (stable absolute path), fd, or both.
+    payload_fd: bool = false,
     /// Cap on rendered argv bytes per event across all matching rules.
     max_rendered_bytes: usize = default_max_rendered_bytes,
     /// Non-fatal lint from compile (templated operand without `--` in rules
@@ -275,7 +285,8 @@ pub const Dispatcher = struct {
         // Env is shared by every plan of the event; a NUL or an unwritable
         // payload file fails them all (no plan runs with partial env).
         var payload_file: []const u8 = "";
-        const env = self.eventEnv(arena, &ev, &payload_file) catch |e| switch (e) {
+        var payload_fd: linux.fd_t = -1;
+        const env = self.eventEnv(arena, &ev, &payload_file, &payload_fd) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NulByte, error.PayloadWrite => |why| {
                 if (failures) |f| for (plans.items) |p| try f.append(arena, .{ .action = p.action.name, .err = why });
@@ -285,6 +296,7 @@ pub const Dispatcher = struct {
         for (plans.items) |*p| {
             p.env = env;
             p.payload_file = payload_file;
+            p.payload_fd = payload_fd;
         }
         return plans.items;
     }
@@ -326,19 +338,26 @@ pub const Dispatcher = struct {
         return argv;
     }
 
-    fn eventEnv(self: *const Dispatcher, arena: std.mem.Allocator, ev: *const events.Event, payload_file: *[]const u8) error{ OutOfMemory, NulByte, PayloadWrite }![]const EnvVar {
+    fn eventEnv(self: *const Dispatcher, arena: std.mem.Allocator, ev: *const events.Event, payload_file: *[]const u8, payload_fd: *linux.fd_t) error{ OutOfMemory, NulByte, PayloadWrite }![]const EnvVar {
         var env: std.ArrayList(EnvVar) = .empty;
         try env.append(arena, .{ .name = "PELICAN_EVENT_TOPIC", .value = ev.topic });
         try env.append(arena, .{ .name = "PELICAN_EVENT_ID", .value = try std.fmt.allocPrint(arena, "{d}", .{ev.id}) });
         try env.append(arena, .{ .name = "PELICAN_EVENT_SOURCE", .value = ev.source });
         for (env.items) |e| if (std.mem.indexOfScalar(u8, e.value, 0) != null) return error.NulByte;
         if (self.payload_dir) |pd| {
+            try env.ensureUnusedCapacity(arena, 1);
             const path = pd.write(arena, ev) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.PayloadWrite,
             };
+            if (self.payload_fd) {
+                payload_fd.* = pd.openRead(path) catch {
+                    pd.remove(path);
+                    return error.PayloadWrite;
+                };
+            }
             payload_file.* = path;
-            try env.append(arena, .{ .name = "PELICAN_EVENT_PAYLOAD", .value = path });
+            env.appendAssumeCapacity(.{ .name = "PELICAN_EVENT_PAYLOAD", .value = path });
         }
         return env.items;
     }
@@ -349,17 +368,31 @@ pub const Dispatcher = struct {
 /// exactly 0700. Files are created relative to that fd with O_CREAT|O_EXCL|
 /// O_NOFOLLOW, mode 0600, named `event-<id>-<16 hex random>.json`, so a
 /// pre-planted file or symlink can never be written through.
+///
+/// Stable child path: `open` records the directory's absolute canonical path
+/// (read back from the opened fd, so relative input and symlinked ancestors
+/// resolve once) and checks the chain of ancestors from `/` down: each must
+/// be a directory owned by root or our euid, and not group/other-writable
+/// unless sticky and root-owned (like /tmp). So no other user can rename or
+/// swap a component, and the path in PELICAN_EVENT_PAYLOAD names the file
+/// written. Paths containing NUL are rejected.
 pub const PayloadDir = struct {
     fd: linux.fd_t,
-    /// Borrowed; must outlive the PayloadDir.
-    path: []const u8,
+    path_buf: [std.fs.max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
 
-    pub const OpenError = error{ NameTooLong, NotDirectory, NotOwned, BadMode, SyscallFailed };
+    pub const OpenError = error{ NameTooLong, NotDirectory, NotOwned, BadMode, SyscallFailed, InvalidPath, UntrustedPath };
     pub const WriteError = error{ OutOfMemory, CreateFailed, WriteFailed };
+
+    /// Absolute canonical path recorded at `open`.
+    pub fn absPath(self: *const PayloadDir) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
 
     /// Opens `path`, creating it with mode 0700 if missing (parent must exist).
     pub fn open(path: []const u8) OpenError!PayloadDir {
         var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
         if (path.len == 0 or path.len >= zbuf.len) return error.NameTooLong;
         @memcpy(zbuf[0..path.len], path);
         zbuf[path.len] = 0;
@@ -380,7 +413,59 @@ pub const PayloadDir = struct {
         if (!linux.S.ISDIR(st.mode)) return error.NotDirectory;
         if (st.uid != linux.geteuid()) return error.NotOwned;
         if (st.mode & 0o7777 != 0o700) return error.BadMode;
-        return .{ .fd = fd, .path = path };
+        var pd: PayloadDir = .{ .fd = fd };
+        // Canonical absolute path of what we actually opened.
+        var lbuf: [32]u8 = undefined;
+        const link = std.fmt.bufPrintZ(&lbuf, "/proc/self/fd/{d}", .{fd}) catch unreachable;
+        const n = linux.readlink(link.ptr, &pd.path_buf, pd.path_buf.len);
+        if (linux.errno(n) != .SUCCESS) return error.SyscallFailed;
+        if (n == 0 or n >= pd.path_buf.len) return error.NameTooLong;
+        pd.path_len = n;
+        const abs = pd.absPath();
+        if (abs[0] != '/' or std.mem.endsWith(u8, abs, " (deleted)")) return error.InvalidPath;
+        try trustedChain(abs);
+        return pd;
+    }
+
+    /// Every proper ancestor of absolute `abs` (from "/" down) must be a real
+    /// directory owned by root or euid, and not group/other-writable unless
+    /// it is sticky and root-owned.
+    fn trustedChain(abs: []const u8) OpenError!void {
+        var zbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const euid = linux.geteuid();
+        var end: usize = 0;
+        while (true) {
+            // Ancestor = abs[0..end] ("/" when end == 0).
+            const anc = if (end == 0) "/" else abs[0..end];
+            @memcpy(zbuf[0..anc.len], anc);
+            zbuf[anc.len] = 0;
+            var st: linux.Statx = undefined;
+            const AT_SYMLINK_NOFOLLOW = 0x100;
+            if (linux.errno(linux.statx(linux.AT.FDCWD, @ptrCast(&zbuf), AT_SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true }, &st)) != .SUCCESS) return error.SyscallFailed;
+            if (!linux.S.ISDIR(st.mode)) return error.UntrustedPath;
+            if (st.uid != 0 and st.uid != euid) return error.UntrustedPath;
+            const shared_w = st.mode & 0o022 != 0;
+            const sticky_root = st.mode & 0o1000 != 0 and st.uid == 0;
+            if (shared_w and !sticky_root) return error.UntrustedPath;
+            const next = std.mem.indexOfScalarPos(u8, abs, end + 1, '/') orelse return;
+            end = next;
+        }
+    }
+
+    /// Fresh O_RDONLY|O_CLOEXEC fd on a file returned by `write` (opened
+    /// relative to the directory fd, O_NOFOLLOW). The caller owns it.
+    pub fn openRead(self: *const PayloadDir, file_path: []const u8) error{OpenFailed}!linux.fd_t {
+        const base = std.fs.path.basename(file_path);
+        var buf: [64]u8 = undefined;
+        const z = std.fmt.bufPrintZ(&buf, "{s}", .{base}) catch return error.OpenFailed;
+        while (true) {
+            const r = linux.openat(self.fd, z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+            switch (linux.errno(r)) {
+                .SUCCESS => return @intCast(r),
+                .INTR => continue,
+                else => return error.OpenFailed,
+            }
+        }
     }
 
     pub fn close(self: *PayloadDir) void {
@@ -422,7 +507,7 @@ pub const PayloadDir = struct {
                 else => return error.WriteFailed,
             }
         }
-        return std.fmt.allocPrint(arena, "{s}/{s}", .{ self.path, name }) catch return error.OutOfMemory;
+        return std.fmt.allocPrint(arena, "{s}/{s}", .{ self.absPath(), name }) catch return error.OutOfMemory;
     }
 
     /// Remove a file returned by `write` (only its base name is used).
@@ -487,6 +572,7 @@ pub const Router = struct {
             return;
         };
         for (plans) |*p| self.sink.on_plan(self.sink.ctx, p, ev);
+        if (plans.len > 0 and plans[0].payload_fd >= 0) _ = linux.close(plans[0].payload_fd);
         if (self.sink.on_failure) |f| for (fails.items) |x| f(self.sink.ctx, x, ev);
     }
 };
@@ -757,6 +843,85 @@ test "payload dir: refuses wrong mode, symlinks, and dirs owned by another uid" 
         _ = linux.fchownat(linux.AT.FDCWD, zpath(&zb, base, "other"), 65534, 65534, 0);
         try testing.expectError(error.NotOwned, PayloadDir.open(try std.fmt.allocPrint(ar, "{s}/other", .{base})));
     }
+}
+
+test "fix2: payload dir records an absolute path, rejects NUL and untrusted ancestors" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", ar);
+    // Relative input with dot segments: recorded as the canonical absolute path.
+    const rel = try std.fmt.allocPrint(ar, ".zig-cache/tmp/{s}/./pd", .{&tmp.sub_path});
+    var pd = try PayloadDir.open(rel);
+    defer pd.close();
+    try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "{s}/pd", .{base}), pd.absPath());
+    const p = try pd.write(ar, &.{ .topic = "a", .id = 3, .payload = "{}" });
+    try testing.expect(std.fs.path.isAbsolute(p));
+    pd.remove(p);
+    try testing.expectError(error.InvalidPath, PayloadDir.open("/tmp/x\x00y"));
+    // A group/other-writable, non-sticky ancestor is untrusted.
+    var zb: [std.fs.max_path_bytes]u8 = undefined;
+    _ = linux.mkdirat(linux.AT.FDCWD, zpath(&zb, base, "ww"), 0o700);
+    _ = linux.fchmodat(linux.AT.FDCWD, zpath(&zb, base, "ww"), 0o777);
+    try testing.expectError(error.UntrustedPath, PayloadDir.open(try std.fmt.allocPrint(ar, "{s}/ww/pd", .{base})));
+    // Sticky + root-owned (like /tmp) is fine when we are root.
+    if (linux.geteuid() == 0) {
+        _ = linux.fchmodat(linux.AT.FDCWD, zpath(&zb, base, "ww"), 0o1777);
+        var pd2 = try PayloadDir.open(try std.fmt.allocPrint(ar, "{s}/ww/pd", .{base}));
+        pd2.close();
+    }
+}
+
+test "fix2: payload_fd option hands out an O_RDONLY|O_CLOEXEC fd; Router closes it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const dir = try std.fmt.allocPrint(ar, "{s}/pd", .{try tmp.dir.realPathFileAlloc(testing.io, ".", ar)});
+    var pd = try PayloadDir.open(dir);
+    defer pd.close();
+    var d = try Dispatcher.init(testing.allocator, &test_rules);
+    defer d.deinit(testing.allocator);
+    d.payload_dir = &pd;
+    d.payload_fd = true;
+    const ev: events.Event = .{ .topic = "github.pull_request.opened", .source = "http", .id = 9, .payload = "{\"number\":42}" };
+    const plans = try d.match(ar, ev);
+    try testing.expectEqual(@as(usize, 4), plans.len);
+    const fd = plans[0].payload_fd;
+    try testing.expect(fd >= 0);
+    try testing.expectEqual(fd, plans[3].payload_fd);
+    const fl = linux.fcntl(fd, linux.F.GETFL, 0);
+    try testing.expectEqual(@as(usize, 0), fl & 0o3); // O_RDONLY
+    try testing.expect(linux.fcntl(fd, linux.F.GETFD, 0) & linux.FD_CLOEXEC != 0);
+    var buf: [64]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    try testing.expectEqualStrings("{\"number\":42}", buf[0..n]);
+    _ = linux.close(fd);
+    pd.remove(plans[0].payload_file);
+    // Router: fd valid during the sink call, closed after.
+    const S = struct {
+        fd: linux.fd_t = -1,
+        fn onPlan(ctx: ?*anyopaque, p: *const Plan, _: *const events.Event) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.fd = p.payload_fd;
+            std.debug.assert(linux.errno(linux.fcntl(p.payload_fd, linux.F.GETFD, 0)) == .SUCCESS);
+        }
+    };
+    var s: S = .{};
+    var router = Router.init(testing.allocator, &d, .{ .ctx = &s, .on_plan = S.onPlan });
+    defer router.deinit();
+    const sub = router.subscriber();
+    sub.on_event(sub.ctx, &ev);
+    try testing.expect(s.fd >= 0);
+    try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(s.fd, linux.F.GETFD, 0)));
+    // Clean the file the router's event wrote.
+    var it_dir = try std.Io.Dir.cwd().openDir(testing.io, dir, .{ .iterate = true });
+    defer it_dir.close(testing.io);
+    var it = it_dir.iterate();
+    while (try it.next(testing.io)) |e| pd.remove(e.name);
 }
 
 test "dispatcher writes one payload file per event and points env at it" {
