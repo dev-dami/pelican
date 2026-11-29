@@ -285,35 +285,97 @@ sys.exit(1)'
 fi
 
 # --- k. crash: SIGKILL the daemon with w1 running, restart, nothing stranded ------
-# A restarted daemon evicts every instance (no process survives a restart), so
-# w1's leftover process must be killed (root: adoptOrKill on the old cgroup;
-# rootless without a cgroup: w1 is the init of its pid namespace) and its
-# cgroup removed; w1 itself stays, evicted, for step i.
+# Restart policy: an instance the store marks running is re-adopted when its
+# cgroup is provably ours (root: adoptOrKill; its processes live on, exec is
+# refused until a hibernate + resume); otherwise (rootless without a cgroup:
+# w1 is the init of its pid namespace, found by its pid record) it is killed
+# and marked hibernated. Either way nothing runs that the daemon cannot stop.
+start_daemon() {
+  "$PELICAN" "${dargs[@]}" >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  up=0
+  for _ in $(seq 100); do
+    if P status >/dev/null 2>&1; then up=1; break; fi
+    kill -0 "$daemon_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+}
 k_ok=1 k_why=""
 pgrep -f "$mark" >/dev/null || { k_ok=0; k_why+=" w1-not-running-before"; }
 kill -KILL "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
-"$PELICAN" "${dargs[@]}" >>"$logf" 2>&1 </dev/null &
-daemon_pid=$!
-up=0
-for _ in $(seq 100); do
-  if P status >/dev/null 2>&1; then up=1; break; fi
-  kill -0 "$daemon_pid" 2>/dev/null || break
-  sleep 0.1
-done
+start_daemon
 [[ $up -eq 1 ]] || { k_ok=0; k_why+=" restart"; }
+if grep -q "re-adopted running instance w1" "$logf"; then
+  k_mode="re-adopted"
+  pgrep -f "$mark" >/dev/null || { k_ok=0; k_why+=" adopted-but-not-running"; }
+  P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active|idle)' || { k_ok=0; k_why+=" adopted-not-listed-running"; }
+  out="$(P exec w1 -- true 2>&1)" && { k_ok=0; k_why+=" exec-on-adopted-accepted"; }
+  grep -q "re-adopted" <<<"$out" || { k_ok=0; k_why+=" exec-refusal($out)"; }
+  # Hibernate stops the adopted processes and removes the cgroup.
+  P hibernate w1 >/dev/null 2>&1 || { k_ok=0; k_why+=" hibernate-adopted"; }
+else
+  k_mode="killed"
+fi
 for _ in $(seq 50); do pgrep -f "$mark" >/dev/null || break; sleep 0.1; done
 if pgrep -f "$mark" >/dev/null; then k_ok=0; k_why+=" stranded:$(pgrep -f "$mark" | tr '\n' ,)"; fi
 if [[ $is_root -eq 1 ]]; then
   [[ ! -e "$cg/i-w1" ]] || { k_ok=0; k_why+=" cgroup-i-w1-left"; }
 fi
 P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(evicted|hibernated)' || { k_ok=0; k_why+=" w1-not-evicted"; }
-if [[ $k_ok -eq 1 ]]; then ok "daemon SIGKILLed with w1 running: restart kills the leftover, nothing stranded"
-else notok "daemon SIGKILLed with w1 running: restart kills the leftover, nothing stranded;$k_why"; diag "$(tail -n 8 "$logf")"; fi
+if [[ $k_ok -eq 1 ]]; then ok "daemon SIGKILLed with w1 running: restart $k_mode it, nothing stranded"
+else notok "daemon SIGKILLed with w1 running: restart policy;$k_why"; diag "$(tail -n 8 "$logf")"; fi
+
+# --- l. hibernate -> daemon restart -> resume relaunches the program -------------
+# The launch spec (argv/env/cwd) is kept with the instance: after a restart a
+# resume runs the same program again over the intact workspace.
+l_ok=1 l_why=""
+P hibernate w1 >/dev/null 2>&1 || { l_ok=0; l_why+=" hibernate"; }
+kill -TERM "$daemon_pid" 2>/dev/null
+for _ in $(seq 100); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$daemon_pid" 2>/dev/null && { l_ok=0; l_why+=" daemon-alive-after-SIGTERM"; }
+wait "$daemon_pid" 2>/dev/null
+pgrep -f "$mark" >/dev/null && { l_ok=0; l_why+=" running-while-hibernated"; }
+start_daemon
+[[ $up -eq 1 ]] || { l_ok=0; l_why+=" restart"; }
+out="$(P resume w1 2>&1)" || { l_ok=0; l_why+=" resume($out)"; }
+running=0
+for _ in $(seq 50); do if pgrep -f "$mark" >/dev/null; then running=1; break; fi; sleep 0.1; done
+[[ $running -eq 1 ]] || { l_ok=0; l_why+=" process-not-relaunched"; }
+P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active)' || { l_ok=0; l_why+=" list-state"; }
+out="$(P exec w1 -- cat note.txt 2>&1)"
+[[ "$out" == "keep" ]] || { l_ok=0; l_why+=" cat($out)"; }
+if [[ $l_ok -eq 1 ]]; then ok "hibernate, daemon restart, resume: program running again, workspace intact"
+else notok "hibernate, daemon restart, resume: program running again, workspace intact;$l_why"; diag "$(tail -n 8 "$logf")"; fi
+
+# --- m. idle eviction follows the workload, not API calls -----------------------
+# idle_timeout 3s: a busy loop (no API calls) survives 10 s; a sleeping
+# instance is hibernated as idle.
+m_ok=1 m_why=""
+cat >>"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
+
+[hibernation]
+idle_timeout = "3s"
+EOF
+P config reload >/dev/null 2>&1 || { m_ok=0; m_why+=" reload"; }
+P spawn busy1 --image minimal -- /bin/sh -c "while :; do :; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-busy"; }
+P spawn nap1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-nap"; }
+sleep 10
+lst="$(P list 2>&1)"
+grep -Eq '^busy1[[:space:]].*(running|active|idle)' <<<"$lst" || { m_ok=0; m_why+=" busy-evicted"; }
+# Without an instance cgroup (rootless, no delegation) idle eviction does not
+# fire yet (open item in the i2 report); only the busy half is checked there.
+if grep -q "cgroup: .*not delegated" "$logf"; then
+  diag "no instance cgroup: sleeping-instance eviction not checked"
+else
+  grep -Eq '^nap1[[:space:]].*(evicted|hibernated)' <<<"$lst" || { m_ok=0; m_why+=" nap-not-evicted"; }
+fi
+for x in busy1 nap1; do P destroy "$x" >/dev/null 2>&1 || { m_ok=0; m_why+=" destroy-$x"; }; done
+if [[ $m_ok -eq 1 ]]; then ok "idle_timeout 3s: busy loop survives 10 s, sleeping instance hibernated"
+else notok "idle_timeout 3s: busy loop survives 10 s, sleeping instance hibernated;$m_why"; diag "$lst"; diag "$(grep governor "$logf" | tail -n 6)"; fi
 
 # --- i. destroy removes cgroup and instance dir ----------------------------------
 i_cg_before=0 i_dir_before=0
-# After the crash step w1 is evicted with no process or cgroup (its argv is
-# not kept across restarts); destroy must still leave nothing behind.
+# w1 runs again after step l; destroy stops it and leaves nothing behind.
 [[ $is_root -eq 1 && -d "$cg/i-w1" ]] && i_cg_before=1
 [[ -d "$PELICAN_DATA_DIR/instances/w1" ]] && i_dir_before=1
 out="$(P destroy w1 2>&1)"; drc=$?
