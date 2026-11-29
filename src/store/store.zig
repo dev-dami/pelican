@@ -54,9 +54,17 @@ pub const Options = struct {
     checkpoint_max_entries: u32 = 200_000,
     /// Aggregate path-key bytes a checkpoint manifest may hold (RAM bound).
     checkpoint_max_key_bytes: u64 = 64 * 1024 * 1024,
-    /// Inode budget of upper+workspace per instance (quota reports
-    /// `files_over`; checkQuota fails). 0 = off.
+    /// Inode budget of upper+workspace per instance, dirs included (quota
+    /// reports `files_over`; checkQuota fails). 0 = off. The scan stops one
+    /// entry past it, so a huge tree costs no more than the budget.
     inode_max: u64 = 200_000,
+    /// Scan cap when `inode_max` is 0: past it quota fails with
+    /// TooManyFiles instead of walking on.
+    scan_max_entries: u64 = 4_000_000,
+    /// Hard-linked inodes a scan remembers for dedup (RAM bound).
+    scan_max_links: u32 = 65_536,
+    /// Test hook for the scan root (see fsutil.WalkOptions.root_hook).
+    scan_root_hook: ?fsutil.WalkHook = null,
 };
 
 pub const DestroyOptions = struct {
@@ -259,7 +267,12 @@ pub const Store = struct {
                     m.state_changed_ms = p.value.ts;
                     if (st == .active) m.last_active_ms = p.value.ts;
                 }
-                if (p.value.gen) |g| m.checkpoint_gen = g;
+                if (p.value.gen) |g| {
+                    m.checkpoint_gen = g;
+                    // A checkpoint record without a keep cursor predates
+                    // the field: keep every event until one is recorded.
+                    if (p.value.keep == null) m.ckpt_keep_cursor = 0;
+                }
                 if (p.value.cursor) |c| m.event_cursor = c;
                 if (p.value.keep) |k| m.ckpt_keep_cursor = k;
             },
@@ -570,7 +583,7 @@ pub const Store = struct {
         const info = (try ckpt.readInfo(self.io, self.gpa, d)) orelse return null;
         const r = (try ckpt.resolve(self.io, self.gpa, d)) orelse return null;
         const keep = ckpt.oldestCursor(info);
-        if (r.gen.generation != m.checkpoint_gen or keep != m.ckpt_keep_cursor) {
+        if (r.gen.generation != m.checkpoint_gen or m.ckpt_keep_cursor == null or m.ckpt_keep_cursor.? != keep) {
             // File newer than the journal, or a fallback: its cursor is the
             // one that matches the session.
             if (r.gen.generation > m.checkpoint_gen or r.fell_back) m.event_cursor = r.gen.cursor;
@@ -746,13 +759,21 @@ pub const Store = struct {
         return (try self.measureUsage(id)).bytes;
     }
 
-    /// Allocated bytes (st_blocks) and inodes of upper + workspace.
+    /// Allocated bytes (st_blocks) and inodes of upper + workspace. The
+    /// walk is bounded: it stops one entry past `inode_max` (the result
+    /// then reports files_over), or at `scan_max_entries` when the inode
+    /// budget is off (error.TooManyFiles).
     fn measureUsage(self: *Store, id: []const u8) !fsutil.Usage {
         var d = try self.openInst(id);
         defer d.close(self.io);
-        const a = try fsutil.du(self.io, self.gpa, d, "upper");
-        const b = try fsutil.du(self.io, self.gpa, d, "workspace");
-        return .{ .bytes = a.bytes + b.bytes, .files = a.files + b.files };
+        const cap: u64 = if (self.opts.inode_max != 0) self.opts.inode_max + 1 else self.opts.scan_max_entries;
+        var o: fsutil.DuOptions = .{ .max_entries = cap, .max_links = self.opts.scan_max_links, .root_hook = self.opts.scan_root_hook };
+        const a = try fsutil.duOpts(self.io, self.gpa, d, "upper", o);
+        o.max_entries = cap -| a.files;
+        const b: fsutil.Usage = if (a.truncated) .{ .truncated = true } else try fsutil.duOpts(self.io, self.gpa, d, "workspace", o);
+        const u: fsutil.Usage = .{ .bytes = a.bytes + b.bytes, .files = a.files + b.files, .truncated = a.truncated or b.truncated };
+        if (u.truncated and self.opts.inode_max == 0) return error.TooManyFiles;
+        return u;
     }
 
     /// Append an opaque event (group-committed). Returns its seq.
@@ -775,17 +796,39 @@ pub const Store = struct {
     /// record in RAM at a time), a destroy record per pending tombstone, and
     /// the events some instance may still need: from the oldest of every
     /// instance's event cursor and its oldest usable checkpoint cursor
-    /// (current or predecessor, which resume may fall back to).
+    /// (current or predecessor, which resume may fall back to). Cursors are
+    /// resolved before anything is pruned: checkpoint.json (the commit
+    /// point) is read for every instance, because it can be ahead of the
+    /// journal (a crash before the checkpoint record, or a path-only
+    /// checkpoint). An unreadable checkpoint.json aborts the compaction.
     pub fn compact(self: *Store) !void {
         var keep: u64 = self.j.next_seq;
         var it = self.reg.iterator();
         while (it.next()) |e| {
             keep = @min(keep, e.*.event_cursor);
-            if (e.*.ckpt_keep_cursor != 0) keep = @min(keep, e.*.ckpt_keep_cursor);
+            if (e.*.ckpt_keep_cursor) |k| keep = @min(keep, k);
+            if (try self.diskKeepCursor(e.*.idSlice())) |k| keep = @min(keep, k);
         }
         var src: SnapSource = .{ .s = self, .it = self.reg.iterator(), .tit = self.tombstones.keyIterator() };
         defer src.deinit();
         try self.j.compact(keep, &src);
+    }
+
+    /// Oldest resume cursor named by the instance's checkpoint.json; null if
+    /// it has none (or it is unparseable, so resume cannot use it either).
+    /// Any other read error is returned.
+    fn diskKeepCursor(self: *Store, id: []const u8) !?u64 {
+        var d = self.openInst(id) catch |e| switch (e) {
+            error.FileNotFound => return null,
+            else => return e,
+        };
+        defer d.close(self.io);
+        try self.faults.hit(.compact_ckpt_read);
+        const info = ckpt.readInfo(self.io, self.gpa, d) catch |e| switch (e) {
+            error.Corrupt => return null,
+            else => return e,
+        };
+        return if (info) |i| ckpt.oldestCursor(i) else null;
     }
 
     const SnapSource = struct {

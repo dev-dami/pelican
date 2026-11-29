@@ -54,9 +54,10 @@ pub const Metadata = struct {
     /// Journal seq of the first event not yet consumed by this instance.
     event_cursor: u64 = 0,
     /// Oldest event cursor a usable checkpoint (current or its validated
-    /// predecessor) may resume from; 0 = no checkpoint. Journal compaction
-    /// keeps events from here on.
-    ckpt_keep_cursor: u64 = 0,
+    /// predecessor) may resume from; null = no checkpoint known (0 is a
+    /// real cursor: keep every event). Journal compaction keeps events from
+    /// here on.
+    ckpt_keep_cursor: ?u64 = null,
     /// Last measured du(upper+workspace) in bytes (not persisted).
     storage_used: u64 = 0,
 
