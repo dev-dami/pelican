@@ -19,12 +19,15 @@ extensions talk over a unix stream socket using JSON lines. Source of truth:
 | Max raw write body | 16 MiB (`max_raw`) |
 
 Every message carries `"v": 1`. Each request has a client-chosen `id`
-(a non-negative integer), which the daemon echoes in the response and in every
-event or chunk it streams for that request. Requests on one connection may be
-pipelined. Streaming requests (`exec`, `await`) stay open while other requests
-on the same connection are answered. Replies may arrive in any order; match
-them by `id`. An `id` still in flight on the connection (an open `await` or
-`exec`) cannot be reused: the daemon answers `bad_request`.
+(a positive integer), which the daemon echoes in the response and in every
+event or chunk it streams for that request. `id` 0 is reserved for
+connection-level errors from the daemon: a request with a missing or zero
+`id` gets a `bad_request` error with `id: 0`. Requests on one connection may
+be pipelined. Streaming requests (`exec`, `await`) stay open while other
+requests on the same connection are answered. Replies may arrive in any
+order; match them by `id`. Reusing an `id` still in flight on the connection
+(an open `await` or `exec`) is a protocol violation: the daemon sends a
+`bad_request` error with `id: 0`, then closes the connection.
 
 ### Limits
 
@@ -35,7 +38,10 @@ them by `id`. An `id` still in flight on the connection (an open `await` or
 | Unsent output per connection (checked after encoding each message) | 8 MiB | client dropped |
 | Open `await`s per connection / in total | 64 / 4096 | `limit_reached` / `busy` |
 | Running `exec`s per connection | 16 | `limit_reached` |
-| Connections | 128 | `busy`, connection closed |
+| Connections | 128, checked before anything is allocated for the new one | `busy` (id 0), connection closed |
+| Accepts per loop turn | 32 (the rest are accepted on the next turn) | - |
+| `hello` after connecting | 5 s | `timeout` (id 0), connection closed |
+| Idle connection (no input, no open `await`/`exec`) | 60 s | `timeout` (id 0), connection closed |
 
 What stays synchronous on the daemon's single loop: workspace `read`/`write`
 (bounded by `max_data` / `max_raw`, opened `O_NONBLOCK`, regular files only,
@@ -99,6 +105,8 @@ An error for a line whose id could not be read uses `id: 0`.
 | `too_large` | Payload over a limit |
 | `permission_denied` | Peer not allowed (id 0, connection closed) or the module was refused access |
 | `busy` | Too many connections |
+| `unsupported` | Not possible on this host or build (e.g. `exec` while the isolation rung is unknown) |
+| `timeout` | Handshake, idle or unfinished-request deadline passed (connection closed) |
 | `shutting_down` | Daemon is stopping. Pending awaits and execs end with this |
 | `internal` | Anything else, e.g. out of memory |
 
@@ -157,12 +165,19 @@ wall-clock milliseconds since the epoch, and 0 means never active.
 ### exec (streamed)
 
 Runs `argv` inside a running instance. The daemon streams `chunk` messages as
-output arrives, then sends the exit code. On the `limits_only` rung (and while
-the host probe is unavailable) the command runs on the host with pipes, cwd
-set to the instance workspace, in the instance cgroup: not a security
-boundary. On the isolated rungs it enters the instance; output streams once
-the isolation module hands back `stdout_fd`/`stderr_fd`, otherwise only the
-exit code is reported.
+output arrives, then sends the exit code. Exec fails closed:
+
+| Rung | Behaviour |
+| --- | --- |
+| unknown (host probe unavailable) | refused, `unsupported` |
+| `full`, `light` | enters the instance; needs `stdout_fd`/`stderr_fd` from the isolation module, else `unsupported` (never a host fallback) |
+| `limits_only` | host exec, only if config `security.allow_host_exec = true` (default false) AND the caller is root or the daemon's own uid (never a `pelican` group member); else `permission_denied` |
+
+A host exec is NOT a security boundary. It starts with clone3
+`CLONE_INTO_CGROUP` directly inside the instance cgroup (if that fails,
+nothing runs), drops to uid/gid 65534 when the daemon is root, sets
+`no_new_privs`, gets a minimal env (`PATH`, `HOME=/`) and cwd = the instance
+workspace. Without an instance cgroup it is refused (`unsupported`).
 
 ```
 > {"v":1,"id":6,"method":"exec","params":{"name":"web","argv":["/bin/sh","-c","echo hi; echo oops >&2; exit 3"]}}
@@ -172,7 +187,9 @@ exit code is reported.
 ```
 
 A process killed by a signal reports `{"exit_code":137,"signal":9}`
-(128 + signal). If the client disconnects, the process is killed.
+(128 + signal). If the exit status cannot be collected, the final reply is an
+`internal` error, never an exit code. If the client disconnects (or the
+daemon stops), the process is killed through its pidfd and reaped.
 `pelican exec` exits with the child's exit code.
 
 ### read
@@ -294,13 +311,26 @@ and the socket and PID file are removed.
   `<run dir>/pelican.log`.
 - The parent waits on a pipe the child writes once it listens (not on a
   connect), so "started" means ready.
-- The run dir is opened once (`O_DIRECTORY|O_NOFOLLOW`) and must be owned by
-  the daemon's uid with no group/other write. The daemon takes an exclusive
+- Startup first probes `openat2(2)`; on a kernel without it (ENOSYS) the
+  daemon refuses to start ("kernel too old") before creating anything.
+- The run dir and data dir are opened by walking from `/` one component at a
+  time with `O_NOFOLLOW`. Every ancestor must be a real dir owned by root or
+  the daemon's uid, and not group/other writable unless it is sticky and
+  root-owned (like `/tmp`). The final dir must be owned by the daemon's uid
+  with no group/other write. Instance workspaces are opened from the data
+  dir fd (`openat2` with `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`), never by a
+  path. The background log is opened relative to the run dir fd
+  (`O_NOFOLLOW|O_APPEND`) and must be a regular file the daemon owns.
+- The daemon takes an exclusive
   `flock` on `<run dir>/pelican.lock` before it touches the socket and holds
   it for its lifetime: a second daemon prints `already running` and exits.
 - The socket is bound inside a fresh `0700` subdir, given its mode and group
-  there, then renamed to `pelican.sock`. A stale socket is replaced; any
-  other file at that name is refused. On exit the daemon unlinks the socket
+  there, then renamed to `pelican.sock` with `RENAME_NOREPLACE`. If a socket
+  is already there, the daemon first connects to it: if something answers,
+  it refuses ("another daemon is running"); if not, it unlinks the stale
+  socket under the lock and then renames. Any other file at that name is
+  refused. If the background daemon is not ready within 10 s, the starting
+  command kills and reaps it. On exit the daemon unlinks the socket
   and `pelican.pid` only if they are still the inodes it created.
 - Signals: `SIGTERM` or `SIGINT` stop the daemon gracefully. `SIGHUP` reloads
   the config.
