@@ -55,8 +55,9 @@ for arch in $arches; do
     [[ "$desc" == *"$want"* && "$desc" == *"statically linked"* ]] \
       || { echo "release.sh: $arch binary is not a static $want ELF: $desc" >&2; exit 1; }
   fi
-  # On a matching host, the binary must report the version being released.
-  if [[ "$(uname -m)" == "$arch" ]]; then
+  # Where the binary runs (matching host, or qemu binfmt), it must report the
+  # version being released. A matching host must be able to run it.
+  if [[ "$(uname -m)" == "$arch" ]] || "$bin" version >/dev/null 2>&1; then
     got="$("$bin" version)"
     [[ "$got" == "pelican $ver" ]] \
       || { echo "release.sh: binary says '$got', build.zig.zon says $ver (fix src/cli version)" >&2; exit 1; }
