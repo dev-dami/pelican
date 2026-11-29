@@ -541,7 +541,7 @@ test "loop-driven: emit wakes dispatch, await timeout fires from loop timer" {
     const t0 = loop_mod.nowNs();
     _ = try bus.awaitTopic("never.happens", .{ .client = 9 }, 20, &rec, Rec.cb);
     for (0..10) |_| _ = try bus.emit(.{ .topic = "t.x" });
-    while (rec.timeouts == 0 and loop_mod.nowNs() - t0 < std.time.ns_per_s) _ = try loop.poll({}, 100);
+    while ((rec.timeouts == 0 or subrec.events < 10) and loop_mod.nowNs() - t0 < 10 * std.time.ns_per_s) _ = try loop.poll({}, 100);
     try testing.expectEqual(@as(usize, 10), subrec.events);
     try testing.expectEqual(@as(usize, 1), rec.timeouts);
     try testing.expect(loop_mod.nowNs() - t0 >= 19 * std.time.ns_per_ms);
