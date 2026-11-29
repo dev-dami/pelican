@@ -540,7 +540,7 @@ test "privileged dir: untrusted owner and hard-linked files are refused (r30 #5)
     // A hard link inside the tree (outside the system dirs) is refused.
     try Dir.cwd().hardLink(try std.fs.path.join(a, &.{ src, "f" }), Dir.cwd(), try std.fs.path.join(a, &.{ t.path, "f2" }), io, .{});
     d = .{};
-    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "u2", &.{spec}, .{}, &d));
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "um2", &.{spec}, .{}, &d));
     try std.testing.expect(std.mem.indexOf(u8, d.msg(), "hard link") != null);
 }
 
@@ -796,4 +796,185 @@ test "deleteTreeAt: an owner-unreadable dir is restored through the pinned inode
     try chmodPath(a, z, 0o000);
     try fsx.deleteTreeAt(a, p, "tree");
     try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, try std.fs.path.join(a, &.{ t.path, "tree" }), .{}));
+}
+
+test "store entries: image dir, manifest and layer root validated on their opened fds (h2-c7 #1)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "host", "host", .{}, &d);
+    const idir = try store.imageDir(a, t.path, "host");
+    const man = try std.fs.path.join(a, &.{ idir, "manifest.json" });
+    const lay = try store.layerDir(a, t.path, "host");
+    // Group-writable image dir: anyone in the group could swap its entries.
+    try chmodPath(a, idir, 0o775);
+    try std.testing.expectError(error.UntrustedImage, store.readManifest(a, io, t.path, "host"));
+    try std.testing.expect(!store.exists(io, a, t.path, "host"));
+    try std.testing.expectError(error.UntrustedImage, images.openLayers(a, io, t.path, "host", null));
+    try chmodPath(a, idir, 0o755);
+    // World-writable layer root.
+    try chmodPath(a, lay, 0o777);
+    _ = try store.readManifest(a, io, t.path, "host");
+    try std.testing.expectError(error.UntrustedImage, images.openLayers(a, io, t.path, "host", null));
+    try std.testing.expectError(error.UntrustedImage, store.layersFor(a, io, t.path, "host"));
+    {
+        var r = store.acquireRef(a, io, t.path, "host");
+        if (r) |*ref| ref.release() else |_| {}
+        try std.testing.expectError(error.UntrustedImage, r);
+    }
+    try chmodPath(a, lay, 0o755);
+    // Writable manifest, then a manifest with a second hard link.
+    try chmodPath(a, man, 0o666);
+    try std.testing.expectError(error.UntrustedImage, store.readManifest(a, io, t.path, "host"));
+    try chmodPath(a, man, 0o444);
+    const extra = try std.fs.path.join(a, &.{ t.path, "man-link" });
+    try Dir.cwd().hardLink(man, Dir.cwd(), extra, io, .{});
+    try std.testing.expectError(error.UntrustedImage, store.readManifest(a, io, t.path, "host"));
+    try Dir.cwd().deleteFile(io, extra);
+    _ = try store.readManifest(a, io, t.path, "host");
+    if (isRoot()) {
+        // Owned by another user than the store's owner.
+        for ([_][]const u8{ idir, man, lay }) |p| {
+            const z = try a.dupeZ(u8, p);
+            _ = std.os.linux.chown(z.ptr, 65534, 65534);
+            const r1 = store.readManifest(a, io, t.path, "host");
+            const r2 = images.openLayers(a, io, t.path, "host", null);
+            if (r2) |l| images.closeLayers(l) else |_| {}
+            _ = std.os.linux.chown(z.ptr, 0, 0);
+            if (p.ptr == lay.ptr) {
+                _ = try r1;
+            } else try std.testing.expectError(error.UntrustedImage, r1);
+            try std.testing.expectError(error.UntrustedImage, r2);
+        }
+    }
+    // An untrusted image can still be removed.
+    try chmodPath(a, idir, 0o777);
+    try std.testing.expectEqual(store.RemoveResult.removed, try store.remove(a, io, t.path, "host", .none, null));
+    try std.testing.expect(Dir.cwd().access(io, idir, .{}) == error.FileNotFound);
+}
+
+test "store creation: nothing is created under an untrusted ancestor (h2-c7 #2)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    const anc = try std.fs.path.join(a, &.{ t.path, "anc" });
+    try Dir.cwd().createDirPath(io, anc);
+    try chmodPath(a, anc, 0o777); // replaceable by anyone, not sticky
+    const dd = try std.fs.path.join(a, &.{ anc, "data" });
+    try std.testing.expectError(error.UntrustedStore, store.lock(a, io, dd));
+    try std.testing.expect(Dir.cwd().access(io, dd, .{}) == error.FileNotFound);
+    var d: builder.Diag = .{};
+    try std.testing.expectError(error.BuildFailed, images.createWith(a, io, dd, "host", "host", .{}, &d));
+    try std.testing.expect(Dir.cwd().access(io, dd, .{}) == error.FileNotFound);
+    // Under a trusted ancestor the whole missing chain is created.
+    try chmodPath(a, anc, 0o755);
+    const deep = try std.fs.path.join(a, &.{ anc, "x", "y", "data" });
+    var l = try store.lock(a, io, deep);
+    l.release();
+    try std.testing.expectEqual(@as(usize, 0), (try store.listNames(a, io, deep)).len);
+    // A symlinked existing parent resolves to its target first.
+    try Dir.cwd().symLink(io, "x", try std.fs.path.join(a, &.{ anc, "alias" }), .{});
+    var l2 = try store.lock(a, io, try std.fs.path.join(a, &.{ anc, "alias", "z", "data" }));
+    l2.release();
+    try std.testing.expect(Dir.cwd().access(io, try std.fs.path.join(a, &.{ anc, "x", "z", "data", "images" }), .{}) != error.FileNotFound);
+}
+
+test "host:<link> across dirs: the binary sits at its realpath, the name is a link ($ORIGIN, h2-c7 #3)" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    const opt = try std.fs.path.join(a, &.{ t.path, "opt", "bin" });
+    const bin = try std.fs.path.join(a, &.{ t.path, "bin" });
+    try Dir.cwd().createDirPath(io, opt);
+    try Dir.cwd().createDirPath(io, bin);
+    const real = try std.fs.path.join(a, &.{ opt, "env" });
+    try Dir.cwd().copyFile("/usr/bin/env", Dir.cwd(), real, io, .{});
+    try chmodPath(a, real, 0o755);
+    const link = try std.fs.path.join(a, &.{ bin, "tool" });
+    try Dir.cwd().symLink(io, "../opt/bin/env", link, .{});
+    const spec = try std.fmt.allocPrint(a, "host:{s}", .{link});
+    _ = try builder.extend(a, io, t.path, "minimal", "tool", &.{spec}, .{}, &d);
+    const tl = try store.layerDir(a, t.path, "tool");
+    const st_real = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ tl, real }), .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.file, st_real.kind);
+    var buf: [4096]u8 = undefined;
+    const n = try Dir.cwd().readLink(io, try std.fs.path.join(a, &.{ tl, link }), &buf);
+    try std.testing.expectEqualStrings(real, buf[0..n]);
+    if (isRoot()) {
+        const merged = try std.fs.path.join(a, &.{ t.path, "merged" });
+        try builder.copyTree(a, io, try store.layerDir(a, t.path, "minimal"), merged, .{ .overwrite = true });
+        try builder.copyTree(a, io, tl, merged, .{ .overwrite = true });
+        const r = try std.process.run(a, io, .{ .argv = &.{ "chroot", merged, link, "-i", "A=1" } });
+        try std.testing.expectEqualStrings("A=1\n", r.stdout);
+    }
+}
+
+test "privileged dir: a foreign-owned fifo is refused before the type filter (h2-c7 #4)" {
+    if (!isRoot() or !haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    const src = try std.fs.path.join(a, &.{ t.path, "src" });
+    try Dir.cwd().createDirPath(io, src);
+    const fifo = try a.dupeZ(u8, try std.fs.path.join(a, &.{ src, "pipe" }));
+    try std.testing.expect(std.os.linux.errno(std.os.linux.mknodat(std.os.linux.AT.FDCWD, fifo.ptr, std.os.linux.S.IFIFO | 0o600, 0)) == .SUCCESS);
+    _ = std.os.linux.chown(fifo.ptr, 65534, 65534);
+    const spec = try std.fmt.allocPrint(a, "dir:{s}", .{src});
+    d = .{};
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "f1", &.{spec}, .{}, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "only imports trusted trees") != null);
+    // Root-owned fifo: skipped as before, the build succeeds.
+    _ = std.os.linux.chown(fifo.ptr, 0, 0);
+    d = .{};
+    _ = try builder.extend(a, io, t.path, "minimal", "f2", &.{spec}, .{}, &d);
+}
+
+test "MetaUsers: fd-anchored walk, symlinked instance dirs never followed (h2-c7 meta)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    const running = "{\"image\":\"host\",\"state\":\"running\"}";
+    const inst = try std.fs.path.join(a, &.{ t.path, "instances" });
+    try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ inst, "i1" }));
+    try writeText(try std.fs.path.join(a, &.{ inst, "i1", "meta.json" }), running);
+    // An instance entry that is a symlink to a dir elsewhere is skipped.
+    const away = try std.fs.path.join(a, &.{ t.path, "away" });
+    try Dir.cwd().createDirPath(io, away);
+    try writeText(try std.fs.path.join(a, &.{ away, "meta.json" }), running);
+    try Dir.cwd().symLink(io, away, try std.fs.path.join(a, &.{ inst, "i2" }), .{});
+    // So is a meta.json that is a symlink.
+    try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ inst, "i3" }));
+    try Dir.cwd().symLink(io, try std.fs.path.join(a, &.{ away, "meta.json" }), try std.fs.path.join(a, &.{ inst, "i3", "meta.json" }), .{});
+    // A trash dir is being destroyed.
+    try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ inst, ".trash-i4" }));
+    try writeText(try std.fs.path.join(a, &.{ inst, ".trash-i4", "meta.json" }), running);
+    var mu: store.MetaUsers = .{ .io = io, .data_dir = t.path };
+    const u = mu.users();
+    const ids = try u.usersOf(u.ptr, a, "host");
+    try std.testing.expectEqual(@as(usize, 1), ids.len);
+    try std.testing.expectEqualStrings("i1", ids[0]);
+    // A replaceable instances/ dir or ancestor is an error, not "no users".
+    try chmodPath(a, inst, 0o777);
+    try std.testing.expectError(error.UntrustedStore, u.usersOf(u.ptr, a, "host"));
+    try chmodPath(a, inst, 0o755);
+    try chmodPath(a, t.path, 0o777);
+    try std.testing.expectError(error.UntrustedStore, u.usersOf(u.ptr, a, "host"));
+    try chmodPath(a, t.path, 0o755);
+    // A symlinked instances/ is refused, not followed.
+    const dd2 = try std.fs.path.join(a, &.{ t.path, "dd2" });
+    try Dir.cwd().createDirPath(io, dd2);
+    try Dir.cwd().symLink(io, inst, try std.fs.path.join(a, &.{ dd2, "instances" }), .{});
+    var mu2: store.MetaUsers = .{ .io = io, .data_dir = dd2 };
+    const um2 = mu2.users();
+    try std.testing.expectError(error.NotDir, um2.usersOf(um2.ptr, a, "host"));
+    // No instances/ at all: no users.
+    var mu3: store.MetaUsers = .{ .io = io, .data_dir = away };
+    const um3 = mu3.users();
+    try std.testing.expectEqual(@as(usize, 0), (try um3.usersOf(um3.ptr, a, "host")).len);
 }

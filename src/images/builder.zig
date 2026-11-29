@@ -409,11 +409,13 @@ fn copyTreeFd(arena: std.mem.Allocator, src: Fd, dst: Fd, path: []const u8, dept
         };
         defer fsx.close(pfd);
         const st = try fsx.fstat(pfd);
-        if (!(st.isLink() or st.isDir() or st.isReg())) continue; // devices, fifos, sockets
+        // Trust first: a foreign-owned fifo/socket/device in a privileged
+        // import marks the tree as untrusted even though it is not copied.
         if (opts.require_trusted and !fsx.trustedStrict(st)) {
             if (diag) |d| if (d.len == 0) d.set("{s} is not root-owned or is group/other-writable; a privileged build only imports trusted trees (uid {d}, mode {o})", .{ sub, st.uid, st.mode & 0o7777 });
             return error.Untrusted;
         }
+        if (!(st.isLink() or st.isDir() or st.isReg())) continue; // devices, fifos, sockets
         if (opts.overwrite and !st.isDir()) fsx.unlinkAt(dst, name, false) catch {};
         if (st.isLink()) {
             var buf: [4096]u8 = undefined;
@@ -675,6 +677,10 @@ pub fn extend(arena: std.mem.Allocator, io: Io, data_dir: []const u8, base: []co
             diag.set("base image '{s}' has a corrupt manifest", .{base});
             return error.BuildFailed;
         },
+        error.UntrustedImage => {
+            diag.set("base image '{s}' is not owned by the store's owner or is group/other-writable; refusing to build on it", .{base});
+            return error.BuildFailed;
+        },
     };
     // Lower layer roots as pinned fds, opened relative to the pinned store
     // fd (no path re-resolution): lookups resolve RESOLVE_IN_ROOT.
@@ -807,8 +813,12 @@ const Ext = struct {
         defer fsx.close(hf.fd);
         const libs = try resolveLibsFd(self.st.arena, self.st.io, found, hf, &lib_dirs, self.diag);
         defer closeLibs(libs);
-        const bdir = try Dir.cwd().realPathFileAlloc(self.st.io, std.fs.path.dirname(found) orelse "/", self.st.arena);
-        try self.copyFileAt(found, hf, bdir);
+        // The binary goes in at its realpath, the path its libs were
+        // resolved from ($ORIGIN = dirname(realpath), as ld.so computes it
+        // from /proc/self/exe). The PATH name becomes a link to it, so the
+        // loader in the instance sees the same $ORIGIN as on the host.
+        try self.copyFileAt(hf.real, hf, std.fs.path.dirname(hf.real) orelse "/");
+        try self.linkAlias(found, hf.real);
         for (libs) |lib| try self.copyFileAt(lib.path, .{ .fd = lib.fd, .st = try fsx.fstat(lib.fd), .real = lib.real }, lib.dir_real);
     }
 
@@ -842,7 +852,9 @@ const Ext = struct {
         };
         defer fsx.close(hf.fd);
         try self.bindFile(real, real);
-        if (!std.mem.eql(u8, bin, real)) try self.bindFile(real, bin);
+        // A link, not a second file bind: exec through a bind would make
+        // $ORIGIN dirname(bin) while libs were resolved from dirname(real).
+        try self.linkAlias(bin, real);
         const libs = try resolveLibsFd(arena, io, real, hf, &lib_dirs, self.diag);
         defer closeLibs(libs);
         for (libs) |lib| {
@@ -885,6 +897,18 @@ const Ext = struct {
             const n = Dir.cwd().readLink(io, p, &buf) catch continue;
             try self.st.symlink(try arena.dupe(u8, buf[0..n]), p);
         }
+    }
+
+    /// When host path `p` reaches file `real` through links, put link
+    /// `<realpath(dirname(p))>/<basename(p)>` -> `real` in the layer (plus
+    /// any symlinked dir components of `p`, mirrored).
+    fn linkAlias(self: *Ext, p: []const u8, real: []const u8) !void {
+        const arena = self.st.arena;
+        const pdir = try Dir.cwd().realPathFileAlloc(self.st.io, std.fs.path.dirname(p) orelse "/", arena);
+        const at = try std.fs.path.join(arena, &.{ pdir, std.fs.path.basename(p) });
+        if (std.mem.eql(u8, at, real)) return;
+        try self.mirrorLinks(p);
+        try self.st.symlink(real, at);
     }
 
     fn bindIfDir(self: *Ext, dir: []const u8) !void {

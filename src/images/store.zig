@@ -53,15 +53,18 @@ pub fn lock(arena: std.mem.Allocator, io: Io, data_dir: []const u8) !Lock {
 /// images dir itself must be owned by us (`own`) or, for read-only use, by
 /// root or us; never group/other-writable. Every manifest read, staging
 /// dir, publish and layer open is then relative to this pinned fd.
-/// `create` makes the dir first; otherwise a missing store is NotFound.
+/// `create` makes missing dirs (data_dir included) during that same walk,
+/// each with mkdirat on its already validated parent fd, so nothing is
+/// created under an untrusted ancestor; otherwise a missing store is
+/// NotFound.
 pub fn openStore(arena: std.mem.Allocator, io: Io, data_dir: []const u8, create: bool, own: bool) !fsx.Fd {
     const root = try imagesDir(arena, data_dir);
-    if (create) try Dir.cwd().createDirPath(io, root);
-    const real = Dir.cwd().realPathFileAlloc(io, root, arena) catch |e| switch (e) {
+    const real = if (create) try existingPrefixReal(arena, io, root) else Dir.cwd().realPathFileAlloc(io, root, arena) catch |e| switch (e) {
         error.FileNotFound, error.NotDir => return error.NotFound,
         else => return e,
     };
-    const dir = fsx.openAnchored(real) catch |e| switch (e) {
+    const opened = if (create) fsx.openAnchoredCreate(real, 0o755) else fsx.openAnchored(real);
+    const dir = opened catch |e| switch (e) {
         error.UntrustedAncestor => return error.UntrustedStore,
         else => return e,
     };
@@ -69,6 +72,24 @@ pub fn openStore(arena: std.mem.Allocator, io: Io, data_dir: []const u8, create:
     const dst = try fsx.fstat(dir);
     if (own and dst.uid != std.os.linux.geteuid()) return error.UntrustedStore;
     return dir;
+}
+
+/// realpath of the longest existing prefix of `p`, followed by the missing
+/// components (for `openAnchoredCreate`). Nothing is created here.
+fn existingPrefixReal(arena: std.mem.Allocator, io: Io, p: []const u8) ![]const u8 {
+    const cwd = try Dir.cwd().realPathFileAlloc(io, ".", arena);
+    const abs = try std.fs.path.resolve(arena, &.{ cwd, p });
+    var head: []const u8 = abs;
+    while (true) {
+        const r = Dir.cwd().realPathFileAlloc(io, head, arena) catch |e| switch (e) {
+            error.FileNotFound => {
+                head = std.fs.path.dirname(head) orelse return e;
+                continue;
+            },
+            else => return e,
+        };
+        return std.fs.path.join(arena, &.{ r, abs[head.len..] });
+    }
 }
 
 /// Take the store lock. The images dir is opened anchored (`openStore`),
@@ -284,16 +305,53 @@ pub fn exists(io: Io, arena: std.mem.Allocator, data_dir: []const u8, name: []co
 }
 
 /// `images/<name>/manifest.json` is a regular file, reached from the pinned
-/// store fd without following any symlink.
+/// store fd without following any symlink; the image dir and the manifest
+/// pass `entryTrusted`.
 pub fn existsAt(sdir: fsx.Fd, name: []const u8) bool {
     if (!validName(name)) return false;
-    const idir = fsx.openDirAt(sdir, name) catch return false;
+    const idir = openImageDirAt(sdir, name) catch return false;
     defer fsx.close(idir);
     const st = fsx.lstatAt(idir, "manifest.json") catch return false;
-    return st.isReg();
+    return st.isReg() and entryTrusted(sdir, st);
 }
 
-pub const ReadError = error{ NotFound, InvalidName, BadManifest, OutOfMemory, UntrustedStore };
+/// `images/<name>` is there as a real dir (trusted or not): what rm needs
+/// to remove a bad image.
+fn presentAt(sdir: fsx.Fd, name: []const u8) bool {
+    if (!validName(name)) return false;
+    const st = fsx.lstatAt(sdir, name) catch return false;
+    return st.isDir();
+}
+
+/// An entry inside the store (image dir, manifest, layer root), checked on
+/// its opened fd: owned by the store dir's owner and not group/other-
+/// writable, so no other user can have planted or can rewrite it.
+pub fn entryTrusted(sdir: fsx.Fd, st: fsx.Stat) bool {
+    const sst = fsx.fstat(sdir) catch return false;
+    return st.uid == sst.uid and st.mode & 0o022 == 0;
+}
+
+/// Open `<name>` relative to the pinned store fd (O_DIRECTORY|O_NOFOLLOW)
+/// and require `entryTrusted` on the opened fd.
+fn openImageDirAt(sdir: fsx.Fd, name: []const u8) fsx.Error!fsx.Fd {
+    if (!validName(name)) return error.BadPath;
+    const idir = try fsx.openDirAt(sdir, name);
+    errdefer fsx.close(idir);
+    if (!entryTrusted(sdir, try fsx.fstat(idir))) return error.Untrusted;
+    return idir;
+}
+
+pub const ReadError = error{
+    NotFound,
+    InvalidName,
+    BadManifest,
+    OutOfMemory,
+    UntrustedStore,
+    /// The image dir, its manifest or a layer root is not owned by the
+    /// store's owner, or is group/other-writable (or the manifest has
+    /// extra hard links).
+    UntrustedImage,
+};
 
 pub fn readManifest(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8) ReadError!Manifest {
     if (!validName(name)) return error.InvalidName;
@@ -305,11 +363,13 @@ pub fn readManifest(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name
 const max_manifest = 1 << 20;
 
 /// Read `<name>/manifest.json` relative to the pinned store fd: the image
-/// dir and the file are opened O_NOFOLLOW, the file must be regular.
+/// dir and the file are opened O_NOFOLLOW, the file must be regular, and
+/// both pass `entryTrusted` on their opened fds (the manifest also nlink 1).
 pub fn readManifestAt(arena: std.mem.Allocator, sdir: fsx.Fd, name: []const u8) ReadError!Manifest {
     if (!validName(name)) return error.InvalidName;
-    const idir = fsx.openDirAt(sdir, name) catch |e| switch (e) {
+    const idir = openImageDirAt(sdir, name) catch |e| switch (e) {
         error.NotFound, error.NotDir, error.SymlinkInPath => return error.NotFound,
+        error.Untrusted => return error.UntrustedImage,
         else => return error.BadManifest,
     };
     defer fsx.close(idir);
@@ -319,25 +379,37 @@ pub fn readManifestAt(arena: std.mem.Allocator, sdir: fsx.Fd, name: []const u8) 
     };
     defer fsx.close(f);
     const st = fsx.fstat(f) catch return error.BadManifest;
-    if (!st.isReg() or st.size >= max_manifest) return error.BadManifest;
-    // One byte past the size: a file that grows after fstat is refused.
-    const buf = try arena.alloc(u8, @as(usize, @intCast(st.size)) + 1);
-    var n: usize = 0;
-    while (n < buf.len) {
-        const r = std.os.linux.read(f, buf[n..].ptr, buf.len - n);
-        if (std.os.linux.errno(r) == .INTR) continue;
-        if (std.os.linux.errno(r) != .SUCCESS) return error.BadManifest;
-        if (r == 0) break;
-        n += r;
-    }
-    if (n >= buf.len) return error.BadManifest;
-    const m = std.json.parseFromSliceLeaky(Manifest, arena, buf[0..n], .{
+    if (!st.isReg()) return error.BadManifest;
+    if (!entryTrusted(sdir, st) or st.nlink != 1) return error.UntrustedImage;
+    const text = readSmallFd(arena, f, max_manifest) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadManifest,
+    };
+    const m = std.json.parseFromSliceLeaky(Manifest, arena, text, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch return error.BadManifest;
     if (m.layers.len == 0 or !std.mem.eql(u8, m.name, name)) return error.BadManifest;
     for (m.layers) |l| if (!validName(l)) return error.BadManifest;
     return m;
+}
+
+/// Whole content of regular file `f`, at most `max` - 1 bytes. Reads one
+/// byte past the fstat size: a file that grows meanwhile is refused.
+fn readSmallFd(arena: std.mem.Allocator, f: fsx.Fd, max: u64) error{ TooBig, ReadFailed, OutOfMemory }![]const u8 {
+    const st = fsx.fstat(f) catch return error.ReadFailed;
+    if (st.size >= max) return error.TooBig;
+    const buf = try arena.alloc(u8, @as(usize, @intCast(st.size)) + 1);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = std.os.linux.read(f, buf[n..].ptr, buf.len - n);
+        if (std.os.linux.errno(r) == .INTR) continue;
+        if (std.os.linux.errno(r) != .SUCCESS) return error.ReadFailed;
+        if (r == 0) break;
+        n += r;
+    }
+    if (n >= buf.len) return error.TooBig;
+    return buf[0..n];
 }
 
 /// Write `manifest.json` (0444) into open dir `dir`, created O_EXCL|
@@ -389,19 +461,22 @@ pub fn layersForAt(arena: std.mem.Allocator, sdir: fsx.Fd, data_dir: []const u8,
     const lower = try arena.alloc([]const u8, m.layers.len);
     for (m.layers, 0..) |l, i| {
         lower[i] = try layerDir(arena, data_dir, l);
-        const fd = openLayerAt(sdir, l) catch return error.MissingLayer;
+        const fd = openLayerAt(sdir, l) catch |e| return if (e == error.Untrusted) error.UntrustedImage else error.MissingLayer;
         fsx.close(fd);
     }
     return .{ .lower = lower, .binds = m.binds };
 }
 
 /// Open `<name>/layer` relative to the pinned store fd, O_DIRECTORY|
-/// O_NOFOLLOW at each step.
+/// O_NOFOLLOW at each step; the image dir and the layer root must pass
+/// `entryTrusted` on their opened fds (else Untrusted).
 pub fn openLayerAt(sdir: fsx.Fd, name: []const u8) fsx.Error!fsx.Fd {
-    if (!validName(name)) return error.BadPath;
-    const idir = try fsx.openDirAt(sdir, name);
+    const idir = try openImageDirAt(sdir, name);
     defer fsx.close(idir);
-    return fsx.openDirAt(idir, "layer");
+    const lfd = try fsx.openDirAt(idir, "layer");
+    errdefer fsx.close(lfd);
+    if (!entryTrusted(sdir, try fsx.fstat(lfd))) return error.Untrusted;
+    return lfd;
 }
 
 /// A pinned lower layer dir: mount from `fd` (overlay
@@ -410,13 +485,14 @@ pub const LowerLayer = struct { fd: fsx.Fd, path: []const u8 };
 
 /// Open every layer of `m` (lowest first) relative to the pinned store fd.
 /// On error the fds opened so far are closed.
-pub fn openLowersAt(arena: std.mem.Allocator, sdir: fsx.Fd, data_dir: []const u8, m: Manifest) (error{ MissingLayer, OutOfMemory })![]LowerLayer {
+pub fn openLowersAt(arena: std.mem.Allocator, sdir: fsx.Fd, data_dir: []const u8, m: Manifest) (error{ MissingLayer, UntrustedImage, OutOfMemory })![]LowerLayer {
     const out = try arena.alloc(LowerLayer, m.layers.len);
     var n: usize = 0;
     errdefer closeLowers(out[0..n]);
     for (m.layers) |l| {
         const path = try layerDir(arena, data_dir, l);
-        out[n] = .{ .fd = openLayerAt(sdir, l) catch return error.MissingLayer, .path = path };
+        const fd = openLayerAt(sdir, l) catch |e| return if (e == error.Untrusted) error.UntrustedImage else error.MissingLayer;
+        out[n] = .{ .fd = fd, .path = path };
         n += 1;
     }
     return out;
@@ -475,7 +551,8 @@ pub fn remove(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []co
     var l = try lock(arena, io, data_dir);
     defer l.release();
     if (warning) |w| w.* = l.warning;
-    if (!existsAt(l.dir, name)) return error.NotFound;
+    // Present is enough: an untrusted image can still be removed.
+    if (!presentAt(l.dir, name)) return error.NotFound;
     const u = try users.usersOf(users.ptr, arena, name);
     if (u.len > 0) return .{ .in_use = u };
     const deps = try dependentsAt(arena, l.dir, name);
@@ -489,11 +566,18 @@ pub fn remove(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []co
 /// `Users` read from instance metadata on disk: every
 /// `<data_dir>/instances/<id>/meta.json` (also half-created `.new-<id>`)
 /// whose `image` field names the image. Read only; works with no daemon.
-/// Dirs without a readable meta.json are skipped (store repair keeps them
-/// as `.orphan-*`); `.trash-*` dirs are being destroyed.
+/// The walk is fd-anchored: data_dir is opened from "/" with no symlink
+/// and every component checked (`fsx.openAnchored`), `instances/` must be
+/// owned by root or us and not group/other-writable, and each instance dir
+/// and meta.json is opened O_NOFOLLOW relative to it (a symlink is
+/// skipped, never followed). Dirs without a readable meta.json are skipped
+/// (store repair keeps them as `.orphan-*`); `.trash-*` dirs are being
+/// destroyed.
 pub const MetaUsers = struct {
     io: Io,
     data_dir: []const u8,
+
+    pub const max_meta = 64 * 1024;
 
     pub fn users(self: *MetaUsers) Users {
         return .{ .ptr = self, .usersOf = usersOf };
@@ -501,20 +585,37 @@ pub const MetaUsers = struct {
 
     fn usersOf(ptr: *anyopaque, arena: std.mem.Allocator, image: []const u8) anyerror![]const []const u8 {
         const self: *MetaUsers = @ptrCast(@alignCast(ptr));
-        const root = try std.fs.path.join(arena, &.{ self.data_dir, "instances" });
-        var d = Dir.cwd().openDir(self.io, root, .{ .iterate = true }) catch |e| switch (e) {
+        const real = Dir.cwd().realPathFileAlloc(self.io, self.data_dir, arena) catch |e| switch (e) {
             error.FileNotFound => return &.{},
             else => return e,
         };
-        defer d.close(self.io);
+        const dd = fsx.openAnchored(real) catch |e| switch (e) {
+            error.UntrustedAncestor => return error.UntrustedStore,
+            else => return e,
+        };
+        defer fsx.close(dd);
+        const idir = fsx.openDirAt(dd, "instances") catch |e| switch (e) {
+            error.NotFound => return &.{},
+            else => return e,
+        };
+        defer fsx.close(idir);
+        if (!fsx.anchoredOk(try fsx.fstat(idir), true)) return error.UntrustedStore;
         var out: std.ArrayList([]const u8) = .empty;
-        var it = d.iterate();
-        while (try it.next(self.io)) |ent| {
-            if (ent.kind != .directory) continue;
-            if (std.mem.startsWith(u8, ent.name, ".trash-") or std.mem.startsWith(u8, ent.name, ".orphan-")) continue;
-            const p = try std.fs.path.join(arena, &.{ ent.name, "meta.json" });
-            const text = d.readFileAlloc(self.io, p, arena, .limited(64 * 1024)) catch continue;
-            if (metaImageIs(arena, text, image)) try out.append(arena, try arena.dupe(u8, ent.name));
+        var it = fsx.DirIter.init(idir);
+        while (try it.next()) |name| {
+            if (!fsx.validComponent(name)) continue;
+            if (std.mem.startsWith(u8, name, ".trash-") or std.mem.startsWith(u8, name, ".orphan-")) continue;
+            const sub = fsx.openDirAt(idir, name) catch continue; // not a dir, or a symlink
+            defer fsx.close(sub);
+            const f = fsx.openFileAt(sub, "meta.json") catch continue;
+            defer fsx.close(f);
+            const st = fsx.fstat(f) catch continue;
+            if (!st.isReg()) continue;
+            const text = readSmallFd(arena, f, max_meta) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => continue,
+            };
+            if (metaImageIs(arena, text, image)) try out.append(arena, try arena.dupe(u8, name));
         }
         return out.items;
     }

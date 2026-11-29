@@ -43,6 +43,9 @@ pub const Error = error{
     BuildFailed,
     /// The store dir or an ancestor is replaceable by another user.
     UntrustedStore,
+    /// An image dir, manifest or layer root inside the store is not owned
+    /// by the store's owner or is group/other-writable.
+    UntrustedImage,
 };
 
 pub const Image = struct {
@@ -394,6 +397,7 @@ fn untrusted(ctx: *Ctx, dd: []const u8) !u8 {
 fn notFound(ctx: *Ctx, name: []const u8, e: anyerror) !u8 {
     switch (e) {
         error.UntrustedStore => try ctx.err.print("pelican image: {s}: the image store or one of its parent dirs is not owned by root or you, or is group/other-writable (UntrustedStore)\n", .{name}),
+        error.UntrustedImage => try ctx.err.print("pelican image: {s}: its dir, manifest or layer is not owned by the store's owner, or is group/other-writable (UntrustedImage); remove it with pelican image rm\n", .{name}),
         error.NotFound => try ctx.err.print("pelican image: no image '{s}' (pelican image list)\n", .{name}),
         error.InvalidName => try ctx.err.print("pelican image: invalid image name '{s}'\n", .{name}),
         error.BadManifest => try ctx.err.print("pelican image: {s}: corrupt manifest.json\n", .{name}),
