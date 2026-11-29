@@ -11,7 +11,8 @@
 //! containing NUL skips that plan (reported). Payload text can still start
 //! with `-`, so put `--` before templated operands:
 //! `command = ["git", "checkout", "--", "${event.payload.branch}"]`. Option
-//! forms like `--pr=${...}` are fine. This is enforced: with
+//! forms with a fixed name like `--pr=${...}` are fine; a dynamic option name
+//! (`-${...}`, `--${...}`, `-o${...}`) needs `--` too. This is enforced: with
 //! `Options.strict_argv` (default true) a templated operand without a
 //! preceding literal `--` is a compile error (Diag), unless the rule sets
 //! `allow_unsafe_operands = true`; such rules (and every rule when
@@ -180,7 +181,7 @@ pub const Dispatcher = struct {
             if (argv[0].literal == null) return fail(diag, r.name, "command[0] must be a literal program name (no ${...})");
             if (unguardedOperand(argv[1..])) {
                 if (opts.strict_argv and !allowsUnsafe(r, opts))
-                    return fail(diag, r.name, "templated operand not preceded by \"--\" (strict_argv); add a literal \"--\" before it, use an --opt=${...} form, or set allow_unsafe_operands = true");
+                    return fail(diag, r.name, "templated operand not preceded by \"--\" (strict_argv); add a literal \"--\" before it, use a fixed --opt=${...} form (dynamic option names need \"--\" too), or set allow_unsafe_operands = true");
                 try warnings.append(ar, .{ .action = r.name, .reason = "templated operand not preceded by \"--\"; payload text starting with '-' would be read as an option" });
             }
             compiled[i] = .{ .argv = argv, .uses_payload = uses };
@@ -203,15 +204,25 @@ pub const Dispatcher = struct {
         return d;
     }
 
-    /// True if some argument begins with substituted text (so its first byte
-    /// is payload-controlled) and no literal "--" comes before it.
+    /// True if some templated argument could be read as an option and no
+    /// literal "--" comes before it:
+    /// - it begins with substituted text (its first byte is payload-
+    ///   controlled), or
+    /// - it begins with a fixed dash prefix followed by substitution with no
+    ///   `=` in that prefix (`-${x}`, `--${x}`, `-o${x}`): the option name, or
+    ///   the cluster of short flags, is payload-controlled.
+    /// A value after a fixed `--name=` / `-o=` prefix is allowed.
     fn unguardedOperand(tpls: []const template.Template) bool {
         for (tpls) |t| {
             if (t.literal) |l| {
                 if (std.mem.eql(u8, l, "--")) return false;
                 continue;
             }
-            if (t.segs.len > 0 and t.segs[0] != .lit) return true;
+            if (t.segs.len == 0) continue;
+            switch (t.segs[0]) {
+                .lit => |l| if (l.len > 0 and l[0] == '-' and std.mem.indexOfScalar(u8, l, '=') == null) return true,
+                else => return true,
+            }
         }
         return false;
     }
@@ -1176,4 +1187,29 @@ test "scheduler emits schedule.<name> on the loop timer and drives actions" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "h-c5c9: strict argv rejects dynamic option names behind a fixed dash prefix" {
+    var diag: Diag = .{};
+    const bad = [_][]const u8{ "-${event.payload.x}", "--${event.payload.x}", "-o${event.payload.x}", "--${event.payload.k}=${event.payload.v}" };
+    for (bad) |arg| {
+        const rules = [_]config.Action{.{ .name = "dyn", .on = "a", .instance = "i", .command = &.{ "tool", arg } }};
+        try testing.expectError(error.InvalidAction, Dispatcher.compile(testing.allocator, &rules, &diag));
+        try testing.expectEqualStrings("dyn", diag.action);
+    }
+    // Allowed: values after a fixed `--name=`, anything after a literal
+    // "--", and a fixed prefix that cannot start an option.
+    const ok = [_]config.Action{
+        .{ .name = "val", .on = "a", .instance = "i", .command = &.{ "tool", "--pr=${event.payload.x}", "-o=${event.payload.x}" } },
+        .{ .name = "after", .on = "a", .instance = "i", .command = &.{ "tool", "--", "-${event.payload.x}" } },
+        .{ .name = "prefix", .on = "a", .instance = "i", .command = &.{ "tool", "ref/${event.payload.x}" } },
+    };
+    var d = try Dispatcher.compile(testing.allocator, &ok, &diag);
+    defer d.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), d.warnings.len);
+    // Opting out still compiles, with a warning.
+    const dyn = [_]config.Action{.{ .name = "dyn", .on = "a", .instance = "i", .command = &.{ "tool", "-${event.payload.x}" } }};
+    var d2 = try Dispatcher.compileWith(testing.allocator, &dyn, .{ .allow_unsafe_operands = &.{"dyn"} }, null);
+    defer d2.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), d2.warnings.len);
 }
