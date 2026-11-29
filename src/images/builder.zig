@@ -169,8 +169,9 @@ const Stage = struct {
     name: []const u8,
     diag: *Diag,
     lock: store.Lock,
-    root: []const u8, // images/.staging-<name>-<pid>
-    layer: []const u8, // root/layer
+    root: []const u8, // images/.staging-<name>-<pid> (messages only)
+    layer: []const u8, // root/layer (messages only)
+    rfd: Fd, // staging dir, pinned relative to lock.dir
     lfd: Fd, // layer dir, every write is relative to it
     tmp: []const u8, // staging dir name inside lock.dir
     limits: Limits,
@@ -187,36 +188,38 @@ const Stage = struct {
         };
         errdefer lock.release();
         if (lock.warning) |w| diag.warn("{s}", .{w});
-        if (store.exists(io, arena, data_dir, name)) {
+        if (store.existsAt(lock.dir, name)) {
             diag.set("image '{s}' already exists (pelican image rm {s} first)", .{ name, name });
             return error.Exists;
         }
         const final = try store.imageDir(arena, data_dir, name);
-        if (Dir.cwd().statFile(io, final, .{ .follow_symlinks = false })) |_| {
+        if (fsx.lstatAt(lock.dir, name)) |_| {
             diag.set("{s} exists but is not a complete image; remove it by hand", .{final});
             return error.Exists;
         } else |_| {}
         const tmp = try std.fmt.allocPrint(arena, "{s}{s}-{d}", .{ store.staging_prefix, name, std.os.linux.getpid() });
         const root = try std.fs.path.join(arena, &.{ try store.imagesDir(arena, data_dir), tmp });
         const layer = try std.fs.path.join(arena, &.{ root, "layer" });
+        var rfd: Fd = -1;
         const lfd = blk: {
             fsx.mkdirAt(lock.dir, tmp, 0o755) catch |e| break :blk e;
-            const rfd = fsx.openDirAt(lock.dir, tmp) catch |e| break :blk e;
-            defer fsx.close(rfd);
+            rfd = fsx.openDirAt(lock.dir, tmp) catch |e| break :blk e;
             fsx.mkdirAt(rfd, "layer", 0o755) catch |e| break :blk e;
             break :blk fsx.openDirAt(rfd, "layer");
         } catch |e| {
             diag.set("cannot create {s}: {s}", .{ layer, @errorName(e) });
+            if (rfd >= 0) fsx.close(rfd);
             fsx.deleteTreeAt(arena, lock.dir, tmp) catch {};
             return error.BuildFailed;
         };
-        return .{ .arena = arena, .io = io, .data_dir = data_dir, .name = name, .diag = diag, .lock = lock, .root = root, .layer = layer, .lfd = lfd, .tmp = tmp, .limits = .{ .bytes_left = opts.copy_max_bytes, .entries_left = opts.copy_max_entries } };
+        return .{ .arena = arena, .io = io, .data_dir = data_dir, .name = name, .diag = diag, .lock = lock, .root = root, .layer = layer, .rfd = rfd, .lfd = lfd, .tmp = tmp, .limits = .{ .bytes_left = opts.copy_max_bytes, .entries_left = opts.copy_max_entries } };
     }
 
     /// Always called (defer): drops the staging dir unless published, unlocks.
     /// A failed cleanup is reported as a warning (the next lock retries it).
     fn end(self: *Stage) void {
         fsx.close(self.lfd);
+        fsx.close(self.rfd);
         if (!self.published) fsx.deleteTreeAt(self.arena, self.lock.dir, self.tmp) catch |e| {
             if (self.diag.wlen == 0) self.diag.warn("cannot remove staging dir {s}: {s}", .{ self.root, @errorName(e) });
         };
@@ -309,7 +312,7 @@ const Stage = struct {
     fn finish(self: *Stage, m: store.Manifest, max_bytes: ?u64, budget: ?u64) Error!store.Manifest {
         const diag = self.diag;
         var man = m;
-        man.size_bytes = store.treeSize(self.arena, self.io, self.layer) catch |e| {
+        man.size_bytes = store.treeSizeFd(self.lfd) catch |e| {
             diag.set("cannot measure {s}: {s}", .{ self.layer, @errorName(e) });
             return error.BuildFailed;
         };
@@ -318,20 +321,20 @@ const Stage = struct {
             return error.BuildFailed;
         };
         if (budget) |b| {
-            const total = (store.totalSize(self.arena, self.io, self.data_dir) catch 0) + man.size_bytes;
+            const total = (store.totalSizeAt(self.arena, self.lock.dir) catch 0) + man.size_bytes;
             if (total > b) diag.warn("image store would use {d} bytes, over the {d}-byte budget", .{ total, b });
         }
         man.created_s = Io.Clock.real.now(self.io).toSeconds();
-        store.writeManifest(self.arena, self.io, self.root, man) catch |e| {
+        store.writeManifestAt(self.arena, self.rfd, man) catch |e| {
             diag.set("cannot write manifest: {s}", .{@errorName(e)});
             return error.BuildFailed;
         };
-        store.lockTree(self.arena, self.io, self.layer) catch |e| {
+        store.lockTreeFd(self.lfd) catch |e| {
             diag.set("cannot make {s} read-only: {s}", .{ self.layer, @errorName(e) });
             return error.BuildFailed;
         };
         // Still under the lock: the base must not have vanished.
-        if (man.parent) |p| if (!store.exists(self.io, self.arena, self.data_dir, p)) {
+        if (man.parent) |p| if (!store.existsAt(self.lock.dir, p)) {
             diag.set("base image '{s}' was removed during the build", .{p});
             return error.NotFound;
         };
@@ -375,6 +378,10 @@ pub const CopyOpts = struct {
     /// the system dirs: a hard link could expose a file the caller cannot
     /// read, e.g. one planted to point at /etc/shadow).
     refuse_hardlinks: bool = false,
+    /// Privileged import: every descendant must pass fsx.trustedStrict
+    /// (root-owned, not group/other-writable, no sticky exception). The
+    /// import root's own chain is checked by openTrusted before the copy.
+    require_trusted: bool = false,
 };
 
 /// Copy the tree under open dir `src` into open dir `dst`. Entries are
@@ -385,8 +392,15 @@ fn copyTreeFd(arena: std.mem.Allocator, src: Fd, dst: Fd, path: []const u8, dept
     if (depth > opts.max_depth) return error.TooDeep;
     var unl = Limits.unlimited;
     const lim = opts.limits orelse &unl;
-    const names = try fsx.listDir(arena, src);
-    for (names) |name| {
+    // Stream the dir: every entry read is charged to the entry budget
+    // before anything is allocated for it (skipped ones too), so a huge
+    // flat dir hits the limit instead of exhausting memory first.
+    var it = fsx.DirIter.init(src);
+    while (try it.next()) |name| {
+        lim.entry() catch |e| {
+            if (diag) |d| if (d.len == 0) d.set("copy limit reached under {s}: more than the allowed number of entries", .{path});
+            return e;
+        };
         if (!fsx.validComponent(name)) continue;
         const sub = try std.fs.path.join(arena, &.{ path, name });
         const pfd = fsx.openPathAt(src, name) catch |e| switch (e) {
@@ -395,11 +409,12 @@ fn copyTreeFd(arena: std.mem.Allocator, src: Fd, dst: Fd, path: []const u8, dept
         };
         defer fsx.close(pfd);
         const st = try fsx.fstat(pfd);
+        if (!(st.isLink() or st.isDir() or st.isReg())) continue; // devices, fifos, sockets
+        if (opts.require_trusted and !fsx.trustedStrict(st)) {
+            if (diag) |d| if (d.len == 0) d.set("{s} is not root-owned or is group/other-writable; a privileged build only imports trusted trees (uid {d}, mode {o})", .{ sub, st.uid, st.mode & 0o7777 });
+            return error.Untrusted;
+        }
         if (opts.overwrite and !st.isDir()) fsx.unlinkAt(dst, name, false) catch {};
-        if (st.isLink() or st.isDir() or st.isReg()) lim.entry() catch |e| {
-            if (diag) |d| if (d.len == 0) d.set("copy limit reached at {s}: more than the allowed number of entries", .{sub});
-            return e;
-        };
         if (st.isLink()) {
             var buf: [4096]u8 = undefined;
             const target = try fsx.readlinkAt(pfd, "", &buf);
@@ -482,15 +497,28 @@ const HostFile = struct {
 fn openHostFile(arena: std.mem.Allocator, io: Io, p: []const u8) !HostFile {
     const real = try Dir.cwd().realPathFileAlloc(io, p, arena);
     const priv = privileged();
-    const fd = fsx.openTrusted(real, .file, priv) catch |e| switch (e) {
+    var sticky = false;
+    const fd = fsx.openTrustedEx(real, .file, priv, &sticky) catch |e| switch (e) {
         error.BadPath => return error.NotAFile,
         else => return e,
     };
     errdefer fsx.close(fd);
     const st = try fsx.fstat(fd);
     if (!st.isReg()) return error.NotAFile;
-    if (priv and st.nlink > 1 and !underAny(real, &system_dirs)) return error.HardLinked;
+    if (priv and st.nlink > 1 and !hardlinkExempt(real, sticky)) return error.HardLinked;
     return .{ .fd = fd, .st = st, .real = real };
+}
+
+/// Hard-link exemption list; a test hook may swap it (fault injection).
+pub var hardlink_dirs: []const []const u8 = &system_dirs;
+
+/// A privileged build may copy a hard-linked file only from a strictly
+/// trusted subtree: under a system dir, reached through a chain with no
+/// sticky/writable component (a sticky dir lets any user plant a hard
+/// link to a root file there), and with every descendant strictly
+/// trusted (`CopyOpts.require_trusted`, enforced by the copy itself).
+fn hardlinkExempt(real: []const u8, sticky_in_chain: bool) bool {
+    return !sticky_in_chain and underAny(real, hardlink_dirs);
 }
 
 fn hostFileMsg(e: anyerror) []const u8 {
@@ -637,29 +665,31 @@ pub fn extend(arena: std.mem.Allocator, io: Io, data_dir: []const u8, base: []co
     var st = try Stage.begin(arena, io, data_dir, name, opts, diag);
     defer st.end();
     // Read the base under the lock: it cannot be removed while we build.
-    const bm = store.readManifest(arena, io, data_dir, base) catch |e| switch (e) {
+    const bm = store.readManifestAt(arena, st.lock.dir, base) catch |e| switch (e) {
         error.NotFound, error.InvalidName => {
             diag.set("base image '{s}' not found (pelican image list)", .{base});
             return error.NotFound;
         },
         error.OutOfMemory => return error.OutOfMemory,
-        error.BadManifest => {
+        error.BadManifest, error.UntrustedStore => {
             diag.set("base image '{s}' has a corrupt manifest", .{base});
             return error.BuildFailed;
         },
     };
-    // Lower layer roots as pinned fds: lookups resolve RESOLVE_IN_ROOT.
+    // Lower layer roots as pinned fds, opened relative to the pinned store
+    // fd (no path re-resolution): lookups resolve RESOLVE_IN_ROOT.
     var lowers: std.ArrayList(Fd) = .empty;
     defer for (lowers.items) |fd| fsx.close(fd);
     for (bm.layers) |l| {
-        const lp = try store.layerDir(arena, data_dir, l);
-        const real = Dir.cwd().realPathFileAlloc(io, lp, arena) catch {
-            diag.set("base image '{s}': layer {s} is missing", .{ base, l });
-            return error.NotFound;
-        };
-        const fd = fsx.openNoLinks(real, true) catch |e| {
-            diag.set("base image '{s}': cannot open layer {s} ({s})", .{ base, l, @errorName(e) });
-            return error.BuildFailed;
+        const fd = store.openLayerAt(st.lock.dir, l) catch |e| switch (e) {
+            error.NotFound => {
+                diag.set("base image '{s}': layer {s} is missing", .{ base, l });
+                return error.NotFound;
+            },
+            else => {
+                diag.set("base image '{s}': cannot open layer {s} ({s})", .{ base, l, @errorName(e) });
+                return error.BuildFailed;
+            },
         };
         lowers.append(arena, fd) catch |e| {
             fsx.close(fd);
@@ -744,7 +774,8 @@ const Ext = struct {
         // As root: a trusted chain (every component root-owned and not
         // group/other-writable) or refuse.
         const priv = privileged();
-        const sfd = fsx.openTrusted(real, .dir, priv) catch |e| {
+        var sticky = false;
+        const sfd = fsx.openTrustedEx(real, .dir, priv, &sticky) catch |e| {
             self.diag.set("dir:{s}: {s}", .{ p, switch (e) {
                 error.Untrusted => "untrusted source: every component must be root-owned and not group/other-writable for a privileged build",
                 else => @errorName(e),
@@ -757,7 +788,8 @@ const Ext = struct {
         defer fsx.close(dfd);
         try copyTreeFd(self.st.arena, sfd, dfd, real, 0, .{
             .limits = &self.st.limits,
-            .refuse_hardlinks = priv and !underAny(real, &system_dirs),
+            .require_trusted = priv,
+            .refuse_hardlinks = priv and !hardlinkExempt(real, sticky),
         }, self.diag);
         try fsx.fchmod(dfd, sst.mode & 0o777);
     }
@@ -960,25 +992,42 @@ pub fn resolveLibs(arena: std.mem.Allocator, io: Io, bin: []const u8, dirs: []co
     return resolveLibsFd(arena, io, bin, hf, dirs, diag);
 }
 
-/// One pending DT_NEEDED name plus the RPATH/RUNPATH dirs of the object
-/// that asked for it (searched first).
-const Need = struct { name: []const u8, extra: []const []const u8 };
+/// One pending DT_NEEDED name. `search`: dirs searched before the defaults
+/// (the asker's RUNPATH, or else the inherited RPATH chain). `chain`: the
+/// DT_RPATH dirs of the asker and its whole load chain up to the binary,
+/// which the found object inherits unless it has its own DT_RUNPATH.
+const Need = struct { name: []const u8, search: []const []const u8, chain: []const []const u8 };
+
+/// Search dirs for the deps of one object, following ld.so: with DT_RUNPATH
+/// only its own RUNPATH (its DT_RPATH is ignored); without, its own DT_RPATH
+/// then every ancestor's (`parent_chain`). Returns the search list and the
+/// chain its own deps inherit.
+fn depSearch(arena: std.mem.Allocator, io: Io, who: []const u8, real: []const u8, d: elf.Deps, parent_chain: []const []const u8, roots: []const []const u8, diag: *Diag) !struct { search: []const []const u8, chain: []const []const u8 } {
+    if (d.runpath.len > 0) {
+        return .{ .search = try rpathDirs(arena, io, who, real, d.runpath, roots, diag), .chain = parent_chain };
+    }
+    const own = try rpathDirs(arena, io, who, real, d.rpath, roots, diag);
+    const chain = try std.mem.concat(arena, []const u8, &.{ own, parent_chain });
+    return .{ .search = chain, .chain = chain };
+}
 
 /// RPATH/RUNPATH model (decision): entries are honoured only when they
 /// resolve inside the allowed lib dirs. `$ORIGIN`/`${ORIGIN}` expands to the
 /// object's real dir; an entry that does not exist is skipped (the loader
-/// finds nothing there either); any other `$` token, a relative entry, or an
-/// existing entry outside the allowed dirs rejects the binary. Accepted
-/// entries are searched before `dirs` for that object's own DT_NEEDED
-/// (RUNPATH semantics; DT_RPATH's inheritance by deeper deps is not
-/// modelled, those fall back to `dirs`).
+/// finds nothing there either); an empty entry (ld.so reads it as the
+/// process's cwd), any other `$` token, a relative entry, or an existing
+/// entry outside the allowed dirs rejects the binary. `depSearch` applies
+/// RUNPATH vs inherited-RPATH semantics on top.
 fn rpathDirs(arena: std.mem.Allocator, io: Io, who: []const u8, real: []const u8, rpath: []const []const u8, roots: []const []const u8, diag: *Diag) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     const origin = std.fs.path.dirname(real) orelse "/";
     for (rpath) |list| {
         var it = std.mem.splitScalar(u8, list, ':');
         while (it.next()) |raw| {
-            if (raw.len == 0) continue;
+            if (raw.len == 0) {
+                diag.set("{s}: RPATH/RUNPATH '{s}' has an empty entry, which the loader reads as the current directory; refusing", .{ who, list });
+                return error.LibMissing;
+            }
             const a = try std.mem.replaceOwned(u8, arena, raw, "${ORIGIN}", origin);
             const e = try std.mem.replaceOwned(u8, arena, a, "$ORIGIN", origin);
             if (std.mem.indexOfScalar(u8, e, '$') != null or !std.fs.path.isAbsolute(e)) {
@@ -1019,20 +1068,26 @@ pub fn resolveLibsFd(arena: std.mem.Allocator, io: Io, bin: []const u8, hf: Host
     }
     var out: std.ArrayList(Lib) = .empty;
     errdefer closeLibs(out.items);
-    const ireal = Dir.cwd().realPathFileAlloc(io, interp, arena) catch {
-        diag.set("{s}: its loader {s} is missing on the host", .{ bin, interp });
-        return error.LibMissing;
-    };
-    if (!underAny(ireal, roots.items)) {
-        diag.set("{s}: loader {s} resolves to {s}, outside the allowed lib dirs; refusing to copy it", .{ bin, interp, ireal });
-        return error.LibMissing;
-    }
     {
-        const lf = openHostFile(arena, io, ireal) catch |e| {
-            diag.set("{s}: cannot open its loader {s}: {s}", .{ bin, ireal, hostFileMsg(e) });
-            return error.LibMissing;
+        // Containment is checked on the path that was actually opened
+        // (openHostFile re-resolves and walks it with no symlink), never on
+        // an earlier realpath that could have been swapped since.
+        const lf = openHostFile(arena, io, interp) catch |e| switch (e) {
+            error.FileNotFound => {
+                diag.set("{s}: its loader {s} is missing on the host", .{ bin, interp });
+                return error.LibMissing;
+            },
+            else => {
+                diag.set("{s}: cannot open its loader {s}: {s}", .{ bin, interp, hostFileMsg(e) });
+                return error.LibMissing;
+            },
         };
         errdefer fsx.close(lf.fd);
+        const ireal = lf.real;
+        if (!underAny(ireal, roots.items)) {
+            diag.set("{s}: loader {s} resolves to {s}, outside the allowed lib dirs; refusing to copy it", .{ bin, interp, ireal });
+            return error.LibMissing;
+        }
         // The loader must match the binary's class and machine.
         const ld = elf.deps(arena, fsx.FdSource{ .fd = lf.fd }) catch |e| {
             diag.set("{s}: its loader {s} is not a readable ELF ({s})", .{ bin, ireal, @errorName(e) });
@@ -1043,12 +1098,16 @@ pub fn resolveLibsFd(arena: std.mem.Allocator, io: Io, bin: []const u8, hf: Host
             return error.LibMissing;
         }
         const idir = try Dir.cwd().realPathFileAlloc(io, std.fs.path.dirname(interp) orelse "/", arena);
+        if (!underAny(idir, roots.items) and !inAny(idir, roots.items)) {
+            diag.set("{s}: loader dir {s} resolves to {s}, outside the allowed lib dirs; refusing", .{ bin, std.fs.path.dirname(interp) orelse "/", idir });
+            return error.LibMissing;
+        }
         try out.append(arena, .{ .path = interp, .real = ireal, .dir_real = idir, .fd = lf.fd });
     }
 
     var queue: std.ArrayList(Need) = .empty;
-    const top_extra = try rpathDirs(arena, io, bin, hf.real, top.rpath, roots.items, diag);
-    for (top.needed) |n| try queue.append(arena, .{ .name = n, .extra = top_extra });
+    const ts = try depSearch(arena, io, bin, hf.real, top, &.{}, roots.items, diag);
+    for (top.needed) |n| try queue.append(arena, .{ .name = n, .search = ts.search, .chain = ts.chain });
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var qi: usize = 0;
     while (qi < queue.items.len) : (qi += 1) {
@@ -1067,16 +1126,16 @@ pub fn resolveLibsFd(arena: std.mem.Allocator, io: Io, bin: []const u8, hf: Host
             fsx.close(found.lib.fd);
             return e;
         };
-        const extra = try rpathDirs(arena, io, found.lib.path, found.lib.real, found.rpath, roots.items, diag);
-        for (found.needed) |n| try queue.append(arena, .{ .name = n, .extra = extra });
+        const ls = try depSearch(arena, io, found.lib.path, found.lib.real, found.deps, need.chain, roots.items, diag);
+        for (found.deps.needed) |n| try queue.append(arena, .{ .name = n, .search = ls.search, .chain = ls.chain });
     }
     return out.items;
 }
 
-fn findLib(arena: std.mem.Allocator, io: Io, need: Need, class64: bool, machine: u16, dirs: []const []const u8, roots: []const []const u8) !?struct { lib: Lib, needed: []const []const u8, rpath: []const []const u8 } {
+fn findLib(arena: std.mem.Allocator, io: Io, need: Need, class64: bool, machine: u16, dirs: []const []const u8, roots: []const []const u8) !?struct { lib: Lib, deps: elf.Deps } {
     var k: usize = 0;
-    while (k < need.extra.len + dirs.len) : (k += 1) {
-        const d = if (k < need.extra.len) need.extra[k] else dirs[k - need.extra.len];
+    while (k < need.search.len + dirs.len) : (k += 1) {
+        const d = if (k < need.search.len) need.search[k] else dirs[k - need.search.len];
         const cand = try std.fs.path.join(arena, &.{ d, need.name });
         const hf = openHostFile(arena, io, cand) catch continue;
         var keep = false;
@@ -1085,8 +1144,9 @@ fn findLib(arena: std.mem.Allocator, io: Io, need: Need, class64: bool, machine:
         const dd = elf.deps(arena, fsx.FdSource{ .fd = hf.fd }) catch continue;
         if (dd.class64 != class64 or dd.machine != machine) continue; // e.g. i386 libs
         const dir_real = Dir.cwd().realPathFileAlloc(io, d, arena) catch continue;
+        if (!underAny(dir_real, roots) and !inAny(dir_real, roots)) continue;
         keep = true;
-        return .{ .lib = .{ .path = cand, .real = hf.real, .dir_real = dir_real, .fd = hf.fd }, .needed = dd.needed, .rpath = dd.rpath };
+        return .{ .lib = .{ .path = cand, .real = hf.real, .dir_real = dir_real, .fd = hf.fd }, .deps = dd };
     }
     return null;
 }
@@ -1149,4 +1209,85 @@ test "rpathDirs: inside allowed dirs kept, missing skipped, outside or tokens re
     try std.testing.expect(std.mem.indexOf(u8, d.msg(), "outside the allowed lib dirs") != null);
     try std.testing.expectError(error.LibMissing, rpathDirs(ar, io, "foo", obj, &.{"$LIB/x"}, roots, &d));
     try std.testing.expectError(error.LibMissing, rpathDirs(ar, io, "foo", obj, &.{"lib"}, roots, &d));
+}
+
+test "rpath: empty entries refused; DT_RPATH inherited down the chain, DT_RUNPATH not (h-c7 #3)" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const io = std.testing.io;
+    var d: Diag = .{};
+    const usr_lib = std.Io.Dir.cwd().realPathFileAlloc(io, "/usr/lib", ar) catch return error.SkipZigTest;
+    const roots: []const []const u8 = &.{usr_lib};
+    const obj = try std.fs.path.join(ar, &.{ usr_lib, "x86_64-linux-gnu", "libfoo.so" });
+    std.Io.Dir.cwd().access(io, std.fs.path.dirname(obj).?, .{}) catch return error.SkipZigTest;
+    // ld.so reads an empty entry as the cwd: "a::b", ":a", "a:" and "".
+    for ([_][]const u8{ "$ORIGIN/..::/usr/lib", ":$ORIGIN/..", "$ORIGIN/..:", "" }) |r| {
+        d = .{};
+        try std.testing.expectError(error.LibMissing, rpathDirs(ar, io, "foo", obj, &.{r}, roots, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.msg(), "empty entry") != null);
+    }
+    const lib_rpath: elf.Deps = .{ .class64 = true, .machine = 62, .interp = null, .needed = &.{}, .rpath = &.{"$ORIGIN/.."} };
+    const parent_chain: []const []const u8 = &.{"/parent/rpath"};
+    // No RUNPATH: own RPATH first, then every ancestor's; the chain passes on.
+    const s1 = try depSearch(ar, io, "lib", obj, lib_rpath, parent_chain, roots, &d);
+    try std.testing.expectEqual(@as(usize, 2), s1.search.len);
+    try std.testing.expectEqualStrings(usr_lib, s1.search[0]);
+    try std.testing.expectEqualStrings("/parent/rpath", s1.search[1]);
+    try std.testing.expectEqual(@as(usize, 2), s1.chain.len);
+    // A child without its own paths still searches the inherited chain.
+    const leaf: elf.Deps = .{ .class64 = true, .machine = 62, .interp = null, .needed = &.{} };
+    const s2 = try depSearch(ar, io, "leaf", obj, leaf, s1.chain, roots, &d);
+    try std.testing.expectEqual(@as(usize, 2), s2.search.len);
+    // With RUNPATH: only its own RUNPATH; its DT_RPATH and the chain are not
+    // searched for its deps, but its children still inherit the chain.
+    const run: elf.Deps = .{ .class64 = true, .machine = 62, .interp = null, .needed = &.{}, .rpath = &.{"/etc"}, .runpath = &.{"$ORIGIN"} };
+    const s3 = try depSearch(ar, io, "run", obj, run, parent_chain, roots, &d);
+    try std.testing.expectEqual(@as(usize, 1), s3.search.len);
+    try std.testing.expectEqualStrings(std.fs.path.dirname(obj).?, s3.search[0]);
+    try std.testing.expectEqual(@as(usize, 1), s3.chain.len);
+    try std.testing.expectEqualStrings("/parent/rpath", s3.chain[0]);
+}
+
+test "loader: a loader dir outside the allowed lib dirs is refused even if the loader file is inside (h-c7 #3)" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const io = std.testing.io;
+    const real_ld = std.Io.Dir.cwd().realPathFileAlloc(io, "/lib64/ld-linux-x86-64.so.2", ar) catch return error.SkipZigTest;
+    const env = std.Io.Dir.cwd().readFileAlloc(io, "/usr/bin/env", ar, .limited(8 << 20)) catch return error.SkipZigTest;
+    // Short scratch dir so the new PT_INTERP fits in the old one.
+    const dir = try std.fmt.allocPrint(ar, "/tmp/pc7l-{d}", .{std.os.linux.getpid()});
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const interp = try std.fmt.allocPrint(ar, "{s}/ld", .{dir});
+    try std.Io.Dir.cwd().symLink(io, real_ld, interp, .{});
+    // Patch PT_INTERP of a copy of env (ELF64 LE).
+    if (env.len < 64 or !std.mem.eql(u8, env[0..4], "\x7fELF") or env[4] != 2) return error.SkipZigTest;
+    const phoff = std.mem.readInt(u64, env[0x20..][0..8], .little);
+    const phentsize = std.mem.readInt(u16, env[0x36..][0..2], .little);
+    const phnum = std.mem.readInt(u16, env[0x38..][0..2], .little);
+    var patched = false;
+    var i: usize = 0;
+    while (i < phnum) : (i += 1) {
+        const ph = env[@intCast(phoff + i * phentsize)..][0..56];
+        if (std.mem.readInt(u32, ph[0..4], .little) != 3) continue;
+        const off: usize = @intCast(std.mem.readInt(u64, ph[8..16], .little));
+        const sz: usize = @intCast(std.mem.readInt(u64, ph[32..40], .little));
+        if (interp.len + 1 > sz) return error.SkipZigTest;
+        @memset(env[off .. off + sz], 0);
+        @memcpy(env[off .. off + interp.len], interp);
+        patched = true;
+    }
+    if (!patched) return error.SkipZigTest;
+    const bin = try std.fmt.allocPrint(ar, "{s}/bin", .{dir});
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, bin, .{ .permissions = .fromMode(0o755) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, env);
+    }
+    var d: Diag = .{};
+    try std.testing.expectError(error.LibMissing, resolveLibs(ar, io, bin, &lib_dirs, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "outside the allowed lib dirs") != null);
 }

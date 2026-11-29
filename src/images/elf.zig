@@ -96,8 +96,11 @@ pub const Deps = struct {
     interp: ?[]const u8,
     /// DT_NEEDED sonames (plain file names, never containing '/').
     needed: []const []const u8,
-    /// DT_RPATH and DT_RUNPATH strings (colon lists, raw).
+    /// DT_RPATH strings (colon lists, raw). ld.so inherits these down the
+    /// load chain and ignores them when the object has DT_RUNPATH.
     rpath: []const []const u8 = &.{},
+    /// DT_RUNPATH strings (colon lists, raw): this object's own deps only.
+    runpath: []const []const u8 = &.{},
 };
 
 pub const DepsError = ParseError || error{ OutOfMemory, ReadFailed, BadName };
@@ -178,11 +181,13 @@ pub fn deps(arena: std.mem.Allocator, src: anytype) DepsError!Deps {
     }
     var needed: std.ArrayList([]const u8) = .empty;
     var rpath: std.ArrayList([]const u8) = .empty;
+    var runpath: std.ArrayList([]const u8) = .empty;
     if (dyn) |d| {
         const ent: u64 = if (h.class64) 16 else 8;
         const raw = try readExact(arena, src, d.offset, d.filesz, max_dynamic);
         var offs: std.ArrayList(u64) = .empty;
         var roffs: std.ArrayList(u64) = .empty;
+        var runoffs: std.ArrayList(u64) = .empty;
         var strtab: ?u64 = null;
         var strsz: ?u64 = null;
         var k: u64 = 0;
@@ -197,15 +202,16 @@ pub fn deps(arena: std.mem.Allocator, src: anytype) DepsError!Deps {
                     try offs.append(arena, val);
                 },
                 DT_RPATH, DT_RUNPATH => {
-                    if (roffs.items.len >= 16) return error.Truncated;
-                    try roffs.append(arena, val);
+                    const l = if (tag == DT_RPATH) &roffs else &runoffs;
+                    if (l.items.len >= 16) return error.Truncated;
+                    try l.append(arena, val);
                 },
                 DT_STRTAB => strtab = val,
                 DT_STRSZ => strsz = val,
                 else => {},
             }
         }
-        if (offs.items.len > 0 or roffs.items.len > 0) {
+        if (offs.items.len > 0 or roffs.items.len > 0 or runoffs.items.len > 0) {
             const va = strtab orelse return error.Truncated;
             // Map the string table's vaddr to a file offset via PT_LOAD.
             var file_off: ?u64 = null;
@@ -230,14 +236,16 @@ pub fn deps(arena: std.mem.Allocator, src: anytype) DepsError!Deps {
                 if (name.len == 0 or name.len > 255 or std.mem.indexOfScalar(u8, name, '/') != null or name[0] == '.') return error.BadName;
                 try needed.append(arena, name);
             }
-            for (roffs.items) |o| {
-                if (o >= strs.len) return error.Truncated;
-                const rest = strs[@intCast(o)..];
-                try rpath.append(arena, rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return error.Truncated]);
+            for ([_]*std.ArrayList(u64){ &roffs, &runoffs }, [_]*std.ArrayList([]const u8){ &rpath, &runpath }) |src_offs, dst| {
+                for (src_offs.items) |o| {
+                    if (o >= strs.len) return error.Truncated;
+                    const rest = strs[@intCast(o)..];
+                    try dst.append(arena, rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return error.Truncated]);
+                }
             }
         }
     }
-    return .{ .class64 = h.class64, .machine = h.machine, .interp = interp, .needed = needed.items, .rpath = rpath.items };
+    return .{ .class64 = h.class64, .machine = h.machine, .interp = interp, .needed = needed.items, .rpath = rpath.items, .runpath = runpath.items };
 }
 
 /// Read the first 64 KiB of `path` and parse it.
@@ -446,7 +454,7 @@ test "fuzz: FdSource over a scratch file never traps" {
     }
 }
 
-test "deps: DT_RUNPATH strings are reported" {
+test "deps: DT_RUNPATH and DT_RPATH strings are reported apart" {
     var a = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer a.deinit();
     var b: [0x200]u8 = undefined;
@@ -455,7 +463,12 @@ test "deps: DT_RUNPATH strings are reported" {
     std.mem.writeInt(u64, b[0x120 + 16 ..][0..8], DT_RUNPATH, .little);
     const d = try deps(a.allocator(), SliceSource{ .bytes = &b });
     try std.testing.expectEqual(@as(usize, 1), d.needed.len);
-    try std.testing.expectEqualStrings("libm.so", d.rpath[0]);
+    try std.testing.expectEqualStrings("libm.so", d.runpath[0]);
+    try std.testing.expectEqual(@as(usize, 0), d.rpath.len);
+    std.mem.writeInt(u64, b[0x120 + 16 ..][0..8], DT_RPATH, .little);
+    const r = try deps(a.allocator(), SliceSource{ .bytes = &b });
+    try std.testing.expectEqualStrings("libm.so", r.rpath[0]);
+    try std.testing.expectEqual(@as(usize, 0), r.runpath.len);
 }
 
 test "deps of a real dynamic host binary" {

@@ -118,6 +118,12 @@ pub fn openDirAt(dir: Fd, name: []const u8) Error!Fd {
     return openat(dir, name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
 }
 
+/// A fresh open file description of dir fd `dir` (own getdents offset), so
+/// listing it never disturbs other users of a shared pinned fd.
+pub fn reopenDir(dir: Fd) Error!Fd {
+    return openat(dir, ".", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+}
+
 /// Open the entry itself (O_PATH|O_NOFOLLOW): safe for any file type.
 pub fn openPathAt(dir: Fd, name: []const u8) Error!Fd {
     return openat(dir, name, .{ .PATH = true, .NOFOLLOW = true }, 0);
@@ -174,11 +180,31 @@ pub fn trusted(st: Stat, last: bool) bool {
     return !last and st.isDir() and st.mode & S.ISVTX != 0;
 }
 
+/// A descendant inside a privileged import: strictly trusted, root-owned and
+/// not group/other-writable, with no sticky exception (a sticky
+/// world-writable dir below the import root would let any user plant
+/// entries, hard links to root files included). Symlinks (mode 0777) only
+/// need to be root-owned.
+pub fn trustedStrict(st: Stat) bool {
+    if (st.uid != 0) return false;
+    if (st.isLink()) return true;
+    return st.mode & 0o022 == 0;
+}
+
 /// Open absolute `path` walking it from "/" one component at a time with
 /// O_NOFOLLOW (a symlink anywhere is SymlinkInPath). With `require_trusted`
 /// every component, the target included, must pass `trusted`. Returns the
 /// target opened as `kind`, classified by fstat on that fd.
 pub fn openTrusted(path: []const u8, kind: OpenKind, require_trusted: bool) Error!Fd {
+    var sticky = false;
+    return openTrustedEx(path, kind, require_trusted, &sticky);
+}
+
+/// `openTrusted` that also reports whether a component was accepted only
+/// through the sticky-ancestor exception (`sticky_seen`): such a chain is
+/// not strictly trusted, so no hard-link exemption may apply under it.
+pub fn openTrustedEx(path: []const u8, kind: OpenKind, require_trusted: bool, sticky_seen: *bool) Error!Fd {
+    sticky_seen.* = false;
     if (path.len == 0 or path[0] != '/') return error.BadPath;
     var cur = try openat(linux.AT.FDCWD, "/", .{ .PATH = true, .DIRECTORY = true }, 0);
     errdefer close(cur);
@@ -212,6 +238,7 @@ pub fn openTrusted(path: []const u8, kind: OpenKind, require_trusted: bool) Erro
         const st = try fstat(fd);
         if (st.isLink()) return error.SymlinkInPath;
         if (require_trusted and !trusted(st, last)) return error.Untrusted;
+        if (st.mode & 0o022 != 0 or st.uid != 0) sticky_seen.* = true;
         if (last and kind == .file and !st.isReg()) return error.BadPath;
         close(cur);
         cur = fd;
@@ -219,6 +246,90 @@ pub fn openTrusted(path: []const u8, kind: OpenKind, require_trusted: bool) Erro
     }
     return cur;
 }
+
+/// An ancestor of a store dir that no other user can replace: owned by root
+/// or by us, and not group/other-writable, except a sticky dir above the
+/// last component (others cannot rename or remove our entry in it).
+pub fn anchoredOk(st: Stat, last: bool) bool {
+    if (!st.isDir()) return false;
+    if (st.uid != 0 and st.uid != linux.geteuid()) return false;
+    if (st.mode & 0o022 == 0) return true;
+    return !last and st.mode & S.ISVTX != 0;
+}
+
+pub const AnchorError = Error || error{UntrustedAncestor};
+
+/// Open directory `path` (absolute, a realpath) walking from "/" with
+/// O_NOFOLLOW, every component checked with `anchoredOk` on the opened fd.
+/// The result is a pinned O_DIRECTORY fd: everything below is reached
+/// relative to it, so no ancestor rename or swap can redirect later opens.
+pub fn openAnchored(path: []const u8) AnchorError!Fd {
+    if (path.len == 0 or path[0] != '/') return error.BadPath;
+    var cur = try openat(linux.AT.FDCWD, "/", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    errdefer close(cur);
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    var name = it.next();
+    if (!anchoredOk(try fstat(cur), name == null)) return error.UntrustedAncestor;
+    while (name) |c| {
+        if (!validComponent(c)) return error.BadPath;
+        const nxt = it.next();
+        const fd = openat(cur, c, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |e| {
+            if (e == error.NotDir) {
+                const ls = lstatAt(cur, c) catch return e;
+                if (ls.isLink()) return error.SymlinkInPath;
+            }
+            return e;
+        };
+        close(cur);
+        cur = fd;
+        if (!anchoredOk(try fstat(cur), nxt == null)) return error.UntrustedAncestor;
+        name = nxt;
+    }
+    return cur;
+}
+
+/// chmod the inode an O_PATH fd pins, through /proc/self/fd/N (the magic
+/// link resolves to that exact inode; no name is re-resolved).
+pub fn chmodPinned(pfd: Fd, mode: u32) Error!void {
+    var b: [64]u8 = undefined;
+    const p = std.fmt.bufPrintZ(&b, "/proc/self/fd/{d}", .{pfd}) catch return error.NameTooLong;
+    _ = try check(linux.fchmodat(linux.AT.FDCWD, p.ptr, mode));
+}
+
+/// Streaming getdents64 over an open dir fd: one fixed buffer, no name is
+/// kept past the next `next` call. Wide dirs cost O(1) memory to scan.
+pub const DirIter = struct {
+    fd: Fd,
+    buf: [4096]u8 align(8) = undefined,
+    n: usize = 0,
+    off: usize = 0,
+
+    pub fn init(fd: Fd) DirIter {
+        return .{ .fd = fd };
+    }
+
+    /// Next name (excluding . and ..), valid until the next call; null at end.
+    pub fn next(self: *DirIter) Error!?[]const u8 {
+        while (true) {
+            if (self.off + 19 >= self.n) {
+                self.n = try check(linux.getdents64(self.fd, &self.buf, self.buf.len));
+                self.off = 0;
+                if (self.n == 0) return null;
+            }
+            const off = self.off;
+            const reclen = std.mem.readInt(u16, self.buf[off + 16 ..][0..2], .little);
+            if (reclen == 0 or off + reclen > self.n) {
+                self.off = self.n; // malformed record: read the next batch
+                continue;
+            }
+            self.off += reclen;
+            const raw = self.buf[off + 19 .. off + reclen];
+            const name = raw[0 .. std.mem.indexOfScalar(u8, raw, 0) orelse raw.len];
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            return name;
+        }
+    }
+};
 
 /// Open absolute `path` refusing a symlink in ANY component (openat2
 /// RESOLVE_NO_SYMLINKS). Pass a realpath. `dir` selects O_DIRECTORY.
@@ -339,17 +450,28 @@ fn deleteTreeDepth(arena: std.mem.Allocator, dir: Fd, name: []const u8, depth: u
         close(p);
         return e;
     };
+    if (!st.isDir()) {
+        close(p);
+        return unlinkAt(dir, name, false) catch |e| switch (e) {
+            error.NotFound => {},
+            else => e,
+        };
+    }
+    // Restore owner rwx through the pinned inode first: an owner-unreadable
+    // dir (mode 0, 0300, ...) cannot even be opened for listing otherwise.
+    const owned = st.uid == linux.geteuid();
+    const fixed = if (owned and st.mode & 0o700 != 0o700) chmodPinned(p, (st.mode & 0o7777) | 0o700) else {};
     close(p);
-    if (!st.isDir()) return unlinkAt(dir, name, false) catch |e| switch (e) {
-        error.NotFound => {},
-        else => e,
-    };
+    try fixed;
     const d = try openDirAt(dir, name);
     defer close(d);
     const dst = try fstat(d);
     if (!dst.same(st)) return error.SourceChanged;
     if (dst.uid == linux.geteuid() and dst.mode & 0o700 != 0o700) try fchmod(d, (dst.mode & 0o7777) | 0o700);
-    for (try listDir(arena, d)) |n| try deleteTreeDepth(arena, d, n, depth + 1);
+    // Stream: removing entries while reading is fine (entries not removed
+    // are each returned once); no name list is ever built.
+    var it = DirIter.init(d);
+    while (try it.next()) |n| try deleteTreeDepth(arena, d, n, depth + 1);
     unlinkAt(dir, name, true) catch |e| switch (e) {
         error.NotFound => {},
         else => return e,
@@ -357,23 +479,14 @@ fn deleteTreeDepth(arena: std.mem.Allocator, dir: Fd, name: []const u8, depth: u
 }
 
 /// Names in an open directory fd (excluding . and ..), arena-allocated.
+/// Read through a fresh description (`reopenDir`), so a shared fd's offset
+/// is untouched. For small dirs only (the store root); trees use `DirIter`.
 pub fn listDir(arena: std.mem.Allocator, dir: Fd) (Error || error{OutOfMemory})![]const []const u8 {
+    const d = try reopenDir(dir);
+    defer close(d);
     var out: std.ArrayList([]const u8) = .empty;
-    var buf: [8192]u8 align(8) = undefined;
-    while (true) {
-        const n = try check(linux.getdents64(dir, &buf, buf.len));
-        if (n == 0) break;
-        var off: usize = 0;
-        while (off + 19 < n) {
-            const reclen = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
-            if (reclen == 0 or off + reclen > n) break;
-            const raw = buf[off + 19 .. off + reclen];
-            const name = raw[0 .. std.mem.indexOfScalar(u8, raw, 0) orelse raw.len];
-            off += reclen;
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            try out.append(arena, try arena.dupe(u8, name));
-        }
-    }
+    var it = DirIter.init(d);
+    while (try it.next()) |name| try out.append(arena, try arena.dupe(u8, name));
     return out.items;
 }
 

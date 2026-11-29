@@ -623,8 +623,13 @@ test "openLayers: bind sources opened O_PATH and validated (r30 b)" {
     var d: builder.Diag = .{};
     _ = try images.createWith(a, io, t.path, "host", "host", .{}, &d);
     const ol = try images.openLayers(a, io, t.path, "host", null);
-    defer images.closeBinds(ol.binds);
+    defer images.closeLayers(ol);
     try std.testing.expect(ol.binds.len > 0);
+    // Lower layers come back as pinned dir fds of the real layer dirs.
+    try std.testing.expectEqual(@as(usize, 1), ol.lower.len);
+    const want = try fsx.openNoLinks(try store.layerDir(a, t.path, "host"), true);
+    defer fsx.close(want);
+    try std.testing.expect((try fsx.fstat(ol.lower[0].fd)).same(try fsx.fstat(want)));
     for (ol.binds) |b| {
         try std.testing.expect(b.dst_rel.len > 0 and b.dst_rel[0] != '/');
         try std.testing.expect((try fsx.fstat(b.src_fd)).isDir());
@@ -637,4 +642,158 @@ test "openLayers: bind sources opened O_PATH and validated (r30 b)" {
     try std.testing.expectError(error.SymlinkInPath, store.openBinds(a, &.{.{ .src = try std.fs.path.join(a, &.{ link, "lib" }), .dst = "/usr/lib" }}, &bad));
     try std.testing.expectError(error.BindSourceMismatch, store.openBinds(a, &.{.{ .src = "/usr", .dst = "/usr", .file = true }}, &bad));
     try std.testing.expectError(error.BadBind, store.openBinds(a, &.{.{ .src = "/usr", .dst = "/usr/../etc" }}, &bad));
+}
+
+fn chmodPath(a: std.mem.Allocator, p: []const u8, mode: u32) !void {
+    const z = try a.dupeZ(u8, p);
+    if (std.os.linux.errno(std.os.linux.chmod(z.ptr, mode)) != .SUCCESS) return error.ChmodFailed;
+}
+
+test "store ancestry: a replaceable ancestor is refused; opens stay on the pinned store (h-c7 #1)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    const anc = try std.fs.path.join(a, &.{ t.path, "anc" });
+    const dd = try std.fs.path.join(a, &.{ anc, "data" });
+    try Dir.cwd().createDirPath(io, dd);
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, dd, "host", "host", .{}, &d);
+    // A group/other-writable (non-sticky) ancestor: anyone could swap it.
+    try chmodPath(a, anc, 0o777);
+    try std.testing.expectError(error.UntrustedStore, store.lock(a, io, dd));
+    try std.testing.expectError(error.UntrustedStore, store.readManifest(a, io, dd, "host"));
+    try std.testing.expectError(error.UntrustedStore, images.openLayers(a, io, dd, "host", null));
+    try chmodPath(a, anc, 0o755);
+    if (isRoot()) {
+        // Owned by another user: refused too.
+        const z = try a.dupeZ(u8, anc);
+        _ = std.os.linux.chown(z.ptr, 65534, 65534);
+        try std.testing.expectError(error.UntrustedStore, store.lock(a, io, dd));
+        _ = std.os.linux.chown(z.ptr, 0, 0);
+    }
+    // Once locked, a swapped ancestor cannot redirect reads or layer opens.
+    var l = try store.lock(a, io, dd);
+    defer l.release();
+    const moved = try std.fs.path.join(a, &.{ t.path, "anc-moved" });
+    try Dir.rename(Dir.cwd(), anc, Dir.cwd(), moved, io);
+    const evil = try std.fs.path.join(a, &.{ dd, "images", "evil" });
+    try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ evil, "layer" }));
+    try writeText(try std.fs.path.join(a, &.{ evil, "manifest.json" }), "{\"name\":\"evil\",\"kind\":\"base\",\"layers\":[\"evil\"]}");
+    try std.testing.expect(store.existsAt(l.dir, "host"));
+    try std.testing.expect(!store.existsAt(l.dir, "evil"));
+    const m = try store.readManifestAt(a, l.dir, "host");
+    try std.testing.expectEqualStrings("host", m.name);
+    const lfd = try store.openLayerAt(l.dir, "host");
+    fsx.close(lfd);
+}
+
+test "store: a symlinked image entry or manifest is never followed (h-c7 #1)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "host", "host", .{}, &d);
+    const imgs = try store.imagesDir(a, t.path);
+    try Dir.cwd().symLink(io, "host", try std.fs.path.join(a, &.{ imgs, "alias" }), .{});
+    try std.testing.expectError(error.NotFound, store.readManifest(a, io, t.path, "alias"));
+    try std.testing.expect(!store.exists(io, a, t.path, "alias"));
+    // A manifest.json that is a symlink is not read either.
+    const other = try std.fs.path.join(a, &.{ imgs, "other" });
+    try Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ other, "layer" }));
+    try Dir.cwd().symLink(io, "../host/manifest.json", try std.fs.path.join(a, &.{ other, "manifest.json" }), .{});
+    try std.testing.expectError(error.BadManifest, store.readManifest(a, io, t.path, "other"));
+}
+
+test "privileged dir: every descendant is validated; sticky chains void the hard-link exemption (h-c7 #2)" {
+    if (!isRoot() or !haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    // Root-owned import root, user-owned descendant dir.
+    const src = try std.fs.path.join(a, &.{ t.path, "src" });
+    const usub = try std.fs.path.join(a, &.{ src, "user" });
+    try Dir.cwd().createDirPath(io, usub);
+    try writeText(try std.fs.path.join(a, &.{ usub, "f" }), "x");
+    const uz = try a.dupeZ(u8, usub);
+    _ = std.os.linux.chown(uz.ptr, 65534, 65534);
+    const spec = try std.fmt.allocPrint(a, "dir:{s}", .{src});
+    d = .{};
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "d1", &.{spec}, .{}, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "only imports trusted trees") != null);
+    // A root-owned sticky world-writable descendant is refused too.
+    _ = std.os.linux.chown(uz.ptr, 0, 0);
+    try chmodPath(a, usub, 0o1777);
+    d = .{};
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "d2", &.{spec}, .{}, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "only imports trusted trees") != null);
+    try chmodPath(a, usub, 0o755);
+    // A hard link inside an exempt dir, but reached through sticky /tmp:
+    // the exemption does not apply.
+    const saved = builder.hardlink_dirs;
+    defer builder.hardlink_dirs = saved;
+    builder.hardlink_dirs = &.{t.path};
+    try Dir.cwd().hardLink(try std.fs.path.join(a, &.{ usub, "f" }), Dir.cwd(), try std.fs.path.join(a, &.{ t.path, "f2" }), io, .{});
+    d = .{};
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "d3", &.{spec}, .{}, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "hard link") != null);
+}
+
+test "copy: a wide dir hits the scan budget; skipped entries are charged (h-c7 #4)" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    const wide = try std.fs.path.join(a, &.{ t.path, "wide" });
+    try Dir.cwd().createDirPath(io, wide);
+    const wfd = try fsx.openNoLinks(wide, true);
+    defer fsx.close(wfd);
+    var i: usize = 0;
+    while (i < 3000) : (i += 1) {
+        var nb: [32]u8 = undefined;
+        const n = try std.fmt.bufPrint(&nb, "f{d}", .{i});
+        fsx.close(try fsx.createExcl(wfd, n, 0o644));
+    }
+    const spec = try std.fmt.allocPrint(a, "dir:{s}", .{wide});
+    d = .{};
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "w1", &.{spec}, .{ .copy_max_entries = 100 }, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "limit") != null);
+    // Fifos are skipped, not copied, but scanning them still costs budget.
+    const fif = try std.fs.path.join(a, &.{ t.path, "fifos" });
+    try Dir.cwd().createDirPath(io, fif);
+    i = 0;
+    while (i < 20) : (i += 1) {
+        const p = try std.fmt.allocPrintSentinel(a, "{s}/p{d}", .{ fif, i }, 0);
+        _ = std.os.linux.mknodat(std.os.linux.AT.FDCWD, p.ptr, std.os.linux.S.IFIFO | 0o644, 0);
+    }
+    const spec2 = try std.fmt.allocPrint(a, "dir:{s}", .{fif});
+    d = .{};
+    try std.testing.expectError(error.BuildFailed, builder.extend(a, io, t.path, "minimal", "w2", &.{spec2}, .{ .copy_max_entries = 10 }, &d));
+    d = .{};
+    _ = try builder.extend(a, io, t.path, "minimal", "w3", &.{spec2}, .{}, &d);
+}
+
+test "deleteTreeAt: an owner-unreadable dir is restored through the pinned inode (h-c7 #4)" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    const z = try std.fs.path.join(a, &.{ t.path, "tree", "zero" });
+    try Dir.cwd().createDirPath(io, z);
+    try writeText(try std.fs.path.join(a, &.{ z, "f" }), "x");
+    const p = try fsx.openNoLinks(t.path, true);
+    defer fsx.close(p);
+    // chmodPinned changes the exact inode an O_PATH fd pins.
+    try chmodPath(a, z, 0o000);
+    const tree = try fsx.openDirAt(p, "tree");
+    defer fsx.close(tree);
+    const zp = try fsx.openPathAt(tree, "zero");
+    try fsx.chmodPinned(zp, 0o300);
+    try std.testing.expectEqual(@as(u32, 0o300), (try fsx.fstat(zp)).mode & 0o7777);
+    fsx.close(zp);
+    try chmodPath(a, z, 0o000);
+    try fsx.deleteTreeAt(a, p, "tree");
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().access(io, try std.fs.path.join(a, &.{ t.path, "tree" }), .{}));
 }
