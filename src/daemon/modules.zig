@@ -476,7 +476,7 @@ pub const Modules = struct {
     /// (durable: the store fsyncs the checkpoint).
     fn persistSpec(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec, owner: u32) !void {
         if (self.fail_persist) return error.InjectedFailure;
-        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner }, .{});
+        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner }, .{});
         _ = try self.st.checkpoint(name, blob, null);
     }
 
@@ -1845,7 +1845,7 @@ fn hostExecFail(a: std.mem.Allocator, e: anyerror) be.Outcome(be.ExecHandle) {
 /// Session-blob form of a launch spec (the store keeps it with the
 /// instance; `pelican_launch` marks it as ours).
 const SpecJson = struct {
-    pelican_launch: u32 = 1,
+    pelican_launch: u32,
     argv: []const []const u8 = &.{},
     env: []const []const u8 = &.{},
     cwd: []const u8 = "/workspace",
@@ -2300,4 +2300,283 @@ test "no cgroup and no pid namespace: spawn refused and the process killed" {
     // The rollback left nothing behind.
     try std.testing.expect(std.meta.isError(m.st.get("loose")));
     try std.testing.expect(!m.inst_mem.contains("loose") and m.procs.count() == 0);
+}
+
+/// A cgroup-shaped temp dir (memory/cpu files) standing in for an
+/// instance group in unit tests without cgroup access.
+fn fakeGroup(a: std.mem.Allocator, root: []const u8, leaf: []const u8, oom_kill: u64) !cgroup.Group {
+    const dir = try std.fs.path.join(a, &.{ root, leaf });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(std.testing.io, dir);
+    const psi = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    const files = [_][2][]const u8{
+        .{ "memory.current", "4096\n" },
+        .{ "memory.stat", "anon 4096\nfile 0\n" },
+        .{ "memory.events", try std.fmt.allocPrint(a, "low 0\nhigh 0\nmax 0\noom 0\noom_kill {d}\n", .{oom_kill}) },
+        .{ "memory.pressure", psi },
+        .{ "cpu.pressure", psi },
+        .{ "cpu.stat", "usage_usec 0\n" },
+        .{ "memory.high", "100000000\n" },
+        .{ "memory.max", "100000000\n" },
+    };
+    for (files) |f| try cwd.writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, f[0] }), .data = f[1] });
+    const r = linux.open(try a.dupeZ(u8, dir), .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    try std.testing.expect(linux.errno(r) == .SUCCESS);
+    return .{ .path = dir, .fd = @intCast(r), .leaf = leaf, .ctl = .{ .memory = true, .cpu = false, .pids = false } };
+}
+
+fn findInstance(snap: governor.Snapshot, id: []const u8) ?governor.Instance {
+    for (snap.instances) |i| if (std.mem.eql(u8, i.id, id)) return i;
+    return null;
+}
+
+test "i2: hibernate reports evicted only after the cgroup is removed; the old generation keeps its last oom_kill" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "w" }) == .ok);
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    try m.trackGroup("w", try fakeGroup(a, root, "cg-w1", 2));
+    const gen1 = m.cg_info.get("w").?.gen;
+    // Removal fails: not evicted, nothing published, still tracked.
+    m.fail_remove = true;
+    try std.testing.expect(b.lifecycle(a, "w", .hibernate) == .fail);
+    try std.testing.expect(m.groups.contains("w"));
+    try std.testing.expect((try m.st.get("w")).state != .evicted);
+    m.fail_remove = false;
+    _ = m.apply(a, .{ .evict = &.{.{ .id = "w", .reason = .pressure, .freed = 1 }} }, null);
+    try std.testing.expect(!m.groups.contains("w"));
+    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("w")).state);
+    var saw = false;
+    for (b.drain(a)) |e| saw = saw or std.mem.eql(u8, e.topic, "pelican.instance.evicted");
+    try std.testing.expect(saw);
+    // The evicted row carries the count read right before removal, under gen1.
+    const gi = findInstance(try m.snapshot(a, null), "w").?;
+    try std.testing.expectEqual(@as(u64, 2), gi.oom_kill);
+    try std.testing.expectEqual(gen1, gi.cgroup_gen);
+    // A recreated cgroup is a new generation (its counter restarts).
+    try m.trackGroup("w", try fakeGroup(a, root, "cg-w2", 0));
+    try std.testing.expect(m.cg_info.get("w").?.gen > gen1);
+}
+
+test "i2: limits apply in list order; a failed decrease (max only too) holds increases and admits; repeated failure quarantines" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    for ([_][]const u8{ "dn", "up", "q" }) |n| try std.testing.expect(b.spawn(a, .{ .name = n }) == .ok);
+    try m.trackGroup("dn", try fakeGroup(a, root, "cg-dn", 0));
+    try m.trackGroup("up", try fakeGroup(a, root, "cg-up", 0));
+    try m.pending.append(m.gpa, .{ .name = try (try m.instAlloc("q")).dupe(u8, "q"), .mem = 1 << 20, .cpu_weight = 100, .arrived_ms = 0 });
+    // dn: only memory.max goes down; up: an increase. Writes fail.
+    const limits = [_]governor.Limit{
+        .{ .id = "dn", .high = 100000000, .max = 50000000 },
+        .{ .id = "up", .high = 200000000, .max = 200000000 },
+    };
+    const admit = [_]governor.Admit{.{ .id = "q", .kind = .spawn, .high = 1 << 20, .max = 1 << 20 }};
+    m.fail_limits = true;
+    for (0..limit_fail_quarantine - 1) |i| {
+        _ = m.apply(a, .{ .limits = &limits, .admit = &admit }, null);
+        try std.testing.expect(m.pendingIndex("q") != null); // held
+        try std.testing.expectEqual(@as(u32, @intCast(i + 1)), m.limit_fails.get("dn").?);
+    }
+    // Third failure in a row: dn is evicted instead, the plan goes on.
+    _ = m.apply(a, .{ .limits = &limits, .admit = &admit }, null);
+    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("dn")).state);
+    try std.testing.expect(!m.limit_fails.contains("dn"));
+    try std.testing.expect(m.pendingIndex("q") == null); // admitted (its launch fails: no command)
+    var saw = false;
+    for (b.drain(a)) |e| if (std.mem.eql(u8, e.topic, "pelican.instance.evicted")) {
+        saw = true;
+    };
+    try std.testing.expect(saw);
+}
+
+test "i2: a stop that cannot be verified keeps the process tracked and charged" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "s" }) == .ok);
+    _ = try m.st.resumeInstance(a, "s");
+    const pa = try m.gpa.create(std.heap.ArenaAllocator);
+    pa.* = .init(m.gpa);
+    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
+    try m.procs.put(m.gpa, try (try m.instAlloc("s")).dupe(u8, "s"), .{ .child = child, .arena = pa });
+    m.fail_kill = true;
+    try std.testing.expect(b.lifecycle(a, "s", .hibernate) == .fail);
+    try std.testing.expect(m.procs.contains("s"));
+    try std.testing.expect((try m.st.get("s")).state != .evicted);
+    try std.testing.expect(findInstance(try m.snapshot(a, null), "s") != null); // still charged
+    try std.testing.expect(b.lifecycle(a, "s", .destroy) == .fail);
+    m.fail_kill = false;
+    try std.testing.expect(b.lifecycle(a, "s", .hibernate) == .ok);
+    try std.testing.expect(!m.procs.contains("s"));
+    try std.testing.expect(linux.errno(linux.kill(child.pid, @enumFromInt(0))) == .SRCH);
+}
+
+test "i2: launch spec and owner persist across a restart; running instances not re-adopted come back hibernated" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    const paths = m.paths;
+    const root = std.fs.path.dirname(paths.data_dir).?;
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
+    const user: be.Caller = .{ .uid = 4242, .gid = 4242 };
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "job", .caller = user }) == .ok);
+    const ls = try m.defaultSpec(a, "job", &.{ "/bin/sh", "-c", "echo hi > /workspace/f" });
+    try m.persistSpec(a, "job", ls, 4242);
+    _ = try m.st.resumeInstance(a, "job"); // marked running, then the daemon dies
+    m.deinit();
+    m = try Modules.init(std.testing.allocator, std.testing.io, paths, .rootless, null, .{ .probe_rung = false, .use_cgroup = false });
+    defer m.deinit();
+    const got = m.specs.get("job").?;
+    try std.testing.expectEqual(@as(usize, 3), got.argv.len);
+    try std.testing.expectEqualStrings("echo hi > /workspace/f", got.argv[2]);
+    try std.testing.expectEqualStrings("PELICAN_INSTANCE=job", got.env[2]);
+    try std.testing.expectEqualStrings("/workspace", got.cwd);
+    try std.testing.expectEqual(@as(?u32, 4242), m.owners.get("job"));
+    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("job")).state);
+    // A blob that is not a launch spec is not trusted as one.
+    try std.testing.expect(decodeSpec(a, "{\"argv\":[\"x\"]}") == null);
+    try std.testing.expect(decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"env\":[\"NOEQ\"]}") == null);
+    try std.testing.expect(decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"cwd\":\"rel\"}") == null);
+}
+
+test "i2: a spawn whose launch spec cannot be persisted is rolled back" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    m.fail_persist = true;
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "np" }) == .fail);
+    try std.testing.expect(std.meta.isError(m.st.get("np")));
+    try std.testing.expect(!m.inst_mem.contains("np"));
+}
+
+test "i2: pid records: only a trusted v2 record of this boot naming itself is honoured; an unkillable leftover fails startup" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var bb: [40]u8 = undefined;
+    const boot = bootId(&bb).?;
+    const good = try std.fmt.allocPrint(a, "pelican-pid 2 1234 99 {s} web\n", .{boot});
+    try std.testing.expectEqual(@as(i32, 1234), parsePidRecord(good, "web", boot).?.pid);
+    try std.testing.expect(parsePidRecord(good, "other", boot) == null);
+    try std.testing.expect(parsePidRecord(good, "web", "00000000-0000-0000-0000-000000000000") == null);
+    try std.testing.expect(parsePidRecord("1234 99\n", "web", boot) == null);
+    try std.testing.expect(parsePidRecord(try std.fmt.allocPrint(a, "pelican-pid 2 1 99 {s} web\n", .{boot}), "web", boot) == null);
+
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const pa = try m.gpa.create(std.heap.ArenaAllocator);
+    pa.* = .init(m.gpa);
+    defer {
+        pa.deinit();
+        m.gpa.destroy(pa);
+    }
+    // A live helper recorded as a leftover; killed and reaped on every path.
+    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
+    var reaped = false;
+    defer {
+        isolation.kill(child) catch {};
+        if (!reaped) _ = isolation.wait(child) catch {};
+        isolation.release(child);
+    }
+    m.writePidRecord("web", child.pid);
+    // A record with a second hard link is untrusted (ignored, removed).
+    var nb: [128]u8 = undefined;
+    const rec = Modules.pidRecordName(&nb, false, "web").?;
+    const link = try std.fs.path.join(a, &.{ m.paths.run_dir, "x-link" });
+    const recp = try std.fs.path.join(a, &.{ m.paths.run_dir, rec });
+    try std.testing.expect(linux.errno(linux.link(try a.dupeZ(u8, recp), try a.dupeZ(u8, link))) == .SUCCESS);
+    try m.killRecordedLeftovers();
+    try std.testing.expect(linux.errno(linux.kill(child.pid, @enumFromInt(0))) == .SUCCESS); // not killed
+    _ = linux.unlink(try a.dupeZ(u8, link));
+    // A trusted record whose kill fails: startup refuses.
+    m.writePidRecord("web", child.pid);
+    m.fail_kill = true;
+    try std.testing.expectError(error.LeftoversRemain, m.killRecordedLeftovers());
+    m.fail_kill = false;
+    // Trusted and killable: killed.
+    m.writePidRecord("web", child.pid);
+    try m.killRecordedLeftovers();
+    const st = isolation.wait(child) catch 0;
+    reaped = true;
+    try std.testing.expect(st != 0);
+}
+
+test "i2: payload that cannot be opened fails the action visibly" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const toml =
+        \\[actions.go]
+        \\on = "go"
+        \\instance = "pay"
+        \\command = ["/bin/cat"]
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    m.fail_payload = true;
+    const r = m.backend().emit(a, .{ .uid = 0, .gid = 0 }, "go", "uid:0", .{ .string = "hello" });
+    try std.testing.expect(r == .ok);
+    try std.testing.expect(std.meta.isError(m.st.get("pay"))); // nothing spawned on /dev/null
+    var saw = false;
+    for (m.backend().drain(a)) |e| saw = saw or std.mem.eql(u8, e.topic, "pelican.action.failed");
+    try std.testing.expect(saw);
+}
+
+test "i2: emits into another owner's instance namespace look like any emit but stay the publisher's; taken names answer alike" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const alice: be.Caller = .{ .uid = 4242, .gid = 4242 };
+    const bob: be.Caller = .{ .uid = 4343, .gid = 4343 };
+    try std.testing.expect(b.spawn(a, .{ .name = "alpha", .caller = alice }) == .ok);
+    const other = b.emit(a, bob, "alpha.ready", "uid:4343", null);
+    try std.testing.expect(other == .ok and other.ok.scoped and other.ok.actions == 0);
+    const free = b.emit(a, bob, "nobody.ready", "uid:4343", null);
+    try std.testing.expect(free == .ok and !free.ok.scoped);
+    try std.testing.expectEqual(free.ok.durable, other.ok.durable);
+    // Its owner is still refused (it knows the instance).
+    try std.testing.expect(b.emit(a, alice, "alpha.ready", "uid:4242", null) == .fail);
+    const dup_bob = b.spawn(a, .{ .name = "alpha", .caller = bob });
+    const dup_alice = b.spawn(a, .{ .name = "alpha", .caller = alice });
+    try std.testing.expectEqualStrings(dup_alice.fail.message, dup_bob.fail.message);
+    try std.testing.expectEqualStrings(dup_alice.fail.code, dup_bob.fail.code);
+}
+
+test "i2: cross-owner preemption is off: a slot eviction of another owner's instance is skipped and holds the admit" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "vic", .caller = .{ .uid = 4242, .gid = 4242 } }) == .ok);
+    try std.testing.expect(b.spawn(a, .{ .name = "req", .caller = .{ .uid = 4343, .gid = 4343 } }) == .ok);
+    try std.testing.expect(b.spawn(a, .{ .name = "own", .caller = .{ .uid = 4343, .gid = 4343 } }) == .ok);
+    const admit = [_]governor.Admit{.{ .id = "req", .kind = .@"resume", .high = 1, .max = 1 }};
+    const ev1 = [_]governor.Evict{.{ .id = "vic", .reason = .slot, .freed = 1 }};
+    try std.testing.expect(m.apply(a, .{ .evict = &ev1, .admit = &admit }, "req") == null); // held
+    try std.testing.expect((try m.st.get("vic")).state != .evicted);
+    // The requester's own instance may be preempted.
+    const ev2 = [_]governor.Evict{.{ .id = "own", .reason = .slot, .freed = 1 }};
+    try std.testing.expect(m.apply(a, .{ .evict = &ev2, .admit = &admit }, "req") != null);
+    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("own")).state);
 }
