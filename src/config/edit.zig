@@ -4,8 +4,15 @@
 const std = @import("std");
 const toml = @import("toml.zig");
 
+pub const Error = error{
+    OutOfMemory,
+    /// The key would go inside an inline table, which TOML forbids
+    /// extending; the operator has to edit that line by hand.
+    InlineTable,
+};
+
 /// `literal` is the TOML text for the value, e.g. "\"6GiB\"".
-pub fn setValue(arena: std.mem.Allocator, text: []const u8, doc: toml.Doc, key: []const u8, literal: []const u8) error{OutOfMemory}![]u8 {
+pub fn setValue(arena: std.mem.Allocator, text: []const u8, doc: toml.Doc, key: []const u8, literal: []const u8) Error![]u8 {
     if (doc.find(key)) |e| {
         return std.mem.concat(arena, u8, &.{ text[0..e.value_start], literal, text[e.value_end..] });
     }
@@ -16,8 +23,16 @@ pub fn setValue(arena: std.mem.Allocator, text: []const u8, doc: toml.Doc, key: 
     };
     const table = key[0..dot];
     const sub = key[dot + 1 ..];
+    // No table on the way may be inline: it cannot take new keys.
+    var pi: usize = 0;
+    while (pi <= table.len) : (pi += 1) {
+        if (pi < table.len and table[pi] != '.') continue;
+        if (doc.tableKind(table[0..pi]) == .@"inline") return error.InlineTable;
+    }
     if (doc.findTable(table)) |tb| return insert(arena, text, tb.end, try quoteKey(arena, sub), literal, tb.end == 0 and tb.path.len == 0);
-    if (definedByDottedKeys(doc, table)) {
+    // An implicit table ([host] made only by [host.future]) takes a [header]
+    // later in the file, so it falls through to the append below.
+    if (doc.tableKind(table) == .dotted) {
         // TOML forbids a [header] for a table made by dotted keys: add the
         // key as a dotted key to the deepest [header] table that holds it.
         var cut = dot;
@@ -30,13 +45,6 @@ pub fn setValue(arena: std.mem.Allocator, text: []const u8, doc: toml.Doc, key: 
     }
     const sep: []const u8 = if (text.len == 0) "" else if (text[text.len - 1] == '\n') "\n" else "\n\n";
     return std.fmt.allocPrint(arena, "{s}{s}[{s}]\n{s} = {s}\n", .{ text, sep, try quoteKey(arena, table), try quoteKey(arena, sub), literal });
-}
-
-fn definedByDottedKeys(doc: toml.Doc, table: []const u8) bool {
-    for (doc.entries) |e| {
-        if (e.path.len > table.len and e.path[table.len] == '.' and std.mem.startsWith(u8, e.path, table)) return true;
-    }
-    return false;
 }
 
 /// Dotted `key` as TOML: each part bare if it is [A-Za-z0-9_-]+, else a
@@ -130,4 +138,31 @@ test "multi-line array value is replaced whole" {
     const doc = try toml.parse(a, text, &d);
     const out = try setValue(a, text, doc, "actions.t.command", "[\"true\"]");
     try t.expectEqualStrings("[actions.t]\ncommand = [\"true\"] # run\non = \"x\"\n", out);
+}
+
+test "a table made only by a sub-table header gets its own [header]" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var d: toml.Diag = .{};
+    const text = "[host.future]\nx = 1\n";
+    const doc = try toml.parse(a, text, &d);
+    try t.expectEqual(toml.TableKind.implicit, doc.tableKind("host").?);
+    const out = try setValue(a, text, doc, "host.cpu", "2.0");
+    try t.expectEqualStrings("[host.future]\nx = 1\n\n[host]\ncpu = 2.0\n", out);
+    const back = try toml.parse(a, out, &d);
+    try t.expectEqual(@as(f64, 2.0), back.find("host.cpu").?.value.float);
+    try t.expectEqual(@as(i64, 1), back.find("host.future.x").?.value.int);
+}
+
+test "keys are never added inside an inline table" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var d: toml.Diag = .{};
+    const text = "host = { cpu = 2.0, sub.x = 1 }\n";
+    const doc = try toml.parse(a, text, &d);
+    try t.expectEqualStrings("host = { cpu = 3.0, sub.x = 1 }\n", try setValue(a, text, doc, "host.cpu", "3.0"));
+    try t.expectError(error.InlineTable, setValue(a, text, doc, "host.memory", "1"));
+    try t.expectError(error.InlineTable, setValue(a, text, doc, "host.sub.y", "1"));
 }
