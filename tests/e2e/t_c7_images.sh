@@ -76,39 +76,90 @@ err="$(img rm host-tool 2>&1 || true)"
 [[ "$err" == *"no image"* ]] || fail "rm missing: $err"
 
 # --- real rootfs assembly (root only)
-if [[ $(id -u) == 0 ]] && command -v unshare >/dev/null && command -v python3 >/dev/null; then
-  run_in() { # image, command...
+# The interpreter the builder would bind: first python3, then python, in PATH
+# (the same PATH `img` passes to the builder). Never a hardcoded path.
+py="$(command -v python3 || command -v python || true)"
+if [[ $(id -u) == 0 ]] && command -v unshare >/dev/null && [[ -n "$py" ]]; then
+  # Assemble like isolation must (images.openLayers contract): bind sources
+  # opened O_PATH with no symlink, destinations resolved under the merged
+  # root with openat2 RESOLVE_IN_ROOT, and every mount done through the fds
+  # (/proc/self/fd/N), never through a host path joined with the dst.
+  cat > "$D/assemble.py" <<'PY'
+import ctypes, json, os, stat, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_REMOUNT, MS_BIND, MS_REC, MS_PRIVATE = 1, 2, 4, 32, 4096, 16384, 1 << 18
+RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_IN_ROOT = 0x02, 0x04, 0x10
+class How(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+def die(msg):
+    print("assemble: " + msg, file=sys.stderr); sys.exit(1)
+def mount(src, dst, fstype, flags, data=None):
+    enc = lambda s: s.encode() if s is not None else None
+    if libc.mount(enc(src), enc(dst), enc(fstype), ctypes.c_ulong(flags), enc(data)) != 0:
+        die(f"mount {src} -> {dst}: {os.strerror(ctypes.get_errno())}")
+def openat2(dirfd, path, flags, resolve):
+    how = How(flags | os.O_CLOEXEC, 0, resolve)
+    fd = libc.syscall(437, ctypes.c_int(dirfd), path.encode(), ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
+    if fd < 0:
+        die(f"openat2 {path}: {os.strerror(ctypes.get_errno())}")
+    return fd
+v = json.load(open(sys.argv[1])); rt = sys.argv[2]; cmd = sys.argv[3:]
+mount(None, "/", None, MS_REC | MS_PRIVATE)
+for d in ("up", "work", "root"):
+    os.makedirs(f"{rt}/{d}", exist_ok=True)
+lower = v["lower"]
+if len(lower) == 1:
+    mount(lower[0], f"{rt}/root", None, MS_BIND)
+    mount(None, f"{rt}/root", None, MS_REMOUNT | MS_BIND | MS_RDONLY)
+else:
+    mount("overlay", f"{rt}/root", "overlay", 0, "lowerdir=" + ":".join(reversed(lower)) + f",upperdir={rt}/up,workdir={rt}/work")
+root = os.open(f"{rt}/root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+for b in v["binds"]:
+    src = openat2(-100, b["src"], os.O_PATH | os.O_NOFOLLOW, RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)
+    mode = os.fstat(src).st_mode
+    if (stat.S_ISREG(mode) if b.get("file") else stat.S_ISDIR(mode)) is False:
+        die(f"bind source {b['src']} has the wrong type")
+    rel = b["dst"].lstrip("/")
+    dst = openat2(root, rel, os.O_PATH, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)
+    mount(f"/proc/self/fd/{src}", f"/proc/self/fd/{dst}", None, MS_BIND)
+    os.close(dst)
+    dst = openat2(root, rel, os.O_PATH, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)
+    mount(None, f"/proc/self/fd/{dst}", None, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV)
+    os.close(dst); os.close(src)
+os.chroot(f"{rt}/root"); os.chdir("/")
+os.execvp(cmd[0], cmd)
+PY
+  run_in() { # image, command...  (RT overrides the instance dir)
     local name="$1"; shift
     img inspect "$name" > "$D/$name.json"
-    python3 -I - "$D/$name.json" "$D/rt-$name" "$@" > "$D/$name.sh" <<'PY'
-import json, shlex, sys
-v = json.load(open(sys.argv[1])); rt = sys.argv[2]; cmd = sys.argv[3:]
-q = shlex.quote
-print("set -e; mount --make-rprivate /")
-print(f"mkdir -p {q(rt)}/up {q(rt)}/work {q(rt)}/root")
-lower = ":".join(reversed(v["lower"]))  # overlay wants top first
-if len(v["lower"]) == 1:
-    print(f"mount --bind -o ro {q(v['lower'][0])} {q(rt)}/root")
-else:
-    print(f"mount -t overlay overlay -o lowerdir={q(lower)},upperdir={q(rt)}/up,workdir={q(rt)}/work {q(rt)}/root")
-for b in v["binds"]:
-    print(f"mount --bind {q(b['src'])} {q(rt)}/root{q(b['dst'])}")
-    print(f"mount -o remount,bind,ro {q(rt)}/root{q(b['dst'])}")
-print(f"exec chroot {q(rt)}/root " + " ".join(q(c) for c in cmd))
-PY
-    unshare --mount bash "$D/$name.sh"
+    unshare --mount "$py" -I "$D/assemble.py" "$D/$name.json" "${RT:-$D/rt-$name}" "$@"
   }
   out="$(run_in host /bin/sh -c 'id -un; test -w /usr && echo rw || echo ro')"
   [[ "$out" == $'root\nro' ]] || fail "host rootfs: $out"
-  if img extend host --with python --name host-py >/dev/null 2>&1; then
-    [[ "$(run_in host-py python3 -c 'print(6*7)')" == 42 ]] || fail "python in host-py"
-  fi
-  if [[ $have_bb == 1 ]] && img extend minimal --with python --name mini-py >/dev/null 2>&1; then
-    [[ "$(run_in mini-py /usr/bin/python3 -c 'import json; print(json.dumps(1))')" == 1 ]] || fail "python in mini-py"
+  # python is installed, so extend must work (a failure fails the test).
+  img extend host --with python --name host-py >/dev/null || fail "extend host --with python"
+  [[ "$(run_in host-py "$py" -c 'print(6*7)')" == 42 ]] || fail "python in host-py"
+  if [[ $have_bb == 1 ]]; then
+    img extend minimal --with python --name mini-py >/dev/null || fail "extend minimal --with python"
+    [[ "$(run_in mini-py "$py" -c 'import json; print(json.dumps(1))')" == 1 ]] || fail "python in mini-py ($py)"
     [[ "$(run_in mini-py /bin/sh -c 'echo ok')" == ok ]] || fail "busybox in mini-py"
+    # An instance-writable upper turns a bind destination into a symlink to
+    # a host dir. The mount must land inside the rootfs, not on the host.
+    img inspect mini-py > "$D/mini-py.json"
+    dst="$("$py" -I -c 'import json,sys; print([b["dst"] for b in json.load(open(sys.argv[1]))["binds"] if not b.get("file")][0])' "$D/mini-py.json")"
+    mkdir -p "$D/victim" "$D/rt-evil/up$(dirname "$dst")" "$D/rt-evil/up$D/victim"
+    touch "$D/victim/marker"
+    ln -s "$D/victim" "$D/rt-evil/up$dst"
+    out="$(RT="$D/rt-evil" run_in mini-py /bin/sh -c "ls '$D/victim' | head -n 3 | wc -l; test -e '$D/victim/marker' && echo host-reached || echo in-root")" \
+      || fail "assembly with a symlinked bind dst failed: $out"
+    [[ "$out" == *in-root* && "$out" != *host-reached* ]] || fail "bind dst symlink reached the host: $out"
+    [[ "$(ls "$D/victim")" == marker ]] || fail "host victim dir changed"
   fi
-  if [[ $have_bb == 1 ]] && img extend minimal --with node --name mini-node >/dev/null 2>&1; then
-    [[ "$(run_in mini-node /usr/bin/node -e 'console.log(1+1)')" == 2 ]] || fail "node in mini-node"
+  if command -v node >/dev/null && [[ $have_bb == 1 ]]; then
+    node_bin="$(command -v node)"
+    img extend minimal --with node --name mini-node >/dev/null || fail "extend minimal --with node"
+    [[ "$(run_in mini-node "$node_bin" -e 'console.log(1+1)')" == 2 ]] || fail "node in mini-node"
   fi
 fi
 # --- rootless: the same store operations as an unprivileged user
@@ -120,6 +171,8 @@ if [[ $(id -u) == 0 ]] && command -v useradd >/dev/null && command -v runuser >/
     RL="$(mktemp -d /tmp/pelican-c7-rl.XXXXXX)"
     cp "$PELICAN" "$RL/pelican"; mkdir -p "$RL/tool"; echo hi > "$RL/tool/x"
     chmod 755 "$RL" "$RL/pelican"; chmod -R a+rX "$RL/tool"; mkdir "$RL/data"; chown ptc7 "$RL/data"
+    # A read-only dir in the copy: rootless rm must still delete it.
+    mkdir "$RL/tool/ro"; echo r > "$RL/tool/ro/f"; chmod 555 "$RL/tool/ro"
     rl() { runuser -u ptc7 -- env -i PATH=/usr/bin:/bin HOME="$RL/data" "$RL/pelican" image "$@" --data-dir "$RL/data"; }
     if [[ $have_bb == 1 ]]; then rl create minimal | grep -q "created minimal" || fail "rootless create minimal"; fi
     rl create host | grep -q "created host" || fail "rootless create host"
@@ -128,6 +181,8 @@ if [[ $(id -u) == 0 ]] && command -v useradd >/dev/null && command -v runuser >/
     rl list | grep -q "^host-tool " || fail "rootless list"
     rl rm host-tool | grep -q removed || fail "rootless rm"
     rl rm host-env | grep -q removed || fail "rootless rm env"
+    left="$(ls -A "$RL/data/images" | grep -vxE "\.lock|host|minimal" || true)"
+    [[ -z "$left" ]] || fail "rootless rm left: $left"
   fi
 fi
 echo "c7 images ok"

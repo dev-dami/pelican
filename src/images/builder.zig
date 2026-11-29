@@ -12,12 +12,24 @@
 //! - Symlinks inside a copied dir are copied as symlinks, never followed.
 //!   Absolute targets are kept as inert links: they resolve only inside the
 //!   instance's own rootfs, and the builder never dereferences them.
-//! - setuid/setgid bits are dropped; regular files are made read-only.
+//! - setuid/setgid/sticky bits are dropped from copied files and dirs;
+//!   regular files are made read-only.
 //! - Shared libraries come from the ELF itself (PT_INTERP + DT_NEEDED,
 //!   recursively), resolved only in `lib_dirs`; anything whose realpath is
-//!   outside those dirs is refused. No ldd, no PATH lookup for tools.
-//! - The build is published with renameat2(RENAME_NOREPLACE): a competing
-//!   published image is never replaced or deleted.
+//!   outside those dirs is refused. No ldd, no PATH lookup for tools. The
+//!   loader must match the binary's ELF class/machine. Every file is copied
+//!   from the fd that was validated, never reopened by path.
+//! - RPATH/RUNPATH: modelled, see `rpathDirs` (entries only inside the
+//!   allowed lib dirs; `$ORIGIN` supported; other tokens rejected).
+//! - Privileged (euid 0) builds import only from trusted chains: every path
+//!   component root-owned and not group/other-writable (sticky ancestors
+//!   like /tmp allowed), and refuse hard-linked files (nlink > 1) outside
+//!   `system_dirs`. Rootless builds read only what the user can read.
+//! - Lower layers are looked up from pinned root fds with RESOLVE_IN_ROOT.
+//! - Byte and entry limits (`Options.copy_max_*`) are charged during the
+//!   copy; passing one aborts the build.
+//! - The build is published with renameat2(RENAME_NOREPLACE) relative to
+//!   the pinned images dir fd: a competing image is never replaced.
 const std = @import("std");
 const Io = std.Io;
 const Dir = std.Io.Dir;
