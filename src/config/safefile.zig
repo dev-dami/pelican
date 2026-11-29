@@ -7,13 +7,21 @@
 //!   - a real directory, never a symlink;
 //!   - owned by root, or by our euid when we are not root;
 //!   - not group- or other-writable, unless sticky and root-owned (/tmp).
+//! The file's own (final) directory is stricter: never group- or
+//! other-writable, sticky or not. In a sticky dir another user could own a
+//! previous config or a same-named entry and swap the temp file before the
+//! rename; in a dir only the owner can write, the temp file is private.
 //! The parent's fd is then pinned: lock, read, temp file and rename all use
 //! *at() calls on it, so swapping a directory later changes nothing.
 //! As root a symlinked config file is refused. Without root it is followed
 //! (the target's own chain is checked the same way) so dotfile setups work.
+//! Bind mounts on the path are followed like directories: only owner and
+//! mode are checked.
 //!
-//! Extended attributes (including POSIX ACLs) of a replaced file are copied
-//! to the new file; owner and mode are kept exactly.
+//! A replaced file keeps its owner and permission bits (set-id and sticky
+//! bits dropped) and a short allowlist of xattrs: user.*, the POSIX access
+//! ACL and the SELinux label. Others (security.capability, trusted.*) are
+//! never replayed onto the new file.
 const std = @import("std");
 const linux = std.os.linux;
 
@@ -27,6 +35,7 @@ pub const Error = error{
     DanglingSymlink,
     TooManySymlinks,
     NotRegularFile,
+    UntrustedFile,
     FileNotFound,
     LockUntrusted,
     Timeout,
@@ -93,8 +102,9 @@ pub const Target = struct {
     }
 
     /// Exclusive flock on `<name>.lock` in the pinned dir: created 0600 with
-    /// O_NOFOLLOW, and it must be a regular file with one link, owned by us
-    /// (so nobody else can pre-plant or share it). Waits up to `timeout_ms`.
+    /// O_NOFOLLOW, and it must be a regular file with one link, owned by us,
+    /// with no group/other permission bits (flock works on a read-only fd,
+    /// so a 0644 lock could be held by anyone). Waits up to `timeout_ms`.
     pub fn lock(t: *Target, arena: std.mem.Allocator, timeout_ms: u64, f: *Fail) Error!void {
         const lname = try std.fmt.allocPrintSentinel(arena, "{s}.lock", .{t.name}, 0);
         const r = linux.openat(t.dir, lname, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
@@ -102,8 +112,8 @@ pub const Target = struct {
         const lfd = fd(r);
         errdefer _ = linux.close(lfd);
         const sx = statFd(lfd, "", linux.AT.EMPTY_PATH) orelse return failf(arena, f, error.SystemError, "{s}.lock: cannot stat", .{t.path});
-        if (!isType(sx, linux.S.IFREG) or sx.nlink != 1 or sx.uid != linux.geteuid())
-            return failf(arena, f, error.LockUntrusted, "{s}.lock: refusing lock file that is not a private regular file owned by uid {d} (uid {d}, links {d}); remove it", .{ t.path, linux.geteuid(), sx.uid, sx.nlink });
+        if (!isType(sx, linux.S.IFREG) or sx.nlink != 1 or sx.uid != linux.geteuid() or sx.mode & 0o077 != 0)
+            return failf(arena, f, error.LockUntrusted, "{s}.lock: refusing lock file that is not a private (0600) regular file owned by uid {d} (uid {d}, mode {o:0>4}, links {d}); remove it", .{ t.path, linux.geteuid(), sx.uid, sx.mode & 0o7777, sx.nlink });
         const deadline = nowMs() + timeout_ms;
         while (true) {
             const lr = linux.flock(lfd, LOCK_EX | LOCK_NB);
@@ -128,6 +138,17 @@ pub const Target = struct {
 
     /// Read the file (at most `max` bytes). Missing = null.
     pub fn read(t: *const Target, arena: std.mem.Allocator, max: usize, f: *Fail) Error!?[]u8 {
+        return t.readImpl(arena, max, false, f);
+    }
+
+    /// `read`, and the file itself must be owned by our euid (root for the
+    /// daemon) and not group/other-writable: what a privileged reader acts
+    /// on must not be editable by anyone else.
+    pub fn readTrusted(t: *const Target, arena: std.mem.Allocator, max: usize, f: *Fail) Error!?[]u8 {
+        return t.readImpl(arena, max, true, f);
+    }
+
+    fn readImpl(t: *const Target, arena: std.mem.Allocator, max: usize, owned: bool, f: *Fail) Error!?[]u8 {
         const r = linux.openat(t.dir, t.name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
         switch (errnoOf(r)) {
             .SUCCESS => {},
@@ -139,6 +160,8 @@ pub const Target = struct {
         defer _ = linux.close(rfd);
         const sx = statFd(rfd, "", linux.AT.EMPTY_PATH) orelse return failf(arena, f, error.SystemError, "{s}: cannot stat", .{t.path});
         if (!isType(sx, linux.S.IFREG)) return failf(arena, f, error.NotRegularFile, "{s} is not a regular file", .{t.path});
+        if (owned and (sx.uid != linux.geteuid() or sx.mode & 0o022 != 0))
+            return failf(arena, f, error.UntrustedFile, "{s} is not trusted (owner uid {d}, mode {o:0>4}): it must be owned by uid {d} and not group/other-writable", .{ t.path, sx.uid, sx.mode & 0o7777, linux.geteuid() });
         var out: std.ArrayList(u8) = .empty;
         var buf: [16384]u8 = undefined;
         while (true) {
@@ -199,14 +222,15 @@ pub const Target = struct {
                 }
             }
             if (old) |o| {
-                // chown first: it clears set-id bits that fchmod then restores.
                 if (linux.geteuid() == 0) {
                     const cr = linux.fchown(tfd, o.uid, o.gid);
                     if (errnoOf(cr) != .SUCCESS) return failf(arena, f, error.SystemError, "{s}: fchown: {s}", .{ t.path, @tagName(errnoOf(cr)) });
                 }
-                if (errnoOf(linux.fchmod(tfd, o.mode & 0o7777)) != .SUCCESS) return failf(arena, f, error.SystemError, "{s}: fchmod failed", .{t.path});
+                // Permission bits only: a config file never needs set-id or
+                // sticky, and a privileged rewrite must not restore them.
+                if (errnoOf(linux.fchmod(tfd, o.mode & 0o777)) != .SUCCESS) return failf(arena, f, error.SystemError, "{s}: fchmod failed", .{t.path});
                 // ACLs last: the ACL xattr then matches the copied mode.
-                try copyXattrs(arena, old_fd, tfd, t.path, f);
+                try copyXattrsWith(SysXattr, arena, old_fd, tfd, t.path, f);
             } else {
                 const mask: u32 = @truncate(linux.syscall1(.umask, 0o022));
                 _ = linux.syscall1(.umask, mask);
@@ -228,27 +252,58 @@ fn nowMs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
 }
 
-fn copyXattrs(arena: std.mem.Allocator, from: i32, to: i32, path: []const u8, f: *Fail) Error!void {
-    const n = linux.flistxattr(from, @ptrFromInt(1), 0);
-    switch (errnoOf(n)) {
+/// Linux caps both a name list and one value at 64 KiB (XATTR_LIST_MAX,
+/// XATTR_SIZE_MAX). One call into a buffer that size cannot race a
+/// concurrent size change the way a size probe followed by a read can.
+pub const xattr_buf_len: usize = 65536;
+
+/// The xattrs a rewrite carries over. Everything else (security.capability,
+/// security.ima/evm, trusted.*, system.posix_acl_default) is dropped.
+pub fn xattrPreserved(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "user.") or
+        std.mem.eql(u8, name, "system.posix_acl_access") or
+        std.mem.eql(u8, name, "security.selinux");
+}
+
+/// The real syscalls behind copyXattrsWith (tests pass a fake).
+pub const SysXattr = struct {
+    pub fn list(fd_: i32, buf: []u8) usize {
+        return linux.flistxattr(fd_, buf.ptr, buf.len);
+    }
+    pub fn get(fd_: i32, name: [*:0]const u8, buf: []u8) usize {
+        return linux.fgetxattr(fd_, name, buf.ptr, buf.len);
+    }
+    pub fn set(fd_: i32, name: [*:0]const u8, val: []const u8) usize {
+        return linux.fsetxattr(fd_, name, val.ptr, val.len, 0);
+    }
+};
+
+/// Copy the preserved xattrs of `from` to `to`. Each list/get is one call
+/// into a fixed `xattr_buf_len` buffer, and a returned length larger than
+/// the buffer is refused, so fsetxattr never reads past what was filled.
+pub fn copyXattrsWith(comptime Ops: type, arena: std.mem.Allocator, from: i32, to: i32, path: []const u8, f: *Fail) Error!void {
+    const list = try arena.alloc(u8, xattr_buf_len);
+    const got = Ops.list(from, list);
+    switch (errnoOf(got)) {
         .SUCCESS => {},
         .OPNOTSUPP => return,
         else => |e| return failf(arena, f, error.XattrCopyFailed, "{s}: listxattr: {s}", .{ path, @tagName(e) }),
     }
-    if (n == 0) return;
-    const list = try arena.alloc(u8, n);
-    const got = linux.flistxattr(from, list.ptr, list.len);
-    if (errnoOf(got) != .SUCCESS) return failf(arena, f, error.XattrCopyFailed, "{s}: listxattr: {s}", .{ path, @tagName(errnoOf(got)) });
+    if (got > list.len) return failf(arena, f, error.XattrCopyFailed, "{s}: listxattr returned {d} bytes for a {d}-byte buffer", .{ path, got, list.len });
+    if (got == 0) return;
+    const val = try arena.alloc(u8, xattr_buf_len);
     var it = std.mem.splitScalar(u8, list[0..got], 0);
     while (it.next()) |name| {
-        if (name.len == 0) continue;
+        if (name.len == 0 or !xattrPreserved(name)) continue;
         const nz = try arena.dupeZ(u8, name);
-        const vl = linux.fgetxattr(from, nz, @ptrFromInt(1), 0);
-        if (errnoOf(vl) != .SUCCESS) return failf(arena, f, error.XattrCopyFailed, "{s}: getxattr {s}: {s}", .{ path, name, @tagName(errnoOf(vl)) });
-        const val = try arena.alloc(u8, @max(vl, 1));
-        const vg = linux.fgetxattr(from, nz, val.ptr, vl);
-        if (errnoOf(vg) != .SUCCESS) return failf(arena, f, error.XattrCopyFailed, "{s}: getxattr {s}: {s}", .{ path, name, @tagName(errnoOf(vg)) });
-        const sr = linux.fsetxattr(to, nz, val.ptr, vg, 0);
+        const vg = Ops.get(from, nz, val);
+        switch (errnoOf(vg)) {
+            .SUCCESS => {},
+            .NODATA => continue, // removed since the list call
+            else => |e| return failf(arena, f, error.XattrCopyFailed, "{s}: getxattr {s}: {s}", .{ path, name, @tagName(e) }),
+        }
+        if (vg > val.len) return failf(arena, f, error.XattrCopyFailed, "{s}: getxattr {s} returned {d} bytes for a {d}-byte buffer", .{ path, name, vg, val.len });
+        const sr = Ops.set(to, nz, val[0..vg]);
         if (errnoOf(sr) != .SUCCESS) return failf(arena, f, error.XattrCopyFailed, "{s}: cannot copy xattr {s} to the new file: {s}", .{ path, name, @tagName(errnoOf(sr)) });
     }
 }
@@ -307,10 +362,11 @@ fn openDepth(arena: std.mem.Allocator, path: []const u8, create_dirs: bool, f: *
         try checkDir(arena, cur, shown, euid, f);
     }
 
+    try checkFinalDir(arena, cur, dirpath, f);
     const name = try arena.dupeZ(u8, base);
     if (statFd(cur, name, linux.AT.SYMLINK_NOFOLLOW)) |sx| if (isType(sx, linux.S.IFLNK)) {
         if (euid == 0)
-            return failf(arena, f, error.SymlinkRefused, "{s} is a symlink; as root pelican will not write through symlinks (point --config at the real file)", .{abs});
+            return failf(arena, f, error.SymlinkRefused, "{s} is a symlink; as root pelican will not read or write a config through a symlink (point --config at the real file)", .{abs});
         if (sx.uid != euid and sx.uid != 0)
             return failf(arena, f, error.SymlinkRefused, "{s} is a symlink owned by uid {d}; refusing to follow it", .{ abs, sx.uid });
         if (depth >= 8) return failf(arena, f, error.TooManySymlinks, "{s}: too many levels of symlinks", .{abs});
@@ -331,6 +387,15 @@ fn openDepth(arena: std.mem.Allocator, path: []const u8, create_dirs: bool, f: *
         return t;
     };
     return .{ .dir = cur, .name = name, .path = abs };
+}
+
+/// The file's own directory: already trusted by checkDir, and also not
+/// group/other-writable even when sticky, so nobody else can create, own or
+/// swap entries next to the config (its temp file, its lock).
+fn checkFinalDir(arena: std.mem.Allocator, dfd: i32, shown: []const u8, f: *Fail) Error!void {
+    const sx = statFd(dfd, "", linux.AT.EMPTY_PATH) orelse return failf(arena, f, error.SystemError, "{s}: cannot stat", .{shown});
+    if (sx.mode & 0o022 != 0)
+        return failf(arena, f, error.UntrustedDirectory, "{s} is writable by others (mode {o:0>4}): the directory that holds a config file must not be group/other-writable, even if sticky; keep it in a directory only its owner can write", .{ shown, sx.mode & 0o7777 });
 }
 
 fn checkDir(arena: std.mem.Allocator, dfd: i32, shown: []const u8, euid: u32, f: *Fail) Error!void {
