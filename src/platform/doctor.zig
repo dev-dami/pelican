@@ -37,7 +37,7 @@ pub const Report = struct {
     probe: Probe,
 };
 
-const apparmor_hint = "rootless full isolation needs: sudo pelican-install --apparmor-userns or sysctl kernel.apparmor_restrict_unprivileged_userns=0 (weakens host security)";
+const apparmor_hint = "for rootless full isolation, an admin re-runs the release tarball's installer as root: sudo sh install.sh --apparmor-userns. The profile covers only the root-installed /usr/local/bin/pelican, so rootless users must run that binary, not ~/.local/bin/pelican. Or: sysctl kernel.apparmor_restrict_unprivileged_userns=0 (weakens host security for every user)";
 
 /// Turn probe results into the checklist. A `fail` check makes the host
 /// unusable; `warn` only disables a feature or lowers the rung.
@@ -289,6 +289,10 @@ test "report: rootless light host with hints" {
     try testing.expect(std.mem.indexOf(u8, out, "NO private filesystem view") != null);
     try testing.expect(std.mem.indexOf(u8, out, "sudo loginctl enable-linger $USER") != null);
     try testing.expect(std.mem.indexOf(u8, out, "--apparmor-userns") != null);
+    // The hint names the real installer, its flag, and the one binary the profile covers.
+    try testing.expect(std.mem.indexOf(u8, out, "pelican-install") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "sudo sh install.sh --apparmor-userns") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "only the root-installed /usr/local/bin/pelican") != null);
     try testing.expect(std.mem.indexOf(u8, out, "✓ landlock: ABI 4; a filesystem ruleset was enforced (network rules not probed)") != null);
     try testing.expect(std.mem.indexOf(u8, out, "tcp") == null);
     try testing.expect(std.mem.indexOf(u8, out, "denied inside instances") == null);
