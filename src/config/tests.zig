@@ -314,6 +314,44 @@ test "set never writes a file the reader would reject (1 MiB cap)" {
     try t.expect(std.mem.indexOf(u8, f.d.msg, "1 MiB") != null);
 }
 
+fn statOf(path: [:0]const u8) !std.os.linux.Statx {
+    const linux = std.os.linux;
+    var sx: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true, .GID = true }, &sx)) != .SUCCESS) return error.StatFailed;
+    return sx;
+}
+
+test "writeAtomic keeps symlinks, exact mode and (as root) ownership" {
+    var f = Fx.init();
+    defer f.deinit();
+    const io = t.io;
+    const linux = std.os.linux;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try std.fmt.allocPrint(f.a(), "/tmp/pelican-c1-atomic-{d}", .{linux.getpid()});
+    defer cwd.deleteTree(io, dir) catch {};
+    try cwd.createDirPath(io, dir);
+    const real = try std.fmt.allocPrintSentinel(f.a(), "{s}/real/pelican.toml", .{dir}, 0);
+    const link = try std.fmt.allocPrintSentinel(f.a(), "{s}/pelican.toml", .{dir}, 0);
+    try c.writeAtomic(io, f.a(), real, "a = 1\n");
+    // A mode the umask would never produce, and a foreign owner.
+    try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, real, 0o604));
+    const root = linux.geteuid() == 0;
+    if (root) try t.expectEqual(@as(usize, 0), linux.fchownat(linux.AT.FDCWD, real, 65534, 65534, 0));
+    try cwd.symLink(io, "real/pelican.toml", link, .{});
+
+    try c.writeAtomic(io, f.a(), link, "a = 2\n");
+    const ls = try statOf(link);
+    try t.expectEqual(@as(u16, linux.S.IFLNK), ls.mode & linux.S.IFMT);
+    const rs = try statOf(real);
+    try t.expectEqual(@as(u16, 0o604), rs.mode & 0o7777);
+    if (root) try t.expectEqual(@as(u32, 65534), rs.uid);
+    try t.expectEqualStrings("a = 2\n", try cwd.readFileAlloc(io, real, f.a(), .limited(64)));
+    // A dangling symlink is refused, not replaced by a regular file.
+    const dangling = try std.fmt.allocPrintSentinel(f.a(), "{s}/dangling.toml", .{dir}, 0);
+    try cwd.symLink(io, "nowhere/x.toml", dangling, .{});
+    try t.expectError(error.DanglingSymlink, c.writeAtomic(io, f.a(), dangling, "a = 3\n"));
+}
+
 test "diff names changed sections" {
     var f = Fx.init();
     defer f.deinit();
