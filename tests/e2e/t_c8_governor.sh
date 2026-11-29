@@ -19,7 +19,11 @@ out="$(zrun 300 1000)"
 echo "$out"
 grep -Eq '^governor bench: 1000 instances, 300 ticks' <<<"$out" || { echo "missing header"; exit 1; }
 grep -Eq '[0-9]+ decisions/sec' <<<"$out" || { echo "missing decisions/sec"; exit 1; }
-grep -q 'invariant violations: budget 0, bounds 0, max_active 0, flaps 0' <<<"$out" || { echo "invariant violated"; exit 1; }
+# The sim models the kernel (throttling above memory.high, OOM kill above
+# memory.max or the parent limit, file cache left after eviction) and tracks
+# request waits: zero OOMs, zero starvation, zero budget overruns.
+grep -q 'invariant violations: budget 0, bounds 0, max_active 0, flaps 0, ooms 0, starved 0' <<<"$out" || { echo "invariant violated"; exit 1; }
+grep -Eq 'max wait [0-9]+ ticks' <<<"$out" || { echo "missing max wait"; exit 1; }
 grep -q 'peak active 64' <<<"$out" || { echo "expected max_active (64) to be reached"; exit 1; }
 
 set +e
