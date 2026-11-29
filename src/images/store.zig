@@ -3,12 +3,56 @@
 const std = @import("std");
 const Io = std.Io;
 const Dir = std.Io.Dir;
+const fsx = @import("fsx.zig");
 
 pub const kind_base = "base";
 pub const kind_host_bind = "host-bind";
 pub const kind_layer = "layer";
 
 pub const max_name_len = 63;
+
+/// Builds stage in `images/.staging-<name>-<pid>`; rm moves an image to
+/// `images/.staging-rm-<name>-<pid>` before deleting it. Any such dir found
+/// while taking the store lock is stale (its owner held the lock) and is
+/// removed.
+pub const staging_prefix = ".staging-";
+pub const lock_name = ".lock";
+
+/// Exclusive flock on `<data_dir>/images/.lock`. `dir` is the images dir.
+pub const Lock = struct {
+    fd: fsx.Fd,
+    dir: fsx.Fd,
+
+    pub fn release(self: *Lock) void {
+        fsx.close(self.dir);
+        fsx.close(self.fd); // closing drops the flock
+    }
+};
+
+/// Take the store lock (blocking) and clean stale staging dirs.
+pub fn lock(arena: std.mem.Allocator, io: Io, data_dir: []const u8) !Lock {
+    const root = try imagesDir(arena, data_dir);
+    try Dir.cwd().createDirPath(io, root);
+    var d = try Dir.cwd().openDir(io, root, .{ .iterate = true });
+    const dir = d.handle;
+    errdefer fsx.close(dir);
+    const fd = try openLockFile(dir);
+    errdefer fsx.close(fd);
+    try fsx.flockEx(fd);
+    for (try fsx.listDir(arena, dir)) |n| {
+        if (!std.mem.startsWith(u8, n, staging_prefix) and !std.mem.startsWith(u8, n, ".tmp-")) continue;
+        d.deleteTree(io, n) catch {};
+    }
+    return .{ .fd = fd, .dir = dir };
+}
+
+fn openLockFile(dir: fsx.Fd) !fsx.Fd {
+    const f = fsx.createExcl(dir, lock_name, 0o600) catch |e| switch (e) {
+        error.Exists => return fsx.openFileAt(dir, lock_name),
+        else => return e,
+    };
+    return f;
+}
 
 /// A read-only bind mount from the host into the rootfs. Always read-only.
 /// Mount in list order (parents before children).
@@ -174,21 +218,70 @@ pub const RemoveResult = union(enum) {
     has_dependents: []const []const u8,
 };
 
-/// Delete an image unless an instance or another image uses it.
+/// Delete an image unless an instance or another image uses it. Holds the
+/// store lock; the image dir is first renamed aside so a crash mid-delete
+/// leaves only a stale staging dir, never a half image.
 pub fn remove(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8, users: Users) !RemoveResult {
     if (!validName(name)) return error.InvalidName;
+    var l = try lock(arena, io, data_dir);
+    defer l.release();
     if (!exists(io, arena, data_dir, name)) return error.NotFound;
     const u = try users.usersOf(users.ptr, arena, name);
     if (u.len > 0) return .{ .in_use = u };
     const deps = try dependents(arena, io, data_dir, name);
     if (deps.len > 0) return .{ .has_dependents = deps };
     const p = try imageDir(arena, data_dir, name);
-    try Dir.cwd().deleteTree(io, p);
+    const aside = try std.fmt.allocPrint(arena, "{s}/{s}rm-{s}-{d}", .{ try imagesDir(arena, data_dir), staging_prefix, name, std.os.linux.getpid() });
+    try fsx.renameNoReplace(p, aside);
+    try Dir.cwd().deleteTree(io, aside);
     return .removed;
 }
 
+/// `Users` read from instance metadata on disk: every
+/// `<data_dir>/instances/<id>/meta.json` (also half-created `.new-<id>`)
+/// whose `image` field names the image. Read only; works with no daemon.
+/// Dirs without a readable meta.json are skipped (store repair keeps them
+/// as `.orphan-*`); `.trash-*` dirs are being destroyed.
+pub const MetaUsers = struct {
+    io: Io,
+    data_dir: []const u8,
+
+    pub fn users(self: *MetaUsers) Users {
+        return .{ .ptr = self, .usersOf = usersOf };
+    }
+
+    fn usersOf(ptr: *anyopaque, arena: std.mem.Allocator, image: []const u8) anyerror![]const []const u8 {
+        const self: *MetaUsers = @ptrCast(@alignCast(ptr));
+        const root = try std.fs.path.join(arena, &.{ self.data_dir, "instances" });
+        var d = Dir.cwd().openDir(self.io, root, .{ .iterate = true }) catch |e| switch (e) {
+            error.FileNotFound => return &.{},
+            else => return e,
+        };
+        defer d.close(self.io);
+        var out: std.ArrayList([]const u8) = .empty;
+        var it = d.iterate();
+        while (try it.next(self.io)) |ent| {
+            if (ent.kind != .directory) continue;
+            if (std.mem.startsWith(u8, ent.name, ".trash-") or std.mem.startsWith(u8, ent.name, ".orphan-")) continue;
+            const p = try std.fs.path.join(arena, &.{ ent.name, "meta.json" });
+            const text = d.readFileAlloc(self.io, p, arena, .limited(64 * 1024)) catch continue;
+            if (metaImageIs(arena, text, image)) try out.append(arena, try arena.dupe(u8, ent.name));
+        }
+        return out.items;
+    }
+};
+
+/// Does instance meta JSON `text` have `"image": "<image>"` and a state
+/// other than destroyed? Only those two fields are looked at.
+pub fn metaImageIs(arena: std.mem.Allocator, text: []const u8, image: []const u8) bool {
+    const M = struct { image: []const u8 = "", state: []const u8 = "" };
+    const m = std.json.parseFromSliceLeaky(M, arena, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
+    return std.mem.eql(u8, m.image, image) and !std.mem.eql(u8, m.state, "destroyed");
+}
+
 /// chmod a-w every regular file under `path` (symlinks and dirs untouched:
-/// dir modes must survive overlay copy-up, e.g. /tmp 1777). Best effort.
+/// dir modes must survive overlay copy-up, e.g. /tmp 1777). Fails on the
+/// first chmod error.
 pub fn lockTree(gpa: std.mem.Allocator, io: Io, path: []const u8) !void {
     var d = try Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer d.close(io);
@@ -196,25 +289,46 @@ pub fn lockTree(gpa: std.mem.Allocator, io: Io, path: []const u8) !void {
     defer w.deinit();
     while (try w.next(io)) |e| {
         if (e.kind != .file) continue;
-        const st = e.dir.statFile(io, e.basename, .{ .follow_symlinks = false }) catch continue;
-        const mode = st.permissions.toMode() & ~@as(std.posix.mode_t, 0o222);
-        e.dir.setFilePermissions(io, e.basename, .fromMode(mode), .{}) catch {};
+        const fd = try fsx.openFileAt(e.dir.handle, e.basename);
+        defer fsx.close(fd);
+        const st = try fsx.fstat(fd);
+        if (!st.isReg()) continue;
+        try fsx.fchmod(fd, st.mode & 0o7777 & ~@as(u32, 0o222));
     }
 }
 
-/// Sum of regular file sizes under `path`.
+/// Real disk use under `path`: st_blocks * 512 of every entry (files, dirs,
+/// symlinks), like `du -s`. Hard links are counted once per name.
 pub fn treeSize(gpa: std.mem.Allocator, io: Io, path: []const u8) !u64 {
     var d = try Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer d.close(io);
+    var total: u64 = (try fsx.fstat(d.handle)).blocks * 512;
     var w = try d.walk(gpa);
     defer w.deinit();
-    var total: u64 = 0;
     while (try w.next(io)) |e| {
-        if (e.kind != .file) continue;
-        const st = e.dir.statFile(io, e.basename, .{ .follow_symlinks = false }) catch continue;
-        total += st.size;
+        const st = fsx.lstatAt(e.dir.handle, e.basename) catch continue;
+        total += st.blocks * 512;
     }
     return total;
+}
+
+/// Sum of `size_bytes` over every image in the store.
+pub fn totalSize(arena: std.mem.Allocator, io: Io, data_dir: []const u8) !u64 {
+    var total: u64 = 0;
+    for (try listNames(arena, io, data_dir)) |n| {
+        const m = readManifest(arena, io, data_dir, n) catch continue;
+        total += m.size_bytes;
+    }
+    return total;
+}
+
+test "metaImageIs" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    try std.testing.expect(metaImageIs(a.allocator(), "{\"v\":1,\"id\":\"a\",\"image\":\"host\",\"state\":\"running\"}", "host"));
+    try std.testing.expect(!metaImageIs(a.allocator(), "{\"image\":\"host\",\"state\":\"destroyed\"}", "host"));
+    try std.testing.expect(!metaImageIs(a.allocator(), "{\"image\":\"hostx\"}", "host"));
+    try std.testing.expect(!metaImageIs(a.allocator(), "not json", "host"));
 }
 
 test "validName" {
