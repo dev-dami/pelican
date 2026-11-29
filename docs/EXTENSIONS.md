@@ -64,6 +64,7 @@ The daemon reads `pelican.toml`, then every `<config dir>/extensions.d/*.toml` i
 `extensions.d` is a convenient drop-in point, so it is also an attack surface. The daemon:
 
 - opens `extensions.d` and each drop-in with `O_NOFOLLOW`. Symlinks are refused.
+- lists the drop-ins from the same directory fd it checked (no second open by path), opens each one `O_NONBLOCK`, and reads it only after `fstat` shows a regular file. A FIFO, device or directory named `*.toml` is skipped with a reason in the log, and the daemon never waits on it. `pelican.toml` may be a symlink, but it must resolve to a regular file; otherwise it is skipped the same way.
 - requires the directory and each file to be owned by the daemon's uid or by root, and not group- or other-writable. Anything else is skipped, and the daemon log says why (`extensions: config: <file>: owned by uid ...; refused`).
 - honours root authority (`privileged = true`, `uid = 0`, `gid = 0`) only from `pelican.toml`, and only when that file is owned by root and not group- or other-writable (0644 or stricter). Otherwise the load fails.
 - refuses, as a whole file, any drop-in that sets root authority or touches an extension that `pelican.toml` gave root authority (it could swap the command).
@@ -73,7 +74,15 @@ The daemon reads `pelican.toml`, then every `<config dir>/extensions.d/*.toml` i
 - The daemon launches the extension with a clean environment: your `env`, plus `PATH`, `HOME=/`, `PELICAN_EXT_NAME` and `PELICAN_PROTOCOL=1`. The cwd is `/`.
 - stdin and stdout are one end of a Unix socket pair. stderr is captured line by line into the daemon log as `extensions: <name>: stderr: ...`.
 - It runs unprivileged. A root daemon drops it to uid/gid 65534 (configurable) with no supplementary groups. Every extension gets `no_new_privs`, `RLIMIT_CORE=0`, `RLIMIT_NOFILE=256` and `RLIMIT_AS=memory_max`. With a cgroup parent, it also gets `ext-<name>/` with `memory.max` and `pids.max=64`. It gets its own session, and it gets SIGKILL if the daemon dies (and exits at once if the daemon died before that was armed).
-- It inherits nothing else: every fd but 0, 1 and 2 is closed before exec. If a sandbox step fails (cgroup join, rlimit, dropping root, `no_new_privs`, the death signal, exec), the launch fails, the log names the step and errno, and the restart backoff applies.
+- It inherits nothing else: every fd but 0, 1 and 2 is closed before exec. If a sandbox step fails (fd setup, rlimit, dropping root, `no_new_privs`, the death signal, exec), the child writes the step and errno to a close-on-exec status pipe; EOF on that pipe means exec succeeded. The daemon never waits for that in `spawn`: it polls the pipe in `pump`, next to the extension's other fds, and the handshake `timeout` bounds it. On a failure the log names the step and errno, the child is reaped through its pidfd, and the restart backoff applies. A cgroup that cannot be joined fails the launch at once (the child is never created).
+- Needs Linux 5.7+ (clone3 with `CLONE_PIDFD` and `CLONE_INTO_CGROUP`); `cgroup.kill` needs 5.14+.
+
+### Containment of the process tree
+
+- With a cgroup parent (`Options.cgroup_parent`, a cgroup v2 dir the daemon owns), each extension is born inside `ext-<name>/` (clone3 `CLONE_INTO_CGROUP`, given the cgroup's dir fd), so neither it nor anything it forks ever runs outside it. On a crash, a hang, a restart, a disable and a stop, the daemon writes `ext-<name>/cgroup.kill`. That kills every descendant, including ones that called `setsid` or double-forked. On stop the cgroup is removed.
+- Without a cgroup (rootless without delegation, or cgroup v1), containment is the extension's process group only. Limitation: a descendant that leaves the group (`setsid`, `setpgid`) and is reparented survives a crash or stop of its extension. Run untrusted extensions only with a cgroup parent.
+- Signals go through the pidfd (`pidfd_send_signal`) and then to the process group, always before the leader is reaped. While it is unreaped its pid, which is also the group id, stays reserved, so neither signal can reach a recycled pid. After reaping, the daemon never signals by number.
+- If the daemon itself dies, the direct child gets SIGKILL through `PR_SET_PDEATHSIG`. Grandchildren are covered by systemd: run the daemon from a unit with the default `KillMode=control-group`, and the extension cgroups sit under the daemon's own cgroup, so stopping or restarting the unit (or the daemon crashing, which ends the unit) kills every process in that cgroup tree, extensions and their escaped descendants included. Do not set `KillMode=process` or `KillMode=none` on the unit.
 - It is never trusted to be well behaved:
   - If it crashes (stdout closes or the process exits), the daemon restarts it with backoff: 250 ms, doubling up to 30 s. The backoff resets after 10 s of good running.
   - If a handshake, hook or command misses its `timeout`, the extension counts as hung. The daemon kills its whole group and restarts it.
@@ -81,7 +90,7 @@ The daemon reads `pelican.toml`, then every `<config dir>/extensions.d/*.toml` i
   - A line over 1 MiB (terminated or not) is a protocol error: it is never parsed, the extension is killed and restarted, and `Info.frame_violations` counts it. A line that isn't JSON is logged and ignored.
   - Its output cannot hold the daemon's loop: each `pump` reads at most 64 KiB of stdout and 64 KiB of stderr per extension, then moves on. Exits are watched through a pidfd; the daemon never blocks in `waitpid`.
   - A `"pelican"` version other than 1 disables the extension, because a restart won't fix that.
-- Unload: the daemon sends `shutdown`, closes the socket's write side, sends SIGTERM to the group, and sends SIGKILL after 500 ms.
+- Unload: the daemon sends `shutdown`, closes the socket's write side, sends SIGTERM to the group, sends SIGKILL after 500 ms, writes `cgroup.kill` when it has a cgroup, and removes the cgroup.
 
 ## Protocol v1
 
@@ -113,7 +122,7 @@ Each message has `id` at most once, so `sed 's/.*"id":\([0-9]*\).*/\1/'` is enou
 | --- | --- |
 | `hello` | `name`, `version` (string), and what it registers: `subscribe` (topic globs), `hooks` (hook names), `commands` (command names), `emits` (topic globs it may emit; present = it is an event source) |
 | `emit` | `topic` (`[A-Za-z0-9._-]`, at most 255 bytes, allowed by its config `emits`, and by its hello `emits` if it sent any), `payload` (any JSON) |
-| `hook_result` | `id`, `allow` (default true), `reason` |
+| `hook_result` | `id`, `allow` (boolean, required: missing or not a boolean is never approval), `reason` |
 | `command_result` | `id`, `ok` (default true), `output` (string) |
 | `log` | `level`, `msg`: written to the daemon log |
 
@@ -131,24 +140,30 @@ Rules:
 - Emit rights are the operator's: `[extensions.<name>] emits` grants topics, and the hello's `emits` can only narrow them. With no `emits` in config, every emit is rejected. `pelican.*`, `instance.*` and `<instance>.completed` / `<instance>.failed` (two segments) are reserved for the daemon and instances and are always rejected.
 - Emitted events go back into the daemon like any other event, so `[actions]` and other extensions see them. Their `source` is `ext:<name>`.
 - Hooks fail open by default. A timeout or crash counts as `allow`, so a broken extension can't wedge instance lifecycles. The extension is restarted. Any one `allow:false` denies the step, and the first reason wins. Hooks run on every registered extension in parallel, so the wait is bounded by the largest `timeout` involved.
-- `required = true` makes `on_spawn` fail closed for that extension: if it is not ready (starting, in backoff, disabled after a failure), its queue is full, or it times out or crashes during the hook, the spawn is denied with a reason naming it. Other hooks stay fail-open. Declarative denials (`deny_spawn`) always stand; no extension can turn a deny into an allow.
-- One request per extension is outstanding at a time. Replies with a stale `id` are ignored.
+- `allow` must be a JSON boolean. A missing or non-boolean `allow` is never approval: from a `required` extension it denies the spawn; from any other extension the reply is logged and ignored.
+- `required = true` makes `on_spawn` fail closed for that extension. Its hello must list `on_spawn` in `hooks`, or the handshake fails and the extension is restarted with backoff; spawns are denied until a hello registers it. Also, if it is not ready (starting, in backoff, disabled after a failure), its queue is full, or it times out or crashes during the hook, the spawn is denied with a reason naming it. Other hooks stay fail-open. Declarative denials (`deny_spawn`) always stand; no extension can turn a deny into an allow.
+- One request per extension is outstanding at a time. Replies with a stale `id` are ignored, and so is a reply read after that extension's own deadline, checked when it is received.
 
 ## Webhook security
 
-`github-webhook` checks `X-Hub-Signature-256: sha256=<HMAC-SHA256(secret, body)>` on every request and answers 401, emitting nothing, when the header is missing, is not `sha256=`, or does not match. Set the same secret on GitHub and give it to the extension in a file:
+`github-webhook` checks `X-Hub-Signature-256: sha256=<HMAC-SHA256(secret, body)>` on every request and answers 401, emitting nothing, when the header is missing, is not `sha256=` plus 64 hex digits, or does not match. The comparison XORs every digit pair into one accumulator and decides once at the end, so its time does not depend on where the digests differ. Set the same secret on GitHub and give it to the extension in a file:
 
 ```toml
 env = { GITHUB_WEBHOOK_PORT = "8787", GITHUB_WEBHOOK_SECRET_FILE = "/etc/pelican/github-webhook.secret" }
 emits = ["github.*"]
 ```
 
-Keep the file readable only by the extension's uid (0600). `GITHUB_WEBHOOK_SECRET` also works but sits in the process environment. Without a secret the extension refuses to start.
+Keep the file readable only by the extension's uid (0600). The verifier reads it on every request; there is no environment fallback (`GITHUB_WEBHOOK_SECRET` is ignored with a warning). Without a readable, non-empty file the extension refuses to start.
+
+The HMAC covers the body, not the headers, so the two unsigned headers get their own checks:
+
+- `X-GitHub-Event` names the topic. It must agree with the signed body's top-level keys (for example `pull_request` needs a `pull_request` key and no `review`, `comment` or `thread`; `issue_comment` needs `issue` and `comment`). A mismatch, or an event the script doesn't know (see `shape_ok`), gets 400. This stops a signed body from being re-sent under another topic.
+- `X-GitHub-Delivery` is required. The ids seen in the last `GITHUB_WEBHOOK_REPLAY_WINDOW` seconds (default 86400, last 4096 kept) are recorded in `$GITHUB_WEBHOOK_STATE_DIR` (default `$TMPDIR` or `/tmp`), and a repeat gets 409. The id is not authenticated either, so this only stops accidental replays (GitHub redeliveries, retrying proxies). An attacker who captured a signed body can send it again with a fresh id.
 
 Local bypass risk: the listener is on loopback with no TLS, so a TLS proxy forwards GitHub's requests to it. Anyone who can connect to `127.0.0.1:<port>` can send requests too. The signature is the only thing standing between them and emitting `github.*` events, which can trigger `[actions]` (agents, commands). So:
 
 - treat the secret like a password: anyone who can read it, or the extension's environment, can forge events;
-- GitHub signatures carry no timestamp, so a captured delivery can be replayed. Keep the proxy-to-extension hop on loopback, and dedupe on `X-GitHub-Delivery` in your actions if replays matter;
+- GitHub signatures carry no timestamp, so a captured delivery can still be replayed under a fresh delivery id. Keep the proxy-to-extension hop on loopback;
 - grant only what the chain needs (`emits = ["github.pull_request.*"]`, not `["*"]`).
 
 ## Declarative
