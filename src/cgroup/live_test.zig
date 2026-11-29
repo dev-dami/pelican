@@ -158,6 +158,37 @@ test "live root: PSI trigger fd" {
     try std.testing.expect(p.some.avg10 >= 0);
 }
 
+test "live root: PSI trigger fires under memory.high pressure" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    const g = try t.createInstance(a, "psi-hot");
+    // No swap here, so anon memory over memory.high cannot be reclaimed:
+    // the kernel throttles the allocator, which counts as memory stall.
+    try cg.applyLimits(g, .{ .memory_high = 4 * MiB });
+    const fd = try cg.openPsiTrigger(g, .memory, .some, 20_000, 500_000);
+    defer cg.closeTrigger(fd);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "sleep 0.2; x=$(head -c 48000000 /dev/zero | tr '\\0' a); sleep 5" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) child.kill(io);
+    try cg.addPid(g, child.id.?);
+    var fired = false;
+    var i: u32 = 0;
+    while (i < 30 and !fired) : (i += 1) fired = try cg.waitTrigger(fd, 500);
+    try std.testing.expect(fired);
+    try cg.removeWait(g, 5000);
+    _ = try child.wait(io);
+    child.id = null;
+}
+
 test "live root: bad input is an error, not a panic" {
     const base = try rootOrSkip();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
