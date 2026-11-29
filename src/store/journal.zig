@@ -16,10 +16,36 @@
 //! reaches `sync_bytes`, when `sync_interval_ms` has passed since the last
 //! sync (checked on append and by `tick`), or on an explicit `sync`.
 //!
-//! Recovery: a bad frame in a non-final segment, or one followed by any
-//! valid frame, is `error.Corrupt` (segment + offset in the diag). Only a
-//! verified incomplete tail at the end of the newest segment (no valid frame
-//! after it, within one write batch) is truncated.
+//! Commit boundary: after every successful flush (write + fsync) the
+//! durable length of the active segment is written to `COMMIT`
+//! ("PJC1" | u64 gen | u64 offset | u32 crc). It is pwritten without its own
+//! fsync (one fsync per group commit stays the cost) and fsynced on close, so
+//! after a power loss it may lag the data by the kernel writeback window; it
+//! is never ahead of it, because it is written only after the data fsync.
+//!
+//! Recovery: a bad frame in a non-final segment, a bad frame inside the
+//! committed boundary of the newest segment, a newest segment shorter than
+//! its boundary, or a bad frame followed by any valid frame is
+//! `error.Corrupt` (segment + offset in the diag). Only a verified
+//! incomplete tail past the boundary at the end of the newest segment (no
+//! valid frame after it, within one write batch) is truncated. Every
+//! referenced segment is verified, and MANIFEST durably republished, before
+//! any unreferenced segment file is deleted.
+//!
+//! MANIFEST publication has three outcomes (`Commit`): committed;
+//! not_committed (failed before the rename: the old MANIFEST stands, the new
+//! files are rolled back); uncertain (renamed, then the dir fsync failed:
+//! either MANIFEST may survive a crash). On uncertain both segment sets are
+//! kept on disk and the journal turns read-only (`error.JournalFailed`,
+//! reason in the diag); the next open verifies whichever MANIFEST is on
+//! disk, republishes it durably and only then deletes unreferenced
+//! segments. A failed flush blocks appends (`error.JournalFailed`) until a
+//! `sync` succeeds, so the pending buffer cannot grow; a failed segment
+//! fsync or a failed cut-back after a failed write makes the journal
+//! read-only for good (reopen to recover).
+//!
+//! Records: a frame never exceeds `segment_max` (larger records fail with
+//! `error.RecordTooLarge`), and a flush never takes a segment past it.
 //!
 //! Compaction streams retained events + caller snapshot records into new
 //! segments of at most `segment_max` bytes, fsyncs and re-verifies every one,
@@ -62,9 +88,22 @@ pub const Options = struct {
     segment_max: u32 = 8 * 1024 * 1024,
     /// Max payload of one record.
     record_max: u32 = 1024 * 1024,
-    /// Filled with a human-readable reason on Corrupt / Locked.
+    /// Filled with a human-readable reason on Corrupt / Locked / JournalFailed.
     diag: ?*fsutil.Diag = null,
+    /// Test-only failure points, active from open on.
+    faults: fsutil.Faults = .{},
 };
+
+/// Outcome of publishing a MANIFEST (see the file comment).
+pub const Commit = enum { committed, not_committed, uncertain };
+
+/// ok: writable. blocked: the last flush failed before anything became
+/// durable; appends fail until `sync` succeeds. failed: read-only until
+/// reopened.
+pub const Health = enum { ok, blocked, failed };
+
+pub const commit_name = "COMMIT";
+const commit_len = 24;
 
 pub const Stats = struct {
     appended: u64 = 0,
@@ -77,9 +116,11 @@ pub const Stats = struct {
     stale_segments: u32 = 0,
     /// Active segments right after the last compaction (or open).
     compacted_segments: u32 = 0,
+    /// COMMIT marker writes that failed (the boundary then lags; safe).
+    marker_errors: u32 = 0,
 };
 
-pub const Error = error{ Corrupt, RecordTooLarge, OutOfMemory, Locked } || anyerror;
+pub const Error = error{ Corrupt, RecordTooLarge, OutOfMemory, Locked, JournalFailed } || anyerror;
 
 pub fn encodeHeader(out: *[header_len]u8, kind: Kind, seq: u64, payload: []const u8) void {
     std.mem.writeInt(u32, out[0..4], @intCast(9 + payload.len), .little);
@@ -127,6 +168,7 @@ const SegReader = struct {
     /// File offset of buf[start] (the next frame).
     off: u64 = 0,
     eof: bool = false,
+    faults: fsutil.Faults = .{},
 
     const Next = union(enum) { rec: Record, end, bad };
 
@@ -146,6 +188,7 @@ const SegReader = struct {
             self.buf = try self.gpa.realloc(self.buf, nl);
         }
         while (self.end < n and !self.eof) {
+            try self.faults.hit(.journal_read);
             const want = self.buf.len - self.end;
             const got = try self.file.readPositionalAll(self.io, self.buf[self.end..], self.file_pos);
             self.end += got;
@@ -190,6 +233,11 @@ pub const Journal = struct {
     last_sync_ms: i64 = 0,
     next_seq: u64 = 1,
     stats: Stats = .{},
+    health: Health = .ok,
+    /// `COMMIT` marker file.
+    marker: ?Io.File = null,
+    /// Error behind the last not_committed / uncertain publication.
+    last_err: anyerror = error.Unexpected,
 
     /// Lock, then open or create `<data_dir>/journal`, verify it, find the
     /// next seq.
@@ -201,9 +249,10 @@ pub const Journal = struct {
         try root.createDirPath(io, "journal");
         try fsutil.fsyncDir(root);
         const dir = try root.openDir(io, "journal", .{ .iterate = true, .follow_symlinks = false });
-        var j: Journal = .{ .io = io, .gpa = gpa, .dir = dir, .lock = lock, .opts = opts };
+        var j: Journal = .{ .io = io, .gpa = gpa, .dir = dir, .lock = lock, .opts = opts, .faults = opts.faults };
         errdefer {
             if (j.file) |f| f.close(io);
+            if (j.marker) |f| f.close(io);
             j.gens.deinit(gpa);
             j.dir.close(io);
         }
@@ -223,10 +272,20 @@ pub const Journal = struct {
             const f = try dir.createFile(io, segName(&nb, 1), .{ .truncate = true, .read = true });
             j.file = f;
             j.gen = 1;
+            try j.openMarker();
             try fsutil.fsyncDir(dir);
             try j.gens.append(gpa, 1);
-            try j.writeManifest(j.gens.items, j.next_seq);
+            try j.publishOrFail(j.gens.items, j.next_seq);
         } else {
+            try j.openMarker();
+            const boundary = try j.readMarker();
+            const last = j.gens.items[j.gens.items.len - 1];
+            // 1. Verify the whole referenced set (nothing is deleted yet).
+            for (j.gens.items) |g| try j.scanSegment(g, g == last, if (boundary.gen == g) boundary.off else 0);
+            // 2. Make the MANIFEST we verified durable (it may be one whose
+            // publication was uncertain).
+            try j.publishOrFail(j.gens.items, j.next_seq);
+            // 3. Only now retire segments it does not reference.
             for (on_disk) |g| {
                 if (std.mem.indexOfScalar(u64, j.gens.items, g) == null) {
                     try j.deleteGen(g);
@@ -234,12 +293,12 @@ pub const Journal = struct {
                 }
             }
             if (j.stats.stale_segments > 0) try fsutil.fsyncDir(dir);
-            for (j.gens.items, 0..) |g, i| try j.scanSegment(g, i == j.gens.items.len - 1);
-            j.gen = j.gens.items[j.gens.items.len - 1];
+            j.gen = last;
             var nb: [32]u8 = undefined;
             const f = try dir.openFile(io, segName(&nb, j.gen), .{ .mode = .read_write });
             j.file = f;
             j.file_off = try f.length(io);
+            j.writeMarker();
         }
         j.stats.segments = @intCast(j.gens.items.len);
         j.stats.compacted_segments = j.stats.segments;
@@ -249,6 +308,10 @@ pub const Journal = struct {
 
     pub fn close(self: *Journal) void {
         self.sync() catch {};
+        if (self.marker) |m| {
+            if (self.health != .failed) m.sync(self.io) catch {};
+            m.close(self.io);
+        }
         if (self.file) |f| f.close(self.io);
         self.dir.close(self.io);
         self.buf.deinit(self.gpa);
@@ -264,6 +327,58 @@ pub const Journal = struct {
     fn corrupt(self: *Journal, gen: u64, off: u64, why: []const u8) error{Corrupt} {
         fsutil.diagSet(self.opts.diag, "journal corrupt: seg-{x:0>16}.log offset {d}: {s}", .{ gen, off, why });
         return error.Corrupt;
+    }
+
+    /// Turn read-only for good; every later write fails with JournalFailed.
+    fn fail(self: *Journal, why: []const u8, err: anyerror) error{JournalFailed} {
+        self.health = .failed;
+        fsutil.diagSet(self.opts.diag, "journal is read-only until reopened: {s}: {s}", .{ why, @errorName(err) });
+        return error.JournalFailed;
+    }
+
+    fn writable(self: *Journal) error{JournalFailed}!void {
+        switch (self.health) {
+            .ok => {},
+            .blocked => {
+                fsutil.diagSet(self.opts.diag, "journal flush failed; appends are refused until sync() succeeds", .{});
+                return error.JournalFailed;
+            },
+            .failed => return error.JournalFailed,
+        }
+    }
+
+    pub fn healthState(self: *const Journal) Health {
+        return self.health;
+    }
+
+    // ------------------------------------------------------------ COMMIT marker
+
+    fn openMarker(self: *Journal) !void {
+        self.marker = try self.dir.createFile(self.io, commit_name, .{ .truncate = false, .read = true });
+    }
+
+    /// The last committed (gen, offset); zeros if absent or unreadable
+    /// (a torn marker only weakens the check to the plain torn-tail rule).
+    fn readMarker(self: *Journal) !struct { gen: u64, off: u64 } {
+        var b: [commit_len]u8 = undefined;
+        const n = try self.marker.?.readPositionalAll(self.io, &b, 0);
+        if (n != commit_len or !std.mem.eql(u8, b[0..4], "PJC1")) return .{ .gen = 0, .off = 0 };
+        if (std.hash.Crc32.hash(b[0..20]) != std.mem.readInt(u32, b[20..24], .little)) return .{ .gen = 0, .off = 0 };
+        return .{ .gen = std.mem.readInt(u64, b[4..12], .little), .off = std.mem.readInt(u64, b[12..20], .little) };
+    }
+
+    /// Record the durable length of the active segment (no fsync; see the
+    /// file comment). Called only after the data fsync succeeded.
+    fn writeMarker(self: *Journal) void {
+        const m = self.marker orelse return;
+        var b: [commit_len]u8 = undefined;
+        @memcpy(b[0..4], "PJC1");
+        std.mem.writeInt(u64, b[4..12], self.gen, .little);
+        std.mem.writeInt(u64, b[12..20], self.file_off, .little);
+        std.mem.writeInt(u32, b[20..24], std.hash.Crc32.hash(b[0..20]), .little);
+        m.writePositionalAll(self.io, &b, 0) catch {
+            self.stats.marker_errors += 1;
+        };
     }
 
     fn listGens(self: *Journal) Error![]u64 {
@@ -290,7 +405,8 @@ pub const Journal = struct {
 
     // ------------------------------------------------------------ manifest
 
-    fn writeManifest(self: *Journal, gens: []const u64, next: u64) !void {
+    /// Write MANIFEST.tmp and fsync it (before the commit point).
+    fn writeManifestTmp(self: *Journal, gens: []const u64, next: u64) !void {
         try self.faults.hit(.manifest_write);
         var aw: Io.Writer.Allocating = .init(self.gpa);
         defer aw.deinit();
@@ -298,7 +414,41 @@ pub const Journal = struct {
         try w.print("pelican-journal 1\nnext {d}\n", .{next});
         for (gens) |g| try w.print("seg {x}\n", .{g});
         try w.print("crc {x}\n", .{std.hash.Crc32.hash(aw.written())});
-        try fsutil.atomicWrite(self.io, self.dir, manifest_name, aw.written());
+        const f = try self.dir.createFile(self.io, manifest_name ++ ".tmp", .{ .truncate = true });
+        defer f.close(self.io);
+        try f.writeStreamingAll(self.io, aw.written());
+        try f.sync(self.io);
+    }
+
+    /// Publish a MANIFEST naming `gens`. The rename is the commit point;
+    /// the error behind a failure is left in `last_err`.
+    pub fn publishManifest(self: *Journal, gens: []const u64, next: u64) Commit {
+        self.writeManifestTmp(gens, next) catch |e| {
+            self.last_err = e;
+            return .not_committed;
+        };
+        Dir.rename(self.dir, manifest_name ++ ".tmp", self.dir, manifest_name, self.io) catch |e| {
+            self.last_err = e;
+            return .not_committed;
+        };
+        self.faults.hit(.manifest_dirsync) catch |e| {
+            self.last_err = e;
+            return .uncertain;
+        };
+        fsutil.fsyncDir(self.dir) catch |e| {
+            self.last_err = e;
+            return .uncertain;
+        };
+        return .committed;
+    }
+
+    /// publishManifest for open(): anything but committed fails the open.
+    fn publishOrFail(self: *Journal, gens: []const u64, next: u64) !void {
+        switch (self.publishManifest(gens, next)) {
+            .committed => {},
+            .not_committed => return self.last_err,
+            .uncertain => return self.fail("MANIFEST renamed but the journal dir fsync failed", self.last_err),
+        }
     }
 
     /// Fills `gens` and raises `next_seq`. false = no MANIFEST.
@@ -338,12 +488,13 @@ pub const Journal = struct {
             error.FileNotFound => return self.corrupt(gen, 0, "segment listed in MANIFEST is missing"),
             else => return e,
         };
-        return .{ .io = self.io, .gpa = self.gpa, .file = f };
+        return .{ .io = self.io, .gpa = self.gpa, .file = f, .faults = self.faults };
     }
 
     /// Validate a segment and track the max seq. Only the newest segment may
-    /// end in a torn frame, which is cut off.
-    fn scanSegment(self: *Journal, gen: u64, is_last: bool) Error!void {
+    /// end in a torn frame, and only past `committed` (its COMMIT boundary);
+    /// such a tail is cut off.
+    fn scanSegment(self: *Journal, gen: u64, is_last: bool, committed: u64) Error!void {
         var r = try self.openReader(gen);
         defer {
             r.file.close(self.io);
@@ -353,11 +504,15 @@ pub const Journal = struct {
             .rec => |rec| {
                 if (rec.seq >= self.next_seq) self.next_seq = rec.seq + 1;
             },
-            .end => return,
+            .end => {
+                if (r.off < committed) return self.corrupt(gen, r.off, "segment is shorter than its committed (fsynced) length");
+                return;
+            },
             .bad => break,
         };
         const off = r.off;
         if (!is_last) return self.corrupt(gen, off, "bad frame in a non-final segment");
+        if (off < committed) return self.corrupt(gen, off, "bad frame inside the committed (fsynced) part of the segment");
         const len = try r.file.length(self.io);
         if (!try self.isTornTail(r.file, off, len)) return self.corrupt(gen, off, "bad frame followed by valid data");
         var nb: [32]u8 = undefined;
@@ -394,27 +549,39 @@ pub const Journal = struct {
         try self.gens.ensureUnusedCapacity(self.gpa, 1);
         var nb: [32]u8 = undefined;
         const f = try self.dir.createFile(self.io, segName(&nb, ng), .{ .truncate = true, .read = true });
-        var ok = false;
-        defer if (!ok) {
+        fsutil.fsyncDir(self.dir) catch |e| {
             f.close(self.io);
             self.deleteGen(ng) catch {};
-        };
-        try fsutil.fsyncDir(self.dir);
-        self.gens.appendAssumeCapacity(ng);
-        self.writeManifest(self.gens.items, self.next_seq) catch |e| {
-            _ = self.gens.pop();
             return e;
         };
-        ok = true;
+        self.gens.appendAssumeCapacity(ng);
+        switch (self.publishManifest(self.gens.items, self.next_seq)) {
+            .committed => {},
+            .not_committed => {
+                // The old MANIFEST stands: roll the new segment back.
+                _ = self.gens.pop();
+                f.close(self.io);
+                self.deleteGen(ng) catch {};
+                return self.last_err;
+            },
+            .uncertain => {
+                // Either MANIFEST may survive a crash; both name segments
+                // that still exist, so keep the new (empty) one too.
+                _ = self.gens.pop();
+                f.close(self.io);
+                return self.fail("MANIFEST renamed during rotation but the journal dir fsync failed", self.last_err);
+            },
+        }
         if (self.file) |old| old.close(self.io);
         self.file = f;
         self.gen = ng;
         self.file_off = 0;
+        self.writeMarker();
         self.stats.segments = @intCast(self.gens.items.len);
     }
 
     fn frame(self: *Journal, kind: Kind, seq: u64, bytes: []const u8) Error!void {
-        if (bytes.len > self.opts.record_max) return error.RecordTooLarge;
+        if (bytes.len > self.opts.record_max or header_len + bytes.len > self.opts.segment_max) return error.RecordTooLarge;
         // Reserve the whole frame first: a failed allocation never leaves
         // half a frame in the buffer.
         try self.buf.ensureUnusedCapacity(self.gpa, header_len + bytes.len);
@@ -430,7 +597,16 @@ pub const Journal = struct {
     }
 
     /// Buffer a record of any kind (group commit). Returns its seq.
+    /// Fails with JournalFailed while a failed flush is unresolved. If the
+    /// flush this append triggers fails, the error is returned but the
+    /// record stays buffered: it becomes durable with the next successful
+    /// `sync`, or is lost if the journal fails for good.
     pub fn appendKind(self: *Journal, kind: Kind, bytes: []const u8) Error!u64 {
+        try self.writable();
+        if (bytes.len > self.opts.record_max or header_len + bytes.len > self.opts.segment_max) return error.RecordTooLarge;
+        // A flush must fit one segment: flush first if this frame would make
+        // the buffer larger than an empty segment.
+        if (self.buf.items.len > 0 and self.buf.items.len + header_len + bytes.len > self.opts.segment_max) try self.sync();
         const seq = self.next_seq;
         try self.frame(kind, seq, bytes);
         self.next_seq += 1;
@@ -465,27 +641,43 @@ pub const Journal = struct {
     /// failure the records stay buffered and the segment is cut back to its
     /// last durable length.
     pub fn sync(self: *Journal) Error!void {
+        if (self.health == .failed) return error.JournalFailed;
         self.last_sync_ms = nowMs(self.io);
         if (self.buf.items.len == 0) return;
-        if (self.file_off > 0 and self.file_off + self.buf.items.len > self.opts.segment_max) try self.rotate();
+        if (self.file_off > 0 and self.file_off + self.buf.items.len > self.opts.segment_max) {
+            self.rotate() catch |e| {
+                if (self.health == .ok) self.health = .blocked;
+                return e;
+            };
+        }
         const f = self.file.?;
-        f.writePositionalAll(self.io, self.buf.items, self.file_off) catch |e| {
-            f.setLength(self.io, self.file_off) catch {};
+        const wr = if (self.faults.hit(.journal_write)) |_| f.writePositionalAll(self.io, self.buf.items, self.file_off) else |e| e;
+        wr catch |e| {
+            // Nothing of this batch is durable; cut the segment back so a
+            // retry rewrites the same range. A failed cut-back is fatal.
+            f.setLength(self.io, self.file_off) catch |te| return self.fail("cannot cut a failed write back", te);
+            self.health = .blocked;
+            fsutil.diagSet(self.opts.diag, "journal write failed ({s}); appends are refused until sync() succeeds", .{@errorName(e)});
             return e;
         };
         f.sync(self.io) catch |e| {
+            // After a failed fsync the page cache state is unknown; a retry
+            // could report success for lost data.
             f.setLength(self.io, self.file_off) catch {};
-            return e;
+            return self.fail("segment fsync failed", e);
         };
         self.file_off += self.buf.items.len;
         self.buf.clearRetainingCapacity();
         self.stats.syncs += 1;
+        self.health = .ok;
+        self.writeMarker();
     }
 
     /// Call `ctx.onRecord(Record)` for each durable record with seq >= from,
-    /// in order. Buffered records are synced first.
+    /// in order. Buffered records are synced first (a read-only or blocked
+    /// journal replays its durable records only).
     pub fn replay(self: *Journal, from: u64, ctx: anytype) Error!void {
-        try self.sync();
+        if (self.health == .ok) try self.sync();
         for (self.gens.items) |g| {
             var r = try self.openReader(g);
             defer {
@@ -510,6 +702,7 @@ pub const Journal = struct {
     /// until every new segment is durable and re-verified and MANIFEST names
     /// them. On error the journal is unchanged.
     pub fn compact(self: *Journal, keep_events_from: u64, src: anytype) Error!void {
+        try self.writable();
         try self.sync();
         var w: SegWriter = .{ .j = self, .next_gen = self.gen + 1 };
         defer w.deinit();
@@ -565,13 +758,23 @@ pub const Journal = struct {
         var committed = false;
         defer if (!committed) af.close(self.io);
         try fsutil.fsyncDir(self.dir);
-        try self.writeManifest(w.gens.items, self.next_seq);
+        switch (self.publishManifest(w.gens.items, self.next_seq)) {
+            .committed => {},
+            // errdefer deletes the new segments; the old MANIFEST stands.
+            .not_committed => return self.last_err,
+            .uncertain => {
+                // Either set may be the one a crash leaves: keep both.
+                w.keep = true;
+                return self.fail("MANIFEST renamed during compaction but the journal dir fsync failed", self.last_err);
+            },
+        }
         committed = true;
 
         if (self.file) |old| old.close(self.io);
         self.file = af;
         self.gen = ag;
         self.file_off = 0;
+        self.writeMarker();
         const old = self.gens;
         self.gens = w.gens;
         w.gens = .empty;
@@ -594,6 +797,8 @@ const SegWriter = struct {
     off: u64 = 0,
     chunk: std.ArrayList(u8) = .empty,
     count: u64 = 0,
+    /// Publication was uncertain: the new segments must survive.
+    keep: bool = false,
 
     fn deinit(self: *SegWriter) void {
         if (self.file) |f| f.close(self.j.io);
@@ -606,6 +811,7 @@ const SegWriter = struct {
     fn discard(self: *SegWriter) void {
         if (self.file) |f| f.close(self.j.io);
         self.file = null;
+        if (self.keep) return;
         for (self.gens.items) |g| self.j.deleteGen(g) catch {};
     }
 
@@ -627,6 +833,7 @@ const SegWriter = struct {
     fn emit(self: *SegWriter, kind: Kind, seq: u64, bytes: []const u8) !void {
         const j = self.j;
         const flen = header_len + bytes.len;
+        if (bytes.len > j.opts.record_max or flen > j.opts.segment_max) return error.RecordTooLarge;
         const used = self.off + self.chunk.items.len;
         if (self.file == null or (used > 0 and used + flen > j.opts.segment_max)) {
             try self.closeSeg();
@@ -837,8 +1044,9 @@ test "group commit batches fsyncs; rotation; compaction" {
     defer j.close();
     var payload: [100]u8 = @splat('x');
     for (0..100) |_| _ = try j.append(&payload);
-    // 100 * 117 B with a 4 KiB group: ~3 syncs, not 100.
-    try testing.expect(j.stats.syncs <= 4);
+    // 100 * 117 B: a flush never exceeds one 2 KiB segment, so ~6 syncs,
+    // not 100.
+    try testing.expect(j.stats.syncs <= 8);
     try j.sync();
     try testing.expect(j.stats.segments > 1);
     var src: SliceSource = .{ .recs = &.{.{ .seq = 0, .kind = .meta, .bytes = "snap" }} };
@@ -935,6 +1143,7 @@ test "rotation open failure keeps the current segment; OOM leaves no partial fra
         try testing.expectEqual(@as(usize, 2), j.gens.items.len);
 
         // Next buffer growth fails: nothing of the frame may be buffered.
+        j.opts.segment_max = 1 << 20;
         const before = j.buf.items.len;
         const big: [4096]u8 = @splat('b');
         fa.fail_index = fa.alloc_index;
@@ -978,4 +1187,256 @@ test "superseded segments are ignored and deleted; empty compaction keeps next s
     try j.replay(0, &c);
     try testing.expectEqual(@as(usize, 0), c.seqs.items.len);
     try testing.expectError(error.FileNotFound, j.dir.statFile(testing.io, "seg-00000000000000ff.log", .{}));
+}
+
+fn countRecords(j: *Journal) !usize {
+    var c: Collect = .{};
+    defer c.seqs.deinit(testing.allocator);
+    try j.replay(0, &c);
+    return c.seqs.items.len;
+}
+
+fn segExists(j: *Journal, gen: u64) bool {
+    var nb: [32]u8 = undefined;
+    _ = j.dir.statFile(testing.io, segName(&nb, gen), .{}) catch return false;
+    return true;
+}
+
+test "uncertain MANIFEST during rotation: read-only, both sets kept, reopen republishes" {
+    var td: TestDir = .{};
+    const dd = try td.make("junc");
+    defer td.remove();
+    const opts: Options = .{ .segment_max = 100, .sync_interval_ms = 60_000 };
+    var diag: fsutil.Diag = .{};
+    {
+        var o = opts;
+        o.diag = &diag;
+        var j = try Journal.open(testing.allocator, testing.io, dd, o);
+        defer j.close();
+        _ = try j.appendDurable(.event, "first-record-0123456789012345678901234567890123456789");
+        j.faults.point = .manifest_dirsync;
+        _ = try j.append("second-record-0123456789012345678901234567890123456789");
+        try testing.expectError(error.JournalFailed, j.sync());
+        j.faults.point = .none;
+        try testing.expectEqual(Health.failed, j.healthState());
+        try testing.expect(std.mem.indexOf(u8, diag.message(), "read-only") != null);
+        // Stays read-only: no write path recovers in-process.
+        try testing.expectError(error.JournalFailed, j.append("x"));
+        try testing.expectError(error.JournalFailed, j.sync());
+        var src: SliceSource = .{ .recs = &.{} };
+        try testing.expectError(error.JournalFailed, j.compact(1, &src));
+        // The new segment the published MANIFEST names was kept.
+        try testing.expect(segExists(&j, 1));
+        try testing.expect(segExists(&j, 2));
+        try testing.expectEqual(@as(usize, 1), try countRecords(&j));
+    }
+    var j = try Journal.open(testing.allocator, testing.io, dd, opts);
+    defer j.close();
+    try testing.expectEqual(Health.ok, j.healthState());
+    try testing.expectEqual(@as(usize, 1), try countRecords(&j));
+    _ = try j.appendDurable(.event, "after");
+    try testing.expectEqual(@as(usize, 2), try countRecords(&j));
+}
+
+test "uncertain MANIFEST during compaction keeps both sets; either MANIFEST recovers" {
+    var td: TestDir = .{};
+    const dd = try td.make("jcunc");
+    defer td.remove();
+    const opts: Options = .{ .segment_max = 512 };
+    var old_manifest: [4096]u8 = undefined;
+    var old_len: usize = 0;
+    var old_gens: [64]u64 = undefined;
+    var n_old: usize = 0;
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, opts);
+        defer j.close();
+        for (0..20) |_| _ = try j.appendDurable(.event, "0123456789abcdef0123456789abcdef");
+        old_len = (try j.dir.readFile(testing.io, manifest_name, &old_manifest)).len;
+        n_old = j.gens.items.len;
+        @memcpy(old_gens[0..n_old], j.gens.items);
+        j.faults.point = .manifest_dirsync;
+        var src: SliceSource = .{ .recs = &.{.{ .seq = 0, .kind = .meta, .bytes = "snap" }} };
+        try testing.expectError(error.JournalFailed, j.compact(15, &src));
+        j.faults.point = .none;
+        // Old segments are all still there (rotation/compaction deleted nothing).
+        for (old_gens[0..n_old]) |g| try testing.expect(segExists(&j, g));
+        try testing.expectEqual(@as(usize, 20), try countRecords(&j));
+    }
+    // (a) A crash lost the rename: the old MANIFEST is what survives.
+    {
+        var jd = try Dir.cwd().openDir(testing.io, dd, .{});
+        defer jd.close(testing.io);
+        var sub = try jd.openDir(testing.io, "journal", .{ .iterate = true });
+        defer sub.close(testing.io);
+        const new_text = try sub.readFileAlloc(testing.io, manifest_name, testing.allocator, .limited(1 << 16));
+        defer testing.allocator.free(new_text);
+        try fsutil.atomicWrite(testing.io, sub, manifest_name, old_manifest[0..old_len]);
+        {
+            var j = try Journal.open(testing.allocator, testing.io, dd, opts);
+            defer j.close();
+            try testing.expectEqual(@as(usize, 20), try countRecords(&j));
+            try testing.expect(j.stats.stale_segments > 0); // the new set, after validation
+        }
+    }
+    // (b) The new MANIFEST survives (fresh run of the same failure).
+    var td2: TestDir = .{};
+    const dd2 = try td2.make("jcunc2");
+    defer td2.remove();
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd2, opts);
+        defer j.close();
+        for (0..20) |_| _ = try j.appendDurable(.event, "0123456789abcdef0123456789abcdef");
+        j.faults.point = .manifest_dirsync;
+        var src: SliceSource = .{ .recs = &.{.{ .seq = 0, .kind = .meta, .bytes = "snap" }} };
+        try testing.expectError(error.JournalFailed, j.compact(15, &src));
+    }
+    var j = try Journal.open(testing.allocator, testing.io, dd2, opts);
+    defer j.close();
+    try testing.expectEqual(@as(usize, 7), try countRecords(&j)); // events 15..20 + snap
+}
+
+test "open validates every referenced segment before deleting unreferenced ones" {
+    var td: TestDir = .{};
+    const dd = try td.make("jval");
+    defer td.remove();
+    const opts: Options = .{ .segment_max = 64 };
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, opts);
+        defer j.close();
+        for (0..4) |_| _ = try j.appendDurable(.event, "0123456789abcdef0123456789");
+        // An unreferenced leftover that a broken set might still need.
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try appendFrame(testing.allocator, &out, .event, 99, "spare");
+        try fsutil.atomicWrite(testing.io, j.dir, "seg-00000000000000ff.log", out.items);
+        try j.dir.deleteFile(testing.io, "seg-0000000000000002.log"); // referenced
+    }
+    var diag: fsutil.Diag = .{};
+    var o = opts;
+    o.diag = &diag;
+    try testing.expectError(error.Corrupt, Journal.open(testing.allocator, testing.io, dd, o));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "missing") != null);
+    var pb: [128]u8 = undefined;
+    _ = try Dir.cwd().statFile(testing.io, segPath(&pb, dd, 0xff), .{});
+}
+
+test "records larger than segment_max are rejected; segments never exceed it" {
+    var td: TestDir = .{};
+    const dd = try td.make("jbig1");
+    defer td.remove();
+    const opts: Options = .{ .segment_max = 64, .sync_interval_ms = 60_000, .sync_bytes = 1 << 20 };
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, opts);
+        defer j.close();
+        const big: [64]u8 = @splat('B');
+        try testing.expectError(error.RecordTooLarge, j.append(&big));
+        try testing.expectError(error.RecordTooLarge, j.append(big[0 .. 64 - header_len + 1]));
+        _ = try j.append(big[0 .. 64 - header_len]); // exactly one segment
+        for (0..9) |_| _ = try j.append("0123456789abcdef0123456789");
+        try j.sync();
+        var src: SliceSource = .{ .recs = &.{.{ .seq = 0, .kind = .meta, .bytes = &big }} };
+        try testing.expectError(error.RecordTooLarge, j.compact(1, &src));
+        try testing.expectEqual(@as(usize, 10), try countRecords(&j));
+        var di = j.dir.iterate();
+        while (try di.next(testing.io)) |e| {
+            if (!std.mem.startsWith(u8, e.name, "seg-")) continue;
+            const st = try j.dir.statFile(testing.io, e.name, .{});
+            try testing.expect(st.size <= opts.segment_max);
+        }
+    }
+    var j = try Journal.open(testing.allocator, testing.io, dd, opts);
+    defer j.close();
+    try testing.expectEqual(@as(usize, 10), try countRecords(&j));
+}
+
+test "bit flip in the last synced frame is Corrupt, not a torn tail" {
+    var td: TestDir = .{};
+    const dd = try td.make("jflip");
+    defer td.remove();
+    var len: u64 = 0;
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+        defer j.close();
+        for (0..3) |_| _ = try j.appendDurable(.event, "payload!");
+        len = j.file_off;
+    }
+    var pb: [128]u8 = undefined;
+    {
+        const f = try Dir.cwd().openFile(testing.io, segPath(&pb, dd, 1), .{ .mode = .read_write });
+        defer f.close(testing.io);
+        var b: [1]u8 = undefined;
+        _ = try f.readPositionalAll(testing.io, &b, len - 1);
+        b[0] ^= 0x04; // one bit in the last frame's payload
+        try f.writePositionalAll(testing.io, &b, len - 1);
+    }
+    var diag: fsutil.Diag = .{};
+    try testing.expectError(error.Corrupt, Journal.open(testing.allocator, testing.io, dd, .{ .diag = &diag }));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "committed") != null);
+    // Nothing was truncated.
+    const f = try Dir.cwd().openFile(testing.io, segPath(&pb, dd, 1), .{});
+    defer f.close(testing.io);
+    try testing.expectEqual(len, try f.length(testing.io));
+}
+
+test "a newest segment shorter than its committed length is Corrupt" {
+    var td: TestDir = .{};
+    const dd = try td.make("jshort");
+    defer td.remove();
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+        defer j.close();
+        for (0..3) |_| _ = try j.appendDurable(.event, "payload!");
+    }
+    var pb: [128]u8 = undefined;
+    {
+        // Drop exactly the last whole frame: frame-aligned, so only the
+        // boundary can tell.
+        const f = try Dir.cwd().openFile(testing.io, segPath(&pb, dd, 1), .{ .mode = .read_write });
+        defer f.close(testing.io);
+        try f.setLength(testing.io, 2 * (header_len + 8));
+    }
+    try testing.expectError(error.Corrupt, Journal.open(testing.allocator, testing.io, dd, .{}));
+}
+
+test "a failing read is an error, never a torn tail" {
+    var td: TestDir = .{};
+    const dd = try td.make("jrd");
+    defer td.remove();
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+        defer j.close();
+        for (0..3) |_| _ = try j.appendDurable(.event, "payload!");
+        j.faults.point = .journal_read;
+        try testing.expectError(error.InjectedFault, countRecords(&j));
+        j.faults.point = .none;
+    }
+    try testing.expectError(error.InjectedFault, Journal.open(testing.allocator, testing.io, dd, .{ .faults = .{ .point = .journal_read } }));
+    var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+    defer j.close();
+    try testing.expectEqual(@as(usize, 3), try countRecords(&j));
+    try testing.expectEqual(@as(u64, 0), j.stats.repaired_bytes);
+}
+
+test "a failed flush blocks appends until sync succeeds; pending stays bounded" {
+    var td: TestDir = .{};
+    const dd = try td.make("jwf");
+    defer td.remove();
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{ .sync_interval_ms = 60_000 });
+        defer j.close();
+        _ = try j.append("a");
+        j.faults.point = .journal_write;
+        try testing.expectError(error.InjectedFault, j.sync());
+        try testing.expectEqual(Health.blocked, j.healthState());
+        const pend = j.pending();
+        for (0..100) |_| try testing.expectError(error.JournalFailed, j.append("more"));
+        try testing.expectEqual(pend, j.pending());
+        j.faults.point = .none;
+        try j.sync();
+        try testing.expectEqual(Health.ok, j.healthState());
+        _ = try j.appendDurable(.event, "b");
+    }
+    var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+    defer j.close();
+    try testing.expectEqual(@as(usize, 2), try countRecords(&j));
 }
