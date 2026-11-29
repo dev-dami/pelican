@@ -9,6 +9,13 @@
 # As root it installs a system service; as any other user it installs into
 # your home directory. Run with --help for details.
 set -eu
+# Trusted tool lookup: every command below (id, getent, useradd, systemctl,
+# apparmor_parser, ...) is found here, never through the caller's PATH, which
+# sudo -E or su may carry over from an unprivileged account. The caller's PATH
+# is kept only to say whether the user bin dir is on it.
+CALLER_PATH=${PATH:-}
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
 PROG=pelican-install
 say() { printf '%s: %s\n' "$PROG" "$*"; }
@@ -110,11 +117,10 @@ esac
 LIVE=1
 if [ "$STAGED" = 1 ] && [ "$RUNTIME_UNIT" = 0 ]; then LIVE=0; fi
 # ACCOUNTS: this run may add or remove the pelican group and the sandbox user.
-# Only a real (unstaged) root install does. PELICAN_INSTALL_TEST_ACCOUNTS=1 is
-# a test hook: a staged root install then runs the account steps too, against
-# whatever useradd/groupadd/getent the test puts first on PATH.
+# Only a real (unstaged) root install does; no environment variable changes
+# that.
 ACCOUNTS=0
-if [ "$MODE" = root ] && { [ "$STAGED" = 0 ] || [ "${PELICAN_INSTALL_TEST_ACCOUNTS:-0}" = 1 ]; }; then ACCOUNTS=1; fi
+if [ "$MODE" = root ] && [ "$STAGED" = 0 ]; then ACCOUNTS=1; fi
 # Unprivileged account instances drop to; no login, no home.
 SANDBOX_USER=pelican-sandbox
 
@@ -304,6 +310,8 @@ load_state() {
 				if (val !~ /^[0-9]+-[0-9]+$/) bad("bad config_sum " val)
 			} else if (key == "group_created" || key == "sandbox_user_created") {
 				if (val != "1") bad("bad " key " " val)
+			} else if (key == "group_gid" || key == "sandbox_uid" || key == "sandbox_gid") {
+				if (val !~ /^[0-9]+$/ || length(val) > 10) bad("bad " key " " val)
 			} else if (key != "version") {
 				bad("unknown line: " $0)
 			}
@@ -322,6 +330,22 @@ state_get() { # state_get KEY -> values, one per line
 
 have_systemd_system() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
 have_user_bus() { command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
+
+# Account identity. The record keeps the uid/gid of every account this script
+# created; an account is removed only while its name still maps to exactly
+# those ids, so a same-named account made later by someone else is left alone.
+# user_ids NAME: print "UID GID", or nothing if there is no such user.
+user_ids() {
+	_ue=$(getent passwd "$1" 2>/dev/null) || return 0
+	printf '%s\n' "$_ue" | N="$1" awk -F: 'NR == 1 && $1 == ENVIRON["N"] && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { print $3 " " $4; ok = 1 } END { exit !ok }' ||
+		die "cannot parse the passwd entry for $1: $_ue"
+}
+# group_id NAME: print the GID, or nothing if there is no such group.
+group_id() {
+	_ge=$(getent group "$1" 2>/dev/null) || return 0
+	printf '%s\n' "$_ge" | N="$1" awk -F: 'NR == 1 && $1 == ENVIRON["N"] && $3 ~ /^[0-9]+$/ { print $3; ok = 1 } END { exit !ok }' ||
+		die "cannot parse the group entry for $1: $_ge"
+}
 
 foreground_hint() {
 	say "start the daemon by hand with:"
@@ -410,9 +434,10 @@ mounts_at_or_below() {
 		END { if (n == 0) exit 2 }' /proc/self/mountinfo
 }
 
-# purge_data: rm -rf the data dir only if its chain is trusted, it is a real
-# directory, and neither it nor anything below it is a mount point.
-purge_data() {
+# purge_check: the data dir may be purged: its chain is trusted, it is a real
+# directory, and neither it nor anything below it is a mount point. Run once
+# before --uninstall changes anything, and again right before the rm.
+purge_check() {
 	trusted_chain "$(dirname "$DATADIR")"
 	[ -e "$DATADIR" ] || [ -L "$DATADIR" ] || return 0
 	[ ! -L "$DATADIR" ] || die "refusing to purge $DATADIR: it is a symbolic link"
@@ -423,6 +448,11 @@ purge_data() {
 		die "refusing to purge $DATADIR: cannot read /proc/self/mountinfo to rule out mount points"
 	fi
 	[ -z "$mnt" ] || die "refusing to purge $DATADIR: mount point at or below it: $(printf '%s' "$mnt" | tr '\n' ' ')"
+}
+# purge_data: rm -rf the data dir after purge_check passes again.
+purge_data() {
+	purge_check
+	[ -e "$DATADIR" ] || return 0
 	if rm --help 2>&1 | grep -q one-file-system; then
 		rm -rf --one-file-system "$DATADIR"
 	else
@@ -449,10 +479,14 @@ if [ "$UNINSTALL" = 1 ]; then
 		dirs=$(state_get dir)
 		config_sum=$(state_get config_sum)
 		group_created=$(state_get group_created)
+		group_gid=$(state_get group_gid)
 		sandbox_created=$(state_get sandbox_user_created)
+		sandbox_uid=$(state_get sandbox_uid)
+		sandbox_gid=$(state_get sandbox_gid)
 	else
 		# No record: remove only the known files, and only when told to.
 		files= dirs= config_sum= group_created= sandbox_created=
+		group_gid= sandbox_uid= sandbox_gid=
 		for f in "$BIN" "$UNIT" ${AAFILE:+"$AAFILE"}; do
 			if [ -e "$f" ] || [ -L "$f" ]; then files="$files$f$NL"; fi
 		done
@@ -477,7 +511,10 @@ if [ "$UNINSTALL" = 1 ]; then
 			warn "$f is not a regular file; it will be left alone"
 		fi
 	done
-	[ "$PURGE" = 1 ] && trusted_chain "$(dirname "$DATADIR")"
+	if [ "$PURGE" = 1 ]; then
+		trusted_chain "$(dirname "$DATADIR")"
+		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then purge_check; fi
+	fi
 
 	if [ "$LIVE" = 1 ] && recorded "$UNIT" && [ -f "$UNIT" ] && [ ! -L "$UNIT" ]; then
 		if [ "$MODE" = root ] && have_systemd_system; then
@@ -506,19 +543,48 @@ if [ "$UNINSTALL" = 1 ]; then
 		systemctl --user daemon-reload >/dev/null 2>&1 || true
 		systemctl --user reset-failed "$SVC" >/dev/null 2>&1 || true
 	fi
-	# The sandbox user goes with the install, but only if this script made it.
+	# The sandbox user goes with the install, and the group with --purge, but
+	# only if this script made them and they still have the recorded ids. A
+	# failed removal keeps the claim and the record (ACCT_FAIL stops --purge
+	# from deleting the data dir that holds it), so a re-run can finish.
+	ACCT_FAIL=0
 	if [ "$ACCOUNTS" = 1 ] && [ "$sandbox_created" = 1 ]; then
-		if getent passwd "$SANDBOX_USER" >/dev/null 2>&1; then
+		cur=$(user_ids "$SANDBOX_USER")
+		if [ -z "$cur" ]; then
+			sandbox_created= sandbox_uid= sandbox_gid=
+		elif [ -z "$sandbox_uid" ] || [ -z "$sandbox_gid" ]; then
+			warn "not removing user $SANDBOX_USER: the record has no uid/gid for it; remove it by hand if it is yours"
+			sandbox_created= sandbox_uid= sandbox_gid=
+		elif [ "$cur" != "$sandbox_uid $sandbox_gid" ]; then
+			warn "not removing user $SANDBOX_USER: it has uid/gid $cur, not the recorded $sandbox_uid $sandbox_gid (someone else's account now)"
+			sandbox_created= sandbox_uid= sandbox_gid=
+		else
 			if command -v userdel >/dev/null 2>&1; then _ud=userdel; else _ud=deluser; fi
 			if "$_ud" "$SANDBOX_USER"; then
-				sandbox_created=
-				say "removed user $SANDBOX_USER"
+				sandbox_created= sandbox_uid= sandbox_gid=
+				say "removed user $SANDBOX_USER (uid $cur)"
 			else
 				warn "could not remove user $SANDBOX_USER (processes still running as it?); the record keeps it"
-				RC=1
+				ACCT_FAIL=1 RC=1
 			fi
+		fi
+	fi
+	if [ "$PURGE" = 1 ] && [ "$ACCOUNTS" = 1 ] && [ "$group_created" = 1 ]; then
+		cur=$(group_id pelican)
+		if [ -z "$cur" ]; then
+			group_created= group_gid=
+		elif [ "$cur" != "$group_gid" ]; then
+			warn "not removing group pelican: it has gid $cur, not the recorded ${group_gid:-(none)}"
+			group_created= group_gid=
 		else
-			sandbox_created=
+			if command -v groupdel >/dev/null 2>&1; then _gd=groupdel; else _gd=delgroup; fi
+			if "$_gd" pelican; then
+				group_created= group_gid=
+				say "removed group pelican (gid $cur)"
+			else
+				warn "could not remove group pelican; the record keeps it"
+				ACCT_FAIL=1 RC=1
+			fi
 		fi
 	fi
 	conf_kept=0
@@ -532,13 +598,18 @@ if [ "$UNINSTALL" = 1 ]; then
 	elif [ -e "$CONF" ]; then
 		say "kept $CONF (not installed by this script)"
 	fi
-	if [ "$PURGE" = 1 ]; then
+	PURGED=0
+	if [ "$PURGE" = 1 ] && [ "$ACCT_FAIL" = 1 ]; then
+		warn "kept $DATADIR: it holds the install record, which still lists accounts to remove; re-run --uninstall --purge"
+	elif [ "$PURGE" = 1 ]; then
 		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then
 			purge_data
+			PURGED=1
 		elif [ -d "$DATADIR" ]; then
 			say "kept $DATADIR (not created by this script)"
 		fi
-	elif [ -d "$DATADIR" ] && [ -n "$PARSED" ]; then
+	fi
+	if [ "$PURGED" = 0 ] && [ -d "$DATADIR" ] && [ -n "$PARSED" ]; then
 		# Rewrite the record to what is left, so a later uninstall never
 		# removes files someone else put at the same paths.
 		{
@@ -547,20 +618,22 @@ if [ "$UNINSTALL" = 1 ]; then
 				if [ -n "$d" ] && [ -d "$d" ]; then printf 'dir %s\n' "$d"; fi
 			done
 			if [ "$conf_kept" = 1 ]; then printf 'file %s\nconfig_sum %s\n' "$CONF" "$config_sum"; fi
-			if [ "$group_created" = 1 ]; then printf 'group_created 1\n'; fi
-			if [ "$sandbox_created" = 1 ]; then printf 'sandbox_user_created 1\n'; fi
+			if [ "$group_created" = 1 ]; then
+				printf 'group_created 1\n'
+				if [ -n "$group_gid" ]; then printf 'group_gid %s\n' "$group_gid"; fi
+			fi
+			if [ "$sandbox_created" = 1 ]; then
+				printf 'sandbox_user_created 1\n'
+				if [ -n "$sandbox_uid" ]; then printf 'sandbox_uid %s\nsandbox_gid %s\n' "$sandbox_uid" "$sandbox_gid"; fi
+			fi
 		} >"$WORK/state"
 		put "$WORK/state" "$STATE" 0644
-		say "kept data in $DATADIR (--purge removes it)"
+		[ "$PURGE" = 1 ] || say "kept data in $DATADIR (--purge removes it)"
 	fi
 	# Remove only directories this script recorded creating, deepest first,
 	# and only if empty.
 	printf '%s\n' "$dirs" | awk 'NF { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- >"$WORK/dirs"
 	while IFS= read -r d; do rm_dir "$d"; done <"$WORK/dirs"
-	if [ "$PURGE" = 1 ] && [ "$ACCOUNTS" = 1 ] && [ "$group_created" = 1 ]; then
-		if command -v groupdel >/dev/null 2>&1; then groupdel pelican || true; else delgroup pelican || true; fi
-		say "removed group pelican"
-	fi
 	if [ "$RC" = 0 ]; then say "uninstalled"; else warn "uninstalled, with the errors above"; fi
 	exit "$RC"
 fi
@@ -594,7 +667,32 @@ OLD_FILES=$(state_get file)
 NEWFILES=
 CONFIG_SUM=$(state_get config_sum)
 GROUP_CREATED=$(state_get group_created)
+GROUP_GID=$(state_get group_gid)
 SANDBOX_CREATED=$(state_get sandbox_user_created)
+SANDBOX_UID=$(state_get sandbox_uid)
+SANDBOX_GID=$(state_get sandbox_gid)
+
+# Record what we did, for --uninstall. Written right after an account is
+# created (so a failure later in the run never orphans it) and at the end.
+state_body() {
+	printf '# pelican install state; read by install.sh --uninstall\n'
+	printf '%s\n%s\n' "$OLD_DIRS" "$NEWDIRS" | awk 'NF && !seen[$0]++ { print "dir " $0 }'
+	# Files from earlier runs stay recorded while they still exist.
+	printf '%s\n' "$OLD_FILES" | while IFS= read -r f; do
+		if [ -n "$f" ] && { [ -e "$f" ] || [ -L "$f" ]; }; then printf '%s\n' "$f"; fi
+	done >"$WORK/oldfiles"
+	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
+	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
+	if [ "$GROUP_CREATED" = 1 ] && [ -n "$GROUP_GID" ]; then printf 'group_created 1\ngroup_gid %s\n' "$GROUP_GID"; fi
+	if [ "$SANDBOX_CREATED" = 1 ] && [ -n "$SANDBOX_UID" ]; then
+		printf 'sandbox_user_created 1\nsandbox_uid %s\nsandbox_gid %s\n' "$SANDBOX_UID" "$SANDBOX_GID"
+	fi
+	printf 'version %s\n' "$VERSION"
+}
+write_state() {
+	state_body >"$WORK/state"
+	put "$WORK/state" "$STATE" 0644
+}
 
 mkd "$BINDIR"
 # An upgrade keeps any mode on the binary that grants no more than 0755, and
@@ -641,24 +739,37 @@ trusted_chain "$DATADIR"
 if [ "$MODE" = root ]; then
 	chmod 0750 "$DATADIR"
 	if [ "$ACCOUNTS" = 1 ]; then
-		if ! getent group pelican >/dev/null 2>&1; then
+		# A claim on an account whose ids no longer match is dropped: the
+		# account this script made is gone and the name belongs to someone else.
+		cur=$(group_id pelican)
+		if [ "$GROUP_CREATED" = 1 ] && [ -n "$cur" ] && [ "$cur" != "$GROUP_GID" ]; then
+			warn "group pelican has gid $cur, not the recorded ${GROUP_GID:-(none)}; it is no longer recorded as created by this script"
+		fi
+		if [ "$GROUP_CREATED" = 1 ] && [ "$cur" != "$GROUP_GID" ]; then GROUP_CREATED= GROUP_GID=; fi
+		if [ -z "$cur" ]; then
 			if command -v groupadd >/dev/null 2>&1; then
-				groupadd --system pelican
+				groupadd --system pelican || die "could not create group pelican"
 			else
-				addgroup -S pelican
+				addgroup -S pelican || die "could not create group pelican"
 			fi
+			GROUP_GID=$(group_id pelican)
+			[ -n "$GROUP_GID" ] || die "group pelican was created but cannot be looked up"
 			GROUP_CREATED=1
-			say "created group pelican (members may use the daemon socket)"
+			write_state
+			say "created group pelican (gid $GROUP_GID; members may use the daemon socket)"
 		fi
 		trusted_chain "$DATADIR"
 		chgrp pelican "$DATADIR"
-		if ! getent passwd "$SANDBOX_USER" >/dev/null 2>&1; then
-			NOLOGIN=$(command -v nologin 2>/dev/null) || NOLOGIN=
-			if [ -z "$NOLOGIN" ]; then
-				for c in /usr/sbin/nologin /sbin/nologin /bin/false; do
-					if [ -x "$c" ]; then NOLOGIN=$c; break; fi
-				done
-			fi
+		cur=$(user_ids "$SANDBOX_USER")
+		if [ "$SANDBOX_CREATED" = 1 ] && [ -n "$cur" ] && [ "$cur" != "$SANDBOX_UID $SANDBOX_GID" ]; then
+			warn "user $SANDBOX_USER has uid/gid $cur, not the recorded ${SANDBOX_UID:-(none)} ${SANDBOX_GID:-}; it is no longer recorded as created by this script"
+		fi
+		if [ "$SANDBOX_CREATED" = 1 ] && [ "$cur" != "$SANDBOX_UID $SANDBOX_GID" ]; then SANDBOX_CREATED= SANDBOX_UID= SANDBOX_GID=; fi
+		if [ -z "$cur" ]; then
+			NOLOGIN=
+			for c in /usr/sbin/nologin /sbin/nologin /bin/false; do
+				if [ -x "$c" ]; then NOLOGIN=$c; break; fi
+			done
 			[ -n "$NOLOGIN" ] || NOLOGIN=/bin/false
 			if command -v useradd >/dev/null 2>&1; then
 				useradd --system --no-create-home --home-dir /nonexistent \
@@ -668,8 +779,11 @@ if [ "$MODE" = root ]; then
 				adduser -S -D -H -h /nonexistent -s "$NOLOGIN" "$SANDBOX_USER" ||
 					die "could not create user $SANDBOX_USER"
 			fi
-			SANDBOX_CREATED=1
-			say "created user $SANDBOX_USER (unprivileged; instances run as it; no login, no home)"
+			cur=$(user_ids "$SANDBOX_USER")
+			[ -n "$cur" ] || die "user $SANDBOX_USER was created but cannot be looked up"
+			SANDBOX_UID=${cur% *} SANDBOX_GID=${cur#* } SANDBOX_CREATED=1
+			write_state
+			say "created user $SANDBOX_USER (uid $SANDBOX_UID; unprivileged; instances run as it; no login, no home)"
 		fi
 	fi
 else
@@ -736,22 +850,7 @@ EOF
 	apparmor_note
 fi
 
-# Record what we did, for --uninstall.
-state_body() {
-	printf '# pelican install state; read by install.sh --uninstall\n'
-	printf '%s\n%s\n' "$OLD_DIRS" "$NEWDIRS" | awk 'NF && !seen[$0]++ { print "dir " $0 }'
-	# Files from earlier runs stay recorded while they still exist.
-	printf '%s\n' "$OLD_FILES" | while IFS= read -r f; do
-		if [ -n "$f" ] && { [ -e "$f" ] || [ -L "$f" ]; }; then printf '%s\n' "$f"; fi
-	done >"$WORK/oldfiles"
-	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
-	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
-	[ "$GROUP_CREATED" = 1 ] && printf 'group_created 1\n'
-	[ "$SANDBOX_CREATED" = 1 ] && printf 'sandbox_user_created 1\n'
-	printf 'version %s\n' "$VERSION"
-}
-state_body >"$WORK/state"
-put "$WORK/state" "$STATE" 0644
+write_state
 
 # start_unit [--user]: enable --now, then poll the unit until it has been
 # active, with the same main PID and no restart, for PELICAN_START_SETTLE
@@ -844,7 +943,7 @@ else
 fi
 
 if [ "$MODE" = user ]; then
-	case ":${PATH:-}:" in
+	case ":$CALLER_PATH:" in
 	*":$BINDIR:"*) ;;
 	*) say "note: $BINDIR is not on your PATH; add it to use 'pelican' directly" ;;
 	esac

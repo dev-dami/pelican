@@ -106,7 +106,9 @@ daemon kills every process in that tree, instances included. Do not override
 `KillMode`. The unit sets no `Environment=`; the `PELICAN_*` environment
 overrides (for example `PELICAN_CGROUP_BASE`) are for tests, not for the
 service. The installer creates the unprivileged `pelican-sandbox` system user
-if it does not exist, and records that it did. It also sets
+if it does not exist, and records that it did, with its uid and gid. The unit
+has no `ConfigurationDirectory=`, so systemd never changes the owner or mode
+of `/etc/pelican`; the installer sets them (root, 0755). It also sets
 `Restart=on-failure` and a hardening subset that still allows namespaces,
 overlay mounts and cgroup writes. The unit file lists the options it leaves
 out and why. The installer starts nothing unless you pass `--start`.
@@ -159,9 +161,12 @@ the installer refuses those when it writes a unit (`--no-systemd` still works).
 --purge            with --uninstall: also remove data, config and the group
 ```
 
-`PELICAN_INSTALL_TEST_ACCOUNTS=1` is a test hook (staged installs then run the
-group and user steps against whatever tools are first on `PATH`); do not set
-it otherwise.
+The installer looks up every tool (`id`, `getent`, `useradd`, `systemctl`,
+`apparmor_parser`, ...) on a fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, never
+on the caller's `PATH` (which `sudo -E` or `su` can carry over). No
+environment variable switches on account changes for a staged install, or any
+other test behaviour; the e2e tests use their own patched copies under their
+temp dirs.
 
 ## Uninstall
 
@@ -180,13 +185,18 @@ parent and only while it is still the expected type. Directories that existed
 before the install are never removed. `--purge` removes the data dir only if
 the install created it and neither it nor anything below it is a mount point,
 bind mounts included (checked in `/proc/self/mountinfo`; if that cannot be
-read, it refuses). With no record, `--uninstall` lists the files it would
+read, it refuses). That check runs before anything is stopped or removed, so a
+refused purge leaves the install as it was. With no record, `--uninstall` lists the files it would
 remove and needs `--force`.
 
 `--uninstall` removes the `pelican-sandbox` user only if the record says this
-installer created it; a user that existed before is never removed. If
-`userdel` fails (for example, processes still run as it), the uninstall exits
-non-zero and the record keeps the entry, so a later run can retry. Files under
+installer created it, and only while the name still has the uid and gid the
+record took when the user was created; a user that existed before, or one
+recreated later under the same name, is never removed (the installer warns and
+drops its claim). `--purge` treats the `pelican` group the same way, by gid.
+If `userdel` or `groupdel` fails (for example, processes still run as the
+user), the uninstall exits non-zero, the record keeps the entry, and `--purge`
+keeps the data dir that holds the record, so a later run can retry. Files under
 a kept data dir that belonged to that user then show a bare uid.
 
 ## Isolation rungs

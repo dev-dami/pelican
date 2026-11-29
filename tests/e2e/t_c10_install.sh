@@ -10,7 +10,23 @@ if [[ "$(id -u)" != 0 ]]; then echo "skip: needs root (setpriv to 65534)"; exit 
 T="$(mktemp -d /tmp/pelican-c10-XXXXXX)"
 chmod 755 "$T"
 SD_CREATED=0 SDNAME=
+DPID= CG= CG_CREATED=0
+kill_cg_tree() { # $1 = a cgroup dir this run created: kill everything in it, rmdir depth first
+  local d
+  [[ -d "$1" ]] || return 0
+  while IFS= read -r d; do echo 1 >"$d/cgroup.kill" 2>/dev/null || true; done < <(find "$1" -depth -type d 2>/dev/null)
+  while IFS= read -r d; do
+    for _ in $(seq 50); do [[ -s "$d/cgroup.procs" ]] || break; sleep 0.1; done
+    rmdir "$d" 2>/dev/null || true
+  done < <(find "$1" -depth -type d 2>/dev/null)
+}
 cleanup() {
+  if [[ -n "$DPID" ]] && kill -0 "$DPID" 2>/dev/null; then
+    kill -TERM "$DPID" 2>/dev/null || true
+    for _ in $(seq 50); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.1; done
+    kill -KILL "$DPID" 2>/dev/null || true
+  fi
+  if [[ "$CG_CREATED" == 1 ]]; then kill_cg_tree "$CG"; fi
   # Only a transient unit this run created (section 5) is touched: its unit
   # file and its drop-in dir, both under /run/systemd/system.
   if [[ "$SD_CREATED" == 1 && -n "$SDNAME" ]]; then
@@ -208,6 +224,9 @@ if unshare -m --propagation private true 2>/dev/null; then
     fi
     grep -q 'mount point at or below' "$T/log" || fail "purge: mount point ($sub) not reported: $(cat "$T/log")"
     [[ -f "$R/var/lib/pelican/.install-state" ]] || fail "purge: touched data under a mount point ($sub)"
+    # The mount check runs before teardown: a refused purge removed nothing.
+    [[ -x "$R/usr/local/bin/pelican" && -f "$R/etc/pelican/pelican.toml" ]] \
+      || fail "purge: refused purge ($sub) still tore down the install: $(left "$R")"
     rm -rf "$R"
   done
 else
@@ -222,6 +241,7 @@ unit="$R/etc/systemd/system/pelican.service"
 [[ -f "$unit" ]] || fail "root2: unit not installed"
 grep -qxF "ExecStart=\"${R//%/%%}/usr/local/bin/pelican\" daemon --foreground" "$unit" || fail "root2: ExecStart not quoted/rewritten: $(grep ^ExecStart "$unit")"
 grep -q '^Delegate=yes' "$unit" || fail "root2: no Delegate=yes"
+! grep -q '^ConfigurationDirectory=' "$unit" || fail "root2: unit sets ConfigurationDirectory= (systemd would chown /etc/pelican)"
 systemd-analyze verify "$unit" >"$T/log" 2>&1 || fail "root2: systemd-analyze verify"
 prof="$R/etc/apparmor.d/pelican"
 [[ -f "$prof" ]] || fail "root2: AppArmor profile missing"
@@ -263,7 +283,7 @@ mkdir "$U"
 chown 65534:65534 "$U"
 asuser() {
   env -i HOME="$U" PATH=/usr/local/bin:/usr/bin:/bin "$@" \
-    /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups sh "$T/pkg/install.sh" "${extra[@]}" >"$T/log" 2>&1
+    /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups sh "${UI:-$T/pkg/install.sh}" "${extra[@]}" >"$T/log" 2>&1
 }
 extra=(--no-systemd); asuser || fail "user: install exited $?"
 [[ -x "$U/.local/bin/pelican" ]] || fail "user: binary not in ~/.local/bin"
@@ -301,11 +321,19 @@ esac
 exit 0
 EOF
 chmod 0755 "$T/fake/systemctl"
-fpath="PATH=$T/fake:/usr/local/bin:/usr/bin:/bin"
+# The shipped install.sh looks tools up on a fixed PATH; a test-only copy
+# looks on $PELICAN_TEST_PATH first, so the fake is found.
+cp -a "$T/pkg" "$T/tpkg"
+sed 's|^PATH=/usr/sbin:/usr/bin:/sbin:/bin$|PATH=${PELICAN_TEST_PATH:+$PELICAN_TEST_PATH:}/usr/sbin:/usr/bin:/sbin:/bin|' \
+  "$T/pkg/install.sh" >"$T/tpkg/install.sh"
+[[ "$(grep -c PELICAN_TEST_PATH "$T/tpkg/install.sh")" == 1 ]] || fail "test copy of install.sh: PATH line moved"
+fpath="PELICAN_TEST_PATH=$T/fake"
 extra=(--start)
+UI="$T/tpkg/install.sh"
 if asuser "$fpath" PELICAN_START_WAIT=0 PELICAN_START_SETTLE=0; then fail "user --start: dead unit reported as success"; fi
 grep -q 'did not stay running' "$T/log" || fail "user --start: failure not reported: $(cat "$T/log")"
 asuser "$fpath" PELICAN_START_WAIT=0 PELICAN_START_SETTLE=0 FAKE_ACTIVE_RC=0 || fail "user --start: active unit reported as failure"
+UI=
 grep -q 'enabled and active' "$T/log" || fail "user --start: success not reported"
 [[ -f "$U/.config/systemd/user/pelican.service" ]] || fail "user --start: unit not installed"
 
@@ -349,8 +377,8 @@ if [[ -d /run/systemd/system ]] && systemctl show-environment >/dev/null 2>&1; t
   # a stand-in script that only records each exec in $T/sd-ran (its pid and
   # argv) and then exits 3 or stays up, as $T/sd-mode says. A drop-in this
   # test owns strips the unit's shared state: no RuntimeDirectory=pelican,
-  # StateDirectory=pelican or ConfigurationDirectory=pelican (systemd would
-  # create or chown /run, /var/lib and /etc/pelican), no Group=pelican, and
+  # or StateDirectory=pelican (systemd would create or chown /run and
+  # /var/lib/pelican), no Group=pelican, and
   # PrivateTmp=no so the staged binary under /tmp is reachable at all.
   live_state() { local d; for d in /run/pelican /var/lib/pelican /etc/pelican; do
     if [[ -e "$d" ]]; then stat -c "%n %i %U:%G %a %Y" "$d"; else echo "$d absent"; fi; done; }
@@ -368,7 +396,6 @@ EOF
 [Service]
 RuntimeDirectory=
 StateDirectory=
-ConfigurationDirectory=
 Group=root
 PrivateTmp=no
 EOF
@@ -419,6 +446,53 @@ EOF
 else
   echo "[untested] --start against real systemd: no usable system manager here"
 fi
+
+# ---- 6. a staged root install runs: doctor and the integrated daemon ----
+# The installed binary with its staged config and data dir, a temp run dir
+# and a test cgroup root this run creates. Never /sys/fs/cgroup/pelican or
+# /etc/pelican: both must look exactly as before.
+R="$T/live"
+inst --prefix "$R" --no-systemd
+IB="$R/usr/local/bin/pelican"
+RUN="$T/live-run"; mkdir -m 0700 "$RUN"
+CG="/sys/fs/cgroup/pelican-test-h2-c10-$$"
+[[ ! -e "$CG" ]] || fail "live: test cgroup $CG already exists"
+CG_CREATED=1   # absent now: whatever appears there is this run's
+live_host() { local d; for d in /sys/fs/cgroup/pelican /etc/pelican /var/lib/pelican /run/pelican; do
+  if [[ -e "$d" ]]; then stat -c "%n %i %U:%G %a %Y" "$d"; else echo "$d absent"; fi; done; }
+host_before="$(live_host)"
+denv=(env -u PELICAN_SOCKET -u PELICAN_CONFIG -u PELICAN_CGROUP_BASE
+  PELICAN_CONFIG_DIR="$R/etc/pelican" PELICAN_DATA_DIR="$R/var/lib/pelican" PELICAN_RUN_DIR="$RUN")
+"${denv[@]}" "$IB" doctor >"$T/log" 2>&1 || fail "live: installed pelican doctor failed"
+grep -q '^isolation rung: ' "$T/log" || fail "live: doctor printed no isolation rung"
+"$IB" daemon --help 2>&1 | grep -q -- '--cgroup-root' || fail "live: daemon has no --cgroup-root; refusing to run it as root"
+"${denv[@]}" "$IB" daemon --foreground --config-dir "$R/etc/pelican" --data-dir "$R/var/lib/pelican" \
+  --run-dir "$RUN" --cgroup-root "$CG" >"$T/daemon.log" 2>&1 </dev/null &
+DPID=$!
+up=0
+for _ in $(seq 100); do
+  if "${denv[@]}" timeout 10 "$IB" status >/dev/null 2>&1; then up=1; break; fi
+  kill -0 "$DPID" 2>/dev/null || break
+  sleep 0.1
+done
+[[ "$up" == 1 ]] || { cp "$T/daemon.log" "$T/log"; fail "live: installed daemon not answering status within 10s"; }
+sleep 3
+kill -0 "$DPID" 2>/dev/null || { cp "$T/daemon.log" "$T/log"; fail "live: installed daemon exited within 3s"; }
+"${denv[@]}" timeout 10 "$IB" status >"$T/log" 2>&1 || fail "live: status failed after 3s"
+[[ -d "$CG" ]] || fail "live: daemon did not use the test cgroup root $CG"
+kill -TERM "$DPID"
+for _ in $(seq 100); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$DPID" 2>/dev/null; then cp "$T/daemon.log" "$T/log"; fail "live: daemon still running 10s after SIGTERM"; fi
+wait "$DPID" 2>/dev/null || true
+DPID=
+# Only the daemon's own (empty) runtime/ cgroup may remain.
+if [[ -d "$CG/runtime" && -z "$(cat "$CG/runtime/cgroup.procs" 2>/dev/null)" ]]; then rmdir "$CG/runtime"; fi
+[[ -z "$(find "$CG" -mindepth 1 -type d 2>/dev/null)" ]] || fail "live: cgroups left: $(find "$CG" -mindepth 1 -type d)"
+rmdir "$CG" && CG_CREATED=0 || fail "live: cannot remove test cgroup root $CG"
+[[ "$(live_host)" == "$host_before" ]] || fail "live: host pelican paths changed: before: $host_before after: $(live_host)"
+inst --prefix "$R" --uninstall --purge
+[[ -z "$(left "$R")" ]] || fail "live: purge left: $(left "$R")"
+rm -rf "$RUN"
 
 
 # Bad flag: usage error, nothing installed.
