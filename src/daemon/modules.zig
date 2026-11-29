@@ -335,12 +335,25 @@ pub const Modules = struct {
         const self = me(p);
         const H = be.ExecHandle;
         const meta = self.registry.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+        if (meta.state == .evicted)
+            return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
+        const rung = self.rung orelse .limits_only;
+        if (rung == .limits_only) {
+            // No isolation to enter: run on the host with pipes, cwd = the
+            // workspace, in the instance cgroup. NOT a security boundary.
+            const ws = self.instanceDir(a, name, "workspace") catch return be.fail(H, protocol.code.internal, "out of memory");
+            std.Io.Dir.cwd().createDirPath(self.io, ws) catch |e| return be.fromError(H, a, "workspace", "mkdir", e);
+            const sp = spawnPiped(self.io, argv, ws) catch |e| return be.fromError(H, a, "exec", "spawn", e);
+            if (self.groupFor(a, name)) |g| cgroup.addProcess(self.io, g, sp.pid) catch |e|
+                self.say("exec {s}: not placed in cgroup: {s}", .{ name, @errorName(e) });
+            meta.last_active_ms = loop_mod.wallMs();
+            return .{ .ok = sp.handle };
+        }
         const proc = self.procs.get(name) orelse
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' has no running process (state {s}); resume it first", .{ name, @tagName(meta.state) }) catch "instance not running");
         const child = isolation.enter(a, proc.child, argv) catch |e| return be.fromError(H, a, "isolation", "exec (enter)", e);
         meta.last_active_ms = loop_mod.wallMs();
-        // isolation.Child carries no stdio pipes yet: exit code only.
-        return .{ .ok = .{ .pidfd = child.pidfd } };
+        return .{ .ok = handleFromChild(child) };
     }
 
     fn workspaceDir(self: *Modules, a: std.mem.Allocator, name: []const u8) ![]const u8 {
@@ -502,6 +515,46 @@ pub const Modules = struct {
     }
 };
 
+/// ExecHandle from an isolation.Child. Streams stdout/stderr when the
+/// Child carries `stdout_fd` / `stderr_fd` (plain or optional fd); until
+/// c3 adds them the exec reports the exit code only.
+pub fn handleFromChild(child: anytype) be.ExecHandle {
+    const T = @TypeOf(child);
+    var h: be.ExecHandle = .{ .pidfd = child.pidfd };
+    if (@hasField(T, "stdout_fd")) h.stdout_fd = fdOrNone(child.stdout_fd);
+    if (@hasField(T, "stderr_fd")) h.stderr_fd = fdOrNone(child.stderr_fd);
+    return h;
+}
+
+fn fdOrNone(v: anytype) i32 {
+    return if (@typeInfo(@TypeOf(v)) == .optional) (if (v) |x| @intCast(x) else -1) else @intCast(v);
+}
+
+pub const Piped = struct { pid: std.posix.pid_t, handle: be.ExecHandle };
+
+/// Start `argv` on the host in `cwd` with stdout/stderr pipes (non-blocking
+/// read ends) and a pidfd. The server owns the fds and reaps via the pidfd.
+pub fn spawnPiped(io: std.Io, argv: []const []const u8, cwd: []const u8) !Piped {
+    const child = try std.process.spawn(io, .{ .argv = argv, .cwd = .{ .path = cwd }, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+    const out = child.stdout.?.handle;
+    const err = child.stderr.?.handle;
+    const pid = child.id.?;
+    const pr = linux.pidfd_open(pid, 0);
+    if (linux.errno(pr) != .SUCCESS) {
+        _ = linux.kill(pid, .KILL);
+        var st: u32 = 0;
+        _ = linux.waitpid(pid, &st, 0);
+        _ = linux.close(out);
+        _ = linux.close(err);
+        return error.PidfdFailed;
+    }
+    for ([_]i32{ out, err }) |fd| {
+        const fl = linux.fcntl(fd, linux.F.GETFL, 0);
+        _ = linux.fcntl(fd, linux.F.SETFL, fl | @as(usize, @as(u32, @bitCast(linux.O{ .NONBLOCK = true }))));
+    }
+    return .{ .pid = pid, .handle = .{ .stdout_fd = out, .stderr_fd = err, .pidfd = @intCast(pr) } };
+}
+
 fn dupeArgv(a: std.mem.Allocator, argv: []const []const u8) ![]const []const u8 {
     const out = try a.alloc([]const u8, argv.len);
     for (argv, 0..) |s, i| out[i] = try a.dupe(u8, s);
@@ -532,4 +585,45 @@ test "makeMeta validates names" {
     try std.testing.expect(makeMeta("a/b", "", 1, 100) == null);
     const m = makeMeta("abc", "base", 5, 7).?;
     try std.testing.expectEqualStrings("abc", m.idSlice());
+}
+
+test "spawnPiped streams stdout/stderr through fds and exits via the pidfd" {
+    const io = std.testing.io;
+    const sp = try spawnPiped(io, &.{ "/bin/sh", "-c", "pwd; printf err >&2; exit 5" }, "/tmp");
+    defer for ([_]i32{ sp.handle.stdout_fd, sp.handle.stderr_fd, sp.handle.pidfd }) |fd| {
+        _ = linux.close(fd);
+    };
+    var bufs: [2][64]u8 = undefined;
+    var lens = [2]usize{ 0, 0 };
+    var open = [2]bool{ true, true };
+    const fds = [2]i32{ sp.handle.stdout_fd, sp.handle.stderr_fd };
+    const deadline = loop_mod.nowMs() + 5000;
+    while ((open[0] or open[1]) and loop_mod.nowMs() < deadline) {
+        for (0..2) |k| if (open[k]) {
+            const r = linux.read(fds[k], bufs[k][lens[k]..].ptr, bufs[k].len - lens[k]);
+            if (linux.errno(r) == .AGAIN) continue;
+            if (linux.errno(r) != .SUCCESS or r == 0) open[k] = false else lens[k] += r;
+        };
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqualStrings("/tmp\n", bufs[0][0..lens[0]]);
+    try std.testing.expectEqualStrings("err", bufs[1][0..lens[1]]);
+    var info: linux.siginfo_t = undefined;
+    @memset(std.mem.asBytes(&info), 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.waitid(.PIDFD, sp.handle.pidfd, &info, linux.W.EXITED, null)));
+    try std.testing.expectEqual(@as(i32, 5), info.fields.common.second.sigchld.status);
+}
+
+test "handleFromChild picks up stdout_fd/stderr_fd when the Child has them" {
+    const Old = struct { pid: i32, pidfd: i32 };
+    const New = struct { pid: i32, pidfd: i32, stdout_fd: ?i32, stderr_fd: i32 };
+    const a = handleFromChild(Old{ .pid = 1, .pidfd = 9 });
+    try std.testing.expectEqual(@as(i32, -1), a.stdout_fd);
+    try std.testing.expectEqual(@as(i32, 9), a.pidfd);
+    const b = handleFromChild(New{ .pid = 1, .pidfd = 9, .stdout_fd = 4, .stderr_fd = 5 });
+    try std.testing.expectEqual(@as(i32, 4), b.stdout_fd);
+    try std.testing.expectEqual(@as(i32, 5), b.stderr_fd);
+    const c = handleFromChild(New{ .pid = 1, .pidfd = 9, .stdout_fd = null, .stderr_fd = 5 });
+    try std.testing.expectEqual(@as(i32, -1), c.stdout_fd);
 }
