@@ -13,8 +13,12 @@
 //!   (what is missing is reported in `Child.reduced`), Landlock allowlist
 //!   (workspace and tmp_dir rw via pinned fds, system dirs ro),
 //!   no_new_privs, seccomp, rlimits. As root it drops to `Spec.uid/gid`
-//!   (required) with no groups and no capabilities. Without a net ns, inet
-//!   sockets are denied by seccomp. Host filesystem paths, no private view.
+//!   (required) with no groups and no capabilities; not root but holding
+//!   uid/gid 0 in any real/saved slot is refused. Without a net ns, seccomp
+//!   allows only AF_UNIX sockets, and none at all (socketpair only) unless
+//!   Landlock ABI 6 scopes abstract sockets or `Spec.allow_unix`. Host
+//!   filesystem paths, no private view; no granted path may overlap the
+//!   daemon run dir.
 //! - limits_only: setsid, rlimits, cgroup. NOT a security boundary.
 const std = @import("std");
 const linux = std.os.linux;
@@ -95,6 +99,14 @@ pub const Spec = struct {
     /// Light: extra Landlock read+execute and read/write paths.
     ro_paths: []const []const u8 = &.{},
     rw_paths: []const []const u8 = &.{},
+    /// Daemon run dir (holds its socket). Light: no Landlock path, full: no
+    /// workspace, may contain it or lie inside it. Null = "/run/pelican";
+    /// rootless daemons must pass theirs.
+    run_dir: ?[]const u8 = null,
+    /// Light without a net ns and without Landlock ABI 6: keep AF_UNIX
+    /// sockets (host abstract unix sockets become reachable; reported in
+    /// `Child.reduced.host_abstract_unix`). Default: socket() denied.
+    allow_unix: bool = false,
     /// Absolute cgroup dir to start in; null = inherit.
     cgroup_path: ?[]const u8 = null,
     /// Open cgroup dir fd (O_PATH or O_DIRECTORY); wins over cgroup_path.
@@ -142,9 +154,16 @@ pub const NsSet = packed struct {
 pub const Reduced = struct {
     /// Requested namespaces the kernel refused.
     missing: NsSet = .{},
-    /// `missing.net` and no network wanted: socket(AF_INET, AF_INET6,
-    /// AF_PACKET, AF_NETLINK) fails with EPERM via seccomp instead.
+    /// `missing.net` and no network wanted: seccomp allows socket() and
+    /// socketpair() for AF_UNIX only; every other family fails with EPERM.
     inet_seccomp: bool = false,
+    /// Also socket(AF_UNIX) fails (no net ns, no Landlock ABI 6, no
+    /// `Spec.allow_unix`): host abstract sockets stay out of reach.
+    /// socketpair(AF_UNIX, stream/seqpacket) still works.
+    unix_denied: bool = false,
+    /// `Spec.allow_unix` with no net ns and no ABI 6: host abstract unix
+    /// sockets are reachable from the sandbox.
+    host_abstract_unix: bool = false,
     /// `missing.pid`: Landlock ABI 6 signal scoping blocks signals to
     /// processes outside the sandbox. False = same-uid host processes can be
     /// signalled.
@@ -181,11 +200,14 @@ pub const Child = struct {
     ns_flags: u64 = 0,
     /// What a light launch is missing; empty for full / limits_only.
     reduced: Reduced = .{},
-    /// Trusted launch policy (lives in the launch arena: keep that arena
-    /// alive as long as the Child). Null for a Child not made by launch.
+    /// Trusted launch policy, reference counted (heap, not the caller's
+    /// arena). Every Child from launch/enter holds one reference until
+    /// `release`. Null for a Child not made by launch.
     policy: ?*Policy = null,
-    /// The instance owns the policy fds (closed by `release`); entered
-    /// children share the instance's policy and do not.
+    /// Identity of `policy`: a stale Child never reaches a freed or reused
+    /// policy.
+    policy_id: u64 = 0,
+    /// The instance itself: its `release` also stops new enters.
     owns_policy: bool = false,
 };
 
@@ -206,8 +228,8 @@ pub const Error = error{
 };
 
 /// Spawn `spec.argv` isolated by `spec.rung`. On error, `spec.diag` (if set)
-/// says which step failed and why. `arena` must outlive the Child (it holds
-/// the launch policy).
+/// says which step failed and why. `arena` only holds launch scratch; it
+/// may be freed once launch returns.
 pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     return impl.launch(arena, spec);
 }
@@ -243,13 +265,40 @@ pub fn kill(c: Child) Error!void {
     }
 }
 
-/// Close the pidfd and any parent stdio ends still held in `c`.
+/// Close the pidfd and any parent stdio ends still held in `c`, and drop
+/// its policy reference. For the instance this also refuses later enters;
+/// the policy fds close when the last entered Child is released too. Safe
+/// to race with `enterWith` on the same instance. Call once per Child.
 pub fn release(c: Child) void {
-    if (c.owns_policy) if (c.policy) |p| p.close();
+    impl.unref(c.policy, c.policy_id, c.owns_policy);
     sys.close(c.pidfd);
     if (c.stdin) |fd| sys.close(fd);
     if (c.stdout) |fd| sys.close(fd);
     if (c.stderr) |fd| sys.close(fd);
+}
+
+/// Most `ro_paths` + `rw_paths` per launch (more is InvalidSpec).
+pub const max_paths = impl.max_paths;
+
+/// Fds kept per instance between launch and release, for admission against
+/// RLIMIT_NOFILE (see the doc in launch.zig: + rw_paths, + pipe ends).
+pub fn fdsPerInstance(rung: Rung) usize {
+    return impl.fdsPerInstance(rung);
+}
+
+/// Extra fds one launch/enter needs while it runs.
+pub const launch_fd_peak = impl.launch_fd_peak;
+
+/// Raise the RLIMIT_NOFILE soft limit to the hard limit; returns the new
+/// soft limit. For the daemon at start, before admitting instances.
+pub fn raiseNofile() u64 {
+    var lim: linux.rlimit = undefined;
+    if (!sys.ok(linux.prlimit(0, .NOFILE, null, &lim))) return 0;
+    if (lim.cur < lim.max) {
+        const want: linux.rlimit = .{ .cur = lim.max, .max = lim.max };
+        if (sys.ok(linux.prlimit(0, .NOFILE, &want, null))) return lim.max;
+    }
+    return lim.cur;
 }
 
 pub const sys = @import("sys.zig");
