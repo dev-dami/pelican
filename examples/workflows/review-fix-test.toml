@@ -11,7 +11,8 @@
 # --- event source: GitHub webhooks on 127.0.0.1:8787
 [extensions.github-webhook]
 command = ["/usr/share/pelican/examples/extensions/github-webhook"]
-env = { GITHUB_WEBHOOK_PORT = "8787" }
+# The webhook secret configured on GitHub; keep the file 0600.
+env = { GITHUB_WEBHOOK_PORT = "8787", GITHUB_WEBHOOK_SECRET_FILE = "/etc/pelican/github-webhook.secret" }
 timeout = "2s"
 # What it may emit is granted here; its hello can only narrow it.
 emits = ["github.*"]

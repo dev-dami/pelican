@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # c9: the example portable extensions speak the protocol for real.
 # - echo-logger: handshake, logs every event, answers a command, exits on shutdown.
-# - github-webhook: handshake, POSTs on 127.0.0.1 become github.* emit lines,
-#   bad requests are refused, the listener goes away on shutdown.
+# - github-webhook: refuses to start without a secret; handshake; signed
+#   POSTs on 127.0.0.1 become github.* emit lines; unsigned or badly signed
+#   ones get 401 and emit nothing; the listener goes away on shutdown.
 # The host side (restart, timeouts, hooks) is covered by the Zig unit tests
 # in src/extensions/host_test.zig; this checks the shipped scripts.
 set -euo pipefail
@@ -47,18 +48,29 @@ echo "ok echo-logger"
 
 # ---- github-webhook
 if ! command -v busybox >/dev/null; then echo "skip github-webhook: no busybox"; exit 0; fi
+if ! command -v openssl >/dev/null; then echo "skip github-webhook: no openssl to sign test requests"; exit 0; fi
 port=$((20000 + RANDOM % 20000))
-coproc WH { GITHUB_WEBHOOK_PORT="$port" TMPDIR="$tmp" exec "$ex/github-webhook" 2>"$tmp/webhook.err"; }
+# No secret: it must refuse to run rather than accept unsigned webhooks.
+if echo '{"pelican":1,"type":"hello"}' | GITHUB_WEBHOOK_PORT="$port" TMPDIR="$tmp" timeout 5 "$ex/github-webhook" >"$tmp/nosecret.out" 2>"$tmp/nosecret.err"; then
+  fail "github-webhook started without a secret"
+fi
+grep -q "no secret" "$tmp/nosecret.err" || fail "no clear error without a secret: $(cat "$tmp/nosecret.err")"
+secret='s3cret-6666'
+printf '%s\n' "$secret" > "$tmp/secret"
+chmod 600 "$tmp/secret"
+coproc WH { GITHUB_WEBHOOK_PORT="$port" GITHUB_WEBHOOK_SECRET_FILE="$tmp/secret" TMPDIR="$tmp" exec "$ex/github-webhook" 2>"$tmp/webhook.err"; }
 wpid=$WH_PID
 echo '{"pelican":1,"type":"hello"}' >&"${WH[1]}"
 IFS= read -r -t 5 hello <&"${WH[0]}" || fail "github-webhook: no hello reply"
 [[ "$hello" == *'"emits":["github.*"]'* ]] || fail "bad hello: $hello"
 for _ in $(seq 50); do ss -ltn 2>/dev/null | grep -q "127.0.0.1:$port " && break; sleep 0.1; done
 
-post() { # event body -> HTTP status line
-  local ev="$1" body="$2"
-  printf 'POST /hook HTTP/1.1\r\nHost: localhost\r\nX-GitHub-Event: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s' \
-    "$ev" "${#body}" "$body" | timeout 5 busybox nc 127.0.0.1 "$port" | head -1 | tr -d '\r'
+sign() { printf '%s' "$1" | openssl dgst -sha256 -hmac "$2" | awk '{print "sha256=" $NF}'; }
+post() { # event body [signature header value|-] -> HTTP status line
+  local ev="$1" body="$2" sig="${3:-$(sign "$2" "$secret")}" sh=""
+  [[ "$sig" != "-" ]] && sh="X-Hub-Signature-256: $sig"$'\r\n'
+  printf 'POST /hook HTTP/1.1\r\nHost: localhost\r\nX-GitHub-Event: %s\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s' \
+    "$ev" "$sh" "${#body}" "$body" | timeout 5 busybox nc 127.0.0.1 "$port" | head -1 | tr -d '\r'
 }
 st="$(post pull_request $'{"action":"opened",\n "number":7,"pull_request":{"title":"Fix it"}}')"
 [[ "$st" == "HTTP/1.1 202 Accepted" ]] || fail "POST pull_request: $st"
@@ -68,6 +80,15 @@ st="$(post push '{"ref":"refs/heads/main"}')"
 [[ "$st" == "HTTP/1.1 202 Accepted" ]] || fail "POST push: $st"
 IFS= read -r -t 5 ev <&"${WH[0]}" || fail "no emit for push"
 [[ "$ev" == *'"topic":"github.push"'* ]] || fail "bad emit: $ev"
+# Unauthenticated deliveries: 401 and no emit.
+st="$(post push '{"ref":"x"}' -)"
+[[ "$st" == "HTTP/1.1 401 Unauthorized" ]] || fail "unsigned POST: $st"
+st="$(post push '{"ref":"x"}' "$(sign '{"ref":"x"}' wrong-secret)")"
+[[ "$st" == "HTTP/1.1 401 Unauthorized" ]] || fail "wrongly signed POST: $st"
+st="$(post push '{"ref":"x"}' "$(sign '{"ref":"y"}' "$secret")")"
+[[ "$st" == "HTTP/1.1 401 Unauthorized" ]] || fail "signature of another body: $st"
+st="$(post push '{"ref":"x"}' 'sha1=0000')"
+[[ "$st" == "HTTP/1.1 401 Unauthorized" ]] || fail "non-sha256 signature: $st"
 st="$(post push 'not json')"
 [[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "non-JSON body: $st"
 st="$(printf 'GET / HTTP/1.1\r\n\r\n' | timeout 5 busybox nc 127.0.0.1 "$port" | head -1 | tr -d '\r')"

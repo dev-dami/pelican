@@ -9,18 +9,62 @@
 #
 #   [extensions.github-webhook]
 #   command = ["/path/to/examples/extensions/github-webhook"]
-#   env = { GITHUB_WEBHOOK_PORT = "8787" }
+#   env = { GITHUB_WEBHOOK_PORT = "8787", GITHUB_WEBHOOK_SECRET_FILE = "/etc/pelican/github-webhook.secret" }
+#   emits = ["github.*"]
 #
-# Needs: busybox (nc, head, sed, tr). Loopback only and no signature check:
-# put a TLS proxy that verifies X-Hub-Signature-256 in front of it.
+# Every request must carry X-Hub-Signature-256: sha256=HMAC-SHA256(secret,
+# body), as GitHub sends when the webhook has a secret. Unsigned or badly
+# signed requests get 401 and emit nothing. The secret comes from the file
+# named by GITHUB_WEBHOOK_SECRET_FILE (preferred; keep it 0600) or from
+# GITHUB_WEBHOOK_SECRET. Without one the extension refuses to start.
+#
+# Needs: busybox (nc, head, od, sed, tr, sha256sum, mktemp). Loopback only:
+# put a TLS proxy in front of it for GitHub to reach.
 set -u
 port=${GITHUB_WEBHOOK_PORT:-8787}
-max_body=1048576
+# Stays under the daemon's 1 MiB line cap once wrapped in an emit message.
+max_body=1000000
 lockdir=${TMPDIR:-/tmp}/pelican-github-webhook.$port.lock
+bodyfile=""
 
 reply() { # status text
+  [ -n "$bodyfile" ] && rm -f "$bodyfile"
   printf 'HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1"
   exit 0
+}
+
+# The secret, without a trailing newline. Empty = none configured.
+load_secret() {
+  if [ -n "${GITHUB_WEBHOOK_SECRET_FILE:-}" ]; then
+    cat "$GITHUB_WEBHOOK_SECRET_FILE" 2>/dev/null
+  else
+    printf '%s' "${GITHUB_WEBHOOK_SECRET:-}"
+  fi
+}
+
+# Hex string -> octal escapes for printf, XORing each byte with $2; pads
+# with $2 to $3 bytes (0 = no padding). No forks.
+hex_to_oct() {
+  h=$1 x=$2 n=$3 out='' i=0
+  while [ -n "$h" ] || [ "$i" -lt "$n" ]; do
+    if [ -n "$h" ]; then b=${h%"${h#??}"}; h=${h#??}; else b=00; fi
+    v=$(( 0x$b ^ x ))
+    out="$out\\$((v / 64))$((v / 8 % 8))$((v % 8))"
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+
+sha256_hex() { busybox sha256sum | cut -c1-64; }
+
+# HMAC-SHA256(key = $1, message = file $2) as lowercase hex (RFC 2104).
+hmac_sha256() {
+  khex=$(printf '%s' "$1" | busybox od -An -v -tx1 | tr -d ' \n')
+  [ "${#khex}" -gt 128 ] && khex=$(printf '%s' "$1" | sha256_hex)
+  ipad=$(hex_to_oct "$khex" 54 64)
+  opad=$(hex_to_oct "$khex" 92 64)
+  inner=$({ printf "$ipad"; cat "$2"; } | sha256_hex)
+  { printf "$opad"; printf "$(hex_to_oct "$inner" 0 0)"; } | sha256_hex
 }
 
 # ---- one HTTP connection: stdin/stdout = the socket, fd 3 = the daemon.
@@ -32,7 +76,7 @@ if [ "${1:-}" = "--handle" ]; then
     "POST "*) ;;
     *) reply "405 Method Not Allowed" ;;
   esac
-  len=0 event=""
+  len=0 event="" sig=""
   while IFS= read -r h; do
     h=${h%"$cr"}
     [ -z "$h" ] && break
@@ -42,13 +86,24 @@ if [ "${1:-}" = "--handle" ]; then
     case "$name" in
       content-length) len=$value ;;
       x-github-event) event=$value ;;
+      x-hub-signature-256) sig=$value ;;
     esac
   done
   case "$len" in ''|*[!0-9]*) reply "411 Length Required" ;; esac
   [ "$len" -gt "$max_body" ] && reply "413 Payload Too Large"
   event=$(printf '%s' "$event" | tr -cd 'a-z0-9_')
   [ -n "$event" ] || reply "400 Bad Request"
-  body=$(head -c "$len" | tr -d '\r\n')
+  bodyfile=$(busybox mktemp "${TMPDIR:-/tmp}/pelican-github-webhook.XXXXXX") || reply "503 Service Unavailable"
+  head -c "$len" > "$bodyfile"
+  [ "$(wc -c < "$bodyfile")" -eq "$len" ] || reply "400 Bad Request"
+  # Authenticate before anything else looks at the body.
+  case "$sig" in sha256=*) ;; *) reply "401 Unauthorized" ;; esac
+  secret=$(load_secret)
+  [ -n "$secret" ] || reply "401 Unauthorized"
+  want="sha256=$(hmac_sha256 "$secret" "$bodyfile")"
+  # Compare digests of both strings so the time taken says nothing useful.
+  [ "$(printf '%s' "$want" | sha256_hex)" = "$(printf '%s' "$sig" | sha256_hex)" ] || reply "401 Unauthorized"
+  body=$(tr -d '\r\n' < "$bodyfile")
   case "$body" in
     '{'*'}') ;;
     *) reply "400 Bad Request" ;;
@@ -77,6 +132,10 @@ case "$hello" in
 esac
 if ! command -v busybox >/dev/null 2>&1; then
   echo "github-webhook: busybox not found in PATH" >&2
+  exit 1
+fi
+if [ -z "$(load_secret)" ]; then
+  echo "github-webhook: no secret: set GITHUB_WEBHOOK_SECRET_FILE (or GITHUB_WEBHOOK_SECRET); refusing to accept unsigned webhooks" >&2
   exit 1
 fi
 printf '%s\n' '{"pelican":1,"type":"hello","name":"github-webhook","version":"0.1.0","subscribe":[],"hooks":[],"commands":[],"emits":["github.*"]}'
