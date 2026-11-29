@@ -1,19 +1,208 @@
-//! governor: global memory policy (§3). Reads PSI and usage per instance and
-//! decides limit changes, admissions and evictions. Pure decisions: the
-//! daemon applies them through cgroup and store.
+//! governor: global elastic memory policy and admission scheduler (§3,
+//! [scheduler], [hibernation]). Pure decisions over a `Snapshot`: no kernel,
+//! no I/O. The daemon gathers the snapshot from cgroup/instance/config and
+//! applies the returned `Plan` through cgroup and store.
+//!
+//! Per tick, in order:
+//!   1. idle detection: idle_timeout / hibernate_on_await -> evict
+//!   2. pressure: above the high watermark (or global PSI full spike, or
+//!      guarantees > pool) evict until the low watermark
+//!   3. admission: spawn/resume requests by policy order; may evict idle
+//!      instances (or preempt lower-priority running ones) to make room
+//!   4. suspend: freeze candidates, when configured
+//!   5. elastic split: min guaranteed, weighted fair share of demand,
+//!      leftover lent to busy instances; sum(memory.high) <= pool always
+//!   6. hysteresis: deadband plus a per-instance cooldown on decreases
+//!
+//! Safety rules the core enforces whatever the Policy says: every memory.high
+//! is in [min, max]; sum(min) <= pool and sum(high) <= pool for the resident
+//! set; resident count <= max_active; a running exec is never evicted unless
+//! preemption is on and its priority is lower than the beneficiary's.
 const std = @import("std");
+
+pub const policy = @import("policy.zig");
+pub const sim = @import("sim.zig");
+pub const Policy = policy.Policy;
+
+const MiB: u64 = 1 << 20;
+const GiB: u64 = 1 << 30;
 
 pub const Error = error{ NotImplemented, OutOfMemory };
 
 pub const Budget = struct {
-    /// host.memory minus the runtime reserve.
+    /// Memory for the whole pelican tree: the parent cgroup limit
+    /// ([host].memory). Watermarks are fractions of this.
     memory: u64,
     high_watermark: f64 = 0.85,
     low_watermark: f64 = 0.65,
     max_active: u32 = 64,
+    /// Kept out of the instance pool for the runtime itself. 0 means
+    /// `memory` already excludes it.
+    runtime_reserve: u64 = 0,
+    /// Host CPU cores ([host].cpu). Informational for policies; 0 = unknown.
+    cpu: f64 = 0,
+
+    /// Bytes instances may be guaranteed or given as memory.high.
+    pub fn pool(self: Budget) u64 {
+        return self.memory -| self.runtime_reserve;
+    }
+    pub fn highBytes(self: Budget) u64 {
+        return fracOf(self.memory, std.math.clamp(self.high_watermark, 0, 1));
+    }
+    pub fn lowBytes(self: Budget) u64 {
+        const hi = std.math.clamp(self.high_watermark, 0, 1);
+        return fracOf(self.memory, std.math.clamp(self.low_watermark, 0, hi));
+    }
+};
+
+/// [scheduler] + [hibernation] + [instance].memory_elastic, in governor terms.
+pub const Settings = struct {
+    preemption: bool = true,
+    memory_elastic: bool = true,
+    /// [hibernation].enabled: idle/await evictions on.
+    hibernation: bool = true,
+    idle_timeout_ms: u64 = 15_000,
+    hibernate_on_await: bool = true,
+    /// Freeze idle instances (Suspend level). Off in v0.1.
+    suspend_enabled: bool = false,
+    suspend_after_ms: u64 = 5_000,
+    /// Per instance: no limit decrease within this long of the last change,
+    /// and no pressure/slot eviction within this long of admission.
+    cooldown_ms: u64 = 10_000,
+    /// Instance PSI some avg10 (%) at or above which it counts as busy.
+    busy_psi_some: f32 = 10,
+    /// Global PSI full avg10 (%) at or above which the host counts as over
+    /// the high watermark.
+    evict_psi_full: f32 = 20,
+    /// Ignore limit changes smaller than max(deadband * old, deadband_min).
+    deadband: f64 = 0.05,
+    deadband_min: u64 = 4 * MiB,
+};
+
+pub const Pressure = struct { some_avg10: f32 = 0, full_avg10: f32 = 0 };
+
+pub const State = enum {
+    /// Has a running exec.
+    running,
+    /// Resident, no exec.
+    idle,
+    /// Resident, blocked in `await`.
+    awaiting,
+    /// Resident but frozen (cgroup.freeze).
+    frozen,
+    /// Not resident: session and workspace on disk.
+    evicted,
 };
 
 /// One instance as the governor sees it each tick.
+pub const Instance = struct {
+    id: []const u8,
+    state: State = .idle,
+    memory_current: u64 = 0,
+    memory_peak: u64 = 0,
+    memory_min: u64 = 32 * MiB,
+    memory_default: u64 = 1 * GiB,
+    memory_max: u64 = 4 * GiB,
+    /// memory.high currently applied; 0 = unknown (the governor then uses
+    /// what it last decided).
+    memory_high: u64 = 0,
+    cpu_weight: u32 = 100,
+    priority: i8 = 0,
+    last_active_ms: i64 = 0,
+    /// Waiting on an event (same as state == .awaiting unless running).
+    awaiting: bool = false,
+    psi: Pressure = .{},
+
+    pub fn resident(self: *const Instance) bool {
+        return self.state != .evicted;
+    }
+    pub fn isAwaiting(self: *const Instance) bool {
+        return self.state == .awaiting or (self.awaiting and self.state != .running and self.state != .evicted);
+    }
+    /// Wants more memory than it has.
+    pub fn isBusy(self: *const Instance, s: *const Settings) bool {
+        if (self.state != .running) return false;
+        if (self.psi.some_avg10 >= s.busy_psi_some) return true;
+        return self.memory_high > 0 and self.memory_current >= self.memory_high - self.memory_high / 10;
+    }
+};
+
+pub const RequestKind = enum { spawn, @"resume" };
+
+/// A spawn or resume waiting to become resident.
+pub const Request = struct {
+    id: []const u8,
+    kind: RequestKind = .spawn,
+    memory_min: u64 = 32 * MiB,
+    memory_default: u64 = 1 * GiB,
+    memory_max: u64 = 4 * GiB,
+    cpu_weight: u32 = 100,
+    priority: i8 = 0,
+    arrived_ms: i64 = 0,
+};
+
+pub const Snapshot = struct {
+    now_ms: i64,
+    budget: Budget,
+    settings: Settings = .{},
+    instances: []const Instance,
+    requests: []const Request = &.{},
+    /// Global (base cgroup) PSI.
+    psi: Pressure = .{},
+    /// memory.current of the pelican base cgroup; 0 = unknown (then the sum
+    /// of instance memory.current plus the runtime reserve is used).
+    base_memory_current: u64 = 0,
+};
+
+pub const Limit = struct { id: []const u8, high: u64, max: u64 };
+pub const EvictReason = enum { idle_timeout, awaiting, pressure, budget, slot, preempted };
+pub const Evict = struct { id: []const u8, reason: EvictReason, freed: u64 };
+pub const Admit = struct { id: []const u8, kind: RequestKind, high: u64, max: u64 };
+pub const QueueReason = enum { max_active, memory, behind };
+pub const Queued = struct { id: []const u8, kind: RequestKind, reason: QueueReason };
+
+pub const Plan = struct {
+    limits: []const Limit = &.{},
+    admit: []const Admit = &.{},
+    queue: []const Queued = &.{},
+    evict: []const Evict = &.{},
+    freeze: []const []const u8 = &.{},
+    /// Projected numbers after the plan is applied.
+    pool: u64 = 0,
+    used_before: u64 = 0,
+    used_after: u64 = 0,
+    /// sum(memory_min) of the resulting resident set.
+    guaranteed: u64 = 0,
+    /// sum(memory.high) of the resulting resident set.
+    allocated: u64 = 0,
+    active: u32 = 0,
+    /// Running execs that may not be evicted hold guarantees above the pool;
+    /// their memory.high was scaled below memory_min to keep the budget.
+    overcommitted: bool = false,
+
+    pub fn decisionCount(self: Plan) usize {
+        return self.limits.len + self.admit.len + self.queue.len + self.evict.len + self.freeze.len;
+    }
+};
+
+/// Instances that can be active at once (§3): (budget - reserve) / avg.
+/// capacity(6 GiB, 256 MiB, 128 MiB) == 23.
+pub fn capacity(budget: u64, avg_active_mem: u64, runtime_reserve: u64) u64 {
+    if (avg_active_mem == 0) return 0;
+    return (budget -| runtime_reserve) / avg_active_mem;
+}
+
+/// Legacy flat view of a plan (kept for the original `tick` signature).
+pub const Decision = union(enum) {
+    set_memory_high: struct { id: []const u8, bytes: u64 },
+    set_memory_max: struct { id: []const u8, bytes: u64 },
+    evict: []const u8,
+    admit: []const u8,
+    queue: []const u8,
+    freeze: []const u8,
+};
+
+/// Legacy per-instance input for `tick`. Prefer `Instance` + `plan`.
 pub const Sample = struct {
     id: []const u8,
     memory_current: u64,
@@ -23,42 +212,564 @@ pub const Sample = struct {
     idle_ms: u64 = 0,
 };
 
-pub const Decision = union(enum) {
-    set_memory_high: struct { id: []const u8, bytes: u64 },
-    evict: []const u8,
-    admit: []const u8,
+const Memo = struct {
+    gen: u64 = 0,
+    high: u64 = 0,
+    limit_ms: ?i64 = null,
+    admit_ms: ?i64 = null,
 };
+const MemoMap = std.StringHashMapUnmanaged(Memo);
 
 pub const Governor = struct {
     budget: Budget,
+    settings: Settings = .{},
+    policy: Policy = policy.fair_share,
+    /// Owns the hysteresis memo. null = stateless (no cooldowns).
+    gpa: ?std.mem.Allocator = null,
+    memo: MemoMap = .empty,
+    gen: u64 = 0,
 
+    /// Stateless governor: deadband only, no cooldown memory.
     pub fn init(budget: Budget) Governor {
         return .{ .budget = budget };
     }
 
-    /// Decisions for this tick, allocated in `arena`. Stub.
-    pub fn tick(self: *Governor, arena: std.mem.Allocator, samples: []const Sample) Error![]const Decision {
-        _ = self;
-        _ = arena;
-        _ = samples;
-        return error.NotImplemented;
+    /// Stateful governor with hysteresis. Memory is bounded by the number of
+    /// instances seen in the latest tick. Call `deinit`.
+    pub fn initAlloc(gpa: std.mem.Allocator, budget: Budget, settings: Settings, pol: Policy) Governor {
+        return .{ .budget = budget, .settings = settings, .policy = pol, .gpa = gpa };
     }
 
-    /// May a new instance of `want` bytes start now? Stub.
+    pub fn deinit(self: *Governor) void {
+        if (self.gpa) |gpa| {
+            var it = self.memo.keyIterator();
+            while (it.next()) |k| gpa.free(k.*);
+            self.memo.deinit(gpa);
+        }
+        self.memo = .empty;
+    }
+
+    /// Decisions for `snap`, allocated in `arena`. Uses snap.budget and
+    /// snap.settings (so a config change takes effect on the next tick) and
+    /// updates `self.budget`/`self.settings` to match.
+    pub fn plan(self: *Governor, arena: std.mem.Allocator, snap: Snapshot) Error!Plan {
+        self.budget = snap.budget;
+        self.settings = snap.settings;
+        self.gen +%= 1;
+        const memo: ?*MemoMap = if (self.gpa != null) &self.memo else null;
+        const p = try planImpl(arena, snap, &self.policy, memo);
+        if (self.gpa) |gpa| try self.remember(gpa, snap, p);
+        return p;
+    }
+
+    fn remember(self: *Governor, gpa: std.mem.Allocator, snap: Snapshot, p: Plan) Error!void {
+        for (snap.instances) |*inst| (try self.memoFor(gpa, inst.id)).gen = self.gen;
+        for (p.limits) |l| {
+            const m = try self.memoFor(gpa, l.id);
+            m.high = l.high;
+            m.limit_ms = snap.now_ms;
+            m.gen = self.gen;
+        }
+        for (p.admit) |a| {
+            const m = try self.memoFor(gpa, a.id);
+            m.admit_ms = snap.now_ms;
+            m.gen = self.gen;
+        }
+        for (p.evict) |e| {
+            const m = try self.memoFor(gpa, e.id);
+            m.high = 0;
+            m.limit_ms = null;
+        }
+        // Prune ids not seen this tick: memory stays bounded.
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(gpa);
+        var it = self.memo.iterator();
+        while (it.next()) |e| if (e.value_ptr.gen != self.gen) try stale.append(gpa, e.key_ptr.*);
+        for (stale.items) |k| {
+            _ = self.memo.remove(k);
+            gpa.free(k);
+        }
+    }
+
+    fn memoFor(self: *Governor, gpa: std.mem.Allocator, id: []const u8) Error!*Memo {
+        const gop = try self.memo.getOrPut(gpa, id);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = gpa.dupe(u8, id) catch |err| {
+                self.memo.removeByPtr(gop.key_ptr);
+                return err;
+            };
+            gop.value_ptr.* = .{};
+        }
+        return gop.value_ptr;
+    }
+
+    /// Legacy: decisions for `samples` (no requests) as a flat list.
+    /// idle_ms == 0 means running.
+    pub fn tick(self: *Governor, arena: std.mem.Allocator, samples: []const Sample) Error![]const Decision {
+        const insts = try arena.alloc(Instance, samples.len);
+        for (samples, insts) |s, *i| i.* = .{
+            .id = s.id,
+            .state = if (s.idle_ms == 0) .running else .idle,
+            .memory_current = s.memory_current,
+            .memory_peak = s.memory_current,
+            .memory_default = @min(s.memory_max, 1 * GiB),
+            .memory_min = @min(s.memory_max, 32 * MiB),
+            .memory_max = s.memory_max,
+            .priority = s.priority,
+            .last_active_ms = -@as(i64, @intCast(@min(s.idle_ms, std.math.maxInt(i63)))),
+            .psi = .{ .some_avg10 = s.psi_some_avg10 },
+        };
+        const p = try self.plan(arena, .{ .now_ms = 0, .budget = self.budget, .settings = self.settings, .instances = insts });
+        var out: std.ArrayList(Decision) = .empty;
+        for (p.evict) |e| try out.append(arena, .{ .evict = e.id });
+        for (p.freeze) |id| try out.append(arena, .{ .freeze = id });
+        for (p.limits) |l| {
+            try out.append(arena, .{ .set_memory_high = .{ .id = l.id, .bytes = l.high } });
+            try out.append(arena, .{ .set_memory_max = .{ .id = l.id, .bytes = l.max } });
+        }
+        return out.items;
+    }
+
+    /// Legacy: may a new instance of `want` bytes start now without evicting
+    /// anything? (Below max_active, and usage + want under the high watermark.)
     pub fn canAdmit(self: *const Governor, want: u64, samples: []const Sample) Error!bool {
-        _ = self;
-        _ = want;
-        _ = samples;
-        return error.NotImplemented;
+        if (samples.len >= self.budget.max_active) return false;
+        var used: u64 = self.budget.runtime_reserve;
+        for (samples) |s| used +|= s.memory_current;
+        return used +| want <= self.budget.highBytes();
     }
 };
 
-test "governor keeps budget; tick is a stub" {
-    var g = Governor.init(.{ .memory = 1 << 30 });
-    try std.testing.expectEqual(@as(u64, 1 << 30), g.budget.memory);
-    try std.testing.expectError(error.NotImplemented, g.tick(std.testing.allocator, &.{}));
+// ---------------------------------------------------------------- core
+
+fn fracOf(x: u64, f: f64) u64 {
+    const v = @as(f64, @floatFromInt(x)) * f;
+    if (v <= 0) return 0;
+    if (v >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
+    return @intFromFloat(v);
+}
+
+/// Sanitized [min, default, max].
+const Bounds = struct {
+    min: u64,
+    def: u64,
+    max: u64,
+    fn of(min: u64, def: u64, max: u64) Bounds {
+        const mx = @max(max, min);
+        return .{ .min = min, .def = std.math.clamp(def, min, mx), .max = mx };
+    }
+};
+
+const Work = struct {
+    inst: *const Instance,
+    b: Bounds,
+    evict: ?EvictReason = null,
+    protected: bool = false,
+    prev_high: u64 = 0,
+    limit_ms: ?i64 = null,
+};
+
+const Ctx = struct {
+    snap: *const Snapshot,
+    pol: *const Policy,
+};
+
+fn evictLess(c: Ctx, a: *Work, b: *Work) bool {
+    return c.pol.evictBefore(c.pol.ctx, a.inst, b.inst, c.snap.now_ms);
+}
+fn runLess(c: Ctx, a: *Work, b: *Work) bool {
+    if (a.inst.priority != b.inst.priority) return a.inst.priority < b.inst.priority;
+    return c.pol.evictBefore(c.pol.ctx, a.inst, b.inst, c.snap.now_ms);
+}
+fn admitLess(c: Ctx, a: Request, b: Request) bool {
+    return c.pol.admitBefore(c.pol.ctx, &a, &b);
+}
+
+/// Eviction candidates in order, consumed by cursors.
+const Cands = struct {
+    passive: []*Work,
+    running: []*Work,
+    pi: usize = 0,
+    ri: usize = 0,
+};
+
+/// Running-tier gate: preemption on and strictly lower priority.
+fn mayPreempt(s: *const Settings, w: *const Work, beneficiary: i32) bool {
+    return s.preemption and @as(i32, w.inst.priority) < beneficiary;
+}
+
+const Acct = struct {
+    used: u64,
+    guaranteed: u64,
+    active: u32,
+};
+
+fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: ?*MemoMap) Error!Plan {
+    const s = &snap.settings;
+    const bud = snap.budget;
+    const pool = bud.pool();
+    const high_b = bud.highBytes();
+    const low_b = bud.lowBytes();
+    const now = snap.now_ms;
+    const c: Ctx = .{ .snap = &snap, .pol = pol };
+
+    var evicts: std.ArrayList(Evict) = .empty;
+    var admits: std.ArrayList(Admit) = .empty;
+    var queued: std.ArrayList(Queued) = .empty;
+    var freezes: std.ArrayList([]const u8) = .empty;
+
+    // Resident set and accounting.
+    var works: std.ArrayList(Work) = .empty;
+    try works.ensureTotalCapacity(arena, snap.instances.len);
+    var acct: Acct = .{ .used = bud.runtime_reserve, .guaranteed = 0, .active = 0 };
+    var top_running: i32 = std.math.minInt(i32);
+    for (snap.instances) |*inst| {
+        if (!inst.resident()) continue;
+        var w: Work = .{ .inst = inst, .b = Bounds.of(inst.memory_min, inst.memory_default, inst.memory_max), .prev_high = inst.memory_high };
+        if (memo) |m| if (m.get(inst.id)) |mm| {
+            if (w.prev_high == 0) w.prev_high = mm.high;
+            w.limit_ms = mm.limit_ms;
+            if (mm.admit_ms) |t| w.protected = now - t < @as(i64, @intCast(s.cooldown_ms));
+        };
+        acct.used +|= inst.memory_current;
+        acct.guaranteed +|= w.b.min;
+        acct.active += 1;
+        if (inst.state == .running) top_running = @max(top_running, inst.priority);
+        works.appendAssumeCapacity(w);
+    }
+    acct.used = @max(acct.used, snap.base_memory_current);
+    const used_before = acct.used;
+
+    const doEvict = struct {
+        fn f(a: std.mem.Allocator, list: *std.ArrayList(Evict), ac: *Acct, w: *Work, why: EvictReason) Error!void {
+            w.evict = why;
+            ac.used -|= w.inst.memory_current;
+            ac.guaranteed -|= w.b.min;
+            ac.active -|= 1;
+            try list.append(a, .{ .id = w.inst.id, .reason = why, .freed = w.inst.memory_current });
+        }
+    }.f;
+
+    // 1. Idle detection.
+    if (s.hibernation) for (works.items) |*w| {
+        if (w.protected or w.inst.state == .running) continue;
+        if (w.inst.isAwaiting()) {
+            if (s.hibernate_on_await) try doEvict(arena, &evicts, &acct, w, .awaiting);
+        } else if (now - w.inst.last_active_ms >= @as(i64, @intCast(s.idle_timeout_ms))) {
+            try doEvict(arena, &evicts, &acct, w, .idle_timeout);
+        }
+    };
+
+    // Candidate lists.
+    var passive: std.ArrayList(*Work) = .empty;
+    var running: std.ArrayList(*Work) = .empty;
+    for (works.items) |*w| {
+        if (w.evict != null) continue;
+        if (w.inst.state == .running) try running.append(arena, w) else try passive.append(arena, w);
+    }
+    std.mem.sort(*Work, passive.items, c, evictLess);
+    std.mem.sort(*Work, running.items, c, runLess);
+    var cands: Cands = .{ .passive = passive.items, .running = running.items };
+
+    // 2. Pressure / budget.
+    var top_req: i32 = std.math.minInt(i32);
+    for (snap.requests) |r| top_req = @max(top_req, r.priority);
+    const beneficiary = @max(top_req, top_running);
+    {
+        const psi_spike = snap.psi.full_avg10 >= s.evict_psi_full;
+        var target = low_b;
+        if (psi_spike and acct.used <= low_b) target = acct.used -| 1; // shed one
+        if (acct.used > high_b or psi_spike or acct.guaranteed > pool) {
+            // Pass 0 honours cooldown protection; pass 1 only for hard limits.
+            var pass: u8 = 0;
+            while (pass < 2) : (pass += 1) {
+                var i: usize = 0;
+                while (i < cands.passive.len and (acct.used > target or acct.guaranteed > pool)) : (i += 1) {
+                    const w = cands.passive[i];
+                    if (w.evict != null or (pass == 0 and w.protected)) continue;
+                    try doEvict(arena, &evicts, &acct, w, if (acct.guaranteed > pool) .budget else .pressure);
+                }
+                i = 0;
+                while (i < cands.running.len and (acct.used > target or acct.guaranteed > pool)) : (i += 1) {
+                    const w = cands.running[i];
+                    if (w.evict != null or (pass == 0 and w.protected)) continue;
+                    if (!mayPreempt(s, w, beneficiary)) break; // sorted by priority
+                    try doEvict(arena, &evicts, &acct, w, .preempted);
+                }
+                const hard = acct.guaranteed > pool or acct.used > bud.memory;
+                if (!hard) break;
+            }
+        }
+    }
+
+    // 3. Admission.
+    const reqs = try arena.dupe(Request, snap.requests);
+    std.mem.sort(Request, reqs, c, admitLess);
+    var admit_bounds: std.ArrayList(struct { r: *const Request, b: Bounds }) = .empty;
+    var blocked = false;
+    var picks: std.ArrayList(*Work) = .empty;
+    for (reqs) |*r| {
+        if (blocked) {
+            try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .behind });
+            continue;
+        }
+        const rb = Bounds.of(r.memory_min, r.memory_default, r.memory_max);
+        const want = rb.def;
+        // Plan the evictions needed, commit only if they suffice.
+        picks.clearRetainingCapacity();
+        var sim_used = acct.used;
+        var sim_g = acct.guaranteed;
+        var sim_active = acct.active;
+        var pi = cands.pi;
+        var ri = cands.ri;
+        const fits = struct {
+            fn f(u: u64, g: u64, a: u32, wnt: u64, rmin: u64, hb: u64, pl: u64, ma: u32) bool {
+                return a < ma and u +| wnt <= hb and g +| rmin <= pl;
+            }
+        }.f;
+        while (!fits(sim_used, sim_g, sim_active, want, rb.min, high_b, pool, bud.max_active)) {
+            var pick: ?*Work = null;
+            while (pi < cands.passive.len) : (pi += 1) {
+                const w = cands.passive[pi];
+                if (w.evict == null and !w.protected) {
+                    pick = w;
+                    pi += 1;
+                    break;
+                }
+            }
+            if (pick == null) while (ri < cands.running.len) : (ri += 1) {
+                const w = cands.running[ri];
+                if (w.evict != null or w.protected) continue;
+                if (mayPreempt(s, w, r.priority)) {
+                    pick = w;
+                    ri += 1;
+                }
+                break;
+            };
+            const w = pick orelse break;
+            try picks.append(arena, w);
+            sim_used -|= w.inst.memory_current;
+            sim_g -|= w.b.min;
+            sim_active -|= 1;
+        }
+        if (fits(sim_used, sim_g, sim_active, want, rb.min, high_b, pool, bud.max_active)) {
+            const slot_short = acct.active >= bud.max_active;
+            for (picks.items) |w| {
+                const why: EvictReason = if (w.inst.state == .running) .preempted else if (slot_short) .slot else .pressure;
+                try doEvict(arena, &evicts, &acct, w, why);
+            }
+            cands.pi = pi;
+            cands.ri = ri;
+            acct.used +|= want;
+            acct.guaranteed +|= rb.min;
+            acct.active += 1;
+            try admit_bounds.append(arena, .{ .r = r, .b = rb });
+        } else {
+            const reason: QueueReason = if (sim_active >= bud.max_active) .max_active else .memory;
+            try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = reason });
+            blocked = true;
+        }
+    }
+
+    // 4. Suspend.
+    if (s.suspend_enabled) for (works.items) |*w| {
+        if (w.evict != null or w.inst.state != .idle or w.inst.isAwaiting()) continue;
+        if (now - w.inst.last_active_ms >= @as(i64, @intCast(s.suspend_after_ms))) try freezes.append(arena, w.inst.id);
+    };
+
+    // 5. Elastic split over survivors + admitted.
+    var n: usize = admit_bounds.items.len;
+    for (works.items) |*w| {
+        if (w.evict == null) n += 1;
+    }
+    const A = struct { id: []const u8, b: Bounds, want: u64, weight: u64, busy: bool, alloc: u64 = 0, prev: u64 = 0, limit_ms: ?i64 = null, admitted: bool = false };
+    const items = try arena.alloc(A, n);
+    {
+        var k: usize = 0;
+        for (works.items) |*w| {
+            if (w.evict != null) continue;
+            const d = if (s.memory_elastic) pol.demand(pol.ctx, w.inst, s) else w.b.def;
+            items[k] = .{ .id = w.inst.id, .b = w.b, .want = std.math.clamp(d, w.b.min, w.b.max), .weight = @max(1, pol.weight(pol.ctx, w.inst)), .busy = s.memory_elastic and w.inst.isBusy(s), .prev = w.prev_high, .limit_ms = w.limit_ms };
+            k += 1;
+        }
+        for (admit_bounds.items) |ab| {
+            const as_inst: Instance = .{ .id = ab.r.id, .state = .running, .memory_min = ab.b.min, .memory_default = ab.b.def, .memory_max = ab.b.max, .cpu_weight = ab.r.cpu_weight, .priority = ab.r.priority };
+            items[k] = .{ .id = ab.r.id, .b = ab.b, .want = ab.b.def, .weight = @max(1, pol.weight(pol.ctx, &as_inst)), .busy = false, .admitted = true };
+            k += 1;
+        }
+    }
+    var guaranteed: u64 = 0;
+    for (items) |*it| guaranteed +|= it.b.min;
+    // Only possible when unevictable running execs alone exceed the pool:
+    // the budget wins, guarantees are scaled down and the plan is flagged.
+    const overcommitted = guaranteed > pool;
+    for (items) |*it| {
+        it.alloc = if (overcommitted) @intCast(@as(u128, it.b.min) * pool / guaranteed) else it.b.min;
+    }
+    if (overcommitted) for (items) |*it| {
+        it.b.min = it.alloc;
+        it.want = @max(it.want, it.alloc);
+    };
+    guaranteed = 0;
+    for (items) |it| guaranteed += it.b.min;
+    var remaining = pool -| guaranteed;
+    {
+        const caps = try arena.alloc(u64, n);
+        const ws = try arena.alloc(u64, n);
+        const got = try arena.alloc(u64, n);
+        for (items, caps, ws) |it, *cp, *wt| {
+            cp.* = it.want - it.b.min;
+            wt.* = it.weight;
+        }
+        remaining -= try waterFill(arena, remaining, caps, ws, got);
+        for (items, got) |*it, g| it.alloc += g;
+        if (s.memory_elastic and remaining > 0) {
+            // Lend leftover headroom to busy instances, up to their max.
+            for (items, caps) |it, *cp| cp.* = if (it.busy) it.b.max - it.alloc else 0;
+            remaining -= try waterFill(arena, remaining, caps, ws, got);
+            for (items, got) |*it, g| it.alloc += g;
+        }
+    }
+
+    // 6. Hysteresis: keep the old value inside the deadband, and keep old
+    // values during cooldown for decreases while the total still fits.
+    var limits: std.ArrayList(Limit) = .empty;
+    {
+        var total: u64 = 0;
+        const final = try arena.alloc(u64, n);
+        for (items, final) |it, *f| {
+            f.* = it.alloc;
+            const prev = it.prev;
+            if (prev == 0 or prev < it.b.min or prev > it.b.max) {
+                total += f.*;
+                continue;
+            }
+            const band = @max(fracOf(prev, s.deadband), s.deadband_min);
+            const delta = if (prev > it.alloc) prev - it.alloc else it.alloc - prev;
+            if (prev <= it.alloc) {
+                // Increase: skip if small. Busy instances bypass cooldown.
+                const cooling = !it.busy and inCooldown(it.limit_ms, now, s.cooldown_ms);
+                if (delta <= band or cooling) f.* = prev;
+            }
+            total += f.*;
+        }
+        var slack = pool -| total;
+        for (items, final) |it, *f| {
+            const prev = it.prev;
+            if (prev == 0 or prev < it.b.min or prev > it.b.max or prev <= f.*) continue;
+            const band = @max(fracOf(prev, s.deadband), s.deadband_min);
+            const delta = prev - f.*;
+            if ((delta <= band or inCooldown(it.limit_ms, now, s.cooldown_ms)) and delta <= slack) {
+                slack -= delta;
+                f.* = prev;
+            }
+        }
+        var allocated: u64 = 0;
+        for (items, final) |it, f| {
+            allocated += f;
+            if (it.admitted) continue;
+            if (f != it.prev) try limits.append(arena, .{ .id = it.id, .high = f, .max = @max(f, @min(it.b.max, pool)) });
+        }
+        for (admit_bounds.items) |ab| {
+            for (items, final) |it, f| if (it.admitted and it.id.ptr == ab.r.id.ptr) {
+                try admits.append(arena, .{ .id = ab.r.id, .kind = ab.r.kind, .high = f, .max = @max(f, @min(ab.b.max, pool)) });
+                break;
+            };
+        }
+        return .{
+            .limits = limits.items,
+            .admit = admits.items,
+            .queue = queued.items,
+            .evict = evicts.items,
+            .freeze = freezes.items,
+            .pool = pool,
+            .used_before = used_before,
+            .used_after = acct.used,
+            .guaranteed = guaranteed,
+            .allocated = allocated,
+            .active = acct.active,
+            .overcommitted = overcommitted,
+        };
+    }
+}
+
+fn inCooldown(t: ?i64, now: i64, cooldown_ms: u64) bool {
+    const last = t orelse return false;
+    return now - last < @as(i64, @intCast(@min(cooldown_ms, std.math.maxInt(i63))));
+}
+
+/// Weighted max-min fair split of `total` with per-item caps. Writes each
+/// share to `out`; returns bytes handed out (<= total, <= sum(caps)).
+fn waterFill(arena: std.mem.Allocator, total: u64, caps: []const u64, weights: []const u64, out: []u64) Error!u64 {
+    @memset(out, 0);
+    const idx = try arena.alloc(u32, caps.len);
+    var m: usize = 0;
+    var wsum: u128 = 0;
+    for (caps, 0..) |cp, i| if (cp > 0) {
+        idx[m] = @intCast(i);
+        m += 1;
+        wsum += weights[i];
+    };
+    const order = idx[0..m];
+    const Cmp = struct {
+        caps: []const u64,
+        ws: []const u64,
+        fn less(self: @This(), a: u32, b: u32) bool {
+            // caps[a]/ws[a] < caps[b]/ws[b]
+            return @as(u128, self.caps[a]) * self.ws[b] < @as(u128, self.caps[b]) * self.ws[a];
+        }
+    };
+    std.mem.sort(u32, order, Cmp{ .caps = caps, .ws = weights }, Cmp.less);
+    var rem: u64 = total;
+    var given: u64 = 0;
+    for (order, 0..) |i, pos| {
+        if (wsum == 0 or rem == 0) break;
+        const share: u64 = @intCast(@as(u128, rem) * weights[i] / wsum);
+        if (caps[i] <= share) {
+            out[i] = caps[i];
+            rem -= caps[i];
+            given += caps[i];
+            wsum -= weights[i];
+        } else {
+            // Nobody left is capped: split proportionally and stop.
+            const ws_left = wsum;
+            const rem_left = rem;
+            for (order[pos..]) |j| {
+                const sh: u64 = @intCast(@as(u128, rem_left) * weights[j] / ws_left);
+                out[j] = @min(sh, caps[j]);
+                rem -= out[j];
+                given += out[j];
+            }
+            break;
+        }
+    }
+    return given;
 }
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("governor_test.zig");
+}
+
+test "capacity reproduces the §3 worked example" {
+    try std.testing.expectEqual(@as(u64, 23), capacity(6 * GiB, 256 * MiB, 128 * MiB));
+    try std.testing.expectEqual(@as(u64, 0), capacity(6 * GiB, 0, 0));
+    try std.testing.expectEqual(@as(u64, 0), capacity(64 * MiB, 256 * MiB, 128 * MiB));
+}
+
+test "waterFill: weighted, capped, never over total" {
+    const a = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    var out: [3]u64 = undefined;
+    // caps 10, 100, 100; weights 1,1,2; total 100 -> 10, 30, 60
+    const g = try waterFill(arena.allocator(), 100, &.{ 10, 100, 100 }, &.{ 1, 1, 2 }, &out);
+    try std.testing.expectEqual(@as(u64, 10), out[0]);
+    try std.testing.expectEqual(@as(u64, 30), out[1]);
+    try std.testing.expectEqual(@as(u64, 60), out[2]);
+    try std.testing.expectEqual(@as(u64, 100), g);
+    // total more than caps -> exactly caps
+    const g2 = try waterFill(arena.allocator(), 1000, &.{ 10, 0, 20 }, &.{ 1, 1, 1 }, &out);
+    try std.testing.expectEqual(@as(u64, 30), g2);
+    try std.testing.expectEqual(@as(u64, 0), out[1]);
 }
