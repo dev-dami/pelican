@@ -1,6 +1,6 @@
 # Pelican Core
 
-> Codename: **Project Sail**. Pre-alpha: design only, no code yet.
+> Codename: **Project Sail**. Pre-alpha: working daemon and CLI, not yet tagged for release.
 
 **Pelican Core is a minimal, extensible execution runtime for AI coding agents, written in Zig.** It turns ordinary Linux servers into elastic pools of persistent, isolated coding environments, with event-driven scheduling, dynamic resource allocation and automatic hibernation. You define how your instances behave. Pelican Core decides when and where they run.
 
@@ -55,4 +55,8 @@ v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock a
 
 ## Status
 
-Design phase. Open questions: license, minimum kernel, Zig version pin, and whether the daemon runs rootless.
+Pre-alpha, heading for `v0.1.0-alpha.1`. One static binary (about 1 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
+
+Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`, `hibernate`/`resume`, `destroy`, `list`/`status`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
+
+Known open issues before the first tag are tracked by the maintainers; install steps are in [docs/INSTALL.md](docs/INSTALL.md). Open questions: license and release URL.
