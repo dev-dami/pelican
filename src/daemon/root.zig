@@ -18,6 +18,8 @@ pub const server = @import("server.zig");
 pub const modules = @import("modules.zig");
 pub const fsx = @import("fsx.zig");
 pub const rundir = @import("rundir.zig");
+pub const hostexec = @import("hostexec.zig");
+pub const cg = @import("cg.zig");
 
 pub const Options = struct {
     /// Override config dir (default: platform paths).
@@ -27,11 +29,15 @@ pub const Options = struct {
     foreground: bool = true,
     data_dir: ?[]const u8 = null,
     run_dir: ?[]const u8 = null,
+    /// Settings not (yet) in the config file; see modules.Settings.
+    settings: modules.Settings = .{},
 };
 
 pub const Error = error{ NotImplemented, AlreadyRunning, OutOfMemory };
 
 pub const pid_file = "pelican.pid";
+/// How long the starting command waits for the forked daemon to listen.
+pub const ready_timeout_ms: i64 = 10_000;
 pub const log_file = "pelican.log";
 
 /// Resolved daemon paths: flags > env (PELICAN_CONFIG_DIR, PELICAN_DATA_DIR,
@@ -74,13 +80,18 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     const a = ctx.arena;
     const paths = try resolve(a, ctx.env, opts);
     const mode = platform.detectMode();
+    // Nothing is created before this: without openat2 the workspace cannot
+    // be confined, so the daemon refuses to start.
+    fsx.probeOpenat2() catch |e| {
+        if (e == error.KernelTooOld) ctx.err.print("pelican daemon: {s}\n", .{fsx.kernel_too_old_msg}) catch {};
+        return e;
+    };
     var why: []const u8 = "";
     const dfd = rundir.openRunDir(ctx.io, paths.run_dir, if (mode == .root) 0o755 else 0o700, &why) catch |e| {
         ctx.err.print("pelican daemon: run dir {s}: {s} ({s})\n", .{ paths.run_dir, why, @errorName(e) }) catch {};
         return e;
     };
     defer _ = linux.close(dfd);
-    try makeDir(ctx.io, paths.data_dir, 0o700);
 
     // The lock decides who owns the run dir; taken before the socket is touched.
     const lock_fd = rundir.lock(dfd) catch |e| {
@@ -100,7 +111,7 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         _ = linux.close(ready_fd);
     };
     if (!opts.foreground) {
-        if (try daemonize(ctx, paths, &ready_fd)) return; // parent: child is up
+        if (try daemonize(ctx, paths, dfd, &ready_fd)) return; // parent: child is up
     }
 
     // Signals go through a signalfd; the default actions must not fire.
@@ -115,7 +126,7 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     defer _ = linux.close(sfd);
 
     // Wiring: config -> cgroup base -> registry/journal replay -> governor -> actions.
-    const mods = try modules.Modules.init(ctx.gpa, ctx.io, paths, mode, ctx.err);
+    const mods = try modules.Modules.init(ctx.gpa, ctx.io, paths, mode, ctx.err, opts.settings);
     defer mods.deinit();
 
     // Socket: 0660 + group pelican (root, if the group exists) or 0600.
@@ -132,6 +143,8 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     const bound = rundir.bindSocket(dfd, sock_mode, sock_gid) catch |e| {
         if (e == error.SocketPathTaken)
             ctx.err.print("pelican daemon: {s} exists and is not a socket; refusing to replace it\n", .{paths.socket}) catch {};
+        if (e == error.AlreadyRunning)
+            ctx.err.print("pelican daemon: another daemon is running (it answers on {s}); not replacing its socket\n", .{paths.socket}) catch {};
         return e;
     };
     defer {
@@ -158,16 +171,6 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     try srv.run();
 }
 
-fn makeDir(io: std.Io, path: []const u8, mode: u32) !void {
-    std.Io.Dir.cwd().createDirPath(io, path) catch |e| {
-        std.debug.print("pelican daemon: cannot create {s}: {s}\n", .{ path, @errorName(e) });
-        return e;
-    };
-    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return;
-    _ = linux.chmod(z, mode);
-}
-
 fn sockAddr(path: []const u8) !linux.sockaddr.un {
     var addr: linux.sockaddr.un = .{ .path = @splat(0) };
     if (path.len >= addr.path.len) return error.SocketPathTooLong;
@@ -192,7 +195,7 @@ pub fn connectUnix(path: []const u8) !i32 {
 /// Fork into the background. Returns true in the parent once the child
 /// reports (through a pipe) that it is listening; false in the child, which
 /// carries on with `ready_fd` set to the pipe's write end.
-fn daemonize(ctx: *Ctx, paths: modules.Paths, ready_fd: *i32) !bool {
+fn daemonize(ctx: *Ctx, paths: modules.Paths, run_fd: i32, ready_fd: *i32) !bool {
     const logp = try std.fs.path.join(ctx.arena, &.{ paths.run_dir, log_file });
     var fds: [2]i32 = undefined;
     if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
@@ -206,22 +209,23 @@ fn daemonize(ctx: *Ctx, paths: modules.Paths, ready_fd: *i32) !bool {
         _ = linux.close(fds[0]);
         ready_fd.* = fds[1];
         _ = linux.setsid();
-        var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-        const z = try std.fmt.bufPrintZ(&buf, "{s}", .{logp});
-        const lf = linux.open(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
+        // The log is opened relative to the pinned run dir fd (no path walk).
+        const lf = rundir.openLog(run_fd, log_file) catch |e| {
+            ctx.err.print("pelican daemon: log {s}: not a regular file we own ({s})\n", .{ logp, @errorName(e) }) catch {};
+            return e;
+        };
         const nul = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
         if (linux.errno(nul) == .SUCCESS) _ = linux.dup2(@intCast(nul), 0);
-        if (linux.errno(lf) == .SUCCESS) {
-            _ = linux.dup2(@intCast(lf), 1);
-            _ = linux.dup2(@intCast(lf), 2);
-        }
+        _ = linux.dup2(lf, 1);
+        _ = linux.dup2(lf, 2);
+        _ = linux.close(lf);
         return false;
     }
     _ = linux.close(fds[1]);
     defer _ = linux.close(fds[0]);
     const pid: i32 = @intCast(r);
     var pfd = [1]linux.pollfd{.{ .fd = fds[0], .events = linux.POLL.IN, .revents = 0 }};
-    const deadline = loop.nowMs() + 10_000;
+    const deadline = loop.nowMs() + ready_timeout_ms;
     while (true) {
         const left = deadline - loop.nowMs();
         if (left <= 0) break;
@@ -242,7 +246,12 @@ fn daemonize(ctx: *Ctx, paths: modules.Paths, ready_fd: *i32) !bool {
         ctx.err.print("pelican daemon: exited during startup; see {s}\n", .{logp}) catch {};
         return error.StartupFailed;
     }
-    ctx.err.print("pelican daemon: did not come up within 10s; see {s}\n", .{logp}) catch {};
+    // Not ready in time: kill the child (and its session) and reap it.
+    _ = linux.kill(-pid, .KILL);
+    _ = linux.kill(pid, .KILL);
+    var status: u32 = 0;
+    _ = linux.waitpid(pid, &status, 0);
+    ctx.err.print("pelican daemon: did not come up within {d}s; killed it; see {s}\n", .{ @divTrunc(ready_timeout_ms, 1000), logp }) catch {};
     return error.StartupFailed;
 }
 

@@ -35,25 +35,29 @@ fn z(buf: []u8, s: []const u8) Error![*:0]const u8 {
 
 /// Create `path` if needed and open it as a verified dir fd: not a symlink,
 /// owned by our euid, mode `mode` (no group/other write allowed).
+/// Every ancestor is walked from "/" with O_NOFOLLOW and must be a real dir
+/// owned by root or our euid, not group/other writable unless sticky and
+/// root-owned (fsx.openTrustedDir).
 pub fn openRunDir(io: std.Io, path: []const u8, mode: u32, why: ?*[]const u8) Error!i32 {
-    const made = if (std.Io.Dir.cwd().createDirPath(io, path)) |_| true else |_| false;
-    const fd = fsx.openDirNoFollow(path) catch |e| {
-        const missing = !made and e == error.NotFound;
-        if (why) |w| w.* = if (missing) "cannot create the run dir" else "run dir is not a directory or is a symlink";
-        return if (missing) error.RunDirFailed else error.RunDirUnsafe;
+    _ = io;
+    return fsx.openTrustedDir(path, mode, true, why) catch |e| switch (e) {
+        error.Untrusted, error.BadPath => error.RunDirUnsafe,
+        else => error.RunDirFailed,
     };
+}
+
+/// Open the daemon log relative to the pinned run dir: O_NOFOLLOW|O_APPEND,
+/// and it must be a regular file with one link, owned by our euid.
+pub fn openLog(dirfd: i32, name: [*:0]const u8) Error!i32 {
+    const r = linux.openat(dirfd, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0o600);
+    if (linux.errno(r) != .SUCCESS) return error.RunDirUnsafe;
+    const fd: i32 = @intCast(r);
     errdefer fsx.closeFd(fd);
-    var st = fsx.fstat(fd) catch return error.RunDirFailed;
-    if (st.uid != linux.geteuid()) {
-        if (why) |w| w.* = "run dir is owned by another user";
-        return error.RunDirUnsafe;
-    }
-    if (st.mode & 0o7777 != mode) _ = linux.fchmod(fd, mode);
-    st = fsx.fstat(fd) catch return error.RunDirFailed;
-    if (st.mode & 0o022 != 0) {
-        if (why) |w| w.* = "run dir is group or world writable";
-        return error.RunDirUnsafe;
-    }
+    const st = fsx.fstat(fd) catch return error.RunDirFailed;
+    if (!linux.S.ISREG(st.mode) or st.nlink != 1 or st.uid != linux.geteuid()) return error.RunDirUnsafe;
+    // Writes may block like any log; only the open had to be non-blocking.
+    const fl = linux.fcntl(fd, linux.F.GETFL, 0);
+    _ = linux.fcntl(fd, linux.F.SETFL, fl & ~@as(usize, @as(u32, @bitCast(linux.O{ .NONBLOCK = true }))));
     return fd;
 }
 
@@ -155,12 +159,33 @@ pub fn bindSocket(dirfd: i32, mode: u32, gid: ?u32) Error!Bound {
     const st = (fsx.lstatAt(subfd, sock_name) catch return error.BindFailed) orelse return error.BindFailed;
     if (!linux.S.ISSOCK(st.mode)) return error.BindFailed;
 
-    // Re-check right before the swap, then rename over a stale socket.
+    // Publish. A socket already there is replaced only if nothing answers
+    // on it (a live daemon that lost its lock must not be hijacked); it is
+    // unlinked under our flock, then the new one is renamed in with
+    // RENAME_NOREPLACE so nothing else that appeared meanwhile is clobbered.
     if (fsx.lstatAt(dirfd, sock_name) catch return error.RunDirFailed) |old_st| {
         if (!linux.S.ISSOCK(old_st.mode)) return error.SocketPathTaken;
+        if (answers(dirfd)) return error.AlreadyRunning;
+        const u = linux.unlinkat(dirfd, sock_name, 0);
+        if (linux.errno(u) != .SUCCESS and linux.errno(u) != .NOENT) return error.BindFailed;
     }
-    if (linux.errno(linux.renameat(subfd, sock_name, dirfd, sock_name)) != .SUCCESS) return error.BindFailed;
+    switch (linux.errno(linux.renameat2(subfd, sock_name, dirfd, sock_name, .{ .NOREPLACE = true }))) {
+        .SUCCESS => {},
+        .EXIST => return error.SocketPathTaken,
+        else => return error.BindFailed,
+    }
     return .{ .listen_fd = fd, .socket = Identity.of(st) };
+}
+
+/// True if something accepts connections on `<dir>/pelican.sock`.
+fn answers(dirfd: i32) bool {
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    _ = std.fmt.bufPrint(addr.path[0 .. addr.path.len - 1], "/proc/self/fd/{d}/{s}", .{ dirfd, sock_name }) catch return false;
+    const r = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(r) != .SUCCESS) return false;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    return linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) == .SUCCESS;
 }
 
 fn removeSub(dirfd: i32, sub_name: [*:0]const u8) void {
@@ -227,6 +252,8 @@ test "lock is exclusive, socket replaces only a stale socket, cleanup checks the
     fsx.closeFd(b1.listen_fd);
     const b2 = try bindSocket(dfd, 0o640, null);
     defer fsx.closeFd(b2.listen_fd);
+    // b2 is live (listening): a third bind must not replace it.
+    try testing.expectError(error.AlreadyRunning, bindSocket(dfd, 0o600, null));
     const st = (try fsx.lstatAt(dfd, sock_name)).?;
     try testing.expect(linux.S.ISSOCK(st.mode));
     try testing.expectEqual(@as(u32, 0o640), st.mode & 0o777);
@@ -270,4 +297,29 @@ test "openRunDir refuses a symlinked or foreign run dir" {
         _ = linux.chown(try std.fmt.bufPrintZ(&b1, "{s}", .{other}), 65534, 65534);
         try testing.expectError(error.RunDirUnsafe, openRunDir(io, other, 0o700, null));
     }
+    // A world-writable (non-sticky) ancestor: refused.
+    const ww = try std.fs.path.join(a, &.{ dir, "ww" });
+    try std.Io.Dir.cwd().createDirPath(io, ww);
+    _ = linux.chmod(try std.fmt.bufPrintZ(&b1, "{s}", .{ww}), 0o777);
+    try testing.expectError(error.RunDirUnsafe, openRunDir(io, try std.fs.path.join(a, &.{ ww, "run" }), 0o700, null));
+}
+
+test "log opens relative to the run dir: no symlink, regular file only" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const dir = try std.fmt.allocPrint(a, "/tmp/pelican-c6-log-{d}-{d}", .{ linux.getpid(), @import("loop.zig").nowMs() });
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const dfd = try openRunDir(io, dir, 0o700, null);
+    defer fsx.closeFd(dfd);
+    const fd = try openLog(dfd, "pelican.log");
+    _ = linux.write(fd, "x\n", 2);
+    fsx.closeFd(fd);
+    var tb: [512]u8 = undefined;
+    _ = linux.symlinkat(try std.fmt.bufPrintZ(&tb, "{s}/victim", .{dir}), dfd, "evil.log");
+    try testing.expectError(error.RunDirUnsafe, openLog(dfd, "evil.log"));
+    try testing.expect((try fsx.lstatAt(dfd, "victim")) == null);
+    _ = linux.mkdirat(dfd, "dir.log", 0o700);
+    try testing.expectError(error.RunDirUnsafe, openLog(dfd, "dir.log"));
 }
