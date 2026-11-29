@@ -617,12 +617,12 @@ const StdioSet = struct {
         return set;
     }
 
-    /// No network: every stdio fd that is a socket must be a connected
-    /// AF_UNIX stream or seqpacket socket (a fixed channel the caller
-    /// chose). Refused: other families (a TCP socket as stdout is a way
-    /// out), datagram sockets (sendto reaches any host socket path, even
-    /// when connected), listening and unconnected sockets (accept/connect
-    /// reach the host). An fd that cannot be inspected is refused.
+    /// No network: no stdio fd may be a socket. Pipes, files, ttys and
+    /// /dev/null pass. Refused: every family (a TCP socket as stdout is a
+    /// way out), and every AF_UNIX socket too, connected stream pairs
+    /// included: SCM_RIGHTS lets the other end hand the sandbox a network
+    /// socket, and datagram/listening/unconnected ones reach host paths.
+    /// An fd that cannot be inspected is refused.
     fn checkNoNet(set: *const StdioSet, diag: ?*root.Diag) Error!void {
         for (set.s, 0..) |x, i| {
             const fd: fd_t = switch (x) {
@@ -642,7 +642,7 @@ const StdioSet = struct {
                     return error.InvalidSpec;
                 },
                 .refused => |why| {
-                    diagSet(diag, "isolation: stdio {d} is a unix socket that is {s}, but the policy denies network; pass .pipe, .devnull or a connected stream socketpair", .{ i, why });
+                    diagSet(diag, "isolation: stdio {d} is a unix socket ({s}), but the policy denies network; pass .pipe, .devnull, a pipe or a file", .{ i, why });
                     return error.InvalidSpec;
                 },
             }
@@ -679,16 +679,9 @@ fn noNetStdio(fd: fd_t) NoNetVerdict {
         if (e != .SUCCESS) return .{ .inspect = e };
     }
     if (dom != linux.AF.UNIX) return .{ .family = dom };
-    if (ty != linux.SOCK.STREAM and ty != linux.SOCK.SEQPACKET) return .{ .refused = "not stream or seqpacket (datagram sockets can send to any path)" };
-    if (listening != 0) return .{ .refused = "listening" };
-    var addr: linux.sockaddr.un = undefined;
-    var len: linux.socklen_t = @sizeOf(linux.sockaddr.un);
-    const prc = linux.getpeername(fd, @ptrCast(&addr), &len);
-    switch (sys.errnoOf(prc)) {
-        .SUCCESS => return .ok,
-        .NOTCONN => return .{ .refused = "not connected" },
-        else => |e| return .{ .inspect = e },
-    }
+    if (listening != 0) return .{ .refused = "listening: accept reaches host clients" };
+    if (ty == linux.SOCK.DGRAM) return .{ .refused = "datagram: sendto reaches any host socket path" };
+    return .{ .refused = "SCM_RIGHTS over it can pass in a network socket" };
 }
 
 fn sockOpt(fd: fd_t, opt: u32, v: *u32) linux.E {
@@ -1927,17 +1920,26 @@ test "a non-unix socket as stdio is refused when the policy denies network" {
     try testing.expectEqual(@as(u32, 0), try root.wait(c));
 }
 
-test "no-net stdio: unix dgram, listening and unconnected sockets refused; a connected stream pair passes (real)" {
+test "no-net stdio: every unix socket is refused, even a connected stream pair (SCM_RIGHTS); a pipe passes (real)" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
     const Case = struct { ty: u32, listen: bool, pair: bool, ok: bool, needle: []const u8 };
+    const needle = "is a unix socket";
     const cases = [_]Case{
-        .{ .ty = linux.SOCK.DGRAM, .listen = false, .pair = true, .ok = false, .needle = "datagram" },
-        .{ .ty = linux.SOCK.STREAM, .listen = false, .pair = false, .ok = false, .needle = "not connected" },
-        .{ .ty = linux.SOCK.STREAM, .listen = true, .pair = false, .ok = false, .needle = "listening" },
-        .{ .ty = linux.SOCK.SEQPACKET, .listen = false, .pair = true, .ok = true, .needle = "" },
-        .{ .ty = linux.SOCK.STREAM, .listen = false, .pair = true, .ok = true, .needle = "" },
+        .{ .ty = linux.SOCK.DGRAM, .listen = false, .pair = true, .ok = false, .needle = needle },
+        .{ .ty = linux.SOCK.STREAM, .listen = false, .pair = false, .ok = false, .needle = needle },
+        .{ .ty = linux.SOCK.STREAM, .listen = true, .pair = false, .ok = false, .needle = needle },
+        .{ .ty = linux.SOCK.SEQPACKET, .listen = false, .pair = true, .ok = false, .needle = needle },
+        .{ .ty = linux.SOCK.STREAM, .listen = false, .pair = true, .ok = false, .needle = needle },
     };
+    {
+        // A pipe is the supported channel: no fd passing over it.
+        const p = try sys.pipe(true);
+        defer for (p) |f| sys.close(f);
+        const c = try launch(a.allocator(), .{ .rung = .light, .uid = 65534, .gid = 65534, .argv = &.{"/bin/true"}, .cwd = "/", .stdin = .{ .fd = p[0] }, .stdout = .devnull, .stderr = .devnull });
+        defer root.release(c);
+        try testing.expectEqual(@as(u32, 0), try root.wait(c));
+    }
     for (cases) |cs| {
         var fds: [2]i32 = .{ -1, -1 };
         if (cs.pair) {
