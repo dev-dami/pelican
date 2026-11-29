@@ -86,10 +86,102 @@ pub fn writeFileAt(dir: fd_t, path: [*:0]const u8, data: []const u8) linux.E {
     return writeAll(fd, data);
 }
 
+/// Move a fresh fd off the stdio slots: if `fd` < 3 it is duplicated to the
+/// lowest free fd >= 3 (CLOEXEC) and the original closed. Null (and `fd`
+/// closed) when that dup fails.
+pub fn lift(fd: fd_t) ?fd_t {
+    if (fd >= 3) return fd;
+    const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
+    _ = linux.close(fd);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return @intCast(rc);
+}
+
+/// lift() on a raw syscall result that is an fd or a negated errno.
+pub fn liftRc(rc: usize) union(enum) { fd: fd_t, err: linux.E } {
+    if (linux.errno(rc) != .SUCCESS) return .{ .err = linux.errno(rc) };
+    return if (lift(@intCast(rc))) |fd| .{ .fd = fd } else .{ .err = .MFILE };
+}
+
+/// CLOEXEC pipe, both ends >= 3.
 pub fn pipe(cloexec: bool) error{SystemResources}![2]fd_t {
     var fds: [2]fd_t = undefined;
     if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = cloexec })) != .SUCCESS) return error.SystemResources;
-    return fds;
+    return liftPair(fds);
+}
+
+/// CLOEXEC AF_UNIX stream socketpair, both ends >= 3. Writes use
+/// `sendNoSignal`, so a dead peer is EPIPE, never SIGPIPE.
+pub fn socketPair() error{SystemResources}![2]fd_t {
+    var fds: [2]fd_t = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)) != .SUCCESS) return error.SystemResources;
+    return liftPair(fds);
+}
+
+fn liftPair(fds: [2]fd_t) error{SystemResources}![2]fd_t {
+    const a = lift(fds[0]) orelse {
+        _ = linux.close(fds[1]);
+        return error.SystemResources;
+    };
+    const b = lift(fds[1]) orelse {
+        _ = linux.close(a);
+        return error.SystemResources;
+    };
+    return .{ a, b };
+}
+
+/// send(2) with MSG_NOSIGNAL, retrying on EINTR.
+pub fn sendNoSignal(fd: fd_t, bytes: []const u8) linux.E {
+    while (true) {
+        const rc = linux.sendto(fd, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL, null, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return if (rc == bytes.len) .SUCCESS else .PIPE,
+            .INTR => continue,
+            else => |e| return e,
+        }
+    }
+}
+
+/// Address family of a socket fd (SO_DOMAIN), null when `fd` is not a
+/// socket.
+pub fn socketDomain(fd: fd_t) ?u32 {
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) != .SUCCESS) return null;
+    if (!linux.S.ISSOCK(st.mode)) return null;
+    var dom: u32 = 0;
+    var len: linux.socklen_t = @sizeOf(u32);
+    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.DOMAIN, @ptrCast(&dom), &len)) != .SUCCESS) return std.math.maxInt(u32);
+    return dom;
+}
+
+/// Real, effective and saved uid and gid, and whether group 0 is among the
+/// supplementary groups. Safe in a forked child.
+pub const Ids = struct {
+    uid: [3]u32 = .{ 0, 0, 0 },
+    gid: [3]u32 = .{ 0, 0, 0 },
+    group0: bool = false,
+
+    /// Any id 0, or the id query failed (fail closed).
+    pub fn anyRoot(i: Ids) bool {
+        for (i.uid ++ i.gid) |x| if (x == 0) return true;
+        return i.group0;
+    }
+};
+
+pub fn ids() Ids {
+    var i: Ids = .{};
+    if (linux.errno(linux.getresuid(&i.uid[0], &i.uid[1], &i.uid[2])) != .SUCCESS) return .{};
+    if (linux.errno(linux.getresgid(&i.gid[0], &i.gid[1], &i.gid[2])) != .SUCCESS) return .{};
+    var groups: [256]linux.gid_t = undefined;
+    const n = linux.getgroups(groups.len, &groups);
+    if (linux.errno(n) != .SUCCESS) {
+        i.group0 = true; // more than 256 groups or failure: fail closed
+    } else {
+        for (groups[0..n]) |g| if (g == 0) {
+            i.group0 = true;
+        };
+    }
+    return i;
 }
 
 /// Bring the loopback interface up in the current net namespace.
@@ -147,8 +239,10 @@ pub fn pinDir(path: [*:0]const u8) union(enum) { fd: fd_t, err: linux.E } {
         .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
     };
     const rc = linux.syscall4(.openat2, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(path), @intFromPtr(&how), @sizeOf(OpenHow));
-    if (linux.errno(rc) != .SUCCESS) return .{ .err = linux.errno(rc) };
-    return .{ .fd = @intCast(rc) };
+    return switch (liftRc(rc)) {
+        .fd => |fd| .{ .fd = fd },
+        .err => |e| .{ .err = e },
+    };
 }
 
 /// Same file (device and inode)? False if either statx fails.
@@ -161,17 +255,24 @@ pub fn sameFile(a: fd_t, b: fd_t) bool {
     return sa.ino == sb.ino and sa.dev_major == sb.dev_major and sa.dev_minor == sb.dev_minor;
 }
 
-/// Make sure fds 0, 1 and 2 are open (on /dev/null), so pipes and other fds
-/// the launcher creates never land on a stdio slot.
-pub fn reserveStdio() void {
+/// Make sure fds 0, 1 and 2 are open (on /dev/null), so fds the launcher
+/// creates are not handed to a child as its stdio by accident. Fails when a
+/// closed slot cannot be filled.
+pub fn reserveStdio() linux.E {
+    return reserveStdioWith("/dev/null");
+}
+
+pub fn reserveStdioWith(null_path: [*:0]const u8) linux.E {
     var fd: fd_t = 0;
     while (fd < 3) : (fd += 1) {
         if (linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) != .BADF) continue;
-        const rc = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR }, 0);
-        if (linux.errno(rc) != .SUCCESS) return;
-        // Lowest free fd: it is `fd` unless another thread raced us.
+        const rc = linux.openat(linux.AT.FDCWD, null_path, .{ .ACCMODE = .RDWR }, 0);
+        if (linux.errno(rc) != .SUCCESS) return linux.errno(rc);
+        // Lowest free fd: it is `fd` unless another thread raced us; then
+        // the slot is open anyway.
         if (@as(fd_t, @intCast(rc)) != fd) _ = linux.close(@intCast(rc));
     }
+    return .SUCCESS;
 }
 
 /// Block every signal in the calling thread; returns the previous mask.
@@ -252,4 +353,48 @@ test "pinDir refuses a symlinked path and pins a real dir" {
 test "holdsCaps sees root's capabilities" {
     if (linux.geteuid() != 0) return error.SkipZigTest;
     try std.testing.expect(holdsCaps());
+}
+
+test "reserveStdio fails when a closed slot cannot be filled (real, forked)" {
+    var args: CloneArgs = .{ .exit_signal = @intFromEnum(linux.SIG.CHLD) };
+    const rc = clone3(&args);
+    if (!ok(rc)) return error.SkipZigTest;
+    if (rc == 0) {
+        _ = linux.close(0);
+        if (reserveStdioWith("/nonexistent/pelican-null") == .SUCCESS) linux.exit_group(10);
+        if (reserveStdio() != .SUCCESS) linux.exit_group(11);
+        if (linux.errno(linux.fcntl(0, linux.F.GETFD, 0)) != .SUCCESS) linux.exit_group(12);
+        linux.exit_group(0);
+    }
+    const status = try waitPid(@intCast(rc));
+    try std.testing.expectEqual(@as(u32, 0), exitCode(status));
+}
+
+test "pipe and socketPair ends never land on 0-2 (real, forked)" {
+    var args: CloneArgs = .{ .exit_signal = @intFromEnum(linux.SIG.CHLD) };
+    const rc = clone3(&args);
+    if (!ok(rc)) return error.SkipZigTest;
+    if (rc == 0) {
+        _ = linux.close(0);
+        _ = linux.close(1);
+        _ = linux.close(2);
+        const p = pipe(true) catch linux.exit_group(10);
+        if (p[0] < 3 or p[1] < 3) linux.exit_group(11);
+        const s = socketPair() catch linux.exit_group(12);
+        if (s[0] < 3 or s[1] < 3) linux.exit_group(13);
+        if (socketDomain(s[0]) != linux.AF.UNIX) linux.exit_group(14);
+        if (socketDomain(p[0]) != null) linux.exit_group(15);
+        _ = linux.close(s[1]);
+        // Peer gone: EPIPE, and no SIGPIPE kills us.
+        if (sendNoSignal(s[0], "g") != .PIPE) linux.exit_group(16);
+        linux.exit_group(0);
+    }
+    const status = try waitPid(@intCast(rc));
+    try std.testing.expectEqual(@as(u32, 0), exitCode(status));
+}
+
+test "ids reports root" {
+    const i = ids();
+    try std.testing.expectEqual(linux.geteuid() == 0, i.uid[1] == 0);
+    if (linux.geteuid() == 0) try std.testing.expect(i.anyRoot());
 }
