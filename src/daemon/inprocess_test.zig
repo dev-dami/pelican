@@ -16,6 +16,12 @@ const Fake = struct {
     shut: bool = false,
     last_pid: i32 = 0,
     last_caller_uid: u32 = 0,
+    /// Creator uid per name (parallel to `names`); maxInt = unknown.
+    owners: std.ArrayList(u32) = .empty,
+    /// Set from the test thread: the next tick queues `web.completed`.
+    exit_on_tick: std.atomic.Value(bool) = .init(false),
+    pending_exit: bool = false,
+    last_source: [32]u8 = @splat(0),
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -29,7 +35,25 @@ const Fake = struct {
         .reload = reload,
         .tick = tick,
         .shutdown = shutdown,
+        .owner = owner,
+        .drain = drain,
     };
+    fn owner(p: *anyopaque, name: []const u8) ?u32 {
+        const self = me(p);
+        for (self.names.items, 0..) |n, i| if (std.mem.eql(u8, n, name)) {
+            const o = self.owners.items[i];
+            return if (o == std.math.maxInt(u32)) null else o;
+        };
+        return null;
+    }
+    fn drain(p: *anyopaque, a: std.mem.Allocator) []const be.Event {
+        const self = me(p);
+        if (!self.pending_exit) return &.{};
+        self.pending_exit = false;
+        const evs = a.alloc(be.Event, 1) catch return &.{};
+        evs[0] = .{ .topic = "web.completed", .source = "instance:web", .payload = .{ .integer = 0 } };
+        return evs;
+    }
     fn me(p: *anyopaque) *Fake {
         return @ptrCast(@alignCast(p));
     }
@@ -44,6 +68,7 @@ const Fake = struct {
         const self = me(p);
         for (self.names.items) |n| if (std.mem.eql(u8, n, s.name)) return be.fail(be.InstanceRow, protocol.code.exists, "exists");
         self.names.append(self.gpa, self.gpa.dupe(u8, s.name) catch unreachable) catch unreachable;
+        self.owners.append(self.gpa, if (s.caller) |c| c.uid else std.math.maxInt(u32)) catch unreachable;
         return .{ .ok = .{ .name = s.name, .state = "created", .memory_max = s.memory_max orelse 0 } };
     }
     fn exec(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
@@ -93,9 +118,11 @@ const Fake = struct {
     fn emit(p: *anyopaque, a: std.mem.Allocator, t: []const u8, s: []const u8, pl: ?std.json.Value) be.Outcome(be.EmitResult) {
         _ = a;
         _ = t;
-        _ = s;
         _ = pl;
         const self = me(p);
+        const n = @min(s.len, self.last_source.len - 1);
+        @memcpy(self.last_source[0..n], s[0..n]);
+        self.last_source[n] = 0;
         self.seq += 1;
         return .{ .ok = .{ .seq = self.seq, .durable = false } };
     }
@@ -109,8 +136,9 @@ const Fake = struct {
         return be.fromError(void, a, "config", "reload", error.NotImplemented);
     }
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
-        _ = p;
         _ = a;
+        const self = me(p);
+        if (self.exit_on_tick.swap(false, .acq_rel)) self.pending_exit = true;
     }
     fn shutdown(p: *anyopaque, a: std.mem.Allocator) void {
         _ = a;
@@ -186,9 +214,16 @@ const Harness = struct {
     fake: Fake,
     srv: server.Server,
     th: ?std.Thread = null,
+    /// Stop with requestStop instead of a shutdown request.
+    direct_stop: bool = false,
     arena: std.heap.ArenaAllocator,
 
     fn start(opts: server.Options) !*Harness {
+        return startAs(opts, null);
+    }
+
+    /// Like start, but every peer is seen as `uid` (server.test_peer_uid).
+    fn startAs(opts: server.Options, uid: ?u32) !*Harness {
         const gpa = testing.allocator;
         const h = try gpa.create(Harness);
         errdefer gpa.destroy(h);
@@ -204,6 +239,8 @@ const Harness = struct {
         o.listen_fd = h.bound.listen_fd;
         o.socket_path = h.sock;
         h.srv = try server.Server.init(gpa, .{ .ptr = &h.fake, .vt = &Fake.vt }, o);
+        h.srv.test_peer_uid = uid;
+        h.direct_stop = false;
         h.th = try std.Thread.spawn(.{}, serve, .{&h.srv});
         return h;
     }
@@ -212,13 +249,17 @@ const Harness = struct {
     fn stop(h: *Harness) void {
         const gpa = testing.allocator;
         if (h.th) |th| {
-            if (Conn.open(h.sock)) |c0| {
+            if (h.direct_stop) {
+                h.srv.requestStop();
+            } else if (Conn.open(h.sock)) |c0| {
                 var c = c0;
                 defer c.close();
                 var hp = c.obj();
                 hp.int(c.arena.allocator(), "version", protocol.version) catch {};
                 _ = c.call(.hello, hp.value()) catch {};
-                _ = c.call(.shutdown, null) catch {};
+                const r = c.call(.shutdown, null) catch null;
+                // A non-admin harness is refused: stop it directly.
+                if (r == null or r.?.@"error" != null) h.srv.requestStop();
             } else |_| h.srv.requestStop();
             th.join();
         }
@@ -229,6 +270,7 @@ const Harness = struct {
         std.Io.Dir.cwd().deleteTree(testing.io, h.dir) catch {};
         for (h.fake.names.items) |n| gpa.free(n);
         h.fake.names.deinit(gpa);
+        h.fake.owners.deinit(gpa);
         h.arena.deinit();
         gpa.destroy(h);
     }
@@ -569,4 +611,136 @@ test "in-process daemon: connection cap before allocation, handshake and idle de
     try testing.expectEqual(@as(u64, 0), hs_to.id);
     try testing.expectEqualStrings(protocol.code.timeout, hs_to.@"error".?.code);
     try testing.expectError(error.Closed, s.recv());
+}
+
+fn nameParams(c: *Conn, name: []const u8) !std.json.Value {
+    var o = c.obj();
+    try o.str(c.arena.allocator(), "name", name);
+    try o.str(c.arena.allocator(), "path", "f");
+    try o.str(c.arena.allocator(), "data", "aGk=");
+    return o.value();
+}
+
+fn denied(r: protocol.Response) bool {
+    const e = r.@"error" orelse return false;
+    return std.mem.eql(u8, e.code, protocol.code.permission_denied);
+}
+
+test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only methods, emit rules" {
+    const uid: u32 = 4242;
+    var hs = try Harness.startAs(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 }, uid);
+    defer hs.stop();
+    // An instance nobody owns (internal) and one created by someone else.
+    {
+        const a = hs.fake.gpa;
+        try hs.fake.names.append(a, try a.dupe(u8, "sys"));
+        try hs.fake.owners.append(a, std.math.maxInt(u32));
+        try hs.fake.names.append(a, try a.dupe(u8, "theirs"));
+        try hs.fake.owners.append(a, 777);
+    }
+    var c = try hs.client();
+    defer c.close();
+    const a = c.arena.allocator();
+    // Spawn is open to any admitted peer; the owner is the caller.
+    _ = (try c.call(.spawn, try nameParams(&c, "mine"))).result.?;
+    // list shows only own instances.
+    const rows = protocol.getField((try c.call(.list, null)).result, "instances").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("mine", protocol.getStr(rows[0], "name").?);
+    // Instance methods: own ok, others' and unknown-owner denied.
+    for ([_]protocol.Method{ .write, .checkpoint, .hibernate, .@"resume", .destroy, .read }) |m| {
+        try testing.expect(denied(try c.call(m, try nameParams(&c, "theirs"))));
+        try testing.expect(denied(try c.call(m, try nameParams(&c, "sys"))));
+        try testing.expect(!denied(try c.call(m, try nameParams(&c, "mine"))));
+    }
+    var ex = c.obj();
+    try ex.str(a, "name", "theirs");
+    var argv = std.json.Array.init(a);
+    try argv.append(.{ .string = "/bin/true" });
+    try ex.put(a, "argv", .{ .array = argv });
+    try testing.expect(denied(try c.call(.exec, ex.value())));
+    // Raw write to someone else's instance: denied after the body is read,
+    // and the connection stays usable.
+    var rw = c.obj();
+    try rw.str(a, "name", "theirs");
+    try rw.str(a, "path", "f");
+    try rw.int(a, "raw_len", 3);
+    const rid = try c.send(.write, rw.value());
+    c.sendRaw("abc");
+    const rr = (try c.recv()).response;
+    try testing.expectEqual(rid, rr.id);
+    try testing.expect(denied(rr));
+    // Admin-only methods.
+    try testing.expect(denied(try c.call(.config_reload, null)));
+    try testing.expect(denied(try c.call(.shutdown, null)));
+    try testing.expect(protocol.getBool((try c.call(.ping, null)).result, "pong").?);
+    // Reserved topics: emit denied, await fine.
+    for ([_][]const u8{ "pelican.daemon.stop", "instance.web.exit" }) |t| {
+        var em = c.obj();
+        try em.str(a, "topic", t);
+        try testing.expect(denied(try c.call(.emit, em.value())));
+    }
+    var aw = c.obj();
+    try aw.str(a, "topic", "pelican.*");
+    try aw.int(a, "timeout_ms", 50);
+    try testing.expect(protocol.getBool((try c.call(.await, aw.value())).result, "timed_out").?);
+    // emit: the source is the peer's uid, whatever the client claims.
+    var w = try hs.client();
+    defer w.close();
+    const await_id = try w.send(.await, try awaitParams(&w, "job.done"));
+    _ = try w.call(.ping, null);
+    var em = c.obj();
+    try em.str(a, "topic", "job.done");
+    try em.str(a, "source", "uid:0");
+    _ = (try c.call(.emit, em.value())).result.?;
+    const ev = (try w.recv()).event;
+    try testing.expectEqual(await_id, ev.id);
+    try testing.expectEqualStrings("uid:4242", ev.source);
+    try testing.expectEqualStrings("uid:4242", std.mem.sliceTo(&hs.fake.last_source, 0));
+}
+
+test "in-process daemon: admins act on any instance; backend events are drained to awaiters" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 20 });
+    defer hs.stop();
+    {
+        const a = hs.fake.gpa;
+        try hs.fake.names.append(a, try a.dupe(u8, "theirs"));
+        try hs.fake.owners.append(a, 777);
+    }
+    var c = try hs.client();
+    defer c.close();
+    // The test runs as root or the daemon user: an admin.
+    try testing.expect(!denied(try c.call(.checkpoint, try nameParams(&c, "theirs"))));
+    try testing.expectEqual(@as(usize, 1), protocol.getField((try c.call(.list, null)).result, "instances").?.array.items.len);
+    // A backend-produced event reaches an awaiter.
+    const id = try c.send(.await, try awaitParams(&c, "web.*"));
+    _ = try c.call(.ping, null);
+    hs.fake.exit_on_tick.store(true, .release);
+    const ev = (try c.recv()).event;
+    try testing.expectEqual(id, ev.id);
+    try testing.expectEqualStrings("web.completed", ev.topic);
+    try testing.expectEqualStrings("instance:web", ev.source);
+    try testing.expectEqual(id, (try c.recv()).response.id);
+}
+
+fn ownCgroup(buf: []u8) ![]const u8 {
+    const text = try std.Io.Dir.cwd().readFile(testing.io, "/proc/self/cgroup", buf);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| if (std.mem.startsWith(u8, l, "0::")) return l[3..];
+    return error.NoCgroupV2;
+}
+
+test "in-process daemon: a peer inside the instance cgroup tree is refused" {
+    var buf: [4096]u8 = undefined;
+    const own = ownCgroup(&buf) catch return error.SkipZigTest;
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .instance_cgroup_prefix = own });
+    hs.direct_stop = true; // its own shutdown request would be refused too
+    defer hs.stop();
+    var c = try Conn.open(hs.sock);
+    defer c.close();
+    const r = (try c.recv()).response;
+    try testing.expectEqual(@as(u64, 0), r.id);
+    try testing.expect(denied(r));
+    try testing.expect(std.mem.indexOf(u8, r.@"error".?.message, "sandboxed") != null);
+    try testing.expectError(error.Closed, c.recv());
 }
