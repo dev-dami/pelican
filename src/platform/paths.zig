@@ -223,7 +223,8 @@ pub fn ancestorSafe(mode: u32, uid: linux.uid_t, euid: linux.uid_t) bool {
     return true;
 }
 
-const Walk = struct { info: RunDirInfo, fd: ?i32 = null };
+/// A run dir inspection; `fd` (O_PATH) is set only when the state is ok.
+pub const Walk = struct { info: RunDirInfo, fd: ?i32 = null };
 
 fn walkRunDir(arena: std.mem.Allocator, path: []const u8, create: bool) error{OutOfMemory}!Walk {
     const norm = (try normalizeRunDir(arena, path)) orelse return .{ .info = .{ .state = .bad_path, .path = path } };
@@ -294,6 +295,12 @@ pub fn inspectRunDir(arena: std.mem.Allocator, path: []const u8) error{OutOfMemo
     const w = try walkRunDir(arena, path, false);
     if (w.fd) |fd| _ = linux.close(fd);
     return w.info;
+}
+
+/// Like `inspectRunDir`, but when the dir is ok it stays open (O_PATH) in
+/// the result for the caller to use and close. Creates nothing.
+pub fn inspectRunDirOpen(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!Walk {
+    return walkRunDir(arena, path, false);
 }
 
 pub fn checkRunDir(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!RunDirState {
