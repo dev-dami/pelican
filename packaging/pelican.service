@@ -35,7 +35,8 @@ RuntimeDirectory=pelican
 RuntimeDirectoryMode=0750
 StateDirectory=pelican
 StateDirectoryMode=0750
-ConfigurationDirectory=pelican
+# No ConfigurationDirectory=: systemd would chown/chmod /etc/pelican at every
+# start. install.sh owns the config dir and its permissions (root:root 0755).
 
 # Hardening, limited to what still lets the daemon create namespaces, mount
 # overlays, pivot_root and write its cgroup tree. Seccomp-based options are
