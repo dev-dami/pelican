@@ -771,15 +771,13 @@ pub const Modules = struct {
                 };
                 binds = l.binds;
                 lowers = l.lower;
-                // TODO(round 2, c3): overlay from the pinned fds. /proc/self/fd/N
-                // lowerdirs give EINVAL once the child is in its own mount ns, so
-                // isolation needs fd-based assembly (fsopen/fsconfig in the child).
-                // Until then mount the validated paths; the fds stay open to pin
-                // the layer inodes for the launch.
+                // The overlay is assembled from the pinned lower fds; the
+                // paths stay for diagnostics.
                 const lower_paths = try a.alloc([]const u8, l.lower.len);
                 for (l.lower, lower_paths) |layer, *lp| lp.* = layer.path;
                 spec.rootfs = .{
                     .lower = lower_paths,
+                    .lower_fds = try isolation.lowerFds(a, l.lower),
                     .upper = try std.fs.path.join(a, &.{ dir, "upper" }),
                     .work = try std.fs.path.join(a, &.{ dir, "work" }),
                 };
