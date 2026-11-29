@@ -102,13 +102,25 @@ if [[ $fail != 0 ]]; then
 fi
 
 # All gates passed: publish the tarballs, then the checksums last, so a
-# sha256sums file only ever lists complete artifacts.
-(cd "$stage_out" && sha256sum "${tarballs[@]}" >"$work/sha256sums")
-mkdir -p "$out"
-out="$(cd "$out" && pwd)"
+# sha256sums file only ever lists complete artifacts. Each file goes through a
+# fresh mktemp name in the out dir and an exact rename (mv -T); a lock on the
+# out dir serialises concurrent releases. Every step checks its own status:
+# no && chains, which set -e does not stop on.
+(cd "$stage_out" && sha256sum "${tarballs[@]}" >"$work/sha256sums") || exit 1
+mkdir -p "$out" || exit 1
+out="$(cd "$out" && pwd)" || exit 1
+exec 9<"$out" || { echo "release.sh: cannot open $out to lock it" >&2; exit 1; }
+flock -w 300 9 || { echo "release.sh: another release holds the lock on $out" >&2; exit 1; }
+publish() { # publish SRC NAME
+  local tmp
+  tmp="$(mktemp "$out/.$2.XXXXXX")" || exit 1
+  cp "$1" "$tmp" || { rm -f "$tmp"; exit 1; }
+  chmod 0644 "$tmp" || { rm -f "$tmp"; exit 1; }
+  mv -fT "$tmp" "$out/$2" || { rm -f "$tmp"; exit 1; }
+}
 for t in "${tarballs[@]}"; do
-  cp "$stage_out/$t" "$out/.$t.tmp" && chmod 0644 "$out/.$t.tmp" && mv -f "$out/.$t.tmp" "$out/$t"
+  publish "$stage_out/$t" "$t"
 done
-cp "$work/sha256sums" "$out/.sha256sums.tmp" && chmod 0644 "$out/.sha256sums.tmp" && mv -f "$out/.sha256sums.tmp" "$out/sha256sums"
+publish "$work/sha256sums" sha256sums
 echo "wrote:"
 for t in "${tarballs[@]}" sha256sums; do echo "  $out/$t"; done
