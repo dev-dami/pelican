@@ -11,7 +11,8 @@
 //! containing NUL skips that plan (reported). Payload text can still start
 //! with `-`, so put `--` before templated operands:
 //! `command = ["git", "checkout", "--", "${event.payload.branch}"]`. Option
-//! forms like `--pr=${...}` are fine. This is enforced: with
+//! forms with a fixed name like `--pr=${...}` are fine; a dynamic option name
+//! (`-${...}`, `--${...}`, `-o${...}`) needs `--` too. This is enforced: with
 //! `Options.strict_argv` (default true) a templated operand without a
 //! preceding literal `--` is a compile error (Diag), unless the rule sets
 //! `allow_unsafe_operands = true`; such rules (and every rule when
@@ -25,10 +26,11 @@
 //!
 //! Payload delivery (the daemon chooses): `PELICAN_EVENT_PAYLOAD` is the
 //! file's absolute path, stable for the child (the directory's path is
-//! resolved and its ancestor chain checked at `PayloadDir.open`); or, with
-//! `Dispatcher.payload_fd`, `Plan.payload_fd` is an O_RDONLY|O_CLOEXEC fd on
-//! the same file that the daemon dup2s into the child (clearing CLOEXEC on
-//! the child's copy only) so the child never resolves a path.
+//! resolved and its ancestor chain checked at `PayloadDir.open`); and/or a
+//! fd: the daemon calls `PayloadDir.openRead(plan.payload_file)` once per
+//! child, so every child gets its own open file description (its own read
+//! offset). The dispatcher never hands out one shared fd: a dup2'd copy
+//! shares the offset, so one child's read would move another's.
 const std = @import("std");
 const linux = std.os.linux;
 const builtin = @import("builtin");
@@ -61,14 +63,8 @@ pub const Plan = struct {
     event_id: u64 = 0,
     /// Payload file written for this event ("" if none). Shared by every plan
     /// of the event; the daemon removes it (`PayloadDir.remove`) when done.
+    /// For a fd, open it per child with `PayloadDir.openRead`.
     payload_file: []const u8 = "",
-    /// With `Dispatcher.payload_fd`: an O_RDONLY|O_CLOEXEC fd on
-    /// `payload_file`, else -1. Shared by every plan of the event. The
-    /// daemon dup2s it to a fixed fd in each child between fork and exec
-    /// (the dup2 copy has CLOEXEC cleared; the original stays CLOEXEC), and
-    /// closes it once when the event's plans are spawned. `Router` closes
-    /// it itself after the sink returns, so a sink keeps it only by dup.
-    payload_fd: linux.fd_t = -1,
 };
 
 /// Why an action was rejected at compile time or skipped at match time.
@@ -103,9 +99,6 @@ pub const Dispatcher = struct {
     star: []const u32 = &.{},
     /// Where payload files are written; null = no PELICAN_EVENT_PAYLOAD.
     payload_dir: ?*const PayloadDir = null,
-    /// Also hand out `Plan.payload_fd` (needs `payload_dir`). The daemon
-    /// chooses: path in env (stable absolute path), fd, or both.
-    payload_fd: bool = false,
     /// Cap on rendered argv bytes per event across all matching rules.
     max_rendered_bytes: usize = default_max_rendered_bytes,
     /// Non-fatal lint from compile (templated operand without `--` in rules
@@ -180,7 +173,7 @@ pub const Dispatcher = struct {
             if (argv[0].literal == null) return fail(diag, r.name, "command[0] must be a literal program name (no ${...})");
             if (unguardedOperand(argv[1..])) {
                 if (opts.strict_argv and !allowsUnsafe(r, opts))
-                    return fail(diag, r.name, "templated operand not preceded by \"--\" (strict_argv); add a literal \"--\" before it, use an --opt=${...} form, or set allow_unsafe_operands = true");
+                    return fail(diag, r.name, "templated operand not preceded by \"--\" (strict_argv); add a literal \"--\" before it, use a fixed --opt=${...} form (dynamic option names need \"--\" too), or set allow_unsafe_operands = true");
                 try warnings.append(ar, .{ .action = r.name, .reason = "templated operand not preceded by \"--\"; payload text starting with '-' would be read as an option" });
             }
             compiled[i] = .{ .argv = argv, .uses_payload = uses };
@@ -203,15 +196,25 @@ pub const Dispatcher = struct {
         return d;
     }
 
-    /// True if some argument begins with substituted text (so its first byte
-    /// is payload-controlled) and no literal "--" comes before it.
+    /// True if some templated argument could be read as an option and no
+    /// literal "--" comes before it:
+    /// - it begins with substituted text (its first byte is payload-
+    ///   controlled), or
+    /// - it begins with a fixed dash prefix followed by substitution with no
+    ///   `=` in that prefix (`-${x}`, `--${x}`, `-o${x}`): the option name, or
+    ///   the cluster of short flags, is payload-controlled.
+    /// A value after a fixed `--name=` / `-o=` prefix is allowed.
     fn unguardedOperand(tpls: []const template.Template) bool {
         for (tpls) |t| {
             if (t.literal) |l| {
                 if (std.mem.eql(u8, l, "--")) return false;
                 continue;
             }
-            if (t.segs.len > 0 and t.segs[0] != .lit) return true;
+            if (t.segs.len == 0) continue;
+            switch (t.segs[0]) {
+                .lit => |l| if (l.len > 0 and l[0] == '-' and std.mem.indexOfScalar(u8, l, '=') == null) return true,
+                else => return true,
+            }
         }
         return false;
     }
@@ -285,8 +288,7 @@ pub const Dispatcher = struct {
         // Env is shared by every plan of the event; a NUL or an unwritable
         // payload file fails them all (no plan runs with partial env).
         var payload_file: []const u8 = "";
-        var payload_fd: linux.fd_t = -1;
-        const env = self.eventEnv(arena, &ev, &payload_file, &payload_fd) catch |e| switch (e) {
+        const env = self.eventEnv(arena, &ev, &payload_file) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NulByte, error.PayloadWrite => |why| {
                 if (failures) |f| for (plans.items) |p| try f.append(arena, .{ .action = p.action.name, .err = why });
@@ -296,7 +298,6 @@ pub const Dispatcher = struct {
         for (plans.items) |*p| {
             p.env = env;
             p.payload_file = payload_file;
-            p.payload_fd = payload_fd;
         }
         return plans.items;
     }
@@ -338,7 +339,7 @@ pub const Dispatcher = struct {
         return argv;
     }
 
-    fn eventEnv(self: *const Dispatcher, arena: std.mem.Allocator, ev: *const events.Event, payload_file: *[]const u8, payload_fd: *linux.fd_t) error{ OutOfMemory, NulByte, PayloadWrite }![]const EnvVar {
+    fn eventEnv(self: *const Dispatcher, arena: std.mem.Allocator, ev: *const events.Event, payload_file: *[]const u8) error{ OutOfMemory, NulByte, PayloadWrite }![]const EnvVar {
         var env: std.ArrayList(EnvVar) = .empty;
         try env.append(arena, .{ .name = "PELICAN_EVENT_TOPIC", .value = ev.topic });
         try env.append(arena, .{ .name = "PELICAN_EVENT_ID", .value = try std.fmt.allocPrint(arena, "{d}", .{ev.id}) });
@@ -350,12 +351,6 @@ pub const Dispatcher = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.PayloadWrite,
             };
-            if (self.payload_fd) {
-                payload_fd.* = pd.openRead(path) catch {
-                    pd.remove(path);
-                    return error.PayloadWrite;
-                };
-            }
             payload_file.* = path;
             env.appendAssumeCapacity(.{ .name = "PELICAN_EVENT_PAYLOAD", .value = path });
         }
@@ -572,7 +567,6 @@ pub const Router = struct {
             return;
         };
         for (plans) |*p| self.sink.on_plan(self.sink.ctx, p, ev);
-        if (plans.len > 0 and plans[0].payload_fd >= 0) _ = linux.close(plans[0].payload_fd);
         if (self.sink.on_failure) |f| for (fails.items) |x| f(self.sink.ctx, x, ev);
     }
 };
@@ -874,7 +868,7 @@ test "fix2: payload dir records an absolute path, rejects NUL and untrusted ance
     }
 }
 
-test "fix2: payload_fd option hands out an O_RDONLY|O_CLOEXEC fd; Router closes it" {
+test "h-c5c9: payload fds are per child: independent offsets, no shared fd" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var a = std.heap.ArenaAllocator.init(testing.allocator);
@@ -886,42 +880,25 @@ test "fix2: payload_fd option hands out an O_RDONLY|O_CLOEXEC fd; Router closes 
     var d = try Dispatcher.init(testing.allocator, &test_rules);
     defer d.deinit(testing.allocator);
     d.payload_dir = &pd;
-    d.payload_fd = true;
+    try testing.expect(!@hasField(Plan, "payload_fd"));
+    try testing.expect(!@hasField(Dispatcher, "payload_fd"));
     const ev: events.Event = .{ .topic = "github.pull_request.opened", .source = "http", .id = 9, .payload = "{\"number\":42}" };
     const plans = try d.match(ar, ev);
     try testing.expectEqual(@as(usize, 4), plans.len);
-    const fd = plans[0].payload_fd;
-    try testing.expect(fd >= 0);
-    try testing.expectEqual(fd, plans[3].payload_fd);
-    const fl = linux.fcntl(fd, linux.F.GETFL, 0);
-    try testing.expectEqual(@as(usize, 0), fl & 0o3); // O_RDONLY
-    try testing.expect(linux.fcntl(fd, linux.F.GETFD, 0) & linux.FD_CLOEXEC != 0);
+    defer pd.remove(plans[0].payload_file);
+    // Two children of the same event: one reads to EOF, the other still
+    // reads from offset 0.
+    const f1 = try pd.openRead(plans[0].payload_file);
+    defer _ = linux.close(f1);
+    const f2 = try pd.openRead(plans[3].payload_file);
+    defer _ = linux.close(f2);
+    try testing.expect(f1 != f2);
+    try testing.expectEqual(@as(usize, 0), linux.fcntl(f1, linux.F.GETFL, 0) & 0o3); // O_RDONLY
+    try testing.expect(linux.fcntl(f1, linux.F.GETFD, 0) & linux.FD_CLOEXEC != 0);
     var buf: [64]u8 = undefined;
-    const n = linux.read(fd, &buf, buf.len);
-    try testing.expectEqualStrings("{\"number\":42}", buf[0..n]);
-    _ = linux.close(fd);
-    pd.remove(plans[0].payload_file);
-    // Router: fd valid during the sink call, closed after.
-    const S = struct {
-        fd: linux.fd_t = -1,
-        fn onPlan(ctx: ?*anyopaque, p: *const Plan, _: *const events.Event) void {
-            const s: *@This() = @ptrCast(@alignCast(ctx.?));
-            s.fd = p.payload_fd;
-            std.debug.assert(linux.errno(linux.fcntl(p.payload_fd, linux.F.GETFD, 0)) == .SUCCESS);
-        }
-    };
-    var s: S = .{};
-    var router = Router.init(testing.allocator, &d, .{ .ctx = &s, .on_plan = S.onPlan });
-    defer router.deinit();
-    const sub = router.subscriber();
-    sub.on_event(sub.ctx, &ev);
-    try testing.expect(s.fd >= 0);
-    try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(s.fd, linux.F.GETFD, 0)));
-    // Clean the file the router's event wrote.
-    var it_dir = try std.Io.Dir.cwd().openDir(testing.io, dir, .{ .iterate = true });
-    defer it_dir.close(testing.io);
-    var it = it_dir.iterate();
-    while (try it.next(testing.io)) |e| pd.remove(e.name);
+    try testing.expectEqualStrings("{\"number\":42}", buf[0..linux.read(f1, &buf, buf.len)]);
+    try testing.expectEqual(@as(usize, 0), linux.read(f1, &buf, buf.len));
+    try testing.expectEqualStrings("{\"number\":42}", buf[0..linux.read(f2, &buf, buf.len)]);
 }
 
 test "dispatcher writes one payload file per event and points env at it" {
@@ -1176,4 +1153,29 @@ test "scheduler emits schedule.<name> on the loop timer and drives actions" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "h-c5c9: strict argv rejects dynamic option names behind a fixed dash prefix" {
+    var diag: Diag = .{};
+    const bad = [_][]const u8{ "-${event.payload.x}", "--${event.payload.x}", "-o${event.payload.x}", "--${event.payload.k}=${event.payload.v}" };
+    for (bad) |arg| {
+        const rules = [_]config.Action{.{ .name = "dyn", .on = "a", .instance = "i", .command = &.{ "tool", arg } }};
+        try testing.expectError(error.InvalidAction, Dispatcher.compile(testing.allocator, &rules, &diag));
+        try testing.expectEqualStrings("dyn", diag.action);
+    }
+    // Allowed: values after a fixed `--name=`, anything after a literal
+    // "--", and a fixed prefix that cannot start an option.
+    const ok = [_]config.Action{
+        .{ .name = "val", .on = "a", .instance = "i", .command = &.{ "tool", "--pr=${event.payload.x}", "-o=${event.payload.x}" } },
+        .{ .name = "after", .on = "a", .instance = "i", .command = &.{ "tool", "--", "-${event.payload.x}" } },
+        .{ .name = "prefix", .on = "a", .instance = "i", .command = &.{ "tool", "ref/${event.payload.x}" } },
+    };
+    var d = try Dispatcher.compile(testing.allocator, &ok, &diag);
+    defer d.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), d.warnings.len);
+    // Opting out still compiles, with a warning.
+    const dyn = [_]config.Action{.{ .name = "dyn", .on = "a", .instance = "i", .command = &.{ "tool", "-${event.payload.x}" } }};
+    var d2 = try Dispatcher.compileWith(testing.allocator, &dyn, .{ .allow_unsafe_operands = &.{"dyn"} }, null);
+    defer d2.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), d2.warnings.len);
 }

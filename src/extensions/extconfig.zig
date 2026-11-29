@@ -8,6 +8,7 @@
 //! `extensions.*` and `policies.*` are skipped.
 const std = @import("std");
 const linux = std.os.linux;
+const safefile = @import("../config/root.zig").safefile;
 
 pub const Error = error{ OutOfMemory, InvalidConfig, UnknownKey, Forbidden };
 
@@ -564,6 +565,34 @@ fn openRegular(dir: linux.fd_t, name: [*:0]const u8, follow: bool) OpenResult {
     return .{ .ok = .{ .fd = fd, .info = fi } };
 }
 
+/// Static reason for a safefile refusal (`Diag.msg` must outlive the
+/// arena: the host keeps it). `diag_file` names the config dir.
+fn untrustedPath(diag: *Diag, diag_file: *[]const u8, config_dir: []const u8, e: safefile.Error) Error {
+    diag_file.* = config_dir;
+    diag.* = .{ .msg = switch (e) {
+        error.SymlinkInPath => "a directory on the config path is a symlink; extensions are only loaded from a path of real directories",
+        error.SymlinkRefused => "pelican.toml is a symlink; as root extensions are not loaded through a symlinked config (point at the real file)",
+        error.UntrustedDirectory => "a directory on the config path is not trusted (must be owned by root or the daemon user and not group/other-writable; the config dir itself never)",
+        error.DanglingSymlink, error.TooManySymlinks => "pelican.toml is a dangling or looping symlink",
+        error.NotDirectory => "a component of the config path is not a directory",
+        else => "the config path failed the trusted-path check",
+    } };
+    return error.Forbidden;
+}
+
+/// Open pelican.toml through c1's trusted walk (pinned parent; as root no
+/// symlink; without root a symlink is followed only to a trusted chain),
+/// then O_NOFOLLOW relative to the pinned dir.
+fn openMain(arena: std.mem.Allocator, main_path: []const u8, sf: *safefile.Fail, diag: *Diag, diag_file: *[]const u8) Error!OpenResult {
+    var t = safefile.open(arena, main_path, false, sf) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .failed,
+        else => return untrustedPath(diag, diag_file, main_path, e),
+    };
+    defer t.close();
+    return openRegular(t.dir, t.name, false);
+}
+
 /// Names ending in ".toml" in the open directory `dfd`, read with
 /// getdents64 on that same fd (never reopened by path).
 fn listToml(arena: std.mem.Allocator, dfd: linux.fd_t, names: *std.ArrayList([]const u8)) Error!void {
@@ -587,21 +616,38 @@ fn listToml(arena: std.mem.Allocator, dfd: linux.fd_t, names: *std.ArrayList([]c
 /// same name adds to (and overrides keys of) the earlier one. On a syntax
 /// error, `diag_file` names the file at fault.
 ///
-/// Safety: drop-ins are opened with O_NOFOLLOW; the directory and each file
-/// must be owned by the daemon's uid or root and not group/other-writable.
-/// A drop-in that fails this, or that sets privileged/uid 0/gid 0 (or edits
-/// an extension that has them), is skipped and named in `Parsed.skipped`.
-/// Root authority from pelican.toml needs it root-owned and not
-/// group/other-writable, else the load fails.
+/// Safety: the config dir is reached through c1's trusted walk
+/// (`config.safefile.open`): every directory from `/` is a real directory
+/// (no symlinks), owned by root or our euid, not group/other-writable
+/// (unless sticky and root-owned), and the config dir itself is never
+/// group/other-writable. Its fd is pinned and everything else is opened
+/// relative to it. pelican.toml goes through the same walk: as root a
+/// symlinked pelican.toml is refused (like c1's loader); without root it
+/// is followed only to a target whose own chain passes. An untrusted path
+/// fails the whole load (error.Forbidden, reason in `diag`).
+/// Drop-ins are opened O_NOFOLLOW under the pinned `extensions.d` fd; the
+/// directory and each file must be owned by the daemon's uid or root and
+/// not group/other-writable. A drop-in that fails this, or that sets
+/// privileged/uid 0/gid 0 (or edits an extension that has them), is skipped
+/// and named in `Parsed.skipped`. Root authority from pelican.toml needs it
+/// root-owned and not group/other-writable, else the load fails.
 pub fn load(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, diag: *Diag, diag_file: *[]const u8) Error!Parsed {
     _ = io; // kept for callers; every file is read through an fd
     var b: Builder = .{ .arena = arena, .base_dir = config_dir };
     var skipped: std.ArrayList([]const u8) = .empty;
     const main_path = try std.fs.path.join(arena, &.{ config_dir, "pelican.toml" });
-    const main_z = try arena.dupeZ(u8, main_path);
-    // pelican.toml may be a symlink (the operator's own file); it must
-    // still resolve to a regular file. A FIFO or device is skipped.
-    switch (openRegular(linux.AT.FDCWD, main_z, true)) {
+    const d_path = try std.fs.path.join(arena, &.{ config_dir, "extensions.d" });
+
+    // Pin the config dir: safefile walks to the parent of "extensions.d".
+    var sf: safefile.Fail = .{};
+    var anchor = safefile.open(arena, d_path, false, &sf) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .{}, // no config dir: nothing configured
+        else => return untrustedPath(diag, diag_file, config_dir, e),
+    };
+    defer anchor.close();
+
+    switch (try openMain(arena, main_path, &sf, diag, diag_file)) {
         .ok => |o| {
             const fd = o.fd;
             defer _ = linux.close(fd);
@@ -624,9 +670,7 @@ pub fn load(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, diag: 
         .symlink, .failed => {},
     }
 
-    const d_path = try std.fs.path.join(arena, &.{ config_dir, "extensions.d" });
-    const d_z = try arena.dupeZ(u8, d_path);
-    const dr = linux.open(d_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    const dr = linux.openat(anchor.dir, "extensions.d", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
     const dfd: ?linux.fd_t = switch (linux.errno(dr)) {
         .SUCCESS => @intCast(dr),
         .NOENT => null,
@@ -953,4 +997,48 @@ test "drop-ins: a FIFO is skipped with a reason, without blocking" {
         if (std.mem.indexOf(u8, m, "pelican.toml: not a regular file") != null) saw_main = true;
     }
     try std.testing.expect(saw_drop and saw_main);
+}
+
+test "h-c5c9: the config path goes through c1's trusted walk" {
+    var td: TestDir = undefined;
+    try td.init("walk");
+    defer td.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const gpa = std.testing.allocator;
+    gpa.free(try td.write("extensions.d/10-ok.toml", "[extensions.ok]\ncommand = [\"/bin/true\"]\n"));
+    var d: Diag = .{};
+    var file: []const u8 = "";
+    try std.testing.expect(findExt(try load(a, std.testing.io, td.path, &d, &file), "ok") != null);
+    // Missing config dir: nothing configured, not an error.
+    const missing = try std.fmt.allocPrint(a, "{s}/nope", .{td.path});
+    try std.testing.expectEqual(@as(usize, 0), (try load(a, std.testing.io, missing, &d, &file)).extensions.len);
+    var zb: [256]u8 = undefined;
+    // A symlinked directory on the path: refused, whole load fails.
+    var lb: [256]u8 = undefined;
+    const link = try std.fmt.bufPrintZ(&lb, "{s}-link", .{td.path});
+    _ = linux.unlink(link);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(try a.dupeZ(u8, td.path), link)));
+    defer _ = linux.unlink(link);
+    const via_link = try a.dupe(u8, link);
+    try std.testing.expectError(error.Forbidden, load(a, std.testing.io, via_link, &d, &file));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg, "symlink") != null);
+    // A config dir others can write: refused.
+    const dz = try a.dupeZ(u8, td.path);
+    _ = linux.chmod(dz, 0o777);
+    try std.testing.expectError(error.Forbidden, load(a, std.testing.io, td.path, &d, &file));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg, "not trusted") != null);
+    _ = linux.chmod(dz, 0o755);
+    // As root, a symlinked pelican.toml is refused (it used to be followed).
+    const target = try td.write("real.toml", "[extensions.viaLink]\ncommand = [\"/bin/true\"]\n");
+    defer gpa.free(target);
+    const mz = try std.fmt.bufPrintZ(&zb, "{s}/pelican.toml", .{td.path});
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlink(target, mz)));
+    if (linux.geteuid() == 0) {
+        try std.testing.expectError(error.Forbidden, load(a, std.testing.io, td.path, &d, &file));
+        try std.testing.expect(std.mem.indexOf(u8, d.msg, "pelican.toml is a symlink") != null);
+    } else {
+        try std.testing.expect(findExt(try load(a, std.testing.io, td.path, &d, &file), "viaLink") != null);
+    }
 }

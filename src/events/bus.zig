@@ -154,8 +154,8 @@ fn realtimeNs() i64 {
 /// - Callbacks (awaiters, subscribers) may call `emit` (it only enqueues),
 ///   `awaitTopic`, `cancelAwait`, `subscribe` and `unsubscribe`. A nested
 ///   `dispatch` or `expire` from a callback returns 0; the refused work is
-///   owed, not dropped: the outer round runs the expiry when it ends and
-///   re-signals the wake for queued events. A nested `Loop.poll`/`run` from
+///   owed, not dropped: the outer round pays it in a bounded iterative
+///   drain when it ends (`endRound`; never recursion). A nested `Loop.poll`/`run` from
 ///   a callback fails with error.Reentrant before consuming any readiness.
 ///   Awaiters registered from a callback wait for the next event;
 ///   subscribers added from a callback receive the next event, even inside
@@ -379,15 +379,23 @@ pub const Bus = struct {
         }
     }
 
-    /// Deliver up to `max` queued events. Returns how many were delivered.
-    /// Returns 0 when called from inside a callback (the call is owed: the
-    /// outer round re-signals the wake when it ends).
+    /// Deliver up to `max` queued events, then pay work owed from callbacks
+    /// (see `endRound`). Returns how many events were delivered, owed ones
+    /// included. Returns 0 when called from inside a callback: the call is
+    /// owed, never dropped.
     pub fn dispatch(self: *Bus, max: usize) usize {
         if (self.busy) {
             self.dispatch_owed = true;
             return 0;
         }
         self.busy = true;
+        const n = self.dispatchRound(max);
+        return n + self.endRound();
+    }
+
+    /// One batch with `busy` held. Callbacks may owe more work; they never
+    /// recurse into delivery.
+    fn dispatchRound(self: *Bus, max: usize) usize {
         var n: usize = 0;
         while (n < max) : (n += 1) {
             const ev = self.q.tryPop() orelse break;
@@ -400,22 +408,59 @@ pub const Bus = struct {
             if (self.subs_dirty) self.settleSubscribers();
         }
         self.dispatched += n;
-        self.endRound();
         return n;
     }
 
-    /// Leave a dispatch/expire round and pay work refused during it.
-    fn endRound(self: *Bus) void {
+    /// Upper bound on owed rounds paid when one dispatch/expire ends.
+    pub const max_owed_rounds = 64;
+
+    /// Leave a dispatch/expire round and pay work refused during it, as a
+    /// bounded iterative drain: `busy` stays held, so a callback that owes
+    /// more work (a nested expire, a short wait re-registered on timeout, a
+    /// nested dispatch) only sets a flag; the stack never grows with it.
+    /// - Owed expiry runs inline with a fresh clock.
+    /// - Owed dispatch: attached, the wake is re-signalled (the loop drains);
+    ///   unattached there is no wake, so up to `opts.batch` events per round
+    ///   are delivered inline.
+    /// After `max_owed_rounds`, leftover work is handed back: attached, to the
+    /// loop (wake / an immediate timer); unattached, the flags stay set and
+    /// the next `dispatch` or `expire` pays them first.
+    /// Returns events delivered by owed dispatch rounds.
+    fn endRound(self: *Bus) usize {
+        var delivered: usize = 0;
+        var rounds: usize = 0;
+        while (rounds < max_owed_rounds) : (rounds += 1) {
+            self.settleSubscribers();
+            if (self.expire_owed) {
+                self.expire_owed = false;
+                _ = self.expireRound(loop_mod.nowNs());
+            } else if (self.dispatch_owed and self.loop == null) {
+                self.dispatch_owed = false;
+                delivered += self.dispatchRound(self.opts.batch);
+            } else break;
+        }
         self.settleSubscribers();
         self.busy = false;
-        if (self.expire_owed) {
-            self.expire_owed = false;
-            _ = self.expire(loop_mod.nowNs());
+        if (self.loop) |l| {
+            if (self.dispatch_owed) {
+                self.dispatch_owed = false;
+                if (self.pendingCount() > 0) self.signal();
+            }
+            if (self.expire_owed) {
+                // Next loop iteration, not this stack. On failure the flag
+                // stays; each timed awaiter also has its own timer.
+                if (l.addTimerAt(loop_mod.nowNs(), 0, self, onAwaitTimer)) |_| {
+                    self.expire_owed = false;
+                } else |_| {}
+            }
         }
-        if (self.dispatch_owed) {
-            self.dispatch_owed = false;
-            if (self.pendingCount() > 0) self.signal();
-        }
+        return delivered;
+    }
+
+    /// Work refused from callbacks and not yet paid (unattached bus past
+    /// `max_owed_rounds`). The next `dispatch` or `expire` pays it.
+    pub fn owedWork(self: *const Bus) bool {
+        return self.expire_owed or self.dispatch_owed;
     }
 
     fn findAwaiter(self: *const Bus, id: u64) ?usize {
@@ -522,7 +567,13 @@ pub const Bus = struct {
             return 0;
         }
         self.busy = true;
-        defer self.endRound();
+        const n = self.expireRound(now_ns);
+        _ = self.endRound();
+        return n;
+    }
+
+    /// One expiry pass with `busy` held.
+    fn expireRound(self: *Bus, now_ns: u64) usize {
         self.snap.clearRetainingCapacity();
         for (self.awaiters.items) |a| if (a.deadline <= now_ns) self.snap.appendAssumeCapacity(a.id);
         var n: usize = 0;
@@ -1128,4 +1179,79 @@ test "fix2: instance sources follow instance id rules" {
     try testing.expect(!validSource("instance:a_b"));
     try testing.expect(!validSource("instance:" ++ "a" ** 64));
     try testing.expect(validSource("instance:" ++ "a" ** 63));
+}
+
+test "h-c5c9: unattached nested dispatch is paid inline, not lost" {
+    var bus = try Bus.init(testing.allocator, .{});
+    defer bus.deinit();
+    const S = struct {
+        bus: *Bus,
+        seen: usize = 0,
+        fn on(ctx: ?*anyopaque, _: *const Event) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.seen += 1;
+            if (s.seen < 5) {
+                _ = s.bus.emit(.{ .topic = "next" }) catch unreachable;
+                _ = s.bus.dispatch(1); // refused: owed
+            }
+        }
+    };
+    var s: S = .{ .bus = &bus };
+    try bus.subscribe(.{ .ctx = &s, .on_event = S.on });
+    _ = try bus.emit(.{ .topic = "first" });
+    // No loop, no wakefd: before the fix the owed dispatch only tried to
+    // signal a wake that does not exist, stranding "next" until some later
+    // caller happened to dispatch.
+    try testing.expectEqual(@as(usize, 5), bus.dispatch(1));
+    try testing.expectEqual(@as(usize, 5), s.seen);
+    try testing.expectEqual(@as(u32, 0), bus.pendingCount());
+    try testing.expect(!bus.owedWork());
+}
+
+test "h-c5c9: expiry callback re-registering short waits does not grow the stack" {
+    var bus = try Bus.init(testing.allocator, .{});
+    defer bus.deinit();
+    const S = struct {
+        bus: *Bus,
+        fires: usize = 0,
+        min_sp: usize = std.math.maxInt(usize),
+        max_sp: usize = 0,
+        limit: usize,
+        fn cb(ctx: ?*anyopaque, _: u64, _: Waiter, r: AwaitResult) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (r != .timeout) return;
+            var marker: u8 = 0;
+            const sp = @intFromPtr(&marker);
+            std.mem.doNotOptimizeAway(&marker);
+            s.fires += 1;
+            // Fire 1 runs from expire itself; owed fires from its drain.
+            if (s.fires > 1) {
+                s.min_sp = @min(s.min_sp, sp);
+                s.max_sp = @max(s.max_sp, sp);
+            }
+            if (s.fires >= s.limit) return;
+            // Re-register a short wait, let it pass, and ask for expiry from
+            // inside the callback (refused: owed).
+            _ = s.bus.awaitTopic("never", .{ .client = 1 }, 1, s, cb) catch unreachable;
+            var ts: linux.timespec = .{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+            _ = s.bus.expire(loop_mod.nowNs());
+        }
+    };
+    // limit > max_owed_rounds: the drain must stop and hand work back.
+    var s: S = .{ .bus = &bus, .limit = Bus.max_owed_rounds + 10 };
+    _ = try bus.awaitTopic("never", .{ .client = 1 }, 1, &s, S.cb);
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
+    try testing.expectEqual(@as(usize, 1), bus.expire(loop_mod.nowNs()));
+    // Bounded: first round + max_owed_rounds owed rounds, rest handed back.
+    try testing.expectEqual(@as(usize, 1 + Bus.max_owed_rounds), s.fires);
+    try testing.expect(bus.owedWork());
+    // Every owed callback ran at the same depth: iteration, not recursion.
+    try testing.expectEqual(s.min_sp, s.max_sp);
+    // The next call pays the rest.
+    while (s.fires < s.limit) _ = bus.expire(loop_mod.nowNs());
+    try testing.expectEqual(s.limit, s.fires);
+    try testing.expect(!bus.owedWork());
+    try testing.expectEqual(@as(usize, 0), bus.awaiterCount());
 }

@@ -36,6 +36,8 @@ pub const State = enum {
     disabled,
 };
 
+pub const ReplyKind = enum { none, hook, command };
+
 pub const Reply = struct {
     /// Hook verdict; null = missing or not a boolean (never approval).
     allow: ?bool = null,
@@ -86,6 +88,9 @@ pub const Ext = struct {
     next_id: u64 = 1,
     /// Request id we wait on (0 = none) and its reply once it arrives.
     waiting_id: u64 = 0,
+    /// Which reply `waiting_id` expects: a hook_result for a hook, a
+    /// command_result for a command. Any other kind is refused.
+    waiting_kind: ReplyKind = .none,
     reply: ?Reply = null,
 
     pub fn init(gpa: std.mem.Allocator, cfg: extconfig.ExtConfig) Ext {
@@ -110,6 +115,7 @@ pub const Ext = struct {
         if (self.reply) |r| self.gpa.free(r.text);
         self.reply = null;
         self.waiting_id = 0;
+        self.waiting_kind = .none;
     }
 
     pub fn resetMeta(self: *Ext) void {
