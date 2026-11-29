@@ -77,6 +77,10 @@ pub const Settings = struct {
     /// Ignore limit changes smaller than max(deadband * old, deadband_min).
     deadband: f64 = 0.05,
     deadband_min: u64 = 4 * MiB,
+    /// Fraction of the pool the elastic split leaves unallocated, so
+    /// arrivals and growth fit without forcing other limits down inside
+    /// their cooldown. Ignored when memory_elastic is off.
+    lend_reserve: f64 = 0.10,
 };
 
 pub const Pressure = struct { some_avg10: f32 = 0, full_avg10: f32 = 0 };
@@ -154,7 +158,14 @@ pub const Snapshot = struct {
     base_memory_current: u64 = 0,
 };
 
-pub const Limit = struct { id: []const u8, high: u64, max: u64 };
+pub const Limit = struct {
+    id: []const u8,
+    high: u64,
+    max: u64,
+    /// Lowered inside its cooldown because the pool required it (lent
+    /// memory reclaimed for an arrival); never set for ordinary changes.
+    forced: bool = false,
+};
 pub const EvictReason = enum { idle_timeout, awaiting, pressure, budget, slot, preempted };
 pub const Evict = struct { id: []const u8, reason: EvictReason, freed: u64 };
 pub const Admit = struct { id: []const u8, kind: RequestKind, high: u64, max: u64 };
@@ -179,6 +190,8 @@ pub const Plan = struct {
     /// Running execs that may not be evicted hold guarantees above the pool;
     /// their memory.high was scaled below memory_min to keep the budget.
     overcommitted: bool = false,
+    /// Limits lowered inside their cooldown because the pool required it.
+    forced_decreases: u32 = 0,
 
     pub fn decisionCount(self: Plan) usize {
         return self.limits.len + self.admit.len + self.queue.len + self.evict.len + self.freeze.len;
@@ -273,6 +286,8 @@ pub const Governor = struct {
         for (p.admit) |a| {
             const m = try self.memoFor(gpa, a.id);
             m.admit_ms = snap.now_ms;
+            m.limit_ms = snap.now_ms; // admission sets the first limit
+            m.high = a.high;
             m.gen = self.gen;
         }
         for (p.evict) |e| {
@@ -621,54 +636,94 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             cp.* = it.want - it.b.min;
             wt.* = it.weight;
         }
-        remaining -= try waterFill(arena, remaining, caps, ws, got);
+        // Hold back a slice of the pool (elastic only): arrivals and growth
+        // take it first, so kept limits rarely have to be forced down.
+        const keep = if (s.memory_elastic) @min(remaining, fracOf(pool, std.math.clamp(s.lend_reserve, 0, 1))) else 0;
+        remaining -= try waterFill(arena, remaining - keep, caps, ws, got);
         for (items, got) |*it, g| it.alloc += g;
-        if (s.memory_elastic and remaining > 0) {
+        if (s.memory_elastic and remaining > keep) {
             // Lend leftover headroom to busy instances, up to their max.
             for (items, caps) |it, *cp| cp.* = if (it.busy) it.b.max - it.alloc else 0;
-            remaining -= try waterFill(arena, remaining, caps, ws, got);
+            remaining -= try waterFill(arena, remaining - keep, caps, ws, got);
             for (items, got) |*it, g| it.alloc += g;
         }
     }
 
-    // 6. Hysteresis: keep the old value inside the deadband, and keep old
-    // values during cooldown for decreases while the total still fits.
+    // 6. Hysteresis. Keep the old value inside the deadband, keep old values
+    // during the cooldown (busy instances may still grow), then make the
+    // total fit the pool: first trim increases back toward their old value,
+    // and only then release kept decreases. Kept values win over growth, so
+    // limits do not bounce back down within the cooldown.
     var limits: std.ArrayList(Limit) = .empty;
     {
-        var total: u64 = 0;
         const final = try arena.alloc(u64, n);
-        for (items, final) |it, *f| {
+        const kept_dec = try arena.alloc(bool, n);
+        const floor = try arena.alloc(u64, n);
+        const was_forced = try arena.alloc(bool, n);
+        @memset(was_forced, false);
+        var total: u64 = 0;
+        var forced: u32 = 0;
+        for (items, final, kept_dec, floor) |it, *f, *kd, *fl| {
             f.* = it.alloc;
+            kd.* = false;
             const prev = it.prev;
-            if (prev == 0 or prev < it.b.min or prev > it.b.max) {
-                total += f.*;
-                continue;
+            const valid = prev != 0 and prev >= it.b.min and prev <= it.b.max;
+            fl.* = if (valid) @min(it.alloc, prev) else it.alloc;
+            if (valid) {
+                const band = @max(fracOf(prev, s.deadband), s.deadband_min);
+                const cooling = inCooldown(it.limit_ms, now, s.cooldown_ms);
+                if (it.alloc >= prev) {
+                    if (it.alloc - prev <= band or (cooling and !it.busy)) f.* = prev;
+                    // An increase may be trimmed back down to prev.
+                    fl.* = @max(it.b.min, prev);
+                } else if (prev - it.alloc <= band or cooling) {
+                    f.* = prev;
+                    kd.* = true;
+                }
+            } else if (it.admitted or prev == 0) {
+                fl.* = it.b.min;
             }
-            const band = @max(fracOf(prev, s.deadband), s.deadband_min);
-            const delta = if (prev > it.alloc) prev - it.alloc else it.alloc - prev;
-            if (prev <= it.alloc) {
-                // Increase: skip if small. Busy instances bypass cooldown.
-                const cooling = !it.busy and inCooldown(it.limit_ms, now, s.cooldown_ms);
-                if (delta <= band or cooling) f.* = prev;
-            }
+            fl.* = @min(fl.*, f.*);
             total += f.*;
         }
-        var slack = pool -| total;
-        for (items, final) |it, *f| {
-            const prev = it.prev;
-            if (prev == 0 or prev < it.b.min or prev > it.b.max or prev <= f.*) continue;
-            const band = @max(fracOf(prev, s.deadband), s.deadband_min);
-            const delta = prev - f.*;
-            if ((delta <= band or inCooldown(it.limit_ms, now, s.cooldown_ms)) and delta <= slack) {
-                slack -= delta;
-                f.* = prev;
+        if (total > pool) {
+            var over = total - pool;
+            // Trim growth (and new arrivals down to their min).
+            var trimmable: u64 = 0;
+            for (final, floor, kept_dec) |f, fl, kd| {
+                if (!kd) trimmable += f - fl;
             }
+            if (trimmable > 0) {
+                const need = @min(over, trimmable);
+                var cut_total: u64 = 0;
+                for (final, floor, kept_dec) |*f, fl, kd| {
+                    if (kd or f.* == fl) continue;
+                    const room = f.* - fl;
+                    const cut = @min(room, @as(u64, @intCast((@as(u128, need) * room + trimmable - 1) / trimmable)));
+                    f.* -= cut;
+                    cut_total += cut;
+                }
+                over -|= cut_total;
+            }
+            // Still over: give up kept decreases.
+            for (items, final, kept_dec, was_forced) |it, *f, kd, *wf| {
+                if (over == 0) break;
+                if (!kd) continue;
+                const back = @min(over, f.* - it.alloc);
+                f.* -= back;
+                over -= back;
+                if (back > 0) {
+                    forced += 1;
+                    wf.* = true;
+                }
+            }
+            std.debug.assert(over == 0);
         }
         var allocated: u64 = 0;
-        for (items, final) |it, f| {
+        for (items, final, was_forced) |it, f, wf| {
             allocated += f;
             if (it.admitted) continue;
-            if (f != it.prev) try limits.append(arena, .{ .id = it.id, .high = f, .max = @max(f, @min(it.b.max, pool)) });
+            if (f != it.prev) try limits.append(arena, .{ .id = it.id, .high = f, .max = @max(f, @min(it.b.max, pool)), .forced = wf });
         }
         for (admit_bounds.items) |ab| {
             for (items, final) |it, f| if (it.admitted and it.id.ptr == ab.r.id.ptr) {
@@ -689,6 +744,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             .allocated = allocated,
             .active = acct.active,
             .overcommitted = overcommitted,
+            .forced_decreases = forced,
         };
     }
 }
