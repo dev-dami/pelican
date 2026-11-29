@@ -260,6 +260,8 @@ pub fn decodeDetailed(arena: std.mem.Allocator, line: []const u8) error{OutOfMem
             .code = code.unknown_method,
             .message = try std.fmt.allocPrint(arena, "unknown method '{s}'", .{m.string}),
         } };
+        // id 0 is reserved for connection-level errors from the daemon.
+        if (obj.get("id") == null or id == 0) return .{ .fail = .{ .code = code.bad_request, .message = "request id must be a positive integer (0 is reserved for connection-level errors)" } };
         const params = obj.get("params");
         if (params) |p| if (p != .object and p != .null) return .{ .fail = .{ .id = id, .code = code.bad_params, .message = "params must be an object" } };
         return .{ .ok = .{ .request = .{ .id = id, .method = method, .params = if (params) |p| (if (p == .null) null else p) else null } } };
@@ -556,6 +558,21 @@ test "decode reports bad input without panicking" {
     const u = try decodeDetailed(a, "{\"v\":1,\"id\":3,\"method\":\"fly\"}");
     try testing.expectEqualStrings(code.unknown_method, u.fail.code);
     try testing.expectEqual(@as(u64, 3), u.fail.id);
+}
+
+test "requests need a positive id; 0 and missing are refused at connection level" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "{\"v\":1,\"method\":\"ping\"}", "{\"v\":1,\"id\":0,\"method\":\"ping\"}" }) |line| {
+        const d = try decodeDetailed(a, line);
+        try std.testing.expectEqualStrings(code.bad_request, d.fail.code);
+        try std.testing.expectEqual(@as(u64, 0), d.fail.id);
+    }
+    // A response may carry id 0 (connection-level error).
+    const r = try decodeDetailed(a, "{\"v\":1,\"id\":0,\"error\":{\"code\":\"busy\",\"message\":\"x\"}}");
+    try std.testing.expectEqual(@as(u64, 0), r.ok.response.id);
+    try std.testing.expectEqual(@as(u64, 3), (try decodeDetailed(a, "{\"v\":1,\"id\":3,\"method\":\"ping\"}")).ok.request.id);
 }
 
 test "line buffer frames lines and enforces max line" {
