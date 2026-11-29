@@ -14,22 +14,29 @@ pub fn fsyncDir(dir: Dir) void {
 /// fsync(dir). A crash leaves either the old file or the new one, plus at
 /// worst a stray `.tmp` that `cleanTmp` removes.
 pub fn atomicWrite(io: Io, dir: Dir, name: []const u8, bytes: []const u8) !void {
-    return atomicWriteOpts(io, dir, name, bytes, true);
+    return atomicWriteOpts(io, dir, name, bytes, .full);
 }
 
-/// atomicWrite with fsync optional (`durable = false`: still tmp+rename, so
-/// never torn, but may be lost on power failure; the journal covers it).
-pub fn atomicWriteOpts(io: Io, dir: Dir, name: []const u8, bytes: []const u8, durable: bool) !void {
+pub const Sync = enum {
+    /// fsync file and dir: durable on return.
+    full,
+    /// fsync file only; caller fsyncs the dir once after a batch of renames.
+    file,
+    /// No fsync: still tmp+rename (never torn), may be lost on power failure.
+    none,
+};
+
+pub fn atomicWriteOpts(io: Io, dir: Dir, name: []const u8, bytes: []const u8, sync: Sync) !void {
     var tmp_buf: [Dir.max_path_bytes]u8 = undefined;
     const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{name});
     {
         const f = try dir.createFile(io, tmp, .{ .truncate = true });
         defer f.close(io);
         try f.writeStreamingAll(io, bytes);
-        if (durable) try f.sync(io);
+        if (sync != .none) try f.sync(io);
     }
     try Dir.rename(dir, tmp, dir, name, io);
-    if (durable) fsyncDir(dir);
+    if (sync == .full) fsyncDir(dir);
 }
 
 /// Remove `*.tmp` files left by an interrupted atomicWrite. Returns count.
