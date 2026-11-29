@@ -13,6 +13,7 @@ const MiB = 1024 * 1024;
 fn rootOrSkip() !cg.Base {
     if (linux.geteuid() != 0) return error.SkipZigTest;
     if (std.testing.environ.getPosix("PELICAN_C2_ROOTLESS") != null) return error.SkipZigTest;
+    if (std.testing.environ.getPosix("PELICAN_C2_EXPECT_UNAVAILABLE") != null) return error.SkipZigTest;
     return switch (cg.probe(std.testing.allocator, .{ .root_path = test_root, .mode = .root })) {
         .available => |b| b,
         .unavailable => error.SkipZigTest,
@@ -206,4 +207,13 @@ test "live rootless: delegated cgroup from /proc/self/cgroup" {
     _ = try child.wait(io);
     child.id = null;
     std.debug.print("rootless ok: base={s} host_limits_settable={}\n", .{ t.base.path, cg.hostLimitsSettable(t) });
+}
+
+test "live rootless: no delegation reports unavailable" {
+    if (std.testing.environ.getPosix("PELICAN_C2_EXPECT_UNAVAILABLE") == null) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const p = cg.probe(arena_state.allocator(), .{});
+    try std.testing.expect(p == .unavailable);
+    std.debug.print("unavailable: {s}\n", .{p.unavailable});
 }
