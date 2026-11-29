@@ -1,0 +1,302 @@
+//! In-process test: starts the server on a temp socket with a fake backend
+//! in a thread, then talks to it over the real unix socket.
+const std = @import("std");
+const linux = std.os.linux;
+const protocol = @import("../protocol/root.zig");
+const be = @import("backend.zig");
+const server = @import("server.zig");
+const daemon = @import("root.zig");
+
+const testing = std.testing;
+
+const Fake = struct {
+    names: std.ArrayList([]const u8) = .empty,
+    gpa: std.mem.Allocator,
+    seq: u64 = 100,
+    shut: bool = false,
+
+    const vt: be.Backend.VTable = .{
+        .list = list,
+        .spawn = spawn,
+        .exec = exec,
+        .read = read,
+        .write = write,
+        .lifecycle = lifecycle,
+        .emit = emit,
+        .status = status,
+        .reload = reload,
+        .tick = tick,
+        .shutdown = shutdown,
+    };
+    fn me(p: *anyopaque) *Fake {
+        return @ptrCast(@alignCast(p));
+    }
+    fn list(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const be.InstanceRow) {
+        const self = me(p);
+        const rows = a.alloc(be.InstanceRow, self.names.items.len) catch unreachable;
+        for (self.names.items, 0..) |n, i| rows[i] = .{ .name = n, .state = "active", .memory_max = 256 << 20, .memory_current = 1 << 20, .last_active_ms = 1 };
+        return .{ .ok = rows };
+    }
+    fn spawn(p: *anyopaque, a: std.mem.Allocator, s: be.SpawnSpec) be.Outcome(be.InstanceRow) {
+        _ = a;
+        const self = me(p);
+        for (self.names.items) |n| if (std.mem.eql(u8, n, s.name)) return be.fail(be.InstanceRow, protocol.code.exists, "exists");
+        self.names.append(self.gpa, self.gpa.dupe(u8, s.name) catch unreachable) catch unreachable;
+        return .{ .ok = .{ .name = s.name, .state = "created", .memory_max = s.memory_max orelse 0 } };
+    }
+    fn exec(p: *anyopaque, a: std.mem.Allocator, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
+        _ = p;
+        _ = name;
+        // Real host process with pipes: exercises the streaming path.
+        const child = std.process.spawn(testing.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.ExecHandle, a, "fake", "spawn", e);
+        const pfd = linux.pidfd_open(child.id.?, 0);
+        return .{ .ok = .{ .stdout_fd = child.stdout.?.handle, .stderr_fd = child.stderr.?.handle, .pidfd = @intCast(pfd) } };
+    }
+    fn read(p: *anyopaque, a: std.mem.Allocator, n: []const u8, path: []const u8, off: u64, max: usize) be.Outcome(be.ReadResult) {
+        _ = p;
+        _ = n;
+        _ = path;
+        _ = off;
+        _ = max;
+        return be.fromError(be.ReadResult, a, "instance", "read", error.NotImplemented);
+    }
+    fn write(p: *anyopaque, a: std.mem.Allocator, n: []const u8, path: []const u8, d: []const u8, ap: bool) be.Outcome(u64) {
+        _ = p;
+        _ = a;
+        _ = n;
+        _ = path;
+        _ = ap;
+        return .{ .ok = d.len };
+    }
+    fn lifecycle(p: *anyopaque, a: std.mem.Allocator, n: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
+        _ = p;
+        _ = a;
+        _ = n;
+        return .{ .ok = @tagName(op) };
+    }
+    fn emit(p: *anyopaque, a: std.mem.Allocator, t: []const u8, s: []const u8, pl: ?std.json.Value) be.Outcome(be.EmitResult) {
+        _ = a;
+        _ = t;
+        _ = s;
+        _ = pl;
+        const self = me(p);
+        self.seq += 1;
+        return .{ .ok = .{ .seq = self.seq, .durable = false } };
+    }
+    fn status(p: *anyopaque, a: std.mem.Allocator) be.Outcome(be.Status) {
+        _ = a;
+        const self = me(p);
+        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len) } };
+    }
+    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome(void) {
+        _ = p;
+        return be.fromError(void, a, "config", "reload", error.NotImplemented);
+    }
+    fn tick(p: *anyopaque, a: std.mem.Allocator) void {
+        _ = p;
+        _ = a;
+    }
+    fn shutdown(p: *anyopaque, a: std.mem.Allocator) void {
+        _ = a;
+        me(p).shut = true;
+    }
+};
+
+/// Blocking test client over a raw fd.
+const Conn = struct {
+    fd: i32,
+    lb: protocol.LineBuffer = .{},
+    arena: std.heap.ArenaAllocator,
+    next: u64 = 1,
+
+    fn open(path: []const u8) !Conn {
+        return .{ .fd = try daemon.connectUnix(path), .arena = .init(testing.allocator) };
+    }
+    fn close(self: *Conn) void {
+        _ = linux.close(self.fd);
+        self.lb.deinit(testing.allocator);
+        self.arena.deinit();
+    }
+    fn sendRaw(self: *Conn, bytes: []const u8) void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const r = linux.sendto(self.fd, bytes[off..].ptr, bytes.len - off, linux.MSG.NOSIGNAL, null, 0);
+            if (linux.errno(r) != .SUCCESS) return;
+            off += r;
+        }
+    }
+    fn send(self: *Conn, method: protocol.Method, params: ?std.json.Value) !u64 {
+        const id = self.next;
+        self.next += 1;
+        const line = try protocol.encodeAlloc(self.arena.allocator(), .{ .request = .{ .id = id, .method = method, .params = params } });
+        self.sendRaw(line);
+        return id;
+    }
+    fn recv(self: *Conn) !protocol.Message {
+        while (true) {
+            if (try self.lb.nextLine()) |line| return protocol.decode(self.arena.allocator(), line);
+            const room = try self.lb.writable(testing.allocator, 4096);
+            const r = linux.read(self.fd, room.ptr, room.len);
+            if (linux.errno(r) != .SUCCESS or r == 0) return error.Closed;
+            self.lb.commit(r);
+        }
+    }
+    fn call(self: *Conn, method: protocol.Method, params: ?std.json.Value) !protocol.Response {
+        const id = try self.send(method, params);
+        const m = try self.recv();
+        try testing.expectEqual(id, m.response.id);
+        return m.response;
+    }
+    fn obj(self: *Conn) protocol.Obj {
+        return protocol.Obj.init(self.arena.allocator());
+    }
+};
+
+fn serve(srv: *server.Server) void {
+    srv.run() catch {};
+}
+
+test "in-process daemon: handshake, ping, list, emit, await, exec, errors" {
+    const gpa = testing.allocator;
+    var pbuf: [128]u8 = undefined;
+    const sock = try std.fmt.bufPrint(&pbuf, "/tmp/pelican-c6-test-{d}.sock", .{linux.getpid()});
+    const lfd = try daemon.listenUnix(sock, 0o600, null);
+    var fake: Fake = .{ .gpa = gpa };
+    defer {
+        for (fake.names.items) |n| gpa.free(n);
+        fake.names.deinit(gpa);
+    }
+    var srv = try server.Server.init(gpa, .{ .ptr = &fake, .vt = &Fake.vt }, .{ .listen_fd = lfd, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50, .socket_path = sock });
+    defer {
+        srv.deinit();
+        _ = linux.close(lfd);
+        var zb: [129]u8 = undefined;
+        _ = linux.unlink(std.fmt.bufPrintZ(&zb, "{s}", .{sock}) catch unreachable);
+    }
+    const th = try std.Thread.spawn(.{}, serve, .{&srv});
+
+    var c = try Conn.open(sock);
+    defer c.close();
+    const a = c.arena.allocator();
+
+    // Before hello: refused.
+    const pre = try c.call(.ping, null);
+    try testing.expectEqualStrings(protocol.code.handshake_required, pre.@"error".?.code);
+    // Handshake.
+    var h = c.obj();
+    try h.int(a, "version", protocol.version);
+    const hello = try c.call(.hello, h.value());
+    try testing.expectEqual(@as(u64, protocol.version), protocol.getU64(hello.result, "version").?);
+    // Ping.
+    try testing.expect(protocol.getBool((try c.call(.ping, null)).result, "pong").?);
+    // List (empty), spawn, list again.
+    const l0 = try c.call(.list, null);
+    try testing.expectEqual(@as(usize, 0), protocol.getField(l0.result, "instances").?.array.items.len);
+    var sp = c.obj();
+    try sp.str(a, "name", "web");
+    try sp.int(a, "memory_max", 256 << 20);
+    _ = (try c.call(.spawn, sp.value())).result.?;
+    const l1 = try c.call(.list, null);
+    const rows = protocol.getField(l1.result, "instances").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("web", protocol.getStr(rows[0], "name").?);
+    // Duplicate spawn -> error with code.
+    try testing.expectEqualStrings("exists", (try c.call(.spawn, sp.value())).@"error".?.code);
+    // Module stub -> clear not_implemented.
+    const rd = c.obj();
+    var rdp = rd;
+    try rdp.str(a, "name", "web");
+    try rdp.str(a, "path", "x");
+    const rr = try c.call(.read, rdp.value());
+    try testing.expectEqualStrings("not_implemented", rr.@"error".?.code);
+    try testing.expect(std.mem.indexOf(u8, rr.@"error".?.message, "instance") != null);
+
+    // Await on a second connection, emit from the first.
+    var w = try Conn.open(sock);
+    defer w.close();
+    const wa = w.arena.allocator();
+    var wh = w.obj();
+    try wh.int(wa, "version", protocol.version);
+    _ = try w.call(.hello, wh.value());
+    var aw = w.obj();
+    try aw.str(wa, "topic", "review.*");
+    try aw.int(wa, "count", 2);
+    try aw.int(wa, "timeout_ms", 5000);
+    const await_id = try w.send(.await, aw.value());
+    _ = try w.call(.ping, null); // ensures the await is registered first
+    for ([_][]const u8{ "review.failed", "other.topic", "review.passed" }) |t| {
+        var em = c.obj();
+        try em.str(a, "topic", t);
+        try em.put(a, "payload", .{ .integer = 7 });
+        const er = try c.call(.emit, em.value());
+        try testing.expect(protocol.getU64(er.result, "seq").? > 100);
+    }
+    const e1 = try w.recv();
+    try testing.expectEqualStrings("review.failed", e1.event.topic);
+    try testing.expectEqual(await_id, e1.event.id);
+    try testing.expectEqual(@as(i64, 7), e1.event.payload.?.integer);
+    const e2 = try w.recv();
+    try testing.expectEqualStrings("review.passed", e2.event.topic);
+    const done = try w.recv();
+    try testing.expectEqual(await_id, done.response.id);
+    try testing.expectEqual(@as(u64, 2), protocol.getU64(done.response.result, "events").?);
+    try testing.expectEqual(false, protocol.getBool(done.response.result, "timed_out").?);
+    // Await timeout.
+    var at = w.obj();
+    try at.str(wa, "topic", "never");
+    try at.int(wa, "timeout_ms", 100);
+    const to = try w.call(.await, at.value());
+    try testing.expect(protocol.getBool(to.result, "timed_out").?);
+
+    // Exec streams stdout/stderr and the exit code.
+    var ex = c.obj();
+    try ex.str(a, "name", "web");
+    var argv = std.json.Array.init(a);
+    for ([_][]const u8{ "/bin/sh", "-c", "printf out; printf err >&2; exit 3" }) |s| try argv.append(.{ .string = s });
+    try ex.put(a, "argv", .{ .array = argv });
+    const xid = try c.send(.exec, ex.value());
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var errb: std.ArrayList(u8) = .empty;
+    defer errb.deinit(gpa);
+    const code = while (true) {
+        const m = try c.recv();
+        switch (m) {
+            .chunk => |ch| try (if (ch.stream == .stdout) &out else &errb).appendSlice(gpa, ch.data),
+            .response => |r| {
+                try testing.expectEqual(xid, r.id);
+                break protocol.getU64(r.result, "exit_code").?;
+            },
+            else => return error.Unexpected,
+        }
+    };
+    try testing.expectEqual(@as(u64, 3), code);
+    try testing.expectEqualStrings("out", out.items);
+    try testing.expectEqualStrings("err", errb.items);
+
+    // Bad JSON and version mismatch get coded errors.
+    c.sendRaw("this is not json\n");
+    try testing.expectEqualStrings("bad_request", (try c.recv()).response.@"error".?.code);
+    var bad = try Conn.open(sock);
+    defer bad.close();
+    bad.sendRaw("{\"v\":99,\"id\":5,\"method\":\"hello\"}\n");
+    const vm = (try bad.recv()).response;
+    try testing.expectEqual(@as(u64, 5), vm.id);
+    try testing.expectEqualStrings("version_mismatch", vm.@"error".?.code);
+    try testing.expectError(error.Closed, bad.recv());
+
+    // Oversized line: error then close.
+    var big = try Conn.open(sock);
+    defer big.close();
+    const junk = try gpa.alloc(u8, protocol.max_line + 10);
+    defer gpa.free(junk);
+    @memset(junk, 'a');
+    big.sendRaw(junk);
+    try testing.expectEqualStrings("line_too_long", (try big.recv()).response.@"error".?.code);
+
+    // Graceful shutdown.
+    const sd = try c.call(.shutdown, null);
+    try testing.expect(protocol.getBool(sd.result, "stopping").?);
+    th.join();
+    try testing.expect(fake.shut);
+}
