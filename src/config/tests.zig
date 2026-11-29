@@ -349,6 +349,35 @@ test "5000 actions parse in bounded CPU time (no quadratic lookups)" {
     }
 }
 
+test "keys under a dotted action name miss the index: unknown, no linear scan" {
+    var f = Fx.init();
+    defer f.deinit();
+    const n = 5000;
+    const misses = 40000;
+    var aw: std.Io.Writer.Allocating = .init(f.a());
+    // Top-level dotted keys whose action name ("q.000001") has a dot, so it
+    // is never indexed. They come first: later keys belong to the headers.
+    for (0..misses) |k| try aw.writer.print("actions.q.{d:0>6}.on = 1\n", .{k});
+    // Action names the same length as the missed names, so a scan cannot
+    // reject them by length alone.
+    for (0..n) |k| try aw.writer.print("[actions.a{d:0>7}]\non = \"e\"\ninstance = \"i\"\ncommand = [\"x\"]\n", .{k});
+    const linux = std.os.linux;
+    var t0: linux.timespec = undefined;
+    var t1: linux.timespec = undefined;
+    _ = linux.clock_gettime(.THREAD_CPUTIME_ID, &t0);
+    const cfg = try f.ok(aw.written());
+    _ = linux.clock_gettime(.THREAD_CPUTIME_ID, &t1);
+    try t.expectEqual(@as(usize, n), cfg.actions.len);
+    try t.expectEqual(@as(usize, misses), f.d.warnings.len);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "unknown key 'actions.q.000000.on'") != null);
+    const ms = (@as(i64, t1.sec) - t0.sec) * 1000 + @divTrunc(@as(i64, t1.nsec) - t0.nsec, std.time.ns_per_ms);
+    // The scanning version did misses x actions string compares (2e8).
+    if (ms >= 1500) {
+        std.debug.print("{d} index misses took {d} ms of CPU\n", .{ misses, ms });
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "set never writes a file the reader would reject (1 MiB cap)" {
     var f = Fx.init();
     defer f.deinit();

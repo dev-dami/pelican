@@ -412,8 +412,12 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
         var want: []const u8 = "";
         const assign = TomlAssign{ .v = e.value, .want = &want };
         const act: ?usize = if (actionNameOf(e.path)) |n| by_name.get(n) else null;
+        // Every action is in by_name, so a miss under "actions." is an
+        // unknown key: never fall back to withField's linear scan.
         const res = if (act) |ai|
             actionField(&acts.items[ai], e.path["actions.".len + acts.items[ai].name.len + 1 ..], assign)
+        else if (std.mem.startsWith(u8, e.path, "actions."))
+            false
         else
             withField(&cfg, e.path, assign);
         const found = res catch |err| switch (err) {
