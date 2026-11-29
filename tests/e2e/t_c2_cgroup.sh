@@ -21,12 +21,18 @@ fi
 work="$(mktemp -d /tmp/pelican-c2-e2e.XXXXXX)"
 created_user=0
 cleanup() {
+  # Only remove what this run created (recorded below); never touch a
+  # pre-existing account, never `userdel -r`.
   if [[ $created_user -eq 1 ]]; then
     uid="$(id -u "$user" 2>/dev/null || true)"
     [[ -n "$uid" ]] && systemctl stop "user@$uid.service" 2>/dev/null || true
     userdel "$user" 2>/dev/null || true
   fi
-  for d in "$test_cg"*; do [[ -d "$d" ]] && find "$d" -depth -type d -exec rmdir {} ; 2>/dev/null; done; true
+  # The transient --scope ends with its process; the test cgroups are ours.
+  for d in "$test_cg" "$test_cg"-*; do
+    [[ -d "$d" ]] && find "$d" -depth -type d -exec rmdir {} \; 2>/dev/null
+  done
+  true
   rm -rf "$work"
 }
 trap cleanup EXIT
