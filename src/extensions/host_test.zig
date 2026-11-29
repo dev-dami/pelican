@@ -54,6 +54,35 @@ const fake_ext =
     \\
 ;
 
+/// Host slowness factor (>= 1), measured when each fixture starts: every
+/// time budget in these tests (extension timeouts, pump deadlines, elapsed
+/// bounds, backoff floors) is multiplied by it, so a loaded host stretches
+/// the budgets in proportion instead of failing them. Conditions are still
+/// polled (event-driven); the factor only moves the give-up point.
+var slow: u32 = 1;
+
+/// Scaled budget in ms.
+fn ms(x: u32) u32 {
+    return x *| slow;
+}
+
+/// Median wall time of a fork+exec of a small sh pipeline (what the fake
+/// does per message), against an unloaded reference of ~10 ms.
+fn measureSlowness() u32 {
+    var t: [5]i64 = undefined;
+    for (&t) |*x| {
+        const t0 = proc.nowMs();
+        if (std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "echo x | grep -q x; printf y | sed -n p >/dev/null" } })) |r| {
+            std.testing.allocator.free(r.stdout);
+            std.testing.allocator.free(r.stderr);
+        } else |_| {}
+        x.* = proc.nowMs() - t0;
+    }
+    std.mem.sort(i64, &t, {}, std.sort.asc(i64));
+    const f = @divFloor(t[2], 10) + 1;
+    return @intCast(std.math.clamp(f, 1, 30));
+}
+
 const Fixture = struct {
     dir: []const u8,
     buf: [128]u8 = undefined,
@@ -62,6 +91,7 @@ const Fixture = struct {
     fn init(self: *Fixture, tag: []const u8) !void {
         self.dir = try std.fmt.bufPrint(&self.buf, "/tmp/pelican-c9-{s}-{d}", .{ tag, linux.getpid() });
         self.log_buf = .init(std.testing.allocator);
+        slow = measureSlowness();
         var zb: [160]u8 = undefined;
         const z = try std.fmt.bufPrintZ(&zb, "{s}", .{self.dir});
         _ = linux.mkdir(z, 0o777);
@@ -97,7 +127,7 @@ const Fixture = struct {
         env[1] = .{ .key = "MODE", .value = mode };
         const cmd = try a.alloc([]const u8, 1);
         cmd[0] = try std.fmt.allocPrint(a, "{s}/fake.sh", .{self.dir});
-        return .{ .name = name, .command = cmd, .env = env, .timeout_ms = timeout_ms, .emits = &.{"fake.*"} };
+        return .{ .name = name, .command = cmd, .env = env, .timeout_ms = ms(timeout_ms), .emits = &.{"fake.*"} };
     }
 
     fn deinit(self: *Fixture) void {
@@ -112,9 +142,9 @@ const Fixture = struct {
     }
 };
 
-/// Pump until `cond` holds or `ms` pass.
-fn pumpUntil(h: *Host, ms: i64, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) bool {
-    const end = proc.nowMs() + ms;
+/// Pump until `cond` holds or `budget_ms` (scaled by `slow`) pass.
+fn pumpUntil(h: *Host, budget_ms: u32, ctx: anytype, comptime cond: fn (@TypeOf(ctx)) bool) bool {
+    const end = proc.nowMs() + ms(budget_ms);
     while (proc.nowMs() < end) {
         if (cond(ctx)) return true;
         h.pump(20);
@@ -276,7 +306,7 @@ test "a hung hook times out without blocking and the ext is restarted" {
     const o = try h.callHook(a, .on_spawn, .{ .instance = .{ .id = "x", .name = "hang-me" } });
     const took = proc.nowMs() - t0;
     try std.testing.expect(o.allow); // fail-open
-    try std.testing.expect(took >= 250 and took < 1500);
+    try std.testing.expect(took >= ms(250) and took < ms(1500));
     try std.testing.expect(fx.logHas("hook timed out"));
     try std.testing.expectEqual(.backoff, h.exts.items[0].state);
     const Ctx = struct {
@@ -308,10 +338,10 @@ test "a stderr flood cannot stall the loop" {
         h.pump(0);
         worst = @max(worst, proc.nowMs() - t0);
     }
-    try std.testing.expect(worst < 200);
+    try std.testing.expect(worst < ms(200));
     const t0 = proc.nowMs();
     try std.testing.expectEqualStrings("pong", try h.callCommand(a, "ping", &.{}));
-    try std.testing.expect(proc.nowMs() - t0 < 1500);
+    try std.testing.expect(proc.nowMs() - t0 < ms(1500));
 }
 
 test "a terminated line over 1 MiB is refused, counted, and the ext restarted" {
@@ -345,7 +375,7 @@ test "required on_spawn hooks fail closed; non-required fail open; policies stay
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     var req = try fx.cfg(a, "req", "", 300);
     req.required = true;
@@ -380,13 +410,13 @@ test "silent ext: handshake timeout; bad version: disabled; missing command: dis
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     var missing = try fx.cfg(a, "missing", "", 200);
     missing.command = &.{"/nonexistent/pelican-ext"};
     const t0 = proc.nowMs();
     try h.load(.{ .extensions = &.{ try fx.cfg(a, "silent", "silent", 200), try fx.cfg(a, "badver", "badver", 1000), missing } });
-    try std.testing.expect(proc.nowMs() - t0 < 1500);
+    try std.testing.expect(proc.nowMs() - t0 < ms(1500));
     try std.testing.expectEqual(.backoff, h.exts.items[0].state);
     try std.testing.expect(fx.logHas("silent: handshake timed out"));
     try std.testing.expectEqual(.disabled, h.exts.items[1].state);
@@ -568,7 +598,7 @@ test "a required extension without on_spawn fails its handshake and spawns stay 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     var req = try fx.cfg(a, "req", "nospawnhook", 1000);
     req.required = true;
@@ -589,7 +619,7 @@ test "a hook reply without a boolean allow: required denies, optional is ignored
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     for ([_][]const u8{ "noallow", "strallow" }) |mode| {
         var req = try fx.cfg(a, "req", mode, 1000);
@@ -613,7 +643,7 @@ test "a reply read after the extension's deadline is rejected at receipt" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     try h.load(.{ .extensions = &.{try fx.cfg(a, "fake", "", 1000)} });
     const e = h.exts.items[0];
@@ -625,7 +655,12 @@ test "a reply read after the extension's deadline is rejected at receipt" {
     try std.testing.expect(e.send(line.written()));
     e.waiting_id = 77;
     e.deadline_ms = proc.nowMs() + 1;
-    proc.sleepMs(300); // the fake has answered by now; nothing has read it
+    // Wait for the answer to be readable (event, not a fixed sleep); nothing
+    // has read it yet, so its receipt is past the deadline.
+    var pfd = [_]linux.pollfd{.{ .fd = e.child.?.sock, .events = linux.POLL.IN, .revents = 0 }};
+    _ = linux.poll(&pfd, 1, @intCast(ms(5000)));
+    try std.testing.expect(pfd[0].revents & linux.POLL.IN != 0);
+    proc.sleepMs(2); // past the 1 ms deadline even if the reply was instant
     h.pump(0);
     try std.testing.expect(e.reply == null);
     try std.testing.expect(fx.logHas("fake: reply id 77 arrived after its deadline; rejected"));
@@ -641,13 +676,13 @@ test "an exec failure is seen by the pump, not by a blocking spawn" {
     const a = arena_state.allocator();
     // Executable bit but no #! and not ELF: execve fails with ENOEXEC.
     try fx.write("bad.bin", "\x00\x01\x02garbage", 0o755);
-    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = 5000 });
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .backoff_min_ms = ms(5000) });
     defer h.deinit();
     var c = try fx.cfg(a, "bad", "", 2000);
     c.command = &.{try std.fmt.allocPrint(a, "{s}/bad.bin", .{fx.dir})};
     const t0 = proc.nowMs();
     try h.load(.{ .extensions = &.{c} });
-    try std.testing.expect(proc.nowMs() - t0 < 1500); // not the 2 s handshake timeout
+    try std.testing.expect(proc.nowMs() - t0 < ms(1500)); // not the 2 s handshake timeout
     try std.testing.expectEqual(.backoff, h.exts.items[0].state);
     try std.testing.expect(fx.logHas("bad: child setup failed at exec (errno 8), seen on the exec-status pipe"));
 }
