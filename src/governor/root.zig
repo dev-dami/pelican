@@ -805,6 +805,7 @@ fn waterFill(arena: std.mem.Allocator, total: u64, caps: []const u64, weights: [
 test {
     std.testing.refAllDecls(@This());
     _ = @import("governor_test.zig");
+    _ = @import("bench.zig");
 }
 
 test "capacity reproduces the §3 worked example" {
