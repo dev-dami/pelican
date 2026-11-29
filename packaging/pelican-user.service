@@ -1,0 +1,28 @@
+# Pelican Core daemon, rootless. install.sh puts it at
+# ~/.config/systemd/user/pelican.service. To keep it running without a login
+# session (headless VPS), an admin runs once: loginctl enable-linger <user>
+[Unit]
+Description=Pelican Core execution runtime (rootless)
+
+[Service]
+# Type=simple while the daemon is a stub: systemd treats it as started as soon
+# as it forks, so install.sh --start re-checks is-active after a short wait.
+# Switch to Type=notify once the daemon sends READY=1 (integration item). No
+# ExecStartPre=pelican doctor yet: doctor has no --quiet mode.
+Type=simple
+ExecStart=%h/.local/bin/pelican daemon --foreground
+Restart=on-failure
+RestartSec=2s
+KillMode=mixed
+TimeoutStopSec=30s
+
+# Gives the daemon a cgroup subtree it owns. Which controllers it gets depends
+# on user@.service (Ubuntu and Debian delegate memory, cpu and pids).
+Delegate=yes
+TasksMax=infinity
+
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,36 @@
+Pelican Core
+============
+
+A minimal execution runtime for AI coding agents. One static binary, no
+dependencies.
+
+Contents
+  bin/pelican            the binary (static, musl)
+  pelican.toml           default configuration (commented)
+  pelican.service        systemd unit, root install
+  pelican-user.service   systemd user unit, rootless install
+  install.sh             installer (POSIX sh)
+  LICENSE, README
+
+Install
+  As root (system service):
+    sudo sh install.sh            # installs, does not start
+    sudo sh install.sh --start    # installs, enables and starts pelican.service
+
+  As a normal user (rootless, no sudo):
+    sh install.sh                 # ~/.local/bin, ~/.config/pelican
+    sh install.sh --start         # also starts the systemd --user unit
+
+  Other options:
+    sh install.sh --help
+
+Check the host and the isolation level it allows:
+    pelican doctor
+
+Uninstall (keeps your data and an edited config):
+    sh install.sh --uninstall
+    sh install.sh --uninstall --purge     # removes data too
+
+Security: instances share the host kernel. Pelican is not a VM. If you run
+untrusted code, run Pelican inside a VM. See docs/INSTALL.md in the source
+tree for the isolation levels.
