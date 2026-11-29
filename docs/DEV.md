@@ -1,0 +1,70 @@
+# Pelican Core: developer guide
+
+Codename Project Sail. The binary, cgroup and socket are all named `pelican`.
+
+## Build and test
+
+Zig 0.16.0 exactly (`zig version`).
+
+```sh
+zig build                                   # debug binary: zig-out/bin/pelican
+zig build test                              # all unit tests (one test binary)
+zig build e2e                               # tests/e2e/t_*.sh against zig-out/bin/pelican
+bash tests/e2e/run.sh [filter]              # same, by hand; honours $PELICAN
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl   # static release, ~150 KB
+```
+
+Run all four before you hand work back.
+
+## Reference notes (gitignored, on this host only)
+
+- `/root/sail.work/.bench/notes/zig016.md`: Zig 0.16 std cheatsheet. Every snippet compiled here.
+- `/root/sail.work/.bench/notes/isolation.md`: isolation recipe for root and rootless, proven on this host, and the rung ladder `full | light | limits_only`.
+
+## Module map and ownership
+
+One future worker per directory. A worker edits only its own directory.
+
+| Dir | Owns | CLI it serves |
+| --- | --- | --- |
+| `src/platform/` | syscalls, mode detect (root/rootless), paths, host probe, isolation `Rung` | `doctor` |
+| `src/config/` | `pelican.toml` schema (§2, §5), parse, get/set | `config get`, `config set` |
+| `src/cgroup/` | cgroup v2 tree `pelican/{runtime,instance-<id>}`, limits, PSI | |
+| `src/isolation/` | namespaces, overlay rootfs, Landlock, seccomp, launch/enter | |
+| `src/instance/` | registry, metadata (<16 KiB), lifecycle states | |
+| `src/store/` | journal, checkpoints, evict/purge | |
+| `src/events/` | event loop, bounded queue, `Event` | |
+| `src/actions/` | `[actions]` matching to run plans | |
+| `src/governor/` | memory policy decisions | |
+| `src/protocol/` | JSON-lines wire types, `version`, encode/decode | |
+| `src/daemon/` | daemon wiring, socket server, request handling | `daemon` |
+| `src/client/` | socket client, argv to params | spawn exec read write emit await checkpoint hibernate resume destroy list status, `config reload` |
+| `src/extensions/` | extension host (portable, declarative) | |
+| `src/images/` | rootfs layers | `image` |
+| `src/cli/` | usage, version, flag parsing | `version`, `help` |
+
+Integrator only: `build.zig`, `build.zig.zon`, `src/main.zig`, `src/ctx.zig`, `tests/e2e/run.sh`, this file.
+
+## Seam rules
+
+1. **Entry point:** each module's public interface is `src/<mod>/root.zig`. Other modules import only that file: `@import("../config/root.zig")`. Never reach into another module's inner files.
+2. **New files:** add them inside your own dir and import them from your `root.zig`. You never need to touch `build.zig` or `main.zig`: the whole tree is one Zig module rooted at `src/main.zig`.
+3. **Tests:** every `root.zig` ends with `test { std.testing.refAllDecls(@This()); }`. Tests in your inner files run only if `root.zig` references the file: `pub const x = @import("x.zig");` or `test { _ = @import("x.zig"); }`.
+4. **Commands:** a routed command has the signature `ctx.CmdFn`: `fn (*Ctx, args) anyerror!u8`. `args` excludes the command words. Return the exit code. While unbuilt, return `error.NotImplemented`: main prints `pelican: <cmd>: not implemented` and exits 2. Any other error prints its name and exits 1.
+5. **Signatures are the contract.** Fill bodies freely. Adding a pub decl is fine. Changing or removing an existing pub signature needs the integrator, because other workers code against it.
+6. **Stubs:** stub bodies `_ = param;` each parameter (Zig rejects unused parameters) and return `error.NotImplemented`.
+7. **Layering:** platform, config and protocol import nothing above them. daemon is the only module that wires everything together. client talks to daemon only through protocol.
+8. **Paths:** never hardcode `/var/lib/pelican` and the like. Use `platform.resolvePaths(arena, platform.detectMode(), ctx.env)`. Root: `/etc/pelican`, `/var/lib/pelican`, `/run/pelican`. Rootless: `$XDG_CONFIG_HOME/pelican`, `$XDG_DATA_HOME/pelican`, `$XDG_RUNTIME_DIR/pelican`, with fallbacks. Socket: `<run dir>/pelican.sock`.
+9. **Isolation rung:** `platform.probe` finds the highest `Rung` the host allows (`full`, `light`, `limits_only`), and `doctor` reports it. `isolation.Spec.rung` chooses the recipe. Say plainly that `limits_only` is not a security boundary.
+10. **e2e:** add `tests/e2e/t_<name>.sh`. It runs with `$PELICAN` set and a temp `HOME` and `XDG_RUNTIME_DIR`, and it passes when it exits 0.
+
+## Zig 0.16 gotchas hit here
+
+- `pub fn main(init: std.process.Init)`: use `init.gpa`, `init.arena`, `init.io`, `init.environ_map` and `init.minimal.args.toSlice(arena)`. `main` can return `u8` for the exit code.
+- All I/O takes a `std.Io`. For stdout: `var w: std.Io.File.Writer = .init(.stdout(), io, &buf);`, then write to `&w.interface` and **flush it**. `std.io.getStdOut` and `std.fs.cwd` are gone (use `std.Io.Dir.cwd()`).
+- In tests, use `std.testing.io` and `std.Io.Writer.fixed(&buf)`, and read the output with `w.buffered()`.
+- `std.process.Environ.Map.get(key)` gives env lookups. In tests, use `Map.init(alloc)` and `put`.
+- `build.zig.zon` rejects a made-up `.fingerprint`. Use the value `zig build` suggests.
+- `addExecutable`/`addTest` take `.root_module = b.createModule(...)`. Pass the same module to both so the tests see the whole tree.
+- `resume` and `await` are keywords. Write enum tags as `.@"resume"`. `.await` is accepted as a field name.
+- `ArrayList` is unmanaged: `.empty`, and pass the allocator to each call.
