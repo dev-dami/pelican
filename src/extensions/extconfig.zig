@@ -536,6 +536,20 @@ test "parse errors carry a line" {
     try std.testing.expectError(error.InvalidConfig, parse(a, "[extensions.x]\ncommand=[\"a\"]\ntimeout = \"2 parsecs\"\n", "", &d));
 }
 
+test "examples/workflows/review-fix-test.toml parses" {
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = std.Io.Dir.cwd().readFileAlloc(io, "examples/workflows/review-fix-test.toml", a, .limited(1 << 20)) catch return error.SkipZigTest;
+    var d: Diag = .{};
+    const r = try parse(a, text, "/etc/pelican", &d);
+    try std.testing.expectEqual(@as(usize, 2), r.extensions.len);
+    try std.testing.expectEqualStrings("github-webhook", r.extensions[0].name);
+    try std.testing.expectEqual(@as(usize, 2), r.policies.len);
+    try std.testing.expectEqual(@as(?u64, 1 << 30), r.policies[1].memory_max);
+}
+
 test "sizes and durations" {
     try std.testing.expectEqual(@as(u64, 3 << 30), try parseSize("3GiB"));
     try std.testing.expectEqual(@as(u64, 4096), try parseSize("4096"));
