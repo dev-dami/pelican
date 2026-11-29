@@ -482,6 +482,8 @@ pub const Governor = struct {
         const memo: ?*MemoMap = if (self.gpa != null) &self.memo else null;
         const p = try planImpl(arena, snap, &self.policy, memo, &self.carry);
         self.oom_kills_total += p.oom_kills.len;
+        // Evicted bytes stay counted until a fresh charge reading.
+        for (p.evict) |e| self.carry.ghost += e.freed;
         if (self.gpa) |gpa| try self.remember(gpa, snap, p);
         return p;
     }
@@ -825,7 +827,9 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         if (oom) w.evict = .oom_killed; // emitted below, after accounting
         works.appendAssumeCapacity(w);
     }
-    if (fresh_parent == null) ver.used += carry.ghost;
+    // No fresh reading: evicted bytes still count (victims still resident
+    // are already in the sum).
+    if (fresh_parent == null) ver.used += carry.ghost - @min(carry.ghost, inflight.used);
     if (fresh_parent) |fp| ver.used = @max(ver.used, fp + bud.runtime_reserve);
     const used_before = ver.used;
     var proj = ver;
