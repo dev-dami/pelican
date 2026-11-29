@@ -167,6 +167,7 @@ pub fn probeWith(arena: std.mem.Allocator, env: *const std.process.Environ.Map) 
     const rdi = try paths.inspectRunDir(arena, ps.run_dir);
     p.run_dir_state = rdi.state;
     p.run_dir_mode = rdi.mode;
+    p.run_dir = rdi.path; // normalised: the path that was actually checked
     const anc = try paths.nearestExisting(arena, ps.data_dir);
     p.data_dir_writable = sys.isDir(anc) and sys.canAccess(anc, sys.W_OK | sys.X_OK);
     if (sys.statfs(anc)) |s| p.data_dir_free = s.bavail * @as(u64, @intCast(s.bsize));
