@@ -8,7 +8,11 @@ const Dir = Io.Dir;
 const linux = std.os.linux;
 const fd_t = linux.fd_t;
 
-pub const SyncError = error{SyncFailed};
+/// SyncFailed: fsync reported an I/O error. SyncUnsupported: the fd or its
+/// filesystem does not implement fsync (EINVAL). Neither is success: a
+/// caller that needs durability must treat both as "not durable"; the
+/// distinct name lets it tell the operator the filesystem is unsuitable.
+pub const SyncError = error{ SyncFailed, SyncUnsupported };
 
 /// fsync a directory so a rename/create inside it is durable. `dir` must be
 /// a real fd (open with `.iterate = true`); an O_PATH fd fails with EBADF.
@@ -20,8 +24,7 @@ pub fn fsyncFd(fd: fd_t) SyncError!void {
     const rc = linux.fsync(fd);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
-        // Filesystems without dir fsync (EINVAL) have nothing to flush.
-        .INVAL => {},
+        .INVAL => return error.SyncUnsupported,
         else => return error.SyncFailed,
     }
 }
@@ -64,6 +67,16 @@ pub const Fault = enum {
     ckpt_gc,
     ckpt_journal,
     destroy_rename,
+    /// fsync(instances/) after the trash rename fails.
+    destroy_dirsync,
+    /// MANIFEST renamed into place, then the dir fsync fails.
+    manifest_dirsync,
+    /// Journal segment write fails during a flush.
+    journal_write,
+    /// Journal segment read fails (scan, replay).
+    journal_read,
+    /// Reading a checkpoint generation file fails with an I/O error.
+    ckpt_read,
 };
 
 pub const Faults = struct {
@@ -99,8 +112,13 @@ pub const Lock = struct {
             .AGAIN => {
                 var pb: [24]u8 = undefined;
                 const n = linux.pread(fd, &pb, pb.len, 0);
-                const pid = if (linux.errno(n) == .SUCCESS) std.mem.trim(u8, pb[0..n], " \n") else "";
-                diagSet(diag, "store is locked by another process (pid {s}); is another pelican daemon running on this data dir?", .{if (pid.len == 0) "?" else pid});
+                const raw = if (linux.errno(n) == .SUCCESS) std.mem.trim(u8, pb[0..n], " \n") else "";
+                // The file is advisory; print only a parsed number, never its bytes.
+                if (std.fmt.parseInt(u32, raw, 10)) |pid| {
+                    diagSet(diag, "store is locked by another process (advisory pid {d}); is another pelican daemon running on this data dir?", .{pid});
+                } else |_| {
+                    diagSet(diag, "store is locked by another process; is another pelican daemon running on this data dir?", .{});
+                }
                 return error.Locked;
             },
             else => |e| {
@@ -184,6 +202,8 @@ pub const Stat = struct {
     blocks: u64,
     ino: u64,
     dev: u64,
+    /// Mount id (statx STATX_MNT_ID); 0 if the kernel did not report it.
+    mnt: u64,
     nlink: u32,
     mtime_ns: i96,
 };
@@ -197,12 +217,20 @@ fn fromStatx(s: *const linux.Statx) Stat {
         .blocks = s.blocks,
         .ino = s.ino,
         .dev = (@as(u64, s.dev_major) << 32) | s.dev_minor,
+        .mnt = if (s.mask.MNT_ID) s.mnt_id else 0,
         .nlink = s.nlink,
         .mtime_ns = @as(i96, s.mtime.sec) * std.time.ns_per_s + s.mtime.nsec,
     };
 }
 
-const statx_mask: linux.STATX = .{ .TYPE = true, .MODE = true, .NLINK = true, .INO = true, .SIZE = true, .BLOCKS = true, .MTIME = true };
+const statx_mask: linux.STATX = .{ .TYPE = true, .MODE = true, .NLINK = true, .INO = true, .SIZE = true, .BLOCKS = true, .MTIME = true, .MNT_ID = true };
+
+/// True if `b` is on another filesystem or another mount than `a` (a bind
+/// mount of the same filesystem has the same st_dev but a new mount id).
+pub fn otherMount(a: Stat, b: Stat) bool {
+    if (a.dev != b.dev) return true;
+    return a.mnt != 0 and b.mnt != 0 and a.mnt != b.mnt;
+}
 
 /// lstat-like, relative to `fd`. Never follows a symlink.
 pub fn statAt(fd: fd_t, name: [*:0]const u8) !Stat {
@@ -303,7 +331,8 @@ pub const Walker = struct {
     io: Io,
     opts: WalkOptions,
     hook: ?WalkHook = null,
-    root_dev: u64,
+    /// Stat of the walk root (dev + mount id of the tree).
+    root: Stat,
     stack: std.ArrayList(Frame) = .empty,
     path: [Dir.max_path_bytes]u8 = undefined,
     path_len: usize = 0,
@@ -329,12 +358,12 @@ pub const Walker = struct {
         const pst = try statFd(parent.handle);
         const st = try statAt(parent.handle, name_z);
         if (st.kind != .dir) return error.NotDir;
-        if (opts.same_fs and st.dev != pst.dev) return error.CrossDevice;
+        if (opts.same_fs and otherMount(pst, st)) return error.CrossDevice;
         const fd = try openDirAt(parent.handle, name_z, opts.fix_perms);
         errdefer _ = linux.close(fd);
         const fst = try statFd(fd);
         if (fst.kind != .dir or fst.ino != st.ino or fst.dev != st.dev) return error.NotDir;
-        var w: Walker = .{ .gpa = gpa, .io = io, .opts = opts, .root_dev = fst.dev };
+        var w: Walker = .{ .gpa = gpa, .io = io, .opts = opts, .root = fst };
         try w.push(fd, name, fst);
         return w;
     }
@@ -388,7 +417,7 @@ pub const Walker = struct {
             };
             var entry: Entry = .{ .parent_fd = pfd, .name = name, .path = self.path[0..plen], .stat = st };
             if (st.kind != .dir) return entry;
-            if (self.opts.same_fs and st.dev != self.root_dev) return entry;
+            if (self.opts.same_fs and otherMount(self.root, st)) return entry;
             if (self.hook) |h| h.before_open(h.ctx, pfd, name);
             const fd = openDirAt(pfd, name, self.opts.fix_perms) catch |err| switch (err) {
                 error.FileNotFound => continue,
@@ -405,7 +434,7 @@ pub const Walker = struct {
                 _ = linux.close(fd);
                 return err;
             };
-            if (fst.kind != .dir or (self.opts.same_fs and fst.dev != self.root_dev)) {
+            if (fst.kind != .dir or (self.opts.same_fs and otherMount(self.root, fst))) {
                 _ = linux.close(fd);
                 entry.stat = fst;
                 return entry;
@@ -508,7 +537,7 @@ pub fn du(io: Io, gpa: std.mem.Allocator, parent: Dir, name: []const u8) !Usage 
     defer seen.deinit(gpa);
     var u: Usage = .{};
     while (try w.next()) |e| {
-        if (e.stat.dev != w.root_dev) continue;
+        if (otherMount(w.root, e.stat)) continue;
         if (e.stat.nlink > 1 and e.stat.kind != .dir) {
             const gop = try seen.getOrPut(gpa, .{ e.stat.dev, e.stat.ino });
             if (gop.found_existing) continue;
@@ -652,4 +681,70 @@ test "du counts allocated bytes; hard links once" {
     const uh = try du(io, testing.allocator, tmp.dir, "w");
     try testing.expectEqual(u.bytes, uh.bytes);
     try testing.expectEqual(@as(u64, 0), (try du(io, testing.allocator, tmp.dir, "nope")).bytes);
+}
+
+test "fsync EINVAL is SyncUnsupported, not success" {
+    var fds: [2]i32 = undefined;
+    try testing.expect(linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) == .SUCCESS);
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    try testing.expectError(error.SyncUnsupported, fsyncFd(fds[0]));
+}
+
+test "lock message prints a parsed advisory pid, never raw bytes" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var a = try Lock.acquire(tmp.dir, null);
+    defer a.release();
+    var diag: Diag = .{};
+    try testing.expectError(error.Locked, Lock.acquire(tmp.dir, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "advisory pid ") != null);
+    // Hostile bytes in the lock file: no pid, no echo.
+    _ = linux.ftruncate(a.fd, 0);
+    const junk = "\x1b[2Jevil";
+    _ = linux.pwrite(a.fd, junk, junk.len, 0);
+    try testing.expectError(error.Locked, Lock.acquire(tmp.dir, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "evil") == null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "pid") == null);
+}
+
+test "walker and removal refuse a same-filesystem bind mount (mount id)" {
+    const io = testing.io;
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var td_buf: [80]u8 = undefined;
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const base = try std.fmt.bufPrint(&td_buf, "/tmp/pelican-c4-mnt-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try Dir.cwd().createDir(io, base, .default_dir);
+    defer Dir.cwd().deleteTree(io, base) catch {};
+    var root = try Dir.cwd().openDir(io, base, .{ .iterate = true });
+    defer root.close(io);
+    try root.createDirPath(io, "src");
+    try root.writeFile(io, .{ .sub_path = "src/precious", .data = "keep" });
+    try root.createDirPath(io, "tree/m");
+    var sp: [128:0]u8 = undefined;
+    var dp: [128:0]u8 = undefined;
+    const s = try std.fmt.bufPrintZ(&sp, "{s}/src", .{base});
+    const d = try std.fmt.bufPrintZ(&dp, "{s}/tree/m", .{base});
+    if (linux.errno(linux.mount(s, d, null, linux.MS.BIND, 0)) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.umount2(d, linux.MNT.DETACH);
+    const mst = try statAt(root.handle, "tree");
+    {
+        var w = try Walker.init(testing.allocator, io, root, "tree", .{});
+        defer w.deinit();
+        var saw = false;
+        while (try w.next()) |e| {
+            try testing.expect(std.mem.indexOf(u8, e.path, "precious") == null);
+            if (std.mem.eql(u8, e.path, "m")) {
+                saw = true;
+                try testing.expect(!e.descended);
+                // Same st_dev as the tree: only the mount id tells them apart.
+                try testing.expectEqual(mst.dev, e.stat.dev);
+                try testing.expect(e.stat.mnt != mst.mnt);
+            }
+        }
+        try testing.expect(saw);
+    }
+    try testing.expectError(error.CrossDevice, removeTreeSafe(io, testing.allocator, root, "tree"));
+    _ = try root.statFile(io, "src/precious", .{});
 }
