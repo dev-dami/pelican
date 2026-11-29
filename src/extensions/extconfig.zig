@@ -528,7 +528,59 @@ fn readFd(arena: std.mem.Allocator, fd: linux.fd_t) ?[]u8 {
     }
 }
 
-const ro_nofollow: linux.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true };
+/// O_NONBLOCK so opening a FIFO (or a device) never waits; cleared by
+/// `openRegular` once fstat has shown a regular file.
+const ro_nofollow: linux.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true };
+
+const OpenResult = union(enum) { ok: struct { fd: linux.fd_t, info: FdInfo }, symlink, not_regular, failed };
+
+/// Open `name` under `dir` without following a final symlink and without
+/// blocking, fstat it, and hand it back (blocking again) only if it is a
+/// regular file.
+fn openRegular(dir: linux.fd_t, name: [*:0]const u8, follow: bool) OpenResult {
+    var flags = ro_nofollow;
+    flags.NOFOLLOW = !follow;
+    const r = linux.openat(dir, name, flags, 0);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .LOOP => return .symlink,
+        else => return .failed,
+    }
+    const fd: linux.fd_t = @intCast(r);
+    const fi = fdInfo(fd) orelse {
+        _ = linux.close(fd);
+        return .failed;
+    };
+    if (!linux.S.ISREG(fi.mode)) {
+        _ = linux.close(fd);
+        return .not_regular;
+    }
+    const fl = linux.fcntl(fd, linux.F.GETFL, 0);
+    const nb: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+    if (linux.errno(fl) != .SUCCESS or linux.errno(linux.fcntl(fd, linux.F.SETFL, fl & ~nb)) != .SUCCESS) {
+        _ = linux.close(fd);
+        return .failed;
+    }
+    return .{ .ok = .{ .fd = fd, .info = fi } };
+}
+
+/// Names ending in ".toml" in the open directory `dfd`, read with
+/// getdents64 on that same fd (never reopened by path).
+fn listToml(arena: std.mem.Allocator, dfd: linux.fd_t, names: *std.ArrayList([]const u8)) Error!void {
+    var buf: [8192]u8 align(@alignOf(linux.dirent64)) = undefined;
+    while (true) {
+        const n = linux.getdents64(dfd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) return;
+        var off: usize = 0;
+        while (off < n) {
+            const ent: *align(1) const linux.dirent64 = @ptrCast(&buf[off]);
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[off + @offsetOf(linux.dirent64, "name")])), 0);
+            off += ent.reclen;
+            if (names.items.len >= 4096) return;
+            if (std.mem.endsWith(u8, name, ".toml")) try names.append(arena, try arena.dupe(u8, name));
+        }
+    }
+}
 
 /// Read `<config_dir>/pelican.toml` (if present) and then every
 /// `<config_dir>/extensions.d/*.toml` in name order. A later table with the
@@ -542,28 +594,34 @@ const ro_nofollow: linux.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC =
 /// Root authority from pelican.toml needs it root-owned and not
 /// group/other-writable, else the load fails.
 pub fn load(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, diag: *Diag, diag_file: *[]const u8) Error!Parsed {
+    _ = io; // kept for callers; every file is read through an fd
     var b: Builder = .{ .arena = arena, .base_dir = config_dir };
     var skipped: std.ArrayList([]const u8) = .empty;
     const main_path = try std.fs.path.join(arena, &.{ config_dir, "pelican.toml" });
     const main_z = try arena.dupeZ(u8, main_path);
-    const mfd = linux.open(main_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(mfd) == .SUCCESS) {
-        const fd: linux.fd_t = @intCast(mfd);
-        defer _ = linux.close(fd);
-        diag_file.* = main_path;
-        const text = readFd(arena, fd) orelse {
-            diag.* = .{ .msg = "cannot read file (or larger than 1 MiB)" };
-            return error.InvalidConfig;
-        };
-        const fi = fdInfo(fd) orelse FdInfo{ .uid = 1, .mode = 0o666 };
-        const root_owned = fi.uid == 0 and fi.mode & (linux.S.IWGRP | linux.S.IWOTH) == 0;
-        parseInto(&b, text, diag, root_owned) catch |e| switch (e) {
-            error.Forbidden => {
-                diag.msg = "privileged, uid = 0 and gid = 0 need pelican.toml owned by root and not group/other-writable";
+    // pelican.toml may be a symlink (the operator's own file); it must
+    // still resolve to a regular file. A FIFO or device is skipped.
+    switch (openRegular(linux.AT.FDCWD, main_z, true)) {
+        .ok => |o| {
+            const fd = o.fd;
+            defer _ = linux.close(fd);
+            diag_file.* = main_path;
+            const text = readFd(arena, fd) orelse {
+                diag.* = .{ .msg = "cannot read file (or larger than 1 MiB)" };
                 return error.InvalidConfig;
-            },
-            else => return e,
-        };
+            };
+            const fi = o.info;
+            const root_owned = fi.uid == 0 and fi.mode & (linux.S.IWGRP | linux.S.IWOTH) == 0;
+            parseInto(&b, text, diag, root_owned) catch |e| switch (e) {
+                error.Forbidden => {
+                    diag.msg = "privileged, uid = 0 and gid = 0 need pelican.toml owned by root and not group/other-writable";
+                    return error.InvalidConfig;
+                },
+                else => return e,
+            };
+        },
+        .not_regular => try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: not a regular file (FIFO, device or directory?); skipped", .{main_path})),
+        .symlink, .failed => {},
     }
 
     const d_path = try std.fs.path.join(arena, &.{ config_dir, "extensions.d" });
@@ -585,15 +643,10 @@ pub fn load(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, diag: 
         const fi = fdInfo(fd) orelse FdInfo{ .uid = 1, .mode = 0o777 };
         if (!safeOwner(fi)) {
             try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: owned by uid {d} mode {o}; must be owned by uid {d} or root and not group/other-writable; drop-ins ignored", .{ d_path, fi.uid, fi.mode & 0o7777, linux.geteuid() }));
-        } else if (std.Io.Dir.cwd().openDir(io, d_path, .{ .iterate = true })) |dir_c| {
-            var dir = dir_c;
-            defer dir.close(io);
-            var it = dir.iterate();
-            while (it.next(io) catch null) |ent| {
-                if (!std.mem.endsWith(u8, ent.name, ".toml")) continue;
-                try names.append(arena, try arena.dupe(u8, ent.name));
-            }
-        } else |_| {}
+        } else {
+            // Enumerate the very directory whose owner was just checked.
+            try listToml(arena, fd, &names);
+        }
     }
     std.mem.sort([]const u8, names.items, {}, struct {
         fn lt(_: void, a: []const u8, z: []const u8) bool {
@@ -604,22 +657,24 @@ pub fn load(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, diag: 
     for (names.items) |n| {
         const path = try std.fs.path.join(arena, &.{ d_path, n });
         const nz = try arena.dupeZ(u8, n);
-        const r = linux.openat(dfd.?, nz, ro_nofollow, 0);
-        if (linux.errno(r) == .LOOP) {
-            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: is a symlink; refused", .{path}));
-            continue;
-        }
-        if (linux.errno(r) != .SUCCESS) {
-            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: cannot open; skipped", .{path}));
-            continue;
-        }
-        const fd: linux.fd_t = @intCast(r);
+        const o = switch (openRegular(dfd.?, nz, false)) {
+            .ok => |o| o,
+            .symlink => {
+                try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: is a symlink; refused", .{path}));
+                continue;
+            },
+            .not_regular => {
+                try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: not a regular file (FIFO, device or directory?); skipped", .{path}));
+                continue;
+            },
+            .failed => {
+                try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: cannot open; skipped", .{path}));
+                continue;
+            },
+        };
+        const fd = o.fd;
         defer _ = linux.close(fd);
-        const fi = fdInfo(fd) orelse FdInfo{ .uid = 1, .mode = 0 };
-        if (!linux.S.ISREG(fi.mode)) {
-            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: not a regular file; skipped", .{path}));
-            continue;
-        }
+        const fi = o.info;
         if (!safeOwner(fi)) {
             try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: owned by uid {d} mode {o}; must be owned by uid {d} or root and not group/other-writable; refused", .{ path, fi.uid, fi.mode & 0o7777, linux.geteuid() }));
             continue;
@@ -864,4 +919,38 @@ test "relative command resolves against the file that declared the winning comma
     const y = findExt(r, "y").?;
     try std.testing.expectEqualStrings(td.path, y.base_dir);
     try std.testing.expectEqual(@as(u32, 1000), y.timeout_ms);
+}
+
+test "drop-ins: a FIFO is skipped with a reason, without blocking" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var tb: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&tb, "/tmp/pelican-c9-fifo-{d}", .{linux.getpid()});
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/extensions.d", .{dir}));
+    defer _ = std.process.run(std.testing.allocator, io, .{ .argv = &.{ "rm", "-rf", dir } }) catch {};
+    _ = linux.chmod(try std.fmt.allocPrintSentinel(a, "{s}", .{dir}, 0), 0o755);
+    _ = linux.chmod(try std.fmt.allocPrintSentinel(a, "{s}/extensions.d", .{dir}, 0), 0o755);
+    const fifo = try std.fmt.allocPrintSentinel(a, "{s}/extensions.d/10-fifo.toml", .{dir}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, fifo, linux.S.IFIFO | 0o644, 0)));
+    const good = try cwd.createFile(io, try std.fmt.allocPrint(a, "{s}/extensions.d/20-ok.toml", .{dir}), .{});
+    try good.writeStreamingAll(io, "[extensions.ok]\ncommand = [\"/bin/true\"]\n");
+    good.close(io);
+    // pelican.toml as a FIFO too: skipped, not waited on.
+    const mfifo = try std.fmt.allocPrintSentinel(a, "{s}/pelican.toml", .{dir}, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, mfifo, linux.S.IFIFO | 0o644, 0)));
+    var d: Diag = .{};
+    var f: []const u8 = "";
+    const p = try load(a, io, dir, &d, &f);
+    try std.testing.expectEqual(@as(usize, 1), p.extensions.len);
+    try std.testing.expectEqualStrings("ok", p.extensions[0].name);
+    var saw_drop = false;
+    var saw_main = false;
+    for (p.skipped) |m| {
+        if (std.mem.indexOf(u8, m, "10-fifo.toml: not a regular file") != null) saw_drop = true;
+        if (std.mem.indexOf(u8, m, "pelican.toml: not a regular file") != null) saw_main = true;
+    }
+    try std.testing.expect(saw_drop and saw_main);
 }
