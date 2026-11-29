@@ -251,7 +251,11 @@ pub const Store = struct {
     pub fn onRecord(self: *Store, r: journal.Record) !void {
         switch (r.kind) {
             .meta => {
-                const m = meta.decode(self.gpa, r.bytes) catch return; // skip bad
+                // Skip a bad record; out of memory fails the replay.
+                const m = meta.decode(self.gpa, r.bytes) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => return,
+                };
                 self.dropTombstone(m.idSlice());
                 if (self.reg.get(m.idSlice())) |cur| {
                     const used = cur.storage_used;
@@ -260,7 +264,13 @@ pub const Store = struct {
                 } else |_| try self.reg.register(m);
             },
             .transition, .checkpoint => {
-                const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch return;
+                // A skipped checkpoint record would drop its keep cursor
+                // (compaction could prune what resume needs): out of memory
+                // fails the replay instead.
+                const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => return,
+                };
                 defer p.deinit();
                 const m = self.reg.get(p.value.id) catch return;
                 if (p.value.state) |st| {
@@ -284,7 +294,10 @@ pub const Store = struct {
                 if (p.value.keep) |k| m.ckpt_keep_cursor = k;
             },
             .destroy => {
-                const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch return;
+                const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => return,
+                };
                 defer p.deinit();
                 self.reg.remove(p.value.id) catch {};
                 try self.addTombstone(p.value.id);
@@ -318,12 +331,14 @@ pub const Store = struct {
             }
             if (e.kind != .directory) continue;
             if (std.mem.startsWith(u8, e.name, ".new-") or std.mem.startsWith(u8, e.name, ".trash-")) {
-                try junk.append(self.gpa, try self.gpa.dupe(u8, e.name));
+                try junk.ensureUnusedCapacity(self.gpa, 1);
+                junk.appendAssumeCapacity(try self.gpa.dupe(u8, e.name));
                 continue;
             }
             if (e.name[0] == '.') continue; // .orphan-* and friends
             if (instance.validateId(e.name)) |_| {} else |_| continue;
-            try seen.put(self.gpa, try self.gpa.dupe(u8, e.name), {});
+            try seen.ensureUnusedCapacity(self.gpa, 1);
+            seen.putAssumeCapacity(try self.gpa.dupe(u8, e.name), {});
         }
         for (junk.items) |n| {
             if (n[1] == 'n') self.repair.half_created += 1 else self.repair.half_destroyed += 1;
@@ -345,7 +360,10 @@ pub const Store = struct {
                 self.repair.half_destroyed += 1;
                 continue;
             }
-            const loaded = self.loadMetaFile(id) catch null;
+            const loaded = self.loadMetaFile(id) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => null,
+            };
             if (loaded) |m| {
                 if (std.mem.eql(u8, m.idSlice(), id)) {
                     try self.reg.register(m);
@@ -811,7 +829,8 @@ pub const Store = struct {
     /// resolved before anything is pruned: checkpoint.json (the commit
     /// point) is read for every instance, because it can be ahead of the
     /// journal (a crash before the checkpoint record, or a path-only
-    /// checkpoint). An unreadable checkpoint.json aborts the compaction.
+    /// checkpoint). An unreadable checkpoint.json (I/O error, out of
+    /// memory) aborts the compaction; an unparseable one retains every event.
     pub fn compact(self: *Store) !void {
         var keep: u64 = self.j.next_seq;
         var it = self.reg.iterator();
@@ -826,8 +845,10 @@ pub const Store = struct {
     }
 
     /// Oldest resume cursor named by the instance's checkpoint.json; null if
-    /// it has none (or it is unparseable, so resume cannot use it either).
-    /// Any other read error is returned.
+    /// it has none. An uninterpretable checkpoint.json (Corrupt) retains
+    /// every event (0): it may be repaired or still name a cursor resume
+    /// needs, so pruning is never decided from it. Any other error
+    /// (out of memory included) is returned and aborts the compaction.
     fn diskKeepCursor(self: *Store, id: []const u8) !?u64 {
         var d = self.openInst(id) catch |e| switch (e) {
             error.FileNotFound => return null,
@@ -836,7 +857,7 @@ pub const Store = struct {
         defer d.close(self.io);
         try self.faults.hit(.compact_ckpt_read);
         const info = ckpt.readInfo(self.io, self.gpa, d) catch |e| switch (e) {
-            error.Corrupt => return null,
+            error.Corrupt => return 0,
             else => return e,
         };
         return if (info) |i| ckpt.oldestCursor(i) else null;

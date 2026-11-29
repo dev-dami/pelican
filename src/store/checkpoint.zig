@@ -143,7 +143,12 @@ pub fn readInfo(io: Io, gpa: std.mem.Allocator, inst: Dir) !?Info {
         else => return e,
     };
     defer gpa.free(text);
-    const p = std.json.parseFromSlice(Info, gpa, text, .{ .ignore_unknown_fields = true }) catch return error.Corrupt;
+    // Out of memory is not damage: a caller treats Corrupt as "no usable
+    // checkpoint", which must never happen for a readable file.
+    const p = std.json.parseFromSlice(Info, gpa, text, .{ .ignore_unknown_fields = true }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Corrupt,
+    };
     defer p.deinit();
     return p.value;
 }
@@ -642,4 +647,27 @@ test "byte totals count allocated blocks: a sparse 1 TiB file costs nothing" {
     try testing.expect(c.bytes < 1 << 20);
     const u = try fsutil.du(io, gpa, tmp.dir, "workspace");
     try testing.expect(u.bytes < 1 << 20);
+}
+
+test "h2-c4: out of memory while parsing checkpoint.json is OutOfMemory, never Corrupt" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "workspace");
+    _ = try write(io, gpa, tmp.dir, 1, "one", 1, 1, .{});
+    _ = try write(io, gpa, tmp.dir, 2, "two", 5, 2, .{});
+    var hit_oom = false;
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = i });
+        if (readInfo(io, fa.allocator(), tmp.dir)) |info| {
+            try testing.expectEqual(@as(u64, 1), oldestCursor(info.?));
+            break;
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            hit_oom = true;
+        }
+    }
+    try testing.expect(hit_oom);
 }

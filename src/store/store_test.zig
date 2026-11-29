@@ -674,3 +674,88 @@ test "h2-c4: hard links share the quota's entry budget; an incomplete scan fails
     try testing.expect(!ok.incomplete);
     try testing.expectEqual(@as(u32, 1), (try s.refreshUsage()).scanned);
 }
+
+test "h2-c4: an uninterpretable checkpoint.json makes compaction retain every event" {
+    var td: TestDir = .{};
+    const dd = try td.make("ckbad");
+    defer td.remove();
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    _ = try s.create(mk("b"));
+    try s.transition("b", .active);
+    for (0..3) |_| _ = try s.appendEvent("ev");
+    _ = try s.checkpoint("b", "s", 1);
+    // The index alone would allow pruning everything; only the (damaged)
+    // checkpoint.json could say otherwise.
+    const m = try s.reg.get("b");
+    m.event_cursor = s.j.next_seq;
+    m.ckpt_keep_cursor = s.j.next_seq;
+    var d = try s.inst.openDir(testing.io, "b", .{});
+    try d.writeFile(testing.io, .{ .sub_path = "checkpoint.json", .data = "{\"generation\":" });
+    d.close(testing.io);
+    try s.compact();
+    var c: EventCount = .{ .from = 0 };
+    try s.j.replay(0, &c);
+    try testing.expectEqual(@as(u32, 3), c.n);
+}
+
+test "h2-c4: out of memory during replay fails open, never drops a checkpoint keep cursor" {
+    var td: TestDir = .{};
+    const dd = try td.make("ckoom");
+    defer td.remove();
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("l"));
+        for (0..3) |_| _ = try s.appendEvent("ev");
+        _ = try s.j.appendDurable(.checkpoint, "{\"id\":\"l\",\"gen\":1,\"cursor\":3,\"keep\":2}");
+    }
+    // Fail exactly one allocation (later ones succeed), at every index in
+    // turn: a parse that swallowed OOM would let the open succeed without
+    // the keep cursor.
+    var failed: usize = 0;
+    var i: usize = 0;
+    while (i < 4096) : (i += 1) {
+        var fa: FailOnce = .{ .n = i };
+        // Any failure is fine (an allocating writer reports WriteFailed);
+        // what must never happen is an open that succeeds without the keep.
+        var s = Store.open(fa.allocator(), testing.io, dd, .{}) catch {
+            failed += 1;
+            continue;
+        };
+        defer s.close();
+        try testing.expectEqual(@as(?u64, 2), (try s.get("l")).ckpt_keep_cursor);
+        if (!fa.hit) break; // past the last allocation
+    }
+    try testing.expect(failed > 0);
+    try testing.expect(i < 4096);
+}
+
+/// Fails allocation number `n` only; every other one succeeds.
+const FailOnce = struct {
+    n: usize,
+    count: usize = 0,
+    hit: bool = false,
+
+    fn allocator(self: *FailOnce) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(ctx));
+        defer self.count += 1;
+        if (self.count == self.n) {
+            self.hit = true;
+            return null;
+        }
+        return testing.allocator.rawAlloc(len, a, ra);
+    }
+    fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, nl: usize, ra: usize) bool {
+        return testing.allocator.rawResize(m, a, nl, ra);
+    }
+    fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, nl: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(m, a, nl, ra);
+    }
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, a, ra);
+    }
+};
