@@ -39,7 +39,12 @@ instance = "coding-agent"
 command = ["agent", "fix"]
 memory_max = "3GiB"
 EOF
-ino_before="$(stat -c %i "$cfg")"
+# A hard link pins the original inode, so its number cannot be reused by a
+# later file (ext4 reuses freed inode numbers). If set rewrote in place, the
+# link would see the new text; after rename-replace it keeps the old text.
+orig="$tmp/orig.hardlink"
+ln "$cfg" "$orig"
+orig_sum="$(sha256sum <"$orig")"
 "$P" config set --config "$cfg" host.memory 5GiB
 "$P" config set --config "$cfg" host.swap 512M
 "$P" config set --config "$cfg" host.cpu 2
@@ -52,7 +57,9 @@ grep -q '^cpu = 2.0$' "$cfg" || fail "cpu"
 grep -q '^\[runtime\]$' "$cfg" || fail "runtime table appended"
 [[ "$("$P" config get --config "$cfg" actions.fix.cpu_weight)" == "200" ]] || fail "action cpu_weight"
 [[ "$("$P" config get --config "$cfg" actions.fix.command)" == '["agent", "fix"]' ]] || fail "action command"
-[[ "$(stat -c %i "$cfg")" != "$ino_before" ]] || fail "not replaced by rename"
+[[ "$(sha256sum <"$orig")" == "$orig_sum" ]] || fail "not replaced by rename (original inode was edited in place)"
+[[ "$(stat -c %h "$orig")" -eq 1 && "$(stat -c %i "$cfg")" != "$(stat -c %i "$orig")" ]] || fail "not replaced by rename (config still linked to the original inode)"
+rm -f "$orig"
 ls "$tmp/etc" | grep -q '\.tmp\.' && fail "temp file left behind"
 
 # Invalid set: refused, file untouched.
@@ -141,6 +148,26 @@ if [[ "$(id -u)" -eq 0 ]]; then
   chown 65534 "$tmp/lk/pelican.toml.lock"
   if "$P" config set --config "$tmp/lk/pelican.toml" host.cpu 2 2>"$tmp/err"; then fail "accepted a foreign lock file"; fi
   grep -q 'refusing lock file' "$tmp/err" || fail "lock message: $(cat "$tmp/err")"
+  # Our own lock left readable by others (0644) is refused too.
+  rm -f "$tmp/lk/pelican.toml.lock"
+  install -m 0644 /dev/null "$tmp/lk/pelican.toml.lock"
+  if "$P" config set --config "$tmp/lk/pelican.toml" host.cpu 2 2>"$tmp/err"; then fail "accepted a 0644 lock file"; fi
+  grep -q 'mode 0644' "$tmp/err" || fail "0644 lock message: $(cat "$tmp/err")"
+  # A sticky world-writable dir (like /tmp) cannot hold the config itself.
+  mkdir -m 1777 "$tmp/sticky"
+  if "$P" config set --config "$tmp/sticky/pelican.toml" host.cpu 2 2>"$tmp/err"; then fail "wrote a config into a sticky dir"; fi
+  grep -q 'writable by others (mode 1777)' "$tmp/err" || fail "sticky dir message: $(cat "$tmp/err")"
+  [[ -z "$(ls -A "$tmp/sticky")" ]] || fail "files created in the sticky dir"
+  # The read path (config get, daemon load) uses the same chain as root.
+  if "$P" config get --config "$tmp/link.toml" 2>"$tmp/err"; then fail "root loaded a symlinked config"; fi
+  grep -q 'refusing to load: .*will not read or write a config through a symlink' "$tmp/err" || fail "load symlink message: $(cat "$tmp/err")"
+  ro="$tmp/ro/pelican.toml"
+  "$P" config set --config "$ro" host.cpu 2
+  chmod 0666 "$ro"
+  if "$P" config get --config "$ro" 2>"$tmp/err"; then fail "root loaded a world-writable config"; fi
+  grep -q 'is not trusted (owner uid 0, mode 0666)' "$tmp/err" || fail "load mode message: $(cat "$tmp/err")"
+  chmod 0644 "$ro"
+  [[ "$("$P" config get --config "$ro" host.cpu)" == "2.0" ]] || fail "trusted load after fix"
 fi
 ls "$tmp" "$tmp/etc" | grep -q '\.tmp\.' && fail "temp file left behind"
 
