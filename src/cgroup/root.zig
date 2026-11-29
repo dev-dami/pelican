@@ -1,21 +1,90 @@
-//! cgroup: cgroup v2 tree. One parent `pelican` group holds the host budget,
-//! with `runtime` and one `instance-<id>` child per instance (§3).
+//! cgroup: cgroup v2 tree (§3).
+//!
+//!   <base>/runtime   the daemon itself (no-internal-process rule)
+//!   <base>/i-<id>    one leaf per instance
+//!
+//! Base: root -> `Options.root_path` (default /sys/fs/cgroup/pelican).
+//! Rootless -> the delegated cgroup we already sit in (from /proc/self/cgroup,
+//! e.g. a systemd --user scope/service with Delegate=yes), if we can write it.
+//! Otherwise `probe` says `.unavailable` with a reason: callers keep running
+//! with no limits.
+//!
+//! All files are read and written with raw syscalls into fixed buffers, so
+//! the module allocates only for group paths.
 const std = @import("std");
+const linux = std.os.linux;
+pub const fs = @import("fs.zig");
+pub const parse = @import("parse.zig");
 
-/// Parent group name under the delegated root.
+/// Default parent group name under /sys/fs/cgroup.
 pub const name = "pelican";
 pub const runtime_child = "runtime";
+/// Instance leaf prefix: `<base>/i-<id>`.
+pub const instance_prefix = "i-";
+pub const default_root_path = "/sys/fs/cgroup/" ++ name;
 
+pub const Psi = parse.Psi;
+pub const PsiLine = parse.PsiLine;
+
+pub const Error = error{
+    NotImplemented,
+    NoCgroup2,
+    NotDelegated,
+    OutOfMemory,
+    AccessDenied,
+    NotFound,
+    Busy,
+    InvalidArgument,
+    InvalidId,
+    Unsupported,
+    NameTooLong,
+    NoSpace,
+    Timeout,
+    InvalidFormat,
+    Unexpected,
+};
+
+/// Controllers enabled in the base's subtree_control (and so usable on
+/// runtime and instance groups).
+pub const Controllers = struct {
+    memory: bool = true,
+    cpu: bool = true,
+    pids: bool = true,
+    io: bool = false,
+};
+
+pub const IoMax = struct {
+    major: u32,
+    minor: u32,
+    /// null = "max".
+    rbps: ?u64 = null,
+    wbps: ?u64 = null,
+    riops: ?u64 = null,
+    wiops: ?u64 = null,
+};
+
+/// Desired limits. `setLimits` writes every field, so a null resets that
+/// knob to its kernel default. Write the whole struct to update live.
 pub const Limits = struct {
     /// memory.max in bytes; null = "max".
     memory_max: ?u64 = null,
     /// memory.high in bytes; null = "max".
     memory_high: ?u64 = null,
+    /// memory.low in bytes; null = 0.
+    memory_low: ?u64 = null,
+    /// memory.swap.max in bytes; null = "max". Skipped when the kernel has
+    /// no swap accounting.
     swap_max: ?u64 = null,
     /// cpu.max as CPUs (3.0 = 300000/100000); null = "max".
     cpu: ?f64 = null,
+    cpu_period_us: u32 = 100_000,
+    /// cpu.weight 1..10000; null = 100.
     cpu_weight: ?u32 = null,
+    /// pids.max; null = "max".
     pids_max: ?u32 = null,
+    /// io.max rules; written only when the io controller is enabled. Empty
+    /// leaves io.max untouched.
+    io_max: []const IoMax = &.{},
 };
 
 /// PSI from memory.pressure: "some"/"full" avg10 in percent.
@@ -24,70 +93,510 @@ pub const Pressure = struct { some_avg10: f32 = 0, full_avg10: f32 = 0 };
 pub const Group = struct {
     /// Absolute path under /sys/fs/cgroup.
     path: []const u8,
+    ctl: Controllers = .{},
 };
 
-pub const Error = error{ NotImplemented, NoCgroup2, NotDelegated, OutOfMemory, AccessDenied };
+pub const Mode = enum {
+    /// Root: we create and own `root_path`.
+    root,
+    /// Rootless: our own delegated cgroup.
+    delegated,
+};
 
-/// Find the base this process may write: /sys/fs/cgroup as root, the systemd
-/// delegated subtree when rootless. Stub.
-pub fn findBase(arena: std.mem.Allocator, io: std.Io) Error![]const u8 {
-    _ = arena;
-    _ = io;
-    return error.NotImplemented;
+pub const Options = struct {
+    /// Base used as root. Tests use /sys/fs/cgroup/pelican-test-<card>.
+    root_path: []const u8 = default_root_path,
+    /// cgroup2 mount point.
+    mount: []const u8 = "/sys/fs/cgroup",
+    proc_self_cgroup: []const u8 = "/proc/self/cgroup",
+    /// Override detection (tests). null = by effective uid.
+    mode: ?Mode = null,
+};
+
+pub const Base = struct { path: []const u8, mode: Mode };
+
+pub const Probe = union(enum) {
+    available: Base,
+    /// Why: shown by doctor/status. Limits are off, everything else works.
+    unavailable: []const u8,
+};
+
+/// Find the base this process may use. Never fails hard: problems come
+/// back as `.unavailable` with a reason.
+pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
+    if (!fs.exists(opts.mount, "cgroup.controllers"))
+        return .{ .unavailable = "no cgroup v2 mounted at /sys/fs/cgroup" };
+    const mode = opts.mode orelse (if (linux.geteuid() == 0) Mode.root else Mode.delegated);
+    switch (mode) {
+        .root => {
+            const parent = std.fs.path.dirname(opts.root_path) orelse return .{ .unavailable = "bad cgroup root path" };
+            if (!fs.writable(parent, ""))
+                return .{ .unavailable = "cgroup root parent is not writable" };
+            return .{ .available = .{ .path = opts.root_path, .mode = .root } };
+        },
+        .delegated => {
+            var buf: [4096]u8 = undefined;
+            const text = fs.read(opts.proc_self_cgroup, "", &buf) catch return .{ .unavailable = "cannot read /proc/self/cgroup" };
+            const rel = parse.selfCgroupV2(text) orelse return .{ .unavailable = "no cgroup v2 entry in /proc/self/cgroup" };
+            if (std.mem.eql(u8, rel, "/")) return .{ .unavailable = "rootless process sits in the root cgroup" };
+            const path = std.fmt.allocPrint(arena, "{s}{s}", .{ opts.mount, std.mem.trimEnd(u8, rel, "\n") }) catch return .{ .unavailable = "out of memory" };
+            if (!fs.writable(path, "") or !fs.writable(path, "cgroup.procs") or !fs.writable(path, "cgroup.subtree_control"))
+                return .{ .unavailable = "own cgroup is not delegated (run under systemd --user with Delegate=yes)" };
+            return .{ .available = .{ .path = path, .mode = .delegated } };
+        },
+    }
 }
 
-/// Create (or adopt) `<base>/pelican` and enable controllers. Stub.
-pub fn ensureParent(arena: std.mem.Allocator, io: std.Io, base: []const u8, limits: Limits) Error!Group {
-    _ = arena;
-    _ = io;
-    _ = base;
-    _ = limits;
-    return error.NotImplemented;
+pub const Tree = struct {
+    mode: Mode,
+    base: Group,
+    runtime: Group,
+
+    /// `<base>/i-<id>` group handle (does not create it).
+    pub fn instance(t: Tree, arena: std.mem.Allocator, id: []const u8) Error!Group {
+        try validateId(id);
+        const p = try std.fmt.allocPrint(arena, "{s}/" ++ instance_prefix ++ "{s}", .{ t.base.path, id });
+        return .{ .path = p, .ctl = t.base.ctl };
+    }
+
+    /// Create (or adopt) `<base>/i-<id>`.
+    pub fn createInstance(t: Tree, arena: std.mem.Allocator, id: []const u8) Error!Group {
+        const g = try t.instance(arena, id);
+        _ = try mkdirE(g.path);
+        return g;
+    }
+
+    /// Move the calling process into `<base>/runtime`.
+    pub fn moveSelfToRuntime(t: Tree) Error!void {
+        try addPid(t.runtime, linux.getpid());
+    }
+};
+
+/// Instance ids: 1..64 of [A-Za-z0-9_.-], not starting with '.'.
+pub fn validateId(id: []const u8) Error!void {
+    if (id.len == 0 or id.len > 64 or id[0] == '.') return error.InvalidId;
+    for (id) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.' => {},
+        else => return error.InvalidId,
+    };
 }
 
-/// Create `<parent>/<child>`. Stub.
-pub fn createChild(arena: std.mem.Allocator, io: std.Io, parent: Group, child: []const u8) Error!Group {
-    _ = arena;
-    _ = io;
-    _ = parent;
-    _ = child;
-    return error.NotImplemented;
+/// Build the tree on `base`: create it (root mode), create runtime, move any
+/// processes sitting in base into runtime, enable +memory +cpu +pids (+io if
+/// offered) in subtree_control, and apply `host` limits to the base.
+/// Root mode does not move the caller; call `Tree.moveSelfToRuntime`.
+pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
+    if (base.mode == .root) _ = try mkdirE(base.path);
+    const rt_path = try std.fmt.allocPrint(arena, "{s}/" ++ runtime_child, .{base.path});
+    _ = try mkdirE(rt_path);
+
+    // No-internal-process rule: base must hold no processes before its
+    // subtree_control can enable controllers.
+    var round: u32 = 0;
+    while (round < 8) : (round += 1) {
+        var buf: [16 * 1024]u8 = undefined;
+        const listed = try readE(base.path, "cgroup.procs", &buf);
+        var it = std.mem.tokenizeScalar(u8, listed, '\n');
+        var moved: u32 = 0;
+        while (it.next()) |s| {
+            const pid = std.fmt.parseInt(linux.pid_t, s, 10) catch continue;
+            writePid(rt_path, pid) catch |e| switch (e) {
+                error.NotFound => continue, // exited meanwhile
+                else => return e,
+            };
+            moved += 1;
+        }
+        if (moved == 0) break;
+    }
+
+    var cbuf: [512]u8 = undefined;
+    const offered = try readE(base.path, "cgroup.controllers", &cbuf);
+    var ctl: Controllers = .{
+        .memory = parse.hasWord(offered, "memory"),
+        .cpu = parse.hasWord(offered, "cpu"),
+        .pids = parse.hasWord(offered, "pids"),
+        .io = parse.hasWord(offered, "io"),
+    };
+    var line_buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&line_buf);
+    if (ctl.memory) w.writeAll("+memory ") catch unreachable;
+    if (ctl.cpu) w.writeAll("+cpu ") catch unreachable;
+    if (ctl.pids) w.writeAll("+pids ") catch unreachable;
+    if (ctl.io) w.writeAll("+io ") catch unreachable;
+    const line = std.mem.trimEnd(u8, w.buffered(), " ");
+    if (line.len > 0) {
+        fs.write(base.path, "cgroup.subtree_control", line) catch |e| {
+            // io may be offered but refused (e.g. delegation lists only some):
+            // retry without it.
+            if (!ctl.io) return e;
+            ctl.io = false;
+            const no_io = std.mem.trimEnd(u8, line[0 .. line.len - "+io".len], " ");
+            if (no_io.len > 0) try writeE(base.path, "cgroup.subtree_control", no_io);
+        };
+    }
+
+    const t: Tree = .{
+        .mode = base.mode,
+        .base = .{ .path = base.path, .ctl = ctl },
+        .runtime = .{ .path = rt_path, .ctl = ctl },
+    };
+    try setHostLimits(t, host);
+    return t;
 }
 
+fn baseOwnControllers(base: Base) Controllers {
+    return .{
+        .memory = fs.writable(base.path, "memory.max"),
+        .cpu = fs.writable(base.path, "cpu.max"),
+        .pids = fs.writable(base.path, "pids.max"),
+        .io = fs.writable(base.path, "io.max"),
+    };
+}
+
+/// Apply [host] limits to the base (at setup and on live update). The
+/// base's own limit files belong to its parent's controllers; only those
+/// this process may write are written. In delegated mode systemd owns them,
+/// so check `hostLimitsSettable`.
+pub fn setHostLimits(t: Tree, host: Limits) Error!void {
+    try applyLimits(.{ .path = t.base.path, .ctl = baseOwnControllers(.{ .path = t.base.path, .mode = t.mode }) }, host);
+}
+
+/// True when the base's memory.max is writable (host budget enforceable).
+pub fn hostLimitsSettable(t: Tree) bool {
+    return fs.writable(t.base.path, "memory.max");
+}
+
+/// Write every limit in `limits` for the controllers enabled on `g`.
 pub fn setLimits(io: std.Io, g: Group, limits: Limits) Error!void {
     _ = io;
-    _ = g;
-    _ = limits;
-    return error.NotImplemented;
+    try applyLimits(g, limits);
 }
 
-/// Move pid into the group (cgroup.procs). Stub.
-pub fn addProcess(io: std.Io, g: Group, pid: std.posix.pid_t) Error!void {
-    _ = io;
-    _ = g;
-    _ = pid;
-    return error.NotImplemented;
+pub fn applyLimits(g: Group, limits: Limits) Error!void {
+    var b: [128]u8 = undefined;
+    if (g.ctl.memory) {
+        // Lower high before max, so shrinking never trips max < high.
+        try writeE(g.path, "memory.high", fmtMax(&b, limits.memory_high));
+        try writeE(g.path, "memory.max", fmtMax(&b, limits.memory_max));
+        try writeE(g.path, "memory.low", fmtNum(&b, limits.memory_low orelse 0));
+        fs.write(g.path, "memory.swap.max", fmtMax(&b, limits.swap_max)) catch |e| switch (e) {
+            error.NotFound => {}, // no swap accounting
+            else => return e,
+        };
+    }
+    if (g.ctl.cpu) {
+        const w = limits.cpu_weight orelse 100;
+        if (w < 1 or w > 10000) return error.InvalidArgument;
+        try writeE(g.path, "cpu.weight", fmtNum(&b, w));
+        try writeE(g.path, "cpu.max", try fmtCpuMax(&b, limits.cpu, limits.cpu_period_us));
+    }
+    if (g.ctl.pids) {
+        try writeE(g.path, "pids.max", fmtMax(&b, if (limits.pids_max) |p| @as(u64, p) else null));
+    }
+    if (g.ctl.io) {
+        for (limits.io_max) |r| try writeE(g.path, "io.max", fmtIoMax(&b, r));
+    }
+}
+
+fn fmtNum(b: []u8, v: u64) []const u8 {
+    return std.fmt.bufPrint(b, "{d}", .{v}) catch unreachable;
+}
+
+fn fmtMax(b: []u8, v: ?u64) []const u8 {
+    return if (v) |x| fmtNum(b, x) else "max";
+}
+
+/// cpu.max line from cores: "<quota> <period>" or "max <period>".
+pub fn fmtCpuMax(b: []u8, cores: ?f64, period_us: u32) Error![]const u8 {
+    if (period_us < 1000 or period_us > 1_000_000) return error.InvalidArgument;
+    const c = cores orelse return std.fmt.bufPrint(b, "max {d}", .{period_us}) catch unreachable;
+    if (!(c > 0) or c > 1_000_000) return error.InvalidArgument;
+    const q: u64 = @max(1000, @as(u64, @intFromFloat(@round(c * @as(f64, @floatFromInt(period_us))))));
+    return std.fmt.bufPrint(b, "{d} {d}", .{ q, period_us }) catch unreachable;
+}
+
+fn fmtIoMax(b: []u8, r: IoMax) []const u8 {
+    var tb: [4][24]u8 = undefined;
+    return std.fmt.bufPrint(b, "{d}:{d} rbps={s} wbps={s} riops={s} wiops={s}", .{
+        r.major,                  r.minor,
+        fmtMax(&tb[0], r.rbps),   fmtMax(&tb[1], r.wbps),
+        fmtMax(&tb[2], r.riops),  fmtMax(&tb[3], r.wiops),
+    }) catch unreachable;
+}
+
+/// Snapshot of a group's usage. Missing optional files read as 0/null.
+pub const Stats = struct {
+    memory_current: u64 = 0,
+    /// memory.peak (kernel >= 5.19); null if absent.
+    memory_peak: ?u64 = null,
+    anon: u64 = 0,
+    file: u64 = 0,
+    events_high: u64 = 0,
+    events_max: u64 = 0,
+    events_oom: u64 = 0,
+    events_oom_kill: u64 = 0,
+    memory_pressure: Psi = .{},
+    cpu_pressure: Psi = .{},
+    cpu_usage_usec: u64 = 0,
+    pids_current: u64 = 0,
+};
+
+pub fn stats(g: Group) Error!Stats {
+    var s: Stats = .{};
+    var b: [8192]u8 = undefined;
+    if (g.ctl.memory) {
+        s.memory_current = try readNum(g, "memory.current");
+        s.memory_peak = readNum(g, "memory.peak") catch |e| switch (e) {
+            error.NotFound => null,
+            else => return e,
+        };
+        const st = try readE(g.path, "memory.stat", &b);
+        s.anon = parse.keyed(st, "anon") orelse 0;
+        s.file = parse.keyed(st, "file") orelse 0;
+        const ev = try readE(g.path, "memory.events", &b);
+        s.events_high = parse.keyed(ev, "high") orelse 0;
+        s.events_max = parse.keyed(ev, "max") orelse 0;
+        s.events_oom = parse.keyed(ev, "oom") orelse 0;
+        s.events_oom_kill = parse.keyed(ev, "oom_kill") orelse 0;
+    }
+    s.memory_pressure = try readPsi(g, .memory);
+    s.cpu_pressure = try readPsi(g, .cpu);
+    const cs = try readE(g.path, "cpu.stat", &b);
+    s.cpu_usage_usec = parse.keyed(cs, "usage_usec") orelse 0;
+    if (g.ctl.pids) s.pids_current = try readNum(g, "pids.current");
+    return s;
+}
+
+fn readNum(g: Group, file: []const u8) Error!u64 {
+    var b: [64]u8 = undefined;
+    return (try parse.maxOrNum(try readE(g.path, file, &b))) orelse std.math.maxInt(u64);
+}
+
+pub const Resource = enum {
+    memory,
+    cpu,
+    io,
+    fn file(r: Resource) []const u8 {
+        return switch (r) {
+            .memory => "memory.pressure",
+            .cpu => "cpu.pressure",
+            .io => "io.pressure",
+        };
+    }
+};
+
+pub fn readPsi(g: Group, r: Resource) Error!Psi {
+    var b: [512]u8 = undefined;
+    return parse.psi(try readE(g.path, r.file(), &b));
 }
 
 pub fn readPressure(io: std.Io, g: Group) Error!Pressure {
     _ = io;
-    _ = g;
-    return error.NotImplemented;
+    const p = try readPsi(g, .memory);
+    return .{ .some_avg10 = p.some.avg10, .full_avg10 = p.full.avg10 };
 }
 
-/// memory.current in bytes. Stub.
+/// memory.current in bytes.
 pub fn memoryCurrent(io: std.Io, g: Group) Error!u64 {
     _ = io;
-    _ = g;
-    return error.NotImplemented;
+    return readNum(g, "memory.current");
 }
 
-/// Kill all procs and rmdir. Stub.
+pub const TriggerKind = enum { some, full };
+
+/// Open a PSI trigger: the returned fd raises POLLPRI when stall time over
+/// `window_us` exceeds `stall_us` (e.g. some 150000 1000000). The event loop
+/// polls it; close with `closeTrigger`. Unprivileged callers need a window
+/// that is a multiple of 2s (kernel rule), else InvalidArgument.
+pub fn openPsiTrigger(g: Group, r: Resource, kind: TriggerKind, stall_us: u32, window_us: u32) Error!i32 {
+    const fd = try fsE(fs.openAt(g.path, r.file(), .{ .ACCMODE = .RDWR, .NONBLOCK = true }));
+    errdefer fs.close(fd);
+    var b: [64]u8 = undefined;
+    const line = std.fmt.bufPrintZ(&b, "{s} {d} {d}", .{ @tagName(kind), stall_us, window_us }) catch unreachable;
+    // The kernel wants the trailing NUL included.
+    const rc = linux.write(fd, line.ptr, line.len + 1);
+    const e = linux.errno(rc);
+    if (e != .SUCCESS) return fs.mapErrno(e);
+    return fd;
+}
+
+pub fn closeTrigger(fd: i32) void {
+    fs.close(fd);
+}
+
+/// Wait up to timeout_ms for POLLPRI on a trigger fd. true = pressure event.
+pub fn waitTrigger(fd: i32, timeout_ms: i32) Error!bool {
+    var p = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.PRI, .revents = 0 }};
+    const rc = linux.poll(&p, 1, timeout_ms);
+    const e = linux.errno(rc);
+    if (e == .INTR) return false;
+    if (e != .SUCCESS) return fs.mapErrno(e);
+    if (p[0].revents & linux.POLL.ERR != 0) return error.NotFound; // group gone
+    return rc > 0 and p[0].revents & linux.POLL.PRI != 0;
+}
+
+/// Move pid into the group (cgroup.procs).
+pub fn addProcess(io: std.Io, g: Group, pid: std.posix.pid_t) Error!void {
+    _ = io;
+    try addPid(g, pid);
+}
+
+pub fn addPid(g: Group, pid: linux.pid_t) Error!void {
+    try writePid(g.path, pid);
+}
+
+fn writePid(dir: []const u8, pid: linux.pid_t) Error!void {
+    if (pid <= 0) return error.InvalidArgument;
+    var b: [24]u8 = undefined;
+    try writeE(dir, "cgroup.procs", std.fmt.bufPrint(&b, "{d}", .{pid}) catch unreachable);
+}
+
+/// Pids in the group (not descendants), up to out.len.
+pub fn procs(g: Group, out: []linux.pid_t) Error![]linux.pid_t {
+    var b: [16 * 1024]u8 = undefined;
+    const t = try readE(g.path, "cgroup.procs", &b);
+    var n: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, t, '\n');
+    while (it.next()) |s| {
+        if (n == out.len) break;
+        out[n] = std.fmt.parseInt(linux.pid_t, s, 10) catch continue;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+fn eventsKey(g: Group, key: []const u8) Error!u64 {
+    var b: [256]u8 = undefined;
+    const t = try readE(g.path, "cgroup.events", &b);
+    return parse.keyed(t, key) orelse error.InvalidFormat;
+}
+
+fn waitEvent(g: Group, key: []const u8, want: u64, timeout_ms: u32) Error!void {
+    var waited: u32 = 0;
+    while (true) {
+        if (try eventsKey(g, key) == want) return;
+        if (waited >= timeout_ms) return error.Timeout;
+        fs.sleepMs(5);
+        waited += 5;
+    }
+}
+
+/// Freeze every process in the group (Suspend level); waits until frozen.
+pub fn freeze(g: Group, timeout_ms: u32) Error!void {
+    try writeE(g.path, "cgroup.freeze", "1");
+    try waitEvent(g, "frozen", 1, timeout_ms);
+}
+
+pub fn thaw(g: Group, timeout_ms: u32) Error!void {
+    try writeE(g.path, "cgroup.freeze", "0");
+    try waitEvent(g, "frozen", 0, timeout_ms);
+}
+
+pub fn isPopulated(g: Group) Error!bool {
+    return try eventsKey(g, "populated") != 0;
+}
+
+/// SIGKILL every process in the group and its descendants (cgroup.kill).
+pub fn killAll(g: Group) Error!void {
+    try writeE(g.path, "cgroup.kill", "1");
+}
+
+/// Kill all, wait until empty (up to timeout_ms), remove descendants and
+/// the group. A missing group counts as removed.
+pub fn removeWait(g: Group, timeout_ms: u32) Error!void {
+    if (!fs.exists(g.path, "")) return;
+    killAll(g) catch |e| switch (e) {
+        error.NotFound => return,
+        else => return e,
+    };
+    try waitEvent(g, "populated", 0, timeout_ms);
+    try rmTree(g.path);
+}
+
+fn rmTree(path: []const u8) Error!void {
+    const Ctx = struct {
+        parent: []const u8,
+        fn each(c: @This(), child: []const u8) fs.Error!void {
+            var pb: [fs.max_path]u8 = undefined;
+            const p = try fs.join(&pb, c.parent, child);
+            rmTree(p) catch |e| return switch (e) {
+                error.Timeout, error.InvalidFormat, error.OutOfMemory, error.NotImplemented, error.NoCgroup2, error.NotDelegated, error.InvalidId => error.Unexpected,
+                else => |x| x,
+            };
+        }
+    };
+    fsE(fs.eachSubdir(path, Ctx{ .parent = path }, Ctx.each)) catch |e| switch (e) {
+        error.NotFound => return,
+        else => return e,
+    };
+    var tries: u32 = 0;
+    while (true) : (tries += 1) {
+        fs.rmdir(path) catch |e| switch (e) {
+            error.NotFound => return,
+            // Briefly busy right after the last task exits.
+            error.Busy => if (tries < 200) {
+                fs.sleepMs(5);
+                continue;
+            } else return error.Busy,
+            else => return e,
+        };
+        return;
+    }
+}
+
+// ---- Legacy entry points (pre-card signatures, kept for callers). ----
+
+/// Base this process may use (see `probe`): root -> /sys/fs/cgroup/pelican,
+/// rootless -> own delegated cgroup.
+pub fn findBase(arena: std.mem.Allocator, io: std.Io) Error![]const u8 {
+    _ = io;
+    return switch (probe(arena, .{})) {
+        .available => |b| b.path,
+        .unavailable => error.NotDelegated,
+    };
+}
+
+/// Set up the tree at `base` (as returned by findBase) and return the base group.
+pub fn ensureParent(arena: std.mem.Allocator, io: std.Io, base: []const u8, limits: Limits) Error!Group {
+    _ = io;
+    const mode: Mode = if (linux.geteuid() == 0) .root else .delegated;
+    const t = try setup(arena, .{ .path = base, .mode = mode }, limits);
+    return t.base;
+}
+
+/// Create (or adopt) `<parent>/<child>`.
+pub fn createChild(arena: std.mem.Allocator, io: std.Io, parent: Group, child: []const u8) Error!Group {
+    _ = io;
+    try validateId(child);
+    const p = try std.fmt.allocPrint(arena, "{s}/{s}", .{ parent.path, child });
+    _ = try mkdirE(p);
+    return .{ .path = p, .ctl = parent.ctl };
+}
+
+/// Kill all procs and rmdir (waits up to 5 s).
 pub fn remove(io: std.Io, g: Group) Error!void {
     _ = io;
-    _ = g;
-    return error.NotImplemented;
+    try removeWait(g, 5000);
 }
+
+// ---- error plumbing ----
+
+fn fsE(r: anytype) Error!@typeInfo(@TypeOf(r)).error_union.payload {
+    return r catch |e| switch (e) {
+        inline else => |x| @errorCast(x),
+    };
+}
+fn readE(dir: []const u8, file: []const u8, buf: []u8) Error![]const u8 {
+    return fsE(fs.read(dir, file, buf));
+}
+fn writeE(dir: []const u8, file: []const u8, data: []const u8) Error!void {
+    return fsE(fs.write(dir, file, data));
+}
+fn mkdirE(dir: []const u8) Error!bool {
+    return fsE(fs.mkdir(dir));
+}
+
+// ---- tests ----
 
 test "group name is pelican" {
     try std.testing.expectEqualStrings("pelican", name);
@@ -95,6 +604,61 @@ test "group name is pelican" {
     try std.testing.expect(l.memory_max == null);
 }
 
+test "cpu.max from cores" {
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("300000 100000", try fmtCpuMax(&b, 3.0, 100_000));
+    try std.testing.expectEqualStrings("50000 100000", try fmtCpuMax(&b, 0.5, 100_000));
+    try std.testing.expectEqualStrings("1000 100000", try fmtCpuMax(&b, 0.001, 100_000));
+    try std.testing.expectEqualStrings("max 100000", try fmtCpuMax(&b, null, 100_000));
+    try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, -1, 100_000));
+    try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, std.math.nan(f64), 100_000));
+    try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, 1, 10));
+}
+
+test "io.max line" {
+    var b: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("8:0 rbps=1048576 wbps=max riops=max wiops=100", fmtIoMax(&b, .{ .major = 8, .minor = 0, .rbps = 1 << 20, .wiops = 100 }));
+}
+
+test "validateId" {
+    try validateId("abc-1_2.x");
+    try std.testing.expectError(error.InvalidId, validateId(""));
+    try std.testing.expectError(error.InvalidId, validateId(".."));
+    try std.testing.expectError(error.InvalidId, validateId("a/b"));
+    try std.testing.expectError(error.InvalidId, validateId("x" ** 65));
+}
+
+test "probe without cgroup2 is unavailable" {
+    const p = probe(std.testing.allocator, .{ .mount = "/nonexistent-pelican-c2" });
+    try std.testing.expect(p == .unavailable);
+}
+
+test "probe delegated from a fake /proc/self/cgroup" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const f = "/tmp/pelican-c2-fake-proc-cgroup";
+    defer _ = linux.unlink(f);
+    const cases = [_]struct { text: []const u8, want: []const u8 }{
+        .{ .text = "0::/\n", .want = "rootless process sits in the root cgroup" },
+        .{ .text = "1:name=systemd:/x\n", .want = "no cgroup v2 entry in /proc/self/cgroup" },
+        .{ .text = "0::/pelican-c2-no-such-group\n", .want = "own cgroup is not delegated (run under systemd --user with Delegate=yes)" },
+    };
+    for (cases) |c| {
+        const fd: i32 = @intCast(linux.open(f, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600));
+        _ = linux.write(fd, c.text.ptr, c.text.len);
+        _ = linux.close(fd);
+        const p = probe(a, .{ .mode = .delegated, .proc_self_cgroup = f });
+        try std.testing.expect(p == .unavailable);
+        try std.testing.expectEqualStrings(c.want, p.unavailable);
+    }
+    const r = probe(a, .{ .mode = .root, .root_path = "/nonexistent-pelican-c2/x" });
+    try std.testing.expect(r == .unavailable);
+}
+
 test {
     std.testing.refAllDecls(@This());
+    _ = fs;
+    _ = parse;
+    _ = @import("live_test.zig");
 }
