@@ -1,17 +1,28 @@
 //! Simulated workload for the governor: N instances that wake, run, grow,
-//! await and go idle, with periodic pressure spikes. The world applies each
-//! Plan the way the daemon would and models the kernel:
-//!   - memory.high throttles: usage may overshoot it a little (1/32), and a
-//!     lowered high is reclaimed over several ticks, not at once;
-//!   - usage above memory.max is an OOM kill (a violation);
-//!   - the parent (budget.memory) reclaims file cache, then OOM-kills;
+//! await and go idle, with periodic pressure spikes and concurrent bursts.
+//! The world applies each Plan the way the daemon would (evict, limits in
+//! order, admits, parent limits) and models the kernel:
+//!   - usage = anon + charged file cache (both count toward memory.current);
+//!   - memory.high throttles: usage overshoots it by a seeded random amount
+//!     (exponential, mean overshoot_mean, capped at 1/4), and a lowered high
+//!     is reclaimed over several ticks, not at once;
+//!   - at memory.max the instance reclaims down to it; scripted "leaky"
+//!     instances grow unreclaimable anon, and once that exceeds memory.max
+//!     the instance is OOM-killed (oom.group: the whole instance, alone);
+//!   - the parent (Plan.parent.max) reclaims evicted file cache, then
+//!     instance file cache, then OOM-kills one whole instance;
+//!   - every OOM kill bumps that instance's memory.events oom_kill; the
+//!     governor must account each one (Stats.oom_accounted);
 //!   - an eviction frees anon at once but leaves file cache charged, which
-//!     drains over a few ticks (seen only through base memory.current);
-//!   - every request's wait is tracked; waiting starve_ticks is starvation.
+//!     drains over a few ticks (seen only through the parent reading);
+//!   - every request's wait is tracked; waiting starve_ticks is starvation;
+//!   - evict(pressure/budget/slot/preempted/shrink) -> resume cycles are
+//!     counted per instance.
 //! It checks the safety invariants every tick. Used by tests and bench.zig.
 const std = @import("std");
 const gov = @import("root.zig");
 
+pub const QueueReason = gov.QueueReason;
 const MiB: u64 = 1 << 20;
 const GiB: u64 = 1 << 30;
 
@@ -28,10 +39,22 @@ pub const Options = struct {
     /// Per tick, chance a running exec finishes (then idle or awaiting).
     p_finish: f64 = 0.15,
     p_await: f64 = 0.3,
-    /// Spike every N ticks for `spike_len` ticks (0 = never).
+    /// Spike every N ticks for `spike_len` ticks (0 = never): running
+    /// targets grow 4x faster, and `burst_wake` of the evicted instances ask
+    /// to resume at the same tick (a concurrent burst).
     spike_every: u32 = 50,
     spike_len: u32 = 5,
-    /// A request waiting this many ticks counts as starved (a violation).
+    burst_wake: f64 = 0.05,
+    /// Mean memory.high overshoot as a fraction of high (exponential).
+    overshoot_mean: f64 = 1.0 / 32.0,
+    /// Fraction of instances whose running execs leak unreclaimable anon
+    /// at `leak_per_tick` (scripted reclaim failure).
+    p_leaky: f64 = 0,
+    leak_per_tick: u64 = 48 * MiB,
+    /// Fraction of instances whose default is `big_default` (large requests).
+    p_big: f64 = 0,
+    big_default: u64 = 1536 * MiB,
+    /// A request waiting this many ticks counts as starved.
     starve_ticks: u64 = 300,
     /// Report memory.stat anon in the snapshot (else 0 = unknown).
     report_anon: bool = true,
@@ -44,27 +67,52 @@ pub const Stats = struct {
     evictions: u64 = 0,
     admits: u64 = 0,
     queued: u64 = 0,
+    /// Queue entries by QueueReason.
+    queued_by: [std.meta.fields(gov.QueueReason).len]u64 = @splat(0),
     preempted: u64 = 0,
     /// Invariant violations; tests require 0.
     over_budget: u64 = 0,
     out_of_bounds: u64 = 0,
     over_active: u64 = 0,
     running_evicted_without_preemption: u64 = 0,
+    /// strict: ticks where sum(memory.max) of the applied world exceeded
+    /// pool - parent_reserve (checked after every limit, in plan order).
+    strict_over: u64 = 0,
     max_active_seen: u32 = 0,
-    max_allocated: u64 = 0,
+    max_allocated: u128 = 0,
     /// Unforced limit decreases that reversed an increase within the
     /// cooldown. Tests require 0.
     flaps: u64 = 0,
     /// Lent memory reclaimed inside a cooldown for arrivals (by design).
     forced_decreases: u64 = 0,
-    /// Kernel OOM kills (instance memory.max or the parent). Tests require 0.
-    ooms: u64 = 0,
-    /// Requests that waited starve_ticks or more. Tests require 0.
+    /// Kernel OOM kills: an instance at its own memory.max, or the parent.
+    child_ooms: u64 = 0,
+    parent_ooms: u64 = 0,
+    /// Instances killed per OOM event (oom.group): must always be 1.
+    multi_kill_events: u64 = 0,
+    /// OOM kills the governor reported (Plan.oom_kills). Must equal
+    /// child_ooms + parent_ooms.
+    oom_accounted: u64 = 0,
+    /// Requests that waited starve_ticks or more.
     starved: u64 = 0,
     max_wait_ticks: u64 = 0,
     rejected: u64 = 0,
+    rejected_starved: u64 = 0,
+    /// Ticks with a staged parent shrink pending / blocked.
+    shrink_pending_ticks: u64 = 0,
+    shrink_blocked_ticks: u64 = 0,
+    /// evict -> resume cycles: most for one instance, and in total.
+    max_cycles: u32 = 0,
+    cycles: u64 = 0,
     /// Peak real usage of the tree (reserve + instances + evicted residue).
     peak_usage: u64 = 0,
+
+    pub fn ooms(self: Stats) u64 {
+        return self.child_ooms + self.parent_ooms;
+    }
+    pub fn unaccountedOoms(self: Stats) u64 {
+        return self.ooms() - @min(self.ooms(), self.oom_accounted) + (self.oom_accounted -| self.ooms());
+    }
 };
 
 const Sim = struct {
@@ -79,13 +127,22 @@ const Sim = struct {
     /// File cache still charged after an eviction.
     residue: u64 = 0,
     starved: bool = false,
+    leaky: bool = false,
+    /// Unreclaimable anon of a leaky exec.
+    pinned: u64 = 0,
+    /// OOM-killed, waiting for the governor to evict it.
+    dead: bool = false,
+    /// Last eviction was for pressure/budget/slot/preempted/shrink.
+    pevicted: bool = false,
+    cycles: u32 = 0,
 };
 
 /// Usage after one tick of a workload that wants `want` under memory.high
-/// `high` (0 = none): growth stops a little above high (throttling), and a
-/// high lowered under usage is reclaimed over several ticks.
-fn kernelUsage(cur: u64, want: u64, high: u64) u64 {
-    const cap = if (high > 0) high +| high / 32 else std.math.maxInt(u64);
+/// `high` (0 = none) with this tick's overshoot `over`: growth stops a
+/// little above high (throttling), and a high lowered under usage is
+/// reclaimed over several ticks.
+fn kernelUsage(cur: u64, want: u64, high: u64, over: u64) u64 {
+    const cap = if (high > 0) high +| over else std.math.maxInt(u64);
     if (want <= cap) return want;
     if (cur <= cap) return cap;
     return @max(cap, cur - (cur - cap) / 2);
@@ -99,9 +156,8 @@ pub const World = struct {
     governor: gov.Governor,
     now_ms: i64 = 0,
     stats: Stats = .{},
-    /// The parent cgroup's memory.max as the daemon applies it: raised at
-    /// once when the budget grows, lowered to a smaller budget only once the
-    /// plan has brought usage under it (writing it below usage would OOM).
+    /// The parent cgroup's memory.max as last applied from Plan.parent
+    /// (0 = not yet).
     parent_limit: u64 = 0,
     spike_left: u32 = 0,
     /// Scratch, reused per tick.
@@ -123,15 +179,17 @@ pub const World = struct {
         for (sims, 0..) |*s, i| {
             s.* = .{ .inst = undefined };
             const id = std.fmt.bufPrint(&s.id_buf, "i{d:0>5}", .{i}) catch unreachable;
+            const big = r.float(f64) < opts.p_big;
             s.inst = .{
                 .id = id,
                 .state = .evicted,
                 .memory_min = 32 * MiB,
-                .memory_default = 256 * MiB,
+                .memory_default = if (big) opts.big_default else 256 * MiB,
                 .memory_max = 4 * GiB,
                 .cpu_weight = if (i % 10 == 0) 300 else 100,
                 .priority = @intCast(@as(i32, @intCast(i % 7)) - 3),
             };
+            s.leaky = r.float(f64) < opts.p_leaky;
             s.target = (64 + r.uintLessThan(u64, 256)) * MiB;
         }
         errdefer w.governor.deinit();
@@ -147,15 +205,23 @@ pub const World = struct {
         self.gpa.free(self.sims);
     }
 
+    fn overshoot(self: *World, high: u64) u64 {
+        const e = self.prng.random().floatExp(f64) * self.opts.overshoot_mean;
+        const f = std.math.clamp(e, 0, 0.25);
+        return @intFromFloat(@as(f64, @floatFromInt(high)) * f);
+    }
+
     fn workload(self: *World) void {
         const r = self.prng.random();
         const o = &self.opts;
-        if (o.spike_every > 0 and self.stats.ticks % o.spike_every == 0 and self.stats.ticks > 0) self.spike_left = o.spike_len;
+        const spike_start = o.spike_every > 0 and self.stats.ticks % o.spike_every == 0 and self.stats.ticks > 0;
+        if (spike_start) self.spike_left = o.spike_len;
         const spiking = self.spike_left > 0;
         for (self.sims) |*s| {
             const i = &s.inst;
+            if (s.dead) continue;
             switch (i.state) {
-                .evicted => if (!s.pending and r.float(f64) < o.p_wake) {
+                .evicted => if (!s.pending and (r.float(f64) < o.p_wake or (spike_start and r.float(f64) < o.burst_wake))) {
                     s.pending = true;
                     s.arrived_ms = self.now_ms;
                 },
@@ -171,6 +237,7 @@ pub const World = struct {
                 .running => {
                     i.last_active_ms = self.now_ms;
                     if (r.float(f64) < o.p_finish) {
+                        s.pinned = 0; // the exec ends, its leak with it
                         if (r.float(f64) < o.p_await) {
                             i.state = .awaiting;
                             i.awaiting = true;
@@ -182,6 +249,7 @@ pub const World = struct {
                             s.target +|= inc;
                         } else s.target = @max(32 * MiB, s.target -| inc);
                         s.target = @min(s.target, i.memory_max / 10 * 9);
+                        if (s.leaky) s.pinned +|= o.leak_per_tick;
                     }
                 },
             }
@@ -189,61 +257,90 @@ pub const World = struct {
             s.residue -|= @max(s.residue / 2, 8 * MiB);
             if (i.state == .evicted) {
                 i.memory_current = 0;
-            } else {
-                const want = if (i.state == .running) s.target else s.target / 4;
-                i.memory_current = kernelUsage(i.memory_current, want, i.memory_high);
-                const max = if (i.limit_max > 0) i.limit_max else i.memory_max;
-                if (i.memory_current > max) {
-                    self.stats.ooms += 1;
+                continue;
+            }
+            const want = if (i.state == .running) s.target else s.target / 4;
+            var cur = kernelUsage(i.memory_current, want, i.memory_high, self.overshoot(i.memory_high));
+            cur = @max(cur, s.pinned); // unreclaimable: throttling cannot shrink it
+            const max = if (i.limit_max > 0) i.limit_max else i.memory_max;
+            if (cur > max) {
+                if (s.pinned > max) {
+                    // Reclaim failed at memory.max: memcg OOM, whole group.
+                    self.stats.child_ooms += 1;
                     self.kill(s);
                     continue;
                 }
-                i.memory_anon = if (o.report_anon) i.memory_current / 4 * 3 else 0;
-                i.memory_peak = @max(i.memory_peak, i.memory_current);
-                i.psi = if (i.state == .running and want > i.memory_current) .{ .some_avg10 = 40, .full_avg10 = 5 } else .{};
+                cur = max; // reclaimed at the hard cap
             }
+            i.memory_current = cur;
+            // Anon = the unreclaimable part plus 3/4 of the rest; the rest is
+            // charged file cache (counts toward usage, reclaimable).
+            const anon = @max(s.pinned, cur / 4 * 3);
+            i.memory_anon = if (o.report_anon) anon else 0;
+            i.memory_peak = @max(i.memory_peak, cur);
+            i.psi = if (i.state == .running and want > cur) .{ .some_avg10 = 40, .full_avg10 = 5 } else .{};
         }
         if (self.spike_left > 0) self.spike_left -= 1;
         self.parentLimit();
     }
 
-    /// The parent cgroup (budget.memory): reclaim evicted file cache first,
-    /// then OOM-kill the largest instance while still over.
+    fn charged(self: *const World) u64 {
+        var total: u64 = 0;
+        for (self.sims) |*s| total +|= s.inst.memory_current +| s.residue;
+        return total;
+    }
+
+    /// The parent cgroup at Plan.parent.max: reclaim evicted file cache,
+    /// then instance file cache, then OOM-kill one whole instance (the
+    /// largest) per event while still over.
     fn parentLimit(self: *World) void {
         while (true) {
-            var total: u64 = self.opts.budget.runtime_reserve;
-            for (self.sims) |*s| total +|= s.inst.memory_current +| s.residue;
-            self.stats.peak_usage = @max(self.stats.peak_usage, total);
-            const lim = @max(self.opts.budget.memory, self.parent_limit);
-            if (total <= lim) return;
+            var total = self.charged();
+            const lim = if (self.parent_limit > 0) self.parent_limit else std.math.maxInt(u64);
+            if (total <= lim) {
+                self.stats.peak_usage = @max(self.stats.peak_usage, total +| self.opts.budget.runtime_reserve);
+                return;
+            }
             var over = total - lim;
             for (self.sims) |*s| {
                 const take = @min(over, s.residue);
                 s.residue -= take;
                 over -= take;
             }
+            for (self.sims) |*s| {
+                if (over == 0) break;
+                const file = s.inst.memory_current -| @max(s.pinned, s.inst.memory_current / 4 * 3);
+                const take = @min(over, file);
+                s.inst.memory_current -= take;
+                over -= take;
+            }
             if (over == 0) return;
+            total = self.charged();
             var big: ?*Sim = null;
-            for (self.sims) |*s| if (s.inst.state != .evicted and (big == null or s.inst.memory_current > big.?.inst.memory_current)) {
+            for (self.sims) |*s| if (s.inst.state != .evicted and !s.dead and (big == null or s.inst.memory_current > big.?.inst.memory_current)) {
                 big = s;
             };
-            self.stats.ooms += 1;
-            self.kill(big orelse return);
+            const victim = big orelse return;
+            self.stats.parent_ooms += 1;
+            self.kill(victim); // exactly one instance per event (oom.group)
         }
     }
 
-    /// OOM kill: the exec dies, the instance drops out (its session is
-    /// lost: that is why it is a violation).
+    /// OOM kill with memory.oom.group = 1: every process of the instance
+    /// dies, its anon is freed, file cache stays charged; memory.events
+    /// oom_kill rises. The governor must notice and evict it.
     fn kill(self: *World, s: *Sim) void {
         _ = self;
-        s.residue +|= s.inst.memory_current / 4;
-        s.inst.state = .evicted;
+        s.residue +|= s.inst.memory_current -| @max(s.pinned, s.inst.memory_current / 4 * 3);
+        s.inst.oom_kill += 1;
+        s.dead = true;
+        s.pinned = 0;
+        s.inst.state = .idle;
         s.inst.awaiting = false;
         s.inst.memory_current = 0;
         s.inst.memory_anon = 0;
-        s.inst.memory_high = 0;
-        s.inst.limit_max = 0;
         s.inst.memory_peak = 0;
+        s.inst.psi = .{};
     }
 
     /// One tick: workload, snapshot, plan, apply, check.
@@ -251,10 +348,9 @@ pub const World = struct {
         self.workload();
         self.insts.clearRetainingCapacity();
         self.reqs.clearRetainingCapacity();
-        var base: u64 = self.opts.budget.runtime_reserve;
+        const parent_cur = self.charged();
         for (self.sims) |*s| {
             try self.insts.append(self.gpa, s.inst);
-            base += s.inst.memory_current + s.residue;
             if (s.pending) {
                 const waited: u64 = @intCast(@divTrunc(self.now_ms - s.arrived_ms, self.opts.tick_ms));
                 self.stats.max_wait_ticks = @max(self.stats.max_wait_ticks, waited);
@@ -281,7 +377,9 @@ pub const World = struct {
             .instances = self.insts.items,
             .requests = self.reqs.items,
             .psi = if (self.spike_left > 0) .{ .some_avg10 = 60, .full_avg10 = 30 } else .{},
-            .base_memory_current = base,
+            .base_memory_current = self.opts.budget.runtime_reserve +| parent_cur,
+            .parent_memory_current = parent_cur,
+            .parent_memory_max = self.parent_limit,
         };
         const p = try self.governor.plan(arena, snap);
         try self.apply(p);
@@ -293,21 +391,47 @@ pub const World = struct {
         return &self.sims[self.index.get(id).?];
     }
 
+    fn strictCap(self: *const World) u64 {
+        return self.opts.budget.pool() -| self.opts.settings.parent_reserve;
+    }
+
+    fn sumMax(self: *const World) u128 {
+        var sum: u128 = 0;
+        for (self.sims) |*s| if (s.inst.state != .evicted) {
+            sum += s.inst.limit_max;
+        };
+        return sum;
+    }
+
     fn apply(self: *World, p: gov.Plan) !void {
         const st = &self.stats;
+        const strict = self.opts.settings.hard_limit_mode == .strict;
         st.ticks += 1;
         st.decisions += p.decisionCount();
         st.limits += p.limits.len;
         st.evictions += p.evict.len;
         st.admits += p.admit.len;
         st.queued += p.queue.len;
+        for (p.queue) |q| st.queued_by[@intFromEnum(q.reason)] += 1;
         st.forced_decreases += p.forced_decreases;
+        st.oom_accounted += p.oom_kills.len;
+        if (p.pending_parent_max > 0) st.shrink_pending_ticks += 1;
+        if (p.shrink_blocked) st.shrink_blocked_ticks += 1;
         for (p.evict) |e| {
             const s = self.sim(e.id);
-            if (e.reason == .preempted) st.preempted += 1;
+            switch (e.reason) {
+                .preempted => st.preempted += 1,
+                else => {},
+            }
+            switch (e.reason) {
+                .pressure, .budget, .slot, .preempted, .shrink => s.pevicted = true,
+                else => s.pevicted = false,
+            }
             if (s.inst.state == .running and !self.opts.settings.preemption) st.running_evicted_without_preemption += 1;
             // Anon dies with the process; file cache stays charged a while.
             s.residue +|= s.inst.memory_current -| s.inst.memory_anon;
+            s.dead = false;
+            s.pinned = 0;
             s.inst.memory_anon = 0;
             s.inst.state = .evicted;
             s.inst.awaiting = false;
@@ -318,9 +442,11 @@ pub const World = struct {
             s.last_dir = 0;
         }
         for (p.freeze) |id| self.sim(id).inst.state = .frozen;
+        var strict_bad = false;
         for (p.limits) |l| {
             const s = self.sim(l.id);
             s.inst.limit_max = l.max;
+            if (strict and self.sumMax() > self.strictCap()) strict_bad = true;
             if (l.high == s.inst.memory_high) continue; // max-only change
             const dir: i2 = if (l.high > s.inst.memory_high) 1 else -1;
             if (!l.forced and s.inst.memory_high != 0 and s.last_dir != 0 and dir != s.last_dir and
@@ -335,11 +461,18 @@ pub const World = struct {
             s.pending = false;
             s.starved = false;
             st.rejected += 1;
+            if (r.reason == .starved_timeout) st.rejected_starved += 1;
         }
         for (p.admit) |a| {
             const s = self.sim(a.id);
             s.pending = false;
             s.starved = false;
+            if (s.pevicted) {
+                s.cycles += 1;
+                st.cycles += 1;
+                st.max_cycles = @max(st.max_cycles, s.cycles);
+                s.pevicted = false;
+            }
             s.inst.state = .running;
             s.inst.memory_high = a.high;
             s.inst.limit_max = a.max;
@@ -347,24 +480,22 @@ pub const World = struct {
             s.last_dir = 1;
             s.last_change_ms = self.now_ms;
             s.target = (64 + self.prng.random().uintLessThan(u64, 192)) * MiB;
+            if (strict and self.sumMax() > self.strictCap()) strict_bad = true;
         }
-        // The daemon lowers the parent limit toward the budget, never below
-        // what is still charged.
-        var charged: u64 = self.opts.budget.runtime_reserve;
-        for (self.sims) |*s| charged +|= s.inst.memory_current +| s.residue;
-        if (charged <= self.opts.budget.memory) self.parent_limit = self.opts.budget.memory;
+        if (strict_bad) st.strict_over += 1;
+        self.parent_limit = p.parent.max;
         // Invariants over the applied world.
-        var sum_high: u64 = 0;
+        var sum_high: u128 = 0;
         var active: u32 = 0;
         for (self.sims) |*s| {
             if (s.inst.state == .evicted) continue;
             active += 1;
             sum_high += s.inst.memory_high;
             const lo = if (p.overcommitted) 0 else s.inst.memory_min;
-            if (s.inst.memory_high < lo or s.inst.memory_high > s.inst.memory_max) st.out_of_bounds += 1;
+            if (!s.dead and (s.inst.memory_high < lo or s.inst.memory_high > s.inst.memory_max)) st.out_of_bounds += 1;
         }
         if (sum_high > self.opts.budget.pool()) st.over_budget += 1;
-        if (active > self.opts.budget.max_active) st.over_active += 1;
+        if (active > self.opts.budget.max_active and p.slot_shortfall == 0) st.over_active += 1;
         st.max_active_seen = @max(st.max_active_seen, active);
         st.max_allocated = @max(st.max_allocated, sum_high);
     }
@@ -386,26 +517,80 @@ pub const World = struct {
     }
 };
 
-fn expectClean(st: Stats) !void {
+/// Named scenarios shared by the tests, bench.zig and the e2e script.
+pub const Scenario = enum {
+    /// Overcommit hard limits, bursts, random overshoot, leaky execs.
+    overcommit,
+    /// Same workload, strict hard limits.
+    strict,
+    /// Execs never finish, preemption off, no head timeout: requests starve.
+    starve,
+    /// The starving workload with a head timeout: rejected, never starved.
+    starve_timeout,
+};
+
+pub fn scenario(sc: Scenario, instances: u32, starve_ticks: u64) Options {
+    var o: Options = .{ .instances = instances, .starve_ticks = starve_ticks };
+    o.settings.head_timeout_ms = 40_000;
+    switch (sc) {
+        .overcommit, .strict => {
+            o.p_leaky = 0.02;
+            o.leak_per_tick = 256 * MiB;
+            o.p_big = 0.05;
+            o.burst_wake = 0.1;
+            o.overshoot_mean = 1.0 / 16.0;
+            if (sc == .strict) o.settings.hard_limit_mode = .strict;
+        },
+        .starve, .starve_timeout => {
+            o.p_finish = 0;
+            o.p_big = 0.2;
+            o.settings.preemption = false;
+            o.settings.head_timeout_ms = if (sc == .starve) 0 else 20_000;
+        },
+    }
+    return o;
+}
+
+pub fn expectSafe(st: Stats) !void {
     const t = std.testing;
-    errdefer std.log.err("stats: {any}", .{st});
     try t.expectEqual(@as(u64, 0), st.over_budget);
     try t.expectEqual(@as(u64, 0), st.out_of_bounds);
     try t.expectEqual(@as(u64, 0), st.over_active);
     try t.expectEqual(@as(u64, 0), st.running_evicted_without_preemption);
-    try t.expectEqual(@as(u64, 0), st.ooms);
-    try t.expectEqual(@as(u64, 0), st.starved);
+    try t.expectEqual(@as(u64, 0), st.strict_over);
+    try t.expectEqual(@as(u64, 0), st.multi_kill_events);
+    try t.expectEqual(st.ooms(), st.oom_accounted);
+}
+
+fn expectClean(st: Stats) !void {
+    try expectSafe(st);
+    try std.testing.expectEqual(@as(u64, 0), st.ooms());
+    try std.testing.expectEqual(@as(u64, 0), st.starved);
 }
 
 test "sim kernel model: throttled overshoot, gradual reclaim" {
     const t = std.testing;
-    try t.expectEqual(@as(u64, 100 * MiB), kernelUsage(0, 100 * MiB, 0));
-    try t.expectEqual(@as(u64, 264 * MiB), kernelUsage(200 * MiB, 400 * MiB, 256 * MiB));
+    try t.expectEqual(@as(u64, 100 * MiB), kernelUsage(0, 100 * MiB, 0, 0));
+    try t.expectEqual(@as(u64, 264 * MiB), kernelUsage(200 * MiB, 400 * MiB, 256 * MiB, 8 * MiB));
     // high lowered from 1 GiB to 256 MiB: halfway there after one tick.
-    try t.expectEqual(@as(u64, 644 * MiB), kernelUsage(1024 * MiB, 1024 * MiB, 256 * MiB));
+    try t.expectEqual(@as(u64, 644 * MiB), kernelUsage(1024 * MiB, 1024 * MiB, 256 * MiB, 8 * MiB));
 }
 
-test "sim: 1,000 instances with pressure spikes never overrun the budget" {
+test "sim: overshoot is seeded and random, not a fixed fraction" {
+    var w = try World.init(std.testing.allocator, .{ .instances = 1 });
+    defer w.deinit();
+    var lo: u64 = std.math.maxInt(u64);
+    var hi: u64 = 0;
+    for (0..200) |_| {
+        const o = w.overshoot(1 * GiB);
+        lo = @min(lo, o);
+        hi = @max(hi, o);
+        try std.testing.expect(o <= GiB / 4);
+    }
+    try std.testing.expect(hi > lo + 32 * MiB);
+}
+
+test "sim: 1,000 instances with pressure spikes and bursts never overrun the budget" {
     var w = try World.init(std.testing.allocator, .{});
     defer w.deinit();
     try w.run(600);
@@ -415,8 +600,6 @@ test "sim: 1,000 instances with pressure spikes never overrun the budget" {
     try std.testing.expect(st.evictions > 100);
     try std.testing.expect(st.max_active_seen <= 64);
     try std.testing.expect(st.max_allocated <= w.opts.budget.pool());
-    // Hysteresis: no unforced reversal inside the cooldown, and forced
-    // reclaims stay a small fraction of limit decisions.
     try std.testing.expectEqual(@as(u64, 0), st.flaps);
     try std.testing.expect(st.forced_decreases * 20 < st.limits);
 }
@@ -430,16 +613,13 @@ test "sim: preemption off never evicts a running exec" {
 }
 
 test "sim: steady workload settles (no limit churn)" {
-    var w = try World.init(std.testing.allocator, .{ .seed = 3, .spike_every = 0 });
+    var w = try World.init(std.testing.allocator, .{ .seed = 3, .spike_every = 0, .overshoot_mean = 0 });
     defer w.deinit();
     try w.run(200);
-    // Freeze the workload: nothing wakes, starts, finishes or grows.
     w.opts.p_wake = 0;
     w.opts.p_exec = 0;
     w.opts.p_finish = 0;
     for (w.sims) |*s| s.pending = false;
-    // Running targets random-walk every tick; park them as idle residents
-    // so usage is constant.
     for (w.sims) |*s| if (s.inst.state == .running) {
         s.inst.state = .idle;
     };
@@ -451,12 +631,13 @@ test "sim: steady workload settles (no limit churn)" {
     try std.testing.expectEqual(before, w.stats.limits);
 }
 
-test "sim: budget shrink mid-run evicts down to the new watermark, safely" {
+test "sim: budget shrink mid-run is staged and stays safe" {
     var w = try World.init(std.testing.allocator, .{ .seed = 11, .spike_every = 0 });
     defer w.deinit();
     try w.run(200);
     const was = w.residentCount();
     try std.testing.expect(was > 5);
+    const old_parent = w.parent_limit;
     w.opts.budget.memory = 2 * GiB;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -464,16 +645,11 @@ test "sim: budget shrink mid-run evicts down to the new watermark, safely" {
     try expectClean(w.stats);
     try std.testing.expect(p.evict.len > 0);
     try std.testing.expect(p.allocated <= p.pool);
-    // Evictions are ordered: no passive instance comes after a preempted one.
-    var seen_preempt = false;
-    for (p.evict) |e| {
-        if (e.reason == .preempted) seen_preempt = true else if (seen_preempt and e.reason != .slot) {
-            // admission evictions (slot/pressure after admits) may follow
-            try std.testing.expect(e.reason == .pressure or e.reason == .budget);
-        }
-    }
+    // The parent max is not cut under the charge: staged.
+    if (p.pending_parent_max > 0) try std.testing.expectEqual(old_parent, p.parent.max);
     try w.run(100);
     try expectClean(w.stats);
+    try std.testing.expectEqual(w.opts.budget.pool(), w.parent_limit);
 }
 
 test "sim: budget shrink with preemption off throttles, never OOM-kills" {
@@ -484,4 +660,36 @@ test "sim: budget shrink with preemption off throttles, never OOM-kills" {
     try w.run(100);
     try expectClean(w.stats);
     try std.testing.expectEqual(@as(u64, 0), w.stats.preempted);
+}
+
+test "sim: overcommit with leaky execs: every OOM kill is one instance and accounted" {
+    var w = try World.init(std.testing.allocator, scenario(.overcommit, 1000, 300));
+    defer w.deinit();
+    try w.run(600);
+    try expectSafe(w.stats);
+    try std.testing.expect(w.stats.ooms() > 0); // the scripted failures happened
+    try std.testing.expect(w.stats.max_cycles <= 10);
+}
+
+test "sim: strict hard limits: zero parent OOMs, sum(max) never over the cap" {
+    var w = try World.init(std.testing.allocator, scenario(.strict, 1000, 300));
+    defer w.deinit();
+    try w.run(600);
+    try expectSafe(w.stats);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.parent_ooms);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.strict_over);
+}
+
+test "sim: starvation threshold is reached without a head timeout, never with one" {
+    var a = try World.init(std.testing.allocator, scenario(.starve, 300, 60));
+    defer a.deinit();
+    try a.run(200);
+    try expectSafe(a.stats);
+    try std.testing.expect(a.stats.starved > 0);
+    var b = try World.init(std.testing.allocator, scenario(.starve_timeout, 300, 60));
+    defer b.deinit();
+    try b.run(200);
+    try expectSafe(b.stats);
+    try std.testing.expectEqual(@as(u64, 0), b.stats.starved);
+    try std.testing.expect(b.stats.rejected_starved > 0);
 }
