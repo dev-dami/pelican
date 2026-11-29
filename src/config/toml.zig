@@ -75,7 +75,25 @@ fn depth(path: []const u8) usize {
 
 pub fn parse(arena: Allocator, text: []const u8, diag: *Diag) Error!Doc {
     var p: Parser = .{ .arena = arena, .text = text, .diag = diag };
+    if (!std.unicode.utf8ValidateSlice(text)) {
+        const bad = firstInvalidUtf8(text);
+        const ls = if (std.mem.lastIndexOfScalar(u8, text[0..bad], '\n')) |n| n + 1 else 0;
+        const line: u32 = @intCast(std.mem.count(u8, text[0..bad], "\n") + 1);
+        return p.failAt(line, @intCast(bad - ls + 1), "invalid UTF-8 (byte 0x{X:0>2}); the file must be UTF-8 text", .{text[bad]});
+    }
     return p.run();
+}
+
+/// Offset of the first byte that does not start a valid UTF-8 sequence.
+fn firstInvalidUtf8(text: []const u8) usize {
+    var i: usize = 0;
+    while (i < text.len) {
+        const n = std.unicode.utf8ByteSequenceLength(text[i]) catch return i;
+        if (i + n > text.len) return i;
+        _ = std.unicode.utf8Decode(text[i .. i + n]) catch return i;
+        i += n;
+    }
+    return text.len;
 }
 
 /// header: [x] itself. implicit: a prefix of a header ([x.y] makes x), may
@@ -378,6 +396,8 @@ const Parser = struct {
                     const n: usize = if (e == 'u') 4 else 8;
                     if (p.i + 1 + n > p.text.len) return p.fail("short unicode escape", .{});
                     const hex = p.text[p.i + 1 .. p.i + 1 + n];
+                    // Exactly n ASCII hex digits: parseInt alone would take '_' and '+'.
+                    for (hex) |h| if (!std.ascii.isHex(h)) return p.fail("invalid unicode escape '\\{c}{s}': need exactly {d} hex digits", .{ e, hex, n });
                     const cp = std.fmt.parseInt(u21, hex, 16) catch return p.fail("invalid unicode escape '\\{c}{s}'", .{ e, hex });
                     var buf: [4]u8 = undefined;
                     const len = std.unicode.utf8Encode(cp, &buf) catch return p.fail("invalid unicode scalar U+{X}", .{cp});
@@ -622,6 +642,22 @@ test "errors carry line:col" {
     try expectFail("k = 1\r", 1, 6, "carriage return");
     try expectFail("k = truex\n", 1, 5, "bare word");
     try expectFail("= 1\n", 1, 1, "expected a key");
+}
+
+test "input must be UTF-8; unicode escapes take exactly 4 or 8 hex digits" {
+    try expectFail("a = 1\nk = \"x\xff\"\n", 2, 7, "invalid UTF-8");
+    try expectFail("k = 'ok'\n# \xc3\n", 2, 3, "invalid UTF-8");
+    try expectFail("\xed\xa0\x80 = 1\n", 1, 1, "invalid UTF-8"); // surrogate
+    try expectFail("k = \"\\u00_e\"\n", 1, 7, "exactly 4 hex digits");
+    try expectFail("k = \"\\u+0e9\"\n", 1, 7, "exactly 4 hex digits");
+    try expectFail("k = \"\\U0000_0e9\"\n", 1, 7, "exactly 8 hex digits");
+    try expectFail("k = \"\\u00e\"\n", 1, 7, "exactly 4 hex digits");
+    try expectFail("k = \"\\uD800\"\n", 1, 7, "invalid unicode scalar");
+    var a = std.heap.ArenaAllocator.init(t.allocator);
+    defer a.deinit();
+    const doc = try parseOk(a.allocator(), "k = \"\\u00E9\\U0001F600\"\n\"\xc3\xa9\" = '\xe2\x82\xac'\n");
+    try t.expectEqualStrings("\u{e9}\u{1F600}", doc.find("k").?.value.string);
+    try t.expectEqualStrings("\u{20ac}", doc.find("\u{e9}").?.value.string);
 }
 
 test "number edge cases" {
