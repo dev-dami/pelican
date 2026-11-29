@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# c10: packaging/install.sh places files and uninstall removes them, as root
+# (staged under a temp --prefix) and as uid 65534 (temp HOME, no prefix).
+# Never touches the real host: staged root installs skip groupadd, systemctl
+# and AppArmor loading; the unit files are only checked with systemd-analyze.
+set -euo pipefail
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [[ "$(id -u)" != 0 ]]; then echo "skip: needs root (setpriv to 65534)"; exit 0; fi
+
+T="$(mktemp -d /tmp/pelican-c10-XXXXXX)"
+chmod 755 "$T"
+trap 'rm -rf "$T"' EXIT
+fail() { echo "FAIL: $*"; [[ -f "$T/log" ]] && sed 's/^/  | /' "$T/log"; exit 1; }
+inst() { sh "$T/pkg/install.sh" "$@" >"$T/log" 2>&1 || fail "install.sh $* exited $?"; }
+left() { [[ -d "$1" ]] || return 0; (cd "$1" && find . -mindepth 1 | sort | tr '\n' ' '); }
+
+# Tarball layout, built by the same script release.sh uses.
+bash "$repo/scripts/stage.sh" "$PELICAN" "$T/pkg" >/dev/null
+chmod -R a+rX "$T/pkg"
+for f in bin/pelican install.sh pelican.toml pelican.service pelican-user.service LICENSE README; do
+  [[ -e "$T/pkg/$f" ]] || fail "stage: missing $f"
+done
+
+# ---- 1. root, staged, --no-systemd ----
+R="$T/root"
+inst --prefix "$R" --no-systemd
+[[ -x "$R/usr/local/bin/pelican" ]] || fail "root: binary not installed"
+"$R/usr/local/bin/pelican" version | grep -q '^pelican ' || fail "root: installed binary does not run"
+cmp -s "$R/etc/pelican/pelican.toml" "$T/pkg/pelican.toml" || fail "root: config not installed"
+[[ -d "$R/var/lib/pelican" ]] || fail "root: data dir missing"
+[[ ! -e "$R/etc/systemd/system/pelican.service" ]] || fail "root: unit installed despite --no-systemd"
+grep -qi 'staged' "$T/log" || fail "root: staged install not announced"
+
+# Idempotent, and an existing config is never overwritten.
+echo '# operator edit' >>"$R/etc/pelican/pelican.toml"
+inst --prefix "$R" --no-systemd
+grep -q '# operator edit' "$R/etc/pelican/pelican.toml" || fail "root: re-install overwrote config"
+
+# Uninstall keeps data and the edited config; --purge removes everything.
+inst --prefix "$R" --uninstall
+[[ ! -e "$R/usr/local/bin/pelican" ]] || fail "root: uninstall left the binary"
+grep -q '# operator edit' "$R/etc/pelican/pelican.toml" || fail "root: uninstall removed an edited config"
+[[ -d "$R/var/lib/pelican" ]] || fail "root: uninstall removed data without --purge"
+inst --prefix "$R" --uninstall --purge
+[[ -z "$(left "$R")" ]] || fail "root: purge left: $(left "$R")"
+
+# ---- 2. root, staged, with units and the AppArmor profile ----
+R="$T/root2"
+inst --prefix "$R" --apparmor-userns
+unit="$R/etc/systemd/system/pelican.service"
+[[ -f "$unit" ]] || fail "root2: unit not installed"
+grep -q "^ExecStart=$R/usr/local/bin/pelican daemon" "$unit" || fail "root2: ExecStart not rewritten"
+grep -q '^Delegate=yes' "$unit" || fail "root2: no Delegate=yes"
+systemd-analyze verify "$unit" >"$T/log" 2>&1 || fail "root2: systemd-analyze verify"
+prof="$R/etc/apparmor.d/pelican"
+[[ -f "$prof" ]] || fail "root2: AppArmor profile missing"
+grep -q '^ *userns,' "$prof" || fail "root2: profile lacks userns,"
+grep -q "$R/usr/local/bin/pelican" "$prof" || fail "root2: profile not bound to the binary"
+if command -v apparmor_parser >/dev/null; then
+  apparmor_parser --skip-kernel-load --skip-cache "$prof" >"$T/log" 2>&1 || fail "root2: profile does not parse"
+fi
+inst --prefix "$R" --apparmor-userns
+grep -qi 'kernel' "$T/log" || fail "root2: no security tradeoff explained"
+# Unchanged config goes with uninstall; only data stays.
+inst --prefix "$R" --uninstall
+[[ "$(left "$R")" == "./var ./var/lib ./var/lib/pelican ./var/lib/pelican/.install-state " ]] \
+  || fail "root2: uninstall left: $(left "$R")"
+inst --prefix "$R" --uninstall --purge
+[[ -z "$(left "$R")" ]] || fail "root2: purge left: $(left "$R")"
+
+# Shipped user unit verifies too (ExecStart pointed at the real binary).
+mkdir -p "$T/u"
+sed "s#^ExecStart=%h/.local/bin/pelican#ExecStart=$T/pkg/bin/pelican#" "$T/pkg/pelican-user.service" >"$T/u/pelican.service"
+systemd-analyze --user verify "$T/u/pelican.service" >"$T/log" 2>&1 || fail "user unit: systemd-analyze verify"
+
+# ---- 3. as uid 65534, temp HOME, no prefix, no user bus ----
+U="$T/home"
+mkdir "$U"
+chown 65534:65534 "$U"
+asuser() {
+  env -i HOME="$U" PATH=/usr/local/bin:/usr/bin:/bin "$@" \
+    /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups sh "$T/pkg/install.sh" "${extra[@]}" >"$T/log" 2>&1
+}
+extra=(--no-systemd); asuser || fail "user: install exited $?"
+[[ -x "$U/.local/bin/pelican" ]] || fail "user: binary not in ~/.local/bin"
+[[ -f "$U/.config/pelican/pelican.toml" ]] || fail "user: config not in ~/.config/pelican"
+[[ -d "$U/.local/share/pelican" ]] || fail "user: data not in ~/.local/share/pelican"
+[[ "$(stat -c %u "$U/.local/bin/pelican")" == 65534 ]] || fail "user: binary not owned by the user"
+/usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups "$U/.local/bin/pelican" version >/dev/null \
+  || fail "user: installed binary does not run as the user"
+grep -q 'daemon --foreground' "$T/log" || fail "user: no foreground hint"
+
+# Without --no-systemd but no user bus: no unit, foreground hint.
+extra=(); asuser || fail "user: install (no bus) exited $?"
+[[ ! -e "$U/.config/systemd/user/pelican.service" ]] || fail "user: unit installed without a user bus"
+grep -q 'daemon --foreground' "$T/log" || fail "user: no foreground hint without bus"
+
+# Root-only flag is refused.
+extra=(--apparmor-userns); if asuser; then fail "user: --apparmor-userns accepted"; fi
+
+extra=(--uninstall --purge); asuser || fail "user: uninstall exited $?"
+[[ -z "$(left "$U")" ]] || fail "user: purge left: $(left "$U")"
+
+# XDG dirs are honoured.
+extra=(--no-systemd); asuser XDG_CONFIG_HOME="$U/cfg" XDG_DATA_HOME="$U/dat" || fail "user xdg: install"
+[[ -f "$U/cfg/pelican/pelican.toml" && -d "$U/dat/pelican" ]] || fail "user xdg: wrong dirs: $(left "$U")"
+extra=(--uninstall --purge); asuser XDG_CONFIG_HOME="$U/cfg" XDG_DATA_HOME="$U/dat" || fail "user xdg: uninstall"
+[[ -z "$(left "$U")" ]] || fail "user xdg: purge left: $(left "$U")"
+
+# ---- 4. from a local build dir (packaging/ in the repo) with --binary ----
+R="$T/root3"
+sh "$repo/packaging/install.sh" --prefix "$R" --no-systemd --binary "$PELICAN" >"$T/log" 2>&1 || fail "local: install"
+[[ -x "$R/usr/local/bin/pelican" ]] || fail "local: binary not installed"
+sh "$repo/packaging/install.sh" --prefix "$R" --uninstall --purge >"$T/log" 2>&1 || fail "local: uninstall"
+[[ -z "$(left "$R")" ]] || fail "local: purge left: $(left "$R")"
+
+# Bad flag: usage error, nothing installed.
+if sh "$T/pkg/install.sh" --prefix "$T/bad" --bogus >"$T/log" 2>&1; then fail "bad flag accepted"; fi
+[[ ! -e "$T/bad" ]] || fail "bad flag still installed something"
+echo "c10 install: ok"
