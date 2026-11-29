@@ -2,7 +2,7 @@
 # i1: full instance lifecycle against a real daemon, end to end.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as root (full rung)
-#   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh --rootless  # root re-runs it as temp user pti1
+#   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh --rootless  # root re-runs it as temp user pti1<pid>
 #   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as any non-root user (light rung)
 #
 # Steps (TAP-style "ok N - what" / "not ok N - what"; exit 1 if any fail):
@@ -29,15 +29,15 @@ PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/
 [[ -x "$PELICAN" ]] || { echo "t_i1: no binary at $PELICAN" >&2; exit 2; }
 
 # ---------------------------------------------------------------------------
-# --rootless (as root): re-run this script as unprivileged temp user pti1.
+# --rootless (as root): re-run this script as unprivileged temp user pti1<pid> (unique per run, so concurrent runs never share it).
 # ---------------------------------------------------------------------------
 if [[ "${1:-}" == "--rootless" ]]; then
   if [[ $(id -u) -ne 0 ]]; then
-    echo "t_i1: --rootless is run as root (it drops to user pti1); as non-root just run without it" >&2
+    echo "t_i1: --rootless is run as root (it drops to a temp user pti1<pid>); as non-root just run without it" >&2
     exit 2
   fi
   command -v setpriv >/dev/null || { echo "skip: no setpriv"; exit 0; }
-  rl_user=pti1 rl_created=0 rl_home="" rl_work="" rl_cg="" rl_cg_created=0
+  rl_user="pti1$$"; rl_user="${rl_user:0:31}"; rl_created=0 rl_home="" rl_work="" rl_cg="" rl_cg_created=0
   rl_cleanup() {
     if [[ $rl_cg_created -eq 1 && -d "$rl_cg" ]]; then
       echo 1 >"$rl_cg/cgroup.kill" 2>/dev/null || true
@@ -260,9 +260,23 @@ if [[ $is_root -eq 1 ]]; then
     notok "peer inside instance cgroup rejected by the daemon (peer_rejected + log line)"; diag "rc=$hrc: $out"; diag "$(tail -n 5 "$logf")"
   fi
 else
-  # Light rung: host fs is visible, so try the real client from inside.
+  # Light rung: host fs is visible but Landlock refuses to exec the pelican
+  # binary from outside the allowlist (a generic EPERM that proves nothing),
+  # so speak the protocol from an allowed interpreter: connect + hello.
+  # shellcheck disable=SC2016
+  py='import socket,sys
+s=socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+try: s.sendall(b"{\"v\":1,\"id\":1,\"method\":\"hello\",\"params\":{\"version\":1}}\n")
+except OSError: pass
+print(s.makefile().readline().strip())
+sys.exit(1)'
   before="$(refusals)"
-  out="$(P exec w1 -- /usr/bin/env "PELICAN_SOCKET=$sock" "$PELICAN" status 2>&1)"; hrc=$?
+  if [[ -x /usr/bin/python3 ]]; then
+    out="$(P exec w1 -- /usr/bin/python3 -c "$py" "$sock" 2>&1)"; hrc=$?
+  else
+    out="$(P exec w1 -- /usr/bin/env "PELICAN_SOCKET=$sock" "$PELICAN" status 2>&1)"; hrc=$?
+  fi
   if [[ $hrc -ne 0 ]] && daemon_rejected "$out" "$before"; then
     ok "sandbox->socket rejected by the daemon (light rung; peer_rejected + log line)"
   else

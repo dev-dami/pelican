@@ -806,11 +806,28 @@ pub const Modules = struct {
 
     /// SIGKILL a launched child and everything in its cgroup, reap it,
     /// and drop the handle.
+    /// Never blocks for long: a pid-namespace init only finishes exiting
+    /// once every task of its namespace is reaped, and an exec in it may be
+    /// a zombie of ours the server has not reaped yet. A child not gone
+    /// within 2 s is reaped on a later tick instead.
     fn killChild(self: *Modules, child: isolation.Child, name: []const u8) void {
         isolation.kill(child) catch {};
         if (self.groupFor(name)) |g| cgroup.killAll(g.*) catch |e| self.say("cgroup: kill {s}: {s}", .{ g.path, @errorName(e) });
-        var info: linux.siginfo_t = undefined;
-        _ = linux.waitid(.PIDFD, child.pidfd, &info, linux.W.EXITED, null);
+        var waited: u32 = 0;
+        while (true) : (waited += 10) {
+            var info: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
+            const r = linux.waitid(.PIDFD, child.pidfd, &info, linux.W.EXITED | linux.W.NOHANG, null);
+            if (linux.errno(r) == .INTR) continue;
+            if (linux.errno(r) != .SUCCESS or info.fields.common.first.piduid.pid != 0) break;
+            if (waited >= 2000) {
+                self.say("instance {s}: killed process not reaped yet; reaping it later", .{name});
+                const fd = dupFd(child.pidfd);
+                if (fd >= 0) self.bg.append(self.gpa, fd) catch fsx.closeFd(fd);
+                break;
+            }
+            const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+        }
         isolation.release(child);
     }
 
