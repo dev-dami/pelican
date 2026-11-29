@@ -104,14 +104,23 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
         .{ .name = "overlayfs", .status = .warn, .detail = "overlay filesystem missing", .hint = "sudo modprobe overlay" });
 
     // confinement
-    try l.append(arena, if (p.landlock_abi > 0)
-        .{ .name = "landlock", .status = .ok, .detail = try f(arena, "ABI {d}{s}", .{ p.landlock_abi, if (p.landlock_abi >= 4) " (fs + tcp)" else " (fs only)" }) }
+    if (p.user_namespaces and p.userns_uid_map)
+        try l.append(arena, if (p.pivot_root)
+            .{ .name = "pivot_root", .status = .ok, .detail = "pivot_root into an overlay works in a private mount namespace" }
+        else if (!p.mount_private)
+            .{ .name = "pivot_root", .status = .warn, .detail = "mount propagation could not be made private; no mounts were tried" }
+        else
+            .{ .name = "pivot_root", .status = .warn, .detail = "pivot_root into the overlay failed" });
+    try l.append(arena, if (p.landlock_enforced)
+        .{ .name = "landlock", .status = .ok, .detail = try f(arena, "ABI {d}{s}, ruleset enforced", .{ p.landlock_abi, if (p.landlock_abi >= 4) " (fs + tcp)" else " (fs only)" }) }
+    else if (p.landlock_abi > 0)
+        .{ .name = "landlock", .status = .warn, .detail = try f(arena, "ABI {d} reported but enforcing a ruleset failed", .{p.landlock_abi}) }
     else
         .{ .name = "landlock", .status = .warn, .detail = "unavailable", .hint = "kernel 5.13+ with landlock in the lsm= boot parameter" });
     try l.append(arena, if (p.seccomp)
-        .{ .name = "seccomp", .status = .ok, .detail = "seccomp BPF filters available" }
+        .{ .name = "seccomp", .status = .ok, .detail = "a seccomp filter installs after no_new_privs" }
     else
-        .{ .name = "seccomp", .status = .warn, .detail = "seccomp unavailable; no syscall denylist" });
+        .{ .name = "seccomp", .status = .warn, .detail = "installing a seccomp filter failed; no syscall denylist" });
     try l.append(arena, .{
         .name = "io_uring",
         .status = .ok,
@@ -221,7 +230,7 @@ test "report: rootless light host with hints" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
     const ar = a.allocator();
-    var p: Probe = .{ .mode = .rootless, .uid = 65534, .rung = .light, .cgroup2 = true, .namespaces = true, .user_namespaces = true, .apparmor_restrict_userns = 1, .landlock_abi = 4, .seccomp = true, .systemd = true, .linger = false, .data_dir = "/tmp/x", .data_dir_writable = true, .data_dir_free = 1 << 40, .run_dir = "/tmp/r", .run_dir_state = .creatable, .reasons = &.{"light: because"} };
+    var p: Probe = .{ .mode = .rootless, .uid = 65534, .rung = .light, .cgroup2 = true, .namespaces = true, .user_namespaces = true, .apparmor_restrict_userns = 1, .landlock_abi = 4, .landlock_enforced = true, .seccomp = true, .systemd = true, .linger = false, .data_dir = "/tmp/x", .data_dir_writable = true, .data_dir_free = 1 << 40, .run_dir = "/tmp/r", .run_dir_state = .creatable, .reasons = &.{"light: because"} };
     var r = try buildReport(ar, p);
     try testing.expect(r.usable);
     var buf: [8192]u8 = undefined;
@@ -232,7 +241,7 @@ test "report: rootless light host with hints" {
     try testing.expect(std.mem.indexOf(u8, out, "NO private filesystem view") != null);
     try testing.expect(std.mem.indexOf(u8, out, "sudo loginctl enable-linger $USER") != null);
     try testing.expect(std.mem.indexOf(u8, out, "--apparmor-userns") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "✓ landlock: ABI 4") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "✓ landlock: ABI 4 (fs + tcp), ruleset enforced") != null);
 
     p.run_dir_state = .not_owned;
     p.rung = .limits_only;

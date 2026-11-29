@@ -11,8 +11,8 @@ pub const Mode = paths.Mode;
 /// Isolation level this host allows. Recipe and evidence:
 /// /root/sail.work/.bench/notes/isolation.md (gitignored).
 pub const Rung = enum {
-    /// Root, or rootless with userns caps: mapped userns, overlay rootfs,
-    /// pivot_root, all namespaces, landlock, seccomp, cgroup.
+    /// Root, or rootless with userns caps: mapped userns, all namespaces,
+    /// overlay rootfs via pivot_root, seccomp (+ Landlock when enforceable).
     full,
     /// Rootless default on AppArmor-restricted hosts: unmapped userns plus
     /// net/pid/ipc/uts, landlock, seccomp, no_new_privs, rlimits. No private
@@ -24,15 +24,16 @@ pub const Rung = enum {
     /// One honest line about what the rung protects.
     pub fn claim(r: Rung) []const u8 {
         return switch (r) {
-            .full => "separate namespaces and a private overlay rootfs per instance; still shares the host kernel",
-            .light => "own net/pid/ipc/uts namespaces but NO private filesystem view; Landlock pins the paths an instance may touch; shares the host kernel",
+            .full => "separate namespaces, a private overlay rootfs (pivot_root) and a seccomp filter per instance; still shares the host kernel",
+            .light => "own net/pid/ipc/uts namespaces and a seccomp filter but NO private filesystem view; Landlock pins the paths an instance may touch; shares the host kernel",
             .limits_only => "resource limits only: NO security boundary; instances run as you and can reach everything you can",
         };
     }
 };
 
-/// Result bits of the throwaway user-namespace child.
-pub const UsernsResult = packed struct(u8) {
+/// Result bits of the throwaway probe child. Each bit is set only after the
+/// operation itself succeeded in the child.
+pub const UsernsResult = packed struct(u16) {
     /// unshare(NEWUSER) alone worked.
     userns: bool = false,
     /// unshare(NEWUSER|NEWNET|NEWPID|NEWIPC|NEWUTS) worked.
@@ -40,13 +41,31 @@ pub const UsernsResult = packed struct(u8) {
     setgroups: bool = false,
     uid_map: bool = false,
     gid_map: bool = false,
-    /// tmpfs mount in a private mount ns owned by the new userns.
+    /// MS_REC|MS_PRIVATE on / in the child's own mount ns worked. When it
+    /// fails no mount at all is attempted.
+    private_mounts: bool = false,
+    /// tmpfs mounted on a fresh scratch dir made inside the private ns.
     mount: bool = false,
     /// overlay mount inside that userns.
     overlay: bool = false,
+    /// pivot_root into the overlay (or the tmpfs when overlay failed).
+    pivot_root: bool = false,
+    /// An allow-all seccomp filter was installed after no_new_privs.
+    seccomp: bool = false,
+    /// A Landlock ruleset was enforced (landlock_restrict_self).
+    landlock: bool = false,
     /// Set by the child on exit so a crash (signal) is not read as results.
     valid: bool = false,
+    _pad: u4 = 0,
 };
+
+/// Prefix of the probe child's scratch dir (`<prefix><pid>`). The dir is
+/// created fresh by the child after its mounts are private, and removed by
+/// the parent. Tests point it under /tmp/pelican-c11*.
+pub var scratch_prefix: []const u8 = "/tmp/pelican-probe-";
+
+/// Tests only: behave as if MS_REC|MS_PRIVATE failed in the child.
+var test_fail_private: bool = false;
 
 /// What the host supports. Filled by `probe` / `probeWith`.
 pub const Probe = struct {
@@ -75,9 +94,13 @@ pub const Probe = struct {
     user_namespaces: bool = false,
     namespaces: bool = false,
     userns_uid_map: bool = false,
+    /// Mount propagation could be made private in the probe's mount ns.
+    mount_private: bool = false,
     userns_mount: bool = false,
     overlayfs: bool = false,
     overlay_userns: bool = false,
+    /// pivot_root into the overlay worked in the probe's mount ns.
+    pivot_root: bool = false,
     /// kernel.apparmor_restrict_unprivileged_userns; null when absent.
     apparmor_restrict_userns: ?u8 = null,
     /// user.max_user_namespaces; null when absent.
@@ -85,6 +108,9 @@ pub const Probe = struct {
 
     // confinement
     landlock_abi: u32 = 0,
+    /// A Landlock ruleset was actually enforced in the probe child.
+    landlock_enforced: bool = false,
+    /// An allow-all seccomp filter was actually installed in the probe child.
     seccomp: bool = false,
     io_uring: bool = false,
     /// kernel.io_uring_disabled (0 on, 1 unprivileged off, 2 off).
@@ -176,13 +202,14 @@ fn probeHost(arena: std.mem.Allocator) error{OutOfMemory}!Probe {
     p.user_namespaces = ur.userns;
     p.namespaces = ur.namespaces;
     p.userns_uid_map = ur.uid_map and ur.gid_map;
+    p.mount_private = ur.private_mounts;
     p.userns_mount = ur.mount;
     p.overlay_userns = ur.overlay;
+    p.pivot_root = ur.pivot_root;
 
     p.landlock_abi = sys.landlock.abiVersion();
-    // PR_GET_SECCOMP fails with EINVAL when the kernel lacks seccomp.
-    p.seccomp = linux.errno(linux.prctl(@intFromEnum(linux.PR.GET_SECCOMP), 0, 0, 0, 0)) == .SUCCESS and
-        sys.exists("/proc/sys/kernel/seccomp/actions_avail");
+    p.landlock_enforced = ur.landlock;
+    p.seccomp = ur.seccomp;
     p.io_uring_disabled = sys.readInt(u8, "/proc/sys/kernel/io_uring_disabled");
     p.io_uring = ioUringWorks();
 
@@ -299,27 +326,81 @@ pub fn tryUserns() UsernsResult {
     const gid = linux.getegid();
     var ubuf: [32]u8 = undefined;
     var gbuf: [32]u8 = undefined;
+    var sbuf: [192]u8 = undefined;
     const umap = std.fmt.bufPrint(&ubuf, "0 {d} 1\n", .{uid}) catch return .{};
     const gmap = std.fmt.bufPrint(&gbuf, "0 {d} 1\n", .{gid}) catch return .{};
+    const scratch = std.fmt.bufPrintSentinel(&sbuf, "{s}{d}", .{ scratch_prefix, linux.getpid() }, 0) catch return .{};
 
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return .{};
     const pid_rc = linux.fork();
-    if (linux.errno(pid_rc) != .SUCCESS) return .{};
-    if (pid_rc == 0) usernsChild(umap, gmap);
+    if (linux.errno(pid_rc) != .SUCCESS) {
+        _ = linux.close(fds[0]);
+        _ = linux.close(fds[1]);
+        return .{};
+    }
+    if (pid_rc == 0) {
+        _ = linux.close(fds[0]);
+        usernsChild(fds[1], umap, gmap, scratch);
+    }
+    _ = linux.close(fds[1]);
     const pid: linux.pid_t = @intCast(pid_rc);
     var status: u32 = 0;
+    var waited = false;
     while (true) {
         const r = linux.waitpid(pid, &status, 0);
         if (linux.errno(r) == .INTR) continue;
-        if (linux.errno(r) != .SUCCESS) return .{};
+        waited = linux.errno(r) == .SUCCESS;
         break;
     }
-    if (status & 0x7f != 0) return .{}; // killed by a signal
-    const res: UsernsResult = @bitCast(linux.W.EXITSTATUS(status));
+    var raw: [2]u8 = .{ 0, 0 };
+    var n: usize = 0;
+    while (n < raw.len) {
+        const r = linux.read(fds[0], raw[n..].ptr, raw.len - n);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        n += r;
+    }
+    _ = linux.close(fds[0]);
+    // The child's mounts died with its namespace; the dir it made is empty.
+    if (sys.statPath(scratch, true)) |st| {
+        if (linux.S.ISDIR(st.mode) and st.uid == uid) _ = linux.rmdir(scratch);
+    }
+    if (!waited or n != raw.len or status & 0x7f != 0) return .{};
+    const res: UsernsResult = @bitCast(std.mem.readInt(u16, &raw, .little));
     return if (res.valid) res else .{};
 }
 
-fn usernsChild(umap: []const u8, gmap: []const u8) noreturn {
+const SockFilter = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+const SockFprog = extern struct { len: u16, filter: [*]const SockFilter };
+
+/// no_new_privs + a one-instruction allow-all filter: proves a filter can be
+/// installed here, not only that the kernel knows seccomp.
+fn installAllowAllSeccomp() bool {
+    sys.setNoNewPrivs() catch return false;
+    const prog = [_]SockFilter{.{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW }}; // BPF_RET|BPF_K
+    const fprog: SockFprog = .{ .len = prog.len, .filter = &prog };
+    return linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &fprog)) == .SUCCESS;
+}
+
+fn enforceLandlock() bool {
+    if (sys.landlock.abiVersion() == 0) return false;
+    const fd = sys.landlock.createRuleset(&.{ .handled_access_fs = sys.landlock.ACCESS_FS_MAKE_SOCK }) catch return false;
+    defer _ = linux.close(fd);
+    sys.landlock.restrictSelf(fd) catch return false;
+    return true;
+}
+
+fn report(wfd: i32, r: UsernsResult) noreturn {
+    var raw: [2]u8 = undefined;
+    std.mem.writeInt(u16, &raw, @bitCast(r), .little);
+    _ = linux.write(wfd, &raw, raw.len);
+    linux.exit_group(0);
+}
+
+fn usernsChild(wfd: i32, umap: []const u8, gmap: []const u8, scratch: [:0]const u8) noreturn {
     var r: UsernsResult = .{ .valid = true };
+    r.seccomp = installAllowAllSeccomp();
     const C = linux.CLONE;
     if (linux.errno(linux.unshare(C.NEWUSER | C.NEWNET | C.NEWPID | C.NEWIPC | C.NEWUTS)) == .SUCCESS) {
         r.namespaces = true;
@@ -327,30 +408,61 @@ fn usernsChild(umap: []const u8, gmap: []const u8) noreturn {
     } else if (linux.errno(linux.unshare(C.NEWUSER)) == .SUCCESS) {
         r.userns = true;
     }
-    if (!r.userns) linux.exit_group(@as(u8, @bitCast(r)));
-    r.setgroups = if (sys.writeFile("/proc/self/setgroups", "deny")) |_| true else |_| false;
-    r.uid_map = if (sys.writeFile("/proc/self/uid_map", umap)) |_| true else |_| false;
-    r.gid_map = if (sys.writeFile("/proc/self/gid_map", gmap)) |_| true else |_| false;
-    if (r.uid_map and r.gid_map and linux.errno(linux.unshare(C.NEWNS)) == .SUCCESS) {
-        const M = linux.MS;
-        _ = linux.mount(null, "/", null, M.REC | M.PRIVATE, 0);
-        if (linux.errno(linux.mount("none", "/tmp", "tmpfs", 0, @intFromPtr("size=1m"))) == .SUCCESS) {
-            r.mount = true;
-            const dirs = [_][*:0]const u8{ "/tmp/l", "/tmp/u", "/tmp/w", "/tmp/m" };
-            for (dirs) |d| _ = linux.mkdir(d, 0o700);
-            const opts = "lowerdir=/tmp/l,upperdir=/tmp/u,workdir=/tmp/w";
-            r.overlay = linux.errno(linux.mount("overlay", "/tmp/m", "overlay", 0, @intFromPtr(opts))) == .SUCCESS;
+    if (r.userns) {
+        r.setgroups = if (sys.writeFile("/proc/self/setgroups", "deny")) |_| true else |_| false;
+        r.uid_map = if (sys.writeFile("/proc/self/uid_map", umap)) |_| true else |_| false;
+        r.gid_map = if (sys.writeFile("/proc/self/gid_map", gmap)) |_| true else |_| false;
+        if (r.uid_map and r.gid_map and linux.errno(linux.unshare(C.NEWNS)) == .SUCCESS) {
+            // No mount of any kind unless propagation to the host is cut.
+            const private_ok = !test_fail_private and
+                linux.errno(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0)) == .SUCCESS;
+            if (private_ok) {
+                r.private_mounts = true;
+                scratchMounts(&r, scratch);
+            }
         }
     }
-    linux.exit_group(@as(u8, @bitCast(r)));
+    // Last: the ruleset would get in the way of the mkdirs above.
+    r.landlock = enforceLandlock();
+    report(wfd, r);
+}
+
+/// Mount tmpfs on a dir made fresh here (never over an existing path),
+/// overlay inside it, then pivot_root into it.
+fn scratchMounts(r: *UsernsResult, scratch: [:0]const u8) void {
+    if (linux.errno(linux.mkdir(scratch, 0o700)) != .SUCCESS) return;
+    const dfd_rc = linux.open(scratch, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dfd_rc) != .SUCCESS) return;
+    var vbuf: [64]u8 = undefined;
+    const via = std.fmt.bufPrintSentinel(&vbuf, "/proc/self/fd/{d}", .{dfd_rc}, 0) catch return;
+    if (linux.errno(linux.mount("none", via, "tmpfs", 0, @intFromPtr("size=1m,mode=0700"))) != .SUCCESS) return;
+    r.mount = true;
+    var b: [4][256]u8 = undefined;
+    const names = [_][]const u8{ "l", "u", "w", "m" };
+    var sub: [4][:0]const u8 = undefined;
+    for (names, 0..) |nm, i| {
+        sub[i] = std.fmt.bufPrintSentinel(&b[i], "{s}/{s}", .{ scratch, nm }, 0) catch return;
+        _ = linux.mkdir(sub[i], 0o700);
+    }
+    var obuf: [900]u8 = undefined;
+    const opts = std.fmt.bufPrintSentinel(&obuf, "lowerdir={s},upperdir={s},workdir={s}", .{ sub[0], sub[1], sub[2] }, 0) catch return;
+    r.overlay = linux.errno(linux.mount("overlay", sub[3], "overlay", 0, @intFromPtr(opts.ptr))) == .SUCCESS;
+    const new_root: [:0]const u8 = if (r.overlay) sub[3] else scratch;
+    if (linux.errno(linux.chdir(new_root)) != .SUCCESS) return;
+    if (linux.errno(linux.pivot_root(".", ".")) != .SUCCESS) return;
+    r.pivot_root = true;
+    _ = linux.umount2(".", 2); // MNT_DETACH: drop the old root
 }
 
 pub const Selection = struct { rung: Rung, reasons: []const []const u8 };
 
-/// Highest rung the probe results allow, with the reasons recorded.
-/// full: (root or rootless) mapped userns + all namespaces + mounts and
-///   overlay inside the userns + seccomp.
-/// light: unmapped userns + net/pid/ipc/uts + landlock (ABI >= 1) + seccomp.
+/// Highest rung the probe results allow, with the reasons recorded. Every
+/// input is something the probe child actually did, not a feature flag.
+/// full: mapped userns + user/net/pid/ipc/uts + private mount propagation +
+///   tmpfs and overlay mounts + pivot_root into the overlay + an installed
+///   seccomp filter. Landlock is an extra layer, reported but not required.
+/// light: unmapped userns + net/pid/ipc/uts + an enforced Landlock ruleset
+///   + an installed seccomp filter.
 /// limits_only: otherwise.
 pub fn select(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Selection {
     var why: std.ArrayList([]const u8) = .empty;
@@ -369,29 +481,42 @@ pub fn select(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Selection {
             try A.add(arena, &why, "full: uid_map write denied in new user namespace (kernel.apparmor_restrict_unprivileged_userns={d} strips its capabilities)", .{p.apparmor_restrict_userns.?})
         else
             try A.add(arena, &why, "full: uid_map write denied in new user namespace", .{});
+    } else if (!p.mount_private) {
+        full_ok = false;
+        try A.add(arena, &why, "full: could not make mount propagation private in the user namespace; no mounts were attempted", .{});
     } else if (!p.userns_mount) {
         full_ok = false;
         try A.add(arena, &why, "full: mounts are denied inside the user namespace", .{});
     } else if (!p.overlay_userns) {
         full_ok = false;
         try A.add(arena, &why, "full: overlayfs mount inside the user namespace failed{s}", .{if (p.overlayfs) "" else " (overlay filesystem not available)"});
+    } else if (!p.pivot_root) {
+        full_ok = false;
+        try A.add(arena, &why, "full: pivot_root into the overlay failed", .{});
     }
     if (!p.seccomp) {
         full_ok = false;
-        try A.add(arena, &why, "full/light: kernel lacks seccomp filters", .{});
+        try A.add(arena, &why, "full/light: installing a seccomp filter failed", .{});
     }
     if (full_ok) {
-        try A.add(arena, &why, "full: mapped user namespace, mounts and overlay work{s}", .{if (p.mode == .root) " (running as root)" else " (rootless)"});
+        try A.add(arena, &why, "full: mapped user namespace, private mounts, overlay, pivot_root and a seccomp filter all worked{s}", .{if (p.mode == .root) " (running as root)" else " (rootless)"});
+        if (p.landlock_enforced)
+            try A.add(arena, &why, "full: Landlock ABI {d} enforced as an extra layer", .{p.landlock_abi})
+        else
+            try A.add(arena, &why, "full: Landlock could not be enforced; the extra filesystem layer is missing", .{});
         return .{ .rung = .full, .reasons = try why.toOwnedSlice(arena) };
     }
     var light_ok = p.seccomp;
     if (!p.namespaces) light_ok = false;
-    if (p.landlock_abi == 0) {
+    if (!p.landlock_enforced) {
         light_ok = false;
-        try A.add(arena, &why, "light: Landlock unavailable (needs kernel 5.13+ with landlock in the lsm= list)", .{});
+        if (p.landlock_abi == 0)
+            try A.add(arena, &why, "light: Landlock unavailable (needs kernel 5.13+ with landlock in the lsm= list)", .{})
+        else
+            try A.add(arena, &why, "light: Landlock ABI {d} reported but enforcing a ruleset failed", .{p.landlock_abi});
     }
     if (light_ok) {
-        try A.add(arena, &why, "light: unmapped user namespace with net/pid/ipc/uts works, Landlock ABI {d}, seccomp", .{p.landlock_abi});
+        try A.add(arena, &why, "light: unmapped user namespace with net/pid/ipc/uts, an enforced Landlock ruleset (ABI {d}) and a seccomp filter all worked", .{p.landlock_abi});
         return .{ .rung = .light, .reasons = try why.toOwnedSlice(arena) };
     }
     try A.add(arena, &why, "limits_only: no sandbox primitive set is complete; only rlimits and cgroups apply", .{});
@@ -414,9 +539,37 @@ test "select: rungs and reasons" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
     const ar = a.allocator();
-    const full: Probe = .{ .mode = .root, .namespaces = true, .user_namespaces = true, .userns_uid_map = true, .userns_mount = true, .overlay_userns = true, .overlayfs = true, .seccomp = true, .landlock_abi = 4 };
-    try testing.expectEqual(Rung.full, (try select(ar, full)).rung);
+    const full: Probe = .{ .mode = .root, .namespaces = true, .user_namespaces = true, .userns_uid_map = true, .mount_private = true, .userns_mount = true, .overlay_userns = true, .overlayfs = true, .pivot_root = true, .seccomp = true, .landlock_abi = 4, .landlock_enforced = true };
+    const fs = try select(ar, full);
+    try testing.expectEqual(Rung.full, fs.rung);
+    try testing.expect(std.mem.indexOf(u8, fs.reasons[fs.reasons.len - 1], "Landlock ABI 4 enforced as an extra layer") != null);
     try testing.expectEqual(Rung.full, try rungFor(full));
+
+    // Landlock is an extra layer for full, not a requirement; it is reported.
+    var no_ll = full;
+    no_ll.landlock_enforced = false;
+    const nl = try select(ar, no_ll);
+    try testing.expectEqual(Rung.full, nl.rung);
+    try testing.expect(std.mem.indexOf(u8, nl.reasons[nl.reasons.len - 1], "Landlock could not be enforced") != null);
+
+    // Each proven step is required for full.
+    inline for (.{ "mount_private", "userns_mount", "overlay_userns", "pivot_root", "seccomp" }) |field| {
+        var q = full;
+        @field(q, field) = false;
+        try testing.expect((try select(ar, q)).rung != .full);
+    }
+    // seccomp known to the kernel is not enough: the filter must install.
+    var no_sc = full;
+    no_sc.seccomp = false;
+    try testing.expectEqual(Rung.limits_only, (try select(ar, no_sc)).rung);
+    var no_pr = full;
+    no_pr.pivot_root = false;
+    const ps = try select(ar, no_pr);
+    try testing.expectEqual(Rung.light, ps.rung);
+    try testing.expect(std.mem.indexOf(u8, ps.reasons[0], "pivot_root") != null);
+    var no_priv = full;
+    no_priv.mount_private = false;
+    try testing.expect(std.mem.indexOf(u8, (try select(ar, no_priv)).reasons[0], "no mounts were attempted") != null);
 
     var light = full;
     light.mode = .rootless;
@@ -426,9 +579,12 @@ test "select: rungs and reasons" {
     try testing.expectEqual(Rung.light, s.rung);
     try testing.expect(std.mem.indexOf(u8, s.reasons[0], "apparmor_restrict_unprivileged_userns=1") != null);
 
+    // Landlock ABI reported but not enforceable: not light.
     var lim = light;
-    lim.landlock_abi = 0;
-    try testing.expectEqual(Rung.limits_only, (try select(ar, lim)).rung);
+    lim.landlock_enforced = false;
+    const ls = try select(ar, lim);
+    try testing.expectEqual(Rung.limits_only, ls.rung);
+    try testing.expect(std.mem.indexOf(u8, ls.reasons[1], "enforcing a ruleset failed") != null);
     var lim2 = full;
     lim2.namespaces = false;
     try testing.expectEqual(Rung.limits_only, try rungFor(lim2));
@@ -443,11 +599,38 @@ test "parsers" {
     try testing.expect(isStaticElf("/proc/self/exe")); // our test binary is static (no libc)
 }
 
+/// Independent of the probe: can a fresh user namespace write its uid_map?
+/// 1 yes, 0 no, null when the fork itself failed.
+fn observeUidMap() ?bool {
+    const uid = linux.geteuid();
+    const pid_rc = linux.fork();
+    if (linux.errno(pid_rc) != .SUCCESS) return null;
+    if (pid_rc == 0) {
+        if (linux.errno(linux.unshare(linux.CLONE.NEWUSER)) != .SUCCESS) linux.exit_group(1);
+        var b: [32]u8 = undefined;
+        const m = std.fmt.bufPrint(&b, "0 {d} 1\n", .{uid}) catch linux.exit_group(1);
+        sys.writeFile("/proc/self/uid_map", m) catch linux.exit_group(1);
+        linux.exit_group(0);
+    }
+    var status: u32 = 0;
+    while (linux.errno(linux.waitpid(@intCast(pid_rc), &status, 0)) == .INTR) {}
+    return status == 0;
+}
+
+fn scratchLeft() bool {
+    var b: [128]u8 = undefined;
+    const s = std.fmt.bufPrintSentinel(&b, "{s}{d}", .{ scratch_prefix, linux.getpid() }, 0) catch return true;
+    return sys.exists(s);
+}
+
 test "probe the real host" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
+    const saved = scratch_prefix;
+    scratch_prefix = "/tmp/pelican-c11-probe-";
+    defer scratch_prefix = saved;
     // Best of three: the bound is on the probe's own cost, not on scheduler
     // noise from a loaded host.
     var best: u64 = std.math.maxInt(u64);
@@ -459,12 +642,28 @@ test "probe the real host" {
     }
     if (best >= 50) std.debug.print("probe took {d} ms at best\n", .{best});
     try testing.expect(best < 50);
+    try testing.expect(!scratchLeft());
     try testing.expect(p.kernel_release.len > 0);
     try testing.expect(p.cpus >= 1 and p.mem_total > 0);
     try testing.expect(p.reasons.len > 0);
-    if (p.mode == .root) {
-        // Root on this host: everything works, rung full.
-        try testing.expect(p.userns_uid_map);
-        try testing.expectEqual(Rung.full, p.rung);
-    }
+    // Consistency with an independent observation, whatever this host's
+    // policy is.
+    if (observeUidMap()) |uidmap| try testing.expectEqual(uidmap, p.userns_uid_map);
+    try testing.expectEqual((try select(a.allocator(), p)).rung, p.rung);
+    if (p.rung == .full) try testing.expect(p.userns_uid_map and p.mount_private and p.overlay_userns and p.pivot_root and p.seccomp);
+    if (p.rung == .light) try testing.expect(p.namespaces and p.landlock_enforced and p.seccomp);
+    if (p.landlock_enforced) try testing.expect(p.landlock_abi > 0);
+    if (p.userns_mount) try testing.expect(p.mount_private);
+}
+
+test "probe child: failed MS_PRIVATE means no mount at all" {
+    const saved = scratch_prefix;
+    scratch_prefix = "/tmp/pelican-c11-probe-np-";
+    defer scratch_prefix = saved;
+    test_fail_private = true;
+    defer test_fail_private = false;
+    const r = tryUserns();
+    try testing.expect(r.valid);
+    try testing.expect(!r.private_mounts and !r.mount and !r.overlay and !r.pivot_root);
+    try testing.expect(!scratchLeft());
 }
