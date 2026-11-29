@@ -156,24 +156,82 @@ fn serve(srv: *server.Server) void {
     srv.run() catch {};
 }
 
+/// A server on a socket in a private temp run dir, running in a thread.
+const Harness = struct {
+    dir: []const u8,
+    dfd: i32,
+    lock_fd: i32,
+    bound: daemon.rundir.Bound,
+    sock: []const u8,
+    fake: Fake,
+    srv: server.Server,
+    th: ?std.Thread = null,
+    arena: std.heap.ArenaAllocator,
+
+    fn start(opts: server.Options) !*Harness {
+        const gpa = testing.allocator;
+        const h = try gpa.create(Harness);
+        errdefer gpa.destroy(h);
+        h.arena = .init(gpa);
+        const a = h.arena.allocator();
+        h.dir = try std.fmt.allocPrint(a, "/tmp/pelican-c6-ip-{d}-{d}", .{ linux.getpid(), @import("loop.zig").nowMs() });
+        h.dfd = try daemon.rundir.openRunDir(testing.io, h.dir, 0o700, null);
+        h.lock_fd = try daemon.rundir.lock(h.dfd);
+        h.bound = try daemon.rundir.bindSocket(h.dfd, 0o600, null);
+        h.sock = try std.fs.path.join(a, &.{ h.dir, daemon.rundir.sock_name });
+        h.fake = .{ .gpa = gpa };
+        var o = opts;
+        o.listen_fd = h.bound.listen_fd;
+        o.socket_path = h.sock;
+        h.srv = try server.Server.init(gpa, .{ .ptr = &h.fake, .vt = &Fake.vt }, o);
+        h.th = try std.Thread.spawn(.{}, serve, .{&h.srv});
+        return h;
+    }
+
+    /// Stops the server (via a shutdown request) and frees everything.
+    fn stop(h: *Harness) void {
+        const gpa = testing.allocator;
+        if (h.th) |th| {
+            if (Conn.open(h.sock)) |c0| {
+                var c = c0;
+                defer c.close();
+                var hp = c.obj();
+                hp.int(c.arena.allocator(), "version", protocol.version) catch {};
+                _ = c.call(.hello, hp.value()) catch {};
+                _ = c.call(.shutdown, null) catch {};
+            } else |_| h.srv.requestStop();
+            th.join();
+        }
+        h.srv.deinit();
+        _ = linux.close(h.bound.listen_fd);
+        _ = linux.close(h.lock_fd);
+        _ = linux.close(h.dfd);
+        std.Io.Dir.cwd().deleteTree(testing.io, h.dir) catch {};
+        for (h.fake.names.items) |n| gpa.free(n);
+        h.fake.names.deinit(gpa);
+        h.arena.deinit();
+        gpa.destroy(h);
+    }
+
+    /// Connect and complete the handshake.
+    fn client(h: *Harness) !Conn {
+        var c = try Conn.open(h.sock);
+        errdefer c.close();
+        var hp = c.obj();
+        try hp.int(c.arena.allocator(), "version", protocol.version);
+        const r = try c.call(.hello, hp.value());
+        if (r.@"error" != null) return error.HelloFailed;
+        return c;
+    }
+};
+
 test "in-process daemon: handshake, ping, list, emit, await, exec, errors" {
     const gpa = testing.allocator;
-    var pbuf: [128]u8 = undefined;
-    const sock = try std.fmt.bufPrint(&pbuf, "/tmp/pelican-c6-test-{d}.sock", .{linux.getpid()});
-    const lfd = try daemon.listenUnix(sock, 0o600, null);
-    var fake: Fake = .{ .gpa = gpa };
-    defer {
-        for (fake.names.items) |n| gpa.free(n);
-        fake.names.deinit(gpa);
-    }
-    var srv = try server.Server.init(gpa, .{ .ptr = &fake, .vt = &Fake.vt }, .{ .listen_fd = lfd, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50, .socket_path = sock });
-    defer {
-        srv.deinit();
-        _ = linux.close(lfd);
-        var zb: [129]u8 = undefined;
-        _ = linux.unlink(std.fmt.bufPrintZ(&zb, "{s}", .{sock}) catch unreachable);
-    }
-    const th = try std.Thread.spawn(.{}, serve, .{&srv});
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    var stopped = false;
+    defer if (!stopped) hs.stop();
+    const sock = hs.sock;
+
 
     var c = try Conn.open(sock);
     defer c.close();
@@ -297,6 +355,9 @@ test "in-process daemon: handshake, ping, list, emit, await, exec, errors" {
     // Graceful shutdown.
     const sd = try c.call(.shutdown, null);
     try testing.expect(protocol.getBool(sd.result, "stopping").?);
-    th.join();
-    try testing.expect(fake.shut);
+    hs.th.?.join();
+    hs.th = null;
+    try testing.expect(hs.fake.shut);
+    stopped = true;
+    hs.stop();
 }
