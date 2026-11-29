@@ -324,8 +324,16 @@ say "data in $DATADIR"
 UNIT_INSTALLED=0
 if [ "$SYSTEMD" = 1 ]; then
 	if [ "$STAGED" = 1 ] || { [ "$MODE" = root ] && have_systemd_system; } || { [ "$MODE" = user ] && have_user_bus; }; then
+		# systemd rejects these in an executable name, even quoted.
+		case "$BIN" in *[\"\'\\]*) die "cannot write a systemd unit for $BIN: systemd allows no quotes or backslashes in an ExecStart path (use --no-systemd or another --prefix)" ;; esac
 		mkd "$UNITDIR"
-		sed "s#^ExecStart=[^ ]*pelican #ExecStart=$BIN #" "$HERE/$UNIT_SRC" >"$UNIT_TMP"
+		# Quote ExecStart per systemd.service(5): "..." around the path, % as %%.
+		# awk takes the path from the environment, so & # and spaces need no
+		# sed escaping.
+		EXEC=$(printf '%s' "$BIN" | sed 's/%/%%/g') awk '
+			/^ExecStart=/ { print "ExecStart=\"" ENVIRON["EXEC"] "\" daemon --foreground"; next }
+			{ print }' "$HERE/$UNIT_SRC" >"$UNIT_TMP"
+		grep -q '^ExecStart="' "$UNIT_TMP" || die "$HERE/$UNIT_SRC has no ExecStart line"
 		put "$UNIT_TMP" "$UNIT" 0644
 		UNIT_INSTALLED=1
 		say "installed $UNIT"
@@ -339,13 +347,16 @@ fi
 # AppArmor (root, opt-in)
 if [ "$APPARMOR" = 1 ]; then
 	mkd "$(dirname "$AAFILE")"
+	# Quoted attachment path; AppArmor glob characters escaped so a path with
+	# spaces, braces or * matches only itself.
+	AA_BIN=$(printf '%s' "$BIN" | sed 's/[][\\"*?{}^]/\\&/g')
 	put - "$AAFILE" 0644 <<EOF
 # Installed by pelican install.sh --apparmor-userns. Lets the pelican binary
 # create user namespaces under kernel.apparmor_restrict_unprivileged_userns=1.
 abi <abi/4.0>,
 include <tunables/global>
 
-profile pelican $BIN flags=(unconfined) {
+profile pelican "$AA_BIN" flags=(unconfined) {
   userns,
 
   include if exists <local/pelican>

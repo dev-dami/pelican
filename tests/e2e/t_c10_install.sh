@@ -67,17 +67,18 @@ inst --prefix "$R" --no-systemd
 rm -rf "$R" "$T/prefixln"
 
 # ---- 2. root, staged, with units and the AppArmor profile ----
-R="$T/root2"
+# The prefix has a space, & and % in it: units and profile must still be valid.
+R="$T/root 2&x%y"
 inst --prefix "$R" --apparmor-userns
 unit="$R/etc/systemd/system/pelican.service"
 [[ -f "$unit" ]] || fail "root2: unit not installed"
-grep -q "^ExecStart=$R/usr/local/bin/pelican daemon" "$unit" || fail "root2: ExecStart not rewritten"
+grep -qxF "ExecStart=\"${R//%/%%}/usr/local/bin/pelican\" daemon --foreground" "$unit" || fail "root2: ExecStart not quoted/rewritten: $(grep ^ExecStart "$unit")"
 grep -q '^Delegate=yes' "$unit" || fail "root2: no Delegate=yes"
 systemd-analyze verify "$unit" >"$T/log" 2>&1 || fail "root2: systemd-analyze verify"
 prof="$R/etc/apparmor.d/pelican"
 [[ -f "$prof" ]] || fail "root2: AppArmor profile missing"
 grep -q '^ *userns,' "$prof" || fail "root2: profile lacks userns,"
-grep -q "$R/usr/local/bin/pelican" "$prof" || fail "root2: profile not bound to the binary"
+grep -qF "profile pelican \"$R/usr/local/bin/pelican\"" "$prof" || fail "root2: profile not bound to the binary"
 if command -v apparmor_parser >/dev/null; then
   apparmor_parser --skip-kernel-load --skip-cache "$prof" >"$T/log" 2>&1 || fail "root2: profile does not parse"
 fi
@@ -96,7 +97,7 @@ sed "s#^ExecStart=%h/.local/bin/pelican#ExecStart=$T/pkg/bin/pelican#" "$T/pkg/p
 systemd-analyze --user verify "$T/u/pelican.service" >"$T/log" 2>&1 || fail "user unit: systemd-analyze verify"
 
 # ---- 3. as uid 65534, temp HOME, no prefix, no user bus ----
-U="$T/home"
+U="$T/home dir&x"
 mkdir "$U"
 chown 65534:65534 "$U"
 asuser() {
@@ -116,6 +117,15 @@ grep -q 'daemon --foreground' "$T/log" || fail "user: no foreground hint"
 extra=(); asuser || fail "user: install (no bus) exited $?"
 [[ ! -e "$U/.config/systemd/user/pelican.service" ]] || fail "user: unit installed without a user bus"
 grep -q 'daemon --foreground' "$T/log" || fail "user: no foreground hint without bus"
+
+# A staged user install writes the user unit; HOME has a space and & in it.
+extra=(--prefix "$U/st") ; asuser || fail "user staged: install exited $?"
+uunit="$U/st/.config/systemd/user/pelican.service"
+grep -qxF "ExecStart=\"$U/st/.local/bin/pelican\" daemon --foreground" "$uunit" \
+  || fail "user staged: ExecStart not quoted: $(grep ^ExecStart "$uunit")"
+systemd-analyze --user verify "$uunit" >"$T/log" 2>&1 || fail "user staged: unit does not verify"
+extra=(--prefix "$U/st" --uninstall --purge); asuser || fail "user staged: uninstall exited $?"
+rmdir "$U/st" 2>/dev/null || true
 
 # Root-only flag is refused.
 extra=(--apparmor-userns); if asuser; then fail "user: --apparmor-userns accepted"; fi

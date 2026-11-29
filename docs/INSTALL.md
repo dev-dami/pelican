@@ -73,6 +73,19 @@ unit. Run the daemon yourself:
 
 Add `~/.local/bin` to your `PATH` if it is not there already.
 
+**`XDG_CONFIG_HOME` caveat.** The installer writes the user unit to
+`$XDG_CONFIG_HOME/systemd/user/` and the config to
+`$XDG_CONFIG_HOME/pelican/`. The systemd user manager only looks there, and
+the daemon only finds that config, if the manager's own environment has the
+same `XDG_CONFIG_HOME` (set it in `~/.config/environment.d/`). Your login
+shell's value does not reach it. If you set a custom `XDG_CONFIG_HOME` only in
+your shell, unset it while installing, or check `systemctl --user cat pelican`
+after installing.
+
+Install paths may contain spaces, `&` or `%`; the installer quotes `ExecStart`
+for systemd. systemd allows no quotes or backslashes in an executable path, so
+the installer refuses those when it writes a unit (`--no-systemd` still works).
+
 ### Installer options
 
 ```text
