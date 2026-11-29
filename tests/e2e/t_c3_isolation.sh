@@ -37,10 +37,12 @@ reject() {
 }
 
 # --- build the harness from a copy of src/ (it imports across module dirs)
-mkdir -p "$T/build"
-cp -r "$repo/src" "$T/build/src"
-cp "$repo/src/isolation/testbin.zig" "$T/build/src/c3h.zig"
-( cd "$T/build" && zig build-exe src/c3h.zig -O ReleaseSafe -femit-bin="$T/c3h" \
+# A fixed path under the gitignored .zig-cache keeps zig's cache warm.
+B="$repo/.zig-cache/c3h-build"
+rm -rf "$B"; mkdir -p "$B"
+cp -r "$repo/src" "$B/src"
+cp "$repo/src/isolation/testbin.zig" "$B/src/c3h.zig"
+( cd "$B" && zig build-exe src/c3h.zig -O Debug -femit-bin="$T/c3h" \
     --cache-dir "$repo/.zig-cache" \
     --global-cache-dir "${ZIG_GLOBAL_CACHE_DIR:-$repo/.zig-cache/c3-global}" ) \
   || fail "harness build"
@@ -117,13 +119,17 @@ expect "enter net denied" "connect: CONNREFUSED" "$out"
 mkdir "$CG"
 out="$("$H" run --rung limits_only --cgroup "$CG" --cwd / -- /bin/cat /proc/self/cgroup 2>&1)" || fail "limits cgroup: $out"
 expect "limits_only cgroup" "0::/pelican-test-c3-$$" "$out"
-"$H" run "${FULL[@]}" --cgroup "$CG" -- /bin/busybox sh -c 'cat /proc/self/cgroup; /bin/busybox sleep 1' >"$T/cg.out" 2>&1 &
+"$H" run "${FULL[@]}" --cgroup "$CG" -- /bin/busybox sh -c 'cat /proc/self/cgroup; /bin/busybox sleep 3' >"$T/cg.out" 2>&1 &
 cgpid=$!
-sleep 0.5
-procs="$(cat "$CG/cgroup.procs")"
+procs=""
+for _ in $(seq 30); do procs="$(cat "$CG/cgroup.procs")"; [[ -n "$procs" ]] && break; sleep 0.1; done
 wait "$cgpid" || fail "full cgroup run: $(cat "$T/cg.out")"
 [[ -n "$procs" ]] || fail "full rung process not in $CG"
 expect "full cgroup ns root" "0::/" "$(cat "$T/cg.out")"
+# exec-into joins the cgroup too: at the cgroup-ns root, not "/../<caller's>"
+out="$("$H" enter "${FULL[@]}" --cgroup "$CG" --exec /bin/busybox --exec cat --exec /proc/self/cgroup \
+  -- /bin/busybox sleep 30 2>&1)" || fail "enter cgroup: $out"
+[[ "$out" == "0::/" ]] || fail "enter cgroup: got $out"
 
 # --- limits_only rlimits
 out="$("$H" run --rung limits_only --cwd / --nofile 99 -- /bin/sh -c 'ulimit -n' 2>&1)" || fail "rlimit: $out"
