@@ -6,7 +6,10 @@
 # Produces <out>/pelican-<ver>-<arch>-linux.tar.gz and <out>/sha256sums.
 # Default out dir: dist/ in the repo. Fails if any unpacked tree is over the
 # 300 MB size gate (the whole app is expected to be about 1 MB).
+# Everything is built in a temp dir; the out dir gets the tarballs, then
+# sha256sums, only after every gate passed for every arch.
 set -euo pipefail
+umask 022
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="$repo/dist"
 arches="x86_64 aarch64"
@@ -29,10 +32,11 @@ commit="$(git -C "$repo" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
 dirty=""
 git -C "$repo" diff --quiet HEAD 2>/dev/null || dirty="-dirty"
 
-mkdir -p "$out"
-out="$(cd "$out" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/pelican-release-XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+stage_out="$work/out"
+mkdir "$stage_out"
+mtime="${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct 2>/dev/null || date +%s)}"
 
 human() { awk -v b="$1" 'BEGIN { split("B KiB MiB GiB", u); i = 1; while (b >= 1024 && i < 4) { b /= 1024; i++ } printf "%.1f %s", b, u[i] }'; }
 
@@ -66,12 +70,15 @@ for arch in $arches; do
   name="pelican-$ver-$arch-linux"
   tree="$work/$name"
   bash "$repo/scripts/stage.sh" "$bin" "$tree" >/dev/null
+  rm -f "$tree/.pelican-stage"
   printf 'version %s\ncommit %s%s\narch %s\n' "$ver" "$commit" "$dirty" "$arch" >"$tree/BUILD-INFO"
+  chmod 0644 "$tree/BUILD-INFO"
 
-  tarball="$out/$name.tar.gz"
+  tarball="$stage_out/$name.tar.gz"
   tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner \
-    --mtime="@${SOURCE_DATE_EPOCH:-$(git -C "$repo" log -1 --format=%ct 2>/dev/null || date +%s)}" \
-    -cf - "$name" | gzip -n -9 >"$tarball"
+    --mode='u+rwX,go+rX,go-w' --mtime="@$mtime" \
+    -cf "$work/$name.tar" "$name"
+  gzip -n -9 -c "$work/$name.tar" >"$tarball"
   tarballs+=("$(basename "$tarball")")
 
   # Size gate on the unpacked tree, measured from the tarball itself.
@@ -88,8 +95,20 @@ for arch in $arches; do
   fi
 done
 
-(cd "$out" && sha256sum "${tarballs[@]}" >sha256sums)
 echo "size gate: limit $(human "$limit"); $([[ $fail == 0 ]] && echo pass || echo FAIL)"
+if [[ $fail != 0 ]]; then
+  echo "release.sh: nothing written to $out" >&2
+  exit 1
+fi
+
+# All gates passed: publish the tarballs, then the checksums last, so a
+# sha256sums file only ever lists complete artifacts.
+(cd "$stage_out" && sha256sum "${tarballs[@]}" >"$work/sha256sums")
+mkdir -p "$out"
+out="$(cd "$out" && pwd)"
+for t in "${tarballs[@]}"; do
+  cp "$stage_out/$t" "$out/.$t.tmp" && chmod 0644 "$out/.$t.tmp" && mv -f "$out/.$t.tmp" "$out/$t"
+done
+cp "$work/sha256sums" "$out/.sha256sums.tmp" && chmod 0644 "$out/.sha256sums.tmp" && mv -f "$out/.sha256sums.tmp" "$out/sha256sums"
 echo "wrote:"
 for t in "${tarballs[@]}" sha256sums; do echo "  $out/$t"; done
-exit "$fail"

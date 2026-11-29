@@ -17,6 +17,24 @@ left() { [[ -d "$1" ]] || return 0; (cd "$1" && find . -mindepth 1 | sort | tr '
 # Tarball layout, built by the same script release.sh uses.
 bash "$repo/scripts/stage.sh" "$PELICAN" "$T/pkg" >/dev/null
 chmod -R a+rX "$T/pkg"
+# stage.sh replaces only its own trees: re-staging works, a foreign dir or a
+# symlink is refused untouched.
+bash "$repo/scripts/stage.sh" "$PELICAN" "$T/pkg" >/dev/null || fail "stage: cannot re-stage its own tree"
+mkdir "$T/foreign"; echo keep >"$T/foreign/keep"; ln -s "$T/foreign" "$T/stageln"
+for d in "$T/foreign" "$T/stageln"; do
+  if bash "$repo/scripts/stage.sh" "$PELICAN" "$d" >"$T/log" 2>&1; then fail "stage: replaced $d"; fi
+done
+[[ -f "$T/foreign/keep" && ! -e "$T/foreign/bin" ]] || fail "stage: touched a foreign dir"
+rm -rf "$T/foreign" "$T/stageln"
+# Optional (slow: cross-builds): a failed size gate publishes nothing.
+if [[ "${PELICAN_E2E_RELEASE:-0}" == 1 ]]; then
+  if PELICAN_SIZE_LIMIT=1000 bash "$repo/scripts/release.sh" --out "$T/dist" --arch "$(uname -m)" >"$T/log" 2>&1; then
+    fail "release: size gate failure exited 0"
+  fi
+  [[ -z "$(left "$T/dist")" ]] || fail "release: failed gate still wrote: $(left "$T/dist")"
+  bash "$repo/scripts/release.sh" --out "$T/dist" --arch "$(uname -m)" >"$T/log" 2>&1 || fail "release: build failed"
+  (cd "$T/dist" && sha256sum -c --quiet sha256sums) || fail "release: sha256sums do not verify"
+fi
 for f in bin/pelican install.sh pelican.toml pelican.service pelican-user.service LICENSE README; do
   [[ -e "$T/pkg/$f" ]] || fail "stage: missing $f"
 done
