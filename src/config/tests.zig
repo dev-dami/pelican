@@ -374,35 +374,156 @@ fn statOf(path: [:0]const u8) !std.os.linux.Statx {
     return sx;
 }
 
-test "writeAtomic keeps symlinks, exact mode and (as root) ownership" {
+fn tmpDir(f: *Fx, tag: []const u8) ![:0]const u8 {
+    const d = try std.fmt.allocPrintSentinel(f.a(), "/tmp/pelican-c1-{s}-{d}", .{ tag, std.os.linux.getpid() }, 0);
+    std.Io.Dir.cwd().deleteTree(t.io, d) catch {};
+    try std.Io.Dir.cwd().createDirPath(t.io, d);
+    return d;
+}
+
+fn z(f: *Fx, comptime fmt: []const u8, args: anytype) ![:0]const u8 {
+    return std.fmt.allocPrintSentinel(f.a(), fmt, args, 0);
+}
+
+test "writeAtomic keeps exact mode, (as root) owner, and xattrs; new file is 0666 minus umask; no temp left" {
     var f = Fx.init();
     defer f.deinit();
     const io = t.io;
     const linux = std.os.linux;
     const cwd = std.Io.Dir.cwd();
-    const dir = try std.fmt.allocPrint(f.a(), "/tmp/pelican-c1-atomic-{d}", .{linux.getpid()});
+    const dir = try tmpDir(&f, "atomic");
     defer cwd.deleteTree(io, dir) catch {};
-    try cwd.createDirPath(io, dir);
-    const real = try std.fmt.allocPrintSentinel(f.a(), "{s}/real/pelican.toml", .{dir}, 0);
-    const link = try std.fmt.allocPrintSentinel(f.a(), "{s}/pelican.toml", .{dir}, 0);
+    const real = try z(&f, "{s}/real/pelican.toml", .{dir});
     try c.writeAtomic(io, f.a(), real, "a = 1\n");
-    // A mode the umask would never produce, and a foreign owner.
+    const mask: u32 = @truncate(linux.syscall1(.umask, 0o022));
+    _ = linux.syscall1(.umask, mask);
+    try t.expectEqual(@as(u32, 0o666 & ~mask), (try statOf(real)).mode & 0o7777);
+    // A mode the umask would never produce, a foreign owner, a user xattr.
     try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, real, 0o604));
     const root = linux.geteuid() == 0;
     if (root) try t.expectEqual(@as(usize, 0), linux.fchownat(linux.AT.FDCWD, real, 65534, 65534, 0));
-    try cwd.symLink(io, "real/pelican.toml", link, .{});
+    const xr = linux.setxattr(real, "user.pelican", "kept", 4, 0);
+    const have_xattr = linux.errno(xr) == .SUCCESS;
 
-    try c.writeAtomic(io, f.a(), link, "a = 2\n");
-    const ls = try statOf(link);
-    try t.expectEqual(@as(u16, linux.S.IFLNK), ls.mode & linux.S.IFMT);
+    try c.writeAtomic(io, f.a(), real, "a = 2\n");
     const rs = try statOf(real);
     try t.expectEqual(@as(u16, 0o604), rs.mode & 0o7777);
     if (root) try t.expectEqual(@as(u32, 65534), rs.uid);
+    if (have_xattr) {
+        var vb: [16]u8 = undefined;
+        const n = linux.getxattr(real, "user.pelican", &vb, vb.len);
+        try t.expectEqual(linux.E.SUCCESS, linux.errno(n));
+        try t.expectEqualStrings("kept", vb[0..n]);
+    }
     try t.expectEqualStrings("a = 2\n", try cwd.readFileAlloc(io, real, f.a(), .limited(64)));
-    // A dangling symlink is refused, not replaced by a regular file.
-    const dangling = try std.fmt.allocPrintSentinel(f.a(), "{s}/dangling.toml", .{dir}, 0);
-    try cwd.symLink(io, "nowhere/x.toml", dangling, .{});
-    try t.expectError(error.DanglingSymlink, c.writeAtomic(io, f.a(), dangling, "a = 3\n"));
+    // Only the file is left in its directory: no temp, and no lock (writeAtomic does not lock).
+    const sub = try cwd.openDir(io, try z(&f, "{s}/real", .{dir}), .{ .iterate = true });
+    defer sub.close(io);
+    var itr = sub.iterate();
+    var count: usize = 0;
+    while (try itr.next(io)) |e| {
+        try t.expectEqualStrings("pelican.toml", e.name);
+        count += 1;
+    }
+    try t.expectEqual(@as(usize, 1), count);
+}
+
+test "trusted path chain: symlinked file (as root), symlinked dir, untrusted dirs are refused" {
+    var f = Fx.init();
+    defer f.deinit();
+    const io = t.io;
+    const linux = std.os.linux;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try tmpDir(&f, "chain");
+    defer cwd.deleteTree(io, dir) catch {};
+    const root = linux.geteuid() == 0;
+    var fl: c.safefile.Fail = .{};
+
+    // Stand-in for a sensitive file such as /etc/<file>.
+    const victim = try z(&f, "{s}/victim", .{dir});
+    try c.writeAtomic(io, f.a(), victim, "secret\n");
+    const link = try z(&f, "{s}/pelican.toml", .{dir});
+    try cwd.symLink(io, victim, link, .{});
+    if (root) {
+        try t.expectError(error.SymlinkRefused, c.safefile.open(f.a(), link, true, &fl));
+        try t.expect(std.mem.indexOf(u8, fl.msg, "will not write through symlinks") != null);
+        try t.expectError(error.SymlinkRefused, c.writeAtomic(io, f.a(), link, "pwned\n"));
+        try t.expectEqualStrings("secret\n", try cwd.readFileAlloc(io, victim, f.a(), .limited(64)));
+        try t.expectEqual(@as(u16, linux.S.IFLNK), (try statOf(link)).mode & linux.S.IFMT);
+    } else {
+        // Without root a symlink is followed; the link survives.
+        try c.writeAtomic(io, f.a(), link, "a = 2\n");
+        try t.expectEqual(@as(u16, linux.S.IFLNK), (try statOf(link)).mode & linux.S.IFMT);
+        try t.expectEqualStrings("a = 2\n", try cwd.readFileAlloc(io, victim, f.a(), .limited(64)));
+    }
+
+    // A symlinked directory on the path.
+    const ldir = try z(&f, "{s}/ldir", .{dir});
+    try cwd.symLink(io, dir, ldir, .{});
+    try t.expectError(error.SymlinkInPath, c.writeAtomic(io, f.a(), try z(&f, "{s}/x.toml", .{ldir}), "a = 1\n"));
+
+    // A world-writable, non-sticky dir; then a sticky one (allowed when root-owned).
+    const ww = try z(&f, "{s}/ww", .{dir});
+    try cwd.createDirPath(io, ww);
+    try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, ww, 0o777));
+    try t.expectError(error.UntrustedDirectory, c.writeAtomic(io, f.a(), try z(&f, "{s}/p.toml", .{ww}), "a = 1\n"));
+    if (root) {
+        try t.expectEqual(@as(usize, 0), linux.fchmodat(linux.AT.FDCWD, ww, 0o1777));
+        try c.writeAtomic(io, f.a(), try z(&f, "{s}/p.toml", .{ww}), "a = 1\n");
+        // A dir owned by another user (uid 65534), even 0755, as root.
+        const other = try z(&f, "{s}/nobody", .{dir});
+        try cwd.createDirPath(io, other);
+        try t.expectEqual(@as(usize, 0), linux.fchownat(linux.AT.FDCWD, other, 65534, 65534, 0));
+        try t.expectError(error.UntrustedDirectory, c.safefile.open(f.a(), try z(&f, "{s}/sub/p.toml", .{other}), true, &fl));
+        try t.expect(std.mem.indexOf(u8, fl.msg, "owner uid 65534") != null);
+        // Nothing was created under it.
+        try t.expectError(error.FileNotFound, cwd.statFile(io, try z(&f, "{s}/sub", .{other}), .{}));
+    }
+}
+
+test "lock: private regular file only, bounded wait" {
+    var f = Fx.init();
+    defer f.deinit();
+    const io = t.io;
+    const linux = std.os.linux;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try tmpDir(&f, "lock");
+    defer cwd.deleteTree(io, dir) catch {};
+    var fl: c.safefile.Fail = .{};
+    const path = try z(&f, "{s}/pelican.toml", .{dir});
+    const lpath = try z(&f, "{s}/pelican.toml.lock", .{dir});
+
+    var a = try c.safefile.open(f.a(), path, true, &fl);
+    defer a.close();
+    try a.lock(f.a(), 1000, &fl);
+    try t.expectEqual(@as(u32, 0o600), (try statOf(lpath)).mode & 0o7777);
+    // A second writer times out instead of hanging.
+    var b = try c.safefile.open(f.a(), path, true, &fl);
+    defer b.close();
+    try t.expectError(error.Timeout, b.lock(f.a(), 100, &fl));
+    try t.expect(std.mem.indexOf(u8, fl.msg, "timed out") != null);
+    a.close();
+    a = try c.safefile.open(f.a(), path, true, &fl);
+
+    // A hard-linked lock (nlink 2) is refused.
+    const other = try z(&f, "{s}/other", .{dir});
+    try t.expectEqual(@as(usize, 0), linux.linkat(linux.AT.FDCWD, lpath, linux.AT.FDCWD, other, 0));
+    try t.expectError(error.LockUntrusted, a.lock(f.a(), 100, &fl));
+    try t.expectEqual(@as(usize, 0), linux.unlinkat(linux.AT.FDCWD, other, 0));
+    // A symlinked lock is never followed.
+    try t.expectEqual(@as(usize, 0), linux.unlinkat(linux.AT.FDCWD, lpath, 0));
+    try cwd.symLink(io, other, lpath, .{});
+    try t.expectError(error.LockUntrusted, a.lock(f.a(), 100, &fl));
+    try t.expectError(error.FileNotFound, cwd.statFile(io, other, .{}));
+    try t.expectEqual(@as(usize, 0), linux.unlinkat(linux.AT.FDCWD, lpath, 0));
+    // A lock owned by someone else is refused (root only can set that up).
+    if (linux.geteuid() == 0) {
+        const r = linux.openat(linux.AT.FDCWD, lpath, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o600);
+        _ = linux.close(@intCast(r));
+        try t.expectEqual(@as(usize, 0), linux.fchownat(linux.AT.FDCWD, lpath, 65534, 65534, 0));
+        try t.expectError(error.LockUntrusted, a.lock(f.a(), 100, &fl));
+        try t.expect(std.mem.indexOf(u8, fl.msg, "uid 65534") != null);
+    }
 }
 
 test "diff names changed sections" {
