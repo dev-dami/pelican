@@ -53,6 +53,8 @@ pub const Metadata = struct {
     checkpoint_gen: u64 = 0,
     /// Journal seq of the first event not yet consumed by this instance.
     event_cursor: u64 = 0,
+    /// Last measured du(upper+workspace) in bytes (not persisted).
+    storage_used: u64 = 0,
 
     pub fn idSlice(self: *const Metadata) []const u8 {
         return self.id[0..self.id_len];
