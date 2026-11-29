@@ -147,14 +147,8 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     // mode only, and only if the group exists; otherwise 0600, logged).
     var policy: server.PeerPolicy = .{ .euid = linux.geteuid() };
     var sock_gid: ?u32 = null;
-    const group_name: []const u8 = blk: {
-        const config = @import("../config/root.zig");
-        if (comptime @hasField(config.Security, "socket_group")) {
-            const cfg = config.load(a, ctx.io, paths.config_dir) catch break :blk "";
-            break :blk cfg.security.socket_group;
-        }
-        break :blk "";
-    };
+    // From the config the modules loaded through the trusted chain.
+    const group_name: []const u8 = mods.cfg.security.socket_group orelse "";
     if (group_name.len > 0) {
         if (mode != .root) {
             logLine(ctx.err, "security.socket_group={s} ignored in rootless mode; socket stays 0600", .{group_name});
