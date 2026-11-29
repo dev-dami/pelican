@@ -13,6 +13,7 @@
 //!             | syscall NAME | socket FAM | socketpair FAM stream|dgram
 //!             | unixconnect PATH | abstract NAME
 //!   c3h listen-unix PATH | listen-abstract NAME   (bind, listen, sleep 60)
+//!   c3h sandboxed PID [CGROUP_ROOT]   print sandboxed=0|1 (isSandboxed)
 //!   FAM: unix inet inet6 netlink packet vsock
 //!
 //! opts: --rung full|light|limits_only --lower D (repeat) --upper D --work D
@@ -22,7 +23,7 @@
 //!       --refuse-ns net|pid|user  (test hook: pretend the kernel refused it)
 //!       --enter-fault             (test hook: enter helper dies after clone)
 //! `run`/`enter` print "c3h: reduced missing=..." on stderr when a light
-//! launch did not get every namespace.
+//! launch did not get every namespace, and "c3h: warning: <describe>".
 const std = @import("std");
 const linux = std.os.linux;
 const iso = @import("isolation/root.zig");
@@ -38,6 +39,13 @@ pub fn main(init: std.process.Init) !u8 {
     if (args.len < 2) die("usage: c3h run|enter|probe ...", .{});
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "probe")) return probe(args[2..]);
+    if (std.mem.eql(u8, cmd, "sandboxed")) {
+        if (args.len < 3) die("sandboxed PID [CGROUP_ROOT]", .{});
+        const pid = std.fmt.parseInt(linux.pid_t, args[2], 10) catch die("bad pid {s}", .{args[2]});
+        const yes = iso.isSandboxed(.{ .pid = pid }, if (args.len > 3) args[3] else null);
+        std.debug.print("sandboxed={d}\n", .{@intFromBool(yes)});
+        return 0;
+    }
     if (std.mem.eql(u8, cmd, "listen-unix") or std.mem.eql(u8, cmd, "listen-abstract")) {
         if (args.len < 3) die("{s} NAME", .{cmd});
         return listen(args[2], std.mem.eql(u8, cmd, "listen-abstract"));
@@ -132,6 +140,10 @@ pub fn main(init: std.process.Init) !u8 {
             if (m.ipc) "ipc," else "",           if (m.uts) "uts," else "",                  @intFromBool(c.reduced.inet_seccomp),
             @intFromBool(c.reduced.unix_denied), @intFromBool(c.reduced.host_abstract_unix), @intFromBool(c.reduced.signal_scope),
         });
+    }
+    if (c.reduced.any()) {
+        var wb: [iso.Reduced.describe_max]u8 = undefined;
+        std.debug.print("c3h: warning: {s}\n", .{c.reduced.describe(&wb)});
     }
     if (std.mem.eql(u8, cmd, "run")) return @truncate(try iso.wait(c));
     if (!std.mem.eql(u8, cmd, "enter")) die("unknown command {s}", .{cmd});
