@@ -142,18 +142,6 @@ pub fn sendNoSignal(fd: fd_t, bytes: []const u8) linux.E {
     }
 }
 
-/// Address family of a socket fd (SO_DOMAIN), null when `fd` is not a
-/// socket.
-pub fn socketDomain(fd: fd_t) ?u32 {
-    var st: linux.Statx = undefined;
-    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) != .SUCCESS) return null;
-    if (!linux.S.ISSOCK(st.mode)) return null;
-    var dom: u32 = 0;
-    var len: linux.socklen_t = @sizeOf(u32);
-    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.DOMAIN, @ptrCast(&dom), &len)) != .SUCCESS) return std.math.maxInt(u32);
-    return dom;
-}
-
 /// Real, effective and saved uid and gid, and whether group 0 is among the
 /// supplementary groups. Safe in a forked child.
 pub const Ids = struct {
@@ -382,8 +370,6 @@ test "pipe and socketPair ends never land on 0-2 (real, forked)" {
         if (p[0] < 3 or p[1] < 3) linux.exit_group(11);
         const s = socketPair() catch linux.exit_group(12);
         if (s[0] < 3 or s[1] < 3) linux.exit_group(13);
-        if (socketDomain(s[0]) != linux.AF.UNIX) linux.exit_group(14);
-        if (socketDomain(p[0]) != null) linux.exit_group(15);
         _ = linux.close(s[1]);
         // Peer gone: EPIPE, and no SIGPIPE kills us.
         if (sendNoSignal(s[0], "g") != .PIPE) linux.exit_group(16);
