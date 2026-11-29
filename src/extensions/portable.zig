@@ -11,6 +11,8 @@ const extconfig = @import("extconfig.zig");
 pub const protocol_version: i64 = 1;
 /// Longest accepted line from an extension, bytes.
 pub const max_line: usize = 1 << 20;
+/// Bytes read from one extension's stdout or stderr per pump; then yield.
+pub const read_budget: usize = 64 * 1024;
 /// Cap on bytes queued towards one extension; events beyond it are dropped.
 pub const max_outq: usize = 256 * 1024;
 const max_err_line: usize = 4096;
@@ -54,6 +56,8 @@ pub const Ext = struct {
     cgroup_dir: ?[]u8 = null,
 
     inbuf: std.ArrayList(u8) = .empty,
+    /// inbuf[0..scanned] holds no '\n'.
+    scanned: usize = 0,
     errbuf: std.ArrayList(u8) = .empty,
     outq: std.ArrayList(u8) = .empty,
 
@@ -71,6 +75,8 @@ pub const Ext = struct {
     backoff_ms: u32 = 0,
     restarts: u32 = 0,
     dropped: u64 = 0,
+    /// Lines over `max_line` (each one kills and restarts the extension).
+    frame_violations: u32 = 0,
 
     next_id: u64 = 1,
     /// Request id we wait on (0 = none) and its reply once it arrives.
@@ -117,6 +123,7 @@ pub const Ext = struct {
         }
         self.child = null;
         self.inbuf.clearRetainingCapacity();
+        self.scanned = 0;
         self.errbuf.clearRetainingCapacity();
         self.outq.clearRetainingCapacity();
     }
@@ -155,36 +162,54 @@ pub const Ext = struct {
 
     pub const ReadResult = enum { more, eof, overflow };
 
-    /// Read what is available from the socket into `inbuf`.
+    /// Read what is available from the socket into `inbuf`, at most
+    /// `read_budget` bytes per call (the rest waits for the next pump).
+    /// `.overflow` if any line, complete or not, exceeds `max_line`.
     pub fn readSock(self: *Ext) ReadResult {
         const c = self.child orelse return .eof;
         var buf: [16 * 1024]u8 = undefined;
-        while (true) {
-            const r = linux.read(c.sock, &buf, buf.len);
+        var budget: usize = read_budget;
+        while (budget > 0) {
+            const r = linux.read(c.sock, &buf, @min(buf.len, budget));
             switch (linux.errno(r)) {
                 .SUCCESS => {},
                 .AGAIN, .INTR => return .more,
                 else => return .eof,
             }
             if (r == 0) return .eof;
-            if (self.inbuf.items.len + r > max_line + max_line / 4) return .overflow;
+            budget -= r;
             self.inbuf.appendSlice(self.gpa, buf[0..r]) catch return .overflow;
-            if (std.mem.indexOfScalar(u8, self.inbuf.items, '\n') == null and self.inbuf.items.len > max_line) return .overflow;
+            // `inbuf` starts at a line start (complete lines are consumed
+            // after each read), so the first line is the only one that can
+            // have grown past the cap; the rest of this call is < budget.
+            if (self.nextNewline()) |nl| {
+                if (nl > max_line) return .overflow;
+            } else if (self.inbuf.items.len > max_line) return .overflow;
         }
+        return .more;
     }
 
     /// Next complete line from `inbuf`, or null. The slice is valid until
     /// `consume` is called.
     pub fn nextLine(self: *Ext) ?[]const u8 {
-        const nl = std.mem.indexOfScalar(u8, self.inbuf.items, '\n') orelse return null;
+        const nl = self.nextNewline() orelse return null;
         return std.mem.trimEnd(u8, self.inbuf.items[0..nl], "\r");
     }
 
     pub fn consume(self: *Ext) void {
-        const nl = std.mem.indexOfScalar(u8, self.inbuf.items, '\n') orelse return;
+        const nl = self.nextNewline() orelse return;
         const rest = self.inbuf.items.len - nl - 1;
         std.mem.copyForwards(u8, self.inbuf.items[0..rest], self.inbuf.items[nl + 1 ..]);
         self.inbuf.shrinkRetainingCapacity(rest);
+        self.scanned = 0;
+    }
+
+    /// Index of the first '\n' in `inbuf`; remembers how far it looked so
+    /// a long line in progress is not rescanned on every read.
+    fn nextNewline(self: *Ext) ?usize {
+        if (std.mem.indexOfScalarPos(u8, self.inbuf.items, self.scanned, '\n')) |nl| return nl;
+        self.scanned = self.inbuf.items.len;
+        return null;
     }
 
     /// Drain stderr; calls `sink(ctx, line)` per line. Long lines are split.
