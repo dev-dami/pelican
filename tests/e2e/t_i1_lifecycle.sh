@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# i1: full instance lifecycle against a real daemon, end to end.
+#
+#   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as root (full rung)
+#   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh --rootless  # root re-runs it as temp user pti1
+#   PELICAN=/path/to/pelican bash tests/e2e/t_i1_lifecycle.sh             # as any non-root user (light rung)
+#
+# Steps (TAP-style "ok N - what" / "not ok N - what"; exit 1 if any fail):
+#   a image  b daemon up  c spawn+list  d exec  e emit/await  f action chain
+#   g checkpoint/hibernate/resume  h sandbox->socket rejected  i destroy
+#   j stop daemon, nothing left behind (processes, cgroups, mounts)
+#
+# CLI this script relies on (keep in sync with src/client, src/daemon):
+#   pelican image list | image create minimal
+#   pelican daemon --foreground [--cgroup-root DIR]   (root only; env PELICAN_{CONFIG,DATA,RUN}_DIR)
+#   pelican status | list
+#   pelican spawn NAME --image minimal -- cmd...
+#   pelican exec NAME -- cmd...          (cwd = the workspace on both rungs)
+#   pelican await TOPIC --timeout 5s     (prints the event JSON, rc 0)
+#   pelican emit TOPIC
+#   pelican write NAME PATH < data | read NAME PATH
+#   pelican checkpoint|hibernate|resume|destroy NAME
+#   daemon stops on SIGTERM; pid in $PELICAN_RUN_DIR/pelican.pid
+#   [actions.X] on/instance/command in $PELICAN_CONFIG_DIR/pelican.toml
+#   daemon emits "<instance>.completed" when an instance's process exits 0
+set -uo pipefail
+
+PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/bin/pelican}"
+[[ -x "$PELICAN" ]] || { echo "t_i1: no binary at $PELICAN" >&2; exit 2; }
+
+# ---------------------------------------------------------------------------
+# --rootless (as root): re-run this script as unprivileged temp user pti1.
+# ---------------------------------------------------------------------------
+if [[ "${1:-}" == "--rootless" ]]; then
+  if [[ $(id -u) -ne 0 ]]; then
+    echo "t_i1: --rootless is run as root (it drops to user pti1); as non-root just run without it" >&2
+    exit 2
+  fi
+  command -v setpriv >/dev/null || { echo "skip: no setpriv"; exit 0; }
+  rl_user=pti1 rl_created=0 rl_home="" rl_work="" rl_cg="" rl_cg_created=0
+  rl_cleanup() {
+    if [[ $rl_cg_created -eq 1 && -d "$rl_cg" ]]; then
+      echo 1 >"$rl_cg/cgroup.kill" 2>/dev/null || true
+      for _ in $(seq 50); do [[ -s "$rl_cg/cgroup.procs" ]] || break; sleep 0.1; done
+      rmdir "$rl_cg" 2>/dev/null || echo "t_i1: could not remove $rl_cg" >&2
+    fi
+    if [[ $rl_created -eq 1 ]]; then
+      pkill -KILL -u "$rl_user" 2>/dev/null || true
+      sleep 0.2
+      userdel "$rl_user" 2>/dev/null || echo "t_i1: could not delete user $rl_user" >&2
+    fi
+    [[ -n "$rl_work" ]] && rm -rf "$rl_work"
+    [[ -n "$rl_home" ]] && rm -rf "$rl_home"
+  }
+  trap rl_cleanup EXIT
+  if ! id -u "$rl_user" >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin "$rl_user" || { echo "t_i1: useradd failed" >&2; exit 1; }
+    rl_created=1
+  fi
+  rl_home="$(mktemp -d /tmp/pelican-i1-home-XXXX)"
+  rl_work="$(mktemp -d /tmp/pelican-i1-XXXX)"
+  mkdir -p "$rl_work/bin"
+  cp "$PELICAN" "$rl_work/bin/pelican"
+  cp "${BASH_SOURCE[0]}" "$rl_work/bin/t_i1_lifecycle.sh"
+  chmod 755 "$rl_work/bin" "$rl_work/bin/pelican" "$rl_work/bin/t_i1_lifecycle.sh"
+  chown "$rl_user:" "$rl_home" "$rl_work"
+  chmod 700 "$rl_home"
+  chmod 755 "$rl_work"
+  # The whole unprivileged run lives in its own test cgroup, so the trap can
+  # kill every process it left behind with one cgroup.kill.
+  rl_cg="/sys/fs/cgroup/pelican-test-i1-rl-$$"
+  if [[ -w /sys/fs/cgroup && ! -e "$rl_cg" ]] && mkdir "$rl_cg"; then rl_cg_created=1; fi
+  rl_gid="$(id -g "$rl_user")"
+  set +e
+  # shellcheck disable=SC2016
+  bash -c '[[ -n "$1" ]] && echo $$ >"$1/cgroup.procs"; shift; exec "$@"' _ \
+    "$([[ $rl_cg_created -eq 1 ]] && echo "$rl_cg")" \
+    setpriv --reuid "$rl_user" --regid "$rl_gid" --clear-groups \
+    env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$rl_home" I1_WORK="$rl_work" \
+    PELICAN="$rl_work/bin/pelican" bash "$rl_work/bin/t_i1_lifecycle.sh"
+  rc=$?
+  set -e
+  exit "$rc"
+fi
+
+# ---------------------------------------------------------------------------
+# The run itself (root = full rung, non-root = light rung).
+# ---------------------------------------------------------------------------
+is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
+
+own_work=0
+if [[ -n "${I1_WORK:-}" ]]; then
+  work="$I1_WORK"            # given by the --rootless parent, which removes it
+else
+  work="$(mktemp -d /tmp/pelican-i1-XXXX)"; own_work=1
+fi
+export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
+unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
+mkdir -p "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"
+chmod 700 "$PELICAN_RUN_DIR"
+
+mark="i1mark-$$-$RANDOM"     # unique argv marker on every long-running instance process
+cg="" cg_ours=0
+if [[ $is_root -eq 1 ]]; then
+  cg="/sys/fs/cgroup/pelican-test-i1-$$"
+  [[ -e "$cg" ]] || cg_ours=1   # absent now: whatever appears there is this run's
+fi
+daemon_pid=""
+logf="$work/daemon.log"
+
+kill_cgroup_tree() { # $1 = cgroup dir; kill + rmdir depth first
+  local d
+  [[ -d "$1" ]] || return 0
+  while IFS= read -r d; do
+    echo 1 >"$d/cgroup.kill" 2>/dev/null || true
+  done < <(find "$1" -depth -type d 2>/dev/null)
+  sleep 0.2
+  while IFS= read -r d; do
+    for _ in $(seq 20); do [[ -s "$d/cgroup.procs" ]] || break; sleep 0.1; done
+    rmdir "$d" 2>/dev/null || true
+  done < <(find "$1" -depth -type d 2>/dev/null)
+}
+
+leftover_mounts() { grep -F " $work" /proc/self/mountinfo | awk '{print $5}'; }
+
+cleanup() {
+  if [[ -n "$daemon_pid" ]] && kill -0 "$daemon_pid" 2>/dev/null; then
+    kill -TERM "$daemon_pid" 2>/dev/null
+    for _ in $(seq 50); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+    kill -KILL "$daemon_pid" 2>/dev/null || true
+  fi
+  [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
+  pkill -KILL -f "$mark" 2>/dev/null || true
+  local m
+  while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(leftover_mounts | sort -r)
+  if [[ $own_work -eq 1 ]]; then rm -rf "$work"; fi
+}
+trap cleanup EXIT
+
+n=0 failed=0
+ok()    { n=$((n + 1)); echo "ok $n - $*"; }
+notok() { n=$((n + 1)); failed=$((failed + 1)); echo "not ok $n - $*"; }
+check() { local what="$1"; shift; if "$@"; then ok "$what"; else notok "$what"; fi; }
+diag()  { sed 's/^/# /' <<<"$*"; }
+P()     { timeout 30 "$PELICAN" "$@"; }   # no client call may hang the run
+
+echo "# t_i1: uid=$(id -u) work=$work binary=$PELICAN"
+
+# --- a. image ----------------------------------------------------------------
+if P image list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx minimal; then
+  ok "image minimal present"
+elif out="$(P image create minimal 2>&1)"; then
+  ok "image create minimal"
+else
+  notok "image create minimal"; diag "$out"
+fi
+
+# --- f (setup). action chain config, written before the daemon starts ---------
+# Relative path: cwd is the workspace on both rungs (/workspace only exists in
+# the full rung's private rootfs).
+cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
+[actions.chain]
+on = "j1.completed"
+instance = "j2"
+command = ["/bin/sh", "-c", "echo fired > fired"]
+EOF
+
+# --- b. daemon up --------------------------------------------------------------
+dargs=(daemon --foreground)
+if [[ $is_root -eq 1 ]]; then
+  if "$PELICAN" daemon --help 2>&1 | grep -q -- '--cgroup-root'; then
+    dargs+=(--cgroup-root "$cg")
+  else
+    # Never let a root daemon fall back to the real pelican cgroup.
+    echo "Bail out! daemon has no --cgroup-root; refusing to run as root"; exit 1
+  fi
+fi
+"$PELICAN" "${dargs[@]}" >"$logf" 2>&1 </dev/null &
+daemon_pid=$!
+up=0
+for _ in $(seq 100); do
+  if P status >/dev/null 2>&1; then up=1; break; fi
+  kill -0 "$daemon_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [[ $up -eq 1 ]]; then ok "daemon up (pid $daemon_pid)"; else notok "daemon up within 10s"; diag "$(tail -n 20 "$logf")"; fi
+
+# --- c. spawn + list -------------------------------------------------------------
+out="$(P spawn w1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" 2>&1)"
+src=$?
+lst="$(P list 2>&1)"
+if [[ $src -eq 0 ]] && grep -Eq '^w1[[:space:]].*(running|active)' <<<"$lst"; then
+  ok "spawn w1; list shows it running"
+else
+  notok "spawn w1; list shows it running"; diag "spawn rc=$src: $out"; diag "$lst"
+fi
+
+# --- d. exec -------------------------------------------------------------------
+out="$(P exec w1 -- echo hi 2>&1)"
+if [[ "$out" == "hi" ]]; then ok "exec w1 echo hi"; else notok "exec w1 echo hi"; diag "$out"; fi
+
+# --- e. emit / await -------------------------------------------------------------
+P await t.ping --timeout 5s >"$work/await.out" 2>&1 &
+aw=$!
+sleep 0.3
+eo="$(P emit t.ping 2>&1)"; erc=$?
+wait "$aw"; arc=$?
+if [[ $erc -eq 0 && $arc -eq 0 ]] && grep -q 't\.ping' "$work/await.out"; then
+  ok "emit t.ping wakes await"
+else
+  notok "emit t.ping wakes await"; diag "emit rc=$erc: $eo"; diag "await rc=$arc: $(cat "$work/await.out")"
+fi
+
+# --- f. action chain: j1 exits 0 -> j1.completed -> [actions.chain] runs in j2 ---
+out="$(P spawn j1 --image minimal -- /bin/true 2>&1)" || diag "spawn j1: $out"
+fired=0
+for _ in $(seq 50); do
+  if P read j2 fired 2>/dev/null | grep -q fired; then fired=1; break; fi
+  sleep 0.2
+done
+if [[ $fired -eq 1 ]]; then ok "action chain j1.completed -> j2 wrote fired"
+else notok "action chain j1.completed -> j2 wrote fired (10s)"; diag "$(P list 2>&1)"; fi
+
+# --- g. checkpoint / hibernate / resume keeps the workspace ----------------------
+g_ok=1 g_why=""
+printf 'keep\n' | P write w1 note.txt >/dev/null 2>&1 || { g_ok=0; g_why+=" write"; }
+P checkpoint w1 >/dev/null 2>&1 || { g_ok=0; g_why+=" checkpoint"; }
+P hibernate w1 >/dev/null 2>&1 || { g_ok=0; g_why+=" hibernate"; }
+P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(evicted|hibernated)' || { g_ok=0; g_why+=" list-state"; }
+P resume w1 >/dev/null 2>&1 || { g_ok=0; g_why+=" resume"; }
+out="$(P exec w1 -- cat note.txt 2>&1)"
+[[ "$out" == "keep" ]] || { g_ok=0; g_why+=" cat($out)"; }
+if [[ $g_ok -eq 1 ]]; then ok "checkpoint/hibernate/resume keeps note.txt"
+else notok "checkpoint/hibernate/resume keeps note.txt; failed:$g_why"; fi
+
+# --- h. a process inside an instance cannot use the daemon socket ----------------
+sock="$PELICAN_RUN_DIR/pelican.sock"
+if [[ $is_root -eq 1 ]]; then
+  # Full rung: private rootfs; the socket should not even exist inside.
+  out="$(P exec w1 -- /bin/sh -c "if test -e '$sock'; then echo VISIBLE; else echo HIDDEN; fi" 2>&1)"
+  case "$out" in
+    HIDDEN)  ok "skipped: socket not reachable in full rung ($sock absent inside)" ;;
+    VISIBLE) notok "socket path visible inside a full-rung instance" ;;
+    *)       notok "sandbox->socket probe (exec failed)"; diag "$out" ;;
+  esac
+  # The daemon's own check: a host-side client placed in the instance
+  # cgroup (as if it escaped the rootfs) is refused by SO_PEERCRED.
+  out="$(sh -c 'echo $$ > "$1/cgroup.procs" && exec "$2" status' _ "$cg/i-w1" "$PELICAN" 2>&1)"; hrc=$?
+  if [[ $hrc -ne 0 ]] && grep -Eqi 'permission|denied|refused' <<<"$out"; then
+    ok "peer inside instance cgroup rejected by the daemon"
+  else
+    notok "peer inside instance cgroup rejected by the daemon"; diag "rc=$hrc: $out"
+  fi
+else
+  # Light rung: host fs is visible, so try the real client from inside.
+  out="$(P exec w1 -- /usr/bin/env "PELICAN_SOCKET=$sock" "$PELICAN" status 2>&1)"; hrc=$?
+  if [[ $hrc -ne 0 ]] && grep -Eqi 'permission|denied' <<<"$out"; then
+    ok "sandbox->socket rejected (light rung)"
+  else
+    notok "sandbox->socket rejected (light rung)"; diag "rc=$hrc: $out"
+  fi
+fi
+
+# --- i. destroy removes cgroup and instance dir ----------------------------------
+i_cg_before=0 i_dir_before=0
+[[ $is_root -eq 1 && -d "$cg/i-w1" ]] && i_cg_before=1
+[[ -d "$PELICAN_DATA_DIR/instances/w1" ]] && i_dir_before=1
+out="$(P destroy w1 2>&1)"; drc=$?
+i_ok=1 i_why=""
+[[ $drc -eq 0 ]] || { i_ok=0; i_why+=" destroy-rc=$drc"; }
+[[ $i_dir_before -eq 1 ]] || { i_ok=0; i_why+=" no-instance-dir-before"; }
+[[ ! -e "$PELICAN_DATA_DIR/instances/w1" ]] || { i_ok=0; i_why+=" instance-dir-left"; }
+if [[ $is_root -eq 1 ]]; then
+  [[ $i_cg_before -eq 1 ]] || { i_ok=0; i_why+=" no-cgroup-before"; }
+  [[ ! -e "$cg/i-w1" ]] || { i_ok=0; i_why+=" cgroup-left"; }
+fi
+if [[ $i_ok -eq 1 ]]; then ok "destroy w1 removes cgroup and instance dir"
+else notok "destroy w1 removes cgroup and instance dir;$i_why"; diag "$out"; fi
+
+# --- j. stop daemon; nothing left behind ------------------------------------------
+j_ok=1 j_why=""
+pid="$daemon_pid"
+[[ -s "$PELICAN_RUN_DIR/pelican.pid" ]] && pid="$(cat "$PELICAN_RUN_DIR/pelican.pid")"
+if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+  kill -TERM "$pid"
+  for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  kill -0 "$pid" 2>/dev/null && { j_ok=0; j_why+=" daemon-alive-after-SIGTERM"; }
+else
+  j_ok=0; j_why+=" daemon-not-running"
+fi
+[[ "$pid" == "$daemon_pid" ]] && ! kill -0 "$daemon_pid" 2>/dev/null && daemon_pid=""
+sleep 0.3
+if pgrep -f "$mark" >/dev/null; then j_ok=0; j_why+=" processes:$(pgrep -f "$mark" | tr '\n' ,)"; fi
+if [[ $is_root -eq 1 && -d "$cg" ]]; then
+  # The daemon's own runtime/ cgroup outlives it (it cannot rmdir the
+  # cgroup it sits in); it must be empty. Instance cgroups must be gone.
+  if [[ -d "$cg/runtime" ]]; then
+    [[ -z "$(cat "$cg/runtime/cgroup.procs" 2>/dev/null)" ]] && rmdir "$cg/runtime" 2>/dev/null
+  fi
+  left="$(find "$cg" -mindepth 1 -type d 2>/dev/null)"
+  [[ -z "$left" ]] || { j_ok=0; j_why+=" cgroups:$(tr '\n' , <<<"$left")"; }
+  if [[ $cg_ours -eq 1 && -z "$left" ]]; then rmdir "$cg" 2>/dev/null || { j_ok=0; j_why+=" rmdir-test-root"; }; fi
+fi
+mnts="$(leftover_mounts)"
+[[ -z "$mnts" ]] || { j_ok=0; j_why+=" mounts:$(tr '\n' , <<<"$mnts")"; }
+if [[ $j_ok -eq 1 ]]; then ok "daemon stopped; no processes, cgroups or mounts left"
+else notok "daemon stopped; no processes, cgroups or mounts left;$j_why"; fi
+
+echo "1..$n"
+if [[ $failed -gt 0 ]]; then
+  diag "daemon log (tail):"; diag "$(tail -n 30 "$logf" 2>/dev/null)"
+  echo "# t_i1: $failed of $n failed"
+  exit 1
+fi
+echo "# t_i1: all $n passed"

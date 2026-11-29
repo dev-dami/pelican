@@ -9,12 +9,30 @@ Zig 0.16.0 exactly (`zig version`).
 ```sh
 zig build                                   # debug binary: zig-out/bin/pelican
 zig build test                              # all unit tests (one test binary)
+zig build test -Dtest-filter=governor       # only tests whose name contains the filter
+zig build -Dcommit=$(git rev-parse --short HEAD)   # stamp the commit into `pelican version -v`
 zig build e2e                               # tests/e2e/t_*.sh against zig-out/bin/pelican
 bash tests/e2e/run.sh [filter]              # same, by hand; honours $PELICAN
 zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl   # static release, ~150 KB
 ```
 
-Run all four before you hand work back.
+Run all four before you hand work back. On this shared host build with
+`zig build -j2` to cap memory.
+
+Running a daemon by hand (never against the real `/sys/fs/cgroup/pelican`):
+
+```sh
+pelican daemon --foreground \
+  --config-dir /tmp/p/etc --data-dir /tmp/p/data --run-dir /tmp/p/run \
+  --cgroup-root /sys/fs/cgroup/pelican-test-me    # root only; cgroup tree goes here
+PELICAN_RUN_DIR=/tmp/p/run pelican status        # client finds the socket via the run dir
+```
+
+`--foreground` stays attached and logs to stderr (without it the daemon forks
+and logs to `<run dir>/pelican.log`). The dir flags override
+`PELICAN_CONFIG_DIR`, `PELICAN_DATA_DIR`, `PELICAN_RUN_DIR`. Stop it with
+SIGTERM (pid in `<run dir>/pelican.pid`). `tests/e2e/t_i1_lifecycle.sh` is a
+full lifecycle example (`--rootless` re-runs it as a temp user).
 
 ## Reference notes (gitignored, on this host only)
 
@@ -29,7 +47,7 @@ One future worker per directory. A worker edits only its own directory.
 | --- | --- | --- |
 | `src/platform/` | syscalls, mode detect (root/rootless), paths, host probe, isolation `Rung` | `doctor` |
 | `src/config/` | `pelican.toml` schema (§2, §5), parse, get/set | `config get`, `config set` |
-| `src/cgroup/` | cgroup v2 tree `pelican/{runtime,instance-<id>}`, limits, PSI | |
+| `src/cgroup/` | cgroup v2 tree `pelican/{runtime,i-<id>}` (root: `/sys/fs/cgroup/pelican`, or `--cgroup-root DIR`), limits, PSI | |
 | `src/isolation/` | namespaces, overlay rootfs, Landlock, seccomp, launch/enter | |
 | `src/instance/` | registry, metadata (<16 KiB), lifecycle states | |
 | `src/store/` | journal, checkpoints, evict/purge | |

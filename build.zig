@@ -16,6 +16,11 @@ pub fn build(b: *std.Build) void {
         .strip = if (optimize == .Debug) null else true,
     });
 
+    // -Dcommit=<sha>: stamped into `pelican version --verbose` (release.sh passes it).
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "commit", b.option([]const u8, "commit", "Git commit the binary is built from") orelse "unknown");
+    root_module.addOptions("build_options", opts);
+
     const exe = b.addExecutable(.{ .name = "pelican", .root_module = root_module });
     b.installArtifact(exe);
 
@@ -26,7 +31,8 @@ pub fn build(b: *std.Build) void {
 
     // Unit tests: main.zig references every module's root.zig, and each
     // root.zig references its own files, so one test binary covers all.
-    const unit = b.addTest(.{ .root_module = root_module });
+    const filters = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this") orelse &.{};
+    const unit = b.addTest(.{ .root_module = root_module, .filters = filters });
     b.step("test", "Run unit tests").dependOn(&b.addRunArtifact(unit).step);
 
     // End-to-end tests against the installed binary.

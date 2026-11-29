@@ -244,20 +244,27 @@ fn drain(fd: i32, buf: []u8) []const u8 {
 
 test "host spawn starts inside the cgroup with dropped creds; bad cgroup aborts" {
     if (linux.geteuid() != 0) return error.SkipZigTest;
-    const cg = @import("cg.zig");
+    const cgroup = @import("../cgroup/root.zig");
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const base = try std.fmt.allocPrint(a, "/sys/fs/cgroup/pelican-test-c6-hx-{d}", .{linux.getpid()});
-    const bz = try a.dupeZ(u8, base);
-    if (linux.errno(linux.mkdir(bz, 0o755)) != .SUCCESS) return error.SkipZigTest; // created=1 from here
-    defer _ = linux.rmdir(bz);
-    const parent = try cg.ensureParent(a, base, .{});
-    defer cg.remove(a, parent);
-    const g = try cg.createChild(a, parent, "t1", .{ .memory_max = 64 << 20 });
-    defer cg.remove(a, g);
-    const cfd = try cg.openFd(g);
-    defer closeFd(cfd);
+    const base = try std.fmt.allocPrint(a, "/sys/fs/cgroup/pelican-test-i1-hx-{d}", .{linux.getpid()});
+    var b = switch (cgroup.probe(a, .{ .root_path = base, .mode = .root })) {
+        .available => |x| x,
+        .unavailable => return error.SkipZigTest,
+    };
+    var tree = cgroup.setup(a, b, .{}) catch return error.SkipZigTest;
+    b.deinit();
+    defer {
+        tree.destroy(5000) catch {};
+        tree.deinit();
+    }
+    var g = try tree.createInstance(a, "t1");
+    defer {
+        tree.removeInstance(g, 5000) catch {};
+        g.close();
+    }
+    const cfd = g.fd;
     const cwd_r = linux.open("/tmp", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
     const cwd: i32 = @intCast(cwd_r);
     defer closeFd(cwd);
