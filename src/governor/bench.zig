@@ -4,7 +4,7 @@
 //!
 //!   zig run -OReleaseFast src/governor/bench.zig -- [ticks] [instances] [scenario] [starve_ticks]
 //!
-//! scenario: default | overcommit | strict | starve | starve_timeout
+//! scenario: default | overcommit | strict | starve | starve_timeout | vps
 //! (see sim.Scenario); starve_ticks is the starvation threshold.
 const std = @import("std");
 const sim = @import("sim.zig");
@@ -16,6 +16,9 @@ pub const Result = struct {
     ns: u64,
     starve_ticks: u64,
     stats: sim.Stats,
+    /// Resume latency (wait of admitted requests), ticks.
+    p50: u32 = 0,
+    p99: u32 = 0,
 
     pub fn decisionsPerSec(self: Result) u64 {
         if (self.ns == 0) return 0;
@@ -52,6 +55,7 @@ pub const Result = struct {
                 s.max_cycles,        s.cycles,        s.shrink_pending_ticks, s.shrink_blocked_ticks, s.peak_usage >> 20,
             },
         );
+        try w.print("  requests {d}, starved_timeout {d} permille, resume latency p50 {d} p99 {d} ticks\n", .{ s.requests, s.starvedPermille(), self.p50, self.p99 });
         try w.print("  queued by reason:", .{});
         inline for (std.meta.fields(sim.QueueReason), 0..) |f, k| try w.print(" {s} {d}", .{ f.name, s.queued_by[k] });
         try w.print("\n", .{});
@@ -76,6 +80,8 @@ pub fn runOpts(gpa: std.mem.Allocator, io: std.Io, ticks: u64, opts: sim.Options
         .ns = @intCast(@max(0, t1 - t0)),
         .starve_ticks = opts.starve_ticks,
         .stats = w.stats,
+        .p50 = try w.latencyPercentile(50),
+        .p99 = try w.latencyPercentile(99),
     };
 }
 
@@ -103,7 +109,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: bench [ticks] [instances (1..1000000)] [default|overcommit|strict|starve|starve_timeout] [starve_ticks]\n", .{});
+    std.debug.print("usage: bench [ticks] [instances (1..1000000)] [default|overcommit|strict|starve|starve_timeout|vps] [starve_ticks]\n", .{});
     return 2;
 }
 
