@@ -15,7 +15,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
-user=ptc2
+user="ptc2$$"
 
 if [[ $(id -u) -ne 0 || ! -e /sys/fs/cgroup/cgroup.controllers ]] || ! command -v zig >/dev/null; then
   echo "SKIP: needs root, cgroup v2 and zig"; exit 0

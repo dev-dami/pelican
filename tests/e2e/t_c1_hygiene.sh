@@ -4,7 +4,7 @@
 # account survives. Root only; removes only what this run created.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-user=ptc1
+user="ptc1h$$"
 created=0
 cleanup() { if [[ $created -eq 1 ]]; then userdel "$user" >/dev/null 2>&1 || true; fi; }
 trap cleanup EXIT
@@ -15,7 +15,7 @@ useradd --no-create-home --shell /usr/sbin/nologin "$user"
 created=1
 # Expected: t_c1_config.sh refuses with exit 1 and names the account it left alone.
 set +e
-out="$(bash "$here/t_c1_config.sh" 2>&1)"
+out="$(PTC1_USER="$user" bash "$here/t_c1_config.sh" 2>&1)"
 st=$?
 set -e
 [[ $st -eq 1 ]] || fail "t_c1_config.sh exit status $st, want 1: $out"

@@ -5,7 +5,7 @@
 set -euo pipefail
 P="$PELICAN"
 tmp="$(mktemp -d /tmp/pelican-c1-e2e.XXXXXX)"
-user=ptc1
+user="${PTC1_USER:-ptc1$$}"
 user_created=0 # cleanup removes the user only if this run created it
 cleanup() {
   if [[ $user_created -eq 1 ]]; then userdel "$user" >/dev/null 2>&1 || true; fi
