@@ -93,6 +93,11 @@ pub fn purge(io: std.Io, data_dir: []const u8, instance_id: []const u8) Error!vo
 pub const fsutil = @import("fsutil.zig");
 pub const meta = @import("meta.zig");
 pub const checkpoint = @import("checkpoint.zig");
+pub const store = @import("store.zig");
+pub const Store = store.Store;
+test {
+    _ = @import("store_test.zig");
+}
 
 test "store stubs" {
     try std.testing.expectError(error.NotImplemented, evict(std.testing.io, "/nonexistent", "a"));
