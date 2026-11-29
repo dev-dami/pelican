@@ -277,10 +277,13 @@ sys.exit(1)'
   else
     out="$(P exec w1 -- /usr/bin/env "PELICAN_SOCKET=$sock" "$PELICAN" status 2>&1)"; hrc=$?
   fi
-  if [[ $hrc -ne 0 ]] && daemon_rejected "$out" "$before"; then
-    ok "sandbox->socket rejected by the daemon (light rung; peer_rejected + log line)"
+  # Since jf-sec, seccomp refuses socket(AF_UNIX) in the light rung, so the
+  # attempt usually dies with EPERM before the daemon sees a peer; either
+  # outcome means the sandbox cannot talk to the daemon.
+  if [[ $hrc -ne 0 ]] && { daemon_rejected "$out" "$before" || [[ "$out" == *"PermissionError: [Errno 1]"* ]]; }; then
+    ok "sandbox->socket refused (light rung; socket(AF_UNIX) blocked by seccomp, or peer_rejected)"
   else
-    notok "sandbox->socket rejected by the daemon (light rung; peer_rejected + log line)"; diag "rc=$hrc: $out"; diag "$(tail -n 5 "$logf")"
+    notok "sandbox->socket refused (light rung; socket(AF_UNIX) blocked by seccomp, or peer_rejected)"; diag "rc=$hrc: $out"; diag "$(tail -n 5 "$logf")"
   fi
 fi
 
