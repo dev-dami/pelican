@@ -135,64 +135,187 @@ pub fn parsePasswd(text: []const u8, uid: linux.uid_t) ?PasswdEntry {
 }
 
 // ---------------------------------------------------------------- run dir
+//
+// The run dir is walked one component at a time from "/" with
+// openat(O_PATH|O_DIRECTORY|O_NOFOLLOW), so no symlink is ever followed
+// (also not via a trailing slash) and every check is made on the fd that
+// was opened, not on a path that could be swapped afterwards. Every
+// ancestor must be a directory owned by root or by us, and not writable by
+// group/other unless it is root-owned and sticky (as /tmp is).
 
 pub const RunDirState = enum {
-    /// Exists, a real dir, owned by us, no group/other bits.
+    /// Exists, a real dir, owned by us, mode exactly 0700.
     ok,
-    /// Missing; the nearest existing ancestor is writable, so it can be made.
+    /// Missing; the deepest existing ancestor is safe and writable by us.
     creatable,
-    /// Missing and cannot be created.
+    /// Missing and cannot be created, or a component cannot be searched.
     parent_unwritable,
-    /// Exists but is a symlink or not a dir.
+    /// It, or a component on the way, is a symlink or not a directory.
     not_dir,
     /// Exists but owned by another uid (possible squatting in /tmp).
     not_owned,
-    /// Exists, ours, but group/other can access it.
+    /// Exists, ours, but its permission bits are not exactly 0700.
     bad_mode,
+    /// Relative, or has a ".." component.
+    bad_path,
+    /// An ancestor is owned by another non-root user, or writable by
+    /// group/other without being a root-owned sticky dir: the path could be
+    /// swapped under us.
+    unsafe_ancestor,
 };
 
+pub const RunDirInfo = struct {
+    state: RunDirState,
+    /// Mode bits (07777) of the run dir, or of the unsafe ancestor for
+    /// `unsafe_ancestor`; null when it was not reached.
+    mode: ?u32 = null,
+    /// Normalised path (no "//", "/.", or trailing slash).
+    path: []const u8 = "",
+};
+
+/// A verified run dir held open as an O_PATH fd. Create the socket and pid
+/// file through `entryPath`, which names them via /proc/self/fd/<fd>/, so
+/// they land in the directory that was checked even if an ancestor path is
+/// later swapped. (O_PATH fds work as dirfd for openat/mkdirat/unlinkat too.)
+pub const RunDir = struct {
+    fd: i32,
+    path: [:0]const u8,
+
+    pub fn close(self: RunDir) void {
+        _ = linux.close(self.fd);
+    }
+
+    /// "/proc/self/fd/<fd>/<name>"; fits in sun_path (108) for short names.
+    pub fn entryPath(self: RunDir, buf: []u8, name: []const u8) error{NoSpaceLeft}![:0]u8 {
+        return std.fmt.bufPrintSentinel(buf, "/proc/self/fd/{d}/{s}", .{ self.fd, name }, 0);
+    }
+};
+
+/// Absolute path with "." and empty components dropped and no trailing
+/// slash; null when relative or when it has a ".." component.
+pub fn normalizeRunDir(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[:0]const u8 {
+    if (path.len == 0 or path[0] != '/') return null;
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |c| {
+        if (std.mem.eql(u8, c, "..")) return null;
+        if (std.mem.eql(u8, c, ".")) continue;
+        try out.append(arena, '/');
+        try out.appendSlice(arena, c);
+    }
+    if (out.items.len == 0) try out.append(arena, '/');
+    return try out.toOwnedSliceSentinel(arena, 0);
+}
+
+fn fstatFd(fd: i32) ?linux.Statx {
+    var st: linux.Statx = undefined;
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &st);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return st;
+}
+
+/// Directory owned by root or us; group/other-writable only when root-owned
+/// and sticky.
+pub fn ancestorSafe(mode: u32, uid: linux.uid_t, euid: linux.uid_t) bool {
+    if (!linux.S.ISDIR(mode)) return false;
+    if (uid != 0 and uid != euid) return false;
+    if (mode & 0o022 != 0) return uid == 0 and mode & linux.S.ISVTX != 0;
+    return true;
+}
+
+const Walk = struct { info: RunDirInfo, fd: ?i32 = null };
+
+fn walkRunDir(arena: std.mem.Allocator, path: []const u8, create: bool) error{OutOfMemory}!Walk {
+    const norm = (try normalizeRunDir(arena, path)) orelse return .{ .info = .{ .state = .bad_path, .path = path } };
+    const flags: linux.O = .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    const euid = linux.geteuid();
+    const root_rc = linux.open("/", flags, 0);
+    if (linux.errno(root_rc) != .SUCCESS) return .{ .info = .{ .state = .parent_unwritable, .path = norm } };
+    var fd: i32 = @intCast(root_rc);
+    var name_buf: [256]u8 = undefined;
+    var it = std.mem.tokenizeScalar(u8, norm, '/');
+    while (it.next()) |comp| {
+        // `fd` is an ancestor of the target.
+        const ast = fstatFd(fd) orelse {
+            _ = linux.close(fd);
+            return .{ .info = .{ .state = .parent_unwritable, .path = norm } };
+        };
+        if (!ancestorSafe(ast.mode, ast.uid, euid)) {
+            _ = linux.close(fd);
+            return .{ .info = .{ .state = .unsafe_ancestor, .mode = ast.mode & 0o7777, .path = norm } };
+        }
+        const cz = std.fmt.bufPrintSentinel(&name_buf, "{s}", .{comp}, 0) catch {
+            _ = linux.close(fd);
+            return .{ .info = .{ .state = .bad_path, .path = norm } };
+        };
+        var rc = linux.openat(fd, cz, flags, 0);
+        if (linux.errno(rc) == .NOENT) {
+            if (!create) {
+                const can = linux.errno(linux.faccessat(fd, ".", sys.W_OK | sys.X_OK, 0)) == .SUCCESS;
+                _ = linux.close(fd);
+                return .{ .info = .{ .state = if (can) .creatable else .parent_unwritable, .path = norm } };
+            }
+            const e = linux.errno(linux.mkdirat(fd, cz, 0o700));
+            if (e != .SUCCESS and e != .EXIST) {
+                _ = linux.close(fd);
+                return .{ .info = .{ .state = .parent_unwritable, .path = norm } };
+            }
+            rc = linux.openat(fd, cz, flags, 0);
+        }
+        _ = linux.close(fd);
+        switch (linux.errno(rc)) {
+            .SUCCESS => fd = @intCast(rc),
+            .LOOP, .NOTDIR => return .{ .info = .{ .state = .not_dir, .path = norm } },
+            else => return .{ .info = .{ .state = .parent_unwritable, .path = norm } },
+        }
+    }
+    const st = fstatFd(fd) orelse {
+        _ = linux.close(fd);
+        return .{ .info = .{ .state = .parent_unwritable, .path = norm } };
+    };
+    const mode: u32 = st.mode & 0o7777;
+    const state: RunDirState = if (!linux.S.ISDIR(st.mode))
+        .not_dir
+    else if (st.uid != euid)
+        .not_owned
+    else if (mode & 0o777 != 0o700)
+        .bad_mode
+    else
+        .ok;
+    if (state != .ok) {
+        _ = linux.close(fd);
+        return .{ .info = .{ .state = state, .mode = mode, .path = norm } };
+    }
+    return .{ .info = .{ .state = .ok, .mode = mode, .path = norm }, .fd = fd };
+}
+
 /// Inspect the run dir without changing anything.
+pub fn inspectRunDir(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!RunDirInfo {
+    const w = try walkRunDir(arena, path, false);
+    if (w.fd) |fd| _ = linux.close(fd);
+    return w.info;
+}
+
 pub fn checkRunDir(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}!RunDirState {
-    const z = try arena.dupeZ(u8, path);
-    if (sys.statPath(z, true)) |st| {
-        if (!linux.S.ISDIR(st.mode)) return .not_dir;
-        if (st.uid != linux.geteuid()) return .not_owned;
-        if (st.mode & 0o077 != 0) return .bad_mode;
-        return .ok;
-    }
-    const anc = try nearestExisting(arena, path);
-    return if (sys.canAccess(anc, sys.W_OK)) .creatable else .parent_unwritable;
+    return (try inspectRunDir(arena, path)).state;
 }
 
-pub const RunDirError = error{ OutOfMemory, RunDirNotDir, RunDirNotOwned, RunDirBadMode, RunDirCreateFailed };
+pub const RunDirError = error{ OutOfMemory, RunDirNotDir, RunDirNotOwned, RunDirBadMode, RunDirCreateFailed, RunDirBadPath, RunDirUnsafeAncestor };
 
-/// Create the run dir (and missing parents) with mode 0700 and verify it is
-/// a real directory owned by the effective uid with no group/other access.
-/// Refuses a pre-existing dir owned by someone else (squatting in /tmp).
-pub fn ensureRunDir(arena: std.mem.Allocator, path: []const u8) RunDirError!void {
-    try mkdirP(arena, path, 0o700);
-    switch (try checkRunDir(arena, path)) {
-        .ok => {},
-        .not_dir => return error.RunDirNotDir,
-        .not_owned => return error.RunDirNotOwned,
-        .bad_mode => return error.RunDirBadMode,
-        .creatable, .parent_unwritable => return error.RunDirCreateFailed,
-    }
-}
-
-/// mkdir -p. Existing components are left as they are.
-pub fn mkdirP(arena: std.mem.Allocator, path: []const u8, mode: u32) error{ OutOfMemory, RunDirCreateFailed }!void {
-    const z = try arena.dupeZ(u8, path);
-    var i: usize = 1;
-    while (i <= z.len) : (i += 1) {
-        if (i != z.len and z[i] != '/') continue;
-        const saved = z[i];
-        z[i] = 0;
-        const rc = linux.mkdir(z[0..i :0], mode);
-        z[i] = saved;
-        const e = linux.errno(rc);
-        if (e != .SUCCESS and e != .EXIST) return error.RunDirCreateFailed;
-    }
+/// Create the run dir (and missing parents) with mode 0700, verify it as
+/// described above, and return it held open. A pre-existing dir with the
+/// wrong owner or mode is refused, not repaired. Caller closes.
+pub fn ensureRunDir(arena: std.mem.Allocator, path: []const u8) RunDirError!RunDir {
+    const w = try walkRunDir(arena, path, true);
+    return switch (w.info.state) {
+        .ok => .{ .fd = w.fd.?, .path = try arena.dupeZ(u8, w.info.path) },
+        .not_dir => error.RunDirNotDir,
+        .not_owned => error.RunDirNotOwned,
+        .bad_mode => error.RunDirBadMode,
+        .bad_path => error.RunDirBadPath,
+        .unsafe_ancestor => error.RunDirUnsafeAncestor,
+        .creatable, .parent_unwritable => error.RunDirCreateFailed,
+    };
 }
 
 /// Nearest ancestor of `path` (or `path` itself) that exists.
@@ -282,15 +405,17 @@ test "ensureRunDir creates 0700 and refuses foreign or loose dirs" {
     const ar = a.allocator();
     const base = try std.fmt.allocPrint(ar, "/tmp/pelican-c11-ut-{d}", .{linux.getpid()});
     const dir = try std.fmt.allocPrint(ar, "{s}/nested/run", .{base});
-    defer rmTree(ar, base);
+    defer rmTree(ar, base, &.{ "/nested/run", "/nested", "/file", "" });
     try testing.expectEqual(RunDirState.creatable, try checkRunDir(ar, dir));
-    try ensureRunDir(ar, dir);
+    const rd = try ensureRunDir(ar, dir);
+    rd.close();
     try testing.expectEqual(RunDirState.ok, try checkRunDir(ar, dir));
     const st = sys.statPath(try ar.dupeZ(u8, dir), true).?;
     try testing.expectEqual(@as(u16, 0o700), st.mode & 0o777);
-    // Loosen mode: refused.
+    // Loosen mode: refused, real mode reported.
     _ = linux.chmod(try ar.dupeZ(u8, dir), 0o755);
     try testing.expectError(error.RunDirBadMode, ensureRunDir(ar, dir));
+    try testing.expectEqual(@as(?u32, 0o755), (try inspectRunDir(ar, dir)).mode);
     // A file in the way: refused.
     const f = try std.fmt.allocPrint(ar, "{s}/file", .{base});
     const fd = linux.open(try ar.dupeZ(u8, f), .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
@@ -306,9 +431,96 @@ test "ensureRunDir creates 0700 and refuses foreign or loose dirs" {
     }
 }
 
-fn rmTree(ar: std.mem.Allocator, base: []const u8) void {
-    const paths = [_][]const u8{ "/nested/run", "/nested", "/file", "" };
-    for (paths) |s| {
+test "run dir: trailing slash on a symlink, 0500, file ancestor, dotdot" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const base = try std.fmt.allocPrint(ar, "/tmp/pelican-c11-ut2-{d}", .{linux.getpid()});
+    _ = linux.mkdir(try ar.dupeZ(u8, base), 0o700);
+    defer rmTree(ar, base, &.{ "/real", "/link", "/file", "/ro", "" });
+    const real = try std.fmt.allocPrintSentinel(ar, "{s}/real", .{base}, 0);
+    const link = try std.fmt.allocPrintSentinel(ar, "{s}/link", .{base}, 0);
+    _ = linux.mkdir(real, 0o700);
+    _ = linux.symlink(real, link);
+    try testing.expectEqual(RunDirState.ok, try checkRunDir(ar, real));
+    try testing.expectEqual(RunDirState.ok, try checkRunDir(ar, try std.fmt.allocPrint(ar, "{s}//./", .{real})));
+    try testing.expectEqual(RunDirState.not_dir, try checkRunDir(ar, link));
+    try testing.expectEqual(RunDirState.not_dir, try checkRunDir(ar, try std.fmt.allocPrint(ar, "{s}/", .{link})));
+    try testing.expectEqual(RunDirState.not_dir, try checkRunDir(ar, try std.fmt.allocPrint(ar, "{s}//", .{link})));
+    try testing.expectError(error.RunDirNotDir, ensureRunDir(ar, try std.fmt.allocPrint(ar, "{s}/", .{link})));
+    try testing.expectError(error.RunDirNotDir, ensureRunDir(ar, try std.fmt.allocPrint(ar, "{s}/sub", .{link})));
+    // Owned but mode 0500: not usable, and the real mode is reported.
+    const ro = try std.fmt.allocPrintSentinel(ar, "{s}/ro", .{base}, 0);
+    _ = linux.mkdir(ro, 0o500);
+    _ = linux.chmod(ro, 0o500);
+    const ri = try inspectRunDir(ar, ro);
+    try testing.expectEqual(RunDirState.bad_mode, ri.state);
+    try testing.expectEqual(@as(?u32, 0o500), ri.mode);
+    // A writable regular file is not a usable ancestor.
+    const file = try std.fmt.allocPrintSentinel(ar, "{s}/file", .{base}, 0);
+    const fd = linux.open(file, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+    _ = linux.close(@intCast(fd));
+    try testing.expectEqual(RunDirState.not_dir, try checkRunDir(ar, try std.fmt.allocPrint(ar, "{s}/file/run", .{base})));
+    // ".." and relative paths are refused.
+    try testing.expectEqual(RunDirState.bad_path, try checkRunDir(ar, try std.fmt.allocPrint(ar, "{s}/real/../real", .{base})));
+    try testing.expectEqual(RunDirState.bad_path, try checkRunDir(ar, "relative/run"));
+    try testing.expectError(error.RunDirBadPath, ensureRunDir(ar, "run/.."));
+}
+
+test "run dir: ancestors writable by others are refused unless sticky root-owned" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const base = try std.fmt.allocPrint(ar, "/tmp/pelican-c11-ut3-{d}", .{linux.getpid()});
+    const bz = try ar.dupeZ(u8, base);
+    _ = linux.mkdir(bz, 0o700);
+    defer rmTree(ar, base, &.{ "/run", "" });
+    const run = try std.fmt.allocPrint(ar, "{s}/run", .{base});
+    _ = linux.chmod(bz, 0o777);
+    try testing.expectEqual(RunDirState.unsafe_ancestor, try checkRunDir(ar, run));
+    try testing.expectError(error.RunDirUnsafeAncestor, ensureRunDir(ar, run));
+    _ = linux.chmod(bz, 0o1777);
+    // Sticky is enough only when root owns it (as with /tmp).
+    const want: RunDirState = if (linux.geteuid() == 0) .creatable else .unsafe_ancestor;
+    try testing.expectEqual(want, try checkRunDir(ar, run));
+    _ = linux.chmod(bz, 0o755);
+    try testing.expectEqual(RunDirState.creatable, try checkRunDir(ar, run));
+    try testing.expect(ancestorSafe(linux.S.IFDIR | 0o1777, 0, 1000));
+    try testing.expect(!ancestorSafe(linux.S.IFDIR | 0o1777, 1000, 1001));
+    try testing.expect(!ancestorSafe(linux.S.IFDIR | 0o755, 1000, 1001));
+    try testing.expect(!ancestorSafe(linux.S.IFREG | 0o755, 0, 0));
+    try testing.expect(!ancestorSafe(linux.S.IFDIR | 0o775, 0, 0));
+}
+
+test "run dir: entries go into the verified dir even after a path swap" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const base = try std.fmt.allocPrint(ar, "/tmp/pelican-c11-ut4-{d}", .{linux.getpid()});
+    defer rmTree(ar, base, &.{ "/moved/run/pelican.sock", "/moved/run", "/moved", "/a/run", "/a", "" });
+    const rd = try ensureRunDir(ar, try std.fmt.allocPrint(ar, "{s}/a/run/", .{base}));
+    defer rd.close();
+    try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "{s}/a/run", .{base}), rd.path);
+    // Swap the ancestor after the check.
+    const az = try std.fmt.allocPrintSentinel(ar, "{s}/a", .{base}, 0);
+    const mz = try std.fmt.allocPrintSentinel(ar, "{s}/moved", .{base}, 0);
+    try testing.expect(linux.errno(linux.rename(az, mz)) == .SUCCESS);
+    _ = linux.mkdir(az, 0o700);
+    var buf: [128]u8 = undefined;
+    const sp = try rd.entryPath(&buf, socket_name);
+    const s = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try testing.expect(linux.errno(s) == .SUCCESS);
+    defer _ = linux.close(@intCast(s));
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = undefined };
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..sp.len], sp);
+    try testing.expect(linux.errno(linux.bind(@intCast(s), @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) == .SUCCESS);
+    try testing.expect(sys.exists(try std.fmt.allocPrintSentinel(ar, "{s}/moved/run/pelican.sock", .{base}, 0)));
+    try testing.expect(!sys.exists(try std.fmt.allocPrintSentinel(ar, "{s}/a/run", .{base}, 0)));
+}
+
+fn rmTree(ar: std.mem.Allocator, base: []const u8, rel: []const []const u8) void {
+    for (rel) |s| {
         const z = std.fmt.allocPrintSentinel(ar, "{s}{s}", .{ base, s }, 0) catch return;
         _ = linux.unlink(z);
         _ = linux.rmdir(z);

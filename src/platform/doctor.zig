@@ -157,12 +157,14 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
     }
     if (p.run_dir_state) |st| {
         const c: Check = switch (st) {
-            .ok => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (0700, ours)", .{p.run_dir}) },
+            .ok => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (mode {o:0>4}, ours)", .{ p.run_dir, p.run_dir_mode orelse 0 }) },
+            .bad_path => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} must be an absolute path without '..'", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR to an absolute path" },
+            .unsafe_ancestor => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} has an ancestor (mode {o:0>4}) that other users could write or own; the path could be swapped", .{ p.run_dir, p.run_dir_mode orelse 0 }), .hint = "use a run dir whose parents are root-owned or yours, and not group/other-writable unless sticky (like /tmp)" },
             .creatable => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (will be created 0700)", .{p.run_dir}) },
             .parent_unwritable => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} cannot be created", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR or XDG_RUNTIME_DIR to a directory you own" },
-            .not_dir => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} exists and is not a directory", .{p.run_dir}), .hint = "remove it" },
+            .not_dir => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s}: it or a component on the way is a symlink or not a directory", .{p.run_dir}), .hint = "use a path made only of real directories" },
             .not_owned => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} is owned by another user (possible squatting)", .{p.run_dir}), .hint = "remove it as root, or set PELICAN_RUN_DIR" },
-            .bad_mode => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} is accessible by group/other", .{p.run_dir}), .hint = try f(arena, "chmod 700 {s}", .{p.run_dir}) },
+            .bad_mode => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} has mode {o:0>4}; needs exactly 0700", .{ p.run_dir, p.run_dir_mode orelse 0 }), .hint = try f(arena, "chmod 700 {s}", .{p.run_dir}) },
         };
         if (c.status == .fail) usable = false;
         try l.append(arena, c);
@@ -240,6 +242,19 @@ test "report: rootless light host with hints" {
     try writeText(&w, r);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "NOT a security boundary") != null);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "✗ run dir") != null);
+
+    // An owned 0500 run dir is shown with its real mode, never as "0700".
+    p.run_dir_state = .bad_mode;
+    p.run_dir_mode = 0o500;
+    w = .fixed(&buf);
+    try writeText(&w, try buildReport(ar, p));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "mode 0500; needs exactly 0700") != null);
+    p.run_dir_state = .ok;
+    p.run_dir_mode = 0o700;
+    w = .fixed(&buf);
+    try writeText(&w, try buildReport(ar, p));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "/tmp/r (mode 0700, ours)") != null);
+    p.run_dir_state = .not_owned;
 
     w = .fixed(&buf);
     try writeJson(&w, r);

@@ -25,6 +25,8 @@ pub const resolvePaths = paths.resolvePaths;
 pub const ensureRunDir = paths.ensureRunDir;
 pub const checkRunDir = paths.checkRunDir;
 pub const RunDirState = paths.RunDirState;
+pub const RunDir = paths.RunDir;
+pub const inspectRunDir = paths.inspectRunDir;
 
 pub const Rung = probe_mod.Rung;
 pub const Probe = probe_mod.Probe;
