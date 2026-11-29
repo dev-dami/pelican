@@ -1,19 +1,56 @@
 #!/usr/bin/env bash
 # c11: `pelican doctor` as the current user and, when root, as uid 65534 via
-# setpriv. Checks the rung, the honest claim line, JSON shape and exit codes.
+# setpriv. Checks the run-dir refusals, JSON shape and exit codes, and that
+# the rung agrees with what this script observes on its own (unshare -Ur),
+# so it holds on hosts with a different userns policy.
 set -euo pipefail
 : "${PELICAN:?}"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 has() { grep -qF -- "$2" <<<"$1" || fail "expected '$2' in output of $3"; }
+hasnt() { ! grep -qF -- "$2" <<<"$1" || fail "unexpected '$2' in output of $3"; }
 
 work="$(mktemp -d /tmp/pelican-c11-e2e.XXXXXX)"
-cleanup() { rm -rf "$work"; }
+cleanup() { chmod -R u+rwx "$work" 2>/dev/null || true; rm -rf "$work"; }
 trap cleanup EXIT
 chmod 755 "$work"
 cp "$PELICAN" "$work/pelican"
 chmod 755 "$work/pelican"
 P="$work/pelican"
+
+rung_of() { sed -n 's/^isolation rung: //p' <<<"$1"; }
+json_rung() { sed -n 's/.*"rung":"\([a-z_]*\)".*/\1/p' <<<"$1" | head -n1; }
+
+# check_rung <doctor text> <doctor json> <label> [cmd prefix...]: the rung
+# must be consistent with an independent `unshare -Ur true` under the same
+# credentials.
+check_rung() {
+  local out="$1" json="$2" label="$3"; shift 3
+  local r; r="$(rung_of "$out")"
+  [[ -n "$r" && "$r" == "$(json_rung "$json")" ]] || fail "$label: text rung '$r' != json rung"
+  if command -v unshare >/dev/null; then
+    if (cd / && "$@" unshare -Ur true) >/dev/null 2>&1; then
+      has "$out" "✓ uid_map" "$label (uid_map observed working)"
+      if [[ "$r" != full ]]; then has "$out" "  - full: " "$label (why not full)"; fi
+    else
+      [[ "$r" != full ]] || fail "$label: rung full but unshare -Ur fails here"
+      has "$out" "uid_map write denied" "$label (uid_map observed denied)"
+      if [[ "$r" == light ]]; then
+        has "$out" "NO private filesystem view" "$label"
+        has "$out" "ruleset enforced" "$label (light needs enforced Landlock)"
+      fi
+      if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == 1 ]]; then
+        has "$out" "--apparmor-userns" "$label fix hint"
+      fi
+    fi
+  fi
+  case "$r" in
+    full) has "$out" "✓ pivot_root" "$label"; has "$out" "✓ seccomp" "$label"; has "$out" "shares the host kernel" "$label" ;;
+    light) has "$out" "✓ seccomp" "$label" ;;
+    limits_only) has "$out" "NOT a security boundary" "$label" ;;
+    *) fail "$label: unknown rung '$r'" ;;
+  esac
+}
 
 # Bad flag: usage exit.
 set +e; "$P" doctor --bogus >/dev/null 2>&1; rc=$?; set -e
@@ -26,20 +63,37 @@ has "$out" "isolation rung:" "doctor"
 has "$out" "usable: yes" "doctor"
 json="$("$P" doctor --json)"
 has "$json" '"usable":true' "doctor --json"
-has "$json" '"rung":"' "doctor --json"
+check_rung "$out" "$json" "doctor as $(id -u)"
+[[ $(id -u) -ne 0 ]] || has "$out" "mode: root" "root doctor"
+
+# expect_bad <run dir> <text>: doctor refuses the run dir with exit 1.
+expect_bad() {
+  local bad rc
+  set +e; bad="$(PELICAN_RUN_DIR="$1" "$P" doctor)"; rc=$?; set -e
+  [[ $rc -eq 1 ]] || fail "run dir $1: exit $rc, want 1"
+  has "$bad" "✗ run dir" "run dir $1"
+  has "$bad" "$2" "run dir $1"
+}
+mkdir -m 700 "$work/real"
+ln -s "$work/real" "$work/link"
+expect_bad "$work/link/" "symlink or not a directory"
+expect_bad "$work/link/sub" "symlink or not a directory"
+mkdir -m 500 "$work/ro"
+expect_bad "$work/ro" "mode 0500; needs exactly 0700"
+touch "$work/file"
+expect_bad "$work/file/run" "symlink or not a directory"
+expect_bad "$work/real/../real" "without '..'"
+mkdir -m 777 "$work/open"
+chmod 777 "$work/open"
+expect_bad "$work/open/run" "other users could write"
+ok="$(PELICAN_RUN_DIR="$work/real/" "$P" doctor)" || fail "real run dir refused"
+has "$ok" "$work/real (mode 0700, ours)" "real run dir"
 
 if [[ $(id -u) -eq 0 ]]; then
-  has "$out" "mode: root" "root doctor"
-  has "$out" "isolation rung: full" "root doctor"
-  has "$out" "shares the host kernel" "root doctor"
-
-  # A run dir owned by someone else is refused: exit 1 with a ✗ line.
+  # A run dir owned by someone else is refused.
   mkdir -m 700 "$work/foreign"
   chown 65534:65534 "$work/foreign"
-  set +e; bad="$(PELICAN_RUN_DIR="$work/foreign" "$P" doctor)"; rc=$?; set -e
-  [[ $rc -eq 1 ]] || fail "foreign run dir exit $rc, want 1"
-  has "$bad" "✗ run dir" "foreign run dir"
-  has "$bad" "owned by another user" "foreign run dir"
+  expect_bad "$work/foreign" "owned by another user"
 
   if command -v setpriv >/dev/null; then
     asnobody() { setpriv --reuid 65534 --regid 65534 --clear-groups "$@"; }
@@ -50,18 +104,10 @@ if [[ $(id -u) -eq 0 ]]; then
     has "$nb" "/tmp/pelican-65534" "65534 doctor run dir fallback"
     # Clean environment, no HOME at all.
     nb2="$(cd / && asnobody env -i "$P" doctor)" || fail "doctor as 65534 (env -i) exited $?"
+    nbj="$(cd / && asnobody env -i "$P" doctor --json)"
     has "$nb2" "mode: rootless" "65534 env -i doctor"
-    [[ "$nb2" != "$out" ]] || fail "root and 65534 output identical"
-    restrict="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)"
-    if [[ "$restrict" == 1 ]]; then
-      has "$nb2" "isolation rung: light" "65534 doctor on AppArmor-restricted host"
-      has "$nb2" "NO private filesystem view" "65534 doctor"
-      has "$nb2" "uid_map write denied" "65534 doctor"
-      has "$nb2" "--apparmor-userns" "65534 doctor fix hint"
-      nbj="$(cd / && asnobody env -i "$P" doctor --json)"
-      has "$nbj" '"rung":"light"' "65534 doctor --json"
-      has "$nbj" '"userns_uid_map":false' "65534 doctor --json"
-    fi
+    hasnt "$nb2" "mode: root " "65534 env -i doctor"
+    check_rung "$nb2" "$nbj" "doctor as 65534" asnobody env -i
   fi
 fi
 echo "t_c11_doctor: ok"
