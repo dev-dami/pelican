@@ -23,14 +23,13 @@ pub const Group = struct {
 
 pub const Error = error{ NoBase, CgroupFailed, OutOfMemory, BadName };
 
-/// The base to create `pelican` under: an explicit override (tests,
-/// PELICAN_CGROUP_BASE) or whatever c2 finds.
+/// The base to create `pelican` under: the explicit override (tests,
+/// PELICAN_CGROUP_BASE). Integration: swap this file to c2's
+/// cgroup.probe/setup/Tree API; until then no override = no cgroup.
 pub fn findBase(a: std.mem.Allocator, io: std.Io, override: ?[]const u8) Error![]const u8 {
-    if (override) |o| return o;
-    return cgroup.findBase(a, io) catch |e| switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.NoBase,
-    };
+    _ = a;
+    _ = io;
+    return override orelse error.NoBase;
 }
 
 fn writeFile(a: std.mem.Allocator, dir: []const u8, name: []const u8, data: []const u8) Error!void {

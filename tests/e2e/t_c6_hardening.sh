@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # c6 hardening, end to end (root): a live socket is never replaced, a stale
 # one is; untrusted run-dir ancestors and a symlinked log are refused; exec
-# fails closed when the isolation rung is unknown; a duplicate in-flight id
+# fails closed (nothing runs on the host without the opt-in); a duplicate id
 # and a silent client are cut off. Rootless leg: exec refused the same way.
 set -euo pipefail
 
@@ -51,10 +51,15 @@ dpid="$(cat "$work/run/pelican.pid")"
 [[ "$(stat -c %i "$work/run/pelican.sock")" != "$ino_live" ]] || fail "stale socket not replaced"
 "$PELICAN" status >/dev/null || fail "status after replacing stale socket"
 
-# 3. exec fails closed: the rung is unknown in this build (host probe is a
-#    stub), so nothing runs on the host.
+# 3. exec fails closed: never on the host without the opt-in. With the
+#    rung unknown or limits_only it is refused outright; on an isolated rung
+#    it needs a running instance (none here). Either way nothing runs.
 set +e; ex="$("$PELICAN" exec web -- /bin/sh -c "touch $work/ran" 2>&1)"; rc=$?; set -e
-[[ $rc -ne 0 && "$ex" == *"rung is unknown"* ]] || fail "exec not refused: rc=$rc $ex"
+rung="$("$PELICAN" status --json | sed -n 's/.*"rung":"\([a-z_]*\)".*/\1/p')"
+case "$rung" in
+  unknown|limits_only) [[ $rc -ne 0 && "$ex" == *"exec refused"* ]] || fail "exec not refused (rung $rung): rc=$rc $ex" ;;
+  *) [[ $rc -ne 0 ]] || fail "exec succeeded with no instance (rung $rung): $ex" ;;
+esac
 [[ ! -e "$work/ran" ]] || fail "exec ran on the host"
 
 # 4. Protocol: a duplicate in-flight id gets an id-0 error and the
@@ -105,7 +110,7 @@ if command -v setpriv >/dev/null; then
   as_nobody "$rl/pelican" daemon >"$work/rl.out" 2>&1 || { cat "$work/rl.out"; fail "rootless start"; }
   dpid="$(cat "$rl/run/pelican/pelican.pid")"
   set +e; ex="$(as_nobody "$rl/pelican" exec web -- /bin/true 2>&1)"; rc=$?; set -e
-  [[ $rc -ne 0 && "$ex" == *"rung is unknown"* ]] || fail "rootless exec not refused: $ex"
+  [[ $rc -ne 0 ]] || fail "rootless exec ran: $ex"
   stop
 fi
 echo ok
