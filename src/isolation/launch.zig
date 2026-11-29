@@ -1249,7 +1249,8 @@ test "closed stdio slots: supplied fds are not clobbered and setup errors still 
         const frc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o600);
         if (!sys.ok(frc)) linux.exit_group(22);
         const file: fd_t = @intCast(frc);
-        defer _ = linux.unlinkat(linux.AT.FDCWD, path, 0);
+        // exit_group skips defers: unlink now, the fd keeps the file.
+        _ = linux.unlinkat(linux.AT.FDCWD, path, 0);
         const c = launch(a, .{
             .rung = .limits_only,
             .argv = &.{ "/bin/sh", "-c", "echo out; echo err >&2" },
