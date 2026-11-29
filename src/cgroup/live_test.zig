@@ -6,10 +6,13 @@
 //!
 //! Child-process hygiene: every helper is started through `Helper`, which
 //! moves it into its test cgroup BEFORE it can fork (it blocks on a stdin
-//! read until the move is done), runs it in its own process group, and puts
-//! a per-test marker in every helper's argv. `Helper.stop` (always run via
-//! defer) writes cgroup.kill on the group, SIGKILLs the process group and
-//! reaps the child. Nothing is ever moved into the caller's cgroup.
+//! gate until the move is done; EOF or anything but the go word makes it
+//! exit without running its payload), runs it in its own process group,
+//! and puts a per-test, per-run marker in every helper's argv. Loops in
+//! helper scripts are bounded by `alive` (hard lifetime). `Helper.stop`
+//! (always run via defer) writes cgroup.kill on the group, SIGKILLs the
+//! process group and reaps the child. Nothing is ever moved into the
+//! caller's cgroup.
 const std = @import("std");
 const linux = std.os.linux;
 const cg = @import("root.zig");
@@ -57,9 +60,25 @@ fn cleanupTree(t: *cg.Tree) void {
     t.deinit();
 }
 
-/// "pelican-c2-<tag>-<pid>": unique per test and per run.
+/// "pelican-c2-<tag>-<run>": unique per test and per run. <run> is
+/// $PELICAN_C2_RUN_ID (the e2e scopes its survivor scan to it), else the pid.
 fn marker(buf: []u8, comptime tag: []const u8) []const u8 {
+    if (std.testing.environ.getPosix("PELICAN_C2_RUN_ID")) |r|
+        return std.fmt.bufPrint(buf, "pelican-c2-" ++ tag ++ "-{s}", .{r}) catch unreachable;
     return std.fmt.bufPrint(buf, "pelican-c2-" ++ tag ++ "-{d}", .{linux.getpid()}) catch unreachable;
+}
+
+/// Seconds any helper loop may run (`alive`), whatever the test does.
+const helper_lifetime_s = 60;
+const gate_word = "go";
+
+/// The helper script: wait for the gate word on stdin (EOF or anything
+/// else exits 1 before the payload runs), then run `body`. `s N` sleeps N
+/// seconds as a process whose argv[0] is the marker ($0); `alive` is true
+/// for the first `lifetime_s` seconds of the helper, to bound loops.
+fn gateScript(buf: []u8, lifetime_s: u32, body: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "IFS= read -r g || exit 1; [ \"$g\" = " ++ gate_word ++
+        " ] || exit 1; alive() {{ [ $SECONDS -lt {d} ]; }}; s() {{ exec -a \"$0\" sleep \"$@\"; }}; {s}", .{ lifetime_s, body });
 }
 
 const Helper = struct {
@@ -73,7 +92,7 @@ const Helper = struct {
     /// `pgrep -f <marker>`.
     fn start(io: std.Io, g: cg.Group, mark: []const u8, script: []const u8) !Helper {
         var sb: [1024]u8 = undefined;
-        const full = try std.fmt.bufPrint(&sb, "read -r _; s() {{ exec -a \"$0\" sleep \"$@\"; }}; {s}", .{script});
+        const full = try gateScript(&sb, helper_lifetime_s, script);
         var child = try std.process.spawn(io, .{
             .argv = &.{ "bash", "-c", full, mark },
             .stdin = .pipe,
@@ -92,7 +111,7 @@ const Helper = struct {
         var in = child.stdin.?;
         child.stdin = null;
         defer in.close(io);
-        try in.writeStreamingAll(io, "\n");
+        try in.writeStreamingAll(io, gate_word ++ "\n");
         return .{ .child = child, .gfd = gfd };
     }
 
@@ -151,11 +170,16 @@ fn countMarker(mark: []const u8) usize {
 }
 
 /// Poll until no process carries `mark` (killed helpers may take a moment
-/// to be reaped by init).
+/// to be reaped by init). A process inside execve can briefly show an empty
+/// cmdline, so 0 must hold on several reads in a row.
 fn expectNoSurvivor(mark: []const u8) !void {
     var i: u32 = 0;
-    while (countMarker(mark) != 0 and i < 200) : (i += 1) cg.fs.sleepMs(10);
-    try std.testing.expectEqual(@as(usize, 0), countMarker(mark));
+    var zeros: u32 = 0;
+    while (zeros < 3 and i < 400) : (i += 1) {
+        if (countMarker(mark) == 0) zeros += 1 else zeros = 0;
+        cg.fs.sleepMs(10);
+    }
+    try std.testing.expect(zeros >= 3);
 }
 
 test "live root: tree, host limits, instance limits, move, freeze, remove" {
@@ -458,7 +482,7 @@ test "live root: teardown without cgroup.kill kills a forking group and removes 
     defer sub.close();
     var mb: [64]u8 = undefined;
     const mark = marker(&mb, "nokill");
-    var h = try Helper.start(io, sub, mark, "while :; do (s 30) & sleep 0.01; done");
+    var h = try Helper.start(io, sub, mark, "while alive; do (s 30) & sleep 0.01; done");
     defer h.stop(io);
     cg.fs.sleepMs(300);
     try std.testing.expect(countMarker(mark) > 3);
@@ -507,7 +531,7 @@ test "live root: freeze timeout thaws the group and returns Timeout" {
 
 /// Starts helpers in `g`, then fails on purpose, as a test body would.
 fn startThenFail(io: std.Io, g: cg.Group, mark: []const u8) !void {
-    var h = try Helper.start(io, g, mark, "for i in 1 2 3 4; do (s 30) & done; (while :; do :; done) & wait");
+    var h = try Helper.start(io, g, mark, "for i in 1 2 3 4; do (s 30) & done; (while alive; do :; done) & wait");
     defer h.stop(io);
     var i: u32 = 0;
     while (countMarker(mark) < 6 and i < 200) : (i += 1) cg.fs.sleepMs(10);
@@ -585,7 +609,11 @@ test "live root: setup refuses an existing cgroup it does not own" {
     var forged = fg;
     forged.owned = true; // still no held parent/leaf
     try std.testing.expectError(error.NotOwned, cg.removeWait(forged, 1000));
-    try std.testing.expectEqual(@as(usize, 1), countMarker(mark));
+    // Still alive in its own group (judged by cgroup membership: a marker
+    // count can read 0 while the helper is inside execve).
+    const left = try cg.procs(fg, &pb);
+    try std.testing.expectEqual(@as(usize, 1), left.len);
+    try std.testing.expectEqual(h.pid(), left[0]);
     h.stop(io);
     try expectNoSurvivor(mark);
     done("setup-refuses-foreign-cgroup");
@@ -642,6 +670,262 @@ test "live root: bad input is an error, not a panic" {
     done("bad-input-is-an-error-not-a-panic");
 }
 
+fn flagExists(p: [:0]const u8) bool {
+    return linux.errno(linux.faccessat(linux.AT.FDCWD, p, linux.F_OK, 0)) == .SUCCESS;
+}
+
+/// Spawn the gate script in its own process group (no cgroup needed).
+fn spawnGated(io: std.Io, full: []const u8, mark: []const u8) !std.process.Child {
+    return std.process.spawn(io, .{
+        .argv = &.{ "bash", "-c", full, mark },
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+}
+
+fn killGroupOf(io: std.Io, child: *std.process.Child) void {
+    if (child.id) |p| {
+        _ = linux.kill(-p, .KILL);
+        child.kill(io);
+    }
+}
+
+test "helper gate: EOF or a wrong word never runs the payload" {
+    const io = std.testing.io;
+    var fb: [96]u8 = undefined;
+    const flag = std.fmt.bufPrintZ(&fb, "/tmp/pelican-c2-gate-{d}", .{linux.getpid()}) catch unreachable;
+    defer _ = linux.unlink(flag);
+    var bb: [160]u8 = undefined;
+    const body = try std.fmt.bufPrint(&bb, "touch {s}", .{flag});
+    var sb: [1024]u8 = undefined;
+    const full = try gateScript(&sb, 5, body);
+    var mb: [64]u8 = undefined;
+    const mark = marker(&mb, "gate");
+    for ([_][]const u8{ "", "nope\n", gate_word ++ "\n" }) |input| {
+        var child = try spawnGated(io, full, mark);
+        defer killGroupOf(io, &child);
+        var in = child.stdin.?;
+        child.stdin = null;
+        if (input.len > 0) try in.writeStreamingAll(io, input);
+        in.close(io);
+        const term = try child.wait(io);
+        child.id = null;
+        const ran = input.len > 0 and std.mem.eql(u8, input, gate_word ++ "\n");
+        try std.testing.expect(term == .exited);
+        try std.testing.expectEqual(@as(u8, if (ran) 0 else 1), term.exited);
+        try std.testing.expectEqual(ran, flagExists(flag));
+    }
+}
+
+test "helper gate: loops stop at the hard lifetime" {
+    const io = std.testing.io;
+    var sb: [1024]u8 = undefined;
+    const full = try gateScript(&sb, 1, "while alive; do :; done");
+    var mb: [64]u8 = undefined;
+    const mark = marker(&mb, "life");
+    var child = try spawnGated(io, full, mark);
+    defer killGroupOf(io, &child);
+    var in = child.stdin.?;
+    child.stdin = null;
+    try in.writeStreamingAll(io, gate_word ++ "\n");
+    in.close(io);
+    const pid = child.id.?;
+    const start = cg.fs.nowMs();
+    var status: u32 = 0;
+    while (true) {
+        const r = linux.wait4(pid, &status, linux.W.NOHANG, null);
+        if (linux.errno(r) == .SUCCESS and r == @as(usize, @intCast(pid))) break;
+        // SECONDS counts whole seconds, so the loop may run up to ~2s.
+        if (cg.fs.nowMs() - start > 6000) return error.TestUnexpectedResult; // defer kills it
+        cg.fs.sleepMs(20);
+    }
+    child.id = null;
+    try std.testing.expect(linux.W.IFEXITED(status));
+    try expectNoSurvivor(mark);
+}
+
+test "live root: kill fallback runs only after a confirmed freeze" {
+    var base = try rootOrSkip();
+    defer base.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var t = try cg.setup(a, base, .{});
+    defer cleanupTree(&t);
+    var g = try t.createInstance(a, "unconf");
+    defer g.close();
+    var mb: [64]u8 = undefined;
+    const mark = marker(&mb, "unconf");
+    var h = try Helper.start(io, g, mark, "for i in 1 2 3; do (s 30) & done; wait");
+    defer h.stop(io);
+    var pb: [16]linux.pid_t = undefined;
+    var i: u32 = 0;
+    while ((try cg.procs(g, &pb)).len < 4 and i < 300) : (i += 1) cg.fs.sleepMs(10);
+    try std.testing.expectEqual(@as(usize, 4), (try cg.procs(g, &pb)).len);
+    // The freeze is never confirmed: no pid may be signalled, and the
+    // freeze is undone.
+    const W = struct {
+        fn never(_: i32, _: u64) cg.Error!void {
+            return error.Timeout;
+        }
+    };
+    try std.testing.expectError(error.Timeout, cg.removeWaitWith(g, 200, .{ .use_cgroup_kill = false, .wait_frozen = W.never }));
+    try std.testing.expect(cg.fs.exists(t.base.fd, "i-unconf"));
+    try expectFile(g, "cgroup.freeze", "0");
+    cg.fs.sleepMs(50);
+    try std.testing.expectEqual(@as(usize, 4), (try cg.procs(g, &pb)).len);
+    // With a confirmed freeze the fallback kills and removes.
+    try cg.removeWaitWith(g, 5000, .{ .use_cgroup_kill = false });
+    try std.testing.expect(!cg.fs.exists(t.base.fd, "i-unconf"));
+    _ = try h.wait(io);
+    try expectNoSurvivor(mark);
+    done("kill-fallback-needs-confirmed-freeze");
+}
+
+test "live root: setup failure closes each fd exactly once" {
+    var base = try rootOrSkip();
+    defer base.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const fds0 = cg.fs.countOpenFds();
+    const bad0 = cg.fs.bad_closes.load(.monotonic);
+    // cpu.weight 0 passes the controller check and fails in setHostLimits,
+    // after every fd of the tree is open.
+    try std.testing.expectError(error.InvalidArgument, cg.setup(a, base, .{ .cpu_weight = 0 }));
+    try std.testing.expectEqual(fds0, cg.fs.countOpenFds());
+    try std.testing.expectEqual(bad0, cg.fs.bad_closes.load(.monotonic));
+    var t = try cg.setup(a, base, .{});
+    defer cleanupTree(&t);
+    done("setup-failure-closes-fds-once");
+}
+
+test "live root: freeze refuses the caller's own subtree and writes nothing" {
+    var base = try rootOrSkip();
+    defer base.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var t = try cg.setup(a, base, .{});
+    defer cleanupTree(&t);
+    var g = try t.createInstance(a, "selffrz");
+    defer g.close();
+    const W = struct {
+        fn never(_: i32, _: u64) cg.Error!void {
+            return error.Timeout;
+        }
+    };
+    var sb: [512]u8 = undefined;
+    const inside = try std.fmt.bufPrint(&sb, "{s}/inner", .{g.rel()});
+    try std.testing.expectError(error.Busy, cg.freezeAs(g, 100, W.never, g.rel()));
+    try std.testing.expectError(error.Busy, cg.freezeAs(g, 100, W.never, inside));
+    try std.testing.expectError(error.Busy, cg.freezeAs(t.base, 100, W.never, inside));
+    try expectFile(g, "cgroup.freeze", "0");
+    try expectFile(t.base, "cgroup.freeze", "0");
+    done("freeze-refuses-own-subtree");
+}
+
+/// Kill everything in `parent_fd`/`leaf` and remove it depth-first (test
+/// cleanup of groups this test created).
+fn killAndRemove(parent_fd: i32, leaf: []const u8) void {
+    const fd = cg.fs.openDir(parent_fd, leaf) catch return;
+    cg.fs.write(fd, "cgroup.kill", "1") catch {};
+    const C = struct {
+        fn each(dfd: i32, child: []const u8) cg.fs.Error!void {
+            killAndRemove(dfd, child);
+        }
+    };
+    cg.fs.eachSubdir(fd, fd, C.each) catch {};
+    cg.fs.close(fd);
+    var i: u32 = 0;
+    while (i < 200) : (i += 1) {
+        cg.fs.rmdirAt(parent_fd, leaf) catch |e| switch (e) {
+            error.NotFound => return,
+            else => {
+                cg.fs.sleepMs(10);
+                continue;
+            },
+        };
+        return;
+    }
+}
+
+test "live root: rootless layout: exclusive management subtree, a marker alone never adopts" {
+    var base0 = try rootOrSkip();
+    base0.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    // A stand-in for the delegated cgroup, made by this run.
+    const deleg = try std.fmt.allocPrint(a, "{s}-deleg", .{testRoot()});
+    const parent = std.fs.path.dirname(deleg).?;
+    const pfd = if (std.mem.eql(u8, parent, mount)) try cg.openMount(mount) else (try cg.openGroup(a, mount, parent)).fd;
+    defer cg.fs.close(pfd);
+    const leaf = std.fs.path.basename(deleg);
+    try std.testing.expect(try cg.fs.mkdirAt(pfd, leaf));
+    defer killAndRemove(pfd, leaf);
+    var dg = try cg.openGroup(a, mount, deleg);
+    defer dg.close();
+
+    var b: cg.Base = .{ .path = deleg, .mode = .delegated, .mount = mount, .dir_fd = try cg.fs.dup(dg.fd) };
+    defer b.deinit();
+    var t = try cg.setup(a, b, .{ .memory_max = 256 * MiB });
+    defer t.deinit();
+    try std.testing.expect(std.mem.endsWith(u8, t.base.path, "-deleg/" ++ cg.managed_child));
+    try std.testing.expect(std.mem.endsWith(u8, t.runtime.path, "-deleg/" ++ cg.managed_child ++ "/runtime"));
+    // The host budget is enforceable on the management subtree.
+    try expectFile(t.base, "memory.max", "268435456");
+
+    // A sibling forged by anyone who can write the delegated cgroup, with
+    // the user.* (and even the trusted.*) marker, is never adopted.
+    _ = try cg.fs.mkdirAt(t.base.fd, "i-forged");
+    const ff = try cg.fs.openDir(t.base.fd, "i-forged");
+    try cg.fs.setXattrCreate(ff, cg.owner_xattr_user, cg.owner_value);
+    try cg.fs.setXattrCreate(ff, cg.owner_xattr, cg.owner_value);
+    cg.fs.close(ff);
+    try std.testing.expectError(error.NotOwned, t.createInstance(a, "forged"));
+    try cg.fs.rmdirAt(t.base.fd, "i-forged");
+
+    // What this tree created, it may adopt again.
+    var g = try t.createInstance(a, "mine");
+    defer g.close();
+    var g2 = try t.createInstance(a, "mine");
+    g2.close();
+
+    var mb: [64]u8 = undefined;
+    const mark = marker(&mb, "deleg");
+    var h = try Helper.start(io, g, mark, "s 30");
+    defer h.stop(io);
+    // Peer check helper: inside the tree, not in runtime; we are outside.
+    try std.testing.expect(try cg.pidInSubtree(.{ .pid = h.pid() }, t.base));
+    try std.testing.expect(try cg.pidInSubtree(.{ .pid = h.pid() }, g));
+    try std.testing.expect(!try cg.pidInSubtree(.{ .pid = h.pid() }, t.runtime));
+    try std.testing.expect(!try cg.pidInSubtree(.{ .pid = linux.getpid() }, t.base));
+
+    // A populated subtree (a second setup, e.g. a restart) is not taken over.
+    var b2: cg.Base = .{ .path = deleg, .mode = .delegated, .mount = mount, .dir_fd = try cg.fs.dup(dg.fd) };
+    defer b2.deinit();
+    try std.testing.expectError(error.NotOwned, cg.setup(a, b2, .{}));
+    try std.testing.expect(cg.fs.exists(t.base.fd, "i-mine"));
+    var pb: [8]linux.pid_t = undefined;
+    try std.testing.expectEqual(@as(usize, 1), (try cg.procs(g, &pb)).len);
+
+    // Once empty, the stale subtree is removed and made afresh, not adopted.
+    try t.removeInstance(g, 5000);
+    _ = try h.wait(io);
+    const old = try cg.fs.ident(t.base.fd, "");
+    var t3 = try cg.setup(a, b2, .{});
+    defer t3.deinit();
+    try std.testing.expect(!cg.fs.sameIdent(old, try cg.fs.ident(t3.base.fd, "")));
+    try std.testing.expect(!cg.fs.exists(t3.base.fd, "i-mine"));
+    try expectNoSurvivor(mark);
+    done("rootless-layout-exclusive-subtree");
+}
+
 test "live rootless: delegated cgroup from /proc/self/cgroup" {
     if (std.testing.environ.getPosix("PELICAN_C2_ROOTLESS") == null) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -655,32 +939,33 @@ test "live rootless: delegated cgroup from /proc/self/cgroup" {
     }
     defer p.available.deinit();
     try std.testing.expectEqual(cg.Mode.delegated, p.available.mode);
-    // The host budget lives in the base's own memory.max, which systemd
-    // keeps for itself under Delegate=yes: asking for it must fail loudly.
-    var t = cg.setup(a, p.available, .{ .memory_max = 256 * MiB }) catch |e| switch (e) {
-        error.ControllerUnavailable => blk: {
-            std.debug.print("rootless host limit refused: ControllerUnavailable\n", .{});
-            break :blk try cg.setup(a, p.available, .{});
-        },
-        else => return e,
-    };
+    // The host budget lives in the management subtree's memory.max, which
+    // we own once the delegated cgroup enables memory for its children.
+    var t = try cg.setup(a, p.available, .{ .memory_max = 256 * MiB });
     defer t.deinit();
+    try expectFile(t.base, "memory.max", "268435456");
+    try std.testing.expect(std.mem.endsWith(u8, t.base.path, "/" ++ cg.managed_child));
     try std.testing.expectError(error.Unsupported, t.destroy(1000));
-    // We moved ourselves into runtime.
+    // We moved ourselves into <delegated>/pelican/runtime.
     var b: [4096]u8 = undefined;
     const pfd = try cg.fs.openAbsDir("/proc/self");
     defer cg.fs.close(pfd);
     const self = cg.parse.selfCgroupV2(try cg.fs.read(pfd, "cgroup", &b)).?;
-    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, self, "\n"), "/runtime"));
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, self, "\n"), "/" ++ cg.managed_child ++ "/runtime"));
+    try std.testing.expect(try cg.pidInSubtree(.{ .pid = linux.getpid() }, t.runtime));
 
     var g = try t.createInstance(a, "rl1");
     defer g.close();
-    // user.* marker, so a restart can re-adopt it; an unmarked squatter not.
+    // user.* marker is informational; this tree may adopt what it made.
     var xb: [32]u8 = undefined;
     try std.testing.expectEqualStrings(cg.owner_value, try cg.fs.getXattr(g.fd, cg.owner_xattr_user, &xb));
     var again = try t.createInstance(a, "rl1");
     again.close();
+    // A squatter forged with our user.* marker is refused.
     _ = try cg.fs.mkdirAt(t.base.fd, "i-squat");
+    const sq = try cg.fs.openDir(t.base.fd, "i-squat");
+    cg.fs.setXattrCreate(sq, cg.owner_xattr_user, cg.owner_value) catch {};
+    cg.fs.close(sq);
     try std.testing.expectError(error.NotOwned, t.createInstance(a, "squat"));
     try cg.fs.rmdirAt(t.base.fd, "i-squat");
 
