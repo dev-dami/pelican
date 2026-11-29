@@ -115,8 +115,9 @@ const Fake = struct {
         _ = n;
         return .{ .ok = @tagName(op) };
     }
-    fn emit(p: *anyopaque, a: std.mem.Allocator, t: []const u8, s: []const u8, pl: ?std.json.Value) be.Outcome(be.EmitResult) {
+    fn emit(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, t: []const u8, s: []const u8, pl: ?std.json.Value) be.Outcome(be.EmitResult) {
         _ = a;
+        _ = caller;
         _ = t;
         _ = pl;
         const self = me(p);
@@ -344,7 +345,7 @@ test "in-process daemon: handshake, ping, list, emit, await, exec, errors" {
     try aw.int(wa, "timeout_ms", 5000);
     const await_id = try w.send(.await, aw.value());
     _ = try w.call(.ping, null); // ensures the await is registered first
-    for ([_][]const u8{ "review.failed", "other.topic", "review.passed" }) |t| {
+    for ([_][]const u8{ "review.flagged", "other.topic", "review.passed" }) |t| {
         var em = c.obj();
         try em.str(a, "topic", t);
         try em.put(a, "payload", .{ .integer = 7 });
@@ -352,7 +353,7 @@ test "in-process daemon: handshake, ping, list, emit, await, exec, errors" {
         try testing.expect(protocol.getU64(er.result, "seq").? > 100);
     }
     const e1 = try w.recv();
-    try testing.expectEqualStrings("review.failed", e1.event.topic);
+    try testing.expectEqualStrings("review.flagged", e1.event.topic);
     try testing.expectEqual(await_id, e1.event.id);
     try testing.expectEqual(@as(i64, 7), e1.event.payload.?.integer);
     const e2 = try w.recv();
@@ -740,7 +741,7 @@ test "in-process daemon: a peer inside the instance cgroup tree is refused" {
     defer c.close();
     const r = (try c.recv()).response;
     try testing.expectEqual(@as(u64, 0), r.id);
-    try testing.expect(denied(r));
+    try testing.expectEqualStrings(protocol.code.peer_rejected, r.@"error".?.code);
     try testing.expect(std.mem.indexOf(u8, r.@"error".?.message, "sandboxed") != null);
     try testing.expectError(error.Closed, c.recv());
 }

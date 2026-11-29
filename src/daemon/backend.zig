@@ -48,6 +48,9 @@ pub const InstanceRow = struct {
     memory_max: u64 = 0,
     /// Wall-clock ms; 0 = never.
     last_active_ms: i64 = 0,
+    /// Isolation the launch asked for but did not get (Child.reduced), as
+    /// an actionable warning; empty = none.
+    warning: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -59,6 +62,9 @@ pub const SpawnSpec = struct {
     /// Who asked (SO_PEERCRED); a host process (limits_only) needs root or
     /// the daemon user, like exec. null = internal (tests, replay).
     caller: ?Caller = null,
+    /// Internal (actions): the program's stdin, e.g. an action payload;
+    /// not taken over (the backend dups it if it must keep it). -1 = none.
+    stdin_fd: i32 = -1,
 };
 
 /// The socket peer behind a request (SO_PEERCRED).
@@ -71,6 +77,9 @@ pub const ExecHandle = struct {
     stderr_fd: i32 = -1,
     /// pidfd of the process; readable when it exits.
     pidfd: i32,
+    /// Reduced isolation of this exec (Child.reduced), reported in the
+    /// final result; empty = none. Copied by the server.
+    warning: []const u8 = "",
 };
 
 pub const ReadResult = struct {
@@ -113,6 +122,9 @@ pub const Event = struct {
     /// 0 = the server assigns one.
     seq: u64 = 0,
     payload: ?std.json.Value = null,
+    /// Who may await it besides admins: the owner uid of the instance it
+    /// is about. null = admins only.
+    owner: ?u32 = null,
 };
 
 pub const Backend = struct {
@@ -127,7 +139,10 @@ pub const Backend = struct {
         read: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) Outcome(ReadResult),
         write: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) Outcome(u64),
         lifecycle: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: Lifecycle) Outcome([]const u8),
-        emit: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, topic: []const u8, source: []const u8, payload: ?std.json.Value) Outcome(EmitResult),
+        /// A client event. `caller` is the publisher: actions it triggers
+        /// may only act on instances the caller may touch, and topics about
+        /// an existing instance (`<id>.*`) are refused (server-only).
+        emit: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, topic: []const u8, source: []const u8, payload: ?std.json.Value) Outcome(EmitResult),
         status: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome(Status),
         reload: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome(void),
         /// Governor tick; called about once a second.
@@ -161,8 +176,8 @@ pub const Backend = struct {
     pub fn lifecycle(b: Backend, a: std.mem.Allocator, n: []const u8, op: Lifecycle) Outcome([]const u8) {
         return b.vt.lifecycle(b.ptr, a, n, op);
     }
-    pub fn emit(b: Backend, a: std.mem.Allocator, t: []const u8, s: []const u8, p: ?std.json.Value) Outcome(EmitResult) {
-        return b.vt.emit(b.ptr, a, t, s, p);
+    pub fn emit(b: Backend, a: std.mem.Allocator, caller: Caller, t: []const u8, s: []const u8, p: ?std.json.Value) Outcome(EmitResult) {
+        return b.vt.emit(b.ptr, a, caller, t, s, p);
     }
     pub fn status(b: Backend, a: std.mem.Allocator) Outcome(Status) {
         return b.vt.status(b.ptr, a);
