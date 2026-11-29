@@ -101,6 +101,12 @@ pub const Info = struct {
     }
 };
 
+/// Oldest cursor a resume may start from: the current generation's or,
+/// since resolve can fall back to it, the predecessor's.
+pub fn oldestCursor(info: Info) u64 {
+    return if (info.prev) |p| @min(info.cursor, p.cursor) else info.cursor;
+}
+
 /// The generation `resolve` found intact.
 pub const Resolved = struct {
     gen: Gen,

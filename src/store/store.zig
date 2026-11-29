@@ -49,8 +49,14 @@ pub const Options = struct {
     durable_create: bool = true,
     /// Compact when the journal has this many segments (0 = never auto).
     compact_segments: u32 = 8,
-    /// Most files a checkpoint manifest may list.
+    /// Most files a checkpoint manifest may list; past it the checkpoint
+    /// commits as `incomplete` (session only).
     checkpoint_max_entries: u32 = 200_000,
+    /// Aggregate path-key bytes a checkpoint manifest may hold (RAM bound).
+    checkpoint_max_key_bytes: u64 = 64 * 1024 * 1024,
+    /// Inode budget of upper+workspace per instance (quota reports
+    /// `files_over`; checkQuota fails). 0 = off.
+    inode_max: u64 = 200_000,
 };
 
 pub const DestroyOptions = struct {
@@ -86,6 +92,8 @@ const Patch = struct {
     ts: i64 = 0,
     gen: ?u64 = null,
     cursor: ?u64 = null,
+    /// Oldest cursor a usable checkpoint may resume from.
+    keep: ?u64 = null,
 };
 
 pub const ResumeInfo = struct {
@@ -113,9 +121,14 @@ pub const ResumeInfo = struct {
 };
 
 pub const Quota = struct {
+    /// Allocated bytes (st_blocks), so sparse files cost what they occupy.
     used: u64,
     limit: u64,
     over: bool,
+    /// Inodes in upper+workspace and the budget (`Options.inode_max`).
+    files: u64 = 0,
+    files_limit: u64 = 0,
+    files_over: bool = false,
     host_used: u64,
     host_limit: u64,
     host_over: bool,
@@ -248,6 +261,7 @@ pub const Store = struct {
                 }
                 if (p.value.gen) |g| m.checkpoint_gen = g;
                 if (p.value.cursor) |c| m.event_cursor = c;
+                if (p.value.keep) |k| m.ckpt_keep_cursor = k;
             },
             .destroy => {
                 const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch return;
@@ -341,15 +355,33 @@ pub const Store = struct {
             self.repair.dropped += 1;
         }
         // Keep a tombstone only while its dir still exists (a failed
-        // removal); compaction re-journals those.
+        // removal); compaction re-journals those. "Absent" counts only once
+        // instances/ is synced: an unsynced rename to .trash-<id> can be
+        // undone by a crash, and the dir would then be adopted.
         var drop: std.ArrayList([]const u8) = .empty;
         defer drop.deinit(self.gpa);
+        var absent = false;
         var tit = self.tombstones.keyIterator();
         while (tit.next()) |k| {
             const known = if (self.reg.get(k.*)) |_| true else |_| false;
-            if (!seen.contains(k.*) or known) try drop.append(self.gpa, k.*);
+            if (known) try drop.append(self.gpa, k.*) else if (!seen.contains(k.*)) absent = true;
+        }
+        const synced = absent and self.syncInstances();
+        if (synced) {
+            tit = self.tombstones.keyIterator();
+            while (tit.next()) |k| {
+                const known = if (self.reg.get(k.*)) |_| true else |_| false;
+                if (!known and !seen.contains(k.*)) try drop.append(self.gpa, k.*);
+            }
         }
         for (drop.items) |k| self.dropTombstone(k);
+    }
+
+    /// fsync instances/; false (tombstones stay) on failure.
+    fn syncInstances(self: *Store) bool {
+        self.faults.hit(.destroy_dirsync) catch return false;
+        fsutil.fsyncDir(self.inst) catch return false;
+        return true;
     }
 
     /// Rename `instances/<id>` to `.trash-<id>` (durably), then remove it.
@@ -361,6 +393,8 @@ pub const Store = struct {
         try fsutil.removeTreeSafe(io, self.gpa, self.inst, trash);
         try self.faults.hit(.destroy_rename);
         try Dir.rename(self.inst, id, self.inst, trash, io);
+        // The tombstone retires only once the rename is durable.
+        try self.faults.hit(.destroy_dirsync);
         try fsutil.fsyncDir(self.inst);
         self.dropTombstone(id);
         try fsutil.removeTreeSafe(io, self.gpa, self.inst, trash);
@@ -518,12 +552,14 @@ pub const Store = struct {
         // repeats it. write() picks a generation past both.
         const info = try ckpt.write(self.io, self.gpa, d, m.checkpoint_gen + 1, session, cur, self.now(), .{
             .max_entries = self.opts.checkpoint_max_entries,
+            .max_key_bytes = self.opts.checkpoint_max_key_bytes,
             .faults = self.faults,
         });
         try self.faults.hit(.ckpt_journal);
         m.checkpoint_gen = info.generation;
         m.event_cursor = cur;
-        try self.journalPatch(.checkpoint, .{ .id = id, .gen = info.generation, .cursor = cur }, false);
+        m.ckpt_keep_cursor = ckpt.oldestCursor(info);
+        try self.journalPatch(.checkpoint, .{ .id = id, .gen = info.generation, .cursor = cur, .keep = m.ckpt_keep_cursor }, false);
         return info;
     }
 
@@ -531,13 +567,16 @@ pub const Store = struct {
     /// crash after the file commit but before the journal record, or a
     /// damaged newest generation, is resolved here and journaled.
     fn adoptCheckpoint(self: *Store, m: *Metadata, d: Dir) !?ckpt.Gen {
+        const info = (try ckpt.readInfo(self.io, self.gpa, d)) orelse return null;
         const r = (try ckpt.resolve(self.io, self.gpa, d)) orelse return null;
-        if (r.gen.generation != m.checkpoint_gen) {
+        const keep = ckpt.oldestCursor(info);
+        if (r.gen.generation != m.checkpoint_gen or keep != m.ckpt_keep_cursor) {
             // File newer than the journal, or a fallback: its cursor is the
             // one that matches the session.
             if (r.gen.generation > m.checkpoint_gen or r.fell_back) m.event_cursor = r.gen.cursor;
             m.checkpoint_gen = r.gen.generation;
-            try self.journalPatch(.checkpoint, .{ .id = m.idSlice(), .gen = m.checkpoint_gen, .cursor = m.event_cursor }, false);
+            m.ckpt_keep_cursor = keep;
+            try self.journalPatch(.checkpoint, .{ .id = m.idSlice(), .gen = m.checkpoint_gen, .cursor = m.event_cursor, .keep = keep }, false);
         }
         return r.gen;
     }
@@ -625,13 +664,24 @@ pub const Store = struct {
         if (st) |sv| {
             if (sv.kind != .directory) return error.PathEscape;
             try self.checkContained(id);
-        } else if (cur == null) return error.NotFound;
+        } else if (cur == null) {
+            // Retry of a destroy whose rename was not yet durable.
+            if (!self.tombstones.contains(id)) return error.NotFound;
+            if (!self.syncInstances()) return error.SyncFailed;
+            self.dropTombstone(id);
+            return;
+        }
         if (cur != null) {
             try self.addTombstone(id);
             try self.journalPatch(.destroy, .{ .id = id }, true);
             self.reg.remove(id) catch {};
         }
-        if (st != null) try self.removeInstanceDir(id) else self.dropTombstone(id);
+        if (st != null) {
+            try self.removeInstanceDir(id);
+        } else {
+            if (!self.syncInstances()) return error.SyncFailed;
+            self.dropTombstone(id);
+        }
     }
 
     fn checkContained(self: *Store, id: []const u8) !void {
@@ -649,7 +699,8 @@ pub const Store = struct {
     /// host cap (host total = sum of the last measurement of every instance).
     pub fn quota(self: *Store, id: []const u8) !Quota {
         const m = try self.reg.get(id);
-        m.storage_used = try self.measure(id);
+        const u = try self.measureUsage(id);
+        m.storage_used = u.bytes;
         var host: u64 = 0;
         var it = self.reg.iterator();
         while (it.next()) |e| host += e.*.storage_used;
@@ -657,6 +708,9 @@ pub const Store = struct {
             .used = m.storage_used,
             .limit = m.storage_max,
             .over = m.storage_max != 0 and m.storage_used > m.storage_max,
+            .files = u.files,
+            .files_limit = self.opts.inode_max,
+            .files_over = self.opts.inode_max != 0 and u.files > self.opts.inode_max,
             .host_used = host,
             .host_limit = self.opts.host_storage_max,
             .host_over = self.opts.host_storage_max != 0 and host > self.opts.host_storage_max,
@@ -666,7 +720,7 @@ pub const Store = struct {
     /// quota() that fails with QuotaExceeded when over either cap.
     pub fn checkQuota(self: *Store, id: []const u8) !Quota {
         const q = try self.quota(id);
-        if (q.over or q.host_over) return error.QuotaExceeded;
+        if (q.over or q.host_over or q.files_over) return error.QuotaExceeded;
         return q;
     }
 
@@ -689,11 +743,16 @@ pub const Store = struct {
     }
 
     fn measure(self: *Store, id: []const u8) !u64 {
+        return (try self.measureUsage(id)).bytes;
+    }
+
+    /// Allocated bytes (st_blocks) and inodes of upper + workspace.
+    fn measureUsage(self: *Store, id: []const u8) !fsutil.Usage {
         var d = try self.openInst(id);
         defer d.close(self.io);
         const a = try fsutil.du(self.io, self.gpa, d, "upper");
         const b = try fsutil.du(self.io, self.gpa, d, "workspace");
-        return a.bytes + b.bytes;
+        return .{ .bytes = a.bytes + b.bytes, .files = a.files + b.files };
     }
 
     /// Append an opaque event (group-committed). Returns its seq.
@@ -714,11 +773,16 @@ pub const Store = struct {
 
     /// Rewrite the journal as one meta snapshot per instance (streamed, one
     /// record in RAM at a time), a destroy record per pending tombstone, and
-    /// the events no instance has consumed yet.
+    /// the events some instance may still need: from the oldest of every
+    /// instance's event cursor and its oldest usable checkpoint cursor
+    /// (current or predecessor, which resume may fall back to).
     pub fn compact(self: *Store) !void {
         var keep: u64 = self.j.next_seq;
         var it = self.reg.iterator();
-        while (it.next()) |e| keep = @min(keep, e.*.event_cursor);
+        while (it.next()) |e| {
+            keep = @min(keep, e.*.event_cursor);
+            if (e.*.ckpt_keep_cursor != 0) keep = @min(keep, e.*.ckpt_keep_cursor);
+        }
         var src: SnapSource = .{ .s = self, .it = self.reg.iterator(), .tit = self.tombstones.keyIterator() };
         defer src.deinit();
         try self.j.compact(keep, &src);

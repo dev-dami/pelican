@@ -21,6 +21,7 @@ pub const MetaJson = struct {
     awaiting_topic: []const u8 = "",
     checkpoint_gen: u64 = 0,
     event_cursor: u64 = 0,
+    ckpt_keep_cursor: u64 = 0,
 };
 
 pub fn toJsonStruct(m: *const Metadata) MetaJson {
@@ -41,6 +42,7 @@ pub fn toJsonStruct(m: *const Metadata) MetaJson {
         .awaiting_topic = m.awaitingSlice(),
         .checkpoint_gen = m.checkpoint_gen,
         .event_cursor = m.event_cursor,
+        .ckpt_keep_cursor = m.ckpt_keep_cursor,
     };
 }
 
@@ -71,6 +73,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) !Metadata {
     m.setAwaiting(j.awaiting_topic) catch return error.Corrupt;
     m.checkpoint_gen = j.checkpoint_gen;
     m.event_cursor = j.event_cursor;
+    m.ckpt_keep_cursor = j.ckpt_keep_cursor;
     return m;
 }
 
