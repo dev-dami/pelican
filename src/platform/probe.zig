@@ -790,23 +790,7 @@ fn observeUserns() ?Observed {
 fn scratchCount() usize {
     var dbuf: [160]u8 = undefined;
     const sp = splitPrefix(&dbuf, scratch_prefix) orelse return 999;
-    const fd_rc = linux.open(sp.dir, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(fd_rc) != .SUCCESS) return 999;
-    const fd: i32 = @intCast(fd_rc);
-    defer _ = linux.close(fd);
-    var buf: [8192]u8 align(8) = undefined;
-    var n: usize = 0;
-    while (true) {
-        const r = linux.getdents64(fd, &buf, buf.len);
-        if (linux.errno(r) != .SUCCESS or r == 0) break;
-        var off: usize = 0;
-        while (off < r) {
-            const reclen = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
-            if (std.mem.startsWith(u8, std.mem.sliceTo(buf[off + 19 .. off + reclen], 0), sp.base)) n += 1;
-            off += reclen;
-        }
-    }
-    return n;
+    return countPrefix(sp.dir, sp.base);
 }
 
 fn scratchLeft() bool {
@@ -917,10 +901,10 @@ test "scratch dir: random names, exact removal, stale sweep" {
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdir(parent, 0o700)));
     const pfd: i32 = @intCast(linux.open(parent, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0));
     defer {
-        _ = linux.close(pfd);
         for ([_][:0]const u8{ "pp-1-ab", "pp-2147483646-ab", "pp-2147483645-ab", "pp-2147483644-ab/x", "pp-2147483644-ab", "target" }) |n|
             _ = linux.unlinkat(pfd, n, linux.AT.REMOVEDIR);
         _ = linux.unlinkat(pfd, "pp-2147483645-ab", 0);
+        _ = linux.close(pfd);
         _ = linux.rmdir(parent);
     }
 
@@ -968,4 +952,29 @@ test "scratch dir: random names, exact removal, stale sweep" {
     try testing.expect(S.there(pfd, "pp-2147483645-ab", &st));
     try testing.expect(S.there(pfd, "pp-2147483644-ab", &st));
     try testing.expect(S.there(pfd, "target", &st));
+}
+
+test "scratch test leaves nothing behind" {
+    // Runs after the test above (declaration order): its parent dir is gone.
+    try testing.expectEqual(@as(usize, 0), countPrefix("/tmp", "pelican-c11-sc."));
+}
+
+fn countPrefix(dir: [:0]const u8, base: []const u8) usize {
+    const fd_rc = linux.open(dir, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return 999;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var buf: [8192]u8 align(8) = undefined;
+    var n: usize = 0;
+    while (true) {
+        const r = linux.getdents64(fd, &buf, buf.len);
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        var off: usize = 0;
+        while (off < r) {
+            const reclen = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
+            if (std.mem.startsWith(u8, std.mem.sliceTo(buf[off + 19 .. off + reclen], 0), base)) n += 1;
+            off += reclen;
+        }
+    }
+    return n;
 }
