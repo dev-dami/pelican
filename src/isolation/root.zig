@@ -168,6 +168,44 @@ pub const Reduced = struct {
     /// processes outside the sandbox. False = same-uid host processes can be
     /// signalled.
     signal_scope: bool = false,
+
+    /// Room `describe` needs for every clause at once.
+    pub const describe_max = 512;
+
+    /// Anything to warn about.
+    pub fn any(r: Reduced) bool {
+        return r.missing.any() or r.inet_seccomp or r.unix_denied or r.host_abstract_unix;
+    }
+
+    /// One short sentence for an operator warning, clauses joined by "; ",
+    /// e.g. "no network namespace: outbound sockets are blocked; git over
+    /// ssh and curl will fail". Empty when nothing is reduced. Truncated
+    /// (never fails) when `buf` is shorter than `describe_max`.
+    pub fn describe(r: Reduced, buf: []u8) []const u8 {
+        var n: usize = 0;
+        const clauses = [_]struct { bool, []const u8 }{
+            .{ r.missing.net and r.unix_denied, "no network namespace: outbound sockets are blocked (unix sockets too, socketpair only); git over ssh and curl will fail" },
+            .{ r.missing.net and r.inet_seccomp and !r.unix_denied, "no network namespace: outbound sockets are blocked (unix sockets only); git over ssh and curl will fail" },
+            .{ r.host_abstract_unix, "host abstract unix sockets are reachable from the sandbox" },
+            .{ r.missing.pid and r.signal_scope, "no pid namespace: host processes are visible (signals to them are blocked by Landlock)" },
+            .{ r.missing.pid and !r.signal_scope, "no pid namespace: host processes are visible and same-uid ones can be signalled" },
+            .{ r.missing.user, "no user namespace" },
+            .{ r.missing.ipc, "no ipc namespace: host SysV IPC and POSIX message queues are shared" },
+            .{ r.missing.uts, "no uts namespace: the hostname is the host's" },
+            .{ r.missing.mount, "no mount namespace" },
+            .{ r.missing.cgroup, "no cgroup namespace: the host cgroup tree is visible" },
+            .{ r.missing.net and !r.inet_seccomp, "no network namespace: the host network is reachable" },
+        };
+        for (clauses) |c| {
+            if (!c[0]) continue;
+            for ([_][]const u8{ if (n == 0) "" else "; ", c[1] }) |part| {
+                const k = @min(part.len, buf.len - n);
+                @memcpy(buf[n..][0..k], part[0..k]);
+                n += k;
+            }
+        }
+        return buf[0..n];
+    }
 };
 
 /// The trusted launch policy kept by a Child; see `enterWith`.
@@ -301,6 +339,15 @@ pub fn raiseNofile() u64 {
     return lim.cur;
 }
 
+/// Peer authorization helper for the daemon: is this process (SO_PEERPIDFD
+/// or SO_PEERCRED pid) inside an instance cgroup or another pid namespace?
+/// Fails closed (true). See peer.zig.
+pub fn isSandboxed(target: PeerTarget, instance_cgroup_root: ?[]const u8) bool {
+    return peer.isSandboxed(target, instance_cgroup_root);
+}
+pub const PeerTarget = peer.Target;
+pub const peer = @import("peer.zig");
+
 pub const sys = @import("sys.zig");
 pub const seccomp = @import("seccomp.zig");
 pub const landlock = @import("landlock.zig");
@@ -333,6 +380,28 @@ test "raiseNofile lifts the soft limit to the hard limit (real, forked)" {
         linux.exit_group(0);
     }
     try std.testing.expectEqual(@as(u32, 0), sys.exitCode(try sys.waitPid(@intCast(rc))));
+}
+
+test "Reduced.describe: actionable sentence per gap, empty when complete, truncates safely" {
+    var buf: [Reduced.describe_max]u8 = undefined;
+    try std.testing.expectEqualStrings("", (Reduced{}).describe(&buf));
+    try std.testing.expect(!(Reduced{}).any());
+    const net: Reduced = .{ .missing = .{ .net = true }, .inet_seccomp = true };
+    try std.testing.expect(net.any());
+    try std.testing.expectEqualStrings("no network namespace: outbound sockets are blocked (unix sockets only); git over ssh and curl will fail", net.describe(&buf));
+    const all: Reduced = .{
+        .missing = .{ .user = true, .pid = true, .mount = true, .ipc = true, .uts = true, .net = true, .cgroup = true },
+        .inet_seccomp = true,
+        .unix_denied = true,
+    };
+    const msg = all.describe(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, msg, "no network namespace: outbound sockets are blocked (unix sockets too"));
+    try std.testing.expect(std.mem.indexOf(u8, msg, "; no pid namespace: host processes are visible and same-uid ones can be signalled") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "unix sockets only") == null);
+    try std.testing.expect(msg.len < buf.len); // every clause fits
+    var tiny: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("no netwo", all.describe(&tiny));
+    try std.testing.expectEqualStrings("", all.describe(&.{}));
 }
 
 test "fd budget per rung" {
