@@ -21,16 +21,24 @@
 # readable, non-empty file the extension refuses to start.
 #
 # The HMAC covers the body only, not the headers, so:
-# - X-GitHub-Event must match the shape of the authenticated body (its
-#   top-level keys, e.g. "pull_request" present and no "review"/"comment"
-#   for pull_request); a mismatch, or an event not listed in shape_ok,
-#   gets 400. This stops a signed body being replayed under another topic.
-# - X-GitHub-Delivery ids are remembered (last 4096, for
-#   GITHUB_WEBHOOK_REPLAY_WINDOW seconds, default 86400) in
-#   $GITHUB_WEBHOOK_STATE_DIR (default $TMPDIR or /tmp); a repeat gets 409.
-#   The id is not authenticated either: this limits accidental replays
-#   (GitHub redeliveries, proxies retrying), not a deliberate attacker who
-#   captured a signed body and sends it with a fresh id.
+# - The event is classified from the authenticated body alone (its
+#   top-level keys; `classify`, first match wins, so every body maps to at
+#   most one event) and X-GitHub-Event must equal it; a mismatch or an
+#   unclassifiable body gets 400. A signed body cannot be replayed under
+#   another topic.
+# - Replays are refused on the SHA-256 of the signed body, not on the
+#   unsigned X-GitHub-Delivery id: a captured signed body re-sent with a
+#   fresh id gets 409 too. Digests (and ids, for the log) are remembered
+#   for GITHUB_WEBHOOK_REPLAY_WINDOW seconds (default 86400, last 4096).
+# - State lives in a private directory: GITHUB_WEBHOOK_STATE_DIR must be a
+#   real directory (not a symlink) owned by the extension's uid with mode
+#   0700, else the extension refuses to start. Unset: a fresh mktemp -d
+#   (0700, unpredictable name) per run, so the window does not survive a
+#   restart; set it for that. Body and record files are created inside it
+#   with O_EXCL (mktemp), mode 0600.
+# - 202 only after the replay record is durable and the emit line was
+#   written; if either fails the client gets 503, nothing is emitted, and
+#   the record is rolled back so a retry is accepted.
 #
 # Needs: busybox (nc, awk, head, od, sed, tr, sha256sum, mktemp, date).
 # Loopback only: put a TLS proxy in front of it for GitHub to reach.
@@ -38,9 +46,12 @@ set -u
 port=${GITHUB_WEBHOOK_PORT:-8787}
 # Stays under the daemon's 1 MiB line cap once wrapped in an emit message.
 max_body=1000000
-statedir=${GITHUB_WEBHOOK_STATE_DIR:-${TMPDIR:-/tmp}}
-lockdir=$statedir/pelican-github-webhook.$port.lock
-seenfile=$statedir/pelican-github-webhook.$port.seen
+umask 077
+# The extension resolves its private state dir once and hands the handlers
+# the result in PELICAN_GH_STATE (set below), so they never re-derive it.
+statedir=${PELICAN_GH_STATE:-}
+lockdir=$statedir/lock
+seenfile=$statedir/seen
 window=${GITHUB_WEBHOOK_REPLAY_WINDOW:-86400}
 case "$window" in ''|*[!0-9]*) window=86400 ;; esac
 max_seen=4096
@@ -49,6 +60,8 @@ locked=0
 
 reply() { # status text
   [ -n "$bodyfile" ] && rm -f "$bodyfile"
+  [ -n "${newfile:-}" ] && rm -f "$newfile"
+  [ -n "${prevfile:-}" ] && rm -f "$prevfile"
   [ "$locked" = 1 ] && rmdir "$lockdir" 2>/dev/null
   printf 'HTTP/1.1 %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1"
   exit 0
@@ -59,6 +72,12 @@ reply() { # status text
 load_secret() {
   f=${GITHUB_WEBHOOK_SECRET_FILE:-}
   [ -n "$f" ] && [ -f "$f" ] && [ -r "$f" ] && cat "$f" 2>/dev/null
+}
+
+# Is $1 a real directory (no symlink) owned by us with mode 0700?
+private_dir() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  [ "$(busybox stat -c '%u %a' "$1" 2>/dev/null)" = "$(id -u) 700" ]
 }
 
 # Hex string -> octal escapes for printf, XORing each byte with $2; pads
@@ -125,26 +144,27 @@ top_keys() {
 
 has() { printf '%s\n' "$keys" | grep -qxF "$1"; }
 
-# Does the authenticated body have the shape event $1 implies? Unknown
-# events are refused.
-shape_ok() {
-  case "$1" in
-    ping) has zen && has hook_id ;;
-    push) has ref && has commits && has pusher && ! has ref_type ;;
-    create) has ref && has ref_type && has master_branch ;;
-    delete) has ref && has ref_type && ! has master_branch ;;
-    pull_request) has pull_request && ! has review && ! has comment && ! has thread ;;
-    pull_request_review) has pull_request && has review ;;
-    pull_request_review_comment) has pull_request && has comment ;;
-    issues) has issue && ! has comment ;;
-    issue_comment) has issue && has comment ;;
-    check_run) has check_run ;;
-    check_suite) has check_suite && ! has check_run ;;
-    workflow_run) has workflow_run && ! has workflow_job ;;
-    workflow_job) has workflow_job ;;
-    release) has release ;;
-    *) return 1 ;;
-  esac
+# The one event the authenticated body's top-level keys imply ("" = none).
+# First match wins, so the cases never overlap: a body with both
+# "pull_request" and "comment" is a review comment, never a pull_request.
+classify() {
+  if has zen && has hook_id; then echo ping
+  elif has pull_request; then
+    if has thread; then echo ""
+    elif has comment; then echo pull_request_review_comment
+    elif has review; then echo pull_request_review
+    else echo pull_request; fi
+  elif has issue; then
+    if has comment; then echo issue_comment; else echo issues; fi
+  elif has check_run; then echo check_run
+  elif has check_suite; then echo check_suite
+  elif has workflow_job; then echo workflow_job
+  elif has workflow_run; then echo workflow_run
+  elif has release; then echo release
+  elif has ref && has ref_type; then
+    if has master_branch; then echo create; else echo delete; fi
+  elif has ref && has commits && has pusher; then echo push
+  else echo ""; fi
 }
 
 # ---- one HTTP connection: stdin/stdout = the socket, fd 3 = the daemon.
@@ -175,7 +195,8 @@ if [ "${1:-}" = "--handle" ]; then
   case "$event" in ''|*[!a-z0-9_]*) reply "400 Bad Request" ;; esac
   case "$delivery" in ''|*[!A-Za-z0-9-]*) reply "400 Bad Request" ;; esac
   [ "${#delivery}" -le 64 ] || reply "400 Bad Request"
-  bodyfile=$(busybox mktemp "${TMPDIR:-/tmp}/pelican-github-webhook.XXXXXX") || reply "503 Service Unavailable"
+  private_dir "$statedir" || reply "503 Service Unavailable"
+  bodyfile=$(busybox mktemp "$statedir/body.XXXXXX") || reply "503 Service Unavailable"
   head -c "$len" > "$bodyfile"
   [ "$(wc -c < "$bodyfile")" -eq "$len" ] || reply "400 Bad Request"
   # Authenticate before anything else looks at the body. The format
@@ -196,7 +217,9 @@ if [ "${1:-}" = "--handle" ]; then
   esac
   # The header is not signed: it must agree with the signed body.
   keys=$(top_keys "$bodyfile")
-  shape_ok "$event" || reply "400 Bad Request"
+  kind=$(classify)
+  [ -n "$kind" ] && [ "$kind" = "$event" ] || reply "400 Bad Request"
+  digest=$(sha256_hex < "$bodyfile")
   action=$(printf '%s' "$body" | sed -n 's/^{[[:space:]]*"action"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p')
   [ -z "$action" ] && has action && action=$(printf '%s' "$body" | sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p')
   topic="github.$event"
@@ -208,17 +231,37 @@ if [ "${1:-}" = "--handle" ]; then
     sleep 0.05
   done
   locked=1
+  # The record must be a regular file (or absent); anything else is a
+  # broken state dir: refuse rather than accept without a replay record.
+  if [ -e "$seenfile" ] && { [ ! -f "$seenfile" ] || [ -L "$seenfile" ]; }; then
+    echo "github-webhook: $seenfile is not a regular file; refusing deliveries" >&2
+    reply "503 Service Unavailable"
+  fi
   now=$(date +%s)
   min=$((now - window))
-  if [ -f "$seenfile" ] && busybox awk -v id="$delivery" -v min="$min" '$1 >= min && $2 == id { f = 1 } END { exit !f }' "$seenfile"; then
-    echo "github-webhook: delivery $delivery seen before; refused as a replay" >&2
+  if [ -f "$seenfile" ] && busybox awk -v d="$digest" -v min="$min" '$1 >= min && $2 == d { f = 1 } END { exit !f }' "$seenfile"; then
+    echo "github-webhook: body $digest (delivery $delivery) seen before; refused as a replay" >&2
     reply "409 Conflict"
   fi
+  # Record first (durably, by rename), then emit; roll back on a failed
+  # emit so the sender's retry is not refused.
+  newfile=$(busybox mktemp "$statedir/seen.XXXXXX") || reply "503 Service Unavailable"
+  prevfile=$(busybox mktemp "$statedir/prev.XXXXXX") || reply "503 Service Unavailable"
+  if [ -f "$seenfile" ]; then cp "$seenfile" "$prevfile" || reply "503 Service Unavailable"; fi
   {
     [ -f "$seenfile" ] && busybox awk -v min="$min" '$1 >= min' "$seenfile" | tail -n $((max_seen - 1))
-    printf '%s %s\n' "$now" "$delivery"
-  } > "$seenfile.tmp" && mv "$seenfile.tmp" "$seenfile"
-  printf '{"pelican":1,"type":"emit","topic":"%s","payload":%s}\n' "$topic" "$body" >&3
+    printf '%s %s %s\n' "$now" "$digest" "$delivery"
+  } > "$newfile" || reply "503 Service Unavailable"
+  mv "$newfile" "$seenfile" || reply "503 Service Unavailable"
+  newfile=""
+  if ! printf '{"pelican":1,"type":"emit","topic":"%s","payload":%s}\n' "$topic" "$body" >&3; then
+    if [ -s "$prevfile" ]; then mv "$prevfile" "$seenfile"; else rm -f "$seenfile"; fi
+    prevfile=""
+    echo "github-webhook: emit of $topic failed; record rolled back" >&2
+    reply "503 Service Unavailable"
+  fi
+  rm -f "$prevfile"
+  prevfile=""
   rmdir "$lockdir"
   locked=0
   echo "github-webhook: $topic ($len bytes, delivery $delivery)" >&2
@@ -242,7 +285,20 @@ if [ -z "$(load_secret)" ]; then
   echo "github-webhook: no secret: set GITHUB_WEBHOOK_SECRET_FILE to a readable, non-empty file; refusing to accept unsigned webhooks" >&2
   exit 1
 fi
-printf '%s\n' '{"pelican":1,"type":"hello","name":"github-webhook","version":"0.2.0","subscribe":[],"hooks":[],"commands":[],"emits":["github.*"]}'
+if [ -n "${GITHUB_WEBHOOK_STATE_DIR:-}" ]; then
+  if ! private_dir "$GITHUB_WEBHOOK_STATE_DIR"; then
+    echo "github-webhook: GITHUB_WEBHOOK_STATE_DIR=$GITHUB_WEBHOOK_STATE_DIR must be a real directory owned by uid $(id -u) with mode 0700; refusing to start" >&2
+    exit 1
+  fi
+  PELICAN_GH_STATE=$GITHUB_WEBHOOK_STATE_DIR
+else
+  PELICAN_GH_STATE=$(busybox mktemp -d "${TMPDIR:-/tmp}/pelican-github-webhook.XXXXXX") || { echo "github-webhook: cannot create a private state dir" >&2; exit 1; }
+  made_state=1
+fi
+export PELICAN_GH_STATE
+statedir=$PELICAN_GH_STATE
+lockdir=$statedir/lock
+printf '%s\n' '{"pelican":1,"type":"hello","name":"github-webhook","version":"0.3.0","subscribe":[],"hooks":[],"commands":[],"emits":["github.*"]}'
 
 rmdir "$lockdir" 2>/dev/null
 self=$0
@@ -252,7 +308,8 @@ exec 3>&1
 busybox nc -ll -p "$port" 127.0.0.1 -e "$self" --handle &
 nc_pid=$!
 echo "github-webhook: listening on 127.0.0.1:$port" >&2
-trap 'kill "$nc_pid" 2>/dev/null; exit 0' TERM INT
+cleanup_state() { [ "${made_state:-0}" = 1 ] && rm -rf "$statedir"; }
+trap 'kill "$nc_pid" 2>/dev/null; cleanup_state; exit 0' TERM INT
 
 while IFS= read -r line; do
   case "$line" in
@@ -260,4 +317,5 @@ while IFS= read -r line; do
   esac
 done
 kill "$nc_pid" 2>/dev/null
+cleanup_state
 exit 0

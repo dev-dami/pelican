@@ -4,9 +4,11 @@
 # - github-webhook: refuses to start without a secret file (an env secret is
 #   ignored); handshake; signed POSTs on 127.0.0.1 become github.* emit
 #   lines; unsigned or badly signed ones get 401; an X-GitHub-Event that
-#   does not match the signed body's shape gets 400; a repeated
-#   X-GitHub-Delivery gets 409; none of those emit; the listener goes away
-#   on shutdown.
+#   does not match the event classified from the signed body gets 400; a
+#   repeated signed body gets 409 even under a fresh X-GitHub-Delivery; a
+#   broken replay record gets 503 (never 202); none of those emit; the state
+#   dir must be private (0700, ours, no symlink); the listener goes away on
+#   shutdown.
 # The host side (restart, timeouts, hooks) is covered by the Zig unit tests
 # in src/extensions/host_test.zig; this checks the shipped scripts.
 set -euo pipefail
@@ -66,7 +68,17 @@ grep -q "GITHUB_WEBHOOK_SECRET is ignored" "$tmp/envsecret.err" || fail "no warn
 secret='s3cret-6666'
 printf '%s\n' "$secret" > "$tmp/secret"
 chmod 600 "$tmp/secret"
-coproc WH { GITHUB_WEBHOOK_PORT="$port" GITHUB_WEBHOOK_SECRET_FILE="$tmp/secret" TMPDIR="$tmp" exec "$ex/github-webhook" 2>"$tmp/webhook.err"; }
+# The state dir must be private: a 0755 dir or a symlink to a 0700 one is refused.
+mkdir -m 755 "$tmp/opendir"
+mkdir -m 700 "$tmp/state"
+ln -s "$tmp/state" "$tmp/statelink"
+for bad in "$tmp/opendir" "$tmp/statelink"; do
+  if echo '{"pelican":1,"type":"hello"}' | GITHUB_WEBHOOK_STATE_DIR="$bad" GITHUB_WEBHOOK_SECRET_FILE="$tmp/secret" GITHUB_WEBHOOK_PORT="$port" timeout 5 "$ex/github-webhook" >"$tmp/badstate.out" 2>"$tmp/badstate.err"; then
+    fail "github-webhook started with state dir $bad"
+  fi
+  grep -q "must be a real directory owned by uid" "$tmp/badstate.err" || fail "no clear error for state dir $bad: $(cat "$tmp/badstate.err")"
+done
+coproc WH { GITHUB_WEBHOOK_PORT="$port" GITHUB_WEBHOOK_SECRET_FILE="$tmp/secret" GITHUB_WEBHOOK_STATE_DIR="$tmp/state" TMPDIR="$tmp" exec "$ex/github-webhook" 2>"$tmp/webhook.err"; }
 wpid=$WH_PID
 echo '{"pelican":1,"type":"hello"}' >&"${WH[1]}"
 IFS= read -r -t 5 hello <&"${WH[0]}" || fail "github-webhook: no hello reply"
@@ -108,6 +120,10 @@ st="$(post pull_request "$review")"
 [[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "review body sent as pull_request: $st"
 st="$(post push '{"action":"opened","pull_request":{"number":7}}')"
 [[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "pull_request body sent as push: $st"
+# Classification never overlaps: pull_request + review + comment is a
+# review comment, so it is refused as pull_request_review.
+st="$(post pull_request_review '{"action":"created","review":{"id":1},"comment":{"id":2},"pull_request":{"number":7}}')"
+[[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "review-comment body sent as pull_request_review: $st"
 st="$(post nosuchevent '{"zen":"x"}')"
 [[ "$st" == "HTTP/1.1 400 Bad Request" ]] || fail "unknown event: $st"
 # A nested key does not count as a top-level one.
@@ -122,9 +138,29 @@ IFS= read -r -t 5 ev <&"${WH[0]}" || fail "no emit for pull_request_review"
 [[ "$ev" == *'"topic":"github.pull_request_review.submitted"'* ]] || fail "bad emit: $ev"
 st="$(post pull_request_review "$review" "" fixed-id-1)"
 [[ "$st" == "HTTP/1.1 409 Conflict" ]] || fail "replayed delivery: $st"
-grep -q "fixed-id-1" "$tmp/pelican-github-webhook.$port.seen" || fail "delivery id not recorded"
+# The delivery id is unsigned: the same signed body under a fresh id is
+# still a replay (deduped on the body digest).
+st="$(post pull_request_review "$review" "" fresh-id-2)"
+[[ "$st" == "HTTP/1.1 409 Conflict" ]] || fail "replayed body with a fresh delivery id: $st"
+digest="$(printf '%s' "$review" | sha256sum | cut -c1-64)"
+grep -q "$digest fixed-id-1" "$tmp/state/seen" || fail "body digest not recorded: $(cat "$tmp/state/seen")"
+[[ "$(stat -c '%a' "$tmp/state/seen")" == 600 ]] || fail "replay record is not 0600"
+ls "$tmp"/pelican-github-webhook.* >/dev/null 2>&1 && fail "state leaked outside the private dir"
+# A broken replay record: 503, never 202, no emit; a retry after repair is accepted.
+mv "$tmp/state/seen" "$tmp/seen.bak"
+mkdir "$tmp/state/seen"
+b3='{"ref":"refs/heads/b3","commits":[],"pusher":{"name":"y"}}'
+st="$(post push "$b3")"
+[[ "$st" == "HTTP/1.1 503 Service Unavailable" ]] || fail "broken record: $st"
+rmdir "$tmp/state/seen"
+mv "$tmp/seen.bak" "$tmp/state/seen"
+st="$(post push "$b3")"
+[[ "$st" == "HTTP/1.1 202 Accepted" ]] || fail "retry after repair: $st"
+IFS= read -r -t 5 ev <&"${WH[0]}" || fail "no emit for the retried push"
+[[ "$ev" == *'refs/heads/b3'* ]] || fail "bad emit: $ev"
 # Upper-case hex in the signature is the same digest.
-st="$(post push "$pushbody" "sha256=$(sign "$pushbody" "$secret" | cut -d= -f2 | tr 'a-f' 'A-F')")"
+b4='{"ref":"refs/heads/b4","commits":[],"pusher":{"name":"z"}}'
+st="$(post push "$b4" "sha256=$(sign "$b4" "$secret" | cut -d= -f2 | tr 'a-f' 'A-F')")"
 [[ "$st" == "HTTP/1.1 202 Accepted" ]] || fail "upper-case signature: $st"
 IFS= read -r -t 5 ev <&"${WH[0]}" || fail "no emit for the upper-case signed push"
 st="$(printf 'GET / HTTP/1.1\r\n\r\n' | timeout 5 busybox nc 127.0.0.1 "$port" | head -1 | tr -d '\r')"
