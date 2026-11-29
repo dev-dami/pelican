@@ -641,3 +641,36 @@ test "h-c4: quota scan is bounded; a dir-only tree hits the inode budget" {
     const r = try s.refreshUsage();
     try testing.expectEqual(@as(u32, 1), r.failed);
 }
+
+test "h2-c4: hard links share the quota's entry budget; an incomplete scan fails enforcement" {
+    var td: TestDir = .{};
+    const dd = try td.make("qlinks");
+    defer td.remove();
+    var s = try Store.open(testing.allocator, testing.io, dd, .{ .inode_max = 5 });
+    defer s.close();
+    _ = try s.create(mk("q"));
+    var d = try s.inst.openDir(testing.io, "q", .{});
+    defer d.close(testing.io);
+    try d.writeFile(testing.io, .{ .sub_path = "workspace/a", .data = "x" ** 8192 });
+    // One inode, eleven names: every name costs a readdir entry.
+    for (0..10) |i| {
+        var nb: [32]u8 = undefined;
+        try d.hardLink("workspace/a", d, try std.fmt.bufPrint(&nb, "workspace/l{d}", .{i}), testing.io, .{});
+    }
+    const q = try s.quota("q");
+    try testing.expect(q.incomplete);
+    try testing.expect(q.files_over);
+    try testing.expect(q.files <= 5); // inodes alone would pass
+    try testing.expectError(error.QuotaExceeded, s.checkQuota("q"));
+    const r = try s.refreshUsage();
+    try testing.expectEqual(@as(u32, 1), r.failed);
+    try testing.expectEqual(@as(u32, 0), r.scanned);
+    // Under the budget the same tree is complete and passes.
+    for (0..10) |i| {
+        var nb: [32]u8 = undefined;
+        try d.deleteFile(testing.io, try std.fmt.bufPrint(&nb, "workspace/l{d}", .{i}));
+    }
+    const ok = try s.checkQuota("q");
+    try testing.expect(!ok.incomplete);
+    try testing.expectEqual(@as(u32, 1), (try s.refreshUsage()).scanned);
+}
