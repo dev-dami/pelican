@@ -61,7 +61,10 @@ sudo sh packaging/install.sh            # or without sudo for rootless
 ```
 
 The installer is idempotent. Run it again to upgrade. It never overwrites a
-`pelican.toml` that already exists.
+`pelican.toml` that already exists. When an upgrade replaces the binary with a
+different one, it runs `systemctl try-restart pelican` (`--user` for a
+rootless install), which restarts the service only if it is running, so the
+daemon never keeps running the old code.
 
 `--start` enables the unit, then polls it until it has stayed active (same
 main PID, no restart) for a few seconds, or gives up after 15 seconds and
@@ -76,6 +79,10 @@ checks each existing directory from `/` down: it must be a real directory, not
 a symlink, owned by root (or by you, for a user install), and not group- or
 other-writable unless it is root-owned and sticky like `/tmp`. Otherwise it
 stops and names the directory. Files it replaces must be regular files.
+Its scratch dir goes in `$TMPDIR` only if that path passes the same check;
+otherwise it warns and uses `/tmp`. On `--uninstall` every recorded path is
+checked before anything acts on it, so a bad path stops the run before
+`systemctl`, `apparmor_parser` or the config checksum touch anything.
 
 ## Root or rootless
 
@@ -89,10 +96,17 @@ stops and names the directory. Files it replaces must be regular files.
 | Socket | `/run/pelican/pelican.sock` | `$XDG_RUNTIME_DIR/pelican/pelican.sock` |
 | Service | `pelican.service` (system) | `pelican.service` (systemd `--user`) |
 | Group | `pelican`: members may use the socket | none |
+| Sandbox user | `pelican-sandbox` (system, nologin, no home): instances drop to it | none |
 | Isolation | `full` | `full`, `light` or `limits_only`; see below |
 
 **Root.** The unit sets `Delegate=yes`, so the daemon owns the cgroup subtree
-below its unit and can give each instance its own limits. It also sets
+below its unit and can give each instance its own limits. It keeps the
+default `KillMode=control-group`: stopping, restarting or a crash of the
+daemon kills every process in that tree, instances included. Do not override
+`KillMode`. The unit sets no `Environment=`; the `PELICAN_*` environment
+overrides (for example `PELICAN_CGROUP_BASE`) are for tests, not for the
+service. The installer creates the unprivileged `pelican-sandbox` system user
+if it does not exist, and records that it did. It also sets
 `Restart=on-failure` and a hardening subset that still allows namespaces,
 overlay mounts and cgroup writes. The unit file lists the options it leaves
 out and why. The installer starts nothing unless you pass `--start`.
@@ -145,6 +159,10 @@ the installer refuses those when it writes a unit (`--no-systemd` still works).
 --purge            with --uninstall: also remove data, config and the group
 ```
 
+`PELICAN_INSTALL_TEST_ACCOUNTS=1` is a test hook (staged installs then run the
+group and user steps against whatever tools are first on `PATH`); do not set
+it otherwise.
+
 ## Uninstall
 
 ```sh
@@ -164,6 +182,12 @@ the install created it and neither it nor anything below it is a mount point,
 bind mounts included (checked in `/proc/self/mountinfo`; if that cannot be
 read, it refuses). With no record, `--uninstall` lists the files it would
 remove and needs `--force`.
+
+`--uninstall` removes the `pelican-sandbox` user only if the record says this
+installer created it; a user that existed before is never removed. If
+`userdel` fails (for example, processes still run as it), the uninstall exits
+non-zero and the record keeps the entry, so a later run can retry. Files under
+a kept data dir that belonged to that user then show a bare uid.
 
 ## Isolation rungs
 
@@ -224,9 +248,22 @@ changes sysctls.
 ## Building releases
 
 ```sh
-scripts/release.sh                 # dist/pelican-<ver>-{x86_64,aarch64}-linux.tar.gz + sha256sums
+scripts/release.sh                 # dist/current/pelican-<ver>-{x86_64,aarch64}-linux.tar.gz + sha256sums
 scripts/release.sh --arch x86_64   # one arch only
 ```
+
+Every run writes a new generation dir,
+`dist/generations/<ver>-<commit>-<UTC time>-<id>/`, that is never rewritten,
+and then switches the `dist/current` symlink to it in one rename. Rebuilding
+the same version therefore never mixes tarballs and `sha256sums` from two
+builds; publish from `dist/current/` (or a named generation). Delete old
+generations by hand. A failed gate leaves `current` where it was.
+
+`scripts/stage.sh` (used by `release.sh` and the tests) lays out one release
+tree. It rejects an out-dir with a newline, never replaces anything that
+appears at the out-dir after its checks (it claims the name with `mkdir`),
+and keeps the old tree in a backup dir until the new one is in place: a
+failed promotion puts it back, or names the backup dir if the name was taken.
 
 The script cross-compiles static musl `ReleaseSmall` binaries with Zig, packs
 the binary, the default config, both units, `install.sh`, `LICENSE`, `README`

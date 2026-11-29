@@ -42,13 +42,16 @@ Options:
   --uninstall        remove only what <data dir>/.install-state records; keeps
                      data and a config you edited
   --purge            with --uninstall: also remove the data dir, config and
-                     pelican group, if this script created them
+                     pelican group, if this script created them (the
+                     pelican-sandbox user goes with any --uninstall, again
+                     only if this script created it)
   --force            with --uninstall and no install record: remove the
                      known files anyway (it lists them first without --force)
   -h, --help         show this help
 
 Root:  /usr/local/bin/pelican, /etc/pelican/pelican.toml, /var/lib/pelican,
-       /etc/systemd/system/pelican.service, group 'pelican'
+       /etc/systemd/system/pelican.service, group 'pelican',
+       user 'pelican-sandbox' (system, nologin, no home)
 User:  ~/.local/bin/pelican, $XDG_CONFIG_HOME/pelican/pelican.toml,
        $XDG_DATA_HOME/pelican, ~/.config/systemd/user/pelican.service
 EOF
