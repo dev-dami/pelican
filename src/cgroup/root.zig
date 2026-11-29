@@ -1248,9 +1248,9 @@ pub fn fmtCpuMax(b: []u8, cores: ?f64, period_us: u32) Error![]const u8 {
 fn fmtIoMax(b: []u8, r: IoMax) []const u8 {
     var tb: [4][24]u8 = undefined;
     return std.fmt.bufPrint(b, "{d}:{d} rbps={s} wbps={s} riops={s} wiops={s}", .{
-        r.major,                  r.minor,
-        fmtMax(&tb[0], r.rbps),   fmtMax(&tb[1], r.wbps),
-        fmtMax(&tb[2], r.riops),  fmtMax(&tb[3], r.wiops),
+        r.major,                 r.minor,
+        fmtMax(&tb[0], r.rbps),  fmtMax(&tb[1], r.wbps),
+        fmtMax(&tb[2], r.riops), fmtMax(&tb[3], r.wiops),
     }) catch unreachable;
 }
 
