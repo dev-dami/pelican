@@ -96,6 +96,57 @@ Host
 
 The governor splits memory using pressure signals (PSI), actual use and instance priority. cgroups v2 already provide adjustable memory limits, pressure-based throttling and hierarchical accounting. Sail puts its own policy on top.
 
+### Governor limit model
+
+Condensed from the doc comments in `src/governor/root.zig` (top of file,
+`Settings`, `HardLimitMode`), which stay the source of truth. The governor is
+pure: it turns a snapshot into a `Plan`, and the daemon applies it.
+
+Two knobs, two jobs:
+
+- **`memory.high` is the elastic soft control.** The split gives each
+  resident its guaranteed `memory_min`, then a weighted fair share of demand,
+  and lends leftovers to busy instances, always keeping
+  `sum(memory.high) <= pool` and each value in `[min, max]`. Throttling and
+  reclaim keep the tree inside the budget without killing anything.
+  Hysteresis (a deadband plus a per-instance cooldown on decreases) stops
+  flapping.
+- **`memory.max` is the hard cap**, chosen by `Settings.hard_limit_mode`:
+  - `overcommit` (default): per instance
+    `max = min(instance max, pool - sum(other residents' memory_min))`, never
+    below its own `memory.high` or its current usage. The sum of maxes may
+    exceed the pool. Rare, accounted single-instance OOM kills are the price
+    of letting idle headroom be used.
+  - `strict`: `sum(memory.max) <= pool - parent_reserve` (default 256 MiB)
+    at all times. Caps are `memory.high` plus a weighted share of the slack;
+    caps of victims still being torn down count against the total. The
+    parent cannot OOM; an instance that cannot reclaim under its own max is
+    OOM-killed alone.
+
+Parent cgroup: `memory.max = pool`, `memory.high = pool - parent_headroom`
+(default 128 MiB), so the whole tree throttles before it reaches the hard
+limit. Raising the parent max is immediate. A shrink is staged: children
+follow the new pool at once and the parent `memory.high` drops at once, but
+the parent `memory.max` drops only once a fresh charge reading is at or under
+the new pool (`Plan.pending_parent_max` carries the target meanwhile). If it
+does not converge within `shrink_converge_ticks`, the governor evicts by
+policy (preemption on) or reports `shrink_blocked`.
+
+OOM containment: every instance cgroup has `memory.oom.group = 1`, so a
+parent or instance OOM kills exactly one whole instance, never the host or
+the daemon. The governor sees it in `memory.events` (`oom_kill`), evicts the
+instance (reason `oom_killed`) and counts it.
+
+Admission: spawn and resume requests queue by policy order with aging.
+Rejections carry a reason: `admission_disabled` (`max_active` is 0),
+`never_fits`, `starved_timeout` (the head waited past `head_timeout_ms`
+without room, and always at twice that), and `Plan.slot_shortfall` reports
+when the resident count would exceed `max_active`.
+
+Apply order (daemon): **evict → limits → admits → parent.** `Plan.limits`
+lists `memory.max` decreases before increases, so applying it in order never
+exceeds the total, and admits land only after room was made.
+
 ## 4. Pi-inspired minimalism
 
 The core provides only these primitives:
