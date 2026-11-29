@@ -85,4 +85,5 @@ test "default spec denies network" {
 test {
     std.testing.refAllDecls(@This());
     _ = @import("sys.zig");
+    _ = @import("seccomp.zig");
 }
