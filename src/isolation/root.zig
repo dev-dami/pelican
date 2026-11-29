@@ -319,6 +319,27 @@ test "diag formats and truncates" {
     try std.testing.expectEqualStrings("step mount: EPERM", d.message());
 }
 
+test "raiseNofile lifts the soft limit to the hard limit (real, forked)" {
+    var args: sys.CloneArgs = .{ .exit_signal = @intFromEnum(linux.SIG.CHLD) };
+    const rc = sys.clone3(&args);
+    if (!sys.ok(rc)) return error.SkipZigTest;
+    if (rc == 0) {
+        var lim: linux.rlimit = undefined;
+        if (!sys.ok(linux.prlimit(0, .NOFILE, null, &lim))) linux.exit_group(10);
+        const low: linux.rlimit = .{ .cur = 64, .max = lim.max };
+        if (!sys.ok(linux.prlimit(0, .NOFILE, &low, null))) linux.exit_group(11);
+        if (raiseNofile() != lim.max) linux.exit_group(12);
+        if (!sys.ok(linux.prlimit(0, .NOFILE, null, &lim)) or lim.cur != lim.max) linux.exit_group(13);
+        linux.exit_group(0);
+    }
+    try std.testing.expectEqual(@as(u32, 0), sys.exitCode(try sys.waitPid(@intCast(rc))));
+}
+
+test "fd budget per rung" {
+    try std.testing.expect(fdsPerInstance(.full) > fdsPerInstance(.light));
+    try std.testing.expect(fdsPerInstance(.limits_only) >= 2);
+}
+
 test {
     std.testing.refAllDecls(@This());
     _ = impl;

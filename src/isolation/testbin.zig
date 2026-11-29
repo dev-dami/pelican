@@ -128,9 +128,9 @@ pub fn main(init: std.process.Init) !u8 {
     if (c.reduced.missing.any()) {
         const m = c.reduced.missing;
         std.debug.print("c3h: reduced missing={s}{s}{s}{s}{s} inet_seccomp={d} unix_denied={d} host_abstract_unix={d} signal_scope={d}\n", .{
-            if (m.user) "user," else "",                   if (m.pid) "pid," else "",                       if (m.net) "net," else "",
-            if (m.ipc) "ipc," else "",                     if (m.uts) "uts," else "",                       @intFromBool(c.reduced.inet_seccomp),
-            @intFromBool(c.reduced.unix_denied),          @intFromBool(c.reduced.host_abstract_unix),     @intFromBool(c.reduced.signal_scope),
+            if (m.user) "user," else "",         if (m.pid) "pid," else "",                  if (m.net) "net," else "",
+            if (m.ipc) "ipc," else "",           if (m.uts) "uts," else "",                  @intFromBool(c.reduced.inet_seccomp),
+            @intFromBool(c.reduced.unix_denied), @intFromBool(c.reduced.host_abstract_unix), @intFromBool(c.reduced.signal_scope),
         });
     }
     if (std.mem.eql(u8, cmd, "run")) return @truncate(try iso.wait(c));
