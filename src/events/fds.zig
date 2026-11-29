@@ -8,13 +8,64 @@ const check = loop_mod.check;
 pub const fd_t = linux.fd_t;
 pub const Error = loop_mod.Error || error{ InvalidTrigger, NameTooLong };
 
-/// Blocks `sigs` for the calling thread (call before spawning threads so they
-/// inherit the mask) and returns a non-blocking signalfd for them.
-pub fn signalFd(sigs: []const linux.SIG) Error!fd_t {
+/// Signals the daemon handles through its signalfd. SIGCHLD is deliberately
+/// absent: see "Child reaping" below.
+pub const managed_signals = [_]linux.SIG{ .TERM, .INT, .HUP, .QUIT, .USR1, .USR2 };
+
+/// Block `managed_signals` in the calling thread. The daemon MUST call this
+/// in main before starting any thread (threads inherit the mask; a thread
+/// without it would take the signal with its default action and kill the
+/// process instead of feeding the signalfd). Returns the previous mask.
+pub fn blockManagedSignals() Error!linux.sigset_t {
+    return blockSignals(&managed_signals);
+}
+
+/// signalfd for `managed_signals`; call after `blockManagedSignals`.
+pub fn managedSignalFd() Error!fd_t {
+    return signalFd(&managed_signals);
+}
+
+fn blockSignals(sigs: []const linux.SIG) Error!linux.sigset_t {
     var set = linux.sigemptyset();
     for (sigs) |s| linux.sigaddset(&set, s);
-    _ = try check(linux.sigprocmask(linux.SIG.BLOCK, &set, null));
-    return @intCast(try check(linux.signalfd(-1, &set, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC)));
+    var old: linux.sigset_t = undefined;
+    _ = try check(linux.sigprocmask(linux.SIG.BLOCK, &set, &old));
+    return old;
+}
+
+/// Blocks `sigs` for the calling thread (call before spawning threads so they
+/// inherit the mask) and returns a non-blocking signalfd for them. If the
+/// signalfd cannot be created, the previous mask is restored.
+pub fn signalFd(sigs: []const linux.SIG) Error!fd_t {
+    return signalFdWith(sigs, linux.signalfd);
+}
+
+fn signalFdWith(sigs: []const linux.SIG, create: anytype) Error!fd_t {
+    var set = linux.sigemptyset();
+    for (sigs) |s| linux.sigaddset(&set, s);
+    const old = try blockSignals(sigs);
+    const r = create(-1, &set, linux.SFD.NONBLOCK | linux.SFD.CLOEXEC);
+    if (linux.errno(r) != .SUCCESS) {
+        _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
+        _ = try check(r);
+        unreachable;
+    }
+    return @intCast(r);
+}
+
+// Child reaping (single owner): each child is reaped only through its own
+// pidfd (`reapPidFd`, waitid P_PIDFD). For that to work SIGCHLD must stay at
+// its default disposition: never SIG_IGN and never SA_NOCLDWAIT (either makes
+// the kernel auto-reap, so waitid finds nothing), and nothing in the process
+// may call waitpid(-1)/wait() (it would steal another owner's exit status).
+// `sigchldReapable` checks the disposition at startup.
+
+/// True when SIGCHLD's disposition still allows pidfd reaping.
+pub fn sigchldReapable() bool {
+    var cur: linux.Sigaction = undefined;
+    if (linux.errno(linux.sigaction(.CHLD, null, &cur)) != .SUCCESS) return false;
+    if (cur.handler.handler == linux.SIG.IGN) return false;
+    return cur.flags & linux.SA.NOCLDWAIT == 0;
 }
 
 /// Unblocks `sigs` again (for clean shutdown and tests).
@@ -113,6 +164,45 @@ test "signalfd delivers a blocked signal through the loop" {
     _ = linux.kill(linux.getpid(), .USR2);
     try loop.run({});
     try testing.expectEqual(@as(u32, @intFromEnum(linux.SIG.USR2)), s.signo);
+}
+
+fn currentMask() linux.sigset_t {
+    var cur: linux.sigset_t = undefined;
+    _ = linux.sigprocmask(linux.SIG.BLOCK, null, &cur);
+    return cur;
+}
+
+test "blockManagedSignals blocks the set and threads inherit it" {
+    const old = try blockManagedSignals();
+    defer _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
+    const T = struct {
+        ok: bool = false,
+        fn run(s: *@This()) void {
+            const m = currentMask();
+            s.ok = true;
+            for (managed_signals) |sig| s.ok = s.ok and linux.sigismember(&m, sig);
+        }
+    };
+    var t: T = .{};
+    const th = try std.Thread.spawn(.{}, T.run, .{&t});
+    th.join();
+    try testing.expect(t.ok);
+    const sfd = try managedSignalFd();
+    _ = linux.close(sfd);
+    try testing.expect(sigchldReapable());
+}
+
+test "signalFd restores the mask when signalfd creation fails" {
+    const before = currentMask();
+    try testing.expect(!linux.sigismember(&before, .USR1));
+    const Fail = struct {
+        fn f(_: fd_t, _: *const linux.sigset_t, _: u32) usize {
+            return @bitCast(@as(isize, -@as(isize, @intFromEnum(linux.E.MFILE))));
+        }
+    };
+    try testing.expectError(error.SyscallFailed, signalFdWith(&.{.USR1}, Fail.f));
+    const after = currentMask();
+    try testing.expect(!linux.sigismember(&after, .USR1));
 }
 
 test "pidfd becomes readable on child exit and reaps the exit code" {
