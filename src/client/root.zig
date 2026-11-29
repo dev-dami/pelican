@@ -60,7 +60,14 @@ pub const Client = struct {
         var p = protocol.Obj.init(a);
         try p.int(a, "version", protocol.version);
         try p.str(a, "client", "pelican " ++ cli_version);
-        const r = try c.call(a, .hello, p.value());
+        const r = c.call(a, .hello, p.value()) catch |e| switch (e) {
+            // Refused at accept: the daemon may close before our hello
+            // lands (EPIPE on send); its id-0 error is still readable.
+            error.ConnectionClosed => c.wait(a, 0, null, struct {
+                fn f(_: ?*anyopaque, _: protocol.Message) void {}
+            }.f) catch return e,
+            else => return e,
+        };
         if (r.@"error") |e| {
             if (std.mem.eql(u8, e.code, protocol.code.version_mismatch)) return error.VersionMismatch;
             if (std.mem.eql(u8, e.code, protocol.code.permission_denied)) return error.PermissionDenied;
@@ -968,4 +975,34 @@ test "client refuses a daemon that is neither root nor us" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+fn rejectOnce(fd: i32) void {
+    const c = linux.accept4(fd, null, null, linux.SOCK.CLOEXEC);
+    if (linux.errno(c) != .SUCCESS) return;
+    const line = "{\"v\":1,\"id\":0,\"error\":{\"code\":\"peer_rejected\",\"message\":\"sandboxed peers may not use the pelican daemon: test\"}}\n";
+    _ = linux.write(@intCast(c), line, line.len);
+    _ = linux.close(@intCast(c));
+}
+
+test "client: peer_rejected at accept is reported with the daemon's reason" {
+    var pb: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "/tmp/pelican-i1fix-rej-{d}.sock", .{linux.getpid()});
+    var zb: [97]u8 = undefined;
+    const zp = try std.fmt.bufPrintZ(&zb, "{s}", .{path});
+    _ = linux.unlink(zp);
+    defer _ = linux.unlink(zp);
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(addr.path[0..path.len], path);
+    const fd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    defer _ = linux.close(fd);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))));
+    _ = linux.listen(fd, 4);
+    for (0..3) |_| {
+        const th = try std.Thread.spawn(.{}, rejectOnce, .{fd});
+        var rej: Client.Rejection = .{};
+        try testing.expectError(error.PeerRejected, Client.connectWith(testing.io, path, &rej));
+        th.join();
+        try testing.expect(std.mem.indexOf(u8, rej.message(), "sandboxed") != null);
+    }
 }
