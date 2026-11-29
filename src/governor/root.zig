@@ -92,6 +92,13 @@ pub const Settings = struct {
     /// arrivals and growth fit without forcing other limits down inside
     /// their cooldown. Ignored when memory_elastic is off.
     lend_reserve: f64 = 0.10,
+    /// Aging: a waiting request gains one priority step (for ordering only,
+    /// never for preemption) per this much wait. 0 = off.
+    aging_ms: u64 = 30_000,
+    /// Backfill: while the head request is blocked, smaller later requests
+    /// may pass it (without preempting anything) until the head has waited
+    /// this long; then nothing passes it.
+    backfill_window_ms: u64 = 60_000,
 };
 
 pub const Pressure = struct { some_avg10: f32 = 0, full_avg10: f32 = 0 };
@@ -185,11 +192,18 @@ pub const Evict = struct { id: []const u8, reason: EvictReason, freed: u64 };
 pub const Admit = struct { id: []const u8, kind: RequestKind, high: u64, max: u64 };
 pub const QueueReason = enum { max_active, memory, behind };
 pub const Queued = struct { id: []const u8, kind: RequestKind, reason: QueueReason };
+pub const RejectReason = enum {
+    /// Default above the instance max (or min above max), or more than the
+    /// high watermark / pool could ever hold.
+    never_fits,
+};
+pub const Rejected = struct { id: []const u8, kind: RequestKind, reason: RejectReason };
 
 pub const Plan = struct {
     limits: []const Limit = &.{},
     admit: []const Admit = &.{},
     queue: []const Queued = &.{},
+    reject: []const Rejected = &.{},
     evict: []const Evict = &.{},
     freeze: []const []const u8 = &.{},
     /// Projected numbers after the plan is applied.
@@ -211,7 +225,7 @@ pub const Plan = struct {
     forced_decreases: u32 = 0,
 
     pub fn decisionCount(self: Plan) usize {
-        return self.limits.len + self.admit.len + self.queue.len + self.evict.len + self.freeze.len;
+        return self.limits.len + self.admit.len + self.queue.len + self.reject.len + self.evict.len + self.freeze.len;
     }
 };
 
@@ -418,8 +432,24 @@ fn runLess(c: Ctx, a: *Work, b: *Work) bool {
     if (a.inst.priority != b.inst.priority) return a.inst.priority < b.inst.priority;
     return c.pol.evictBefore(c.pol.ctx, a.inst, b.inst, c.snap.now_ms);
 }
-fn admitLess(c: Ctx, a: Request, b: Request) bool {
-    return c.pol.admitBefore(c.pol.ctx, &a, &b);
+/// A request with its aged priority in `key` (ordering only).
+const Ranked = struct { r: *const Request, key: Request };
+fn admitLess(c: Ctx, a: Ranked, b: Ranked) bool {
+    return c.pol.admitBefore(c.pol.ctx, &a.key, &b.key);
+}
+
+/// Priority plus one step per `aging_ms` waited, capped at maxInt(i8).
+fn agedPriority(p: i8, arrived_ms: i64, now: i64, aging_ms: u64) i8 {
+    if (aging_ms == 0) return p;
+    const steps = @min(elapsed(arrived_ms, now) / aging_ms, 255);
+    return @intCast(@min(@as(i64, p) + @as(i64, @intCast(steps)), std.math.maxInt(i8)));
+}
+
+/// True if no amount of eviction could ever admit `r` under this budget.
+fn neverFits(r: *const Request, bud: Budget, pool: u64, high_b: u64) bool {
+    if (r.memory_min > r.memory_max or r.memory_default > r.memory_max) return true;
+    const rb = Bounds.of(r.memory_min, r.memory_default, r.memory_max);
+    return rb.min > pool or bud.runtime_reserve +| rb.def > high_b;
 }
 
 /// Eviction candidates in order, consumed by cursors.
@@ -510,9 +540,10 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     var cands: Cands = .{ .passive = passive.items, .running = running.items };
 
     // 2. Pressure / budget.
-    var top_req: i32 = std.math.minInt(i32);
-    for (snap.requests) |r| top_req = @max(top_req, r.priority);
-    const beneficiary = @max(top_req, top_running);
+    // Pressure preempts only on behalf of a higher-priority running exec.
+    // Requests get room through admission, which simulates first and only
+    // evicts when the request is then admitted.
+    const beneficiary = top_running;
     {
         const psi_spike = snap.psi.full_avg10 >= s.evict_psi_full;
         var target = low_b;
@@ -545,16 +576,32 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     }
 
     // 3. Admission.
-    const reqs = try arena.dupe(Request, snap.requests);
-    std.mem.sort(Request, reqs, c, admitLess);
-    var admit_bounds: std.ArrayList(struct { r: *const Request, b: Bounds }) = .empty;
-    var blocked = false;
-    var picks: std.ArrayList(*Work) = .empty;
-    for (reqs) |*r| {
-        if (blocked) {
-            try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .behind });
+    var rejects: std.ArrayList(Rejected) = .empty;
+    var ranked: std.ArrayList(Ranked) = .empty;
+    try ranked.ensureTotalCapacity(arena, snap.requests.len);
+    for (snap.requests) |*r| {
+        if (neverFits(r, bud, pool, high_b)) {
+            try rejects.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .never_fits });
             continue;
         }
+        var key = r.*;
+        key.priority = agedPriority(r.priority, r.arrived_ms, now, s.aging_ms);
+        ranked.appendAssumeCapacity(.{ .r = r, .key = key });
+    }
+    std.mem.sort(Ranked, ranked.items, c, admitLess);
+    var admit_bounds: std.ArrayList(struct { r: *const Request, b: Bounds }) = .empty;
+    // Wait of the first blocked request. While set and under the backfill
+    // window, later requests may pass it but preempt nothing; past the
+    // window nothing passes it (bounded bypass, no starvation of big ones).
+    var head_wait: ?u64 = null;
+    var picks: std.ArrayList(*Work) = .empty;
+    for (ranked.items) |rk| {
+        const r = rk.r;
+        const backfill = head_wait != null;
+        if (head_wait) |hw| if (hw >= s.backfill_window_ms) {
+            try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .behind });
+            continue;
+        };
         const rb = Bounds.of(r.memory_min, r.memory_default, r.memory_max);
         const want = rb.def;
         // Plan the evictions needed, commit only if they suffice.
@@ -582,7 +629,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             if (pick == null) while (ri < cands.running.len) : (ri += 1) {
                 const w = cands.running[ri];
                 if (w.evict != null or w.protected) continue;
-                if (mayPreempt(s, w, r.priority)) {
+                if (!backfill and mayPreempt(s, w, r.priority)) {
                     pick = w;
                     ri += 1;
                 }
@@ -609,7 +656,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         } else {
             const reason: QueueReason = if (sim_active >= bud.max_active) .max_active else .memory;
             try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = reason });
-            blocked = true;
+            if (head_wait == null) head_wait = elapsed(r.arrived_ms, now);
         }
     }
 
@@ -767,6 +814,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             .limits = limits.items,
             .admit = admits.items,
             .queue = queued.items,
+            .reject = rejects.items,
             .evict = evicts.items,
             .freeze = freezes.items,
             .pool = pool,
