@@ -516,12 +516,12 @@ test "await: timeout via expire, cancel, deinit cancels the rest" {
     {
         var bus = try Bus.init(testing.allocator, .{ .max_awaiters = 3 });
         defer bus.deinit();
-        _ = try bus.awaitTopic("x", .{ .client = 1 }, 5, &rec, Rec.cb);
+        _ = try bus.awaitTopic("x", .{ .client = 1 }, 60_000, &rec, Rec.cb);
         const c = try bus.awaitTopic("y", .{ .client = 2 }, 0, &rec, Rec.cb);
         _ = try bus.awaitTopic("*", .{ .client = 3 }, 0, &rec, Rec.cb);
         try testing.expectError(error.TooManyAwaiters, bus.awaitTopic("z", .{ .client = 4 }, 0, &rec, Rec.cb));
         try testing.expectEqual(@as(usize, 0), bus.expire(loop_mod.nowNs()));
-        try testing.expectEqual(@as(usize, 1), bus.expire(loop_mod.nowNs() + 10 * std.time.ns_per_ms));
+        try testing.expectEqual(@as(usize, 1), bus.expire(loop_mod.nowNs() + 61 * std.time.ns_per_s));
         try testing.expect(bus.cancelAwait(c));
         try testing.expect(!bus.cancelAwait(c));
     }
@@ -538,9 +538,9 @@ test "loop-driven: emit wakes dispatch, await timeout fires from loop timer" {
     var rec: Rec = .{};
     var subrec: Rec = .{};
     try bus.subscribe(.{ .ctx = &subrec, .on_event = Rec.sub });
+    const t0 = loop_mod.nowNs();
     _ = try bus.awaitTopic("never.happens", .{ .client = 9 }, 20, &rec, Rec.cb);
     for (0..10) |_| _ = try bus.emit(.{ .topic = "t.x" });
-    const t0 = loop_mod.nowNs();
     while (rec.timeouts == 0 and loop_mod.nowNs() - t0 < std.time.ns_per_s) _ = try loop.poll({}, 100);
     try testing.expectEqual(@as(usize, 10), subrec.events);
     try testing.expectEqual(@as(usize, 1), rec.timeouts);
