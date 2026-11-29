@@ -110,7 +110,7 @@ pub const Modules = struct {
     last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false } = .{},
     sandbox: ?struct { uid: u32, gid: u32 } = null,
 
-    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable };
+    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, paths: Paths, mode: platform.Mode, log: ?*std.Io.Writer, settings: Settings) InitError!*Modules {
         const m = try gpa.create(Modules);
@@ -292,7 +292,7 @@ pub const Modules = struct {
         return .{ .ok = d };
     }
 
-    fn setupCgroup(self: *Modules) error{OutOfMemory}!void {
+    fn setupCgroup(self: *Modules) error{ OutOfMemory, CgroupNotOwned }!void {
         const pa = self.perm.allocator();
         var opts: cgroup.Options = .{ .mode = self.settings.cgroup_mode };
         if (self.paths.cgroup_root) |r| opts.root_path = r;
@@ -303,6 +303,12 @@ pub const Modules = struct {
         var b = base;
         const tree = cgroup.setup(pa, b, self.hostLimits(self.cfg)) catch |e| {
             b.deinit();
+            // Policy: never adopt a tree that still holds processes or that
+            // we did not mark; the operator stops/cleans it first.
+            if (e == error.NotOwned or e == error.Exists) {
+                self.say("cgroup: {s} exists and is not ours to adopt ({s}): instances from a previous daemon may still run. Run `pelican daemon stop`, or kill and remove that cgroup tree, then start again", .{ base.path, @errorName(e) });
+                return error.CgroupNotOwned;
+            }
             return self.degrade(try std.fmt.allocPrint(pa, "cgroup: setup under {s} failed ({s}); instances run without memory limits", .{ base.path, @errorName(e) }));
         };
         b.deinit();
