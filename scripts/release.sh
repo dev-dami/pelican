@@ -52,14 +52,7 @@ for arch in $arches; do
     *) echo "release.sh: unsupported arch $arch" >&2; exit 64 ;;
   esac
   bin="$work/build-$arch/bin/pelican"
-  if [[ -n "${PELICAN_RELEASE_TEST_BIN:-}" && "$arch" == "$(uname -m)" ]]; then
-    # Test hook: use this prebuilt binary instead of building; every gate
-    # below still runs on it.
-    mkdir -p "$work/build-$arch/bin"
-    cp "$PELICAN_RELEASE_TEST_BIN" "$bin"
-  else
-    (cd "$repo" && zig build -Doptimize=ReleaseSmall -Dtarget="$arch-linux-musl" --prefix "$work/build-$arch")
-  fi
+  (cd "$repo" && zig build -Doptimize=ReleaseSmall -Dtarget="$arch-linux-musl" --prefix "$work/build-$arch")
 
   # The binary must be a static ELF for the right machine.
   if command -v file >/dev/null; then
