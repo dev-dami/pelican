@@ -187,6 +187,8 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         .policy = policy,
         .log = ctx.err,
         .socket_path = paths.socket,
+        // Peers inside any instance cgroup are refused (sandbox -> socket).
+        .instance_cgroup_prefix = if (mods.tree) |t| try std.fmt.allocPrint(a, "{s}/i-", .{t.base.rel()}) else null,
     });
     defer srv.deinit();
     logLine(ctx.err, "listening on {s} (mode {s}, rung {s}, pid {d}, socket {o}, nofile {d})", .{ paths.socket, @tagName(mode), if (mods.rung) |r| @tagName(r) else "unknown", linux.getpid(), sock_mode, nofile });

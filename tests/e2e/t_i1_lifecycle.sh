@@ -243,6 +243,14 @@ if [[ $is_root -eq 1 ]]; then
     VISIBLE) notok "socket path visible inside a full-rung instance" ;;
     *)       notok "sandbox->socket probe (exec failed)"; diag "$out" ;;
   esac
+  # The daemon's own check: a host-side client placed in the instance
+  # cgroup (as if it escaped the rootfs) is refused by SO_PEERCRED.
+  out="$(sh -c 'echo $$ > "$1/cgroup.procs" && exec "$2" status' _ "$cg/i-w1" "$PELICAN" 2>&1)"; hrc=$?
+  if [[ $hrc -ne 0 ]] && grep -Eqi 'permission|denied|refused' <<<"$out"; then
+    ok "peer inside instance cgroup rejected by the daemon"
+  else
+    notok "peer inside instance cgroup rejected by the daemon"; diag "rc=$hrc: $out"
+  fi
 else
   # Light rung: host fs is visible, so try the real client from inside.
   out="$(P exec w1 -- /usr/bin/env "PELICAN_SOCKET=$sock" "$PELICAN" status 2>&1)"; hrc=$?
