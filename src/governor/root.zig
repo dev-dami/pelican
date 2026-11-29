@@ -359,7 +359,7 @@ pub const Governor = struct {
 
 fn fracOf(x: u64, f: f64) u64 {
     const v = @as(f64, @floatFromInt(x)) * f;
-    if (v <= 0) return 0;
+    if (!(v > 0)) return 0; // also NaN
     if (v >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
     return @intFromFloat(v);
 }
@@ -444,7 +444,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         if (memo) |m| if (m.get(inst.id)) |mm| {
             if (w.prev_high == 0) w.prev_high = mm.high;
             w.limit_ms = mm.limit_ms;
-            if (mm.admit_ms) |t| w.protected = now - t < @as(i64, @intCast(s.cooldown_ms));
+            if (mm.admit_ms) |t| w.protected = inCooldown(t, now, s.cooldown_ms);
         };
         acct.used +|= inst.memory_current;
         acct.guaranteed +|= w.b.min;
@@ -470,7 +470,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         if (w.protected or w.inst.state == .running) continue;
         if (w.inst.isAwaiting()) {
             if (s.hibernate_on_await) try doEvict(arena, &evicts, &acct, w, .awaiting);
-        } else if (now - w.inst.last_active_ms >= @as(i64, @intCast(s.idle_timeout_ms))) {
+        } else if (elapsed(w.inst.last_active_ms, now) >= s.idle_timeout_ms) {
             try doEvict(arena, &evicts, &acct, w, .idle_timeout);
         }
     };
@@ -589,7 +589,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     // 4. Suspend.
     if (s.suspend_enabled) for (works.items) |*w| {
         if (w.evict != null or w.inst.state != .idle or w.inst.isAwaiting()) continue;
-        if (now - w.inst.last_active_ms >= @as(i64, @intCast(s.suspend_after_ms))) try freezes.append(arena, w.inst.id);
+        if (elapsed(w.inst.last_active_ms, now) >= s.suspend_after_ms) try freezes.append(arena, w.inst.id);
     };
 
     // 5. Elastic split over survivors + admitted.
@@ -751,7 +751,13 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
 
 fn inCooldown(t: ?i64, now: i64, cooldown_ms: u64) bool {
     const last = t orelse return false;
-    return now - last < @as(i64, @intCast(@min(cooldown_ms, std.math.maxInt(i63))));
+    return elapsed(last, now) < cooldown_ms;
+}
+
+/// Milliseconds from `then` to `now`, saturating; 0 if `then` is in the future.
+fn elapsed(then: i64, now: i64) u64 {
+    const d = now -| then;
+    return if (d <= 0) 0 else @intCast(d);
 }
 
 /// Weighted max-min fair split of `total` with per-item caps. Writes each
