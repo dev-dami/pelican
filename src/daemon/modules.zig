@@ -41,6 +41,8 @@ pub const Settings = struct {
     exec_gid: u32 = 65534,
     /// Test override for the probed rung.
     rung: ?platform.Rung = null,
+    /// Tests: false skips the host probe (rung unknown unless `rung` is set).
+    probe_rung: bool = true,
 };
 
 const Proc = struct {
@@ -114,7 +116,7 @@ pub const Modules = struct {
             },
         }
         // rung
-        if (platform.probe(pa)) |p| {
+        if (!settings.probe_rung) {} else if (platform.probe(pa)) |p| {
             m.rung = platform.rungFor(p) catch null;
         } else |_| {}
         if (settings.rung) |r| m.rung = r;
@@ -681,6 +683,15 @@ fn testPaths(a: std.mem.Allocator, root: []const u8, cg_base: ?[]const u8) !Path
     };
 }
 
+/// `want` = the refusal code, or "" for "the gate let it through".
+fn expectGate(want: []const u8, got: anytype) !void {
+    if (want.len > 0) return std.testing.expectEqualStrings(want, got.fail.code);
+    if (got == .fail) {
+        try std.testing.expect(!std.mem.eql(u8, got.fail.code, protocol.code.permission_denied));
+        try std.testing.expect(!std.mem.eql(u8, got.fail.code, protocol.code.unsupported));
+    }
+}
+
 test "exec gate: unknown rung, no opt-in, and group-member callers are refused" {
     const gpa = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(gpa);
@@ -693,21 +704,21 @@ test "exec gate: unknown rung, no opt-in, and group-member callers are refused" 
     const argv: []const []const u8 = &.{ "/bin/sh", "-c", "touch /tmp/pelican-c6-gate-ran" };
     const Case = struct { s: Settings, uid: u32, code: []const u8 };
     const cases = [_]Case{
-        // platform probe is a stub: rung unknown -> refused, even with opt-in.
-        .{ .s = .{ .allow_host_exec = true }, .uid = euid, .code = protocol.code.unsupported },
+        // Rung unknown (no probe) -> refused, even with opt-in.
+        .{ .s = .{ .allow_host_exec = true, .probe_rung = false }, .uid = euid, .code = protocol.code.unsupported },
         .{ .s = .{ .rung = .limits_only }, .uid = euid, .code = protocol.code.permission_denied },
         .{ .s = .{ .rung = .limits_only, .allow_host_exec = true }, .uid = 4242, .code = protocol.code.permission_denied },
-        // Gate passed: the (stub) registry answers next.
-        .{ .s = .{ .rung = .limits_only, .allow_host_exec = true }, .uid = euid, .code = protocol.code.not_implemented },
+        // Gate passed ("" = anything but a refusal; the registry answers next).
+        .{ .s = .{ .rung = .limits_only, .allow_host_exec = true }, .uid = euid, .code = "" },
     };
     for (cases) |cs| {
         const m = try Modules.init(gpa, std.testing.io, paths, .rootless, null, cs.s);
         defer m.deinit();
         const r = m.backend().exec(a, .{ .uid = cs.uid, .gid = cs.uid }, "web", argv);
-        try std.testing.expectEqualStrings(cs.code, r.fail.code);
-        // spawn with a command is gated the same way.
-        const sp = m.backend().spawn(a, .{ .name = "web", .argv = argv, .caller = .{ .uid = cs.uid, .gid = cs.uid } });
-        try std.testing.expectEqualStrings(cs.code, sp.fail.code);
+        try expectGate(cs.code, r);
+        // spawn with a command is gated the same way (refusal cases only:
+        // a passing spawn would really launch).
+        if (cs.code.len > 0) try expectGate(cs.code, m.backend().spawn(a, .{ .name = "web", .argv = argv, .caller = .{ .uid = cs.uid, .gid = cs.uid } }));
     }
     try std.testing.expect(linux.errno(linux.access("/tmp/pelican-c6-gate-ran", 0)) == .NOENT);
 }
