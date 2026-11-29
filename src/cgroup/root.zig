@@ -306,13 +306,29 @@ fn fmtMax(b: []u8, v: ?u64) []const u8 {
     return if (v) |x| fmtNum(b, x) else "max";
 }
 
+/// Kernel limits for cpu.max (kernel/sched/core.c): quota >= 1ms, period
+/// 1ms..1s.
+pub const cpu_quota_min_us = 1000;
+pub const cpu_period_max_us = 1_000_000;
+
 /// cpu.max line from cores: "<quota> <period>" or "max <period>".
+/// The quota is never rounded up past the request: when cores*period falls
+/// under the 1000us kernel minimum, the period is scaled up instead
+/// (quota 1000, period ceil(1000/cores)), so the cap is at most `cores`.
+/// Below 0.001 cores (1000us per 1s) it returns InvalidArgument.
 pub fn fmtCpuMax(b: []u8, cores: ?f64, period_us: u32) Error![]const u8 {
-    if (period_us < 1000 or period_us > 1_000_000) return error.InvalidArgument;
+    if (period_us < 1000 or period_us > cpu_period_max_us) return error.InvalidArgument;
     const c = cores orelse return std.fmt.bufPrint(b, "max {d}", .{period_us}) catch unreachable;
     if (!(c > 0) or c > 1_000_000) return error.InvalidArgument;
-    const q: u64 = @max(1000, @as(u64, @intFromFloat(@round(c * @as(f64, @floatFromInt(period_us))))));
-    return std.fmt.bufPrint(b, "{d} {d}", .{ q, period_us }) catch unreachable;
+    const exact = c * @as(f64, @floatFromInt(period_us));
+    if (exact >= cpu_quota_min_us) {
+        // Floor (with a tiny epsilon for float noise) so the cap never grows.
+        const q: u64 = @intFromFloat(@floor(exact + 1e-6));
+        return std.fmt.bufPrint(b, "{d} {d}", .{ q, period_us }) catch unreachable;
+    }
+    const p = @ceil(@as(f64, cpu_quota_min_us) / c - 1e-9);
+    if (p > cpu_period_max_us) return error.InvalidArgument;
+    return std.fmt.bufPrint(b, "{d} {d}", .{ @as(u64, cpu_quota_min_us), @as(u64, @intFromFloat(p)) }) catch unreachable;
 }
 
 fn fmtIoMax(b: []u8, r: IoMax) []const u8 {
@@ -609,7 +625,12 @@ test "cpu.max from cores" {
     var b: [64]u8 = undefined;
     try std.testing.expectEqualStrings("300000 100000", try fmtCpuMax(&b, 3.0, 100_000));
     try std.testing.expectEqualStrings("50000 100000", try fmtCpuMax(&b, 0.5, 100_000));
-    try std.testing.expectEqualStrings("1000 100000", try fmtCpuMax(&b, 0.001, 100_000));
+    // Under the 1000us kernel minimum the period grows instead of the
+    // quota, so the cap never loosens.
+    try std.testing.expectEqualStrings("1000 1000000", try fmtCpuMax(&b, 0.001, 100_000));
+    try std.testing.expectEqualStrings("1000 200000", try fmtCpuMax(&b, 0.005, 100_000));
+    try std.testing.expectEqualStrings("1000 333334", try fmtCpuMax(&b, 0.003, 100_000));
+    try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, 0.0009, 100_000));
     try std.testing.expectEqualStrings("max 100000", try fmtCpuMax(&b, null, 100_000));
     try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, -1, 100_000));
     try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, std.math.nan(f64), 100_000));
