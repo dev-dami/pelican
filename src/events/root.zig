@@ -5,7 +5,9 @@
 //!   one timerfd, cross-thread `stop`.
 //! - `fds` (fds.zig): signalfd, pidfd (+reap), PSI triggers, inotify, io_uring probe.
 //!   Daemon startup order: `fds.blockManagedSignals()` first thing in main,
-//!   before any thread exists; `fds.sigchldReapable()` must hold (SIGCHLD at
+//!   before any thread exists (it calls `fds.assertSingleThreaded()` and
+//!   fails with error.ThreadsAlreadyRunning otherwise; the daemon must call
+//!   it before spawning anything); `fds.sigchldReapable()` must hold (SIGCHLD at
 //!   default, children reaped only via their pidfd, never waitpid(-1)).
 //! - `Bus` (bus.zig): bounded MPSC queue with QueueFull backpressure, batched
 //!   dispatch to awaiters (topic patterns + timeout + on_wake hook) and subscribers.

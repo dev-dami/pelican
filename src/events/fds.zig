@@ -6,18 +6,55 @@ const loop_mod = @import("loop.zig");
 const check = loop_mod.check;
 
 pub const fd_t = linux.fd_t;
-pub const Error = loop_mod.Error || error{ InvalidTrigger, NameTooLong };
+pub const Error = loop_mod.Error || error{ InvalidTrigger, NameTooLong, ThreadsAlreadyRunning };
 
 /// Signals the daemon handles through its signalfd. SIGCHLD is deliberately
 /// absent: see "Child reaping" below.
 pub const managed_signals = [_]linux.SIG{ .TERM, .INT, .HUP, .QUIT, .USR1, .USR2 };
 
 /// Block `managed_signals` in the calling thread. The daemon MUST call this
-/// in main before starting any thread (threads inherit the mask; a thread
-/// without it would take the signal with its default action and kill the
-/// process instead of feeding the signalfd). Returns the previous mask.
+/// first thing in main, before starting any thread (threads inherit the
+/// mask; a thread without it would take the signal with its default action
+/// and kill the process instead of feeding the signalfd). It enforces that:
+/// `assertSingleThreaded` runs first, and error.ThreadsAlreadyRunning is
+/// returned (mask unchanged) if another thread exists. Returns the previous
+/// mask.
 pub fn blockManagedSignals() Error!linux.sigset_t {
+    try assertSingleThreaded();
     return blockSignals(&managed_signals);
+}
+
+/// error.ThreadsAlreadyRunning unless /proc/self/task has exactly one entry
+/// (the caller). A thread that was just joined can linger in /proc for a
+/// moment after its tid is cleared, so a count above one is re-checked for
+/// up to ~100 ms before failing; a live thread never passes. error.
+/// SyscallFailed when /proc/self/task cannot be read (fails closed).
+pub fn assertSingleThreaded() Error!void {
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        if (try taskCount() == 1) return;
+        if (tries >= 50) return error.ThreadsAlreadyRunning;
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 2 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+}
+
+fn taskCount() Error!usize {
+    const fd: fd_t = @intCast(try check(linux.open("/proc/self/task", .{ .DIRECTORY = true, .CLOEXEC = true }, 0)));
+    defer _ = linux.close(fd);
+    var buf: [4096]u8 align(8) = undefined;
+    var n: usize = 0;
+    while (true) {
+        const r = try check(linux.getdents64(fd, &buf, buf.len));
+        if (r == 0) return n;
+        var off: usize = 0;
+        while (off < r) {
+            const d: *align(1) const linux.dirent64 = @ptrCast(&buf[off]);
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[off + @offsetOf(linux.dirent64, "name")])), 0);
+            if (!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) n += 1;
+            off += d.reclen;
+        }
+    }
 }
 
 /// signalfd for `managed_signals`; call after `blockManagedSignals`.
@@ -190,6 +227,29 @@ test "blockManagedSignals blocks the set and threads inherit it" {
     const sfd = try managedSignalFd();
     _ = linux.close(sfd);
     try testing.expect(sigchldReapable());
+}
+
+test "fix2: blockManagedSignals refuses when another thread is running" {
+    try assertSingleThreaded();
+    const before = currentMask();
+    const T = struct {
+        go: std.atomic.Value(bool) = .init(false),
+        fn run(s: *@This()) void {
+            while (!s.go.load(.acquire)) {
+                var ts: linux.timespec = .{ .sec = 0, .nsec = 1 * std.time.ns_per_ms };
+                _ = linux.nanosleep(&ts, null);
+            }
+        }
+    };
+    var t: T = .{};
+    const th = try std.Thread.spawn(.{}, T.run, .{&t});
+    defer th.join();
+    defer t.go.store(true, .release);
+    try testing.expectError(error.ThreadsAlreadyRunning, assertSingleThreaded());
+    try testing.expectError(error.ThreadsAlreadyRunning, blockManagedSignals());
+    // Mask unchanged on refusal.
+    const after = currentMask();
+    for (managed_signals) |sig| try testing.expectEqual(linux.sigismember(&before, sig), linux.sigismember(&after, sig));
 }
 
 test "signalFd restores the mask when signalfd creation fails" {
