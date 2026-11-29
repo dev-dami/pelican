@@ -6,8 +6,9 @@ set -euo pipefail
 P="$PELICAN"
 tmp="$(mktemp -d /tmp/pelican-c1-e2e.XXXXXX)"
 user=ptc1
+user_created=0 # cleanup removes the user only if this run created it
 cleanup() {
-  if id "$user" >/dev/null 2>&1; then userdel -r "$user" >/dev/null 2>&1 || userdel "$user" >/dev/null 2>&1 || true; fi
+  if [[ $user_created -eq 1 ]]; then userdel "$user" >/dev/null 2>&1 || true; fi
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -87,8 +88,9 @@ grep -q "warning: $warn:2:1: unknown key 'host.memroy'" "$tmp/err" || fail "warn
 
 # Rootless: the default location is $XDG_CONFIG_HOME/pelican/pelican.toml.
 if [[ "$(id -u)" -eq 0 ]] && command -v useradd >/dev/null && command -v runuser >/dev/null; then
-  id "$user" >/dev/null 2>&1 && fail "temp user $user already exists"
+  id "$user" >/dev/null 2>&1 && fail "temp user $user already exists (not ours; left untouched)"
   useradd --no-create-home --home-dir "$tmp/home" --shell /usr/sbin/nologin "$user"
+  user_created=1
   mkdir -p "$tmp/home/xdg" "$tmp/bin"
   cp "$P" "$tmp/bin/pelican"
   chmod 755 "$tmp" "$tmp/bin" "$tmp/bin/pelican"
@@ -101,6 +103,7 @@ grep -q "xdg/pelican/pelican.toml: instance.memory_max (4GiB) exceeds the host b
   [[ "$(stat -c %U "$tmp/home/xdg/pelican/pelican.toml")" == "$user" ]] || fail "rootless file owner"
   [[ "$(as_user config get security.network)" == "allow" ]] || fail "rootless get"
   userdel "$user"
+  user_created=0
   id "$user" >/dev/null 2>&1 && fail "temp user not removed"
 fi
 echo ok
