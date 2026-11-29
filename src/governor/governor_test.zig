@@ -26,7 +26,7 @@ fn expectIds(want: []const []const u8, got: []const []const u8) !void {
 
 fn checkInvariants(snap: gov.Snapshot, p: gov.Plan) !void {
     try t.expect(p.allocated <= p.pool);
-    try t.expect(p.guaranteed <= p.pool);
+    try t.expect(p.guaranteed -| p.shortfall_bytes <= p.pool);
     try t.expect(p.active <= snap.budget.max_active);
     for (p.limits) |l| try t.expect(l.high <= l.max);
 }
@@ -401,10 +401,12 @@ test "bad input is sanitized, not a panic" {
     const b: gov.Budget = .{ .memory = 64 * MiB, .runtime_reserve = 1 * GiB, .high_watermark = 7, .low_watermark = -3, .max_active = 0 };
     const insts = [_]gov.Instance{.{ .id = "x", .state = .running, .memory_min = 1 * GiB, .memory_max = 1, .memory_default = 0 }};
     const reqs = [_]gov.Request{.{ .id = "r", .memory_min = 5, .memory_max = 1 }};
-    const p = try g.plan(arena.allocator(), .{ .now_ms = -5, .budget = b, .instances = &insts, .requests = &reqs });
+    // Preemption off keeps x resident: guarantees overshoot a zero pool.
+    const p = try g.plan(arena.allocator(), .{ .now_ms = -5, .budget = b, .settings = .{ .preemption = false }, .instances = &insts, .requests = &reqs });
     try t.expectEqual(@as(u64, 0), p.pool);
     try t.expectEqual(@as(usize, 0), p.admit.len);
     try t.expect(p.overcommitted);
+    try t.expectEqual(@as(u64, 1 * GiB), p.shortfall_bytes);
     try t.expect(p.allocated <= p.pool);
 }
 
@@ -555,4 +557,43 @@ test "memory.max: max-only changes are emitted and every max follows a pool shri
     const p2 = try g.plan(arena.allocator(), snap);
     try t.expectEqual(@as(usize, 2), p2.limits.len);
     for (p2.limits) |l| try t.expect(l.max <= 3 * GiB - 32 * MiB);
+}
+
+test "budget shrink, preemption off: memory.max never drops under a running exec, shortfall reported" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_current = 2560 * MiB, .memory_min = 2 * GiB, .memory_default = 2 * GiB, .memory_max = 4 * GiB, .memory_high = 3 * GiB, .limit_max = 4 * GiB },
+        .{ .id = "b", .state = .running, .memory_current = 2560 * MiB, .memory_min = 2 * GiB, .memory_default = 2 * GiB, .memory_max = 4 * GiB, .memory_high = 3 * GiB, .limit_max = 4 * GiB },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 0, .budget = .{ .memory = 3 * GiB }, .settings = .{ .preemption = false }, .instances = &insts };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try t.expectEqual(@as(usize, 0), p.evict.len);
+    try t.expect(p.overcommitted);
+    try t.expectEqual(@as(u64, 4 * GiB), p.guaranteed);
+    try t.expectEqual(@as(u64, 1 * GiB), p.shortfall_bytes);
+    try t.expectEqual(@as(usize, 2), p.limits.len);
+    for (p.limits) |l| {
+        try t.expect(l.max >= 2560 * MiB); // no OOM kill
+        try t.expect(l.high < 2560 * MiB); // throttle and reclaim instead
+    }
+}
+
+test "budget shrink, preemption on: running execs are evicted per policy, not overcommitted" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .last_active_ms = 1, .memory_current = 2560 * MiB, .memory_min = 2 * GiB, .memory_default = 2 * GiB, .memory_max = 4 * GiB },
+        .{ .id = "b", .state = .running, .last_active_ms = 2, .memory_current = 2560 * MiB, .memory_min = 2 * GiB, .memory_default = 2 * GiB, .memory_max = 4 * GiB },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 3, .budget = .{ .memory = 3 * GiB }, .instances = &insts };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try expectIds(&.{"a"}, try ids(arena.allocator(), p.evict));
+    try t.expect(!p.overcommitted);
+    try t.expectEqual(@as(u64, 0), p.shortfall_bytes);
+    for (p.limits) |l| try t.expect(l.max >= 2560 * MiB);
 }
