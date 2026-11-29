@@ -1,3 +1,4 @@
 .bench/
 .zig-cache/
 zig-out/
+.claude/
