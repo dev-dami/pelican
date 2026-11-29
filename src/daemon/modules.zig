@@ -320,6 +320,14 @@ pub const Modules = struct {
                 if (!ok) return be.fail(R, protocol.code.limit_reached, "memory budget exhausted; hibernate or destroy an instance first");
             } else |_| {}
         } else |_| {}
+        if (spec.argv.len > 0) if (spec.caller) |c| {
+            const d = hostexec.decide(self.rung, self.allowHostExec(), c.uid, linux.geteuid());
+            switch (d) {
+                .refuse_unknown_rung => return be.fail(R, protocol.code.unsupported, d.message()),
+                .refuse_not_opted_in, .refuse_caller => return be.fail(R, protocol.code.permission_denied, d.message()),
+                .host, .isolated => {},
+            }
+        };
         self.registry.register(meta) catch |e| return be.fromError(R, a, "instance", "register", e);
         // From here, undo the registration on failure.
         var ok = false;
@@ -333,7 +341,7 @@ pub const Modules = struct {
             } else |e| return be.fromError(R, a, "cgroup", "create instance group", e);
         }
         if (spec.argv.len > 0) {
-            const child = self.launch(a, spec.name, spec.image, cg_path, spec.argv) catch |e| return be.fromError(R, a, "isolation", "launch", e);
+            const child = self.launch(a, spec.name, spec.image, cg_path, spec.argv) catch |e| return launchFail(R, a, "launch", e);
             const pa = self.perm.allocator();
             const key = pa.dupe(u8, spec.name) catch return be.fail(R, protocol.code.internal, "out of memory");
             const argv = dupeArgv(pa, spec.argv) catch return be.fail(R, protocol.code.internal, "out of memory");
@@ -354,13 +362,17 @@ pub const Modules = struct {
     }
 
     fn launch(self: *Modules, a: std.mem.Allocator, name: []const u8, image: []const u8, cg_dir: ?[]const u8, argv: []const []const u8) !isolation.Child {
+        // Same fail-closed policy as exec: an unknown rung never means host,
+        // and a limits_only (host) process needs the operator opt-in.
+        const rung = self.rung orelse return error.RungUnknown;
+        if (rung == .limits_only and !self.allowHostExec()) return error.HostExecOff;
         const upper = try self.instanceDir(a, name, "workspace");
         const work = try self.instanceDir(a, name, "work");
         // Created through the trusted data dir fd, never by path.
         fsx.closeFd(try fsx.openWorkspace(self.data_fd, name, true));
         const layers: []const []const u8 = if (image.len > 0) (try images.open(a, self.io, self.paths.data_dir, image)).layers else &.{};
         return isolation.launch(a, .{
-            .rung = self.rung orelse .limits_only,
+            .rung = rung,
             .rootfs = .{ .lower = layers, .upper = upper, .work = work },
             .cgroup_path = cg_dir,
             .argv = argv,
@@ -455,7 +467,7 @@ pub const Modules = struct {
             .@"resume" => {
                 _ = store.loadCheckpoint(a, self.io, self.paths.data_dir, name) catch |e| return be.fromError(S, a, "store", "restore", e);
                 if (self.procs.get(name)) |proc| {
-                    const child = self.launch(a, name, meta.image[0..meta.image_len], if (self.groupFor(a, name)) |g| g.path else null, proc.argv) catch |e| return be.fromError(S, a, "isolation", "relaunch", e);
+                    const child = self.launch(a, name, meta.image[0..meta.image_len], if (self.groupFor(a, name)) |g| g.path else null, proc.argv) catch |e| return launchFail(S, a, "relaunch", e);
                     self.procs.getPtr(name).?.child = child;
                 }
                 self.registry.transition(name, .active) catch |e| return be.fromError(S, a, "instance", "transition", e);
@@ -590,6 +602,14 @@ fn fdOrNone(v: anytype) i32 {
     return if (@typeInfo(@TypeOf(v)) == .optional) (if (v) |x| @intCast(x) else -1) else @intCast(v);
 }
 
+fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: anyerror) be.Outcome(T) {
+    return switch (e) {
+        error.RungUnknown => be.fail(T, protocol.code.unsupported, hostexec.Decision.refuse_unknown_rung.message()),
+        error.HostExecOff => be.fail(T, protocol.code.permission_denied, hostexec.Decision.refuse_not_opted_in.message()),
+        else => be.fromError(T, a, "isolation", what, e),
+    };
+}
+
 fn hostExecFail(a: std.mem.Allocator, e: anyerror) be.Outcome(be.ExecHandle) {
     const H = be.ExecHandle;
     return switch (e) {
@@ -685,6 +705,9 @@ test "exec gate: unknown rung, no opt-in, and group-member callers are refused" 
         defer m.deinit();
         const r = m.backend().exec(a, .{ .uid = cs.uid, .gid = cs.uid }, "web", argv);
         try std.testing.expectEqualStrings(cs.code, r.fail.code);
+        // spawn with a command is gated the same way.
+        const sp = m.backend().spawn(a, .{ .name = "web", .argv = argv, .caller = .{ .uid = cs.uid, .gid = cs.uid } });
+        try std.testing.expectEqualStrings(cs.code, sp.fail.code);
     }
     try std.testing.expect(linux.errno(linux.access("/tmp/pelican-c6-gate-ran", 0)) == .NOENT);
 }
