@@ -440,14 +440,18 @@ pub fn closeTrigger(fd: i32) void {
     fs.close(fd);
 }
 
-/// Wait up to timeout_ms for POLLPRI on a trigger fd. true = pressure event.
+/// Wait up to timeout_ms for POLLPRI on a trigger fd. true = pressure event,
+/// false = timeout or EINTR. POLLNVAL (fd not open) -> InvalidArgument;
+/// POLLERR/POLLHUP (group removed, trigger dead) -> NotFound. Neither is
+/// ever reported as "no event".
 pub fn waitTrigger(fd: i32, timeout_ms: i32) Error!bool {
     var p = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.PRI, .revents = 0 }};
     const rc = linux.poll(&p, 1, timeout_ms);
     const e = linux.errno(rc);
     if (e == .INTR) return false;
     if (e != .SUCCESS) return fs.mapErrno(e);
-    if (p[0].revents & linux.POLL.ERR != 0) return error.NotFound; // group gone
+    if (p[0].revents & linux.POLL.NVAL != 0) return error.InvalidArgument;
+    if (p[0].revents & (linux.POLL.ERR | linux.POLL.HUP) != 0) return error.NotFound; // group gone
     return rc > 0 and p[0].revents & linux.POLL.PRI != 0;
 }
 
@@ -635,6 +639,15 @@ test "cpu.max from cores" {
     try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, -1, 100_000));
     try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, std.math.nan(f64), 100_000));
     try std.testing.expectError(error.InvalidArgument, fmtCpuMax(&b, 1, 10));
+}
+
+test "waitTrigger on a dead fd is an error, not 'no event'" {
+    var fds: [2]i32 = undefined;
+    try std.testing.expect(linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) == .SUCCESS);
+    _ = linux.close(fds[0]);
+    _ = linux.close(fds[1]);
+    // POLLNVAL.
+    try std.testing.expectError(error.InvalidArgument, waitTrigger(fds[0], 10));
 }
 
 test "io.max line" {
