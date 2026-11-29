@@ -19,6 +19,15 @@ pub const Client = struct {
     err_code_len: usize = 0,
     err_msg: [512]u8 = undefined,
     err_msg_len: usize = 0,
+    /// Ids sent and not yet answered.
+    pending: std.ArrayList(u64) = .empty,
+    /// Lines that arrived for another pending id while waiting on one id;
+    /// handed out when that id is waited on (replies may come out of order).
+    stash: std.ArrayList(Stashed) = .empty,
+    stash_bytes: usize = 0,
+
+    const Stashed = struct { id: u64, line: []u8 };
+    const max_stash_bytes: usize = 16 << 20;
 
     pub const Error = error{ NotImplemented, DaemonNotRunning, OutOfMemory, PermissionDenied, ConnectionClosed, DaemonError, UntrustedDaemon } || protocol.Error;
 
@@ -67,6 +76,7 @@ pub const Client = struct {
         self.next_id += 1;
         const line = try protocol.encodeAlloc(arena, .{ .request = .{ .id = id, .method = method, .params = params } });
         if (line.len > protocol.max_line) return error.LineTooLong;
+        try self.pending.append(self.buf_gpa, id);
         try self.sendBytes(line);
         return id;
     }
@@ -83,21 +93,69 @@ pub const Client = struct {
         }
     }
 
-    /// Read until the response to `id`.
+    /// Read until the response to `id`. Messages for other pending ids are
+    /// kept for their own `wait`, not dropped.
     pub fn wait(self: *Client, arena: std.mem.Allocator, id: u64, hctx: ?*anyopaque, on: Handler) Error!protocol.Response {
-        while (true) {
-            const m = try self.recv(arena);
-            switch (m) {
-                .response => |r| {
-                    if (r.@"error") |e| self.keepError(e);
-                    // id 0 = connection-level error (e.g. permission denied).
-                    if (r.id == id or r.id == 0) return r;
-                },
-                .event => |e| if (e.id == id) on(hctx, m),
-                .chunk => |c| if (c.id == id) on(hctx, m),
-                .request => {},
+        // Stashed lines for this id first, in arrival order.
+        var i: usize = 0;
+        while (i < self.stash.items.len) {
+            if (self.stash.items[i].id != id) {
+                i += 1;
+                continue;
             }
+            const st = self.stash.orderedRemove(i);
+            self.stash_bytes -= st.line.len;
+            const line = arena.dupe(u8, st.line) catch |e| {
+                self.buf_gpa.free(st.line);
+                return e;
+            };
+            self.buf_gpa.free(st.line);
+            if (self.handle(try self.decodeLine(arena, line), id, hctx, on)) |r| return r;
         }
+        while (true) {
+            const line = try arena.dupe(u8, try self.recvLine());
+            const m = try self.decodeLine(arena, line);
+            const mid = msgId(m);
+            if (mid != id and mid != 0 and std.mem.indexOfScalar(u64, self.pending.items, mid) != null) {
+                if (self.stash_bytes + line.len > max_stash_bytes) return error.LineTooLong;
+                const copy = try self.buf_gpa.dupe(u8, line);
+                self.stash.append(self.buf_gpa, .{ .id = mid, .line = copy }) catch |e| {
+                    self.buf_gpa.free(copy);
+                    return e;
+                };
+                self.stash_bytes += copy.len;
+                continue;
+            }
+            if (self.handle(m, id, hctx, on)) |r| return r;
+        }
+    }
+
+    fn msgId(m: protocol.Message) u64 {
+        return switch (m) {
+            .response => |r| r.id,
+            .event => |e| e.id,
+            .chunk => |c| c.id,
+            .request => 0,
+        };
+    }
+
+    /// The response that ends `wait(id)`, or null after passing a stream
+    /// message to `on`.
+    fn handle(self: *Client, m: protocol.Message, id: u64, hctx: ?*anyopaque, on: Handler) ?protocol.Response {
+        switch (m) {
+            .response => |r| {
+                if (r.@"error") |e| self.keepError(e);
+                // id 0 = connection-level error (e.g. permission denied).
+                if (r.id == id or r.id == 0) {
+                    if (std.mem.indexOfScalar(u64, self.pending.items, r.id)) |k| _ = self.pending.swapRemove(k);
+                    return r;
+                }
+            },
+            .event => |e| if (e.id == id) on(hctx, m),
+            .chunk => |c| if (c.id == id) on(hctx, m),
+            .request => {},
+        }
+        return null;
     }
 
     fn keepError(self: *Client, e: protocol.ErrorBody) void {
@@ -111,18 +169,21 @@ pub const Client = struct {
         return .{ .code = self.err_code[0..self.err_code_len], .message = self.err_msg[0..self.err_msg_len] };
     }
 
-    fn recv(self: *Client, arena: std.mem.Allocator) Error!protocol.Message {
+    fn decodeLine(self: *Client, arena: std.mem.Allocator, line: []const u8) Error!protocol.Message {
+        const d = try protocol.decodeDetailed(arena, line);
+        switch (d) {
+            .ok => |m| return m,
+            .fail => |f| {
+                self.keepError(.{ .code = f.code, .message = f.message });
+                return if (std.mem.eql(u8, f.code, protocol.code.version_mismatch)) error.VersionMismatch else error.BadMessage;
+            },
+        }
+    }
+
+    /// Next line from the socket; valid until the next read.
+    fn recvLine(self: *Client) Error![]const u8 {
         while (true) {
-            if (self.lb.nextLine() catch return error.LineTooLong) |line| {
-                const d = try protocol.decodeDetailed(arena, line);
-                switch (d) {
-                    .ok => |m| return m,
-                    .fail => |f| {
-                        self.keepError(.{ .code = f.code, .message = f.message });
-                        return if (std.mem.eql(u8, f.code, protocol.code.version_mismatch)) error.VersionMismatch else error.BadMessage;
-                    },
-                }
-            }
+            if (self.lb.nextLine() catch return error.LineTooLong) |line| return line;
             const room = try self.lb.writable(self.buf_gpa, 64 * 1024);
             const r = linux.read(self.fd, room.ptr, room.len);
             switch (linux.errno(r)) {
@@ -140,6 +201,10 @@ pub const Client = struct {
         self.fd = -1;
         self.lb.deinit(self.buf_gpa);
         self.lb = .{};
+        for (self.stash.items) |st| self.buf_gpa.free(st.line);
+        self.stash.deinit(self.buf_gpa);
+        self.stash_bytes = 0;
+        self.pending.deinit(self.buf_gpa);
     }
 };
 
@@ -795,6 +860,33 @@ test "friendly message when the daemon is not running" {
     try testing.expectError(error.DaemonNotRunning, Client.connect(testing.io, "/tmp/pelican-c6-nonexistent/x.sock"));
     err.end = 0;
     try testing.expectEqual(@as(u8, 64), try cmd(&ctx, .spawn, &.{}));
+}
+
+test "client keeps out-of-order replies for their own wait" {
+    var sv: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
+    var c: Client = .{ .io = testing.io, .fd = sv[0], .buf_gpa = testing.allocator };
+    defer c.close();
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const id1 = try c.send(a, .ping, null);
+    const id2 = try c.send(a, .status, null);
+    // Server answers 2 before 1 (plus a stray id it never sent), then hangs up.
+    const reply = try std.fmt.allocPrint(a, "{{\"v\":1,\"id\":{d},\"result\":{{\"n\":2}}}}\n{{\"v\":1,\"id\":77,\"result\":{{}}}}\n{{\"v\":1,\"id\":{d},\"result\":{{\"n\":1}}}}\n", .{ id2, id1 });
+    _ = linux.write(sv[1], reply.ptr, reply.len);
+    _ = linux.close(sv[1]);
+    const nop = struct {
+        fn f(_: ?*anyopaque, _: protocol.Message) void {}
+    }.f;
+    const r1 = try c.wait(a, id1, null, nop);
+    try testing.expectEqual(id1, r1.id);
+    try testing.expectEqual(@as(u64, 1), protocol.getU64(r1.result, "n").?);
+    const r2 = try c.wait(a, id2, null, nop);
+    try testing.expectEqual(id2, r2.id);
+    try testing.expectEqual(@as(u64, 2), protocol.getU64(r2.result, "n").?);
+    try testing.expectEqual(@as(usize, 0), c.pending.items.len);
+    try testing.expectEqual(@as(usize, 0), c.stash.items.len);
 }
 
 test "client refuses a daemon that is neither root nor us" {
