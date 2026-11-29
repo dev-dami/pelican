@@ -41,6 +41,8 @@ pub const Error = error{
     BinaryMissing,
     LibMissing,
     BuildFailed,
+    /// The store dir or an ancestor is replaceable by another user.
+    UntrustedStore,
 };
 
 pub const Image = struct {
@@ -143,7 +145,23 @@ pub fn acquireRef(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
     return store.acquireRef(arena, io, data_dir, name);
 }
 
-/// `layersFor` plus every bind opened for mounting (isolation, c3/c6).
+/// Every lower layer and every bind of an image, opened for mounting.
+pub const OpenedLayers = struct {
+    /// Pinned layer dir fds, lowest first, opened relative to the anchored
+    /// store fd with O_DIRECTORY|O_NOFOLLOW at each step. Mount FROM these
+    /// fds: overlay `lowerdir=/proc/self/fd/<top>:...:/proc/self/fd/<bottom>`
+    /// (top first), or a bind of `/proc/self/fd/<fd>` for a single layer.
+    /// `path` is for messages only; never re-resolve it.
+    lower: []store.LowerLayer,
+    binds: []OpenBind,
+};
+
+/// `layersFor` plus every lower layer and bind opened for mounting
+/// (isolation, c3/c6). Call it while holding a `Ref`, or after the
+/// instance's meta.json naming the image is durable (rm then refuses).
+///
+/// Lower layers: see `OpenedLayers.lower`.
+///
 /// Contract for each `OpenBind`:
 /// - `src_fd` is O_PATH|O_NOFOLLOW, opened from "/" one component at a time
 ///   with no symlink anywhere and fstat-checked (dir, or regular file when
@@ -157,17 +175,33 @@ pub fn acquireRef(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
 ///   inside the root) and mount ONTO that fd (move_mount with
 ///   MOVE_MOUNT_T_EMPTY_PATH, or target "/proc/self/fd/<dst_fd>"). Never
 ///   join it onto a host path: an instance-writable upper could make a
-///   component a symlink to a host dir. For the ro remount, reopen dst the
-///   same way (the new fd sees the bind) and remount through it.
-/// - `flags`: always readonly+nosuid+nodev (mount_setattr, or remount).
-/// - Mount in list order; `closeBinds` when done. tests/e2e/t_c7_images.sh
+///   component a symlink to a host dir.
+/// - `flags`: always readonly+nosuid+nodev. Apply them WITHOUT resolving
+///   dst again: clone the source with open_tree(src_fd, "",
+///   OPEN_TREE_CLONE|AT_EMPTY_PATH), set the flags on that detached mount
+///   with mount_setattr(tree_fd, "", AT_EMPTY_PATH, {MOUNT_ATTR_RDONLY|
+///   NOSUID|NODEV}), then move_mount(tree_fd, "", dst_fd, "",
+///   MOVE_MOUNT_F_EMPTY_PATH|MOVE_MOUNT_T_EMPTY_PATH). The destination fd
+///   from the single openat2 is the only one ever used; never reopen dst
+///   for a remount (a second resolution can land somewhere else, and
+///   /proc/self/fd/<dst_fd> names the covered dir, not the new mount).
+/// - Mount in list order; `closeLayers` when done. tests/e2e/t_c7_images.sh
 ///   (assemble.py) is a working reference, including a symlinked-dst case.
-pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8, failed: ?*[]const u8) !struct { lower: []const []const u8, binds: []OpenBind } {
-    const l = try store.layersFor(arena, io, data_dir, name);
-    return .{ .lower = l.lower, .binds = try store.openBinds(arena, l.binds, failed) };
+pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8, failed: ?*[]const u8) !OpenedLayers {
+    const sdir = try store.openStore(arena, io, data_dir, false, false);
+    defer fsx.close(sdir);
+    const m = try store.readManifestAt(arena, sdir, name);
+    const lower = try store.openLowersAt(arena, sdir, data_dir, m);
+    errdefer store.closeLowers(lower);
+    return .{ .lower = lower, .binds = try store.openBinds(arena, m.binds, failed) };
 }
 
 pub const closeBinds = store.closeBinds;
+
+pub fn closeLayers(l: OpenedLayers) void {
+    store.closeLowers(l.lower);
+    store.closeBinds(l.binds);
+}
 
 /// Image to use when the caller names none: `host` if built, else `minimal`.
 pub fn defaultImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) ?[]const u8 {
@@ -286,7 +320,10 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
     }
     if (std.mem.eql(u8, sub, "list")) {
         if (rest.len != 0) return usageErr(ctx, "list takes no arguments");
-        const names = try store.listNames(a, ctx.io, dd);
+        const names = store.listNames(a, ctx.io, dd) catch |e| switch (e) {
+            error.UntrustedStore => return untrusted(ctx, dd),
+            else => return e,
+        };
         const def = defaultImage(a, ctx.io, dd);
         try ctx.out.print("{s:<24} {s:<10} {s:>10}  {s}\n", .{ "NAME", "KIND", "SIZE", "LAYERS" });
         for (names) |n| {
@@ -349,8 +386,14 @@ fn fail(ctx: *Ctx, diag: *const Diag, e: anyerror) !u8 {
     return exit.failure;
 }
 
+fn untrusted(ctx: *Ctx, dd: []const u8) !u8 {
+    try ctx.err.print("pelican image: {s}/images or one of its parent dirs is not owned by root or you, or is group/other-writable (UntrustedStore); fix its ownership or mode\n", .{dd});
+    return exit.failure;
+}
+
 fn notFound(ctx: *Ctx, name: []const u8, e: anyerror) !u8 {
     switch (e) {
+        error.UntrustedStore => try ctx.err.print("pelican image: {s}: the image store or one of its parent dirs is not owned by root or you, or is group/other-writable (UntrustedStore)\n", .{name}),
         error.NotFound => try ctx.err.print("pelican image: no image '{s}' (pelican image list)\n", .{name}),
         error.InvalidName => try ctx.err.print("pelican image: invalid image name '{s}'\n", .{name}),
         error.BadManifest => try ctx.err.print("pelican image: {s}: corrupt manifest.json\n", .{name}),
