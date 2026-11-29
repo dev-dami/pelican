@@ -185,13 +185,13 @@ test "extend: dir copy, host binary with libs, stacking order, rm guards" {
     };
     var dummy: u8 = 0;
     const users: store.Users = .{ .ptr = &dummy, .usersOf = Fake.usersOf };
-    const r1 = try store.remove(a, io, t.path, "tool", users);
+    const r1 = try store.remove(a, io, t.path, "tool", users, null);
     try std.testing.expectEqualStrings("inst-1", r1.in_use[0]);
-    const r2 = try store.remove(a, io, t.path, "minimal", users);
+    const r2 = try store.remove(a, io, t.path, "minimal", users, null);
     try std.testing.expectEqualStrings("tool", r2.has_dependents[0]);
-    try std.testing.expectEqual(store.RemoveResult.removed, try store.remove(a, io, t.path, "tool", store.Users.none));
-    try std.testing.expectEqual(store.RemoveResult.removed, try store.remove(a, io, t.path, "minimal", store.Users.none));
-    try std.testing.expectError(error.NotFound, store.remove(a, io, t.path, "minimal", store.Users.none));
+    try std.testing.expectEqual(store.RemoveResult.removed, try store.remove(a, io, t.path, "tool", store.Users.none, null));
+    try std.testing.expectEqual(store.RemoveResult.removed, try store.remove(a, io, t.path, "minimal", store.Users.none, null));
+    try std.testing.expectError(error.NotFound, store.remove(a, io, t.path, "minimal", store.Users.none, null));
 }
 
 test "extend with named runtimes binds host files (zero copy)" {
@@ -300,7 +300,9 @@ fn expectRuntimeCovered(a: std.mem.Allocator, bin: []const u8, binds: []const st
     const real = try Dir.cwd().realPathFileAlloc(io, bin, a);
     try std.testing.expect(covered(real, binds));
     var d: builder.Diag = .{};
-    for (try builder.resolveLibs(a, io, real, &builder.lib_dirs, &d)) |lib| {
+    const libs = try builder.resolveLibs(a, io, real, &builder.lib_dirs, &d);
+    defer builder.closeLibs(libs);
+    for (libs) |lib| {
         const rdir = try Dir.cwd().realPathFileAlloc(io, std.fs.path.dirname(lib.path).?, a);
         try std.testing.expect(covered(try std.fs.path.join(a, &.{ rdir, std.fs.path.basename(lib.path) }), binds));
     }
