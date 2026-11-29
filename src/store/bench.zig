@@ -1,6 +1,8 @@
-//! Benchmarks for c4 (instance + store). Run by `zig build test`; the
-//! report goes to /tmp/pelican-c4-bench.txt because test stderr output fails
-//! the build runner. Numbers are from this host's disk; treat as indicative.
+//! Benchmarks for c4 (instance + store). Run by `zig build test`. Test
+//! stderr output fails the build runner, so the report is written to
+//! `bench.txt` inside the test's own mktemp-exclusive dir (removed after the
+//! run) and, when PELICAN_BENCH_REPORT is set, to that path. Numbers are
+//! from this host's disk; treat as indicative.
 const std = @import("std");
 const Io = std.Io;
 const instance = @import("../instance/root.zig");
@@ -8,7 +10,7 @@ const journal = @import("journal.zig");
 const meta = @import("meta.zig");
 const Store = @import("store.zig").Store;
 
-pub const report_path = "/tmp/pelican-c4-bench.txt";
+pub const report_env = "PELICAN_BENCH_REPORT";
 // Timings include the host's load; /proc/loadavg is appended to the report.
 
 pub const Results = struct {
@@ -141,6 +143,7 @@ pub fn run(gpa: std.mem.Allocator, io: Io, base: []const u8, full: bool) !Result
             defer s.close();
             const t0 = nowNs(io);
             for (0..10_000) |i| _ = try s.create(mk(&idb, i));
+            // Stops before close(): the final journal flush is not counted.
             r.bulk_create_10k_ms = usSince(io, t0) / 1000.0;
         }
         const rss0 = rssKiB(io);
@@ -185,8 +188,8 @@ pub fn write(w: *Io.Writer, r: Results) !void {
         \\Store.create durable (meta.json + dir fsync): {d:.1} us each
         \\Store.create dormant (group commit):         {d:.1} us each   [target < 1000 us]
         \\Store.open with {d} instances:               {d:.2} ms
-        \\Store.create bulk (no fsync), 10,000:        {d:.1} ms total   (0 = skipped)
-        \\Store.open with 10,000 instances (lazy):     {d:.2} ms, RSS +{d} KiB
+        \\Store.create bulk (no fsync), 10,000:        {d:.1} ms total   (0 = skipped; excludes the close-time journal flush)
+        \\Store.open with 10,000 instances (lazy):     {d:.2} ms, RSS +{d} KiB (end-state sample after open, not peak)
         \\journal append buffered (group commit, 128 B): {d:.0} rec/s ({d} fsyncs)
         \\journal append durable (fsync each, 128 B):    {d:.0} rec/s
         \\checkpoint (50 files, 7.5 KiB session):    {d:.0} us
@@ -220,7 +223,10 @@ test "bench: 1,000 dormant instances, metadata size, journal throughput" {
     var lb: [128]u8 = undefined;
     const la = Io.Dir.cwd().readFile(io, "/proc/loadavg", &lb) catch "";
     try w.print("loadavg: {s}", .{la});
-    Io.Dir.cwd().writeFile(io, .{ .sub_path = report_path, .data = w.buffered() }) catch {};
+    var pb: [128]u8 = undefined;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&pb, "{s}/bench.txt", .{base}), .data = w.buffered() });
+    if (std.testing.environ.getPosix(report_env)) |p|
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = w.buffered() });
 
     // Sizes are asserted; timings are only reported, because this shared
     // host's load (loadavg in the report) makes them swing 50x.
