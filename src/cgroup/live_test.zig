@@ -38,6 +38,7 @@ fn spawnSleep(io: std.Io) !std.process.Child {
 /// Marker the e2e counts: every root case must print it, so a run where
 /// root cases were skipped fails there.
 fn done(case: []const u8) void {
+    if (std.testing.environ.getPosix("PELICAN_C2_MARKERS") == null) return;
     std.debug.print("c2-root-case ok: {s}\n", .{case});
 }
 
@@ -308,21 +309,20 @@ test "live root: freeze timeout thaws the group and returns Timeout" {
     defer if (child.id != null) child.kill(io);
     try cg.addPid(g, child.id.?);
     cg.fs.sleepMs(100);
-    // A zero timeout cannot see 8 busy tasks frozen in the same instant.
-    var timeouts: u32 = 0;
-    var i: u32 = 0;
-    while (i < 20) : (i += 1) {
-        cg.freeze(g, 0) catch |e| switch (e) {
-            error.Timeout => {
-                timeouts += 1;
-                try expectFile(g.path, "cgroup.freeze", "0");
-                continue;
-            },
-            else => return e,
-        };
-        try cg.thaw(g, 2000);
-    }
-    try std.testing.expect(timeouts > 0);
+    // A waiter that always times out makes the timeout path deterministic;
+    // the freeze/undo writes still go to the real kernel.
+    const W = struct {
+        fn never(_: cg.Group, _: u32) cg.Error!void {
+            return error.Timeout;
+        }
+    };
+    try std.testing.expectError(error.Timeout, cg.freezeWith(g, 100, W.never));
+    try expectFile(g.path, "cgroup.freeze", "0");
+    var b: [256]u8 = undefined;
+    try std.testing.expectEqual(@as(?u64, 0), cg.parse.keyed(try cg.fs.read(g.path, "cgroup.events", &b), "frozen"));
+    // The real waiter still freezes and thaws.
+    try cg.freeze(g, 2000);
+    try cg.thaw(g, 2000);
     try cg.removeWait(g, 5000);
     _ = try child.wait(io);
     child.id = null;

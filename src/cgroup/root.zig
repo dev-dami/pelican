@@ -797,8 +797,19 @@ fn waitEvent(g: Group, key: []const u8, want: u64, timeout_ms: u32) Error!void {
 /// On timeout the freeze is undone (cgroup.freeze = 0) and Timeout is
 /// returned, so a failed freeze never leaves the group half-frozen.
 pub fn freeze(g: Group, timeout_ms: u32) Error!void {
+    return freezeWith(g, timeout_ms, waitFrozen);
+}
+
+pub const WaitFn = *const fn (g: Group, timeout_ms: u32) Error!void;
+
+fn waitFrozen(g: Group, timeout_ms: u32) Error!void {
+    return waitEvent(g, "frozen", 1, timeout_ms);
+}
+
+/// `freeze` with a custom wait step (tests inject a timeout).
+pub fn freezeWith(g: Group, timeout_ms: u32, wait: WaitFn) Error!void {
     try writeE(g.path, "cgroup.freeze", "1");
-    waitEvent(g, "frozen", 1, timeout_ms) catch |e| {
+    wait(g, timeout_ms) catch |e| {
         writeE(g.path, "cgroup.freeze", "0") catch {};
         return e;
     };
