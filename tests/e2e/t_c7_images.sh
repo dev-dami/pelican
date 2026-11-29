@@ -183,6 +183,14 @@ if [[ $(id -u) == 0 ]] && command -v useradd >/dev/null && command -v runuser >/
     rl rm host-env | grep -q removed || fail "rootless rm env"
     left="$(ls -A "$RL/data/images" | grep -vxE "\.lock|host|minimal" || true)"
     [[ -z "$left" ]] || fail "rootless rm left: $left"
+    # A stale staging dir the user cannot delete: reported, not swallowed.
+    mkdir -p "$RL/data/images/.staging-stuck/d"; touch "$RL/data/images/.staging-stuck/d/f"
+    err="$(rl rm host 2>&1 || true)"
+    [[ "$err" == *"warning: cannot remove stale staging"*".staging-stuck"* ]] || fail "stale cleanup error not reported: $err"
+    # A .lock that is not ours, 0600, single-linked is refused.
+    chmod 644 "$RL/data/images/.lock"
+    err="$(rl list 2>&1 && rl create host --name h2 2>&1 || true)"
+    [[ "$err" == *"UntrustedLock"* ]] || fail "loose .lock accepted: $err"
   fi
 fi
 echo "c7 images ok"
