@@ -42,7 +42,7 @@ bin="$work/cgtest"
 chmod 755 "$work" "$bin"
 
 echo "== root"
-out="$("$bin" 2>&1)" || { echo "$out" | tail -n 30; exit 1; }
+out="$(PELICAN_C2_MARKERS=1 "$bin" 2>&1)" || { echo "$out" | tail -n 30; exit 1; }
 echo "$out" | tail -n 4
 # Skipped root cases must not pass silently: every `test "live root:` case
 # prints a marker when it finishes.
