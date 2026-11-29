@@ -242,12 +242,19 @@ fn childMain(p: *const Plan) noreturn {
 /// the real child as a sibling (CLONE_PARENT) so the caller can wait on it.
 fn enterMain(p: *const Plan) noreturn {
     check(p, linux.setns(p.target_pidfd, p.setns_flags), "setns into instance");
+    var joined: i32 = @intFromBool(p.cgroup_fd >= 0);
     var args: sys.CloneArgs = .{ .flags = linux.CLONE.PARENT };
-    if (p.cgroup_fd >= 0) {
+    if (joined != 0) {
         args.flags |= linux.CLONE.INTO_CGROUP;
         args.cgroup = @intCast(p.cgroup_fd);
     }
-    const rc = sys.clone3(&args);
+    var rc = sys.clone3(&args);
+    if (!sys.ok(rc) and joined != 0) {
+        // The caller writes cgroup.procs before releasing the child.
+        joined = 0;
+        args = .{ .flags = linux.CLONE.PARENT };
+        rc = sys.clone3(&args);
+    }
     check(p, rc, "clone3 into instance");
     if (rc == 0) {
         waitGo(p);
@@ -258,8 +265,8 @@ fn enterMain(p: *const Plan) noreturn {
         dropCaps(p);
         lockdownAndExec(p, true, false);
     }
-    const pid: i32 = @intCast(rc);
-    _ = sys.writeAll(p.pid_wr, std.mem.asBytes(&pid));
+    const report = [2]i32{ @intCast(rc), joined };
+    _ = sys.writeAll(p.pid_wr, std.mem.asBytes(&report));
     linux.exit_group(0);
 }
 
@@ -455,8 +462,9 @@ fn writeIdMaps(arena: std.mem.Allocator, spec: Spec, pid: linux.pid_t) Error!voi
 }
 
 /// Parent end of the handshake: release the child, then collect its setup
-/// error (if any) from the error pipe.
-fn finish(spec: Spec, err_rd: fd_t, sync_wr: fd_t, pid: linux.pid_t) Error!void {
+/// error (if any) from the error pipe. On error the child has exited (or is
+/// exiting); the caller reaps it.
+fn finish(spec: Spec, err_rd: fd_t, sync_wr: fd_t) Error!void {
     const go = [1]u8{'g'};
     _ = sys.writeAll(sync_wr, &go);
     sys.close(sync_wr);
@@ -464,7 +472,6 @@ fn finish(spec: Spec, err_rd: fd_t, sync_wr: fd_t, pid: linux.pid_t) Error!void 
     const n = sys.readAll(err_rd, &buf);
     sys.close(err_rd);
     if (n == 0) return;
-    _ = sys.waitPid(pid) catch {};
     const msg = buf[0..n];
     const denied = std.mem.endsWith(u8, msg, ": PERM") or std.mem.endsWith(u8, msg, ": ACCES");
     const hint = if (spec.rung == .full and linux.geteuid() != 0 and denied and !std.mem.startsWith(u8, msg, "exec "))
@@ -531,7 +538,11 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     defer sys.close(err_rd);
     defer sys.close(sync_wr);
 
-    const cg = try openCgroup(spec, &owned);
+    // Own list: `owned` is closed right after clone, but the cgroup.procs
+    // fallback still needs this fd.
+    var cg_owned: Fds = .{};
+    defer cg_owned.closeAll();
+    const cg = try openCgroup(spec, &cg_owned);
     const ns: u64 = if (mode == .limits) 0 else nsFlags(spec.namespaces, mode);
 
     var pidfd: fd_t = -1;
@@ -586,13 +597,10 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             return if (e == .ACCES or e == .PERM) error.PermissionDenied else error.InvalidSpec;
         }
     }
-    const fin = finish(spec, err_rd, sync_wr, pid);
+    const fin = finish(spec, err_rd, sync_wr);
     err_rd = -1;
     sync_wr = -1;
-    fin catch |e| {
-        sys.close(pidfd);
-        return e;
-    };
+    try fin; // errdefer above reaps the child and closes the pidfd
     return child;
 }
 
@@ -603,12 +611,12 @@ pub fn enter(arena: std.mem.Allocator, target: Child, spec: Spec) Error!Child {
     var keep: Fds = .{};
     errdefer keep.closeAll();
 
-    var setns_flags: u32 = @intCast(target.ns_flags & 0xffffffff);
+    // All CLONE_NEW* bits live in the low 32 bits.
+    const setns_flags: u32 = @truncate(target.ns_flags);
     if (setns_flags == 0) {
         diagSet(spec, "isolation: enter: target has no namespaces", .{});
         return error.InvalidSpec;
     }
-    setns_flags &= ~@as(u32, 0); // all CLONE_NEW* bits fit in 32 bits
     plan.setns_flags = setns_flags;
     plan.target_pidfd = target.pidfd;
 
@@ -633,7 +641,9 @@ pub fn enter(arena: std.mem.Allocator, target: Child, spec: Spec) Error!Child {
     plan.sync_rd = syncp[0];
     plan.sync_wr = syncp[1];
     plan.pid_wr = pidp[1];
-    plan.cgroup_fd = try openCgroup(spec, &owned);
+    var cg_owned: Fds = .{}; // outlives `owned`: the cgroup.procs fallback needs it
+    defer cg_owned.closeAll();
+    plan.cgroup_fd = try openCgroup(spec, &cg_owned);
 
     var args: sys.CloneArgs = .{ .exit_signal = @intFromEnum(linux.SIG.CHLD) };
     const rc = sys.clone3(&args);
@@ -645,9 +655,10 @@ pub fn enter(arena: std.mem.Allocator, target: Child, spec: Spec) Error!Child {
     const mid: linux.pid_t = @intCast(rc);
     owned.closeAll();
     const mid_status = sys.waitPid(mid) catch 0;
-    var gpid: i32 = 0;
-    const n = sys.readAll(pidp[0], std.mem.asBytes(&gpid));
-    if (n != @sizeOf(i32) or sys.exitCode(mid_status) != 0) {
+    var report = [2]i32{ 0, 0 };
+    const n = sys.readAll(pidp[0], std.mem.asBytes(&report));
+    const gpid = report[0];
+    if (n != @sizeOf(@TypeOf(report)) or sys.exitCode(mid_status) != 0) {
         var buf: [400]u8 = undefined;
         const m = sys.readAll(err_rd, &buf);
         diagSet(spec, "isolation: enter: {s}", .{if (m > 0) buf[0..m] else "intermediate process failed"});
@@ -662,13 +673,24 @@ pub fn enter(arena: std.mem.Allocator, target: Child, spec: Spec) Error!Child {
     }
     child.pid = gpid;
     child.pidfd = @intCast(prc);
-    const fin = finish(spec, err_rd, sync_wr, gpid);
+    errdefer {
+        sys.close(sync_wr);
+        sync_wr = -1;
+        _ = linux.pidfd_send_signal(child.pidfd, .KILL, null, 0);
+        _ = sys.waitPid(gpid) catch {};
+        sys.close(child.pidfd);
+    }
+    if (plan.cgroup_fd >= 0 and report[1] == 0) {
+        const e = joinCgroupByProcs(plan.cgroup_fd, gpid);
+        if (e != .SUCCESS) {
+            diagSet(spec, "isolation: enter: join cgroup (cgroup.procs): {s}", .{@tagName(e)});
+            return if (e == .ACCES or e == .PERM) error.PermissionDenied else error.InvalidSpec;
+        }
+    }
+    const fin = finish(spec, err_rd, sync_wr);
     err_rd = -1;
     sync_wr = -1;
-    fin catch |e| {
-        sys.close(child.pidfd);
-        return e;
-    };
+    try fin;
     return child;
 }
 
