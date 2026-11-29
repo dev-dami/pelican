@@ -60,7 +60,7 @@ pub const HookInput = struct {
     memory_max: ?u64 = null,
 };
 
-pub const Error = error{ OutOfMemory, InvalidConfig, UnknownKey, NotFound, TooMany, Timeout, Failed };
+pub const Error = error{ OutOfMemory, InvalidConfig, UnknownKey, Forbidden, NotFound, TooMany, Timeout, Failed };
 
 const Pending = struct { topic: []u8, source: []u8, payload: []u8 };
 
@@ -122,6 +122,7 @@ pub const Host = struct {
             self.log("config error in {s} line {d}: {s}", .{ file, self.diag.line, self.diag.msg });
             return e;
         };
+        for (parsed.skipped) |m| self.log("config: {s}", .{m});
         try self.load(parsed);
     }
 
@@ -676,6 +677,7 @@ pub const Host = struct {
         };
         self.unloadAll();
         _ = self.cfg_arena.reset(.retain_capacity);
+        for (parsed.skipped) |m| self.log("config: {s}", .{m});
         try self.load(parsed);
     }
 

@@ -7,8 +7,9 @@
 //! booleans, arrays (may span lines) and inline tables. Tables other than
 //! `extensions.*` and `policies.*` are skipped.
 const std = @import("std");
+const linux = std.os.linux;
 
-pub const Error = error{ OutOfMemory, InvalidConfig, UnknownKey };
+pub const Error = error{ OutOfMemory, InvalidConfig, UnknownKey, Forbidden };
 
 pub const EnvVar = struct { key: []const u8, value: []const u8 };
 
@@ -30,6 +31,13 @@ pub const ExtConfig = struct {
     memory_max: u64 = 256 * 1024 * 1024,
 };
 
+/// `privileged`, `uid = 0` and `gid = 0` are root authority. They are only
+/// honoured from a pelican.toml owned by root and not group/other-writable,
+/// never from extensions.d.
+fn grantsRoot(e: ExtConfig) bool {
+    return e.privileged or e.uid == 0 or e.gid == 0;
+}
+
 pub const PolicyConfig = struct {
     name: []const u8,
     /// Instance-name glob the policy applies to.
@@ -46,6 +54,9 @@ pub const PolicyConfig = struct {
 pub const Parsed = struct {
     extensions: []const ExtConfig = &.{},
     policies: []const PolicyConfig = &.{},
+    /// Config files refused for safety (bad owner or mode, symlink, root
+    /// authority in a drop-in), one message each. The host logs them.
+    skipped: []const []const u8 = &.{},
 };
 
 /// Where a parse error happened. `msg` is static text.
@@ -71,6 +82,12 @@ const Parser = struct {
     pos: usize = 0,
     line: usize = 1,
     diag: *Diag,
+    /// Directory of the file being parsed; relative commands resolve here.
+    base_dir: []const u8 = "",
+    /// Root-authority keys allowed (main pelican.toml owned by root only).
+    trusted: bool = true,
+    /// Table headers and full key paths defined in this file.
+    defined: std.StringHashMapUnmanaged(void) = .empty,
 
     fn fail(p: *Parser, msg: []const u8) error{InvalidConfig} {
         p.diag.* = .{ .line = p.line, .msg = msg };
@@ -110,7 +127,12 @@ const Parser = struct {
 
     fn key(p: *Parser) Error![]const u8 {
         const c = p.peek() orelse return p.fail("expected key");
-        if (c == '"' or c == '\'') return p.string();
+        if (c == '"' or c == '\'') {
+            const k = try p.string();
+            if (k.len == 0) return p.fail("empty key (\"\") is not supported");
+            if (std.mem.indexOfScalar(u8, k, '.') != null) return p.fail("keys containing '.' are not supported");
+            return k;
+        }
         const start = p.pos;
         while (p.peek()) |d| : (p.pos += 1) if (!isBare(d)) break;
         if (p.pos == start) return p.fail("expected key");
@@ -308,16 +330,28 @@ fn uint32(p: *Parser, v: Value) Error!u32 {
 }
 
 fn envTable(p: *Parser, e: *ExtConfig, kvs: []const KV) Error!void {
+    try guard(p, e);
     var list: std.ArrayList(EnvVar) = .empty;
     try list.appendSlice(p.arena, e.env);
     for (kvs) |kv| try list.append(p.arena, .{ .key = kv.key, .value = try str(p, kv.value) });
     e.env = list.items;
 }
 
+/// Drop-ins may neither grant root authority nor touch an extension that
+/// the main file gave it (they could swap its command).
+fn guard(p: *Parser, e: *const ExtConfig) Error!void {
+    if (p.trusted or !grantsRoot(e.*)) return;
+    p.diag.* = .{ .line = p.line, .msg = "privileged, uid = 0 and gid = 0 are only allowed in a root-owned pelican.toml, not in extensions.d" };
+    return error.Forbidden;
+}
+
 fn setExt(p: *Parser, e: *ExtConfig, k: []const u8, v: Value) Error!void {
     const eq = std.mem.eql;
+    try guard(p, e);
     if (eq(u8, k, "command")) {
         e.command = try strArray(p, v);
+        // Resolve relative to the file that declared the winning command.
+        e.base_dir = p.base_dir;
     } else if (eq(u8, k, "enabled")) {
         e.enabled = try boolean(p, v);
     } else if (eq(u8, k, "env")) {
@@ -344,6 +378,7 @@ fn setExt(p: *Parser, e: *ExtConfig, k: []const u8, v: Value) Error!void {
         p.diag.* = .{ .line = p.line, .msg = "unknown key in [extensions.*] (command, enabled, env, timeout, privileged, uid, gid, memory_max)" };
         return error.UnknownKey;
     }
+    try guard(p, e);
 }
 
 fn setPolicy(p: *Parser, o: *PolicyConfig, k: []const u8, v: Value) Error!void {
@@ -365,14 +400,23 @@ fn setPolicy(p: *Parser, o: *PolicyConfig, k: []const u8, v: Value) Error!void {
 const Section = union(enum) { skip, ext: []const u8, ext_env: []const u8, policy: []const u8 };
 
 /// Parse one TOML file's extension and policy tables.
+/// `text` is treated as a trusted main file (root authority allowed).
 pub fn parse(arena: std.mem.Allocator, text: []const u8, base_dir: []const u8, diag: *Diag) Error!Parsed {
     var b: Builder = .{ .arena = arena, .base_dir = base_dir };
-    try parseInto(&b, text, diag);
+    try parseInto(&b, text, diag, true);
     return finish(&b, diag);
 }
 
-fn parseInto(b: *Builder, text: []const u8, diag: *Diag) Error!void {
-    var p: Parser = .{ .arena = b.arena, .src = text, .diag = diag };
+/// Like `parse`, but as a drop-in: root authority is refused (Forbidden).
+pub fn parseDropIn(arena: std.mem.Allocator, text: []const u8, base_dir: []const u8, diag: *Diag) Error!Parsed {
+    var b: Builder = .{ .arena = arena, .base_dir = base_dir };
+    try parseInto(&b, text, diag, false);
+    return finish(&b, diag);
+}
+
+fn parseInto(b: *Builder, text: []const u8, diag: *Diag, trusted: bool) Error!void {
+    var p: Parser = .{ .arena = b.arena, .src = text, .diag = diag, .base_dir = b.base_dir, .trusted = trusted };
+    var sec_path: []const u8 = "";
     var sec: Section = .skip;
     while (true) {
         p.skipWs(true);
@@ -393,6 +437,9 @@ fn parseInto(b: *Builder, text: []const u8, diag: *Diag) Error!void {
             try p.endOfLine();
             const s = path.items;
             const eq = std.mem.eql;
+            sec_path = try std.mem.join(b.arena, ".", s);
+            const gop = try p.defined.getOrPut(b.arena, sec_path);
+            if (gop.found_existing) return p.fail("duplicate table or key");
             sec = .skip;
             if (s.len >= 1 and eq(u8, s[0], "extensions")) {
                 if (s.len == 2) {
@@ -415,6 +462,9 @@ fn parseInto(b: *Builder, text: []const u8, diag: *Diag) Error!void {
         p.pos += 1;
         p.skipWs(false);
         const v = try p.value();
+        const full = try std.fmt.allocPrint(b.arena, "{s}.{s}", .{ sec_path, k });
+        const gop = try p.defined.getOrPut(b.arena, full);
+        if (gop.found_existing) return p.fail("duplicate key");
         switch (sec) {
             .skip => {},
             .ext => |n| try setExt(&p, try b.ext(n), k, v),
@@ -435,31 +485,106 @@ fn finish(b: *Builder, diag: *Diag) Error!Parsed {
     return .{ .extensions = b.exts.items, .policies = b.pols.items };
 }
 
+/// Ownership and mode of an open fd. Safe = owned by the daemon's euid or
+/// root, and not group- or other-writable.
+const FdInfo = struct { uid: u32, mode: u32 };
+
+fn fdInfo(fd: linux.fd_t) ?FdInfo {
+    var st: linux.Statx = undefined;
+    const r = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true }, &st);
+    if (linux.errno(r) != .SUCCESS) return null;
+    return .{ .uid = st.uid, .mode = st.mode };
+}
+
+fn safeOwner(fi: FdInfo) bool {
+    return (fi.uid == 0 or fi.uid == linux.geteuid()) and fi.mode & (linux.S.IWGRP | linux.S.IWOTH) == 0;
+}
+
+/// Read a whole file from `fd` (at most 1 MiB).
+fn readFd(arena: std.mem.Allocator, fd: linux.fd_t) ?[]u8 {
+    const max = 1 << 20;
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [16 * 1024]u8 = undefined;
+    while (true) {
+        const r = linux.read(fd, &buf, buf.len);
+        switch (linux.errno(r)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return null,
+        }
+        if (r == 0) return out.items;
+        if (out.items.len + r > max) return null;
+        out.appendSlice(arena, buf[0..r]) catch return null;
+    }
+}
+
+const ro_nofollow: linux.O = .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true };
+
 /// Read `<config_dir>/pelican.toml` (if present) and then every
 /// `<config_dir>/extensions.d/*.toml` in name order. A later table with the
-/// same name adds to (and overrides keys of) the earlier one. On error,
-/// `diag_file` names the file at fault.
+/// same name adds to (and overrides keys of) the earlier one. On a syntax
+/// error, `diag_file` names the file at fault.
+///
+/// Safety: drop-ins are opened with O_NOFOLLOW; the directory and each file
+/// must be owned by the daemon's uid or root and not group/other-writable.
+/// A drop-in that fails this, or that sets privileged/uid 0/gid 0 (or edits
+/// an extension that has them), is skipped and named in `Parsed.skipped`.
+/// Root authority from pelican.toml needs it root-owned and not
+/// group/other-writable, else the load fails.
 pub fn load(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, diag: *Diag, diag_file: *[]const u8) Error!Parsed {
     var b: Builder = .{ .arena = arena, .base_dir = config_dir };
-    const cwd = std.Io.Dir.cwd();
+    var skipped: std.ArrayList([]const u8) = .empty;
     const main_path = try std.fs.path.join(arena, &.{ config_dir, "pelican.toml" });
-    if (cwd.readFileAlloc(io, main_path, arena, .limited(1 << 20))) |text| {
+    const main_z = try arena.dupeZ(u8, main_path);
+    const mfd = linux.open(main_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(mfd) == .SUCCESS) {
+        const fd: linux.fd_t = @intCast(mfd);
+        defer _ = linux.close(fd);
         diag_file.* = main_path;
-        try parseInto(&b, text, diag);
-    } else |_| {}
+        const text = readFd(arena, fd) orelse {
+            diag.* = .{ .msg = "cannot read file (or larger than 1 MiB)" };
+            return error.InvalidConfig;
+        };
+        const fi = fdInfo(fd) orelse FdInfo{ .uid = 1, .mode = 0o666 };
+        const root_owned = fi.uid == 0 and fi.mode & (linux.S.IWGRP | linux.S.IWOTH) == 0;
+        parseInto(&b, text, diag, root_owned) catch |e| switch (e) {
+            error.Forbidden => {
+                diag.msg = "privileged, uid = 0 and gid = 0 need pelican.toml owned by root and not group/other-writable";
+                return error.InvalidConfig;
+            },
+            else => return e,
+        };
+    }
 
     const d_path = try std.fs.path.join(arena, &.{ config_dir, "extensions.d" });
+    const d_z = try arena.dupeZ(u8, d_path);
+    const dr = linux.open(d_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    const dfd: ?linux.fd_t = switch (linux.errno(dr)) {
+        .SUCCESS => @intCast(dr),
+        .NOENT => null,
+        else => blk: {
+            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: cannot open (symlink or not a directory?); drop-ins ignored", .{d_path}));
+            break :blk null;
+        },
+    };
+    defer if (dfd) |fd| {
+        _ = linux.close(fd);
+    };
     var names: std.ArrayList([]const u8) = .empty;
-    if (cwd.openDir(io, d_path, .{ .iterate = true })) |dir_c| {
-        var dir = dir_c;
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (it.next(io) catch null) |ent| {
-            if (ent.kind != .file and ent.kind != .sym_link) continue;
-            if (!std.mem.endsWith(u8, ent.name, ".toml")) continue;
-            try names.append(arena, try arena.dupe(u8, ent.name));
-        }
-    } else |_| {}
+    if (dfd) |fd| {
+        const fi = fdInfo(fd) orelse FdInfo{ .uid = 1, .mode = 0o777 };
+        if (!safeOwner(fi)) {
+            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: owned by uid {d} mode {o}; must be owned by uid {d} or root and not group/other-writable; drop-ins ignored", .{ d_path, fi.uid, fi.mode & 0o7777, linux.geteuid() }));
+        } else if (std.Io.Dir.cwd().openDir(io, d_path, .{ .iterate = true })) |dir_c| {
+            var dir = dir_c;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |ent| {
+                if (!std.mem.endsWith(u8, ent.name, ".toml")) continue;
+                try names.append(arena, try arena.dupe(u8, ent.name));
+            }
+        } else |_| {}
+    }
     std.mem.sort([]const u8, names.items, {}, struct {
         fn lt(_: void, a: []const u8, z: []const u8) bool {
             return std.mem.lessThan(u8, a, z);
@@ -468,16 +593,52 @@ pub fn load(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, diag: 
     b.base_dir = d_path;
     for (names.items) |n| {
         const path = try std.fs.path.join(arena, &.{ d_path, n });
-        const text = cwd.readFileAlloc(io, path, arena, .limited(1 << 20)) catch {
-            diag.* = .{ .msg = "cannot read file" };
-            diag_file.* = path;
-            return error.InvalidConfig;
+        const nz = try arena.dupeZ(u8, n);
+        const r = linux.openat(dfd.?, nz, ro_nofollow, 0);
+        if (linux.errno(r) == .LOOP) {
+            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: is a symlink; refused", .{path}));
+            continue;
+        }
+        if (linux.errno(r) != .SUCCESS) {
+            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: cannot open; skipped", .{path}));
+            continue;
+        }
+        const fd: linux.fd_t = @intCast(r);
+        defer _ = linux.close(fd);
+        const fi = fdInfo(fd) orelse FdInfo{ .uid = 1, .mode = 0 };
+        if (!linux.S.ISREG(fi.mode)) {
+            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: not a regular file; skipped", .{path}));
+            continue;
+        }
+        if (!safeOwner(fi)) {
+            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: owned by uid {d} mode {o}; must be owned by uid {d} or root and not group/other-writable; refused", .{ path, fi.uid, fi.mode & 0o7777, linux.geteuid() }));
+            continue;
+        }
+        const text = readFd(arena, fd) orelse {
+            try skipped.append(arena, try std.fmt.allocPrint(arena, "{s}: cannot read (or larger than 1 MiB); skipped", .{path}));
+            continue;
         };
         diag_file.* = path;
-        try parseInto(&b, text, diag);
+        // A refused drop-in leaves no trace: snapshot and restore.
+        const snap_e = try arena.dupe(ExtConfig, b.exts.items);
+        const snap_p = try arena.dupe(PolicyConfig, b.pols.items);
+        parseInto(&b, text, diag, false) catch |e| switch (e) {
+            error.Forbidden => {
+                b.exts.clearRetainingCapacity();
+                try b.exts.appendSlice(arena, snap_e);
+                b.pols.clearRetainingCapacity();
+                try b.pols.appendSlice(arena, snap_p);
+                try skipped.append(arena, try std.fmt.allocPrint(arena, "{s} line {d}: {s}; refused", .{ path, diag.line, diag.msg }));
+                diag.* = .{};
+                continue;
+            },
+            else => return e,
+        };
     }
     diag_file.* = "";
-    return finish(&b, diag);
+    var out = try finish(&b, diag);
+    out.skipped = skipped.items;
+    return out;
 }
 
 test "parse extensions and policies" {
@@ -492,9 +653,9 @@ test "parse extensions and policies" {
         \\[extensions.logger]
         \\command = ["./echo-logger", "--x"]
         \\timeout = "500ms"
-        \\env = { LOG_FILE = "/tmp/x.log" }
         \\
         \\[extensions.logger.env]
+        \\LOG_FILE = "/tmp/x.log"
         \\MORE = 'yes'
         \\
         \\[extensions.off]
@@ -556,4 +717,141 @@ test "sizes and durations" {
     try std.testing.expectError(error.InvalidConfig, parseSize("lots"));
     try std.testing.expectEqual(@as(u32, 2000), try parseDuration("2s"));
     try std.testing.expectEqual(@as(u32, 250), try parseDuration("250"));
+}
+
+test "rejects the edge cases the config parser rejects" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var d: Diag = .{};
+    const bad = [_][]const u8{
+        "[extensions.\"\"]\ncommand = [\"a\"]\n",
+        "[extensions.x]\ncommand = [\"a\"]\n\"\" = 1\n",
+        "[extensions.\"a.b\"]\ncommand = [\"a\"]\n",
+        "[extensions.x]\ncommand = [\"a\"]\n[extensions.x]\nenabled = false\n",
+        "[extensions.x]\ncommand = [\"a\"]\ncommand = [\"b\"]\n",
+        "[extensions.x]\ncommand = [\"a\"]\nenv = { A = \"1\" }\n[extensions.x.env]\nB = \"2\"\n",
+        "[host]\nmemory = 1\n[host]\nmemory = 2\n",
+    };
+    for (bad) |t| try std.testing.expectError(error.InvalidConfig, parse(a, t, "", &d));
+}
+
+const TestDir = struct {
+    path: []const u8,
+    buf: [96]u8 = undefined,
+
+    fn init(self: *TestDir, tag: []const u8) !void {
+        self.path = try std.fmt.bufPrint(&self.buf, "/tmp/pelican-c9-cfg{s}-{d}", .{ tag, linux.getpid() });
+        var zb: [128]u8 = undefined;
+        _ = linux.mkdir(try std.fmt.bufPrintZ(&zb, "{s}", .{self.path}), 0o755);
+        _ = linux.mkdir(try std.fmt.bufPrintZ(&zb, "{s}/extensions.d", .{self.path}), 0o755);
+    }
+
+    fn write(self: *TestDir, name: []const u8, data: []const u8) ![:0]const u8 {
+        const io = std.testing.io;
+        var pb: [256]u8 = undefined;
+        const p = try std.fmt.bufPrintZ(&pb, "{s}/{s}", .{ self.path, name });
+        const f = try std.Io.Dir.cwd().createFile(io, p, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, data);
+        _ = linux.chmod(p, 0o644);
+        return try std.testing.allocator.dupeZ(u8, p);
+    }
+
+    fn deinit(self: *TestDir) void {
+        const r = std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "rm", "-rf", self.path } }) catch return;
+        std.testing.allocator.free(r.stdout);
+        std.testing.allocator.free(r.stderr);
+    }
+};
+
+fn findExt(r: Parsed, name: []const u8) ?ExtConfig {
+    for (r.extensions) |e| if (std.mem.eql(u8, e.name, name)) return e;
+    return null;
+}
+
+fn skippedHas(r: Parsed, needle: []const u8) bool {
+    for (r.skipped) |m| if (std.mem.indexOf(u8, m, needle) != null) return true;
+    return false;
+}
+
+test "drop-ins: foreign owner, group-writable, symlink and root authority are refused" {
+    var td: TestDir = undefined;
+    try td.init("a");
+    defer td.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const gpa = std.testing.allocator;
+    gpa.free(try td.write("pelican.toml", "[extensions.rooty]\ncommand = [\"/bin/true\"]\nuid = 0\n"));
+    const other = try td.write("extensions.d/10-other.toml", "[extensions.other]\ncommand = [\"/bin/true\"]\n");
+    defer gpa.free(other);
+    if (linux.geteuid() == 0) _ = linux.chown(other, 12345, 12345);
+    const gw = try td.write("extensions.d/15-gw.toml", "[extensions.gw]\ncommand = [\"/bin/true\"]\n");
+    defer gpa.free(gw);
+    _ = linux.chmod(gw, 0o664);
+    const good = try td.write("good.toml", "[extensions.linked]\ncommand = [\"/bin/true\"]\n");
+    defer gpa.free(good);
+    var lb: [256]u8 = undefined;
+    _ = linux.symlink(good, try std.fmt.bufPrintZ(&lb, "{s}/extensions.d/20-link.toml", .{td.path}));
+    gpa.free(try td.write("extensions.d/30-priv.toml", "[extensions.ok2]\ncommand = [\"/bin/true\"]\n[extensions.priv]\ncommand = [\"/bin/true\"]\nprivileged = true\n"));
+    gpa.free(try td.write("extensions.d/35-uid0.toml", "[extensions.z]\ncommand = [\"/bin/true\"]\ngid = 0\n"));
+    gpa.free(try td.write("extensions.d/40-hijack.toml", "[extensions.rooty]\ncommand = [\"/tmp/evil\"]\n"));
+    gpa.free(try td.write("extensions.d/50-ok.toml", "[extensions.ok]\ncommand = [\"/bin/true\"]\n"));
+
+    var d: Diag = .{};
+    var file: []const u8 = "";
+    const r = try load(a, std.testing.io, td.path, &d, &file);
+    if (linux.geteuid() == 0) {
+        try std.testing.expect(findExt(r, "other") == null);
+        try std.testing.expect(skippedHas(r, "10-other.toml: owned by uid 12345"));
+    }
+    try std.testing.expect(findExt(r, "gw") == null);
+    try std.testing.expect(findExt(r, "linked") == null);
+    try std.testing.expect(skippedHas(r, "20-link.toml: is a symlink"));
+    // The whole privileged file is refused, including its harmless table.
+    try std.testing.expect(findExt(r, "priv") == null);
+    try std.testing.expect(findExt(r, "ok2") == null);
+    try std.testing.expect(skippedHas(r, "30-priv.toml"));
+    try std.testing.expect(findExt(r, "z") == null);
+    // A drop-in cannot swap the command of a root extension from pelican.toml.
+    try std.testing.expectEqualStrings("/bin/true", findExt(r, "rooty").?.command[0]);
+    try std.testing.expect(skippedHas(r, "40-hijack.toml"));
+    try std.testing.expect(findExt(r, "ok") != null);
+}
+
+test "root authority in pelican.toml needs it root-owned and not group/other-writable" {
+    var td: TestDir = undefined;
+    try td.init("b");
+    defer td.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const main = try td.write("pelican.toml", "[extensions.rooty]\ncommand = [\"/bin/true\"]\nprivileged = true\n");
+    defer std.testing.allocator.free(main);
+    var d: Diag = .{};
+    var file: []const u8 = "";
+    if (linux.geteuid() == 0) _ = try load(a, std.testing.io, td.path, &d, &file);
+    _ = linux.chmod(main, 0o666);
+    try std.testing.expectError(error.InvalidConfig, load(a, std.testing.io, td.path, &d, &file));
+}
+
+test "relative command resolves against the file that declared the winning command" {
+    var td: TestDir = undefined;
+    try td.init("c");
+    defer td.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    std.testing.allocator.free(try td.write("pelican.toml", "[extensions.x]\ncommand = [\"./a\"]\n[extensions.y]\ncommand = [\"./b\"]\n"));
+    std.testing.allocator.free(try td.write("extensions.d/10.toml", "[extensions.x]\ncommand = [\"./c\"]\n[extensions.y]\ntimeout = \"1s\"\n"));
+    var d: Diag = .{};
+    var file: []const u8 = "";
+    const r = try load(a, std.testing.io, td.path, &d, &file);
+    const x = findExt(r, "x").?;
+    try std.testing.expectEqualStrings("./c", x.command[0]);
+    try std.testing.expect(std.mem.endsWith(u8, x.base_dir, "/extensions.d"));
+    const y = findExt(r, "y").?;
+    try std.testing.expectEqualStrings(td.path, y.base_dir);
+    try std.testing.expectEqual(@as(u32, 1000), y.timeout_ms);
 }
