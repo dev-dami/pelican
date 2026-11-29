@@ -122,8 +122,88 @@ test "every §2 and §5 key parses" {
     // Same values as the defaults apart from data_dir and actions.
     var want: c.Config = .{};
     want.runtime.data_dir = "/var/lib/sail";
+    want.scheduler.preemption = true; // the §2 example predates the default change
     want.actions = cfg.actions;
     try t.expect(!c.diff(&want, &cfg).any());
+}
+
+test "keys requested by other modules: defaults, parse, validation, dump" {
+    var f = Fx.init();
+    defer f.deinit();
+    const d: c.Config = .{};
+    try t.expect(!d.security.allow_host_exec);
+    try t.expectEqualStrings("pelican-sandbox", d.security.sandbox_user);
+    try t.expectEqual(@as(?[]const u8, null), d.security.socket_group);
+    try t.expect(!d.scheduler.preemption);
+    try t.expectEqual(c.HardLimitMode.overcommit, d.scheduler.hard_limit_mode);
+    try t.expectEqual(@as(u64, 10_000), d.scheduler.cooldown_ms);
+    try t.expectEqual(@as(f64, 0.10), d.scheduler.lend_reserve);
+    try t.expectEqual(@as(u64, 60_000), d.scheduler.backfill_window_ms);
+    try t.expectEqual(@as(u64, 180_000), d.scheduler.head_timeout_ms);
+    try t.expectEqual(@as(u64, 30_000), d.scheduler.resume_backoff_ms);
+    try t.expectEqual(@as(u32, 3), d.scheduler.calm_ticks);
+    try t.expect(!d.hibernation.suspend_enabled);
+
+    const text =
+        \\[scheduler]
+        \\hard_limit_mode = "strict"
+        \\cooldown = "5s"
+        \\lend_reserve = 0
+        \\backfill_window = "30s"
+        \\head_timeout = "0s"
+        \\resume_backoff = "1m"
+        \\calm_ticks = 5
+        \\[hibernation]
+        \\suspend_enabled = true
+        \\[security]
+        \\allow_host_exec = true
+        \\sandbox_user = "agents"
+        \\socket_group = "pelican"
+        \\[actions.a]
+        \\on = "e"
+        \\instance = "i"
+        \\command = ["x", "${event.payload.v}"]
+        \\allow_unsafe_operands = true
+        \\
+    ;
+    const cfg = try f.ok(text);
+    try t.expectEqual(@as(usize, 0), f.d.warnings.len);
+    try t.expectEqual(c.HardLimitMode.strict, cfg.scheduler.hard_limit_mode);
+    try t.expectEqual(@as(u64, 5_000), cfg.scheduler.cooldown_ms);
+    try t.expectEqual(@as(f64, 0), cfg.scheduler.lend_reserve);
+    try t.expectEqual(@as(u64, 0), cfg.scheduler.head_timeout_ms);
+    try t.expectEqual(@as(u64, 60_000), cfg.scheduler.resume_backoff_ms);
+    try t.expectEqual(@as(u32, 5), cfg.scheduler.calm_ticks);
+    try t.expect(cfg.hibernation.suspend_enabled);
+    try t.expect(cfg.security.allow_host_exec);
+    try t.expectEqualStrings("agents", cfg.security.sandbox_user);
+    try t.expectEqualStrings("pelican", cfg.security.socket_group.?);
+    try t.expect(cfg.actions[0].allow_unsafe_operands);
+
+    // Dump: a null socket_group is left out; a set one round-trips.
+    var aw: std.Io.Writer.Allocating = .init(f.a());
+    try c.writeToml(&d, &aw.writer);
+    try t.expect(std.mem.indexOf(u8, aw.written(), "socket_group") == null);
+    try t.expect(std.mem.indexOf(u8, aw.written(), "head_timeout = \"3m\"\n") != null);
+    const again = try f.ok(aw.written());
+    try t.expect(!c.diff(&d, &again).any());
+    var aw2: std.Io.Writer.Allocating = .init(f.a());
+    try c.writeToml(&cfg, &aw2.writer);
+    try t.expect(!c.diff(&cfg, &(try f.ok(aw2.written()))).any());
+
+    // config set adds a socket group to a file without one.
+    const set = try c.setText(f.a(), "[security]\nnetwork = \"deny\"\n", "security.socket_group", "pelican", &f.d);
+    try t.expectEqualStrings("pelican", (try f.ok(set)).security.socket_group.?);
+
+    try f.bad("[scheduler]\nlend_reserve = 1.0\n", 2, "scheduler.lend_reserve must be in [0, 1)");
+    try f.bad("[scheduler]\nlend_reserve = -0.1\n", 2, "lend_reserve");
+    try f.bad("[scheduler]\nhead_timeout = \"30s\"\n", 2, "must be 0 (never) or at least scheduler.backfill_window");
+    try f.bad("[scheduler]\ncalm_ticks = 0\n", 2, "calm_ticks must be at least 1");
+    try f.bad("[scheduler]\nhard_limit_mode = \"lenient\"\n", 2, "one of: \"overcommit\" \"strict\"");
+    try f.bad("[security]\nsandbox_user = \"\"\n", 2, "security.sandbox_user must be a user name");
+    try f.bad("[security]\nsandbox_user = \"Root!\"\n", 2, "sandbox_user");
+    try f.bad("[security]\nsocket_group = \"\"\n", 2, "leave the key out");
+    try f.bad("[security]\nsocket_group = \"-x\"\n", 2, "security.socket_group must be a group name");
 }
 
 test "template equals the built-in defaults" {

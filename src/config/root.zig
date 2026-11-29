@@ -50,11 +50,55 @@ pub const Instance = struct {
 
 pub const Policy = enum { @"fair-share" };
 
+/// How the governor sets each instance's memory.max (hard cap).
+pub const HardLimitMode = enum {
+    /// sum(memory.max) may exceed the pool; memory.oom.group makes any OOM
+    /// kill exactly one whole instance, which the governor accounts.
+    overcommit,
+    /// sum(memory.max) <= pool minus a reserve, always: the parent cannot
+    /// OOM, at the cost of idle headroom other agents cannot use.
+    strict,
+};
+
+/// Defaults suit one VPS running about 20 active agents (the default host
+/// share is 6 GiB, 3 CPUs). Agents are bursty, mostly idle or waiting on a
+/// model, and a turn runs from seconds to a few minutes.
 pub const Scheduler = struct {
     policy: Policy = .@"fair-share",
     memory_high_watermark: f64 = 0.85,
     memory_low_watermark: f64 = 0.65,
-    preemption: bool = true,
+    /// Off: a preempted agent loses a turn in progress (work and model
+    /// tokens). With ~20 agents, hibernating idle ones frees room instead.
+    preemption: bool = false,
+    /// overcommit: 20 agents rarely peak together, so letting one use idle
+    /// headroom beats reserving every cap; a rare OOM kills one instance.
+    hard_limit_mode: HardLimitMode = .overcommit,
+    /// Per instance: no limit decrease within this long of its last change,
+    /// and no pressure/slot eviction within this long of admission (TOML
+    /// "cooldown"). 10 s spans a few governor ticks, damping flapping.
+    cooldown_ms: u64 = 10_000,
+    /// Fraction of the pool the elastic split leaves unallocated (0 <= x
+    /// < 1): 10% of 6 GiB keeps ~600 MiB so an arriving or resuming agent
+    /// fits without forcing other limits down inside their cooldown.
+    lend_reserve: f64 = 0.10,
+    /// While the head request is blocked, smaller later ones may pass it
+    /// until it has waited this long; then capacity is reserved for it
+    /// (TOML "backfill_window"). 60 s is about one short agent turn, so
+    /// small work keeps flowing but the head is not starved.
+    backfill_window_ms: u64 = 60_000,
+    /// A blocked head that has waited this long may preempt (preemption on)
+    /// or is rejected; 0 = never (TOML "head_timeout"). 3 min covers a long
+    /// agent turn finishing and freeing room, before giving up on it.
+    /// Must be 0 or at least backfill_window.
+    head_timeout_ms: u64 = 180_000,
+    /// An instance evicted for pressure may not resume within this long,
+    /// doubling per repeated cycle (TOML "resume_backoff"). 30 s lets the
+    /// pressure ease without parking an agent for long; it stops thrash.
+    resume_backoff_ms: u64 = 30_000,
+    /// Consecutive calm samples after an eviction (pressure and usage back
+    /// under the low marks) that waive the resume backoff. 3 rides out one
+    /// noisy reading without flapping.
+    calm_ticks: u32 = 3,
 };
 
 pub const Compression = enum { none, lz4 };
@@ -65,6 +109,9 @@ pub const Hibernation = struct {
     hibernate_on_await: bool = true,
     compression: Compression = .lz4,
     lazy_restore: bool = true,
+    /// Freeze (cgroup freezer) idle instances in memory as a cheap first
+    /// step before a full hibernate. Off until the governor uses it.
+    suspend_enabled: bool = false,
 };
 
 pub const Network = enum { deny, allow };
@@ -72,6 +119,14 @@ pub const Network = enum { deny, allow };
 pub const Security = struct {
     network: Network = .deny,
     privileged: bool = false,
+    /// On a host with no isolation (rung limits_only), let root or the
+    /// daemon's own uid run `exec` on the host anyway. Not a sandbox.
+    allow_host_exec: bool = false,
+    /// Unprivileged account sandboxed commands run as (root mode).
+    sandbox_user: []const u8 = "pelican-sandbox",
+    /// Group allowed to connect to the daemon socket. null = only root and
+    /// the daemon's own uid (TOML: leave the key out).
+    socket_group: ?[]const u8 = null,
 };
 
 /// One `[actions.<name>]` table (§5).
@@ -86,6 +141,10 @@ pub const Action = struct {
     memory_max: ?u64 = null,
     /// Per-action override of instance.cpu_weight. null = inherit.
     cpu_weight: ?u32 = null,
+    /// Allow a templated operand in `command` without a literal "--" before
+    /// it (payload text starting with '-' would be read as an option). Off:
+    /// such a rule is refused when actions are compiled; on: a warning.
+    allow_unsafe_operands: bool = false,
 };
 
 pub const Config = struct {
@@ -508,6 +567,15 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     const hi = s.memory_high_watermark;
     if (!(lo > 0 and lo < hi and hi < 1))
         return P.mk(arena, "scheduler.memory_low_watermark", "watermarks must satisfy 0 < scheduler.memory_low_watermark ({d}) < scheduler.memory_high_watermark ({d}) < 1", .{ lo, hi });
+    if (!std.math.isFinite(s.lend_reserve) or s.lend_reserve < 0 or s.lend_reserve >= 1)
+        return P.mk(arena, "scheduler.lend_reserve", "scheduler.lend_reserve must be in [0, 1), got {d}", .{s.lend_reserve});
+    if (s.head_timeout_ms != 0 and s.head_timeout_ms < s.backfill_window_ms)
+        return P.mk(arena, "scheduler.head_timeout", "scheduler.head_timeout ({d} ms) must be 0 (never) or at least scheduler.backfill_window ({d} ms)", .{ s.head_timeout_ms, s.backfill_window_ms });
+    if (s.calm_ticks == 0) return P.mk(arena, "scheduler.calm_ticks", "scheduler.calm_ticks must be at least 1", .{});
+    if (!accountName(c.security.sandbox_user))
+        return P.mk(arena, "security.sandbox_user", "security.sandbox_user must be a user name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"", .{c.security.sandbox_user});
+    if (c.security.socket_group) |g| if (!accountName(g))
+        return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
         return P.mk(arena, "hibernation.idle_timeout", "hibernation.idle_timeout must be greater than 0 when hibernation is enabled", .{});
     for (c.actions) |a| {
@@ -531,6 +599,14 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         }
     }
     return null;
+}
+
+/// A portable user/group name (the useradd default rule, ASCII only).
+fn accountName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 32) return false;
+    if (std.ascii.isDigit(s[0]) or s[0] == '-') return false;
+    for (s) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_' or ch == '-')) return false;
+    return true;
 }
 
 /// Read a file of at most max_file_bytes (inclusive). Missing file = null.
@@ -683,9 +759,14 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
-            try w.print("{s} = ", .{comptime keyName(ff.name)});
-            try writeValue(w, ff.type, comptime kindOf(ff.name), @field(@field(cfg.*, sf.name), ff.name), true);
-            try w.writeByte('\n');
+            const v = @field(@field(cfg.*, sf.name), ff.name);
+            // A null optional (security.socket_group) is written by leaving the key out.
+            const skip = if (@typeInfo(ff.type) == .optional) v == null else false;
+            if (!skip) {
+                try w.print("{s} = ", .{comptime keyName(ff.name)});
+                try writeValue(w, ff.type, comptime kindOf(ff.name), v, true);
+                try w.writeByte('\n');
+            }
         }
     }
     for (cfg.actions) |a| {
@@ -820,7 +901,15 @@ pub const default_template =
     \\policy = "fair-share"
     \\memory_high_watermark = 0.85   # need 0 < low < high < 1
     \\memory_low_watermark = 0.65
-    \\preemption = true
+    \\# Defaults below suit one VPS with about 20 active agents.
+    \\preemption = false         # true lets a starved request stop running work
+    \\hard_limit_mode = "overcommit"  # or "strict": sum of hard caps always fits the host
+    \\cooldown = "10s"           # no limit cut / eviction this soon after a change
+    \\lend_reserve = 0.1         # share of memory never lent out, 0 <= x < 1
+    \\backfill_window = "1m"     # small requests may pass a blocked one this long
+    \\head_timeout = "3m"        # then a blocked request preempts or fails; "0s" = never
+    \\resume_backoff = "30s"     # an evicted instance waits this long to resume (doubles)
+    \\calm_ticks = 3             # calm samples that waive the resume backoff
     \\
     \\[hibernation]
     \\enabled = true
@@ -828,10 +917,15 @@ pub const default_template =
     \\hibernate_on_await = true
     \\compression = "lz4"        # "lz4" or "none"
     \\lazy_restore = true
+    \\suspend_enabled = false    # freeze idle instances in memory before hibernating
     \\
     \\[security]
     \\network = "deny"           # "deny" or "allow"
     \\privileged = false
+    \\allow_host_exec = false    # true runs exec on the host when no isolation is available
+    \\sandbox_user = "pelican-sandbox"   # account sandboxed commands run as (root mode)
+    \\# socket_group = "pelican"   # opt-in: this group may use the daemon socket
+    \\#                            # (default: only root and the daemon's own user)
     \\
     \\# Actions run a command in an instance when an event arrives. Example:
     \\# [actions.review]
@@ -841,6 +935,7 @@ pub const default_template =
     \\# hibernate_after = true
     \\# memory_max = "3GiB"      # optional, overrides instance.memory_max
     \\# cpu_weight = 200         # optional, overrides instance.cpu_weight
+    \\# allow_unsafe_operands = false   # true: allow ${...} operands without a "--" before them
     \\
 ;
 
