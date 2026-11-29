@@ -10,8 +10,8 @@ extensions talk over a unix stream socket using JSON lines. Source of truth:
 | --- | --- |
 | Socket | `<run dir>/pelican.sock`. Root: `/run/pelican/pelican.sock`. Rootless: `$XDG_RUNTIME_DIR/pelican/pelican.sock` |
 | Overrides | `PELICAN_SOCKET` (client), `PELICAN_RUN_DIR` (both), `pelican daemon --run-dir` |
-| Socket mode | root: `0660`, group `pelican` if that group exists, else `0600`. Rootless: `0600` |
-| Peer check | `SO_PEERCRED` on accept. Allowed: uid 0, the daemon's own uid, primary gid `pelican`, or members of `pelican` in `/etc/group` |
+| Socket mode | `0600` by default. With `security.socket_group = "<group>"` in `pelican.toml`: `0660`, group `<group>` |
+| Peer check | `SO_PEERCRED` on accept, then the rules in [Authorization](#authorization) |
 | Server check | The client reads `SO_PEERCRED` right after `connect` and sends nothing unless the daemon runs as uid 0 or as the client's own euid |
 | Framing | One JSON object per line, UTF-8, ending in `\n` (`\r\n` accepted) |
 | Max line | 1 MiB (`max_line`), counting the `\n`. A longer line gets `line_too_long`, then the daemon closes the connection |
@@ -48,6 +48,61 @@ What stays synchronous on the daemon's single loop: workspace `read`/`write`
 so a FIFO or device can never block it), journal appends, checkpoint files,
 cgroup file writes and config reloads. These are small local file operations;
 a slow disk slows every client while one runs.
+
+## Authorization
+
+Who may connect, and what each peer may do. The daemon decides from the
+peer's `SO_PEERCRED` (pid, uid, gid) at accept time; a refused peer gets a
+`permission_denied` error with `id: 0` and the connection is closed.
+
+Connecting:
+
+- Admitted by default: uid 0 and the daemon's own euid. Nobody else.
+- `security.socket_group = "<group>"` opts that group in: peers whose
+  primary gid is the group, or who are listed as members of it in
+  `/etc/group`, are admitted too, and the socket is created `0660` with that
+  group. Without the key there is no group access, whatever groups exist.
+- Rejected whatever their uid, even root: a peer whose pid is inside an
+  instance cgroup (any cgroup under the daemon's instance tree), or whose pid
+  or user namespace differs from the daemon's. A process in a sandbox can
+  therefore never drive the daemon, even if the socket path is reachable
+  from inside (the light rung shares the host filesystem).
+
+Per request:
+
+- Admin-only (root or the daemon's euid): `shutdown` and `config.reload`.
+  Other admitted peers get `permission_denied`.
+- Instances are owned by the uid that spawned them. Admins may act on any
+  instance; any other peer gets `permission_denied` for an instance it does
+  not own (`exec`, `read`, `write`, `checkpoint`, `hibernate`, `resume`,
+  `destroy`, `status <id>`). `list` shows a non-admin only its own instances.
+- `emit`: the server assigns the event `source`; a client-supplied `source`
+  is ignored. Events from a socket peer get `source = "uid:<n>"` (the peer's
+  uid); events the daemon raises itself carry a daemon-chosen source such as
+  `instance:<id>`.
+- Reserved topics: `pelican.*` and `instance.*` are emitted only by the
+  daemon. An `emit` on them gets `permission_denied`.
+
+Daemon-generated events:
+
+| Topic | When | Payload |
+| --- | --- | --- |
+| `<id>.completed` | instance `<id>`'s main process exits with status 0 | `{"instance":"<id>","exit_code":0}` |
+| `<id>.failed` | it exits non-zero (or is killed) | `{"instance":"<id>","exit_code":N}` |
+
+Their source is `instance:<id>` (`events.exitEvent`). These drive `[actions]` chains: `on = "review.failed"` fires after instance
+`review` fails.
+
+Governor rejects: `spawn` and `resume` go through the memory governor's
+admission queue. When it refuses a request the response is a
+`limit_reached` error whose message names one reason:
+
+| Reason | Meaning |
+| --- | --- |
+| `admission_disabled` | `runtime.max_active_instances` is 0: every request is refused |
+| `starved_timeout` | the request waited at the head of the queue past its timeout without room being made |
+| `never_fits` | the request's memory_min can never fit the pool, even with everything else evicted |
+| `slot_shortfall` | no active slot is free (`max_active_instances` reached) and none could be freed |
 
 ## Message kinds
 
@@ -101,9 +156,9 @@ An error for a line whose id could not be read uses `id: 0`.
 | `exists` | Instance name already taken |
 | `not_implemented` | The module that serves this is not built yet. The message names the module, e.g. `instance: register is not implemented yet in this build` |
 | `invalid_state` | Lifecycle move not allowed now (e.g. exec on an evicted instance) |
-| `limit_reached` | Budget, instance count or queue limit hit |
+| `limit_reached` | Budget, instance count or queue limit hit. Governor rejects name a reason: `admission_disabled`, `starved_timeout`, `never_fits`, `slot_shortfall` |
 | `too_large` | Payload over a limit |
-| `permission_denied` | Peer not allowed (id 0, connection closed) or the module was refused access |
+| `permission_denied` | Peer not allowed (id 0, connection closed), admin-only method, an instance owned by another uid, a reserved topic, or the module was refused access. See [Authorization](#authorization) |
 | `busy` | Too many connections |
 | `unsupported` | Not possible on this host or build (e.g. `exec` while the isolation rung is unknown) |
 | `timeout` | Handshake, idle or unfinished-request deadline passed (connection closed) |
@@ -238,9 +293,9 @@ sends stdin this way.
 
 | Param | Type | Notes |
 | --- | --- | --- |
-| `topic` | string | `[A-Za-z0-9._-]{1,127}` |
+| `topic` | string | `[A-Za-z0-9._-]{1,127}`; `pelican.*` and `instance.*` are reserved |
 | `payload` | any JSON | optional |
-| `source` | string | optional; the emitting instance's name, or empty if the event comes from outside |
+| `source` | string | ignored; the server assigns it (`uid:<n>` for a socket peer). See [Authorization](#authorization) |
 
 ```
 > {"v":1,"id":10,"method":"emit","params":{"topic":"review.failed","payload":{"pr":7}}}
@@ -289,8 +344,8 @@ prints each event as one JSON line. It exits 0 if at least one event came and
 < {"v":1,"id":13,"result":{"reloaded":true}}
 ```
 
-`SIGHUP` to the daemon does the same thing. An invalid file keeps the old
-config.
+Admin-only (root or the daemon's euid). `SIGHUP` to the daemon does the
+same thing. An invalid file keeps the old config.
 
 ### shutdown
 
@@ -299,7 +354,7 @@ config.
 < {"v":1,"id":14,"result":{"stopping":true}}
 ```
 
-This is a graceful stop, the same as `SIGTERM`: every instance is
+Admin-only (root or the daemon's euid). This is a graceful stop, the same as `SIGTERM`: every instance is
 checkpointed and stopped, pending awaits and execs end with `shutting_down`,
 and the socket and PID file are removed.
 
@@ -337,5 +392,7 @@ and the socket and PID file are removed.
 - Path overrides, applied in this order: flags (`--config-dir`,
   `--data-dir`, `--run-dir`), then env (`PELICAN_CONFIG_DIR`,
   `PELICAN_DATA_DIR`, `PELICAN_RUN_DIR`), then platform defaults.
-  `PELICAN_CGROUP_BASE` points the cgroup tree somewhere other than the
-  detected base (tests use this).
+  `--cgroup-root DIR` puts the daemon's cgroup tree (`runtime`, `i-<id>`)
+  under DIR instead of the detected base; tests use
+  `/sys/fs/cgroup/pelican-test-<card>-<pid>` so they never touch the real
+  `/sys/fs/cgroup/pelican`.
