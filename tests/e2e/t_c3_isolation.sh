@@ -20,7 +20,10 @@
 #                an inherited TCP stdout under a no-network policy.
 #   peer check:  isSandboxed says yes for a process in the instance cgroup
 #                or pid ns, no for the host shell, yes (fail closed) when
-#                the pid is gone. Reduced warnings are actionable.
+#                the pid is gone or the root does not resolve. Rung full
+#                also mounts an overlay from pinned lower fds and refuses a
+#                layer path swapped after the pin.
+#                Reduced warnings are actionable.
 # Rootless rung full must fail with a clear message on this host.
 # Cleans up its temp dir, cgroup and listeners; verifies none of its own
 # mounts (matched by its mktemp path) leak.

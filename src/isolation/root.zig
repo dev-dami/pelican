@@ -350,8 +350,9 @@ pub fn raiseNofile() u64 {
 }
 
 /// Peer authorization helper for the daemon: is this process (SO_PEERPIDFD
-/// or SO_PEERCRED pid) inside an instance cgroup or another pid namespace?
-/// Fails closed (true). See peer.zig.
+/// or SO_PEERCRED pid) in another pid or user namespace, or inside an
+/// instance cgroup (compared by inode, not path)? Fails closed (true),
+/// also for a root that does not resolve. See peer.zig.
 pub fn isSandboxed(target: PeerTarget, instance_cgroup_root: ?[]const u8) bool {
     return peer.isSandboxed(target, instance_cgroup_root);
 }
