@@ -98,7 +98,9 @@ pub const Config = struct {
     actions: []const Action = &.{},
 };
 
-pub const Error = error{ NotImplemented, OutOfMemory, InvalidConfig, UnknownKey, WriteFailed };
+/// UntrustedConfig: as root, the config file or a directory on its path is
+/// a symlink or writable by someone else (see loadFile).
+pub const Error = error{ NotImplemented, OutOfMemory, InvalidConfig, UnknownKey, WriteFailed, UntrustedConfig };
 
 /// Why parse/validate/set failed, and the unknown-key warnings. Strings live
 /// in the arena passed to the call. line == 0 means no source position.
@@ -540,9 +542,45 @@ fn readFile(arena: std.mem.Allocator, io: std.Io, path: []const u8) !?[]u8 {
     };
 }
 
+/// As root, read through the same trusted chain as `config set`/`init`
+/// (safefile.open without creating dirs): every directory trusted, the
+/// file's own dir not writable by others, no symlinked file, and the file
+/// owned by root and not group/other-writable. Missing file or dir = null.
+fn readTrustedFile(arena: std.mem.Allocator, path: []const u8, diag: *Diag) Error!?[]u8 {
+    var f: safefile.Fail = .{};
+    var tg = safefile.open(arena, path, false, &f) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return null,
+        else => return untrusted(arena, diag, e, f),
+    };
+    defer tg.close();
+    return tg.readTrusted(arena, max_file_bytes, &f) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => {
+            diag.* = .{ .msg = "cannot read: file is larger than 1 MiB" };
+            return error.InvalidConfig;
+        },
+        else => untrusted(arena, diag, e, f),
+    };
+}
+
+fn untrusted(arena: std.mem.Allocator, diag: *Diag, e: safefile.Error, f: safefile.Fail) Error {
+    diag.* = .{ .msg = try std.fmt.allocPrint(arena, "refusing to load: {s}", .{if (f.msg.len > 0) f.msg else @errorName(e)}) };
+    return switch (e) {
+        error.SystemError => error.InvalidConfig,
+        else => error.UntrustedConfig,
+    };
+}
+
 /// Read and parse `path`; a missing file gives defaults. I/O errors other
-/// than "not found" are reported in `diag` as InvalidConfig.
+/// than "not found" are reported in `diag` as InvalidConfig. As root the
+/// path must pass the trusted chain (readTrustedFile); a symlinked or
+/// untrusted file is error.UntrustedConfig with the reason in `diag`.
 pub fn loadFile(arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *Diag) Error!Config {
+    if (std.os.linux.geteuid() == 0) {
+        const text = try readTrustedFile(arena, path, diag) orelse return .{};
+        return parseDiag(arena, text, diag);
+    }
     const text = readFile(arena, io, path) catch |e| {
         diag.* = .{ .msg = if (e == error.StreamTooLong) "cannot read: file is larger than 1 MiB" else try std.fmt.allocPrint(arena, "cannot read: {s}", .{@errorName(e)}) };
         return error.InvalidConfig;
@@ -551,10 +589,17 @@ pub fn loadFile(arena: std.mem.Allocator, io: std.Io, path: []const u8, diag: *D
 }
 
 /// Read and parse `<config_dir>/pelican.toml`; missing file = defaults.
+/// The daemon's read path: as root it refuses a symlinked or untrusted
+/// file (error.UntrustedConfig). `loadDiag` also returns the reason.
 pub fn load(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8) Error!Config {
     var d: Diag = .{};
+    return loadDiag(arena, io, config_dir, &d);
+}
+
+/// `load` with the reason for a failure in `diag` (print with Diag.print).
+pub fn loadDiag(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, diag: *Diag) Error!Config {
     const path = try std.fs.path.join(arena, &.{ config_dir, file_name });
-    return loadFile(arena, io, path, &d);
+    return loadFile(arena, io, path, diag);
 }
 
 /// The config file to use: `override` if given, else
@@ -865,7 +910,7 @@ pub fn cmdGet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const path = try pathOrFail(ctx, arena, a, "get") orelse return exit.failure;
     var d: Diag = .{};
     const cfg = loadFile(arena, ctx.io, path, &d) catch |e| switch (e) {
-        error.InvalidConfig => {
+        error.InvalidConfig, error.UntrustedConfig => {
             try printWarnings(ctx.err, path, d);
             try ctx.err.writeAll("pelican: config: ");
             try d.print(ctx.err, path);
