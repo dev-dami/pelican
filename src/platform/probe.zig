@@ -565,8 +565,15 @@ fn scratchMounts(r: *UsernsResult, pfd: i32, dir: [:0]const u8, base: []const u8
     const name = makeScratch(pfd, base, msg) orelse return;
     var pbuf: [256]u8 = undefined;
     const scratch = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}", .{ if (std.mem.eql(u8, dir, "/")) "" else dir, name }, 0) catch return;
-    const dfd_rc = linux.openat(pfd, name, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    // `pfd` was opened before unshare(CLONE_NEWNS): anything reached through
+    // it belongs to a mount of the host namespace, and the kernel refuses to
+    // mount there. Look the dir up again by path, inside our own namespace,
+    // and check it is still the dir made above.
+    const dfd_rc = linux.open(scratch, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
     if (linux.errno(dfd_rc) != .SUCCESS) return;
+    var dst: linux.Statx = undefined;
+    if (linux.errno(linux.statx(@intCast(dfd_rc), "", linux.AT.EMPTY_PATH | linux.AT.SYMLINK_NOFOLLOW, linux.STATX.BASIC_STATS, &dst)) != .SUCCESS) return;
+    if (dst.dev_major != msg.dev_major or dst.dev_minor != msg.dev_minor or dst.ino != msg.ino) return;
     var vbuf: [64]u8 = undefined;
     const via = std.fmt.bufPrintSentinel(&vbuf, "/proc/self/fd/{d}", .{dfd_rc}, 0) catch return;
     if (linux.errno(linux.mount("none", via, "tmpfs", 0, @intFromPtr("size=1m,mode=0700"))) != .SUCCESS) return;
@@ -846,6 +853,23 @@ test "probe the real host" {
     if (p.rung == .light) try testing.expect(p.namespaces and p.landlock_enforced and p.seccomp);
     if (p.landlock_enforced) try testing.expect(p.landlock_abi > 0);
     if (p.userns_mount) try testing.expect(p.mount_private);
+}
+
+test "probe child as root: tmpfs, overlay and pivot_root all work (regression)" {
+    // Root on a host with overlay: the child must mount on a target looked up
+    // inside its own mount namespace. A target taken from a dir fd opened
+    // before unshare(CLONE_NEWNS) lives in the host namespace and the kernel
+    // refuses the mount (EINVAL), which read as "mounts are denied".
+    if (linux.geteuid() != 0 or !sys.exists("/sys/module/overlay")) return error.SkipZigTest;
+    const saved = scratch_prefix;
+    scratch_prefix = "/tmp/pelican-c11-probe-rt-";
+    defer scratch_prefix = saved;
+    const r = tryUserns();
+    try testing.expect(r.valid);
+    try testing.expect(r.mount);
+    try testing.expect(r.overlay);
+    try testing.expect(r.pivot_root and r.pivot_overlay);
+    try testing.expect(!scratchLeft());
 }
 
 test "probe child: failed MS_PRIVATE means no mount at all" {
