@@ -61,6 +61,8 @@ pub const hooks = struct {
     pub var enter_helper_dies: bool = false;
     /// The child is SIGKILLed (and gone) before the parent sends "go".
     pub var kill_before_go: bool = false;
+    /// No-net stdio inspection (statx) fails with EIO.
+    pub var stdio_inspect_fail: bool = false;
 };
 
 /// Most `ro_paths` + `rw_paths` a light launch accepts.
@@ -576,9 +578,12 @@ pub fn fdsPerInstance(rung: root.Rung) usize {
 /// the run-dir check.
 pub const launch_fd_peak = 16;
 
-/// Caller stdio, snapshotted before anything else is opened: `.fd` entries
-/// are validated (F_GETFD) and duplicated to >= 3, so a caller fd that sits
-/// on a closed stdio slot is not confused with our /dev/null reservation.
+/// Caller stdio, snapshotted before anything else is opened: `.fd` and
+/// `.inherit` entries are validated (F_GETFD) and duplicated to >= 3, so a
+/// caller fd that sits on a closed stdio slot is not confused with our
+/// /dev/null reservation, and the fd checked (no-net) is the fd the child
+/// gets: another thread cannot swap fd 0-2 between check and clone. An
+/// `.inherit` slot that is closed becomes `.devnull`.
 const StdioSet = struct {
     s: [3]root.Stdio,
     dups: Fds = .{},
@@ -586,38 +591,61 @@ const StdioSet = struct {
     fn snapshot(in: [3]root.Stdio, diag: ?*root.Diag) Error!StdioSet {
         var set: StdioSet = .{ .s = in };
         errdefer set.dups.closeAll();
-        for (&set.s, 0..) |*x, i| switch (x.*) {
-            .fd => |fd| {
-                if (fd < 0 or !sys.ok(linux.fcntl(fd, linux.F.GETFD, 0))) {
-                    diagSet(diag, "isolation: stdio {d}: fd {d} is not open", .{ i, fd });
-                    return error.InvalidSpec;
+        for (&set.s, 0..) |*x, i| {
+            const fd: fd_t = switch (x.*) {
+                .fd => |fd| fd,
+                .inherit => @intCast(i),
+                else => continue,
+            };
+            const inherit = x.* == .inherit;
+            if (fd < 0 or !sys.ok(linux.fcntl(fd, linux.F.GETFD, 0))) {
+                if (inherit) {
+                    x.* = .devnull;
+                    continue;
                 }
-                const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
-                if (!sys.ok(rc)) {
-                    diagSet(diag, "isolation: stdio {d}: dup fd {d}: {s}", .{ i, fd, @tagName(sys.errnoOf(rc)) });
-                    return error.SystemResources;
-                }
-                set.dups.add(@intCast(rc));
-                x.* = .{ .fd = @intCast(rc) };
-            },
-            else => {},
-        };
+                diagSet(diag, "isolation: stdio {d}: fd {d} is not open", .{ i, fd });
+                return error.InvalidSpec;
+            }
+            const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
+            if (!sys.ok(rc)) {
+                diagSet(diag, "isolation: stdio {d}: dup fd {d}: {s}", .{ i, fd, @tagName(sys.errnoOf(rc)) });
+                return error.SystemResources;
+            }
+            set.dups.add(@intCast(rc));
+            x.* = .{ .fd = @intCast(rc) };
+        }
         return set;
     }
 
-    /// No network: an inherited or supplied stdio socket must be AF_UNIX
-    /// (a TCP socket as stdout would be a way out).
+    /// No network: every stdio fd that is a socket must be a connected
+    /// AF_UNIX stream or seqpacket socket (a fixed channel the caller
+    /// chose). Refused: other families (a TCP socket as stdout is a way
+    /// out), datagram sockets (sendto reaches any host socket path, even
+    /// when connected), listening and unconnected sockets (accept/connect
+    /// reach the host). An fd that cannot be inspected is refused.
     fn checkNoNet(set: *const StdioSet, diag: ?*root.Diag) Error!void {
         for (set.s, 0..) |x, i| {
             const fd: fd_t = switch (x) {
                 .fd => |f| f,
-                .inherit => @intCast(i),
+                // snapshot turned every inherit into .fd or .devnull
+                .inherit => unreachable,
                 else => continue,
             };
-            const dom = sys.socketDomain(fd) orelse continue;
-            if (dom == linux.AF.UNIX) continue;
-            diagSet(diag, "isolation: stdio {d} is a non-unix socket (family {d}) but the policy denies network", .{ i, dom });
-            return error.InvalidSpec;
+            switch (noNetStdio(fd)) {
+                .ok => {},
+                .inspect => |e| {
+                    diagSet(diag, "isolation: stdio {d}: cannot inspect fd ({s}) and the policy denies network; refusing", .{ i, @tagName(e) });
+                    return error.InvalidSpec;
+                },
+                .family => |dom| {
+                    diagSet(diag, "isolation: stdio {d} is a non-unix socket (family {d}) but the policy denies network", .{ i, dom });
+                    return error.InvalidSpec;
+                },
+                .refused => |why| {
+                    diagSet(diag, "isolation: stdio {d} is a unix socket that is {s}, but the policy denies network; pass .pipe, .devnull or a connected stream socketpair", .{ i, why });
+                    return error.InvalidSpec;
+                },
+            }
         }
     }
 
@@ -625,6 +653,49 @@ const StdioSet = struct {
         set.dups.closeAll();
     }
 };
+
+const NoNetVerdict = union(enum) {
+    ok,
+    /// statx/getsockopt/getpeername failed: fail closed.
+    inspect: linux.E,
+    /// A socket of this family (not AF_UNIX).
+    family: u32,
+    /// An AF_UNIX socket of a refused kind.
+    refused: []const u8,
+};
+
+/// See `StdioSet.checkNoNet`.
+fn noNetStdio(fd: fd_t) NoNetVerdict {
+    var st: linux.Statx = undefined;
+    const src = if (hooks.stdio_inspect_fail) @as(usize, @bitCast(-@as(isize, @intFromEnum(linux.E.IO)))) else linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st);
+    if (!sys.ok(src)) return .{ .inspect = sys.errnoOf(src) };
+    if (!st.mask.TYPE) return .{ .inspect = .NODATA };
+    if (!linux.S.ISSOCK(st.mode)) return .ok;
+    var dom: u32 = 0;
+    var ty: u32 = 0;
+    var listening: u32 = 0;
+    for ([_]struct { u32, *u32 }{ .{ linux.SO.DOMAIN, &dom }, .{ linux.SO.TYPE, &ty }, .{ linux.SO.ACCEPTCONN, &listening } }) |q| {
+        const e = sockOpt(fd, q[0], q[1]);
+        if (e != .SUCCESS) return .{ .inspect = e };
+    }
+    if (dom != linux.AF.UNIX) return .{ .family = dom };
+    if (ty != linux.SOCK.STREAM and ty != linux.SOCK.SEQPACKET) return .{ .refused = "not stream or seqpacket (datagram sockets can send to any path)" };
+    if (listening != 0) return .{ .refused = "listening" };
+    var addr: linux.sockaddr.un = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.un);
+    const prc = linux.getpeername(fd, @ptrCast(&addr), &len);
+    switch (sys.errnoOf(prc)) {
+        .SUCCESS => return .ok,
+        .NOTCONN => return .{ .refused = "not connected" },
+        else => |e| return .{ .inspect = e },
+    }
+}
+
+fn sockOpt(fd: fd_t, opt: u32, v: *u32) linux.E {
+    v.* = 0;
+    var len: linux.socklen_t = @sizeOf(u32);
+    return sys.errnoOf(linux.getsockopt(fd, linux.SOL.SOCKET, opt, @ptrCast(v), &len));
+}
 
 fn reserve(diag: ?*root.Diag) Error!void {
     const e = sys.reserveStdio();
@@ -1287,6 +1358,22 @@ fn enterSibling(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]
     return child;
 }
 
+/// Whether the process behind `pidfd` has exited, without waiting.
+pub fn pidfdState(pidfd: fd_t) union(enum) { running, exited, err: linux.E } {
+    var pfd = [1]linux.pollfd{.{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 }};
+    while (true) {
+        const rc = linux.poll(&pfd, 1, 0);
+        switch (sys.errnoOf(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => |e| return .{ .err = e },
+        }
+        if (rc == 0) return .running;
+        if (pfd[0].revents & linux.POLL.NVAL != 0) return .{ .err = .BADF };
+        return .exited; // IN, or HUP/ERR: gone either way
+    }
+}
+
 pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child {
     var stdio = try StdioSet.snapshot(.{ x.stdin, x.stdout, x.stderr }, x.diag);
     defer stdio.deinit();
@@ -1302,15 +1389,17 @@ pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child 
         return error.NoSuchProcess;
     };
     errdefer unref(pol, pol.id, false);
-    // Is the instance still there? Pinned namespaces outlive it.
-    switch (sys.errnoOf(linux.syscall4(.pidfd_send_signal, @intCast(pol.pidfd), 0, 0, 0))) {
-        .SUCCESS => {},
-        .SRCH => {
+    // Is the instance still there? Pinned namespaces outlive it. The pidfd
+    // turns readable once the process exits, zombie or not (signal 0 would
+    // still succeed on an unreaped zombie).
+    switch (pidfdState(pol.pidfd)) {
+        .running => {},
+        .exited => {
             diagSet(x.diag, "isolation: enter: instance has exited", .{});
             return error.NoSuchProcess;
         },
-        else => |e| {
-            diagSet(x.diag, "isolation: enter: pidfd: {s}", .{@tagName(e)});
+        .err => |e| {
+            diagSet(x.diag, "isolation: enter: poll pidfd: {s}", .{@tagName(e)});
             return error.NoSuchProcess;
         },
     }
@@ -1836,6 +1925,100 @@ test "a non-unix socket as stdio is refused when the policy denies network" {
     const c = try launch(a.allocator(), .{ .rung = .limits_only, .argv = &.{"/bin/true"}, .cwd = "/", .stdout = .{ .fd = @intCast(s) } });
     defer root.release(c);
     try testing.expectEqual(@as(u32, 0), try root.wait(c));
+}
+
+test "no-net stdio: unix dgram, listening and unconnected sockets refused; a connected stream pair passes (real)" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const Case = struct { ty: u32, listen: bool, pair: bool, ok: bool, needle: []const u8 };
+    const cases = [_]Case{
+        .{ .ty = linux.SOCK.DGRAM, .listen = false, .pair = true, .ok = false, .needle = "datagram" },
+        .{ .ty = linux.SOCK.STREAM, .listen = false, .pair = false, .ok = false, .needle = "not connected" },
+        .{ .ty = linux.SOCK.STREAM, .listen = true, .pair = false, .ok = false, .needle = "listening" },
+        .{ .ty = linux.SOCK.SEQPACKET, .listen = false, .pair = true, .ok = true, .needle = "" },
+        .{ .ty = linux.SOCK.STREAM, .listen = false, .pair = true, .ok = true, .needle = "" },
+    };
+    for (cases) |cs| {
+        var fds: [2]i32 = .{ -1, -1 };
+        if (cs.pair) {
+            try testing.expect(sys.ok(linux.socketpair(linux.AF.UNIX, cs.ty | linux.SOCK.CLOEXEC, 0, &fds)));
+        } else {
+            const rc = linux.socket(linux.AF.UNIX, cs.ty | linux.SOCK.CLOEXEC, 0);
+            try testing.expect(sys.ok(rc));
+            fds[0] = @intCast(rc);
+            if (cs.listen) {
+                // Abstract, pid-unique name; nothing on disk to clean up.
+                var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+                const name = try std.fmt.bufPrint(addr.path[1..], "pelican-c3-unit-listen-{d}", .{linux.getpid()});
+                try testing.expect(sys.ok(linux.bind(fds[0], @ptrCast(&addr), @intCast(@sizeOf(linux.sa_family_t) + 1 + name.len))));
+                try testing.expect(sys.ok(linux.listen(fds[0], 1)));
+            }
+        }
+        defer for (fds) |f| if (f >= 0) sys.close(f);
+        var d: root.Diag = .{};
+        const r = launch(a.allocator(), .{ .rung = .light, .uid = 65534, .gid = 65534, .argv = &.{"/bin/true"}, .cwd = "/", .stdin = .devnull, .stdout = .{ .fd = fds[0] }, .stderr = .devnull, .diag = &d });
+        if (cs.ok) {
+            const c = try r;
+            defer root.release(c);
+            try testing.expectEqual(@as(u32, 0), try root.wait(c));
+        } else {
+            try testing.expectError(error.InvalidSpec, r);
+            try testing.expect(std.mem.indexOf(u8, d.message(), cs.needle) != null);
+        }
+    }
+}
+
+test "no-net stdio: .inherit is snapshotted and checked too (real, forked)" {
+    const T = struct {
+        fn body() noreturn {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            const s = linux.socket(linux.AF.INET, linux.SOCK.STREAM, 0);
+            if (!sys.ok(s)) linux.exit_group(0); // no inet: nothing to test
+            // An inet socket on fd 1, stdout left at .inherit.
+            if (!sys.ok(linux.dup2(@intCast(s), 1))) linux.exit_group(10);
+            var d: root.Diag = .{};
+            if (launch(arena.allocator(), .{ .rung = .light, .uid = 65534, .gid = 65534, .argv = &.{"/bin/true"}, .cwd = "/", .stdin = .devnull, .stderr = .devnull, .diag = &d })) |c| {
+                _ = root.wait(c) catch {};
+                linux.exit_group(11);
+            } else |e| if (e != error.InvalidSpec) linux.exit_group(12);
+            if (std.mem.indexOf(u8, d.message(), "stdio 1 is a non-unix socket") == null) linux.exit_group(13);
+            // A closed inherited slot becomes /dev/null, not a refusal.
+            _ = linux.close(1);
+            const c = launch(arena.allocator(), .{ .rung = .light, .uid = 65534, .gid = 65534, .argv = &.{"/bin/true"}, .cwd = "/", .stdin = .devnull, .stderr = .devnull, .diag = &d }) catch linux.exit_group(14);
+            if ((root.wait(c) catch linux.exit_group(15)) != 0) linux.exit_group(16);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "no-net stdio: an fd that cannot be inspected is refused (fault injection)" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const p = try sys.pipe(true);
+    defer for (p) |f| sys.close(f);
+    hooks.stdio_inspect_fail = true;
+    defer hooks.stdio_inspect_fail = false;
+    var d: root.Diag = .{};
+    try testing.expectError(error.InvalidSpec, launch(a.allocator(), .{ .rung = .light, .uid = 65534, .gid = 65534, .argv = &.{"/bin/true"}, .cwd = "/", .stdin = .devnull, .stdout = .{ .fd = p[1] }, .stderr = .devnull, .diag = &d }));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "cannot inspect") != null);
+}
+
+test "enter refuses an instance that exited but is not reaped (zombie)" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const inst = try launch(a.allocator(), .{ .rung = .limits_only, .argv = &.{"/bin/true"}, .cwd = "/", .stdin = .devnull, .stdout = .devnull, .stderr = .devnull });
+    defer root.release(inst);
+    // Wait for exit without reaping: the pidfd turns readable.
+    var pfd = [1]linux.pollfd{.{ .fd = inst.pidfd, .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 10_000));
+    try testing.expect(pidfdState(inst.pidfd) == .exited);
+    // Still a zombie: signal 0 succeeds, which is why enter must not use it.
+    try testing.expectEqual(linux.E.SUCCESS, sys.errnoOf(linux.syscall4(.pidfd_send_signal, @intCast(inst.pidfd), 0, 0, 0)));
+    var d: root.Diag = .{};
+    try testing.expectError(error.NoSuchProcess, root.enterWith(a.allocator(), inst, .{ .argv = &.{"/bin/true"}, .cwd = "/", .diag = &d }));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "exited") != null);
+    try testing.expectEqual(@as(u32, 0), try root.wait(inst));
 }
 
 test "a granted path overlapping the daemon run dir is refused" {
