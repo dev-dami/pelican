@@ -60,12 +60,28 @@ pub const hooks = struct {
     pub var refuse_ns: u64 = 0;
     /// enter: the helper exits right after cloning the real child.
     pub var enter_helper_dies: bool = false;
+    /// The child is SIGKILLed (and gone) before the parent sends "go".
+    pub var kill_before_go: bool = false;
 };
 
+/// Most `ro_paths` + `rw_paths` a light launch accepts.
+pub const max_paths = 64;
+
 /// The trusted policy of a launched instance. `enterWith` takes everything
-/// mandatory from here, never from the caller. Lives in the launch arena;
-/// its fds are closed by `root.release` of the instance.
+/// mandatory from here, never from the caller. Heap-allocated (own arena on
+/// the page allocator) and reference counted: the instance Child and every
+/// entered Child hold one reference. `release` of the instance marks it
+/// closing (no new enter); the last reference closes the fds and frees it.
+/// Children refer to it by pointer plus `id`, checked against a registry of
+/// live policies, so a stale Child never touches freed memory.
 pub const Policy = struct {
+    arena_state: std.heap.ArenaAllocator,
+    /// Registry fields, guarded by `registry.lock`.
+    id: u64 = 0,
+    refs: u32 = 0,
+    closing: bool = false,
+    next: ?*Policy = null,
+
     rung: root.Rung,
     /// CLONE_NEW* flags actually applied at launch.
     ns_flags: u64 = 0,
@@ -74,13 +90,18 @@ pub const Policy = struct {
     ns_fds: [ns_count]fd_t = @splat(-1),
     /// Instance cgroup (own dup), -1 = none.
     cgroup_fd: fd_t = -1,
+    /// Own dup of the instance pidfd: enter checks liveness with it.
+    pidfd: fd_t = -1,
     rlimits: []const root.Rlimit = &.{},
     uid: u32 = 0,
     gid: u32 = 0,
     /// Light launched by root: map uid/gid 1:1 and drop to them.
     drop_uid: bool = false,
-    /// Light with no net namespace: socket(AF_INET...) denied by seccomp.
-    deny_inet: bool = false,
+    /// The spec asked for no network (namespaces.net): stdio sockets other
+    /// than AF_UNIX are refused.
+    no_net: bool = false,
+    /// Light, no net ns, no Landlock ABI 6: keep AF_UNIX sockets anyway.
+    allow_unix: bool = false,
     /// Light: Landlock rules; workspace/tmp/rw entries carry pinned fds.
     rules: []const landlock.Rule = &.{},
     /// Pinned workspace dir (light: cwd under /workspace resolves here).
@@ -89,23 +110,128 @@ pub const Policy = struct {
     set_hostname: bool = false,
     reduced: root.Reduced = .{},
     /// Every fd above that the policy owns.
-    owned: [24]fd_t = undefined,
-    n_owned: usize = 0,
+    owned: std.ArrayList(fd_t) = .empty,
 
-    fn own(p: *Policy, fd: fd_t) void {
-        std.debug.assert(p.n_owned < p.owned.len);
-        p.owned[p.n_owned] = fd;
-        p.n_owned += 1;
+    fn create(rung: root.Rung) Error!*Policy {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const p = arena.allocator().create(Policy) catch {
+            arena.deinit();
+            return error.OutOfMemory;
+        };
+        p.* = .{ .arena_state = arena, .rung = rung };
+        return p;
     }
 
-    pub fn close(p: *Policy) void {
-        for (p.owned[0..p.n_owned]) |fd| sys.close(fd);
-        p.n_owned = 0;
+    fn gpa(p: *Policy) std.mem.Allocator {
+        return p.arena_state.allocator();
+    }
+
+    /// Take ownership of `fd` (closed on failure).
+    fn own(p: *Policy, fd: fd_t) Error!void {
+        p.owned.append(p.gpa(), fd) catch {
+            sys.close(fd);
+            return error.OutOfMemory;
+        };
+    }
+
+    fn closeFds(p: *Policy) void {
+        for (p.owned.items) |fd| sys.close(fd);
+        p.owned.clearRetainingCapacity();
         p.ns_fds = @splat(-1);
         p.cgroup_fd = -1;
         p.ws_fd = -1;
+        p.pidfd = -1;
+    }
+
+    /// Close the fds and free the memory (the policy itself included).
+    fn destroy(p: *Policy) void {
+        p.closeFds();
+        var arena = p.arena_state;
+        arena.deinit();
     }
 };
+
+/// Live policies. A tiny spin lock: critical sections are a list walk and a
+/// counter update.
+const registry = struct {
+    var lock: std.atomic.Mutex = .unlocked;
+    var head: ?*Policy = null;
+    var next_id: u64 = 1;
+
+    fn acquireLock() void {
+        while (!lock.tryLock()) {
+            std.atomic.spinLoopHint();
+            _ = linux.syscall0(.sched_yield);
+        }
+    }
+
+    fn find(p: *Policy) bool {
+        var it = head;
+        while (it) |x| : (it = x.next) if (x == p) return true;
+        return false;
+    }
+
+    fn unlink(p: *Policy) void {
+        if (head == p) {
+            head = p.next;
+            return;
+        }
+        var it = head;
+        while (it) |x| : (it = x.next) if (x.next == p) {
+            x.next = p.next;
+            return;
+        };
+    }
+};
+
+/// Publish a fully built policy with one reference (the instance's).
+fn register(p: *Policy) void {
+    registry.acquireLock();
+    defer registry.lock.unlock();
+    p.id = registry.next_id;
+    registry.next_id += 1;
+    p.refs = 1;
+    p.next = registry.head;
+    registry.head = p;
+}
+
+/// A new reference to the live, not closing policy `p` with `id`, or null.
+pub fn acquire(p: ?*Policy, id: u64) ?*Policy {
+    const pol = p orelse return null;
+    registry.acquireLock();
+    defer registry.lock.unlock();
+    if (!registry.find(pol) or pol.id != id or pol.closing) return null;
+    pol.refs += 1;
+    return pol;
+}
+
+/// Drop one reference (`closing`: the instance's, which also stops new
+/// enters). The last one closes the fds and frees the policy. A pointer/id
+/// that is not live is ignored.
+pub fn unref(p: ?*Policy, id: u64, closing: bool) void {
+    const pol = p orelse return;
+    const last = blk: {
+        registry.acquireLock();
+        defer registry.lock.unlock();
+        if (!registry.find(pol) or pol.id != id or pol.refs == 0) return;
+        if (closing) pol.closing = true;
+        pol.refs -= 1;
+        if (pol.refs != 0) break :blk false;
+        registry.unlink(pol);
+        break :blk true;
+    };
+    if (last) pol.destroy();
+}
+
+/// Number of live policies (tests).
+pub fn liveCount() usize {
+    registry.acquireLock();
+    defer registry.lock.unlock();
+    var n: usize = 0;
+    var it = registry.head;
+    while (it) |x| : (it = x.next) n += 1;
+    return n;
+}
 
 const Plan = struct {
     mode: Mode,
@@ -133,7 +259,7 @@ const Plan = struct {
     // rung light
     rules: []const landlock.Rule = &.{},
     drop_uid: bool = false,
-    deny_inet: bool = false,
+    net_filter: seccomp.NetFilter = .none,
     rlimits: []const root.Rlimit = &.{},
     /// Child ends for fd 0,1,2; -1 = inherit.
     stdio: [3]fd_t = .{ -1, -1, -1 },
@@ -288,7 +414,8 @@ fn dropLight(p: *const Plan) void {
         check(p, sys.clearCaps(), "capset 0");
     }
     if (sys.holdsCaps()) failMsg(p, "capabilities still held after drop");
-    if (p.drop_uid and (linux.geteuid() == 0 or linux.getuid() == 0)) failMsg(p, "still uid 0 after drop");
+    // Real, effective and saved ids and the groups, both branches.
+    if (sys.ids().anyRoot()) failMsg(p, "uid or gid 0 still held after drop");
 }
 
 fn chdirCwd(p: *const Plan) void {
@@ -307,7 +434,7 @@ fn lockdownAndExec(p: *const Plan, use_seccomp: bool, use_landlock: bool) noretu
         if (landlock.restrict(p.rules)) |f| fail(p, f.step, f.err);
     }
     if (use_seccomp) {
-        const e = seccomp.install(p.deny_inet);
+        const e = seccomp.install(p.net_filter);
         if (e != .SUCCESS) fail(p, "seccomp", e);
     }
     // The workload starts with an empty signal mask (the launcher blocked
@@ -415,6 +542,7 @@ const Fds = struct {
     list: [16]fd_t = undefined,
     n: usize = 0,
     fn add(f: *Fds, fd: fd_t) void {
+        std.debug.assert(f.n < f.list.len);
         f.list[f.n] = fd;
         f.n += 1;
     }
@@ -426,6 +554,85 @@ const Fds = struct {
 
 fn diagSet(diag: ?*root.Diag, comptime fmt: []const u8, args: anytype) void {
     if (diag) |d| d.set(fmt, args);
+}
+
+/// Steady-state fds this module keeps per instance between launch and
+/// release (instance Child pidfd + the policy's own fds). Add one per light
+/// `rw_paths` entry and one per `.pipe` stdio end. Entered children cost
+/// one pidfd plus their pipe ends. A launch or enter in flight needs up to
+/// `launch_fd_peak` more for a moment.
+pub fn fdsPerInstance(rung: root.Rung) usize {
+    return switch (rung) {
+        // pidfd, policy pidfd, ns fds, cgroup
+        .full => 2 + ns_count + 1,
+        // pidfd, policy pidfd, cgroup, workspace, tmp_dir
+        .light => 5,
+        // pidfd, policy pidfd, cgroup, workspace
+        .limits_only => 4,
+    };
+}
+
+/// Transient fds during one launch/enter: stdio snapshots and child ends,
+/// error pipe, go socketpair, enter pid pipe and /proc, workspace pin, and
+/// the run-dir check.
+pub const launch_fd_peak = 16;
+
+/// Caller stdio, snapshotted before anything else is opened: `.fd` entries
+/// are validated (F_GETFD) and duplicated to >= 3, so a caller fd that sits
+/// on a closed stdio slot is not confused with our /dev/null reservation.
+const StdioSet = struct {
+    s: [3]root.Stdio,
+    dups: Fds = .{},
+
+    fn snapshot(in: [3]root.Stdio, diag: ?*root.Diag) Error!StdioSet {
+        var set: StdioSet = .{ .s = in };
+        errdefer set.dups.closeAll();
+        for (&set.s, 0..) |*x, i| switch (x.*) {
+            .fd => |fd| {
+                if (fd < 0 or !sys.ok(linux.fcntl(fd, linux.F.GETFD, 0))) {
+                    diagSet(diag, "isolation: stdio {d}: fd {d} is not open", .{ i, fd });
+                    return error.InvalidSpec;
+                }
+                const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
+                if (!sys.ok(rc)) {
+                    diagSet(diag, "isolation: stdio {d}: dup fd {d}: {s}", .{ i, fd, @tagName(sys.errnoOf(rc)) });
+                    return error.SystemResources;
+                }
+                set.dups.add(@intCast(rc));
+                x.* = .{ .fd = @intCast(rc) };
+            },
+            else => {},
+        };
+        return set;
+    }
+
+    /// No network: an inherited or supplied stdio socket must be AF_UNIX
+    /// (a TCP socket as stdout would be a way out).
+    fn checkNoNet(set: *const StdioSet, diag: ?*root.Diag) Error!void {
+        for (set.s, 0..) |x, i| {
+            const fd: fd_t = switch (x) {
+                .fd => |f| f,
+                .inherit => @intCast(i),
+                else => continue,
+            };
+            const dom = sys.socketDomain(fd) orelse continue;
+            if (dom == linux.AF.UNIX) continue;
+            diagSet(diag, "isolation: stdio {d} is a non-unix socket (family {d}) but the policy denies network", .{ i, dom });
+            return error.InvalidSpec;
+        }
+    }
+
+    fn deinit(set: *StdioSet) void {
+        set.dups.closeAll();
+    }
+};
+
+fn reserve(diag: ?*root.Diag) Error!void {
+    const e = sys.reserveStdio();
+    if (e != .SUCCESS) {
+        diagSet(diag, "isolation: fds 0-2 are closed and /dev/null cannot be opened to hold them: {s}", .{@tagName(e)});
+        return error.SystemResources;
+    }
 }
 
 fn cstrs(arena: std.mem.Allocator, items: []const []const u8) ![*:null]const ?Z {
@@ -490,38 +697,100 @@ fn lightCwd(arena: std.mem.Allocator, cwd: []const u8, ws_fd: fd_t) !struct { pa
     return .{ .path = cwd, .fd = -1 };
 }
 
-/// Pin `path` (no symlink in any component) into the policy.
-fn pin(pol: *Policy, diag: ?*root.Diag, what: []const u8, path: []const u8) Error!fd_t {
+/// Open `path` as a pinned dir fd (no symlink in any component). The caller
+/// owns it.
+fn pinPath(diag: ?*root.Diag, what: []const u8, path: []const u8) Error!fd_t {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch {
         diagSet(diag, "isolation: {s} path too long", .{what});
         return error.InvalidSpec;
     };
     switch (sys.pinDir(z)) {
-        .fd => |fd| {
-            pol.own(fd);
-            return fd;
-        },
+        .fd => |fd| return fd,
         .err => |e| {
             const why = if (e == .LOOP) "a symlink is not allowed anywhere in the path" else "must be an existing directory";
             diagSet(diag, "isolation: {s} {s}: {s} ({s})", .{ what, path, why, @tagName(e) });
-            return error.InvalidSpec;
+            return if (e == .MFILE or e == .NFILE or e == .NOMEM) error.SystemResources else error.InvalidSpec;
         },
     }
 }
 
-fn lightRules(arena: std.mem.Allocator, spec: Spec, pol: *Policy) Error![]const landlock.Rule {
+/// Pin `path` into the policy.
+fn pin(pol: *Policy, diag: ?*root.Diag, what: []const u8, path: []const u8) Error!fd_t {
+    const fd = try pinPath(diag, what, path);
+    try pol.own(fd);
+    return fd;
+}
+
+fn lightRules(spec: Spec, pol: *Policy) Error![]const landlock.Rule {
+    const a = pol.gpa();
     var list: std.ArrayList(landlock.Rule) = .empty;
+    try list.ensureTotalCapacity(a, 2 + spec.rw_paths.len + light_dev.len + light_ro.len + spec.ro_paths.len);
     if (spec.workspace) |ws| {
         pol.ws_fd = try pin(pol, spec.diag, "workspace", ws);
-        try list.append(arena, .{ .path = try arena.dupeZ(u8, ws), .kind = .rw, .fd = pol.ws_fd });
+        list.appendAssumeCapacity(.{ .path = try a.dupeZ(u8, ws), .kind = .rw, .fd = pol.ws_fd });
     }
-    if (spec.tmp_dir) |t| try list.append(arena, .{ .path = try arena.dupeZ(u8, t), .kind = .rw, .fd = try pin(pol, spec.diag, "tmp_dir", t) });
-    for (spec.rw_paths) |x| try list.append(arena, .{ .path = try arena.dupeZ(u8, x), .kind = .rw, .fd = try pin(pol, spec.diag, "rw path", x) });
-    for (light_dev) |x| try list.append(arena, .{ .path = x, .kind = .dev });
-    for (light_ro) |x| try list.append(arena, .{ .path = x, .kind = .ro });
-    for (spec.ro_paths) |x| try list.append(arena, .{ .path = try arena.dupeZ(u8, x), .kind = .ro });
+    if (spec.tmp_dir) |t| list.appendAssumeCapacity(.{ .path = try a.dupeZ(u8, t), .kind = .rw, .fd = try pin(pol, spec.diag, "tmp_dir", t) });
+    for (spec.rw_paths) |x| list.appendAssumeCapacity(.{ .path = try a.dupeZ(u8, x), .kind = .rw, .fd = try pin(pol, spec.diag, "rw path", x) });
+    for (light_dev) |x| list.appendAssumeCapacity(.{ .path = x, .kind = .dev });
+    for (light_ro) |x| list.appendAssumeCapacity(.{ .path = x, .kind = .ro });
+    for (spec.ro_paths) |x| list.appendAssumeCapacity(.{ .path = try a.dupeZ(u8, x), .kind = .ro });
     return list.items;
+}
+
+/// Canonical path of an open fd (/proc/self/fd readlink).
+fn fdPath(fd: fd_t, buf: []u8) ?[]const u8 {
+    var lb: [32]u8 = undefined;
+    const link = std.fmt.bufPrintZ(&lb, "/proc/self/fd/{d}", .{fd}) catch return null;
+    const rc = linux.readlinkat(linux.AT.FDCWD, link, buf.ptr, buf.len);
+    if (!sys.ok(rc) or rc >= buf.len) return null;
+    return buf[0..rc];
+}
+
+/// `a` and `b` are the same dir or one contains the other.
+pub fn pathsOverlap(a: []const u8, b: []const u8) bool {
+    const short, const long = if (a.len <= b.len) .{ a, b } else .{ b, a };
+    if (!std.mem.startsWith(u8, long, short)) return false;
+    if (long.len == short.len) return true;
+    return std.mem.endsWith(u8, short, "/") or long[short.len] == '/';
+}
+
+/// Daemon run dir used when `Spec.run_dir` is null.
+const default_run_dir = "/run/pelican";
+
+/// Landlock grants a whole subtree, so no granted path may contain the
+/// daemon's run dir (its socket) or lie inside it.
+fn checkRunDir(diag: ?*root.Diag, spec_run_dir: ?[]const u8, rules: []const landlock.Rule) Error!void {
+    const given = spec_run_dir orelse default_run_dir;
+    var zb: [std.fs.max_path_bytes]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&zb, "{s}", .{given}) catch {
+        diagSet(diag, "isolation: run_dir path too long", .{});
+        return error.InvalidSpec;
+    };
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    var run: []const u8 = given;
+    const rrc = linux.openat(linux.AT.FDCWD, z, .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (sys.ok(rrc)) {
+        defer sys.close(@intCast(rrc));
+        if (fdPath(@intCast(rrc), &rb)) |c| run = c;
+    }
+    for (rules) |r| {
+        var fd = r.fd;
+        var opened = false;
+        if (fd < 0) {
+            const orc = linux.openat(linux.AT.FDCWD, r.path, .{ .PATH = true, .CLOEXEC = true }, 0);
+            if (!sys.ok(orc)) continue; // missing: Landlock skips it too
+            fd = @intCast(orc);
+            opened = true;
+        }
+        defer if (opened) sys.close(fd);
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        const path = fdPath(fd, &pb) orelse std.mem.span(r.path);
+        if (pathsOverlap(path, run)) {
+            diagSet(diag, "isolation: {s} overlaps the daemon run dir {s}; its socket must stay out of the sandbox", .{ std.mem.span(r.path), run });
+            return error.InvalidSpec;
+        }
+    }
 }
 
 fn nsFlags(ns: root.Namespaces, mode: Mode) u64 {
@@ -574,20 +843,31 @@ fn probeNamespaces(want: u64) u64 {
     return allowed;
 }
 
-fn openStdio(s: root.Stdio, is_input: bool, fds: *Fds, parent_end: *?fd_t) Error!fd_t {
+fn netFilterFor(want_no_net: bool, got_netns: bool, allow_unix: bool) seccomp.NetFilter {
+    if (!want_no_net or got_netns) return .none;
+    if (allow_unix or landlock.abiVersion() >= 6) return .unix_only;
+    return .no_sockets;
+}
+
+/// Child end of a stdio slot (-1 = inherit). A `.pipe` parent end goes into
+/// `keep` at once, so a later failure closes it.
+fn openStdio(s: root.Stdio, is_input: bool, fds: *Fds, keep: *Fds, parent_end: *?fd_t) Error!fd_t {
     switch (s) {
         .inherit => return -1,
         .fd => |fd| return fd,
         .devnull => {
-            const rc = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-            if (!sys.ok(rc)) return error.SystemResources;
-            fds.add(@intCast(rc));
-            return @intCast(rc);
+            const fd = switch (sys.liftRc(linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0))) {
+                .fd => |f| f,
+                .err => return error.SystemResources,
+            };
+            fds.add(fd);
+            return fd;
         },
         .pipe => {
             const p = sys.pipe(true) catch return error.SystemResources;
             const child_end = if (is_input) p[0] else p[1];
             parent_end.* = if (is_input) p[1] else p[0];
+            keep.add(parent_end.*.?);
             fds.add(child_end);
             return child_end;
         },
@@ -613,7 +893,6 @@ fn preparePlan(arena: std.mem.Allocator, x: root.Exec, mode: Mode, pol: *const P
         .rlimits = pol.rlimits,
         .rules = pol.rules,
         .drop_uid = pol.drop_uid,
-        .deny_inet = pol.deny_inet,
     };
     if (mode == .light or mode == .limits) {
         const c = try lightCwd(arena, x.cwd, pol.ws_fd);
@@ -627,13 +906,14 @@ fn preparePlan(arena: std.mem.Allocator, x: root.Exec, mode: Mode, pol: *const P
 
 /// Open the spec's cgroup and keep an own dup in the policy.
 fn openCgroup(spec: Spec, pol: *Policy) Error!void {
-    var rc: usize = undefined;
-    if (spec.cgroup_fd) |fd| {
-        rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
+    var fd: fd_t = undefined;
+    if (spec.cgroup_fd) |cfd| {
+        const rc = linux.fcntl(cfd, linux.F.DUPFD_CLOEXEC, 3);
         if (!sys.ok(rc)) {
             diagSet(spec.diag, "isolation: dup cgroup fd: {s}", .{@tagName(sys.errnoOf(rc))});
             return error.InvalidSpec;
         }
+        fd = @intCast(rc);
     } else {
         const path = spec.cgroup_path orelse return;
         var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -641,14 +921,16 @@ fn openCgroup(spec: Spec, pol: *Policy) Error!void {
             diagSet(spec.diag, "isolation: cgroup path too long", .{});
             return error.InvalidSpec;
         };
-        rc = linux.openat(linux.AT.FDCWD, z, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
-        if (!sys.ok(rc)) {
-            diagSet(spec.diag, "isolation: open cgroup {s}: {s}", .{ path, @tagName(sys.errnoOf(rc)) });
-            return error.InvalidSpec;
-        }
+        fd = switch (sys.liftRc(linux.openat(linux.AT.FDCWD, z, .{ .DIRECTORY = true, .CLOEXEC = true }, 0))) {
+            .fd => |f| f,
+            .err => |e| {
+                diagSet(spec.diag, "isolation: open cgroup {s}: {s}", .{ path, @tagName(e) });
+                return error.InvalidSpec;
+            },
+        };
     }
-    pol.cgroup_fd = @intCast(rc);
-    pol.own(pol.cgroup_fd);
+    try pol.own(fd);
+    pol.cgroup_fd = fd;
 }
 
 fn joinCgroupByProcs(cg: fd_t, pid: linux.pid_t) linux.E {
@@ -676,33 +958,48 @@ fn writeIdMaps(diag: ?*root.Diag, maps: IdMaps, pid: linux.pid_t) Error!void {
     }
 }
 
-/// Open /proc/<pid>/ns/* for every applied namespace into `out`.
+/// Open /proc/<pid>/ns/* for every applied namespace into the policy.
 fn pinNamespaces(diag: ?*root.Diag, pid: linux.pid_t, flags: u64, pol: *Policy) Error!void {
     for (ns_kinds, 0..) |k, i| {
         if (flags & k.flag == 0) continue;
         var buf: [64]u8 = undefined;
         const p = std.fmt.bufPrintZ(&buf, "/proc/{d}/ns/{s}", .{ pid, k.name }) catch unreachable;
-        const rc = linux.openat(linux.AT.FDCWD, p, .{ .CLOEXEC = true }, 0);
-        if (!sys.ok(rc)) {
-            diagSet(diag, "isolation: open {s}: {s}", .{ p, @tagName(sys.errnoOf(rc)) });
-            return error.SystemResources;
-        }
-        pol.ns_fds[i] = @intCast(rc);
-        pol.own(pol.ns_fds[i]);
+        const fd = switch (sys.liftRc(linux.openat(linux.AT.FDCWD, p, .{ .CLOEXEC = true }, 0))) {
+            .fd => |f| f,
+            .err => |e| {
+                diagSet(diag, "isolation: open {s}: {s}", .{ p, @tagName(e) });
+                return error.SystemResources;
+            },
+        };
+        try pol.own(fd);
+        pol.ns_fds[i] = fd;
     }
+}
+
+/// Test hook: SIGKILL the child and wait until it is gone (pidfd readable),
+/// without reaping it.
+fn killBeforeGo(pidfd: fd_t) void {
+    _ = linux.pidfd_send_signal(pidfd, .KILL, null, 0);
+    var pfd = [1]linux.pollfd{.{ .fd = pidfd, .events = linux.POLL.IN, .revents = 0 }};
+    _ = linux.poll(&pfd, 1, 5000);
 }
 
 /// Parent end of the handshake: release the child, then collect its setup
 /// error (if any) from the error pipe. On error the child has exited (or is
-/// exiting); the caller reaps it.
-fn finish(diag: ?*root.Diag, rung: root.Rung, err_rd: fd_t, sync_wr: fd_t) Error!void {
-    const go = [1]u8{'g'};
-    _ = sys.writeAll(sync_wr, &go);
+/// exiting); the caller reaps it. "go" goes over a socketpair with
+/// MSG_NOSIGNAL: a child that died first is EPIPE, never SIGPIPE.
+fn finish(diag: ?*root.Diag, rung: root.Rung, pidfd: fd_t, err_rd: fd_t, sync_wr: fd_t) Error!void {
+    if (hooks.kill_before_go) killBeforeGo(pidfd);
+    const sent = sys.sendNoSignal(sync_wr, "g");
     sys.close(sync_wr);
     var buf: [400]u8 = undefined;
     const n = sys.readAll(err_rd, &buf);
     sys.close(err_rd);
-    if (n == 0) return;
+    if (n == 0) {
+        if (sent == .SUCCESS) return;
+        diagSet(diag, "isolation ({s}): child died before it was released ({s})", .{ @tagName(rung), @tagName(sent) });
+        return error.SetupFailed;
+    }
     const msg = buf[0..n];
     const denied = std.mem.endsWith(u8, msg, ": PERM") or std.mem.endsWith(u8, msg, ": ACCES");
     const hint = if (rung == .full and linux.geteuid() != 0 and denied and !std.mem.startsWith(u8, msg, "exec "))
@@ -723,6 +1020,8 @@ const SpawnOpts = struct {
     pin_ns: bool = false,
     /// Light, the spec asked for no network.
     want_no_net: bool = false,
+    /// Light: keep AF_UNIX when only seccomp guards the network.
+    allow_unix: bool = false,
 };
 
 /// Clone the child described by `plan` under `pol`, run the handshake, and
@@ -734,16 +1033,15 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     errdefer keep.closeAll();
 
     var child: Child = .{ .pid = 0, .pidfd = -1, .rung = rung };
-    plan.stdio[0] = try openStdio(stdio[0], true, &owned, &child.stdin);
-    plan.stdio[1] = try openStdio(stdio[1], false, &owned, &child.stdout);
-    plan.stdio[2] = try openStdio(stdio[2], false, &owned, &child.stderr);
-    for ([_]?fd_t{ child.stdin, child.stdout, child.stderr }) |p| if (p) |fd| keep.add(fd);
+    plan.stdio[0] = try openStdio(stdio[0], true, &owned, &keep, &child.stdin);
+    plan.stdio[1] = try openStdio(stdio[1], false, &owned, &keep, &child.stdout);
+    plan.stdio[2] = try openStdio(stdio[2], false, &owned, &keep, &child.stderr);
 
     const errp = sys.pipe(true) catch return error.SystemResources;
     owned.add(errp[1]);
     var err_rd: fd_t = errp[0];
     defer sys.close(err_rd);
-    const syncp = sys.pipe(true) catch return error.SystemResources;
+    const syncp = sys.socketPair() catch return error.SystemResources;
     owned.add(syncp[0]);
     var sync_wr: fd_t = syncp[1];
     defer sys.close(sync_wr);
@@ -763,7 +1061,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     const old_mask = sys.blockAll();
     while (true) {
         // Plan is copied into the child at clone: decide per attempt.
-        plan.deny_inet = o.want_no_net and flags & linux.CLONE.NEWNET == 0;
+        plan.net_filter = netFilterFor(o.want_no_net, flags & linux.CLONE.NEWNET != 0, o.allow_unix);
         var args: sys.CloneArgs = .{
             .flags = flags | (if (into_cgroup) @as(u64, linux.CLONE.INTO_CGROUP) else 0),
             .pidfd = @intFromPtr(&pidfd),
@@ -801,10 +1099,16 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     errdefer {
         sys.close(sync_wr);
         sync_wr = -1;
-        _ = linux.pidfd_send_signal(pidfd, .KILL, null, 0);
+        _ = linux.pidfd_send_signal(child.pidfd, .KILL, null, 0);
         _ = sys.waitPid(pid) catch {};
-        sys.close(pidfd);
+        sys.close(child.pidfd);
     }
+    // All private fds >= 3, the pidfd from clone3 included.
+    child.pidfd = sys.lift(pidfd) orelse {
+        child.pidfd = -1;
+        diagSet(diag, "isolation: move pidfd above 2: out of fds", .{});
+        return error.SystemResources;
+    };
 
     if (o.pin_ns) try pinNamespaces(diag, pid, child.ns_flags, pol);
     if (o.maps) |m| if (child.ns_flags & linux.CLONE.NEWUSER != 0) try writeIdMaps(diag, m, pid);
@@ -815,25 +1119,39 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
             return if (e == .ACCES or e == .PERM) error.PermissionDenied else error.InvalidSpec;
         }
     }
-    const fin = finish(diag, rung, err_rd, sync_wr);
+    const fin = finish(diag, rung, child.pidfd, err_rd, sync_wr);
     err_rd = -1;
     sync_wr = -1;
     try fin; // errdefer above reaps the child and closes the pidfd
     return child;
 }
 
-fn reducedFor(want: u64, got: u64, want_no_net: bool) root.Reduced {
+fn reducedFor(want: u64, got: u64, want_no_net: bool, filter: seccomp.NetFilter) root.Reduced {
     const missing = nsSet(want & ~got);
+    const abi6 = landlock.abiVersion() >= 6;
     return .{
         .missing = missing,
-        .inet_seccomp = missing.net and want_no_net,
-        .signal_scope = missing.pid and landlock.abiVersion() >= 6,
+        .inet_seccomp = filter != .none,
+        .unix_denied = filter == .no_sockets,
+        .host_abstract_unix = missing.net and want_no_net and filter == .unix_only and !abi6,
+        .signal_scope = missing.pid and abi6,
     };
 }
 
+/// Kill, reap and close a child that was started but cannot be handed out.
+fn abandon(c: Child) void {
+    _ = linux.pidfd_send_signal(c.pidfd, .KILL, null, 0);
+    _ = sys.waitPid(c.pid) catch {};
+    sys.close(c.pidfd);
+    for ([_]?fd_t{ c.stdin, c.stdout, c.stderr }) |p| if (p) |fd| sys.close(fd);
+}
+
 pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
-    // Before any fd is opened: nothing of ours may land on fds 0-2.
-    sys.reserveStdio();
+    // Snapshot caller fds first, then fill closed stdio slots: nothing of
+    // ours may land on fds 0-2.
+    var stdio = try StdioSet.snapshot(.{ spec.stdin, spec.stdout, spec.stderr }, spec.diag);
+    defer stdio.deinit();
+    try reserve(spec.diag);
     const mode: Mode = switch (spec.rung) {
         .full => .full,
         .light => .light,
@@ -843,25 +1161,46 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
         diagSet(spec.diag, "isolation: hostname longer than 64 bytes", .{});
         return error.InvalidSpec;
     }
-    const euid = linux.geteuid();
-    if (mode == .light and euid == 0 and (spec.uid == 0 or spec.gid == 0)) {
-        diagSet(spec.diag, "isolation: rung light as root needs spec.uid and spec.gid of a dedicated unprivileged user (not 0)", .{});
+    if (spec.ro_paths.len + spec.rw_paths.len > max_paths) {
+        diagSet(spec.diag, "isolation: {d} ro/rw paths, at most {d}", .{ spec.ro_paths.len + spec.rw_paths.len, max_paths });
         return error.InvalidSpec;
     }
-    const pol = try arena.create(Policy);
-    pol.* = .{
-        .rung = spec.rung,
-        .rlimits = try arena.dupe(root.Rlimit, spec.rlimits),
-        .uid = spec.uid,
-        .gid = spec.gid,
-        .hostname = try arena.dupe(u8, spec.hostname),
-        .set_hostname = mode != .limits and spec.namespaces.uts,
-        .drop_uid = mode == .light and euid == 0,
-    };
-    errdefer pol.close();
+    const euid = linux.geteuid();
+    if (mode == .light) {
+        const ids = sys.ids();
+        if (euid == 0) {
+            if (spec.uid == 0 or spec.gid == 0) {
+                diagSet(spec.diag, "isolation: rung light as root needs spec.uid and spec.gid of a dedicated unprivileged user (not 0)", .{});
+                return error.InvalidSpec;
+            }
+        } else if (ids.anyRoot()) {
+            // Not root, yet a real/saved uid or a gid is 0: without euid 0
+            // it cannot be dropped, and it would survive exec. Fail closed.
+            diagSet(spec.diag, "isolation: rung light: uid {d}/{d}/{d} gid {d}/{d}/{d}{s}: id 0 without euid 0 cannot be dropped; run fully as root or fully unprivileged", .{
+                ids.uid[0], ids.uid[1], ids.uid[2], ids.gid[0], ids.gid[1], ids.gid[2], if (ids.group0) " (group 0 held)" else "",
+            });
+            return error.PermissionDenied;
+        }
+    }
+    const pol = try Policy.create(spec.rung);
+    errdefer pol.destroy();
+    const pa = pol.gpa();
+    pol.rlimits = try pa.dupe(root.Rlimit, spec.rlimits);
+    pol.uid = spec.uid;
+    pol.gid = spec.gid;
+    pol.hostname = try pa.dupe(u8, spec.hostname);
+    pol.set_hostname = mode != .limits and spec.namespaces.uts;
+    pol.drop_uid = mode == .light and euid == 0;
+    pol.no_net = mode != .limits and spec.namespaces.net;
+    pol.allow_unix = spec.allow_unix;
+    if (pol.no_net) try stdio.checkNoNet(spec.diag);
     // Validate argv before touching the filesystem.
     var plan = try preparePlan(arena, .{ .argv = spec.argv, .diag = spec.diag, .cwd = "/" }, mode, pol);
 
+    // Rung full: the workspace pin is only needed until the child has bound
+    // it; the child has its own copy from clone, so ours goes at the end.
+    var ws_pin: fd_t = -1;
+    defer sys.close(ws_pin);
     var o: SpawnOpts = .{ .want_ns = if (mode == .limits) 0 else nsFlags(spec.namespaces, mode) };
     if (mode == .full) {
         plan.overlay = overlayOptions(arena, spec.rootfs, false) catch |e| {
@@ -877,8 +1216,10 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             return error.InvalidSpec;
         }
         if (spec.workspace) |ws| {
-            plan.ws_pin = try pin(pol, spec.diag, "workspace", ws);
+            ws_pin = try pinPath(spec.diag, "workspace", ws);
+            plan.ws_pin = ws_pin;
             plan.workspace = try arena.dupeZ(u8, ws);
+            try checkRunDir(spec.diag, spec.run_dir, &.{.{ .path = plan.workspace.?, .kind = .rw, .fd = ws_pin }});
         }
         plan.lo_up = spec.namespaces.net;
         plan.userns = spec.namespaces.user;
@@ -890,9 +1231,11 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     } else if (mode == .limits) {
         if (spec.workspace) |ws| pol.ws_fd = try pin(pol, spec.diag, "workspace", ws);
     } else if (mode == .light) {
-        pol.rules = try lightRules(arena, spec, pol);
+        pol.rules = try lightRules(spec, pol);
+        try checkRunDir(spec.diag, spec.run_dir, pol.rules);
         o.fallback = true;
         o.want_no_net = spec.namespaces.net;
+        o.allow_unix = spec.allow_unix;
         // Root: map the drop target 1:1 so the child can switch to it.
         if (pol.drop_uid) o.maps = .{
             .uid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ spec.uid, spec.uid }),
@@ -908,40 +1251,60 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     plan.cwd_fd = full_plan.cwd_fd;
     plan.rules = pol.rules;
 
-    var child = try spawn(spec.diag, spec.rung, &plan, pol, .{ spec.stdin, spec.stdout, spec.stderr }, o);
+    var child = try spawn(spec.diag, spec.rung, &plan, pol, stdio.s, o);
+    const dup = linux.fcntl(child.pidfd, linux.F.DUPFD_CLOEXEC, 3);
+    if (!sys.ok(dup)) {
+        abandon(child);
+        diagSet(spec.diag, "isolation: dup pidfd: {s}", .{@tagName(sys.errnoOf(dup))});
+        return error.SystemResources;
+    }
+    pol.own(@intCast(dup)) catch |e| {
+        abandon(child);
+        return e;
+    };
+    pol.pidfd = @intCast(dup);
     pol.ns_flags = child.ns_flags;
-    pol.deny_inet = o.want_no_net and child.ns_flags & linux.CLONE.NEWNET == 0;
-    if (mode == .light) pol.reduced = reducedFor(o.want_ns, child.ns_flags, o.want_no_net);
+    if (mode == .light) pol.reduced = reducedFor(o.want_ns, child.ns_flags, o.want_no_net, plan.net_filter);
     child.reduced = pol.reduced;
+    register(pol);
     child.policy = pol;
+    child.policy_id = pol.id;
     child.owns_policy = true;
     return child;
 }
 
 /// Light / limits_only enter: a sibling under the instance's own policy
 /// (pinned dirs, uid drop, cgroup, rlimits, seccomp, namespaces it got).
-fn enterSibling(arena: std.mem.Allocator, pol: *Policy, x: root.Exec) Error!Child {
+fn enterSibling(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]root.Stdio) Error!Child {
     const mode: Mode = if (pol.rung == .light) .light else .limits;
     var plan = try preparePlan(arena, x, mode, pol);
-    var o: SpawnOpts = .{ .want_ns = pol.ns_flags, .want_no_net = pol.deny_inet };
+    var o: SpawnOpts = .{ .want_ns = pol.ns_flags, .want_no_net = mode == .light and pol.no_net, .allow_unix = pol.allow_unix };
     if (pol.drop_uid) o.maps = .{
         .uid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ pol.uid, pol.uid }),
         .gid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ pol.gid, pol.gid }),
     };
-    var child = try spawn(x.diag, pol.rung, &plan, pol, .{ x.stdin, x.stdout, x.stderr }, o);
+    var child = try spawn(x.diag, pol.rung, &plan, pol, stdio, o);
     child.reduced = pol.reduced;
-    child.policy = pol;
     return child;
 }
 
 pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child {
-    sys.reserveStdio();
-    const pol = target.policy orelse {
+    var stdio = try StdioSet.snapshot(.{ x.stdin, x.stdout, x.stderr }, x.diag);
+    defer stdio.deinit();
+    try reserve(x.diag);
+    if (target.policy == null) {
         diagSet(x.diag, "isolation: enter: target has no launch policy (not from launch)", .{});
         return error.InvalidSpec;
+    }
+    // A reference keeps the policy fds open even if the instance is
+    // released while we work.
+    const pol = acquire(target.policy, target.policy_id) orelse {
+        diagSet(x.diag, "isolation: enter: instance was released", .{});
+        return error.NoSuchProcess;
     };
+    errdefer unref(pol, pol.id, false);
     // Is the instance still there? Pinned namespaces outlive it.
-    switch (sys.errnoOf(linux.syscall4(.pidfd_send_signal, @intCast(target.pidfd), 0, 0, 0))) {
+    switch (sys.errnoOf(linux.syscall4(.pidfd_send_signal, @intCast(pol.pidfd), 0, 0, 0))) {
         .SUCCESS => {},
         .SRCH => {
             diagSet(x.diag, "isolation: enter: instance has exited", .{});
@@ -952,7 +1315,15 @@ pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child 
             return error.NoSuchProcess;
         },
     }
-    if (pol.rung != .full) return enterSibling(arena, pol, x);
+    if (pol.no_net) try stdio.checkNoNet(x.diag);
+    var child = if (pol.rung != .full) try enterSibling(arena, pol, x, stdio.s) else try enterFull(arena, pol, x, stdio.s);
+    child.policy = pol;
+    child.policy_id = pol.id;
+    child.owns_policy = false;
+    return child;
+}
+
+fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]root.Stdio) Error!Child {
     if (pol.ns_flags == 0) {
         diagSet(x.diag, "isolation: enter: target has no namespaces", .{});
         return error.InvalidSpec;
@@ -967,34 +1338,35 @@ pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child 
     var keep: Fds = .{};
     errdefer keep.closeAll();
 
-    var child: Child = .{ .pid = 0, .pidfd = -1, .rung = .full, .ns_flags = pol.ns_flags, .policy = pol };
-    plan.stdio[0] = try openStdio(x.stdin, true, &owned, &child.stdin);
-    plan.stdio[1] = try openStdio(x.stdout, false, &owned, &child.stdout);
-    plan.stdio[2] = try openStdio(x.stderr, false, &owned, &child.stderr);
-    for ([_]?fd_t{ child.stdin, child.stdout, child.stderr }) |p| if (p) |fd| keep.add(fd);
+    var child: Child = .{ .pid = 0, .pidfd = -1, .rung = .full, .ns_flags = pol.ns_flags };
+    plan.stdio[0] = try openStdio(stdio[0], true, &owned, &keep, &child.stdin);
+    plan.stdio[1] = try openStdio(stdio[1], false, &owned, &keep, &child.stdout);
+    plan.stdio[2] = try openStdio(stdio[2], false, &owned, &keep, &child.stderr);
 
     const errp = sys.pipe(true) catch return error.SystemResources;
     owned.add(errp[1]);
     var err_rd: fd_t = errp[0];
     defer sys.close(err_rd);
-    const syncp = sys.pipe(true) catch return error.SystemResources;
+    const syncp = sys.socketPair() catch return error.SystemResources;
     owned.add(syncp[0]);
     var sync_wr: fd_t = syncp[1];
     defer sys.close(sync_wr);
     const pidp = sys.pipe(true) catch return error.SystemResources;
     owned.add(pidp[1]);
     defer sys.close(pidp[0]);
-    const prc = linux.openat(linux.AT.FDCWD, "/proc", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (!sys.ok(prc)) {
-        diagSet(x.diag, "isolation: enter: open /proc: {s}", .{@tagName(sys.errnoOf(prc))});
-        return error.SystemResources;
-    }
-    owned.add(@intCast(prc));
+    const proc_fd = switch (sys.liftRc(linux.openat(linux.AT.FDCWD, "/proc", .{ .DIRECTORY = true, .CLOEXEC = true }, 0))) {
+        .fd => |f| f,
+        .err => |e| {
+            diagSet(x.diag, "isolation: enter: open /proc: {s}", .{@tagName(e)});
+            return error.SystemResources;
+        },
+    };
+    owned.add(proc_fd);
     plan.err_wr = errp[1];
     plan.sync_rd = syncp[0];
     plan.sync_wr = syncp[1];
     plan.pid_wr = pidp[1];
-    plan.proc_fd = @intCast(prc);
+    plan.proc_fd = proc_fd;
 
     var args: sys.CloneArgs = .{ .exit_signal = @intFromEnum(linux.SIG.CHLD) };
     const old_mask = sys.blockAll();
@@ -1021,16 +1393,18 @@ pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child 
         return if (m > 0 and std.mem.indexOf(u8, buf[0..m], "SRCH") != null) error.NoSuchProcess else error.SetupFailed;
     }
     const gpid = report[0];
-    const pfd = linux.pidfd_open(gpid, 0);
-    if (!sys.ok(pfd)) {
-        sys.close(sync_wr);
-        sync_wr = -1;
-        _ = sys.waitPid(gpid) catch {};
-        diagSet(x.diag, "isolation: enter: pidfd_open: {s}", .{@tagName(sys.errnoOf(pfd))});
-        return error.SystemResources;
-    }
+    const pfd = switch (sys.liftRc(linux.pidfd_open(gpid, 0))) {
+        .fd => |f| f,
+        .err => |e| {
+            sys.close(sync_wr);
+            sync_wr = -1;
+            _ = sys.waitPid(gpid) catch {};
+            diagSet(x.diag, "isolation: enter: pidfd_open: {s}", .{@tagName(e)});
+            return error.SystemResources;
+        },
+    };
     child.pid = gpid;
-    child.pidfd = @intCast(pfd);
+    child.pidfd = pfd;
     errdefer {
         sys.close(sync_wr);
         sync_wr = -1;
@@ -1055,7 +1429,7 @@ pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child 
             return if (e == .ACCES or e == .PERM) error.PermissionDenied else error.InvalidSpec;
         }
     }
-    const fin = finish(x.diag, .full, err_rd, sync_wr);
+    const fin = finish(x.diag, .full, child.pidfd, err_rd, sync_wr);
     err_rd = -1;
     sync_wr = -1;
     try fin;
@@ -1357,7 +1731,7 @@ test "light: refused net namespace keeps the others, denies inet sockets, report
     try testing.expect(c.ns_flags & linux.CLONE.NEWPID != 0);
     try testing.expect(c.reduced.missing.net and !c.reduced.missing.pid);
     try testing.expect(c.reduced.inet_seccomp);
-    try testing.expect(c.policy.?.deny_inet);
+    try testing.expect(c.policy.?.no_net);
 }
 
 test "enter: policy carries rlimits; a helper dying after clone neither hangs nor leaks (real, root)" {
