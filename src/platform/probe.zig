@@ -110,6 +110,8 @@ pub const Probe = struct {
     data_dir_writable: bool = false,
     run_dir: []const u8 = "",
     run_dir_state: ?paths.RunDirState = null,
+    /// Real mode bits (07777) behind `run_dir_state`, when reached.
+    run_dir_mode: ?u32 = null,
     home_fallback: bool = false,
 
     /// Why the rung was chosen, and what blocked the higher ones.
@@ -136,9 +138,11 @@ pub fn probeWith(arena: std.mem.Allocator, env: *const std.process.Environ.Map) 
     p.home_fallback = ps.home_fallback;
     p.data_dir = ps.data_dir;
     p.run_dir = ps.run_dir;
-    p.run_dir_state = try paths.checkRunDir(arena, ps.run_dir);
+    const rdi = try paths.inspectRunDir(arena, ps.run_dir);
+    p.run_dir_state = rdi.state;
+    p.run_dir_mode = rdi.mode;
     const anc = try paths.nearestExisting(arena, ps.data_dir);
-    p.data_dir_writable = sys.canAccess(anc, sys.W_OK | sys.X_OK);
+    p.data_dir_writable = sys.isDir(anc) and sys.canAccess(anc, sys.W_OK | sys.X_OK);
     if (sys.statfs(anc)) |s| p.data_dir_free = s.bavail * @as(u64, @intCast(s.bsize));
     try finish(arena, &p);
     p.probe_us = (sys.monoNs() - t0) / 1000;
