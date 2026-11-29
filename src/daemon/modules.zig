@@ -62,6 +62,15 @@ pub const LaunchSpec = struct {
 
 const CgInfo = struct { gen: u64 = 0, oom_kill: u64 = 0 };
 
+const Activity = struct { cpu_usec: u64 = 0, io_bytes: u64 = 0, at_ms: i64 = 0 };
+
+/// CPU use over a tick window that counts as activity: 1% of one CPU.
+const active_cpu_permille = 10;
+
+/// Default idle timeout when the config file does not set one: an agent
+/// thinking (or waiting on a model) for a few minutes is not idle.
+const default_idle_timeout_ms: u64 = 5 * 60 * 1000;
+
 /// Consecutive failed decreases of one instance before it is evicted
 /// instead of holding every increase and admit.
 const limit_fail_quarantine = 3;
@@ -131,6 +140,9 @@ pub const Modules = struct {
     /// Instances re-adopted after a daemon restart: their cgroup and
     /// processes live on, but there is no launch handle (no exec).
     adopted: std.StringHashMapUnmanaged(void) = .empty,
+    /// Last CPU/IO counters per running instance: activity comes from the
+    /// workload, not only from API calls (idle eviction).
+    activity: std.StringHashMapUnmanaged(Activity) = .empty,
     /// Per-instance allocations (map keys, argv, cgroup path, warnings),
     /// freed by `forget` when the instance is destroyed: spawn/destroy
     /// churn does not grow the daemon.
@@ -294,6 +306,7 @@ pub const Modules = struct {
         self.cg_info.deinit(self.gpa);
         self.limit_fails.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
+        self.activity.deinit(self.gpa);
         self.warnings.deinit(self.gpa);
         self.failed.deinit(self.gpa);
         var mit = self.inst_mem.valueIterator();
@@ -590,6 +603,7 @@ pub const Modules = struct {
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
         _ = self.adopted.remove(name);
+        _ = self.activity.remove(name);
         _ = self.warnings.remove(name);
         _ = self.failed.remove(name);
         std.debug.assert(!self.procs.contains(name) and !self.groups.contains(name));
@@ -1729,9 +1743,63 @@ pub const Modules = struct {
         }
     }
 
+    /// Mark instances whose workload used CPU (over 1% of one CPU since the
+    /// last sample) or moved IO as active now. With a cgroup the counters
+    /// cover every process in it; without one, the init's own and reaped
+    /// children's CPU time.
+    fn sampleActivity(self: *Modules, now: i64) void {
+        var names: [256][]const u8 = undefined;
+        var n: usize = 0;
+        var it = self.procs.keyIterator();
+        while (it.next()) |k| if (n < names.len) {
+            names[n] = k.*;
+            n += 1;
+        };
+        var ait = self.adopted.keyIterator();
+        while (ait.next()) |k| if (n < names.len) {
+            names[n] = k.*;
+            n += 1;
+        };
+        for (names[0..n]) |name| {
+            const cur = self.readActivity(name) orelse continue;
+            const gop = self.activity.getOrPut(self.gpa, name) catch continue;
+            if (!gop.found_existing) {
+                const ia = self.instAlloc(name) catch {
+                    self.activity.removeByPtr(gop.key_ptr);
+                    continue;
+                };
+                gop.key_ptr.* = ia.dupe(u8, name) catch {
+                    self.activity.removeByPtr(gop.key_ptr);
+                    continue;
+                };
+                gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now };
+                continue;
+            }
+            const prev = gop.value_ptr.*;
+            gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now };
+            if (busy(prev, cur.cpu_usec, cur.io_bytes, now)) {
+                if (self.st.get(name)) |meta| meta.last_active_ms = now else |_| {}
+            }
+        }
+    }
+
+    fn readActivity(self: *Modules, name: []const u8) ?struct { cpu_usec: u64, io_bytes: u64 } {
+        if (self.groupFor(name)) |g| {
+            var b: [4096]u8 = undefined;
+            const cs = cgroup.fs.read(g.fd, "cpu.stat", &b) catch return null;
+            const cpu = keyedU64(cs, "usage_usec") orelse return null;
+            var io: u64 = 0;
+            if (cgroup.fs.read(g.fd, "io.stat", &b)) |t| io = ioBytes(t) else |_| {}
+            return .{ .cpu_usec = cpu, .io_bytes = io };
+        }
+        const p = self.procs.get(name) orelse return null;
+        return .{ .cpu_usec = procCpuUsec(p.child.pid) orelse return null, .io_bytes = 0 };
+    }
+
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
         const self = me(p);
         self.reap(a);
+        self.sampleActivity(loop_mod.wallMs());
         const snap = self.snapshot(a, null) catch return;
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});
@@ -1894,13 +1962,20 @@ fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?ins
 pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths) !config.Config {
     // c1's load: trusted chain as root (error.UntrustedConfig otherwise).
     var d: config.Diag = .{};
-    return config.loadFile(arena, io, configFile(arena, paths), &d) catch |e| {
+    const file = configFile(arena, paths);
+    var cfg = config.loadFile(arena, io, file, &d) catch |e| {
         last_config_why = if (d.line > 0)
             std.fmt.allocPrint(arena, "line {d}:{d}: {s}", .{ d.line, d.col, d.msg }) catch d.msg
         else
             d.msg;
         return e;
     };
+    // The built-in idle timeout (15 s) hibernates agents that are merely
+    // thinking: unless the file sets one, the daemon uses at least 5 min.
+    var tb: [64 * 1024]u8 = undefined;
+    const text = std.Io.Dir.cwd().readFile(io, file, &tb) catch "";
+    if (!configSets(text, "idle_timeout")) cfg.hibernation.idle_timeout_ms = @max(cfg.hibernation.idle_timeout_ms, default_idle_timeout_ms);
+    return cfg;
 }
 
 /// The config file the daemon reads: Paths.config_file, else
@@ -2013,6 +2088,71 @@ fn instancesCharge(base: u64, runtime: ?u64) ?u64 {
 /// One answer for a taken name, whoever holds it (names are host-wide).
 fn nameTaken(a: std.mem.Allocator, name: []const u8) []const u8 {
     return std.fmt.allocPrint(a, "instance name '{s}' is not available; pick another name", .{name}) catch "instance name not available";
+}
+
+/// Did the workload do something since `prev`?
+fn busy(prev: Activity, cpu_usec: u64, io_bytes: u64, now: i64) bool {
+    if (io_bytes > prev.io_bytes) return true;
+    const window_ms: u64 = @intCast(@max(now - prev.at_ms, 1));
+    const used = cpu_usec -| prev.cpu_usec;
+    // used_usec / (window_ms * 1000) > permille / 1000.
+    return used > window_ms * active_cpu_permille;
+}
+
+fn keyedU64(text: []const u8, key: []const u8) ?u64 {
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const sp = std.mem.indexOfScalar(u8, line, ' ') orelse continue;
+        if (!std.mem.eql(u8, line[0..sp], key)) continue;
+        return std.fmt.parseInt(u64, std.mem.trim(u8, line[sp + 1 ..], " "), 10) catch null;
+    }
+    return null;
+}
+
+/// Sum of rbytes and wbytes over every device line of io.stat.
+fn ioBytes(text: []const u8) u64 {
+    var sum: u64 = 0;
+    var toks = std.mem.tokenizeAny(u8, text, " \n");
+    while (toks.next()) |t| {
+        const v = if (std.mem.startsWith(u8, t, "rbytes=")) t[7..] else if (std.mem.startsWith(u8, t, "wbytes=")) t[7..] else continue;
+        sum +|= std.fmt.parseInt(u64, v, 10) catch 0;
+    }
+    return sum;
+}
+
+/// utime+stime+cutime+cstime of `pid`, in microseconds (USER_HZ = 100).
+fn procCpuUsec(pid: i32) ?u64 {
+    var pb: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return null;
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    var buf: [1024]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    const close = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return null;
+    var f = std.mem.tokenizeScalar(u8, buf[close + 1 .. n], ' ');
+    var i: usize = 0;
+    var ticks: u64 = 0;
+    // Fields after ')': state(3) ... utime(14) stime(15) cutime(16) cstime(17).
+    while (f.next()) |t| : (i += 1) {
+        if (i >= 11 and i <= 14) ticks += std.fmt.parseInt(u64, t, 10) catch 0;
+        if (i > 14) break;
+    }
+    return ticks * 10_000;
+}
+
+/// The config file's text sets `key` (a `key =` line)?
+fn configSets(text: []const u8, key: []const u8) bool {
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimStart(u8, raw, " \t");
+        if (!std.mem.startsWith(u8, line, key)) continue;
+        const rest = std.mem.trimStart(u8, line[key.len..], " \t");
+        if (rest.len > 0 and rest[0] == '=') return true;
+    }
+    return false;
 }
 
 fn crossOwnerPreemption(c: config.Config) bool {
@@ -2579,4 +2719,49 @@ test "i2: cross-owner preemption is off: a slot eviction of another owner's inst
     const ev2 = [_]governor.Evict{.{ .id = "own", .reason = .slot, .freed = 1 }};
     try std.testing.expect(m.apply(a, .{ .evict = &ev2, .admit = &admit }, "req") != null);
     try std.testing.expectEqual(instance.State.evicted, (try m.st.get("own")).state);
+}
+
+test "i2: activity comes from the workload: CPU over 1% of a CPU or IO counts, a sleeping one does not" {
+    const prev: Activity = .{ .cpu_usec = 1_000_000, .io_bytes = 10, .at_ms = 0 };
+    // 1 s window: 50 ms of CPU is busy, 2 ms is not; any IO is.
+    try std.testing.expect(busy(prev, 1_050_000, 10, 1000));
+    try std.testing.expect(!busy(prev, 1_002_000, 10, 1000));
+    try std.testing.expect(busy(prev, 1_000_000, 11, 1000));
+    // A counter that restarted (new cgroup) is not activity.
+    try std.testing.expect(!busy(prev, 5, 0, 1000));
+    try std.testing.expectEqual(@as(u64, 300), ioBytes("8:0 rbytes=100 wbytes=50 rios=1 wios=1\n8:16 rbytes=150 wbytes=0 rios=0\n"));
+    try std.testing.expectEqual(@as(?u64, 42), keyedU64("usage_usec 42\nuser_usec 40\n", "usage_usec"));
+    try std.testing.expect(procCpuUsec(linux.getpid()) != null);
+    try std.testing.expect(configSets("[hibernation]\n  idle_timeout = \"3s\"\n", "idle_timeout"));
+    try std.testing.expect(!configSets("[hibernation]\n# idle_timeout = \"3s\"\nidle_timeout_x = 1\n", "idle_timeout"));
+}
+
+test "i2: a busy instance is marked active by its CPU, not only by API calls" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    // No [hibernation] idle_timeout in the file: at least 5 minutes.
+    try std.testing.expect(m.cfg.hibernation.idle_timeout_ms >= default_idle_timeout_ms);
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "cpu" }) == .ok);
+    _ = try m.st.resumeInstance(a, "cpu");
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    const g = try fakeGroup(a, root, "cg-cpu", 0);
+    try m.trackGroup("cpu", g);
+    // A proc entry so it counts as running (a sleeping helper).
+    const pa = try m.gpa.create(std.heap.ArenaAllocator);
+    pa.* = .init(m.gpa);
+    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
+    try m.procs.put(m.gpa, try (try m.instAlloc("cpu")).dupe(u8, "cpu"), .{ .child = child, .arena = pa });
+    defer _ = m.stopProc("cpu");
+    const meta = try m.st.get("cpu");
+    meta.last_active_ms = 0;
+    m.sampleActivity(10_000); // baseline
+    try std.testing.expectEqual(@as(i64, 0), meta.last_active_ms);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "cpu.stat" }), .data = "usage_usec 900000\n" });
+    m.sampleActivity(11_000); // 0.9 s of CPU in 1 s
+    try std.testing.expectEqual(@as(i64, 11_000), meta.last_active_ms);
+    m.sampleActivity(12_000); // nothing since
+    try std.testing.expectEqual(@as(i64, 11_000), meta.last_active_ms);
 }
