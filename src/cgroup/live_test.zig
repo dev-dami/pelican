@@ -1159,10 +1159,23 @@ test "live rootless: delegated cgroup from /proc/self/cgroup" {
     try cg.thaw(g, 2000);
     const fd = try cg.openPsiTrigger(g, .memory, .some, 150_000, 2_000_000);
     cg.closeTrigger(fd);
-    try t.removeInstance(g, 5000);
+    // A second daemon is refused while this tree lives.
+    try std.testing.expectError(error.Busy, cg.setup(a, p.available, .{}));
+    // Crash and restart with the instance still running: setup succeeds
+    // on the populated management subtree, and adoptOrKill kills exactly
+    // the recorded instance.
+    t.deinit();
+    var t2 = try cg.setup(a, p.available, .{});
+    defer t2.deinit();
+    try std.testing.expectError(error.Busy, t2.createInstance(a, "rl1"));
+    const rec = try t2.adoptOrKill(a, &.{}, 5000);
+    try std.testing.expectEqual(@as(usize, 1), rec.killed.len);
+    try std.testing.expectEqualStrings("i-rl1", rec.killed[0]);
+    try std.testing.expectEqual(@as(usize, 0), rec.adopted.len);
     _ = try h.wait(io);
+    try std.testing.expect(!cg.fs.exists(t2.base.fd, "i-rl1"));
     try expectNoSurvivor(mark);
-    std.debug.print("rootless ok: base={s} host_limits_settable={}\n", .{ t.base.path, cg.hostLimitsSettable(t) });
+    std.debug.print("rootless ok: base={s} host_limits_settable={} recovered={d}\n", .{ t2.base.path, cg.hostLimitsSettable(t2), rec.killed.len });
 }
 
 test "live rootless: no delegation reports unavailable" {
