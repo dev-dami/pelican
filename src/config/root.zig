@@ -3,6 +3,8 @@
 //! Sizes are bytes, durations are milliseconds, after parsing.
 const std = @import("std");
 const Ctx = @import("../ctx.zig").Ctx;
+pub const toml = @import("toml.zig");
+pub const units = @import("units.zig");
 
 const KiB: u64 = 1024;
 const MiB: u64 = 1024 * KiB;
