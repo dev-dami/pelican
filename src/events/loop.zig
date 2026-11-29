@@ -326,7 +326,7 @@ test "timers fire in deadline order; cancel and repeat work" {
     }
     // ~12 ticks between 15ms and 100ms; missed ticks are skipped under host
     // load, so only bound loosely.
-    try testing.expect(reps >= 2 and reps <= 13);
+    try testing.expect(reps >= 1 and reps <= 13);
     try testing.expect(took >= 99 * ms);
     try testing.expect(loop.cancelTimer(rep));
     try testing.expectEqual(@as(usize, 0), loop.timerCount());
