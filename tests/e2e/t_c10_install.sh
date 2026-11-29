@@ -44,6 +44,28 @@ grep -q '# operator edit' "$R/etc/pelican/pelican.toml" || fail "root: uninstall
 inst --prefix "$R" --uninstall --purge
 [[ -z "$(left "$R")" ]] || fail "root: purge left: $(left "$R")"
 
+# ---- 1b. symlinks in the destination are refused; nothing lands outside ----
+R="$T/rootln" O="$T/outside"
+mkdir -p "$R/usr/local" "$O"
+noinst() { if sh "$T/pkg/install.sh" "$@" >"$T/log" 2>&1; then fail "install.sh $* accepted a symlink"; fi; }
+ln -s "$O" "$R/usr/local/bin"
+noinst --prefix "$R" --no-systemd
+[[ -z "$(left "$O")" ]] || fail "symlinked bin dir: wrote outside the prefix: $(left "$O")"
+rm "$R/usr/local/bin"; mkdir "$R/usr/local/bin"
+ln -s "$O/victim" "$R/usr/local/bin/pelican"
+noinst --prefix "$R" --no-systemd
+[[ -z "$(left "$O")" ]] || fail "symlinked binary: wrote outside the prefix: $(left "$O")"
+rm "$R/usr/local/bin/pelican"
+ln -s "$O" "$T/prefixln"
+noinst --prefix "$T/prefixln" --no-systemd
+[[ -z "$(left "$O")" ]] || fail "symlinked prefix: wrote through it: $(left "$O")"
+# A dangling config symlink counts as an existing config: never written through.
+mkdir -p "$R/etc/pelican"; ln -s "$O/conf" "$R/etc/pelican/pelican.toml"
+inst --prefix "$R" --no-systemd
+[[ ! -e "$O/conf" && -L "$R/etc/pelican/pelican.toml" ]] || fail "dangling config symlink was written through"
+[[ -z "$(find "$R" -name '.pelican.*')" ]] || fail "temp files left: $(find "$R" -name '.pelican.*')"
+rm -rf "$R" "$T/prefixln"
+
 # ---- 2. root, staged, with units and the AppArmor profile ----
 R="$T/root2"
 inst --prefix "$R" --apparmor-userns
