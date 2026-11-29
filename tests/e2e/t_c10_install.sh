@@ -198,15 +198,19 @@ rmdir "$U/st" 2>/dev/null || true
 mkdir -p "$T/fake"
 cat >"$T/fake/systemctl" <<'EOF'
 #!/bin/sh
-case "$*" in *is-active*) exit "${FAKE_ACTIVE_RC:-3}" ;; esac
+case "$*" in
+*show*ActiveState*)
+  if [ "${FAKE_ACTIVE_RC:-3}" = 0 ]; then echo ActiveState=active; else echo ActiveState=failed; fi
+  echo NRestarts=0; echo MainPID=42 ;;
+esac
 exit 0
 EOF
 chmod 0755 "$T/fake/systemctl"
 fpath="PATH=$T/fake:/usr/local/bin:/usr/bin:/bin"
 extra=(--start)
-if asuser "$fpath" PELICAN_START_WAIT=0; then fail "user --start: dead unit reported as success"; fi
+if asuser "$fpath" PELICAN_START_WAIT=0 PELICAN_START_SETTLE=0; then fail "user --start: dead unit reported as success"; fi
 grep -q 'did not stay running' "$T/log" || fail "user --start: failure not reported: $(cat "$T/log")"
-asuser "$fpath" PELICAN_START_WAIT=0 FAKE_ACTIVE_RC=0 || fail "user --start: active unit reported as failure"
+asuser "$fpath" PELICAN_START_WAIT=0 PELICAN_START_SETTLE=0 FAKE_ACTIVE_RC=0 || fail "user --start: active unit reported as failure"
 grep -q 'enabled and active' "$T/log" || fail "user --start: success not reported"
 [[ -f "$U/.config/systemd/user/pelican.service" ]] || fail "user --start: unit not installed"
 
