@@ -219,12 +219,15 @@ pub const World = struct {
             s.inst.awaiting = false;
             s.inst.memory_current = 0;
             s.inst.memory_high = 0;
+            s.inst.limit_max = 0;
             s.inst.memory_peak = 0;
             s.last_dir = 0;
         }
         for (p.freeze) |id| self.sim(id).inst.state = .frozen;
         for (p.limits) |l| {
             const s = self.sim(l.id);
+            s.inst.limit_max = l.max;
+            if (l.high == s.inst.memory_high) continue; // max-only change
             const dir: i2 = if (l.high > s.inst.memory_high) 1 else -1;
             if (!l.forced and s.inst.memory_high != 0 and s.last_dir != 0 and dir != s.last_dir and
                 self.now_ms - s.last_change_ms < @as(i64, @intCast(self.opts.settings.cooldown_ms)) and dir == -1)
@@ -238,6 +241,7 @@ pub const World = struct {
             s.pending = false;
             s.inst.state = .running;
             s.inst.memory_high = a.high;
+            s.inst.limit_max = a.max;
             s.inst.last_active_ms = self.now_ms;
             s.last_dir = 1;
             s.last_change_ms = self.now_ms;

@@ -18,6 +18,17 @@
 //! is in [min, max]; sum(min) <= pool and sum(high) <= pool for the resident
 //! set; resident count <= max_active; a running exec is never evicted unless
 //! preemption is on and its priority is lower than the beneficiary's.
+//!
+//! Limit model (two knobs, two jobs):
+//!   - memory.high is the elastic soft control. The split keeps
+//!     sum(memory.high) <= pool, so throttling and reclaim keep the tree
+//!     inside its budget without killing anything.
+//!   - memory.max is a per-instance safety ceiling, not a share:
+//!       max = min(instance max, pool - sum(other residents' memory_min))
+//!     (never below its own memory.high). The sum of maxes may exceed the
+//!     pool, but no single child can grow far enough to push any other below
+//!     its guarantee, and every max follows the pool down when it shrinks.
+//!     A max-only change (high unchanged) is still emitted.
 const std = @import("std");
 
 pub const policy = @import("policy.zig");
@@ -110,6 +121,9 @@ pub const Instance = struct {
     /// memory.high currently applied; 0 = unknown (the governor then uses
     /// what it last decided).
     memory_high: u64 = 0,
+    /// memory.max currently applied; 0 = unknown (the governor then uses
+    /// what it last decided).
+    limit_max: u64 = 0,
     cpu_weight: u32 = 100,
     priority: i8 = 0,
     last_active_ms: i64 = 0,
@@ -228,6 +242,7 @@ pub const Sample = struct {
 const Memo = struct {
     gen: u64 = 0,
     high: u64 = 0,
+    max: u64 = 0,
     limit_ms: ?i64 = null,
     admit_ms: ?i64 = null,
 };
@@ -280,6 +295,7 @@ pub const Governor = struct {
         for (p.limits) |l| {
             const m = try self.memoFor(gpa, l.id);
             m.high = l.high;
+            m.max = l.max;
             m.limit_ms = snap.now_ms;
             m.gen = self.gen;
         }
@@ -288,11 +304,13 @@ pub const Governor = struct {
             m.admit_ms = snap.now_ms;
             m.limit_ms = snap.now_ms; // admission sets the first limit
             m.high = a.high;
+            m.max = a.max;
             m.gen = self.gen;
         }
         for (p.evict) |e| {
             const m = try self.memoFor(gpa, e.id);
             m.high = 0;
+            m.max = 0;
             m.limit_ms = null;
         }
         // Prune ids not seen this tick: memory stays bounded.
@@ -381,6 +399,7 @@ const Work = struct {
     evict: ?EvictReason = null,
     protected: bool = false,
     prev_high: u64 = 0,
+    prev_max: u64 = 0,
     limit_ms: ?i64 = null,
 };
 
@@ -440,9 +459,10 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     var top_running: i32 = std.math.minInt(i32);
     for (snap.instances) |*inst| {
         if (!inst.resident()) continue;
-        var w: Work = .{ .inst = inst, .b = Bounds.of(inst.memory_min, inst.memory_default, inst.memory_max), .prev_high = inst.memory_high };
+        var w: Work = .{ .inst = inst, .b = Bounds.of(inst.memory_min, inst.memory_default, inst.memory_max), .prev_high = inst.memory_high, .prev_max = inst.limit_max };
         if (memo) |m| if (m.get(inst.id)) |mm| {
             if (w.prev_high == 0) w.prev_high = mm.high;
+            if (w.prev_max == 0) w.prev_max = mm.max;
             w.limit_ms = mm.limit_ms;
             if (mm.admit_ms) |t| w.protected = inCooldown(t, now, s.cooldown_ms);
         };
@@ -597,14 +617,14 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     for (works.items) |*w| {
         if (w.evict == null) n += 1;
     }
-    const A = struct { id: []const u8, b: Bounds, want: u64, weight: u64, busy: bool, alloc: u64 = 0, prev: u64 = 0, limit_ms: ?i64 = null, admitted: bool = false };
+    const A = struct { id: []const u8, b: Bounds, want: u64, weight: u64, busy: bool, alloc: u64 = 0, prev: u64 = 0, prev_max: u64 = 0, limit_ms: ?i64 = null, admitted: bool = false };
     const items = try arena.alloc(A, n);
     {
         var k: usize = 0;
         for (works.items) |*w| {
             if (w.evict != null) continue;
             const d = if (s.memory_elastic) pol.demand(pol.ctx, w.inst, s) else w.b.def;
-            items[k] = .{ .id = w.inst.id, .b = w.b, .want = std.math.clamp(d, w.b.min, w.b.max), .weight = @max(1, pol.weight(pol.ctx, w.inst)), .busy = s.memory_elastic and w.inst.isBusy(s), .prev = w.prev_high, .limit_ms = w.limit_ms };
+            items[k] = .{ .id = w.inst.id, .b = w.b, .want = std.math.clamp(d, w.b.min, w.b.max), .weight = @max(1, pol.weight(pol.ctx, w.inst)), .busy = s.memory_elastic and w.inst.isBusy(s), .prev = w.prev_high, .prev_max = w.prev_max, .limit_ms = w.limit_ms };
             k += 1;
         }
         for (admit_bounds.items) |ab| {
@@ -721,13 +741,14 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         }
         var allocated: u64 = 0;
         for (items, final, was_forced) |it, f, wf| {
-            allocated += f;
+            allocated +|= f;
             if (it.admitted) continue;
-            if (f != it.prev) try limits.append(arena, .{ .id = it.id, .high = f, .max = @max(f, @min(it.b.max, pool)), .forced = wf });
+            const mx = ceiling(it.b, f, guaranteed, pool);
+            if (f != it.prev or mx != it.prev_max) try limits.append(arena, .{ .id = it.id, .high = f, .max = mx, .forced = wf });
         }
         for (admit_bounds.items) |ab| {
             for (items, final) |it, f| if (it.admitted and it.id.ptr == ab.r.id.ptr) {
-                try admits.append(arena, .{ .id = ab.r.id, .kind = ab.r.kind, .high = f, .max = @max(f, @min(ab.b.max, pool)) });
+                try admits.append(arena, .{ .id = ab.r.id, .kind = ab.r.kind, .high = f, .max = ceiling(it.b, f, guaranteed, pool) });
                 break;
             };
         }
@@ -747,6 +768,14 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             .forced_decreases = forced,
         };
     }
+}
+
+/// memory.max for one resident: its own max, but never so high that it could
+/// eat into the other residents' guarantees (sum_min includes its own min),
+/// and never below the memory.high it is given.
+fn ceiling(b: Bounds, high: u64, sum_min: u64, pool: u64) u64 {
+    const others = sum_min -| b.min;
+    return @max(high, @min(b.max, pool -| others));
 }
 
 fn inCooldown(t: ?i64, now: i64, cooldown_ms: u64) bool {

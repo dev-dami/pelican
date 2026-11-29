@@ -499,3 +499,60 @@ test "extreme times, NaN watermarks and huge cooldowns do not panic" {
     const p = try g.plan(arena.allocator(), .{ .now_ms = std.math.minInt(i64), .budget = b, .settings = st, .instances = &insts, .requests = &reqs });
     try t.expect(p.allocated <= p.pool);
 }
+
+fn findLimit(p: gov.Plan, id: []const u8) ?gov.Limit {
+    for (p.limits) |l| if (std.mem.eql(u8, l.id, id)) return l;
+    return null;
+}
+
+test "memory.max: no child's ceiling can push another below its guarantee" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 6 * GiB };
+    const insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_current = 1 * GiB, .memory_min = 3 * GiB, .memory_default = 3 * GiB, .memory_max = 4 * GiB },
+        .{ .id = "b", .state = .running, .memory_current = 1 * GiB, .memory_max = 4 * GiB },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .instances = &insts });
+    const la = findLimit(p, "a").?;
+    const lb = findLimit(p, "b").?;
+    // b may never take more than pool - a.min.
+    try t.expect(lb.max <= 6 * GiB - 3 * GiB);
+    try t.expect(la.max <= 4 * GiB);
+    try t.expect(la.max + 32 * MiB <= 6 * GiB);
+    try t.expect(la.high <= la.max and lb.high <= lb.max);
+}
+
+test "memory.max: max-only changes are emitted and every max follows a pool shrink" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 6 * GiB };
+    var insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_current = 512 * MiB, .memory_default = 1 * GiB, .memory_max = 4 * GiB },
+        .{ .id = "b", .state = .running, .memory_current = 512 * MiB, .memory_default = 1 * GiB, .memory_max = 4 * GiB },
+    };
+    var snap: gov.Snapshot = .{ .now_ms = 0, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts };
+    const p0 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 2), p0.limits.len);
+    for (&insts) |*i| {
+        const l = findLimit(p0, i.id).?;
+        i.memory_high = l.high;
+        i.limit_max = l.max;
+    }
+    try t.expectEqual(@as(usize, 0), (try g.plan(arena.allocator(), snap)).limits.len);
+    // Someone raised a's memory.max behind our back: high is unchanged, the
+    // max must still be put back.
+    insts[0].limit_max = 8 * GiB;
+    const p1 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 1), p1.limits.len);
+    try t.expectEqual(insts[0].memory_high, p1.limits[0].high);
+    try t.expect(p1.limits[0].max <= 4 * GiB);
+    insts[0].limit_max = p1.limits[0].max;
+    // Pool shrinks to 3 GiB: every max is clamped under it.
+    snap.budget.memory = 3 * GiB;
+    const p2 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 2), p2.limits.len);
+    for (p2.limits) |l| try t.expect(l.max <= 3 * GiB - 32 * MiB);
+}
