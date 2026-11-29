@@ -259,7 +259,12 @@ pub const Store = struct {
                     m.state_changed_ms = p.value.ts;
                     if (st == .active) m.last_active_ms = p.value.ts;
                 }
-                if (p.value.gen) |g| m.checkpoint_gen = g;
+                if (p.value.gen) |g| {
+                    m.checkpoint_gen = g;
+                    // A checkpoint record without a keep cursor predates
+                    // the field: keep every event until one is recorded.
+                    if (p.value.keep == null) m.ckpt_keep_cursor = 0;
+                }
                 if (p.value.cursor) |c| m.event_cursor = c;
                 if (p.value.keep) |k| m.ckpt_keep_cursor = k;
             },
@@ -570,7 +575,7 @@ pub const Store = struct {
         const info = (try ckpt.readInfo(self.io, self.gpa, d)) orelse return null;
         const r = (try ckpt.resolve(self.io, self.gpa, d)) orelse return null;
         const keep = ckpt.oldestCursor(info);
-        if (r.gen.generation != m.checkpoint_gen or keep != m.ckpt_keep_cursor) {
+        if (r.gen.generation != m.checkpoint_gen or m.ckpt_keep_cursor == null or m.ckpt_keep_cursor.? != keep) {
             // File newer than the journal, or a fallback: its cursor is the
             // one that matches the session.
             if (r.gen.generation > m.checkpoint_gen or r.fell_back) m.event_cursor = r.gen.cursor;
@@ -775,17 +780,39 @@ pub const Store = struct {
     /// record in RAM at a time), a destroy record per pending tombstone, and
     /// the events some instance may still need: from the oldest of every
     /// instance's event cursor and its oldest usable checkpoint cursor
-    /// (current or predecessor, which resume may fall back to).
+    /// (current or predecessor, which resume may fall back to). Cursors are
+    /// resolved before anything is pruned: checkpoint.json (the commit
+    /// point) is read for every instance, because it can be ahead of the
+    /// journal (a crash before the checkpoint record, or a path-only
+    /// checkpoint). An unreadable checkpoint.json aborts the compaction.
     pub fn compact(self: *Store) !void {
         var keep: u64 = self.j.next_seq;
         var it = self.reg.iterator();
         while (it.next()) |e| {
             keep = @min(keep, e.*.event_cursor);
-            if (e.*.ckpt_keep_cursor != 0) keep = @min(keep, e.*.ckpt_keep_cursor);
+            if (e.*.ckpt_keep_cursor) |k| keep = @min(keep, k);
+            if (try self.diskKeepCursor(e.*.idSlice())) |k| keep = @min(keep, k);
         }
         var src: SnapSource = .{ .s = self, .it = self.reg.iterator(), .tit = self.tombstones.keyIterator() };
         defer src.deinit();
         try self.j.compact(keep, &src);
+    }
+
+    /// Oldest resume cursor named by the instance's checkpoint.json; null if
+    /// it has none (or it is unparseable, so resume cannot use it either).
+    /// Any other read error is returned.
+    fn diskKeepCursor(self: *Store, id: []const u8) !?u64 {
+        var d = self.openInst(id) catch |e| switch (e) {
+            error.FileNotFound => return null,
+            else => return e,
+        };
+        defer d.close(self.io);
+        try self.faults.hit(.compact_ckpt_read);
+        const info = ckpt.readInfo(self.io, self.gpa, d) catch |e| switch (e) {
+            error.Corrupt => return null,
+            else => return e,
+        };
+        return if (info) |i| ckpt.oldestCursor(i) else null;
     }
 
     const SnapSource = struct {
