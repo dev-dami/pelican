@@ -4,7 +4,8 @@
 //!   integers, floats (incl. inf/nan), booleans, arrays of strings (may span
 //!   lines, trailing comma allowed).
 //! Rejects with line:col: inline tables, arrays of tables, multi-line strings,
-//! dates, mixed or non-string arrays, duplicate keys/tables, bare words.
+//! dates, mixed or non-string arrays, duplicate keys/tables, bare words,
+//! empty ("") key segments.
 //! Every entry keeps its byte span so `config set` can rewrite one value in
 //! place and leave the rest of the file (comments, order) untouched.
 const std = @import("std");
@@ -207,13 +208,19 @@ const Parser = struct {
         }
     }
 
+    /// Parse `seg ( '.' seg )*` and join the segments with '.'. Segments may
+    /// not be empty or contain '.', so the joined path is unambiguous.
     fn keyPath(p: *Parser) Error![]const u8 {
         var out: std.ArrayList(u8) = .empty;
+        var nseg: usize = 0;
         while (true) {
+            const sc = p.col();
             const seg = try p.keySeg();
+            if (seg.len == 0) return p.failAt(p.line, sc, "empty key (\"\") is not supported", .{});
             if (std.mem.indexOfScalar(u8, seg, '.') != null) return p.fail("keys containing '.' are not supported", .{});
-            if (out.items.len > 0) try out.append(p.arena, '.');
+            if (nseg > 0) try out.append(p.arena, '.');
             try out.appendSlice(p.arena, seg);
+            nseg += 1;
             p.skipWs();
             if (p.peek() != '.') break;
             p.i += 1;
@@ -593,4 +600,12 @@ test "number edge cases" {
     try t.expect(std.math.isNegativeInf(doc.find("e").?.value.float));
     try t.expectEqual(@as(f64, 6.02e23), doc.find("f").?.value.float);
     try t.expectEqual(@as(f64, 10.5), doc.find("g").?.value.float);
+}
+
+test "empty key segments are rejected, never folded into another path" {
+    try expectFail("\"\" . security.network = \"allow\"\n", 1, 1, "empty key");
+    try expectFail("[security]\n'' . network = \"allow\"\n", 2, 1, "empty key");
+    try expectFail("a.\"\" = 1\n", 1, 3, "empty key");
+    try expectFail("[\"\"]\n", 1, 2, "empty key");
+    try expectFail("[\"\".security]\nnetwork = \"allow\"\n", 1, 2, "empty key");
 }
