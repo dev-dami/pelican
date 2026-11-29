@@ -13,6 +13,7 @@ fi
 export PELICAN
 
 pass=0 fail=0 failed=()
+[[ -e /sys/fs/cgroup/pelican ]] && live_cg_before=1 || live_cg_before=0
 for t in "$here"/t_*.sh; do
   [[ -e "$t" ]] || continue
   name="$(basename "$t" .sh)"
@@ -24,6 +25,11 @@ for t in "$here"/t_*.sh; do
     fail=$((fail + 1)); failed+=("$name"); echo "FAIL $name"; printf '%s\n' "$out" | sed 's/^/     /'
   fi
   rm -rf "$tmp"
+  # Guard: no test may touch the live daemon's cgroup tree.
+  if [[ $live_cg_before -eq 0 && -e /sys/fs/cgroup/pelican ]]; then
+    fail=$((fail + 1)); failed+=("$name:live-cgroup"); echo "FAIL $name created the live /sys/fs/cgroup/pelican"
+    live_cg_before=1
+  fi
 done
 echo "e2e: $pass passed, $fail failed"
 [[ $fail -eq 0 ]]
