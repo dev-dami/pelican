@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# c1 config: get/set/init against real files, comment preservation, atomic
+# rewrite, validation errors with line:col, unknown-key warnings, and (when
+# run as root) the rootless XDG location under a temp user.
+set -euo pipefail
+P="$PELICAN"
+tmp="$(mktemp -d /tmp/pelican-c1-e2e.XXXXXX)"
+user=ptc1
+cleanup() {
+  if id "$user" >/dev/null 2>&1; then userdel -r "$user" >/dev/null 2>&1 || userdel "$user" >/dev/null 2>&1 || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+cfg="$tmp/etc/pelican.toml"
+
+# Missing file: defaults.
+[[ "$("$P" config get --config "$cfg" host.memory)" == "6GiB" ]] || fail "default host.memory"
+[[ "$("$P" config get --config "$cfg" hibernation.idle_timeout)" == "15s" ]] || fail "default idle_timeout"
+"$P" config get --config "$cfg" | grep -q '^\[security\]$' || fail "dump has [security]"
+"$P" config get --config "$cfg" | grep -q '^network_bandwidth = "100Mbps"$' || fail "dump has rate"
+
+# set on a missing file creates it (and its directory).
+"$P" config set --config "$cfg" host.memory 8GiB
+[[ "$("$P" config get --config "$cfg" host.memory)" == "8GiB" ]] || fail "set creates file"
+grep -q '^memory = "8GiB"$' "$cfg" || fail "file content after set"
+
+# Hand-written file with comments and actions.
+cat >"$cfg" <<'EOF'
+# operator notes: keep this comment
+[host]
+memory = "6GiB"   # budget for pelican
+cpu = 3.0
+
+[actions.fix]
+on = "review.failed"
+instance = "coding-agent"
+command = ["agent", "fix"]
+memory_max = "3GiB"
+EOF
+ino_before="$(stat -c %i "$cfg")"
+"$P" config set --config "$cfg" host.memory 5GiB
+"$P" config set --config "$cfg" host.swap 512M
+"$P" config set --config "$cfg" host.cpu 2
+"$P" config set --config "$cfg" runtime.max_instances 500
+"$P" config set --config "$cfg" actions.fix.cpu_weight 200
+grep -q '^# operator notes: keep this comment$' "$cfg" || fail "comment lost"
+grep -q '^memory = "5GiB"   # budget for pelican$' "$cfg" || fail "inline comment lost or value wrong"
+[[ "$("$P" config get --config "$cfg" host.swap)" == "512MiB" ]] || fail "512M swap"
+grep -q '^cpu = 2.0$' "$cfg" || fail "cpu"
+grep -q '^\[runtime\]$' "$cfg" || fail "runtime table appended"
+[[ "$("$P" config get --config "$cfg" actions.fix.cpu_weight)" == "200" ]] || fail "action cpu_weight"
+[[ "$("$P" config get --config "$cfg" actions.fix.command)" == '["agent", "fix"]' ]] || fail "action command"
+[[ "$(stat -c %i "$cfg")" != "$ino_before" ]] || fail "not replaced by rename"
+ls "$tmp/etc" | grep -q '\.tmp\.' && fail "temp file left behind"
+
+# Invalid set: refused, file untouched.
+before="$(sha256sum "$cfg")"
+if "$P" config set --config "$cfg" instance.memory_max 9GiB 2>"$tmp/err"; then fail "accepted memory_max > host.memory"; fi
+grep -q 'exceeds the host budget' "$tmp/err" || fail "budget message: $(cat "$tmp/err")"
+if "$P" config set --config "$cfg" scheduler.memory_low_watermark 0.95 2>"$tmp/err"; then fail "accepted low >= high"; fi
+if "$P" config set --config "$cfg" host.memory lots 2>"$tmp/err"; then fail "accepted bad size"; fi
+grep -q 'expected a size' "$tmp/err" || fail "size message"
+if "$P" config set --config "$cfg" host.colour red 2>"$tmp/err"; then fail "accepted unknown key"; fi
+grep -q "unknown key 'host.colour'" "$tmp/err" || fail "unknown key message"
+[[ "$(sha256sum "$cfg")" == "$before" ]] || fail "file changed by a refused set"
+
+# Usage errors exit 64.
+set +e
+"$P" config set --config "$cfg" host.memory >/dev/null 2>&1; [[ $? -eq 64 ]] || fail "set usage exit"
+"$P" config get --config >/dev/null 2>&1; [[ $? -eq 64 ]] || fail "--config without path"
+"$P" config get --config "$cfg" no.such.key >/dev/null 2>&1; [[ $? -eq 1 ]] || fail "unknown get key exit"
+set -e
+
+# Parse errors give file:line:col.
+bad="$tmp/bad.toml"
+printf '[host]\nmemory = "6GiB"\nnetwork = deny\n' >"$bad"
+if "$P" config get --config "$bad" 2>"$tmp/err"; then fail "accepted bare word"; fi
+grep -q "$bad:3:11: bare word 'deny'" "$tmp/err" || fail "line:col: $(cat "$tmp/err")"
+
+# Unknown keys warn but load.
+warn="$tmp/warn.toml"
+printf '[host]\nmemroy = "1GiB"\n' >"$warn"
+out="$("$P" config get --config "$warn" host.memory 2>"$tmp/err")"
+[[ "$out" == "6GiB" ]] || fail "warned file value"
+grep -q "warning: $warn:2:1: unknown key 'host.memroy'" "$tmp/err" || fail "warning text: $(cat "$tmp/err")"
+
+# Rootless: the default location is $XDG_CONFIG_HOME/pelican/pelican.toml.
+if [[ "$(id -u)" -eq 0 ]] && command -v useradd >/dev/null && command -v runuser >/dev/null; then
+  id "$user" >/dev/null 2>&1 && fail "temp user $user already exists"
+  useradd --no-create-home --home-dir "$tmp/home" --shell /usr/sbin/nologin "$user"
+  mkdir -p "$tmp/home/xdg" "$tmp/bin"
+  cp "$P" "$tmp/bin/pelican"
+  chmod 755 "$tmp" "$tmp/bin" "$tmp/bin/pelican"
+  chown -R "$user" "$tmp/home"
+  as_user() { runuser -u "$user" -- env -i HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/xdg" "$tmp/bin/pelican" "$@"; }
+  if as_user config set host.memory 2GiB 2>"$tmp/err"; then fail "rootless: accepted host.memory below instance.memory_max"; fi
+grep -q "xdg/pelican/pelican.toml: instance.memory_max (4GiB) exceeds the host budget" "$tmp/err" || fail "rootless refusal: $(cat "$tmp/err")"
+  as_user config set security.network allow
+  [[ -f "$tmp/home/xdg/pelican/pelican.toml" ]] || fail "rootless file not at XDG path"
+  [[ "$(stat -c %U "$tmp/home/xdg/pelican/pelican.toml")" == "$user" ]] || fail "rootless file owner"
+  [[ "$(as_user config get security.network)" == "allow" ]] || fail "rootless get"
+  userdel "$user"
+  id "$user" >/dev/null 2>&1 && fail "temp user not removed"
+fi
+echo ok
