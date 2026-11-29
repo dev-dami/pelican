@@ -26,7 +26,7 @@ cleanup() {
     [[ -n "$uid" ]] && systemctl stop "user@$uid.service" 2>/dev/null || true
     userdel "$user" 2>/dev/null || true
   fi
-  [[ -d "$test_cg" ]] && find "$test_cg" -depth -type d -exec rmdir {} \; 2>/dev/null || true
+  for d in "$test_cg"*; do [[ -d "$d" ]] && find "$d" -depth -type d -exec rmdir {} ; 2>/dev/null; done; true
   rm -rf "$work"
 }
 trap cleanup EXIT
