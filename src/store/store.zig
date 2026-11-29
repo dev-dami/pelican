@@ -3,11 +3,13 @@
 //!
 //! Layout under data_dir:
 //!   instances/<id>/{meta.json, workspace/, upper/, work/, session/,
-//!                   manifest.txt, delta.txt, checkpoint.json}
+//!                   session.<gen>, manifest.<gen>, delta.<gen>,
+//!                   checkpoint.json}
 //!   instances/.new-<id>/    half-created (removed on open)
 //!   instances/.trash-<id>/  half-destroyed (removed on open)
 //!   instances/.orphan-<id>-<ms>/  dir with no usable meta (kept for a human)
-//!   journal/seg-*.log
+//!   journal/{MANIFEST, seg-*.log}
+//!   store.lock    flock held by the open Store (one writer per data dir)
 //!   images/
 //!
 //! Startup is lazy: the index is rebuilt by replaying the journal (one
@@ -15,10 +17,14 @@
 //! know (repair path). Per-instance manifests and sessions are read only on
 //! checkpoint/resume.
 //!
-//! Durability: create fsyncs meta.json + instances/ (the journal record is
-//! group-committed; open() adopts from meta.json if it is lost);
-//! checkpoint, evict, resume and destroy fsync the journal before returning. Plain transitions are group-committed (lost at
-//! most `journal.sync_interval_ms` of them on power loss).
+//! Durability: create fsyncs the 4 subdirs, meta.json, the instance dir and
+//! instances/ (the journal record is group-committed; open() adopts from
+//! meta.json if it is lost). Destroy journals durably *before* the dir is
+//! renamed away, and repair honours that record over a surviving dir, so a
+//! committed destroy is never undone by adoption. Checkpoint, evict and
+//! resume fsync the journal before returning. Plain transitions are
+//! group-committed (lost at most `journal.sync_interval_ms` of them on
+//! power loss).
 const std = @import("std");
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -43,6 +49,22 @@ pub const Options = struct {
     durable_create: bool = true,
     /// Compact when the journal has this many segments (0 = never auto).
     compact_segments: u32 = 8,
+    /// Most files a checkpoint manifest may list.
+    checkpoint_max_entries: u32 = 200_000,
+};
+
+pub const DestroyOptions = struct {
+    /// The caller has killed the instance's processes. Required to destroy
+    /// an instance whose state is live (active, idle, awaiting).
+    processes_stopped: bool = false,
+};
+
+pub const UsageReport = struct {
+    /// Sum of du(upper + workspace) over the instances that scanned.
+    total: u64 = 0,
+    scanned: u32 = 0,
+    /// Instances whose scan failed (their storage_used is unchanged).
+    failed: u32 = 0,
 };
 
 pub const RepairStats = struct {
@@ -81,7 +103,8 @@ pub const ResumeInfo = struct {
     upper: []const u8,
     work: []const u8,
     session_dir: []const u8,
-    /// session/session.bin (may not exist if the agent never sent a blob).
+    /// Absolute path of the validated session blob (session.<gen>); empty
+    /// when has_session is false.
     session_file: []const u8,
     has_session: bool,
     /// First event seq the instance has not consumed.
@@ -103,6 +126,9 @@ pub const Error = error{
     NotCheckpointed,
     QuotaExceeded,
     Corrupt,
+    Locked,
+    InstanceRunning,
+    TooManyFiles,
 };
 
 const subdirs = [_][]const u8{ "workspace", "upper", "work", "session" };
@@ -118,18 +144,26 @@ pub const Store = struct {
     reg: instance.Registry,
     j: journal.Journal,
     repair: RepairStats = .{},
+    /// Test-only failure points (journal faults live in `j.faults`).
+    faults: fsutil.Faults = .{},
+    /// Ids with a journaled destroy whose dir may still exist (owned keys).
+    tombstones: std.StringHashMapUnmanaged(void) = .empty,
 
+    /// Takes the data dir's exclusive lock (error.Locked if another Store
+    /// or path-only helper holds it; reason in `opts.journal.diag`).
     pub fn open(gpa: std.mem.Allocator, io: Io, data_dir: []const u8, opts: Options) !Store {
-        var root = try Dir.cwd().createDirPathOpen(io, data_dir, .{ .open_options = .{ .iterate = true } });
+        // The journal takes the lock before anything is read or changed.
+        var j = try journal.Journal.open(gpa, io, data_dir, opts.journal);
+        errdefer j.close();
+        var root = try Dir.cwd().openDir(io, data_dir, .{ .iterate = true });
         errdefer root.close(io);
         try root.createDirPath(io, "instances");
         try root.createDirPath(io, "images");
+        try fsutil.fsyncDir(root);
         const abs = try root.realPathFileAlloc(io, ".", gpa);
         errdefer gpa.free(abs);
         var inst = try root.openDir(io, "instances", .{ .iterate = true, .follow_symlinks = false });
         errdefer inst.close(io);
-        var j = try journal.Journal.open(gpa, io, abs, opts.journal);
-        errdefer j.close();
 
         var s: Store = .{
             .gpa = gpa,
@@ -143,6 +177,7 @@ pub const Store = struct {
         };
         s.reg.io = io;
         errdefer s.reg.deinit();
+        errdefer s.clearTombstones();
         try s.j.replay(0, &s);
         try s.reconcile();
         s.reg.max_instances = opts.max_instances;
@@ -152,6 +187,7 @@ pub const Store = struct {
 
     pub fn close(self: *Store) void {
         self.j.close();
+        self.clearTombstones();
         self.reg.deinit();
         self.inst.close(self.io);
         self.root.close(self.io);
@@ -163,6 +199,24 @@ pub const Store = struct {
         return instance.nowMs(self.io);
     }
 
+    fn clearTombstones(self: *Store) void {
+        var kit = self.tombstones.keyIterator();
+        while (kit.next()) |k| self.gpa.free(k.*);
+        self.tombstones.deinit(self.gpa);
+        self.tombstones = .empty;
+    }
+
+    fn addTombstone(self: *Store, id: []const u8) !void {
+        if (self.tombstones.contains(id)) return;
+        const k = try self.gpa.dupe(u8, id);
+        errdefer self.gpa.free(k);
+        try self.tombstones.put(self.gpa, k, {});
+    }
+
+    fn dropTombstone(self: *Store, id: []const u8) void {
+        if (self.tombstones.fetchRemove(id)) |kv| self.gpa.free(kv.key);
+    }
+
     // ------------------------------------------------------------ replay
 
     /// Journal replay callback.
@@ -170,6 +224,7 @@ pub const Store = struct {
         switch (r.kind) {
             .meta => {
                 const m = meta.decode(self.gpa, r.bytes) catch return; // skip bad
+                self.dropTombstone(m.idSlice());
                 if (self.reg.get(m.idSlice())) |cur| {
                     const used = cur.storage_used;
                     cur.* = m;
@@ -183,6 +238,7 @@ pub const Store = struct {
                 if (p.value.state) |st| {
                     if (st == .destroyed) {
                         self.reg.remove(p.value.id) catch {};
+                        try self.addTombstone(p.value.id);
                         return;
                     }
                     if (m.state == .awaiting and st != .awaiting) m.awaiting_topic_len = 0;
@@ -197,6 +253,7 @@ pub const Store = struct {
                 const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch return;
                 defer p.deinit();
                 self.reg.remove(p.value.id) catch {};
+                try self.addTombstone(p.value.id);
             },
             else => {},
         }
@@ -236,16 +293,22 @@ pub const Store = struct {
         }
         for (junk.items) |n| {
             if (n[1] == 'n') self.repair.half_created += 1 else self.repair.half_destroyed += 1;
-            fsutil.removeTreeSafe(io, self.inst, n) catch {};
+            fsutil.removeTreeSafe(io, self.gpa, self.inst, n) catch {};
         }
 
-        // Dirs the index does not know: adopt from meta.json or quarantine.
+        // Dirs the index does not know: finish a journaled destroy, else
+        // adopt from meta.json or quarantine.
         var sit = seen.keyIterator();
         while (sit.next()) |k| {
             const id = k.*;
             // Known: nothing to read. A missing meta.json is rewritten lazily
             // by the next checkpoint/resume, keeping open() O(readdir).
             if (self.reg.get(id)) |_| continue else |_| {}
+            if (self.tombstones.contains(id)) {
+                try self.removeInstanceDir(id);
+                self.repair.half_destroyed += 1;
+                continue;
+            }
             const loaded = self.loadMetaFile(id) catch null;
             if (loaded) |m| {
                 if (std.mem.eql(u8, m.idSlice(), id)) {
@@ -275,6 +338,22 @@ pub const Store = struct {
             self.reg.remove(id) catch {};
             self.repair.dropped += 1;
         }
+        // Every tombstoned dir is gone now.
+        self.clearTombstones();
+    }
+
+    /// Rename `instances/<id>` to `.trash-<id>` (durably), then remove it.
+    /// Once renamed it is never adopted again, even if removal fails.
+    fn removeInstanceDir(self: *Store, id: []const u8) !void {
+        const io = self.io;
+        var nb: [80]u8 = undefined;
+        const trash = try std.fmt.bufPrint(&nb, ".trash-{s}", .{id});
+        try fsutil.removeTreeSafe(io, self.gpa, self.inst, trash);
+        try self.faults.hit(.destroy_rename);
+        try Dir.rename(self.inst, id, self.inst, trash, io);
+        try fsutil.fsyncDir(self.inst);
+        self.dropTombstone(id);
+        try fsutil.removeTreeSafe(io, self.gpa, self.inst, trash);
     }
 
     // ------------------------------------------------------------ helpers
@@ -348,25 +427,38 @@ pub const Store = struct {
 
         var nb: [80]u8 = undefined;
         const tmp = try std.fmt.bufPrint(&nb, ".new-{s}", .{id});
-        fsutil.removeTreeSafe(io, self.inst, tmp) catch {};
+        try fsutil.removeTreeSafe(io, self.gpa, self.inst, tmp);
         {
-            var d = try self.inst.createDirPathOpen(io, tmp, .{});
+            errdefer fsutil.removeTreeSafe(io, self.gpa, self.inst, tmp) catch {};
+            var d = try self.inst.createDirPathOpen(io, tmp, .{ .open_options = .{ .iterate = true } });
             defer d.close(io);
-            for (subdirs) |sd| try d.createDir(io, sd, .default_dir);
+            const durable = self.opts.durable_create;
+            for (subdirs) |sd| {
+                try d.createDir(io, sd, .default_dir);
+                if (durable) {
+                    var sdd = try d.openDir(io, sd, .{ .iterate = true, .follow_symlinks = false });
+                    defer sdd.close(io);
+                    try fsutil.fsyncDir(sdd);
+                }
+            }
             const enc = try meta.encode(self.gpa, &m);
             defer self.gpa.free(enc);
             // Written in place: the whole dir appears atomically on rename.
-            const f = try d.createFile(io, "meta.json", .{});
-            defer f.close(io);
-            try f.writeStreamingAll(io, enc);
-            if (self.opts.durable_create) try f.sync(io);
+            {
+                const f = try d.createFile(io, "meta.json", .{});
+                defer f.close(io);
+                try f.writeStreamingAll(io, enc);
+                if (durable) try f.sync(io);
+            }
+            // The instance dir holds the subdir entries and meta.json.
+            if (durable) try fsutil.fsyncDir(d);
+            try Dir.rename(self.inst, tmp, self.inst, id, io);
         }
-        try Dir.rename(self.inst, tmp, self.inst, id, io);
-        // meta.json + this dir fsync make the create durable on their own:
-        // if the group-committed journal record is lost, open() adopts the
-        // instance from meta.json. So the journal record need not fsync.
-        if (self.opts.durable_create) fsutil.fsyncDir(self.inst);
-        errdefer fsutil.removeTreeSafe(io, self.inst, id) catch {};
+        errdefer fsutil.removeTreeSafe(io, self.gpa, self.inst, id) catch {};
+        // The synced tree + this fsync of instances/ make the create durable
+        // on their own: if the group-committed journal record is lost,
+        // open() adopts the instance from meta.json.
+        if (self.opts.durable_create) try fsutil.fsyncDir(self.inst);
         try self.journalMeta(&m, false);
         try self.reg.register(m);
         return self.reg.get(id);
@@ -374,7 +466,7 @@ pub const Store = struct {
 
     /// Validated state change, group-committed to the journal.
     pub fn transition(self: *Store, id: []const u8, to: State) !void {
-        if (to == .destroyed) return self.destroy(id);
+        if (to == .destroyed) return self.destroy(id, .{});
         const t = self.now();
         try self.reg.transitionAt(id, to, t);
         try self.journalPatch(.transition, .{ .id = id, .state = to, .ts = t }, false);
@@ -409,14 +501,34 @@ pub const Store = struct {
         if (session) |s| if (s.len > self.opts.session_max) return error.QuotaExceeded;
         var d = try self.openInst(id);
         defer d.close(self.io);
-        _ = fsutil.cleanTmp(self.io, d) catch 0;
-        const gen = m.checkpoint_gen + 1;
+        _ = try fsutil.cleanTmp(self.io, d);
         const cur = cursor orelse m.event_cursor;
-        const info = try ckpt.write(self.io, self.gpa, d, gen, session, cur, self.now());
-        m.checkpoint_gen = gen;
+        // checkpoint.json is the commit point; the journal record below
+        // repeats it. write() picks a generation past both.
+        const info = try ckpt.write(self.io, self.gpa, d, m.checkpoint_gen + 1, session, cur, self.now(), .{
+            .max_entries = self.opts.checkpoint_max_entries,
+            .faults = self.faults,
+        });
+        try self.faults.hit(.ckpt_journal);
+        m.checkpoint_gen = info.generation;
         m.event_cursor = cur;
-        try self.journalPatch(.checkpoint, .{ .id = id, .gen = gen, .cursor = cur }, false);
+        try self.journalPatch(.checkpoint, .{ .id = id, .gen = info.generation, .cursor = cur }, false);
         return info;
+    }
+
+    /// Make the index agree with checkpoint.json (the commit point): a
+    /// crash after the file commit but before the journal record, or a
+    /// damaged newest generation, is resolved here and journaled.
+    fn adoptCheckpoint(self: *Store, m: *Metadata, d: Dir) !?ckpt.Gen {
+        const r = (try ckpt.resolve(self.io, self.gpa, d)) orelse return null;
+        if (r.gen.generation != m.checkpoint_gen) {
+            // File newer than the journal, or a fallback: its cursor is the
+            // one that matches the session.
+            if (r.gen.generation > m.checkpoint_gen or r.fell_back) m.event_cursor = r.gen.cursor;
+            m.checkpoint_gen = r.gen.generation;
+            try self.journalPatch(.checkpoint, .{ .id = m.idSlice(), .gen = m.checkpoint_gen, .cursor = m.event_cursor }, false);
+        }
+        return r.gen;
     }
 
     /// Checkpoint, then mark evicted. The caller kills the processes; after
@@ -442,9 +554,11 @@ pub const Store = struct {
         if (m.state != .evicted and m.state != .created) return error.InvalidTransition;
         var d = try self.openInst(id);
         defer d.close(io);
-        _ = fsutil.cleanTmp(io, d) catch 0;
-        for (subdirs) |sd| d.createDirPath(io, sd) catch {};
-        const has_session = if (d.statFile(io, "session/" ++ ckpt.session_file, .{ .follow_symlinks = false })) |_| true else |_| false;
+        _ = try fsutil.cleanTmp(io, d);
+        for (subdirs) |sd| try d.createDirPath(io, sd);
+        const g = try self.adoptCheckpoint(m, d);
+        const session_gen: u64 = if (g) |x| x.session_gen else 0;
+        const has_session = session_gen != 0;
 
         const base = try std.fmt.allocPrint(arena, "{s}/instances/{s}", .{ self.abs_dir, id });
         const info: ResumeInfo = .{
@@ -462,7 +576,7 @@ pub const Store = struct {
             .upper = try std.fmt.allocPrint(arena, "{s}/upper", .{base}),
             .work = try std.fmt.allocPrint(arena, "{s}/work", .{base}),
             .session_dir = try std.fmt.allocPrint(arena, "{s}/session", .{base}),
-            .session_file = try std.fmt.allocPrint(arena, "{s}/session/{s}", .{ base, ckpt.session_file }),
+            .session_file = if (has_session) try std.fmt.allocPrint(arena, "{s}/session.{d}", .{ base, session_gen }) else "",
             .has_session = has_session,
             .event_cursor = m.event_cursor,
             .checkpoint_gen = m.checkpoint_gen,
@@ -483,32 +597,30 @@ pub const Store = struct {
 
     /// Remove every byte of the instance. Refuses ids that are not plain
     /// names, symlinks, and anything resolving outside data_dir/instances.
-    /// The caller must have killed the processes.
-    pub fn destroy(self: *Store, id: []const u8) !void {
+    /// A live instance (active/idle/awaiting) needs `processes_stopped`.
+    /// The destroy is journaled durably before the dir is renamed away.
+    pub fn destroy(self: *Store, id: []const u8, dopts: DestroyOptions) !void {
         const io = self.io;
         try instance.validateId(id);
-        const known = if (self.reg.get(id)) |_| true else |_| false;
+        const cur: ?*Metadata = self.reg.get(id) catch null;
+        if (cur) |m| switch (m.state) {
+            .active, .idle, .awaiting => if (!dopts.processes_stopped) return error.InstanceRunning,
+            else => {},
+        };
         const st = self.inst.statFile(io, id, .{ .follow_symlinks = false }) catch |e| switch (e) {
             error.FileNotFound => null,
             else => return e,
         };
-        if (st) |s| {
-            if (s.kind != .directory) return error.PathEscape;
+        if (st) |sv| {
+            if (sv.kind != .directory) return error.PathEscape;
             try self.checkContained(id);
-            var nb: [80]u8 = undefined;
-            const trash = try std.fmt.bufPrint(&nb, ".trash-{s}", .{id});
-            fsutil.removeTreeSafe(io, self.inst, trash) catch {};
-            try Dir.rename(self.inst, id, self.inst, trash, io);
-            fsutil.fsyncDir(self.inst);
-            if (known) {
-                try self.journalPatch(.destroy, .{ .id = id }, true);
-                self.reg.remove(id) catch {};
-            }
-            try fsutil.removeTreeSafe(io, self.inst, trash);
-        } else if (known) {
+        } else if (cur == null) return error.NotFound;
+        if (cur != null) {
+            try self.addTombstone(id);
             try self.journalPatch(.destroy, .{ .id = id }, true);
             self.reg.remove(id) catch {};
-        } else return error.NotFound;
+        }
+        if (st != null) try self.removeInstanceDir(id) else self.dropTombstone(id);
     }
 
     fn checkContained(self: *Store, id: []const u8) !void {
@@ -526,11 +638,7 @@ pub const Store = struct {
     /// host cap (host total = sum of the last measurement of every instance).
     pub fn quota(self: *Store, id: []const u8) !Quota {
         const m = try self.reg.get(id);
-        var d = try self.openInst(id);
-        defer d.close(self.io);
-        const a = try fsutil.du(self.io, self.gpa, d, "upper");
-        const b = try fsutil.du(self.io, self.gpa, d, "workspace");
-        m.storage_used = a.bytes + b.bytes;
+        m.storage_used = try self.measure(id);
         var host: u64 = 0;
         var it = self.reg.iterator();
         while (it.next()) |e| host += e.*.storage_used;
@@ -551,14 +659,30 @@ pub const Store = struct {
         return q;
     }
 
-    /// Re-measure every instance (walks all trees; for periodic use).
-    pub fn refreshUsage(self: *Store) !u64 {
-        var arena = std.heap.ArenaAllocator.init(self.gpa);
-        defer arena.deinit();
-        const ids = try self.reg.list(arena.allocator());
-        var total: u64 = 0;
-        for (ids) |id| total += (self.quota(id) catch continue).used;
-        return total;
+    /// Re-measure every instance in one pass (walks all trees; for periodic
+    /// use). Scan failures are counted, not hidden.
+    pub fn refreshUsage(self: *Store) !UsageReport {
+        var r: UsageReport = .{};
+        var it = self.reg.iterator();
+        while (it.next()) |e| {
+            const m = e.*;
+            const used = self.measure(m.idSlice()) catch {
+                r.failed += 1;
+                continue;
+            };
+            m.storage_used = used;
+            r.total += used;
+            r.scanned += 1;
+        }
+        return r;
+    }
+
+    fn measure(self: *Store, id: []const u8) !u64 {
+        var d = try self.openInst(id);
+        defer d.close(self.io);
+        const a = try fsutil.du(self.io, self.gpa, d, "upper");
+        const b = try fsutil.du(self.io, self.gpa, d, "workspace");
+        return a.bytes + b.bytes;
     }
 
     /// Append an opaque event (group-committed). Returns its seq.
@@ -574,19 +698,43 @@ pub const Store = struct {
         if (self.opts.compact_segments != 0 and self.j.stats.segments >= self.opts.compact_segments) try self.compact();
     }
 
-    /// Rewrite the journal as one meta snapshot per instance plus the events
-    /// no instance has consumed yet.
+    /// Rewrite the journal as one meta snapshot per instance (streamed, one
+    /// record in RAM at a time), a destroy record per pending tombstone, and
+    /// the events no instance has consumed yet.
     pub fn compact(self: *Store) !void {
-        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var recs: std.ArrayList(journal.Record) = .empty;
         var keep: u64 = self.j.next_seq;
         var it = self.reg.iterator();
-        while (it.next()) |e| {
-            keep = @min(keep, e.*.event_cursor);
-            try recs.append(arena, .{ .seq = 0, .kind = .meta, .bytes = try meta.encode(arena, e.*) });
-        }
-        try self.j.compact(keep, recs.items);
+        while (it.next()) |e| keep = @min(keep, e.*.event_cursor);
+        var src: SnapSource = .{ .s = self, .it = self.reg.iterator(), .tit = self.tombstones.keyIterator() };
+        defer src.deinit();
+        try self.j.compact(keep, &src);
     }
+
+    const SnapSource = struct {
+        s: *Store,
+        it: std.StringHashMapUnmanaged(*Metadata).ValueIterator,
+        tit: std.StringHashMapUnmanaged(void).KeyIterator,
+        last: ?[]u8 = null,
+
+        fn deinit(self: *SnapSource) void {
+            if (self.last) |b| self.s.gpa.free(b);
+            self.last = null;
+        }
+
+        pub fn next(self: *SnapSource) !?journal.Record {
+            self.deinit();
+            if (self.it.next()) |e| {
+                self.last = try meta.encode(self.s.gpa, e.*);
+                return .{ .seq = 0, .kind = .meta, .bytes = self.last.? };
+            }
+            if (self.tit.next()) |k| {
+                var aw: Io.Writer.Allocating = .init(self.s.gpa);
+                errdefer aw.deinit();
+                try std.json.Stringify.value(Patch{ .id = k.* }, .{ .emit_null_optional_fields = false }, &aw.writer);
+                self.last = try aw.toOwnedSlice();
+                return .{ .seq = 0, .kind = .destroy, .bytes = self.last.? };
+            }
+            return null;
+        }
+    };
 };

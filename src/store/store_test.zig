@@ -53,7 +53,7 @@ test "lifecycle: create, run, checkpoint, evict, resume, destroy" {
     const c2 = try s.evict("agent-1", "session-v2");
     try testing.expectEqual(@as(u64, 2), c2.generation);
     try testing.expectEqual(@as(u64, 0), c2.added + c2.removed);
-    try testing.expect(c2.changed >= 1); // session.bin
+    try testing.expectEqual(@as(u64, 2), c2.session_gen); // new blob written
     const m = try s.get("agent-1");
     try testing.expectEqual(State.evicted, m.state);
 
@@ -72,10 +72,11 @@ test "lifecycle: create, run, checkpoint, evict, resume, destroy" {
     try testing.expectEqualStrings("session-v2", sess);
     try testing.expectError(error.InvalidTransition, s.resumeInstance(arena.allocator(), "agent-1"));
 
-    try s.destroy("agent-1");
+    try testing.expectError(error.InstanceRunning, s.destroy("agent-1", .{}));
+    try s.destroy("agent-1", .{ .processes_stopped = true });
     try testing.expect(!exists(s.inst, "agent-1"));
     try testing.expectError(error.NotFound, s.get("agent-1"));
-    try testing.expectError(error.NotFound, s.destroy("agent-1"));
+    try testing.expectError(error.NotFound, s.destroy("agent-1", .{}));
 }
 
 test "restart rebuilds the index from the journal" {
@@ -92,7 +93,7 @@ test "restart rebuilds the index from the journal" {
         try s.setPriority("a", 5);
         try s.transition("b", .active);
         _ = try s.evict("b", "sb");
-        try s.destroy("c");
+        try s.destroy("c", .{});
         // Plain transitions are buffered; close() syncs them.
     }
     var s = try Store.open(testing.allocator, testing.io, dd, .{});
@@ -179,11 +180,11 @@ test "destroy refuses symlinks and escapes" {
 
     var s = try Store.open(testing.allocator, io, dd, .{});
     defer s.close();
-    try testing.expectError(error.InvalidId, s.destroy("../outside"));
-    try testing.expectError(error.InvalidId, s.destroy("a/b"));
-    try testing.expectError(error.InvalidId, s.destroy(""));
+    try testing.expectError(error.InvalidId, s.destroy("../outside", .{}));
+    try testing.expectError(error.InvalidId, s.destroy("a/b", .{}));
+    try testing.expectError(error.InvalidId, s.destroy("", .{}));
     try s.inst.symLink(io, od, "evil", .{});
-    try testing.expectError(error.PathEscape, s.destroy("evil"));
+    try testing.expectError(error.PathEscape, s.destroy("evil", .{}));
     try testing.expectError(error.PathEscape, s.checkpoint("evil", null, null) catch |e| switch (e) {
         error.NotFound => error.PathEscape, // not in the index: also refused
         else => e,
@@ -191,7 +192,7 @@ test "destroy refuses symlinks and escapes" {
     // A symlink inside an instance is removed, not followed.
     _ = try s.create(mk("box"));
     try s.inst.symLink(io, od, "box/workspace/link", .{});
-    try s.destroy("box");
+    try s.destroy("box", .{});
     try testing.expect(exists(o, "precious"));
 }
 
@@ -221,7 +222,7 @@ test "storage quota per instance and host" {
     const q2 = try s.quota("q2");
     try testing.expect(q2.host_over); // 300 KiB+ across both
     try testing.expect(!q2.over); // q2 storage_max 1 MiB
-    try testing.expect(try s.refreshUsage() >= 300 * 1024);
+    try testing.expect((try s.refreshUsage()).total >= 300 * 1024);
 }
 
 test "compaction keeps state and unconsumed events" {
