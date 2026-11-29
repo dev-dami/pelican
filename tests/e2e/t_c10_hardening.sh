@@ -37,7 +37,7 @@ R="$T/back\\tslash"
 sh "$I" --prefix "$R" --no-systemd >"$T/log" 2>&1 || fail "backslash prefix: install"
 sh "$I" --prefix "$R" --uninstall --purge >"$T/log" 2>&1 || fail "backslash prefix: uninstall refused its own record"
 [[ -z "$(left "$R")" ]] || fail "backslash prefix: purge left: $(left "$R")"
-rmdir "$R"
+rm -rf "$R"
 
 # ---- TMPDIR: an untrusted base is ignored, a trusted one is used ----
 mkdir -m 0777 "$T/opentmp"

@@ -255,10 +255,17 @@ load_state() {
 	PARSED=$WORK/state.parsed
 	# The \001 sentinel line catches an unterminated last line: it merges into
 	# that line, which then holds a control character.
-	if ! { cat "$snap"; printf '\001end\n'; } | KNOWN="$BINDIR$NL$CONFDIR$NL$DATADIR$NL$UNITDIR${AAFILE:+$NL$(dirname "$AAFILE")}" awk \
-		-v bin="$BIN" -v conf="$CONF" -v unit="$UNIT" -v aa="$AAFILE" \
-		-v staged="$STAGED" -v prefix="$PREFIX" -v mode="$MODE" \
-		-v home="${HOME:-}" -v cfg="${cfg:-}" -v dat="${dat:-}" '
+	# Paths reach awk through ENVIRON: awk -v would turn backslashes in them
+	# into escape sequences.
+	if ! { cat "$snap"; printf '\001end\n'; } | KNOWN="$BINDIR$NL$CONFDIR$NL$DATADIR$NL$UNITDIR${AAFILE:+$NL$(dirname "$AAFILE")}" \
+		P_BIN="$BIN" P_CONF="$CONF" P_UNIT="$UNIT" P_AA="$AAFILE" \
+		P_STAGED="$STAGED" P_PREFIX="$PREFIX" P_MODE="$MODE" \
+		P_HOME="${HOME:-}" P_CFG="${cfg:-}" P_DAT="${dat:-}" awk '
+		BEGIN {
+			bin = ENVIRON["P_BIN"]; conf = ENVIRON["P_CONF"]; unit = ENVIRON["P_UNIT"]; aa = ENVIRON["P_AA"]
+			staged = ENVIRON["P_STAGED"]; prefix = ENVIRON["P_PREFIX"]; mode = ENVIRON["P_MODE"]
+			home = ENVIRON["P_HOME"]; cfg = ENVIRON["P_CFG"]; dat = ENVIRON["P_DAT"]
+		}
 		function bad(why) { printf "refusing install record: line %d: %s\n", NR, why > "/dev/stderr"; failed = 1; exit 1 }
 		function under(p, d) { return d != "" && substr(p "/", 1, length(d) + 1) == d "/" }
 		function okdir(p,   i, n, k, known) {
@@ -299,7 +306,7 @@ load_state() {
 state_get() { # state_get KEY -> values, one per line
 	load_state
 	[ -n "$PARSED" ] || return 0
-	awk -v k="$1" 'substr($0, 1, length(k) + 1) == k " " { print substr($0, length(k) + 2) }' "$PARSED"
+	K="$1" awk 'BEGIN { k = ENVIRON["K"] } substr($0, 1, length(k) + 1) == k " " { print substr($0, length(k) + 2) }' "$PARSED"
 }
 
 have_systemd_system() { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; }
@@ -356,7 +363,8 @@ rm_recorded() {
 # table cannot be read: the caller then fails closed.
 mounts_at_or_below() {
 	[ -r /proc/self/mountinfo ] || return 2
-	awk -v p="$1" '
+	MNT_P="$1" awk '
+		BEGIN { p = ENVIRON["MNT_P"] }
 		function unesc(s,   o, i, c, d) {
 			o = ""
 			for (i = 1; i <= length(s); i++) {
