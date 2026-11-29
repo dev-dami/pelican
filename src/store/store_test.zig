@@ -613,3 +613,31 @@ test "h-c4: a legacy checkpoint record without a keep cursor retains every event
     try s.j.replay(0, &c);
     try testing.expectEqual(@as(u32, 3), c.n);
 }
+
+test "h-c4: quota scan is bounded; a dir-only tree hits the inode budget" {
+    var td: TestDir = .{};
+    const dd = try td.make("qscan");
+    defer td.remove();
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{ .inode_max = 5 });
+        defer s.close();
+        _ = try s.create(mk("q"));
+        var d = try s.inst.openDir(testing.io, "q", .{});
+        defer d.close(testing.io);
+        for (0..20) |i| {
+            var nb: [32]u8 = undefined;
+            try d.createDirPath(testing.io, try std.fmt.bufPrint(&nb, "workspace/d{d}", .{i}));
+        }
+        const q = try s.quota("q");
+        try testing.expect(q.files_over);
+        // The walk stopped one entry past the budget, not at 20.
+        try testing.expectEqual(@as(u64, 6), q.files);
+        try testing.expectError(error.QuotaExceeded, s.checkQuota("q"));
+    }
+    // Inode budget off: the scan cap fails loudly instead of walking on.
+    var s = try Store.open(testing.allocator, testing.io, dd, .{ .inode_max = 0, .scan_max_entries = 8 });
+    defer s.close();
+    try testing.expectError(error.TooManyFiles, s.quota("q"));
+    const r = try s.refreshUsage();
+    try testing.expectEqual(@as(u32, 1), r.failed);
+}
