@@ -1,6 +1,13 @@
 //! Bounded multi-producer single-consumer ring (Vyukov's bounded queue with
 //! per-cell sequence numbers). Producers on any thread call `tryPush`; one
-//! consumer thread calls `tryPop`. Never blocks, never grows.
+//! consumer thread calls `tryPop`. Never blocks a caller, never grows.
+//!
+//! Progress: this is NOT lock-free in the strict sense. A producer reserves a
+//! slot (CAS on `tail`) and then publishes it; if it is preempted between the
+//! two, the consumer stalls at that slot (`tryPop` returns null) until it
+//! publishes, even when later slots are already filled. Callers must treat
+//! "null" as "nothing ready now", not "empty", and rely on the producer's
+//! wakeup after publishing. Cursors wrap modulo 2^usize (`+%`).
 const std = @import("std");
 
 pub fn MpscQueue(comptime T: type) type {
@@ -24,6 +31,19 @@ pub fn MpscQueue(comptime T: type) type {
             const cells = try gpa.alloc(Cell, cap);
             for (cells, 0..) |*c, i| c.* = .{ .seq = .init(i), .value = undefined };
             return .{ .cells = cells, .mask = cap - 1 };
+        }
+
+        /// Test hook: start both cursors at `start` (e.g. near rollover).
+        pub fn initAt(gpa: std.mem.Allocator, cap_hint: usize, start: usize) error{OutOfMemory}!Self {
+            var self = try init(gpa, cap_hint);
+            var k: usize = 0;
+            while (k < self.cells.len) : (k += 1) {
+                const pos = start +% k;
+                self.cells[pos & self.mask].seq = .init(pos);
+            }
+            self.tail = .init(start);
+            self.head = .init(start);
+            return self;
         }
 
         pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
@@ -50,12 +70,12 @@ pub fn MpscQueue(comptime T: type) type {
                 const seq = cell.seq.load(.acquire);
                 const dif = @as(isize, @bitCast(seq -% pos));
                 if (dif == 0) {
-                    if (self.tail.cmpxchgWeak(pos, pos + 1, .monotonic, .monotonic)) |cur| {
+                    if (self.tail.cmpxchgWeak(pos, pos +% 1, .monotonic, .monotonic)) |cur| {
                         pos = cur;
                         continue;
                     }
                     cell.value = value;
-                    cell.seq.store(pos + 1, .release);
+                    cell.seq.store(pos +% 1, .release);
                     return true;
                 } else if (dif < 0) {
                     return false;
@@ -70,11 +90,11 @@ pub fn MpscQueue(comptime T: type) type {
             const pos = self.head.load(.monotonic);
             const cell = &self.cells[pos & self.mask];
             const seq = cell.seq.load(.acquire);
-            const dif = @as(isize, @bitCast(seq -% (pos + 1)));
+            const dif = @as(isize, @bitCast(seq -% (pos +% 1)));
             if (dif < 0) return null;
             const v = cell.value;
-            cell.seq.store(pos + self.mask + 1, .release);
-            self.head.store(pos + 1, .release);
+            cell.seq.store(pos +% self.mask +% 1, .release);
+            self.head.store(pos +% 1, .release);
             return v;
         }
     };
@@ -92,6 +112,30 @@ test "mpsc: fifo, full, wraparound" {
         for (0..4) |i| try std.testing.expectEqual(round * 10 + @as(u32, @intCast(i)), q.tryPop().?);
         try std.testing.expectEqual(@as(?u32, null), q.tryPop());
     }
+}
+
+test "mpsc: cursors wrap past maxInt(usize)" {
+    const start = std.math.maxInt(usize) - 5;
+    var q = try MpscQueue(u32).initAt(std.testing.allocator, 4, start);
+    defer q.deinit(std.testing.allocator);
+    var next: u32 = 0;
+    var expect: u32 = 0;
+    for (0..8) |_| {
+        for (0..3) |_| {
+            try std.testing.expect(q.tryPush(next));
+            next += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 3), q.len());
+        for (0..3) |_| {
+            try std.testing.expectEqual(expect, q.tryPop().?);
+            expect += 1;
+        }
+        try std.testing.expectEqual(@as(?u32, null), q.tryPop());
+    }
+    // Full detection still works across the wrap.
+    for (0..4) |_| try std.testing.expect(q.tryPush(1));
+    try std.testing.expect(!q.tryPush(1));
+    try std.testing.expect(q.head.load(.monotonic) < start);
 }
 
 test "mpsc: concurrent producers lose nothing" {
