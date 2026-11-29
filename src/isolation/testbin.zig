@@ -7,12 +7,18 @@
 //!
 //!   c3h run   [opts] -- argv...        launch, wait, exit with child's code
 //!   c3h enter [opts] --exec a --exec b -- instance-argv...
-//!                                      launch instance, exec a b in it, kill
-//!   c3h probe connect IP PORT | open PATH | write PATH | syscall NAME
+//!                                      launch instance, exec a b in it
+//!                                      (instance policy only), kill
+//!   c3h probe connect IP PORT | udp | open PATH | write PATH | chmod PATH
+//!             | syscall NAME
 //!
 //! opts: --rung full|light|limits_only --lower D (repeat) --upper D --work D
 //!       --ws D --tmp D --ro P (repeat) --cgroup D --uid N --gid N
 //!       --hostname H --cwd D --env K=V (repeat) --nofile N
+//!       --refuse-ns net|pid|user  (test hook: pretend the kernel refused it)
+//!       --enter-fault             (test hook: enter helper dies after clone)
+//! `run`/`enter` print "c3h: reduced missing=..." on stderr when a light
+//! launch did not get every namespace.
 const std = @import("std");
 const linux = std.os.linux;
 const iso = @import("isolation/root.zig");
@@ -73,6 +79,18 @@ pub fn main(init: std.process.Init) !u8 {
             try env.append(a, v);
         } else if (std.mem.eql(u8, o, "--exec")) {
             try exec_argv.append(a, v);
+        } else if (std.mem.eql(u8, o, "--refuse-ns")) {
+            iso.test_hooks.refuse_ns |= if (std.mem.eql(u8, v, "net"))
+                linux.CLONE.NEWNET
+            else if (std.mem.eql(u8, v, "pid"))
+                linux.CLONE.NEWPID
+            else if (std.mem.eql(u8, v, "user"))
+                linux.CLONE.NEWUSER
+            else
+                die("bad --refuse-ns {s}", .{v});
+        } else if (std.mem.eql(u8, o, "--enter-fault")) {
+            i -= 1; // no value
+            iso.test_hooks.enter_helper_dies = true;
         } else if (std.mem.eql(u8, o, "--nofile")) {
             const n = try std.fmt.parseInt(u64, v, 10);
             try rl.append(a, .{ .resource = .NOFILE, .soft = n, .hard = n });
@@ -89,15 +107,23 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("c3h: launch failed: {s}: {s}\n", .{ @errorName(e), diag.message() });
         return 3;
     };
+    if (c.reduced.missing.any()) {
+        const m = c.reduced.missing;
+        std.debug.print("c3h: reduced missing={s}{s}{s}{s}{s} inet_seccomp={d} signal_scope={d}\n", .{
+            if (m.user) "user," else "", if (m.pid) "pid," else "", if (m.net) "net," else "",
+            if (m.ipc) "ipc," else "",   if (m.uts) "uts," else "", @intFromBool(c.reduced.inet_seccomp),
+            @intFromBool(c.reduced.signal_scope),
+        });
+    }
     if (std.mem.eql(u8, cmd, "run")) return @truncate(try iso.wait(c));
     if (!std.mem.eql(u8, cmd, "enter")) die("unknown command {s}", .{cmd});
 
-    // Give the instance a moment to become pid 1 of its namespaces.
+    // Give the instance a moment to settle.
     var ts: linux.timespec = .{ .sec = 0, .nsec = 200 * std.time.ns_per_ms };
     _ = linux.nanosleep(&ts, null);
-    var es = spec;
-    es.argv = exec_argv.items;
-    const e = iso.enterWith(a, c, es) catch |err| {
+    // Only argv/env/cwd: rung, cgroup, rlimits, uid, Landlock and seccomp
+    // must come from the instance's launch policy.
+    const e = iso.enterWith(a, c, .{ .argv = exec_argv.items, .env = env.items, .cwd = spec.cwd, .diag = &diag }) catch |err| {
         std.debug.print("c3h: enter failed: {s}: {s}\n", .{ @errorName(err), diag.message() });
         iso.kill(c) catch {};
         _ = iso.wait(c) catch {};
@@ -110,7 +136,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn probe(args: []const []const u8) u8 {
-    if (args.len < 2) die("probe what?", .{});
+    if (args.len < 1) die("probe what?", .{});
     const what = args[0];
     if (std.mem.eql(u8, what, "connect")) {
         if (args.len < 3) die("probe connect IP PORT", .{});
@@ -121,6 +147,11 @@ fn probe(args: []const []const u8) u8 {
         const rc = linux.connect(@intCast(s), @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
         return report("connect", linux.errno(rc));
     }
+    if (std.mem.eql(u8, what, "udp")) {
+        const s = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        return report("udp socket", linux.errno(s));
+    }
+    if (args.len < 2) die("probe {s} needs an argument", .{what});
     var buf: [4096]u8 = undefined;
     const path = std.fmt.bufPrintZ(&buf, "{s}", .{args[1]}) catch die("path too long", .{});
     if (std.mem.eql(u8, what, "open")) {
@@ -128,6 +159,9 @@ fn probe(args: []const []const u8) u8 {
     }
     if (std.mem.eql(u8, what, "write")) {
         return report("write", linux.errno(linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644)));
+    }
+    if (std.mem.eql(u8, what, "chmod")) {
+        return report("chmod", linux.errno(linux.fchmodat(linux.AT.FDCWD, path, 0o777)));
     }
     if (std.mem.eql(u8, what, "syscall")) {
         if (std.mem.eql(u8, args[1], "keyctl")) return report("keyctl", linux.errno(linux.syscall1(.keyctl, 0)));
