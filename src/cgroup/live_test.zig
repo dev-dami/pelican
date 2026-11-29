@@ -9,6 +9,8 @@ const cg = @import("root.zig");
 
 const test_root = "/sys/fs/cgroup/pelican-test-c2";
 const MiB = 1024 * 1024;
+const lock_ex = 2; // flock LOCK_EX
+const lock_un = 8; // flock LOCK_UN
 
 fn rootOrSkip() !cg.Base {
     if (linux.geteuid() != 0) return error.SkipZigTest;
@@ -187,6 +189,65 @@ test "live root: PSI trigger fires under memory.high pressure" {
     try cg.removeWait(g, 5000);
     _ = try child.wait(io);
     child.id = null;
+}
+
+test "live root: a bad field leaves every limit untouched" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    const g = try t.createInstance(a, "atomic");
+    try cg.applyLimits(g, .{ .memory_max = 64 * MiB, .memory_high = 48 * MiB, .pids_max = 10 });
+    try std.testing.expectError(error.InvalidArgument, cg.applyLimits(g, .{ .memory_max = 32 * MiB, .memory_high = 16 * MiB, .pids_max = 5, .cpu_weight = 0 }));
+    try expectFile(g.path, "memory.max", "67108864");
+    try expectFile(g.path, "memory.high", "50331648");
+    try expectFile(g.path, "pids.max", "10");
+}
+
+test "live root: updates to one group are serialised (flock on the group dir)" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    const g = try t.createInstance(a, "serial");
+    const dfd: i32 = @intCast(linux.open(@ptrCast((try a.dupeZ(u8, g.path)).ptr), .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0));
+    defer _ = linux.close(dfd);
+    try std.testing.expect(linux.errno(linux.flock(dfd, lock_ex)) == .SUCCESS);
+    const T = struct {
+        fn run(gg: cg.Group, res: *?anyerror) void {
+            cg.applyLimits(gg, .{ .pids_max = 7 }) catch |e| {
+                res.* = e;
+            };
+        }
+    };
+    var res: ?anyerror = null;
+    const th = try std.Thread.spawn(.{}, T.run, .{ g, &res });
+    cg.fs.sleepMs(200);
+    // Still blocked behind our lock.
+    try expectFile(g.path, "pids.max", "max");
+    _ = linux.flock(dfd, lock_un);
+    th.join();
+    try std.testing.expect(res == null);
+    try expectFile(g.path, "pids.max", "7");
+}
+
+test "live root: soft update defers lowering memory.max" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    const g = try t.createInstance(a, "soft");
+    try cg.applyLimits(g, .{ .memory_max = 64 * MiB });
+    const r = try cg.applyLimitsSoft(g, .{ .memory_max = 32 * MiB });
+    try std.testing.expect(r.memory_max_deferred);
+    try expectFile(g.path, "memory.max", "67108864");
+    try expectFile(g.path, "memory.high", "33554432");
 }
 
 test "live root: bad input is an error, not a panic" {

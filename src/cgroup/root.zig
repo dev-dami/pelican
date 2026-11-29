@@ -272,30 +272,148 @@ pub fn setLimits(io: std.Io, g: Group, limits: Limits) Error!void {
     try applyLimits(g, limits);
 }
 
-pub fn applyLimits(g: Group, limits: Limits) Error!void {
-    var b: [128]u8 = undefined;
+/// What an update did not apply (only set by `applyLimitsSoft`).
+pub const Applied = struct {
+    /// A lower memory.max was not written; memory.high was capped to it
+    /// instead. The caller (governor) decides later whether to write max.
+    memory_max_deferred: bool = false,
+};
+
+pub const ApplyMode = enum {
+    /// Write everything, including a lower memory.max.
+    full,
+    /// Never lower memory.max: cap memory.high instead and report it.
+    soft,
+};
+
+pub const max_io_rules = 16;
+
+const Op = struct {
+    file: []const u8,
+    buf: [128]u8 = undefined,
+    len: usize = 0,
+    /// ENOENT on this file is fine (memory.swap.max without swap accounting).
+    optional: bool = false,
+
+    pub fn value(op: *const Op) []const u8 {
+        return op.buf[0..op.len];
+    }
+};
+
+/// Every write an update will make, validated and formatted, in the order
+/// it will be made.
+pub const Plan = struct {
+    ops: [8 + max_io_rules]Op = undefined,
+    n: usize = 0,
+    applied: Applied = .{},
+
+    fn add(p: *Plan, file: []const u8, comptime fmt: []const u8, args: anytype) void {
+        var op: Op = .{ .file = file };
+        op.len = (std.fmt.bufPrint(&op.buf, fmt, args) catch unreachable).len;
+        p.ops[p.n] = op;
+        p.n += 1;
+    }
+    fn addMax(p: *Plan, file: []const u8, v: ?u64) void {
+        if (v) |x| p.add(file, "{d}", .{x}) else p.add(file, "max", .{});
+    }
+};
+
+/// a < b where null means "max".
+fn lessMax(a: ?u64, b: ?u64) bool {
+    const x = a orelse return false;
+    const y = b orelse return true;
+    return x < y;
+}
+
+/// Build the write plan for `limits` on `g`. Pure, no I/O; every field is
+/// validated here, before anything is written. `cur_max` is the group's
+/// current memory.max (null = "max"). Order:
+///  - lowering memory.max: memory.high first, then memory.max, so the soft
+///    limit throttles before the hard limit can reclaim or OOM-kill;
+///  - raising: memory.max first, then memory.high.
+pub fn planLimits(g: Group, limits: Limits, cur_max: ?u64, mode: ApplyMode) Error!Plan {
+    var p: Plan = .{};
+    var cpu_buf: [64]u8 = undefined;
+    const cpu_line = try fmtCpuMax(&cpu_buf, limits.cpu, limits.cpu_period_us);
+    const weight = limits.cpu_weight orelse 100;
+    if (weight < 1 or weight > 10000) return error.InvalidArgument;
+    if (limits.io_max.len > max_io_rules) return error.InvalidArgument;
+
     if (g.ctl.memory) {
-        // Lower high before max, so shrinking never trips max < high.
-        try writeE(g.path, "memory.high", fmtMax(&b, limits.memory_high));
-        try writeE(g.path, "memory.max", fmtMax(&b, limits.memory_max));
-        try writeE(g.path, "memory.low", fmtNum(&b, limits.memory_low orelse 0));
-        fs.write(g.path, "memory.swap.max", fmtMax(&b, limits.swap_max)) catch |e| switch (e) {
-            error.NotFound => {}, // no swap accounting
+        const lowering = lessMax(limits.memory_max, cur_max);
+        if (lowering and mode == .soft) {
+            const high = if (lessMax(limits.memory_max, limits.memory_high)) limits.memory_max else limits.memory_high;
+            p.addMax("memory.high", high);
+            p.applied.memory_max_deferred = true;
+        } else if (lowering) {
+            p.addMax("memory.high", limits.memory_high);
+            p.addMax("memory.max", limits.memory_max);
+        } else {
+            p.addMax("memory.max", limits.memory_max);
+            p.addMax("memory.high", limits.memory_high);
+        }
+        p.add("memory.low", "{d}", .{limits.memory_low orelse 0});
+        p.addMax("memory.swap.max", limits.swap_max);
+        p.ops[p.n - 1].optional = true;
+    }
+    if (g.ctl.cpu) {
+        p.add("cpu.weight", "{d}", .{weight});
+        p.add("cpu.max", "{s}", .{cpu_line});
+    }
+    if (g.ctl.pids) p.addMax("pids.max", if (limits.pids_max) |x| @as(u64, x) else null);
+    if (g.ctl.io) for (limits.io_max) |r| {
+        var b: [128]u8 = undefined;
+        p.add("io.max", "{s}", .{fmtIoMax(&b, r)});
+    };
+    return p;
+}
+
+/// Apply `limits` to `g`: validate every field first (a bad field writes
+/// nothing), then write in a safe order (see `planLimits`). Updates to one
+/// group are serialised with flock(2) on the group directory, across
+/// threads and processes.
+///
+/// Warning: a memory.max below current usage makes the kernel reclaim
+/// synchronously inside this call and, if it cannot free enough, OOM-kill
+/// in the group. `applyLimitsSoft` is the non-blocking alternative.
+pub fn applyLimits(g: Group, limits: Limits) Error!void {
+    _ = try applyMode(g, limits, .full);
+}
+
+/// Like `applyLimits` but never lowers memory.max: it caps memory.high at
+/// the new max instead (throttle and reclaim, never OOM) and reports
+/// `memory_max_deferred`, leaving the governor to write max later.
+/// A memory.high write may still reclaim briefly inside the call.
+pub fn applyLimitsSoft(g: Group, limits: Limits) Error!Applied {
+    return applyMode(g, limits, .soft);
+}
+
+const lock_ex = 2;
+const lock_un = 8;
+
+fn applyMode(g: Group, limits: Limits, mode: ApplyMode) Error!Applied {
+    const lock = try fsE(fs.openAt(g.path, "", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }));
+    defer fs.close(lock);
+    while (true) {
+        const e = linux.errno(linux.flock(lock, lock_ex));
+        if (e == .SUCCESS) break;
+        if (e != .INTR) return fs.mapErrno(e);
+    }
+    defer _ = linux.flock(lock, lock_un);
+
+    var cur: ?u64 = null;
+    if (g.ctl.memory) {
+        var b: [64]u8 = undefined;
+        cur = try parse.maxOrNum(try readE(g.path, "memory.max", &b));
+    }
+    const plan = try planLimits(g, limits, cur, mode);
+    for (plan.ops[0..plan.n]) |*op| {
+        fs.write(g.path, op.file, op.value()) catch |e| switch (e) {
+            error.NotFound => if (!op.optional) return e,
             else => return e,
         };
     }
-    if (g.ctl.cpu) {
-        const w = limits.cpu_weight orelse 100;
-        if (w < 1 or w > 10000) return error.InvalidArgument;
-        try writeE(g.path, "cpu.weight", fmtNum(&b, w));
-        try writeE(g.path, "cpu.max", try fmtCpuMax(&b, limits.cpu, limits.cpu_period_us));
-    }
-    if (g.ctl.pids) {
-        try writeE(g.path, "pids.max", fmtMax(&b, if (limits.pids_max) |p| @as(u64, p) else null));
-    }
-    if (g.ctl.io) {
-        for (limits.io_max) |r| try writeE(g.path, "io.max", fmtIoMax(&b, r));
-    }
+    return plan.applied;
 }
 
 fn fmtNum(b: []u8, v: u64) []const u8 {
@@ -648,6 +766,35 @@ test "waitTrigger on a dead fd is an error, not 'no event'" {
     _ = linux.close(fds[1]);
     // POLLNVAL.
     try std.testing.expectError(error.InvalidArgument, waitTrigger(fds[0], 10));
+}
+
+test "memory write order: lowering writes high first, raising writes max first" {
+    const lower = try planLimits(.{ .path = "/x" }, .{ .memory_max = 32 * 1024 * 1024, .memory_high = 16 * 1024 * 1024 }, 64 * 1024 * 1024, .full);
+    try std.testing.expectEqualStrings("memory.high", lower.ops[0].file);
+    try std.testing.expectEqualStrings("memory.max", lower.ops[1].file);
+    const raise = try planLimits(.{ .path = "/x" }, .{ .memory_max = 128 * 1024 * 1024, .memory_high = 96 * 1024 * 1024 }, 64 * 1024 * 1024, .full);
+    try std.testing.expectEqualStrings("memory.max", raise.ops[0].file);
+    try std.testing.expectEqualStrings("memory.high", raise.ops[1].file);
+    try std.testing.expectEqualStrings("134217728", raise.ops[0].value());
+    // From "max" (null) to a number is a lowering.
+    const from_max = try planLimits(.{ .path = "/x" }, .{ .memory_max = 1 << 20 }, null, .full);
+    try std.testing.expectEqualStrings("memory.high", from_max.ops[0].file);
+}
+
+test "soft plan defers a memory.max lowering and caps high instead" {
+    const p = try planLimits(.{ .path = "/x" }, .{ .memory_max = 32 * 1024 * 1024 }, 64 * 1024 * 1024, .soft);
+    try std.testing.expect(p.applied.memory_max_deferred);
+    try std.testing.expectEqualStrings("memory.high", p.ops[0].file);
+    try std.testing.expectEqualStrings("33554432", p.ops[0].value());
+    for (p.ops[0..p.n]) |op| try std.testing.expect(!std.mem.eql(u8, op.file, "memory.max"));
+    // Raising is never deferred.
+    const r = try planLimits(.{ .path = "/x" }, .{ .memory_max = 128 * 1024 * 1024 }, 64 * 1024 * 1024, .soft);
+    try std.testing.expect(!r.applied.memory_max_deferred);
+}
+
+test "plan validates every field before anything is written" {
+    try std.testing.expectError(error.InvalidArgument, planLimits(.{ .path = "/x" }, .{ .memory_max = 1 << 20, .cpu_weight = 0 }, null, .full));
+    try std.testing.expectError(error.InvalidArgument, planLimits(.{ .path = "/x" }, .{ .memory_max = 1 << 20, .cpu = -1 }, null, .full));
 }
 
 test "io.max line" {
