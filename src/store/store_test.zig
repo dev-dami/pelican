@@ -255,3 +255,143 @@ test "compaction keeps state and unconsumed events" {
     try s.j.replay(0, &ev);
     try testing.expectEqual(@as(u32, 1), ev.n); // ev1 consumed and dropped
 }
+
+test "a committed destroy is not undone by adoption after a crash" {
+    var td: TestDir = .{};
+    const dd = try td.make("tomb");
+    defer td.remove();
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("gone"));
+        _ = try s.create(mk("stay"));
+        // Crash after the durable destroy record, before the rename-away.
+        s.faults.point = .destroy_rename;
+        try testing.expectError(error.InjectedFault, s.destroy("gone", .{}));
+        try testing.expect(exists(s.inst, "gone/meta.json"));
+    }
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    try testing.expectError(error.NotFound, s.get("gone"));
+    try testing.expect(!exists(s.inst, "gone"));
+    try testing.expectEqual(@as(u32, 1), s.repair.half_destroyed);
+    try testing.expectEqual(@as(u32, 0), s.repair.from_meta);
+    try testing.expectEqual(@as(u32, 1), s.count());
+    // Re-creating the id later is a fresh instance, not a ghost.
+    _ = try s.create(mk("gone"));
+    s.close();
+    s = try Store.open(testing.allocator, testing.io, dd, .{});
+    try testing.expectEqual(@as(u32, 2), s.count());
+    try testing.expectEqual(RepairStats{}, s.repair);
+}
+
+test "checkpoint: a crash at every write point leaves old or new, never a mix" {
+    const points = [_]@import("fsutil.zig").Fault{ .ckpt_session, .ckpt_manifest, .ckpt_delta, .ckpt_dirsync, .ckpt_commit, .ckpt_gc, .ckpt_journal };
+    // Points after the checkpoint.json commit must expose the new gen.
+    const committed = [_]bool{ false, false, false, false, false, true, true };
+    for (points, committed) |p, is_new| {
+        var td: TestDir = .{};
+        const dd = try td.make("ckcrash");
+        defer td.remove();
+        {
+            var s = try Store.open(testing.allocator, testing.io, dd, .{});
+            defer s.close();
+            _ = try s.create(mk("k"));
+            try s.transition("k", .active);
+            try s.inst.writeFile(testing.io, .{ .sub_path = "k/workspace/a", .data = "1" });
+            _ = try s.checkpoint("k", "session-old", 5);
+            try s.inst.writeFile(testing.io, .{ .sub_path = "k/workspace/b", .data = "2" });
+            s.faults.point = p;
+            try testing.expectError(error.InjectedFault, s.evict("k", "session-new"));
+            s.faults.point = .none;
+        }
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        const m = try s.get("k");
+        // The evict transition never happened.
+        try testing.expectEqual(State.active, m.state);
+        try s.transition("k", .idle);
+        _ = try s.evict("k", null); // null keeps whatever session is committed
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const r = try s.resumeInstance(arena.allocator(), "k");
+        const sess = try s.readSession(testing.allocator, "k");
+        defer testing.allocator.free(sess);
+        try testing.expectEqualStrings(if (is_new) "session-new" else "session-old", sess);
+        try testing.expect(r.has_session);
+        try testing.expect(std.mem.endsWith(u8, r.session_file, if (is_new) "/session.2" else "/session.1"));
+        try testing.expectEqual(@as(u64, if (is_new) 3 else 2), r.checkpoint_gen);
+        try testing.expectEqual(@as(u64, 5), r.event_cursor);
+        // Journal and checkpoint.json agree after a restart.
+        s.close();
+        s = try Store.open(testing.allocator, testing.io, dd, .{});
+        try testing.expectEqual(r.checkpoint_gen, (try s.get("k")).checkpoint_gen);
+    }
+}
+
+test "resume falls back to the previous checkpoint when the newest blob is damaged" {
+    var td: TestDir = .{};
+    const dd = try td.make("ckfall");
+    defer td.remove();
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    _ = try s.create(mk("f"));
+    try s.transition("f", .active);
+    _ = try s.checkpoint("f", "good", 3);
+    _ = try s.evict("f", "newer");
+    try s.inst.writeFile(testing.io, .{ .sub_path = "f/session.2", .data = "XXXXX" });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const r = try s.resumeInstance(arena.allocator(), "f");
+    try testing.expectEqual(@as(u64, 1), r.checkpoint_gen);
+    try testing.expectEqual(@as(u64, 3), r.event_cursor);
+    const sess = try s.readSession(testing.allocator, "f");
+    defer testing.allocator.free(sess);
+    try testing.expectEqualStrings("good", sess);
+}
+
+test "refreshUsage reports scan failures" {
+    var td: TestDir = .{};
+    const dd = try td.make("usage");
+    defer td.remove();
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    _ = try s.create(mk("u1"));
+    _ = try s.create(mk("u2"));
+    try s.inst.writeFile(testing.io, .{ .sub_path = "u1/upper/f", .data = "x" ** 5000 });
+    // u2's upper replaced by a symlink: the scan refuses it.
+    try s.inst.deleteDir(testing.io, "u2/upper");
+    try s.inst.symLink(testing.io, "/etc", "u2/upper", .{});
+    const r = try s.refreshUsage();
+    try testing.expectEqual(@as(u32, 1), r.scanned);
+    try testing.expectEqual(@as(u32, 1), r.failed);
+    try testing.expect(r.total >= 5000);
+}
+
+test "store journal stays bounded: compaction with many retained events reopens" {
+    var td: TestDir = .{};
+    const dd = try td.make("bigc");
+    defer td.remove();
+    const opts: store.Options = .{ .journal = .{ .segment_max = 4096, .sync_bytes = 1024 }, .compact_segments = 0 };
+    var payload: [300]u8 = @splat('p');
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, opts);
+        defer s.close();
+        _ = try s.create(mk("e1"));
+        for (0..100) |_| _ = try s.appendEvent(&payload); // ~32 KiB, 8+ segments
+        try s.compact();
+        try testing.expect(s.j.gens.items.len > 3);
+    }
+    var s = try Store.open(testing.allocator, testing.io, dd, opts);
+    defer s.close();
+    try testing.expectEqual(@as(u32, 1), s.count());
+    const Ev = struct {
+        n: u32 = 0,
+        pub fn onRecord(self: *@This(), r: journal.Record) void {
+            if (r.kind == .event) self.n += 1;
+        }
+    };
+    var ev: Ev = .{};
+    try s.j.replay(0, &ev);
+    try testing.expectEqual(@as(u32, 100), ev.n);
+}
