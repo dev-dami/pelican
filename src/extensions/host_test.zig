@@ -284,3 +284,62 @@ test "loadAll reads extensions.d; reload keeps the old set on a bad config" {
     try std.testing.expectEqual(.ready, h.exts.items[0].state);
     _ = a;
 }
+
+test "root: runs as uid 65534 inside its own cgroup with memory.max" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init("cg");
+    defer fx.deinit();
+    var pb: [128]u8 = undefined;
+    const parent = try std.fmt.bufPrintZ(&pb, "/sys/fs/cgroup/pelican-test-c9-{d}", .{linux.getpid()});
+    if (linux.errno(linux.mkdir(parent, 0o755)) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.rmdir(parent);
+    {
+        var sb: [160]u8 = undefined;
+        const sc = try std.fmt.bufPrintZ(&sb, "{s}/cgroup.subtree_control", .{parent});
+        const fd = linux.open(sc, .{ .ACCMODE = .WRONLY }, 0);
+        if (linux.errno(fd) == .SUCCESS) {
+            _ = linux.write(@intCast(fd), "+memory +pids", 13);
+            _ = linux.close(@intCast(fd));
+        }
+    }
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var h = Host.init(std.testing.allocator, .{ .log = &fx.log_buf.writer, .cgroup_parent = parent });
+    defer h.deinit();
+    var c = try fx.cfg(a, "fake", "", 2000);
+    c.memory_max = 64 << 20;
+    try h.load(.{ .extensions = &.{c} });
+    try std.testing.expectEqual(.ready, h.exts.items[0].state);
+    const pid = h.exts.items[0].child.?.pid;
+
+    var buf: [128]u8 = undefined;
+    var sbuf: [4096]u8 = undefined;
+    const status = readRaw(try std.fmt.bufPrint(&buf, "/proc/{d}/status", .{pid}), &sbuf);
+    try std.testing.expect(std.mem.indexOf(u8, status, "Uid:\t65534\t65534\t65534") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status, "NoNewPrivs:\t1") != null);
+    var cbuf: [1024]u8 = undefined;
+    const cg = readRaw(try std.fmt.bufPrint(&buf, "/proc/{d}/cgroup", .{pid}), &cbuf);
+    try std.testing.expect(std.mem.indexOf(u8, cg, "/ext-fake") != null);
+    var mbuf: [64]u8 = undefined;
+    const mm = readRaw(try std.fmt.bufPrint(&buf, "{s}/ext-fake/memory.max", .{parent}), &mbuf);
+    try std.testing.expectEqualStrings("67108864\n", mm);
+    try h.unload("fake"); // removes ext-fake so the parent rmdir succeeds
+}
+
+/// Read a /proc or cgroupfs file (size 0 in stat, so no readFileAlloc).
+fn readRaw(path: []const u8, buf: []u8) []const u8 {
+    var zb: [256]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&zb, "{s}", .{path}) catch return "";
+    const fd = linux.open(z, .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(fd) != .SUCCESS) return "";
+    defer _ = linux.close(@intCast(fd));
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = linux.read(@intCast(fd), buf[n..].ptr, buf.len - n);
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        n += r;
+    }
+    return buf[0..n];
+}

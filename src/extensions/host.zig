@@ -261,8 +261,22 @@ pub const Host = struct {
     fn removeCgroup(ext: *portable.Ext) void {
         const d = ext.cgroup_dir orelse return;
         var buf: [4096]u8 = undefined;
+        // Kill stragglers that left the process group, then wait for the
+        // kernel to empty the cgroup (rmdir is EBUSY until then).
+        var kb: [4096]u8 = undefined;
+        const kz = std.fmt.bufPrintZ(&kb, "{s}/cgroup.kill", .{d}) catch return;
+        const fd = linux.open(kz, .{ .ACCMODE = .WRONLY }, 0);
+        if (linux.errno(fd) == .SUCCESS) {
+            _ = linux.write(@intCast(fd), "1", 1);
+            _ = linux.close(@intCast(fd));
+        }
         const z = std.fmt.bufPrintZ(&buf, "{s}", .{d}) catch return;
-        _ = linux.rmdir(z);
+        var tries: u32 = 0;
+        while (tries < 100) : (tries += 1) {
+            const r = linux.rmdir(z);
+            if (linux.errno(r) != .BUSY) return;
+            proc.sleepMs(10);
+        }
     }
 
     fn scheduleRestart(self: *Host, ext: *portable.Ext) void {
