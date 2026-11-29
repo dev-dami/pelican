@@ -978,7 +978,7 @@ test "select: rungs and reasons" {
     light.apparmor_restrict_userns = 1;
     const s = try select(ar, light);
     try testing.expectEqual(Rung.light, s.rung);
-    try testing.expect(std.mem.indexOf(u8, s.reasons[0], "apparmor_restrict_unprivileged_userns=1") != null);
+    try testing.expect(std.mem.indexOf(u8, s.reasons[0], "likely due to kernel.apparmor_restrict_unprivileged_userns=1)") != null);
     try testing.expect(std.mem.indexOf(u8, s.reasons[0], "created but id mapping denied (uid_map write denied;") != null);
     // uid_map alone succeeding is not "mapped": each write is reported.
     var gid_only = full;

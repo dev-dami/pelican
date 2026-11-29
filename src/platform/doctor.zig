@@ -77,14 +77,35 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
         .{ .name = "PSI", .status = .warn, .detail = "no pressure stall info; governor uses usage only", .hint = "boot with psi=1" });
 
     // namespaces
+    // The probe child's own steps. A step that never ran is "skipped", a
+    // probe that could not be set up says so, and the AppArmor sysctl is
+    // only ever a likely cause, never a proven one.
+    const skipped = "skipped (earlier step failed)";
+    const setup_failed = p.probe_setup == .failed;
+    var eb: [32]u8 = undefined;
+    const E = struct {
+        /// " (EPERM)" for a failed stage, "" otherwise.
+        fn paren(a: std.mem.Allocator, st: probe_mod.Stage, pre: []const u8, post: []const u8) ![]const u8 {
+            var b: [32]u8 = undefined;
+            return switch (st) {
+                .failed => |e| std.fmt.allocPrint(a, " ({s}{s}{s})", .{ pre, probe_mod.errnoName(&b, e), post }),
+                else => if (post.len > 0) std.fmt.allocPrint(a, " ({s})", .{post[2..]}) else "",
+            };
+        }
+    };
     if (p.apparmor_restrict_userns) |v|
         try l.append(arena, .{ .name = "apparmor userns sysctl", .status = if (v == 0 or root) .ok else .warn, .detail = try f(arena, "kernel.apparmor_restrict_unprivileged_userns={d}", .{v}), .hint = if (v != 0 and !root) apparmor_hint else null });
-    try l.append(arena, if (p.namespaces)
+    const us = p.stages.userns;
+    try l.append(arena, if (setup_failed)
+        .{ .name = "user namespaces", .status = .warn, .detail = try f(arena, "probe could not run: {s}", .{try probe_mod.setupReason(arena, p)}) }
+    else if (p.namespaces)
         .{ .name = "user namespaces", .status = .ok, .detail = "user+net+pid+ipc+uts namespaces can be created" }
     else if (p.user_namespaces)
-        .{ .name = "user namespaces", .status = .warn, .detail = "user namespace works but net/pid/ipc/uts unshare failed" }
+        .{ .name = "user namespaces", .status = .warn, .detail = try f(arena, "user namespace works but net/pid/ipc/uts unshare failed{s}", .{try E.paren(arena, p.stages.namespaces, "", "")}) }
+    else if (us == .failed and probe_mod.isResourceErrno(us.failed))
+        .{ .name = "user namespaces", .status = .warn, .detail = try f(arena, "probe could not run: unshare(CLONE_NEWUSER) failed ({s})", .{probe_mod.errnoName(&eb, us.failed)}) }
     else
-        .{ .name = "user namespaces", .status = .warn, .detail = try f(arena, "cannot create a user namespace: creation is blocked entirely (user.max_user_namespaces={?d})", .{p.max_user_namespaces}), .hint = "sysctl user.max_user_namespaces=15000 (and kernel.unprivileged_userns_clone=1 on Debian kernels)" });
+        .{ .name = "user namespaces", .status = .warn, .detail = try f(arena, "cannot create a user namespace: creation is blocked entirely{s}", .{try E.paren(arena, us, "", try f(arena, "; user.max_user_namespaces={?d}", .{p.max_user_namespaces}))}), .hint = "sysctl user.max_user_namespaces=15000 (and kernel.unprivileged_userns_clone=1 on Debian kernels)" });
     if (p.user_namespaces)
         try l.append(arena, if (p.userns_mapped)
             .{ .name = "uid_map", .status = .ok, .detail = "setgroups, uid_map and gid_map writes succeed in a new user namespace" }
@@ -94,17 +115,19 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
                 .status = .warn,
                 .detail = try f(arena, "user namespace created but id mapping denied ({s}){s}", .{
                     try probe_mod.deniedMaps(arena, p),
-                    if (p.apparmor_restrict_userns orelse 0 != 0) ": it has no capabilities (AppArmor restriction, see above)" else "",
+                    if (p.apparmor_restrict_userns orelse 0 != 0) try f(arena, "; likely due to kernel.apparmor_restrict_unprivileged_userns={d} (see above)", .{p.apparmor_restrict_userns.?}) else "",
                 }),
                 // The sysctl line above already carries the AppArmor fix.
                 .hint = if (p.apparmor_restrict_userns == null) "check the LSM policy for user namespaces (AppArmor/SELinux)" else null,
             });
     try l.append(arena, if (p.overlay_userns)
         .{ .name = "overlayfs", .status = .ok, .detail = "overlay mounts work inside a user namespace" }
-    else if (p.overlayfs)
-        .{ .name = "overlayfs", .status = .warn, .detail = "overlay available but not mountable from this account's user namespace" }
+    else if (!p.overlayfs)
+        .{ .name = "overlayfs", .status = .warn, .detail = "overlay filesystem missing", .hint = "sudo modprobe overlay" }
+    else if (p.stages.overlay == .failed)
+        .{ .name = "overlayfs", .status = .warn, .detail = try f(arena, "overlay available but the mount failed inside this account's user namespace ({s})", .{probe_mod.errnoName(&eb, p.stages.overlay.failed)}) }
     else
-        .{ .name = "overlayfs", .status = .warn, .detail = "overlay filesystem missing", .hint = "sudo modprobe overlay" });
+        .{ .name = "overlayfs", .status = .warn, .detail = "overlay available; mount in a user namespace " ++ skipped });
 
     // confinement
     // Each sentence below states only what the probe child did.
@@ -113,22 +136,39 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
             .{ .name = "pivot_root", .status = .ok, .detail = "pivot_root into an overlay worked in a private mount namespace; the old root was detached" }
         else if (p.pivot_root)
             .{ .name = "pivot_root", .status = .warn, .detail = "pivot_root worked only into the tmpfs fallback (the overlay mount failed); no overlay pivot" }
+        else if (p.stages.mountns == .failed)
+            .{ .name = "pivot_root", .status = .warn, .detail = try f(arena, "unshare(CLONE_NEWNS) failed ({s}); no mounts were tried", .{probe_mod.errnoName(&eb, p.stages.mountns.failed)}) }
         else if (!p.mount_private)
-            .{ .name = "pivot_root", .status = .warn, .detail = "mount propagation could not be made private; no mounts were tried" }
+            .{ .name = "pivot_root", .status = .warn, .detail = try f(arena, "mount propagation could not be made private{s}; no mounts were tried", .{try E.paren(arena, p.stages.private, "", "")}) }
+        else if (p.stages.scratch == .failed)
+            .{ .name = "pivot_root", .status = .warn, .detail = try f(arena, "probe could not run: scratch dir setup failed ({s}); no mounts were tried", .{probe_mod.errnoName(&eb, p.stages.scratch.failed)}) }
+        else if (!p.userns_mount and p.stages.tmpfs == .failed)
+            .{ .name = "pivot_root", .status = .warn, .detail = try f(arena, "tmpfs mount denied in the user namespace ({s}); pivot_root not tried", .{probe_mod.errnoName(&eb, p.stages.tmpfs.failed)}) }
         else if (!p.userns_mount)
-            .{ .name = "pivot_root", .status = .warn, .detail = "tmpfs mount denied in the user namespace; pivot_root not tried" }
+            .{ .name = "pivot_root", .status = .warn, .detail = skipped }
         else
-            .{ .name = "pivot_root", .status = .warn, .detail = "pivot_root, or detaching the old root after it, failed" });
-    try l.append(arena, if (p.landlock_enforced)
+            .{ .name = "pivot_root", .status = .warn, .detail = try f(arena, "pivot_root, or detaching the old root after it, failed{s}", .{try E.paren(arena, p.stages.pivot_root, "", "")}) });
+    try l.append(arena, if (setup_failed)
+        .{ .name = "landlock", .status = .warn, .detail = try f(arena, "ABI {d}; enforcing a ruleset " ++ skipped, .{p.landlock_abi}) }
+    else if (p.landlock_enforced)
         .{ .name = "landlock", .status = .ok, .detail = try f(arena, "ABI {d}; a filesystem ruleset was enforced (network rules not probed)", .{p.landlock_abi}) }
     else if (p.landlock_abi > 0)
         .{ .name = "landlock", .status = .warn, .detail = try f(arena, "ABI {d} reported but enforcing a ruleset failed", .{p.landlock_abi}) }
     else
         .{ .name = "landlock", .status = .warn, .detail = "unavailable", .hint = "kernel 5.13+ with landlock in the lsm= boot parameter" });
-    try l.append(arena, if (p.seccomp)
+    try l.append(arena, if (setup_failed)
+        .{ .name = "seccomp", .status = .warn, .detail = "installing a filter " ++ skipped }
+    else if (p.seccomp)
         .{ .name = "seccomp", .status = .ok, .detail = "seccomp filters can be installed (an allow-all test filter after no_new_privs)" }
     else
         .{ .name = "seccomp", .status = .warn, .detail = "installing a seccomp filter failed; no syscall denylist" });
+    if (p.probe_cleanup == .failed)
+        try l.append(arena, .{
+            .name = "probe cleanup",
+            .status = .warn,
+            .detail = try f(arena, "could not remove the probe's scratch dir {s} ({s})", .{ p.probe_leftover orelse "?", probe_mod.errnoName(&eb, p.probe_cleanup.failed) }),
+            .hint = if (p.probe_leftover) |left| try f(arena, "inspect and remove it: rm -r {s}", .{left}) else null,
+        });
     try l.append(arena, .{
         .name = "io_uring",
         .status = .ok,
@@ -254,7 +294,8 @@ test "report: rootless light host with hints" {
     try testing.expect(std.mem.indexOf(u8, out, "denied inside instances") == null);
     try testing.expect(std.mem.indexOf(u8, out, "✓ seccomp: seccomp filters can be installed") != null);
     // userns created, mapping denied (AppArmor): said as such, per write.
-    try testing.expect(std.mem.indexOf(u8, out, "! uid_map: user namespace created but id mapping denied (setgroups write denied, uid_map write denied, gid_map write denied): it has no capabilities") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "! uid_map: user namespace created but id mapping denied (setgroups write denied, uid_map write denied, gid_map write denied); likely due to kernel.apparmor_restrict_unprivileged_userns=1 (see above)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "strips") == null and std.mem.indexOf(u8, out, "it has no capabilities") == null);
 
     p.run_dir_state = .not_owned;
     p.rung = .limits_only;
@@ -340,6 +381,47 @@ test "report: userns blocked vs created-but-unmapped, and which pivot ran" {
     p.pivot_root = false;
     p.pivot_root_overlay = false;
     p.userns_mount = false;
+    p.stages.tmpfs = .{ .failed = 1 };
     out = try textOf(&buf, p);
-    try testing.expect(std.mem.indexOf(u8, out, "tmpfs mount denied in the user namespace; pivot_root not tried") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "tmpfs mount denied in the user namespace (EPERM); pivot_root not tried") != null);
+    // A scratch setup failure is not a mount denial.
+    p.stages.tmpfs = .not_attempted;
+    p.stages.scratch = .{ .failed = 24 }; // EMFILE
+    p.overlay_userns = false;
+    out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "! pivot_root: probe could not run: scratch dir setup failed (EMFILE); no mounts were tried") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "denied") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "! overlayfs: overlay filesystem missing") != null);
+    p.overlayfs = true;
+    out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "! overlayfs: overlay available; mount in a user namespace skipped (earlier step failed)") != null);
+    // unshare(NEWUSER) failing for lack of resources is not "blocked".
+    p = .{ .mode = .rootless, .uid = 1000, .reasons = &.{"x"}, .probe_setup = .ok };
+    p.stages.userns = .{ .failed = 12 }; // ENOMEM
+    out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "! user namespaces: probe could not run: unshare(CLONE_NEWUSER) failed (ENOMEM)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "blocked") == null);
+    p.stages.userns = .{ .failed = 28 }; // ENOSPC: max_user_namespaces
+    p.max_user_namespaces = 0;
+    out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "creation is blocked entirely (ENOSPC; user.max_user_namespaces=0)") != null);
+}
+
+test "report: probe setup failure and cleanup failure" {
+    var buf: [8192]u8 = undefined;
+    // fork hit the task limit: nothing was observed, nothing is blamed.
+    var p: Probe = .{ .mode = .rootless, .uid = 1000, .reasons = &.{"x"}, .probe_setup = .{ .failed = 11 }, .probe_setup_step = "fork", .overlayfs = true, .landlock_abi = 4, .apparmor_restrict_userns = 1 };
+    var out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "! user namespaces: probe could not run: fork failed (EAGAIN: task limit reached)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "! overlayfs: overlay available; mount in a user namespace skipped (earlier step failed)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "! seccomp: installing a filter skipped (earlier step failed)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "! landlock: ABI 4; enforcing a ruleset skipped (earlier step failed)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "blocked") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "denied") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "probe cleanup") == null);
+    // A scratch dir the parent could not remove is shown, with the path.
+    p = .{ .mode = .root, .reasons = &.{"x"}, .probe_setup = .ok, .probe_cleanup = .{ .failed = 39 }, .probe_leftover = "/run/pelican/probe-1-ab" };
+    out = try textOf(&buf, p);
+    try testing.expect(std.mem.indexOf(u8, out, "! probe cleanup: could not remove the probe's scratch dir /run/pelican/probe-1-ab (ENOTEMPTY)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fix: inspect and remove it: rm -r /run/pelican/probe-1-ab") != null);
 }

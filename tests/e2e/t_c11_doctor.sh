@@ -17,6 +17,9 @@ chmod 755 "$work"
 cp "$PELICAN" "$work/pelican"
 chmod 755 "$work/pelican"
 P="$work/pelican"
+# Probe scratch dirs in the /tmp fallback before we start (others may run).
+probe_dirs() { find /tmp -maxdepth 1 -name 'pelican-probe-*' -uid "$(id -u)" 2>/dev/null | sort; }
+probe_before="$(probe_dirs)"
 
 rung_of() { sed -n 's/^isolation rung: //p' <<<"$1"; }
 json_rung() { sed -n 's/.*"rung":"\([a-z_]*\)".*/\1/p' <<<"$1" | head -n1; }
@@ -41,6 +44,10 @@ check_rung() {
       [[ "$r" != full ]] || fail "$label: rung full but unshare -Ur fails here"
       if [[ $created -eq 1 ]]; then
         has "$out" "user namespace created but id mapping denied" "$label (userns created, mapping observed denied)"
+        if [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == 1 ]]; then
+          # The sysctl is a clue, not a proven cause.
+          has "$out" "likely due to kernel.apparmor_restrict_unprivileged_userns=1" "$label"
+        fi
         hasnt "$out" "creation is blocked entirely" "$label"
       else
         has "$out" "cannot create a user namespace: creation is blocked entirely" "$label (userns creation observed blocked)"
@@ -106,6 +113,10 @@ mkdir -m 777 "$work/open"
 chmod 777 "$work/open"
 expect_bad "$work/open/run" "other users could write"
 ok="$(PELICAN_RUN_DIR="$work/real/" "$P" doctor)" || fail "real run dir refused"
+# The probe's scratch dir went into the verified run dir and was removed.
+[[ -z "$(ls -A "$work/real")" ]] || fail "probe left entries in the run dir: $(ls -A "$work/real")"
+hasnt "$ok" "probe cleanup" "real run dir"
+hasnt "$ok" "probe could not run" "real run dir"
 has "$ok" "$work/real (mode 0700, ours)" "real run dir"
 
 if [[ $(id -u) -eq 0 ]]; then
@@ -129,4 +140,5 @@ if [[ $(id -u) -eq 0 ]]; then
     check_rung "$nb2" "$nbj" "doctor as 65534" asnobody env -i
   fi
 fi
+[[ "$(probe_dirs)" == "$probe_before" ]] || fail "probe scratch dirs left in /tmp"
 echo "t_c11_doctor: ok"
