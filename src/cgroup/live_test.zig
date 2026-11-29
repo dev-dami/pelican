@@ -545,7 +545,8 @@ test "live root: setup refuses an existing cgroup it does not own" {
     const a = arena_state.allocator();
     const io = std.testing.io;
     const foreign = try std.fmt.allocPrint(a, "{s}-foreign", .{testRoot()});
-    const mfd = try cg.openMount(mount);
+    const parent = std.fs.path.dirname(foreign).?;
+    const mfd = if (std.mem.eql(u8, parent, mount)) try cg.openMount(mount) else (try cg.openGroup(a, mount, parent)).fd;
     defer cg.fs.close(mfd);
     const leaf = std.fs.path.basename(foreign);
     // Ours to remove only if this run made it.
