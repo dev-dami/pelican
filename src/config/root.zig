@@ -778,6 +778,9 @@ pub const default_template =
     \\# pelican.toml: Pelican Core configuration.
     \\# Every key is optional; the values below are the built-in defaults.
     \\# Sizes: B, KiB/MiB/GiB/TiB (or K/M/G/T), KB/MB/GB/TB. Durations: ms, s, m, h.
+    \\#   K/M/G/T and KiB/MiB/GiB/TiB are binary: x1024, x1024^2, x1024^3, x1024^4.
+    \\#   KB/MB/GB/TB are decimal: x1000, x1000^2, x1000^3, x1000^4.
+    \\#   So "512M" = "512MiB" = 536870912 bytes, but "512MB" = 512000000 bytes.
     \\# Rates: bps, Kbps, Mbps, Gbps. Edit live with `pelican config set <key> <value>`.
     \\
     \\[host]
