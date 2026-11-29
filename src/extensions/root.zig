@@ -73,4 +73,5 @@ test {
     _ = @import("extconfig.zig");
     _ = @import("proc.zig");
     _ = @import("portable.zig");
+    _ = @import("declarative.zig");
 }
