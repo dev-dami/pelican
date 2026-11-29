@@ -1,4 +1,4 @@
-# Project Sail: architecture
+# Pelican Core (codename Project Sail): architecture
 
 > Status: proposal. Numbers below are stretch targets, not measurements.
 
@@ -22,7 +22,7 @@ Users don't provision a server for every agent. Sail turns the resources of an e
 
 Agent OS reports about 6 ms cold starts and about 131 MB for a full Pi coding-agent workload. Those numbers are reported by the project and come from a different execution model. They still show why Sail should not boot a full Linux distribution per instance.
 
-**Naming conflict:** Sail Research runs a directly competing product, Sailboxes: persistent agent environments billed by CPU, memory and storage use. "Project Sail" works as a codename. Public branding may need to change.
+**Naming:** the public name is **Pelican Core**. "Project Sail" is the internal codename only, because Sail Research runs a directly competing product called Sailboxes (persistent agent environments billed by CPU, memory and storage use). In this doc, "Sail" means Pelican Core, and the `sail` CLI and cgroup names are working names.
 
 ## 2. Host-controlled resource budget
 
