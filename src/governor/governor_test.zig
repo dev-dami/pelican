@@ -102,10 +102,12 @@ test "budget shrink mid-run evicts idle LRU, then awaiting, then lowest priority
     try t.expectEqual(gov.EvictReason.preempted, p1.evict[5].reason);
     try t.expect(p1.used_after <= snap.budget.lowBytes());
 
-    // Preemption off: running execs are never evicted.
+    // Preemption off: running execs are never evicted. (A fresh governor:
+    // in g, p1's victims are now in flight and are not evicted twice.)
     settings.preemption = false;
     snap.settings = settings;
-    const p2 = try g.plan(arena.allocator(), snap);
+    var g2 = gov.Governor.init(budget6);
+    const p2 = try g2.plan(arena.allocator(), snap);
     try checkInvariants(snap, p2);
     try expectIds(&.{ "idle-a", "idle-b", "frozen", "await-b", "await-a" }, try ids(arena.allocator(), p2.evict));
     for (p2.evict) |e| try t.expect(e.reason != .preempted);
@@ -176,12 +178,20 @@ test "admission evicts LRU idle for a slot before queueing" {
         .{ .id = "idle-old", .state = .idle, .last_active_ms = 1 },
     };
     const reqs = [_]gov.Request{.{ .id = "new", .memory_default = 256 * MiB }};
-    const snap: gov.Snapshot = .{ .now_ms = 10, .budget = b, .instances = &insts, .requests = &reqs };
+    var snap: gov.Snapshot = .{ .now_ms = 10, .budget = b, .instances = &insts, .requests = &reqs };
     const p = try g.plan(arena.allocator(), snap);
     try checkInvariants(snap, p);
     try expectIds(&.{"idle-old"}, try ids(arena.allocator(), p.evict));
     try t.expectEqual(gov.EvictReason.slot, p.evict[0].reason);
-    try t.expectEqual(@as(usize, 1), p.admit.len);
+    // Admitted once a snapshot shows the slot free, not in the same tick.
+    try t.expectEqual(@as(usize, 0), p.admit.len);
+    try t.expectEqual(gov.QueueReason.reclaiming, p.queue[0].reason);
+    const after = [_]gov.Instance{ insts[0], .{ .id = "idle-old", .state = .evicted } };
+    snap.instances = &after;
+    snap.now_ms = 11;
+    const p1 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), p1.evict.len);
+    try t.expectEqual(@as(usize, 1), p1.admit.len);
 }
 
 test "preemption off/on for a higher-priority request" {
@@ -201,19 +211,27 @@ test "preemption off/on for a higher-priority request" {
     try t.expectEqual(@as(usize, 0), off.admit.len);
     try t.expectEqual(gov.QueueReason.max_active, off.queue[0].reason);
 
+    // Preemption on: running execs are never speculative reclaim victims;
+    // the blocked head preempts the lowest-priority one only once it has
+    // waited head_timeout_ms.
     snap.settings.preemption = true;
+    const early = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), early.evict.len);
+    try t.expectEqual(gov.QueueReason.max_active, early.queue[0].reason);
+    snap.now_ms = @intCast(snap.settings.head_timeout_ms);
     const on = try g.plan(arena.allocator(), snap);
     try checkInvariants(snap, on);
     try expectIds(&.{"r-p0"}, try ids(arena.allocator(), on.evict));
     try t.expectEqual(gov.EvictReason.preempted, on.evict[0].reason);
-    try t.expectEqualStrings("urgent", on.admit[0].id);
+    try t.expectEqual(gov.QueueReason.reclaiming, on.queue[0].reason);
 
-    // Same priority as the lowest running: not lower, so no preemption.
+    // Same priority as the lowest running: not lower, so no preemption;
+    // rejected at the timeout instead of waiting forever.
     const peer = [_]gov.Request{.{ .id = "peer", .priority = 0 }};
     snap.requests = &peer;
     const eq = try g.plan(arena.allocator(), snap);
     try t.expectEqual(@as(usize, 0), eq.evict.len);
-    try t.expectEqual(@as(usize, 1), eq.queue.len);
+    try t.expectEqual(gov.RejectReason.starved_timeout, eq.reject[0].reason);
 }
 
 test "memory fit: a blocked request is passed by smaller ones only within the backfill window" {
@@ -356,10 +374,13 @@ test "cooldown protects a freshly admitted instance from slot eviction" {
     const p1 = try g.plan(arena.allocator(), .{ .now_ms = 1000, .budget = b, .instances = &insts, .requests = &second });
     try t.expectEqual(@as(usize, 0), p1.evict.len);
     try t.expectEqual(@as(usize, 1), p1.queue.len);
-    // After the cooldown, a gives way.
+    // After the cooldown, a gives way; b is admitted once a is gone.
     const p2 = try g.plan(arena.allocator(), .{ .now_ms = 11_000, .budget = b, .instances = &insts, .requests = &second });
     try t.expectEqual(@as(usize, 1), p2.evict.len);
-    try t.expectEqual(@as(usize, 1), p2.admit.len);
+    try t.expectEqual(gov.QueueReason.reclaiming, p2.queue[0].reason);
+    const gone = [_]gov.Instance{.{ .id = "a", .state = .evicted }};
+    const p3 = try g.plan(arena.allocator(), .{ .now_ms = 12_000, .budget = b, .instances = &gone, .requests = &second, .parent_memory_current = 0 });
+    try t.expectEqual(@as(usize, 1), p3.admit.len);
 }
 
 test "global PSI full spike sheds one idle instance even below the watermarks" {
@@ -655,7 +676,7 @@ test "aging: a long-waiting low-priority request is not starved by newer high-pr
         .{ .id = "old-low", .priority = -5, .memory_default = 256 * MiB, .arrived_ms = 0 },
         .{ .id = "new-high", .priority = 5, .memory_default = 256 * MiB, .arrived_ms = 299_000 },
     };
-    var snap: gov.Snapshot = .{ .now_ms = 300_000, .budget = b, .settings = .{ .aging_ms = 30_000 }, .instances = &.{}, .requests = &reqs };
+    var snap: gov.Snapshot = .{ .now_ms = 300_000, .budget = b, .settings = .{ .aging_ms = 30_000, .head_timeout_ms = 0 }, .instances = &.{}, .requests = &reqs };
     const p = try g.plan(arena.allocator(), snap);
     try t.expectEqual(@as(usize, 1), p.admit.len);
     try t.expectEqualStrings("old-low", p.admit[0].id);
@@ -677,11 +698,19 @@ test "admission does not spend eviction reclaim before a snapshot shows it" {
     try expectIds(&.{"i"}, try ids(arena.allocator(), p.evict));
     try t.expectEqual(@as(usize, 0), p.admit.len);
     try t.expectEqual(gov.QueueReason.reclaiming, p.queue[0].reason);
-    // anon known (dies with the process): that much is credited at once.
+    // Known anon is not credited either: nothing counts until the victim
+    // is gone and a fresh charge reading shows the bytes back.
     insts[0].memory_anon = 500 * MiB;
     const p2 = try g.plan(arena.allocator(), snap);
     try t.expectEqual(@as(usize, 1), p2.evict.len);
-    try t.expectEqual(@as(usize, 1), p2.admit.len);
+    try t.expectEqual(@as(usize, 0), p2.admit.len);
+    // Gone, but the parent still holds 600 MiB of its file cache: no room.
+    insts[0] = .{ .id = "i", .state = .evicted };
+    var s3 = snap;
+    s3.parent_memory_current = 600 * MiB;
+    try t.expectEqual(@as(usize, 0), (try g.plan(arena.allocator(), s3)).admit.len);
+    s3.parent_memory_current = 100 * MiB;
+    try t.expectEqual(@as(usize, 1), (try g.plan(arena.allocator(), s3)).admit.len);
 }
 
 test "admission is gated while global PSI some is high, with hysteresis; NaN counts as pressure" {
@@ -738,8 +767,12 @@ test "anti-thrash: a pressure-evicted instance backs off before resuming, longer
     insts[1].memory_current = 0;
     snap.now_ms = 50_000 + 45_000; // past 1x, inside 2x
     try t.expectEqual(gov.QueueReason.backoff, (try g.plan(arena.allocator(), snap)).queue[0].reason);
-    // Once pressure clears (under the low watermark), the backoff is waived.
+    // Once pressure clears (under the low watermark, PSI calm) for
+    // resume_calm_ticks consecutive ticks, the backoff is waived.
     insts[0].memory_current = 200 * MiB;
+    var k: u32 = 1;
+    while (k < st.resume_calm_ticks) : (k += 1)
+        try t.expectEqual(gov.QueueReason.backoff, (try g.plan(arena.allocator(), snap)).queue[0].reason);
     try t.expectEqual(@as(usize, 1), (try g.plan(arena.allocator(), snap)).admit.len);
 }
 
