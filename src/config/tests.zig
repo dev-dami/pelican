@@ -296,6 +296,59 @@ test "setText on a quoted action name keeps the file valid" {
     try t.expectEqualStrings(hdr ++ "cpu_weight = 200\n", out3);
 }
 
+test "setText: [host.future] alone makes host implicit; set host.cpu adds a [host] header" {
+    var f = Fx.init();
+    defer f.deinit();
+    const text = "[host.future]\nx = 1\n";
+    const out = try c.setText(f.a(), text, "host.cpu", "2", &f.d);
+    try t.expectEqualStrings("[host.future]\nx = 1\n\n[host]\ncpu = 2.0\n", out);
+    // Round trip: the written file parses back to the requested value, and a
+    // second set edits in place.
+    const cfg = try f.ok(out);
+    try t.expectEqual(@as(f64, 2.0), cfg.host.cpu);
+    const out2 = try c.setText(f.a(), out, "host.cpu", "4", &f.d);
+    try t.expectEqualStrings("[host.future]\nx = 1\n\n[host]\ncpu = 4.0\n", out2);
+}
+
+test "inline tables load through the schema; set edits in place, never adds inside" {
+    var f = Fx.init();
+    defer f.deinit();
+    const text = "host = { cpu = 2, memory = \"8GiB\" }\nactions = { fix = { on = \"e\", instance = \"i\", command = [\"x\"] } }\n";
+    const cfg = try f.ok(text);
+    try t.expectEqual(@as(f64, 2.0), cfg.host.cpu);
+    try t.expectEqual(8 * GiB, cfg.host.memory);
+    try t.expectEqualStrings("e", cfg.actions[0].on);
+    const out = try c.setText(f.a(), text, "host.cpu", "3", &f.d);
+    try t.expect(std.mem.startsWith(u8, out, "host = { cpu = 3.0, memory"));
+    try t.expectError(error.InvalidConfig, c.setText(f.a(), text, "host.swap", "1GiB", &f.d));
+    try t.expect(std.mem.indexOf(u8, f.d.msg, "inline table") != null);
+}
+
+test "5000 actions parse in bounded CPU time (no quadratic lookups)" {
+    var f = Fx.init();
+    defer f.deinit();
+    const n = 5000;
+    var aw: std.Io.Writer.Allocating = .init(f.a());
+    for (0..n) |k| try aw.writer.print("[actions.a{d}]\non = \"e\"\ninstance = \"i\"\ncommand = [\"x\"]\ncpu_weight = 7\n", .{k});
+    const text = aw.written();
+    try t.expect(text.len < c.max_file_bytes);
+    const linux = std.os.linux;
+    var t0: linux.timespec = undefined;
+    var t1: linux.timespec = undefined;
+    _ = linux.clock_gettime(.THREAD_CPUTIME_ID, &t0);
+    const cfg = try f.ok(text);
+    _ = linux.clock_gettime(.THREAD_CPUTIME_ID, &t1);
+    try t.expectEqual(@as(usize, n), cfg.actions.len);
+    try t.expectEqual(@as(?u32, 7), cfg.actions[n - 1].cpu_weight);
+    const ms = (@as(i64, t1.sec) - t0.sec) * 1000 + @divTrunc(@as(i64, t1.nsec) - t0.nsec, std.time.ns_per_ms);
+    // CPU time, not wall clock: the host is shared and loaded. The quadratic
+    // version took ~5.9 s of CPU in a Debug build; the hashed one ~0.26 s.
+    if (ms >= 1000) {
+        std.debug.print("5000 actions took {d} ms of CPU\n", .{ms});
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "set never writes a file the reader would reject (1 MiB cap)" {
     var f = Fx.init();
     defer f.deinit();
