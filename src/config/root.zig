@@ -303,15 +303,19 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     // Callers that write go through ownActions first, so the slice is ours.
     const acts: []Action = @constCast(cfg.actions);
     for (acts) |*a| {
-        if (!std.mem.eql(u8, a.name, name)) continue;
-        inline for (std.meta.fields(Action)) |ff| {
-            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
-            if (std.mem.eql(u8, field, ff.name)) {
-                try visitor.visit(ff.type, comptime kindOf(ff.name), &@field(a.*, ff.name));
-                return true;
-            }
+        if (std.mem.eql(u8, a.name, name)) return actionField(a, field, visitor);
+    }
+    return false;
+}
+
+/// `withField` for one action's own field name ("on", "memory_max", ...).
+fn actionField(a: *Action, field: []const u8, visitor: anytype) FieldErr!bool {
+    inline for (std.meta.fields(Action)) |ff| {
+        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+        if (std.mem.eql(u8, field, ff.name)) {
+            try visitor.visit(ff.type, comptime kindOf(ff.name), &@field(a.*, ff.name));
+            return true;
         }
-        return false;
     }
     return false;
 }
@@ -385,18 +389,19 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     var cfg: Config = .{};
     var warnings: std.ArrayList([]const u8) = .empty;
 
-    // Actions: one per [actions.<name>] table or dotted key under it.
+    // Actions: one per [actions.<name>] table or dotted key under it. Names
+    // are indexed so many actions stay linear, not quadratic.
     var acts: std.ArrayList(Action) = .empty;
     var lines: std.ArrayList([2]u32) = .empty;
+    var by_name: std.StringHashMapUnmanaged(usize) = .empty;
     for (doc.tables) |tb| if (isActionTable(tb.path)) |n| {
+        try by_name.put(arena, n, acts.items.len);
         try acts.append(arena, .{ .name = n, .on = "", .instance = "", .command = &.{} });
         try lines.append(arena, .{ tb.line, 1 });
     };
     for (doc.entries) |e| if (actionNameOf(e.path)) |n| {
-        const known = for (acts.items) |a| {
-            if (std.mem.eql(u8, a.name, n)) break true;
-        } else false;
-        if (!known and std.mem.indexOfScalar(u8, n, '.') == null) {
+        if (!by_name.contains(n) and std.mem.indexOfScalar(u8, n, '.') == null) {
+            try by_name.put(arena, n, acts.items.len);
             try acts.append(arena, .{ .name = n, .on = "", .instance = "", .command = &.{} });
             try lines.append(arena, .{ e.line, e.col });
         }
@@ -405,7 +410,13 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
 
     for (doc.entries) |e| {
         var want: []const u8 = "";
-        const found = withField(&cfg, e.path, TomlAssign{ .v = e.value, .want = &want }) catch |err| switch (err) {
+        const assign = TomlAssign{ .v = e.value, .want = &want };
+        const act: ?usize = if (actionNameOf(e.path)) |n| by_name.get(n) else null;
+        const res = if (act) |ai|
+            actionField(&acts.items[ai], e.path["actions.".len + acts.items[ai].name.len + 1 ..], assign)
+        else
+            withField(&cfg, e.path, assign);
+        const found = res catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Bad => {
                 diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
@@ -979,7 +990,13 @@ pub fn setText(arena: std.mem.Allocator, text: []const u8, key: []const u8, valu
     try setKeyDiag(arena, &cfg, key, value, d);
     try validate(arena, &cfg, d);
     const lit = try literalKey(arena, &cfg, key);
-    const out = try edit.setValue(arena, text, doc, key, lit);
+    const out = edit.setValue(arena, text, doc, key, lit) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InlineTable => {
+            d.* = .{ .msg = try std.fmt.allocPrint(arena, "cannot add '{s}': its table is an inline table ({{ ... }}) in the file; edit that line by hand", .{key}) };
+            return error.InvalidConfig;
+        },
+    };
     if (out.len > max_file_bytes) {
         d.* = .{ .msg = try std.fmt.allocPrint(arena, "refusing to write {d} bytes: config files are limited to 1 MiB ({d} bytes)", .{ out.len, max_file_bytes }) };
         return error.InvalidConfig;
