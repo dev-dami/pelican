@@ -132,9 +132,10 @@ const Fake = struct {
         return .{ .ok = .{ .seq = self.seq, .durable = false } };
     }
     fn status(p: *anyopaque, a: std.mem.Allocator) be.Outcome(be.Status) {
-        _ = a;
         const self = me(p);
-        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len) } };
+        const q = a.alloc(be.Status.Queued, self.names.items.len) catch return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = 0 } };
+        for (self.names.items, q) |n, *x| x.* = .{ .name = n, .reason = "memory" };
+        return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len), .queued = q } };
     }
     fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome(void) {
         _ = p;
@@ -719,6 +720,12 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
     const got = (try w.recv()).event;
     try testing.expectEqual(wid, got.id);
     try testing.expectEqualStrings("web.completed", got.topic);
+    // status lists only the caller's queued instances.
+    const st = (try c.call(.status, null)).result;
+    for (protocol.getField(st, "details").?.array.items) |d| {
+        try testing.expect(std.mem.indexOf(u8, d.string, "theirs") == null);
+        try testing.expect(std.mem.indexOf(u8, d.string, "sys") == null);
+    }
 }
 
 test "in-process daemon: admins act on any instance; backend events are drained to awaiters" {
@@ -772,7 +779,7 @@ test "in-process daemon: a peer inside the instance cgroup tree is refused" {
 }
 
 test "in-process daemon: a closing connection that never reads is dropped after close_timeout_ms" {
-    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .sndbuf = 4096, .close_timeout_ms = 200 });
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .sndbuf = 4096, .close_timeout_ms = 1500 });
     defer hs.stop();
     var c = try hs.client();
     defer c.close();
@@ -791,8 +798,14 @@ test "in-process daemon: a closing connection that never reads is dropped after 
     _ = linux.shutdown(c.fd, linux.SHUT.WR);
     var s = try hs.client();
     defer s.close();
+    // While it drains, the daemon must not spin on the level-triggered EOF.
+    const cpu0 = cpuMs();
+    sleepMs(800);
+    const spent = cpuMs() - cpu0;
+    if (spent > 400) std.debug.print("closing conn: {d} ms cpu in 800 ms\n", .{spent});
+    try testing.expect(spent < 400);
     var dropped = false;
-    for (0..40) |_| {
+    for (0..60) |_| {
         sleepMs(50);
         const st = (try s.call(.status, null)).result;
         const n = protocol.getU64(protocol.getField(st, "daemon"), "connections").?;
@@ -802,6 +815,13 @@ test "in-process daemon: a closing connection that never reads is dropped after 
         }
     }
     try testing.expect(dropped);
+}
+
+/// CPU time of this process (all threads), ms.
+fn cpuMs() i64 {
+    var ru: linux.rusage = undefined;
+    _ = linux.getrusage(linux.rusage.SELF, &ru);
+    return ru.utime.sec * 1000 + @divTrunc(ru.utime.usec, 1000) + ru.stime.sec * 1000 + @divTrunc(ru.stime.usec, 1000);
 }
 
 fn sleepMs(ms: u64) void {

@@ -30,8 +30,12 @@ pub const Loop = struct {
     }
 
     fn ctl(self: *Loop, op: u32, fd: i32, tag: u64, want_write: bool) Error!void {
+        return self.ctlEx(op, fd, tag, true, want_write);
+    }
+
+    fn ctlEx(self: *Loop, op: u32, fd: i32, tag: u64, want_read: bool, want_write: bool) Error!void {
         var ev: linux.epoll_event = .{
-            .events = linux.EPOLL.IN | linux.EPOLL.RDHUP | (if (want_write) @as(u32, linux.EPOLL.OUT) else 0),
+            .events = (if (want_read) @as(u32, linux.EPOLL.IN | linux.EPOLL.RDHUP) else 0) | (if (want_write) @as(u32, linux.EPOLL.OUT) else 0),
             .data = .{ .u64 = tag },
         };
         const r = linux.epoll_ctl(self.epfd, op, fd, &ev);
@@ -44,6 +48,13 @@ pub const Loop = struct {
 
     pub fn modify(self: *Loop, fd: i32, tag: u64, want_write: bool) Error!void {
         return self.ctl(linux.EPOLL.CTL_MOD, fd, tag, want_write);
+    }
+
+    /// Like `modify`, choosing read interest too. A closing connection
+    /// drops it: level-triggered EOF would otherwise wake the loop on
+    /// every wait until the close deadline.
+    pub fn modifyEx(self: *Loop, fd: i32, tag: u64, want_read: bool, want_write: bool) Error!void {
+        return self.ctlEx(linux.EPOLL.CTL_MOD, fd, tag, want_read, want_write);
     }
 
     pub fn remove(self: *Loop, fd: i32) void {
