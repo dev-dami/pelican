@@ -2,8 +2,9 @@
 //!   comments, [table] and [a.b] headers, bare/quoted/dotted keys,
 //!   basic "..." (with escapes) and literal '...' strings, decimal/hex/oct/bin
 //!   integers, floats (incl. inf/nan), booleans, arrays of strings (may span
-//!   lines, trailing comma allowed).
-//! Rejects with line:col: inline tables, arrays of tables, multi-line strings,
+//!   lines, trailing comma allowed), inline tables (TOML 1.0: one line, no
+//!   trailing comma, closed to later headers and dotted keys).
+//! Rejects with line:col: invalid UTF-8, arrays of tables, multi-line strings,
 //! dates, mixed or non-string arrays, duplicate keys/tables, bare words,
 //! empty ("") key segments.
 //! Every entry keeps its byte span so `config set` can rewrite one value in
@@ -40,18 +41,31 @@ pub const Table = struct {
     end: usize,
 };
 
+/// How a table path came to exist (TOML 1.0 redefinition rules).
+/// header: [x] itself. implicit: a prefix of a header ([x.y] makes x), may
+/// be defined by a header later. dotted: made by a dotted key (a.b = 1
+/// makes a); closed to headers. inline: `x = { ... }`; closed to everything.
+pub const TableKind = enum { header, implicit, dotted, @"inline" };
+
 pub const Doc = struct {
     entries: []const Entry,
+    /// Tables opened by a [header], plus the root table at index 0.
     tables: []const Table,
+    entry_index: std.StringHashMapUnmanaged(usize) = .empty,
+    table_index: std.StringHashMapUnmanaged(usize) = .empty,
+    kinds: std.StringHashMapUnmanaged(TableKind) = .empty,
 
     pub fn find(d: Doc, path: []const u8) ?*const Entry {
-        for (d.entries) |*e| if (std.mem.eql(u8, e.path, path)) return e;
-        return null;
+        return &d.entries[d.entry_index.get(path) orelse return null];
     }
 
     pub fn findTable(d: Doc, path: []const u8) ?*const Table {
-        for (d.tables) |*tb| if (std.mem.eql(u8, tb.path, path)) return tb;
-        return null;
+        return &d.tables[d.table_index.get(path) orelse return null];
+    }
+
+    /// How table `path` was defined, or null if it is not a table.
+    pub fn tableKind(d: Doc, path: []const u8) ?TableKind {
+        return d.kinds.get(path);
     }
 };
 
@@ -96,11 +110,6 @@ fn firstInvalidUtf8(text: []const u8) usize {
     return text.len;
 }
 
-/// header: [x] itself. implicit: a prefix of a header ([x.y] makes x), may
-/// be defined by a header later. dotted: made by a dotted key (a.b = 1
-/// makes a); closed to headers.
-const TableKind = enum { header, implicit, dotted };
-
 const Parser = struct {
     arena: Allocator,
     text: []const u8,
@@ -110,7 +119,9 @@ const Parser = struct {
     line_start: usize = 0,
     entries: std.ArrayList(Entry) = .empty,
     tables: std.ArrayList(Table) = .empty,
-    values: std.StringHashMapUnmanaged(void) = .empty,
+    /// Full path -> index in `entries`.
+    values: std.StringHashMapUnmanaged(usize) = .empty,
+    table_index: std.StringHashMapUnmanaged(usize) = .empty,
     /// How each table path was made (TOML 1.0 redefinition rules).
     kinds: std.StringHashMapUnmanaged(TableKind) = .empty,
 
@@ -185,6 +196,7 @@ const Parser = struct {
             p.line_start = 3;
         }
         try p.tables.append(p.arena, .{ .path = "", .line = 1, .end = 0 });
+        try p.table_index.put(p.arena, "", 0);
         try p.kinds.put(p.arena, "", .header);
         var cur: []const u8 = "";
         while (true) {
@@ -207,10 +219,12 @@ const Parser = struct {
                 if (p.kinds.get(path)) |k| switch (k) {
                     .header => return p.failAt(hl, hc, "duplicate table [{s}]", .{path}),
                     .dotted => return p.failAt(hl, hc, "table [{s}] is already defined by dotted keys", .{path}),
+                    .@"inline" => return p.failAt(hl, hc, "table [{s}] is an inline table and cannot be extended", .{path}),
                     .implicit => {}, // a super-table defined after its sub-table: allowed
                 };
                 try p.definePrefixes(path, 0, .implicit, hl, hc);
                 try p.kinds.put(p.arena, path, .header);
+                try p.table_index.put(p.arena, path, p.tables.items.len);
                 try p.tables.append(p.arena, .{ .path = path, .line = hl, .end = p.prevLineEnd() });
                 cur = path;
                 continue;
@@ -222,20 +236,81 @@ const Parser = struct {
             if (p.peek() != '=') return p.fail("expected '=' after key '{s}'", .{key});
             p.i += 1;
             p.skipWs();
-            const vs = p.i;
-            const v = try p.value();
-            const ve = p.i;
-            try p.endOfLine("value");
             if (depth(cur) + depth(key) > max_key_depth) return p.failAt(kl, kc, "key has more than {d} parts including its table [{s}]", .{ max_key_depth, cur });
             const full = if (cur.len == 0) key else try std.fmt.allocPrint(p.arena, "{s}.{s}", .{ cur, key });
-            if (p.values.contains(full)) return p.failAt(kl, kc, "duplicate key '{s}'", .{full});
-            if (p.kinds.contains(full)) return p.failAt(kl, kc, "key '{s}' redefines a table", .{full});
-            try p.definePrefixes(full, if (cur.len == 0) 0 else cur.len + 1, .dotted, kl, kc);
-            try p.values.put(p.arena, full, {});
-            try p.entries.append(p.arena, .{ .path = full, .value = v, .line = kl, .col = kc, .value_start = vs, .value_end = ve });
+            try p.keyValue(full, if (cur.len == 0) 0 else cur.len + 1, kl, kc);
+            try p.endOfLine("value");
             p.tables.items[p.tables.items.len - 1].end = p.prevLineEnd();
         }
-        return .{ .entries = p.entries.items, .tables = p.tables.items };
+        return .{
+            .entries = p.entries.items,
+            .tables = p.tables.items,
+            .entry_index = p.values,
+            .table_index = p.table_index,
+            .kinds = p.kinds,
+        };
+    }
+
+    /// Define `full` (key at kl:kc; its own table's prefixes end before byte
+    /// `from`) and parse its value, which may be an inline table.
+    fn keyValue(p: *Parser, full: []const u8, from: usize, kl: u32, kc: u32) Error!void {
+        if (p.values.contains(full)) return p.failAt(kl, kc, "duplicate key '{s}'", .{full});
+        if (p.kinds.contains(full)) return p.failAt(kl, kc, "key '{s}' redefines a table", .{full});
+        try p.definePrefixes(full, from, .dotted, kl, kc);
+        if (p.peek() == '{') {
+            try p.kinds.put(p.arena, full, .@"inline");
+            return p.inlineTable(full);
+        }
+        const vs = p.i;
+        const v = try p.value();
+        const ve = p.i;
+        try p.values.put(p.arena, full, p.entries.items.len);
+        try p.entries.append(p.arena, .{ .path = full, .value = v, .line = kl, .col = kc, .value_start = vs, .value_end = ve });
+    }
+
+    /// `{ k = v, a.b = w }` on one line, no trailing comma. Its keys become
+    /// entries under `base`; `base` is already marked inline, which closes
+    /// it (and everything under it) to later headers and dotted keys.
+    fn inlineTable(p: *Parser, base: []const u8) Error!void {
+        const ol = p.line;
+        const oc = p.col();
+        p.i += 1;
+        p.skipWs();
+        if (p.peek() == '}') {
+            p.i += 1;
+            return;
+        }
+        while (true) {
+            p.skipWs();
+            const c = p.peek() orelse return p.failAt(ol, oc, "unterminated inline table", .{});
+            switch (c) {
+                '}' => return p.fail("trailing comma in inline table", .{}),
+                '\n', '\r' => return p.fail("newline in inline table; it must stay on one line", .{}),
+                '#' => return p.fail("comment in inline table; it must stay on one line", .{}),
+                else => {},
+            }
+            const kl = p.line;
+            const kc = p.col();
+            const key = try p.keyPath();
+            p.skipWs();
+            if (p.peek() != '=') return p.fail("expected '=' after key '{s}'", .{key});
+            p.i += 1;
+            p.skipWs();
+            if (depth(base) + depth(key) > max_key_depth) return p.failAt(kl, kc, "key has more than {d} parts including its table [{s}]", .{ max_key_depth, base });
+            const full = try std.fmt.allocPrint(p.arena, "{s}.{s}", .{ base, key });
+            try p.keyValue(full, base.len + 1, kl, kc);
+            p.skipWs();
+            const d = p.peek() orelse return p.failAt(ol, oc, "unterminated inline table", .{});
+            switch (d) {
+                '}' => {
+                    p.i += 1;
+                    return;
+                },
+                ',' => p.i += 1,
+                '\n', '\r' => return p.fail("newline in inline table; it must stay on one line", .{}),
+                else => return p.fail("expected ',' or '}}' in inline table", .{}),
+            }
+        }
     }
 
     /// Walk the proper prefixes of `path` (tables it lives in), from byte
@@ -254,6 +329,8 @@ const Parser = struct {
                 gop.value_ptr.* = as;
                 continue;
             }
+            if (gop.value_ptr.* == .@"inline")
+                return p.failAt(l, c, "table [{s}] is an inline table and cannot be extended", .{pre});
             if (as == .dotted and gop.value_ptr.* != .dotted)
                 return p.failAt(l, c, "cannot add to table [{s}] with dotted keys: it is defined by a [header]", .{pre});
         }
@@ -620,7 +697,6 @@ test "errors carry line:col" {
     try expectFail("[x]\n[x]\n", 2, 1, "duplicate table");
     try expectFail("k = deny\n", 1, 5, "strings must be quoted");
     try expectFail("k = \"open\n", 1, 5, "unterminated string");
-    try expectFail("k = { a = 1 }\n", 1, 5, "inline tables");
     try expectFail("[[x]]\n", 1, 2, "arrays of tables");
     try expectFail("k = [1, 2]\n", 1, 6, "only arrays of strings");
     try expectFail("k = [\"a\" \"b\"]\n", 1, 10, "expected ',' or ']'");
@@ -658,6 +734,38 @@ test "input must be UTF-8; unicode escapes take exactly 4 or 8 hex digits" {
     const doc = try parseOk(a.allocator(), "k = \"\\u00E9\\U0001F600\"\n\"\xc3\xa9\" = '\xe2\x82\xac'\n");
     try t.expectEqualStrings("\u{e9}\u{1F600}", doc.find("k").?.value.string);
     try t.expectEqualStrings("\u{20ac}", doc.find("\u{e9}").?.value.string);
+}
+
+test "inline tables: one line, no trailing comma, closed afterwards" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const text = "[ext]\nenv = { A = \"1\", b.c = 'x', n = { deep = true }, arr = [\"p\", \"q\"] } # c\nempty = {}\nafter = 2\n";
+    const d = try parseOk(a, text);
+    try t.expectEqualStrings("1", d.find("ext.env.A").?.value.string);
+    try t.expectEqualStrings("x", d.find("ext.env.b.c").?.value.string);
+    try t.expect(d.find("ext.env.n.deep").?.value.boolean);
+    try t.expectEqual(@as(usize, 2), d.find("ext.env.arr").?.value.string_array.len);
+    try t.expectEqual(@as(i64, 2), d.find("ext.after").?.value.int);
+    try t.expectEqual(TableKind.@"inline", d.tableKind("ext.env").?);
+    try t.expectEqual(TableKind.@"inline", d.tableKind("ext.empty").?);
+    try t.expectEqual(TableKind.header, d.tableKind("ext").?);
+    const e = d.find("ext.env.A").?;
+    try t.expectEqualStrings("\"1\"", text[e.value_start..e.value_end]);
+    _ = try parseOk(a, "k = {a=1,b=2}");
+
+    try expectFail("k = { a = 1, }\n", 1, 14, "trailing comma");
+    try expectFail("k = { a = 1,\n b = 2 }\n", 1, 13, "newline in inline table");
+    try expectFail("k = { a = 1\n}\n", 1, 12, "newline in inline table");
+    try expectFail("k = { a = 1", 1, 5, "unterminated inline table");
+    try expectFail("k = { a = 1 b = 2 }\n", 1, 13, "expected ',' or '}'");
+    try expectFail("k = { a = 1, a = 2 }\n", 1, 14, "duplicate key 'k.a'");
+    try expectFail("k = { a = 1 }\n[k]\n", 2, 1, "inline table and cannot be extended");
+    try expectFail("k = { a = 1 }\n[k.b]\n", 2, 1, "inline table and cannot be extended");
+    try expectFail("k = { a = 1 }\nk.b = 2\n", 2, 1, "inline table and cannot be extended");
+    try expectFail("k = { a.b = 1 }\n[k.a.c]\n", 2, 1, "inline table and cannot be extended");
+    try expectFail("k = { b = { c = 1 }, b.d = 2 }\n", 1, 22, "inline table and cannot be extended");
+    try expectFail("k = {}\nk = 1\n", 2, 1, "redefines a table");
 }
 
 test "number edge cases" {
