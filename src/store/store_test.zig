@@ -395,3 +395,113 @@ test "store journal stays bounded: compaction with many retained events reopens"
     try s.j.replay(0, &ev);
     try testing.expectEqual(@as(u32, 100), ev.n);
 }
+
+test "destroy: a failed fsync after the trash rename keeps the tombstone through retry, compaction and a lost rename" {
+    var td: TestDir = .{};
+    const dd = try td.make("tombsync");
+    defer td.remove();
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("gone"));
+        _ = try s.create(mk("stay"));
+        s.faults.point = .destroy_dirsync;
+        try testing.expectError(error.InjectedFault, s.destroy("gone", .{}));
+        try testing.expect(s.tombstones.contains("gone"));
+        try testing.expect(exists(s.inst, ".trash-gone"));
+        // Retry: the dir is absent, but instances/ is not synced yet.
+        try testing.expectError(error.SyncFailed, s.destroy("gone", .{}));
+        try testing.expect(s.tombstones.contains("gone"));
+        try s.compact();
+        // Simulate the crash undoing the unsynced rename.
+        try Dir.rename(s.inst, ".trash-gone", s.inst, "gone", testing.io);
+    }
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        try testing.expectError(error.NotFound, s.get("gone"));
+        try testing.expect(!exists(s.inst, "gone"));
+        try testing.expectEqual(@as(u32, 0), s.repair.from_meta);
+        try testing.expectEqual(@as(u32, 1), s.count());
+        try testing.expectEqual(@as(u32, 0), s.tombstones.count());
+    }
+    // A successful retry retires the tombstone.
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    _ = try s.create(mk("again"));
+    s.faults.point = .destroy_dirsync;
+    try testing.expectError(error.InjectedFault, s.destroy("again", .{}));
+    s.faults.point = .none;
+    try s.destroy("again", .{});
+    try testing.expect(!s.tombstones.contains("again"));
+}
+
+const EventCount = struct {
+    from: u64,
+    n: u32 = 0,
+    pub fn onRecord(self: *EventCount, r: journal.Record) void {
+        if (r.kind == .event and r.seq >= self.from) self.n += 1;
+    }
+};
+
+test "compaction keeps events back to the oldest usable checkpoint cursor" {
+    var td: TestDir = .{};
+    const dd = try td.make("ckkeep");
+    defer td.remove();
+    var first: u64 = 0;
+    {
+        var s = try Store.open(testing.allocator, testing.io, dd, .{});
+        defer s.close();
+        _ = try s.create(mk("k"));
+        try s.transition("k", .active);
+        var seqs: [5]u64 = undefined;
+        for (&seqs) |*q| q.* = try s.appendEvent("ev");
+        first = seqs[1];
+        _ = try s.checkpoint("k", "s1", seqs[1]);
+        _ = try s.checkpoint("k", "s2", seqs[3]);
+        // The agent consumed everything since, without a checkpoint.
+        try s.setCursor("k", s.j.next_seq);
+        try s.compact();
+        var c: EventCount = .{ .from = first };
+        try s.j.replay(0, &c);
+        // Resume may fall back to gen 1 (cursor seqs[1]): events 2..5 stay.
+        try testing.expectEqual(@as(u32, 4), c.n);
+    }
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    try testing.expectEqual(first, (try s.get("k")).ckpt_keep_cursor);
+}
+
+test "evict past the manifest cap commits a session-only checkpoint; resume works" {
+    var td: TestDir = .{};
+    const dd = try td.make("ckcap");
+    defer td.remove();
+    var s = try Store.open(testing.allocator, testing.io, dd, .{ .checkpoint_max_entries = 3, .inode_max = 3 });
+    defer s.close();
+    _ = try s.create(mk("big"));
+    try s.transition("big", .active);
+    var d = try s.inst.openDir(testing.io, "big", .{});
+    for (0..5) |i| {
+        var nb: [32]u8 = undefined;
+        try d.writeFile(testing.io, .{ .sub_path = try std.fmt.bufPrint(&nb, "workspace/f{d}", .{i}), .data = "x" });
+    }
+    // Sparse 1 TiB: costs its allocated blocks, not its length.
+    const f = try d.createFile(testing.io, "workspace/sparse", .{});
+    try f.setLength(testing.io, 1 << 40);
+    f.close(testing.io);
+    d.close(testing.io);
+    const q = try s.quota("big");
+    try testing.expect(!q.over);
+    try testing.expect(q.files_over);
+    try testing.expectError(error.QuotaExceeded, s.checkQuota("big"));
+
+    const info = try s.evict("big", "the-session");
+    try testing.expect(info.incomplete);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const r = try s.resumeInstance(arena.allocator(), "big");
+    try testing.expect(r.has_session);
+    const sess = try s.readSession(testing.allocator, "big");
+    defer testing.allocator.free(sess);
+    try testing.expectEqualStrings("the-session", sess);
+}
