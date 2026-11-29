@@ -39,7 +39,7 @@ pub const Event = struct {
     timestamp_ns: i64 = 0,
 };
 
-pub const Error = error{ NotImplemented, QueueFull, OutOfMemory, SyscallFailed, NotWatched };
+pub const Error = error{ NotImplemented, QueueFull, OutOfMemory, SyscallFailed, NotWatched, TimerOverflow };
 
 /// Fixed-capacity single-threaded FIFO. Push fails with QueueFull, never
 /// blocks or grows. (The bus uses the thread-safe `MpscQueue`.)
@@ -82,7 +82,6 @@ pub const Source = struct {
 };
 
 pub const Loop = struct {
-    stopping: bool = false,
     inner: *loop.Loop = undefined,
     gpa: std.mem.Allocator = std.heap.page_allocator,
 
@@ -105,15 +104,19 @@ pub const Loop = struct {
 
     /// Run until `stop`; calls `handler.onReady(tag)` per ready source.
     /// Callback watches, timers and attached buses run here too.
+    /// Sticky: once stopped, `run` returns at once.
     pub fn run(self: *Loop, handler: anytype) Error!void {
-        if (self.stopping) self.inner.stopping = true;
         try self.inner.run(handler);
-        self.stopping = true;
+        self.inner.stop();
     }
 
+    /// Cross-thread safe (the flag is atomic, the wakeup is an eventfd).
     pub fn stop(self: *Loop) void {
-        self.stopping = true;
         self.inner.stop();
+    }
+
+    pub fn isStopping(self: *const Loop) bool {
+        return self.inner.isStopping();
     }
 
     pub fn deinit(self: *Loop) void {

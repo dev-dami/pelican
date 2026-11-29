@@ -5,7 +5,7 @@ const std = @import("std");
 const linux = std.os.linux;
 
 pub const fd_t = linux.fd_t;
-pub const Error = error{ OutOfMemory, SyscallFailed, NotWatched };
+pub const Error = error{ OutOfMemory, SyscallFailed, NotWatched, TimerOverflow };
 
 /// Called on readiness. `revents` is the epoll mask (EPOLL.IN, .PRI, .HUP...).
 pub const Callback = *const fn (ctx: ?*anyopaque, loop: *Loop, fd: fd_t, revents: u32) void;
@@ -55,7 +55,10 @@ pub const Loop = struct {
     epfd: fd_t,
     timerfd: fd_t,
     wakefd: fd_t,
-    stopping: bool = false,
+    /// Set by `stop` from any thread; read by `run`.
+    stopping: std.atomic.Value(bool) = .init(false),
+    /// Repeating timers stopped because their next deadline overflowed u64.
+    timer_overflows: u64 = 0,
     backend: Backend = .epoll,
     watches: std.ArrayList(Watch) = .empty,
     free_slots: std.ArrayList(u32) = .empty,
@@ -128,8 +131,12 @@ pub const Loop = struct {
 
     /// Cross-thread safe: makes a blocked `run` return after this round.
     pub fn stop(self: *Loop) void {
-        self.stopping = true;
+        self.stopping.store(true, .release);
         self.wake();
+    }
+
+    pub fn isStopping(self: *const Loop) bool {
+        return self.stopping.load(.acquire);
     }
 
     pub fn wake(self: *Loop) void {
@@ -140,12 +147,16 @@ pub const Loop = struct {
     // ---- timers ----
 
     /// Fire `cb` after `delay_ns`, then every `interval_ns` if non-zero.
+    /// error.TimerOverflow if the first deadline does not fit in u64 ns. A
+    /// repeating timer whose next deadline overflows is stopped (logged,
+    /// counted in `timer_overflows`) after its last tick.
     pub fn addTimer(self: *Loop, delay_ns: u64, interval_ns: u64, ctx: ?*anyopaque, cb: TimerCallback) Error!TimerId {
+        const deadline = std.math.add(u64, nowNs(), delay_ns) catch return error.TimerOverflow;
         const id = self.next_timer;
         self.next_timer += 1;
         try self.live.put(self.gpa, id, {});
         errdefer _ = self.live.remove(id);
-        try self.heapPush(.{ .deadline = nowNs() +| delay_ns, .interval = interval_ns, .id = id, .ctx = ctx, .cb = cb });
+        try self.heapPush(.{ .deadline = deadline, .interval = interval_ns, .id = id, .ctx = ctx, .cb = cb });
         try self.rearm();
         return id;
     }
@@ -235,11 +246,16 @@ pub const Loop = struct {
             } else {
                 var next = t;
                 // Fixed-rate; if we fell behind, skip missed ticks.
-                next.deadline = t.deadline + t.interval;
-                if (next.deadline <= now) next.deadline = now + t.interval;
-                self.heapPush(next) catch {
+                if (nextDeadline(t.deadline, t.interval, now)) |d| {
+                    next.deadline = d;
+                    self.heapPush(next) catch {
+                        _ = self.live.remove(t.id);
+                    };
+                } else {
                     _ = self.live.remove(t.id);
-                };
+                    self.timer_overflows += 1;
+                    std.log.warn("events: repeating timer {d} stopped: next deadline overflows", .{t.id});
+                }
             }
             t.cb(t.ctx, self, t.id);
         }
@@ -270,9 +286,17 @@ pub const Loop = struct {
 
     /// Run until `stop` (sticky: a stopped loop returns at once).
     pub fn run(self: *Loop, handler: anytype) Error!void {
-        while (!self.stopping) _ = try self.poll(handler, -1);
+        while (!self.isStopping()) _ = try self.poll(handler, -1);
     }
 };
+
+/// Next fixed-rate deadline after `prev`, skipping ticks already behind
+/// `now`. null when it cannot be represented.
+fn nextDeadline(prev: u64, interval: u64, now: u64) ?u64 {
+    const d = std.math.add(u64, prev, interval) catch return null;
+    if (d > now) return d;
+    return std.math.add(u64, now, interval) catch null;
+}
 
 fn callReady(handler: anytype, tag: u64) void {
     const H = @TypeOf(handler);
@@ -299,7 +323,7 @@ test "timers fire in deadline order; cancel and repeat work" {
         fn cb(ctx: ?*anyopaque, l: *Loop, id: TimerId) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             // Timers already due in the same round still fire after stop.
-            if (l.stopping) return;
+            if (l.isStopping()) return;
             s.order[s.n] = id;
             s.n += 1;
             if (id == s.stop_on or s.n == s.order.len) l.stop();
@@ -330,6 +354,32 @@ test "timers fire in deadline order; cancel and repeat work" {
     try testing.expect(took >= 99 * ms);
     try testing.expect(loop.cancelTimer(rep));
     try testing.expectEqual(@as(usize, 0), loop.timerCount());
+}
+
+test "timer deadlines use checked arithmetic" {
+    var loop = try Loop.initAlloc(testing.allocator);
+    defer loop.deinit();
+    const C = struct {
+        n: usize = 0,
+        fn cb(ctx: ?*anyopaque, _: *Loop, _: TimerId) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.n += 1;
+        }
+    };
+    var c: C = .{};
+    const max = std.math.maxInt(u64);
+    try testing.expectError(error.TimerOverflow, loop.addTimer(max, 0, &c, C.cb));
+    try testing.expectEqual(@as(usize, 0), loop.timerCount());
+    // First tick fits; the repeat deadline does not: fires once, then stops.
+    _ = try loop.addTimer(1, max - 10, &c, C.cb);
+    const t0 = nowNs();
+    while (c.n == 0 and nowNs() - t0 < 5 * std.time.ns_per_s) _ = try loop.poll({}, 50);
+    try testing.expectEqual(@as(usize, 1), c.n);
+    try testing.expectEqual(@as(usize, 0), loop.timerCount());
+    try testing.expectEqual(@as(u64, 1), loop.timer_overflows);
+    try testing.expectEqual(@as(?u64, null), nextDeadline(max - 1, 5, 0));
+    try testing.expectEqual(@as(?u64, 35), nextDeadline(10, 10, 25));
+    try testing.expectEqual(@as(?u64, 20), nextDeadline(10, 10, 15));
 }
 
 test "cancel churn keeps the heap bounded" {
@@ -405,5 +455,5 @@ test "stop from another thread unblocks run" {
     const th = try std.Thread.spawn(.{}, T.go, .{&loop});
     try loop.run({});
     th.join();
-    try testing.expect(loop.stopping);
+    try testing.expect(loop.isStopping());
 }
