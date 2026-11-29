@@ -343,3 +343,41 @@ test "writeAtomic, loadFile and the commands on a temp file" {
     try t.expectEqual(@as(u8, 64), try c.cmdSet(&ctx, &.{ "--config", path, "host.memory" }));
     try t.expectEqual(@as(u8, 64), try c.cmdGet(&ctx, &.{"--config"}));
 }
+
+test "mutated input never panics" {
+    var prng = std.Random.DefaultPrng.init(0xc1);
+    const r = prng.random();
+    const alphabet = "[]{}\"'=.,#\\\n\r\t _-+0123456789abeEfinrstuxGiBMbps\xff";
+    var buf: [arch_example.len + 64]u8 = undefined;
+    var n: usize = 0;
+    while (n < 3000) : (n += 1) {
+        var len: usize = arch_example.len;
+        @memcpy(buf[0..len], arch_example);
+        var k: usize = 0;
+        const edits = 1 + r.uintLessThan(usize, 6);
+        while (k < edits and len > 0) : (k += 1) {
+            const pos = r.uintLessThan(usize, len);
+            switch (r.uintLessThan(u8, 3)) {
+                0 => buf[pos] = alphabet[r.uintLessThan(usize, alphabet.len)],
+                1 => len = pos, // truncate
+                else => if (len < buf.len) {
+                    std.mem.copyBackwards(u8, buf[pos + 1 .. len + 1], buf[pos..len]);
+                    buf[pos] = alphabet[r.uintLessThan(usize, alphabet.len)];
+                    len += 1;
+                },
+            }
+        }
+        var f = Fx.init();
+        defer f.deinit();
+        if (c.parseDiag(f.a(), buf[0..len], &f.d)) |cfg| {
+            // Whatever parses must survive a dump and re-parse unchanged.
+            var aw: std.Io.Writer.Allocating = .init(f.a());
+            try c.writeToml(&cfg, &aw.writer);
+            const again = try c.parseDiag(f.a(), aw.written(), &f.d);
+            try t.expect(!c.diff(&cfg, &again).any());
+        } else |e| {
+            try t.expectEqual(error.InvalidConfig, e);
+            try t.expect(f.d.msg.len > 0);
+        }
+    }
+}
