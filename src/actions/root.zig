@@ -11,8 +11,24 @@
 //! containing NUL skips that plan (reported). Payload text can still start
 //! with `-`, so put `--` before templated operands:
 //! `command = ["git", "checkout", "--", "${event.payload.branch}"]`. Option
-//! forms like `--pr=${...}` are fine. `Dispatcher.warnings` lists templated
-//! operands that are not preceded by `--`.
+//! forms like `--pr=${...}` are fine. This is enforced: with
+//! `Options.strict_argv` (default true) a templated operand without a
+//! preceding literal `--` is a compile error (Diag), unless the rule sets
+//! `allow_unsafe_operands = true`; such rules (and every rule when
+//! strict_argv is false) are listed in `Dispatcher.warnings` instead.
+//!
+//! Render budget: rendered argv bytes per event (len + 1 per argument,
+//! summed over matching rules) are capped by `max_rendered_bytes`. Each rule
+//! renders into a scratch writer bounded by the budget still left, which
+//! stops writing at the limit (EventTooLarge); only rules that fit are
+//! copied into the caller's arena.
+//!
+//! Payload delivery (the daemon chooses): `PELICAN_EVENT_PAYLOAD` is the
+//! file's absolute path, stable for the child (the directory's path is
+//! resolved and its ancestor chain checked at `PayloadDir.open`); or, with
+//! `Dispatcher.payload_fd`, `Plan.payload_fd` is an O_RDONLY|O_CLOEXEC fd on
+//! the same file that the daemon dup2s into the child (clearing CLOEXEC on
+//! the child's copy only) so the child never resolves a path.
 const std = @import("std");
 const linux = std.os.linux;
 const builtin = @import("builtin");
@@ -82,19 +98,48 @@ pub const Dispatcher = struct {
     payload_dir: ?*const PayloadDir = null,
     /// Cap on rendered argv bytes per event across all matching rules.
     max_rendered_bytes: usize = default_max_rendered_bytes,
-    /// Non-fatal lint from compile (e.g. templated operand without `--`).
+    /// Non-fatal lint from compile (templated operand without `--` in rules
+    /// allowed to have one; see `strict_argv`).
     warnings: []const Diag = &.{},
+    /// The `strict_argv` this dispatcher was compiled with.
+    strict_argv: bool = true,
 
     const PrefixRule = struct { prefix: []const u8, idx: u32 };
 
+    pub const Options = struct {
+        /// Strict (default): a templated operand (an argument whose first
+        /// byte comes from substitution) not preceded by a literal `--` is
+        /// a compile error (Diag), because payload text starting with `-`
+        /// would be read as an option. A rule opts out with
+        /// `allow_unsafe_operands = true` (config field, once config has
+        /// it) or by being named in `allow_unsafe_operands` below; opted-out
+        /// rules get a warning instead. false = warnings only.
+        strict_argv: bool = true,
+        /// Rule names exempt from `strict_argv` (the daemon fills this from
+        /// `[actions.<name>] allow_unsafe_operands = true`).
+        allow_unsafe_operands: []const []const u8 = &.{},
+    };
+
     /// Compile and index rules. `rules` must outlive the dispatcher.
     pub fn init(gpa: std.mem.Allocator, rules: []const config.Action) Error!Dispatcher {
-        return compile(gpa, rules, null);
+        return compileWith(gpa, rules, .{}, null);
     }
 
     /// Like `init`; on error.InvalidAction fills `diag` with the culprit.
     pub fn compile(gpa: std.mem.Allocator, rules: []const config.Action, diag: ?*Diag) Error!Dispatcher {
-        var d: Dispatcher = .{ .rules = rules, .arena = .init(gpa) };
+        return compileWith(gpa, rules, .{}, diag);
+    }
+
+    fn allowsUnsafe(r: *const config.Action, opts: Options) bool {
+        if (@hasField(config.Action, "allow_unsafe_operands")) {
+            if (r.allow_unsafe_operands) return true;
+        }
+        for (opts.allow_unsafe_operands) |n| if (std.mem.eql(u8, n, r.name)) return true;
+        return false;
+    }
+
+    pub fn compileWith(gpa: std.mem.Allocator, rules: []const config.Action, opts: Options, diag: ?*Diag) Error!Dispatcher {
+        var d: Dispatcher = .{ .rules = rules, .arena = .init(gpa), .strict_argv = opts.strict_argv };
         errdefer d.arena.deinit();
         const ar = d.arena.allocator();
         const compiled = try ar.alloc(Compiled, rules.len);
@@ -124,6 +169,8 @@ pub const Dispatcher = struct {
             }
             if (argv[0].literal == null) return fail(diag, r.name, "command[0] must be a literal program name (no ${...})");
             if (unguardedOperand(argv[1..])) {
+                if (opts.strict_argv and !allowsUnsafe(r, opts))
+                    return fail(diag, r.name, "templated operand not preceded by \"--\" (strict_argv); add a literal \"--\" before it, use an --opt=${...} form, or set allow_unsafe_operands = true");
                 try warnings.append(ar, .{ .action = r.name, .reason = "templated operand not preceded by \"--\"; payload text starting with '-' would be read as an option" });
             }
             compiled[i] = .{ .argv = argv, .uses_payload = uses };
@@ -544,7 +591,7 @@ const testing = std.testing;
 const test_rules = [_]config.Action{
     .{ .name = "review", .on = "github.pull_request.opened", .instance = "reviewer", .command = &.{ "review", "--pr=${event.payload.number}" }, .memory_max = 512 * 1024 * 1024 },
     .{ .name = "audit", .on = "github.*", .instance = "auditor", .command = &.{"audit"} },
-    .{ .name = "log", .on = "*", .instance = "logger", .command = &.{ "log", "${event.topic}" } },
+    .{ .name = "log", .on = "*", .instance = "logger", .command = &.{ "log", "--", "${event.topic}" } },
     .{ .name = "fix", .on = "review.failed", .instance = "fixer", .command = &.{ "fix", "--code=${event.payload.exit_code}" }, .hibernate_after = true },
     .{ .name = "review2", .on = "github.pull_request.opened", .instance = "reviewer2", .command = &.{"r2"} },
 };
@@ -574,7 +621,7 @@ test "plans: templated argv, env, overrides, failures reported" {
     try testing.expectEqualStrings("reviewer", plans[0].instance);
     try testing.expectEqualStrings("--pr=42", plans[0].command[1]);
     try testing.expectEqual(@as(?u64, 512 * 1024 * 1024), plans[0].memory_max);
-    try testing.expectEqualStrings("github.pull_request.opened", plans[2].command[1]);
+    try testing.expectEqualStrings("github.pull_request.opened", plans[2].command[2]);
     try testing.expectEqual(@as(?u64, null), plans[1].memory_max);
     const env = plans[0].env;
     try testing.expectEqualStrings("PELICAN_EVENT_TOPIC", env[0].name);
@@ -618,7 +665,7 @@ const Collect = struct {
     fn onPlan(ctx: ?*anyopaque, p: *const Plan, _: *const events.Event) void {
         const s: *Collect = @ptrCast(@alignCast(ctx.?));
         s.names[s.n] = p.action.name;
-        const a = if (p.command.len > 1) p.command[1] else "";
+        const a = if (p.command.len > 1) p.command[p.command.len - 1] else "";
         @memcpy(s.argv1[s.n][0..a.len], a);
         s.argv1[s.n][a.len] = 0;
         s.n += 1;
@@ -754,9 +801,20 @@ test "argv safety: literal argv[0], NUL skips the plan, -- lint" {
         .{ .name = "guarded", .on = "a", .instance = "i", .command = &.{ "git", "checkout", "--", "${event.payload.b}" } },
         .{ .name = "option", .on = "a", .instance = "i", .command = &.{ "tool", "--b=${event.payload.b}" } },
     };
-    var d = try Dispatcher.init(testing.allocator, &rules);
+    // Strict by default: the unguarded operand is a compile error.
+    try testing.expectError(error.InvalidAction, Dispatcher.compile(testing.allocator, &rules, &diag));
+    try testing.expectEqualStrings("unguarded", diag.action);
+    try testing.expect(std.mem.indexOf(u8, diag.reason, "strict_argv") != null);
+    // The rule opts out by name: compiles, with a warning.
+    var d = try Dispatcher.compileWith(testing.allocator, &rules, .{ .allow_unsafe_operands = &.{"unguarded"} }, &diag);
     defer d.deinit(testing.allocator);
+    try testing.expect(d.strict_argv);
     try testing.expectEqual(@as(usize, 1), d.warnings.len);
+    // Non-strict: warnings only.
+    var d3 = try Dispatcher.compileWith(testing.allocator, &rules, .{ .strict_argv = false }, null);
+    defer d3.deinit(testing.allocator);
+    try testing.expect(!d3.strict_argv);
+    try testing.expectEqual(@as(usize, 1), d3.warnings.len);
     try testing.expectEqualStrings("unguarded", d.warnings[0].action);
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
@@ -873,7 +931,7 @@ test "fix2: 1000 rules each rendering 1 MiB keep peak memory under the cap" {
 }
 
 test "router: a sink re-entering the router does not reset the outer arena" {
-    const rules = [_]config.Action{.{ .name = "r", .on = "a.*", .instance = "i", .command = &.{ "run", "${event.topic}" } }};
+    const rules = [_]config.Action{.{ .name = "r", .on = "a.*", .instance = "i", .command = &.{ "run", "--", "${event.topic}" } }};
     var d = try Dispatcher.init(testing.allocator, &rules);
     defer d.deinit(testing.allocator);
     const S = struct {
@@ -886,7 +944,7 @@ test "router: a sink re-entering the router does not reset the outer arena" {
                 const sub = s.router.subscriber();
                 // Re-enter with enough work to reuse freed arena memory.
                 for (0..50) |_| sub.on_event(sub.ctx, &.{ .topic = "a.inner-event-with-a-long-topic" });
-                s.outer_ok = std.mem.eql(u8, p.command[1], "a.outer");
+                s.outer_ok = std.mem.eql(u8, p.command[2], "a.outer");
             } else s.inner += 1;
         }
     };
@@ -932,7 +990,7 @@ test "scheduler emits schedule.<name> on the loop timer and drives actions" {
     var bus = try events.Bus.init(testing.allocator, .{});
     defer bus.deinit();
     try bus.attach(&loop);
-    const rules = [_]config.Action{.{ .name = "tick", .on = "schedule.fast", .instance = "cron", .command = &.{ "run", "${event.source}" } }};
+    const rules = [_]config.Action{.{ .name = "tick", .on = "schedule.fast", .instance = "cron", .command = &.{ "run", "--", "${event.source}" } }};
     var d = try Dispatcher.init(testing.allocator, &rules);
     defer d.deinit(testing.allocator);
     var col: Collect = .{};
