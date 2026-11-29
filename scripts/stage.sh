@@ -12,7 +12,16 @@
 #     you, not group/other-writable unless root-owned and sticky (like /tmp);
 #   - it is owned by you and holds the .pelican-stage marker this script
 #     writes (release.sh drops the marker from tarballs).
-# A symlink (with or without a trailing slash) is never replaced.
+# A symlink (with or without a trailing slash) is never replaced, and an
+# out-dir that appears after these checks is never moved or deleted: the
+# final step claims the name with mkdir, which fails if anything is there.
+# The old tree waits in a backup dir until the new one is in place; if the
+# promotion fails it goes back, or, if the name was taken meanwhile, stays in
+# the backup dir named in the error.
+#
+# PELICAN_STAGE_HOOK (tests only): run as "$PELICAN_STAGE_HOOK <point> <out>"
+# at before-promote (status ignored) and promote (non-zero fails the
+# promotion), to inject races and failures.
 set -euo pipefail
 umask 022
 usage() { echo "usage: $0 <pelican-binary> [--out] <out-dir>" >&2; exit 64; }
@@ -29,6 +38,9 @@ me="$(id -u)"
 die() { echo "stage.sh: $*" >&2; exit 1; }
 [[ -f "$bin" ]] || die "no binary at $bin"
 [[ -n "$out" ]] || usage
+nl=$'\n'
+# A newline would cut the chain walk below short (read stops at it).
+[[ "$out" != *"$nl"* ]] || die "refusing out-dir with a newline in it"
 
 # Normalise: absolute, no trailing slashes, no . or .. components.
 [[ "$out" == /* ]] || out="$PWD/$out"
@@ -50,6 +62,16 @@ trusted_dir() {
     die "refusing $d: group- or other-writable (mode $m) and not a root-owned sticky dir"
   fi
 }
+# ours DIR: DIR is a stage.sh tree owned by us (sets why on failure).
+ours() {
+  why=""
+  if [[ -L "$1" || ! -d "$1" ]]; then why="not a real directory"
+  elif ! (trusted_chain "$1") 2>/dev/null; then why="untrusted path chain"
+  elif [[ "$(stat -c %u "$1")" != "$me" ]]; then why="not owned by uid $me"
+  elif [[ ! -f "$1/$marker" || -L "$1/$marker" ]]; then why="not made by stage.sh (no $marker)"
+  fi
+  [[ -z "$why" ]]
+}
 # trusted_chain DIR: every existing directory from / down to DIR, included.
 trusted_chain() {
   local cur="" comp
@@ -67,6 +89,7 @@ trusted_chain "$parent"
 mkdir -p "$parent"
 trusted_chain "$parent"
 
+existed=0
 if [[ -L "$out" ]]; then
   die "refusing $out: it is a symbolic link"
 elif [[ -e "$out" ]]; then
@@ -76,15 +99,29 @@ elif [[ -e "$out" ]]; then
       *) die "refusing to replace existing $out: pass it with --out, or use a path below $repo/dist/" ;;
     esac
   fi
-  trusted_chain "$out"
-  [[ "$(stat -c %u "$out")" == "$me" ]] || die "refusing to replace $out: not owned by uid $me"
-  [[ -f "$out/$marker" && ! -L "$out/$marker" ]] \
-    || die "refusing to replace $out: not made by stage.sh (no $marker)"
+  ours "$out" || die "refusing to replace $out: $why"
+  existed=1
 fi
 
+stage_hook() { if [[ -n "${PELICAN_STAGE_HOOK:-}" ]]; then "$PELICAN_STAGE_HOOK" "$1" "$out"; fi; }
+
 tmp="$(mktemp -d "$parent/.pelican-stage.XXXXXX")"
-old=""
-trap 'rm -rf "$tmp"; if [[ -n "$old" ]]; then rm -rf "$old"; fi' EXIT
+backup="" promoted=0
+cleanup() {
+  rm -rf "$tmp"
+  [[ -n "$backup" ]] || return 0
+  if [[ ! -e "$backup/tree" ]]; then
+    rmdir "$backup" 2>/dev/null || true
+  elif (( promoted )); then
+    rm -rf "$backup"
+  elif [[ ! -e "$out" && ! -L "$out" ]] && mv -T "$backup/tree" "$out" 2>/dev/null; then
+    rmdir "$backup" 2>/dev/null || true
+    echo "stage.sh: put the old tree back at $out" >&2
+  else
+    echo "stage.sh: the old tree is kept at $backup/tree" >&2
+  fi
+}
+trap cleanup EXIT
 mkdir "$tmp/bin"
 : >"$tmp/$marker"
 install -m 0755 "$bin" "$tmp/bin/pelican"
@@ -94,9 +131,19 @@ for f in pelican.toml pelican.service pelican-user.service LICENSE README; do
 done
 chmod 0755 "$tmp" "$tmp/bin"
 
-if [[ -e "$out" ]]; then
-  old="$(mktemp -d "$parent/.pelican-old.XXXXXX")"
-  mv -T "$out" "$old/tree"
+if (( existed )); then
+  # Move the old tree aside, then check that what moved is still the tree
+  # validated above; if not, cleanup puts it back.
+  backup="$(mktemp -d "$parent/.pelican-old.XXXXXX")"
+  mv -T "$out" "$backup/tree" || die "cannot move $out aside"
+  ours "$backup/tree" || die "refusing to replace $out: it changed during staging ($why)"
 fi
-mv -T "$tmp" "$out"
+stage_hook before-promote || true
+# Claim the name: mkdir fails if anything appeared there since the checks.
+mkdir "$out" 2>/dev/null || die "refusing $out: something appeared there during staging; left it alone"
+if ! stage_hook promote || ! mv -T "$tmp" "$out"; then
+  rmdir "$out" 2>/dev/null || true
+  die "could not move the new tree into $out"
+fi
+promoted=1
 echo "$out"
