@@ -89,7 +89,13 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
         try l.append(arena, if (p.userns_uid_map)
             .{ .name = "uid_map", .status = .ok, .detail = "uid/gid map writes succeed in a new user namespace" }
         else
-            .{ .name = "uid_map", .status = .warn, .detail = "uid_map write denied: user namespace has no capabilities (AppArmor restriction)", .hint = apparmor_hint });
+            .{
+                .name = "uid_map",
+                .status = .warn,
+                .detail = if (p.apparmor_restrict_userns orelse 0 != 0) "uid_map write denied: user namespace has no capabilities (AppArmor restriction, see above)" else "uid_map write denied in a new user namespace",
+                // The sysctl line above already carries the AppArmor fix.
+                .hint = if (p.apparmor_restrict_userns == null) "check the LSM policy for user namespaces (AppArmor/SELinux)" else null,
+            });
     try l.append(arena, if (p.overlay_userns)
         .{ .name = "overlayfs", .status = .ok, .detail = "overlay mounts work inside a user namespace" }
     else if (p.overlayfs)
