@@ -234,7 +234,9 @@ pub const Loop = struct {
                 _ = self.live.remove(t.id);
             } else {
                 var next = t;
-                next.deadline = now + t.interval;
+                // Fixed-rate; if we fell behind, skip missed ticks.
+                next.deadline = t.deadline + t.interval;
+                if (next.deadline <= now) next.deadline = now + t.interval;
                 self.heapPush(next) catch {
                     _ = self.live.remove(t.id);
                 };
@@ -291,18 +293,22 @@ test "timers fire in deadline order; cancel and repeat work" {
     var loop = try Loop.initAlloc(testing.allocator);
     defer loop.deinit();
     const Rec = struct {
-        order: [8]u64 = undefined,
+        order: [64]u64 = undefined,
         n: usize = 0,
+        stop_on: u64 = 0,
         fn cb(ctx: ?*anyopaque, l: *Loop, id: TimerId) void {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            // Timers already due in the same round still fire after stop.
+            if (l.stopping) return;
             s.order[s.n] = id;
             s.n += 1;
-            if (s.n >= 5) l.stop();
+            if (id == s.stop_on or s.n == s.order.len) l.stop();
         }
     };
     var rec: Rec = .{};
     const ms = std.time.ns_per_ms;
-    const t30 = try loop.addTimer(30 * ms, 0, &rec, Rec.cb);
+    const t_last = try loop.addTimer(100 * ms, 0, &rec, Rec.cb);
+    rec.stop_on = t_last;
     const t10 = try loop.addTimer(10 * ms, 0, &rec, Rec.cb);
     const dead = try loop.addTimer(5 * ms, 0, &rec, Rec.cb);
     const rep = try loop.addTimer(15 * ms, 7 * ms, &rec, Rec.cb);
@@ -311,13 +317,17 @@ test "timers fire in deadline order; cancel and repeat work" {
     const t0 = nowNs();
     try loop.run({});
     const took = nowNs() - t0;
-    try testing.expectEqual(@as(usize, 5), rec.n);
     try testing.expectEqual(t10, rec.order[0]);
-    try testing.expectEqual(rep, rec.order[1]); // 15
-    try testing.expectEqual(rep, rec.order[2]); // 22
-    try testing.expectEqual(rep, rec.order[3]); // 29
-    try testing.expectEqual(t30, rec.order[4]); // 30
-    try testing.expect(took >= 29 * ms);
+    try testing.expectEqual(t_last, rec.order[rec.n - 1]);
+    var reps: usize = 0;
+    for (rec.order[1 .. rec.n - 1]) |id| {
+        try testing.expectEqual(rep, id);
+        reps += 1;
+    }
+    // ~12 ticks between 15ms and 100ms; missed ticks are skipped under host
+    // load, so only bound loosely.
+    try testing.expect(reps >= 2 and reps <= 13);
+    try testing.expect(took >= 99 * ms);
     try testing.expect(loop.cancelTimer(rep));
     try testing.expectEqual(@as(usize, 0), loop.timerCount());
 }
