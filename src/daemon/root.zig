@@ -17,6 +17,7 @@ pub const backend = @import("backend.zig");
 pub const server = @import("server.zig");
 pub const modules = @import("modules.zig");
 pub const fsx = @import("fsx.zig");
+pub const rundir = @import("rundir.zig");
 
 pub const Options = struct {
     /// Override config dir (default: platform paths).
@@ -73,16 +74,33 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     const a = ctx.arena;
     const paths = try resolve(a, ctx.env, opts);
     const mode = platform.detectMode();
-    try makeDir(ctx.io, paths.run_dir, if (mode == .root) 0o755 else 0o700);
+    var why: []const u8 = "";
+    const dfd = rundir.openRunDir(ctx.io, paths.run_dir, if (mode == .root) 0o755 else 0o700, &why) catch |e| {
+        ctx.err.print("pelican daemon: run dir {s}: {s} ({s})\n", .{ paths.run_dir, why, @errorName(e) }) catch {};
+        return e;
+    };
+    defer _ = linux.close(dfd);
     try makeDir(ctx.io, paths.data_dir, 0o700);
 
-    if (try alreadyRunning(a, ctx.io, paths)) |pid| {
-        ctx.err.print("pelican daemon: already running (pid {d}) on {s}\n", .{ pid, paths.socket }) catch {};
-        return error.AlreadyRunning;
-    }
+    // The lock decides who owns the run dir; taken before the socket is touched.
+    const lock_fd = rundir.lock(dfd) catch |e| {
+        if (e == error.AlreadyRunning) {
+            if (rundir.readPid(dfd)) |pid|
+                ctx.err.print("pelican daemon: already running (pid {d}) on {s}\n", .{ pid, paths.socket }) catch {}
+            else
+                ctx.err.print("pelican daemon: already running on {s}\n", .{paths.socket}) catch {};
+        }
+        return e;
+    };
+    defer _ = linux.close(lock_fd);
 
+    // Readiness: the child writes one byte here once it listens.
+    var ready_fd: i32 = -1;
+    defer if (ready_fd >= 0) {
+        _ = linux.close(ready_fd);
+    };
     if (!opts.foreground) {
-        if (try daemonize(ctx, paths)) return; // parent: child is up
+        if (try daemonize(ctx, paths, &ready_fd)) return; // parent: child is up
     }
 
     // Signals go through a signalfd; the default actions must not fire.
@@ -111,16 +129,20 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         }
     }
     const sock_mode: u32 = if (sock_gid != null) 0o660 else 0o600;
-    const lfd = try listenUnix(paths.socket, sock_mode, sock_gid);
+    const bound = rundir.bindSocket(dfd, sock_mode, sock_gid) catch |e| {
+        if (e == error.SocketPathTaken)
+            ctx.err.print("pelican daemon: {s} exists and is not a socket; refusing to replace it\n", .{paths.socket}) catch {};
+        return e;
+    };
     defer {
-        _ = linux.close(lfd);
-        unlinkPath(paths.socket);
+        _ = linux.close(bound.listen_fd);
+        _ = rundir.unlinkIfOurs(dfd, rundir.sock_name, bound.socket);
     }
-    try writePidFile(a, ctx.io, paths.run_dir);
-    defer unlinkPath(std.fs.path.join(a, &.{ paths.run_dir, pid_file }) catch "");
+    const pid_id = try rundir.writePid(dfd);
+    defer _ = rundir.unlinkIfOurs(dfd, rundir.pid_name, pid_id);
 
     var srv = try server.Server.init(ctx.gpa, mods.backend(), .{
-        .listen_fd = lfd,
+        .listen_fd = bound.listen_fd,
         .signal_fd = sfd,
         .policy = policy,
         .log = ctx.err,
@@ -128,6 +150,11 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     });
     defer srv.deinit();
     logLine(ctx.err, "listening on {s} (mode {s}, pid {d}, socket {o})", .{ paths.socket, @tagName(mode), linux.getpid(), sock_mode });
+    if (ready_fd >= 0) {
+        _ = linux.write(ready_fd, "1", 1);
+        _ = linux.close(ready_fd);
+        ready_fd = -1;
+    }
     try srv.run();
 }
 
@@ -139,12 +166,6 @@ fn makeDir(io: std.Io, path: []const u8, mode: u32) !void {
     var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return;
     _ = linux.chmod(z, mode);
-}
-
-fn unlinkPath(path: []const u8) void {
-    var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&buf, "{s}", .{path}) catch return;
-    _ = linux.unlink(z);
 }
 
 fn sockAddr(path: []const u8) !linux.sockaddr.un {
@@ -168,62 +189,26 @@ pub fn connectUnix(path: []const u8) !i32 {
     return fd;
 }
 
-/// Bind + listen (non-blocking). The socket file is created with `mode`
-/// (umask is tightened around bind so it is never wider), then chowned to
-/// `gid` if given.
-pub fn listenUnix(path: []const u8, mode: u32, gid: ?u32) !i32 {
-    const addr = try sockAddr(path);
-    unlinkPath(path);
-    const r = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
-    if (linux.errno(r) != .SUCCESS) return error.SocketFailed;
-    const fd: i32 = @intCast(r);
-    errdefer _ = linux.close(fd);
-    const old = linux.syscall1(.umask, 0o177);
-    const b = linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
-    _ = linux.syscall1(.umask, old);
-    if (linux.errno(b) != .SUCCESS) return error.BindFailed;
-    const z: [*:0]const u8 = @ptrCast(&addr.path);
-    if (gid) |g| _ = linux.chown(z, 0, g);
-    if (linux.errno(linux.chmod(z, mode)) != .SUCCESS) return error.ChmodFailed;
-    if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) return error.ListenFailed;
-    return fd;
-}
-
-/// pid of a live daemon answering on the socket, or null (stale files removed).
-fn alreadyRunning(a: std.mem.Allocator, io: std.Io, paths: modules.Paths) !?i32 {
-    const pf = try std.fs.path.join(a, &.{ paths.run_dir, pid_file });
-    const text = std.Io.Dir.cwd().readFileAlloc(io, pf, a, .limited(64)) catch return null;
-    const pid = std.fmt.parseInt(i32, std.mem.trim(u8, text, " \n"), 10) catch return null;
-    if (pid > 0 and pid != linux.getpid() and linux.errno(linux.kill(pid, @enumFromInt(0))) == .SUCCESS) {
-        if (connectUnix(paths.socket)) |fd| {
-            _ = linux.close(fd);
-            return pid;
-        } else |_| {}
-    }
-    unlinkPath(pf);
-    unlinkPath(paths.socket);
-    return null;
-}
-
-fn writePidFile(a: std.mem.Allocator, io: std.Io, run_dir: []const u8) !void {
-    const pf = try std.fs.path.join(a, &.{ run_dir, pid_file });
-    const f = try std.Io.Dir.cwd().createFile(io, pf, .{});
-    defer f.close(io);
-    var buf: [24]u8 = undefined;
-    try f.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "{d}\n", .{linux.getpid()}));
-}
-
-/// Fork into the background. Returns true in the parent once the child's
-/// socket accepts connections; false in the child, which carries on.
-fn daemonize(ctx: *Ctx, paths: modules.Paths) !bool {
+/// Fork into the background. Returns true in the parent once the child
+/// reports (through a pipe) that it is listening; false in the child, which
+/// carries on with `ready_fd` set to the pipe's write end.
+fn daemonize(ctx: *Ctx, paths: modules.Paths, ready_fd: *i32) !bool {
     const logp = try std.fs.path.join(ctx.arena, &.{ paths.run_dir, log_file });
+    var fds: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
     const r = linux.fork();
-    if (linux.errno(r) != .SUCCESS) return error.ForkFailed;
+    if (linux.errno(r) != .SUCCESS) {
+        _ = linux.close(fds[0]);
+        _ = linux.close(fds[1]);
+        return error.ForkFailed;
+    }
     if (r == 0) {
+        _ = linux.close(fds[0]);
+        ready_fd.* = fds[1];
         _ = linux.setsid();
         var buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const z = try std.fmt.bufPrintZ(&buf, "{s}", .{logp});
-        const lf = linux.open(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o600);
+        const lf = linux.open(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
         const nul = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
         if (linux.errno(nul) == .SUCCESS) _ = linux.dup2(@intCast(nul), 0);
         if (linux.errno(lf) == .SUCCESS) {
@@ -232,22 +217,30 @@ fn daemonize(ctx: *Ctx, paths: modules.Paths) !bool {
         }
         return false;
     }
+    _ = linux.close(fds[1]);
+    defer _ = linux.close(fds[0]);
     const pid: i32 = @intCast(r);
+    var pfd = [1]linux.pollfd{.{ .fd = fds[0], .events = linux.POLL.IN, .revents = 0 }};
     const deadline = loop.nowMs() + 10_000;
-    while (loop.nowMs() < deadline) {
-        var status: u32 = 0;
-        const w = linux.waitpid(pid, &status, linux.W.NOHANG);
-        if (linux.errno(w) == .SUCCESS and w == @as(usize, @intCast(pid))) {
-            ctx.err.print("pelican daemon: exited during startup; see {s}\n", .{logp}) catch {};
-            return error.StartupFailed;
-        }
-        if (connectUnix(paths.socket)) |fd| {
-            _ = linux.close(fd);
+    while (true) {
+        const left = deadline - loop.nowMs();
+        if (left <= 0) break;
+        const pr = linux.poll(&pfd, 1, @intCast(left));
+        if (linux.errno(pr) == .INTR) continue;
+        if (linux.errno(pr) != .SUCCESS) break;
+        if (pr == 0) break;
+        var b: [1]u8 = undefined;
+        const n = linux.read(fds[0], &b, 1);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) == .SUCCESS and n == 1) {
             ctx.out.print("pelican daemon started (pid {d}), socket {s}, log {s}\n", .{ pid, paths.socket, logp }) catch {};
             return true;
-        } else |_| {}
-        var ts: linux.timespec = .{ .sec = 0, .nsec = 50_000_000 };
-        _ = linux.nanosleep(&ts, null);
+        }
+        // EOF: the child exited (or closed the pipe) before listening.
+        var status: u32 = 0;
+        _ = linux.waitpid(pid, &status, 0);
+        ctx.err.print("pelican daemon: exited during startup; see {s}\n", .{logp}) catch {};
+        return error.StartupFailed;
     }
     ctx.err.print("pelican daemon: did not come up within 10s; see {s}\n", .{logp}) catch {};
     return error.StartupFailed;

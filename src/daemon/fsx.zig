@@ -81,7 +81,12 @@ fn toZ(buf: []u8, s: []const u8) Error![*:0]const u8 {
 pub fn openDirNoFollow(path: []const u8) Error!i32 {
     var b: [std.fs.max_path_bytes + 1]u8 = undefined;
     const r = linux.open(try toZ(&b, path), .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
-    if (linux.errno(r) != .SUCCESS) return mapErrno(linux.errno(r));
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        // O_DIRECTORY|O_NOFOLLOW on a symlink gives ENOTDIR.
+        .NOTDIR, .LOOP => return error.PathEscapes,
+        else => |e| return mapErrno(e),
+    }
     return @intCast(r);
 }
 
