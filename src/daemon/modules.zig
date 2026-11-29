@@ -601,6 +601,10 @@ pub const Modules = struct {
         spec.diag = &diag;
         var binds: []images.OpenBind = &.{};
         defer images.closeBinds(binds);
+        // Pinned lower-layer fds from images.openLayers; held open until launch
+        // returns so the overlay mounts from the fds, never re-resolving paths.
+        var lowers: []images.store.LowerLayer = &.{};
+        defer images.store.closeLowers(lowers);
         switch (rung) {
             .full => {
                 const image = self.imageFor(a, image_in);
@@ -611,8 +615,16 @@ pub const Modules = struct {
                     return e;
                 };
                 binds = l.binds;
+                lowers = l.lower;
+                // TODO(round 2, c3): overlay from the pinned fds. /proc/self/fd/N
+                // lowerdirs give EINVAL once the child is in its own mount ns, so
+                // isolation needs fd-based assembly (fsopen/fsconfig in the child).
+                // Until then mount the validated paths; the fds stay open to pin
+                // the layer inodes for the launch.
+                const lower_paths = try a.alloc([]const u8, l.lower.len);
+                for (l.lower, lower_paths) |layer, *lp| lp.* = layer.path;
                 spec.rootfs = .{
-                    .lower = l.lower,
+                    .lower = lower_paths,
                     .upper = try std.fs.path.join(a, &.{ dir, "upper" }),
                     .work = try std.fs.path.join(a, &.{ dir, "work" }),
                 };
