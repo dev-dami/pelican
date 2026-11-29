@@ -17,8 +17,9 @@
 //!      is high. A request that needs room may evict passive (idle,
 //!      awaiting, frozen) residents, but only when the projected bytes of
 //!      the victims suffice; otherwise nothing is evicted. Freed bytes are
-//!      credited only once a later snapshot shows the victims gone plus a
-//!      fresh parent charge reading: the request is queued `reclaiming`
+//!      credited only once a snapshot shows the victims gone (teardown
+//!      confirmed) and carries a direct parent charge reading taken after
+//!      that: the request is queued `reclaiming`
 //!      meanwhile. Running execs are never victims of this speculative
 //!      reclaim. Each request costs O(log n): prefix sums over the sorted
 //!      victim list with a cursor that persists across failed attempts.
@@ -27,7 +28,12 @@
 //!      and the elastic split leaves its room free). After head_timeout_ms
 //!      it may preempt the lowest-priority residents (preemption on) or is
 //!      rejected (starved_timeout); at 2 x head_timeout_ms it is rejected
-//!      whatever happens, so the queue never stalls indefinitely.
+//!      whatever happens. These waits count only eligible time (not gated
+//!      by PSI, not in backoff); separately, any request is rejected once
+//!      2 x head_timeout_ms + 8 x resume_backoff_ms have passed since it
+//!      arrived, so the queue never stalls indefinitely. A timed-out head
+//!      preempts only runners strictly below its own priority, and its
+//!      reserved room holds through hysteresis in the final allocation.
 //!   5. suspend: freeze candidates, when configured
 //!   6. elastic split: min guaranteed, weighted fair share of demand,
 //!      leftover lent to busy instances; sum(memory.high) <= pool always
@@ -60,7 +66,10 @@
 //!       letting idle headroom be used.
 //!     * strict: sum(memory.max) <= pool - parent_reserve at all times. The
 //!       hard caps are memory.high plus a weighted share of the slack, the
-//!       caps of victims still being torn down count against the total, and
+//!       caps of victims still being torn down (chosen this tick or in
+//!       flight, until a snapshot shows them evicted) count against the
+//!       total; while they do, no resident grows past its applied max and
+//!       arrivals wait (`reclaiming`) unless they fit what is left; and
 //!       Plan.limits lists max decreases before increases, so applying the
 //!       plan in order never exceeds the total. The parent cannot OOM; an
 //!       instance that cannot reclaim under its own max is OOM-killed alone.
@@ -166,8 +175,9 @@ pub const Settings = struct {
     /// Anti-thrash: an instance evicted for pressure may not resume within
     /// this long (doubling per repeated cycle, up to 8x). Waived only after
     /// full recovery (PSI under admit_psi_resume, PSI full 0, usage under the
-    /// low watermark) for resume_calm_ticks consecutive ticks, and never in
-    /// a tick that sheds a passive resident.
+    /// low watermark) for resume_calm_ticks consecutive ticks; a tick that
+    /// sheds or OOM-kills any resident (pressure, budget, slot, shrink,
+    /// preempted, oom_killed) is not calm and resets the count.
     resume_backoff_ms: u64 = 30_000,
     resume_calm_ticks: u32 = 3,
     hard_limit_mode: HardLimitMode = .overcommit,
@@ -216,8 +226,14 @@ pub const Instance = struct {
     memory_anon: u64 = 0,
     /// memory.events oom_kill (cumulative). A rise since the last snapshot
     /// means the kernel killed this instance (oom.group): it is evicted and
-    /// counted. Needs a stateful governor (initAlloc).
+    /// counted. Needs a stateful governor (initAlloc). For an evicted
+    /// instance, the last count read before its cgroup was removed.
     oom_kill: u64 = 0,
+    /// Generation of the cgroup `oom_kill` was read from: the daemon bumps
+    /// it every time it (re)creates this instance's cgroup, so a counter
+    /// that restarted at 0 under the same id is told apart from the old
+    /// one. 0 = unknown (a counter that went down is then taken as reset).
+    cgroup_gen: u64 = 0,
     cpu_weight: u32 = 100,
     priority: i8 = 0,
     last_active_ms: i64 = 0,
@@ -265,9 +281,11 @@ pub const Snapshot = struct {
     /// memory.current of the pelican base cgroup (instances plus runtime);
     /// 0 = unknown.
     base_memory_current: u64 = 0,
-    /// memory.current of the instances' parent cgroup, read for this
-    /// snapshot (fresh); null = unknown. Includes file cache left by evicted
-    /// instances.
+    /// memory.current of the instances' parent cgroup, read directly for
+    /// this snapshot AFTER the instance states (so it reflects every
+    /// teardown they report); null = unknown. Includes file cache left by
+    /// evicted instances. Only this reading credits evicted bytes or lands
+    /// a staged parent shrink; base_memory_current never does.
     parent_memory_current: ?u64 = null,
     /// memory.max applied to the instances' parent cgroup; 0 = unknown (the
     /// governor then uses what it last decided).
@@ -419,8 +437,19 @@ const Memo = struct {
     /// An eviction was issued at this time and the instance has not yet
     /// shown up as evicted: in flight (not a candidate, not yet credited).
     evict_ms: ?i64 = null,
-    /// memory.events oom_kill already accounted.
+    /// memory.events oom_kill last read, and the cgroup generation it was
+    /// read from.
     oom_seen: u64 = 0,
+    oom_gen: u64 = 0,
+    /// Bytes of an issued eviction not yet confirmed gone (the instance was
+    /// still resident, or not yet seen, in every snapshot since).
+    pending: u64 = 0,
+    /// The request this id last waited as (arrived_ms) and how long it has
+    /// been eligible (not gated by pressure, not in backoff).
+    req_arrived: ?i64 = null,
+    elig_ms: u64 = 0,
+    /// Scratch for confirmTeardowns: resident in the current snapshot.
+    mark: bool = false,
 };
 const MemoMap = std.StringHashMapUnmanaged(Memo);
 
@@ -434,10 +463,19 @@ const Carry = struct {
     shrink_ticks: u32 = 0,
     /// Consecutive fully calm ticks (backoff waiver).
     calm_ticks: u32 = 0,
-    /// Bytes of issued evictions not yet confirmed by a fresh charge
-    /// reading: counted as still charged until one arrives.
+    /// Bytes of evicted instances whose teardown is confirmed (gone from a
+    /// snapshot) but no direct parent reading has been taken since: counted
+    /// as still charged until one arrives. Stateless: every issued eviction.
     ghost: u128 = 0,
+    /// sum(Memo.pending): issued evictions not yet confirmed gone.
+    pending_total: u128 = 0,
+    /// now_ms of the previous plan (eligible-wait accrual).
+    last_now: ?i64 = null,
 };
+
+/// Eligible wait of one request this tick (stateful governor), stored back
+/// into the memo by `remember`.
+const EligRec = struct { id: []const u8, arrived: i64, elig: u64 };
 
 pub const Governor = struct {
     budget: Budget,
@@ -479,23 +517,36 @@ pub const Governor = struct {
         self.settings = snap.settings;
         self.gen +%= 1;
         const memo: ?*MemoMap = if (self.gpa != null) &self.memo else null;
-        const p = try planImpl(arena, snap, &self.policy, memo, &self.carry);
+        if (memo != null) self.confirmTeardowns(snap);
+        var elig: std.ArrayList(EligRec) = .empty;
+        const p = try planImpl(arena, snap, &self.policy, memo, &self.carry, &elig);
+        self.carry.last_now = snap.now_ms;
         self.oom_kills_total += p.oom_kills.len;
-        // Evicted bytes stay counted until a fresh charge reading.
-        for (p.evict) |e| self.carry.ghost += e.freed;
-        if (self.gpa) |gpa| try self.remember(gpa, snap, p);
+        if (self.gpa) |gpa| {
+            try self.remember(gpa, snap, p, elig.items);
+        } else {
+            // Stateless: evicted bytes stay counted until a direct reading.
+            for (p.evict) |e| self.carry.ghost += e.freed;
+        }
         return p;
     }
 
-    fn remember(self: *Governor, gpa: std.mem.Allocator, snap: Snapshot, p: Plan) Error!void {
+    fn remember(self: *Governor, gpa: std.mem.Allocator, snap: Snapshot, p: Plan, elig: []const EligRec) Error!void {
         for (snap.instances) |*inst| {
             const m = try self.memoFor(gpa, inst.id);
-            // First sight: take the current count as the baseline.
-            if (m.gen == 0) m.oom_seen = inst.oom_kill else m.oom_seen = @max(m.oom_seen, inst.oom_kill);
+            // Last count read and its cgroup generation (first sight: the
+            // baseline). planImpl compared against these already.
+            m.oom_seen = inst.oom_kill;
+            m.oom_gen = inst.cgroup_gen;
             if (!inst.resident()) m.evict_ms = null;
             m.gen = self.gen;
         }
         for (snap.requests) |*r| (try self.memoFor(gpa, r.id)).gen = self.gen;
+        for (elig) |e| {
+            const m = try self.memoFor(gpa, e.id);
+            m.req_arrived = e.arrived;
+            m.elig_ms = e.elig;
+        }
         for (p.limits) |l| {
             const m = try self.memoFor(gpa, l.id);
             m.high = l.high;
@@ -510,7 +561,14 @@ pub const Governor = struct {
             m.high = a.high;
             m.max = a.max;
             m.evict_ms = null;
+            m.req_arrived = null;
+            m.elig_ms = 0;
             m.gen = self.gen;
+        }
+        for (p.reject) |r| {
+            const m = try self.memoFor(gpa, r.id);
+            m.req_arrived = null;
+            m.elig_ms = 0;
         }
         for (p.evict) |e| {
             const m = try self.memoFor(gpa, e.id);
@@ -523,19 +581,52 @@ pub const Governor = struct {
                 else => {},
             }
             m.evict_ms = snap.now_ms;
+            m.pending +|= e.freed; // counted until confirmed gone, then credited
             m.high = 0;
             m.max = 0;
             m.limit_ms = null;
         }
-        // Prune ids not seen this tick: memory stays bounded.
+        // Prune ids not seen this tick: memory stays bounded. An evicted id
+        // that vanished from the snapshot is gone: its pending bytes wait
+        // for a direct reading like any confirmed teardown.
         var stale: std.ArrayList([]const u8) = .empty;
         defer stale.deinit(gpa);
+        var pending_total: u128 = 0;
         var it = self.memo.iterator();
-        while (it.next()) |e| if (e.value_ptr.gen != self.gen) try stale.append(gpa, e.key_ptr.*);
+        while (it.next()) |e| {
+            if (e.value_ptr.gen != self.gen) {
+                self.carry.ghost += e.value_ptr.pending;
+                try stale.append(gpa, e.key_ptr.*);
+            } else pending_total += e.value_ptr.pending;
+        }
+        self.carry.pending_total = pending_total;
         for (stale.items) |k| {
             _ = self.memo.remove(k);
             gpa.free(k);
         }
+    }
+
+    /// Victims no longer resident in `snap` (evicted, or gone from it) are
+    /// confirmed torn down: their bytes move from pending to the ghost,
+    /// which only a direct parent reading clears. Victims still resident are
+    /// counted through their own memory.current.
+    fn confirmTeardowns(self: *Governor, snap: Snapshot) void {
+        if (self.carry.pending_total == 0) return;
+        for (snap.instances) |*inst| if (inst.resident()) {
+            if (self.memo.getPtr(inst.id)) |m| m.mark = true;
+        };
+        var left: u128 = 0;
+        var it = self.memo.valueIterator();
+        while (it.next()) |m| {
+            if (m.pending > 0) {
+                if (m.mark) left += m.pending else {
+                    self.carry.ghost += m.pending;
+                    m.pending = 0;
+                }
+            }
+            m.mark = false;
+        }
+        self.carry.pending_total = left;
     }
 
     fn memoFor(self: *Governor, gpa: std.mem.Allocator, id: []const u8) Error!*Memo {
@@ -655,6 +746,20 @@ fn agedPriority(p: i8, arrived_ms: i64, now: i64, aging_ms: u64) i8 {
     return @intCast(@min(@as(i64, p) + @as(i64, @intCast(steps)), std.math.maxInt(i8)));
 }
 
+/// How long `r` has been eligible (not gated by pressure, not in backoff):
+/// the stored total plus, if eligible now, the time since the previous plan
+/// (or since arrival). First sight assumes eligible since arrival (history
+/// unknown) unless held now. Stateless: the plain wait since arrival.
+fn eligibleWait(memo: ?*MemoMap, last_now: ?i64, out: *std.ArrayList(EligRec), arena: std.mem.Allocator, r: *const Request, now: i64, eligible: bool) Error!u64 {
+    const m = memo orelse return elapsed(r.arrived_ms, now);
+    const prev: ?u64 = if (m.get(r.id)) |mm| (if (mm.req_arrived == r.arrived_ms) mm.elig_ms else null) else null;
+    const e: u64 = if (prev) |p|
+        p +| (if (eligible) elapsed(@max(last_now orelse r.arrived_ms, r.arrived_ms), now) else 0)
+    else if (eligible) elapsed(r.arrived_ms, now) else 0;
+    try out.append(arena, .{ .id = r.id, .arrived = r.arrived_ms, .elig = e });
+    return e;
+}
+
 /// True if no amount of eviction could ever admit `r` under this budget.
 fn neverFits(r: *const Request, bud: Budget, pool: u64, high_b: u64) bool {
     if (r.memory_min > r.memory_max or r.memory_default > r.memory_max) return true;
@@ -732,18 +837,19 @@ const Victims = struct {
         return .{ .u = v.pre_cur[k] - v.pre_cur[v.cursor], .g = v.pre_min[k] - v.pre_min[v.cursor], .n = k - v.cursor };
     }
 
-    /// Smallest k >= cursor such that evicting list[cursor..k] (plus
+    /// Smallest k in [cursor, end] such that evicting list[cursor..k] (plus
     /// `extra` already freed) lets the request fit; null if even all do not.
-    fn need(v: *const Victims, a: Acct, want: u64, rmin: u64, high_b: u64, spool: u64, ma: u32, extra: Acct) ?usize {
+    fn need(v: *const Victims, end_in: usize, a: Acct, want: u64, rmin: u64, high_b: u64, spool: u64, ma: u32, extra: Acct) ?usize {
+        const end = @max(end_in, v.cursor);
         const ok = struct {
             fn f(vv: *const Victims, k: usize, aa: Acct, wnt: u64, rm: u64, hb: u64, sp: u64, m: u32, ex: Acct) bool {
                 const fr = vv.freed(k);
                 return aa.fitsAfter(wnt, rm, hb, sp, m, fr.u + ex.used, fr.g + ex.guaranteed, fr.n + ex.active);
             }
         }.f;
-        if (!ok(v, v.list.len, a, want, rmin, high_b, spool, ma, extra)) return null;
+        if (!ok(v, end, a, want, rmin, high_b, spool, ma, extra)) return null;
         var lo = v.cursor;
-        var hi = v.list.len;
+        var hi = end;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
             if (ok(v, mid, a, want, rmin, high_b, spool, ma, extra)) hi = mid else lo = mid + 1;
@@ -757,7 +863,7 @@ const Victims = struct {
     }
 };
 
-fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: ?*MemoMap, carry: *Carry) Error!Plan {
+fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: ?*MemoMap, carry: *Carry, elig_out: *std.ArrayList(EligRec)) Error!Plan {
     const s = &snap.settings;
     const bud = snap.budget;
     const pool = bud.pool();
@@ -776,13 +882,11 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     var freezes: std.ArrayList([]const u8) = .empty;
     var oom_kills: std.ArrayList([]const u8) = .empty;
 
-    // A fresh charge reading confirms (or refutes) every earlier eviction.
-    const fresh_parent: ?u128 = if (snap.parent_memory_current) |pc|
-        pc
-    else if (snap.base_memory_current > 0)
-        snap.base_memory_current - @min(snap.base_memory_current, bud.runtime_reserve)
-    else
-        null;
+    // Only a direct parent reading, taken after the instance states (so
+    // after every teardown this snapshot confirms), credits evicted bytes
+    // or lets a staged parent shrink land. The base reading minus the
+    // runtime reserve is an estimate: a floor on usage, never a credit.
+    const fresh_parent: ?u128 = if (snap.parent_memory_current) |pc| pc else null;
     if (fresh_parent != null) carry.ghost = 0;
 
     // Resident set. `ver` is what the snapshot proves (admission tests it);
@@ -795,9 +899,15 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     var top_running: i32 = std.math.minInt(i32);
     for (snap.instances) |*inst| {
         var oom = false;
-        if (memo) |m| if (m.get(inst.id)) |mm| if (inst.oom_kill > mm.oom_seen) {
-            try oom_kills.append(arena, inst.id);
-            oom = true;
+        if (memo) |m| if (m.get(inst.id)) |mm| {
+            // A new cgroup generation restarts the counter at 0; without
+            // generations, the last value read is the baseline (a counter
+            // that went down was reset, and its next rise is a kill).
+            const base: u64 = if (inst.cgroup_gen != mm.oom_gen) 0 else mm.oom_seen;
+            if (inst.oom_kill > base) {
+                try oom_kills.append(arena, inst.id);
+                oom = true;
+            }
         };
         if (!inst.resident()) continue;
         var w: Work = .{ .inst = inst, .b = Bounds.of(inst.memory_min, inst.memory_default, inst.memory_max), .prev_high = inst.memory_high, .prev_max = inst.limit_max };
@@ -823,17 +933,20 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         if (oom) w.evict = .oom_killed; // emitted below, after accounting
         works.appendAssumeCapacity(w);
     }
-    // No fresh reading: evicted bytes still count (victims still resident
-    // are already in the sum).
-    if (fresh_parent == null) ver.used += carry.ghost - @min(carry.ghost, inflight.used);
+    // No direct reading: confirmed-gone victims' bytes still count (victims
+    // still resident are in the sum through their own memory.current).
+    if (fresh_parent == null) ver.used += if (memo != null) carry.ghost else carry.ghost - @min(carry.ghost, inflight.used);
     if (fresh_parent) |fp| ver.used = @max(ver.used, fp + bud.runtime_reserve);
+    ver.used = @max(ver.used, snap.base_memory_current);
     const used_before = ver.used;
     var proj = ver;
     proj.used -= @min(proj.used, inflight.used);
     proj.guaranteed -= @min(proj.guaranteed, inflight.guaranteed);
     proj.active -= @min(proj.active, inflight.active);
 
-    var shed = false; // a passive resident was shed this tick
+    // A resident was shed this tick for memory or slots (or OOM-killed):
+    // the tick is not calm, and no backoff may be waived in it.
+    var shed = false;
     const Ev = struct {
         a: std.mem.Allocator,
         list: *std.ArrayList(Evict),
@@ -843,10 +956,8 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             w.evict = why;
             e.proj.remove(w);
             switch (why) {
-                .pressure, .budget, .slot, .shrink => if (w.inst.state != .running) {
-                    e.shed.* = true;
-                },
-                else => {},
+                .pressure, .budget, .slot, .shrink, .preempted, .oom_killed => e.shed.* = true,
+                .idle_timeout, .awaiting => {},
             }
             try e.list.append(e.a, .{ .id = w.inst.id, .reason = why, .freed = w.inst.memory_current });
         }
@@ -964,8 +1075,13 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     // Backoff waiver: full recovery for K consecutive ticks.
     const full_ok = snap.psi.full_avg10 == 0;
     const some_ok = snap.psi.some_avg10 < s.admit_psi_resume;
-    if (full_ok and some_ok and used_before <= low_b) carry.calm_ticks +|= 1 else carry.calm_ticks = 0;
+    // A tick that shed or OOM-killed a resident is not calm (and admission
+    // shedding below resets the count too).
+    if (full_ok and some_ok and used_before <= low_b and !shed) carry.calm_ticks +|= 1 else carry.calm_ticks = 0;
     const calm = carry.calm_ticks >= @max(s.resume_calm_ticks, 1);
+    defer if (shed) {
+        carry.calm_ticks = 0;
+    };
 
     // 4. Admission.
     var ranked: std.ArrayList(Ranked) = .empty;
@@ -998,28 +1114,34 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     var head_reserve: u64 = 0;
     var waived = false;
     const no_extra: Acct = .{ .used = 0, .guaranteed = 0, .active = 0 };
+    // Two deadlines: the head timeout (and its 2x hard stop) counts only
+    // eligible wait, time not gated by pressure nor in backoff; the
+    // absolute wait since arrival is capped separately at 2 x head_timeout
+    // plus the longest backoff, so a request gated for ever still ends.
+    const abs_deadline: u64 = (s.head_timeout_ms *| 2) +| (s.resume_backoff_ms *| 8);
     for (ranked.items) |rk| {
         const r = rk.r;
-        const wait = elapsed(r.arrived_ms, now);
+        const abs_wait = elapsed(r.arrived_ms, now);
+        if (s.head_timeout_ms > 0 and abs_wait >= abs_deadline) {
+            try rejects.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .starved_timeout });
+            continue;
+        }
+        var held: ?QueueReason = if (gated) .pressure else null;
+        if (held == null) if (memo) |m| if (m.get(r.id)) |mm| if (mm.pevict_ms) |t| {
+            const shift: u6 = @intCast(@min(mm.pcycles -| 1, 3));
+            if (elapsed(t, now) < s.resume_backoff_ms *| (@as(u64, 1) << shift)) {
+                if (calm and !shed) waived = true else held = .backoff;
+            }
+        };
+        const wait = try eligibleWait(memo, carry.last_now, elig_out, arena, r, now, held == null);
+        if (held) |why| {
+            try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = why });
+            continue;
+        }
         if (s.head_timeout_ms > 0 and wait >= s.head_timeout_ms *| 2) {
             try rejects.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .starved_timeout });
             continue;
         }
-        if (gated) {
-            try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .pressure });
-            continue;
-        }
-        if (memo) |m| if (m.get(r.id)) |mm| if (mm.pevict_ms) |t| {
-            const shift: u6 = @intCast(@min(mm.pcycles -| 1, 3));
-            if (elapsed(t, now) < s.resume_backoff_ms *| (@as(u64, 1) << shift)) {
-                if (calm and !shed) {
-                    waived = true;
-                } else {
-                    try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .backoff });
-                    continue;
-                }
-            }
-        };
         if (head_wait) |hw| if (hw >= s.backfill_window_ms) {
             try queued.append(arena, .{ .id = r.id, .kind = r.kind, .reason = .behind });
             continue;
@@ -1028,7 +1150,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         const want = rb.def;
         // Victims only if their projected bytes suffice; never once a
         // backoff was waived this tick (no shed-and-waive in one tick).
-        const k = victims.need(proj, want, rb.min, high_b, spool, bud.max_active, no_extra);
+        const k = victims.need(victims.list.len, proj, want, rb.min, high_b, spool, bud.max_active, no_extra);
         if (k != null and !(waived and k.? > victims.cursor)) {
             const kk = k.?;
             const slot_short = proj.active >= bud.max_active;
@@ -1052,10 +1174,19 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             // (preemption on), or reject.
             var done = false;
             if (s.preemption) {
-                if (run_victims == null) run_victims = try Victims.build(arena, running.items, @as(i32, r.priority) - 1);
+                // Built once over every evictable runner, sorted by priority
+                // ascending: this request may take only the prefix strictly
+                // below its own (un-aged) priority.
+                if (run_victims == null) run_victims = try Victims.build(arena, running.items, null);
                 const rv = &run_victims.?;
+                var cut: usize = rv.cursor;
+                var hi: usize = rv.list.len;
+                while (cut < hi) {
+                    const mid = cut + (hi - cut) / 2;
+                    if (rv.list[mid].inst.priority < r.priority) cut = mid + 1 else hi = mid;
+                }
                 // Entries may have been evicted since the build (shrink).
-                if (rv.need(proj, want, rb.min, high_b, spool, bud.max_active, victims.remaining())) |k2| {
+                if (rv.need(cut, proj, want, rb.min, high_b, spool, bud.max_active, victims.remaining())) |k2| {
                     for (victims.list[victims.cursor..]) |w| if (w.live()) try ev.f(w, .pressure);
                     victims.cursor = victims.list.len;
                     for (rv.list[rv.cursor..k2]) |w| if (w.live()) try ev.f(w, .preempted);
@@ -1158,6 +1289,12 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         const kept_dec = try arena.alloc(bool, n);
         const floor = try arena.alloc(u64, n);
         var total: u128 = 0;
+        // The total must fit the pool minus a reserved head's room (the
+        // split left it free; kept values must not eat it). sum(alloc) is
+        // always reachable: trimming takes every value down to its alloc.
+        var sum_alloc: u128 = 0;
+        for (items) |it| sum_alloc += it.alloc;
+        const limit_total: u128 = @max(sum_alloc, @as(u128, spool) - @min(spool, head_reserve));
         for (items, final, kept_dec, floor) |it, *f, *kd, *fl| {
             f.* = it.alloc;
             kd.* = false;
@@ -1180,8 +1317,8 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             fl.* = @min(fl.*, f.*);
             total += f.*;
         }
-        if (total > spool) {
-            var over: u128 = total - spool;
+        if (total > limit_total) {
+            var over: u128 = total - limit_total;
             var trimmable: u128 = 0;
             for (final, floor, kept_dec) |f, fl, kd| {
                 if (!kd) trimmable += f - fl;
@@ -1215,25 +1352,64 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
 
     // Hard caps.
     const maxes = try arena.alloc(u64, n);
+    const deferred = try arena.alloc(bool, n);
+    @memset(deferred, false);
     if (strict) {
-        // sum(max) <= spool - caps of victims still being torn down.
+        // sum(max) <= spool - caps still applied to victims being torn
+        // down: those in flight from earlier ticks and those chosen in this
+        // one (their cgroups, and memory.max, live until the teardown is
+        // confirmed by a snapshot showing them evicted).
+        var teardown: u128 = inflight_max;
+        for (works.items) |*w| if (w.evict != null) {
+            teardown += if (w.prev_max > 0) w.prev_max else w.b.max;
+        };
+        const budget_max: u128 = @as(u128, spool) - @min(spool, teardown);
         var sum_high: u128 = 0;
         for (final) |f| sum_high += f;
-        const budget_max: u128 = @as(u128, spool) - @min(spool, inflight_max);
+        if (sum_high > budget_max) {
+            // Staged transition: no resident grows past the max already
+            // applied to it (that total, victims included, fit the cap last
+            // tick), and an arrival is admitted only into what is left;
+            // otherwise it waits for the teardown (reclaiming).
+            var used_caps: u128 = 0;
+            for (items, final, was_forced) |it, *f, *wf| if (it.admit == null) {
+                if (it.prev_max >= it.b.min and it.prev_max > 0 and f.* > it.prev_max) {
+                    // Below a high kept or raised this tick: forced by the cap.
+                    if (it.prev_max < it.prev) {
+                        wf.* = true;
+                        forced += 1;
+                    }
+                    f.* = it.prev_max;
+                }
+                used_caps += f.*;
+            };
+            for (items, final, deferred) |it, *f, *d| if (it.admit != null) {
+                const left = budget_max - @min(budget_max, used_caps);
+                if (left >= @min(f.*, it.b.def) and left >= it.b.min) {
+                    f.* = @intCast(@min(f.*, left));
+                    used_caps += f.*;
+                } else d.* = true;
+            };
+            sum_high = 0;
+            for (final, deferred) |f, d| if (!d) {
+                sum_high += f;
+            };
+        }
         var slack: u64 = @intCast(budget_max - @min(budget_max, sum_high));
-        // If victims' caps leave less than sum(high), highs stay (they are
-        // within the pool); maxes get no slack until the victims are gone.
+        // If the caps still exceed the budget (applied maxes unknown), highs
+        // stay (they are within the pool); maxes get no slack until the
+        // victims are gone.
         const caps = try arena.alloc(u64, n);
         const ws = try arena.alloc(u64, n);
         const got = try arena.alloc(u64, n);
-        for (items, final, caps, ws) |it, f, *cp, *wt| {
+        for (items, final, caps, ws, deferred) |it, f, *cp, *wt, d| {
             // First cover current usage (no needless OOM), then headroom.
-            cp.* = @min(@max(it.cur, f), it.b.max) - f;
+            cp.* = if (d) 0 else @min(@max(it.cur, f), it.b.max) - f;
             wt.* = it.weight;
         }
         slack -= try waterFill(arena, slack, caps, ws, got);
         for (final, got, maxes) |f, g, *m| m.* = f + g;
-        for (items, maxes, caps) |it, m, *cp| cp.* = it.b.max - m;
+        for (items, maxes, caps, deferred) |it, m, *cp, d| cp.* = if (d) 0 else it.b.max - m;
         _ = try waterFill(arena, slack, caps, ws, got);
         for (maxes, got) |*m, g| m.* += g;
     } else {
@@ -1244,7 +1420,8 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     var hard_total: u128 = 0;
     var dec: std.ArrayList(Limit) = .empty;
     var inc: std.ArrayList(Limit) = .empty;
-    for (items, final, maxes, was_forced) |it, f, mx, wf| {
+    for (items, final, maxes, was_forced, deferred) |it, f, mx, wf, d| {
+        if (d) continue;
         allocated += f;
         hard_total += mx;
         if (it.admit != null) continue;
@@ -1256,9 +1433,11 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     }
     try dec.appendSlice(arena, inc.items);
     try admits.ensureTotalCapacity(arena, admit_bounds.items.len);
-    for (items, final, maxes) |it, f, mx| if (it.admit) |ai| {
+    for (items, final, maxes, deferred) |it, f, mx, d| if (it.admit) |ai| {
         const ab = admit_bounds.items[ai];
-        admits.appendAssumeCapacity(.{ .id = ab.r.id, .kind = ab.r.kind, .high = f, .max = mx });
+        if (d) {
+            try queued.append(arena, .{ .id = ab.r.id, .kind = ab.r.kind, .reason = .reclaiming });
+        } else admits.appendAssumeCapacity(.{ .id = ab.r.id, .kind = ab.r.kind, .high = f, .max = mx });
     };
     // A pending shrink lowers the parent memory.high at once.
     if (pending_parent_max > 0) parent.high = @min(parent.high, pending_parent_max -| s.parent_headroom);
