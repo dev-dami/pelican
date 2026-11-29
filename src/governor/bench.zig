@@ -78,7 +78,8 @@ test "bench: short run prints decisions/sec and stays clean" {
     var buf: [1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try r.print(&w);
-    std.debug.print("{s}", .{w.buffered()});
+    // No stderr here: `zig build test` fails a test step that writes to it.
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "decisions/sec") != null);
     try std.testing.expect(r.decisions > 0);
     try std.testing.expectEqual(@as(u64, 0), r.stats.over_budget);
 }
