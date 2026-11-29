@@ -368,7 +368,7 @@ pub const Server = struct {
                 "SO_PEERPIDFD unavailable (kernel >= 6.5 required)"
             else if (self.opts.cgroup_base == null and !self.opts.policy.isAdmin(cred.uid))
                 "instance cgroup root unknown; only root and the daemon user are admitted"
-            else if ((self.opts.check_peer_ns and isolation.isSandboxed(.{ .pidfd = pidfd }, null)) or
+            else if ((self.opts.check_peer_ns and isolation.isSandboxed(.{ .pidfd = pidfd }, if (self.opts.cgroup_base) |b| b.path else null)) or
                 (if (self.opts.cgroup_base) |b| (cgroup.pidInSubtree(.{ .pidfd = pidfd }, b) catch true) else false))
                 "peer runs inside the pelican cgroup tree or another pid namespace"
             else
