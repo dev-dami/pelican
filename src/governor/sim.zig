@@ -17,7 +17,14 @@
 //!     drains over a few ticks (seen only through the parent reading);
 //!   - every request's wait is tracked; waiting starve_ticks is starvation;
 //!   - evict(pressure/budget/slot/preempted/shrink) -> resume cycles are
-//!     counted per instance.
+//!     counted per instance;
+//!   - every admit creates a new cgroup: a new generation (Instance.
+//!     cgroup_gen) whose memory.events oom_kill restarts at 0;
+//!   - teardown can be asynchronous (teardown_ticks): a victim stays
+//!     resident, charged and capped (its memory.max counts toward the strict
+//!     total) until the teardown completes;
+//!   - the parent charge can be read only every parent_every ticks;
+//!   - each admitted request's wait (resume latency) is recorded.
 //! It checks the safety invariants every tick. Used by tests and bench.zig.
 const std = @import("std");
 const gov = @import("root.zig");
@@ -58,6 +65,16 @@ pub const Options = struct {
     starve_ticks: u64 = 300,
     /// Report memory.stat anon in the snapshot (else 0 = unknown).
     report_anon: bool = true,
+    /// Report Instance.cgroup_gen (else 0 = unknown).
+    report_gens: bool = true,
+    /// Snapshots after an eviction in which the victim still shows resident
+    /// (teardown in progress); 0 = gone by the next snapshot.
+    teardown_ticks: u32 = 0,
+    /// Read the parent charge every N ticks (1 = every tick, 0 = never).
+    parent_every: u32 = 1,
+    /// When above burst_wake, each burst wakes a fraction drawn uniformly
+    /// from [burst_wake, burst_wake_max].
+    burst_wake_max: f64 = 0,
 };
 
 pub const Stats = struct {
@@ -106,12 +123,21 @@ pub const Stats = struct {
     cycles: u64 = 0,
     /// Peak real usage of the tree (reserve + instances + evicted residue).
     peak_usage: u64 = 0,
+    /// Wake requests made (bursts included).
+    requests: u64 = 0,
 
     pub fn ooms(self: Stats) u64 {
         return self.child_ooms + self.parent_ooms;
     }
     pub fn unaccountedOoms(self: Stats) u64 {
         return self.ooms() - @min(self.ooms(), self.oom_accounted) + (self.oom_accounted -| self.ooms());
+    }
+    /// starved_timeout rejections per thousand settled requests (admitted
+    /// or rejected).
+    pub fn starvedPermille(self: Stats) u64 {
+        const settled = self.admits + self.rejected;
+        if (settled == 0) return 0;
+        return self.rejected_starved * 1000 / settled;
     }
 };
 
@@ -135,6 +161,10 @@ const Sim = struct {
     /// Last eviction was for pressure/budget/slot/preempted/shrink.
     pevicted: bool = false,
     cycles: u32 = 0,
+    /// Cgroup generation: bumped by every (re)creation (admit).
+    gen: u64 = 0,
+    /// Ticks until an issued eviction completes (0 = none in progress).
+    teardown_left: u32 = 0,
 };
 
 /// Usage after one tick of a workload that wants `want` under memory.high
@@ -164,6 +194,8 @@ pub const World = struct {
     insts: std.ArrayList(gov.Instance) = .empty,
     reqs: std.ArrayList(gov.Request) = .empty,
     index: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Wait in ticks of every admitted request (resume latency).
+    latencies: std.ArrayList(u32) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, opts: Options) !World {
         const sims = try gpa.alloc(Sim, opts.instances);
@@ -202,6 +234,7 @@ pub const World = struct {
         self.insts.deinit(self.gpa);
         self.reqs.deinit(self.gpa);
         self.index.deinit(self.gpa);
+        self.latencies.deinit(self.gpa);
         self.gpa.free(self.sims);
     }
 
@@ -217,13 +250,21 @@ pub const World = struct {
         const spike_start = o.spike_every > 0 and self.stats.ticks % o.spike_every == 0 and self.stats.ticks > 0;
         if (spike_start) self.spike_left = o.spike_len;
         const spiking = self.spike_left > 0;
+        const burst = if (o.burst_wake_max > o.burst_wake) o.burst_wake + r.float(f64) * (o.burst_wake_max - o.burst_wake) else o.burst_wake;
         for (self.sims) |*s| {
             const i = &s.inst;
+            if (s.teardown_left > 0) {
+                // Being torn down: no workload; charged and capped until done.
+                s.teardown_left -= 1;
+                if (s.teardown_left == 0) self.finishEvict(s);
+                continue;
+            }
             if (s.dead) continue;
             switch (i.state) {
-                .evicted => if (!s.pending and (r.float(f64) < o.p_wake or (spike_start and r.float(f64) < o.burst_wake))) {
+                .evicted => if (!s.pending and (r.float(f64) < o.p_wake or (spike_start and r.float(f64) < burst))) {
                     s.pending = true;
                     s.arrived_ms = self.now_ms;
+                    self.stats.requests += 1;
                 },
                 .idle, .frozen => if (r.float(f64) < o.p_exec) {
                     i.state = .running;
@@ -350,7 +391,9 @@ pub const World = struct {
         self.reqs.clearRetainingCapacity();
         const parent_cur = self.charged();
         for (self.sims) |*s| {
-            try self.insts.append(self.gpa, s.inst);
+            var gi = s.inst;
+            gi.cgroup_gen = if (self.opts.report_gens) s.gen else 0;
+            try self.insts.append(self.gpa, gi);
             if (s.pending) {
                 const waited: u64 = @intCast(@divTrunc(self.now_ms - s.arrived_ms, self.opts.tick_ms));
                 self.stats.max_wait_ticks = @max(self.stats.max_wait_ticks, waited);
@@ -378,7 +421,7 @@ pub const World = struct {
             .requests = self.reqs.items,
             .psi = if (self.spike_left > 0) .{ .some_avg10 = 60, .full_avg10 = 30 } else .{},
             .base_memory_current = self.opts.budget.runtime_reserve +| parent_cur,
-            .parent_memory_current = parent_cur,
+            .parent_memory_current = if (self.opts.parent_every > 0 and self.stats.ticks % self.opts.parent_every == 0) parent_cur else null,
             .parent_memory_max = self.parent_limit,
         };
         const p = try self.governor.plan(arena, snap);
@@ -401,6 +444,23 @@ pub const World = struct {
             sum += s.inst.limit_max;
         };
         return sum;
+    }
+
+    /// The teardown completes: anon dies with the process, file cache stays
+    /// charged a while, the cgroup (and its memory.max) is gone.
+    fn finishEvict(self: *World, s: *Sim) void {
+        _ = self;
+        s.residue +|= s.inst.memory_current -| s.inst.memory_anon;
+        s.dead = false;
+        s.pinned = 0;
+        s.inst.memory_anon = 0;
+        s.inst.state = .evicted;
+        s.inst.awaiting = false;
+        s.inst.memory_current = 0;
+        s.inst.memory_high = 0;
+        s.inst.limit_max = 0;
+        s.inst.memory_peak = 0;
+        s.last_dir = 0;
     }
 
     fn apply(self: *World, p: gov.Plan) !void {
@@ -427,19 +487,11 @@ pub const World = struct {
                 .pressure, .budget, .slot, .preempted, .shrink => s.pevicted = true,
                 else => s.pevicted = false,
             }
+            if (s.teardown_left > 0 or s.inst.state == .evicted) continue; // already going
             if (s.inst.state == .running and !self.opts.settings.preemption) st.running_evicted_without_preemption += 1;
-            // Anon dies with the process; file cache stays charged a while.
-            s.residue +|= s.inst.memory_current -| s.inst.memory_anon;
-            s.dead = false;
-            s.pinned = 0;
-            s.inst.memory_anon = 0;
-            s.inst.state = .evicted;
-            s.inst.awaiting = false;
-            s.inst.memory_current = 0;
-            s.inst.memory_high = 0;
-            s.inst.limit_max = 0;
-            s.inst.memory_peak = 0;
-            s.last_dir = 0;
+            if (self.opts.teardown_ticks > 0) {
+                s.teardown_left = self.opts.teardown_ticks + 1; // resident in that many snapshots
+            } else self.finishEvict(s);
         }
         for (p.freeze) |id| self.sim(id).inst.state = .frozen;
         var strict_bad = false;
@@ -465,8 +517,12 @@ pub const World = struct {
         }
         for (p.admit) |a| {
             const s = self.sim(a.id);
+            try self.latencies.append(self.gpa, @intCast(@min(@divTrunc(self.now_ms - s.arrived_ms, self.opts.tick_ms), std.math.maxInt(u32))));
             s.pending = false;
             s.starved = false;
+            // A new cgroup: new generation, memory.events counters at 0.
+            s.gen += 1;
+            s.inst.oom_kill = 0;
             if (s.pevicted) {
                 s.cycles += 1;
                 st.cycles += 1;
@@ -489,7 +545,11 @@ pub const World = struct {
         var active: u32 = 0;
         for (self.sims) |*s| {
             if (s.inst.state == .evicted) continue;
+            // A slot (and, strict, a memory.max) stays taken through the
+            // teardown; its memory.high no longer matters (its processes
+            // are being killed), so it is out of the split.
             active += 1;
+            if (s.teardown_left > 0) continue;
             sum_high += s.inst.memory_high;
             const lo = if (p.overcommitted) 0 else s.inst.memory_min;
             if (!s.dead and (s.inst.memory_high < lo or s.inst.memory_high > s.inst.memory_max)) st.out_of_bounds += 1;
@@ -510,6 +570,16 @@ pub const World = struct {
         }
     }
 
+    /// p-th percentile (0..100) of the recorded resume latencies, in ticks.
+    pub fn latencyPercentile(self: *const World, p: u32) !u32 {
+        if (self.latencies.items.len == 0) return 0;
+        const tmp = try self.gpa.dupe(u32, self.latencies.items);
+        defer self.gpa.free(tmp);
+        std.mem.sort(u32, tmp, {}, std.sort.asc(u32));
+        const idx = @min(tmp.len - 1, (tmp.len * @min(p, 100)) / 100);
+        return tmp[idx];
+    }
+
     pub fn residentCount(self: *const World) u32 {
         var n: u32 = 0;
         for (self.sims) |*s| n += @intFromBool(s.inst.state != .evicted);
@@ -527,6 +597,11 @@ pub const Scenario = enum {
     starve,
     /// The starving workload with a head timeout: rejected, never starved.
     starve_timeout,
+    /// VPS-shaped: 8 GiB pool, 20 active slots, ~2,000 hibernated agents,
+    /// wake bursts of 5-10% every 5 minutes, config defaults (backfill 60 s,
+    /// head timeout 180 s, preemption off, 30 s backoff, 3 calm ticks),
+    /// teardown taking a tick and the parent read every other tick.
+    vps,
 };
 
 pub fn scenario(sc: Scenario, instances: u32, starve_ticks: u64) Options {
@@ -535,7 +610,7 @@ pub fn scenario(sc: Scenario, instances: u32, starve_ticks: u64) Options {
     switch (sc) {
         .overcommit, .strict => {
             o.p_leaky = 0.02;
-            o.leak_per_tick = 256 * MiB;
+            o.leak_per_tick = 512 * MiB; // hits a 4 GiB max within ~8 ticks of running
             o.p_big = 0.05;
             o.burst_wake = 0.1;
             o.overshoot_mean = 1.0 / 16.0;
@@ -546,6 +621,24 @@ pub fn scenario(sc: Scenario, instances: u32, starve_ticks: u64) Options {
             o.p_big = 0.2;
             o.settings.preemption = false;
             o.settings.head_timeout_ms = if (sc == .starve) 0 else 20_000;
+        },
+        .vps => {
+            o.budget = .{ .memory = 8 * GiB + 256 * MiB, .runtime_reserve = 256 * MiB, .max_active = 20 };
+            o.settings = .{
+                .preemption = false,
+                .backfill_window_ms = 60_000,
+                .head_timeout_ms = 180_000,
+                .resume_backoff_ms = 30_000,
+                .resume_calm_ticks = 3,
+            };
+            o.p_wake = 0.0002; // ~0.4 wakes/s between bursts
+            o.spike_every = 300;
+            o.spike_len = 5;
+            o.burst_wake = 0.05;
+            o.burst_wake_max = 0.10;
+            o.p_big = 0.05;
+            o.teardown_ticks = 1;
+            o.parent_every = 2;
         },
     }
     return o;
@@ -692,4 +785,32 @@ test "sim: starvation threshold is reached without a head timeout, never with on
     try expectSafe(b.stats);
     try std.testing.expectEqual(@as(u64, 0), b.stats.starved);
     try std.testing.expect(b.stats.rejected_starved > 0);
+}
+
+test "sim: strict caps hold through asynchronous teardown and sparse parent readings" {
+    var o = scenario(.strict, 1000, 300);
+    o.teardown_ticks = 2;
+    o.parent_every = 3;
+    var w = try World.init(std.testing.allocator, o);
+    defer w.deinit();
+    try w.run(600);
+    try expectSafe(w.stats);
+    try std.testing.expectEqual(@as(u64, 0), w.stats.parent_ooms);
+    try std.testing.expect(w.stats.ooms() > 0); // kills in recreated cgroups, all accounted
+}
+
+test "sim: VPS shape (8 GiB, 20 slots, 2,000 hibernated, 5-10% wake bursts, config defaults)" {
+    var w = try World.init(std.testing.allocator, scenario(.vps, 2000, 300));
+    defer w.deinit();
+    try w.run(1800); // 30 min, 5 bursts of 100-200 wakes
+    const st = w.stats;
+    try expectSafe(st);
+    try std.testing.expect(st.requests > 500);
+    try std.testing.expect(st.max_active_seen <= 20);
+    // starved_timeout under 5% of settled requests, nobody past the
+    // starvation threshold, resume latency bounded (1 tick = 1 s).
+    try std.testing.expect(st.starvedPermille() < 50);
+    try std.testing.expectEqual(@as(u64, 0), st.starved);
+    try std.testing.expect(try w.latencyPercentile(50) <= 60);
+    try std.testing.expect(try w.latencyPercentile(99) <= 240);
 }
