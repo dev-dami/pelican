@@ -170,7 +170,10 @@ fn dropCaps(p: *const Plan) void {
     _ = linux.setgroups(0, @ptrFromInt(@alignOf(linux.gid_t)));
     check(p, linux.setresgid(p.gid, p.gid, p.gid), "setresgid to spec.gid");
     check(p, linux.setresuid(p.uid, p.uid, p.uid), "setresuid to spec.uid");
-    var hdr: linux.cap_user_header_t = .{ .version = 0x20080522, .pid = 0 };
+    // Own header type: std's cap_user_header_t has pid: usize, so the kernel
+    // would read padding as the pid (EPERM).
+    const CapHeader = extern struct { version: u32, pid: i32 };
+    var hdr: CapHeader = .{ .version = 0x20080522, .pid = 0 };
     const data = [2]linux.cap_user_data_t{ .{ .effective = 0, .permitted = 0, .inheritable = 0 }, .{ .effective = 0, .permitted = 0, .inheritable = 0 } };
     check(p, linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data)), "capset 0");
 }
@@ -742,4 +745,78 @@ test "exec failure reports the program name" {
         .diag = &d,
     }));
     try testing.expect(std.mem.indexOf(u8, d.message(), "exec /nonexistent/pelican-prog: NOENT") != null);
+}
+
+/// Build a busybox-only rootfs under /tmp/pelican-c3-unit-<pid>. Null when
+/// not root or busybox is missing (the test skips).
+fn testRootfs(a: std.mem.Allocator) !?[]const u8 {
+    if (linux.geteuid() != 0) return null;
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    cwd.access(io, "/usr/bin/busybox", .{}) catch return null;
+    const base = try std.fmt.allocPrint(a, "/tmp/pelican-c3-unit-{d}", .{linux.getpid()});
+    cwd.deleteTree(io, base) catch {};
+    for ([_][]const u8{ "low/bin", "up", "wk", "ws" }) |d| try cwd.createDirPath(io, try std.fs.path.join(a, &.{ base, d }));
+    try cwd.copyFile("/usr/bin/busybox", cwd, try std.fs.path.join(a, &.{ base, "low/bin/busybox" }), io, .{});
+    return base;
+}
+
+fn runCapture(a: std.mem.Allocator, spec: Spec) !struct { out: []const u8, code: u32 } {
+    var d: root.Diag = .{};
+    var s = spec;
+    s.stdout = .pipe;
+    s.diag = &d;
+    const c = launch(a, s) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    defer root.release(c);
+    const buf = try a.alloc(u8, 8192);
+    const n = sys.readAll(c.stdout.?, buf);
+    return .{ .out = buf[0..n], .code = try root.wait(c) };
+}
+
+test "rung full: root in ns, own hostname, private root, no net, writes land in upper (real, root)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = (try testRootfs(a)) orelse return error.SkipZigTest;
+    defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
+    const j = std.fs.path.join;
+    const script =
+        \\B=/bin/busybox
+        \\echo "uid=$($B id -u) gid=$($B id -g)"
+        \\echo "host=$($B hostname)"
+        \\echo "root=$($B ls / | $B tr '\n' ' ')"
+        \\echo "pid=$$"
+        \\$B nc -w 1 1.1.1.1 53 </dev/null >/dev/null 2>&1 && echo net=yes || echo net=no
+        \\echo data > /newfile && echo w > /workspace/f
+        \\$B cat /proc/self/status | $B grep CapEff
+    ;
+    const r = try runCapture(a, .{
+        .rung = .full,
+        .rootfs = .{ .lower = &.{try j(a, &.{ base, "low" })}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
+        .workspace = try j(a, &.{ base, "ws" }),
+        .hostname = "sbx-test",
+        .argv = &.{ "/bin/busybox", "sh", "-c", script },
+    });
+    try testing.expectEqual(@as(u32, 0), r.code);
+    const want = [_][]const u8{
+        "uid=0 gid=0\n",                      "host=sbx-test\n",
+        "root=bin dev proc tmp workspace \n", "pid=1\n",
+        "net=no\n",                           "CapEff:\t0000000000000000\n",
+    };
+    for (want) |w| {
+        if (std.mem.indexOf(u8, r.out, w) == null) {
+            std.debug.print("missing {f} in:\n{s}\n", .{ std.zig.fmtString(w), r.out });
+            return error.TestUnexpectedResult;
+        }
+    }
+    const cwd = std.Io.Dir.cwd();
+    const up = try cwd.readFileAlloc(testing.io, try j(a, &.{ base, "up/newfile" }), a, .limited(64));
+    try testing.expectEqualStrings("data\n", up);
+    const ws = try cwd.readFileAlloc(testing.io, try j(a, &.{ base, "ws/f" }), a, .limited(64));
+    try testing.expectEqualStrings("w\n", ws);
+    // The lower layer is untouched.
+    try testing.expectError(error.FileNotFound, cwd.access(testing.io, try j(a, &.{ base, "low/newfile" }), .{}));
 }
