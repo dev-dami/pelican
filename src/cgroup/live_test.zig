@@ -1,0 +1,209 @@
+//! Real-kernel tests. As root they build a tree under
+//! /sys/fs/cgroup/pelican-test-c2 and remove it again. Set
+//! PELICAN_C2_ROOTLESS=1 to run the delegated test (run it inside
+//! `systemd-run --user --scope -p Delegate=yes`, see tests/e2e/t_c2_cgroup.sh).
+//! Skipped when the host does not allow them.
+const std = @import("std");
+const linux = std.os.linux;
+const cg = @import("root.zig");
+
+const test_root = "/sys/fs/cgroup/pelican-test-c2";
+const MiB = 1024 * 1024;
+
+fn rootOrSkip() !cg.Base {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    if (std.testing.environ.getPosix("PELICAN_C2_ROOTLESS") != null) return error.SkipZigTest;
+    return switch (cg.probe(std.testing.allocator, .{ .root_path = test_root, .mode = .root })) {
+        .available => |b| b,
+        .unavailable => error.SkipZigTest,
+    };
+}
+
+fn readTrim(dir: []const u8, file: []const u8, buf: []u8) ![]const u8 {
+    return std.mem.trim(u8, try cg.fs.read(dir, file, buf), " \n");
+}
+
+fn expectFile(dir: []const u8, file: []const u8, want: []const u8) !void {
+    var b: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(want, try readTrim(dir, file, &b));
+}
+
+fn spawnSleep(io: std.Io) !std.process.Child {
+    return std.process.spawn(io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+}
+
+fn cleanupBase(t: cg.Tree) void {
+    cg.removeWait(t.base, 5000) catch |e| std.debug.print("cleanup {s}: {s}\n", .{ t.base.path, @errorName(e) });
+}
+
+test "live root: tree, host limits, instance limits, move, freeze, remove" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+
+    const t = try cg.setup(a, base, .{ .memory_max = 512 * MiB, .memory_high = 448 * MiB, .cpu = 2.0, .pids_max = 200 });
+    defer cleanupBase(t);
+    try std.testing.expect(cg.hostLimitsSettable(t));
+    try expectFile(t.base.path, "memory.max", "536870912");
+    try expectFile(t.base.path, "memory.high", "469762048");
+    try expectFile(t.base.path, "cpu.max", "200000 100000");
+    try expectFile(t.base.path, "pids.max", "200");
+    var b: [256]u8 = undefined;
+    const sub = try readTrim(t.base.path, "cgroup.subtree_control", &b);
+    inline for (.{ "memory", "cpu", "pids" }) |c| try std.testing.expect(cg.parse.hasWord(sub, c));
+    try std.testing.expect(cg.fs.exists(t.runtime.path, "cgroup.procs"));
+
+    // Live host update.
+    try cg.setHostLimits(t, .{ .memory_max = 768 * MiB, .cpu = 1.5 });
+    try expectFile(t.base.path, "memory.max", "805306368");
+    try expectFile(t.base.path, "cpu.max", "150000 100000");
+    try expectFile(t.base.path, "pids.max", "max");
+
+    const g = try t.createInstance(a, "live1");
+    try std.testing.expect(std.mem.endsWith(u8, g.path, "/i-live1"));
+    try cg.setLimits(io, g, .{ .memory_max = 64 * MiB, .memory_high = 48 * MiB, .memory_low = 1 * MiB, .swap_max = 0, .cpu = 0.5, .cpu_weight = 50, .pids_max = 16 });
+    try expectFile(g.path, "memory.max", "67108864");
+    try expectFile(g.path, "memory.high", "50331648");
+    try expectFile(g.path, "memory.low", "1048576");
+    try expectFile(g.path, "memory.swap.max", "0");
+    try expectFile(g.path, "cpu.max", "50000 100000");
+    try expectFile(g.path, "cpu.weight", "50");
+    try expectFile(g.path, "pids.max", "16");
+    // Update live, shrinking high below the old value.
+    try cg.setLimits(io, g, .{ .memory_max = 32 * MiB, .memory_high = 16 * MiB });
+    try expectFile(g.path, "memory.max", "33554432");
+    try expectFile(g.path, "memory.high", "16777216");
+    try expectFile(g.path, "cpu.weight", "100");
+
+    var child = try spawnSleep(io);
+    defer if (child.id != null) child.kill(io);
+    const pid = child.id.?;
+    try cg.addProcess(io, g, pid);
+    var pb: [8]linux.pid_t = undefined;
+    const ps = try cg.procs(g, &pb);
+    try std.testing.expectEqual(@as(usize, 1), ps.len);
+    try std.testing.expectEqual(pid, ps[0]);
+    try std.testing.expect(try cg.isPopulated(g));
+
+    const s = try cg.stats(g);
+    try std.testing.expectEqual(@as(u64, 1), s.pids_current);
+    // Pages charged before the move stay with the old group (cgroup v2), so
+    // memory_current may be 0 here; just check the read worked.
+    try std.testing.expect(s.memory_current < 32 * MiB);
+    try std.testing.expect(s.memory_peak != null);
+    _ = try cg.readPressure(io, g);
+    _ = try cg.readPsi(t.base, .cpu);
+
+    try cg.freeze(g, 2000);
+    try expectFile(g.path, "cgroup.freeze", "1");
+    try cg.thaw(g, 2000);
+
+    try cg.remove(io, g);
+    try std.testing.expect(!cg.fs.exists(g.path, ""));
+    const term = try child.wait(io);
+    child.id = null;
+    try std.testing.expect(term == .signal);
+    // Removing again is a no-op.
+    try cg.remove(io, g);
+}
+
+test "live root: pids.max is enforced" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    const g = try t.createInstance(a, "pids");
+    try cg.applyLimits(g, .{ .pids_max = 3 });
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", "sleep 0.3; for i in 1 2 3 4 5 6; do sleep 5 & done; wait" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) child.kill(io);
+    try cg.addPid(g, child.id.?);
+    cg.fs.sleepMs(1200);
+    var b: [128]u8 = undefined;
+    const ev = try cg.fs.read(g.path, "pids.events", &b);
+    try std.testing.expect((cg.parse.keyed(ev, "max") orelse 0) > 0);
+    const s = try cg.stats(g);
+    try std.testing.expect(s.pids_current <= 3);
+    try cg.removeWait(g, 5000);
+    _ = try child.wait(io);
+    child.id = null;
+}
+
+test "live root: PSI trigger fd" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    const g = try t.createInstance(a, "psi");
+    const fd = try cg.openPsiTrigger(g, .memory, .some, 150_000, 1_000_000);
+    defer cg.closeTrigger(fd);
+    try std.testing.expect(fd >= 0);
+    // Idle group: no event within 50 ms.
+    try std.testing.expect(!try cg.waitTrigger(fd, 50));
+    try std.testing.expectError(error.InvalidArgument, cg.openPsiTrigger(g, .memory, .some, 2_000_000, 1_000_000));
+    const p = try cg.readPsi(g, .memory);
+    try std.testing.expect(p.some.avg10 >= 0);
+}
+
+test "live root: bad input is an error, not a panic" {
+    const base = try rootOrSkip();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const t = try cg.setup(a, base, .{});
+    defer cleanupBase(t);
+    try std.testing.expectError(error.InvalidId, t.createInstance(a, "../escape"));
+    const g = try t.createInstance(a, "bad");
+    try std.testing.expectError(error.InvalidArgument, cg.applyLimits(g, .{ .cpu_weight = 0 }));
+    try std.testing.expectError(error.InvalidArgument, cg.addPid(g, -5));
+    try std.testing.expectError(error.NotFound, cg.addPid(g, 0x3fffffff));
+}
+
+test "live rootless: delegated cgroup from /proc/self/cgroup" {
+    if (std.testing.environ.getPosix("PELICAN_C2_ROOTLESS") == null) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    const p = cg.probe(a, .{});
+    if (p == .unavailable) {
+        std.debug.print("rootless probe: {s}\n", .{p.unavailable});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(cg.Mode.delegated, p.available.mode);
+    const t = try cg.setup(a, p.available, .{ .memory_max = 256 * MiB });
+    // We moved ourselves into runtime.
+    var b: [4096]u8 = undefined;
+    const self = cg.parse.selfCgroupV2(try cg.fs.read("/proc/self/cgroup", "", &b)).?;
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, self, "\n"), "/runtime"));
+
+    const g = try t.createInstance(a, "rl1");
+    try cg.setLimits(io, g, .{ .memory_max = 64 * MiB, .pids_max = 8, .cpu = 0.5 });
+    try expectFile(g.path, "memory.max", "67108864");
+    try expectFile(g.path, "pids.max", "8");
+    var child = try spawnSleep(io);
+    defer if (child.id != null) child.kill(io);
+    try cg.addPid(g, child.id.?);
+    const s = try cg.stats(g);
+    try std.testing.expectEqual(@as(u64, 1), s.pids_current);
+    try cg.freeze(g, 2000);
+    try cg.thaw(g, 2000);
+    const fd = try cg.openPsiTrigger(g, .memory, .some, 150_000, 2_000_000);
+    cg.closeTrigger(fd);
+    try cg.removeWait(g, 5000);
+    _ = try child.wait(io);
+    child.id = null;
+    std.debug.print("rootless ok: base={s} host_limits_settable={}\n", .{ t.base.path, cg.hostLimitsSettable(t) });
+}
