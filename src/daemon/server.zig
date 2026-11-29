@@ -37,10 +37,25 @@ pub const Options = struct {
     log: ?*std.Io.Writer = null,
     max_conns: usize = 128,
     socket_path: []const u8 = "",
+    /// Per-connection output cap, checked after encoding; a client that
+    /// falls this far behind is dropped.
+    max_out: usize = 8 << 20,
+    /// Bytes buffered (unparsed input + unsent output) across all
+    /// connections. Past it, the connection that pushes over is dropped.
+    max_buffered: usize = 64 << 20,
+    /// A started request line or raw body must complete within this.
+    body_timeout_ms: i64 = 30_000,
+    /// `await` streams open at once, per connection and in total.
+    max_waiters_per_conn: usize = 64,
+    max_waiters: usize = 4096,
+    /// `exec` streams open at once per connection.
+    max_execs_per_conn: usize = 16,
+    /// Kernel send buffer per client socket (SO_SNDBUF); null = default.
+    sndbuf: ?u32 = null,
 };
 
-/// Per-connection output cap; a client that falls this far behind is dropped.
-const max_out: usize = 8 << 20;
+/// Buffers above this are released once empty, so idle conns stay small.
+const shrink_above: usize = 1 << 20;
 const read_chunk: usize = 64 * 1024;
 
 const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6 };
@@ -67,6 +82,8 @@ const Conn = struct {
     closing: bool = false,
     raw: ?RawWrite = null,
     want_write: bool = false,
+    /// Monotonic ms when the current unfinished request started; 0 = none.
+    partial_since: i64 = 0,
 };
 
 const Waiter = struct {
@@ -155,11 +172,16 @@ pub const Server = struct {
         const now = loop_mod.nowMs();
         var due = self.next_tick;
         for (self.waiters.items) |w| due = @min(due, w.deadline);
+        var cit = self.conns.valueIterator();
+        while (cit.next()) |c| if (c.*.partial_since != 0) {
+            due = @min(due, c.*.partial_since + self.opts.body_timeout_ms);
+        };
         var timeout: i32 = @intCast(std.math.clamp(due - now, 0, 60_000));
         if (max_wait_ms >= 0) timeout = @min(timeout, max_wait_ms);
         const ready = try self.loop.wait(timeout);
         for (ready) |r| self.onReady(r);
         self.expireWaiters(loop_mod.nowMs());
+        self.expireBodies(loop_mod.nowMs());
         if (loop_mod.nowMs() >= self.next_tick) {
             self.next_tick = loop_mod.nowMs() + self.opts.tick_ms;
             var ar = std.heap.ArenaAllocator.init(self.gpa);
@@ -242,6 +264,7 @@ pub const Server = struct {
         var len: linux.socklen_t = @sizeOf(Ucred);
         const r = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len);
         if (linux.errno(r) != .SUCCESS) return error.NoPeerCred;
+        if (self.opts.sndbuf) |sb| _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&sb), @sizeOf(u32));
         const c = try self.gpa.create(Conn);
         c.* = .{ .id = self.newId(), .fd = fd };
         errdefer self.gpa.destroy(c);
@@ -305,10 +328,40 @@ pub const Server = struct {
         }
     }
 
+    /// Live buffered bytes across all connections.
+    fn buffered(self: *Server) usize {
+        var n: usize = 0;
+        var it = self.conns.valueIterator();
+        while (it.next()) |c| n += c.*.inbuf.pending() + c.*.out.items.len;
+        return n;
+    }
+
+    fn expireBodies(self: *Server, now: i64) void {
+        var it = self.conns.valueIterator();
+        while (it.next()) |cp| {
+            const c = cp.*;
+            if (c.partial_since == 0 or c.closing or now - c.partial_since < self.opts.body_timeout_ms) continue;
+            const id: u64 = if (c.raw) |r| r.req_id else 0;
+            self.log("client {d}: request not completed in {d} ms; closing", .{ c.id, self.opts.body_timeout_ms });
+            self.sendError(c, id, protocol.code.timeout, "request line or raw body not completed in time; closing");
+            c.partial_since = 0;
+            c.closing = true;
+        }
+    }
+
     fn onReadable(self: *Server, c: *Conn) void {
         var eof = false;
         var budget: usize = 4 * read_chunk;
         while (budget > 0 and !c.closing) {
+            if (self.buffered() + read_chunk > self.opts.max_buffered) {
+                self.log("client {d}: daemon buffer budget ({d} bytes) exhausted; closing", .{ c.id, self.opts.max_buffered });
+                // Its unparsed input is dropped; only the error goes out.
+                c.inbuf.deinit(self.gpa);
+                c.inbuf = .{};
+                self.sendError(c, if (c.raw) |r| r.req_id else 0, protocol.code.busy, "daemon is out of buffer space; retry later");
+                c.closing = true;
+                break;
+            }
             const room = c.inbuf.writable(self.gpa, read_chunk) catch {
                 c.closing = true;
                 break;
@@ -332,6 +385,13 @@ pub const Server = struct {
             self.processInput(c);
         }
         self.processInput(c);
+        if (c.inbuf.pending() == 0 and c.raw == null) {
+            c.partial_since = 0;
+            if (c.inbuf.buf.capacity > shrink_above) {
+                c.inbuf.deinit(self.gpa);
+                c.inbuf = .{};
+            }
+        } else if (c.partial_since == 0) c.partial_since = loop_mod.nowMs();
         if (eof) {
             // Keep the conn while it has streaming requests or output pending.
             c.closing = true;
@@ -352,6 +412,7 @@ pub const Server = struct {
                 }
                 var ar = std.heap.ArenaAllocator.init(self.gpa);
                 defer ar.deinit();
+                c.partial_since = 0;
                 self.finishWrite(c, ar.allocator(), raw.req_id, raw.name, raw.path, body, raw.append);
                 continue;
             }
@@ -360,6 +421,7 @@ pub const Server = struct {
                 c.closing = true;
                 return;
             } orelse return;
+            c.partial_since = 0;
             if (line.len == 0) continue;
             var ar = std.heap.ArenaAllocator.init(self.gpa);
             defer ar.deinit();
@@ -387,12 +449,6 @@ pub const Server = struct {
     // ---- output ----
 
     fn queue(self: *Server, c: *Conn, msg: protocol.Message) void {
-        if (c.out.items.len > max_out) {
-            self.log("dropping slow client {d}", .{c.id});
-            c.closing = true;
-            c.out.clearRetainingCapacity();
-            return;
-        }
         var aw: std.Io.Writer.Allocating = .fromArrayList(self.gpa, &c.out);
         protocol.encode(&aw.writer, msg) catch {
             c.out = aw.toArrayList();
@@ -401,6 +457,15 @@ pub const Server = struct {
         };
         c.out = aw.toArrayList();
         self.flush(c);
+        // Caps apply to what is left after a flush attempt, so one large
+        // message to a reader that keeps up is fine.
+        if (c.out.items.len > self.opts.max_out or (c.out.items.len > 0 and self.buffered() > self.opts.max_buffered)) {
+            self.log("dropping slow client {d} ({d} bytes queued)", .{ c.id, c.out.items.len });
+            c.out.clearAndFree(self.gpa);
+            c.closing = true;
+            return;
+        }
+        if (c.out.items.len == 0 and c.out.capacity > shrink_above) c.out.clearAndFree(self.gpa);
     }
 
     fn flush(self: *Server, c: *Conn) void {
@@ -454,9 +519,29 @@ pub const Server = struct {
             self.sendError(c, req.id, protocol.code.shutting_down, "daemon is shutting down");
             return;
         }
+        if (self.inFlight(c.id, req.id)) {
+            const msg = std.fmt.allocPrint(arena, "request id {d} is already in flight on this connection; use a fresh id", .{req.id}) catch "duplicate request id";
+            self.sendError(c, req.id, protocol.code.bad_request, msg);
+            return;
+        }
         self.serve(c, arena, req) catch {
             self.sendError(c, req.id, protocol.code.internal, "out of memory");
         };
+    }
+
+    /// True if `id` names an await or exec still streaming on `conn_id`.
+    fn inFlight(self: *Server, conn_id: u32, id: u64) bool {
+        for (self.waiters.items) |w| if (w.conn_id == conn_id and w.req_id == id) return true;
+        for (self.execs.items) |e| if (e.conn_id == conn_id and e.req_id == id) return true;
+        return false;
+    }
+
+    fn countFor(self: *Server, conn_id: u32) struct { waiters: usize, execs: usize } {
+        var w: usize = 0;
+        var e: usize = 0;
+        for (self.waiters.items) |x| w += @intFromBool(x.conn_id == conn_id);
+        for (self.execs.items) |x| e += @intFromBool(x.conn_id == conn_id);
+        return .{ .waiters = w, .execs = e };
     }
 
     fn requireName(self: *Server, c: *Conn, req: protocol.Request) ?[]const u8 {
@@ -647,6 +732,10 @@ pub const Server = struct {
                 if (!protocol.validTopic(topic, true)) return self.sendError(c, req.id, protocol.code.bad_params, "topic must be 1..127 chars of [A-Za-z0-9._-], optional trailing *");
                 const timeout = protocol.getU64(p, "timeout_ms");
                 const count = protocol.getU64(p, "count") orelse 1;
+                if (self.countFor(c.id).waiters >= self.opts.max_waiters_per_conn)
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many open awaits on this connection (max {d})", .{self.opts.max_waiters_per_conn}));
+                if (self.waiters.items.len >= self.opts.max_waiters)
+                    return self.sendError(c, req.id, protocol.code.busy, try std.fmt.allocPrint(a, "daemon has too many open awaits (max {d}); retry later", .{self.opts.max_waiters}));
                 try self.waiters.append(self.gpa, .{
                     .conn_id = c.id,
                     .req_id = req.id,
@@ -659,6 +748,8 @@ pub const Server = struct {
                 const name = self.requireName(c, req) orelse return;
                 const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
                 if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
+                if (self.countFor(c.id).execs >= self.opts.max_execs_per_conn)
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs on this connection (max {d})", .{self.opts.max_execs_per_conn}));
                 switch (self.backend.exec(a, name, argv)) {
                     .fail => |f| self.sendFail(c, req.id, f),
                     .ok => |h| self.startExec(c, req.id, h),
