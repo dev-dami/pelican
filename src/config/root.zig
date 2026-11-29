@@ -712,75 +712,25 @@ fn deepEql(a: anytype, b: @TypeOf(a)) bool {
 
 // ------------------------------------------------------------ files
 
-/// The file a write to `path` must replace: `path` itself, or the final
-/// target when `path` is a symlink (so the link survives). A dangling
-/// symlink is an error rather than silently becoming a regular file.
-fn writeTarget(io: std.Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const cwd = std.Io.Dir.cwd();
-    var lb: [std.fs.max_path_bytes]u8 = undefined;
-    _ = cwd.readLink(io, path, &lb) catch |e| switch (e) {
-        error.NotLink, error.FileNotFound => return path,
-        else => return e,
-    };
-    return cwd.realPathFileAlloc(io, path, arena) catch |e| switch (e) {
-        error.FileNotFound => error.DanglingSymlink,
-        else => e,
-    };
+/// Pinned, trusted access to the config file and its lock (safefile.zig).
+pub const safefile = @import("safefile.zig");
+
+/// Open `path` for writing: every directory on the way must be trusted, the
+/// parent is pinned, and (as root) a symlinked file is refused. Missing
+/// directories are created. Close with `Target.close`.
+pub fn openConfig(arena: std.mem.Allocator, path: []const u8, f: *safefile.Fail) safefile.Error!safefile.Target {
+    return safefile.open(arena, path, true, f);
 }
 
-/// Take an exclusive flock on `<target>.lock` beside the real config file,
-/// creating the directory and lock file if needed. Writers hold it across
-/// read, validate and write, so concurrent `config set`s never lose an
-/// update. The lock file is left in place (removing it would race).
-/// Release with `close`.
-pub fn lockConfig(io: std.Io, arena: std.mem.Allocator, path: []const u8) !std.Io.File {
-    const cwd = std.Io.Dir.cwd();
-    const target = try writeTarget(io, arena, path);
-    try cwd.createDirPath(io, std.fs.path.dirname(target) orelse ".");
-    const lock_path = try std.fmt.allocPrint(arena, "{s}.lock", .{target});
-    return cwd.createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
-}
-
-/// Write `data` to `path` atomically: temp file next to the real target,
-/// fsync, rename over it, fsync the directory. A symlinked `path` keeps its
-/// link: the target is replaced in its own directory. An existing file keeps
-/// its exact mode (fchmod, not umask-dependent) and, when run as root, its
-/// owner and group (fchown). A new file gets the default mode minus umask.
-pub fn writeAtomic(io: std.Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) !void {
-    const linux = std.os.linux;
-    const cwd = std.Io.Dir.cwd();
-    const target = try writeTarget(io, arena, path);
-    const dir = std.fs.path.dirname(target) orelse ".";
-    try cwd.createDirPath(io, dir);
-    const target_z = try arena.dupeZ(u8, target);
-    var sx: linux.Statx = undefined;
-    const exists = switch (linux.errno(linux.statx(linux.AT.FDCWD, target_z, 0, .{ .MODE = true, .UID = true, .GID = true }, &sx))) {
-        .SUCCESS => true,
-        .NOENT => false,
-        else => return error.StatFailed,
-    };
-    const tmp = try std.fmt.allocPrint(arena, "{s}.tmp.{d}", .{ target, linux.getpid() });
-    cwd.deleteFile(io, tmp) catch {};
-    const f = try cwd.createFile(io, tmp, .{ .exclusive = true });
-    var ok = false;
-    defer if (!ok) cwd.deleteFile(io, tmp) catch {};
-    {
-        defer f.close(io);
-        if (exists) {
-            // chown first: it clears set-id bits that fchmod then restores.
-            if (linux.geteuid() == 0 and linux.errno(linux.fchown(f.handle, sx.uid, sx.gid)) != .SUCCESS) return error.ChownFailed;
-            if (linux.errno(linux.fchmod(f.handle, sx.mode & 0o7777)) != .SUCCESS) return error.ChmodFailed;
-        }
-        try f.writeStreamingAll(io, data);
-        try f.sync(io);
-    }
-    try std.Io.Dir.rename(cwd, tmp, cwd, target, io);
-    ok = true;
-    // iterate=true opens O_RDONLY; the default is O_PATH, where fsync fails
-    // with EBADF (the old code ignored that and never synced the directory).
-    const d = try cwd.openDir(io, dir, .{ .iterate = true });
-    defer d.close(io);
-    if (linux.errno(linux.fsync(d.handle)) != .SUCCESS) return error.DirSyncFailed;
+/// Write `data` to `path` atomically through a pinned parent (see
+/// safefile.Target.write). Does not lock; `config set` holds the lock
+/// across read, validate and write.
+pub fn writeAtomic(io: std.Io, arena: std.mem.Allocator, path: []const u8, data: []const u8) safefile.Error!void {
+    _ = io;
+    var f: safefile.Fail = .{};
+    var tg = try openConfig(arena, path, &f);
+    defer tg.close();
+    return tg.write(arena, data, &f);
 }
 
 /// Commented default file written by `config init`. A test keeps it equal to
@@ -949,16 +899,12 @@ pub fn cmdSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const key = a.pos[0];
     const value = a.pos[1];
     const path = try pathOrFail(ctx, arena, a, "set") orelse return exit.failure;
+    var f: safefile.Fail = .{};
+    var tg = openConfig(arena, path, &f) catch |e| return fileFail(ctx, "set", path, e, f);
+    defer tg.close();
     // Read under the lock so a concurrent set's write is seen, not lost.
-    const lock = lockConfig(ctx.io, arena, path) catch |e| {
-        try ctx.err.print("pelican: config set: {s}: cannot lock: {s}\n", .{ path, @errorName(e) });
-        return exit.failure;
-    };
-    defer lock.close(ctx.io);
-    const text: []const u8 = readFile(arena, ctx.io, path) catch |e| {
-        try ctx.err.print("pelican: config set: {s}: cannot read: {s}\n", .{ path, @errorName(e) });
-        return exit.failure;
-    } orelse "";
+    tg.lock(arena, safefile.lock_timeout_ms, &f) catch |e| return fileFail(ctx, "set", path, e, f);
+    const text: []const u8 = (tg.read(arena, max_file_bytes, &f) catch |e| return fileFail(ctx, "set", path, e, f)) orelse "";
 
     var d: Diag = .{};
     const r = setText(arena, text, key, value, &d) catch |e| switch (e) {
@@ -970,11 +916,19 @@ pub fn cmdSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         else => return e,
     };
     try printWarnings(ctx.err, path, d);
-    writeAtomic(ctx.io, arena, path, r) catch |e| {
-        try ctx.err.print("pelican: config set: {s}: cannot write: {s}\n", .{ path, @errorName(e) });
-        return exit.failure;
-    };
+    tg.write(arena, r, &f) catch |e| return fileFail(ctx, "set", path, e, f);
     return exit.ok;
+}
+
+/// Report a safefile error. "written but not durable" is its own case: the
+/// new file is in place, only the directory fsync failed.
+fn fileFail(ctx: *Ctx, cmd: []const u8, path: []const u8, e: safefile.Error, f: safefile.Fail) !u8 {
+    if (e == error.OutOfMemory) return e;
+    if (f.msg.len > 0)
+        try ctx.err.print("pelican: config {s}: {s}\n", .{ cmd, f.msg })
+    else
+        try ctx.err.print("pelican: config {s}: {s}: {s}\n", .{ cmd, path, @errorName(e) });
+    return exit.failure;
 }
 
 /// Pure core of `config set`: the new file text with `key` set to `value`.
@@ -1028,21 +982,15 @@ pub fn cmdInit(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         return exit.usage;
     }
     const path = try pathOrFail(ctx, arena, a, "init") orelse return exit.failure;
-    const lock = lockConfig(ctx.io, arena, path) catch |e| {
-        try ctx.err.print("pelican: config init: {s}: cannot lock: {s}\n", .{ path, @errorName(e) });
+    var f: safefile.Fail = .{};
+    var tg = openConfig(arena, path, &f) catch |e| return fileFail(ctx, "init", path, e, f);
+    defer tg.close();
+    tg.lock(arena, safefile.lock_timeout_ms, &f) catch |e| return fileFail(ctx, "init", path, e, f);
+    if (!a.force and tg.exists()) {
+        try ctx.err.print("pelican: config init: {s} already exists (use --force to overwrite)\n", .{path});
         return exit.failure;
-    };
-    defer lock.close(ctx.io);
-    if (!a.force) {
-        if (std.Io.Dir.cwd().statFile(ctx.io, path, .{})) |_| {
-            try ctx.err.print("pelican: config init: {s} already exists (use --force to overwrite)\n", .{path});
-            return exit.failure;
-        } else |_| {}
     }
-    writeAtomic(ctx.io, arena, path, default_template) catch |e| {
-        try ctx.err.print("pelican: config init: {s}: cannot write: {s}\n", .{ path, @errorName(e) });
-        return exit.failure;
-    };
+    tg.write(arena, default_template, &f) catch |e| return fileFail(ctx, "init", path, e, f);
     try ctx.out.print("{s}\n", .{path});
     return exit.ok;
 }
