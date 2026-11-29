@@ -8,6 +8,9 @@ pub const CompileError = error{ InvalidTemplate, OutOfMemory };
 pub const RenderError = error{ MissingField, InvalidPayload, OutOfMemory };
 
 pub const max_path_depth = 16;
+/// Deepest `[`/`{` nesting accepted in a payload. std.json.Stringify has a
+/// fixed 256-level stack, so deeper subtrees would trap when rendered.
+pub const max_json_depth = 64;
 
 pub const Segment = union(enum) {
     lit: []const u8,
@@ -120,16 +123,77 @@ fn step(v: std.json.Value, key: []const u8) RenderError!std.json.Value {
     }
 }
 
-/// Parse payload JSON for rendering. Empty payload parses as null.
+/// Parse payload JSON for rendering. Empty payload parses as null. Nesting
+/// deeper than `max_json_depth` is error.InvalidPayload.
 pub fn parsePayload(arena: std.mem.Allocator, payload: []const u8) RenderError!std.json.Value {
     if (payload.len == 0) return .null;
+    if (jsonDepth(payload) > max_json_depth) return error.InvalidPayload;
     return std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidPayload,
     };
 }
 
+/// Maximum `[`/`{` nesting in `text`, ignoring brackets inside strings.
+/// Stops counting once past the limit. Malformed text is left to the parser.
+fn jsonDepth(text: []const u8) usize {
+    var depth: usize = 0;
+    var max: usize = 0;
+    var in_str = false;
+    var esc = false;
+    for (text) |c| {
+        if (in_str) {
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') in_str = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_str = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > max) max = depth;
+                if (max > max_json_depth) return max;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return max;
+}
+
 // ---- tests ----
+
+test "deep JSON is InvalidPayload, not a Stringify trap" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    // {"a": [[[ ... 300 deep ... ]]]}
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendSlice(ar, "{\"a\":");
+    try deep.appendNTimes(ar, '[', 300);
+    try deep.appendNTimes(ar, ']', 300);
+    try deep.append(ar, '}');
+    try testing.expectError(error.InvalidPayload, parsePayload(ar, deep.items));
+    // Brackets inside strings (with escaped quotes) do not count.
+    var str: std.ArrayList(u8) = .empty;
+    try str.appendSlice(ar, "{\"s\":\"\\\"");
+    try str.appendNTimes(ar, '[', 100);
+    try str.appendSlice(ar, "\"}");
+    try testing.expect((try parsePayload(ar, str.items)) == .object);
+    // 64 levels total renders fine.
+    var ok: std.ArrayList(u8) = .empty;
+    try ok.appendSlice(ar, "{\"a\":");
+    try ok.appendNTimes(ar, '[', 63);
+    try ok.appendNTimes(ar, ']', 63);
+    try ok.append(ar, '}');
+    const p = try parsePayload(ar, ok.items);
+    const ev: events.Event = .{ .topic = "a" };
+    const out = try render(ar, try compile(ar, "${event.payload.a}"), &ev, p);
+    try testing.expectEqual(@as(usize, 126), out.len);
+}
 
 const testing = std.testing;
 
