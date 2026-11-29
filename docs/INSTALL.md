@@ -27,9 +27,17 @@ NAME="pelican-$VER-$(uname -m)-linux"
 DIR="$(mktemp -d)"
 curl -fsSL -o "$DIR/$NAME.tar.gz" "$URL/$NAME.tar.gz"
 curl -fsSL -o "$DIR/sha256sums"   "$URL/sha256sums"
-# Keep only our tarball's line; a missing line fails here.
-grep -F "  $NAME.tar.gz" "$DIR/sha256sums" >"$DIR/$NAME.sha256"
-(cd "$DIR" && sha256sum -c "$NAME.sha256")
+# Exactly one line may mention our tarball, and it must be exactly
+# "<64 hex digits><two spaces><tarball name>"; anything else stops here.
+awk -v f="$NAME.tar.gz" '
+  index($0, f) { n++; line = $0 }
+  END {
+    if (n != 1 || length(line) != 66 + length(f) || substr(line, 1, 64) !~ /^[0-9a-f]+$/ ||
+        substr(line, 65, 2) != "  " || substr(line, 67) != f) exit 1
+    print line
+  }' "$DIR/sha256sums" >"$DIR/$NAME.sha256" ||
+  { echo "sha256sums has no single well-formed line for $NAME.tar.gz" >&2; exit 1; }
+(cd "$DIR" && sha256sum -c --strict "$NAME.sha256")
 tar -xzf "$DIR/$NAME.tar.gz" -C "$DIR"
 
 # As root: system service, started now
@@ -40,9 +48,10 @@ sh "$DIR/$NAME/install.sh" --start
 rm -rf "$DIR"
 ```
 
-`sha256sums` only proves the tarball matches the list from the same server.
-It does not prove who published it. Get the checksums over a channel you
-trust if you can (signed releases are an open question).
+`sha256sums` gives integrity only as far as you trust the release server: it
+proves the tarball matches the list from the same server, not who published
+it. Get the checksums over a channel you trust if you can. Signed releases
+come later (see [Open questions](#open-questions)).
 
 From a source tree, build first and run the installer from `packaging/`:
 
@@ -53,6 +62,20 @@ sudo sh packaging/install.sh            # or without sudo for rootless
 
 The installer is idempotent. Run it again to upgrade. It never overwrites a
 `pelican.toml` that already exists.
+
+`--start` enables the unit, then polls it until it has stayed active (same
+main PID, no restart) for a few seconds, or gives up after 15 seconds and
+exits non-zero. `--start` also exits non-zero when it cannot start anything
+(no systemd, no user bus, or `--no-systemd`), except for a staged
+`--prefix` install, where it is ignored.
+
+**Trusted paths.** A shell script cannot work relative to an open directory,
+so the installer only writes where nobody else can swap paths under it (the
+sudo/sshd secure-path rule). Before every mkdir, rename, chown, chmod or rm it
+checks each existing directory from `/` down: it must be a real directory, not
+a symlink, owned by root (or by you, for a user install), and not group- or
+other-writable unless it is root-owned and sticky like `/tmp`. Otherwise it
+stops and names the directory. Files it replaces must be regular files.
 
 ## Root or rootless
 
@@ -110,7 +133,12 @@ the installer refuses those when it writes a unit (`--no-systemd` still works).
 --start            enable and start the service after installing
 --no-systemd       do not install a systemd unit
 --prefix DIR       stage the files under DIR (for packaging and tests); a staged
-                   install never runs systemctl, groupadd or apparmor_parser
+                   install never runs systemctl, groupadd or apparmor_parser,
+                   and --start is ignored (exit 0)
+--unit-name NAME   install the unit as NAME.service (default: pelican)
+--runtime-unit     root only: put the unit in /run/systemd/system (gone at
+                   reboot) and enable it with --runtime; with --prefix the
+                   files stay staged but systemctl runs for this one unit
 --binary PATH      install this binary instead of the bundled one
 --apparmor-userns  root only, opt-in; see "Rootless on Ubuntu" below
 --uninstall        remove what was installed; keeps data and an edited config
@@ -125,13 +153,17 @@ sudo sh install.sh --uninstall --purge   # removes everything, including the dat
 ```
 
 The installer writes what it created to `<data dir>/.install-state` and removes
-only those files and directories. It refuses a record that is a symlink, is
-not owned by the uninstalling user, is group- or other-writable, or names a
-path outside the expected locations. Directories that existed before the
-install are never removed. `--purge` removes the data dir only if the install
-created it, it resolves to exactly the expected path, and it is on the same
-filesystem as its parent. With no record, `--uninstall` lists the files it
-would remove and needs `--force`.
+only those files and directories. It reads the record once, into a private
+copy, and refuses the whole record if it is a symlink, is not owned by the
+uninstalling user, is group- or other-writable, has a line it does not know
+(or an unterminated last line), or names a path outside the expected
+locations. Each path is removed only after the trusted-path check on its
+parent and only while it is still the expected type. Directories that existed
+before the install are never removed. `--purge` removes the data dir only if
+the install created it and neither it nor anything below it is a mount point,
+bind mounts included (checked in `/proc/self/mountinfo`; if that cannot be
+read, it refuses). With no record, `--uninstall` lists the files it would
+remove and needs `--force`.
 
 ## Isolation rungs
 
@@ -169,8 +201,9 @@ user namespaces. Know the cost before you use it:
 - The profile attaches to the resolved path of `/usr/local/bin/pelican` only.
   A rootless install's own copy in `~/.local/bin` gets no exception, so
   rootless users who want `full` must run the root-installed binary.
-- Re-running the installer keeps a restricted mode (`0750`, `0710`, `0700`)
-  and group on the binary, so an upgrade does not widen who may use it.
+- Re-running the installer keeps any mode on the binary that grants no more
+  than `0755` (for example `0750`), and its group, so an upgrade does not
+  widen who may use it. A wider mode is reset to `0755`, group root.
 
 `--uninstall` removes the profile and unloads it if it is loaded. A failed
 unload is reported and makes `--uninstall` exit non-zero. The installer never
@@ -202,4 +235,6 @@ and `BUILD-INFO`, and fails if an unpacked tree is over 300 MB.
 ## Open questions
 
 - Release hosting and the final download URL.
+- Signed releases: until then, `sha256sums` is only as trustworthy as the
+  server it came from.
 - License: `LICENSE` is a placeholder.
