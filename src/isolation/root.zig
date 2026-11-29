@@ -86,4 +86,5 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("sys.zig");
     _ = @import("seccomp.zig");
+    _ = @import("landlock.zig");
 }
