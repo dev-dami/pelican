@@ -278,7 +278,7 @@ fn walkRunDir(arena: std.mem.Allocator, path: []const u8, create: bool) error{Ou
         .not_dir
     else if (st.uid != euid)
         .not_owned
-    else if (mode & 0o777 != 0o700)
+    else if (mode != 0o700) // exactly 0700: no setuid/setgid/sticky either
         .bad_mode
     else
         .ok;
@@ -308,7 +308,10 @@ pub const RunDirError = error{ OutOfMemory, RunDirNotDir, RunDirNotOwned, RunDir
 pub fn ensureRunDir(arena: std.mem.Allocator, path: []const u8) RunDirError!RunDir {
     const w = try walkRunDir(arena, path, true);
     return switch (w.info.state) {
-        .ok => .{ .fd = w.fd.?, .path = try arena.dupeZ(u8, w.info.path) },
+        .ok => .{ .fd = w.fd.?, .path = arena.dupeZ(u8, w.info.path) catch |e| {
+            _ = linux.close(w.fd.?);
+            return e;
+        } },
         .not_dir => error.RunDirNotDir,
         .not_owned => error.RunDirNotOwned,
         .bad_mode => error.RunDirBadMode,
@@ -465,6 +468,60 @@ test "run dir: trailing slash on a symlink, 0500, file ancestor, dotdot" {
     try testing.expectEqual(RunDirState.bad_path, try checkRunDir(ar, try std.fmt.allocPrint(ar, "{s}/real/../real", .{base})));
     try testing.expectEqual(RunDirState.bad_path, try checkRunDir(ar, "relative/run"));
     try testing.expectError(error.RunDirBadPath, ensureRunDir(ar, "run/.."));
+    // Exactly 0700: sticky or setgid bits on the dir are refused too.
+    _ = linux.chmod(real, 0o1700);
+    const sticky = try inspectRunDir(ar, real);
+    try testing.expectEqual(RunDirState.bad_mode, sticky.state);
+    try testing.expectEqual(@as(?u32, 0o1700), sticky.mode);
+    _ = linux.chmod(real, 0o2700);
+    try testing.expectEqual(RunDirState.bad_mode, try checkRunDir(ar, real));
+    _ = linux.chmod(real, 0o700);
+    try testing.expectEqual(RunDirState.ok, try checkRunDir(ar, real));
+}
+
+fn openFdCount() usize {
+    var buf: [4096]u8 = undefined;
+    const fd_rc = linux.open("/proc/self/fd", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return 0;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var n: usize = 0;
+    while (true) {
+        const r = linux.getdents64(fd, &buf, buf.len);
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        var off: usize = 0;
+        while (off < r) {
+            const reclen = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
+            n += 1;
+            off += reclen;
+        }
+    }
+    return n;
+}
+
+test "ensureRunDir: no fd leak when an allocation fails" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const dir = try std.fmt.allocPrintSentinel(ar, "/tmp/pelican-c11-ut4-{d}", .{linux.getpid()}, 0);
+    _ = linux.mkdir(dir, 0o700);
+    defer _ = linux.rmdir(dir);
+    const before = openFdCount();
+    var i: usize = 0;
+    var hit_oom = false;
+    while (i < 64) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(ar, .{ .fail_index = i });
+        if (ensureRunDir(fa.allocator(), dir)) |rd| {
+            rd.close();
+            break;
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            hit_oom = true;
+        }
+        try testing.expectEqual(before, openFdCount());
+    }
+    try testing.expect(hit_oom);
+    try testing.expectEqual(before, openFdCount());
 }
 
 test "run dir: ancestors writable by others are refused unless sticky root-owned" {
