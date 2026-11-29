@@ -79,6 +79,10 @@ case "$PREFIX" in
 /*) STAGED=1; PREFIX=${PREFIX%/} ;;
 *) PREFIX=$(pwd)/$PREFIX; STAGED=1 ;;
 esac
+case "$PREFIX" in
+*/../* | */.. | */./* | */.) die "--prefix must not contain . or .. components: $PREFIX" ;;
+esac
+if [ "$STAGED" = 1 ] && [ -L "$PREFIX" ]; then die "refusing --prefix $PREFIX: it is a symbolic link"; fi
 
 # ---- layout ----
 if [ "$MODE" = root ]; then
@@ -90,6 +94,8 @@ if [ "$MODE" = root ]; then
 	AAFILE=$PREFIX/etc/apparmor.d/pelican
 else
 	[ -n "${HOME:-}" ] || die "HOME is not set"
+	case "$HOME" in /*) ;; *) die "HOME must be an absolute path" ;; esac
+	HOME=${HOME%/}
 	if [ "$STAGED" = 1 ]; then
 		base=$PREFIX cfg=$PREFIX/.config dat=$PREFIX/.local/share
 	else
@@ -109,16 +115,52 @@ STATE=$DATADIR/.install-state
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 
+# Symlink checks start below this directory: the prefix for a staged install,
+# HOME for a user install, / for a root install.
+if [ "$STAGED" = 1 ]; then ANCHOR=$PREFIX
+elif [ "$MODE" = user ]; then ANCHOR=$HOME
+else ANCHOR=/; fi
+NL='
+'
+case "$BIN$CONF$UNIT$DATADIR" in *"$NL"*) die "install paths must not contain a newline" ;; esac
+
 # ---- helpers ----
+# no_links PATH: refuse if PATH or any directory above it, up to the anchor,
+# is a symbolic link. Root writes through a planted link would land anywhere.
+no_links() {
+	p=$1
+	while [ -n "$p" ]; do
+		case "$p" in "$ANCHOR" | / | .) return 0 ;; esac
+		[ -L "$p" ] && die "refusing to write through symbolic link $p"
+		p=$(dirname "$p")
+	done
+}
+
 NEWDIRS=
 # mkd DIR: mkdir -p, remembering every directory this run created.
 mkd() {
+	no_links "$1"
 	[ -d "$1" ] && return 0
-	parent=$(dirname "$1")
-	mkd "$parent"
-	mkdir "$1"
+	mkd "$(dirname "$1")"
+	mkdir -m 0755 "$1"
+	if [ "$MODE" = root ]; then chown 0:0 "$1"; fi
 	NEWDIRS="$NEWDIRS
 $1"
+}
+
+# put SRC DEST MODE: install SRC (or stdin for -) as DEST, through a fresh
+# mktemp file in DEST's directory, with an explicit mode (and root:root as
+# root), then rename it into place.
+TMPF=
+trap 'if [ -n "$TMPF" ]; then rm -f "$TMPF"; fi' EXIT
+put() {
+	no_links "$2"
+	TMPF=$(mktemp "$(dirname "$2")/.pelican.XXXXXX") || die "cannot create a temp file next to $2"
+	if [ "$1" = - ]; then cat >"$TMPF"; else cat "$1" >"$TMPF"; fi
+	chmod "$3" "$TMPF"
+	if [ "$MODE" = root ]; then chown 0:0 "$TMPF"; fi
+	mv -f "$TMPF" "$2"
+	TMPF=
 }
 
 sum() { cksum <"$1" | awk '{print $1 "-" $2}'; }
@@ -232,27 +274,28 @@ else
 	say "$MODE install of $VERSION"
 fi
 
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/pelican-install.XXXXXX") || die "cannot create a temp dir"
+trap 'if [ -n "$TMPF" ]; then rm -f "$TMPF"; fi; rm -rf "$WORK"' EXIT
+UNIT_TMP=$WORK/unit
 OLD_DIRS=$(state_get dir)
 CONFIG_SUM=$(state_get config_sum)
 GROUP_CREATED=$(state_get group_created)
 
 mkd "$BINDIR"
-tmp=$BINDIR/.pelican.new.$$
-cp "$SRC_BIN" "$tmp"
-chmod 0755 "$tmp"
-mv -f "$tmp" "$BIN"
+put "$SRC_BIN" "$BIN" 0755
 say "installed $BIN"
 
 mkd "$CONFDIR"
-if [ -e "$CONF" ]; then
+if [ -L "$CONF" ]; then
+	say "kept existing $CONF (a symbolic link; not followed or replaced)"
+elif [ -e "$CONF" ]; then
 	if cmp -s "$HERE/pelican.toml" "$CONF"; then
 		say "config $CONF is current"
 	else
 		say "kept existing $CONF (new defaults: $HERE/pelican.toml)"
 	fi
 else
-	cp "$HERE/pelican.toml" "$CONF"
-	chmod 0644 "$CONF"
+	put "$HERE/pelican.toml" "$CONF" 0644
 	CONFIG_SUM=$(sum "$CONF")
 	say "installed $CONF"
 fi
@@ -282,9 +325,8 @@ UNIT_INSTALLED=0
 if [ "$SYSTEMD" = 1 ]; then
 	if [ "$STAGED" = 1 ] || { [ "$MODE" = root ] && have_systemd_system; } || { [ "$MODE" = user ] && have_user_bus; }; then
 		mkd "$UNITDIR"
-		sed "s#^ExecStart=[^ ]*pelican #ExecStart=$BIN #" "$HERE/$UNIT_SRC" >"$UNIT.tmp.$$"
-		chmod 0644 "$UNIT.tmp.$$"
-		mv -f "$UNIT.tmp.$$" "$UNIT"
+		sed "s#^ExecStart=[^ ]*pelican #ExecStart=$BIN #" "$HERE/$UNIT_SRC" >"$UNIT_TMP"
+		put "$UNIT_TMP" "$UNIT" 0644
 		UNIT_INSTALLED=1
 		say "installed $UNIT"
 	elif [ "$MODE" = user ]; then
@@ -297,7 +339,7 @@ fi
 # AppArmor (root, opt-in)
 if [ "$APPARMOR" = 1 ]; then
 	mkd "$(dirname "$AAFILE")"
-	cat >"$AAFILE" <<EOF
+	put - "$AAFILE" 0644 <<EOF
 # Installed by pelican install.sh --apparmor-userns. Lets the pelican binary
 # create user namespaces under kernel.apparmor_restrict_unprivileged_userns=1.
 abi <abi/4.0>,
@@ -309,7 +351,6 @@ profile pelican $BIN flags=(unconfined) {
   include if exists <local/pelican>
 }
 EOF
-	chmod 0644 "$AAFILE"
 	if [ "$STAGED" = 0 ]; then
 		if command -v apparmor_parser >/dev/null 2>&1; then
 			apparmor_parser -r "$AAFILE" || die "apparmor_parser could not load $AAFILE"
@@ -321,14 +362,15 @@ EOF
 fi
 
 # Record what we did, for --uninstall.
-{
+state_body() {
 	printf '# pelican install state; read by install.sh --uninstall\n'
 	printf '%s\n%s\n' "$OLD_DIRS" "$NEWDIRS" | awk 'NF && !seen[$0]++ { print "dir " $0 }'
 	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
 	[ "$GROUP_CREATED" = 1 ] && printf 'group_created 1\n'
 	printf 'version %s\n' "$VERSION"
-} >"$STATE.tmp.$$"
-mv -f "$STATE.tmp.$$" "$STATE"
+}
+state_body >"$WORK/state"
+put "$WORK/state" "$STATE" 0644
 
 # Start, or say how.
 if [ "$STAGED" = 1 ]; then
