@@ -347,6 +347,26 @@ out="$(P exec w1 -- cat note.txt 2>&1)"
 if [[ $l_ok -eq 1 ]]; then ok "hibernate, daemon restart, resume: program running again, workspace intact"
 else notok "hibernate, daemon restart, resume: program running again, workspace intact;$l_why"; diag "$(tail -n 8 "$logf")"; fi
 
+# --- m. idle eviction follows the workload, not API calls -----------------------
+# idle_timeout 3s: a busy loop (no API calls) survives 10 s; a sleeping
+# instance is hibernated as idle.
+m_ok=1 m_why=""
+cat >>"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
+
+[hibernation]
+idle_timeout = "3s"
+EOF
+P config reload >/dev/null 2>&1 || { m_ok=0; m_why+=" reload"; }
+P spawn busy1 --image minimal -- /bin/sh -c "while :; do :; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-busy"; }
+P spawn nap1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1 || { m_ok=0; m_why+=" spawn-nap"; }
+sleep 10
+lst="$(P list 2>&1)"
+grep -Eq '^busy1[[:space:]].*(running|active|idle)' <<<"$lst" || { m_ok=0; m_why+=" busy-evicted"; }
+grep -Eq '^nap1[[:space:]].*(evicted|hibernated)' <<<"$lst" || { m_ok=0; m_why+=" nap-not-evicted"; }
+for x in busy1 nap1; do P destroy "$x" >/dev/null 2>&1 || { m_ok=0; m_why+=" destroy-$x"; }; done
+if [[ $m_ok -eq 1 ]]; then ok "idle_timeout 3s: busy loop survives 10 s, sleeping instance hibernated"
+else notok "idle_timeout 3s: busy loop survives 10 s, sleeping instance hibernated;$m_why"; diag "$lst"; diag "$(grep governor "$logf" | tail -n 6)"; fi
+
 # --- i. destroy removes cgroup and instance dir ----------------------------------
 i_cg_before=0 i_dir_before=0
 # w1 runs again after step l; destroy stops it and leaves nothing behind.
