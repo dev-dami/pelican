@@ -6,7 +6,10 @@
 # 3. A bit flip in the last acknowledged frame is reported as corruption,
 #    never truncated as a torn tail.
 # 4. A torn newest COMMIT slot falls back to the older slot; with no valid
-#    slot a bad tail fails closed (corrupt, file untouched).
+#    slot a bad tail fails closed (corrupt, file untouched); with only the
+#    older slot valid (newest damaged) a bad tail also fails closed: the
+#    older boundary may lag acknowledged frames.
+# COMMIT layout: slot 0 at byte 0, slot 1 at byte 4096 (separate blocks).
 # Runs as any user (temp data dir; no cgroup or host changes).
 set -euo pipefail
 
@@ -45,13 +48,13 @@ u64at() { od -A n -t u8 -j "$2" -N 8 "$1" | tr -d ' '; }
 # Boundary offset of the newest valid-looking slot (by counter).
 boundary() {
   local c0 c1
-  c0="$(u64at "$commit" 4)"; c1="$(u64at "$commit" 36)"
-  if (( c0 > c1 )); then u64at "$commit" 20; else u64at "$commit" 52; fi
+  c0="$(u64at "$commit" 4)"; c1="$(u64at "$commit" 4100)"
+  if (( c0 > c1 )); then u64at "$commit" 20; else u64at "$commit" 4116; fi
 }
 newest_slot_off() {
   local c0 c1
-  c0="$(u64at "$commit" 4)"; c1="$(u64at "$commit" 36)"
-  if (( c0 > c1 )); then echo 0; else echo 32; fi
+  c0="$(u64at "$commit" 4)"; c1="$(u64at "$commit" 4100)"
+  if (( c0 > c1 )); then echo 0; else echo 4096; fi
 }
 flip_byte() { # file offset
   local b
@@ -78,6 +81,7 @@ done
 crash
 size="$(stat -c %s "$seg")"
 [[ "$(head -c 4 "$commit")" == "PJC2" ]] || fail "COMMIT format"
+[[ "$(dd if="$commit" bs=1 skip=4096 count=4 status=none)" == "PJC2" ]] || fail "COMMIT slot 1 not in its own 4 KiB block"
 b="$(boundary)"
 [[ "$b" == "$size" ]] || fail "COMMIT boundary $b != durable segment length $size after SIGKILL"
 start
@@ -104,8 +108,24 @@ s="$(emit_seq '{"i":5}')"
 crash
 size="$(stat -c %s "$seg")"
 
+# ---- 4c: newest slot damaged (only the older, lagging slot valid) + bad
+# last frame: fail closed, the acknowledged frame is not cut
+slot="$(newest_slot_off)"
+printf '\xde\xad\xbe\xef' | dd of="$commit" bs=1 seek=$(( slot + 28 )) conv=notrunc status=none
+flip_byte "$seg" $(( size - 1 ))
+start_refused_corrupt "damaged newest COMMIT slot + bad tail"
+cat "$work/start.out" "$PELICAN_RUN_DIR/pelican.log" 2>/dev/null | grep -q 'ambiguous COMMIT' || fail "refusal does not name the ambiguous boundary: $(cat "$work/start.out")"
+[[ "$(stat -c %s "$seg")" == "$size" ]] || fail "acknowledged frame cut on an older COMMIT slot"
+flip_byte "$seg" $(( size - 1 )) # repair; the damaged slot alone is tolerated
+start
+s="$(emit_seq '{"i":6}')"
+[[ "$s" == "6" ]] || fail "seq after damaged slot: '$s'"
+crash
+size="$(stat -c %s "$seg")"
+
 # ---- 4b: no valid slot + bad tail: fail closed, file untouched
-head -c 64 /dev/zero | tr '\0' '\356' | dd of="$commit" bs=1 conv=notrunc status=none
+head -c 32 /dev/zero | tr '\0' '\356' | dd of="$commit" bs=1 conv=notrunc status=none
+head -c 32 /dev/zero | tr '\0' '\356' | dd of="$commit" bs=1 seek=4096 conv=notrunc status=none
 flip_byte "$seg" $(( size - 1 ))
 start_refused_corrupt "bad tail without a COMMIT boundary"
 [[ "$(stat -c %s "$seg")" == "$size" ]] || fail "tail cut without a boundary"
@@ -113,8 +133,8 @@ start_refused_corrupt "bad tail without a COMMIT boundary"
 flip_byte "$seg" $(( size - 1 ))
 start
 [[ -z "$(store_degraded)" ]] || fail "clean journal refused: $(store_degraded)"
-s="$(emit_seq '{"i":6}')"
-[[ "$s" == "6" ]] || fail "seq after COMMIT rewrite: '$s'"
+s="$(emit_seq '{"i":7}')"
+[[ "$s" == "7" ]] || fail "seq after COMMIT rewrite: '$s'"
 crash
 [[ "$(boundary)" == "$(stat -c %s "$seg")" ]] || fail "COMMIT not rewritten"
 
