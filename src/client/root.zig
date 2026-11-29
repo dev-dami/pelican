@@ -20,13 +20,14 @@ pub const Client = struct {
     err_msg: [512]u8 = undefined,
     err_msg_len: usize = 0,
 
-    pub const Error = error{ NotImplemented, DaemonNotRunning, OutOfMemory, PermissionDenied, ConnectionClosed, DaemonError } || protocol.Error;
+    pub const Error = error{ NotImplemented, DaemonNotRunning, OutOfMemory, PermissionDenied, ConnectionClosed, DaemonError, UntrustedDaemon } || protocol.Error;
 
     /// Connect to `socket_path` and do the version handshake.
     pub fn connect(io: std.Io, socket_path: []const u8) Error!Client {
         var c: Client = .{ .io = io };
         c.fd = connectUnix(socket_path) catch |e| return switch (e) {
             error.AccessDenied => error.PermissionDenied,
+            error.UntrustedDaemon => error.UntrustedDaemon,
             else => error.DaemonNotRunning,
         };
         errdefer c.close();
@@ -151,7 +152,18 @@ fn connectUnix(path: []const u8) !i32 {
     const fd: i32 = @intCast(r);
     const c = linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un));
     switch (linux.errno(c)) {
-        .SUCCESS => return fd,
+        .SUCCESS => {
+            // Nothing is sent before the server proves it is root or us.
+            const uid = peerUid(fd) orelse {
+                _ = linux.close(fd);
+                return error.UntrustedDaemon;
+            };
+            if (!peerTrusted(uid, linux.geteuid())) {
+                _ = linux.close(fd);
+                return error.UntrustedDaemon;
+            }
+            return fd;
+        },
         .ACCES, .PERM => {
             _ = linux.close(fd);
             return error.AccessDenied;
@@ -161,6 +173,22 @@ fn connectUnix(path: []const u8) !i32 {
             return error.ConnectFailed;
         },
     }
+}
+
+const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+/// uid of the process on the other end of a connected unix socket.
+pub fn peerUid(fd: i32) ?u32 {
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    const r = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len);
+    if (linux.errno(r) != .SUCCESS or len != @sizeOf(Ucred)) return null;
+    return cred.uid;
+}
+
+/// A daemon is trusted only if it runs as root or as the client's own euid.
+pub fn peerTrusted(server_uid: u32, my_euid: u32) bool {
+    return server_uid == 0 or server_uid == my_euid;
 }
 
 /// Socket to use: $PELICAN_SOCKET, else $PELICAN_RUN_DIR/pelican.sock, else
@@ -579,6 +607,10 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 denied = true;
                 continue;
             },
+            error.UntrustedDaemon => {
+                try ctx.err.print("pelican: refusing the daemon at {s}: it runs as another user (not root, not you)\n", .{s});
+                return 1;
+            },
             error.VersionMismatch => {
                 try ctx.err.print("pelican: protocol version mismatch with the daemon at {s}: this client speaks v{d}. Restart the daemon with this pelican build.\n", .{ s, protocol.version });
                 return 1;
@@ -763,6 +795,50 @@ test "friendly message when the daemon is not running" {
     try testing.expectError(error.DaemonNotRunning, Client.connect(testing.io, "/tmp/pelican-c6-nonexistent/x.sock"));
     err.end = 0;
     try testing.expectEqual(@as(u8, 64), try cmd(&ctx, .spawn, &.{}));
+}
+
+test "client refuses a daemon that is neither root nor us" {
+    try testing.expect(peerTrusted(0, 1000));
+    try testing.expect(peerTrusted(1000, 1000));
+    try testing.expect(!peerTrusted(65534, 1000));
+    try testing.expect(!peerTrusted(65534, 0));
+    // Real socket: a listener owned by uid 65534 (forked child, root only).
+    if (linux.geteuid() != 0) return;
+    var pb: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "/tmp/pelican-c6-peer-{d}.sock", .{linux.getpid()});
+    var zb: [97]u8 = undefined;
+    const zp = try std.fmt.bufPrintZ(&zb, "{s}", .{path});
+    _ = linux.unlink(zp);
+    defer _ = linux.unlink(zp);
+    var sync: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&sync, .{ .CLOEXEC = true })));
+    const pid = linux.fork();
+    if (pid == 0) {
+        _ = linux.close(sync[0]);
+        if (linux.errno(linux.setresgid(65534, 65534, 65534)) != .SUCCESS) linux.exit(1);
+        if (linux.errno(linux.setresuid(65534, 65534, 65534)) != .SUCCESS) linux.exit(1);
+        var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+        @memcpy(addr.path[0..path.len], path);
+        const fd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0));
+        // /tmp is world-writable, so uid 65534 can bind there.
+        if (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) != .SUCCESS) linux.exit(2);
+        _ = linux.chmod(zp, 0o666);
+        _ = linux.listen(fd, 4);
+        _ = linux.write(sync[1], "1", 1);
+        const cfd = linux.accept4(fd, null, null, 0);
+        var b: [16]u8 = undefined;
+        // Exit 3 if the client sent anything before giving up.
+        const n = linux.read(@intCast(cfd), &b, b.len);
+        linux.exit(if (linux.errno(n) == .SUCCESS and n > 0) 3 else 0);
+    }
+    _ = linux.close(sync[1]);
+    var b: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), linux.read(sync[0], &b, 1));
+    _ = linux.close(sync[0]);
+    try testing.expectError(error.UntrustedDaemon, Client.connect(testing.io, path));
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(pid), &status, 0);
+    try testing.expectEqual(@as(u32, 0), status);
 }
 
 test {
