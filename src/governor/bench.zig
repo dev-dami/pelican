@@ -27,13 +27,15 @@ pub const Result = struct {
             "governor bench: {d} instances, {d} ticks, {d} decisions in {d} ms\n" ++
                 "  {d} decisions/sec, {d} ticks/sec ({d} us/tick)\n" ++
                 "  admits {d}, evictions {d} (preempted {d}), limits {d}, forced reclaims {d}, peak active {d}\n" ++
-                "  invariant violations: budget {d}, bounds {d}, max_active {d}, flaps {d}\n",
+                "  invariant violations: budget {d}, bounds {d}, max_active {d}, flaps {d}, ooms {d}, starved {d}\n" ++
+                "  max wait {d} ticks, rejected {d}, peak usage {d} MiB\n",
             .{
                 self.instances,                  self.ticks,                    self.decisions,             self.ns / std.time.ns_per_ms,
                 self.decisionsPerSec(),          self.ticksPerSec(),            if (self.ticks == 0) 0 else self.ns / self.ticks / std.time.ns_per_us,
                 self.stats.admits,               self.stats.evictions,          self.stats.preempted,       self.stats.limits,
                 self.stats.forced_decreases,     self.stats.max_active_seen,    self.stats.over_budget,     self.stats.out_of_bounds,
-                self.stats.over_active,          self.stats.flaps,
+                self.stats.over_active,          self.stats.flaps,              self.stats.ooms,            self.stats.starved,
+                self.stats.max_wait_ticks,       self.stats.rejected,           self.stats.peak_usage >> 20,
             },
         );
     }
@@ -65,7 +67,7 @@ pub fn main(init: std.process.Init) !u8 {
     try r.print(&fw.interface);
     try fw.interface.flush();
     const s = r.stats;
-    return if (s.over_budget + s.out_of_bounds + s.over_active + s.flaps == 0) 0 else 1;
+    return if (s.over_budget + s.out_of_bounds + s.over_active + s.flaps + s.ooms + s.starved == 0) 0 else 1;
 }
 
 fn usage() u8 {
@@ -82,4 +84,5 @@ test "bench: short run prints decisions/sec and stays clean" {
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "decisions/sec") != null);
     try std.testing.expect(r.decisions > 0);
     try std.testing.expectEqual(@as(u64, 0), r.stats.over_budget);
+    try std.testing.expectEqual(@as(u64, 0), r.stats.ooms);
 }
