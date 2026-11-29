@@ -1172,19 +1172,9 @@ fn rejectMessage(a: std.mem.Allocator, r: governor.RejectReason) []const u8 {
 }
 
 fn describeReduced(a: std.mem.Allocator, r: isolation.Reduced) []const u8 {
-    if (@hasDecl(isolation.Reduced, "describe")) return r.describe(a) catch "";
-    var parts: std.ArrayList(u8) = .empty;
-    const w = struct {
-        fn add(l: *std.ArrayList(u8), al: std.mem.Allocator, s: []const u8) void {
-            if (l.items.len > 0) l.appendSlice(al, "; ") catch {};
-            l.appendSlice(al, s) catch {};
-        }
-    };
-    if (r.missing.any()) w.add(&parts, a, "some namespaces unavailable (pid/net/ipc/uts may be shared with the host)");
-    if (r.inet_seccomp) w.add(&parts, a, "no net namespace: network blocked by seccomp (AF_UNIX only)");
-    if (r.host_abstract_unix) w.add(&parts, a, "host abstract unix sockets reachable");
-    if (r.missing.pid and !r.signal_scope) w.add(&parts, a, "same-uid host processes can be signalled");
-    return parts.items;
+    if (!r.any()) return "";
+    var buf: [isolation.Reduced.describe_max]u8 = undefined;
+    return a.dupe(u8, r.describe(&buf)) catch "";
 }
 
 fn readU64(dfd: i32, name: []const u8) ?u64 {

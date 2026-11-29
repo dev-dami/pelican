@@ -4,9 +4,11 @@
 //! Reads go through an O_DIRECTORY fd of /proc/<pid> and a pidfd taken
 //! first, checked again after the reads, so a pid reused mid-check fails
 //! closed instead of judging a stranger.
-// TODO(i1): swap to cgroup.pidInSubtree (h-c2) and isolation.isSandboxed (h-c3) when they land
+// isolation.isSandboxed (h-c3) runs first; the i-* cgroup match stays local
+// (base also holds runtime/). TODO(i1): swap to cgroup.pidInSubtree (h-c2).
 const std = @import("std");
 const linux = std.os.linux;
+const isolation = @import("../isolation/root.zig");
 
 /// Why `pid` may not talk to the daemon, or null if it may. Fails closed:
 /// pid <= 0 or an unreadable /proc/<pid> is a rejection.
@@ -19,6 +21,7 @@ pub fn rejectReason(pid: i32, instance_cgroup_prefix: ?[]const u8) ?[]const u8 {
 /// rejectReason with the namespace comparison switchable (Options.check_peer_ns).
 pub fn check(pid: i32, instance_cgroup_prefix: ?[]const u8, namespaces: bool) ?[]const u8 {
     if (pid <= 0) return "peer pid unknown";
+    if (namespaces and isolation.isSandboxed(.{ .pid = pid }, null)) return "peer is sandboxed (other pid namespace, or not inspectable)";
     const pr = linux.pidfd_open(pid, 0);
     if (linux.errno(pr) != .SUCCESS) return "peer process not found";
     const pidfd: i32 = @intCast(pr);
