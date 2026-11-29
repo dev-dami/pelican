@@ -128,7 +128,10 @@ pub fn evict(io: std.Io, data_dir: []const u8, instance_id: []const u8) Error!vo
     _ = (checkpoint.resolve(io, gpa, d) catch |e| return mapErr(e)) orelse return error.NotCheckpointed;
     const text = d.readFileAlloc(io, "meta.json", gpa, .limited(16 * 1024)) catch |e| return mapErr(e);
     defer gpa.free(text);
-    var m = meta.decode(gpa, text) catch return error.Corrupt;
+    var m = meta.decode(gpa, text) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Corrupt,
+    };
     // meta.json may lag the journal (plain transitions are journal-only), so
     // its state is not checked here; Store.evict validates the transition.
     if (m.state != .evicted) {

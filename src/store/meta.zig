@@ -56,7 +56,11 @@ pub fn encode(gpa: std.mem.Allocator, m: *const Metadata) ![]u8 {
 }
 
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8) !Metadata {
-    const p = std.json.parseFromSlice(MetaJson, gpa, bytes, .{ .ignore_unknown_fields = true }) catch return error.Corrupt;
+    // Out of memory is not damage: it must never make a record look absent.
+    const p = std.json.parseFromSlice(MetaJson, gpa, bytes, .{ .ignore_unknown_fields = true }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Corrupt,
+    };
     defer p.deinit();
     const j = p.value;
     var m = Metadata.init(j.id, j.image, j.name) catch return error.Corrupt;
@@ -115,4 +119,26 @@ test "h-c4: keep cursor absence is distinct from cursor 0" {
     const s = try encode(gpa, &m);
     defer gpa.free(s);
     try std.testing.expectEqual(@as(?u64, 0), (try decode(gpa, s)).ckpt_keep_cursor);
+}
+
+test "h2-c4: out of memory while decoding is OutOfMemory, never Corrupt" {
+    const gpa = std.testing.allocator;
+    var m = try Metadata.init("oom", "ubuntu-24.04", "n");
+    m.checkpoint_gen = 2;
+    m.ckpt_keep_cursor = 3;
+    const s = try encode(gpa, &m);
+    defer gpa.free(s);
+    var hit_oom = false;
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = i });
+        if (decode(fa.allocator(), s)) |d| {
+            try std.testing.expectEqual(@as(?u64, 3), d.ckpt_keep_cursor);
+            break;
+        } else |e| {
+            try std.testing.expectEqual(error.OutOfMemory, e);
+            hit_oom = true;
+        }
+    }
+    try std.testing.expect(hit_oom);
 }

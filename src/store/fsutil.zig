@@ -309,6 +309,11 @@ pub const WalkOptions = struct {
     post_order: bool = false,
     /// Test hook: runs between the root's stat and its open.
     root_hook: ?WalkHook = null,
+    /// Readdir entries the walk may consume. Every entry readdir returns is
+    /// charged (vanished ones, hard links, mount points included); when one
+    /// more is returned past the budget the walk ends early and sets
+    /// `Walker.exhausted`.
+    max_entries: u64 = std.math.maxInt(u64),
 };
 
 /// Test hook: runs right before a child dir is opened.
@@ -345,6 +350,10 @@ pub const Walker = struct {
     path: [Dir.max_path_bytes]u8 = undefined,
     path_len: usize = 0,
     name_buf: [256]u8 = undefined,
+    /// Readdir entries charged so far (see `WalkOptions.max_entries`).
+    entries: u64 = 0,
+    /// The walk stopped at `max_entries` with entries left unread.
+    exhausted: bool = false,
 
     const Frame = struct {
         fd: fd_t,
@@ -417,6 +426,11 @@ pub const Walker = struct {
                 const plen = self.childPath(fr.name[0..fr.name_len]) catch unreachable;
                 return .{ .parent_fd = parent.fd, .name = self.name_buf[0..fr.name_len :0], .path = self.path[0..plen], .stat = fr.stat, .descended = true, .leave = true };
             };
+            if (self.entries == self.opts.max_entries) {
+                self.exhausted = true;
+                return null;
+            }
+            self.entries += 1;
             if (e.name.len > 255) return error.NameTooLong;
             @memcpy(self.name_buf[0..e.name.len], e.name);
             self.name_buf[e.name.len] = 0;
@@ -535,13 +549,17 @@ pub const Usage = struct {
     /// Inodes below the root: files, dirs, symlinks, others (a hard-linked
     /// inode once).
     files: u64 = 0,
-    /// The scan stopped at `DuOptions.max_entries`: both counts are lower
-    /// bounds.
+    /// Readdir entries the scan consumed (every name: hard links, skipped
+    /// mounts and vanished entries too).
+    entries: u64 = 0,
+    /// The scan stopped at `DuOptions.max_entries` with entries unread:
+    /// both counts are lower bounds and the result must not pass a limit.
     truncated: bool = false,
 };
 
 pub const DuOptions = struct {
-    /// Stop after this many entries (bounds the scan's time).
+    /// Readdir entry budget (bounds the scan's time); see
+    /// `WalkOptions.max_entries`.
     max_entries: u64 = 4_000_000,
     /// Hard-linked inodes remembered for dedup (bounds RAM). Past it, more
     /// links are counted each time: an over-count, never an under-count.
@@ -558,7 +576,7 @@ pub fn du(io: Io, gpa: std.mem.Allocator, parent: Dir, name: []const u8) !Usage 
 }
 
 pub fn duOpts(io: Io, gpa: std.mem.Allocator, parent: Dir, name: []const u8, opts: DuOptions) !Usage {
-    var w = Walker.init(gpa, io, parent, name, .{ .root_hook = opts.root_hook }) catch |e| switch (e) {
+    var w = Walker.init(gpa, io, parent, name, .{ .root_hook = opts.root_hook, .max_entries = opts.max_entries }) catch |e| switch (e) {
         error.FileNotFound => return .{},
         error.NotDir, error.CrossDevice => return error.PathEscape,
         else => return e,
@@ -567,13 +585,7 @@ pub fn duOpts(io: Io, gpa: std.mem.Allocator, parent: Dir, name: []const u8, opt
     var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
     defer seen.deinit(gpa);
     var u: Usage = .{};
-    var n: u64 = 0;
     while (try w.next()) |e| {
-        if (n == opts.max_entries) {
-            u.truncated = true;
-            break;
-        }
-        n += 1;
         if (otherMount(w.root, e.stat)) continue;
         if (e.stat.nlink > 1 and e.stat.kind != .dir) {
             const key: [2]u64 = .{ e.stat.dev, e.stat.ino };
@@ -583,6 +595,8 @@ pub fn duOpts(io: Io, gpa: std.mem.Allocator, parent: Dir, name: []const u8, opt
         u.bytes += e.stat.blocks * 512;
         u.files += 1;
     }
+    u.entries = w.entries;
+    u.truncated = w.exhausted;
     return u;
 }
 
@@ -815,6 +829,13 @@ test "h-c4: du is bounded; dirs count as inodes; a full link table over-counts" 
     const tight = try duOpts(io, testing.allocator, tmp.dir, "h", .{ .max_links = 1 });
     try testing.expectEqual(@as(u64, 3), tight.files);
     try testing.expect(tight.bytes > dedup.bytes);
+    // h2-c4: hard links are charged to the entry budget like any name.
+    try testing.expectEqual(@as(u64, 4), dedup.entries);
+    const capped = try duOpts(io, testing.allocator, tmp.dir, "h", .{ .max_entries = 3 });
+    try testing.expect(capped.truncated);
+    try testing.expectEqual(@as(u64, 3), capped.entries);
+    const exact = try duOpts(io, testing.allocator, tmp.dir, "h", .{ .max_entries = 4 });
+    try testing.expect(!exact.truncated);
 }
 
 const BindCtx = struct {

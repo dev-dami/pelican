@@ -55,8 +55,11 @@ pub const Options = struct {
     /// Aggregate path-key bytes a checkpoint manifest may hold (RAM bound).
     checkpoint_max_key_bytes: u64 = 64 * 1024 * 1024,
     /// Inode budget of upper+workspace per instance, dirs included (quota
-    /// reports `files_over`; checkQuota fails). 0 = off. The scan stops one
-    /// entry past it, so a huge tree costs no more than the budget.
+    /// reports `files_over`; checkQuota fails). 0 = off. It is also the
+    /// scan's readdir entry budget (one past it, shared by both trees, every
+    /// name charged: hard links and mount points too), so a huge tree costs
+    /// no more than the budget. A scan that runs out of budget is
+    /// `incomplete`, which fails enforcement.
     inode_max: u64 = 200_000,
     /// Scan cap when `inode_max` is 0: past it quota fails with
     /// TooManyFiles instead of walking on.
@@ -77,7 +80,8 @@ pub const UsageReport = struct {
     /// Sum of du(upper + workspace) over the instances that scanned.
     total: u64 = 0,
     scanned: u32 = 0,
-    /// Instances whose scan failed (their storage_used is unchanged).
+    /// Instances whose scan failed (storage_used unchanged) or ran out of
+    /// entry budget (storage_used only raised to the lower bound).
     failed: u32 = 0,
 };
 
@@ -137,6 +141,9 @@ pub const Quota = struct {
     files: u64 = 0,
     files_limit: u64 = 0,
     files_over: bool = false,
+    /// The scan ran out of entry budget before the end: `used` and `files`
+    /// are lower bounds, so the quota counts as exceeded.
+    incomplete: bool = false,
     host_used: u64,
     host_limit: u64,
     host_over: bool,
@@ -244,7 +251,11 @@ pub const Store = struct {
     pub fn onRecord(self: *Store, r: journal.Record) !void {
         switch (r.kind) {
             .meta => {
-                const m = meta.decode(self.gpa, r.bytes) catch return; // skip bad
+                // Skip a bad record; out of memory fails the replay.
+                const m = meta.decode(self.gpa, r.bytes) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => return,
+                };
                 self.dropTombstone(m.idSlice());
                 if (self.reg.get(m.idSlice())) |cur| {
                     const used = cur.storage_used;
@@ -253,7 +264,13 @@ pub const Store = struct {
                 } else |_| try self.reg.register(m);
             },
             .transition, .checkpoint => {
-                const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch return;
+                // A skipped checkpoint record would drop its keep cursor
+                // (compaction could prune what resume needs): out of memory
+                // fails the replay instead.
+                const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => return,
+                };
                 defer p.deinit();
                 const m = self.reg.get(p.value.id) catch return;
                 if (p.value.state) |st| {
@@ -277,7 +294,10 @@ pub const Store = struct {
                 if (p.value.keep) |k| m.ckpt_keep_cursor = k;
             },
             .destroy => {
-                const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch return;
+                const p = std.json.parseFromSlice(Patch, self.gpa, r.bytes, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => return,
+                };
                 defer p.deinit();
                 self.reg.remove(p.value.id) catch {};
                 try self.addTombstone(p.value.id);
@@ -311,12 +331,14 @@ pub const Store = struct {
             }
             if (e.kind != .directory) continue;
             if (std.mem.startsWith(u8, e.name, ".new-") or std.mem.startsWith(u8, e.name, ".trash-")) {
-                try junk.append(self.gpa, try self.gpa.dupe(u8, e.name));
+                try junk.ensureUnusedCapacity(self.gpa, 1);
+                junk.appendAssumeCapacity(try self.gpa.dupe(u8, e.name));
                 continue;
             }
             if (e.name[0] == '.') continue; // .orphan-* and friends
             if (instance.validateId(e.name)) |_| {} else |_| continue;
-            try seen.put(self.gpa, try self.gpa.dupe(u8, e.name), {});
+            try seen.ensureUnusedCapacity(self.gpa, 1);
+            seen.putAssumeCapacity(try self.gpa.dupe(u8, e.name), {});
         }
         for (junk.items) |n| {
             if (n[1] == 'n') self.repair.half_created += 1 else self.repair.half_destroyed += 1;
@@ -338,7 +360,10 @@ pub const Store = struct {
                 self.repair.half_destroyed += 1;
                 continue;
             }
-            const loaded = self.loadMetaFile(id) catch null;
+            const loaded = self.loadMetaFile(id) catch |e| switch (e) {
+                error.OutOfMemory => return e,
+                else => null,
+            };
             if (loaded) |m| {
                 if (std.mem.eql(u8, m.idSlice(), id)) {
                     try self.reg.register(m);
@@ -723,7 +748,8 @@ pub const Store = struct {
             .over = m.storage_max != 0 and m.storage_used > m.storage_max,
             .files = u.files,
             .files_limit = self.opts.inode_max,
-            .files_over = self.opts.inode_max != 0 and u.files > self.opts.inode_max,
+            .files_over = self.opts.inode_max != 0 and (u.files > self.opts.inode_max or u.truncated),
+            .incomplete = u.truncated,
             .host_used = host,
             .host_limit = self.opts.host_storage_max,
             .host_over = self.opts.host_storage_max != 0 and host > self.opts.host_storage_max,
@@ -733,7 +759,7 @@ pub const Store = struct {
     /// quota() that fails with QuotaExceeded when over either cap.
     pub fn checkQuota(self: *Store, id: []const u8) !Quota {
         const q = try self.quota(id);
-        if (q.over or q.host_over or q.files_over) return error.QuotaExceeded;
+        if (q.over or q.host_over or q.files_over or q.incomplete) return error.QuotaExceeded;
         return q;
     }
 
@@ -744,34 +770,37 @@ pub const Store = struct {
         var it = self.reg.iterator();
         while (it.next()) |e| {
             const m = e.*;
-            const used = self.measure(m.idSlice()) catch {
+            const u = self.measureUsage(m.idSlice()) catch {
                 r.failed += 1;
                 continue;
             };
-            m.storage_used = used;
-            r.total += used;
+            if (u.truncated) {
+                // Incomplete: a lower bound may only raise the last value.
+                m.storage_used = @max(m.storage_used, u.bytes);
+                r.failed += 1;
+                continue;
+            }
+            m.storage_used = u.bytes;
+            r.total += u.bytes;
             r.scanned += 1;
         }
         return r;
     }
 
-    fn measure(self: *Store, id: []const u8) !u64 {
-        return (try self.measureUsage(id)).bytes;
-    }
-
     /// Allocated bytes (st_blocks) and inodes of upper + workspace. The
-    /// walk is bounded: it stops one entry past `inode_max` (the result
-    /// then reports files_over), or at `scan_max_entries` when the inode
-    /// budget is off (error.TooManyFiles).
+    /// walk has one readdir entry budget for both trees: `inode_max` + 1
+    /// (an exhausted scan is `truncated`; quota reports it as incomplete
+    /// and files_over), or `scan_max_entries` when the inode budget is off
+    /// (error.TooManyFiles).
     fn measureUsage(self: *Store, id: []const u8) !fsutil.Usage {
         var d = try self.openInst(id);
         defer d.close(self.io);
         const cap: u64 = if (self.opts.inode_max != 0) self.opts.inode_max + 1 else self.opts.scan_max_entries;
         var o: fsutil.DuOptions = .{ .max_entries = cap, .max_links = self.opts.scan_max_links, .root_hook = self.opts.scan_root_hook };
         const a = try fsutil.duOpts(self.io, self.gpa, d, "upper", o);
-        o.max_entries = cap -| a.files;
+        o.max_entries = cap -| a.entries;
         const b: fsutil.Usage = if (a.truncated) .{ .truncated = true } else try fsutil.duOpts(self.io, self.gpa, d, "workspace", o);
-        const u: fsutil.Usage = .{ .bytes = a.bytes + b.bytes, .files = a.files + b.files, .truncated = a.truncated or b.truncated };
+        const u: fsutil.Usage = .{ .bytes = a.bytes + b.bytes, .files = a.files + b.files, .entries = a.entries + b.entries, .truncated = a.truncated or b.truncated };
         if (u.truncated and self.opts.inode_max == 0) return error.TooManyFiles;
         return u;
     }
@@ -800,7 +829,8 @@ pub const Store = struct {
     /// resolved before anything is pruned: checkpoint.json (the commit
     /// point) is read for every instance, because it can be ahead of the
     /// journal (a crash before the checkpoint record, or a path-only
-    /// checkpoint). An unreadable checkpoint.json aborts the compaction.
+    /// checkpoint). An unreadable checkpoint.json (I/O error, out of
+    /// memory) aborts the compaction; an unparseable one retains every event.
     pub fn compact(self: *Store) !void {
         var keep: u64 = self.j.next_seq;
         var it = self.reg.iterator();
@@ -815,8 +845,10 @@ pub const Store = struct {
     }
 
     /// Oldest resume cursor named by the instance's checkpoint.json; null if
-    /// it has none (or it is unparseable, so resume cannot use it either).
-    /// Any other read error is returned.
+    /// it has none. An uninterpretable checkpoint.json (Corrupt) retains
+    /// every event (0): it may be repaired or still name a cursor resume
+    /// needs, so pruning is never decided from it. Any other error
+    /// (out of memory included) is returned and aborts the compaction.
     fn diskKeepCursor(self: *Store, id: []const u8) !?u64 {
         var d = self.openInst(id) catch |e| switch (e) {
             error.FileNotFound => return null,
@@ -825,7 +857,7 @@ pub const Store = struct {
         defer d.close(self.io);
         try self.faults.hit(.compact_ckpt_read);
         const info = ckpt.readInfo(self.io, self.gpa, d) catch |e| switch (e) {
-            error.Corrupt => return null,
+            error.Corrupt => return 0,
             else => return e,
         };
         return if (info) |i| ckpt.oldestCursor(i) else null;
