@@ -216,7 +216,7 @@ test "preemption off/on for a higher-priority request" {
     try t.expectEqual(@as(usize, 1), eq.queue.len);
 }
 
-test "memory fit: request queued when it cannot fit, later ones wait behind" {
+test "memory fit: a blocked request is passed by smaller ones only within the backfill window" {
     var arena: Arena = .init(t.allocator);
     defer arena.deinit();
     var g = gov.Governor.init(budget6);
@@ -226,10 +226,19 @@ test "memory fit: request queued when it cannot fit, later ones wait behind" {
         .{ .id = "big", .memory_default = 512 * MiB, .arrived_ms = 1 },
         .{ .id = "small", .memory_default = 16 * MiB, .memory_min = 8 * MiB, .arrived_ms = 2 },
     };
-    const p = try g.plan(arena.allocator(), .{ .now_ms = 3, .budget = b, .instances = &insts, .requests = &reqs });
-    try t.expectEqual(@as(usize, 0), p.admit.len);
+    var snap: gov.Snapshot = .{ .now_ms = 3, .budget = b, .settings = .{ .backfill_window_ms = 60_000 }, .instances = &insts, .requests = &reqs };
+    // big cannot fit; small backfills past it (no head-of-line blocking).
+    const p = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 1), p.admit.len);
+    try t.expectEqualStrings("small", p.admit[0].id);
+    try t.expectEqual(@as(usize, 1), p.queue.len);
     try t.expectEqual(gov.QueueReason.memory, p.queue[0].reason);
-    try t.expectEqual(gov.QueueReason.behind, p.queue[1].reason);
+    // Once big has waited out the window, nothing passes it.
+    snap.now_ms = 61_001;
+    const p2 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 0), p2.admit.len);
+    try t.expectEqual(gov.QueueReason.memory, p2.queue[0].reason);
+    try t.expectEqual(gov.QueueReason.behind, p2.queue[1].reason);
 }
 
 test "elastic: idle headroom is lent to a busy instance, bounded by max" {
@@ -596,4 +605,61 @@ test "budget shrink, preemption on: running execs are evicted per policy, not ov
     try t.expect(!p.overcommitted);
     try t.expectEqual(@as(u64, 0), p.shortfall_bytes);
     for (p.limits) |l| try t.expect(l.max >= 2560 * MiB);
+}
+
+test "a request that can never fit is rejected at once and blocks nobody" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const reqs = [_]gov.Request{
+        .{ .id = "huge", .memory_default = 7 * GiB, .memory_max = 8 * GiB, .priority = 9, .arrived_ms = 0 },
+        .{ .id = "inverted", .memory_default = 2 * GiB, .memory_max = 1 * GiB, .arrived_ms = 0 },
+        .{ .id = "ok", .memory_default = 256 * MiB, .arrived_ms = 1 },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 2, .budget = budget6, .instances = &.{}, .requests = &reqs });
+    try t.expectEqual(@as(usize, 2), p.reject.len);
+    for (p.reject) |r| try t.expectEqual(gov.RejectReason.never_fits, r.reason);
+    try t.expectEqual(@as(usize, 0), p.queue.len);
+    try t.expectEqual(@as(usize, 1), p.admit.len);
+    try t.expectEqualStrings("ok", p.admit[0].id);
+}
+
+test "no exec is preempted for a request that will not be admitted this tick" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.initAlloc(t.allocator, budget6, .{}, gov.policy.fair_share);
+    defer g.deinit();
+    const first = [_]gov.Request{.{ .id = "a", .memory_default = 3 * GiB }};
+    const p0 = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = budget6, .instances = &.{}, .requests = &first });
+    try t.expectEqual(@as(usize, 1), p0.admit.len);
+    // a (fresh, so protected) and b run at priority 0, over the high
+    // watermark. A priority-5 request could only fit by evicting a too.
+    const insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_current = 3300 * MiB, .memory_default = 3 * GiB, .memory_high = p0.admit[0].high },
+        .{ .id = "b", .state = .running, .memory_current = 1900 * MiB },
+    };
+    const reqs = [_]gov.Request{.{ .id = "r", .priority = 5, .memory_default = 3 * GiB, .arrived_ms = 500 }};
+    const p1 = try g.plan(arena.allocator(), .{ .now_ms = 1000, .budget = budget6, .instances = &insts, .requests = &reqs });
+    try t.expectEqual(@as(usize, 0), p1.evict.len);
+    try t.expectEqual(@as(usize, 0), p1.admit.len);
+    try t.expectEqual(@as(usize, 1), p1.queue.len);
+}
+
+test "aging: a long-waiting low-priority request is not starved by newer high-priority ones" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    var b = budget6;
+    b.max_active = 1;
+    const reqs = [_]gov.Request{
+        .{ .id = "old-low", .priority = -5, .memory_default = 256 * MiB, .arrived_ms = 0 },
+        .{ .id = "new-high", .priority = 5, .memory_default = 256 * MiB, .arrived_ms = 299_000 },
+    };
+    var snap: gov.Snapshot = .{ .now_ms = 300_000, .budget = b, .settings = .{ .aging_ms = 30_000 }, .instances = &.{}, .requests = &reqs };
+    const p = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 1), p.admit.len);
+    try t.expectEqualStrings("old-low", p.admit[0].id);
+    snap.settings.aging_ms = 0; // aging off: strict priority
+    const p2 = try g.plan(arena.allocator(), snap);
+    try t.expectEqualStrings("new-high", p2.admit[0].id);
 }
