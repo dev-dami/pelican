@@ -42,6 +42,16 @@ pub const Namespaces = packed struct {
 pub const Rootfs = struct {
     /// Read-only layers, lowest first (image layers). Rung full needs one.
     lower: []const []const u8 = &.{},
+    /// Optional pinned dir fds (O_PATH is enough, each >= 3) of `lower`,
+    /// same order and length; the caller keeps them open until launch
+    /// returns. With them the overlay is assembled from the pins: inside
+    /// its own mount namespace the child re-opens each `lower` path, refuses
+    /// to start unless it is the pinned dir (same device and inode), and
+    /// mounts that fresh fd (/proc/self/fd/N), so a layer path swapped after
+    /// the caller validated it is never mounted. (A parent-namespace fd
+    /// can not be a lowerdir: overlayfs on 6.8 needs the layer's mount in
+    /// the mounter's namespace, EINVAL otherwise.) Build with `lowerFds`.
+    lower_fds: []const std.posix.fd_t = &.{},
     /// Writable overlay upper dir (instance changes land here).
     upper: []const u8 = "",
     /// overlay workdir; same filesystem as upper.
@@ -340,12 +350,21 @@ pub fn raiseNofile() u64 {
 }
 
 /// Peer authorization helper for the daemon: is this process (SO_PEERPIDFD
-/// or SO_PEERCRED pid) inside an instance cgroup or another pid namespace?
-/// Fails closed (true). See peer.zig.
+/// or SO_PEERCRED pid) in another pid or user namespace, or inside an
+/// instance cgroup (compared by inode, not path)? Fails closed (true),
+/// also for a root that does not resolve. See peer.zig.
 pub fn isSandboxed(target: PeerTarget, instance_cgroup_root: ?[]const u8) bool {
     return peer.isSandboxed(target, instance_cgroup_root);
 }
 pub const PeerTarget = peer.Target;
+
+/// `Rootfs.lower_fds` from any slice of layers with an `fd` field (e.g.
+/// images.openLayers(...).lower), in the same order.
+pub fn lowerFds(arena: std.mem.Allocator, layers: anytype) error{OutOfMemory}![]const std.posix.fd_t {
+    const out = try arena.alloc(std.posix.fd_t, layers.len);
+    for (layers, out) |l, *f| f.* = l.fd;
+    return out;
+}
 pub const peer = @import("peer.zig");
 
 pub const sys = @import("sys.zig");
