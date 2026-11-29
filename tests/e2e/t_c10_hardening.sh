@@ -32,6 +32,31 @@ for u in pelican.service pelican-user.service; do
   fi
 done
 
+# ---- shipped config = config.default_template; root install modes ----
+# Below the 4-line location header the shipped file must equal the template
+# in src/config/root.zig, once that template has the h-c1 keys.
+tmpl="$(awk '/^pub const default_template =/{f=1;next} f&&/^;/{exit} f{sub(/^ *\\\\/,""); print}' "$repo/src/config/root.zig")"
+if grep -q 'sandbox_user' <<<"$tmpl"; then
+  [[ "$(tail -n +5 "$repo/packaging/pelican.toml")" == "$tmpl" ]] \
+    || fail "packaging/pelican.toml is out of sync with config.default_template: $(diff <(tail -n +5 "$repo/packaging/pelican.toml") <(printf '%s\n' "$tmpl") | head -n 20)"
+else
+  echo "[untested] pelican.toml vs default_template: this tree's src/config predates the h-c1 keys"
+fi
+for k in allow_host_exec sandbox_user socket_group hard_limit_mode cooldown lend_reserve backfill_window \
+  head_timeout resume_backoff calm_ticks suspend_enabled; do
+  grep -Eq "^#? ?$k =" "$repo/packaging/pelican.toml" || fail "pelican.toml lacks $k"
+done
+grep -qx 'preemption = false .*' "$repo/packaging/pelican.toml" || fail "pelican.toml: preemption default is not false"
+# The daemon (as root) refuses a config in a group/other-writable dir or one
+# that is not root-owned 0644 or stricter: the installer writes exactly that.
+R="$T/cfgmode"
+(umask 0002; sh "$I" --prefix "$R" --no-systemd >"$T/log" 2>&1) || fail "cfgmode: install"
+[[ "$(stat -c '%a %u %g' "$R/etc/pelican")" == "755 0 0" ]] || fail "cfgmode: /etc/pelican is $(stat -c '%a %u %g' "$R/etc/pelican"), want 755 0 0"
+[[ "$(stat -c '%a %u %g' "$R/etc/pelican/pelican.toml")" == "644 0 0" ]] \
+  || fail "cfgmode: pelican.toml is $(stat -c '%a %u %g' "$R/etc/pelican/pelican.toml"), want 644 0 0"
+sh "$I" --prefix "$R" --uninstall --purge >"$T/log" 2>&1 || fail "cfgmode: uninstall"
+rm -rf "$R"
+
 # ---- awk gets paths through ENVIRON: a backslash in a path is literal ----
 R="$T/back\\tslash"
 sh "$I" --prefix "$R" --no-systemd >"$T/log" 2>&1 || fail "backslash prefix: install"
