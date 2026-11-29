@@ -1,0 +1,345 @@
+//! Schema-level tests for config/root.zig: mapping, units, validation,
+//! warnings, get/set, diff, template, file I/O.
+const std = @import("std");
+const c = @import("root.zig");
+const t = std.testing;
+
+const GiB: u64 = 1 << 30;
+const MiB: u64 = 1 << 20;
+
+const Fx = struct {
+    arena: std.heap.ArenaAllocator,
+    d: c.Diag = .{},
+    fn init() Fx {
+        return .{ .arena = std.heap.ArenaAllocator.init(t.allocator) };
+    }
+    fn deinit(f: *Fx) void {
+        f.arena.deinit();
+    }
+    fn a(f: *Fx) std.mem.Allocator {
+        return f.arena.allocator();
+    }
+    fn ok(f: *Fx, text: []const u8) !c.Config {
+        return c.parseDiag(f.a(), text, &f.d) catch |e| {
+            std.debug.print("unexpected {d}:{d}: {s}\n", .{ f.d.line, f.d.col, f.d.msg });
+            return e;
+        };
+    }
+    fn bad(f: *Fx, text: []const u8, line: u32, needle: []const u8) !void {
+        try t.expectError(error.InvalidConfig, c.parseDiag(f.a(), text, &f.d));
+        if (f.d.line != line or std.mem.indexOf(u8, f.d.msg, needle) == null) {
+            std.debug.print("want line {d} '{s}', got {d}:{d} '{s}'\n", .{ line, needle, f.d.line, f.d.col, f.d.msg });
+            return error.TestUnexpectedResult;
+        }
+    }
+};
+
+const arch_example =
+    \\[host]
+    \\memory = "6GiB"
+    \\cpu = 3.0
+    \\storage = "60GiB"
+    \\swap = "2GiB"
+    \\network_bandwidth = "100Mbps"
+    \\
+    \\[runtime]
+    \\max_instances = 1000
+    \\max_active_instances = 64
+    \\max_pending_events = 100000
+    \\data_dir = "/var/lib/sail"
+    \\
+    \\[instance]
+    \\memory_default = "1GiB"
+    \\memory_min = "32MiB"
+    \\memory_max = "4GiB"
+    \\memory_elastic = true
+    \\cpu_weight = 100
+    \\storage_max = "5GiB"
+    \\
+    \\[scheduler]
+    \\policy = "fair-share"
+    \\memory_high_watermark = 0.85
+    \\memory_low_watermark = 0.65
+    \\preemption = true
+    \\
+    \\[hibernation]
+    \\enabled = true
+    \\idle_timeout = "15s"
+    \\hibernate_on_await = true
+    \\compression = "lz4"
+    \\lazy_restore = true
+    \\
+    \\[security]
+    \\network = "deny"
+    \\privileged = false
+    \\
+    \\[actions.review]
+    \\on = "github.pull_request.opened"
+    \\instance = "review-agent"
+    \\command = ["agent", "review"]
+    \\hibernate_after = true
+    \\
+    \\[actions.fix]
+    \\on = "review.failed"
+    \\instance = "coding-agent"
+    \\command = ["agent", "fix"]
+    \\memory_max = "3GiB"
+    \\cpu_weight = 200
+    \\
+    \\[actions.test]
+    \\on = "coding.completed"
+    \\instance = "test-agent"
+    \\command = ["make", "test"]
+    \\
+;
+
+test "defaults match ARCHITECTURE.md §2" {
+    const d: c.Config = .{};
+    try t.expectEqual(6 * GiB, d.host.memory);
+    try t.expectEqual(@as(u32, 1000), d.runtime.max_instances);
+    try t.expectEqual(c.Network.deny, d.security.network);
+    try t.expectEqual(@as(usize, 0), d.actions.len);
+}
+
+test "every §2 and §5 key parses" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok(arch_example);
+    try t.expectEqual(@as(usize, 0), f.d.warnings.len);
+    try t.expectEqual(6 * GiB, cfg.host.memory);
+    try t.expectEqual(@as(u64, 100_000_000), cfg.host.network_bandwidth);
+    try t.expectEqualStrings("/var/lib/sail", cfg.runtime.data_dir);
+    try t.expectEqual(32 * MiB, cfg.instance.memory_min);
+    try t.expectEqual(@as(u64, 15_000), cfg.hibernation.idle_timeout_ms);
+    try t.expectEqual(c.Compression.lz4, cfg.hibernation.compression);
+    try t.expectEqual(@as(usize, 3), cfg.actions.len);
+    try t.expectEqualStrings("review", cfg.actions[0].name);
+    try t.expect(cfg.actions[0].hibernate_after);
+    try t.expectEqual(@as(?u64, null), cfg.actions[0].memory_max);
+    try t.expectEqual(@as(?u64, 3 * GiB), cfg.actions[1].memory_max);
+    try t.expectEqual(@as(?u32, 200), cfg.actions[1].cpu_weight);
+    try t.expectEqualStrings("test", cfg.actions[2].command[1]);
+    // Same values as the defaults apart from data_dir and actions.
+    var want: c.Config = .{};
+    want.runtime.data_dir = "/var/lib/sail";
+    want.actions = cfg.actions;
+    try t.expect(!c.diff(&want, &cfg).any());
+}
+
+test "template equals the built-in defaults" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok(c.default_template);
+    try t.expectEqual(@as(usize, 0), f.d.warnings.len);
+    try t.expect(!c.diff(&.{}, &cfg).any());
+}
+
+test "dump round-trips" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok(arch_example);
+    var aw: std.Io.Writer.Allocating = .init(f.a());
+    try c.writeToml(&cfg, &aw.writer);
+    const again = try f.ok(aw.written());
+    try t.expect(!c.diff(&cfg, &again).any());
+}
+
+test "unknown keys warn, do not fail" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok("[host]\nmemroy = \"1GiB\"\n[bogus]\nx = 1\n[actions.a]\non = \"e\"\ninstance = \"i\"\ncommand = [\"x\"]\nextra = true\n");
+    try t.expectEqual(6 * GiB, cfg.host.memory);
+    try t.expectEqual(@as(usize, 3), f.d.warnings.len);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "2:1: unknown key 'host.memroy'") != null);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[2], "actions.a.extra") != null);
+}
+
+test "type errors carry the key position" {
+    var f = Fx.init();
+    defer f.deinit();
+    try f.bad("[host]\ncpu = 2\nmemory = \"6XB\"\n", 3, "host.memory: expected a size");
+    try f.bad("[host]\nmemory = true\n", 2, "expected a size");
+    try f.bad("[hibernation]\nidle_timeout = 15\n", 2, "duration");
+    try f.bad("[hibernation]\nidle_timeout = \"5us\"\n", 2, "whole-millisecond");
+    try f.bad("[runtime]\nmax_instances = -1\n", 2, "non-negative integer");
+    try f.bad("[runtime]\nmax_instances = 4294967296\n", 2, "fits in u32");
+    try f.bad("[security]\nnetwork = \"open\"\n", 2, "one of: \"deny\" \"allow\"");
+    try f.bad("[host]\ncpu = \"3\"\n", 2, "a number");
+    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\n", 1, "missing required key 'command'");
+    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = \"make\"\n", 4, "array of strings");
+    try f.bad("[host]\nmemory = \"6GiB\" junk\n", 2, "expected end of line");
+}
+
+test "integers in size and rate fields are bytes and bps; int cpu ok" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok("[host]\nmemory = 8589934592\ncpu = 2\nnetwork_bandwidth = 0\n");
+    try t.expectEqual(8 * GiB, cfg.host.memory);
+    try t.expectEqual(@as(f64, 2), cfg.host.cpu);
+    try t.expectEqual(@as(u64, 0), cfg.host.network_bandwidth);
+}
+
+test "validation rules" {
+    var f = Fx.init();
+    defer f.deinit();
+    try f.bad("[instance]\nmemory_default = \"8GiB\"\n", 2, "memory_default (8GiB) exceeds instance.memory_max (4GiB)");
+    try f.bad("[instance]\nmemory_min = \"2GiB\"\n", 2, "memory_min (2GiB) exceeds instance.memory_default");
+    try f.bad("[host]\nmemory = \"2GiB\"\n", 0, "memory_max (4GiB) exceeds the host budget");
+    try f.bad("[scheduler]\nmemory_low_watermark = 0.9\n", 2, "0 < scheduler.memory_low_watermark");
+    try f.bad("[scheduler]\nmemory_high_watermark = 1.0\n", 0, "< 1");
+    try f.bad("[scheduler]\nmemory_low_watermark = 0.0\n", 2, "watermarks");
+    try f.bad("[runtime]\nmax_active_instances = 2000\n", 2, "exceeds runtime.max_instances");
+    try f.bad("[runtime]\nmax_instances = 0\n", 2, "at least 1");
+    try f.bad("[instance]\nmemory_min = \"256MiB\"\nmemory_default=\"1GiB\"\n[runtime]\nmax_active_instances = 64\n", 5, "budget");
+    try f.bad("[instance]\ncpu_weight = 0\n", 2, "1..10000");
+    try f.bad("[host]\ncpu = 0.0\n", 2, "host.cpu");
+    try f.bad("[host]\ncpu = nan\n", 2, "host.cpu");
+    try f.bad("[instance]\nstorage_max = \"100GiB\"\n", 2, "exceeds host.storage");
+    try f.bad("[hibernation]\nidle_timeout = \"0s\"\n", 2, "idle_timeout must be greater");
+    try f.bad("[actions.x]\non = \"\"\ninstance = \"i\"\ncommand = [\"a\"]\n", 2, "must not be empty");
+    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = []\n", 4, "must name a program");
+    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = [\"a\"]\nmemory_max = \"7GiB\"\n", 5, "between instance.memory_min");
+    try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = [\"a\"]\ncpu_weight = 20000\n", 5, "1..10000");
+    // Disabled hibernation may have a zero timeout.
+    _ = try f.ok("[hibernation]\nenabled = false\nidle_timeout = \"0ms\"\n");
+}
+
+test "getKey formats human values" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok(arch_example);
+    const cases = [_][2][]const u8{
+        .{ "host.memory", "6GiB" },                        .{ "host.cpu", "3.0" },
+        .{ "host.network_bandwidth", "100Mbps" },          .{ "hibernation.idle_timeout", "15s" },
+        .{ "security.network", "deny" },                   .{ "scheduler.policy", "fair-share" },
+        .{ "runtime.data_dir", "/var/lib/sail" },          .{ "scheduler.memory_high_watermark", "0.85" },
+        .{ "actions.fix.command", "[\"agent\", \"fix\"]" }, .{ "actions.fix.memory_max", "3GiB" },
+        .{ "actions.review.memory_max", "" },              .{ "actions.review.hibernate_after", "true" },
+    };
+    for (cases) |cs| {
+        var buf: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try c.getKey(&cfg, cs[0], &w);
+        try t.expectEqualStrings(cs[1], w.buffered());
+    }
+    var buf: [16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try t.expectError(error.UnknownKey, c.getKey(&cfg, "host.nope", &w));
+    try t.expectError(error.UnknownKey, c.getKey(&cfg, "host", &w));
+    try t.expectError(error.UnknownKey, c.getKey(&cfg, "hibernation.idle_timeout_ms", &w));
+    try t.expectError(error.UnknownKey, c.getKey(&cfg, "actions.nope.on", &w));
+}
+
+test "setKey parses each type; does not alias the source actions" {
+    var f = Fx.init();
+    defer f.deinit();
+    const orig = try f.ok(arch_example);
+    var cfg = orig;
+    try c.setKey(f.a(), &cfg, "host.memory", "512M");
+    try t.expectEqual(512 * MiB, cfg.host.memory);
+    try c.setKey(f.a(), &cfg, "host.cpu", "3");
+    try c.setKey(f.a(), &cfg, "hibernation.idle_timeout", "100ms");
+    try t.expectEqual(@as(u64, 100), cfg.hibernation.idle_timeout_ms);
+    try c.setKey(f.a(), &cfg, "security.network", "allow");
+    try c.setKey(f.a(), &cfg, "instance.memory_elastic", "false");
+    try c.setKey(f.a(), &cfg, "actions.test.command", "[\"make\", \"check\"]");
+    try c.setKey(f.a(), &cfg, "actions.test.cpu_weight", "50");
+    try t.expectEqualStrings("check", cfg.actions[2].command[1]);
+    try t.expectEqual(@as(?u32, 50), cfg.actions[2].cpu_weight);
+    try t.expectEqualStrings("test", orig.actions[2].command[1]);
+    try t.expectEqual(@as(?u32, null), orig.actions[2].cpu_weight);
+    try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "host.memory", "lots"));
+    try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "instance.memory_elastic", "yes"));
+    try t.expectError(error.InvalidConfig, c.setKey(f.a(), &cfg, "actions.test.command", "make"));
+    try t.expectError(error.UnknownKey, c.setKey(f.a(), &cfg, "host.colour", "red"));
+    try t.expectError(error.UnknownKey, c.setKey(f.a(), &cfg, "actions.new.on", "x"));
+}
+
+test "setText edits one value and keeps comments" {
+    var f = Fx.init();
+    defer f.deinit();
+    const text = "# my config\n[host]\nmemory = \"6GiB\"  # budget\ncpu = 3.0\n";
+    const out = try c.setText(f.a(), text, "host.memory", "8GiB", &f.d);
+    try t.expectEqualStrings("# my config\n[host]\nmemory = \"8GiB\"  # budget\ncpu = 3.0\n", out);
+    const out2 = try c.setText(f.a(), out, "runtime.max_instances", "500", &f.d);
+    try t.expectEqualStrings("# my config\n[host]\nmemory = \"8GiB\"  # budget\ncpu = 3.0\n\n[runtime]\nmax_instances = 500\n", out2);
+    const out3 = try c.setText(f.a(), "", "security.network", "allow", &f.d);
+    try t.expectEqualStrings("[security]\nnetwork = \"allow\"\n", out3);
+}
+
+test "setText refuses invalid results and invalid files" {
+    var f = Fx.init();
+    defer f.deinit();
+    try t.expectError(error.InvalidConfig, c.setText(f.a(), "", "instance.memory_max", "8GiB", &f.d));
+    try t.expect(std.mem.indexOf(u8, f.d.msg, "exceeds the host budget") != null);
+    try t.expectError(error.InvalidConfig, c.setText(f.a(), "", "scheduler.memory_low_watermark", "0.9", &f.d));
+    try t.expectError(error.InvalidConfig, c.setText(f.a(), "[host\n", "host.cpu", "2", &f.d));
+    try t.expect(std.mem.indexOf(u8, f.d.msg, "current file is invalid") != null);
+    try t.expectEqual(@as(u32, 1), f.d.line);
+    try t.expectError(error.UnknownKey, c.setText(f.a(), "", "nope.key", "1", &f.d));
+}
+
+test "diff names changed sections" {
+    var f = Fx.init();
+    defer f.deinit();
+    const old = try f.ok(arch_example);
+    var new = old;
+    try t.expect(!c.diff(&old, &new).any());
+    try c.setKey(f.a(), &new, "host.memory", "8GiB");
+    try c.setKey(f.a(), &new, "actions.fix.on", "other");
+    const ch = c.diff(&old, &new);
+    try t.expect(ch.host and ch.actions and ch.any());
+    try t.expect(!ch.runtime and !ch.instance and !ch.scheduler and !ch.hibernation and !ch.security);
+    // Strings compare by content, not pointer.
+    var x: c.Config = .{};
+    x.runtime.data_dir = try f.a().dupe(u8, "/d");
+    var y: c.Config = .{};
+    y.runtime.data_dir = try f.a().dupe(u8, "/d");
+    try t.expect(!c.diff(&x, &y).any());
+}
+
+test "resolvePath: override, rootless XDG" {
+    var f = Fx.init();
+    defer f.deinit();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try t.expectEqualStrings("/x/p.toml", try c.resolvePath(f.a(), &env, "/x/p.toml"));
+    const p = try c.resolvePath(f.a(), &env, null);
+    if (std.os.linux.geteuid() == 0) try t.expectEqualStrings("/etc/pelican/pelican.toml", p);
+}
+
+test "writeAtomic, loadFile and the commands on a temp file" {
+    var f = Fx.init();
+    defer f.deinit();
+    const io = t.io;
+    const dir = try std.fmt.allocPrint(f.a(), "/tmp/pelican-c1-unit-{d}", .{std.os.linux.getpid()});
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const path = try std.fmt.allocPrint(f.a(), "{s}/sub/pelican.toml", .{dir});
+
+    // Missing file = defaults.
+    const d0 = try c.loadFile(f.a(), io, path, &f.d);
+    try t.expect(!c.diff(&.{}, &d0).any());
+
+    var ob: [4096]u8 = undefined;
+    var eb: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var err: std.Io.Writer = .fixed(&eb);
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var ctx = @import("../ctx.zig").testing(&out, &err, &env);
+
+    try t.expectEqual(@as(u8, 0), try c.cmdInit(&ctx, &.{ "--config", path }));
+    try t.expectEqual(@as(u8, 1), try c.cmdInit(&ctx, &.{ "--config", path }));
+    try t.expect(std.mem.indexOf(u8, err.buffered(), "already exists") != null);
+    try t.expectEqual(@as(u8, 0), try c.cmdSet(&ctx, &.{ "--config", path, "host.memory", "8GiB" }));
+    out = .fixed(&ob);
+    try t.expectEqual(@as(u8, 0), try c.cmdGet(&ctx, &.{ "--config", path, "host.memory" }));
+    try t.expect(std.mem.endsWith(u8, out.buffered(), "8GiB\n"));
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, f.a(), .limited(1 << 20));
+    try t.expect(std.mem.indexOf(u8, text, "memory = \"8GiB\"            # aggregate memory limit") != null);
+    err = .fixed(&eb);
+    try t.expectEqual(@as(u8, 1), try c.cmdSet(&ctx, &.{ "--config", path, "instance.memory_max", "9GiB" }));
+    try t.expect(std.mem.indexOf(u8, err.buffered(), "exceeds the host budget") != null);
+    try t.expectEqual(@as(u8, 64), try c.cmdSet(&ctx, &.{ "--config", path, "host.memory" }));
+    try t.expectEqual(@as(u8, 64), try c.cmdGet(&ctx, &.{"--config"}));
+}
