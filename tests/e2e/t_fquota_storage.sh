@@ -271,7 +271,7 @@ else
     awp=$!
     out="$(P exec h1 -- dd if=/dev/zero of=a bs=1M count=30 2>&1)"; rc=$?
     wait "$awp"; arc=$?
-    if [[ $rc -ne 0 ]] && grep -qiE 'quota|file size' <<<"$out"; then ok "write past the project limit fails (EDQUOT)"; else notok "EDQUOT"; diag "rc=$rc $out"; fi
+    if [[ $rc -ne 0 ]] && grep -qiE 'quota|no space' <<<"$out"; then ok "write past the project limit fails (EDQUOT on ext4, ENOSPC on XFS)"; else notok "EDQUOT"; diag "rc=$rc $out"; fi
     if [[ $arc -eq 0 ]] && grep -q '"mode":"hard"' "$work/hx.out"; then ok "instance.storage_exceeded (hard)"; else notok "storage_exceeded hard"; diag "$(cat "$work/hx.out")"; fi
     st="$(P status h1 2>&1)"
     grep -Eq '^storage: (19\.[0-9]|20)(\.[0-9])?MiB / 20MiB \(hard' <<<"$st" && ok "status h1: exact usage from the kernel" || { notok "status h1 hard usage"; diag "$st"; }

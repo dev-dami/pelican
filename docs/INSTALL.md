@@ -327,7 +327,8 @@ the strongest mechanism it has; `pelican status` says which:
 
 - **hard** (root daemon, data dir on ext4 or XFS mounted with `prjquota`):
   each instance's trees get their own project id and a kernel quota. Writes
-  past the limit fail with "Disk quota exceeded"; the instance keeps
+  past the limit fail ("Disk quota exceeded" on ext4, "No space left on
+  device" on XFS); the instance keeps
   running and can delete files. Usage comes from the kernel (exact).
 - **soft** (everything else, rootless always): the daemon measures the
   trees (allocated blocks, so sparse files cost what they occupy; a hard
