@@ -28,6 +28,9 @@
 //! also reaches host abstract sockets. An AF_UNIX socket on stdio is
 //! refused in every rung (SCM_RIGHTS could pass one in), and every other
 //! inherited fd is closed at exec.
+//! Socket families (full and light): socket() is an allowlist of inet,
+//! inet6, netlink (and unix with `Spec.allow_unix`); AF_VSOCK reaches the
+//! host from any net namespace, so it and every other family fail EPERM.
 const std = @import("std");
 const linux = std.os.linux;
 const impl = @import("launch.zig");

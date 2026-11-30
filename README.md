@@ -48,6 +48,8 @@ The targets are stretch goals, not measurements. Not in v0.1: `fork`, workspace 
 
 v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock and seccomp. **Instances share the host kernel.** One kernel privilege-escalation bug can let an instance escape. Pelican Core is **not** a microVM and does not offer hardware isolation. If you run untrusted code, put Pelican Core inside a VM.
 
+With `security.network = "allow"`, instances share the host network namespace and can reach services on the host's 127.0.0.1 (ssh, databases). Keep the default `network = "deny"` or firewall those services; see [docs/INSTALL.md](docs/INSTALL.md#isolation-rungs).
+
 ## Quick start
 
 Build from source with Zig 0.16 and install. As root you get a system
