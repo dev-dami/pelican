@@ -7,6 +7,7 @@ const exit = @import("../ctx.zig").exit;
 const probe_mod = @import("probe.zig");
 const Probe = probe_mod.Probe;
 const Rung = probe_mod.Rung;
+const config = @import("../config/root.zig");
 
 pub const Status = enum {
     ok,
@@ -275,12 +276,46 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const p = try probe_mod.probeWith(arena, ctx.env);
-    const r = try buildReport(arena, p);
+    var r = try buildReport(arena, p);
+    r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
 }
 
+/// security.network from the config file the daemon would read; null when
+/// it cannot be read (doctor still runs).
+fn configNetwork(arena: std.mem.Allocator, ctx: *Ctx) ?config.Network {
+    const path = config.resolvePath(arena, ctx.env, null) catch return null;
+    var d: config.Diag = .{};
+    const cfg = config.loadFile(arena, ctx.io, path, &d) catch return null;
+    return cfg.security.network;
+}
+
+/// `checks` plus a warning when the config shares the host network.
+fn networkCheck(arena: std.mem.Allocator, checks: []const Check, net: ?config.Network) error{OutOfMemory}![]const Check {
+    if (net != .host) return checks;
+    const out = try arena.alloc(Check, checks.len + 1);
+    @memcpy(out[0..checks.len], checks);
+    out[checks.len] = .{
+        .name = "network",
+        .status = .warn,
+        .detail = "security.network = \"host\": instances share the host network namespace (host 127.0.0.1 services and abstract unix sockets are reachable)",
+        .hint = "set security.network = \"allow\" (full rung: egress proxy with egress_allow) or \"deny\"",
+    };
+    return out;
+}
+
 // ---------------------------------------------------------------- tests
+
+test "doctor warns when security.network = host" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const none = try networkCheck(a.allocator(), &.{}, .allow);
+    try testing.expectEqual(@as(usize, 0), none.len);
+    const w = try networkCheck(a.allocator(), &.{}, .host);
+    try testing.expectEqual(Status.warn, w[0].status);
+    try testing.expect(std.mem.indexOf(u8, w[0].detail, "host network namespace") != null);
+}
 
 const testing = std.testing;
 

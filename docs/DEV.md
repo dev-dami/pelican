@@ -69,6 +69,7 @@ One future worker per directory. A worker edits only its own directory.
 | `src/client/` | socket client, argv to params | spawn exec read write emit await checkpoint hibernate resume destroy list status, `config reload` |
 | `src/extensions/` | extension host (portable, declarative) | |
 | `src/images/` | rootfs layers | `image` |
+| `src/agents/` | per-turn argv/env/home files for Claude Code and Codex, bounded stdout parser (pure: no spawning) | (none yet; a2-turn wires it) |
 | `src/cli/` | usage, version, flag parsing | `version`, `help` |
 
 Integrator only: `build.zig`, `build.zig.zon`, `src/main.zig`, `src/ctx.zig`, `tests/e2e/run.sh`, this file.

@@ -16,7 +16,7 @@ memory = "6GiB"            # aggregate memory limit of the pelican cgroup
 cpu = 3.0                  # CPUs (fractions allowed)
 storage = "60GiB"          # disk for instances: spawn/resume refused once their measured total reaches it
 swap = "2GiB"
-network_bandwidth = "100Mbps"   # 0 = unlimited
+network_bandwidth = "100Mbps"   # per-instance egress proxy cap, each direction; 0 = unlimited
 
 [runtime]
 max_instances = 1000       # persistent instances, active or not
@@ -59,7 +59,10 @@ lazy_restore = true
 suspend_enabled = false    # freeze idle instances in memory before hibernating
 
 [security]
-network = "deny"           # "deny" or "allow"
+network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
+egress_allow = []          # network = "allow": hosts the proxy may reach; [] = any public host
+                           # e.g. ["api.anthropic.com", "*.openai.com", "github.com"]
+egress_max_connections = 512   # proxied connections open at once, all instances
 privileged = false
 allow_host_exec = false    # true runs exec on the host when no isolation is available
 sandbox_user = "pelican-sandbox"   # account sandboxed commands run as (root mode)

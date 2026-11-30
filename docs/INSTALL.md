@@ -388,16 +388,49 @@ Pelican picks the strongest isolation the host allows when the daemon starts.
 
 | Rung | When | What an instance gets |
 | --- | --- | --- |
-| `full` | root, or rootless where unprivileged user namespaces keep their capabilities | user, pid, mount, net, ipc and uts namespaces; a private overlay rootfs with `pivot_root`; Landlock; seccomp; cgroup limits |
+| `full` | root, or rootless where unprivileged user namespaces keep their capabilities | user, pid, mount, net, ipc and uts namespaces (own net namespace with every network setting but `host`; `allow` = egress proxy); a private overlay rootfs with `pivot_root`; Landlock; seccomp; cgroup limits |
 | `light` | rootless where user namespaces are restricted (Ubuntu 24.04 by default) | user (unmapped), pid, net, ipc and uts namespaces; no private filesystem view, so Landlock pins the workspace; network `deny`: own net namespace plus Landlock TCP bind/connect denial (ABI 4+), network `allow`: host net namespace (host 127.0.0.1 services included) with TCP left alone; seccomp (also blocks creating unix sockets, which Landlock does not cover); `no_new_privs`; rlimits; cgroup limits if delegated |
 | `limits_only` | no usable namespaces | resource limits only. **This is not a security boundary.** Instances can see and touch everything the daemon's user can. |
 
 **Network.** With `security.network = "deny"` (the default) an instance
-gets its own empty net namespace. With `network = "allow"`, the `full` and
-`light` rungs share the host net namespace, so an instance can reach host
-loopback services: ssh, databases and admin ports bound to 127.0.0.1.
-Use `network = "deny"` unless instances need the network, or firewall those
-services from the sandbox user (for example an nftables `meta skuid` rule).
+gets its own empty net namespace (loopback only).
+
+With `network = "allow"` on the `full` rung the instance still has its own
+net namespace; its only way out is the daemon's egress proxy, which listens
+on `127.0.0.1:3128` inside the instance. Every instance process gets
+`HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) set to it and
+`NO_PROXY=localhost,127.0.0.1,::1`, so Claude Code, Codex, git, curl, npm and
+pip use it without setup. The listener exists before the instance's program
+starts. The proxy speaks HTTP `CONNECT` only (https and any other TCP);
+plain `http://` requests get `405` (use https). It resolves names on the
+host from `/etc/hosts` and the `/etc/resolv.conf` name servers (names as
+given, no search domains, 5 s limit; the instance needs no DNS), and
+connects from the host. It refuses destinations that
+resolve to loopback, `0.0.0.0/8`, link-local (including the cloud metadata
+address 169.254.169.254), RFC 1918, CGNAT, IPv6 ULA, multicast, or any
+address of a host interface, unless an exact `security.egress_allow` entry
+names that host. `egress_allow = []` (the default) allows any public host;
+`["api.anthropic.com", "*.openai.com", "github.com"]` allows only those
+(`*.domain` covers subdomains, not the apex; IP literals work). Each instance
+may hold 64 proxied connections at once and the whole host
+`security.egress_max_connections` (default 512); past either the proxy
+answers `503`. `host.network_bandwidth` caps each instance's proxied traffic
+per direction (0 = no cap). Programs that ignore proxy variables, raw UDP
+and ICMP get no network. After a daemon crash, re-adopted instances get
+their proxy back; one found in the host net namespace while `network` is
+not `"host"` is refused (stopped), and resume starts it isolated.
+
+The proxy does not apply on the `light` rung (rootless where user
+namespaces are restricted): there `network = "allow"` shares the host net
+namespace, so an instance can reach host loopback services (ssh, databases,
+admin ports bound to 127.0.0.1). Firewall those from the daemon's user (for
+example an nftables `meta skuid` rule) or use `deny`. A rootless daemon that
+gets the `full` rung uses the proxy like a root one.
+
+`network = "host"` is the legacy behaviour, kept as an explicit opt-in: the
+instance shares the host net namespace on every rung, with the same host
+loopback and abstract unix socket exposure. The daemon log, `pelican status`
+and every `spawn` print a warning while it is set.
 In the `full` and `light` rungs seccomp lets an instance create only inet,
 inet6 and netlink sockets; unix, vsock and other families fail with EPERM,
 because vsock reaches the host from any net namespace. `limits_only` has no
