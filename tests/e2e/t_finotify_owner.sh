@@ -15,6 +15,9 @@
 #             is not on root. Measured as the sandbox uid on the host (a
 #             throwaway account), never by exhausting root's own limit.
 #   adopt     kill -9 of the daemon and restart re-adopts the instance.
+#             PELICAN_LEGACY_BIN=<older pelican>: the first daemon is that
+#             binary (namespace owned by root); only the re-adopt by
+#             $PELICAN is checked then.
 # Never changes sysctls. Cleans up its temp dir, test cgroup, temp user.
 set -uo pipefail
 
@@ -132,7 +135,8 @@ print(struct.unpack("I", fcntl.ioctl(fd, 0xb704, b"\0" * 4))[0])
 EOF
 }
 
-"$PELICAN" daemon --foreground --cgroup-root "$cg" >>"$work/daemon.log" 2>&1 </dev/null &
+legacy="${PELICAN_LEGACY_BIN:-}"
+"${legacy:-$PELICAN}" daemon --foreground --cgroup-root "$cg" >>"$work/daemon.log" 2>&1 </dev/null &
 daemon_pid=$!
 up=0
 for _ in $(seq 150); do P status >/dev/null 2>&1 && { up=1; break; }; kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
@@ -154,6 +158,9 @@ opened=""
 for _ in $(seq 50); do opened="$(P exec n1 -- cat /workspace/opened 2>/dev/null)"; [[ -n "$opened" ]] && break; sleep 0.2; done
 
 pid="$(head -n 1 "$cg/i-n1/cgroup.procs" 2>/dev/null)"
+if [[ -n "$legacy" ]]; then
+  diag "legacy daemon: owner $(owner_of "$pid" 2>&1), opened '$opened'"
+else
 owner="$( [[ -n "$pid" ]] && owner_of "$pid" 2>&1)"
 if [[ "$owner" == "$SBUID" ]]; then ok "owner: the instance user namespace is owned by the sandbox uid $SBUID"
 else notok "owner: NS_GET_OWNER_UID is '$owner', want sandbox uid $SBUID (0 = charged to host root)"; fi
@@ -164,6 +171,7 @@ if [[ "$opened" == "$K" && -n "$before" && -n "$after" ]] && (( before - after >
 else
   notok "charge: n1 opened '$opened' of $K; sandbox headroom $before -> $after (unchanged = charged to the namespace owner root)"
   diag "$(P exec n1 -- cat /workspace/opened.err 2>&1)"
+fi
 fi
 
 # Re-adopt after a daemon kill -9 keeps the instance (identity check is on
