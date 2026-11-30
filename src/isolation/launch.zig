@@ -571,9 +571,6 @@ fn enterMain(p: *const Plan) noreturn {
     check(p, rc, "clone3 into instance");
     if (rc == 0) {
         sys.resetSignals();
-        const self = sys.pidVia(p.proc_fd) orelse fail(p, "read own pid", .NOENT);
-        const report = [2]i32{ self, joined };
-        _ = sys.writeAll(p.pid_wr, std.mem.asBytes(&report));
         sys.close(p.pid_wr);
         waitGo(p);
         if (p.mode == .light) {
@@ -592,6 +589,13 @@ fn enterMain(p: *const Plan) noreturn {
         dropCaps(p, false);
         lockdownAndExec(p, true, false);
     }
+    // The helper reports the real child's pid (clone3 returns it in the
+    // helper's own, i.e. the caller's, pid namespace: setns into a pid
+    // namespace only moves children). Reported by the helper, never by the
+    // child: an init teardown may kill the child before it runs a single
+    // instruction, and the caller must still learn the pid to reap it.
+    const report = [2]i32{ @intCast(rc), joined };
+    if (sys.writeAll(p.pid_wr, std.mem.asBytes(&report)) != .SUCCESS) linux.exit_group(1);
     if (hooks.enter_helper_dies) linux.exit_group(1);
     linux.exit_group(0);
 }
