@@ -62,11 +62,10 @@ pub const commands = [_]Command{
     \\  echo 'hello' | pelican write review-agent notes.txt
     \\
     },
-    .{ .name = "emit", .group = .instances, .summary = "deliver an event", .usage = "emit <topic> [<json>|@<file>] [--source S]", .body =
+    .{ .name = "emit", .group = .instances, .summary = "deliver an event", .usage = "emit <topic> [<json>|@<file>]", .body =
     \\Publishes an event on <topic>. Matching [actions] in pelican.toml fire
-    \\and clients waiting in `await` on <topic> wake up.
-    \\
-    \\  --source S   event source to record
+    \\and clients waiting in `await` on <topic> wake up. The daemon records
+    \\the event's source itself (uid:<n> of the caller).
     \\
     \\Example:
     \\  pelican emit review.failed '{"pr": 42}'

@@ -163,6 +163,12 @@ cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
 on = "j1.completed"
 instance = "j2"
 command = ["/bin/sh", "-c", "echo fired > fired"]
+
+[actions.hiber]
+on = "t.ha"
+instance = "ha1"
+command = ["/bin/sh", "-c", "echo done > out.txt"]
+hibernate_after = true
 EOF
 if [[ $is_root -eq 1 ]]; then
   # p (setup): an action-spawned instance with a 48 MiB cap that eats memory
@@ -233,6 +239,28 @@ for _ in $(seq 50); do
 done
 if [[ $fired -eq 1 ]]; then ok "action chain j1.completed -> j2 wrote fired"
 else notok "action chain j1.completed -> j2 wrote fired (10s)"; diag "$(P list 2>&1)"; fi
+
+# --- h2. hibernate_after: the action's instance hibernates once its program exits
+# ha1.completed is published first, then ha1 is hibernated with its workspace.
+h2_ok=1 h2_why=""
+P await ha1.completed --timeout 20s >"$work/ha.out" 2>&1 &
+h2_aw=$!
+for _ in $(seq 50); do pgrep -f "await ha1.completed" >/dev/null && break; sleep 0.1; done
+sleep 0.5
+P emit t.ha >/dev/null 2>&1 || { h2_ok=0; h2_why+=" emit"; }
+wait "$h2_aw" || { h2_ok=0; h2_why+=" no-completed($(cat "$work/ha.out"))"; }
+h2_state=""
+for _ in $(seq 50); do
+  h2_state="$(P list 2>/dev/null | awk '$1=="ha1"{print $2}')"
+  [[ "$h2_state" == evicted || "$h2_state" == hibernated ]] && break
+  sleep 0.2
+done
+[[ "$h2_state" == evicted || "$h2_state" == hibernated ]] || { h2_ok=0; h2_why+=" state=$h2_state"; }
+grep -q "hibernated after its action program exited" "$logf" || { h2_ok=0; h2_why+=" no-log"; }
+P read ha1 out.txt 2>/dev/null | grep -q done || { h2_ok=0; h2_why+=" workspace-lost"; }
+P destroy ha1 >/dev/null 2>&1 || { h2_ok=0; h2_why+=" destroy"; }
+if [[ $h2_ok -eq 1 ]]; then ok "hibernate_after: ha1.completed, then ha1 $h2_state with its workspace kept"
+else notok "hibernate_after hibernates the action instance after it exits;$h2_why"; diag "$(grep -E 'ha1|hiber' "$logf" | tail -n 5)"; fi
 
 # --- g. checkpoint / hibernate / resume keeps the workspace ----------------------
 g_ok=1 g_why=""
@@ -412,6 +440,28 @@ wait "$n_cli" 2>/dev/null
 P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume"; }
 if [[ $n_ok -eq 1 ]]; then ok "exec in w1 is stopped with w1 on hibernate (no orphan)"
 else notok "exec in w1 is stopped with w1 on hibernate;$n_why"; diag "$(tail -n 6 "$logf")"; fi
+
+# --- q. a big invalid config is refused by reload; daemon and w1 live on ---------
+# Regression (B1): the refusal text was read from the freed parse arena, so a
+# reload of an invalid file of ~7 KB or more crashed the daemon and evicted
+# every instance. ~9 KB of comments, then a bad value on a known line (unknown
+# keys are warnings, not errors, so a bad value is what makes it invalid).
+q_ok=1 q_why=""
+cp "$PELICAN_CONFIG_DIR/pelican.toml" "$work/pelican.toml.good"
+{ for _ in $(seq 280); do echo "# padding padding padding padding"; done; printf '[host]\nmemory = "lots"\n'; } >"$PELICAN_CONFIG_DIR/pelican.toml"
+q_size=$(stat -c %s "$PELICAN_CONFIG_DIR/pelican.toml")
+[[ $q_size -ge 9000 ]] || { q_ok=0; q_why+=" file-only-${q_size}B"; }
+out="$(P config reload 2>&1)" && { q_ok=0; q_why+=" reload-accepted"; }
+grep -q "old config kept" <<<"$out" || { q_ok=0; q_why+=" no-refusal"; }
+grep -q "line 282" <<<"$out" || { q_ok=0; q_why+=" no-line"; }
+kill -0 "$daemon_pid" 2>/dev/null || { q_ok=0; q_why+=" daemon-died"; }
+P status >/dev/null 2>&1 || { q_ok=0; q_why+=" daemon-unresponsive"; }
+pgrep -f "$mark" >/dev/null || { q_ok=0; q_why+=" w1-not-running"; }
+P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active|idle)' || { q_ok=0; q_why+=" w1-list-state"; }
+cp "$work/pelican.toml.good" "$PELICAN_CONFIG_DIR/pelican.toml"
+P config reload >/dev/null 2>&1 || { q_ok=0; q_why+=" reload-good"; }
+if [[ $q_ok -eq 1 ]]; then ok "reload of a ${q_size}-byte invalid config refused at its line; daemon and w1 still running"
+else notok "reload of a big invalid config refused, daemon and w1 alive;$q_why"; diag "$out"; diag "$(tail -n 6 "$logf")"; fi
 
 # --- o. per-instance pids.max 4096 / swap 0; a fork bomb stays inside -------------
 if [[ $is_root -eq 1 ]]; then
