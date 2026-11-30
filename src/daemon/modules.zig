@@ -5412,7 +5412,8 @@ test "i2: emits into another owner's instance namespace look like any emit but s
     try std.testing.expect(other == .ok and other.ok.scoped and other.ok.actions == 0);
     const free = b.emit(a, bob, "nobody.ready", "uid:4343", null);
     try std.testing.expect(free == .ok and !free.ok.scoped);
-    try std.testing.expectEqual(free.ok.durable, other.ok.durable);
+    // Both journaled alike (each durable now or once the group commit lands).
+    try std.testing.expectEqual(free.ok.durable or free.ok.pending, other.ok.durable or other.ok.pending);
     // Its owner is still refused (it knows the instance).
     try std.testing.expect(b.emit(a, alice, "alpha.ready", "uid:4242", null) == .fail);
     const dup_bob = b.spawn(a, .{ .name = "alpha", .caller = bob });
@@ -5599,4 +5600,22 @@ test "i2: a busy instance is marked active by its CPU, not only by API calls" {
     try std.testing.expectEqual(@as(i64, 11_000), meta.last_active_ms);
     m.sampleActivity(a, 12_000); // nothing since
     try std.testing.expectEqual(@as(i64, 11_000), meta.last_active_ms);
+}
+
+test "b3: an emit is durable only once fsynced; a pending one turns durable through flush" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    m.st.j.opts.sync_interval_ms = 1 << 30; // hold the group commit
+    const r = b.emit(a, .{ .uid = 0, .gid = 0 }, "b3.x", "test", null);
+    try std.testing.expect(r == .ok);
+    try std.testing.expect(!r.ok.durable and r.ok.pending);
+    try std.testing.expect(m.st.j.durable_seq < r.ok.seq);
+    try std.testing.expect(b.flush().?.durable_seq < r.ok.seq);
+    m.st.j.opts.sync_interval_ms = 0; // the interval is due
+    const st = b.flush().?;
+    try std.testing.expect(!st.blocked and st.durable_seq >= r.ok.seq);
 }
