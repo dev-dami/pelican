@@ -251,7 +251,10 @@ measurement), `storage_max` (bytes, 0 = unlimited), `storage_mode` (`soft`
 or `hard`), `storage_scanned_ms` (wall ms of the measurement, 0 = not yet)
 `storage_inodes`, `storage_exceeded` (bool), and when over `storage_reason`
 (`storage_max`, `inodes_max`, `scan failed: ...`, `host.storage exceeded`)
-and `storage_action` (`frozen`, `evicted`, `refused`). `exec`, `resume` and a
+and `storage_action` (`frozen`, `evicted`, `refused`). An agent instance's
+row also has `agent` (`claude` or `codex`) and `agent_usage`: `requests`,
+`input_tokens`, `output_tokens` counted at the credential gateway over all
+its turns, `day_tokens` (today, UTC) and `max_tokens_per_day` when set. `exec`, `resume` and a
 non-empty `write` of a stopped instance fail with `limit_reached`; so do
 `spawn` and `resume` once the measured total reaches `host.storage`.
 
@@ -338,13 +341,13 @@ and `agent`:
 | `text` | `text` (a whole assistant message) |
 | `tool_use` | `id`, `name`, `input` |
 | `tool_result` | `id`, `output`, `is_error` |
-| `usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude) |
+| `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` and `max_tokens_per_day` (when set) |
 | `result` | `ok`, `message` (the CLI's end of turn) |
 | `notice` | `message` (retries, codex errors, dropped over-long lines) |
 | `error` | `reason`, `message` (the turn failed; sent before the error reply) |
 
-Strings are cut at 64 KiB and the configured API key is replaced by
-`[REDACTED]`. The CLI's stdout is parsed line by line with a 256 KiB line
+Strings are cut at 64 KiB and the instance's gateway placeholder token is
+replaced by `[REDACTED]` (the real key never reaches the instance). The CLI's stdout is parsed line by line with a 256 KiB line
 cap; a client that stops reading is dropped at the per-connection output cap
 (8 MiB) and its turn killed.
 
@@ -356,6 +359,9 @@ The final reply when the CLI printed a result:
 < {"v":1,"id":9,"event":{"topic":"helper.agent.text","source":"pelican","seq":42,"payload":{"text":"Done.","instance":"helper","agent":"claude"}}}
 < {"v":1,"id":9,"result":{"instance":"helper","agent":"claude","ok":true,"message":"Done.","session":"d392...","session_saved":true,"exit_code":0,"duration_ms":2310,"tool_calls":1,"usage":{"input_tokens":200,"output_tokens":100,"cache_read_tokens":0,"cache_write_tokens":0}}}
 ```
+
+A turn that used the credential gateway also carries `gateway` in its
+result: the same object as the `source: "gateway"` usage event.
 
 `ok` is the CLI's own verdict. A CLI that exits without a result is
 `turn_failed` with the exit code or signal and the last 4 KiB of its stderr;

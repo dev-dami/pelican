@@ -50,6 +50,8 @@ v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock a
 
 Network: on the `full` and rootless `light` rungs every instance has its own net namespace. With `security.network = "allow"` it reaches out only through the daemon's egress proxy (`HTTPS_PROXY`), which refuses host loopback, private, link-local and metadata addresses and can be limited to `security.egress_allow` hosts. A light host that cannot create a net namespace refuses `"allow"` rather than share the host network. The legacy `network = "host"` shares the host network namespace on any rung, so instances can reach services on the host's 127.0.0.1 (ssh, databases). Keep the default `network = "deny"` where you can; see [docs/INSTALL.md](docs/INSTALL.md#isolation-rungs).
 
+Agent credentials: the provider API keys (`[agents.creds]`) never enter an instance. Each turn's CLI gets a random per-instance placeholder token and talks to the daemon's credential gateway on `127.0.0.1:3129` inside its own net namespace; the gateway swaps in the real key and forwards over TLS, so an agent told to print its environment shows only the placeholder, which no other instance's gateway accepts and which dies when the instance hibernates or is destroyed. Usage is metered per instance (`pelican status`, optional `agents.max_tokens_per_day`). The exception is a ChatGPT login for codex (`creds.codex_auth_json_file`, off by default): it is copied into the instance, which can read it.
+
 ## Quick start
 
 Build from source with Zig 0.16 and install. As root you get a system

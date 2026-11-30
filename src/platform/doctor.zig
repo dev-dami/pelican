@@ -328,6 +328,7 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     p.agent = try agents.find(arena, ctx.io, lookup);
     var r = try buildReport(arena, p);
     r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
+    r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
     r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
@@ -361,6 +362,35 @@ fn networkCheck(arena: std.mem.Allocator, checks: []const Check, net: ?config.Ne
         .hint = "set security.network = \"allow\" (egress proxy with egress_allow) or \"deny\"",
     };
     return out;
+}
+
+/// a2-creds: a ChatGPT login for codex (`agents.creds.codex_auth_json_file`)
+/// cannot go through the credential gateway; it is copied into every codex
+/// instance, which can read it. Warn when it is the codex credential.
+fn credsCheck(arena: std.mem.Allocator, checks: []const Check, ag: ?config.Agents) error{OutOfMemory}![]const Check {
+    const a = ag orelse return checks;
+    if (a.@"creds.codex_auth_json_file".len == 0 or a.@"creds.openai_api_key_file".len > 0) return checks;
+    const out = try arena.alloc(Check, checks.len + 1);
+    @memcpy(out[0..checks.len], checks);
+    out[checks.len] = .{
+        .name = "agent creds",
+        .status = .warn,
+        .detail = "agents.creds.codex_auth_json_file: the ChatGPT login is copied into every codex instance's agent home; the instance (and whoever drives it) can read it",
+        .hint = "use agents.creds.openai_api_key_file instead: API keys stay in the daemon behind the credential gateway",
+    };
+    return out;
+}
+
+test "credsCheck: warns only for a codex ChatGPT login without an API key" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const none = try credsCheck(ar.allocator(), &.{}, null);
+    try testing.expectEqual(@as(usize, 0), none.len);
+    const keyed = try credsCheck(ar.allocator(), &.{}, .{ .@"creds.codex_auth_json_file" = "/x", .@"creds.openai_api_key_file" = "/k" });
+    try testing.expectEqual(@as(usize, 0), keyed.len);
+    const warned = try credsCheck(ar.allocator(), &.{}, .{ .@"creds.codex_auth_json_file" = "/x" });
+    try testing.expectEqual(@as(usize, 1), warned.len);
+    try testing.expect(warned[0].status == .warn);
 }
 
 /// Append a "not live" (or "pending") warning per entry of a running

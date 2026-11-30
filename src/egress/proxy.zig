@@ -74,11 +74,11 @@ fn ok(rc: usize) bool {
     return linux.errno(rc) == .SUCCESS;
 }
 
-fn closeFd(fd: fd_t) void {
+pub fn closeFd(fd: fd_t) void {
     if (fd >= 0) _ = linux.close(fd);
 }
 
-fn monoNs() u64 {
+pub fn monoNs() u64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
@@ -147,7 +147,7 @@ const Bucket = struct {
 
 /// `thread` is touched only by the acceptor; `busy`/`done` are what other
 /// threads may read.
-const Slot = struct {
+pub const Slot = struct {
     thread: ?std.Thread = null,
     busy: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
@@ -164,7 +164,7 @@ pub const Stats = struct {
 const backoff_ms = 100;
 
 /// Sleep up to `ms`; true when the stop fd fired.
-fn waitStop(stop_fd: fd_t, ms: i32) bool {
+pub fn waitStop(stop_fd: fd_t, ms: i32) bool {
     var pfd = [1]linux.pollfd{.{ .fd = stop_fd, .events = linux.POLL.IN, .revents = 0 }};
     return linux.poll(&pfd, 1, ms) == 1;
 }
@@ -445,14 +445,14 @@ pub const Proxy = struct {
     }
 };
 
-fn msUntil(now: u64, deadline: u64) i32 {
+pub fn msUntil(now: u64, deadline: u64) i32 {
     if (now >= deadline) return 0;
     return @intCast(@min((deadline - now) / std.time.ns_per_ms + 1, std.math.maxInt(i32)));
 }
 
-const Wait = enum { ready, stop, timeout, err };
+pub const Wait = enum { ready, stop, timeout, err };
 
-fn waitIo(fd: fd_t, events: i16, stop_fd: fd_t, timeout_ms: i32) Wait {
+pub fn waitIo(fd: fd_t, events: i16, stop_fd: fd_t, timeout_ms: i32) Wait {
     while (true) {
         var pfd = [2]linux.pollfd{
             .{ .fd = fd, .events = events, .revents = 0 },
@@ -470,7 +470,7 @@ fn waitIo(fd: fd_t, events: i16, stop_fd: fd_t, timeout_ms: i32) Wait {
 
 /// Write all of `data` to a non-blocking socket; false on error, stop or
 /// no progress within `timeout_ms`.
-fn writeAllPoll(fd: fd_t, data: []const u8, stop_fd: fd_t, timeout_ms: i32) bool {
+pub fn writeAllPoll(fd: fd_t, data: []const u8, stop_fd: fd_t, timeout_ms: i32) bool {
     var off: usize = 0;
     while (off < data.len) {
         const rc = linux.sendto(fd, data[off..].ptr, data.len - off, linux.MSG.NOSIGNAL, null, 0);
@@ -522,7 +522,7 @@ const SockAddr = union(enum) {
     }
 };
 
-fn connectTo(a: IpAddress, stop_fd: fd_t, timeout_ms: i32) union(enum) { fd: fd_t, stop, timeout, failed } {
+pub fn connectTo(a: IpAddress, stop_fd: fd_t, timeout_ms: i32) union(enum) { fd: fd_t, stop, timeout, failed } {
     const sa = SockAddr.of(a, null);
     const rc = linux.socket(sa.family(), linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (!ok(rc)) return .failed;
