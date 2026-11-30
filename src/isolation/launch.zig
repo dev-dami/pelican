@@ -1206,7 +1206,7 @@ fn preparePlan(arena: std.mem.Allocator, x: root.Exec, mode: Mode, pol: *const P
         .set_hostname = pol.set_hostname,
         .uid = pol.uid,
         .gid = pol.gid,
-        .rlimits = pol.rlimits,
+        .rlimits = x.rlimits orelse pol.rlimits,
         .rules = pol.rules,
         .net_allowed = !pol.no_net or pol.net_proxy,
         .drop_uid = pol.drop_uid,

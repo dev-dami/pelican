@@ -260,6 +260,9 @@ pub const Exec = struct {
     stdout: Stdio = .inherit,
     stderr: Stdio = .inherit,
     diag: ?*Diag = null,
+    /// Overrides the launch policy's rlimits for this process (the daemon
+    /// passes a reloaded RLIMIT_FSIZE); null = the policy's.
+    rlimits: ?[]const Rlimit = null,
 };
 
 pub const Child = struct {
