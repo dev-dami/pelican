@@ -84,6 +84,25 @@ In a script, pipe the content in instead: `echo hello | pelican write hello note
 `tests/e2e/t_docs_commands.sh` checks that these lines still parse, and as
 root runs them against a temporary daemon.
 
+## Agents: Claude Code and Codex
+
+An agent instance runs no process between turns; each `pelican turn` runs the
+CLI once, headless, resuming its own session (see
+[docs/INSTALL.md](docs/INSTALL.md#agents-claude-code-codex) for `[agents]`
+and the API key files).
+
+```sh
+pelican image create host                      # full rung: host userland (glibc, bash, git)
+pelican spawn helper --agent claude            # or: --agent codex --model gpt-5.1-codex
+pelican turn helper "list the files and write a short README"
+pelican turn helper "now add a build section"  # resumes the same session
+pelican hibernate helper                       # the session survives on disk
+```
+
+The reply streams to stdout, tool calls to stderr; `--json` prints every
+`helper.agent.*` event. `pelican await 'helper.agent.*'` watches turns from
+elsewhere.
+
 ## Docs
 
 - [Install](docs/INSTALL.md): root and rootless installs, isolation rungs, uninstall

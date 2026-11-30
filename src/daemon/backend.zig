@@ -83,6 +83,81 @@ pub const SpawnSpec = struct {
     /// Internal (actions): the program's stdin, e.g. an action payload;
     /// not taken over (the backend dups it if it must keep it). -1 = none.
     stdin_fd: i32 = -1,
+    /// `--agent`: a per-turn agent instance (no program; `turn` runs the CLI).
+    agent: ?AgentSpec = null,
+};
+
+/// What `spawn --agent` records for an instance (card a2-turn).
+pub const AgentSpec = struct {
+    /// "claude" or "codex".
+    kind: []const u8,
+    model: ?[]const u8 = null,
+    /// Claude `--allowedTools`; null = the adapter default.
+    tools: ?[]const []const u8 = null,
+};
+
+/// One agent turn (`turn` request).
+pub const TurnRequest = struct {
+    name: []const u8,
+    prompt: []const u8,
+    /// null = config agents.turn_timeout.
+    timeout_s: ?u64 = null,
+};
+
+/// How a turn's process ended, as the server saw it.
+pub const TurnEnd = struct {
+    /// Exit status was collected.
+    exited: bool = false,
+    exit_code: i32 = -1,
+    signal: i32 = 0,
+    /// The server killed it at its deadline.
+    timed_out: bool = false,
+    /// The client went away or the daemon is stopping: nobody gets the result.
+    cancelled: bool = false,
+};
+
+/// The final answer of a turn: events to stream before it, then the result
+/// (or an error).
+pub const TurnFinish = struct {
+    events: []const Event = &.{},
+    result: Outcome(std.json.Value),
+};
+
+/// Turns the CLI's stdout into events. The backend owns it; the server
+/// calls `finish` exactly once (also on cancel), after which it is gone.
+pub const TurnSink = struct {
+    ptr: *anyopaque,
+    vt: *const VTable,
+
+    pub const VTable = struct {
+        /// Events for these stdout bytes, allocated in `arena`.
+        stdout: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, bytes: []const u8) []const Event,
+        /// Stderr bytes (the sink keeps a bounded tail).
+        stderr: *const fn (ptr: *anyopaque, bytes: []const u8) void,
+        finish: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, end: TurnEnd) TurnFinish,
+    };
+
+    pub fn stdout(s: TurnSink, a: std.mem.Allocator, bytes: []const u8) []const Event {
+        return s.vt.stdout(s.ptr, a, bytes);
+    }
+    pub fn stderr(s: TurnSink, bytes: []const u8) void {
+        s.vt.stderr(s.ptr, bytes);
+    }
+    pub fn finish(s: TurnSink, a: std.mem.Allocator, end: TurnEnd) TurnFinish {
+        return s.vt.finish(s.ptr, a, end);
+    }
+};
+
+/// A running turn: the CLI process (stdout/stderr pipes, pidfd), its sink,
+/// and how to kill its whole process tree.
+pub const TurnHandle = struct {
+    exec: ExecHandle,
+    sink: TurnSink,
+    /// Kill the turn this long after it started.
+    timeout_ms: u64,
+    /// The instance cgroup dir (owned dup; -1 = none): a timeout or cancel
+    /// writes cgroup.kill there, so tool children die with the CLI.
+    kill_fd: i32 = -1,
 };
 
 /// The socket peer behind a request (SO_PEERCRED).
@@ -195,6 +270,8 @@ pub const Backend = struct {
         drain: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const Event = null,
         /// Whether instance `name` has a program; null = unknown.
         has_program: ?*const fn (ptr: *anyopaque, name: []const u8) ?bool = null,
+        /// Start one agent turn. Optional: null = unsupported.
+        turn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, req: TurnRequest) Outcome(TurnHandle) = null,
     };
 
     pub fn list(b: Backend, a: std.mem.Allocator) Outcome([]const InstanceRow) {
@@ -233,6 +310,10 @@ pub const Backend = struct {
     pub fn owner(b: Backend, n: []const u8) ?u32 {
         const f = b.vt.owner orelse return null;
         return f(b.ptr, n);
+    }
+    pub fn turn(b: Backend, a: std.mem.Allocator, c: Caller, req: TurnRequest) Outcome(TurnHandle) {
+        const f = b.vt.turn orelse return fail(TurnHandle, protocol.code.not_implemented, "turn: not supported by this backend");
+        return f(b.ptr, a, c, req);
     }
     pub fn drain(b: Backend, a: std.mem.Allocator) []const Event {
         const f = b.vt.drain orelse return &.{};

@@ -241,6 +241,14 @@ pub fn fsMagic(fd: fd_t) ?u64 {
     return std.mem.readInt(u64, buf[0..8], @import("builtin").cpu.arch.endian()) & 0xffff_ffff;
 }
 
+/// statfs f_flags (ST_*) of the mount `path` is on; null on error.
+pub fn mountFlags(path: [*:0]const u8) ?u64 {
+    // x86_64/aarch64 struct statfs: ten 8-byte fields, then f_flags.
+    var buf: [256]u8 align(8) = undefined;
+    if (!ok(linux.syscall2(.statfs, @intFromPtr(path), @intFromPtr(&buf)))) return null;
+    return std.mem.readInt(u64, buf[80..88], @import("builtin").cpu.arch.endian());
+}
+
 /// Open an existing directory as an O_PATH fd, refusing a symlink in any
 /// component (openat2 RESOLVE_NO_SYMLINKS). The fd pins the directory: a
 /// later rename or symlink swap of the path does not change what it names.

@@ -357,7 +357,8 @@ what the daemon must run, and parses what the CLI prints. Each turn is one
 headless process that exits when the turn ends; the CLI's own session file
 (under the agent's home) carries the conversation, so an idle agent costs no
 process and no RAM (spike-wave: 518/518 turns green, CPU per turn is the
-binding cost). The daemon wiring is card a2-turn.
+binding cost). The daemon wiring (card a2-turn) is `src/daemon/turn.zig`,
+described at the end of this section.
 
 | Call | Returns |
 | --- | --- |
@@ -407,8 +408,68 @@ buffer (`default_max_line` 256 KiB) plus a per-line arena retained up to
 (claude retries an auth failure 10 times with backoff), so the daemon needs a
 turn timeout.
 
+### Daemon wiring: `turn` (src/daemon/turn.zig)
+
+- **Instance:** `spawn <n> --agent claude|codex [--model m] [--tools a,b]`
+  makes a workspace-only instance (no program) and writes
+  `<data>/instances/<n>/agent.json` (`kind`, `model`, `tools`, later
+  `session`), daemon-owned, written tmp + fsync + rename.
+- **Turn** (`turn {instance, prompt, timeout_s?}`): refused when hibernated,
+  when not an agent instance, or when a turn already runs there (`busy`, one
+  per instance). The instance cgroup must be empty (leftovers are killed
+  first) and gets the instance's limits. Then: resolve the binary, read the
+  key file, `agents.plan`, write the home files, launch through
+  `Modules.launchWith` (the same `launch` path a program uses: rung, cgroup,
+  Landlock, seccomp, uid pool, egress proxy for full + `allow`) with stdout
+  and stderr pipes. The server owns the process like an `exec` (pidfd,
+  pipes) plus a deadline; `TurnSink` (backend.zig) gets stdout bytes and
+  returns `<inst>.agent.*` events, keeps a 4 KiB stderr tail, and on exit
+  answers, saves the session id, kills anything left in the cgroup and stops
+  the turn's egress proxy. Timeout or disconnect: `cgroup.kill` + SIGKILL.
+- **Agent home:** `<data>/instances/<n>/agent/`, owned by the instance's
+  host uid (its launch record), written with openat2 beneath the home, no
+  symlinks, temp file renamed over the old (the instance can write there).
+  Full rung: bound read-write at `/home/agent`; light: a Landlock rw path,
+  `HOME` is the host path, `TMPDIR` the instance tmp dir.
+- **Binaries** (zero copy, one page cache for every instance): `[agents]
+  claude/codex` or the daemon's PATH, symlinks resolved; codex's npm wrapper
+  resolves to the vendored musl binary. Full rung: a read-only bind at
+  `/opt/pelican/agents/<kind>` of the binary's dir (claude: `versions/`,
+  exec `.../claude/<version>`; codex: its vendored `<triple>/` package, exec
+  `bin/codex`, `codex-path` first on PATH, since codex finds its helpers next
+  to itself). Light: a Landlock read+exec rule on the same dir. Binds come
+  from `isolation.Rootfs.binds`, which also mounts the image's own host
+  binds (`host` image): re-opened in the child with no symlinks, checked
+  against the parent's pin, nosuid,nodev, ro unless writable.
+- **Env:** the adapter's env, `PATH`, `PELICAN_INSTANCE`, `LANG`/`LC_ALL`
+  `C.UTF-8`, `SSL_CERT_FILE`/`SSL_CERT_DIR`/`NODE_EXTRA_CA_CERTS`, the egress
+  proxy variables on full + `allow`.
+- **Credentials** (`readCreds`, a2-creds extends it): `[agents.creds]
+  claude_api_key_file` / `openai_api_key_file`, read at every turn; the file
+  must be regular, owned by the daemon user, mode 0600 or stricter, at most
+  16 KiB, one line. The key goes only into the CLI's env: never into
+  `agent.json`, the journal or the log, and is redacted from events.
+- **Ownership:** a turn belongs to its instance: hibernate, destroy and a
+  storage stop kill its tree (`cgroup.kill` on the turn's own cgroup fd,
+  SIGKILL on its pidfd) and wait until it is gone (else the stop is refused
+  and retried). The turn's end checks the instance's `created_ms` before it
+  touches `agent.json`, and never resolves the cgroup by name, so a
+  same-name respawn is never touched. Without a cgroup the leader is its pid
+  namespace's init: killing it ends the namespace. Turns run with
+  RLIMIT_CORE 0 (the key is in their env); the agent home is outside the
+  checkpoint trees (session/, workspace/, upper/).
+- `sandboxed` is true on full and light, false on limits_only (codex keeps
+  its own sandbox there).
+- Not yet: governor admission of turns (K live turns, CPU-gated, per the
+  ADR), turns queued instead of refused, auto-resume of a hibernated
+  instance, re-adopting a turn across a daemon restart.
+
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and
 random input, deep nesting. `tests/e2e/t_a2_agent_live.sh` runs both CLIs with
 the module's exact argv/env/files (first turn + resume) against
 `tests/e2e/a2_agent_mock.js`, as root and as a temp non-root user.
+`tests/e2e/t_a2turn_agents.sh` drives `pelican spawn --agent` / `pelican turn`
+against a real daemon (root: full rung, `--rootless`: light): resume across
+turns and across hibernate/resume, a tool's shell command running in the
+instance, busy refusal, timeout killing the tree, key redaction.

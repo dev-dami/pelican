@@ -2,8 +2,12 @@
 // Messages API) and Codex (OpenAI Responses API). No real LLM calls. Streams a slow reply.
 // Turn shape: request 1 -> slow text stream, then one tool call (ls / git status);
 // request 2 (carries the tool result) -> short text, end of turn.
-// env: PORT (default 8787), STREAM_SECS (slow-stream length, default 8), LOG=1
+// env: PORT (default 8787), STREAM_SECS (slow-stream length, default 8), LOG=1,
+//      REQLOG=<file> (one JSON line per LLM request: url, api key seen, body),
+//      TOOL_CMD (the tool call's shell command; also GET /__set?cmd=<urlencoded>).
 const http = require('http');
+const fs = require('fs');
+let TOOL_CMD = process.env.TOOL_CMD || 'ls -la && git status --short 2>&1 | head -5';
 const PORT = +process.env.PORT || 8787;
 let STREAM_SECS = +process.env.STREAM_SECS || 8;
 const stats = { req: 0, anth: 0, oai: 0, other: 0, open: 0, aborted: 0, done: 0 };
@@ -49,7 +53,7 @@ async function anthropic(req, res, body) {
   sse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
   if (wantTool) {
     sse(res, 'content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_' + Date.now(), name: 'Bash', input: {} } });
-    sse(res, 'content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ command: 'ls -la && git status --short 2>&1 | head -5', description: 'List files' }) } });
+    sse(res, 'content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ command: TOOL_CMD, description: 'Run a command' }) } });
     sse(res, 'content_block_stop', { type: 'content_block_stop', index: 1 });
   }
   sse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: wantTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 50 } });
@@ -64,9 +68,9 @@ async function openai(req, res, body) {
   log('oai tools', tools.join(','));
   let call = null;
   if (!follow) {
-    if (tools.includes('exec_command')) call = { name: 'exec_command', arguments: JSON.stringify({ cmd: 'ls -la && git status --short 2>&1 | head -5' }) };
-    else if (tools.includes('shell_command')) call = { name: 'shell_command', arguments: JSON.stringify({ command: 'ls -la && git status --short 2>&1 | head -5' }) };
-    else if (tools.includes('shell')) call = { name: 'shell', arguments: JSON.stringify({ command: ['bash', '-lc', 'ls -la && git status --short 2>&1 | head -5'] }) };
+    if (tools.includes('exec_command')) call = { name: 'exec_command', arguments: JSON.stringify({ cmd: TOOL_CMD }) };
+    else if (tools.includes('shell_command')) call = { name: 'shell_command', arguments: JSON.stringify({ command: TOOL_CMD }) };
+    else if (tools.includes('shell')) call = { name: 'shell', arguments: JSON.stringify({ command: ['bash', '-lc', TOOL_CMD] }) };
   }
   const id = 'resp_' + Date.now();
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
@@ -101,6 +105,11 @@ http.createServer((req, res) => {
     log(req.method, req.url, raw.length);
     if (req.url.startsWith('/__set?secs=')) { STREAM_SECS = +req.url.split('=')[1]; res.writeHead(200); return res.end('ok'); }
     if (req.url === '/__stats') { res.writeHead(200); return res.end(JSON.stringify(stats)); }
+    if (req.url.startsWith('/__set?cmd=')) { TOOL_CMD = decodeURIComponent(req.url.slice('/__set?cmd='.length)); res.writeHead(200); return res.end('ok'); }
+    if (process.env.REQLOG && req.method === 'POST' && /\/v1\/messages(\?|$)|\/responses(\?|$)/.test(req.url)) {
+      const key = req.headers['x-api-key'] || (req.headers['authorization'] || '').replace(/^Bearer /, '');
+      try { fs.appendFileSync(process.env.REQLOG, JSON.stringify({ url: req.url, key, body: raw }) + '\n'); } catch {}
+    }
     let body = {};
     try { body = raw ? JSON.parse(raw) : {}; } catch {}
     try {
