@@ -2130,8 +2130,11 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         \\$B grep -q 'Groups:.[0-9]' /proc/self/status && echo groups=some || echo groups=none
         \\echo "userns_max=$($B cat /proc/sys/user/max_user_namespaces)"
         \\$B unshare -U true && echo nested=ok || echo nested=refused
-        \\i=0; while [ $i -lt 64 ]; do $B unshare -U $B sleep 5 >/dev/null 2>&1 & i=$((i+1)); done
-        \\$B sleep 1; $B unshare -U true 2>/dev/null && echo nest65=ok || echo nest65=refused
+        \\i=0; while [ $i -lt 64 ]; do $B unshare -U $B sleep 8 >/dev/null 2>&1 & i=$((i+1)); done
+        \\me=$($B readlink /proc/self/ns/user); live=0; t=0
+        \\while [ $t -lt 50 ]; do live=$(for q in /proc/[0-9]*; do $B readlink $q/ns/user 2>/dev/null; done | $B grep -vxF "$me" |$B sort -u | $B wc -l); [ "$live" -ge 64 ] && break; $B sleep 0.1; t=$((t+1)); done
+        \\echo "nest_live=$live"
+        \\$B unshare -U true 2>/dev/null && echo nest65=ok || echo nest65=refused
     ;
     const r = try runCapture(a, .{
         .rung = .full,
@@ -2149,7 +2152,8 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         "net=no\n",                           "CapEff:\t0000000000000000\n",
         "core=denied\n",                      "sysrq=denied\n",
         "groups=none\n",                     "userns_max=64\n",
-        "nested=ok\n",                       "nest65=refused\n",
+        "nested=ok\n",                       "nest_live=64\n",
+        "nest65=refused\n",
     };
     for (want) |w| {
         if (std.mem.indexOf(u8, r.out, w) == null) {
