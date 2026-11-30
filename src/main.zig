@@ -20,6 +20,7 @@ pub const client = @import("client/root.zig");
 pub const extensions = @import("extensions/root.zig");
 pub const images = @import("images/root.zig");
 pub const agents = @import("agents/root.zig");
+pub const egress = @import("egress/root.zig");
 pub const cli = @import("cli/root.zig");
 pub const build_options = @import("build_options");
 
@@ -38,6 +39,11 @@ fn viaClient(comptime method: protocol.Method) CmdFn {
     }.run;
 }
 
+/// `config set` writes the file, then reloads a running daemon.
+fn configSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+    return config.cmdSetWith(ctx, args, client.reloadAfterSet);
+}
+
 pub const routes = [_]Route{
     .{ .name = "daemon", .run = daemon.cmd },
     .{ .name = "spawn", .run = viaClient(.spawn) },
@@ -54,7 +60,7 @@ pub const routes = [_]Route{
     .{ .name = "list", .run = viaClient(.list) },
     .{ .name = "status", .run = viaClient(.status) },
     .{ .name = "config get", .run = config.cmdGet },
-    .{ .name = "config set", .run = config.cmdSet },
+    .{ .name = "config set", .run = configSet },
     .{ .name = "config init", .run = config.cmdInit },
     .{ .name = "config reload", .run = viaClient(.config_reload) },
     .{ .name = "image", .run = images.cmd },

@@ -67,7 +67,9 @@ compression = "lz4"
 lazy_restore = true
 
 [security]
-network = "deny"
+network = "deny"        # "deny", "allow" (full rung: egress proxy) or "host" (legacy, not isolated)
+egress_allow = []       # network = "allow": hosts the proxy may reach; [] = any public host
+egress_max_connections = 512   # proxied connections open at once, all instances
 privileged = false
 ```
 
@@ -78,12 +80,14 @@ decimal (`"512MB"` is 512×1000² bytes), as in cgroup `memory.max`.
 Settings can be edited while Sail runs. Existing workloads are reconciled safely, with no full restart:
 
 ```sh
-sail config set host.memory 6GiB
-sail config set host.cpu 3
-sail config set runtime.max_instances 1000
-sail config set instance.memory_max 4GiB
-sail config reload
+pelican config set host.memory=6GiB host.cpu=3 instance.memory_max=4GiB   # checks, writes, reloads
+pelican config reload                                                       # after a hand edit
 ```
+
+A reload says `config reloaded` only when every changed setting is live;
+otherwise it names each one that is not (a cgroup controller not delegated,
+or a setting read only at startup) and exits non-zero. INSTALL.md lists what
+each setting does on reload.
 
 ## 3. Global elastic memory governor
 
@@ -314,11 +318,15 @@ One project, one Zig codebase, one distributed binary that can launch its own wo
 - **Isolated:** each instance has its own filesystem, memory, processes and permissions.
 - **Standalone:** no Docker, KVM, Firecracker, Redis or Kubernetes required.
 
+**Network on the full rung:** every instance has its own net namespace (loopback up), except with the legacy `security.network = "host"`. With `"allow"` the daemon (src/egress) runs a per-instance proxy. Its listener is made in the launch's pre-start step, after the child's namespaces exist and before the program is released: a forked helper setns()es into the child's net namespace (and, when not root, its user namespace first), brings loopback up, binds `127.0.0.1:3128` and passes the listening socket back over SCM_RIGHTS, so the daemon's own threads never change namespace and the program can never run without (or ahead of) its proxy. One acceptor thread per instance and one thread per connection (at most 64 per instance and `security.egress_max_connections` per daemon, default 512; past either: 503; EMFILE/ENFILE on accept backs off 100 ms) parse an HTTP `CONNECT` head (8 KiB, 100 lines, 10 s deadline; absolute-URI `http://` is refused with 405, as forwarding it would need Host rewriting and per-request framing), check the host against `security.egress_allow`, resolve it with a small built-in resolver (/etc/hosts, then A + AAAA over UDP to the resolv.conf servers, 5 s total, at most 16 addresses kept, no search domains, no TCP fallback), drop special addresses (loopback, link-local/metadata, RFC 1918, CGNAT, ULA, multicast, and the host's own interface addresses from a netlink RTM_GETADDR dump cached 5 s; any lookup failure counts as a host address) unless an exact entry names the host, connect, and relay with a per-direction token bucket (`host.network_bandwidth`, also charged for tunnel bytes sent with the head; any nonzero rate is at least 1 B/s). Every wait (head read, DNS, connect, write, relay, rate limit) polls one eventfd and has a deadline, so hibernate, destroy and exit stop the proxy, join its threads and close its fds in bounded time before the instance is untracked. The instance env gets `HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) and `NO_PROXY`. Re-adopt after a daemon crash checks each full-rung instance's net namespace against the config: in the host namespace while `network` is not `"host"` it is refused (killed; resume starts it isolated); in its own namespace with `"allow"` the proxy is started again the same way.
+
 **Network on the light rung:** with `security.network = "deny"` the instance gets its own net namespace (loopback only) and, on Landlock ABI 4+, TCP bind and connect are denied as well. With `"allow"` it shares the host net namespace and Landlock leaves TCP alone, so agents reach LLM APIs and can bind dev servers; this includes services listening on the host's 127.0.0.1.
 
 **Unix sockets:** every rung that installs seccomp (full and light, whatever the network policy) fails `socket(AF_UNIX)` with EPERM; `socketpair(AF_UNIX)` stream/seqpacket still works because it is connected at birth and names no address. Why: Landlock ABI 4 limits file opens but does not mediate `connect()` on a pathname unix socket, and the light rung has no mount namespace, so an instance could otherwise reach the operator's systemd user bus (`/run/user/<uid>/bus`) and run commands outside the sandbox via `StartTransientUnit`; any instance in the host network namespace would also reach host abstract sockets. An AF_UNIX socket passed as stdio is refused (SCM_RIGHTS could hand in a host socket) and every other inherited fd is closed at exec. The only opt-in is the isolation `Spec.allow_unix` flag, off by default and not exposed in config. `limits_only` installs no seccomp and is not a boundary.
 
 **Cross-process access:** the same seccomp rungs deny `ptrace`, `pidfd_getfd`, `process_vm_readv` and `process_vm_writev` with EPERM, even between processes of one instance (the light rung has no pid namespace guarantee against the operator's other same-uid processes), so debuggers and tracers such as gdb and strace do not work inside instances in alpha.
+
+**Instance identity (full rung, root daemon):** each instance gets its own host uid/gid from a reserved range (`security.uid_range = "<start>:<count>"`, else the `pelican` entry of `/etc/subuid` and `/etc/subgid`; gid = the same slot of the gid range). That uid is the target of its `uid_map`/`gid_map` (`0 <uid> 1`) and the owner of its user namespace; no account, group or other user's subordinate range may overlap the range (the daemon refuses full launches otherwise), and light and limits_only never run as a pool id (light runs as `security.sandbox_user`, which must lie outside it). Why the owner matters: the owner holds every capability in the namespace (`setns`, `ptrace`, signals), and the kernel charges the namespace's ucounts (inotify instances and watches, nested user namespaces, mqueue bytes) up the chain to it. Created by the root daemon as before, every instance was charged to host root; owned by one shared sandbox uid, any process running as that uid could enter every instance. The slot is chosen at spawn (first slot no launch record holds; the last slot is reserved for the startup probe), written into the launch record before the program runs, reused by re-adopt, `write` (fchown), hibernate/resume, and freed on destroy; the free set is rebuilt from the records at startup, so a crash never hands out a held id. Mechanism: only the launching thread's effective ids switch for the `clone3` (per-thread credentials; `SECBIT_NO_SETUID_FIXUP` keeps its caps for `CLONE_INTO_CGROUP`; real, saved and filesystem ids stay 0, so the child re-checks its host paths as before), then the thread is root again, dumpable and with its parent-death signal restored, and writes the maps. Each instance's own namespace also caps nested user namespaces at 64 (`/proc/sys/user/max_user_namespaces`, written as root in the namespace before the caps are dropped): its agents' bubblewrap sandboxes fit, and since the instance's uid is its own, the per-user limits above it (`user.max_user_namespaces`, `fs.inotify.*` on the host) are a budget no other instance shares. Without a range the daemon falls back to the shared `security.sandbox_user` with a startup warning; instances whose launch record names that shared uid (spawned before the range was set) keep it until destroyed and spawned again.
 
 **Isolation limit:** without hardware virtualization or a separate userspace kernel, the first version shares the host Linux kernel. It must never be advertised as microVM-grade or hardware isolation.
 

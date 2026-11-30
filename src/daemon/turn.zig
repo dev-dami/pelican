@@ -23,6 +23,7 @@ const fsx = @import("fsx.zig");
 const hostexec = @import("hostexec.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
+const egress = @import("../egress/root.zig");
 const Modules = modules.Modules;
 
 /// Instances with a turn running now (names owned by their Turn).
@@ -37,6 +38,14 @@ pub const stderr_tail: usize = 4096;
 /// Where the CLI binary and the agent home appear on the full rung.
 pub const full_bin_dir = "opt/pelican/agents";
 pub const full_home = "home/agent";
+/// Every turn's env besides the adapter's (a2-image `builder.agent_env`).
+pub const agent_env = [_][]const u8{
+    "LANG=C.UTF-8",
+    "LC_ALL=C.UTF-8",
+    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+    "SSL_CERT_DIR=/etc/ssl/certs",
+    "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",
+};
 
 // ---- agent meta (instance meta) --------------------------------------------
 
@@ -240,12 +249,15 @@ fn realPath(a: std.mem.Allocator, path: []const u8) ![]const u8 {
     return a.dupe(u8, out[0..n]);
 }
 
-/// Codex's vendored package dir (`<triple>/` holding `bin/codex`,
-/// `bin/codex-code-mode-host`, `codex-path/rg`, `codex-resources/`): codex
-/// finds its helpers relative to its own path, so the whole dir is bound.
-/// null = bind the binary alone (claude: one self-contained ELF).
+/// The dir bound read-only at /opt/pelican/agents/<kind> on the full rung.
+/// Claude: the binary's own dir (`~/.local/share/claude/versions`; the
+/// binary is one self-contained ELF, exec'd as .../claude/<version>).
+/// Codex: its vendored package dir (`<triple>/` holding `bin/codex`,
+/// `bin/codex-code-mode-host`, `codex-path/rg`, `codex-resources/`), since
+/// codex finds its helpers relative to its own path. null = bind the
+/// binary's dir (a codex binary outside the npm layout).
 pub fn packageRoot(a: std.mem.Allocator, kind: agents.Kind, real_bin: []const u8) ?[]const u8 {
-    if (kind != .codex) return null;
+    if (kind != .codex) return std.fs.path.dirname(real_bin);
     const bin_dir = std.fs.path.dirname(real_bin) orelse return null;
     if (!std.mem.eql(u8, std.fs.path.basename(bin_dir), "bin")) return null;
     const root = std.fs.path.dirname(bin_dir) orelse return null;
@@ -384,7 +396,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         else => "",
     };
 
-    const ids = m.launchIdentity();
+    // The ids this instance runs as (root + full: its own pool uid), on
+    // record before anything is handed to them, as a launch does.
+    m.refreshLaunchRecord(a, name, m.specs.get(name) orelse .{}) catch |e| return be.fromError(H, a, "store", "launch record", e);
+    const ids = m.instanceIds(name) catch |e| return be.fromError(H, a, "isolation", "instance ids", e);
     const home_fd = openHome(m, name, ids.uid, ids.gid) catch |e| return be.fromError(H, a, "agent", "prepare agent home", e);
     defer fsx.closeFd(home_fd);
     const inst_dir = std.fmt.allocPrint(a, "{s}/instances/{s}", .{ m.st.abs_dir, name }) catch return be.fail(H, protocol.code.internal, "out of memory");
@@ -394,7 +409,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // Full rung: what is bound at /opt/pelican/agents/<kind> (the binary,
     // or codex's package dir) and the binary's path inside.
     const full_dst = std.fmt.allocPrint(a, "/" ++ full_bin_dir ++ "/{s}", .{@tagName(kind)}) catch return be.fail(H, protocol.code.internal, "out of memory");
-    const full_bin = if (pkg) |r| std.fmt.allocPrint(a, "{s}{s}", .{ full_dst, real_bin[r.len..] }) catch return be.fail(H, protocol.code.internal, "out of memory") else full_dst;
+    const root_dir = pkg orelse (std.fs.path.dirname(real_bin) orelse "/");
+    const full_bin = std.fmt.allocPrint(a, "{s}{s}", .{ full_dst, real_bin[root_dir.len..] }) catch return be.fail(H, protocol.code.internal, "out of memory");
     const paths: agents.Paths = if (rung == .full) .{ .bin = full_bin, .home = "/" ++ full_home } else .{ .bin = real_bin, .home = host_home };
     const base_url = switch (kind) {
         .claude => m.cfg.agents.claude_base_url,
@@ -419,13 +435,16 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
 
     var env: std.ArrayList([]const u8) = .empty;
     // codex's bundled tools (rg) come first on PATH, as its npm wrapper does.
-    const path_env = if (pkg) |r|
-        std.fmt.allocPrint(a, "PATH={s}/codex-path:{s}", .{ if (rung == .full) full_dst else r, modules.default_path["PATH=".len..] }) catch return be.fail(H, protocol.code.internal, "out of memory")
-    else
-        modules.default_path;
+    const path_env = if (kind == .codex and pkg != null) blk: {
+        const r = pkg.?;
+        break :blk
+        std.fmt.allocPrint(a, "PATH={s}/codex-path:{s}", .{ if (rung == .full) full_dst else r, modules.default_path["PATH=".len..] }) catch return be.fail(H, protocol.code.internal, "out of memory");
+    } else modules.default_path;
     env.append(a, path_env) catch return be.fail(H, protocol.code.internal, "out of memory");
     for (plan.env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e.name, e.value }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
     env.append(a, std.fmt.allocPrint(a, "PELICAN_INSTANCE={s}", .{name}) catch "PELICAN_INSTANCE=") catch {};
+    // /etc/profile is not read (no login shell): locale and CA bundle here.
+    env.appendSlice(a, &agent_env) catch {};
     if (rung != .full) env.append(a, std.fmt.allocPrint(a, "TMPDIR={s}/tmp", .{inst_dir}) catch "TMPDIR=/tmp") catch {};
 
     var extra: modules.LaunchExtra = .{ .stdout = .pipe, .stderr = .pipe };
@@ -433,11 +452,11 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     defer images.closeBinds(bin_binds);
     if (rung == .full) {
         var failed: []const u8 = "";
-        const src = pkg orelse real_bin;
-        bin_binds = images.store.openBinds(a, &.{.{ .src = src, .dst = full_dst, .file = pkg == null }}, &failed) catch |e|
+        const src = root_dir;
+        bin_binds = images.store.openBinds(a, &.{.{ .src = src, .dst = full_dst }}, &failed) catch |e|
             return failMsg(a, protocol.code.permission_denied, "{s} binary {s}: cannot bind it read-only into the instance ({s}); every directory on its path must be root-owned and not group/other-writable", .{ @tagName(kind), src, @errorName(e) });
         const binds = a.alloc(isolation.Bind, 2) catch return be.fail(H, protocol.code.internal, "out of memory");
-        binds[0] = .{ .src = src, .src_fd = bin_binds[0].src_fd, .dst = full_dst[1..], .file = pkg == null };
+        binds[0] = .{ .src = src, .src_fd = bin_binds[0].src_fd, .dst = full_dst[1..] };
         binds[1] = .{ .src = host_home, .src_fd = home_fd, .dst = full_home, .writable = true };
         extra.binds = binds;
     } else if (rung == .light) {
@@ -446,9 +465,25 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     }
     const ls: modules.LaunchSpec = .{ .argv = plan.argv, .env = env.items, .cwd = "/workspace" };
     const oom_base = m.oomBase(name);
-    const child = m.launchWith(a, name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, .devnull, extra) catch |e|
+    // Full + network allow: the egress proxy listens in the turn's net
+    // namespace before the CLI runs (as for a program launch).
+    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = false, .egress = m.wantEgress(rung) };
+    if (pg.egress) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = modules.PreGoCtx.run };
+    defer isolation.test_hooks.pre_go = null;
+    const child = m.launchWith(a, name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, .devnull, extra) catch |e| {
+        if (pg.listen_fd >= 0) fsx.closeFd(pg.listen_fd);
+        if (pg.refused) |why| return modules.launchFail(H, a, "turn", why, m.launchDiag());
         return modules.launchFail(H, a, "turn", e, m.launchDiag());
+    };
+    var proxy: ?*egress.Proxy = null;
+    if (pg.listen_fd >= 0) {
+        proxy = m.egressServe(name, pg.listen_fd) catch {
+            m.killTransient(child, name);
+            return failMsg(a, protocol.code.internal, "turn: egress proxy: {s}", .{m.launchDiag()});
+        };
+    }
     if (g == null and !modules.hasPidNs(child)) {
+        if (proxy) |px| px.stop();
         m.killTransient(child, name);
         return be.fail(H, protocol.code.unsupported, "no instance cgroup and no pid namespace: the daemon could not stop what the agent starts");
     }
@@ -467,7 +502,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     isolation.release(child);
     meta.last_active_ms = loop_mod.wallMs();
 
-    const t = Turn.create(m, name, kind, am, secret) catch {
+    const t = Turn.create(m, name, kind, am, secret, proxy) catch {
+        if (proxy) |px| px.stop();
         _ = linux.pidfd_send_signal(h.exec.pidfd, .KILL, null, 0);
         if (g) |grp| cgroup.killAll(grp.*) catch {};
         for ([_]i32{ h.exec.stdout_fd, h.exec.stderr_fd, h.exec.oom_fd, h.kill_fd }) |fd| fsx.closeFd(fd);
@@ -500,10 +536,12 @@ pub const Turn = struct {
     tools: u32 = 0,
     tail: [stderr_tail]u8 = undefined,
     tail_len: usize = 0,
+    /// The turn's egress proxy (full rung, network allow); stopped at the end.
+    proxy: ?*egress.Proxy = null,
 
     const vtable: be.TurnSink.VTable = .{ .stdout = onStdout, .stderr = onStderr, .finish = onFinish };
 
-    fn create(m: *Modules, name: []const u8, kind: agents.Kind, am: Meta, secret: []const u8) !*Turn {
+    fn create(m: *Modules, name: []const u8, kind: agents.Kind, am: Meta, secret: []const u8, proxy: ?*egress.Proxy) !*Turn {
         const t = try m.gpa.create(Turn);
         errdefer m.gpa.destroy(t);
         t.* = .{
@@ -516,6 +554,7 @@ pub const Turn = struct {
             .secret = undefined,
             .owner = m.owners.get(name),
             .started_ms = loop_mod.wallMs(),
+            .proxy = proxy,
         };
         errdefer t.arena.deinit();
         const a = t.arena.allocator();
@@ -538,6 +577,7 @@ pub const Turn = struct {
     }
 
     fn destroy(t: *Turn) void {
+        if (t.proxy) |px| px.stop();
         _ = t.m.turns.map.remove(t.name);
         t.parser.deinit();
         t.arena.deinit();

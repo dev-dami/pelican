@@ -363,6 +363,20 @@ fn becomeRootInNs(p: *const Plan) void {
     check(p, linux.setresuid(0, 0, 0), "setresuid 0 in user namespace");
 }
 
+/// User namespaces a full-rung instance may nest (its agents' own
+/// sandboxes, e.g. bubblewrap, need a few). The kernel checks this limit
+/// in the instance's namespace on top of the per-user one above it (the
+/// owner, the sandbox uid), so one instance cannot use up that shared
+/// budget; the program runs without CAP_SYS_RESOURCE and cannot raise it.
+pub const nested_userns_max = 64;
+
+/// Written as root in the new namespace (the user sysctls are the writer's
+/// own namespace's), after /proc is mounted, before the caps are dropped.
+fn capNestedUserns(p: *const Plan) void {
+    const e = sys.writeFileAt(linux.AT.FDCWD, "/proc/sys/user/max_user_namespaces", std.fmt.comptimePrint("{d}\n", .{nested_userns_max}));
+    if (e != .SUCCESS) fail(p, "cap nested user namespaces (/proc/sys/user/max_user_namespaces)", e);
+}
+
 /// In our own mount namespace: re-open every pinned lower layer by path,
 /// require the pinned dir (device + inode), and put the fresh fd (whose
 /// mount is in this namespace, as overlayfs requires) at the pin's number.
@@ -658,6 +672,7 @@ fn childMain(p: *const Plan) noreturn {
             if (p.userns) becomeRootInNs(p);
             check(p, linux.setsid(), "setsid");
             setupRootfs(p, ws_fd);
+            if (p.userns) capNestedUserns(p);
             if (p.set_hostname) check(p, sys.sethostname(p.hostname), "sethostname");
             if (p.lo_up) {
                 const e = sys.loopbackUp();
@@ -1436,6 +1451,87 @@ const SpawnOpts = struct {
     allow_unix: bool = false,
     /// Run `hooks.pre_go` before "go" (launch only, never enter).
     pre_go: bool = false,
+    /// Root daemon, rung full: the host ids the user namespace is created
+    /// as (its owner), see `NsOwner`.
+    ns_owner: ?NsOwner = null,
+};
+
+/// The kernel charges a user namespace's ucounts (inotify instances and
+/// watches, nested user namespaces, mqueue bytes, ...) up the namespace
+/// chain to its owner: the euid that created it. Created by the root
+/// daemon, every instance would be charged to host root and could exhaust
+/// root's fs.inotify.max_user_instances. So the launching thread creates
+/// the namespace as the sandbox ids. Credentials are per thread (raw
+/// syscalls; nothing broadcasts them to the daemon's other threads) and
+/// SECBIT_NO_SETUID_FIXUP keeps this thread's caps for the clone
+/// (CLONE_INTO_CGROUP). Only the effective ids switch: real, saved and
+/// filesystem ids stay 0, so the child still checks host paths as kuid 0
+/// before it becomes root in its namespace, exactly as when the namespace
+/// was owned by root. `restore` switches back right after clone3. The
+/// child starts with fresh caps in its new namespace either way (full
+/// there, none on the host, default securebits).
+const NsOwner = struct {
+    uid: u32,
+    gid: u32,
+    const no_setuid_fixup: usize = 1 << 2;
+    const keep: u32 = std.math.maxInt(u32);
+
+    /// What the switch changes on the thread (and, for dumpability, on
+    /// the whole process: it lives in the shared mm) that `restore` puts back.
+    const Saved = struct { bits: usize, dumpable: usize, pdeathsig: u32 };
+
+    fn become(o: NsOwner, diag: ?*root.Diag) Error!Saved {
+        const bits = linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0);
+        if (!sys.ok(bits)) return ownerErr(diag, "get securebits", sys.errnoOf(bits));
+        const dumpable = linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
+        if (!sys.ok(dumpable)) return ownerErr(diag, "get dumpable", sys.errnoOf(dumpable));
+        var pdeathsig: u32 = 0;
+        var rc = linux.prctl(@intFromEnum(linux.PR.GET_PDEATHSIG), @intFromPtr(&pdeathsig), 0, 0, 0);
+        if (!sys.ok(rc)) return ownerErr(diag, "get pdeathsig", sys.errnoOf(rc));
+        const saved: Saved = .{ .bits = bits, .dumpable = dumpable, .pdeathsig = pdeathsig };
+        rc = linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), bits | no_setuid_fixup, 0, 0, 0);
+        if (!sys.ok(rc)) return ownerErr(diag, "set securebits", sys.errnoOf(rc));
+        rc = linux.setresgid(keep, o.gid, keep);
+        if (sys.ok(rc)) {
+            rc = linux.setresuid(keep, o.uid, keep);
+            if (sys.ok(rc)) {
+                // Filesystem ids back to 0: the child resolves host paths
+                // as before (repinLowers, openWorkspace) until it becomes
+                // root in its namespace.
+                _ = linux.syscall1(.setfsuid, 0);
+                _ = linux.syscall1(.setfsgid, 0);
+                if (linux.syscall1(.setfsuid, keep) == 0 and linux.syscall1(.setfsgid, keep) == 0) return saved;
+                restore(saved);
+                return ownerErr(diag, "keep filesystem ids 0", .PERM);
+            }
+        }
+        const e = sys.errnoOf(rc);
+        restore(saved);
+        return ownerErr(diag, "switch effective ids", e);
+    }
+
+    /// Back to euid/egid 0 and the old securebits. An id change also makes
+    /// the process non-dumpable (fs.suid_dumpable, usually 0: /proc/<pid>
+    /// files turn root-only, ptrace-based tools break) and clears this
+    /// thread's parent-death signal; both are put back. Cannot fail for a
+    /// thread whose saved ids are 0 and that kept CAP_SETPCAP; if it ever
+    /// did, the daemon must not go on with a half-switched thread.
+    fn restore(s: Saved) void {
+        if (!sys.ok(linux.setresuid(keep, 0, keep)) or
+            !sys.ok(linux.setresgid(keep, 0, keep)) or
+            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), s.bits, 0, 0, 0)) or
+            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), s.dumpable, 0, 0, 0)) or
+            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), s.pdeathsig, 0, 0, 0)))
+        {
+            std.debug.print("pelican: isolation: could not restore root ids after creating a user namespace; exiting\n", .{});
+            linux.exit_group(70);
+        }
+    }
+
+    fn ownerErr(diag: ?*root.Diag, step: []const u8, e: linux.E) Error {
+        diagSet(diag, "isolation: user namespace owner: {s}: {s}", .{ step, @tagName(e) });
+        return error.PermissionDenied;
+    }
 };
 
 /// Clone the child described by `plan` under `pol`, run the handshake, and
@@ -1473,6 +1569,10 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     // Everything blocked across clone; the child resets dispositions and
     // unblocks just before exec.
     const old_mask = sys.blockAll();
+    const owner_saved: ?NsOwner.Saved = if (o.ns_owner) |w| if (ns & linux.CLONE.NEWUSER != 0) (w.become(diag) catch |e| {
+        sys.setMask(&old_mask);
+        return e;
+    }) else null else null;
     while (true) {
         // Plan is copied into the child at clone: decide per attempt.
         plan.net_filter = netFilterFor(o.want_no_net, flags & linux.CLONE.NEWNET != 0, o.allow_unix);
@@ -1496,6 +1596,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
             into_cgroup = cg >= 0;
             continue;
         }
+        if (owner_saved) |b| NsOwner.restore(b);
         sys.setMask(&old_mask);
         if (ns & linux.CLONE.NEWUSER != 0 and (e == .PERM or e == .NOSPC or e == .USERS)) {
             diagSet(diag, "isolation: clone3 with user namespace: {s}; use rung light", .{@tagName(e)});
@@ -1504,6 +1605,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
         diagSet(diag, "isolation: clone3: {s}", .{@tagName(e)});
         return if (e == .AGAIN or e == .NOMEM) error.SystemResources else error.PermissionDenied;
     }
+    if (owner_saved) |b| NsOwner.restore(b);
     sys.setMask(&old_mask);
     const pid: linux.pid_t = @intCast(rc);
     child.pid = pid;
@@ -1682,6 +1784,8 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             .gid = mapText(arena, spec.gid_map, euid, linux.getegid()) catch |e| return mapErr(spec.diag, "gid", e),
         };
         o.pin_ns = true;
+        // Root: the namespace is owned by the id its root maps to.
+        if (euid == 0 and spec.namespaces.user) o.ns_owner = .{ .uid = spec.uid_map.?.outside, .gid = spec.gid_map.?.outside };
     } else if (mode == .limits) {
         if (spec.workspace) |ws| pol.ws_fd = try pin(pol, spec.diag, "workspace", ws);
     } else if (mode == .light) {
@@ -2139,6 +2243,13 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         \\echo x 2>/dev/null >/proc/sys/kernel/core_pattern && echo core=written || echo core=denied
         \\echo h 2>/dev/null >/proc/sysrq-trigger && echo sysrq=written || echo sysrq=denied
         \\$B grep -q 'Groups:.[0-9]' /proc/self/status && echo groups=some || echo groups=none
+        \\echo "userns_max=$($B cat /proc/sys/user/max_user_namespaces)"
+        \\$B unshare -U true && echo nested=ok || echo nested=refused
+        \\i=0; while [ $i -lt 64 ]; do $B unshare -U $B sleep 8 >/dev/null 2>&1 & i=$((i+1)); done
+        \\me=$($B readlink /proc/self/ns/user); live=0; t=0
+        \\while [ $t -lt 50 ]; do live=$(for q in /proc/[0-9]*; do $B readlink $q/ns/user 2>/dev/null; done | $B grep -vxF "$me" |$B sort -u | $B wc -l); [ "$live" -ge 64 ] && break; $B sleep 0.1; t=$((t+1)); done
+        \\echo "nest_live=$live"
+        \\$B unshare -U true 2>/dev/null && echo nest65=ok || echo nest65=refused
     ;
     const r = try runCapture(a, .{
         .rung = .full,
@@ -2155,7 +2266,9 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         "root=bin dev proc tmp workspace \n", "pid=1\n",
         "net=no\n",                           "CapEff:\t0000000000000000\n",
         "core=denied\n",                      "sysrq=denied\n",
-        "groups=none\n",
+        "groups=none\n",                     "userns_max=64\n",
+        "nested=ok\n",                       "nest_live=64\n",
+        "nest65=refused\n",
     };
     for (want) |w| {
         if (std.mem.indexOf(u8, r.out, w) == null) {
@@ -2177,6 +2290,73 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
     }
     // The lower layer is untouched.
     try testing.expectError(error.FileNotFound, cwd.access(testing.io, try j(a, &.{ base, "low/newfile" }), .{}));
+}
+
+/// NS_GET_OWNER_UID: the host uid that created (owns) a user namespace.
+fn nsOwnerUid(pid: linux.pid_t) !u32 {
+    var buf: [48]u8 = undefined;
+    const p = try std.fmt.bufPrintZ(&buf, "/proc/{d}/ns/user", .{pid});
+    const rc = linux.open(p, .{ .CLOEXEC = true }, 0);
+    if (!sys.ok(rc)) return error.OpenNs;
+    const fd: fd_t = @intCast(rc);
+    defer sys.close(fd);
+    var uid: u32 = std.math.maxInt(u32);
+    if (!sys.ok(linux.ioctl(fd, 0xb704, @intFromPtr(&uid)))) return error.Ioctl;
+    return uid;
+}
+
+test "rung full as root: the user namespace is owned by the sandbox uid, so ucounts (inotify, nested userns) never charge host root (real, root)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = (try testRootfs(a)) orelse return error.SkipZigTest;
+    defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
+    const j = std.fs.path.join;
+    // The image layer sits under a root-only dir (like the daemon's image
+    // store): the child re-opens it by path before it becomes root in its
+    // namespace, so its filesystem ids must still be host 0 then.
+    const sec = try j(a, &.{ base, "sec" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, sec);
+    try testing.expect(sys.ok(linux.fchmodat(linux.AT.FDCWD, try a.dupeZ(u8, sec), 0o700)));
+    try testing.expect(sys.ok(linux.renameat(linux.AT.FDCWD, try a.dupeZ(u8, try j(a, &.{ base, "low" })), linux.AT.FDCWD, try a.dupeZ(u8, try j(a, &.{ sec, "low" })))));
+    const low = try j(a, &.{ sec, "low" });
+    const low_fd = switch (sys.pinDir(try a.dupeZ(u8, low))) {
+        .fd => |x| x,
+        .err => return error.SkipZigTest,
+    };
+    defer sys.close(low_fd);
+    try testing.expect(sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.USR2), 0, 0, 0)));
+    var d: root.Diag = .{};
+    const c = launch(a, .{
+        .rung = .full,
+        .rootfs = .{ .lower = &.{low}, .lower_fds = &.{low_fd}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
+        .uid_map = test_map,
+        .gid_map = test_map,
+        .stdout = .pipe,
+        .diag = &d,
+        .argv = &.{ "/bin/busybox", "sh", "-c", "echo up; exec /bin/busybox sleep 30" },
+    }) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    defer root.release(c);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3), sys.readAll(c.stdout.?, buf[0..3]));
+    const owner = nsOwnerUid(c.pid);
+    _ = linux.pidfd_send_signal(c.pidfd, .KILL, null, 0);
+    _ = root.wait(c) catch {};
+    try testing.expectEqual(test_sandbox_id, try owner);
+    // The launching thread is root again, with its caps and securebits.
+    const ids = sys.ids();
+    for (ids.uid ++ ids.gid) |x| try testing.expectEqual(@as(u32, 0), x);
+    try testing.expectEqual(@as(usize, 0), linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0));
+    // The id round trip must not leave the daemon non-dumpable (its
+    // /proc/<pid> files root-only for every reader) or drop pdeathsig.
+    try testing.expectEqual(@as(usize, 1), linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0));
+    var sig: u32 = 0;
+    _ = linux.prctl(@intFromEnum(linux.PR.GET_PDEATHSIG), @intFromPtr(&sig), 0, 0, 0);
+    try testing.expect(sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), 0, 0, 0, 0)));
+    try testing.expectEqual(@as(u32, @intFromEnum(linux.SIG.USR2)), sig);
 }
 
 test "rung full as root without a sandbox map is refused, never host root (real, root)" {

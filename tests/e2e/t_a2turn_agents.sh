@@ -140,7 +140,9 @@ memory_default = "256MiB"
 memory_max = "256MiB"
 
 [security]
-network = "allow"
+# The mock listens on host loopback: full rung needs the shared host netns
+# ("host"; "allow" goes through the egress proxy, which refuses loopback).
+network = "$([[ $is_root -eq 1 ]] && echo host || echo allow)"
 $([[ $is_root -eq 1 ]] && echo "sandbox_user = \"$sb\"")
 
 [agents]
