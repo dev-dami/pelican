@@ -3431,6 +3431,10 @@ pub const Modules = struct {
         self.holdEvents();
         defer self.releaseEvents();
         self.reap(a);
+        // Group commit: flush records buffered past the sync interval even
+        // when no further append comes (an emitted event must not wait in
+        // RAM for the next one); a blocked journal retries here too.
+        self.st.j.tick() catch {};
         self.sampleActivity(a, loop_mod.wallMs());
         self.storageTick(a);
         const snap = self.snapshot(a, null) catch return;

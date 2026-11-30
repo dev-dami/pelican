@@ -412,3 +412,52 @@ against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and
 random input, deep nesting. `tests/e2e/t_a2_agent_live.sh` runs both CLIs with
 the module's exact argv/env/files (first turn + resume) against
 `tests/e2e/a2_agent_mock.js`, as root and as a temp non-root user.
+
+## 13. Store: journal durability
+
+The journal (`<data dir>/journal/`, `src/store/journal.zig`) is append-only:
+checksummed frames in segments named by `MANIFEST`, group-committed (one
+write + one fsync per batch). A batch is acknowledged only after its data
+fsync **and** the fsync of a `COMMIT` slot naming the new durable length.
+
+**COMMIT rule.** `COMMIT` holds two checksummed slots (counter, segment,
+offset) in separate 4 KiB blocks; counter n goes to slot n % 2, so a crash
+can tear at most the slot being written. Recovery takes the valid slot with
+the highest counter:
+
+- Both slots valid with adjacent counters (or a never-written peer):
+  the boundary is *certain*. Everything past it in the newest segment was
+  never acknowledged and is cut off, whatever it holds (complete frames, a
+  torn tail, garbage). Never fatal, never accepted.
+- Newest slot damaged, an older one valid: the frames past the older
+  boundary were fsynced before the damaged slot was written, so they are
+  kept and resealed with a fresh slot. A bad frame there fails closed
+  (`journal corrupt`): no crash produces it, only damage.
+- Always `journal corrupt`: a bad frame inside the boundary or in an older
+  segment, a segment shorter than its boundary, a boundary inside a frame.
+
+`src/store/journal_b3_test.zig` crashes at every write/fsync step of
+append + commit + rotation + an ENOSPC retry, with unsynced data lost,
+torn or kept and the pending slot kept, zeroed or torn, and checks that
+open always succeeds with exactly the acknowledged records (plus the one
+fully fsynced batch whose slot was in flight).
+
+**Full disk.** A new `COMMIT` is written whole (both slots and the zeros
+between) before `MANIFEST` exists, so later commits only overwrite
+allocated blocks; open writes nothing unless it must reseal a damaged slot
+(older journals get their missing block allocated with `fallocate` where
+space allows). Out of space at a segment write or fsync, the segment is cut
+back (durably) to its last acknowledged length and the batch stays in
+memory; at a COMMIT write the slot stays owed. Either way the journal is
+`blocked`, never half-applied, and the next change retries, so freeing
+space resumes writes without a restart. Other fsync errors make it
+read-only until reopened.
+
+**Seq floor.** `<data dir>/journal.seq` (outside `journal/`, written
+tmp + fsync + rename) holds a floor above every seq handed out, moved ahead
+65,536 at a time. A journal created where none exists (first start, or the
+old one moved aside after `journal corrupt`) starts its seqs at that floor,
+so event seqs never go back. Seqs taken while the journal is blocked come
+from the same counter and are never handed out again by that process; an
+intact journal resumes from its own records on restart (no jump), so a seq
+taken while blocked and never journaled can repeat after a restart.

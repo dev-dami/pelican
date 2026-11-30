@@ -24,30 +24,45 @@
 //! and slot 1 at byte 4096 (separate blocks), counter n in slot n % 2,
 //! written alternately; recovery uses the valid slot with the highest
 //! counter, so a write torn by a crash leaves the previous (still durable)
-//! boundary. That boundary is *certain* only when the other slot holds the
-//! adjacent counter (or was never written); if the newest slot is damaged
-//! only an older one survives, and it may lag acknowledged frames, so it
-//! never authorizes cutting a tail (see `MarkerState`). Open rewrites both
-//! slots. A legacy single "PJC1" record is read as counter 0 in slot 0; the
-//! older layout (slot 1 at byte 32) is read while the file is shorter than
-//! 4 KiB. The boundary is never
-//! ahead of the data: it is written only after the data fsync, and open
-//! fsyncs the recovered segment before it records the scanned length. A
-//! failed marker write turns the journal read-only: that batch is durable
-//! but `sync` reports the error, so it is never acknowledged.
+//! boundary. That boundary is *certain* when the other slot holds the
+//! adjacent counter (or was never written), *ambiguous* when only an older
+//! slot survives a damaged newest one (see `MarkerState`). A new COMMIT is
+//! written whole (both slots, counters 1 and 2, and the zeros between)
+//! before MANIFEST exists, so later commits only overwrite allocated blocks
+//! and a disk that fills up never fails a COMMIT write for want of a block;
+//! older files get their blocks allocated (`fallocate`, keep size) on open
+//! where space allows. A legacy single "PJC1" record is read as counter 0
+//! in slot 0; the older layout (slot 1 at byte 32) is read while the file
+//! is shorter than 4 KiB. The boundary is never ahead of the data: it is
+//! written only after the data fsync.
 //!
-//! Recovery: a bad frame in a non-final segment, a bad frame inside the
-//! committed boundary of the newest segment, a newest segment shorter than
-//! its boundary, a COMMIT naming a segment newer than MANIFEST, or a bad
-//! frame followed by any valid frame is `error.Corrupt` (segment + offset in
-//! the diag). Only a verified incomplete tail past the boundary at the end
-//! of the newest segment (no valid frame after it, within one write batch)
-//! is truncated, and only when the COMMIT boundary is certain: with no valid
-//! slot, or only an older one, a bad tail fails closed (Corrupt) instead of
-//! being cut. Every referenced
-//! segment is verified, and MANIFEST made durable (a dir fsync, never a
-//! rewrite, so a full disk cannot stop an open), before any
-//! unreferenced segment file is deleted.
+//! Recovery rule (b3), for the newest segment:
+//! - certain boundary: everything past it was never acknowledged and is cut
+//!   off whatever it holds (complete frames, a torn tail, garbage); never
+//!   fatal, never accepted. Open writes nothing else.
+//! - ambiguous boundary (or none): complete frames past it are kept (they
+//!   were fsynced before the damaged slot was written), fsynced and sealed
+//!   with fresh slots so the boundary is certain again; a bad tail fails
+//!   closed (Corrupt): no crash leaves that state, only damage.
+//! Always Corrupt (segment + offset in the diag): a bad frame in a
+//! non-final segment or inside the boundary, a segment shorter than its
+//! boundary, a boundary inside a frame, a COMMIT naming a segment newer than
+//! MANIFEST. Every referenced segment is verified, and MANIFEST made durable
+//! (a dir fsync, never a rewrite, so a full disk cannot stop an open),
+//! before any unreferenced segment file is deleted.
+//!
+//! Out of space (write, segment fsync or COMMIT write): the journal is
+//! `blocked`, never half-applied. A failed segment write or out-of-space
+//! fsync is cut back (setLength + fsync) to the durable length and the batch
+//! stays buffered; a failed COMMIT write leaves the slot owed
+//! (`marker_owed`). The next `sync` or append retries, so freeing space
+//! resumes writes without a restart. Any other fsync or COMMIT failure makes
+//! the journal read-only until reopened.
+//!
+//! Seq floor: `<data_dir>/journal.seq` (outside `journal/`) holds a value
+//! above every seq handed out, moved `seq_reserve` ahead at a time. A
+//! journal created where none exists (first start, or the old one moved
+//! aside) starts at it, so seqs never go back.
 //!
 //! MANIFEST publication has three outcomes (`Commit`): committed;
 //! not_committed (failed before the rename: the old MANIFEST stands, the new
