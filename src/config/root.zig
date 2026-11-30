@@ -13,6 +13,7 @@ const platform = @import("../platform/root.zig");
 pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
 const edit = @import("edit.zig");
+const cli_help = @import("../cli/root.zig").help;
 
 const KiB: u64 = 1024;
 const MiB: u64 = 1024 * KiB;
@@ -1000,6 +1001,57 @@ fn printWarnings(err: *std.Io.Writer, path: []const u8, d: Diag) !void {
     for (d.warnings) |w| try err.print("pelican: warning: {s}:{s}\n", .{ path, w });
 }
 
+/// Env vars that mark a root process started for another user (sudo,
+/// doas, pkexec). Such a caller may be narrowly delegated `config set`; it
+/// must not steer the write elsewhere with PELICAN_CONFIG(_DIR).
+const elevation_vars = [_][]const u8{ "SUDO_UID", "SUDO_USER", "DOAS_USER", "PKEXEC_UID" };
+
+/// True when an elevated write must ignore the config env overrides: euid
+/// 0, started via sudo/doas/pkexec, and an override is set.
+pub fn elevatedEnvIgnored(env: *const std.process.Environ.Map, euid: u32) bool {
+    if (euid != 0) return false;
+    const elevated = for (elevation_vars) |v| {
+        if (env.get(v) != null) break true;
+    } else false;
+    if (!elevated) return false;
+    for ([_][]const u8{ "PELICAN_CONFIG_DIR", "PELICAN_CONFIG" }) |v| {
+        if (env.get(v)) |x| if (x.len > 0) return true;
+    }
+    return false;
+}
+
+/// The root config path, ignoring PELICAN_CONFIG(_DIR).
+pub const root_config_path = "/etc/pelican/" ++ file_name;
+
+/// Path for a write (set/init): like `pathOrFail`, but an elevated caller's
+/// env overrides are ignored with a note (--config still applies).
+fn writePathOrFail(ctx: *Ctx, arena: std.mem.Allocator, a: Args, cmd: []const u8) !?[]const u8 {
+    if (a.config == null and elevatedEnvIgnored(ctx.env, std.os.linux.geteuid())) {
+        try ctx.err.print("pelican: config {s}: note: running elevated (sudo/doas/pkexec): ignoring PELICAN_CONFIG_DIR/PELICAN_CONFIG; writing {s} (use --config PATH to choose)\n", .{ cmd, root_config_path });
+        return root_config_path;
+    }
+    return pathOrFail(ctx, arena, a, cmd);
+}
+
+/// `init --force` replaces only a file named pelican.toml that loads as a
+/// trusted config file (or a missing one).
+fn forceReplaceRefusal(arena: std.mem.Allocator, io: std.Io, path: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, std.fs.path.basename(path), file_name))
+        return "--force only replaces a file named " ++ file_name;
+    var d: Diag = .{};
+    _ = loadFile(arena, io, path, &d) catch |e| switch (e) {
+        error.UntrustedConfig => return "the existing file is not trusted (owner, mode or a symlink on its path); remove it by hand",
+        else => {},
+    };
+    return null;
+}
+
+/// Usage line from the shared help table (`pelican help config <sub>`).
+fn usageOf(comptime sub: []const u8) []const u8 {
+    const c = cli_help.find(&.{ "config", sub }) orelse return "pelican help config";
+    return c.usage;
+}
+
 fn pathOrFail(ctx: *Ctx, arena: std.mem.Allocator, a: Args, cmd: []const u8) !?[]const u8 {
     return resolvePath(arena, ctx.env, a.config) catch |e| switch (e) {
         error.NoHome => {
@@ -1018,7 +1070,7 @@ pub fn cmdGet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const arena = arena_state.allocator();
     const a = try parseArgs(arena, args, ctx.err, "get") orelse return exit.usage;
     if (a.pos.len > 1) {
-        try ctx.err.writeAll("usage: pelican config get [--config PATH] [<key>]\n");
+        try ctx.err.print("usage: pelican {s}\n", .{usageOf("get")});
         return exit.usage;
     }
     const path = try pathOrFail(ctx, arena, a, "get") orelse return exit.failure;
@@ -1056,12 +1108,12 @@ pub fn cmdSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const arena = arena_state.allocator();
     const a = try parseArgs(arena, args, ctx.err, "set") orelse return exit.usage;
     if (a.pos.len != 2) {
-        try ctx.err.writeAll("usage: pelican config set [--config PATH] <key> <value>\n");
+        try ctx.err.print("usage: pelican {s}\n", .{usageOf("set")});
         return exit.usage;
     }
     const key = a.pos[0];
     const value = a.pos[1];
-    const path = try pathOrFail(ctx, arena, a, "set") orelse return exit.failure;
+    const path = try writePathOrFail(ctx, arena, a, "set") orelse return exit.failure;
     var f: safefile.Fail = .{};
     var tg = openConfig(arena, path, &f) catch |e| return fileFail(ctx, "set", path, e, f);
     defer tg.close();
@@ -1141,10 +1193,10 @@ pub fn cmdInit(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const arena = arena_state.allocator();
     const a = try parseArgs(arena, args, ctx.err, "init") orelse return exit.usage;
     if (a.pos.len != 0) {
-        try ctx.err.writeAll("usage: pelican config init [--config PATH] [--force]\n");
+        try ctx.err.print("usage: pelican {s}\n", .{usageOf("init")});
         return exit.usage;
     }
-    const path = try pathOrFail(ctx, arena, a, "init") orelse return exit.failure;
+    const path = try writePathOrFail(ctx, arena, a, "init") orelse return exit.failure;
     var f: safefile.Fail = .{};
     var tg = openConfig(arena, path, &f) catch |e| return fileFail(ctx, "init", path, e, f);
     defer tg.close();
@@ -1153,6 +1205,10 @@ pub fn cmdInit(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         try ctx.err.print("pelican: config init: {s} already exists (use --force to overwrite)\n", .{path});
         return exit.failure;
     }
+    if (a.force and tg.exists()) if (forceReplaceRefusal(arena, ctx.io, path)) |why| {
+        try ctx.err.print("pelican: config init: refusing to replace {s}: {s}\n", .{ path, why });
+        return exit.failure;
+    };
     tg.write(arena, default_template, &f) catch |e| return fileFail(ctx, "init", path, e, f);
     try ctx.out.print("{s}\n", .{path});
     return exit.ok;

@@ -41,6 +41,21 @@ grep -q '^cpu = 1.5$' "$envd/pelican.toml" || fail "PELICAN_CONFIG_DIR set did n
 rm -f "$envd/pelican.toml"
 PELICAN_CONFIG_DIR="$envd" "$P" config init >/dev/null || fail "init with PELICAN_CONFIG_DIR"
 [[ -s "$envd/pelican.toml" ]] || fail "PELICAN_CONFIG_DIR init did not write there"
+# Elevated (sudo) root: the env overrides are ignored with a note. Checked
+# without writing: init without --force on the existing live file refuses.
+if [[ $(id -u) -eq 0 && -f /etc/pelican/pelican.toml ]]; then
+  rm -f "$envd/pelican.toml"
+  out="$(SUDO_USER=nobody PELICAN_CONFIG_DIR="$envd" "$P" config init 2>&1)" && fail "elevated init over the live file succeeded"
+  [[ "$out" == *"ignoring PELICAN_CONFIG_DIR/PELICAN_CONFIG"* ]] || fail "elevated note missing: $out"
+  [[ "$out" == *"/etc/pelican/pelican.toml already exists"* ]] || fail "elevated init did not target /etc/pelican: $out"
+  [[ ! -e "$envd/pelican.toml" ]] || fail "elevated init followed PELICAN_CONFIG_DIR"
+else
+  echo "note: elevated-env check skipped (needs root and an existing /etc/pelican/pelican.toml)"
+fi
+# init --force replaces only a file named pelican.toml.
+echo 'keep = 1' >"$tmp/other.toml"
+"$P" config init --config "$tmp/other.toml" --force 2>/dev/null && fail "init --force replaced other.toml"
+[[ "$(cat "$tmp/other.toml")" == "keep = 1" ]] || fail "other.toml changed"
 for f in "${!sum_before[@]}"; do
   now="absent"; [[ -e "$f" ]] && now="$(sha256sum "$f")"
   [[ "$now" == "${sum_before[$f]}" ]] || fail "PELICAN_CONFIG_DIR run changed $f"

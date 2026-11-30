@@ -804,6 +804,45 @@ test "resolvePath: override, rootless XDG" {
     if (std.os.linux.geteuid() == 0) try t.expectEqualStrings("/etc/pelican/pelican.toml", p);
 }
 
+test "elevated (sudo/doas/pkexec) root writes ignore PELICAN_CONFIG(_DIR); real root and users keep them" {
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PELICAN_CONFIG_DIR", "/etc/other");
+    try t.expect(!c.elevatedEnvIgnored(&env, 0)); // real root session
+    for ([_][]const u8{ "SUDO_UID", "SUDO_USER", "DOAS_USER", "PKEXEC_UID" }) |v| {
+        var e2 = std.process.Environ.Map.init(t.allocator);
+        defer e2.deinit();
+        try e2.put(v, "1000");
+        try t.expect(!c.elevatedEnvIgnored(&e2, 0)); // no override set: nothing to ignore
+        try e2.put("PELICAN_CONFIG", "/etc/other/x.toml");
+        try t.expect(c.elevatedEnvIgnored(&e2, 0));
+        try t.expect(!c.elevatedEnvIgnored(&e2, 1000)); // not root: env is the caller's own
+    }
+    try t.expectEqualStrings("/etc/pelican/pelican.toml", c.root_config_path);
+}
+
+test "init --force refuses a file not named pelican.toml" {
+    var f = Fx.init();
+    defer f.deinit();
+    const io = t.io;
+    const dir = try std.fmt.allocPrint(f.a(), "/tmp/pelican-c1-force-{d}", .{std.os.linux.getpid()});
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const other = try std.fmt.allocPrint(f.a(), "{s}/other.toml", .{dir});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = other, .data = "keep = 1\n" });
+    var ob: [512]u8 = undefined;
+    var eb: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var err: std.Io.Writer = .fixed(&eb);
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var ctx = @import("../ctx.zig").testing(&out, &err, &env);
+    try t.expect((try c.cmdInit(&ctx, &.{ "--config", other, "--force" })) != 0);
+    try t.expect(std.mem.indexOf(u8, err.buffered(), "only replaces a file named pelican.toml") != null);
+    const kept = try std.Io.Dir.cwd().readFileAlloc(io, other, f.a(), .limited(64));
+    try t.expectEqualStrings("keep = 1\n", kept);
+}
+
 test "resolvePath follows PELICAN_CONFIG_DIR like the daemon; --config still wins" {
     var f = Fx.init();
     defer f.deinit();
