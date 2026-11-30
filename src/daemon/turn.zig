@@ -240,6 +240,21 @@ fn realPath(a: std.mem.Allocator, path: []const u8) ![]const u8 {
     return a.dupe(u8, out[0..n]);
 }
 
+/// Codex's vendored package dir (`<triple>/` holding `bin/codex`,
+/// `bin/codex-code-mode-host`, `codex-path/rg`, `codex-resources/`): codex
+/// finds its helpers relative to its own path, so the whole dir is bound.
+/// null = bind the binary alone (claude: one self-contained ELF).
+pub fn packageRoot(a: std.mem.Allocator, kind: agents.Kind, real_bin: []const u8) ?[]const u8 {
+    if (kind != .codex) return null;
+    const bin_dir = std.fs.path.dirname(real_bin) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(bin_dir), "bin")) return null;
+    const root = std.fs.path.dirname(bin_dir) orelse return null;
+    if (root.len <= 1) return null;
+    const marker = std.fmt.allocPrintSentinel(a, "{s}/codex-package.json", .{root}, 0) catch return null;
+    if (linux.errno(linux.faccessat(linux.AT.FDCWD, marker, linux.R_OK, 0)) != .SUCCESS) return null;
+    return root;
+}
+
 /// Starts with "#!" (a wrapper script, not the native CLI).
 fn isScript(path: []const u8) bool {
     var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -375,10 +390,12 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const inst_dir = std.fmt.allocPrint(a, "{s}/instances/{s}", .{ m.st.abs_dir, name }) catch return be.fail(H, protocol.code.internal, "out of memory");
     const host_home = std.fmt.allocPrint(a, "{s}/agent", .{inst_dir}) catch return be.fail(H, protocol.code.internal, "out of memory");
 
-    const paths: agents.Paths = if (rung == .full) .{
-        .bin = std.fmt.allocPrint(a, "/" ++ full_bin_dir ++ "/{s}", .{@tagName(kind)}) catch return be.fail(H, protocol.code.internal, "out of memory"),
-        .home = "/" ++ full_home,
-    } else .{ .bin = real_bin, .home = host_home };
+    const pkg = packageRoot(a, kind, real_bin);
+    // Full rung: what is bound at /opt/pelican/agents/<kind> (the binary,
+    // or codex's package dir) and the binary's path inside.
+    const full_dst = std.fmt.allocPrint(a, "/" ++ full_bin_dir ++ "/{s}", .{@tagName(kind)}) catch return be.fail(H, protocol.code.internal, "out of memory");
+    const full_bin = if (pkg) |r| std.fmt.allocPrint(a, "{s}{s}", .{ full_dst, real_bin[r.len..] }) catch return be.fail(H, protocol.code.internal, "out of memory") else full_dst;
+    const paths: agents.Paths = if (rung == .full) .{ .bin = full_bin, .home = "/" ++ full_home } else .{ .bin = real_bin, .home = host_home };
     const base_url = switch (kind) {
         .claude => m.cfg.agents.claude_base_url,
         .codex => m.cfg.agents.codex_base_url,
@@ -401,7 +418,12 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
 
     var env: std.ArrayList([]const u8) = .empty;
-    env.append(a, modules.default_path) catch return be.fail(H, protocol.code.internal, "out of memory");
+    // codex's bundled tools (rg) come first on PATH, as its npm wrapper does.
+    const path_env = if (pkg) |r|
+        std.fmt.allocPrint(a, "PATH={s}/codex-path:{s}", .{ if (rung == .full) full_dst else r, modules.default_path["PATH=".len..] }) catch return be.fail(H, protocol.code.internal, "out of memory")
+    else
+        modules.default_path;
+    env.append(a, path_env) catch return be.fail(H, protocol.code.internal, "out of memory");
     for (plan.env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e.name, e.value }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
     env.append(a, std.fmt.allocPrint(a, "PELICAN_INSTANCE={s}", .{name}) catch "PELICAN_INSTANCE=") catch {};
     if (rung != .full) env.append(a, std.fmt.allocPrint(a, "TMPDIR={s}/tmp", .{inst_dir}) catch "TMPDIR=/tmp") catch {};
@@ -411,14 +433,15 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     defer images.closeBinds(bin_binds);
     if (rung == .full) {
         var failed: []const u8 = "";
-        bin_binds = images.store.openBinds(a, &.{.{ .src = real_bin, .dst = paths.bin, .file = true }}, &failed) catch |e|
-            return failMsg(a, protocol.code.permission_denied, "{s} binary {s}: cannot bind it read-only into the instance ({s}); every directory on its path must be root-owned and not group/other-writable", .{ @tagName(kind), real_bin, @errorName(e) });
+        const src = pkg orelse real_bin;
+        bin_binds = images.store.openBinds(a, &.{.{ .src = src, .dst = full_dst, .file = pkg == null }}, &failed) catch |e|
+            return failMsg(a, protocol.code.permission_denied, "{s} binary {s}: cannot bind it read-only into the instance ({s}); every directory on its path must be root-owned and not group/other-writable", .{ @tagName(kind), src, @errorName(e) });
         const binds = a.alloc(isolation.Bind, 2) catch return be.fail(H, protocol.code.internal, "out of memory");
-        binds[0] = .{ .src = real_bin, .src_fd = bin_binds[0].src_fd, .dst = paths.bin[1..], .file = true };
+        binds[0] = .{ .src = src, .src_fd = bin_binds[0].src_fd, .dst = full_dst[1..], .file = pkg == null };
         binds[1] = .{ .src = host_home, .src_fd = home_fd, .dst = full_home, .writable = true };
         extra.binds = binds;
     } else if (rung == .light) {
-        extra.ro_paths = a.dupe([]const u8, &.{real_bin}) catch return be.fail(H, protocol.code.internal, "out of memory");
+        extra.ro_paths = a.dupe([]const u8, &.{pkg orelse real_bin}) catch return be.fail(H, protocol.code.internal, "out of memory");
         extra.rw_paths = a.dupe([]const u8, &.{host_home}) catch return be.fail(H, protocol.code.internal, "out of memory");
     }
     const ls: modules.LaunchSpec = .{ .argv = plan.argv, .env = env.items, .cwd = "/workspace" };
