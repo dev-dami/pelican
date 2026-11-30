@@ -1004,7 +1004,8 @@ pub const default_template =
     \\allow_host_exec = false    # true runs exec on the host when no isolation is available
     \\sandbox_user = "pelican-sandbox"   # account sandboxed commands run as (root mode)
     \\uid_range = ""             # root, full rung: "<start>:<count>" host ids, one per instance
-    \\                           # ("" = the pelican entry in /etc/subuid and /etc/subgid)
+    \\                           # ("" = the pelican entry in /etc/subuid and /etc/subgid;
+    \\                           # the root installer adds one and sets this)
     \\# socket_group = "pelican"   # opt-in: this group may use the daemon socket
     \\#                            # (default: only root and the daemon's own user)
     \\

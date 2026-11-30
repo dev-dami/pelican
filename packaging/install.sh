@@ -53,11 +53,13 @@ Options:
                      if the record shows this script created that very
                      directory (else it is kept); the kept copy of this
                      script; and what the daemon leaves in its run dir
-                     (pelican.lock, .pid, .sock, payloads/). It holds the
+                     (pelican.lock, .pid, .sock, drift.json, payloads/). It holds the
                      daemon's lock while it removes, and stops before
                      removing anything if a daemon holds it. (The
                      pelican-sandbox user goes with any --uninstall, again
-                     only if this script created it.)
+                     only if this script created it. The pelican entry in
+                     /etc/subuid and /etc/subgid goes with --purge, only if
+                     this script added it.)
   --purge-data       --purge, and remove the data dir even if this script did
                      not create it (all instances, images and checkpoints)
   --force            with --uninstall and no install record: remove the
@@ -67,6 +69,8 @@ Options:
 Root:  /usr/local/bin/pelican, /etc/pelican/pelican.toml, /var/lib/pelican,
        /etc/systemd/system/pelican.service, group 'pelican',
        user 'pelican-sandbox' (system, nologin, no home),
+       'pelican:<start>:65536' in /etc/subuid and /etc/subgid (one host id per
+       instance; a free range; only if there is no pelican entry yet),
        /usr/local/share/pelican/install.sh (this script, for --uninstall)
 User:  ~/.local/bin/pelican, $XDG_CONFIG_HOME/pelican/pelican.toml,
        $XDG_DATA_HOME/pelican, ~/.config/systemd/user/pelican.service,
@@ -352,6 +356,13 @@ load_state() {
 				# created it: the one thing that lets --purge rm -rf it.
 				if (ndata++) bad("more than one data_created line")
 				if (val !~ /^[0-9]+:[0-9]+$/ || length(val) > 41) bad("bad data_created " val)
+			} else if (key == "subid_created") {
+				# The pelican:<start>:<count> entry this script added to
+				# subuid and subgid: the one thing that lets --purge remove it.
+				if (nsub++) bad("more than one subid_created line")
+				if (val !~ /^[0-9]+:[0-9]+$/ || length(val) > 21) bad("bad subid_created " val)
+			} else if (key == "subuid_newfile" || key == "subgid_newfile") {
+				if (val != "1") bad("bad " key " " val)
 			} else if (key == "config_sum") {
 				if (val !~ /^[0-9]+-[0-9]+$/) bad("bad config_sum " val)
 			} else if (key == "group_created" || key == "sandbox_user_created") {
@@ -391,6 +402,57 @@ group_id() {
 	_ge=$(getent group "$1" 2>/dev/null) || return 0
 	printf '%s\n' "$_ge" | N="$1" awk -F: 'NR == 1 && $1 == ENVIRON["N"] && $3 ~ /^[0-9]+$/ { print $3; ok = 1 } END { exit !ok }' ||
 		die "cannot parse the group entry for $1: $_ge"
+}
+
+# Subordinate ids (root): the pelican entry in SUBID_ETC/subuid and subgid
+# gives every full-rung instance its own host uid/gid (src/daemon/uidpool.zig).
+# A staged install edits the files under its prefix.
+SUBID_ETC=$PREFIX/etc SUBID_COUNT=65536
+# subid_line FILE: print the pelican line(s) of FILE ("pelican:S:C").
+subid_line() {
+	[ -f "$1" ] || return 0
+	awk -F: '$1 == "pelican"' "$1"
+}
+# subid_pick COUNT FILE...: the lowest start >= 100000 such that
+# [start, start+COUNT) overlaps no subuid/subgid range (files named sub?id)
+# and no passwd/group id (any other file): the checks the daemon makes at
+# startup (uidpool resolve, accountInRange, subidOverlap). Exits 1 if none
+# fits below 2^32-1.
+subid_pick() {
+	_n=$1; shift
+	awk -F: -v n="$_n" '
+		FNR == 1 { sub_file = (FILENAME ~ /\/sub[ug]id$/) }
+		/^[ \t]*#/ || NF < 3 { next }
+		sub_file { if ($2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/) { k++; s[k] = $2 + 0; e[k] = $2 + $3 }; next }
+		$3 ~ /^[0-9]+$/ { k++; s[k] = $3 + 0; e[k] = $3 + 1 }
+		END {
+			c = 100000
+			for (moved = 1; moved; ) {
+				moved = 0
+				for (i = 1; i <= k; i++) if (s[i] < c + n && c < e[i]) { c = e[i]; moved = 1 }
+			}
+			if (c + n > 4294967295) exit 1
+			printf "%d\n", c
+		}' "$@"
+}
+# config_uid_range FILE: print the active security.uid_range value (nothing
+# when unset or empty).
+config_uid_range() {
+	awk '
+		/^[ \t]*\[/ { sec = $0; gsub(/[ \t\[\]]/, "", sec); next }
+		sec == "security" && /^[ \t]*uid_range[ \t]*=/ {
+			v = $0; sub(/^[^=]*=[ \t]*"/, "", v); sub(/".*$/, "", v); print v; exit
+		}' "$1"
+}
+# config_set_uid_range SRC DEST RANGE: SRC with security.uid_range = RANGE
+# (the unset line replaced, or a line added at the end of [security]).
+config_set_uid_range() {
+	R="$3" awk '
+		function put() { print "uid_range = \"" ENVIRON["R"] "\"   # set by install.sh: the pelican entry it added to /etc/subuid and /etc/subgid"; done = 1 }
+		/^[ \t]*\[/ { if (sec == "security" && !done) put(); sec = $0; gsub(/[ \t\[\]]/, "", sec); print; next }
+		sec == "security" && !done && /^[ \t]*uid_range[ \t]*=/ { put(); next }
+		{ print }
+		END { if (!done) { if (sec != "security") print "\n[security]"; put() } }' "$1" >"$2"
 }
 
 foreground_hint() {
@@ -589,8 +651,8 @@ release_lock() {
 }
 
 # purge_runtime: what the daemon leaves behind, which no record lists:
-# CONFDIR/pelican.toml.lock, and in the run dir pelican.pid, pelican.sock and
-# payloads/ (pelican.lock goes last, in release_lock). Each path passes the
+# CONFDIR/pelican.toml.lock, and in the run dir pelican.pid, pelican.sock,
+# drift.json and payloads/ (pelican.lock goes last, in release_lock). Each path passes the
 # trusted-path check first; the caller holds the daemon lock. Runs in the
 # main shell: a failed check stops the uninstall (die), a failed removal sets
 # FAILED and the caller keeps the data dir and record.
@@ -606,7 +668,7 @@ purge_runtime() {
 	# Checked again (chain, type, no mount point at or below) right before
 	# the removals.
 	run_dir_check
-	for _f in pelican.sock pelican.pid; do
+	for _f in pelican.sock pelican.pid drift.json .tmp-drift.json; do
 		_p=$RUNDIR/$_f
 		if [ -L "$_p" ]; then
 			warn "not removing $_p: it is a symbolic link"
@@ -648,10 +710,14 @@ if [ "$UNINSTALL" = 1 ]; then
 		sandbox_gid=$(state_get sandbox_gid)
 		rec_rundir=$(state_get rundir)
 		data_created=$(state_get data_created)
+		subid_created=$(state_get subid_created)
+		subuid_newfile=$(state_get subuid_newfile)
+		subgid_newfile=$(state_get subgid_newfile)
 	else
 		# No record: remove only the known files, and only when told to.
 		files= dirs= config_sum= group_created= sandbox_created=
 		group_gid= sandbox_uid= sandbox_gid= rec_rundir= data_created=
+		subid_created= subuid_newfile= subgid_newfile=
 		# Which run dir a daemon used is known only from the record.
 		[ "$PURGE" = 0 ] || die "no install record at $STATE: --purge cannot tell which run dir the daemon used; run --uninstall --force, then remove the data dir by hand"
 		for f in "$BIN" "$UNIT" "$SELF" ${AAFILE:+"$AAFILE"}; do
@@ -778,6 +844,30 @@ if [ "$UNINSTALL" = 1 ]; then
 			fi
 		fi
 	fi
+	# The pelican subuid/subgid entry goes with --purge, only if the record
+	# says this script added exactly that line; a file this script created
+	# goes too once nothing else is in it.
+	if [ "$PURGE" = 1 ] && [ "$MODE" = root ] && [ -n "$subid_created" ]; then
+		for f in subuid subgid; do
+			_sf=$SUBID_ETC/$f
+			if [ ! -f "$_sf" ] || [ -L "$_sf" ]; then continue; fi
+			if ! grep -qxF "pelican:$subid_created" "$_sf"; then
+				[ -z "$(subid_line "$_sf")" ] || warn "not removing the pelican entry of $_sf: it is not the recorded pelican:$subid_created"
+				continue
+			fi
+			_snew=$subuid_newfile
+			[ "$f" = subuid ] || _snew=$subgid_newfile
+			grep -vxF "pelican:$subid_created" "$_sf" >"$WORK/$f" || true
+			if [ "$_snew" = 1 ] && [ ! -s "$WORK/$f" ]; then
+				trusted_chain "$SUBID_ETC"
+				rm_path "$_sf" || continue
+			else
+				put "$WORK/$f" "$_sf" "$(stat -c %a "$_sf")"
+				say "removed pelican:$subid_created from $_sf"
+			fi
+		done
+		subid_created=
+	fi
 	conf_kept=0
 	if recorded "$CONF" && { [ -e "$CONF" ] || [ -L "$CONF" ]; }; then
 		if [ ! -L "$CONF" ] && [ -f "$CONF" ] && { [ "$PURGE" = 1 ] || [ "$config_sum" = "$(sum "$CONF")" ]; }; then
@@ -827,6 +917,11 @@ if [ "$UNINSTALL" = 1 ]; then
 			if [ -n "$rec_rundir" ]; then printf 'rundir %s\n' "$rec_rundir"; fi
 			if [ -n "$data_created" ]; then printf 'data_created %s\n' "$data_created"; fi
 			if [ "$self_kept" = 1 ]; then printf 'file %s\n' "$SELF"; fi
+			if [ -n "$subid_created" ]; then
+				printf 'subid_created %s\n' "$subid_created"
+				if [ "$subuid_newfile" = 1 ]; then printf 'subuid_newfile 1\n'; fi
+				if [ "$subgid_newfile" = 1 ]; then printf 'subgid_newfile 1\n'; fi
+			fi
 			if [ "$group_created" = 1 ]; then
 				printf 'group_created 1\n'
 				if [ -n "$group_gid" ]; then printf 'group_gid %s\n' "$group_gid"; fi
@@ -888,6 +983,9 @@ SANDBOX_GID=$(state_get sandbox_gid)
 OLD_RUNDIR=$(state_get rundir)
 OLD_DATA_CREATED=$(state_get data_created)
 DATA_CREATED=$OLD_DATA_CREATED
+SUBID_CREATED=$(state_get subid_created)
+SUBUID_NEWFILE=$(state_get subuid_newfile)
+SUBGID_NEWFILE=$(state_get subgid_newfile)
 if [ -n "$OLD_RUNDIR" ] && [ "$OLD_RUNDIR" != "$RUNDIR" ]; then
 	die "the install record says the daemon's run dir is $OLD_RUNDIR, but this run resolves $RUNDIR (XDG_RUNTIME_DIR or --runtime-unit differs); re-run with the same environment and flags, or uninstall first"
 fi
@@ -908,6 +1006,11 @@ state_body() {
 	if [ "$GROUP_CREATED" = 1 ] && [ -n "$GROUP_GID" ]; then printf 'group_created 1\ngroup_gid %s\n' "$GROUP_GID"; fi
 	if [ "$SANDBOX_CREATED" = 1 ] && [ -n "$SANDBOX_UID" ]; then
 		printf 'sandbox_user_created 1\nsandbox_uid %s\nsandbox_gid %s\n' "$SANDBOX_UID" "$SANDBOX_GID"
+	fi
+	if [ -n "$SUBID_CREATED" ]; then
+		printf 'subid_created %s\n' "$SUBID_CREATED"
+		if [ "$SUBUID_NEWFILE" = 1 ]; then printf 'subuid_newfile 1\n'; fi
+		if [ "$SUBGID_NEWFILE" = 1 ]; then printf 'subgid_newfile 1\n'; fi
 	fi
 	printf 'version %s\n' "$VERSION"
 }
@@ -1024,6 +1127,62 @@ else
 	chmod 0700 "$DATADIR"
 fi
 say "data in $DATADIR"
+
+# Root: a pelican entry in subuid and subgid, so every full-rung instance gets
+# its own host uid/gid. Added only when neither file has one; the record keeps
+# the exact line, so --purge removes only what this script added.
+if [ "$MODE" = root ]; then
+	mkd "$SUBID_ETC"
+	trusted_chain "$SUBID_ETC"
+	su_line=$(subid_line "$SUBID_ETC/subuid") sg_line=$(subid_line "$SUBID_ETC/subgid")
+	if [ -n "$SUBID_CREATED" ] && { [ "$su_line" != "pelican:$SUBID_CREATED" ] || [ "$sg_line" != "pelican:$SUBID_CREATED" ]; }; then
+		[ -z "$su_line$sg_line" ] || warn "the pelican entries of $SUBID_ETC/subuid and subgid are not the recorded pelican:$SUBID_CREATED; they are no longer recorded as added by this script"
+		SUBID_CREATED= SUBUID_NEWFILE= SUBGID_NEWFILE=
+	fi
+	if [ -z "$su_line" ] && [ -z "$sg_line" ]; then
+		_pick="$SUBID_ETC/subuid $SUBID_ETC/subgid $SUBID_ETC/passwd $SUBID_ETC/group"
+		# Staged: the daemon still runs on this host, so its ids count too.
+		[ "$STAGED" = 0 ] || _pick="$_pick /etc/subuid /etc/subgid /etc/passwd /etc/group"
+		_have=
+		for f in $_pick; do if [ -f "$f" ]; then _have="$_have $f"; fi; done
+		# shellcheck disable=SC2086
+		_start=$(subid_pick "$SUBID_COUNT" /dev/null $_have) || die "no free range of $SUBID_COUNT ids for the pelican entry of $SUBID_ETC/subuid; add one by hand or set security.uid_range"
+		SUBID_CREATED=$_start:$SUBID_COUNT SUBUID_NEWFILE= SUBGID_NEWFILE=
+		for f in subuid subgid; do
+			_sf=$SUBID_ETC/$f _smode=0644
+			leaf_ok "$_sf"
+			if [ -f "$_sf" ]; then
+				_smode=$(stat -c %a "$_sf")
+				cat "$_sf" >"$WORK/$f"
+				# A last line without a newline would merge with ours.
+				if [ -s "$_sf" ] && [ -n "$(tail -c 1 "$_sf")" ]; then echo >>"$WORK/$f"; fi
+			else
+				: >"$WORK/$f"
+				if [ "$f" = subuid ]; then SUBUID_NEWFILE=1; else SUBGID_NEWFILE=1; fi
+			fi
+			printf 'pelican:%s\n' "$SUBID_CREATED" >>"$WORK/$f"
+			put "$WORK/$f" "$_sf" "$_smode"
+		done
+		write_state
+		say "added pelican:$SUBID_CREATED to $SUBID_ETC/subuid and $SUBID_ETC/subgid (host ids for instances; --uninstall --purge removes it)"
+	elif [ -n "$SUBID_CREATED" ]; then
+		say "kept pelican:$SUBID_CREATED in $SUBID_ETC/subuid and subgid (added by this script)"
+	elif [ -n "$su_line" ] && [ -n "$sg_line" ]; then
+		say "using the existing pelican entries of $SUBID_ETC/subuid ($su_line) and subgid ($sg_line)"
+	else
+		warn "only one of $SUBID_ETC/subuid and subgid has a pelican entry; not adding one: set security.uid_range or complete the pair, or instances share the uid of $SANDBOX_USER"
+	fi
+	# The config names the range this script added, only if the config is
+	# a plain file that leaves security.uid_range unset.
+	if [ -n "$SUBID_CREATED" ] && [ -f "$CONF" ] && [ ! -L "$CONF" ] && [ -z "$(config_uid_range "$CONF")" ]; then
+		_was_sum=$(sum "$CONF")
+		config_set_uid_range "$CONF" "$WORK/conf" "$SUBID_CREATED"
+		put "$WORK/conf" "$CONF" "$(stat -c %a "$CONF")"
+		# A config unchanged since install stays "unchanged" for --uninstall.
+		if [ -n "$CONFIG_SUM" ] && [ "$CONFIG_SUM" = "$_was_sum" ]; then CONFIG_SUM=$(sum "$CONF"); fi
+		say "set security.uid_range = \"$SUBID_CREATED\" in $CONF"
+	fi
+fi
 
 # Keep a copy of this script, so --uninstall needs no release tree. As root
 # it goes to /usr/local/share/pelican; a user install keeps it in its data dir.
