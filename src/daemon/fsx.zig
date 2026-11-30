@@ -6,7 +6,7 @@ const linux = std.os.linux;
 const be = @import("backend.zig");
 const protocol = @import("../protocol/root.zig");
 
-pub const Error = error{ BadPath, PathEscapes, NotRegularFile, IsDir, NotFound, AccessDenied, TooLarge, NoSpace, IoFailed, OutOfMemory };
+pub const Error = error{ BadPath, PathEscapes, NotRegularFile, IsDir, NotFound, AccessDenied, TooLarge, NoSpace, IoFailed, OutOfMemory, Exists, ChownFailed };
 
 // ---- raw fd helpers ----
 
@@ -69,6 +69,7 @@ fn mapErrno(e: linux.E) Error {
         .FBIG => error.TooLarge,
         .NAMETOOLONG, .INVAL => error.BadPath,
         .NOMEM => error.OutOfMemory,
+        .EXIST => error.Exists,
         else => error.IoFailed,
     };
 }
@@ -296,6 +297,7 @@ fn failFor(comptime T: type, a: std.mem.Allocator, what: []const u8, rel: []cons
         error.AccessDenied => "permission denied",
         error.NoSpace => "no space left",
         error.TooLarge => "file too large",
+        error.ChownFailed => "cannot give it to the instance's owner (chown failed); nothing was written",
         else => @errorName(e),
     };
     return .{ .fail = .{ .code = c, .message = std.fmt.allocPrint(a, "workspace: {s} '{s}': {s}", .{ what, rel[0..@min(rel.len, 200)], why }) catch why } };
@@ -329,14 +331,29 @@ fn readInner(a: std.mem.Allocator, ws: i32, rel_in: []const u8, offset: u64, max
     return .{ .data = buf[0..n], .size = st.size, .eof = offset + n >= st.size };
 }
 
+/// Host uid/gid the instance runs as. Given on a root daemon, whose
+/// writes would otherwise be root-owned (and, under the unit's UMask=0027,
+/// unreadable to the instance's sandbox user).
+pub const Owner = struct { uid: u32, gid: u32 };
+
+/// Give an fd we just created to `own` (fchown on the held fd, never by
+/// path) with an explicit mode, so the daemon's umask does not matter.
+fn handTo(fd: i32, own: Owner, mode: u32) Error!void {
+    if (linux.errno(linux.fchown(fd, own.uid, own.gid)) != .SUCCESS) return error.ChownFailed;
+    if (linux.errno(linux.fchmod(fd, mode)) != .SUCCESS) return error.ChownFailed;
+}
+
 /// Write (or append) `data` to `rel` inside the workspace dir fd `ws`,
-/// creating missing parent dirs (each one checked: no links).
-pub fn writeIn(a: std.mem.Allocator, ws: i32, rel: []const u8, data: []const u8, append: bool) be.Outcome(u64) {
-    writeInner(ws, rel, data, append) catch |e| return failFor(u64, a, "write", rel, e);
+/// creating missing parent dirs (each one checked: no links). With
+/// `owner`, every dir and file this creates is fchown'ed to it (dirs 0755,
+/// files 0644) and an existing file is fchown'ed back to it; a failed
+/// chown fails the write and removes what this call created.
+pub fn writeIn(a: std.mem.Allocator, ws: i32, rel: []const u8, data: []const u8, append: bool, owner: ?Owner) be.Outcome(u64) {
+    writeInner(ws, rel, data, append, owner) catch |e| return failFor(u64, a, "write", rel, e);
     return .{ .ok = data.len };
 }
 
-fn writeInner(ws: i32, rel_in: []const u8, data: []const u8, append: bool) Error!void {
+fn writeInner(ws: i32, rel_in: []const u8, data: []const u8, append: bool, owner: ?Owner) Error!void {
     const rel = try checkRel(rel_in);
     // Walk from the original workspace fd, one component at a time; never
     // re-resolve from the top.
@@ -350,16 +367,41 @@ fn writeInner(ws: i32, rel_in: []const u8, data: []const u8, append: bool) Error
             const zn = try toZ(&b, name);
             const m = linux.mkdirat(cur, zn, 0o755);
             if (linux.errno(m) != .SUCCESS and linux.errno(m) != .EXIST) return mapErrno(linux.errno(m));
+            const made = linux.errno(m) == .SUCCESS;
             const r = openat2(cur, zn, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, resolve_strict);
             if (linux.errno(r) != .SUCCESS) return mapErrno(linux.errno(r));
+            const dfd: i32 = @intCast(r);
+            if (made) if (owner) |own| handTo(dfd, own, 0o755) catch |e| {
+                closeFd(dfd);
+                _ = linux.unlinkat(cur, zn, linux.AT.REMOVEDIR);
+                return e;
+            };
             if (cur != ws) closeFd(cur);
-            cur = @intCast(r);
+            cur = dfd;
         }
         name = next;
     }
     if (name.len == 0 or std.mem.eql(u8, name, ".")) return error.BadPath;
-    const fd = try openRegular(cur, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = append }, 0o644);
+    // With an owner, tell a new file from an existing one: only a new one
+    // gets the mode, and only a new one is removed if the chown fails.
+    var made = false;
+    const fd = blk: {
+        if (owner != null) {
+            if (openRegular(cur, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .APPEND = append }, 0o644)) |f| {
+                made = true;
+                break :blk f;
+            } else |e| if (e != error.Exists) return e;
+        }
+        break :blk try openRegular(cur, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = append }, 0o644);
+    };
     defer closeFd(fd);
+    if (owner) |own| {
+        const ok = if (made) handTo(fd, own, 0o644) else if (linux.errno(linux.fchown(fd, own.uid, own.gid)) != .SUCCESS) error.ChownFailed;
+        ok catch |e| {
+            if (made) _ = linux.unlinkat(cur, try toZ(&b, name), 0);
+            return e;
+        };
+    }
     // Truncate only now that the fd is known to be a plain file.
     if (!append and linux.errno(linux.ftruncate(fd, 0)) != .SUCCESS) return error.IoFailed;
     var off: usize = 0;
@@ -421,27 +463,112 @@ test "workspace read/write refuses symlink escapes, .. and absolute paths" {
     }
     // Writes through a symlink are refused and the target is unchanged.
     for ([_][]const u8{ "out", "up/outside.txt", "../outside.txt", "/tmp/x", "up/new.txt" }) |p| {
-        const r = writeIn(a, wsfd, p, "pwned", false);
+        const r = writeIn(a, wsfd, p, "pwned", false, null);
         if (r != .fail) {
             std.debug.print("write of '{s}' was allowed\n", .{p});
             return error.EscapeAllowed;
         }
-        try testing.expect(writeIn(a, wsfd, p, "pwned", true) == .fail);
+        try testing.expect(writeIn(a, wsfd, p, "pwned", true, null) == .fail);
     }
     const after = try std.Io.Dir.cwd().readFileAlloc(io, outside, a, .limited(64));
     try testing.expectEqualStrings("secret", after);
     try testing.expect(std.Io.Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ root, "new.txt" }), .{}) == error.FileNotFound);
 
     // Normal files still work, including nested dirs created on write.
-    try testing.expectEqual(@as(u64, 5), writeIn(a, wsfd, "sub/dir/f.bin", "hello", false).ok);
-    try testing.expectEqual(@as(u64, 3), writeIn(a, wsfd, "sub/dir/f.bin", "\x00\xff!", true).ok);
+    try testing.expectEqual(@as(u64, 5), writeIn(a, wsfd, "sub/dir/f.bin", "hello", false, null).ok);
+    try testing.expectEqual(@as(u64, 3), writeIn(a, wsfd, "sub/dir/f.bin", "\x00\xff!", true, null).ok);
     const r = readIn(a, wsfd, "sub/dir/f.bin", 4, 100).ok;
     try testing.expectEqualSlices(u8, "o\x00\xff!", r.data);
     try testing.expect(r.eof);
     try testing.expectEqual(@as(u64, 8), r.size);
-    try testing.expectEqual(@as(u64, 2), writeIn(a, wsfd, "sub/dir/f.bin", "ok", false).ok);
+    try testing.expectEqual(@as(u64, 2), writeIn(a, wsfd, "sub/dir/f.bin", "ok", false, null).ok);
     try testing.expectEqualSlices(u8, "ok", readIn(a, wsfd, "sub/dir/f.bin", 0, 100).ok.data);
     try testing.expectEqualStrings(protocol.code.not_found, readIn(a, wsfd, "missing", 0, 1).fail.code);
+}
+
+fn ownerOf(a: std.mem.Allocator, root: []const u8, rel: []const u8) !Stat {
+    var b: [512]u8 = undefined;
+    const st = try lstatAt(linux.AT.FDCWD, z(&b, try std.fs.path.join(a, &.{ root, rel })));
+    return st orelse error.FileNotFound;
+}
+
+test "workspace write with an owner: every created file and dir is fchown'ed to it, mode set regardless of umask" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const ws = try tmpDir(a, "own");
+    defer std.Io.Dir.cwd().deleteTree(io, ws) catch {};
+    const wsfd = try openDirNoFollow(ws);
+    defer closeFd(wsfd);
+    const own: Owner = .{ .uid = 4251, .gid = 4252 };
+    // B1: the daemon unit runs with UMask=0027; files must still be readable.
+    const old = linux.syscall1(.umask, 0o077);
+    defer _ = linux.syscall1(.umask, old);
+    try testing.expectEqual(@as(u64, 2), writeIn(a, wsfd, "notes.txt", "hi", false, own).ok);
+    try testing.expectEqual(@as(u64, 1), writeIn(a, wsfd, "a/b/c.txt", "x", false, own).ok);
+    for ([_][]const u8{ "notes.txt", "a/b/c.txt" }) |f| {
+        const st = try ownerOf(a, ws, f);
+        try testing.expectEqual(own.uid, st.uid);
+        try testing.expectEqual(@as(u32, 0o644), st.mode & 0o7777);
+    }
+    for ([_][]const u8{ "a", "a/b" }) |d| {
+        const st = try ownerOf(a, ws, d);
+        try testing.expectEqual(own.uid, st.uid);
+        try testing.expectEqual(@as(u32, 0o755), st.mode & 0o7777);
+    }
+    // Overwrite and append keep it instance-owned, and keep an existing mode.
+    var b: [512]u8 = undefined;
+    _ = linux.chmod(z(&b, try std.fs.path.join(a, &.{ ws, "notes.txt" })), 0o700);
+    try testing.expectEqual(@as(u64, 3), writeIn(a, wsfd, "notes.txt", "new", false, own).ok);
+    try testing.expectEqual(@as(u64, 1), writeIn(a, wsfd, "notes.txt", "!", true, own).ok);
+    const st = try ownerOf(a, ws, "notes.txt");
+    try testing.expectEqual(own.uid, st.uid);
+    try testing.expectEqual(@as(u32, 0o700), st.mode & 0o7777);
+    try testing.expectEqualSlices(u8, "new!", readIn(a, wsfd, "notes.txt", 0, 10).ok.data);
+    // A root-owned file left by an older daemon is handed back on overwrite.
+    _ = linux.chown(z(&b, try std.fs.path.join(a, &.{ ws, "notes.txt" })), 0, 0);
+    try testing.expectEqual(@as(u64, 1), writeIn(a, wsfd, "notes.txt", "y", false, own).ok);
+    try testing.expectEqual(own.uid, (try ownerOf(a, ws, "notes.txt")).uid);
+    // No owner (rootless): nothing chown'ed.
+    try testing.expectEqual(@as(u64, 1), writeIn(a, wsfd, "plain/p.txt", "p", false, null).ok);
+    try testing.expectEqual(@as(u32, 0), (try ownerOf(a, ws, "plain/p.txt")).uid);
+}
+
+test "workspace write with an owner: a failed chown fails the write and leaves nothing behind (real, forked)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const ws = try tmpDir(a, "ownfail");
+    defer std.Io.Dir.cwd().deleteTree(io, ws) catch {};
+    var b: [512]u8 = undefined;
+    _ = linux.chmod(z(&b, ws), 0o777);
+    const wsfd = try openDirNoFollow(ws);
+    defer closeFd(wsfd);
+    var args: @import("../isolation/sys.zig").CloneArgs = .{ .exit_signal = @intFromEnum(linux.SIG.CHLD) };
+    const sys = @import("../isolation/sys.zig");
+    const rc = sys.clone3(&args);
+    if (!sys.ok(rc)) return error.SkipZigTest;
+    if (rc == 0) {
+        // Child: an unprivileged writer cannot chown, like a daemon without CAP_CHOWN.
+        if (!sys.ok(linux.setresgid(65534, 65534, 65534))) linux.exit_group(10);
+        if (!sys.ok(linux.setresuid(65534, 65534, 65534))) linux.exit_group(11);
+        var buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        const own: Owner = .{ .uid = 4251, .gid = 4252 };
+        const r1 = writeIn(fba.allocator(), wsfd, "f.txt", "x", false, own);
+        if (r1 != .fail) linux.exit_group(12);
+        if (std.mem.indexOf(u8, r1.fail.message, "owner") == null) linux.exit_group(13);
+        if (writeIn(fba.allocator(), wsfd, "d/e/f.txt", "x", false, own) != .fail) linux.exit_group(14);
+        if ((lstatAt(wsfd, "f.txt") catch linux.exit_group(15)) != null) linux.exit_group(16);
+        if ((lstatAt(wsfd, "d") catch linux.exit_group(17)) != null) linux.exit_group(18);
+        linux.exit_group(0);
+    }
+    const status = try sys.waitPid(@intCast(rc));
+    try testing.expectEqual(@as(u32, 0), sys.exitCode(status));
 }
 
 test "workspace read/write refuses FIFOs and directories without blocking" {
@@ -458,9 +585,9 @@ test "workspace read/write refuses FIFOs and directories without blocking" {
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(linux.AT.FDCWD, z(&b, fifo), linux.S.IFIFO | 0o600, 0)));
     try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ ws, "d" }));
     try testing.expect(readIn(a, wsfd, "pipe", 0, 10) == .fail);
-    try testing.expect(writeIn(a, wsfd, "pipe", "x", true) == .fail);
+    try testing.expect(writeIn(a, wsfd, "pipe", "x", true, null) == .fail);
     try testing.expect(readIn(a, wsfd, "d", 0, 10) == .fail);
-    try testing.expect(writeIn(a, wsfd, "d", "x", false) == .fail);
+    try testing.expect(writeIn(a, wsfd, "d", "x", false, null) == .fail);
 }
 
 test "openat2 probe: ENOSYS fails closed as kernel too old" {
@@ -533,7 +660,7 @@ test "workspace opens from the data dir fd; a symlinked instance dir is refused"
     const data = try openTrustedDir(try std.fs.path.join(a, &.{ root, "data" }), 0o700, true, null);
     defer closeFd(data);
     const ws = try openWorkspace(data, "web", true);
-    try testing.expectEqual(@as(u64, 2), writeIn(a, ws, "a/b/c.txt", "hi", false).ok);
+    try testing.expectEqual(@as(u64, 2), writeIn(a, ws, "a/b/c.txt", "hi", false, null).ok);
     closeFd(ws);
     const ws2 = try openWorkspace(data, "web", false);
     try testing.expectEqualSlices(u8, "hi", readIn(a, ws2, "a/b/c.txt", 0, 10).ok.data);

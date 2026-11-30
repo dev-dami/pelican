@@ -1962,7 +1962,19 @@ pub const Modules = struct {
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "write", e);
         const ws = fsx.openWorkspace(self.data_fd, name, true) catch |e| return be.fromError(u64, a, "instance", "write", e);
         defer fsx.closeFd(ws);
-        return fsx.writeIn(a, ws, path, data, append);
+        return fsx.writeIn(a, ws, path, data, append, self.writeOwner(name));
+    }
+
+    /// Who `write` hands new workspace files to: on a root daemon, the
+    /// instance's host uid/gid (its launch record, else this daemon's
+    /// launch identity: the sandbox user on full and light). Rootless
+    /// already writes as the instance's user; host uid 0 (limits_only as
+    /// root) is left alone.
+    fn writeOwner(self: *Modules, name: []const u8) ?fsx.Owner {
+        if (linux.geteuid() != 0) return null;
+        const ids = self.host_ids.get(name) orelse self.launchIdentity();
+        if (ids.uid == 0 or ids.gid == 0) return null;
+        return .{ .uid = ids.uid, .gid = ids.gid };
     }
 
     /// Stop the instance's processes. False: not verifiably stopped; the
