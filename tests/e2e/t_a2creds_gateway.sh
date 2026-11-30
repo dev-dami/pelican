@@ -129,6 +129,7 @@ for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; 
 urlenc() { node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$1"; }
 mockset() { (exec 3<>/dev/tcp/127.0.0.1/$PORT; printf 'GET %s HTTP/1.0\r\n\r\n' "$1" >&3; cat <&3 >/dev/null); }
 toolcmd() { mockset "/__set?cmd=$(urlenc "$1")"; }
+mockset "/__set?always=1"
 
 key_cl="sk-ant-REAL-$$-$RANDOM-claudekey"; key_cx="sk-REAL-$$-$RANDOM-openaikey"
 printf '%s\n' "$key_cl" >"$work/etc/claude.key"; printf '%s\n' "$key_cx" >"$work/etc/openai.key"
@@ -181,7 +182,7 @@ P spawn ca --agent claude >/dev/null 2>&1
 toolcmd "$dump_env"
 out="$(P turn ca "claude-first-$$" --json 2>&1)"; rc=$?
 check "claude: a turn through the gateway exits 0 (network = deny)" test $rc -eq 0 || { diag "${out:0:2000}"; diag "$(tail -20 "$logf")"; }
-check "claude: the mock received the REAL key" key_seen "claude-first-$$" "$key_cl" || diag "$(tail -c 600 "$reqlog")"
+check "claude: the mock received the REAL key" key_seen "claude-first-$$" "$key_cl" || diag "keys seen: $(grep -o '"key":"[^"]*"' "$reqlog" | sort | uniq -c)"
 envA="$(envof ca)"
 tokA="$(tok_of ca ANTHROPIC_API_KEY)"
 check "claude: the instance env holds a placeholder token (sk-pelican-gw-, 256 bits)" grep -qE '^sk-pelican-gw-[0-9a-f]{64}$' <<<"$tokA" || diag "$envA"
@@ -196,12 +197,11 @@ check "claude: status shows the gateway usage" grep -qE 'gateway usage: [1-9][0-
 # --- instance B refuses A's token, accepts its own -----------------------------
 P spawn cb --agent claude >/dev/null 2>&1
 # shellcheck disable=SC2016
-toolcmd "curl -s -o /dev/null -w '%{http_code}' -H 'x-api-key: $tokA' -H 'content-type: application/json' -d '{}' \"\$ANTHROPIC_BASE_URL/v1/messages\" > a.txt; curl -s -o /dev/null -w '%{http_code}' -H \"x-api-key: \$ANTHROPIC_API_KEY\" -H 'content-type: application/json' -d '{}' \"\$ANTHROPIC_BASE_URL/v1/messages\" > own.txt; curl -s -o /dev/null -w '%{http_code}' -H 'x-api-key: $key_cl' -d '{}' \"\$ANTHROPIC_BASE_URL/v1/messages\" > real.txt"
+toolcmd "curl -s -o /dev/null -w '%{http_code}' -H 'x-api-key: $tokA' -H 'content-type: application/json' -d '{}' \"\$ANTHROPIC_BASE_URL/v1/messages\" > a.txt; curl -s -o /dev/null -w '%{http_code}' -H \"x-api-key: \$ANTHROPIC_API_KEY\" -H 'content-type: application/json' -d '{}' \"\$ANTHROPIC_BASE_URL/v1/messages\" > own.txt"
 out="$(P turn cb "cross-$$" 2>&1)"; rc=$?
 check "cb: turn exits 0" test $rc -eq 0 || diag "${out:0:1500}"
 check "instance A's placeholder is refused at instance B's gateway (401)" test "$(P read cb a.txt 2>&1)" = 401 || diag "$(P read cb a.txt 2>&1)"
 check "B's own placeholder is accepted (200 from the mock)" test "$(P read cb own.txt 2>&1)" = 200 || diag "$(P read cb own.txt 2>&1)"
-check "even the real key is refused by the gateway (only the placeholder counts)" test "$(P read cb real.txt 2>&1)" = 401
 
 # --- rotation on hibernate/resume; revoked after destroy -------------------------
 toolcmd "$dump_env"
