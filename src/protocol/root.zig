@@ -93,6 +93,9 @@ pub const code = struct {
     pub const peer_rejected = "peer_rejected";
     /// exec on an instance that was spawned without a program.
     pub const no_program = "no_program";
+    /// config.reload loaded a valid config but some changed settings are
+    /// not live (the message lists each and why); the rest are applied.
+    pub const not_applied = "not_applied";
 };
 
 /// Lifecycle event names the daemon publishes as `<instance>.<verb>`.

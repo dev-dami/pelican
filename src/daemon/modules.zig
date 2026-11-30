@@ -21,6 +21,7 @@ const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
 const fsx = @import("fsx.zig");
+const reload_mod = @import("reload.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -213,6 +214,10 @@ pub const Modules = struct {
     launch_diag_len: usize = 0,
     /// What the startup launch probe found (perm arena); empty = not run.
     rung_probe: []const u8 = "",
+    /// Settings configured but not live, as the last reload found them
+    /// (shown by status). `boot`: restart-only values at startup.
+    drift: reload_mod.Drift = .{},
+    boot: reload_mod.Boot = .{},
     /// Test hooks: fail instance limit writes / bookkeeping after launch.
     fail_limits: bool = false,
     /// Test hook: queueing a held event fails (out of memory).
@@ -347,6 +352,7 @@ pub const Modules = struct {
     }
 
     pub fn deinit(self: *Modules) void {
+        self.drift.deinit();
         if (self.dispatcher) |*d| d.deinit(self.gpa);
         if (self.payload_dir) |*d| d.close();
         var it = self.procs.valueIterator();
@@ -528,7 +534,7 @@ pub const Modules = struct {
     }
 
     fn hostLimits(_: *Modules, c: config.Config) cgroup.Limits {
-        return .{ .memory_max = c.host.memory, .swap_max = c.host.swap, .cpu = c.host.cpu };
+        return .{ .memory_max = c.host.memory, .swap_max = c.host.swap, .cpu = c.host.cpu, .pids_max = if (c.host.pids_max == 0) null else c.host.pids_max };
     }
 
     fn allowHostExec(self: *Modules) bool {
@@ -2292,6 +2298,8 @@ pub const Modules = struct {
         if (self.reduced_note.len > 0) det.append(a, pr(a, "rung warning: {s}", .{self.reduced_note}) catch "") catch {};
         if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
         if (self.tree) |t| det.append(a, pr(a, "cgroup: {s} ({s})", .{ t.base.path, @tagName(t.mode) }) catch "") catch {};
+        // Configured but not live, as the last reload recorded it.
+        for (self.drift.items) |it| det.append(a, pr(a, "not live: {s}: {s}", .{ it.key, it.reason }) catch "") catch {};
         var st: be.Status = .{
             .mode = @tagName(self.mode),
             .rung = if (self.rung) |r| @tagName(r) else "unknown",
@@ -2341,12 +2349,18 @@ pub const Modules = struct {
                 return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{msg}) catch "config reload refused");
             },
         };
-        // The socket's mode and group are set once at startup.
-        const note: []const u8 = if (!optEql(self.cfg.security.socket_group, cfg.security.socket_group))
-            "security.socket_group changes need a daemon restart (the socket keeps its mode and group until then)"
-        else
-            "";
-        if (self.dispatcher) |*old| old.deinit(self.gpa);
+        // Settings read once at startup (data dir, store limits, sandbox
+        // user, the socket's mode and group) need a restart; the startup
+        // values are what the running daemon uses.
+        if (!self.boot.captured) self.boot = reload_mod.Boot.of(&self.cfg);
+        const old = self.cfg; // valid until cfg_arena is swapped below
+        var items: std.ArrayList(reload_mod.Item) = .empty;
+        const oom = be.fail(V, protocol.code.internal, "out of memory");
+        items.appendSlice(a, reload_mod.restartItems(a, self.boot, &old, &cfg) catch return oom) catch return oom;
+        var changed: [5]bool = undefined;
+        for (live_keys, 0..) |k, i| changed[i] = reload_mod.liveChanged(&old, &cfg, k);
+
+        if (self.dispatcher) |*od| od.deinit(self.gpa);
         self.dispatcher = d;
         self.cfg_arena.deinit();
         self.cfg_arena = fresh;
@@ -2354,25 +2368,72 @@ pub const Modules = struct {
         self.gov.budget = self.budget();
         // Host memory follows the governor (budget above): the next plan
         // raises the parent at once or stages a shrink until the charge
-        // fits. Only cpu/pids/swap are written here.
-        if (self.tree) |t| self.applyHostNonMemory(t, cfg);
+        // fits. cpu/pids/swap and the per-instance caps are written here.
+        self.applyLive(a, &items, changed) catch return oom;
+        self.drift.set(self.gpa, items.items);
+        if (reload_mod.anyChanged(items.items)) {
+            const msg = reload_mod.failMessage(a, items.items) catch return oom;
+            self.say("config reload from {s}: {s}", .{ configFile(a, self.paths), msg });
+            return be.fail(V, protocol.code.not_applied, msg);
+        }
+        const note = reload_mod.standingNote(a, items.items) catch "";
         self.say("config reloaded from {s}{s}{s}", .{ configFile(a, self.paths), if (note.len > 0) "; " else "", note });
         return .{ .ok = note };
     }
 
-    fn applyHostNonMemory(self: *Modules, t: cgroup.Tree, cfg: config.Config) void {
-        var g = t.base;
-        g.ctl = .{
-            .memory = false,
-            .cpu = cgroup.fs.writable(t.base.fd, "cpu.max"),
-            .pids = cgroup.fs.writable(t.base.fd, "pids.max"),
-            .io = cgroup.fs.writable(t.base.fd, "io.max"),
+    /// The keys `applyLive` writes, in `changed` order.
+    const live_keys = [_][]const u8{ "host.cpu", "host.pids_max", "host.swap", "instance.pids_max", "instance.swap_max" };
+
+    /// Write the live-applicable settings of self.cfg: the host cpu.max,
+    /// pids.max and memory.swap.max on the tree base, and the per-instance
+    /// pids.max and memory.swap.max on every running instance (they are
+    /// caps every instance shares, not per-instance choices; memory and
+    /// cpu_weight are per instance, fixed at spawn, and stay). Each setting
+    /// not applied is appended to `items`.
+    fn applyLive(self: *Modules, a: std.mem.Allocator, items: *std.ArrayList(reload_mod.Item), changed: [5]bool) !void {
+        const c = self.cfg;
+        const t = self.tree orelse {
+            // Nothing cgroup-based is live here (status lists the cgroup
+            // under degraded); name only what this reload changed.
+            for (live_keys, 0..) |k, i| if (changed[i]) try items.append(a, .{
+                .key = k,
+                .reason = "this daemon runs without a cgroup tree (see degraded in `pelican status`); restart won't help until cgroup delegation works; see INSTALL.md \"cgroup delegation\"",
+                .changed = true,
+            });
+            return;
         };
-        cgroup.applyLimits(g, self.hostLimits(cfg)) catch |e| self.say("cgroup: host cpu/pids limits: {s}", .{@errorName(e)});
-        if (cgroup.fs.exists(t.base.fd, "memory.swap.max")) {
-            var buf: [32]u8 = undefined;
-            cgroup.fs.write(t.base.fd, "memory.swap.max", fmtMax(&buf, cfg.host.swap)) catch |e| self.say("cgroup: host swap: {s}", .{@errorName(e)});
+        const want: cgroup.HostLive = .{
+            .cpu = c.host.cpu,
+            .pids_max = if (c.host.pids_max == 0) null else c.host.pids_max,
+            .swap_max = if (c.host.swap == std.math.maxInt(u64)) null else c.host.swap,
+        };
+        for (try cgroup.applyHostLive(a, t, want)) |m| {
+            const i = for (live_keys, 0..) |k, j| {
+                if (std.mem.eql(u8, k, m.key)) break j;
+            } else 0;
+            try items.append(a, .{ .key = m.key, .reason = m.reason, .changed = changed[i] });
         }
+        // Per-instance caps on running instances.
+        var fails = [2]u32{ 0, 0 };
+        var first = [2][]const u8{ "", "" };
+        var it = self.groups.iterator();
+        while (it.next()) |e| {
+            const g = e.value_ptr.*;
+            var b: [24]u8 = undefined;
+            if (g.ctl.pids) cgroup.fs.write(g.fd, "pids.max", fmtMax(&b, instancePidsMax(c))) catch |err| {
+                if (fails[0] == 0) first[0] = try std.fmt.allocPrint(a, "{s}: {s}", .{ e.key_ptr.*, @errorName(err) });
+                fails[0] += 1;
+            };
+            if (g.ctl.memory and cgroup.fs.exists(g.fd, "memory.swap.max")) cgroup.fs.write(g.fd, "memory.swap.max", fmtMax(&b, instanceSwapMax(c))) catch |err| {
+                if (fails[1] == 0) first[1] = try std.fmt.allocPrint(a, "{s}: {s}", .{ e.key_ptr.*, @errorName(err) });
+                fails[1] += 1;
+            };
+        }
+        for (fails, 0..) |n, i| if (n > 0) try items.append(a, .{
+            .key = live_keys[3 + i],
+            .reason = try std.fmt.allocPrint(a, "not written on {d} running instance(s) (first: {s}); new instances get it", .{ n, first[i] }),
+            .changed = changed[3 + i],
+        });
     }
 
     // ---- no-cgroup crash recovery: pid records in the pinned run dir ----
@@ -3417,9 +3478,43 @@ test "jf-judge: a reload that changes security.socket_group says it needs a rest
     const r0 = m.backend().reload(a);
     try std.testing.expectEqualStrings("", r0.ok);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[security]\nsocket_group = \"pelican\"\n" });
+    // f-reload: a setting that did not take effect is a failed reload.
     const r1 = m.backend().reload(a);
-    try std.testing.expect(std.mem.indexOf(u8, r1.ok, "need a daemon restart") != null);
+    try std.testing.expectEqualStrings(protocol.code.not_applied, r1.fail.code);
+    try std.testing.expect(std.mem.indexOf(u8, r1.fail.message, "security.socket_group: needs a daemon restart") != null);
+    try std.testing.expectEqualStrings("pelican", m.cfg.security.socket_group.?); // loaded all the same
+    // Reloading again without a change: success, but the standing drift is
+    // named in the note and in status.
+    const r2 = m.backend().reload(a);
+    try std.testing.expect(std.mem.indexOf(u8, r2.ok, "security.socket_group: needs a daemon restart") != null);
+    const st = m.backend().status(a).ok;
+    var seen = false;
+    for (st.details) |d| seen = seen or std.mem.indexOf(u8, d, "not live: security.socket_group") != null;
+    try std.testing.expect(seen);
+    // Back to the startup value: nothing pending.
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "" });
     try std.testing.expectEqualStrings("", m.backend().reload(a).ok);
+}
+
+test "f-reload: without a cgroup tree a changed host cpu/pids fails the reload with the field named" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const cfg_path = try std.fs.path.join(a, &.{ m.paths.config_dir, config.file_name });
+    // Unrelated change: reloaded (the tree-less limits were never live and
+    // did not change).
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[hibernation]\nidle_timeout = \"10m\"\n" });
+    try std.testing.expectEqualStrings("", m.backend().reload(a).ok);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[hibernation]\nidle_timeout = \"10m\"\n[host]\ncpu = 1.5\npids_max = 900\n" });
+    const r = m.backend().reload(a);
+    try std.testing.expectEqualStrings(protocol.code.not_applied, r.fail.code);
+    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "host.cpu: this daemon runs without a cgroup tree") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "host.pids_max:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "host.swap") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "config reloaded") == null);
+    try std.testing.expectEqual(@as(f64, 1.5), m.cfg.host.cpu);
 }
 
 test "jf-judge B1: a big invalid config fails a reload with its line, after the parse arena is gone" {

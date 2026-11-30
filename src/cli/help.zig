@@ -133,15 +133,28 @@ pub const commands = [_]Command{
     \\Refuses to overwrite an existing file unless --force is given.
     \\
     },
-    .{ .name = "config set", .group = .config, .summary = "change a setting in pelican.toml", .usage = "config set [--config PATH] <key> <value>", .body =
-    \\Edits pelican.toml on disk. Run `pelican config reload` to apply the
-    \\change to a running daemon. Sizes take units: 512M, 1G, 6GiB.
+    .{ .name = "config set", .group = .config, .summary = "change settings and apply them", .usage = "config set [--config PATH] [--no-reload] <key>=<value>... | <key> <value>", .body =
+    \\Sets every key given, checks the whole resulting config (so related
+    \\keys can change together in any order), writes pelican.toml atomically
+    \\keeping comments, then reloads a running daemon (see config reload).
+    \\Nothing is written if the result is invalid. --no-reload only writes.
+    \\Exits non-zero when a setting did not take effect live.
+    \\Sizes take units: 512M, 1G, 6GiB.
     \\
-    \\Example:
-    \\  pelican config set host.memory 6GiB
+    \\Examples:
+    \\  pelican config set host.cpu=2.5 host.pids_max=20000
+    \\  pelican config set host.memory=4GiB instance.memory_max=2GiB instance.memory_default=512MiB
     \\
     },
-    .{ .name = "config reload", .group = .config, .summary = "apply pelican.toml to the running daemon", .usage = "config reload" },
+    .{ .name = "config reload", .group = .config, .summary = "apply pelican.toml to the running daemon", .usage = "config reload", .body =
+    \\Loads pelican.toml into the running daemon (an invalid file is refused
+    \\and the old config kept). Host cpu, pids and swap limits are written at
+    \\once; host memory follows the governor. Prints "config reloaded" only
+    \\when every changed setting is live; otherwise it lists each setting not
+    \\applied and why (a controller not delegated, or "needs restart") and
+    \\exits 1. `pelican status` shows settings that are not live.
+    \\
+    },
     // Host.
     .{ .name = "image", .group = .host, .summary = "manage rootfs images", .usage = "image <create|extend|list|inspect|rm> [args] [--data-dir DIR]", .body =
     \\  image create minimal|host [--name NAME]    build a base image

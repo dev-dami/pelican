@@ -882,6 +882,26 @@ fn onStream(p: ?*anyopaque, m: protocol.Message) void {
 }
 
 /// Entry for every CLI primitive routed through the daemon.
+/// After `config set` wrote the file: reload a running daemon (its outcome
+/// and exit code), or say the file is saved when no daemon runs.
+pub fn reloadAfterSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+    _ = args;
+    const socks = try socketCandidates(ctx.arena, ctx.env);
+    const any_daemon = for (socks) |s| {
+        var c = Client.connectWith(ctx.io, s, null) catch |e| switch (e) {
+            error.DaemonNotRunning => continue,
+            else => break true, // let `cmd` explain it
+        };
+        c.close();
+        break true;
+    } else false;
+    if (!any_daemon) {
+        try ctx.err.writeAll("pelican: config set: saved; the daemon is not running, so the new config applies when it starts\n");
+        return 0;
+    }
+    return cmd(ctx, .config_reload, &.{});
+}
+
 pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerror!u8 {
     const a = ctx.arena;
     const name = method.wireName();
