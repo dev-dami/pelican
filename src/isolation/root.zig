@@ -137,6 +137,13 @@ pub const Spec = struct {
     /// sockets in a shared net ns) are a way out of the sandbox. Light
     /// reports it in `Child.reduced.host_unix`.
     allow_unix: bool = false,
+    /// With `namespaces.net`: that namespace is the instance's network
+    /// (security.network = "allow" through an egress proxy the launcher
+    /// binds on its loopback in `test_hooks.pre_go`), not a deny. Light:
+    /// the namespace is required (a refusal fails the launch, never a
+    /// fallback to the host network), Landlock leaves TCP alone and seccomp
+    /// keeps inet/inet6 (unix and vsock still denied).
+    net_proxy: bool = false,
     /// Absolute cgroup dir to start in; null = inherit.
     cgroup_path: ?[]const u8 = null,
     /// Open cgroup dir fd (O_PATH or O_DIRECTORY); wins over cgroup_path.

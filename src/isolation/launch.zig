@@ -119,6 +119,10 @@ pub const Policy = struct {
     /// The spec asked for no network (namespaces.net): no stdio socket of
     /// any family is accepted.
     no_net: bool = false,
+    /// `Spec.net_proxy`: the own net namespace is the instance's network
+    /// (egress proxy on its loopback): light keeps TCP and inet sockets and
+    /// never runs without that namespace.
+    net_proxy: bool = false,
     /// `Spec.allow_unix`: seccomp keeps socket(AF_UNIX) and AF_UNIX stdio
     /// is accepted (when the network is allowed).
     allow_unix: bool = false,
@@ -1204,7 +1208,7 @@ fn preparePlan(arena: std.mem.Allocator, x: root.Exec, mode: Mode, pol: *const P
         .gid = pol.gid,
         .rlimits = pol.rlimits,
         .rules = pol.rules,
-        .net_allowed = !pol.no_net,
+        .net_allowed = !pol.no_net or pol.net_proxy,
         .drop_uid = pol.drop_uid,
     };
     if (mode == .light or mode == .limits) {
@@ -1333,6 +1337,9 @@ const SpawnOpts = struct {
     pin_ns: bool = false,
     /// Light, the spec asked for no network.
     want_no_net: bool = false,
+    /// Light, network through a proxy in the own net namespace: a refused
+    /// CLONE_NEWNET fails the launch (no fallback to the host network).
+    require_netns: bool = false,
     /// `Spec.allow_unix`: seccomp keeps socket(AF_UNIX).
     allow_unix: bool = false,
     /// Run `hooks.pre_go` before "go" (launch only, never enter).
@@ -1530,6 +1537,10 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
         diagSet(diag, "isolation ({s}): no pid namespace and no cgroup: its descendants could not be stopped, so it is not started", .{@tagName(rung)});
         return error.PermissionDenied;
     }
+    if (o.require_netns and child.ns_flags & linux.CLONE.NEWNET == 0) {
+        diagSet(diag, "isolation ({s}): security.network = \"allow\" needs the instance's own net namespace (its egress proxy lives there) and this host refused one to this daemon; set security.network = \"host\" explicitly to share the host network (host loopback services reachable), or run the daemon as root", .{@tagName(rung)});
+        return error.PermissionDenied;
+    }
     if (o.pre_go) if (hooks.pre_go) |h| if (!h.run(h.ctx, pid, child.ns_flags)) {
         diagSet(diag, "isolation ({s}): the launcher's pre-start step failed; the program was not started", .{@tagName(rung)});
         return error.SetupFailed;
@@ -1607,6 +1618,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     pol.set_hostname = mode != .limits and spec.namespaces.uts;
     pol.drop_uid = mode == .light and euid == 0;
     pol.no_net = mode != .limits and spec.namespaces.net;
+    pol.net_proxy = pol.no_net and spec.net_proxy;
     pol.allow_unix = spec.allow_unix;
     try stdio.checkSockets(spec.diag, pol);
     // Validate argv before touching the filesystem.
@@ -1677,7 +1689,8 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
         pol.rules = try lightRules(spec, pol);
         try checkRunDir(spec.diag, spec.run_dir, pol.rules);
         o.fallback = true;
-        o.want_no_net = spec.namespaces.net;
+        o.want_no_net = spec.namespaces.net and !pol.net_proxy;
+        o.require_netns = pol.net_proxy;
         // Root: map the drop target 1:1 so the child can switch to it.
         if (pol.drop_uid) o.maps = .{
             .uid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ spec.uid, spec.uid }),
@@ -1720,7 +1733,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
 fn enterSibling(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]root.Stdio) Error!Child {
     const mode: Mode = if (pol.rung == .light) .light else .limits;
     var plan = try preparePlan(arena, x, mode, pol);
-    var o: SpawnOpts = .{ .want_ns = pol.ns_flags, .want_no_net = mode == .light and pol.no_net, .allow_unix = pol.allow_unix };
+    var o: SpawnOpts = .{ .want_ns = pol.ns_flags, .want_no_net = mode == .light and pol.no_net and !pol.net_proxy, .require_netns = mode == .light and pol.net_proxy, .allow_unix = pol.allow_unix };
     if (pol.drop_uid) o.maps = .{
         .uid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ pol.uid, pol.uid }),
         .gid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ pol.gid, pol.gid }),
@@ -1795,7 +1808,7 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
     const light = pol.rung == .light;
     var plan = try preparePlan(arena, x, if (light) .light else .enter, pol);
     if (light) {
-        plan.net_filter = netFilterFor(pol.no_net, pol.ns_flags & linux.CLONE.NEWNET != 0, pol.allow_unix);
+        plan.net_filter = netFilterFor(pol.no_net and !pol.net_proxy, pol.ns_flags & linux.CLONE.NEWNET != 0, pol.allow_unix);
         plan.join_pidfd = pol.pidfd;
         plan.join_ns = pol.ns_flags;
     } else {
@@ -2436,6 +2449,61 @@ test "light: refused net namespace keeps the others, denies inet sockets, report
     try testing.expect(c.reduced.unix_denied);
     try testing.expect(!c.reduced.host_unix);
     try testing.expect(c.policy.?.no_net);
+}
+
+test "light net_proxy: a refused net namespace fails the launch, never the host network (real, root)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "proxynonet");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    hooks.refuse_ns = linux.CLONE.NEWNET;
+    defer hooks.refuse_ns = 0;
+    var d: root.Diag = .{};
+    try testing.expectError(error.PermissionDenied, launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .net_proxy = true, .workspace = ws, .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdout = .devnull, .diag = &d }));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "network = \"host\"") != null);
+}
+
+test "light net_proxy: own net namespace, host loopback unreachable, TCP not denied by Landlock, unix denied (real, root, python3)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    if (!sys.ok(linux.access("/usr/bin/python3", linux.X_OK))) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "proxyns");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    // A host loopback listener the instance must not reach.
+    const l = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try testing.expect(sys.ok(l));
+    defer sys.close(@intCast(l));
+    var sa: linux.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    try testing.expect(sys.ok(linux.bind(@intCast(l), @ptrCast(&sa), @sizeOf(linux.sockaddr.in))));
+    try testing.expect(sys.ok(linux.listen(@intCast(l), 4)));
+    var sl: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    try testing.expect(sys.ok(linux.getsockname(@intCast(l), @ptrCast(&sa), &sl)));
+    const port = std.mem.bigToNative(u16, sa.port);
+    const py = try std.fmt.allocPrint(a,
+        \\import socket, errno, sys
+        \\try:
+        \\    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); sys.exit(3)
+        \\except PermissionError: pass
+        \\s = socket.socket()
+        \\e = s.connect_ex(("127.0.0.1", {d}))
+        \\# Not EACCES/EPERM (Landlock or seccomp): the namespace has no route.
+        \\sys.exit(0 if e in (errno.ENETUNREACH, errno.ECONNREFUSED, errno.EADDRNOTAVAIL) else 10 + e)
+    , .{port});
+    var d: root.Diag = .{};
+    const c = launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .net_proxy = true, .workspace = ws, .argv = &.{ "/usr/bin/python3", "-c", py }, .stdout = .devnull, .stderr = .devnull, .diag = &d }) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    defer root.release(c);
+    try testing.expectEqual(@as(u32, 0), try root.wait(c));
+    try testing.expect(c.ns_flags & linux.CLONE.NEWNET != 0);
+    try testing.expect(!c.reduced.inet_seccomp and !c.reduced.host_unix);
 }
 
 test "light: no pid namespace and no cgroup is refused before the program runs (real, root)" {
