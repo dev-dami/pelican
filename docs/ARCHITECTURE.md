@@ -282,6 +282,8 @@ Benchmarks must report these separately: raw sandbox start vs full agent start, 
 
 When an agent is waiting on an external event and doesn't need its native processes kept, eviction is the default, because it packs the most agents onto a host. Full process hibernation comes later, since it is much harder than resuming a session.
 
+For Claude Code and Codex agents, eviction takes the form of per-turn exec: no process between turns, the CLI's own session resume on the next turn, and admission limited by CPU as well as RAM. Suspend is `cgroup.freeze` for short holds. The measurements and the reasoning are in [ADR 0001: agent density](adr/0001-agent-density.md).
+
 ## 10. Repository layout (target)
 
 ```
