@@ -159,19 +159,24 @@ step_oom() {
   sleep 8
   kill -0 "$daemon_pid" 2>/dev/null || alive=0
   if [[ $alive -eq 1 ]]; then ok "oom: daemon survived the OOM burst"; else notok "oom: daemon died in the OOM burst"; diag "$(grep -v 'exited (signal\|reason oom' "$work/daemon.log" | tail -n 15)"; return; fi
-  for _ in $(seq 10); do
-    P list >/dev/null 2>&1 || { out="list failed: $(P list 2>&1 | tail -n 2)"; break; }
-    for k in $(seq 1 12); do
-      [[ "$(state m$k)" == active ]] && continue
-      out="$(P resume m$k 2>&1)"; [[ "$out" == *"m$k active"* ]] && { got=1; break 2; }
-    done
+  # The hog re-thrashes on every relaunch, so the governor may hold resumes
+  # while PSI is high (`pressure`): that is the gate working. What must not
+  # happen is the old wedge: nothing running, yet admission queued
+  # `memory` for good. Hibernate everything, then a small spawn must be
+  # admitted once pressure settles (bounded wait), never queued `memory`.
+  for k in $(seq 1 12); do [[ "$(state m$k)" == evicted ]] || P hibernate m$k >/dev/null 2>&1; done
+  local mem_q=0 end=$((SECONDS + 75))
+  while (( SECONDS < end )); do
+    out="$(P spawn z1 --image minimal -- sh -c "sleep 100000; : $mark" 2>&1)"
+    [[ "$out" == *"(memory)"* ]] && mem_q=1
+    [[ "$(state z1)" == active ]] && { got=1; break; }
+    [[ -n "$(state z1)" ]] && P destroy z1 >/dev/null 2>&1
     sleep 2
   done
-  if [[ $got -eq 1 ]]; then ok "oom: a resume is admitted after the burst"; else notok "oom: no resume admitted after the burst"; diag "$out"; diag "$(P status 2>&1)"; diag "$(P list 2>&1)"; diag "$(tail -n 15 "$work/daemon.log")"; fi
-  # Hibernate everything: active drops and a spawn must be admitted.
-  for k in $(seq 1 12); do [[ "$(state m$k)" == active ]] && P hibernate m$k >/dev/null 2>&1; done
-  out="$(P spawn z1 --image minimal -- sleep 1000 2>&1)"
-  if [[ "$out" == *active* ]]; then ok "oom: spawn admitted once the burst is hibernated"; else notok "oom: spawn after the burst"; diag "$out"; fi
+  if [[ $got -eq 1 ]]; then ok "oom: a spawn is admitted after the burst is hibernated"; else notok "oom: no spawn admitted after the burst"; diag "$out"; diag "$(P status 2>&1)"; diag "$(P list 2>&1)"; diag "$(tail -n 15 "$work/daemon.log")"; fi
+  if [[ $mem_q -eq 0 ]]; then ok "oom: never queued (memory) with nothing running"; else notok "oom: queued (memory) with nothing running"; fi
+  out="$(P resume m1 2>&1)"
+  diag "resume m1 after the burst: $out"
 }
 
 fill_disk() { dd if=/dev/zero of="$PELICAN_DATA_DIR/fill" bs=1M 2>/dev/null; sync; }

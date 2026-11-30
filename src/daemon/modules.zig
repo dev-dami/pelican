@@ -963,7 +963,16 @@ pub const Modules = struct {
         // only the target), so only parent.max is ever written.
         if (self.tree) |t| if (held == null) {
             var buf: [32]u8 = undefined;
-            cgroup.fs.write(t.base.fd, "memory.high", fmtMax(&buf, plan.parent.high)) catch |e|
+            // Never a parent memory.high: the daemon's own runtime/ group
+            // sits under base, and the kernel throttles every task below an
+            // ancestor over its high, the daemon included. After an OOM
+            // burst left instances over their highs, the daemon slept in
+            // mem_cgroup_handle_over_high for minutes and could not evict
+            // anything (every request timed out). The per-instance highs
+            // (sum <= pool) do the soft limiting; base memory.max stays the
+            // hard cap.
+            _ = plan.parent.high;
+            cgroup.fs.write(t.base.fd, "memory.high", "max") catch |e|
                 self.say("governor: parent memory.high: {s}", .{@errorName(e)});
             cgroup.fs.write(t.base.fd, "memory.max", fmtMax(&buf, plan.parent.max)) catch |e|
                 self.say("governor: parent memory.max: {s}", .{@errorName(e)});
