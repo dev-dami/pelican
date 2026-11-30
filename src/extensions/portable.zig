@@ -359,7 +359,7 @@ fn fid(obj: std.json.ObjectMap) DecodeError!u64 {
 /// Topics only the daemon and instances emit: `pelican.*`, `instance.*`,
 /// and `<instance>.completed` / `<instance>.failed`.
 pub fn reservedTopic(t: []const u8) bool {
-    if (std.mem.startsWith(u8, t, "pelican.") or std.mem.startsWith(u8, t, "instance.")) return true;
+    if (std.mem.startsWith(u8, t, "pelican.") or std.mem.startsWith(u8, t, "instance.") or std.mem.startsWith(u8, t, "host.storage")) return true;
     if (std.mem.eql(u8, t, "pelican") or std.mem.eql(u8, t, "instance")) return true;
     const dot = std.mem.indexOfScalar(u8, t, '.') orelse return false;
     const rest = t[dot + 1 ..];

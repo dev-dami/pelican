@@ -182,9 +182,17 @@ const Exec = struct {
     /// Monotonic ms the turn is killed at; maxInt = never.
     deadline: i64 = std.math.maxInt(i64),
     timed_out: bool = false,
+    /// The leader exited: `deadline` is now the end of the pipe grace
+    /// period (turn_grace_ms), after which the tree is killed and the
+    /// turn completes with what it has (not a timeout).
+    grace: bool = false,
     /// TurnHandle.kill_fd (owned): the instance cgroup, for cgroup.kill.
     kill_fd: i32 = -1,
 };
+
+/// After a turn's leader exits, how long its pipes may stay open (tool
+/// children still writing) before the tree is killed and the turn ends.
+pub const turn_grace_ms: i64 = 2000;
 
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -278,7 +286,9 @@ pub const Server = struct {
         for (self.execs.items) |e| if (e.turn != null and !e.timed_out) {
             due = @min(due, e.deadline);
         };
-        var timeout: i32 = @intCast(std.math.clamp(due - now, 0, 60_000));
+        // Never a zero-timeout spin: expired timers are dropped or acted on
+        // after the wait, so at least 1 ms passes.
+        var timeout: i32 = @intCast(std.math.clamp(due - now, 1, 60_000));
         if (max_wait_ms >= 0) timeout = @min(timeout, max_wait_ms);
         const ready = try self.loop.wait(timeout);
         for (ready) |r| self.onReady(r);
@@ -1019,8 +1029,8 @@ pub const Server = struct {
                 if (!protocol.validTopic(topic, false)) return self.sendError(c, req.id, protocol.code.bad_params, "topic must be 1..127 chars of [A-Za-z0-9._-]");
                 // Reserved namespaces carry daemon events; clients may await
                 // them but never forge them.
-                if (std.mem.startsWith(u8, topic, "pelican.") or std.mem.startsWith(u8, topic, "instance."))
-                    return self.sendError(c, req.id, protocol.code.permission_denied, "topics under pelican.* and instance.* are reserved for the daemon");
+                if (std.mem.startsWith(u8, topic, "pelican.") or std.mem.startsWith(u8, topic, "instance.") or std.mem.startsWith(u8, topic, "host.storage"))
+                    return self.sendError(c, req.id, protocol.code.permission_denied, "topics under pelican.*, instance.* and host.storage* are reserved for the daemon");
                 // Lifecycle events (`<id>.completed`, `<id>.failed`) come only
                 // from the daemon: a forged one would wake awaiters and fire
                 // actions. The backend also refuses any `<id>.*` of an
@@ -1249,13 +1259,35 @@ pub const Server = struct {
         if (e.pidfd >= 0 and !e.exited) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
     }
 
-    /// Turns past their deadline are killed; their exit then reports the timeout.
+    /// Turns past their deadline are killed; their exit then reports the
+    /// timeout. A turn whose leader exited and whose grace period ended:
+    /// the tree is killed, its pipes closed, and it completes now.
     fn expireTurns(self: *Server, now: i64) void {
-        for (self.execs.items) |e| {
-            if (e.turn == null or e.timed_out or e.exited or now < e.deadline) continue;
-            e.timed_out = true;
-            self.log("turn on {s}: timed out; killing its process tree", .{e.turn_name});
+        var i: usize = 0;
+        while (i < self.execs.items.len) {
+            const e = self.execs.items[i];
+            if (e.turn == null or e.timed_out or now < e.deadline) {
+                i += 1;
+                continue;
+            }
+            if (!e.exited) {
+                e.timed_out = true;
+                self.log("turn on {s}: timed out; killing its process tree", .{e.turn_name});
+                killTurn(e);
+                i += 1;
+                continue;
+            }
+            // Grace over: whatever still holds the pipes dies with the tree.
+            self.log("turn on {s}: pipes still open {d} ms after the agent exited; killing what is left", .{ e.turn_name, turn_grace_ms });
             killTurn(e);
+            for ([_]*i32{ &e.out_fd, &e.err_fd }) |fd| if (fd.* >= 0) {
+                self.loop.remove(fd.*);
+                _ = linux.close(fd.*);
+                fd.* = -1;
+            };
+            const before = self.execs.items.len;
+            self.settleExec(e, self.conns.get(e.conn_id));
+            if (self.execs.items.len == before) i += 1;
         }
     }
 
@@ -1402,9 +1434,18 @@ pub const Server = struct {
                     }
                 }
                 self.loop.remove(e.pidfd);
+                if (e.turn != null and !e.timed_out and !e.grace) {
+                    e.grace = true;
+                    e.deadline = @min(e.deadline, loop_mod.nowMs() +| turn_grace_ms);
+                }
             },
             else => {},
         }
+        self.settleExec(e, c);
+    }
+
+    /// Complete an exec (or turn) once it exited and its pipes are closed.
+    fn settleExec(self: *Server, e: *Exec, c: ?*Conn) void {
         if (e.exited and e.out_fd < 0 and e.err_fd < 0 and e.turn != null) {
             self.finishTurn(e, c, .{
                 .exited = e.wait_errno == .SUCCESS,
@@ -1567,6 +1608,16 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "last_active_ms", r.last_active_ms);
     if (r.warning.len > 0) try o.str(a, "warning", r.warning);
     try o.boolean(a, "has_program", r.has_program);
+    if (r.storage_mode.len > 0) {
+        try o.int(a, "storage_used", r.storage_used);
+        try o.int(a, "storage_max", r.storage_max);
+        try o.str(a, "storage_mode", r.storage_mode);
+        try o.int(a, "storage_scanned_ms", r.storage_scanned_ms);
+        try o.boolean(a, "storage_exceeded", r.storage_exceeded);
+        try o.int(a, "storage_inodes", r.storage_inodes);
+        if (r.storage_reason.len > 0) try o.str(a, "storage_reason", r.storage_reason);
+        if (r.storage_action.len > 0) try o.str(a, "storage_action", r.storage_action);
+    }
     return o.value();
 }
 

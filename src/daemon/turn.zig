@@ -33,11 +33,19 @@ pub const Registry = struct {
 
 /// Largest string carried in one event or result (bytes); longer ones are cut.
 pub const max_event_str: usize = 64 * 1024;
+/// The prompt is one argv element: under MAX_ARG_STRLEN (128 KiB) with a
+/// margin. Longer prompts would go through a file or stdin (not yet).
+pub const max_prompt: usize = 128 * 1024 - 4096;
+/// A CLI session id: [A-Za-z0-9._:-], no leading '-', at most this long.
+pub const max_session: usize = 128;
+/// How long stopFor waits for a killed turn's tree to be gone.
+const stop_wait_ms: u32 = 3000;
 /// Stderr kept for a failed turn's message.
 pub const stderr_tail: usize = 4096;
 /// Where the CLI binary and the agent home appear on the full rung.
 pub const full_bin_dir = "opt/pelican/agents";
 pub const full_home = "home/agent";
+const no_core = [_]isolation.Rlimit{.{ .resource = .CORE, .soft = 0, .hard = 0 }};
 /// Every turn's env besides the adapter's (a2-image `builder.agent_env`).
 pub const agent_env = [_][]const u8{
     "LANG=C.UTF-8",
@@ -348,8 +356,10 @@ fn failMsg(a: std.mem.Allocator, c: []const u8, comptime fmt: []const u8, args: 
 pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnRequest) be.Outcome(be.TurnHandle) {
     const H = be.TurnHandle;
     const name = req.name;
-    if (req.prompt.len == 0 or req.prompt.len > 256 * 1024 or std.mem.indexOfScalar(u8, req.prompt, 0) != null)
-        return be.fail(H, protocol.code.bad_params, "prompt must be 1 byte .. 256 KiB with no NUL");
+    if (req.prompt.len == 0 or std.mem.indexOfScalar(u8, req.prompt, 0) != null)
+        return be.fail(H, protocol.code.bad_params, "prompt must be 1 byte or more with no NUL");
+    if (req.prompt.len > max_prompt)
+        return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (it is passed as one command-line argument, limit 128 KiB)", .{ req.prompt.len, max_prompt });
     const meta = m.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
     const am = readMeta(m, a, name) orelse
         return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
@@ -358,6 +368,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return failMsg(a, protocol.code.invalid_state, "instance '{s}' is hibernated; resume it first: pelican resume {s}", .{ name, name });
     if (m.turns.map.contains(name))
         return failMsg(a, protocol.code.busy, "a turn is already running on '{s}' (one turn at a time per instance); retry when it ends", .{name});
+    if (m.storageRefusal(a, name, "turn")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
     switch (hostexec.decide(m.rung, m.allowHostExec(), caller.uid, linux.geteuid())) {
         .refuse_unknown_rung => |d| return be.fail(H, protocol.code.unsupported, d.message()),
         .refuse_not_opted_in, .refuse_caller => |d| return be.fail(H, protocol.code.permission_denied, d.message()),
@@ -447,7 +458,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     env.appendSlice(a, &agent_env) catch {};
     if (rung != .full) env.append(a, std.fmt.allocPrint(a, "TMPDIR={s}/tmp", .{inst_dir}) catch "TMPDIR=/tmp") catch {};
 
-    var extra: modules.LaunchExtra = .{ .stdout = .pipe, .stderr = .pipe };
+    // No core dump of a process holding the key in its env.
+    var extra: modules.LaunchExtra = .{ .stdout = .pipe, .stderr = .pipe, .rlimits = &no_core };
     var bin_binds: []images.OpenBind = &.{};
     defer images.closeBinds(bin_binds);
     if (rung == .full) {
@@ -502,7 +514,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     isolation.release(child);
     meta.last_active_ms = loop_mod.wallMs();
 
-    const t = Turn.create(m, name, kind, am, secret, proxy) catch {
+    const t = Turn.create(m, name, kind, am, secret, proxy, meta.created_ms, h.exec.pidfd, h.kill_fd) catch {
         if (proxy) |px| px.stop();
         _ = linux.pidfd_send_signal(h.exec.pidfd, .KILL, null, 0);
         if (g) |grp| cgroup.killAll(grp.*) catch {};
@@ -530,8 +542,24 @@ pub const Turn = struct {
     secret: []const u8,
     owner: ?u32,
     started_ms: i64,
-    session: ?[]const u8 = null,
-    result: ?struct { ok: bool, message: []const u8 } = null,
+    /// The instance this turn belongs to: its created_ms when the turn
+    /// started. A destroyed-then-respawned same-name instance differs.
+    created_ms: i64,
+    /// Own dups: the leader's pidfd and the instance cgroup (-1: none), so
+    /// stopFor can kill and wait without the server, and the end of the
+    /// turn never resolves the cgroup by name.
+    pidfd: i32 = -1,
+    cg_fd: i32 = -1,
+    /// Stopped by its instance (hibernate, destroy, storage): no longer in
+    /// the registry; its end touches neither cgroup nor agent.json.
+    detached: bool = false,
+    /// A stream session id that failed validation: the turn fails.
+    bad_session: bool = false,
+    /// Latest session id only (bounded, no arena growth).
+    session_buf: [max_session]u8 = undefined,
+    session_len: usize = 0,
+    /// Latest result only; message in gpa, at most max_event_str bytes.
+    result: ?struct { ok: bool, message: []u8 } = null,
     usage: ?agents.Usage = null,
     tools: u32 = 0,
     tail: [stderr_tail]u8 = undefined,
@@ -541,7 +569,7 @@ pub const Turn = struct {
 
     const vtable: be.TurnSink.VTable = .{ .stdout = onStdout, .stderr = onStderr, .finish = onFinish };
 
-    fn create(m: *Modules, name: []const u8, kind: agents.Kind, am: Meta, secret: []const u8, proxy: ?*egress.Proxy) !*Turn {
+    fn create(m: *Modules, name: []const u8, kind: agents.Kind, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, created_ms: i64, pidfd: i32, cg_fd: i32) !*Turn {
         const t = try m.gpa.create(Turn);
         errdefer m.gpa.destroy(t);
         t.* = .{
@@ -554,9 +582,15 @@ pub const Turn = struct {
             .secret = undefined,
             .owner = m.owners.get(name),
             .started_ms = loop_mod.wallMs(),
+            .created_ms = created_ms,
             .proxy = proxy,
         };
         errdefer t.arena.deinit();
+        t.pidfd = modules.dupFd(pidfd);
+        errdefer fsx.closeFd(t.pidfd);
+        if (cg_fd >= 0) t.cg_fd = modules.dupFd(cg_fd);
+        errdefer fsx.closeFd(t.cg_fd);
+        if (t.pidfd < 0 or (cg_fd >= 0 and t.cg_fd < 0)) return error.OutOfMemory;
         const a = t.arena.allocator();
         t.name = try a.dupe(u8, name);
         t.secret = try a.dupe(u8, secret);
@@ -576,9 +610,35 @@ pub const Turn = struct {
         return t;
     }
 
+    fn session(t: *const Turn) ?[]const u8 {
+        return if (t.session_len > 0) t.session_buf[0..t.session_len] else null;
+    }
+
+    /// Kill the whole tree: cgroup.kill on its own cgroup fd, then the
+    /// leader's pidfd (cgroup-less: the leader is its pid namespace's
+    /// init, so the namespace dies with it).
+    fn killTree(t: *Turn) void {
+        if (t.cg_fd >= 0) cgroup.killAll(.{ .path = "", .fd = t.cg_fd }) catch {};
+        if (t.pidfd >= 0) _ = linux.pidfd_send_signal(t.pidfd, .KILL, null, 0);
+    }
+
+    /// Whether the tree is gone: the leader exited and the cgroup is empty.
+    fn treeGone(t: *Turn) bool {
+        var pfd = [1]linux.pollfd{.{ .fd = t.pidfd, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = linux.poll(&pfd, 1, 0);
+        if (!(linux.errno(rc) == .SUCCESS and rc > 0)) return false;
+        if (t.cg_fd >= 0) return !(cgroup.isPopulated(.{ .path = "", .fd = t.cg_fd }) catch false);
+        return true;
+    }
+
     fn destroy(t: *Turn) void {
         if (t.proxy) |px| px.stop();
-        _ = t.m.turns.map.remove(t.name);
+        if (!t.detached) if (t.m.turns.map.get(t.name)) |cur| if (cur == t) {
+            _ = t.m.turns.map.remove(t.name);
+        };
+        if (t.result) |r| t.m.gpa.free(r.message);
+        fsx.closeFd(t.pidfd);
+        fsx.closeFd(t.cg_fd);
         t.parser.deinit();
         t.arena.deinit();
         t.m.gpa.destroy(t);
@@ -606,7 +666,7 @@ pub const Turn = struct {
 
     fn push(t: *Turn, a: std.mem.Allocator, out: *std.ArrayList(be.Event), what: []const u8, o: protocol.Obj) error{OutOfMemory}!void {
         var obj = o;
-        try obj.str(a, "instance", t.name);
+        try obj.str(a, "instance", try a.dupe(u8, t.name));
         try obj.str(a, "agent", @tagName(t.kind));
         try out.append(a, .{
             .topic = try std.fmt.allocPrint(a, "{s}.agent.{s}", .{ t.name, what }),
@@ -630,8 +690,16 @@ pub const Turn = struct {
         var o = protocol.Obj.init(a);
         switch (ev) {
             .session => |id| {
-                if (t.session == null or !std.mem.eql(u8, t.session.?, id)) t.session = try t.arena.allocator().dupe(u8, id);
-                try o.str(a, "session", try t.cut(a, id));
+                if (!validSession(id, t.secret)) {
+                    // Never persisted nor resumed: the turn fails.
+                    t.bad_session = true;
+                    try o.str(a, "message", try std.fmt.allocPrint(a, "the agent printed an invalid session id ({d} bytes); it is not saved and the turn fails", .{id.len}));
+                    try t.push(a, out, "notice", o);
+                    return;
+                }
+                @memcpy(t.session_buf[0..id.len], id);
+                t.session_len = id.len;
+                try o.str(a, "session", id);
                 try o.boolean(a, "resumed", if (t.meta.session) |s| std.mem.eql(u8, s, id) else false);
                 try t.push(a, out, "session", o);
             },
@@ -661,7 +729,10 @@ pub const Turn = struct {
                 try t.push(a, out, "usage", try usageObj(a, u));
             },
             .result => |r| {
-                t.result = .{ .ok = r.ok, .message = try t.cut(t.arena.allocator(), r.message) };
+                const msg = try t.cut(a, r.message);
+                const keep = try t.m.gpa.dupe(u8, msg);
+                if (t.result) |old| t.m.gpa.free(old.message);
+                t.result = .{ .ok = r.ok, .message = keep };
                 try o.boolean(a, "ok", r.ok);
                 try o.str(a, "message", try t.cut(a, r.message));
                 try t.push(a, out, "result", o);
@@ -706,12 +777,32 @@ pub const Turn = struct {
         var out: std.ArrayList(be.Event) = .empty;
         var c: Collect = .{ .t = t, .a = a, .out = &out };
         t.parser.finish(&c) catch {};
-        // Nothing of the turn outlives it: tool children left behind die.
-        if (m.groupFor(t.name)) |g| cgroup.killAll(g.*) catch {};
+        // Nothing of the turn outlives it: tool children left behind die
+        // (its own cgroup fd, never a lookup by name).
+        t.killTree();
+        const fail = struct {
+            fn f(tt: *Turn, aa: std.mem.Allocator, o: *std.ArrayList(be.Event), code: []const u8, msg: []const u8) be.TurnFinish {
+                var ob = protocol.Obj.init(aa);
+                ob.str(aa, "reason", code) catch {};
+                ob.str(aa, "message", msg) catch {};
+                tt.push(aa, o, "error", ob) catch {};
+                return .{ .events = o.items, .result = .{ .fail = .{ .code = code, .message = msg } } };
+            }
+        }.f;
+        // Same instance (not stopped, not destroyed and respawned)?
+        const same = !t.detached and if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
+        if (!same) {
+            m.say("turn on {s}: ended after its instance was stopped or destroyed; nothing saved", .{t.name});
+            var ro = protocol.Obj.init(a);
+            ro.boolean(a, "ok", false) catch {};
+            ro.str(a, "error", "instance stopped") catch {};
+            t.push(a, &out, "result", ro) catch {};
+            return fail(t, a, &out, protocol.code.invalid_state, "instance stopped (hibernated, destroyed or evicted) during the turn; its process tree was killed and nothing was saved");
+        }
         // The next turn resumes this session (kept even for a failed turn:
-        // the CLI wrote it). Only while the instance still exists.
+        // the CLI wrote it).
         var persisted = true;
-        if (t.session) |s| if (t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s)) {
+        if (t.session()) |s| if (t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s)) {
             if (m.st.get(t.name)) |_| {
                 var meta = t.meta;
                 meta.session = s;
@@ -724,15 +815,6 @@ pub const Turn = struct {
         const dur = loop_mod.wallMs() - t.started_ms;
         const tail = std.mem.trim(u8, redact(a, t.tail[0..t.tail_len], t.secret), " \t\r\n");
         const tail_msg = if (tail.len > 0) std.fmt.allocPrint(a, "; stderr: {s}", .{tail}) catch "" else "";
-        const fail = struct {
-            fn f(tt: *Turn, aa: std.mem.Allocator, o: *std.ArrayList(be.Event), code: []const u8, msg: []const u8) be.TurnFinish {
-                var ob = protocol.Obj.init(aa);
-                ob.str(aa, "reason", code) catch {};
-                ob.str(aa, "message", msg) catch {};
-                tt.push(aa, o, "error", ob) catch {};
-                return .{ .events = o.items, .result = .{ .fail = .{ .code = code, .message = msg } } };
-            }
-        }.f;
         if (end.cancelled) {
             m.say("turn on {s}: cancelled (client gone or daemon stopping); process tree killed", .{t.name});
             return fail(t, a, &out, protocol.code.shutting_down, "turn cancelled; its process tree was killed");
@@ -741,18 +823,23 @@ pub const Turn = struct {
             m.say("turn on {s}: timed out after {d} ms", .{ t.name, dur });
             return fail(t, a, &out, protocol.code.timeout, std.fmt.allocPrint(a, "turn timed out after {d}s; its whole process tree was killed{s}", .{ @divTrunc(dur, 1000), tail_msg }) catch "turn timed out");
         }
+        if (t.bad_session) {
+            m.say("turn on {s}: invalid session id from {s}; not saved", .{ t.name, @tagName(t.kind) });
+            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} printed an invalid session id (allowed: [A-Za-z0-9._:-], no leading '-', at most {d} bytes); it was not saved", .{ @tagName(t.kind), max_session }) catch "invalid session id");
+        }
         const r = t.result orelse {
             const how = if (!end.exited) "with an unknown status" else if (end.signal != 0) std.fmt.allocPrint(a, "on signal {d}", .{end.signal}) catch "on a signal" else std.fmt.allocPrint(a, "with code {d}", .{end.exit_code}) catch "";
             m.say("turn on {s}: {s} exited {s} without a result", .{ t.name, @tagName(t.kind), how });
             return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} exited {s} without a result event{s}", .{ @tagName(t.kind), how, tail_msg }) catch "turn failed");
         };
         var o = protocol.Obj.init(a);
-        o.str(a, "instance", t.name) catch {};
+        o.str(a, "instance", a.dupe(u8, t.name) catch "") catch {};
         o.str(a, "agent", @tagName(t.kind)) catch {};
         o.boolean(a, "ok", r.ok) catch {};
-        o.str(a, "message", r.message) catch {};
-        if (t.session) |s| o.str(a, "session", s) catch {};
-        o.boolean(a, "session_saved", persisted and t.session != null) catch {};
+        // Copied into `a`: the turn (and its buffers) is freed on return.
+        o.str(a, "message", a.dupe(u8, r.message) catch "") catch {};
+        if (t.session()) |s| o.str(a, "session", a.dupe(u8, s) catch "") catch {};
+        o.boolean(a, "session_saved", persisted and t.session() != null) catch {};
         o.int(a, "exit_code", end.exit_code) catch {};
         o.int(a, "duration_ms", dur) catch {};
         o.int(a, "tool_calls", t.tools) catch {};
@@ -762,7 +849,57 @@ pub const Turn = struct {
     }
 };
 
+/// A session id from the CLI's stream is used as an argv element of the
+/// next turn and stored in agent.json: [A-Za-z0-9._:-], no leading '-',
+/// 1..max_session bytes, and never the credential.
+pub fn validSession(id: []const u8, secret: []const u8) bool {
+    if (id.len == 0 or id.len > max_session or id[0] == '-') return false;
+    for (id) |ch| switch (ch) {
+        'A'...'Z', 'a'...'z', '0'...'9', '.', '_', ':', '-' => {},
+        else => return false,
+    };
+    if (secret.len > 0 and std.mem.indexOf(u8, id, secret) != null) return false;
+    return true;
+}
+
+/// The instance `name` is stopping (hibernate, destroy, storage stop): kill
+/// its running turn's whole tree and wait for it to be gone. The turn
+/// leaves the registry at once (a new one may start after the stop); the
+/// server still reaps and answers it ("instance stopped"). false = the
+/// tree was not gone within stop_wait_ms (the stop is refused, retried).
+pub fn stopFor(m: *Modules, name: []const u8) bool {
+    const t = m.turns.map.get(name) orelse return true;
+    t.killTree();
+    var waited: u32 = 0;
+    while (!t.treeGone()) : (waited += 20) {
+        if (waited >= stop_wait_ms) {
+            m.say("turn on {s}: killed but not gone after {d} ms", .{ name, stop_wait_ms });
+            return false;
+        }
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+        t.killTree();
+    }
+    _ = m.turns.map.remove(name);
+    t.detached = true;
+    m.say("turn on {s}: stopped with its instance; process tree killed", .{name});
+    return true;
+}
+
 // ---- tests -------------------------------------------------------------------
+
+test "validSession" {
+    const ok = [_][]const u8{ "d392f1e4-5b0a-4c8e-9f21-0a1b2c3d4e5f", "01a22df6-a876-7010-9fda-9cb81740005b", "a.b_c:d" };
+    for (ok) |s| try std.testing.expect(validSession(s, "sk-secret"));
+    const bad = [_][]const u8{ "", "-rf", "a b", "a/b", "x\ny", "--resume", "sk-secret", "pre-sk-secret-post", "a\x00b" };
+    for (bad) |s| try std.testing.expect(!validSession(s, "sk-secret"));
+    try std.testing.expect(!validSession("a" ** (max_session + 1), ""));
+    try std.testing.expect(validSession("a" ** max_session, ""));
+}
+
+test "max_prompt fits one argv element" {
+    try std.testing.expect(max_prompt < 128 * 1024);
+}
 
 test "checkSpawn" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);

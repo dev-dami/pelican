@@ -97,7 +97,7 @@ Per request:
   uid from `SO_PEERCRED` (`src/daemon/server.zig`). Every event the daemon
   raises itself (lifecycle, `pelican.instance.*`, `pelican.action.failed`)
   carries `source: "pelican"` (`src/daemon/modules.zig`).
-- Reserved topics: `pelican.*` and `instance.*` are emitted only by the
+- Reserved topics: `pelican.*`, `instance.*` and `host.storage*` are emitted only by the
   daemon. An `emit` on them gets `permission_denied`. So are lifecycle
   topics: `<name>.completed` and `<name>.failed` for any name, and every
   `<id>.*` topic whose `<id>` is an existing instance, admin or not.
@@ -123,6 +123,10 @@ Daemon-generated events:
 | `pelican.instance.rejected` | the governor refuses a queued request | `{"instance":"<id>","reason":"..."}` |
 | `pelican.instance.evicted` | the governor evicts an instance to free memory | `{"instance":"<id>","reason":"..."}` |
 | `pelican.instance.launch_failed` | an admitted instance's process could not start | `{"instance":"<id>","reason":"..."}` |
+| `instance.storage_exceeded` | an instance passed `instance.storage_max` or `instance.inodes_max`, or its scans fail closed (soft: it is frozen, or evicted where there is no cgroup, and exec/resume/launch/actions/growing writes are refused; hard: it reached its project quota) | `{"instance":"<id>","used":N,"limit":N,"inodes":N,"inodes_limit":N,"mode":"soft","reason":"storage_max"}`; mode `hard`; reason `storage_max`, `inodes_max`, `tree deeper than the scan allows` or `scan failed: <error>` |
+| `instance.storage_ok` | it is back under the limit (files removed, or the limit raised by a reload); soft: thawed | same as above |
+| `host.storage_exceeded` | the measured total passed `host.storage`; the instances that grew most past their reservation are stopped (admins only) | `{"used":N,"limit":N,"stopped":["<id>",...]}` |
+| `host.storage_ok` | the total is back under; they are released | same as above |
 | `pelican.action.failed` | an `[actions]` rule could not run | `{"action":"...","instance":"<id>","topic":"...","reason":"..."}` |
 
 All of them carry `source: "pelican"`. A client can never forge one: the
@@ -241,6 +245,15 @@ running without them.
 
 States: `created active idle awaiting evicted destroyed`. `last_active_ms` is
 wall-clock milliseconds since the epoch, and 0 means never active.
+
+Each row also carries the storage quota: `storage_used` (bytes, last
+measurement), `storage_max` (bytes, 0 = unlimited), `storage_mode` (`soft`
+or `hard`), `storage_scanned_ms` (wall ms of the measurement, 0 = not yet)
+`storage_inodes`, `storage_exceeded` (bool), and when over `storage_reason`
+(`storage_max`, `inodes_max`, `scan failed: ...`, `host.storage exceeded`)
+and `storage_action` (`frozen`, `evicted`, `refused`). `exec`, `resume` and a
+non-empty `write` of a stopped instance fail with `limit_reached`; so do
+`spawn` and `resume` once the measured total reaches `host.storage`.
 
 ### spawn
 

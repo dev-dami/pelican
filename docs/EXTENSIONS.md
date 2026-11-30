@@ -137,7 +137,7 @@ Rules:
 
 - Topic globs: `*` matches any run of characters, dots included. `?` matches one character.
 - An extension never receives events it emitted itself.
-- Emit rights are the operator's: `[extensions.<name>] emits` grants topics, and the hello's `emits` can only narrow them. With no `emits` in config, every emit is rejected. `pelican.*`, `instance.*` and `<instance>.completed` / `<instance>.failed` (two segments) are reserved for the daemon and instances and are always rejected.
+- Emit rights are the operator's: `[extensions.<name>] emits` grants topics, and the hello's `emits` can only narrow them. With no `emits` in config, every emit is rejected. `pelican.*`, `instance.*`, `host.storage*` and `<instance>.completed` / `<instance>.failed` (two segments) are reserved for the daemon and instances and are always rejected.
 - Emitted events go back into the daemon like any other event, so `[actions]` and other extensions see them. Their `source` is `ext:<name>`.
 - Hooks fail open by default. A timeout or crash counts as `allow`, so a broken extension can't wedge instance lifecycles. The extension is restarted. Any one `allow:false` denies the step, and the first reason wins. Hooks run on every registered extension in parallel, so the wait is bounded by the largest `timeout` involved.
 - `allow` must be a JSON boolean. A missing or non-boolean `allow` is never approval: from a `required` extension it denies the spawn; from any other extension the reply is logged and ignored.

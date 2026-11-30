@@ -138,6 +138,7 @@ cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
 memory_min = "32MiB"
 memory_default = "256MiB"
 memory_max = "256MiB"
+storage_max = "64MiB"
 
 [security]
 # The mock listens on host loopback: full rung needs the shared host netns
@@ -172,7 +173,9 @@ diag "rung: $rung"
 # instance cgroup; rootless, the hard-linked CLIs (paths unique to this run)
 # and the tool's marker process. (Claude Code refuses a bare `sleep`.)
 agent_procs() {
-  if [[ $is_root -eq 1 ]]; then pgrep -u "$sb" 2>/dev/null; else pgrep -f "^($CL|$CX)( |$)" 2>/dev/null; fi
+  # Root: everything in any instance cgroup of this run (not by uid: the
+  # host may run unrelated processes under the uid useradd picks).
+  if [[ $is_root -eq 1 ]]; then find "$cg" -path "*/i-*" -name cgroup.procs -exec cat {} + 2>/dev/null; else pgrep -f "^($CL|$CX)( |$)" 2>/dev/null; fi
   pgrep -f "dev/null -s 3$$" 2>/dev/null
 }
 procs_of() {
@@ -201,7 +204,8 @@ leg() { # $1 = claude|codex  $2 = instance name
   check "$kind: turn 1 streamed a tool call and a result" grep -q '^\[tool\]' "$work/$i.t1.err" || { diag "$out"; diag "$(cat "$work/$i.t1.err")"; }
   out="$(P read "$i" "marker-$kind.txt" 2>&1)"
   check "$kind: the tool's shell command ran inside the instance (workspace side effect)" test "$out" = "side-effect-$kind" || diag "read: $out"
-  check "$kind: no process in the instance between turns" test -z "$(procs_of "$i")"
+  sleep 0.3
+  check "$kind: no process in the instance between turns" test -z "$(procs_of "$i")" || diag "$(procs_of "$i" | xargs -r ps -o pid,user,stat,args -p | cut -c1-160; find "$cg" -type d -name "*$i*")"
   out="$(P turn "$i" "second-$kind-$$ continue" --json 2>&1)"; rc=$?
   check "$kind: turn 2 exits 0" test $rc -eq 0 || diag "$out"
   s2="$(meta_session "$i")"
@@ -245,6 +249,53 @@ mockset "/__set?cmd=true"
 out="$(P turn c2 "after-timeout-$$" 2>&1)"
 check "the next turn after a timeout works" test $? -eq 0 || diag "$out"
 
+# --- the instance stops during a turn ------------------------------------------
+# hibernate: the turn is killed and reaped, answered "instance stopped";
+# the session saved before survives (resume + turn works).
+mockset "/__set?secs=6"
+sess_c2="$(meta_session c2)"
+P turn c2 "stopme-$$" >"$work/stop.out" 2>&1 &
+bg=$!
+sleep 2
+out="$(P hibernate c2 2>&1)"; check "hibernate while a turn runs succeeds" test $? -eq 0 || diag "$out"
+wait $bg; rc=$?
+check "the running turn ends with 'instance stopped'" test $rc -ne 0 -a -n "$(grep 'instance stopped' "$work/stop.out")" || diag "rc=$rc $(cat "$work/stop.out")"
+check "no agent process left after hibernate killed the turn" test -z "$(agent_procs)" || diag "$(agent_procs)"
+mockset "/__set?secs=1"
+P resume c2 >/dev/null 2>&1
+out="$(P turn c2 "after-stop-$$" --json 2>&1)"
+check "after resume the next turn works and keeps the session" test $? -eq 0 -a -n "$sess_c2" -a "$(meta_session c2)" == "$sess_c2" || diag "$out"
+# destroy + respawn under the same name: the old turn never touches the new one.
+P spawn c3 --agent claude >/dev/null 2>&1
+mockset "/__set?secs=6"
+P turn c3 "doomed-$$" >"$work/stop3.out" 2>&1 &
+bg=$!
+sleep 2
+out="$(P destroy c3 2>&1)"; check "destroy while a turn runs succeeds" test $? -eq 0 || diag "$out"
+P spawn c3 --agent claude >/dev/null 2>&1
+wait $bg
+mockset "/__set?secs=1"
+check "the destroyed instance's turn ends with 'instance stopped'" grep -q "instance stopped" "$work/stop3.out" || diag "$(cat "$work/stop3.out")"
+sleep 0.5
+check "the respawned same-name instance has no session from the old turn" test -z "$(meta_session c3)" || diag "$(cat "$PELICAN_DATA_DIR/instances/c3/agent.json")"
+check "no agent process left after destroy killed the turn" test -z "$(agent_procs)" || diag "$(agent_procs)"
+
+# --- prompt cap (one argv element) ---------------------------------------------
+big="$(head -c 128000 /dev/zero | tr '\0' a)"
+out="$(P turn c3 "$big" 2>&1)"; rc=$?
+check "a prompt over the argv limit is refused clearly" test $rc -ne 0 -a -n "$(grep 'command-line argument' <<<"$out")" || diag "rc=$rc ${out:0:300}"
+
+# --- storage verdict refuses turns ---------------------------------------------
+dd if=/dev/zero of="$PELICAN_DATA_DIR/instances/c3/workspace/big" bs=1M count=80 status=none 2>/dev/null
+got=""
+for _ in $(seq 40); do
+  out="$(P turn c3 "over-$$" 2>&1)"
+  if grep -q "storage limit" <<<"$out"; then got=1; break; fi
+  sleep 1
+done
+check "a turn on an instance over instance.storage_max is refused" test -n "$got" || diag "$out"
+rm -f "$PELICAN_DATA_DIR/instances/c3/workspace/big"
+
 # --- credentials --------------------------------------------------------------
 check "the mock saw the configured claude key" grep -qF "\"key\":\"$key_cl\"" "$reqlog"
 check "the mock saw the configured openai key" grep -qF "\"key\":\"$key_cx\"" "$reqlog"
@@ -257,8 +308,8 @@ P spawn plain >/dev/null 2>&1
 out="$(P turn plain "hi" 2>&1)"; check "turn on a non-agent instance says how to make one" grep -q "spawn <name> --agent" <<<"$out" || diag "$out"
 out="$(P spawn bad --agent gemini 2>&1)"; check "spawn --agent with an unknown kind is refused" grep -q "unknown agent" <<<"$out" || diag "$out"
 
-for i in c1 c2 x1 plain; do P destroy "$i" >/dev/null 2>&1; done
+for i in c1 c2 c3 x1 plain; do P destroy "$i" >/dev/null 2>&1; done
 check "no agent CLI or tool process left running" test -z "$(agent_procs)"
-if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(tail -30 "$logf")"; fi
+if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(grep -av "^ " "$logf" | tail -40)"; fi
 echo "1..$n"
 [[ $failed -eq 0 ]]
