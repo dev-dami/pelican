@@ -157,6 +157,11 @@ turn_timeout = "120s"
 [agents.creds]
 claude_api_key_file = "$work/etc/claude.key"
 openai_api_key_file = "$work/etc/openai.key"
+
+[agents.gateway]
+# a2-creds: the base URLs above are the gateway's upstreams; plain http only
+# to loopback, and only with this opt-in.
+allow_http_loopback = true
 EOF
 
 if [[ $is_root -eq 1 ]]; then
