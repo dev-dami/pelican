@@ -3,7 +3,7 @@
 Pelican Core is one static binary plus a config file and a systemd unit. It
 has no runtime dependencies: no Docker, no libc, no package manager.
 Measured on x86_64 (`zig build -Doptimize=ReleaseSmall`, version
-`0.1.0-dev`):
+`0.1.0-alpha.1`):
 
 | What | Size |
 | --- | --- |
@@ -11,16 +11,18 @@ Measured on x86_64 (`zig build -Doptimize=ReleaseSmall`, version
 | release tree from `scripts/stage.sh` | 1,154,054 bytes (`du -sb`), about 1.1 MiB |
 | that tree as a `.tar.gz` | 537,675 bytes, about 525 KiB |
 
-Needs Linux with cgroup v2, on x86_64 or aarch64. The minimum kernel version
-is not settled yet. Tested on Ubuntu 24.04 (kernel 6.8).
+Needs Linux 6.5 or later with cgroup v2, on x86_64 or aarch64. The daemon
+checks for `SO_PEERPIDFD` (6.5) and `openat2` at startup and refuses to start
+without them. Tested on Ubuntu 24.04 (kernel 6.8). Building the `minimal`
+image needs a static busybox on the host (Ubuntu: `apt install busybox-static`).
 
 ## Quick install
 
-Releases are not published yet (see [Open questions](#open-questions)).
-Once they are, set `URL` to the release download directory and `VER` to the
-release version. `scripts/release.sh` names tarballs
+Releases are published as GitHub releases of the (private) `dev-dami/pelican`
+repository, so the download needs `gh` signed in with access to it. Set `VER`
+to the release version. `scripts/release.sh` names tarballs
 `pelican-<VER>-<arch>-linux.tar.gz`, where `<VER>` is `.version` in
-`build.zig.zon` (currently `0.1.0-dev`).
+`build.zig.zon` (currently `0.1.0-alpha.1`).
 
 The steps download into a fresh temp dir, check the tarball against
 `sha256sums` before unpacking anything, and only then run the installer. Do
@@ -28,12 +30,11 @@ not pipe a download into a shell.
 
 ```sh
 set -eu
-URL=https://example.invalid/pelican/releases/0.1.0-dev   # the real download dir
-VER=0.1.0-dev
+VER=0.1.0-alpha.1
 NAME="pelican-$VER-$(uname -m)-linux"
 DIR="$(mktemp -d)"
-curl -fsSL -o "$DIR/$NAME.tar.gz" "$URL/$NAME.tar.gz"
-curl -fsSL -o "$DIR/sha256sums"   "$URL/sha256sums"
+gh release download "v$VER" --repo dev-dami/pelican --dir "$DIR" \
+  --pattern "$NAME.tar.gz" --pattern sha256sums
 # Exactly one line may mention our tarball, and it must be exactly
 # "<64 hex digits><two spaces><tarball name>"; anything else stops here.
 awk -v f="$NAME.tar.gz" '
@@ -413,7 +414,8 @@ and `BUILD-INFO`, and fails if an unpacked tree is over 300 MB.
 
 ## Open questions
 
-- Release hosting and the final download URL.
+- Public release hosting: alpha releases are GitHub releases of the private repo.
 - Signed releases: until then, `sha256sums` is only as trustworthy as the
   server it came from.
-- License: `LICENSE` is a placeholder.
+- License: alpha builds are all rights reserved; a license is chosen before
+  the first public release.
