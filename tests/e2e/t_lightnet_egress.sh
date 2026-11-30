@@ -155,6 +155,13 @@ EOF
   sleep 1
   grep -q EXTOK "$ws6/loop" 2>/dev/null && notok "d: proxy still answers with the daemon dead?" || ok "d: daemon killed: the instance's proxy is gone with it ($(cat "$ws6/loop" 2>/dev/null))"
   pgrep -f -- "$mark-n6" >/dev/null && ok "d: n6 survives the daemon's kill -9" || notok "d: n6 died with the daemon"
+  # A second deployment (other data dir, same uid) started in the dead
+  # daemon's runtime leaf must not claim its tree: refused, n6 untouched.
+  imp="$work/impostor"; mkdir -p "$imp/etc" "$imp/data" "$imp/run"; chmod 700 "$imp/run"
+  cp "$PELICAN_CONFIG_DIR/pelican.toml" "$imp/etc/"
+  iout="$(bash -c 'echo $$ >"$1/cgroup.procs" && PELICAN_CONFIG_DIR="$2/etc" PELICAN_DATA_DIR="$2/data" PELICAN_RUN_DIR="$2/run" exec timeout 15 "$3" daemon --foreground' _ "$D/dmn/pelican/runtime" "$imp" "$PELICAN" 2>&1 </dev/null)"; irc=$?
+  if [[ $irc -ne 0 && $irc -ne 124 ]] && grep -q "not marked as this deployment's" <<<"$iout"; then ok "d: a second deployment in the same delegated tree is refused (rc $irc)"; else notok "d: second deployment not refused (rc $irc)"; diag "$iout"; fi
+  pgrep -f -- "$mark-n6" >/dev/null && ok "d: n6 untouched by the refused second deployment" || notok "d: the second deployment killed n6"
   start_daemon || { notok "d: daemon up after crash"; diag "$(tail -n 20 "$logf")"; }
   grep -q 'restart: n6: egress proxy restored' "$logf" && ok "d: re-adopt: daemon log says the proxy for n6 is restored" || { notok "d: re-adopt: no restore message"; diag "$(grep -i 'n6\|restart\|egress' "$logf" | tail -n 8)"; }
   got=0
