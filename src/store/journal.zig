@@ -45,7 +45,8 @@
 //! is truncated, and only when the COMMIT boundary is certain: with no valid
 //! slot, or only an older one, a bad tail fails closed (Corrupt) instead of
 //! being cut. Every referenced
-//! segment is verified, and MANIFEST durably republished, before any
+//! segment is verified, and MANIFEST made durable (a dir fsync, never a
+//! rewrite, so a full disk cannot stop an open), before any
 //! unreferenced segment file is deleted.
 //!
 //! MANIFEST publication has three outcomes (`Commit`): committed;
@@ -54,7 +55,7 @@
 //! either MANIFEST may survive a crash). On uncertain both segment sets are
 //! kept on disk and the journal turns read-only (`error.JournalFailed`,
 //! reason in the diag); the next open verifies whichever MANIFEST is on
-//! disk, republishes it durably and only then deletes unreferenced
+//! disk, makes it durable (dir fsync) and only then deletes unreferenced
 //! segments. A failed flush blocks appends (`error.JournalFailed`) until a
 //! `sync` succeeds, so the pending buffer cannot grow; a failed segment
 //! fsync or a failed cut-back after a failed write makes the journal
