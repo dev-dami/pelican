@@ -173,7 +173,9 @@ diag "rung: $(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
 
 # The agent's own tool dumps its environment into the workspace.
 dump_env='cat /proc/self/environ | tr "\0" "\n" > env.txt; env > env2.txt'
-envof() { P read "$1" env.txt 2>/dev/null; }
+# env2.txt (`env`) always; env.txt (/proc/self/environ) may be unreadable
+# where the instance is not dumpable (light rung).
+envof() { P read "$1" env2.txt 2>/dev/null; echo; P read "$1" env.txt 2>/dev/null; }
 tok_of() { envof "$1" | sed -n "s/^$2=//p" | head -1; }
 key_seen() { grep -F -- "$1" "$reqlog" | grep -qF "\"key\":\"$2\""; }
 
