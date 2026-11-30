@@ -73,6 +73,26 @@ egress_max_connections = 512   # proxied connections open at once, all instances
 privileged = false
 ```
 
+Storage (src/daemon/storage.zig, src/store/quota.zig): `instance.storage_max`
+and `instance.inodes_max` cover an instance's `workspace/` and `upper/`
+(+ `work/` under a project quota). The daemon probes the data filesystem at
+startup and never assumes: **hard** = ext4/XFS `prjquota` (root only; one
+project id per instance with PROJINHERIT, quotactl block + inode limits,
+usage read back from the kernel); **soft** = an incremental scan (one
+instance at a time, an entry budget per tick, openat per level, st_blocks,
+hard links once, no symlink follow, plus unlinked-but-open files from
+/proc/<pid>/fd), failing closed when it cannot finish. Over a limit the
+instance is frozen (cgroup.freeze, ownership recorded so only storage thaws
+it, across daemon restarts) or, with no cgroup, evicted, and exec / resume /
+launches / action execs / growing writes are refused until a scan finds it
+under (`instance.storage_exceeded` / `instance.storage_ok`); RLIMIT_FSIZE
+= storage_max is a per-file backstop (root: soft = hard). `host.storage`
+admits spawn/resume against the measured total (reserve = current usage,
+not storage_max: storage is overcommitted like memory) and, at runtime,
+stops the instances that grew most past their reservation while the total
+is over (`host.storage_exceeded`). A reload applies new limits at once and
+fails loudly if a project quota change is refused.
+
 Byte sizes take units: `K`/`M`/`G`/`T` and `KiB`/`MiB`/`GiB`/`TiB` are binary
 (`"512M"` and `"1G"` are 512×1024² and 1024³ bytes); `KB`/`MB`/`GB`/`TB` are
 decimal (`"512MB"` is 512×1000² bytes), as in cgroup `memory.max`.

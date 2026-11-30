@@ -21,6 +21,7 @@ const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
 const fsx = @import("fsx.zig");
+const storage = @import("storage.zig");
 const uidpool = @import("uidpool.zig");
 const reload_mod = @import("reload.zig");
 const egress = @import("../egress/root.zig");
@@ -129,7 +130,7 @@ pub const Event = struct { topic: []const u8, source: []const u8, seq: u64 = 0, 
 
 pub const default_path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const exec_env_base = [_][]const u8{ default_path, "HOME=/workspace" };
-pub const reserved_prefixes = [_][]const u8{ "pelican.", "instance." };
+pub const reserved_prefixes = [_][]const u8{ "pelican.", "instance.", "host.storage" };
 
 pub const Modules = struct {
     gpa: std.mem.Allocator,
@@ -153,6 +154,8 @@ pub const Modules = struct {
     groups: std.StringHashMapUnmanaged(cgroup.Group) = .empty,
     st: store.Store,
     gov: governor.Governor,
+    /// Storage quota state (storage.zig): mechanism, usage, verdicts.
+    stor: storage.Storage = undefined,
     dispatcher: ?actions.Dispatcher = null,
     payload_dir: ?actions.PayloadDir = null,
     procs: std.StringHashMapUnmanaged(Proc) = .empty,
@@ -337,6 +340,9 @@ pub const Modules = struct {
             return error.StoreUnavailable;
         };
         errdefer m.st.close();
+        m.stor = storage.Storage.init(gpa, m.data_fd);
+        errdefer m.stor.deinit();
+        if (m.stor.mode == .hard) m.say("storage: hard (project quota)", .{}) else m.say("storage: soft (daemon scan + freeze; {s})", .{m.stor.why});
         errdefer m.dropRuntimeMaps();
         // Restart policy: what each instance runs comes back from the
         // store; instances it marks running are re-adopted when their
@@ -405,6 +411,7 @@ pub const Modules = struct {
         self.groups.deinit(self.gpa);
         if (self.tree) |*t| t.deinit();
         self.gov.deinit();
+        self.stor.deinit();
         self.st.close();
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
@@ -1144,6 +1151,7 @@ pub const Modules = struct {
         _ = self.activity.remove(name);
         _ = self.warnings.remove(name);
         _ = self.failed.remove(name);
+        self.stor.forget(name);
         std.debug.assert(!self.procs.contains(name) and !self.groups.contains(name));
         const kv = self.inst_mem.fetchRemove(name) orelse return;
         kv.value.deinit();
@@ -1237,6 +1245,7 @@ pub const Modules = struct {
             state = "queued";
         };
         if (self.failed.contains(name)) state = "launch_failed";
+        const si = self.stor.get(name);
         return .{
             .warning = if (self.warnings.get(name)) |w| (a.dupe(u8, w) catch "") else "",
             .name = a.dupe(u8, name) catch name,
@@ -1246,6 +1255,14 @@ pub const Modules = struct {
             .memory_max = meta.memory_max,
             .last_active_ms = meta.last_active_ms,
             .has_program = self.hasProgram(name),
+            .storage_used = if (si) |i| i.used else 0,
+            .storage_max = self.storageLimit(),
+            .storage_mode = if (si) |i| (if (i.projid != 0) "hard" else "soft") else @tagName(self.stor.mode),
+            .storage_scanned_ms = if (si) |i| i.scanned_ms else 0,
+            .storage_exceeded = if (si) |i| storage.stops(i) or i.exceeded else false,
+            .storage_inodes = if (si) |i| i.inodes else 0,
+            .storage_reason = if (si) |i| (if (i.host_over and !i.exceeded) "host.storage exceeded" else if (i.exceeded) reasonText(a, i) else "") else "",
+            .storage_action = if (si) |i| (if (i.evicted) "evicted" else if (i.frozen) "frozen" else if (storage.stops(i)) "refused" else "") else "",
         };
     }
 
@@ -1696,6 +1713,11 @@ pub const Modules = struct {
     /// `stdin_fd` >= 0: the program's stdin (an action payload; not taken).
     fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit, stdin_fd: i32) !void {
         self.launch_diag_len = 0;
+        // Queued launches too: a stopped instance never starts.
+        if (self.storageRefusal(a, name, "launch")) |msg| {
+            self.setLaunchDiag("{s}", .{msg});
+            return error.StorageExceeded;
+        }
         _ = self.last_oom.remove(name); // a fresh generation
         const meta = try self.st.get(name);
         const ls = self.specs.get(name) orelse return error.NoCommand;
@@ -1783,6 +1805,8 @@ pub const Modules = struct {
             .stdout = .devnull,
             .stderr = .devnull,
         };
+        // Per-file backstop between quota scans (soft) and under prjquota.
+        spec.rlimits = try fsizeRlimit(a, self.fsizeLimit(name));
         var diag: isolation.Diag = .{};
         spec.diag = &diag;
         self.launch_diag_len = 0;
@@ -2074,6 +2098,8 @@ pub const Modules = struct {
             @memcpy(meta.image[0..img.len], img);
             meta.image_len = @intCast(img.len);
         }
+        if (self.hostStorageRefusal(a, "spawn", true)) |msg| return be.fail(R, protocol.code.limit_reached, msg);
+        meta.storage_max = self.storageLimit();
         meta.created_ms = loop_mod.wallMs();
         meta.last_active_ms = meta.created_ms;
         // Admission: plan with this request included.
@@ -2101,6 +2127,9 @@ pub const Modules = struct {
         }
         if (self.st.get(spec.name)) |_| return be.fail(R, protocol.code.exists, nameTaken(a, spec.name)) else |_| {}
         _ = self.st.create(meta) catch |e| return be.fromError(R, a, "store", "create", e);
+        // Quota in force before anything runs (hard: the project id is on
+        // the empty trees, so every write is charged).
+        self.storageAdmit(spec.name);
         if (ref) |*rf| {
             rf.release();
             ref = null;
@@ -2154,6 +2183,8 @@ pub const Modules = struct {
             .host, .isolated => {},
         }
         const meta = self.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+        // Storage first: an instance it evicted says why, not just "hibernated".
+        if (self.storageRefusal(a, name, "exec")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
         if (meta.state == .evicted)
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
         if (d == .host) {
@@ -2177,7 +2208,7 @@ pub const Modules = struct {
         // counts too.
         const oom_base = self.oomBase(name);
         // Enter scratch lives in the request arena, not the instance's.
-        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag }) catch |e| {
+        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null }) catch |e| {
             if (diag.len > 0) return be.fail(H, protocol.code.internal, std.fmt.allocPrint(a, "exec: {s} ({s})", .{ diag.message(), @errorName(e) }) catch "exec failed");
             return be.fromError(H, a, "isolation", "exec (enter)", e);
         };
@@ -2267,9 +2298,23 @@ pub const Modules = struct {
     fn write(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) be.Outcome(u64) {
         const self = me(p);
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "write", e);
+        // Soft quota: no growth while over, nor a write that would pass the
+        // limit; an empty write (truncate) is how space comes back.
+        if (data.len > 0) {
+            if (self.storageRefusal(a, name, "write")) |msg| return be.fail(u64, protocol.code.limit_reached, msg);
+            if (storage.writeWouldExceed(self.stor.get(name), data.len, self.storageLimit()))
+                return be.fail(u64, protocol.code.limit_reached, std.fmt.allocPrint(a, "write refused: {f} more would take instance '{s}' past its storage limit ({f} used of {f}, instance.storage_max)", .{ storage.Human{ .b = data.len }, name, storage.Human{ .b = self.stor.get(name).?.used }, storage.Human{ .b = self.storageLimit() } }) catch "write refused: storage limit");
+        }
         const ws = fsx.openWorkspace(self.data_fd, name, true) catch |e| return be.fromError(u64, a, "instance", "write", e);
         defer fsx.closeFd(ws);
-        return fsx.writeIn(a, ws, path, data, append, self.writeOwner(name));
+        const r = fsx.writeIn(a, ws, path, data, append, self.writeOwner(name));
+        // Rescanned on a later tick (never inline); until then the bytes
+        // count against it, so back-to-back writes cannot slip past.
+        if (self.stor.entry(name)) |i| {
+            if (r == .ok and i.projid == 0) i.used +|= data.len;
+            i.dirty = true;
+        } else |_| {}
+        return r;
     }
 
     /// Who `write` hands new workspace files to: on a root daemon, the
@@ -2310,6 +2355,8 @@ pub const Modules = struct {
     fn hibernate(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
         const S = []const u8;
         const meta = self.st.get(name) catch |e| return be.fromError(S, a, "instance", "lookup", e);
+        // Its processes end: files they held open unlinked are freed.
+        self.stor.markDirty(name);
         if (meta.state == .evicted and !self.groups.contains(name)) return .{ .ok = "evicted" };
         if (!self.stopProc(name))
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: its process could not be stopped; it is still tracked, retry", .{name}) catch "hibernate: process not stopped");
@@ -2346,6 +2393,10 @@ pub const Modules = struct {
                 if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
                 if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
                 if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
+                if (self.storageRefusal(a, name, "resume")) |msg| return be.fail(S, protocol.code.limit_reached, msg);
+                if (self.hostStorageRefusal(a, "resume", false)) |msg| return be.fail(S, protocol.code.limit_reached, msg);
+                self.stor.reserve(name);
+                self.stor.markDirty(name);
                 if (self.specs.get(name) == null) {
                     if (meta.state == .evicted or meta.state == .created) _ = self.st.resumeInstance(a, name) catch |e| return be.fromError(S, a, "store", "resume", e);
                     // Workspace-only: its cgroup comes back (host exec runs there).
@@ -2461,8 +2512,12 @@ pub const Modules = struct {
         }
         defer fsx.closeFd(stdin_fd);
         const stdin: isolation.Stdio = if (stdin_fd >= 0) .{ .fd = stdin_fd } else .devnull;
+        if (self.storageRefusal(a, plan.instance, "action")) |msg| {
+            self.actionFailed(plan, topic, msg);
+            return false;
+        }
         if (self.procs.get(plan.instance)) |proc| {
-            const child = isolation.enterWith(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull }) catch |e| {
+            const child = isolation.enterWith(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull, .rlimits = fsizeRlimit(a, self.fsizeLimit(plan.instance)) catch null }) catch |e| {
                 self.say("action {s}: exec in {s}: {s}", .{ plan.action.name, plan.instance, @errorName(e) });
                 return false;
             };
@@ -2588,6 +2643,12 @@ pub const Modules = struct {
         det.append(a, self.networkLine(a)) catch {};
         if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
         if (self.tree) |t| det.append(a, pr(a, "cgroup: {s} ({s})", .{ t.base.path, @tagName(t.mode) }) catch "") catch {};
+        det.append(a, pr(a, "storage: {s}{s}{s}; instances use {f} of {f} (host.storage), {f} each (instance.storage_max)", .{
+            if (self.stor.mode == .hard) "hard (project quota)" else "soft (daemon scan, freeze on overrun",
+            if (self.stor.mode == .hard) "" else "; ",
+            if (self.stor.mode == .hard) "" else pr(a, "{s})", .{self.stor.why}) catch ")",
+            storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage }, storage.Human{ .b = self.storageLimit() },
+        }) catch "") catch {};
         // Configured but not live, as the last reload recorded it.
         for (self.computeDrift(a) catch &.{}) |it|
             det.append(a, pr(a, "{s}: {s}: {s}", .{ if (it.kind == .pending) "pending" else "not live", it.key, it.reason }) catch "") catch {};
@@ -2664,6 +2725,7 @@ pub const Modules = struct {
         // memory follows the governor, run once here so a raise is live at
         // once and a shrink is staged (pending) until the charge fits.
         self.applyLive(a) catch return oom;
+        const sfail = self.storageReload(a);
         {
             self.holdEvents();
             defer self.releaseEvents();
@@ -2686,6 +2748,7 @@ pub const Modules = struct {
         }
         const note = reload_mod.standingNote(a, items) catch "";
         self.say("config reloaded from {s}{s}{s}", .{ configFile(a, self.paths), if (note.len > 0) "; " else "", note });
+        if (sfail.len > 0) return be.fail(V, protocol.code.not_applied, std.fmt.allocPrint(a, "config reloaded, but the new storage limits were NOT applied to the project quota of: {s}; those instances keep their old limit (drift) until a reload succeeds", .{sfail}) catch "config reloaded; storage quota limits not applied");
         return .{ .ok = note };
     }
 
@@ -3056,12 +3119,332 @@ pub const Modules = struct {
         return .{ .cpu_usec = procCpuUsec(p.child.pid) orelse return null, .io_bytes = 0 };
     }
 
+    // ---- storage quota (storage.zig) ----
+
+    /// The per-instance limits in force (live; a reload changes them).
+    fn storageLimit(self: *Modules) u64 {
+        return self.cfg.instance.storage_max;
+    }
+
+    fn storageLimits(self: *Modules) storage.Limits {
+        return .{ .bytes = self.cfg.instance.storage_max, .inodes = self.cfg.instance.inodes_max };
+    }
+
+    /// RLIMIT_FSIZE for the instance's processes: the soft backstop; none
+    /// under a project quota (the kernel's error is the clearer failure).
+    fn fsizeLimit(self: *Modules, name: []const u8) u64 {
+        if (self.stor.get(name)) |i| if (i.projid != 0) return 0;
+        return self.storageLimit();
+    }
+
+    /// New instance: reservation 0; hard mode tags its (empty) trees now so
+    /// every write is charged.
+    fn storageAdmit(self: *Modules, name: []const u8) void {
+        const i = self.stor.entry(name) catch return;
+        i.reserved = 0;
+        i.reserved_set = true;
+        if (self.stor.mode == .hard and !i.hard_tried) self.storageSetupHard(name);
+    }
+
+    fn storageSetupHard(self: *Modules, name: []const u8) void {
+        const ok = self.stor.setupHard(self.io, &self.st, self.data_fd, name, self.storageLimits(), self.cfg.instance.inodes_max *| 2 +| 1024) catch false;
+        if (!ok) self.say("storage: {s}: project quota setup failed; this instance is enforced soft", .{name});
+    }
+
+    /// One tick: hard instances are read from the kernel; one soft scan
+    /// advances by `entries_per_tick`; then host.storage and the stops.
+    fn storageTick(self: *Modules, a: std.mem.Allocator) void {
+        const ids = self.st.reg.list(a) catch return;
+        const live = a.alloc(bool, ids.len) catch return;
+        // Stopped ones too: they are rescanned often so they come back soon.
+        for (ids, live) |id, *l| l.* = self.running(id) or self.stor.blocks(id) != null;
+        const now = loop_mod.wallMs();
+        const picks = self.stor.pick(a, ids, live, now) catch return;
+        for (picks) |id| {
+            const i = self.stor.entry(id) catch continue;
+            if (self.stor.mode == .hard and !i.hard_tried) self.storageSetupHard(id);
+            if (i.projid != 0) {
+                self.storageHardRead(id, i);
+            } else if (self.stor.cur == null) {
+                self.storageStartScan(id);
+            }
+        }
+        if (self.stor.cur) |s| {
+            const done = s.step(self.stor.entries_per_tick) catch |e| {
+                self.storageFinish(a, e);
+                return self.storageSettle(a);
+            };
+            if (done) self.storageFinish(a, null);
+        }
+        self.storageSettle(a);
+    }
+
+    fn storageHardRead(self: *Modules, id: []const u8, i: *storage.Inst) void {
+        const u = store.quota.usage(self.data_fd, i.projid) catch |e| {
+            self.storageVerdict(id, storage.scanFailed(i, e, self.stor.fail_closed_after));
+            return;
+        };
+        const ch = self.stor.record(id, u.bytes, u.inodes, self.storageLimits(), loop_mod.wallMs()) catch return;
+        self.storageVerdict(id, ch);
+    }
+
+    fn storageStartScan(self: *Modules, id: []const u8) void {
+        const i = self.stor.entry(id) catch return;
+        // A restarted daemon owns a freeze it recorded before.
+        var d = self.st.openInstance(id) catch |e| {
+            self.storageVerdict(id, storage.scanFailed(i, e, self.stor.fail_closed_after));
+            return;
+        };
+        if (i.scanned_ms == 0 and !i.frozen and storage.hasMarker(d.handle)) {
+            i.frozen = true;
+            i.applied = true;
+        }
+        var o = self.stor.scan;
+        o.inodes_max = self.cfg.instance.inodes_max;
+        if (o.inodes_max != 0) o.max_entries = o.inodes_max *| 2 +| 1024;
+        self.stor.cur = storage.Scan.init(self.gpa, id, d.handle, o) catch {
+            d.close(self.io);
+            return;
+        };
+        self.stor.cur.?.started_ms = loop_mod.wallMs();
+    }
+
+    /// End the current scan: record its result (plus open-but-unlinked
+    /// files of the instance's processes), or count its failure.
+    fn storageFinish(self: *Modules, a: std.mem.Allocator, err: ?anyerror) void {
+        const s = self.stor.cur orelse return;
+        defer {
+            s.deinit();
+            self.stor.cur = null;
+        }
+        const name = s.name;
+        if (self.st.get(name)) |_| {} else |_| return; // destroyed meanwhile
+        const i = self.stor.entry(name) catch return;
+        if (err) |e| {
+            self.say("storage: {s}: scan failed: {s}", .{ name, @errorName(e) });
+            self.storageVerdict(name, storage.scanFailed(i, e, self.stor.fail_closed_after));
+            return;
+        }
+        var bytes = s.bytes;
+        const pids = self.instancePids(a, name);
+        if (pids.len > 0) {
+            var devs: [2]u64 = .{ self.stor.data_dev, 0 };
+            var nd: usize = 1;
+            // Full rung: files unlinked in the overlay report its device.
+            if (self.rung == .full) {
+                var rb: [32]u8 = undefined;
+                if (std.fmt.bufPrintZ(&rb, "/proc/{d}/root", .{pids[0]})) |rp| {
+                    var x: linux.Statx = undefined;
+                    if (linux.errno(linux.statx(linux.AT.FDCWD, rp, 0, .{ .INO = true }, &x)) == .SUCCESS) {
+                        devs[1] = (@as(u64, x.dev_major) << 32) | x.dev_minor;
+                        if (devs[1] != devs[0]) nd = 2;
+                    }
+                } else |_| {}
+            }
+            bytes +|= storage.openUnlinked(self.gpa, pids, devs[0..nd], 65_536);
+        }
+        const ch = self.stor.record(name, bytes, s.inodes, self.storageLimits(), loop_mod.wallMs()) catch return;
+        self.storageVerdict(name, ch);
+    }
+
+    /// Pids of the instance (bounded): its cgroup's processes, else the
+    /// tasks of its pid namespace.
+    fn instancePids(self: *Modules, a: std.mem.Allocator, name: []const u8) []const i32 {
+        var out: std.ArrayList(i32) = .empty;
+        const cap = 4096;
+        if (self.groupFor(name)) |g| {
+            const C = struct {
+                l: *std.ArrayList(i32),
+                a: std.mem.Allocator,
+                fn each(c: @This(), line: []const u8) void {
+                    if (c.l.items.len >= cap) return;
+                    const pid = std.fmt.parseInt(i32, line, 10) catch return;
+                    c.l.append(c.a, pid) catch {};
+                }
+            };
+            cgroup.fs.eachLine(g.fd, "cgroup.procs", C{ .l = &out, .a = a }, C.each) catch {};
+            return out.items;
+        }
+        const p = self.procs.get(name) orelse return &.{};
+        if (p.pidns_ino == 0) {
+            out.append(a, p.child.pid) catch {};
+            return out.items;
+        }
+        var d = std.Io.Dir.openDirAbsolute(self.io, "/proc", .{ .iterate = true }) catch return &.{};
+        defer d.close(self.io);
+        var it = d.iterate();
+        while (it.next(self.io) catch null) |e| {
+            if (out.items.len >= cap) break;
+            const pid = std.fmt.parseInt(i32, e.name, 10) catch continue;
+            if (pidNsIno(pid) == p.pidns_ino) out.append(a, pid) catch {};
+        }
+        return out.items;
+    }
+
+    /// Publish a changed own-limit verdict.
+    fn storageVerdict(self: *Modules, name: []const u8, ch: storage.Change) void {
+        const i = self.stor.get(name) orelse return;
+        switch (ch) {
+            .none => {},
+            .exceeded => self.publishStorage(name, "instance.storage_exceeded", i),
+            .recovered => self.publishStorage(name, "instance.storage_ok", i),
+        }
+    }
+
+    /// host.storage at runtime, then make every instance's stop match its
+    /// verdict (freeze / evict, or release what storage froze).
+    fn storageSettle(self: *Modules, a: std.mem.Allocator) void {
+        const cap = self.cfg.host.storage;
+        switch (self.stor.hostCheck(a, cap) catch .none) {
+            .none => {},
+            .exceeded => self.publishHost("host.storage_exceeded", a),
+            .recovered => self.publishHost("host.storage_ok", a),
+        }
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = self.stor.insts.iterator();
+        while (it.next()) |e| {
+            const i = e.value_ptr;
+            // Never release before a first measurement (a restarted daemon
+            // keeps a recorded freeze until it has looked).
+            if (storage.stops(i) != i.applied and (i.scanned_ms != 0 or storage.stops(i)))
+                names.append(a, e.key_ptr.*) catch {};
+        }
+        for (names.items) |n| self.storageApply(a, n);
+    }
+
+    fn storageApply(self: *Modules, a: std.mem.Allocator, name: []const u8) void {
+        const i = self.stor.get(name) orelse return;
+        if (storage.stops(i)) {
+            if (self.groupFor(name)) |g| {
+                var b: [8]u8 = undefined;
+                const cur = cgroup.fs.read(g.fd, "cgroup.freeze", &b) catch "0";
+                if (std.mem.startsWith(u8, cur, "1")) {
+                    // Frozen by someone else: refused, but not ours to thaw.
+                    i.applied = true;
+                    return;
+                }
+                cgroup.freeze(g.*, 500) catch |e| {
+                    self.say("storage: {s}: freeze failed: {s}; refused, retried next tick", .{ name, @errorName(e) });
+                    return;
+                };
+                i.frozen = true;
+                i.applied = true;
+                self.storageMarker(name, true);
+                self.say("storage: {s}: frozen", .{name});
+            } else if (self.procs.contains(name) or self.adopted.contains(name)) {
+                // Nothing to freeze: evict (processes killed, files kept).
+                const o = self.hibernate(a, name);
+                switch (o) {
+                    .ok => {
+                        i.evicted = true;
+                        i.applied = true;
+                        self.say("storage: {s}: no cgroup to freeze; evicted", .{name});
+                    },
+                    .fail => |f| self.say("storage: {s}: evict failed: {s}; retried next tick", .{ name, f.message }),
+                }
+            } else i.applied = true; // nothing runs; refusals keep it so
+            return;
+        }
+        // Release: thaw only a freeze this daemon made.
+        if (i.frozen) {
+            if (self.groupFor(name)) |g| cgroup.thaw(g.*, 500) catch |e| {
+                self.say("storage: {s}: thaw failed: {s}; retried next tick", .{ name, @errorName(e) });
+                return;
+            };
+            i.frozen = false;
+            self.storageMarker(name, false);
+            self.say("storage: {s}: thawed", .{name});
+        }
+        i.evicted = false;
+        i.applied = false;
+    }
+
+    fn storageMarker(self: *Modules, name: []const u8, on: bool) void {
+        var d = self.st.openInstance(name) catch return;
+        defer d.close(self.io);
+        storage.setMarker(d.handle, on);
+    }
+
+    fn publishStorage(self: *Modules, name: []const u8, topic: []const u8, inst: *const storage.Inst) void {
+        const oa = self.out_arena.allocator();
+        var o = protocol.Obj.init(oa);
+        o.str(oa, "instance", oa.dupe(u8, name) catch return) catch return;
+        o.int(oa, "used", inst.used) catch return;
+        o.int(oa, "limit", self.storageLimit()) catch return;
+        o.int(oa, "inodes", inst.inodes) catch return;
+        o.int(oa, "inodes_limit", self.cfg.instance.inodes_max) catch return;
+        o.str(oa, "mode", if (inst.projid != 0) "hard" else "soft") catch return;
+        if (inst.exceeded) o.str(oa, "reason", reasonText(oa, inst)) catch return;
+        self.say("instance {s} -> {s} ({f} used of {f}, {d} inodes{s}{s})", .{ name, topic, storage.Human{ .b = inst.used }, storage.Human{ .b = self.storageLimit() }, inst.inodes, if (inst.exceeded) "; " else "", if (inst.exceeded) reasonText(oa, inst) else "" });
+        self.publish(topic, "pelican", o.value(), name);
+    }
+
+    fn publishHost(self: *Modules, topic: []const u8, a: std.mem.Allocator) void {
+        _ = a;
+        const oa = self.out_arena.allocator();
+        var o = protocol.Obj.init(oa);
+        o.int(oa, "used", self.stor.hostUsed()) catch return;
+        o.int(oa, "limit", self.cfg.host.storage) catch return;
+        var arr = std.json.Array.init(oa);
+        var it = self.stor.insts.iterator();
+        while (it.next()) |e| if (e.value_ptr.host_over) arr.append(.{ .string = oa.dupe(u8, e.key_ptr.*) catch continue }) catch {};
+        o.put(oa, "stopped", .{ .array = arr }) catch return;
+        self.say("storage: {s} ({f} of {f}; {d} instance(s) stopped)", .{ topic, storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage }, arr.items.len });
+        // Admins only (no single owner).
+        self.hold(.{ .topic = topic, .source = "pelican", .owner = null, .payload = o.value() });
+    }
+
+    /// Why `what` (exec, resume, write, launch, action) is refused for a
+    /// stopped instance; null = allowed.
+    fn storageRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8, what: []const u8) ?[]const u8 {
+        const i = self.stor.blocks(name) orelse return null;
+        if (!i.exceeded and i.host_over)
+            return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is stopped because host.storage is exceeded (instances use {f} of {f}) and it grew most past its reservation. Free space in it or other instances, or raise host.storage and run `pelican config reload`", .{ what, name, storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage } }) catch "refused: host.storage exceeded";
+        return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is over its storage limit ({f} used of {f}, {d} inodes of {d}; {s}) and is {s} until usage drops. Free space (`pelican write {s} <file> < /dev/null` empties a file) or raise instance.storage_max / instance.inodes_max and run `pelican config reload`", .{
+            what,                         name,
+            storage.Human{ .b = i.used }, storage.Human{ .b = self.storageLimit() },
+            i.inodes,                     self.cfg.instance.inodes_max,
+            reasonText(a, i),             if (i.evicted) "evicted" else if (i.frozen) "frozen" else "stopped",
+            name,
+        }) catch "refused: instance over its storage limit";
+    }
+
+    /// host.storage admission (reserve = measured usage). `at_cap` refuses
+    /// at the cap (spawn), otherwise only past it (resume).
+    fn hostStorageRefusal(self: *Modules, a: std.mem.Allocator, what: []const u8, at_cap: bool) ?[]const u8 {
+        const cap = self.cfg.host.storage;
+        if (cap == 0) return null;
+        const used = self.stor.hostUsed();
+        if (if (at_cap) used < cap else used <= cap) return null;
+        return std.fmt.allocPrint(a, "{s} refused: host.storage reached (instances use {f} of {f}, measured). Destroy or clean up instances, or raise host.storage and run `pelican config reload`", .{ what, storage.Human{ .b = used }, storage.Human{ .b = cap } }) catch "refused: host.storage reached";
+    }
+
+    /// Reload: new limits at once (hard: quotactl; running processes:
+    /// RLIMIT_FSIZE), every instance re-judged on the next scans. Returns
+    /// the instances whose project limit could not be applied ("" = all).
+    fn storageReload(self: *Modules, a: std.mem.Allocator) []const u8 {
+        const l = self.storageLimits();
+        var failed: std.ArrayList(u8) = .empty;
+        var it = self.stor.insts.iterator();
+        while (it.next()) |e| {
+            e.value_ptr.dirty = true;
+            if (e.value_ptr.projid != 0) {
+                store.quota.setLimit(self.data_fd, e.value_ptr.projid, l.bytes, l.inodes) catch |er| {
+                    self.say("storage: {s}: project quota limit not applied: {s}", .{ e.key_ptr.*, @errorName(er) });
+                    failed.print(a, "{s}{s} ({s})", .{ if (failed.items.len > 0) ", " else "", e.key_ptr.*, @errorName(er) }) catch {};
+                };
+            } else if (self.groupFor(e.key_ptr.*)) |g| setFsizeAll(g.fd, l.bytes);
+        }
+        return failed.items;
+    }
+
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
         const self = me(p);
         self.holdEvents();
         defer self.releaseEvents();
         self.reap(a);
         self.sampleActivity(a, loop_mod.wallMs());
+        self.storageTick(a);
         const snap = self.snapshot(a, null) catch return;
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});
@@ -3751,6 +4134,44 @@ fn readMax(dfd: i32, name: []const u8) ?u64 {
 fn fmtMax(buf: []u8, v: u64) []const u8 {
     if (v == std.math.maxInt(u64)) return "max";
     return std.fmt.bufPrint(buf, "{d}", .{v}) catch "max";
+}
+
+/// RLIMIT_FSIZE for instance processes (a backstop between scans, not the
+/// enforcement itself). Root: soft = hard = storage_max, so the instance
+/// cannot raise it (the daemon raises it on reload with prlimit as root).
+/// Rootless: soft only, hard stays the daemon's, since raising a hard limit
+/// needs CAP_SYS_RESOURCE.
+fn fsizeRlimit(a: std.mem.Allocator, limit: u64) ![]const isolation.Rlimit {
+    if (limit == 0) return &.{};
+    const l = fsizeValues(limit);
+    return a.dupe(isolation.Rlimit, &.{.{ .resource = .FSIZE, .soft = l.cur, .hard = l.max }});
+}
+
+fn fsizeValues(limit: u64) linux.rlimit {
+    var cur: linux.rlimit = .{ .cur = 0, .max = std.math.maxInt(u64) };
+    _ = linux.prlimit(0, .FSIZE, null, &cur);
+    if (limit == 0) return .{ .cur = cur.max, .max = cur.max };
+    const v = @min(limit, cur.max);
+    return .{ .cur = v, .max = if (linux.geteuid() == 0) v else cur.max };
+}
+
+/// Text of an instance's over-limit reason (scan failures name the error).
+fn reasonText(a: std.mem.Allocator, i: *const storage.Inst) []const u8 {
+    if (i.reason == .scan_failed) return std.fmt.allocPrint(a, "scan failed: {s}", .{i.last_error}) catch "scan failed";
+    return i.reason.text();
+}
+
+/// RLIMIT_FSIZE soft = `limit` (0 = unlimited) for every process in the cgroup
+/// `cg_fd` (best effort: a process may exit or refuse meanwhile).
+fn setFsizeAll(cg_fd: i32, limit: u64) void {
+    const Each = struct {
+        lim: linux.rlimit,
+        fn each(c: @This(), line: []const u8) void {
+            const pid = std.fmt.parseInt(linux.pid_t, line, 10) catch return;
+            _ = linux.prlimit(pid, .FSIZE, &c.lim, null);
+        }
+    };
+    cgroup.fs.eachLine(cg_fd, "cgroup.procs", Each{ .lim = fsizeValues(limit) }, Each.each) catch {};
 }
 
 fn dupFd(fd: i32) i32 {

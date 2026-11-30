@@ -46,7 +46,6 @@ pub fn outcome(items: []const Item) Outcome {
 pub const restart_keys = [_][]const u8{
     "runtime.data_dir",
     "runtime.max_instances",
-    "host.storage",
     "security.sandbox_user",
     "security.uid_range",
     "security.socket_group",
@@ -67,7 +66,8 @@ pub const launch_keys = [_][]const u8{
     "instance.memory_max",
     "instance.memory_elastic",
     "instance.cpu_weight",
-    "instance.storage_max",
+    // instance.storage_max / inodes_max and host.storage are live: the
+    // storage module (storage.zig) applies them to every instance on reload.
 };
 
 /// Hashes of the restart-only values at startup (captured before the first
