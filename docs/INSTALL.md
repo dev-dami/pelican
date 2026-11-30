@@ -1,8 +1,15 @@
 # Installing Pelican Core
 
-Pelican Core is one static binary (about 150 KiB) plus a config file and a
-systemd unit. A release tarball unpacks to under 200 KiB. It has no runtime
-dependencies: no Docker, no libc, no package manager.
+Pelican Core is one static binary plus a config file and a systemd unit. It
+has no runtime dependencies: no Docker, no libc, no package manager.
+Measured on x86_64 (`zig build -Doptimize=ReleaseSmall`, version
+`0.1.0-dev`):
+
+| What | Size |
+| --- | --- |
+| `pelican` binary (static, musl, stripped) | 1,100,880 bytes, about 1.1 MiB |
+| release tree from `scripts/stage.sh` | 1,154,054 bytes (`du -sb`), about 1.1 MiB |
+| that tree as a `.tar.gz` | 537,675 bytes, about 525 KiB |
 
 Needs Linux with cgroup v2, on x86_64 or aarch64. The minimum kernel version
 is not settled yet. Tested on Ubuntu 24.04 (kernel 6.8).
@@ -48,6 +55,9 @@ sh "$DIR/$NAME/install.sh" --start
 rm -rf "$DIR"
 ```
 
+Deleting the download is safe: the installer keeps a copy of itself for
+`--uninstall` (see [Uninstall](#uninstall)).
+
 `sha256sums` gives integrity only as far as you trust the release server: it
 proves the tarball matches the list from the same server, not who published
 it. Get the checksums over a channel you trust if you can. Signed releases
@@ -59,6 +69,19 @@ From a source tree, build first and run the installer from `packaging/`:
 zig build -Doptimize=ReleaseSmall
 sudo sh packaging/install.sh            # or without sudo for rootless
 ```
+
+### First run
+
+Run these as the daemon's user: root for a system install, yourself for a
+rootless one (add `~/.local/bin` to your `PATH`, or use the full path).
+
+```sh
+pelican --help      # every command
+pelican doctor      # host checks and the isolation rung you get
+pelican status      # the daemon answers on its socket
+```
+
+The README has a longer [quick start](../README.md#quick-start).
 
 The installer is idempotent. Run it again to upgrade. It never overwrites a
 `pelican.toml` that already exists. When an upgrade replaces the binary with a
@@ -157,8 +180,11 @@ the installer refuses those when it writes a unit (`--no-systemd` still works).
                    files stay staged but systemctl runs for this one unit
 --binary PATH      install this binary instead of the bundled one
 --apparmor-userns  root only, opt-in; see "Rootless on Ubuntu" below
---uninstall        remove what was installed; keeps data and an edited config
---purge            with --uninstall: also remove data, config and the group
+--uninstall        remove what was installed; keeps data, an edited config
+                   and the kept copy of install.sh
+--purge            with --uninstall: also remove data, config, the group, the
+                   kept copy of install.sh, and what the daemon left in its
+                   run dir
 ```
 
 The installer looks up every tool (`id`, `getent`, `useradd`, `systemctl`,
@@ -170,10 +196,40 @@ temp dirs.
 
 ## Uninstall
 
+The installer keeps a copy of itself, so uninstalling needs no release tree:
+`/usr/local/share/pelican/install.sh` for a root install, and
+`$XDG_DATA_HOME/pelican/install.sh` (`~/.local/share/pelican/install.sh`)
+for a rootless one. The copy is listed in the install record like every other
+file it installs.
+
 ```sh
-sudo sh install.sh --uninstall           # keeps /var/lib/pelican and an edited config
-sudo sh install.sh --uninstall --purge   # removes everything, including the data
+# root install
+sudo sh /usr/local/share/pelican/install.sh --uninstall           # keeps /var/lib/pelican, an edited config and the copy
+sudo sh /usr/local/share/pelican/install.sh --uninstall --purge   # removes everything, including the data and the copy
+
+# rootless install
+sh "${XDG_DATA_HOME:-$HOME/.local/share}/pelican/install.sh" --uninstall
+sh "${XDG_DATA_HOME:-$HOME/.local/share}/pelican/install.sh" --uninstall --purge
 ```
+
+Running `install.sh` from a release tree or `packaging/` works the same way.
+For a staged install, pass the same `--prefix` again; the copy is then under
+the prefix (`<prefix>/usr/local/share/pelican/install.sh` as root).
+
+A plain `--uninstall` keeps the copy next to the data and the record, so you
+can `--purge` later. `--purge` removes it last.
+
+`--purge` also removes what the daemon leaves behind, which no record lists:
+`pelican.toml.lock` in the config dir, and `pelican.lock`, `pelican.pid`,
+`pelican.sock` and `payloads/` in the run dir; then the run dir itself if it
+is empty. The run dir is `/run/pelican` for root, `$XDG_RUNTIME_DIR/pelican`
+(or `/tmp/pelican-<uid>` when `XDG_RUNTIME_DIR` is not a directory you own)
+for a rootless install, and `<prefix>/run/pelican` for a staged one. It runs
+after the service is stopped, and checks with `flock -n` that no daemon still
+holds `pelican.lock`. If a daemon holds it, or the run dir fails the
+trusted-path check, that cleanup is skipped with a message, the rest of the
+uninstall still runs, and `--uninstall` exits non-zero. Stop the daemon and
+re-run (add `--force` if the record is already gone).
 
 The installer writes what it created to `<data dir>/.install-state` and removes
 only those files and directories. It reads the record once, into a private
@@ -214,10 +270,13 @@ Pelican picks the strongest isolation the host allows when the daemon starts.
 
 Ubuntu 23.10 and later set `kernel.apparmor_restrict_unprivileged_userns=1`.
 Rootless instances then get `light`. A root install can opt in to `full` for
-rootless users:
+rootless users. Run this from the unpacked release tree (or `packaging/` in
+a built source tree), because it installs: it needs `bin/pelican` next to
+the script, which the kept copy in `/usr/local/share/pelican` does not have.
 
 ```sh
-sudo sh install.sh --apparmor-userns
+cd pelican-<VER>-<arch>-linux       # the unpacked release tree; keep it for this step
+sudo sh ./install.sh --apparmor-userns
 ```
 
 This adds `/etc/apparmor.d/pelican`, which lets the pelican binary create
