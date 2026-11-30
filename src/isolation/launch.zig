@@ -113,6 +113,9 @@ pub const Policy = struct {
     gid: u32 = 0,
     /// Light launched by root: map uid/gid 1:1 and drop to them.
     drop_uid: bool = false,
+    /// Rung full launched as root: every process of the instance (exec
+    /// included) must clear its supplementary groups before switching ids.
+    strict_groups: bool = false,
     /// The spec asked for no network (namespaces.net): no stdio socket of
     /// any family is accepted.
     no_net: bool = false,
@@ -271,9 +274,19 @@ const Plan = struct {
     /// Rootfs.lower_fds: the child re-opens each path, checks it against
     /// the pin and dup3s it over `fd`, which `overlay` names.
     lower_pins: []const LowerPin = &.{},
+    /// Upper, work and merged dirs, pinned by the parent and re-pinned by
+    /// the child like `lower_pins`; the overlay names upper and work as
+    /// /proc/self/fd/N, and is attached on top of the merged fd. So the
+    /// mapped root (an unprivileged host uid when the daemon is root)
+    /// never resolves a host path it may not be allowed to search.
+    dir_pins: []const LowerPin = &.{},
+    merged_fd: fd_t = -1,
     /// Workspace path and the dir the parent pinned for it.
     workspace: ?Z = null,
     ws_pin: fd_t = -1,
+    /// The id maps were written by root: setgroups is allowed in the
+    /// namespace and must succeed (no host supplementary group survives).
+    strict_groups: bool = false,
     uid: u32 = 0,
     gid: u32 = 0,
     // rung light
@@ -336,7 +349,12 @@ fn mkdirOk(p: *const Plan, path: Z) void {
     if (e != .SUCCESS and e != .EXIST) fail(p, std.mem.span(path), e);
 }
 
+/// Switch to the namespace's root: with a root-written map that is an
+/// unprivileged host uid/gid, and the daemon's supplementary groups (its
+/// socket group among them) are dropped first.
 fn becomeRootInNs(p: *const Plan) void {
+    const grc = linux.setgroups(0, @ptrFromInt(@alignOf(linux.gid_t)));
+    if (p.strict_groups) check(p, grc, "setgroups 0 in user namespace");
     check(p, linux.setresgid(0, 0, 0), "setresgid 0 in user namespace");
     check(p, linux.setresuid(0, 0, 0), "setresuid 0 in user namespace");
 }
@@ -344,30 +362,89 @@ fn becomeRootInNs(p: *const Plan) void {
 /// In our own mount namespace: re-open every pinned lower layer by path,
 /// require the pinned dir (device + inode), and put the fresh fd (whose
 /// mount is in this namespace, as overlayfs requires) at the pin's number.
+/// Runs before becomeRootInNs (still the parent's host ids), so the host
+/// paths resolve even when the namespace root may not search them.
 fn repinLowers(p: *const Plan) void {
-    for (p.lower_pins) |lp| {
+    repinList(p, p.lower_pins, "rootfs lower layer", hooks.lower_swapped);
+    repinList(p, p.dir_pins, "rootfs upper/work/merged dir", false);
+}
+
+fn repinList(p: *const Plan, pins: []const LowerPin, what: []const u8, swapped: bool) void {
+    var sb: [96]u8 = undefined;
+    for (pins) |lp| {
         const rc = linux.openat(linux.AT.FDCWD, lp.path, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-        check(p, rc, "re-open rootfs lower layer");
+        check(p, rc, std.fmt.bufPrint(&sb, "re-open {s}", .{what}) catch "re-open");
         const nfd: fd_t = @intCast(rc);
         var st: linux.Statx = undefined;
-        check(p, linux.statx(nfd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st), "stat rootfs lower layer");
-        if (hooks.lower_swapped or !st.mask.INO or st.ino != lp.ino or st.dev_major != lp.major or st.dev_minor != lp.minor)
-            fail(p, "rootfs lower layer path no longer names the pinned dir", .STALE);
-        check(p, linux.dup3(nfd, lp.fd, @as(u32, @bitCast(linux.O{ .CLOEXEC = true }))), "dup3 rootfs lower layer");
+        check(p, linux.statx(nfd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st), "stat rootfs dir");
+        if (swapped or !st.mask.INO or st.ino != lp.ino or st.dev_major != lp.major or st.dev_minor != lp.minor)
+            fail(p, std.fmt.bufPrint(&sb, "{s} path no longer names the pinned dir", .{what}) catch "pinned dir replaced", .STALE);
+        check(p, linux.dup3(nfd, lp.fd, @as(u32, @bitCast(linux.O{ .CLOEXEC = true }))), "dup3 rootfs dir");
         sys.close(nfd);
     }
 }
 
-fn setupRootfs(p: *const Plan) void {
+fn negErrno(e: linux.E) usize {
+    return @bitCast(-@as(isize, @intFromEnum(e)));
+}
+
+/// fsopen + fsconfig + fsmount the overlay from `opts` (as overlayOptions
+/// builds it); returns the detached mount fd or an errno, `step` naming
+/// the call that failed.
+fn overlayFsmount(opts: []const u8, step: *[]const u8) usize {
+    step.* = "fsopen overlay";
+    const frc = linux.fsopen("overlay", .{ .CLOEXEC = true });
+    if (!sys.ok(frc)) return frc;
+    const fsfd: fd_t = @intCast(frc);
+    defer sys.close(fsfd);
+    var kb: [32]u8 = undefined;
+    var vb: [2048]u8 = undefined;
+    var it = std.mem.splitScalar(u8, opts, ',');
+    step.* = "fsconfig overlay";
+    while (it.next()) |kv| {
+        if (kv.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, kv, '=');
+        const key = std.fmt.bufPrintZ(&kb, "{s}", .{kv[0 .. eq orelse kv.len]}) catch return negErrno(.INVAL);
+        const rc = if (eq) |i| blk: {
+            const v = std.fmt.bufPrintZ(&vb, "{s}", .{kv[i + 1 ..]}) catch return negErrno(.NAMETOOLONG);
+            break :blk linux.fsconfig(fsfd, .SET_STRING, key, v, 0);
+        } else linux.fsconfig(fsfd, .SET_FLAG, key, null, 0);
+        if (!sys.ok(rc)) return rc;
+    }
+    step.* = "create overlay";
+    const crc = linux.fsconfig(fsfd, .CREATE, null, null, 0);
+    if (!sys.ok(crc)) return crc;
+    step.* = "fsmount overlay";
+    return linux.fsmount(fsfd, .{ .CLOEXEC = true }, @bitCast(@as(u32, 0)));
+}
+
+/// `ws_fd`: the workspace, re-opened by openWorkspace (-1 = none).
+fn setupRootfs(p: *const Plan, ws_fd: fd_t) void {
+    // The id change in becomeRootInNs made us non-dumpable, which hands
+    // /proc/self/fd to host root; the overlay options name layers there.
+    check(p, linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 1, 0, 0, 0), "set dumpable");
     check(p, linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0), "make / rprivate");
-    repinLowers(p);
-    var rc = linux.mount("overlay", p.merged, "overlay", 0, @intFromPtr(p.overlay));
-    if (sys.errnoOf(rc) == .INVAL) rc = linux.mount("overlay", p.merged, "overlay", 0, @intFromPtr(p.overlay_ux));
-    check(p, rc, "mount overlay rootfs");
-    check(p, linux.chdir(p.merged), "chdir merged rootfs");
+    var step: []const u8 = "";
+    var rc = overlayFsmount(std.mem.span(p.overlay), &step);
+    if (sys.errnoOf(rc) == .INVAL) rc = overlayFsmount(std.mem.span(p.overlay_ux), &step);
+    check(p, rc, step);
+    const mfd: fd_t = @intCast(rc);
+    // Attach on the pinned merged dir (no path walk), then enter the
+    // overlay through its own mount fd.
+    const mv: linux.MOVE_MOUNT = @bitCast(@as(u32, 0x4 | 0x40)); // F_EMPTY_PATH | T_EMPTY_PATH
+    check(p, linux.move_mount(mfd, "", p.merged_fd, "", mv), "attach overlay rootfs");
+    check(p, linux.fchdir(mfd), "chdir merged rootfs");
+    sys.close(mfd);
     for ([_]Z{ "workspace", "proc", "dev", "tmp" }) |d| mkdirOk(p, d);
-    if (p.workspace) |ws| bindWorkspace(p, ws);
-    check(p, linux.mount("proc", "proc", "proc", linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC, 0), "mount /proc");
+    if (ws_fd >= 0) {
+        var buf: [32]u8 = undefined;
+        const src = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{ws_fd}) catch unreachable;
+        check(p, linux.mount(src, "workspace", null, linux.MS.BIND | linux.MS.REC, 0), "bind workspace at /workspace");
+        sys.close(ws_fd);
+    }
+    // hidepid=invisible: a process of another uid (none should exist in
+    // the namespace) is not even listed.
+    check(p, linux.mount("proc", "proc", "proc", linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC, @intFromPtr(@as(Z, "hidepid=invisible"))), "mount /proc");
     check(p, linux.mount("tmpfs", "dev", "tmpfs", linux.MS.NOSUID | linux.MS.NOEXEC, @intFromPtr(@as(Z, "mode=755,size=1m"))), "mount /dev tmpfs");
     for (dev_nodes) |n| {
         const orc = linux.openat(linux.AT.FDCWD, n[1], .{ .CREAT = true, .CLOEXEC = true }, 0o666);
@@ -390,16 +467,15 @@ fn setupRootfs(p: *const Plan) void {
 /// now. The pinned fd belongs to the parent's mount namespace (a bind from it
 /// is EINVAL), so re-open the path here, symlink-free, and insist it is the
 /// same directory.
-fn bindWorkspace(p: *const Plan, ws: Z) void {
+/// Re-opened before becomeRootInNs, bound in setupRootfs.
+fn openWorkspace(p: *const Plan) fd_t {
+    const ws = p.workspace orelse return -1;
     const fd = switch (sys.pinDir(ws)) {
         .fd => |f| f,
         .err => |e| fail(p, "re-open workspace (no symlinks)", e),
     };
     if (!sys.sameFile(fd, p.ws_pin)) failMsg(p, "workspace was replaced during launch");
-    var buf: [32]u8 = undefined;
-    const src = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{fd}) catch unreachable;
-    check(p, linux.mount(src, "workspace", null, linux.MS.BIND | linux.MS.REC, 0), "bind workspace at /workspace");
-    sys.close(fd);
+    return fd;
 }
 
 /// Supplied fds are first copied above 2, so a supplied fd that sits on
@@ -505,9 +581,12 @@ fn childMain(p: *const Plan) noreturn {
     waitGo(p);
     switch (p.mode) {
         .full => {
+            // Host paths first, while the ids are still the parent's.
+            repinLowers(p);
+            const ws_fd = openWorkspace(p);
             if (p.userns) becomeRootInNs(p);
             check(p, linux.setsid(), "setsid");
-            setupRootfs(p);
+            setupRootfs(p, ws_fd);
             if (p.set_hostname) check(p, sys.sethostname(p.hostname), "sethostname");
             if (p.lo_up) {
                 const e = sys.loopbackUp();
@@ -515,7 +594,7 @@ fn childMain(p: *const Plan) noreturn {
             }
             setupStdio(p);
             applyRlimits(p);
-            dropCaps(p, false);
+            dropCaps(p, p.strict_groups);
             lockdownAndExec(p, true, false);
         },
         .light => {
@@ -588,7 +667,7 @@ fn enterMain(p: *const Plan) noreturn {
         check(p, linux.setsid(), "setsid");
         setupStdio(p);
         applyRlimits(p);
-        dropCaps(p, false);
+        dropCaps(p, p.strict_groups);
         lockdownAndExec(p, true, false);
     }
     // The helper reports the real child's pid (clone3 returns it in the
@@ -815,6 +894,52 @@ fn lowerPins(arena: std.mem.Allocator, diag: ?*root.Diag, rf: root.Rootfs) Error
     return out;
 }
 
+fn mapErr(diag: ?*root.Diag, what: []const u8, e: error{ OutOfMemory, InvalidSpec }) Error {
+    if (e == error.InvalidSpec) diagSet(diag, "isolation: rung full as root needs spec.{s}_map naming an unprivileged host id (not 0), e.g. the sandbox user; the instance root must not be host root", .{what});
+    return e;
+}
+
+/// A caller's pin of `path`: an open directory (>= 3) that the path still
+/// names (same device and inode).
+fn checkGivenPin(diag: ?*root.Diag, what: []const u8, path: []const u8, fd: fd_t) Error!void {
+    var st: linux.Statx = undefined;
+    const mask: linux.STATX = .{ .TYPE = true, .INO = true };
+    if (fd < 3 or !sys.ok(linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &st)) or !st.mask.INO or !linux.S.ISDIR(st.mode)) {
+        diagSet(diag, "isolation: {s} fd {d} for {s} is not an open directory (>= 3)", .{ what, fd, path });
+        return error.InvalidSpec;
+    }
+    const pfd = try pinPath(diag, what, path);
+    defer sys.close(pfd);
+    if (!sys.sameFile(pfd, fd)) {
+        diagSet(diag, "isolation: {s} {s} no longer names its pinned dir (replaced since it was opened)", .{ what, path });
+        return error.InvalidSpec;
+    }
+}
+
+/// Pin each dir (no symlinks) with its device and inode, or take the
+/// caller's pin (`given`, checked); fds launch opened land in `fds` (the
+/// caller closes them).
+fn dirPins(arena: std.mem.Allocator, diag: ?*root.Diag, paths: []const []const u8, given: []const ?fd_t, fds: []fd_t) Error![]const LowerPin {
+    const out = try arena.alloc(LowerPin, paths.len);
+    for (paths, out, given, 0..) |path, *lp, g, i| {
+        const fd = if (g) |gfd| blk: {
+            try checkGivenPin(diag, "rootfs dir", path, gfd);
+            break :blk gfd;
+        } else blk: {
+            const f = try pinPath(diag, "rootfs dir", path);
+            fds[i] = f;
+            break :blk f;
+        };
+        var st: linux.Statx = undefined;
+        if (!sys.ok(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st)) or !st.mask.INO) {
+            diagSet(diag, "isolation: stat rootfs dir {s} failed", .{path});
+            return error.InvalidSpec;
+        }
+        lp.* = .{ .path = try arena.dupeZ(u8, path), .fd = fd, .ino = st.ino, .major = st.dev_major, .minor = st.dev_minor };
+    }
+    return out;
+}
+
 /// `lowerdir=top:...:bottom,upperdir=U,workdir=W[,userxattr]`.
 pub fn overlayOptions(arena: std.mem.Allocator, rf: root.Rootfs, userxattr: bool) error{ OutOfMemory, InvalidSpec }!Z {
     if (rf.lower.len == 0 or rf.upper.len == 0 or rf.work.len == 0) return error.InvalidSpec;
@@ -835,13 +960,17 @@ pub fn overlayOptions(arena: std.mem.Allocator, rf: root.Rootfs, userxattr: bool
     return s[0 .. s.len - 1 :0];
 }
 
-/// uid_map text for the child. Root may add a second identity line so a
-/// non-zero `uid` inside is mapped.
-pub fn mapText(arena: std.mem.Allocator, m: ?root.IdMap, inside_id: u32, euid: u32) ![]const u8 {
-    if (m) |x| return std.fmt.allocPrint(arena, "{d} {d} {d}\n", .{ x.inside, x.outside, x.count });
-    if (euid == 0 and inside_id != 0)
-        return std.fmt.allocPrint(arena, "0 0 1\n{d} {d} 1\n", .{ inside_id, inside_id });
-    return std.fmt.allocPrint(arena, "0 {d} 1\n", .{euid});
+/// uid_map text for the child. Rootless: inside 0 -> the caller's id.
+/// Root must name the map (an unprivileged host id): a root daemon never
+/// maps anything to host id 0, so an instance root is never host root.
+/// `own`: the caller's euid (uid map) or egid (gid map).
+pub fn mapText(arena: std.mem.Allocator, m: ?root.IdMap, euid: u32, own: u32) error{ OutOfMemory, InvalidSpec }![]const u8 {
+    if (m) |x| {
+        if (euid == 0 and (x.outside == 0 or x.count == 0)) return error.InvalidSpec;
+        return std.fmt.allocPrint(arena, "{d} {d} {d}\n", .{ x.inside, x.outside, x.count });
+    }
+    if (euid == 0) return error.InvalidSpec;
+    return std.fmt.allocPrint(arena, "0 {d} 1\n", .{own});
 }
 
 /// Light: a cwd under "/workspace" becomes a path relative to the pinned
@@ -1380,6 +1509,8 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     // it; the child has its own copy from clone, so ours goes at the end.
     var ws_pin: fd_t = -1;
     defer sys.close(ws_pin);
+    var dir_fds: [3]fd_t = @splat(-1);
+    defer for (dir_fds) |fd| sys.close(fd);
     var o: SpawnOpts = .{ .want_ns = if (mode == .limits) 0 else nsFlags(spec.namespaces, mode), .allow_unix = spec.allow_unix, .pre_go = true };
     if (mode == .full) {
         var opt_rf = spec.rootfs;
@@ -1401,17 +1532,34 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             diagSet(spec.diag, "isolation: mkdir {s}: {s}", .{ merged, @tagName(sys.errnoOf(mrc)) });
             return error.InvalidSpec;
         }
+        plan.dir_pins = try dirPins(arena, spec.diag, &.{ spec.rootfs.upper, spec.rootfs.work, merged }, &.{ spec.rootfs.upper_fd, spec.rootfs.work_fd, null }, &dir_fds);
+        opt_rf.upper = try std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{plan.dir_pins[0].fd});
+        opt_rf.work = try std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{plan.dir_pins[1].fd});
+        plan.overlay = try overlayOptions(arena, opt_rf, false);
+        plan.overlay_ux = try overlayOptions(arena, opt_rf, true);
+        plan.merged_fd = plan.dir_pins[2].fd;
         if (spec.workspace) |ws| {
-            ws_pin = try pinPath(spec.diag, "workspace", ws);
-            plan.ws_pin = ws_pin;
+            if (spec.workspace_fd) |g| {
+                try checkGivenPin(spec.diag, "workspace", ws, g);
+                plan.ws_pin = g;
+            } else {
+                ws_pin = try pinPath(spec.diag, "workspace", ws);
+                plan.ws_pin = ws_pin;
+            }
             plan.workspace = try arena.dupeZ(u8, ws);
-            try checkRunDir(spec.diag, spec.run_dir, &.{.{ .path = plan.workspace.?, .kind = .rw, .fd = ws_pin }});
+            try checkRunDir(spec.diag, spec.run_dir, &.{.{ .path = plan.workspace.?, .kind = .rw, .fd = plan.ws_pin }});
         }
         plan.lo_up = spec.namespaces.net;
         plan.userns = spec.namespaces.user;
+        if (euid == 0 and !spec.namespaces.user) {
+            diagSet(spec.diag, "isolation: rung full as root needs a user namespace (the instance would be host root)", .{});
+            return error.InvalidSpec;
+        }
+        plan.strict_groups = euid == 0;
+        pol.strict_groups = plan.strict_groups;
         if (spec.namespaces.user) o.maps = .{
-            .uid = try mapText(arena, spec.uid_map, spec.uid, euid),
-            .gid = try mapText(arena, spec.gid_map, spec.gid, linux.getegid()),
+            .uid = mapText(arena, spec.uid_map, euid, euid) catch |e| return mapErr(spec.diag, "uid", e),
+            .gid = mapText(arena, spec.gid_map, euid, linux.getegid()) catch |e| return mapErr(spec.diag, "gid", e),
         };
         o.pin_ns = true;
     } else if (mode == .limits) {
@@ -1546,6 +1694,9 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
         plan.ns_fds = pol.ns_fds;
     }
     plan.userns = pol.ns_flags & linux.CLONE.NEWUSER != 0;
+    // The launch's group policy: an exec into a root-launched full
+    // instance clears its groups (setgroups 0 must succeed) before the ids.
+    plan.strict_groups = !light and pol.strict_groups;
     plan.cgroup_fd = pol.cgroup_fd;
 
     var owned: Fds = .{};
@@ -1668,9 +1819,15 @@ test "overlay options list layers top first and reject separators" {
 test "id map text" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
     defer a.deinit();
-    try testing.expectEqualStrings("0 1000 1\n", try mapText(a.allocator(), null, 0, 1000));
-    try testing.expectEqualStrings("0 0 1\n1000 1000 1\n", try mapText(a.allocator(), null, 1000, 0));
-    try testing.expectEqualStrings("0 100000 65536\n", try mapText(a.allocator(), .{ .outside = 100000, .count = 65536 }, 5, 0));
+    // Rootless: inside 0 -> own id.
+    try testing.expectEqualStrings("0 1000 1\n", try mapText(a.allocator(), null, 1000, 1000));
+    try testing.expectEqualStrings("0 1001 1\n", try mapText(a.allocator(), null, 1000, 1001));
+    // Root: the sandbox user, never host 0 (B1: "0 0 1" made the instance host root).
+    try testing.expectEqualStrings("0 998 1\n", try mapText(a.allocator(), .{ .outside = 998 }, 0, 0));
+    try testing.expectEqualStrings("0 100000 65536\n", try mapText(a.allocator(), .{ .outside = 100000, .count = 65536 }, 0, 0));
+    try testing.expectError(error.InvalidSpec, mapText(a.allocator(), null, 0, 0));
+    try testing.expectError(error.InvalidSpec, mapText(a.allocator(), null, 0, 988));
+    try testing.expectError(error.InvalidSpec, mapText(a.allocator(), .{ .outside = 0 }, 0, 0));
 }
 
 test "exec candidates follow PATH from env" {
@@ -1749,8 +1906,18 @@ fn testRootfs(a: std.mem.Allocator) !?[]const u8 {
     cwd.deleteTree(io, base) catch {};
     for ([_][]const u8{ "low/bin", "up", "wk", "ws" }) |d| try cwd.createDirPath(io, try std.fs.path.join(a, &.{ base, d }));
     try cwd.copyFile("/usr/bin/busybox", cwd, try std.fs.path.join(a, &.{ base, "low/bin/busybox" }), io, .{});
+    // As root the instance root is an unprivileged host id: it owns what
+    // it must write, like the daemon's sandbox user.
+    for ([_][]const u8{ "up", "wk", "ws" }) |d| {
+        const z = try a.dupeZ(u8, try std.fs.path.join(a, &.{ base, d }));
+        if (!sys.ok(linux.fchownat(linux.AT.FDCWD, z, test_sandbox_id, test_sandbox_id, 0))) return error.ChownFailed;
+    }
     return base;
 }
+
+/// An unprivileged host id no account uses: the unit tests' sandbox user.
+const test_sandbox_id: u32 = 0x5e1_0000 + 4242;
+const test_map: root.IdMap = .{ .outside = test_sandbox_id };
 
 fn runCapture(a: std.mem.Allocator, spec: Spec) !struct { out: []const u8, code: u32 } {
     var d: root.Diag = .{};
@@ -1792,6 +1959,8 @@ test "rung full: overlay assembled from pinned lower fds; a swapped layer path i
     const spec: Spec = .{
         .rung = .full,
         .rootfs = .{ .lower = &lowers, .lower_fds = &fds, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
+        .uid_map = test_map,
+        .gid_map = test_map,
         .argv = &.{ "/bin/busybox", "cat", "/marker" },
         .cwd = "/",
     };
@@ -1847,11 +2016,16 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         \\$B nc -w 1 1.1.1.1 53 </dev/null >/dev/null 2>&1 && echo net=yes || echo net=no
         \\echo data > /newfile && echo w > /workspace/f
         \\$B cat /proc/self/status | $B grep CapEff
+        \\echo x 2>/dev/null >/proc/sys/kernel/core_pattern && echo core=written || echo core=denied
+        \\echo h 2>/dev/null >/proc/sysrq-trigger && echo sysrq=written || echo sysrq=denied
+        \\$B grep -q 'Groups:.[0-9]' /proc/self/status && echo groups=some || echo groups=none
     ;
     const r = try runCapture(a, .{
         .rung = .full,
         .rootfs = .{ .lower = &.{try j(a, &.{ base, "low" })}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
         .workspace = try j(a, &.{ base, "ws" }),
+        .uid_map = test_map,
+        .gid_map = test_map,
         .hostname = "sbx-test",
         .argv = &.{ "/bin/busybox", "sh", "-c", script },
     });
@@ -1860,6 +2034,8 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         "uid=0 gid=0\n",                      "host=sbx-test\n",
         "root=bin dev proc tmp workspace \n", "pid=1\n",
         "net=no\n",                           "CapEff:\t0000000000000000\n",
+        "core=denied\n",                      "sysrq=denied\n",
+        "groups=none\n",
     };
     for (want) |w| {
         if (std.mem.indexOf(u8, r.out, w) == null) {
@@ -1872,8 +2048,68 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
     try testing.expectEqualStrings("data\n", up);
     const ws = try cwd.readFileAlloc(testing.io, try j(a, &.{ base, "ws/f" }), a, .limited(64));
     try testing.expectEqualStrings("w\n", ws);
+    // B1: on the host the instance root is the sandbox id, never uid 0.
+    for ([_][]const u8{ "up/newfile", "ws/f" }) |f| {
+        var st: linux.Statx = undefined;
+        try testing.expect(sys.ok(linux.statx(linux.AT.FDCWD, try a.dupeZ(u8, try j(a, &.{ base, f })), 0, .{ .UID = true, .GID = true }, &st)));
+        try testing.expectEqual(test_sandbox_id, st.uid);
+        try testing.expectEqual(test_sandbox_id, st.gid);
+    }
     // The lower layer is untouched.
     try testing.expectError(error.FileNotFound, cwd.access(testing.io, try j(a, &.{ base, "low/newfile" }), .{}));
+}
+
+test "rung full as root without a sandbox map is refused, never host root (real, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = (try testRootfs(a)) orelse return error.SkipZigTest;
+    defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
+    const j = std.fs.path.join;
+    var d: root.Diag = .{};
+    var spec: Spec = .{
+        .rung = .full,
+        .rootfs = .{ .lower = &.{try j(a, &.{ base, "low" })}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
+        .argv = &.{"/bin/busybox"},
+        .cwd = "/",
+        .diag = &d,
+    };
+    try testing.expectError(error.InvalidSpec, launch(a, spec));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "spec.uid_map naming an unprivileged host id") != null);
+    spec.uid_map = .{ .outside = 0 };
+    spec.gid_map = test_map;
+    try testing.expectError(error.InvalidSpec, launch(a, spec));
+    spec.uid_map = test_map;
+    spec.namespaces.user = false;
+    try testing.expectError(error.InvalidSpec, launch(a, spec));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "needs a user namespace") != null);
+    // A caller pin (the fd it fchown'ed) that the path no longer names is
+    // refused; the right one is used.
+    spec.namespaces.user = true;
+    spec.gid_map = test_map;
+    spec.argv = &.{ "/bin/busybox", "true" };
+    spec.workspace = try j(a, &.{ base, "ws" });
+    const wrong = switch (sys.pinDir(try a.dupeZ(u8, try j(a, &.{ base, "low" })))) {
+        .fd => |f| f,
+        .err => return error.SkipZigTest,
+    };
+    defer sys.close(wrong);
+    spec.rootfs.upper_fd = wrong;
+    try testing.expectError(error.InvalidSpec, launch(a, spec));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "no longer names its pinned dir") != null);
+    const up = switch (sys.pinDir(try a.dupeZ(u8, spec.rootfs.upper))) {
+        .fd => |f| f,
+        .err => return error.SkipZigTest,
+    };
+    defer sys.close(up);
+    spec.rootfs.upper_fd = up;
+    const c = launch(a, spec) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    defer root.release(c);
+    try testing.expectEqual(@as(u32, 0), try root.wait(c));
 }
 
 fn tmpDir(a: std.mem.Allocator, tag: []const u8) ![:0]const u8 {
@@ -2156,6 +2392,8 @@ test "enter: policy carries rlimits; a helper dying after clone neither hangs no
         .rung = .full,
         .rootfs = .{ .lower = &.{try j(a, &.{ base, "low" })}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
         .workspace = try j(a, &.{ base, "ws" }),
+        .uid_map = test_map,
+        .gid_map = test_map,
         .rlimits = &.{.{ .resource = .NOFILE, .soft = 77, .hard = 77 }},
         .argv = &.{ "/bin/busybox", "sleep", "30" },
         .diag = &d,
@@ -2181,6 +2419,25 @@ test "enter: policy carries rlimits; a helper dying after clone neither hangs no
     try testing.expectEqual(@as(u32, 0), try root.wait(e));
     root.release(e);
     try testing.expectEqualStrings("77\n", buf[0..n]);
+
+    // An exec into a root-launched full instance keeps none of the
+    // caller's supplementary groups (the daemon's socket group, say).
+    var saved: [64]linux.gid_t = undefined;
+    const ng = linux.getgroups(saved.len, &saved);
+    try testing.expect(sys.ok(ng));
+    const extra = [_]linux.gid_t{ 4242, test_sandbox_id };
+    try testing.expect(sys.ok(linux.setgroups(extra.len, &extra)));
+    const eg = root.enterWith(a, inst, .{ .argv = &.{ "/bin/busybox", "grep", "^Groups:", "/proc/self/status" }, .stdout = .pipe, .diag = &d });
+    try testing.expect(sys.ok(linux.setgroups(ng, &saved)));
+    const ge = eg catch |err| {
+        std.debug.print("enter: {s}: {s}\n", .{ @errorName(err), d.message() });
+        return err;
+    };
+    var gbuf: [128]u8 = undefined;
+    const gn = sys.readAll(ge.stdout.?, &gbuf);
+    try testing.expectEqual(@as(u32, 0), try root.wait(ge));
+    root.release(ge);
+    try testing.expectEqualStrings("Groups:", std.mem.trim(u8, gbuf[0..gn], " \t\n"));
 
     hooks.enter_helper_dies = true;
     defer hooks.enter_helper_dies = false;
@@ -2322,7 +2579,7 @@ test "unix stdio is refused in every rung with network allowed; allow_unix accep
     const specs = [_]root.Spec{
         .{ .rung = .limits_only, .argv = &.{"/bin/true"}, .cwd = "/" },
         .{ .rung = .light, .uid = 65534, .gid = 65534, .namespaces = net_ok, .argv = &.{"/bin/true"}, .cwd = "/" },
-        .{ .rung = .full, .namespaces = net_ok, .argv = &.{"/bin/true"}, .cwd = "/" },
+        .{ .rung = .full, .namespaces = net_ok, .uid_map = test_map, .gid_map = test_map, .argv = &.{"/bin/true"}, .cwd = "/" },
     };
     for (specs) |base| {
         var sp = base;

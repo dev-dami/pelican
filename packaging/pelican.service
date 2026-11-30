@@ -41,14 +41,11 @@ StateDirectoryMode=0750
 # Hardening, limited to what still lets the daemon create namespaces, mount
 # overlays, pivot_root and write its cgroup tree. Seccomp-based options are
 # inherited by every instance, so only harmless ones are set.
-NoNewPrivileges=yes
 ProtectSystem=full
 PrivateTmp=yes
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
 ProtectClock=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 UMask=0027
@@ -59,6 +56,34 @@ UMask=0027
 #   ProtectHostname          seccomp-blocks sethostname inside instances
 #   MemoryDenyWriteExecute   breaks JIT runtimes (node, java) in instances
 #   PrivateDevices, CapabilityBoundingSet   rootfs setup needs CAP_SYS_ADMIN
+#   NoNewPrivileges          alone it is fine, but with ANY seccomp-based
+#                            option (each of LockPersonality,
+#                            SystemCallArchitectures, ProtectClock,
+#                            RestrictRealtime tested alone with it) the root
+#                            daemon's write of an instance uid_map naming the
+#                            sandbox user ("0 <uid> 1") is EPERM, so no
+#                            full-rung instance starts. No LSM denial is
+#                            logged (journalctl -k shows only AppArmor's
+#                            "userns_create ... transitioning profile
+#                            unprivileged_userns" audit). Observed on Ubuntu
+#                            24.04, kernel 6.8, apparmor_restrict_unprivileged
+#                            _userns=1. Not one directive to drop, so NNP stays
+#                            off and the seccomp options stay on: for a root
+#                            daemon no_new_privs only stops set-id transitions
+#                            it does not make, and every instance sets
+#                            no_new_privs itself before exec.
+#   RestrictSUIDSGID         its seccomp filter also returns ENOSYS for
+#                            openat2(2), which the daemon needs to confine
+#                            workspace access (it refuses to start). Instances
+#                            get no_new_privs plus their own seccomp filter, so
+#                            set-id bits are inert there anyway.
+#   ProtectKernelLogs        it over-mounts /proc/kmsg, so mounting a fresh
+#                            /proc in an instance's pid namespace is EPERM
+#                            ("too revealing") and every full-rung spawn fails.
+#                            Instances never see the host's /proc/kmsg: theirs
+#                            is a new procfs whose root-only files belong to
+#                            host root, not to the instance's mapped root.
+# tests/e2e/t_c10_unit.sh runs the daemon under every property of this file.
 
 [Install]
 WantedBy=multi-user.target

@@ -60,9 +60,12 @@ A2PID=""
 XPID=""
 TU=""
 TU_CREATED=0
+SB=""
+SB_CREATED=0
 cleanup() {
   for p in "$LPID" "$APID" "$BPID" "$WPID" "$A2PID" "$XPID"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
   if [[ $TU_CREATED == 1 && -n "$TU" ]]; then userdel "$TU" 2>/dev/null || true; fi
+  if [[ $SB_CREATED == 1 && -n "$SB" ]]; then pkill -KILL -u "$SB" 2>/dev/null || true; userdel "$SB" 2>/dev/null || true; fi
   if [[ $CG_CREATED == 1 && -d "$CG" ]]; then
     echo 1 >"$CG/cgroup.kill" 2>/dev/null || true
     for _ in $(seq 50); do rmdir "$CG" 2>/dev/null && break; sleep 0.1; done
@@ -101,10 +104,19 @@ sleep 0.3
 "$H" probe connect 127.0.0.1 "$PORT" 2>&1 | grep -q "connect: OK" || fail "host listener not reachable from host"
 
 # --- rung full (root)
+# As root the instance root maps to an unprivileged host user (the daemon's
+# security.sandbox_user); this run makes its own, never pelican-sandbox.
+SB="ptsb$$"; SB="${SB:0:31}"
+id -u "$SB" >/dev/null 2>&1 && fail "sandbox user $SB exists already"
+useradd --system --no-create-home --shell /usr/sbin/nologin "$SB" || fail "useradd $SB"
+SB_CREATED=1
+SBU="$(id -u "$SB")"; SBG="$(id -g "$SB")"
 mkdir -p "$T/low/bin" "$T/up" "$T/wk" "$T/ws"
+chown "$SBU:$SBG" "$T/up" "$T/wk" "$T/ws"
 cp /usr/bin/busybox "$T/low/bin/busybox"
 cp "$H" "$T/low/bin/c3h"
-FULL=(--rung full --lower "$T/low" --upper "$T/up" --work "$T/wk" --ws "$T/ws" --hostname sbx-e2e)
+core_before="$(cat /proc/sys/kernel/core_pattern)"
+FULL=(--rung full --lower "$T/low" --upper "$T/up" --work "$T/wk" --ws "$T/ws" --hostname sbx-e2e --map "$SBU" --gmap "$SBG")
 out="$("$H" run "${FULL[@]}" -- /bin/busybox sh -c '
 B=/bin/busybox
 echo "id=$($B id)"
@@ -120,6 +132,10 @@ echo up > /in-upper; echo ws > /workspace/in-ws
 $B grep CapEff /proc/self/status
 $B grep NoNewPrivs /proc/self/status
 $B grep Seccomp: /proc/self/status
+echo "|/bin/busybox touch /tmp/pwn" 2>/dev/null >/proc/sys/kernel/core_pattern && echo core=written || echo core=denied
+echo h 2>/dev/null >/proc/sysrq-trigger && echo sysrq=written || echo sysrq=denied
+echo "groups=[$($B sed -n "s/^Groups:[[:space:]]*//p" /proc/self/status)]"
+echo "init=$($B tr "\0" " " </proc/1/cmdline)"
 ' 2>&1)" || fail "rung full run: $out"
 expect "full id" "id=uid=0 gid=0" "$out"
 expect "full hostname" "host=sbx-e2e" "$out"
@@ -134,27 +150,45 @@ expect "full seccomp bpf" "bpf: PERM" "$out"
 expect "full caps dropped" "CapEff:	0000000000000000" "$out"
 expect "full nnp" "NoNewPrivs:	1" "$out"
 expect "full seccomp mode" "Seccomp:	2" "$out"
+# B1: the instance root is not host root: host sysctls and sysrq refuse it,
+# no supplementary group (the daemon's socket group) survives, and what it
+# writes is owned by the sandbox user on the host.
+expect "full core_pattern not writable" "core=denied" "$out"
+expect "full sysrq-trigger not writable" "sysrq=denied" "$out"
+expect "full no supplementary groups" "groups=[]" "$out"
+expect "full /proc/1 is the instance init" "init=/bin/busybox sh -c" "$out"
+[[ "$(cat /proc/sys/kernel/core_pattern)" == "$core_before" ]] || fail "host core_pattern changed"
 [[ "$(cat "$T/up/in-upper")" == up ]] || fail "write did not land in upper"
 [[ "$(cat "$T/ws/in-ws")" == ws ]] || fail "write did not land in workspace"
 [[ ! -e "$T/low/in-upper" ]] || fail "lower layer was modified"
+[[ "$(stat -c %u:%g "$T/up/in-upper" "$T/ws/in-ws" | sort -u)" == "$SBU:$SBG" ]] || fail "instance writes not owned by the sandbox user: $(stat -c '%n %u:%g' "$T/up/in-upper" "$T/ws/in-ws")"
 
-# uid inside
-out="$("$H" run "${FULL[@]}" --uid 1000 --gid 1000 -- /bin/busybox id 2>&1)" || fail "uid inside: $out"
+# As root without a sandbox map: refused, never host uid 0.
+out="$("$H" run --rung full --lower "$T/low" --upper "$T/up" --work "$T/wk" -- /bin/busybox true 2>&1)" && fail "root full without --map must be refused: $out"
+expect "full root without map" "naming an unprivileged host id" "$out"
+out="$("$H" run --rung full --lower "$T/low" --upper "$T/up" --work "$T/wk" --map 0 -- /bin/busybox true 2>&1)" && fail "root full with map to 0 must be refused: $out"
+expect "full root map to 0" "naming an unprivileged host id" "$out"
+
+# uid inside: a range map (subuid-style base no account uses)
+RB=1500000000
+mkdir -p "$T/r/up" "$T/r/wk" "$T/r/ws"; chown "$RB:$RB" "$T/r/up" "$T/r/wk" "$T/r/ws"
+out="$("$H" run --rung full --lower "$T/low" --upper "$T/r/up" --work "$T/r/wk" --ws "$T/r/ws" --map "$RB:65536" --uid 1000 --gid 1000 -- /bin/busybox sh -c '/bin/busybox id; echo x > /tmp/x; /bin/busybox stat -c %u /tmp/x' 2>&1)" || fail "uid inside: $out"
 expect "full uid inside" "uid=1000 gid=1000" "$out"
 
 # setup error comes back with a clear message
 out="$("$H" run "${FULL[@]}" -- /bin/does-not-exist 2>&1)" && fail "missing program should fail"
 expect "full exec error" "exec /bin/does-not-exist: NOENT" "$out"
-out="$("$H" run --rung full --upper "$T/up" --work "$T/wk" -- /bin/true 2>&1)" && fail "no lower should fail"
+out="$("$H" run --rung full --upper "$T/up" --work "$T/wk" --map "$SBU" -- /bin/true 2>&1)" && fail "no lower should fail"
 expect "full spec error" "rootfs.lower" "$out"
 
 # --- overlay assembled from pinned lower fds (Rootfs.lower_fds), the path
 # the daemon uses for images.openLayers: three layers, the top one shadows
 # the middle one; a layer path swapped after the pin is refused.
 mkdir -p "$T/mid" "$T/top" "$T/pup" "$T/pwk"
+chown "$SBU:$SBG" "$T/pup" "$T/pwk"
 echo mid >"$T/mid/marker"
 echo top >"$T/top/marker"
-PIN=(--rung full --lower "$T/low" --lower "$T/mid" --lower "$T/top" --upper "$T/pup" --work "$T/pwk" --cwd /)
+PIN=(--rung full --lower "$T/low" --lower "$T/mid" --lower "$T/top" --upper "$T/pup" --work "$T/pwk" --cwd / --map "$SBU" --gmap "$SBG")
 out="$("$H" run "${PIN[@]}" --pin-lower -- /bin/busybox sh -c '/bin/busybox cat /marker /proc/self/mountinfo' 2>&1)" || fail "pinned lowers: $out"
 [[ "$(echo "$out" | head -1)" == top ]] || fail "pinned lowers: top layer should win: $out"
 expect "pinned lowers mounted via fds" "lowerdir=/proc/self/fd/" "$out"
@@ -200,6 +234,14 @@ expect "limits_only cgroup" "0::/$CGNAME" "$out"
 cgpid=$!
 procs=""
 for _ in $(seq 30); do procs="$(cat "$CG/cgroup.procs")"; [[ -n "$procs" ]] && break; sleep 0.1; done
+# B1, host side: the instance process runs as the sandbox user, no groups.
+p1="$(head -1 <<<"$procs")"
+st="$(cat "/proc/$p1/status" 2>/dev/null || true)"
+[[ -z "$st" ]] || {
+  expect "full host uid is the sandbox user" "$(printf 'Uid:\t%s\t%s\t%s\t%s' "$SBU" "$SBU" "$SBU" "$SBU")" "$st"
+  expect "full host gid is the sandbox group" "$(printf 'Gid:\t%s\t%s\t%s\t%s' "$SBG" "$SBG" "$SBG" "$SBG")" "$st"
+  grep -Eq '^Groups:[[:space:]]*$' <<<"$st" || fail "full instance keeps host groups: $(grep ^Groups <<<"$st")"
+}
 wait "$cgpid" || fail "full cgroup run: $(cat "$T/cg.out")"
 [[ -n "$procs" ]] || fail "full rung process not in $CG"
 expect "full cgroup ns root" "0::/" "$(cat "$T/cg.out")"
@@ -531,7 +573,7 @@ expect "light run dir" "overlaps the daemon run dir" "$out"
 ln -s /etc "$T/lws-link"
 out="$("$H" run --rung light --uid 65534 --gid 65534 --ws "$T/lws-link" -- /bin/true 2>&1)" && fail "symlinked workspace accepted (light)"
 expect "light symlink ws" "symlink is not allowed" "$out"
-out="$("$H" run --rung full --lower "$T/low" --upper "$T/up" --work "$T/wk" --ws "$T/lws-link" -- /bin/busybox true 2>&1)" && fail "symlinked workspace accepted (full)"
+out="$("$H" run --rung full --lower "$T/low" --upper "$T/up" --work "$T/wk" --ws "$T/lws-link" --map "$SBU" -- /bin/busybox true 2>&1)" && fail "symlinked workspace accepted (full)"
 expect "full symlink ws" "symlink is not allowed" "$out"
 
 # enter on a light instance: same cgroup, rlimits, Landlock and seccomp

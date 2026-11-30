@@ -146,6 +146,10 @@ pub const Modules = struct {
     /// session blob so a resume after a daemon restart relaunches it.
     specs: std.StringHashMapUnmanaged(LaunchSpec) = .empty,
     owners: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Host uid/gid each instance's launch record says it runs as (root:
+    /// the sandbox user). No entry: a record from before the sandbox
+    /// mapping, never re-adopted after a crash.
+    host_ids: std.StringHashMapUnmanaged(HostIds) = .empty,
     /// Instance cgroup generation (bumped per creation) and the last
     /// memory.events oom_kill read before its removal (governor).
     cg_info: std.StringHashMapUnmanaged(CgInfo) = .empty,
@@ -203,6 +207,12 @@ pub const Modules = struct {
     reduced_note: []u8 = &.{},
     last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false } = .{},
     sandbox: ?struct { uid: u32, gid: u32 } = null,
+    /// The last launch's isolation diagnostic (the failing step), for the
+    /// client's error; empty = none.
+    launch_diag: [400]u8 = undefined,
+    launch_diag_len: usize = 0,
+    /// What the startup launch probe found (perm arena); empty = not run.
+    rung_probe: []const u8 = "",
     /// Test hooks: fail instance limit writes / bookkeeping after launch.
     fail_limits: bool = false,
     /// Test hook: queueing a held event fails (out of memory).
@@ -329,7 +339,10 @@ pub const Modules = struct {
                 return error.InvalidConfig;
             },
         }
-        if (m.rung == .light and linux.geteuid() == 0) m.sandbox = m.sandboxUser();
+        // Root: light drops to the sandbox user and full maps the
+        // instance root onto it; never host root.
+        if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) m.sandbox = m.sandboxUser();
+        if (settings.probe_rung) m.probeLaunch();
         return m;
     }
 
@@ -353,6 +366,7 @@ pub const Modules = struct {
         self.st.close();
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
+        self.host_ids.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.limit_fails.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
@@ -524,13 +538,131 @@ pub const Modules = struct {
     }
 
     fn sandboxUser(self: *Modules) @FieldType(Modules, "sandbox") {
-        const name: []const u8 = if (@hasField(config.Security, "sandbox_user")) self.cfg.security.sandbox_user else "pelican-sandbox";
+        const name = self.sandboxName();
         const pw = lookupUser(self.perm.allocator(), self.io, name) orelse {
-            self.degrade(std.fmt.allocPrint(self.perm.allocator(), "isolation: light rung as root needs user '{s}' (security.sandbox_user); create it (useradd --system {s})", .{ name, name }) catch "isolation: sandbox user missing") catch {};
+            self.degrade(std.fmt.allocPrint(self.perm.allocator(), "isolation: {s} rung as root needs user '{s}' (security.sandbox_user); create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}", .{ if (self.rung) |r| @tagName(r) else "", name, name }) catch "isolation: sandbox user missing") catch {};
             return null;
         };
-        if (pw.uid == 0) return null;
+        if (pw.uid == 0 or pw.gid == 0) {
+            self.degrade(std.fmt.allocPrint(self.perm.allocator(), "isolation: security.sandbox_user '{s}' has uid or gid 0; it must be an unprivileged user", .{name}) catch "isolation: sandbox user is root") catch {};
+            return null;
+        }
         return .{ .uid = pw.uid, .gid = pw.gid };
+    }
+
+    /// Open data_dir/instances/<name>/<sub> beneath the trusted data dir
+    /// fd (openat2 RESOLVE_BENEATH|NO_SYMLINKS, the final component no
+    /// symlink either) and fchown that inode. Returns the pin (caller
+    /// closes it).
+    fn ownInstanceDir(self: *Modules, name: []const u8, sub: []const u8, uid: u32, gid: u32) !i32 {
+        var b: [160]u8 = undefined;
+        const rel = std.fmt.bufPrintZ(&b, "instances/{s}/{s}", .{ name, sub }) catch return error.BadPath;
+        const r = fsx.openat2(self.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+        switch (linux.errno(r)) {
+            .SUCCESS => {},
+            .NOTDIR, .LOOP, .XDEV => return error.PathEscapes,
+            .NOENT => return error.FileNotFound,
+            else => return error.OpenFailed,
+        }
+        const fd: i32 = @intCast(r);
+        errdefer fsx.closeFd(fd);
+        if (linux.errno(linux.fchown(fd, uid, gid)) != .SUCCESS) return error.ChownFailed;
+        return fd;
+    }
+
+    fn sandboxName(self: *Modules) []const u8 {
+        return if (@hasField(config.Security, "sandbox_user")) self.cfg.security.sandbox_user else "pelican-sandbox";
+    }
+
+    fn setLaunchDiag(self: *Modules, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.launch_diag, fmt, args) catch self.launch_diag[0..];
+        self.launch_diag_len = s.len;
+    }
+
+    fn launchDiag(self: *Modules) []const u8 {
+        return self.launch_diag[0..self.launch_diag_len];
+    }
+
+    /// Startup: one real launch in the probed rung, from this process
+    /// (inside its systemd unit, with its seccomp and mount restrictions),
+    /// so `status` reports what the daemon itself gets, not what a shell
+    /// would. Full: the sandbox mapping, an overlay of an empty layer in the
+    /// data dir (like an image's), /proc, /dev, pivot_root, seccomp; only
+    /// the exec then fails (nothing to run), which counts as working.
+    /// Light: host `true` after the landlock/seccomp drop.
+    fn probeLaunch(self: *Modules) void {
+        const rung = self.rung orelse return;
+        if (rung == .limits_only) return;
+        const pa = self.perm.allocator();
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const why = self.probeLaunchRun(a, rung) catch |e| @errorName(e);
+        if (why.len == 0) {
+            self.rung_probe = std.fmt.allocPrint(pa, "{s}: a real launch works here (daemon side)", .{@tagName(rung)}) catch "";
+        } else {
+            self.rung_probe = std.fmt.allocPrint(pa, "{s}: startup launch probe failed: {s}", .{ @tagName(rung), why }) catch "";
+            self.degrade(std.fmt.allocPrint(pa, "isolation: a {s} launch fails in this daemon: {s}; spawns with a command will fail", .{ @tagName(rung), why }) catch "isolation: launch probe failed") catch {};
+        }
+    }
+
+    /// "" = the probe program ran and exited 0; else why not (arena `a`).
+    fn probeLaunchRun(self: *Modules, a: std.mem.Allocator, rung: platform.Rung) ![]const u8 {
+        if (linux.geteuid() == 0 and self.sandbox == null) return "no sandbox user";
+        const dir = try std.fmt.allocPrint(a, "{s}/.rung-probe-{d}", .{ self.paths.data_dir, linux.getpid() });
+        const cwd = std.Io.Dir.cwd();
+        cwd.deleteTree(self.io, dir) catch {};
+        defer cwd.deleteTree(self.io, dir) catch {};
+        const ws = try std.fs.path.join(a, &.{ dir, "workspace" });
+        try cwd.createDirPath(self.io, ws);
+        var diag: isolation.Diag = .{};
+        var spec: isolation.Spec = .{
+            .rung = rung,
+            .argv = &.{"true"},
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .cwd = "/",
+            .workspace = ws,
+            .run_dir = self.paths.run_dir,
+            .namespaces = .{ .net = self.cfg.security.network == .deny },
+            .stdin = .devnull,
+            .stdout = .devnull,
+            .stderr = .devnull,
+            .diag = &diag,
+        };
+        var low_fd: i32 = -1;
+        defer if (low_fd >= 0) fsx.closeFd(low_fd);
+        if (rung == .full) {
+            const low = try std.fs.path.join(a, &.{ dir, "lower" });
+            const up = try std.fs.path.join(a, &.{ dir, "upper" });
+            const wk = try std.fs.path.join(a, &.{ dir, "work" });
+            for ([_][]const u8{ low, up, wk }) |d| try cwd.createDirPath(self.io, d);
+            // Like an image layer: searchable by the sandbox user whatever
+            // the daemon's umask (the unit sets 0027).
+            _ = linux.chmod(try a.dupeZ(u8, low), 0o755);
+            const lrc = linux.open(try a.dupeZ(u8, low), .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+            if (linux.errno(lrc) != .SUCCESS) return "cannot open the probe layer";
+            low_fd = @intCast(lrc);
+            spec.rootfs = .{ .lower = &.{low}, .lower_fds = try a.dupe(i32, &.{low_fd}), .upper = up, .work = wk };
+            if (self.sandbox) |sb| {
+                spec.uid_map = .{ .outside = sb.uid };
+                spec.gid_map = .{ .outside = sb.gid };
+                for ([_][]const u8{ ws, up, wk }) |d| chownPath(d, sb.uid, sb.gid);
+            }
+        } else if (self.sandbox) |sb| {
+            spec.uid = sb.uid;
+            spec.gid = sb.gid;
+            spec.ro_paths = &.{ "/usr", "/bin", "/lib", "/lib64" };
+            chownPath(ws, sb.uid, sb.gid);
+        }
+        const child = isolation.launch(a, spec) catch |e| {
+            // Every setup step passed; the empty layer has nothing to run.
+            if (rung == .full and std.mem.endsWith(u8, diag.message(), ": exec true: NOENT")) return "";
+            return if (diag.len > 0) try a.dupe(u8, diag.message()) else @errorName(e);
+        };
+        defer isolation.release(child);
+        const code = isolation.wait(child) catch |e| return @errorName(e);
+        if (code != 0) return try std.fmt.allocPrint(a, "the probe program exited {d}", .{code});
+        return "";
     }
 
     /// The daemon's launch spec for `argv` (env and cwd it gives every
@@ -547,8 +679,55 @@ pub const Modules = struct {
     /// (durable: the store fsyncs the checkpoint).
     fn persistSpec(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec, owner: u32) !void {
         if (self.fail_persist) return error.InjectedFailure;
-        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner }, .{});
+        const ids = self.launchIdentity();
+        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid }, .{});
         _ = try self.st.checkpoint(name, blob, null);
+        const ia = try self.instAlloc(name);
+        if (!self.host_ids.contains(name)) try self.host_ids.put(self.gpa, try ia.dupe(u8, name), ids) else self.host_ids.getPtr(name).?.* = ids;
+    }
+
+    /// The host uid/gid this daemon's launches run as: rootless, its own;
+    /// root, the sandbox user (full and light); limits_only as root, 0.
+    fn launchIdentity(self: *Modules) HostIds {
+        const euid = linux.geteuid();
+        if (euid != 0) return .{ .uid = euid, .gid = linux.getegid() };
+        if (self.rung) |r| if (r != .limits_only) if (self.sandbox) |sb| return .{ .uid = sb.uid, .gid = sb.gid };
+        return .{ .uid = 0, .gid = 0 };
+    }
+
+    /// Root crash recovery: re-adopt `id` only if its launch record names a
+    /// nonzero host uid/gid and every process in its cgroup runs as exactly
+    /// that, with no supplementary group. A legacy record (before the
+    /// sandbox mapping) or a process we cannot read is refused.
+    fn verifyAdoptable(self: *Modules, id: []const u8, g: cgroup.Group) !void {
+        const want = self.host_ids.get(id) orelse {
+            self.say("restart: {s}: launch record has no host identity (launched before the sandbox mapping, may run as host root)", .{id});
+            return error.LegacyLaunchRecord;
+        };
+        if (want.uid == 0 or want.gid == 0) {
+            self.say("restart: {s}: launch record says it runs as host uid {d} gid {d}", .{ id, want.uid, want.gid });
+            return error.RunsAsHostRoot;
+        }
+        const buf = try self.gpa.alloc(linux.pid_t, 8192);
+        defer self.gpa.free(buf);
+        const pids = cgroup.procs(g, buf) catch return error.IdentityUnverifiable;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        for (pids) |pid| {
+            _ = ar.reset(.retain_capacity);
+            const path = try std.fmt.allocPrint(ar.allocator(), "/proc/{d}/status", .{pid});
+            const text = std.Io.Dir.cwd().readFileAlloc(self.io, path, ar.allocator(), .limited(16384)) catch |e| switch (e) {
+                error.FileNotFound => continue, // exited meanwhile
+                else => {
+                    self.say("restart: {s}: cannot read {s}: {s}", .{ id, path, @errorName(e) });
+                    return error.IdentityUnverifiable;
+                },
+            };
+            if (!statusIdsMatch(text, want)) {
+                self.say("restart: {s}: pid {d} does not run as host uid {d} gid {d} without groups", .{ id, pid, want.uid, want.gid });
+                return error.IdentityMismatch;
+            }
+        }
     }
 
     /// Load every instance's persisted launch spec and owner (restart).
@@ -567,6 +746,7 @@ pub const Modules = struct {
             const key = ia.dupe(u8, id) catch continue;
             if (d.spec.argv.len > 0) self.specs.put(self.gpa, key, d.spec) catch {};
             if (d.owner) |o| self.owners.put(self.gpa, key, o) catch {};
+            if (d.host) |h| self.host_ids.put(self.gpa, key, h) catch {};
         }
     }
 
@@ -588,6 +768,7 @@ pub const Modules = struct {
     fn adopt(self: *Modules, id: []const u8, g: cgroup.Group) !void {
         const meta = try self.st.get(id);
         if (!(cgroup.isPopulated(g) catch false)) return error.Empty;
+        if (linux.geteuid() == 0) try self.verifyAdoptable(id, g);
         try self.trackGroup(id, g);
         const ia = try self.instAlloc(id);
         try self.adopted.put(self.gpa, try ia.dupe(u8, id), {});
@@ -598,6 +779,7 @@ pub const Modules = struct {
     fn dropRuntimeMaps(self: *Modules) void {
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
+        self.host_ids.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
@@ -1229,6 +1411,7 @@ pub const Modules = struct {
     /// Launch the instance's program inside its cgroup with the given limits.
     /// `stdin_fd` >= 0: the program's stdin (an action payload; not taken).
     fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit, stdin_fd: i32) !void {
+        self.launch_diag_len = 0;
         _ = self.last_oom.remove(name); // a fresh generation
         const meta = try self.st.get(name);
         const ls = self.specs.get(name) orelse return error.NoCommand;
@@ -1304,12 +1487,15 @@ pub const Modules = struct {
         };
         var diag: isolation.Diag = .{};
         spec.diag = &diag;
+        self.launch_diag_len = 0;
         var binds: []images.OpenBind = &.{};
         defer images.closeBinds(binds);
         // Pinned lower-layer fds from images.openLayers; held open until launch
         // returns so the overlay mounts from the fds, never re-resolving paths.
         var lowers: []images.store.LowerLayer = &.{};
         defer images.store.closeLowers(lowers);
+        var own_pins: [3]i32 = .{ -1, -1, -1 };
+        defer for (own_pins) |fd| if (fd >= 0) fsx.closeFd(fd);
         switch (rung) {
             .full => {
                 const image = self.imageFor(a, image_in);
@@ -1336,25 +1522,61 @@ pub const Modules = struct {
                 } else if (l.binds.len > 0) {
                     self.say("images: {s}: {d} host binds not mounted (isolation has no bind support yet)", .{ image, l.binds.len });
                 }
+                // Root: the instance root is the sandbox user on the host
+                // (uid_map 0 -> sandbox), never host uid 0; it owns what
+                // it writes. No sandbox user: refused, not run as root.
+                if (linux.geteuid() == 0) {
+                    const sb = self.sandbox orelse {
+                        const n = self.sandboxName();
+                        self.setLaunchDiag("isolation (full): as root the instance runs as user '{s}' (security.sandbox_user), which does not exist; create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}, then restart the daemon", .{ n, n });
+                        return error.NoSandboxUser;
+                    };
+                    spec.uid_map = .{ .outside = sb.uid };
+                    spec.gid_map = .{ .outside = sb.gid };
+                    // Resolved beneath the trusted data dir (no symlinks),
+                    // fchown'ed by inode, and that same pin is what launch
+                    // binds and mounts. Any failure refuses the launch.
+                    for ([_][]const u8{ "workspace", "upper", "work" }, &own_pins) |sub, *pin| {
+                        pin.* = self.ownInstanceDir(name, sub, sb.uid, sb.gid) catch |e| {
+                            self.setLaunchDiag("isolation (full): instance dir {s}/{s}: cannot give it to the sandbox user: {s}", .{ name, sub, @errorName(e) });
+                            return e;
+                        };
+                    }
+                    spec.workspace_fd = own_pins[0];
+                    spec.rootfs.upper_fd = own_pins[1];
+                    spec.rootfs.work_fd = own_pins[2];
+                }
             },
             .light => {
                 spec.ro_paths = &.{ "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc/self" };
                 if (self.sandbox) |s| {
                     spec.uid = s.uid;
                     spec.gid = s.gid;
-                } else if (linux.geteuid() == 0) return error.NoSandboxUser;
+                } else if (linux.geteuid() == 0) {
+                    const n = self.sandboxName();
+                    self.setLaunchDiag("isolation (light): as root the instance runs as user '{s}' (security.sandbox_user), which does not exist; create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}, then restart the daemon", .{ n, n });
+                    return error.NoSandboxUser;
+                }
                 const tmp = try std.fs.path.join(a, &.{ dir, "tmp" });
                 std.Io.Dir.cwd().createDirPath(self.io, tmp) catch {};
                 spec.tmp_dir = tmp;
                 if (spec.uid != 0) {
-                    chownPath(ws, spec.uid, spec.gid);
-                    chownPath(tmp, spec.uid, spec.gid);
+                    for ([_][]const u8{ "workspace", "tmp" }) |sub| {
+                        const fd = self.ownInstanceDir(name, sub, spec.uid, spec.gid) catch |e| {
+                            self.setLaunchDiag("isolation (light): instance dir {s}/{s}: cannot give it to the sandbox user: {s}", .{ name, sub, @errorName(e) });
+                            return e;
+                        };
+                        fsx.closeFd(fd);
+                    }
                 }
             },
             .limits_only => {},
         }
         const child = isolation.launch(a, spec) catch |e| {
-            if (diag.len > 0) self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
+            if (diag.len > 0) {
+                self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
+                self.setLaunchDiag("{s}", .{diag.message()});
+            }
             return e;
         };
         if (rung == .light) {
@@ -1604,7 +1826,7 @@ pub const Modules = struct {
                 };
                 self.say("governor: queued {s} ({s})", .{ spec.name, why });
             } else {
-                self.startInstance(a, spec.name, admit, spec.stdin_fd) catch |e| return launchFail(R, a, "launch", e);
+                self.startInstance(a, spec.name, admit, spec.stdin_fd) catch |e| return launchFail(R, a, "launch", e, self.launchDiag());
             }
         } else {
             // Workspace-only instance: cgroup now, a process on first resume.
@@ -1818,7 +2040,7 @@ pub const Modules = struct {
                     const ad = self.apply(a, plan, name) orelse
                         return be.fail(S, protocol.code.busy, "resume held by the governor (memory not freed yet); retry shortly");
                     defer self.startDeferred(a);
-                    self.startInstance(a, name, ad, -1) catch |e| return launchFail(S, a, "relaunch", e);
+                    self.startInstance(a, name, ad, -1) catch |e| return launchFail(S, a, "relaunch", e, self.launchDiag());
                 }
                 const m = self.st.get(name) catch return .{ .ok = "active" };
                 m.last_active_ms = loop_mod.wallMs();
@@ -2044,6 +2266,7 @@ pub const Modules = struct {
         var queued: std.ArrayList(be.Status.Queued) = .empty;
         for (self.pending.items) |q| queued.append(a, .{ .name = a.dupe(u8, q.name) catch "", .reason = q.reason }) catch {};
         if (self.reduced_note.len > 0) det.append(a, pr(a, "rung warning: {s}", .{self.reduced_note}) catch "") catch {};
+        if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
         if (self.tree) |t| det.append(a, pr(a, "cgroup: {s} ({s})", .{ t.base.path, @tagName(t.mode) }) catch "") catch {};
         var st: be.Status = .{
             .mode = @tagName(self.mode),
@@ -2477,7 +2700,15 @@ fn originCgroup(mount: []const u8) i32 {
     return cgroup.fs.openAbsDir(path) catch -1;
 }
 
-fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: anyerror) be.Outcome(T) {
+/// `detail`: the isolation step that failed (Modules.launchDiag), which
+/// reaches the client instead of a bare error name.
+fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: anyerror, detail: []const u8) be.Outcome(T) {
+    if (detail.len > 0 and e != error.RungUnknown and e != error.HostExecOff and e != error.NoContainment and e != error.NoSpace) {
+        var o = be.fromError(T, a, "isolation", what, e);
+        o.fail.message = a.dupe(u8, detail) catch detail;
+        if (e == error.NoSandboxUser) o.fail.code = protocol.code.unsupported;
+        return o;
+    }
     return switch (e) {
         error.RungUnknown => be.fail(T, protocol.code.unsupported, hostexec.Decision.refuse_unknown_rung.message()),
         error.HostExecOff => be.fail(T, protocol.code.permission_denied, hostexec.Decision.refuse_not_opted_in.message()),
@@ -2507,17 +2738,49 @@ const SpecJson = struct {
     env: []const []const u8 = &.{},
     cwd: []const u8 = "/workspace",
     owner: ?u32 = null,
+    /// Host uid/gid the instance runs as (absent in records from before
+    /// the sandbox mapping).
+    host_uid: ?u32 = null,
+    host_gid: ?u32 = null,
 };
 
+const HostIds = struct { uid: u32, gid: u32 };
+
+/// /proc/<pid>/status: real, effective, saved and fs uid and gid all equal
+/// `want`, and no supplementary group.
+pub fn statusIdsMatch(text: []const u8, want: HostIds) bool {
+    var uid_ok = false;
+    var gid_ok = false;
+    var groups_ok = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const Want = struct { key: []const u8, id: u32, ok: *bool };
+        for ([_]Want{ .{ .key = "Uid:", .id = want.uid, .ok = &uid_ok }, .{ .key = "Gid:", .id = want.gid, .ok = &gid_ok } }) |w| {
+            if (!std.mem.startsWith(u8, line, w.key)) continue;
+            var it = std.mem.tokenizeAny(u8, line[w.key.len..], " \t");
+            var n: usize = 0;
+            var all = true;
+            while (it.next()) |f| : (n += 1) {
+                const v = std.fmt.parseInt(u32, f, 10) catch return false;
+                if (v != w.id) all = false;
+            }
+            w.ok.* = all and n == 4;
+        }
+        if (std.mem.startsWith(u8, line, "Groups:")) groups_ok = std.mem.trim(u8, line["Groups:".len..], " \t").len == 0;
+    }
+    return uid_ok and gid_ok and groups_ok;
+}
+
 /// Parse a persisted launch spec into `a`; null if the blob is not one.
-pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32 } {
+pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32, host: ?HostIds = null } {
     if (blob.len == 0) return null;
     const v = std.json.parseFromSliceLeaky(SpecJson, a, blob, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
     if (v.pelican_launch != 1) return null;
     for (v.argv) |x| if (std.mem.indexOfScalar(u8, x, 0) != null) return null;
     for (v.env) |x| if (std.mem.indexOfScalar(u8, x, '=') == null or std.mem.indexOfScalar(u8, x, 0) != null) return null;
     if (v.cwd.len == 0 or v.cwd[0] != '/') return null;
-    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner };
+    const host: ?HostIds = if (v.host_uid != null and v.host_gid != null) .{ .uid = v.host_uid.?, .gid = v.host_gid.? } else null;
+    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host };
 }
 
 fn dupeArgv(a: std.mem.Allocator, argv: []const []const u8) ![]const []const u8 {
@@ -3455,6 +3718,56 @@ test "i2: launch spec and owner persist across a restart; running instances not 
     try std.testing.expect(decodeSpec(a, "{\"argv\":[\"x\"]}") == null);
     try std.testing.expect(decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"env\":[\"NOEQ\"]}") == null);
     try std.testing.expect(decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"cwd\":\"rel\"}") == null);
+    // The record carries the host identity the instance runs as.
+    try std.testing.expectEqual(HostIds{ .uid = linux.geteuid(), .gid = linux.getegid() }, m.host_ids.get("job").?);
+}
+
+test "instance dirs are given to the sandbox user by inode beneath the data dir; a symlink is refused" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const cwd = std.Io.Dir.cwd();
+    const inst = try std.fs.path.join(a, &.{ m.paths.data_dir, "instances", "own" });
+    try cwd.createDirPath(std.testing.io, try std.fs.path.join(a, &.{ inst, "upper" }));
+    const fd = try m.ownInstanceDir("own", "upper", 4243, 4244);
+    defer fsx.closeFd(fd);
+    try std.testing.expectEqual(@as(u32, 4243), (try fsx.fstat(fd)).uid);
+    // A symlinked component (to a host dir) is never chowned.
+    const victim = try std.fs.path.join(a, &.{ inst, "victim" });
+    try cwd.createDirPath(std.testing.io, victim);
+    var b1: [512]u8 = undefined;
+    var b2: [512]u8 = undefined;
+    const tz = try std.fmt.bufPrintZ(&b1, "{s}", .{victim});
+    const lz = try std.fmt.bufPrintZ(&b2, "{s}/work", .{inst});
+    try std.testing.expect(linux.errno(linux.symlink(tz, lz)) == .SUCCESS);
+    try std.testing.expectError(error.PathEscapes, m.ownInstanceDir("own", "work", 4243, 4244));
+    const vfd = try fsx.openDirNoFollow(victim);
+    defer fsx.closeFd(vfd);
+    try std.testing.expectEqual(@as(u32, 0), (try fsx.fstat(vfd)).uid);
+    try std.testing.expectError(error.FileNotFound, m.ownInstanceDir("own", "workspace", 4243, 4244));
+}
+
+test "restart: re-adoption needs a launch record with a nonzero host identity that every process matches" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // Legacy record (before the sandbox mapping): no host identity.
+    const legacy = decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"]}").?;
+    try std.testing.expect(legacy.host == null);
+    const cur = decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"host_uid\":998,\"host_gid\":997}").?;
+    try std.testing.expectEqual(HostIds{ .uid = 998, .gid = 997 }, cur.host.?);
+    const sb: HostIds = .{ .uid = 998, .gid = 997 };
+    const good = "Name:\tsh\nUid:\t998\t998\t998\t998\nGid:\t997\t997\t997\t997\nGroups:\t\n";
+    try std.testing.expect(statusIdsMatch(good, sb));
+    // A pre-fix instance: host uid 0 (and the socket group).
+    try std.testing.expect(!statusIdsMatch("Uid:\t0\t0\t0\t0\nGid:\t988\t988\t988\t988\nGroups:\t\n", sb));
+    try std.testing.expect(!statusIdsMatch("Uid:\t998\t0\t998\t998\nGid:\t997\t997\t997\t997\nGroups:\t\n", sb));
+    try std.testing.expect(!statusIdsMatch("Uid:\t998\t998\t998\t998\nGid:\t997\t997\t997\t997\nGroups:\t988 \n", sb));
+    try std.testing.expect(!statusIdsMatch("Uid:\t998\t998\t998\t998\nGid:\t997\t997\t997\t997\n", sb));
+    try std.testing.expect(!statusIdsMatch("", sb));
 }
 
 test "i2: a spawn whose launch spec cannot be persisted is rolled back" {

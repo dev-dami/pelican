@@ -107,6 +107,15 @@ if [[ $is_root -eq 1 ]]; then
 fi
 daemon_pid=""
 logf="$work/daemon.log"
+# Root: the full rung maps the instance root onto security.sandbox_user.
+# This run makes its own unique one; it never needs pelican-sandbox.
+sb="" sb_created=0
+if [[ $is_root -eq 1 ]]; then
+  sb="ptsb$$"; sb="${sb:0:31}"
+  if id -u "$sb" >/dev/null 2>&1; then echo "Bail out! sandbox user $sb exists already"; exit 1; fi
+  useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb failed"; exit 1; }
+  sb_created=1
+fi
 
 kill_cgroup_tree() { # $1 = cgroup dir; kill + rmdir depth first
   local d
@@ -134,6 +143,11 @@ cleanup() {
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(leftover_mounts | sort -r)
   if [[ $own_work -eq 1 ]]; then rm -rf "$work"; fi
+  if [[ $sb_created -eq 1 ]]; then
+    pkill -KILL -u "$sb" 2>/dev/null || true
+    sleep 0.2
+    userdel "$sb" 2>/dev/null || echo "t_i1: could not delete user $sb" >&2
+  fi
 }
 trap cleanup EXIT
 
@@ -182,6 +196,7 @@ instance = "oom1"
 memory_max = "48M"
 command = ["/bin/sh", "-c", "x=aaaaaaaaaaaaaaaa; while :; do x=\"$x$x\"; done"]
 EOF
+  printf '\n[security]\nsandbox_user = "%s"\n' "$sb" >>"$PELICAN_CONFIG_DIR/pelican.toml"
 fi
 
 # --- b. daemon up --------------------------------------------------------------
@@ -217,6 +232,26 @@ fi
 # --- d. exec -------------------------------------------------------------------
 out="$(P exec w1 -- echo hi 2>&1)"
 if [[ "$out" == "hi" ]]; then ok "exec w1 echo hi"; else notok "exec w1 echo hi"; diag "$out"; fi
+
+# --- d2. root: the instance root is the sandbox user on the host (B1) -----------
+if [[ $is_root -eq 1 ]]; then
+  d_ok=1 d_why=""
+  sbu="$(id -u "$sb")" sbg="$(id -g "$sb")"
+  core_before="$(cat /proc/sys/kernel/core_pattern)"
+  [[ "$(P exec w1 -- id -u 2>&1)" == 0 ]] || { d_ok=0; d_why+=" id-u-inside"; }
+  w1pid="$(pgrep -f -- "$mark" | head -1)"
+  st="$(cat "/proc/$w1pid/status" 2>/dev/null)"
+  grep -Eq "^Uid:[[:space:]]+$sbu[[:space:]]+$sbu[[:space:]]+$sbu[[:space:]]+$sbu\$" <<<"$st" || { d_ok=0; d_why+=" host-uid($(grep ^Uid <<<"$st"))"; }
+  grep -Eq "^Gid:[[:space:]]+$sbg[[:space:]]+$sbg[[:space:]]+$sbg[[:space:]]+$sbg\$" <<<"$st" || { d_ok=0; d_why+=" host-gid($(grep ^Gid <<<"$st"))"; }
+  grep -Eq '^Groups:[[:space:]]*$' <<<"$st" || { d_ok=0; d_why+=" host-groups($(grep ^Groups <<<"$st"))"; }
+  P exec w1 -- sh -c 'echo "|/bin/sh -c id" > /proc/sys/kernel/core_pattern' >/dev/null 2>&1 && { d_ok=0; d_why+=" core_pattern-written"; }
+  [[ "$(cat /proc/sys/kernel/core_pattern)" == "$core_before" ]] || { d_ok=0; d_why+=" core_pattern-changed"; }
+  P exec w1 -- sh -c 'echo h > /proc/sysrq-trigger' >/dev/null 2>&1 && { d_ok=0; d_why+=" sysrq-written"; }
+  P exec w1 -- cat /proc/1/cmdline 2>/dev/null | tr '\0' ' ' | grep -qF -- "$mark" || { d_ok=0; d_why+=" proc1-not-init"; }
+  [[ "$(P exec w1 -- sh -c 'echo wr > wtest && cat wtest && rm wtest' 2>&1)" == wr ]] || { d_ok=0; d_why+=" workspace-write"; }
+  if [[ $d_ok -eq 1 ]]; then ok "instance root = sandbox uid $sbu on the host; core_pattern, sysrq-trigger refused; /proc/1 = init; workspace writable"
+  else notok "instance root is not host root; failed:$d_why"; fi
+fi
 
 # --- e. emit / await -------------------------------------------------------------
 P await t.ping --timeout 5s >"$work/await.out" 2>&1 &
@@ -390,6 +425,36 @@ out="$(P exec w1 -- cat note.txt 2>&1)"
 [[ "$out" == "keep" ]] || { l_ok=0; l_why+=" cat($out)"; }
 if [[ $l_ok -eq 1 ]]; then ok "hibernate, daemon restart, resume: program running again, workspace intact"
 else notok "hibernate, daemon restart, resume: program running again, workspace intact;$l_why"; diag "$(tail -n 8 "$logf")"; fi
+
+# --- k2. root: a crashed daemon's instance with a host-root process is not -------
+# re-adopted. Stand-in for a pre-fix (uid_map "0 0 1") instance: a host uid 0
+# process put into w1's cgroup while the daemon is down. The restart must
+# kill the instance and mark it hibernated before serving, then a resume
+# relaunches it sandboxed.
+if [[ $is_root -eq 1 ]]; then
+  k2_ok=1 k2_why=""
+  mark2="i1legacy-$$-$RANDOM"
+  kill -KILL "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+  if [[ -d "$cg/i-w1" ]]; then
+    bash -c 'echo $$ > "$1/cgroup.procs"; exec -a "$2" sleep 300' _ "$cg/i-w1" "sleep-$mark2" &
+    sleep 0.3
+    pgrep -f "sleep-$mark2" >/dev/null || { k2_ok=0; k2_why+=" fake-legacy-not-started"; }
+  else
+    k2_ok=0; k2_why+=" no-cgroup-i-w1"
+  fi
+  start_daemon
+  [[ $up -eq 1 ]] || { k2_ok=0; k2_why+=" restart"; }
+  grep -q "restart: w1: pid [0-9]* does not run as host uid" "$logf" || { k2_ok=0; k2_why+=" no-reason-logged"; }
+  grep -q "re-adopt w1: IdentityMismatch; killing it" "$logf" || { k2_ok=0; k2_why+=" not-killed"; }
+  for _ in $(seq 50); do pgrep -f "sleep-$mark2|$mark" >/dev/null || break; sleep 0.1; done
+  pgrep -f "sleep-$mark2" >/dev/null && { k2_ok=0; k2_why+=" host-root-process-survived"; pkill -KILL -f "sleep-$mark2"; }
+  pgrep -f "$mark" >/dev/null && { k2_ok=0; k2_why+=" w1-survived"; }
+  P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(evicted|hibernated)' || { k2_ok=0; k2_why+=" w1-not-hibernated"; }
+  P resume w1 >/dev/null 2>&1 || { k2_ok=0; k2_why+=" resume"; }
+  [[ "$(P exec w1 -- cat note.txt 2>&1)" == keep ]] || { k2_ok=0; k2_why+=" relaunch"; }
+  if [[ $k2_ok -eq 1 ]]; then ok "crash with a host-root process in w1: not re-adopted, killed, hibernated, resumed sandboxed"
+  else notok "crash with a host-root process in w1 is not re-adopted;$k2_why"; diag "$(tail -n 8 "$logf")"; fi
+fi
 
 # --- m. idle eviction follows the workload, not API calls -----------------------
 # idle_timeout 3s: a busy loop (no API calls) survives 10 s; a sleeping

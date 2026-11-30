@@ -64,6 +64,11 @@ pub const Rootfs = struct {
     upper: []const u8 = "",
     /// overlay workdir; same filesystem as upper.
     work: []const u8 = "",
+    /// Optional caller pins (open dirs, >= 3) of `upper` and `work`, e.g.
+    /// the fds it fchown'ed: launch uses them (after checking the path
+    /// still names them) instead of pinning again. Not closed by launch.
+    upper_fd: ?std.posix.fd_t = null,
+    work_fd: ?std.posix.fd_t = null,
     /// Mountpoint for the merged root; created if missing. Default:
     /// `<dirname(upper)>/merged`.
     merged: ?[]const u8 = null,
@@ -112,6 +117,8 @@ pub const Spec = struct {
     /// Host dir. Full: bound at /workspace. Light: Landlock rw, and a cwd
     /// under "/workspace" is rewritten onto it.
     workspace: ?[]const u8 = null,
+    /// Full: optional caller pin of `workspace` (see Rootfs.upper_fd).
+    workspace_fd: ?std.posix.fd_t = null,
     /// Light: per-instance tmp dir, Landlock rw (e.g. /tmp/<instance>).
     tmp_dir: ?[]const u8 = null,
     /// Light: extra Landlock read+execute and read/write paths.

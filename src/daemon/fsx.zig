@@ -108,8 +108,25 @@ pub fn probeResult(e: linux.E) TrustError!void {
     };
 }
 
-/// What `probeOpenat2` says about ENOSYS.
+/// What `probeOpenat2` says about ENOSYS on a kernel older than 5.6.
 pub const kernel_too_old_msg = "kernel too old: openat2(2) is missing (needs Linux 5.6+); refusing to start because workspace access could not be confined";
+/// ENOSYS on a kernel that has openat2: a seccomp filter took it away.
+pub const openat2_filtered_msg = "openat2(2) is blocked by a seccomp filter (the kernel has it: Linux 5.6+); a systemd unit with RestrictSUIDSGID= or SystemCallFilter= does this, remove them; refusing to start because workspace access could not be confined";
+
+/// The ENOSYS message for this host's kernel (uname release).
+pub fn openat2NosysMsg() []const u8 {
+    var u: linux.utsname = undefined;
+    if (linux.errno(linux.uname(&u)) != .SUCCESS) return kernel_too_old_msg;
+    return nosysMsgFor(std.mem.sliceTo(&u.release, 0));
+}
+
+/// `release`: "6.8.0-151-generic" etc. Unparsable: assume too old.
+pub fn nosysMsgFor(release: []const u8) []const u8 {
+    var it = std.mem.tokenizeAny(u8, release, ".-+");
+    const major = std.fmt.parseInt(u32, it.next() orelse "", 10) catch return kernel_too_old_msg;
+    const minor = std.fmt.parseInt(u32, it.next() orelse "", 10) catch return kernel_too_old_msg;
+    return if (major > 5 or (major == 5 and minor >= 6)) openat2_filtered_msg else kernel_too_old_msg;
+}
 
 /// A directory on the trusted chain may be changed only by root or us:
 /// owned by root or `euid`, and not group/other writable unless it is
@@ -450,6 +467,17 @@ test "openat2 probe: ENOSYS fails closed as kernel too old" {
     try probeOpenat2(); // this host has it
     try testing.expectError(error.KernelTooOld, probeResult(.NOSYS));
     try probeResult(.SUCCESS);
+}
+
+test "openat2 ENOSYS: blamed on a seccomp filter on 5.6+, on the kernel before" {
+    // B2: RestrictSUIDSGID=yes made ENOSYS on 6.8, reported as "kernel too old".
+    try testing.expectEqualStrings(openat2_filtered_msg, nosysMsgFor("6.8.0-151-generic"));
+    try testing.expectEqualStrings(openat2_filtered_msg, nosysMsgFor("5.6.0"));
+    try testing.expectEqualStrings(openat2_filtered_msg, nosysMsgFor("5.15.0-1+deb"));
+    try testing.expectEqualStrings(kernel_too_old_msg, nosysMsgFor("5.4.0-200-generic"));
+    try testing.expectEqualStrings(kernel_too_old_msg, nosysMsgFor("4.19.0"));
+    try testing.expectEqualStrings(kernel_too_old_msg, nosysMsgFor("garbage"));
+    try testing.expect(std.mem.indexOf(u8, openat2_filtered_msg, "RestrictSUIDSGID") != null);
 }
 
 test "trusted dir walk: creates, refuses symlinks, foreign owners and writable ancestors" {
