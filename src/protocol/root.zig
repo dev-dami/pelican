@@ -334,6 +334,12 @@ pub fn decodeDetailed(arena: std.mem.Allocator, line: []const u8) error{OutOfMem
     return .{ .fail = .{ .id = id, .code = code.bad_request, .message = "message has none of method, result, error, event, chunk" } };
 }
 
+/// True when `text` nests arrays/objects past `max_depth`. For other
+/// readers of untrusted JSON lines (extension host) before they parse.
+pub fn nestedTooDeep(scratch: std.mem.Allocator, text: []const u8) bool {
+    return scanShape(scratch, text).too_deep;
+}
+
 const Shape = struct { too_deep: bool = false, id: u64 = 0 };
 
 /// Token walk (never recursion) that stops at the first container past

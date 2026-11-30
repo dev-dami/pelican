@@ -97,6 +97,14 @@ const Pending = struct {
     stdin_fd: i32 = -1,
 };
 
+/// A daemon event waiting for dispatch (Modules.held_events).
+const HeldEvent = struct { topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32, chain: u32 };
+
+/// Events this many action hops away from a request or tick fire no
+/// further actions (journaled and delivered still): a rule loop such as
+/// rejected -> spawn -> rejected ends here.
+pub const max_action_chain: u32 = 8;
+
 /// An internally produced event (instance exit, governor notice).
 /// `owner`: who may await it besides admins (the owner of the instance it
 /// is about); null = admins only.
@@ -162,6 +170,17 @@ pub const Modules = struct {
     deferred_admits: std.ArrayList(governor.Admit) = .empty,
     /// Events produced internally (exit, governor), drained by the server.
     out: std.ArrayList(Event) = .empty,
+    /// Events published while an operation that plans (spawn, resume,
+    /// tick) is in flight, or while held events are being dispatched: they
+    /// are dispatched in order once it returns, never re-entrantly, so an
+    /// action fired by `pelican.instance.rejected` cannot re-enter
+    /// plan/apply while the rejected request is still pending.
+    held_events: std.ArrayList(HeldEvent) = .empty,
+    hold_depth: u32 = 0,
+    flushing: bool = false,
+    /// Action chain depth of the event being dispatched (0 = published by
+    /// a request or a tick, n = fired by an action of a depth n-1 event).
+    chain: u32 = 0,
     out_arena: std.heap.ArenaAllocator,
     /// Human-readable notes for modules that failed or run reduced.
     degraded: std.ArrayList([]const u8) = .empty,
@@ -331,6 +350,7 @@ pub const Modules = struct {
         self.deferred_admits.deinit(self.gpa);
         self.gpa.free(self.reduced_note);
         self.out.deinit(self.gpa);
+        self.held_events.deinit(self.gpa);
         self.out_arena.deinit();
         self.degraded.deinit(self.gpa);
         fsx.closeFd(self.data_fd);
@@ -801,6 +821,12 @@ pub const Modules = struct {
     /// order: the governor puts decreases first) -> admits -> parent.
     /// Returns the admit for `want` (if any).
     fn apply(self: *Modules, a: std.mem.Allocator, plan: governor.Plan, want: ?[]const u8) ?governor.Admit {
+        return self.applyAs(a, plan, want, null);
+    }
+
+    /// `requester`: uid of `want`'s caller, for a fresh spawn that has no
+    /// owner record yet (null = look `want` up in `owners`).
+    fn applyAs(self: *Modules, a: std.mem.Allocator, plan: governor.Plan, want: ?[]const u8, requester: ?u32) ?governor.Admit {
         // Said once when it starts, not every tick.
         if (plan.shrink_blocked and !self.last_plan.shrink_blocked) self.say("governor: parent shrink blocked (preemption off)", .{});
         self.last_plan = .{ .active = plan.active, .pool = plan.pool, .slot_shortfall = plan.slot_shortfall, .shrink_blocked = plan.shrink_blocked, .overcommitted = plan.overcommitted };
@@ -810,7 +836,7 @@ pub const Modules = struct {
         // the real state back.
         var held: ?[]const u8 = null;
         for (plan.evict) |ev| {
-            if (!self.mayPreempt(plan, want, ev)) {
+            if (!self.mayPreempt(plan, want, requester, ev)) {
                 self.say("governor: evict {s} ({s}) skipped: it belongs to another owner and cross-owner preemption is off", .{ ev.id, @tagName(ev.reason) });
                 held = "cross-owner preemption is off";
                 continue;
@@ -953,20 +979,21 @@ pub const Modules = struct {
     /// the owner of a request in this plan, or for an admin's request.
     /// Evictions for host protection (pressure, idle, OOM, shrink, budget)
     /// are not preemption.
-    fn mayPreempt(self: *Modules, plan: governor.Plan, want: ?[]const u8, ev: governor.Evict) bool {
+    fn mayPreempt(self: *Modules, plan: governor.Plan, want: ?[]const u8, requester: ?u32, ev: governor.Evict) bool {
         if (ev.reason != .slot and ev.reason != .preempted) return true;
         if (crossOwnerPreemption(self.cfg)) return true;
         const victim = self.owners.get(ev.id);
         var any = false;
-        if (want) |w| if (self.requesterMay(w, victim, &any)) return true;
-        for (plan.admit) |ad| if (self.requesterMay(ad.id, victim, &any)) return true;
-        for (plan.queue) |q| if (self.requesterMay(q.id, victim, &any)) return true;
+        if (want) |w| if (self.requesterMay(w, requester, victim, &any)) return true;
+        for (plan.admit) |ad| if (self.requesterMay(ad.id, null, victim, &any)) return true;
+        for (plan.queue) |q| if (self.requesterMay(q.id, null, victim, &any)) return true;
         return !any;
     }
 
-    fn requesterMay(self: *Modules, id: []const u8, victim: ?u32, seen: *bool) bool {
+    fn requesterMay(self: *Modules, id: []const u8, uid: ?u32, victim: ?u32, seen: *bool) bool {
         seen.* = true;
-        const o = self.owners.get(id) orelse return true; // daemon-internal
+        // An unknown requester may not preempt another owner.
+        const o = uid orelse self.owners.get(id) orelse return false;
         return isAdmin(o) or (if (victim) |v| v == o else false);
     }
 
@@ -1009,7 +1036,8 @@ pub const Modules = struct {
     fn notify(self: *Modules, id: []const u8, what: []const u8, reason: []const u8) void {
         const a = self.out_arena.allocator();
         var o = protocol.Obj.init(a);
-        o.str(a, "instance", id) catch return;
+        // Copied: `id` may be a pending name freed right after (rejection).
+        o.str(a, "instance", a.dupe(u8, id) catch return) catch return;
         if (reason.len > 0) o.str(a, "reason", reason) catch return;
         const topic = std.fmt.allocPrint(a, "pelican.instance.{s}", .{what}) catch return;
         self.publish(topic, "pelican", o.value(), id);
@@ -1019,9 +1047,49 @@ pub const Modules = struct {
     /// event is about instance `subject`: only its owner (and admins) may
     /// await it, and actions it fires act with the owner's rights.
     fn publish(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, subject: []const u8) void {
+        const oa = self.out_arena.allocator();
+        self.held_events.append(self.gpa, .{
+            .topic = oa.dupe(u8, topic) catch return,
+            .source = oa.dupe(u8, source) catch return,
+            // Read now: the subject may be forgotten before dispatch (a
+            // rejected request), and its events stay its owner's.
+            .owner = self.owners.get(subject),
+            .payload = payload,
+            .chain = if (self.flushing) self.chain + 1 else 0,
+        }) catch return;
+        self.flushEvents();
+    }
+
+    fn holdEvents(self: *Modules) void {
+        self.hold_depth += 1;
+    }
+
+    fn releaseEvents(self: *Modules) void {
+        self.hold_depth -= 1;
+        self.flushEvents();
+    }
+
+    /// Dispatch held events in order. Events their actions publish are
+    /// appended and dispatched by this same loop (iteration, not recursion).
+    fn flushEvents(self: *Modules) void {
+        if (self.hold_depth > 0 or self.flushing) return;
+        self.flushing = true;
+        defer {
+            self.flushing = false;
+            self.chain = 0;
+            self.held_events.clearRetainingCapacity();
+        }
+        var i: usize = 0;
+        while (i < self.held_events.items.len) : (i += 1) {
+            const ev = self.held_events.items[i];
+            self.chain = ev.chain;
+            self.dispatchEvent(ev.topic, ev.source, ev.payload, ev.owner);
+        }
+    }
+
+    fn dispatchEvent(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32) void {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
-        const owner = self.owners.get(subject);
         const actor: ?u32 = if (owner) |o| (if (isAdmin(o)) null else o) else null;
         const r = self.emitCore(ar.allocator(), topic, source, payload, actor);
         const oa = self.out_arena.allocator();
@@ -1329,6 +1397,9 @@ pub const Modules = struct {
 
     fn spawn(p: *anyopaque, a: std.mem.Allocator, spec: be.SpawnSpec) be.Outcome(be.InstanceRow) {
         const self = me(p);
+        // Events of this plan dispatch after the spawn returns (last defer).
+        self.holdEvents();
+        defer self.releaseEvents();
         const R = be.InstanceRow;
         const mem = spec.memory_max orelse self.cfg.instance.memory_default;
         if (mem < self.cfg.instance.memory_min or mem > self.cfg.instance.memory_max)
@@ -1376,7 +1447,9 @@ pub const Modules = struct {
             for (plan.queue) |q| if (std.mem.eql(u8, q.id, spec.name)) {
                 queued = @tagName(q.reason);
             };
-            admit = self.apply(a, plan, spec.name);
+            // Its owner is recorded only after admission: the requester uid
+            // goes in now, or the cross-owner guard would not know it.
+            admit = self.applyAs(a, plan, spec.name, if (spec.caller) |c| c.uid else linux.geteuid());
             if (admit == null and queued == null) {
                 if (plan.slot_shortfall > 0) return be.fail(R, protocol.code.limit_reached, "slot_shortfall: max_active_instances reached and nothing can be evicted (preemption off)");
                 queued = "pending";
@@ -1588,6 +1661,8 @@ pub const Modules = struct {
 
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
         const self = me(p);
+        self.holdEvents();
+        defer self.releaseEvents();
         const S = []const u8;
         const meta = self.st.get(name) catch |e| return be.fromError(S, a, "instance", "lookup", e);
         switch (op) {
@@ -1656,6 +1731,10 @@ pub const Modules = struct {
     /// daemon (an admin). A non-admin may only act on instances it owns.
     fn emitCore(self: *Modules, a: std.mem.Allocator, topic: []const u8, source: []const u8, payload: ?std.json.Value, actor: ?u32) EmitCore {
         var res = self.journal(a, "event", topic, source, payload);
+        if (self.chain >= max_action_chain) {
+            if (self.dispatcher != null) self.say("actions: {s} is {d} action hops from its request; no further actions fire (rule loop?)", .{ topic, self.chain });
+            return res;
+        }
         if (self.dispatcher) |*d| {
             const text = if (payload) |pl| std.json.Stringify.valueAlloc(a, pl, .{}) catch "" else "";
             var fails: std.ArrayList(actions.Failure) = .empty;
@@ -2060,6 +2139,8 @@ pub const Modules = struct {
 
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
         const self = me(p);
+        self.holdEvents();
+        defer self.releaseEvents();
         self.reap(a);
         self.sampleActivity(a, loop_mod.wallMs());
         const snap = self.snapshot(a, null) catch return;
@@ -3284,6 +3365,90 @@ test "i2: cross-owner preemption is off: a slot eviction of another owner's inst
     const ev2 = [_]governor.Evict{.{ .id = "own", .reason = .slot, .freed = 1 }};
     try std.testing.expect(m.apply(a, .{ .evict = &ev2, .admit = &admit }, "req") != null);
     try std.testing.expectEqual(instance.State.evicted, (try m.st.get("own")).state);
+}
+
+test "jf: a fresh spawn's requester uid reaches the cross-owner guard; an unknown requester is denied" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "vic", .caller = .{ .uid = 4242, .gid = 4242 } }) == .ok);
+    // "fresh" has no owner record yet (recorded only after admission).
+    const admit = [_]governor.Admit{.{ .id = "fresh", .kind = .spawn, .high = 1, .max = 1 }};
+    const ev = [_]governor.Evict{.{ .id = "vic", .reason = .slot, .freed = 1 }};
+    const plan: governor.Plan = .{ .evict = &ev, .admit = &admit };
+    // Another uid: skipped, admit held.
+    try std.testing.expect(m.applyAs(a, plan, "fresh", 4343) == null);
+    try std.testing.expect((try m.st.get("vic")).state != .evicted);
+    // No uid and no record: denied, not treated as the daemon.
+    try std.testing.expect(m.apply(a, plan, "fresh") == null);
+    try std.testing.expect((try m.st.get("vic")).state != .evicted);
+    // The victim's own owner may preempt it.
+    try std.testing.expect(m.applyAs(a, plan, "fresh", 4242) != null);
+    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("vic")).state);
+}
+
+fn countTopic(evs: []const be.Event, topic: []const u8) usize {
+    var n: usize = 0;
+    for (evs) |e| n += @intFromBool(std.mem.eql(u8, e.topic, topic));
+    return n;
+}
+
+test "jf: a rejection is dispatched after apply, not while the request is pending; action chains are bounded" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // A fallback spawned on every rejection: it plans again, and the
+    // rejected request (never fits) is still pending if the rejection is
+    // dispatched from inside apply -> unbounded recursion before the fix.
+    const toml =
+        \\[actions.fallback]
+        \\on = "pelican.instance.rejected"
+        \\instance = "fb"
+        \\command = ["/bin/true"]
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .limits_only, .allow_host_exec = true });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const logbuf = try a.alloc(u8, 64 << 10);
+    var log: std.Io.Writer = .fixed(logbuf);
+    m.log = &log;
+    const fired = "action fallback: pelican.instance.rejected -> instance fb";
+    try m.pending.append(m.gpa, .{ .name = try (try m.instAlloc("big")).dupe(u8, "big"), .mem = 1 << 50, .cpu_weight = 100, .arrived_ms = 0 });
+    _ = b.spawn(a, .{ .name = "req", .argv = &.{"/bin/true"}, .caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() } });
+    try std.testing.expectEqual(@as(usize, 0), m.pending.items.len);
+    try std.testing.expectEqual(@as(usize, 1), countTopic(b.drain(a), "pelican.instance.rejected"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log.buffered(), fired));
+    try std.testing.expect(m.held_events.items.len == 0 and m.hold_depth == 0 and !m.flushing);
+
+    // An event at the chain bound is still delivered but fires no action.
+    try m.held_events.append(m.gpa, .{ .topic = "pelican.instance.rejected", .source = "pelican", .payload = null, .owner = null, .chain = max_action_chain });
+    m.flushEvents();
+    try std.testing.expectEqual(@as(usize, 1), countTopic(b.drain(a), "pelican.instance.rejected"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log.buffered(), fired));
+    try std.testing.expect(std.mem.indexOf(u8, log.buffered(), "no further actions fire") != null);
+    try std.testing.expectEqual(@as(u32, 0), m.chain);
+    // One hop below the bound still fires.
+    try m.held_events.append(m.gpa, .{ .topic = "pelican.instance.rejected", .source = "pelican", .payload = null, .owner = null, .chain = max_action_chain - 1 });
+    m.flushEvents();
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log.buffered(), fired));
+    _ = b.drain(a);
+
+    // A rejected request of a non-admin: its owner, read before the record
+    // is forgotten, still gets the event, and actions act with its rights
+    // (refused on "fb", which it does not own), never the daemon's.
+    const ia = try m.instAlloc("big2");
+    const key = try ia.dupe(u8, "big2");
+    try m.owners.put(m.gpa, key, 4242);
+    try m.pending.append(m.gpa, .{ .name = key, .mem = 1 << 50, .cpu_weight = 100, .arrived_ms = 0 });
+    _ = b.spawn(a, .{ .name = "req2", .argv = &.{"/bin/true"}, .caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() } });
+    const evs = b.drain(a);
+    for (evs) |e| if (std.mem.eql(u8, e.topic, "pelican.instance.rejected")) try std.testing.expectEqual(@as(?u32, 4242), e.owner);
+    try std.testing.expectEqual(@as(usize, 1), countTopic(evs, "pelican.instance.rejected"));
+    try std.testing.expect(std.mem.indexOf(u8, log.buffered(), "refused: publisher uid 4242") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log.buffered(), fired));
 }
 
 test "i2: activity comes from the workload: CPU over 1% of a CPU or IO counts, a sleeping one does not" {
