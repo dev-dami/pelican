@@ -320,47 +320,68 @@ journal/MANIFEST: MANIFEST checksum mismatch`. A torn write at the very end
 
 ## Storage quotas
 
-`instance.storage_max` caps what one instance can write (its `workspace/`
-and its rootfs `upper/` under `<data dir>/instances/<id>/`); `host.storage`
+`instance.storage_max` (bytes) and `instance.inodes_max` (files, dirs and
+links; default 1,000,000) cap what one instance can write: its `workspace/`
+and its rootfs `upper/` under `<data dir>/instances/<id>/`. `host.storage`
 caps the total. At startup the daemon probes the data filesystem and picks
 the strongest mechanism it has; `pelican status` says which:
 
 - **hard** (root daemon, data dir on ext4 or XFS mounted with `prjquota`):
-  each instance's trees get their own project id and a kernel quota. Writes
-  past the limit fail ("Disk quota exceeded" on ext4, "No space left on
-  device" on XFS); the instance keeps
-  running and can delete files. Usage comes from the kernel (exact).
+  each instance's trees get their own project id and a kernel quota on
+  blocks and inodes. Writes past it fail ("Disk quota exceeded" on ext4,
+  "No space left on device" on XFS); the instance keeps running and can
+  delete files. Usage comes from the kernel (exact).
 - **soft** (everything else, rootless always): the daemon measures the
-  trees (allocated blocks, so sparse files cost what they occupy; a hard
-  link counts once; symlinks are never followed; other mounts are skipped;
-  one bounded walk per scan). A running instance is rescanned at most every
-  2 s, others every 30 s, and right after `pelican write`. Over the limit,
-  the instance cgroup is frozen, `instance.storage_exceeded` is published,
-  and `exec`, `resume` and growing `write`s are refused with a message
-  saying how to recover. Between scans, RLIMIT_FSIZE (= storage_max) stops
-  any single file from growing past the limit.
+  trees itself. The scan is incremental (one instance at a time, a bounded
+  number of directory entries per tick, resumed on the next tick), opens one
+  directory level at a time (no path-length limit; depth capped at 256),
+  counts allocated blocks (sparse files cost what they occupy), counts a
+  hard link once, never follows a symlink, skips other mounts, and adds
+  files the instance's processes still hold open after deleting them. A
+  running instance is rescanned every 2 s, others every 30 s; `pelican
+  write` counts its bytes at once and asks for a rescan. A scan that
+  cannot finish counts against the instance: a tree deeper than the cap at
+  once, any other error after 3 failures in a row (`status` and the event
+  give the reason).
 
-Without an instance cgroup (rootless with no delegated cgroup) there is
-nothing to freeze: the refusals and RLIMIT_FSIZE still apply, but processes
-already running keep going until they exit or are hibernated.
+Over a limit in soft mode, the instance is stopped: its cgroup is frozen,
+or, with no instance cgroup to freeze (rootless without a delegated
+cgroup), it is evicted (processes killed, files kept).
+`instance.storage_exceeded` is published, and `exec`, `resume`, queued
+launches, action execs and growing `write`s are refused with a message
+saying how to recover. RLIMIT_FSIZE (= storage_max) stops any single file
+from growing past the limit between scans; on a root daemon soft = hard, so
+the instance cannot raise it.
 
-To recover a soft-frozen instance, free space (`pelican write <name> <file>
-< /dev/null` empties a file; deleting under the data dir works too) or raise
-`instance.storage_max` and run `pelican config reload`. The next scan thaws it
-and publishes `instance.storage_ok`.
+To recover, free space (`pelican write <name> <file> < /dev/null` empties a
+file; deleting under the data dir works too) or raise the limit and run
+`pelican config reload`. The next scan publishes `instance.storage_ok` and
+thaws the instance (an evicted one is resumed with `pelican resume`). The
+daemon only thaws a freeze it made: it records it in the instance dir
+(`storage-frozen`), so a daemon restarted after a crash keeps and later
+releases it, and never thaws a freeze someone else made.
 
 `pelican status <name>` shows the instance's line:
 
 ```
 storage: 1.2GiB / 5GiB (soft, scanned 3s ago)
+storage: 21MiB / 20MiB (soft, scanned 1s ago) OVER LIMIT: frozen, exec refused (storage_max)
 ```
 
-`host.storage` counts what instances use now (the last measurement), not
-their `storage_max`: 1,000 instances × 5GiB against a 60GiB budget is
-allowed. `spawn` is refused once the measured total reaches `host.storage`,
-`resume` once it passes it. Checkpoints, the journal and images are not
-counted. After a daemon restart usage is re-measured within a few ticks
-(unscanned instances first); until then they count 0.
+`host.storage`: admission counts what instances use now (the last
+measurement), not their `storage_max`, so 1,000 instances x 5GiB against a
+60GiB budget is allowed (overcommit, like memory). `spawn` is refused once
+the measured total reaches `host.storage`, `resume` once it passes it. At
+runtime, when the total passes `host.storage`, the instances that grew the
+most past what they used when admitted are stopped (as above) until the
+total is back under, with `host.storage_exceeded` / `host.storage_ok`
+(admins only). Checkpoints, the journal and images are not counted. After a
+daemon restart usage is re-measured within a few ticks (unscanned instances
+first); until then they count 0.
+
+A reload applies new limits at once (project quota, RLIMIT_FSIZE of running
+processes, rescan). If the kernel refuses a project quota change, `config
+reload` fails with the instances that keep their old limit.
 
 To get hard quotas on a dedicated data disk: `mkfs.xfs /dev/sdX` (or
 `mkfs.ext4 -O quota,project`, which needs the kernel's `quota_v2` module),

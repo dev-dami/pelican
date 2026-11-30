@@ -2239,6 +2239,8 @@ pub const Modules = struct {
     fn hibernate(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
         const S = []const u8;
         const meta = self.st.get(name) catch |e| return be.fromError(S, a, "instance", "lookup", e);
+        // Its processes end: files they held open unlinked are freed.
+        self.stor.markDirty(name);
         if (meta.state == .evicted and !self.groups.contains(name)) return .{ .ok = "evicted" };
         if (!self.stopProc(name))
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: its process could not be stopped; it is still tracked, retry", .{name}) catch "hibernate: process not stopped");
@@ -2856,7 +2858,8 @@ pub const Modules = struct {
     fn storageTick(self: *Modules, a: std.mem.Allocator) void {
         const ids = self.st.reg.list(a) catch return;
         const live = a.alloc(bool, ids.len) catch return;
-        for (ids, live) |id, *l| l.* = self.running(id);
+        // Stopped ones too: they are rescanned often so they come back soon.
+        for (ids, live) |id, *l| l.* = self.running(id) or self.stor.blocks(id) != null;
         const now = loop_mod.wallMs();
         const picks = self.stor.pick(a, ids, live, now) catch return;
         for (picks) |id| {

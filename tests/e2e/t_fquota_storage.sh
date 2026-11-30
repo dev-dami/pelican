@@ -149,6 +149,7 @@ start_daemon() {
 write_config() {
   {
     printf '[host]\nstorage = "%s"\n\n[instance]\nstorage_max = "%s"\n' "$2" "$1"
+    [[ -n "${3:-}" ]] && printf 'inodes_max = %s\n' "$3"
     [[ $is_root -eq 1 ]] && printf '\n[security]\nsandbox_user = "%s"\n' "$sb"
   } >"$PELICAN_CONFIG_DIR/pelican.toml"
 }
@@ -178,46 +179,86 @@ P image create minimal >/dev/null 2>&1 || P image list 2>/dev/null | grep -q min
 st="$(P status 2>&1)"
 if grep -q '^storage: soft' <<<"$st"; then ok "status reports the soft mechanism"; else notok "status reports soft"; diag "$st"; fi
 
+revive() { P resume "$1" >/dev/null 2>&1 || true; }   # rootless: storage evicted it
+
 out="$(P spawn q1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" 2>&1)" || { notok "spawn q1"; diag "$out"; }
 sleep 2.5
 st="$(P status q1 2>&1)"
 if grep -Eq '^storage: .* / 20MiB \(soft, scanned [0-9]+s ago\)$' <<<"$st"; then ok "status q1: storage line"; else notok "status q1: storage line"; diag "$st"; fi
 lim="$(P exec q1 -- cat /proc/self/limits 2>&1 | grep 'Max file size')"
-if grep -q '20971520' <<<"$lim"; then ok "RLIMIT_FSIZE soft = storage_max in instance processes"; else notok "RLIMIT_FSIZE"; diag "$lim"; fi
+if [[ $is_root -eq 1 ]]; then
+  if grep -Eq '20971520 +20971520' <<<"$lim"; then ok "RLIMIT_FSIZE soft = hard = storage_max (root: the instance cannot raise it)"; else notok "RLIMIT_FSIZE root"; diag "$lim"; fi
+else
+  if grep -q '20971520' <<<"$lim"; then ok "RLIMIT_FSIZE soft = storage_max"; else notok "RLIMIT_FSIZE"; diag "$lim"; fi
+fi
 
-# Write past the limit: two 12MiB files.
+# --- over the limit: two 12MiB files ---
 await_after instance.storage_exceeded "$work/ex1.out" P exec q1 -- /bin/sh -c 'dd if=/dev/zero of=a bs=1M count=12 && dd if=/dev/zero of=b bs=1M count=12'
 arc=$?
-if [[ $arc -eq 0 ]] && grep -q '"q1"' "$work/ex1.out" && grep -q '"limit":20971520' "$work/ex1.out"; then
-  ok "instance.storage_exceeded with used/limit"
+if [[ $arc -eq 0 ]] && grep -q '"q1"' "$work/ex1.out" && grep -q '"limit":20971520' "$work/ex1.out" && grep -q '"reason":"storage_max"' "$work/ex1.out"; then
+  ok "instance.storage_exceeded with used/limit/reason"
 else notok "instance.storage_exceeded"; diag "rc=$arc $(cat "$work/ex1.out")"; fi
 st="$(P status q1 2>&1)"
-if grep -q 'OVER LIMIT: frozen, exec refused' <<<"$st"; then ok "status q1 says over limit"; else notok "status q1 over limit"; diag "$st"; fi
-fz="$(freeze_state q1 soft)"
 if [[ $is_root -eq 1 ]]; then
-  if [[ "$fz" == 1 ]]; then ok "instance cgroup frozen"; else notok "instance cgroup frozen (cgroup.freeze=$fz)"; fi
+  grep -q 'OVER LIMIT: frozen, exec refused (storage_max)' <<<"$st" && ok "status q1: over limit, frozen, reason" || { notok "status q1 over limit"; diag "$st"; }
+  fz="$(freeze_state q1 soft)"; [[ "$fz" == 1 ]] && ok "instance cgroup frozen" || notok "instance cgroup frozen (cgroup.freeze=$fz)"
 else
-  diag "rootless: cgroup.freeze=$fz (no instance cgroup = refusal only)"
+  grep -q 'OVER LIMIT: evicted, exec refused (storage_max)' <<<"$st" && ok "no freezer (rootless, no cgroup): evicted instead" || { notok "rootless eviction"; diag "$st"; }
+  out="$(P resume q1 2>&1)"; rc=$?
+  [[ $rc -ne 0 ]] && grep -q 'over its storage limit' <<<"$out" && ok "resume refused while over" || { notok "resume refused while over"; diag "rc=$rc $out"; }
 fi
 out="$(P exec q1 -- true 2>&1)"; rc=$?
 if [[ $rc -ne 0 ]] && grep -q 'over its storage limit' <<<"$out"; then ok "exec refused with a clear message"; else notok "exec refused"; diag "rc=$rc $out"; fi
 out="$(echo more | P write q1 c 2>&1)"; rc=$?
 if [[ $rc -ne 0 ]] && grep -q 'storage limit' <<<"$out"; then ok "growing write refused"; else notok "growing write refused"; diag "rc=$rc $out"; fi
 
-# Delete (truncate through write) -> usable again.
+# --- delete (truncate through write) -> usable again ---
 await_after instance.storage_ok "$work/ok1.out" P write q1 a </dev/null
 arc=$?
+revive q1
 out="$(P exec q1 -- echo alive 2>&1)"
 if [[ $arc -eq 0 && "$out" == alive ]]; then ok "truncating a file: storage_ok, exec works again"; else notok "recover by truncation"; diag "await rc=$arc $(cat "$work/ok1.out")"; diag "$out"; fi
 [[ $is_root -eq 1 ]] && { fz="$(freeze_state q1 soft)"; [[ "$fz" == 0 ]] && ok "thawed" || notok "thawed (cgroup.freeze=$fz)"; }
 
-# Over again, then raise the limit with a reload.
+# --- a deleted-but-open file still counts (b 12MiB + unlinked 12MiB) ---
+P exec q1 -- /bin/sh -c "dd if=/dev/zero of=u1 bs=1M count=12 2>/dev/null; exec 3<u1; rm u1; sleep 60; : $mark" >/dev/null 2>&1 &
+bgx=$!
+P await instance.storage_exceeded --timeout 20s >"$work/ex4.out" 2>&1; arc=$?
+ls_out="$(P exec q1 -- ls 2>&1)"
+if [[ $arc -eq 0 ]] && grep -q '"q1"' "$work/ex4.out"; then ok "a file unlinked but held open is counted"; else notok "unlinked-open counted"; diag "$(cat "$work/ex4.out")"; fi
+await_after instance.storage_ok "$work/ok4.out" P hibernate q1
+arc=$?
+[[ $arc -eq 0 ]] && ok "stopping its holder frees it: storage_ok" || { notok "storage_ok after hibernate"; diag "$(cat "$work/ok4.out")"; }
+kill "$bgx" 2>/dev/null; wait "$bgx" 2>/dev/null
+revive q1
+
+# --- inode budget ---
+write_config 20MiB 60GiB 40
+P config reload >/dev/null 2>&1
+await_after instance.storage_exceeded "$work/ex5.out" P exec q1 -- /bin/sh -c 'mkdir m; i=0; while [ $i -lt 60 ]; do : > m/f$i; i=$((i+1)); done'
+arc=$?
+if [[ $arc -eq 0 ]] && grep -q '"reason":"inodes_max"' "$work/ex5.out"; then ok "instance.inodes_max enforced (soft)"; else notok "inodes_max"; diag "$(cat "$work/ex5.out")"; fi
+write_config 20MiB 60GiB 1000000
+await_after instance.storage_ok "$work/ok5.out" P config reload
+[[ $? -eq 0 ]] && ok "raising inodes_max: storage_ok" || { notok "inodes recover"; diag "$(cat "$work/ok5.out")"; }
+revive q1
+
+# --- a tree too deep to vouch for fails closed ---
+await_after instance.storage_exceeded "$work/ex6.out" P exec q1 -- /bin/sh -c 'mkdir deep && cd deep && i=0; while [ $i -lt 300 ]; do mkdir d && cd d; i=$((i+1)); done'
+arc=$?
+if [[ $arc -eq 0 ]] && grep -q 'deeper' "$work/ex6.out"; then ok "a too-deep tree fails closed (over, with a reason)"; else notok "deep tree fails closed"; diag "$(cat "$work/ex6.out")"; fi
+await_after instance.storage_ok "$work/ok6.out" rm -rf "$soft/data/instances/q1/workspace/deep"
+[[ $? -eq 0 ]] && ok "removing it: storage_ok" || { notok "deep recover"; diag "$(cat "$work/ok6.out")"; }
+revive q1
+
+# --- over again, then raise the limit with a reload ---
 await_after instance.storage_exceeded "$work/ex2.out" P exec q1 -- dd if=/dev/zero of=c bs=1M count=12
 arc=$?
 [[ $arc -eq 0 ]] && ok "over the limit again" || { notok "over again"; diag "$(cat "$work/ex2.out")"; }
 write_config 40MiB 64MiB
 await_after instance.storage_ok "$work/ok2.out" P config reload
 arc=$?
+revive q1
 out="$(P exec q1 -- echo alive 2>&1)"
 if [[ $arc -eq 0 && "$out" == alive ]]; then ok "reload raising storage_max: storage_ok, exec works"; else notok "recover by reload"; diag "await rc=$arc $(cat "$work/ok2.out")"; diag "$out"; fi
 lim="$(P exec q1 -- cat /proc/self/limits 2>&1 | grep 'Max file size')"
@@ -225,24 +266,40 @@ if grep -q '41943040' <<<"$lim"; then ok "RLIMIT_FSIZE follows the reloaded limi
 st="$(P status q1 2>&1)"
 grep -q ' / 40MiB (soft' <<<"$st" && ok "status q1 shows the new limit" || { notok "status shows 40MiB"; diag "$st"; }
 
-# host.storage = 64MiB: two instances under their own 40MiB limit push the
-# measured total past it; a new spawn is refused until one is destroyed.
+# --- host.storage = 64MiB at runtime: q2 grows past its reservation ---
 P exec q1 -- dd if=/dev/zero of=d bs=1M count=12 >/dev/null 2>&1   # q1: 36MiB
 out="$(P spawn q2 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" 2>&1)" || diag "spawn q2: $out"
-P exec q2 -- dd if=/dev/zero of=a bs=1M count=30 >/dev/null 2>&1   # total 66MiB
-refused=0
-for _ in $(seq 20); do
-  if out="$(P spawn q3 2>&1)"; then P destroy q3 >/dev/null 2>&1; else
-    grep -q 'host.storage reached' <<<"$out" && { refused=1; break; }
-  fi
-  sleep 0.5
-done
-if [[ $refused -eq 1 ]]; then ok "spawn refused at host.storage"; diag "$out"; else notok "spawn refused at host.storage"; diag "$out"; fi
-P destroy q2 >/dev/null 2>&1 || diag "destroy q2 failed"
+await_after host.storage_exceeded "$work/hx1.out" P exec q2 -- dd if=/dev/zero of=a bs=1M count=30   # total 66MiB
+arc=$?
+if [[ $arc -eq 0 ]] && grep -q '"stopped":\["q' "$work/hx1.out"; then ok "host.storage_exceeded at runtime; the biggest grower is stopped"; else notok "host.storage_exceeded"; diag "rc=$arc $(cat "$work/hx1.out")"; fi
+out="$(P spawn q3 2>&1)"; rc=$?
+if [[ $rc -ne 0 ]] && grep -q 'host.storage reached' <<<"$out"; then ok "spawn refused at host.storage"; else notok "spawn refused at host.storage"; diag "rc=$rc $out"; fi
+await_after host.storage_ok "$work/hok.out" P destroy q2
+[[ $? -eq 0 ]] && ok "destroying one: host.storage_ok" || { notok "host.storage_ok"; diag "$(cat "$work/hok.out")"; }
+revive q1
 out="$(P spawn q3 2>&1)"; rc=$?
 [[ $rc -eq 0 ]] && ok "after destroy the host has room: spawn works" || { notok "spawn after destroy"; diag "$out"; }
 P destroy q3 >/dev/null 2>&1
 P destroy q1 >/dev/null 2>&1
+
+# --- root: a storage freeze survives a daemon crash and is thawed by the new one ---
+if [[ $is_root -eq 1 ]]; then
+  P spawn r1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1
+  sleep 1
+  await_after instance.storage_exceeded "$work/rx.out" P exec r1 -- /bin/sh -c 'for f in a b c d; do dd if=/dev/zero of=$f bs=1M count=12 2>/dev/null; done'
+  fz="$(freeze_state r1 soft)"
+  [[ "$fz" == 1 && -e "$soft/data/instances/r1/storage-frozen" ]] && ok "r1 frozen; freeze recorded in the instance dir" || notok "r1 frozen + marker (freeze=$fz)"
+  kill -KILL "$daemon_pid"; wait "$daemon_pid" 2>/dev/null; daemon_pid=""
+  start_daemon soft "$soft/data" 40MiB 64MiB || notok "daemon restart"
+  sleep 4
+  fz="$(freeze_state r1 soft)"
+  st="$(P status r1 2>&1)"
+  [[ "$fz" == 1 ]] && grep -q 'OVER LIMIT: frozen' <<<"$st" && ok "after a crash the new daemon keeps the freeze it owns" || { notok "freeze kept after restart (freeze=$fz)"; diag "$st"; }
+  await_after instance.storage_ok "$work/rok.out" P write r1 a </dev/null
+  fz="$(freeze_state r1 soft)"
+  [[ "$fz" == 0 && ! -e "$soft/data/instances/r1/storage-frozen" ]] && ok "and thaws it once under the limit" || notok "thaw after restart (freeze=$fz)"
+  P destroy r1 >/dev/null 2>&1
+fi
 stop_daemon
 
 # ============================ hard path ============================
@@ -279,6 +336,11 @@ else
     P config reload >/dev/null 2>&1
     out="$(P exec h1 -- dd if=/dev/zero of=b bs=1M count=30 2>&1)"; rc=$?
     [[ $rc -eq 0 ]] && ok "reload raises the project limit live" || { notok "reload raises project limit"; diag "$out"; }
+    # The project quota caps inodes too.
+    write_config 64MiB 100MiB 50
+    P config reload >/dev/null 2>&1
+    out="$(P exec h1 -- /bin/sh -c 'mkdir m; i=0; while [ $i -lt 100 ]; do : > m/f$i || exit 1; i=$((i+1)); done' 2>&1)"; rc=$?
+    if [[ $rc -ne 0 ]] && grep -qiE 'quota|no space' <<<"$out"; then ok "project quota caps inodes (instance.inodes_max)"; else notok "hard inode cap"; diag "rc=$rc $out"; fi
     P destroy h1 >/dev/null 2>&1
     stop_daemon
   else
