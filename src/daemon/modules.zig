@@ -46,6 +46,9 @@ pub const Settings = struct {
     exec_gid: u32 = 65534,
     /// Test override for the probed rung.
     rung: ?platform.Rung = null,
+    /// Tests (env PELICAN_SANDBOX_USER): overrides security.sandbox_user,
+    /// so an e2e run uses its own temp account.
+    sandbox_user: ?[]const u8 = null,
     /// Tests: false skips the host probe (rung unknown unless `rung` is set).
     probe_rung: bool = true,
     /// Tests: false skips cgroup setup entirely.
@@ -487,7 +490,7 @@ pub const Modules = struct {
     }
 
     fn sandboxUser(self: *Modules) @FieldType(Modules, "sandbox") {
-        const name: []const u8 = if (@hasField(config.Security, "sandbox_user")) self.cfg.security.sandbox_user else "pelican-sandbox";
+        const name = self.sandboxName();
         const pw = lookupUser(self.perm.allocator(), self.io, name) orelse {
             self.degrade(std.fmt.allocPrint(self.perm.allocator(), "isolation: {s} rung as root needs user '{s}' (security.sandbox_user); create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}", .{ if (self.rung) |r| @tagName(r) else "", name, name }) catch "isolation: sandbox user missing") catch {};
             return null;
@@ -500,6 +503,7 @@ pub const Modules = struct {
     }
 
     fn sandboxName(self: *Modules) []const u8 {
+        if (self.settings.sandbox_user) |u| return u;
         return if (@hasField(config.Security, "sandbox_user")) self.cfg.security.sandbox_user else "pelican-sandbox";
     }
 
