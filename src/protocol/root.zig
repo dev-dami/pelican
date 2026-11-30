@@ -84,6 +84,8 @@ pub const code = struct {
     /// pelican cgroup tree (an instance) or another pid/user namespace, or
     /// its identity could not be verified. Sent at accept, with id 0.
     pub const peer_rejected = "peer_rejected";
+    /// exec on an instance that was spawned without a program.
+    pub const no_program = "no_program";
 };
 
 /// Lifecycle event names the daemon publishes as `<instance>.<verb>`.

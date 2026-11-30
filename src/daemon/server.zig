@@ -155,6 +155,8 @@ const Exec = struct {
     /// ExecHandle.oom_fd / oom_base (owned).
     oom_fd: i32 = -1,
     oom_base: u64 = 0,
+    /// memory.max read at the end of an OOM-killed exec (null = "max").
+    oom_max: ?u64 = null,
 };
 
 pub const Server = struct {
@@ -880,6 +882,7 @@ pub const Server = struct {
                         var o = Obj.init(a);
                         try o.str(a, "name", name);
                         try o.str(a, "state", state);
+                        if (op == .@"resume") if (self.backend.vt.has_program) |f| if (f(self.backend.ptr, name)) |hp| try o.boolean(a, "has_program", hp);
                         self.sendResult(c, req.id, o.value());
                     },
                 }
@@ -1223,7 +1226,10 @@ pub const Server = struct {
                     var o = Obj.init(a);
                     o.int(a, "exit_code", e.exit_code) catch {};
                     if (e.signal != 0) o.int(a, "signal", e.signal) catch {};
-                    if (e.signal != 0 and execOomKilled(e)) o.str(a, "reason", "oom") catch {};
+                    if (execOom(e)) |why| {
+                        o.str(a, "reason", why) catch {};
+                        if (e.oom_max) |mx| o.int(a, "memory_max", mx) catch {};
+                    }
                     if (e.warning.len > 0) o.str(a, "warning", e.warning) catch {};
                     self.sendResult(conn, e.req_id, o.value());
                 }
@@ -1301,14 +1307,23 @@ fn reapBlocking(pidfd: i32) void {
 }
 
 /// Kill, reap, and close an exec the server could not take on.
-/// The exec died by a signal while its instance's memory.events oom_kill
-/// count rose since it started: the OOM killer (memory.oom.group kills the
-/// whole instance) ended it.
-fn execOomKilled(e: *const Exec) bool {
-    if (e.oom_fd < 0) return false;
+/// OOM attribution of a finished exec, from its instance's memory.events
+/// oom_kill count (baseline taken before the exec started). cgroup v2
+/// does not name the victim pid; with memory.oom.group every task of the
+/// instance is killed with SIGKILL and counted. So: SIGKILL while the
+/// count rose = the exec itself was OOM-killed ("oom"); any other end
+/// while it rose = the instance was, not this exec ("oom (instance)").
+/// Also records memory.max for the result.
+fn execOom(e: *Exec) ?[]const u8 {
+    if (e.oom_fd < 0) return null;
     var b: [512]u8 = undefined;
-    const t = cgroup.fs.read(e.oom_fd, "memory.events", &b) catch return false;
-    return (oomKillCount(t) orelse return false) > e.oom_base;
+    const t = cgroup.fs.read(e.oom_fd, "memory.events", &b) catch return null;
+    if ((oomKillCount(t) orelse return null) <= e.oom_base) return null;
+    var mb: [64]u8 = undefined;
+    if (cgroup.fs.read(e.oom_fd, "memory.max", &mb)) |mt| {
+        e.oom_max = std.fmt.parseInt(u64, std.mem.trim(u8, mt, " \n"), 10) catch null;
+    } else |_| {}
+    return if (e.signal == @intFromEnum(linux.SIG.KILL)) "oom" else "oom (instance)";
 }
 
 /// `oom_kill N` of a memory.events text.
@@ -1346,6 +1361,7 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "memory_max", r.memory_max);
     try o.int(a, "last_active_ms", r.last_active_ms);
     if (r.warning.len > 0) try o.str(a, "warning", r.warning);
+    try o.boolean(a, "has_program", r.has_program);
     return o.value();
 }
 

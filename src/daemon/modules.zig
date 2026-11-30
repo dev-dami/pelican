@@ -700,7 +700,19 @@ pub const Modules = struct {
             .memory_current = cur,
             .memory_max = meta.memory_max,
             .last_active_ms = meta.last_active_ms,
+            .has_program = self.hasProgram(name),
         };
+    }
+
+    fn hasProgram(self: *Modules, name: []const u8) bool {
+        const ls = self.specs.get(name) orelse return false;
+        return ls.argv.len > 0;
+    }
+
+    fn hasProgramVt(p: *anyopaque, name: []const u8) ?bool {
+        const self = me(p);
+        _ = self.st.get(name) catch return null;
+        return self.hasProgram(name);
     }
 
     // ---- governor ----
@@ -826,8 +838,13 @@ pub const Modules = struct {
         }
         for (plan.limits) |l| {
             const g = self.groupFor(l.id) orelse continue;
-            const cur_high = readMax(g.fd, "memory.high") orelse std.math.maxInt(u64);
-            const cur_max = readMax(g.fd, "memory.max") orelse std.math.maxInt(u64);
+            const rd_high = readMax(g.fd, "memory.high");
+            const rd_max = readMax(g.fd, "memory.max");
+            // While held, a knob whose current value cannot be read is not
+            // written at all (it could be an increase).
+            if (held != null and (rd_high == null or rd_max == null)) continue;
+            const cur_high = rd_high orelse std.math.maxInt(u64);
+            const cur_max = rd_max orelse std.math.maxInt(u64);
             // Either knob going down frees memory the plan counts on.
             const decrease = l.high < cur_high or l.max < cur_max;
             if (!decrease and held != null) continue;
@@ -854,7 +871,9 @@ pub const Modules = struct {
             // Admits after the caller's own wait until it has started
             // (startDeferred): plan order is launch order.
             if (mine != null) {
-                self.deferred_admits.append(self.gpa, ad) catch self.startAdmit(a, ad);
+                // No room to defer it: it stays queued for the next plan
+                // rather than starting ahead of the caller's own.
+                self.deferred_admits.append(self.gpa, ad) catch {};
                 continue;
             }
             self.startAdmit(a, ad);
@@ -1266,6 +1285,7 @@ pub const Modules = struct {
         };
         if (@hasField(be.Backend.VTable, "owner")) v.owner = ownerOf;
         if (@hasField(be.Backend.VTable, "drain")) v.drain = drain;
+        if (@hasField(be.Backend.VTable, "has_program")) v.has_program = hasProgramVt;
         break :blk v;
     };
 
@@ -1310,7 +1330,7 @@ pub const Modules = struct {
         const R = be.InstanceRow;
         const mem = spec.memory_max orelse self.cfg.instance.memory_default;
         if (mem < self.cfg.instance.memory_min or mem > self.cfg.instance.memory_max)
-            return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "memory must be between {d} and {d} bytes (instance.memory_min/max)", .{ self.cfg.instance.memory_min, self.cfg.instance.memory_max }) catch "memory out of range");
+            return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "memory must be between {f} and {f} (instance.memory_min/max)", .{ Size{ .b = self.cfg.instance.memory_min }, Size{ .b = self.cfg.instance.memory_max } }) catch "memory out of range");
         var meta = makeMeta(spec.name, spec.image, mem, spec.cpu_weight orelse self.cfg.instance.cpu_weight) orelse
             return be.fail(R, protocol.code.bad_params, "instance name must be 1..63 chars of [a-z0-9-]; image name likewise");
         if (spec.argv.len > 0) if (spec.caller) |c| {
@@ -1398,7 +1418,7 @@ pub const Modules = struct {
             _ = self.ensureGroup(spec.name) catch |e| return if (e == error.NoSpace) be.fail(R, protocol.code.limit_reached, no_space_msg) else be.fromError(R, a, "cgroup", "create instance group", e);
         }
         ok = true;
-        const m = self.st.get(spec.name) catch return .{ .ok = .{ .name = spec.name, .state = "created", .memory_max = mem } };
+        const m = self.st.get(spec.name) catch return .{ .ok = .{ .name = spec.name, .state = "created", .memory_max = mem, .has_program = spec.argv.len > 0 } };
         return .{ .ok = self.row(a, m) };
     }
 
@@ -1415,16 +1435,22 @@ pub const Modules = struct {
         if (meta.state == .evicted)
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
         if (d == .host) {
+            const oom_base = self.oomBase(name);
             var h = self.hostExec(a, name, argv) catch |e| return hostExecFail(a, e);
-            self.oomWatch(name, &h);
+            self.oomWatch(name, &h, oom_base);
             meta.last_active_ms = loop_mod.wallMs();
             return .{ .ok = h };
         }
+        if (!self.hasProgram(name))
+            return be.fail(H, protocol.code.no_program, std.fmt.allocPrint(a, "instance {s} has no program; spawn it with -- <command>", .{name}) catch "instance has no program; spawn it with -- <command>");
         if (self.adopted.contains(name))
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was re-adopted after a daemon restart: its processes run on, but exec needs a fresh launch; hibernate and resume it", .{name}) catch "instance re-adopted; hibernate and resume it");
         const proc = self.procs.get(name) orelse
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' has no running process (state {s}); resume it first", .{ name, @tagName(meta.state) }) catch "instance not running");
         var diag: isolation.Diag = .{};
+        // OOM baseline before the exec exists: a kill during its start
+        // counts too.
+        const oom_base = self.oomBase(name);
         // Enter scratch lives in the request arena, not the instance's.
         const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = &.{ default_path, "HOME=/workspace" }, .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag }) catch |e| {
             if (diag.len > 0) return be.fail(H, protocol.code.internal, std.fmt.allocPrint(a, "exec: {s} ({s})", .{ diag.message(), @errorName(e) }) catch "exec failed");
@@ -1441,7 +1467,7 @@ pub const Modules = struct {
             .stderr_fd = if (child.stderr) |fd| dupFd(fd) else -1,
             .warning = describeReduced(a, child.reduced),
         };
-        self.oomWatch(name, &h);
+        self.oomWatch(name, &h, oom_base);
         isolation.release(child);
         meta.last_active_ms = loop_mod.wallMs();
         return .{ .ok = h };
@@ -1449,11 +1475,17 @@ pub const Modules = struct {
 
     /// Let the server tell an OOM-killed exec (result reason "oom"): the
     /// instance cgroup and its oom_kill count now.
-    fn oomWatch(self: *Modules, name: []const u8, h: *be.ExecHandle) void {
+    fn oomWatch(self: *Modules, name: []const u8, h: *be.ExecHandle, base: ?u64) void {
         const g = self.groupFor(name) orelse return;
-        const s = cgroup.stats(g.*) catch return;
+        h.oom_base = base orelse return;
         h.oom_fd = dupFd(g.fd);
-        h.oom_base = s.events_oom_kill;
+    }
+
+    /// The instance's oom_kill count now (null = no cgroup / unreadable).
+    fn oomBase(self: *Modules, name: []const u8) ?u64 {
+        const g = self.groupFor(name) orelse return null;
+        const s = cgroup.stats(g.*) catch return null;
+        return s.events_oom_kill;
     }
 
     /// The instance's memory.events oom_kill rose since the last exit or
@@ -1689,7 +1721,8 @@ pub const Modules = struct {
             self.say("action {s}: spawn {s}: {s}", .{ plan.action.name, plan.instance, r.fail.message });
             return false;
         }
-        return true;
+        // Queued by the governor: it has not started (yet).
+        return !std.mem.eql(u8, r.ok.state, "queued");
     }
 
     /// An action that could not run: logged and published as
@@ -2206,11 +2239,15 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths) !config.Co
             d.msg;
         return e;
     };
-    // The built-in idle timeout (15 s) hibernates agents that are merely
-    // thinking: unless the file sets one, the daemon uses at least 5 min.
-    var tb: [64 * 1024]u8 = undefined;
-    const text = std.Io.Dir.cwd().readFile(io, file, &tb) catch "";
-    if (!configSets(text, "idle_timeout")) cfg.hibernation.idle_timeout_ms = @max(cfg.hibernation.idle_timeout_ms, default_idle_timeout_ms);
+    // Config defaults idle_timeout to 5 min (jf-cli). Until that lands the
+    // built-in default is 15 s, which hibernates agents that are merely
+    // thinking: only then, and only when the file sets none, the daemon
+    // raises it. Compiled out once the config default is 5 min.
+    if (comptime (@TypeOf(cfg.hibernation){}).idle_timeout_ms < default_idle_timeout_ms) {
+        var tb: [64 * 1024]u8 = undefined;
+        const text = std.Io.Dir.cwd().readFile(io, file, &tb) catch "";
+        if (!configSets(text, "idle_timeout")) cfg.hibernation.idle_timeout_ms = @max(cfg.hibernation.idle_timeout_ms, default_idle_timeout_ms);
+    }
     return cfg;
 }
 
@@ -2495,6 +2532,28 @@ fn configSets(text: []const u8, key: []const u8) bool {
         if (rest.len > 0 and rest[0] == '=') return true;
     }
     return false;
+}
+
+/// A byte count for people: whole GiB/MiB/KiB when exact, else one
+/// decimal ("1.5 GiB"), plain bytes below 1 KiB.
+const Size = struct {
+    b: u64,
+    pub fn format(self: Size, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const units = [_]struct { n: []const u8, v: u64 }{ .{ .n = "GiB", .v = 1 << 30 }, .{ .n = "MiB", .v = 1 << 20 }, .{ .n = "KiB", .v = 1 << 10 } };
+        for (units) |u| if (self.b >= u.v) {
+            if (self.b % u.v == 0) return w.print("{d} {s}", .{ self.b / u.v, u.n });
+            const tenths = (self.b * 10 + u.v / 2) / u.v;
+            return w.print("{d}.{d} {s}", .{ tenths / 10, tenths % 10, u.n });
+        };
+        return w.print("{d} B", .{self.b});
+    }
+};
+
+test "Size formats with units" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("32 MiB", try std.fmt.bufPrint(&buf, "{f}", .{Size{ .b = 32 << 20 }}));
+    try std.testing.expectEqualStrings("1.5 GiB", try std.fmt.bufPrint(&buf, "{f}", .{Size{ .b = 3 << 29 }}));
+    try std.testing.expectEqualStrings("512 B", try std.fmt.bufPrint(&buf, "{f}", .{Size{ .b = 512 }}));
 }
 
 /// Per-instance defaults until config `instance.pids_max` /
@@ -3077,6 +3136,22 @@ test "jf: an OOM kill is reported once across exit, eviction and stop paths" {
     try std.testing.expect(m.oomSince("o1"));
     try std.testing.expect(!m.oomSince("o1"));
     try std.testing.expect(m.oomPeek("o1") == null);
+}
+
+test "jf: a programless instance is marked in its row and exec on it says no_program" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const r = b.spawn(a, .{ .name = "ws" });
+    try std.testing.expect(r == .ok and !r.ok.has_program);
+    const e = b.exec(a, .{ .uid = 0, .gid = 0 }, "ws", &.{"/bin/true"});
+    try std.testing.expectEqualStrings(protocol.code.no_program, e.fail.code);
+    try std.testing.expectEqualStrings("instance ws has no program; spawn it with -- <command>", e.fail.message);
+    try std.testing.expectEqual(@as(?bool, false), Modules.hasProgramVt(m, "ws"));
+    try std.testing.expectEqual(@as(?bool, null), Modules.hasProgramVt(m, "nope"));
 }
 
 test "jf: per-instance caps default to pids 4096 / swap 0 and survive every limit write" {
