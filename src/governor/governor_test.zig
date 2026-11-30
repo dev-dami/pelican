@@ -92,13 +92,14 @@ test "budget shrink mid-run evicts idle LRU, then awaiting, then lowest priority
     try checkInvariants(snap, p0);
 
     // Shrink to 1.5 GiB: low watermark ~ 998 MiB -> keep at most one 512 MiB
-    // instance. Order: idle-a, idle-b, frozen (idle tier, LRU), await-b,
-    // await-a (awaiting, LRU), then running lowest priority: run-p1, run-p3.
+    // instance. Order: idle-a, idle-b (idle, LRU), await-b, await-a
+    // (awaiting, LRU), frozen (parked: after awaiting, c4-park), then
+    // running lowest priority: run-p1, run-p3.
     // run-p5 is the beneficiary (top running priority) and stays.
     snap.budget.memory = 1536 * MiB;
     const p1 = try g.plan(arena.allocator(), snap);
     try checkInvariants(snap, p1);
-    try expectIds(&.{ "idle-a", "idle-b", "frozen", "await-b", "await-a", "run-p1", "run-p3" }, try ids(arena.allocator(), p1.evict));
+    try expectIds(&.{ "idle-a", "idle-b", "await-b", "await-a", "frozen", "run-p1", "run-p3" }, try ids(arena.allocator(), p1.evict));
     try t.expectEqual(gov.EvictReason.preempted, p1.evict[5].reason);
     try t.expect(p1.used_after <= snap.budget.lowBytes());
 
@@ -109,7 +110,7 @@ test "budget shrink mid-run evicts idle LRU, then awaiting, then lowest priority
     var g2 = gov.Governor.init(budget6);
     const p2 = try g2.plan(arena.allocator(), snap);
     try checkInvariants(snap, p2);
-    try expectIds(&.{ "idle-a", "idle-b", "frozen", "await-b", "await-a" }, try ids(arena.allocator(), p2.evict));
+    try expectIds(&.{ "idle-a", "idle-b", "await-b", "await-a", "frozen" }, try ids(arena.allocator(), p2.evict));
     for (p2.evict) |e| try t.expect(e.reason != .preempted);
 }
 

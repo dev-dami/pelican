@@ -39,6 +39,8 @@ const std = @import("std");
 const linux = std.os.linux;
 pub const fs = @import("fs.zig");
 pub const parse = @import("parse.zig");
+/// Park helpers (c4-park): memory.reclaim, swap readings, prefetch.
+pub const park = @import("park.zig");
 
 /// Default parent group name under /sys/fs/cgroup.
 pub const name = "pelican";

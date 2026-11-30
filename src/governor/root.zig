@@ -88,6 +88,8 @@ const std = @import("std");
 
 pub const policy = @import("policy.zig");
 pub const sim = @import("sim.zig");
+/// Park ladder policy (c4-park): freeze, reclaim to swap, prefetch on wake.
+pub const park = @import("park.zig");
 pub const Policy = policy.Policy;
 
 const MiB: u64 = 1 << 20;
@@ -142,6 +144,10 @@ pub const Settings = struct {
     /// Freeze idle instances (Suspend level). Off in v0.1.
     suspend_enabled: bool = false,
     suspend_after_ms: u64 = 5_000,
+    /// [governor] park ladder on: a frozen (parked) instance is kept alive
+    /// in place of idle_timeout hibernation; it is still a pressure
+    /// victim, after unparked idle ones (fair-share tiers).
+    park_enabled: bool = false,
     /// Per instance: no limit decrease within this long of the last change,
     /// and no pressure/slot eviction within this long of admission.
     cooldown_ms: u64 = 10_000,
@@ -973,6 +979,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     // 1. Idle detection.
     if (s.hibernation) for (works.items) |*w| {
         if (!w.live() or w.protected or w.inst.state == .running) continue;
+        if (s.park_enabled and w.inst.state == .frozen) continue;
         if (w.inst.isAwaiting()) {
             if (s.hibernate_on_await) try ev.f(w, .awaiting);
         } else if (elapsed(w.inst.last_active_ms, now) >= s.idle_timeout_ms) {

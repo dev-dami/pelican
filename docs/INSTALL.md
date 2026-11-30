@@ -301,6 +301,7 @@ file the daemon reads and exits 1.
 | `instance.storage_max`, `instance.inodes_max`, `host.storage` | at once for every instance: project quota limits rewritten (a refused one fails the reload, exit code not_applied), RLIMIT_FSIZE of running processes updated, every instance re-judged on its next scan (see Storage quotas) |
 | `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value |
 | `[actions]`, `[hibernation]` | at once |
+| `[governor]` (park ladder) | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
 | `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
 
 ### cgroup delegation
@@ -488,6 +489,36 @@ batch) is dropped by itself and never gets here.
      hibernated instead of active).
    - Report it with the message and the copied `journal/` directory if
      you want it looked at before choosing.
+
+## Parking idle programs
+
+A long-running program in an instance (a dev server, an interactive
+session) can be parked when it goes idle instead of hibernated (which kills
+it). Off by default:
+
+```toml
+[governor]
+park_after = "30s"       # idle this long -> frozen (cgroup.freeze); thaw takes ms
+reclaim_after = "10m"    # idle this long -> its memory goes to swap while frozen
+prefetch = true          # on wake, read it back before thaw (much faster wake)
+no_park = ["db", "web-*"]   # never park these (names, or "prefix*")
+
+[instance]
+swap_max = "2GiB"        # reclaim needs swap: host swap free and swap_max > 0
+```
+
+Rules: `park_after` must be shorter than `hibernation.idle_timeout` (a parked
+instance is then exempt from idle hibernation), and `reclaim_after` is 0 or at
+least `park_after`. Without host swap, or with `instance.swap_max = 0` (the
+default), instances are only frozen. An `exec`, `turn` or `resume` wakes a
+parked instance (`pelican resume NAME` prints the wake time). Under memory
+pressure the daemon parks and reclaims idle programs before the governor
+evicts anything. `pelican list` / `status NAME` show `parked` or `reclaimed`
+and the resident memory; await `instance.parked` / `instance.woken` for
+events. Parking needs an instance cgroup (root, or rootless with cgroup
+delegation); rootless, the prefetch is refused by the kernel (no
+CAP_SYS_NICE) and a wake from swap is slower. Per-turn agents are never
+parked during a turn.
 
 ## Storage quotas
 

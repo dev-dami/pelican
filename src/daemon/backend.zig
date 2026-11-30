@@ -77,6 +77,9 @@ pub const InstanceRow = struct {
     storage_reason: []const u8 = "",
     /// What storage did to it: frozen, evicted, refused; "" = nothing.
     storage_action: []const u8 = "",
+    /// c4-park: "parked" or "reclaimed" ("" = live), bytes on swap.
+    park: []const u8 = "",
+    swap_bytes: u64 = 0,
 };
 
 pub const SpawnSpec = struct {

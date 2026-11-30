@@ -23,6 +23,7 @@ const loop_mod = @import("loop.zig");
 const fsx = @import("fsx.zig");
 const turn_mod = @import("turn.zig");
 const storage = @import("storage.zig");
+const park_mod = @import("park.zig");
 const uidpool = @import("uidpool.zig");
 const reload_mod = @import("reload.zig");
 const egress = @import("../egress/root.zig");
@@ -176,6 +177,8 @@ pub const Modules = struct {
     gov: governor.Governor,
     /// Storage quota state (storage.zig): mechanism, usage, verdicts.
     stor: storage.Storage = undefined,
+    /// Park ladder state (park.zig): which instances park holds frozen.
+    park: park_mod.Park = .{},
     dispatcher: ?actions.Dispatcher = null,
     payload_dir: ?actions.PayloadDir = null,
     procs: std.StringHashMapUnmanaged(Proc) = .empty,
@@ -447,6 +450,7 @@ pub const Modules = struct {
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
         turn_mod.deinitRegistry(self);
+        self.park.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
         self.last_oom.deinit(self.gpa);
         self.activity.deinit(self.gpa);
@@ -521,6 +525,7 @@ pub const Modules = struct {
             inline else => |m| @field(governor.HardLimitMode, @tagName(m)),
         };
         s.suspend_enabled = c.hibernation.suspend_enabled;
+        s.park_enabled = c.governor.park_after_ms > 0;
         return s;
     }
 
@@ -1286,6 +1291,7 @@ pub const Modules = struct {
         _ = self.warnings.remove(name);
         _ = self.failed.remove(name);
         self.stor.forget(name);
+        park_mod.drop(self, name);
         std.debug.assert(!self.procs.contains(name) and !self.groups.contains(name));
         const kv = self.inst_mem.fetchRemove(name) orelse return;
         kv.value.deinit();
@@ -1367,6 +1373,7 @@ pub const Modules = struct {
         var gv = g.*;
         _ = self.groups.remove(name);
         gv.close();
+        park_mod.drop(self, name);
         return true;
     }
 
@@ -1398,6 +1405,7 @@ pub const Modules = struct {
             state = "queued";
         };
         if (self.failed.contains(name)) state = "launch_failed";
+        if (park_mod.stateWord(self, name)) |w| state = w;
         const si = self.stor.get(name);
         return .{
             .warning = if (self.warnings.get(name)) |w| (a.dupe(u8, w) catch "") else "",
@@ -1416,6 +1424,8 @@ pub const Modules = struct {
             .storage_inodes = if (si) |i| i.inodes else 0,
             .storage_reason = if (si) |i| (if (i.host_over and !i.exceeded) "host.storage exceeded" else if (i.exceeded) reasonText(a, i) else "") else "",
             .storage_action = if (si) |i| (if (i.evicted) "evicted" else if (i.frozen) "frozen" else if (storage.stops(i)) "refused" else "") else "",
+            .park = park_mod.stateWord(self, name) orelse "",
+            .swap_bytes = if (self.park.holds(name)) (if (self.groupFor(name)) |g| cgroup.park.swapCurrent(g.*) else 0) else 0,
         };
     }
 
@@ -1446,7 +1456,7 @@ pub const Modules = struct {
             if (st != .evicted and !self.running(id)) continue;
             var gi: governor.Instance = .{
                 .id = id,
-                .state = st,
+                .state = if (st != .evicted and self.park.holds(id)) .frozen else st,
                 .memory_min = @min(self.cfg.instance.memory_min, meta.memory_max),
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
@@ -1777,7 +1787,7 @@ pub const Modules = struct {
     /// Journal + action dispatch + queue for the server's awaiters. The
     /// event is about instance `subject`: only its owner (and admins) may
     /// await it, and actions it fires act with the owner's rights.
-    fn publish(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, subject: []const u8) void {
+    pub fn publish(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, subject: []const u8) void {
         // Owner read now: the subject may be forgotten before dispatch (a
         // rejected request), and its events stay its owner's.
         self.hold(.{ .topic = topic, .source = source, .owner = self.owners.get(subject), .payload = payload });
@@ -2356,6 +2366,9 @@ pub const Modules = struct {
         if (self.storageRefusal(a, name, "exec")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
         if (meta.state == .evicted)
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
+        // A parked instance is woken first: an exec into a frozen group
+        // would freeze with it.
+        _ = park_mod.wake(self, a, name, "exec");
         if (d == .host) {
             const oom_base = self.oomBase(name);
             var h = self.hostExec(a, name, argv) catch |e| return hostExecFail(a, e);
@@ -2563,6 +2576,8 @@ pub const Modules = struct {
             },
             .hibernate => return self.hibernate(a, name),
             .@"resume" => {
+                if (park_mod.wake(self, a, name, "resume")) |ms|
+                    return .{ .ok = std.fmt.allocPrint(a, "woken in {d} ms", .{ms}) catch "woken" };
                 if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
                 if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
                 if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
@@ -3506,7 +3521,15 @@ pub const Modules = struct {
                 var b: [8]u8 = undefined;
                 const cur = cgroup.fs.read(g.fd, "cgroup.freeze", &b) catch "0";
                 if (std.mem.startsWith(u8, cur, "1")) {
-                    // Frozen by someone else: refused, but not ours to thaw.
+                    // Parked (park.zig): storage co-owns the freeze, so a
+                    // wake leaves it frozen until storage releases it.
+                    if (self.park.holds(name)) {
+                        i.frozen = true;
+                        self.storageMarker(name, true);
+                        self.say("storage: {s}: frozen (already parked; storage holds the freeze too)", .{name});
+                    }
+                    // Otherwise frozen by someone else: refused, but not
+                    // ours to thaw.
                     i.applied = true;
                     return;
                 }
@@ -3532,9 +3555,12 @@ pub const Modules = struct {
             } else i.applied = true; // nothing runs; refusals keep it so
             return;
         }
-        // Release: thaw only a freeze this daemon made.
+        // Release: thaw only a freeze this daemon made, and only when park
+        // does not hold it too (it stays parked until woken).
         if (i.frozen) {
-            if (self.groupFor(name)) |g| cgroup.thaw(g.*, 500) catch |e| {
+            if (self.park.holds(name)) {
+                self.say("storage: {s}: storage released; stays frozen (parked)", .{name});
+            } else if (self.groupFor(name)) |g| cgroup.thaw(g.*, 500) catch |e| {
                 self.say("storage: {s}: thaw failed: {s}; retried next tick", .{ name, @errorName(e) });
                 return;
             };
@@ -3636,6 +3662,9 @@ pub const Modules = struct {
         self.st.j.tick() catch {};
         self.sampleActivity(a, loop_mod.wallMs());
         self.storageTick(a);
+        // Park ladder before the plan: what reclaim frees is in the
+        // snapshot, so eviction covers only the rest.
+        park_mod.tick(self, a);
         const snap = self.snapshot(a, null) catch return;
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});

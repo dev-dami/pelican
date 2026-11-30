@@ -135,6 +135,25 @@ pub const Hibernation = struct {
     suspend_enabled: bool = false,
 };
 
+/// [governor]: the park ladder (c4-park, ADR 0001) for instances with a live
+/// program (a dev server, an interactive session). Per-turn agents have no
+/// process between turns and are never parked mid-turn.
+pub const Governor = struct {
+    /// No CPU or IO activity this long -> parked (cgroup.freeze; thaw in
+    /// ms). 0 = parking off. Must be shorter than hibernation.idle_timeout
+    /// (when hibernation is on), which a parked instance is then exempt from.
+    park_after_ms: u64 = 0,
+    /// Idle this long -> its memory is pushed to swap (memory.reclaim) while
+    /// parked. 0 = never. Needs swap: host swap free and instance.swap_max
+    /// above 0, else skipped. Must be 0 or at least park_after.
+    reclaim_after_ms: u64 = 0,
+    /// On wake, read a reclaimed instance's private memory back in
+    /// (process_madvise MADV_WILLNEED) while it is still frozen, then thaw.
+    prefetch: bool = true,
+    /// Instances never parked: exact names, or a prefix ending in '*'.
+    no_park: []const []const u8 = &.{},
+};
+
 /// deny: no network (own net namespace, loopback only).
 /// allow: full and light rungs keep their own net namespace and reach out
 ///   only through the daemon's egress proxy (HTTPS_PROXY), filtered by
@@ -238,6 +257,7 @@ pub const Config = struct {
     instance: Instance = .{},
     scheduler: Scheduler = .{},
     hibernation: Hibernation = .{},
+    governor: Governor = .{},
     security: Security = .{},
     agents: Agents = .{},
     actions: []const Action = &.{},
@@ -668,6 +688,16 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
         return P.mk(arena, "hibernation.idle_timeout", "hibernation.idle_timeout must be greater than 0 when hibernation is enabled", .{});
+    const gv = c.governor;
+    if (gv.reclaim_after_ms > 0 and gv.park_after_ms == 0)
+        return P.mk(arena, "governor.reclaim_after", "governor.reclaim_after needs governor.park_after (an instance is reclaimed only while parked)", .{});
+    if (gv.reclaim_after_ms > 0 and gv.reclaim_after_ms < gv.park_after_ms)
+        return P.mk(arena, "governor.reclaim_after", "governor.reclaim_after ({d} ms) must be 0 (never) or at least governor.park_after ({d} ms)", .{ gv.reclaim_after_ms, gv.park_after_ms });
+    if (gv.park_after_ms > 0 and c.hibernation.enabled and gv.park_after_ms >= c.hibernation.idle_timeout_ms)
+        return P.mk(arena, "governor.park_after", "governor.park_after ({d} ms) must be shorter than hibernation.idle_timeout ({d} ms): an idle instance would be hibernated before it is parked", .{ gv.park_after_ms, c.hibernation.idle_timeout_ms });
+    if (gv.no_park.len > 1024) return P.mk(arena, "governor.no_park", "governor.no_park has more than 1024 entries", .{});
+    for (gv.no_park) |e| if (e.len == 0 or e.len > 64)
+        return P.mk(arena, "governor.no_park", "governor.no_park: entries are instance names or a prefix ending in '*' (1-64 chars), got \"{s}\"", .{e});
     for (c.actions) |a| {
         const pre = try std.fmt.allocPrint(arena, "actions.{s}.", .{a.name});
         const k = struct {
@@ -930,6 +960,7 @@ pub const Changes = struct {
     instance: bool = false,
     scheduler: bool = false,
     hibernation: bool = false,
+    governor: bool = false,
     security: bool = false,
     agents: bool = false,
     actions: bool = false,
@@ -1056,6 +1087,14 @@ pub const default_template =
     \\compression = "lz4"        # "lz4" or "none"
     \\lazy_restore = true
     \\suspend_enabled = false    # freeze idle instances in memory before hibernating
+    \\
+    \\[governor]
+    \\# Park ladder for instances with a live program (dev server, interactive session).
+    \\park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
+    \\reclaim_after = "0s"       # idle this long -> memory pushed to swap while frozen; "0s" = never
+    \\                           # (needs host swap and instance.swap_max > 0)
+    \\prefetch = true            # on wake, read swapped memory back before thaw (much faster wake)
+    \\no_park = []               # instances never parked: names, or "prefix*"
     \\
     \\[security]
     \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)

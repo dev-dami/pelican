@@ -23,6 +23,7 @@ const fsx = @import("fsx.zig");
 const hostexec = @import("hostexec.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
+const park_mod = @import("park.zig");
 const egress = @import("../egress/root.zig");
 const Modules = modules.Modules;
 
@@ -505,6 +506,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .host, .isolated => {},
     }
     const rung = m.rung.?;
+    // Never a turn into a parked (frozen) group.
+    _ = park_mod.wake(m, a, name, "turn");
     const g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
     if (g) |grp| {
         // Between turns the cgroup is ours and must be empty.

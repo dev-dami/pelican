@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# c4-park: the park ladder against a real daemon (ADR 0001 decisions 3-4).
+#
+#   PELICAN=/path/to/pelican bash tests/e2e/t_c4park_ladder.sh             # as root (full rung)
+#   PELICAN=/path/to/pelican bash tests/e2e/t_c4park_ladder.sh --rootless  # root re-runs it as temp user ptc4p<pid>
+#
+# A 192 MiB (201 MB) process in an instance goes idle -> parked (frozen,
+# instance.parked stage parked) -> reclaimed (stage reclaimed, resident
+# drops). Wake with prefetch (resume) and wake without ([governor] prefetch =
+# false + reload) are each timed from the wake request until the process has
+# read all of its memory back; prefetch must be faster, and the memory must
+# be intact after both. An agent turn running longer than park_after is
+# never parked. A storage freeze on a parked instance is not released by a
+# wake (separate owners), and a storage release leaves it parked.
+# Rootless: freeze needs a delegated cgroup; without one the park tests
+# SKIP (the daemon reports no cgroup).
+# Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-c4park-<pid>*
+# (root), /run/pelican-test-c4park-<pid> (fake agent CLI, root), users
+# ptc4psb<pid> / ptc4p<pid>; removes exactly those.
+# SKIP (exit 0) without zig (helper build) or, for the reclaim part, swap.
+set -uo pipefail
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
+[[ -x "$PELICAN" ]] || { echo "t_c4park: no binary at $PELICAN" >&2; exit 2; }
+HOG_SRC="${C4P_HOG_SRC:-$repo/tests/e2e/c4park_memhog.zig}"
+
+if [[ "${1:-}" == "--rootless" ]]; then
+  [[ $(id -u) -eq 0 ]] || { echo "t_c4park: --rootless is run as root" >&2; exit 2; }
+  command -v setpriv >/dev/null || { echo "1..0 # SKIP no setpriv"; exit 0; }
+  command -v zig >/dev/null || { echo "1..0 # SKIP no zig"; exit 0; }
+  rl_user="ptc4p$$"; rl_user="${rl_user:0:31}"; rl_created=0 rl_work="" rl_home=""
+  rl_cleanup() {
+    if [[ $rl_created -eq 1 ]]; then pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2; userdel "$rl_user" 2>/dev/null || echo "t_c4park: could not delete $rl_user" >&2; fi
+    [[ -n $rl_work ]] && rm -rf "$rl_work"
+    [[ -n $rl_home ]] && rm -rf "$rl_home"
+  }
+  trap rl_cleanup EXIT
+  useradd --system --no-create-home --shell /usr/sbin/nologin "$rl_user" || { echo "Bail out! useradd"; exit 1; }
+  rl_created=1
+  rl_home="$(mktemp -d /tmp/pelican-c4park-home-XXXX)"; rl_work="$(mktemp -d /tmp/pelican-c4park-rl-XXXX)"
+  mkdir -p "$rl_work/bin"
+  cp "$PELICAN" "$rl_work/bin/pelican"; cp "${BASH_SOURCE[0]}" "$rl_work/bin/t.sh"
+  (cd "$rl_work" && cp "$HOG_SRC" hog.zig && zig build-exe -j1 -target x86_64-linux-musl -OReleaseSmall hog.zig >/dev/null 2>&1) || { echo "Bail out! helper build"; exit 1; }
+  chmod 755 "$rl_work" "$rl_work/bin" "$rl_work/bin/pelican" "$rl_work/bin/t.sh" "$rl_work/hog"
+  chown "$rl_user:" "$rl_home"; chmod 700 "$rl_home"
+  setpriv --reuid "$rl_user" --regid "$(id -g "$rl_user")" --clear-groups \
+    env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$rl_home" C4P_HOG="$rl_work/hog" \
+    PELICAN="$rl_work/bin/pelican" bash "$rl_work/bin/t.sh"
+  exit $?
+fi
+
+is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
+work="$(mktemp -d /tmp/pelican-c4park-XXXX)"; chmod 755 "$work"
+unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
+cg_base="/sys/fs/cgroup/pelican-test-c4park-$$"
+fake_dir="" daemon_pid="" sb="" sb_created=0
+n=0 failed=0
+ok()    { n=$((n + 1)); echo "ok $n - $*"; }
+notok() { n=$((n + 1)); failed=$((failed + 1)); echo "not ok $n - $*"; }
+skip()  { n=$((n + 1)); echo "ok $n # SKIP $*"; }
+diag()  { sed 's/^/# /' <<<"$*"; }
+P()     { timeout 60 "$PELICAN" "$@"; }
+
+stop_daemon() {
+  [[ -n "$daemon_pid" ]] || return 0
+  if kill -0 "$daemon_pid" 2>/dev/null; then
+    kill -TERM "$daemon_pid" 2>/dev/null
+    for _ in $(seq 100); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+    kill -KILL "$daemon_pid" 2>/dev/null || true
+  fi
+  wait "$daemon_pid" 2>/dev/null
+  daemon_pid=""
+}
+kill_cgroup_tree() {
+  local d
+  [[ -d "$1" ]] || return 0
+  while IFS= read -r d; do echo 0 >"$d/cgroup.freeze" 2>/dev/null; echo 1 >"$d/cgroup.kill" 2>/dev/null || true; done < <(find "$1" -depth -type d 2>/dev/null)
+  sleep 0.2
+  while IFS= read -r d; do
+    for _ in $(seq 20); do [[ -s "$d/cgroup.procs" ]] || break; sleep 0.1; done
+    rmdir "$d" 2>/dev/null || true
+  done < <(find "$1" -depth -type d 2>/dev/null)
+}
+cleanup() {
+  stop_daemon
+  [[ -d "$cg_base" ]] && kill_cgroup_tree "$cg_base"
+  local m
+  while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
+  rm -rf "$work"
+  [[ -n "$fake_dir" ]] && rm -rf "$fake_dir"
+  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_c4park: could not delete $sb" >&2; fi
+}
+trap cleanup EXIT
+
+# ---- helper binary ----
+HOG="${C4P_HOG:-}"
+if [[ -z "$HOG" ]]; then
+  command -v zig >/dev/null || { echo "1..0 # SKIP no zig (helper build)"; exit 0; }
+  (cd "$work" && cp "$HOG_SRC" hog.zig && zig build-exe -j1 -target x86_64-linux-musl -OReleaseSmall hog.zig >build.log 2>&1) || { echo "Bail out! helper build: $(tail -5 "$work/build.log")"; exit 1; }
+  HOG="$work/hog"
+fi
+
+if [[ $is_root -eq 1 ]]; then
+  sb="ptc4psb$$"; sb="${sb:0:31}"
+  useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb"; exit 1; }
+  sb_created=1
+  # Fake agent CLI where every dir on its path is root-owned, not o+w.
+  fake_dir="/run/pelican-test-c4park-$$"; mkdir -m 755 "$fake_dir" && cp "$HOG" "$fake_dir/claude" && chmod 755 "$fake_dir/claude"
+fi
+swap_free_kb="$(awk '/^SwapFree:/ {print $2}' /proc/meminfo)"
+echo "# t_c4park: uid=$(id -u) work=$work swapfree=${swap_free_kb}kB binary=$PELICAN"
+
+export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
+mkdir -p "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"; chmod 700 "$PELICAN_RUN_DIR" "$PELICAN_DATA_DIR"
+PREFETCH=true
+write_config() {
+  cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
+[host]
+memory = "256MiB"
+
+[instance]
+memory_min = "32MiB"
+memory_default = "240MiB"
+memory_max = "240MiB"
+memory_elastic = false
+swap_max = "512MiB"
+
+[scheduler]
+memory_high_watermark = 0.97
+memory_low_watermark = 0.9
+
+[hibernation]
+idle_timeout = "10m"
+
+[governor]
+park_after = "2s"
+reclaim_after = "4s"
+prefetch = $PREFETCH
+no_park = ["keep-*"]
+
+[agents]
+claude = "${fake_dir:+$fake_dir/claude}"
+turn_timeout = "30s"
+EOF
+  [[ $is_root -eq 1 ]] && printf '\n[security]\nsandbox_user = "%s"\n' "$sb" >>"$PELICAN_CONFIG_DIR/pelican.toml"
+  return 0
+}
+write_config
+dargs=(daemon --foreground)
+[[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg_base")
+logf="$work/daemon-c4park.log"
+"$PELICAN" "${dargs[@]}" >"$logf" 2>&1 </dev/null &
+daemon_pid=$!
+up=0
+for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+[[ $up -eq 1 ]] && ok "daemon up" || { notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; }
+
+grp() { find "$cg_base" -maxdepth 2 -type d -name "i-$1" 2>/dev/null | head -1; }
+cgread() { local g; g="$(grp "$1")"; [[ -n $g ]] && cat "$g/$2" 2>/dev/null || echo none; }
+state_of() { P status "$1" 2>/dev/null | awk '/^state:/ {print $2}'; }
+wait_state() { # $1 instance, $2 state, $3 seconds
+  local i
+  for i in $(seq $(($3 * 10))); do [[ "$(state_of "$1")" == "$2" ]] && return 0; sleep 0.1; done
+  return 1
+}
+now_ms() { date +%s%3N; }
+
+if [[ $is_root -eq 0 ]] && ! P status 2>/dev/null | grep -qi 'cgroup' ; then :; fi
+P image create minimal >/dev/null 2>&1 || P image list 2>/dev/null | grep -q minimal || diag "image create minimal failed"
+
+out="$(P spawn p1 --image minimal -- /bin/sh -c 'while [ ! -x /workspace/hog ]; do sleep 0.2; done; exec /workspace/hog 192 /workspace' 2>&1)" || { notok "spawn p1"; diag "$out"; }
+ws="$PELICAN_DATA_DIR/instances/p1/workspace"
+for _ in $(seq 50); do [[ -d "$ws" ]] && break; sleep 0.1; done
+cp "$HOG" "$ws/hog.tmp" && chmod 755 "$ws/hog.tmp" && mv "$ws/hog.tmp" "$ws/hog"
+[[ $is_root -eq 1 ]] && chown -R "$sb:" "$ws" 2>/dev/null
+for _ in $(seq 150); do [[ -f "$ws/ready" ]] && break; sleep 0.1; done
+if [[ -f "$ws/ready" ]]; then ok "192 MiB process filled its memory"; else notok "process ready"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
+
+if [[ -z "$(grp p1)" ]]; then
+  skip "no instance cgroup (rootless without delegation): nothing to freeze"
+  echo "1..$n"; exit $((failed > 0))
+fi
+res0="$(cgread p1 memory.current)"
+diag "resident before park: $((res0 >> 20)) MiB"
+
+# ---- parked: frozen only ----
+if wait_state p1 parked 15; then ok "idle 2s: state parked"; else notok "parked"; diag "$(P status p1 2>&1)"; diag "$(grep park "$logf" | tail -5)"; fi
+[[ "$(cgread p1 cgroup.freeze)" == 1 ]] && ok "cgroup.freeze = 1 while parked" || notok "frozen (cgroup.freeze=$(cgread p1 cgroup.freeze))"
+
+reclaim_cycle() { # $1 tag: waits for reclaimed; prints resident MiB
+  wait_state p1 reclaimed 20 || return 1
+  return 0
+}
+wake_cycle() { # $1 = k (go.k); echoes elapsed ms; rc 0 if done.k is ok
+  local k="$1" t0 t1
+  t0="$(now_ms)"
+  : >"$ws/go.$k"
+  P resume p1 >"$work/resume.$k" 2>&1
+  for _ in $(seq 1200); do [[ -f "$ws/done.$k" ]] && break; sleep 0.025; done
+  t1="$(now_ms)"
+  echo $((t1 - t0))
+  grep -q '^ok' "$ws/done.$k" 2>/dev/null
+}
+
+if [[ "${swap_free_kb:-0}" -lt 400000 ]]; then
+  skip "host swap free < 400 MB: reclaim and prefetch not tested"
+else
+  # ---- reclaimed ----
+  if reclaim_cycle; then
+    res1="$(cgread p1 memory.current)"; sw1="$(cgread p1 memory.swap.current)"
+    diag "reclaimed: resident $((res1 >> 20)) MiB, swap $((sw1 >> 20)) MiB"
+    if [[ $res1 -lt $((res0 / 4)) ]]; then ok "reclaimed: resident dropped ($((res0 >> 20)) -> $((res1 >> 20)) MiB)"; else notok "resident dropped ($res0 -> $res1)"; fi
+    st="$(P status p1 2>&1)"; grep -q '^state: *reclaimed' <<<"$st" && ok "status shows reclaimed" || { notok "status reclaimed"; diag "$st"; }
+  else notok "reclaimed"; diag "$(grep park "$logf" | tail -5)"; fi
+  P list 2>&1 | grep -q 'p1 .*reclaimed' && ok "list shows reclaimed" || { notok "list reclaimed"; diag "$(P list 2>&1)"; }
+
+  # ---- wake with prefetch ----
+  P await instance.woken --timeout 30s >"$work/woken1.out" 2>&1 & ap=$!
+  sleep 0.3
+  wp="$(wake_cycle 1)"; rc=$?
+  wait "$ap"
+  [[ $rc -eq 0 ]] && ok "woken with prefetch: memory intact ($(cat "$ws/done.1"))" || { notok "state intact after prefetch wake"; diag "$(cat "$ws/done.1" 2>&1)"; }
+  if grep -q '"prefetch":true' "$work/woken1.out" && grep -q '"wake_ms":' "$work/woken1.out" && grep -q '"reclaimed":true' "$work/woken1.out"; then
+    ok "instance.woken carries wake_ms, reclaimed, prefetch"
+  else notok "instance.woken payload"; diag "$(cat "$work/woken1.out")"; fi
+  diag "resume said: $(cat "$work/resume.1")"
+  [[ "$(cgread p1 cgroup.freeze)" == 0 ]] && ok "thawed after wake" || notok "thawed (cgroup.freeze=$(cgread p1 cgroup.freeze))"
+
+  # ---- wake without prefetch ----
+  PREFETCH=false; write_config
+  P config reload >/dev/null 2>&1
+  if reclaim_cycle; then
+    res2="$(cgread p1 memory.current)"
+    diag "reclaimed again: resident $((res2 >> 20)) MiB, swap $(( $(cgread p1 memory.swap.current) >> 20)) MiB"
+    wn="$(wake_cycle 2)"; rc=$?
+    [[ $rc -eq 0 ]] && ok "woken without prefetch: memory intact ($(cat "$ws/done.2"))" || { notok "state intact after plain wake"; diag "$(cat "$ws/done.2" 2>&1)"; }
+    diag "resume said: $(cat "$work/resume.2")"
+    diag "wake to all memory read back: prefetch ${wp} ms, no prefetch ${wn} ms"
+    if [[ $wp -lt $wn ]]; then ok "prefetch wake ($wp ms) < no-prefetch wake ($wn ms)"; else notok "prefetch wake ($wp ms) < no-prefetch wake ($wn ms)"; fi
+  else notok "reclaimed again (no prefetch)"; diag "$(grep park "$logf" | tail -5)"; fi
+  PREFETCH=true; write_config; P config reload >/dev/null 2>&1
+fi
+
+# ---- separate owners: storage freeze vs park freeze ----
+# Park p1 again (a live, idle program), then simulate the storage owner via
+# the daemon's own path: a storage_max below its usage freezes it for storage.
+if wait_state p1 parked 15 || wait_state p1 reclaimed 1; then
+  dd if=/dev/zero of="$ws/fill" bs=1M count=24 status=none 2>/dev/null
+  sed -i 's/^swap_max = .*/swap_max = "512MiB"\nstorage_max = "16MiB"/' "$PELICAN_CONFIG_DIR/pelican.toml"
+  P await instance.storage_exceeded --timeout 30s >"$work/ex.out" 2>&1 & ap=$!
+  sleep 0.3; P config reload >/dev/null 2>&1; wait "$ap"; arc=$?
+  [[ $arc -eq 0 ]] && ok "storage over its limit while parked" || { notok "storage_exceeded while parked"; diag "$(cat "$work/ex.out")"; }
+  out="$(P resume p1 2>&1)"
+  sleep 0.5
+  if [[ "$(cgread p1 cgroup.freeze)" == 1 ]]; then ok "wake does not thaw a storage freeze (separate owners)"; else notok "storage freeze kept after wake (cgroup.freeze=$(cgread p1 cgroup.freeze))"; diag "$out"; fi
+  rm -f "$ws/fill"
+  P await instance.storage_ok --timeout 30s >"$work/okst.out" 2>&1 & ap=$!
+  sleep 0.3; P config reload >/dev/null 2>&1; wait "$ap"
+  for _ in $(seq 30); do [[ "$(cgread p1 cgroup.freeze)" == 0 ]] && break; sleep 0.1; done
+  [[ "$(cgread p1 cgroup.freeze)" == 0 ]] && ok "storage release thaws once park no longer holds it" || { notok "thawed after storage release"; diag "$(grep -E 'storage|park' "$logf" | tail -6)"; }
+  # Parked again, then storage freezes and releases: park still holds it.
+  if wait_state p1 parked 15 || wait_state p1 reclaimed 1; then
+    dd if=/dev/zero of="$ws/fill" bs=1M count=24 status=none 2>/dev/null
+    P await instance.storage_exceeded --timeout 30s >/dev/null 2>&1 & ap=$!; sleep 0.3; P config reload >/dev/null 2>&1; wait "$ap"
+    rm -f "$ws/fill"
+    P await instance.storage_ok --timeout 30s >/dev/null 2>&1 & ap=$!; sleep 0.3; P config reload >/dev/null 2>&1; wait "$ap"
+    sleep 0.5
+    s="$(state_of p1)"
+    if [[ "$(cgread p1 cgroup.freeze)" == 1 && ( $s == parked || $s == reclaimed ) ]]; then ok "storage release leaves a parked instance frozen (park still owns it)"; else notok "parked kept after storage release (freeze=$(cgread p1 cgroup.freeze) state=$s)"; fi
+  else notok "parked again for the owner test"; fi
+  sed -i '/^storage_max = /d' "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
+else notok "parked again for the owner test"; fi
+
+# ---- opt-out ----
+P spawn keep-1 --image minimal -- /bin/sh -c 'while :; do sleep 60; done' >/dev/null 2>&1
+sleep 4
+s="$(state_of keep-1)"
+[[ $s != parked && $s != reclaimed && "$(cgread keep-1 cgroup.freeze)" == 0 ]] && ok "no_park opt-out: keep-1 stays live ($s)" || notok "opt-out (state=$s)"
+
+# ---- turns are never parked mid-turn ----
+if [[ $is_root -eq 1 ]]; then
+  P image create host >/dev/null 2>&1 || true
+  if P spawn a1 --agent claude >"$work/a1.spawn" 2>&1; then
+    P turn a1 "c4park-turn" >"$work/a1.turn" 2>&1 & tp=$!
+    bad=0 seen=0
+    for _ in $(seq 50); do
+      kill -0 "$tp" 2>/dev/null || break
+      [[ -n "$(cgread a1 cgroup.procs | head -1)" && "$(cgread a1 cgroup.procs)" != none ]] && seen=1
+      s="$(state_of a1)"; f="$(cgread a1 cgroup.freeze)"
+      [[ $s == parked || $s == reclaimed || $f == 1 ]] && bad=1
+      sleep 0.1
+    done
+    wait "$tp"; trc=$?
+    if [[ $seen -eq 1 && $bad -eq 0 ]]; then ok "a 6 s turn (> park_after) is never parked (turn rc=$trc)"
+    elif [[ $seen -eq 0 ]]; then skip "the fake agent turn did not start ($(head -c 200 "$work/a1.turn"))"
+    else notok "turn parked mid-turn"; fi
+    ! grep -q 'park: a1: parked' "$logf" && ok "no park of the agent instance in the log" || notok "agent instance parked"
+  else skip "spawn --agent failed: $(head -c 200 "$work/a1.spawn")"; fi
+else
+  skip "turn check runs as root (fake agent CLI must sit on a root-owned path)"
+fi
+
+# ---- events in the journal / log ----
+grep -q 'park: p1: parked' "$logf" && grep -q 'park: p1: woken' "$logf" && ok "daemon log records park and wake" || notok "daemon log park/wake lines"
+
+out="$(P destroy p1 2>&1)"; [[ $? -eq 0 ]] && ok "destroy a parked-then-woken instance" || { notok "destroy p1"; diag "$out"; }
+P destroy keep-1 >/dev/null 2>&1; P destroy a1 >/dev/null 2>&1
+echo "1..$n"
+exit $((failed > 0))
