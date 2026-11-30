@@ -359,6 +359,20 @@ fn becomeRootInNs(p: *const Plan) void {
     check(p, linux.setresuid(0, 0, 0), "setresuid 0 in user namespace");
 }
 
+/// User namespaces a full-rung instance may nest (its agents' own
+/// sandboxes, e.g. bubblewrap, need a few). The kernel checks this limit
+/// in the instance's namespace on top of the per-user one above it (the
+/// owner, the sandbox uid), so one instance cannot use up that shared
+/// budget; the program runs without CAP_SYS_RESOURCE and cannot raise it.
+pub const nested_userns_max = 64;
+
+/// Written as root in the new namespace (the user sysctls are the writer's
+/// own namespace's), after /proc is mounted, before the caps are dropped.
+fn capNestedUserns(p: *const Plan) void {
+    const e = sys.writeFileAt(linux.AT.FDCWD, "/proc/sys/user/max_user_namespaces", std.fmt.comptimePrint("{d}\n", .{nested_userns_max}));
+    if (e != .SUCCESS) fail(p, "cap nested user namespaces (/proc/sys/user/max_user_namespaces)", e);
+}
+
 /// In our own mount namespace: re-open every pinned lower layer by path,
 /// require the pinned dir (device + inode), and put the fresh fd (whose
 /// mount is in this namespace, as overlayfs requires) at the pin's number.
@@ -591,6 +605,7 @@ fn childMain(p: *const Plan) noreturn {
             if (p.userns) becomeRootInNs(p);
             check(p, linux.setsid(), "setsid");
             setupRootfs(p, ws_fd);
+            if (p.userns) capNestedUserns(p);
             if (p.set_hostname) check(p, sys.sethostname(p.hostname), "sethostname");
             if (p.lo_up) {
                 const e = sys.loopbackUp();
@@ -2098,6 +2113,10 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         \\echo x 2>/dev/null >/proc/sys/kernel/core_pattern && echo core=written || echo core=denied
         \\echo h 2>/dev/null >/proc/sysrq-trigger && echo sysrq=written || echo sysrq=denied
         \\$B grep -q 'Groups:.[0-9]' /proc/self/status && echo groups=some || echo groups=none
+        \\echo "userns_max=$($B cat /proc/sys/user/max_user_namespaces)"
+        \\$B unshare -U true && echo nested=ok || echo nested=refused
+        \\i=0; while [ $i -lt 64 ]; do $B unshare -U $B sleep 5 >/dev/null 2>&1 & i=$((i+1)); done
+        \\$B sleep 1; $B unshare -U true 2>/dev/null && echo nest65=ok || echo nest65=refused
     ;
     const r = try runCapture(a, .{
         .rung = .full,
@@ -2114,7 +2133,8 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         "root=bin dev proc tmp workspace \n", "pid=1\n",
         "net=no\n",                           "CapEff:\t0000000000000000\n",
         "core=denied\n",                      "sysrq=denied\n",
-        "groups=none\n",
+        "groups=none\n",                     "userns_max=64\n",
+        "nested=ok\n",                       "nest65=refused\n",
     };
     for (want) |w| {
         if (std.mem.indexOf(u8, r.out, w) == null) {
