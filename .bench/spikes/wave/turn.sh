@@ -10,5 +10,7 @@ c="$(turn_cmd $k $h $r)"
 [ "$KSM_WRAP" = 1 ] && c="${c/env -i/python3 $W/ksm_exec.py env -i}"
 eval "$c" >$out 2>$h/last.err
 rc=$?
+# children CPU (user sys) of this turn, for CPU-per-turn accounting
+[ -n "$TURNLOG" ] && echo "$k $id $r $rc $(times | tail -1)" >> $TURNLOG
 if [ $k = claude ] && [ ! -s $h/sid ]; then jq -r .session_id $out 2>/dev/null > $h/sid; fi
 exit $rc
