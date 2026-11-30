@@ -84,6 +84,15 @@ fi
 
 find_bins || { echo "SKIP: needs node, claude, codex"; exit 0; }
 is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
+D=""
+if [[ $is_root -eq 0 && ${A2A_DELEGATED:-} == 1 ]]; then
+  # Rootless in a delegated cgroup D: this script (the client, the mock) sits
+  # in D/cli (the daemon refuses clients inside its tree), the daemon starts
+  # in D/dmn. Done first: D must hold no process when controllers go on.
+  D="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
+  mkdir "$D/cli" "$D/dmn" && echo $$ >"$D/cli/cgroup.procs" && echo "+cpu +memory +pids" >"$D/cgroup.subtree_control" \
+    || { echo "Bail out! set up cli/dmn under the delegated $D"; exit 1; }
+fi
 work="$(mktemp -d "${A2T_WORK_PARENT:-/tmp}/pelican-a2admit-XXXX")"; chmod 755 "$work"
 export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
 unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
@@ -168,12 +177,7 @@ if [[ $is_root -eq 1 ]]; then
   out="$(P image create host 2>&1)" && ok "image create host" || { notok "image create host"; diag "$out"; }
 fi
 dargs=(daemon --foreground); [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg")
-if [[ $is_root -eq 0 && ${A2A_DELEGATED:-} == 1 ]]; then
-  # Rootless in a delegated cgroup D: the client sits in D/cli (the daemon
-  # refuses clients inside its tree), the daemon starts in D/dmn.
-  D="/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
-  mkdir "$D/cli" "$D/dmn" && echo $$ >"$D/cli/cgroup.procs" && echo "+cpu +memory +pids" >"$D/cgroup.subtree_control" \
-    || { notok "set up cli/dmn under the delegated $D"; echo "1..$n"; exit 1; }
+if [[ -n $D ]]; then
   # shellcheck disable=SC2016
   (umask 022; exec bash -c 'echo $$ >"$1/cgroup.procs" && shift && exec "$@"' _ "$D/dmn" "$PELICAN" "${dargs[@]}") >"$logf" 2>&1 </dev/null &
 else
@@ -240,11 +244,13 @@ check "awaiters saw turn.queued events" grep -q '\.turn\.queued"' "$work/await.j
 check "awaiters saw turn.started events" grep -q '\.turn\.started"' "$work/await.jsonl"
 
 # --- disconnect cancels a queued turn; --detach survives ---------------------
-mockset "/__set?secs=3"
-# Holds on the codex instances (their turns span both mock requests: ~7 s).
-P turn qc "hold-c-$$" >"$work/h1.out" 2>&1 &
+# Holds: fresh claude sessions, whose first turn runs the mock's tool call
+# (a 6 s command), so they outlast what is tested whatever the rung.
+for i in qe qf qg qh; do P spawn "$i" --agent claude >/dev/null 2>&1 || notok "spawn $i"; done
+mockset "/__set?cmd=timeout%206%20tail%20-f%20%2Fdev%2Fnull%20-s%203$$"
+P turn qe "hold-e-$$" >"$work/h1.out" 2>&1 &
 h1=$!
-P turn qd "hold-d-$$" >"$work/h2.out" 2>&1 &
+P turn qf "hold-f-$$" >"$work/h2.out" 2>&1 &
 h2=$!
 sleep 1.5
 # The client itself (not a subshell around it), so the kill closes its socket.
@@ -264,10 +270,9 @@ for _ in $(seq 60); do [[ $(live_now) -eq 0 ]] && P status 2>/dev/null | grep -q
 
 # --- queue bound and queue timeout --------------------------------------------
 out="$(P config set governor.max_queued_turns=1 governor.queue_timeout=3s 2>&1)"; check "config set governor.* reloads" test $? -eq 0 || diag "$out"
-mockset "/__set?secs=4"
-P turn qc "b1-$$" >/dev/null 2>&1 &
+P turn qg "b1-$$" >/dev/null 2>&1 &
 b1=$!
-P turn qd "b2-$$" >/dev/null 2>&1 &
+P turn qh "b2-$$" >/dev/null 2>&1 &
 b2=$!
 sleep 1.5
 P turn qa "q1-$$" >"$work/q1.out" 2>&1 &
@@ -280,7 +285,7 @@ out="$(cat "$work/q1.out")"
 check "a turn queued past queue_timeout fails with a clear timeout error" has_all "rc=$rc $out" "^rc=[1-9]" "governor.queue_timeout" || diag "rc=$rc $out"
 wait "$b1" "$b2"
 
-for i in qa qb qc qd; do P destroy "$i" >/dev/null 2>&1; done
+for i in qa qb qc qd qe qf qg qh; do P destroy "$i" >/dev/null 2>&1; done
 sleep 0.3
 check "no agent process left in instance cgroups" test "$(live_now)" -eq 0
 if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(grep -av "^ " "$logf" | tail -40)"; fi
