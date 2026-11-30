@@ -2973,11 +2973,15 @@ test "event ACL: <id>.* of an existing instance is refused; actions need the pub
     const r = b.emit(a, user, "go", "uid:4242", null);
     try std.testing.expectEqual(@as(u32, 0), r.ok.actions);
     try std.testing.expect(if (m.st.get("sys")) |_| false else |_| true);
+    // ...and says so to its owner: pelican.action.failed target_not_running.
     // Daemon events about `mine` are for its owner (and admins) only.
     m.publish("mine.completed", "pelican", null, "mine");
     const evs = b.drain(a);
-    try std.testing.expectEqual(@as(usize, 1), evs.len);
+    try std.testing.expectEqual(@as(usize, 2), evs.len);
+    try std.testing.expectEqualStrings("pelican.action.failed", evs[0].topic);
     try std.testing.expectEqual(@as(?u32, 4242), evs[0].owner);
+    try std.testing.expectEqualStrings("mine.completed", evs[1].topic);
+    try std.testing.expectEqual(@as(?u32, 4242), evs[1].owner);
     m.publish("pelican.daemon.note", "pelican", null, "");
     try std.testing.expectEqual(@as(?u32, null), b.drain(a)[0].owner);
 }
