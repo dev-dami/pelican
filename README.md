@@ -48,7 +48,7 @@ The targets are stretch goals, not measurements. Not in v0.1: `fork`, workspace 
 
 v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock and seccomp. **Instances share the host kernel.** One kernel privilege-escalation bug can let an instance escape. Pelican Core is **not** a microVM and does not offer hardware isolation. If you run untrusted code, put Pelican Core inside a VM.
 
-Network: on the `full` rung every instance has its own net namespace. With `security.network = "allow"` it reaches out only through the daemon's egress proxy (`HTTPS_PROXY`), which refuses host loopback, private, link-local and metadata addresses and can be limited to `security.egress_allow` hosts. On the rootless `light` rung, `"allow"` still shares the host network namespace, so instances can reach services on the host's 127.0.0.1 (ssh, databases); the legacy `network = "host"` does the same on any rung. Keep the default `network = "deny"` where you can; see [docs/INSTALL.md](docs/INSTALL.md#isolation-rungs).
+Network: on the `full` and rootless `light` rungs every instance has its own net namespace. With `security.network = "allow"` it reaches out only through the daemon's egress proxy (`HTTPS_PROXY`), which refuses host loopback, private, link-local and metadata addresses and can be limited to `security.egress_allow` hosts. A light host that cannot create a net namespace refuses `"allow"` rather than share the host network. The legacy `network = "host"` shares the host network namespace on any rung, so instances can reach services on the host's 127.0.0.1 (ssh, databases). Keep the default `network = "deny"` where you can; see [docs/INSTALL.md](docs/INSTALL.md#isolation-rungs).
 
 ## Quick start
 

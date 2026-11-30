@@ -302,7 +302,7 @@ fn networkCheck(arena: std.mem.Allocator, checks: []const Check, net: ?config.Ne
         .name = "network",
         .status = .warn,
         .detail = "security.network = \"host\": instances share the host network namespace (host 127.0.0.1 services and abstract unix sockets are reachable)",
-        .hint = "set security.network = \"allow\" (full rung: egress proxy with egress_allow) or \"deny\"",
+        .hint = "set security.network = \"allow\" (egress proxy with egress_allow) or \"deny\"",
     };
     return out;
 }

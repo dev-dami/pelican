@@ -42,7 +42,29 @@ pub const Options = struct {
 /// Live proxied connections across every proxy in this process.
 pub var global_live: std.atomic.Value(u32) = .init(0);
 
-pub const Error = error{ OutOfMemory, SystemResources, ListenFailed, NamespaceFailed };
+pub const Error = error{ OutOfMemory, SystemResources, ListenFailed, NamespaceFailed, NamespaceMismatch };
+
+/// A namespace's identity (nsfs device + inode), stable for its lifetime.
+pub const NsId = struct {
+    dev: u64,
+    ino: u64,
+    pub fn eql(a: NsId, b: NsId) bool {
+        return a.dev == b.dev and a.ino == b.ino;
+    }
+    /// Of an open namespace fd.
+    pub fn ofFd(fd: fd_t) ?NsId {
+        return stat(fd, "", linux.AT.EMPTY_PATH);
+    }
+    /// Of a /proc/<pid>/ns/<x> (or /proc/self/ns/<x>) link.
+    pub fn ofPath(path: [*:0]const u8) ?NsId {
+        return stat(linux.AT.FDCWD, path, 0);
+    }
+    fn stat(dfd: fd_t, path: [*:0]const u8, flags: u32) ?NsId {
+        var st: linux.Statx = undefined;
+        if (!ok(linux.statx(dfd, path, flags, .{ .INO = true }, &st)) or !st.mask.INO) return null;
+        return .{ .dev = (@as(u64, st.dev_major) << 32) | st.dev_minor, .ino = st.ino };
+    }
+};
 
 /// Thread stack: the request buffer (8 KiB), two relay buffers, DNS.
 const stack_size = 256 * 1024;
@@ -62,14 +84,21 @@ fn monoNs() u64 {
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
-/// Token bucket in bytes, one-second burst. Shared by the connection
-/// threads of one instance (one bucket per direction).
+/// Token bucket counted in bits (the configured unit, so no rounding ever
+/// lifts a rate above its cap), one-second burst but at least one byte so
+/// a rate under 8 bit/s still moves a byte every 8/rate seconds. Shared by
+/// the connection threads of one instance (one bucket per direction).
 const Bucket = struct {
     lock: std.atomic.Mutex = .unlocked,
-    /// Bytes per second; 0 = unlimited.
+    /// Bits per second; 0 = unlimited.
     rate: u64 = 0,
+    /// Bits.
     tokens: u64 = 0,
     last_ns: u64 = 0,
+
+    fn capacity(b: *const Bucket) u64 {
+        return @max(b.rate, 8);
+    }
 
     fn acquireLock(b: *Bucket) void {
         while (!b.lock.tryLock()) {
@@ -86,35 +115,33 @@ const Bucket = struct {
         const now = monoNs();
         if (b.last_ns == 0) {
             b.last_ns = now;
-            b.tokens = b.rate;
+            b.tokens = b.capacity();
         }
-        const add = (now - b.last_ns) * b.rate / std.time.ns_per_s;
+        // Elapsed time clamped (1000 s fills any bucket: 8 bits at 1 bit/s
+        // take 8 s) and multiplied in u128, so a long idle at a high rate
+        // never overflows; the result is clamped to the capacity.
+        const elapsed: u128 = @min(now -| b.last_ns, 1000 * std.time.ns_per_s);
+        const add: u64 = @intCast(@min(elapsed * b.rate / std.time.ns_per_s, b.capacity()));
         if (add > 0) {
-            b.tokens = @min(b.rate, b.tokens + add);
+            b.tokens = @min(b.capacity(), b.tokens +| add);
             b.last_ns = now;
         }
-        if (b.tokens == 0) {
-            // Time until one chunk's worth (at least 1 ms).
-            const chunk = @max(@min(want, b.rate / 50), 1);
-            const ms = chunk * 1000 / b.rate;
+        if (b.tokens < 8) {
+            // Time until one chunk's worth (at least 1 ms, at most 1 s).
+            const chunk_bits = @max(@min(@as(u64, want) * 8, b.rate / 50), 8) - b.tokens;
+            const ms = chunk_bits * 1000 / b.rate;
             return .{ .n = 0, .wait_ms = @intCast(@max(1, @min(ms, 1000))) };
         }
-        const n: usize = @intCast(@min(want, b.tokens));
-        b.tokens -= n;
+        const n: usize = @intCast(@min(want, b.tokens / 8));
+        b.tokens -= @as(u64, n) * 8;
         return .{ .n = n, .wait_ms = 0 };
-    }
-
-    /// bits/s -> bytes/s; any nonzero rate stays a cap (at least 1 B/s).
-    fn bytesPerSec(bps: u64) u64 {
-        if (bps == 0) return 0;
-        return @max(1, bps / 8);
     }
 
     fn refund(b: *Bucket, n: usize) void {
         if (b.rate == 0 or n == 0) return;
         b.acquireLock();
         defer b.lock.unlock();
-        b.tokens = @min(b.rate, b.tokens + n);
+        b.tokens = @min(b.capacity(), b.tokens + @as(u64, n) * 8);
     }
 };
 
@@ -159,7 +186,7 @@ pub const Proxy = struct {
     /// non-root daemon needs for the setns), then serve until `stop`.
     /// The fds stay the caller's.
     pub fn start(gpa: std.mem.Allocator, netns_fd: fd_t, userns_fd: fd_t, opts: Options) Error!*Proxy {
-        const lfd = try listenInNetns(netns_fd, userns_fd, opts.port);
+        const lfd = try listenInNetns(netns_fd, userns_fd, opts.port, null);
         return startOn(gpa, lfd, opts);
     }
 
@@ -181,9 +208,8 @@ pub const Proxy = struct {
         p.slots = try gpa.alloc(Slot, @max(1, opts_in.max_conns));
         errdefer gpa.free(p.slots);
         for (p.slots) |*s| s.* = .{};
-        const bytes_per_s = Bucket.bytesPerSec(opts_in.rate_bps);
-        p.up.rate = bytes_per_s;
-        p.down.rate = bytes_per_s;
+        p.up.rate = opts_in.rate_bps;
+        p.down.rate = opts_in.rate_bps;
         p.acceptor = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, acceptLoop, .{p}) catch return error.SystemResources;
         return p;
     }
@@ -537,8 +563,10 @@ fn connectTo(a: IpAddress, stop_fd: fd_t, timeout_ms: i32) union(enum) { fd: fd_
 /// A listening TCP socket on 127.0.0.1:`port` in the net namespace of
 /// `netns_fd`. A forked helper (single-threaded, raw syscalls only) joins
 /// the namespace(s) and sends the socket back over SCM_RIGHTS; the
-/// daemon's own threads never change namespace.
-pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16) Error!fd_t {
+/// daemon's own threads never change namespace. `expect`: the identity the
+/// caller validated for `netns_fd`; the helper re-checks the fd it joins
+/// (before and after setns) and refuses on any mismatch.
+pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16, expect: ?NsId) Error!fd_t {
     var sp: [2]i32 = undefined;
     if (!ok(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &sp))) return error.SystemResources;
     defer closeFd(sp[0]);
@@ -550,7 +578,7 @@ pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16) Error!fd_t {
     if (pid_rc == 0) {
         // Child: report an errno byte or the fd, then exit.
         var code: u8 = 0;
-        const fd = childListen(userns_fd, netns_fd, port, &code);
+        const fd = childListen(userns_fd, netns_fd, port, expect, &code);
         sendFd(sp[1], fd, code);
         linux.exit_group(0);
     }
@@ -563,11 +591,19 @@ pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16) Error!fd_t {
     if (fd) |f| return f;
     return switch (code) {
         1 => error.NamespaceFailed,
+        5 => error.NamespaceMismatch,
         else => error.ListenFailed,
     };
 }
 
-fn childListen(userns_fd: fd_t, netns_fd: fd_t, port: u16, code: *u8) fd_t {
+fn childListen(userns_fd: fd_t, netns_fd: fd_t, port: u16, expect: ?NsId, code: *u8) fd_t {
+    if (expect) |want| {
+        const got = NsId.ofFd(netns_fd) orelse NsId{ .dev = 0, .ino = 0 };
+        if (!got.eql(want)) {
+            code.* = 5;
+            return -1;
+        }
+    }
     if (userns_fd >= 0 and !ok(linux.setns(userns_fd, linux.CLONE.NEWUSER))) {
         code.* = 1;
         return -1;
@@ -575,6 +611,13 @@ fn childListen(userns_fd: fd_t, netns_fd: fd_t, port: u16, code: *u8) fd_t {
     if (!ok(linux.setns(netns_fd, linux.CLONE.NEWNET))) {
         code.* = 1;
         return -1;
+    }
+    if (expect) |want| {
+        const now = NsId.ofPath("/proc/self/ns/net") orelse NsId{ .dev = 0, .ino = 0 };
+        if (!now.eql(want)) {
+            code.* = 5;
+            return -1;
+        }
     }
     // A fresh namespace's loopback is down (no 127.0.0.1 to bind) until
     // someone brings it up; the instance does the same, idempotently.
@@ -705,7 +748,11 @@ test "proxy: loopback destination refused (403), slowloris bounded (408), cap gi
         try testing.expect(monoNs() - t0 < 3 * std.time.ns_per_s);
     }
     {
-        // Two idle clients hold both slots; the third is told 503.
+        // Two idle clients hold both slots; the third is told 503. Earlier
+        // connections must have released their slots first (under load a
+        // closing one could still count toward live()).
+        var idle: usize = 0;
+        while (p.live() > 0 and idle < 400) : (idle += 1) _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5 * std.time.ns_per_ms }, null);
         const c1 = try testConnect(l.port);
         defer closeFd(c1);
         const c2 = try testConnect(l.port);
@@ -838,13 +885,36 @@ test "proxy: out of fds, accept backs off instead of spinning (EMFILE)" {
     try testing.expect(n >= 1 and n <= 10);
 }
 
-test "bucket: a rate under 8 bit/s is still a cap, not unlimited" {
-    try testing.expectEqual(@as(u64, 0), Bucket.bytesPerSec(0));
-    try testing.expectEqual(@as(u64, 1), Bucket.bytesPerSec(1));
-    try testing.expectEqual(@as(u64, 1), Bucket.bytesPerSec(7));
+test "bucket: a rate under 8 bit/s is still a cap, never rounded up past it" {
+    // 1 bit/s: one byte of burst, then the next byte only after 8 s.
     var b: Bucket = .{ .rate = 1 };
     try testing.expectEqual(@as(usize, 1), b.take(100).n);
+    const t = b.take(100);
+    try testing.expectEqual(@as(usize, 0), t.n);
+    try testing.expect(t.wait_ms >= 1);
+    // 4 seconds later only 4 bits have accrued: still no byte.
+    b.last_ns -= 4 * std.time.ns_per_s;
     try testing.expectEqual(@as(usize, 0), b.take(100).n);
+    b.last_ns -= 4 * std.time.ns_per_s;
+    try testing.expectEqual(@as(usize, 1), b.take(100).n);
+    // 7 bit/s over 8 s moves 7 bytes (56 bits), not 8.
+    var c: Bucket = .{ .rate = 7 };
+    var moved: usize = c.take(1000).n; // the 1-byte burst
+    c.last_ns -= 8 * std.time.ns_per_s;
+    moved += c.take(1000).n;
+    try testing.expect(moved * 8 <= 8 + 7 * 8);
+    // 1 Gbit/s (and the u64 maximum) after a long idle: no overflow, a
+    // full one-second bucket.
+    for ([_]u64{ 1_000_000_000, std.math.maxInt(u64) }) |rate| {
+        var g: Bucket = .{ .rate = rate };
+        _ = g.take(1);
+        g.last_ns -|= 3600 * std.time.ns_per_s;
+        const got = g.take(std.math.maxInt(u32));
+        try testing.expect(got.n > 0 and @as(u64, got.n) * 8 <= g.capacity());
+    }
+    // Unlimited stays unlimited.
+    var u: Bucket = .{};
+    try testing.expectEqual(@as(usize, 5000), u.take(5000).n);
 }
 
 test "listenInNetns: listener lives in a fresh net namespace, not the host's (real, root)" {
@@ -879,7 +949,9 @@ test "listenInNetns: listener lives in a fresh net namespace, not the host's (re
     defer closeFd(nfd);
     // Port 1 on loopback in the host netns: almost surely unused, but the
     // point is the listener is NOT reachable from here.
-    const lfd = try listenInNetns(nfd, -1, 3128);
+    // A wrong expected identity (the host's) is refused by the helper.
+    try testing.expectError(error.NamespaceMismatch, listenInNetns(nfd, -1, 3128, NsId.ofPath("/proc/self/ns/net").?));
+    const lfd = try listenInNetns(nfd, -1, 3128, NsId.ofFd(nfd).?);
     defer closeFd(lfd);
     // From the host netns 127.0.0.1:3128 is not this listener: either
     // refused or someone else's. Check by inode: the socket's netns.
