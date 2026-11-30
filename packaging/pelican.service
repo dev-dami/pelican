@@ -56,13 +56,21 @@ UMask=0027
 #   ProtectHostname          seccomp-blocks sethostname inside instances
 #   MemoryDenyWriteExecute   breaks JIT runtimes (node, java) in instances
 #   PrivateDevices, CapabilityBoundingSet   rootfs setup needs CAP_SYS_ADMIN
-#   NoNewPrivileges          together with any seccomp option above it makes
-#                            the root daemon's write of an instance uid_map
-#                            that names the sandbox user EPERM (observed on
-#                            Ubuntu 24.04, 6.8, AppArmor userns restriction),
-#                            so no full-rung instance starts. The daemon is
-#                            root, so no_new_privs would only stop set-id
-#                            transitions it does not need; every instance sets
+#   NoNewPrivileges          alone it is fine, but with ANY seccomp-based
+#                            option (each of LockPersonality,
+#                            SystemCallArchitectures, ProtectClock,
+#                            RestrictRealtime tested alone with it) the root
+#                            daemon's write of an instance uid_map naming the
+#                            sandbox user ("0 <uid> 1") is EPERM, so no
+#                            full-rung instance starts. No LSM denial is
+#                            logged (journalctl -k shows only AppArmor's
+#                            "userns_create ... transitioning profile
+#                            unprivileged_userns" audit). Observed on Ubuntu
+#                            24.04, kernel 6.8, apparmor_restrict_unprivileged
+#                            _userns=1. Not one directive to drop, so NNP stays
+#                            off and the seccomp options stay on: for a root
+#                            daemon no_new_privs only stops set-id transitions
+#                            it does not make, and every instance sets
 #                            no_new_privs itself before exec.
 #   RestrictSUIDSGID         its seccomp filter also returns ENOSYS for
 #                            openat2(2), which the daemon needs to confine
