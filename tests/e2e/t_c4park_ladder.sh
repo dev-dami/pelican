@@ -30,7 +30,15 @@ if [[ "${1:-}" == "--rootless" ]]; then
   command -v setpriv >/dev/null || { echo "1..0 # SKIP no setpriv"; exit 0; }
   command -v zig >/dev/null || { echo "1..0 # SKIP no zig"; exit 0; }
   rl_user="ptc4p$$"; rl_user="${rl_user:0:31}"; rl_created=0 rl_work="" rl_home=""
+  rl_cg="/sys/fs/cgroup/pelican-test-c4park-rl-$$" rl_cg_created=0
   rl_cleanup() {
+    if [[ $rl_cg_created -eq 1 && -d $rl_cg ]]; then
+      local d
+      while IFS= read -r d; do echo 0 >"$d/cgroup.freeze" 2>/dev/null; echo 1 >"$d/cgroup.kill" 2>/dev/null; done < <(find "$rl_cg" -depth -type d)
+      sleep 0.3
+      while IFS= read -r d; do for _ in $(seq 30); do [[ -s $d/cgroup.procs ]] || break; sleep 0.1; done; rmdir "$d" 2>/dev/null; done < <(find "$rl_cg" -depth -type d)
+      [[ -d $rl_cg ]] && echo "t_c4park: could not remove $rl_cg" >&2
+    fi
     if [[ $rl_created -eq 1 ]]; then pkill -KILL -u "$rl_user" 2>/dev/null; sleep 0.2; userdel "$rl_user" 2>/dev/null || echo "t_c4park: could not delete $rl_user" >&2; fi
     [[ -n $rl_work ]] && rm -rf "$rl_work"
     [[ -n $rl_home ]] && rm -rf "$rl_home"
@@ -44,8 +52,18 @@ if [[ "${1:-}" == "--rootless" ]]; then
   (cd "$rl_work" && cp "$HOG_SRC" hog.zig && zig build-exe -j1 -target x86_64-linux-musl -OReleaseSmall hog.zig >/dev/null 2>&1) || { echo "Bail out! helper build"; exit 1; }
   chmod 755 "$rl_work" "$rl_work/bin" "$rl_work/bin/pelican" "$rl_work/bin/t.sh" "$rl_work/hog"
   chown "$rl_user:" "$rl_home"; chmod 700 "$rl_home"
+  # Delegate a test cgroup (what systemd Delegate=yes does): the user owns
+  # the dir and its cgroup.procs/subtree_control/threads, capped at 256M.
+  if [[ -w /sys/fs/cgroup && ! -e $rl_cg ]] && mkdir "$rl_cg"; then
+    rl_cg_created=1
+    echo 256M >"$rl_cg/memory.max"
+    chown "$rl_user:" "$rl_cg" "$rl_cg/cgroup.procs" "$rl_cg/cgroup.subtree_control" "$rl_cg/cgroup.threads"
+    mkdir "$rl_cg/sh" && chown "$rl_user:" "$rl_cg/sh" "$rl_cg/sh/cgroup.procs"
+  fi
+  # shellcheck disable=SC2016
+  bash -c '[[ -n "$1" ]] && echo $$ >"$1/sh/cgroup.procs"; shift; exec "$@"' _ "$([[ $rl_cg_created -eq 1 ]] && echo "$rl_cg")" \
   setpriv --reuid "$rl_user" --regid "$(id -g "$rl_user")" --clear-groups \
-    env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$rl_home" C4P_HOG="$rl_work/hog" \
+    env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$rl_home" C4P_HOG="$rl_work/hog" C4P_CG="$([[ $rl_cg_created -eq 1 ]] && echo "$rl_cg")" \
     PELICAN="$rl_work/bin/pelican" bash "$rl_work/bin/t.sh"
   exit $?
 fi
@@ -53,7 +71,16 @@ fi
 is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
 work="$(mktemp -d /tmp/pelican-c4park-XXXX)"; chmod 755 "$work"
 unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
-cg_base="/sys/fs/cgroup/pelican-test-c4park-$$"
+cg_base="/sys/fs/cgroup/pelican-test-c4park-$$" cg_owned=1
+# Rootless: the wrapper delegated C4P_CG (this shell sits in C4P_CG/sh); the
+# daemon runs in C4P_CG/d, a sibling, so clients stay outside its tree. The
+# wrapper owns and removes C4P_CG.
+if [[ $is_root -eq 0 ]]; then
+  cg_owned=0; cg_base=""
+  if [[ -n "${C4P_CG:-}" && -w "$C4P_CG/cgroup.procs" ]]; then
+    mkdir -p "$C4P_CG/d" && echo "+memory +pids +cpu" >"$C4P_CG/cgroup.subtree_control" 2>/dev/null && cg_base="$C4P_CG/d"
+  fi
+fi
 fake_dir="" daemon_pid="" sb="" sb_created=0
 n=0 failed=0
 ok()    { n=$((n + 1)); echo "ok $n - $*"; }
@@ -84,7 +111,7 @@ kill_cgroup_tree() {
 }
 cleanup() {
   stop_daemon
-  [[ -d "$cg_base" ]] && kill_cgroup_tree "$cg_base"
+  [[ $cg_owned -eq 1 && -d "$cg_base" ]] && kill_cgroup_tree "$cg_base"
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
@@ -153,7 +180,12 @@ write_config
 dargs=(daemon --foreground)
 [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg_base")
 logf="$work/daemon-c4park.log"
-"$PELICAN" "${dargs[@]}" >"$logf" 2>&1 </dev/null &
+if [[ $is_root -eq 0 && -n "$cg_base" ]]; then
+  # shellcheck disable=SC2016
+  bash -c 'echo $$ >"$1/cgroup.procs" && shift && exec "$@"' _ "$cg_base" "$PELICAN" "${dargs[@]}" >"$logf" 2>&1 </dev/null &
+else
+  "$PELICAN" "${dargs[@]}" >"$logf" 2>&1 </dev/null &
+fi
 daemon_pid=$!
 up=0
 for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
@@ -169,10 +201,13 @@ wait_state() { # $1 instance, $2 state, $3 seconds
 }
 now_ms() { date +%s%3N; }
 
-if [[ $is_root -eq 0 ]] && ! P status 2>/dev/null | grep -qi 'cgroup' ; then :; fi
+if grep -q "cgroup: own cgroup is not delegated" "$logf"; then
+  skip "rootless without cgroup delegation: no instance cgroup, nothing to freeze (park needs Delegate=yes)"
+  echo "1..$n"; exit $((failed > 0))
+fi
 P image create minimal >/dev/null 2>&1 || P image list 2>/dev/null | grep -q minimal || diag "image create minimal failed"
 
-out="$(P spawn p1 --image minimal -- /bin/sh -c 'while [ ! -x /workspace/hog ]; do sleep 0.2; done; exec /workspace/hog 192 /workspace' 2>&1)" || { notok "spawn p1"; diag "$out"; }
+out="$(P spawn p1 --image minimal -- /bin/sh -c 'cd /workspace 2>/dev/null; while [ ! -x ./hog ]; do sleep 0.2; done; exec ./hog 192 .' 2>&1)" || { notok "spawn p1"; diag "$out"; }
 ws="$PELICAN_DATA_DIR/instances/p1/workspace"
 for _ in $(seq 50); do [[ -d "$ws" ]] && break; sleep 0.1; done
 cp "$HOG" "$ws/hog.tmp" && chmod 755 "$ws/hog.tmp" && mv "$ws/hog.tmp" "$ws/hog"
@@ -224,7 +259,10 @@ else
   wp="$(wake_cycle 1)"; rc=$?
   wait "$ap"
   [[ $rc -eq 0 ]] && ok "woken with prefetch: memory intact ($(cat "$ws/done.1"))" || { notok "state intact after prefetch wake"; diag "$(cat "$ws/done.1" 2>&1)"; }
-  if grep -q '"prefetch":true' "$work/woken1.out" && grep -q '"wake_ms":' "$work/woken1.out" && grep -q '"reclaimed":true' "$work/woken1.out"; then
+  if [[ $is_root -eq 0 ]]; then
+    grep -q 'prefetch refused' "$logf" && ok "rootless: prefetch refused by the kernel (no CAP_SYS_NICE), said in the log" || { notok "rootless prefetch refusal logged"; diag "$(grep park "$logf" | tail -5)"; }
+  fi
+  if grep -q "\"prefetch\":$([[ $is_root -eq 1 ]] && echo true || echo false)" "$work/woken1.out" && grep -q '"wake_ms":' "$work/woken1.out" && grep -q '"reclaimed":true' "$work/woken1.out"; then
     ok "instance.woken carries wake_ms, reclaimed, prefetch"
   else notok "instance.woken payload"; diag "$(cat "$work/woken1.out")"; fi
   diag "resume said: $(cat "$work/resume.1")"
@@ -240,7 +278,8 @@ else
     [[ $rc -eq 0 ]] && ok "woken without prefetch: memory intact ($(cat "$ws/done.2"))" || { notok "state intact after plain wake"; diag "$(cat "$ws/done.2" 2>&1)"; }
     diag "resume said: $(cat "$work/resume.2")"
     diag "wake to all memory read back: prefetch ${wp} ms, no prefetch ${wn} ms"
-    if [[ $wp -lt $wn ]]; then ok "prefetch wake ($wp ms) < no-prefetch wake ($wn ms)"; else notok "prefetch wake ($wp ms) < no-prefetch wake ($wn ms)"; fi
+    if [[ $is_root -eq 0 ]]; then skip "prefetch vs plain wake timing: rootless has no prefetch (CAP_SYS_NICE)"
+    elif [[ $wp -lt $wn ]]; then ok "prefetch wake ($wp ms) < no-prefetch wake ($wn ms)"; else notok "prefetch wake ($wp ms) < no-prefetch wake ($wn ms)"; fi
   else notok "reclaimed again (no prefetch)"; diag "$(grep park "$logf" | tail -5)"; fi
   PREFETCH=true; write_config; P config reload >/dev/null 2>&1
 fi

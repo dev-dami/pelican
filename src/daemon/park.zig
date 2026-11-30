@@ -251,8 +251,10 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, name: []const u8, why: []const u8
     const g = m.groupFor(name);
     if (g) |grp| {
         if (was == .reclaimed and m.cfg.governor.prefetch) {
-            did_prefetch = true;
-            prefetched = prefetchGroup(m, name, grp.*);
+            if (prefetchGroup(m, name, grp.*)) |n| {
+                did_prefetch = true;
+                prefetched = n;
+            }
         }
         if (!storageHolds(m, name)) {
             cgroup.thaw(grp.*, 1000) catch |e| {
@@ -282,8 +284,9 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, name: []const u8, why: []const u8
 
 /// MADV_WILLNEED over every process of the frozen group, then wait (at most
 /// prefetch_wait_ms) until most of what was on swap is resident again or
-/// the charge stops growing. Returns the bytes memory.current grew by.
-fn prefetchGroup(m: *Modules, name: []const u8, g: cgroup.Group) u64 {
+/// the charge stops growing. Returns the bytes memory.current grew by, or
+/// null when nothing could be advised (refused, no processes).
+fn prefetchGroup(m: *Modules, name: []const u8, g: cgroup.Group) ?u64 {
     const res0 = cpark.memCurrent(g) catch 0;
     const sw0 = cpark.swapCurrent(g);
     if (sw0 == 0) return 0;
@@ -291,12 +294,12 @@ fn prefetchGroup(m: *Modules, name: []const u8, g: cgroup.Group) u64 {
     // read-back is not reclaimed again (the next plan sets it anew).
     cgroup.fs.write(g.fd, "memory.high", "max") catch {};
     var buf: [512]linux.pid_t = undefined;
-    const pids = cgroup.procs(g, &buf) catch return 0;
+    const pids = cgroup.procs(g, &buf) catch return null;
     const pf = cpark.prefetch(pids);
     if (pf.first_err != .SUCCESS and pf.errors == pf.calls) {
         if (!m.park.prefetch_denied_said) m.say("park: {s}: prefetch refused ({s}; needs CAP_SYS_NICE): wake pays swap-in faults", .{ name, @tagName(pf.first_err) });
         m.park.prefetch_denied_said = true;
-        return 0;
+        return null;
     }
     const want = sw0 / 10 * 9;
     const deadline = loop_mod.nowMs() + prefetch_wait_ms;
