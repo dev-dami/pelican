@@ -2438,6 +2438,8 @@ fn pidNsIno(pid: i32) u64 {
 const NsScan = struct {
     ino: u64,
     skip: i32 = 0,
+    /// NSpid levels of the daemon itself (1 on the host).
+    depth: usize = 0,
     live: usize = 0,
     cpu_usec: u64 = 0,
 
@@ -2447,6 +2449,7 @@ const NsScan = struct {
         const dfd: i32 = @intCast(r);
         defer fsx.closeFd(dfd);
         const me_uid = linux.geteuid();
+        if (self.depth == 0) self.depth = nsPidLevels(linux.getpid()) orelse 1;
         var buf: [8192]u8 align(@alignOf(linux.dirent64)) = undefined;
         while (true) {
             const n = linux.getdents64(dfd, &buf, buf.len);
@@ -2467,7 +2470,9 @@ const NsScan = struct {
                     const path = std.fmt.bufPrintZ(&pb, "/proc/{d}", .{pid}) catch continue;
                     var st: linux.Statx = undefined;
                     if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .UID = true }, &st)) != .SUCCESS) continue; // gone
-                    if (st.uid == me_uid and me_uid != 0) return false;
+                    // Unreadable but in our own pid namespace (one NSpid
+                    // level, e.g. a non-dumpable ssh-agent): not ours.
+                    if (st.uid == me_uid and me_uid != 0 and nsDepth(pid, self.depth) != .same) return false;
                     continue;
                 }
                 if (ino != self.ino) continue;
@@ -2480,6 +2485,33 @@ const NsScan = struct {
         return true;
     }
 };
+
+/// Number of NSpid entries in /proc/<pid>/status (readable for any task).
+fn nsPidLevels(pid: i32) ?usize {
+    var pb: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/status", .{pid}) catch return null;
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    var buf: [4096]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    var lines = std.mem.tokenizeScalar(u8, buf[0..n], '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "NSpid:")) continue;
+        var t = std.mem.tokenizeAny(u8, line["NSpid:".len..], " \t");
+        var k: usize = 0;
+        while (t.next()) |_| k += 1;
+        return k;
+    }
+    return null;
+}
+
+fn nsDepth(pid: i32, mine: usize) enum { same, deeper, unknown } {
+    const lv = nsPidLevels(pid) orelse return .unknown;
+    return if (lv <= mine) .same else .deeper;
+}
 
 const ProcStat = struct { state: u8, flags: u64, cpu_usec: u64 };
 
@@ -3152,6 +3184,19 @@ test "jf: a programless instance is marked in its row and exec on it says no_pro
     try std.testing.expectEqualStrings("instance ws has no program; spawn it with -- <command>", e.fail.message);
     try std.testing.expectEqual(@as(?bool, false), Modules.hasProgramVt(m, "ws"));
     try std.testing.expectEqual(@as(?bool, null), Modules.hasProgramVt(m, "nope"));
+}
+
+test "jf: pidns scan finds live tasks of a namespace and sums their CPU" {
+    const ino = pidNsIno(linux.getpid());
+    try std.testing.expect(ino != 0);
+    var n: NsScan = .{ .ino = ino, .skip = linux.getpid() };
+    try std.testing.expect(n.run());
+    try std.testing.expect(n.live >= 1); // the host has other live tasks
+    try std.testing.expect(n.cpu_usec > 0);
+    var none: NsScan = .{ .ino = 1 };
+    try std.testing.expect(none.run());
+    try std.testing.expectEqual(@as(usize, 0), none.live);
+    try std.testing.expect(nsPidLevels(linux.getpid()) != null);
 }
 
 test "jf: per-instance caps default to pids 4096 / swap 0 and survive every limit write" {
