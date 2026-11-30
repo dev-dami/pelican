@@ -272,8 +272,16 @@ pub const Decoded = union(enum) {
 /// Parse one line (without '\n') and report why it failed, if it did.
 pub fn decodeDetailed(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!Decoded {
     if (line.len + 1 > max_line) return .{ .fail = .{ .code = code.line_too_long, .message = "line exceeds max_line" } };
+    // Fails closed: a line whose nesting could not be checked is refused.
+    // (The line is tokenized twice, here and by the parser; it is bounded
+    // by max_line, and the scan stops at the first over-deep container.)
     const shape = scanShape(arena, line);
-    if (shape.too_deep) return .{ .fail = .{ .id = shape.id, .code = code.bad_params, .message = std.fmt.comptimePrint("JSON nested deeper than {d} levels", .{max_depth}) } };
+    switch (shape.verdict) {
+        .ok => {},
+        .too_deep => return .{ .fail = .{ .id = shape.id, .code = code.bad_params, .message = std.fmt.comptimePrint("JSON nested deeper than {d} levels", .{max_depth}) } },
+        .oom => return .{ .fail = .{ .id = shape.id, .code = code.bad_params, .message = "JSON nesting could not be checked (out of memory)" } },
+        .invalid => return .{ .fail = .{ .code = code.bad_request, .message = "not valid JSON" } },
+    }
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .fail = .{ .code = code.bad_request, .message = "not valid JSON" } },
@@ -337,14 +345,15 @@ pub fn decodeDetailed(arena: std.mem.Allocator, line: []const u8) error{OutOfMem
 /// True when `text` nests arrays/objects past `max_depth`. For other
 /// readers of untrusted JSON lines (extension host) before they parse.
 pub fn nestedTooDeep(scratch: std.mem.Allocator, text: []const u8) bool {
-    return scanShape(scratch, text).too_deep;
+    return scanShape(scratch, text).verdict != .ok;
 }
 
-const Shape = struct { too_deep: bool = false, id: u64 = 0 };
+const Shape = struct { verdict: enum { ok, too_deep, invalid, oom } = .ok, id: u64 = 0 };
 
 /// Token walk (never recursion) that stops at the first container past
 /// `max_depth`, picking up a top-level "id" seen before that point so the
-/// refusal can answer the request. Invalid JSON is left to the parser.
+/// refusal can answer the request. Any scanner error is a verdict (fails
+/// closed): invalid JSON, or out of memory.
 fn scanShape(arena: std.mem.Allocator, line: []const u8) Shape {
     var sc = std.json.Scanner.initCompleteInput(arena, line);
     defer sc.deinit();
@@ -354,7 +363,10 @@ fn scanShape(arena: std.mem.Allocator, line: []const u8) Shape {
     var key_next = false;
     var id_value = false;
     while (true) {
-        const tok = sc.nextAlloc(arena, .alloc_if_needed) catch return out;
+        const tok = sc.nextAlloc(arena, .alloc_if_needed) catch |e| {
+            out.verdict = if (e == error.OutOfMemory) .oom else .invalid;
+            return out;
+        };
         switch (tok) {
             .object_begin, .array_begin => {
                 if (depth == 1) {
@@ -363,7 +375,7 @@ fn scanShape(arena: std.mem.Allocator, line: []const u8) Shape {
                 }
                 depth += 1;
                 if (depth > max_depth) {
-                    out.too_deep = true;
+                    out.verdict = .too_deep;
                     return out;
                 }
                 if (depth == 1) key_next = tok == .object_begin;
@@ -387,7 +399,11 @@ fn scanShape(arena: std.mem.Allocator, line: []const u8) Shape {
                 id_value = false;
                 key_next = true;
             },
-            else => return out,
+            .end_of_document => return out,
+            else => {
+                out.verdict = .invalid;
+                return out;
+            },
         }
     }
 }
@@ -765,6 +781,19 @@ test "decode refuses JSON nested past max_depth with bad_params and the request 
     // object is not the request id.
     try testing.expectEqual(@as(u64, 0), (try decodeDetailed(a, "{\"x\":" ++ "[" ** 40 ++ "]" ** 40 ++ ",\"id\":5}")).fail.id);
     try testing.expectEqual(@as(u64, 0), (try decodeDetailed(a, "{\"x\":{\"id\":5},\"y\":" ++ "[" ** 40 ++ "]" ** 40 ++ "}")).fail.id);
+}
+
+test "depth check fails closed: scanner out of memory is bad_params, never a parse" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const line = try nested(ar.allocator(), 20);
+    // Every allocation fails: the nesting cannot be checked, so refused.
+    var fa: std.testing.FailingAllocator = .init(ar.allocator(), .{ .fail_index = 0 });
+    const r = try decodeDetailed(fa.allocator(), line);
+    try testing.expectEqualStrings(code.bad_params, r.fail.code);
+    try testing.expect(fa.has_induced_failure);
+    try testing.expect(nestedTooDeep(fa.allocator(), line));
+    try testing.expect(!nestedTooDeep(ar.allocator(), line));
 }
 
 test "checkParams refuses wrong-type and negative optional fields" {
