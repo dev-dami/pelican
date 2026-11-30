@@ -329,6 +329,10 @@ freed) and is written by the next change once space is freed, which clears
 the instance `evicted` (its workspace files are kept), so `list` matches
 what runs.
 
+The daemon also starts on a full data dir (startup does not rewrite the
+journal MANIFEST): `status` and `list` answer, and a spawn fails with "no
+space left on device" until space is freed, then works without a restart.
+
 ## Isolation rungs
 
 Pelican picks the strongest isolation the host allows when the daemon starts.
