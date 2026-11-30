@@ -993,26 +993,39 @@ pub const Modules = struct {
         return true;
     }
 
-    /// Cross-owner preemption (default off): an eviction made to admit
-    /// requests (reason slot/preempted) may only hit an instance owned by
-    /// the owner of a request in this plan, or for an admin's request.
-    /// Evictions for host protection (pressure, idle, OOM, shrink, budget)
-    /// are not preemption.
+    /// Cross-owner preemption (default off), decided per victim. Evictions
+    /// for host protection (pressure, idle, awaiting, OOM, shrink, budget)
+    /// are daemon-internal and always allowed. A slot/preempted eviction is
+    /// made for a request; the governor does not say which one, so every
+    /// request that may have caused it must be allowed to take the victim:
+    /// the caller's own (`want`) and the plan's admits, or, when nothing is
+    /// admitted, the queued requests it makes room for. Allowed = an admin's
+    /// request, or one whose owner owns the victim. No such request at all,
+    /// or an unknown requester: denied.
     fn mayPreempt(self: *Modules, plan: governor.Plan, want: ?[]const u8, requester: ?u32, ev: governor.Evict) bool {
         if (ev.reason != .slot and ev.reason != .preempted) return true;
         if (crossOwnerPreemption(self.cfg)) return true;
         const victim = self.owners.get(ev.id);
-        var any = false;
-        if (want) |w| if (self.requesterMay(w, requester, victim, &any)) return true;
-        for (plan.admit) |ad| if (self.requesterMay(ad.id, null, victim, &any)) return true;
-        for (plan.queue) |q| if (self.requesterMay(q.id, null, victim, &any)) return true;
-        return !any;
+        var causes: usize = 0;
+        if (want) |w| {
+            causes += 1;
+            if (!self.requesterMay(requester orelse self.owners.get(w), victim)) return false;
+        }
+        for (plan.admit) |ad| {
+            if (want) |w| if (std.mem.eql(u8, w, ad.id)) continue;
+            causes += 1;
+            if (!self.requesterMay(self.owners.get(ad.id), victim)) return false;
+        }
+        if (causes == 0) for (plan.queue) |q| {
+            causes += 1;
+            if (!self.requesterMay(self.owners.get(q.id), victim)) return false;
+        };
+        return causes > 0;
     }
 
-    fn requesterMay(self: *Modules, id: []const u8, uid: ?u32, victim: ?u32, seen: *bool) bool {
-        seen.* = true;
+    fn requesterMay(_: *Modules, owner: ?u32, victim: ?u32) bool {
         // An unknown requester may not preempt another owner.
-        const o = uid orelse self.owners.get(id) orelse return false;
+        const o = owner orelse return false;
         return isAdmin(o) or (if (victim) |v| v == o else false);
     }
 
@@ -3683,6 +3696,39 @@ test "jf: a fresh spawn's requester uid reaches the cross-owner guard; an unknow
     // The victim's own owner may preempt it.
     try std.testing.expect(m.applyAs(a, plan, "fresh", 4242) != null);
     try std.testing.expectEqual(instance.State.evicted, (try m.st.get("vic")).state);
+}
+
+test "jf: cross-owner guard is per victim: no requester denies; an unrelated admit cannot authorize; internal reasons pass" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const alice: be.Caller = .{ .uid = 4242, .gid = 4242 };
+    const bob: be.Caller = .{ .uid = 4343, .gid = 4343 };
+    for ([_][]const u8{ "va", "va2", "ra" }) |n| try std.testing.expect(b.spawn(a, .{ .name = n, .caller = alice }) == .ok);
+    try std.testing.expect(b.spawn(a, .{ .name = "rb", .caller = bob }) == .ok);
+    const slot = [_]governor.Evict{.{ .id = "va", .reason = .slot, .freed = 1 }};
+    // A plan with no request at all (a tick): a slot eviction is denied.
+    _ = m.apply(a, .{ .evict = &slot }, null);
+    try std.testing.expect((try m.st.get("va")).state != .evicted);
+    // Alice's admit plus Bob's unrelated admit: Bob's request may have
+    // caused it, so it is denied (and the admits held).
+    const both = [_]governor.Admit{ .{ .id = "ra", .kind = .@"resume", .high = 1, .max = 1 }, .{ .id = "rb", .kind = .@"resume", .high = 1, .max = 1 } };
+    _ = m.apply(a, .{ .evict = &slot, .admit = &both }, null);
+    try std.testing.expect((try m.st.get("va")).state != .evicted);
+    // Bob's queued request does not authorize it either.
+    const qb = [_]governor.Queued{.{ .id = "rb", .kind = .@"resume", .reason = .max_active }};
+    _ = m.apply(a, .{ .evict = &slot, .queue = &qb }, null);
+    try std.testing.expect((try m.st.get("va")).state != .evicted);
+    // Only Alice's request: allowed.
+    _ = m.apply(a, .{ .evict = &slot, .admit = both[0..1] }, null);
+    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("va")).state);
+    // Daemon-internal reasons (idle, pressure) need no requester.
+    const idle = [_]governor.Evict{.{ .id = "va2", .reason = .idle_timeout, .freed = 1 }};
+    _ = m.apply(a, .{ .evict = &idle, .admit = both[1..2] }, null);
+    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("va2")).state);
 }
 
 fn countTopic(evs: []const be.Event, topic: []const u8) usize {
