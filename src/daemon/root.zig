@@ -98,7 +98,7 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     // Nothing is created before this: without openat2 the workspace cannot
     // be confined, so the daemon refuses to start.
     fsx.probeOpenat2() catch |e| {
-        if (e == error.KernelTooOld) ctx.err.print("pelican daemon: {s}\n", .{fsx.kernel_too_old_msg}) catch {};
+        if (e == error.KernelTooOld) ctx.err.print("pelican daemon: {s}\n", .{fsx.openat2NosysMsg()}) catch {};
         return e;
     };
     var why: []const u8 = "";

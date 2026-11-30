@@ -107,6 +107,17 @@ pub fn main(init: std.process.Init) !u8 {
             spec.uid = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, o, "--gid")) {
             spec.gid = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, o, "--map") or std.mem.eql(u8, o, "--gmap")) {
+            // Rung full as root: OUTSIDE[:COUNT] (inside 0 -> OUTSIDE), like
+            // the daemon's sandbox user. --map sets both maps, --gmap the
+            // gid map only.
+            const colon = std.mem.indexOfScalar(u8, v, ':');
+            const m: iso.IdMap = .{
+                .outside = try std.fmt.parseInt(u32, v[0 .. colon orelse v.len], 10),
+                .count = if (colon) |c| try std.fmt.parseInt(u32, v[c + 1 ..], 10) else 1,
+            };
+            if (std.mem.eql(u8, o, "--map")) spec.uid_map = m;
+            spec.gid_map = m;
         } else if (std.mem.eql(u8, o, "--hostname")) {
             spec.hostname = v;
         } else if (std.mem.eql(u8, o, "--cwd")) {

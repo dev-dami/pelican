@@ -169,6 +169,12 @@ pub const Modules = struct {
     reduced_note: []u8 = &.{},
     last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false } = .{},
     sandbox: ?struct { uid: u32, gid: u32 } = null,
+    /// The last launch's isolation diagnostic (the failing step), for the
+    /// client's error; empty = none.
+    launch_diag: [400]u8 = undefined,
+    launch_diag_len: usize = 0,
+    /// What the startup launch probe found (perm arena); empty = not run.
+    rung_probe: []const u8 = "",
     /// Test hooks: fail instance limit writes / bookkeeping after launch.
     fail_limits: bool = false,
     fail_after_launch: bool = false,
@@ -290,7 +296,10 @@ pub const Modules = struct {
                 return error.InvalidConfig;
             },
         }
-        if (m.rung == .light and linux.geteuid() == 0) m.sandbox = m.sandboxUser();
+        // Root: light drops to the sandbox user and full maps the
+        // instance root onto it; never host root.
+        if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) m.sandbox = m.sandboxUser();
+        if (settings.probe_rung) m.probeLaunch();
         return m;
     }
 
@@ -480,11 +489,101 @@ pub const Modules = struct {
     fn sandboxUser(self: *Modules) @FieldType(Modules, "sandbox") {
         const name: []const u8 = if (@hasField(config.Security, "sandbox_user")) self.cfg.security.sandbox_user else "pelican-sandbox";
         const pw = lookupUser(self.perm.allocator(), self.io, name) orelse {
-            self.degrade(std.fmt.allocPrint(self.perm.allocator(), "isolation: light rung as root needs user '{s}' (security.sandbox_user); create it (useradd --system {s})", .{ name, name }) catch "isolation: sandbox user missing") catch {};
+            self.degrade(std.fmt.allocPrint(self.perm.allocator(), "isolation: {s} rung as root needs user '{s}' (security.sandbox_user); create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}", .{ if (self.rung) |r| @tagName(r) else "", name, name }) catch "isolation: sandbox user missing") catch {};
             return null;
         };
-        if (pw.uid == 0) return null;
+        if (pw.uid == 0 or pw.gid == 0) {
+            self.degrade(std.fmt.allocPrint(self.perm.allocator(), "isolation: security.sandbox_user '{s}' has uid or gid 0; it must be an unprivileged user", .{name}) catch "isolation: sandbox user is root") catch {};
+            return null;
+        }
         return .{ .uid = pw.uid, .gid = pw.gid };
+    }
+
+    fn sandboxName(self: *Modules) []const u8 {
+        return if (@hasField(config.Security, "sandbox_user")) self.cfg.security.sandbox_user else "pelican-sandbox";
+    }
+
+    fn setLaunchDiag(self: *Modules, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.launch_diag, fmt, args) catch self.launch_diag[0..];
+        self.launch_diag_len = s.len;
+    }
+
+    fn launchDiag(self: *Modules) []const u8 {
+        return self.launch_diag[0..self.launch_diag_len];
+    }
+
+    /// Startup: one real launch of `true` in the probed rung, from this
+    /// process (inside its systemd unit, with its seccomp and mount
+    /// restrictions), so `status` reports what the daemon itself gets, not
+    /// what a shell would. Full: an overlay of /usr, the sandbox mapping,
+    /// /proc, /dev, pivot_root, seccomp. Light: the landlock/seccomp drop.
+    fn probeLaunch(self: *Modules) void {
+        const rung = self.rung orelse return;
+        if (rung == .limits_only) return;
+        const pa = self.perm.allocator();
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const why = self.probeLaunchRun(a, rung) catch |e| @errorName(e);
+        if (why.len == 0) {
+            self.rung_probe = std.fmt.allocPrint(pa, "{s}: a real launch works here (daemon side)", .{@tagName(rung)}) catch "";
+        } else {
+            self.rung_probe = std.fmt.allocPrint(pa, "{s}: startup launch probe failed: {s}", .{ @tagName(rung), why }) catch "";
+            self.degrade(std.fmt.allocPrint(pa, "isolation: a {s} launch fails in this daemon: {s}; spawns with a command will fail", .{ @tagName(rung), why }) catch "isolation: launch probe failed") catch {};
+        }
+    }
+
+    /// "" = the probe program ran and exited 0; else why not (arena `a`).
+    fn probeLaunchRun(self: *Modules, a: std.mem.Allocator, rung: platform.Rung) ![]const u8 {
+        if (linux.geteuid() == 0 and self.sandbox == null) return "no sandbox user";
+        const dir = try std.fmt.allocPrint(a, "{s}/.rung-probe-{d}", .{ self.paths.data_dir, linux.getpid() });
+        const cwd = std.Io.Dir.cwd();
+        cwd.deleteTree(self.io, dir) catch {};
+        defer cwd.deleteTree(self.io, dir) catch {};
+        const ws = try std.fs.path.join(a, &.{ dir, "workspace" });
+        try cwd.createDirPath(self.io, ws);
+        var diag: isolation.Diag = .{};
+        var spec: isolation.Spec = .{
+            .rung = rung,
+            .argv = &.{"true"},
+            .env = &.{"PATH=/usr/bin:/bin"},
+            .cwd = "/",
+            .workspace = ws,
+            .run_dir = self.paths.run_dir,
+            .namespaces = .{ .net = self.cfg.security.network == .deny },
+            .stdin = .devnull,
+            .stdout = .devnull,
+            .stderr = .devnull,
+            .diag = &diag,
+        };
+        var usr: i32 = -1;
+        defer if (usr >= 0) fsx.closeFd(usr);
+        if (rung == .full) {
+            const urc = linux.open("/usr", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+            if (linux.errno(urc) != .SUCCESS) return "cannot open /usr";
+            usr = @intCast(urc);
+            const up = try std.fs.path.join(a, &.{ dir, "upper" });
+            const wk = try std.fs.path.join(a, &.{ dir, "work" });
+            for ([_][]const u8{ up, wk }) |d| try cwd.createDirPath(self.io, d);
+            spec.rootfs = .{ .lower = &.{"/usr"}, .lower_fds = try a.dupe(i32, &.{usr}), .upper = up, .work = wk };
+            if (self.sandbox) |sb| {
+                spec.uid_map = .{ .outside = sb.uid };
+                spec.gid_map = .{ .outside = sb.gid };
+                for ([_][]const u8{ ws, up, wk }) |d| chownPath(d, sb.uid, sb.gid);
+            }
+        } else if (self.sandbox) |sb| {
+            spec.uid = sb.uid;
+            spec.gid = sb.gid;
+            spec.ro_paths = &.{ "/usr", "/bin", "/lib", "/lib64" };
+            chownPath(ws, sb.uid, sb.gid);
+        }
+        const child = isolation.launch(a, spec) catch |e| {
+            return if (diag.len > 0) try a.dupe(u8, diag.message()) else @errorName(e);
+        };
+        defer isolation.release(child);
+        const code = isolation.wait(child) catch |e| return @errorName(e);
+        if (code != 0) return try std.fmt.allocPrint(a, "the probe program exited {d}", .{code});
+        return "";
     }
 
     /// The daemon's launch spec for `argv` (env and cwd it gives every
@@ -1044,6 +1143,7 @@ pub const Modules = struct {
     /// Launch the instance's program inside its cgroup with the given limits.
     /// `stdin_fd` >= 0: the program's stdin (an action payload; not taken).
     fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit, stdin_fd: i32) !void {
+        self.launch_diag_len = 0;
         const meta = try self.st.get(name);
         const ls = self.specs.get(name) orelse return error.NoCommand;
         if (ls.argv.len == 0) return error.NoCommand;
@@ -1118,6 +1218,7 @@ pub const Modules = struct {
         };
         var diag: isolation.Diag = .{};
         spec.diag = &diag;
+        self.launch_diag_len = 0;
         var binds: []images.OpenBind = &.{};
         defer images.closeBinds(binds);
         // Pinned lower-layer fds from images.openLayers; held open until launch
@@ -1150,13 +1251,30 @@ pub const Modules = struct {
                 } else if (l.binds.len > 0) {
                     self.say("images: {s}: {d} host binds not mounted (isolation has no bind support yet)", .{ image, l.binds.len });
                 }
+                // Root: the instance root is the sandbox user on the host
+                // (uid_map 0 -> sandbox), never host uid 0; it owns what
+                // it writes. No sandbox user: refused, not run as root.
+                if (linux.geteuid() == 0) {
+                    const sb = self.sandbox orelse {
+                        const n = self.sandboxName();
+                        self.setLaunchDiag("isolation (full): as root the instance runs as user '{s}' (security.sandbox_user), which does not exist; create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}, then restart the daemon", .{ n, n });
+                        return error.NoSandboxUser;
+                    };
+                    spec.uid_map = .{ .outside = sb.uid };
+                    spec.gid_map = .{ .outside = sb.gid };
+                    for ([_][]const u8{ ws, spec.rootfs.upper, spec.rootfs.work }) |pth| chownPath(pth, sb.uid, sb.gid);
+                }
             },
             .light => {
                 spec.ro_paths = &.{ "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc/self" };
                 if (self.sandbox) |s| {
                     spec.uid = s.uid;
                     spec.gid = s.gid;
-                } else if (linux.geteuid() == 0) return error.NoSandboxUser;
+                } else if (linux.geteuid() == 0) {
+                    const n = self.sandboxName();
+                    self.setLaunchDiag("isolation (light): as root the instance runs as user '{s}' (security.sandbox_user), which does not exist; create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}, then restart the daemon", .{ n, n });
+                    return error.NoSandboxUser;
+                }
                 const tmp = try std.fs.path.join(a, &.{ dir, "tmp" });
                 std.Io.Dir.cwd().createDirPath(self.io, tmp) catch {};
                 spec.tmp_dir = tmp;
@@ -1168,7 +1286,10 @@ pub const Modules = struct {
             .limits_only => {},
         }
         const child = isolation.launch(a, spec) catch |e| {
-            if (diag.len > 0) self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
+            if (diag.len > 0) {
+                self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
+                self.setLaunchDiag("{s}", .{diag.message()});
+            }
             return e;
         };
         if (rung == .light) {
@@ -1413,7 +1534,7 @@ pub const Modules = struct {
                 };
                 self.say("governor: queued {s} ({s})", .{ spec.name, why });
             } else {
-                self.startInstance(a, spec.name, admit, spec.stdin_fd) catch |e| return launchFail(R, a, "launch", e);
+                self.startInstance(a, spec.name, admit, spec.stdin_fd) catch |e| return launchFail(R, a, "launch", e, self.launchDiag());
             }
         } else {
             // Workspace-only instance: cgroup now, a process on first resume.
@@ -1613,7 +1734,7 @@ pub const Modules = struct {
                     const ad = self.apply(a, plan, name) orelse
                         return be.fail(S, protocol.code.busy, "resume held by the governor (memory not freed yet); retry shortly");
                     defer self.startDeferred(a);
-                    self.startInstance(a, name, ad, -1) catch |e| return launchFail(S, a, "relaunch", e);
+                    self.startInstance(a, name, ad, -1) catch |e| return launchFail(S, a, "relaunch", e, self.launchDiag());
                 }
                 const m = self.st.get(name) catch return .{ .ok = "active" };
                 m.last_active_ms = loop_mod.wallMs();
@@ -1794,6 +1915,7 @@ pub const Modules = struct {
         var queued: std.ArrayList(be.Status.Queued) = .empty;
         for (self.pending.items) |q| queued.append(a, .{ .name = a.dupe(u8, q.name) catch "", .reason = q.reason }) catch {};
         if (self.reduced_note.len > 0) det.append(a, pr(a, "rung warning: {s}", .{self.reduced_note}) catch "") catch {};
+        if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
         if (self.tree) |t| det.append(a, pr(a, "cgroup: {s} ({s})", .{ t.base.path, @tagName(t.mode) }) catch "") catch {};
         var st: be.Status = .{
             .mode = @tagName(self.mode),
@@ -2159,7 +2281,15 @@ pub const Modules = struct {
     }
 };
 
-fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: anyerror) be.Outcome(T) {
+/// `detail`: the isolation step that failed (Modules.launchDiag), which
+/// reaches the client instead of a bare error name.
+fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: anyerror, detail: []const u8) be.Outcome(T) {
+    if (detail.len > 0 and e != error.RungUnknown and e != error.HostExecOff and e != error.NoContainment and e != error.NoSpace) {
+        var o = be.fromError(T, a, "isolation", what, e);
+        o.fail.message = a.dupe(u8, detail) catch detail;
+        if (e == error.NoSandboxUser) o.fail.code = protocol.code.unsupported;
+        return o;
+    }
     return switch (e) {
         error.RungUnknown => be.fail(T, protocol.code.unsupported, hostexec.Decision.refuse_unknown_rung.message()),
         error.HostExecOff => be.fail(T, protocol.code.permission_denied, hostexec.Decision.refuse_not_opted_in.message()),

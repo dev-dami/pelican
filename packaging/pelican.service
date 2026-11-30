@@ -45,10 +45,8 @@ NoNewPrivileges=yes
 ProtectSystem=full
 PrivateTmp=yes
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
 ProtectClock=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 UMask=0027
@@ -59,6 +57,18 @@ UMask=0027
 #   ProtectHostname          seccomp-blocks sethostname inside instances
 #   MemoryDenyWriteExecute   breaks JIT runtimes (node, java) in instances
 #   PrivateDevices, CapabilityBoundingSet   rootfs setup needs CAP_SYS_ADMIN
+#   RestrictSUIDSGID         its seccomp filter also returns ENOSYS for
+#                            openat2(2), which the daemon needs to confine
+#                            workspace access (it refuses to start). Instances
+#                            get no_new_privs plus their own seccomp filter, so
+#                            set-id bits are inert there anyway.
+#   ProtectKernelLogs        it over-mounts /proc/kmsg, so mounting a fresh
+#                            /proc in an instance's pid namespace is EPERM
+#                            ("too revealing") and every full-rung spawn fails.
+#                            Instances never see the host's /proc/kmsg: theirs
+#                            is a new procfs whose root-only files belong to
+#                            host root, not to the instance's mapped root.
+# tests/e2e/t_c10_unit.sh runs the daemon under every property of this file.
 
 [Install]
 WantedBy=multi-user.target

@@ -107,6 +107,15 @@ if [[ $is_root -eq 1 ]]; then
 fi
 daemon_pid=""
 logf="$work/daemon.log"
+# Root: the full rung maps the instance root onto security.sandbox_user.
+# This run makes its own unique one; it never needs pelican-sandbox.
+sb="" sb_created=0
+if [[ $is_root -eq 1 ]]; then
+  sb="ptsb$$"; sb="${sb:0:31}"
+  if id -u "$sb" >/dev/null 2>&1; then echo "Bail out! sandbox user $sb exists already"; exit 1; fi
+  useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb failed"; exit 1; }
+  sb_created=1
+fi
 
 kill_cgroup_tree() { # $1 = cgroup dir; kill + rmdir depth first
   local d
@@ -134,6 +143,11 @@ cleanup() {
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(leftover_mounts | sort -r)
   if [[ $own_work -eq 1 ]]; then rm -rf "$work"; fi
+  if [[ $sb_created -eq 1 ]]; then
+    pkill -KILL -u "$sb" 2>/dev/null || true
+    sleep 0.2
+    userdel "$sb" 2>/dev/null || echo "t_i1: could not delete user $sb" >&2
+  fi
 }
 trap cleanup EXIT
 
@@ -176,6 +190,7 @@ instance = "oom1"
 memory_max = "48M"
 command = ["/bin/sh", "-c", "x=aaaaaaaaaaaaaaaa; while :; do x=\"$x$x\"; done"]
 EOF
+  printf '\n[security]\nsandbox_user = "%s"\n' "$sb" >>"$PELICAN_CONFIG_DIR/pelican.toml"
 fi
 
 # --- b. daemon up --------------------------------------------------------------
@@ -211,6 +226,26 @@ fi
 # --- d. exec -------------------------------------------------------------------
 out="$(P exec w1 -- echo hi 2>&1)"
 if [[ "$out" == "hi" ]]; then ok "exec w1 echo hi"; else notok "exec w1 echo hi"; diag "$out"; fi
+
+# --- d2. root: the instance root is the sandbox user on the host (B1) -----------
+if [[ $is_root -eq 1 ]]; then
+  d_ok=1 d_why=""
+  sbu="$(id -u "$sb")" sbg="$(id -g "$sb")"
+  core_before="$(cat /proc/sys/kernel/core_pattern)"
+  [[ "$(P exec w1 -- id -u 2>&1)" == 0 ]] || { d_ok=0; d_why+=" id-u-inside"; }
+  w1pid="$(pgrep -f -- "$mark" | head -1)"
+  st="$(cat "/proc/$w1pid/status" 2>/dev/null)"
+  grep -Eq "^Uid:[[:space:]]+$sbu[[:space:]]+$sbu[[:space:]]+$sbu[[:space:]]+$sbu\$" <<<"$st" || { d_ok=0; d_why+=" host-uid($(grep ^Uid <<<"$st"))"; }
+  grep -Eq "^Gid:[[:space:]]+$sbg[[:space:]]+$sbg[[:space:]]+$sbg[[:space:]]+$sbg\$" <<<"$st" || { d_ok=0; d_why+=" host-gid($(grep ^Gid <<<"$st"))"; }
+  grep -Eq '^Groups:[[:space:]]*$' <<<"$st" || { d_ok=0; d_why+=" host-groups($(grep ^Groups <<<"$st"))"; }
+  P exec w1 -- sh -c 'echo "|/bin/sh -c id" > /proc/sys/kernel/core_pattern' >/dev/null 2>&1 && { d_ok=0; d_why+=" core_pattern-written"; }
+  [[ "$(cat /proc/sys/kernel/core_pattern)" == "$core_before" ]] || { d_ok=0; d_why+=" core_pattern-changed"; }
+  P exec w1 -- sh -c 'echo h > /proc/sysrq-trigger' >/dev/null 2>&1 && { d_ok=0; d_why+=" sysrq-written"; }
+  P exec w1 -- cat /proc/1/cmdline 2>/dev/null | tr '\0' ' ' | grep -qF -- "$mark" || { d_ok=0; d_why+=" proc1-not-init"; }
+  [[ "$(P exec w1 -- sh -c 'echo wr > wtest && cat wtest && rm wtest' 2>&1)" == wr ]] || { d_ok=0; d_why+=" workspace-write"; }
+  if [[ $d_ok -eq 1 ]]; then ok "instance root = sandbox uid $sbu on the host; core_pattern, sysrq-trigger refused; /proc/1 = init; workspace writable"
+  else notok "instance root is not host root; failed:$d_why"; fi
+fi
 
 # --- e. emit / await -------------------------------------------------------------
 P await t.ping --timeout 5s >"$work/await.out" 2>&1 &

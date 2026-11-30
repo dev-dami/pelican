@@ -246,7 +246,7 @@ pub fn writeText(w: *std.Io.Writer, r: Report) std.Io.Writer.Error!void {
         try w.print("  {s} {s}: {s}\n", .{ c.status.mark(), c.name, c.detail });
         if (c.hint) |h| if (c.status != .ok) try w.print("      fix: {s}\n", .{h});
     }
-    try w.print("\nisolation rung: {s}\n  {s}\n", .{ @tagName(r.rung), r.claim });
+    try w.print("\nisolation rung: {s}\n  (probed from this shell; the daemon reports its own in `pelican status`)\n  {s}\n", .{ @tagName(r.rung), r.claim });
     if (r.rung == .limits_only) try w.print("  WARNING: limits_only is NOT a security boundary.\n", .{});
     try w.print("why:\n", .{});
     for (r.probe.reasons) |why| try w.print("  - {s}\n", .{why});
@@ -295,7 +295,7 @@ test "report: rootless light host with hints" {
     var w: std.Io.Writer = .fixed(&buf);
     try writeText(&w, r);
     const out = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, out, "isolation rung: light") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "isolation rung: light\n  (probed from this shell; the daemon reports its own in `pelican status`)") != null);
     try testing.expect(std.mem.indexOf(u8, out, "NO private filesystem view") != null);
     try testing.expect(std.mem.indexOf(u8, out, "sudo loginctl enable-linger $USER") != null);
     try testing.expect(std.mem.indexOf(u8, out, "--apparmor-userns") != null);
