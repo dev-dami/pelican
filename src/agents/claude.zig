@@ -17,13 +17,28 @@ pub const default_tools = [_][]const u8{ "Bash", "Edit", "Write", "Read", "Noteb
 /// `CLAUDE_CONFIG_DIR`, relative to the agent's home.
 pub const config_dir = ".claude";
 
-pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, bin: []const u8) error{OutOfMemory}![]const []const u8 {
+/// d5-mcp: the `--mcp-config` file (relative to the home), written only
+/// when the turn has MCP servers. Not `.mcp.json` in the workspace: that is
+/// the user's project file (claude reads it too, as usual).
+pub const mcp_file = config_dir ++ "/pelican-mcp.json";
+
+pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, paths: root.Paths) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(a);
-    try out.appendSlice(a, &.{ bin, "-p", "--output-format", "stream-json", "--verbose" });
+    try out.appendSlice(a, &.{ paths.bin, "-p", "--output-format", "stream-json", "--verbose" });
     if (spec.partial) try out.append(a, "--include-partial-messages");
+    // `=`: --mcp-config is variadic; one attached value swallows nothing.
+    if (spec.mcp.len > 0) try out.append(a, try std.fmt.allocPrint(a, "--mcp-config={s}/{s}", .{ paths.home, mcp_file }));
     try out.appendSlice(a, &.{ "--permission-mode", "dontAsk" });
-    const tools = spec.allowed_tools orelse &default_tools;
+    var tools = spec.allowed_tools orelse &default_tools;
+    if (spec.mcp.len > 0) {
+        // The operator configured these servers: their tools are allowed
+        // (`mcp__<server>` covers every tool of that server).
+        const all = try a.alloc([]const u8, tools.len + spec.mcp.len);
+        @memcpy(all[0..tools.len], tools);
+        for (spec.mcp, 0..) |m, i| all[tools.len + i] = try std.fmt.allocPrint(a, "mcp__{s}", .{m.name});
+        tools = all;
+    }
     if (tools.len > 0) {
         // One comma-joined value: a variadic flag must not swallow the next args.
         try out.appendSlice(a, &.{ "--allowedTools", try std.mem.join(a, ",", tools) });
@@ -68,24 +83,32 @@ pub fn env(a: std.mem.Allocator, spec: root.TurnSpec, home: []const u8, creds: r
 /// after 30 days would break `--resume` for idle agents) and repeat the quiet
 /// env so a manual `claude` inside the instance behaves the same. Only known
 /// keys: `-p` silently ignores a settings file that fails validation.
+/// d5-mcp: an operator settings fragment is merged in (deep, objects merge;
+/// `native.checkSettings` refuses the security keys first), then `"hooks"`.
+/// A fragment claude rejects makes `-p` ignore the whole file.
+/// With MCP servers, `pelican-mcp.json` (see `mcp_file`).
 pub fn homeFiles(a: std.mem.Allocator, spec: root.TurnSpec, creds: root.Creds) root.Error![]const root.File {
-    _ = spec;
     if (creds == .codex_auth_json) return error.CredsMismatch;
-    const settings =
-        \\{
-        \\  "cleanupPeriodDays": 3650,
-        \\  "env": {
-        \\    "DISABLE_AUTOUPDATER": "1",
-        \\    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-        \\    "DISABLE_TELEMETRY": "1",
-        \\    "DISABLE_ERROR_REPORTING": "1"
-        \\  }
-        \\}
-        \\
-    ;
-    const files = try a.alloc(root.File, 1);
-    files[0] = .{ .path = config_dir ++ "/settings.json", .contents = settings };
-    return files;
+    var s: std.json.ObjectMap = .empty;
+    try s.put(a, "cleanupPeriodDays", .{ .integer = 3650 });
+    var env_o: std.json.ObjectMap = .empty;
+    for (quiet_env) |e| try env_o.put(a, e.name, .{ .string = e.value });
+    try s.put(a, "env", .{ .object = env_o });
+    if (spec.settings) |text| {
+        var why: []const u8 = "";
+        const frag = try root.native.checkSettings(a, .claude, text, &why) orelse return error.InvalidSpec;
+        try root.native.mergeInto(a, &s, frag);
+    }
+    if (spec.hooks) |h| {
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, h, .{}) catch return error.InvalidSpec;
+        if (v != .object) return error.InvalidSpec;
+        try s.put(a, "hooks", v);
+    }
+    var files: std.ArrayList(root.File) = .empty;
+    const settings = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = s }, .{ .whitespace = .indent_2 });
+    try files.append(a, .{ .path = config_dir ++ "/settings.json", .contents = try std.mem.concat(a, u8, &.{ settings, "\n" }) });
+    if (spec.mcp.len > 0) try files.append(a, .{ .path = mcp_file, .contents = try root.native.claudeMcpJson(a, spec.mcp) });
+    return files.toOwnedSlice(a);
 }
 
 /// Maps one stream-json line (already parsed) to events.

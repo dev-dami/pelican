@@ -16,6 +16,7 @@ const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
 const egress_gateway = @import("../egress/gateway.zig");
+const agents_native = @import("../agents/root.zig").native;
 
 const KiB: u64 = 1024;
 const MiB: u64 = 1024 * KiB;
@@ -212,6 +213,26 @@ pub const Agents = struct {
     /// Per instance, input + output tokens per UTC day counted at the
     /// gateway; past it requests get 429. 0 = no budget.
     max_tokens_per_day: u64 = 0,
+    /// d5-mcp: a hooks file (JSON, Claude Code hooks schema, which codex
+    /// shares) applied to every agent instance; a spawn's `--hooks` wins.
+    /// Read at turn time: a regular file owned by root or the daemon user,
+    /// not group/other-writable, at most 16 KiB. The hooks run inside the
+    /// instance. "" = none.
+    hooks_file: []const u8 = "",
+};
+
+/// d5-mcp: one `[agents.mcp.<name>]` table, an MCP server every agent
+/// instance gets (a spawn's `--mcp <name>=...` of the same name wins).
+/// `command` (+ `args`, `env` as "KEY=value") runs it inside the instance
+/// over stdio; `url` (+ `headers` as "Name: value") is a remote
+/// streamable-HTTP server reached through the instance's network policy.
+pub const AgentMcp = struct {
+    name: []const u8,
+    command: []const u8 = "",
+    args: []const []const u8 = &.{},
+    env: []const []const u8 = &.{},
+    url: []const u8 = "",
+    headers: []const []const u8 = &.{},
 };
 
 /// One `[actions.<name>]` table (§5).
@@ -241,6 +262,8 @@ pub const Config = struct {
     security: Security = .{},
     agents: Agents = .{},
     actions: []const Action = &.{},
+    /// d5-mcp: `[agents.mcp.<name>]` tables (not settable with `config set`).
+    agent_mcp: []const AgentMcp = &.{},
 };
 
 /// UntrustedConfig: as root, the config file or a directory on its path is
@@ -433,7 +456,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "actions")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_mcp")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -533,6 +556,45 @@ fn actionNameOf(path: []const u8) ?[]const u8 {
     return rest[0..d];
 }
 
+fn mcpTableName(path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, "agents.mcp.")) return null;
+    const n = path["agents.mcp.".len..];
+    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
+    return n;
+}
+
+const McpEntry = struct { name: []const u8, field: []const u8 };
+
+/// "agents.mcp.<name>.<field>" (field may hold dots: an unknown key).
+fn mcpEntry(path: []const u8) ?McpEntry {
+    if (!std.mem.startsWith(u8, path, "agents.mcp.")) return null;
+    const rest = path["agents.mcp.".len..];
+    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    if (d == 0) return null;
+    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
+}
+
+fn mcpIndex(items: []const AgentMcp, name: []const u8) ?usize {
+    for (items, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return i;
+    return null;
+}
+
+fn mcpField(s: *AgentMcp, field: []const u8, v: toml.Value, want: *[]const u8) FieldErr!bool {
+    if (std.mem.eql(u8, field, "command") or std.mem.eql(u8, field, "url")) {
+        want.* = "a string";
+        if (v != .string) return error.Bad;
+        if (field[0] == 'c') s.command = v.string else s.url = v.string;
+        return true;
+    }
+    inline for (.{ "args", "env", "headers" }) |f| if (std.mem.eql(u8, field, f)) {
+        want.* = "an array of strings";
+        if (v != .string_array) return error.Bad;
+        @field(s, f) = v.string_array;
+        return true;
+    };
+    return false;
+}
+
 fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     var cfg: Config = .{};
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -556,6 +618,16 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     };
     cfg.actions = acts.items;
 
+    // d5-mcp: [agents.mcp.<name>] tables (or dotted keys under them).
+    var mcps: std.ArrayList(AgentMcp) = .empty;
+    for (doc.tables) |tb| if (mcpTableName(tb.path)) |n| {
+        if (mcpIndex(mcps.items, n) == null) try mcps.append(arena, .{ .name = n });
+    };
+    for (doc.entries) |e| if (mcpEntry(e.path)) |me| {
+        if (mcpIndex(mcps.items, me.name) == null) try mcps.append(arena, .{ .name = me.name });
+    };
+    cfg.agent_mcp = mcps.items;
+
     for (doc.entries) |e| {
         var want: []const u8 = "";
         const assign = TomlAssign{ .v = e.value, .want = &want };
@@ -566,6 +638,8 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             actionField(&acts.items[ai], e.path["actions.".len + acts.items[ai].name.len + 1 ..], assign)
         else if (std.mem.startsWith(u8, e.path, "actions."))
             false
+        else if (mcpEntry(e.path)) |me|
+            mcpField(&mcps.items[mcpIndex(mcps.items, me.name).?], me.field, e.value, &want)
         else
             withField(&cfg, e.path, assign);
         const found = res catch |err| switch (err) {
@@ -708,6 +782,14 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     if (ag.@"gateway.extra_paths".len > 64) return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths has more than 64 entries", .{});
     for (ag.@"gateway.extra_paths") |x| if (!egress_gateway.validExtraPath(x))
         return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths: '{s}' is not \"METHOD /anthropic/<path>\" or \"METHOD /openai/v1/<path>\" (upper-case method, no query, no empty, '.' or '..' segment)", .{x});
+    if (ag.hooks_file.len > 0 and ag.hooks_file[0] != '/')
+        return P.mk(arena, "agents.hooks_file", "agents.hooks_file must be an absolute path, got \"{s}\"", .{ag.hooks_file});
+    if (c.agent_mcp.len > agents_native.max_mcp)
+        return P.mk(arena, "agents.mcp", "at most {d} [agents.mcp.<name>] tables", .{agents_native.max_mcp});
+    for (c.agent_mcp) |mc| {
+        const why = agents_native.checkMcp(.{ .name = mc.name, .command = mc.command, .args = mc.args, .env = mc.env, .url = mc.url, .headers = mc.headers }) orelse continue;
+        return P.mk(arena, try std.fmt.allocPrint(arena, "agents.mcp.{s}.command", .{mc.name}), "[agents.mcp.{s}]: {s}", .{ mc.name, why });
+    }
     return null;
 }
 
@@ -883,7 +965,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "actions")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_mcp")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -912,6 +994,20 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
             }
         }
     }
+    for (cfg.agent_mcp) |s| {
+        try w.writeAll("\n[agents.mcp.");
+        try writeKeySeg(w, s.name);
+        try w.writeAll("]\n");
+        inline for (std.meta.fields(AgentMcp)) |ff| {
+            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+            const v = @field(s, ff.name);
+            if (v.len > 0) {
+                try w.print("{s} = ", .{ff.name});
+                try writeValue(w, ff.type, .plain, v, true);
+                try w.writeByte('\n');
+            }
+        }
+    }
 }
 
 fn writeKeySeg(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
@@ -933,6 +1029,7 @@ pub const Changes = struct {
     security: bool = false,
     agents: bool = false,
     actions: bool = false,
+    agent_mcp: bool = false,
 
     pub fn any(c: Changes) bool {
         inline for (std.meta.fields(Changes)) |f| if (@field(c, f.name)) return true;
@@ -1090,6 +1187,15 @@ pub const default_template =
     \\gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
     \\gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
     \\max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
+    \\hooks_file = ""                    # Claude Code hooks JSON for every agent instance (codex reads the same schema)
+    \\# MCP servers every agent instance gets (a spawn's --mcp <name>=... wins). Example:
+    \\# [agents.mcp.docs]
+    \\# command = "python3"                # stdio: runs inside the instance, cwd = the workspace
+    \\# args = ["tools/mcp_docs.py"]
+    \\# env = ["DOCS_DIR=/workspace/docs"]
+    \\# [agents.mcp.github]
+    \\# url = "https://api.githubcopilot.com/mcp/"   # remote: needs network = "allow" + egress_allow
+    \\# headers = ["Authorization: Bearer <token>"]
     \\
     \\# Actions run a command in an instance when an event arrives. Example:
     \\# [actions.review]

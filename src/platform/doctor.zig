@@ -329,6 +329,7 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var r = try buildReport(arena, p);
     r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
     r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
+    r.checks = try mcpCheck(arena, r.checks, configFull(arena, ctx));
     r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
@@ -341,6 +342,74 @@ fn configAgents(arena: std.mem.Allocator, ctx: *Ctx) ?config.Agents {
     var d: config.Diag = .{};
     const cfg = config.loadFile(arena, ctx.io, path, &d) catch return null;
     return cfg.agents;
+}
+
+fn configFull(arena: std.mem.Allocator, ctx: *Ctx) ?config.Config {
+    const path = config.resolvePath(arena, ctx.env, null) catch return null;
+    var d: config.Diag = .{};
+    return config.loadFile(arena, ctx.io, path, &d) catch null;
+}
+
+/// d5-mcp: a remote `[agents.mcp.<name>]` server (url) that the instance
+/// network policy blocks: network = "deny", or "allow" without its host in
+/// security.egress_allow (an empty list allows any public host).
+fn mcpCheck(arena: std.mem.Allocator, checks: []const Check, cfg: ?config.Config) error{OutOfMemory}![]const Check {
+    const c = cfg orelse return checks;
+    var out: std.ArrayList(Check) = .empty;
+    try out.appendSlice(arena, checks);
+    for (c.agent_mcp) |s| {
+        if (s.url.len == 0) continue;
+        const host = urlHost(s.url);
+        const blocked = switch (c.security.network) {
+            .deny => true,
+            .allow => !allowListed(c.security.egress_allow, host),
+            .host => false,
+        };
+        if (!blocked) continue;
+        try out.append(arena, .{
+            .name = "agent mcp",
+            .status = .warn,
+            .detail = try std.fmt.allocPrint(arena, "[agents.mcp.{s}] {s}: unreachable from instances ({s})", .{ s.name, s.url, if (c.security.network == .deny) "security.network = \"deny\"" else "its host is not in security.egress_allow" }),
+            .hint = try std.fmt.allocPrint(arena, "set security.network = \"allow\" and add \"{s}\" to security.egress_allow", .{host}),
+        });
+    }
+    return out.items;
+}
+
+fn urlHost(url: []const u8) []const u8 {
+    const s = std.mem.indexOf(u8, url, "://") orelse return "";
+    var rest = url[s + 3 ..];
+    if (std.mem.indexOfAny(u8, rest, "/?#")) |e| rest = rest[0..e];
+    if (std.mem.lastIndexOfScalar(u8, rest, '@')) |at| rest = rest[at + 1 ..];
+    if (rest.len > 0 and rest[0] == '[') return if (std.mem.indexOfScalar(u8, rest, ']')) |e| rest[1..e] else "";
+    if (std.mem.lastIndexOfScalar(u8, rest, ':')) |c| rest = rest[0..c];
+    return rest;
+}
+
+/// The egress proxy's host match (egress/policy.zig): exact, "*.suffix", "*", empty = any.
+fn allowListed(list: []const []const u8, host: []const u8) bool {
+    if (list.len == 0) return true;
+    for (list) |e| {
+        if (std.mem.eql(u8, e, "*") or std.ascii.eqlIgnoreCase(e, host)) return true;
+        if (std.mem.startsWith(u8, e, "*.") and host.len > e.len - 1 and std.ascii.endsWithIgnoreCase(host, e[1..])) return true;
+    }
+    return false;
+}
+
+test "mcpCheck: warns for remote MCP servers the network policy blocks" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const mcp = [_]config.AgentMcp{ .{ .name = "local", .command = "x" }, .{ .name = "gh", .url = "https://api.github.com/mcp" } };
+    const deny = try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp });
+    try testing.expectEqual(@as(usize, 1), deny.len);
+    try testing.expect(std.mem.indexOf(u8, deny[0].detail, "deny") != null);
+    const listed = try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp, .security = .{ .network = .allow, .egress_allow = &.{"*.github.com"} } });
+    try testing.expectEqual(@as(usize, 0), listed.len);
+    const missing = try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp, .security = .{ .network = .allow, .egress_allow = &.{"api.anthropic.com"} } });
+    try testing.expectEqual(@as(usize, 1), missing.len);
+    try testing.expect(std.mem.indexOf(u8, missing[0].hint, "api.github.com") != null);
+    try testing.expectEqual(@as(usize, 0), (try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp, .security = .{ .network = .host } })).len);
 }
 
 fn configNetwork(arena: std.mem.Allocator, ctx: *Ctx) ?config.Network {

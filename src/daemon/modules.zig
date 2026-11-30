@@ -26,6 +26,7 @@ const storage = @import("storage.zig");
 const uidpool = @import("uidpool.zig");
 const reload_mod = @import("reload.zig");
 const egress = @import("../egress/root.zig");
+const agents_mod = @import("../agents/root.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -1385,6 +1386,16 @@ pub const Modules = struct {
                 const w = "agents.creds.codex_auth_json_file: the ChatGPT login is copied into this instance's agent home; the instance can read it (use openai_api_key_file for the credential gateway)";
                 r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, w }) catch w) else w;
             }
+            // d5-mcp: a remote MCP server the network policy blocks.
+            var why: []const u8 = "";
+            const kind = agents_mod.Kind.parse(am.kind) orelse .claude;
+            const w: []const u8 = if (turn_mod.nativeFor(self, a, kind, am, true, &why)) |nat|
+                turn_mod.remoteMcpWarning(self, a, nat.mcp)
+            else |e| switch (e) {
+                error.InvalidSpec => std.fmt.allocPrint(a, "agent config: {s} (turns are refused)", .{why}) catch why,
+                error.OutOfMemory => "",
+            };
+            if (w.len > 0) r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, w }) catch w) else w;
         }
         return r;
     }
@@ -2335,7 +2346,11 @@ pub const Modules = struct {
             // Workspace-only instance: cgroup now, a process on first resume.
             _ = self.ensureGroup(spec.name) catch |e| return if (e == error.NoSpace) be.fail(R, protocol.code.limit_reached, no_space_msg) else be.fromError(R, a, "cgroup", "create instance group", e);
             // Agent instance: kind, model and tools are durable before any turn.
-            if (spec.agent) |ag| turn_mod.writeMeta(self, a, spec.name, .{ .kind = ag.kind, .model = ag.model, .tools = ag.tools }) catch |e| return be.fromError(R, a, "agent", "record agent config", e);
+            if (spec.agent) |ag| {
+                var why: []const u8 = "";
+                const am = turn_mod.metaFor(a, ag, &why) catch |e| return if (e == error.InvalidSpec) be.fail(R, protocol.code.bad_params, why) else be.fail(R, protocol.code.internal, "out of memory");
+                turn_mod.writeMeta(self, a, spec.name, am) catch |e| return be.fromError(R, a, "agent", "record agent config", e);
+            }
         }
         ok = true;
         const m = self.st.get(spec.name) catch return .{ .ok = .{ .name = spec.name, .state = "created", .memory_max = mem, .has_program = spec.argv.len > 0 } };

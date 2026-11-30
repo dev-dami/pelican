@@ -448,6 +448,8 @@ const Parsed = struct {
     flags: std.StringHashMapUnmanaged([]const u8) = .empty,
     rest: []const []const u8 = &.{},
     has_dashdash: bool = false,
+    /// d5-mcp: every `--mcp` value, in order (the only repeatable flag).
+    mcp: std.ArrayList([]const u8) = .empty,
 
     fn get(self: *const Parsed, name: []const u8) ?[]const u8 {
         return self.flags.get(name);
@@ -478,6 +480,7 @@ fn parseArgs(a: std.mem.Allocator, args: []const []const u8, valued: []const []c
                     val = args[i];
                 }
                 try p.flags.put(a, name, val.?);
+                if (std.mem.eql(u8, name, "mcp")) try p.mcp.append(a, val.?);
             } else if (inList(booleans, name)) {
                 if (val) |v| if (!std.mem.eql(u8, v, "true")) return error.BadArgs;
                 try p.flags.put(a, name, "true");
@@ -507,7 +510,7 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
-        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools" } },
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions" } },
         .turn => .{ .valued = &.{"timeout"}, .booleans = &.{"json"} },
         .read => .{ .valued = &.{ "offset", "length" } },
         .write => .{ .booleans = &.{"append"} },
@@ -550,6 +553,14 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
                 while (it.next()) |t| try list.append(a, std.mem.trim(u8, t, " "));
                 try o.put(a, "tools", try strArray(a, list.items));
             }
+            // d5-mcp: agent-only; the files are read by `run` (the caller's
+            // own rights) and sent as their contents.
+            const agent_only = p.mcp.items.len > 0 or p.get("hooks") != null or p.get("settings") != null or p.get("instructions") != null;
+            if (agent_only and p.get("agent") == null) return error.BadArgs;
+            if (p.mcp.items.len > 0) try o.put(a, "mcp", try strArray(a, p.mcp.items));
+            if (p.get("hooks")) |v| try o.str(a, "hooks_file", v);
+            if (p.get("settings")) |v| try o.str(a, "settings_file", v);
+            if (p.get("instructions")) |v| try o.str(a, "instructions_file", v);
         },
         .turn => {
             const p = try parseFor(a, method, args);
@@ -899,6 +910,21 @@ fn readAllFd(a: std.mem.Allocator, fd: i32, limit: usize) ![]u8 {
     return list.items;
 }
 
+/// A local file named on the command line (spawn --hooks etc.).
+fn readLocalFile(a: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
+    const z = try a.dupeZ(u8, path);
+    const r = linux.open(z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .NOENT => return error.FileNotFound,
+        .ACCES, .PERM => return error.AccessDenied,
+        else => return error.OpenFailed,
+    }
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    return readAllFd(a, fd, limit);
+}
+
 const StreamCtx = struct {
     out: *std.Io.Writer,
     err: *std.Io.Writer,
@@ -1044,6 +1070,23 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     // parse above (params), never from a second scan of argv.
     const status_name: ?[]const u8 = if (method == .status) protocol.getStr(params, "name") else null;
     if (method == .status and status_name != null) params = null;
+
+    // d5-mcp: spawn --hooks/--settings/--instructions name local files,
+    // read here with the caller's rights; hooks and settings travel as
+    // their contents, instructions are written after the spawn.
+    var instructions: ?[]const u8 = null;
+    if (method == .spawn) {
+        const files = [_][2][]const u8{ .{ "hooks_file", "hooks" }, .{ "settings_file", "settings" }, .{ "instructions_file", "" } };
+        for (files) |f| {
+            const path = protocol.getStr(params, f[0]) orelse continue;
+            _ = params.?.object.orderedRemove(f[0]);
+            const data = readLocalFile(a, path, if (f[1].len == 0) protocol.max_raw else 64 * 1024) catch |e| {
+                try ctx.err.print("pelican spawn: cannot read {s}: {s}\n", .{ path, if (e == error.TooLarge) "too large" else @errorName(e) });
+                return 1;
+            };
+            if (f[1].len == 0) instructions = data else try params.?.object.put(a, f[1], .{ .string = data });
+        }
+    }
 
     // write: body from stdin, sent raw after the request line.
     var raw: ?[]const u8 = null;
@@ -1202,6 +1245,23 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
             if (protocol.getField(params, "argv") == null and protocol.getField(params, "agent") == null)
                 try ctx.err.print("pelican spawn: note: '{s}' has no program (no `-- <command>` given); exec needs one: pelican spawn <name> -- <command>\n", .{protocol.getStr(r, "name") orelse "?"});
+            if (instructions) |data| {
+                // d5-mcp: the project instructions file each CLI reads from its cwd.
+                const file = if (std.mem.eql(u8, protocol.getStr(params, "agent") orelse "", "codex")) "AGENTS.md" else "CLAUDE.md";
+                var wo = protocol.Obj.init(a);
+                try wo.str(a, "name", protocol.getStr(params, "name") orelse "");
+                try wo.str(a, "path", file);
+                try wo.int(a, "raw_len", data.len);
+                const wp: std.json.Value = .{ .object = wo.map };
+                const id = try client.send(a, .write, wp);
+                try client.sendBytes(data);
+                const wr = try client.wait(a, id, &sc, onStream);
+                if (wr.@"error") |e| {
+                    try ctx.err.print("pelican spawn: the instance exists, but writing {s} failed: {s} ({s}); retry with: pelican write {s} {s} < FILE\n", .{ file, e.message, e.code, protocol.getStr(params, "name") orelse "?", file });
+                    return 1;
+                }
+                try ctx.out.print("wrote {s} ({d} bytes)\n", .{ file, data.len });
+            }
         },
         .checkpoint, .hibernate, .@"resume", .destroy => {
             try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });

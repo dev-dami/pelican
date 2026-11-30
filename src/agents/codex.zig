@@ -20,6 +20,8 @@ pub const config_dir = ".codex";
 /// Provider id written to config.toml when a base URL or API key is used.
 pub const provider_id = "pelican";
 pub const default_base_url = "https://api.openai.com/v1";
+/// d5-mcp: codex reads lifecycle hooks from `$CODEX_HOME/hooks.json`.
+pub const hooks_file = config_dir ++ "/hooks.json";
 
 pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, bin: []const u8) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -32,6 +34,10 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, bin: []const u8) error{Ou
     } else {
         try out.appendSlice(a, &.{ "-c", "sandbox_mode=\"workspace-write\"", "-c", "approval_policy=\"never\"" });
     }
+    // d5-mcp: operator hooks (hooks.json) run only with persisted trust,
+    // which a fresh agent home never has; the operator vetted them.
+    // Only on a sandboxed rung (root.validate): codex runs hooks outside its own sandbox.
+    if (spec.hooks != null) try out.append(a, "--dangerously-bypass-hook-trust");
     try out.append(a, "--skip-git-repo-check");
     if (spec.model) |m| try out.appendSlice(a, &.{ "-m", m });
     try out.appendSlice(a, spec.extra_args);
@@ -66,24 +72,46 @@ pub fn env(a: std.mem.Allocator, spec: root.TurnSpec, home: []const u8, creds: r
 pub fn homeFiles(a: std.mem.Allocator, spec: root.TurnSpec, creds: root.Creds) root.Error![]const root.File {
     if (creds == .oauth_token) return error.CredsMismatch;
     if (creds == .codex_auth_json and spec.base_url != null) return error.CredsMismatch;
-    var t: std.ArrayList(u8) = .empty;
-    errdefer t.deinit(a);
-    try t.appendSlice(a, "# Written by pelican before every turn; edits are overwritten.\n");
-    try t.appendSlice(a, "check_for_update_on_startup = false\n");
+    // d5-mcp: the file is built as a tree (pelican's keys, the operator's
+    // settings fragment merged in, mcp_servers) and rendered once, so a
+    // fragment's table never collides with ours (codex refuses duplicates).
+    var cfg: std.json.ObjectMap = .empty;
+    try cfg.put(a, "check_for_update_on_startup", .{ .bool = false });
     const custom = creds == .api_key or spec.base_url != null;
     if (custom) {
-        try t.appendSlice(a, "model_provider = \"" ++ provider_id ++ "\"\n\n");
-        try t.appendSlice(a, "[model_providers." ++ provider_id ++ "]\nname = \"" ++ provider_id ++ "\"\n");
-        try t.print(a, "base_url = {s}\n", .{try root.tomlString(a, spec.base_url orelse default_base_url)});
-        try t.appendSlice(a, "env_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n");
+        try cfg.put(a, "model_provider", .{ .string = provider_id });
+        var p: std.json.ObjectMap = .empty;
+        try p.put(a, "name", .{ .string = provider_id });
+        try p.put(a, "base_url", .{ .string = spec.base_url orelse default_base_url });
+        try p.put(a, "env_key", .{ .string = "OPENAI_API_KEY" });
+        try p.put(a, "wire_api", .{ .string = "responses" });
+        var ps: std.json.ObjectMap = .empty;
+        try ps.put(a, provider_id, .{ .object = p });
+        try cfg.put(a, "model_providers", .{ .object = ps });
     }
-    try t.appendSlice(a, "\n[features]\nplugins = false\napps = false\n");
+    var feat: std.json.ObjectMap = .empty;
+    try feat.put(a, "plugins", .{ .bool = false });
+    try feat.put(a, "apps", .{ .bool = false });
+    try cfg.put(a, "features", .{ .object = feat });
+    if (spec.settings) |text| {
+        var why: []const u8 = "";
+        const frag = try root.native.checkSettings(a, .codex, text, &why) orelse return error.InvalidSpec;
+        try root.native.mergeInto(a, &cfg, frag);
+    }
+    try root.native.codexMcpTree(a, &cfg, spec.mcp);
+
+    var t: std.ArrayList(u8) = .empty;
+    try t.appendSlice(a, "# Written by pelican before every turn; edits are overwritten.\n");
+    try root.native.renderToml(a, &t, cfg);
 
     var files: std.ArrayList(root.File) = .empty;
     errdefer files.deinit(a);
     try files.append(a, .{ .path = config_dir ++ "/config.toml", .contents = try t.toOwnedSlice(a) });
     if (creds == .codex_auth_json) {
         try files.append(a, .{ .path = config_dir ++ "/auth.json", .contents = creds.codex_auth_json, .secret = true });
+    }
+    if (spec.hooks) |h| {
+        try files.append(a, .{ .path = hooks_file, .contents = try std.mem.concat(a, u8, &.{ "{\"hooks\":", h, "}\n" }) });
     }
     return files.toOwnedSlice(a);
 }
