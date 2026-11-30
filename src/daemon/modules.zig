@@ -518,6 +518,26 @@ pub const Modules = struct {
         return .{ .uid = pw.uid, .gid = pw.gid };
     }
 
+    /// Open data_dir/instances/<name>/<sub> beneath the trusted data dir
+    /// fd (openat2 RESOLVE_BENEATH|NO_SYMLINKS, the final component no
+    /// symlink either) and fchown that inode. Returns the pin (caller
+    /// closes it).
+    fn ownInstanceDir(self: *Modules, name: []const u8, sub: []const u8, uid: u32, gid: u32) !i32 {
+        var b: [160]u8 = undefined;
+        const rel = std.fmt.bufPrintZ(&b, "instances/{s}/{s}", .{ name, sub }) catch return error.BadPath;
+        const r = fsx.openat2(self.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+        switch (linux.errno(r)) {
+            .SUCCESS => {},
+            .NOTDIR, .LOOP, .XDEV => return error.PathEscapes,
+            .NOENT => return error.FileNotFound,
+            else => return error.OpenFailed,
+        }
+        const fd: i32 = @intCast(r);
+        errdefer fsx.closeFd(fd);
+        if (linux.errno(linux.fchown(fd, uid, gid)) != .SUCCESS) return error.ChownFailed;
+        return fd;
+    }
+
     fn sandboxName(self: *Modules) []const u8 {
         if (self.settings.sandbox_user) |u| return u;
         return if (@hasField(config.Security, "sandbox_user")) self.cfg.security.sandbox_user else "pelican-sandbox";
@@ -1308,6 +1328,8 @@ pub const Modules = struct {
         // returns so the overlay mounts from the fds, never re-resolving paths.
         var lowers: []images.store.LowerLayer = &.{};
         defer images.store.closeLowers(lowers);
+        var own_pins: [3]i32 = .{ -1, -1, -1 };
+        defer for (own_pins) |fd| if (fd >= 0) fsx.closeFd(fd);
         switch (rung) {
             .full => {
                 const image = self.imageFor(a, image_in);
@@ -1345,7 +1367,18 @@ pub const Modules = struct {
                     };
                     spec.uid_map = .{ .outside = sb.uid };
                     spec.gid_map = .{ .outside = sb.gid };
-                    for ([_][]const u8{ ws, spec.rootfs.upper, spec.rootfs.work }) |pth| chownPath(pth, sb.uid, sb.gid);
+                    // Resolved beneath the trusted data dir (no symlinks),
+                    // fchown'ed by inode, and that same pin is what launch
+                    // binds and mounts. Any failure refuses the launch.
+                    for ([_][]const u8{ "workspace", "upper", "work" }, &own_pins) |sub, *pin| {
+                        pin.* = self.ownInstanceDir(name, sub, sb.uid, sb.gid) catch |e| {
+                            self.setLaunchDiag("isolation (full): instance dir {s}/{s}: cannot give it to the sandbox user: {s}", .{ name, sub, @errorName(e) });
+                            return e;
+                        };
+                    }
+                    spec.workspace_fd = own_pins[0];
+                    spec.rootfs.upper_fd = own_pins[1];
+                    spec.rootfs.work_fd = own_pins[2];
                 }
             },
             .light => {
@@ -1362,8 +1395,13 @@ pub const Modules = struct {
                 std.Io.Dir.cwd().createDirPath(self.io, tmp) catch {};
                 spec.tmp_dir = tmp;
                 if (spec.uid != 0) {
-                    chownPath(ws, spec.uid, spec.gid);
-                    chownPath(tmp, spec.uid, spec.gid);
+                    for ([_][]const u8{ "workspace", "tmp" }) |sub| {
+                        const fd = self.ownInstanceDir(name, sub, spec.uid, spec.gid) catch |e| {
+                            self.setLaunchDiag("isolation (light): instance dir {s}/{s}: cannot give it to the sandbox user: {s}", .{ name, sub, @errorName(e) });
+                            return e;
+                        };
+                        fsx.closeFd(fd);
+                    }
                 }
             },
             .limits_only => {},
@@ -3423,6 +3461,34 @@ test "i2: launch spec and owner persist across a restart; running instances not 
     try std.testing.expect(decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"cwd\":\"rel\"}") == null);
     // The record carries the host identity the instance runs as.
     try std.testing.expectEqual(HostIds{ .uid = linux.geteuid(), .gid = linux.getegid() }, m.host_ids.get("job").?);
+}
+
+test "instance dirs are given to the sandbox user by inode beneath the data dir; a symlink is refused" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const cwd = std.Io.Dir.cwd();
+    const inst = try std.fs.path.join(a, &.{ m.paths.data_dir, "instances", "own" });
+    try cwd.createDirPath(std.testing.io, try std.fs.path.join(a, &.{ inst, "upper" }));
+    const fd = try m.ownInstanceDir("own", "upper", 4243, 4244);
+    defer fsx.closeFd(fd);
+    try std.testing.expectEqual(@as(u32, 4243), (try fsx.fstat(fd)).uid);
+    // A symlinked component (to a host dir) is never chowned.
+    const victim = try std.fs.path.join(a, &.{ inst, "victim" });
+    try cwd.createDirPath(std.testing.io, victim);
+    var b1: [512]u8 = undefined;
+    var b2: [512]u8 = undefined;
+    const tz = try std.fmt.bufPrintZ(&b1, "{s}", .{victim});
+    const lz = try std.fmt.bufPrintZ(&b2, "{s}/work", .{inst});
+    try std.testing.expect(linux.errno(linux.symlink(tz, lz)) == .SUCCESS);
+    try std.testing.expectError(error.PathEscapes, m.ownInstanceDir("own", "work", 4243, 4244));
+    const vfd = try fsx.openDirNoFollow(victim);
+    defer fsx.closeFd(vfd);
+    try std.testing.expectEqual(@as(u32, 0), (try fsx.fstat(vfd)).uid);
+    try std.testing.expectError(error.FileNotFound, m.ownInstanceDir("own", "workspace", 4243, 4244));
 }
 
 test "restart: re-adoption needs a launch record with a nonzero host identity that every process matches" {

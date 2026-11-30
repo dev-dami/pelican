@@ -899,13 +899,37 @@ fn mapErr(diag: ?*root.Diag, what: []const u8, e: error{ OutOfMemory, InvalidSpe
     return e;
 }
 
-/// Pin each dir (no symlinks) with its device and inode; the fds land in
-/// `fds` (the caller closes them).
-fn dirPins(arena: std.mem.Allocator, diag: ?*root.Diag, paths: []const []const u8, fds: []fd_t) Error![]const LowerPin {
+/// A caller's pin of `path`: an open directory (>= 3) that the path still
+/// names (same device and inode).
+fn checkGivenPin(diag: ?*root.Diag, what: []const u8, path: []const u8, fd: fd_t) Error!void {
+    var st: linux.Statx = undefined;
+    const mask: linux.STATX = .{ .TYPE = true, .INO = true };
+    if (fd < 3 or !sys.ok(linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &st)) or !st.mask.INO or !linux.S.ISDIR(st.mode)) {
+        diagSet(diag, "isolation: {s} fd {d} for {s} is not an open directory (>= 3)", .{ what, fd, path });
+        return error.InvalidSpec;
+    }
+    const pfd = try pinPath(diag, what, path);
+    defer sys.close(pfd);
+    if (!sys.sameFile(pfd, fd)) {
+        diagSet(diag, "isolation: {s} {s} no longer names its pinned dir (replaced since it was opened)", .{ what, path });
+        return error.InvalidSpec;
+    }
+}
+
+/// Pin each dir (no symlinks) with its device and inode, or take the
+/// caller's pin (`given`, checked); fds launch opened land in `fds` (the
+/// caller closes them).
+fn dirPins(arena: std.mem.Allocator, diag: ?*root.Diag, paths: []const []const u8, given: []const ?fd_t, fds: []fd_t) Error![]const LowerPin {
     const out = try arena.alloc(LowerPin, paths.len);
-    for (paths, out, 0..) |path, *lp, i| {
-        const fd = try pinPath(diag, "rootfs dir", path);
-        fds[i] = fd;
+    for (paths, out, given, 0..) |path, *lp, g, i| {
+        const fd = if (g) |gfd| blk: {
+            try checkGivenPin(diag, "rootfs dir", path, gfd);
+            break :blk gfd;
+        } else blk: {
+            const f = try pinPath(diag, "rootfs dir", path);
+            fds[i] = f;
+            break :blk f;
+        };
         var st: linux.Statx = undefined;
         if (!sys.ok(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st)) or !st.mask.INO) {
             diagSet(diag, "isolation: stat rootfs dir {s} failed", .{path});
@@ -1508,17 +1532,22 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             diagSet(spec.diag, "isolation: mkdir {s}: {s}", .{ merged, @tagName(sys.errnoOf(mrc)) });
             return error.InvalidSpec;
         }
-        plan.dir_pins = try dirPins(arena, spec.diag, &.{ spec.rootfs.upper, spec.rootfs.work, merged }, &dir_fds);
+        plan.dir_pins = try dirPins(arena, spec.diag, &.{ spec.rootfs.upper, spec.rootfs.work, merged }, &.{ spec.rootfs.upper_fd, spec.rootfs.work_fd, null }, &dir_fds);
         opt_rf.upper = try std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{plan.dir_pins[0].fd});
         opt_rf.work = try std.fmt.allocPrint(arena, "/proc/self/fd/{d}", .{plan.dir_pins[1].fd});
         plan.overlay = try overlayOptions(arena, opt_rf, false);
         plan.overlay_ux = try overlayOptions(arena, opt_rf, true);
         plan.merged_fd = plan.dir_pins[2].fd;
         if (spec.workspace) |ws| {
-            ws_pin = try pinPath(spec.diag, "workspace", ws);
-            plan.ws_pin = ws_pin;
+            if (spec.workspace_fd) |g| {
+                try checkGivenPin(spec.diag, "workspace", ws, g);
+                plan.ws_pin = g;
+            } else {
+                ws_pin = try pinPath(spec.diag, "workspace", ws);
+                plan.ws_pin = ws_pin;
+            }
             plan.workspace = try arena.dupeZ(u8, ws);
-            try checkRunDir(spec.diag, spec.run_dir, &.{.{ .path = plan.workspace.?, .kind = .rw, .fd = ws_pin }});
+            try checkRunDir(spec.diag, spec.run_dir, &.{.{ .path = plan.workspace.?, .kind = .rw, .fd = plan.ws_pin }});
         }
         plan.lo_up = spec.namespaces.net;
         plan.userns = spec.namespaces.user;
@@ -2055,6 +2084,32 @@ test "rung full as root without a sandbox map is refused, never host root (real,
     spec.namespaces.user = false;
     try testing.expectError(error.InvalidSpec, launch(a, spec));
     try testing.expect(std.mem.indexOf(u8, d.message(), "needs a user namespace") != null);
+    // A caller pin (the fd it fchown'ed) that the path no longer names is
+    // refused; the right one is used.
+    spec.namespaces.user = true;
+    spec.gid_map = test_map;
+    spec.argv = &.{ "/bin/busybox", "true" };
+    spec.workspace = try j(a, &.{ base, "ws" });
+    const wrong = switch (sys.pinDir(try a.dupeZ(u8, try j(a, &.{ base, "low" })))) {
+        .fd => |f| f,
+        .err => return error.SkipZigTest,
+    };
+    defer sys.close(wrong);
+    spec.rootfs.upper_fd = wrong;
+    try testing.expectError(error.InvalidSpec, launch(a, spec));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "no longer names its pinned dir") != null);
+    const up = switch (sys.pinDir(try a.dupeZ(u8, spec.rootfs.upper))) {
+        .fd => |f| f,
+        .err => return error.SkipZigTest,
+    };
+    defer sys.close(up);
+    spec.rootfs.upper_fd = up;
+    const c = launch(a, spec) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    defer root.release(c);
+    try testing.expectEqual(@as(u32, 0), try root.wait(c));
 }
 
 fn tmpDir(a: std.mem.Allocator, tag: []const u8) ![:0]const u8 {
