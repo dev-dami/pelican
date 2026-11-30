@@ -1,8 +1,15 @@
 # Installing Pelican Core
 
-Pelican Core is one static binary (about 150 KiB) plus a config file and a
-systemd unit. A release tarball unpacks to under 200 KiB. It has no runtime
-dependencies: no Docker, no libc, no package manager.
+Pelican Core is one static binary plus a config file and a systemd unit. It
+has no runtime dependencies: no Docker, no libc, no package manager.
+Measured on x86_64 (`zig build -Doptimize=ReleaseSmall`, version
+`0.1.0-dev`):
+
+| What | Size |
+| --- | --- |
+| `pelican` binary (static, musl, stripped) | 1,100,880 bytes, about 1.05 MiB |
+| release tree from `scripts/stage.sh` | 1,154,054 bytes (`du -sb`), about 1.1 MiB |
+| that tree as a `.tar.gz` | 537,675 bytes, about 525 KiB |
 
 Needs Linux with cgroup v2, on x86_64 or aarch64. The minimum kernel version
 is not settled yet. Tested on Ubuntu 24.04 (kernel 6.8).
@@ -48,6 +55,9 @@ sh "$DIR/$NAME/install.sh" --start
 rm -rf "$DIR"
 ```
 
+Deleting the download is safe: the installer keeps a copy of itself for
+`--uninstall` (see [Uninstall](#uninstall)).
+
 `sha256sums` gives integrity only as far as you trust the release server: it
 proves the tarball matches the list from the same server, not who published
 it. Get the checksums over a channel you trust if you can. Signed releases
@@ -57,8 +67,25 @@ From a source tree, build first and run the installer from `packaging/`:
 
 ```sh
 zig build -Doptimize=ReleaseSmall
-sudo sh packaging/install.sh            # or without sudo for rootless
+sudo sh packaging/install.sh --start    # or without sudo for rootless
 ```
+
+Without `--start` the service is installed but not running, and
+`pelican status` below has no daemon to answer; start it later with
+`systemctl enable --now pelican` (`--user` for rootless).
+
+### First run
+
+Run these as the daemon's user: root for a system install, yourself for a
+rootless one (add `~/.local/bin` to your `PATH`, or use the full path).
+
+```sh
+pelican --help      # every command
+pelican doctor      # host checks and the isolation rung you get; passes with the daemon running
+pelican status      # the daemon answers on its socket
+```
+
+The README has a longer [quick start](../README.md#quick-start).
 
 The installer is idempotent. Run it again to upgrade. It never overwrites a
 `pelican.toml` that already exists. When an upgrade replaces the binary with a
@@ -157,8 +184,13 @@ the installer refuses those when it writes a unit (`--no-systemd` still works).
                    files stay staged but systemctl runs for this one unit
 --binary PATH      install this binary instead of the bundled one
 --apparmor-userns  root only, opt-in; see "Rootless on Ubuntu" below
---uninstall        remove what was installed; keeps data and an edited config
---purge            with --uninstall: also remove data, config and the group
+--uninstall        remove what was installed; keeps data, an edited config
+                   and the kept copy of install.sh
+--purge            with --uninstall: also remove config, the group, the kept
+                   copy of install.sh, what the daemon left in its run dir,
+                   and the data dir if the installer created it
+--purge-data       --purge, and remove the data dir even if the installer did
+                   not create it (all instances, images and checkpoints)
 ```
 
 The installer looks up every tool (`id`, `getent`, `useradd`, `systemctl`,
@@ -170,10 +202,59 @@ temp dirs.
 
 ## Uninstall
 
+The installer keeps a copy of itself, so uninstalling needs no release tree:
+`/usr/local/share/pelican/install.sh` for a root install, and
+`$XDG_DATA_HOME/pelican/install.sh` (`~/.local/share/pelican/install.sh`)
+for a rootless one. The copy is listed in the install record like every other
+file it installs.
+
 ```sh
-sudo sh install.sh --uninstall           # keeps /var/lib/pelican and an edited config
-sudo sh install.sh --uninstall --purge   # removes everything, including the data
+# root install
+sudo sh /usr/local/share/pelican/install.sh --uninstall           # keeps /var/lib/pelican, an edited config and the copy
+sudo sh /usr/local/share/pelican/install.sh --uninstall --purge   # also removes the data dir it created, run-dir leftovers and the copy
+sudo sh /usr/local/share/pelican/install.sh --uninstall --purge-data   # also a data dir that existed before the install
+
+# rootless install
+sh "${XDG_DATA_HOME:-$HOME/.local/share}/pelican/install.sh" --uninstall
+sh "${XDG_DATA_HOME:-$HOME/.local/share}/pelican/install.sh" --uninstall --purge
 ```
+
+Running `install.sh` from a release tree or `packaging/` works the same way.
+For a staged install, pass the same `--prefix` again; the copy is then under
+the prefix (`<prefix>/usr/local/share/pelican/install.sh` as root).
+
+A plain `--uninstall` keeps the copy next to the data and the record, so you
+can `--purge` later. `--purge` removes it last.
+
+`--purge` also removes what the daemon leaves behind, which no record lists:
+`pelican.toml.lock` in the config dir, and `pelican.pid`, `pelican.sock`,
+`payloads/` and finally `pelican.lock` in the run dir; then the run dir itself
+if it is empty. The run dir is the one the installer resolved at install
+time and wrote to the record (`rundir` line): `/run/pelican` for root,
+`$XDG_RUNTIME_DIR/pelican` (or `/tmp/pelican-<uid>` when `XDG_RUNTIME_DIR` is
+not a directory you own) for a rootless install, and `<prefix>/run/pelican`
+for a staged one. `--uninstall` never recomputes it from the caller's
+environment; a re-install that would resolve a different run dir is refused.
+A staged `--runtime-unit` install runs its daemon under systemd with the live
+`/run/pelican`, which a real install shares, so `--purge` refuses it: use
+`--uninstall` and remove the prefix by hand.
+
+After stopping the service and before removing anything, `--purge` takes the
+daemon's own lock: it opens `<run dir>/pelican.lock` (creating the run dir if
+needed) and holds `flock` on it while it removes the data dir and the run-dir files. A
+daemon that starts meanwhile finds the lock taken and exits. The checks
+guard against mistakes and stale state, not against another root process
+changing these paths during the purge: don't run two purges at once. If a daemon
+already holds it, the purge stops before removing anything, keeps the record
+and the copy of `install.sh`, and exits non-zero: stop the daemon and re-run.
+The run dir must pass the trusted-path check and have no mount point at or
+below it (the same `/proc/self/mountinfo` check as the data dir); otherwise
+the purge stops before removing anything.
+
+Every removal is checked: the installer says "removed" only once the path is
+gone. If one fails, it warns, keeps the data dir with the record and the copy
+of `install.sh` (and keeps any recorded file it could not remove in the
+record), and exits non-zero, so a re-run can finish.
 
 The installer writes what it created to `<data dir>/.install-state` and removes
 only those files and directories. It reads the record once, into a private
@@ -186,7 +267,20 @@ before the install are never removed. `--purge` removes the data dir only if
 the install created it and neither it nor anything below it is a mount point,
 bind mounts included (checked in `/proc/self/mountinfo`; if that cannot be
 read, it refuses). That check runs before anything is stopped or removed, so a
-refused purge leaves the install as it was. With no record, `--uninstall` lists the files it would
+refused purge leaves the install as it was.
+
+Whether the install created the data dir is decided at install time: only
+when the installer itself made the directory does the record get a
+`data_created <device>:<inode>` line, and `--purge` deletes the data dir
+recursively only while that line matches the directory that is there now. A
+data dir that already existed (the installer says so when it installs), a
+record from an older installer, or a record whose claim does not match is
+kept by `--purge`, together with the record and the kept copy of
+`install.sh`; run `--uninstall --purge-data` to remove it anyway. A plain
+`dir` line in the record never allows more than `rmdir` of an empty
+directory.
+
+With no record, `--uninstall` lists the files it would
 remove and needs `--force`.
 
 `--uninstall` removes the `pelican-sandbox` user only if the record says this
@@ -214,10 +308,13 @@ Pelican picks the strongest isolation the host allows when the daemon starts.
 
 Ubuntu 23.10 and later set `kernel.apparmor_restrict_unprivileged_userns=1`.
 Rootless instances then get `light`. A root install can opt in to `full` for
-rootless users:
+rootless users. Run this from the unpacked release tree (or `packaging/` in
+a built source tree), because it installs: it needs `bin/pelican` next to
+the script, which the kept copy in `/usr/local/share/pelican` does not have.
 
 ```sh
-sudo sh install.sh --apparmor-userns
+cd pelican-<VER>-<arch>-linux       # the unpacked release tree; keep it for this step
+sudo sh ./install.sh --apparmor-userns
 ```
 
 This adds `/etc/apparmor.d/pelican`, which lets the pelican binary create

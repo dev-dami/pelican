@@ -48,24 +48,38 @@ Options:
                      users get the full isolation rung (see the note it prints)
   --uninstall        remove only what <data dir>/.install-state records; keeps
                      data and a config you edited
-  --purge            with --uninstall: also remove the data dir, config and
-                     pelican group, if this script created them (the
+  --purge            with --uninstall: also remove the config and pelican
+                     group, if this script created them; the data dir, only
+                     if the record shows this script created that very
+                     directory (else it is kept); the kept copy of this
+                     script; and what the daemon leaves in its run dir
+                     (pelican.lock, .pid, .sock, payloads/). It holds the
+                     daemon's lock while it removes, and stops before
+                     removing anything if a daemon holds it. (The
                      pelican-sandbox user goes with any --uninstall, again
-                     only if this script created it)
+                     only if this script created it.)
+  --purge-data       --purge, and remove the data dir even if this script did
+                     not create it (all instances, images and checkpoints)
   --force            with --uninstall and no install record: remove the
                      known files anyway (it lists them first without --force)
   -h, --help         show this help
 
 Root:  /usr/local/bin/pelican, /etc/pelican/pelican.toml, /var/lib/pelican,
        /etc/systemd/system/pelican.service, group 'pelican',
-       user 'pelican-sandbox' (system, nologin, no home)
+       user 'pelican-sandbox' (system, nologin, no home),
+       /usr/local/share/pelican/install.sh (this script, for --uninstall)
 User:  ~/.local/bin/pelican, $XDG_CONFIG_HOME/pelican/pelican.toml,
-       $XDG_DATA_HOME/pelican, ~/.config/systemd/user/pelican.service
+       $XDG_DATA_HOME/pelican, ~/.config/systemd/user/pelican.service,
+       $XDG_DATA_HOME/pelican/install.sh (this script, for --uninstall)
+
+Uninstall later from the kept copy:
+  sudo sh /usr/local/share/pelican/install.sh --uninstall [--purge | --purge-data]
+  sh "${XDG_DATA_HOME:-$HOME/.local/share}/pelican/install.sh" --uninstall [--purge]
 EOF
 }
 
 # ---- arguments ----
-PREFIX= SRC_BIN= START=0 SYSTEMD=1 APPARMOR=0 UNINSTALL=0 PURGE=0 FORCE=0
+PREFIX= SRC_BIN= START=0 SYSTEMD=1 APPARMOR=0 UNINSTALL=0 PURGE=0 PURGE_DATA=0 FORCE=0
 UNIT_NAME=pelican RUNTIME_UNIT=0
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -81,13 +95,14 @@ while [ $# -gt 0 ]; do
 	--apparmor-userns) APPARMOR=1 ;;
 	--uninstall) UNINSTALL=1 ;;
 	--purge) PURGE=1 ;;
+	--purge-data) PURGE=1 PURGE_DATA=1 ;;
 	--force) FORCE=1 ;;
 	-h | --help) usage; exit 0 ;;
 	*) printf '%s: error: unknown option %s\n\n' "$PROG" "$1" >&2; usage >&2; exit 64 ;;
 	esac
 	shift
 done
-[ "$PURGE" = 0 ] || [ "$UNINSTALL" = 1 ] || { echo "$PROG: error: --purge needs --uninstall" >&2; exit 64; }
+[ "$PURGE" = 0 ] || [ "$UNINSTALL" = 1 ] || { echo "$PROG: error: --purge and --purge-data need --uninstall" >&2; exit 64; }
 
 if [ "$(id -u)" = 0 ]; then MODE=root; else MODE=user; fi
 if [ "$APPARMOR" = 1 ] && [ "$MODE" != root ]; then
@@ -133,6 +148,10 @@ if [ "$MODE" = root ]; then
 	if [ "$RUNTIME_UNIT" = 1 ]; then UNITDIR=/run/systemd/system; fi
 	UNIT_SRC=pelican.service
 	AAFILE=$PREFIX/etc/apparmor.d/pelican
+	SHAREDIR=$PREFIX/usr/local/share/pelican
+	# The daemon's run dir. A --runtime-unit runs the staged binary under
+	# systemd with no PELICAN_RUN_DIR, so it uses the live /run/pelican.
+	if [ "$STAGED" = 1 ] && [ "$RUNTIME_UNIT" = 0 ]; then RUNDIR=$PREFIX/run/pelican; else RUNDIR=/run/pelican; fi
 else
 	[ -n "${HOME:-}" ] || die "HOME is not set"
 	case "$HOME" in /*) ;; *) die "HOME must be an absolute path" ;; esac
@@ -148,18 +167,30 @@ else
 	UNITDIR=$cfg/systemd/user
 	UNIT_SRC=pelican-user.service
 	AAFILE=
+	SHAREDIR=$DATADIR
+	# The daemon's run dir (src/platform/paths.zig): $XDG_RUNTIME_DIR/pelican
+	# when that is a directory we own, else /tmp/pelican-<uid>.
+	if [ "$STAGED" = 1 ]; then
+		RUNDIR=$PREFIX/run/pelican
+	elif [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ "$(stat -c %u "$XDG_RUNTIME_DIR")" = "$(id -u)" ]; then
+		RUNDIR=${XDG_RUNTIME_DIR%/}/pelican
+	else
+		RUNDIR=/tmp/pelican-$(id -u)
+	fi
 fi
 BIN=$BINDIR/pelican
 CONF=$CONFDIR/pelican.toml
 UNIT=$UNITDIR/$UNIT_NAME.service
 SVC=$UNIT_NAME.service
 STATE=$DATADIR/.install-state
+# A copy of this script, kept so --uninstall works without the release tree.
+SELF=$SHAREDIR/install.sh
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 NL='
 '
-for p in "$BIN" "$CONF" "$UNIT" "$DATADIR"; do
+for p in "$BIN" "$CONF" "$UNIT" "$DATADIR" "$SELF" "$RUNDIR"; do
 	case "$p" in *"$NL"*) die "install paths must not contain a newline" ;; esac
 	case "$p" in /*) ;; *) die "install path is not absolute: $p (check HOME and XDG_*_HOME)" ;; esac
 	case "$p/" in */../* | */./* | *//*) die "install path has . or .. or // in it: $p" ;; esac
@@ -274,14 +305,16 @@ load_state() {
 	# that line, which then holds a control character.
 	# Paths reach awk through ENVIRON: awk -v would turn backslashes in them
 	# into escape sequences.
-	if ! { cat "$snap"; printf '\001end\n'; } | KNOWN="$BINDIR$NL$CONFDIR$NL$DATADIR$NL$UNITDIR${AAFILE:+$NL$(dirname "$AAFILE")}" \
-		P_BIN="$BIN" P_CONF="$CONF" P_UNIT="$UNIT" P_AA="$AAFILE" \
-		P_STAGED="$STAGED" P_PREFIX="$PREFIX" P_MODE="$MODE" \
+	if ! { cat "$snap"; printf '\001end\n'; } | KNOWN="$BINDIR$NL$CONFDIR$NL$DATADIR$NL$UNITDIR$NL$SHAREDIR${AAFILE:+$NL$(dirname "$AAFILE")}" \
+		P_BIN="$BIN" P_CONF="$CONF" P_UNIT="$UNIT" P_AA="$AAFILE" P_SELF="$SELF" \
+		P_STAGED="$STAGED" P_PREFIX="$PREFIX" P_MODE="$MODE" P_UID="$MYUID" \
 		P_HOME="${HOME:-}" P_CFG="${cfg:-}" P_DAT="${dat:-}" awk '
 		BEGIN {
 			bin = ENVIRON["P_BIN"]; conf = ENVIRON["P_CONF"]; unit = ENVIRON["P_UNIT"]; aa = ENVIRON["P_AA"]
+			self = ENVIRON["P_SELF"]
 			staged = ENVIRON["P_STAGED"]; prefix = ENVIRON["P_PREFIX"]; mode = ENVIRON["P_MODE"]
 			home = ENVIRON["P_HOME"]; cfg = ENVIRON["P_CFG"]; dat = ENVIRON["P_DAT"]
+			uid = ENVIRON["P_UID"]
 		}
 		function bad(why) { printf "refusing install record: line %d: %s\n", NR, why > "/dev/stderr"; failed = 1; exit 1 }
 		function under(p, d) { return d != "" && substr(p "/", 1, length(d) + 1) == d "/" }
@@ -304,8 +337,21 @@ load_state() {
 			if (key == "file" || key == "dir") {
 				if (val !~ /^\//) bad("not an absolute path: " val)
 				if ((val "/") ~ /\/\.\.?\// || val ~ /\/\// || val ~ /\/$/) bad(". or .. or // in " val)
-				if (key == "file" && val != bin && val != conf && val != unit && (aa == "" || val != aa)) bad("unexpected file " val)
+				if (key == "file" && val != bin && val != conf && val != unit && val != self && (aa == "" || val != aa)) bad("unexpected file " val)
 				if (key == "dir" && !okdir(val)) bad("unexpected directory " val)
+			} else if (key == "rundir") {
+				# The run dir the daemon resolved at install time: one line, and
+				# only a path this script could have recorded.
+				if (nrun++) bad("more than one rundir line")
+				if (val !~ /^\// || (val "/") ~ /\/\.\.?\// || val ~ /\/\// || val ~ /\/$/) bad("bad rundir " val)
+				if (staged == 1) { if (val != prefix "/run/pelican" && !(mode == "root" && val == "/run/pelican")) bad("unexpected rundir " val) }
+				else if (mode == "root") { if (val != "/run/pelican") bad("unexpected rundir " val) }
+				else if (val != "/tmp/pelican-" uid && val !~ /^\/.+\/pelican$/) bad("unexpected rundir " val)
+			} else if (key == "data_created") {
+				# device:inode of the data dir, recorded only when this script
+				# created it: the one thing that lets --purge rm -rf it.
+				if (ndata++) bad("more than one data_created line")
+				if (val !~ /^[0-9]+:[0-9]+$/ || length(val) > 41) bad("bad data_created " val)
 			} else if (key == "config_sum") {
 				if (val !~ /^[0-9]+-[0-9]+$/) bad("bad config_sum " val)
 			} else if (key == "group_created" || key == "sandbox_user_created") {
@@ -366,7 +412,7 @@ $PROG:   in that code have led to local privilege escalation. Install this only
 $PROG:   if you trust the users of this machine or need rootless 'full'
 $PROG:   isolation; a root daemon does not need it. To limit who can use it:
 $PROG:     chgrp pelican $BIN && chmod 0750 $BIN
-$PROG:   Remove it with: sh install.sh --uninstall (or delete the file and run
+$PROG:   Remove it with: sh $SELF --uninstall (or delete the file and run
 $PROG:   apparmor_parser -R).
 $PROG: Only $BIN is covered. A rootless install's own copy in
 $PROG:   ~/.local/bin gets no exception; rootless users must run $BIN.
@@ -399,15 +445,39 @@ UNIT_TMP=$WORK/unit
 
 # ---- uninstall ----
 RC=0
+# Every removal goes through rm_path, which checks rm's status and that the
+# path is really gone before it says "removed". A failure warns, sets RC=1
+# and FAILED=1 (the uninstall then keeps the record so a re-run can finish)
+# and returns 1. Nothing here runs in a subshell or as an `if` condition, so
+# no failure is lost to set -e being off.
+FAILED=0 KEEPFILES=
+if rm --help 2>&1 | grep -q one-file-system; then RM_ONEFS=1; else RM_ONEFS=0; fi
+rm_path() { # rm_path PATH [-r]
+	_rc=0
+	if [ "${2:-}" = -r ] && [ "$RM_ONEFS" = 1 ]; then
+		rm -rf --one-file-system -- "$1" || _rc=$?
+	elif [ "${2:-}" = -r ]; then
+		rm -rf -- "$1" || _rc=$?
+	else
+		rm -f -- "$1" || _rc=$?
+	fi
+	if [ "$_rc" = 0 ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then
+		say "removed $1"
+		return 0
+	fi
+	warn "could not remove $1 (rm exited $_rc)"
+	RC=1 FAILED=1
+	return 1
+}
 # rm_recorded FILE: remove a file the record says we installed, after checking
-# the chain above it, and only while it is still a regular file.
+# the chain above it, and only while it is still a regular file. One that
+# cannot be removed stays in the record.
 rm_recorded() {
 	trusted_chain "$(dirname "$1")"
 	if [ -L "$1" ]; then
 		warn "not removing $1: it is now a symbolic link"
 	elif [ -f "$1" ]; then
-		rm -f "$1"
-		say "removed $1"
+		rm_path "$1" || KEEPFILES="$KEEPFILES$1$NL"
 	elif [ -e "$1" ]; then
 		warn "not removing $1: it is not a regular file"
 	fi
@@ -444,21 +514,114 @@ purge_check() {
 	[ -d "$DATADIR" ] || die "refusing to purge $DATADIR: not a directory"
 	trusted_chain "$DATADIR"
 	[ "${DATADIR##*/}" = pelican ] || die "refusing to purge $DATADIR: not a pelican data dir"
-	if mnt=$(mounts_at_or_below "$DATADIR"); then :; else
-		die "refusing to purge $DATADIR: cannot read /proc/self/mountinfo to rule out mount points"
-	fi
-	[ -z "$mnt" ] || die "refusing to purge $DATADIR: mount point at or below it: $(printf '%s' "$mnt" | tr '\n' ' ')"
+	no_mounts "$DATADIR"
 }
-# purge_data: rm -rf the data dir after purge_check passes again.
+# no_mounts DIR: die unless /proc/self/mountinfo is readable and lists no
+# mount point at DIR or below it (fail closed).
+no_mounts() {
+	if mnt=$(mounts_at_or_below "$1"); then :; else
+		die "refusing to purge $1: cannot read /proc/self/mountinfo to rule out mount points"
+	fi
+	[ -z "$mnt" ] || die "refusing to purge $1: mount point at or below it: $(printf '%s' "$mnt" | tr '\n' ' ')"
+}
+# purge_data: rm -rf the data dir after purge_check passes again. Returns 1
+# if anything of it is left.
 purge_data() {
 	purge_check
 	[ -e "$DATADIR" ] || return 0
-	if rm --help 2>&1 | grep -q one-file-system; then
-		rm -rf --one-file-system "$DATADIR"
-	else
-		rm -rf "$DATADIR"
+	rm_path "$DATADIR" -r
+}
+
+# The daemon lock. --purge takes the very lock the daemon takes at startup
+# (src/daemon/rundir.zig: flock LOCK_EX|LOCK_NB on <run dir>/pelican.lock,
+# opened O_CREAT|O_NOFOLLOW) and holds it on fd 9 from before the first
+# removal until after the last, data dir included. A daemon that starts in
+# between finds the lock taken and exits; one already running makes the
+# whole purge stop before anything is removed.
+LOCKED=0 LOCK_ID=
+run_dir_check() {
+	command -v flock >/dev/null 2>&1 || die "flock not found: --purge cannot hold the daemon lock while it removes files"
+	trusted_chain "$RUNDIR"
+	[ -e "$RUNDIR" ] || [ -L "$RUNDIR" ] || return 0
+	[ ! -L "$RUNDIR" ] || die "refusing run dir $RUNDIR: it is a symbolic link"
+	[ -d "$RUNDIR" ] || die "refusing run dir $RUNDIR: not a directory"
+	trusted_chain "$RUNDIR"
+	# payloads/ or anything else in the run dir may be a bind mount.
+	no_mounts "$RUNDIR"
+	[ ! -L "$RUNDIR/pelican.lock" ] || die "refusing run dir $RUNDIR: pelican.lock is a symbolic link"
+	if [ -e "$RUNDIR/pelican.lock" ] && [ ! -f "$RUNDIR/pelican.lock" ]; then
+		die "refusing run dir $RUNDIR: pelican.lock is not a regular file"
 	fi
-	say "removed $DATADIR"
+}
+take_lock() {
+	run_dir_check
+	# A missing run dir is created (and removed again at the end), so a
+	# daemon starting now meets our lock instead of making its own.
+	if [ ! -e "$RUNDIR" ]; then
+		mkd "$RUNDIR"
+		chmod 0700 "$RUNDIR"
+		run_dir_check
+	fi
+	_l=$RUNDIR/pelican.lock
+	_um=$(umask)
+	umask 077
+	exec 9<>"$_l"
+	umask "$_um"
+	LOCK_ID=$(stat -L -c %d:%i /proc/self/fd/9) || die "cannot stat the lock on fd 9"
+	[ ! -L "$_l" ] && [ "$(stat -c %d:%i "$_l")" = "$LOCK_ID" ] || die "$_l changed while it was opened; nothing was removed"
+	if ! flock -n 9; then
+		die "a daemon still holds $_l: stop it and re-run --uninstall --purge. The purge stopped before removing anything; the install record and $SELF are kept"
+	fi
+	LOCKED=1
+}
+# release_lock: unlink pelican.lock (still the inode we hold), close fd 9,
+# and rmdir the run dir, and any parent take_lock made, if empty.
+release_lock() {
+	[ "$LOCKED" = 1 ] || return 0
+	_l=$RUNDIR/pelican.lock
+	trusted_chain "$RUNDIR"
+	if [ -f "$_l" ] && [ ! -L "$_l" ] && [ "$(stat -c %d:%i "$_l")" = "$LOCK_ID" ]; then
+		rm_path "$_l" || :
+	fi
+	exec 9>&-
+	LOCKED=0
+	if rmdir "$RUNDIR" 2>/dev/null; then say "removed $RUNDIR"; fi
+}
+
+# purge_runtime: what the daemon leaves behind, which no record lists:
+# CONFDIR/pelican.toml.lock, and in the run dir pelican.pid, pelican.sock and
+# payloads/ (pelican.lock goes last, in release_lock). Each path passes the
+# trusted-path check first; the caller holds the daemon lock. Runs in the
+# main shell: a failed check stops the uninstall (die), a failed removal sets
+# FAILED and the caller keeps the data dir and record.
+purge_runtime() {
+	trusted_chain "$CONFDIR"
+	_l=$CONFDIR/pelican.toml.lock
+	if [ -L "$_l" ]; then
+		warn "not removing $_l: it is a symbolic link"
+	elif [ -f "$_l" ]; then
+		rm_path "$_l" || :
+	fi
+	[ "$LOCKED" = 1 ] || die "internal error: run dir cleanup without the daemon lock"
+	# Checked again (chain, type, no mount point at or below) right before
+	# the removals.
+	run_dir_check
+	for _f in pelican.sock pelican.pid; do
+		_p=$RUNDIR/$_f
+		if [ -L "$_p" ]; then
+			warn "not removing $_p: it is a symbolic link"
+		elif [ -f "$_p" ] || [ -S "$_p" ]; then
+			rm_path "$_p" || :
+		fi
+	done
+	_p=$RUNDIR/payloads
+	if [ -L "$_p" ]; then
+		warn "not removing $_p: it is a symbolic link"
+	elif [ -d "$_p" ]; then
+		trusted_dir "$_p"
+		no_mounts "$_p"
+		rm_path "$_p" -r || :
+	fi
 }
 
 # rm_dir DIR: rmdir a directory the record says we created, if still empty.
@@ -483,14 +646,17 @@ if [ "$UNINSTALL" = 1 ]; then
 		sandbox_created=$(state_get sandbox_user_created)
 		sandbox_uid=$(state_get sandbox_uid)
 		sandbox_gid=$(state_get sandbox_gid)
+		rec_rundir=$(state_get rundir)
+		data_created=$(state_get data_created)
 	else
 		# No record: remove only the known files, and only when told to.
 		files= dirs= config_sum= group_created= sandbox_created=
-		group_gid= sandbox_uid= sandbox_gid=
-		for f in "$BIN" "$UNIT" ${AAFILE:+"$AAFILE"}; do
+		group_gid= sandbox_uid= sandbox_gid= rec_rundir= data_created=
+		# Which run dir a daemon used is known only from the record.
+		[ "$PURGE" = 0 ] || die "no install record at $STATE: --purge cannot tell which run dir the daemon used; run --uninstall --force, then remove the data dir by hand"
+		for f in "$BIN" "$UNIT" "$SELF" ${AAFILE:+"$AAFILE"}; do
 			if [ -e "$f" ] || [ -L "$f" ]; then files="$files$f$NL"; fi
 		done
-		[ "$PURGE" = 1 ] && [ -d "$DATADIR" ] && dirs=$DATADIR
 		if [ "$FORCE" = 0 ]; then
 			say "no install record at $STATE; would remove:"
 			printf '%s\n%s\n' "$files" "$dirs" | awk 'NF { print "    " $0 }'
@@ -502,7 +668,7 @@ if [ "$UNINSTALL" = 1 ]; then
 	# Validate first: every recorded file's parent chain and leaf type is
 	# checked before anything acts on it (systemctl, apparmor_parser, the
 	# config checksum, rm), so a bad path stops the run with nothing done.
-	for f in "$BIN" "$UNIT" "$CONF" ${AAFILE:+"$AAFILE"}; do
+	for f in "$BIN" "$UNIT" "$CONF" "$SELF" ${AAFILE:+"$AAFILE"}; do
 		recorded "$f" || continue
 		trusted_chain "$(dirname "$f")"
 		if [ -L "$f" ]; then
@@ -512,8 +678,31 @@ if [ "$UNINSTALL" = 1 ]; then
 		fi
 	done
 	if [ "$PURGE" = 1 ]; then
+		# The run dir comes from the record, never from this caller's
+		# environment (XDG_RUNTIME_DIR may differ from the install's).
+		[ -n "$rec_rundir" ] || die "the install record names no run dir (an older installer wrote it), so --purge cannot tell which one the daemon used; re-run the installer once to update the record, or use --uninstall without --purge"
+		if [ "$STAGED" = 1 ]; then
+			case "$rec_rundir/" in
+			"$PREFIX"/*) ;;
+			*) die "the staged install's daemon (--runtime-unit) used the live run dir $rec_rundir, which a real install shares; --purge would clean it. Use --uninstall without --purge, then remove $PREFIX by hand" ;;
+			esac
+		fi
+		RUNDIR=$rec_rundir
+		run_dir_check
 		trusted_chain "$(dirname "$DATADIR")"
-		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then purge_check; fi
+		# The data dir goes recursively only with --purge-data, or when the
+		# record says this script created it and it is still that inode.
+		DATA_RM=0
+		if [ -d "$DATADIR" ] && [ ! -L "$DATADIR" ]; then
+			if [ "$PURGE_DATA" = 1 ]; then
+				DATA_RM=1
+			elif [ -n "$data_created" ] && [ "$(stat -c %d:%i "$DATADIR")" = "$data_created" ]; then
+				DATA_RM=1
+			fi
+		elif [ "$PURGE_DATA" = 1 ] && [ -L "$DATADIR" ]; then
+			purge_check
+		fi
+		if [ "$DATA_RM" = 1 ]; then purge_check; fi
 	fi
 
 	if [ "$LIVE" = 1 ] && recorded "$UNIT" && [ -f "$UNIT" ] && [ ! -L "$UNIT" ]; then
@@ -524,6 +713,8 @@ if [ "$UNINSTALL" = 1 ]; then
 			systemctl --user disable --now "$SVC" >/dev/null 2>&1 || warn "could not stop the $SVC user unit"
 		fi
 	fi
+	# From here to release_lock, --purge holds the daemon lock.
+	if [ "$PURGE" = 1 ]; then take_lock; fi
 	if [ -n "$AAFILE" ] && recorded "$AAFILE" && [ -f "$AAFILE" ] && [ ! -L "$AAFILE" ]; then
 		if [ "$STAGED" = 0 ] && command -v apparmor_parser >/dev/null 2>&1; then
 			# Unload only a loaded profile, and report a failed unload.
@@ -598,16 +789,26 @@ if [ "$UNINSTALL" = 1 ]; then
 	elif [ -e "$CONF" ]; then
 		say "kept $CONF (not installed by this script)"
 	fi
+	if [ "$PURGE" = 1 ]; then purge_runtime; fi
 	PURGED=0
 	if [ "$PURGE" = 1 ] && [ "$ACCT_FAIL" = 1 ]; then
 		warn "kept $DATADIR: it holds the install record, which still lists accounts to remove; re-run --uninstall --purge"
+	elif [ "$PURGE" = 1 ] && [ "$FAILED" = 1 ]; then
+		warn "kept $DATADIR: a removal above failed, and it holds the install record a re-run needs; fix that and re-run --uninstall --purge"
 	elif [ "$PURGE" = 1 ]; then
-		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then
-			purge_data
-			PURGED=1
+		if [ "$DATA_RM" = 1 ]; then
+			if purge_data; then PURGED=1; fi
 		elif [ -d "$DATADIR" ]; then
-			say "kept $DATADIR (not created by this script)"
+			say "kept $DATADIR: the install record does not show this script created it; --purge-data removes it"
 		fi
+	fi
+	# The kept copy of this script stays while a record does, so a later
+	# --uninstall --purge can run from it; otherwise it goes too.
+	self_kept=0
+	if [ "$PURGED" = 0 ] && [ -d "$DATADIR" ] && [ -n "$PARSED" ] && recorded "$SELF" && [ -f "$SELF" ] && [ ! -L "$SELF" ]; then
+		self_kept=1
+	elif recorded "$SELF"; then
+		rm_recorded "$SELF"
 	fi
 	if [ "$PURGED" = 0 ] && [ -d "$DATADIR" ] && [ -n "$PARSED" ]; then
 		# Rewrite the record to what is left, so a later uninstall never
@@ -618,6 +819,14 @@ if [ "$UNINSTALL" = 1 ]; then
 				if [ -n "$d" ] && [ -d "$d" ]; then printf 'dir %s\n' "$d"; fi
 			done
 			if [ "$conf_kept" = 1 ]; then printf 'file %s\nconfig_sum %s\n' "$CONF" "$config_sum"; fi
+			# Recorded files that could not be removed stay recorded.
+			printf '%s' "$KEEPFILES" | while IFS= read -r f; do
+				if [ -n "$f" ] && [ "$f" != "$SELF" ] && { [ "$f" != "$CONF" ] || [ "$conf_kept" = 0 ]; }; then printf 'file %s\n' "$f"; fi
+				if [ "$f" = "$CONF" ] && [ "$conf_kept" = 0 ] && [ -n "$config_sum" ]; then printf 'config_sum %s\n' "$config_sum"; fi
+			done
+			if [ -n "$rec_rundir" ]; then printf 'rundir %s\n' "$rec_rundir"; fi
+			if [ -n "$data_created" ]; then printf 'data_created %s\n' "$data_created"; fi
+			if [ "$self_kept" = 1 ]; then printf 'file %s\n' "$SELF"; fi
 			if [ "$group_created" = 1 ]; then
 				printf 'group_created 1\n'
 				if [ -n "$group_gid" ]; then printf 'group_gid %s\n' "$group_gid"; fi
@@ -629,10 +838,12 @@ if [ "$UNINSTALL" = 1 ]; then
 		} >"$WORK/state"
 		put "$WORK/state" "$STATE" 0644
 		[ "$PURGE" = 1 ] || say "kept data in $DATADIR (--purge removes it)"
+		[ "$self_kept" = 0 ] || say "kept $SELF; remove the rest later with: sh $SELF ${PREFIX:+--prefix $PREFIX }--uninstall --purge"
 	fi
-	# Remove only directories this script recorded creating, deepest first,
-	# and only if empty.
-	printf '%s\n' "$dirs" | awk 'NF { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- >"$WORK/dirs"
+	release_lock
+	# Remove only directories this script recorded creating (or take_lock
+	# just made), deepest first, and only if empty.
+	printf '%s\n%s\n' "$dirs" "$NEWDIRS" | awk 'NF && !seen[$0]++ { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- >"$WORK/dirs"
 	while IFS= read -r d; do rm_dir "$d"; done <"$WORK/dirs"
 	if [ "$RC" = 0 ]; then say "uninstalled"; else warn "uninstalled, with the errors above"; fi
 	exit "$RC"
@@ -671,6 +882,15 @@ GROUP_GID=$(state_get group_gid)
 SANDBOX_CREATED=$(state_get sandbox_user_created)
 SANDBOX_UID=$(state_get sandbox_uid)
 SANDBOX_GID=$(state_get sandbox_gid)
+# The record names the one run dir --uninstall --purge cleans. A rootless run
+# dir follows XDG_RUNTIME_DIR, so a re-install from another environment
+# would leave two candidates: refuse instead of guessing.
+OLD_RUNDIR=$(state_get rundir)
+OLD_DATA_CREATED=$(state_get data_created)
+DATA_CREATED=$OLD_DATA_CREATED
+if [ -n "$OLD_RUNDIR" ] && [ "$OLD_RUNDIR" != "$RUNDIR" ]; then
+	die "the install record says the daemon's run dir is $OLD_RUNDIR, but this run resolves $RUNDIR (XDG_RUNTIME_DIR or --runtime-unit differs); re-run with the same environment and flags, or uninstall first"
+fi
 
 # Record what we did, for --uninstall. Written right after an account is
 # created (so a failure later in the run never orphans it) and at the end.
@@ -683,6 +903,8 @@ state_body() {
 	done >"$WORK/oldfiles"
 	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
 	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
+	printf 'rundir %s\n' "$RUNDIR"
+	if [ -n "$DATA_CREATED" ]; then printf 'data_created %s\n' "$DATA_CREATED"; fi
 	if [ "$GROUP_CREATED" = 1 ] && [ -n "$GROUP_GID" ]; then printf 'group_created 1\ngroup_gid %s\n' "$GROUP_GID"; fi
 	if [ "$SANDBOX_CREATED" = 1 ] && [ -n "$SANDBOX_UID" ]; then
 		printf 'sandbox_user_created 1\nsandbox_uid %s\nsandbox_gid %s\n' "$SANDBOX_UID" "$SANDBOX_GID"
@@ -736,6 +958,18 @@ fi
 
 mkd "$DATADIR"
 trusted_chain "$DATADIR"
+# Whether this script created the data dir, as its device:inode. Only then
+# may --purge remove it recursively; a dir that was already there (or a
+# record whose claim no longer matches the dir) needs --purge-data.
+data_id=$(stat -c %d:%i "$DATADIR") || die "cannot stat $DATADIR"
+if printf '%s\n' "$NEWDIRS" | grep -qxF "$DATADIR"; then
+	DATA_CREATED=$data_id
+elif [ -n "$OLD_DATA_CREATED" ] && [ "$OLD_DATA_CREATED" = "$data_id" ]; then
+	DATA_CREATED=$OLD_DATA_CREATED
+else
+	DATA_CREATED=
+	say "$DATADIR already existed: --uninstall --purge keeps it (--purge-data removes it)"
+fi
 if [ "$MODE" = root ]; then
 	chmod 0750 "$DATADIR"
 	if [ "$ACCOUNTS" = 1 ]; then
@@ -790,6 +1024,16 @@ else
 	chmod 0700 "$DATADIR"
 fi
 say "data in $DATADIR"
+
+# Keep a copy of this script, so --uninstall needs no release tree. As root
+# it goes to /usr/local/share/pelican; a user install keeps it in its data dir.
+if [ -f "$0" ]; then
+	mkd "$SHAREDIR"
+	put "$0" "$SELF" 0644
+	NEWFILES="$NEWFILES$SELF$NL"
+else
+	warn "cannot find this script as a file ($0); not keeping a copy for --uninstall"
+fi
 
 # systemd unit
 UNIT_INSTALLED=0
@@ -954,6 +1198,10 @@ if [ "$MODE" = user ]; then
 elif [ "$APPARMOR" = 0 ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
 	say "note: the root daemon gets the 'full' isolation rung. Rootless users on this"
 	say "      host get 'light' unless you re-run with --apparmor-userns (read its note)"
+fi
+if [ -f "$SELF" ]; then
+	if [ "$MODE" = root ] && [ "$STAGED" = 0 ]; then _su="sudo "; else _su=; fi
+	say "uninstall later with: ${_su}sh $SELF ${PREFIX:+--prefix $PREFIX }--uninstall [--purge]"
 fi
 [ "$START_RC" = 0 ] && say "done. Check the host with: $BIN doctor"
 if [ "$START_RC" != 0 ]; then
