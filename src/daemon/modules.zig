@@ -802,10 +802,24 @@ pub const Modules = struct {
         return rung != .limits_only and self.cfg.security.network == .allow;
     }
 
-    /// A listening socket on 127.0.0.1:3128 in the net namespace of `pid`
-    /// (not root: entering its user namespace first). Used before the
-    /// program is released (pre_go) and on re-adopt. Diag on failure.
-    fn egressListen(self: *Modules, name: []const u8, pid: linux.pid_t) !i32 {
+    /// A listening socket on 127.0.0.1:3128 in the net namespace of `pid`.
+    /// The namespace is opened once and verified, never re-resolved by
+    /// path: a pidfd pins the process while /proc/<pid>/ns/net is opened,
+    /// the process must still be alive afterwards, and the fd's identity
+    /// must equal `expect` (the netns re-adopt validated), so a reused pid
+    /// cannot redirect the listener into another namespace (the host's).
+    /// The helper re-checks that identity on the fd it joins. Not root:
+    /// the namespace's owning user namespace (NS_GET_USERNS on the netns
+    /// fd) is entered first. Used before the program is released (pre_go,
+    /// `pid` is our unreaped child) and on re-adopt. Diag on failure.
+    fn egressListen(self: *Modules, name: []const u8, pid: linux.pid_t, expect: ?egress.proxy.NsId) !i32 {
+        const prc = linux.pidfd_open(pid, 0);
+        if (linux.errno(prc) != .SUCCESS) {
+            self.setLaunchDiag("egress proxy: instance {s}: pidfd_open {d}: {s}", .{ name, pid, @tagName(linux.errno(prc)) });
+            return error.EgressProxyFailed;
+        }
+        const pidfd: i32 = @intCast(prc);
+        defer fsx.closeFd(pidfd);
         var pb: [64]u8 = undefined;
         const np = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
         const nrc = linux.open(np, .{ .CLOEXEC = true }, 0);
@@ -815,15 +829,29 @@ pub const Modules = struct {
         }
         const netns: i32 = @intCast(nrc);
         defer fsx.closeFd(netns);
+        if (pidfdGone(pidfd, 0)) {
+            self.setLaunchDiag("egress proxy: instance {s}: pid {d} exited while its net namespace was opened", .{ name, pid });
+            return error.EgressProxyFailed;
+        }
+        const got = egress.proxy.NsId.ofFd(netns) orelse {
+            self.setLaunchDiag("egress proxy: instance {s}: cannot stat its net namespace", .{name});
+            return error.EgressProxyFailed;
+        };
+        if (expect) |want| if (!got.eql(want)) {
+            self.setLaunchDiag("egress proxy: instance {s}: pid {d} is no longer in the validated net namespace", .{ name, pid });
+            return error.EgressProxyFailed;
+        };
         var userns: i32 = -1;
         defer if (userns >= 0) fsx.closeFd(userns);
         if (linux.geteuid() != 0) {
-            var ub: [64]u8 = undefined;
-            const up = std.fmt.bufPrintZ(&ub, "/proc/{d}/ns/user", .{pid}) catch unreachable;
-            const urc = linux.open(up, .{ .CLOEXEC = true }, 0);
-            if (linux.errno(urc) == .SUCCESS) userns = @intCast(urc);
+            const urc = linux.ioctl(netns, ns_get_userns, 0);
+            if (linux.errno(urc) != .SUCCESS) {
+                self.setLaunchDiag("egress proxy: instance {s}: owner of its net namespace: {s}", .{ name, @tagName(linux.errno(urc)) });
+                return error.EgressProxyFailed;
+            }
+            userns = @intCast(urc);
         }
-        return egress.proxy.listenInNetns(netns, userns, egress.default_port) catch |e| {
+        return egress.proxy.listenInNetns(netns, userns, egress.default_port, got) catch |e| {
             self.setLaunchDiag("egress proxy: instance {s}: cannot listen on 127.0.0.1:{d} in its net namespace: {s}", .{ name, egress.default_port, @errorName(e) });
             self.say("egress: {s}: {s}", .{ name, @errorName(e) });
             return error.EgressProxyFailed;
@@ -851,50 +879,77 @@ pub const Modules = struct {
     }
 
     /// Re-adopt (full and light): the instance's net namespace must match the
-    /// policy. In the host namespace while network is not "host" (a launch
-    /// from before f-net, or another config): refused, so it is killed
-    /// and comes back on resume in its own namespace. Own namespace with
-    /// "allow": the proxy is started again (null when not needed).
+    /// policy. Every process in its cgroup (the whole list, never a
+    /// truncated one) is checked by namespace identity. One in the host
+    /// namespace while network is not "host" (a launch from before f-net,
+    /// or another config): refused. Otherwise all of them, the instance's
+    /// init included, must share ONE own namespace; processes split across
+    /// namespaces are refused. With "allow" the proxy is started again in
+    /// exactly that verified namespace; if that fails the instance is
+    /// refused too (killed; resume starts it fresh), never adopted without
+    /// its proxy. Refusals return an error: the caller kills the group.
     fn adoptNetwork(self: *Modules, id: []const u8, g: cgroup.Group) !?*egress.Proxy {
         const rung = self.rung orelse return null;
         if (rung == .limits_only) return null;
-        var hb: [64]u8 = undefined;
-        const hl = linux.readlink("/proc/self/ns/net", &hb, hb.len);
-        if (linux.errno(hl) != .SUCCESS) return error.NetnsUnverifiable;
-        const host = hb[0..hl];
-        const buf = try self.gpa.alloc(linux.pid_t, 8192);
-        defer self.gpa.free(buf);
-        const pids = cgroup.procs(g, buf) catch return error.NetnsUnverifiable;
+        const host = egress.proxy.NsId.ofPath("/proc/self/ns/net") orelse return error.NetnsUnverifiable;
+        const pids = try self.allProcs(g);
+        defer self.gpa.free(pids.buf);
+        var want: ?egress.proxy.NsId = null;
         var first: ?linux.pid_t = null;
-        for (pids) |pid| {
+        for (pids.list) |pid| {
             var pb: [64]u8 = undefined;
             const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
-            var lb: [64]u8 = undefined;
-            const l = linux.readlink(path, &lb, lb.len);
-            switch (linux.errno(l)) {
-                .SUCCESS => {},
-                .NOENT, .SRCH => continue, // exited meanwhile
-                else => return error.NetnsUnverifiable,
-            }
-            const own = !std.mem.eql(u8, lb[0..l], host);
-            if (!own and self.cfg.security.network != .host) {
+            const ns = egress.proxy.NsId.ofPath(path) orelse {
+                // Exited meanwhile is fine; unreadable while alive is not.
+                if (!pidExists(pid)) continue;
+                return error.NetnsUnverifiable;
+            };
+            if (ns.eql(host)) {
+                if (self.cfg.security.network == .host) continue;
                 self.say("restart: {s}: pid {d} runs in the host network namespace but security.network = \"{s}\" requires its own; refusing to re-adopt it (it is stopped; resume starts it isolated)", .{ id, pid, @tagName(self.cfg.security.network) });
                 return error.HostNetns;
             }
-            if (first == null and own) first = pid;
+            if (want) |w| {
+                if (!w.eql(ns)) {
+                    self.say("restart: {s}: its processes are in different net namespaces (pid {d}); refusing to re-adopt it", .{ id, pid });
+                    return error.NetnsMismatch;
+                }
+            } else {
+                want = ns;
+                first = pid;
+            }
         }
         if (!self.wantEgress(rung)) return null;
-        const pid = first orelse return null;
-        const lfd = self.egressListen(id, pid) catch {
-            self.say("restart: {s}: egress proxy not restored ({s}); the instance has no network until hibernate + resume", .{ id, self.launchDiag() });
-            return null;
+        const pid = first orelse {
+            self.say("restart: {s}: no process in its own net namespace to restore the egress proxy in; refusing to re-adopt it", .{id});
+            return error.NetnsUnverifiable;
+        };
+        const lfd = self.egressListen(id, pid, want) catch {
+            self.say("restart: {s}: egress proxy not restored ({s}); refusing to re-adopt it (it is stopped; resume starts it fresh)", .{ id, self.launchDiag() });
+            return error.EgressProxyFailed;
         };
         const px = self.egressServe(id, lfd) catch {
-            self.say("restart: {s}: egress proxy not restored ({s})", .{ id, self.launchDiag() });
-            return null;
+            self.say("restart: {s}: egress proxy not restored ({s}); refusing to re-adopt it (it is stopped; resume starts it fresh)", .{ id, self.launchDiag() });
+            return error.EgressProxyFailed;
         };
         self.say("restart: {s}: egress proxy restored in its net namespace", .{id});
         return px;
+    }
+
+    /// Every pid in `g`'s cgroup.procs: the buffer grows until the list
+    /// fits (up to 4M pids, the kernel's pid_max ceiling), never truncated.
+    fn allProcs(self: *Modules, g: cgroup.Group) !struct { buf: []linux.pid_t, list: []linux.pid_t } {
+        var cap: usize = 8192;
+        while (true) : (cap *= 4) {
+            const buf = try self.gpa.alloc(linux.pid_t, cap);
+            const got = cgroup.procs(g, buf) catch {
+                self.gpa.free(buf);
+                return error.NetnsUnverifiable;
+            };
+            if (got.len < cap) return .{ .buf = buf, .list = got };
+            self.gpa.free(buf);
+            if (cap >= 4 * 1024 * 1024) return error.NetnsUnverifiable;
+        }
     }
 
     fn stopAdoptedProxies(self: *Modules) void {
@@ -3402,7 +3457,7 @@ const PreGoCtx = struct {
             self.wrote = true;
         }
         if (self.egress and ns_flags & linux.CLONE.NEWNET != 0) {
-            self.listen_fd = self.m.egressListen(self.name, pid) catch {
+            self.listen_fd = self.m.egressListen(self.name, pid, null) catch {
                 self.refused = error.EgressProxyFailed;
                 return false;
             };
@@ -3410,6 +3465,16 @@ const PreGoCtx = struct {
         return true;
     }
 };
+
+/// NS_GET_USERNS (_IO(0xb7, 0x1)): the user namespace owning a namespace fd.
+const ns_get_userns: u32 = 0xb701;
+
+/// Whether /proc/<pid> exists (false once the pid is gone).
+fn pidExists(pid: linux.pid_t) bool {
+    var pb: [32]u8 = undefined;
+    const p = std.fmt.bufPrintZ(&pb, "/proc/{d}", .{pid}) catch return false;
+    return linux.errno(linux.access(p, linux.F_OK)) != .NOENT;
+}
 
 /// Wait up to `ms` for the process behind `pidfd` to exit (zombie counts).
 fn pidfdGone(pidfd: i32, ms: u32) bool {

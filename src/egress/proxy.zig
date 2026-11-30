@@ -42,7 +42,29 @@ pub const Options = struct {
 /// Live proxied connections across every proxy in this process.
 pub var global_live: std.atomic.Value(u32) = .init(0);
 
-pub const Error = error{ OutOfMemory, SystemResources, ListenFailed, NamespaceFailed };
+pub const Error = error{ OutOfMemory, SystemResources, ListenFailed, NamespaceFailed, NamespaceMismatch };
+
+/// A namespace's identity (nsfs device + inode), stable for its lifetime.
+pub const NsId = struct {
+    dev: u64,
+    ino: u64,
+    pub fn eql(a: NsId, b: NsId) bool {
+        return a.dev == b.dev and a.ino == b.ino;
+    }
+    /// Of an open namespace fd.
+    pub fn ofFd(fd: fd_t) ?NsId {
+        return stat(fd, "", linux.AT.EMPTY_PATH);
+    }
+    /// Of a /proc/<pid>/ns/<x> (or /proc/self/ns/<x>) link.
+    pub fn ofPath(path: [*:0]const u8) ?NsId {
+        return stat(linux.AT.FDCWD, path, 0);
+    }
+    fn stat(dfd: fd_t, path: [*:0]const u8, flags: u32) ?NsId {
+        var st: linux.Statx = undefined;
+        if (!ok(linux.statx(dfd, path, flags, .{ .INO = true }, &st)) or !st.mask.INO) return null;
+        return .{ .dev = (@as(u64, st.dev_major) << 32) | st.dev_minor, .ino = st.ino };
+    }
+};
 
 /// Thread stack: the request buffer (8 KiB), two relay buffers, DNS.
 const stack_size = 256 * 1024;
@@ -159,7 +181,7 @@ pub const Proxy = struct {
     /// non-root daemon needs for the setns), then serve until `stop`.
     /// The fds stay the caller's.
     pub fn start(gpa: std.mem.Allocator, netns_fd: fd_t, userns_fd: fd_t, opts: Options) Error!*Proxy {
-        const lfd = try listenInNetns(netns_fd, userns_fd, opts.port);
+        const lfd = try listenInNetns(netns_fd, userns_fd, opts.port, null);
         return startOn(gpa, lfd, opts);
     }
 
@@ -537,8 +559,10 @@ fn connectTo(a: IpAddress, stop_fd: fd_t, timeout_ms: i32) union(enum) { fd: fd_
 /// A listening TCP socket on 127.0.0.1:`port` in the net namespace of
 /// `netns_fd`. A forked helper (single-threaded, raw syscalls only) joins
 /// the namespace(s) and sends the socket back over SCM_RIGHTS; the
-/// daemon's own threads never change namespace.
-pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16) Error!fd_t {
+/// daemon's own threads never change namespace. `expect`: the identity the
+/// caller validated for `netns_fd`; the helper re-checks the fd it joins
+/// (before and after setns) and refuses on any mismatch.
+pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16, expect: ?NsId) Error!fd_t {
     var sp: [2]i32 = undefined;
     if (!ok(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &sp))) return error.SystemResources;
     defer closeFd(sp[0]);
@@ -550,7 +574,7 @@ pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16) Error!fd_t {
     if (pid_rc == 0) {
         // Child: report an errno byte or the fd, then exit.
         var code: u8 = 0;
-        const fd = childListen(userns_fd, netns_fd, port, &code);
+        const fd = childListen(userns_fd, netns_fd, port, expect, &code);
         sendFd(sp[1], fd, code);
         linux.exit_group(0);
     }
@@ -563,11 +587,19 @@ pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16) Error!fd_t {
     if (fd) |f| return f;
     return switch (code) {
         1 => error.NamespaceFailed,
+        5 => error.NamespaceMismatch,
         else => error.ListenFailed,
     };
 }
 
-fn childListen(userns_fd: fd_t, netns_fd: fd_t, port: u16, code: *u8) fd_t {
+fn childListen(userns_fd: fd_t, netns_fd: fd_t, port: u16, expect: ?NsId, code: *u8) fd_t {
+    if (expect) |want| {
+        const got = NsId.ofFd(netns_fd) orelse NsId{ .dev = 0, .ino = 0 };
+        if (!got.eql(want)) {
+            code.* = 5;
+            return -1;
+        }
+    }
     if (userns_fd >= 0 and !ok(linux.setns(userns_fd, linux.CLONE.NEWUSER))) {
         code.* = 1;
         return -1;
@@ -575,6 +607,13 @@ fn childListen(userns_fd: fd_t, netns_fd: fd_t, port: u16, code: *u8) fd_t {
     if (!ok(linux.setns(netns_fd, linux.CLONE.NEWNET))) {
         code.* = 1;
         return -1;
+    }
+    if (expect) |want| {
+        const now = NsId.ofPath("/proc/self/ns/net") orelse NsId{ .dev = 0, .ino = 0 };
+        if (!now.eql(want)) {
+            code.* = 5;
+            return -1;
+        }
     }
     // A fresh namespace's loopback is down (no 127.0.0.1 to bind) until
     // someone brings it up; the instance does the same, idempotently.
@@ -879,7 +918,9 @@ test "listenInNetns: listener lives in a fresh net namespace, not the host's (re
     defer closeFd(nfd);
     // Port 1 on loopback in the host netns: almost surely unused, but the
     // point is the listener is NOT reachable from here.
-    const lfd = try listenInNetns(nfd, -1, 3128);
+    // A wrong expected identity (the host's) is refused by the helper.
+    try testing.expectError(error.NamespaceMismatch, listenInNetns(nfd, -1, 3128, NsId.ofPath("/proc/self/ns/net").?));
+    const lfd = try listenInNetns(nfd, -1, 3128, NsId.ofFd(nfd).?);
     defer closeFd(lfd);
     // From the host netns 127.0.0.1:3128 is not this listener: either
     // refused or someone else's. Check by inode: the socket's netns.
