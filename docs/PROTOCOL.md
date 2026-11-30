@@ -395,15 +395,16 @@ live and is not), `pending` (becomes live by itself or after a restart) or
 - Invalid file (or a bad action rule): error `bad_params`, message
   `config reload refused, old config kept: ...`. Nothing changes.
 - Everything live: `{"reloaded":true}`, plus `"note"` listing `unenforced`
-  settings the reload did not change (e.g. `host.network_bandwidth: not
-  enforced by this build`).
+  settings the reload did not change (e.g. `host.swap` without swap
+  accounting).
 - Any `failed` setting, or an `unenforced` one this reload changed: error
   `not_applied`. Message: `config loaded, but these settings are not live:`,
   then one `  <key>: <why>` per line (failed first; `pending:` ones after).
 - Otherwise, any `pending` setting: error `apply_pending`. Message:
   `config loaded; these settings are pending, not live yet:` and the list.
   Pending: a host.memory shrink until usage fits, launch-time settings
-  (`security.network`, `security.privileged`, `security.allow_host_exec`,
+  (`security.network`, `security.egress_*`, `host.network_bandwidth`,
+  `security.privileged`, `security.allow_host_exec`,
   `instance.memory_*`, `instance.cpu_weight`, `instance.storage_max`) while
   instances launched before the change run (named), restart-only settings.
 

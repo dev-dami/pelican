@@ -12,7 +12,7 @@
 //!    policy until relaunched, restart-only settings). A reload with a
 //!    pending item and no failed one returns `apply_pending`.
 //!  - unenforced: this host or build cannot enforce it at all (no cgroup
-//!    tree, no swap accounting, no bandwidth limiter). It fails a reload only
+//!    tree, no swap accounting). It fails a reload only
 //!    when that reload changed its value; otherwise it is listed in the note.
 //! `config reloaded` is reported only with no failed or pending item.
 const std = @import("std");
@@ -58,6 +58,9 @@ pub const launch_keys = [_][]const u8{
     "security.network",
     "security.privileged",
     "security.allow_host_exec",
+    "security.egress_allow",
+    "security.egress_max_connections",
+    "host.network_bandwidth",
     "instance.memory_default",
     "instance.memory_min",
     "instance.memory_max",
@@ -89,7 +92,12 @@ pub fn keyHash(c: *const config.Config, comptime key: []const u8) u64 {
             h.update("1");
             h.update(x);
         } else h.update("0"),
-        .pointer => h.update(v),
+        .pointer => |pi| if (@typeInfo(pi.child) == .pointer) {
+            for (v) |x| {
+                h.update(x);
+                h.update("\x00");
+            }
+        } else h.update(v),
         else => h.update(std.mem.asBytes(&v)),
     }
     return h.final();
@@ -116,7 +124,7 @@ pub fn restartItems(arena: std.mem.Allocator, boot: Boot, old: *const config.Con
 
 /// Keys a reload compares between the old and new config to set `changed`.
 pub const tracked_keys = [_][]const u8{
-    "host.cpu", "host.pids_max", "host.swap", "host.memory", "host.network_bandwidth",
+    "host.cpu", "host.pids_max", "host.swap", "host.memory",
     "instance.pids_max", "instance.swap_max",
 } ++ launch_keys ++ restart_keys;
 
