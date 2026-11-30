@@ -498,12 +498,43 @@ turn timeout.
   against the parent's pin, nosuid,nodev, ro unless writable.
 - **Env:** the adapter's env, `PATH`, `PELICAN_INSTANCE`, `LANG`/`LC_ALL`
   `C.UTF-8`, `SSL_CERT_FILE`/`SSL_CERT_DIR`/`NODE_EXTRA_CA_CERTS`, the egress
-  proxy variables on full + `allow`.
-- **Credentials** (`readCreds`, a2-creds extends it): `[agents.creds]
-  claude_api_key_file` / `openai_api_key_file`, read at every turn; the file
-  must be regular, owned by the daemon user, mode 0600 or stricter, at most
-  16 KiB, one line. The key goes only into the CLI's env: never into
-  `agent.json`, the journal or the log, and is redacted from events.
+  proxy variables on full + `allow` (`NO_PROXY` covers the gateway).
+- **Credentials** (`readCreds`): `[agents.creds] claude_api_key_file` (or
+  `claude_oauth_token_file`) / `openai_api_key_file`, read at every turn;
+  regular file owned by the daemon user, mode 0600 or stricter, at most
+  16 KiB, one line. The real credential never enters the instance (card
+  a2-creds, the **credential gateway**, `src/egress/gateway.zig`): the CLI
+  gets the instance's placeholder token (`sk-pelican-gw-` + 256 bits from
+  getrandom; `turn.Registry.tokens`, minted by the first turn after spawn or
+  resume, revoked by `stopProc` on hibernate, destroy and storage stops, gone
+  with the daemon) in the credential's env form, and a base URL on the
+  gateway (`/anthropic`, `/openai/v1`). The gateway is per turn: its
+  listener is bound on `127.0.0.1:3129` in the turn's net namespace by the
+  same pre-start helper as the egress proxy (`PreGoCtx.gateway`; light with
+  `network = "deny"` launches with `LaunchExtra.private_net`, i.e. loopback
+  up and TCP not denied by Landlock inside its own namespace, which holds
+  nothing but the gateway), or on an ephemeral host-loopback port when the
+  instance shares the host network. Per connection (one thread, at most 64
+  per instance and `security.egress_max_connections` per daemon, every
+  wait on the stop eventfd with a deadline, one ~130 KiB heap buffer set):
+  read the head (16 KiB, 10 s), route by path prefix, require exactly the
+  instance's token (`x-api-key` or `Authorization: Bearer`; constant-time
+  compare; two different credentials refused), check the daily budget
+  (429), rewrite the head (drop hop-by-hop headers, the presented
+  credential and `Accept-Encoding`; set `Host`, the real credential,
+  `Accept-Encoding: identity`, `Connection: close`), connect (the egress
+  resolver), TLS via std `tls.Client` over fd-backed `std.Io` reader/writer
+  (system CA bundle loaded once, host name verified; plain http only to a
+  loopback upstream with `allow_http_loopback`), forward the body by its
+  framing (Content-Length or chunked), then relay the response as it
+  arrives, framed by Content-Length / chunked / EOF, while `UsageScan`
+  counts the last `"input_tokens"`/`"output_tokens"` (or prompt/completion)
+  JSON keys in the payload (escaped quotes never start a key). `stopFor`
+  revokes the running turn's gateway at once; the turn's end stops it
+  (threads joined, key and token wiped) and adds its counts to `agent.json`
+  (`usage_*`, `usage_day`/`usage_day_tokens`). A codex ChatGPT login
+  (`creds.codex_auth_json_file`) cannot be proxied: it is written into the
+  agent home and the instance can read it (status and doctor warn).
 - **Ownership:** a turn belongs to its instance: hibernate, destroy and a
   storage stop kill its tree (`cgroup.kill` on the turn's own cgroup fd,
   SIGKILL on its pidfd) and wait until it is gone (else the stop is refused
@@ -511,7 +542,7 @@ turn timeout.
   touches `agent.json`, and never resolves the cgroup by name, so a
   same-name respawn is never touched. Without a cgroup the leader is its pid
   namespace's init: killing it ends the namespace. Turns run with
-  RLIMIT_CORE 0 (the key is in their env); the agent home is outside the
+  RLIMIT_CORE 0 (the placeholder token is in their env); the agent home is outside the
   checkpoint trees (session/, workspace/, upper/).
 - `sandboxed` is true on full and light, false on limits_only (codex keeps
   its own sandbox there).
@@ -528,3 +559,13 @@ the module's exact argv/env/files (first turn + resume) against
 against a real daemon (root: full rung, `--rootless`: light): resume across
 turns and across hibernate/resume, a tool's shell command running in the
 instance, busy refusal, timeout killing the tree, key redaction.
+`src/egress/gateway_test.zig` covers token mint/verify, upstream parsing,
+the head rewrite, chunked framing and usage scanning at every split, and an
+in-process gateway against a mock upstream (real key swapped in, SSE
+streamed before the upstream finishes, wrong/revoked tokens 401, budget
+429, bounded stop). `tests/e2e/t_a2creds_gateway.sh` (root: full,
+`--rootless`: light; `network = "deny"`, or `A2C_NETWORK=allow`) runs claude
+and codex turns through the gateway: the mock sees the real key, the
+instance env only the placeholder; A's token is refused at B's gateway; a
+resume rotates it; after destroy it is refused; no real key in the data dir
+or log; status/events show the usage; the daily budget refuses.

@@ -200,16 +200,49 @@ turn_timeout = "10m"
 [agents.creds]
 claude_api_key_file = "/etc/pelican/claude.key"
 openai_api_key_file = "/etc/pelican/openai.key"
+# claude_oauth_token_file = "/etc/pelican/claude.oauth"   # instead of the API key
+# codex_auth_json_file = "/etc/pelican/codex-auth.json"   # ChatGPT login: the instance CAN read it
+
+[agents.gateway]
+anthropic_upstream = ""     # "" = claude_base_url, else https://api.anthropic.com
+openai_upstream = ""        # "" = codex_base_url, else https://api.openai.com/v1
+# allow_http_loopback = false   # tests only: http:// to a loopback mock
+
+# max_tokens_per_day = 0    # [agents]: per instance, input + output tokens per UTC day
 ```
+
+**Credential gateway.** The keys never enter an instance. For each turn the
+daemon gives the CLI the instance's placeholder token (`sk-pelican-gw-` + 256
+random bits; one per instance, minted by its first turn, dropped when it
+hibernates, is destroyed or stops for storage, so a resume rotates it) as
+`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` / `OPENAI_API_KEY`, and a base
+URL on the gateway: `ANTHROPIC_BASE_URL=http://127.0.0.1:3129/anthropic`, codex's
+provider `base_url = "http://127.0.0.1:3129/openai/v1"`. The gateway listens
+inside the turn's own net namespace (full and light, also with
+`network = "deny"`, where it is the only thing the instance can reach); with
+`network = "host"` or on `limits_only` it listens on an ephemeral port of the
+host's loopback. It accepts only that instance's token, swaps in the real
+credential (`x-api-key`, or `Authorization: Bearer` for OAuth and OpenAI) and
+forwards over TLS (system CA bundle, host name verified) to the upstream,
+streaming the response. The upstreams are https only; `http://` is accepted
+only to a loopback host with `allow_http_loopback = true` (test mocks), and a
+legacy `claude_base_url` / `codex_base_url` is used as the upstream when the
+`[agents.gateway]` key is empty. Usage (requests, input/output tokens read
+from the responses, best effort) is kept per instance in its `agent.json` and
+shown by `pelican status <inst>`; with `max_tokens_per_day` a request past the
+day's budget gets 429 (`x-should-retry: false`). A ChatGPT login for codex
+cannot be proxied: `codex_auth_json_file` copies it into the agent home, the
+instance can read it, and `pelican doctor` / `status` warn; an
+`openai_api_key_file` wins when both are set.
 
 A system service's PATH does not include `~/.local/bin`: set the paths
 explicitly, e.g. `claude = "/root/.local/bin/claude"`. As root, every
 directory on the binary's path must be root-owned and not group/other
 writable (it is bound into instances). Key files: one line, owned by the
-daemon user, `chmod 600`; read at every turn, never stored. The CLI sends the
-key to `claude_base_url` / `codex_base_url` when set (a proxy): trusted
-config only. For the full rung with `security.network = "allow"`, turns
-reach the API through the egress proxy.
+daemon user, `chmod 600`; read at every turn, never stored, never given to
+an instance. The gateway (below) sends the key to the configured upstream:
+trusted config only. Turns reach the API through the gateway whatever
+`security.network` says; `"allow"` adds the egress proxy for everything else.
 
 ```sh
 pelican spawn helper --agent claude
