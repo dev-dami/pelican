@@ -1322,6 +1322,60 @@ const SpawnOpts = struct {
     allow_unix: bool = false,
     /// Run `hooks.pre_go` before "go" (launch only, never enter).
     pre_go: bool = false,
+    /// Root daemon, rung full: the host ids the user namespace is created
+    /// as (its owner), see `NsOwner`.
+    ns_owner: ?NsOwner = null,
+};
+
+/// The kernel charges a user namespace's ucounts (inotify instances and
+/// watches, nested user namespaces, mqueue bytes, ...) up the namespace
+/// chain to its owner: the euid that created it. Created by the root
+/// daemon, every instance would be charged to host root and could exhaust
+/// root's fs.inotify.max_user_instances. So the launching thread creates
+/// the namespace as the sandbox ids. Credentials are per thread (raw
+/// syscalls; nothing broadcasts them to the daemon's other threads) and
+/// SECBIT_NO_SETUID_FIXUP keeps this thread's caps for the clone
+/// (CLONE_INTO_CGROUP); the real and saved ids stay 0, and `restore`
+/// switches back right after clone3. The child starts with fresh creds in
+/// its new namespace either way (full caps there, default securebits).
+const NsOwner = struct {
+    uid: u32,
+    gid: u32,
+    const no_setuid_fixup: usize = 1 << 2;
+    const keep: u32 = std.math.maxInt(u32);
+
+    fn become(o: NsOwner, diag: ?*root.Diag) Error!usize {
+        const bits = linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0);
+        if (!sys.ok(bits)) return ownerErr(diag, "get securebits", sys.errnoOf(bits));
+        var rc = linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), bits | no_setuid_fixup, 0, 0, 0);
+        if (!sys.ok(rc)) return ownerErr(diag, "set securebits", sys.errnoOf(rc));
+        rc = linux.setresgid(keep, o.gid, keep);
+        if (sys.ok(rc)) {
+            rc = linux.setresuid(keep, o.uid, keep);
+            if (sys.ok(rc)) return bits;
+        }
+        const e = sys.errnoOf(rc);
+        restore(bits);
+        return ownerErr(diag, "switch effective ids", e);
+    }
+
+    /// Back to euid/egid 0 and the old securebits. Cannot fail for a
+    /// thread whose saved ids are 0 and that kept CAP_SETPCAP; if it ever
+    /// did, the daemon must not go on with a half-switched thread.
+    fn restore(bits: usize) void {
+        if (!sys.ok(linux.setresuid(keep, 0, keep)) or
+            !sys.ok(linux.setresgid(keep, 0, keep)) or
+            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), bits, 0, 0, 0)))
+        {
+            std.debug.print("pelican: isolation: could not restore root ids after creating a user namespace; exiting\n", .{});
+            linux.exit_group(70);
+        }
+    }
+
+    fn ownerErr(diag: ?*root.Diag, step: []const u8, e: linux.E) Error {
+        diagSet(diag, "isolation: user namespace owner: {s}: {s}", .{ step, @tagName(e) });
+        return error.PermissionDenied;
+    }
 };
 
 /// Clone the child described by `plan` under `pol`, run the handshake, and
@@ -1359,6 +1413,10 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     // Everything blocked across clone; the child resets dispositions and
     // unblocks just before exec.
     const old_mask = sys.blockAll();
+    const owner_bits: ?usize = if (o.ns_owner) |w| if (ns & linux.CLONE.NEWUSER != 0) (w.become(diag) catch |e| {
+        sys.setMask(&old_mask);
+        return e;
+    }) else null else null;
     while (true) {
         // Plan is copied into the child at clone: decide per attempt.
         plan.net_filter = netFilterFor(o.want_no_net, flags & linux.CLONE.NEWNET != 0, o.allow_unix);
@@ -1382,6 +1440,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
             into_cgroup = cg >= 0;
             continue;
         }
+        if (owner_bits) |b| NsOwner.restore(b);
         sys.setMask(&old_mask);
         if (ns & linux.CLONE.NEWUSER != 0 and (e == .PERM or e == .NOSPC or e == .USERS)) {
             diagSet(diag, "isolation: clone3 with user namespace: {s}; use rung light", .{@tagName(e)});
@@ -1390,6 +1449,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
         diagSet(diag, "isolation: clone3: {s}", .{@tagName(e)});
         return if (e == .AGAIN or e == .NOMEM) error.SystemResources else error.PermissionDenied;
     }
+    if (owner_bits) |b| NsOwner.restore(b);
     sys.setMask(&old_mask);
     const pid: linux.pid_t = @intCast(rc);
     child.pid = pid;
@@ -1567,6 +1627,8 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             .gid = mapText(arena, spec.gid_map, euid, linux.getegid()) catch |e| return mapErr(spec.diag, "gid", e),
         };
         o.pin_ns = true;
+        // Root: the namespace is owned by the id its root maps to.
+        if (euid == 0 and spec.namespaces.user) o.ns_owner = .{ .uid = spec.uid_map.?.outside, .gid = spec.gid_map.?.outside };
     } else if (mode == .limits) {
         if (spec.workspace) |ws| pol.ws_fd = try pin(pol, spec.diag, "workspace", ws);
     } else if (mode == .light) {
@@ -2062,6 +2124,52 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
     }
     // The lower layer is untouched.
     try testing.expectError(error.FileNotFound, cwd.access(testing.io, try j(a, &.{ base, "low/newfile" }), .{}));
+}
+
+/// NS_GET_OWNER_UID: the host uid that created (owns) a user namespace.
+fn nsOwnerUid(pid: linux.pid_t) !u32 {
+    var buf: [48]u8 = undefined;
+    const p = try std.fmt.bufPrintZ(&buf, "/proc/{d}/ns/user", .{pid});
+    const rc = linux.open(p, .{ .CLOEXEC = true }, 0);
+    if (!sys.ok(rc)) return error.OpenNs;
+    const fd: fd_t = @intCast(rc);
+    defer sys.close(fd);
+    var uid: u32 = std.math.maxInt(u32);
+    if (!sys.ok(linux.ioctl(fd, 0xb704, @intFromPtr(&uid)))) return error.Ioctl;
+    return uid;
+}
+
+test "rung full as root: the user namespace is owned by the sandbox uid, so ucounts (inotify, nested userns) never charge host root (real, root)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = (try testRootfs(a)) orelse return error.SkipZigTest;
+    defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
+    const j = std.fs.path.join;
+    var d: root.Diag = .{};
+    const c = launch(a, .{
+        .rung = .full,
+        .rootfs = .{ .lower = &.{try j(a, &.{ base, "low" })}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
+        .uid_map = test_map,
+        .gid_map = test_map,
+        .stdout = .pipe,
+        .diag = &d,
+        .argv = &.{ "/bin/busybox", "sh", "-c", "echo up; exec /bin/busybox sleep 30" },
+    }) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    defer root.release(c);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3), sys.readAll(c.stdout.?, buf[0..3]));
+    const owner = nsOwnerUid(c.pid);
+    _ = linux.pidfd_send_signal(c.pidfd, .KILL, null, 0);
+    _ = root.wait(c) catch {};
+    try testing.expectEqual(test_sandbox_id, try owner);
+    // The launching thread is root again, with its caps and securebits.
+    const ids = sys.ids();
+    for (ids.uid ++ ids.gid) |x| try testing.expectEqual(@as(u32, 0), x);
+    try testing.expectEqual(@as(usize, 0), linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0));
 }
 
 test "rung full as root without a sandbox map is refused, never host root (real, root)" {
