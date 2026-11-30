@@ -647,7 +647,16 @@ resolves off loopback, the pre-auth cap, bounded stop). `tests/e2e/t_a2creds_gat
 and codex turns through the gateway: the mock sees the real key, the
 instance env only the placeholder; A's token is refused at B's gateway; a
 resume rotates it; after destroy it is refused; no real key in the data dir
-or log; status/events show the usage; the daily budget refuses.
+or log; status/events show the usage; the daily budget refuses. `tests/e2e/t_a2wave_density.sh` is the
+density proof (root: full rung, N=200; `--rootless`: light, N=50): N agents,
+half claude and half codex, take 2-3 turns each at random times through the
+gateway under auto K, then a burst under `max_live_turns = 8`. It asserts 0
+failed turns, every resume on the saved session (session event and the mock's
+request history), no process in an idle instance, memory.peak under
+host.memory, live turns never above K, a fair queue (bounded max wait and
+overtaking), and no real key in any instance; it writes a results table to
+`tests/e2e/results/a2wave-<date>.txt`. Under `tests/e2e/run.sh` it runs a
+reduced rung (N=20) unless `PELICAN_DENSITY=1`.
 
 ## 13. Store: journal durability
 
