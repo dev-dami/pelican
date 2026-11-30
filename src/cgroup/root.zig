@@ -494,6 +494,32 @@ pub const Tree = struct {
         };
     }
 
+    /// Remove `<base>/i-<id>` when it is EMPTY (no process, no child
+    /// group), whoever marked it. For a daemon killed between mkdir and
+    /// marking/recording the group (it is then "not provably ours"
+    /// forever). Call only for an id the store has a row for. An empty
+    /// cgroup holds nothing to kill, and the kernel's rmdir refuses one
+    /// that gained a process or child meanwhile, so this can never stop a
+    /// workload. true = removed, false = absent or not empty.
+    pub fn reclaimEmpty(t: Tree, id: []const u8) Error!bool {
+        try validateId(id);
+        var buf: [instance_prefix.len + 128]u8 = undefined;
+        const leaf = std.fmt.bufPrint(&buf, instance_prefix ++ "{s}", .{id}) catch return error.InvalidId;
+        const fd = fs.openDir(t.base.fd, leaf) catch |e| switch (e) {
+            error.NotFound => return false,
+            else => return errE(e),
+        };
+        defer fs.close(fd);
+        if (!fs.isCgroup2(fd)) return false;
+        if (try eventsKey(fd, "populated") != 0 or try hasSubdir(fd)) return false;
+        fs.rmdirAt(t.base.fd, leaf) catch |e| switch (e) {
+            error.NotFound => return false,
+            error.Busy => return false,
+            else => return errE(e),
+        };
+        return true;
+    }
+
     /// Remove an instance group of this tree (see `removeWait`).
     pub fn removeInstance(t: Tree, g: Group, timeout_ms: u32) Error!void {
         if (!g.owned or g.parent_fd < 0) return error.NotOwned;

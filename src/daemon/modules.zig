@@ -437,7 +437,10 @@ pub const Modules = struct {
         if (tree.adoptOrKill(pa, keep, 5000)) |rec| {
             for (rec.killed) |l| self.say("cgroup: killed leftover {s}/{s} from an earlier daemon", .{ tree.base.path, l });
             for (rec.failed) |f| self.say("cgroup: leftover {s}/{s} could not be removed: {s}", .{ tree.base.path, f.leaf, @errorName(f.err) });
-            for (rec.foreign) |l| self.say("cgroup: {s}/{s} is not provably ours; left untouched", .{ tree.base.path, l });
+            for (rec.foreign) |l| {
+                if (self.reclaimStray(tree, l)) continue;
+                self.say("cgroup: {s}/{s} is not provably ours; left untouched", .{ tree.base.path, l });
+            }
             stuck = rec.failed.len > 0;
             for (rec.adopted) |*g| {
                 const id = if (std.mem.startsWith(u8, g.leaf, "i-")) g.leaf[2..] else g.leaf;
@@ -574,6 +577,22 @@ pub const Modules = struct {
             switch (meta.state) {
                 .active, .idle, .awaiting => _ = self.st.evict(id, null) catch |e|
                     self.say("restart: evict {s}: {s}", .{ id, @errorName(e) }),
+                // Never started: the daemon died mid-spawn, or it was queued
+                // by the governor (the queue does not survive a restart).
+                // Hibernated like the rest, so a resume launches the saved
+                // program (spec persisted before launch) instead of the
+                // record staying `created` forever.
+                .created => {
+                    _ = self.st.resumeInstance(ar.allocator(), id) catch |e| {
+                        self.say("restart: settle created {s}: {s}", .{ id, @errorName(e) });
+                        continue;
+                    };
+                    _ = self.st.evict(id, null) catch |e| {
+                        self.say("restart: settle created {s}: {s}", .{ id, @errorName(e) });
+                        continue;
+                    };
+                    self.say("restart: {s} never started (spawn interrupted or queued); hibernated, resume launches it", .{id});
+                },
                 else => {},
             }
         }
@@ -628,7 +647,14 @@ pub const Modules = struct {
         if (self.groups.getPtr(name)) |g| return g;
         const t = self.tree orelse return null;
         const ia = try self.instAlloc(name);
-        var g = try t.createInstance(ia, name);
+        var g = t.createInstance(ia, name) catch |e| blk: {
+            // An empty i-<id> left by a daemon killed mid-create: reclaim
+            // it (the store row is ours) and create it afresh.
+            if (e != error.NotOwned) return e;
+            const leaf = try std.fmt.allocPrint(ia, "i-{s}", .{name});
+            if (!self.reclaimStray(t, leaf)) return e;
+            break :blk try t.createInstance(ia, name);
+        };
         // OOM kills the whole instance, never half of it. Required when
         // the memory controller offers it.
         cgroup.fs.write(g.fd, "memory.oom.group", "1") catch |e| if (cgroup.fs.exists(g.fd, "memory.oom.group")) {
@@ -643,6 +669,21 @@ pub const Modules = struct {
         }
         try self.trackGroup(name, g);
         return self.groups.getPtr(name);
+    }
+
+    /// `leaf` = "i-<id>" under our base that is not provably ours: removed
+    /// when the store has a row for <id> and the group is empty (no
+    /// process, no child; see cgroup.Tree.reclaimEmpty). True = removed.
+    fn reclaimStray(self: *Modules, t: cgroup.Tree, leaf: []const u8) bool {
+        if (!std.mem.startsWith(u8, leaf, "i-")) return false;
+        const id = leaf[2..];
+        _ = self.st.get(id) catch return false;
+        const gone = t.reclaimEmpty(id) catch |e| {
+            self.say("cgroup: {s}/{s}: reclaim failed: {s}", .{ t.base.path, leaf, @errorName(e) });
+            return false;
+        };
+        if (gone) self.say("cgroup: removed empty {s}/{s} left by an interrupted create", .{ t.base.path, leaf });
+        return gone;
     }
 
     /// Track a new (or re-adopted) instance cgroup under a fresh generation.
@@ -771,12 +812,17 @@ pub const Modules = struct {
             // Read after the instance states. Instances live directly under
             // base, next to the daemon's runtime group: their parent charge
             // is base minus runtime; base (daemon included) is separate.
-            snap.base_memory_current = cgroup.memoryCurrent(self.io, t.base) catch 0;
-            // No direct reading of the instances' own charge exists (they
-            // sit next to runtime/ under base, and base minus runtime from
-            // two reads races): reported unknown, so the governor neither
-            // credits evicted bytes nor lands a staged shrink on a guess.
-            snap.parent_memory_current = null;
+            const base_cur: ?u64 = cgroup.memoryCurrent(self.io, t.base) catch null;
+            snap.base_memory_current = base_cur orelse 0;
+            // base IS the instances' parent cgroup, read directly after the
+            // instance states: its charge (instances, file cache reparented
+            // from evicted ones, plus the daemon's runtime/ group) is a
+            // direct, conservative reading (it over-counts by runtime/,
+            // never under-counts). Without it the governor never credited
+            // the bytes of evicted instances: every eviction stayed counted
+            // as used until a restart, and after enough of them (an OOM
+            // burst, idle evictions) admission queued `memory` forever.
+            snap.parent_memory_current = base_cur;
             snap.parent_memory_max = readMax(t.base.fd, "memory.max") orelse 0;
             if (cgroup.readPressure(self.io, t.base)) |p| {
                 snap.psi = .{ .some_avg10 = p.some_avg10, .full_avg10 = p.full_avg10 };
@@ -1584,7 +1630,15 @@ pub const Modules = struct {
         _ = self.adopted.remove(name);
         if (meta.state == .evicted) return .{ .ok = "evicted" };
         if (meta.state == .created) _ = self.st.resumeInstance(a, name) catch {};
-        _ = self.st.evict(name, null) catch |e| return be.fromError(S, a, "store", "evict", e);
+        _ = self.st.evict(name, null) catch |e| {
+            // The process and cgroup are already gone: record the state
+            // that is true (evicted; resume relaunches from the files on
+            // disk), not `active`. The registry changes even when the
+            // journal cannot take the record (disk full).
+            self.st.transition(name, .evicted) catch {};
+            const o = be.fromError(S, a, "store", "evict", e);
+            return be.fail(S, o.fail.code, std.fmt.allocPrint(a, "{s}; the process is stopped and the instance is evicted, but its checkpoint was not written (the workspace files are kept)", .{o.fail.message}) catch o.fail.message);
+        };
         return .{ .ok = "evicted" };
     }
 
@@ -1651,7 +1705,18 @@ pub const Modules = struct {
                 res.durable = true;
             } else |_| {}
         } else |_| {}
+        if (!res.durable) res.seq = self.reserveSeq();
         return res;
+    }
+
+    /// A seq for an event the journal could not take (disk full): taken
+    /// from the journal's own counter, so it never repeats a seq journaled
+    /// before (also across restarts) nor one the journal hands out later
+    /// (seq 0 made the server count from 1 again after every restart).
+    fn reserveSeq(self: *Modules) u64 {
+        const seq = self.st.j.next_seq;
+        self.st.j.next_seq += 1;
+        return seq;
     }
 
     /// `actor`: whose rights the actions it fires run with; null = the
