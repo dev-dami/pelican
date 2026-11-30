@@ -7,6 +7,11 @@
 //! /etc/subgid). Allocation is a pure function of the launch records the
 //! daemon holds (rebuilt from the store at startup), so a crash can never
 //! hand out an id a live or hibernated instance still holds.
+//!
+//! The account checks read /etc/passwd and /etc/group only: a static musl
+//! binary has no NSS, so LDAP/SSSD accounts are not seen here. The root
+//! installer, which picks the default range, also checks `getent` (see
+//! INSTALL "Instance ids").
 
 const std = @import("std");
 const config = @import("../config/root.zig");
@@ -57,6 +62,9 @@ pub fn alloc(r: Range, held: []const Ids) ?Ids {
     }
     return null;
 }
+
+/// The refusal when every instance slot is held: start, count, holders.
+pub const full_fmt = "no free instance uid in range {d}:{d} ({d} instances hold them); widen security.uid_range";
 
 /// `name:start:count` in an /etc/subuid or /etc/subgid text.
 pub fn subidEntry(text: []const u8, name: []const u8) ?struct { start: u32, count: u32 } {
