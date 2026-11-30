@@ -1793,6 +1793,13 @@ pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child 
     // the init's pidfd): a fresh sibling namespace would outlive the init,
     // and without a cgroup nothing else could stop it.
     const join = pol.rung == .light and pol.ns_flags & linux.CLONE.NEWPID != 0;
+    // A sibling gets fresh namespaces: with network through the proxy that
+    // would be an empty net namespace (no proxy, and a second identity a
+    // re-adopt would refuse). Joining needs the pid namespace, so refuse.
+    if (pol.rung == .light and !join and pol.net_proxy) {
+        diagSet(x.diag, "isolation: exec into this light instance is refused: security.network = \"allow\" needs it to join the instance's net namespace (its egress proxy lives there), which takes the instance's pid namespace, and this host refused one at launch", .{});
+        return error.PermissionDenied;
+    }
     var child = if (pol.rung == .full or join) try enterFull(arena, pol, x, stdio.s) else try enterSibling(arena, pol, x, stdio.s);
     child.policy = pol;
     child.policy_id = pol.id;
@@ -2504,6 +2511,45 @@ test "light net_proxy: own net namespace, host loopback unreachable, TCP not den
     try testing.expectEqual(@as(u32, 0), try root.wait(c));
     try testing.expect(c.ns_flags & linux.CLONE.NEWNET != 0);
     try testing.expect(!c.reduced.inet_seccomp and !c.reduced.host_unix);
+}
+
+test "light net_proxy without a pid namespace: exec is refused, never a fresh empty netns (real, root)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "proxynopid");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    // A cgroup contains it (no pid namespace without one is refused).
+    const cg = try std.fmt.allocPrintSentinel(a, "/sys/fs/cgroup/pelican-test-a2-lightnet-u{d}", .{linux.getpid()}, 0);
+    if (!sys.ok(linux.mkdirat(linux.AT.FDCWD, cg, 0o755))) return error.SkipZigTest;
+    defer {
+        const kp = std.fmt.allocPrintSentinel(a, "{s}/cgroup.kill", .{cg}, 0) catch unreachable;
+        const kf = linux.open(kp, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+        if (sys.ok(kf)) {
+            _ = linux.write(@intCast(kf), "1", 1);
+            _ = linux.close(@intCast(kf));
+        }
+        var i: usize = 0;
+        while (i < 100 and !sys.ok(linux.unlinkat(linux.AT.FDCWD, cg, linux.AT.REMOVEDIR))) : (i += 1) {
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+        }
+    }
+    hooks.refuse_ns = linux.CLONE.NEWPID;
+    var d: root.Diag = .{};
+    const c = launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .net_proxy = true, .cgroup_path = cg, .workspace = ws, .argv = &.{ "/bin/sh", "-c", "sleep 30" }, .stdout = .devnull, .stderr = .devnull, .diag = &d }) catch |e| {
+        hooks.refuse_ns = 0;
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    hooks.refuse_ns = 0;
+    defer root.release(c);
+    defer root.kill(c) catch {};
+    try testing.expect(c.ns_flags & linux.CLONE.NEWPID == 0 and c.ns_flags & linux.CLONE.NEWNET != 0);
+    var d2: root.Diag = .{};
+    try testing.expectError(error.PermissionDenied, root.enterWith(a, c, .{ .argv = &.{"/bin/true"}, .cwd = "/workspace", .stdin = .devnull, .stdout = .devnull, .stderr = .devnull, .diag = &d2 }));
+    try testing.expect(std.mem.indexOf(u8, d2.message(), "join the instance's net namespace") != null);
 }
 
 test "light: no pid namespace and no cgroup is refused before the program runs (real, root)" {

@@ -522,8 +522,13 @@ pub const Modules = struct {
             .unavailable => |why| return self.degrade(try std.fmt.allocPrint(pa, "cgroup: {s}; instances run without memory limits", .{why})),
         };
         var b = base;
+        b.deployment = self.st.abs_dir;
         const tree = cgroup.setup(pa, b, self.hostLimits(self.cfg)) catch |e| {
             b.deinit();
+            if (base.inferred and (e == error.NotOwned or e == error.NotFound)) {
+                self.say("cgroup: started inside {s}/pelican/runtime, but that tree is not marked as this deployment's (data dir {s}); refusing to adopt or move anything there. Start the daemon in its own delegated cgroup", .{ base.path, self.st.abs_dir });
+                return error.CgroupNotOwned;
+            }
             // Policy: never adopt a tree that still holds processes or that
             // we did not mark; the operator stops/cleans it first.
             if (e == error.NotOwned or e == error.Exists or e == error.Busy) {
