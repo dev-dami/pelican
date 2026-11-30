@@ -449,6 +449,15 @@ turn timeout.
   must be regular, owned by the daemon user, mode 0600 or stricter, at most
   16 KiB, one line. The key goes only into the CLI's env: never into
   `agent.json`, the journal or the log, and is redacted from events.
+- **Ownership:** a turn belongs to its instance: hibernate, destroy and a
+  storage stop kill its tree (`cgroup.kill` on the turn's own cgroup fd,
+  SIGKILL on its pidfd) and wait until it is gone (else the stop is refused
+  and retried). The turn's end checks the instance's `created_ms` before it
+  touches `agent.json`, and never resolves the cgroup by name, so a
+  same-name respawn is never touched. Without a cgroup the leader is its pid
+  namespace's init: killing it ends the namespace. Turns run with
+  RLIMIT_CORE 0 (the key is in their env); the agent home is outside the
+  checkpoint trees (session/, workspace/, upper/).
 - `sandboxed` is true on full and light, false on limits_only (codex keeps
   its own sandbox there).
 - Not yet: governor admission of turns (K live turns, CPU-gated, per the

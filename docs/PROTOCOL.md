@@ -317,10 +317,11 @@ workspace. Between turns the instance runs no process.
 | Param | Type | Notes |
 | --- | --- | --- |
 | `instance` | string | required (`name` is accepted too) |
-| `prompt` | string | required, 1 byte .. 256 KiB, no NUL |
+| `prompt` | string | required, 1 byte .. 124 KiB (126976 bytes: one argv element, under the kernel's 128 KiB MAX_ARG_STRLEN), no NUL |
 | `timeout_s` | int | optional; default config `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
 
-Refusals: not an agent instance or hibernated (`invalid_state`; resume it
+Refusals: over its storage limit or host.storage (`limit_reached`, as for
+`exec`), not an agent instance or hibernated (`invalid_state`; resume it
 first), a turn already running on it (`busy`: one turn at a time per
 instance, not queued), CLI binary not found (`not_found`), unsafe key file
 (`permission_denied`), the rungs' exec gates as for `exec`.
@@ -358,7 +359,14 @@ The final reply when the CLI printed a result:
 
 `ok` is the CLI's own verdict. A CLI that exits without a result is
 `turn_failed` with the exit code or signal and the last 4 KiB of its stderr;
-a deadline is `timeout`; a cancelled turn (client gone, daemon stopping) is
+a deadline is `timeout`. Once the CLI exits, its pipes get 2 s (tool
+children still writing); then whatever is left is killed and the turn
+completes normally. If the instance is hibernated, destroyed or stopped by
+a storage verdict during a turn, the turn's tree is killed and reaped first,
+a `result` event `{"ok":false,"error":"instance stopped"}` is sent and the
+reply is `invalid_state`; nothing is saved. A session id the CLI prints that
+is not `[A-Za-z0-9._:-]{1,128}` (no leading `-`) fails the turn
+(`turn_failed`) and is never saved. A cancelled turn (client gone, daemon stopping) is
 killed. The CLI session id is saved in `agent.json` whenever the CLI printed
 one (also for a failed turn), so the next turn resumes it; hibernate and
 resume keep it. `pelican turn` exits 0 when `ok`, 1 otherwise, 124 on a
