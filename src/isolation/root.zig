@@ -75,6 +75,29 @@ pub const Rootfs = struct {
     /// Mountpoint for the merged root; created if missing. Default:
     /// `<dirname(upper)>/merged`.
     merged: ?[]const u8 = null,
+    /// Host paths bound over the assembled rootfs, in order (parents
+    /// before children): image host binds (`/usr`, ...), agent CLI
+    /// binaries, the agent home.
+    binds: []const Bind = &.{},
+};
+
+/// One host path bound into the rung-full rootfs. The child re-opens
+/// `src` inside its own mount namespace (no symlink in any component, while
+/// it still has the parent's host ids), refuses to start unless that is the
+/// pinned file (same device and inode), creates the mountpoint `dst` in the
+/// merged root (in the overlay upper) and binds it there: nosuid, nodev,
+/// read-only unless `writable`, keeping the source mount's locked flags.
+pub const Bind = struct {
+    /// Absolute host path, symlink-free.
+    src: []const u8,
+    /// Caller's pin of `src` (O_PATH is enough, >= 3); open until launch returns.
+    src_fd: std.posix.fd_t,
+    /// Destination relative to the rootfs root ("usr", "opt/pelican/agents/claude"):
+    /// no leading '/', no "." or ".." or empty component.
+    dst: []const u8,
+    /// `src` is a regular file (the mountpoint is an empty file); else a dir.
+    file: bool = false,
+    writable: bool = false,
 };
 
 /// Syscalls denied by seccomp after setup (SCOPE.md §d). io_uring_* fail

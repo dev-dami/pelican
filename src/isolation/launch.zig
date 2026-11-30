@@ -281,6 +281,9 @@ const Plan = struct {
     /// never resolves a host path it may not be allowed to search.
     dir_pins: []const LowerPin = &.{},
     merged_fd: fd_t = -1,
+    /// Rootfs.binds, pinned by the parent; re-pinned by the child like
+    /// `lower_pins`, then bound in setupRootfs.
+    bind_pins: []const BindPin = &.{},
     /// Workspace path and the dir the parent pinned for it.
     workspace: ?Z = null,
     ws_pin: fd_t = -1,
@@ -315,6 +318,7 @@ const Plan = struct {
 };
 
 const LowerPin = struct { path: Z, fd: fd_t, ino: u64, major: u32, minor: u32 };
+const BindPin = struct { pin: LowerPin, dst: Z, file: bool, writable: bool };
 
 // ---------------------------------------------------------------- child side
 
@@ -367,6 +371,68 @@ fn becomeRootInNs(p: *const Plan) void {
 fn repinLowers(p: *const Plan) void {
     repinList(p, p.lower_pins, "rootfs lower layer", hooks.lower_swapped);
     repinList(p, p.dir_pins, "rootfs upper/work/merged dir", false);
+    repinBinds(p);
+}
+
+/// Rootfs.binds: like repinList, for files or dirs, refusing symlinks.
+fn repinBinds(p: *const Plan) void {
+    var sb: [160]u8 = undefined;
+    for (p.bind_pins) |b| {
+        const nfd = switch (sys.openat2(linux.AT.FDCWD, b.pin.path, .{ .PATH = true, .CLOEXEC = true }, sys.RESOLVE_NO_SYMLINKS | sys.RESOLVE_NO_MAGICLINKS)) {
+            .fd => |f| f,
+            .err => |e| fail(p, std.fmt.bufPrint(&sb, "re-open bind source {s} (no symlinks)", .{b.pin.path}) catch "re-open bind source", e),
+        };
+        var st: linux.Statx = undefined;
+        check(p, linux.statx(nfd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st), "stat bind source");
+        if (!st.mask.INO or st.ino != b.pin.ino or st.dev_major != b.pin.major or st.dev_minor != b.pin.minor)
+            fail(p, std.fmt.bufPrint(&sb, "bind source {s} no longer names the pinned file", .{b.pin.path}) catch "bind source replaced", .STALE);
+        check(p, linux.dup3(nfd, b.pin.fd, @as(u32, @bitCast(linux.O{ .CLOEXEC = true }))), "dup3 bind source");
+        sys.close(nfd);
+    }
+}
+
+/// Mountpoint `dst` (relative to the cwd, the merged root): every parent
+/// dir, then a dir or an empty file. Existing entries are fine.
+fn makeMountpoint(p: *const Plan, dst: Z, file: bool) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const d = std.mem.span(dst);
+    if (d.len >= buf.len) failMsg(p, "bind destination too long");
+    @memcpy(buf[0..d.len], d);
+    buf[d.len] = 0;
+    var i: usize = 0;
+    while (i < d.len) : (i += 1) {
+        if (buf[i] != '/') continue;
+        buf[i] = 0;
+        mkdirOk(p, @ptrCast(&buf));
+        buf[i] = '/';
+    }
+    if (!file) return mkdirOk(p, dst);
+    const rc = linux.openat(linux.AT.FDCWD, dst, .{ .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o644);
+    check(p, rc, std.mem.span(dst));
+    sys.close(@intCast(rc));
+}
+
+/// Bind every pinned Rootfs.binds entry at its mountpoint, then remount it
+/// nosuid,nodev (+ro unless writable), keeping the flags the kernel locks
+/// on a mount copied into a user namespace (noexec, atime, ro).
+fn bindAll(p: *const Plan) void {
+    var sb: [160]u8 = undefined;
+    for (p.bind_pins) |b| {
+        makeMountpoint(p, b.dst, b.file);
+        var buf: [32]u8 = undefined;
+        const src = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{b.pin.fd}) catch unreachable;
+        check(p, linux.mount(src, b.dst, null, linux.MS.BIND, 0), std.fmt.bufPrint(&sb, "bind {s} at /{s}", .{ b.pin.path, b.dst }) catch "bind");
+        var flags: u32 = linux.MS.BIND | linux.MS.REMOUNT | linux.MS.NOSUID | linux.MS.NODEV;
+        if (!b.writable) flags |= linux.MS.RDONLY;
+        if (sys.mountFlags(b.dst)) |st| {
+            if (st & 1 != 0) flags |= linux.MS.RDONLY; // ST_RDONLY
+            if (st & 8 != 0) flags |= linux.MS.NOEXEC; // ST_NOEXEC
+            if (st & 1024 != 0) flags |= linux.MS.NOATIME;
+            if (st & 2048 != 0) flags |= linux.MS.NODIRATIME;
+            if (st & 4096 != 0) flags |= linux.MS.RELATIME;
+        }
+        check(p, linux.mount(null, b.dst, null, flags, 0), std.fmt.bufPrint(&sb, "remount bind /{s} (nosuid,nodev{s})", .{ b.dst, if (b.writable) "" else ",ro" }) catch "remount bind");
+    }
 }
 
 fn repinList(p: *const Plan, pins: []const LowerPin, what: []const u8, swapped: bool) void {
@@ -442,6 +508,7 @@ fn setupRootfs(p: *const Plan, ws_fd: fd_t) void {
         check(p, linux.mount(src, "workspace", null, linux.MS.BIND | linux.MS.REC, 0), "bind workspace at /workspace");
         sys.close(ws_fd);
     }
+    bindAll(p);
     // hidepid=invisible: a process of another uid (none should exist in
     // the namespace) is not even listed.
     check(p, linux.mount("proc", "proc", "proc", linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC, @intFromPtr(@as(Z, "hidepid=invisible"))), "mount /proc");
@@ -942,6 +1009,53 @@ fn dirPins(arena: std.mem.Allocator, diag: ?*root.Diag, paths: []const []const u
         lp.* = .{ .path = try arena.dupeZ(u8, path), .fd = fd, .ino = st.ino, .major = st.dev_major, .minor = st.dev_minor };
     }
     return out;
+}
+
+/// Check and stat every Rootfs.binds entry (parent side).
+fn bindPins(arena: std.mem.Allocator, diag: ?*root.Diag, binds: []const root.Bind) Error![]const BindPin {
+    const out = try arena.alloc(BindPin, binds.len);
+    for (binds, out) |b, *bp| {
+        if (!validBindDst(b.dst) or b.src.len == 0 or b.src[0] != '/') {
+            diagSet(diag, "isolation: bind {s} -> {s}: destination must be relative with no '.', '..' or empty component; source absolute", .{ b.src, b.dst });
+            return error.InvalidSpec;
+        }
+        var st: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .INO = true };
+        if (b.src_fd < 3 or !sys.ok(linux.statx(b.src_fd, "", linux.AT.EMPTY_PATH, mask, &st)) or !st.mask.INO) {
+            diagSet(diag, "isolation: bind {s}: fd {d} is not an open file (>= 3)", .{ b.src, b.src_fd });
+            return error.InvalidSpec;
+        }
+        if (if (b.file) !linux.S.ISREG(st.mode) else !linux.S.ISDIR(st.mode)) {
+            diagSet(diag, "isolation: bind {s}: expected a {s}", .{ b.src, if (b.file) "regular file" else "directory" });
+            return error.InvalidSpec;
+        }
+        bp.* = .{
+            .pin = .{ .path = try arena.dupeZ(u8, b.src), .fd = b.src_fd, .ino = st.ino, .major = st.dev_major, .minor = st.dev_minor },
+            .dst = try arena.dupeZ(u8, b.dst),
+            .file = b.file,
+            .writable = b.writable,
+        };
+    }
+    return out;
+}
+
+fn validBindDst(d: []const u8) bool {
+    if (d.len == 0 or d[0] == '/' or std.mem.indexOfScalar(u8, d, 0) != null) return false;
+    var it = std.mem.splitScalar(u8, d, '/');
+    while (it.next()) |c| {
+        if (c.len == 0 or std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) return false;
+    }
+    return true;
+}
+
+test "validBindDst" {
+    try std.testing.expect(validBindDst("usr"));
+    try std.testing.expect(validBindDst("opt/pelican/agents/claude"));
+    try std.testing.expect(!validBindDst("/usr"));
+    try std.testing.expect(!validBindDst("a/../b"));
+    try std.testing.expect(!validBindDst("a//b"));
+    try std.testing.expect(!validBindDst(""));
+    try std.testing.expect(!validBindDst("a/."));
 }
 
 /// `lowerdir=top:...:bottom,upperdir=U,workdir=W[,userxattr]`.
@@ -1543,6 +1657,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
         plan.overlay = try overlayOptions(arena, opt_rf, false);
         plan.overlay_ux = try overlayOptions(arena, opt_rf, true);
         plan.merged_fd = plan.dir_pins[2].fd;
+        plan.bind_pins = try bindPins(arena, spec.diag, spec.rootfs.binds);
         if (spec.workspace) |ws| {
             if (spec.workspace_fd) |g| {
                 try checkGivenPin(spec.diag, "workspace", ws, g);

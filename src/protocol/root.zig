@@ -51,6 +51,8 @@ pub const Method = enum {
     ping,
     /// Version handshake; must be the first request on a connection.
     hello,
+    /// One agent turn (card a2-turn): streams `<inst>.agent.*` events.
+    turn,
 
     pub fn wireName(m: Method) []const u8 {
         return switch (m) {
@@ -93,6 +95,8 @@ pub const code = struct {
     pub const peer_rejected = "peer_rejected";
     /// exec on an instance that was spawned without a program.
     pub const no_program = "no_program";
+    /// An agent turn ended without a result (card a2-turn).
+    pub const turn_failed = "turn_failed";
 };
 
 /// Lifecycle event names the daemon publishes as `<instance>.<verb>`.
@@ -505,6 +509,13 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "memory_max", .kind = .uint },
     .{ .method = .spawn, .key = "cpu_weight", .kind = .uint },
     .{ .method = .spawn, .key = "argv", .kind = .str_array },
+    .{ .method = .spawn, .key = "agent", .kind = .string },
+    .{ .method = .spawn, .key = "model", .kind = .string },
+    .{ .method = .spawn, .key = "tools", .kind = .str_array },
+    .{ .method = .turn, .key = "name", .kind = .string },
+    .{ .method = .turn, .key = "instance", .kind = .string },
+    .{ .method = .turn, .key = "prompt", .kind = .string },
+    .{ .method = .turn, .key = "timeout_s", .kind = .uint },
     .{ .method = .exec, .key = "argv", .kind = .str_array },
     .{ .method = .read, .key = "path", .kind = .string },
     .{ .method = .read, .key = "offset", .kind = .uint },

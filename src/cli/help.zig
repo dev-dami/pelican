@@ -19,7 +19,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--agent KIND] [--model M] [--tools LIST] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -30,9 +30,14 @@ pub const commands = [_]Command{
     \\  --memory SIZE     memory cap (memory.max), e.g. 512M, 1G, 1.5GiB;
     \\                    within instance.memory_min..memory_max
     \\  --cpu-weight N    cgroup cpu.weight, 1..10000
+    \\  --agent KIND      a per-turn agent instance (claude or codex): no
+    \\                    program; each `pelican turn` runs the CLI once
+    \\  --model M         agent model (default: the CLI's)
+    \\  --tools LIST      claude tools allowed without a prompt (a,b,c)
     \\
     \\Example:
     \\  pelican spawn review-agent --memory 1G -- sleep infinity
+    \\  pelican spawn helper --agent claude
     \\
     },
     .{ .name = "exec", .group = .instances, .summary = "run a command inside an instance", .usage = "exec <name> -- <command> [args...]", .body =
@@ -43,6 +48,23 @@ pub const commands = [_]Command{
     \\
     \\Example:
     \\  pelican exec review-agent -- make test
+    \\
+    },
+    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--timeout DURATION] [--json]", .body =
+    \\Runs the instance's agent CLI (claude or codex) once, headless, on
+    \\<prompt>, resuming the agent's session from the previous turn. The
+    \\reply streams to stdout; tool calls and usage go to stderr. Between
+    \\turns nothing runs in the instance. One turn at a time per instance.
+    \\Exit code: 0 when the agent reports success, 1 otherwise, 124 on a
+    \\timeout.
+    \\
+    \\  --timeout D       kill the turn (its whole process tree) after D,
+    \\                    e.g. 90s, 10m (default: agents.turn_timeout)
+    \\  --json            print every event as a JSON line
+    \\
+    \\Example:
+    \\  pelican spawn helper --agent claude
+    \\  pelican turn helper "add a README with build steps"
     \\
     },
     .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <name> <path> [--offset N] [--length N]", .body =
