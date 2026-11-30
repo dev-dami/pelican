@@ -408,6 +408,27 @@ sleep 0.3
 for f in bus wsbus abs2; do
   [[ "$(grep -c accepted "$T/$f.log")" == 1 ]] || fail "listener $f logged a connection from a sandbox: $(cat "$T/$f.log")"
 done
+# --- light rootless TCP: network allowed reaches a host listener, denied does not
+# Landlock ABI 4+ used to handle TCP connect with no port rules whatever the
+# policy, so network "allow" still got EACCES (agents could not reach LLM
+# APIs). Allowed: the instance shares the host net namespace (same ns inode)
+# and connects to the host's 127.0.0.1 listener. Denied: the connect fails.
+host_netns="$(readlink /proc/self/ns/net)"
+for net in --share-net ""; do
+  out="$("${ASU[@]}" "$H" run --rung light $net --ws "$T/lws-tu" --ro "$H" -- /bin/sh -c "
+readlink /proc/self/ns/net
+$H probe connect 127.0.0.1 $PORT
+" 2>&1)" || true
+  if [[ -n "$net" ]]; then
+    expect "light rootless share-net same netns" "$host_netns" "$(echo "$out" | sed -n 1p)"
+    expect "light rootless share-net tcp connect" "connect: OK" "$out"
+  else
+    reject "light rootless netns same netns" "$host_netns" "$(echo "$out" | sed -n 1p)"
+    reject "light rootless netns tcp connect" "connect: OK" "$out"
+    expect "light rootless netns tcp connect fails" "connect: " "$out"
+  fi
+done
+
 # An inherited AF_UNIX fd: refused as stdio, closed when above stdio.
 out="$(python3 - "$H" "$T/lws-root" <<'EOF' 2>&1
 import socket, subprocess, sys
