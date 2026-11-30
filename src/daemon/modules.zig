@@ -2193,6 +2193,7 @@ pub const Modules = struct {
         };
         if (@hasField(be.Backend.VTable, "owner")) v.owner = ownerOf;
         if (@hasField(be.Backend.VTable, "drain")) v.drain = drain;
+        v.flush = flush;
         if (@hasField(be.Backend.VTable, "has_program")) v.has_program = hasProgramVt;
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
         if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
@@ -2623,7 +2624,7 @@ pub const Modules = struct {
         }
     }
 
-    const EmitCore = struct { seq: u64 = 0, durable: bool = false, actions: u32 = 0 };
+    const EmitCore = struct { seq: u64 = 0, durable: bool = false, pending: bool = false, actions: u32 = 0, err: ?anyerror = null };
 
     fn journal(self: *Modules, a: std.mem.Allocator, kind: []const u8, topic: []const u8, source: []const u8, payload: ?std.json.Value) EmitCore {
         var rec = protocol.Obj.init(a);
@@ -2632,24 +2633,30 @@ pub const Modules = struct {
         rec.str(a, "source", source) catch {};
         rec.put(a, "payload", payload orelse .null) catch {};
         var res: EmitCore = .{};
+        // One seq per event: a journaled event keeps the seq the journal
+        // gave it (durable once fsynced); only an event the journal refused
+        // outright (blocked, nothing buffered) takes a fallback seq, below
+        // the persisted floor so no restart hands it out again. If not even
+        // the floor can move, the event fails.
         if (std.json.Stringify.valueAlloc(a, rec.value(), .{})) |bytes| {
             if (self.st.appendEvent(bytes)) |seq| {
                 res.seq = seq;
-                res.durable = true;
+                res.durable = self.st.j.durable_seq >= seq;
+                res.pending = !res.durable;
+                return res;
             } else |_| {}
         } else |_| {}
-        if (!res.durable) res.seq = self.reserveSeq();
+        res.seq = self.st.j.takeSeq() catch |e| {
+            res.err = e;
+            return res;
+        };
         return res;
     }
 
-    /// A seq for an event the journal could not take (disk full): taken
-    /// from the journal's own counter, so it never repeats a seq journaled
-    /// before (also across restarts) nor one the journal hands out later
-    /// (seq 0 made the server count from 1 again after every restart).
-    fn reserveSeq(self: *Modules) u64 {
-        const seq = self.st.j.next_seq;
-        self.st.j.next_seq += 1;
-        return seq;
+    fn flush(p: *anyopaque) be.FlushState {
+        const self = me(p);
+        self.st.j.tick() catch {};
+        return .{ .durable_seq = self.st.j.durable_seq, .blocked = self.st.j.healthState() != .ok };
     }
 
     /// `actor`: whose rights the actions it fires run with; null = the
@@ -2794,10 +2801,16 @@ pub const Modules = struct {
             // Same path as any event (journaled, a real seq), recorded as
             // scoped so nothing treats it as the instance's own event.
             const r = self.journal(a, "scoped_event", topic, source, payload);
-            return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .actions = 0, .scoped = true } };
+            if (r.err) |e| return emitFailed(a, e);
+            return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .pending = r.pending, .actions = 0, .scoped = true } };
         }
         const r = self.emitCore(a, topic, source, payload, if (isAdmin(caller.uid)) null else caller.uid);
-        return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .actions = r.actions } };
+        if (r.err) |e| return emitFailed(a, e);
+        return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .pending = r.pending, .actions = r.actions } };
+    }
+
+    fn emitFailed(a: std.mem.Allocator, e: anyerror) be.Outcome(be.EmitResult) {
+        return be.fromError(be.EmitResult, a, "journal", "record the event (its seq cannot be persisted)", e);
     }
 
     fn status(p: *anyopaque, a: std.mem.Allocator) be.Outcome(be.Status) {
@@ -3638,6 +3651,10 @@ pub const Modules = struct {
         self.holdEvents();
         defer self.releaseEvents();
         self.reap(a);
+        // Group commit: flush records buffered past the sync interval even
+        // when no further append comes (an emitted event must not wait in
+        // RAM for the next one); a blocked journal retries here too.
+        self.st.j.tick() catch {};
         self.sampleActivity(a, loop_mod.wallMs());
         self.storageTick(a);
         admission.sample(self);
@@ -5480,7 +5497,8 @@ test "i2: emits into another owner's instance namespace look like any emit but s
     try std.testing.expect(other == .ok and other.ok.scoped and other.ok.actions == 0);
     const free = b.emit(a, bob, "nobody.ready", "uid:4343", null);
     try std.testing.expect(free == .ok and !free.ok.scoped);
-    try std.testing.expectEqual(free.ok.durable, other.ok.durable);
+    // Both journaled alike (each durable now or once the group commit lands).
+    try std.testing.expectEqual(free.ok.durable or free.ok.pending, other.ok.durable or other.ok.pending);
     // Its owner is still refused (it knows the instance).
     try std.testing.expect(b.emit(a, alice, "alpha.ready", "uid:4242", null) == .fail);
     const dup_bob = b.spawn(a, .{ .name = "alpha", .caller = bob });
@@ -5667,4 +5685,22 @@ test "i2: a busy instance is marked active by its CPU, not only by API calls" {
     try std.testing.expectEqual(@as(i64, 11_000), meta.last_active_ms);
     m.sampleActivity(a, 12_000); // nothing since
     try std.testing.expectEqual(@as(i64, 11_000), meta.last_active_ms);
+}
+
+test "b3: an emit is durable only once fsynced; a pending one turns durable through flush" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    m.st.j.opts.sync_interval_ms = 1 << 30; // hold the group commit
+    const r = b.emit(a, .{ .uid = 0, .gid = 0 }, "b3.x", "test", null);
+    try std.testing.expect(r == .ok);
+    try std.testing.expect(!r.ok.durable and r.ok.pending);
+    try std.testing.expect(m.st.j.durable_seq < r.ok.seq);
+    try std.testing.expect(b.flush().?.durable_seq < r.ok.seq);
+    m.st.j.opts.sync_interval_ms = 0; // the interval is due
+    const st = b.flush().?;
+    try std.testing.expect(!st.blocked and st.durable_seq >= r.ok.seq);
 }

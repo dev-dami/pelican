@@ -157,6 +157,21 @@ const Waiter = struct {
     delivered: u32 = 0,
 };
 
+/// An emit reply held until its event is fsynced (group commit).
+const PendingEmit = struct {
+    conn_id: u32,
+    req_id: u64,
+    seq: u64,
+    delivered: u32,
+    actions: u32,
+    /// Monotonic ms: answer `durable: false` if not durable by then.
+    deadline: i64,
+};
+
+/// Longest an emit reply waits for its fsync before it answers
+/// `durable: false` (the event stays journaled and is retried).
+const emit_durable_wait_ms = 2000;
+
 const Exec = struct {
     id: u32,
     conn_id: u32,
@@ -229,6 +244,7 @@ pub const Server = struct {
     loop: Loop,
     conns: std.AutoHashMapUnmanaged(u32, *Conn) = .empty,
     waiters: std.ArrayList(Waiter) = .empty,
+    pending_emits: std.ArrayList(PendingEmit) = .empty,
     execs: std.ArrayList(*Exec) = .empty,
     /// Killed execs not reaped yet (pidfd still open, retried each turn).
     reaping: std.ArrayList(*Exec) = .empty,
@@ -271,6 +287,7 @@ pub const Server = struct {
         self.waiters.deinit(self.gpa);
         for (self.turnq.items.items) |q| self.freeQueued(q.payload);
         self.turnq.deinit(self.gpa);
+        self.pending_emits.deinit(self.gpa);
         for (self.execs.items) |e| self.cancelExec(e);
         self.execs.deinit(self.gpa);
         // Last chance: the processes were SIGKILLed; wait for each.
@@ -323,6 +340,8 @@ pub const Server = struct {
             due = @min(due, self.connDeadline(c.*));
         }
         if (self.reaping.items.len > 0) due = @min(due, now + 50);
+        // Held emit replies: come back soon to flush the group commit.
+        if (self.pending_emits.items.len > 0) due = @min(due, now + 2);
         for (self.execs.items) |e| if (e.turn != null and !e.timed_out) {
             due = @min(due, e.deadline);
         };
@@ -332,6 +351,7 @@ pub const Server = struct {
         if (max_wait_ms >= 0) timeout = @min(timeout, max_wait_ms);
         const ready = try self.loop.wait(timeout);
         for (ready) |r| self.onReady(r);
+        self.answerEmits(false);
         self.expireWaiters(loop_mod.nowMs());
         self.expireTurns(loop_mod.nowMs());
         self.expireBodies(loop_mod.nowMs());
@@ -1143,12 +1163,19 @@ pub const Server = struct {
                         // Scoped (another owner's instance namespace): the
                         // publisher alone, admins excluded.
                         const delivered = self.deliver(topic, source, seq, payload, c.uid, !r.scoped);
-                        var o = Obj.init(a);
-                        try o.int(a, "seq", seq);
-                        try o.boolean(a, "durable", r.durable);
-                        try o.int(a, "delivered", delivered);
-                        try o.int(a, "actions", r.actions);
-                        self.sendResult(c, req.id, o.value());
+                        // `durable` means fsynced: a journaled event not
+                        // fsynced yet waits for the group commit.
+                        if (r.pending and self.backend.vt.flush != null) {
+                            try self.pending_emits.append(self.gpa, .{
+                                .conn_id = c.id,
+                                .req_id = req.id,
+                                .seq = seq,
+                                .delivered = @intCast(@min(delivered, std.math.maxInt(u32))),
+                                .actions = r.actions,
+                                .deadline = loop_mod.nowMs() + emit_durable_wait_ms,
+                            });
+                            self.answerEmits(false);
+                        } else self.sendEmit(c, req.id, seq, r.durable, delivered, r.actions);
                     },
                 }
             },
@@ -1274,6 +1301,38 @@ pub const Server = struct {
         for (self.backend.drain(a)) |ev| {
             self.emitted += 1;
             _ = self.deliver(ev.topic, ev.source, if (ev.seq != 0) ev.seq else self.emitted, ev.payload, ev.owner, true);
+        }
+    }
+
+    fn sendEmit(self: *Server, c: *Conn, id: u64, seq: u64, durable: bool, delivered: usize, acts: u32) void {
+        var buf: [256]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        const a = fba.allocator();
+        var o = Obj.init(a);
+        o.int(a, "seq", seq) catch {};
+        o.boolean(a, "durable", durable) catch {};
+        o.int(a, "delivered", delivered) catch {};
+        o.int(a, "actions", acts) catch {};
+        self.sendResult(c, id, o.value());
+    }
+
+    /// Answer held emits whose event is now durable; `durable: false` for
+    /// the rest once the journal is blocked, their wait ran out, or `final`
+    /// (stopping). A closed connection's entry is dropped.
+    fn answerEmits(self: *Server, final: bool) void {
+        if (self.pending_emits.items.len == 0) return;
+        const st = self.backend.flush() orelse be.FlushState{ .durable_seq = 0, .blocked = true };
+        const now = loop_mod.nowMs();
+        var i: usize = 0;
+        while (i < self.pending_emits.items.len) {
+            const pe = self.pending_emits.items[i];
+            const durable = pe.seq <= st.durable_seq;
+            if (!durable and !st.blocked and !final and now < pe.deadline) {
+                i += 1;
+                continue;
+            }
+            if (self.conns.get(pe.conn_id)) |c| self.sendEmit(c, pe.req_id, pe.seq, durable, pe.delivered, pe.actions);
+            _ = self.pending_emits.orderedRemove(i);
         }
     }
 
@@ -1869,6 +1928,8 @@ pub const Server = struct {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         self.backend.shutdown(ar.allocator());
+        // The journal was synced by shutdown: answer held emits now.
+        self.answerEmits(true);
         for (self.waiters.items) |w| {
             if (self.conns.get(w.conn_id)) |c| self.sendError(c, w.req_id, protocol.code.shutting_down, "daemon is shutting down");
             self.gpa.free(w.pattern);

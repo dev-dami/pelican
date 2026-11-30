@@ -496,9 +496,10 @@ itself, `--purge` removes it once nothing else is in it.
 The daemon refuses to start, rather than guess, when its journal
 (`<data dir>/journal/`) is damaged. The message names the file and, for a
 segment, the byte offset, e.g. `journal corrupt: seg-0000000000000003.log
-offset 81920: bad frame followed by valid data` or `journal corrupt:
-journal/MANIFEST: MANIFEST checksum mismatch`. A torn write at the very end
-(a crash mid-write) is repaired by itself and never gets here.
+offset 81920: bad frame inside the committed (fsynced) part of the segment`
+or `journal corrupt: journal/MANIFEST: MANIFEST checksum mismatch`. Whatever
+a crash leaves past the last acknowledged write (a torn or unacknowledged
+batch) is dropped by itself and never gets here.
 
 1. Keep the files. Do not delete or edit anything under the data dir yet.
 2. Take a copy of the whole data dir first, with the daemon stopped:
@@ -508,7 +509,9 @@ journal/MANIFEST: MANIFEST checksum mismatch`. A torn write at the very end
    - Restore the data dir from your own backup, if you have a recent one.
    - Move the journal aside: `mv <data dir>/journal <data dir>/journal.bad`.
      The daemon starts with an empty journal and adopts every instance from
-     its `instances/<id>/meta.json`; workspaces are untouched. You lose the
+     its `instances/<id>/meta.json`; workspaces are untouched. New event
+     seqs continue above the old ones (the floor is kept in
+     `<data dir>/journal.seq`, outside `journal/`; leave it in place). You lose the
      event history and any state change newer than that instance's last
      `meta.json` (an instance can come back in an older state, e.g.
      hibernated instead of active).
@@ -590,7 +593,11 @@ When the data dir's filesystem is full, commands fail with "no space left on
 device" and `pelican status` shows `journal: blocked`. The pending journal
 batch is held in memory (lost only if the daemon dies before space is
 freed) and is written by the next change once space is freed, which clears
-`blocked` without a restart. A
+`blocked` without a restart. That holds wherever the disk fills up: at the
+write, at the fsync (delayed allocation) or at the COMMIT marker. Events
+emitted meanwhile say `(not durable)`; their seqs are never handed out
+again (also not after a restart). An emit fails outright only if the seq
+floor `<data dir>/journal.seq` cannot be written either. A
 `hibernate` that stops the process but cannot write its checkpoint leaves
 the instance `evicted` (its workspace files are kept), so `list` matches
 what runs.
