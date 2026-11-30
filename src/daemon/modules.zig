@@ -149,6 +149,10 @@ pub const Modules = struct {
     /// program exits they are hibernated (workspace kept) right after
     /// `<id>.completed`/`<id>.failed` is published. Keys in instAlloc.
     hib_after: std.StringHashMapUnmanaged(void) = .empty,
+    /// Instances whose last end was an OOM kill (memory.oom.group takes the
+    /// whole instance): exec says so instead of generic advice. Cleared on
+    /// the next start. Keys in instAlloc.
+    last_oom: std.StringHashMapUnmanaged(void) = .empty,
     /// Last CPU/IO counters per running instance: activity comes from the
     /// workload, not only from API calls (idle eviction).
     activity: std.StringHashMapUnmanaged(Activity) = .empty,
@@ -323,6 +327,7 @@ pub const Modules = struct {
         self.limit_fails.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
+        self.last_oom.deinit(self.gpa);
         self.activity.deinit(self.gpa);
         self.warnings.deinit(self.gpa);
         self.failed.deinit(self.gpa);
@@ -561,6 +566,7 @@ pub const Modules = struct {
         self.cg_info.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
+        self.last_oom.deinit(self.gpa);
         var mit = self.inst_mem.valueIterator();
         while (mit.next()) |ar| {
             ar.*.deinit();
@@ -623,6 +629,7 @@ pub const Modules = struct {
         _ = self.limit_fails.remove(name);
         _ = self.adopted.remove(name);
         _ = self.hib_after.remove(name);
+        _ = self.last_oom.remove(name);
         _ = self.activity.remove(name);
         _ = self.warnings.remove(name);
         _ = self.failed.remove(name);
@@ -1052,6 +1059,7 @@ pub const Modules = struct {
     /// Launch the instance's program inside its cgroup with the given limits.
     /// `stdin_fd` >= 0: the program's stdin (an action payload; not taken).
     fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit, stdin_fd: i32) !void {
+        _ = self.last_oom.remove(name); // a fresh generation
         const meta = try self.st.get(name);
         const ls = self.specs.get(name) orelse return error.NoCommand;
         if (ls.argv.len == 0) return error.NoCommand;
@@ -1455,8 +1463,11 @@ pub const Modules = struct {
             return be.fail(H, protocol.code.no_program, std.fmt.allocPrint(a, "instance {s} has no program; spawn it with -- <command>", .{name}) catch "instance has no program; spawn it with -- <command>");
         if (self.adopted.contains(name))
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was re-adopted after a daemon restart: its processes run on, but exec needs a fresh launch; hibernate and resume it", .{name}) catch "instance re-adopted; hibernate and resume it");
-        const proc = self.procs.get(name) orelse
+        const proc = self.procs.get(name) orelse {
+            if (self.last_oom.contains(name))
+                return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was killed: out of memory; resume it or raise --memory", .{name}) catch "instance was killed: out of memory; resume it or raise --memory");
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' has no running process (state {s}); resume it first", .{ name, @tagName(meta.state) }) catch "instance not running");
+        };
         var diag: isolation.Diag = .{};
         // OOM baseline before the exec exists: a kill during its start
         // counts too.
@@ -1522,6 +1533,7 @@ pub const Modules = struct {
         o.str(oa, "instance", oa.dupe(u8, name) catch return) catch return;
         if (code) |c| o.int(oa, if (c.exited) "exit_code" else "signal", c.v) catch return;
         if (reason.len > 0) o.str(oa, "reason", reason) catch return;
+        if (std.mem.eql(u8, reason, "oom")) self.markOom(name);
         const topic = std.fmt.allocPrint(oa, "{s}.failed", .{name}) catch return;
         self.say("instance {s} -> {s}{s}{s}", .{ name, topic, if (reason.len > 0) " reason " else "", reason });
         self.publish(topic, "pelican", o.value(), name);
@@ -1738,6 +1750,13 @@ pub const Modules = struct {
         if (plan.hibernate_after) self.markHibernateAfter(plan.instance);
         // Queued by the governor: it has not started (yet).
         return !std.mem.eql(u8, r.ok.state, "queued");
+    }
+
+    /// The instance's last end was an OOM kill.
+    fn markOom(self: *Modules, name: []const u8) void {
+        if (self.last_oom.contains(name)) return;
+        const ia = self.instAlloc(name) catch return;
+        self.last_oom.put(self.gpa, ia.dupe(u8, name) catch return, {}) catch {};
     }
 
     /// Remember that `name`'s program, when it exits, hibernates it.
@@ -2157,7 +2176,10 @@ pub const Modules = struct {
             var o = protocol.Obj.init(oa);
             o.str(oa, "instance", x.name) catch {};
             o.int(oa, if (x.exited) "exit_code" else "signal", x.code) catch {};
-            if (oom) o.str(oa, "reason", "oom") catch {};
+            if (oom) {
+                o.str(oa, "reason", "oom") catch {};
+                self.markOom(x.name);
+            }
             const topic = std.fmt.allocPrint(a, "{s}.{s}", .{ x.name, if (x.clean) "completed" else "failed" }) catch continue;
             self.say("instance {s} exited ({s} {d}{s}) -> {s}", .{ x.name, if (x.exited) "code" else "signal", x.code, if (oom) ", OOM-killed" else "", topic });
             self.publish(topic, "pelican", o.value(), x.name);
@@ -3249,6 +3271,25 @@ test "jf: an OOM kill is reported once across exit, eviction and stop paths" {
     try std.testing.expect(m.oomSince("o1"));
     try std.testing.expect(!m.oomSince("o1"));
     try std.testing.expect(m.oomPeek("o1") == null);
+}
+
+test "jf-judge: exec after an OOM kill of the instance says so" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    const b = m.backend();
+    // An instance with a saved program that is not running (as after an
+    // OOM kill): a launch spec, a store row, no proc.
+    try std.testing.expect(b.spawn(a, .{ .name = "om" }) == .ok);
+    const ia = try m.instAlloc("om");
+    try m.specs.put(m.gpa, try ia.dupe(u8, "om"), .{ .argv = &.{"/bin/true"} });
+    const plain = b.exec(a, .{ .uid = 0, .gid = 0 }, "om", &.{"/bin/true"});
+    try std.testing.expect(std.mem.indexOf(u8, plain.fail.message, "has no running process") != null);
+    m.publishFailed("om", null, "oom");
+    const e = b.exec(a, .{ .uid = 0, .gid = 0 }, "om", &.{"/bin/true"});
+    try std.testing.expectEqualStrings("instance 'om' was killed: out of memory; resume it or raise --memory", e.fail.message);
 }
 
 test "jf: a programless instance is marked in its row and exec on it says no_program" {
