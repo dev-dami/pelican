@@ -90,7 +90,7 @@ const Proc = struct {
     arena: *std.heap.ArenaAllocator,
     /// Modules.launch_gen when it was launched (launch-time settings).
     launch_gen: u64 = 0,
-    /// Full rung, network = "allow": the egress proxy in its netns.
+    /// network = "allow" (full and light): the egress proxy in its netns.
     egress: ?*egress.Proxy = null,
 
     /// Stop the proxy (joins its threads, closes its fds) and free the
@@ -169,6 +169,10 @@ pub const Modules = struct {
     /// the sandbox user). No entry: a record from before the sandbox
     /// mapping, never re-adopted after a crash.
     host_ids: std.StringHashMapUnmanaged(HostIds) = .empty,
+    /// Instances whose launch record says network = "deny" ran without a
+    /// net namespace (host refused it): seccomp's no-sockets fallback. Their
+    /// host netns is expected on re-adopt.
+    net_fallback: std.StringHashMapUnmanaged(void) = .empty,
     /// Instance cgroup generation (bumped per creation) and the last
     /// memory.events oom_kill read before its removal (governor).
     cg_info: std.StringHashMapUnmanaged(CgInfo) = .empty,
@@ -417,6 +421,7 @@ pub const Modules = struct {
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
+        self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.limit_fails.deinit(self.gpa);
         self.stopAdoptedProxies();
@@ -523,8 +528,13 @@ pub const Modules = struct {
             .unavailable => |why| return self.degrade(try std.fmt.allocPrint(pa, "cgroup: {s}; instances run without memory limits", .{why})),
         };
         var b = base;
+        b.deployment = self.st.abs_dir;
         const tree = cgroup.setup(pa, b, self.hostLimits(self.cfg)) catch |e| {
             b.deinit();
+            if (base.inferred and (e == error.NotOwned or e == error.NotFound)) {
+                self.say("cgroup: started inside {s}/pelican/runtime, but that tree is not marked as this deployment's (data dir {s}); refusing to adopt or move anything there. Start the daemon in its own delegated cgroup", .{ base.path, self.st.abs_dir });
+                return error.CgroupNotOwned;
+            }
             // Policy: never adopt a tree that still holds processes or that
             // we did not mark; the operator stops/cleans it first.
             if (e == error.NotOwned or e == error.Exists or e == error.Busy) {
@@ -746,7 +756,8 @@ pub const Modules = struct {
             .cwd = "/",
             .workspace = ws,
             .run_dir = self.paths.run_dir,
-            .namespaces = .{ .net = self.wantNetns(rung) },
+            .namespaces = .{ .net = self.wantNetns() },
+            .net_proxy = self.wantEgress(rung),
             .stdin = .devnull,
             .stdout = .devnull,
             .stderr = .devnull,
@@ -791,15 +802,11 @@ pub const Modules = struct {
         return "";
     }
 
-    /// Whether a launch in `rung` gets its own net namespace. Full: always,
-    /// except the legacy network = "host" (allow goes through the egress
-    /// proxy). Light: only for deny (allow uses the host network there).
-    fn wantNetns(self: *Modules, rung: platform.Rung) bool {
-        return switch (self.cfg.security.network) {
-            .deny => true,
-            .allow => rung == .full,
-            .host => false,
-        };
+    /// Whether a launch in `rung` gets its own net namespace: always (full
+    /// and light; allow goes through the egress proxy), except the legacy
+    /// network = "host". limits_only has no namespaces at all.
+    fn wantNetns(self: *Modules) bool {
+        return self.cfg.security.network != .host;
     }
 
     /// The warning every network = "host" instance carries ("" otherwise).
@@ -811,25 +818,40 @@ pub const Modules = struct {
     /// The `status` line describing the network policy in effect.
     fn networkLine(self: *Modules, a: std.mem.Allocator) []const u8 {
         const full = if (self.rung) |r| r == .full else false;
+        const light = if (self.rung) |r| r == .light else false;
         return switch (self.cfg.security.network) {
             .deny => "network: deny (own net namespace, loopback only)",
-            .allow => if (full)
+            .allow => if (full or light)
                 (std.fmt.allocPrint(a, "network: allow via the egress proxy (127.0.0.1:{d} in each instance; egress_allow: {s}; private, link-local and host addresses refused)", .{ egress.default_port, if (self.cfg.security.egress_allow.len == 0) "any public host" else "listed hosts" }) catch "network: allow via the egress proxy")
             else
-                "network: allow (light rung: host network; the egress proxy needs the full rung, so host loopback services are reachable)",
+                "network: allow (limits_only: no namespaces, the host network is reachable)",
             .host => std.fmt.allocPrint(a, "network: WARNING {s}", .{self.networkNote()}) catch "network: host (NOT isolated)",
         };
     }
 
     /// Whether a launch in `rung` gets an egress proxy.
     fn wantEgress(self: *Modules, rung: platform.Rung) bool {
-        return rung == .full and self.cfg.security.network == .allow;
+        return rung != .limits_only and self.cfg.security.network == .allow;
     }
 
-    /// A listening socket on 127.0.0.1:3128 in the net namespace of `pid`
-    /// (not root: entering its user namespace first). Used before the
-    /// program is released (pre_go) and on re-adopt. Diag on failure.
-    fn egressListen(self: *Modules, name: []const u8, pid: linux.pid_t) !i32 {
+    /// A listening socket on 127.0.0.1:3128 in the net namespace of `pid`.
+    /// The namespace is opened once and verified, never re-resolved by
+    /// path: a pidfd pins the process while /proc/<pid>/ns/net is opened,
+    /// the process must still be alive afterwards, and the fd's identity
+    /// must equal `expect` (the netns re-adopt validated), so a reused pid
+    /// cannot redirect the listener into another namespace (the host's).
+    /// The helper re-checks that identity on the fd it joins. Not root:
+    /// the namespace's owning user namespace (NS_GET_USERNS on the netns
+    /// fd) is entered first. Used before the program is released (pre_go,
+    /// `pid` is our unreaped child) and on re-adopt. Diag on failure.
+    fn egressListen(self: *Modules, name: []const u8, pid: linux.pid_t, expect: ?egress.proxy.NsId) !i32 {
+        const prc = linux.pidfd_open(pid, 0);
+        if (linux.errno(prc) != .SUCCESS) {
+            self.setLaunchDiag("egress proxy: instance {s}: pidfd_open {d}: {s}", .{ name, pid, @tagName(linux.errno(prc)) });
+            return error.EgressProxyFailed;
+        }
+        const pidfd: i32 = @intCast(prc);
+        defer fsx.closeFd(pidfd);
         var pb: [64]u8 = undefined;
         const np = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
         const nrc = linux.open(np, .{ .CLOEXEC = true }, 0);
@@ -839,15 +861,35 @@ pub const Modules = struct {
         }
         const netns: i32 = @intCast(nrc);
         defer fsx.closeFd(netns);
+        if (pidfdGone(pidfd, 0)) {
+            self.setLaunchDiag("egress proxy: instance {s}: pid {d} exited while its net namespace was opened", .{ name, pid });
+            return error.EgressProxyFailed;
+        }
+        return self.egressListenFd(name, netns, expect);
+    }
+
+    /// The listener in the namespace of an already opened (pinned) netns
+    /// fd, whose identity must equal `expect` when given. Diag on failure.
+    fn egressListenFd(self: *Modules, name: []const u8, netns: i32, expect: ?egress.proxy.NsId) !i32 {
+        const got = egress.proxy.NsId.ofFd(netns) orelse {
+            self.setLaunchDiag("egress proxy: instance {s}: cannot stat its net namespace", .{name});
+            return error.EgressProxyFailed;
+        };
+        if (expect) |want| if (!got.eql(want)) {
+            self.setLaunchDiag("egress proxy: instance {s}: its net namespace is not the validated one", .{name});
+            return error.EgressProxyFailed;
+        };
         var userns: i32 = -1;
         defer if (userns >= 0) fsx.closeFd(userns);
         if (linux.geteuid() != 0) {
-            var ub: [64]u8 = undefined;
-            const up = std.fmt.bufPrintZ(&ub, "/proc/{d}/ns/user", .{pid}) catch unreachable;
-            const urc = linux.open(up, .{ .CLOEXEC = true }, 0);
-            if (linux.errno(urc) == .SUCCESS) userns = @intCast(urc);
+            const urc = linux.ioctl(netns, ns_get_userns, 0);
+            if (linux.errno(urc) != .SUCCESS) {
+                self.setLaunchDiag("egress proxy: instance {s}: owner of its net namespace: {s}", .{ name, @tagName(linux.errno(urc)) });
+                return error.EgressProxyFailed;
+            }
+            userns = @intCast(urc);
         }
-        return egress.proxy.listenInNetns(netns, userns, egress.default_port) catch |e| {
+        return egress.proxy.listenInNetns(netns, userns, egress.default_port, got) catch |e| {
             self.setLaunchDiag("egress proxy: instance {s}: cannot listen on 127.0.0.1:{d} in its net namespace: {s}", .{ name, egress.default_port, @errorName(e) });
             self.say("egress: {s}: {s}", .{ name, @errorName(e) });
             return error.EgressProxyFailed;
@@ -874,51 +916,87 @@ pub const Modules = struct {
         };
     }
 
-    /// Re-adopt (full rung): the instance's net namespace must match the
-    /// policy. In the host namespace while network is not "host" (a launch
-    /// from before f-net, or another config): refused, so it is killed
-    /// and comes back on resume in its own namespace. Own namespace with
-    /// "allow": the proxy is started again (null when not needed).
+    /// Re-adopt (full and light): the instance's net namespace must match the
+    /// policy. Every process in its cgroup (the whole list, never a
+    /// truncated one) is checked by namespace identity. One in the host
+    /// namespace while network is not "host" (a launch from before f-net,
+    /// or another config): refused. Otherwise all of them, the instance's
+    /// init included, must share ONE own namespace; processes split across
+    /// namespaces are refused. With "allow" the proxy is started again in
+    /// exactly that verified namespace; if that fails the instance is
+    /// refused too (killed; resume starts it fresh), never adopted without
+    /// its proxy. Refusals return an error: the caller kills the group.
     fn adoptNetwork(self: *Modules, id: []const u8, g: cgroup.Group) !?*egress.Proxy {
         const rung = self.rung orelse return null;
-        if (rung != .full) return null;
-        var hb: [64]u8 = undefined;
-        const hl = linux.readlink("/proc/self/ns/net", &hb, hb.len);
-        if (linux.errno(hl) != .SUCCESS) return error.NetnsUnverifiable;
-        const host = hb[0..hl];
-        const buf = try self.gpa.alloc(linux.pid_t, 8192);
-        defer self.gpa.free(buf);
-        const pids = cgroup.procs(g, buf) catch return error.NetnsUnverifiable;
-        var first: ?linux.pid_t = null;
-        for (pids) |pid| {
-            var pb: [64]u8 = undefined;
-            const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
-            var lb: [64]u8 = undefined;
-            const l = linux.readlink(path, &lb, lb.len);
-            switch (linux.errno(l)) {
-                .SUCCESS => {},
-                .NOENT, .SRCH => continue, // exited meanwhile
-                else => return error.NetnsUnverifiable,
-            }
-            const own = !std.mem.eql(u8, lb[0..l], host);
-            if (!own and self.cfg.security.network != .host) {
+        if (rung == .limits_only) return null;
+        const host = egress.proxy.NsId.ofPath("/proc/self/ns/net") orelse return error.NetnsUnverifiable;
+        const pids = try self.allProcs(g);
+        defer self.gpa.free(pids.buf);
+        var want: ?egress.proxy.NsId = null;
+        // The netns fd of the first pinned member in it: the proxy binds
+        // through this very fd, never through a pid again.
+        var kept: i32 = -1;
+        defer if (kept >= 0) fsx.closeFd(kept);
+        for (pids.list) |pid| {
+            const m = pinMember(pid, g);
+            const fd = switch (m) {
+                .gone => continue, // exited (or reaped) meanwhile: next member
+                .err => return error.NetnsUnverifiable,
+                .netns => |f| f,
+            };
+            var close_fd = true;
+            defer if (close_fd) fsx.closeFd(fd);
+            const ns = egress.proxy.NsId.ofFd(fd) orelse return error.NetnsUnverifiable;
+            if (ns.eql(host)) {
+                if (self.cfg.security.network == .host) continue;
+                // Deny on a host that refused the namespace: launched with
+                // the no-sockets seccomp fallback (its launch record says so).
+                if (self.cfg.security.network == .deny and self.net_fallback.contains(id)) continue;
                 self.say("restart: {s}: pid {d} runs in the host network namespace but security.network = \"{s}\" requires its own; refusing to re-adopt it (it is stopped; resume starts it isolated)", .{ id, pid, @tagName(self.cfg.security.network) });
                 return error.HostNetns;
             }
-            if (first == null and own) first = pid;
+            if (want) |w| {
+                if (!w.eql(ns)) {
+                    self.say("restart: {s}: its processes are in different net namespaces (pid {d}); refusing to re-adopt it", .{ id, pid });
+                    return error.NetnsMismatch;
+                }
+            } else {
+                want = ns;
+                kept = fd;
+                close_fd = false;
+            }
         }
         if (!self.wantEgress(rung)) return null;
-        const pid = first orelse return null;
-        const lfd = self.egressListen(id, pid) catch {
-            self.say("restart: {s}: egress proxy not restored ({s}); the instance has no network until hibernate + resume", .{ id, self.launchDiag() });
-            return null;
+        if (kept < 0) {
+            self.say("restart: {s}: no live process in its own net namespace to restore the egress proxy in; refusing to re-adopt it", .{id});
+            return error.NetnsUnverifiable;
+        }
+        const lfd = self.egressListenFd(id, kept, want) catch {
+            self.say("restart: {s}: egress proxy not restored ({s}); refusing to re-adopt it (it is stopped; resume starts it fresh)", .{ id, self.launchDiag() });
+            return error.EgressProxyFailed;
         };
         const px = self.egressServe(id, lfd) catch {
-            self.say("restart: {s}: egress proxy not restored ({s})", .{ id, self.launchDiag() });
-            return null;
+            self.say("restart: {s}: egress proxy not restored ({s}); refusing to re-adopt it (it is stopped; resume starts it fresh)", .{ id, self.launchDiag() });
+            return error.EgressProxyFailed;
         };
         self.say("restart: {s}: egress proxy restored in its net namespace", .{id});
         return px;
+    }
+
+    /// Every pid in `g`'s cgroup.procs: the buffer grows until the list
+    /// fits (up to 4M pids, the kernel's pid_max ceiling), never truncated.
+    fn allProcs(self: *Modules, g: cgroup.Group) !struct { buf: []linux.pid_t, list: []linux.pid_t } {
+        var cap: usize = 8192;
+        while (true) : (cap *= 4) {
+            const buf = try self.gpa.alloc(linux.pid_t, cap);
+            const got = cgroup.procs(g, buf) catch {
+                self.gpa.free(buf);
+                return error.NetnsUnverifiable;
+            };
+            if (got.len < cap) return .{ .buf = buf, .list = got };
+            self.gpa.free(buf);
+            if (cap >= 4 * 1024 * 1024) return error.NetnsUnverifiable;
+        }
     }
 
     fn stopAdoptedProxies(self: *Modules) void {
@@ -958,7 +1036,7 @@ pub const Modules = struct {
     fn persistSpec(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec, owner: u32) !void {
         if (self.fail_persist) return error.InjectedFailure;
         const ids = try self.instanceIds(name);
-        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid }, .{});
+        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid, .net_fallback = if (self.net_fallback.contains(name)) true else null }, .{});
         _ = try self.st.checkpoint(name, blob, null);
         const ia = try self.instAlloc(name);
         if (!self.host_ids.contains(name)) try self.host_ids.put(self.gpa, try ia.dupe(u8, name), ids) else self.host_ids.getPtr(name).?.* = ids;
@@ -971,6 +1049,18 @@ pub const Modules = struct {
     fn refreshLaunchRecord(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec) !void {
         const ids = try self.instanceIds(name);
         if (self.host_ids.get(name)) |rec| if (rec.uid == ids.uid and rec.gid == ids.gid) return;
+        try self.persistSpec(a, name, ls, self.owners.get(name) orelse linux.geteuid());
+    }
+
+    /// Light deny: the launch record says whether this launch runs in the
+    /// host netns under the no-sockets fallback (rewritten, durably, before
+    /// the program runs whenever that changes).
+    fn recordNetFallback(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec, fallback: bool) !void {
+        if (self.net_fallback.contains(name) == fallback) return;
+        if (fallback) {
+            const ia = try self.instAlloc(name);
+            try self.net_fallback.put(self.gpa, try ia.dupe(u8, name), {});
+        } else _ = self.net_fallback.remove(name);
         try self.persistSpec(a, name, ls, self.owners.get(name) orelse linux.geteuid());
     }
 
@@ -1036,6 +1126,7 @@ pub const Modules = struct {
             if (d.spec.argv.len > 0) self.specs.put(self.gpa, key, d.spec) catch {};
             if (d.owner) |o| self.owners.put(self.gpa, key, o) catch {};
             if (d.host) |h| self.host_ids.put(self.gpa, key, h) catch {};
+            if (d.net_fallback) self.net_fallback.put(self.gpa, key, {}) catch {};
         }
     }
 
@@ -1071,6 +1162,7 @@ pub const Modules = struct {
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
+        self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
@@ -1151,6 +1243,7 @@ pub const Modules = struct {
         _ = self.specs.remove(name);
         _ = self.owners.remove(name);
         _ = self.host_ids.remove(name); // frees its pool slot
+        _ = self.net_fallback.remove(name);
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
         _ = self.dropAdopted(name);
@@ -1750,11 +1843,11 @@ pub const Modules = struct {
         // can stop this workload after a crash: it is committed (or the
         // launch refused) before the program is released.
         try self.refreshLaunchRecord(a, name, ls);
-        // Full + allow: the proxy listener is bound in the instance's net
+        // Allow (full and light): the proxy listener is bound in the instance's net
         // namespace before the program is released (pre_go), so it never
         // runs without it and cannot take the port first.
-        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = if (self.rung) |r| self.wantEgress(r) else false };
-        if (pg.pid_record or pg.egress) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
+        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = if (self.rung) |r| self.wantEgress(r) else false, .deny = self.cfg.security.network == .deny and self.rung != null and self.rung.? == .light, .a = a, .ls = ls };
+        if (pg.pid_record or pg.egress or pg.deny) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
         defer isolation.test_hooks.pre_go = null;
         const child = self.launch(pa.allocator(), name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, stdin) catch |e| {
             // isolation killed and reaped the child: a record written for
@@ -1806,9 +1899,10 @@ pub const Modules = struct {
             .cgroup_fd = cg_fd,
             .workspace = ws,
             .run_dir = self.paths.run_dir,
-            .env = if (self.cfg.security.network == .allow and rung == .full) try std.mem.concat(a, []const u8, &.{ ls.env, &egress.proxy_env }) else ls.env,
+            .env = if (self.wantEgress(rung)) try std.mem.concat(a, []const u8, &.{ ls.env, &egress.proxy_env }) else ls.env,
             .cwd = ls.cwd,
-            .namespaces = .{ .net = self.wantNetns(rung) },
+            .namespaces = .{ .net = self.wantNetns() },
+            .net_proxy = self.wantEgress(rung),
             .stdin = stdin,
             .stdout = .devnull,
             .stderr = .devnull,
@@ -3636,6 +3730,9 @@ const SpecJson = struct {
     /// the sandbox mapping).
     host_uid: ?u32 = null,
     host_gid: ?u32 = null,
+    /// network = "deny" launched without a net namespace (the host refused
+    /// one): the no-sockets seccomp fallback, so the host netns is expected.
+    net_fallback: ?bool = null,
 };
 
 const HostIds = struct { uid: u32, gid: u32 };
@@ -3666,7 +3763,7 @@ pub fn statusIdsMatch(text: []const u8, want: HostIds) bool {
 }
 
 /// Parse a persisted launch spec into `a`; null if the blob is not one.
-pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32, host: ?HostIds = null } {
+pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32, host: ?HostIds = null, net_fallback: bool = false } {
     if (blob.len == 0) return null;
     const v = std.json.parseFromSliceLeaky(SpecJson, a, blob, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
     if (v.pelican_launch != 1) return null;
@@ -3674,7 +3771,7 @@ pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: Launch
     for (v.env) |x| if (std.mem.indexOfScalar(u8, x, '=') == null or std.mem.indexOfScalar(u8, x, 0) != null) return null;
     if (v.cwd.len == 0 or v.cwd[0] != '/') return null;
     const host: ?HostIds = if (v.host_uid != null and v.host_gid != null) .{ .uid = v.host_uid.?, .gid = v.host_gid.? } else null;
-    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host };
+    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host, .net_fallback = v.net_fallback orelse false };
 }
 
 fn dupeArgv(a: std.mem.Allocator, argv: []const []const u8) ![]const []const u8 {
@@ -3782,8 +3879,14 @@ const PreGoCtx = struct {
     name: []const u8,
     /// No cgroup: commit the crash-recovery pid record first.
     pid_record: bool = true,
-    /// Full + allow: bind the egress listener in the child's netns.
+    /// Allow (full and light): bind the egress listener in the child's netns.
     egress: bool = false,
+    /// Light, network = "deny": record in the launch record whether the
+    /// child got a net namespace or the no-sockets fallback (re-adopt
+    /// accepts the host netns only for the latter).
+    deny: bool = false,
+    a: ?std.mem.Allocator = null,
+    ls: LaunchSpec = .{ .argv = &.{} },
     refused: ?anyerror = null,
     wrote: bool = false,
     listen_fd: i32 = -1,
@@ -3800,8 +3903,12 @@ const PreGoCtx = struct {
             }
             self.wrote = true;
         }
+        if (self.deny) self.m.recordNetFallback(self.a.?, self.name, self.ls, ns_flags & linux.CLONE.NEWNET == 0) catch {
+            self.refused = error.PersistFailed;
+            return false;
+        };
         if (self.egress and ns_flags & linux.CLONE.NEWNET != 0) {
-            self.listen_fd = self.m.egressListen(self.name, pid) catch {
+            self.listen_fd = self.m.egressListen(self.name, pid, null) catch {
                 self.refused = error.EgressProxyFailed;
                 return false;
             };
@@ -3809,6 +3916,43 @@ const PreGoCtx = struct {
         return true;
     }
 };
+
+/// One cgroup member, pinned: its net namespace fd, or gone, or doubt.
+const Pinned = union(enum) { netns: i32, gone, err };
+
+/// Pin `pid` with a pidfd, prove the pinned process is (still) in `g`
+/// (cgroup.pidInSubtree on the pidfd: no reuse can slip in after the pin),
+/// open its ns/net, and confirm the process is still alive, so the fd is
+/// the namespace of a real member. Exited, reaped or moved away: gone.
+fn pinMember(pid: linux.pid_t, g: cgroup.Group) Pinned {
+    const prc = linux.pidfd_open(pid, 0);
+    switch (linux.errno(prc)) {
+        .SUCCESS => {},
+        .SRCH => return .gone,
+        else => return .err,
+    }
+    const pidfd: i32 = @intCast(prc);
+    defer fsx.closeFd(pidfd);
+    const inside = cgroup.pidInSubtree(.{ .pidfd = pidfd }, g) catch |e| return if (e == error.NotFound) .gone else .err;
+    if (!inside) return .gone;
+    var pb: [64]u8 = undefined;
+    const np = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
+    const nrc = linux.open(np, .{ .CLOEXEC = true }, 0);
+    switch (linux.errno(nrc)) {
+        .SUCCESS => {},
+        .NOENT, .SRCH => return .gone,
+        else => return .err,
+    }
+    const fd: i32 = @intCast(nrc);
+    if (pidfdGone(pidfd, 0)) {
+        fsx.closeFd(fd);
+        return .gone;
+    }
+    return .{ .netns = fd };
+}
+
+/// NS_GET_USERNS (_IO(0xb7, 0x1)): the user namespace owning a namespace fd.
+const ns_get_userns: u32 = 0xb701;
 
 /// Wait up to `ms` for the process behind `pidfd` to exit (zombie counts).
 fn pidfdGone(pidfd: i32, ms: u32) bool {
@@ -4791,6 +4935,63 @@ test "restart: re-adoption needs a launch record with a nonzero host identity th
     try std.testing.expect(!statusIdsMatch("Uid:\t998\t998\t998\t998\nGid:\t997\t997\t997\t997\nGroups:\t988 \n", sb));
     try std.testing.expect(!statusIdsMatch("Uid:\t998\t998\t998\t998\nGid:\t997\t997\t997\t997\n", sb));
     try std.testing.expect(!statusIdsMatch("", sb));
+}
+
+test "a2-lightnet: re-adopt accepts the host netns only for a recorded deny fallback, never for allow (real, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // The record round-trips.
+    try std.testing.expect(decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"net_fallback\":true}").?.net_fallback);
+    try std.testing.expect(!decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"net_fallback\":null}").?.net_fallback);
+    const m = try testModules(a, "[security]\nnetwork = \"deny\"\n", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    m.rung = .light;
+    // A process in the host netns inside a test cgroup.
+    const cgp = try std.fmt.allocPrintSentinel(a, "/sys/fs/cgroup/pelican-test-a2-lightnet-a{d}", .{linux.getpid()}, 0);
+    if (linux.errno(linux.mkdirat(linux.AT.FDCWD, cgp, 0o755)) != .SUCCESS) return error.SkipZigTest;
+    defer {
+        const kp = std.fmt.allocPrintSentinel(a, "{s}/cgroup.kill", .{cgp}, 0) catch unreachable;
+        const kf = linux.open(kp, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(kf) == .SUCCESS) {
+            _ = linux.write(@intCast(kf), "1", 1);
+            fsx.closeFd(@intCast(kf));
+        }
+        var i: usize = 0;
+        while (i < 100 and linux.errno(linux.unlinkat(linux.AT.FDCWD, cgp, linux.AT.REMOVEDIR)) != .SUCCESS) : (i += 1)
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+    }
+    const procs_path = try std.fmt.allocPrintSentinel(a, "{s}/cgroup.procs", .{cgp}, 0);
+    const pid_rc = linux.fork();
+    if (pid_rc == 0) {
+        const f = linux.open(procs_path, .{ .ACCMODE = .WRONLY }, 0);
+        if (linux.errno(f) != .SUCCESS) linux.exit_group(1);
+        _ = linux.write(@intCast(f), "0", 1);
+        _ = linux.nanosleep(&.{ .sec = 30, .nsec = 0 }, null);
+        linux.exit_group(0);
+    }
+    const pid: linux.pid_t = @intCast(pid_rc);
+    defer {
+        _ = linux.kill(pid, linux.SIG.KILL);
+        var st: u32 = 0;
+        _ = linux.waitpid(pid, &st, 0);
+    }
+    var g = try cgroup.openGroup(a, "/sys/fs/cgroup", cgp);
+    defer g.close();
+    var tries: usize = 0;
+    var pb: [8]linux.pid_t = undefined;
+    while ((if (cgroup.procs(g, &pb)) |l| l.len else |_| 0) == 0 and tries < 200) : (tries += 1)
+        _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5 * std.time.ns_per_ms }, null);
+    // Deny without a recorded fallback: the host netns is refused.
+    try std.testing.expectError(error.HostNetns, m.adoptNetwork("fb", g));
+    // Recorded no-sockets fallback: accepted.
+    try m.net_fallback.put(m.gpa, "fb", {});
+    defer _ = m.net_fallback.remove("fb");
+    try std.testing.expect((try m.adoptNetwork("fb", g)) == null);
+    // Allow never accepts the host netns, record or not.
+    m.cfg.security.network = .allow;
+    try std.testing.expectError(error.HostNetns, m.adoptNetwork("fb", g));
 }
 
 test "i2: a spawn whose launch spec cannot be persisted is rolled back" {
