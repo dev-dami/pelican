@@ -9,7 +9,6 @@
 const std = @import("std");
 const linux = std.os.linux;
 const IpAddress = std.Io.net.IpAddress;
-const DnsResponse = std.Io.net.HostName.DnsResponse;
 const fd_t = linux.fd_t;
 
 pub const Error = error{ UnknownHostName, Timeout, Stopped, InvalidName };
@@ -17,6 +16,8 @@ pub const Error = error{ UnknownHostName, Timeout, Stopped, InvalidName };
 pub const Files = struct {
     hosts: []const u8 = "/etc/hosts",
     resolv: []const u8 = "/etc/resolv.conf",
+    /// Name server port (resolv.conf lines carry none). Tests only.
+    dns_port: u16 = 53,
 };
 
 fn ok(rc: usize) bool {
@@ -29,7 +30,8 @@ fn monoMs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / std.time.ns_per_ms;
 }
 
-/// Read a small file (truncated at buf.len).
+/// Read a small line-oriented file. One larger than `buf` is cut at its
+/// last complete line: a partial last line is dropped, never parsed.
 fn readSmall(path: []const u8, buf: []u8) []const u8 {
     var pb: [256]u8 = undefined;
     const p = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return "";
@@ -42,6 +44,10 @@ fn readSmall(path: []const u8, buf: []u8) []const u8 {
         const r = linux.read(fd, buf[n..].ptr, buf.len - n);
         if (!ok(r) or r == 0) break;
         n += r;
+    }
+    if (n == buf.len) {
+        const nl = std.mem.lastIndexOfScalar(u8, buf[0..n], '\n') orelse return "";
+        return buf[0 .. nl + 1];
     }
     return buf[0..n];
 }
@@ -74,6 +80,10 @@ pub fn fromHosts(text: []const u8, host: []const u8, port: u16, out: []IpAddress
 
 /// Name servers from resolv.conf text (at most 3; default 127.0.0.1).
 pub fn nameServers(text: []const u8, out: *[3]IpAddress) usize {
+    return nameServersPort(text, 53, out);
+}
+
+fn nameServersPort(text: []const u8, port: u16, out: *[3]IpAddress) usize {
     var n: usize = 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |raw| {
@@ -81,14 +91,14 @@ pub fn nameServers(text: []const u8, out: *[3]IpAddress) usize {
         const k = it.next() orelse continue;
         if (!std.mem.eql(u8, k, "nameserver")) continue;
         const v = it.next() orelse continue;
-        const a = IpAddress.parse(v, 53) catch continue;
+        const a = IpAddress.parse(v, port) catch continue;
         if (n < out.len) {
             out[n] = a;
             n += 1;
         }
     }
     if (n == 0) {
-        out[0] = IpAddress.parse("127.0.0.1", 53) catch unreachable;
+        out[0] = IpAddress.parse("127.0.0.1", port) catch unreachable;
         n = 1;
     }
     return n;
@@ -116,18 +126,123 @@ pub fn buildQuery(buf: []u8, id: u16, name: []const u8, qtype: u16) Error![]cons
     return buf[0 .. i + 5];
 }
 
-/// Addresses in a response to query `id` (A and AAAA records; anything
-/// malformed ends parsing, keeping what was read). Null: not our answer.
-pub fn parseAnswer(pkt: []const u8, id: u16, port: u16, out: []IpAddress) ?usize {
+/// A decoded domain name (lowercase ASCII, labels joined by '.', no
+/// trailing dot), at most 255 bytes on the wire.
+const Name = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+    fn slice(n: *const Name) []const u8 {
+        return n.buf[0..n.len];
+    }
+};
+
+/// Read the name at `off`: labels of 1..63 bytes, compression pointers
+/// only to strictly earlier offsets inside the message past the header
+/// (so no loops), reserved label types rejected, 255 bytes at most.
+/// Returns the offset just past the name in the original position.
+fn readName(pkt: []const u8, off_in: usize, out: *Name) ?usize {
+    var off = off_in;
+    var end: ?usize = null;
+    var wire: usize = 0;
+    var limit = off_in; // pointers must go strictly backwards from here
+    out.len = 0;
+    while (true) {
+        if (off >= pkt.len) return null;
+        const b = pkt[off];
+        switch (b & 0xc0) {
+            0x00 => {
+                if (b == 0) {
+                    wire += 1;
+                    if (wire > 255) return null;
+                    return end orelse off + 1;
+                }
+                const l: usize = b;
+                if (off + 1 + l > pkt.len) return null;
+                wire += 1 + l;
+                if (wire > 255) return null;
+                if (out.len > 0) {
+                    out.buf[out.len] = '.';
+                    out.len += 1;
+                }
+                for (pkt[off + 1 ..][0..l]) |c| {
+                    out.buf[out.len] = std.ascii.toLower(c);
+                    out.len += 1;
+                }
+                off += 1 + l;
+            },
+            0xc0 => {
+                if (off + 2 > pkt.len) return null;
+                const target: usize = (@as(usize, b & 0x3f) << 8) | pkt[off + 1];
+                if (target < 12 or target >= limit) return null;
+                if (end == null) end = off + 2;
+                limit = target;
+                off = target;
+            },
+            else => return null, // 0x40 / 0x80: reserved label types
+        }
+    }
+}
+
+fn eqlName(a: []const u8, b: []const u8) bool {
+    return eqlHost(a, b);
+}
+
+const rr_a: u16 = 1;
+const rr_cname: u16 = 5;
+const rr_aaaa: u16 = 28;
+const class_in: u16 = 1;
+
+/// Addresses in a response to our query `id` for `name`/`qtype` (A or
+/// AAAA). Null: not our answer (wrong id, not a response, other opcode, or
+/// the echoed question is not exactly one question for `name`, `qtype`,
+/// class IN). Only records of type `qtype` (full 16-bit type), class IN,
+/// whose owner is the queried name or a CNAME target reached from it in
+/// order (at most 8 hops) count; anything malformed ends parsing, keeping
+/// what was read. A non-zero RCODE yields 0 addresses.
+pub fn parseAnswer(pkt: []const u8, id: u16, name: []const u8, qtype: u16, port: u16, out: []IpAddress) ?usize {
     if (pkt.len < 12 or std.mem.readInt(u16, pkt[0..2], .big) != id) return null;
-    if (pkt[2] & 0x80 == 0) return null; // not a response
-    var dr = DnsResponse.init(pkt) catch return 0;
+    const flags = std.mem.readInt(u16, pkt[2..4], .big);
+    if (flags & 0x8000 == 0) return null; // not a response
+    if ((flags >> 11) & 0xf != 0) return null; // opcode is not QUERY
+    if (std.mem.readInt(u16, pkt[4..6], .big) != 1) return null;
+    const ancount = std.mem.readInt(u16, pkt[6..8], .big);
+    var q: Name = .{};
+    var off = readName(pkt, 12, &q) orelse return null;
+    if (off + 4 > pkt.len) return null;
+    if (!eqlName(q.slice(), name)) return null;
+    if (std.mem.readInt(u16, pkt[off..][0..2], .big) != qtype) return null;
+    if (std.mem.readInt(u16, pkt[off + 2 ..][0..2], .big) != class_in) return null;
+    off += 4;
+    if (flags & 0xf != 0) return 0; // NXDOMAIN, SERVFAIL, ...
+    var cur: Name = q;
+    var hops: usize = 0;
     var n: usize = 0;
-    while (dr.next() catch null) |ans| {
-        const data = pkt[ans.data_off..][0..ans.data_len];
-        const addr: ?IpAddress = switch (ans.rr) {
-            .A => if (data.len == 4) .{ .ip4 = .{ .bytes = data[0..4].*, .port = port } } else null,
-            .AAAA => if (data.len == 16) .{ .ip6 = .{ .bytes = data[0..16].*, .port = port } } else null,
+    var i: usize = 0;
+    while (i < ancount) : (i += 1) {
+        var owner: Name = .{};
+        off = readName(pkt, off, &owner) orelse break;
+        if (off + 10 > pkt.len) break;
+        const rtype = std.mem.readInt(u16, pkt[off..][0..2], .big);
+        const rclass = std.mem.readInt(u16, pkt[off + 2 ..][0..2], .big);
+        const rdlen: usize = std.mem.readInt(u16, pkt[off + 8 ..][0..2], .big);
+        const data_off = off + 10;
+        if (data_off + rdlen > pkt.len) break;
+        off = data_off + rdlen;
+        if (rclass != class_in or !eqlName(owner.slice(), cur.slice())) continue;
+        if (rtype == rr_cname) {
+            if (hops == 8) break;
+            var target: Name = .{};
+            const after = readName(pkt, data_off, &target) orelse break;
+            if (after != data_off + rdlen) break;
+            cur = target;
+            hops += 1;
+            continue;
+        }
+        if (rtype != qtype) continue;
+        const data = pkt[data_off..][0..rdlen];
+        const addr: ?IpAddress = switch (rtype) {
+            rr_a => if (data.len == 4) .{ .ip4 = .{ .bytes = data[0..4].*, .port = port } } else null,
+            rr_aaaa => if (data.len == 16) .{ .ip6 = .{ .bytes = data[0..16].*, .port = port } } else null,
             else => null,
         };
         if (addr) |a| if (n < out.len) {
@@ -156,7 +271,8 @@ fn askServer(ns: IpAddress, host: []const u8, port: u16, stop_fd: fd_t, until_ms
     defer _ = linux.close(fd);
     if (!ok(linux.connect(fd, @ptrCast(&s.sa), s.len))) return 0;
     var ids: [2]u16 = undefined;
-    _ = linux.getrandom(@ptrCast(&ids), @sizeOf(@TypeOf(ids)), 0);
+    // Unpredictable query ids or no query at all.
+    if (linux.getrandom(@ptrCast(&ids), @sizeOf(@TypeOf(ids)), 0) != @sizeOf(@TypeOf(ids))) return 0;
     if (ids[0] == ids[1]) ids[1] +%= 1;
     var qb: [300]u8 = undefined;
     for (ids, [_]u16{ 1, 28 }) |id, qt| {
@@ -186,11 +302,11 @@ fn askServer(ns: IpAddress, host: []const u8, port: u16, stop_fd: fd_t, until_ms
             break; // ECONNREFUSED: nothing listening there
         }
         const pkt = rb[0..r];
-        if (n4 == null) if (parseAnswer(pkt, ids[0], port, &v4)) |k| {
+        if (n4 == null) if (parseAnswer(pkt, ids[0], host, rr_a, port, &v4)) |k| {
             n4 = k;
             continue;
         };
-        if (n6 == null) if (parseAnswer(pkt, ids[1], port, &v6)) |k| {
+        if (n6 == null) if (parseAnswer(pkt, ids[1], host, rr_aaaa, port, &v6)) |k| {
             n6 = k;
         };
     }
@@ -217,7 +333,7 @@ pub fn resolve(host: []const u8, port: u16, stop_fd: fd_t, timeout_ms: u32, file
     const hn = fromHosts(readSmall(files.hosts, &fb), host, port, out);
     if (hn > 0) return hn;
     var servers: [3]IpAddress = undefined;
-    const ns = nameServers(readSmall(files.resolv, &fb), &servers);
+    const ns = nameServersPort(readSmall(files.resolv, &fb), files.dns_port, &servers);
     const start = monoMs();
     const deadline = start + timeout_ms;
     for (servers[0..ns], 0..) |s, i| {
@@ -266,13 +382,99 @@ test "parseAnswer: more records than fit are ignored, wrong id or a query is not
         i += 16;
     }
     var out: [16]IpAddress = undefined;
-    try testing.expectEqual(@as(?usize, 16), parseAnswer(&pkt, 7, 443, &out));
+    try testing.expectEqual(@as(?usize, 16), parseAnswer(&pkt, 7, "ABC.io.", rr_a, 443, &out));
     try testing.expectEqual(@as(u8, 15), out[15].ip4.bytes[3]);
-    try testing.expectEqual(@as(?usize, null), parseAnswer(&pkt, 8, 443, &out));
+    try testing.expectEqual(@as(?usize, null), parseAnswer(&pkt, 8, "abc.io", rr_a, 443, &out));
+    // The echoed question must be ours: name, type and class.
+    try testing.expectEqual(@as(?usize, null), parseAnswer(&pkt, 7, "abd.io", rr_a, 443, &out));
+    try testing.expectEqual(@as(?usize, null), parseAnswer(&pkt, 7, "abc.io", rr_aaaa, 443, &out));
     // Truncated garbage: whatever parsed so far, no crash.
-    try testing.expect(parseAnswer(pkt[0..40], 7, 443, &out).? <= 1);
+    try testing.expect(parseAnswer(pkt[0..40], 7, "abc.io", rr_a, 443, &out).? <= 1);
     pkt[2] = 0x01; // QR clear: a query
-    try testing.expectEqual(@as(?usize, null), parseAnswer(&pkt, 7, 443, &out));
+    try testing.expectEqual(@as(?usize, null), parseAnswer(&pkt, 7, "abc.io", rr_a, 443, &out));
+}
+
+/// A response builder for parser tests: header + question for abc.io/A.
+fn testPkt(buf: []u8, id: u16, ancount: u16, rcode: u4) usize {
+    std.mem.writeInt(u16, buf[0..2], id, .big);
+    std.mem.writeInt(u16, buf[2..4], 0x8180 | @as(u16, rcode), .big);
+    std.mem.writeInt(u16, buf[4..6], 1, .big);
+    std.mem.writeInt(u16, buf[6..8], ancount, .big);
+    @memset(buf[8..12], 0);
+    @memcpy(buf[12..24], "\x03abc\x02io\x00\x00\x01\x00\x01");
+    return 24;
+}
+
+test "parseAnswer: owner/CNAME chain, full 16-bit type, class, rcode" {
+    var out: [8]IpAddress = undefined;
+    var pkt: [512]u8 = undefined;
+    // 1: A for another owner (injected) -> ignored.
+    // 2: type 0x0101 (low byte 1, not A) for abc.io -> ignored.
+    // 3: class CH A for abc.io -> ignored.
+    // 4: CNAME abc.io -> x.abc.io (pointer to offset 12 for "abc.io").
+    // 5: A for x.abc.io -> counted (chain).
+    var i = testPkt(&pkt, 9, 5, 0);
+    const recs = [_][]const u8{
+        "\x04evil\x02io\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x01",
+        "\xc0\x0c\x01\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x02",
+        "\xc0\x0c\x00\x01\x00\x03\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x03",
+        "\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x04\x01x\xc0\x0c",
+        "\x01x\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04",
+    };
+    for (recs) |r| {
+        @memcpy(pkt[i..][0..r.len], r);
+        i += r.len;
+    }
+    try testing.expectEqual(@as(?usize, 1), parseAnswer(pkt[0..i], 9, "abc.io", rr_a, 1, &out));
+    try testing.expectEqual(@as(u8, 4), out[0].ip4.bytes[3]);
+    // NXDOMAIN with a record: no addresses.
+    i = testPkt(&pkt, 9, 1, 3);
+    @memcpy(pkt[i..][0..16], recs[1][0..2] ++ "\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x02");
+    try testing.expectEqual(@as(?usize, 0), parseAnswer(pkt[0 .. i + 16], 9, "abc.io", rr_a, 1, &out));
+}
+
+test "readName: pointer loops, forward pointers, reserved labels and overlong names are refused" {
+    var nm: Name = .{};
+    var pkt: [600]u8 = undefined;
+    @memset(&pkt, 0);
+    // Self-pointer at 12 and a forward pointer.
+    pkt[12] = 0xc0;
+    pkt[13] = 12;
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0..14], 12, &nm));
+    pkt[13] = 20;
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0..30], 12, &nm));
+    // Pointer into the header.
+    pkt[13] = 2;
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0..14], 12, &nm));
+    // Reserved label type 0x40.
+    pkt[12] = 0x41;
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0..20], 12, &nm));
+    // 5 labels of 63 bytes: over 255 on the wire.
+    var o: usize = 12;
+    for (0..5) |_| {
+        pkt[o] = 63;
+        @memset(pkt[o + 1 ..][0..63], 'a');
+        o += 64;
+    }
+    pkt[o] = 0;
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0 .. o + 1], 12, &nm));
+}
+
+test "readSmall: a file larger than the buffer drops its partial last line" {
+    var p1: [96]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&p1, "/tmp/pelican-a2-lightnet-hosts-{d}", .{linux.getpid()});
+    {
+        const f: fd_t = @intCast(linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600));
+        defer _ = linux.close(f);
+        const txt = "10.0.0.1 a\n10.0.0.2 bbbbbbbbbb\n";
+        _ = linux.write(f, txt, txt.len);
+    }
+    defer _ = linux.unlink(path);
+    var buf: [20]u8 = undefined; // cuts inside the second line ("...2 bb")
+    const t = readSmall(path, &buf);
+    try testing.expectEqualStrings("10.0.0.1 a\n", t);
+    var out: [2]IpAddress = undefined;
+    try testing.expectEqual(@as(usize, 0), fromHosts(t, "bb", 1, &out));
 }
 
 test "resolve: a silent name server times out within the bound; stop ends it at once" {
@@ -287,24 +489,25 @@ test "resolve: a silent name server times out within the bound; stop ends it at 
     const dir = try std.fmt.bufPrint(&dir_buf, "/tmp/pelican-f-net-dns-{d}", .{linux.getpid()});
     var p1: [96]u8 = undefined;
     const resolv = try std.fmt.bufPrintZ(&p1, "{s}.resolv", .{dir});
-    // nameserver lines take no port: point the file at 127.0.0.1 and a
-    // second unreachable entry; the silent socket proves nothing blocks.
+    // The silent local socket is the only server (its port via dns_port):
+    // no dependence on routing or on what answers elsewhere.
     {
         const f: fd_t = @intCast(linux.open(resolv, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600));
         defer _ = linux.close(f);
-        const txt = "nameserver 192.0.2.1\n"; // TEST-NET: no answer
+        const txt = "nameserver 127.0.0.1\n";
         _ = linux.write(f, txt, txt.len);
     }
+    const silent_port = std.mem.bigToNative(u16, sa.port);
     defer _ = linux.unlink(resolv);
     const efd: fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC));
     defer _ = linux.close(efd);
     var out: [16]IpAddress = undefined;
     const t0 = monoMs();
-    try testing.expectError(error.Timeout, resolve("no-such.example", 443, efd, 400, .{ .hosts = "/nonexistent", .resolv = resolv }, &out));
+    try testing.expectError(error.Timeout, resolve("no-such.example", 443, efd, 400, .{ .hosts = "/nonexistent", .resolv = resolv, .dns_port = silent_port }, &out));
     try testing.expect(monoMs() - t0 < 2000);
     const one: u64 = 1;
     _ = linux.write(efd, std.mem.asBytes(&one), 8);
-    try testing.expectError(error.Stopped, resolve("no-such.example", 443, efd, 30_000, .{ .hosts = "/nonexistent", .resolv = resolv }, &out));
+    try testing.expectError(error.Stopped, resolve("no-such.example", 443, efd, 30_000, .{ .hosts = "/nonexistent", .resolv = resolv, .dns_port = silent_port }, &out));
     // Literals and hosts entries never touch DNS.
     try testing.expectEqual(@as(usize, 1), try resolve("10.1.2.3", 1, efd, 1, .{}, &out));
 }
