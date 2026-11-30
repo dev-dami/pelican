@@ -216,8 +216,31 @@ fn resolveInfo(io: Io, inst: Dir, info: Info, faults: fsutil.Faults) !Resolved {
 /// Session blob of the newest intact checkpoint ("" if none), re-checked
 /// against its crc, allocated with `gpa`.
 pub fn readSession(io: Io, gpa: std.mem.Allocator, inst: Dir, max: usize) ![]u8 {
-    const r = (try resolve(io, gpa, inst)) orelse return gpa.dupe(u8, "");
+    const r = (try resolve(io, gpa, inst)) orelse {
+        if (try readInfo(io, gpa, inst) == null) if (try uncommittedSession(io, gpa, inst, max)) |b| return b;
+        return gpa.dupe(u8, "");
+    };
     return readSessionGen(io, gpa, inst, r.gen, max);
+}
+
+/// With no checkpoint.json at all, the newest session.<n> a first
+/// checkpoint renamed into place before it was killed short of its commit
+/// (spawn persists the launch spec that way). Generation files are
+/// tmp+fsync+rename, so a visible one is whole. Null when there is none.
+fn uncommittedSession(io: Io, gpa: std.mem.Allocator, inst: Dir, max: usize) !?[]u8 {
+    var best: u64 = 0;
+    var it = inst.iterate();
+    while (try it.next(io)) |e| {
+        if (e.kind != .file or !std.mem.startsWith(u8, e.name, "session.")) continue;
+        const g = std.fmt.parseInt(u64, e.name["session.".len..], 10) catch continue;
+        best = @max(best, g);
+    }
+    if (best == 0) return null;
+    var nb: [48]u8 = undefined;
+    return inst.readFileAlloc(io, genName(&nb, "session", best), gpa, .limited(max)) catch |e| switch (e) {
+        error.StreamTooLong => error.QuotaExceeded,
+        else => e,
+    };
 }
 
 pub fn readSessionGen(io: Io, gpa: std.mem.Allocator, inst: Dir, g: Gen, max: usize) ![]u8 {
@@ -331,7 +354,10 @@ pub fn write(io: Io, gpa: std.mem.Allocator, inst: Dir, min_generation: u64, ses
     }
 
     var nb: [48]u8 = undefined;
-    if (session) |blob| {
+    // "Keep the previous blob" with nothing committed yet: keep the one an
+    // interrupted first checkpoint left (or the spec would be lost).
+    const orphan: ?[]u8 = if (session == null and raw == null) try uncommittedSession(io, arena, inst, std.math.maxInt(u32)) else null;
+    if (session orelse orphan) |blob| {
         const crc = std.hash.Crc32.hash(blob);
         const same = prev != null and prev.?.session_gen != 0 and prev.?.session_len == blob.len and prev.?.session_crc == crc;
         if (!same) {
@@ -528,6 +554,27 @@ test "checkpoint is incremental" {
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "manifest.1", .{}));
     _ = try tmp.dir.statFile(io, "manifest.2", .{});
     _ = try tmp.dir.statFile(io, "session.1", .{});
+}
+
+test "a first checkpoint killed before its commit keeps its session blob" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // session.1 is renamed into place, then the commit (checkpoint.json)
+    // never happens (daemon killed mid-spawn).
+    try testing.expectError(error.InjectedFault, write(io, gpa, tmp.dir, 1, "argv", 0, 100, .{ .faults = .{ .point = .ckpt_commit } }));
+    _ = try tmp.dir.statFile(io, "session.1", .{});
+    const s = try readSession(io, gpa, tmp.dir, 1 << 20);
+    defer gpa.free(s);
+    try testing.expectEqualStrings("argv", s);
+    // Recovery checkpoints with session=null ("keep the previous blob"):
+    // the uncommitted blob is the previous one.
+    const c = try write(io, gpa, tmp.dir, 1, null, 0, 200, .{});
+    try testing.expect(c.session_gen != 0);
+    const s2 = try readSession(io, gpa, tmp.dir, 1 << 20);
+    defer gpa.free(s2);
+    try testing.expectEqualStrings("argv", s2);
 }
 
 test "damaged current generation falls back to the previous one" {
