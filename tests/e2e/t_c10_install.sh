@@ -225,7 +225,34 @@ inst --prefix "$R" --no-systemd
 inst --prefix "$R" --uninstall --purge
 [[ -d "$R/usr/local/bin" && -d "$R/etc/systemd/system" ]] || fail "purge removed directories it did not create"
 [[ ! -e "$R/var/lib/pelican" && ! -e "$R/usr/local/bin/pelican" ]] || fail "purge left its own files: $(left "$R")"
+# The data dir is removed recursively only if the install created it: a
+# data dir that was already there survives --purge (the record and kept
+# copy stay too, so it can be finished later); --purge-data removes it.
+rm -rf "$R"
+mkdir -p "$R/var/lib/pelican/mine"; echo precious >"$R/var/lib/pelican/mine/f"
+inst --prefix "$R" --no-systemd
+grep -q 'already existed' "$T/log" || fail "pre-existing data dir not announced: $(cat "$T/log")"
+! grep -q '^data_created ' "$st" || fail "record claims a data dir the install did not create"
+inst --prefix "$R" --uninstall --purge
+grep -q 'purge-data removes it' "$T/log" || fail "kept data dir not explained: $(cat "$T/log")"
+[[ -f "$R/var/lib/pelican/mine/f" && -f "$st" && -f "$R/usr/local/share/pelican/install.sh" ]] || fail "--purge removed a data dir it did not create: $(left "$R")"
+[[ ! -e "$R/usr/local/bin/pelican" ]] || fail "--purge with a kept data dir left the binary"
+sh "$R/usr/local/share/pelican/install.sh" --prefix "$R" --uninstall --purge-data >"$T/log" 2>&1 || fail "--purge-data exited $?: $(cat "$T/log")"
+[[ ! -e "$R/var/lib/pelican" && ! -e "$R/usr/local/share/pelican" ]] || fail "--purge-data left: $(left "$R")"
+rm -rf "$R"
+# A record that claims the dir without proof (an old-style "dir" line, or a
+# data_created that is not this inode) gets the same treatment.
+for tamper in 's|^data_created .*|data_created 1:2|' '/^data_created /d'; do
+  inst --prefix "$R" --no-systemd
+  grep -q '^data_created [0-9]*:[0-9]*$' "$st" || fail "record does not say the install created the data dir"
+  grep -qxF "dir $R/var/lib/pelican" "$st" || fail "record does not list the data dir"
+  sed -i "$tamper" "$st"
+  inst --prefix "$R" --uninstall --purge
+  [[ -f "$st" ]] || fail "--purge trusted an unproven data dir claim ($tamper)"
+  rm -rf "$R"
+done
 # No record: list, refuse without --force; --force removes only known files.
+mkdir -p "$R/usr/local/bin" "$R/etc/systemd/system"
 echo foreign >"$R/usr/local/bin/pelican"; mkdir -p "$R/var/lib/pelican/keep"
 noun() { if sh "$T/pkg/install.sh" "$@" >"$T/log" 2>&1; then fail "install.sh $* should have refused"; fi; }
 noun --prefix "$R" --uninstall

@@ -182,9 +182,11 @@ the installer refuses those when it writes a unit (`--no-systemd` still works).
 --apparmor-userns  root only, opt-in; see "Rootless on Ubuntu" below
 --uninstall        remove what was installed; keeps data, an edited config
                    and the kept copy of install.sh
---purge            with --uninstall: also remove data, config, the group, the
-                   kept copy of install.sh, and what the daemon left in its
-                   run dir
+--purge            with --uninstall: also remove config, the group, the kept
+                   copy of install.sh, what the daemon left in its run dir,
+                   and the data dir if the installer created it
+--purge-data       --purge, and remove the data dir even if the installer did
+                   not create it (all instances, images and checkpoints)
 ```
 
 The installer looks up every tool (`id`, `getent`, `useradd`, `systemctl`,
@@ -206,6 +208,7 @@ file it installs.
 # root install
 sudo sh /usr/local/share/pelican/install.sh --uninstall           # keeps /var/lib/pelican, an edited config and the copy
 sudo sh /usr/local/share/pelican/install.sh --uninstall --purge   # removes everything, including the data and the copy
+sudo sh /usr/local/share/pelican/install.sh --uninstall --purge-data   # also a data dir that existed before the install
 
 # rootless install
 sh "${XDG_DATA_HOME:-$HOME/.local/share}/pelican/install.sh" --uninstall
@@ -242,7 +245,20 @@ before the install are never removed. `--purge` removes the data dir only if
 the install created it and neither it nor anything below it is a mount point,
 bind mounts included (checked in `/proc/self/mountinfo`; if that cannot be
 read, it refuses). That check runs before anything is stopped or removed, so a
-refused purge leaves the install as it was. With no record, `--uninstall` lists the files it would
+refused purge leaves the install as it was.
+
+Whether the install created the data dir is decided at install time: only
+when the installer itself made the directory does the record get a
+`data_created <device>:<inode>` line, and `--purge` deletes the data dir
+recursively only while that line matches the directory that is there now. A
+data dir that already existed (the installer says so when it installs), a
+record from an older installer, or a record whose claim does not match is
+kept by `--purge`, together with the record and the kept copy of
+`install.sh`; run `--uninstall --purge-data` to remove it anyway. A plain
+`dir` line in the record never allows more than `rmdir` of an empty
+directory.
+
+With no record, `--uninstall` lists the files it would
 remove and needs `--force`.
 
 `--uninstall` removes the `pelican-sandbox` user only if the record says this

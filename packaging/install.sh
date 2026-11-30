@@ -48,13 +48,18 @@ Options:
                      users get the full isolation rung (see the note it prints)
   --uninstall        remove only what <data dir>/.install-state records; keeps
                      data and a config you edited
-  --purge            with --uninstall: also remove the data dir, config and
-                     pelican group, if this script created them (the
+  --purge            with --uninstall: also remove the config and pelican
+                     group, if this script created them; the data dir, only
+                     if the record shows this script created that very
+                     directory (else it is kept); the kept copy of this
+                     script; and what the daemon leaves in its run dir
+                     (pelican.lock, .pid, .sock, payloads/). It holds the
+                     daemon's lock while it removes, and stops before
+                     removing anything if a daemon holds it. (The
                      pelican-sandbox user goes with any --uninstall, again
-                     only if this script created it), the kept copy of this
-                     script, and what the daemon leaves in its run dir
-                     (pelican.lock, .pid, .sock, payloads/) once no daemon
-                     holds pelican.lock
+                     only if this script created it.)
+  --purge-data       --purge, and remove the data dir even if this script did
+                     not create it (all instances, images and checkpoints)
   --force            with --uninstall and no install record: remove the
                      known files anyway (it lists them first without --force)
   -h, --help         show this help
@@ -68,13 +73,13 @@ User:  ~/.local/bin/pelican, $XDG_CONFIG_HOME/pelican/pelican.toml,
        $XDG_DATA_HOME/pelican/install.sh (this script, for --uninstall)
 
 Uninstall later from the kept copy:
-  sudo sh /usr/local/share/pelican/install.sh --uninstall [--purge]
+  sudo sh /usr/local/share/pelican/install.sh --uninstall [--purge | --purge-data]
   sh "${XDG_DATA_HOME:-$HOME/.local/share}/pelican/install.sh" --uninstall [--purge]
 EOF
 }
 
 # ---- arguments ----
-PREFIX= SRC_BIN= START=0 SYSTEMD=1 APPARMOR=0 UNINSTALL=0 PURGE=0 FORCE=0
+PREFIX= SRC_BIN= START=0 SYSTEMD=1 APPARMOR=0 UNINSTALL=0 PURGE=0 PURGE_DATA=0 FORCE=0
 UNIT_NAME=pelican RUNTIME_UNIT=0
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -90,13 +95,14 @@ while [ $# -gt 0 ]; do
 	--apparmor-userns) APPARMOR=1 ;;
 	--uninstall) UNINSTALL=1 ;;
 	--purge) PURGE=1 ;;
+	--purge-data) PURGE=1 PURGE_DATA=1 ;;
 	--force) FORCE=1 ;;
 	-h | --help) usage; exit 0 ;;
 	*) printf '%s: error: unknown option %s\n\n' "$PROG" "$1" >&2; usage >&2; exit 64 ;;
 	esac
 	shift
 done
-[ "$PURGE" = 0 ] || [ "$UNINSTALL" = 1 ] || { echo "$PROG: error: --purge needs --uninstall" >&2; exit 64; }
+[ "$PURGE" = 0 ] || [ "$UNINSTALL" = 1 ] || { echo "$PROG: error: --purge and --purge-data need --uninstall" >&2; exit 64; }
 
 if [ "$(id -u)" = 0 ]; then MODE=root; else MODE=user; fi
 if [ "$APPARMOR" = 1 ] && [ "$MODE" != root ]; then
@@ -341,6 +347,11 @@ load_state() {
 				if (staged == 1) { if (val != prefix "/run/pelican" && !(mode == "root" && val == "/run/pelican")) bad("unexpected rundir " val) }
 				else if (mode == "root") { if (val != "/run/pelican") bad("unexpected rundir " val) }
 				else if (val != "/tmp/pelican-" uid && val !~ /^\/.+\/pelican$/) bad("unexpected rundir " val)
+			} else if (key == "data_created") {
+				# device:inode of the data dir, recorded only when this script
+				# created it: the one thing that lets --purge rm -rf it.
+				if (ndata++) bad("more than one data_created line")
+				if (val !~ /^[0-9]+:[0-9]+$/ || length(val) > 41) bad("bad data_created " val)
 			} else if (key == "config_sum") {
 				if (val !~ /^[0-9]+-[0-9]+$/) bad("bad config_sum " val)
 			} else if (key == "group_created" || key == "sandbox_user_created") {
@@ -636,16 +647,16 @@ if [ "$UNINSTALL" = 1 ]; then
 		sandbox_uid=$(state_get sandbox_uid)
 		sandbox_gid=$(state_get sandbox_gid)
 		rec_rundir=$(state_get rundir)
+		data_created=$(state_get data_created)
 	else
 		# No record: remove only the known files, and only when told to.
 		files= dirs= config_sum= group_created= sandbox_created=
-		group_gid= sandbox_uid= sandbox_gid= rec_rundir=
+		group_gid= sandbox_uid= sandbox_gid= rec_rundir= data_created=
 		# Which run dir a daemon used is known only from the record.
 		[ "$PURGE" = 0 ] || die "no install record at $STATE: --purge cannot tell which run dir the daemon used; run --uninstall --force, then remove the data dir by hand"
 		for f in "$BIN" "$UNIT" "$SELF" ${AAFILE:+"$AAFILE"}; do
 			if [ -e "$f" ] || [ -L "$f" ]; then files="$files$f$NL"; fi
 		done
-		[ "$PURGE" = 1 ] && [ -d "$DATADIR" ] && dirs=$DATADIR
 		if [ "$FORCE" = 0 ]; then
 			say "no install record at $STATE; would remove:"
 			printf '%s\n%s\n' "$files" "$dirs" | awk 'NF { print "    " $0 }'
@@ -679,7 +690,19 @@ if [ "$UNINSTALL" = 1 ]; then
 		RUNDIR=$rec_rundir
 		run_dir_check
 		trusted_chain "$(dirname "$DATADIR")"
-		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then purge_check; fi
+		# The data dir goes recursively only with --purge-data, or when the
+		# record says this script created it and it is still that inode.
+		DATA_RM=0
+		if [ -d "$DATADIR" ] && [ ! -L "$DATADIR" ]; then
+			if [ "$PURGE_DATA" = 1 ]; then
+				DATA_RM=1
+			elif [ -n "$data_created" ] && [ "$(stat -c %d:%i "$DATADIR")" = "$data_created" ]; then
+				DATA_RM=1
+			fi
+		elif [ "$PURGE_DATA" = 1 ] && [ -L "$DATADIR" ]; then
+			purge_check
+		fi
+		if [ "$DATA_RM" = 1 ]; then purge_check; fi
 	fi
 
 	if [ "$LIVE" = 1 ] && recorded "$UNIT" && [ -f "$UNIT" ] && [ ! -L "$UNIT" ]; then
@@ -773,10 +796,10 @@ if [ "$UNINSTALL" = 1 ]; then
 	elif [ "$PURGE" = 1 ] && [ "$FAILED" = 1 ]; then
 		warn "kept $DATADIR: a removal above failed, and it holds the install record a re-run needs; fix that and re-run --uninstall --purge"
 	elif [ "$PURGE" = 1 ]; then
-		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then
+		if [ "$DATA_RM" = 1 ]; then
 			if purge_data; then PURGED=1; fi
 		elif [ -d "$DATADIR" ]; then
-			say "kept $DATADIR (not created by this script)"
+			say "kept $DATADIR: the install record does not show this script created it; --purge-data removes it"
 		fi
 	fi
 	# The kept copy of this script stays while a record does, so a later
@@ -802,6 +825,7 @@ if [ "$UNINSTALL" = 1 ]; then
 				if [ "$f" = "$CONF" ] && [ "$conf_kept" = 0 ] && [ -n "$config_sum" ]; then printf 'config_sum %s\n' "$config_sum"; fi
 			done
 			if [ -n "$rec_rundir" ]; then printf 'rundir %s\n' "$rec_rundir"; fi
+			if [ -n "$data_created" ]; then printf 'data_created %s\n' "$data_created"; fi
 			if [ "$self_kept" = 1 ]; then printf 'file %s\n' "$SELF"; fi
 			if [ "$group_created" = 1 ]; then
 				printf 'group_created 1\n'
@@ -862,6 +886,8 @@ SANDBOX_GID=$(state_get sandbox_gid)
 # dir follows XDG_RUNTIME_DIR, so a re-install from another environment
 # would leave two candidates: refuse instead of guessing.
 OLD_RUNDIR=$(state_get rundir)
+OLD_DATA_CREATED=$(state_get data_created)
+DATA_CREATED=$OLD_DATA_CREATED
 if [ -n "$OLD_RUNDIR" ] && [ "$OLD_RUNDIR" != "$RUNDIR" ]; then
 	die "the install record says the daemon's run dir is $OLD_RUNDIR, but this run resolves $RUNDIR (XDG_RUNTIME_DIR or --runtime-unit differs); re-run with the same environment and flags, or uninstall first"
 fi
@@ -878,6 +904,7 @@ state_body() {
 	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
 	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
 	printf 'rundir %s\n' "$RUNDIR"
+	if [ -n "$DATA_CREATED" ]; then printf 'data_created %s\n' "$DATA_CREATED"; fi
 	if [ "$GROUP_CREATED" = 1 ] && [ -n "$GROUP_GID" ]; then printf 'group_created 1\ngroup_gid %s\n' "$GROUP_GID"; fi
 	if [ "$SANDBOX_CREATED" = 1 ] && [ -n "$SANDBOX_UID" ]; then
 		printf 'sandbox_user_created 1\nsandbox_uid %s\nsandbox_gid %s\n' "$SANDBOX_UID" "$SANDBOX_GID"
@@ -931,6 +958,18 @@ fi
 
 mkd "$DATADIR"
 trusted_chain "$DATADIR"
+# Whether this script created the data dir, as its device:inode. Only then
+# may --purge remove it recursively; a dir that was already there (or a
+# record whose claim no longer matches the dir) needs --purge-data.
+data_id=$(stat -c %d:%i "$DATADIR") || die "cannot stat $DATADIR"
+if printf '%s\n' "$NEWDIRS" | grep -qxF "$DATADIR"; then
+	DATA_CREATED=$data_id
+elif [ -n "$OLD_DATA_CREATED" ] && [ "$OLD_DATA_CREATED" = "$data_id" ]; then
+	DATA_CREATED=$OLD_DATA_CREATED
+else
+	DATA_CREATED=
+	say "$DATADIR already existed: --uninstall --purge keeps it (--purge-data removes it)"
+fi
 if [ "$MODE" = root ]; then
 	chmod 0750 "$DATADIR"
 	if [ "$ACCOUNTS" = 1 ]; then
