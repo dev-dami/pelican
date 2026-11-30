@@ -227,7 +227,11 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
             .parent_unwritable => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} cannot be created", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR or XDG_RUNTIME_DIR to a directory you own" },
             .not_dir => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s}: it or a component on the way is a symlink or not a directory", .{p.run_dir}), .hint = "use a path made only of real directories" },
             .not_owned => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} is owned by another user (possible squatting)", .{p.run_dir}), .hint = "remove it as root, or set PELICAN_RUN_DIR" },
-            .bad_mode => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} has mode {o:0>4}; needs {s}", .{ p.run_dir, p.run_dir_mode orelse 0, if (p.mode == .root) "no group or other write bit" else "exactly 0700" }), .hint = try f(arena, "chmod {s} {s}", .{ if (p.mode == .root) "go-w" else "700", p.run_dir }) },
+            .bad_mode => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} has mode {o:0>4}; needs {s}", .{ p.run_dir, p.run_dir_mode orelse 0, if (p.mode == .root) "no group or other write bit" else "exactly 0700" }), .hint = if (p.mode == .root)
+                // Others could already have planted entries: never bless it with chmod.
+                try f(arena, "others could have planted entries in it: stop the daemon, remove {s} (rm -r) and start the daemon again so it is recreated", .{p.run_dir})
+            else
+                try f(arena, "chmod 700 {s}", .{p.run_dir}) },
         };
         if (c.status == .fail) usable = false;
         try l.append(arena, c);
@@ -455,6 +459,8 @@ test "report: root run dir 0755/0750 is usable; a group/other write bit is not; 
         for (r.checks) |c| if (std.mem.eql(u8, c.name, "run dir")) {
             try testing.expect(c.status == .fail);
             try testing.expect(std.mem.indexOf(u8, c.detail, "no group or other write bit") != null);
+            try testing.expect(std.mem.indexOf(u8, c.hint.?, "stop the daemon, remove /run/pelican") != null);
+            try testing.expect(std.mem.indexOf(u8, c.hint.?, "chmod") == null);
         };
     }
     var rl = base;
