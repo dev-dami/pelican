@@ -1,0 +1,521 @@
+//! Turn admission (card a2-admit, ADR 0001): thousands of logical agents,
+//! only K turns live at once, the rest wait in a bounded, fair queue.
+//! Pure decisions: no kernel, no I/O. The daemon measures (cgroup PSI,
+//! cpu.max, memory.current, each finished turn's cpu.stat and memory peak)
+//! and the server owns the queue.
+//!
+//!   K = min( pool / m_live , CPUs x T_turn / c_turn )        (auto)
+//!   K = [governor] max_live_turns                             (when > 0)
+//!
+//! pool is host.memory minus the runtime reserve (the daemon). m_live,
+//! c_turn and T_turn start at the spike's numbers (per agent kind) and are
+//! learned online from finished turns: clamped to a band around the prior
+//! and smoothed (EWMA 1/4), so one odd turn cannot swing K. T_turn is the
+//! wall time minus the turn's CPU stall (cpu.pressure full), so contention
+//! does not inflate K.
+//!
+//! A turn may start only when all of these hold (`Gate.decide`):
+//!   1. live < K;
+//!   2. cpu.pressure and memory.pressure "some avg10" of the Pelican parent
+//!      cgroup are under cpu_pressure_max / memory_pressure_max. Hysteresis:
+//!      once over, the gate stays shut until both are under 3/4 of their
+//!      max. Unknown (NaN) PSI counts as pressure;
+//!   3. the memory reservation fits the governor budget: parent
+//!      memory.current + what live turns may still grow into (their m_live
+//!      minus what they use now) + this turn's m_live <= the high watermark
+//!      of host.memory.
+//! Progress guarantee: with no turn live, one turn may always start (else a
+//! host loaded by something else would park the queue until every turn
+//! timed out). That single turn is still bounded by its instance limits.
+//!
+//! Queue: FIFO per instance (an instance runs one turn at a time), fair
+//! across instances by round-robin over instance names, bounded
+//! (max_queued_turns). The server times entries out (queue_timeout).
+const std = @import("std");
+
+const MiB: u64 = 1 << 20;
+const GiB: u64 = 1 << 30;
+
+/// Agent kinds the learner keeps apart (index = @intFromEnum).
+pub const Kind = enum(u1) { claude, codex };
+
+/// Spike priors (ADR 0001): live memory per turn, CPU-s per turn, turn wall.
+pub const default_m_live = [2]u64{ 128 * MiB, 40 * MiB };
+pub const default_c_turn_us = [2]u64{ 2_800_000, 1_500_000 };
+pub const default_t_turn_ms: u64 = 14_000;
+/// Hard cap on K whatever the inputs say.
+pub const k_cap: u32 = 4096;
+
+/// `[governor]` turn admission settings.
+pub const Config = struct {
+    /// 0 = auto (K from memory and CPU).
+    max_live_turns: u32 = 0,
+    /// Live memory per turn; 0 = per agent (claude 128 MiB, codex 40 MiB).
+    /// Also the learner's prior.
+    turn_memory_estimate: u64 = 0,
+    /// PSI some avg10 (%) of the parent cgroup at or above which no turn
+    /// starts; 0 = this gate off.
+    cpu_pressure_max: f32 = 40,
+    memory_pressure_max: f32 = 30,
+    max_queued_turns: u32 = 10_000,
+    /// A queued turn that waited this long fails (0 = never).
+    queue_timeout_ms: u64 = 600_000,
+
+    pub fn prior(c: Config, k: Kind) u64 {
+        return if (c.turn_memory_estimate > 0) c.turn_memory_estimate else default_m_live[@intFromEnum(k)];
+    }
+};
+
+/// Online estimates from finished turns.
+pub const Learner = struct {
+    /// Learned live memory per turn (bytes); 0 = none yet (prior used).
+    m_live: [2]u64 = .{ 0, 0 },
+    c_turn_us: [2]u64 = default_c_turn_us,
+    t_turn_ms: u64 = default_t_turn_ms,
+    /// Turns observed per kind.
+    turns: [2]u64 = .{ 0, 0 },
+    /// Share of recent turns that were claude (EWMA 1/16), for the K mix.
+    claude_share: f64 = 0.5,
+
+    pub const Sample = struct {
+        kind: Kind,
+        cpu_usec: u64,
+        /// Memory peak of the turn's cgroup during the turn; 0 = unknown.
+        peak: u64,
+        wall_ms: u64,
+        /// Time the turn's cgroup was stalled on CPU (cpu.pressure "full"
+        /// total delta). Taken off the wall time: T_turn is the turn's
+        /// uncontended length, else contention would lengthen turns, raise
+        /// T_turn and so K, and feed itself.
+        stall_ms: u64 = 0,
+    };
+
+    /// Fold one finished turn in. Each value is clamped to a band around
+    /// its prior first (memory /4..x8, CPU 10 ms..10 min, wall 0.5 s..1 h).
+    pub fn observe(l: *Learner, cfg: Config, s: Sample) void {
+        const i = @intFromEnum(s.kind);
+        const pm = cfg.prior(s.kind);
+        if (s.peak > 0) {
+            const x = std.math.clamp(s.peak, @max(pm / 4, 4 * MiB), pm *| 8);
+            const cur = if (l.m_live[i] == 0) pm else l.m_live[i];
+            // First sample: halfway from the prior; then EWMA 1/4.
+            l.m_live[i] = if (l.turns[i] == 0) avg(cur, x) else ewma(cur, x);
+        }
+        const c = std.math.clamp(s.cpu_usec, 10_000, 600_000_000);
+        l.c_turn_us[i] = if (l.turns[i] == 0) avg(l.c_turn_us[i], c) else ewma(l.c_turn_us[i], c);
+        const w = std.math.clamp(s.wall_ms -| s.stall_ms, 500, 3_600_000);
+        l.t_turn_ms = ewma(l.t_turn_ms, w);
+        l.turns[i] +|= 1;
+        const one: f64 = if (s.kind == .claude) 1 else 0;
+        l.claude_share += (one - l.claude_share) / 16;
+    }
+
+    pub fn mLive(l: *const Learner, cfg: Config, k: Kind) u64 {
+        const v = l.m_live[@intFromEnum(k)];
+        return if (v == 0) cfg.prior(k) else v;
+    }
+
+    /// Mixed per-turn memory and CPU, weighted by the recent kind share.
+    pub fn mixMem(l: *const Learner, cfg: Config) u64 {
+        return mix(l.claude_share, l.mLive(cfg, .claude), l.mLive(cfg, .codex));
+    }
+    pub fn mixCpu(l: *const Learner) u64 {
+        return mix(l.claude_share, l.c_turn_us[0], l.c_turn_us[1]);
+    }
+};
+
+fn avg(a: u64, b: u64) u64 {
+    return a / 2 + b / 2;
+}
+
+fn ewma(cur: u64, x: u64) u64 {
+    if (x >= cur) return cur + (x - cur) / 4;
+    return cur - (cur - x) / 4;
+}
+
+fn mix(share: f64, a: u64, b: u64) u64 {
+    const s = std.math.clamp(share, 0, 1);
+    const v = s * @as(f64, @floatFromInt(a)) + (1 - s) * @as(f64, @floatFromInt(b));
+    return @max(1, @as(u64, @intFromFloat(@min(v, 1.0e18))));
+}
+
+/// Live measurements for one decision.
+pub const Inputs = struct {
+    /// host.memory minus the runtime reserve (the daemon).
+    pool: u64,
+    /// High watermark of host.memory (bytes); 0 = no reservation check.
+    high: u64 = 0,
+    /// memory.current of the Pelican parent cgroup; 0 = unknown.
+    used: u64 = 0,
+    /// Bytes live turns may still grow into (sum of m_live - current).
+    outstanding: u64 = 0,
+    /// CPU budget: min(host.cpu, cpu.max of the parent, online CPUs).
+    cpus: f64,
+    /// PSI some avg10 (%), parent cgroup; NaN = unknown.
+    cpu_psi: f32 = 0,
+    mem_psi: f32 = 0,
+    /// Turns running now.
+    live: u32 = 0,
+};
+
+pub const Binding = enum { config, memory, cpu };
+
+pub const Limit = struct {
+    k: u32,
+    k_mem: u32,
+    k_cpu: u32,
+    binding: Binding,
+    m_live: u64,
+    c_turn_us: u64,
+    t_turn_ms: u64,
+};
+
+fn toK(v: f64) u32 {
+    if (!(v >= 1)) return 1;
+    if (v >= @as(f64, @floatFromInt(k_cap))) return k_cap;
+    return @intFromFloat(v);
+}
+
+/// K from config, measurements and what was learned.
+pub fn limit(cfg: Config, l: *const Learner, in: Inputs) Limit {
+    const m = l.mixMem(cfg);
+    const c = l.mixCpu();
+    const k_mem = toK(@as(f64, @floatFromInt(in.pool)) / @as(f64, @floatFromInt(m)));
+    const cpus = if (std.math.isFinite(in.cpus) and in.cpus > 0) in.cpus else 1;
+    const k_cpu = toK(cpus * @as(f64, @floatFromInt(l.t_turn_ms)) * 1000 / @as(f64, @floatFromInt(c)));
+    var out: Limit = .{ .k = @min(k_mem, k_cpu), .k_mem = k_mem, .k_cpu = k_cpu, .binding = if (k_cpu <= k_mem) .cpu else .memory, .m_live = m, .c_turn_us = c, .t_turn_ms = l.t_turn_ms };
+    if (cfg.max_live_turns > 0) {
+        out.k = @min(cfg.max_live_turns, k_cap);
+        out.binding = .config;
+    }
+    return out;
+}
+
+pub const Verdict = enum {
+    admit,
+    /// live >= K.
+    full,
+    cpu_pressure,
+    memory_pressure,
+    /// The memory reservation does not fit under the high watermark.
+    memory,
+
+    pub fn text(v: Verdict) []const u8 {
+        return switch (v) {
+            .admit => "open",
+            .full => "all slots busy",
+            .cpu_pressure => "held: cpu.pressure over cpu_pressure_max",
+            .memory_pressure => "held: memory.pressure over memory_pressure_max",
+            .memory => "held: memory reservation over the high watermark",
+        };
+    }
+};
+
+/// PSI hysteresis state plus the decision.
+pub const Gate = struct {
+    cpu_held: bool = false,
+    mem_held: bool = false,
+
+    fn over(v: f32, max: f32, held: bool) bool {
+        if (max <= 0) return false;
+        if (std.math.isNan(v)) return true;
+        return if (held) v >= max * 0.75 else v >= max;
+    }
+
+    /// Update the hysteresis from `in` (call once per measurement).
+    pub fn update(g: *Gate, cfg: Config, in: Inputs) void {
+        g.cpu_held = over(in.cpu_psi, cfg.cpu_pressure_max, g.cpu_held);
+        g.mem_held = over(in.mem_psi, cfg.memory_pressure_max, g.mem_held);
+    }
+
+    /// May one more turn of `kind` start now? Does not change state.
+    pub fn decide(g: *const Gate, cfg: Config, l: *const Learner, lim: Limit, in: Inputs, kind: Kind) Verdict {
+        if (in.live >= lim.k) return .full;
+        if (in.live == 0) return .admit; // progress guarantee
+        if (g.cpu_held) return .cpu_pressure;
+        if (g.mem_held) return .memory_pressure;
+        if (in.used > 0 and in.high > 0) {
+            const need = @as(u128, in.used) + in.outstanding + l.mLive(cfg, kind);
+            if (need > in.high) return .memory;
+        }
+        return .admit;
+    }
+};
+
+/// The turn queue: arrival order, FIFO per instance, round-robin across
+/// instances. `T` is the caller's payload; `inst` must live as long as the
+/// entry (the payload usually owns it).
+pub fn Queue(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pub const Entry = struct { ticket: u64, inst: []const u8, arrived_ms: i64, payload: T };
+
+        items: std.ArrayList(Entry) = .empty,
+        next_ticket: u64 = 1,
+        /// Name of the instance last dispatched (round-robin cursor).
+        cursor: [256]u8 = undefined,
+        cursor_len: usize = 0,
+
+        pub fn deinit(q: *Self, gpa: std.mem.Allocator) void {
+            q.items.deinit(gpa);
+        }
+
+        pub fn count(q: *const Self) usize {
+            return q.items.items.len;
+        }
+
+        /// Append; error.Full at `cap` entries.
+        pub fn push(q: *Self, gpa: std.mem.Allocator, cap: u32, inst: []const u8, now_ms: i64, payload: T) error{ Full, OutOfMemory }!u64 {
+            if (q.items.items.len >= cap) return error.Full;
+            const t = q.next_ticket;
+            try q.items.append(gpa, .{ .ticket = t, .inst = inst, .arrived_ms = now_ms, .payload = payload });
+            q.next_ticket += 1;
+            return t;
+        }
+
+        fn indexOf(q: *const Self, ticket: u64) ?usize {
+            for (q.items.items, 0..) |e, i| if (e.ticket == ticket) return i;
+            return null;
+        }
+
+        /// 1-based place in arrival order; null = not queued.
+        pub fn position(q: *const Self, ticket: u64) ?u32 {
+            const i = q.indexOf(ticket) orelse return null;
+            return @intCast(i + 1);
+        }
+
+        pub fn remove(q: *Self, ticket: u64) ?Entry {
+            const i = q.indexOf(ticket) orelse return null;
+            return q.items.orderedRemove(i);
+        }
+
+        /// Remove and return the entry at `i` (no cursor change).
+        pub fn removeAt(q: *Self, i: usize) Entry {
+            return q.items.orderedRemove(i);
+        }
+
+        fn after(q: *const Self, name: []const u8) bool {
+            return std.mem.order(u8, name, q.cursor[0..q.cursor_len]) == .gt;
+        }
+
+        /// Index of the next entry to start: the head of each instance's
+        /// FIFO whose instance is not busy, round-robin by instance name
+        /// after the last one dispatched. `busy(ctx, inst)`: a turn is
+        /// running on it. `seen` is scratch (cleared here).
+        pub fn pick(q: *const Self, arena: std.mem.Allocator, ctx: anytype, comptime busy: fn (@TypeOf(ctx), []const u8) bool) error{OutOfMemory}!?usize {
+            var heads: std.StringHashMapUnmanaged(void) = .empty;
+            defer heads.deinit(arena);
+            var best: ?usize = null;
+            var best_after = false;
+            for (q.items.items, 0..) |e, i| {
+                const gop = try heads.getOrPut(arena, e.inst);
+                if (gop.found_existing) continue; // not this instance's head
+                if (busy(ctx, e.inst)) continue;
+                const a = q.after(e.inst);
+                if (best) |b| {
+                    const bn = q.items.items[b].inst;
+                    // Names after the cursor come first, then the smallest.
+                    if (a != best_after) {
+                        if (!a) continue;
+                    } else if (std.mem.order(u8, e.inst, bn) != .lt) continue;
+                }
+                best = i;
+                best_after = a;
+            }
+            return best;
+        }
+
+        /// Remove the entry at `i` as dispatched: advances the cursor.
+        pub fn take(q: *Self, i: usize) Entry {
+            const e = q.items.orderedRemove(i);
+            const n = @min(e.inst.len, q.cursor.len);
+            @memcpy(q.cursor[0..n], e.inst[0..n]);
+            q.cursor_len = n;
+            return e;
+        }
+
+        /// Index of the oldest entry that arrived at or before `cutoff_ms`.
+        pub fn expired(q: *const Self, cutoff_ms: i64) ?usize {
+            for (q.items.items, 0..) |e, i| if (e.arrived_ms <= cutoff_ms) return i;
+            return null;
+        }
+    };
+}
+
+// ---- tests ------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "K from RAM vs CPU: the spike cgroup is CPU bound, a small-RAM box memory bound" {
+    const l: Learner = .{ .claude_share = 0.5 };
+    // Spike cgroup: 1536 MiB, 2 CPUs. Mixed m = 84 MiB, c = 2.15 s, T = 14 s.
+    const spike = limit(.{}, &l, .{ .pool = 1536 * MiB, .cpus = 2 });
+    try testing.expectEqual(Binding.cpu, spike.binding);
+    try testing.expectEqual(@as(u32, 13), spike.k_cpu);
+    try testing.expectEqual(@as(u32, 18), spike.k_mem);
+    try testing.expectEqual(@as(u32, 13), spike.k);
+    // 512 MiB, 8 CPUs: memory binds.
+    const small = limit(.{}, &l, .{ .pool = 512 * MiB, .cpus = 8 });
+    try testing.expectEqual(Binding.memory, small.binding);
+    try testing.expectEqual(@as(u32, 6), small.k);
+    // All-claude: 128 MiB each.
+    const cl: Learner = .{ .claude_share = 1 };
+    try testing.expectEqual(@as(u32, 12), limit(.{}, &cl, .{ .pool = 1536 * MiB, .cpus = 64 }).k_mem);
+    // Config wins; estimate override changes k_mem.
+    try testing.expectEqual(@as(u32, 2), limit(.{ .max_live_turns = 2 }, &l, .{ .pool = 64 * GiB, .cpus = 64 }).k);
+    try testing.expectEqual(Binding.config, limit(.{ .max_live_turns = 2 }, &l, .{ .pool = 64 * GiB, .cpus = 64 }).binding);
+    try testing.expectEqual(@as(u32, 6), limit(.{ .turn_memory_estimate = 256 * MiB }, &l, .{ .pool = 1536 * MiB, .cpus = 64 }).k_mem);
+    // Degenerate inputs never give 0 or overflow.
+    try testing.expectEqual(@as(u32, 1), limit(.{}, &l, .{ .pool = 0, .cpus = 0 }).k);
+    // Unknown CPU count counts as 1 CPU: 14 s / 2.15 s.
+    try testing.expectEqual(@as(u32, 6), limit(.{}, &l, .{ .pool = 1 << 40, .cpus = std.math.nan(f64) }).k_cpu);
+    try testing.expectEqual(k_cap, limit(.{}, &l, .{ .pool = std.math.maxInt(u64), .cpus = 1e9 }).k);
+}
+
+test "gate: PSI hysteresis on cpu and memory, unknown PSI holds, progress guarantee" {
+    const cfg: Config = .{ .cpu_pressure_max = 40, .memory_pressure_max = 30 };
+    const l: Learner = .{};
+    const lim = limit(.{ .max_live_turns = 10 }, &l, .{ .pool = 8 * GiB, .cpus = 4 });
+    var g: Gate = .{};
+    var in: Inputs = .{ .pool = 8 * GiB, .cpus = 4, .live = 3, .cpu_psi = 39 };
+    g.update(cfg, in);
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+    in.cpu_psi = 41;
+    g.update(cfg, in);
+    try testing.expectEqual(Verdict.cpu_pressure, g.decide(cfg, &l, lim, in, .claude));
+    in.cpu_psi = 35; // under max, above 3/4 of it: still held
+    g.update(cfg, in);
+    try testing.expectEqual(Verdict.cpu_pressure, g.decide(cfg, &l, lim, in, .claude));
+    in.cpu_psi = 29;
+    g.update(cfg, in);
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+    in.mem_psi = 30;
+    g.update(cfg, in);
+    try testing.expectEqual(Verdict.memory_pressure, g.decide(cfg, &l, lim, in, .codex));
+    // No turn live: one may start whatever the pressure.
+    in.live = 0;
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex));
+    in.live = 3;
+    in.mem_psi = std.math.nan(f32);
+    in.cpu_psi = 0;
+    g.update(cfg, in);
+    try testing.expectEqual(Verdict.memory_pressure, g.decide(cfg, &l, lim, in, .codex));
+    // 0 = gate off.
+    const off: Config = .{ .cpu_pressure_max = 0, .memory_pressure_max = 0 };
+    var g2: Gate = .{};
+    in.cpu_psi = 99;
+    g2.update(off, in);
+    try testing.expectEqual(Verdict.admit, g2.decide(off, &l, lim, in, .codex));
+    // Full beats everything.
+    in.live = 10;
+    try testing.expectEqual(Verdict.full, g2.decide(off, &l, lim, in, .codex));
+}
+
+test "gate: the memory reservation counts what live turns may still grow into" {
+    const cfg: Config = .{};
+    const l: Learner = .{};
+    const lim = limit(.{ .max_live_turns = 100 }, &l, .{ .pool = 8 * GiB, .cpus = 4 });
+    const g: Gate = .{};
+    var in: Inputs = .{ .pool = 1 * GiB, .high = 1000 * MiB, .used = 700 * MiB, .cpus = 4, .live = 2 };
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude)); // 700 + 128
+    in.outstanding = 200 * MiB; // 700 + 200 + 128 > 1000
+    try testing.expectEqual(Verdict.memory, g.decide(cfg, &l, lim, in, .claude));
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex)); // 700 + 200 + 40
+    in.used = 0; // unknown: no check
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+}
+
+test "learning: clamped, smoothed, converges; K follows" {
+    const cfg: Config = .{};
+    var l: Learner = .{};
+    // One absurd turn moves the estimate only within the clamp band.
+    l.observe(cfg, .{ .kind = .claude, .cpu_usec = 1 << 60, .peak = 1 << 60, .wall_ms = 1 << 40 });
+    try testing.expect(l.mLive(cfg, .claude) <= 128 * MiB / 2 + 128 * MiB * 8 / 2);
+    try testing.expect(l.c_turn_us[0] <= 600_000_000);
+    try testing.expect(l.t_turn_ms <= 3_600_000);
+    // Then steady 200 MiB / 4 CPU-s / 20 s turns: converges.
+    for (0..60) |_| l.observe(cfg, .{ .kind = .claude, .cpu_usec = 4_000_000, .peak = 200 * MiB, .wall_ms = 20_000 });
+    try testing.expect(l.mLive(cfg, .claude) > 195 * MiB and l.mLive(cfg, .claude) < 205 * MiB);
+    try testing.expect(l.c_turn_us[0] > 3_900_000 and l.c_turn_us[0] < 4_100_000);
+    try testing.expect(l.t_turn_ms > 19_500 and l.t_turn_ms < 20_500);
+    try testing.expect(l.claude_share > 0.95);
+    // K: 2 CPUs x 20 s / 4 s = 10.
+    try testing.expectEqual(@as(u32, 10), limit(cfg, &l, .{ .pool = 64 * GiB, .cpus = 2 }).k_cpu);
+    // CPU stall is not turn length: 40 s wall with 20 s stalled is 20 s.
+    for (0..20) |_| l.observe(cfg, .{ .kind = .claude, .cpu_usec = 4_000_000, .peak = 200 * MiB, .wall_ms = 40_000, .stall_ms = 20_000 });
+    try testing.expect(l.t_turn_ms > 19_500 and l.t_turn_ms < 20_500);
+    // Unknown peak leaves memory alone; codex untouched by claude turns.
+    const before = l.mLive(cfg, .claude);
+    l.observe(cfg, .{ .kind = .claude, .cpu_usec = 4_000_000, .peak = 0, .wall_ms = 20_000 });
+    try testing.expectEqual(before, l.mLive(cfg, .claude));
+    try testing.expectEqual(@as(u64, 40 * MiB), l.mLive(cfg, .codex));
+    // Tiny peaks are clamped up (prior / 4).
+    var l2: Learner = .{};
+    for (0..60) |_| l2.observe(cfg, .{ .kind = .codex, .cpu_usec = 1, .peak = 1, .wall_ms = 1 });
+    try testing.expect(l2.mLive(cfg, .codex) >= 10 * MiB - 1 * MiB);
+    try testing.expect(l2.c_turn_us[1] >= 10_000);
+}
+
+fn notBusy(_: void, _: []const u8) bool {
+    return false;
+}
+
+const BusySet = struct {
+    names: []const []const u8,
+    fn f(s: *const BusySet, n: []const u8) bool {
+        for (s.names) |x| if (std.mem.eql(u8, x, n)) return true;
+        return false;
+    }
+};
+
+test "queue: FIFO per instance, round-robin across instances, bound, positions" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var q: Queue(u32) = .{};
+    defer q.deinit(gpa);
+    // a1 a2 b1 b2 c1 c2 d1 d2 in arrival order (instance-major, the worst
+    // case for plain FIFO).
+    const insts = [_][]const u8{ "a", "a", "b", "b", "c", "c", "d", "d" };
+    for (insts, 0..) |n, i| _ = try q.push(gpa, 8, n, @intCast(i), @intCast(i));
+    try testing.expectError(error.Full, q.push(gpa, 8, "e", 9, 9));
+    try testing.expectEqual(@as(?u32, 3), q.position(3));
+    // Simulate K = 2 with one turn per instance: running set.
+    var running: std.ArrayList([]const u8) = .empty;
+    defer running.deinit(gpa);
+    var order: std.ArrayList(u32) = .empty;
+    defer order.deinit(gpa);
+    while (q.count() > 0) {
+        while (running.items.len < 2) {
+            const bs: BusySet = .{ .names = running.items };
+            const i = (try q.pick(arena.allocator(), &bs, BusySet.f)) orelse break;
+            const e = q.take(i);
+            try order.append(gpa, e.payload);
+            try running.append(gpa, e.inst);
+        }
+        _ = running.orderedRemove(0); // oldest finishes first
+    }
+    // Every instance's first turn before any second turn; FIFO inside.
+    try testing.expectEqualSlices(u32, &.{ 0, 2, 4, 6, 1, 3, 5, 7 }, order.items);
+}
+
+test "queue: busy instance's later entries never jump its head; remove and expiry" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var q: Queue(u8) = .{};
+    defer q.deinit(gpa);
+    const t1 = try q.push(gpa, 10, "x", 0, 1);
+    _ = try q.push(gpa, 10, "x", 5, 2);
+    const t3 = try q.push(gpa, 10, "y", 10, 3);
+    const bs: BusySet = .{ .names = &.{"x"} };
+    try testing.expectEqual(@as(?usize, 2), try q.pick(arena.allocator(), &bs, BusySet.f));
+    const all: BusySet = .{ .names = &.{ "x", "y" } };
+    try testing.expectEqual(@as(?usize, null), try q.pick(arena.allocator(), &all, BusySet.f));
+    try testing.expectEqual(@as(?usize, 0), q.expired(0));
+    try testing.expectEqual(@as(?usize, null), q.expired(-1));
+    try testing.expectEqual(@as(u8, 1), q.remove(t1).?.payload);
+    try testing.expectEqual(@as(?u32, 2), q.position(t3));
+    try testing.expectEqual(@as(?usize, 0), try q.pick(arena.allocator(), {}, notBusy));
+    try testing.expect(q.remove(999) == null);
+}
