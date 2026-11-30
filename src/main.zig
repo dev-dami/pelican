@@ -20,6 +20,7 @@ pub const client = @import("client/root.zig");
 pub const extensions = @import("extensions/root.zig");
 pub const images = @import("images/root.zig");
 pub const agents = @import("agents/root.zig");
+pub const egress = @import("egress/root.zig");
 pub const cli = @import("cli/root.zig");
 pub const build_options = @import("build_options");
 
