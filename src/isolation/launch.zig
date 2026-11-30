@@ -560,6 +560,10 @@ fn lockdownAndExec(p: *const Plan, use_seccomp: bool, use_landlock: bool) noretu
     if (use_seccomp) {
         const e = seccomp.install(p.net_filter);
         if (e != .SUCCESS) fail(p, "seccomp", e);
+        // full and light (the seccomp rungs): a normal umask, whatever the
+        // daemon runs with (the unit's UMask=0027), so image tools and
+        // agents see the modes they expect. limits_only keeps the host's.
+        _ = linux.syscall1(.umask, 0o022);
     }
     // The workload starts with an empty signal mask (the launcher blocked
     // everything around clone).

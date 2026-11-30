@@ -275,6 +275,9 @@ if [[ $is_root -eq 1 ]]; then
   done
   diag "$(ls -lnR "$wsd" 2>&1 | head -n 12)"
 fi
+# Instance processes get umask 022 whatever the daemon runs with (0027 here as root).
+um="$(P exec w1 -- sh -c umask 2>&1)"
+[[ "$um" == 0022 || "$um" == 022 ]] || { d3_ok=0; d3_why+=" umask($um)"; }
 P exec w1 -- rm -r a >/dev/null 2>&1 || { d3_ok=0; d3_why+=" rm-r-inside"; }
 [[ -e "$wsd/a" ]] && { d3_ok=0; d3_why+=" a-still-there"; }
 P exec w1 -- rm notes.txt made.txt >/dev/null 2>&1 || { d3_ok=0; d3_why+=" rm-files"; }

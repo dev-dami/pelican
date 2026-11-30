@@ -351,6 +351,9 @@ inet6 and netlink sockets; unix, vsock and other families fail with EPERM,
 because vsock reaches the host from any net namespace. `limits_only` has no
 seccomp and no network policy: instances there use the host network freely.
 
+Instance processes in `full` and `light` start with umask `022`, whatever
+the daemon's own umask (the unit sets `UMask=0027`).
+
 ### Rootless on Ubuntu
 
 Ubuntu 23.10 and later set `kernel.apparmor_restrict_unprivileged_userns=1`.
