@@ -433,7 +433,19 @@ sends stdin this way.
 < {"v":1,"id":10,"result":{"seq":41,"durable":true,"delivered":1,"actions":0}}
 ```
 
-`durable` is true when the event reached the store journal. `delivered`
+`durable: true` means the event is fsynced: its journal frame and the
+COMMIT boundary covering it are on disk, so it survives a daemon crash or a
+power loss. Events are group-committed: the reply waits for the batch that
+holds the event to be fsynced (normally a few ms, `journal.sync_interval_ms`).
+`durable: false` means it is not known to be on disk: the journal is blocked
+(e.g. disk full; the event, if it was journaled, is written once space is
+freed and then survives) or the fsync did not land within 2 s. Either way
+`seq` is the event's only seq: it is never handed out again, also not after a
+restart or after the journal is moved aside (it may be absent from the
+history if the daemon died before writing it). If not even a seq can be
+recorded (the seq floor file cannot be written) the emit fails with an error
+and the event is not delivered. Awaiters get the event as soon as it is
+emitted, before it is fsynced. `delivered`
 counts the awaiters that got the event. `actions` counts the `[actions]` rules
 it matched.
 
