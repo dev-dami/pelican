@@ -79,7 +79,8 @@ pub fn probe(fd: fd_t) Probe {
     const e = quotactlFd(fd, qcmd(Q_XGETQSTAT, PRJQUOTA), 0, @intFromPtr(&buf));
     switch (e) {
         .SUCCESS => {},
-        .NOSYS => return .{ .enforced = false, .why = "kernel has no quotactl_fd" },
+        // ENOSYS: no quotactl_fd (kernel < 5.14) or no quota ops on this fs.
+        .NOSYS => return .{ .enforced = false, .why = "data fs has no quota support (or kernel < 5.14); mount it with prjquota" },
         .OPNOTSUPP, .INVAL, .NOENT, .SRCH, .NODEV => return .{ .enforced = false, .why = "data fs has no project quota (mount with prjquota)" },
         .PERM, .ACCES => return .{ .enforced = false, .why = "quotactl not permitted" },
         else => return .{ .enforced = false, .why = "quotactl failed" },

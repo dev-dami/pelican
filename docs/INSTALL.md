@@ -340,6 +340,10 @@ the strongest mechanism it has; `pelican status` says which:
   saying how to recover. Between scans, RLIMIT_FSIZE (= storage_max) stops
   any single file from growing past the limit.
 
+Without an instance cgroup (rootless with no delegated cgroup) there is
+nothing to freeze: the refusals and RLIMIT_FSIZE still apply, but processes
+already running keep going until they exit or are hibernated.
+
 To recover a soft-frozen instance, free space (`pelican write <name> <file>
 < /dev/null` empties a file; deleting under the data dir works too) or raise
 `instance.storage_max` and run `pelican config reload`. The next scan thaws it
