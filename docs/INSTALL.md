@@ -15,6 +15,21 @@ Needs Linux 6.5 or later with cgroup v2, on x86_64 or aarch64. The daemon
 checks for `SO_PEERPIDFD` (6.5) and `openat2` at startup and refuses to start
 without them. Tested on Ubuntu 24.04 (kernel 6.8). Building the `minimal`
 image needs a static busybox on the host (Ubuntu: `apt install busybox-static`).
+The `agent` image, which Claude Code and Codex turns run on, also needs git and
+CA certificates, and it picks up ssh and ripgrep if they are installed:
+
+```sh
+sudo apt install busybox-static git ca-certificates   # required for `pelican image create agent`
+sudo apt install openssh-client ripgrep               # optional, copied when present
+pelican doctor                                        # "agent image: can be built", plus claude/codex versions
+pelican image create agent                            # about 36 MiB, copied from the host
+```
+
+claude (`curl -fsSL https://claude.ai/install.sh | bash`) and codex
+(`npm install -g @openai/codex`) are installed on the host, not in the image.
+Turns bind them read-only at `/opt/pelican/agents/<kind>`. Install claude before
+building the image so that its exact libraries are copied (the common glibc set
+is copied either way).
 
 ## Quick install
 

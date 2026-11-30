@@ -978,3 +978,107 @@ test "MetaUsers: fd-anchored walk, symlinked instance dirs never followed (h2-c7
     const um3 = mu3.users();
     try std.testing.expectEqual(@as(usize, 0), (try um3.usersOf(um3.ptr, a, "host")).len);
 }
+
+test "create agent: copied userland, closure, passwd/gitconfig, mountpoints, size cap" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    var rep: builder.AgentReport = .{};
+    const m = builder.createAgentReport(a, io, t.path, "agent", .{}, &d, &rep) catch |e| switch (e) {
+        // A host without git or CA certs: covered by the refusal test below.
+        error.BinaryMissing => return error.SkipZigTest,
+        else => return e,
+    };
+    try std.testing.expectEqualStrings("base", m.kind);
+    try std.testing.expect(m.size_bytes < builder.agent_max_bytes);
+    const layer = try store.layerDir(a, t.path, "agent");
+    const git_real = rep.host.git.?.real;
+    for ([_][]const u8{ "bin/busybox", "etc/ssl/certs/ca-certificates.crt", "etc/gitconfig", "etc/profile", git_real[1..] }) |f| {
+        const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, f }), .{});
+        try std.testing.expectEqual(std.Io.File.Kind.file, s.kind);
+    }
+    for ([_][]const u8{ "opt/pelican/agents/claude", "opt/pelican/agents/codex", "tmp", "workspace" }) |dir| {
+        const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, dir }), .{});
+        try std.testing.expectEqual(std.Io.File.Kind.directory, s.kind);
+    }
+    const pw = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/passwd" }), a, .limited(4096));
+    try std.testing.expect(std.mem.startsWith(u8, pw, "root:x:0:0:pelican agent:/workspace:/bin/sh\n"));
+    const gc = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/gitconfig" }), a, .limited(4096));
+    try std.testing.expect(std.mem.indexOf(u8, gc, "email = agent@pelican.invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gc, "directory = *") != null);
+    if (rep.host.git_remote_http) |rh| {
+        var buf: [256]u8 = undefined;
+        const dir = std.fs.path.dirname(rh.real).?;
+        const n = try Dir.cwd().readLink(io, try std.fmt.allocPrint(a, "{s}{s}/git-remote-https", .{ layer, dir }), &buf);
+        try std.testing.expectEqualStrings("git-remote-http", buf[0..n]);
+    }
+    // Every DT_NEEDED of the copied git resolves inside the layer.
+    var dd: builder.Diag = .{};
+    const libs = try builder.resolveLibs(a, io, git_real, &builder.lib_dirs, &dd);
+    defer builder.closeLibs(libs);
+    for (libs) |lib| {
+        const p = try std.fs.path.join(a, &.{ layer, lib.dir_real, std.fs.path.basename(lib.path) });
+        _ = try Dir.cwd().statFile(io, p, .{});
+    }
+    // The copied git runs through the copied loader on the copied libs only
+    // (no chroot: works rootless, and git wants a /dev/null a bare layer
+    // lacks).
+    if (libs.len > 0) {
+        var lp: std.ArrayList(u8) = .empty;
+        for (libs[1..]) |lib| {
+            const dir = try std.fs.path.join(a, &.{ layer, lib.dir_real });
+            if (std.mem.indexOf(u8, lp.items, dir) != null) continue;
+            if (lp.items.len > 0) try lp.append(a, ':');
+            try lp.appendSlice(a, dir);
+        }
+        const ld = try std.fs.path.join(a, &.{ layer, libs[0].dir_real, std.fs.path.basename(libs[0].path) });
+        const r = try std.process.run(a, io, .{ .argv = &.{ ld, "--library-path", lp.items, try std.fs.path.join(a, &.{ layer, git_real }), "--version" } });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        try std.testing.expect(std.mem.startsWith(u8, r.stdout, "git version"));
+    }
+    // A tiny cap fails the build with a clear message, publishing nothing.
+    var d2: builder.Diag = .{};
+    try std.testing.expectError(error.BuildFailed, builder.createAgent(a, io, t.path, "agent2", .{ .agent_max_bytes = 1024 * 1024 }, &d2));
+    try std.testing.expect(std.mem.indexOf(u8, d2.msg(), "the limit for this image") != null);
+    try std.testing.expect(!store.exists(io, a, t.path, "agent2"));
+}
+
+test "create agent refuses without git, names the package" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    var d: builder.Diag = .{};
+    try std.testing.expectError(error.BinaryMissing, images.createWith(t.arena(), io, t.path, "agent", "agent", .{ .path_env = "/nonexistent-a2image" }, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "apt install git") != null);
+    try std.testing.expectEqual(@as(usize, 0), (try store.listNames(t.arena(), io, t.path)).len);
+}
+
+test "extend bind: spec: validated, recorded as a read-only bind with a mountpoint" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    const m = try builder.extend(a, io, t.path, "minimal", "m-b", &.{ "bind:/usr/bin:/opt/pelican/agents/claude", "bind:/usr/bin/env:/opt/x/env" }, .{}, &d);
+    try std.testing.expectEqual(@as(usize, 2), m.binds.len);
+    var saw_dir = false;
+    var saw_file = false;
+    for (m.binds) |b| {
+        if (std.mem.eql(u8, b.dst, "/opt/pelican/agents/claude")) {
+            saw_dir = !b.file;
+            try std.testing.expectEqualStrings("/usr/bin", b.src);
+        }
+        if (std.mem.eql(u8, b.dst, "/opt/x/env")) saw_file = b.file;
+    }
+    try std.testing.expect(saw_dir and saw_file);
+    const layer = try store.layerDir(a, t.path, "m-b");
+    const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, "opt/pelican/agents/claude" }), .{});
+    try std.testing.expectEqual(std.Io.File.Kind.directory, s.kind);
+    for ([_][]const u8{ "bind:/usr/bin", "bind:usr:/x", "bind:/usr:/", "bind:/usr:/proc/x", "bind:/usr:/workspace", "bind:/usr:/a/../b", "bind:/nonexistent-a2:/x" }) |w| {
+        d = .{};
+        try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{w}, .{}, &d));
+        try std.testing.expect(d.msg().len > 0);
+    }
+}

@@ -69,6 +69,7 @@ pelican --help                       # every command
 pelican doctor                       # what this host allows, and the isolation rung
 pelican status                       # the daemon is up
 pelican image create minimal         # the base rootfs for instances; needs a static busybox on the host (Ubuntu: apt install busybox-static). A `host` image, if built, takes precedence
+pelican image create agent           # rootfs for Claude Code / Codex turns: busybox + git + CA certs (+ ssh, rg), copied from the host (apt install git ca-certificates busybox-static); ~36 MiB
 pelican spawn hello -- sleep 3600    # an instance with one long-running process
 pelican list
 pelican exec hello -- echo hi

@@ -7,6 +7,7 @@ const exit = @import("../ctx.zig").exit;
 const probe_mod = @import("probe.zig");
 const Probe = probe_mod.Probe;
 const Rung = probe_mod.Rung;
+const agents = @import("agents.zig");
 
 pub const Status = enum {
     ok,
@@ -199,6 +200,8 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
     else
         .{ .name = "busybox", .status = .warn, .detail = "no static busybox; default base rootfs unavailable", .hint = "sudo apt install busybox-static (or import an image)" });
 
+    if (p.agent) |ag| try agentChecks(arena, &l, ag, p.busybox != null and p.busybox_static);
+
     try l.append(arena, .{ .name = "resources", .status = .ok, .detail = try f(arena, "{d} CPUs, {d} MiB available of {d} MiB", .{ p.cpus, p.mem_available >> 20, p.mem_total >> 20 }) });
 
     // paths (fatal when unusable)
@@ -240,6 +243,44 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
     return .{ .usable = usable, .rung = p.rung, .claim = p.rung.claim(), .checks = try l.toOwnedSlice(arena), .probe = p };
 }
 
+/// "agent image" (can `pelican image create agent` work here?) plus one line
+/// per agent CLI with its version. Never fatal: they gate turns, not pelican.
+fn agentChecks(arena: std.mem.Allocator, l: *std.ArrayList(Check), ag: agents.Host, busybox_ok: bool) error{OutOfMemory}!void {
+    const f = std.fmt.allocPrint;
+    var missing: std.ArrayList(u8) = .empty;
+    var pkgs: std.ArrayList(u8) = .empty;
+    if (ag.git == null) {
+        try missing.appendSlice(arena, "git, ");
+        try pkgs.appendSlice(arena, " git");
+    }
+    if (ag.certs == null) {
+        try missing.appendSlice(arena, "CA certificates, ");
+        try pkgs.appendSlice(arena, " ca-certificates");
+    }
+    if (!busybox_ok) {
+        try missing.appendSlice(arena, "static busybox, ");
+        try pkgs.appendSlice(arena, " busybox-static");
+    }
+    if (missing.items.len == 0) {
+        try l.append(arena, .{ .name = "agent image", .status = .ok, .detail = try f(arena, "can be built: git {s}{s}, certs {s}, ssh {s}, rg {s}", .{
+            ag.git.?.real,
+            if (ag.git_remote_http == null) " (no git-remote-http: https remotes will not work)" else " + https",
+            ag.certs.?.real,
+            if (ag.ssh) |t| t.real else "absent",
+            if (ag.rg) |t| t.real else "absent",
+        }) });
+    } else {
+        try l.append(arena, .{ .name = "agent image", .status = .warn, .detail = try f(arena, "cannot be built: missing {s}", .{missing.items[0 .. missing.items.len - 2]}), .hint = try f(arena, "sudo apt install{s}", .{pkgs.items}) });
+    }
+    inline for (.{ .{ "claude", "curl -fsSL https://claude.ai/install.sh | bash" }, .{ "codex", "npm install -g @openai/codex" } }) |k| {
+        const t: ?agents.Tool = @field(ag, k[0]);
+        try l.append(arena, if (t) |x|
+            .{ .name = k[0], .status = .ok, .detail = try f(arena, "{s} ({s})", .{ x.version orelse "version unknown", x.real }) }
+        else
+            .{ .name = k[0], .status = .warn, .detail = "not found in PATH or ~/.local/bin; turns with this agent are unavailable", .hint = k[1] });
+    }
+}
+
 pub fn writeText(w: *std.Io.Writer, r: Report) std.Io.Writer.Error!void {
     try w.print("pelican doctor\n\n", .{});
     for (r.checks) |c| {
@@ -274,7 +315,8 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const p = try probe_mod.probeWith(arena, ctx.env);
+    var p = try probe_mod.probeWith(arena, ctx.env);
+    p.agent = try agents.find(arena, ctx.io, .{ .path_env = ctx.env.get("PATH") orelse "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", .home = ctx.env.get("HOME") });
     const r = try buildReport(arena, p);
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
@@ -339,6 +381,40 @@ test "report: rootless light host with hints" {
     defer parsed.deinit();
     try testing.expectEqualStrings("limits_only", parsed.value.object.get("rung").?.string);
     try testing.expectEqual(false, parsed.value.object.get("usable").?.bool);
+}
+
+test "report: agent image and agent CLI lines" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    var p: Probe = .{ .mode = .root, .uid = 0, .rung = .full, .busybox = "/usr/bin/busybox", .busybox_static = true, .reasons = &.{} };
+    p.agent = .{
+        .git = .{ .path = "/usr/bin/git", .real = "/usr/bin/git" },
+        .git_remote_http = .{ .path = "/usr/lib/git-core/git-remote-http", .real = "/usr/lib/git-core/git-remote-http" },
+        .certs = .{ .path = "/etc/ssl/certs/ca-certificates.crt", .real = "/etc/ssl/certs/ca-certificates.crt" },
+        .claude = .{ .path = "/root/.local/bin/claude", .real = "/root/.local/share/claude/versions/2.1.332", .version = "2.1.332" },
+    };
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeText(&w, try buildReport(ar, p));
+    var out = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, out, "✓ agent image: can be built: git /usr/bin/git + https, certs /etc/ssl/certs/ca-certificates.crt, ssh absent, rg absent") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "✓ claude: 2.1.332 (/root/.local/share/claude/versions/2.1.332)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "! codex: not found") != null);
+
+    p.agent.?.git = null;
+    p.busybox_static = false;
+    w = .fixed(&buf);
+    try writeText(&w, try buildReport(ar, p));
+    out = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, out, "! agent image: cannot be built: missing git, static busybox") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fix: sudo apt install git busybox-static") != null);
+
+    // Not probed (unit Probe): no agent lines at all.
+    p.agent = null;
+    w = .fixed(&buf);
+    try writeText(&w, try buildReport(ar, p));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "agent image") == null);
 }
 
 test "cmdDoctor: bad flag and real run" {

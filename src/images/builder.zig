@@ -36,6 +36,7 @@ const Dir = std.Io.Dir;
 const store = @import("store.zig");
 const elf = @import("elf.zig");
 const fsx = @import("fsx.zig");
+const platform = @import("../platform/root.zig");
 const Fd = fsx.Fd;
 
 /// Human-readable reason for the last failure, plus one optional warning.
@@ -91,6 +92,11 @@ pub const Options = struct {
     /// as it would pass either.
     copy_max_bytes: u64 = 4 << 30,
     copy_max_entries: u64 = 500_000,
+    /// HOME of the caller; `<home>/.local/bin` is searched for claude/codex
+    /// by the `agent` image (for the libraries claude needs).
+    home: ?[]const u8 = null,
+    /// The `agent` image's copied layer must stay under this.
+    agent_max_bytes: u64 = agent_max_bytes,
 };
 
 /// Host dirs owned by the system package manager. A privileged build only
@@ -129,6 +135,10 @@ pub const lib_dirs = [_][]const u8{
 
 /// The minimal image must stay under this (§7).
 pub const minimal_max_bytes: u64 = 5 * 1024 * 1024;
+
+/// Hard cap for the `agent` image's layer (target: < 50 MB; on Ubuntu 24.04
+/// it is ~35 MB). Passing it means something unexpected got pulled in.
+pub const agent_max_bytes: u64 = 128 * 1024 * 1024;
 
 const passwd =
     \\root:x:0:0:root:/root:/bin/sh
@@ -469,6 +479,10 @@ pub fn copyTree(arena: std.mem.Allocator, io: Io, src: []const u8, dst: []const 
 
 /// Dirs and /etc files every base image has.
 fn skeleton(st: *Stage) !void {
+    return skeletonWith(st, passwd);
+}
+
+fn skeletonWith(st: *Stage, passwd_text: []const u8) !void {
     for ([_][]const u8{ "dev", "proc", "sys", "etc", "run", "home" }) |d| try st.mkdir(d, 0o755);
     try st.mkdir("root", 0o700);
     try st.mkdir("tmp", 0o1777);
@@ -477,7 +491,7 @@ fn skeleton(st: *Stage) !void {
     try st.mkdir("workspace", 0o777);
     try st.mkdir("runtime", 0o755);
     try st.mkdir("home/agent", 0o755);
-    try st.writeFile("etc/passwd", passwd, 0o644);
+    try st.writeFile("etc/passwd", passwd_text, 0o644);
     try st.writeFile("etc/group", group, 0o644);
     try st.writeFile("etc/hosts", hosts, 0o644);
     try st.writeFile("etc/resolv.conf", resolv_conf, 0o644);
@@ -532,8 +546,12 @@ fn hostFileMsg(e: anyerror) []const u8 {
     };
 }
 
-/// `pelican image create minimal`: static busybox + applet symlinks.
-pub fn createMinimal(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8, opts: Options, diag: *Diag) Error!store.Manifest {
+/// A validated static busybox and its applet list.
+const Busybox = struct { hf: HostFile, applets: []const []const u8 };
+
+/// Open `opts.busybox`, require a static ELF, list its applets. The caller
+/// closes `hf.fd`.
+fn openBusybox(arena: std.mem.Allocator, io: Io, opts: Options, diag: *Diag) Error!Busybox {
     const bb = openHostFile(arena, io, opts.busybox) catch |e| switch (e) {
         error.FileNotFound => {
             diag.set("no busybox at {s}; install a static busybox (Ubuntu: apt install busybox-static)", .{opts.busybox});
@@ -544,7 +562,7 @@ pub fn createMinimal(arena: std.mem.Allocator, io: Io, data_dir: []const u8, nam
             return error.BusyboxNotStatic;
         },
     };
-    defer fsx.close(bb.fd);
+    errdefer fsx.close(bb.fd);
     var hb: [64 * 1024]u8 = undefined;
     const hn = (fsx.FdSource{ .fd = bb.fd }).readAt(&hb, 0) catch 0;
     const info = elf.parse(hb[0..hn]) catch |e| {
@@ -560,6 +578,15 @@ pub fn createMinimal(arena: std.mem.Allocator, io: Io, data_dir: []const u8, nam
         return error.BuildFailed;
     };
 
+    return .{ .hf = bb, .applets = applets };
+}
+
+/// `pelican image create minimal`: static busybox + applet symlinks.
+pub fn createMinimal(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8, opts: Options, diag: *Diag) Error!store.Manifest {
+    const b = try openBusybox(arena, io, opts, diag);
+    const bb = b.hf;
+    const applets = b.applets;
+    defer fsx.close(bb.fd);
     var st = try Stage.begin(arena, io, data_dir, name, opts, diag);
     defer st.end();
     buildMinimal(&st, bb, applets) catch |e| {
@@ -575,7 +602,11 @@ pub fn createMinimal(arena: std.mem.Allocator, io: Io, data_dir: []const u8, nam
 }
 
 fn buildMinimal(st: *Stage, bb: HostFile, applets: []const []const u8) !void {
-    try skeleton(st);
+    return buildMinimalWith(st, bb, applets, passwd);
+}
+
+fn buildMinimalWith(st: *Stage, bb: HostFile, applets: []const []const u8, passwd_text: []const u8) !void {
+    try skeletonWith(st, passwd_text);
     try st.mkdir("bin", 0o755);
     try st.mkdir("usr/bin", 0o755);
     try st.symlink("bin", "sbin");
@@ -605,6 +636,186 @@ pub fn listApplets(arena: std.mem.Allocator, io: Io, busybox: []const u8) ![]con
     }
     if (out.items.len == 0) return error.BusyboxListFailed;
     return out.items;
+}
+
+// ---------------------------------------------------------------- agent
+
+/// The agent image's users. Instances run as uid 0 inside their user
+/// namespace with HOME=/workspace, so root's home is the workspace.
+const agent_passwd =
+    \\root:x:0:0:pelican agent:/workspace:/bin/sh
+    \\agent:x:1000:1000:agent:/home/agent:/bin/sh
+    \\nobody:x:65534:65534:nobody:/nonexistent:/bin/false
+    \\
+;
+
+/// System git config: an identity (git refuses to commit without one when
+/// the hostname has no domain), any workspace owner accepted (the
+/// workspace may belong to another uid than the instance's), and the CA
+/// bundle the image ships.
+const agent_gitconfig =
+    \\[user]
+    \\    name = Pelican Agent
+    \\    email = agent@pelican.invalid
+    \\[safe]
+    \\    directory = *
+    \\[init]
+    \\    defaultBranch = main
+    \\[http]
+    \\    sslCAInfo = /etc/ssl/certs/ca-certificates.crt
+    \\
+;
+
+/// Locale-free UTF-8 defaults and the CA bundle for tools that read env.
+/// Shells read /etc/profile; turns may also pass these as env.
+pub const agent_env = [_][]const u8{
+    "LANG=C.UTF-8",
+    "LC_ALL=C.UTF-8",
+    "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+    "GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt",
+    "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",
+};
+
+/// glibc libraries the agent CLIs' loader expects, copied when the host has
+/// them even if no copied tool needs them (claude, a Bun build, needs libm,
+/// libdl, librt and libpthread; a later release may be installed after the
+/// image was built).
+const agent_compat_libs = [_][]const u8{ "libm.so.6", "libdl.so.2", "librt.so.1", "libpthread.so.0", "libgcc_s.so.1", "libstdc++.so.6" };
+
+/// What `createAgent` found on the host (for messages and tests).
+pub const AgentReport = struct {
+    host: platform.agents.Host = .{},
+    /// Optional parts that were not copied, comma separated (warning).
+    skipped: []const u8 = "",
+};
+
+/// `pelican image create agent`: a small copied userland for agent turns.
+/// busybox (static) + git (+ git-remote-http for https remotes) + ssh + rg
+/// when present, each with its ELF dependency closure, the CA bundle, the
+/// C.UTF-8 locale, a passwd/group with the instance user, /etc/gitconfig
+/// and /etc/profile. claude and codex are NOT copied: turns bind them
+/// read-only under /opt/pelican/agents/<kind> (dirs made here); the glibc
+/// loader and libs claude needs are copied so a bound claude runs. Codex is
+/// a static musl binary and needs nothing.
+pub fn createAgent(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8, opts: Options, diag: *Diag) Error!store.Manifest {
+    var rep: AgentReport = .{};
+    return createAgentReport(arena, io, data_dir, name, opts, diag, &rep);
+}
+
+pub fn createAgentReport(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8, opts: Options, diag: *Diag, rep: *AgentReport) Error!store.Manifest {
+    const host = try platform.agents.find(arena, io, .{ .path_env = opts.path_env, .home = opts.home });
+    rep.host = host;
+    const git = host.git orelse {
+        diag.set("the agent image needs git on the host and none is in PATH ({s}); install it (Ubuntu: apt install git)", .{opts.path_env});
+        return error.BinaryMissing;
+    };
+    const certs = host.certs orelse {
+        diag.set("the agent image needs a CA bundle and none was found (/etc/ssl/certs/ca-certificates.crt, ...); install it (Ubuntu: apt install ca-certificates)", .{});
+        return error.BinaryMissing;
+    };
+    const b = try openBusybox(arena, io, opts, diag);
+    defer fsx.close(b.hf.fd);
+    const cf = openHostFile(arena, io, certs.real) catch |e| {
+        diag.set("cannot open the CA bundle {s}: {s}", .{ certs.real, hostFileMsg(e) });
+        return error.BuildFailed;
+    };
+    defer fsx.close(cf.fd);
+
+    var st = try Stage.begin(arena, io, data_dir, name, opts, diag);
+    defer st.end();
+    var x: Ext = .{ .st = &st, .lowers = &.{}, .opts = opts, .diag = diag, .binds = .empty, .copied = .empty };
+    var skipped: std.ArrayList(u8) = .empty;
+    buildAgent(&x, b, cf, git, host, &skipped) catch |e| {
+        st.limitMsg(e, opts);
+        if (diag.len == 0) diag.set("building agent layer failed: {s}", .{@errorName(e)});
+        return switch (e) {
+            error.BinaryMissing, error.LibMissing, error.OutOfMemory => |ee| ee,
+            else => error.BuildFailed,
+        };
+    };
+    rep.skipped = skipped.items;
+    if (skipped.items.len > 0 and diag.wlen == 0) diag.warn("agent image built without: {s}", .{skipped.items});
+    return st.finish(.{
+        .name = name,
+        .kind = store.kind_base,
+        .layers = try arena.dupe([]const u8, &.{name}),
+    }, opts.agent_max_bytes, opts.store_budget_bytes);
+}
+
+fn buildAgent(x: *Ext, b: Busybox, cf: HostFile, git: platform.agents.Tool, host: platform.agents.Host, skipped: *std.ArrayList(u8)) !void {
+    const st = x.st;
+    const a = st.arena;
+    try buildMinimalWith(st, b.hf, b.applets, agent_passwd);
+    try st.writeFile("etc/gitconfig", agent_gitconfig, 0o644);
+    var prof: std.ArrayList(u8) = .empty;
+    try prof.appendSlice(a, "# pelican agent image defaults\n");
+    for (agent_env) |e| try prof.print(a, "export {s}\n", .{e});
+    try prof.appendSlice(a, "export PATH=/usr/local/bin:/usr/bin:/bin\n");
+    try st.writeFile("etc/profile", prof.items, 0o644);
+    var envf: std.ArrayList(u8) = .empty;
+    for (agent_env) |e| try envf.print(a, "{s}\n", .{e});
+    try st.writeFile("etc/environment", envf.items, 0o644);
+    try st.mkdir("etc/ssl", 0o755);
+    try st.mkdir("etc/ssl/certs", 0o755);
+    try st.copyFrom(cf.fd, "etc/ssl/certs/ca-certificates.crt", 0o444);
+    try st.mkdir("opt", 0o755);
+    try st.mkdir("opt/pelican", 0o755);
+    try st.mkdir("opt/pelican/agents", 0o755);
+    try st.mkdir("opt/pelican/agents/claude", 0o755);
+    try st.mkdir("opt/pelican/agents/codex", 0o755);
+    try st.mkdir("usr/local/bin", 0o755);
+
+    try x.copyBinary(git.real);
+    if (host.git_remote_http) |rh| {
+        try x.copyBinary(rh.real);
+        const dir = std.fs.path.dirname(rh.real) orelse "/";
+        try st.symlink("git-remote-http", try std.fs.path.join(a, &.{ dir, "git-remote-https" }));
+        // `git <cmd>` re-executes git from its exec path.
+        try st.symlink(git.real, try std.fs.path.join(a, &.{ dir, "git" }));
+    } else try appendSkip(a, skipped, "git-remote-http (https remotes)");
+    for ([_]struct { t: ?platform.agents.Tool, n: []const u8 }{ .{ .t = host.ssh, .n = "ssh" }, .{ .t = host.rg, .n = "rg" } }) |o| {
+        const t = o.t orelse {
+            try appendSkip(a, skipped, o.n);
+            continue;
+        };
+        // Optional: a tool that cannot be imported is skipped, not fatal.
+        const saved = x.diag.*;
+        x.copyBinary(t.real) catch |e| switch (e) {
+            error.OutOfMemory, error.LimitExceeded => return e,
+            else => {
+                x.diag.* = saved;
+                try appendSkip(a, skipped, o.n);
+            },
+        };
+    }
+    // C.UTF-8 locale data (glibc 2.35+ ships it as a dir, ~360 KB) and
+    // git's init templates (else every `git init` warns).
+    for ([_][]const u8{ "/usr/lib/locale/C.utf8", "/usr/lib/locale/C.UTF-8", "/usr/share/git-core/templates" }) |l| {
+        if (lkind(st.io, l) != .directory) continue;
+        const saved = x.diag.*;
+        x.copyDir(l) catch |e| switch (e) {
+            error.OutOfMemory, error.LimitExceeded => return e,
+            else => x.diag.* = saved,
+        };
+    }
+    // Loader + libs for claude (its own closure when it is installed, plus
+    // the glibc compat set either way).
+    try x.copyNamedLibs(git.real, &agent_compat_libs);
+    if (host.claude) |c| {
+        const saved = x.diag.*;
+        x.copyLibsOf(c.real) catch |e| switch (e) {
+            error.OutOfMemory, error.LimitExceeded => return e,
+            else => {
+                x.diag.* = saved;
+                try appendSkip(a, skipped, "claude's libraries (not readable here)");
+            },
+        };
+    }
+}
+
+fn appendSkip(a: std.mem.Allocator, l: *std.ArrayList(u8), what: []const u8) !void {
+    if (l.items.len > 0) try l.appendSlice(a, ", ");
+    try l.appendSlice(a, what);
 }
 
 /// `pelican image create host`: zero-copy rootfs. The layer holds only the
@@ -755,10 +966,11 @@ const Ext = struct {
     fn apply(self: *Ext, w: []const u8) !void {
         if (std.mem.startsWith(u8, w, "dir:")) return self.copyDir(w[4..]);
         if (std.mem.startsWith(u8, w, "host:")) return self.copyBinary(w[5..]);
+        if (std.mem.startsWith(u8, w, "bind:")) return self.bindSpec(w[5..]);
         if (std.mem.eql(u8, w, "node")) return self.runtime("node", &.{"node"}, &.{ "npm", "npx" });
         if (std.mem.eql(u8, w, "python")) return self.runtime("python", &.{ "python3", "python" }, &.{"pip3"});
         if (std.mem.eql(u8, w, "zig")) return self.runtime("zig", &.{"zig"}, &.{});
-        self.diag.set("unknown --with '{s}': use dir:/abs/path, host:<binary>, node, python or zig", .{w});
+        self.diag.set("unknown --with '{s}': use dir:/abs/path, host:<binary>, bind:/host/path:/dst, node, python or zig", .{w});
         return error.BadSpec;
     }
 
@@ -820,6 +1032,96 @@ const Ext = struct {
         try self.copyFileAt(hf.real, hf, std.fs.path.dirname(hf.real) orelse "/");
         try self.linkAlias(found, hf.real);
         for (libs) |lib| try self.copyFileAt(lib.path, .{ .fd = lib.fd, .st = try fsx.fstat(lib.fd), .real = lib.real }, lib.dir_real);
+    }
+
+    /// `bind:/host/path:/dst`: bind a host dir (or file) read-only at `dst`
+    /// at launch, e.g. an agent CLI at /opt/pelican/agents/claude. The
+    /// source is resolved to its realpath now and must be a dir or a regular
+    /// file; as root its whole chain must be root-owned and not
+    /// group/other-writable (checked again at every launch).
+    fn bindSpec(self: *Ext, v: []const u8) !void {
+        const io = self.st.io;
+        const sep = if (v.len > 1) std.mem.indexOfScalarPos(u8, v, 1, ':') else null;
+        const i = sep orelse {
+            self.diag.set("bind:{s}: use bind:/host/path:/dst (both absolute)", .{v});
+            return error.BadSpec;
+        };
+        const src = v[0..i];
+        const dst = std.mem.trimEnd(u8, v[i + 1 ..], "/");
+        if (!std.fs.path.isAbsolute(src) or dst.len == 0 or !std.fs.path.isAbsolute(dst)) {
+            self.diag.set("bind:{s}: both paths must be absolute, and dst not /", .{v});
+            return error.BadSpec;
+        }
+        var it = std.mem.tokenizeScalar(u8, dst, '/');
+        while (it.next()) |c| if (!fsx.validComponent(c)) {
+            self.diag.set("bind:{s}: bad component '{s}' in dst", .{ v, c });
+            return error.BadSpec;
+        };
+        for ([_][]const u8{ "/proc", "/sys", "/dev", "/workspace", "/runtime" }) |r| if (std.mem.eql(u8, dst, r) or isUnder(dst, r)) {
+            self.diag.set("bind:{s}: dst {s} is reserved for the runtime", .{ v, r });
+            return error.BadSpec;
+        };
+        const real = Dir.cwd().realPathFileAlloc(io, src, self.st.arena) catch {
+            self.diag.set("bind:{s}: no such file or directory on the host: {s}", .{ v, src });
+            return error.BadSpec;
+        };
+        const fd = fsx.openTrusted(real, .path, privileged()) catch |e| {
+            self.diag.set("bind:{s}: {s}", .{ v, switch (e) {
+                error.Untrusted => "untrusted source: every component must be root-owned and not group/other-writable for a privileged build",
+                else => @errorName(e),
+            } });
+            return error.BadSpec;
+        };
+        defer fsx.close(fd);
+        const st = try fsx.fstat(fd);
+        if (st.isDir()) {
+            try self.st.mkdir(dst, 0o755);
+            try self.binds.append(self.st.arena, .{ .src = real, .dst = try self.st.arena.dupe(u8, dst) });
+        } else if (st.isReg()) {
+            try self.st.writeFile(dst, "", 0o755);
+            try self.binds.append(self.st.arena, .{ .src = real, .dst = try self.st.arena.dupe(u8, dst), .file = true });
+        } else {
+            self.diag.set("bind:{s}: {s} is neither a directory nor a regular file", .{ v, real });
+            return error.BadSpec;
+        }
+    }
+
+    /// Copy only the loader and libraries `bin` needs (not `bin` itself).
+    fn copyLibsOf(self: *Ext, bin: []const u8) !void {
+        const hf = openHostFile(self.st.arena, self.st.io, bin) catch |e| {
+            self.diag.set("cannot open {s}: {s}", .{ bin, hostFileMsg(e) });
+            return error.BinaryMissing;
+        };
+        defer fsx.close(hf.fd);
+        const libs = try resolveLibsFd(self.st.arena, self.st.io, bin, hf, &lib_dirs, self.diag);
+        defer closeLibs(libs);
+        for (libs) |lib| try self.copyFileAt(lib.path, .{ .fd = lib.fd, .st = try fsx.fstat(lib.fd), .real = lib.real }, lib.dir_real);
+    }
+
+    /// Copy each named library (and the libraries it needs directly) found
+    /// in `lib_dirs` for the ELF class/machine of `like`; names the host
+    /// lacks are skipped.
+    fn copyNamedLibs(self: *Ext, like: []const u8, names: []const []const u8) !void {
+        const arena = self.st.arena;
+        const io = self.st.io;
+        const hf = openHostFile(arena, io, like) catch return;
+        defer fsx.close(hf.fd);
+        const top = elf.deps(arena, fsx.FdSource{ .fd = hf.fd }) catch return;
+        var roots: std.ArrayList([]const u8) = .empty;
+        for (lib_dirs) |d| {
+            const r = Dir.cwd().realPathFileAlloc(io, d, arena) catch continue;
+            try roots.append(arena, r);
+        }
+        for (names) |n| {
+            const found = try findLib(arena, io, .{ .name = n, .search = &.{}, .chain = &.{} }, top.class64, top.machine, &lib_dirs, roots.items) orelse continue;
+            defer fsx.close(found.lib.fd);
+            try self.copyFileAt(found.lib.path, .{ .fd = found.lib.fd, .st = try fsx.fstat(found.lib.fd), .real = found.lib.real }, found.lib.dir_real);
+            for (found.deps.needed) |dn| {
+                const sub = try findLib(arena, io, .{ .name = dn, .search = &.{}, .chain = &.{} }, top.class64, top.machine, &lib_dirs, roots.items) orelse continue;
+                defer fsx.close(sub.lib.fd);
+                try self.copyFileAt(sub.lib.path, .{ .fd = sub.lib.fd, .st = try fsx.fstat(sub.lib.fd), .real = sub.lib.real }, sub.lib.dir_real);
+            }
+        }
     }
 
     /// Named runtime: zero-copy read-only binds of the host binary, its libs
