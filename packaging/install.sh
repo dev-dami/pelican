@@ -496,12 +496,65 @@ purge_data() {
 	say "removed $DATADIR"
 }
 
+# The daemon lock. --purge takes the very lock the daemon takes at startup
+# (src/daemon/rundir.zig: flock LOCK_EX|LOCK_NB on <run dir>/pelican.lock,
+# opened O_CREAT|O_NOFOLLOW) and holds it on fd 9 from before the first
+# removal until after the last, data dir included. A daemon that starts in
+# between finds the lock taken and exits; one already running makes the
+# whole purge stop before anything is removed.
+LOCKED=0 LOCK_ID=
+run_dir_check() {
+	command -v flock >/dev/null 2>&1 || die "flock not found: --purge cannot hold the daemon lock while it removes files"
+	trusted_chain "$RUNDIR"
+	[ -e "$RUNDIR" ] || [ -L "$RUNDIR" ] || return 0
+	[ ! -L "$RUNDIR" ] || die "refusing run dir $RUNDIR: it is a symbolic link"
+	[ -d "$RUNDIR" ] || die "refusing run dir $RUNDIR: not a directory"
+	[ ! -L "$RUNDIR/pelican.lock" ] || die "refusing run dir $RUNDIR: pelican.lock is a symbolic link"
+	if [ -e "$RUNDIR/pelican.lock" ] && [ ! -f "$RUNDIR/pelican.lock" ]; then
+		die "refusing run dir $RUNDIR: pelican.lock is not a regular file"
+	fi
+}
+take_lock() {
+	run_dir_check
+	# A missing run dir is created (and removed again at the end), so a
+	# daemon starting now meets our lock instead of making its own.
+	if [ ! -e "$RUNDIR" ]; then
+		mkd "$RUNDIR"
+		chmod 0700 "$RUNDIR"
+		run_dir_check
+	fi
+	_l=$RUNDIR/pelican.lock
+	_um=$(umask)
+	umask 077
+	exec 9<>"$_l"
+	umask "$_um"
+	LOCK_ID=$(stat -L -c %d:%i /proc/self/fd/9) || die "cannot stat the lock on fd 9"
+	[ ! -L "$_l" ] && [ "$(stat -c %d:%i "$_l")" = "$LOCK_ID" ] || die "$_l changed while it was opened; nothing was removed"
+	if ! flock -n 9; then
+		die "a daemon still holds $_l: stop it and re-run --uninstall --purge. The purge stopped before removing anything; the install record and $SELF are kept"
+	fi
+	LOCKED=1
+}
+# release_lock: unlink pelican.lock (still the inode we hold), close fd 9,
+# and rmdir the run dir, and any parent take_lock made, if empty.
+release_lock() {
+	[ "$LOCKED" = 1 ] || return 0
+	_l=$RUNDIR/pelican.lock
+	trusted_chain "$RUNDIR"
+	if [ -f "$_l" ] && [ ! -L "$_l" ] && [ "$(stat -c %d:%i "$_l")" = "$LOCK_ID" ]; then
+		rm -f "$_l"
+		say "removed $_l"
+	fi
+	exec 9>&-
+	LOCKED=0
+	if rmdir "$RUNDIR" 2>/dev/null; then say "removed $RUNDIR"; fi
+}
+
 # purge_runtime: what the daemon leaves behind, which no record lists:
-# CONFDIR/pelican.toml.lock, and in the run dir pelican.lock, pelican.pid,
-# pelican.sock and payloads/; then rmdir the run dir if it is empty. Each
-# path passes the trusted-path check first, and nothing is removed while a
-# daemon holds pelican.lock. Run it in a subshell: a failed check (die)
-# skips this cleanup and the uninstall goes on.
+# CONFDIR/pelican.toml.lock, and in the run dir pelican.pid, pelican.sock and
+# payloads/ (pelican.lock goes last, in release_lock). Each path passes the
+# trusted-path check first; the caller holds the daemon lock. Run it in a
+# subshell: a failed check (die) skips this cleanup and the uninstall goes on.
 purge_runtime() {
 	trusted_chain "$CONFDIR"
 	_l=$CONFDIR/pelican.toml.lock
@@ -515,14 +568,8 @@ purge_runtime() {
 	[ ! -L "$RUNDIR" ] || die "not cleaning run dir $RUNDIR: it is a symbolic link"
 	[ -d "$RUNDIR" ] || die "not cleaning run dir $RUNDIR: not a directory"
 	trusted_chain "$RUNDIR"
-	_l=$RUNDIR/pelican.lock
-	if [ -L "$_l" ]; then
-		die "not cleaning run dir $RUNDIR: $_l is a symbolic link"
-	elif [ -f "$_l" ]; then
-		command -v flock >/dev/null 2>&1 || die "not cleaning run dir $RUNDIR: flock not found, so cannot tell whether a daemon runs"
-		flock -n "$_l" true || die "not cleaning run dir $RUNDIR: a daemon still holds $_l; stop it and re-run --uninstall --purge"
-	fi
-	for _f in pelican.sock pelican.pid pelican.lock; do
+	[ "$LOCKED" = 1 ] || die "internal error: run dir cleanup without the daemon lock"
+	for _f in pelican.sock pelican.pid; do
 		_p=$RUNDIR/$_f
 		if [ -L "$_p" ]; then
 			warn "not removing $_p: it is a symbolic link"
@@ -539,7 +586,6 @@ purge_runtime() {
 		if rm --help 2>&1 | grep -q one-file-system; then rm -rf --one-file-system "$_p"; else rm -rf "$_p"; fi
 		say "removed $_p"
 	fi
-	if rmdir "$RUNDIR" 2>/dev/null; then say "removed $RUNDIR"; fi
 }
 
 # rm_dir DIR: rmdir a directory the record says we created, if still empty.
@@ -606,6 +652,7 @@ if [ "$UNINSTALL" = 1 ]; then
 			esac
 		fi
 		RUNDIR=$rec_rundir
+		run_dir_check
 		trusted_chain "$(dirname "$DATADIR")"
 		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then purge_check; fi
 	fi
@@ -618,6 +665,8 @@ if [ "$UNINSTALL" = 1 ]; then
 			systemctl --user disable --now "$SVC" >/dev/null 2>&1 || warn "could not stop the $SVC user unit"
 		fi
 	fi
+	# From here to release_lock, --purge holds the daemon lock.
+	if [ "$PURGE" = 1 ]; then take_lock; fi
 	if [ -n "$AAFILE" ] && recorded "$AAFILE" && [ -f "$AAFILE" ] && [ ! -L "$AAFILE" ]; then
 		if [ "$STAGED" = 0 ] && command -v apparmor_parser >/dev/null 2>&1; then
 			# Unload only a loaded profile, and report a failed unload.
@@ -741,9 +790,10 @@ if [ "$UNINSTALL" = 1 ]; then
 		[ "$PURGE" = 1 ] || say "kept data in $DATADIR (--purge removes it)"
 		[ "$self_kept" = 0 ] || say "kept $SELF; remove the rest later with: sh $SELF ${PREFIX:+--prefix $PREFIX }--uninstall --purge"
 	fi
-	# Remove only directories this script recorded creating, deepest first,
-	# and only if empty.
-	printf '%s\n' "$dirs" | awk 'NF { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- >"$WORK/dirs"
+	release_lock
+	# Remove only directories this script recorded creating (or take_lock
+	# just made), deepest first, and only if empty.
+	printf '%s\n%s\n' "$dirs" "$NEWDIRS" | awk 'NF && !seen[$0]++ { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- >"$WORK/dirs"
 	while IFS= read -r d; do rm_dir "$d"; done <"$WORK/dirs"
 	if [ "$RC" = 0 ]; then say "uninstalled"; else warn "uninstalled, with the errors above"; fi
 	exit "$RC"

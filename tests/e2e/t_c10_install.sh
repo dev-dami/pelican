@@ -124,35 +124,46 @@ sinst --prefix "$R" --uninstall --purge
 [[ "$(left "$R")" == "./run " ]] || fail "root: purge left: $(left "$R")"
 rmdir "$R/run"
 
-# --purge leaves the run dir alone while a daemon holds pelican.lock (this
-# shell holds it on fd 9), and when the run dir fails the trusted-path check;
-# either way the rest of the uninstall still runs and it exits non-zero.
+# --purge takes the daemon's own lock (<run dir>/pelican.lock) before it
+# removes anything. While another process holds it (this shell, on fd 8, as
+# a running daemon would), the whole purge stops: binary, data, record, kept
+# copy, config lock and run dir all stay, and it exits non-zero.
 inst --prefix "$R" --no-systemd
 plant_run "$R/run/pelican" "$R/etc/pelican"
-exec 9<"$R/run/pelican/pelican.lock"
-flock -n 9 || fail "root: cannot take the test lock"
+exec 8<"$R/run/pelican/pelican.lock"
+flock -n 8 || fail "root: cannot take the test lock"
 if sh "$self" --prefix "$R" --uninstall --purge >"$T/log" 2>&1; then fail "root: purge with a held run lock exited 0"; fi
-exec 9<&-
+exec 8<&-
 grep -q 'a daemon still holds' "$T/log" || fail "root: held lock not reported: $(cat "$T/log")"
+grep -q 'removed' "$T/log" && fail "root: a held lock still removed something: $(cat "$T/log")"
 [[ "$(left "$R/run")" == "./pelican ./pelican/payloads ./pelican/payloads/a1.json ./pelican/pelican.lock ./pelican/pelican.pid ./pelican/pelican.sock " ]] \
   || fail "root: purge touched the run dir of a live daemon: $(left "$R/run")"
-[[ ! -e "$R/usr/local/bin/pelican" && ! -e "$R/var/lib/pelican" && ! -e "$self" ]] \
-  || fail "root: a held run lock stopped the rest of the purge: $(left "$R")"
-# The config lock went (the CONFDIR part ran); now no record: --force cleans up.
-[[ ! -e "$R/etc/pelican/pelican.toml.lock" ]] || fail "root: config lock left"
+[[ -x "$R/usr/local/bin/pelican" && -f "$R/var/lib/pelican/.install-state" && -f "$self" && -f "$R/etc/pelican/pelican.toml.lock" ]] \
+  || fail "root: a held run lock did not stop the whole purge: $(left "$R")"
+# Once the lock is free, the same purge (retried from the kept copy) finishes.
+sinst --prefix "$R" --uninstall --purge
+[[ "$(left "$R")" == "./run " ]] || fail "root: retried purge left: $(left "$R")"
+# A missing run dir is created for the lock and removed again.
+inst --prefix "$R" --no-systemd
+rmdir "$R/run"
+sinst --prefix "$R" --uninstall --purge
+grep -qF "removed $R/run/pelican/pelican.lock" "$T/log" || fail "root: purge without a run dir took no lock: $(cat "$T/log")"
+[[ -z "$(left "$R")" ]] || fail "root: purge without a run dir left: $(left "$R")"
 # Without a record no run dir is known: --purge is refused, --force alone runs.
+inst --prefix "$R" --no-systemd
+rm "$R/var/lib/pelican/.install-state"
 if sh "$T/pkg/install.sh" --prefix "$R" --uninstall --purge --force >"$T/log" 2>&1; then fail "root: --purge without a record exited 0"; fi
 grep -q 'cannot tell which run dir' "$T/log" || fail "root: no-record --purge not explained: $(cat "$T/log")"
 inst --prefix "$R" --uninstall --force
 rm -rf "$R"
+# An untrusted run dir stops the purge before anything is removed.
 inst --prefix "$R" --no-systemd
 plant_run "$R/run/pelican" "$R/etc/pelican"
 chmod 0777 "$R/run/pelican"
 if sh "$self" --prefix "$R" --uninstall --purge >"$T/log" 2>&1; then fail "root: purge with an untrusted run dir exited 0"; fi
 grep -q 'group- or other-writable' "$T/log" || fail "root: untrusted run dir not reported: $(cat "$T/log")"
-grep -q 'skipped the run dir cleanup' "$T/log" || fail "root: run dir failure not reported as skipped"
-[[ -f "$R/run/pelican/pelican.pid" && ! -e "$R/usr/local/bin/pelican" && ! -e "$R/var/lib/pelican" ]] \
-  || fail "root: untrusted run dir: wrong removals: $(left "$R")"
+[[ -f "$R/run/pelican/pelican.pid" && -x "$R/usr/local/bin/pelican" && -f "$R/var/lib/pelican/.install-state" ]] \
+  || fail "root: untrusted run dir: purge still removed files: $(left "$R")"
 rm -rf "$R"
 
 # ---- 1b. symlinks in the destination are refused; nothing lands outside ----
@@ -546,7 +557,9 @@ fi
 R="$T/live"
 inst --prefix "$R" --no-systemd
 IB="$R/usr/local/bin/pelican"
-RUN="$T/live-run"; mkdir -m 0700 "$RUN"
+# The run dir the install recorded, so --purge meets the real daemon's lock.
+RUN="$R/run/pelican"; mkdir -m 0755 "$R/run"; mkdir -m 0700 "$RUN"
+grep -qxF "rundir $RUN" "$R/var/lib/pelican/.install-state" || fail "live: run dir not recorded"
 CG="/sys/fs/cgroup/pelican-test-h2-c10-$$"
 [[ ! -e "$CG" ]] || fail "live: test cgroup $CG already exists"
 CG_CREATED=1   # absent now: whatever appears there is this run's
@@ -572,6 +585,12 @@ sleep 3
 kill -0 "$DPID" 2>/dev/null || { cp "$T/daemon.log" "$T/log"; fail "live: installed daemon exited within 3s"; }
 "${denv[@]}" timeout 10 "$IB" status >"$T/log" 2>&1 || fail "live: status failed after 3s"
 [[ -d "$CG" ]] || fail "live: daemon did not use the test cgroup root $CG"
+# --purge takes the same lock file and inode as the running daemon: it is
+# refused, nothing is removed, and the daemon keeps answering.
+if sh "$R/usr/local/share/pelican/install.sh" --prefix "$R" --uninstall --purge >"$T/log" 2>&1; then fail "live: purge under a running daemon exited 0"; fi
+grep -q 'a daemon still holds' "$T/log" || fail "live: running daemon's lock not seen: $(cat "$T/log")"
+[[ -S "$RUN/pelican.sock" && -x "$IB" && -f "$R/var/lib/pelican/.install-state" ]] || fail "live: purge under a running daemon removed files: $(left "$R")"
+"${denv[@]}" timeout 10 "$IB" status >"$T/log" 2>&1 || fail "live: daemon stopped answering after a refused purge"
 kill -TERM "$DPID"
 for _ in $(seq 100); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.1; done
 if kill -0 "$DPID" 2>/dev/null; then cp "$T/daemon.log" "$T/log"; fail "live: daemon still running 10s after SIGTERM"; fi
@@ -583,8 +602,8 @@ if [[ -d "$CG/runtime" && -z "$(cat "$CG/runtime/cgroup.procs" 2>/dev/null)" ]];
 rmdir "$CG" && CG_CREATED=0 || fail "live: cannot remove test cgroup root $CG"
 [[ "$(live_host)" == "$host_before" ]] || fail "live: host pelican paths changed: before: $host_before after: $(live_host)"
 inst --prefix "$R" --uninstall --purge
-[[ -z "$(left "$R")" ]] || fail "live: purge left: $(left "$R")"
-rm -rf "$RUN"
+[[ "$(left "$R")" == "./run " ]] || fail "live: purge left: $(left "$R")"
+rmdir "$R/run"
 
 
 # Bad flag: usage error, nothing installed.
