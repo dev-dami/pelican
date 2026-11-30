@@ -566,6 +566,9 @@ pub const DuOptions = struct {
     max_links: u32 = 65_536,
     /// Test hook, see `WalkOptions.root_hook`.
     root_hook: ?WalkHook = null,
+    /// Shared hard-link table (caller-owned), so a link spanning two trees
+    /// of one instance (upper + workspace) is charged once. null = own.
+    seen: ?*std.AutoHashMapUnmanaged([2]u64, void) = null,
 };
 
 /// du of `parent/name` (missing dir = 0). Symlinks are counted, never
@@ -582,8 +585,9 @@ pub fn duOpts(io: Io, gpa: std.mem.Allocator, parent: Dir, name: []const u8, opt
         else => return e,
     };
     defer w.deinit();
-    var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
-    defer seen.deinit(gpa);
+    var own: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
+    defer own.deinit(gpa);
+    const seen = opts.seen orelse &own;
     var u: Usage = .{};
     while (try w.next()) |e| {
         if (otherMount(w.root, e.stat)) continue;
