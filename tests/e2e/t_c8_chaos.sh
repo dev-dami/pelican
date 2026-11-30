@@ -11,6 +11,14 @@
 #           governor (memory)" until a restart).
 #   oom     12 x 90 MB under host.memory 640 MiB: a parent OOM burst; the
 #           daemon survives and admission works afterwards.
+#   disk    data dir on a 32 MiB tmpfs, filled: hibernate leaves the real
+#           state (not active), errors say "no space left on device", and
+#           after freeing space the journal recovers without a restart;
+#           event seqs never repeat (also across a kill -9).
+#   restart kill -9 with an instance never started (`created`): it comes
+#           back hibernated and resume runs its program; an empty unmarked
+#           i-<id> (daemon killed mid-create) is reclaimed at resume and at
+#           startup; a clean stop leaves no empty runtime cgroup.
 set -uo pipefail
 
 PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/bin/pelican}"
@@ -18,7 +26,7 @@ PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/
 [[ $(id -u) -eq 0 ]] || { echo "skip: t_c8_chaos needs root (cgroup memory limits)"; exit 0; }
 [[ -w /sys/fs/cgroup ]] || { echo "skip: no writable cgroup v2"; exit 0; }
 
-steps=("$@"); [[ ${#steps[@]} -eq 0 ]] && steps=(ghost oom)
+steps=("$@"); [[ ${#steps[@]} -eq 0 ]] && steps=(ghost oom disk restart)
 
 n=0 failed=0
 ok()    { n=$((n + 1)); echo "ok $n - $*"; }
@@ -166,9 +174,89 @@ step_oom() {
   if [[ "$out" == *active* ]]; then ok "oom: spawn admitted once the burst is hibernated"; else notok "oom: spawn after the burst"; diag "$out"; fi
 }
 
+fill_disk() { dd if=/dev/zero of="$PELICAN_DATA_DIR/fill" bs=1M 2>/dev/null; sync; }
+
+step_disk() {
+  setup disk "$base_toml"
+  mount -t tmpfs -o size=32m,mode=0700 pelican-c8chaos "$PELICAN_DATA_DIR" || { notok "disk: mount a 32 MiB tmpfs"; return; }
+  mnt="$PELICAN_DATA_DIR"
+  image
+  if ! dstart; then notok "disk: daemon up"; diag "$(tail -n 20 "$work/daemon.log")"; return; fi
+  local out st
+  P spawn d1 --image minimal -- sh -c "sleep 100000; : $mark" >/dev/null 2>&1
+  P spawn d2 --image minimal -- sh -c "sleep 100000; : $mark" >/dev/null 2>&1
+  P checkpoint d2 >/dev/null 2>&1
+  fill_disk
+  out="$(P hibernate d1 2>&1)"; st="$(state d1)"
+  diag "hibernate on a full disk: $out"
+  if [[ "$st" != active ]]; then ok "disk: a hibernate on a full disk leaves d1 $st, not active"; else notok "disk: d1 still active after a failed hibernate"; diag "$out"; fi
+  if [[ "$out" == *evicted* || "$out" == *"no space left on device"* ]] && [[ "$out" != *WriteFailed* ]]; then ok "disk: hibernate says evicted or no space left on device"; else notok "disk: hibernate error text"; diag "$out"; fi
+  out="$(P checkpoint d2 2>&1)"
+  if [[ "$out" == *"no space left on device"* ]]; then ok "disk: checkpoint says no space left on device"; else notok "disk: checkpoint error text"; diag "$out"; fi
+  # Small records land in the segment's last page until it is used up:
+  # emit until the journal reports blocked.
+  local seq_full="" js="" big; big="$(head -c 3000 /dev/zero | tr '\0' x)"
+  for _ in $(seq 40); do
+    seq_full="$(P emit c8.full "{\"pad\":\"$big\"}" 2>&1 | grep -oE 'seq=[0-9]+' | cut -d= -f2)"
+    js="$(P status 2>&1 | grep '^journal')"; [[ "$js" == *blocked* ]] && break
+  done
+  if [[ "$js" == *"blocked"*"no space left on device"* ]]; then ok "disk: status says journal blocked: no space left on device"; else notok "disk: journal status while full"; diag "$js"; fi
+  rm -f "$PELICAN_DATA_DIR/fill"; sync
+  # No restart: the next change retries the held journal batch.
+  out="$(P checkpoint d2 2>&1)"
+  if [[ "$out" == *checkpointed* ]]; then ok "disk: checkpoint works again once space is freed"; else notok "disk: checkpoint after freeing space"; diag "$out"; fi
+  if P status 2>&1 | grep -q '^journal: ok'; then ok "disk: journal ok again without a restart"; else notok "disk: journal still not ok"; diag "$(P status 2>&1 | grep journal)"; fi
+  out="$(P resume d1 2>&1)"
+  if [[ "$out" == *"d1 active"* ]]; then ok "disk: d1 resumes"; else notok "disk: resume d1"; diag "$out"; fi
+  local seq_free; seq_free="$(P emit c8.free 2>&1 | grep -oE 'seq=[0-9]+' | cut -d= -f2)"
+  dkill9; dstart
+  local seq_after; seq_after="$(P emit c8.after 2>&1 | grep -oE 'seq=[0-9]+' | cut -d= -f2)"
+  if [[ -n "$seq_full" && -n "$seq_free" && -n "$seq_after" ]] && (( seq_free > seq_full && seq_after > seq_free )); then
+    ok "disk: event seqs keep rising across disk full and a restart ($seq_full < $seq_free < $seq_after)"
+  else notok "disk: event seq reused"; diag "full=$seq_full free=$seq_free after=$seq_after"; fi
+  dstop
+  umount "$mnt" && mnt=""
+}
+
+step_restart() {
+  setup restart ""
+  printf '%s\n' '[host]' 'memory = "640MiB"' '[runtime]' 'max_active_instances = 1' '[instance]' 'memory_default = "128MiB"' 'memory_max = "256MiB"' >"$PELICAN_CONFIG_DIR/pelican.toml"
+  image
+  if ! dstart; then notok "restart: daemon up"; diag "$(tail -n 20 "$work/daemon.log")"; return; fi
+  local out
+  P spawn r1 --image minimal -- sh -c "sleep 100000; : $mark" >/dev/null 2>&1
+  out="$(P spawn r2 --image minimal -- sh -c "echo ran > ran; sleep 100000; : $mark" 2>&1)"
+  diag "r2 spawn: $out (state $(state r2))"
+  # Daemon dies while r2 was never started (`created`).
+  dkill9; dstart
+  out="$(state r2)"
+  if [[ "$out" == evicted ]]; then ok "restart: a never-started instance comes back hibernated"; else notok "restart: r2 state after restart is '$out'"; diag "$(tail -n 8 "$work/daemon.log")"; fi
+  P hibernate r1 >/dev/null 2>&1
+  out="$(P resume r2 2>&1)"
+  local ran=""; for _ in $(seq 25); do ran="$(P read r2 ran 2>/dev/null)"; [[ "$ran" == ran ]] && break; sleep 0.2; done
+  if [[ "$out" == *"r2 active"* && "$ran" == ran ]]; then ok "restart: resume launches its saved program"; else notok "restart: resume r2"; diag "$out / ran=$ran"; fi
+  # An empty i-<id> nobody marked (daemon killed between mkdir and marking)
+  # under our base, for an id the store knows: reclaimed at resume ...
+  P hibernate r2 >/dev/null 2>&1
+  mkdir "$cg/i-r1"
+  out="$(P resume r1 2>&1)"
+  if [[ "$out" == *"r1 active"* ]]; then ok "restart: resume reclaims an empty unmarked i-r1"; else notok "restart: resume with an empty unmarked i-r1"; diag "$out"; diag "$(tail -n 5 "$work/daemon.log")"; fi
+  # ... and at startup.
+  P hibernate r1 >/dev/null 2>&1
+  dstop
+  mkdir "$cg/i-r2"
+  dstart
+  if [[ ! -d "$cg/i-r2" ]] && grep -q 'removed empty .*i-r2' "$work/daemon.log"; then ok "restart: startup reclaims an empty unmarked i-r2"; else notok "restart: startup left i-r2"; diag "$(grep -i 'cgroup' "$work/daemon.log" | tail -n 5)"; fi
+  # Something that is not empty is never touched.
+  out="$(P resume r2 2>&1)"
+  if [[ "$out" == *"r2 active"* ]]; then ok "restart: r2 resumes after the startup reclaim"; else notok "restart: resume r2 after startup reclaim"; diag "$out"; fi
+  dstop
+  if [[ ! -d "$cg/runtime" ]]; then ok "restart: no empty runtime cgroup after a clean stop"; else notok "restart: runtime cgroup left after a clean stop"; fi
+}
+
 for s in "${steps[@]}"; do
   case "$s" in
-    ghost|oom) "step_$s" ;;
+    ghost|oom|disk|restart) "step_$s" ;;
     *) echo "t_c8_chaos: unknown step $s" >&2; exit 2 ;;
   esac
 done

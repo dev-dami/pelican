@@ -163,6 +163,11 @@ pub const Modules = struct {
     /// Events produced internally (exit, governor), drained by the server.
     out: std.ArrayList(Event) = .empty,
     out_arena: std.heap.ArenaAllocator,
+    /// The journal's reason for its last refusal (disk full, read-only).
+    jdiag: store.fsutil.Diag = .{},
+    /// The cgroup the daemon ran in before it moved into runtime/ (-1 =
+    /// unknown); a clean stop moves back there and removes runtime/.
+    origin_cg: i32 = -1,
     /// Human-readable notes for modules that failed or run reduced.
     degraded: std.ArrayList([]const u8) = .empty,
     /// Child.reduced of the last light launch, described (gpa).
@@ -240,11 +245,13 @@ pub const Modules = struct {
         if (settings.rung) |r| m.rung = r;
         if (m.rung == null) try m.degrade("platform: isolation rung unknown; spawn with a command and exec are refused");
         // 2. store: takes the data dir lock, replays the journal.
-        var jd: store.fsutil.Diag = .{};
+        // In Modules, not on this stack: the journal keeps the pointer and
+        // writes later reasons (disk full, read-only) into it.
+        const jd = &m.jdiag;
         m.st = store.Store.open(gpa, io, paths.data_dir, .{
             .max_instances = m.cfg.runtime.max_instances,
             .host_storage_max = m.cfg.host.storage,
-            .journal = .{ .diag = &jd },
+            .journal = .{ .diag = jd },
         }) catch |e| {
             m.say("store {s}: {s} {s}", .{ paths.data_dir, @errorName(e), jd.message() });
             return error.StoreUnavailable;
@@ -465,6 +472,7 @@ pub const Modules = struct {
             self.tree = null;
             return error.LeftoversRemain;
         }
+        self.origin_cg = originCgroup(tree.base.path[0..tree.base.rel_start]);
         tree.moveSelfToRuntime() catch |e|
             try self.degrade(try std.fmt.allocPrint(pa, "cgroup: cannot move the daemon into {s} ({s})", .{ tree.runtime.path, @errorName(e) }));
         self.say("cgroup: {s} (instances under {s}/i-<id>)", .{ @tagName(tree.mode), tree.base.path });
@@ -1852,9 +1860,17 @@ pub const Modules = struct {
         } else |_| {}
         var det: std.ArrayList([]const u8) = .empty;
         const pr = std.fmt.allocPrint;
-        det.append(a, pr(a, "journal: {s}", .{@tagName(self.st.j.healthState())}) catch "") catch {};
+        const jh = self.st.j.healthState();
+        if (jh == .ok or self.jdiag.len == 0)
+            det.append(a, pr(a, "journal: {s}", .{@tagName(jh)}) catch "") catch {}
+        else
+            det.append(a, pr(a, "journal: {s} ({s})", .{ @tagName(jh), self.jdiag.message() }) catch "") catch {};
         const avg: u64 = if (active > 0) used / active else self.cfg.instance.memory_default;
-        det.append(a, pr(a, "capacity: {d} active instances at ~{d} MiB each (max_active {d}, pool {d} MiB)", .{ governor.capacity(self.budget().pool(), @max(avg, 1), 0), avg >> 20, self.cfg.runtime.max_active_instances, self.budget().pool() >> 20 }) catch "") catch {};
+        // An estimate at the current average size, not the admission limit:
+        // admission reserves each instance's memory_min and shares the rest
+        // elastically, so up to max_active instances may run.
+        const min_fit = self.budget().pool() / @max(self.cfg.instance.memory_min, 1);
+        det.append(a, pr(a, "capacity: ~{d} active instances at ~{d} MiB each; admission guarantees memory_min ({d} MiB), so up to {d} may run (max_active {d}, pool {d} MiB)", .{ governor.capacity(self.budget().pool(), @max(avg, 1), 0), avg >> 20, self.cfg.instance.memory_min >> 20, @min(min_fit, self.budget().max_active), self.cfg.runtime.max_active_instances, self.budget().pool() >> 20 }) catch "") catch {};
         if (self.last_plan.slot_shortfall > 0) det.append(a, pr(a, "governor: slot_shortfall {d}", .{self.last_plan.slot_shortfall}) catch "") catch {};
         if (self.last_plan.overcommitted) det.append(a, "governor: overcommitted (guarantees above the pool)") catch {};
         if (self.last_plan.shrink_blocked) det.append(a, "governor: parent shrink blocked") catch {};
@@ -2223,8 +2239,41 @@ pub const Modules = struct {
         while (git.next()) |k| gnames.append(a, a.dupe(u8, k.*) catch continue) catch {};
         for (gnames.items) |n| _ = self.dropGroup(n);
         self.st.sync() catch {};
+        self.leaveRuntime();
+    }
+
+    /// Clean stop: move back to the cgroup we started in and remove the
+    /// then-empty runtime/ (it stayed behind empty before). Best effort:
+    /// if the origin refuses us (e.g. it has controllers enabled for
+    /// children), runtime/ stays and the next start reuses it.
+    fn leaveRuntime(self: *Modules) void {
+        const t = self.tree orelse return;
+        if (self.origin_cg < 0) return;
+        defer {
+            fsx.closeFd(self.origin_cg);
+            self.origin_cg = -1;
+        }
+        var b: [16]u8 = undefined;
+        const pid = std.fmt.bufPrint(&b, "{d}", .{linux.getpid()}) catch return;
+        cgroup.fs.write(self.origin_cg, "cgroup.procs", pid) catch return;
+        cgroup.fs.rmdirAt(t.base.fd, "runtime") catch {};
     }
 };
+
+/// The daemon's current cgroup (from /proc/self/cgroup), opened under the
+/// cgroup2 mount `mount`; -1 when unknown.
+fn originCgroup(mount: []const u8) i32 {
+    var buf: [4096]u8 = undefined;
+    const f = std.posix.openatZ(linux.AT.FDCWD, "/proc/self/cgroup", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return -1;
+    defer fsx.closeFd(f);
+    const n = std.posix.read(f, &buf) catch return -1;
+    const text = buf[0..n];
+    const at = std.mem.indexOf(u8, text, "0::") orelse return -1;
+    const rel = std.mem.trimEnd(u8, std.mem.sliceTo(text[at + 3 ..], '\n'), "\n");
+    var pb: [4096 + 256]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "{s}{s}", .{ std.mem.trimEnd(u8, mount, "/"), rel }) catch return -1;
+    return cgroup.fs.openAbsDir(path) catch -1;
+}
 
 fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: anyerror) be.Outcome(T) {
     return switch (e) {
