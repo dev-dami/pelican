@@ -243,6 +243,20 @@ pub fn unref(p: ?*Policy, id: u64, closing: bool) void {
     if (last) pol.destroy();
 }
 
+/// A CLOEXEC dup of the namespace fd (`flag`, one CLONE_NEW* bit) the
+/// launch of `c` pinned, or null (not pinned, policy released, no fds).
+/// The egress proxy uses the full rung's net (and user) namespace.
+pub fn dupNsFd(c: root.Child, flag: u64) ?fd_t {
+    const pol = acquire(c.policy, c.policy_id) orelse return null;
+    defer unref(pol, pol.id, false);
+    for (ns_kinds, pol.ns_fds) |k, fd| {
+        if (k.flag != flag or fd < 0) continue;
+        const rc = linux.fcntl(fd, linux.F.DUPFD_CLOEXEC, 3);
+        return if (sys.ok(rc)) @intCast(rc) else null;
+    }
+    return null;
+}
+
 /// Number of live policies (tests).
 pub fn liveCount() usize {
     registry.acquireLock();
