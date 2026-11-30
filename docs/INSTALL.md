@@ -171,6 +171,60 @@ Install paths may contain spaces, `&` or `%`; the installer quotes `ExecStart`
 for systemd. systemd allows no quotes or backslashes in an executable path, so
 the installer refuses those when it writes a unit (`--no-systemd` still works).
 
+### Changing settings on a running daemon
+
+```sh
+pelican config set host.cpu=2.5 host.pids_max=20000      # write + reload
+pelican config set host.memory=4GiB instance.memory_max=2GiB instance.memory_default=512MiB
+pelican config set --no-reload host.cpu=2                 # write only
+pelican config reload                                     # after editing the file by hand
+```
+
+`config set` checks the whole resulting config before it writes anything, so
+keys that depend on each other (host.memory, instance.memory_max,
+instance.memory_default) can be changed together in any order. It writes the
+file atomically and then reloads the daemon. A reload prints
+`config reloaded` only when every changed setting is live. Otherwise it lists
+each setting that is not live and why: exit 1 when one failed, exit 3 when
+they are only pending (a memory shrink waiting for usage to drop, running
+instances on the old launch policy, a needed restart). `pelican status` and
+`pelican doctor` keep listing them until they really are live. `config set`
+reloads only when the daemon reads the file it wrote; otherwise it says which
+file the daemon reads and exits 1.
+
+| Setting | On reload |
+| --- | --- |
+| `host.cpu`, `host.pids_max`, `host.swap` | written at once to the tree's `cpu.max`, `pids.max`, `memory.swap.max` |
+| `host.memory`, `runtime.max_active_instances`, `[scheduler]` | the governor uses them from its next plan (a parent shrink waits until usage fits) |
+| `instance.pids_max`, `instance.swap_max` | written at once to every running instance, and used for new ones |
+| `instance.storage_max`, `instance.inodes_max`, `host.storage` | at once for every instance: project quota limits rewritten (a refused one fails the reload, exit code not_applied), RLIMIT_FSIZE of running processes updated, every instance re-judged on its next scan (see Storage quotas) |
+| `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value |
+| `[actions]`, `[hibernation]` | at once |
+| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
+
+### cgroup delegation
+
+Host limits are written to the files of the daemon's cgroup tree, and the
+kernel shows `cpu.max` or `pids.max` there only when the parent cgroup enables
+that controller for its children. As root, Pelican never writes a cgroup it
+does not own (the parent of its tree, often `/sys/fs/cgroup` itself): when a
+controller is missing there, the reload names the setting (`host.cpu: cpu
+controller not enabled on <parent>, which Pelican does not own; enable it
+yourself`) and exits 1 on every reload until it is fixed. Enable it in every
+ancestor's `cgroup.subtree_control` (`echo +cpu > <parent>/cgroup.subtree_control`),
+then `pelican config reload`. Rootless, the delegated cgroup is Pelican's, so
+a reload enables a controller there when systemd delegated it; otherwise
+delegate it to the user manager (`systemctl edit user@<uid>.service`,
+`[Service]` `Delegate=cpu cpuset io memory pids`) and restart the user
+manager. Controllers the instances need (pids) are enabled in the tree's own
+base. A daemon with no cgroup tree at all (rootless without delegation)
+enforces no cgroup limit: `status` and `doctor` list them as not enforced, and
+a reload that changes one exits 1.
+
+A host `pids_max` must leave room for what already runs: a cap below the
+tasks in the tree plus 64 (the daemon's own `runtime/` group sits under it)
+is refused and not written.
+
 ### Installer options
 
 ```text
@@ -412,6 +466,23 @@ Pelican picks the strongest isolation the host allows when the daemon starts.
 | `full` | root, or rootless where unprivileged user namespaces keep their capabilities | user, pid, mount, net, ipc and uts namespaces (own net namespace with every network setting but `host`; `allow` = egress proxy); a private overlay rootfs with `pivot_root`; Landlock; seccomp; cgroup limits |
 | `light` | rootless where user namespaces are restricted (Ubuntu 24.04 by default) | user (unmapped), pid, net, ipc and uts namespaces; no private filesystem view, so Landlock pins the workspace; network `deny`: own net namespace plus Landlock TCP bind/connect denial (ABI 4+), network `allow`: host net namespace (host 127.0.0.1 services included) with TCP left alone; seccomp (also blocks creating unix sockets, which Landlock does not cover); `no_new_privs`; rlimits; cgroup limits if delegated |
 | `limits_only` | no usable namespaces | resource limits only. **This is not a security boundary.** Instances can see and touch everything the daemon's user can. |
+
+**Instance ids (root).** Each full-rung instance runs as its own host
+uid/gid, taken from `security.uid_range = "<start>:<count>"` or, when that
+is empty, the `pelican` entry of `/etc/subuid` and `/etc/subgid`, e.g.:
+
+    echo pelican:2100000000:65536 >>/etc/subuid
+    echo pelican:2100000000:65536 >>/etc/subgid
+
+No account, group or other user's subordinate range may use those ids (the
+daemon refuses full launches and says why). One id is reserved for the
+daemon's startup probe, so `count` ids serve `count - 1` instances. The
+instance's user namespace is owned by that id, so only the instance holds
+capabilities in it, and the kernel's per-user counts (inotify instances
+and watches, nested user namespaces) are its own budget, never host
+root's. Each instance may nest at most 64 user namespaces. Without a
+range every instance shares `security.sandbox_user` and the daemon warns
+at startup: a process running as that user could enter every instance.
 
 **Network.** With `security.network = "deny"` (the default) an instance
 gets its own empty net namespace (loopback only).

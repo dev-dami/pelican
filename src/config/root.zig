@@ -29,6 +29,9 @@ pub const Host = struct {
     cpu: f64 = 3.0,
     storage: u64 = 60 * GiB,
     swap: u64 = 2 * GiB,
+    /// cgroup pids.max of the whole pelican tree. 0 = no host-wide cap
+    /// (each instance still has instance.pids_max).
+    pids_max: u32 = 0,
     /// Bits per second, per instance and direction, enforced by the egress
     /// proxy (full rung, network = "allow"). 0 = unlimited.
     network_bandwidth: u64 = 100_000_000,
@@ -156,6 +159,12 @@ pub const Security = struct {
     allow_host_exec: bool = false,
     /// Unprivileged account sandboxed commands run as (root mode).
     sandbox_user: []const u8 = "pelican-sandbox",
+    /// Root, rung full: host ids reserved for instances, "<start>:<count>".
+    /// Each instance gets its own uid (and the gid of the same number),
+    /// the owner of its user namespace; the last one is kept for the
+    /// daemon's startup probe. "" = the `pelican` entry of /etc/subuid and
+    /// /etc/subgid, else every instance shares sandbox_user (warned).
+    uid_range: []const u8 = "",
     /// Group allowed to connect to the daemon socket. null = only root and
     /// the daemon's own uid (TOML: leave the key out).
     socket_group: ?[]const u8 = null,
@@ -608,6 +617,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     if (s.calm_ticks == 0) return P.mk(arena, "scheduler.calm_ticks", "scheduler.calm_ticks must be at least 1", .{});
     if (!accountName(c.security.sandbox_user))
         return P.mk(arena, "security.sandbox_user", "security.sandbox_user must be a user name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"", .{c.security.sandbox_user});
+    if (c.security.uid_range.len > 0) _ = parseIdRange(c.security.uid_range) orelse
+        return P.mk(arena, "security.uid_range", "security.uid_range must be \"<start>:<count>\" with start >= 1000, count {d}..{d} and the range below 4294967295, got \"{s}\"; leave it empty to use /etc/subuid", .{ id_range_min, id_range_max, c.security.uid_range });
     if (c.security.socket_group) |g| if (!accountName(g))
         return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
@@ -644,6 +655,21 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
 }
 
 /// A portable user/group name (the useradd default rule, ASCII only).
+pub const id_range_min: u32 = 2;
+pub const id_range_max: u32 = 1 << 20;
+
+/// "<start>:<count>" (security.uid_range, or the numbers of a subuid
+/// line): null unless start >= 1000, id_range_min <= count <= id_range_max
+/// and the whole range stays below 2^32-1 (the kernel's invalid id).
+pub fn parseIdRange(s: []const u8) ?struct { start: u32, count: u32 } {
+    const colon = std.mem.indexOfScalar(u8, s, ':') orelse return null;
+    const start = std.fmt.parseInt(u32, s[0..colon], 10) catch return null;
+    const count = std.fmt.parseInt(u32, s[colon + 1 ..], 10) catch return null;
+    if (start < 1000 or count < id_range_min or count > id_range_max) return null;
+    if (@as(u64, start) + count > std.math.maxInt(u32)) return null;
+    return .{ .start = start, .count = count };
+}
+
 fn accountName(s: []const u8) bool {
     if (s.len == 0 or s.len > 32) return false;
     if (std.ascii.isDigit(s[0]) or s[0] == '-') return false;
@@ -917,7 +943,11 @@ pub const default_template =
     \\#   K/M/G/T and KiB/MiB/GiB/TiB are binary: x1024, x1024^2, x1024^3, x1024^4.
     \\#   KB/MB/GB/TB are decimal: x1000, x1000^2, x1000^3, x1000^4.
     \\#   So "512M" = "512MiB" = 536870912 bytes, but "512MB" = 512000000 bytes.
-    \\# Rates: bps, Kbps, Mbps, Gbps. Edit live with `pelican config set <key> <value>`.
+    \\# Rates: bps, Kbps, Mbps, Gbps.
+    \\# Change values with `pelican config set key=value [key=value ...]`: it checks the
+    \\# whole result, writes the file, and reloads the daemon (--no-reload to skip).
+    \\# After editing by hand run `pelican config reload`. Both say which settings did not
+    \\# take effect live and why (some need a daemon restart); `pelican status` shows them.
     \\
     \\[host]
     \\# The share of this machine Pelican may use. It never assumes it owns the host.
@@ -925,6 +955,7 @@ pub const default_template =
     \\cpu = 3.0                  # CPUs (fractions allowed)
     \\storage = "60GiB"          # disk for instances: spawn/resume refused once their measured total reaches it
     \\swap = "2GiB"
+    \\pids_max = 0               # cgroup pids.max of the whole tree; 0 = no host-wide cap
     \\network_bandwidth = "100Mbps"   # per-instance egress proxy cap, each direction; 0 = unlimited
     \\
     \\[runtime]
@@ -976,6 +1007,8 @@ pub const default_template =
     \\privileged = false
     \\allow_host_exec = false    # true runs exec on the host when no isolation is available
     \\sandbox_user = "pelican-sandbox"   # account sandboxed commands run as (root mode)
+    \\uid_range = ""             # root, full rung: "<start>:<count>" host ids, one per instance
+    \\                           # ("" = the pelican entry in /etc/subuid and /etc/subgid)
     \\# socket_group = "pelican"   # opt-in: this group may use the daemon socket
     \\#                            # (default: only root and the daemon's own user)
     \\
@@ -996,6 +1029,7 @@ pub const default_template =
 const Args = struct {
     config: ?[]const u8 = null,
     force: bool = false,
+    no_reload: bool = false,
     pos: []const []const u8 = &.{},
 };
 
@@ -1016,6 +1050,8 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8, err: *std.Io.Wr
             out.config = a["--config=".len..];
         } else if (std.mem.eql(u8, a, "--force")) {
             out.force = true;
+        } else if (std.mem.eql(u8, a, "--no-reload") and std.mem.eql(u8, cmd, "set")) {
+            out.no_reload = true;
         } else if (std.mem.eql(u8, a, "--")) {
             try pos.appendSlice(arena, args[i + 1 ..]);
             break;
@@ -1132,39 +1168,58 @@ pub fn cmdGet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     return exit.ok;
 }
 
-/// `pelican config set [--config PATH] <key> <value>`: validates, then
-/// rewrites only that value in pelican.toml, atomically, keeping comments.
+/// `pelican config set [--config PATH] [--no-reload] key=value [key=value ...]`
+/// (or the older `<key> <value>`): applies every pair, validates the whole
+/// result, rewrites only those values in pelican.toml, atomically, keeping
+/// comments. No reload: `cmdSetWith` adds it.
 pub fn cmdSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+    return cmdSetWith(ctx, args, null);
+}
+
+pub const ReloadFn = *const fn (*Ctx, []const []const u8) anyerror!u8;
+
+/// `cmdSet`, then `reload` (the daemon's config.reload) unless --no-reload
+/// was given or --config names another file than the one the daemon
+/// reads. The exit code is the reload's when it ran.
+pub fn cmdSetWith(ctx: *Ctx, args: []const []const u8, reload: ?ReloadFn) anyerror!u8 {
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const a = try parseArgs(arena, args, ctx.err, "set") orelse return exit.usage;
-    if (a.pos.len != 2) {
+    const pairs = try parsePairs(arena, a.pos) orelse {
         try ctx.err.print("usage: pelican {s}\n", .{usageOf("set")});
         return exit.usage;
-    }
-    const key = a.pos[0];
-    const value = a.pos[1];
-    const path = try writePathOrFail(ctx, arena, a, "set") orelse return exit.failure;
-    var f: safefile.Fail = .{};
-    var tg = openConfig(arena, path, &f) catch |e| return fileFail(ctx, "set", path, e, f);
-    defer tg.close();
-    // Read under the lock so a concurrent set's write is seen, not lost.
-    tg.lock(arena, safefile.lock_timeout_ms, &f) catch |e| return fileFail(ctx, "set", path, e, f);
-    const text: []const u8 = (tg.read(arena, max_file_bytes, &f) catch |e| return fileFail(ctx, "set", path, e, f)) orelse "";
-
-    var d: Diag = .{};
-    const r = setText(arena, text, key, value, &d) catch |e| switch (e) {
-        error.InvalidConfig, error.UnknownKey => {
-            try ctx.err.writeAll("pelican: config set: ");
-            try d.print(ctx.err, path);
-            return exit.failure;
-        },
-        else => return e,
     };
-    try printWarnings(ctx.err, path, d);
-    tg.write(arena, r, &f) catch |e| return fileFail(ctx, "set", path, e, f);
-    return exit.ok;
+    const path = try writePathOrFail(ctx, arena, a, "set") orelse return exit.failure;
+    {
+        var f: safefile.Fail = .{};
+        var tg = openConfig(arena, path, &f) catch |e| return fileFail(ctx, "set", path, e, f);
+        defer tg.close();
+        // Read under the lock so a concurrent set's write is seen, not lost.
+        tg.lock(arena, safefile.lock_timeout_ms, &f) catch |e| return fileFail(ctx, "set", path, e, f);
+        const text: []const u8 = (tg.read(arena, max_file_bytes, &f) catch |e| return fileFail(ctx, "set", path, e, f)) orelse "";
+
+        var d: Diag = .{};
+        const r = setTexts(arena, text, pairs, &d) catch |e| switch (e) {
+            error.InvalidConfig, error.UnknownKey => {
+                try ctx.err.writeAll("pelican: config set: ");
+                try d.print(ctx.err, path);
+                try ctx.err.writeAll("pelican: config set: nothing changed\n");
+                return exit.failure;
+            },
+            else => return e,
+        };
+        try printWarnings(ctx.err, path, d);
+        tg.write(arena, r, &f) catch |e| return fileFail(ctx, "set", path, e, f);
+    }
+    const run = reload orelse return exit.ok;
+    if (a.no_reload) {
+        try ctx.err.print("pelican: config set: saved {s}; not reloaded (--no-reload): run `pelican config reload` to apply it\n", .{path});
+        return exit.ok;
+    }
+    // The reload asks the daemon which file it reads and reloads only
+    // when that is `path`.
+    return run(ctx, &.{path});
 }
 
 /// Report a safefile error. "written but not durable" is its own case: the
@@ -1178,9 +1233,22 @@ fn fileFail(ctx: *Ctx, cmd: []const u8, path: []const u8, e: safefile.Error, f: 
     return exit.failure;
 }
 
+/// One `key=value` of `config set`.
+pub const Pair = struct { key: []const u8, value: []const u8 };
+
 /// Pure core of `config set`: the new file text with `key` set to `value`.
 /// Fails without changes if the current text or the result is invalid.
 pub fn setText(arena: std.mem.Allocator, text: []const u8, key: []const u8, value: []const u8, d: *Diag) Error![]const u8 {
+    return setTexts(arena, text, &.{.{ .key = key, .value = value }}, d);
+}
+
+/// Several keys at once. Every pair is applied to the in-memory config
+/// first and only the final config is validated, so related keys (say
+/// host.memory, instance.memory_max and instance.memory_default going down
+/// together) need no particular order: the intermediate states, which a
+/// one-key-at-a-time edit would have to keep valid, never exist. The text
+/// edits follow, one per key; a key named twice is refused.
+pub fn setTexts(arena: std.mem.Allocator, text: []const u8, pairs: []const Pair, d: *Diag) Error![]const u8 {
     var td: toml.Diag = .{};
     const doc = toml.parse(arena, text, &td) catch |e| {
         if (e == error.InvalidConfig) d.* = .{ .line = td.line, .col = td.col, .msg = try std.fmt.allocPrint(arena, "current file is invalid: {s}", .{td.msg}) };
@@ -1188,16 +1256,33 @@ pub fn setText(arena: std.mem.Allocator, text: []const u8, key: []const u8, valu
     };
     var cfg = try fromDoc(arena, doc, d);
     d.warnings = &.{};
-    try setKeyDiag(arena, &cfg, key, value, d);
-    try validate(arena, &cfg, d);
-    const lit = try literalKey(arena, &cfg, key);
-    const out = edit.setValue(arena, text, doc, key, lit) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InlineTable => {
-            d.* = .{ .msg = try std.fmt.allocPrint(arena, "cannot add '{s}': its table is an inline table ({{ ... }}) in the file; edit that line by hand", .{key}) };
+    for (pairs, 0..) |p, i| {
+        for (pairs[0..i]) |q| if (std.mem.eql(u8, p.key, q.key)) {
+            d.* = .{ .msg = try std.fmt.allocPrint(arena, "{s} is given twice", .{p.key}) };
             return error.InvalidConfig;
-        },
+        };
+        try setKeyDiag(arena, &cfg, p.key, p.value, d);
+    }
+    validate(arena, &cfg, d) catch |e| {
+        if (e == error.InvalidConfig and pairs.len == 1 and d.msg.len > 0)
+            d.msg = try std.fmt.allocPrint(arena, "{s} (keys that depend on each other can be set in one command: pelican config set {s}={s} <other.key>=<value>)", .{ d.msg, pairs[0].key, pairs[0].value });
+        return e;
     };
+    var out: []const u8 = text;
+    for (pairs) |p| {
+        const cur = if (out.ptr == text.ptr) doc else toml.parse(arena, out, &td) catch {
+            d.* = .{ .msg = try std.fmt.allocPrint(arena, "internal error: intermediate file does not parse: {s}", .{td.msg}) };
+            return error.InvalidConfig;
+        };
+        const lit = try literalKey(arena, &cfg, p.key);
+        out = edit.setValue(arena, out, cur, p.key, lit) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InlineTable => {
+                d.* = .{ .msg = try std.fmt.allocPrint(arena, "cannot add '{s}': its table is an inline table ({{ ... }}) in the file; edit that line by hand", .{p.key}) };
+                return error.InvalidConfig;
+            },
+        };
+    }
     if (out.len > max_file_bytes) {
         d.* = .{ .msg = try std.fmt.allocPrint(arena, "refusing to write {d} bytes: config files are limited to 1 MiB ({d} bytes)", .{ out.len, max_file_bytes }) };
         return error.InvalidConfig;
@@ -1213,6 +1298,24 @@ pub fn setText(arena: std.mem.Allocator, text: []const u8, key: []const u8, valu
         return error.InvalidConfig;
     }
     d.warnings = d2.warnings;
+    return out;
+}
+
+/// `config set` arguments: `key=value ...`, or the older `key value`.
+/// null = not a valid form.
+pub fn parsePairs(arena: std.mem.Allocator, pos: []const []const u8) error{OutOfMemory}!?[]const Pair {
+    if (pos.len == 0) return null;
+    if (pos.len == 2 and std.mem.indexOfScalar(u8, pos[0], '=') == null) {
+        const one = try arena.alloc(Pair, 1);
+        one[0] = .{ .key = pos[0], .value = pos[1] };
+        return one;
+    }
+    const out = try arena.alloc(Pair, pos.len);
+    for (pos, out) |arg, *p| {
+        const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return null;
+        if (eq == 0) return null;
+        p.* = .{ .key = arg[0..eq], .value = arg[eq + 1 ..] };
+    }
     return out;
 }
 

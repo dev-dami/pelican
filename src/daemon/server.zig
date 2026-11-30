@@ -872,6 +872,7 @@ pub const Server = struct {
                     try o.int(a, "active", s.active);
                     try o.int(a, "total", s.total);
                     try o.str(a, "data_dir", s.data_dir);
+                    if (s.config_path.len > 0) try o.str(a, "config_path", s.config_path);
                     var deg = std.json.Array.init(a);
                     for (s.degraded) |x| try deg.append(.{ .string = x });
                     try o.put(a, "degraded", .{ .array = deg });

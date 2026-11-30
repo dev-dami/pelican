@@ -133,6 +133,9 @@ pub const Status = struct {
     active: u32,
     total: u32,
     data_dir: []const u8 = "",
+    /// The config file this daemon loads on reload (`config set` reloads
+    /// only when it wrote this file).
+    config_path: []const u8 = "",
     /// Modules that are still stubs or failed to start ("cgroup: ...").
     degraded: []const []const u8 = &.{},
     /// Extra status lines: journal health, governor capacity, queue,
