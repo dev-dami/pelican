@@ -282,7 +282,7 @@ pub const Modules = struct {
         m.settleAfterRestart();
         // 4. images: the default image must exist for the full rung.
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
-            try m.degrade("images: no image built; run `pelican image create minimal` before spawning");
+            try m.degrade(no_image_note ++ "; run `pelican image create minimal` before spawning");
         // 5. governor (stateful: OOM counters, cooldowns, queue aging).
         m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), governor.policy.fair_share);
         // 6. actions + payload dir (one fresh open per child).
@@ -1832,7 +1832,7 @@ pub const Modules = struct {
         const pr = std.fmt.allocPrint;
         det.append(a, pr(a, "journal: {s}", .{@tagName(self.st.j.healthState())}) catch "") catch {};
         const avg: u64 = if (active > 0) used / active else self.cfg.instance.memory_default;
-        det.append(a, pr(a, "capacity: {d} active instances at ~{d} MiB each (max_active {d}, pool {d} MiB)", .{ governor.capacity(self.budget().pool(), @max(avg, 1), 0), avg >> 20, self.cfg.runtime.max_active_instances, self.budget().pool() >> 20 }) catch "") catch {};
+        det.append(a, capacityLine(a, self.budget().pool(), avg, self.cfg.runtime.max_active_instances)) catch {};
         if (self.last_plan.slot_shortfall > 0) det.append(a, pr(a, "governor: slot_shortfall {d}", .{self.last_plan.slot_shortfall}) catch "") catch {};
         if (self.last_plan.overcommitted) det.append(a, "governor: overcommitted (guarantees above the pool)") catch {};
         if (self.last_plan.shrink_blocked) det.append(a, "governor: parent shrink blocked") catch {};
@@ -1848,11 +1848,26 @@ pub const Modules = struct {
             .active = active,
             .total = total,
             .data_dir = self.paths.data_dir,
-            .degraded = self.degraded.items,
+            .degraded = self.currentDegraded(a),
         };
         st.details = det.items;
         st.queued = queued.items;
         return .{ .ok = st };
+    }
+
+    /// Startup notes that still hold: "no image built" goes once an image
+    /// exists.
+    fn currentDegraded(self: *Modules, a: std.mem.Allocator) []const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        var have_image: ?bool = null;
+        for (self.degraded.items) |d| {
+            if (std.mem.startsWith(u8, d, no_image_note)) {
+                if (have_image == null) have_image = images.defaultImage(a, self.io, self.paths.data_dir) != null;
+                if (have_image.?) continue;
+            }
+            out.append(a, d) catch return self.degraded.items;
+        }
+        return out.items;
     }
 
     fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
@@ -2315,6 +2330,27 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
 pub fn configFile(a: std.mem.Allocator, paths: Paths) []const u8 {
     if (paths.config_file.len > 0) return paths.config_file;
     return std.fs.path.join(a, &.{ paths.config_dir, config.file_name }) catch paths.config_dir;
+}
+
+const no_image_note = "images: no image built";
+
+/// Status capacity line; no instance count when the per-instance estimate
+/// rounds to 0 MiB (it would read "8192 active instances at ~0 MiB").
+fn capacityLine(a: std.mem.Allocator, pool: u64, avg: u64, max_active: u32) []const u8 {
+    if (avg >> 20 == 0)
+        return std.fmt.allocPrint(a, "capacity: pool {d} MiB (max_active {d}; no per-instance memory estimate yet)", .{ pool >> 20, max_active }) catch "";
+    return std.fmt.allocPrint(a, "capacity: {d} active instances at ~{d} MiB each (max_active {d}, pool {d} MiB)", .{ governor.capacity(pool, avg, 0), avg >> 20, max_active, pool >> 20 }) catch "";
+}
+
+test "jf-judge: capacity line prints no count for a 0 MiB estimate" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const zero = capacityLine(a, 8 << 30, 1000, 64);
+    try std.testing.expect(std.mem.indexOf(u8, zero, "active instances") == null);
+    try std.testing.expect(std.mem.indexOf(u8, zero, "pool 8192 MiB") != null);
+    const some = capacityLine(a, 8 << 30, 256 << 20, 64);
+    try std.testing.expect(std.mem.indexOf(u8, some, "at ~256 MiB each") != null);
 }
 
 fn optEql(x: ?[]const u8, y: ?[]const u8) bool {
