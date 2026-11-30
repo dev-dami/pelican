@@ -25,6 +25,9 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 UNIT_FILE="$repo/packaging/pelican.service"
 [[ -x "$PELICAN" ]] || { echo "t_c10_unit: no binary at $PELICAN" >&2; exit 2; }
 if [[ $(id -u) -ne 0 ]]; then echo "skip: needs root"; exit 0; fi
+case "$(readlink -f "$PELICAN")" in
+  /tmp/*|/var/tmp/*) echo "t_c10_unit: $PELICAN is under /tmp or /var/tmp, which the unit's PrivateTmp=yes hides from the daemon; use a binary elsewhere (e.g. zig-out/bin)" >&2; exit 2 ;;
+esac
 if [[ ! -d /run/systemd/system ]] || ! command -v systemd-run >/dev/null; then echo "skip: needs a running systemd"; exit 0; fi
 
 tag="$$"
