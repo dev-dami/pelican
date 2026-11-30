@@ -451,6 +451,11 @@ pub const Store = struct {
         return meta.decode(self.gpa, text);
     }
 
+    /// The instance's dir (no symlink follow); the caller closes it.
+    pub fn openInstance(self: *Store, id: []const u8) !Dir {
+        return self.openInst(id);
+    }
+
     fn openInst(self: *Store, id: []const u8) !Dir {
         try instance.validateId(id);
         return self.inst.openDir(self.io, id, .{ .iterate = true, .follow_symlinks = false }) catch |e| switch (e) {
@@ -796,7 +801,9 @@ pub const Store = struct {
         var d = try self.openInst(id);
         defer d.close(self.io);
         const cap: u64 = if (self.opts.inode_max != 0) self.opts.inode_max + 1 else self.opts.scan_max_entries;
-        var o: fsutil.DuOptions = .{ .max_entries = cap, .max_links = self.opts.scan_max_links, .root_hook = self.opts.scan_root_hook };
+        var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
+        defer seen.deinit(self.gpa);
+        var o: fsutil.DuOptions = .{ .max_entries = cap, .max_links = self.opts.scan_max_links, .root_hook = self.opts.scan_root_hook, .seen = &seen };
         const a = try fsutil.duOpts(self.io, self.gpa, d, "upper", o);
         o.max_entries = cap -| a.entries;
         const b: fsutil.Usage = if (a.truncated) .{ .truncated = true } else try fsutil.duOpts(self.io, self.gpa, d, "workspace", o);

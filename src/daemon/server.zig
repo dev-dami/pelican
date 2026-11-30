@@ -1001,8 +1001,8 @@ pub const Server = struct {
                 if (!protocol.validTopic(topic, false)) return self.sendError(c, req.id, protocol.code.bad_params, "topic must be 1..127 chars of [A-Za-z0-9._-]");
                 // Reserved namespaces carry daemon events; clients may await
                 // them but never forge them.
-                if (std.mem.startsWith(u8, topic, "pelican.") or std.mem.startsWith(u8, topic, "instance."))
-                    return self.sendError(c, req.id, protocol.code.permission_denied, "topics under pelican.* and instance.* are reserved for the daemon");
+                if (std.mem.startsWith(u8, topic, "pelican.") or std.mem.startsWith(u8, topic, "instance.") or std.mem.startsWith(u8, topic, "host.storage"))
+                    return self.sendError(c, req.id, protocol.code.permission_denied, "topics under pelican.*, instance.* and host.storage* are reserved for the daemon");
                 // Lifecycle events (`<id>.completed`, `<id>.failed`) come only
                 // from the daemon: a forged one would wake awaiters and fire
                 // actions. The backend also refuses any `<id>.*` of an
@@ -1441,6 +1441,16 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "last_active_ms", r.last_active_ms);
     if (r.warning.len > 0) try o.str(a, "warning", r.warning);
     try o.boolean(a, "has_program", r.has_program);
+    if (r.storage_mode.len > 0) {
+        try o.int(a, "storage_used", r.storage_used);
+        try o.int(a, "storage_max", r.storage_max);
+        try o.str(a, "storage_mode", r.storage_mode);
+        try o.int(a, "storage_scanned_ms", r.storage_scanned_ms);
+        try o.boolean(a, "storage_exceeded", r.storage_exceeded);
+        try o.int(a, "storage_inodes", r.storage_inodes);
+        if (r.storage_reason.len > 0) try o.str(a, "storage_reason", r.storage_reason);
+        if (r.storage_action.len > 0) try o.str(a, "storage_action", r.storage_action);
+    }
     return o.value();
 }
 
