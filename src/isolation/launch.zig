@@ -113,6 +113,9 @@ pub const Policy = struct {
     gid: u32 = 0,
     /// Light launched by root: map uid/gid 1:1 and drop to them.
     drop_uid: bool = false,
+    /// Rung full launched as root: every process of the instance (exec
+    /// included) must clear its supplementary groups before switching ids.
+    strict_groups: bool = false,
     /// The spec asked for no network (namespaces.net): no stdio socket of
     /// any family is accepted.
     no_net: bool = false,
@@ -591,7 +594,7 @@ fn childMain(p: *const Plan) noreturn {
             }
             setupStdio(p);
             applyRlimits(p);
-            dropCaps(p, false);
+            dropCaps(p, p.strict_groups);
             lockdownAndExec(p, true, false);
         },
         .light => {
@@ -664,7 +667,7 @@ fn enterMain(p: *const Plan) noreturn {
         check(p, linux.setsid(), "setsid");
         setupStdio(p);
         applyRlimits(p);
-        dropCaps(p, false);
+        dropCaps(p, p.strict_groups);
         lockdownAndExec(p, true, false);
     }
     // The helper reports the real child's pid (clone3 returns it in the
@@ -1524,6 +1527,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             return error.InvalidSpec;
         }
         plan.strict_groups = euid == 0;
+        pol.strict_groups = plan.strict_groups;
         if (spec.namespaces.user) o.maps = .{
             .uid = mapText(arena, spec.uid_map, euid, euid) catch |e| return mapErr(spec.diag, "uid", e),
             .gid = mapText(arena, spec.gid_map, euid, linux.getegid()) catch |e| return mapErr(spec.diag, "gid", e),
@@ -1661,6 +1665,9 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
         plan.ns_fds = pol.ns_fds;
     }
     plan.userns = pol.ns_flags & linux.CLONE.NEWUSER != 0;
+    // The launch's group policy: an exec into a root-launched full
+    // instance clears its groups (setgroups 0 must succeed) before the ids.
+    plan.strict_groups = !light and pol.strict_groups;
     plan.cgroup_fd = pol.cgroup_fd;
 
     var owned: Fds = .{};
@@ -2357,6 +2364,25 @@ test "enter: policy carries rlimits; a helper dying after clone neither hangs no
     try testing.expectEqual(@as(u32, 0), try root.wait(e));
     root.release(e);
     try testing.expectEqualStrings("77\n", buf[0..n]);
+
+    // An exec into a root-launched full instance keeps none of the
+    // caller's supplementary groups (the daemon's socket group, say).
+    var saved: [64]linux.gid_t = undefined;
+    const ng = linux.getgroups(saved.len, &saved);
+    try testing.expect(sys.ok(ng));
+    const extra = [_]linux.gid_t{ 4242, test_sandbox_id };
+    try testing.expect(sys.ok(linux.setgroups(extra.len, &extra)));
+    const eg = root.enterWith(a, inst, .{ .argv = &.{ "/bin/busybox", "grep", "^Groups:", "/proc/self/status" }, .stdout = .pipe, .diag = &d });
+    try testing.expect(sys.ok(linux.setgroups(ng, &saved)));
+    const ge = eg catch |err| {
+        std.debug.print("enter: {s}: {s}\n", .{ @errorName(err), d.message() });
+        return err;
+    };
+    var gbuf: [128]u8 = undefined;
+    const gn = sys.readAll(ge.stdout.?, &gbuf);
+    try testing.expectEqual(@as(u32, 0), try root.wait(ge));
+    root.release(ge);
+    try testing.expectEqualStrings("Groups:", std.mem.trim(u8, gbuf[0..gn], " \t\n"));
 
     hooks.enter_helper_dies = true;
     defer hooks.enter_helper_dies = false;
