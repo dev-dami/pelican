@@ -17,7 +17,10 @@ cfg="$tmp/etc/pelican.toml"
 
 # Missing file: defaults.
 [[ "$("$P" config get --config "$cfg" host.memory)" == "6GiB" ]] || fail "default host.memory"
-[[ "$("$P" config get --config "$cfg" hibernation.idle_timeout)" == "15s" ]] || fail "default idle_timeout"
+[[ "$("$P" config get --config "$cfg" hibernation.idle_timeout)" == "5m" ]] || fail "default idle_timeout"
+[[ "$("$P" config get --config "$cfg" instance.pids_max)" == "4096" ]] || fail "default pids_max"
+[[ "$("$P" config get --config "$cfg" instance.swap_max)" == "0B" ]] || fail "default swap_max"
+[[ "$("$P" config get --config "$cfg" scheduler.cross_owner_preemption)" == "false" ]] || fail "default cross_owner_preemption"
 "$P" config get --config "$cfg" | grep -q '^\[security\]$' || fail "dump has [security]"
 "$P" config get --config "$cfg" | grep -q '^network_bandwidth = "100Mbps"$' || fail "dump has rate"
 
@@ -25,6 +28,11 @@ cfg="$tmp/etc/pelican.toml"
 "$P" config set --config "$cfg" host.memory 8GiB
 [[ "$("$P" config get --config "$cfg" host.memory)" == "8GiB" ]] || fail "set creates file"
 grep -q '^memory = "8GiB"$' "$cfg" || fail "file content after set"
+# Memory values take human units ("512M", "1G"), never raw bytes only.
+"$P" config set --config "$cfg" instance.memory_max 1G || fail "set memory_max 1G"
+[[ "$("$P" config get --config "$cfg" instance.memory_max)" == "1GiB" ]] || fail "memory_max 1G"
+"$P" config set --config "$cfg" instance.swap_max 512M || fail "set swap_max 512M"
+[[ "$("$P" config get --config "$cfg" instance.swap_max)" == "512MiB" ]] || fail "swap_max 512M"
 
 # Hand-written file with comments and actions.
 cat >"$cfg" <<'EOF'

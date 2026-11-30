@@ -46,6 +46,12 @@ pub const Instance = struct {
     memory_elastic: bool = true,
     cpu_weight: u32 = 100,
     storage_max: u64 = 5 * GiB,
+    /// cgroup pids.max per instance: a fork bomb stops at this many tasks
+    /// instead of exhausting the operator's TasksMax.
+    pids_max: u32 = 4096,
+    /// cgroup memory.swap.max per instance. 0 = no swap: an instance over
+    /// its memory cap is OOM-killed instead of thrashing the host's swap.
+    swap_max: u64 = 0,
 };
 
 pub const Policy = enum { @"fair-share" };
@@ -70,6 +76,9 @@ pub const Scheduler = struct {
     /// Off: a preempted agent loses a turn in progress (work and model
     /// tokens). With ~20 agents, hibernating idle ones frees room instead.
     preemption: bool = false,
+    /// Off: preemption (when on) only evicts instances of the requester's
+    /// own uid, so one user cannot stop another user's running work.
+    cross_owner_preemption: bool = false,
     /// overcommit: 20 agents rarely peak together, so letting one use idle
     /// headroom beats reserving every cap; a rare OOM kills one instance.
     hard_limit_mode: HardLimitMode = .overcommit,
@@ -105,7 +114,9 @@ pub const Compression = enum { none, lz4 };
 
 pub const Hibernation = struct {
     enabled: bool = true,
-    idle_timeout_ms: u64 = 15_000,
+    /// An instance with no CPU or IO activity for this long is hibernated.
+    /// 5 min rides out a model call or a slow test run.
+    idle_timeout_ms: u64 = 5 * 60_000,
     hibernate_on_await: bool = true,
     compression: Compression = .lz4,
     lazy_restore: bool = true,
@@ -180,9 +191,10 @@ pub const Diag = struct {
 const Kind = enum { plain, size, rate, duration_ms };
 
 fn kindOf(comptime field: []const u8) Kind {
+    @setEvalBranchQuota(10_000);
     if (comptime std.mem.endsWith(u8, field, "_ms")) return .duration_ms;
     if (comptime std.mem.eql(u8, field, "network_bandwidth")) return .rate;
-    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max" }) |n| {
+    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max" }) |n| {
         if (comptime std.mem.eql(u8, field, n)) return .size;
     }
     return .plain;
@@ -558,6 +570,7 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "instance.memory_max", "instance.memory_max ({s}) exceeds the host budget host.memory ({s})", .{ try sz(arena, i.memory_max), try sz(arena, h.memory) });
     if (i.cpu_weight < 1 or i.cpu_weight > 10000)
         return P.mk(arena, "instance.cpu_weight", "instance.cpu_weight must be in 1..10000 (cgroup cpu.weight), got {d}", .{i.cpu_weight});
+    if (i.pids_max == 0) return P.mk(arena, "instance.pids_max", "instance.pids_max must be at least 1 (cgroup pids.max per instance)", .{});
     if (i.storage_max > h.storage)
         return P.mk(arena, "instance.storage_max", "instance.storage_max ({s}) exceeds host.storage ({s})", .{ try sz(arena, i.storage_max), try sz(arena, h.storage) });
     const floor = @as(u128, i.memory_min) * r.max_active_instances;
@@ -896,6 +909,8 @@ pub const default_template =
     \\memory_elastic = true
     \\cpu_weight = 100           # cgroup cpu.weight, 1..10000
     \\storage_max = "5GiB"
+    \\pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
+    \\swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
     \\
     \\[scheduler]
     \\policy = "fair-share"
@@ -903,6 +918,7 @@ pub const default_template =
     \\memory_low_watermark = 0.65
     \\# Defaults below suit one VPS with about 20 active agents.
     \\preemption = false         # true lets a starved request stop running work
+    \\cross_owner_preemption = false   # true lets preemption stop another user's instance
     \\hard_limit_mode = "overcommit"  # or "strict": sum of hard caps always fits the host
     \\cooldown = "10s"           # no limit cut / eviction this soon after a change
     \\lend_reserve = 0.1         # share of memory never lent out, 0 <= x < 1
@@ -913,7 +929,7 @@ pub const default_template =
     \\
     \\[hibernation]
     \\enabled = true
-    \\idle_timeout = "15s"
+    \\idle_timeout = "5m"         # no CPU or IO activity this long -> hibernate
     \\hibernate_on_await = true
     \\compression = "lz4"        # "lz4" or "none"
     \\lazy_restore = true

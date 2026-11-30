@@ -876,3 +876,38 @@ test "mutated input never panics" {
         }
     }
 }
+
+test "jf-cli: new defaults: pids_max 4096, swap_max 0, no cross-owner preemption, idle_timeout 5m" {
+    const cfg: c.Config = .{};
+    try t.expectEqual(@as(u32, 4096), cfg.instance.pids_max);
+    try t.expectEqual(@as(u64, 0), cfg.instance.swap_max);
+    try t.expect(!cfg.scheduler.cross_owner_preemption);
+    try t.expectEqual(@as(u64, 5 * 60 * 1000), cfg.hibernation.idle_timeout_ms);
+    var f = Fx.init();
+    defer f.deinit();
+    const tpl = try f.ok(c.default_template);
+    try t.expectEqual(@as(u32, 4096), tpl.instance.pids_max);
+    try t.expectEqual(@as(u64, 0), tpl.instance.swap_max);
+    try t.expectEqual(@as(u64, 5 * 60 * 1000), tpl.hibernation.idle_timeout_ms);
+}
+
+test "jf-cli: swap_max and memory keys take human units; pids_max must be >= 1" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok("[instance]\nswap_max = \"512M\"\npids_max = 100\nmemory_min = \"64M\"\nmemory_default = \"512M\"\nmemory_max = \"1G\"\n[scheduler]\ncross_owner_preemption = true\n");
+    try t.expectEqual(512 * MiB, cfg.instance.swap_max);
+    try t.expectEqual(@as(u32, 100), cfg.instance.pids_max);
+    try t.expectEqual(64 * MiB, cfg.instance.memory_min);
+    try t.expectEqual(512 * MiB, cfg.instance.memory_default);
+    try t.expectEqual(1 * GiB, cfg.instance.memory_max);
+    try t.expect(cfg.scheduler.cross_owner_preemption);
+    try f.bad("[instance]\npids_max = 0\n", 2, "pids_max must be at least 1");
+    try f.bad("[instance]\nswap_max = \"lots\"\n", 2, "a size like");
+    var cfg2: c.Config = .{};
+    try c.setKey(f.a(), &cfg2, "instance.swap_max", "1G");
+    try t.expectEqual(1 * GiB, cfg2.instance.swap_max);
+    try c.setKey(f.a(), &cfg2, "instance.memory_max", "512M");
+    try t.expectEqual(512 * MiB, cfg2.instance.memory_max);
+    try c.setKey(f.a(), &cfg2, "instance.pids_max", "8192");
+    try t.expectEqual(@as(u32, 8192), cfg2.instance.pids_max);
+}
