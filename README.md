@@ -18,7 +18,7 @@ Host (8 GiB VPS)
 
 ## Core ideas
 
-- **You set the budget.** Pelican Core never assumes it owns the box. A parent cgroup v2 caps memory and CPU, and each instance gets its own child cgroup with memory, process and swap limits. Network access is allow or deny per host. Storage quotas and bandwidth caps are not enforced in v0.1.
+- **You set the budget.** Pelican Core never assumes it owns the box. A parent cgroup v2 caps memory and CPU, and each instance gets its own child cgroup with memory, process and swap limits. Network access is allow or deny per host. Per-instance storage is capped (kernel project quota where the data disk has `prjquota`, otherwise a daemon scan that freezes an instance over its limit) and `host.storage` caps the total. Bandwidth caps are not enforced yet.
 - **Primitives, not a platform.** `spawn` `exec` `read` `write` `emit` `await` `checkpoint` `hibernate` `resume` `fork` `destroy`. Everything else is an extension.
 - **Event-driven.** Actions fire on events from HTTP, sockets, schedules, extensions or other instances. When an agent waits on an event, it is evicted.
 - **No OS per agent.** Agents run as native processes on shared read-only toolchain layers, each with its own writable workspace. Pelican Core needs no Docker, KVM, Firecracker, Redis or Kubernetes.
@@ -42,7 +42,7 @@ hibernate_after = true
 | M3 | memory governor, evict/resume | 1,000 instances in 6 GiB, about 23 active; session resume <50 ms |
 | M4 | portable and declarative extensions; review→fix→test chain | coding env ready <500 ms |
 
-The targets are stretch goals, not measurements. Not in v0.1: `fork`, workspace restore from a checkpoint, suspend/hibernate levels (eviction only), native extensions, storage quotas, bandwidth caps. See [docs/SCOPE.md](docs/SCOPE.md).
+The targets are stretch goals, not measurements. Not in v0.1: `fork`, workspace restore from a checkpoint, suspend/hibernate levels (eviction only), native extensions, bandwidth caps. See [docs/SCOPE.md](docs/SCOPE.md).
 
 ## Security: read this
 
