@@ -838,8 +838,11 @@ pub const Gateway = struct {
         defer proxy.closeFd(cfd);
         const c = g.gpa.create(Conn) catch return respond(cfd, .unavailable, "out of memory", false);
         defer {
-            // The rewritten head held the real key.
+            // Cleartext copies of the rewritten head (real key): the head
+            // itself, the TLS plaintext buffer, the plain-http socket buffer.
             std.crypto.secureZero(u8, &c.out);
+            std.crypto.secureZero(u8, &c.tls_out);
+            std.crypto.secureZero(u8, &c.sock_out);
             g.gpa.destroy(c);
         }
         g.handle(c, cfd);

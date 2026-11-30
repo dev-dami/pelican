@@ -397,3 +397,30 @@ test "gateway: stop is bounded with a client mid-head" {
     g.stop();
     try testing.expect(proxy.monoNs() - t0 < 2 * std.time.ns_per_s);
 }
+
+test "gateway TLS: a real https upstream (system CA bundle, host verified); skipped offline" {
+    gw.loadCa(testing.allocator, testing.io) catch return error.SkipZigTest;
+    defer gw.deinitCa();
+    const token = try gw.mint();
+    const gl = try gw.listenHostLoopback();
+    const g = try gw.Gateway.startOn(testing.allocator, gl.fd, .{
+        .token = token,
+        .anthropic = .{ .upstream = try gw.parseUpstream("https://api.anthropic.com", false), .key = "sk-ant-not-a-real-key", .style = .x_api_key },
+        .io = testing.io,
+    });
+    defer g.stop();
+    var buf: [8192]u8 = undefined;
+    const fd = try connectLoop(gl.port);
+    defer proxy.closeFd(fd);
+    var rb: [512]u8 = undefined;
+    const req = try std.fmt.bufPrint(&rb, "POST /anthropic/v1/messages HTTP/1.1\r\nx-api-key: {s}\r\nanthropic-version: 2023-06-01\r\ncontent-type: application/json\r\nContent-Length: 2\r\n\r\n{{}}", .{&token});
+    _ = linux.write(fd, req.ptr, req.len);
+    const n = readUntil(fd, &buf, 0, "}}", 15000);
+    const r = buf[0..n];
+    if (n == 0 or std.mem.indexOf(u8, r, "cannot connect") != null or std.mem.indexOf(u8, r, "timed out") != null) return error.SkipZigTest;
+    // The upstream itself answered (a fake key: 401 authentication_error),
+    // not the gateway's TLS failure.
+    try testing.expect(std.mem.indexOf(u8, r, "TLS handshake") == null);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 401 "));
+    try testing.expect(std.mem.indexOf(u8, r, "pelican gateway") == null);
+}
