@@ -1237,3 +1237,28 @@ test "f-reload live root: applyHostLive enables a missing controller in the pare
     try expectFile(t.base, "cpu.max", "max 100000");
     try expectFile(t.base, "pids.max", "max");
 }
+
+test "f-reload live root: setup enables cpu/pids in the parent when the host limits need them" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    if (std.testing.environ.getPosix("PELICAN_C2_ROOTLESS") != null) return error.SkipZigTest;
+    if (std.testing.environ.getPosix("PELICAN_C2_EXPECT_UNAVAILABLE") != null) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ob: [128]u8 = undefined;
+    const outer_leaf = try std.fmt.bufPrint(&ob, "pelican-test-f-reload-s{d}", .{linux.getpid()});
+    const mfd = try cg.openMount(mount);
+    defer cg.fs.close(mfd);
+    if (!(cg.fs.mkdirAt(mfd, outer_leaf) catch return error.SkipZigTest)) return error.SkipZigTest;
+    defer cg.fs.rmdirAt(mfd, outer_leaf) catch {};
+    const base_path = try std.fmt.allocPrint(a, mount ++ "/{s}/base", .{outer_leaf});
+    var b = switch (cg.probe(a, .{ .root_path = base_path, .mode = .root })) {
+        .available => |x| x,
+        .unavailable => return error.SkipZigTest,
+    };
+    var t = try cg.setup(a, b, .{ .cpu = 1.0, .pids_max = 77 });
+    b.deinit();
+    defer cleanupTree(&t);
+    try expectFile(t.base, "cpu.max", "100000 100000");
+    try expectFile(t.base, "pids.max", "77");
+}

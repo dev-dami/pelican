@@ -780,6 +780,9 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     var src_fd: i32 = undefined;
     if (base.mode == .root) {
         base_fd = try claimBase(parent_fd, base.leaf());
+        // A controller the host limits need but the parent has not enabled
+        // for its children: enable it there when the parent offers it.
+        enableForBase(parent_fd, base_fd, host);
         // Refuse before changing anything if the host limits cannot be applied.
         try checkControllers(readEnabled(base_fd), host);
         src_fd = base_fd;
@@ -818,6 +821,21 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
     try verifyView(t.runtime);
     try setHostLimits(t, host);
     return t;
+}
+
+/// Root mode: enable memory/cpu/pids in the parent's subtree_control when
+/// `host` needs them on the base, the base lacks them and the parent
+/// offers them. Best effort: `checkControllers` decides afterwards.
+fn enableForBase(parent_fd: i32, base_fd: i32, host: Limits) void {
+    var cb: [512]u8 = undefined;
+    const offered = offeredControllers(fs.read(parent_fd, "cgroup.controllers", &cb) catch return);
+    const mem = host.memory_max != null or host.memory_high != null or host.memory_low != null or host.swap_max != null;
+    if (mem and offered.memory and !fs.exists(base_fd, "memory.max"))
+        fs.write(parent_fd, "cgroup.subtree_control", "+memory") catch {};
+    if ((host.cpu != null or host.cpu_weight != null) and offered.cpu and !fs.exists(base_fd, "cpu.max"))
+        fs.write(parent_fd, "cgroup.subtree_control", "+cpu") catch {};
+    if (host.pids_max != null and offered.pids and !fs.exists(base_fd, "pids.max"))
+        fs.write(parent_fd, "cgroup.subtree_control", "+pids") catch {};
 }
 
 /// Take the tree lock: an exclusive, non-blocking flock on a fresh open
