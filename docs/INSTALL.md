@@ -344,6 +344,14 @@ Pelican picks the strongest isolation the host allows when the daemon starts.
 | `light` | rootless where user namespaces are restricted (Ubuntu 24.04 by default) | user (unmapped), pid, net, ipc and uts namespaces; no private filesystem view, so Landlock pins the workspace; network `deny`: own net namespace plus Landlock TCP bind/connect denial (ABI 4+), network `allow`: host net namespace (host 127.0.0.1 services included) with TCP left alone; seccomp (also blocks creating unix sockets, which Landlock does not cover); `no_new_privs`; rlimits; cgroup limits if delegated |
 | `limits_only` | no usable namespaces | resource limits only. **This is not a security boundary.** Instances can see and touch everything the daemon's user can. |
 
+**Kernel limits.** As root, every full-rung instance's user namespace is
+owned by `security.sandbox_user`, so the kernel's per-user counts (inotify
+instances and watches, nested user namespaces) are charged to that user,
+never to host root. All instances share that user's budget: with many
+file-watching agents, raise `fs.inotify.max_user_instances` (default 128)
+and `fs.inotify.max_user_watches` on the host. Each instance may nest at
+most 64 user namespaces.
+
 **Network.** With `security.network = "deny"` (the default) an instance
 gets its own empty net namespace. With `network = "allow"`, the `full` and
 `light` rungs share the host net namespace, so an instance can reach host
