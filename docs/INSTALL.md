@@ -199,7 +199,7 @@ file the daemon reads and exits 1.
 | `instance.pids_max`, `instance.swap_max` | written at once to every running instance, and used for new ones |
 | `instance.memory_*`, `instance.cpu_weight`, `instance.storage_max`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value |
 | `[actions]`, `[hibernation]` | at once |
-| `runtime.data_dir`, `runtime.max_instances`, `host.storage`, `security.sandbox_user`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
+| `runtime.data_dir`, `runtime.max_instances`, `host.storage`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
 
 ### cgroup delegation
 

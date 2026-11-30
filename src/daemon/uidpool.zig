@@ -58,6 +58,9 @@ pub fn alloc(r: Range, held: []const Ids) ?Ids {
     return null;
 }
 
+/// The refusal when every instance slot is held: start, count, holders.
+pub const full_fmt = "no free instance uid in range {d}:{d} ({d} instances hold them); widen security.uid_range";
+
 /// `name:start:count` in an /etc/subuid or /etc/subgid text.
 pub fn subidEntry(text: []const u8, name: []const u8) ?struct { start: u32, count: u32 } {
     var lines = std.mem.splitScalar(u8, text, '\n');
