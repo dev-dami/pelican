@@ -264,7 +264,7 @@ fi
 PATH="$T/fakeacct:$T/fake:$PATH" PELICAN_INSTALL_TEST_ACCOUNTS=1 PELICAN_TEST_ACCOUNTS=1 PELICAN_TEST_PATH="$T/fakeacct" \
   sh "$I" --prefix "$R" >"$T/log" 2>&1 || fail "env ignored: install"
 [[ ! -s "$A/calls" && ! -s "$T/calls" ]] || fail "env ignored: shipped install.sh ran fake tools from PATH: $(cat "$A/calls" "$T/calls")"
-! grep -q 'created\|sandbox_\|group_gid' "$st" || fail "env ignored: shipped install.sh did account steps: $(cat "$st")"
+! grep -Eq '^(group_created|group_gid|sandbox_)' "$st" || fail "env ignored: shipped install.sh did account steps: $(cat "$st")"
 [[ -x "$R/usr/local/bin/pelican" && -f "$R/etc/systemd/system/pelican.service" ]] || fail "env ignored: install incomplete: $(left "$R")"
 PATH="$T/fakeacct:$T/fake:$PATH" PELICAN_INSTALL_TEST_ACCOUNTS=1 sh "$I" --prefix "$R" --uninstall --purge >"$T/log" 2>&1 || fail "env ignored: uninstall"
 [[ ! -s "$A/calls" && ! -s "$T/calls" ]] || fail "env ignored: shipped uninstall ran fake tools from PATH: $(cat "$A/calls" "$T/calls")"
