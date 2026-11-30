@@ -180,14 +180,6 @@ pub const Proxy = struct {
         return n;
     }
 
-    fn stopping(p: *Proxy) bool {
-        var v: u64 = 0;
-        // Non-blocking read would consume it; peek with poll instead.
-        _ = &v;
-        var pfd = [1]linux.pollfd{.{ .fd = p.stop_fd, .events = linux.POLL.IN, .revents = 0 }};
-        return linux.poll(&pfd, 1, 0) == 1;
-    }
-
     fn reap(p: *Proxy) void {
         for (p.slots) |*s| if (s.thread) |t| if (s.done.load(.acquire)) {
             t.join();
