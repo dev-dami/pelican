@@ -162,7 +162,8 @@ function sampleStatus() {
     failed: turns.filter((r) => r.rc !== 0 || r.ok === false).map((r) => ({ name: r.name, k: r.k, rc: r.rc, err: r.err.slice(-300) })),
     ...S, idle_busy_n: S.idle_busy.length, idle_busy: S.idle_busy.slice(0, 10), status_last: S.status[S.status.length - 1] || null,
     limit_max: Math.max(0, ...S.status.map((s) => s.limit)), limit_min: Math.min(...S.status.map((s) => s.limit).concat([1e9])),
-    status_live_over_limit: S.status.filter((s) => s.live > s.limit).length };
+    status_live_over_limit: S.status.filter((s) => s.live > s.limit).length,
+    status_n: S.status.length, gate_held: S.status.filter((s) => /^held/.test(s.gate || '')).length };
   delete summary.status;
   fs.writeFileSync(process.env.OUT, JSON.stringify(summary));
   fs.writeFileSync(process.env.OUT + '.status', JSON.stringify(S.status));
