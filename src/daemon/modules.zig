@@ -139,6 +139,10 @@ pub const Modules = struct {
     /// session blob so a resume after a daemon restart relaunches it.
     specs: std.StringHashMapUnmanaged(LaunchSpec) = .empty,
     owners: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Host uid/gid each instance's launch record says it runs as (root:
+    /// the sandbox user). No entry: a record from before the sandbox
+    /// mapping, never re-adopted after a crash.
+    host_ids: std.StringHashMapUnmanaged(HostIds) = .empty,
     /// Instance cgroup generation (bumped per creation) and the last
     /// memory.events oom_kill read before its removal (governor).
     cg_info: std.StringHashMapUnmanaged(CgInfo) = .empty,
@@ -335,6 +339,7 @@ pub const Modules = struct {
         self.st.close();
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
+        self.host_ids.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.limit_fails.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
@@ -623,8 +628,55 @@ pub const Modules = struct {
     /// (durable: the store fsyncs the checkpoint).
     fn persistSpec(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec, owner: u32) !void {
         if (self.fail_persist) return error.InjectedFailure;
-        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner }, .{});
+        const ids = self.launchIdentity();
+        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid }, .{});
         _ = try self.st.checkpoint(name, blob, null);
+        const ia = try self.instAlloc(name);
+        if (!self.host_ids.contains(name)) try self.host_ids.put(self.gpa, try ia.dupe(u8, name), ids) else self.host_ids.getPtr(name).?.* = ids;
+    }
+
+    /// The host uid/gid this daemon's launches run as: rootless, its own;
+    /// root, the sandbox user (full and light); limits_only as root, 0.
+    fn launchIdentity(self: *Modules) HostIds {
+        const euid = linux.geteuid();
+        if (euid != 0) return .{ .uid = euid, .gid = linux.getegid() };
+        if (self.rung) |r| if (r != .limits_only) if (self.sandbox) |sb| return .{ .uid = sb.uid, .gid = sb.gid };
+        return .{ .uid = 0, .gid = 0 };
+    }
+
+    /// Root crash recovery: re-adopt `id` only if its launch record names a
+    /// nonzero host uid/gid and every process in its cgroup runs as exactly
+    /// that, with no supplementary group. A legacy record (before the
+    /// sandbox mapping) or a process we cannot read is refused.
+    fn verifyAdoptable(self: *Modules, id: []const u8, g: cgroup.Group) !void {
+        const want = self.host_ids.get(id) orelse {
+            self.say("restart: {s}: launch record has no host identity (launched before the sandbox mapping, may run as host root)", .{id});
+            return error.LegacyLaunchRecord;
+        };
+        if (want.uid == 0 or want.gid == 0) {
+            self.say("restart: {s}: launch record says it runs as host uid {d} gid {d}", .{ id, want.uid, want.gid });
+            return error.RunsAsHostRoot;
+        }
+        const buf = try self.gpa.alloc(linux.pid_t, 8192);
+        defer self.gpa.free(buf);
+        const pids = cgroup.procs(g, buf) catch return error.IdentityUnverifiable;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        for (pids) |pid| {
+            _ = ar.reset(.retain_capacity);
+            const path = try std.fmt.allocPrint(ar.allocator(), "/proc/{d}/status", .{pid});
+            const text = std.Io.Dir.cwd().readFileAlloc(self.io, path, ar.allocator(), .limited(16384)) catch |e| switch (e) {
+                error.FileNotFound => continue, // exited meanwhile
+                else => {
+                    self.say("restart: {s}: cannot read {s}: {s}", .{ id, path, @errorName(e) });
+                    return error.IdentityUnverifiable;
+                },
+            };
+            if (!statusIdsMatch(text, want)) {
+                self.say("restart: {s}: pid {d} does not run as host uid {d} gid {d} without groups", .{ id, pid, want.uid, want.gid });
+                return error.IdentityMismatch;
+            }
+        }
     }
 
     /// Load every instance's persisted launch spec and owner (restart).
@@ -643,6 +695,7 @@ pub const Modules = struct {
             const key = ia.dupe(u8, id) catch continue;
             if (d.spec.argv.len > 0) self.specs.put(self.gpa, key, d.spec) catch {};
             if (d.owner) |o| self.owners.put(self.gpa, key, o) catch {};
+            if (d.host) |h| self.host_ids.put(self.gpa, key, h) catch {};
         }
     }
 
@@ -664,6 +717,7 @@ pub const Modules = struct {
     fn adopt(self: *Modules, id: []const u8, g: cgroup.Group) !void {
         const meta = try self.st.get(id);
         if (!(cgroup.isPopulated(g) catch false)) return error.Empty;
+        if (linux.geteuid() == 0) try self.verifyAdoptable(id, g);
         try self.trackGroup(id, g);
         const ia = try self.instAlloc(id);
         try self.adopted.put(self.gpa, try ia.dupe(u8, id), {});
@@ -674,6 +728,7 @@ pub const Modules = struct {
     fn dropRuntimeMaps(self: *Modules) void {
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
+        self.host_ids.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
@@ -2408,17 +2463,49 @@ const SpecJson = struct {
     env: []const []const u8 = &.{},
     cwd: []const u8 = "/workspace",
     owner: ?u32 = null,
+    /// Host uid/gid the instance runs as (absent in records from before
+    /// the sandbox mapping).
+    host_uid: ?u32 = null,
+    host_gid: ?u32 = null,
 };
 
+const HostIds = struct { uid: u32, gid: u32 };
+
+/// /proc/<pid>/status: real, effective, saved and fs uid and gid all equal
+/// `want`, and no supplementary group.
+pub fn statusIdsMatch(text: []const u8, want: HostIds) bool {
+    var uid_ok = false;
+    var gid_ok = false;
+    var groups_ok = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const Want = struct { key: []const u8, id: u32, ok: *bool };
+        for ([_]Want{ .{ .key = "Uid:", .id = want.uid, .ok = &uid_ok }, .{ .key = "Gid:", .id = want.gid, .ok = &gid_ok } }) |w| {
+            if (!std.mem.startsWith(u8, line, w.key)) continue;
+            var it = std.mem.tokenizeAny(u8, line[w.key.len..], " \t");
+            var n: usize = 0;
+            var all = true;
+            while (it.next()) |f| : (n += 1) {
+                const v = std.fmt.parseInt(u32, f, 10) catch return false;
+                if (v != w.id) all = false;
+            }
+            w.ok.* = all and n == 4;
+        }
+        if (std.mem.startsWith(u8, line, "Groups:")) groups_ok = std.mem.trim(u8, line["Groups:".len..], " \t").len == 0;
+    }
+    return uid_ok and gid_ok and groups_ok;
+}
+
 /// Parse a persisted launch spec into `a`; null if the blob is not one.
-pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32 } {
+pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32, host: ?HostIds = null } {
     if (blob.len == 0) return null;
     const v = std.json.parseFromSliceLeaky(SpecJson, a, blob, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
     if (v.pelican_launch != 1) return null;
     for (v.argv) |x| if (std.mem.indexOfScalar(u8, x, 0) != null) return null;
     for (v.env) |x| if (std.mem.indexOfScalar(u8, x, '=') == null or std.mem.indexOfScalar(u8, x, 0) != null) return null;
     if (v.cwd.len == 0 or v.cwd[0] != '/') return null;
-    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner };
+    const host: ?HostIds = if (v.host_uid != null and v.host_gid != null) .{ .uid = v.host_uid.?, .gid = v.host_gid.? } else null;
+    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host };
 }
 
 fn dupeArgv(a: std.mem.Allocator, argv: []const []const u8) ![]const []const u8 {
@@ -3334,6 +3421,28 @@ test "i2: launch spec and owner persist across a restart; running instances not 
     try std.testing.expect(decodeSpec(a, "{\"argv\":[\"x\"]}") == null);
     try std.testing.expect(decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"env\":[\"NOEQ\"]}") == null);
     try std.testing.expect(decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"cwd\":\"rel\"}") == null);
+    // The record carries the host identity the instance runs as.
+    try std.testing.expectEqual(HostIds{ .uid = linux.geteuid(), .gid = linux.getegid() }, m.host_ids.get("job").?);
+}
+
+test "restart: re-adoption needs a launch record with a nonzero host identity that every process matches" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // Legacy record (before the sandbox mapping): no host identity.
+    const legacy = decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"]}").?;
+    try std.testing.expect(legacy.host == null);
+    const cur = decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"host_uid\":998,\"host_gid\":997}").?;
+    try std.testing.expectEqual(HostIds{ .uid = 998, .gid = 997 }, cur.host.?);
+    const sb: HostIds = .{ .uid = 998, .gid = 997 };
+    const good = "Name:\tsh\nUid:\t998\t998\t998\t998\nGid:\t997\t997\t997\t997\nGroups:\t\n";
+    try std.testing.expect(statusIdsMatch(good, sb));
+    // A pre-fix instance: host uid 0 (and the socket group).
+    try std.testing.expect(!statusIdsMatch("Uid:\t0\t0\t0\t0\nGid:\t988\t988\t988\t988\nGroups:\t\n", sb));
+    try std.testing.expect(!statusIdsMatch("Uid:\t998\t0\t998\t998\nGid:\t997\t997\t997\t997\nGroups:\t\n", sb));
+    try std.testing.expect(!statusIdsMatch("Uid:\t998\t998\t998\t998\nGid:\t997\t997\t997\t997\nGroups:\t988 \n", sb));
+    try std.testing.expect(!statusIdsMatch("Uid:\t998\t998\t998\t998\nGid:\t997\t997\t997\t997\n", sb));
+    try std.testing.expect(!statusIdsMatch("", sb));
 }
 
 test "i2: a spawn whose launch spec cannot be persisted is rolled back" {

@@ -426,6 +426,36 @@ out="$(P exec w1 -- cat note.txt 2>&1)"
 if [[ $l_ok -eq 1 ]]; then ok "hibernate, daemon restart, resume: program running again, workspace intact"
 else notok "hibernate, daemon restart, resume: program running again, workspace intact;$l_why"; diag "$(tail -n 8 "$logf")"; fi
 
+# --- k2. root: a crashed daemon's instance with a host-root process is not -------
+# re-adopted. Stand-in for a pre-fix (uid_map "0 0 1") instance: a host uid 0
+# process put into w1's cgroup while the daemon is down. The restart must
+# kill the instance and mark it hibernated before serving, then a resume
+# relaunches it sandboxed.
+if [[ $is_root -eq 1 ]]; then
+  k2_ok=1 k2_why=""
+  mark2="i1legacy-$$-$RANDOM"
+  kill -KILL "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+  if [[ -d "$cg/i-w1" ]]; then
+    bash -c 'echo $$ > "$1/cgroup.procs"; exec -a "$2" sleep 300' _ "$cg/i-w1" "sleep-$mark2" &
+    sleep 0.3
+    pgrep -f "sleep-$mark2" >/dev/null || { k2_ok=0; k2_why+=" fake-legacy-not-started"; }
+  else
+    k2_ok=0; k2_why+=" no-cgroup-i-w1"
+  fi
+  start_daemon
+  [[ $up -eq 1 ]] || { k2_ok=0; k2_why+=" restart"; }
+  grep -q "restart: w1: pid [0-9]* does not run as host uid" "$logf" || { k2_ok=0; k2_why+=" no-reason-logged"; }
+  grep -q "re-adopt w1: IdentityMismatch; killing it" "$logf" || { k2_ok=0; k2_why+=" not-killed"; }
+  for _ in $(seq 50); do pgrep -f "sleep-$mark2|$mark" >/dev/null || break; sleep 0.1; done
+  pgrep -f "sleep-$mark2" >/dev/null && { k2_ok=0; k2_why+=" host-root-process-survived"; pkill -KILL -f "sleep-$mark2"; }
+  pgrep -f "$mark" >/dev/null && { k2_ok=0; k2_why+=" w1-survived"; }
+  P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(evicted|hibernated)' || { k2_ok=0; k2_why+=" w1-not-hibernated"; }
+  P resume w1 >/dev/null 2>&1 || { k2_ok=0; k2_why+=" resume"; }
+  [[ "$(P exec w1 -- cat note.txt 2>&1)" == keep ]] || { k2_ok=0; k2_why+=" relaunch"; }
+  if [[ $k2_ok -eq 1 ]]; then ok "crash with a host-root process in w1: not re-adopted, killed, hibernated, resumed sandboxed"
+  else notok "crash with a host-root process in w1 is not re-adopted;$k2_why"; diag "$(tail -n 8 "$logf")"; fi
+fi
+
 # --- m. idle eviction follows the workload, not API calls -----------------------
 # idle_timeout 3s: a busy loop (no API calls) survives 10 s; a sleeping
 # instance is hibernated as idle.
