@@ -96,6 +96,10 @@ pub const code = struct {
     /// config.reload loaded a valid config but some changed settings are
     /// not live (the message lists each and why); the rest are applied.
     pub const not_applied = "not_applied";
+    /// config.reload loaded a valid config and nothing failed, but some
+    /// settings are pending (a governor shrink waiting for usage to drop,
+    /// running instances on the old launch policy, a needed restart).
+    pub const apply_pending = "apply_pending";
 };
 
 /// Lifecycle event names the daemon publishes as `<instance>.<verb>`.

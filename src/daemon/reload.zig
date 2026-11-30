@@ -1,38 +1,48 @@
-//! What a config reload could not make live, and how it is reported.
+//! What is configured but not live, and how a config reload reports it.
 //!
-//! A reload swaps in a valid config and applies what can change live
-//! (modules.zig `reload`). Every setting it could not apply becomes an
-//! `Item`: the config key and why. Items whose value changed in this reload
-//! make the reload fail with `protocol.code.not_applied`; items that were
-//! already not live before (unchanged) are kept as standing drift, shown by
-//! `pelican status` and mentioned in the reload's note. "config reloaded" is
-//! reported only when nothing that changed is missing.
+//! modules.zig computes the drift from the live state (cgroup files, the
+//! governor, which instances run under which launch policy) every time it
+//! is asked: a setting leaves the drift only when it is actually live. Each
+//! entry is an `Item` of one `Kind`:
+//!  - failed: should be live and is not (a write failed, a controller is
+//!    not enabled). A reload with any failed item fails (`not_applied`), so
+//!    a retry re-attempts it.
+//!  - pending: will become live by itself or needs a restart (the governor
+//!    lowers memory.max once usage fits, running instances keep their launch
+//!    policy until relaunched, restart-only settings). A reload with a
+//!    pending item and no failed one returns `apply_pending`.
+//!  - unenforced: this host or build cannot enforce it at all (no cgroup
+//!    tree, no swap accounting, no bandwidth limiter). It fails a reload only
+//!    when that reload changed its value; otherwise it is listed in the note.
+//! `config reloaded` is reported only with no failed or pending item.
 const std = @import("std");
 const config = @import("../config/root.zig");
+
+pub const Kind = enum { failed, pending, unenforced };
 
 pub const Item = struct {
     /// Config key, e.g. "host.cpu".
     key: []const u8,
     /// Why it is not live.
     reason: []const u8,
-    /// Its value changed in the reload that found it.
-    changed: bool,
+    kind: Kind,
+    /// Its value changed in the reload being reported.
+    changed: bool = false,
 };
 
-/// Settings read once at daemon start: a reload records them as "needs a
-/// daemon restart" until the running daemon is restarted. Hashes of their
-/// values at startup (captured before the first reload swaps the config).
-pub const Boot = struct {
-    captured: bool = false,
-    h: [restart_keys.len]u64 = @splat(0),
+pub const Outcome = enum { ok, pending, failed };
 
-    pub fn of(c: *const config.Config) Boot {
-        var b: Boot = .{ .captured = true };
-        inline for (restart_keys, 0..) |_, i| b.h[i] = restartHash(c, i);
-        return b;
-    }
-};
+pub fn outcome(items: []const Item) Outcome {
+    var pend = false;
+    for (items) |it| switch (it.kind) {
+        .failed => return .failed,
+        .unenforced => if (it.changed) return .failed,
+        .pending => pend = true,
+    };
+    return if (pend) .pending else .ok;
+}
 
+/// Settings read once at daemon start.
 pub const restart_keys = [_][]const u8{
     "runtime.data_dir",
     "runtime.max_instances",
@@ -41,83 +51,163 @@ pub const restart_keys = [_][]const u8{
     "security.socket_group",
 };
 
-fn restartHash(c: *const config.Config, comptime i: usize) u64 {
+/// Settings an instance takes when it is launched (security) or spawned
+/// (its size and weight, stored with it): running instances keep the old
+/// value.
+pub const launch_keys = [_][]const u8{
+    "security.network",
+    "security.privileged",
+    "security.allow_host_exec",
+    "instance.memory_default",
+    "instance.memory_min",
+    "instance.memory_max",
+    "instance.memory_elastic",
+    "instance.cpu_weight",
+    "instance.storage_max",
+};
+
+/// Hashes of the restart-only values at startup (captured before the first
+/// reload swaps the config).
+pub const Boot = struct {
+    captured: bool = false,
+    h: [restart_keys.len]u64 = @splat(0),
+
+    pub fn of(c: *const config.Config) Boot {
+        var b: Boot = .{ .captured = true };
+        inline for (restart_keys, 0..) |k, i| b.h[i] = keyHash(c, k);
+        return b;
+    }
+};
+
+/// Hash of the value of `key` (any key below) in `c`.
+pub fn keyHash(c: *const config.Config, comptime key: []const u8) u64 {
+    const dot = comptime std.mem.indexOfScalar(u8, key, '.').?;
+    const v = @field(@field(c.*, key[0..dot]), key[dot + 1 ..]);
     var h = std.hash.Wyhash.init(0);
-    switch (i) {
-        0 => h.update(c.runtime.data_dir),
-        1 => h.update(std.mem.asBytes(&c.runtime.max_instances)),
-        2 => h.update(std.mem.asBytes(&c.host.storage)),
-        3 => h.update(c.security.sandbox_user),
-        4 => if (c.security.socket_group) |g| {
+    switch (@typeInfo(@TypeOf(v))) {
+        .optional => if (v) |x| {
             h.update("1");
-            h.update(g);
+            h.update(x);
         } else h.update("0"),
-        else => @compileError("restart key index"),
+        .pointer => h.update(v),
+        else => h.update(std.mem.asBytes(&v)),
     }
     return h.final();
 }
 
-/// Restart-only settings of `new` that differ from what the daemon started
-/// with. `changed` = they also differ from `old` (this reload changed them).
-pub fn restartItems(arena: std.mem.Allocator, boot: Boot, old: *const config.Config, new: *const config.Config) error{OutOfMemory}![]Item {
+/// Restart-only settings of `cur` that differ from what the daemon started
+/// with: pending until a restart. `changed` = they differ from `old`.
+pub fn restartItems(arena: std.mem.Allocator, boot: Boot, old: *const config.Config, cur: *const config.Config) error{OutOfMemory}![]Item {
     var out: std.ArrayList(Item) = .empty;
     inline for (restart_keys, 0..) |k, i| {
-        const nh = restartHash(new, i);
+        const nh = keyHash(cur, k);
         if (nh != boot.h[i]) try out.append(arena, .{
             .key = k,
             .reason = if (comptime std.mem.eql(u8, k, "security.socket_group"))
                 "needs a daemon restart (the socket keeps its mode and group until then)"
             else
                 "needs a daemon restart (read once at startup)",
-            .changed = nh != restartHash(old, i),
+            .kind = .pending,
+            .changed = nh != keyHash(old, k),
         });
     }
     return out.items;
 }
 
-/// Did `key` (one of the live-applied keys) change between the configs?
-pub fn liveChanged(old: *const config.Config, new: *const config.Config, key: []const u8) bool {
-    const eq = std.mem.eql;
-    if (eq(u8, key, "host.cpu")) return old.host.cpu != new.host.cpu;
-    if (eq(u8, key, "host.pids_max")) return old.host.pids_max != new.host.pids_max;
-    if (eq(u8, key, "host.swap")) return old.host.swap != new.host.swap;
-    if (eq(u8, key, "instance.pids_max")) return old.instance.pids_max != new.instance.pids_max;
-    if (eq(u8, key, "instance.swap_max")) return old.instance.swap_max != new.instance.swap_max;
+/// Keys a reload compares between the old and new config to set `changed`.
+pub const tracked_keys = [_][]const u8{
+    "host.cpu", "host.pids_max", "host.swap", "host.memory", "host.network_bandwidth",
+    "instance.pids_max", "instance.swap_max",
+} ++ launch_keys ++ restart_keys;
+
+/// Did `key` change between the configs? Unknown keys count as changed.
+pub fn keyChanged(old: *const config.Config, new: *const config.Config, key: []const u8) bool {
+    inline for (tracked_keys) |k| if (std.mem.eql(u8, k, key)) return keyHash(old, k) != keyHash(new, k);
     return true;
 }
 
-pub fn anyChanged(items: []const Item) bool {
-    for (items) |it| if (it.changed) return true;
+/// Which tracked keys changed (index = `tracked_keys`), computed before
+/// the old config is freed.
+pub const Changed = [tracked_keys.len]bool;
+
+pub fn changedSet(old: *const config.Config, new: *const config.Config) Changed {
+    var ch: Changed = undefined;
+    inline for (tracked_keys, 0..) |k, i| ch[i] = keyHash(old, k) != keyHash(new, k);
+    return ch;
+}
+
+pub fn wasChanged(ch: *const Changed, key: []const u8) bool {
+    inline for (tracked_keys, 0..) |k, i| if (std.mem.eql(u8, k, key)) return ch[i];
     return false;
 }
 
-/// The not_applied error message: every item, changed ones first.
+/// Set `changed` on every item from `ch`.
+pub fn mark(items: []Item, ch: *const Changed) void {
+    for (items) |*it| it.changed = wasChanged(ch, it.key);
+}
+
+fn writeItems(o: *std.Io.Writer, items: []const Item, kinds: []const Kind, sep: []const u8) !void {
+    for (kinds) |k| for (items) |it| if (it.kind == k)
+        try o.print("{s}{s}: {s}{s}", .{ sep, it.key, it.reason, if (k == .unenforced and !it.changed) " (unchanged by this reload)" else "" });
+}
+
+/// The not_applied / apply_pending error message.
 pub fn failMessage(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]const u8 {
     var w: std.Io.Writer.Allocating = .init(arena);
     const o = &w.writer;
-    o.writeAll("config loaded, but these settings are not live:") catch return error.OutOfMemory;
-    for ([_]bool{ true, false }) |pass| for (items) |it| if (it.changed == pass)
-        o.print("\n  {s}: {s}{s}", .{ it.key, it.reason, if (pass) "" else " (unchanged by this reload)" }) catch return error.OutOfMemory;
-    o.writeAll("\nevery other setting is live; `pelican status` lists what is not") catch return error.OutOfMemory;
+    const failed = outcome(items) == .failed;
+    (blk: {
+        if (failed) {
+            o.writeAll("config loaded, but these settings are not live:") catch |e| break :blk e;
+            writeItems(o, items, &.{ .failed, .unenforced }, "\n  ") catch |e| break :blk e;
+            var any_pending = false;
+            for (items) |it| any_pending = any_pending or it.kind == .pending;
+            if (any_pending) {
+                o.writeAll("\npending:") catch |e| break :blk e;
+                writeItems(o, items, &.{.pending}, "\n  ") catch |e| break :blk e;
+            }
+        } else {
+            o.writeAll("config loaded; these settings are pending, not live yet:") catch |e| break :blk e;
+            writeItems(o, items, &.{.pending}, "\n  ") catch |e| break :blk e;
+            writeItems(o, items, &.{.unenforced}, "\n  ") catch |e| break :blk e;
+        }
+        o.writeAll("\nevery other setting is live; `pelican status` lists what is not") catch |e| break :blk e;
+    }) catch return error.OutOfMemory;
     return w.written();
 }
 
-/// The success note for standing drift ("" when there is none).
+/// The success note (only unenforced, unchanged items can remain).
 pub fn standingNote(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]const u8 {
     if (items.len == 0) return "";
     var w: std.Io.Writer.Allocating = .init(arena);
     const o = &w.writer;
-    o.writeAll("still not live (unchanged by this reload):") catch return error.OutOfMemory;
+    o.writeAll("not enforced on this host (unchanged by this reload):") catch return error.OutOfMemory;
     for (items, 0..) |it, i| o.print("{s} {s}: {s}", .{ if (i > 0) ";" else "", it.key, it.reason }) catch return error.OutOfMemory;
     return w.written();
 }
 
-/// The recorded drift (what is configured but not live), owned here.
-pub const Drift = struct {
+/// drift.json: {"items":[{"key","kind","reason"}]}.
+pub fn driftJson(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]const u8 {
+    var w: std.Io.Writer.Allocating = .init(arena);
+    const o = &w.writer;
+    (blk: {
+        o.writeAll("{\"items\":[") catch |e| break :blk e;
+        for (items, 0..) |it, i| {
+            if (i > 0) o.writeByte(',') catch |e| break :blk e;
+            o.print("{{\"key\":{f},\"kind\":\"{s}\",\"reason\":{f}}}", .{ std.json.fmt(it.key, .{}), @tagName(it.kind), std.json.fmt(it.reason, .{}) }) catch |e| break :blk e;
+        }
+        o.writeAll("]}\n") catch |e| break :blk e;
+    }) catch return error.OutOfMemory;
+    return w.written();
+}
+
+/// Reasons the last reload's writes gave (host cpu/pids/swap, instance
+/// caps), by key: drift uses them while that key is still not live.
+pub const Reasons = struct {
     arena: ?std.heap.ArenaAllocator = null,
     items: []const Item = &.{},
 
-    pub fn set(d: *Drift, gpa: std.mem.Allocator, items: []const Item) void {
+    pub fn set(d: *Reasons, gpa: std.mem.Allocator, items: []const Item) void {
         d.deinit();
         if (items.len == 0) return;
         var ar = std.heap.ArenaAllocator.init(gpa);
@@ -129,13 +219,18 @@ pub const Drift = struct {
         for (items, copy) |it, *c| c.* = .{
             .key = a.dupe(u8, it.key) catch "?",
             .reason = a.dupe(u8, it.reason) catch "?",
-            .changed = it.changed,
+            .kind = it.kind,
         };
         d.arena = ar;
         d.items = copy;
     }
 
-    pub fn deinit(d: *Drift) void {
+    pub fn get(d: *const Reasons, key: []const u8) ?[]const u8 {
+        for (d.items) |it| if (std.mem.eql(u8, it.key, key)) return it.reason;
+        return null;
+    }
+
+    pub fn deinit(d: *Reasons) void {
         if (d.arena) |*ar| ar.deinit();
         d.* = .{};
     }
@@ -143,7 +238,7 @@ pub const Drift = struct {
 
 const t = std.testing;
 
-test "f-reload: restart-only settings are named against the startup values" {
+test "f-reload: restart-only settings are pending against the startup values" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -151,55 +246,63 @@ test "f-reload: restart-only settings are named against the startup values" {
     const boot = Boot.of(&boot_cfg);
     var c1 = boot_cfg;
     c1.security.socket_group = "pelican";
-    // First reload changes socket_group: one changed item.
     const r1 = try restartItems(a, boot, &boot_cfg, &c1);
     try t.expectEqual(@as(usize, 1), r1.len);
     try t.expectEqualStrings("security.socket_group", r1[0].key);
-    try t.expect(r1[0].changed);
-    // A later reload that keeps it: still listed (needs restart), not changed.
+    try t.expect(r1[0].changed and r1[0].kind == .pending);
+    // Unchanged later: still pending (a restart is still needed).
     const r2 = try restartItems(a, boot, &c1, &c1);
-    try t.expectEqual(@as(usize, 1), r2.len);
     try t.expect(!r2[0].changed);
-    try t.expect(!anyChanged(r2));
-    // Back to the startup value: nothing to restart for.
+    try t.expectEqual(Outcome.pending, outcome(r2));
     try t.expectEqual(@as(usize, 0), (try restartItems(a, boot, &c1, &boot_cfg)).len);
 }
 
-test "f-reload: outcome text lists changed settings first and marks standing ones" {
+test "f-reload: outcome: failed beats pending; unenforced fails only when changed" {
+    const f = [_]Item{ .{ .key = "a", .reason = "", .kind = .pending }, .{ .key = "b", .reason = "", .kind = .failed } };
+    try t.expectEqual(Outcome.failed, outcome(&f));
+    try t.expectEqual(Outcome.pending, outcome(f[0..1]));
+    try t.expectEqual(Outcome.ok, outcome(&.{.{ .key = "u", .reason = "", .kind = .unenforced }}));
+    try t.expectEqual(Outcome.failed, outcome(&.{.{ .key = "u", .reason = "", .kind = .unenforced, .changed = true }}));
+    try t.expectEqual(Outcome.ok, outcome(&.{}));
+}
+
+test "f-reload: messages list failed first, pending after, never 'config reloaded'" {
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const items = [_]Item{
-        .{ .key = "host.swap", .reason = "no swap accounting", .changed = false },
-        .{ .key = "host.cpu", .reason = "cpu controller not delegated to /x", .changed = true },
+        .{ .key = "host.memory", .reason = "governor lowers it later", .kind = .pending },
+        .{ .key = "host.cpu", .reason = "cpu controller not enabled on /x", .kind = .failed },
     };
-    try t.expect(anyChanged(&items));
     const msg = try failMessage(a, &items);
-    const cpu_at = std.mem.indexOf(u8, msg, "host.cpu: cpu controller not delegated to /x").?;
-    const swap_at = std.mem.indexOf(u8, msg, "host.swap: no swap accounting (unchanged by this reload)").?;
-    try t.expect(cpu_at < swap_at);
+    try t.expect(std.mem.indexOf(u8, msg, "host.cpu: cpu controller not enabled on /x").? < std.mem.indexOf(u8, msg, "host.memory: governor").?);
     try t.expect(std.mem.indexOf(u8, msg, "config reloaded") == null);
+    const pend = try failMessage(a, items[0..1]);
+    try t.expect(std.mem.startsWith(u8, pend, "config loaded; these settings are pending"));
     try t.expectEqualStrings("", try standingNote(a, &.{}));
-    try t.expect(std.mem.indexOf(u8, try standingNote(a, items[0..1]), "host.swap: no swap accounting") != null);
 }
 
-test "f-reload: liveChanged compares the live-applied keys" {
+test "f-reload: keyChanged covers launch and host keys; drift JSON escapes" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
     const a: config.Config = .{};
     var b = a;
-    b.host.cpu = 1.5;
-    try t.expect(liveChanged(&a, &b, "host.cpu"));
-    try t.expect(!liveChanged(&a, &b, "host.pids_max"));
-    b.instance.pids_max = 10;
-    try t.expect(liveChanged(&a, &b, "instance.pids_max"));
+    b.security.network = .allow;
+    try t.expect(keyChanged(&a, &b, "security.network"));
+    try t.expect(!keyChanged(&a, &b, "host.cpu"));
+    b.host.pids_max = 9;
+    try t.expect(keyChanged(&a, &b, "host.pids_max"));
+    const j = try driftJson(ar.allocator(), &.{.{ .key = "host.cpu", .reason = "say \"hi\"", .kind = .failed }});
+    try t.expectEqualStrings("{\"items\":[{\"key\":\"host.cpu\",\"kind\":\"failed\",\"reason\":\"say \\\"hi\\\"\"}]}\n", j);
 }
 
-test "f-reload: Drift owns copies of its items" {
-    var d: Drift = .{};
+test "f-reload: Reasons owns copies" {
+    var d: Reasons = .{};
     defer d.deinit();
     var key = "host.cpu".*;
-    d.set(t.allocator, &.{.{ .key = &key, .reason = "r", .changed = true }});
+    d.set(t.allocator, &.{.{ .key = &key, .reason = "r", .kind = .failed }});
     key[0] = 'X';
-    try t.expectEqualStrings("host.cpu", d.items[0].key);
+    try t.expectEqualStrings("r", d.get("host.cpu").?);
     d.set(t.allocator, &.{});
-    try t.expectEqual(@as(usize, 0), d.items.len);
+    try t.expect(d.get("host.cpu") == null);
 }

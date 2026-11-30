@@ -7,6 +7,7 @@ const exit = @import("../ctx.zig").exit;
 const probe_mod = @import("probe.zig");
 const Probe = probe_mod.Probe;
 const Rung = probe_mod.Rung;
+const client = @import("../client/root.zig");
 
 pub const Status = enum {
     ok,
@@ -275,9 +276,52 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const p = try probe_mod.probeWith(arena, ctx.env);
-    const r = try buildReport(arena, p);
+    var r = try buildReport(arena, p);
+    r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
+}
+
+/// Append a "not live" (or "pending") warning per entry of a running
+/// daemon's `<run dir>/drift.json` (settings configured but not live; see
+/// daemon/reload.zig). No daemon or no file: `checks` unchanged.
+fn withDrift(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, checks: []const Check) ![]const Check {
+    const socks = client.socketCandidates(arena, env) catch return checks;
+    for (socks) |s| {
+        const dir = std.fs.path.dirname(s) orelse continue;
+        const path = try std.fs.path.join(arena, &.{ dir, "drift.json" });
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch continue;
+        return try driftChecks(arena, checks, text, path);
+    }
+    return checks;
+}
+
+fn driftChecks(arena: std.mem.Allocator, checks: []const Check, text: []const u8, path: []const u8) ![]const Check {
+    const Entry = struct { key: []const u8, kind: []const u8, reason: []const u8 };
+    const Doc = struct { items: []const Entry };
+    const doc = std.json.parseFromSliceLeaky(Doc, arena, text, .{ .ignore_unknown_fields = true }) catch
+        return try std.mem.concat(arena, Check, &.{ checks, &.{.{ .name = "config drift", .status = .warn, .detail = try std.fmt.allocPrint(arena, "{s} is not valid JSON", .{path}) }} });
+    var l: std.ArrayList(Check) = .empty;
+    try l.appendSlice(arena, checks);
+    for (doc.items) |it| try l.append(arena, .{
+        .name = if (std.mem.eql(u8, it.kind, "pending")) "pending" else "not live",
+        .status = .warn,
+        .detail = try std.fmt.allocPrint(arena, "{s}: {s}", .{ it.key, it.reason }),
+        .hint = "reported by the running daemon (pelican status lists the same)",
+    });
+    return l.items;
+}
+
+test "f-reload: doctor turns drift.json into not-live warnings" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const out = try driftChecks(a, &.{}, "{\"items\":[{\"key\":\"host.cpu\",\"kind\":\"failed\",\"reason\":\"not delegated\"},{\"key\":\"host.memory\",\"kind\":\"pending\",\"reason\":\"later\"}]}", "x");
+    try std.testing.expectEqual(@as(usize, 2), out.len);
+    try std.testing.expectEqualStrings("not live", out[0].name);
+    try std.testing.expectEqualStrings("host.cpu: not delegated", out[0].detail);
+    try std.testing.expectEqualStrings("pending", out[1].name);
+    try std.testing.expectEqual(@as(usize, 1), (try driftChecks(a, &.{}, "nope", "x")).len);
 }
 
 // ---------------------------------------------------------------- tests

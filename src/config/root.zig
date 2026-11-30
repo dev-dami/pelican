@@ -1160,14 +1160,9 @@ pub fn cmdSetWith(ctx: *Ctx, args: []const []const u8, reload: ?ReloadFn) anyerr
         try ctx.err.print("pelican: config set: saved {s}; not reloaded (--no-reload): run `pelican config reload` to apply it\n", .{path});
         return exit.ok;
     }
-    if (a.config != null) {
-        const daemon_path = resolvePath(arena, ctx.env, null) catch "";
-        if (!std.mem.eql(u8, daemon_path, path)) {
-            try ctx.err.print("pelican: config set: saved {s}; not reloaded: the daemon reads {s}. Run `pelican config reload` if it uses this file\n", .{ path, daemon_path });
-            return exit.ok;
-        }
-    }
-    return run(ctx, &.{});
+    // The reload asks the daemon which file it reads and reloads only
+    // when that is `path`.
+    return run(ctx, &.{path});
 }
 
 /// Report a safefile error. "written but not durable" is its own case: the
