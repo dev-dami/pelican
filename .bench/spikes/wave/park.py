@@ -42,6 +42,8 @@ if reclaim:
 rest = hold - (time.time() - t)
 if rest > 0: time.sleep(rest)
 r['parked'] = mem()
+if os.environ.get('PREFETCH') == '1':
+    r['prefetch'] = subprocess.run(['python3', f'{W}/prefetch.py', leaf], capture_output=True, text=True).stdout.strip(); r['prefetched'] = mem()
 s1 = st()
 t = time.time(); open(f'{leaf}/cgroup.freeze', 'w').write('0')
 while frozen(): time.sleep(0.0005)
