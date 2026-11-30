@@ -726,3 +726,80 @@ test "validName" {
     try std.testing.expect(!validName("../x"));
     try std.testing.expect(!validName("Upper"));
 }
+
+// ---------------------------------------------------------------- bind policy
+
+/// Host paths a `bind:` source may never be, lie under, or contain
+/// (ancestor): kernel/runtime trees and secrets. Binds exist to expose
+/// tool install dirs (claude's versions dir, codex's vendor dir, /usr).
+pub const bind_deny_trees = [_][]const u8{ "/proc", "/sys", "/dev", "/run", "/var/run", "/etc/ssh", "/etc/sudoers.d" };
+/// Files a source may not be or contain.
+pub const bind_deny_files = [_][]const u8{ "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/shadow-", "/etc/gshadow-" };
+/// Dirs a source may not be or contain, though their subdirs are fine
+/// (`/root/.local/share/claude/versions` yes, `/root` or `/home/u` no).
+pub const bind_deny_exact = [_][]const u8{ "/", "/root", "/home" };
+/// Path components that mark credential stores; a source containing one
+/// in its path is refused.
+pub const bind_deny_components = [_][]const u8{ ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".netrc", ".config", ".claude", ".codex" };
+
+fn under(p: []const u8, dir: []const u8) bool {
+    if (std.mem.eql(u8, dir, "/")) return p.len > 1;
+    return std.mem.startsWith(u8, p, dir) and p.len > dir.len and p[dir.len] == '/';
+}
+
+/// Why host path `real` (a realpath) may not be a bind source, or null.
+/// `deny_roots`: pelican's own config, data and run dirs (no equal, under
+/// or ancestor).
+pub fn bindSourceRefusal(real: []const u8, deny_roots: []const []const u8) ?[]const u8 {
+    if (real.len == 0 or real[0] != '/') return "not an absolute path";
+    for (bind_deny_exact) |d| if (std.mem.eql(u8, real, d)) return "a whole home or the root dir";
+    // /home/<user>: a whole home dir.
+    if (under(real, "/home") and std.mem.indexOfScalar(u8, real["/home/".len..], '/') == null) return "a whole home dir";
+    for (bind_deny_trees) |d| if (std.mem.eql(u8, real, d) or under(real, d) or under(d, real)) return "a kernel, runtime or secrets tree (or a dir containing one)";
+    for (bind_deny_files) |f| if (std.mem.eql(u8, real, f) or under(f, real)) return "a password/sudo file (or a dir containing one)";
+    for (deny_roots) |d| if (d.len > 0 and (std.mem.eql(u8, real, d) or under(real, d) or under(d, real))) return "pelican's own config, data or run dir (or a dir containing one)";
+    var it = std.mem.tokenizeScalar(u8, real, '/');
+    while (it.next()) |c| for (bind_deny_components) |bad| if (std.mem.eql(u8, c, bad)) return "a credential/config dir (.ssh, .config, .claude, ...)";
+    return null;
+}
+
+/// Walk the tree under open dir `dir` (never following links) and fail
+/// with `error.SocketFound` at the first unix socket, `error.TooBig` past
+/// `budget` entries or 32 levels. Fifos and devices count as sockets
+/// (nothing a read-only tool dir needs).
+pub fn noSocketsIn(dir: fsx.Fd, budget: *u64, depth: u32) !void {
+    if (depth > 32) return error.TooBig;
+    const rd = try fsx.reopenDir(dir);
+    defer fsx.close(rd);
+    var it = fsx.DirIter.init(rd);
+    while (try it.next()) |name| {
+        if (budget.* == 0) return error.TooBig;
+        budget.* -= 1;
+        const st = try fsx.lstatAt(rd, name);
+        switch (st.mode & std.os.linux.S.IFMT) {
+            std.os.linux.S.IFSOCK, std.os.linux.S.IFIFO, std.os.linux.S.IFCHR, std.os.linux.S.IFBLK => return error.SocketFound,
+            std.os.linux.S.IFDIR => {
+                var nb: [256]u8 = undefined;
+                const n = std.fmt.bufPrint(&nb, "{s}", .{name}) catch return error.TooBig;
+                const sub = try fsx.openDirAt(rd, n);
+                defer fsx.close(sub);
+                try noSocketsIn(sub, budget, depth + 1);
+            },
+            else => {},
+        }
+    }
+}
+
+test "bindSourceRefusal: tool dirs yes, homes/secrets/runtime/pelican dirs no" {
+    const t = std.testing;
+    const deny = [_][]const u8{ "/var/lib/pelican", "/run/pelican", "/etc/pelican" };
+    for ([_][]const u8{ "/root/.local/share/claude/versions", "/usr", "/usr/lib/x86_64-linux-gnu", "/opt/codex/vendor", "/home/u/.local/lib/node_modules/@openai/codex/vendor", "/etc/ssl" }) |ok| {
+        if (bindSourceRefusal(ok, &deny)) |why| {
+            std.debug.print("{s}: {s}\n", .{ ok, why });
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{ "/", "/root", "/home", "/home/u", "/etc", "/etc/shadow", "/etc/gshadow", "/proc", "/proc/1", "/sys", "/dev", "/run", "/run/user/0", "/var/run", "/var", "/var/lib", "/var/lib/pelican", "/var/lib/pelican/images", "/etc/pelican", "/etc/ssh", "/root/.ssh", "/home/u/.config/x", "/root/.claude" }) |bad| {
+        try t.expect(bindSourceRefusal(bad, &deny) != null);
+    }
+}

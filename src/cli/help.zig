@@ -180,10 +180,13 @@ pub const commands = [_]Command{
     },
     // Host.
     .{ .name = "image", .group = .host, .summary = "manage rootfs images", .usage = "image <create|extend|list|inspect|rm> [args] [--data-dir DIR]", .body =
-    \\  image create minimal|host [--name NAME]    build a base image
+    \\  image create minimal|host|agent [--name NAME]
+    \\                       build a base image (alias: build, or build --base
+    \\                       KIND); agent = busybox + git + CA certs (+ ssh,
+    \\                       rg) copied from the host, for claude/codex turns
     \\  image extend BASE --with SPEC... [--name NAME]
     \\                       add layers; SPEC: dir:/abs/path, host:<binary>,
-    \\                       node, python, zig
+    \\                       bind:/host/path:/dst, node, python, zig
     \\  image list                                 images, kind, size, layers
     \\  image inspect NAME                         manifest and resolved layers
     \\  image rm NAME                              refuses while in use
