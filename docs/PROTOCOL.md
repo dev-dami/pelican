@@ -197,6 +197,7 @@ An error for a line whose id could not be read uses `id: 0`.
 | `too_large` | Payload over a limit |
 | `permission_denied` | Peer not allowed (id 0, connection closed), admin-only method, an instance owned by another uid, a reserved or lifecycle topic, or the module was refused access. See [Authorization](#authorization) |
 | `peer_rejected` | The daemon refused this process itself: it runs inside the pelican cgroup tree or another pid/user namespace, or its identity could not be verified (id 0, connection closed) |
+| `not_applied` | `config.reload` loaded a valid config, but a setting it changed is not live; the message lists each one and why (see [config.reload](#configreload)) |
 | `busy` | Too many connections |
 | `unsupported` | Not possible on this host or build (e.g. `exec` while the isolation rung is unknown) |
 | `timeout` | Handshake, idle or unfinished-request deadline passed (connection closed) |
@@ -383,7 +384,24 @@ prints each event as one JSON line. It exits 0 if at least one event came and
 ```
 
 Admin-only (root or the daemon's euid). `SIGHUP` to the daemon does the
-same thing. An invalid file keeps the old config.
+same thing (it logs the outcome). Outcomes:
+
+- Invalid file (or a bad action rule): error `bad_params`, message
+  `config reload refused, old config kept: ...`. Nothing changes.
+- Every changed setting is live: `{"reloaded":true}`, plus `"note"` when
+  some setting that did not change in this reload is still not live (for
+  example a restart-only setting changed by an earlier reload).
+- The file is valid and loaded, but a setting it changed is not live: error
+  `not_applied`. The message starts `config loaded, but these settings are
+  not live:` and then lists one setting per line, `  <key>: <why>`, changed
+  ones first; standing ones end with `(unchanged by this reload)`. Why is
+  either a cgroup reason (`cpu controller not delegated to <dir> ...;
+  restart won't help`) or `needs a daemon restart (...)`. Every other setting
+  of the new file is in effect.
+
+`status` lists the settings that are not live in `details` as
+`not live: <key>: <why>`. See INSTALL.md, "Changing settings on a running
+daemon", for what each setting does on reload.
 
 ### shutdown
 

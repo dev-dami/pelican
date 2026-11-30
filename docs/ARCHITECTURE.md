@@ -78,12 +78,14 @@ decimal (`"512MB"` is 512×1000² bytes), as in cgroup `memory.max`.
 Settings can be edited while Sail runs. Existing workloads are reconciled safely, with no full restart:
 
 ```sh
-sail config set host.memory 6GiB
-sail config set host.cpu 3
-sail config set runtime.max_instances 1000
-sail config set instance.memory_max 4GiB
-sail config reload
+pelican config set host.memory=6GiB host.cpu=3 instance.memory_max=4GiB   # checks, writes, reloads
+pelican config reload                                                       # after a hand edit
 ```
+
+A reload says `config reloaded` only when every changed setting is live;
+otherwise it names each one that is not (a cgroup controller not delegated,
+or a setting read only at startup) and exits non-zero. INSTALL.md lists what
+each setting does on reload.
 
 ## 3. Global elastic memory governor
 

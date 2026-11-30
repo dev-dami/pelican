@@ -171,6 +171,48 @@ Install paths may contain spaces, `&` or `%`; the installer quotes `ExecStart`
 for systemd. systemd allows no quotes or backslashes in an executable path, so
 the installer refuses those when it writes a unit (`--no-systemd` still works).
 
+### Changing settings on a running daemon
+
+```sh
+pelican config set host.cpu=2.5 host.pids_max=20000      # write + reload
+pelican config set host.memory=4GiB instance.memory_max=2GiB instance.memory_default=512MiB
+pelican config set --no-reload host.cpu=2                 # write only
+pelican config reload                                     # after editing the file by hand
+```
+
+`config set` checks the whole resulting config before it writes anything, so
+keys that depend on each other (host.memory, instance.memory_max,
+instance.memory_default) can be changed together in any order. It writes the
+file atomically and then reloads the daemon. A reload prints
+`config reloaded` only when every changed setting is live. Otherwise it lists
+each setting that is not live and why, and exits 1. `pelican status` keeps
+listing them (`not live: ...`) until they are applied.
+
+| Setting | On reload |
+| --- | --- |
+| `host.cpu`, `host.pids_max`, `host.swap` | written at once to the tree's `cpu.max`, `pids.max`, `memory.swap.max` |
+| `host.memory`, `runtime.max_active_instances`, `[scheduler]` | the governor uses them from its next plan (a parent shrink waits until usage fits) |
+| `instance.pids_max`, `instance.swap_max` | written at once to every running instance, and used for new ones |
+| `instance.memory_*`, `instance.cpu_weight`, `[security]` network/privileged | new instances (each instance keeps the values it was spawned with) |
+| `[actions]`, `[hibernation]` | at once |
+| `runtime.data_dir`, `runtime.max_instances`, `host.storage`, `security.sandbox_user`, `security.socket_group` | need a daemon restart (the reload says so and exits 1) |
+
+### cgroup delegation
+
+Host limits are written to the files of the daemon's cgroup tree, and the
+kernel shows `cpu.max` or `pids.max` there only when the parent cgroup enables
+that controller for its children. The daemon enables a missing controller in
+the parent's `cgroup.subtree_control` itself when the parent offers it (lists
+it in its own `cgroup.controllers`). When the parent does not offer it, the
+controller is not delegated to Pelican, and neither a reload nor a restart can
+apply the limit. The reload names the setting: `host.cpu: cpu controller not
+delegated to <parent>`. Fix it above Pelican: as root, enable the controller in
+every ancestor's `cgroup.subtree_control`. Rootless, delegate it to the user
+manager (`systemctl edit user@<uid>.service`, `[Service]` `Delegate=cpu cpuset
+io memory pids`), then restart the user manager. A daemon with no cgroup tree
+at all (rootless without delegation) enforces no host limits; a reload that
+changes one exits 1.
+
 ### Installer options
 
 ```text
