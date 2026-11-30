@@ -2158,10 +2158,23 @@ test "rung full as root: the user namespace is owned by the sandbox uid, so ucou
     const base = (try testRootfs(a)) orelse return error.SkipZigTest;
     defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
     const j = std.fs.path.join;
+    // The image layer sits under a root-only dir (like the daemon's image
+    // store): the child re-opens it by path before it becomes root in its
+    // namespace, so its filesystem ids must still be host 0 then.
+    const sec = try j(a, &.{ base, "sec" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, sec);
+    try testing.expect(sys.ok(linux.fchmodat(linux.AT.FDCWD, try a.dupeZ(u8, sec), 0o700)));
+    try testing.expect(sys.ok(linux.renameat(linux.AT.FDCWD, try a.dupeZ(u8, try j(a, &.{ base, "low" })), linux.AT.FDCWD, try a.dupeZ(u8, try j(a, &.{ sec, "low" })))));
+    const low = try j(a, &.{ sec, "low" });
+    const low_fd = switch (sys.pinDir(try a.dupeZ(u8, low))) {
+        .fd => |x| x,
+        .err => return error.SkipZigTest,
+    };
+    defer sys.close(low_fd);
     var d: root.Diag = .{};
     const c = launch(a, .{
         .rung = .full,
-        .rootfs = .{ .lower = &.{try j(a, &.{ base, "low" })}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
+        .rootfs = .{ .lower = &.{low}, .lower_fds = &.{low_fd}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
         .uid_map = test_map,
         .gid_map = test_map,
         .stdout = .pipe,
