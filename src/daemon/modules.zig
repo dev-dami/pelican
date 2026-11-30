@@ -21,6 +21,7 @@ const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
 const fsx = @import("fsx.zig");
+const egress = @import("../egress/root.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -84,6 +85,16 @@ const Proc = struct {
     pidns_ino: u64 = 0,
     /// isolation's launch arena must outlive the Child.
     arena: *std.heap.ArenaAllocator,
+    /// Full rung, network = "allow": the egress proxy in its netns.
+    egress: ?*egress.Proxy = null,
+
+    /// Stop the proxy (joins its threads, closes its fds) and free the
+    /// launch arena. The Child is released by the caller.
+    fn free(p: Proc, gpa: std.mem.Allocator) void {
+        if (p.egress) |e| e.stop();
+        p.arena.deinit();
+        gpa.destroy(p.arena);
+    }
 };
 
 /// A spawn the governor queued (memory/slots); launched by a later plan.
@@ -113,6 +124,7 @@ pub const max_action_chain: u32 = 8;
 pub const Event = struct { topic: []const u8, source: []const u8, seq: u64 = 0, payload: ?std.json.Value = null, owner: ?u32 = null };
 
 pub const default_path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const exec_env_base = [_][]const u8{ default_path, "HOME=/workspace" };
 pub const reserved_prefixes = [_][]const u8{ "pelican.", "instance." };
 
 pub const Modules = struct {
@@ -343,6 +355,7 @@ pub const Modules = struct {
         // instance root onto it; never host root.
         if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) m.sandbox = m.sandboxUser();
         if (settings.probe_rung) m.probeLaunch();
+        if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
         return m;
     }
 
@@ -352,8 +365,7 @@ pub const Modules = struct {
         var it = self.procs.valueIterator();
         while (it.next()) |p| {
             isolation.release(p.child);
-            p.arena.deinit();
-            self.gpa.destroy(p.arena);
+            p.free(self.gpa);
         }
         self.procs.deinit(self.gpa);
         for (self.bg.items) |fd| fsx.closeFd(fd);
@@ -623,7 +635,7 @@ pub const Modules = struct {
             .cwd = "/",
             .workspace = ws,
             .run_dir = self.paths.run_dir,
-            .namespaces = .{ .net = self.cfg.security.network == .deny },
+            .namespaces = .{ .net = self.wantNetns(rung) },
             .stdin = .devnull,
             .stdout = .devnull,
             .stderr = .devnull,
@@ -663,6 +675,72 @@ pub const Modules = struct {
         const code = isolation.wait(child) catch |e| return @errorName(e);
         if (code != 0) return try std.fmt.allocPrint(a, "the probe program exited {d}", .{code});
         return "";
+    }
+
+    /// Whether a launch in `rung` gets its own net namespace. Full: always,
+    /// except the legacy network = "host" (allow goes through the egress
+    /// proxy). Light: only for deny (allow uses the host network there).
+    fn wantNetns(self: *Modules, rung: platform.Rung) bool {
+        return switch (self.cfg.security.network) {
+            .deny => true,
+            .allow => rung == .full,
+            .host => false,
+        };
+    }
+
+    /// The warning every network = "host" instance carries ("" otherwise).
+    fn networkNote(self: *Modules) []const u8 {
+        if (self.cfg.security.network != .host) return "";
+        return "security.network = \"host\": the instance shares the host network namespace, so services on host loopback (127.0.0.1) and abstract unix sockets are reachable; use \"allow\" (egress proxy) instead";
+    }
+
+    /// The `status` line describing the network policy in effect.
+    fn networkLine(self: *Modules, a: std.mem.Allocator) []const u8 {
+        const full = if (self.rung) |r| r == .full else false;
+        return switch (self.cfg.security.network) {
+            .deny => "network: deny (own net namespace, loopback only)",
+            .allow => if (full)
+                (std.fmt.allocPrint(a, "network: allow via the egress proxy (127.0.0.1:{d} in each instance; egress_allow: {s}; private, link-local and host addresses refused)", .{ egress.default_port, if (self.cfg.security.egress_allow.len == 0) "any public host" else "listed hosts" }) catch "network: allow via the egress proxy")
+            else
+                "network: allow (light rung: host network; the egress proxy needs the full rung, so host loopback services are reachable)",
+            .host => std.fmt.allocPrint(a, "network: WARNING {s}", .{self.networkNote()}) catch "network: host (NOT isolated)",
+        };
+    }
+
+    /// Full rung + network = "allow": start the egress proxy inside the
+    /// instance's net namespace. Null when not wanted. A failure refuses
+    /// the launch (the instance would have no network at all).
+    fn startEgress(self: *Modules, name: []const u8, child: isolation.Child) !?*egress.Proxy {
+        if (child.rung != .full or self.cfg.security.network != .allow) return null;
+        if (child.ns_flags & linux.CLONE.NEWNET == 0) return null;
+        const netns = isolation.dupNsFd(child, linux.CLONE.NEWNET) orelse {
+            self.setLaunchDiag("egress proxy: instance {s}: its net namespace is not pinned", .{name});
+            return error.EgressProxyFailed;
+        };
+        defer fsx.closeFd(netns);
+        // Not root: join the instance's user namespace first (setns into a
+        // net namespace needs CAP_SYS_ADMIN over it).
+        const userns: i32 = if (linux.geteuid() != 0) (isolation.dupNsFd(child, linux.CLONE.NEWUSER) orelse -1) else -1;
+        defer if (userns >= 0) fsx.closeFd(userns);
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        var bad: []const u8 = "";
+        const allow = egress.policy.normalize(ar.allocator(), self.cfg.security.egress_allow, &bad) catch |e| {
+            self.setLaunchDiag("egress proxy: security.egress_allow: {s} ({s})", .{ @errorName(e), bad });
+            return error.EgressProxyFailed;
+        };
+        return egress.Proxy.start(self.gpa, self.io, netns, userns, .{ .allow = allow, .rate_bps = self.cfg.host.network_bandwidth }) catch |e| {
+            self.setLaunchDiag("egress proxy: instance {s}: cannot listen on 127.0.0.1:{d} in its net namespace: {s}", .{ name, egress.default_port, @errorName(e) });
+            self.say("egress: {s}: {s}", .{ name, @errorName(e) });
+            return error.EgressProxyFailed;
+        };
+    }
+
+    /// Env for an exec into `p`: the defaults, plus the proxy variables
+    /// when the instance has an egress proxy.
+    fn execEnv(a: std.mem.Allocator, p: *const Proc) []const []const u8 {
+        if (p.egress == null) return &exec_env_base;
+        return std.mem.concat(a, []const u8, &.{ &exec_env_base, &egress.proxy_env }) catch &exec_env_base;
     }
 
     /// The daemon's launch spec for `argv` (env and cwd it gives every
@@ -1468,8 +1546,11 @@ pub const Modules = struct {
         if (self.warnings.fetchRemove(name)) |_| {}
         const note = describeReduced(ia, child.reduced);
         if (note.len > 0) try self.warnings.put(self.gpa, try ia.dupe(u8, name), note);
+        if (self.networkNote().len > 0) try self.warnings.put(self.gpa, try ia.dupe(u8, name), self.networkNote());
         if (self.procs.contains(name)) return error.Exists;
-        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0 });
+        const px = try self.startEgress(name, child);
+        errdefer if (px) |e| e.stop();
+        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px });
         if (self.failed.fetchRemove(name)) |_| {}
         if (meta.state == .created or meta.state == .evicted) {
             _ = self.st.resumeInstance(a, name) catch |e| self.say("store: resume {s}: {s}", .{ name, @errorName(e) });
@@ -1490,9 +1571,9 @@ pub const Modules = struct {
             .cgroup_fd = cg_fd,
             .workspace = ws,
             .run_dir = self.paths.run_dir,
-            .env = ls.env,
+            .env = if (self.cfg.security.network == .allow and rung == .full) try std.mem.concat(a, []const u8, &.{ ls.env, &egress.proxy_env }) else ls.env,
             .cwd = ls.cwd,
-            .namespaces = .{ .net = self.cfg.security.network == .deny },
+            .namespaces = .{ .net = self.wantNetns(rung) },
             .stdin = stdin,
             .stdout = .devnull,
             .stderr = .devnull,
@@ -1882,7 +1963,7 @@ pub const Modules = struct {
         // counts too.
         const oom_base = self.oomBase(name);
         // Enter scratch lives in the request arena, not the instance's.
-        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = &.{ default_path, "HOME=/workspace" }, .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag }) catch |e| {
+        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag }) catch |e| {
             if (diag.len > 0) return be.fail(H, protocol.code.internal, std.fmt.allocPrint(a, "exec: {s} ({s})", .{ diag.message(), @errorName(e) }) catch "exec failed");
             return be.fromError(H, a, "isolation", "exec (enter)", e);
         };
@@ -2003,8 +2084,7 @@ pub const Modules = struct {
             self.publishFailed(name, null, "oom");
         }
         const kv = self.procs.fetchRemove(name).?;
-        kv.value.arena.deinit();
-        self.gpa.destroy(kv.value.arena);
+        kv.value.free(self.gpa);
         return true;
     }
 
@@ -2167,7 +2247,7 @@ pub const Modules = struct {
         defer fsx.closeFd(stdin_fd);
         const stdin: isolation.Stdio = if (stdin_fd >= 0) .{ .fd = stdin_fd } else .devnull;
         if (self.procs.get(plan.instance)) |proc| {
-            const child = isolation.enterWith(a, proc.child, .{ .argv = plan.command, .env = &.{ default_path, "HOME=/workspace" }, .stdin = stdin, .stdout = .devnull, .stderr = .devnull }) catch |e| {
+            const child = isolation.enterWith(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull }) catch |e| {
                 self.say("action {s}: exec in {s}: {s}", .{ plan.action.name, plan.instance, @errorName(e) });
                 return false;
             };
@@ -2290,6 +2370,7 @@ pub const Modules = struct {
         var queued: std.ArrayList(be.Status.Queued) = .empty;
         for (self.pending.items) |q| queued.append(a, .{ .name = a.dupe(u8, q.name) catch "", .reason = q.reason }) catch {};
         if (self.reduced_note.len > 0) det.append(a, pr(a, "rung warning: {s}", .{self.reduced_note}) catch "") catch {};
+        det.append(a, self.networkLine(a)) catch {};
         if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
         if (self.tree) |t| det.append(a, pr(a, "cgroup: {s} ({s})", .{ t.base.path, @tagName(t.mode) }) catch "") catch {};
         var st: be.Status = .{
@@ -2638,8 +2719,7 @@ pub const Modules = struct {
             const oom = !x.clean and self.oomSince(x.name);
             if (self.groupFor(x.name)) |g| cgroup.killAll(g.*) catch {};
             isolation.release(kv.value.child);
-            kv.value.arena.deinit();
-            self.gpa.destroy(kv.value.arena);
+            kv.value.free(self.gpa);
             self.st.transition(x.name, .idle) catch {};
             const oa = self.out_arena.allocator();
             var o = protocol.Obj.init(oa);

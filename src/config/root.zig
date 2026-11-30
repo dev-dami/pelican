@@ -14,6 +14,7 @@ pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
 const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
+const egress_policy = @import("../egress/policy.zig");
 
 const KiB: u64 = 1024;
 const MiB: u64 = 1024 * KiB;
@@ -28,7 +29,8 @@ pub const Host = struct {
     cpu: f64 = 3.0,
     storage: u64 = 60 * GiB,
     swap: u64 = 2 * GiB,
-    /// Bits per second. 0 = unlimited.
+    /// Bits per second, per instance and direction, enforced by the egress
+    /// proxy (full rung, network = "allow"). 0 = unlimited.
     network_bandwidth: u64 = 100_000_000,
 };
 
@@ -126,10 +128,22 @@ pub const Hibernation = struct {
     suspend_enabled: bool = false,
 };
 
-pub const Network = enum { deny, allow };
+/// deny: no network (full rung: own net namespace, loopback only).
+/// allow: full rung keeps its own net namespace and reaches out only
+///   through the daemon's egress proxy (HTTPS_PROXY), filtered by
+///   egress_allow and the private-address policy; light rung: host network.
+/// host: legacy, NOT isolated: the instance shares the host network
+///   namespace (host loopback services and abstract unix sockets).
+pub const Network = enum { deny, allow, host };
 
 pub const Security = struct {
     network: Network = .deny,
+    /// network = "allow" (full rung): hosts the egress proxy may reach.
+    /// Empty = any public host. Entries: "api.anthropic.com" (exact),
+    /// "*.openai.com" (any subdomain), "*", or an IP literal. Loopback,
+    /// link-local (metadata 169.254.169.254), private (RFC 1918/ULA) and
+    /// host addresses are refused unless an exact entry names the host.
+    egress_allow: []const []const u8 = &.{},
     privileged: bool = false,
     /// On a host with no isolation (rung limits_only), let root or the
     /// daemon's own uid run `exec` on the host anyway. Not a sandbox.
@@ -612,6 +626,12 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
                 return P.mk(arena, try k(arena, pre, "cpu_weight"), "actions.{s}.cpu_weight must be in 1..10000, got {d}", .{ a.name, w });
         }
     }
+    var bad: []const u8 = "";
+    _ = egress_policy.normalize(arena, c.security.egress_allow, &bad) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooManyEntries => return P.mk(arena, "security.egress_allow", "security.egress_allow has more than {d} entries", .{egress_policy.max_entries}),
+        error.InvalidEntry => return P.mk(arena, "security.egress_allow", "security.egress_allow: '{s}' is not a host name, '*.domain', '*' or an IP address (no scheme, port or path)", .{bad}),
+    };
     return null;
 }
 
@@ -897,7 +917,7 @@ pub const default_template =
     \\cpu = 3.0                  # CPUs (fractions allowed)
     \\storage = "60GiB"          # disk for instances, checkpoints and images
     \\swap = "2GiB"
-    \\network_bandwidth = "100Mbps"   # 0 = unlimited
+    \\network_bandwidth = "100Mbps"   # per-instance egress proxy cap, each direction; 0 = unlimited
     \\
     \\[runtime]
     \\max_instances = 1000       # persistent instances, active or not
@@ -940,7 +960,9 @@ pub const default_template =
     \\suspend_enabled = false    # freeze idle instances in memory before hibernating
     \\
     \\[security]
-    \\network = "deny"           # "deny" or "allow"
+    \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
+    \\egress_allow = []          # network = "allow": hosts the proxy may reach; [] = any public host
+    \\                           # e.g. ["api.anthropic.com", "*.openai.com", "github.com"]
     \\privileged = false
     \\allow_host_exec = false    # true runs exec on the host when no isolation is available
     \\sandbox_user = "pelican-sandbox"   # account sandboxed commands run as (root mode)
