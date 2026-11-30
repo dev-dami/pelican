@@ -89,7 +89,7 @@ const Proc = struct {
     arena: *std.heap.ArenaAllocator,
     /// Modules.launch_gen when it was launched (launch-time settings).
     launch_gen: u64 = 0,
-    /// Full rung, network = "allow": the egress proxy in its netns.
+    /// network = "allow" (full and light): the egress proxy in its netns.
     egress: ?*egress.Proxy = null,
 
     /// Stop the proxy (joins its threads, closes its fds) and free the
@@ -724,7 +724,8 @@ pub const Modules = struct {
             .cwd = "/",
             .workspace = ws,
             .run_dir = self.paths.run_dir,
-            .namespaces = .{ .net = self.wantNetns(rung) },
+            .namespaces = .{ .net = self.wantNetns() },
+            .net_proxy = self.wantEgress(rung),
             .stdin = .devnull,
             .stdout = .devnull,
             .stderr = .devnull,
@@ -769,15 +770,11 @@ pub const Modules = struct {
         return "";
     }
 
-    /// Whether a launch in `rung` gets its own net namespace. Full: always,
-    /// except the legacy network = "host" (allow goes through the egress
-    /// proxy). Light: only for deny (allow uses the host network there).
-    fn wantNetns(self: *Modules, rung: platform.Rung) bool {
-        return switch (self.cfg.security.network) {
-            .deny => true,
-            .allow => rung == .full,
-            .host => false,
-        };
+    /// Whether a launch in `rung` gets its own net namespace: always (full
+    /// and light; allow goes through the egress proxy), except the legacy
+    /// network = "host". limits_only has no namespaces at all.
+    fn wantNetns(self: *Modules) bool {
+        return self.cfg.security.network != .host;
     }
 
     /// The warning every network = "host" instance carries ("" otherwise).
@@ -789,19 +786,20 @@ pub const Modules = struct {
     /// The `status` line describing the network policy in effect.
     fn networkLine(self: *Modules, a: std.mem.Allocator) []const u8 {
         const full = if (self.rung) |r| r == .full else false;
+        const light = if (self.rung) |r| r == .light else false;
         return switch (self.cfg.security.network) {
             .deny => "network: deny (own net namespace, loopback only)",
-            .allow => if (full)
+            .allow => if (full or light)
                 (std.fmt.allocPrint(a, "network: allow via the egress proxy (127.0.0.1:{d} in each instance; egress_allow: {s}; private, link-local and host addresses refused)", .{ egress.default_port, if (self.cfg.security.egress_allow.len == 0) "any public host" else "listed hosts" }) catch "network: allow via the egress proxy")
             else
-                "network: allow (light rung: host network; the egress proxy needs the full rung, so host loopback services are reachable)",
+                "network: allow (limits_only: no namespaces, the host network is reachable)",
             .host => std.fmt.allocPrint(a, "network: WARNING {s}", .{self.networkNote()}) catch "network: host (NOT isolated)",
         };
     }
 
     /// Whether a launch in `rung` gets an egress proxy.
     fn wantEgress(self: *Modules, rung: platform.Rung) bool {
-        return rung == .full and self.cfg.security.network == .allow;
+        return rung != .limits_only and self.cfg.security.network == .allow;
     }
 
     /// A listening socket on 127.0.0.1:3128 in the net namespace of `pid`
@@ -852,14 +850,14 @@ pub const Modules = struct {
         };
     }
 
-    /// Re-adopt (full rung): the instance's net namespace must match the
+    /// Re-adopt (full and light): the instance's net namespace must match the
     /// policy. In the host namespace while network is not "host" (a launch
     /// from before f-net, or another config): refused, so it is killed
     /// and comes back on resume in its own namespace. Own namespace with
     /// "allow": the proxy is started again (null when not needed).
     fn adoptNetwork(self: *Modules, id: []const u8, g: cgroup.Group) !?*egress.Proxy {
         const rung = self.rung orelse return null;
-        if (rung != .full) return null;
+        if (rung == .limits_only) return null;
         var hb: [64]u8 = undefined;
         const hl = linux.readlink("/proc/self/ns/net", &hb, hb.len);
         if (linux.errno(hl) != .SUCCESS) return error.NetnsUnverifiable;
@@ -1713,7 +1711,7 @@ pub const Modules = struct {
         // can stop this workload after a crash: it is committed (or the
         // launch refused) before the program is released.
         try self.refreshLaunchRecord(a, name, ls);
-        // Full + allow: the proxy listener is bound in the instance's net
+        // Allow (full and light): the proxy listener is bound in the instance's net
         // namespace before the program is released (pre_go), so it never
         // runs without it and cannot take the port first.
         var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = if (self.rung) |r| self.wantEgress(r) else false };
@@ -1769,9 +1767,10 @@ pub const Modules = struct {
             .cgroup_fd = cg_fd,
             .workspace = ws,
             .run_dir = self.paths.run_dir,
-            .env = if (self.cfg.security.network == .allow and rung == .full) try std.mem.concat(a, []const u8, &.{ ls.env, &egress.proxy_env }) else ls.env,
+            .env = if (self.wantEgress(rung)) try std.mem.concat(a, []const u8, &.{ ls.env, &egress.proxy_env }) else ls.env,
             .cwd = ls.cwd,
-            .namespaces = .{ .net = self.wantNetns(rung) },
+            .namespaces = .{ .net = self.wantNetns() },
+            .net_proxy = self.wantEgress(rung),
             .stdin = stdin,
             .stdout = .devnull,
             .stderr = .devnull,
@@ -3384,7 +3383,7 @@ const PreGoCtx = struct {
     name: []const u8,
     /// No cgroup: commit the crash-recovery pid record first.
     pid_record: bool = true,
-    /// Full + allow: bind the egress listener in the child's netns.
+    /// Allow (full and light): bind the egress listener in the child's netns.
     egress: bool = false,
     refused: ?anyerror = null,
     wrote: bool = false,
