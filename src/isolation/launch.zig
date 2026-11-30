@@ -560,6 +560,10 @@ fn lockdownAndExec(p: *const Plan, use_seccomp: bool, use_landlock: bool) noretu
     if (use_seccomp) {
         const e = seccomp.install(p.net_filter);
         if (e != .SUCCESS) fail(p, "seccomp", e);
+        // full and light (the seccomp rungs): a normal umask, whatever the
+        // daemon runs with (the unit's UMask=0027), so image tools and
+        // agents see the modes they expect. limits_only keeps the host's.
+        _ = linux.syscall1(.umask, 0o022);
     }
     // The workload starts with an empty signal mask (the launcher blocked
     // everything around clone).
@@ -1133,12 +1137,13 @@ fn probeNamespaces(want: u64) u64 {
 /// Seccomp socket rules for one child. socket(AF_UNIX) is denied in every
 /// rung unless `allow_unix` (see seccomp.NetFilter for why; Landlock ABI 6
 /// abstract scoping does not cover pathname sockets, so it earns no
-/// exemption). Without a net namespace and no network wanted, every other
-/// family is denied too.
+/// exemption). Every filter allows at most inet, inet6, netlink (and unix
+/// with `allow_unix`): AF_VSOCK crosses a net namespace. Without a net
+/// namespace and no network wanted, inet is denied too.
 fn netFilterFor(want_no_net: bool, got_netns: bool, allow_unix: bool) seccomp.NetFilter {
     const inet_blocked = want_no_net and !got_netns;
     if (inet_blocked) return if (allow_unix) .unix_only else .no_sockets;
-    return if (allow_unix) .none else .no_unix;
+    return if (allow_unix) .with_unix else .no_unix;
 }
 
 /// Child end of a stdio slot (-1 = inherit). A `.pipe` parent end goes into
@@ -1441,7 +1446,7 @@ fn reducedFor(want: u64, got: u64, filter: seccomp.NetFilter) root.Reduced {
         .missing = missing,
         .inet_seccomp = filter == .unix_only or filter == .no_sockets,
         .unix_denied = filter == .no_sockets,
-        .host_unix = filter == .none or filter == .unix_only,
+        .host_unix = filter == .with_unix or filter == .unix_only,
         .signal_scope = missing.pid and abi6,
     };
 }
@@ -2561,8 +2566,8 @@ test "netFilterFor: socket(AF_UNIX) denied in every combination unless allow_uni
         .{ true, true, false, .no_unix }, // own net ns: pathname sockets still reachable in light
         .{ true, false, false, .no_sockets },
         .{ true, false, true, .unix_only },
-        .{ false, false, true, .none },
-        .{ true, true, true, .none },
+        .{ false, false, true, .with_unix },
+        .{ true, true, true, .with_unix },
     };
     for (cases) |c| try testing.expectEqual(c[3], netFilterFor(c[0], c[1], c[2]));
     // A plan nobody configured still denies unix sockets.
