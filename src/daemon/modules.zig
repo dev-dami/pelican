@@ -1722,8 +1722,12 @@ pub const Modules = struct {
             isolation.release(child);
             return true;
         }
-        if (self.st.get(plan.instance)) |_| {
-            self.say("action {s}: instance {s} exists but is not running; resume it to run actions", .{ plan.action.name, plan.instance });
+        if (self.st.get(plan.instance)) |meta| {
+            // Visible, not only a log line: the target's owner (and admins)
+            // see pelican.action.failed with the reason and its state.
+            const state = if (self.pendingIndex(plan.instance) != null) "queued" else @tagName(meta.state);
+            self.say("action {s}: instance {s} exists but is not running (state {s}); resume it to run actions", .{ plan.action.name, plan.instance, state });
+            self.publishActionFailedState(plan.action.name, plan.instance, topic, "target_not_running", state, self.owners.get(plan.instance));
             return false;
         } else |_| {}
         const r = spawn(self, a, .{ .name = plan.instance, .memory_max = plan.memory_max, .cpu_weight = plan.action.cpu_weight, .argv = plan.command, .stdin_fd = stdin_fd });
@@ -1751,12 +1755,18 @@ pub const Modules = struct {
     }
 
     fn publishActionFailed(self: *Modules, action: []const u8, inst: []const u8, topic: []const u8, why: []const u8, owner: ?u32) void {
+        self.publishActionFailedState(action, inst, topic, why, "", owner);
+    }
+
+    /// `state` (if not "") is the target instance's state.
+    fn publishActionFailedState(self: *Modules, action: []const u8, inst: []const u8, topic: []const u8, why: []const u8, state: []const u8, owner: ?u32) void {
         const oa = self.out_arena.allocator();
         var o = protocol.Obj.init(oa);
         o.str(oa, "action", oa.dupe(u8, action) catch return) catch return;
         if (inst.len > 0) o.str(oa, "instance", oa.dupe(u8, inst) catch return) catch return;
         o.str(oa, "topic", oa.dupe(u8, topic) catch return) catch return;
         o.str(oa, "reason", why) catch return;
+        if (state.len > 0) o.str(oa, "state", state) catch return;
         self.out.append(self.gpa, .{
             .topic = "pelican.action.failed",
             .source = "pelican",
@@ -3267,6 +3277,37 @@ test "jf: no-cgroup activity is judged over windows of clock ticks, not one 10 m
     // proc window it is not.
     try std.testing.expect(!busy(prev, 10_000, 0, proc_window_ms));
     try std.testing.expect(busy(prev, 900_000, 0, proc_window_ms));
+}
+
+test "jf-judge: an action on an existing instance that is not running publishes action.failed target_not_running" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const toml =
+        \\[actions.go]
+        \\on = "go"
+        \\instance = "ws"
+        \\command = ["/bin/true"]
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const s = b.spawn(a, .{ .name = "ws" }); // programless: exists, never runs
+    try std.testing.expect(s == .ok and !s.ok.has_program);
+    _ = b.drain(a);
+    const r = b.emit(a, .{ .uid = 0, .gid = 0 }, "go", "uid:0", null);
+    try std.testing.expect(r == .ok and r.ok.actions == 0);
+    var saw = false;
+    for (b.drain(a)) |e| {
+        if (!std.mem.eql(u8, e.topic, "pelican.action.failed")) continue;
+        const o = e.payload.?.object;
+        try std.testing.expectEqualStrings("target_not_running", o.get("reason").?.string);
+        try std.testing.expectEqualStrings("ws", o.get("instance").?.string);
+        try std.testing.expect(o.get("state").?.string.len > 0);
+        saw = true;
+    }
+    try std.testing.expect(saw);
 }
 
 test "jf-judge: hibernate_after hibernates an action-spawned instance after <id>.completed" {
