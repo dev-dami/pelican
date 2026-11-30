@@ -11,6 +11,8 @@ pub const sys = @import("sys.zig");
 pub const paths = @import("paths.zig");
 pub const probe_mod = @import("probe.zig");
 pub const doctor = @import("doctor.zig");
+/// Host lookup of git, CA certs, ssh, rg, claude and codex (agent image, doctor).
+pub const agents = @import("agents.zig");
 
 pub const Mode = paths.Mode;
 

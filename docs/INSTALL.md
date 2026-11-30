@@ -15,6 +15,21 @@ Needs Linux 6.5 or later with cgroup v2, on x86_64 or aarch64. The daemon
 checks for `SO_PEERPIDFD` (6.5) and `openat2` at startup and refuses to start
 without them. Tested on Ubuntu 24.04 (kernel 6.8). Building the `minimal`
 image needs a static busybox on the host (Ubuntu: `apt install busybox-static`).
+The `agent` image, which Claude Code and Codex turns run on, also needs git and
+CA certificates, and it picks up ssh and ripgrep if they are installed:
+
+```sh
+sudo apt install busybox-static git ca-certificates   # required for `pelican image create agent`
+sudo apt install openssh-client ripgrep               # optional, copied when present
+pelican doctor                                        # "agent image: can be built", plus claude/codex versions
+pelican image create agent                            # about 36 MiB, copied from the host
+```
+
+claude (`curl -fsSL https://claude.ai/install.sh | bash`) and codex
+(`npm install -g @openai/codex`) are installed on the host, not in the image.
+Turns bind them read-only at `/opt/pelican/agents/<kind>`. Install claude before
+building the image so that its exact libraries are copied (the common glibc set
+is copied either way).
 
 ## Quick install
 
@@ -171,6 +186,36 @@ after installing.
 Install paths may contain spaces, `&` or `%`; the installer quotes `ExecStart`
 for systemd. systemd allows no quotes or backslashes in an executable path, so
 the installer refuses those when it writes a unit (`--no-systemd` still works).
+
+### Agents (Claude Code, Codex)
+
+Agent instances run the host's `claude` / `codex` binaries, bound read-only
+into each instance (no copy). Install the CLIs on the host, then:
+
+```toml
+[agents]
+claude = ""        # "" = found in the daemon's PATH; symlinks are resolved
+codex = ""         # the native binary; an npm wrapper (codex.js) is resolved
+turn_timeout = "10m"
+
+[agents.creds]
+claude_api_key_file = "/etc/pelican/claude.key"
+openai_api_key_file = "/etc/pelican/openai.key"
+```
+
+A system service's PATH does not include `~/.local/bin`: set the paths
+explicitly, e.g. `claude = "/root/.local/bin/claude"`. As root, every
+directory on the binary's path must be root-owned and not group/other
+writable (it is bound into instances). Key files: one line, owned by the
+daemon user, `chmod 600`; read at every turn, never stored. The CLI sends the
+key to `claude_base_url` / `codex_base_url` when set (a proxy): trusted
+config only. For the full rung with `security.network = "allow"`, turns
+reach the API through the egress proxy.
+
+```sh
+pelican spawn helper --agent claude
+pelican turn helper "add a README with build steps"
+```
 
 ### Changing settings on a running daemon
 

@@ -273,6 +273,61 @@ sail image extend minimal --with zig
 
 Instances share read-only toolchain layers. Each one keeps its own writable workspace.
 
+### The `agent` base image (v0.2)
+
+`pelican image create agent` (alias `pelican image build --base agent`) builds the
+rootfs that Claude Code and Codex turns run on. It is a single copied layer,
+built from the host's own binaries: no downloads, no package manager.
+
+| Part | Source | How |
+|---|---|---|
+| shell + coreutils | static busybox (`busybox-static`) | copy + applet links, as `minimal` |
+| git, `git-remote-http(s)` | host git (`/usr/lib/git-core`) | copy + ELF closure (PT_INTERP + DT_NEEDED, from `elf.zig`) |
+| ssh, rg | host, when present | copy + ELF closure; skipped with a warning if absent |
+| CA certificates | `/etc/ssl/certs/ca-certificates.crt` | copy (one bundle file; its realpath must be under `/etc/ssl`, `/usr/share/ca-certificates` or `/etc/pki`, and it must be PEM certificates with no `PRIVATE KEY`) |
+| C.UTF-8 locale, git templates | `/usr/lib/locale/C.utf8`, `/usr/share/git-core/templates` | copy |
+| glibc compat libs (libm, libdl, librt, libpthread, libgcc_s, libstdc++) and claude's own closure | host lib dirs | copy, so a bound claude (a glibc Bun build) runs |
+| `/etc/passwd`, `/etc/group` | generated | root (the instance user, uid 0 in its user namespace) with HOME `/workspace` |
+| `/etc/gitconfig` | generated | identity `Pelican Agent <agent@pelican.invalid>`, `safe.directory` = `/workspace`, `/workspace/*` and `/home/agent` (never `*`), `init.defaultBranch=main`, CA bundle |
+| `/etc/profile`, `/etc/environment` | generated | `LANG=LC_ALL=C.UTF-8`, `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS` |
+| `/opt/pelican/agents/{claude,codex}` | empty dirs | mountpoints for the agent CLIs |
+
+On Ubuntu 24.04 the layer is about 36 MiB on disk. A hard cap of 128 MiB is
+charged while files are copied, so a build that would pass it aborts mid-copy
+and publishes nothing. Copies rather than binds keep
+the image independent of host upgrades. They also mean the full rung needs no
+image binds just to run git.
+
+The claude and codex binaries are not in the image. Turns bind them read-only:
+the claude release dir (`~/.local/share/claude/versions`, exec
+`/opt/pelican/agents/claude/<version>`) and the codex vendor dir (the static musl
+build behind the npm wrapper, exec `/opt/pelican/agents/codex/bin/codex`). The
+same binds can be baked into a derived image with
+`pelican image extend agent --with bind:/host/dir:/opt/pelican/agents/claude`.
+`bind:` sources are resolved to their realpath at build time and, as root, must
+sit on a root-owned, not group/other-writable chain (checked again at every
+launch). A source is refused when it is `/`, `/root`, `/home` or a whole
+`/home/<user>`; when it is, lies under, or contains `/proc`, `/sys`, `/dev`,
+`/run`, `/var/run`, `/etc/ssh`, `/etc/sudoers.d`, pelican's config, data or
+run dir, or the password files (`/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`);
+when a component of its path is a credential dir (`.ssh`, `.gnupg`, `.aws`,
+`.kube`, `.docker`, `.config`, `.claude`, `.codex`); or when anything under
+it is a unix socket, fifo or device node. The socket walk never follows
+links and is bounded (200,000 entries, 32 levels; a bigger tree is refused).
+It runs at build time only. The path rules are checked again at every launch.
+Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime` are
+refused. The full rung mounts every image bind read-only, nosuid and nodev
+(isolation `Rootfs.binds`). A bind whose source cannot be opened or mounted
+fails the launch; the instance never starts without it.
+
+Discovery of git, certs, claude and codex (with versions read from the
+install layout, never by running them) lives in `platform/agents.zig`.
+`pelican doctor` and the image builder both use it. Configured `[agents]
+claude`/`codex` paths win. Otherwise PATH is searched, plus `~/.local/bin`
+when not root. As root, only files owned by root (or by `SUDO_UID`) count.
+Codex's `package.json` is opened `O_NOFOLLOW|O_NONBLOCK`, must be a regular
+file and is read up to 256 KiB.
+
 ## 8. Performance-first design
 
 One second is the most a normal startup may take. It is a ceiling, not the average to aim for.
@@ -346,7 +401,7 @@ One project, one Zig codebase, one distributed binary that can launch its own wo
 
 **Cross-process access:** the same seccomp rungs deny `ptrace`, `pidfd_getfd`, `process_vm_readv` and `process_vm_writev` with EPERM, even between processes of one instance (the light rung has no pid namespace guarantee against the operator's other same-uid processes), so debuggers and tracers such as gdb and strace do not work inside instances in alpha.
 
-**Instance identity (full rung, root daemon):** each instance gets its own host uid/gid from a reserved range (`security.uid_range = "<start>:<count>"`, else the `pelican` entry of `/etc/subuid` and `/etc/subgid`; gid = the same slot of the gid range). That uid is the target of its `uid_map`/`gid_map` (`0 <uid> 1`) and the owner of its user namespace; no account, group or other user's subordinate range may overlap the range (the daemon refuses full launches otherwise), and light and limits_only never run as a pool id (light runs as `security.sandbox_user`, which must lie outside it). Why the owner matters: the owner holds every capability in the namespace (`setns`, `ptrace`, signals), and the kernel charges the namespace's ucounts (inotify instances and watches, nested user namespaces, mqueue bytes) up the chain to it. Created by the root daemon as before, every instance was charged to host root; owned by one shared sandbox uid, any process running as that uid could enter every instance. The slot is chosen at spawn (first slot no launch record holds; the last slot is reserved for the startup probe), written into the launch record before the program runs, reused by re-adopt, `write` (fchown), hibernate/resume, and freed on destroy; the free set is rebuilt from the records at startup, so a crash never hands out a held id. Mechanism: only the launching thread's effective ids switch for the `clone3` (per-thread credentials; `SECBIT_NO_SETUID_FIXUP` keeps its caps for `CLONE_INTO_CGROUP`; real, saved and filesystem ids stay 0, so the child re-checks its host paths as before), then the thread is root again, dumpable and with its parent-death signal restored, and writes the maps. Each instance's own namespace also caps nested user namespaces at 64 (`/proc/sys/user/max_user_namespaces`, written as root in the namespace before the caps are dropped): its agents' bubblewrap sandboxes fit, and since the instance's uid is its own, the per-user limits above it (`user.max_user_namespaces`, `fs.inotify.*` on the host) are a budget no other instance shares. Without a range the daemon falls back to the shared `security.sandbox_user` with a startup warning; instances whose launch record names that shared uid (spawned before the range was set) keep it until destroyed and spawned again.
+**Instance identity (full rung, root daemon):** each instance gets its own host uid/gid from a reserved range (`security.uid_range = "<start>:<count>"`, else the `pelican` entry of `/etc/subuid` and `/etc/subgid`; gid = the same slot of the gid range). That uid is the target of its `uid_map`/`gid_map` (`0 <uid> 1`) and the owner of its user namespace; no account, group or other user's subordinate range may overlap the range (the daemon refuses full launches otherwise), and light and limits_only never run as a pool id (light runs as `security.sandbox_user`, which must lie outside it). Why the owner matters: the owner holds every capability in the namespace (`setns`, `ptrace`, signals), and the kernel charges the namespace's ucounts (inotify instances and watches, nested user namespaces, mqueue bytes) up the chain to it. Created by the root daemon as before, every instance was charged to host root; owned by one shared sandbox uid, any process running as that uid could enter every instance. The slot is chosen at spawn (first slot no launch record holds; the last slot is reserved for the startup probe), written into the launch record before the program runs, reused by re-adopt, `write` (fchown), hibernate/resume, and freed on destroy; the free set is rebuilt from the records at startup, so a crash never hands out a held id. Mechanism: only the launching thread's effective ids switch for the `clone3` (per-thread credentials; `SECBIT_NO_SETUID_FIXUP` keeps its caps for `CLONE_INTO_CGROUP`; real, saved and filesystem ids stay the daemon's own (uid 0; gid 0 or the unit's `Group=`), so the child re-checks its host paths as before), then the thread is root again with its own egid, its dumpability (a value of 2, which systemd's `User=root` gives under `fs.suid_dumpable=2`, is left as the id change set it: `PR_SET_DUMPABLE` cannot write 2) and its parent-death signal restored, and writes the maps. The switch needs `CAP_SETPCAP`, `CAP_SETUID`, `CAP_SETGID` and unfiltered set*id syscalls; the daemon tries it once at start and refuses to start, naming what is missing, when it fails (a unit with `CapabilityBoundingSet=` or `SystemCallFilter=~@setuid`). Each instance's own namespace also caps nested user namespaces at 64 (`/proc/sys/user/max_user_namespaces`, written as root in the namespace before the caps are dropped): its agents' bubblewrap sandboxes fit, and since the instance's uid is its own, the per-user limits above it (`user.max_user_namespaces`, `fs.inotify.*` on the host) are a budget no other instance shares. Without a range the daemon falls back to the shared `security.sandbox_user` with a startup warning; instances whose launch record names that shared uid (spawned before the range was set) keep it until destroyed and spawned again.
 
 **Isolation limit:** without hardware virtualization or a separate userspace kernel, the first version shares the host Linux kernel. It must never be advertised as microVM-grade or hardware isolation.
 
@@ -357,7 +412,8 @@ what the daemon must run, and parses what the CLI prints. Each turn is one
 headless process that exits when the turn ends; the CLI's own session file
 (under the agent's home) carries the conversation, so an idle agent costs no
 process and no RAM (spike-wave: 518/518 turns green, CPU per turn is the
-binding cost). The daemon wiring is card a2-turn.
+binding cost). The daemon wiring (card a2-turn) is `src/daemon/turn.zig`,
+described at the end of this section.
 
 | Call | Returns |
 | --- | --- |
@@ -407,8 +463,68 @@ buffer (`default_max_line` 256 KiB) plus a per-line arena retained up to
 (claude retries an auth failure 10 times with backoff), so the daemon needs a
 turn timeout.
 
+### Daemon wiring: `turn` (src/daemon/turn.zig)
+
+- **Instance:** `spawn <n> --agent claude|codex [--model m] [--tools a,b]`
+  makes a workspace-only instance (no program) and writes
+  `<data>/instances/<n>/agent.json` (`kind`, `model`, `tools`, later
+  `session`), daemon-owned, written tmp + fsync + rename.
+- **Turn** (`turn {instance, prompt, timeout_s?}`): refused when hibernated,
+  when not an agent instance, or when a turn already runs there (`busy`, one
+  per instance). The instance cgroup must be empty (leftovers are killed
+  first) and gets the instance's limits. Then: resolve the binary, read the
+  key file, `agents.plan`, write the home files, launch through
+  `Modules.launchWith` (the same `launch` path a program uses: rung, cgroup,
+  Landlock, seccomp, uid pool, egress proxy for full + `allow`) with stdout
+  and stderr pipes. The server owns the process like an `exec` (pidfd,
+  pipes) plus a deadline; `TurnSink` (backend.zig) gets stdout bytes and
+  returns `<inst>.agent.*` events, keeps a 4 KiB stderr tail, and on exit
+  answers, saves the session id, kills anything left in the cgroup and stops
+  the turn's egress proxy. Timeout or disconnect: `cgroup.kill` + SIGKILL.
+- **Agent home:** `<data>/instances/<n>/agent/`, owned by the instance's
+  host uid (its launch record), written with openat2 beneath the home, no
+  symlinks, temp file renamed over the old (the instance can write there).
+  Full rung: bound read-write at `/home/agent`; light: a Landlock rw path,
+  `HOME` is the host path, `TMPDIR` the instance tmp dir.
+- **Binaries** (zero copy, one page cache for every instance): `[agents]
+  claude/codex` or the daemon's PATH, symlinks resolved; codex's npm wrapper
+  resolves to the vendored musl binary. Full rung: a read-only bind at
+  `/opt/pelican/agents/<kind>` of the binary's dir (claude: `versions/`,
+  exec `.../claude/<version>`; codex: its vendored `<triple>/` package, exec
+  `bin/codex`, `codex-path` first on PATH, since codex finds its helpers next
+  to itself). Light: a Landlock read+exec rule on the same dir. Binds come
+  from `isolation.Rootfs.binds`, which also mounts the image's own host
+  binds (`host` image): re-opened in the child with no symlinks, checked
+  against the parent's pin, nosuid,nodev, ro unless writable.
+- **Env:** the adapter's env, `PATH`, `PELICAN_INSTANCE`, `LANG`/`LC_ALL`
+  `C.UTF-8`, `SSL_CERT_FILE`/`SSL_CERT_DIR`/`NODE_EXTRA_CA_CERTS`, the egress
+  proxy variables on full + `allow`.
+- **Credentials** (`readCreds`, a2-creds extends it): `[agents.creds]
+  claude_api_key_file` / `openai_api_key_file`, read at every turn; the file
+  must be regular, owned by the daemon user, mode 0600 or stricter, at most
+  16 KiB, one line. The key goes only into the CLI's env: never into
+  `agent.json`, the journal or the log, and is redacted from events.
+- **Ownership:** a turn belongs to its instance: hibernate, destroy and a
+  storage stop kill its tree (`cgroup.kill` on the turn's own cgroup fd,
+  SIGKILL on its pidfd) and wait until it is gone (else the stop is refused
+  and retried). The turn's end checks the instance's `created_ms` before it
+  touches `agent.json`, and never resolves the cgroup by name, so a
+  same-name respawn is never touched. Without a cgroup the leader is its pid
+  namespace's init: killing it ends the namespace. Turns run with
+  RLIMIT_CORE 0 (the key is in their env); the agent home is outside the
+  checkpoint trees (session/, workspace/, upper/).
+- `sandboxed` is true on full and light, false on limits_only (codex keeps
+  its own sandbox there).
+- Not yet: governor admission of turns (K live turns, CPU-gated, per the
+  ADR), turns queued instead of refused, auto-resume of a hibernated
+  instance, re-adopting a turn across a daemon restart.
+
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and
 random input, deep nesting. `tests/e2e/t_a2_agent_live.sh` runs both CLIs with
 the module's exact argv/env/files (first turn + resume) against
 `tests/e2e/a2_agent_mock.js`, as root and as a temp non-root user.
+`tests/e2e/t_a2turn_agents.sh` drives `pelican spawn --agent` / `pelican turn`
+against a real daemon (root: full rung, `--rootless`: light): resume across
+turns and across hibernate/resume, a tool's shell command running in the
+instance, busy refusal, timeout killing the tree, key redaction.

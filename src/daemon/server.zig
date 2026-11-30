@@ -175,7 +175,24 @@ const Exec = struct {
     oom_base: u64 = 0,
     /// memory.max read at the end of an OOM-killed exec (null = "max").
     oom_max: ?u64 = null,
+    /// An agent turn: stdout goes to the sink (parsed events), not chunks;
+    /// the sink is finished exactly once, then cleared.
+    turn: ?be.TurnSink = null,
+    turn_name: []u8 = &.{},
+    /// Monotonic ms the turn is killed at; maxInt = never.
+    deadline: i64 = std.math.maxInt(i64),
+    timed_out: bool = false,
+    /// The leader exited: `deadline` is now the end of the pipe grace
+    /// period (turn_grace_ms), after which the tree is killed and the
+    /// turn completes with what it has (not a timeout).
+    grace: bool = false,
+    /// TurnHandle.kill_fd (owned): the instance cgroup, for cgroup.kill.
+    kill_fd: i32 = -1,
 };
+
+/// After a turn's leader exits, how long its pipes may stay open (tool
+/// children still writing) before the tree is killed and the turn ends.
+pub const turn_grace_ms: i64 = 2000;
 
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -266,11 +283,17 @@ pub const Server = struct {
             due = @min(due, self.connDeadline(c.*));
         }
         if (self.reaping.items.len > 0) due = @min(due, now + 50);
-        var timeout: i32 = @intCast(std.math.clamp(due - now, 0, 60_000));
+        for (self.execs.items) |e| if (e.turn != null and !e.timed_out) {
+            due = @min(due, e.deadline);
+        };
+        // Never a zero-timeout spin: expired timers are dropped or acted on
+        // after the wait, so at least 1 ms passes.
+        var timeout: i32 = @intCast(std.math.clamp(due - now, 1, 60_000));
         if (max_wait_ms >= 0) timeout = @min(timeout, max_wait_ms);
         const ready = try self.loop.wait(timeout);
         for (ready) |r| self.onReady(r);
         self.expireWaiters(loop_mod.nowMs());
+        self.expireTurns(loop_mod.nowMs());
         self.expireBodies(loop_mod.nowMs());
         self.expireConns(loop_mod.nowMs());
         self.retryReap();
@@ -922,6 +945,11 @@ pub const Server = struct {
                     .cpu_weight = if (cw) |w| @intCast(w) else null,
                     .argv = argv,
                     .caller = .{ .uid = c.uid, .gid = c.gid },
+                    .agent = if (protocol.getStr(p, "agent")) |k| .{
+                        .kind = k,
+                        .model = protocol.getStr(p, "model"),
+                        .tools = try protocol.getStrArray(a, p, "tools"),
+                    } else null,
                 };
                 switch (self.backend.spawn(a, spec)) {
                     .fail => |f| self.sendFail(c, req.id, f),
@@ -1063,6 +1091,19 @@ pub const Server = struct {
                     .ok => |h| self.startExec(c, req.id, h),
                 }
             },
+            .turn => {
+                const name = protocol.getStr(p, "instance") orelse protocol.getStr(p, "name") orelse
+                    return self.sendError(c, req.id, protocol.code.bad_params, "params.instance (instance name) is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const prompt = protocol.getStr(p, "prompt") orelse
+                    return self.sendError(c, req.id, protocol.code.bad_params, "params.prompt (the user message) is required");
+                if (self.countFor(c.id).execs >= self.opts.max_execs_per_conn)
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs/turns on this connection (max {d})", .{self.opts.max_execs_per_conn}));
+                switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = protocol.getU64(p, "timeout_s") })) {
+                    .fail => |f| self.sendFail(c, req.id, f),
+                    .ok => |th| self.startTurn(c, req.id, name, th),
+                }
+            },
         }
     }
 
@@ -1183,6 +1224,97 @@ pub const Server = struct {
         }
     }
 
+    /// startExec for an agent turn: the sink parses stdout; a deadline
+    /// and the instance cgroup kill the whole tree on timeout.
+    fn startTurn(self: *Server, c: *Conn, req_id: u64, name: []const u8, th: be.TurnHandle) void {
+        const before = self.execs.items.len;
+        self.startExec(c, req_id, th.exec);
+        if (self.execs.items.len == before) {
+            // Not taken (startExec killed and reported it): end the turn.
+            var ar = std.heap.ArenaAllocator.init(self.gpa);
+            defer ar.deinit();
+            _ = th.sink.finish(ar.allocator(), .{ .cancelled = true });
+            closeFd(th.kill_fd);
+            return;
+        }
+        const e = self.execs.items[self.execs.items.len - 1];
+        e.turn = th.sink;
+        e.kill_fd = th.kill_fd;
+        e.turn_name = self.gpa.dupe(u8, name) catch &.{};
+        const ms: i64 = @intCast(@min(th.timeout_ms, 365 * 24 * 3600 * 1000));
+        e.deadline = loop_mod.nowMs() +| ms;
+    }
+
+    /// Kill a turn's whole process tree: cgroup.kill on its instance
+    /// cgroup (tool children too), then SIGKILL its pidfd.
+    fn killTurn(e: *Exec) void {
+        if (e.kill_fd >= 0) {
+            const rc = linux.openat(e.kill_fd, "cgroup.kill", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+            if (linux.errno(rc) == .SUCCESS) {
+                const fd: i32 = @intCast(rc);
+                _ = linux.write(fd, "1", 1);
+                closeFd(fd);
+            }
+        }
+        if (e.pidfd >= 0 and !e.exited) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+    }
+
+    /// Turns past their deadline are killed; their exit then reports the
+    /// timeout. A turn whose leader exited and whose grace period ended:
+    /// the tree is killed, its pipes closed, and it completes now.
+    fn expireTurns(self: *Server, now: i64) void {
+        var i: usize = 0;
+        while (i < self.execs.items.len) {
+            const e = self.execs.items[i];
+            if (e.turn == null or e.timed_out or now < e.deadline) {
+                i += 1;
+                continue;
+            }
+            if (!e.exited) {
+                e.timed_out = true;
+                self.log("turn on {s}: timed out; killing its process tree", .{e.turn_name});
+                killTurn(e);
+                i += 1;
+                continue;
+            }
+            // Grace over: whatever still holds the pipes dies with the tree.
+            self.log("turn on {s}: pipes still open {d} ms after the agent exited; killing what is left", .{ e.turn_name, turn_grace_ms });
+            killTurn(e);
+            for ([_]*i32{ &e.out_fd, &e.err_fd }) |fd| if (fd.* >= 0) {
+                self.loop.remove(fd.*);
+                _ = linux.close(fd.*);
+                fd.* = -1;
+            };
+            const before = self.execs.items.len;
+            self.settleExec(e, self.conns.get(e.conn_id));
+            if (self.execs.items.len == before) i += 1;
+        }
+    }
+
+    /// Stream turn events to the turn's client and to matching awaiters.
+    fn sendTurnEvents(self: *Server, e: *Exec, conn: ?*Conn, evs: []const be.Event) void {
+        for (evs) |ev| {
+            self.emitted += 1;
+            const seq = self.emitted;
+            if (conn) |cn| if (!cn.closing) self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = ev.topic, .source = ev.source, .seq = seq, .payload = ev.payload } });
+            _ = self.deliver(ev.topic, ev.source, seq, ev.payload, ev.owner, true);
+        }
+    }
+
+    /// Finish a turn's sink once: stream its last events and answer.
+    fn finishTurn(self: *Server, e: *Exec, conn: ?*Conn, end: be.TurnEnd) void {
+        const sink = e.turn orelse return;
+        e.turn = null;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const fin = sink.finish(ar.allocator(), end);
+        self.sendTurnEvents(e, conn, fin.events);
+        if (conn) |cn| switch (fin.result) {
+            .ok => |v| self.sendResult(cn, e.req_id, v),
+            .fail => |f| self.sendFail(cn, e.req_id, f),
+        };
+    }
+
     fn watchExec(self: *Server, e: *Exec) bool {
         if (self.fail_watch) return false;
         if (e.out_fd >= 0) self.loop.add(e.out_fd, tagOf(.exec_out, e.id), false) catch return false;
@@ -1194,6 +1326,10 @@ pub const Server = struct {
     /// Stop an exec whose client is gone or the daemon is stopping: kill
     /// via the pidfd, close its pipes, and keep the pidfd until reaped.
     fn cancelExec(self: *Server, e: *Exec) void {
+        if (e.turn != null) {
+            killTurn(e);
+            self.finishTurn(e, null, .{ .cancelled = true });
+        }
         for ([_]*i32{ &e.out_fd, &e.err_fd }) |fd| if (fd.* >= 0) {
             self.loop.remove(fd.*);
             closeFd(fd.*);
@@ -1232,6 +1368,9 @@ pub const Server = struct {
     }
 
     fn destroyExec(self: *Server, e: *Exec) void {
+        if (e.turn != null) self.finishTurn(e, null, .{ .cancelled = true });
+        closeFd(e.kill_fd);
+        self.gpa.free(e.turn_name);
         closeFd(e.oom_fd);
         self.gpa.free(e.warning);
         self.gpa.destroy(e);
@@ -1266,6 +1405,12 @@ pub const Server = struct {
                     self.loop.remove(fdp.*);
                     _ = linux.close(fdp.*);
                     fdp.* = -1;
+                } else if (e.turn) |sink| {
+                    if (kind == .exec_out) {
+                        var ar = std.heap.ArenaAllocator.init(self.gpa);
+                        defer ar.deinit();
+                        self.sendTurnEvents(e, c, sink.stdout(ar.allocator(), buf[0..r]));
+                    } else sink.stderr(buf[0..r]);
                 } else if (c) |conn| {
                     self.queue(conn, .{ .chunk = .{ .id = e.req_id, .stream = if (kind == .exec_out) .stdout else .stderr, .data = buf[0..r] } });
                 }
@@ -1289,8 +1434,30 @@ pub const Server = struct {
                     }
                 }
                 self.loop.remove(e.pidfd);
+                if (e.turn != null and !e.timed_out and !e.grace) {
+                    e.grace = true;
+                    e.deadline = @min(e.deadline, loop_mod.nowMs() +| turn_grace_ms);
+                }
             },
             else => {},
+        }
+        self.settleExec(e, c);
+    }
+
+    /// Complete an exec (or turn) once it exited and its pipes are closed.
+    fn settleExec(self: *Server, e: *Exec, c: ?*Conn) void {
+        if (e.exited and e.out_fd < 0 and e.err_fd < 0 and e.turn != null) {
+            self.finishTurn(e, c, .{
+                .exited = e.wait_errno == .SUCCESS,
+                .exit_code = e.exit_code,
+                .signal = e.signal,
+                .timed_out = e.timed_out,
+            });
+            for (self.execs.items, 0..) |x, i| if (x == e) {
+                _ = self.execs.swapRemove(i);
+                break;
+            };
+            return self.freeExec(e);
         }
         if (e.exited and e.out_fd < 0 and e.err_fd < 0) {
             if (c) |conn| {
