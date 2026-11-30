@@ -339,6 +339,24 @@ pub const Probe = union(enum) {
     unavailable: []const u8,
 };
 
+/// Rootless: the delegated cgroup for a process sitting at `rel`. A daemon
+/// restarted after a crash cannot rejoin its delegated cgroup (it has
+/// controllers enabled and children: EBUSY), so a supervisor starts it in
+/// the tree's own leaf `<delegated>/pelican/runtime`; that leaf names the
+/// delegated cgroup two levels up, whose subtree it then re-adopts.
+fn delegatedFromSelf(rel: []const u8) []const u8 {
+    const suffix = "/" ++ managed_child ++ "/" ++ runtime_child;
+    if (rel.len > suffix.len and std.mem.endsWith(u8, rel, suffix)) return rel[0 .. rel.len - suffix.len];
+    return rel;
+}
+
+test "delegatedFromSelf: a restart in <delegated>/pelican/runtime names <delegated>" {
+    try std.testing.expectEqualStrings("/user.slice/x.service", delegatedFromSelf("/user.slice/x.service/pelican/runtime"));
+    try std.testing.expectEqualStrings("/user.slice/x.service", delegatedFromSelf("/user.slice/x.service"));
+    try std.testing.expectEqualStrings("/pelican/runtime", delegatedFromSelf("/pelican/runtime"));
+    try std.testing.expectEqualStrings("/a/xpelican/runtime", delegatedFromSelf("/a/xpelican/runtime"));
+}
+
 /// Find the base this process may use. Never fails hard: problems come
 /// back as `.unavailable` with a reason. `.available` holds an fd: deinit it.
 pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
@@ -364,7 +382,7 @@ pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
             var buf: [4096]u8 = undefined;
             const text = readAbs(opts.proc_self_cgroup, &buf) catch return .{ .unavailable = "cannot read /proc/self/cgroup" };
             const rel_raw = parse.selfCgroupV2(text) orelse return .{ .unavailable = "no cgroup v2 entry in /proc/self/cgroup" };
-            const rel = std.mem.trimEnd(u8, rel_raw, "\n");
+            const rel = delegatedFromSelf(std.mem.trimEnd(u8, rel_raw, "\n"));
             if (std.mem.eql(u8, rel, "/")) return .{ .unavailable = "rootless process sits in the root cgroup" };
             const not_delegated = "own cgroup is not delegated (run under systemd --user with Delegate=yes)";
             const fd = walk(mfd, rel) catch return .{ .unavailable = not_delegated };

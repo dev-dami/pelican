@@ -62,7 +62,12 @@ egress_allow = ["$hostip"]
 EOF
   }
   start_daemon() {
-    bash -c 'echo $$ >"$1/dmn/cgroup.procs" && exec "$2" daemon --foreground' _ "$D" "$PELICAN" >>"$logf" 2>&1 </dev/null &
+    # First start in D/dmn (the delegated cgroup). A restart cannot rejoin it
+    # (controllers enabled + children: EBUSY), so it starts in the tree's
+    # own leaf D/dmn/pelican/runtime, which names the same delegated cgroup.
+    local at="$D/dmn"
+    [[ -d "$D/dmn/pelican/runtime" ]] && at="$D/dmn/pelican/runtime"
+    bash -c 'echo $$ >"$1/cgroup.procs" && exec "$2" daemon --foreground' _ "$at" "$PELICAN" >>"$logf" 2>&1 </dev/null &
     daemon_pid=$!
     for _ in $(seq 100); do
       P status >/dev/null 2>&1 && return 0
