@@ -1029,7 +1029,9 @@ pub const Modules = struct {
             .topic = oa.dupe(u8, topic) catch return,
             .source = oa.dupe(u8, source) catch return,
             .seq = r.seq,
-            .payload = payload,
+            // Deep copy: callers build payloads from tick-scoped memory
+            // (the exit reaper's names), gone before the server drains.
+            .payload = if (payload) |pl| (cloneJson(oa, pl) orelse return) else null,
             .owner = owner,
         }) catch {};
     }
@@ -2838,6 +2840,28 @@ test "event ACL: <id>.* of an existing instance is refused; actions need the pub
     try std.testing.expectEqual(@as(?u32, 4242), evs[0].owner);
     m.publish("pelican.daemon.note", "pelican", null, "");
     try std.testing.expectEqual(@as(?u32, null), b.drain(a)[0].owner);
+}
+
+test "publish: the queued payload survives the caller's arena (exit-path use-after-free)" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    {
+        // The exit reaper builds payloads whose strings live in its tick
+        // arena; that arena is gone before the server drains.
+        var tick = std.heap.ArenaAllocator.init(std.testing.allocator);
+        const name = try tick.allocator().dupe(u8, "m8");
+        var o = protocol.Obj.init(tick.allocator());
+        try o.str(tick.allocator(), "instance", name);
+        m.publish("m8.failed", "pelican", o.value(), "");
+        @memset(name, 0xaa);
+        tick.deinit();
+    }
+    const evs = m.backend().drain(a);
+    try std.testing.expectEqual(@as(usize, 1), evs.len);
+    try std.testing.expectEqualStrings("m8", evs[0].payload.?.object.get("instance").?.string);
 }
 
 test "governor apply: a failed eviction publishes nothing and holds admits; a failed queued launch stays visible" {
