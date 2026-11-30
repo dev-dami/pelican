@@ -216,6 +216,32 @@ pelican spawn helper --agent claude
 pelican turn helper "add a README with build steps"
 ```
 
+#### Turn admission (`[governor]`)
+
+Thousands of agent instances can share one box because only K turns run at
+once; the others wait in a fair queue (`[queued] position N` on stderr) and
+then stream as usual. Defaults suit most hosts:
+
+```toml
+[governor]
+max_live_turns = 0            # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn)
+turn_memory_estimate = "0"    # per-turn memory; "0" = per agent (claude 128MiB, codex 40MiB)
+cpu_pressure_max = 40.0       # cpu.pressure some avg10 (%) of the pelican cgroup that holds the queue; 0 = off
+memory_pressure_max = 30.0    # memory.pressure some avg10 (%) that holds the queue; 0 = off
+max_queued_turns = 10000      # past it `turn` is refused (limit_reached)
+queue_timeout = "10m"         # a turn queued this long fails; "0s" = never
+```
+
+Auto K starts from the density spike's numbers (ADR 0001) and learns each
+finished turn's CPU time, memory peak and length from its cgroup. The CPU
+budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
+online CPUs; memory is `host.memory` minus the daemon, and each turn's
+estimate must also fit under the high watermark. All keys apply live
+(`pelican config set governor.max_live_turns=8`). `pelican status` shows
+`turns: live L/K`, the queue, the learned numbers and the PSI gate.
+`pelican turn --detach` returns once the turn is queued or started; follow it
+with `pelican await '<name>.*'`.
+
 ### Changing settings on a running daemon
 
 ```sh
