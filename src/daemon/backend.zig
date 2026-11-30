@@ -28,13 +28,15 @@ pub fn fromError(comptime T: type, arena: std.mem.Allocator, module: []const u8,
         error.Exists, error.PathAlreadyExists => protocol.code.exists,
         error.InvalidId, error.InvalidConfig, error.UnknownKey, error.BadPath => protocol.code.bad_params,
         error.InvalidTransition => protocol.code.invalid_state,
-        error.LimitReached, error.QueueFull, error.NoSpace => protocol.code.limit_reached,
+        error.LimitReached, error.QueueFull, error.NoSpace, error.NoSpaceLeft, error.DiskQuota => protocol.code.limit_reached,
         error.AccessDenied, error.PermissionDenied, error.NotDelegated => protocol.code.permission_denied,
         error.TooLarge, error.FileTooBig => protocol.code.too_large,
         else => protocol.code.internal,
     };
     const msg = if (err == error.NotImplemented)
         std.fmt.allocPrint(arena, "{s}: {s} is not implemented yet in this build", .{ module, what }) catch "not implemented"
+    else if (err == error.NoSpaceLeft or err == error.DiskQuota)
+        std.fmt.allocPrint(arena, "{s}: {s} failed: no space left on device (free space on the data dir's filesystem and retry)", .{ module, what }) catch "no space left on device"
     else
         std.fmt.allocPrint(arena, "{s}: {s} failed: {s}", .{ module, what, @errorName(err) }) catch @errorName(err);
     return .{ .fail = .{ .code = c, .message = msg } };
@@ -241,6 +243,14 @@ test "fromError names the module for NotImplemented" {
     try std.testing.expectEqualStrings("not_implemented", o.fail.code);
     try std.testing.expect(std.mem.startsWith(u8, o.fail.message, "instance: list"));
     try std.testing.expectEqualStrings("not_found", fromError(void, ar.allocator(), "x", "y", error.NotFound).fail.code);
+}
+
+test "fromError: a full disk reads \"no space left on device\", not an internal error name" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const o = fromError(void, ar.allocator(), "store", "evict", error.NoSpaceLeft);
+    try std.testing.expectEqualStrings("limit_reached", o.fail.code);
+    try std.testing.expect(std.mem.indexOf(u8, o.fail.message, "no space left on device") != null);
 }
 
 test "safeRelPath" {

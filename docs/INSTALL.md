@@ -293,6 +293,41 @@ user), the uninstall exits non-zero, the record keeps the entry, and `--purge`
 keeps the data dir that holds the record, so a later run can retry. Files under
 a kept data dir that belonged to that user then show a bare uid.
 
+## If the daemon refuses to start: "journal corrupt"
+
+The daemon refuses to start, rather than guess, when its journal
+(`<data dir>/journal/`) is damaged. The message names the file and, for a
+segment, the byte offset, e.g. `journal corrupt: seg-0000000000000003.log
+offset 81920: bad frame followed by valid data` or `journal corrupt:
+journal/MANIFEST: MANIFEST checksum mismatch`. A torn write at the very end
+(a crash mid-write) is repaired by itself and never gets here.
+
+1. Keep the files. Do not delete or edit anything under the data dir yet.
+2. Take a copy of the whole data dir first, with the daemon stopped:
+   `cp -a /var/lib/pelican /var/lib/pelican.bak-$(date +%s)` (rootless:
+   `~/.local/share/pelican`).
+3. Then pick one:
+   - Restore the data dir from your own backup, if you have a recent one.
+   - Move the journal aside: `mv <data dir>/journal <data dir>/journal.bad`.
+     The daemon starts with an empty journal and adopts every instance from
+     its `instances/<id>/meta.json`; workspaces are untouched. You lose the
+     event history and any state change newer than that instance's last
+     `meta.json` (an instance can come back in an older state, e.g.
+     hibernated instead of active).
+   - Report it with the message and the copied `journal/` directory if
+     you want it looked at before choosing.
+
+## Disk full
+
+When the data dir's filesystem is full, commands fail with "no space left on
+device" and `pelican status` shows `journal: blocked`. The pending journal
+batch is held in memory (lost only if the daemon dies before space is
+freed) and is written by the next change once space is freed, which clears
+`blocked` without a restart. A
+`hibernate` that stops the process but cannot write its checkpoint leaves
+the instance `evicted` (its workspace files are kept), so `list` matches
+what runs.
+
 ## Isolation rungs
 
 Pelican picks the strongest isolation the host allows when the daemon starts.

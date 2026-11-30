@@ -1463,3 +1463,54 @@ test "bench: 10k instances x 10k requests plan within a CPU-time bound" {
     // stays 5x below the quadratic cost. CPU time, not wall time.
     try t.expect(r.ns < 500 * std.time.ns_per_ms);
 }
+
+/// jf-chaos C1: the daemon's loop over repeated evictions. Each cycle four
+/// 40 MiB instances go idle and are evicted, then all four resume. `direct`
+/// = the snapshot carries the base cgroup reading as the parent reading
+/// (the fix); without it the evicted bytes pile up in the ghost and
+/// admission queues `memory` for good (the chaos judge's wedge).
+fn evictionCycles(direct: bool) !u32 {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b: gov.Budget = .{ .memory = 640 * MiB, .max_active = 16 };
+    const st: gov.Settings = .{ .idle_timeout_ms = 1000, .cooldown_ms = 0 };
+    var g = gov.Governor.initAlloc(t.allocator, b, st, gov.policy.fair_share);
+    defer g.deinit();
+    const names = [_][]const u8{ "g1", "g2", "g3", "g4" };
+    var now: i64 = 10_000;
+    var admitted: u32 = 0;
+    for (0..8) |_| {
+        // Resident and idle past the timeout: all four are evicted.
+        var res: [4]gov.Instance = undefined;
+        for (&res, names) |*r, n| r.* = .{ .id = n, .state = .idle, .memory_current = 40 * MiB, .memory_default = 128 * MiB, .memory_max = 256 * MiB, .last_active_ms = now - 5000 };
+        const base_full: u64 = 4 * 40 * MiB + 2 * MiB;
+        var snap: gov.Snapshot = .{ .now_ms = now, .budget = b, .settings = st, .instances = &res, .base_memory_current = base_full, .parent_memory_current = if (direct) base_full else null };
+        try t.expectEqual(@as(usize, 4), (try g.plan(a, snap)).evict.len);
+        now += 1000;
+        // Gone; each resumes in turn (the daemon plans once per request).
+        var gone: [4]gov.Instance = undefined;
+        for (&gone, names) |*r, n| r.* = .{ .id = n, .state = .evicted, .memory_default = 128 * MiB, .memory_max = 256 * MiB };
+        for (names, 0..) |n, i| {
+            const req = [_]gov.Request{.{ .id = n, .kind = .@"resume", .memory_default = 128 * MiB, .memory_max = 256 * MiB, .arrived_ms = now }};
+            const base_now: u64 = @as(u64, i) * 40 * MiB + 2 * MiB;
+            snap = .{ .now_ms = now, .budget = b, .settings = st, .instances = &gone, .requests = &req, .base_memory_current = base_now, .parent_memory_current = if (direct) base_now else null };
+            const p = try g.plan(a, snap);
+            if (p.admit.len == 1) {
+                admitted += 1;
+                gone[i] = .{ .id = n, .state = .idle, .memory_current = 40 * MiB, .memory_default = 128 * MiB, .memory_max = 256 * MiB, .last_active_ms = now };
+            }
+            now += 100;
+        }
+        now += 5000;
+    }
+    return admitted;
+}
+
+test "jf-chaos C1: repeated evictions never wedge admission when the parent is read directly" {
+    // 8 cycles x 4 resumes, all admitted.
+    try t.expectEqual(@as(u32, 32), try evictionCycles(true));
+    // Without a direct reading the ghost of ~1.25 GiB of evictions wedges
+    // admission (what the daemon did before it passed the base reading).
+    try t.expect(try evictionCycles(false) < 32);
+}

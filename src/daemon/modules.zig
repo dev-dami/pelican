@@ -171,6 +171,11 @@ pub const Modules = struct {
     /// Events produced internally (exit, governor), drained by the server.
     out: std.ArrayList(Event) = .empty,
     out_arena: std.heap.ArenaAllocator,
+    /// The journal's reason for its last refusal (disk full, read-only).
+    jdiag: store.fsutil.Diag = .{},
+    /// The cgroup the daemon ran in before it moved into runtime/ (-1 =
+    /// unknown); a clean stop moves back there and removes runtime/.
+    origin_cg: i32 = -1,
     /// Human-readable notes for modules that failed or run reduced.
     degraded: std.ArrayList([]const u8) = .empty,
     /// Child.reduced of the last light launch, described (gpa).
@@ -249,11 +254,13 @@ pub const Modules = struct {
         if (settings.rung) |r| m.rung = r;
         if (m.rung == null) try m.degrade("platform: isolation rung unknown; spawn with a command and exec are refused");
         // 2. store: takes the data dir lock, replays the journal.
-        var jd: store.fsutil.Diag = .{};
+        // In Modules, not on this stack: the journal keeps the pointer and
+        // writes later reasons (disk full, read-only) into it.
+        const jd = &m.jdiag;
         m.st = store.Store.open(gpa, io, paths.data_dir, .{
             .max_instances = m.cfg.runtime.max_instances,
             .host_storage_max = m.cfg.host.storage,
-            .journal = .{ .diag = &jd },
+            .journal = .{ .diag = jd },
         }) catch |e| {
             m.say("store {s}: {s} {s}", .{ paths.data_dir, @errorName(e), jd.message() });
             return error.StoreUnavailable;
@@ -448,7 +455,10 @@ pub const Modules = struct {
         if (tree.adoptOrKill(pa, keep, 5000)) |rec| {
             for (rec.killed) |l| self.say("cgroup: killed leftover {s}/{s} from an earlier daemon", .{ tree.base.path, l });
             for (rec.failed) |f| self.say("cgroup: leftover {s}/{s} could not be removed: {s}", .{ tree.base.path, f.leaf, @errorName(f.err) });
-            for (rec.foreign) |l| self.say("cgroup: {s}/{s} is not provably ours; left untouched", .{ tree.base.path, l });
+            for (rec.foreign) |l| {
+                if (self.reclaimStray(tree, l)) continue;
+                self.say("cgroup: {s}/{s} is not provably ours; left untouched", .{ tree.base.path, l });
+            }
             stuck = rec.failed.len > 0;
             for (rec.adopted) |*g| {
                 const id = if (std.mem.startsWith(u8, g.leaf, "i-")) g.leaf[2..] else g.leaf;
@@ -473,6 +483,7 @@ pub const Modules = struct {
             self.tree = null;
             return error.LeftoversRemain;
         }
+        self.origin_cg = originCgroup(tree.base.path[0..tree.base.rel_start]);
         tree.moveSelfToRuntime() catch |e|
             try self.degrade(try std.fmt.allocPrint(pa, "cgroup: cannot move the daemon into {s} ({s})", .{ tree.runtime.path, @errorName(e) }));
         self.say("cgroup: {s} (instances under {s}/i-<id>)", .{ @tagName(tree.mode), tree.base.path });
@@ -587,6 +598,22 @@ pub const Modules = struct {
             switch (meta.state) {
                 .active, .idle, .awaiting => _ = self.st.evict(id, null) catch |e|
                     self.say("restart: evict {s}: {s}", .{ id, @errorName(e) }),
+                // Never started: the daemon died mid-spawn, or it was queued
+                // by the governor (the queue does not survive a restart).
+                // Hibernated like the rest, so a resume launches the saved
+                // program (spec persisted before launch) instead of the
+                // record staying `created` forever.
+                .created => {
+                    _ = self.st.resumeInstance(ar.allocator(), id) catch |e| {
+                        self.say("restart: settle created {s}: {s}", .{ id, @errorName(e) });
+                        continue;
+                    };
+                    _ = self.st.evict(id, null) catch |e| {
+                        self.say("restart: settle created {s}: {s}", .{ id, @errorName(e) });
+                        continue;
+                    };
+                    self.say("restart: {s} never started (spawn interrupted or queued); hibernated, resume launches it", .{id});
+                },
                 else => {},
             }
         }
@@ -643,7 +670,14 @@ pub const Modules = struct {
         if (self.groups.getPtr(name)) |g| return g;
         const t = self.tree orelse return null;
         const ia = try self.instAlloc(name);
-        var g = try t.createInstance(ia, name);
+        var g = t.createInstance(ia, name) catch |e| blk: {
+            // An empty i-<id> left by a daemon killed mid-create: reclaim
+            // it (the store row is ours) and create it afresh.
+            if (e != error.NotOwned) return e;
+            const leaf = try std.fmt.allocPrint(ia, "i-{s}", .{name});
+            if (!self.reclaimStray(t, leaf)) return e;
+            break :blk try t.createInstance(ia, name);
+        };
         // OOM kills the whole instance, never half of it. Required when
         // the memory controller offers it.
         cgroup.fs.write(g.fd, "memory.oom.group", "1") catch |e| if (cgroup.fs.exists(g.fd, "memory.oom.group")) {
@@ -658,6 +692,21 @@ pub const Modules = struct {
         }
         try self.trackGroup(name, g);
         return self.groups.getPtr(name);
+    }
+
+    /// `leaf` = "i-<id>" under our base that is not provably ours: removed
+    /// when the store has a row for <id> and the group is empty (no
+    /// process, no child; see cgroup.Tree.reclaimEmpty). True = removed.
+    fn reclaimStray(self: *Modules, t: cgroup.Tree, leaf: []const u8) bool {
+        if (!std.mem.startsWith(u8, leaf, "i-")) return false;
+        const id = leaf[2..];
+        _ = self.st.get(id) catch return false;
+        const gone = t.reclaimEmpty(id) catch |e| {
+            self.say("cgroup: {s}/{s}: reclaim failed: {s}", .{ t.base.path, leaf, @errorName(e) });
+            return false;
+        };
+        if (gone) self.say("cgroup: removed empty {s}/{s} left by an interrupted create", .{ t.base.path, leaf });
+        return gone;
     }
 
     /// Track a new (or re-adopted) instance cgroup under a fresh generation.
@@ -786,12 +835,17 @@ pub const Modules = struct {
             // Read after the instance states. Instances live directly under
             // base, next to the daemon's runtime group: their parent charge
             // is base minus runtime; base (daemon included) is separate.
-            snap.base_memory_current = cgroup.memoryCurrent(self.io, t.base) catch 0;
-            // No direct reading of the instances' own charge exists (they
-            // sit next to runtime/ under base, and base minus runtime from
-            // two reads races): reported unknown, so the governor neither
-            // credits evicted bytes nor lands a staged shrink on a guess.
-            snap.parent_memory_current = null;
+            const base_cur: ?u64 = cgroup.memoryCurrent(self.io, t.base) catch null;
+            snap.base_memory_current = base_cur orelse 0;
+            // base IS the instances' parent cgroup, read directly after the
+            // instance states: its charge (instances, file cache reparented
+            // from evicted ones, plus the daemon's runtime/ group) is a
+            // direct, conservative reading (it over-counts by runtime/,
+            // never under-counts). Without it the governor never credited
+            // the bytes of evicted instances: every eviction stayed counted
+            // as used until a restart, and after enough of them (an OOM
+            // burst, idle evictions) admission queued `memory` forever.
+            snap.parent_memory_current = base_cur;
             snap.parent_memory_max = readMax(t.base.fd, "memory.max") orelse 0;
             if (cgroup.readPressure(self.io, t.base)) |p| {
                 snap.psi = .{ .some_avg10 = p.some_avg10, .full_avg10 = p.full_avg10 };
@@ -909,7 +963,16 @@ pub const Modules = struct {
         // only the target), so only parent.max is ever written.
         if (self.tree) |t| if (held == null) {
             var buf: [32]u8 = undefined;
-            cgroup.fs.write(t.base.fd, "memory.high", fmtMax(&buf, plan.parent.high)) catch |e|
+            // Never a parent memory.high: the daemon's own runtime/ group
+            // sits under base, and the kernel throttles every task below an
+            // ancestor over its high, the daemon included. After an OOM
+            // burst left instances over their highs, the daemon slept in
+            // mem_cgroup_handle_over_high for minutes and could not evict
+            // anything (every request timed out). The per-instance highs
+            // (sum <= pool) do the soft limiting; base memory.max stays the
+            // hard cap.
+            _ = plan.parent.high;
+            cgroup.fs.write(t.base.fd, "memory.high", "max") catch |e|
                 self.say("governor: parent memory.high: {s}", .{@errorName(e)});
             cgroup.fs.write(t.base.fd, "memory.max", fmtMax(&buf, plan.parent.max)) catch |e|
                 self.say("governor: parent memory.max: {s}", .{@errorName(e)});
@@ -1044,7 +1107,9 @@ pub const Modules = struct {
             .topic = oa.dupe(u8, topic) catch return,
             .source = oa.dupe(u8, source) catch return,
             .seq = r.seq,
-            .payload = payload,
+            // Deep copy: callers build payloads from tick-scoped memory
+            // (the exit reaper's names), gone before the server drains.
+            .payload = if (payload) |pl| (cloneJson(oa, pl) orelse return) else null,
             .owner = owner,
         }) catch {};
     }
@@ -1602,7 +1667,15 @@ pub const Modules = struct {
         _ = self.adopted.remove(name);
         if (meta.state == .evicted) return .{ .ok = "evicted" };
         if (meta.state == .created) _ = self.st.resumeInstance(a, name) catch {};
-        _ = self.st.evict(name, null) catch |e| return be.fromError(S, a, "store", "evict", e);
+        _ = self.st.evict(name, null) catch |e| {
+            // The process and cgroup are already gone: record the state
+            // that is true (evicted; resume relaunches from the files on
+            // disk), not `active`. The registry changes even when the
+            // journal cannot take the record (disk full).
+            self.st.transition(name, .evicted) catch {};
+            const o = be.fromError(S, a, "store", "evict", e);
+            return be.fail(S, o.fail.code, std.fmt.allocPrint(a, "{s}; the process is stopped and the instance is evicted, but its checkpoint was not written (the workspace files are kept)", .{o.fail.message}) catch o.fail.message);
+        };
         return .{ .ok = "evicted" };
     }
 
@@ -1669,7 +1742,18 @@ pub const Modules = struct {
                 res.durable = true;
             } else |_| {}
         } else |_| {}
+        if (!res.durable) res.seq = self.reserveSeq();
         return res;
+    }
+
+    /// A seq for an event the journal could not take (disk full): taken
+    /// from the journal's own counter, so it never repeats a seq journaled
+    /// before (also across restarts) nor one the journal hands out later
+    /// (seq 0 made the server count from 1 again after every restart).
+    fn reserveSeq(self: *Modules) u64 {
+        const seq = self.st.j.next_seq;
+        self.st.j.next_seq += 1;
+        return seq;
     }
 
     /// `actor`: whose rights the actions it fires run with; null = the
@@ -1830,9 +1914,18 @@ pub const Modules = struct {
         } else |_| {}
         var det: std.ArrayList([]const u8) = .empty;
         const pr = std.fmt.allocPrint;
-        det.append(a, pr(a, "journal: {s}", .{@tagName(self.st.j.healthState())}) catch "") catch {};
+        const jh = self.st.j.healthState();
+        if (jh == .ok or self.jdiag.len == 0)
+            det.append(a, pr(a, "journal: {s}", .{@tagName(jh)}) catch "") catch {}
+        else
+            det.append(a, pr(a, "journal: {s} ({s})", .{ @tagName(jh), self.jdiag.message() }) catch "") catch {};
         const avg: u64 = if (active > 0) used / active else self.cfg.instance.memory_default;
         det.append(a, capacityLine(a, self.budget().pool(), avg, self.cfg.runtime.max_active_instances)) catch {};
+        // The capacity line is an estimate at the average size, not the
+        // admission limit: admission reserves each instance's memory_min
+        // and shares the rest elastically.
+        const min_fit = self.budget().pool() / @max(self.cfg.instance.memory_min, 1);
+        det.append(a, pr(a, "admission: guarantees memory_min ({d} MiB) each, so up to {d} may run at once", .{ self.cfg.instance.memory_min >> 20, @min(min_fit, self.budget().max_active) }) catch "") catch {};
         if (self.last_plan.slot_shortfall > 0) det.append(a, pr(a, "governor: slot_shortfall {d}", .{self.last_plan.slot_shortfall}) catch "") catch {};
         if (self.last_plan.overcommitted) det.append(a, "governor: overcommitted (guarantees above the pool)") catch {};
         if (self.last_plan.shrink_blocked) det.append(a, "governor: parent shrink blocked") catch {};
@@ -2233,8 +2326,42 @@ pub const Modules = struct {
         while (git.next()) |k| gnames.append(a, a.dupe(u8, k.*) catch continue) catch {};
         for (gnames.items) |n| _ = self.dropGroup(n);
         self.st.sync() catch {};
+        self.leaveRuntime();
+    }
+
+    /// Clean stop: move back to the cgroup we started in. runtime/ is kept:
+    /// the tree's single-writer flock lives on its inode, and removing it
+    /// while the lock is still held would let a second daemon recreate
+    /// runtime/ and take a fresh lock before this one releases (codex r121).
+    /// The next start reuses it.
+    fn leaveRuntime(self: *Modules) void {
+        const t = self.tree orelse return;
+        if (self.origin_cg < 0) return;
+        defer {
+            fsx.closeFd(self.origin_cg);
+            self.origin_cg = -1;
+        }
+        var b: [16]u8 = undefined;
+        const pid = std.fmt.bufPrint(&b, "{d}", .{linux.getpid()}) catch return;
+        _ = t;
+        cgroup.fs.write(self.origin_cg, "cgroup.procs", pid) catch return;
     }
 };
+
+/// The daemon's current cgroup (from /proc/self/cgroup), opened under the
+/// cgroup2 mount `mount`; -1 when unknown.
+fn originCgroup(mount: []const u8) i32 {
+    var buf: [4096]u8 = undefined;
+    const f = std.posix.openatZ(linux.AT.FDCWD, "/proc/self/cgroup", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return -1;
+    defer fsx.closeFd(f);
+    const n = std.posix.read(f, &buf) catch return -1;
+    const text = buf[0..n];
+    const at = std.mem.indexOf(u8, text, "0::") orelse return -1;
+    const rel = std.mem.trimEnd(u8, std.mem.sliceTo(text[at + 3 ..], '\n'), "\n");
+    var pb: [4096 + 256]u8 = undefined;
+    const path = std.fmt.bufPrint(&pb, "{s}{s}", .{ std.mem.trimEnd(u8, mount, "/"), rel }) catch return -1;
+    return cgroup.fs.openAbsDir(path) catch -1;
+}
 
 fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: anyerror) be.Outcome(T) {
     return switch (e) {
@@ -2984,6 +3111,28 @@ test "event ACL: <id>.* of an existing instance is refused; actions need the pub
     try std.testing.expectEqual(@as(?u32, 4242), evs[1].owner);
     m.publish("pelican.daemon.note", "pelican", null, "");
     try std.testing.expectEqual(@as(?u32, null), b.drain(a)[0].owner);
+}
+
+test "publish: the queued payload survives the caller's arena (exit-path use-after-free)" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    {
+        // The exit reaper builds payloads whose strings live in its tick
+        // arena; that arena is gone before the server drains.
+        var tick = std.heap.ArenaAllocator.init(std.testing.allocator);
+        const name = try tick.allocator().dupe(u8, "m8");
+        var o = protocol.Obj.init(tick.allocator());
+        try o.str(tick.allocator(), "instance", name);
+        m.publish("m8.failed", "pelican", o.value(), "");
+        @memset(name, 0xaa);
+        tick.deinit();
+    }
+    const evs = m.backend().drain(a);
+    try std.testing.expectEqual(@as(usize, 1), evs.len);
+    try std.testing.expectEqualStrings("m8", evs[0].payload.?.object.get("instance").?.string);
 }
 
 test "governor apply: a failed eviction publishes nothing and holds admits; a failed queued launch stays visible" {

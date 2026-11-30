@@ -443,6 +443,12 @@ pub const Journal = struct {
         return error.Corrupt;
     }
 
+    /// A bad MANIFEST names the MANIFEST, not a segment offset.
+    fn manifestCorrupt(self: *Journal, why: []const u8) error{Corrupt} {
+        fsutil.diagSet(self.opts.diag, "journal corrupt: journal/" ++ manifest_name ++ ": {s}", .{why});
+        return error.Corrupt;
+    }
+
     /// Turn read-only for good; every later write fails with JournalFailed.
     fn fail(self: *Journal, why: []const u8, err: anyerror) error{JournalFailed} {
         self.health = .failed;
@@ -454,11 +460,24 @@ pub const Journal = struct {
         switch (self.health) {
             .ok => {},
             .blocked => {
-                fsutil.diagSet(self.opts.diag, "journal flush failed; appends are refused until sync() succeeds", .{});
-                return error.JournalFailed;
+                // Retry the held batch first (e.g. disk space was freed): a
+                // failed write was cut back to the durable length, so the
+                // retry rewrites the same range and no record is torn or
+                // doubled. Cleared only once a write and fsync succeed.
+                self.sync() catch |e| {
+                    if (self.health == .blocked) blockedDiag(self.opts.diag, e);
+                    return error.JournalFailed;
+                };
             },
             .failed => return error.JournalFailed,
         }
+    }
+
+    fn blockedDiag(diag: ?*fsutil.Diag, e: anyerror) void {
+        if (e == error.NoSpaceLeft or e == error.DiskQuota)
+            fsutil.diagSet(diag, "journal blocked: no space left on device; writes resume once space is freed", .{})
+        else
+            fsutil.diagSet(diag, "journal write failed ({s}); writes are retried on the next change", .{@errorName(e)});
     }
 
     pub fn healthState(self: *const Journal) Health {
@@ -570,24 +589,24 @@ pub const Journal = struct {
         };
         defer self.gpa.free(text);
         const bad = "MANIFEST unreadable";
-        const at = std.mem.lastIndexOf(u8, text[0 .. text.len -| 1], "\ncrc ") orelse return self.corrupt(0, 0, bad);
+        const at = std.mem.lastIndexOf(u8, text[0 .. text.len -| 1], "\ncrc ") orelse return self.manifestCorrupt(bad);
         const body = text[0 .. at + 1];
         const crc_s = std.mem.trim(u8, text[at + 5 ..], "\n");
-        const crc = std.fmt.parseInt(u32, crc_s, 16) catch return self.corrupt(0, 0, bad);
-        if (crc != std.hash.Crc32.hash(body)) return self.corrupt(0, 0, "MANIFEST checksum mismatch");
+        const crc = std.fmt.parseInt(u32, crc_s, 16) catch return self.manifestCorrupt(bad);
+        if (crc != std.hash.Crc32.hash(body)) return self.manifestCorrupt("MANIFEST checksum mismatch");
         var lines = std.mem.splitScalar(u8, body, '\n');
-        if (!std.mem.eql(u8, lines.next() orelse "", "pelican-journal 1")) return self.corrupt(0, 0, bad);
+        if (!std.mem.eql(u8, lines.next() orelse "", "pelican-journal 1")) return self.manifestCorrupt(bad);
         while (lines.next()) |l| {
             if (l.len == 0) continue;
             if (std.mem.startsWith(u8, l, "next ")) {
-                const n = std.fmt.parseInt(u64, l[5..], 10) catch return self.corrupt(0, 0, bad);
+                const n = std.fmt.parseInt(u64, l[5..], 10) catch return self.manifestCorrupt(bad);
                 self.next_seq = @max(self.next_seq, n);
             } else if (std.mem.startsWith(u8, l, "seg ")) {
-                const g = std.fmt.parseInt(u64, l[4..], 16) catch return self.corrupt(0, 0, bad);
+                const g = std.fmt.parseInt(u64, l[4..], 16) catch return self.manifestCorrupt(bad);
                 try self.gens.append(self.gpa, g);
-            } else return self.corrupt(0, 0, bad);
+            } else return self.manifestCorrupt(bad);
         }
-        if (self.gens.items.len == 0) return self.corrupt(0, 0, "MANIFEST lists no segment");
+        if (self.gens.items.len == 0) return self.manifestCorrupt("MANIFEST lists no segment");
         return true;
     }
 
@@ -766,7 +785,10 @@ pub const Journal = struct {
         if (self.buf.items.len == 0) return;
         if (self.file_off > 0 and self.file_off + self.buf.items.len > self.opts.segment_max) {
             self.rotate() catch |e| {
-                if (self.health == .ok) self.health = .blocked;
+                if (self.health == .ok) {
+                    self.health = .blocked;
+                    blockedDiag(self.opts.diag, e);
+                }
                 return e;
             };
         }
@@ -777,7 +799,7 @@ pub const Journal = struct {
             // retry rewrites the same range. A failed cut-back is fatal.
             f.setLength(self.io, self.file_off) catch |te| return self.fail("cannot cut a failed write back", te);
             self.health = .blocked;
-            fsutil.diagSet(self.opts.diag, "journal write failed ({s}); appends are refused until sync() succeeds", .{@errorName(e)});
+            blockedDiag(self.opts.diag, e);
             return e;
         };
         f.sync(self.io) catch |e| {
@@ -1110,6 +1132,28 @@ test "append, reopen, replay; torn tail repaired" {
     try j.replay(2, &c);
     try testing.expectEqualSlices(u64, &.{ 2, 3 }, c.seqs.items);
     try testing.expectEqual(@as(u64, 4), try j.append("d"));
+}
+
+test "a broken MANIFEST is reported as the MANIFEST, not a segment offset" {
+    var td: TestDir = .{};
+    const dd = try td.make("jman");
+    defer td.remove();
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+        defer j.close();
+        _ = try j.appendDurable(.event, "x");
+    }
+    {
+        var pb: [128]u8 = undefined;
+        const p = try std.fmt.bufPrint(&pb, "{s}/journal/" ++ manifest_name, .{dd});
+        const f = try Dir.cwd().openFile(testing.io, p, .{ .mode = .read_write });
+        defer f.close(testing.io);
+        try f.writePositionalAll(testing.io, "Q", 0);
+    }
+    var diag: fsutil.Diag = .{};
+    try testing.expectError(error.Corrupt, Journal.open(testing.allocator, testing.io, dd, .{ .diag = &diag }));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "journal/MANIFEST") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "seg-") == null);
 }
 
 test "interior corruption fails recovery with segment and offset" {
@@ -1564,6 +1608,29 @@ test "a failed flush blocks appends until sync succeeds; pending stays bounded" 
     }
     var j = try Journal.open(testing.allocator, testing.io, dd, .{});
     defer j.close();
+    try testing.expectEqual(@as(usize, 2), try countRecords(&j));
+}
+
+test "a blocked journal recovers on the next append once the write succeeds (no explicit sync, no restart)" {
+    var td: TestDir = .{};
+    const dd = try td.make("jwr");
+    defer td.remove();
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{ .sync_interval_ms = 60_000 });
+        defer j.close();
+        _ = try j.append("a");
+        j.faults.point = .journal_write;
+        try testing.expectError(error.InjectedFault, j.sync());
+        try testing.expectError(error.JournalFailed, j.append("refused"));
+        try testing.expectEqual(Health.blocked, j.healthState());
+        // Space freed: the next write retries the held batch, then appends.
+        j.faults.point = .none;
+        _ = try j.appendDurable(.event, "b");
+        try testing.expectEqual(Health.ok, j.healthState());
+    }
+    var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+    defer j.close();
+    // "a" and "b" exactly once each; the refused append never landed.
     try testing.expectEqual(@as(usize, 2), try countRecords(&j));
 }
 

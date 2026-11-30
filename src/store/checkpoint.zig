@@ -277,17 +277,24 @@ const OutFile = struct {
     fn put(self: *OutFile, bytes: []const u8) !void {
         self.crc.update(bytes);
         self.len += bytes.len;
-        try self.w.interface.writeAll(bytes);
+        self.w.interface.writeAll(bytes) catch |e| return self.cause(e);
+    }
+
+    /// The file error behind a generic WriteFailed (ENOSPC reads "no
+    /// space left on device", not WriteFailed).
+    fn cause(self: *OutFile, e: anyerror) anyerror {
+        if (e == error.WriteFailed) if (self.w.err) |fe| return fe;
+        return e;
     }
 
     fn done(self: *OutFile, io: Io) !void {
-        try self.w.interface.flush();
+        self.w.interface.flush() catch |e| return self.cause(e);
         try self.file.sync(io);
     }
 
     /// Drop everything written so far (incomplete checkpoint).
     fn reset(self: *OutFile, io: Io, buf: []u8) !void {
-        try self.w.interface.flush();
+        self.w.interface.flush() catch |e| return self.cause(e);
         try self.file.setLength(io, 0);
         self.w = self.file.writer(io, buf);
         self.crc = .init();
