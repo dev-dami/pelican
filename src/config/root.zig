@@ -33,7 +33,7 @@ pub const Host = struct {
     /// (each instance still has instance.pids_max).
     pids_max: u32 = 0,
     /// Bits per second, per instance and direction, enforced by the egress
-    /// proxy (full rung, network = "allow"). 0 = unlimited.
+    /// proxy (network = "allow"). 0 = unlimited.
     network_bandwidth: u64 = 100_000_000,
 };
 
@@ -134,17 +134,18 @@ pub const Hibernation = struct {
     suspend_enabled: bool = false,
 };
 
-/// deny: no network (full rung: own net namespace, loopback only).
-/// allow: full rung keeps its own net namespace and reaches out only
-///   through the daemon's egress proxy (HTTPS_PROXY), filtered by
-///   egress_allow and the private-address policy; light rung: host network.
+/// deny: no network (own net namespace, loopback only).
+/// allow: full and light rungs keep their own net namespace and reach out
+///   only through the daemon's egress proxy (HTTPS_PROXY), filtered by
+///   egress_allow and the private-address policy. A light host that cannot
+///   create a net namespace refuses it (choose "host" explicitly).
 /// host: legacy, NOT isolated: the instance shares the host network
 ///   namespace (host loopback services and abstract unix sockets).
 pub const Network = enum { deny, allow, host };
 
 pub const Security = struct {
     network: Network = .deny,
-    /// network = "allow" (full rung): hosts the egress proxy may reach.
+    /// network = "allow" (full and light rungs): hosts the egress proxy may reach.
     /// Empty = any public host. Entries: "api.anthropic.com" (exact),
     /// "*.openai.com" (any subdomain), "*", or an IP literal. Loopback,
     /// link-local (metadata 169.254.169.254), private (RFC 1918/ULA) and
@@ -168,6 +169,28 @@ pub const Security = struct {
     /// Group allowed to connect to the daemon socket. null = only root and
     /// the daemon's own uid (TOML: leave the key out).
     socket_group: ?[]const u8 = null,
+};
+
+/// `[agents]`: Claude Code / Codex per-turn agents (card a2-turn). The
+/// binary paths and base URLs are trusted operator config: the CLI sends the
+/// API key to the base URL. `creds.*` keys may also be written as an
+/// `[agents.creds]` table.
+pub const Agents = struct {
+    /// Path of the `claude` binary; "" = look it up in the daemon's PATH.
+    /// Symlinks are resolved (claude lives at ~/.local/share/claude/versions/<v>).
+    claude: []const u8 = "",
+    /// Path of the native `codex` binary; "" = PATH. An npm wrapper
+    /// (codex.js) is resolved to the vendored musl binary next to it.
+    codex: []const u8 = "",
+    /// API base URL override (a proxy, or a test mock); "" = the CLI default.
+    claude_base_url: []const u8 = "",
+    codex_base_url: []const u8 = "",
+    /// Default per-turn timeout; the whole turn's process tree is killed then.
+    turn_timeout_ms: u64 = 600_000,
+    /// Files holding the API keys, read by the daemon at turn time. Must be
+    /// regular files owned by the daemon user, mode 0600 or stricter.
+    @"creds.claude_api_key_file": []const u8 = "",
+    @"creds.openai_api_key_file": []const u8 = "",
 };
 
 /// One `[actions.<name>]` table (§5).
@@ -195,6 +218,7 @@ pub const Config = struct {
     scheduler: Scheduler = .{},
     hibernation: Hibernation = .{},
     security: Security = .{},
+    agents: Agents = .{},
     actions: []const Action = &.{},
 };
 
@@ -874,6 +898,7 @@ pub const Changes = struct {
     scheduler: bool = false,
     hibernation: bool = false,
     security: bool = false,
+    agents: bool = false,
     actions: bool = false,
 
     pub fn any(c: Changes) bool {
@@ -1011,6 +1036,17 @@ pub const default_template =
     \\                           # ("" = the pelican entry in /etc/subuid and /etc/subgid)
     \\# socket_group = "pelican"   # opt-in: this group may use the daemon socket
     \\#                            # (default: only root and the daemon's own user)
+    \\
+    \\[agents]
+    \\# Claude Code / Codex as per-turn agents (`pelican spawn <n> --agent claude`, `pelican turn`).
+    \\claude = ""                # claude binary; "" = found in the daemon's PATH (symlinks resolved)
+    \\codex = ""                 # native codex binary; "" = PATH (an npm wrapper is resolved)
+    \\claude_base_url = ""       # API base URL override (trusted: the API key is sent there)
+    \\codex_base_url = ""
+    \\turn_timeout = "10m"       # a turn running longer is killed (its whole process tree)
+    \\# API keys: files owned by the daemon user, mode 0600, read at each turn.
+    \\creds.claude_api_key_file = ""
+    \\creds.openai_api_key_file = ""
     \\
     \\# Actions run a command in an instance when an event arrives. Example:
     \\# [actions.review]

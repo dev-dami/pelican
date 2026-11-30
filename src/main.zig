@@ -48,6 +48,7 @@ pub const routes = [_]Route{
     .{ .name = "daemon", .run = daemon.cmd },
     .{ .name = "spawn", .run = viaClient(.spawn) },
     .{ .name = "exec", .run = viaClient(.exec) },
+    .{ .name = "turn", .run = viaClient(.turn) },
     .{ .name = "read", .run = viaClient(.read) },
     .{ .name = "write", .run = viaClient(.write) },
     .{ .name = "emit", .run = viaClient(.emit) },

@@ -48,7 +48,7 @@ The targets are stretch goals, not measurements. Not in v0.1: `fork`, workspace 
 
 v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock and seccomp. **Instances share the host kernel.** One kernel privilege-escalation bug can let an instance escape. Pelican Core is **not** a microVM and does not offer hardware isolation. If you run untrusted code, put Pelican Core inside a VM.
 
-Network: on the `full` rung every instance has its own net namespace. With `security.network = "allow"` it reaches out only through the daemon's egress proxy (`HTTPS_PROXY`), which refuses host loopback, private, link-local and metadata addresses and can be limited to `security.egress_allow` hosts. On the rootless `light` rung, `"allow"` still shares the host network namespace, so instances can reach services on the host's 127.0.0.1 (ssh, databases); the legacy `network = "host"` does the same on any rung. Keep the default `network = "deny"` where you can; see [docs/INSTALL.md](docs/INSTALL.md#isolation-rungs).
+Network: on the `full` and rootless `light` rungs every instance has its own net namespace. With `security.network = "allow"` it reaches out only through the daemon's egress proxy (`HTTPS_PROXY`), which refuses host loopback, private, link-local and metadata addresses and can be limited to `security.egress_allow` hosts. A light host that cannot create a net namespace refuses `"allow"` rather than share the host network. The legacy `network = "host"` shares the host network namespace on any rung, so instances can reach services on the host's 127.0.0.1 (ssh, databases). Keep the default `network = "deny"` where you can; see [docs/INSTALL.md](docs/INSTALL.md#isolation-rungs).
 
 ## Quick start
 
@@ -69,6 +69,7 @@ pelican --help                       # every command
 pelican doctor                       # what this host allows, and the isolation rung
 pelican status                       # the daemon is up
 pelican image create minimal         # the base rootfs for instances; needs a static busybox on the host (Ubuntu: apt install busybox-static). A `host` image, if built, takes precedence
+pelican image create agent           # rootfs for Claude Code / Codex turns: busybox + git + CA certs (+ ssh, rg), copied from the host (apt install git ca-certificates busybox-static); ~36 MiB
 pelican spawn hello -- sleep 3600    # an instance with one long-running process
 pelican list
 pelican exec hello -- echo hi
@@ -83,6 +84,25 @@ In a script, pipe the content in instead: `echo hello | pelican write hello note
 `pelican help <command>` shows each command's options.
 `tests/e2e/t_docs_commands.sh` checks that these lines still parse, and as
 root runs them against a temporary daemon.
+
+## Agents: Claude Code and Codex
+
+An agent instance runs no process between turns; each `pelican turn` runs the
+CLI once, headless, resuming its own session (see
+[docs/INSTALL.md](docs/INSTALL.md#agents-claude-code-codex) for `[agents]`
+and the API key files).
+
+```sh
+pelican image create host                      # full rung: host userland (glibc, bash, git)
+pelican spawn helper --agent claude            # or: --agent codex --model gpt-5.1-codex
+pelican turn helper "list the files and write a short README"
+pelican turn helper "now add a build section"  # resumes the same session
+pelican hibernate helper                       # the session survives on disk
+```
+
+The reply streams to stdout, tool calls to stderr; `--json` prints every
+`helper.agent.*` event. `pelican await 'helper.agent.*'` watches turns from
+elsewhere.
 
 ## Docs
 

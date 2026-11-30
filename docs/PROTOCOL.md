@@ -264,6 +264,12 @@ non-empty `write` of a stopped instance fail with `limit_reached`; so do
 | `memory_max` | int | bytes; default `instance.memory_default`, must lie within `instance.memory_min`..`memory_max` |
 | `cpu_weight` | int | 1..10000 |
 | `argv` | string[] | optional; when given, the instance is launched and its state becomes `active` |
+| `agent` | string | optional, `claude` or `codex`: a per-turn agent instance (see `turn`); refused together with `argv` |
+| `model` | string | with `agent`: the model passed to the CLI (default: the CLI's own) |
+| `tools` | string[] | with `agent`: claude `--allowedTools` (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`; codex ignores it) |
+
+`agent`, `model` and `tools` are recorded in the instance's `agent.json`
+(daemon-owned, next to its workspace) before the reply.
 
 ```
 > {"v":1,"id":5,"method":"spawn","params":{"name":"web","memory_max":268435456,"argv":["sleep","600"]}}
@@ -299,6 +305,72 @@ A process killed by a signal reports `{"exit_code":137,"signal":9}`
 `internal` error, never an exit code. If the client disconnects (or the
 daemon stops), the process is killed through its pidfd and reaped.
 `pelican exec` exits with the child's exit code.
+
+### turn (streamed)
+
+One agent turn in an instance spawned with `agent` (card a2-turn). The
+daemon runs the instance's CLI once, headless (`claude -p --resume <id>` /
+`codex exec resume <id>`), inside the instance with the same isolation as a
+launch (rung, cgroup, Landlock, seccomp), stdin `/dev/null`, cwd the
+workspace. Between turns the instance runs no process.
+
+| Param | Type | Notes |
+| --- | --- | --- |
+| `instance` | string | required (`name` is accepted too) |
+| `prompt` | string | required, 1 byte .. 124 KiB (126976 bytes: one argv element, under the kernel's 128 KiB MAX_ARG_STRLEN), no NUL |
+| `timeout_s` | int | optional; default config `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
+
+Refusals: over its storage limit or host.storage (`limit_reached`, as for
+`exec`), not an agent instance or hibernated (`invalid_state`; resume it
+first), a turn already running on it (`busy`: one turn at a time per
+instance, not queued), CLI binary not found (`not_found`), unsafe key file
+(`permission_denied`), the rungs' exec gates as for `exec`.
+
+While it runs the daemon streams `event` messages (same `id`), each also
+delivered to matching `await`s of the instance's owner and admins (not
+journaled). Topic `<instance>.agent.<kind>`, payload always has `instance`
+and `agent`:
+
+| kind | payload |
+| --- | --- |
+| `session` | `session` (the CLI session id), `resumed` (bool) |
+| `text_delta` | `text` (claude partial output) |
+| `text` | `text` (a whole assistant message) |
+| `tool_use` | `id`, `name`, `input` |
+| `tool_result` | `id`, `output`, `is_error` |
+| `usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude) |
+| `result` | `ok`, `message` (the CLI's end of turn) |
+| `notice` | `message` (retries, codex errors, dropped over-long lines) |
+| `error` | `reason`, `message` (the turn failed; sent before the error reply) |
+
+Strings are cut at 64 KiB and the configured API key is replaced by
+`[REDACTED]`. The CLI's stdout is parsed line by line with a 256 KiB line
+cap; a client that stops reading is dropped at the per-connection output cap
+(8 MiB) and its turn killed.
+
+The final reply when the CLI printed a result:
+
+```
+> {"v":1,"id":9,"method":"turn","params":{"instance":"helper","prompt":"add a README"}}
+< {"v":1,"id":9,"event":{"topic":"helper.agent.session","source":"pelican","seq":41,"payload":{"session":"d392...","resumed":true,"instance":"helper","agent":"claude"}}}
+< {"v":1,"id":9,"event":{"topic":"helper.agent.text","source":"pelican","seq":42,"payload":{"text":"Done.","instance":"helper","agent":"claude"}}}
+< {"v":1,"id":9,"result":{"instance":"helper","agent":"claude","ok":true,"message":"Done.","session":"d392...","session_saved":true,"exit_code":0,"duration_ms":2310,"tool_calls":1,"usage":{"input_tokens":200,"output_tokens":100,"cache_read_tokens":0,"cache_write_tokens":0}}}
+```
+
+`ok` is the CLI's own verdict. A CLI that exits without a result is
+`turn_failed` with the exit code or signal and the last 4 KiB of its stderr;
+a deadline is `timeout`. Once the CLI exits, its pipes get 2 s (tool
+children still writing); then whatever is left is killed and the turn
+completes normally. If the instance is hibernated, destroyed or stopped by
+a storage verdict during a turn, the turn's tree is killed and reaped first,
+a `result` event `{"ok":false,"error":"instance stopped"}` is sent and the
+reply is `invalid_state`; nothing is saved. A session id the CLI prints that
+is not `[A-Za-z0-9._:-]{1,128}` (no leading `-`) fails the turn
+(`turn_failed`) and is never saved. A cancelled turn (client gone, daemon stopping) is
+killed. The CLI session id is saved in `agent.json` whenever the CLI printed
+one (also for a failed turn), so the next turn resumes it; hibernate and
+resume keep it. `pelican turn` exits 0 when `ok`, 1 otherwise, 124 on a
+timeout.
 
 ### read
 

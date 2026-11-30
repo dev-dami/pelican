@@ -67,7 +67,7 @@ compression = "lz4"
 lazy_restore = true
 
 [security]
-network = "deny"        # "deny", "allow" (full rung: egress proxy) or "host" (legacy, not isolated)
+network = "deny"        # "deny", "allow" (egress proxy) or "host" (legacy, not isolated)
 egress_allow = []       # network = "allow": hosts the proxy may reach; [] = any public host
 egress_max_connections = 512   # proxied connections open at once, all instances
 privileged = false
@@ -273,6 +273,61 @@ sail image extend minimal --with zig
 
 Instances share read-only toolchain layers. Each one keeps its own writable workspace.
 
+### The `agent` base image (v0.2)
+
+`pelican image create agent` (alias `pelican image build --base agent`) builds the
+rootfs that Claude Code and Codex turns run on. It is a single copied layer,
+built from the host's own binaries: no downloads, no package manager.
+
+| Part | Source | How |
+|---|---|---|
+| shell + coreutils | static busybox (`busybox-static`) | copy + applet links, as `minimal` |
+| git, `git-remote-http(s)` | host git (`/usr/lib/git-core`) | copy + ELF closure (PT_INTERP + DT_NEEDED, from `elf.zig`) |
+| ssh, rg | host, when present | copy + ELF closure; skipped with a warning if absent |
+| CA certificates | `/etc/ssl/certs/ca-certificates.crt` | copy (one bundle file; its realpath must be under `/etc/ssl`, `/usr/share/ca-certificates` or `/etc/pki`, and it must be PEM certificates with no `PRIVATE KEY`) |
+| C.UTF-8 locale, git templates | `/usr/lib/locale/C.utf8`, `/usr/share/git-core/templates` | copy |
+| glibc compat libs (libm, libdl, librt, libpthread, libgcc_s, libstdc++) and claude's own closure | host lib dirs | copy, so a bound claude (a glibc Bun build) runs |
+| `/etc/passwd`, `/etc/group` | generated | root (the instance user, uid 0 in its user namespace) with HOME `/workspace` |
+| `/etc/gitconfig` | generated | identity `Pelican Agent <agent@pelican.invalid>`, `safe.directory` = `/workspace`, `/workspace/*` and `/home/agent` (never `*`), `init.defaultBranch=main`, CA bundle |
+| `/etc/profile`, `/etc/environment` | generated | `LANG=LC_ALL=C.UTF-8`, `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS` |
+| `/opt/pelican/agents/{claude,codex}` | empty dirs | mountpoints for the agent CLIs |
+
+On Ubuntu 24.04 the layer is about 36 MiB on disk. A hard cap of 128 MiB is
+charged while files are copied, so a build that would pass it aborts mid-copy
+and publishes nothing. Copies rather than binds keep
+the image independent of host upgrades. They also mean the full rung needs no
+image binds just to run git.
+
+The claude and codex binaries are not in the image. Turns bind them read-only:
+the claude release dir (`~/.local/share/claude/versions`, exec
+`/opt/pelican/agents/claude/<version>`) and the codex vendor dir (the static musl
+build behind the npm wrapper, exec `/opt/pelican/agents/codex/bin/codex`). The
+same binds can be baked into a derived image with
+`pelican image extend agent --with bind:/host/dir:/opt/pelican/agents/claude`.
+`bind:` sources are resolved to their realpath at build time and, as root, must
+sit on a root-owned, not group/other-writable chain (checked again at every
+launch). A source is refused when it is `/`, `/root`, `/home` or a whole
+`/home/<user>`; when it is, lies under, or contains `/proc`, `/sys`, `/dev`,
+`/run`, `/var/run`, `/etc/ssh`, `/etc/sudoers.d`, pelican's config, data or
+run dir, or the password files (`/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`);
+when a component of its path is a credential dir (`.ssh`, `.gnupg`, `.aws`,
+`.kube`, `.docker`, `.config`, `.claude`, `.codex`); or when anything under
+it is a unix socket, fifo or device node. The socket walk never follows
+links and is bounded (200,000 entries, 32 levels; a bigger tree is refused).
+It runs at build time only. The path rules are checked again at every launch.
+Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime` are
+refused. The full rung mounts every image bind read-only, nosuid and nodev
+(isolation `Rootfs.binds`). A bind whose source cannot be opened or mounted
+fails the launch; the instance never starts without it.
+
+Discovery of git, certs, claude and codex (with versions read from the
+install layout, never by running them) lives in `platform/agents.zig`.
+`pelican doctor` and the image builder both use it. Configured `[agents]
+claude`/`codex` paths win. Otherwise PATH is searched, plus `~/.local/bin`
+when not root. As root, only files owned by root (or by `SUDO_UID`) count.
+Codex's `package.json` is opened `O_NOFOLLOW|O_NONBLOCK`, must be a regular
+file and is read up to 256 KiB.
+
 ## 8. Performance-first design
 
 One second is the most a normal startup may take. It is a ceiling, not the average to aim for.
@@ -338,9 +393,9 @@ One project, one Zig codebase, one distributed binary that can launch its own wo
 - **Isolated:** each instance has its own filesystem, memory, processes and permissions.
 - **Standalone:** no Docker, KVM, Firecracker, Redis or Kubernetes required.
 
-**Network on the full rung:** every instance has its own net namespace (loopback up), except with the legacy `security.network = "host"`. With `"allow"` the daemon (src/egress) runs a per-instance proxy. Its listener is made in the launch's pre-start step, after the child's namespaces exist and before the program is released: a forked helper setns()es into the child's net namespace (and, when not root, its user namespace first), brings loopback up, binds `127.0.0.1:3128` and passes the listening socket back over SCM_RIGHTS, so the daemon's own threads never change namespace and the program can never run without (or ahead of) its proxy. One acceptor thread per instance and one thread per connection (at most 64 per instance and `security.egress_max_connections` per daemon, default 512; past either: 503; EMFILE/ENFILE on accept backs off 100 ms) parse an HTTP `CONNECT` head (8 KiB, 100 lines, 10 s deadline; absolute-URI `http://` is refused with 405, as forwarding it would need Host rewriting and per-request framing), check the host against `security.egress_allow`, resolve it with a small built-in resolver (/etc/hosts, then A + AAAA over UDP to the resolv.conf servers, 5 s total, at most 16 addresses kept, no search domains, no TCP fallback), drop special addresses (loopback, link-local/metadata, RFC 1918, CGNAT, ULA, multicast, and the host's own interface addresses from a netlink RTM_GETADDR dump cached 5 s; any lookup failure counts as a host address) unless an exact entry names the host, connect, and relay with a per-direction token bucket (`host.network_bandwidth`, also charged for tunnel bytes sent with the head; any nonzero rate is at least 1 B/s). Every wait (head read, DNS, connect, write, relay, rate limit) polls one eventfd and has a deadline, so hibernate, destroy and exit stop the proxy, join its threads and close its fds in bounded time before the instance is untracked. The instance env gets `HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) and `NO_PROXY`. Re-adopt after a daemon crash checks each full-rung instance's net namespace against the config: in the host namespace while `network` is not `"host"` it is refused (killed; resume starts it isolated); in its own namespace with `"allow"` the proxy is started again the same way.
+**Network on the full rung:** every instance has its own net namespace (loopback up), except with the legacy `security.network = "host"`. With `"allow"` the daemon (src/egress) runs a per-instance proxy. Its listener is made in the launch's pre-start step, after the child's namespaces exist and before the program is released: a forked helper setns()es into the child's net namespace (and, when not root, its user namespace first), brings loopback up, binds `127.0.0.1:3128` and passes the listening socket back over SCM_RIGHTS, so the daemon's own threads never change namespace and the program can never run without (or ahead of) its proxy. One acceptor thread per instance and one thread per connection (at most 64 per instance and `security.egress_max_connections` per daemon, default 512; past either: 503; EMFILE/ENFILE on accept backs off 100 ms) parse an HTTP `CONNECT` head (8 KiB, 100 lines, 10 s deadline; absolute-URI `http://` is refused with 405, as forwarding it would need Host rewriting and per-request framing), check the host against `security.egress_allow`, resolve it with a small built-in resolver (/etc/hosts, then A + AAAA over UDP to the resolv.conf servers with random query ids, 5 s total, at most 16 addresses kept, no search domains, no TCP fallback; an answer counts only if it echoes exactly our question (name, type, class IN), and only records of the asked type whose owner is the name or a CNAME target reached from it count; names are decoded with 63-byte labels, 255 bytes total, compared as wire labels (a label containing '.' never matches two labels), and compression pointers that go backward and land on the start of a label already read; the resolver files are read with blocking reads outside the cancellable wait, and a partial last line of a hosts file over 64 KiB is dropped), drop special addresses (loopback, link-local/metadata, RFC 1918, CGNAT, ULA, multicast, and the host's own interface addresses from a netlink RTM_GETADDR dump cached 5 s for hits, while a "not a host address" answer always comes from a dump made for that check (a miss on the cache re-dumps); an interrupted dump (NLM_F_DUMP_INTR) or any lookup failure counts as a host address) unless an exact entry names the host, connect, and relay with a per-direction token bucket (`host.network_bandwidth`, also charged for tunnel bytes sent with the head; counted in bits, so a rate is never rounded above its cap, with the elapsed time clamped and multiplied in 128 bits (no overflow after a long idle); a rate under 8 bit/s moves one byte every 8/rate seconds). Every wait (head read, DNS, connect, write, relay, rate limit) polls one eventfd and has a deadline, so hibernate, destroy and exit stop the proxy, join its threads and close its fds in bounded time before the instance is untracked. The instance env gets `HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) and `NO_PROXY`. Re-adopt after a daemon crash checks each instance's net namespace (full and light) against the config, by namespace identity (nsfs device + inode) over its complete cgroup.procs list: one process in the host namespace while `network` is not `"host"`, or processes split across namespaces, and the instance is refused (killed; resume starts it isolated). With `"allow"` the proxy is started again in exactly the verified namespace: the daemon pins a process with a pidfd, opens its `ns/net` once, checks the process is still alive and the fd's identity is the validated one (a reused pid cannot redirect the listener), takes the owning user namespace from that fd (NS_GET_USERNS), and the helper re-checks the identity on the fd it joins and after setns. If that or the proxy start fails, the instance is refused too, never adopted without its proxy. A rootless daemon restarted after a crash cannot rejoin its delegated cgroup (controllers enabled, children: EBUSY); started in the tree's own leaf `<delegated>/pelican/runtime`, it treats `<delegated>` as its delegated cgroup and re-adopts the tree, but only if the tree's deployment marker (`user.pelican.deployment` on `<delegated>/pelican`, the data dir, recorded when the tree is made) names this daemon's data dir; otherwise it refuses before moving or adopting anything, so a second deployment under the same uid cannot take over the first one's tree. The adopt scan pins each cgroup member (pidfd, membership checked on the pidfd, `ns/net` opened, still alive), skips members that exit, and binds the proxy through that pinned namespace fd. A light `deny` launch that got no net namespace (the host refused it; seccomp's no-sockets fallback) is recorded in its launch record before it runs, and re-adopt accepts its host namespace; `allow` never accepts it. An exec into a light `allow` instance without a pid namespace is refused (it could not join the instance's net namespace).
 
-**Network on the light rung:** with `security.network = "deny"` the instance gets its own net namespace (loopback only) and, on Landlock ABI 4+, TCP bind and connect are denied as well. With `"allow"` it shares the host net namespace and Landlock leaves TCP alone, so agents reach LLM APIs and can bind dev servers; this includes services listening on the host's 127.0.0.1.
+**Network on the light rung:** the instance always gets its own net namespace (inside its unmapped user namespace), except with the legacy `"host"`, which carries the same warning as on full. With `security.network = "deny"` its loopback stays down and, on Landlock ABI 4+, TCP bind and connect are denied as well. With `"allow"` (isolation `Spec.net_proxy`) Landlock leaves TCP alone, seccomp keeps inet/inet6 (unix and vsock denied), and the daemon runs the same egress proxy as on full: the rootless daemon owns the instance's user namespace, so the pre-start helper can setns() into it and then into the net namespace, bring loopback up (the instance itself holds no capabilities there on AppArmor-restricted hosts) and bind `127.0.0.1:3128`. A refused net namespace fails the launch with a message naming `network = "host"` and root mode; there is no fallback to the host network. Re-adopt restores the proxy as on full. An exec into a light instance without a pid namespace (fallback hosts only) gets a fresh net namespace without the proxy, so it has no network rather than the host's.
 
 **Unix sockets:** every rung that installs seccomp (full and light, whatever the network policy) fails `socket(AF_UNIX)` with EPERM; `socketpair(AF_UNIX)` stream/seqpacket still works because it is connected at birth and names no address. Why: Landlock ABI 4 limits file opens but does not mediate `connect()` on a pathname unix socket, and the light rung has no mount namespace, so an instance could otherwise reach the operator's systemd user bus (`/run/user/<uid>/bus`) and run commands outside the sandbox via `StartTransientUnit`; any instance in the host network namespace would also reach host abstract sockets. An AF_UNIX socket passed as stdio is refused (SCM_RIGHTS could hand in a host socket) and every other inherited fd is closed at exec. The only opt-in is the isolation `Spec.allow_unix` flag, off by default and not exposed in config. `limits_only` installs no seccomp and is not a boundary.
 
@@ -357,7 +412,8 @@ what the daemon must run, and parses what the CLI prints. Each turn is one
 headless process that exits when the turn ends; the CLI's own session file
 (under the agent's home) carries the conversation, so an idle agent costs no
 process and no RAM (spike-wave: 518/518 turns green, CPU per turn is the
-binding cost). The daemon wiring is card a2-turn.
+binding cost). The daemon wiring (card a2-turn) is `src/daemon/turn.zig`,
+described at the end of this section.
 
 | Call | Returns |
 | --- | --- |
@@ -407,11 +463,71 @@ buffer (`default_max_line` 256 KiB) plus a per-line arena retained up to
 (claude retries an auth failure 10 times with backoff), so the daemon needs a
 turn timeout.
 
+### Daemon wiring: `turn` (src/daemon/turn.zig)
+
+- **Instance:** `spawn <n> --agent claude|codex [--model m] [--tools a,b]`
+  makes a workspace-only instance (no program) and writes
+  `<data>/instances/<n>/agent.json` (`kind`, `model`, `tools`, later
+  `session`), daemon-owned, written tmp + fsync + rename.
+- **Turn** (`turn {instance, prompt, timeout_s?}`): refused when hibernated,
+  when not an agent instance, or when a turn already runs there (`busy`, one
+  per instance). The instance cgroup must be empty (leftovers are killed
+  first) and gets the instance's limits. Then: resolve the binary, read the
+  key file, `agents.plan`, write the home files, launch through
+  `Modules.launchWith` (the same `launch` path a program uses: rung, cgroup,
+  Landlock, seccomp, uid pool, egress proxy for full + `allow`) with stdout
+  and stderr pipes. The server owns the process like an `exec` (pidfd,
+  pipes) plus a deadline; `TurnSink` (backend.zig) gets stdout bytes and
+  returns `<inst>.agent.*` events, keeps a 4 KiB stderr tail, and on exit
+  answers, saves the session id, kills anything left in the cgroup and stops
+  the turn's egress proxy. Timeout or disconnect: `cgroup.kill` + SIGKILL.
+- **Agent home:** `<data>/instances/<n>/agent/`, owned by the instance's
+  host uid (its launch record), written with openat2 beneath the home, no
+  symlinks, temp file renamed over the old (the instance can write there).
+  Full rung: bound read-write at `/home/agent`; light: a Landlock rw path,
+  `HOME` is the host path, `TMPDIR` the instance tmp dir.
+- **Binaries** (zero copy, one page cache for every instance): `[agents]
+  claude/codex` or the daemon's PATH, symlinks resolved; codex's npm wrapper
+  resolves to the vendored musl binary. Full rung: a read-only bind at
+  `/opt/pelican/agents/<kind>` of the binary's dir (claude: `versions/`,
+  exec `.../claude/<version>`; codex: its vendored `<triple>/` package, exec
+  `bin/codex`, `codex-path` first on PATH, since codex finds its helpers next
+  to itself). Light: a Landlock read+exec rule on the same dir. Binds come
+  from `isolation.Rootfs.binds`, which also mounts the image's own host
+  binds (`host` image): re-opened in the child with no symlinks, checked
+  against the parent's pin, nosuid,nodev, ro unless writable.
+- **Env:** the adapter's env, `PATH`, `PELICAN_INSTANCE`, `LANG`/`LC_ALL`
+  `C.UTF-8`, `SSL_CERT_FILE`/`SSL_CERT_DIR`/`NODE_EXTRA_CA_CERTS`, the egress
+  proxy variables on full + `allow`.
+- **Credentials** (`readCreds`, a2-creds extends it): `[agents.creds]
+  claude_api_key_file` / `openai_api_key_file`, read at every turn; the file
+  must be regular, owned by the daemon user, mode 0600 or stricter, at most
+  16 KiB, one line. The key goes only into the CLI's env: never into
+  `agent.json`, the journal or the log, and is redacted from events.
+- **Ownership:** a turn belongs to its instance: hibernate, destroy and a
+  storage stop kill its tree (`cgroup.kill` on the turn's own cgroup fd,
+  SIGKILL on its pidfd) and wait until it is gone (else the stop is refused
+  and retried). The turn's end checks the instance's `created_ms` before it
+  touches `agent.json`, and never resolves the cgroup by name, so a
+  same-name respawn is never touched. Without a cgroup the leader is its pid
+  namespace's init: killing it ends the namespace. Turns run with
+  RLIMIT_CORE 0 (the key is in their env); the agent home is outside the
+  checkpoint trees (session/, workspace/, upper/).
+- `sandboxed` is true on full and light, false on limits_only (codex keeps
+  its own sandbox there).
+- Not yet: governor admission of turns (K live turns, CPU-gated, per the
+  ADR), turns queued instead of refused, auto-resume of a hibernated
+  instance, re-adopting a turn across a daemon restart.
+
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and
 random input, deep nesting. `tests/e2e/t_a2_agent_live.sh` runs both CLIs with
 the module's exact argv/env/files (first turn + resume) against
 `tests/e2e/a2_agent_mock.js`, as root and as a temp non-root user.
+`tests/e2e/t_a2turn_agents.sh` drives `pelican spawn --agent` / `pelican turn`
+against a real daemon (root: full rung, `--rootless`: light): resume across
+turns and across hibernate/resume, a tool's shell command running in the
+instance, busy refusal, timeout killing the tree, key redaction.
 
 ## 13. Store: journal durability
 

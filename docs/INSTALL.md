@@ -15,6 +15,21 @@ Needs Linux 6.5 or later with cgroup v2, on x86_64 or aarch64. The daemon
 checks for `SO_PEERPIDFD` (6.5) and `openat2` at startup and refuses to start
 without them. Tested on Ubuntu 24.04 (kernel 6.8). Building the `minimal`
 image needs a static busybox on the host (Ubuntu: `apt install busybox-static`).
+The `agent` image, which Claude Code and Codex turns run on, also needs git and
+CA certificates, and it picks up ssh and ripgrep if they are installed:
+
+```sh
+sudo apt install busybox-static git ca-certificates   # required for `pelican image create agent`
+sudo apt install openssh-client ripgrep               # optional, copied when present
+pelican doctor                                        # "agent image: can be built", plus claude/codex versions
+pelican image create agent                            # about 36 MiB, copied from the host
+```
+
+claude (`curl -fsSL https://claude.ai/install.sh | bash`) and codex
+(`npm install -g @openai/codex`) are installed on the host, not in the image.
+Turns bind them read-only at `/opt/pelican/agents/<kind>`. Install claude before
+building the image so that its exact libraries are copied (the common glibc set
+is copied either way).
 
 ## Quick install
 
@@ -170,6 +185,36 @@ after installing.
 Install paths may contain spaces, `&` or `%`; the installer quotes `ExecStart`
 for systemd. systemd allows no quotes or backslashes in an executable path, so
 the installer refuses those when it writes a unit (`--no-systemd` still works).
+
+### Agents (Claude Code, Codex)
+
+Agent instances run the host's `claude` / `codex` binaries, bound read-only
+into each instance (no copy). Install the CLIs on the host, then:
+
+```toml
+[agents]
+claude = ""        # "" = found in the daemon's PATH; symlinks are resolved
+codex = ""         # the native binary; an npm wrapper (codex.js) is resolved
+turn_timeout = "10m"
+
+[agents.creds]
+claude_api_key_file = "/etc/pelican/claude.key"
+openai_api_key_file = "/etc/pelican/openai.key"
+```
+
+A system service's PATH does not include `~/.local/bin`: set the paths
+explicitly, e.g. `claude = "/root/.local/bin/claude"`. As root, every
+directory on the binary's path must be root-owned and not group/other
+writable (it is bound into instances). Key files: one line, owned by the
+daemon user, `chmod 600`; read at every turn, never stored. The CLI sends the
+key to `claude_base_url` / `codex_base_url` when set (a proxy): trusted
+config only. For the full rung with `security.network = "allow"`, turns
+reach the API through the egress proxy.
+
+```sh
+pelican spawn helper --agent claude
+pelican turn helper "add a README with build steps"
+```
 
 ### Changing settings on a running daemon
 
@@ -470,7 +515,7 @@ Pelican picks the strongest isolation the host allows when the daemon starts.
 | Rung | When | What an instance gets |
 | --- | --- | --- |
 | `full` | root, or rootless where unprivileged user namespaces keep their capabilities | user, pid, mount, net, ipc and uts namespaces (own net namespace with every network setting but `host`; `allow` = egress proxy); a private overlay rootfs with `pivot_root`; Landlock; seccomp; cgroup limits |
-| `light` | rootless where user namespaces are restricted (Ubuntu 24.04 by default) | user (unmapped), pid, net, ipc and uts namespaces; no private filesystem view, so Landlock pins the workspace; network `deny`: own net namespace plus Landlock TCP bind/connect denial (ABI 4+), network `allow`: host net namespace (host 127.0.0.1 services included) with TCP left alone; seccomp (also blocks creating unix sockets, which Landlock does not cover); `no_new_privs`; rlimits; cgroup limits if delegated |
+| `light` | rootless where user namespaces are restricted (Ubuntu 24.04 by default) | user (unmapped), pid, net, ipc and uts namespaces; no private filesystem view, so Landlock pins the workspace; network `deny`: own net namespace plus Landlock TCP bind/connect denial (ABI 4+), network `allow`: own net namespace reached only through the egress proxy (Landlock leaves TCP alone; a host that refuses the namespace refuses `allow`); seccomp (also blocks creating unix sockets, which Landlock does not cover); `no_new_privs`; rlimits; cgroup limits if delegated |
 | `limits_only` | no usable namespaces | resource limits only. **This is not a security boundary.** Instances can see and touch everything the daemon's user can. |
 
 **Instance ids (root).** Each full-rung instance runs as its own host
@@ -493,8 +538,8 @@ at startup: a process running as that user could enter every instance.
 **Network.** With `security.network = "deny"` (the default) an instance
 gets its own empty net namespace (loopback only).
 
-With `network = "allow"` on the `full` rung the instance still has its own
-net namespace; its only way out is the daemon's egress proxy, which listens
+With `network = "allow"` on the `full` and `light` rungs the instance still
+has its own net namespace; its only way out is the daemon's egress proxy, which listens
 on `127.0.0.1:3128` inside the instance. Every instance process gets
 `HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) set to it and
 `NO_PROXY=localhost,127.0.0.1,::1`, so Claude Code, Codex, git, curl, npm and
@@ -516,14 +561,18 @@ answers `503`. `host.network_bandwidth` caps each instance's proxied traffic
 per direction (0 = no cap). Programs that ignore proxy variables, raw UDP
 and ICMP get no network. After a daemon crash, re-adopted instances get
 their proxy back; one found in the host net namespace while `network` is
-not `"host"` is refused (stopped), and resume starts it isolated.
+not `"host"`, split across net namespaces, or whose proxy cannot be
+restarted is refused (stopped), and resume starts it isolated.
 
-The proxy does not apply on the `light` rung (rootless where user
-namespaces are restricted): there `network = "allow"` shares the host net
-namespace, so an instance can reach host loopback services (ssh, databases,
-admin ports bound to 127.0.0.1). Firewall those from the daemon's user (for
-example an nftables `meta skuid` rule) or use `deny`. A rootless daemon that
-gets the `full` rung uses the proxy like a root one.
+On the `light` rung (rootless where user namespaces are restricted) the
+instance's net namespace sits in its unmapped user namespace; the rootless
+daemon owns that user namespace, so its helper joins it (user, then net),
+brings loopback up and binds the same listener. Policy, `egress_allow`,
+bandwidth and the connection caps are the same as on `full`. If the host
+does not let the daemon's user create a net namespace, `network = "allow"`
+spawns fail with a message saying so (the startup probe reports it too);
+pelican never falls back to the host network silently. Choose
+`network = "host"` explicitly, or run the daemon as root.
 
 `network = "host"` is the legacy behaviour, kept as an explicit opt-in: the
 instance shares the host net namespace on every rung, with the same host

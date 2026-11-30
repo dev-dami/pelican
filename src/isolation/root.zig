@@ -75,6 +75,29 @@ pub const Rootfs = struct {
     /// Mountpoint for the merged root; created if missing. Default:
     /// `<dirname(upper)>/merged`.
     merged: ?[]const u8 = null,
+    /// Host paths bound over the assembled rootfs, in order (parents
+    /// before children): image host binds (`/usr`, ...), agent CLI
+    /// binaries, the agent home.
+    binds: []const Bind = &.{},
+};
+
+/// One host path bound into the rung-full rootfs. The child re-opens
+/// `src` inside its own mount namespace (no symlink in any component, while
+/// it still has the parent's host ids), refuses to start unless that is the
+/// pinned file (same device and inode), creates the mountpoint `dst` in the
+/// merged root (in the overlay upper) and binds it there: nosuid, nodev,
+/// read-only unless `writable`, keeping the source mount's locked flags.
+pub const Bind = struct {
+    /// Absolute host path, symlink-free.
+    src: []const u8,
+    /// Caller's pin of `src` (O_PATH is enough, >= 3); open until launch returns.
+    src_fd: std.posix.fd_t,
+    /// Destination relative to the rootfs root ("usr", "opt/pelican/agents/claude"):
+    /// no leading '/', no "." or ".." or empty component.
+    dst: []const u8,
+    /// `src` is a regular file (the mountpoint is an empty file); else a dir.
+    file: bool = false,
+    writable: bool = false,
 };
 
 /// Syscalls denied by seccomp after setup (SCOPE.md §d). io_uring_* fail
@@ -137,6 +160,13 @@ pub const Spec = struct {
     /// sockets in a shared net ns) are a way out of the sandbox. Light
     /// reports it in `Child.reduced.host_unix`.
     allow_unix: bool = false,
+    /// With `namespaces.net`: that namespace is the instance's network
+    /// (security.network = "allow" through an egress proxy the launcher
+    /// binds on its loopback in `test_hooks.pre_go`), not a deny. Light:
+    /// the namespace is required (a refusal fails the launch, never a
+    /// fallback to the host network), Landlock leaves TCP alone and seccomp
+    /// keeps inet/inet6 (unix and vsock still denied).
+    net_proxy: bool = false,
     /// Absolute cgroup dir to start in; null = inherit.
     cgroup_path: ?[]const u8 = null,
     /// Open cgroup dir fd (O_PATH or O_DIRECTORY); wins over cgroup_path.
