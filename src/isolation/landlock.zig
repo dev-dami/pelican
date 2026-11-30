@@ -1,6 +1,8 @@
 //! Landlock path allowlist, ABI-aware down to v1. Everything not listed is
-//! denied for the calling thread and its descendants. On ABI 4+ TCP bind and
-//! connect are denied too (no net rules are added). All functions here are
+//! denied for the calling thread and its descendants. On ABI 4+, when the
+//! policy denies network, TCP bind and connect are denied too (handled, no
+//! port rules); when it allows network, TCP is left alone (connect to LLM
+//! APIs and bind for dev servers both work). All functions here are
 //! safe in a forked child: no allocation.
 const std = @import("std");
 const linux = std.os.linux;
@@ -69,6 +71,13 @@ pub fn rightsFor(kind: Kind, abi: u32) u64 {
 }
 
 /// ruleset attr; the size passed to the kernel depends on the ABI.
+/// TCP rights the ruleset handles (= denies, no port rules are added):
+/// both when network is denied, none when it is allowed.
+pub fn handledNet(abi: u32, allow_net: bool) u64 {
+    if (abi < 4 or allow_net) return 0;
+    return net_bind_tcp | net_connect_tcp;
+}
+
 const RulesetAttr = extern struct { fs: u64, net: u64 = 0, scoped: u64 = 0 };
 const PathBeneath = extern struct { allowed_access: u64 align(1), parent_fd: i32 align(1) };
 
@@ -90,13 +99,14 @@ pub const Failure = struct { step: []const u8, err: linux.E };
 
 /// Build the ruleset from `rules` and restrict the calling thread. Paths that
 /// do not exist are skipped. Caller must have set no_new_privs already.
-pub fn restrict(rules: []const Rule) ?Failure {
+/// `allow_net`: the policy allows network, so TCP is not handled.
+pub fn restrict(rules: []const Rule, allow_net: bool) ?Failure {
     const abi = abiVersion();
     if (abi == 0) return .{ .step = "landlock unavailable (needs kernel 5.13+ with landlock in the LSM list)", .err = .NOSYS };
     var attr: RulesetAttr = .{ .fs = handledFs(abi) };
     var size: usize = 8;
     if (abi >= 4) {
-        attr.net = net_bind_tcp | net_connect_tcp;
+        attr.net = handledNet(abi, allow_net);
         size = 16;
     }
     if (abi >= 6) {
@@ -133,6 +143,13 @@ pub fn restrict(rules: []const Rule) ?Failure {
     return null;
 }
 
+test "TCP is handled only when the policy denies network" {
+    try std.testing.expectEqual(@as(u64, 0), handledNet(3, false));
+    try std.testing.expectEqual(net_bind_tcp | net_connect_tcp, handledNet(4, false));
+    try std.testing.expectEqual(@as(u64, 0), handledNet(4, true));
+    try std.testing.expectEqual(@as(u64, 0), handledNet(6, true));
+}
+
 test "rights per ABI" {
     try std.testing.expectEqual(@as(u64, 0x1fff), handledFs(1));
     try std.testing.expect(handledFs(3) & access.truncate != 0);
@@ -155,7 +172,7 @@ test "restrict denies paths outside the allowlist (real, forked)" {
             .{ .path = "/dev/null", .kind = .dev },
             .{ .path = "/nonexistent-pelican-path", .kind = .rw },
         };
-        if (restrict(&rules) != null) linux.exit_group(11);
+        if (restrict(&rules, false) != null) linux.exit_group(11);
         const a = linux.openat(linux.AT.FDCWD, "/usr/bin", .{ .DIRECTORY = true }, 0);
         if (!sys.ok(a)) linux.exit_group(12);
         const b = linux.openat(linux.AT.FDCWD, "/etc/hostname", .{}, 0);
