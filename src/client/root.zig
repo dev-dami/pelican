@@ -373,6 +373,7 @@ fn parseArgs(a: std.mem.Allocator, args: []const []const u8, valued: []const []c
                 }
                 try p.flags.put(a, name, val.?);
             } else if (inList(booleans, name)) {
+                if (val) |v| if (!std.mem.eql(u8, v, "true")) return error.BadArgs;
                 try p.flags.put(a, name, "true");
             } else return error.BadArgs;
             continue;
@@ -418,6 +419,12 @@ fn parseFor(a: std.mem.Allocator, method: protocol.Method, args: []const []const
 /// Build `params` for `method` from CLI args.
 pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: []const []const u8) error{ NotImplemented, OutOfMemory, BadArgs }!?std.json.Value {
     const a = arena;
+    // Only spawn and exec take a command after `--` (status takes its name
+    // there too); anything else trailing is an error, not silently dropped.
+    switch (method) {
+        .spawn, .exec, .status => {},
+        else => if ((try parseFor(a, method, args)).rest.len > 0) return error.BadArgs,
+    }
     var o = protocol.Obj.init(a);
     switch (method) {
         .spawn => {
@@ -486,11 +493,12 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             return null;
         },
         .status => {
-            // `status <name>` is answered from `list` (statusName); the
-            // daemon's status takes no params.
+            // `status <name>`: {"name"} for the CLI, which answers it from
+            // `list`; the daemon's status takes no params.
             const p = try parseFor(a, method, args);
-            if (p.pos.items.len > 1) return error.BadArgs;
-            return null;
+            if (p.pos.items.len + p.rest.len > 1) return error.BadArgs;
+            if (p.pos.items.len == 1) try o.str(a, "name", p.pos.items[0]) else if (p.rest.len == 1) try o.str(a, "name", p.rest[0]) else return null;
+            return o.value();
         },
         .config_reload, .ping, .shutdown, .hello => {
             if (args.len != 0) return error.BadArgs;
@@ -515,15 +523,6 @@ fn usageFor(method: protocol.Method) []const u8 {
     while (it.next()) |w| : (n += 1) words[n] = w;
     const c = help.find(words[0..n]) orelse return "pelican help";
     return c.usage;
-}
-
-/// `status <name>`: the one positional, if given.
-fn statusName(args: []const []const u8) ?[]const u8 {
-    for (args) |x| {
-        if (std.mem.eql(u8, x, "--")) return null;
-        if (!std.mem.startsWith(u8, x, "-")) return x;
-    }
-    return null;
 }
 
 // ---- output formatting ----
@@ -666,27 +665,53 @@ pub fn humanizeBytes(a: std.mem.Allocator, msg: []const u8) ![]const u8 {
     return if (changed) out.written() else msg;
 }
 
-/// Exec on an instance whose program is not running: say what is wrong
-/// and what to do, instead of the daemon's generic "resume it first".
-fn writeNoProgram(w: *std.Io.Writer, name: []const u8) !void {
-    try w.print(
-        \\pelican exec: instance '{s}' has no program running: it was spawned without a command, or its command has exited.
-        \\  `resume` does not start one. To run a program, destroy it and spawn it again with a command:
-        \\    pelican destroy {s} && pelican spawn {s} -- <command> [args...]
-        \\
-    , .{ name, name, name });
+/// Exec found nothing to enter. The advice depends on why: queued (wait),
+/// hibernated (resume), no program (spawn a new instance with a command).
+/// `code` is the daemon's error code (`no_program` once the daemon sends
+/// it), `state`/`has_program` come from the instance's list row when known.
+/// Never suggests destroy: the instance may hold work or a saved command.
+pub fn writeNoProgram(w: *std.Io.Writer, name: []const u8, code: []const u8, state: ?[]const u8, has_program: ?bool) !void {
+    const st = state orelse "";
+    if (std.mem.eql(u8, st, "queued"))
+        return w.print("pelican exec: instance '{s}' is queued; it starts when capacity frees\n", .{name});
+    if (std.mem.eql(u8, st, "evicted") or std.mem.eql(u8, st, "hibernated"))
+        return w.print("pelican exec: instance '{s}' is hibernated; resume it: pelican resume {s}\n", .{ name, name });
+    if (std.mem.eql(u8, code, "no_program") or (has_program != null and !has_program.?))
+        return w.print("pelican exec: instance '{s}' has no program: spawn a new instance with -- <command>, e.g. pelican spawn <name> -- <command> [args...]\n", .{name});
+    try w.print("pelican exec: instance '{s}' has no running process{s}{s}{s}; if it was spawned without a command, spawn a new instance with -- <command>\n", .{
+        name, if (st.len > 0) " (state " else "", st, if (st.len > 0) ")" else "",
+    });
 }
 
-/// The exec result says the command was killed (137 / reason=oom): name
-/// the memory cap and the flag that raises it.
-pub fn writeKilled(w: *std.Io.Writer, name: []const u8, reason: ?[]const u8, memory_max: ?u64) !void {
+/// True for the daemon's "nothing to enter" exec errors: the `no_program`
+/// code, or (before that code exists) invalid_state "has no running process".
+fn isNoProgramError(code: []const u8, message: []const u8) bool {
+    if (std.mem.eql(u8, code, "no_program")) return true;
+    return std.mem.eql(u8, code, protocol.code.invalid_state) and std.mem.indexOf(u8, message, "has no running process") != null;
+}
+
+/// After an exec: "out of memory" only when the daemon says reason=oom;
+/// a signal death names the signal (daemon field `signal`); a plain exit
+/// code (even 137) prints nothing. Returns whether it wrote a line.
+pub fn writeKilled(w: *std.Io.Writer, name: []const u8, reason: ?[]const u8, signal: ?u64, memory_max: ?u64) !bool {
     var b: [32]u8 = undefined;
-    const cap: []const u8 = if (memory_max) |m| (if (m > 0) fmtBytes(&b, m) else "?") else "?";
     if (reason) |rs| if (std.mem.eql(u8, rs, "oom")) {
+        const cap: []const u8 = if (memory_max) |m| (if (m > 0) fmtBytes(&b, m) else "?") else "?";
         try w.print("pelican: {s} was killed: out of memory (memory.max {s}); raise with --memory\n", .{ name, cap });
-        return;
+        return true;
     };
-    try w.print("pelican: {s}: the command was killed (SIGKILL, exit 137); if it ran out of memory (memory.max {s}), raise with --memory\n", .{ name, cap });
+    if (signal) |sig| {
+        const sname: []const u8 = switch (sig) {
+            9 => " (SIGKILL)",
+            15 => " (SIGTERM)",
+            6 => " (SIGABRT)",
+            11 => " (SIGSEGV)",
+            else => "",
+        };
+        try w.print("pelican: {s}: the command was killed by signal {d}{s}\n", .{ name, sig, sname });
+        return true;
+    }
+    return false;
 }
 
 fn writeJson(w: *std.Io.Writer, v: std.json.Value) !void {
@@ -774,8 +799,6 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         copy[1] = text;
         eff_args = copy;
     }
-    // `status <name>` is answered from `list`.
-    const status_name: ?[]const u8 = if (method == .status) statusName(args) else null;
     var params = paramsFromArgs(a, method, eff_args) catch |e| switch (e) {
         error.BadArgs => {
             try ctx.err.print("pelican {s}: bad arguments\nusage: pelican {s}\n", .{ cmd_name, usageFor(method) });
@@ -785,8 +808,12 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     };
     const json_out = for (args) |x| {
         if (std.mem.eql(u8, x, "--")) break false;
-        if (std.mem.eql(u8, x, "--json")) break true;
+        if (std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "--json=true")) break true;
     } else false;
+    // `status <name>` is answered from `list`; the name comes from the one
+    // parse above (params), never from a second scan of argv.
+    const status_name: ?[]const u8 = if (method == .status) protocol.getStr(params, "name") else null;
+    if (method == .status and status_name != null) params = null;
 
     // write: body from stdin, sent raw after the request line.
     var raw: ?[]const u8 = null;
@@ -851,10 +878,18 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         try client.callStream(a, method, params, &sc, onStream);
 
     if (resp.@"error") |e| {
-        if (method == .exec and std.mem.eql(u8, e.code, protocol.code.invalid_state) and
-            std.mem.indexOf(u8, e.message, "has no running process") != null)
-        {
-            try writeNoProgram(ctx.err, protocol.getStr(params, "name") orelse "?");
+        if (method == .exec and isNoProgramError(e.code, e.message)) {
+            const name_ = protocol.getStr(params, "name") orelse "?";
+            // State and has_program from the list row, when the daemon has them.
+            var state: ?[]const u8 = null;
+            var has_program: ?bool = null;
+            if (client.call(a, .list, null)) |lr| {
+                if (lr.result) |res| if (findRow(res, name_)) |row| {
+                    state = protocol.getStr(row, "state");
+                    has_program = protocol.getBool(row, "has_program");
+                };
+            } else |_| {}
+            try writeNoProgram(ctx.err, name_, e.code, state, has_program);
             return 1;
         }
         try ctx.err.print("pelican {s}: {s} ({s})\n", .{ cmd_name, try humanizeBytes(a, e.message), e.code });
@@ -882,10 +917,10 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         .exec => {
             const code = protocol.getField(r, "exit_code");
             const reason = protocol.getStr(r, "reason");
-            const killed = if (code) |c| (c == .integer and c.integer == 137) else false;
-            if (killed or (reason != null and std.mem.eql(u8, reason.?, "oom"))) {
-                const name_ = protocol.getStr(params, "name") orelse "?";
-                var cap = protocol.getU64(r, "memory_max");
+            const oom = reason != null and std.mem.eql(u8, reason.?, "oom");
+            const name_ = protocol.getStr(params, "name") orelse "?";
+            var cap = protocol.getU64(r, "memory_max");
+            if (oom) {
                 if (cap == null) {
                     // The cap comes from the instance's list row.
                     if (client.call(a, .list, null)) |lr| {
@@ -894,8 +929,8 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                         };
                     } else |_| {}
                 }
-                try writeKilled(ctx.err, name_, reason, cap);
             }
+            _ = try writeKilled(ctx.err, name_, reason, protocol.getU64(r, "signal"), cap);
             if (code) |c| if (c == .integer) return @intCast(std.math.clamp(c.integer, 0, 255));
             return 1;
         },
@@ -1204,11 +1239,21 @@ test "help usage forms parse: spawn -- cmd, await TOPIC, status NAME" {
     const sp = (try paramsFromArgs(a, .spawn, &.{ "web", "--memory", "512M", "--", "sleep", "9" })).?;
     try testing.expectEqual(@as(u64, 512 << 20), protocol.getU64(sp, "memory_max").?);
     _ = try paramsFromArgs(a, .await, &.{ "review.done", "--timeout", "10m", "--count", "2", "--json" });
-    try testing.expect((try paramsFromArgs(a, .status, &.{"web"})) == null);
-    try testing.expect((try paramsFromArgs(a, .status, &.{ "web", "--json" })) == null);
+    // status: one parse gives the name, however it is spelled.
+    for ([_][]const []const u8{ &.{"web"}, &.{ "web", "--json" }, &.{ "--json", "web" }, &.{ "--", "web" }, &.{ "--json=true", "web" } }) |args| {
+        const sp2 = (try paramsFromArgs(a, .status, args)).?;
+        try testing.expectEqualStrings("web", protocol.getStr(sp2, "name").?);
+    }
+    try testing.expect((try paramsFromArgs(a, .status, &.{"--json"})) == null);
+    try testing.expect((try paramsFromArgs(a, .status, &.{})) == null);
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .status, &.{ "a", "b" }));
-    try testing.expectEqualStrings("web", statusName(&.{ "--json", "web" }).?);
-    try testing.expect(statusName(&.{"--json"}) == null);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .status, &.{ "a", "--", "b" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .status, &.{ "--json=no", "web" }));
+    // Trailing args after `--` are refused where no command is taken.
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .list, &.{ "--", "x" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .destroy, &.{ "web", "--", "x" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .read, &.{ "web", "f", "--", "x" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .await, &.{ "t", "--", "x" }));
 }
 
 test "status <name> renders one instance row" {
@@ -1229,26 +1274,43 @@ test "status <name> renders one instance row" {
     try testing.expect(std.mem.indexOf(u8, o, "program: none") != null);
 }
 
-test "killed exec: oom names memory.max and --memory; a bare 137 hedges" {
+test "killed exec: oom only with reason=oom; signal from the daemon; a plain exit 137 is just a code" {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try writeKilled(&w, "web", "oom", 268435456);
+    try testing.expect(try writeKilled(&w, "web", "oom", 9, 268435456));
     try testing.expectEqualStrings("pelican: web was killed: out of memory (memory.max 256MiB); raise with --memory\n", w.buffered());
     var w2: std.Io.Writer = .fixed(&buf);
-    try writeKilled(&w2, "web", null, 268435456);
-    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "exit 137") != null);
-    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "--memory") != null);
-    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "was killed: out of memory") == null);
+    try testing.expect(try writeKilled(&w2, "web", null, 9, 268435456));
+    try testing.expectEqualStrings("pelican: web: the command was killed by signal 9 (SIGKILL)\n", w2.buffered());
+    var w3: std.Io.Writer = .fixed(&buf);
+    // `exit 137` from the command itself: no signal field, nothing printed.
+    try testing.expect(!try writeKilled(&w3, "web", null, null, 268435456));
+    try testing.expectEqual(@as(usize, 0), w3.buffered().len);
 }
 
-test "exec on an instance with no program says so, without 'resume it first'" {
-    var buf: [512]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try writeNoProgram(&w, "web");
-    const o = w.buffered();
-    try testing.expect(std.mem.indexOf(u8, o, "'web' has no program running") != null);
-    try testing.expect(std.mem.indexOf(u8, o, "resume it first") == null);
-    try testing.expect(std.mem.indexOf(u8, o, "pelican spawn web -- <command>") != null);
+test "nothing-to-enter exec: advice per state, never destroy" {
+    const Case = struct { code: []const u8, state: ?[]const u8, hp: ?bool, want: []const u8 };
+    const cases = [_]Case{
+        .{ .code = "invalid_state", .state = "queued", .hp = null, .want = "is queued; it starts when capacity frees" },
+        .{ .code = "invalid_state", .state = "evicted", .hp = true, .want = "resume it: pelican resume web" },
+        .{ .code = "no_program", .state = "active", .hp = null, .want = "has no program: spawn a new instance with -- <command>" },
+        .{ .code = "invalid_state", .state = "active", .hp = false, .want = "has no program: spawn a new instance with -- <command>" },
+        .{ .code = "invalid_state", .state = "active", .hp = null, .want = "has no running process (state active)" },
+        .{ .code = "invalid_state", .state = null, .hp = null, .want = "has no running process;" },
+    };
+    for (cases) |cs| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeNoProgram(&w, "web", cs.code, cs.state, cs.hp);
+        const o = w.buffered();
+        if (std.mem.indexOf(u8, o, cs.want) == null) std.debug.print("got: {s}\n", .{o});
+        try testing.expect(std.mem.indexOf(u8, o, cs.want) != null);
+        try testing.expect(std.mem.indexOf(u8, o, "destroy") == null);
+        try testing.expect(std.mem.indexOf(u8, o, "resume it first") == null);
+    }
+    try testing.expect(isNoProgramError("no_program", "x"));
+    try testing.expect(isNoProgramError("invalid_state", "instance 'w' has no running process (state active); resume it first"));
+    try testing.expect(!isNoProgramError("invalid_state", "instance 'w' is hibernated; resume it first"));
 }
 
 test "daemon byte counts are shown with units" {

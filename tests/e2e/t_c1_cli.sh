@@ -76,6 +76,9 @@ done
 
 # --- status <name>
 P spawn c1a --image minimal --memory 512M -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1 || fail "spawn c1a"
+out="$(P status -- c1a 2>&1)" || fail "status -- c1a: $out"
+has "status -- name" "name:    c1a" "$out"
+out="$(P status c1a extra 2>&1)" && fail "status with a trailing arg exited 0"
 out="$(P status c1a 2>&1)" || fail "status c1a: $out"
 has "status name" "name:    c1a" "$out"
 has "status state" "state:   " "$out"
@@ -92,16 +95,26 @@ out="$(P spawn c1b --image minimal 2>&1)" || fail "spawn c1b: $out"
 has "spawn no command note" "has no program" "$out"
 P resume c1b >/dev/null 2>&1 || true
 out="$(P exec c1b -- /bin/true 2>&1)" && fail "exec on a programless instance exited 0"
-has "exec no program" "has no program running" "$out"
+has "exec no program" "pelican exec: instance 'c1b' has no" "$out"
 hasnt "exec no 'resume it first'" "resume it first" "$out"
+hasnt "exec never advises destroy" "destroy" "$out"
+
+# --- a command's own `exit 137` is just an exit code, not a kill
+out="$(P exec c1a -- /bin/sh -c 'exit 137' 2>&1)"; rc=$?
+[[ $rc -eq 137 ]] || fail "exit 137 passthrough: rc=$rc $out"
+hasnt "plain 137 is not a kill" "killed" "$out"
+hasnt "plain 137 is not oom" "out of memory" "$out"
 
 # --- OOM: grow past --memory 32M
 P spawn c1o --image minimal --memory 32M -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1 || fail "spawn c1o"
 out="$(P exec c1o -- /bin/sh -c 'x=$(head -c 200000000 /dev/zero | tr "\0" x); echo survived ${#x}' 2>&1)"
 rc=$?
-if [[ $rc -eq 137 ]]; then
+if [[ $rc -eq 137 && "$out" == *"out of memory"* ]]; then
   has "oom message" "--memory" "$out"
   has "oom names the cap" "memory.max 32MiB" "$out"
+elif [[ $rc -eq 137 ]]; then
+  has "kill names the signal" "killed by signal 9" "$out"
+  echo "note: daemon sent no reason=oom yet (jf-daemon); signal message checked"
 else
   echo "note: exec in a 32MiB instance exited $rc, not 137 (swap or no memory cap here): $out"
 fi
