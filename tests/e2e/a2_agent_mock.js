@@ -107,6 +107,7 @@ http.createServer((req, res) => {
   res.on('close', () => { stats.open--; if (!res.writableEnded) stats.aborted++; else { stats.done++; stats.lastEndAt = Date.now(); } });
   req.on('end', async () => {
     log(req.method, req.url, raw.length);
+    if (process.env.URLLOG) { try { fs.appendFileSync(process.env.URLLOG, req.method + ' ' + req.url + '\n'); } catch {} }
     if (req.url.startsWith('/__set?secs=')) { STREAM_SECS = +req.url.split('=')[1]; res.writeHead(200); return res.end('ok'); }
     if (req.url.startsWith('/__set?always=')) { ALWAYS = req.url.endsWith('=1'); res.writeHead(200); return res.end('ok'); }
     if (req.url === '/__stats') { res.writeHead(200); return res.end(JSON.stringify(stats)); }

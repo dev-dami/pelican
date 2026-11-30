@@ -240,6 +240,8 @@ fn readSecretFile(a: std.mem.Allocator, path: []const u8, one_line: bool) CredsE
     if (!linux.S.ISREG(st.mode) or st.uid != linux.geteuid() or st.mode & 0o077 != 0) return error.CredsUnsafe;
     if (st.size > 16 * 1024) return error.CredsUnsafe;
     const buf = try a.alloc(u8, @intCast(st.size));
+    // A failure leaves no copy of a partial secret in the arena.
+    errdefer std.crypto.secureZero(u8, buf);
     var n: usize = 0;
     while (n < buf.len) {
         const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
@@ -270,17 +272,20 @@ pub fn upstreamUrl(m: *Modules, kind: agents.Kind) []const u8 {
     };
 }
 
-/// Add one turn's gateway counts to the instance's totals (new UTC day:
-/// the day counter restarts).
-pub fn addUsage(meta: *Meta, u: gateway.Gateway.Snapshot, today: u64) void {
+/// Add one turn's gateway counts to the instance's totals. The day
+/// counter takes the gateway's own account (tokens charged on UTC day
+/// `u.day`: measured usage, or the reservation of a request cut off or
+/// answered without usage); a new day restarts it.
+pub fn addUsage(meta: *Meta, u: gateway.Gateway.Snapshot) void {
     meta.usage_requests +|= u.requests;
     meta.usage_input_tokens +|= u.input_tokens;
     meta.usage_output_tokens +|= u.output_tokens;
-    if (meta.usage_day != today) {
-        meta.usage_day = today;
+    if (u.day < meta.usage_day) return;
+    if (meta.usage_day != u.day) {
+        meta.usage_day = u.day;
         meta.usage_day_tokens = 0;
     }
-    meta.usage_day_tokens +|= u.input_tokens +| u.output_tokens;
+    meta.usage_day_tokens +|= u.day_tokens;
 }
 
 // ---- CLI binaries -----------------------------------------------------------
@@ -405,6 +410,31 @@ fn openHome(m: *Modules, name: []const u8, uid: u32, gid: u32) !i32 {
     return fd;
 }
 
+/// Remove `path` beneath the home fd if it is there (no symlink followed,
+/// nothing outside the home touched).
+fn unlinkHomeFile(home_fd: i32, path: []const u8) !void {
+    const dir_part = std.fs.path.dirname(path) orelse "";
+    const base = std.fs.path.basename(path);
+    var nb: [256]u8 = undefined;
+    var dir = home_fd;
+    defer if (dir != home_fd) fsx.closeFd(dir);
+    if (dir_part.len > 0) {
+        const dz = std.fmt.bufPrintZ(&nb, "{s}", .{dir_part}) catch return error.BadPath;
+        const r = fsx.openat2(home_fd, dz.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+        switch (linux.errno(r)) {
+            .SUCCESS => dir = @intCast(r),
+            .NOENT => return,
+            else => return error.PathEscapes,
+        }
+    }
+    var bb: [256]u8 = undefined;
+    const bz = std.fmt.bufPrintZ(&bb, "{s}", .{base}) catch return error.BadPath;
+    switch (linux.errno(linux.unlinkat(dir, bz, 0))) {
+        .SUCCESS, .NOENT => {},
+        else => return error.IoFailed,
+    }
+}
+
 /// Write `f` beneath the home fd. The home is writable by the instance, so
 /// every step stays beneath it and follows no symlink (openat2), the file
 /// is written to a fresh temp name and renamed over (never through) what
@@ -502,6 +532,12 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         error.CredsEmpty => failMsg(a, protocol.code.bad_params, "{s}: the key file is empty or holds more than one line", .{creds_key}),
         else => failMsg(a, protocol.code.internal, "{s}: cannot read the key file ({s})", .{ creds_key, @errorName(e) }),
     };
+    // The arena copy of the credential, wiped however start ends (the
+    // gateway keeps its own copy; auth.json is written before this runs).
+    defer switch (creds) {
+        .none => {},
+        inline else => |v| std.crypto.secureZero(u8, @constCast(v)),
+    };
     // a2-creds: an API key or OAuth token never enters the instance. The
     // CLI gets the instance's placeholder token and the gateway's URL; the
     // gateway (daemon side) swaps in the real credential.
@@ -578,6 +614,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     };
     for (plan.files) |f| writeHomeFile(home_fd, f, ids.uid, ids.gid) catch |e|
         return failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
+    // API-key (gateway) mode: an auth.json left from codex_auth_json mode
+    // would hold a live credential the gateway no longer stands in for.
+    if (kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
+        return failMsg(a, protocol.code.internal, "agent home: cannot remove a stale {s}/auth.json ({s})", .{ agents.codex.config_dir, @errorName(e) });
 
     var env: std.ArrayList([]const u8) = .empty;
     // codex's bundled tools (rg) come first on PATH, as its npm wrapper does.
@@ -640,8 +680,14 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .anthropic = if (kind == .claude) route else null,
             .openai = if (kind == .codex) route else null,
             .global_max = m.cfg.security.egress_max_connections,
+            .extra_paths = m.cfg.agents.@"gateway.extra_paths",
             .max_tokens_per_day = m.cfg.agents.max_tokens_per_day,
             .day_base = dayTokens(am, utcDay()),
+            .day = utcDay(),
+            // Unauthenticated connections: a short head deadline and a small
+            // cap of their own (on host loopback any local process can connect).
+            .header_timeout_ms = 5000,
+            .preauth_max = if (gw_in_ns) 16 else 8,
             .io = m.io,
         }) catch {
             if (proxy) |px| px.stop();
@@ -987,7 +1033,7 @@ pub const Turn = struct {
                 const alive = if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
                 if (alive) {
                     var meta = t.meta;
-                    addUsage(&meta, u, utcDay());
+                    addUsage(&meta, u);
                     writeMeta(m, a, t.name, meta) catch {};
                 }
             };
@@ -1004,7 +1050,7 @@ pub const Turn = struct {
         const new_session = if (t.session()) |s| t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s) else false;
         const counted = if (gu) |u| u.requests > 0 else false;
         var meta = t.meta;
-        if (counted) addUsage(&meta, gu.?, utcDay());
+        if (counted) addUsage(&meta, gu.?);
         if (new_session or counted) {
             if (m.st.get(t.name)) |_| {
                 if (new_session) meta.session = t.session();
@@ -1123,10 +1169,14 @@ test "checkSpawn" {
 
 test "addUsage: totals and the UTC day counter" {
     var meta: Meta = .{ .kind = "claude", .usage_day = 10, .usage_day_tokens = 500 };
-    addUsage(&meta, .{ .requests = 2, .input_tokens = 100, .output_tokens = 50 }, 10);
+    addUsage(&meta, .{ .requests = 2, .input_tokens = 100, .output_tokens = 50, .day = 10, .day_tokens = 150 });
     try std.testing.expectEqual(@as(u64, 650), meta.usage_day_tokens);
     try std.testing.expectEqual(@as(u64, 2), meta.usage_requests);
-    addUsage(&meta, .{ .requests = 1, .input_tokens = 1, .output_tokens = 2 }, 11);
+    // A cut-off request's reservation counts toward the day, not the totals.
+    addUsage(&meta, .{ .day = 10, .day_tokens = 4000 });
+    try std.testing.expectEqual(@as(u64, 4650), meta.usage_day_tokens);
+    try std.testing.expectEqual(@as(u64, 100), meta.usage_input_tokens);
+    addUsage(&meta, .{ .requests = 1, .input_tokens = 1, .output_tokens = 2, .day = 11, .day_tokens = 3 });
     try std.testing.expectEqual(@as(u64, 3), meta.usage_day_tokens);
     try std.testing.expectEqual(@as(u64, 11), meta.usage_day);
     try std.testing.expectEqual(@as(u64, 101), meta.usage_input_tokens);

@@ -123,7 +123,7 @@ P()     { timeout 120 "$PELICAN" "$@"; }
 echo "# t_a2creds: uid=$(id -u) work=$work claude=$CL codex=$CX"
 
 PORT=$((21000 + ($$ + 7) % 20000))
-REQLOG="$reqlog" PORT=$PORT STREAM_SECS=1 setsid node "$MOCK" >"$work/mock.log" 2>&1 </dev/null &
+URLLOG="$work/urls.log" REQLOG="$reqlog" PORT=$PORT STREAM_SECS=1 setsid node "$MOCK" >"$work/mock.log" 2>&1 </dev/null &
 mock_pid=$!
 for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
 urlenc() { node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$1"; }
@@ -200,11 +200,14 @@ check "claude: status shows the gateway usage" grep -qE 'gateway usage: [1-9][0-
 # --- instance B refuses A's token, accepts its own -----------------------------
 P spawn cb --agent claude >/dev/null 2>&1
 # shellcheck disable=SC2016
-toolcmd "curl -s -o /dev/null -w '%{http_code}' -H 'x-api-key: $tokA' -H 'content-type: application/json' -d '{}' \"\$ANTHROPIC_BASE_URL/v1/messages\" > a.txt; curl -s -o /dev/null -w '%{http_code}' -H \"x-api-key: \$ANTHROPIC_API_KEY\" -H 'content-type: application/json' -d '{}' \"\$ANTHROPIC_BASE_URL/v1/messages\" > own.txt"
+toolcmd "curl -s -o /dev/null -w '%{http_code}' -H 'x-api-key: $tokA' -H 'content-type: application/json' -d '{}' \"\$ANTHROPIC_BASE_URL/v1/messages\" > a.txt; curl -s -o /dev/null -w '%{http_code}' -H \"x-api-key: \$ANTHROPIC_API_KEY\" -H 'content-type: application/json' -d '{}' \"\$ANTHROPIC_BASE_URL/v1/messages\" > own.txt; curl -s -o /dev/null -w '%{http_code}' -H \"x-api-key: \$ANTHROPIC_API_KEY\" -d '{}' \"\$ANTHROPIC_BASE_URL/v1/files\" > off.txt; curl -s --path-as-is -o /dev/null -w '%{http_code}' -H \"x-api-key: \$ANTHROPIC_API_KEY\" -d '{}' \"\$ANTHROPIC_BASE_URL/v1/x/../messages\" > dot.txt"
 out="$(P turn cb "cross-$$" 2>&1)"; rc=$?
 check "cb: turn exits 0" test $rc -eq 0 || diag "${out:0:1500}"
 check "instance A's placeholder is refused at instance B's gateway (401)" test "$(P read cb a.txt 2>&1)" = 401 || diag "$(P read cb a.txt 2>&1)"
 check "B's own placeholder is accepted (200 from the mock)" test "$(P read cb own.txt 2>&1)" = 200 || diag "$(P read cb own.txt 2>&1)"
+check "a call off the allowlist (POST /v1/files) is refused (403)" test "$(P read cb off.txt 2>&1)" = 403 || diag "$(P read cb off.txt 2>&1)"
+check "a dot-segment path is refused (403)" test "$(P read cb dot.txt 2>&1)" = 403 || diag "$(P read cb dot.txt 2>&1)"
+check "the mock never saw a refused call" bash -c "! grep -qE ' /v1/files| /v1/x/' '$work/urls.log'"
 
 # --- rotation on hibernate/resume; revoked after destroy -------------------------
 toolcmd "$dump_env"
@@ -241,6 +244,7 @@ check "over agents.max_tokens_per_day the gateway refuses (429, the turn fails c
 st="$(P status xa 2>&1)"
 check "status shows today's tokens against the budget" grep -q 'of 1 (max_tokens_per_day)' <<<"$st" || diag "$st"
 
+diag "upstream paths seen: $(grep -v ' /__' "$work/urls.log" 2>/dev/null | sed 's/?.*//' | sort | uniq -c | tr '\n' ';')"
 for i in ca cb xa; do P destroy "$i" >/dev/null 2>&1; done
 if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(grep -av "^ " "$logf" | tail -40)"; fi
 echo "1..$n"

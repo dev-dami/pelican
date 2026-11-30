@@ -205,6 +205,10 @@ pub const Agents = struct {
     @"gateway.anthropic_upstream": []const u8 = "",
     @"gateway.openai_upstream": []const u8 = "",
     @"gateway.allow_http_loopback": bool = false,
+    /// More API calls the gateway forwards, beyond the built-in list
+    /// (Claude Code / codex calls): "METHOD /anthropic/<path>" or
+    /// "METHOD /openai/v1/<path>", matched exactly. Everything else: 403.
+    @"gateway.extra_paths": []const []const u8 = &.{},
     /// Per instance, input + output tokens per UTC day counted at the
     /// gateway; past it requests get 429. 0 = no budget.
     max_tokens_per_day: u64 = 0,
@@ -701,6 +705,9 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
             error.BadUpstream => P.mk(arena, u[0], "{s}: '{s}' is not an https://host[:port][/path] URL", .{ u[0], u[1] }),
         };
     }
+    if (ag.@"gateway.extra_paths".len > 64) return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths has more than 64 entries", .{});
+    for (ag.@"gateway.extra_paths") |x| if (!egress_gateway.validExtraPath(x))
+        return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths: '{s}' is not \"METHOD /anthropic/<path>\" or \"METHOD /openai/v1/<path>\" (upper-case method, no query, no empty, '.' or '..' segment)", .{x});
     return null;
 }
 
@@ -1081,6 +1088,7 @@ pub const default_template =
     \\# daemon swaps in the real key and forwards over TLS to these upstreams.
     \\gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
     \\gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
+    \\gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
     \\max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
     \\
     \\# Actions run a command in an instance when an event arrives. Example:

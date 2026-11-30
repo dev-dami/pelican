@@ -517,24 +517,51 @@ turn timeout.
   instance shares the host network. Per connection (one thread, at most 64
   per instance and `security.egress_max_connections` per daemon, every
   wait on the stop eventfd with a deadline, one ~130 KiB heap buffer set):
-  read the head (16 KiB, 10 s), route by path prefix, require exactly the
-  instance's token (`x-api-key` or `Authorization: Bearer`; constant-time
-  compare; two different credentials refused), check the daily budget
-  (429), rewrite the head (drop hop-by-hop headers, the presented
-  credential and `Accept-Encoding`; set `Host`, the real credential,
-  `Accept-Encoding: identity`, `Connection: close`), connect (the egress
-  resolver), TLS via std `tls.Client` over fd-backed `std.Io` reader/writer
-  (system CA bundle loaded once, host name verified; plain http only to a
-  loopback upstream with `allow_http_loopback`), forward the body by its
-  framing (Content-Length or chunked), then relay the response as it
-  arrives, framed by Content-Length / chunked / EOF, while `UsageScan`
-  counts the last `"input_tokens"`/`"output_tokens"` (or prompt/completion)
-  JSON keys in the payload (escaped quotes never start a key). `stopFor`
-  revokes the running turn's gateway at once; the turn's end stops it
+  read the head (16 KiB, 5 s; until the token is checked a connection
+  also counts against a pre-auth cap, 16 in a netns, 8 on host loopback),
+  route by path prefix, require exactly the instance's token (`x-api-key`
+  or `Authorization: Bearer`; constant-time compare; two different
+  credentials refused), then require a canonical path (`canonicalPath`:
+  matched literally, never normalized) and a method + path on the
+  allowlist (`allowedCall`: the Claude Code / codex calls, from their
+  request logs and binaries, plus `[agents.gateway] extra_paths`), else
+  403; rewrite the head (drop hop-by-hop headers, those a `Connection`
+  header nominates, the presented credential, `Accept-Encoding` and the
+  framing headers; set `Host`, the real credential, `Accept-Encoding:
+  identity`, the gateway's own framing, `Connection: close`; a
+  non-canonical or repeated Content-Length, or both Content-Length and
+  Transfer-Encoding, is refused), reserve the budget estimate (below),
+  connect (the egress resolver; a plain-http upstream must resolve to a
+  loopback address), TLS via std `tls.Client` over fd-backed `std.Io`
+  reader/writer (system CA bundle loaded once, host name verified),
+  forward the body (Content-Length as is, chunked re-chunked without
+  trailers; CRLF only), then parse the response head (ambiguous framing
+  refused), pass only allowlisted headers (`forwardedResponseHeader`,
+  values scrubbed) and re-frame the body as chunks as it arrives, through
+  `Scrub` (the real key replaced across read boundaries) while
+  `UsageScan` counts the last `"input_tokens"`/`"output_tokens"` (or
+  prompt/completion) JSON keys in the payload (escaped quotes never start
+  a key). Budget: per request, under one lock, the UTC day is checked (a
+  new day restarts the count), an estimate is reserved before the request
+  completes upstream (body / 4 plus `max_tokens` / `max_output_tokens`
+  read from the body, else 4096; 429 if day base + charged + reserved +
+  estimate passes `max_tokens_per_day`), and settled when the request
+  ends: the measured usage, or the reservation if it was cut off or a 2xx
+  reported none; nothing if it never went upstream. `revoke` marks the
+  gateway revoked, shuts its listener down, signals the stop eventfd that
+  every wait of every connection polls, and shuts down every live
+  upstream socket; `stopFor` revokes the running turn's gateway, so it
+  takes effect at once; the turn's end stops it
   (threads joined, key and token wiped) and adds its counts to `agent.json`
-  (`usage_*`, `usage_day`/`usage_day_tokens`). A codex ChatGPT login
-  (`creds.codex_auth_json_file`) cannot be proxied: it is written into the
-  agent home and the instance can read it (status and doctor warn).
+  (`usage_*`, `usage_day`/`usage_day_tokens` from the gateway's day
+  account). A codex ChatGPT login (`creds.codex_auth_json_file`) cannot be
+  proxied: it is written into the agent home and the instance can read it
+  (status and doctor warn); in API-key mode a stale `auth.json` is removed
+  from the agent home. The daemon's copies of a credential (the file read
+  buffer, the turn-start copy, the gateway's copy, the rewritten head) are
+  wiped when no longer needed, on failures too. With a shared host network
+  the placeholder in the CLI's env is readable by same-uid host processes
+  (documented in INSTALL).
 - **Ownership:** a turn belongs to its instance: hibernate, destroy and a
   storage stop kill its tree (`cgroup.kill` on the turn's own cgroup fd,
   SIGKILL on its pidfd) and wait until it is gone (else the stop is refused
@@ -560,10 +587,15 @@ against a real daemon (root: full rung, `--rootless`: light): resume across
 turns and across hibernate/resume, a tool's shell command running in the
 instance, busy refusal, timeout killing the tree, key redaction.
 `src/egress/gateway_test.zig` covers token mint/verify, upstream parsing,
-the head rewrite, chunked framing and usage scanning at every split, and an
-in-process gateway against a mock upstream (real key swapped in, SSE
-streamed before the upstream finishes, wrong/revoked tokens 401, budget
-429, bounded stop). `tests/e2e/t_a2creds_gateway.sh` (root: full,
+the head rewrite (strict framing, Connection-nominated headers), the
+path canonicalizer and allowlist, response header filtering, chunked
+framing, key scrubbing and usage scanning at every split, and an in-process
+gateway against a mock upstream (real key swapped in and scrubbed from the
+response, Set-Cookie dropped, SSE streamed before the upstream finishes,
+off-list and non-canonical paths 403 with nothing forwarded, wrong tokens
+401, budget reservation / settlement / cut-off charge and 429, revoke
+cutting a live stream within a second, plain http refused when the name
+resolves off loopback, the pre-auth cap, bounded stop). `tests/e2e/t_a2creds_gateway.sh` (root: full,
 `--rootless`: light; `network = "deny"`, or `A2C_NETWORK=allow`) runs claude
 and codex turns through the gateway: the mock sees the real key, the
 instance env only the placeholder; A's token is refused at B's gateway; a

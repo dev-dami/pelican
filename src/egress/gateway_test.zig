@@ -118,6 +118,19 @@ test "rewriteRequest: real key in, placeholder and hop headers out" {
     const h4 = try headOf("POST /openai/v1/x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", &st);
     w = .fixed(&buf);
     try testing.expectError(error.Unsupported, gw.rewriteRequest(&w, h4, "/x", r2));
+    for ([_][]const u8{ "Content-Length: +1\r\n", "Content-Length: 1,1\r\n", "Content-Length: 1\r\nContent-Length: 1\r\n", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n" }) |fr| {
+        var hb: [256]u8 = undefined;
+        const h5 = try headOf(try std.fmt.bufPrint(&hb, "POST /openai/v1/responses HTTP/1.1\r\n{s}\r\n", .{fr}), &st);
+        w = .fixed(&buf);
+        try testing.expectError(error.BadFraming, gw.rewriteRequest(&w, h5, "/responses", r2));
+    }
+    // Headers nominated by Connection are hop-by-hop too.
+    const h6 = try headOf("POST /openai/v1/responses HTTP/1.1\r\nConnection: close, X-Secret-Hop\r\nX-Secret-Hop: 1\r\nX-Keep: 2\r\nContent-Length: 0\r\n\r\n", &st);
+    w = .fixed(&buf);
+    _ = try gw.rewriteRequest(&w, h6, "/responses", r2);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "X-Secret-Hop") == null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "X-Keep: 2\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "Content-Length: 0\r\n") != null);
 }
 
 test "parseResponse + rewriteResponse" {
@@ -127,8 +140,25 @@ test "parseResponse + rewriteResponse" {
     try testing.expect(rh.status == 200 and rh.framing == .chunked);
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    try gw.rewriteResponse(&w, text, rh, st[0..3]);
+    try gw.rewriteResponse(&w, text, rh, st[0..3], "sk-REAL");
     try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", w.buffered());
+    // Allowlisted headers only, values scrubbed; a Content-Length body is re-chunked.
+    const t2 = "HTTP/1.1 429 Too Many\r\nContent-Length: 3\r\nSet-Cookie: s=1\r\nrequest-id: req_1\r\nX-Debug: sk-REAL\r\n" ++
+        "anthropic-ratelimit-tokens-remaining: 5\r\nretry-after: 2\r\nx-request-id: oops sk-REAL!\r\nServer: x\r\n\r\n";
+    const rh2 = gw.parseResponse(t2, &st, false).?;
+    w = .fixed(&buf);
+    try gw.rewriteResponse(&w, t2, rh2, st[0..8], "sk-REAL");
+    try testing.expectEqualStrings("HTTP/1.1 429 Too Many\r\nrequest-id: req_1\r\nanthropic-ratelimit-tokens-remaining: 5\r\nretry-after: 2\r\n" ++
+        "x-request-id: oops [REDACTED]!\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", w.buffered());
+    // Ambiguous framing is refused.
+    try testing.expect(gw.parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", &st, false) == null);
+    try testing.expect(gw.parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", &st, false) == null);
+    for ([_][]const u8{ "+5", "5,5", "0x5", "-1", "" }) |v| {
+        var tb: [128]u8 = undefined;
+        const t3 = try std.fmt.bufPrint(&tb, "HTTP/1.1 200 OK\r\nContent-Length: {s}\r\n\r\n", .{v});
+        try testing.expect(gw.parseResponse(t3, &st, false) == null);
+    }
+    try testing.expect(gw.parseResponse("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", &st, false) == null);
     try testing.expect(gw.parseResponse("HTTP/1.1 204 No Content\r\n\r\n", &st, false).?.framing == .none);
     try testing.expect(gw.parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", &st, true).?.framing == .none);
     try testing.expect(gw.parseResponse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", &st, false).?.framing.length == 5);
@@ -168,6 +198,77 @@ test "Dechunk: every split, trailers, errors" {
     try testing.expectError(error.BadChunk, d3.feed("2\r\nabX", Collect{ .out = &out2 }));
     var d4: gw.Dechunk = .{};
     try testing.expectError(error.BadChunk, d4.feed("1111111111111111\r\n", Collect{ .out = &out2 }));
+    // CRLF only.
+    var d5: gw.Dechunk = .{};
+    try testing.expectError(error.BadChunk, d5.feed("2\nab\r\n", Collect{ .out = &out2 }));
+    var d6: gw.Dechunk = .{};
+    try testing.expectError(error.BadChunk, d6.feed("2\r\nab\n", Collect{ .out = &out2 }));
+    var d7: gw.Dechunk = .{};
+    try testing.expectError(error.BadChunk, d7.feed("0\r\nX: 1\n\r\n", Collect{ .out = &out2 }));
+    var d8: gw.Dechunk = .{};
+    try testing.expectError(error.BadChunk, d8.feed("2 \r\nab\r\n", Collect{ .out = &out2 }));
+}
+
+const Emit = struct {
+    out: *std.ArrayList(u8),
+    pub fn emit(self: Emit, b: []const u8) bool {
+        self.out.appendSlice(testing.allocator, b) catch return false;
+        return true;
+    }
+};
+
+test "Scrub: the real key is replaced at every split, nothing else changes" {
+    const key = "sk-ant-api03-SECRET";
+    const text = "a sk-ant-api03-SECRET b sk-ant-api03-SECRsk-ant-api03-SECRET sk-ant-api03-SECRE";
+    const want = "a [REDACTED] b sk-ant-api03-SECR[REDACTED] sk-ant-api03-SECRE";
+    var step: usize = 1;
+    while (step <= text.len) : (step += 1) {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        var carry: [64]u8 = undefined;
+        var scratch: [256]u8 = undefined;
+        var s: gw.Scrub = .{ .secret = key, .carry = &carry };
+        var i: usize = 0;
+        while (i < text.len) : (i += step) {
+            try testing.expect(s.feed(&scratch, text[i..@min(text.len, i + step)], Emit{ .out = &out }));
+        }
+        try testing.expect(s.finish(Emit{ .out = &out }));
+        try testing.expectEqualStrings(want, out.items);
+    }
+}
+
+test "canonicalPath, allowedCall, validExtraPath, parseLength" {
+    for ([_][]const u8{ "/v1/messages", "/v1/models/claude-x", "/responses", "/v1/a%20b" }) |p| try testing.expect(gw.canonicalPath(p));
+    for ([_][]const u8{ "", "/", "v1/messages", "/v1//messages", "/v1/messages/", "/v1/./messages", "/v1/../v1/messages", "/v1/x/..", "/v1%2fmessages", "/v1%2Fmessages", "/v1/%2e%2e/files", "/v1\\messages", "/v1/%5cx", "/v1/%00", "/v1/x%2" }) |p|
+        try testing.expect(!gw.canonicalPath(p));
+    const none: []const []const u8 = &.{};
+    try testing.expect(gw.allowedCall(.anthropic, "POST", "/v1/messages", none));
+    try testing.expect(gw.allowedCall(.anthropic, "POST", "/v1/messages/count_tokens", none));
+    try testing.expect(gw.allowedCall(.anthropic, "GET", "/v1/models", none));
+    try testing.expect(gw.allowedCall(.anthropic, "GET", "/v1/models/claude-opus-4", none));
+    try testing.expect(!gw.allowedCall(.anthropic, "GET", "/v1/models/a/b", none));
+    try testing.expect(!gw.allowedCall(.anthropic, "GET", "/v1/messages", none));
+    try testing.expect(!gw.allowedCall(.anthropic, "POST", "/v1/files", none));
+    try testing.expect(!gw.allowedCall(.anthropic, "DELETE", "/v1/models/x", none));
+    try testing.expect(!gw.allowedCall(.anthropic, "POST", "/v1/messages/batches", none));
+    try testing.expect(gw.allowedCall(.openai, "POST", "/responses", none));
+    try testing.expect(gw.allowedCall(.openai, "POST", "/responses/compact", none));
+    try testing.expect(gw.allowedCall(.openai, "GET", "/models", none));
+    try testing.expect(!gw.allowedCall(.openai, "POST", "/v1/messages", none));
+    try testing.expect(!gw.allowedCall(.openai, "GET", "/responses/resp_1", none));
+    try testing.expect(!gw.allowedCall(.openai, "POST", "/files", none));
+    const extra: []const []const u8 = &.{ "POST /anthropic/v1/messages/batches", "GET /openai/v1/responses/x" };
+    try testing.expect(gw.allowedCall(.anthropic, "POST", "/v1/messages/batches", extra));
+    try testing.expect(!gw.allowedCall(.openai, "POST", "/v1/messages/batches", extra));
+    try testing.expect(gw.allowedCall(.openai, "GET", "/responses/x", extra));
+    try testing.expect(!gw.allowedCall(.openai, "POST", "/responses/x", extra));
+    try testing.expect(gw.validExtraPath("POST /anthropic/v1/messages/batches"));
+    try testing.expect(gw.validExtraPath("GET /openai/v1/files"));
+    for ([_][]const u8{ "post /anthropic/v1/x", "POST /v1/x", "POST /anthropic/v1/../x", "POST /anthropic/v1/x?y=1", "POST", " /anthropic/v1/x", "POST /anthropic" }) |x|
+        try testing.expect(!gw.validExtraPath(x));
+    try testing.expectEqual(@as(?u64, 12), gw.parseLength("12"));
+    try testing.expectEqual(@as(?u64, 0), gw.parseLength("0"));
+    for ([_][]const u8{ "", "+1", "-1", "1 2", "1,1", "0x1", "99999999999999999999" }) |v| try testing.expect(gw.parseLength(v) == null);
 }
 
 test "UsageScan: anthropic SSE, openai responses, chat, forged text, every split" {
@@ -218,6 +319,8 @@ const Mock = struct {
     requests: std.atomic.Value(u32) = .init(0),
     /// The mock waits for this before its second SSE chunk (streaming proof).
     go_on: std.atomic.Value(bool) = .init(false),
+    /// go_on's value at each new connection.
+    auto_go: std.atomic.Value(bool) = .init(false),
     quit: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
 
@@ -226,6 +329,7 @@ const Mock = struct {
             var pfd = [1]linux.pollfd{.{ .fd = m.lfd, .events = linux.POLL.IN, .revents = 0 }};
             if (linux.poll(&pfd, 1, 50) != 1) continue;
             const rc = linux.accept4(m.lfd, null, null, linux.SOCK.CLOEXEC);
+            m.go_on.store(m.auto_go.load(.acquire), .release);
             if (linux.errno(rc) != .SUCCESS) continue;
             const fd: fd_t = @intCast(rc);
             defer proxy.closeFd(fd);
@@ -239,9 +343,10 @@ const Mock = struct {
             }
             m.seen_len = n;
             _ = m.requests.fetchAdd(1, .acq_rel);
-            const h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n";
-            const e1 = "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n";
-            const e2 = "event: message_delta\ndata: {\"usage\":{\"output_tokens\":50}}\n\n";
+            const h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\nSet-Cookie: track=1\r\nrequest-id: req_mock\r\nTransfer-Encoding: chunked\r\n\r\n";
+            // The real key echoed back, split across the two chunks.
+            const e1 = "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n: echo sk-ant-REAL-";
+            const e2 = "test-key\n\nevent: message_delta\ndata: {\"usage\":{\"output_tokens\":50}}\n\n";
             var b: [1024]u8 = undefined;
             const first = std.fmt.bufPrint(&b, "{s}{x}\r\n{s}\r\n", .{ h, e1.len, e1 }) catch unreachable;
             _ = linux.write(fd, first.ptr, first.len);
@@ -310,6 +415,7 @@ test "gateway in-process: swaps the key, streams SSE, meters, refuses wrong/revo
         .anthropic = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-ant-REAL-test-key", .style = .x_api_key },
         .max_tokens_per_day = 1000,
         .day_base = 700,
+        .default_reserve = 100,
     });
     defer g.stop();
 
@@ -327,9 +433,14 @@ test "gateway in-process: swaps the key, streams SSE, meters, refuses wrong/revo
         try testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200 OK\r\n"));
         try testing.expect(std.mem.indexOf(u8, buf[0..n], "Connection: close\r\n") != null);
         try testing.expect(std.mem.indexOf(u8, buf[0..n], "keep-alive") == null);
+        try testing.expect(std.mem.indexOf(u8, buf[0..n], "Set-Cookie") == null);
+        try testing.expect(std.mem.indexOf(u8, buf[0..n], "request-id: req_mock\r\n") != null);
         mock.go_on.store(true, .release);
         n = readUntil(fd, &buf, n, "\r\n0\r\n\r\n", 3000);
         try testing.expect(std.mem.indexOf(u8, buf[0..n], "message_delta") != null);
+        try testing.expect(std.mem.indexOf(u8, buf[0..n], "sk-ant-REAL") == null);
+        try testing.expect(std.mem.indexOf(u8, buf[0..n], "[REDACTED]") != null);
+        mock.auto_go.store(true, .release);
         const seen = mock.seen[0..mock.seen_len];
         try testing.expect(std.mem.indexOf(u8, seen, "x-api-key: sk-ant-REAL-test-key\r\n") != null);
         try testing.expect(std.mem.indexOf(u8, seen, gw.token_prefix) == null);
@@ -369,7 +480,22 @@ test "gateway in-process: swaps the key, streams SSE, meters, refuses wrong/revo
     try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 429 "));
     try testing.expect(std.mem.indexOf(u8, r, "max_tokens_per_day") != null);
     try testing.expect(std.mem.indexOf(u8, r, "x-should-retry: false") != null);
-    // 4. Unknown path, then revoked.
+    // 4. Paths off the allowlist or non-canonical: 403, nothing forwarded.
+    {
+        const before2 = mock.requests.load(.acquire);
+        for ([_][]const u8{ "POST /anthropic/v1/files", "GET /anthropic/v1/messages", "POST /anthropic/v1/x/../messages", "POST /anthropic/v1%2fmessages", "POST /anthropic//v1/messages", "DELETE /anthropic/v1/models/x" }) |rl| {
+            const fd = try connectLoop(gl.port);
+            defer proxy.closeFd(fd);
+            var rb: [512]u8 = undefined;
+            const req = try std.fmt.bufPrint(&rb, "{s} HTTP/1.1\r\nx-api-key: {s}\r\nContent-Length: 2\r\n\r\n{{}}", .{ rl, &token });
+            _ = linux.write(fd, req.ptr, req.len);
+            const n = readUntil(fd, &buf, 0, "}}", 3000);
+            try testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 403 "));
+            try testing.expect(std.mem.indexOf(u8, buf[0..n], "permission_error") != null);
+        }
+        try testing.expectEqual(before2, mock.requests.load(.acquire));
+    }
+    // 5. Unknown prefix, then revoked: the listener is gone at once.
     {
         const fd = try connectLoop(gl.port);
         defer proxy.closeFd(fd);
@@ -379,9 +505,158 @@ test "gateway in-process: swaps the key, streams SSE, meters, refuses wrong/revo
         try testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 404 "));
     }
     g.revoke();
-    r = try request(gl.port, &token, &buf);
-    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 401 "));
-    try testing.expect(std.mem.indexOf(u8, r, "revoked") != null);
+    if (request(gl.port, &token, &buf)) |rr| {
+        try testing.expect(rr.len == 0 or std.mem.startsWith(u8, rr, "HTTP/1.1 401 "));
+    } else |_| {}
+}
+
+test "gateway: the budget is reserved per request (max_tokens), settled on usage, charged on a cut-off" {
+    const ml = try gw.listenHostLoopback();
+    var mock: Mock = .{ .lfd = ml.fd, .port = ml.port };
+    defer proxy.closeFd(ml.fd);
+    mock.auto_go.store(true, .release);
+    mock.thread = try std.Thread.spawn(.{}, Mock.run, .{&mock});
+    defer {
+        mock.quit.store(true, .release);
+        mock.go_on.store(true, .release);
+        mock.thread.?.join();
+    }
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{ml.port});
+    const token = try gw.mint();
+    const gl = try gw.listenHostLoopback();
+    const g = try gw.Gateway.startOn(testing.allocator, gl.fd, .{
+        .token = token,
+        .anthropic = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-ant-REAL-test-key", .style = .x_api_key },
+        .max_tokens_per_day = 1000,
+        .default_reserve = 10,
+    });
+    defer g.stop();
+    var buf: [4096]u8 = undefined;
+    const send = struct {
+        fn f(port: u16, tok: []const u8, body: []const u8, out: []u8) ![]const u8 {
+            const fd = try connectLoop(port);
+            defer proxy.closeFd(fd);
+            var rb: [512]u8 = undefined;
+            const req = try std.fmt.bufPrint(&rb, "POST /anthropic/v1/messages HTTP/1.1\r\nx-api-key: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ tok, body.len, body });
+            _ = linux.write(fd, req.ptr, req.len);
+            return out[0..readUntil(fd, out, 0, "\r\n0\r\n\r\n", 3000)];
+        }
+    }.f;
+    // max_tokens over what is left: refused before anything goes upstream.
+    var r = try send(gl.port, &token, "{\"max_tokens\": 5000}", &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 429 "));
+    try testing.expectEqual(@as(u32, 0), mock.requests.load(.acquire));
+    // Within budget: served, settled at the measured 150, not the 900 reserved.
+    r = try send(gl.port, &token, "{\"max_tokens\": 900}", &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+    var waited: u32 = 0;
+    while (g.dayUsed() < 150) : (waited += 10) {
+        if (waited > 3000) return error.TestTimeout;
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try testing.expectEqual(@as(u64, 150), g.dayUsed());
+    // Client gone before any usage: the reservation (body/4 + 700) is charged.
+    mock.auto_go.store(false, .release);
+    {
+        const fd = try connectLoop(gl.port);
+        const body = "{\"max_tokens\": 700}";
+        var rb: [512]u8 = undefined;
+        const req = try std.fmt.bufPrint(&rb, "POST /anthropic/v1/messages HTTP/1.1\r\nx-api-key: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ &token, body.len, body });
+        _ = linux.write(fd, req.ptr, req.len);
+        _ = readUntil(fd, &buf, 0, "\r\n\r\n", 3000);
+        proxy.closeFd(fd);
+    }
+    mock.go_on.store(true, .release);
+    waited = 0;
+    while (g.dayUsed() < 150 + 700) : (waited += 10) {
+        if (waited > 3000) return error.TestTimeout;
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    // 850 + 10 (default) + 0 > 1000? no: 860 fits; 850 + 200 does not.
+    r = try send(gl.port, &token, "{\"max_tokens\": 200}", &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 429 "));
+}
+
+test "gateway: revoke cuts a streaming response at once" {
+    const ml = try gw.listenHostLoopback();
+    var mock: Mock = .{ .lfd = ml.fd, .port = ml.port };
+    defer proxy.closeFd(ml.fd);
+    mock.thread = try std.Thread.spawn(.{}, Mock.run, .{&mock});
+    defer {
+        mock.quit.store(true, .release);
+        mock.go_on.store(true, .release);
+        mock.thread.?.join();
+    }
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{ml.port});
+    const token = try gw.mint();
+    const gl = try gw.listenHostLoopback();
+    const g = try gw.Gateway.startOn(testing.allocator, gl.fd, .{
+        .token = token,
+        .anthropic = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-ant-REAL-test-key", .style = .x_api_key },
+    });
+    defer g.stop();
+    const fd = try connectLoop(gl.port);
+    defer proxy.closeFd(fd);
+    var rb: [512]u8 = undefined;
+    const req = try std.fmt.bufPrint(&rb, "POST /anthropic/v1/messages HTTP/1.1\r\nx-api-key: {s}\r\nContent-Length: 2\r\n\r\n{{}}", .{&token});
+    _ = linux.write(fd, req.ptr, req.len);
+    var buf: [4096]u8 = undefined;
+    var n = readUntil(fd, &buf, 0, "message_start", 3000);
+    try testing.expect(std.mem.indexOf(u8, buf[0..n], "message_start") != null);
+    const t0 = proxy.monoNs();
+    g.revoke();
+    // The connection ends (EOF) well before the mock would send more.
+    while (true) {
+        var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&pfd, 1, 2000) != 1) return error.TestTimeout;
+        const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        n += rc;
+    }
+    try testing.expect(proxy.monoNs() - t0 < std.time.ns_per_s);
+    try testing.expect(std.mem.indexOf(u8, buf[0..n], "message_delta") == null);
+    // New connections: refused, or answered 401.
+    if (request(gl.port, &token, &buf)) |rr| {
+        try testing.expect(rr.len == 0 or std.mem.startsWith(u8, rr, "HTTP/1.1 401 "));
+    } else |_| {}
+}
+
+test "gateway: plain http is refused when the name resolves off loopback; pre-auth cap" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "hosts", .data = "10.255.255.1 localhost\n" });
+    var pb: [256]u8 = undefined;
+    const hosts = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/hosts", .{&tmp.sub_path});
+    const token = try gw.mint();
+    const gl = try gw.listenHostLoopback();
+    const g = try gw.Gateway.startOn(testing.allocator, gl.fd, .{
+        .token = token,
+        .anthropic = .{ .upstream = try gw.parseUpstream("http://localhost:9", true), .key = "k", .style = .x_api_key },
+        .dns_files = .{ .hosts = hosts, .resolv = "/nonexistent" },
+        .preauth_max = 2,
+        .header_timeout_ms = 5000,
+    });
+    defer g.stop();
+    var buf: [4096]u8 = undefined;
+    const r = try request(gl.port, &token, &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 502 "));
+    try testing.expect(std.mem.indexOf(u8, r, "non-loopback") != null);
+    // Two idle unauthenticated connections fill the pre-auth cap: a third is refused.
+    const a = try connectLoop(gl.port);
+    defer proxy.closeFd(a);
+    const b = try connectLoop(gl.port);
+    defer proxy.closeFd(b);
+    const ts: linux.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
+    const c = try connectLoop(gl.port);
+    defer proxy.closeFd(c);
+    const n = readUntil(c, &buf, 0, "}}", 2000);
+    try testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, buf[0..n], "token check") != null);
 }
 
 test "gateway: stop is bounded with a client mid-head" {
