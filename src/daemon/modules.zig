@@ -145,6 +145,10 @@ pub const Modules = struct {
     /// Instances re-adopted after a daemon restart: their cgroup and
     /// processes live on, but there is no launch handle (no exec).
     adopted: std.StringHashMapUnmanaged(void) = .empty,
+    /// Instances an `hibernate_after = true` action spawned: when their
+    /// program exits they are hibernated (workspace kept) right after
+    /// `<id>.completed`/`<id>.failed` is published. Keys in instAlloc.
+    hib_after: std.StringHashMapUnmanaged(void) = .empty,
     /// Last CPU/IO counters per running instance: activity comes from the
     /// workload, not only from API calls (idle eviction).
     activity: std.StringHashMapUnmanaged(Activity) = .empty,
@@ -318,6 +322,7 @@ pub const Modules = struct {
         self.cg_info.deinit(self.gpa);
         self.limit_fails.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
+        self.hib_after.deinit(self.gpa);
         self.activity.deinit(self.gpa);
         self.warnings.deinit(self.gpa);
         self.failed.deinit(self.gpa);
@@ -555,6 +560,7 @@ pub const Modules = struct {
         self.owners.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
+        self.hib_after.deinit(self.gpa);
         var mit = self.inst_mem.valueIterator();
         while (mit.next()) |ar| {
             ar.*.deinit();
@@ -616,6 +622,7 @@ pub const Modules = struct {
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
         _ = self.adopted.remove(name);
+        _ = self.hib_after.remove(name);
         _ = self.activity.remove(name);
         _ = self.warnings.remove(name);
         _ = self.failed.remove(name);
@@ -1724,8 +1731,16 @@ pub const Modules = struct {
             self.say("action {s}: spawn {s}: {s}", .{ plan.action.name, plan.instance, r.fail.message });
             return false;
         }
+        if (plan.hibernate_after) self.markHibernateAfter(plan.instance);
         // Queued by the governor: it has not started (yet).
         return !std.mem.eql(u8, r.ok.state, "queued");
+    }
+
+    /// Remember that `name`'s program, when it exits, hibernates it.
+    fn markHibernateAfter(self: *Modules, name: []const u8) void {
+        if (self.hib_after.contains(name)) return;
+        const ia = self.instAlloc(name) catch return;
+        self.hib_after.put(self.gpa, ia.dupe(u8, name) catch return, {}) catch {};
     }
 
     /// An action that could not run: logged and published as
@@ -2130,6 +2145,12 @@ pub const Modules = struct {
             const topic = std.fmt.allocPrint(a, "{s}.{s}", .{ x.name, if (x.clean) "completed" else "failed" }) catch continue;
             self.say("instance {s} exited ({s} {d}{s}) -> {s}", .{ x.name, if (x.exited) "code" else "signal", x.code, if (oom) ", OOM-killed" else "", topic });
             self.publish(topic, "pelican", o.value(), x.name);
+            // hibernate_after: the exit event is out first, then the
+            // instance is hibernated with its workspace kept.
+            if (self.hib_after.remove(x.name)) {
+                const h = self.hibernate(a, x.name);
+                if (h == .fail) self.say("instance {s}: hibernate_after: {s}", .{ x.name, h.fail.message }) else self.say("instance {s}: hibernated after its action program exited (hibernate_after)", .{x.name});
+            }
         }
         var i: usize = 0;
         while (i < self.bg.items.len) {
@@ -3246,6 +3267,43 @@ test "jf: no-cgroup activity is judged over windows of clock ticks, not one 10 m
     // proc window it is not.
     try std.testing.expect(!busy(prev, 10_000, 0, proc_window_ms));
     try std.testing.expect(busy(prev, 900_000, 0, proc_window_ms));
+}
+
+test "jf-judge: hibernate_after hibernates an action-spawned instance after <id>.completed" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const toml =
+        \\[actions.go]
+        \\on = "go"
+        \\instance = "ha"
+        \\command = ["/bin/true"]
+        \\hibernate_after = true
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    m.sandbox = .{ .uid = 65534, .gid = 65534 }; // light as root drops to a sandbox uid
+    const b = m.backend();
+    const r = b.emit(a, .{ .uid = 0, .gid = 0 }, "go", "uid:0", null);
+    try std.testing.expect(r == .ok);
+    if (r.ok.actions == 0) return error.SkipZigTest; // no light launch on this host
+    var done = false;
+    for (0..200) |_| {
+        m.reap(a);
+        if (!m.procs.contains("ha")) {
+            done = true;
+            break;
+        }
+        std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
+    }
+    try std.testing.expect(done);
+    var saw = false;
+    for (b.drain(a)) |e| saw = saw or std.mem.eql(u8, e.topic, "ha.completed");
+    try std.testing.expect(saw);
+    try std.testing.expectEqualStrings("evicted", @tagName((try m.st.get("ha")).state));
+    try std.testing.expect(!m.hib_after.contains("ha"));
 }
 
 test "i2: payload that cannot be opened fails the action visibly" {

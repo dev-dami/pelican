@@ -163,6 +163,12 @@ cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
 on = "j1.completed"
 instance = "j2"
 command = ["/bin/sh", "-c", "echo fired > fired"]
+
+[actions.hiber]
+on = "t.ha"
+instance = "ha1"
+command = ["/bin/sh", "-c", "echo done > out.txt"]
+hibernate_after = true
 EOF
 if [[ $is_root -eq 1 ]]; then
   # p (setup): an action-spawned instance with a 48 MiB cap that eats memory
@@ -233,6 +239,28 @@ for _ in $(seq 50); do
 done
 if [[ $fired -eq 1 ]]; then ok "action chain j1.completed -> j2 wrote fired"
 else notok "action chain j1.completed -> j2 wrote fired (10s)"; diag "$(P list 2>&1)"; fi
+
+# --- h2. hibernate_after: the action's instance hibernates once its program exits
+# ha1.completed is published first, then ha1 is hibernated with its workspace.
+h2_ok=1 h2_why=""
+P await ha1.completed --timeout 20s >"$work/ha.out" 2>&1 &
+h2_aw=$!
+for _ in $(seq 50); do pgrep -f "await ha1.completed" >/dev/null && break; sleep 0.1; done
+sleep 0.5
+P emit t.ha >/dev/null 2>&1 || { h2_ok=0; h2_why+=" emit"; }
+wait "$h2_aw" || { h2_ok=0; h2_why+=" no-completed($(cat "$work/ha.out"))"; }
+h2_state=""
+for _ in $(seq 50); do
+  h2_state="$(P list 2>/dev/null | awk '$1=="ha1"{print $2}')"
+  [[ "$h2_state" == evicted || "$h2_state" == hibernated ]] && break
+  sleep 0.2
+done
+[[ "$h2_state" == evicted || "$h2_state" == hibernated ]] || { h2_ok=0; h2_why+=" state=$h2_state"; }
+grep -q "hibernated after its action program exited" "$logf" || { h2_ok=0; h2_why+=" no-log"; }
+P read ha1 out.txt 2>/dev/null | grep -q done || { h2_ok=0; h2_why+=" workspace-lost"; }
+P destroy ha1 >/dev/null 2>&1 || { h2_ok=0; h2_why+=" destroy"; }
+if [[ $h2_ok -eq 1 ]]; then ok "hibernate_after: ha1.completed, then ha1 $h2_state with its workspace kept"
+else notok "hibernate_after hibernates the action instance after it exits;$h2_why"; diag "$(grep -E 'ha1|hiber' "$logf" | tail -n 5)"; fi
 
 # --- g. checkpoint / hibernate / resume keeps the workspace ----------------------
 g_ok=1 g_why=""
