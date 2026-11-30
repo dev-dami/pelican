@@ -1362,10 +1362,20 @@ const NsOwner = struct {
     const no_setuid_fixup: usize = 1 << 2;
     const keep: u32 = std.math.maxInt(u32);
 
-    fn become(o: NsOwner, diag: ?*root.Diag) Error!usize {
+    /// What the switch changes on the thread (and, for dumpability, on
+    /// the whole process: it lives in the shared mm) that `restore` puts back.
+    const Saved = struct { bits: usize, dumpable: usize, pdeathsig: u32 };
+
+    fn become(o: NsOwner, diag: ?*root.Diag) Error!Saved {
         const bits = linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0);
         if (!sys.ok(bits)) return ownerErr(diag, "get securebits", sys.errnoOf(bits));
-        var rc = linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), bits | no_setuid_fixup, 0, 0, 0);
+        const dumpable = linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
+        if (!sys.ok(dumpable)) return ownerErr(diag, "get dumpable", sys.errnoOf(dumpable));
+        var pdeathsig: u32 = 0;
+        var rc = linux.prctl(@intFromEnum(linux.PR.GET_PDEATHSIG), @intFromPtr(&pdeathsig), 0, 0, 0);
+        if (!sys.ok(rc)) return ownerErr(diag, "get pdeathsig", sys.errnoOf(rc));
+        const saved: Saved = .{ .bits = bits, .dumpable = dumpable, .pdeathsig = pdeathsig };
+        rc = linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), bits | no_setuid_fixup, 0, 0, 0);
         if (!sys.ok(rc)) return ownerErr(diag, "set securebits", sys.errnoOf(rc));
         rc = linux.setresgid(keep, o.gid, keep);
         if (sys.ok(rc)) {
@@ -1376,23 +1386,28 @@ const NsOwner = struct {
                 // root in its namespace.
                 _ = linux.syscall1(.setfsuid, 0);
                 _ = linux.syscall1(.setfsgid, 0);
-                if (linux.syscall1(.setfsuid, keep) == 0 and linux.syscall1(.setfsgid, keep) == 0) return bits;
-                restore(bits);
+                if (linux.syscall1(.setfsuid, keep) == 0 and linux.syscall1(.setfsgid, keep) == 0) return saved;
+                restore(saved);
                 return ownerErr(diag, "keep filesystem ids 0", .PERM);
             }
         }
         const e = sys.errnoOf(rc);
-        restore(bits);
+        restore(saved);
         return ownerErr(diag, "switch effective ids", e);
     }
 
-    /// Back to euid/egid 0 and the old securebits. Cannot fail for a
+    /// Back to euid/egid 0 and the old securebits. An id change also makes
+    /// the process non-dumpable (fs.suid_dumpable, usually 0: /proc/<pid>
+    /// files turn root-only, ptrace-based tools break) and clears this
+    /// thread's parent-death signal; both are put back. Cannot fail for a
     /// thread whose saved ids are 0 and that kept CAP_SETPCAP; if it ever
     /// did, the daemon must not go on with a half-switched thread.
-    fn restore(bits: usize) void {
+    fn restore(s: Saved) void {
         if (!sys.ok(linux.setresuid(keep, 0, keep)) or
             !sys.ok(linux.setresgid(keep, 0, keep)) or
-            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), bits, 0, 0, 0)))
+            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), s.bits, 0, 0, 0)) or
+            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), s.dumpable, 0, 0, 0)) or
+            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), s.pdeathsig, 0, 0, 0)))
         {
             std.debug.print("pelican: isolation: could not restore root ids after creating a user namespace; exiting\n", .{});
             linux.exit_group(70);
@@ -1440,7 +1455,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     // Everything blocked across clone; the child resets dispositions and
     // unblocks just before exec.
     const old_mask = sys.blockAll();
-    const owner_bits: ?usize = if (o.ns_owner) |w| if (ns & linux.CLONE.NEWUSER != 0) (w.become(diag) catch |e| {
+    const owner_saved: ?NsOwner.Saved = if (o.ns_owner) |w| if (ns & linux.CLONE.NEWUSER != 0) (w.become(diag) catch |e| {
         sys.setMask(&old_mask);
         return e;
     }) else null else null;
@@ -1467,7 +1482,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
             into_cgroup = cg >= 0;
             continue;
         }
-        if (owner_bits) |b| NsOwner.restore(b);
+        if (owner_saved) |b| NsOwner.restore(b);
         sys.setMask(&old_mask);
         if (ns & linux.CLONE.NEWUSER != 0 and (e == .PERM or e == .NOSPC or e == .USERS)) {
             diagSet(diag, "isolation: clone3 with user namespace: {s}; use rung light", .{@tagName(e)});
@@ -1476,7 +1491,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
         diagSet(diag, "isolation: clone3: {s}", .{@tagName(e)});
         return if (e == .AGAIN or e == .NOMEM) error.SystemResources else error.PermissionDenied;
     }
-    if (owner_bits) |b| NsOwner.restore(b);
+    if (owner_saved) |b| NsOwner.restore(b);
     sys.setMask(&old_mask);
     const pid: linux.pid_t = @intCast(rc);
     child.pid = pid;
@@ -2191,6 +2206,7 @@ test "rung full as root: the user namespace is owned by the sandbox uid, so ucou
         .err => return error.SkipZigTest,
     };
     defer sys.close(low_fd);
+    try testing.expect(sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.USR2), 0, 0, 0)));
     var d: root.Diag = .{};
     const c = launch(a, .{
         .rung = .full,
@@ -2215,6 +2231,13 @@ test "rung full as root: the user namespace is owned by the sandbox uid, so ucou
     const ids = sys.ids();
     for (ids.uid ++ ids.gid) |x| try testing.expectEqual(@as(u32, 0), x);
     try testing.expectEqual(@as(usize, 0), linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0));
+    // The id round trip must not leave the daemon non-dumpable (its
+    // /proc/<pid> files root-only for every reader) or drop pdeathsig.
+    try testing.expectEqual(@as(usize, 1), linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0));
+    var sig: u32 = 0;
+    _ = linux.prctl(@intFromEnum(linux.PR.GET_PDEATHSIG), @intFromPtr(&sig), 0, 0, 0);
+    try testing.expect(sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), 0, 0, 0, 0)));
+    try testing.expectEqual(@as(u32, @intFromEnum(linux.SIG.USR2)), sig);
 }
 
 test "rung full as root without a sandbox map is refused, never host root (real, root)" {
