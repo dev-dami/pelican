@@ -1335,9 +1335,12 @@ const SpawnOpts = struct {
 /// the namespace as the sandbox ids. Credentials are per thread (raw
 /// syscalls; nothing broadcasts them to the daemon's other threads) and
 /// SECBIT_NO_SETUID_FIXUP keeps this thread's caps for the clone
-/// (CLONE_INTO_CGROUP); the real and saved ids stay 0, and `restore`
-/// switches back right after clone3. The child starts with fresh creds in
-/// its new namespace either way (full caps there, default securebits).
+/// (CLONE_INTO_CGROUP). Only the effective ids switch: real, saved and
+/// filesystem ids stay 0, so the child still checks host paths as kuid 0
+/// before it becomes root in its namespace, exactly as when the namespace
+/// was owned by root. `restore` switches back right after clone3. The
+/// child starts with fresh caps in its new namespace either way (full
+/// there, none on the host, default securebits).
 const NsOwner = struct {
     uid: u32,
     gid: u32,
@@ -1352,7 +1355,16 @@ const NsOwner = struct {
         rc = linux.setresgid(keep, o.gid, keep);
         if (sys.ok(rc)) {
             rc = linux.setresuid(keep, o.uid, keep);
-            if (sys.ok(rc)) return bits;
+            if (sys.ok(rc)) {
+                // Filesystem ids back to 0: the child resolves host paths
+                // as before (repinLowers, openWorkspace) until it becomes
+                // root in its namespace.
+                _ = linux.syscall1(.setfsuid, 0);
+                _ = linux.syscall1(.setfsgid, 0);
+                if (linux.syscall1(.setfsuid, keep) == 0 and linux.syscall1(.setfsgid, keep) == 0) return bits;
+                restore(bits);
+                return ownerErr(diag, "keep filesystem ids 0", .PERM);
+            }
         }
         const e = sys.errnoOf(rc);
         restore(bits);
@@ -2145,6 +2157,9 @@ test "rung full as root: the user namespace is owned by the sandbox uid, so ucou
     const a = arena.allocator();
     const base = (try testRootfs(a)) orelse return error.SkipZigTest;
     defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
+    // Layers under a root-only dir, like the daemon's data dir: the child
+    // still re-opens them by path before it becomes root in its namespace.
+    try testing.expect(sys.ok(linux.fchmodat(linux.AT.FDCWD, try a.dupeZ(u8, base), 0o700)));
     const j = std.fs.path.join;
     var d: root.Diag = .{};
     const c = launch(a, .{
