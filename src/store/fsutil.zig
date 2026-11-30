@@ -89,6 +89,13 @@ pub const Fault = enum {
     journal_cut,
     /// Between the COMMIT slot write and its fsync.
     marker_sync,
+    /// Between the cut-back of a failed flush and the fsync of that cut.
+    cut_sync,
+    /// Notification (hook only): every journal segment file was fsynced
+    /// (crash tests track what a power loss keeps).
+    seg_synced,
+    /// Notification (hook only): COMMIT was fsynced.
+    marker_synced,
 };
 
 pub const Faults = struct {

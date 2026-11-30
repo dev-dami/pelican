@@ -2154,6 +2154,7 @@ pub const Modules = struct {
         };
         if (@hasField(be.Backend.VTable, "owner")) v.owner = ownerOf;
         if (@hasField(be.Backend.VTable, "drain")) v.drain = drain;
+        v.flush = flush;
         if (@hasField(be.Backend.VTable, "has_program")) v.has_program = hasProgramVt;
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
         break :blk v;
@@ -2572,7 +2573,7 @@ pub const Modules = struct {
         }
     }
 
-    const EmitCore = struct { seq: u64 = 0, durable: bool = false, actions: u32 = 0 };
+    const EmitCore = struct { seq: u64 = 0, durable: bool = false, pending: bool = false, actions: u32 = 0, err: ?anyerror = null };
 
     fn journal(self: *Modules, a: std.mem.Allocator, kind: []const u8, topic: []const u8, source: []const u8, payload: ?std.json.Value) EmitCore {
         var rec = protocol.Obj.init(a);
@@ -2581,22 +2582,30 @@ pub const Modules = struct {
         rec.str(a, "source", source) catch {};
         rec.put(a, "payload", payload orelse .null) catch {};
         var res: EmitCore = .{};
+        // One seq per event: a journaled event keeps the seq the journal
+        // gave it (durable once fsynced); only an event the journal refused
+        // outright (blocked, nothing buffered) takes a fallback seq, below
+        // the persisted floor so no restart hands it out again. If not even
+        // the floor can move, the event fails.
         if (std.json.Stringify.valueAlloc(a, rec.value(), .{})) |bytes| {
             if (self.st.appendEvent(bytes)) |seq| {
                 res.seq = seq;
-                res.durable = true;
+                res.durable = self.st.j.durable_seq >= seq;
+                res.pending = !res.durable;
+                return res;
             } else |_| {}
         } else |_| {}
-        if (!res.durable) res.seq = self.reserveSeq();
+        res.seq = self.st.j.takeSeq() catch |e| {
+            res.err = e;
+            return res;
+        };
         return res;
     }
 
-    /// A seq for an event the journal could not take (disk full): taken
-    /// from the journal's own counter, so it never repeats a seq journaled
-    /// before (also across restarts) nor one the journal hands out later
-    /// (seq 0 made the server count from 1 again after every restart).
-    fn reserveSeq(self: *Modules) u64 {
-        return self.st.j.takeSeq();
+    fn flush(p: *anyopaque) be.FlushState {
+        const self = me(p);
+        self.st.j.tick() catch {};
+        return .{ .durable_seq = self.st.j.durable_seq, .blocked = self.st.j.healthState() != .ok };
     }
 
     /// `actor`: whose rights the actions it fires run with; null = the
@@ -2741,10 +2750,16 @@ pub const Modules = struct {
             // Same path as any event (journaled, a real seq), recorded as
             // scoped so nothing treats it as the instance's own event.
             const r = self.journal(a, "scoped_event", topic, source, payload);
-            return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .actions = 0, .scoped = true } };
+            if (r.err) |e| return emitFailed(a, e);
+            return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .pending = r.pending, .actions = 0, .scoped = true } };
         }
         const r = self.emitCore(a, topic, source, payload, if (isAdmin(caller.uid)) null else caller.uid);
-        return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .actions = r.actions } };
+        if (r.err) |e| return emitFailed(a, e);
+        return .{ .ok = .{ .seq = r.seq, .durable = r.durable, .pending = r.pending, .actions = r.actions } };
+    }
+
+    fn emitFailed(a: std.mem.Allocator, e: anyerror) be.Outcome(be.EmitResult) {
+        return be.fromError(be.EmitResult, a, "journal", "record the event (its seq cannot be persisted)", e);
     }
 
     fn status(p: *anyopaque, a: std.mem.Allocator) be.Outcome(be.Status) {

@@ -247,7 +247,7 @@ test "b3: seqs continue above the old ones after the journal is moved aside" {
         defer j.close();
         for (0..5) |_| last = try j.appendDurable(.event, "x");
         // A seq taken while the journal could not take the event.
-        last = j.takeSeq();
+        last = try j.takeSeq();
     }
     var a: [128]u8 = undefined;
     var b: [128]u8 = undefined;
@@ -278,10 +278,13 @@ const Crash = struct {
     slot: u64 = 0,
     /// The batch was fully fsynced when the crash hit (COMMIT write pending).
     batch_durable: bool = false,
+    /// The crash hit after open returned (`slot` is known).
+    had_j: bool = false,
     hook: fsutil.Faults.Hook = undefined,
 
     fn hookFn(ctx: *anyopaque, p: fsutil.Fault) fsutil.Faults.Action {
         const self: *Crash = @ptrCast(@alignCast(ctx));
+        if (p == .seg_synced or p == .marker_synced) return .pass;
         if (self.crashed) return .crash;
         self.steps += 1;
         if (self.steps == self.at) {
@@ -303,16 +306,7 @@ const Crash = struct {
     }
 
     fn grab(self: *Crash, dir_path: []const u8, prefix: []const u8) !void {
-        var d = try Dir.cwd().openDir(testing.io, dir_path, .{ .iterate = true });
-        defer d.close(testing.io);
-        var it = d.iterate();
-        while (try it.next(testing.io)) |e| {
-            if (e.kind != .file) continue;
-            const bytes = try d.readFileAlloc(testing.io, e.name, gpa, .limited(1 << 20));
-            errdefer gpa.free(bytes);
-            const name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ prefix, e.name });
-            try self.files.append(gpa, .{ .name = name, .bytes = bytes });
-        }
+        try grabInto(&self.files, dir_path, prefix);
     }
 
     /// What the page cache holds at the crash.
@@ -322,6 +316,7 @@ const Crash = struct {
             self.durable = j.file_off;
             self.slot = ((j.marker_ctr + 1) % 2) * slot_stride;
             self.batch_durable = j.buf.items.len == 0;
+            self.had_j = true;
         }
         var pb: [128]u8 = undefined;
         try self.grab(pathOf(&pb, self.dd, "journal"), "journal/");
@@ -360,7 +355,7 @@ const Crash = struct {
             const f = try Dir.cwd().createFile(testing.io, p, .{ .truncate = true });
             defer f.close(testing.io);
             try f.writePositionalAll(testing.io, bytes, 0);
-            if (std.mem.eql(u8, x.name, "journal/COMMIT") and self.point == .marker_sync and self.j != null) switch (slot) {
+            if (std.mem.eql(u8, x.name, "journal/COMMIT") and self.point == .marker_sync and self.had_j) switch (slot) {
                 0 => {},
                 1 => try f.writePositionalAll(testing.io, &([_]u8{0} ** 32), self.slot),
                 else => try f.writePositionalAll(testing.io, "\xde\xad\xbe", self.slot + 16),
@@ -448,4 +443,381 @@ test "b3: crash at every write/fsync step of append+commit: open always succeeds
     }
     // Every step was visited (create, 6 commits, a rotation, an ENOSPC retry).
     try testing.expect(points > 30);
+}
+
+fn grabInto(list: *std.ArrayList(File), dir_path: []const u8, prefix: []const u8) !void {
+    var d = try Dir.cwd().openDir(testing.io, dir_path, .{ .iterate = true });
+    defer d.close(testing.io);
+    var it = d.iterate();
+    while (try it.next(testing.io)) |e| {
+        if (e.kind != .file) continue;
+        const bytes = try d.readFileAlloc(testing.io, e.name, gpa, .limited(1 << 20));
+        errdefer gpa.free(bytes);
+        const name = try std.fmt.allocPrint(gpa, "{s}{s}", .{ prefix, e.name });
+        try list.append(gpa, .{ .name = name, .bytes = bytes });
+    }
+}
+
+fn freeFiles(list: *std.ArrayList(File)) void {
+    for (list.items) |x| {
+        gpa.free(x.name);
+        gpa.free(x.bytes);
+    }
+    list.deinit(gpa);
+}
+
+fn putFile(list: *std.ArrayList(File), name: []const u8, bytes: []const u8) !void {
+    for (list.items) |*x| if (std.mem.eql(u8, x.name, name)) {
+        gpa.free(x.bytes);
+        x.bytes = try gpa.dupe(u8, bytes);
+        return;
+    };
+    try list.append(gpa, .{ .name = try gpa.dupe(u8, name), .bytes = try gpa.dupe(u8, bytes) });
+}
+
+fn layDown(list: []const File, dd: []const u8) !void {
+    var pb: [160]u8 = undefined;
+    try Dir.cwd().createDirPath(testing.io, pathOf(&pb, dd, "journal"));
+    for (list) |x| {
+        if (std.mem.eql(u8, x.name, fsutil.lock_name)) continue;
+        const f = try Dir.cwd().createFile(testing.io, pathOf(&pb, dd, x.name), .{ .truncate = true });
+        defer f.close(testing.io);
+        try f.writePositionalAll(testing.io, x.bytes, 0);
+    }
+}
+
+/// A second process on the page cache a crashed one left, then a power
+/// loss: only what was fsynced (by either process) survives. `image` is the
+/// durable state; fsync notifications from the journal move it.
+const PowerLoss = struct {
+    dd: []const u8,
+    /// Power loss at this step of the second process (1-based).
+    at: u32,
+    /// Unsynced segment bytes partly reached the disk (torn write).
+    torn: bool = false,
+    steps: u32 = 0,
+    crashed: bool = false,
+    image: std.ArrayList(File) = .empty,
+    lost: std.ArrayList(File) = .empty,
+    hook: fsutil.Faults.Hook = undefined,
+
+    fn hookFn(ctx: *anyopaque, p: fsutil.Fault) fsutil.Faults.Action {
+        const self: *PowerLoss = @ptrCast(@alignCast(ctx));
+        switch (p) {
+            .seg_synced, .marker_synced => {
+                if (!self.crashed) self.refresh(p == .seg_synced) catch @panic("refresh");
+                return .pass;
+            },
+            else => {},
+        }
+        if (self.crashed) return .crash;
+        self.steps += 1;
+        if (self.steps == self.at) {
+            self.crashed = true;
+            self.takeLoss() catch @panic("power loss snapshot");
+            return .crash;
+        }
+        return .pass;
+    }
+
+    fn faults(self: *PowerLoss) fsutil.Faults {
+        self.hook = .{ .ctx = self, .f = hookFn };
+        return .{ .hook = &self.hook };
+    }
+
+    /// An fsync made the segments (or COMMIT) durable as they are now.
+    fn refresh(self: *PowerLoss, segs: bool) !void {
+        var cur: std.ArrayList(File) = .empty;
+        defer freeFiles(&cur);
+        var pb: [128]u8 = undefined;
+        try grabInto(&cur, pathOf(&pb, self.dd, "journal"), "journal/");
+        for (cur.items) |x| {
+            const is_seg = std.mem.startsWith(u8, x.name, "journal/seg-");
+            const is_commit = std.mem.eql(u8, x.name, "journal/COMMIT");
+            if ((segs and is_seg) or (!segs and is_commit)) try putFile(&self.image, x.name, x.bytes);
+        }
+    }
+
+    /// The power loss: the durable image; files made since only as what
+    /// their creation fsynced (a new segment is empty, MANIFEST and the seq
+    /// floor are published with fsync + rename).
+    fn takeLoss(self: *PowerLoss) !void {
+        for (self.image.items) |x| try putFile(&self.lost, x.name, x.bytes);
+        var cur: std.ArrayList(File) = .empty;
+        defer freeFiles(&cur);
+        var pb: [128]u8 = undefined;
+        try grabInto(&cur, pathOf(&pb, self.dd, "journal"), "journal/");
+        try grabInto(&cur, self.dd, "");
+        for (cur.items) |x| {
+            const is_seg = std.mem.startsWith(u8, x.name, "journal/seg-");
+            const is_commit = std.mem.eql(u8, x.name, "journal/COMMIT");
+            if (is_commit) continue;
+            if (is_seg) {
+                var have: ?[]const u8 = null;
+                for (self.image.items) |y| if (std.mem.eql(u8, y.name, x.name)) {
+                    have = y.bytes;
+                };
+                if (have) |img| {
+                    if (self.torn and x.bytes.len > img.len + 3) {
+                        const extra = x.bytes.len - img.len;
+                        try putFile(&self.lost, x.name, x.bytes[0 .. img.len + extra * 2 / 3]);
+                    }
+                } else try putFile(&self.lost, x.name, "");
+            } else try putFile(&self.lost, x.name, x.bytes);
+        }
+    }
+
+    fn deinit(self: *PowerLoss) void {
+        freeFiles(&self.image);
+        freeFiles(&self.lost);
+    }
+};
+
+fn replaySeqs(dd: []const u8, out: *Recs) !void {
+    var diag: fsutil.Diag = .{};
+    var j = Journal.open(gpa, testing.io, dd, .{ .diag = &diag }) catch |e| {
+        std.debug.print("open failed: {s}: {s}\n", .{ @errorName(e), diag.message() });
+        return e;
+    };
+    defer j.close();
+    try j.replay(0, out);
+}
+
+test "b3: process crash, reopen + append, then power loss: everything the reopen saw or acknowledged survives" {
+    var at: u32 = 1;
+    var combos: u32 = 0;
+    while (at < 400) : (at += 1) {
+        var td: TestDir = .{};
+        const dd = try td.make("b3pl1");
+        defer td.remove();
+        var c: Crash = .{ .at = at, .nospace_sync = 3, .dd = dd };
+        defer c.deinit();
+        var acked1: u64 = 0;
+        var appended1: u64 = 0;
+        if (Journal.open(gpa, testing.io, dd, .{ .faults = c.faults(), .segment_max = crash_opts.segment_max, .sync_interval_ms = crash_opts.sync_interval_ms, .sync_bytes = crash_opts.sync_bytes })) |jv| {
+            var j = jv;
+            c.j = &j;
+            workload(&j, &acked1, &appended1) catch {};
+            c.j = null;
+            j.close();
+        } else |e| if (!c.crashed) return e;
+        if (!c.crashed) break;
+        // The steps that leave unsynced state behind (the others are
+        // covered by the single-crash matrix).
+        if (c.point != .marker_sync and c.point != .journal_sync and c.point != .journal_cut) continue;
+        // What a power loss would keep of the first process: unsynced tail
+        // lost or torn, an unsynced COMMIT slot torn or zeroed.
+        for ([_][3]u2{ .{ 0, 2, 1 }, .{ 1, 1, 0 }, .{ 0, 1, 1 } }) |v| {
+            var p2: u32 = 1;
+            while (p2 < 40) : (p2 += 1) {
+                var tdi: TestDir = .{};
+                const di = try tdi.make("b3pli");
+                defer tdi.remove();
+                try c.restore(di, v[0], v[1]);
+                var tdc: TestDir = .{};
+                const d2 = try tdc.make("b3pl2");
+                defer tdc.remove();
+                try c.restore(d2, 2, 0); // the page cache: everything
+                var pl: PowerLoss = .{ .dd = d2, .at = p2, .torn = v[2] == 1 };
+                defer pl.deinit();
+                {
+                    var pbi: [128]u8 = undefined;
+                    try grabInto(&pl.image, pathOf(&pbi, di, "journal"), "journal/");
+                    try grabInto(&pl.image, di, "");
+                }
+                var seen: ?usize = null;
+                var acked2: u64 = 0;
+                if (Journal.open(gpa, testing.io, d2, .{ .faults = pl.faults(), .sync_interval_ms = 1 << 30, .sync_bytes = 1 << 20 })) |jv| {
+                    var j = jv;
+                    var r: Recs = .{};
+                    defer r.deinit();
+                    // Records this second process saw (and builds on).
+                    if (!pl.crashed) {
+                        j.replay(0, &r) catch {};
+                        if (!pl.crashed) seen = r.seqs.items.len;
+                    }
+                    run: {
+                        for (0..2) |_| appendRec(&j) catch break :run;
+                        j.sync() catch break :run;
+                        acked2 = 2;
+                    }
+                    j.close();
+                } else |_| {}
+                if (!pl.crashed) try pl.takeLoss();
+                var td3: TestDir = .{};
+                const d3 = try td3.make("b3pl3");
+                defer td3.remove();
+                try layDown(pl.lost.items, d3);
+                var r3: Recs = .{};
+                defer r3.deinit();
+                replaySeqs(d3, &r3) catch |e| {
+                    std.debug.print("p1 step {d} ({s}) variant {d}/{d}, p2 step {d}: open after power loss failed\n", .{ at, @tagName(c.point), v[0], v[1], p2 });
+                    return e;
+                };
+                try testing.expect(!r3.bad);
+                // p1 records: a contiguous 1..m1; p2 records after them,
+                // contiguous (the second process may start above a floor).
+                const items = r3.seqs.items;
+                var m1: usize = 0;
+                if (seen) |sn| {
+                    m1 = @min(sn, items.len);
+                } else while (m1 < items.len and items[m1] == m1 + 1) m1 += 1;
+                var prefix_ok = true;
+                for (items[0..m1], 1..) |s, want| prefix_ok = prefix_ok and s == want;
+                const rest = items[m1..];
+                for (rest, 0..) |s, k| prefix_ok = prefix_ok and (k == 0 or s == rest[0] + k);
+                const ok = prefix_ok and m1 >= acked1 and rest.len >= acked2 and (seen == null or items.len >= seen.?);
+                if (!ok) {
+                    std.debug.print("p1 step {d} ({s}) variant {d}/{d}, p2 step {d}: m1={d} (acked1 {d}, seen by p2 {?d}), p2 records {d} (acked2 {d})\n", .{ at, @tagName(c.point), v[0], v[1], p2, m1, acked1, seen, rest.len, acked2 });
+                    return error.TestUnexpectedResult;
+                }
+                combos += 1;
+                if (!pl.crashed) break;
+            }
+        }
+    }
+    try testing.expect(combos > 50);
+}
+
+test "b3: durable_seq moves only when a batch and its COMMIT slot are fsynced; a flush failure keeps the seq" {
+    var td: TestDir = .{};
+    const dd = try td.make("b3dur");
+    defer td.remove();
+    var inj: Inject = .{};
+    var j = try Journal.open(gpa, testing.io, dd, .{ .faults = inj.faults(), .sync_interval_ms = 1 << 30, .sync_bytes = 1 });
+    defer j.close();
+    const base = j.durable_seq;
+    const s1 = try j.appendKind(.event, "rec");
+    // sync_bytes = 1: the append flushed it.
+    try testing.expectEqual(s1, j.durable_seq);
+    try testing.expect(s1 > base);
+    // The flush this append triggers fails: the append still returns the
+    // record's seq (it is buffered for good), durable_seq stays behind.
+    inj.point = .journal_write;
+    inj.left = 1;
+    const s2 = try j.appendKind(.event, "rec");
+    try testing.expectEqual(s1 + 1, s2);
+    try testing.expect(j.durable_seq < s2);
+    try testing.expectEqual(jn.Health.blocked, j.healthState());
+    try j.sync();
+    try testing.expectEqual(s2, j.durable_seq);
+}
+
+test "b3: takeSeq never hands out a seq at or above the persisted floor" {
+    var td: TestDir = .{};
+    const dd = try td.make("b3floor");
+    defer td.remove();
+    var j = try Journal.open(gpa, testing.io, dd, .{ .seq_reserve = 3 });
+    defer j.close();
+    // The floor file cannot be replaced: journal.seq.tmp is a directory.
+    var pb: [128]u8 = undefined;
+    try Dir.cwd().createDirPath(testing.io, pathOf(&pb, dd, "journal.seq.tmp"));
+    var got: u32 = 0;
+    for (0..10) |_| {
+        const s = j.takeSeq() catch break;
+        try testing.expect(s < j.seq_reserved);
+        got += 1;
+    }
+    try testing.expect(got < 10);
+    try testing.expect(j.next_seq <= j.seq_reserved);
+    // Appends refuse too (no seq taken).
+    const before = j.next_seq;
+    try testing.expect(std.meta.isError(j.appendKind(.event, "x")));
+    try testing.expectEqual(before, j.next_seq);
+    try Dir.cwd().deleteTree(testing.io, pathOf(&pb, dd, "journal.seq.tmp"));
+}
+
+test "b3: after an unclean stop, seqs continue above every seq handed out (journaled or not)" {
+    var td: TestDir = .{};
+    const dd = try td.make("b3unclean");
+    defer td.remove();
+    var pb: [128]u8 = undefined;
+    const fp = pathOf(&pb, dd, jn.seq_floor_name);
+    var top: u64 = 0;
+    var floor_bytes: []u8 = &.{};
+    defer gpa.free(floor_bytes);
+    {
+        var j = try Journal.open(gpa, testing.io, dd, .{ .seq_reserve = 100 });
+        _ = try j.appendDurable(.event, "x");
+        // Seqs taken while the journal could not take the events.
+        for (0..3) |_| top = try j.takeSeq();
+        floor_bytes = try Dir.cwd().readFileAlloc(testing.io, fp, gpa, .limited(256));
+        j.close();
+    }
+    // A crash leaves the reserved floor (a clean close writes it exactly).
+    try writeFileAt(fp, floor_bytes, 0);
+    {
+        const f = try Dir.cwd().openFile(testing.io, fp, .{ .mode = .read_write });
+        defer f.close(testing.io);
+        try f.setLength(testing.io, floor_bytes.len);
+    }
+    var j = try Journal.open(gpa, testing.io, dd, .{});
+    defer j.close();
+    try testing.expect(try j.appendDurable(.event, "y") > top);
+}
+
+test "b3: an out-of-space cut-back keeps the journal retryable; tick pays marker-only debt" {
+    for ([_]fsutil.Fault{ .journal_cut, .cut_sync }) |cut_point| {
+        var td: TestDir = .{};
+        const dd = try td.make("b3cut");
+        defer td.remove();
+        const Two = struct {
+            a: fsutil.Fault,
+            b: fsutil.Fault,
+            left_a: u32 = 1,
+            left_b: u32 = 1,
+            hook: fsutil.Faults.Hook = undefined,
+            fn f(ctx: *anyopaque, p: fsutil.Fault) fsutil.Faults.Action {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (p == self.a and self.left_a > 0) {
+                    self.left_a -= 1;
+                    return .no_space;
+                }
+                if (p == self.b and self.left_b > 0) {
+                    self.left_b -= 1;
+                    return .no_space;
+                }
+                return .pass;
+            }
+        };
+        var two: Two = .{ .a = .journal_write, .b = cut_point };
+        two.hook = .{ .ctx = &two, .f = Two.f };
+        {
+            var j = try Journal.open(gpa, testing.io, dd, .{ .faults = .{ .hook = &two.hook }, .sync_interval_ms = 1 << 30, .sync_bytes = 1 << 20 });
+            defer j.close();
+            try appendRec(&j);
+            try testing.expectError(error.NoSpaceLeft, j.sync());
+            try testing.expectEqual(jn.Health.blocked, j.healthState());
+            try testing.expect(j.cut_owed);
+            // Space back: the cut is retried, then the batch.
+            try j.sync();
+            try testing.expect(!j.cut_owed);
+            try testing.expectEqual(jn.Health.ok, j.healthState());
+        }
+        var j = try Journal.open(gpa, testing.io, dd, .{});
+        defer j.close();
+        var r: Recs = .{};
+        defer r.deinit();
+        try j.replay(0, &r);
+        try testing.expectEqual(@as(usize, 1), r.seqs.items.len);
+    }
+    // Marker-only debt (batch durable, COMMIT slot owed): tick pays it
+    // with nothing buffered.
+    var td: TestDir = .{};
+    const dd = try td.make("b3owed");
+    defer td.remove();
+    var inj: Inject = .{};
+    var j = try Journal.open(gpa, testing.io, dd, .{ .faults = inj.faults(), .sync_interval_ms = 1 << 30 });
+    defer j.close();
+    try appendRec(&j);
+    inj.point = .marker_write;
+    inj.left = 1;
+    try testing.expectError(error.NoSpaceLeft, j.sync());
+    try testing.expectEqual(@as(usize, 0), j.pending());
+    try testing.expect(j.marker_owed > 0);
+    j.opts.sync_interval_ms = 0;
+    try j.tick();
+    try testing.expectEqual(@as(u8, 0), j.marker_owed);
+    try testing.expectEqual(jn.Health.ok, j.healthState());
+    try testing.expectEqual(j.next_seq - 1, j.durable_seq);
 }

@@ -189,7 +189,11 @@ pub const ReadResult = struct {
 
 pub const EmitResult = struct {
     seq: u64,
+    /// The event is fsynced (inside an fsynced COMMIT boundary).
     durable: bool,
+    /// Journaled with `seq` but not fsynced yet: the server holds the reply
+    /// until `flush` reports it durable (or the journal blocked).
+    pending: bool = false,
     /// Number of `[actions]` plans this event started.
     actions: u32 = 0,
     /// The topic is in the namespace of an instance the publisher does not
@@ -237,6 +241,15 @@ pub const Event = struct {
     owner: ?u32 = null,
 };
 
+/// See `Backend.VTable.flush`.
+pub const FlushState = struct {
+    /// Every event with seq <= this is durable.
+    durable_seq: u64,
+    /// The journal cannot write now (e.g. disk full): pending events stay
+    /// journaled but are answered `durable: false`.
+    blocked: bool,
+};
+
 pub const Backend = struct {
     ptr: *anyopaque,
     vt: *const VTable,
@@ -272,7 +285,15 @@ pub const Backend = struct {
         has_program: ?*const fn (ptr: *anyopaque, name: []const u8) ?bool = null,
         /// Start one agent turn. Optional: null = unsupported.
         turn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, req: TurnRequest) Outcome(TurnHandle) = null,
+        /// Group commit: flush what is due and report how far events are
+        /// durable. Optional: null = every emit answers at once.
+        flush: ?*const fn (ptr: *anyopaque) FlushState = null,
     };
+
+    pub fn flush(b: Backend) ?FlushState {
+        const f = b.vt.flush orelse return null;
+        return f(b.ptr);
+    }
 
     pub fn list(b: Backend, a: std.mem.Allocator) Outcome([]const InstanceRow) {
         return b.vt.list(b.ptr, a);
