@@ -249,7 +249,7 @@ test "type errors carry the key position" {
     try f.bad("[hibernation]\nidle_timeout = \"5us\"\n", 2, "whole-millisecond");
     try f.bad("[runtime]\nmax_instances = -1\n", 2, "non-negative integer");
     try f.bad("[runtime]\nmax_instances = 4294967296\n", 2, "fits in u32");
-    try f.bad("[security]\nnetwork = \"open\"\n", 2, "one of: \"deny\" \"allow\"");
+    try f.bad("[security]\nnetwork = \"open\"\n", 2, "one of: \"deny\" \"allow\" \"host\"");
     try f.bad("[host]\ncpu = \"3\"\n", 2, "a number");
     try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\n", 1, "missing required key 'command'");
     try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = \"make\"\n", 4, "array of strings");
@@ -968,4 +968,19 @@ test "jf-cli: swap_max and memory keys take human units; pids_max must be >= 1" 
     try t.expectEqual(512 * MiB, cfg2.instance.memory_max);
     try c.setKey(f.a(), &cfg2, "instance.pids_max", "8192");
     try t.expectEqual(@as(u32, 8192), cfg2.instance.pids_max);
+}
+
+test "f-net: network = host and egress_allow parse; bad entries are refused with the entry named" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok("[security]\nnetwork = \"host\"\negress_allow = [\"api.anthropic.com\", \"*.openai.com\", \"10.0.0.5\"]\n");
+    try t.expectEqual(c.Network.host, cfg.security.network);
+    try t.expectEqual(@as(usize, 3), cfg.security.egress_allow.len);
+    try t.expectEqualStrings("*.openai.com", cfg.security.egress_allow[1]);
+    const empty = try f.ok("[security]\nnetwork = \"allow\"\negress_allow = []\n");
+    try t.expectEqual(@as(usize, 0), empty.security.egress_allow.len);
+    try f.bad("[security]\negress_allow = [\"https://api.anthropic.com\"]\n", 2, "'https://api.anthropic.com' is not a host name");
+    try f.bad("[security]\negress_allow = [\"a.com:443\"]\n", 2, "egress_allow");
+    // The shipped template parses (empty egress_allow, the new comments).
+    _ = try f.ok(c.default_template);
 }
