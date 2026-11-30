@@ -10,8 +10,8 @@
 # instance (side effect in the workspace); turn 2 resumes the same session
 # (the mock's request log shows turn 1's prompt in turn 2's history); no
 # process left in the instance between turns; hibernate + resume, then
-# turn 3 still resumes. Claude also: a second concurrent turn is refused
-# (busy), and a turn whose tool hangs is killed at its timeout with its whole
+# turn 3 still resumes. Claude also: a second concurrent turn waits in the
+# admission queue (a2-admit) and then runs, and a turn whose tool hangs is killed at its timeout with its whole
 # process tree. The fake API key reaches the mock but never the daemon log,
 # the instance meta or the journal.
 # Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-a2turn-<pid>
@@ -231,8 +231,9 @@ mockset "/__set?secs=4"
 P turn c1 "slow-$$" >/dev/null 2>&1 &
 bg=$!
 sleep 1.5
-out="$(P turn c1 "concurrent-$$" 2>&1)"
-check "a second concurrent turn on the same instance is refused (busy)" grep -q "(busy)" <<<"$out" || diag "$out"
+out="$(P turn c1 "concurrent-$$" 2>&1)"; rc=$?
+# a2-admit: one turn at a time per instance; a second one waits its turn.
+check "a second concurrent turn on the same instance queues behind the first, then runs" test $rc -eq 0 && grep -q '^\[queued\]' <<<"$out" || diag "$out"
 wait $bg
 mockset "/__set?secs=1"
 # A fresh session: the mock only asks for a tool when the history has no tool result yet.

@@ -22,6 +22,7 @@ const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
 const fsx = @import("fsx.zig");
 const turn_mod = @import("turn.zig");
+const admission = @import("admission.zig");
 const storage = @import("storage.zig");
 const uidpool = @import("uidpool.zig");
 const reload_mod = @import("reload.zig");
@@ -149,6 +150,8 @@ pub const reserved_prefixes = [_][]const u8{ "pelican.", "instance.", "host.stor
 pub const Modules = struct {
     /// Agent turns running now, one per instance (turn.zig).
     turns: turn_mod.Registry = .{},
+    /// Turn admission measurements and learning (admission.zig, a2-admit).
+    adm: admission.State = .{},
     gpa: std.mem.Allocator,
     io: std.Io,
     paths: Paths,
@@ -438,6 +441,7 @@ pub const Modules = struct {
         self.host_ids.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
+        self.adm.deinit(self.gpa);
         self.limit_fails.deinit(self.gpa);
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
@@ -482,7 +486,7 @@ pub const Modules = struct {
         try self.degraded.append(self.gpa, note);
     }
 
-    fn budget(self: *Modules) governor.Budget {
+    pub fn budget(self: *Modules) governor.Budget {
         return .{
             .memory = self.cfg.host.memory,
             .high_watermark = self.cfg.scheduler.memory_high_watermark,
@@ -1392,10 +1396,13 @@ pub const Modules = struct {
                 .evicted => .evicted,
                 .created, .destroyed => continue,
             };
-            if (st != .evicted and !self.running(id)) continue;
+            // An agent instance has processes only during a turn: then it
+            // is running (evicted last, never preempted with preemption off).
+            const in_turn = st != .evicted and self.turns.map.contains(id);
+            if (st != .evicted and !self.running(id) and !in_turn) continue;
             var gi: governor.Instance = .{
                 .id = id,
-                .state = st,
+                .state = if (in_turn) .running else st,
                 .memory_min = @min(self.cfg.instance.memory_min, meta.memory_max),
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
@@ -2134,6 +2141,8 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "drain")) v.drain = drain;
         if (@hasField(be.Backend.VTable, "has_program")) v.has_program = hasProgramVt;
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
+        if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
+        if (@hasField(be.Backend.VTable, "turn_check")) v.turn_check = turnCheckVt;
         break :blk v;
     };
 
@@ -2143,6 +2152,14 @@ pub const Modules = struct {
 
     fn turnVt(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, req: be.TurnRequest) be.Outcome(be.TurnHandle) {
         return turn_mod.start(me(p), a, caller, req);
+    }
+
+    fn turnSlotsVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
+        return admission.slots(me(p), a, name);
+    }
+
+    fn turnCheckVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) ?be.ErrorBody {
+        return admission.check(me(p), a, name);
     }
 
     fn ownerOf(p: *anyopaque, name: []const u8) ?u32 {
@@ -2781,6 +2798,7 @@ pub const Modules = struct {
         };
         st.details = det.items;
         st.queued = queued.items;
+        st.turns = admission.status(self);
         return .{ .ok = st };
     }
 
@@ -3563,6 +3581,7 @@ pub const Modules = struct {
         self.reap(a);
         self.sampleActivity(a, loop_mod.wallMs());
         self.storageTick(a);
+        admission.sample(self);
         const snap = self.snapshot(a, null) catch return;
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});
