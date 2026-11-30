@@ -72,9 +72,6 @@ const active_cpu_permille = 10;
 /// Shorter than any sane idle timeout (the e2e uses 3 s).
 const proc_window_ms: i64 = 2500;
 
-/// Default idle timeout when the config file does not set one: an agent
-/// thinking (or waiting on a model) for a few minutes is not idle.
-const default_idle_timeout_ms: u64 = 5 * 60 * 1000;
 
 /// Consecutive failed decreases of one instance before it is evicted
 /// instead of holding every increase and admit.
@@ -2237,22 +2234,13 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths) !config.Co
     // c1's load: trusted chain as root (error.UntrustedConfig otherwise).
     var d: config.Diag = .{};
     const file = configFile(arena, paths);
-    var cfg = config.loadFile(arena, io, file, &d) catch |e| {
+    const cfg = config.loadFile(arena, io, file, &d) catch |e| {
         last_config_why = if (d.line > 0)
             std.fmt.allocPrint(arena, "line {d}:{d}: {s}", .{ d.line, d.col, d.msg }) catch d.msg
         else
             d.msg;
         return e;
     };
-    // Config defaults idle_timeout to 5 min (jf-cli). Until that lands the
-    // built-in default is 15 s, which hibernates agents that are merely
-    // thinking: only then, and only when the file sets none, the daemon
-    // raises it. Compiled out once the config default is 5 min.
-    if (comptime (@TypeOf(cfg.hibernation){}).idle_timeout_ms < default_idle_timeout_ms) {
-        var tb: [64 * 1024]u8 = undefined;
-        const text = std.Io.Dir.cwd().readFile(io, file, &tb) catch "";
-        if (!configSets(text, "idle_timeout")) cfg.hibernation.idle_timeout_ms = @max(cfg.hibernation.idle_timeout_ms, default_idle_timeout_ms);
-    }
     return cfg;
 }
 
@@ -2599,66 +2587,30 @@ fn procCpuUsec(pid: i32) ?u64 {
     return (procStat(pid) orelse return null).cpu_usec;
 }
 
-/// The config file's text sets `key` (a `key =` line)?
-fn configSets(text: []const u8, key: []const u8) bool {
-    var lines = std.mem.tokenizeScalar(u8, text, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trimStart(u8, raw, " \t");
-        if (!std.mem.startsWith(u8, line, key)) continue;
-        const rest = std.mem.trimStart(u8, line[key.len..], " \t");
-        if (rest.len > 0 and rest[0] == '=') return true;
-    }
-    return false;
-}
-
-/// A byte count for people: whole GiB/MiB/KiB when exact, else one
-/// decimal ("1.5 GiB"), plain bytes below 1 KiB.
+/// A byte count in config's own units ("32MiB", "1GiB").
 const Size = struct {
     b: u64,
     pub fn format(self: Size, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        const units = [_]struct { n: []const u8, v: u64 }{ .{ .n = "GiB", .v = 1 << 30 }, .{ .n = "MiB", .v = 1 << 20 }, .{ .n = "KiB", .v = 1 << 10 } };
-        for (units) |u| if (self.b >= u.v) {
-            if (self.b % u.v == 0) return w.print("{d} {s}", .{ self.b / u.v, u.n });
-            const tenths = (self.b * 10 + u.v / 2) / u.v;
-            return w.print("{d}.{d} {s}", .{ tenths / 10, tenths % 10, u.n });
-        };
-        return w.print("{d} B", .{self.b});
+        return config.units.formatSize(w, self.b);
     }
 };
 
-test "Size formats with units" {
+test "Size formats with config units" {
     var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("32 MiB", try std.fmt.bufPrint(&buf, "{f}", .{Size{ .b = 32 << 20 }}));
-    try std.testing.expectEqualStrings("1.5 GiB", try std.fmt.bufPrint(&buf, "{f}", .{Size{ .b = 3 << 29 }}));
-    try std.testing.expectEqualStrings("512 B", try std.fmt.bufPrint(&buf, "{f}", .{Size{ .b = 512 }}));
+    try std.testing.expectEqualStrings("32MiB", try std.fmt.bufPrint(&buf, "{f}", .{Size{ .b = 32 << 20 }}));
+    try std.testing.expectEqualStrings("512B", try std.fmt.bufPrint(&buf, "{f}", .{Size{ .b = 512 }}));
 }
 
-/// Per-instance defaults until config `instance.pids_max` /
-/// `instance.swap_max` exist (jf-cli adds them).
-pub const default_pids_max: u32 = 4096;
-pub const default_swap_max: u64 = 0;
-
 fn instancePidsMax(c: config.Config) u32 {
-    if (@hasField(@TypeOf(c.instance), "pids_max")) return cfgInt(u32, c.instance.pids_max, default_pids_max);
-    return default_pids_max;
+    return c.instance.pids_max;
 }
 
 fn instanceSwapMax(c: config.Config) u64 {
-    if (@hasField(@TypeOf(c.instance), "swap_max")) return cfgInt(u64, c.instance.swap_max, default_swap_max);
-    return default_swap_max;
-}
-
-/// A config integer of whatever shape (plain or optional; null = default).
-fn cfgInt(comptime T: type, v: anytype, default: T) T {
-    return switch (@typeInfo(@TypeOf(v))) {
-        .optional => if (v) |x| std.math.cast(T, x) orelse std.math.maxInt(T) else default,
-        else => std.math.cast(T, v) orelse std.math.maxInt(T),
-    };
+    return c.instance.swap_max;
 }
 
 fn crossOwnerPreemption(c: config.Config) bool {
-    if (@hasField(@TypeOf(c.scheduler), "cross_owner_preemption")) return c.scheduler.cross_owner_preemption;
-    return false;
+    return c.scheduler.cross_owner_preemption;
 }
 
 fn hasPidNs(c: isolation.Child) bool {
@@ -3250,8 +3202,8 @@ test "jf: per-instance caps default to pids 4096 / swap 0 and survive every limi
     const a = ar.allocator();
     const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
     defer dropTestModules(m);
-    try std.testing.expectEqual(default_pids_max, instancePidsMax(m.cfg));
-    try std.testing.expectEqual(default_swap_max, instanceSwapMax(m.cfg));
+    try std.testing.expectEqual(@as(u32, 4096), instancePidsMax(m.cfg));
+    try std.testing.expectEqual(@as(u64, 0), instanceSwapMax(m.cfg));
     const root = std.fs.path.dirname(m.paths.data_dir).?;
     var g = try fakeGroup(a, root, "cg-caps", 0);
     defer g.close();
@@ -3259,8 +3211,6 @@ test "jf: per-instance caps default to pids 4096 / swap 0 and survive every limi
     const l = m.withInstanceCaps(g, .{ .memory_max = 1 << 30 });
     try std.testing.expectEqual(@as(?u32, 4096), l.pids_max);
     try std.testing.expectEqual(@as(?u64, 1 << 30), l.memory_max);
-    try std.testing.expectEqual(@as(u32, 7), cfgInt(u32, @as(?u64, 7), 1));
-    try std.testing.expectEqual(@as(u32, 1), cfgInt(u32, @as(?u64, null), 1));
 }
 
 test "jf: no-cgroup activity is judged over windows of clock ticks, not one 10 ms tick per second" {
@@ -3347,8 +3297,6 @@ test "i2: activity comes from the workload: CPU over 1% of a CPU or IO counts, a
     try std.testing.expectEqual(@as(u64, 300), ioBytes("8:0 rbytes=100 wbytes=50 rios=1 wios=1\n8:16 rbytes=150 wbytes=0 rios=0\n"));
     try std.testing.expectEqual(@as(?u64, 42), keyedU64("usage_usec 42\nuser_usec 40\n", "usage_usec"));
     try std.testing.expect(procCpuUsec(linux.getpid()) != null);
-    try std.testing.expect(configSets("[hibernation]\n  idle_timeout = \"3s\"\n", "idle_timeout"));
-    try std.testing.expect(!configSets("[hibernation]\n# idle_timeout = \"3s\"\nidle_timeout_x = 1\n", "idle_timeout"));
 }
 
 test "i2: a busy instance is marked active by its CPU, not only by API calls" {
@@ -3357,8 +3305,8 @@ test "i2: a busy instance is marked active by its CPU, not only by API calls" {
     const a = ar.allocator();
     const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
     defer dropTestModules(m);
-    // No [hibernation] idle_timeout in the file: at least 5 minutes.
-    try std.testing.expect(m.cfg.hibernation.idle_timeout_ms >= default_idle_timeout_ms);
+    // No [hibernation] idle_timeout in the file: the config default, 5 min.
+    try std.testing.expectEqual(@as(u64, 5 * 60_000), m.cfg.hibernation.idle_timeout_ms);
     try std.testing.expect(m.backend().spawn(a, .{ .name = "cpu" }) == .ok);
     _ = try m.st.resumeInstance(a, "cpu");
     const root = std.fs.path.dirname(m.paths.data_dir).?;
