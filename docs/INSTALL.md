@@ -353,8 +353,12 @@ a kept data dir that belonged to that user then show a bare uid.
 `--purge` removes the `pelican` line of `/etc/subuid` and `/etc/subgid` only
 if the record has the `subid_created <start>:<count>` line the installer wrote
 when it added that entry, and only while the line in each file is still
-exactly `pelican:<start>:<count>`; every other line stays. An entry you added
-yourself is never removed. A plain `--uninstall` keeps the entry (instances
+exactly `pelican:<start>:<count>`; only its first exact match goes, every
+other line stays. It holds the same locks as the install, checks both files
+(the filtered copy must have exactly one line fewer) before it changes either,
+and keeps each file's owner, mode, ACLs and SELinux context. A failed check
+or edit keeps the claim in the record and the data dir, exits non-zero, and a
+re-run retries. An entry you added yourself is never removed. A plain `--uninstall` keeps the entry (instances
 hibernated on disk still hold ids in it). If the installer created the file
 itself, `--purge` removes it once nothing else is in it.
 
@@ -484,15 +488,40 @@ logs which range it uses at startup.
 
 The root installer sets this up: when neither file has a `pelican` entry it
 appends `pelican:<start>:65536` to both, with the lowest start from 100000 up
-that overlaps no other subordinate range and no uid or gid in `/etc/passwd`
-or `/etc/group` (the checks the daemon makes), records that it added it, and
-sets `security.uid_range` to the same range in `pelican.toml` when the config
-is new or leaves the key unset. A re-install keeps the entry; an existing
-`pelican` entry is used as it is, and the config is not touched. If only one
-of the two files has one, it warns and adds nothing. A staged install
-(`--prefix`) edits `<prefix>/etc/subuid` and `<prefix>/etc/subgid`.
-`--uninstall --purge` removes the entry (see "Uninstall"). A rootless install
-never touches them. By hand:
+that overlaps no other subordinate range and no uid or gid in `/etc/passwd`,
+`/etc/group`, or what `getent passwd` and `getent group` list. It records that
+it added the entry before it edits either file, so a re-install completes an
+entry it left one-sided and `--purge` can undo it. A re-install keeps the
+entry; an existing `pelican` entry is used as it is, and the config is not
+touched. If only one of the two files has an entry the installer did not add,
+it warns and adds nothing. A staged install (`--prefix`) edits
+`<prefix>/etc/subuid` and `<prefix>/etc/subgid`. `--uninstall --purge`
+removes the entry (see "Uninstall"). A rootless install never touches them.
+
+While it reads and edits the files, the installer holds the per-file locks
+shadow's tools take (`/etc/passwd.lock`, `/etc/group.lock`,
+`/etc/subuid.lock`, `/etc/subgid.lock`: a hard link made with `ln`), so a
+concurrent `useradd` or `usermod` waits or fails instead of racing it. An
+existing lock stops the installer before it changes anything; it never breaks
+one, even a stale one. It does not take shadow's `fcntl` lock on
+`/etc/.pwd.lock` (no shell tool can); shadow's tools take the per-file locks
+as well. Each file is replaced by a rename of a copy that carries its owner,
+group, mode, ACLs and SELinux context. CRLF line ends and a missing newline at
+the end are tolerated.
+
+`security.uid_range` is set to the same range in `pelican.toml` only when the
+key is unset and the file has a layout the installer edits safely: one
+`[security]` table, the key as a plain `uid_range = "..."` line (indentation,
+comments and the header's comment are kept), no dotted or quoted `security`
+or `uid_range` keys, no multi-line strings, no CRLF. The edited file must pass
+the binary's own config check before it replaces the old one. Otherwise the
+config is left as it is and the installer prints the line to add.
+
+Residual risk: accounts that NSS (LDAP, SSSD, ...) serves but does not
+enumerate are invisible to `getent passwd`, so the installer cannot rule out
+that one of them has an id in the range. The daemon (a static binary with no
+NSS) checks the flat files only. On such hosts, pick a range your directory
+does not use and set `security.uid_range` yourself. By hand:
 
     echo pelican:2100000000:65536 >>/etc/subuid
     echo pelican:2100000000:65536 >>/etc/subgid
