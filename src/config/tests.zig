@@ -123,6 +123,7 @@ test "every §2 and §5 key parses" {
     var want: c.Config = .{};
     want.runtime.data_dir = "/var/lib/sail";
     want.scheduler.preemption = true; // the §2 example predates the default change
+    want.hibernation.idle_timeout_ms = 15_000; // so does its idle_timeout (default now 5m)
     want.actions = cfg.actions;
     try t.expect(!c.diff(&want, &cfg).any());
 }
@@ -803,6 +804,58 @@ test "resolvePath: override, rootless XDG" {
     if (std.os.linux.geteuid() == 0) try t.expectEqualStrings("/etc/pelican/pelican.toml", p);
 }
 
+test "elevated (sudo/doas/pkexec) root writes ignore PELICAN_CONFIG(_DIR); real root and users keep them" {
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PELICAN_CONFIG_DIR", "/etc/other");
+    try t.expect(!c.elevatedEnvIgnored(&env, 0)); // real root session
+    for ([_][]const u8{ "SUDO_UID", "SUDO_USER", "DOAS_USER", "PKEXEC_UID" }) |v| {
+        var e2 = std.process.Environ.Map.init(t.allocator);
+        defer e2.deinit();
+        try e2.put(v, "1000");
+        try t.expect(!c.elevatedEnvIgnored(&e2, 0)); // no override set: nothing to ignore
+        try e2.put("PELICAN_CONFIG", "/etc/other/x.toml");
+        try t.expect(c.elevatedEnvIgnored(&e2, 0));
+        try t.expect(!c.elevatedEnvIgnored(&e2, 1000)); // not root: env is the caller's own
+    }
+    try t.expectEqualStrings("/etc/pelican/pelican.toml", c.root_config_path);
+}
+
+test "init --force refuses a file not named pelican.toml" {
+    var f = Fx.init();
+    defer f.deinit();
+    const io = t.io;
+    const dir = try std.fmt.allocPrint(f.a(), "/tmp/pelican-c1-force-{d}", .{std.os.linux.getpid()});
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const other = try std.fmt.allocPrint(f.a(), "{s}/other.toml", .{dir});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = other, .data = "keep = 1\n" });
+    var ob: [512]u8 = undefined;
+    var eb: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var err: std.Io.Writer = .fixed(&eb);
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var ctx = @import("../ctx.zig").testing(&out, &err, &env);
+    try t.expect((try c.cmdInit(&ctx, &.{ "--config", other, "--force" })) != 0);
+    try t.expect(std.mem.indexOf(u8, err.buffered(), "only replaces a file named pelican.toml") != null);
+    const kept = try std.Io.Dir.cwd().readFileAlloc(io, other, f.a(), .limited(64));
+    try t.expectEqualStrings("keep = 1\n", kept);
+}
+
+test "resolvePath follows PELICAN_CONFIG_DIR like the daemon; --config still wins" {
+    var f = Fx.init();
+    defer f.deinit();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PELICAN_CONFIG_DIR", "/tmp/pelican-c1-envdir");
+    try t.expectEqualStrings("/tmp/pelican-c1-envdir/pelican.toml", try c.resolvePath(f.a(), &env, null));
+    try t.expectEqualStrings("/x/p.toml", try c.resolvePath(f.a(), &env, "/x/p.toml"));
+    try env.put("PELICAN_CONFIG_DIR", "");
+    try env.put("PELICAN_CONFIG", "/tmp/pelican-c1-envfile/custom.toml");
+    try t.expectEqualStrings("/tmp/pelican-c1-envfile/custom.toml", try c.resolvePath(f.a(), &env, null));
+}
+
 test "writeAtomic, loadFile and the commands on a temp file" {
     var f = Fx.init();
     defer f.deinit();
@@ -875,4 +928,39 @@ test "mutated input never panics" {
             try t.expect(f.d.msg.len > 0);
         }
     }
+}
+
+test "jf-cli: new defaults: pids_max 4096, swap_max 0, no cross-owner preemption, idle_timeout 5m" {
+    const cfg: c.Config = .{};
+    try t.expectEqual(@as(u32, 4096), cfg.instance.pids_max);
+    try t.expectEqual(@as(u64, 0), cfg.instance.swap_max);
+    try t.expect(!cfg.scheduler.cross_owner_preemption);
+    try t.expectEqual(@as(u64, 5 * 60 * 1000), cfg.hibernation.idle_timeout_ms);
+    var f = Fx.init();
+    defer f.deinit();
+    const tpl = try f.ok(c.default_template);
+    try t.expectEqual(@as(u32, 4096), tpl.instance.pids_max);
+    try t.expectEqual(@as(u64, 0), tpl.instance.swap_max);
+    try t.expectEqual(@as(u64, 5 * 60 * 1000), tpl.hibernation.idle_timeout_ms);
+}
+
+test "jf-cli: swap_max and memory keys take human units; pids_max must be >= 1" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok("[instance]\nswap_max = \"512M\"\npids_max = 100\nmemory_min = \"64M\"\nmemory_default = \"512M\"\nmemory_max = \"1G\"\n[scheduler]\ncross_owner_preemption = true\n");
+    try t.expectEqual(512 * MiB, cfg.instance.swap_max);
+    try t.expectEqual(@as(u32, 100), cfg.instance.pids_max);
+    try t.expectEqual(64 * MiB, cfg.instance.memory_min);
+    try t.expectEqual(512 * MiB, cfg.instance.memory_default);
+    try t.expectEqual(1 * GiB, cfg.instance.memory_max);
+    try t.expect(cfg.scheduler.cross_owner_preemption);
+    try f.bad("[instance]\npids_max = 0\n", 2, "pids_max must be at least 1");
+    try f.bad("[instance]\nswap_max = \"lots\"\n", 2, "a size like");
+    var cfg2: c.Config = .{};
+    try c.setKey(f.a(), &cfg2, "instance.swap_max", "1G");
+    try t.expectEqual(1 * GiB, cfg2.instance.swap_max);
+    try c.setKey(f.a(), &cfg2, "instance.memory_max", "512M");
+    try t.expectEqual(512 * MiB, cfg2.instance.memory_max);
+    try c.setKey(f.a(), &cfg2, "instance.pids_max", "8192");
+    try t.expectEqual(@as(u32, 8192), cfg2.instance.pids_max);
 }

@@ -17,6 +17,12 @@ pub const deny_eperm = [_][]const u8{
     "userfaultfd", "mount",           "umount2",           "pivot_root",   "swapon",
     "swapoff",     "reboot",          "open_by_handle_at", "fsopen",       "fsconfig",
     "fsmount",     "fspick",          "move_mount",        "open_tree",    "mount_setattr",
+    // Cross-process access. Rung light has no pid namespace, so the
+    // operator's other same-uid processes are visible; the kernel's
+    // ptrace-access check (same uid, Yama scope 1 allows a descendant only
+    // for ptrace attach) does not stop pidfd_getfd or process_vm_* on a
+    // same-uid target everywhere. Deny all four in every seccomp rung.
+    "ptrace",      "pidfd_getfd",     "process_vm_readv",  "process_vm_writev",
 };
 /// Fail with ENOSYS (callers treat it as "not supported" and fall back).
 pub const deny_enosys = [_][]const u8{ "io_uring_setup", "io_uring_enter", "io_uring_register" };
@@ -209,7 +215,7 @@ test "filter checks arch first and ends with allow" {
     }
 }
 
-test "installed filter denies keyctl and mount but allows getpid (real, forked)" {
+test "installed filter denies keyctl, mount, ptrace, pidfd_getfd, process_vm_* but allows getpid (real, forked)" {
     var args: sys.CloneArgs = .{ .exit_signal = @intFromEnum(linux.SIG.CHLD) };
     const rc = sys.clone3(&args);
     if (!sys.ok(rc)) return error.SkipZigTest;
@@ -221,6 +227,19 @@ test "installed filter denies keyctl and mount but allows getpid (real, forked)"
         if (linux.errno(linux.mount("none", "/", null, 0, 0)) != .PERM) linux.exit_group(13);
         if (linux.errno(linux.syscall2(.io_uring_setup, 1, 0)) != .NOSYS) linux.exit_group(14);
         if (linux.getpid() <= 0) linux.exit_group(15);
+        // Cross-process access to the parent (same uid): EPERM from the
+        // filter, not ESRCH/EBADF from the kernel.
+        const parent = linux.getppid();
+        if (linux.errno(linux.ptrace(linux.PTRACE.ATTACH, parent, 0, 0, 0)) != .PERM) linux.exit_group(16);
+        if (linux.errno(linux.syscall4(.ptrace, linux.PTRACE.TRACEME, 0, 0, 0)) != .PERM) linux.exit_group(17);
+        const pfd = linux.pidfd_open(parent, 0);
+        if (!sys.ok(pfd)) linux.exit_group(18);
+        if (linux.errno(linux.syscall3(.pidfd_getfd, pfd, 0, 0)) != .PERM) linux.exit_group(19);
+        var byte: u8 = 0;
+        var local: [1]std.posix.iovec = .{.{ .base = @ptrCast(&byte), .len = 1 }};
+        var remote: [1]std.posix.iovec_const = .{.{ .base = @ptrCast(&byte), .len = 1 }};
+        if (linux.errno(linux.syscall6(.process_vm_readv, @intCast(parent), @intFromPtr(&local), 1, @intFromPtr(&remote), 1, 0)) != .PERM) linux.exit_group(20);
+        if (linux.errno(linux.syscall6(.process_vm_writev, @intCast(parent), @intFromPtr(&local), 1, @intFromPtr(&remote), 1, 0)) != .PERM) linux.exit_group(21);
         linux.exit_group(0);
     }
     const status = try sys.waitPid(@intCast(rc));
@@ -262,6 +281,9 @@ fn checkFilter(f: NetFilter) !void {
         const dg = linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0, &pair);
         if (sys.ok(dg) != (f == .unix_only)) linux.exit_group(17);
         if (linux.errno(linux.syscall1(.keyctl, 0)) != .PERM) linux.exit_group(18);
+        // Every net variant keeps the cross-process denies.
+        if (linux.errno(linux.syscall4(.ptrace, linux.PTRACE.ATTACH, @intCast(linux.getppid()), 0, 0)) != .PERM) linux.exit_group(21);
+        if (linux.errno(linux.syscall3(.pidfd_getfd, 0, 0, 0)) != .PERM) linux.exit_group(22);
         linux.exit_group(0);
     }
     const status = try sys.waitPid(@intCast(rc));
@@ -278,4 +300,16 @@ test "unix_only filter: only AF_UNIX for socket and socketpair; vsock and inet s
 
 test "no_sockets filter: no socket() at all, socketpair only AF_UNIX stream (real, forked)" {
     try checkFilter(.no_sockets);
+}
+
+test "every filter variant lists the cross-process denies" {
+    inline for (.{ "ptrace", "pidfd_getfd", "process_vm_readv", "process_vm_writev" }) |name| {
+        inline for (.{ &program, &program_no_unix, &program_unix_only, &program_no_sockets }) |prog| {
+            var found = false;
+            for (prog.*, 0..) |ins, i| {
+                if (ins.code == BPF_JMP_JEQ_K and ins.k == sysNr(name) and i + 1 < prog.len and prog[i + 1].k == ret_eperm) found = true;
+            }
+            try std.testing.expect(found);
+        }
+    }
 }

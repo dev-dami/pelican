@@ -17,7 +17,10 @@ cfg="$tmp/etc/pelican.toml"
 
 # Missing file: defaults.
 [[ "$("$P" config get --config "$cfg" host.memory)" == "6GiB" ]] || fail "default host.memory"
-[[ "$("$P" config get --config "$cfg" hibernation.idle_timeout)" == "15s" ]] || fail "default idle_timeout"
+[[ "$("$P" config get --config "$cfg" hibernation.idle_timeout)" == "5m" ]] || fail "default idle_timeout"
+[[ "$("$P" config get --config "$cfg" instance.pids_max)" == "4096" ]] || fail "default pids_max"
+[[ "$("$P" config get --config "$cfg" instance.swap_max)" == "0B" ]] || fail "default swap_max"
+[[ "$("$P" config get --config "$cfg" scheduler.cross_owner_preemption)" == "false" ]] || fail "default cross_owner_preemption"
 "$P" config get --config "$cfg" | grep -q '^\[security\]$' || fail "dump has [security]"
 "$P" config get --config "$cfg" | grep -q '^network_bandwidth = "100Mbps"$' || fail "dump has rate"
 
@@ -25,6 +28,43 @@ cfg="$tmp/etc/pelican.toml"
 "$P" config set --config "$cfg" host.memory 8GiB
 [[ "$("$P" config get --config "$cfg" host.memory)" == "8GiB" ]] || fail "set creates file"
 grep -q '^memory = "8GiB"$' "$cfg" || fail "file content after set"
+# PELICAN_CONFIG_DIR is followed by set/init/get (like the daemon): the
+# write lands only there, never in the live /etc/pelican or XDG config.
+envd="$tmp/envdir"
+declare -A sum_before=()
+for f in /etc/pelican/pelican.toml "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/pelican/pelican.toml"; do
+  if [[ -e "$f" ]]; then sum_before["$f"]="$(sha256sum "$f")"; else sum_before["$f"]="absent"; fi
+done
+PELICAN_CONFIG_DIR="$envd" "$P" config set host.cpu 1.5 || fail "set with PELICAN_CONFIG_DIR"
+grep -q '^cpu = 1.5$' "$envd/pelican.toml" || fail "PELICAN_CONFIG_DIR set did not write there"
+[[ "$(PELICAN_CONFIG_DIR="$envd" "$P" config get host.cpu)" == "1.5" ]] || fail "PELICAN_CONFIG_DIR get"
+rm -f "$envd/pelican.toml"
+PELICAN_CONFIG_DIR="$envd" "$P" config init >/dev/null || fail "init with PELICAN_CONFIG_DIR"
+[[ -s "$envd/pelican.toml" ]] || fail "PELICAN_CONFIG_DIR init did not write there"
+# Elevated (sudo) root: the env overrides are ignored with a note. Checked
+# without writing: init without --force on the existing live file refuses.
+if [[ $(id -u) -eq 0 && -f /etc/pelican/pelican.toml ]]; then
+  rm -f "$envd/pelican.toml"
+  out="$(SUDO_USER=nobody PELICAN_CONFIG_DIR="$envd" "$P" config init 2>&1)" && fail "elevated init over the live file succeeded"
+  [[ "$out" == *"ignoring PELICAN_CONFIG_DIR/PELICAN_CONFIG"* ]] || fail "elevated note missing: $out"
+  [[ "$out" == *"/etc/pelican/pelican.toml already exists"* ]] || fail "elevated init did not target /etc/pelican: $out"
+  [[ ! -e "$envd/pelican.toml" ]] || fail "elevated init followed PELICAN_CONFIG_DIR"
+else
+  echo "note: elevated-env check skipped (needs root and an existing /etc/pelican/pelican.toml)"
+fi
+# init --force replaces only a file named pelican.toml.
+echo 'keep = 1' >"$tmp/other.toml"
+"$P" config init --config "$tmp/other.toml" --force 2>/dev/null && fail "init --force replaced other.toml"
+[[ "$(cat "$tmp/other.toml")" == "keep = 1" ]] || fail "other.toml changed"
+for f in "${!sum_before[@]}"; do
+  now="absent"; [[ -e "$f" ]] && now="$(sha256sum "$f")"
+  [[ "$now" == "${sum_before[$f]}" ]] || fail "PELICAN_CONFIG_DIR run changed $f"
+done
+# Memory values take human units ("512M", "1G"), never raw bytes only.
+"$P" config set --config "$cfg" instance.memory_max 1G || fail "set memory_max 1G"
+[[ "$("$P" config get --config "$cfg" instance.memory_max)" == "1GiB" ]] || fail "memory_max 1G"
+"$P" config set --config "$cfg" instance.swap_max 512M || fail "set swap_max 512M"
+[[ "$("$P" config get --config "$cfg" instance.swap_max)" == "512MiB" ]] || fail "swap_max 512M"
 
 # Hand-written file with comments and actions.
 cat >"$cfg" <<'EOF'

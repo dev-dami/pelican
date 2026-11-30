@@ -212,7 +212,13 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
             try l.append(arena, .{ .name = "data dir", .status = if (free_mib < 256 or p.home_fallback) .warn else .ok, .detail = try f(arena, "{s} ({d} MiB free{s})", .{ p.data_dir, free_mib, if (p.home_fallback) "; no usable HOME, volatile /tmp fallback" else "" }), .hint = if (p.home_fallback) "set HOME or XDG_DATA_HOME/XDG_CONFIG_HOME (e.g. setpriv --reset-env)" else null });
         }
     }
-    if (p.run_dir_state) |st| {
+    if (p.run_dir_state) |st_raw| {
+        // Root mode: the daemon makes its run dir 0755 and the unit's
+        // RuntimeDirectoryMode is 0750; only a group/other write bit is
+        // unsafe there. Rootless keeps the exact-0700 rule.
+        const root_mode_ok = st_raw == .bad_mode and p.mode == .root and
+            p.run_dir_mode != null and (p.run_dir_mode.? & 0o022) == 0;
+        const st = if (root_mode_ok) .ok else st_raw;
         const c: Check = switch (st) {
             .ok => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (mode {o:0>4}, ours)", .{ p.run_dir, p.run_dir_mode orelse 0 }) },
             .bad_path => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} must be an absolute path without '..'", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR to an absolute path" },
@@ -221,7 +227,11 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
             .parent_unwritable => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} cannot be created", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR or XDG_RUNTIME_DIR to a directory you own" },
             .not_dir => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s}: it or a component on the way is a symlink or not a directory", .{p.run_dir}), .hint = "use a path made only of real directories" },
             .not_owned => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} is owned by another user (possible squatting)", .{p.run_dir}), .hint = "remove it as root, or set PELICAN_RUN_DIR" },
-            .bad_mode => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} has mode {o:0>4}; needs exactly 0700", .{ p.run_dir, p.run_dir_mode orelse 0 }), .hint = try f(arena, "chmod 700 {s}", .{p.run_dir}) },
+            .bad_mode => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} has mode {o:0>4}; needs {s}", .{ p.run_dir, p.run_dir_mode orelse 0, if (p.mode == .root) "no group or other write bit" else "exactly 0700" }), .hint = if (p.mode == .root)
+                // Others could already have planted entries: never bless it with chmod.
+                try f(arena, "others could have planted entries in it: stop the daemon, remove {s} (rm -r) and start the daemon again so it is recreated", .{p.run_dir})
+            else
+                try f(arena, "chmod 700 {s}", .{p.run_dir}) },
         };
         if (c.status == .fail) usable = false;
         try l.append(arena, c);
@@ -428,4 +438,34 @@ test "report: probe setup failure and cleanup failure" {
     out = try textOf(&buf, p);
     try testing.expect(std.mem.indexOf(u8, out, "! probe cleanup: could not remove the probe's scratch dir /run/pelican/probe-1-ab (ENOTEMPTY)") != null);
     try testing.expect(std.mem.indexOf(u8, out, "fix: inspect and remove it: rm -r /run/pelican/probe-1-ab") != null);
+}
+
+test "report: root run dir 0755/0750 is usable; a group/other write bit is not; rootless still needs 0700" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    const base: Probe = .{ .mode = .root, .uid = 0, .rung = .full, .cgroup2 = true, .namespaces = true, .user_namespaces = true, .landlock_abi = 4, .landlock_enforced = true, .seccomp = true, .systemd = true, .data_dir = "/var/lib/pelican", .data_dir_writable = true, .data_dir_free = 1 << 40, .run_dir = "/run/pelican", .run_dir_state = .bad_mode };
+    for ([_]u32{ 0o755, 0o750 }) |m| {
+        var p = base;
+        p.run_dir_mode = m;
+        const r = try buildReport(ar, p);
+        for (r.checks) |c| if (std.mem.eql(u8, c.name, "run dir")) try testing.expect(c.status == .ok);
+    }
+    for ([_]u32{ 0o775, 0o757, 0o1777 }) |m| {
+        var p = base;
+        p.run_dir_mode = m;
+        const r = try buildReport(ar, p);
+        try testing.expect(!r.usable);
+        for (r.checks) |c| if (std.mem.eql(u8, c.name, "run dir")) {
+            try testing.expect(c.status == .fail);
+            try testing.expect(std.mem.indexOf(u8, c.detail, "no group or other write bit") != null);
+            try testing.expect(std.mem.indexOf(u8, c.hint.?, "stop the daemon, remove /run/pelican") != null);
+            try testing.expect(std.mem.indexOf(u8, c.hint.?, "chmod") == null);
+        };
+    }
+    var rl = base;
+    rl.mode = .rootless;
+    rl.uid = 1000;
+    rl.run_dir_mode = 0o755;
+    try testing.expect(!(try buildReport(ar, rl)).usable);
 }
