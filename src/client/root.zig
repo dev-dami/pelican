@@ -507,7 +507,8 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
-        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight" } },
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools" } },
+        .turn => .{ .valued = &.{"timeout"}, .booleans = &.{"json"} },
         .read => .{ .valued = &.{ "offset", "length" } },
         .write => .{ .booleans = &.{"append"} },
         .emit => .{},
@@ -541,6 +542,21 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.get("memory")) |v| try o.int(a, "memory_max", parseSize(v) orelse return error.BadArgs);
             if (p.get("cpu-weight")) |v| try o.int(a, "cpu_weight", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
             if (p.rest.len > 0) try o.put(a, "argv", try strArray(a, p.rest));
+            if (p.get("agent")) |v| try o.str(a, "agent", v);
+            if (p.get("model")) |v| try o.str(a, "model", v);
+            if (p.get("tools")) |v| {
+                var list: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.tokenizeScalar(u8, v, ',');
+                while (it.next()) |t| try list.append(a, std.mem.trim(u8, t, " "));
+                try o.put(a, "tools", try strArray(a, list.items));
+            }
+        },
+        .turn => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2 or p.pos.items[1].len == 0) return error.BadArgs;
+            try o.str(a, "instance", p.pos.items[0]);
+            try o.str(a, "prompt", p.pos.items[1]);
+            if (p.get("timeout")) |v| try o.int(a, "timeout_s", @max(1, (parseDuration(v) orelse return error.BadArgs) / 1000));
         },
         .exec => {
             const p = try parseArgs(a, args, &.{}, &.{});
@@ -874,10 +890,41 @@ const StreamCtx = struct {
     err: *std.Io.Writer,
     json: bool = false,
     events: u32 = 0,
+    /// `pelican turn`: events are agent output.
+    turn: bool = false,
+    streamed: bool = false,
 };
+
+/// `pelican turn` without --json: the agent's text to stdout, the rest
+/// (session, tool calls, notices, usage) as short lines on stderr.
+fn turnHuman(s: *StreamCtx, e: protocol.EventMsg) void {
+    const topic = e.topic;
+    const dot = std.mem.indexOf(u8, topic, ".agent.") orelse return;
+    const what = topic[dot + ".agent.".len ..];
+    const pl = e.payload;
+    if (std.mem.eql(u8, what, "text_delta")) {
+        s.out.writeAll(protocol.getStr(pl, "text") orelse "") catch {};
+        s.streamed = true;
+    } else if (std.mem.eql(u8, what, "text")) {
+        // Whole blocks repeat what deltas already streamed.
+        if (!s.streamed) s.out.print("{s}\n", .{protocol.getStr(pl, "text") orelse ""}) catch {};
+        s.streamed = false;
+    } else if (std.mem.eql(u8, what, "tool_use")) {
+        const input = protocol.getStr(pl, "input") orelse "";
+        s.err.print("[tool] {s} {s}\n", .{ protocol.getStr(pl, "name") orelse "?", input[0..@min(input.len, 200)] }) catch {};
+    } else if (std.mem.eql(u8, what, "session")) {
+        const resumed = protocol.getBool(pl, "resumed") orelse false;
+        s.err.print("[session] {s}{s}\n", .{ protocol.getStr(pl, "session") orelse "?", if (resumed) " (resumed)" else "" }) catch {};
+    } else if (std.mem.eql(u8, what, "notice") or std.mem.eql(u8, what, "error")) {
+        s.err.print("[{s}] {s}\n", .{ what, protocol.getStr(pl, "message") orelse "" }) catch {};
+    }
+    s.out.flush() catch {};
+    s.err.flush() catch {};
+}
 
 fn onStream(p: ?*anyopaque, m: protocol.Message) void {
     const s: *StreamCtx = @ptrCast(@alignCast(p.?));
+    if (s.turn and !s.json) if (m == .event) return turnHuman(s, m.event);
     switch (m) {
         .chunk => |c| {
             const w = if (c.stream == .stdout) s.out else s.err;
@@ -1032,7 +1079,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     }
     defer client.close();
 
-    var sc: StreamCtx = .{ .out = ctx.out, .err = ctx.err, .json = json_out };
+    var sc: StreamCtx = .{ .out = ctx.out, .err = ctx.err, .json = json_out, .turn = method == .turn };
     const resp = if (method == .write) blk: {
         const id = try client.send(a, method, params);
         try client.sendBytes(raw.?);
@@ -1059,6 +1106,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         }
         try ctx.err.print("pelican {s}: {s} ({s})\n", .{ cmd_name, try humanizeBytes(a, e.message), e.code });
         if (std.mem.eql(u8, e.code, protocol.code.not_implemented)) return 2;
+        if (method == .turn and std.mem.eql(u8, e.code, protocol.code.timeout)) return exit_timeout;
         // A reload whose settings are pending (nothing failed): 3.
         if (std.mem.eql(u8, e.code, protocol.code.apply_pending)) return 3;
         return 1;
@@ -1138,7 +1186,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         }),
         .spawn => {
             try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
-            if (protocol.getField(params, "argv") == null)
+            if (protocol.getField(params, "argv") == null and protocol.getField(params, "agent") == null)
                 try ctx.err.print("pelican spawn: note: '{s}' has no program (no `-- <command>` given); exec needs one: pelican spawn <name> -- <command>\n", .{protocol.getStr(r, "name") orelse "?"});
         },
         .checkpoint, .hibernate, .@"resume", .destroy => {
@@ -1147,6 +1195,16 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 try ctx.err.print("pelican resume: note: '{s}' has no program (it was spawned without a command); nothing is running in it\n", .{protocol.getStr(r, "name") orelse "?"});
         },
         .write => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
+        .turn => {
+            const ok = protocol.getBool(r, "ok") orelse false;
+            if (json_out) try writeJson(ctx.out, r) else {
+                if (sc.streamed) try ctx.out.writeByte('\n');
+                try ctx.out.flush();
+                try ctx.err.print("[result] ok={} session={s} {d} ms\n", .{ ok, protocol.getStr(r, "session") orelse "?", protocol.getU64(r, "duration_ms") orelse 0 });
+                if (!ok) try ctx.err.print("pelican turn: the agent reported an error: {s}\n", .{protocol.getStr(r, "message") orelse "?"});
+            }
+            return if (ok) 0 else 1;
+        },
         .config_reload => {
             try ctx.out.writeAll("config reloaded\n");
             if (protocol.getStr(r, "note")) |n| try ctx.err.print("pelican config reload: note: {s}\n", .{n});
@@ -1408,7 +1466,7 @@ test "every help usage line names exactly the flags the parser takes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const methods = [_]protocol.Method{ .spawn, .exec, .read, .write, .emit, .await, .checkpoint, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
+    const methods = [_]protocol.Method{ .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
     for (methods) |m| {
         const usage = usageFor(m);
         const spec = flagSpec(m);
