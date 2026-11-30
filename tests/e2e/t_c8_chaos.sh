@@ -29,7 +29,7 @@ PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/
 [[ $(id -u) -eq 0 ]] || { echo "skip: t_c8_chaos needs root (cgroup memory limits)"; exit 0; }
 [[ -w /sys/fs/cgroup ]] || { echo "skip: no writable cgroup v2"; exit 0; }
 
-steps=("$@"); [[ ${#steps[@]} -eq 0 ]] && steps=(ghost oom disk restart adopt)
+steps=("$@"); [[ ${#steps[@]} -eq 0 ]] && steps=(ghost oom disk restart adopt full)
 
 n=0 failed=0
 ok()    { n=$((n + 1)); echo "ok $n - $*"; }
@@ -275,6 +275,32 @@ step_restart() {
   if [[ ! -d "$cg/runtime" || -z "$(tr -d '[:space:]' <"$cg/runtime/cgroup.procs" 2>/dev/null)" ]]; then ok "restart: runtime cgroup empty after a clean stop"; else notok "restart: processes left in runtime cgroup after a clean stop"; fi
 }
 
+step_full() {
+  setup full "$base_toml"
+  mount -t tmpfs -o size=40m,mode=0700 pelican-c8chaos "$PELICAN_DATA_DIR" || { notok "full: mount a 40 MiB tmpfs"; return; }
+  mnt="$PELICAN_DATA_DIR"
+  image
+  if ! dstart; then notok "full: daemon up"; diag "$(tail -n 20 "$work/daemon.log")"; return; fi
+  local out st
+  P spawn f1 --image minimal -- sh -c "sleep 100000; : $mark" >/dev/null 2>&1
+  wait_state f1 active 10
+  fill_disk
+  dstop
+  if dstart; then ok "full: daemon starts on a full data dir after a clean stop"; else notok "full: daemon start on a full disk"; diag "$(tail -n 20 "$work/daemon.log")"; umount -l "$mnt"; mnt=""; return; fi
+  out="$(P status 2>&1)"
+  if [[ $? -eq 0 ]]; then ok "full: status answers"; else notok "full: status"; diag "$out"; fi
+  diag "$(grep -E '^(journal|store|disk)' <<<"$out")"
+  st="$(state f1)"
+  if [[ -n "$st" && "$st" != active ]] || [[ "$st" == active && -s "$cg/i-f1/cgroup.procs" ]]; then ok "full: list shows f1 as $st, matching what runs"; else notok "full: f1 state '$st'"; diag "$(P list 2>&1)"; fi
+  out="$(P spawn f2 --image minimal -- sh -c "sleep 100000; : $mark" 2>&1)"
+  if [[ "$out" == *"no space left on device"* ]]; then ok "full: spawn says no space left on device"; else notok "full: spawn on a full disk"; diag "$out"; fi
+  rm -f "$PELICAN_DATA_DIR/fill"; sync
+  out="$(P spawn f3 --image minimal -- sh -c "sleep 100000; : $mark" 2>&1)"
+  if [[ "$out" == *"f3 active"* ]] || wait_state f3 active 10; then ok "full: spawn works once space is freed"; else notok "full: spawn after freeing space"; diag "$out"; diag "$(tail -n 8 "$work/daemon.log")"; fi
+  dstop
+  umount "$mnt" && mnt=""
+}
+
 step_adopt() {
   setup adopt "$base_toml"
   image
@@ -294,7 +320,7 @@ step_adopt() {
 
 for s in "${steps[@]}"; do
   case "$s" in
-    ghost|oom|disk|restart|adopt) "step_$s" ;;
+    ghost|oom|disk|restart|adopt|full) "step_$s" ;;
     *) echo "t_c8_chaos: unknown step $s" >&2; exit 2 ;;
   esac
 done
