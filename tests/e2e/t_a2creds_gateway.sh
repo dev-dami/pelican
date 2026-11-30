@@ -143,7 +143,7 @@ storage_max = "64MiB"
 
 [security]
 # No network at all: the CLI reaches only the gateway on its own loopback.
-network = "deny"
+network = "${A2C_NETWORK:-deny}"   # A2C_NETWORK=allow: the gateway beside the egress proxy
 $([[ $is_root -eq 1 ]] && echo "sandbox_user = \"$sb\"")
 
 [agents]
@@ -177,14 +177,15 @@ dump_env='cat /proc/self/environ | tr "\0" "\n" > env.txt; env > env2.txt'
 # where the instance is not dumpable (light rung).
 envof() { P read "$1" env2.txt 2>/dev/null; echo; P read "$1" env.txt 2>/dev/null; }
 tok_of() { envof "$1" | sed -n "s/^$2=//p" | head -1; }
-key_seen() { grep -F -- "$1" "$reqlog" | grep -qF "\"key\":\"$2\""; }
+# No -q in the second grep: an early exit would SIGPIPE the first (pipefail).
+key_seen() { grep -F -- "$1" "$reqlog" | grep -F "\"key\":\"$2\"" >/dev/null; }
 
 # --- claude: a turn through the gateway --------------------------------------
 P spawn ca --agent claude >/dev/null 2>&1
 toolcmd "$dump_env"
 out="$(P turn ca "claude-first-$$" --json 2>&1)"; rc=$?
 check "claude: a turn through the gateway exits 0 (network = deny)" test $rc -eq 0 || { diag "${out:0:2000}"; diag "$(tail -20 "$logf")"; }
-check "claude: the mock received the REAL key" key_seen "claude-first-$$" "$key_cl" || diag "keys seen: $(grep -o '"key":"[^"]*"' "$reqlog" | sort | uniq -c)"
+check "claude: the mock received the REAL key" key_seen "claude-first-$$" "$key_cl" || { diag "keys seen: $(grep -o '"key":"[^"]*"' "$reqlog" | sort | uniq -c)"; diag "prompt lines: $(grep -c "claude-first-$$" "$reqlog") urls: $(grep -o '"url":"[^"]*"' "$reqlog" | sort | uniq -c)"; diag "$(grep -o "claude-first.\{0,40\}" "$reqlog" | head -3)"; }
 envA="$(envof ca)"
 tokA="$(tok_of ca ANTHROPIC_API_KEY)"
 check "claude: the instance env holds a placeholder token (sk-pelican-gw-, 256 bits)" grep -qE '^sk-pelican-gw-[0-9a-f]{64}$' <<<"$tokA" || diag "$envA"
