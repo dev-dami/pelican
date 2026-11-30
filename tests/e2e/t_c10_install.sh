@@ -10,6 +10,7 @@ if [[ "$(id -u)" != 0 ]]; then echo "skip: needs root (setpriv to 65534)"; exit 
 T="$(mktemp -d /tmp/pelican-c10-XXXXXX)"
 chmod 755 "$T"
 SD_CREATED=0 SDNAME=
+IMMUT=()   # files this run made immutable (chattr +i); cleanup clears the flag
 DPID= CG= CG_CREATED=0
 kill_cg_tree() { # $1 = a cgroup dir this run created: kill everything in it, rmdir depth first
   local d
@@ -37,6 +38,8 @@ cleanup() {
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl reset-failed "$SDNAME.service" >/dev/null 2>&1 || true
   fi
+  local f
+  for f in "${IMMUT[@]}"; do chattr -i "$f" 2>/dev/null || true; done
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -92,13 +95,104 @@ echo '# operator edit' >>"$R/etc/pelican/pelican.toml"
 inst --prefix "$R" --no-systemd
 grep -q '# operator edit' "$R/etc/pelican/pelican.toml" || fail "root: re-install overwrote config"
 
-# Uninstall keeps data and the edited config; --purge removes everything.
-inst --prefix "$R" --uninstall
+# The install keeps a copy of install.sh for --uninstall, and records it.
+self="$R/usr/local/share/pelican/install.sh"
+cmp -s "$self" "$T/pkg/install.sh" || fail "root: no kept copy of install.sh at $self"
+grep -qxF "file $self" "$R/var/lib/pelican/.install-state" || fail "root: kept copy not in the install record"
+grep -qF "sh $self --prefix $R --uninstall" "$T/log" || fail "root: install did not say how to uninstall from the kept copy"
+
+# Uninstall (run from the kept copy, not the release tree) keeps data, the
+# edited config and the kept copy; --purge from it removes everything,
+# including what a daemon left in the run dir and the config lock.
+sinst() { sh "$self" "$@" >"$T/log" 2>&1 || fail "kept install.sh $* exited $?"; }
+sinst --prefix "$R" --uninstall
 [[ ! -e "$R/usr/local/bin/pelican" ]] || fail "root: uninstall left the binary"
 grep -q '# operator edit' "$R/etc/pelican/pelican.toml" || fail "root: uninstall removed an edited config"
 [[ -d "$R/var/lib/pelican" ]] || fail "root: uninstall removed data without --purge"
-inst --prefix "$R" --uninstall --purge
-[[ -z "$(left "$R")" ]] || fail "root: purge left: $(left "$R")"
+[[ -f "$self" ]] || fail "root: plain uninstall removed the kept copy"
+grep -qxF "file $self" "$R/var/lib/pelican/.install-state" || fail "root: rewritten record dropped the kept copy"
+grep -qF "sh $self --prefix $R --uninstall --purge" "$T/log" || fail "root: uninstall did not point at the kept copy"
+plant_run() { # plant_run RUNDIR CONFDIR [OWNER]: what a stopped daemon and `config set` leave
+  mkdir -p "$1/payloads"
+  : >"$1/pelican.lock"; echo 4242 >"$1/pelican.pid"; echo '{}' >"$1/payloads/a1.json"
+  python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1/pelican.sock"
+  : >"$2/pelican.toml.lock"
+  chmod 0700 "$1"
+  if [[ -n "${3:-}" ]]; then chown -R "$3" "$1" "$2/pelican.toml.lock"; fi
+}
+plant_run "$R/run/pelican" "$R/etc/pelican"
+[[ -S "$R/run/pelican/pelican.sock" ]] || fail "root: could not plant a socket"
+sinst --prefix "$R" --uninstall --purge
+# Only $R/run stays: the test made it, the installer only removes run/pelican.
+[[ "$(left "$R")" == "./run " ]] || fail "root: purge left: $(left "$R")"
+rmdir "$R/run"
+
+# --purge takes the daemon's own lock (<run dir>/pelican.lock) before it
+# removes anything. While another process holds it (this shell, on fd 8, as
+# a running daemon would), the whole purge stops: binary, data, record, kept
+# copy, config lock and run dir all stay, and it exits non-zero.
+inst --prefix "$R" --no-systemd
+plant_run "$R/run/pelican" "$R/etc/pelican"
+exec 8<"$R/run/pelican/pelican.lock"
+flock -n 8 || fail "root: cannot take the test lock"
+if sh "$self" --prefix "$R" --uninstall --purge >"$T/log" 2>&1; then fail "root: purge with a held run lock exited 0"; fi
+exec 8<&-
+grep -q 'a daemon still holds' "$T/log" || fail "root: held lock not reported: $(cat "$T/log")"
+grep -q 'removed' "$T/log" && fail "root: a held lock still removed something: $(cat "$T/log")"
+[[ "$(left "$R/run")" == "./pelican ./pelican/payloads ./pelican/payloads/a1.json ./pelican/pelican.lock ./pelican/pelican.pid ./pelican/pelican.sock " ]] \
+  || fail "root: purge touched the run dir of a live daemon: $(left "$R/run")"
+[[ -x "$R/usr/local/bin/pelican" && -f "$R/var/lib/pelican/.install-state" && -f "$self" && -f "$R/etc/pelican/pelican.toml.lock" ]] \
+  || fail "root: a held run lock did not stop the whole purge: $(left "$R")"
+# Once the lock is free, the same purge (retried from the kept copy) finishes.
+sinst --prefix "$R" --uninstall --purge
+[[ "$(left "$R")" == "./run " ]] || fail "root: retried purge left: $(left "$R")"
+# A missing run dir is created for the lock and removed again.
+inst --prefix "$R" --no-systemd
+rmdir "$R/run"
+sinst --prefix "$R" --uninstall --purge
+grep -qF "removed $R/run/pelican/pelican.lock" "$T/log" || fail "root: purge without a run dir took no lock: $(cat "$T/log")"
+[[ -z "$(left "$R")" ]] || fail "root: purge without a run dir left: $(left "$R")"
+# Without a record no run dir is known: --purge is refused, --force alone runs.
+inst --prefix "$R" --no-systemd
+rm "$R/var/lib/pelican/.install-state"
+if sh "$T/pkg/install.sh" --prefix "$R" --uninstall --purge --force >"$T/log" 2>&1; then fail "root: --purge without a record exited 0"; fi
+grep -q 'cannot tell which run dir' "$T/log" || fail "root: no-record --purge not explained: $(cat "$T/log")"
+inst --prefix "$R" --uninstall --force
+rm -rf "$R"
+# An untrusted run dir stops the purge before anything is removed.
+inst --prefix "$R" --no-systemd
+plant_run "$R/run/pelican" "$R/etc/pelican"
+chmod 0777 "$R/run/pelican"
+if sh "$self" --prefix "$R" --uninstall --purge >"$T/log" 2>&1; then fail "root: purge with an untrusted run dir exited 0"; fi
+grep -q 'group- or other-writable' "$T/log" || fail "root: untrusted run dir not reported: $(cat "$T/log")"
+[[ -f "$R/run/pelican/pelican.pid" && -x "$R/usr/local/bin/pelican" && -f "$R/var/lib/pelican/.install-state" ]] \
+  || fail "root: untrusted run dir: purge still removed files: $(left "$R")"
+rm -rf "$R"
+
+# A removal that fails is reported, never claimed: an immutable file in
+# payloads/ and an immutable binary make rm fail even as root. The purge
+# exits non-zero, prints no "removed" for them, keeps the data dir, the
+# record (still listing the binary) and the kept copy; a retry finishes.
+inst --prefix "$R" --no-systemd
+plant_run "$R/run/pelican" "$R/etc/pelican"
+if chattr +i "$R/run/pelican/payloads/a1.json" 2>/dev/null; then
+  IMMUT+=("$R/run/pelican/payloads/a1.json" "$R/usr/local/bin/pelican")
+  chattr +i "$R/usr/local/bin/pelican"
+  if sh "$self" --prefix "$R" --uninstall --purge >"$T/log" 2>&1; then fail "root: purge with failing removals exited 0"; fi
+  grep -qF "could not remove $R/run/pelican/payloads" "$T/log" || fail "root: failed payloads removal not reported: $(cat "$T/log")"
+  grep -qF "removed $R/run/pelican/payloads" "$T/log" && fail "root: failed payloads removal claimed: $(cat "$T/log")"
+  grep -qF "removed $R/usr/local/bin/pelican" "$T/log" && fail "root: failed binary removal claimed: $(cat "$T/log")"
+  grep -q 'uninstalled, with the errors above' "$T/log" || fail "root: failed purge not summarised as failed: $(cat "$T/log")"
+  [[ -f "$R/var/lib/pelican/.install-state" && -f "$self" ]] || fail "root: failed purge dropped the record or kept copy: $(left "$R")"
+  grep -qxF "file $R/usr/local/bin/pelican" "$R/var/lib/pelican/.install-state" || fail "root: record forgot the binary it could not remove"
+  chattr -i "${IMMUT[@]}"; IMMUT=()
+  sinst --prefix "$R" --uninstall --purge
+  [[ "$(left "$R")" == "./run " ]] || fail "root: purge retry left: $(left "$R")"
+  rmdir "$R/run"
+else
+  echo "[untested] failed removals: chattr +i not supported on $(df --output=fstype "$R" | tail -1)"
+  rm -rf "$R"
+fi
 
 # ---- 1b. symlinks in the destination are refused; nothing lands outside ----
 R="$T/rootln" O="$T/outside"
@@ -131,7 +225,34 @@ inst --prefix "$R" --no-systemd
 inst --prefix "$R" --uninstall --purge
 [[ -d "$R/usr/local/bin" && -d "$R/etc/systemd/system" ]] || fail "purge removed directories it did not create"
 [[ ! -e "$R/var/lib/pelican" && ! -e "$R/usr/local/bin/pelican" ]] || fail "purge left its own files: $(left "$R")"
+# The data dir is removed recursively only if the install created it: a
+# data dir that was already there survives --purge (the record and kept
+# copy stay too, so it can be finished later); --purge-data removes it.
+rm -rf "$R"
+mkdir -p "$R/var/lib/pelican/mine"; echo precious >"$R/var/lib/pelican/mine/f"
+inst --prefix "$R" --no-systemd
+grep -q 'already existed' "$T/log" || fail "pre-existing data dir not announced: $(cat "$T/log")"
+! grep -q '^data_created ' "$st" || fail "record claims a data dir the install did not create"
+inst --prefix "$R" --uninstall --purge
+grep -q 'purge-data removes it' "$T/log" || fail "kept data dir not explained: $(cat "$T/log")"
+[[ -f "$R/var/lib/pelican/mine/f" && -f "$st" && -f "$R/usr/local/share/pelican/install.sh" ]] || fail "--purge removed a data dir it did not create: $(left "$R")"
+[[ ! -e "$R/usr/local/bin/pelican" ]] || fail "--purge with a kept data dir left the binary"
+sh "$R/usr/local/share/pelican/install.sh" --prefix "$R" --uninstall --purge-data >"$T/log" 2>&1 || fail "--purge-data exited $?: $(cat "$T/log")"
+[[ ! -e "$R/var/lib/pelican" && ! -e "$R/usr/local/share/pelican" ]] || fail "--purge-data left: $(left "$R")"
+rm -rf "$R"
+# A record that claims the dir without proof (an old-style "dir" line, or a
+# data_created that is not this inode) gets the same treatment.
+for tamper in 's|^data_created .*|data_created 1:2|' '/^data_created /d'; do
+  inst --prefix "$R" --no-systemd
+  grep -q '^data_created [0-9]*:[0-9]*$' "$st" || fail "record does not say the install created the data dir"
+  grep -qxF "dir $R/var/lib/pelican" "$st" || fail "record does not list the data dir"
+  sed -i "$tamper" "$st"
+  inst --prefix "$R" --uninstall --purge
+  [[ -f "$st" ]] || fail "--purge trusted an unproven data dir claim ($tamper)"
+  rm -rf "$R"
+done
 # No record: list, refuse without --force; --force removes only known files.
+mkdir -p "$R/usr/local/bin" "$R/etc/systemd/system"
 echo foreign >"$R/usr/local/bin/pelican"; mkdir -p "$R/var/lib/pelican/keep"
 noun() { if sh "$T/pkg/install.sh" "$@" >"$T/log" 2>&1; then fail "install.sh $* should have refused"; fi; }
 noun --prefix "$R" --uninstall
@@ -142,7 +263,9 @@ inst --prefix "$R" --uninstall --force
 rm -rf "$R"
 # A tampered record is refused and nothing outside is touched.
 mkdir -p "$O"; echo keep >"$O/victim"
-for bad in "file $O/victim" "dir $O" "dir $T" "dir /" "dir $R/var/lib/pelican/../../.." "file relative/path" "rm -rf /"; do
+for bad in "file $O/victim" "dir $O" "dir $T" "dir /" "dir $R/var/lib/pelican/../../.." "file relative/path" "rm -rf /" \
+    "file $R/usr/local/share/pelican/other.sh" "file $R/usr/local/share/install.sh" \
+    "rundir $O" "rundir $R/run/pelican" "rundir $R/run/../run/pelican"; do
   inst --prefix "$R" --no-systemd
   echo "$bad" >>"$st"
   noun --prefix "$R" --uninstall --purge
@@ -229,6 +352,21 @@ if unshare -m --propagation private true 2>/dev/null; then
       || fail "purge: refused purge ($sub) still tore down the install: $(left "$R")"
     rm -rf "$R"
   done
+  # The same guard covers the run dir: a bind mount at it, at payloads/ or
+  # below stops the purge before anything is removed.
+  for sub in "" /payloads /payloads/inner; do
+    inst --prefix "$R" --no-systemd
+    plant_run "$R/run/pelican" "$R/etc/pelican"
+    mkdir -p "$R/run/pelican$sub"
+    if unshare -m --propagation private sh -c 'mount --bind "$1" "$1" && exec sh "$2" --prefix "$3" --uninstall --purge' \
+        _ "$R/run/pelican$sub" "$T/pkg/install.sh" "$R" >"$T/log" 2>&1; then
+      fail "purge cleaned a run dir with a bind mount at run/pelican$sub"
+    fi
+    grep -q "mount point at or below" "$T/log" || fail "purge: run dir mount point ($sub) not reported: $(cat "$T/log")"
+    [[ -f "$R/run/pelican/payloads/a1.json" && -S "$R/run/pelican/pelican.sock" && -x "$R/usr/local/bin/pelican" && -f "$R/var/lib/pelican/.install-state" ]] \
+      || fail "purge: run dir mount point ($sub): still removed files: $(left "$R")"
+    rm -rf "$R"
+  done
 else
   echo "[untested] purge vs bind mount: unshare -m not usable here"
 fi
@@ -267,7 +405,7 @@ done
 [[ "$(stat -c %g "$R/usr/local/bin/pelican")" == 0 ]] || fail "root2: a reset mode kept a foreign group"
 # Unchanged config goes with uninstall; only data stays.
 inst --prefix "$R" --uninstall
-[[ "$(left "$R")" == "./var ./var/lib ./var/lib/pelican ./var/lib/pelican/.install-state " ]] \
+[[ "$(left "$R")" == "./usr ./usr/local ./usr/local/share ./usr/local/share/pelican ./usr/local/share/pelican/install.sh ./var ./var/lib ./var/lib/pelican ./var/lib/pelican/.install-state " ]] \
   || fail "root2: uninstall left: $(left "$R")"
 inst --prefix "$R" --uninstall --purge
 [[ -z "$(left "$R")" ]] || fail "root2: purge left: $(left "$R")"
@@ -281,8 +419,11 @@ systemd-analyze --user verify "$T/u/pelican.service" >"$T/log" 2>&1 || fail "use
 U="$T/home dir&x"
 mkdir "$U"
 chown 65534:65534 "$U"
+# The user's runtime dir: what the daemon (and the installer) resolve the run
+# dir from, so it lands in the install record.
+mkdir -m 0700 "$U/xrun"; chown 65534:65534 "$U/xrun"
 asuser() {
-  env -i HOME="$U" PATH=/usr/local/bin:/usr/bin:/bin "$@" \
+  env -i HOME="$U" XDG_RUNTIME_DIR="$U/xrun" PATH=/usr/local/bin:/usr/bin:/bin "$@" \
     /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups sh "${UI:-$T/pkg/install.sh}" "${extra[@]}" >"$T/log" 2>&1
 }
 extra=(--no-systemd); asuser || fail "user: install exited $?"
@@ -344,14 +485,36 @@ grep -q 'not started' "$T/log" || fail "user --start without a bus: not reported
 # Root-only flag is refused.
 extra=(--apparmor-userns); if asuser; then fail "user: --apparmor-userns accepted"; fi
 
-extra=(--uninstall --purge); asuser || fail "user: uninstall exited $?"
-[[ -z "$(left "$U")" ]] || fail "user: purge left: $(left "$U")"
+# The kept copy lives in the data dir; uninstall runs from it, keeps it with
+# the data, and --purge from it also cleans the daemon's run dir
+# ($XDG_RUNTIME_DIR/pelican, as the daemon resolves it).
+ucopy="$U/.local/share/pelican/install.sh"
+[[ -f "$ucopy" && "$(stat -c %u "$ucopy")" == 65534 ]] || fail "user: no kept copy of install.sh at $ucopy"
+grep -qxF "file $ucopy" "$U/.local/share/pelican/.install-state" || fail "user: kept copy not in the install record"
+grep -qxF "rundir $U/xrun/pelican" "$U/.local/share/pelican/.install-state" || fail "user: run dir not recorded"
+# A re-install that would resolve another run dir is refused, not guessed.
+mkdir -m 0700 "$U/other"; chown 65534:65534 "$U/other"
+extra=(--no-systemd); if asuser XDG_RUNTIME_DIR="$U/other"; then fail "user: re-install with another run dir accepted"; fi
+grep -q 'this run resolves' "$T/log" || fail "user: run dir change not explained: $(cat "$T/log")"
+plant_run "$U/xrun/pelican" "$U/.config/pelican" 65534
+mkdir -m 0700 "$U/other/pelican"; echo 1 >"$U/other/pelican/pelican.pid"; chown -R 65534:65534 "$U/other"
+extra=(--uninstall); UI="$ucopy"; asuser || fail "user: uninstall from the kept copy exited $?"
+[[ ! -e "$U/.local/bin/pelican" && -f "$ucopy" ]] || fail "user: plain uninstall: wrong removals: $(left "$U")"
+[[ -f "$U/xrun/pelican/pelican.pid" ]] || fail "user: plain uninstall touched the run dir"
+grep -qxF "rundir $U/xrun/pelican" "$U/.local/share/pelican/.install-state" || fail "user: rewritten record dropped the run dir"
+# --purge cleans the recorded run dir even when this caller's
+# XDG_RUNTIME_DIR points elsewhere, and leaves that other dir alone.
+extra=(--uninstall --purge); asuser XDG_RUNTIME_DIR="$U/other" || fail "user: uninstall exited $?"
+UI=
+[[ "$(left "$U")" == "./other ./other/pelican ./other/pelican/pelican.pid ./xrun " ]] || fail "user: purge left: $(left "$U")"
+rm -rf "$U/other"
 
 # XDG dirs are honoured.
 extra=(--no-systemd); asuser XDG_CONFIG_HOME="$U/cfg" XDG_DATA_HOME="$U/dat" || fail "user xdg: install"
 [[ -f "$U/cfg/pelican/pelican.toml" && -d "$U/dat/pelican" ]] || fail "user xdg: wrong dirs: $(left "$U")"
 extra=(--uninstall --purge); asuser XDG_CONFIG_HOME="$U/cfg" XDG_DATA_HOME="$U/dat" || fail "user xdg: uninstall"
-[[ -z "$(left "$U")" ]] || fail "user xdg: purge left: $(left "$U")"
+[[ "$(left "$U")" == "./xrun " ]] || fail "user xdg: purge left: $(left "$U")"
+rmdir "$U/xrun"
 
 # ---- 4. from a local build dir (packaging/ in the repo) with --binary ----
 R="$T/root3"
@@ -412,7 +575,16 @@ EOF
   [[ -f "/run/systemd/system/$SDNAME.service" ]] || fail "systemd --start: runtime unit not installed"
   grep -q " daemon --foreground$" "$T/sd-ran" 2>/dev/null \
     || fail "systemd --start: the unit's ExecStart never ran: $(systemctl status "$SDNAME.service" 2>&1 | tail -n 5)"
-  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall --purge
+  # Its daemon resolved the live /run/pelican (recorded): --purge is refused
+  # before anything changes, so the live run dir is never cleaned.
+  grep -qxF 'rundir /run/pelican' "$R/var/lib/pelican/.install-state" || fail "systemd: runtime unit's run dir not recorded as /run/pelican"
+  if sh "$T/pkg/install.sh" --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall --purge >"$T/log" 2>&1; then
+    fail "systemd: staged --runtime-unit --purge exited 0"
+  fi
+  grep -q 'used the live run dir /run/pelican' "$T/log" || fail "systemd: shared run dir refusal not explained: $(cat "$T/log")"
+  [[ -f "/run/systemd/system/$SDNAME.service" ]] || fail "systemd: refused purge still removed the unit"
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
+  rm -rf "$R"
 
   # A unit that stays up: --start succeeds; an upgrade try-restarts it (a new
   # exec, new pid); uninstall stops it and the process is gone.
@@ -427,7 +599,8 @@ EOF
   waitfor '[[ "$(wc -l <"$T/sd-ran")" -ge 2 ]]' || fail "systemd upgrade: try-restart did not exec the new binary: $(cat "$T/sd-ran")"
   pid2="$(sed -n '2s/ .*//p' "$T/sd-ran")"
   [[ "$pid2" != "$pid1" ]] && ! kill -0 "$pid1" 2>/dev/null || fail "systemd upgrade: old process survived the restart"
-  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall --purge
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
+  rm -rf "$R"
 
   # Teardown: unit file, links and loaded unit gone; no process survived;
   # the live pelican dirs are exactly as before.
@@ -454,7 +627,9 @@ fi
 R="$T/live"
 inst --prefix "$R" --no-systemd
 IB="$R/usr/local/bin/pelican"
-RUN="$T/live-run"; mkdir -m 0700 "$RUN"
+# The run dir the install recorded, so --purge meets the real daemon's lock.
+RUN="$R/run/pelican"; mkdir -m 0755 "$R/run"; mkdir -m 0700 "$RUN"
+grep -qxF "rundir $RUN" "$R/var/lib/pelican/.install-state" || fail "live: run dir not recorded"
 CG="/sys/fs/cgroup/pelican-test-h2-c10-$$"
 [[ ! -e "$CG" ]] || fail "live: test cgroup $CG already exists"
 CG_CREATED=1   # absent now: whatever appears there is this run's
@@ -480,6 +655,12 @@ sleep 3
 kill -0 "$DPID" 2>/dev/null || { cp "$T/daemon.log" "$T/log"; fail "live: installed daemon exited within 3s"; }
 "${denv[@]}" timeout 10 "$IB" status >"$T/log" 2>&1 || fail "live: status failed after 3s"
 [[ -d "$CG" ]] || fail "live: daemon did not use the test cgroup root $CG"
+# --purge takes the same lock file and inode as the running daemon: it is
+# refused, nothing is removed, and the daemon keeps answering.
+if sh "$R/usr/local/share/pelican/install.sh" --prefix "$R" --uninstall --purge >"$T/log" 2>&1; then fail "live: purge under a running daemon exited 0"; fi
+grep -q 'a daemon still holds' "$T/log" || fail "live: running daemon's lock not seen: $(cat "$T/log")"
+[[ -S "$RUN/pelican.sock" && -x "$IB" && -f "$R/var/lib/pelican/.install-state" ]] || fail "live: purge under a running daemon removed files: $(left "$R")"
+"${denv[@]}" timeout 10 "$IB" status >"$T/log" 2>&1 || fail "live: daemon stopped answering after a refused purge"
 kill -TERM "$DPID"
 for _ in $(seq 100); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.1; done
 if kill -0 "$DPID" 2>/dev/null; then cp "$T/daemon.log" "$T/log"; fail "live: daemon still running 10s after SIGTERM"; fi
@@ -491,8 +672,8 @@ if [[ -d "$CG/runtime" && -z "$(cat "$CG/runtime/cgroup.procs" 2>/dev/null)" ]];
 rmdir "$CG" && CG_CREATED=0 || fail "live: cannot remove test cgroup root $CG"
 [[ "$(live_host)" == "$host_before" ]] || fail "live: host pelican paths changed: before: $host_before after: $(live_host)"
 inst --prefix "$R" --uninstall --purge
-[[ -z "$(left "$R")" ]] || fail "live: purge left: $(left "$R")"
-rm -rf "$RUN"
+[[ "$(left "$R")" == "./run " ]] || fail "live: purge left: $(left "$R")"
+rmdir "$R/run"
 
 
 # Bad flag: usage error, nothing installed.

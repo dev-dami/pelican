@@ -48,14 +48,50 @@ The targets are stretch goals, not measurements. Not in v0.1: `fork`, suspend/hi
 
 v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock and seccomp. **Instances share the host kernel.** One kernel privilege-escalation bug can let an instance escape. Pelican Core is **not** a microVM and does not offer hardware isolation. If you run untrusted code, put Pelican Core inside a VM.
 
+## Quick start
+
+Build from source with Zig 0.16 and install. As root you get a system
+service; as any other user, a rootless install in your home directory (see
+[docs/INSTALL.md](docs/INSTALL.md)).
+
+```sh
+zig build -Doptimize=ReleaseSmall    # one static binary: zig-out/bin/pelican
+sudo sh packaging/install.sh --start # or, rootless: sh packaging/install.sh --start
+```
+
+Then run these as the daemon's user (root for a system install, yourself for
+a rootless one; a rootless install puts `pelican` in `~/.local/bin`):
+
+```sh
+pelican --help                       # every command
+pelican doctor                       # what this host allows, and the isolation rung
+pelican status                       # the daemon is up
+pelican image create minimal         # the base rootfs for instances (a `host` image, if built, takes precedence)
+pelican spawn hello -- sleep 3600    # an instance with one long-running process
+pelican list
+pelican exec hello -- echo hi
+pelican write hello notes.txt        # stdin becomes notes.txt: type hello, then Ctrl-D
+pelican read hello notes.txt         # prints hello
+pelican hibernate hello              # evicted: holds no RAM
+pelican resume hello
+pelican destroy hello
+```
+
+In a script, pipe the content in instead: `echo hello | pelican write hello notes.txt`.
+`pelican help <command>` shows each command's options.
+`tests/e2e/t_docs_commands.sh` checks that these lines still parse, and as
+root runs them against a temporary daemon.
+
 ## Docs
 
+- [Install](docs/INSTALL.md): root and rootless installs, isolation rungs, uninstall
+- [Protocol](docs/PROTOCOL.md): the socket protocol the CLI speaks
 - [Architecture](docs/ARCHITECTURE.md): the full design, related projects, performance targets, repo layout
 - [v0.1 scope](docs/SCOPE.md): MVP cut, milestones, risks, open questions
 
 ## Status
 
-Pre-alpha, heading for `v0.1.0-alpha.1`. One static binary (about 1 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
+Pre-alpha, heading for `v0.1.0-alpha.1`. One static binary (about 1.05 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
 
 Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`, `hibernate`/`resume`, `destroy`, `list`/`status`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
 

@@ -49,16 +49,19 @@ memory_max = "4GiB"
 memory_elastic = true
 cpu_weight = 100
 storage_max = "5GiB"
+pids_max = 4096             # cgroup pids.max per instance
+swap_max = "0"              # cgroup memory.swap.max; "0" = no swap
 
 [scheduler]
 policy = "fair-share"
 memory_high_watermark = 0.85
 memory_low_watermark = 0.65
 preemption = true
+cross_owner_preemption = false   # true lets preemption stop another user's instance
 
 [hibernation]
 enabled = true
-idle_timeout = "15s"
+idle_timeout = "5m"          # no CPU or IO activity this long -> hibernate
 hibernate_on_await = true
 compression = "lz4"
 lazy_restore = true
@@ -67,6 +70,10 @@ lazy_restore = true
 network = "deny"
 privileged = false
 ```
+
+Byte sizes take units: `K`/`M`/`G`/`T` and `KiB`/`MiB`/`GiB`/`TiB` are binary
+(`"512M"` and `"1G"` are 512×1024² and 1024³ bytes); `KB`/`MB`/`GB`/`TB` are
+decimal (`"512MB"` is 512×1000² bytes), as in cgroup `memory.max`.
 
 Settings can be edited while Sail runs. Existing workloads are reconciled safely, with no full restart:
 
