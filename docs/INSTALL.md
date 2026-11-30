@@ -171,6 +171,59 @@ Install paths may contain spaces, `&` or `%`; the installer quotes `ExecStart`
 for systemd. systemd allows no quotes or backslashes in an executable path, so
 the installer refuses those when it writes a unit (`--no-systemd` still works).
 
+### Changing settings on a running daemon
+
+```sh
+pelican config set host.cpu=2.5 host.pids_max=20000      # write + reload
+pelican config set host.memory=4GiB instance.memory_max=2GiB instance.memory_default=512MiB
+pelican config set --no-reload host.cpu=2                 # write only
+pelican config reload                                     # after editing the file by hand
+```
+
+`config set` checks the whole resulting config before it writes anything, so
+keys that depend on each other (host.memory, instance.memory_max,
+instance.memory_default) can be changed together in any order. It writes the
+file atomically and then reloads the daemon. A reload prints
+`config reloaded` only when every changed setting is live. Otherwise it lists
+each setting that is not live and why: exit 1 when one failed, exit 3 when
+they are only pending (a memory shrink waiting for usage to drop, running
+instances on the old launch policy, a needed restart). `pelican status` and
+`pelican doctor` keep listing them until they really are live. `config set`
+reloads only when the daemon reads the file it wrote; otherwise it says which
+file the daemon reads and exits 1.
+
+| Setting | On reload |
+| --- | --- |
+| `host.cpu`, `host.pids_max`, `host.swap` | written at once to the tree's `cpu.max`, `pids.max`, `memory.swap.max` |
+| `host.memory`, `runtime.max_active_instances`, `[scheduler]` | the governor uses them from its next plan (a parent shrink waits until usage fits) |
+| `instance.pids_max`, `instance.swap_max` | written at once to every running instance, and used for new ones |
+| `instance.memory_*`, `instance.cpu_weight`, `instance.storage_max`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value |
+| `[actions]`, `[hibernation]` | at once |
+| `runtime.data_dir`, `runtime.max_instances`, `host.storage`, `security.sandbox_user`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
+
+### cgroup delegation
+
+Host limits are written to the files of the daemon's cgroup tree, and the
+kernel shows `cpu.max` or `pids.max` there only when the parent cgroup enables
+that controller for its children. As root, Pelican never writes a cgroup it
+does not own (the parent of its tree, often `/sys/fs/cgroup` itself): when a
+controller is missing there, the reload names the setting (`host.cpu: cpu
+controller not enabled on <parent>, which Pelican does not own; enable it
+yourself`) and exits 1 on every reload until it is fixed. Enable it in every
+ancestor's `cgroup.subtree_control` (`echo +cpu > <parent>/cgroup.subtree_control`),
+then `pelican config reload`. Rootless, the delegated cgroup is Pelican's, so
+a reload enables a controller there when systemd delegated it; otherwise
+delegate it to the user manager (`systemctl edit user@<uid>.service`,
+`[Service]` `Delegate=cpu cpuset io memory pids`) and restart the user
+manager. Controllers the instances need (pids) are enabled in the tree's own
+base. A daemon with no cgroup tree at all (rootless without delegation)
+enforces no cgroup limit: `status` and `doctor` list them as not enforced, and
+a reload that changes one exits 1.
+
+A host `pids_max` must leave room for what already runs: a cap below the
+tasks in the tree plus 64 (the daemon's own `runtime/` group sits under it)
+is refused and not written.
+
 ### Installer options
 
 ```text

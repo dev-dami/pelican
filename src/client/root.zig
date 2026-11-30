@@ -882,6 +882,39 @@ fn onStream(p: ?*anyopaque, m: protocol.Message) void {
 }
 
 /// Entry for every CLI primitive routed through the daemon.
+/// After `config set` wrote `args[0]`: reload a running daemon (its
+/// outcome and exit code) when that is the file the daemon reads (status
+/// `config_path`). Exit 1 when it reads another file (not reloaded); 0
+/// with a note when no daemon runs.
+pub fn reloadAfterSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+    const written = if (args.len > 0) args[0] else "";
+    const socks = try socketCandidates(ctx.arena, ctx.env);
+    for (socks) |s| {
+        var c = Client.connectWith(ctx.io, s, null) catch |e| switch (e) {
+            error.DaemonNotRunning => continue,
+            else => return cmd(ctx, .config_reload, &.{}), // let `cmd` explain it
+        };
+        defer c.close();
+        const resp = c.call(ctx.arena, .status, null) catch return cmd(ctx, .config_reload, &.{});
+        const daemon_path = if (resp.result) |r| protocol.getStr(r, "config_path") orelse "" else "";
+        if (daemon_path.len > 0 and !samePath(ctx.arena, daemon_path, written)) {
+            try ctx.err.print("pelican: config set: saved {s}, but the daemon reads {s}: not reloaded\n", .{ written, daemon_path });
+            return 1;
+        }
+        return cmd(ctx, .config_reload, &.{});
+    }
+    try ctx.err.writeAll("pelican: config set: saved; the daemon is not running, so the new config applies when it starts\n");
+    return 0;
+}
+
+/// Same file: equal strings, or equal after resolving both.
+fn samePath(a: std.mem.Allocator, x: []const u8, y: []const u8) bool {
+    if (std.mem.eql(u8, x, y)) return true;
+    const rx = std.fs.path.resolve(a, &.{x}) catch return false;
+    const ry = std.fs.path.resolve(a, &.{y}) catch return false;
+    return std.mem.eql(u8, rx, ry);
+}
+
 pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerror!u8 {
     const a = ctx.arena;
     const name = method.wireName();
@@ -1003,6 +1036,8 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         }
         try ctx.err.print("pelican {s}: {s} ({s})\n", .{ cmd_name, try humanizeBytes(a, e.message), e.code });
         if (std.mem.eql(u8, e.code, protocol.code.not_implemented)) return 2;
+        // A reload whose settings are pending (nothing failed): 3.
+        if (std.mem.eql(u8, e.code, protocol.code.apply_pending)) return 3;
         return 1;
     }
     const r = resp.result orelse std.json.Value.null;
