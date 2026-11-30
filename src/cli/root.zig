@@ -28,7 +28,7 @@ pub const usage_text =
     \\  spawn exec read write emit  instance primitives (talk to the daemon)
     \\  await checkpoint hibernate
     \\  resume destroy list status
-    \\  config get|set|reload       read or change settings
+    \\  config get|set|init|reload  read or change settings
     \\  image                       manage rootfs images
     \\  doctor                      check this host
     \\  version                     print version
@@ -298,7 +298,7 @@ test "help config shows the group, help config get the subcommand" {
     t2.init();
     defer t2.deinit();
     try std.testing.expectEqual(@as(u8, 0), try cmdHelp(&t2.ctx, &.{ "config", "get" }));
-    try std.testing.expect(std.mem.startsWith(u8, t2.out.buffered(), "Usage: pelican config get <key>"));
+    try std.testing.expect(std.mem.startsWith(u8, t2.out.buffered(), "Usage: pelican config get [--config PATH] [<key>]"));
 }
 
 test "help for an unknown command exits 64 with a hint" {

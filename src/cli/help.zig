@@ -17,63 +17,87 @@ pub const Command = struct {
 };
 
 pub const commands = [_]Command{
-    // Instances.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME]", .body =
+    // Instances. Usage lines are checked against the client's parser
+    // (client.flagSpec) by a test in client/root.zig.
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
-    \\workspace on top of a read-only image. Prints the instance id.
+    \\workspace on top of a read-only image. With `-- <command>`, starts
+    \\that command as the instance's program. Without one the instance has
+    \\no program: `exec` has nothing to enter until you spawn it again with
+    \\a command.
     \\
-    \\  --image NAME   rootfs image to use (default: minimal)
+    \\  --image NAME      rootfs image to use (default: minimal)
+    \\  --memory SIZE     memory cap (memory.max), e.g. 512M, 1G, 1.5GiB;
+    \\                    within instance.memory_min..memory_max
+    \\  --cpu-weight N    cgroup cpu.weight, 1..10000
     \\
     \\Example:
-    \\  pelican spawn review-agent
+    \\  pelican spawn review-agent --memory 1G -- sleep infinity
     \\
     },
-    .{ .name = "exec", .group = .instances, .summary = "run a command inside an instance", .usage = "exec <id> -- <command> [args...]", .body =
-    \\Runs <command> in instance <id> and streams its output. The exit code
-    \\of pelican is the exit code of the command.
+    .{ .name = "exec", .group = .instances, .summary = "run a command inside an instance", .usage = "exec <name> -- <command> [args...]", .body =
+    \\Runs <command> in instance <name> next to its program and streams its
+    \\output. The exit code of pelican is the exit code of the command.
+    \\A command killed for exceeding the memory cap exits 137 and pelican
+    \\says so; raise the cap with `spawn --memory`.
     \\
     \\Example:
     \\  pelican exec review-agent -- make test
     \\
     },
-    .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <id> <path>", .body =
+    .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <name> <path> [--offset N] [--length N]", .body =
     \\Writes the contents of <path>, relative to the instance workspace,
     \\to stdout.
     \\
+    \\  --offset N   start at byte N
+    \\  --length N   stop after N bytes
+    \\
     },
-    .{ .name = "write", .group = .instances, .summary = "write stdin to a file in an instance", .usage = "write <id> <path>", .body =
+    .{ .name = "write", .group = .instances, .summary = "write stdin to a file in an instance", .usage = "write <name> <path> [--append]", .body =
     \\Replaces <path>, relative to the instance workspace, with stdin.
+    \\
+    \\  --append   add to the end of <path> instead of replacing it
     \\
     \\Example:
     \\  echo 'hello' | pelican write review-agent notes.txt
     \\
     },
-    .{ .name = "emit", .group = .instances, .summary = "deliver an event", .usage = "emit <topic> [json]", .body =
+    .{ .name = "emit", .group = .instances, .summary = "deliver an event", .usage = "emit <topic> [<json>|@<file>] [--source S]", .body =
     \\Publishes an event on <topic>. Matching [actions] in pelican.toml fire
-    \\and instances waiting in `await` on <topic> wake up.
+    \\and clients waiting in `await` on <topic> wake up.
+    \\
+    \\  --source S   event source to record
     \\
     \\Example:
     \\  pelican emit review.failed '{"pr": 42}'
     \\
     },
-    .{ .name = "await", .group = .instances, .summary = "wait for an event", .usage = "await <id> <topic>", .body =
-    \\Blocks until an event on <topic> arrives, then prints it as JSON.
-    \\A waiting instance may be evicted and is resumed when the event comes.
+    .{ .name = "await", .group = .instances, .summary = "wait for an event", .usage = "await <topic> [--timeout DURATION] [--count N] [--json]", .body =
+    \\Blocks until an event on <topic> arrives (a trailing `*` matches a
+    \\prefix, e.g. `review.*`), then prints it as a JSON line. Exits 124
+    \\on timeout.
+    \\
+    \\  --timeout DURATION   give up after this long, e.g. 30s, 5m
+    \\  --count N            wait for N events (default 1)
+    \\  --json               JSON lines (already the output form)
+    \\
+    \\Example:
+    \\  pelican await review.done --timeout 10m
     \\
     },
-    .{ .name = "checkpoint", .group = .instances, .summary = "persist an instance's state", .usage = "checkpoint <id>" },
-    .{ .name = "hibernate", .group = .instances, .summary = "release an instance's compute", .usage = "hibernate <id>", .body =
+    .{ .name = "checkpoint", .group = .instances, .summary = "persist an instance's state", .usage = "checkpoint <name>" },
+    .{ .name = "hibernate", .group = .instances, .summary = "release an instance's compute", .usage = "hibernate <name>", .body =
     \\Checkpoints the instance and frees its memory. In v0.1 this is
     \\eviction: the processes stop and `resume` starts them from the
     \\checkpoint.
     \\
     },
-    .{ .name = "resume", .group = .instances, .summary = "restore a hibernated instance", .usage = "resume <id>" },
-    .{ .name = "destroy", .group = .instances, .summary = "remove an instance and its workspace", .usage = "destroy <id>" },
-    .{ .name = "list", .group = .instances, .summary = "list instances and their states", .usage = "list" },
-    .{ .name = "status", .group = .instances, .summary = "show daemon or instance status", .usage = "status [<id>]", .body =
-    \\Without <id>: daemon status, budget use and isolation rung.
-    \\With <id>: state, memory and cpu of one instance.
+    .{ .name = "resume", .group = .instances, .summary = "restore a hibernated instance", .usage = "resume <name>" },
+    .{ .name = "destroy", .group = .instances, .summary = "remove an instance and its workspace", .usage = "destroy <name>" },
+    .{ .name = "list", .group = .instances, .summary = "list instances and their states", .usage = "list [--json]" },
+    .{ .name = "status", .group = .instances, .summary = "show daemon or instance status", .usage = "status [<name>] [--json]", .body =
+    \\Without <name>: daemon status, budget use and isolation rung.
+    \\With <name>: state, image, memory and last activity of one instance.
     \\
     },
     // Daemon.
@@ -82,12 +106,13 @@ pub const commands = [_]Command{
     \\socket. Normally started by systemd (pelican.service, or the user
     \\unit pelican-user.service when rootless).
     \\
-    \\  --foreground     stay attached to the terminal (always true in v0.1)
-    \\  --config-dir DIR read pelican.toml from DIR
-    \\  --data-dir DIR   instances, images and the journal
-    \\  --run-dir DIR    socket and pid file
-    \\  --cgroup-root P  root only: cgroup base (default /sys/fs/cgroup/pelican)
-    \\  stop             ask the running daemon to stop
+    \\  -f, --foreground    stay attached to the terminal; without it the
+    \\                      daemon forks, waits for its socket, and returns
+    \\  --config-dir DIR    read pelican.toml from DIR
+    \\  --data-dir DIR      instances, images and the journal
+    \\  --run-dir DIR       socket and pid file
+    \\  --cgroup-root PATH  root only: cgroup base (default /sys/fs/cgroup/pelican)
+    \\  stop                ask the running daemon to stop
     \\
     \\Paths:
     \\  root      /etc/pelican, /var/lib/pelican, /run/pelican/pelican.sock
@@ -96,8 +121,9 @@ pub const commands = [_]Command{
     \\
     },
     // Config.
-    .{ .name = "config get", .group = .config, .summary = "print a setting", .usage = "config get <key>", .body =
-    \\Prints the value of a dotted key from pelican.toml.
+    .{ .name = "config get", .group = .config, .summary = "print a setting", .usage = "config get [--config PATH] [<key>]", .body =
+    \\Prints the value of a dotted key from pelican.toml, or the whole
+    \\effective configuration without <key>.
     \\
     \\Example:
     \\  pelican config get host.memory
@@ -108,9 +134,9 @@ pub const commands = [_]Command{
     \\Refuses to overwrite an existing file unless --force is given.
     \\
     },
-    .{ .name = "config set", .group = .config, .summary = "change a setting in pelican.toml", .usage = "config set <key> <value>", .body =
+    .{ .name = "config set", .group = .config, .summary = "change a setting in pelican.toml", .usage = "config set [--config PATH] <key> <value>", .body =
     \\Edits pelican.toml on disk. Run `pelican config reload` to apply the
-    \\change to a running daemon.
+    \\change to a running daemon. Sizes take units: 512M, 1G, 6GiB.
     \\
     \\Example:
     \\  pelican config set host.memory 6GiB
@@ -118,21 +144,25 @@ pub const commands = [_]Command{
     },
     .{ .name = "config reload", .group = .config, .summary = "apply pelican.toml to the running daemon", .usage = "config reload" },
     // Host.
-    .{ .name = "image", .group = .host, .summary = "manage rootfs images", .usage = "image <create|extend|list|rm> [args]", .body =
-    \\  image create <name>               build the minimal base image
-    \\  image extend <name> --with <tool> add a toolchain layer (node, python,
-    \\                                    rust, zig)
-    \\  image list                        list images
-    \\  image rm <name>                   remove an image
+    .{ .name = "image", .group = .host, .summary = "manage rootfs images", .usage = "image <create|extend|list|inspect|rm> [args] [--data-dir DIR]", .body =
+    \\  image create minimal|host [--name NAME]    build a base image
+    \\  image extend BASE --with SPEC... [--name NAME]
+    \\                       add layers; SPEC: dir:/abs/path, host:<binary>,
+    \\                       node, python, zig
+    \\  image list                                 images, kind, size, layers
+    \\  image inspect NAME                         manifest and resolved layers
+    \\  image rm NAME                              refuses while in use
     \\
     },
-    .{ .name = "doctor", .group = .host, .summary = "check this host and report the isolation rung", .usage = "doctor", .body =
+    .{ .name = "doctor", .group = .host, .summary = "check this host and report the isolation rung", .usage = "doctor [--json]", .body =
     \\Checks cgroup v2, delegation, user namespaces, Landlock and seccomp,
     \\and prints the isolation rung this host allows:
     \\
     \\  full         namespaces, private rootfs, Landlock, seccomp, cgroups
-    \\  light        no private rootfs; Landlock pins the workspace
+    \\  light        no private rootfs; Landlock pins the workspace files
     \\  limits_only  resource limits only: NOT a security boundary
+    \\
+    \\  --json   machine-readable report
     \\
     },
     // Info.
@@ -206,13 +236,20 @@ pub fn writeCommand(w: *std.Io.Writer, c: *const Command) !void {
     if (c.body.len > 0) try w.print("\n{s}", .{c.body});
 }
 
+const group_col = 30;
+
 /// Help for every subcommand under `prefix` (e.g. "config").
 pub fn writeGroup(w: *std.Io.Writer, prefix: []const u8) !void {
     try w.print("Usage: pelican {s} <subcommand>\n\n", .{prefix});
     for (commands) |c| {
         if (c.name.len <= prefix.len or !std.mem.startsWith(u8, c.name, prefix) or c.name[prefix.len] != ' ') continue;
         try w.print("  {s}", .{c.usage});
-        try w.splatByteAll(' ', 28 -| c.usage.len);
+        // A long usage gets its summary on the next line, never glued on
+        // ("[--force]write ...").
+        if (c.usage.len + 2 > group_col) {
+            try w.writeByte('\n');
+            try w.splatByteAll(' ', group_col + 2);
+        } else try w.splatByteAll(' ', group_col - c.usage.len);
         try w.print("{s}\n", .{c.summary});
     }
 }
@@ -236,4 +273,15 @@ test "find matches whole words only" {
     try std.testing.expect(find(&.{}) == null);
     try std.testing.expect(isGroupPrefix("config"));
     try std.testing.expect(!isGroupPrefix("spawn"));
+}
+
+test "group help keeps usage and summary apart" {
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeGroup(&w, "config");
+    const o = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, o, "]write") == null);
+    try std.testing.expect(std.mem.indexOf(u8, o, "[--force]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, o, "]change") == null);
+    try std.testing.expect(std.mem.indexOf(u8, o, "]print") == null);
 }
