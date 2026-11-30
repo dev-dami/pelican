@@ -761,6 +761,20 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
     }
     if (protocol.getBool(row, "has_program")) |hp| if (!hp)
         try w.writeAll("program: none (spawned without a command)\n");
+    if (protocol.getStr(row, "agent")) |ag| {
+        const u = protocol.getField(row, "agent_usage");
+        const g = struct {
+            fn f(v: ?std.json.Value, k: []const u8) u64 {
+                return if (v) |x| protocol.getU64(x, k) orelse 0 else 0;
+            }
+        }.f;
+        try w.print("agent:   {s}; gateway usage: {d} requests, {d} input + {d} output tokens; today {d}", .{
+            ag, g(u, "requests"), g(u, "input_tokens"), g(u, "output_tokens"), g(u, "day_tokens"),
+        });
+        const max = g(u, "max_tokens_per_day");
+        if (max > 0) try w.print(" of {d} (max_tokens_per_day)", .{max});
+        try w.writeAll("\n");
+    }
     if (protocol.getStr(row, "warning")) |wr| if (wr.len > 0)
         try w.print("warning: {s}\n", .{wr});
 }

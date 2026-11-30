@@ -32,7 +32,44 @@ const Modules = modules.Modules;
 /// Instances with a turn running now (names owned by their Turn).
 pub const Registry = struct {
     map: std.StringHashMapUnmanaged(*Turn) = .empty,
+    /// a2-creds: each instance's gateway placeholder token (keys owned).
+    /// Minted by the first turn after spawn/resume, dropped when the
+    /// instance stops (hibernate, destroy, storage stop) or the daemon
+    /// exits, so a resume rotates it and a destroyed instance's is dead.
+    tokens: std.StringHashMapUnmanaged(gateway.Token) = .empty,
 };
+
+const gateway = egress.gateway;
+
+/// The instance's current gateway token, minted on first use.
+pub fn gatewayToken(m: *Modules, name: []const u8) !gateway.Token {
+    if (m.turns.tokens.get(name)) |t| return t;
+    const t = try gateway.mint();
+    const k = try m.gpa.dupe(u8, name);
+    errdefer m.gpa.free(k);
+    try m.turns.tokens.put(m.gpa, k, t);
+    return t;
+}
+
+/// Revoke the instance's token (and its running turn's gateway, if any).
+pub fn revokeToken(m: *Modules, name: []const u8) void {
+    if (m.turns.map.get(name)) |t| if (t.gw) |g| g.revoke();
+    if (m.turns.tokens.fetchRemove(name)) |kv| {
+        var v = kv.value;
+        std.crypto.secureZero(u8, &v);
+        m.gpa.free(kv.key);
+    }
+}
+
+pub fn deinitRegistry(m: *Modules) void {
+    var it = m.turns.tokens.iterator();
+    while (it.next()) |e| {
+        std.crypto.secureZero(u8, e.value_ptr);
+        m.gpa.free(e.key_ptr.*);
+    }
+    m.turns.tokens.deinit(m.gpa);
+    gateway.deinitCa();
+}
 
 /// Largest string carried in one event or result (bytes); longer ones are cut.
 pub const max_event_str: usize = 64 * 1024;
@@ -67,7 +104,25 @@ pub const Meta = struct {
     model: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
     session: ?[]const u8 = null,
+    /// a2-creds: usage counted at the credential gateway, all turns of
+    /// this instance (requests, input/output tokens), and the tokens of
+    /// UTC day `usage_day` (days since the epoch) for max_tokens_per_day.
+    usage_requests: u64 = 0,
+    usage_input_tokens: u64 = 0,
+    usage_output_tokens: u64 = 0,
+    usage_day: u64 = 0,
+    usage_day_tokens: u64 = 0,
 };
+
+/// Days since the epoch (UTC), now.
+pub fn utcDay() u64 {
+    return @intCast(@divTrunc(@max(loop_mod.wallMs(), 0), std.time.ms_per_day));
+}
+
+/// Tokens of today already spent by the instance (0 on a new day).
+pub fn dayTokens(meta: Meta, today: u64) u64 {
+    return if (meta.usage_day == today) meta.usage_day_tokens else 0;
+}
 
 const max_meta_bytes = 64 * 1024;
 
@@ -115,7 +170,9 @@ pub fn readMeta(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Meta {
     if (linux.errno(r) != .SUCCESS) return null;
     const fd: i32 = @intCast(r);
     defer fsx.closeFd(fd);
-    const buf = a.alloc(u8, max_meta_bytes) catch return null;
+    // Sized by the file (status reads it per agent instance), capped.
+    const st = fsx.fstat(fd) catch return null;
+    const buf = a.alloc(u8, @min(@as(usize, @intCast(@max(st.size, 0))), max_meta_bytes)) catch return null;
     var n: usize = 0;
     while (n < buf.len) {
         const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
@@ -147,16 +204,35 @@ pub const CredsError = error{ OutOfMemory, CredsUnreadable, CredsUnsafe, CredsEm
 /// `[agents.creds]` (regular file owned by the daemon user, no group/other
 /// bits, at most 16 KiB). Never logged, journaled or stored in meta.
 pub fn readCreds(m: *Modules, a: std.mem.Allocator, kind: agents.Kind, why: *[]const u8) CredsError!agents.Creds {
-    const path = switch (kind) {
-        .claude => m.cfg.agents.@"creds.claude_api_key_file",
-        .codex => m.cfg.agents.@"creds.openai_api_key_file",
-    };
-    const key = switch (kind) {
-        .claude => "agents.creds.claude_api_key_file",
-        .codex => "agents.creds.openai_api_key_file",
-    };
-    if (path.len == 0) return .none;
-    why.* = key;
+    const ag = m.cfg.agents;
+    switch (kind) {
+        .claude => {
+            if (ag.@"creds.claude_api_key_file".len > 0) {
+                why.* = "agents.creds.claude_api_key_file";
+                return .{ .api_key = try readSecretFile(a, ag.@"creds.claude_api_key_file", true) };
+            }
+            if (ag.@"creds.claude_oauth_token_file".len > 0) {
+                why.* = "agents.creds.claude_oauth_token_file";
+                return .{ .oauth_token = try readSecretFile(a, ag.@"creds.claude_oauth_token_file", true) };
+            }
+        },
+        .codex => {
+            if (ag.@"creds.openai_api_key_file".len > 0) {
+                why.* = "agents.creds.openai_api_key_file";
+                return .{ .api_key = try readSecretFile(a, ag.@"creds.openai_api_key_file", true) };
+            }
+            if (ag.@"creds.codex_auth_json_file".len > 0) {
+                why.* = "agents.creds.codex_auth_json_file";
+                return .{ .codex_auth_json = try readSecretFile(a, ag.@"creds.codex_auth_json_file", false) };
+            }
+        },
+    }
+    return .none;
+}
+
+/// A credential file: regular, owned by the daemon user, no group/other
+/// bits, at most 16 KiB; `one_line`: trimmed, a single line.
+fn readSecretFile(a: std.mem.Allocator, path: []const u8, one_line: bool) CredsError![]const u8 {
     var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
     const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return error.CredsUnreadable;
     const r = linux.open(z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
@@ -167,6 +243,8 @@ pub fn readCreds(m: *Modules, a: std.mem.Allocator, kind: agents.Kind, why: *[]c
     if (!linux.S.ISREG(st.mode) or st.uid != linux.geteuid() or st.mode & 0o077 != 0) return error.CredsUnsafe;
     if (st.size > 16 * 1024) return error.CredsUnsafe;
     const buf = try a.alloc(u8, @intCast(st.size));
+    // A failure leaves no copy of a partial secret in the arena.
+    errdefer std.crypto.secureZero(u8, buf);
     var n: usize = 0;
     while (n < buf.len) {
         const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
@@ -176,14 +254,41 @@ pub fn readCreds(m: *Modules, a: std.mem.Allocator, kind: agents.Kind, why: *[]c
         n += rc;
     }
     const k = std.mem.trim(u8, buf[0..n], " \t\r\n");
-    if (k.len == 0 or std.mem.indexOfAny(u8, k, "\x00\n") != null) return error.CredsEmpty;
-    return .{ .api_key = k };
+    if (k.len == 0 or std.mem.indexOfScalar(u8, k, 0) != null) return error.CredsEmpty;
+    if (one_line and std.mem.indexOfAny(u8, k, "\r\n") != null) return error.CredsEmpty;
+    return k;
 }
 
 /// Replace every occurrence of `secret` in `s` (no-op when empty).
 pub fn redact(a: std.mem.Allocator, s: []const u8, secret: []const u8) []const u8 {
     if (secret.len < 4 or std.mem.indexOf(u8, s, secret) == null) return s;
     return std.mem.replaceOwned(u8, a, s, secret, "[REDACTED]") catch "[REDACTED]";
+}
+
+/// The gateway upstream for `kind`: `[agents.gateway]`, else the legacy
+/// `<kind>_base_url`, else the public API (base-URL form, as the CLIs use).
+pub fn upstreamUrl(m: *Modules, kind: agents.Kind) []const u8 {
+    const ag = m.cfg.agents;
+    return switch (kind) {
+        .claude => if (ag.@"gateway.anthropic_upstream".len > 0) ag.@"gateway.anthropic_upstream" else if (ag.claude_base_url.len > 0) ag.claude_base_url else "https://api.anthropic.com",
+        .codex => if (ag.@"gateway.openai_upstream".len > 0) ag.@"gateway.openai_upstream" else if (ag.codex_base_url.len > 0) ag.codex_base_url else "https://api.openai.com/v1",
+    };
+}
+
+/// Add one turn's gateway counts to the instance's totals. The day
+/// counter takes the gateway's own account (tokens charged on UTC day
+/// `u.day`: measured usage, or the reservation of a request cut off or
+/// answered without usage); a new day restarts it.
+pub fn addUsage(meta: *Meta, u: gateway.Gateway.Snapshot) void {
+    meta.usage_requests +|= u.requests;
+    meta.usage_input_tokens +|= u.input_tokens;
+    meta.usage_output_tokens +|= u.output_tokens;
+    if (u.day < meta.usage_day) return;
+    if (meta.usage_day != u.day) {
+        meta.usage_day = u.day;
+        meta.usage_day_tokens = 0;
+    }
+    meta.usage_day_tokens +|= u.day_tokens;
 }
 
 // ---- CLI binaries -----------------------------------------------------------
@@ -308,6 +413,31 @@ fn openHome(m: *Modules, name: []const u8, uid: u32, gid: u32) !i32 {
     return fd;
 }
 
+/// Remove `path` beneath the home fd if it is there (no symlink followed,
+/// nothing outside the home touched).
+fn unlinkHomeFile(home_fd: i32, path: []const u8) !void {
+    const dir_part = std.fs.path.dirname(path) orelse "";
+    const base = std.fs.path.basename(path);
+    var nb: [256]u8 = undefined;
+    var dir = home_fd;
+    defer if (dir != home_fd) fsx.closeFd(dir);
+    if (dir_part.len > 0) {
+        const dz = std.fmt.bufPrintZ(&nb, "{s}", .{dir_part}) catch return error.BadPath;
+        const r = fsx.openat2(home_fd, dz.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+        switch (linux.errno(r)) {
+            .SUCCESS => dir = @intCast(r),
+            .NOENT => return,
+            else => return error.PathEscapes,
+        }
+    }
+    var bb: [256]u8 = undefined;
+    const bz = std.fmt.bufPrintZ(&bb, "{s}", .{base}) catch return error.BadPath;
+    switch (linux.errno(linux.unlinkat(dir, bz, 0))) {
+        .SUCCESS, .NOENT => {},
+        else => return error.IoFailed,
+    }
+}
+
 /// Write `f` beneath the home fd. The home is writable by the instance, so
 /// every step stays beneath it and follows no symlink (openat2), the file
 /// is written to a fresh temp name and renamed over (never through) what
@@ -405,10 +535,51 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         error.CredsEmpty => failMsg(a, protocol.code.bad_params, "{s}: the key file is empty or holds more than one line", .{creds_key}),
         else => failMsg(a, protocol.code.internal, "{s}: cannot read the key file ({s})", .{ creds_key, @errorName(e) }),
     };
-    const secret: []const u8 = switch (creds) {
-        .api_key => |k| k,
-        else => "",
+    // The arena copy of the credential, wiped however start ends (the
+    // gateway keeps its own copy; auth.json is written before this runs).
+    defer switch (creds) {
+        .none => {},
+        inline else => |v| std.crypto.secureZero(u8, @constCast(v)),
     };
+    // a2-creds: an API key or OAuth token never enters the instance. The
+    // CLI gets the instance's placeholder token and the gateway's URL; the
+    // gateway (daemon side) swaps in the real credential.
+    var token: gateway.Token = undefined;
+    var gw_route: ?gateway.Route = null;
+    var cli_creds = creds;
+    var gw_base: ?[]const u8 = null;
+    var host_lfd: i32 = -1;
+    defer if (host_lfd >= 0) fsx.closeFd(host_lfd);
+    // Own net namespace: the listener is 127.0.0.1:3129 inside it; shared
+    // host network (network = "host", limits_only): an ephemeral port on
+    // the host's loopback.
+    const gw_in_ns = rung != .limits_only and m.wantNetns();
+    switch (creds) {
+        .api_key, .oauth_token => |real| {
+            const which = switch (kind) {
+                .claude => "agents.gateway.anthropic_upstream",
+                .codex => "agents.gateway.openai_upstream",
+            };
+            const url = upstreamUrl(m, kind);
+            const up = gateway.parseUpstream(url, m.cfg.agents.@"gateway.allow_http_loopback") catch |e|
+                return failMsg(a, protocol.code.bad_params, "{s}: '{s}' is not usable ({s}): https://host[:port][/path]; http:// only to a loopback host with agents.gateway.allow_http_loopback = true", .{ which, url, @errorName(e) });
+            if (up.tls) gateway.loadCa(m.gpa, m.io) catch |e|
+                return failMsg(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)});
+            token = gatewayToken(m, name) catch return be.fail(H, protocol.code.internal, "credential gateway: cannot mint a token");
+            gw_route = .{ .upstream = up, .key = real, .style = if (kind == .codex or creds == .oauth_token) .bearer else .x_api_key };
+            cli_creds = if (creds == .api_key) .{ .api_key = &token } else .{ .oauth_token = &token };
+            var port: u16 = gateway.default_port;
+            if (!gw_in_ns) {
+                const l = gateway.listenHostLoopback() catch return be.fail(H, protocol.code.internal, "credential gateway: cannot listen on host loopback");
+                host_lfd = l.fd;
+                port = l.port;
+            }
+            gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ port, if (kind == .claude) gateway.anthropic_prefix else gateway.openai_prefix }) catch return be.fail(H, protocol.code.internal, "out of memory");
+        },
+        .none, .codex_auth_json => {},
+    }
+    // Redacted from events: the placeholder (the real key is not there).
+    const secret: []const u8 = if (gw_route != null) &token else "";
 
     // The ids this instance runs as (root + full: its own pool uid), on
     // record before anything is handed to them, as a launch does.
@@ -437,15 +608,19 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .session = am.session,
         .model = am.model,
         .allowed_tools = am.tools,
-        .base_url = if (base_url.len > 0) base_url else null,
+        .base_url = gw_base orelse if (base_url.len > 0) base_url else null,
     };
-    const plan = agents.plan(a, spec, paths, creds) catch |e| return switch (e) {
+    const plan = agents.plan(a, spec, paths, cli_creds) catch |e| return switch (e) {
         error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
         error.CredsMismatch => be.fail(H, protocol.code.bad_params, "the configured credential does not fit this agent"),
         error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools or session id)"),
     };
     for (plan.files) |f| writeHomeFile(home_fd, f, ids.uid, ids.gid) catch |e|
         return failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
+    // API-key (gateway) mode: an auth.json left from codex_auth_json mode
+    // would hold a live credential the gateway no longer stands in for.
+    if (kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
+        return failMsg(a, protocol.code.internal, "agent home: cannot remove a stale {s}/auth.json ({s})", .{ agents.codex.config_dir, @errorName(e) });
 
     var env: std.ArrayList([]const u8) = .empty;
     // codex's bundled tools (rg) come first on PATH, as its npm wrapper does.
@@ -462,7 +637,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     if (rung != .full) env.append(a, std.fmt.allocPrint(a, "TMPDIR={s}/tmp", .{inst_dir}) catch "TMPDIR=/tmp") catch {};
 
     // No core dump of a process holding the key in its env.
-    var extra: modules.LaunchExtra = .{ .stdout = .pipe, .stderr = .pipe, .rlimits = &no_core };
+    var extra: modules.LaunchExtra = .{ .stdout = .pipe, .stderr = .pipe, .rlimits = &no_core, .private_net = gw_route != null and gw_in_ns };
     var bin_binds: []images.OpenBind = &.{};
     defer images.closeBinds(bin_binds);
     if (rung == .full) {
@@ -482,9 +657,11 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const oom_base = m.oomBase(name);
     // Full + network allow: the egress proxy listens in the turn's net
     // namespace before the CLI runs (as for a program launch).
-    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = false, .egress = m.wantEgress(rung) };
-    if (pg.egress) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = modules.PreGoCtx.run };
+    // a2-creds: the gateway's listener too (own netns only).
+    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = false, .egress = m.wantEgress(rung), .gateway = gw_route != null and gw_in_ns };
+    if (pg.egress or pg.gateway) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = modules.PreGoCtx.run };
     defer isolation.test_hooks.pre_go = null;
+    defer if (pg.gw_fd >= 0) fsx.closeFd(pg.gw_fd);
     const child = m.launchWith(a, name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, .devnull, extra) catch |e| {
         if (pg.listen_fd >= 0) fsx.closeFd(pg.listen_fd);
         if (pg.refused) |why| return modules.launchFail(H, a, "turn", why, m.launchDiag());
@@ -497,7 +674,32 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             return failMsg(a, protocol.code.internal, "turn: egress proxy: {s}", .{m.launchDiag()});
         };
     }
+    var gw: ?*gateway.Gateway = null;
+    if (gw_route) |route| {
+        const lfd = if (gw_in_ns) pg.gw_fd else host_lfd;
+        if (gw_in_ns) pg.gw_fd = -1 else host_lfd = -1;
+        gw = gateway.Gateway.startOn(m.gpa, lfd, .{
+            .token = token,
+            .anthropic = if (kind == .claude) route else null,
+            .openai = if (kind == .codex) route else null,
+            .global_max = m.cfg.security.egress_max_connections,
+            .extra_paths = m.cfg.agents.@"gateway.extra_paths",
+            .max_tokens_per_day = m.cfg.agents.max_tokens_per_day,
+            .day_base = dayTokens(am, utcDay()),
+            .day = utcDay(),
+            // Unauthenticated connections: a short head deadline and a small
+            // cap of their own (on host loopback any local process can connect).
+            .header_timeout_ms = 5000,
+            .preauth_max = if (gw_in_ns) 16 else 8,
+            .io = m.io,
+        }) catch {
+            if (proxy) |px| px.stop();
+            m.killTransient(child, name);
+            return be.fail(H, protocol.code.internal, "turn: credential gateway: cannot start (out of memory or threads)");
+        };
+    }
     if (g == null and !modules.hasPidNs(child)) {
+        if (gw) |x| x.stop();
         if (proxy) |px| px.stop();
         m.killTransient(child, name);
         return be.fail(H, protocol.code.unsupported, "no instance cgroup and no pid namespace: the daemon could not stop what the agent starts");
@@ -517,7 +719,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     isolation.release(child);
     meta.last_active_ms = loop_mod.wallMs();
 
-    const t = Turn.create(m, name, kind, am, secret, proxy, meta.created_ms, h.exec.pidfd, h.kill_fd) catch {
+    const t = Turn.create(m, name, kind, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, h.kill_fd) catch {
+        if (gw) |x| x.stop();
         if (proxy) |px| px.stop();
         _ = linux.pidfd_send_signal(h.exec.pidfd, .KILL, null, 0);
         if (g) |grp| cgroup.killAll(grp.*) catch {};
@@ -570,10 +773,13 @@ pub const Turn = struct {
     tail_len: usize = 0,
     /// The turn's egress proxy (full rung, network allow); stopped at the end.
     proxy: ?*egress.Proxy = null,
+    /// The turn's credential gateway (a2-creds); stopped at the end, its
+    /// usage added to agent.json.
+    gw: ?*gateway.Gateway = null,
 
     const vtable: be.TurnSink.VTable = .{ .stdout = onStdout, .stderr = onStderr, .finish = onFinish };
 
-    fn create(m: *Modules, name: []const u8, kind: agents.Kind, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, created_ms: i64, pidfd: i32, cg_fd: i32) !*Turn {
+    fn create(m: *Modules, name: []const u8, kind: agents.Kind, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, gw: ?*gateway.Gateway, created_ms: i64, pidfd: i32, cg_fd: i32) !*Turn {
         const t = try m.gpa.create(Turn);
         errdefer m.gpa.destroy(t);
         t.* = .{
@@ -607,10 +813,17 @@ pub const Turn = struct {
                 break :blk out;
             } else null,
             .session = if (am.session) |x| try a.dupe(u8, x) else null,
+            .usage_requests = am.usage_requests,
+            .usage_input_tokens = am.usage_input_tokens,
+            .usage_output_tokens = am.usage_output_tokens,
+            .usage_day = am.usage_day,
+            .usage_day_tokens = am.usage_day_tokens,
         };
         t.parser = try agents.Parser.init(m.gpa, kind, agents.default_max_line);
         errdefer t.parser.deinit();
         try m.turns.map.put(m.gpa, t.name, t);
+        // Owned from here on (stopped by destroy); not on the error paths.
+        t.gw = gw;
         return t;
     }
 
@@ -636,6 +849,7 @@ pub const Turn = struct {
     }
 
     fn destroy(t: *Turn) void {
+        if (t.gw) |g| g.stop();
         if (t.proxy) |px| px.stop();
         if (!t.detached) if (t.m.turns.map.get(t.name)) |cur| if (cur == t) {
             _ = t.m.turns.map.remove(t.name);
@@ -679,6 +893,23 @@ pub const Turn = struct {
             .payload = obj.value(),
             .owner = t.owner,
         });
+    }
+
+    /// `<inst>.agent.usage` with `"source":"gateway"`: this turn's counts
+    /// at the credential gateway plus the instance's totals.
+    fn gatewayUsageObj(a: std.mem.Allocator, u: gateway.Gateway.Snapshot, meta: Meta, max_day: u64) error{OutOfMemory}!protocol.Obj {
+        var o = protocol.Obj.init(a);
+        try o.str(a, "source", "gateway");
+        try o.int(a, "requests", u.requests);
+        try o.int(a, "input_tokens", u.input_tokens);
+        try o.int(a, "output_tokens", u.output_tokens);
+        try o.int(a, "refused", u.refused);
+        try o.int(a, "total_requests", meta.usage_requests);
+        try o.int(a, "total_input_tokens", meta.usage_input_tokens);
+        try o.int(a, "total_output_tokens", meta.usage_output_tokens);
+        try o.int(a, "day_tokens", dayTokens(meta, utcDay()));
+        if (max_day > 0) try o.int(a, "max_tokens_per_day", max_day);
+        return o;
     }
 
     fn usageObj(a: std.mem.Allocator, u: agents.Usage) error{OutOfMemory}!protocol.Obj {
@@ -787,6 +1018,11 @@ pub const Turn = struct {
         // Nothing of the turn outlives it: tool children left behind die
         // (its own cgroup fd, never a lookup by name).
         t.killTree();
+        // The gateway's final counts (every request thread joined).
+        const gu: ?gateway.Gateway.Snapshot = if (t.gw) |g| blk: {
+            t.gw = null;
+            break :blk g.stopWithUsage();
+        } else null;
         const fail = struct {
             fn f(tt: *Turn, aa: std.mem.Allocator, o: *std.ArrayList(be.Event), code: []const u8, msg: []const u8) be.TurnFinish {
                 var ob = protocol.Obj.init(aa);
@@ -799,6 +1035,15 @@ pub const Turn = struct {
         // Same instance (not stopped, not destroyed and respawned)?
         const same = !t.detached and if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
         if (!same) {
+            // Hibernated or stopped (not destroyed): the tokens it spent still count.
+            if (gu) |u| if (u.requests > 0) {
+                const alive = if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
+                if (alive) {
+                    var meta = t.meta;
+                    addUsage(&meta, u);
+                    writeMeta(m, a, t.name, meta) catch {};
+                }
+            };
             m.say("turn on {s}: ended after its instance was stopped or destroyed; nothing saved", .{t.name});
             var ro = protocol.Obj.init(a);
             ro.boolean(a, "ok", false) catch {};
@@ -809,16 +1054,22 @@ pub const Turn = struct {
         // The next turn resumes this session (kept even for a failed turn:
         // the CLI wrote it).
         var persisted = true;
-        if (t.session()) |s| if (t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s)) {
+        const new_session = if (t.session()) |s| t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s) else false;
+        const counted = if (gu) |u| u.requests > 0 else false;
+        var meta = t.meta;
+        if (counted) addUsage(&meta, gu.?);
+        if (new_session or counted) {
             if (m.st.get(t.name)) |_| {
-                var meta = t.meta;
-                meta.session = s;
+                if (new_session) meta.session = t.session();
                 writeMeta(m, a, t.name, meta) catch |e| {
-                    persisted = false;
-                    m.say("turn on {s}: cannot save the session id: {s}", .{ t.name, @errorName(e) });
+                    if (new_session) persisted = false;
+                    m.say("turn on {s}: cannot save agent.json (session, usage): {s}", .{ t.name, @errorName(e) });
                 };
             } else |_| {}
-        };
+        }
+        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| {
+            t.push(a, &out, "usage", uo) catch {};
+        } else |_| {};
         const dur = loop_mod.wallMs() - t.started_ms;
         const tail = std.mem.trim(u8, redact(a, t.tail[0..t.tail_len], t.secret), " \t\r\n");
         const tail_msg = if (tail.len > 0) std.fmt.allocPrint(a, "; stderr: {s}", .{tail}) catch "" else "";
@@ -851,6 +1102,7 @@ pub const Turn = struct {
         o.int(a, "duration_ms", dur) catch {};
         o.int(a, "tool_calls", t.tools) catch {};
         if (t.usage) |u| if (usageObj(a, u)) |uo| o.put(a, "usage", uo.value()) catch {} else |_| {};
+        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
         m.say("turn on {s}: done ok={} in {d} ms", .{ t.name, r.ok, dur });
         return .{ .events = out.items, .result = .{ .ok = o.value() } };
     }
@@ -876,6 +1128,8 @@ pub fn validSession(id: []const u8, secret: []const u8) bool {
 /// tree was not gone within stop_wait_ms (the stop is refused, retried).
 pub fn stopFor(m: *Modules, name: []const u8) bool {
     const t = m.turns.map.get(name) orelse return true;
+    // Its gateway refuses every request from now on (stopped at the end).
+    if (t.gw) |g| g.revoke();
     t.killTree();
     var waited: u32 = 0;
     while (!t.treeGone()) : (waited += 20) {
@@ -919,6 +1173,23 @@ test "checkSpawn" {
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, true) != null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .model = "a\nb" }, false) != null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .tools = &.{"Bash,Edit"} }, false) != null);
+}
+
+test "addUsage: totals and the UTC day counter" {
+    var meta: Meta = .{ .kind = "claude", .usage_day = 10, .usage_day_tokens = 500 };
+    addUsage(&meta, .{ .requests = 2, .input_tokens = 100, .output_tokens = 50, .day = 10, .day_tokens = 150 });
+    try std.testing.expectEqual(@as(u64, 650), meta.usage_day_tokens);
+    try std.testing.expectEqual(@as(u64, 2), meta.usage_requests);
+    // A cut-off request's reservation counts toward the day, not the totals.
+    addUsage(&meta, .{ .day = 10, .day_tokens = 4000 });
+    try std.testing.expectEqual(@as(u64, 4650), meta.usage_day_tokens);
+    try std.testing.expectEqual(@as(u64, 100), meta.usage_input_tokens);
+    addUsage(&meta, .{ .requests = 1, .input_tokens = 1, .output_tokens = 2, .day = 11, .day_tokens = 3 });
+    try std.testing.expectEqual(@as(u64, 3), meta.usage_day_tokens);
+    try std.testing.expectEqual(@as(u64, 11), meta.usage_day);
+    try std.testing.expectEqual(@as(u64, 101), meta.usage_input_tokens);
+    try std.testing.expectEqual(@as(u64, 0), dayTokens(meta, 12));
+    try std.testing.expectEqual(@as(u64, 3), dayTokens(meta, 11));
 }
 
 test "redact" {

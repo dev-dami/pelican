@@ -28,8 +28,12 @@ async function slowText(res, emit, secs) {
   }
 }
 
+// ALWAYS (GET /__set?always=1): ask for the tool on every turn (only the
+// last message counts), not just in a fresh session.
+let ALWAYS = false;
 function hasToolResult(body) {
-  const s = JSON.stringify(body.messages || body.input || []);
+  const arr = body.messages || body.input || [];
+  const s = JSON.stringify(ALWAYS && Array.isArray(arr) ? arr[arr.length - 1] || {} : arr);
   return /tool_result|function_call_output/.test(s);
 }
 
@@ -103,7 +107,9 @@ http.createServer((req, res) => {
   res.on('close', () => { stats.open--; if (!res.writableEnded) stats.aborted++; else { stats.done++; stats.lastEndAt = Date.now(); } });
   req.on('end', async () => {
     log(req.method, req.url, raw.length);
+    if (process.env.URLLOG) { try { fs.appendFileSync(process.env.URLLOG, req.method + ' ' + req.url + '\n'); } catch {} }
     if (req.url.startsWith('/__set?secs=')) { STREAM_SECS = +req.url.split('=')[1]; res.writeHead(200); return res.end('ok'); }
+    if (req.url.startsWith('/__set?always=')) { ALWAYS = req.url.endsWith('=1'); res.writeHead(200); return res.end('ok'); }
     if (req.url === '/__stats') { res.writeHead(200); return res.end(JSON.stringify(stats)); }
     if (req.url.startsWith('/__set?cmd=')) { TOOL_CMD = decodeURIComponent(req.url.slice('/__set?cmd='.length)); res.writeHead(200); return res.end('ok'); }
     if (process.env.REQLOG && req.method === 'POST' && /\/v1\/messages(\?|$)|\/responses(\?|$)/.test(req.url)) {

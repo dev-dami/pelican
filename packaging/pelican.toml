@@ -88,6 +88,15 @@ turn_timeout = "10m"       # a turn running longer is killed (its whole process 
 # API keys: files owned by the daemon user, mode 0600, read at each turn.
 creds.claude_api_key_file = ""
 creds.openai_api_key_file = ""
+creds.claude_oauth_token_file = ""   # instead of the API key (CLAUDE_CODE_OAUTH_TOKEN form)
+creds.codex_auth_json_file = ""      # ChatGPT login: the instance CAN read it (no gateway); off by default
+# Credential gateway: the keys above never enter an instance. Each turn's CLI gets a
+# per-instance placeholder token and talks to 127.0.0.1:3129 in its own netns; the
+# daemon swaps in the real key and forwards over TLS to these upstreams.
+gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
+gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
+gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
+max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
 
 # Actions run a command in an instance when an event arrives. Example:
 # [actions.review]

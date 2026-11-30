@@ -1,0 +1,1648 @@
+//! gateway: the agents' credential gateway (card a2-creds). The real
+//! provider API key never enters an instance. Each agent turn's CLI gets a
+//! random per-instance placeholder token (`mint`) as its API key and a base
+//! URL pointing here: an HTTP listener on 127.0.0.1:3129 inside the turn's
+//! net namespace (the same SCM_RIGHTS helper as the egress proxy). Requests
+//! carrying exactly that token have it swapped for the real key
+//! (`x-api-key` or `Authorization: Bearer`) and are forwarded over TLS (std
+//! tls.Client, system CA bundle) to the configured upstream; the response is
+//! streamed back as it arrives (SSE included, never buffered whole) while
+//! the usage fields are counted (`UsageScan`). Anything else gets 401.
+//!
+//! One request per client connection (`Connection: close` both ways), one
+//! thread per connection, every wait on the stop eventfd with a deadline,
+//! bounded buffers (one heap `Conn` per connection), the same per-instance
+//! and daemon-wide connection caps as the egress proxy. The real key is
+//! never logged or echoed; error bodies never repeat request headers.
+const std = @import("std");
+const linux = std.os.linux;
+const proxy = @import("proxy.zig");
+const dns = @import("dns.zig");
+const IpAddress = std.Io.net.IpAddress;
+const fd_t = linux.fd_t;
+const tls = std.crypto.tls;
+const Certificate = std.crypto.Certificate;
+
+/// Port the gateway listens on inside every turn's net namespace.
+pub const default_port: u16 = 3129;
+/// URL paths the CLIs are pointed at (base URLs below).
+pub const anthropic_prefix = "/anthropic";
+pub const openai_prefix = "/openai/v1";
+
+// ---- placeholder tokens -----------------------------------------------------
+
+pub const token_prefix = "sk-pelican-gw-";
+/// 256 random bits, hex.
+pub const token_len = token_prefix.len + 64;
+pub const Token = [token_len]u8;
+
+/// A fresh random token (getrandom, 256 bits).
+pub fn mint() error{SystemResources}!Token {
+    var raw: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &raw);
+    var off: usize = 0;
+    while (off < raw.len) {
+        const rc = linux.getrandom(raw[off..].ptr, raw.len - off, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => off += rc,
+            .INTR => {},
+            else => return error.SystemResources,
+        }
+    }
+    var t: Token = undefined;
+    @memcpy(t[0..token_prefix.len], token_prefix);
+    const hex = std.fmt.bytesToHex(raw, .lower);
+    @memcpy(t[token_prefix.len..], &hex);
+    return t;
+}
+
+/// Constant-time (for a candidate of the right length) token check.
+pub fn verify(expected: *const Token, got: []const u8) bool {
+    if (got.len != token_len) return false;
+    return std.crypto.timing_safe.eql(Token, expected.*, got[0..token_len].*);
+}
+
+// ---- upstreams ----------------------------------------------------------------
+
+pub const Upstream = struct {
+    tls: bool,
+    /// Host name or IP literal (no brackets).
+    host: []const u8,
+    port: u16,
+    /// Path prefix without a trailing '/' ("" = none).
+    prefix: []const u8,
+};
+
+pub const UpstreamError = error{ BadUpstream, PlainHttpRefused };
+
+/// `https://host[:port][/prefix]`, or `http://` to a loopback host when
+/// `allow_http_loopback` (tests against a local mock). Slices borrow `url`.
+pub fn parseUpstream(url: []const u8, allow_http_loopback: bool) UpstreamError!Upstream {
+    var rest: []const u8 = undefined;
+    var is_tls = true;
+    if (std.mem.startsWith(u8, url, "https://")) {
+        rest = url["https://".len..];
+    } else if (std.mem.startsWith(u8, url, "http://")) {
+        rest = url["http://".len..];
+        is_tls = false;
+    } else return error.BadUpstream;
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const auth = rest[0..slash];
+    var prefix = rest[slash..];
+    while (prefix.len > 0 and prefix[prefix.len - 1] == '/') prefix = prefix[0 .. prefix.len - 1];
+    for (prefix) |c| if (c <= 0x20 or c >= 0x7f or c == '?' or c == '#') return error.BadUpstream;
+    if (auth.len == 0 or std.mem.indexOfScalar(u8, auth, '@') != null) return error.BadUpstream;
+    var host: []const u8 = auth;
+    var port: u16 = if (is_tls) 443 else 80;
+    if (auth[0] == '[') {
+        const close = std.mem.indexOfScalar(u8, auth, ']') orelse return error.BadUpstream;
+        host = auth[1..close];
+        const after = auth[close + 1 ..];
+        if (after.len > 0) {
+            if (after[0] != ':') return error.BadUpstream;
+            port = std.fmt.parseInt(u16, after[1..], 10) catch return error.BadUpstream;
+        }
+        _ = IpAddress.parseIp6(host, 0) catch return error.BadUpstream;
+    } else if (std.mem.lastIndexOfScalar(u8, auth, ':')) |c| {
+        host = auth[0..c];
+        port = std.fmt.parseInt(u16, auth[c + 1 ..], 10) catch return error.BadUpstream;
+    }
+    if (host.len == 0 or host.len > 253 or port == 0) return error.BadUpstream;
+    for (host) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '.', '-', ':' => {},
+        else => return error.BadUpstream,
+    };
+    if (!is_tls and !(allow_http_loopback and isLoopbackHost(host))) return error.PlainHttpRefused;
+    return .{ .tls = is_tls, .host = host, .port = port, .prefix = prefix };
+}
+
+fn isLoopbackHost(h: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(h, "localhost") or std.mem.eql(u8, h, "::1")) return true;
+    const a = IpAddress.parseIp4(h, 0) catch return false;
+    return a.ip4.bytes[0] == 127;
+}
+
+// ---- request head -------------------------------------------------------------
+
+pub const max_head = 16 * 1024;
+pub const max_headers = 100;
+/// Largest real credential carried in a header.
+pub const max_key = 16 * 1024;
+
+pub const Header = struct { name: []const u8, value: []const u8 };
+
+pub const Head = struct {
+    method: []const u8,
+    target: []const u8,
+    headers: []const Header,
+    head_len: usize,
+};
+
+pub const Status = enum(u16) {
+    bad_request = 400,
+    unauthorized = 401,
+    forbidden = 403,
+    not_found = 404,
+    request_timeout = 408,
+    too_large = 431,
+    too_many = 429,
+    not_implemented = 501,
+    bad_gateway = 502,
+    unavailable = 503,
+    gateway_timeout = 504,
+
+    fn reason(s: Status) []const u8 {
+        return switch (s) {
+            .bad_request => "Bad Request",
+            .unauthorized => "Unauthorized",
+            .forbidden => "Forbidden",
+            .not_found => "Not Found",
+            .request_timeout => "Request Timeout",
+            .too_large => "Request Header Fields Too Large",
+            .too_many => "Too Many Requests",
+            .not_implemented => "Not Implemented",
+            .bad_gateway => "Bad Gateway",
+            .unavailable => "Service Unavailable",
+            .gateway_timeout => "Gateway Timeout",
+        };
+    }
+};
+
+pub const ParseResult = union(enum) {
+    ok: Head,
+    incomplete,
+    bad: []const u8,
+};
+
+fn headEnd(buf: []const u8) ?usize {
+    const i = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse return null;
+    return i + 4;
+}
+
+/// Parse an HTTP/1.1 request head; `store` receives the header slices.
+pub fn parseHead(buf: []const u8, store: *[max_headers]Header) ParseResult {
+    const end = headEnd(buf) orelse return .incomplete;
+    var lines = std.mem.splitSequence(u8, buf[0 .. end - 4], "\r\n");
+    const first = lines.next() orelse return .{ .bad = "empty request" };
+    var parts = std.mem.splitScalar(u8, first, ' ');
+    const method = parts.next() orelse return .{ .bad = "bad request line" };
+    const target = parts.next() orelse return .{ .bad = "bad request line" };
+    const version = parts.next() orelse return .{ .bad = "bad request line" };
+    if (parts.next() != null or method.len == 0 or target.len == 0 or target[0] != '/') return .{ .bad = "bad request line" };
+    if (!std.mem.eql(u8, version, "HTTP/1.1") and !std.mem.eql(u8, version, "HTTP/1.0")) return .{ .bad = "only HTTP/1.x" };
+    for (method) |c| if (!std.ascii.isUpper(c)) return .{ .bad = "bad method" };
+    for (target) |c| if (c <= 0x20 or c >= 0x7f) return .{ .bad = "bad request target" };
+    var n: usize = 0;
+    while (lines.next()) |l| {
+        if (n == max_headers) return .{ .bad = "too many header lines" };
+        const colon = std.mem.indexOfScalar(u8, l, ':') orelse return .{ .bad = "bad header line" };
+        const name = l[0..colon];
+        if (name.len == 0) return .{ .bad = "bad header line" };
+        for (name) |c| if (c <= 0x20 or c >= 0x7f or c == '(' or c == ')' or c == ',' or c == '"') return .{ .bad = "bad header name" };
+        const value = std.mem.trim(u8, l[colon + 1 ..], " \t");
+        for (value) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return .{ .bad = "bad header value" };
+        store[n] = .{ .name = name, .value = value };
+        n += 1;
+    }
+    return .{ .ok = .{ .method = method, .target = target, .headers = store[0..n], .head_len = end } };
+}
+
+fn findHeader(hs: []const Header, name: []const u8) ?[]const u8 {
+    for (hs) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+    return null;
+}
+
+fn countHeader(hs: []const Header, name: []const u8) usize {
+    var n: usize = 0;
+    for (hs) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) {
+        n += 1;
+    };
+    return n;
+}
+
+/// The credential the client presented: `x-api-key`, else `Authorization:
+/// Bearer`. Two different ones (or a repeated header) are refused (null).
+pub fn presented(hs: []const Header) ?[]const u8 {
+    if (countHeader(hs, "x-api-key") > 1 or countHeader(hs, "authorization") > 1) return null;
+    const k = findHeader(hs, "x-api-key");
+    const b: ?[]const u8 = if (findHeader(hs, "authorization")) |v| blk: {
+        if (v.len > 7 and std.ascii.eqlIgnoreCase(v[0..7], "bearer ")) break :blk std.mem.trim(u8, v[7..], " ");
+        return null;
+    } else null;
+    if (k != null and b != null and !std.mem.eql(u8, k.?, b.?)) return null;
+    return k orelse b;
+}
+
+pub const Provider = enum { anthropic, openai };
+pub const AuthStyle = enum { x_api_key, bearer };
+
+pub const Route = struct {
+    upstream: Upstream,
+    /// The real credential (owned by the Gateway).
+    key: []const u8,
+    style: AuthStyle,
+};
+
+pub const Framing = union(enum) { none, length: u64, chunked, until_eof };
+
+pub const Rewrite = struct { framing: Framing, expect_continue: bool };
+
+/// Which provider a request path belongs to, and the rest of the path
+/// after the gateway prefix (starts with '/' or '?', or is "").
+pub fn routeOf(target: []const u8) ?struct { provider: Provider, rest: []const u8 } {
+    inline for (.{ .{ Provider.anthropic, anthropic_prefix }, .{ Provider.openai, openai_prefix } }) |p| {
+        if (std.mem.startsWith(u8, target, p[1])) {
+            const rest = target[p[1].len..];
+            if (rest.len == 0 or rest[0] == '/' or rest[0] == '?') return .{ .provider = p[0], .rest = rest };
+        }
+    }
+    return null;
+}
+
+/// Path and query ("" or "?...") of a route's rest.
+pub fn splitQuery(rest: []const u8) struct { path: []const u8, query: []const u8 } {
+    const q = std.mem.indexOfScalar(u8, rest, '?') orelse rest.len;
+    return .{ .path = rest[0..q], .query = rest[q..] };
+}
+
+/// A path matched literally, never normalized: absolute, no empty, "." or
+/// ".." segment, no backslash, no percent-encoded '/', '\', '.' or NUL
+/// (each would let one spelling reach another endpoint upstream).
+pub fn canonicalPath(p: []const u8) bool {
+    if (p.len < 2 or p[0] != '/') return false;
+    if (std.mem.indexOfScalar(u8, p, '\\') != null) return false;
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, p, i, '%')) |at| : (i = at + 1) {
+        if (at + 2 >= p.len) return false;
+        const enc = p[at + 1 .. at + 3];
+        for ([_][]const u8{ "2f", "5c", "2e", "00" }) |bad| if (std.ascii.eqlIgnoreCase(enc, bad)) return false;
+    }
+    var it = std.mem.splitScalar(u8, p[1..], '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+const Allowed = struct { method: []const u8, path: []const u8, one_more: bool = false };
+/// The calls the CLIs make (Claude Code 2.1, codex 0.171: request logs and
+/// the binaries' strings). Paths after the provider prefix.
+const anthropic_calls = [_]Allowed{
+    .{ .method = "POST", .path = "/v1/messages" },
+    .{ .method = "POST", .path = "/v1/messages/count_tokens" },
+    .{ .method = "GET", .path = "/v1/models" },
+    .{ .method = "GET", .path = "/v1/models", .one_more = true },
+};
+const openai_calls = [_]Allowed{
+    .{ .method = "POST", .path = "/responses" },
+    .{ .method = "POST", .path = "/responses/compact" },
+    .{ .method = "GET", .path = "/models" },
+    .{ .method = "GET", .path = "/models", .one_more = true },
+};
+
+/// Whether `method` on the canonical `path` (after the provider prefix) is
+/// a call the gateway forwards: the built-in list, or an operator
+/// `[agents.gateway] extra_paths` entry ("METHOD /anthropic/<path>" or
+/// "METHOD /openai/v1/<path>", exact).
+pub fn allowedCall(provider: Provider, method: []const u8, path: []const u8, extra: []const []const u8) bool {
+    const list: []const Allowed = switch (provider) {
+        .anthropic => &anthropic_calls,
+        .openai => &openai_calls,
+    };
+    for (list) |e| {
+        if (!std.mem.eql(u8, method, e.method)) continue;
+        if (!e.one_more) {
+            if (std.mem.eql(u8, path, e.path)) return true;
+        } else if (path.len > e.path.len + 1 and std.mem.startsWith(u8, path, e.path) and path[e.path.len] == '/' and
+            std.mem.indexOfScalar(u8, path[e.path.len + 1 ..], '/') == null) return true;
+    }
+    const prefix = switch (provider) {
+        .anthropic => anthropic_prefix,
+        .openai => openai_prefix,
+    };
+    for (extra) |x| {
+        const sp = std.mem.indexOfScalar(u8, x, ' ') orelse continue;
+        const xp = x[sp + 1 ..];
+        if (std.mem.eql(u8, x[0..sp], method) and std.mem.startsWith(u8, xp, prefix) and std.mem.eql(u8, xp[prefix.len..], path)) return true;
+    }
+    return false;
+}
+
+/// An `extra_paths` entry: "METHOD /anthropic/<path>" or "METHOD
+/// /openai/v1/<path>", upper-case method, canonical path, no query.
+pub fn validExtraPath(x: []const u8) bool {
+    const sp = std.mem.indexOfScalar(u8, x, ' ') orelse return false;
+    if (sp == 0) return false;
+    for (x[0..sp]) |c| if (!std.ascii.isUpper(c)) return false;
+    const r = routeOf(x[sp + 1 ..]) orelse return false;
+    return std.mem.indexOfScalar(u8, r.rest, '?') == null and canonicalPath(r.rest);
+}
+
+const hop_headers = [_][]const u8{
+    "connection",  "keep-alive", "proxy-connection", "proxy-authorization", "te",                "upgrade",
+    "host",        "x-api-key",  "authorization",    "accept-encoding",     "expect",            "trailer",
+    "content-length", "transfer-encoding",
+};
+
+/// Named in a Connection header (hop-by-hop by nomination).
+fn nominated(name: []const u8, hs: []const Header) bool {
+    for (hs) |h| if (std.ascii.eqlIgnoreCase(h.name, "connection")) {
+        var it = std.mem.splitScalar(u8, h.value, ',');
+        while (it.next()) |t| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " \t"), name)) return true;
+    };
+    return false;
+}
+
+fn isDropped(name: []const u8, hs: []const Header) bool {
+    for (hop_headers) |h| if (std.ascii.eqlIgnoreCase(name, h)) return true;
+    return nominated(name, hs);
+}
+
+/// Content-Length in its only accepted form: 1-19 ASCII digits.
+pub fn parseLength(v: []const u8) ?u64 {
+    if (v.len == 0 or v.len > 19) return null;
+    for (v) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(u64, v, 10) catch null;
+}
+
+pub const RewriteError = error{ WriteFailed, BadFraming, Unsupported };
+
+/// Write the upstream request head: method, upstream prefix + `rest`,
+/// headers minus hop-by-hop (also Connection-nominated), credentials,
+/// Accept-Encoding and the framing headers, plus Host, the real
+/// credential, `Accept-Encoding: identity` (usage is read from the body),
+/// the gateway's own framing (bodies are re-framed) and `Connection: close`.
+pub fn rewriteRequest(w: *std.Io.Writer, head: Head, rest: []const u8, r: Route) RewriteError!Rewrite {
+    const te = findHeader(head.headers, "transfer-encoding");
+    const cl = findHeader(head.headers, "content-length");
+    if (countHeader(head.headers, "transfer-encoding") > 1 or countHeader(head.headers, "content-length") > 1) return error.BadFraming;
+    var framing: Framing = .none;
+    if (te) |v| {
+        if (cl != null) return error.BadFraming;
+        if (!std.ascii.eqlIgnoreCase(v, "chunked")) return error.Unsupported;
+        framing = .chunked;
+    } else if (cl) |v| {
+        framing = .{ .length = parseLength(v) orelse return error.BadFraming };
+    }
+    const path = if (rest.len == 0) "/" else rest;
+    const sep: []const u8 = if (path[0] == '?') "/" else "";
+    try w.print("{s} {s}{s}{s} HTTP/1.1\r\n", .{ head.method, r.upstream.prefix, sep, path });
+    const v6 = std.mem.indexOfScalar(u8, r.upstream.host, ':') != null;
+    const std_port: u16 = if (r.upstream.tls) 443 else 80;
+    if (v6) try w.print("Host: [{s}]", .{r.upstream.host}) else try w.print("Host: {s}", .{r.upstream.host});
+    if (r.upstream.port != std_port) try w.print(":{d}", .{r.upstream.port});
+    try w.writeAll("\r\n");
+    for (head.headers) |h| {
+        if (isDropped(h.name, head.headers)) continue;
+        try w.print("{s}: {s}\r\n", .{ h.name, h.value });
+    }
+    switch (r.style) {
+        .x_api_key => try w.print("x-api-key: {s}\r\n", .{r.key}),
+        .bearer => try w.print("Authorization: Bearer {s}\r\n", .{r.key}),
+    }
+    switch (framing) {
+        .length => |n| try w.print("Content-Length: {d}\r\n", .{n}),
+        .chunked => try w.writeAll("Transfer-Encoding: chunked\r\n"),
+        else => {},
+    }
+    try w.writeAll("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    const expect = if (findHeader(head.headers, "expect")) |e| std.ascii.eqlIgnoreCase(e, "100-continue") else false;
+    return .{ .framing = framing, .expect_continue = expect };
+}
+
+// ---- response head --------------------------------------------------------------
+
+pub const RespHead = struct { status: u16, framing: Framing, head_len: usize };
+
+/// Parse an upstream response head. Refused (null): malformed, repeated or
+/// non-canonical Content-Length, a Transfer-Encoding other than chunked,
+/// or both Transfer-Encoding and Content-Length.
+pub fn parseResponse(buf: []const u8, store: *[max_headers]Header, head_request: bool) ?RespHead {
+    const end = headEnd(buf) orelse return null;
+    var lines = std.mem.splitSequence(u8, buf[0 .. end - 4], "\r\n");
+    const first = lines.next() orelse return null;
+    if (first.len < 12 or !std.mem.startsWith(u8, first, "HTTP/1.") or first[12 - 3 - 1] != ' ') return null;
+    const status = std.fmt.parseInt(u16, first[9..12], 10) catch return null;
+    var n: usize = 0;
+    while (lines.next()) |l| {
+        if (n == max_headers) return null;
+        const colon = std.mem.indexOfScalar(u8, l, ':') orelse return null;
+        store[n] = .{ .name = l[0..colon], .value = std.mem.trim(u8, l[colon + 1 ..], " \t") };
+        n += 1;
+    }
+    const hs = store[0..n];
+    if (countHeader(hs, "transfer-encoding") > 1 or countHeader(hs, "content-length") > 1) return null;
+    const te = findHeader(hs, "transfer-encoding");
+    const cl = findHeader(hs, "content-length");
+    if (te != null and cl != null) return null;
+    var framing: Framing = .until_eof;
+    if (head_request or status == 204 or status == 304 or (status >= 100 and status < 200)) {
+        framing = .none;
+    } else if (te) |v| {
+        if (!std.ascii.eqlIgnoreCase(v, "chunked")) return null;
+        framing = .chunked;
+    } else if (cl) |v| {
+        framing = .{ .length = parseLength(v) orelse return null };
+    }
+    return .{ .status = status, .framing = framing, .head_len = end };
+}
+
+const resp_exact = [_][]const u8{ "content-type", "request-id", "x-request-id", "retry-after", "retry-after-ms", "x-should-retry", "openai-processing-ms", "openai-version", "cache-control" };
+const resp_prefix = [_][]const u8{ "anthropic-ratelimit-", "x-ratelimit-" };
+
+/// Response headers passed to the client (everything else, Set-Cookie
+/// included, is dropped).
+pub fn forwardedResponseHeader(name: []const u8) bool {
+    for (resp_exact) |e| if (std.ascii.eqlIgnoreCase(name, e)) return true;
+    for (resp_prefix) |p| if (name.len > p.len and std.ascii.eqlIgnoreCase(name[0..p.len], p)) return true;
+    return false;
+}
+
+pub const redacted = "[REDACTED]";
+
+fn writeScrubbed(w: *std.Io.Writer, s: []const u8, secret: []const u8) std.Io.Writer.Error!void {
+    var rest = s;
+    if (secret.len > 0) while (std.mem.indexOf(u8, rest, secret)) |i| {
+        try w.writeAll(rest[0..i]);
+        try w.writeAll(redacted);
+        rest = rest[i + secret.len ..];
+    };
+    try w.writeAll(rest);
+}
+
+/// The response head for the client: the status line, the allowlisted
+/// headers (values scrubbed of `secret`), the gateway's own framing
+/// (chunked; the body is re-framed) and `Connection: close`.
+pub fn rewriteResponse(w: *std.Io.Writer, buf: []const u8, rh: RespHead, hs: []const Header, secret: []const u8) std.Io.Writer.Error!void {
+    const first_end = std.mem.indexOf(u8, buf, "\r\n").?;
+    try writeScrubbed(w, buf[0..first_end], secret);
+    try w.writeAll("\r\n");
+    for (hs) |h| {
+        if (!forwardedResponseHeader(h.name)) continue;
+        try w.print("{s}: ", .{h.name});
+        try writeScrubbed(w, h.value, secret);
+        try w.writeAll("\r\n");
+    }
+    if (rh.framing != .none) try w.writeAll("Transfer-Encoding: chunked\r\n");
+    try w.writeAll("Connection: close\r\n\r\n");
+}
+
+// ---- chunked framing --------------------------------------------------------------
+
+/// Incremental `Transfer-Encoding: chunked` decoder (CRLF line ends only;
+/// trailers are consumed and dropped): finds the end of the body and hands
+/// the payload to a sink.
+pub const Dechunk = struct {
+    state: enum { size, ext, size_lf, data, data_cr, data_lf, trailer_start, trailer_line, trailer_lf, final_lf, done } = .size,
+    remaining: u64 = 0,
+    digits: u8 = 0,
+
+    pub const Error = error{BadChunk};
+
+    pub fn done(d: *const Dechunk) bool {
+        return d.state == .done;
+    }
+
+    /// Consume up to the end of the body; returns bytes consumed. `sink`
+    /// has `fn payload(self, []const u8) void`.
+    pub fn feed(d: *Dechunk, in: []const u8, sink: anytype) Error!usize {
+        var i: usize = 0;
+        while (i < in.len and d.state != .done) {
+            const c = in[i];
+            switch (d.state) {
+                .data => {
+                    const take: usize = @intCast(@min(d.remaining, in.len - i));
+                    sink.payload(in[i .. i + take]);
+                    d.remaining -= take;
+                    i += take;
+                    if (d.remaining == 0) d.state = .data_cr;
+                    continue;
+                },
+                .size => {
+                    if (std.fmt.charToDigit(c, 16)) |v| {
+                        if (d.digits == 15) return error.BadChunk;
+                        d.remaining = d.remaining * 16 + v;
+                        d.digits += 1;
+                    } else |_| {
+                        if (d.digits == 0) return error.BadChunk;
+                        switch (c) {
+                            ';' => d.state = .ext,
+                            '\r' => d.state = .size_lf,
+                            else => return error.BadChunk,
+                        }
+                    }
+                },
+                .ext => switch (c) {
+                    '\r' => d.state = .size_lf,
+                    '\n', 0 => return error.BadChunk,
+                    else => {},
+                },
+                .size_lf => if (c == '\n') {
+                    d.state = if (d.remaining == 0) .trailer_start else .data;
+                } else return error.BadChunk,
+                .data_cr => if (c == '\r') {
+                    d.state = .data_lf;
+                } else return error.BadChunk,
+                .data_lf => if (c == '\n') {
+                    d.state = .size;
+                    d.remaining = 0;
+                    d.digits = 0;
+                } else return error.BadChunk,
+                .trailer_start => switch (c) {
+                    '\r' => d.state = .final_lf,
+                    '\n' => return error.BadChunk,
+                    else => d.state = .trailer_line,
+                },
+                .trailer_line => switch (c) {
+                    '\r' => d.state = .trailer_lf,
+                    '\n' => return error.BadChunk,
+                    else => {},
+                },
+                .trailer_lf => if (c == '\n') {
+                    d.state = .trailer_start;
+                } else return error.BadChunk,
+                .final_lf => if (c == '\n') {
+                    d.state = .done;
+                } else return error.BadChunk,
+                .done => unreachable,
+            }
+            i += 1;
+        }
+        return i;
+    }
+};
+
+/// Streaming replacement of `secret` in a byte stream, matching across
+/// chunk boundaries; at most secret.len - 1 bytes are held back.
+pub const Scrub = struct {
+    secret: []const u8,
+    /// Capacity >= secret.len.
+    carry: []u8,
+    carry_len: usize = 0,
+
+    /// `scratch.len >= carry.len + in.len`; `out.emit([]const u8) bool`.
+    pub fn feed(s: *Scrub, scratch: []u8, in: []const u8, out: anytype) bool {
+        if (s.secret.len == 0) return out.emit(in);
+        const win = scratch[0 .. s.carry_len + in.len];
+        @memcpy(win[0..s.carry_len], s.carry[0..s.carry_len]);
+        @memcpy(win[s.carry_len..], in);
+        var start: usize = 0;
+        while (std.mem.indexOfPos(u8, win, start, s.secret)) |p| {
+            if (p > start and !out.emit(win[start..p])) return false;
+            if (!out.emit(redacted)) return false;
+            start = p + s.secret.len;
+        }
+        const keep = @min(s.secret.len - 1, win.len - start);
+        if (win.len - keep > start and !out.emit(win[start .. win.len - keep])) return false;
+        std.mem.copyForwards(u8, s.carry[0..keep], win[win.len - keep ..]);
+        s.carry_len = keep;
+        return true;
+    }
+
+    pub fn finish(s: *Scrub, out: anytype) bool {
+        defer s.carry_len = 0;
+        return s.carry_len == 0 or out.emit(s.carry[0..s.carry_len]);
+    }
+};
+
+// ---- usage metering ---------------------------------------------------------------
+
+/// Best-effort token counts from a response body (JSON or SSE), streamed:
+/// the last `"input_tokens"` / `"output_tokens"` (or `"prompt_tokens"` /
+/// `"completion_tokens"`) number seen as a JSON key. Anthropic streams
+/// input in `message_start` and the cumulative output in `message_delta`;
+/// OpenAI's Responses API sends both in `response.completed`. Escaped
+/// quotes (inside strings) never start a key, so model text cannot forge
+/// a count.
+pub const UsageScan = struct {
+    state: enum { idle, key, colon, num } = .idle,
+    key_buf: [24]u8 = undefined,
+    key_len: u8 = 0,
+    which: enum { input, output, max } = .input,
+    num: u64 = 0,
+    num_digits: u8 = 0,
+    input: u64 = 0,
+    output: u64 = 0,
+    /// A request body's max_tokens / max_output_tokens (budget reservations).
+    max: u64 = 0,
+    max_seen: bool = false,
+
+    pub fn payload(s: *UsageScan, bytes: []const u8) void {
+        for (bytes) |c| s.byte(c);
+    }
+
+    fn byte(s: *UsageScan, c: u8) void {
+        switch (s.state) {
+            .idle => if (c == '"') {
+                s.state = .key;
+                s.key_len = 0;
+            },
+            .key => switch (c) {
+                'a'...'z', '_' => {
+                    if (s.key_len == s.key_buf.len) {
+                        s.state = .idle;
+                        return;
+                    }
+                    s.key_buf[s.key_len] = c;
+                    s.key_len += 1;
+                },
+                '"' => {
+                    const k = s.key_buf[0..s.key_len];
+                    if (std.mem.eql(u8, k, "input_tokens") or std.mem.eql(u8, k, "prompt_tokens")) {
+                        s.which = .input;
+                        s.state = .colon;
+                    } else if (std.mem.eql(u8, k, "output_tokens") or std.mem.eql(u8, k, "completion_tokens")) {
+                        s.which = .output;
+                        s.state = .colon;
+                    } else if (std.mem.eql(u8, k, "max_tokens") or std.mem.eql(u8, k, "max_output_tokens")) {
+                        s.which = .max;
+                        s.state = .colon;
+                    } else {
+                        // Not a key we count: this quote may open the next string.
+                        s.key_len = 0;
+                    }
+                },
+                else => s.state = .idle,
+            },
+            .colon => switch (c) {
+                ' ', '\t' => {},
+                ':' => {
+                    s.state = .num;
+                    s.num = 0;
+                    s.num_digits = 0;
+                },
+                else => s.state = if (c == '"') .key else .idle,
+            },
+            .num => switch (c) {
+                '0'...'9' => {
+                    if (s.num_digits < 18) {
+                        s.num = s.num * 10 + (c - '0');
+                        s.num_digits += 1;
+                    }
+                },
+                ' ', '\t' => if (s.num_digits > 0) s.commit(),
+                else => {
+                    if (s.num_digits > 0) s.commit();
+                    s.state = if (c == '"') .key else .idle;
+                    s.key_len = 0;
+                },
+            },
+        }
+    }
+
+    fn commit(s: *UsageScan) void {
+        switch (s.which) {
+            .input => s.input = s.num,
+            .output => s.output = s.num,
+            .max => {
+                s.max = s.num;
+                s.max_seen = true;
+            },
+        }
+        s.state = .idle;
+    }
+};
+
+// ---- fd-backed std.Io reader / writer (for tls.Client) -------------------------------
+
+const FdIo = struct {
+    fd: fd_t,
+    stop_fd: fd_t,
+    timeout_ms: i32,
+    reader: std.Io.Reader,
+    writer: std.Io.Writer,
+    stopped: bool = false,
+
+    fn init(self: *FdIo, fd: fd_t, stop_fd: fd_t, timeout_ms: i32, rbuf: []u8, wbuf: []u8) void {
+        self.* = .{
+            .fd = fd,
+            .stop_fd = stop_fd,
+            .timeout_ms = timeout_ms,
+            .reader = .{ .vtable = &.{ .stream = stream }, .buffer = rbuf, .seek = 0, .end = 0 },
+            .writer = .{ .vtable = &.{ .drain = drain }, .buffer = wbuf, .end = 0 },
+        };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *FdIo = @alignCast(@fieldParentPtr("reader", r));
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        while (true) {
+            const rc = linux.read(self.fd, dest.ptr, dest.len);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) return error.EndOfStream;
+                    w.advance(rc);
+                    return rc;
+                },
+                .INTR => {},
+                .AGAIN => switch (proxy.waitIo(self.fd, linux.POLL.IN, self.stop_fd, self.timeout_ms)) {
+                    .ready => {},
+                    .stop => {
+                        self.stopped = true;
+                        return error.ReadFailed;
+                    },
+                    else => return error.ReadFailed,
+                },
+                else => return error.ReadFailed,
+            }
+        }
+    }
+
+    fn put(self: *FdIo, d: []const u8) bool {
+        return proxy.writeAllPoll(self.fd, d, self.stop_fd, self.timeout_ms);
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *FdIo = @alignCast(@fieldParentPtr("writer", w));
+        if (!self.put(w.buffer[0..w.end])) return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            if (!self.put(d)) return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            if (!self.put(last)) return error.WriteFailed;
+            n += last.len;
+        }
+        return n;
+    }
+};
+
+// ---- CA bundle (system path, loaded once per daemon) ---------------------------------
+
+var ca_mutex: std.atomic.Mutex = .unlocked;
+var ca_bundle: Certificate.Bundle = .empty;
+var ca_loaded: bool = false;
+var ca_gpa: ?std.mem.Allocator = null;
+var ca_lock: std.Io.RwLock = .init;
+
+fn caLock() void {
+    while (!ca_mutex.tryLock()) {
+        std.atomic.spinLoopHint();
+        _ = linux.syscall0(.sched_yield);
+    }
+}
+
+/// Load the system CA bundle (first found of std's Linux paths) once.
+pub fn loadCa(gpa: std.mem.Allocator, io: std.Io) !void {
+    caLock();
+    defer ca_mutex.unlock();
+    if (ca_loaded) return;
+    ca_bundle.rescan(gpa, io, std.Io.Timestamp.now(io, .real)) catch |e| {
+        ca_bundle.deinit(gpa);
+        ca_bundle = .empty;
+        return e;
+    };
+    if (ca_bundle.map.count() == 0) return error.NoCaCertificates;
+    ca_gpa = gpa;
+    ca_loaded = true;
+}
+
+/// Free the bundle (daemon exit).
+pub fn deinitCa() void {
+    caLock();
+    defer ca_mutex.unlock();
+    if (ca_gpa) |g| ca_bundle.deinit(g);
+    ca_bundle = .empty;
+    ca_loaded = false;
+    ca_gpa = null;
+}
+
+// ---- the gateway -------------------------------------------------------------------
+
+pub const Options = struct {
+    /// The instance's placeholder token (copied).
+    token: Token,
+    anthropic: ?Route = null,
+    openai: ?Route = null,
+    /// Operator additions to the method + path allowlist (copied).
+    extra_paths: []const []const u8 = &.{},
+    max_conns: u16 = 64,
+    /// Connections not yet past the token check, at once (pre-auth cap).
+    preauth_max: u16 = 16,
+    global_max: u32 = 512,
+    /// For the request head, before the token is checked.
+    header_timeout_ms: i32 = 10_000,
+    connect_timeout_ms: i32 = 10_000,
+    /// No byte either way for this long ends the request.
+    idle_timeout_ms: i32 = 10 * 60_000,
+    dns_timeout_ms: u32 = 5000,
+    dns_files: dns.Files = .{},
+    /// 0 = no daily budget. Otherwise each request reserves an estimate
+    /// before its last byte goes upstream and is refused (429) when
+    /// `day_base` + settled + reserved tokens would pass it.
+    max_tokens_per_day: u64 = 0,
+    /// Tokens the instance already spent on UTC day `day` (agent.json).
+    day_base: u64 = 0,
+    /// UTC day of `day_base` (0: today).
+    day: u64 = 0,
+    /// The output part of a reservation when the request body names no
+    /// max_tokens / max_output_tokens (the input part is body bytes / 4).
+    default_reserve: u64 = 4096,
+    /// For the CA bundle lock (TLS upstreams).
+    io: ?std.Io = null,
+};
+
+/// Live gateway connections across every gateway in this process.
+pub var global_live: std.atomic.Value(u32) = .init(0);
+
+pub const Usage = struct {
+    requests: std.atomic.Value(u64) = .init(0),
+    input_tokens: std.atomic.Value(u64) = .init(0),
+    output_tokens: std.atomic.Value(u64) = .init(0),
+    refused: std.atomic.Value(u64) = .init(0),
+};
+
+const stack_size = 512 * 1024;
+const relay_len = 16 * 1024;
+const tls_len = tls.Client.min_buffer_len;
+
+/// Per-connection buffers (heap, one per live connection).
+const Conn = struct {
+    head: [max_head]u8,
+    out: [max_head + max_key + 512]u8,
+    resp: [max_head]u8,
+    relay: [relay_len]u8,
+    sock_in: [tls_len]u8,
+    sock_out: [tls_len]u8,
+    tls_in: [tls_len]u8,
+    tls_out: [tls_len]u8,
+    carry: [max_key]u8,
+    scratch: [max_key + tls_len]u8,
+    hs: [max_headers]Header,
+    rhs: [max_headers]Header,
+    fdio: FdIo,
+    client: tls.Client,
+};
+
+fn spinLock(m: *std.atomic.Mutex) void {
+    while (!m.tryLock()) {
+        std.atomic.spinLoopHint();
+        _ = linux.syscall0(.sched_yield);
+    }
+}
+
+/// Days since the epoch, UTC, now.
+pub fn utcDayNow() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.REALTIME, &ts);
+    return @intCast(@divTrunc(@max(ts.sec, 0), std.time.s_per_day));
+}
+
+/// One request's budget account: the reservation, then what it cost.
+const Acct = struct {
+    est: u64 = 0,
+    reserved: bool = false,
+    input: u64 = 0,
+    output: u64 = 0,
+    status: u16 = 0,
+    /// The whole request went upstream (before that, nothing is charged).
+    sent: bool = false,
+    complete: bool = false,
+};
+
+/// Writes the response body to the client re-framed as chunks, counting
+/// usage and scrubbing the real key on the way.
+const BodyOut = struct {
+    g: *Gateway,
+    cfd: fd_t,
+    scan: *UsageScan,
+    scrub: *Scrub,
+    scratch: []u8,
+    failed: bool = false,
+
+    pub fn payload(o: *BodyOut, b: []const u8) void {
+        if (o.failed or b.len == 0) return;
+        o.scan.payload(b);
+        if (!o.scrub.feed(o.scratch, b, o)) o.failed = true;
+    }
+
+    pub fn emit(o: *BodyOut, b: []const u8) bool {
+        if (b.len == 0) return true;
+        var hb: [24]u8 = undefined;
+        const h = std.fmt.bufPrint(&hb, "{x}\r\n", .{b.len}) catch unreachable;
+        const t = o.g.opts.idle_timeout_ms;
+        return proxy.writeAllPoll(o.cfd, h, o.g.stop_fd, t) and proxy.writeAllPoll(o.cfd, b, o.g.stop_fd, t) and
+            proxy.writeAllPoll(o.cfd, "\r\n", o.g.stop_fd, t);
+    }
+};
+
+pub const Gateway = struct {
+    gpa: std.mem.Allocator,
+    opts: Options,
+    /// Copies of the routes' strings and extra_paths (keys zeroed on stop).
+    arena: std.heap.ArenaAllocator,
+    listen_fd: fd_t,
+    stop_fd: fd_t,
+    acceptor: ?std.Thread = null,
+    slots: []proxy.Slot,
+    /// Each slot's upstream socket (-1: none), under `ufd_lock`, so revoke
+    /// can shut it down without racing its close.
+    ufds: []fd_t,
+    ufd_lock: std.atomic.Mutex = .unlocked,
+    usage: Usage = .{},
+    revoked: std.atomic.Value(bool) = .init(false),
+    preauth: std.atomic.Value(u32) = .init(0),
+    budget_lock: std.atomic.Mutex = .unlocked,
+    day: u64 = 0,
+    day_base: u64 = 0,
+    /// Tokens charged on `day` by this gateway (measured, or the
+    /// reservation when a response carried no usage).
+    day_used: u64 = 0,
+    reserved: u64 = 0,
+
+    pub const Error = error{ OutOfMemory, SystemResources };
+
+    /// Serve on an already listening socket (taken over, even on error).
+    pub fn startOn(gpa: std.mem.Allocator, lfd: fd_t, opts_in: Options) Error!*Gateway {
+        errdefer proxy.closeFd(lfd);
+        const efd_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(efd_rc) != .SUCCESS) return error.SystemResources;
+        const efd: fd_t = @intCast(efd_rc);
+        errdefer proxy.closeFd(efd);
+        const fl = linux.fcntl(lfd, linux.F.GETFL, 0);
+        if (linux.errno(fl) == .SUCCESS) _ = linux.fcntl(lfd, linux.F.SETFL, fl | @as(usize, 1 << @bitOffsetOf(linux.O, "NONBLOCK")));
+        const g = try gpa.create(Gateway);
+        errdefer gpa.destroy(g);
+        g.* = .{ .gpa = gpa, .opts = opts_in, .arena = .init(gpa), .listen_fd = lfd, .stop_fd = efd, .slots = &.{}, .ufds = &.{}, .day = if (opts_in.day == 0) utcDayNow() else opts_in.day, .day_base = opts_in.day_base };
+        errdefer {
+            g.wipeKeys();
+            g.arena.deinit();
+        }
+        const aa = g.arena.allocator();
+        g.opts.anthropic = null;
+        g.opts.openai = null;
+        inline for (.{ "anthropic", "openai" }) |f| {
+            if (@field(opts_in, f)) |r| {
+                var c = r;
+                c.key = try aa.dupe(u8, r.key);
+                c.upstream.host = try aa.dupe(u8, r.upstream.host);
+                c.upstream.prefix = try aa.dupe(u8, r.upstream.prefix);
+                @field(g.opts, f) = c;
+            }
+        }
+        const xs = try aa.alloc([]const u8, opts_in.extra_paths.len);
+        for (opts_in.extra_paths, xs) |s, *d| d.* = try aa.dupe(u8, s);
+        g.opts.extra_paths = xs;
+        g.slots = try gpa.alloc(proxy.Slot, @max(1, opts_in.max_conns));
+        errdefer gpa.free(g.slots);
+        for (g.slots) |*s| s.* = .{};
+        g.ufds = try gpa.alloc(fd_t, g.slots.len);
+        errdefer gpa.free(g.ufds);
+        @memset(g.ufds, -1);
+        g.acceptor = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, acceptLoop, .{g}) catch return error.SystemResources;
+        return g;
+    }
+
+    fn wipeKeys(g: *Gateway) void {
+        inline for (.{ "anthropic", "openai" }) |f| {
+            if (@field(g.opts, f)) |r| std.crypto.secureZero(u8, @constCast(r.key));
+        }
+        std.crypto.secureZero(u8, &g.opts.token);
+    }
+
+    /// Effective at once: every later request is refused, the listener is
+    /// shut down (new connections are refused by the kernel), the stop
+    /// event wakes every wait of every connection thread, and live upstream
+    /// sockets are shut down. `stop` still joins and frees.
+    pub fn revoke(g: *Gateway) void {
+        g.revoked.store(true, .release);
+        _ = linux.shutdown(g.listen_fd, linux.SHUT.RDWR);
+        const one: u64 = 1;
+        _ = linux.write(g.stop_fd, std.mem.asBytes(&one), 8);
+        spinLock(&g.ufd_lock);
+        defer g.ufd_lock.unlock();
+        for (g.ufds) |fd| if (fd >= 0) {
+            _ = linux.shutdown(fd, linux.SHUT.RDWR);
+        };
+    }
+
+    pub fn stop(g: *Gateway) void {
+        _ = g.stopWithUsage();
+    }
+
+    pub const Snapshot = struct {
+        requests: u64 = 0,
+        input_tokens: u64 = 0,
+        output_tokens: u64 = 0,
+        refused: u64 = 0,
+        /// UTC day of `day_tokens` (requests after midnight count on the new day).
+        day: u64 = 0,
+        day_tokens: u64 = 0,
+    };
+
+    /// `revoke`, join every thread, then return the final counts (nothing
+    /// is counted after the snapshot) and free everything, keys wiped.
+    pub fn stopWithUsage(g: *Gateway) Snapshot {
+        g.revoke();
+        if (g.acceptor) |t| t.join();
+        const snap: Snapshot = .{
+            .requests = g.usage.requests.load(.acquire),
+            .input_tokens = g.usage.input_tokens.load(.acquire),
+            .output_tokens = g.usage.output_tokens.load(.acquire),
+            .refused = g.usage.refused.load(.acquire),
+            .day = g.day,
+            .day_tokens = g.day_used,
+        };
+        proxy.closeFd(g.listen_fd);
+        proxy.closeFd(g.stop_fd);
+        g.gpa.free(g.slots);
+        g.gpa.free(g.ufds);
+        g.wipeKeys();
+        g.arena.deinit();
+        g.gpa.destroy(g);
+        return snap;
+    }
+
+    /// Measured tokens so far (input + output).
+    pub fn tokensUsed(g: *Gateway) u64 {
+        return g.usage.input_tokens.load(.acquire) + g.usage.output_tokens.load(.acquire);
+    }
+
+    /// Tokens charged today (settled requests).
+    pub fn dayUsed(g: *Gateway) u64 {
+        spinLock(&g.budget_lock);
+        defer g.budget_lock.unlock();
+        return g.day_used;
+    }
+
+    /// Under budget_lock: a new UTC day starts the day's count again.
+    fn rollover(g: *Gateway) void {
+        const today = utcDayNow();
+        if (today != g.day) {
+            g.day = today;
+            g.day_base = 0;
+            g.day_used = 0;
+        }
+    }
+
+    /// Any budget left right now (checked before connecting).
+    fn budgetOpen(g: *Gateway) bool {
+        if (g.opts.max_tokens_per_day == 0) return true;
+        spinLock(&g.budget_lock);
+        defer g.budget_lock.unlock();
+        g.rollover();
+        return g.day_base + g.day_used + g.reserved < g.opts.max_tokens_per_day;
+    }
+
+    /// Reserve `est` tokens; false = over the day's budget.
+    fn reserve(g: *Gateway, a: *Acct, est: u64) bool {
+        spinLock(&g.budget_lock);
+        defer g.budget_lock.unlock();
+        g.rollover();
+        if (g.opts.max_tokens_per_day > 0 and g.day_base +| g.day_used +| g.reserved +| est > g.opts.max_tokens_per_day) return false;
+        g.reserved += est;
+        a.est = est;
+        a.reserved = true;
+        return true;
+    }
+
+    /// Release the reservation and charge what the request cost. A
+    /// response relayed to its end: the measured usage, else the
+    /// reservation (a 2xx without usage) or nothing (an error without
+    /// usage). Cut off (client gone, upstream gone, revoked): the larger of
+    /// the measured usage and the reservation, since the upstream may keep
+    /// generating what nobody reads.
+    fn settle(g: *Gateway, a: *const Acct) void {
+        if (!a.reserved) return;
+        const measured = a.input +| a.output;
+        const charge = if (!a.sent)
+            0
+        else if (!a.complete)
+            @max(measured, a.est)
+        else if (measured > 0)
+            measured
+        else if (a.status >= 200 and a.status < 300)
+            a.est
+        else
+            0;
+        spinLock(&g.budget_lock);
+        defer g.budget_lock.unlock();
+        g.reserved -|= a.est;
+        g.rollover();
+        g.day_used +|= charge;
+    }
+
+    fn setUfd(g: *Gateway, i: usize, fd: fd_t) void {
+        spinLock(&g.ufd_lock);
+        defer g.ufd_lock.unlock();
+        g.ufds[i] = fd;
+        // Revoked meanwhile: this socket must not outlive it either.
+        if (fd >= 0 and g.revoked.load(.acquire)) _ = linux.shutdown(fd, linux.SHUT.RDWR);
+    }
+
+    fn reap(g: *Gateway) void {
+        for (g.slots) |*s| if (s.thread) |t| if (s.done.load(.acquire)) {
+            t.join();
+            s.thread = null;
+            s.busy.store(false, .release);
+        };
+    }
+
+    fn acceptLoop(g: *Gateway) void {
+        defer {
+            for (g.slots) |*s| if (s.thread) |t| {
+                t.join();
+                s.thread = null;
+                s.busy.store(false, .release);
+            };
+        }
+        while (true) {
+            var pfd = [2]linux.pollfd{
+                .{ .fd = g.listen_fd, .events = linux.POLL.IN, .revents = 0 },
+                .{ .fd = g.stop_fd, .events = linux.POLL.IN, .revents = 0 },
+            };
+            const rc = linux.poll(&pfd, 2, 1000);
+            if (linux.errno(rc) == .INTR) continue;
+            if (linux.errno(rc) != .SUCCESS) return;
+            g.reap();
+            if (pfd[1].revents != 0 or g.revoked.load(.acquire)) return;
+            if (pfd[0].revents & (linux.POLL.ERR | linux.POLL.NVAL | linux.POLL.HUP) != 0) return;
+            if (pfd[0].revents & linux.POLL.IN == 0) continue;
+            const arc = linux.accept4(g.listen_fd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
+            if (linux.errno(arc) != .SUCCESS) {
+                switch (linux.errno(arc)) {
+                    .MFILE, .NFILE, .NOBUFS, .NOMEM => if (proxy.waitStop(g.stop_fd, 100)) return,
+                    .INVAL => return, // shut down by revoke
+                    else => {},
+                }
+                continue;
+            }
+            const cfd: fd_t = @intCast(arc);
+            if (g.preauth.fetchAdd(1, .acq_rel) >= g.opts.preauth_max) {
+                _ = g.preauth.fetchSub(1, .acq_rel);
+                respond(cfd, .unavailable, "too many connections waiting for the token check", false);
+                proxy.closeFd(cfd);
+                continue;
+            }
+            if (global_live.fetchAdd(1, .acq_rel) >= g.opts.global_max) {
+                _ = global_live.fetchSub(1, .acq_rel);
+                _ = g.preauth.fetchSub(1, .acq_rel);
+                respond(cfd, .unavailable, "too many gateway connections on this host (security.egress_max_connections)", false);
+                proxy.closeFd(cfd);
+                continue;
+            }
+            const slot = for (g.slots) |*s| {
+                if (s.thread == null) break s;
+            } else null;
+            if (slot) |s| {
+                s.done.store(false, .release);
+                s.busy.store(true, .release);
+                s.thread = std.Thread.spawn(.{ .stack_size = stack_size }, serve, .{ g, s, cfd }) catch null;
+                if (s.thread != null) continue;
+                s.busy.store(false, .release);
+            }
+            _ = global_live.fetchSub(1, .acq_rel);
+            _ = g.preauth.fetchSub(1, .acq_rel);
+            respond(cfd, .unavailable, "too many concurrent gateway connections for this instance", false);
+            proxy.closeFd(cfd);
+        }
+    }
+
+    fn serve(g: *Gateway, slot: *proxy.Slot, cfd: fd_t) void {
+        defer slot.done.store(true, .release);
+        defer _ = global_live.fetchSub(1, .acq_rel);
+        defer proxy.closeFd(cfd);
+        var authed = false;
+        defer if (!authed) {
+            _ = g.preauth.fetchSub(1, .acq_rel);
+        };
+        const c = g.gpa.create(Conn) catch return respond(cfd, .unavailable, "out of memory", false);
+        defer {
+            // Cleartext copies of the rewritten head (real key): the head
+            // itself, the TLS plaintext buffer, the plain-http socket buffer.
+            std.crypto.secureZero(u8, &c.out);
+            std.crypto.secureZero(u8, &c.tls_out);
+            std.crypto.secureZero(u8, &c.sock_out);
+            g.gpa.destroy(c);
+        }
+        const idx = (@intFromPtr(slot) - @intFromPtr(g.slots.ptr)) / @sizeOf(proxy.Slot);
+        g.handle(c, cfd, idx, &authed);
+    }
+
+    fn refuse(g: *Gateway, cfd: fd_t, s: Status, why: []const u8, openai: bool) void {
+        _ = g.usage.refused.fetchAdd(1, .monotonic);
+        respond(cfd, s, why, openai);
+    }
+
+    fn refuseFmt(g: *Gateway, cfd: fd_t, s: Status, openai: bool, comptime fmt: []const u8, args: anytype) void {
+        var b: [384]u8 = undefined;
+        g.refuse(cfd, s, std.fmt.bufPrint(&b, fmt, args) catch "refused", openai);
+    }
+
+    fn handle(g: *Gateway, c: *Conn, cfd: fd_t, slot_i: usize, authed: *bool) void {
+        // 1. The request head.
+        var n: usize = 0;
+        const deadline = proxy.monoNs() + @as(u64, @intCast(g.opts.header_timeout_ms)) * std.time.ns_per_ms;
+        const head = while (true) {
+            switch (parseHead(c.head[0..n], &c.hs)) {
+                .ok => |h| break h,
+                .bad => |why| return g.refuse(cfd, .bad_request, why, false),
+                .incomplete => {},
+            }
+            if (n == c.head.len) return g.refuse(cfd, .too_large, "request head over 16 KiB", false);
+            const now = proxy.monoNs();
+            if (now >= deadline) return g.refuse(cfd, .request_timeout, "request head not complete in time", false);
+            switch (proxy.waitIo(cfd, linux.POLL.IN, g.stop_fd, proxy.msUntil(now, deadline))) {
+                .ready => {},
+                .timeout => return g.refuse(cfd, .request_timeout, "request head not complete in time", false),
+                .stop, .err => return,
+            }
+            const rc = linux.read(cfd, c.head[n..].ptr, c.head.len - n);
+            if (linux.errno(rc) == .AGAIN or linux.errno(rc) == .INTR) continue;
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+            n += rc;
+        };
+        // 2. Route, token, allowlist, budget.
+        const ro = routeOf(head.target) orelse return g.refuse(cfd, .not_found, "unknown path: use " ++ anthropic_prefix ++ "/... or " ++ openai_prefix ++ "/...", false);
+        const is_oai = ro.provider == .openai;
+        const route = (if (is_oai) g.opts.openai else g.opts.anthropic) orelse
+            return g.refuse(cfd, .not_found, "no credential is configured for this provider", is_oai);
+        if (g.revoked.load(.acquire)) return g.refuse(cfd, .unauthorized, "the instance's gateway token was revoked", is_oai);
+        const got = presented(head.headers) orelse return g.refuse(cfd, .unauthorized, "missing or invalid gateway token", is_oai);
+        if (!verify(&g.opts.token, got)) return g.refuse(cfd, .unauthorized, "missing or invalid gateway token", is_oai);
+        _ = g.preauth.fetchSub(1, .acq_rel);
+        authed.* = true;
+        const pq = splitQuery(ro.rest);
+        if (!canonicalPath(pq.path))
+            return g.refuse(cfd, .forbidden, "non-canonical request path (empty, '.' or '..' segments, backslashes and percent-encoded '/', '\\\\', '.' are refused)", is_oai);
+        if (!allowedCall(ro.provider, head.method, pq.path, g.opts.extra_paths))
+            return g.refuseFmt(cfd, .forbidden, is_oai, "{s} {s}{s} is not an API call this gateway forwards (operators can add it to [agents.gateway] extra_paths)", .{ head.method, if (is_oai) openai_prefix else anthropic_prefix, pq.path });
+        if (!g.budgetOpen())
+            return g.refuse(cfd, .too_many, "the instance's daily token budget ([agents] max_tokens_per_day) is used up; it resets at 00:00 UTC", is_oai);
+        var ow: std.Io.Writer = .fixed(&c.out);
+        const rw = rewriteRequest(&ow, head, ro.rest, route) catch |e| return switch (e) {
+            error.Unsupported => g.refuse(cfd, .not_implemented, "only Transfer-Encoding: chunked is supported", is_oai),
+            error.BadFraming => g.refuse(cfd, .bad_request, "conflicting, repeated or non-canonical Content-Length / Transfer-Encoding", is_oai),
+            error.WriteFailed => g.refuse(cfd, .too_large, "request head too large", is_oai),
+        };
+        if (rw.expect_continue) {
+            if (!proxy.writeAllPoll(cfd, "HTTP/1.1 100 Continue\r\n\r\n", g.stop_fd, g.opts.idle_timeout_ms)) return;
+        }
+        // The whole body came with the head (the usual case): reserve before
+        // connecting at all.
+        var acct: Acct = .{};
+        defer g.settle(&acct);
+        const pre = c.head[head.head_len..n];
+        switch (rw.framing) {
+            .none, .length => {
+                const len: u64 = if (rw.framing == .length) rw.framing.length else 0;
+                if (pre.len >= len) {
+                    var rs: UsageScan = .{};
+                    rs.payload(pre[0..@intCast(len)]);
+                    if (!g.reserveFor(&acct, len, &rs))
+                        return g.refuse(cfd, .too_many, "the instance's daily token budget ([agents] max_tokens_per_day) would be passed by this request; it resets at 00:00 UTC", is_oai);
+                }
+            },
+            else => {},
+        }
+        // 3. Upstream connection (+ TLS).
+        const ufd = g.connectUpstream(route.upstream) catch |e| return switch (e) {
+            error.Stopped => {},
+            error.Timeout => g.refuse(cfd, .gateway_timeout, "upstream connect or name resolution timed out", is_oai),
+            error.Failed => g.refuse(cfd, .bad_gateway, "cannot connect to the upstream API", is_oai),
+            error.NotLoopback => g.refuse(cfd, .bad_gateway, "plain-http upstream resolved to a non-loopback address; refused", is_oai),
+        };
+        defer proxy.closeFd(ufd);
+        g.setUfd(slot_i, ufd);
+        defer g.setUfd(slot_i, -1);
+        c.fdio.init(ufd, g.stop_fd, g.opts.idle_timeout_ms, &c.sock_in, &c.sock_out);
+        var up_r: *std.Io.Reader = &c.fdio.reader;
+        var up_w: *std.Io.Writer = &c.fdio.writer;
+        const use_tls = route.upstream.tls;
+        if (use_tls) {
+            const io = g.opts.io orelse return g.refuse(cfd, .bad_gateway, "TLS upstream without a CA bundle", is_oai);
+            if (!ca_loaded) return g.refuse(cfd, .bad_gateway, "TLS upstream without a CA bundle", is_oai);
+            var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
+            fillEntropy(&entropy);
+            c.client = tls.Client.init(&c.fdio.reader, &c.fdio.writer, .{
+                .host = .{ .explicit = route.upstream.host },
+                .ca = .{ .bundle = .{ .gpa = ca_gpa.?, .io = io, .lock = &ca_lock, .bundle = &ca_bundle } },
+                .read_buffer = &c.tls_in,
+                .write_buffer = &c.tls_out,
+                .entropy = &entropy,
+                .realtime_now = std.Io.Timestamp.now(io, .real),
+                // Response bodies are framed by Content-Length / chunked.
+                .allow_truncation_attacks = true,
+            }) catch |e| {
+                if (c.fdio.stopped) return;
+                return g.refuseFmt(cfd, .bad_gateway, is_oai, "TLS handshake with the upstream failed ({s})", .{@errorName(e)});
+            };
+            up_r = &c.client.reader;
+            up_w = &c.client.writer;
+        }
+        // 4. Request: head, then the body re-framed; the budget is reserved
+        // before its last byte leaves (an incomplete request is never run).
+        up_w.writeAll(ow.buffered()) catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
+        std.crypto.secureZero(u8, ow.buffered());
+        if (!g.sendBody(c, cfd, up_w, rw.framing, pre, &acct, is_oai)) return;
+        up_w.flush() catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
+        if (use_tls) c.fdio.writer.flush() catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
+        acct.sent = true;
+        // 5. Response head (interim 1xx skipped).
+        const head_req = std.mem.eql(u8, head.method, "HEAD");
+        const rh = while (true) {
+            const h = g.readRespHead(c, up_r, head_req) orelse {
+                if (c.fdio.stopped) return;
+                return g.refuse(cfd, .bad_gateway, "bad, ambiguous or no response from the upstream API", is_oai);
+            };
+            if (h.rh.status >= 100 and h.rh.status < 200) {
+                if (h.rh.status == 101) return g.refuse(cfd, .bad_gateway, "upstream switched protocols", is_oai);
+                continue;
+            }
+            break h;
+        };
+        acct.status = rh.rh.status;
+        var rw2: std.Io.Writer = .fixed(&c.out);
+        rewriteResponse(&rw2, c.resp[0..rh.rh.head_len], rh.rh, rh.hs, route.key) catch return g.refuse(cfd, .bad_gateway, "upstream response head too large", is_oai);
+        if (!proxy.writeAllPoll(cfd, rw2.buffered(), g.stop_fd, g.opts.idle_timeout_ms)) return;
+        _ = g.usage.requests.fetchAdd(1, .monotonic);
+        // 6. Response body: decoded, metered, scrubbed, re-chunked.
+        var scan: UsageScan = .{};
+        var scrub: Scrub = .{ .secret = route.key, .carry = &c.carry };
+        var out: BodyOut = .{ .g = g, .cfd = cfd, .scan = &scan, .scrub = &scrub, .scratch = &c.scratch };
+        defer {
+            acct.input = scan.input;
+            acct.output = scan.output;
+            _ = g.usage.input_tokens.fetchAdd(scan.input, .monotonic);
+            _ = g.usage.output_tokens.fetchAdd(scan.output, .monotonic);
+        }
+        if (rh.rh.framing == .none) {
+            acct.complete = true;
+            return;
+        }
+        var dc: Dechunk = .{};
+        var left: u64 = switch (rh.rh.framing) {
+            .length => |l| l,
+            else => 0,
+        };
+        while (true) {
+            switch (rh.rh.framing) {
+                .length => if (left == 0) break,
+                .chunked => if (dc.done()) break,
+                else => {},
+            }
+            const avail = up_r.peekGreedy(1) catch |e| {
+                if (e == error.EndOfStream and rh.rh.framing == .until_eof) break;
+                return;
+            };
+            var take = avail.len;
+            switch (rh.rh.framing) {
+                .length => {
+                    take = @intCast(@min(left, avail.len));
+                    out.payload(avail[0..take]);
+                    left -= take;
+                },
+                .chunked => take = dc.feed(avail, &out) catch return,
+                .until_eof => out.payload(avail),
+                .none => unreachable,
+            }
+            if (out.failed) return;
+            up_r.toss(take);
+        }
+        if (!scrub.finish(&out)) return;
+        if (!proxy.writeAllPoll(cfd, "0\r\n\r\n", g.stop_fd, g.opts.idle_timeout_ms)) return;
+        acct.complete = true;
+    }
+
+    /// Reserve for the request: body bytes / 4 (input) plus its
+    /// max_tokens / max_output_tokens, else `default_reserve` (output).
+    fn reserveFor(g: *Gateway, a: *Acct, body_bytes: u64, rs: *const UsageScan) bool {
+        if (a.reserved) return true;
+        const out_est = if (rs.max_seen) rs.max else g.opts.default_reserve;
+        return g.reserve(a, body_bytes / 4 +| out_est);
+    }
+
+    /// Forward the request body (`pre`: bytes read with the head first):
+    /// Content-Length bodies as they are, chunked ones re-chunked without
+    /// trailers. The reservation is made before the last byte (or the
+    /// final chunk) is written, so a refused request never completes.
+    fn sendBody(g: *Gateway, c: *Conn, cfd: fd_t, w: *std.Io.Writer, framing: Framing, pre: []const u8, acct: *Acct, is_oai: bool) bool {
+        const over = "the instance's daily token budget ([agents] max_tokens_per_day) would be passed by this request; it resets at 00:00 UTC";
+        var rs: UsageScan = .{};
+        const Fwd = struct {
+            w: *std.Io.Writer,
+            rs: *UsageScan,
+            bytes: u64 = 0,
+            failed: bool = false,
+            pub fn payload(f: *@This(), b: []const u8) void {
+                if (f.failed or b.len == 0) return;
+                f.rs.payload(b);
+                f.bytes += b.len;
+                f.w.print("{x}\r\n", .{b.len}) catch {
+                    f.failed = true;
+                    return;
+                };
+                f.w.writeAll(b) catch {
+                    f.failed = true;
+                    return;
+                };
+                f.w.writeAll("\r\n") catch {
+                    f.failed = true;
+                };
+            }
+        };
+        var fwd: Fwd = .{ .w = w, .rs = &rs };
+        var dc: Dechunk = .{};
+        var left: u64 = switch (framing) {
+            .length => |l| l,
+            else => 0,
+        };
+        if (framing == .none or (framing == .length and left == 0)) {
+            if (!g.reserveFor(acct, 0, &rs)) {
+                g.refuse(cfd, .too_many, over, is_oai);
+                return false;
+            }
+            return true;
+        }
+        var chunk = pre;
+        while (true) {
+            if (chunk.len > 0) {
+                switch (framing) {
+                    .chunked => {
+                        _ = dc.feed(chunk, &fwd) catch {
+                            g.refuse(cfd, .bad_request, "bad chunked request body (CRLF line ends only)", is_oai);
+                            return false;
+                        };
+                        if (fwd.failed) return false;
+                        if (dc.done()) {
+                            if (!g.reserveFor(acct, fwd.bytes, &rs)) {
+                                g.refuse(cfd, .too_many, over, is_oai);
+                                return false;
+                            }
+                            w.writeAll("0\r\n\r\n") catch return false;
+                            return true;
+                        }
+                    },
+                    .length => {
+                        const take: usize = @intCast(@min(left, chunk.len));
+                        rs.payload(chunk[0..take]);
+                        fwd.bytes += take;
+                        left -= take;
+                        if (left == 0 and !g.reserveFor(acct, fwd.bytes, &rs)) {
+                            g.refuse(cfd, .too_many, over, is_oai);
+                            return false;
+                        }
+                        w.writeAll(chunk[0..take]) catch return false;
+                        if (left == 0) return true;
+                    },
+                    else => unreachable,
+                }
+                chunk = &.{};
+                continue;
+            }
+            switch (proxy.waitIo(cfd, linux.POLL.IN, g.stop_fd, g.opts.idle_timeout_ms)) {
+                .ready => {},
+                .timeout => {
+                    g.refuse(cfd, .request_timeout, "request body not complete in time", is_oai);
+                    return false;
+                },
+                .stop, .err => return false,
+            }
+            const rc = linux.read(cfd, &c.relay, c.relay.len);
+            if (linux.errno(rc) == .AGAIN or linux.errno(rc) == .INTR) continue;
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return false;
+            chunk = c.relay[0..rc];
+        }
+    }
+
+    fn readRespHead(g: *Gateway, c: *Conn, r: *std.Io.Reader, head_req: bool) ?struct { rh: RespHead, hs: []const Header } {
+        _ = g;
+        var hn: usize = 0;
+        while (true) {
+            const avail = r.peekGreedy(1) catch return null;
+            const k = @min(avail.len, c.resp.len - hn);
+            @memcpy(c.resp[hn..][0..k], avail[0..k]);
+            const from = if (hn >= 3) hn - 3 else 0;
+            if (std.mem.indexOf(u8, c.resp[from .. hn + k], "\r\n\r\n")) |i| {
+                const end = from + i + 4;
+                r.toss(end - hn);
+                const rh = parseResponse(c.resp[0..end], &c.rhs, head_req) orelse return null;
+                var nh: usize = 0;
+                var lines = std.mem.splitSequence(u8, c.resp[0 .. end - 4], "\r\n");
+                _ = lines.next();
+                while (lines.next()) |_| nh += 1;
+                return .{ .rh = rh, .hs = c.rhs[0..nh] };
+            }
+            r.toss(k);
+            hn += k;
+            if (hn == c.resp.len) return null;
+        }
+    }
+
+    fn isLoopbackAddr(a: IpAddress) bool {
+        return switch (a) {
+            .ip4 => |x| x.bytes[0] == 127,
+            .ip6 => |x| std.mem.eql(u8, &x.bytes, &([_]u8{0} ** 15 ++ [_]u8{1})),
+        };
+    }
+
+    fn connectUpstream(g: *Gateway, u: Upstream) error{ Stopped, Timeout, Failed, NotLoopback }!fd_t {
+        var addrs: [16]IpAddress = undefined;
+        var got: usize = 0;
+        if (IpAddress.parse(u.host, u.port)) |a| {
+            addrs[0] = a;
+            got = 1;
+        } else |_| {
+            got = dns.resolve(u.host, u.port, g.stop_fd, g.opts.dns_timeout_ms, g.opts.dns_files, &addrs) catch |e| return switch (e) {
+                error.Stopped => error.Stopped,
+                error.Timeout => error.Timeout,
+                else => error.Failed,
+            };
+        }
+        var timed_out = false;
+        var tried = false;
+        for (addrs[0..got]) |a| {
+            // Plain http is allowed to loopback only: checked on the
+            // resolved address, never just the name.
+            if (!u.tls and !isLoopbackAddr(a)) continue;
+            tried = true;
+            switch (proxy.connectTo(a, g.stop_fd, g.opts.connect_timeout_ms)) {
+                .fd => |f| return f,
+                .stop => return error.Stopped,
+                .timeout => timed_out = true,
+                .failed => {},
+            }
+        }
+        if (!tried and got > 0) return error.NotLoopback;
+        return if (timed_out) error.Timeout else error.Failed;
+    }
+};
+
+fn fillEntropy(buf: []u8) void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const rc = linux.getrandom(buf[off..].ptr, buf.len - off, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => off += rc,
+            .INTR => {},
+            // Never happens after boot; a zero-filled tail would only
+            // weaken this one handshake's randomness, so fail loudly.
+            else => @panic("getrandom failed"),
+        }
+    }
+}
+
+/// Best effort: a JSON error in the provider's shape, then the caller
+/// closes. Never echoes request data.
+/// `s` as JSON string content (quotes, backslashes, controls escaped).
+fn jsonStr(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    for (s) |c| switch (c) {
+        '"', '\\' => try w.print("\\{c}", .{c}),
+        0...0x1f, 0x7f => try w.print("\\u{x:0>4}", .{c}),
+        else => try w.writeByte(c),
+    };
+}
+
+fn respond(fd: fd_t, s: Status, why: []const u8, openai: bool) void {
+    var body_buf: [1536]u8 = undefined;
+    var bw: std.Io.Writer = .fixed(&body_buf);
+    if (openai) {
+        const code = switch (s) {
+            .too_many => "insufficient_quota",
+            .unauthorized => "invalid_api_key",
+            .forbidden => "pelican_gateway_forbidden",
+            else => "pelican_gateway",
+        };
+        bw.writeAll("{\"error\":{\"message\":\"pelican gateway: ") catch return;
+        jsonStr(&bw, why) catch return;
+        bw.print("\",\"type\":\"{s}\",\"code\":\"{s}\"}}}}", .{ code, code }) catch return;
+    } else {
+        const typ = switch (s) {
+            .unauthorized => "authentication_error",
+            .forbidden => "permission_error",
+            .too_many => "rate_limit_error",
+            .not_found => "not_found_error",
+            .bad_request, .too_large, .not_implemented => "invalid_request_error",
+            else => "api_error",
+        };
+        bw.print("{{\"type\":\"error\",\"error\":{{\"type\":\"{s}\",\"message\":\"pelican gateway: ", .{typ}) catch return;
+        jsonStr(&bw, why) catch return;
+        bw.writeAll("\"}}") catch return;
+    }
+    var buf: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    w.print("HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nx-should-retry: false\r\nConnection: close\r\n\r\n{s}", .{ @intFromEnum(s), s.reason(), bw.buffered().len, bw.buffered() }) catch return;
+    _ = linux.sendto(fd, w.buffered().ptr, w.buffered().len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+}
+
+/// A listening socket on 127.0.0.1, ephemeral port, in the daemon's own
+/// net namespace (instances that share the host network). Returns fd+port.
+pub fn listenHostLoopback() error{ListenFailed}!struct { fd: fd_t, port: u16 } {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.ListenFailed;
+    const fd: fd_t = @intCast(rc);
+    errdefer proxy.closeFd(fd);
+    var sa: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    if (linux.errno(linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.ListenFailed;
+    if (linux.errno(linux.listen(fd, 128)) != .SUCCESS) return error.ListenFailed;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    if (linux.errno(linux.getsockname(fd, @ptrCast(&sa), &len)) != .SUCCESS) return error.ListenFailed;
+    return .{ .fd = fd, .port = std.mem.bigToNative(u16, sa.port) };
+}
+
+test {
+    _ = @import("gateway_test.zig");
+}

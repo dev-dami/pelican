@@ -222,6 +222,9 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     try f.bad("[security]\nuid_range = \"10:65536\"\n", 2, "security.uid_range must be");
     try f.bad("[security]\nuid_range = \"100000:1\"\n", 2, "security.uid_range must be");
     try f.bad("[security]\nuid_range = \"4294967000:1000\"\n", 2, "security.uid_range must be");
+    try f.bad("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/../x\"]\n", 2, "agents.gateway.extra_paths");
+    try f.bad("[agents.gateway]\nextra_paths = [\"post /openai/v1/files\"]\n", 2, "upper-case method");
+    _ = try f.ok("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/messages/batches\", \"GET /openai/v1/files\"]\n");
     try t.expectEqualStrings("100000:65536", (try f.ok("[security]\nuid_range = \"100000:65536\"\n")).security.uid_range);
     try f.bad("[security]\nsandbox_user = \"Root!\"\n", 2, "sandbox_user");
     try f.bad("[security]\nsocket_group = \"\"\n", 2, "leave the key out");
