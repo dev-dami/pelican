@@ -85,7 +85,44 @@ pub const Inst = struct {
     frozen: bool = false,
     /// It was evicted for storage (no cgroup to freeze).
     evicted: bool = false,
+    /// Write watch (soft, with a cgroup): the cgroup's write counter
+    /// (`writeCounter`) when the last scan started, and when to look next.
+    w_mark: u64 = 0,
+    w_set: bool = false,
+    watch_next_ms: i64 = 0,
 };
+
+/// Bytes the cgroup has written (recursive): io.stat wbytes summed over
+/// devices plus memory.stat file_dirty (page-cache writes not written back
+/// yet, which io.stat does not see). Deleting a dirty file lowers it, so
+/// callers take deltas with saturation. Overwrites count; that only makes
+/// a rescan come early.
+pub fn writeCounter(io_stat: []const u8, mem_stat: []const u8) u64 {
+    var w: u64 = 0;
+    var lines = std.mem.tokenizeScalar(u8, io_stat, '\n');
+    while (lines.next()) |line| {
+        var f = std.mem.tokenizeScalar(u8, line, ' ');
+        while (f.next()) |kv| if (std.mem.startsWith(u8, kv, "wbytes=")) {
+            w +|= std.fmt.parseInt(u64, kv["wbytes=".len..], 10) catch 0;
+        };
+    }
+    var ml = std.mem.tokenizeScalar(u8, mem_stat, '\n');
+    while (ml.next()) |line| if (std.mem.startsWith(u8, line, "file_dirty ")) {
+        w +|= std.fmt.parseInt(u64, std.mem.trim(u8, line["file_dirty ".len..], " "), 10) catch 0;
+        break;
+    };
+    return w;
+}
+
+/// Write watch verdict for a soft instance: has it written enough since
+/// its last scan (`delta`) to need a rescan now? Past a quarter of what is
+/// left under the limit (at least 1 MiB of writes, so a quiet instance near
+/// its limit is not rescanned for every log line).
+pub fn watchWantsScan(used: u64, limit: u64, delta: u64) bool {
+    if (limit == 0 or delta == 0) return false;
+    const head = limit -| used;
+    return delta >= @max(head / 4, @min(@as(u64, 1 << 20), head));
+}
 
 /// Must the instance be stopped and refused? Hard mode lets an instance at
 /// its own cap run (the kernel refuses growth, it can delete files).
@@ -758,6 +795,24 @@ test "scan: blocks not sizes, hard link once (across trees), symlink not followe
     try testing.expect(s.bytes >= 64 * 1024 and s.bytes < 2 * 64 * 1024);
     // a, b, data, 50 empty files, sparse, sym (link counted once).
     try testing.expectEqual(@as(u64, 55), s.inodes);
+}
+
+test "jf2-quota: write watch counter and rescan trigger" {
+    const io_stat = "8:0 rbytes=10 wbytes=1000 rios=1 wios=2 dbytes=0 dios=0\n253:1 rbytes=0 wbytes=24 rios=0 wios=1\n";
+    const mem_stat = "anon 4096\nfile 8192\nfile_dirty 300\nfile_writeback 50\n";
+    try testing.expectEqual(@as(u64, 1324), writeCounter(io_stat, mem_stat));
+    try testing.expectEqual(@as(u64, 0), writeCounter("", ""));
+    const M: u64 = 1 << 20;
+    // 64 MiB limit, 8 MiB used: headroom 56 MiB, trigger at 14 MiB written.
+    try testing.expect(!watchWantsScan(8 * M, 64 * M, 13 * M));
+    try testing.expect(watchWantsScan(8 * M, 64 * M, 14 * M));
+    // Near the limit: at least 1 MiB of writes, or all that is left.
+    try testing.expect(!watchWantsScan(62 * M, 64 * M, M / 2));
+    try testing.expect(watchWantsScan(62 * M, 64 * M, M));
+    try testing.expect(watchWantsScan(64 * M - 100, 64 * M, 100));
+    try testing.expect(watchWantsScan(70 * M, 64 * M, 1));
+    try testing.expect(!watchWantsScan(0, 0, 1 << 40)); // unlimited
+    try testing.expect(!watchWantsScan(0, 64 * M, 0));
 }
 
 test "jf2-quota: the agent home, light tmp and overlay work dir count; daemon files do not" {

@@ -18,7 +18,9 @@
 const std = @import("std");
 const config = @import("../config/root.zig");
 
-pub const Kind = enum { failed, pending, unenforced };
+/// `notice`: only in drift.json (doctor), never in a reload's outcome: a
+/// per-instance state the operator should act on (a legacy shared uid).
+pub const Kind = enum { failed, pending, unenforced, notice };
 
 pub const Item = struct {
     /// Config key, e.g. "host.cpu".
@@ -38,6 +40,7 @@ pub fn outcome(items: []const Item) Outcome {
         .failed => return .failed,
         .unenforced => if (it.changed) return .failed,
         .pending => pend = true,
+        .notice => {},
     };
     return if (pend) .pending else .ok;
 }
@@ -70,14 +73,30 @@ pub const launch_keys = [_][]const u8{
     // storage module (storage.zig) applies them to every instance on reload.
 };
 
+/// Hashes of the launch-time values (index = `launch_keys`).
+pub const LaunchHashes = [launch_keys.len]u64;
+
+/// The launch-time values of `c`, recorded with each instance at launch:
+/// it keeps an old value exactly while the current one differs (a change
+/// and its revert cancel out).
+pub fn launchHashes(c: *const config.Config) LaunchHashes {
+    var h: LaunchHashes = undefined;
+    inline for (launch_keys, 0..) |k, i| h[i] = keyHash(c, k);
+    return h;
+}
+
 /// Hashes of the restart-only values at startup (captured before the first
 /// reload swaps the config).
 pub const Boot = struct {
     captured: bool = false,
     h: [restart_keys.len]u64 = @splat(0),
+    /// Launch-time values at startup: what instances re-adopted from an
+    /// earlier daemon are assumed to run with (their own launch values are
+    /// not on record).
+    launch: LaunchHashes = @splat(0),
 
     pub fn of(c: *const config.Config) Boot {
-        var b: Boot = .{ .captured = true };
+        var b: Boot = .{ .captured = true, .launch = launchHashes(c) };
         inline for (restart_keys, 0..) |k, i| b.h[i] = keyHash(c, k);
         return b;
     }

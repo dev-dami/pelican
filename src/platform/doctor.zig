@@ -415,7 +415,7 @@ fn driftChecks(arena: std.mem.Allocator, checks: []const Check, text: []const u8
     var l: std.ArrayList(Check) = .empty;
     try l.appendSlice(arena, checks);
     for (doc.items) |it| try l.append(arena, .{
-        .name = if (std.mem.eql(u8, it.kind, "pending")) "pending" else "not live",
+        .name = if (std.mem.eql(u8, it.kind, "pending")) "pending" else if (std.mem.eql(u8, it.kind, "notice")) "instance" else "not live",
         .status = .warn,
         .detail = try std.fmt.allocPrint(arena, "{s}: {s}", .{ it.key, it.reason }),
         .hint = "reported by the running daemon (pelican status lists the same)",

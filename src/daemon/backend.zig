@@ -357,6 +357,15 @@ pub const Backend = struct {
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
+        /// A light check run between ticks (storage write watch); returns
+        /// the ms until it wants to run again (clamped 10..1000 by the
+        /// server). Optional: null = none.
+        fast_tick: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) i64 = null,
+        /// Why execs on `name` must end now (the instance was frozen or
+        /// evicted for storage); null = they run on. The server kills the
+        /// exec, stops waiting on its pipes and answers with this message.
+        /// Optional: null = never.
+        exec_stop: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) ?[]const u8 = null,
     };
 
     pub fn flush(b: Backend) ?FlushState {
