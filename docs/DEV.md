@@ -65,11 +65,11 @@ One future worker per directory. A worker edits only its own directory.
 | `src/actions/` | `[actions]` matching to run plans | |
 | `src/governor/` | memory policy decisions | |
 | `src/protocol/` | JSON-lines wire types, `version`, encode/decode | |
-| `src/daemon/` | daemon wiring, socket server, request handling | `daemon` |
-| `src/client/` | socket client, argv to params | spawn exec read write emit await checkpoint hibernate resume destroy list status, `config reload` |
+| `src/daemon/` | daemon wiring, socket server, request handling; `turn.zig`: agent turns | `daemon` |
+| `src/client/` | socket client, argv to params | spawn exec turn read write emit await checkpoint hibernate resume destroy list status, `config reload` |
 | `src/extensions/` | extension host (portable, declarative) | |
 | `src/images/` | rootfs layers | `image` |
-| `src/agents/` | per-turn argv/env/home files for Claude Code and Codex, bounded stdout parser (pure: no spawning) | (none yet; a2-turn wires it) |
+| `src/agents/` | per-turn argv/env/home files for Claude Code and Codex, bounded stdout parser (pure: no spawning) | `turn` (via src/daemon/turn.zig) |
 | `src/cli/` | usage, version, flag parsing | `version`, `help` |
 
 Integrator only: `build.zig`, `build.zig.zon`, `src/main.zig`, `src/ctx.zig`, `tests/e2e/run.sh`, this file.
