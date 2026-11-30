@@ -510,7 +510,7 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight" } },
         .read => .{ .valued = &.{ "offset", "length" } },
         .write => .{ .booleans = &.{"append"} },
-        .emit => .{ .valued = &.{"source"} },
+        .emit => .{},
         .await => .{ .valued = &.{ "timeout", "count" }, .booleans = &.{"json"} },
         .list, .status => .{ .booleans = &.{"json"} },
         else => .{},
@@ -574,7 +574,6 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.pos.items.len < 1 or p.pos.items.len > 2) return error.BadArgs;
             if (!protocol.validTopic(p.pos.items[0], false)) return error.BadArgs;
             try o.str(a, "topic", p.pos.items[0]);
-            if (p.get("source")) |v| try o.str(a, "source", v);
             if (p.pos.items.len == 2) {
                 const v = std.json.parseFromSliceLeaky(std.json.Value, a, p.pos.items[1], .{}) catch return error.BadArgs;
                 try o.put(a, "payload", v);
@@ -894,6 +893,14 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             return 0;
         }
     }
+    // The daemon assigns an event's source; a client-chosen one was ignored.
+    if (method == .emit) for (args) |x| {
+        if (std.mem.eql(u8, x, "--")) break;
+        if (std.mem.eql(u8, x, "--source") or std.mem.startsWith(u8, x, "--source=")) {
+            try ctx.err.print("pelican emit: --source is not accepted: the daemon records the source itself (uid:<n> of the caller)\n", .{});
+            return 64;
+        }
+    };
     // emit TOPIC @file: payload from a file.
     var eff_args = args;
     if (method == .emit and args.len >= 2 and args[1].len > 1 and args[1][0] == '@') {
@@ -1171,6 +1178,26 @@ test "jf-judge: start advice follows the installed unit; group standing uses the
     try testing.expectEqual(GroupStanding.in_session, groupStanding(990, 1000, &.{ 4, 990 }, false));
     try testing.expectEqual(GroupStanding.listed_not_in_session, groupStanding(990, 1000, &.{4}, true));
     try testing.expectEqual(GroupStanding.not_member, groupStanding(990, 1000, &.{4}, false));
+}
+
+test "jf-judge: emit --source is refused with a clear message" {
+    var ob: [512]u8 = undefined;
+    var eb: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var err: std.Io.Writer = .fixed(&eb);
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("PELICAN_SOCKET", "/tmp/pelican-jf-judge-nonexistent/pelican.sock");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var ctx = @import("../ctx.zig").testing(&out, &err, &env);
+    ctx.arena = ar.allocator();
+    for ([_][]const []const u8{ &.{ "t.x", "--source", "me" }, &.{ "t.x", "--source=me" } }) |args| {
+        err.end = 0;
+        try testing.expectEqual(@as(u8, 64), try cmd(&ctx, .emit, args));
+        try testing.expect(std.mem.indexOf(u8, err.buffered(), "--source is not accepted") != null);
+    }
+    try testing.expectError(error.BadArgs, paramsFromArgs(ar.allocator(), .emit, &.{ "t.x", "--source", "me" }));
 }
 
 test "friendly message when the daemon is not running" {
