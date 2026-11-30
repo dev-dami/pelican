@@ -41,7 +41,15 @@ order; match them by `id`. Reusing an `id` still in flight on the connection
 | Connections | 128, checked before anything is allocated for the new one | `busy` (id 0), connection closed |
 | Accepts per loop turn | 32 (the rest are accepted on the next turn) | - |
 | `hello` after connecting | 5 s | `timeout` (id 0), connection closed |
+| JSON nesting depth of a request line | 32 levels | `bad_params`, line not parsed |
 | Idle connection (no input, no open `await`/`exec`) | 60 s | `timeout` (id 0), connection closed |
+
+Parameter types are strict: each method type-checks only the fields it reads,
+a field with the wrong type or a negative number is `bad_params` (never a
+silent default), and JSON `null` means the field is absent. A `write` whose
+`raw_len` was announced but which is refused before its body starts closes
+the connection, so body bytes are never read as requests. The daemon needs
+`SO_PEERPIDFD` (Linux 6.5+) for peer identity and refuses to start without it.
 
 What stays synchronous on the daemon's single loop: workspace `read`/`write`
 (bounded by `max_data` / `max_raw`, opened `O_NONBLOCK`, regular files only,
@@ -154,8 +162,8 @@ exactly one final response. Events and chunks for that request come before it.
 gets `handshake_required`.
 
 ```
-> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.1.0-dev"}}
-< {"v":1,"id":1,"result":{"server":"pelican 0.1.0-dev","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
+> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.1.0-alpha.1"}}
+< {"v":1,"id":1,"result":{"server":"pelican 0.1.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
 ```
 
 There are two kinds of version mismatch, and in both the daemon answers and
@@ -214,7 +222,7 @@ Sizes are in bytes and durations in milliseconds.
 
 ```
 > {"v":1,"id":3,"method":"status"}
-< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.1.0-dev","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
+< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.1.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
    "mode":"root","rung":"full","budget":6442450944,"used":73400320,"active":1,"total":3,"data_dir":"/var/lib/pelican",
    "degraded":["store: journal unavailable (not implemented); events are not durable"]}}
 ```
