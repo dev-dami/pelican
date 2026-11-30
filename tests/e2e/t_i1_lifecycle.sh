@@ -164,6 +164,19 @@ on = "j1.completed"
 instance = "j2"
 command = ["/bin/sh", "-c", "echo fired > fired"]
 EOF
+if [[ $is_root -eq 1 ]]; then
+  # p (setup): an action-spawned instance with a 48 MiB cap that eats memory
+  # until the OOM killer ends it (root only: rootless without a cgroup has
+  # no memory cap, so this never runs there).
+  cat >>"$PELICAN_CONFIG_DIR/pelican.toml" <<'EOF'
+
+[actions.oomer]
+on = "t.oom"
+instance = "oom1"
+memory_max = "48M"
+command = ["/bin/sh", "-c", "x=aaaaaaaaaaaaaaaa; while :; do x=\"$x$x\"; done"]
+EOF
+fi
 
 # --- b. daemon up --------------------------------------------------------------
 dargs=(daemon --foreground)
@@ -374,16 +387,72 @@ done
 while [[ $((SECONDS - m_t0)) -lt 10 ]]; do sleep 1; done
 lst="$(P list 2>&1)"
 grep -Eq '^busy1[[:space:]].*(running|active|idle)' <<<"$lst" || { m_ok=0; m_why+=" busy-evicted"; }
-# Without an instance cgroup (rootless, no delegation) idle eviction does not
-# fire yet (open item in the i2 report); only the busy half is checked there.
-if grep -q "cgroup: .*not delegated" "$logf"; then
-  diag "no instance cgroup: sleeping-instance eviction not checked"
-else
-  grep -Eq '^nap1[[:space:]].*(evicted|hibernated)' <<<"$lst" || { m_ok=0; m_why+=" nap-not-evicted"; }
-fi
+# Checked on every path, rootless without an instance cgroup included
+# (activity from /proc clock ticks over windows of a few seconds).
+grep -q "cgroup: .*not delegated" "$logf" && diag "no instance cgroup: idle from /proc CPU ticks"
+grep -Eq '^nap1[[:space:]].*(evicted|hibernated)' <<<"$lst" || { m_ok=0; m_why+=" nap-not-evicted"; }
 for x in busy1 nap1; do P destroy "$x" >/dev/null 2>&1 || { m_ok=0; m_why+=" destroy-$x"; }; done
 if [[ $m_ok -eq 1 ]]; then ok "idle_timeout 3s: busy loop survives 10 s, sleeping instance hibernated"
 else notok "idle_timeout 3s: busy loop survives 10 s, sleeping instance hibernated;$m_why"; diag "$lst"; diag "$(grep governor "$logf" | tail -n 6)"; fi
+
+# --- n. an exec started in w1 dies with w1 (no orphan, with or without cgroup) ---
+# Back to the default idle timeout (step m's 3 s would evict w1 and fb1).
+sed -i '/^\[hibernation\]/,$d' "$PELICAN_CONFIG_DIR/pelican.toml"
+n_ok=1 n_why=""
+P config reload >/dev/null 2>&1 || { n_ok=0; n_why+=" reload"; }
+P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume-before"; }
+P exec w1 -- /bin/sh -c "sleep 120; : ${mark}-orph" >/dev/null 2>&1 &
+n_cli=$!
+for _ in $(seq 50); do pgrep -f "${mark}-orph" >/dev/null && break; sleep 0.1; done
+pgrep -f "${mark}-orph" >/dev/null || { n_ok=0; n_why+=" exec-not-running"; }
+P hibernate w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" hibernate"; }
+for _ in $(seq 30); do pgrep -f "${mark}-orph" >/dev/null || break; sleep 0.1; done
+pgrep -f "${mark}-orph" >/dev/null && { n_ok=0; n_why+=" orphan:$(pgrep -f "${mark}-orph" | tr '\n' ,)"; }
+wait "$n_cli" 2>/dev/null
+P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume"; }
+if [[ $n_ok -eq 1 ]]; then ok "exec in w1 is stopped with w1 on hibernate (no orphan)"
+else notok "exec in w1 is stopped with w1 on hibernate;$n_why"; diag "$(tail -n 6 "$logf")"; fi
+
+# --- o. per-instance pids.max 4096 / swap 0; a fork bomb stays inside -------------
+if [[ $is_root -eq 1 ]]; then
+  o_ok=1 o_why=""
+  P spawn fb1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1 || { o_ok=0; o_why+=" spawn"; }
+  fcg="$cg/i-fb1"
+  [[ "$(cat "$fcg/pids.max" 2>/dev/null)" == "4096" ]] || { o_ok=0; o_why+=" pids.max=$(cat "$fcg/pids.max" 2>/dev/null)"; }
+  if [[ -e "$fcg/memory.swap.max" ]]; then
+    [[ "$(cat "$fcg/memory.swap.max")" == "0" ]] || { o_ok=0; o_why+=" swap.max=$(cat "$fcg/memory.swap.max")"; }
+  fi
+  # Bounded bomb: up to 6000 background sleeps, under a client timeout.
+  timeout 60 "$PELICAN" exec fb1 -- /bin/sh -c 'i=0; while [ $i -lt 6000 ]; do sleep 60 & i=$((i+1)); done 2>/dev/null; echo spawned $i' >/dev/null 2>&1
+  cur="$(cat "$fcg/pids.current" 2>/dev/null || echo 0)"
+  hit="$(awk '$1=="max"{print $2}' "$fcg/pids.events" 2>/dev/null)"
+  [[ "$cur" -le 4096 ]] || { o_ok=0; o_why+=" pids.current=$cur"; }
+  [[ "${hit:-0}" -gt 0 ]] || { o_ok=0; o_why+=" limit-never-hit(cur=$cur)"; }
+  P status >/dev/null 2>&1 || { o_ok=0; o_why+=" daemon-unresponsive"; }
+  P destroy fb1 >/dev/null 2>&1 || { o_ok=0; o_why+=" destroy"; }
+  [[ ! -e "$fcg" ]] || { o_ok=0; o_why+=" cgroup-left"; }
+  if [[ $o_ok -eq 1 ]]; then ok "pids.max 4096 and swap 0 per instance; fork bomb capped (current $cur, max hits $hit), daemon fine"
+  else notok "per-instance pids/swap caps and fork bomb;$o_why"; fi
+else
+  ok "skipped: pids/swap caps need an instance cgroup (rootless light: RLIMIT_NPROC is per uid, not per instance)"
+fi
+
+# --- p. OOM kill is reported: <id>.failed with reason "oom" -----------------------
+if [[ $is_root -eq 1 ]]; then
+  # Subscribe first: the await client must be up (and its request in)
+  # before the trigger, however loaded the host is.
+  P await oom1.failed --timeout 25s >"$work/oom.out" 2>&1 &
+  aw=$!
+  for _ in $(seq 50); do pgrep -f "await oom1.failed" >/dev/null && break; sleep 0.1; done
+  sleep 1
+  P emit t.oom >/dev/null 2>&1
+  wait "$aw"; arc=$?
+  if [[ $arc -eq 0 ]] && grep -q '"reason":"oom"' "$work/oom.out"; then ok "OOM-killed instance: oom1.failed with reason oom"
+  else notok "OOM-killed instance: oom1.failed with reason oom"; diag "await rc=$arc: $(cat "$work/oom.out")"; diag "$(grep -E 'oom1|oomer' "$logf" | tail -n 5)"; fi
+  P destroy oom1 >/dev/null 2>&1
+else
+  ok "skipped: OOM reason needs an instance cgroup with a memory cap (rootless light has none)"
+fi
 
 # --- i. destroy removes cgroup and instance dir ----------------------------------
 i_cg_before=0 i_dir_before=0

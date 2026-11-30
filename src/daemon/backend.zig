@@ -51,6 +51,9 @@ pub const InstanceRow = struct {
     /// Isolation the launch asked for but did not get (Child.reduced), as
     /// an actionable warning; empty = none.
     warning: []const u8 = "",
+    /// The instance has a program (spawned with `-- cmd`); false = a
+    /// workspace only.
+    has_program: bool = false,
 };
 
 pub const SpawnSpec = struct {
@@ -80,6 +83,11 @@ pub const ExecHandle = struct {
     /// Reduced isolation of this exec (Child.reduced), reported in the
     /// final result; empty = none. Copied by the server.
     warning: []const u8 = "",
+    /// The instance cgroup (owned dup; -1 = none) and its memory.events
+    /// oom_kill count when the exec started: an exec that ends while the
+    /// count rose was OOM-killed (result reason "oom").
+    oom_fd: i32 = -1,
+    oom_base: u64 = 0,
 };
 
 pub const ReadResult = struct {
@@ -165,6 +173,8 @@ pub const Backend = struct {
         /// Events produced since the last call, allocated in `arena`.
         /// Optional: a null entry means none.
         drain: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const Event = null,
+        /// Whether instance `name` has a program; null = unknown.
+        has_program: ?*const fn (ptr: *anyopaque, name: []const u8) ?bool = null,
     };
 
     pub fn list(b: Backend, a: std.mem.Allocator) Outcome([]const InstanceRow) {

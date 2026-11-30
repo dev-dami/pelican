@@ -152,6 +152,11 @@ const Exec = struct {
     warning: []u8 = &.{},
     /// waitid failed: the exit status is unknown; answered as an error.
     wait_errno: linux.E = .SUCCESS,
+    /// ExecHandle.oom_fd / oom_base (owned).
+    oom_fd: i32 = -1,
+    oom_base: u64 = 0,
+    /// memory.max read at the end of an OOM-killed exec (null = "max").
+    oom_max: ?u64 = null,
 };
 
 pub const Server = struct {
@@ -266,8 +271,16 @@ pub const Server = struct {
             .listen => self.acceptAll(),
             .signal => self.onSignal(),
             .conn => {
+                const c0 = self.conns.get(id) orelse return;
+                if (r.writable) self.flush(c0);
                 const c = self.conns.get(id) orelse return;
-                if (r.writable) self.flush(c);
+                // A closing conn has no read interest: a hangup now is HUP
+                // or ERR (the peer is gone), reported level-triggered on
+                // every wait. Its pending output cannot be delivered.
+                if (r.hangup and c.closing) {
+                    self.log("client {d}: hung up while closing; dropped", .{c.id});
+                    return self.drop(c);
+                }
                 if (r.readable or r.hangup) self.onReadable(c);
             },
             .exec_out, .exec_err, .exec_pid => {
@@ -480,6 +493,7 @@ pub const Server = struct {
             self.sendError(c, id, protocol.code.timeout, "request line or raw body not completed in time; closing");
             c.partial_since = 0;
             c.closing = true;
+            self.syncInterest(c);
         }
     }
 
@@ -524,6 +538,8 @@ pub const Server = struct {
                 self.sendError(c, 0, protocol.code.timeout, "connection idle too long; closing");
             }
             c.closing = true;
+            // Drop read interest now (level-triggered EOF would spin).
+            self.syncInterest(c);
         }
     }
 
@@ -866,6 +882,7 @@ pub const Server = struct {
                         var o = Obj.init(a);
                         try o.str(a, "name", name);
                         try o.str(a, "state", state);
+                        if (op == .@"resume") if (self.backend.vt.has_program) |f| if (f(self.backend.ptr, name)) |hp| try o.boolean(a, "has_program", hp);
                         self.sendResult(c, req.id, o.value());
                     },
                 }
@@ -1068,9 +1085,10 @@ pub const Server = struct {
             killReapClose(h);
             return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
         };
-        e.* = .{ .id = self.newId(), .conn_id = c.id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd };
+        e.* = .{ .id = self.newId(), .conn_id = c.id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd, .oom_fd = h.oom_fd, .oom_base = h.oom_base };
         if (h.warning.len > 0) e.warning = self.gpa.dupe(u8, h.warning) catch &.{};
         self.execs.append(self.gpa, e) catch {
+            e.oom_fd = -1; // killReapClose closes it
             self.destroyExec(e);
             killReapClose(h);
             return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
@@ -1079,6 +1097,7 @@ pub const Server = struct {
             // Roll back: unregister, kill, reap, report.
             _ = self.execs.pop();
             for ([_]i32{ e.out_fd, e.err_fd, e.pidfd }) |fd| if (fd >= 0) self.loop.remove(fd);
+            e.oom_fd = -1; // killReapClose closes it
             self.destroyExec(e);
             killReapClose(h);
             return self.sendError(c, req_id, protocol.code.internal, "cannot watch the process; killed");
@@ -1134,6 +1153,7 @@ pub const Server = struct {
     }
 
     fn destroyExec(self: *Server, e: *Exec) void {
+        closeFd(e.oom_fd);
         self.gpa.free(e.warning);
         self.gpa.destroy(e);
     }
@@ -1206,6 +1226,10 @@ pub const Server = struct {
                     var o = Obj.init(a);
                     o.int(a, "exit_code", e.exit_code) catch {};
                     if (e.signal != 0) o.int(a, "signal", e.signal) catch {};
+                    if (execOom(e)) |why| {
+                        o.str(a, "reason", why) catch {};
+                        if (e.oom_max) |mx| o.int(a, "memory_max", mx) catch {};
+                    }
                     if (e.warning.len > 0) o.str(a, "warning", e.warning) catch {};
                     self.sendResult(conn, e.req_id, o.value());
                 }
@@ -1283,6 +1307,40 @@ fn reapBlocking(pidfd: i32) void {
 }
 
 /// Kill, reap, and close an exec the server could not take on.
+/// OOM attribution of a finished exec, from its instance's memory.events
+/// oom_kill count (baseline taken before the exec started). cgroup v2
+/// does not name the victim pid; with memory.oom.group every task of the
+/// instance is killed with SIGKILL and counted. So: SIGKILL while the
+/// count rose = the exec itself was OOM-killed ("oom"); any other end
+/// while it rose = the instance was, not this exec ("oom (instance)").
+/// Also records memory.max for the result.
+fn execOom(e: *Exec) ?[]const u8 {
+    if (e.oom_fd < 0) return null;
+    var b: [512]u8 = undefined;
+    const t = cgroup.fs.read(e.oom_fd, "memory.events", &b) catch return null;
+    if ((oomKillCount(t) orelse return null) <= e.oom_base) return null;
+    var mb: [64]u8 = undefined;
+    if (cgroup.fs.read(e.oom_fd, "memory.max", &mb)) |mt| {
+        e.oom_max = std.fmt.parseInt(u64, std.mem.trim(u8, mt, " \n"), 10) catch null;
+    } else |_| {}
+    return if (e.signal == @intFromEnum(linux.SIG.KILL)) "oom" else "oom (instance)";
+}
+
+/// `oom_kill N` of a memory.events text.
+pub fn oomKillCount(text: []const u8) ?u64 {
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "oom_kill ")) continue;
+        return std.fmt.parseInt(u64, std.mem.trim(u8, line["oom_kill ".len..], " "), 10) catch null;
+    }
+    return null;
+}
+
+test "oomKillCount reads oom_kill, not oom_group_kill" {
+    try std.testing.expectEqual(@as(?u64, 3), oomKillCount("low 0\nhigh 0\nmax 4\noom 2\noom_kill 3\noom_group_kill 1\n"));
+    try std.testing.expectEqual(@as(?u64, null), oomKillCount("low 0\n"));
+}
+
 fn killReapClose(h: be.ExecHandle) void {
     if (h.pidfd >= 0) {
         _ = linux.pidfd_send_signal(h.pidfd, .KILL, null, 0);
@@ -1291,6 +1349,7 @@ fn killReapClose(h: be.ExecHandle) void {
     closeFd(h.stdout_fd);
     closeFd(h.stderr_fd);
     closeFd(h.pidfd);
+    closeFd(h.oom_fd);
 }
 
 fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
@@ -1302,6 +1361,7 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "memory_max", r.memory_max);
     try o.int(a, "last_active_ms", r.last_active_ms);
     if (r.warning.len > 0) try o.str(a, "warning", r.warning);
+    try o.boolean(a, "has_program", r.has_program);
     return o.value();
 }
 
