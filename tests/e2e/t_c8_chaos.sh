@@ -73,7 +73,17 @@ teardown() {
   fi
   work="" cg="" cg_ours=0
 }
-trap teardown EXIT
+# Root: instance root maps onto security.sandbox_user (the daemon has no env
+# override). run.sh provides a temp user; standalone runs make their own.
+sb_own=""
+if [[ $(id -u) -eq 0 && -z "${PELICAN_TEST_SANDBOX_USER:-}" ]]; then
+  sb_own="ptc8sb$$"; sb_own="${sb_own:0:31}"
+  useradd --system --no-create-home --shell /usr/sbin/nologin "$sb_own" || { echo "Bail out! useradd $sb_own failed"; exit 1; }
+  export PELICAN_TEST_SANDBOX_USER="$sb_own"
+fi
+sbconf() { [[ -n "${PELICAN_TEST_SANDBOX_USER:-}" ]] && printf '[security]\nsandbox_user = "%s"\n' "$PELICAN_TEST_SANDBOX_USER" >>"$PELICAN_CONFIG_DIR/pelican.toml"; return 0; }
+finish() { teardown; if [[ -n "$sb_own" ]]; then pkill -KILL -u "$sb_own" 2>/dev/null; sleep 0.2; userdel "$sb_own" 2>/dev/null || echo "t_c8_chaos: could not delete user $sb_own" >&2; fi; }
+trap finish EXIT
 trap 'exit 143' TERM INT
 
 P() { timeout 30 "$PELICAN" "$@"; }
@@ -87,6 +97,7 @@ setup() {
   mkdir -p "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"
   chmod 700 "$PELICAN_RUN_DIR"
   printf '%s\n' "$2" >"$PELICAN_CONFIG_DIR/pelican.toml"
+  sbconf
   cg="/sys/fs/cgroup/pelican-test-c8chaos-$1-$$"
   [[ -e "$cg" ]] && { echo "Bail out! $cg exists"; exit 1; }
   cg_ours=1
@@ -226,6 +237,7 @@ step_disk() {
 step_restart() {
   setup restart ""
   printf '%s\n' '[host]' 'memory = "640MiB"' '[runtime]' 'max_active_instances = 1' '[instance]' 'memory_default = "128MiB"' 'memory_max = "256MiB"' >"$PELICAN_CONFIG_DIR/pelican.toml"
+  sbconf
   image
   if ! dstart; then notok "restart: daemon up"; diag "$(tail -n 20 "$work/daemon.log")"; return; fi
   local out
