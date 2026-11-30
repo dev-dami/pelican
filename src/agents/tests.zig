@@ -1,0 +1,405 @@
+//! Tests for src/agents. Fixtures in testdata/ are real stdout recorded from
+//! claude 2.1.332 and codex-cli 0.171.0 against the spike-wave mock LLM
+//! (temp HOME, fake keys; see docs/ARCHITECTURE.md "Agents").
+const std = @import("std");
+const agents = @import("root.zig");
+const t = std.testing;
+
+/// Sink that copies every event as a one-line summary into an arena.
+const Rec = struct {
+    arena: std.heap.ArenaAllocator,
+    lines: std.ArrayList([]const u8) = .empty,
+
+    fn init() Rec {
+        return .{ .arena = std.heap.ArenaAllocator.init(t.allocator) };
+    }
+    fn deinit(self: *Rec) void {
+        self.arena.deinit();
+    }
+    pub fn event(self: *Rec, e: agents.Event) !void {
+        const a = self.arena.allocator();
+        const s = switch (e) {
+            .session => |v| try std.fmt.allocPrint(a, "session {s}", .{v}),
+            .text_delta => |v| try std.fmt.allocPrint(a, "delta {s}", .{v}),
+            .text => |v| try std.fmt.allocPrint(a, "text {s}", .{v}),
+            .tool_use => |v| try std.fmt.allocPrint(a, "tool_use {s} {s} {s}", .{ v.id, v.name, v.input }),
+            .tool_result => |v| try std.fmt.allocPrint(a, "tool_result {s} err={} {d}B", .{ v.id, v.is_error, v.output.len }),
+            .usage => |v| try std.fmt.allocPrint(a, "usage in={d} out={d} cr={d} cw={d} cost={?d}", .{ v.input_tokens, v.output_tokens, v.cache_read_tokens, v.cache_write_tokens, v.cost_usd }),
+            .result => |v| try std.fmt.allocPrint(a, "result ok={} {s}", .{ v.ok, v.message }),
+            .notice => |v| try std.fmt.allocPrint(a, "notice {s}", .{v}),
+            .unknown => |v| try std.fmt.allocPrint(a, "unknown {d}B", .{v.len}),
+            .overlong => |v| try std.fmt.allocPrint(a, "overlong {d}", .{v}),
+        };
+        try self.lines.append(a, s);
+    }
+    fn count(self: *const Rec, prefix: []const u8) usize {
+        var n: usize = 0;
+        for (self.lines.items) |l| if (std.mem.startsWith(u8, l, prefix)) {
+            n += 1;
+        };
+        return n;
+    }
+    fn has(self: *const Rec, want: []const u8) bool {
+        for (self.lines.items) |l| if (std.mem.eql(u8, l, want)) return true;
+        return false;
+    }
+};
+
+fn parseAll(kind: agents.Kind, bytes: []const u8, chunk: usize, max_line: usize) !Rec {
+    var rec = Rec.init();
+    errdefer rec.deinit();
+    var p = try agents.Parser.init(t.allocator, kind, max_line);
+    defer p.deinit();
+    var i: usize = 0;
+    while (i < bytes.len) : (i += chunk) try p.feed(bytes[i..@min(bytes.len, i + chunk)], &rec);
+    try p.finish(&rec);
+    return rec;
+}
+
+// ---- argv / env / home files ------------------------------------------------
+
+fn expectArgv(want: []const []const u8, got: []const []const u8) !void {
+    try t.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try t.expectEqualStrings(w, g);
+}
+
+test "claude argv: first turn and resume" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const paths: agents.Paths = .{ .bin = "/opt/claude", .home = "/home/agent" };
+    try expectArgv(&.{
+        "/opt/claude",       "-p",   "--output-format", "stream-json", "--verbose",
+        "--permission-mode", "dontAsk", "--allowedTools", "Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch",
+        "--",                "-fix the tests",
+    }, try agents.argv(a, .{ .kind = .claude, .prompt = "-fix the tests" }, paths));
+    try expectArgv(&.{
+        "/opt/claude",       "-p",      "--output-format",  "stream-json", "--verbose", "--include-partial-messages",
+        "--permission-mode", "dontAsk", "--allowedTools",   "Bash",        "--resume",  "3f7a0f1f-9d06-4a2c-a1e0-46ee61418cfa",
+        "--model",           "sonnet",  "--max-turns",      "8",           "--effort",  "low",
+        "--",                "continue",
+    }, try agents.argv(a, .{
+        .kind = .claude,
+        .prompt = "continue",
+        .session = "3f7a0f1f-9d06-4a2c-a1e0-46ee61418cfa",
+        .model = "sonnet",
+        .allowed_tools = &.{"Bash"},
+        .max_turns = 8,
+        .partial = true,
+        .extra_args = &.{ "--effort", "low" },
+    }, paths));
+    // An empty allowlist passes no --allowedTools (dontAsk then denies every prompting tool).
+    const none = try agents.argv(a, .{ .kind = .claude, .prompt = "x", .allowed_tools = &.{} }, paths);
+    for (none) |s| try t.expect(!std.mem.eql(u8, s, "--allowedTools"));
+    // Never the root-refused bypass flags.
+    for (none) |s| {
+        try t.expect(std.mem.indexOf(u8, s, "dangerously") == null);
+        try t.expect(!std.mem.eql(u8, s, "bypassPermissions"));
+    }
+}
+
+test "codex argv: exec and exec resume" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const paths: agents.Paths = .{ .bin = "/opt/codex", .home = "/home/agent" };
+    try expectArgv(&.{
+        "/opt/codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "--", "look around",
+    }, try agents.argv(a, .{ .kind = .codex, .prompt = "look around", .max_turns = 3, .allowed_tools = &.{"Bash"} }, paths));
+    try expectArgv(&.{
+        "/opt/codex",   "exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check",
+        "-m",           "gpt-5", "-c",    "x=1",    "01a22db4-bbd3-7e61-a243-337582b0bb19",          "--",
+        "-continue",
+    }, try agents.argv(a, .{
+        .kind = .codex,
+        .prompt = "-continue",
+        .session = "01a22db4-bbd3-7e61-a243-337582b0bb19",
+        .model = "gpt-5",
+        .extra_args = &.{ "-c", "x=1" },
+    }, paths));
+}
+
+test "argv rejects bad specs" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: agents.Paths = .{ .bin = "b", .home = "/h" };
+    for ([_]agents.Kind{ .claude, .codex }) |k| {
+        try t.expectError(error.InvalidSpec, agents.argv(a, .{ .kind = k, .prompt = "" }, p));
+        try t.expectError(error.InvalidSpec, agents.argv(a, .{ .kind = k, .prompt = "a\x00b" }, p));
+        try t.expectError(error.InvalidSpec, agents.argv(a, .{ .kind = k, .prompt = "x", .session = "--last" }, p));
+        try t.expectError(error.InvalidSpec, agents.argv(a, .{ .kind = k, .prompt = "x", .session = "" }, p));
+        try t.expectError(error.InvalidSpec, agents.argv(a, .{ .kind = k, .prompt = "x", .extra_args = &.{"a\x00"} }, p));
+    }
+}
+
+fn envGet(vars: []const agents.EnvVar, name: []const u8) ?[]const u8 {
+    for (vars) |v| if (std.mem.eql(u8, v.name, name)) return v.value;
+    return null;
+}
+
+test "env: credentials and quiet flags per CLI" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: agents.Paths = .{ .bin = "b", .home = "/home/ag" };
+    const c = try agents.env(a, .{ .kind = .claude, .prompt = "x", .base_url = "http://127.0.0.1:9" }, p, .{ .api_key = "sk-ant-x" });
+    try t.expectEqualStrings("/home/ag", envGet(c, "HOME").?);
+    try t.expectEqualStrings("/home/ag/.claude", envGet(c, "CLAUDE_CONFIG_DIR").?);
+    try t.expectEqualStrings("sk-ant-x", envGet(c, "ANTHROPIC_API_KEY").?);
+    try t.expectEqualStrings("http://127.0.0.1:9", envGet(c, "ANTHROPIC_BASE_URL").?);
+    try t.expectEqualStrings("1", envGet(c, "DISABLE_AUTOUPDATER").?);
+    try t.expectEqualStrings("1", envGet(c, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").?);
+    try t.expect(envGet(c, "PATH") == null);
+    const o = try agents.env(a, .{ .kind = .claude, .prompt = "x" }, p, .{ .oauth_token = "tok" });
+    try t.expectEqualStrings("tok", envGet(o, "CLAUDE_CODE_OAUTH_TOKEN").?);
+    try t.expect(envGet(o, "ANTHROPIC_API_KEY") == null);
+    try t.expect(envGet(o, "ANTHROPIC_BASE_URL") == null);
+    try t.expectError(error.CredsMismatch, agents.env(a, .{ .kind = .claude, .prompt = "x" }, p, .{ .codex_auth_json = "{}" }));
+
+    const x = try agents.env(a, .{ .kind = .codex, .prompt = "x" }, p, .{ .api_key = "sk-x" });
+    try t.expectEqualStrings("/home/ag/.codex", envGet(x, "CODEX_HOME").?);
+    try t.expectEqualStrings("sk-x", envGet(x, "OPENAI_API_KEY").?);
+    try t.expectError(error.CredsMismatch, agents.env(a, .{ .kind = .codex, .prompt = "x" }, p, .{ .oauth_token = "t" }));
+    const n = try agents.env(a, .{ .kind = .codex, .prompt = "x" }, p, .none);
+    try t.expect(envGet(n, "OPENAI_API_KEY") == null);
+}
+
+test "homeFiles: codex config.toml disables plugins, escapes values, auth.json is secret" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try agents.homeFiles(a, .{ .kind = .codex, .prompt = "x", .base_url = "http://h:1/v1\"\n[x]" }, .{ .api_key = "sk-SECRET" });
+    try t.expectEqual(@as(usize, 1), f.len);
+    try t.expectEqualStrings(".codex/config.toml", f[0].path);
+    try t.expect(!f[0].secret);
+    const toml = f[0].contents;
+    try t.expect(std.mem.indexOf(u8, toml, "[features]\nplugins = false\n") != null);
+    try t.expect(std.mem.indexOf(u8, toml, "model_provider = \"pelican\"\n") != null);
+    try t.expect(std.mem.indexOf(u8, toml, "base_url = \"http://h:1/v1\\\"\\n[x]\"\n") != null);
+    try t.expect(std.mem.indexOf(u8, toml, "env_key = \"OPENAI_API_KEY\"") != null);
+    try t.expect(std.mem.indexOf(u8, toml, "sk-SECRET") == null); // the key stays in env only
+
+    const g = try agents.homeFiles(a, .{ .kind = .codex, .prompt = "x" }, .{ .codex_auth_json = "{\"tokens\":{}}" });
+    try t.expectEqual(@as(usize, 2), g.len);
+    try t.expect(std.mem.indexOf(u8, g[0].contents, "model_provider") == null);
+    try t.expectEqualStrings(".codex/auth.json", g[1].path);
+    try t.expect(g[1].secret);
+    try t.expectError(error.CredsMismatch, agents.homeFiles(a, .{ .kind = .codex, .prompt = "x", .base_url = "http://h" }, .{ .codex_auth_json = "{}" }));
+
+    const c = try agents.homeFiles(a, .{ .kind = .claude, .prompt = "x" }, .{ .api_key = "sk-secret" });
+    try t.expectEqual(@as(usize, 1), c.len);
+    try t.expectEqualStrings(".claude/settings.json", c[0].path);
+    try t.expect(std.mem.indexOf(u8, c[0].contents, "sk-secret") == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, c[0].contents, .{});
+    defer parsed.deinit();
+    try t.expectEqual(@as(i64, 3650), parsed.value.object.get("cleanupPeriodDays").?.integer);
+}
+
+test "plan bundles argv, env and files" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const pl = try agents.plan(arena.allocator(), .{ .kind = .codex, .prompt = "hi", .session = "abc" }, .{ .bin = "/c", .home = "/h" }, .{ .api_key = "k" });
+    try t.expectEqualStrings("resume", pl.argv[2]);
+    try t.expectEqualStrings("k", envGet(pl.env, "OPENAI_API_KEY").?);
+    try t.expectEqual(@as(usize, 1), pl.files.len);
+}
+
+test "tomlString escapes control characters" {
+    const s = try agents.tomlString(t.allocator, "a\x01\x7f\\b");
+    defer t.allocator.free(s);
+    try t.expectEqualStrings("\"a\\u0001\\u007f\\\\b\"", s);
+}
+
+// ---- parser on recorded fixtures ---------------------------------------------
+
+test "claude fixture: turn with a Bash tool call" {
+    var r = try parseAll(.claude, @embedFile("testdata/claude_turn.jsonl"), 1 << 20, agents.default_max_line);
+    defer r.deinit();
+    try t.expectEqualStrings("session 3f7a0f1f-9d06-4a2c-a1e0-46ee61418cfa", r.lines.items[0]);
+    try t.expect(r.has("tool_use toolu_1796063081251 Bash {\"command\":\"ls -la && git status --short 2>&1 | head -5\",\"description\":\"List files\"}"));
+    try t.expectEqual(@as(usize, 1), r.count("tool_result toolu_1796063081251 err=false"));
+    try t.expectEqual(@as(usize, 2), r.count("text Looking at the repository layout"));
+    try t.expect(r.has("usage in=200 out=100 cr=0 cw=0 cost=0.0028"));
+    try t.expectEqualStrings("result ok=true Looking at the repository layout ", r.lines.items[r.lines.items.len - 1]);
+    try t.expectEqual(@as(usize, 0), r.count("unknown"));
+}
+
+test "claude fixture: resume keeps the session id" {
+    var r = try parseAll(.claude, @embedFile("testdata/claude_resume.jsonl"), 1 << 20, agents.default_max_line);
+    defer r.deinit();
+    try t.expectEqualStrings("session 3f7a0f1f-9d06-4a2c-a1e0-46ee61418cfa", r.lines.items[0]);
+    try t.expectEqual(@as(usize, 1), r.count("result ok=true"));
+}
+
+test "claude fixture: partial messages stream text deltas" {
+    var r = try parseAll(.claude, @embedFile("testdata/claude_partial.jsonl"), 1 << 20, agents.default_max_line);
+    defer r.deinit();
+    try t.expect(r.count("delta ") >= 5);
+    try t.expect(r.has("delta Looking "));
+    try t.expectEqual(@as(usize, 1), r.count("tool_use "));
+    try t.expectEqual(@as(usize, 1), r.count("result ok=true"));
+    try t.expectEqual(@as(usize, 0), r.count("unknown"));
+}
+
+test "claude fixture: max turns is an error result" {
+    var r = try parseAll(.claude, @embedFile("testdata/claude_max_turns.jsonl"), 1 << 20, agents.default_max_line);
+    defer r.deinit();
+    try t.expectEqualStrings("result ok=false Reached maximum number of turns (1)", r.lines.items[r.lines.items.len - 1]);
+}
+
+test "claude fixture: auth failure retries are notices, no result" {
+    var r = try parseAll(.claude, @embedFile("testdata/claude_auth_retry.jsonl"), 1 << 20, agents.default_max_line);
+    defer r.deinit();
+    try t.expect(r.has("notice api_retry 1/10: authentication_failed"));
+    try t.expectEqual(@as(usize, 0), r.count("result"));
+}
+
+test "codex fixture: turn with a command" {
+    var r = try parseAll(.codex, @embedFile("testdata/codex_turn.jsonl"), 1 << 20, agents.default_max_line);
+    defer r.deinit();
+    try t.expectEqualStrings("session 01a22db4-bbd3-7e61-a243-337582b0bb19", r.lines.items[0]);
+    try t.expectEqual(@as(usize, 1), r.count("notice Model metadata"));
+    try t.expect(r.has("tool_use item_2 command_execution /usr/bin/bash -lc 'ls -la && git status --short 2>&1 | head -5'"));
+    try t.expectEqual(@as(usize, 1), r.count("tool_result item_2 err=false"));
+    try t.expectEqual(@as(usize, 2), r.count("text Looking"));
+    try t.expect(r.has("usage in=200 out=100 cr=0 cw=0 cost=null"));
+    try t.expectEqualStrings("result ok=true ", r.lines.items[r.lines.items.len - 1]);
+    try t.expectEqual(@as(usize, 0), r.count("unknown"));
+}
+
+test "codex fixture: resume and auth failure" {
+    var r = try parseAll(.codex, @embedFile("testdata/codex_resume.jsonl"), 1 << 20, agents.default_max_line);
+    defer r.deinit();
+    try t.expectEqualStrings("session 01a22db4-bbd3-7e61-a243-337582b0bb19", r.lines.items[0]);
+    try t.expect(r.has("usage in=300 out=150 cr=0 cw=0 cost=null"));
+    var f = try parseAll(.codex, @embedFile("testdata/codex_auth_failed.jsonl"), 1 << 20, agents.default_max_line);
+    defer f.deinit();
+    try t.expectEqual(@as(usize, 3), f.count("notice ")); // model-metadata item + 2 error lines
+    try t.expectEqualStrings(
+        "result ok=false unexpected status 401 Unauthorized: invalid x-api-key, url: http://127.0.0.1:18798/v1/responses",
+        f.lines.items[f.lines.items.len - 1],
+    );
+}
+
+test "parser: every chunk size gives the same events" {
+    const fixtures = [_]struct { k: agents.Kind, b: []const u8 }{
+        .{ .k = .claude, .b = @embedFile("testdata/claude_turn.jsonl") },
+        .{ .k = .codex, .b = @embedFile("testdata/codex_turn.jsonl") },
+    };
+    for (fixtures) |fx| {
+        var whole = try parseAll(fx.k, fx.b, fx.b.len, agents.default_max_line);
+        defer whole.deinit();
+        for ([_]usize{ 1, 2, 3, 7, 64, 333, 4096 }) |n| {
+            var r = try parseAll(fx.k, fx.b, n, agents.default_max_line);
+            defer r.deinit();
+            try t.expectEqual(whole.lines.items.len, r.lines.items.len);
+            for (whole.lines.items, r.lines.items) |x, y| try t.expectEqualStrings(x, y);
+        }
+    }
+}
+
+// ---- parser robustness ---------------------------------------------------------
+
+test "parser: overlong lines are dropped and reported, the next line still parses" {
+    const big = "{\"type\":\"thread.started\",\"thread_id\":\"" ++ ("x" ** 200) ++ "\"}\n";
+    const input = big ++ "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n" ++ big[0..100];
+    for ([_]usize{ 1, 5, 1000 }) |chunk| {
+        var r = try parseAll(.codex, input, chunk, 64);
+        defer r.deinit();
+        try t.expectEqual(@as(usize, 3), r.lines.items.len);
+        try t.expectEqualStrings("overlong 240", r.lines.items[0]);
+        try t.expectEqualStrings("session t1", r.lines.items[1]);
+        try t.expectEqualStrings("overlong 100", r.lines.items[2]);
+    }
+}
+
+test "parser: malformed and odd lines become unknown, blank lines nothing" {
+    const input =
+        "not json\n" ++
+        "\n   \r\n" ++
+        "[1,2,3]\n" ++
+        "{\"type\":5}\n" ++
+        "{\"no_type\":true}\n" ++
+        "{\"type\":\"assistant\",\"message\":7}\n" ++
+        "{\"type\":\"assistant\",\"message\":{\"content\":[1,null,{\"type\":\"tool_use\"}]}}\n" ++
+        "{\"type\":\"result\",\"usage\":{\"input_tokens\":-5,\"output_tokens\":1.5},\"total_cost_usd\":\"x\"}\n" ++
+        "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}],\"is_error\":true}]}}\n" ++
+        "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\",\"session_id\":\"s2\"}\r\n" ++
+        "{\"type\":\"x\"" ++ "\xff\xfe\n" ++
+        "{\"type\":\"stream_event\"}";
+    var r = try parseAll(.claude, input, 3, 1024);
+    defer r.deinit();
+    const want = [_][]const u8{
+        "unknown 8B",
+        "unknown 7B",
+        "unknown 10B",
+        "unknown 16B",
+        "unknown 32B",
+        "tool_use   {}",
+        "usage in=0 out=0 cr=0 cw=0 cost=null",
+        "result ok=false error",
+        "tool_result  err=true 3B",
+        "session s2",
+        "unknown 13B",
+        "unknown 23B",
+    };
+    try t.expectEqual(want.len, r.lines.items.len);
+    for (want, r.lines.items) |w, g| try t.expectEqualStrings(w, g);
+}
+
+test "parser: deep nesting and random bytes never panic, memory stays bounded" {
+    var p = try agents.Parser.init(t.allocator, .claude, 64 * 1024);
+    defer p.deinit();
+    var rec = Rec.init();
+    defer rec.deinit();
+    const deep = "[" ** 30000 ++ "]" ** 30000 ++ "\n";
+    try p.feed(deep, &rec);
+    const deep_obj = "{\"a\":" ** 5000 ++ "1" ++ "}" ** 5000 ++ "\n";
+    try p.feed(deep_obj, &rec);
+    var prng = std.Random.DefaultPrng.init(0xa2);
+    const rnd = prng.random();
+    var buf: [4096]u8 = undefined;
+    const alphabet = "{}[]\":,\\ntrufalse0123456789.-eE \n\"type\"\"result\"\"item\"";
+    for (0..400) |_| {
+        const n = rnd.uintLessThan(usize, buf.len);
+        for (buf[0..n]) |*c| c.* = if (rnd.boolean()) alphabet[rnd.uintLessThan(usize, alphabet.len)] else rnd.int(u8);
+        try p.feed(buf[0..n], &rec);
+    }
+    // Same for codex, with valid-looking prefixes.
+    var q = try agents.Parser.init(t.allocator, .codex, 512);
+    defer q.deinit();
+    const pre = [_][]const u8{ "{\"type\":\"item.completed\",\"item\":", "{\"type\":\"turn.completed\",\"usage\":", "{\"type\":\"turn.failed\",\"error\":", "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":" };
+    for (0..400) |i| {
+        try q.feed(pre[i % pre.len], &rec);
+        const n = rnd.uintLessThan(usize, 600);
+        for (buf[0..n]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+        try q.feed(buf[0..n], &rec);
+        try q.feed("\n", &rec);
+    }
+    try p.finish(&rec);
+    try q.finish(&rec);
+    try t.expect(rec.lines.items.len > 0);
+    try t.expect(p.buf.len == 64 * 1024 and q.buf.len == 512);
+}
+
+test "parser: a sink error stops feeding and is returned" {
+    const Stop = struct {
+        n: usize = 0,
+        pub fn event(self: *@This(), e: agents.Event) !void {
+            _ = e;
+            self.n += 1;
+            return error.Stop;
+        }
+    };
+    var p = try agents.Parser.init(t.allocator, .codex, 1024);
+    defer p.deinit();
+    var s: Stop = .{};
+    try t.expectError(error.Stop, p.feed("{\"type\":\"error\",\"message\":\"a\"}\n{\"type\":\"error\",\"message\":\"b\"}\n", &s));
+    try t.expectEqual(@as(usize, 1), s.n);
+}
+
+test "Kind.parse" {
+    try t.expectEqual(agents.Kind.codex, agents.Kind.parse("codex").?);
+    try t.expect(agents.Kind.parse("gemini") == null);
+}

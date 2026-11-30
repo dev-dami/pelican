@@ -1,0 +1,8 @@
+{"type":"thread.started","thread_id":"01a22db4-bbd3-7e61-a243-337582b0bb19"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `gpt-mock` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Looking at the repository layout "}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/usr/bin/bash -lc 'ls -la && git status --short 2>&1 | head -5'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/usr/bin/bash -lc 'ls -la && git status --short 2>&1 | head -5'","aggregated_output":"total 16\ndrwxr-xr-x 3 root root 4096 Nov 30 19:24 .\ndrwxr-xr-x 5 root root 4096 Nov 30 19:24 ..\ndrwxr-xr-x 8 root root 4096 Nov 30 19:24 .git\n-rw-r--r-- 1 root root    3 Nov 30 19:24 README.md\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Looking at the repository layout "}}
+{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0}}

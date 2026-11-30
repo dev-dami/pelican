@@ -1,0 +1,334 @@
+//! Coding-agent CLIs run one headless process per turn (Claude Code, Codex).
+//!
+//! Pure module: it builds what a turn needs (argv, env, home files) and parses
+//! what the CLI prints. It spawns nothing and stores nothing; credentials are
+//! passed in per call and only copied into the returned slices. The daemon
+//! (card a2-turn) spawns the process with cwd = the workspace, stdin = /dev/null
+//! (codex otherwise waits to read stdin), the returned env plus PATH, and feeds
+//! stdout to a `Parser`.
+//!
+//! Ownership: every builder takes an allocator `a` and returns slices that are
+//! either borrowed from the inputs or allocated in `a`. Pass an arena and free
+//! it after the spawn.
+const std = @import("std");
+pub const claude = @import("claude.zig");
+pub const codex = @import("codex.zig");
+
+pub const Kind = enum {
+    claude,
+    codex,
+
+    pub fn parse(s: []const u8) ?Kind {
+        return std.meta.stringToEnum(Kind, s);
+    }
+};
+
+/// One headless turn.
+pub const TurnSpec = struct {
+    kind: Kind,
+    /// The user message. Passed after `--`, so it may start with `-`.
+    prompt: []const u8,
+    /// Session id from a previous turn's `.session` event; null starts a new session.
+    session: ?[]const u8 = null,
+    /// Model name or alias; null keeps the CLI default.
+    model: ?[]const u8 = null,
+    /// Claude: tools allowed without a prompt (`--allowedTools`); null = `claude.default_tools`.
+    /// Codex has no per-tool allowlist: ignored.
+    allowed_tools: ?[]const []const u8 = null,
+    /// Claude: `--max-turns` (agentic round trips). Codex has no such flag: ignored.
+    max_turns: ?u32 = null,
+    /// Claude: `--include-partial-messages`, so the parser yields `.text_delta`.
+    /// Codex prints whole messages only: ignored.
+    partial: bool = false,
+    /// API base URL override (proxy, tests). Claude: ANTHROPIC_BASE_URL. Codex: a
+    /// custom model provider in config.toml.
+    base_url: ?[]const u8 = null,
+    /// Appended before `--` and the prompt, verbatim.
+    extra_args: []const []const u8 = &.{},
+};
+
+/// Where the turn runs. `home` is the agent's HOME (inside the instance).
+pub const Paths = struct {
+    /// The CLI executable.
+    bin: []const u8,
+    home: []const u8,
+};
+
+/// Credentials for one turn. Never stored by this module.
+pub const Creds = union(enum) {
+    none,
+    /// Claude: ANTHROPIC_API_KEY. Codex: OPENAI_API_KEY (via a custom provider's env_key).
+    api_key: []const u8,
+    /// Claude subscription token: CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`).
+    oauth_token: []const u8,
+    /// Codex ChatGPT login: the contents of `$CODEX_HOME/auth.json`.
+    codex_auth_json: []const u8,
+};
+
+pub const EnvVar = struct { name: []const u8, value: []const u8 };
+
+/// A file to write under the agent's home before the turn.
+pub const File = struct {
+    /// Relative to `Paths.home`, '/' separated, no "..".
+    path: []const u8,
+    contents: []const u8,
+    /// Write 0600 and never log: holds a credential.
+    secret: bool = false,
+};
+
+pub const Error = error{
+    OutOfMemory,
+    /// The credential kind does not apply to this CLI (e.g. codex auth.json for claude).
+    CredsMismatch,
+    /// Empty prompt, or a value holding a NUL byte.
+    InvalidSpec,
+};
+
+/// Everything a turn needs, in one call.
+pub const Plan = struct {
+    argv: []const []const u8,
+    env: []const EnvVar,
+    files: []const File,
+};
+
+pub fn plan(a: std.mem.Allocator, spec: TurnSpec, paths: Paths, creds: Creds) Error!Plan {
+    return .{
+        .argv = try argv(a, spec, paths),
+        .env = try env(a, spec, paths, creds),
+        .files = try homeFiles(a, spec, creds),
+    };
+}
+
+/// argv for one headless turn: argv[0] is `paths.bin`.
+pub fn argv(a: std.mem.Allocator, spec: TurnSpec, paths: Paths) Error![]const []const u8 {
+    try validate(spec);
+    return switch (spec.kind) {
+        .claude => claude.argv(a, spec, paths.bin),
+        .codex => codex.argv(a, spec, paths.bin),
+    };
+}
+
+/// Environment for the turn, without PATH (the caller owns PATH).
+pub fn env(a: std.mem.Allocator, spec: TurnSpec, paths: Paths, creds: Creds) Error![]const EnvVar {
+    try validate(spec);
+    return switch (spec.kind) {
+        .claude => claude.env(a, spec, paths.home, creds),
+        .codex => codex.env(a, spec, paths.home, creds),
+    };
+}
+
+/// Config files to materialise under the agent's home before the turn.
+/// Rewriting them every turn is safe: the CLIs keep sessions elsewhere.
+pub fn homeFiles(a: std.mem.Allocator, spec: TurnSpec, creds: Creds) Error![]const File {
+    try validate(spec);
+    return switch (spec.kind) {
+        .claude => claude.homeFiles(a, spec, creds),
+        .codex => codex.homeFiles(a, spec, creds),
+    };
+}
+
+fn validate(spec: TurnSpec) Error!void {
+    if (spec.prompt.len == 0) return error.InvalidSpec;
+    const singles = [_]?[]const u8{ spec.prompt, spec.session, spec.model, spec.base_url };
+    for (singles) |o| if (o) |s| if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidSpec;
+    for (spec.extra_args) |s| if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidSpec;
+    if (spec.allowed_tools) |ts| for (ts) |s| if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidSpec;
+    if (spec.session) |s| if (s.len == 0 or s[0] == '-') return error.InvalidSpec;
+}
+
+// ---- stream parsing -------------------------------------------------------
+
+pub const Usage = struct {
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    cache_read_tokens: u64 = 0,
+    cache_write_tokens: u64 = 0,
+    /// Claude reports cost; codex does not.
+    cost_usd: ?f64 = null,
+};
+
+pub const ToolUse = struct {
+    id: []const u8,
+    /// Claude: the tool name (`Bash`, `Edit`, ...). Codex: the item type
+    /// (`command_execution`, `file_change`, `mcp_tool_call`, `web_search`).
+    name: []const u8,
+    /// Claude: the input object as JSON. Codex: the command line, or the item as JSON.
+    input: []const u8,
+};
+
+pub const ToolResult = struct {
+    id: []const u8,
+    output: []const u8,
+    is_error: bool,
+};
+
+pub const Result = struct {
+    ok: bool,
+    /// Final text on success; the error on failure.
+    message: []const u8,
+};
+
+/// One parsed stdout event. Slices are valid only inside the sink callback.
+pub const Event = union(enum) {
+    /// The CLI's session id: pass it as `TurnSpec.session` to resume.
+    session: []const u8,
+    /// A streamed fragment (claude with `partial`).
+    text_delta: []const u8,
+    /// A complete assistant text block / codex agent message.
+    text: []const u8,
+    tool_use: ToolUse,
+    tool_result: ToolResult,
+    usage: Usage,
+    /// End of turn. A turn whose process exits without one failed.
+    result: Result,
+    /// Non-fatal error or retry note (api_retry, "Reconnecting...").
+    notice: []const u8,
+    /// A line this parser does not map (or malformed JSON): the raw line.
+    unknown: []const u8,
+    /// A line longer than the cap was dropped; the number of bytes dropped.
+    overlong: usize,
+};
+
+pub const default_max_line: usize = 256 * 1024;
+
+/// Incremental JSON-lines parser for `claude -p --output-format stream-json`
+/// and `codex exec --json`. Memory is bounded: one line buffer of `max_line`
+/// bytes plus a per-line arena (retained up to 1 MiB between lines). Longer
+/// lines are skipped to their newline and reported as `.overlong`. Never panics
+/// on any input.
+pub const Parser = struct {
+    kind: Kind,
+    gpa: std.mem.Allocator,
+    buf: []u8,
+    len: usize = 0,
+    /// Bytes dropped from the current overlong line; > 0 while skipping.
+    dropping: usize = 0,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn init(gpa: std.mem.Allocator, kind: Kind, max_line: usize) error{OutOfMemory}!Parser {
+        return .{
+            .kind = kind,
+            .gpa = gpa,
+            .buf = try gpa.alloc(u8, @max(max_line, 1)),
+            .arena = std.heap.ArenaAllocator.init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *Parser) void {
+        self.gpa.free(self.buf);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Feeds stdout bytes. Calls `sink.event(Event)` for each event; a sink
+    /// error stops parsing and is returned (the rest of `bytes` is dropped).
+    pub fn feed(self: *Parser, bytes: []const u8, sink: anytype) !void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            const nl = std.mem.indexOfScalar(u8, rest, '\n');
+            const chunk = rest[0 .. nl orelse rest.len];
+            rest = if (nl) |i| rest[i + 1 ..] else rest[rest.len..];
+            if (self.dropping > 0 or self.len + chunk.len > self.buf.len) {
+                self.dropping += self.len + chunk.len;
+                self.len = 0;
+            } else {
+                @memcpy(self.buf[self.len..][0..chunk.len], chunk);
+                self.len += chunk.len;
+            }
+            if (nl != null) try self.endLine(sink);
+        }
+    }
+
+    /// Flushes a final line that has no trailing newline (call at EOF).
+    pub fn finish(self: *Parser, sink: anytype) !void {
+        if (self.len > 0 or self.dropping > 0) try self.endLine(sink);
+    }
+
+    fn endLine(self: *Parser, sink: anytype) !void {
+        defer {
+            self.len = 0;
+            self.dropping = 0;
+            _ = self.arena.reset(.{ .retain_with_limit = 1024 * 1024 });
+        }
+        if (self.dropping > 0) return sink.event(.{ .overlong = self.dropping });
+        var line = self.buf[0..self.len];
+        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+        if (std.mem.trim(u8, line, " \t").len == 0) return;
+        const a = self.arena.allocator();
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{
+            .duplicate_field_behavior = .use_last,
+        }) catch return sink.event(.{ .unknown = line });
+        if (v != .object) return sink.event(.{ .unknown = line });
+        switch (self.kind) {
+            .claude => try claude.mapLine(a, v.object, line, sink),
+            .codex => try codex.mapLine(a, v.object, line, sink),
+        }
+    }
+};
+
+// ---- JSON helpers shared by claude.zig and codex.zig -----------------------
+
+pub const json = struct {
+    pub fn str(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+        const v = o.get(key) orelse return null;
+        return if (v == .string) v.string else null;
+    }
+    pub fn obj(o: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+        const v = o.get(key) orelse return null;
+        return if (v == .object) v.object else null;
+    }
+    pub fn arr(o: std.json.ObjectMap, key: []const u8) ?[]const std.json.Value {
+        const v = o.get(key) orelse return null;
+        return if (v == .array) v.array.items else null;
+    }
+    pub fn boolean(o: std.json.ObjectMap, key: []const u8) ?bool {
+        const v = o.get(key) orelse return null;
+        return if (v == .bool) v.bool else null;
+    }
+    /// Non-negative integer field; anything else (missing, negative, float) is 0.
+    pub fn count(o: std.json.ObjectMap, key: []const u8) u64 {
+        const v = o.get(key) orelse return 0;
+        return switch (v) {
+            .integer => |i| if (i > 0) @intCast(i) else 0,
+            else => 0,
+        };
+    }
+    pub fn float(o: std.json.ObjectMap, key: []const u8) ?f64 {
+        const v = o.get(key) orelse return null;
+        return switch (v) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => null,
+        };
+    }
+    pub fn stringify(a: std.mem.Allocator, v: std.json.Value) error{OutOfMemory}![]const u8 {
+        return std.json.Stringify.valueAlloc(a, v, .{});
+    }
+};
+
+/// TOML basic string with escapes (for config.toml values from user config).
+pub fn tomlString(a: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.append(a, '"');
+    for (s) |c| switch (c) {
+        '"' => try out.appendSlice(a, "\\\""),
+        '\\' => try out.appendSlice(a, "\\\\"),
+        '\n' => try out.appendSlice(a, "\\n"),
+        '\r' => try out.appendSlice(a, "\\r"),
+        '\t' => try out.appendSlice(a, "\\t"),
+        0...8, 11, 12, 14...31, 127 => {
+            var b: [6]u8 = undefined;
+            _ = std.fmt.bufPrint(&b, "\\u{x:0>4}", .{c}) catch unreachable;
+            try out.appendSlice(a, &b);
+        },
+        else => try out.append(a, c),
+    };
+    try out.append(a, '"');
+    return out.toOwnedSlice(a);
+}
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("tests.zig");
+}
