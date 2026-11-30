@@ -66,6 +66,22 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len == 0) null else v;
 }
 
+fn requirePeerPidfd(w: *std.Io.Writer, supported: bool) error{KernelTooOld}!void {
+    if (supported) return;
+    logLine(w, "{s}", .{server.peer_pidfd_floor_msg});
+    return error.KernelTooOld;
+}
+
+test "startup refuses a kernel without SO_PEERPIDFD, naming the 6.5 floor" {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try std.testing.expectError(error.KernelTooOld, requirePeerPidfd(&w, false));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Linux 6.5") != null);
+    try requirePeerPidfd(&w, true);
+    // This host (kernel >= 6.5) has it.
+    try std.testing.expect(server.peerPidfdSupported());
+}
+
 fn logLine(w: *std.Io.Writer, comptime fmt: []const u8, args: anytype) void {
     w.print("pelican daemon: " ++ fmt ++ "\n", args) catch {};
     w.flush() catch {};
@@ -101,6 +117,9 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         if (e == error.KernelTooOld) ctx.err.print("pelican daemon: {s}\n", .{fsx.kernel_too_old_msg}) catch {};
         return e;
     };
+    // Likewise SO_PEERPIDFD: without it no peer can be identified, so the
+    // daemon would come up and then refuse every client.
+    try requirePeerPidfd(ctx.err, server.peerPidfdSupported());
     var why: []const u8 = "";
     const dfd = rundir.openRunDir(ctx.io, paths.run_dir, if (mode == .root) 0o755 else 0o700, &why) catch |e| {
         ctx.err.print("pelican daemon: run dir {s}: {s} ({s})\n", .{ paths.run_dir, why, @errorName(e) }) catch {};

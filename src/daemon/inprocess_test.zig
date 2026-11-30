@@ -828,3 +828,113 @@ fn sleepMs(ms: u64) void {
     const ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
     _ = linux.nanosleep(&ts, null);
 }
+
+test "in-process daemon: JSON nested 10000 deep is refused with bad_params and the daemon lives on" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() } });
+    defer hs.stop();
+    // An awaiter, so a delivered payload would be re-encoded (recursively).
+    var w = try hs.client();
+    defer w.close();
+    _ = try w.send(.await, try awaitParams(&w, "deep.*"));
+    _ = try w.call(.ping, null);
+    var c = try hs.client();
+    defer c.close();
+    const a = c.arena.allocator();
+    var line: std.ArrayList(u8) = .empty;
+    try line.appendSlice(a, "{\"v\":1,\"id\":41,\"method\":\"emit\",\"params\":{\"topic\":\"deep.x\",\"payload\":");
+    try line.appendNTimes(a, '[', 10_000);
+    try line.appendNTimes(a, ']', 10_000);
+    try line.appendSlice(a, "}}\n");
+    c.sendRaw(line.items);
+    const r = (try c.recv()).response;
+    try testing.expectEqual(@as(u64, 41), r.id);
+    try testing.expectEqualStrings(protocol.code.bad_params, r.@"error".?.code);
+    try testing.expect(protocol.getBool((try c.call(.ping, null)).result, "pong").?);
+    try testing.expect(protocol.getBool((try w.call(.ping, null)).result, "pong").?);
+}
+
+test "in-process daemon: wrong-type or negative optional fields are bad_params, never defaults" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() } });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    const a = c.arena.allocator();
+    // A string or negative timeout_ms used to mean "wait forever".
+    for ([_]std.json.Value{ .{ .string = "100" }, .{ .integer = -1 }, .{ .bool = true } }) |bad| {
+        var o = c.obj();
+        try o.str(a, "topic", "never");
+        try o.put(a, "timeout_ms", bad);
+        const r = try c.call(.await, o.value());
+        try testing.expectEqualStrings(protocol.code.bad_params, r.@"error".?.code);
+        try testing.expect(std.mem.indexOf(u8, r.@"error".?.message, "timeout_ms") != null);
+    }
+    var rd = c.obj();
+    try rd.str(a, "name", "web");
+    try rd.str(a, "path", "f");
+    try rd.int(a, "offset", -5);
+    try testing.expectEqualStrings(protocol.code.bad_params, (try c.call(.read, rd.value())).@"error".?.code);
+    var sp = c.obj();
+    try sp.str(a, "name", "web");
+    try sp.str(a, "memory_max", "1G");
+    try testing.expectEqualStrings(protocol.code.bad_params, (try c.call(.spawn, sp.value())).@"error".?.code);
+    try testing.expectEqual(@as(usize, 0), hs.fake.names.items.len);
+}
+
+test "in-process daemon: one event to many awaiters is encoded once, each gets its own id" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() } });
+    defer hs.stop();
+    var w1 = try hs.client();
+    defer w1.close();
+    var w2 = try hs.client();
+    defer w2.close();
+    w2.next = 900;
+    const id1 = try w1.send(.await, try awaitParams(&w1, "fan.*"));
+    const id2 = try w2.send(.await, try awaitParams(&w2, "fan.*"));
+    _ = try w1.call(.ping, null);
+    _ = try w2.call(.ping, null);
+    var c = try hs.client();
+    defer c.close();
+    const a = c.arena.allocator();
+    const before = hs.srv.event_encodes;
+    var em = c.obj();
+    try em.str(a, "topic", "fan.out");
+    try em.put(a, "payload", .{ .integer = 3 });
+    const er = try c.call(.emit, em.value());
+    try testing.expectEqual(@as(u64, 2), protocol.getU64(er.result, "delivered").?);
+    try testing.expectEqual(before + 1, hs.srv.event_encodes);
+    const e1 = (try w1.recv()).event;
+    const e2 = (try w2.recv()).event;
+    try testing.expectEqual(id1, e1.id);
+    try testing.expectEqual(id2, e2.id);
+    try testing.expectEqualStrings("fan.out", e2.topic);
+    try testing.expectEqual(@as(i64, 3), e2.payload.?.integer);
+}
+
+test "in-process daemon: a raw write refused before its body closes the connection; the body is never read as frames" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() } });
+    defer hs.stop();
+    // The body is itself a valid frame: if it were parsed, id 77 would answer.
+    const body = "{\"v\":1,\"id\":77,\"method\":\"ping\"}\n";
+    const cases = [_][]const u8{
+        // Invalid append (checkParams), missing name, missing path.
+        "{\"v\":1,\"id\":5,\"method\":\"write\",\"params\":{\"name\":\"web\",\"path\":\"f\",\"append\":\"yes\",\"raw_len\":" ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "}}\n",
+        "{\"v\":1,\"id\":5,\"method\":\"write\",\"params\":{\"path\":\"f\",\"raw_len\":" ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "}}\n",
+        "{\"v\":1,\"id\":5,\"method\":\"write\",\"params\":{\"name\":\"web\",\"raw_len\":" ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "}}\n",
+    };
+    inline for (cases) |head| {
+        var c = try hs.client();
+        defer c.close();
+        c.sendRaw(head ++ body);
+        const r = (try c.recv()).response;
+        try testing.expectEqual(@as(u64, 5), r.id);
+        try testing.expectEqualStrings(protocol.code.bad_params, r.@"error".?.code);
+        try testing.expectError(error.Closed, c.recv());
+    }
+    // A valid raw write still works on a fresh connection.
+    var ok = try hs.client();
+    defer ok.close();
+    ok.sendRaw("{\"v\":1,\"id\":6,\"method\":\"write\",\"params\":{\"name\":\"web\",\"path\":\"f\",\"raw_len\":3}}\nabc");
+    const w = (try ok.recv()).response;
+    try testing.expectEqual(@as(u64, 6), w.id);
+    try testing.expect(w.@"error" == null);
+}

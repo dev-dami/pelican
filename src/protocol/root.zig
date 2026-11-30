@@ -24,6 +24,13 @@ pub const max_data: usize = 512 * 1024;
 /// Largest raw body accepted after a `write` request with `raw_len`.
 pub const max_raw: usize = 16 << 20;
 
+/// Deepest array/object nesting accepted in one message, the envelope
+/// included (a request's params payload gets max_depth - 2). Every walk
+/// over client JSON (journal serializer, action templates, event fan-out,
+/// cloning) recurses, so this bounds their stack use. Checked before the
+/// line is parsed: a deep line costs no allocation.
+pub const max_depth: usize = 32;
+
 /// Request methods. CLI primitives map 1:1 (see src/main.zig routes).
 /// Wire names are the tag names, except `config_reload` = "config.reload".
 pub const Method = enum {
@@ -265,6 +272,16 @@ pub const Decoded = union(enum) {
 /// Parse one line (without '\n') and report why it failed, if it did.
 pub fn decodeDetailed(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!Decoded {
     if (line.len + 1 > max_line) return .{ .fail = .{ .code = code.line_too_long, .message = "line exceeds max_line" } };
+    // Fails closed: a line whose nesting could not be checked is refused.
+    // (The line is tokenized twice, here and by the parser; it is bounded
+    // by max_line, and the scan stops at the first over-deep container.)
+    const shape = scanShape(arena, line);
+    switch (shape.verdict) {
+        .ok => {},
+        .too_deep => return .{ .fail = .{ .id = shape.id, .code = code.bad_params, .message = std.fmt.comptimePrint("JSON nested deeper than {d} levels", .{max_depth}) } },
+        .oom => return .{ .fail = .{ .id = shape.id, .code = code.bad_params, .message = "JSON nesting could not be checked (out of memory)" } },
+        .invalid => return .{ .fail = .{ .code = code.bad_request, .message = "not valid JSON" } },
+    }
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .fail = .{ .code = code.bad_request, .message = "not valid JSON" } },
@@ -323,6 +340,72 @@ pub fn decodeDetailed(arena: std.mem.Allocator, line: []const u8) error{OutOfMem
         return .{ .ok = .{ .chunk = .{ .id = id, .stream = stream, .data = data } } };
     }
     return .{ .fail = .{ .id = id, .code = code.bad_request, .message = "message has none of method, result, error, event, chunk" } };
+}
+
+/// True when `text` nests arrays/objects past `max_depth`. For other
+/// readers of untrusted JSON lines (extension host) before they parse.
+pub fn nestedTooDeep(scratch: std.mem.Allocator, text: []const u8) bool {
+    return scanShape(scratch, text).verdict != .ok;
+}
+
+const Shape = struct { verdict: enum { ok, too_deep, invalid, oom } = .ok, id: u64 = 0 };
+
+/// Token walk (never recursion) that stops at the first container past
+/// `max_depth`, picking up a top-level "id" seen before that point so the
+/// refusal can answer the request. Any scanner error is a verdict (fails
+/// closed): invalid JSON, or out of memory.
+fn scanShape(arena: std.mem.Allocator, line: []const u8) Shape {
+    var sc = std.json.Scanner.initCompleteInput(arena, line);
+    defer sc.deinit();
+    var out: Shape = .{};
+    var depth: usize = 0;
+    // At depth 1: is the next token a key, and was the last key "id"?
+    var key_next = false;
+    var id_value = false;
+    while (true) {
+        const tok = sc.nextAlloc(arena, .alloc_if_needed) catch |e| {
+            out.verdict = if (e == error.OutOfMemory) .oom else .invalid;
+            return out;
+        };
+        switch (tok) {
+            .object_begin, .array_begin => {
+                if (depth == 1) {
+                    id_value = false;
+                    key_next = true; // after this value closes
+                }
+                depth += 1;
+                if (depth > max_depth) {
+                    out.verdict = .too_deep;
+                    return out;
+                }
+                if (depth == 1) key_next = tok == .object_begin;
+            },
+            .object_end, .array_end => depth -|= 1,
+            .string, .allocated_string => |s| if (depth == 1) {
+                if (key_next) {
+                    id_value = std.mem.eql(u8, s, "id");
+                    key_next = false;
+                } else {
+                    id_value = false;
+                    key_next = true;
+                }
+            },
+            .number, .allocated_number => |n| if (depth == 1) {
+                if (id_value) out.id = std.fmt.parseInt(u64, n, 10) catch 0;
+                id_value = false;
+                key_next = true;
+            },
+            .true, .false, .null => if (depth == 1) {
+                id_value = false;
+                key_next = true;
+            },
+            .end_of_document => return out,
+            else => {
+                out.verdict = .invalid;
+                return out;
+            },
+        }
+    }
 }
 
 /// Parse one line (without '\n'). Rejects v != version.
@@ -398,6 +481,74 @@ pub fn getStrArray(arena: std.mem.Allocator, obj: ?std.json.Value, key: []const 
         out[i] = item.string;
     }
     return out;
+}
+
+pub const ParamKind = enum { string, uint, boolean, str_array };
+
+const ParamRule = struct { method: Method, key: []const u8, kind: ParamKind };
+
+/// The typed params each method reads. A present field of the wrong type
+/// (or a negative integer) is refused, never read as "absent": a malformed
+/// await.timeout_ms must not become an indefinite wait. JSON null is
+/// absent; fields a method does not read are ignored.
+const param_rules = [_]ParamRule{
+    .{ .method = .spawn, .key = "name", .kind = .string },
+    .{ .method = .exec, .key = "name", .kind = .string },
+    .{ .method = .read, .key = "name", .kind = .string },
+    .{ .method = .write, .key = "name", .kind = .string },
+    .{ .method = .checkpoint, .key = "name", .kind = .string },
+    .{ .method = .hibernate, .key = "name", .kind = .string },
+    .{ .method = .@"resume", .key = "name", .kind = .string },
+    .{ .method = .destroy, .key = "name", .kind = .string },
+    .{ .method = .hello, .key = "version", .kind = .uint },
+    .{ .method = .spawn, .key = "image", .kind = .string },
+    .{ .method = .spawn, .key = "memory_max", .kind = .uint },
+    .{ .method = .spawn, .key = "cpu_weight", .kind = .uint },
+    .{ .method = .spawn, .key = "argv", .kind = .str_array },
+    .{ .method = .exec, .key = "argv", .kind = .str_array },
+    .{ .method = .read, .key = "path", .kind = .string },
+    .{ .method = .read, .key = "offset", .kind = .uint },
+    .{ .method = .read, .key = "length", .kind = .uint },
+    .{ .method = .write, .key = "path", .kind = .string },
+    .{ .method = .write, .key = "append", .kind = .boolean },
+    .{ .method = .write, .key = "raw_len", .kind = .uint },
+    .{ .method = .write, .key = "data", .kind = .string },
+    .{ .method = .emit, .key = "topic", .kind = .string },
+    .{ .method = .await, .key = "topic", .kind = .string },
+    .{ .method = .await, .key = "timeout_ms", .kind = .uint },
+    .{ .method = .await, .key = "count", .kind = .uint },
+};
+
+fn kindOk(v: std.json.Value, kind: ParamKind) bool {
+    return switch (kind) {
+        .string => v == .string,
+        .uint => asU64(v) != null,
+        .boolean => v == .bool,
+        .str_array => v == .array and for (v.array.items) |it| {
+            if (it != .string) break false;
+        } else true,
+    };
+}
+
+/// Why `params` of `method` is malformed (a typed field present with the
+/// wrong type or a negative value), or null. Required fields are checked
+/// by the method itself.
+pub fn checkParams(arena: std.mem.Allocator, method: Method, params: ?std.json.Value) error{OutOfMemory}!?[]const u8 {
+    const p = params orelse return null;
+    if (p != .object) return "params must be an object";
+    for (param_rules) |r| {
+        if (r.method != method) continue;
+        const v = p.object.get(r.key) orelse continue;
+        if (v == .null or kindOk(v, r.kind)) continue;
+        const want = switch (r.kind) {
+            .string => "a string",
+            .uint => "a non-negative integer",
+            .boolean => "true or false",
+            .str_array => "an array of strings",
+        };
+        return try std.fmt.allocPrint(arena, "params.{s} must be {s}", .{ r.key, want });
+    }
+    return null;
 }
 
 /// Small builder for JSON objects in an arena.
@@ -609,6 +760,77 @@ test "requests need a positive id; 0 and missing are refused at connection level
     const r = try decodeDetailed(a, "{\"v\":1,\"id\":0,\"error\":{\"code\":\"busy\",\"message\":\"x\"}}");
     try std.testing.expectEqual(@as(u64, 0), r.ok.response.id);
     try std.testing.expectEqual(@as(u64, 3), (try decodeDetailed(a, "{\"v\":1,\"id\":3,\"method\":\"ping\"}")).ok.request.id);
+}
+
+fn nested(a: std.mem.Allocator, depth: usize) ![]u8 {
+    var l: std.ArrayList(u8) = .empty;
+    try l.appendSlice(a, "{\"v\":1,\"id\":9,\"method\":\"emit\",\"params\":{\"topic\":\"t\",\"payload\":");
+    try l.appendNTimes(a, '[', depth);
+    try l.appendNTimes(a, ']', depth);
+    try l.appendSlice(a, "}}");
+    return l.items;
+}
+
+test "decode refuses JSON nested past max_depth with bad_params and the request id" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // Envelope + params = 2 levels: a payload of max_depth - 2 fits.
+    try testing.expect((try decodeDetailed(a, try nested(a, max_depth - 2))) == .ok);
+    for ([_]usize{ max_depth - 1, 10_000, 400_000 }) |d| {
+        const r = try decodeDetailed(a, try nested(a, d));
+        try testing.expectEqualStrings(code.bad_params, r.fail.code);
+        try testing.expectEqual(@as(u64, 9), r.fail.id);
+    }
+    // Brackets inside strings are not nesting.
+    const s = "{\"v\":1,\"id\":2,\"method\":\"ping\",\"params\":{\"x\":\"" ++ "[" ** 40 ++ "\\\"{{\"}}";
+    try testing.expect((try decodeDetailed(a, s)) == .ok);
+    // Deep before the id: refused with id 0; an "id" key of a nested
+    // object is not the request id.
+    try testing.expectEqual(@as(u64, 0), (try decodeDetailed(a, "{\"x\":" ++ "[" ** 40 ++ "]" ** 40 ++ ",\"id\":5}")).fail.id);
+    try testing.expectEqual(@as(u64, 0), (try decodeDetailed(a, "{\"x\":{\"id\":5},\"y\":" ++ "[" ** 40 ++ "]" ** 40 ++ "}")).fail.id);
+}
+
+test "depth check fails closed: scanner out of memory is bad_params, never a parse" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const line = try nested(ar.allocator(), 20);
+    // Every allocation fails: the nesting cannot be checked, so refused.
+    var fa: std.testing.FailingAllocator = .init(ar.allocator(), .{ .fail_index = 0 });
+    const r = try decodeDetailed(fa.allocator(), line);
+    try testing.expectEqualStrings(code.bad_params, r.fail.code);
+    try testing.expect(fa.has_induced_failure);
+    try testing.expect(nestedTooDeep(fa.allocator(), line));
+    try testing.expect(!nestedTooDeep(ar.allocator(), line));
+}
+
+test "checkParams refuses wrong-type and negative optional fields" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const P = struct {
+        fn of(al: std.mem.Allocator, text: []const u8) !std.json.Value {
+            return std.json.parseFromSliceLeaky(std.json.Value, al, text, .{});
+        }
+    };
+    try testing.expect((try checkParams(a, .await, try P.of(a, "{\"topic\":\"x\",\"timeout_ms\":100,\"count\":2}"))) == null);
+    try testing.expect((try checkParams(a, .await, null)) == null);
+    for ([_][]const u8{ "{\"timeout_ms\":\"100\"}", "{\"timeout_ms\":-1}", "{\"timeout_ms\":1.5}", "{\"count\":true}" }) |t| {
+        const why = (try checkParams(a, .await, try P.of(a, t))).?;
+        try testing.expect(std.mem.indexOf(u8, why, "non-negative integer") != null);
+    }
+    try testing.expect((try checkParams(a, .write, try P.of(a, "{\"append\":1}"))) != null);
+    try testing.expect((try checkParams(a, .spawn, try P.of(a, "{\"argv\":[\"a\",1]}"))) != null);
+    try testing.expect((try checkParams(a, .spawn, try P.of(a, "{\"name\":7}"))) != null);
+    try testing.expect((try checkParams(a, .read, try P.of(a, "{\"offset\":-4}"))) != null);
+    // Another method's field is not checked; neither is a field this
+    // method does not read (name on ping).
+    try testing.expect((try checkParams(a, .ping, try P.of(a, "{\"count\":\"x\"}"))) == null);
+    try testing.expect((try checkParams(a, .ping, try P.of(a, "{\"name\":7}"))) == null);
+    try testing.expect((try checkParams(a, .status, try P.of(a, "{\"name\":[1]}"))) == null);
+    // null is absent.
+    try testing.expect((try checkParams(a, .spawn, try P.of(a, "{\"name\":\"w\",\"image\":null,\"memory_max\":null,\"argv\":null}"))) == null);
+    try testing.expect((try checkParams(a, .await, try P.of(a, "{\"topic\":\"t\",\"timeout_ms\":null}"))) == null);
 }
 
 test "line buffer frames lines and enforces max line" {
