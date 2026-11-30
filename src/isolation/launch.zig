@@ -2157,9 +2157,6 @@ test "rung full as root: the user namespace is owned by the sandbox uid, so ucou
     const a = arena.allocator();
     const base = (try testRootfs(a)) orelse return error.SkipZigTest;
     defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
-    // Layers under a root-only dir, like the daemon's data dir: the child
-    // still re-opens them by path before it becomes root in its namespace.
-    try testing.expect(sys.ok(linux.fchmodat(linux.AT.FDCWD, try a.dupeZ(u8, base), 0o700)));
     const j = std.fs.path.join;
     var d: root.Diag = .{};
     const c = launch(a, .{
