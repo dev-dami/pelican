@@ -1236,7 +1236,12 @@ pub const Modules = struct {
                 }
             }
             if (waited >= 2000) {
-                self.say("instance {s}: killed process not reaped yet; still tracked", .{name});
+                if (pidns_ino != 0 and self.groupFor(name) == null) {
+                    var n: NsScan = .{ .ino = pidns_ino, .skip = child.pid };
+                    const sure = n.run();
+                    const up = procStat(n.unsure_pid);
+                    self.say("instance {s}: killed init not reaped yet and its pid namespace not verified empty (scan {s}, {d} live, init {d} exiting {}, unreadable task {d} state {c} flags {x} ppid-levels {?d})", .{ name, if (sure) "complete" else "unsure", n.live, child.pid, procExiting(child.pid), n.unsure_pid, if (up) |x| x.state else '?', if (up) |x| x.flags else 0, nsPidLevels(n.unsure_pid) });
+                } else self.say("instance {s}: killed process not reaped yet; still tracked", .{name});
                 return false;
             }
             const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
@@ -2440,6 +2445,8 @@ const NsScan = struct {
     skip: i32 = 0,
     /// NSpid levels of the daemon itself (1 on the host).
     depth: usize = 0,
+    /// The task that made the scan unsure (diagnostics).
+    unsure_pid: i32 = 0,
     live: usize = 0,
     cpu_usec: u64 = 0,
 
@@ -2472,7 +2479,18 @@ const NsScan = struct {
                     if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .UID = true }, &st)) != .SUCCESS) continue; // gone
                     // Unreadable but in our own pid namespace (one NSpid
                     // level, e.g. a non-dumpable ssh-agent): not ours.
-                    if (st.uid == me_uid and me_uid != 0 and nsDepth(pid, self.depth) != .same) return false;
+                    if (st.uid == me_uid and me_uid != 0 and nsDepth(pid, self.depth) != .same) {
+                        // A zombie or an exiting task has dropped its
+                        // namespaces (unreadable link) but is not alive.
+                        const ps = procStat(pid) orelse continue;
+                        if (ps.state == 'Z' or ps.flags & 0x4 != 0) continue;
+                        // Only a task descending from this daemon (its
+                        // instances' inits and execs) can be in the
+                        // namespace; someone else's container is not ours.
+                        if (!descendsFrom(pid, linux.getpid())) continue;
+                        self.unsure_pid = pid;
+                        return false;
+                    }
                     continue;
                 }
                 if (ino != self.ino) continue;
@@ -2506,6 +2524,33 @@ fn nsPidLevels(pid: i32) ?usize {
         return k;
     }
     return null;
+}
+
+/// `pid`'s PPid chain reaches `ancestor` (at most 64 steps).
+fn descendsFrom(pid: i32, ancestor: i32) bool {
+    var cur = pid;
+    var steps: usize = 0;
+    while (steps < 64 and cur > 1) : (steps += 1) {
+        cur = procPpid(cur) orelse return true; // unreadable: assume ours
+        if (cur == ancestor) return true;
+    }
+    return false;
+}
+
+fn procPpid(pid: i32) ?i32 {
+    var pb: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return null;
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    var buf: [1024]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    const close = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return null;
+    var f = std.mem.tokenizeScalar(u8, buf[close + 1 .. n], ' ');
+    _ = f.next(); // state
+    return std.fmt.parseInt(i32, f.next() orelse return null, 10) catch null;
 }
 
 fn nsDepth(pid: i32, mine: usize) enum { same, deeper, unknown } {
