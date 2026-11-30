@@ -270,9 +270,15 @@ non-empty `write` of a stopped instance fail with `limit_reached`; so do
 | `agent` | string | optional, `claude` or `codex`: a per-turn agent instance (see `turn`); refused together with `argv` |
 | `model` | string | with `agent`: the model passed to the CLI (default: the CLI's own) |
 | `tools` | string[] | with `agent`: claude `--allowedTools` (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`; codex ignores it) |
+| `mcp` | string[] | with `agent` (d5-mcp): MCP servers, each `<name>=<spec>`; spec = a command line (stdio, split on whitespace), an `http(s)://` URL (remote streamable HTTP), or a JSON object `{"command","args","env"}` / `{"url","headers"}`. Name `[A-Za-z0-9_-]{1,64}`, at most 32 |
+| `hooks` | string | with `agent`: hooks JSON in the Claude Code schema, bare (`{"PostToolUse":[...]}`) or `{"hooks":{...}}`; at most 16 KiB |
+| `settings` | string | with `agent`: a settings fragment, a JSON object merged into claude's `settings.json` / rendered into codex's `config.toml`; security keys are refused (`bad_params`, the message names the key); at most 16 KiB |
 
-`agent`, `model` and `tools` are recorded in the instance's `agent.json`
-(daemon-owned, next to its workspace) before the reply.
+`agent`, `model`, `tools`, `mcp` (parsed), `hooks` (normalized) and
+`settings` are recorded in the instance's `agent.json` (daemon-owned, next
+to its workspace) before the reply; the whole record is capped at 60 KiB.
+`pelican spawn --instructions FILE` is client sugar: after the spawn it sends
+a `write` of the file to `CLAUDE.md` (claude) or `AGENTS.md` (codex).
 
 ```
 > {"v":1,"id":5,"method":"spawn","params":{"name":"web","memory_max":268435456,"argv":["sleep","600"]}}

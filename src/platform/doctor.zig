@@ -408,7 +408,7 @@ test "mcpCheck: warns for remote MCP servers the network policy blocks" {
     try testing.expectEqual(@as(usize, 0), listed.len);
     const missing = try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp, .security = .{ .network = .allow, .egress_allow = &.{"api.anthropic.com"} } });
     try testing.expectEqual(@as(usize, 1), missing.len);
-    try testing.expect(std.mem.indexOf(u8, missing[0].hint, "api.github.com") != null);
+    try testing.expect(std.mem.indexOf(u8, missing[0].hint.?, "api.github.com") != null);
     try testing.expectEqual(@as(usize, 0), (try mcpCheck(a, &.{}, .{ .agent_mcp = &mcp, .security = .{ .network = .host } })).len);
 }
 

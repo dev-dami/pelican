@@ -79,8 +79,14 @@ async function openai(req, res, body) {
   const tools = (body.tools || []).map((t) => t.name || (t.function && t.function.name));
   log('oai tools', tools.join(','));
   let call = null;
-  const mcp = follow ? undefined : mcpTool(tools);
-  if (mcp) call = { name: mcp, arguments: JSON.stringify({ text: MCP_TEXT }) };
+  // codex 0.171 offers MCP tools as {type:"namespace", name:"mcp__<srv>", tools:[...]}.
+  let mcpNs;
+  if (!follow && MCP) for (const t of body.tools || []) {
+    if (t.type === 'namespace') for (const f of t.tools || []) if ((t.name + '__' + f.name).includes(MCP)) mcpNs = mcpNs || { namespace: t.name, name: f.name };
+  }
+  const mcp = follow || mcpNs ? undefined : mcpTool(tools);
+  if (mcpNs) call = { ...mcpNs, arguments: JSON.stringify({ text: MCP_TEXT }) };
+  else if (mcp) call = { name: mcp, arguments: JSON.stringify({ text: MCP_TEXT }) };
   else if (!follow) {
     if (tools.includes('exec_command')) call = { name: 'exec_command', arguments: JSON.stringify({ cmd: TOOL_CMD }) };
     else if (tools.includes('shell_command')) call = { name: 'shell_command', arguments: JSON.stringify({ command: TOOL_CMD }) };

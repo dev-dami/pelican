@@ -106,6 +106,31 @@ The reply streams to stdout, tool calls to stderr; `--json` prints every
 `helper.agent.*` event. `pelican await 'helper.agent.*'` watches turns from
 elsewhere.
 
+Each CLI's own features work per instance, written into its native config
+before every turn:
+
+```sh
+pelican spawn helper --agent claude \
+  --mcp 'docs=python3 tools/mcp_docs.py' \
+  --mcp 'gh=https://api.githubcopilot.com/mcp/' \
+  --hooks hooks.json --settings settings.json --instructions RULES.md
+```
+
+`--mcp` takes a command line (a stdio server, run inside the instance with
+the same isolation), an http(s) URL (a remote server, reached through the
+instance's network policy) or JSON (`{"command","args","env"}` /
+`{"url","headers"}`). `--hooks` is Claude Code hooks JSON (codex reads the
+same schema), `--settings` a fragment merged into the CLI's settings.json /
+config.toml, `--instructions` becomes CLAUDE.md (AGENTS.md for codex).
+
+`[agents.mcp.<name>]` tables and `agents.hooks_file` give every agent
+instance the same servers and hooks. A settings fragment may not touch
+Pelican's security keys (permission mode, base URL and credentials,
+`apiKeyHelper`, the updater, sandbox and approvals): the spawn is refused
+and the message names the key. `pelican write helper CLAUDE.md < file`
+works too: both CLIs read their instructions file from the workspace on
+every turn.
+
 ## Docs
 
 - [Install](docs/INSTALL.md): root and rootless installs, isolation rungs, uninstall

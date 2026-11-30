@@ -33,10 +33,17 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, paths: root.Paths) error{
     var tools = spec.allowed_tools orelse &default_tools;
     if (spec.mcp.len > 0) {
         // The operator configured these servers: their tools are allowed
-        // (`mcp__<server>` covers every tool of that server).
-        const all = try a.alloc([]const u8, tools.len + spec.mcp.len);
+        // (`mcp__<server>` covers every tool of that server). Claude 2.1.333
+        // defers MCP tools behind ToolSearch (observed: the first request
+        // offers ToolSearch, not mcp__*), so that read-only tool is allowed too.
+        const has_ts = for (tools) |x| {
+            if (std.mem.eql(u8, x, "ToolSearch")) break true;
+        } else false;
+        const extra: usize = spec.mcp.len + @intFromBool(!has_ts);
+        const all = try a.alloc([]const u8, tools.len + extra);
         @memcpy(all[0..tools.len], tools);
         for (spec.mcp, 0..) |m, i| all[tools.len + i] = try std.fmt.allocPrint(a, "mcp__{s}", .{m.name});
+        if (!has_ts) all[all.len - 1] = "ToolSearch";
         tools = all;
     }
     if (tools.len > 0) {

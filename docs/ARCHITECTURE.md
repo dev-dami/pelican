@@ -573,6 +573,32 @@ turn timeout.
   checkpoint trees (session/, workspace/, upper/).
 - `sandboxed` is true on full and light, false on limits_only (codex keeps
   its own sandbox there).
+- **Native features** (card d5-mcp, `src/agents/native.zig`): `TurnSpec`
+  carries `mcp: []McpServer` (`name`, `command`/`args`/`env` for stdio or
+  `url`/`headers` for remote), `hooks` (the hooks object as JSON) and
+  `settings` (an operator fragment). Claude: `.claude/pelican-mcp.json`
+  (`{"mcpServers":{n:{"type":"stdio"|"http",...}}}`) passed as
+  `--mcp-config=<file>`, `mcp__<name>` and `ToolSearch` added to
+  `--allowedTools`; settings.json is built as a JSON tree (pelican's keys,
+  the fragment deep-merged, then `"hooks"`). Codex: config.toml is built as
+  a tree (pelican's keys, the fragment merged, `mcp_servers`) and rendered
+  once by `native.renderToml` (plain keys before tables, so nothing
+  collides or lands in the wrong table); hooks go to `.codex/hooks.json`
+  with `--dangerously-bypass-hook-trust` on exec and resume, refused when
+  not `sandboxed`. `native.checkSettings` refuses the security keys
+  (`claude_denied`, `claudeEnvDenied`, `codex_denied`, dotted paths) at
+  spawn and again at every turn. The daemon (`turn.nativeFor`) merges
+  `[agents.mcp.*]` with the instance's `--mcp` (the instance wins a name)
+  and takes the instance's hooks or else `agents.hooks_file` (operator file:
+  owned by root or the daemon user, not group/other-writable, 16 KiB);
+  `agents.optionalFiles(kind)` not in the plan are removed from the home,
+  so a dropped server or hook stops applying. stdio servers and hooks are
+  child processes of the CLI: same cgroup, namespaces, Landlock, seccomp
+  and uid. Remote servers are fetched from inside the instance through its
+  network policy; `turn.remoteMcpWarning` (status) and doctor's `mcpCheck`
+  flag a server that `deny` or `egress_allow` blocks. `agent.json` keeps
+  the instance's own `mcp`, `hooks`, `settings` (capped at 60 KiB in all);
+  the turn's end rewrites it from a deep copy, so they survive.
 - Not yet: governor admission of turns (K live turns, CPU-gated, per the
   ADR), turns queued instead of refused, auto-resume of a hibernated
   instance, re-adopting a turn across a daemon restart.

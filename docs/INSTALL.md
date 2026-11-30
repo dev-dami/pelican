@@ -272,6 +272,74 @@ pelican spawn helper --agent claude
 pelican turn helper "add a README with build steps"
 ```
 
+#### MCP servers, hooks, instructions and settings
+
+Each CLI's own features are written into its native config in the agent
+home before every turn (formats checked against the installed CLIs:
+claude 2.1.333 `--mcp-config` JSON and settings.json `"hooks"`; codex 0.171
+`[mcp_servers.<name>]` in config.toml and `$CODEX_HOME/hooks.json`).
+
+```toml
+[agents]
+hooks_file = "/etc/pelican/agent-hooks.json"   # every agent instance; a spawn's --hooks wins
+
+[agents.mcp.docs]                  # every agent instance; a spawn's --mcp docs=... wins
+command = "python3"                # stdio: runs inside the instance, cwd = the workspace
+args = ["tools/mcp_docs.py"]
+env = ["DOCS_DIR=/workspace/docs"]
+
+[agents.mcp.github]
+url = "https://api.githubcopilot.com/mcp/"     # remote, streamable HTTP
+headers = ["Authorization: Bearer <token>"]
+```
+
+Per instance: `pelican spawn <n> --agent claude|codex --mcp NAME=SPEC
+(repeatable) --hooks FILE --settings FILE --instructions FILE`.
+
+- **MCP, stdio** servers run inside the instance, as its uid, with its
+  isolation (the same as a tool's shell command). The program must exist
+  in the instance: in the image or written to the workspace. Claude gets a
+  `--mcp-config` file and `mcp__<name>` plus `ToolSearch` on its allowlist
+  (claude defers MCP tools behind ToolSearch); codex runs them with its
+  approvals off (`never`, or bypassed on full/light).
+- **MCP, remote** (`url`) servers are reached from inside the instance, so
+  the network policy applies: with `security.network = "deny"` they are
+  unreachable; with `"allow"` their host must be in `security.egress_allow`
+  (an empty list allows any public host). `pelican doctor` and
+  `pelican status <inst>` warn when a configured server is blocked. Headers
+  you put in the config are written into the agent home, which the
+  instance can read: use a token scoped to that server.
+- **Hooks** use the Claude Code schema (`{"SessionStart":[{"hooks":[{"type":
+  "command","command":"..."}]}]}`, bare or wrapped in `{"hooks":...}`).
+  They run inside the instance. Codex runs operator hooks only with
+  `--dangerously-bypass-hook-trust`, which Pelican passes when hooks are
+  configured, and only on the full and light rungs (codex runs hooks
+  outside its own sandbox, which on `limits_only` is all there is): there a
+  codex turn with hooks is refused. `hooks_file` must be owned by root or
+  the daemon user and not group/other-writable.
+- **Instructions**: both CLIs read `CLAUDE.md` / `AGENTS.md` from the
+  workspace every turn, so `pelican write <n> CLAUDE.md < file` works at any
+  time; `--instructions FILE` does that write right after the spawn.
+- **Settings** fragments (JSON objects) are merged into claude's
+  settings.json (deep; `env` merges) or rendered into codex's config.toml
+  (nested objects become tables, merged with Pelican's). Refused with a
+  clear message, naming the key: claude `permissions`, `apiKeyHelper`,
+  `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
+  `otelHeadersHelper`, `autoUpdates*`, `sandbox`, `cleanupPeriodDays`,
+  `hooks`, `forceLogin*`, `mcpServers`, `enableAllProjectMcpServers`,
+  `disableBypassPermissionsMode`, and `env` keys for the base URL,
+  credentials, provider (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*`, `AWS_*`, ...),
+  updater, telemetry, proxy and TLS; codex `model_provider(s)`,
+  `sandbox_mode`, `sandbox_workspace_write`, `approval_policy`,
+  `approvals_reviewer`, `check_for_update_on_startup`, `mcp_servers`,
+  `profile(s)`, `chatgpt_base_url`, `openai_base_url`, `forced_login_*`,
+  `cli_auth_credentials_store`, `hooks`, `features.plugins|apps|hooks`. A
+  value claude itself rejects makes `claude -p` ignore the whole settings
+  file (its behaviour), so keep fragments to keys claude knows.
+
+A server or hook removed from the config stops applying at the next turn
+(the old file is removed from the agent home).
+
 ### Changing settings on a running daemon
 
 ```sh
