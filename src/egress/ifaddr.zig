@@ -9,9 +9,6 @@ const fd_t = linux.fd_t;
 
 pub const max_addrs = 512;
 const refresh_ms = 5000;
-/// A miss re-dumps (an address added since the last dump is caught at
-/// once), at most this often.
-const miss_refresh_ms = 250;
 
 fn ok(rc: usize) bool {
     return linux.errno(rc) == .SUCCESS;
@@ -134,16 +131,23 @@ pub const Cache = struct {
     }
 
     /// Whether `a` (IPv4-mapped IPv6 compared as IPv4) is a host address.
-    /// True on any error (fail closed). The list is re-dumped every 5 s,
-    /// and on a miss when the last dump is older than 250 ms.
+    /// True on any error (fail closed). Hits use the list cached up to 5 s;
+    /// a miss is answered only from a fresh dump (fail closed).
     pub fn isLocal(c: *Cache, a_in: IpAddress) bool {
         const a = unmap(a_in);
         c.acquireLock();
         defer c.lock.unlock();
         const now = monoMs();
-        if (!c.valid or now -% c.fetched_ms >= refresh_ms) if (!c.refresh(now)) return true;
+        // Hits may come from the cache (5 s). A "not local" answer never
+        // does: a miss is only trusted from a dump made for this call, so
+        // an address added since the last dump cannot pass as remote.
+        var dumped = false;
+        if (!c.valid or now -% c.fetched_ms >= refresh_ms) {
+            if (!c.refresh(now)) return true;
+            dumped = true;
+        }
         if (c.has(a)) return true;
-        if (now -% c.fetched_ms < miss_refresh_ms) return false;
+        if (dumped) return false;
         if (!c.refresh(now)) return true;
         return c.has(a);
     }
@@ -213,4 +217,14 @@ test "parseChunk: NLM_F_DUMP_INTR fails the dump closed; DONE ends it" {
     n = 0;
     std.mem.writeInt(u16, msg[6..8], NLM_F_DUMP_INTR | 2, .little); // MULTI | DUMP_INTR
     try testing.expectError(error.Netlink, parseChunk(&msg, &out, &n));
+}
+
+test "isLocal: a miss on a cached list re-dumps, so a newly added address is never called remote" {
+    var c: Cache = .{};
+    // Prime the cache, then forge it to miss 127.0.0.1 (as if lo's address
+    // were added after the dump): the answer must still be "local".
+    try testing.expect(c.isLocal(try IpAddress.parse("127.0.0.1", 0)));
+    c.n = 0;
+    try testing.expect(c.isLocal(try IpAddress.parse("127.0.0.1", 0)));
+    try testing.expect(!c.isLocal(try IpAddress.parse("192.0.2.77", 0)));
 }
