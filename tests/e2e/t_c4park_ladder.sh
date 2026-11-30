@@ -15,7 +15,8 @@
 # Rootless: freeze needs a delegated cgroup; without one the park tests
 # SKIP (the daemon reports no cgroup).
 # Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-c4park-<pid>*
-# (root), /run/pelican-test-c4park-<pid> (fake agent CLI, root), users
+# (root), /var/lib/pelican-test-c4park-XXXX (fake agent CLI: /run and /tmp are
+# noexec or o+w here; root only), users
 # ptc4psb<pid> / ptc4p<pid>; removes exactly those.
 # SKIP (exit 0) without zig (helper build) or, for the reclaim part, swap.
 set -uo pipefail
@@ -105,7 +106,7 @@ if [[ $is_root -eq 1 ]]; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb"; exit 1; }
   sb_created=1
   # Fake agent CLI where every dir on its path is root-owned, not o+w.
-  fake_dir="/run/pelican-test-c4park-$$"; mkdir -m 755 "$fake_dir" && cp "$HOG" "$fake_dir/claude" && chmod 755 "$fake_dir/claude"
+  fake_dir="$(mktemp -d /var/lib/pelican-test-c4park-XXXX)" && chmod 755 "$fake_dir" && cp "$HOG" "$fake_dir/claude" && chmod 755 "$fake_dir/claude"
 fi
 swap_free_kb="$(awk '/^SwapFree:/ {print $2}' /proc/meminfo)"
 echo "# t_c4park: uid=$(id -u) work=$work swapfree=${swap_free_kb}kB binary=$PELICAN"
@@ -117,6 +118,9 @@ write_config() {
   cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
 [host]
 memory = "256MiB"
+
+[runtime]
+max_active_instances = 6
 
 [instance]
 memory_min = "32MiB"
