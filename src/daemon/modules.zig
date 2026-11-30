@@ -98,7 +98,9 @@ const Pending = struct {
 };
 
 /// A daemon event waiting for dispatch (Modules.held_events).
-const HeldEvent = struct { topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32, chain: u32 };
+/// `deliver_only`: not journaled and fires no actions (pelican.action.failed),
+/// but queued like any event so it never overtakes the event behind it.
+const HeldEvent = struct { topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32, chain: u32 = 0, deliver_only: bool = false };
 
 /// Events this many action hops away from a request or tick fire no
 /// further actions (journaled and delivered still): a rule loop such as
@@ -198,6 +200,8 @@ pub const Modules = struct {
     sandbox: ?struct { uid: u32, gid: u32 } = null,
     /// Test hooks: fail instance limit writes / bookkeeping after launch.
     fail_limits: bool = false,
+    /// Test hook: queueing a held event fails (out of memory).
+    fail_hold: bool = false,
     fail_after_launch: bool = false,
     /// Test hook: instance cgroup removal fails.
     fail_remove: bool = false,
@@ -1062,17 +1066,31 @@ pub const Modules = struct {
     /// event is about instance `subject`: only its owner (and admins) may
     /// await it, and actions it fires act with the owner's rights.
     fn publish(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, subject: []const u8) void {
+        // Owner read now: the subject may be forgotten before dispatch (a
+        // rejected request), and its events stay its owner's.
+        self.hold(.{ .topic = topic, .source = source, .owner = self.owners.get(subject), .payload = payload });
+    }
+
+    /// Queue `ev` behind every event before it, then dispatch if nothing
+    /// holds. If it cannot be queued (out of memory) it is dispatched at
+    /// once when that is safe (no plan in flight, not dispatching), else
+    /// dropped with a loud log line.
+    fn hold(self: *Modules, ev_in: HeldEvent) void {
+        var ev = ev_in;
+        ev.chain = if (self.flushing) self.chain + 1 else 0;
         const oa = self.out_arena.allocator();
-        self.held_events.append(self.gpa, .{
-            .topic = oa.dupe(u8, topic) catch return,
-            .source = oa.dupe(u8, source) catch return,
-            // Read now: the subject may be forgotten before dispatch (a
-            // rejected request), and its events stay its owner's.
-            .owner = self.owners.get(subject),
-            .payload = payload,
-            .chain = if (self.flushing) self.chain + 1 else 0,
-        }) catch return;
-        self.flushEvents();
+        queued: {
+            const topic = oa.dupe(u8, ev.topic) catch break :queued;
+            const source = oa.dupe(u8, ev.source) catch break :queued;
+            if (self.fail_hold) break :queued;
+            self.held_events.append(self.gpa, .{ .topic = topic, .source = source, .owner = ev.owner, .payload = ev.payload, .chain = ev.chain, .deliver_only = ev.deliver_only }) catch break :queued;
+            self.flushEvents();
+            return;
+        }
+        if (self.hold_depth == 0 and !self.flushing) {
+            self.say("events: out of memory queueing {s}; dispatched at once", .{ev.topic});
+            self.dispatchHeld(ev);
+        } else self.say("events: OUT OF MEMORY: event {s} could not be queued and was DROPPED (no awaiter or action sees it)", .{ev.topic});
     }
 
     fn holdEvents(self: *Modules) void {
@@ -1098,8 +1116,14 @@ pub const Modules = struct {
         while (i < self.held_events.items.len) : (i += 1) {
             const ev = self.held_events.items[i];
             self.chain = ev.chain;
-            self.dispatchEvent(ev.topic, ev.source, ev.payload, ev.owner);
+            self.dispatchHeld(ev);
         }
+    }
+
+    fn dispatchHeld(self: *Modules, ev: HeldEvent) void {
+        if (!ev.deliver_only) return self.dispatchEvent(ev.topic, ev.source, ev.payload, ev.owner);
+        self.out.append(self.gpa, .{ .topic = ev.topic, .source = ev.source, .payload = ev.payload, .owner = ev.owner }) catch
+            self.say("events: OUT OF MEMORY: {s} not delivered", .{ev.topic});
     }
 
     fn dispatchEvent(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32) void {
@@ -1865,12 +1889,8 @@ pub const Modules = struct {
         o.str(oa, "topic", oa.dupe(u8, topic) catch return) catch return;
         o.str(oa, "reason", why) catch return;
         if (state.len > 0) o.str(oa, "state", state) catch return;
-        self.out.append(self.gpa, .{
-            .topic = "pelican.action.failed",
-            .source = "pelican",
-            .payload = o.value(),
-            .owner = owner,
-        }) catch {};
+        // Queued, so it reaches awaiters after the event that fired it.
+        self.hold(.{ .topic = "pelican.action.failed", .source = "pelican", .payload = o.value(), .owner = owner, .deliver_only = true });
     }
 
     fn emit(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, topic: []const u8, source: []const u8, payload: ?std.json.Value) be.Outcome(be.EmitResult) {
@@ -3496,6 +3516,49 @@ test "jf-judge: an action on an existing instance that is not running publishes 
         saw = true;
     }
     try std.testing.expect(saw);
+}
+
+test "jf: pelican.action.failed is queued behind the daemon event that fired it; a hold that cannot grow is not silent" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const toml =
+        \\[actions.go]
+        \\on = "pelican.daemon.go"
+        \\instance = "ws"
+        \\command = ["/bin/true"]
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "ws" }) == .ok); // exists, never runs
+    _ = b.drain(a);
+    const logbuf = try a.alloc(u8, 16 << 10);
+    var log: std.Io.Writer = .fixed(logbuf);
+    m.log = &log;
+    // Published inside a held operation and outside one: same order.
+    for ([_]bool{ true, false }) |held| {
+        if (held) m.holdEvents();
+        m.publish("pelican.daemon.go", "pelican", null, "");
+        if (held) m.releaseEvents();
+        const evs = b.drain(a);
+        try std.testing.expectEqual(@as(usize, 2), evs.len);
+        try std.testing.expectEqualStrings("pelican.daemon.go", evs[0].topic);
+        try std.testing.expectEqualStrings("pelican.action.failed", evs[1].topic);
+    }
+    // Queueing fails at top level: dispatched at once, and said.
+    m.fail_hold = true;
+    m.publish("pelican.daemon.note", "pelican", null, "");
+    try std.testing.expectEqual(@as(usize, 1), countTopic(b.drain(a), "pelican.daemon.note"));
+    try std.testing.expect(std.mem.indexOf(u8, log.buffered(), "dispatched at once") != null);
+    // ...and inside a plan, where dispatch would re-enter: dropped loudly.
+    m.holdEvents();
+    m.publish("pelican.daemon.note", "pelican", null, "");
+    m.releaseEvents();
+    m.fail_hold = false;
+    try std.testing.expectEqual(@as(usize, 0), countTopic(b.drain(a), "pelican.daemon.note"));
+    try std.testing.expect(std.mem.indexOf(u8, log.buffered(), "OUT OF MEMORY") != null);
 }
 
 test "jf-judge: hibernate_after hibernates an action-spawned instance after <id>.completed" {
