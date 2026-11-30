@@ -1007,7 +1007,10 @@ test "create agent: copied userland, closure, passwd/gitconfig, mountpoints, siz
     try std.testing.expect(std.mem.startsWith(u8, pw, "root:x:0:0:pelican agent:/workspace:/bin/sh\n"));
     const gc = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/gitconfig" }), a, .limited(4096));
     try std.testing.expect(std.mem.indexOf(u8, gc, "email = agent@pelican.invalid") != null);
-    try std.testing.expect(std.mem.indexOf(u8, gc, "directory = *") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gc, "directory = /workspace\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gc, "directory = *") == null);
+    const ca = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/ssl/certs/ca-certificates.crt" }), a, .limited(8 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, ca, "-----BEGIN CERTIFICATE-----") != null);
     if (rep.host.git_remote_http) |rh| {
         var buf: [256]u8 = undefined;
         const dir = std.fs.path.dirname(rh.real).?;
@@ -1038,10 +1041,11 @@ test "create agent: copied userland, closure, passwd/gitconfig, mountpoints, siz
         try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
         try std.testing.expect(std.mem.startsWith(u8, r.stdout, "git version"));
     }
-    // A tiny cap fails the build with a clear message, publishing nothing.
+    // A tiny cap stops the build during the copy (busybox alone is ~2 MB),
+    // with a clear message, publishing nothing.
     var d2: builder.Diag = .{};
     try std.testing.expectError(error.BuildFailed, builder.createAgent(a, io, t.path, "agent2", .{ .agent_max_bytes = 1024 * 1024 }, &d2));
-    try std.testing.expect(std.mem.indexOf(u8, d2.msg(), "the limit for this image") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d2.msg(), "size cap of 1048576 bytes during the copy") != null);
     try std.testing.expect(!store.exists(io, a, t.path, "agent2"));
 }
 
@@ -1081,4 +1085,41 @@ test "extend bind: spec: validated, recorded as a read-only bind with a mountpoi
         try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{w}, .{}, &d));
         try std.testing.expect(d.msg().len > 0);
     }
+}
+
+test "bind: spec refuses policy-denied sources and dirs holding a socket" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    for ([_][]const u8{ "bind:/:/opt/x", "bind:/etc:/opt/x", "bind:/root:/opt/x", "bind:/dev:/opt/x" }) |w| {
+        d = .{};
+        try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{w}, .{}, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.msg(), "refusing source") != null);
+    }
+    // The data dir itself (and anything under it).
+    d = .{};
+    try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{try std.fmt.allocPrint(a, "bind:{s}/images:/opt/x", .{t.path})}, .{}, &d));
+    // Configured pelican dirs.
+    const cfg = try std.fmt.allocPrint(a, "{s}-cfg", .{t.path});
+    try Dir.cwd().createDirPath(io, cfg);
+    defer Dir.cwd().deleteTree(io, cfg) catch {};
+    d = .{};
+    try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{try std.fmt.allocPrint(a, "bind:{s}:/opt/x", .{cfg})}, .{ .deny_bind_roots = &.{cfg} }, &d));
+    // A unix socket two levels down.
+    const sd = try std.fmt.allocPrint(a, "{s}-sock/sub", .{t.path});
+    try Dir.cwd().createDirPath(io, sd);
+    defer Dir.cwd().deleteTree(io, std.fs.path.dirname(sd).?) catch {};
+    const sp = try std.fmt.allocPrintSentinel(a, "{s}/s.sock", .{sd}, 0);
+    const fd: i32 = @intCast(std.os.linux.socket(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM, 0));
+    defer _ = std.os.linux.close(fd);
+    var addr: std.os.linux.sockaddr.un = .{ .family = std.os.linux.AF.UNIX, .path = undefined };
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..sp.len], sp);
+    try std.testing.expectEqual(@as(usize, 0), std.os.linux.bind(fd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.un)));
+    d = .{};
+    try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{try std.fmt.allocPrint(a, "bind:{s}:/opt/x", .{std.fs.path.dirname(sd).?})}, .{}, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "socket") != null);
 }

@@ -92,9 +92,12 @@ pub const Options = struct {
     /// as it would pass either.
     copy_max_bytes: u64 = 4 << 30,
     copy_max_entries: u64 = 500_000,
-    /// HOME of the caller; `<home>/.local/bin` is searched for claude/codex
-    /// by the `agent` image (for the libraries claude needs).
-    home: ?[]const u8 = null,
+    /// How the `agent` image finds git, certs and claude (for the libraries
+    /// claude needs). null: `path_env`, privileged when euid 0.
+    agents_lookup: ?platform.agents.Lookup = null,
+    /// pelican's own config, data and run dirs: a `bind:` source may be
+    /// none of them, under none of them, and contain none of them.
+    deny_bind_roots: []const []const u8 = &.{},
     /// The `agent` image's copied layer must stay under this.
     agent_max_bytes: u64 = agent_max_bytes,
 };
@@ -132,6 +135,9 @@ pub const lib_dirs = [_][]const u8{
     "/usr/local/lib",        "/lib",
     "/usr/lib",
 };
+
+/// Entries a `bind:` source dir may hold (scanned for sockets at build).
+pub const bind_scan_max_entries: u64 = 200_000;
 
 /// The minimal image must stay under this (§7).
 pub const minimal_max_bytes: u64 = 5 * 1024 * 1024;
@@ -650,15 +656,18 @@ const agent_passwd =
 ;
 
 /// System git config: an identity (git refuses to commit without one when
-/// the hostname has no domain), any workspace owner accepted (the
-/// workspace may belong to another uid than the instance's), and the CA
+/// the hostname has no domain), repos in the workspace accepted whoever
+/// owns them (the workspace may belong to another uid than the instance's;
+/// only /workspace, its children and the agent home, never `*`), and the CA
 /// bundle the image ships.
 const agent_gitconfig =
     \\[user]
     \\    name = Pelican Agent
     \\    email = agent@pelican.invalid
     \\[safe]
-    \\    directory = *
+    \\    directory = /workspace
+    \\    directory = /workspace/*
+    \\    directory = /home/agent
     \\[init]
     \\    defaultBranch = main
     \\[http]
@@ -703,7 +712,8 @@ pub fn createAgent(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name:
 }
 
 pub fn createAgentReport(arena: std.mem.Allocator, io: Io, data_dir: []const u8, name: []const u8, opts: Options, diag: *Diag, rep: *AgentReport) Error!store.Manifest {
-    const host = try platform.agents.find(arena, io, .{ .path_env = opts.path_env, .home = opts.home });
+    const lookup = opts.agents_lookup orelse platform.agents.Lookup{ .path_env = opts.path_env, .privileged = privileged() };
+    const host = try platform.agents.find(arena, io, lookup);
     rep.host = host;
     const git = host.git orelse {
         diag.set("the agent image needs git on the host and none is in PATH ({s}); install it (Ubuntu: apt install git)", .{opts.path_env});
@@ -720,12 +730,33 @@ pub fn createAgentReport(arena: std.mem.Allocator, io: Io, data_dir: []const u8,
         return error.BuildFailed;
     };
     defer fsx.close(cf.fd);
+    // Only a PEM bundle of certificates from the system cert dirs: never
+    // copy an arbitrary (or secret) host file into a shared layer.
+    if (!platform.agents.certPathAllowed(cf.real)) {
+        diag.set("CA bundle {s} is outside /etc/ssl, /usr/share/ca-certificates and /etc/pki; refusing to copy it", .{cf.real});
+        return error.BuildFailed;
+    }
+    const cert_max = 4 * 1024 * 1024;
+    if (cf.st.size > cert_max) {
+        diag.set("CA bundle {s} is larger than {d} bytes; refusing it", .{ cf.real, cert_max });
+        return error.BuildFailed;
+    }
+    const cert_buf = try arena.alloc(u8, @intCast(cf.st.size));
+    const cn = (fsx.FdSource{ .fd = cf.fd }).readAt(cert_buf, 0) catch 0;
+    const cert_data = cert_buf[0..cn];
+    platform.agents.checkCertPem(cert_data) catch {
+        diag.set("CA bundle {s} is not a PEM file of certificates (needs -----BEGIN CERTIFICATE-----, no PRIVATE KEY); refusing it", .{cf.real});
+        return error.BuildFailed;
+    };
 
     var st = try Stage.begin(arena, io, data_dir, name, opts, diag);
     defer st.end();
+    // The size cap is enforced while copying, not only at publication.
+    st.limits.bytes_left = @min(st.limits.bytes_left, opts.agent_max_bytes);
     var x: Ext = .{ .st = &st, .lowers = &.{}, .opts = opts, .diag = diag, .binds = .empty, .copied = .empty };
     var skipped: std.ArrayList(u8) = .empty;
-    buildAgent(&x, b, cf, git, host, &skipped) catch |e| {
+    buildAgent(&x, b, cert_data, git, host, &skipped) catch |e| {
+        if (e == error.LimitExceeded and diag.len == 0) diag.set("agent image passed its size cap of {d} bytes during the copy; aborted, nothing published", .{opts.agent_max_bytes});
         st.limitMsg(e, opts);
         if (diag.len == 0) diag.set("building agent layer failed: {s}", .{@errorName(e)});
         return switch (e) {
@@ -742,7 +773,7 @@ pub fn createAgentReport(arena: std.mem.Allocator, io: Io, data_dir: []const u8,
     }, opts.agent_max_bytes, opts.store_budget_bytes);
 }
 
-fn buildAgent(x: *Ext, b: Busybox, cf: HostFile, git: platform.agents.Tool, host: platform.agents.Host, skipped: *std.ArrayList(u8)) !void {
+fn buildAgent(x: *Ext, b: Busybox, cert_data: []const u8, git: platform.agents.Tool, host: platform.agents.Host, skipped: *std.ArrayList(u8)) !void {
     const st = x.st;
     const a = st.arena;
     try buildMinimalWith(st, b.hf, b.applets, agent_passwd);
@@ -757,7 +788,7 @@ fn buildAgent(x: *Ext, b: Busybox, cf: HostFile, git: platform.agents.Tool, host
     try st.writeFile("etc/environment", envf.items, 0o644);
     try st.mkdir("etc/ssl", 0o755);
     try st.mkdir("etc/ssl/certs", 0o755);
-    try st.copyFrom(cf.fd, "etc/ssl/certs/ca-certificates.crt", 0o444);
+    try st.writeFile("etc/ssl/certs/ca-certificates.crt", cert_data, 0o444);
     try st.mkdir("opt", 0o755);
     try st.mkdir("opt/pelican", 0o755);
     try st.mkdir("opt/pelican/agents", 0o755);
@@ -1065,6 +1096,13 @@ const Ext = struct {
             self.diag.set("bind:{s}: no such file or directory on the host: {s}", .{ v, src });
             return error.BadSpec;
         };
+        var roots: std.ArrayList([]const u8) = .empty;
+        try roots.appendSlice(self.st.arena, self.opts.deny_bind_roots);
+        try roots.append(self.st.arena, self.st.data_dir);
+        if (store.bindSourceRefusal(real, roots.items)) |why| {
+            self.diag.set("bind:{s}: refusing source {s}: {s}. Bind tool install dirs (e.g. ~/.local/share/claude/versions)", .{ v, real, why });
+            return error.BadSpec;
+        }
         const fd = fsx.openTrusted(real, .path, privileged()) catch |e| {
             self.diag.set("bind:{s}: {s}", .{ v, switch (e) {
                 error.Untrusted => "untrusted source: every component must be root-owned and not group/other-writable for a privileged build",
@@ -1075,6 +1113,22 @@ const Ext = struct {
         defer fsx.close(fd);
         const st = try fsx.fstat(fd);
         if (st.isDir()) {
+            // No unix socket (or fifo/device) anywhere below: a bound socket
+            // would be a door out of the sandbox. Bounded walk.
+            const dfd = fsx.openNoLinks(real, true) catch |e| {
+                self.diag.set("bind:{s}: cannot open {s}: {s}", .{ v, real, @errorName(e) });
+                return error.BadSpec;
+            };
+            defer fsx.close(dfd);
+            var budget: u64 = bind_scan_max_entries;
+            store.noSocketsIn(dfd, &budget, 0) catch |e| {
+                self.diag.set("bind:{s}: refusing source {s}: {s}", .{ v, real, switch (e) {
+                    error.SocketFound => "it contains a socket, fifo or device node",
+                    error.TooBig => "it is too large or deep to check for sockets (bind a tool install dir, not a tree like /var)",
+                    else => @errorName(e),
+                } });
+                return error.BadSpec;
+            };
             try self.st.mkdir(dst, 0o755);
             try self.binds.append(self.st.arena, .{ .src = real, .dst = try self.st.arena.dupe(u8, dst) });
         } else if (st.isReg()) {

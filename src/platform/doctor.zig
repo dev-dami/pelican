@@ -318,7 +318,14 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var p = try probe_mod.probeWith(arena, ctx.env);
-    p.agent = try agents.find(arena, ctx.io, .{ .path_env = ctx.env.get("PATH") orelse "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", .home = ctx.env.get("HOME") });
+    // Configured [agents] paths first; as root no HOME search and only
+    // files owned by root (or SUDO_UID) count.
+    var lookup = agents.Lookup.forProcess(ctx.env);
+    if (configAgents(arena, ctx)) |ag| {
+        lookup.claude_path = ag.claude;
+        lookup.codex_path = ag.codex;
+    }
+    p.agent = try agents.find(arena, ctx.io, lookup);
     var r = try buildReport(arena, p);
     r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
     r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
@@ -328,6 +335,13 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
 
 /// security.network from the config file the daemon would read; null when
 /// it cannot be read (doctor still runs).
+fn configAgents(arena: std.mem.Allocator, ctx: *Ctx) ?config.Agents {
+    const path = config.resolvePath(arena, ctx.env, null) catch return null;
+    var d: config.Diag = .{};
+    const cfg = config.loadFile(arena, ctx.io, path, &d) catch return null;
+    return cfg.agents;
+}
+
 fn configNetwork(arena: std.mem.Allocator, ctx: *Ctx) ?config.Network {
     const path = config.resolvePath(arena, ctx.env, null) catch return null;
     var d: config.Diag = .{};

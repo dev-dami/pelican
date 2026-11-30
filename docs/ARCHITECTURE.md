@@ -284,16 +284,17 @@ built from the host's own binaries: no downloads, no package manager.
 | shell + coreutils | static busybox (`busybox-static`) | copy + applet links, as `minimal` |
 | git, `git-remote-http(s)` | host git (`/usr/lib/git-core`) | copy + ELF closure (PT_INTERP + DT_NEEDED, from `elf.zig`) |
 | ssh, rg | host, when present | copy + ELF closure; skipped with a warning if absent |
-| CA certificates | `/etc/ssl/certs/ca-certificates.crt` | copy (one bundle file) |
+| CA certificates | `/etc/ssl/certs/ca-certificates.crt` | copy (one bundle file; its realpath must be under `/etc/ssl`, `/usr/share/ca-certificates` or `/etc/pki`, and it must be PEM certificates with no `PRIVATE KEY`) |
 | C.UTF-8 locale, git templates | `/usr/lib/locale/C.utf8`, `/usr/share/git-core/templates` | copy |
 | glibc compat libs (libm, libdl, librt, libpthread, libgcc_s, libstdc++) and claude's own closure | host lib dirs | copy, so a bound claude (a glibc Bun build) runs |
 | `/etc/passwd`, `/etc/group` | generated | root (the instance user, uid 0 in its user namespace) with HOME `/workspace` |
-| `/etc/gitconfig` | generated | identity `Pelican Agent <agent@pelican.invalid>`, `safe.directory=*`, `init.defaultBranch=main`, CA bundle |
+| `/etc/gitconfig` | generated | identity `Pelican Agent <agent@pelican.invalid>`, `safe.directory` = `/workspace`, `/workspace/*` and `/home/agent` (never `*`), `init.defaultBranch=main`, CA bundle |
 | `/etc/profile`, `/etc/environment` | generated | `LANG=LC_ALL=C.UTF-8`, `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS` |
 | `/opt/pelican/agents/{claude,codex}` | empty dirs | mountpoints for the agent CLIs |
 
-On Ubuntu 24.04 the layer is about 36 MiB on disk. A hard cap of 128 MiB fails
-the build if something unexpected gets pulled in. Copies rather than binds keep
+On Ubuntu 24.04 the layer is about 36 MiB on disk. A hard cap of 128 MiB is
+charged while files are copied, so a build that would pass it aborts mid-copy
+and publishes nothing. Copies rather than binds keep
 the image independent of host upgrades. They also mean the full rung needs no
 image binds just to run git.
 
@@ -305,12 +306,27 @@ same binds can be baked into a derived image with
 `pelican image extend agent --with bind:/host/dir:/opt/pelican/agents/claude`.
 `bind:` sources are resolved to their realpath at build time and, as root, must
 sit on a root-owned, not group/other-writable chain (checked again at every
-launch). Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime`
-are refused. In v0.2 the full-rung isolation does not mount image binds yet (the
-daemon logs `host binds not mounted`), so a turn must do the bind itself until
-isolation supports `Rootfs` binds. Discovery of git, certs, claude and codex
-(with versions read from the install layout, never by running them) lives in
-`platform/agents.zig`. `pelican doctor` and the image builder both use it.
+launch). A source is refused when it is `/`, `/root`, `/home` or a whole
+`/home/<user>`; when it is, lies under, or contains `/proc`, `/sys`, `/dev`,
+`/run`, `/var/run`, `/etc/ssh`, `/etc/sudoers.d`, pelican's config, data or
+run dir, or the password files (`/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`);
+when a component of its path is a credential dir (`.ssh`, `.gnupg`, `.aws`,
+`.kube`, `.docker`, `.config`, `.claude`, `.codex`); or when anything under
+it is a unix socket, fifo or device node. The socket walk never follows
+links and is bounded (200,000 entries, 32 levels; a bigger tree is refused).
+It runs at build time only. The path rules are checked again at every launch.
+Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime` are
+refused. The full rung mounts every image bind read-only, nosuid and nodev
+(isolation `Rootfs.binds`). A bind whose source cannot be opened or mounted
+fails the launch; the instance never starts without it.
+
+Discovery of git, certs, claude and codex (with versions read from the
+install layout, never by running them) lives in `platform/agents.zig`.
+`pelican doctor` and the image builder both use it. Configured `[agents]
+claude`/`codex` paths win. Otherwise PATH is searched, plus `~/.local/bin`
+when not root. As root, only files owned by root (or by `SUDO_UID`) count.
+Codex's `package.json` is opened `O_NOFOLLOW|O_NONBLOCK`, must be a regular
+file and is read up to 256 KiB.
 
 ## 8. Performance-first design
 

@@ -180,6 +180,16 @@ if [[ ${#withs[@]} -gt 0 ]]; then
   if out="$(P image extend agent "${withs[@]}" --name agent-clis 2>&1)"; then ok "extend agent with bind: claude/codex"; img=agent-clis
   else notok "extend agent with bind:"; diag "$out"; fi
   out="$(P image extend agent --with bind:/proc:/proc 2>&1)"; [[ "$out" == *reserved* ]] && ok "bind: onto /proc refused" || { notok "bind: /proc not refused"; diag "$out"; }
+  badfail=0
+  for bad in / /root /etc /var/lib "$PELICAN_DATA_DIR" "$PELICAN_CONFIG_DIR" /run /dev; do
+    out="$(P image extend agent --with "bind:$bad:/opt/x" --name agent-bad 2>&1)"
+    [[ $? -ne 0 && "$out" == *"refusing source"* ]] || { notok "bind source $bad not refused"; diag "$out"; badfail=1; }
+  done
+  [[ $badfail -eq 0 ]] && ok "bind sources /, /root, /etc, /var/lib, pelican dirs, /run, /dev refused"
+  sockd="$work/sockdir"; mkdir -p "$sockd/sub"
+  python3 -I -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$sockd/sub/s.sock"
+  out="$(P image extend agent --with "bind:$sockd:/opt/x" --name agent-sock 2>&1)"
+  [[ "$out" == *socket* ]] && ok "bind source containing a unix socket refused" || { notok "socket source not refused"; diag "$out"; }
 fi
 
 # network = "allow": own netns, egress only through the daemon's CONNECT
@@ -204,44 +214,32 @@ diag "$out"
 out="$(X 'ls /opt/pelican/agents/; test -d /tmp && touch /tmp/x && echo tmp-ok')"
 [[ "$out" == *claude*codex*tmp-ok* ]] && ok "/opt/pelican/agents/{claude,codex} and writable /tmp" || { notok "mountpoints/tmp"; diag "$out"; }
 
-# Agent CLIs bound at /opt/pelican/agents/<kind>. The full rung mounts image
-# binds only once isolation supports them (the daemon logs "host binds not
-# mounted" until then); meanwhile the same rootfs is assembled here the way
-# isolation will (layer + the manifest's read-only binds, private mount ns,
-# chroot as the sandbox uid) so the image itself is still proven.
-in_rootfs() { # $1 = command; runs in layer + binds of $img
-  local spec="$work/$img.binds"
-  local lowers
-  lowers="$(P image inspect "$img" | python3 -I -c '
-import json, sys
-v = json.load(sys.stdin)
-with open(sys.argv[1], "w") as f:
-    for b in v["binds"]: f.write(b["src"] + "\t" + b["dst"].lstrip("/") + "\n")
-print(":".join(reversed(v["lower"])))' "$spec")" || return 1
-  local root="$work/root-$img"; mkdir -p "$root"
-  unshare --mount --propagation private sh -c '
-    set -e; r="$1"; mount -t overlay -o "lowerdir=$2" overlay "$r"; mount -t tmpfs -o size=16m t "$r/workspace"; mount -t tmpfs -o size=16m t "$r/tmp"
-    mount -t proc proc "$r/proc"; mount --rbind /dev "$r/dev"
-    while IFS="	" read -r src dst; do mount --bind -o ro "$src" "$r/$dst"; mount -o remount,bind,ro,nosuid,nodev "$r/$dst"; done <"$3"
-    exec chroot --userspec="$4:$4" "$r" /bin/sh -c "cd /workspace; HOME=/workspace; export HOME; $5"' _ \
-    "$root" "$lowers" "$spec" "$(id -u "$sb")" "$1" 2>&1
-}
-if [[ $img == agent-clis ]] && grep -q "host binds not mounted" "$logf"; then
-  where="assembled rootfs (isolation has no bind support yet)"; run=in_rootfs
-  skip "bound CLIs inside a pelican instance: isolation does not mount image binds yet"
-else where="instance"; run=X; fi
+# Agent CLIs bound at /opt/pelican/agents/<kind> through the image's binds,
+# mounted read-only by the full rung (isolation Rootfs.binds).
+out="$(X 'grep " /opt/pelican/agents/" /proc/self/mountinfo')"
+if [[ $img == agent-clis ]]; then
+  want=claude; [[ -z "$claude_bin" ]] && want=codex
+  if grep -Eq " /opt/pelican/agents/$want ro,nosuid,nodev[, ]" <<<"$out"; then ok "binds mounted read-only, nosuid, nodev"; else notok "bind mount flags"; diag "$out"; fi
+fi
 if [[ -n "$claude_bin" && $img == agent-clis ]]; then
-  out="$($run "/opt/pelican/agents/claude/$(basename "$claude_bin") --version")"
-  [[ "$out" == *"Claude Code"* ]] && ok "bound claude starts in $where: $out" || { notok "bound claude --version in $where"; diag "$out"; }
+  out="$(X "/opt/pelican/agents/claude/$(basename "$claude_bin") --version")"
+  [[ "$out" == *"Claude Code"* ]] && ok "bound claude starts in the instance: $out" || { notok "bound claude --version in the instance"; diag "$out"; }
+  out="$(X "touch /opt/pelican/agents/claude/x 2>&1 || echo refused")"
+  [[ "$out" == *refused* ]] && ok "bound claude dir is read-only" || { notok "bound dir writable"; diag "$out"; }
 else skip "no host claude"; fi
 if [[ -n "$codex_bin" && $img == agent-clis ]]; then
-  out="$($run "/opt/pelican/agents/codex/bin/codex --version")"
-  [[ "$out" == codex-cli* ]] && ok "bound codex starts in $where: $out" || { notok "bound codex --version in $where"; diag "$out"; }
+  out="$(X "/opt/pelican/agents/codex/bin/codex --version")"
+  [[ "$out" == codex-cli* ]] && ok "bound codex starts in the instance: $out" || { notok "bound codex --version in the instance"; diag "$out"; }
 else skip "no host codex"; fi
-if [[ $img == agent-clis && $run == in_rootfs ]]; then
-  out="$(in_rootfs 'git init -q r && cd r && echo x > f && git add f && git commit -qm c && git log --format=%s')"
-  [[ "$out" == c ]] && ok "git commit as the sandbox uid in the assembled rootfs" || { notok "git in assembled rootfs"; diag "$out"; }
-fi
+
+# A bind whose source is gone must refuse the launch, never start without it.
+mkdir -p "$work/tooldir"; echo t >"$work/tooldir/t"
+if out="$(P image extend agent --with "bind:$work/tooldir:/opt/tool" --name agent-gone 2>&1)"; then
+  rm -rf "$work/tooldir"
+  if out="$(P spawn gone --image agent-gone -- /bin/sh -c "sleep 30; : $mark" 2>&1)"; then
+    notok "spawn with a missing bind source must fail"; diag "$out"; P destroy gone >/dev/null 2>&1
+  else ok "spawn refused: bind source missing ($(head -c 160 <<<"$out"))"; fi
+else notok "extend with a temp bind"; diag "$out"; fi
 
 # TLS: local HTTPS server with a test-only CA. git must verify it with that CA
 # (handshake passes, then HTTP 404) and refuse it with the image's default

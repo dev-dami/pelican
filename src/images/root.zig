@@ -9,6 +9,7 @@ const std = @import("std");
 const Ctx = @import("../ctx.zig").Ctx;
 const exit = @import("../ctx.zig").exit;
 const platform = @import("../platform/root.zig");
+const config = @import("../config/root.zig");
 const instance = @import("../instance/root.zig");
 
 pub const store = @import("store.zig");
@@ -196,6 +197,12 @@ pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
     const sdir = try store.openStore(arena, io, data_dir, false, false);
     defer fsx.close(sdir);
     const m = try store.readManifestAt(arena, sdir, name);
+    // Re-check every bind source against the policy at launch (a manifest
+    // from an older build, or a host that changed since).
+    for (m.binds) |b| if (store.bindSourceRefusal(b.src, &.{data_dir}) != null) {
+        if (failed) |f| f.* = b.src;
+        return error.BadBind;
+    };
     const lower = try store.openLowersAt(arena, sdir, data_dir, m);
     errdefer store.closeLowers(lower);
     return .{ .lower = lower, .binds = try store.openBinds(arena, m.binds, failed) };
@@ -302,7 +309,24 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
     const rest = pos.items[1..];
     var opts: Options = .{};
     if (ctx.env.get("PATH")) |p| opts.path_env = p;
-    if (ctx.env.get("HOME")) |h| opts.home = h;
+    // claude/codex lookup: configured [agents] paths first; as root no
+    // HOME search and only root- (or SUDO_UID-) owned files.
+    var lookup = platform.agents.Lookup.forProcess(ctx.env);
+    var deny: std.ArrayList([]const u8) = .empty;
+    if (platform.resolvePaths(a, platform.detectMode(), ctx.env)) |ps| {
+        try deny.appendSlice(a, &.{ ps.config_dir, ps.data_dir, ps.run_dir });
+    } else |_| {}
+    try deny.append(a, dd);
+    if (config.resolvePath(a, ctx.env, null)) |cp| {
+        var cd: config.Diag = .{};
+        if (config.loadFile(a, ctx.io, cp, &cd)) |cfg| {
+            lookup.claude_path = cfg.agents.claude;
+            lookup.codex_path = cfg.agents.codex;
+        } else |_| {}
+        if (std.fs.path.dirname(cp)) |d| try deny.append(a, d);
+    } else |_| {}
+    opts.agents_lookup = lookup;
+    opts.deny_bind_roots = deny.items;
     if (ctx.env.get("PELICAN_IMAGE_BUDGET_MB")) |b| {
         const mb = std.fmt.parseInt(u64, b, 10) catch {
             try ctx.err.print("pelican image: PELICAN_IMAGE_BUDGET_MB must be a whole number of MiB, got '{s}'\n", .{b});
