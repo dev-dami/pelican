@@ -56,6 +56,13 @@ pub const InstanceRow = struct {
     /// The instance has a program (spawned with `-- cmd`); false = a
     /// workspace only.
     has_program: bool = false,
+    /// Storage quota: last measured bytes, limit, mechanism (soft|hard),
+    /// wall ms of the measurement (0 = not yet), over the limit now.
+    storage_used: u64 = 0,
+    storage_max: u64 = 0,
+    storage_mode: []const u8 = "",
+    storage_scanned_ms: i64 = 0,
+    storage_exceeded: bool = false,
 };
 
 pub const SpawnSpec = struct {

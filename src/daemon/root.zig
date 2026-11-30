@@ -437,4 +437,5 @@ test "parseGroup finds gid and members" {
 test {
     std.testing.refAllDecls(@This());
     _ = @import("inprocess_test.zig");
+    _ = @import("storage.zig");
 }
