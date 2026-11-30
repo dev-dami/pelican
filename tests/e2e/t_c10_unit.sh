@@ -16,6 +16,12 @@
 #       seccomp filter, not the kernel.
 #   B3  ProtectKernelLogs=yes: mount /proc is EPERM; the spawn error names
 #       that step and status says the startup launch probe failed.
+#   B4/B5 CapabilityBoundingSet without CAP_SETPCAP, SystemCallFilter=~@setuid:
+#       the user-namespace owner switch cannot work; the daemon refuses at
+#       start and names the cause (it used to start, then exit at the first
+#       spawn with "could not restore root ids").
+# The plain shipped unit (User=root) starts the daemon non-dumpable (2, from
+# fs.suid_dumpable); the owner switch's restore must not trip on that.
 # Creates its own sandbox user, socket group, unit names and dirs; removes
 # exactly those.
 set -uo pipefail
@@ -174,6 +180,22 @@ for _ in $(seq 50); do systemctl is-active --quiet "$u.service" || break; sleep 
 if grep -q "openat2(2) is blocked by a seccomp filter" "$LOG" 2>/dev/null && ! grep -q "kernel too old" "$LOG"; then ok "B2: RestrictSUIDSGID refusal blames the seccomp filter"
 else notok "B2: RestrictSUIDSGID refusal blames the seccomp filter"; diag "$(tail -n 10 "$LOG" 2>/dev/null)"; fi
 stop_unit "$u.service"
+
+# --- B4/B5: what the user-namespace owner switch needs, taken away -> the
+# daemon refuses at start and names it (not "could not restore" at spawn).
+# B5 sets SystemCallErrorNumber=EPERM: without it the filter kills the
+# daemon with SIGSYS, which systemd itself reports (status=31/SYS).
+owner_refusal() { # $1 label, $2 unit suffix, $3 expected text, $4.. extra props
+  local label="$1" sfx="$2" want="$3"; shift 3
+  u="ptunit$sfx$tag"
+  start_unit "$u" "$@"
+  for _ in $(seq 50); do systemctl is-active --quiet "$u.service" || break; sleep 0.1; done
+  if ! systemctl is-active --quiet "$u.service" && grep -q "user namespace owner: .*$want.*refusing to start" "$LOG" 2>/dev/null && ! grep -q "could not restore" "$LOG"; then ok "$label"
+  else notok "$label"; diag "$(tail -n 10 "$LOG" 2>/dev/null)"; fi
+  stop_unit "$u.service"
+}
+owner_refusal "B4: without CAP_SETPCAP the daemon refuses at start and names it" pc "set securebits: PERM (the daemon lacks CAP_SETPCAP" "CapabilityBoundingSet=~CAP_SETPCAP"
+owner_refusal "B5: with set*id filtered the daemon refuses at start and names it" su "switch effective gid: PERM (the daemon lacks CAP_SETUID/CAP_SETGID or a seccomp filter" "SystemCallFilter=~@setuid" "SystemCallErrorNumber=EPERM"
 
 echo "1..$n"
 if [[ $failed -eq 0 ]]; then echo "# t_c10_unit: all $n passed"; exit 0; fi

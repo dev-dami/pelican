@@ -292,7 +292,7 @@ pub const Modules = struct {
     /// Test hook: committing the no-cgroup pid record fails.
     fail_pid_record: bool = false,
 
-    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe };
+    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, paths: Paths, mode: platform.Mode, log: ?*std.Io.Writer, settings: Settings) InitError!*Modules {
         const m = try gpa.create(Modules);
@@ -408,6 +408,7 @@ pub const Modules = struct {
         if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) {
             if (m.rung == .full) m.resolvePool();
             m.sandbox = m.sandboxUser();
+            if (m.rung == .full) try m.checkNsOwner();
         }
         if (settings.probe_rung) m.probeLaunch();
         if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
@@ -656,6 +657,20 @@ pub const Modules = struct {
         self.say("isolation: full-rung instances get their own host uid/gid from {s}: uids {d}..{d}, gids {d}..{d} ({d} instances)", .{ what, r.uid, r.uid + r.count - 1, r.gid, r.gid + r.count - 1, r.slots() });
     }
 
+    /// Root, rung full: every launch switches the launching thread to the
+    /// instance's host ids around clone3 (isolation.checkNsOwner). Without
+    /// what that needs, no full instance could ever start, so refuse to
+    /// start now with the reason rather than at the first spawn. Light and
+    /// limits_only never switch and are not checked.
+    fn checkNsOwner(self: *Modules) error{NsOwnerUnusable}!void {
+        const ids: HostIds = if (self.pool) |r| .{ .uid = r.probe().uid, .gid = r.probe().gid } else self.sandbox orelse return;
+        var diag: isolation.Diag = .{};
+        isolation.checkNsOwner(ids.uid, ids.gid, &diag) catch {
+            self.say("{s}; every full-rung launch needs it, refusing to start", .{diag.message()});
+            return error.NsOwnerUnusable;
+        };
+    }
+
     fn poolRefuse(self: *Modules, comptime fmt: []const u8, args: anytype) void {
         const pa = self.perm.allocator();
         self.pool_err = std.fmt.allocPrint(pa, fmt, args) catch "unusable uid range";
@@ -679,7 +694,14 @@ pub const Modules = struct {
         defer held.deinit(self.gpa);
         var it = self.host_ids.iterator();
         while (it.next()) |kv| if (!std.mem.eql(u8, kv.key_ptr.*, name)) try held.append(self.gpa, .{ .uid = kv.value_ptr.uid, .gid = kv.value_ptr.gid });
-        const ids = uidpool.alloc(r, held.items) orelse return error.UidRangeFull;
+        const ids = uidpool.alloc(r, held.items) orelse {
+            var n: usize = 0;
+            for (held.items) |h| {
+                if (r.holds(h)) n += 1;
+            }
+            self.setLaunchDiag(uidpool.full_fmt, .{ r.uid, r.count, n });
+            return error.UidRangeFull;
+        };
         return .{ .uid = ids.uid, .gid = ids.gid };
     }
 
@@ -2263,7 +2285,10 @@ pub const Modules = struct {
         // What it runs (and who owns it) is durable before it ever runs: a
         // resume after a daemon restart relaunches the same program.
         const ls = self.defaultSpec(pa, spec.name, spec.argv) catch return be.fail(R, protocol.code.internal, "out of memory");
-        self.persistSpec(a, spec.name, ls, if (spec.caller) |c| c.uid else linux.geteuid()) catch |e| return be.fromError(R, a, "store", "persist launch spec", e);
+        self.persistSpec(a, spec.name, ls, if (spec.caller) |c| c.uid else linux.geteuid()) catch |e| return switch (e) {
+            error.UidRangeFull => be.fail(R, protocol.code.limit_reached, a.dupe(u8, self.launchDiag()) catch "no free instance uid; widen security.uid_range"),
+            else => be.fromError(R, a, "store", "persist launch spec", e),
+        };
         if (spec.argv.len > 0) {
             self.specs.put(self.gpa, key, ls) catch return be.fail(R, protocol.code.internal, "out of memory");
             if (queued) |why| {
@@ -3716,6 +3741,7 @@ pub fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: a
         var o = be.fromError(T, a, "isolation", what, e);
         o.fail.message = a.dupe(u8, detail) catch detail;
         if (e == error.NoSandboxUser) o.fail.code = protocol.code.unsupported;
+        if (e == error.UidRangeFull) o.fail.code = protocol.code.limit_reached;
         return o;
     }
     return switch (e) {
@@ -4853,6 +4879,23 @@ test "i2: a stop that cannot be verified keeps the process tracked and charged" 
     try std.testing.expect(b.lifecycle(a, "s", .hibernate) == .ok);
     try std.testing.expect(!m.procs.contains("s"));
     try std.testing.expect(linux.errno(linux.kill(child.pid, @enumFromInt(0))) == .SRCH);
+}
+
+test "a2-install: a full uid pool refuses a spawn with a message naming the range" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer m.deinit();
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, std.fs.path.dirname(m.paths.data_dir).?) catch {};
+    m.rung = .full;
+    m.pool = .{ .uid = 300000, .gid = 300000, .count = 2 }; // one instance slot
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "one" }) == .ok);
+    const o = m.backend().spawn(a, .{ .name = "two" });
+    try std.testing.expect(o == .fail);
+    try std.testing.expectEqualStrings(protocol.code.limit_reached, o.fail.code);
+    try std.testing.expectEqualStrings("no free instance uid in range 300000:2 (1 instances hold them); widen security.uid_range", o.fail.message);
 }
 
 test "jf-write: a fresh launch rewrites a launch record naming an older host identity" {
