@@ -9,6 +9,9 @@ const fd_t = linux.fd_t;
 
 pub const max_addrs = 512;
 const refresh_ms = 5000;
+/// A miss re-dumps (an address added since the last dump is caught at
+/// once), at most this often.
+const miss_refresh_ms = 250;
 
 fn ok(rc: usize) bool {
     return linux.errno(rc) == .SUCCESS;
@@ -29,6 +32,8 @@ const NLMSG_ERROR = 2;
 const NLMSG_DONE = 3;
 const NLM_F_REQUEST = 1;
 const NLM_F_DUMP = 0x300;
+/// The dump was interrupted by a change: its contents are inconsistent.
+const NLM_F_DUMP_INTR = 0x10;
 const IFA_ADDRESS = 1;
 const IFA_LOCAL = 2;
 
@@ -58,43 +63,52 @@ pub fn dump(out: []IpAddress) DumpError!usize {
             return error.Netlink;
         }
         if (r == 0) return error.Netlink;
-        var off: usize = 0;
-        while (off + @sizeOf(NlMsgHdr) <= r) {
-            const h = std.mem.bytesToValue(NlMsgHdr, buf[off..][0..@sizeOf(NlMsgHdr)]);
-            if (h.len < @sizeOf(NlMsgHdr) or off + h.len > r) return error.Netlink;
-            switch (h.type) {
-                NLMSG_DONE => return n,
-                NLMSG_ERROR => return error.Netlink,
-                RTM_NEWADDR => {
-                    const body = buf[off + @sizeOf(NlMsgHdr) .. off + h.len];
-                    if (body.len < @sizeOf(IfAddrMsg)) return error.Netlink;
-                    const m = std.mem.bytesToValue(IfAddrMsg, body[0..@sizeOf(IfAddrMsg)]);
-                    var a: usize = alignUp(@sizeOf(IfAddrMsg));
-                    while (a + @sizeOf(RtAttr) <= body.len) {
-                        const at = std.mem.bytesToValue(RtAttr, body[a..][0..@sizeOf(RtAttr)]);
-                        if (at.len < @sizeOf(RtAttr) or a + at.len > body.len) break;
-                        const data = body[a + @sizeOf(RtAttr) .. a + at.len];
-                        if (at.type == IFA_ADDRESS or at.type == IFA_LOCAL) {
-                            const addr: ?IpAddress = if (m.family == linux.AF.INET and data.len == 4)
-                                .{ .ip4 = .{ .bytes = data[0..4].*, .port = 0 } }
-                            else if (m.family == linux.AF.INET6 and data.len == 16)
-                                .{ .ip6 = .{ .bytes = data[0..16].*, .port = 0 } }
-                            else
-                                null;
-                            if (addr) |x| {
-                                if (n == out.len) return error.TooMany;
-                                out[n] = x;
-                                n += 1;
-                            }
-                        }
-                        a += alignUp(at.len);
-                    }
-                },
-                else => {},
-            }
-            off += alignUp(h.len);
-        }
+        if (try parseChunk(buf[0..r], out, &n)) return n;
     }
+}
+
+/// One recv'd chunk of the dump; true once NLMSG_DONE is seen. An error
+/// message, a malformed header, or NLM_F_DUMP_INTR on any message (the
+/// list changed mid-dump, so it may miss addresses) fails the whole dump.
+fn parseChunk(buf: []const u8, out: []IpAddress, n: *usize) DumpError!bool {
+    var off: usize = 0;
+    while (off + @sizeOf(NlMsgHdr) <= buf.len) {
+        const h = std.mem.bytesToValue(NlMsgHdr, buf[off..][0..@sizeOf(NlMsgHdr)]);
+        if (h.len < @sizeOf(NlMsgHdr) or off + h.len > buf.len) return error.Netlink;
+        if (h.flags & NLM_F_DUMP_INTR != 0) return error.Netlink;
+        switch (h.type) {
+            NLMSG_DONE => return true,
+            NLMSG_ERROR => return error.Netlink,
+            RTM_NEWADDR => {
+                const body = buf[off + @sizeOf(NlMsgHdr) .. off + h.len];
+                if (body.len < @sizeOf(IfAddrMsg)) return error.Netlink;
+                const m = std.mem.bytesToValue(IfAddrMsg, body[0..@sizeOf(IfAddrMsg)]);
+                var a: usize = alignUp(@sizeOf(IfAddrMsg));
+                while (a + @sizeOf(RtAttr) <= body.len) {
+                    const at = std.mem.bytesToValue(RtAttr, body[a..][0..@sizeOf(RtAttr)]);
+                    if (at.len < @sizeOf(RtAttr) or a + at.len > body.len) break;
+                    const data = body[a + @sizeOf(RtAttr) .. a + at.len];
+                    if (at.type == IFA_ADDRESS or at.type == IFA_LOCAL) {
+                        const addr: ?IpAddress = if (m.family == linux.AF.INET and data.len == 4)
+                            .{ .ip4 = .{ .bytes = data[0..4].*, .port = 0 } }
+                        else if (m.family == linux.AF.INET6 and data.len == 16)
+                            .{ .ip6 = .{ .bytes = data[0..16].*, .port = 0 } }
+                        else
+                            null;
+                        if (addr) |x| {
+                            if (n.* == out.len) return error.TooMany;
+                            out[n.*] = x;
+                            n.* += 1;
+                        }
+                    }
+                    a += alignUp(at.len);
+                }
+            },
+            else => {},
+        }
+        off += alignUp(h.len);
+    }
+    return false;
 }
 
 fn sameAddr(a: IpAddress, b: IpAddress) bool {
@@ -120,18 +134,29 @@ pub const Cache = struct {
     }
 
     /// Whether `a` (IPv4-mapped IPv6 compared as IPv4) is a host address.
-    /// True on any error (fail closed).
+    /// True on any error (fail closed). The list is re-dumped every 5 s,
+    /// and on a miss when the last dump is older than 250 ms.
     pub fn isLocal(c: *Cache, a_in: IpAddress) bool {
         const a = unmap(a_in);
         c.acquireLock();
         defer c.lock.unlock();
         const now = monoMs();
-        if (!c.valid or now -% c.fetched_ms >= refresh_ms) {
-            c.valid = false;
-            c.n = dump(&c.addrs) catch return true;
-            c.valid = true;
-            c.fetched_ms = now;
-        }
+        if (!c.valid or now -% c.fetched_ms >= refresh_ms) if (!c.refresh(now)) return true;
+        if (c.has(a)) return true;
+        if (now -% c.fetched_ms < miss_refresh_ms) return false;
+        if (!c.refresh(now)) return true;
+        return c.has(a);
+    }
+
+    fn refresh(c: *Cache, now: u64) bool {
+        c.valid = false;
+        c.n = dump(&c.addrs) catch return false;
+        c.valid = true;
+        c.fetched_ms = now;
+        return true;
+    }
+
+    fn has(c: *const Cache, a: IpAddress) bool {
         for (c.addrs[0..c.n]) |x| if (sameAddr(unmap(x), a)) return true;
         return false;
     }
@@ -163,4 +188,29 @@ test "dump lists the host's addresses: loopback is there, TEST-NET is not" {
     try testing.expect(!c.isLocal(try IpAddress.parse("192.0.2.77", 0)));
     var tiny: [1]IpAddress = undefined;
     try testing.expectError(error.TooMany, dump(&tiny));
+}
+
+test "parseChunk: NLM_F_DUMP_INTR fails the dump closed; DONE ends it" {
+    var out: [4]IpAddress = undefined;
+    var n: usize = 0;
+    // RTM_NEWADDR (AF_INET, IFA_LOCAL 10.9.8.7) then DONE.
+    var msg: [16 + 8 + 8 + 16]u8 align(4) = undefined;
+    const addr_len = 16 + 8 + 8;
+    std.mem.writeInt(u32, msg[0..4], addr_len, .little);
+    std.mem.writeInt(u16, msg[4..6], RTM_NEWADDR, .little);
+    std.mem.writeInt(u16, msg[6..8], 0, .little);
+    @memset(msg[8..16], 0);
+    @memcpy(msg[16..24], &[_]u8{ linux.AF.INET, 8, 0, 0, 1, 0, 0, 0 });
+    std.mem.writeInt(u16, msg[24..26], 8, .little);
+    std.mem.writeInt(u16, msg[26..28], IFA_LOCAL, .little);
+    @memcpy(msg[28..32], &[_]u8{ 10, 9, 8, 7 });
+    std.mem.writeInt(u32, msg[32..36], 16, .little);
+    std.mem.writeInt(u16, msg[36..38], NLMSG_DONE, .little);
+    @memset(msg[38..48], 0);
+    try testing.expect(try parseChunk(&msg, &out, &n));
+    try testing.expectEqual(@as(usize, 1), n);
+    try testing.expectEqual(@as(u8, 7), out[0].ip4.bytes[3]);
+    n = 0;
+    std.mem.writeInt(u16, msg[6..8], NLM_F_DUMP_INTR | 2, .little); // MULTI | DUMP_INTR
+    try testing.expectError(error.Netlink, parseChunk(&msg, &out, &n));
 }
