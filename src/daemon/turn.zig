@@ -704,7 +704,9 @@ pub const Turn = struct {
                 }
                 @memcpy(t.session_buf[0..id.len], id);
                 t.session_len = id.len;
-                try o.str(a, "session", id);
+                // id points into the parser's line buffer, which the next
+                // line in this chunk may reuse or move: copy it.
+                try o.str(a, "session", try a.dupe(u8, id));
                 try o.boolean(a, "resumed", if (t.meta.session) |s| std.mem.eql(u8, s, id) else false);
                 try t.push(a, out, "session", o);
             },

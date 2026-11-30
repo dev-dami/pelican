@@ -233,7 +233,8 @@ bg=$!
 sleep 1.5
 out="$(P turn c1 "concurrent-$$" 2>&1)"; rc=$?
 # a2-admit: one turn at a time per instance; a second one waits its turn.
-check "a second concurrent turn on the same instance queues behind the first, then runs" test $rc -eq 0 && grep -q '^\[queued\]' <<<"$out" || diag "$out"
+queued_then_ran() { [[ $1 -eq 0 ]] && grep -q '^\[queued\]' <<<"$2"; }
+check "a second concurrent turn on the same instance queues behind the first, then runs" queued_then_ran $rc "$out" || diag "$out"
 wait $bg
 mockset "/__set?secs=1"
 # A fresh session: the mock only asks for a tool when the history has no tool result yet.

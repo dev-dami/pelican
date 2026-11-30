@@ -1423,7 +1423,8 @@ pub const Server = struct {
             const q = self.turnq.take(idx).payload;
             defer self.freeQueued(q);
             const conn: ?*Conn = if (q.conn_id != 0) self.conns.get(q.conn_id) else null;
-            if (q.conn_id != 0 and conn == null) continue; // client gone
+            // Client gone or going: the turn is cancelled, never started.
+            if (q.conn_id != 0 and (conn == null or conn.?.closing)) continue;
             switch (self.backend.turn(a, .{ .uid = q.uid, .gid = q.gid }, .{ .name = q.name, .prompt = q.prompt, .timeout_s = q.timeout_s })) {
                 .fail => |f| {
                     if (conn) |cn| self.sendFail(cn, q.req_id, f) else {

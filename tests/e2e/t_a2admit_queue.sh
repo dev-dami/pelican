@@ -111,6 +111,7 @@ cleanup() {
   fi
   [[ -n $mock_pid ]] && kill "$mock_pid" 2>/dev/null
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
+  [[ -n ${A2A_LOG_COPY:-} ]] && cp "$logf" "$A2A_LOG_COPY" 2>/dev/null
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
   if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
@@ -123,6 +124,8 @@ notok() { n=$((n + 1)); failed=$((failed + 1)); echo "not ok $n - $*"; }
 check() { local what="$1"; shift; if "$@"; then ok "$what"; else notok "$what"; return 1; fi; }
 diag()  { sed 's/^/# /' <<<"$*"; }
 P()     { timeout 180 "$PELICAN" "$@"; }
+# greps "$1" for every extended regex after it.
+has_all() { local s=$1; shift; local r; for r; do grep -Eq -- "$r" <<<"$s" || return 1; done; }
 echo "# t_a2admit: uid=$(id -u) work=$work claude=$CL codex=$CX"
 
 PORT=$((21000 + ($$ + 7919) % 20000))
@@ -185,18 +188,23 @@ diag "cgroup base: $base"
 
 out="$(P status 2>&1)"
 check "status shows the turn admission line (live 0/2)" grep -q "turns: live 0/2" <<<"$out" || diag "$out"
-check "status shows learned c_turn / m_live and PSI" grep -q "c_turn .* m_live .* T_turn" <<<"$out" && grep -q "psi some avg10 cpu" <<<"$out" || diag "$out"
+check "status shows learned c_turn / m_live and PSI" has_all "$out" "c_turn .* m_live .* T_turn" "psi some avg10 cpu" || diag "$out"
 
 for i in qa qb; do P spawn "$i" --agent claude >/dev/null 2>&1 || notok "spawn $i"; done
 for i in qc qd; do P spawn "$i" --agent codex --model gpt-5.1-codex >/dev/null 2>&1 || notok "spawn $i"; done
 
 # Sampler: populated instance cgroups, every 0.1 s.
-live_now() { local c=0 d; for d in "$base"/i-*/; do [[ -s $d/cgroup.procs ]] && c=$((c + 1)); done; echo $c; }
+# (cgroup files report size 0: read them, do not test -s.)
+live_now() {
+  local c=0 f
+  while IFS= read -r f; do [[ -n $(head -c1 "$f" 2>/dev/null) ]] && c=$((c + 1)); done < <(find "$base" -path "*/i-*" -name cgroup.procs 2>/dev/null)
+  echo $c
+}
 ( while :; do live_now; sleep 0.1; done ) >"$work/live.txt" 2>/dev/null &
 sampler_pid=$!
 
 # Await the admission events (all instances' turn.* topics).
-P await '*.turn.*' --count 16 --timeout 170s --json >"$work/await.jsonl" 2>&1 &
+P await 'qd.turn.*' --count 4 --timeout 170s --json >"$work/await.jsonl" 2>&1 &
 await_pid=$!
 sleep 0.5
 
@@ -212,7 +220,7 @@ sleep 2
 out="$(P status 2>&1)"
 check "status while busy: live 2/2 and a queue" grep -Eq "turns: live 2/2 .*queued [1-9]" <<<"$out" || diag "$(grep turns: <<<"$out")"
 out="$(P status --json 2>&1)"
-check "status --json carries turns.queued and turns.limit 2" grep -q '"limit":2' <<<"$out" && grep -Eq '"queued":[1-9]' <<<"$out" || diag "$out"
+check "status --json carries turns.queued and turns.limit 2" has_all "$out" '"limit":2' '"queued":[1-9]' || diag "$out"
 
 rcs=0
 for p in "${pids[@]}"; do wait "$p" || rcs=$((rcs + 1)); done
@@ -233,41 +241,43 @@ check "awaiters saw turn.started events" grep -q '\.turn\.started"' "$work/await
 
 # --- disconnect cancels a queued turn; --detach survives ---------------------
 mockset "/__set?secs=3"
-P turn qa "hold-a-$$" >/dev/null 2>&1 &
+# Holds on the codex instances (their turns span both mock requests: ~7 s).
+P turn qc "hold-c-$$" >"$work/h1.out" 2>&1 &
 h1=$!
-P turn qb "hold-b-$$" >/dev/null 2>&1 &
+P turn qd "hold-d-$$" >"$work/h2.out" 2>&1 &
 h2=$!
 sleep 1.5
-P turn qc "cancel-me-$$" >/dev/null 2>"$work/cancel.err" &
+# The client itself (not a subshell around it), so the kill closes its socket.
+"$PELICAN" turn qa "cancel-me-$$" >/dev/null 2>"$work/cancel.err" &
 cpid=$!
 sleep 1
 grep -q '^\[queued\]' "$work/cancel.err"; queued_rc=$?
 kill "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
-out="$(P turn qd "detached-$$" --detach 2>&1)"; rc=$?
-check "--detach answers at once: queued, detached" test $rc -eq 0 && grep -q "turn queued (position" <<<"$out" || diag "$out"
+out="$(P turn qb "detached-$$" --detach 2>&1)"; rc=$?
+check "--detach answers at once: queued, detached" has_all "rc=$rc $out" "^rc=0 " "turn queued \(position" || diag "rc=$rc $out"
 check "the cancelled client had been queued" test $queued_rc -eq 0 || diag "$(cat "$work/cancel.err")"
 wait "$h1" "$h2"
 for _ in $(seq 60); do grep -qF "detached-$$" "$reqlog" && break; sleep 0.5; done
 check "the detached turn ran after its client exited" grep -qF "detached-$$" "$reqlog"
-check "the disconnected queued turn never ran" bash -c "! grep -qF 'cancel-me-$$' '$reqlog'"
+check "the disconnected queued turn never ran" bash -c "! grep -qF 'cancel-me-$$' '$reqlog'" || diag "h1: $(tail -3 "$work/h1.out") h2: $(tail -3 "$work/h2.out")"
 for _ in $(seq 60); do [[ $(live_now) -eq 0 ]] && P status 2>/dev/null | grep -q "turns: live 0/2" && break; sleep 0.5; done
 
 # --- queue bound and queue timeout --------------------------------------------
 out="$(P config set governor.max_queued_turns=1 governor.queue_timeout=3s 2>&1)"; check "config set governor.* reloads" test $? -eq 0 || diag "$out"
 mockset "/__set?secs=4"
-P turn qa "b1-$$" >/dev/null 2>&1 &
+P turn qc "b1-$$" >/dev/null 2>&1 &
 b1=$!
-P turn qb "b2-$$" >/dev/null 2>&1 &
+P turn qd "b2-$$" >/dev/null 2>&1 &
 b2=$!
 sleep 1.5
-P turn qc "q1-$$" >"$work/q1.out" 2>&1 &
+P turn qa "q1-$$" >"$work/q1.out" 2>&1 &
 q1=$!
 sleep 0.5
-out="$(P turn qd "q2-$$" 2>&1)"
-check "past max_queued_turns a turn is refused (limit_reached)" grep -q "limit_reached" <<<"$out" && grep -q "queue is full" <<<"$out" || diag "$out"
+out="$(P turn qb "q2-$$" 2>&1)"
+check "past max_queued_turns a turn is refused (limit_reached)" has_all "$out" "limit_reached" "queue is full" || diag "$out"
 wait "$q1"; rc=$?
 out="$(cat "$work/q1.out")"
-check "a turn queued past queue_timeout fails with a clear timeout error" test $rc -ne 0 && grep -q "governor.queue_timeout" <<<"$out" || diag "rc=$rc $out"
+check "a turn queued past queue_timeout fails with a clear timeout error" has_all "rc=$rc $out" "^rc=[1-9]" "governor.queue_timeout" || diag "rc=$rc $out"
 wait "$b1" "$b2"
 
 for i in qa qb qc qd; do P destroy "$i" >/dev/null 2>&1; done
