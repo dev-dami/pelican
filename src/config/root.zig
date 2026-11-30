@@ -15,6 +15,7 @@ pub const units = @import("units.zig");
 const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
+const egress_gateway = @import("../egress/gateway.zig");
 
 const KiB: u64 = 1024;
 const MiB: u64 = 1024 * KiB;
@@ -191,6 +192,22 @@ pub const Agents = struct {
     /// regular files owned by the daemon user, mode 0600 or stricter.
     @"creds.claude_api_key_file": []const u8 = "",
     @"creds.openai_api_key_file": []const u8 = "",
+    /// Claude: an OAuth token (`CLAUDE_CODE_OAUTH_TOKEN` form) instead of an
+    /// API key; same file rules. Like the key, it stays in the daemon.
+    @"creds.claude_oauth_token_file": []const u8 = "",
+    /// Codex: a ChatGPT login (auth.json). It cannot go through the
+    /// gateway, so it is copied into the agent home: the instance CAN read
+    /// it (status and doctor warn). Off by default; an API key wins.
+    @"creds.codex_auth_json_file": []const u8 = "",
+    /// Credential gateway (card a2-creds) upstreams, in base-URL form ("" =
+    /// claude_base_url / codex_base_url, else the public API). https only;
+    /// http:// only to a loopback host with allow_http_loopback (tests).
+    @"gateway.anthropic_upstream": []const u8 = "",
+    @"gateway.openai_upstream": []const u8 = "",
+    @"gateway.allow_http_loopback": bool = false,
+    /// Per instance, input + output tokens per UTC day counted at the
+    /// gateway; past it requests get 429. 0 = no budget.
+    max_tokens_per_day: u64 = 0,
 };
 
 /// One `[actions.<name>]` table (§5).
@@ -675,6 +692,15 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         error.TooManyEntries => return P.mk(arena, "security.egress_allow", "security.egress_allow has more than {d} entries", .{egress_policy.max_entries}),
         error.InvalidEntry => return P.mk(arena, "security.egress_allow", "security.egress_allow: '{s}' is not a host name, '*.domain', '*' or an IP address (no scheme, port or path)", .{bad}),
     };
+    const ag = c.agents;
+    if (ag.@"creds.claude_api_key_file".len > 0 and ag.@"creds.claude_oauth_token_file".len > 0)
+        return P.mk(arena, "agents.creds.claude_oauth_token_file", "set agents.creds.claude_api_key_file or agents.creds.claude_oauth_token_file, not both", .{});
+    inline for (.{ .{ "agents.gateway.anthropic_upstream", ag.@"gateway.anthropic_upstream" }, .{ "agents.gateway.openai_upstream", ag.@"gateway.openai_upstream" } }) |u| {
+        if (u[1].len > 0) _ = egress_gateway.parseUpstream(u[1], ag.@"gateway.allow_http_loopback") catch |e| return switch (e) {
+            error.PlainHttpRefused => P.mk(arena, u[0], "{s}: http:// is allowed only to a loopback host with agents.gateway.allow_http_loopback = true (tests); use https://", .{u[0]}),
+            error.BadUpstream => P.mk(arena, u[0], "{s}: '{s}' is not an https://host[:port][/path] URL", .{ u[0], u[1] }),
+        };
+    }
     return null;
 }
 
@@ -1047,6 +1073,14 @@ pub const default_template =
     \\# API keys: files owned by the daemon user, mode 0600, read at each turn.
     \\creds.claude_api_key_file = ""
     \\creds.openai_api_key_file = ""
+    \\creds.claude_oauth_token_file = ""   # instead of the API key (CLAUDE_CODE_OAUTH_TOKEN form)
+    \\creds.codex_auth_json_file = ""      # ChatGPT login: the instance CAN read it (no gateway); off by default
+    \\# Credential gateway: the keys above never enter an instance. Each turn's CLI gets a
+    \\# per-instance placeholder token and talks to 127.0.0.1:3129 in its own netns; the
+    \\# daemon swaps in the real key and forwards over TLS to these upstreams.
+    \\gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
+    \\gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
+    \\max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
     \\
     \\# Actions run a command in an instance when an event arrives. Example:
     \\# [actions.review]

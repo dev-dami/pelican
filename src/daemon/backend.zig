@@ -64,6 +64,14 @@ pub const InstanceRow = struct {
     storage_scanned_ms: i64 = 0,
     storage_exceeded: bool = false,
     storage_inodes: u64 = 0,
+    /// a2-creds: agent instances only ("" = not one): kind and the usage
+    /// counted at the credential gateway (agent.json).
+    agent: []const u8 = "",
+    agent_requests: u64 = 0,
+    agent_input_tokens: u64 = 0,
+    agent_output_tokens: u64 = 0,
+    agent_day_tokens: u64 = 0,
+    agent_max_tokens_per_day: u64 = 0,
     /// Why it is over ("storage_max", "inodes_max", "scan failed: X",
     /// "host.storage exceeded"); "" = not over.
     storage_reason: []const u8 = "",

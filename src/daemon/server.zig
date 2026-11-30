@@ -1618,6 +1618,16 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
         if (r.storage_reason.len > 0) try o.str(a, "storage_reason", r.storage_reason);
         if (r.storage_action.len > 0) try o.str(a, "storage_action", r.storage_action);
     }
+    if (r.agent.len > 0) {
+        try o.str(a, "agent", r.agent);
+        var u = Obj.init(a);
+        try u.int(a, "requests", r.agent_requests);
+        try u.int(a, "input_tokens", r.agent_input_tokens);
+        try u.int(a, "output_tokens", r.agent_output_tokens);
+        try u.int(a, "day_tokens", r.agent_day_tokens);
+        if (r.agent_max_tokens_per_day > 0) try u.int(a, "max_tokens_per_day", r.agent_max_tokens_per_day);
+        try o.put(a, "agent_usage", u.value());
+    }
     return o.value();
 }
 

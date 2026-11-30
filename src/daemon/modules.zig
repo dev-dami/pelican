@@ -76,6 +76,10 @@ pub const LaunchExtra = struct {
     rw_paths: []const []const u8 = &.{},
     /// Added to the launch's rlimits (after RLIMIT_FSIZE).
     rlimits: []const isolation.Rlimit = &.{},
+    /// The instance's own net namespace is its network even with
+    /// network = "deny" (a2-creds: the credential gateway listens on its
+    /// loopback): light brings loopback up and keeps TCP, as for "allow".
+    private_net: bool = false,
 };
 
 const CgInfo = struct { gen: u64 = 0, oom_kill: u64 = 0, oom_reported: u64 = 0 };
@@ -441,6 +445,7 @@ pub const Modules = struct {
         self.limit_fails.deinit(self.gpa);
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
+        turn_mod.deinitRegistry(self);
         self.hib_after.deinit(self.gpa);
         self.last_oom.deinit(self.gpa);
         self.activity.deinit(self.gpa);
@@ -806,7 +811,7 @@ pub const Modules = struct {
     /// Whether a launch in `rung` gets its own net namespace: always (full
     /// and light; allow goes through the egress proxy), except the legacy
     /// network = "host". limits_only has no namespaces at all.
-    fn wantNetns(self: *Modules) bool {
+    pub fn wantNetns(self: *Modules) bool {
         return self.cfg.security.network != .host;
     }
 
@@ -846,6 +851,11 @@ pub const Modules = struct {
     /// fd) is entered first. Used before the program is released (pre_go,
     /// `pid` is our unreaped child) and on re-adopt. Diag on failure.
     fn egressListen(self: *Modules, name: []const u8, pid: linux.pid_t, expect: ?egress.proxy.NsId) !i32 {
+        return self.listenInChildNs(name, pid, expect, egress.default_port);
+    }
+
+    /// `egressListen` for any port (the a2-creds gateway uses 3129).
+    pub fn listenInChildNs(self: *Modules, name: []const u8, pid: linux.pid_t, expect: ?egress.proxy.NsId, port: u16) !i32 {
         const prc = linux.pidfd_open(pid, 0);
         if (linux.errno(prc) != .SUCCESS) {
             self.setLaunchDiag("egress proxy: instance {s}: pidfd_open {d}: {s}", .{ name, pid, @tagName(linux.errno(prc)) });
@@ -866,12 +876,12 @@ pub const Modules = struct {
             self.setLaunchDiag("egress proxy: instance {s}: pid {d} exited while its net namespace was opened", .{ name, pid });
             return error.EgressProxyFailed;
         }
-        return self.egressListenFd(name, netns, expect);
+        return self.egressListenFd(name, netns, expect, port);
     }
 
     /// The listener in the namespace of an already opened (pinned) netns
     /// fd, whose identity must equal `expect` when given. Diag on failure.
-    fn egressListenFd(self: *Modules, name: []const u8, netns: i32, expect: ?egress.proxy.NsId) !i32 {
+    fn egressListenFd(self: *Modules, name: []const u8, netns: i32, expect: ?egress.proxy.NsId, port: u16) !i32 {
         const got = egress.proxy.NsId.ofFd(netns) orelse {
             self.setLaunchDiag("egress proxy: instance {s}: cannot stat its net namespace", .{name});
             return error.EgressProxyFailed;
@@ -890,8 +900,8 @@ pub const Modules = struct {
             }
             userns = @intCast(urc);
         }
-        return egress.proxy.listenInNetns(netns, userns, egress.default_port, got) catch |e| {
-            self.setLaunchDiag("egress proxy: instance {s}: cannot listen on 127.0.0.1:{d} in its net namespace: {s}", .{ name, egress.default_port, @errorName(e) });
+        return egress.proxy.listenInNetns(netns, userns, port, got) catch |e| {
+            self.setLaunchDiag("instance {s}: cannot listen on 127.0.0.1:{d} in its net namespace: {s}", .{ name, port, @errorName(e) });
             self.say("egress: {s}: {s}", .{ name, @errorName(e) });
             return error.EgressProxyFailed;
         };
@@ -972,7 +982,7 @@ pub const Modules = struct {
             self.say("restart: {s}: no live process in its own net namespace to restore the egress proxy in; refusing to re-adopt it", .{id});
             return error.NetnsUnverifiable;
         }
-        const lfd = self.egressListenFd(id, kept, want) catch {
+        const lfd = self.egressListenFd(id, kept, want, egress.default_port) catch {
             self.say("restart: {s}: egress proxy not restored ({s}); refusing to re-adopt it (it is stopped; resume starts it fresh)", .{ id, self.launchDiag() });
             return error.EgressProxyFailed;
         };
@@ -1339,6 +1349,25 @@ pub const Modules = struct {
     }
 
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
+        var r = self.rowBase(a, meta);
+        // a2-creds: agent kind + gateway usage; a codex ChatGPT login warns.
+        if (turn_mod.readMeta(self, a, r.name)) |am| {
+            r.agent = am.kind;
+            r.agent_requests = am.usage_requests;
+            r.agent_input_tokens = am.usage_input_tokens;
+            r.agent_output_tokens = am.usage_output_tokens;
+            r.agent_day_tokens = turn_mod.dayTokens(am, turn_mod.utcDay());
+            r.agent_max_tokens_per_day = self.cfg.agents.max_tokens_per_day;
+            const ag = self.cfg.agents;
+            if (std.mem.eql(u8, am.kind, "codex") and ag.@"creds.codex_auth_json_file".len > 0 and ag.@"creds.openai_api_key_file".len == 0) {
+                const w = "agents.creds.codex_auth_json_file: the ChatGPT login is copied into this instance's agent home; the instance can read it (use openai_api_key_file for the credential gateway)";
+                r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, w }) catch w) else w;
+            }
+        }
+        return r;
+    }
+
+    fn rowBase(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         const name = meta.idSlice();
         var cur: u64 = 0;
         if (self.groupFor(name)) |g| cur = cgroup.memoryCurrent(self.io, g.*) catch 0;
@@ -1907,7 +1936,7 @@ pub const Modules = struct {
             .env = if (self.wantEgress(rung)) try std.mem.concat(a, []const u8, &.{ ls.env, &egress.proxy_env }) else ls.env,
             .cwd = ls.cwd,
             .namespaces = .{ .net = self.wantNetns() },
-            .net_proxy = self.wantEgress(rung),
+            .net_proxy = self.wantEgress(rung) or x.private_net,
             .stdin = stdin,
             .stdout = x.stdout,
             .stderr = x.stderr,
@@ -2449,6 +2478,8 @@ pub const Modules = struct {
     fn stopProc(self: *Modules, name: []const u8) bool {
         // A running agent turn is killed and reaped first (it is not in procs).
         if (!turn_mod.stopFor(self, name)) return false;
+        // Its gateway token dies with it (rotated by the next turn).
+        turn_mod.revokeToken(self, name);
         const p = self.procs.getPtr(name) orelse return true;
         // Already dead from an OOM kill the exit path has not reported
         // yet: reported here, once the stop is confirmed.
@@ -3909,6 +3940,10 @@ pub const PreGoCtx = struct {
     refused: ?anyerror = null,
     wrote: bool = false,
     listen_fd: i32 = -1,
+    /// a2-creds: bind the credential gateway's listener (127.0.0.1:3129)
+    /// in the child's netns; a child without one is refused.
+    gateway: bool = false,
+    gw_fd: i32 = -1,
     pub fn run(ctx: *anyopaque, pid: linux.pid_t, ns_flags: u64) bool {
         const self: *PreGoCtx = @ptrCast(@alignCast(ctx));
         if (self.pid_record) {
@@ -3929,6 +3964,17 @@ pub const PreGoCtx = struct {
         if (self.egress and ns_flags & linux.CLONE.NEWNET != 0) {
             self.listen_fd = self.m.egressListen(self.name, pid, null) catch {
                 self.refused = error.EgressProxyFailed;
+                return false;
+            };
+        }
+        if (self.gateway) {
+            if (ns_flags & linux.CLONE.NEWNET == 0) {
+                self.m.setLaunchDiag("instance {s}: no net namespace for the credential gateway's listener", .{self.name});
+                self.refused = error.GatewayFailed;
+                return false;
+            }
+            self.gw_fd = self.m.listenInChildNs(self.name, pid, null, egress.gateway.default_port) catch {
+                self.refused = error.GatewayFailed;
                 return false;
             };
         }

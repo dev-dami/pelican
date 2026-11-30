@@ -739,19 +739,34 @@ pub const Gateway = struct {
 
     /// Wake every thread, join them, close every fd, wipe the key, free.
     pub fn stop(g: *Gateway) void {
+        _ = g.stopWithUsage();
+    }
+
+    pub const Snapshot = struct { requests: u64 = 0, input_tokens: u64 = 0, output_tokens: u64 = 0, refused: u64 = 0 };
+
+    /// `stop`, returning the final counts (every connection thread joined
+    /// first, so nothing is counted after the snapshot).
+    pub fn stopWithUsage(g: *Gateway) Snapshot {
         g.revoke();
         const one: u64 = 1;
         _ = linux.write(g.stop_fd, std.mem.asBytes(&one), 8);
         if (g.acceptor) |t| t.join();
-        proxy.closeFd(g.listen_fd);
-        proxy.closeFd(g.stop_fd);
-        g.gpa.free(g.slots);
-        inline for (.{ "anthropic", "openai" }) |f| {
+        const snap: Snapshot = .{
+            .requests = g.usage.requests.load(.acquire),
+            .input_tokens = g.usage.input_tokens.load(.acquire),
+            .output_tokens = g.usage.output_tokens.load(.acquire),
+            .refused = g.usage.refused.load(.acquire),
+        };
+        defer g.gpa.destroy(g);
+        defer g.arena.deinit();
+        defer std.crypto.secureZero(u8, &g.opts.token);
+        defer inline for (.{ "anthropic", "openai" }) |f| {
             if (@field(g.opts, f)) |r| std.crypto.secureZero(u8, @constCast(r.key));
-        }
-        std.crypto.secureZero(u8, &g.opts.token);
-        g.arena.deinit();
-        g.gpa.destroy(g);
+        };
+        defer g.gpa.free(g.slots);
+        defer proxy.closeFd(g.stop_fd);
+        defer proxy.closeFd(g.listen_fd);
+        return snap;
     }
 
     pub fn tokensUsed(g: *Gateway) u64 {
