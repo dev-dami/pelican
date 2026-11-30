@@ -70,13 +70,14 @@ pelican image create minimal         # the base rootfs that instances use by def
 pelican spawn hello -- sleep 3600    # an instance with one long-running process
 pelican list
 pelican exec hello -- echo hi
-echo 'hello' | pelican write hello notes.txt
-pelican read hello notes.txt
+pelican write hello notes.txt        # stdin becomes notes.txt: type hello, then Ctrl-D
+pelican read hello notes.txt         # prints hello
 pelican hibernate hello              # evicted: holds no RAM
 pelican resume hello
 pelican destroy hello
 ```
 
+In a script, pipe the content in instead: `echo hello | pelican write hello notes.txt`.
 `pelican help <command>` shows each command's options.
 `tests/e2e/t_docs_commands.sh` checks that these lines still parse, and as
 root runs them against a temporary daemon.
