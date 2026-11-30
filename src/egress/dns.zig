@@ -126,24 +126,48 @@ pub fn buildQuery(buf: []u8, id: u16, name: []const u8, qtype: u16) Error![]cons
     return buf[0 .. i + 5];
 }
 
-/// A decoded domain name (lowercase ASCII, labels joined by '.', no
-/// trailing dot), at most 255 bytes on the wire.
+/// A domain name in wire form: length-prefixed labels (ASCII lowercased)
+/// ending in the zero label, at most 255 bytes. Compared byte for byte, so
+/// a label containing '.' never equals two labels.
 const Name = struct {
-    buf: [256]u8 = undefined,
+    buf: [255]u8 = undefined,
     len: usize = 0,
     fn slice(n: *const Name) []const u8 {
         return n.buf[0..n.len];
     }
+    /// Wire form of a dotted host name (one trailing dot allowed).
+    fn fromHost(host: []const u8) ?Name {
+        const h = if (host.len > 0 and host[host.len - 1] == '.') host[0 .. host.len - 1] else host;
+        var n: Name = .{};
+        if (h.len == 0) return null;
+        var it = std.mem.splitScalar(u8, h, '.');
+        while (it.next()) |l| {
+            if (l.len == 0 or l.len > 63 or n.len + 1 + l.len + 1 > n.buf.len) return null;
+            n.buf[n.len] = @intCast(l.len);
+            for (l, 0..) |c, k| n.buf[n.len + 1 + k] = std.ascii.toLower(c);
+            n.len += 1 + l.len;
+        }
+        n.buf[n.len] = 0;
+        n.len += 1;
+        return n;
+    }
 };
 
-/// Read the name at `off`: labels of 1..63 bytes, compression pointers
-/// only to strictly earlier offsets inside the message past the header
-/// (so no loops), reserved label types rejected, 255 bytes at most.
-/// Returns the offset just past the name in the original position.
-fn readName(pkt: []const u8, off_in: usize, out: *Name) ?usize {
+/// Offsets where a label of a name read so far starts: the only valid
+/// compression pointer targets (a pointer into the middle of a label or
+/// into record data is refused). Messages are at most 4096 bytes here.
+const max_msg = 4096;
+const Starts = std.StaticBitSet(max_msg);
+
+/// Read the name at `off` in wire form: labels of 1..63 bytes; compression
+/// pointers only to strictly earlier offsets past the header that start a
+/// label already read (so no loops, no mid-label landings); reserved
+/// label types rejected; 255 bytes at most. Returns the offset just past
+/// the name in its original position.
+fn readName(pkt: []const u8, off_in: usize, out: *Name, starts: *Starts) ?usize {
+    if (pkt.len > max_msg) return null;
     var off = off_in;
     var end: ?usize = null;
-    var wire: usize = 0;
     var limit = off_in; // pointers must go strictly backwards from here
     out.len = 0;
     while (true) {
@@ -151,29 +175,24 @@ fn readName(pkt: []const u8, off_in: usize, out: *Name) ?usize {
         const b = pkt[off];
         switch (b & 0xc0) {
             0x00 => {
+                if (out.len + 1 + b > out.buf.len) return null;
                 if (b == 0) {
-                    wire += 1;
-                    if (wire > 255) return null;
+                    out.buf[out.len] = 0;
+                    out.len += 1;
                     return end orelse off + 1;
                 }
                 const l: usize = b;
                 if (off + 1 + l > pkt.len) return null;
-                wire += 1 + l;
-                if (wire > 255) return null;
-                if (out.len > 0) {
-                    out.buf[out.len] = '.';
-                    out.len += 1;
-                }
-                for (pkt[off + 1 ..][0..l]) |c| {
-                    out.buf[out.len] = std.ascii.toLower(c);
-                    out.len += 1;
-                }
+                if (end == null) starts.set(off); // a label of this message
+                out.buf[out.len] = b;
+                for (pkt[off + 1 ..][0..l], 0..) |c, k| out.buf[out.len + 1 + k] = std.ascii.toLower(c);
+                out.len += 1 + l;
                 off += 1 + l;
             },
             0xc0 => {
                 if (off + 2 > pkt.len) return null;
                 const target: usize = (@as(usize, b & 0x3f) << 8) | pkt[off + 1];
-                if (target < 12 or target >= limit) return null;
+                if (target < 12 or target >= limit or !starts.isSet(target)) return null;
                 if (end == null) end = off + 2;
                 limit = target;
                 off = target;
@@ -181,10 +200,6 @@ fn readName(pkt: []const u8, off_in: usize, out: *Name) ?usize {
             else => return null, // 0x40 / 0x80: reserved label types
         }
     }
-}
-
-fn eqlName(a: []const u8, b: []const u8) bool {
-    return eqlHost(a, b);
 }
 
 const rr_a: u16 = 1;
@@ -206,10 +221,12 @@ pub fn parseAnswer(pkt: []const u8, id: u16, name: []const u8, qtype: u16, port:
     if ((flags >> 11) & 0xf != 0) return null; // opcode is not QUERY
     if (std.mem.readInt(u16, pkt[4..6], .big) != 1) return null;
     const ancount = std.mem.readInt(u16, pkt[6..8], .big);
+    const want = Name.fromHost(name) orelse return null;
+    var starts = Starts.initEmpty();
     var q: Name = .{};
-    var off = readName(pkt, 12, &q) orelse return null;
+    var off = readName(pkt, 12, &q, &starts) orelse return null;
     if (off + 4 > pkt.len) return null;
-    if (!eqlName(q.slice(), name)) return null;
+    if (!std.mem.eql(u8, q.slice(), want.slice())) return null;
     if (std.mem.readInt(u16, pkt[off..][0..2], .big) != qtype) return null;
     if (std.mem.readInt(u16, pkt[off + 2 ..][0..2], .big) != class_in) return null;
     off += 4;
@@ -220,7 +237,7 @@ pub fn parseAnswer(pkt: []const u8, id: u16, name: []const u8, qtype: u16, port:
     var i: usize = 0;
     while (i < ancount) : (i += 1) {
         var owner: Name = .{};
-        off = readName(pkt, off, &owner) orelse break;
+        off = readName(pkt, off, &owner, &starts) orelse break;
         if (off + 10 > pkt.len) break;
         const rtype = std.mem.readInt(u16, pkt[off..][0..2], .big);
         const rclass = std.mem.readInt(u16, pkt[off + 2 ..][0..2], .big);
@@ -228,11 +245,11 @@ pub fn parseAnswer(pkt: []const u8, id: u16, name: []const u8, qtype: u16, port:
         const data_off = off + 10;
         if (data_off + rdlen > pkt.len) break;
         off = data_off + rdlen;
-        if (rclass != class_in or !eqlName(owner.slice(), cur.slice())) continue;
+        if (rclass != class_in or !std.mem.eql(u8, owner.slice(), cur.slice())) continue;
         if (rtype == rr_cname) {
             if (hops == 8) break;
             var target: Name = .{};
-            const after = readName(pkt, data_off, &target) orelse break;
+            const after = readName(pkt, data_off, &target, &starts) orelse break;
             if (after != data_off + rdlen) break;
             cur = target;
             hops += 1;
@@ -435,20 +452,21 @@ test "parseAnswer: owner/CNAME chain, full 16-bit type, class, rcode" {
 
 test "readName: pointer loops, forward pointers, reserved labels and overlong names are refused" {
     var nm: Name = .{};
+    var st = Starts.initEmpty();
     var pkt: [600]u8 = undefined;
     @memset(&pkt, 0);
     // Self-pointer at 12 and a forward pointer.
     pkt[12] = 0xc0;
     pkt[13] = 12;
-    try testing.expectEqual(@as(?usize, null), readName(pkt[0..14], 12, &nm));
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0..14], 12, &nm, &st));
     pkt[13] = 20;
-    try testing.expectEqual(@as(?usize, null), readName(pkt[0..30], 12, &nm));
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0..30], 12, &nm, &st));
     // Pointer into the header.
     pkt[13] = 2;
-    try testing.expectEqual(@as(?usize, null), readName(pkt[0..14], 12, &nm));
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0..14], 12, &nm, &st));
     // Reserved label type 0x40.
     pkt[12] = 0x41;
-    try testing.expectEqual(@as(?usize, null), readName(pkt[0..20], 12, &nm));
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0..20], 12, &nm, &st));
     // 5 labels of 63 bytes: over 255 on the wire.
     var o: usize = 12;
     for (0..5) |_| {
@@ -457,7 +475,33 @@ test "readName: pointer loops, forward pointers, reserved labels and overlong na
         o += 64;
     }
     pkt[o] = 0;
-    try testing.expectEqual(@as(?usize, null), readName(pkt[0 .. o + 1], 12, &nm));
+    try testing.expectEqual(@as(?usize, null), readName(pkt[0 .. o + 1], 12, &nm, &st));
+}
+
+test "names compare as wire labels; pointers must land on a label start" {
+    var out: [4]IpAddress = undefined;
+    var pkt: [128]u8 = undefined;
+    // Question "abc.io"; answer owner is ONE label "abc.io" (with a dot
+    // inside): flattened it would read the same, as wire labels it is not.
+    var i = testPkt(&pkt, 5, 1, 0);
+    const odd = "\x06abc.io\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x09";
+    @memcpy(pkt[i..][0..odd.len], odd);
+    try testing.expectEqual(@as(?usize, 0), parseAnswer(pkt[0 .. i + odd.len], 5, "abc.io", rr_a, 1, &out));
+    // A pointer into the middle of the question's first label (offset 13,
+    // "abc" without its length byte) is refused: parsing stops.
+    i = testPkt(&pkt, 5, 1, 0);
+    const mid = "\xc0\x0d\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x09";
+    @memcpy(pkt[i..][0..mid.len], mid);
+    try testing.expectEqual(@as(?usize, 0), parseAnswer(pkt[0 .. i + mid.len], 5, "abc.io", rr_a, 1, &out));
+    // To the label start of "io" (offset 16) is a valid suffix pointer, but
+    // "io" is not the queried name: not counted, yet no parse error.
+    i = testPkt(&pkt, 5, 2, 0);
+    const io = "\xc0\x10\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x09";
+    const ok_rec = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x0a\x00\x00\x0a";
+    @memcpy(pkt[i..][0..io.len], io);
+    @memcpy(pkt[i + io.len ..][0..ok_rec.len], ok_rec);
+    try testing.expectEqual(@as(?usize, 1), parseAnswer(pkt[0 .. i + io.len + ok_rec.len], 5, "abc.io", rr_a, 1, &out));
+    try testing.expectEqual(@as(u8, 10), out[0].ip4.bytes[3]);
 }
 
 test "readSmall: a file larger than the buffer drops its partial last line" {
