@@ -440,7 +440,8 @@ answers `503`. `host.network_bandwidth` caps each instance's proxied traffic
 per direction (0 = no cap). Programs that ignore proxy variables, raw UDP
 and ICMP get no network. After a daemon crash, re-adopted instances get
 their proxy back; one found in the host net namespace while `network` is
-not `"host"` is refused (stopped), and resume starts it isolated.
+not `"host"`, split across net namespaces, or whose proxy cannot be
+restarted is refused (stopped), and resume starts it isolated.
 
 On the `light` rung (rootless where user namespaces are restricted) the
 instance's net namespace sits in its unmapped user namespace; the rootless
