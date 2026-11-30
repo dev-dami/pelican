@@ -1186,3 +1186,54 @@ test "live rootless: no delegation reports unavailable" {
     try std.testing.expect(p == .unavailable);
     std.debug.print("unavailable: {s}\n", .{p.unavailable});
 }
+
+test "f-reload live root: applyHostLive enables a missing controller in the parent, or names the field when it is not delegated" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    if (std.testing.environ.getPosix("PELICAN_C2_ROOTLESS") != null) return error.SkipZigTest;
+    if (std.testing.environ.getPosix("PELICAN_C2_EXPECT_UNAVAILABLE") != null) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // outer (no controllers enabled) / mid (so it offers nothing) / base.
+    var ob: [128]u8 = undefined;
+    const outer_leaf = try std.fmt.bufPrint(&ob, "pelican-test-f-reload-u{d}", .{linux.getpid()});
+    const mfd = try cg.openMount(mount);
+    defer cg.fs.close(mfd);
+    if (!(cg.fs.mkdirAt(mfd, outer_leaf) catch return error.SkipZigTest)) return error.SkipZigTest;
+    defer cg.fs.rmdirAt(mfd, outer_leaf) catch {};
+    const ofd = try cg.fs.openDir(mfd, outer_leaf);
+    defer cg.fs.close(ofd);
+    _ = try cg.fs.mkdirAt(ofd, "mid");
+    defer cg.fs.rmdirAt(ofd, "mid") catch {};
+    const base_path = try std.fmt.allocPrint(a, mount ++ "/{s}/mid/base", .{outer_leaf});
+    var b = switch (cg.probe(a, .{ .root_path = base_path, .mode = .root })) {
+        .available => |x| x,
+        .unavailable => return error.SkipZigTest,
+    };
+    var t = try cg.setup(a, b, .{});
+    b.deinit();
+    defer cleanupTree(&t);
+    try std.testing.expect(!cg.fs.exists(t.base.fd, "cpu.max"));
+    const want: cg.HostLive = .{ .cpu = 1.5, .pids_max = 321 };
+    // mid offers neither cpu nor pids: both fields are named.
+    const m1 = try cg.applyHostLive(a, t, want);
+    var saw_cpu = false;
+    var saw_pids = false;
+    for (m1) |m| {
+        if (std.mem.eql(u8, m.key, "host.cpu")) saw_cpu = std.mem.indexOf(u8, m.reason, "cpu controller not delegated") != null;
+        if (std.mem.eql(u8, m.key, "host.pids_max")) saw_pids = std.mem.indexOf(u8, m.reason, "not delegated") != null;
+    }
+    try std.testing.expect(saw_cpu and saw_pids);
+    // Delegate them to mid: the live apply enables them in mid and writes.
+    try cg.fs.write(ofd, "cgroup.subtree_control", "+cpu +pids");
+    const m2 = try cg.applyHostLive(a, t, want);
+    for (m2) |m| if (!std.mem.eql(u8, m.key, "host.swap")) {
+        std.debug.print("unexpected miss {s}: {s}\n", .{ m.key, m.reason });
+        return error.TestUnexpectedResult;
+    };
+    try expectFile(t.base, "cpu.max", "150000 100000");
+    try expectFile(t.base, "pids.max", "321");
+    _ = try cg.applyHostLive(a, t, .{});
+    try expectFile(t.base, "cpu.max", "max 100000");
+    try expectFile(t.base, "pids.max", "max");
+}

@@ -963,6 +963,75 @@ pub fn setHostLimits(t: Tree, host: Limits) Error!void {
     try applyLimits(g, host);
 }
 
+/// The [host] limits a live reload writes on the base (memory is the
+/// governor's job: it raises or stages the parent's memory.max itself).
+pub const HostLive = struct {
+    /// cpu.max as CPUs; null = "max".
+    cpu: ?f64 = null,
+    cpu_period_us: u32 = 100_000,
+    /// pids.max; null = "max".
+    pids_max: ?u32 = null,
+    /// memory.swap.max in bytes; null = "max".
+    swap_max: ?u64 = null,
+};
+
+/// One [host] field a live apply could not write, and why.
+pub const LiveMiss = struct {
+    /// Config key, e.g. "host.cpu".
+    key: []const u8,
+    /// Why, for the operator (allocated in the arena passed in).
+    reason: []const u8,
+};
+
+/// Write `want` on the base's cpu.max, pids.max and memory.swap.max. A
+/// controller missing on the base is enabled in the parent's
+/// cgroup.subtree_control first when the parent offers it (its own
+/// cgroup.controllers lists it); when it does not, the controller is not
+/// delegated to us and no restart can help. Every field is tried; the
+/// ones not written are returned (empty = all live).
+pub fn applyHostLive(arena: std.mem.Allocator, t: Tree, want: HostLive) error{OutOfMemory}![]const LiveMiss {
+    var miss: std.ArrayList(LiveMiss) = .empty;
+    const parent = std.fs.path.dirname(t.base.path) orelse t.base.path;
+    // cpu.max (cpu controller)
+    var cb: [64]u8 = undefined;
+    if (fmtCpuMax(&cb, want.cpu, want.cpu_period_us)) |line| {
+        if (try liveWrite(arena, t, parent, "cpu", "cpu.max", line)) |why| try miss.append(arena, .{ .key = "host.cpu", .reason = why });
+    } else |_| try miss.append(arena, .{ .key = "host.cpu", .reason = "invalid value" });
+    // pids.max
+    var pb: [24]u8 = undefined;
+    const pids_line = if (want.pids_max) |p| std.fmt.bufPrint(&pb, "{d}", .{p}) catch unreachable else "max";
+    if (try liveWrite(arena, t, parent, "pids", "pids.max", pids_line)) |why| try miss.append(arena, .{ .key = "host.pids_max", .reason = why });
+    // memory.swap.max: the memory controller is always on for a working
+    // tree; the file is missing only without swap accounting.
+    var sb: [24]u8 = undefined;
+    const swap_line = if (want.swap_max) |s| std.fmt.bufPrint(&sb, "{d}", .{s}) catch unreachable else "max";
+    if (!fs.exists(t.base.fd, "memory.swap.max")) {
+        if (want.swap_max != null) try miss.append(arena, .{ .key = "host.swap", .reason = try std.fmt.allocPrint(arena, "{s} has no memory.swap.max (no swap accounting in this kernel); restart won't help", .{t.base.path}) });
+    } else fs.write(t.base.fd, "memory.swap.max", swap_line) catch |e|
+        try miss.append(arena, .{ .key = "host.swap", .reason = try std.fmt.allocPrint(arena, "cannot write {s}/memory.swap.max ({s})", .{ t.base.path, @errorName(e) }) });
+    return miss.items;
+}
+
+/// Write `file` on the base, enabling `ctl` in the parent's
+/// subtree_control first if the file is missing. null = written.
+fn liveWrite(arena: std.mem.Allocator, t: Tree, parent: []const u8, comptime ctl: []const u8, comptime file: []const u8, line: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (!fs.exists(t.base.fd, file)) {
+        if (t.base_parent_fd < 0) return try std.fmt.allocPrint(arena, "{s} has no {s} and its parent is not held; restart the daemon", .{ t.base.path, file });
+        var buf: [512]u8 = undefined;
+        const offered = fs.read(t.base_parent_fd, "cgroup.controllers", &buf) catch |e|
+            return try std.fmt.allocPrint(arena, "cannot read {s}/cgroup.controllers ({s})", .{ parent, @errorName(e) });
+        if (!parse.hasWord(offered, ctl))
+            return try std.fmt.allocPrint(arena, ctl ++ " controller not delegated to {s} (missing from its cgroup.controllers); restart won't help; see INSTALL.md \"cgroup delegation\"", .{parent});
+        fs.write(t.base_parent_fd, "cgroup.subtree_control", "+" ++ ctl) catch |e|
+            return try std.fmt.allocPrint(arena, "cannot enable " ++ ctl ++ " in {s}/cgroup.subtree_control ({s}); restart won't help; see INSTALL.md \"cgroup delegation\"", .{ parent, @errorName(e) });
+        if (!fs.exists(t.base.fd, file))
+            return try std.fmt.allocPrint(arena, "enabled " ++ ctl ++ " in {s} but {s}/{s} did not appear", .{ parent, t.base.path, file });
+    }
+    fs.write(t.base.fd, file, line) catch |e|
+        return try std.fmt.allocPrint(arena, "cannot write {s}/{s} ({s})", .{ t.base.path, file, @errorName(e) });
+    return null;
+}
+
 /// True when the base's memory.max is writable (host budget enforceable).
 pub fn hostLimitsSettable(t: Tree) bool {
     return fs.writable(t.base.fd, "memory.max");
