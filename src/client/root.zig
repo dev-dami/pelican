@@ -287,8 +287,10 @@ pub fn peerTrusted(server_uid: u32, my_euid: u32) bool {
 }
 
 /// Socket to use: $PELICAN_SOCKET, else $PELICAN_RUN_DIR/pelican.sock, else
-/// the platform path for this user's mode. Rootless users fall back to the
-/// system socket when they have no daemon of their own.
+/// the platform path for this user's mode. A rootless user falls back to the
+/// system socket only when their own socket is absent and the system one
+/// exists (a socket-group member of a root daemon); otherwise only their
+/// own run dir is tried.
 pub fn socketCandidates(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ![]const []const u8 {
     if (nonEmpty(env.get("PELICAN_SOCKET"))) |s| return arena.dupe([]const u8, &.{s});
     if (nonEmpty(env.get("PELICAN_RUN_DIR"))) |d| return arena.dupe([]const u8, &.{try std.fs.path.join(arena, &.{ d, platform.socket_name })});
@@ -296,7 +298,111 @@ pub fn socketCandidates(arena: std.mem.Allocator, env: *const std.process.Enviro
     const own = (try platform.resolvePaths(arena, mode, env)).socket;
     if (mode == .root) return arena.dupe([]const u8, &.{own});
     const sys = (try platform.resolvePaths(arena, .root, env)).socket;
+    if (pathExists(arena, own) or !pathExists(arena, sys)) return arena.dupe([]const u8, &.{own});
     return arena.dupe([]const u8, &.{ own, sys });
+}
+
+/// The path resolves for us (exists and every directory on the way is
+/// searchable).
+fn pathExists(a: std.mem.Allocator, path: []const u8) bool {
+    const z = a.dupeZ(u8, path) catch return false;
+    return linux.errno(linux.access(z, 0)) == .SUCCESS;
+}
+
+/// systemd unit locations, system and user.
+const system_units = [_][]const u8{ "/etc/systemd/system/pelican.service", "/usr/lib/systemd/system/pelican.service", "/lib/systemd/system/pelican.service" };
+const user_units_global = [_][]const u8{ "/etc/systemd/user/pelican.service", "/usr/lib/systemd/user/pelican.service" };
+
+/// How to start the daemon this client looks for: systemctl when a
+/// pelican.service unit is installed for this mode, else `pelican daemon`.
+pub fn startAdvice(rootless: bool, unit_installed: bool) []const u8 {
+    if (!unit_installed) return "pelican daemon";
+    return if (rootless) "systemctl --user start pelican" else "systemctl start pelican";
+}
+
+fn unitInstalled(a: std.mem.Allocator, env: *const std.process.Environ.Map, rootless: bool) bool {
+    if (!rootless) {
+        for (system_units) |u| if (pathExists(a, u)) return true;
+        return false;
+    }
+    for (user_units_global) |u| if (pathExists(a, u)) return true;
+    const cfg_home = nonEmpty(env.get("XDG_CONFIG_HOME")) orelse blk: {
+        const home = nonEmpty(env.get("HOME")) orelse return false;
+        break :blk std.fs.path.join(a, &.{ home, ".config" }) catch return false;
+    };
+    const p = std.fs.path.join(a, &.{ cfg_home, "systemd/user/pelican.service" }) catch return false;
+    return pathExists(a, p);
+}
+
+/// Where the caller stands with the group that owns a socket.
+pub const GroupStanding = enum { in_session, listed_not_in_session, not_member };
+
+/// `in_session`: gid is our egid or a supplementary group of this process.
+/// `listed`: /etc/group names the user as a member (added after login).
+pub fn groupStanding(gid: u32, egid: u32, groups: []const u32, listed: bool) GroupStanding {
+    if (gid == egid) return .in_session;
+    for (groups) |g| if (g == gid) return .in_session;
+    return if (listed) .listed_not_in_session else .not_member;
+}
+
+/// Group name and whether `user` is listed in it, from /etc/group.
+fn groupEntry(a: std.mem.Allocator, io: std.Io, gid: u32, user: []const u8) struct { name: []const u8, listed: bool } {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, "/etc/group", a, .limited(1 << 20)) catch return .{ .name = "", .listed = false };
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var f = std.mem.splitScalar(u8, line, ':');
+        const name = f.next() orelse continue;
+        _ = f.next();
+        const id = std.fmt.parseInt(u32, f.next() orelse continue, 10) catch continue;
+        if (id != gid) continue;
+        var listed = false;
+        var mem = std.mem.splitScalar(u8, f.next() orelse "", ',');
+        while (mem.next()) |m| listed = listed or (user.len > 0 and std.mem.eql(u8, m, user));
+        return .{ .name = name, .listed = listed };
+    }
+    return .{ .name = "", .listed = false };
+}
+
+/// The gid that guards `sock`: the socket's group, else its directory's.
+fn socketGid(a: std.mem.Allocator, sock: []const u8) ?u32 {
+    for ([_][]const u8{ sock, std.fs.path.dirname(sock) orelse "/" }) |p| {
+        const z = a.dupeZ(u8, p) catch return null;
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, z, 0, .{ .GID = true }, &st)) == .SUCCESS) return st.gid;
+    }
+    return null;
+}
+
+/// Why no daemon could be reached, with the advice that fits.
+fn explainNoDaemon(ctx: anytype, a: std.mem.Allocator, own: []const u8, denied: ?[]const u8) !void {
+    const env = ctx.env;
+    const pinned = nonEmpty(env.get("PELICAN_SOCKET")) != null or nonEmpty(env.get("PELICAN_RUN_DIR")) != null;
+    const rootless = linux.geteuid() != 0;
+    if (denied) |path| {
+        try ctx.err.print("pelican: permission denied on the daemon socket ({s}).", .{path});
+        const gid = socketGid(a, path) orelse {
+            try ctx.err.print(" Run as root, or as the daemon's user.\n", .{});
+            return;
+        };
+        var gbuf: [256]u32 = undefined;
+        const n = linux.getgroups(gbuf.len, &gbuf);
+        const groups: []const u32 = if (linux.errno(n) == .SUCCESS) gbuf[0..n] else &.{};
+        const user = nonEmpty(env.get("USER")) orelse nonEmpty(env.get("LOGNAME")) orelse "";
+        const ge = groupEntry(a, ctx.io, gid, user);
+        const gname = if (ge.name.len > 0) ge.name else std.fmt.allocPrint(a, "{d}", .{gid}) catch "?";
+        switch (groupStanding(gid, linux.getegid(), groups, ge.listed)) {
+            .in_session => try ctx.err.print(" You are in group '{s}', so the socket's mode refuses the group: set security.socket_group = \"{s}\" and restart the daemon (a reload does not change the socket).\n", .{ gname, gname }),
+            .listed_not_in_session => try ctx.err.print(" You were added to group '{s}' after this login: log out and back in (or run `newgrp {s}`).\n", .{ gname, gname }),
+            .not_member => try ctx.err.print(" You are not in group '{s}': run as root, or have an admin run `usermod -aG {s} {s}` and log in again.\n", .{ gname, gname, if (user.len > 0) user else "<user>" }),
+        }
+        return;
+    }
+    const adv = startAdvice(rootless and !pinned, !pinned and unitInstalled(a, env, rootless));
+    if (rootless and !pinned) {
+        try ctx.err.print("pelican: no daemon running for this user (the daemon is not running: no socket at {s}).\nStart it with: {s}\n", .{ own, adv });
+    } else {
+        try ctx.err.print("pelican: the daemon is not running (no socket at {s}).\nStart it with: {s}\n", .{ own, adv });
+    }
 }
 
 fn nonEmpty(s: ?[]const u8) ?[]const u8 {
@@ -404,7 +510,7 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight" } },
         .read => .{ .valued = &.{ "offset", "length" } },
         .write => .{ .booleans = &.{"append"} },
-        .emit => .{ .valued = &.{"source"} },
+        .emit => .{},
         .await => .{ .valued = &.{ "timeout", "count" }, .booleans = &.{"json"} },
         .list, .status => .{ .booleans = &.{"json"} },
         else => .{},
@@ -468,7 +574,6 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.pos.items.len < 1 or p.pos.items.len > 2) return error.BadArgs;
             if (!protocol.validTopic(p.pos.items[0], false)) return error.BadArgs;
             try o.str(a, "topic", p.pos.items[0]);
-            if (p.get("source")) |v| try o.str(a, "source", v);
             if (p.pos.items.len == 2) {
                 const v = std.json.parseFromSliceLeaky(std.json.Value, a, p.pos.items[1], .{}) catch return error.BadArgs;
                 try o.put(a, "payload", v);
@@ -788,6 +893,14 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             return 0;
         }
     }
+    // The daemon assigns an event's source; a client-chosen one was ignored.
+    if (method == .emit) for (args) |x| {
+        if (std.mem.eql(u8, x, "--")) break;
+        if (std.mem.eql(u8, x, "--source") or std.mem.startsWith(u8, x, "--source=")) {
+            try ctx.err.print("pelican emit: --source is not accepted: the daemon records the source itself (uid:<n> of the caller)\n", .{});
+            return 64;
+        }
+    };
     // emit TOPIC @file: payload from a file.
     var eff_args = args;
     if (method == .emit and args.len >= 2 and args[1].len > 1 and args[1][0] == '@') {
@@ -828,13 +941,13 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     const socks = try socketCandidates(a, ctx.env);
     var client: Client = undefined;
     var connected = false;
-    var denied = false;
+    var denied: ?[]const u8 = null;
     var rej: Client.Rejection = .{};
     for (socks) |s| {
         client = Client.connectWith(ctx.io, s, &rej) catch |e| switch (e) {
             error.DaemonNotRunning => continue,
             error.PermissionDenied => {
-                denied = true;
+                if (denied == null) denied = s;
                 continue;
             },
             error.UntrustedDaemon => {
@@ -858,11 +971,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         break;
     }
     if (!connected) {
-        if (denied) {
-            try ctx.err.print("pelican: permission denied on the daemon socket ({s}). Run as root, as the daemon's user, or join group 'pelican'.\n", .{socks[0]});
-        } else {
-            try ctx.err.print("pelican: the daemon is not running (no socket at {s}).\nStart it with: pelican daemon\n", .{socks[0]});
-        }
+        try explainNoDaemon(ctx, a, socks[0], denied);
         return 1;
     }
     defer client.close();
@@ -980,7 +1089,10 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 try ctx.err.print("pelican resume: note: '{s}' has no program (it was spawned without a command); nothing is running in it\n", .{protocol.getStr(r, "name") orelse "?"});
         },
         .write => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
-        .config_reload => try ctx.out.writeAll("config reloaded\n"),
+        .config_reload => {
+            try ctx.out.writeAll("config reloaded\n");
+            if (protocol.getStr(r, "note")) |n| try ctx.err.print("pelican config reload: note: {s}\n", .{n});
+        },
         else => try writeJson(ctx.out, r),
     }
     return 0;
@@ -1058,6 +1170,37 @@ test "list table and status rendering" {
     try testing.expect(std.mem.indexOf(u8, w2.buffered(), "active:  1/3") != null);
     try testing.expect(std.mem.indexOf(u8, w2.buffered(), "NOT a security boundary") != null);
     try testing.expect(std.mem.indexOf(u8, w2.buffered(), "budget:  1GiB") != null);
+}
+
+test "jf-judge: start advice follows the installed unit; group standing uses the real groups" {
+    try testing.expectEqualStrings("pelican daemon", startAdvice(true, false));
+    try testing.expectEqualStrings("pelican daemon", startAdvice(false, false));
+    try testing.expectEqualStrings("systemctl --user start pelican", startAdvice(true, true));
+    try testing.expectEqualStrings("systemctl start pelican", startAdvice(false, true));
+    try testing.expectEqual(GroupStanding.in_session, groupStanding(990, 990, &.{}, false));
+    try testing.expectEqual(GroupStanding.in_session, groupStanding(990, 1000, &.{ 4, 990 }, false));
+    try testing.expectEqual(GroupStanding.listed_not_in_session, groupStanding(990, 1000, &.{4}, true));
+    try testing.expectEqual(GroupStanding.not_member, groupStanding(990, 1000, &.{4}, false));
+}
+
+test "jf-judge: emit --source is refused with a clear message" {
+    var ob: [512]u8 = undefined;
+    var eb: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var err: std.Io.Writer = .fixed(&eb);
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("PELICAN_SOCKET", "/tmp/pelican-jf-judge-nonexistent/pelican.sock");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var ctx = @import("../ctx.zig").testing(&out, &err, &env);
+    ctx.arena = ar.allocator();
+    for ([_][]const []const u8{ &.{ "t.x", "--source", "me" }, &.{ "t.x", "--source=me" } }) |args| {
+        err.end = 0;
+        try testing.expectEqual(@as(u8, 64), try cmd(&ctx, .emit, args));
+        try testing.expect(std.mem.indexOf(u8, err.buffered(), "--source is not accepted") != null);
+    }
+    try testing.expectError(error.BadArgs, paramsFromArgs(ar.allocator(), .emit, &.{ "t.x", "--source", "me" }));
 }
 
 test "friendly message when the daemon is not running" {
