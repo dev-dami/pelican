@@ -3091,7 +3091,7 @@ const PreGoCtx = struct {
     m: *Modules,
     name: []const u8,
     /// No cgroup: commit the crash-recovery pid record first.
-    pid_record: bool = false,
+    pid_record: bool = true,
     /// Full + allow: bind the egress listener in the child's netns.
     egress: bool = false,
     refused: ?anyerror = null,
