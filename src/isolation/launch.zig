@@ -2545,7 +2545,10 @@ test "light net_proxy without a pid namespace: exec is refused, never a fresh em
     };
     hooks.refuse_ns = 0;
     defer root.release(c);
-    defer root.kill(c) catch {};
+    defer {
+        root.kill(c) catch {};
+        _ = root.wait(c) catch {}; // reaped: no zombie for later tests
+    }
     try testing.expect(c.ns_flags & linux.CLONE.NEWPID == 0 and c.ns_flags & linux.CLONE.NEWNET != 0);
     var d2: root.Diag = .{};
     try testing.expectError(error.PermissionDenied, root.enterWith(a, c, .{ .argv = &.{"/bin/true"}, .cwd = "/workspace", .stdin = .devnull, .stdout = .devnull, .stderr = .devnull, .diag = &d2 }));
