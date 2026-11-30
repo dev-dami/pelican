@@ -686,6 +686,16 @@ pub const Modules = struct {
         if (!self.host_ids.contains(name)) try self.host_ids.put(self.gpa, try ia.dupe(u8, name), ids) else self.host_ids.getPtr(name).?.* = ids;
     }
 
+    /// Every fresh launch: the launch record must name who this launch runs
+    /// as (re-adopt verifies it, `write` hands files to it). A record from
+    /// an older identity (security.sandbox_user changed, then a resume) is
+    /// rewritten, durably, before the program runs.
+    fn refreshLaunchRecord(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec) !void {
+        const ids = self.launchIdentity();
+        if (self.host_ids.get(name)) |rec| if (rec.uid == ids.uid and rec.gid == ids.gid) return;
+        try self.persistSpec(a, name, ls, self.owners.get(name) orelse linux.geteuid());
+    }
+
     /// The host uid/gid this daemon's launches run as: rootless, its own;
     /// root, the sandbox user (full and light); limits_only as root, 0.
     fn launchIdentity(self: *Modules) HostIds {
@@ -1435,6 +1445,7 @@ pub const Modules = struct {
         // Without a cgroup the pid record is the only way a later daemon
         // can stop this workload after a crash: it is committed (or the
         // launch refused) before the program is released.
+        try self.refreshLaunchRecord(a, name, ls);
         var pg: PreGoCtx = .{ .m = self, .name = name };
         if (g == null) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
         defer isolation.test_hooks.pre_go = null;
@@ -3701,6 +3712,30 @@ test "i2: a stop that cannot be verified keeps the process tracked and charged" 
     try std.testing.expect(b.lifecycle(a, "s", .hibernate) == .ok);
     try std.testing.expect(!m.procs.contains("s"));
     try std.testing.expect(linux.errno(linux.kill(child.pid, @enumFromInt(0))) == .SRCH);
+}
+
+test "jf-write: a fresh launch rewrites a launch record naming an older host identity" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer m.deinit();
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, std.fs.path.dirname(m.paths.data_dir).?) catch {};
+    const user: be.Caller = .{ .uid = 4242, .gid = 4242 };
+    try std.testing.expect(m.backend().spawn(a, .{ .name = "job", .caller = user }) == .ok);
+    const ls = try m.defaultSpec(a, "job", &.{"/bin/true"});
+    try m.persistSpec(a, "job", ls, 4242);
+    // The record from before a sandbox_user change.
+    m.host_ids.getPtr("job").?.* = .{ .uid = 4301, .gid = 4302 };
+    try m.refreshLaunchRecord(a, "job", ls);
+    const now = m.launchIdentity();
+    try std.testing.expectEqual(now, m.host_ids.get("job").?);
+    // write follows the record: the new identity, or no chown at uid 0.
+    if (now.uid != 0) try std.testing.expectEqual(now.uid, m.writeOwner("job").?.uid) else try std.testing.expect(m.writeOwner("job") == null);
+    const blob = try m.st.readSession(a, "job");
+    const d = decodeSpec(a, blob).?;
+    try std.testing.expectEqual(now, d.host.?);
+    try std.testing.expectEqual(@as(?u32, 4242), d.owner);
 }
 
 test "i2: launch spec and owner persist across a restart; running instances not re-adopted come back hibernated" {
