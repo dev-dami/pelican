@@ -28,6 +28,23 @@ cfg="$tmp/etc/pelican.toml"
 "$P" config set --config "$cfg" host.memory 8GiB
 [[ "$("$P" config get --config "$cfg" host.memory)" == "8GiB" ]] || fail "set creates file"
 grep -q '^memory = "8GiB"$' "$cfg" || fail "file content after set"
+# PELICAN_CONFIG_DIR is followed by set/init/get (like the daemon): the
+# write lands only there, never in the live /etc/pelican or XDG config.
+envd="$tmp/envdir"
+declare -A sum_before=()
+for f in /etc/pelican/pelican.toml "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/pelican/pelican.toml"; do
+  if [[ -e "$f" ]]; then sum_before["$f"]="$(sha256sum "$f")"; else sum_before["$f"]="absent"; fi
+done
+PELICAN_CONFIG_DIR="$envd" "$P" config set host.cpu 1.5 || fail "set with PELICAN_CONFIG_DIR"
+grep -q '^cpu = 1.5$' "$envd/pelican.toml" || fail "PELICAN_CONFIG_DIR set did not write there"
+[[ "$(PELICAN_CONFIG_DIR="$envd" "$P" config get host.cpu)" == "1.5" ]] || fail "PELICAN_CONFIG_DIR get"
+rm -f "$envd/pelican.toml"
+PELICAN_CONFIG_DIR="$envd" "$P" config init >/dev/null || fail "init with PELICAN_CONFIG_DIR"
+[[ -s "$envd/pelican.toml" ]] || fail "PELICAN_CONFIG_DIR init did not write there"
+for f in "${!sum_before[@]}"; do
+  now="absent"; [[ -e "$f" ]] && now="$(sha256sum "$f")"
+  [[ "$now" == "${sum_before[$f]}" ]] || fail "PELICAN_CONFIG_DIR run changed $f"
+done
 # Memory values take human units ("512M", "1G"), never raw bytes only.
 "$P" config set --config "$cfg" instance.memory_max 1G || fail "set memory_max 1G"
 [[ "$("$P" config get --config "$cfg" instance.memory_max)" == "1GiB" ]] || fail "memory_max 1G"

@@ -691,11 +691,14 @@ pub fn loadDiag(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, di
     return loadFile(arena, io, path, diag);
 }
 
-/// The config file to use: `override` if given, else
-/// `<platform config dir>/pelican.toml` for the current run mode.
+/// The config file to use, in the daemon's order (daemon.resolve):
+/// `override` (--config) > $PELICAN_CONFIG_DIR/pelican.toml > the platform
+/// config file (PELICAN_CONFIG, else the run mode's default dir).
 pub fn resolvePath(arena: std.mem.Allocator, env: *const std.process.Environ.Map, override: ?[]const u8) error{ OutOfMemory, NoHome }![]const u8 {
     if (override) |o| return o;
+    if (env.get("PELICAN_CONFIG_DIR")) |d| if (d.len > 0) return std.fs.path.join(arena, &.{ d, file_name });
     const paths = try platform.resolvePaths(arena, platform.detectMode(), env);
+    if (paths.config_file.len > 0) return paths.config_file;
     return std.fs.path.join(arena, &.{ paths.config_dir, file_name });
 }
 

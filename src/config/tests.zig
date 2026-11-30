@@ -123,6 +123,7 @@ test "every §2 and §5 key parses" {
     var want: c.Config = .{};
     want.runtime.data_dir = "/var/lib/sail";
     want.scheduler.preemption = true; // the §2 example predates the default change
+    want.hibernation.idle_timeout_ms = 15_000; // so does its idle_timeout (default now 5m)
     want.actions = cfg.actions;
     try t.expect(!c.diff(&want, &cfg).any());
 }
@@ -801,6 +802,19 @@ test "resolvePath: override, rootless XDG" {
     try t.expectEqualStrings("/x/p.toml", try c.resolvePath(f.a(), &env, "/x/p.toml"));
     const p = try c.resolvePath(f.a(), &env, null);
     if (std.os.linux.geteuid() == 0) try t.expectEqualStrings("/etc/pelican/pelican.toml", p);
+}
+
+test "resolvePath follows PELICAN_CONFIG_DIR like the daemon; --config still wins" {
+    var f = Fx.init();
+    defer f.deinit();
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    try env.put("PELICAN_CONFIG_DIR", "/tmp/pelican-c1-envdir");
+    try t.expectEqualStrings("/tmp/pelican-c1-envdir/pelican.toml", try c.resolvePath(f.a(), &env, null));
+    try t.expectEqualStrings("/x/p.toml", try c.resolvePath(f.a(), &env, "/x/p.toml"));
+    try env.put("PELICAN_CONFIG_DIR", "");
+    try env.put("PELICAN_CONFIG", "/tmp/pelican-c1-envfile/custom.toml");
+    try t.expectEqualStrings("/tmp/pelican-c1-envfile/custom.toml", try c.resolvePath(f.a(), &env, null));
 }
 
 test "writeAtomic, loadFile and the commands on a temp file" {
