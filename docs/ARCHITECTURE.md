@@ -564,16 +564,26 @@ allocated blocks; open writes nothing unless it must reseal a damaged slot
 (older journals get their missing block allocated with `fallocate` where
 space allows). Out of space at a segment write or fsync, the segment is cut
 back (durably) to its last acknowledged length and the batch stays in
-memory; at a COMMIT write the slot stays owed. Either way the journal is
-`blocked`, never half-applied, and the next change retries, so freeing
-space resumes writes without a restart. Other fsync errors make it
-read-only until reopened.
+memory (if the cut itself runs out of space it is retried before the next
+write); at a COMMIT write the slot stays owed. Either way the journal is
+`blocked`, never half-applied, and the next change or daemon tick retries,
+so freeing space resumes writes without a restart. Other fsync errors make
+it read-only until reopened.
+
+**Open makes what it read durable.** A dead process may leave a COMMIT
+slot written but never fsynced, and frames past it, in the page cache. Open
+fsyncs every referenced segment and COMMIT before it reads the boundary, so
+a power loss after the new process appends can never tear a slot it already
+trusted; a damaged slot is resealed (written and fsynced) before any append.
+`journal_b3_test.zig` covers it with a process crash, a reopen + append,
+then a power loss that keeps only what either process fsynced.
 
 **Seq floor.** `<data dir>/journal.seq` (outside `journal/`, written
 tmp + fsync + rename) holds a floor above every seq handed out, moved ahead
-65,536 at a time. A journal created where none exists (first start, or the
-old one moved aside after `journal corrupt`) starts its seqs at that floor,
-so event seqs never go back. Seqs taken while the journal is blocked come
-from the same counter and are never handed out again by that process; an
-intact journal resumes from its own records on restart (no jump), so a seq
-taken while blocked and never journaled can repeat after a restart.
+1,024 at a time (`journal.seq_reserve`), and set exactly to the next seq on a
+clean stop. Open continues at the floor, so a seq is never handed out twice:
+not after a crash (seqs buffered or taken while the journal was blocked are
+below it), not after the journal is moved aside. After a crash, seqs jump
+by up to 1,024; after a clean stop they continue without a gap. A seq is
+only handed out below the persisted floor: if the floor cannot be moved,
+the append or emit fails.

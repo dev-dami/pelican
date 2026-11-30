@@ -2,7 +2,8 @@
 # c4 store: crash + fault injection against the real daemon journal.
 # 1. Every acknowledged emit is inside the durable COMMIT boundary
 #    (checked after SIGKILL, no clean close).
-# 2. Restart after SIGKILL keeps every acknowledged record (seq continues).
+# 2. Restart after SIGKILL keeps every acknowledged record (seqs keep rising;
+#    after a SIGKILL they continue above the seq floor, so they may jump).
 # 3. A bit flip in the last acknowledged frame is reported as corruption,
 #    never truncated as a torn tail.
 # 4. A torn newest COMMIT slot falls back to the older slot; with no valid
@@ -70,6 +71,11 @@ start_refused_corrupt() {
   pid=""
 }
 emit_seq() { "$PELICAN" emit c4.e2e "$1" | sed -n 's/.*seq=\([0-9]*\).*/\1/p'; }
+# The next emit's seq must be above the previous one (never reused).
+above() { # seq what
+  [[ -n "$1" ]] && (( $1 > last )) || fail "$2: seq '$1' not above $last"
+  last=$1
+}
 store_degraded() { "$PELICAN" status 2>&1 | grep -E 'store: journal' || true; }
 
 # ---- 1 + 2: acknowledged records survive SIGKILL, boundary covers them
@@ -78,6 +84,7 @@ for i in 1 2 3; do
   s="$(emit_seq "{\"i\":$i}")"
   [[ "$s" == "$i" ]] || fail "emit $i got seq '$s'"
 done
+last=3
 crash
 size="$(stat -c %s "$seg")"
 [[ "$(head -c 4 "$commit")" == "PJC2" ]] || fail "COMMIT format"
@@ -87,7 +94,7 @@ b="$(boundary)"
 start
 [[ -z "$(store_degraded)" ]] || fail "journal degraded after clean crash: $(store_degraded)"
 s="$(emit_seq '{"i":4}')"
-[[ "$s" == "4" ]] || fail "seq after restart: '$s' (acknowledged records lost?)"
+above "$s" "seq after restart"
 crash
 size="$(stat -c %s "$seg")"
 [[ "$(boundary)" == "$size" ]] || fail "boundary after restart"
@@ -104,7 +111,7 @@ printf '\xde\xad\xbe\xef' | dd of="$commit" bs=1 seek=$(( slot + 28 )) conv=notr
 start
 [[ -z "$(store_degraded)" ]] || fail "torn COMMIT slot not tolerated: $(store_degraded)"
 s="$(emit_seq '{"i":5}')"
-[[ "$s" == "5" ]] || fail "seq after torn slot: '$s'"
+above "$s" "seq after torn slot"
 crash
 size="$(stat -c %s "$seg")"
 
@@ -119,7 +126,7 @@ cat "$work/start.out" "$PELICAN_RUN_DIR/pelican.log" 2>/dev/null | grep -q 'ambi
 flip_byte "$seg" $(( size - 1 )) # repair; the damaged slot alone is tolerated
 start
 s="$(emit_seq '{"i":6}')"
-[[ "$s" == "6" ]] || fail "seq after damaged slot: '$s'"
+above "$s" "seq after damaged slot"
 crash
 size="$(stat -c %s "$seg")"
 
@@ -134,7 +141,7 @@ flip_byte "$seg" $(( size - 1 ))
 start
 [[ -z "$(store_degraded)" ]] || fail "clean journal refused: $(store_degraded)"
 s="$(emit_seq '{"i":7}')"
-[[ "$s" == "7" ]] || fail "seq after COMMIT rewrite: '$s'"
+above "$s" "seq after COMMIT rewrite"
 crash
 [[ "$(boundary)" == "$(stat -c %s "$seg")" ]] || fail "COMMIT not rewritten"
 

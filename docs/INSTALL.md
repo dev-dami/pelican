@@ -512,7 +512,8 @@ freed) and is written by the next change once space is freed, which clears
 `blocked` without a restart. That holds wherever the disk fills up: at the
 write, at the fsync (delayed allocation) or at the COMMIT marker. Events
 emitted meanwhile say `(not durable)`; their seqs are never handed out
-again. A
+again (also not after a restart). An emit fails outright only if the seq
+floor `<data dir>/journal.seq` cannot be written either. A
 `hibernate` that stops the process but cannot write its checkpoint leaves
 the instance `evicted` (its workspace files are kept), so `list` matches
 what runs.
