@@ -85,9 +85,10 @@ Per request:
   not own (`exec`, `read`, `write`, `checkpoint`, `hibernate`, `resume`,
   `destroy`, `status <id>`). `list` shows a non-admin only its own instances.
 - `emit`: the server assigns the event `source`; a client-supplied `source`
-  is ignored. Events from a socket peer get `source = "uid:<n>"` (the peer's
-  uid); events the daemon raises itself carry a daemon-chosen source such as
-  `instance:<id>`.
+  is ignored. Events from a socket peer get `source: "uid:<n>"`, the peer's
+  uid from `SO_PEERCRED` (`src/daemon/server.zig`). Every event the daemon
+  raises itself (lifecycle, `pelican.instance.*`, `pelican.action.failed`)
+  carries `source: "pelican"` (`src/daemon/modules.zig`).
 - Reserved topics: `pelican.*` and `instance.*` are emitted only by the
   daemon. An `emit` on them gets `permission_denied`. So are lifecycle
   topics: `<name>.completed` and `<name>.failed` for any name, and every
@@ -107,10 +108,19 @@ Daemon-generated events:
 | Topic | When | Payload |
 | --- | --- | --- |
 | `<id>.completed` | instance `<id>`'s main process exits with status 0 | `{"instance":"<id>","exit_code":0}` |
-| `<id>.failed` | it exits non-zero (or is killed) | `{"instance":"<id>","exit_code":N}` |
+| `<id>.failed` | it exits non-zero | `{"instance":"<id>","exit_code":N}` |
+| `<id>.failed` | it is killed by a signal | `{"instance":"<id>","signal":N}` |
+| `<id>.failed` | a re-adopted instance (after a daemon restart) exits; the status is unknown | `{"instance":"<id>","reason":"..."}` |
+| `pelican.instance.admitted` | the governor admits a queued `spawn` or `resume` | `{"instance":"<id>"}` |
+| `pelican.instance.rejected` | the governor refuses a queued request | `{"instance":"<id>","reason":"..."}` |
+| `pelican.instance.evicted` | the governor evicts an instance to free memory | `{"instance":"<id>","reason":"..."}` |
+| `pelican.instance.launch_failed` | an admitted instance's process could not start | `{"instance":"<id>","reason":"..."}` |
+| `pelican.action.failed` | an `[actions]` rule could not run | `{"action":"...","instance":"<id>","topic":"...","reason":"..."}` |
 
-Their source is `instance:<id>` (`events.exitEvent`). These drive `[actions]` chains: `on = "review.failed"` fires after instance
-`review` fails.
+All of them carry `source: "pelican"`. A client can never forge one: the
+topics are reserved (see above), and a client event always carries
+`source: "uid:<n>"`. Lifecycle events drive `[actions]` chains:
+`on = "review.failed"` fires after instance `review` fails.
 
 Governor rejects: `spawn` and `resume` go through the memory governor's
 admission queue. When it refuses a request the response is a
@@ -337,7 +347,7 @@ it matched.
 ```
 > {"v":1,"id":11,"method":"await","params":{"topic":"review.*","count":2,"timeout_ms":30000}}
 < {"v":1,"id":11,"event":{"topic":"review.flagged","source":"uid:0","seq":41,"payload":{"pr":7}}}
-< {"v":1,"id":11,"event":{"topic":"review.passed","source":"ci","seq":42,"payload":null}}
+< {"v":1,"id":11,"event":{"topic":"review.passed","source":"uid:1000","seq":42,"payload":null}}
 < {"v":1,"id":11,"result":{"events":2,"timed_out":false}}
 ```
 
