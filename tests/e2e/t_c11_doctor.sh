@@ -104,8 +104,18 @@ mkdir -m 700 "$work/real"
 ln -s "$work/real" "$work/link"
 expect_bad "$work/link/" "symlink or not a directory"
 expect_bad "$work/link/sub" "symlink or not a directory"
-mkdir -m 500 "$work/ro"
-expect_bad "$work/ro" "mode 0500; needs exactly 0700"
+if [[ $(id -u) -eq 0 ]]; then
+  # Root mode: any mode without a group/other write bit is fine (the
+  # daemon makes 0755, the unit 0750); a group-writable one is not.
+  mkdir -m 750 "$work/r750"
+  out750="$(PELICAN_RUN_DIR="$work/r750" "$P" doctor 2>&1 || true)"
+  has "$out750" "✓ run dir" "root run dir 0750"
+  mkdir "$work/gw"; chmod 770 "$work/gw"
+  expect_bad "$work/gw" "mode 0770; needs no group or other write bit"
+else
+  mkdir -m 500 "$work/ro"
+  expect_bad "$work/ro" "mode 0500; needs exactly 0700"
+fi
 touch "$work/file"
 expect_bad "$work/file/run" "symlink or not a directory"
 expect_bad "$work/real/../real" "without '..'"

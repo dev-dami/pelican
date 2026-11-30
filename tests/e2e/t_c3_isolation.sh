@@ -24,6 +24,9 @@
 #                without --share-net, python3 included; the listeners log no
 #                sandbox connection; socketpair() still works. A unix socket
 #                as stdio is refused and an inherited one is closed.
+#   cross-proc:  ptrace, pidfd_getfd, process_vm_readv/writev are EPERM in
+#                light (rootless) on a same-uid host process and on its own
+#                child; the same calls on the child work outside the sandbox.
 #   refusals:    ruid 0 with euid != 0, a path overlapping the run dir,
 #                an inherited TCP stdout under a no-network policy.
 #   peer check:  isSandboxed says yes for a process in the instance cgroup
@@ -54,10 +57,11 @@ APID=""
 BPID=""
 WPID=""
 A2PID=""
+XPID=""
 TU=""
 TU_CREATED=0
 cleanup() {
-  for p in "$LPID" "$APID" "$BPID" "$WPID" "$A2PID"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
+  for p in "$LPID" "$APID" "$BPID" "$WPID" "$A2PID" "$XPID"; do [[ -n "$p" ]] && kill "$p" 2>/dev/null || true; done
   if [[ $TU_CREATED == 1 && -n "$TU" ]]; then userdel "$TU" 2>/dev/null || true; fi
   if [[ $CG_CREATED == 1 && -d "$CG" ]]; then
     echo 1 >"$CG/cgroup.kill" 2>/dev/null || true
@@ -419,6 +423,78 @@ EOF
 expect "unix stdio refused (network allowed)" "is a unix socket" "$out"
 reject "unix stdio refused rc" "stdio rc=0" "$out"
 expect "inherited unix fd closed" "inherit rc=0 fd-closed" "$out"
+# --- cross-process access: rung light has no pid namespace guarantee, so a
+# sandbox could reach the operator's other same-uid processes. ptrace,
+# pidfd_getfd and process_vm_readv/writev are EPERM from seccomp: on a host
+# process of the same uid, and on the sandbox's own child (which Yama scope
+# 1 would allow, so only the filter can refuse it). A host run as the same
+# user shows the child calls do work without the filter.
+cat >"$T/xproc.py" <<'EOF'
+import ctypes, errno, os, platform, signal, sys, time
+# Cross-process access: ptrace, pidfd_getfd, process_vm_readv/writev on a
+# host same-uid process (argv[1]) and on our own child (which Yama scope 1
+# allows, so only seccomp can refuse it there).
+NR = {
+    "x86_64": {"ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311, "pidfd_open": 434, "pidfd_getfd": 438},
+    "aarch64": {"ptrace": 117, "process_vm_readv": 270, "process_vm_writev": 271, "pidfd_open": 434, "pidfd_getfd": 438},
+}[platform.machine()]
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+
+def call(name, *args):
+    ctypes.set_errno(0)
+    r = libc.syscall(ctypes.c_long(NR[name]), *[ctypes.c_long(a) for a in args])
+    if r >= 0:
+        return "OK", r
+    e = ctypes.get_errno()
+    return errno.errorcode.get(e, str(e)), r
+
+class Iov(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+buf = ctypes.create_string_buffer(8)
+iov = Iov(ctypes.cast(buf, ctypes.c_void_p), 8)
+
+def probe(label, pid, write):
+    print("xp %s ptrace:" % label, call("ptrace", 16, pid, 0, 0)[0])  # PTRACE_ATTACH
+    st, pfd = call("pidfd_open", pid, 0)
+    if st == "OK":
+        print("xp %s pidfd_getfd:" % label, call("pidfd_getfd", pfd, 0, 0)[0])
+        os.close(pfd)
+    else:
+        # Host pid not visible (pid namespace): any pidfd shows the filter.
+        st2, own = call("pidfd_open", os.getpid(), 0)
+        print("xp %s pidfd_getfd:" % label, call("pidfd_getfd", own, 0, 0)[0] if st2 == "OK" else "nopidfd-" + st2)
+    a = ctypes.addressof(iov)
+    print("xp %s process_vm_readv:" % label, call("process_vm_readv", pid, a, 1, a, 1, 0)[0])
+    if write: print("xp %s process_vm_writev:" % label, call("process_vm_writev", pid, a, 1, a, 1, 0)[0])
+
+child = os.fork()
+if child == 0:
+    time.sleep(30)
+    os._exit(0)
+try:
+    probe("host", int(sys.argv[1]), False)
+    probe("child", child, True)
+finally:
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+EOF
+chmod 644 "$T/xproc.py"
+"${ASU[@]}" sleep 120 &
+XPID=$!
+out="$("${ASU[@]}" python3 "$T/xproc.py" "$XPID" 2>&1)" || fail "host xproc: $out"
+for l in "child ptrace" "child pidfd_getfd" "child process_vm_readv" "child process_vm_writev"; do
+  expect "host (no filter) $l" "xp $l: OK" "$out"
+done
+for net in "" --share-net; do
+  out="$("${ASU[@]}" "$H" run --rung light $net --ws "$T/lws-tu" --ro "$H" --ro "$T/xproc.py" -- python3 "$T/xproc.py" "$XPID" 2>&1)" || fail "light xproc ${net:-netns}: $out"
+  for l in "host ptrace" "host pidfd_getfd" "host process_vm_readv" "child ptrace" "child pidfd_getfd" "child process_vm_readv" "child process_vm_writev"; do
+    expect "light rootless ${net:-netns} $l" "xp $l: EPERM" "$out"
+  done
+done
+kill "$XPID" 2>/dev/null || true; wait "$XPID" 2>/dev/null || true; XPID=""
+
 for p in BPID WPID A2PID; do kill "${!p}" 2>/dev/null || true; wait "${!p}" 2>/dev/null || true; eval "$p=''"; done
 
 # ruid 0 with euid 65534: refused, never run with uid 0 left over

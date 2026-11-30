@@ -6,6 +6,8 @@ const Ctx = @import("../ctx.zig").Ctx;
 const protocol = @import("../protocol/root.zig");
 const platform = @import("../platform/root.zig");
 const cli_version = @import("../cli/root.zig").version;
+const help = @import("../cli/root.zig").help;
+const cfg_units = @import("../config/root.zig").units;
 
 pub const Client = struct {
     io: std.Io,
@@ -306,30 +308,11 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
 
 pub const ArgError = error{ NotImplemented, OutOfMemory, BadArgs };
 
-/// "256MiB", "1G", "512k", "1.5GiB", "1048576" -> bytes.
+/// "256MiB", "512M", "1G", "1.5GiB", "1048576" -> bytes. The same grammar as
+/// sizes in pelican.toml (config.units): K/M/G/T = KiB/MiB/GiB/TiB, KB/MB/GB
+/// are decimal.
 pub fn parseSize(s: []const u8) ?u64 {
-    if (s.len == 0) return null;
-    var end: usize = 0;
-    while (end < s.len and (std.ascii.isDigit(s[end]) or s[end] == '.')) end += 1;
-    if (end == 0) return null;
-    const num = std.fmt.parseFloat(f64, s[0..end]) catch return null;
-    var ub: [8]u8 = undefined;
-    const rest = s[end..];
-    if (rest.len > ub.len) return null;
-    const u = std.ascii.lowerString(&ub, rest);
-    const mult: f64 = if (u.len == 0 or std.mem.eql(u8, u, "b"))
-        1
-    else if (std.mem.eql(u8, u, "k") or std.mem.eql(u8, u, "kb") or std.mem.eql(u8, u, "kib"))
-        1024
-    else if (std.mem.eql(u8, u, "m") or std.mem.eql(u8, u, "mb") or std.mem.eql(u8, u, "mib"))
-        1024 * 1024
-    else if (std.mem.eql(u8, u, "g") or std.mem.eql(u8, u, "gb") or std.mem.eql(u8, u, "gib"))
-        1024 * 1024 * 1024
-    else
-        return null;
-    const v = num * mult;
-    if (!(v >= 0) or v > 1e18) return null;
-    return @intFromFloat(v);
+    return cfg_units.parseSize(s) catch null;
 }
 
 /// "30s", "500ms", "2m", "1h", "10" (seconds) -> milliseconds.
@@ -390,6 +373,7 @@ fn parseArgs(a: std.mem.Allocator, args: []const []const u8, valued: []const []c
                 }
                 try p.flags.put(a, name, val.?);
             } else if (inList(booleans, name)) {
+                if (val) |v| if (!std.mem.eql(u8, v, "true")) return error.BadArgs;
                 try p.flags.put(a, name, "true");
             } else return error.BadArgs;
             continue;
@@ -410,13 +394,41 @@ fn strArray(a: std.mem.Allocator, items: []const []const u8) !std.json.Value {
     return .{ .array = arr };
 }
 
+/// Flags each primitive's parser accepts: `valued` take an argument,
+/// `booleans` do not. paramsFromArgs uses this table, and a test checks every
+/// `pelican help <cmd>` usage line against it.
+pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []const []const u8 = &.{} };
+
+pub fn flagSpec(method: protocol.Method) FlagSpec {
+    return switch (method) {
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight" } },
+        .read => .{ .valued = &.{ "offset", "length" } },
+        .write => .{ .booleans = &.{"append"} },
+        .emit => .{ .valued = &.{"source"} },
+        .await => .{ .valued = &.{ "timeout", "count" }, .booleans = &.{"json"} },
+        .list, .status => .{ .booleans = &.{"json"} },
+        else => .{},
+    };
+}
+
+fn parseFor(a: std.mem.Allocator, method: protocol.Method, args: []const []const u8) ArgError!Parsed {
+    const f = flagSpec(method);
+    return parseArgs(a, args, f.valued, f.booleans);
+}
+
 /// Build `params` for `method` from CLI args.
 pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: []const []const u8) error{ NotImplemented, OutOfMemory, BadArgs }!?std.json.Value {
     const a = arena;
+    // Only spawn and exec take a command after `--` (status takes its name
+    // there too); anything else trailing is an error, not silently dropped.
+    switch (method) {
+        .spawn, .exec, .status => {},
+        else => if ((try parseFor(a, method, args)).rest.len > 0) return error.BadArgs,
+    }
     var o = protocol.Obj.init(a);
     switch (method) {
         .spawn => {
-            const p = try parseArgs(a, args, &.{ "image", "memory", "cpu-weight" }, &.{});
+            const p = try parseFor(a, method, args);
             if (p.pos.items.len != 1) return error.BadArgs;
             try o.str(a, "name", p.pos.items[0]);
             if (p.get("image")) |v| try o.str(a, "image", v);
@@ -437,7 +449,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             }
         },
         .read => {
-            const p = try parseArgs(a, args, &.{ "offset", "length" }, &.{});
+            const p = try parseFor(a, method, args);
             if (p.pos.items.len != 2) return error.BadArgs;
             try o.str(a, "name", p.pos.items[0]);
             try o.str(a, "path", p.pos.items[1]);
@@ -445,14 +457,14 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.get("length")) |v| try o.int(a, "length", std.fmt.parseInt(u64, v, 10) catch return error.BadArgs);
         },
         .write => {
-            const p = try parseArgs(a, args, &.{}, &.{"append"});
+            const p = try parseFor(a, method, args);
             if (p.pos.items.len != 2) return error.BadArgs;
             try o.str(a, "name", p.pos.items[0]);
             try o.str(a, "path", p.pos.items[1]);
             if (p.get("append") != null) try o.boolean(a, "append", true);
         },
         .emit => {
-            const p = try parseArgs(a, args, &.{"source"}, &.{});
+            const p = try parseFor(a, method, args);
             if (p.pos.items.len < 1 or p.pos.items.len > 2) return error.BadArgs;
             if (!protocol.validTopic(p.pos.items[0], false)) return error.BadArgs;
             try o.str(a, "topic", p.pos.items[0]);
@@ -463,7 +475,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             }
         },
         .await => {
-            const p = try parseArgs(a, args, &.{ "timeout", "count" }, &.{"json"});
+            const p = try parseFor(a, method, args);
             if (p.pos.items.len != 1) return error.BadArgs;
             if (!protocol.validTopic(p.pos.items[0], true)) return error.BadArgs;
             try o.str(a, "topic", p.pos.items[0]);
@@ -476,14 +488,17 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             try o.str(a, "name", p.pos.items[0]);
         },
         .list => {
-            const p = try parseArgs(a, args, &.{}, &.{"json"});
+            const p = try parseFor(a, method, args);
             if (p.pos.items.len != 0) return error.BadArgs;
             return null;
         },
         .status => {
-            const p = try parseArgs(a, args, &.{}, &.{"json"});
-            if (p.pos.items.len != 0) return error.BadArgs;
-            return null;
+            // `status <name>`: {"name"} for the CLI, which answers it from
+            // `list`; the daemon's status takes no params.
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len + p.rest.len > 1) return error.BadArgs;
+            if (p.pos.items.len == 1) try o.str(a, "name", p.pos.items[0]) else if (p.rest.len == 1) try o.str(a, "name", p.rest[0]) else return null;
+            return o.value();
         },
         .config_reload, .ping, .shutdown, .hello => {
             if (args.len != 0) return error.BadArgs;
@@ -493,23 +508,21 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
     return o.value();
 }
 
+/// Usage line from the `pelican help` table, so `--help`, a bad-arguments
+/// error and `pelican help <cmd>` print the same text.
 fn usageFor(method: protocol.Method) []const u8 {
-    return switch (method) {
-        .spawn => "pelican spawn NAME [--image I] [--memory 256MiB] [--cpu-weight N] [-- cmd...]",
-        .exec => "pelican exec NAME -- cmd...",
-        .read => "pelican read NAME PATH [--offset N] [--length N]",
-        .write => "pelican write NAME PATH [--append] < data",
-        .emit => "pelican emit TOPIC [JSON|@file] [--source S]",
-        .await => "pelican await TOPIC [--timeout 30s] [--count N] [--json]",
-        .checkpoint => "pelican checkpoint NAME",
-        .hibernate => "pelican hibernate NAME",
-        .@"resume" => "pelican resume NAME",
-        .destroy => "pelican destroy NAME",
-        .list => "pelican list [--json]",
-        .status => "pelican status [--json]",
-        .config_reload => "pelican config reload",
-        .ping, .shutdown, .hello => "pelican",
+    const name: []const u8 = switch (method) {
+        .config_reload => "config reload",
+        .shutdown => "daemon",
+        .ping, .hello => "help",
+        else => method.wireName(),
     };
+    var it = std.mem.tokenizeScalar(u8, name, ' ');
+    var words: [2][]const u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |w| : (n += 1) words[n] = w;
+    const c = help.find(words[0..n]) orelse return "pelican help";
+    return c.usage;
 }
 
 // ---- output formatting ----
@@ -586,6 +599,121 @@ pub fn writeStatus(w: *std.Io.Writer, r: std.json.Value) !void {
     };
 }
 
+/// `status <name>`: one instance's detail from its `list` row.
+pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void {
+    var b1: [32]u8 = undefined;
+    var b2: [32]u8 = undefined;
+    var b3: [32]u8 = undefined;
+    const image = protocol.getStr(row, "image") orelse "";
+    const last: i64 = if (protocol.getField(row, "last_active_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
+    try w.print("name:    {s}\n", .{protocol.getStr(row, "name") orelse "?"});
+    try w.print("state:   {s}\n", .{protocol.getStr(row, "state") orelse "?"});
+    try w.print("image:   {s}\n", .{if (image.len == 0) "(default)" else image});
+    try w.print("memory:  {s} used, {s} max (memory.max)\n", .{
+        fmtBytes(&b1, protocol.getU64(row, "memory_current") orelse 0),
+        fmtBytes(&b2, protocol.getU64(row, "memory_max") orelse 0),
+    });
+    try w.print("active:  {s}\n", .{fmtAgo(&b3, last, now_ms)});
+    if (protocol.getBool(row, "has_program")) |hp| if (!hp)
+        try w.writeAll("program: none (spawned without a command)\n");
+    if (protocol.getStr(row, "warning")) |wr| if (wr.len > 0)
+        try w.print("warning: {s}\n", .{wr});
+}
+
+/// The row named `name` in a `list` result.
+fn findRow(r: std.json.Value, name: []const u8) ?std.json.Value {
+    const v = protocol.getField(r, "instances") orelse return null;
+    if (v != .array) return null;
+    for (v.array.items) |row| {
+        if (std.mem.eql(u8, protocol.getStr(row, "name") orelse "", name)) return row;
+    }
+    return null;
+}
+
+/// Daemon messages that print sizes as raw byte counts ("between 33554432
+/// and 4294967296 bytes") are rewritten with units ("between 32MiB and
+/// 4GiB"). Other messages pass through unchanged.
+pub fn humanizeBytes(a: std.mem.Allocator, msg: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, msg, " bytes") == null) return msg;
+    var out: std.Io.Writer.Allocating = .init(a);
+    var i: usize = 0;
+    var changed = false;
+    while (i < msg.len) {
+        if (std.ascii.isDigit(msg[i]) and (i == 0 or !std.ascii.isAlphanumeric(msg[i - 1]))) {
+            var j = i;
+            while (j < msg.len and std.ascii.isDigit(msg[j])) j += 1;
+            const n = std.fmt.parseInt(u64, msg[i..j], 10) catch 0;
+            // "A and B bytes": both numbers are sizes.
+            const tail = msg[j..];
+            const is_size = n >= 1024 and (std.mem.startsWith(u8, tail, " bytes") or
+                (std.mem.startsWith(u8, tail, " and ") and std.mem.indexOf(u8, tail, " bytes") != null and
+                    std.mem.indexOf(u8, tail[0..std.mem.indexOf(u8, tail, " bytes").?], "(") == null));
+            if (is_size) {
+                try cfg_units.formatSize(&out.writer, n);
+                changed = true;
+                i = j;
+                if (std.mem.startsWith(u8, msg[i..], " bytes")) i += " bytes".len;
+                continue;
+            }
+            try out.writer.writeAll(msg[i..j]);
+            i = j;
+            continue;
+        }
+        try out.writer.writeByte(msg[i]);
+        i += 1;
+    }
+    return if (changed) out.written() else msg;
+}
+
+/// Exec found nothing to enter. The advice depends on why: queued (wait),
+/// hibernated (resume), no program (spawn a new instance with a command).
+/// `code` is the daemon's error code (`no_program` once the daemon sends
+/// it), `state`/`has_program` come from the instance's list row when known.
+/// Never suggests destroy: the instance may hold work or a saved command.
+pub fn writeNoProgram(w: *std.Io.Writer, name: []const u8, code: []const u8, state: ?[]const u8, has_program: ?bool) !void {
+    const st = state orelse "";
+    if (std.mem.eql(u8, st, "queued"))
+        return w.print("pelican exec: instance '{s}' is queued; it starts when capacity frees\n", .{name});
+    if (std.mem.eql(u8, st, "evicted") or std.mem.eql(u8, st, "hibernated"))
+        return w.print("pelican exec: instance '{s}' is hibernated; resume it: pelican resume {s}\n", .{ name, name });
+    if (std.mem.eql(u8, code, "no_program") or (has_program != null and !has_program.?))
+        return w.print("pelican exec: instance '{s}' has no program: spawn a new instance with -- <command>, e.g. pelican spawn <name> -- <command> [args...]\n", .{name});
+    try w.print("pelican exec: instance '{s}' has no running process{s}{s}{s}; if it was spawned without a command, spawn a new instance with -- <command>\n", .{
+        name, if (st.len > 0) " (state " else "", st, if (st.len > 0) ")" else "",
+    });
+}
+
+/// True for the daemon's "nothing to enter" exec errors: the `no_program`
+/// code, or (before that code exists) invalid_state "has no running process".
+fn isNoProgramError(code: []const u8, message: []const u8) bool {
+    if (std.mem.eql(u8, code, "no_program")) return true;
+    return std.mem.eql(u8, code, protocol.code.invalid_state) and std.mem.indexOf(u8, message, "has no running process") != null;
+}
+
+/// After an exec: "out of memory" only when the daemon says reason=oom;
+/// a signal death names the signal (daemon field `signal`); a plain exit
+/// code (even 137) prints nothing. Returns whether it wrote a line.
+pub fn writeKilled(w: *std.Io.Writer, name: []const u8, reason: ?[]const u8, signal: ?u64, memory_max: ?u64) !bool {
+    var b: [32]u8 = undefined;
+    if (reason) |rs| if (std.mem.eql(u8, rs, "oom")) {
+        const cap: []const u8 = if (memory_max) |m| (if (m > 0) fmtBytes(&b, m) else "?") else "?";
+        try w.print("pelican: {s} was killed: out of memory (memory.max {s}); raise with --memory\n", .{ name, cap });
+        return true;
+    };
+    if (signal) |sig| {
+        const sname: []const u8 = switch (sig) {
+            9 => " (SIGKILL)",
+            15 => " (SIGTERM)",
+            6 => " (SIGABRT)",
+            11 => " (SIGSEGV)",
+            else => "",
+        };
+        try w.print("pelican: {s}: the command was killed by signal {d}{s}\n", .{ name, sig, sname });
+        return true;
+    }
+    return false;
+}
+
 fn writeJson(w: *std.Io.Writer, v: std.json.Value) !void {
     try std.json.Stringify.value(v, .{}, w);
     try w.writeByte('\n');
@@ -656,7 +784,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     for (args) |x| {
         if (std.mem.eql(u8, x, "--")) break;
         if (std.mem.eql(u8, x, "--help") or std.mem.eql(u8, x, "-h")) {
-            try ctx.out.print("usage: {s}\n", .{usageFor(method)});
+            try ctx.out.print("usage: pelican {s}\n", .{usageFor(method)});
             return 0;
         }
     }
@@ -673,15 +801,19 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     }
     var params = paramsFromArgs(a, method, eff_args) catch |e| switch (e) {
         error.BadArgs => {
-            try ctx.err.print("pelican {s}: bad arguments\nusage: {s}\n", .{ cmd_name, usageFor(method) });
+            try ctx.err.print("pelican {s}: bad arguments\nusage: pelican {s}\n", .{ cmd_name, usageFor(method) });
             return 64;
         },
         else => return e,
     };
     const json_out = for (args) |x| {
         if (std.mem.eql(u8, x, "--")) break false;
-        if (std.mem.eql(u8, x, "--json")) break true;
+        if (std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "--json=true")) break true;
     } else false;
+    // `status <name>` is answered from `list`; the name comes from the one
+    // parse above (params), never from a second scan of argv.
+    const status_name: ?[]const u8 = if (method == .status) protocol.getStr(params, "name") else null;
+    if (method == .status and status_name != null) params = null;
 
     // write: body from stdin, sent raw after the request line.
     var raw: ?[]const u8 = null;
@@ -740,10 +872,27 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         const id = try client.send(a, method, params);
         try client.sendBytes(raw.?);
         break :blk try client.wait(a, id, &sc, onStream);
-    } else try client.callStream(a, method, params, &sc, onStream);
+    } else if (status_name != null)
+        try client.call(a, .list, null)
+    else
+        try client.callStream(a, method, params, &sc, onStream);
 
     if (resp.@"error") |e| {
-        try ctx.err.print("pelican {s}: {s} ({s})\n", .{ cmd_name, e.message, e.code });
+        if (method == .exec and isNoProgramError(e.code, e.message)) {
+            const name_ = protocol.getStr(params, "name") orelse "?";
+            // State and has_program from the list row, when the daemon has them.
+            var state: ?[]const u8 = null;
+            var has_program: ?bool = null;
+            if (client.call(a, .list, null)) |lr| {
+                if (lr.result) |res| if (findRow(res, name_)) |row| {
+                    state = protocol.getStr(row, "state");
+                    has_program = protocol.getBool(row, "has_program");
+                };
+            } else |_| {}
+            try writeNoProgram(ctx.err, name_, e.code, state, has_program);
+            return 1;
+        }
+        try ctx.err.print("pelican {s}: {s} ({s})\n", .{ cmd_name, try humanizeBytes(a, e.message), e.code });
         if (std.mem.eql(u8, e.code, protocol.code.not_implemented)) return 2;
         return 1;
     }
@@ -758,9 +907,30 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 try writeTable(ctx.out, items, wallMs());
             }
         },
-        .status => if (json_out) try writeJson(ctx.out, r) else try writeStatus(ctx.out, r),
+        .status => if (status_name) |sn| {
+            const row = findRow(r, sn) orelse {
+                try ctx.err.print("pelican status: no instance named '{s}' (see `pelican list`)\n", .{sn});
+                return 1;
+            };
+            if (json_out) try writeJson(ctx.out, row) else try writeInstance(ctx.out, row, wallMs());
+        } else if (json_out) try writeJson(ctx.out, r) else try writeStatus(ctx.out, r),
         .exec => {
             const code = protocol.getField(r, "exit_code");
+            const reason = protocol.getStr(r, "reason");
+            const oom = reason != null and std.mem.eql(u8, reason.?, "oom");
+            const name_ = protocol.getStr(params, "name") orelse "?";
+            var cap = protocol.getU64(r, "memory_max");
+            if (oom) {
+                if (cap == null) {
+                    // The cap comes from the instance's list row.
+                    if (client.call(a, .list, null)) |lr| {
+                        if (lr.result) |res| if (findRow(res, name_)) |row| {
+                            cap = protocol.getU64(row, "memory_max");
+                        };
+                    } else |_| {}
+                }
+            }
+            _ = try writeKilled(ctx.err, name_, reason, protocol.getU64(r, "signal"), cap);
             if (code) |c| if (c == .integer) return @intCast(std.math.clamp(c.integer, 0, 255));
             return 1;
         },
@@ -799,8 +969,16 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             protocol.getU64(r, "delivered") orelse 0,
             if (protocol.getBool(r, "durable") orelse false) "" else " (not durable)",
         }),
-        .spawn => try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" }),
-        .checkpoint, .hibernate, .@"resume", .destroy => try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" }),
+        .spawn => {
+            try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
+            if (protocol.getField(params, "argv") == null)
+                try ctx.err.print("pelican spawn: note: '{s}' has no program (no `-- <command>` given); exec needs one: pelican spawn <name> -- <command>\n", .{protocol.getStr(r, "name") orelse "?"});
+        },
+        .checkpoint, .hibernate, .@"resume", .destroy => {
+            try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
+            if (method == .@"resume") if (protocol.getBool(r, "has_program")) |hp| if (!hp)
+                try ctx.err.print("pelican resume: note: '{s}' has no program (it was spawned without a command); nothing is running in it\n", .{protocol.getStr(r, "name") orelse "?"});
+        },
         .write => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
         .config_reload => try ctx.out.writeAll("config reloaded\n"),
         else => try writeJson(ctx.out, r),
@@ -1005,4 +1183,147 @@ test "client: peer_rejected at accept is reported with the daemon's reason" {
         th.join();
         try testing.expect(std.mem.indexOf(u8, rej.message(), "sandboxed") != null);
     }
+}
+
+/// Flags named on a help usage line: "--memory SIZE" is valued (an
+/// upper-case word or <placeholder> follows), "--json" is boolean.
+const UsageFlag = struct { name: []const u8, valued: bool };
+
+fn usageFlags(a: std.mem.Allocator, usage: []const u8) ![]UsageFlag {
+    var out: std.ArrayList(UsageFlag) = .empty;
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, usage, i, "--")) |at| {
+        var j = at + 2;
+        while (j < usage.len and (std.ascii.isAlphanumeric(usage[j]) or usage[j] == '-')) j += 1;
+        i = j;
+        if (j == at + 2) continue; // bare "--" separator
+        const valued = j + 1 < usage.len and usage[j] == ' ' and (std.ascii.isUpper(usage[j + 1]) or usage[j + 1] == '<');
+        try out.append(a, .{ .name = usage[at + 2 .. j], .valued = valued });
+    }
+    return out.items;
+}
+
+test "every help usage line names exactly the flags the parser takes" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const methods = [_]protocol.Method{ .spawn, .exec, .read, .write, .emit, .await, .checkpoint, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
+    for (methods) |m| {
+        const usage = usageFor(m);
+        const spec = flagSpec(m);
+        const flags = try usageFlags(a, usage);
+        // Each usage flag is accepted, in the same valued/boolean form.
+        for (flags) |f| {
+            const ok = if (f.valued) inList(spec.valued, f.name) else inList(spec.booleans, f.name);
+            if (!ok) std.debug.print("help '{s}': --{s} (valued={}) not in the parser\n", .{ usage, f.name, f.valued });
+            try testing.expect(ok);
+        }
+        // Each parser flag is documented.
+        for ([_][]const []const u8{ spec.valued, spec.booleans }) |names| for (names) |n| {
+            const found = for (flags) |f| {
+                if (std.mem.eql(u8, f.name, n)) break true;
+            } else false;
+            if (!found) std.debug.print("help '{s}': parser flag --{s} undocumented\n", .{ usage, n });
+            try testing.expect(found);
+        };
+    }
+}
+
+test "help usage forms parse: spawn -- cmd, await TOPIC, status NAME" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expect(std.mem.indexOf(u8, usageFor(.spawn), "[-- <command> [args...]]") != null);
+    try testing.expect(std.mem.startsWith(u8, usageFor(.await), "await <topic> "));
+    try testing.expect(std.mem.startsWith(u8, usageFor(.status), "status [<name>]"));
+    const sp = (try paramsFromArgs(a, .spawn, &.{ "web", "--memory", "512M", "--", "sleep", "9" })).?;
+    try testing.expectEqual(@as(u64, 512 << 20), protocol.getU64(sp, "memory_max").?);
+    _ = try paramsFromArgs(a, .await, &.{ "review.done", "--timeout", "10m", "--count", "2", "--json" });
+    // status: one parse gives the name, however it is spelled.
+    for ([_][]const []const u8{ &.{"web"}, &.{ "web", "--json" }, &.{ "--json", "web" }, &.{ "--", "web" }, &.{ "--json=true", "web" } }) |args| {
+        const sp2 = (try paramsFromArgs(a, .status, args)).?;
+        try testing.expectEqualStrings("web", protocol.getStr(sp2, "name").?);
+    }
+    try testing.expect((try paramsFromArgs(a, .status, &.{"--json"})) == null);
+    try testing.expect((try paramsFromArgs(a, .status, &.{})) == null);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .status, &.{ "a", "b" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .status, &.{ "a", "--", "b" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .status, &.{ "--json=no", "web" }));
+    // Trailing args after `--` are refused where no command is taken.
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .list, &.{ "--", "x" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .destroy, &.{ "web", "--", "x" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .read, &.{ "web", "f", "--", "x" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .await, &.{ "t", "--", "x" }));
+}
+
+test "status <name> renders one instance row" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"instances\":[{\"name\":\"a\",\"state\":\"idle\"},{\"name\":\"web\",\"state\":\"active\",\"image\":\"\",\"memory_current\":1048576,\"memory_max\":268435456,\"last_active_ms\":1000,\"has_program\":false}]}", .{});
+    try testing.expect(findRow(v, "nope") == null);
+    const row = findRow(v, "web").?;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeInstance(&w, row, 6000);
+    const o = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, o, "name:    web\n") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "state:   active\n") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "1MiB used, 256MiB max") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "5s ago") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "program: none") != null);
+}
+
+test "killed exec: oom only with reason=oom; signal from the daemon; a plain exit 137 is just a code" {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try testing.expect(try writeKilled(&w, "web", "oom", 9, 268435456));
+    try testing.expectEqualStrings("pelican: web was killed: out of memory (memory.max 256MiB); raise with --memory\n", w.buffered());
+    var w2: std.Io.Writer = .fixed(&buf);
+    try testing.expect(try writeKilled(&w2, "web", null, 9, 268435456));
+    try testing.expectEqualStrings("pelican: web: the command was killed by signal 9 (SIGKILL)\n", w2.buffered());
+    var w3: std.Io.Writer = .fixed(&buf);
+    // `exit 137` from the command itself: no signal field, nothing printed.
+    try testing.expect(!try writeKilled(&w3, "web", null, null, 268435456));
+    try testing.expectEqual(@as(usize, 0), w3.buffered().len);
+}
+
+test "nothing-to-enter exec: advice per state, never destroy" {
+    const Case = struct { code: []const u8, state: ?[]const u8, hp: ?bool, want: []const u8 };
+    const cases = [_]Case{
+        .{ .code = "invalid_state", .state = "queued", .hp = null, .want = "is queued; it starts when capacity frees" },
+        .{ .code = "invalid_state", .state = "evicted", .hp = true, .want = "resume it: pelican resume web" },
+        .{ .code = "no_program", .state = "active", .hp = null, .want = "has no program: spawn a new instance with -- <command>" },
+        .{ .code = "invalid_state", .state = "active", .hp = false, .want = "has no program: spawn a new instance with -- <command>" },
+        .{ .code = "invalid_state", .state = "active", .hp = null, .want = "has no running process (state active)" },
+        .{ .code = "invalid_state", .state = null, .hp = null, .want = "has no running process;" },
+    };
+    for (cases) |cs| {
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeNoProgram(&w, "web", cs.code, cs.state, cs.hp);
+        const o = w.buffered();
+        if (std.mem.indexOf(u8, o, cs.want) == null) std.debug.print("got: {s}\n", .{o});
+        try testing.expect(std.mem.indexOf(u8, o, cs.want) != null);
+        try testing.expect(std.mem.indexOf(u8, o, "destroy") == null);
+        try testing.expect(std.mem.indexOf(u8, o, "resume it first") == null);
+    }
+    try testing.expect(isNoProgramError("no_program", "x"));
+    try testing.expect(isNoProgramError("invalid_state", "instance 'w' has no running process (state active); resume it first"));
+    try testing.expect(!isNoProgramError("invalid_state", "instance 'w' is hibernated; resume it first"));
+}
+
+test "daemon byte counts are shown with units" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expectEqualStrings("memory must be between 32MiB and 4GiB (instance.memory_min/max)", try humanizeBytes(a, "memory must be between 33554432 and 4294967296 bytes (instance.memory_min/max)"));
+    try testing.expectEqualStrings("no such instance 'web'", try humanizeBytes(a, "no such instance 'web'"));
+    try testing.expectEqualStrings("wrote 12 bytes", try humanizeBytes(a, "wrote 12 bytes"));
+}
+
+test "sizes use the config grammar: 512M and 1G are binary, MB decimal" {
+    try testing.expectEqual(@as(u64, 512 << 20), parseSize("512M").?);
+    try testing.expectEqual(@as(u64, 1 << 30), parseSize("1G").?);
+    try testing.expectEqual(@as(u64, 512_000_000), parseSize("512MB").?);
 }

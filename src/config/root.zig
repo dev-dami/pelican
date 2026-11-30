@@ -13,6 +13,7 @@ const platform = @import("../platform/root.zig");
 pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
 const edit = @import("edit.zig");
+const cli_help = @import("../cli/root.zig").help;
 
 const KiB: u64 = 1024;
 const MiB: u64 = 1024 * KiB;
@@ -46,6 +47,12 @@ pub const Instance = struct {
     memory_elastic: bool = true,
     cpu_weight: u32 = 100,
     storage_max: u64 = 5 * GiB,
+    /// cgroup pids.max per instance: a fork bomb stops at this many tasks
+    /// instead of exhausting the operator's TasksMax.
+    pids_max: u32 = 4096,
+    /// cgroup memory.swap.max per instance. 0 = no swap: an instance over
+    /// its memory cap is OOM-killed instead of thrashing the host's swap.
+    swap_max: u64 = 0,
 };
 
 pub const Policy = enum { @"fair-share" };
@@ -70,6 +77,9 @@ pub const Scheduler = struct {
     /// Off: a preempted agent loses a turn in progress (work and model
     /// tokens). With ~20 agents, hibernating idle ones frees room instead.
     preemption: bool = false,
+    /// Off: preemption (when on) only evicts instances of the requester's
+    /// own uid, so one user cannot stop another user's running work.
+    cross_owner_preemption: bool = false,
     /// overcommit: 20 agents rarely peak together, so letting one use idle
     /// headroom beats reserving every cap; a rare OOM kills one instance.
     hard_limit_mode: HardLimitMode = .overcommit,
@@ -105,7 +115,9 @@ pub const Compression = enum { none, lz4 };
 
 pub const Hibernation = struct {
     enabled: bool = true,
-    idle_timeout_ms: u64 = 15_000,
+    /// An instance with no CPU or IO activity for this long is hibernated.
+    /// 5 min rides out a model call or a slow test run.
+    idle_timeout_ms: u64 = 5 * 60_000,
     hibernate_on_await: bool = true,
     compression: Compression = .lz4,
     lazy_restore: bool = true,
@@ -180,9 +192,10 @@ pub const Diag = struct {
 const Kind = enum { plain, size, rate, duration_ms };
 
 fn kindOf(comptime field: []const u8) Kind {
+    @setEvalBranchQuota(10_000);
     if (comptime std.mem.endsWith(u8, field, "_ms")) return .duration_ms;
     if (comptime std.mem.eql(u8, field, "network_bandwidth")) return .rate;
-    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max" }) |n| {
+    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max" }) |n| {
         if (comptime std.mem.eql(u8, field, n)) return .size;
     }
     return .plain;
@@ -558,6 +571,7 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "instance.memory_max", "instance.memory_max ({s}) exceeds the host budget host.memory ({s})", .{ try sz(arena, i.memory_max), try sz(arena, h.memory) });
     if (i.cpu_weight < 1 or i.cpu_weight > 10000)
         return P.mk(arena, "instance.cpu_weight", "instance.cpu_weight must be in 1..10000 (cgroup cpu.weight), got {d}", .{i.cpu_weight});
+    if (i.pids_max == 0) return P.mk(arena, "instance.pids_max", "instance.pids_max must be at least 1 (cgroup pids.max per instance)", .{});
     if (i.storage_max > h.storage)
         return P.mk(arena, "instance.storage_max", "instance.storage_max ({s}) exceeds host.storage ({s})", .{ try sz(arena, i.storage_max), try sz(arena, h.storage) });
     const floor = @as(u128, i.memory_min) * r.max_active_instances;
@@ -678,11 +692,14 @@ pub fn loadDiag(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, di
     return loadFile(arena, io, path, diag);
 }
 
-/// The config file to use: `override` if given, else
-/// `<platform config dir>/pelican.toml` for the current run mode.
+/// The config file to use, in the daemon's order (daemon.resolve):
+/// `override` (--config) > $PELICAN_CONFIG_DIR/pelican.toml > the platform
+/// config file (PELICAN_CONFIG, else the run mode's default dir).
 pub fn resolvePath(arena: std.mem.Allocator, env: *const std.process.Environ.Map, override: ?[]const u8) error{ OutOfMemory, NoHome }![]const u8 {
     if (override) |o| return o;
+    if (env.get("PELICAN_CONFIG_DIR")) |d| if (d.len > 0) return std.fs.path.join(arena, &.{ d, file_name });
     const paths = try platform.resolvePaths(arena, platform.detectMode(), env);
+    if (paths.config_file.len > 0) return paths.config_file;
     return std.fs.path.join(arena, &.{ paths.config_dir, file_name });
 }
 
@@ -896,6 +913,8 @@ pub const default_template =
     \\memory_elastic = true
     \\cpu_weight = 100           # cgroup cpu.weight, 1..10000
     \\storage_max = "5GiB"
+    \\pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
+    \\swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
     \\
     \\[scheduler]
     \\policy = "fair-share"
@@ -903,6 +922,7 @@ pub const default_template =
     \\memory_low_watermark = 0.65
     \\# Defaults below suit one VPS with about 20 active agents.
     \\preemption = false         # true lets a starved request stop running work
+    \\cross_owner_preemption = false   # true lets preemption stop another user's instance
     \\hard_limit_mode = "overcommit"  # or "strict": sum of hard caps always fits the host
     \\cooldown = "10s"           # no limit cut / eviction this soon after a change
     \\lend_reserve = 0.1         # share of memory never lent out, 0 <= x < 1
@@ -913,7 +933,7 @@ pub const default_template =
     \\
     \\[hibernation]
     \\enabled = true
-    \\idle_timeout = "15s"
+    \\idle_timeout = "5m"         # no CPU or IO activity this long -> hibernate
     \\hibernate_on_await = true
     \\compression = "lz4"        # "lz4" or "none"
     \\lazy_restore = true
@@ -981,6 +1001,57 @@ fn printWarnings(err: *std.Io.Writer, path: []const u8, d: Diag) !void {
     for (d.warnings) |w| try err.print("pelican: warning: {s}:{s}\n", .{ path, w });
 }
 
+/// Env vars that mark a root process started for another user (sudo,
+/// doas, pkexec). Such a caller may be narrowly delegated `config set`; it
+/// must not steer the write elsewhere with PELICAN_CONFIG(_DIR).
+const elevation_vars = [_][]const u8{ "SUDO_UID", "SUDO_USER", "DOAS_USER", "PKEXEC_UID" };
+
+/// True when an elevated write must ignore the config env overrides: euid
+/// 0, started via sudo/doas/pkexec, and an override is set.
+pub fn elevatedEnvIgnored(env: *const std.process.Environ.Map, euid: u32) bool {
+    if (euid != 0) return false;
+    const elevated = for (elevation_vars) |v| {
+        if (env.get(v) != null) break true;
+    } else false;
+    if (!elevated) return false;
+    for ([_][]const u8{ "PELICAN_CONFIG_DIR", "PELICAN_CONFIG" }) |v| {
+        if (env.get(v)) |x| if (x.len > 0) return true;
+    }
+    return false;
+}
+
+/// The root config path, ignoring PELICAN_CONFIG(_DIR).
+pub const root_config_path = "/etc/pelican/" ++ file_name;
+
+/// Path for a write (set/init): like `pathOrFail`, but an elevated caller's
+/// env overrides are ignored with a note (--config still applies).
+fn writePathOrFail(ctx: *Ctx, arena: std.mem.Allocator, a: Args, cmd: []const u8) !?[]const u8 {
+    if (a.config == null and elevatedEnvIgnored(ctx.env, std.os.linux.geteuid())) {
+        try ctx.err.print("pelican: config {s}: note: running elevated (sudo/doas/pkexec): ignoring PELICAN_CONFIG_DIR/PELICAN_CONFIG; writing {s} (use --config PATH to choose)\n", .{ cmd, root_config_path });
+        return root_config_path;
+    }
+    return pathOrFail(ctx, arena, a, cmd);
+}
+
+/// `init --force` replaces only a file named pelican.toml that loads as a
+/// trusted config file (or a missing one).
+fn forceReplaceRefusal(arena: std.mem.Allocator, io: std.Io, path: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, std.fs.path.basename(path), file_name))
+        return "--force only replaces a file named " ++ file_name;
+    var d: Diag = .{};
+    _ = loadFile(arena, io, path, &d) catch |e| switch (e) {
+        error.UntrustedConfig => return "the existing file is not trusted (owner, mode or a symlink on its path); remove it by hand",
+        else => {},
+    };
+    return null;
+}
+
+/// Usage line from the shared help table (`pelican help config <sub>`).
+fn usageOf(comptime sub: []const u8) []const u8 {
+    const c = cli_help.find(&.{ "config", sub }) orelse return "pelican help config";
+    return c.usage;
+}
+
 fn pathOrFail(ctx: *Ctx, arena: std.mem.Allocator, a: Args, cmd: []const u8) !?[]const u8 {
     return resolvePath(arena, ctx.env, a.config) catch |e| switch (e) {
         error.NoHome => {
@@ -999,7 +1070,7 @@ pub fn cmdGet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const arena = arena_state.allocator();
     const a = try parseArgs(arena, args, ctx.err, "get") orelse return exit.usage;
     if (a.pos.len > 1) {
-        try ctx.err.writeAll("usage: pelican config get [--config PATH] [<key>]\n");
+        try ctx.err.print("usage: pelican {s}\n", .{usageOf("get")});
         return exit.usage;
     }
     const path = try pathOrFail(ctx, arena, a, "get") orelse return exit.failure;
@@ -1037,12 +1108,12 @@ pub fn cmdSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const arena = arena_state.allocator();
     const a = try parseArgs(arena, args, ctx.err, "set") orelse return exit.usage;
     if (a.pos.len != 2) {
-        try ctx.err.writeAll("usage: pelican config set [--config PATH] <key> <value>\n");
+        try ctx.err.print("usage: pelican {s}\n", .{usageOf("set")});
         return exit.usage;
     }
     const key = a.pos[0];
     const value = a.pos[1];
-    const path = try pathOrFail(ctx, arena, a, "set") orelse return exit.failure;
+    const path = try writePathOrFail(ctx, arena, a, "set") orelse return exit.failure;
     var f: safefile.Fail = .{};
     var tg = openConfig(arena, path, &f) catch |e| return fileFail(ctx, "set", path, e, f);
     defer tg.close();
@@ -1122,10 +1193,10 @@ pub fn cmdInit(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const arena = arena_state.allocator();
     const a = try parseArgs(arena, args, ctx.err, "init") orelse return exit.usage;
     if (a.pos.len != 0) {
-        try ctx.err.writeAll("usage: pelican config init [--config PATH] [--force]\n");
+        try ctx.err.print("usage: pelican {s}\n", .{usageOf("init")});
         return exit.usage;
     }
-    const path = try pathOrFail(ctx, arena, a, "init") orelse return exit.failure;
+    const path = try writePathOrFail(ctx, arena, a, "init") orelse return exit.failure;
     var f: safefile.Fail = .{};
     var tg = openConfig(arena, path, &f) catch |e| return fileFail(ctx, "init", path, e, f);
     defer tg.close();
@@ -1134,6 +1205,10 @@ pub fn cmdInit(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         try ctx.err.print("pelican: config init: {s} already exists (use --force to overwrite)\n", .{path});
         return exit.failure;
     }
+    if (a.force and tg.exists()) if (forceReplaceRefusal(arena, ctx.io, path)) |why| {
+        try ctx.err.print("pelican: config init: refusing to replace {s}: {s}\n", .{ path, why });
+        return exit.failure;
+    };
     tg.write(arena, default_template, &f) catch |e| return fileFail(ctx, "init", path, e, f);
     try ctx.out.print("{s}\n", .{path});
     return exit.ok;

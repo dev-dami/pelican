@@ -32,6 +32,8 @@ memory_max = "4GiB"
 memory_elastic = true
 cpu_weight = 100           # cgroup cpu.weight, 1..10000
 storage_max = "5GiB"
+pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
+swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
 
 [scheduler]
 policy = "fair-share"
@@ -39,6 +41,7 @@ memory_high_watermark = 0.85   # need 0 < low < high < 1
 memory_low_watermark = 0.65
 # Defaults below suit one VPS with about 20 active agents.
 preemption = false         # true lets a starved request stop running work
+cross_owner_preemption = false   # true lets preemption stop another user's instance
 hard_limit_mode = "overcommit"  # or "strict": sum of hard caps always fits the host
 cooldown = "10s"           # no limit cut / eviction this soon after a change
 lend_reserve = 0.1         # share of memory never lent out, 0 <= x < 1
@@ -49,7 +52,7 @@ calm_ticks = 3             # calm samples that waive the resume backoff
 
 [hibernation]
 enabled = true
-idle_timeout = "15s"
+idle_timeout = "5m"         # no CPU or IO activity this long -> hibernate
 hibernate_on_await = true
 compression = "lz4"        # "lz4" or "none"
 lazy_restore = true
