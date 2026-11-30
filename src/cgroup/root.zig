@@ -963,6 +963,104 @@ pub fn setHostLimits(t: Tree, host: Limits) Error!void {
     try applyLimits(g, host);
 }
 
+/// The [host] limits a live reload writes on the base (memory is the
+/// governor's job: it raises or stages the parent's memory.max itself).
+pub const HostLive = struct {
+    /// cpu.max as CPUs; null = "max".
+    cpu: ?f64 = null,
+    cpu_period_us: u32 = 100_000,
+    /// pids.max; null = "max".
+    pids_max: ?u32 = null,
+    /// memory.swap.max in bytes; null = "max".
+    swap_max: ?u64 = null,
+};
+
+/// One [host] field a live apply could not write, and why.
+pub const LiveMiss = struct {
+    /// Config key, e.g. "host.cpu".
+    key: []const u8,
+    /// Why, for the operator (allocated in the arena passed in).
+    reason: []const u8,
+};
+
+/// Tasks a host pids cap must leave free above the current count: the
+/// daemon's own runtime/ group sits under the same cap.
+pub const host_pids_headroom = 64;
+
+/// Write `want` on the base's cpu.max, pids.max and memory.swap.max. A
+/// controller missing on the base is enabled in the parent only when
+/// Pelican owns the parent (rootless: the delegated cgroup) and it offers
+/// the controller; in root mode the parent (e.g. /sys/fs/cgroup) is never
+/// written. Nothing is enabled for a limit that is "max". A pids cap below
+/// the running tasks plus `host_pids_headroom` is refused. Every field is
+/// tried; the ones not live are returned (empty = all live).
+pub fn applyHostLive(arena: std.mem.Allocator, t: Tree, want: HostLive) error{OutOfMemory}![]const LiveMiss {
+    var miss: std.ArrayList(LiveMiss) = .empty;
+    const parent = std.fs.path.dirname(t.base.path) orelse t.base.path;
+    var cb: [64]u8 = undefined;
+    if (fmtCpuMax(&cb, want.cpu, want.cpu_period_us)) |line| {
+        if (try liveWrite(arena, t, parent, "cpu", "cpu.max", line, want.cpu == null)) |why| try miss.append(arena, .{ .key = "host.cpu", .reason = why });
+    } else |_| try miss.append(arena, .{ .key = "host.cpu", .reason = "invalid value" });
+    var pb: [24]u8 = undefined;
+    const pids_line = if (want.pids_max) |p| std.fmt.bufPrint(&pb, "{d}", .{p}) catch unreachable else "max";
+    const pids_refused: ?[]const u8 = blk: {
+        const cap = want.pids_max orelse break :blk null;
+        var rb: [32]u8 = undefined;
+        const cur = std.fmt.parseInt(u64, std.mem.trim(u8, fs.read(t.base.fd, "pids.current", &rb) catch break :blk null, " \n"), 10) catch break :blk null;
+        if (cap >= cur + host_pids_headroom) break :blk null;
+        break :blk try std.fmt.allocPrint(arena, "refused: {d} tasks run in {s} now and the cap is {d}; the daemon's runtime/ sits under this cap too, so it must be at least {d} (current + {d})", .{ cur, t.base.path, cap, cur + host_pids_headroom, host_pids_headroom });
+    };
+    if (pids_refused) |why| try miss.append(arena, .{ .key = "host.pids_max", .reason = why }) else if (try liveWrite(arena, t, parent, "pids", "pids.max", pids_line, want.pids_max == null)) |why| try miss.append(arena, .{ .key = "host.pids_max", .reason = why });
+    // memory.swap.max: missing only without swap accounting (the caller
+    // reports that as not enforceable).
+    var sb: [24]u8 = undefined;
+    const swap_line = if (want.swap_max) |sw| std.fmt.bufPrint(&sb, "{d}", .{sw}) catch unreachable else "max";
+    if (fs.exists(t.base.fd, "memory.swap.max")) fs.write(t.base.fd, "memory.swap.max", swap_line) catch |e|
+        try miss.append(arena, .{ .key = "host.swap", .reason = try std.fmt.allocPrint(arena, "cannot write {s}/memory.swap.max ({s})", .{ t.base.path, @errorName(e) }) });
+    return miss.items;
+}
+
+/// Write `file` on the base (see `applyHostLive`). null = written, or
+/// nothing to do (`unlimited` and the controller is off).
+fn liveWrite(arena: std.mem.Allocator, t: Tree, parent: []const u8, comptime ctl: []const u8, comptime file: []const u8, line: []const u8, unlimited: bool) error{OutOfMemory}!?[]const u8 {
+    if (!fs.exists(t.base.fd, file)) {
+        if (unlimited) return null;
+        if (t.mode == .root or t.base_parent_fd < 0)
+            return try std.fmt.allocPrint(arena, ctl ++ " controller not enabled on {s}, which Pelican does not own; enable it yourself: echo +" ++ ctl ++ " > {s}/cgroup.subtree_control (and in every parent above it); see INSTALL.md \"cgroup delegation\"", .{ parent, parent });
+        var buf: [512]u8 = undefined;
+        const offered = fs.read(t.base_parent_fd, "cgroup.controllers", &buf) catch |e|
+            return try std.fmt.allocPrint(arena, "cannot read {s}/cgroup.controllers ({s})", .{ parent, @errorName(e) });
+        if (!parse.hasWord(offered, ctl))
+            return try std.fmt.allocPrint(arena, ctl ++ " controller not delegated to {s} (missing from its cgroup.controllers); restart won't help; see INSTALL.md \"cgroup delegation\"", .{parent});
+        fs.write(t.base_parent_fd, "cgroup.subtree_control", "+" ++ ctl) catch |e|
+            return try std.fmt.allocPrint(arena, "cannot enable " ++ ctl ++ " in {s}/cgroup.subtree_control ({s}); see INSTALL.md \"cgroup delegation\"", .{ parent, @errorName(e) });
+        if (!fs.exists(t.base.fd, file))
+            return try std.fmt.allocPrint(arena, "enabled " ++ ctl ++ " in {s} but {s}/{s} did not appear", .{ parent, t.base.path, file });
+    }
+    fs.write(t.base.fd, file, line) catch |e|
+        return try std.fmt.allocPrint(arena, "cannot write {s}/{s} ({s})", .{ t.base.path, file, @errorName(e) });
+    return null;
+}
+
+/// Enable `ctl` ("pids", "memory") for the instances: in the base's own
+/// cgroup.subtree_control (the base is Pelican's). null = enabled (or
+/// already on); else why not.
+pub fn enableForInstances(arena: std.mem.Allocator, t: Tree, comptime ctl: []const u8) error{OutOfMemory}!?[]const u8 {
+    var buf: [512]u8 = undefined;
+    const on = fs.read(t.base.fd, "cgroup.subtree_control", &buf) catch |e|
+        return try std.fmt.allocPrint(arena, "cannot read {s}/cgroup.subtree_control ({s})", .{ t.base.path, @errorName(e) });
+    if (parse.hasWord(on, ctl)) return null;
+    const offered = fs.read(t.base.fd, "cgroup.controllers", &buf) catch |e|
+        return try std.fmt.allocPrint(arena, "cannot read {s}/cgroup.controllers ({s})", .{ t.base.path, @errorName(e) });
+    if (!parse.hasWord(offered, ctl)) {
+        const parent = std.fs.path.dirname(t.base.path) orelse t.base.path;
+        return try std.fmt.allocPrint(arena, ctl ++ " controller not available in {s}: {s} does not enable it for its children; enable it there yourself (echo +" ++ ctl ++ " > {s}/cgroup.subtree_control); see INSTALL.md \"cgroup delegation\"", .{ t.base.path, parent, parent });
+    }
+    fs.write(t.base.fd, "cgroup.subtree_control", "+" ++ ctl) catch |e|
+        return try std.fmt.allocPrint(arena, "cannot enable " ++ ctl ++ " in {s}/cgroup.subtree_control ({s})", .{ t.base.path, @errorName(e) });
+    return null;
+}
+
 /// True when the base's memory.max is writable (host budget enforceable).
 pub fn hostLimitsSettable(t: Tree) bool {
     return fs.writable(t.base.fd, "memory.max");

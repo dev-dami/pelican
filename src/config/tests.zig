@@ -202,6 +202,11 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     try f.bad("[scheduler]\ncalm_ticks = 0\n", 2, "calm_ticks must be at least 1");
     try f.bad("[scheduler]\nhard_limit_mode = \"lenient\"\n", 2, "one of: \"overcommit\" \"strict\"");
     try f.bad("[security]\nsandbox_user = \"\"\n", 2, "security.sandbox_user must be a user name");
+    try f.bad("[security]\nuid_range = \"100000\"\n", 2, "security.uid_range must be");
+    try f.bad("[security]\nuid_range = \"10:65536\"\n", 2, "security.uid_range must be");
+    try f.bad("[security]\nuid_range = \"100000:1\"\n", 2, "security.uid_range must be");
+    try f.bad("[security]\nuid_range = \"4294967000:1000\"\n", 2, "security.uid_range must be");
+    try t.expectEqualStrings("100000:65536", (try f.ok("[security]\nuid_range = \"100000:65536\"\n")).security.uid_range);
     try f.bad("[security]\nsandbox_user = \"Root!\"\n", 2, "sandbox_user");
     try f.bad("[security]\nsocket_group = \"\"\n", 2, "leave the key out");
     try f.bad("[security]\nsocket_group = \"-x\"\n", 2, "security.socket_group must be a group name");
@@ -244,7 +249,7 @@ test "type errors carry the key position" {
     try f.bad("[hibernation]\nidle_timeout = \"5us\"\n", 2, "whole-millisecond");
     try f.bad("[runtime]\nmax_instances = -1\n", 2, "non-negative integer");
     try f.bad("[runtime]\nmax_instances = 4294967296\n", 2, "fits in u32");
-    try f.bad("[security]\nnetwork = \"open\"\n", 2, "one of: \"deny\" \"allow\"");
+    try f.bad("[security]\nnetwork = \"open\"\n", 2, "one of: \"deny\" \"allow\" \"host\"");
     try f.bad("[host]\ncpu = \"3\"\n", 2, "a number");
     try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\n", 1, "missing required key 'command'");
     try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = \"make\"\n", 4, "array of strings");
@@ -346,6 +351,63 @@ test "setText edits one value and keeps comments" {
     try t.expectEqualStrings("# my config\n[host]\nmemory = \"8GiB\"  # budget\ncpu = 3.0\n\n[runtime]\nmax_instances = 500\n", out2);
     const out3 = try c.setText(f.a(), "", "security.network", "allow", &f.d);
     try t.expectEqualStrings("[security]\nnetwork = \"allow\"\n", out3);
+}
+
+test "f-reload: setTexts lowers dependent keys together, in any order" {
+    var f = Fx.init();
+    defer f.deinit();
+    // Defaults: host.memory 6GiB, memory_max 4GiB, memory_default 1GiB.
+    // Lowering host.memory first alone is invalid (memory_max > host).
+    try t.expectError(error.InvalidConfig, c.setText(f.a(), "", "host.memory", "512MiB", &f.d));
+    try t.expect(std.mem.indexOf(u8, f.d.msg, "in one command: pelican config set host.memory=512MiB") != null);
+    const want_cfg = blk: {
+        var x: c.Config = .{};
+        x.host.memory = 512 << 20;
+        x.instance.memory_max = 256 << 20;
+        x.instance.memory_default = 128 << 20;
+        x.runtime.max_active_instances = 8;
+        break :blk x;
+    };
+    // Every order gives the same valid file.
+    const orders = [_][4]c.Pair{
+        .{ .{ .key = "host.memory", .value = "512MiB" }, .{ .key = "instance.memory_max", .value = "256MiB" }, .{ .key = "instance.memory_default", .value = "128MiB" }, .{ .key = "runtime.max_active_instances", .value = "8" } },
+        .{ .{ .key = "instance.memory_default", .value = "128MiB" }, .{ .key = "runtime.max_active_instances", .value = "8" }, .{ .key = "instance.memory_max", .value = "256MiB" }, .{ .key = "host.memory", .value = "512MiB" } },
+    };
+    const text = "# keep me\n[host]\nmemory = \"6GiB\" # budget\n";
+    for (orders) |o| {
+        const out = try c.setTexts(f.a(), text, &o, &f.d);
+        try t.expect(std.mem.startsWith(u8, out, "# keep me\n[host]\nmemory = \"512MiB\" # budget\n"));
+        var d2: c.Diag = .{};
+        const back = try c.parseDiag(f.a(), out, &d2);
+        try t.expectEqual(want_cfg.host.memory, back.host.memory);
+        try t.expectEqual(want_cfg.instance.memory_max, back.instance.memory_max);
+        try t.expectEqual(want_cfg.instance.memory_default, back.instance.memory_default);
+    }
+    // A key given twice, or an invalid end state, changes nothing.
+    try t.expectError(error.InvalidConfig, c.setTexts(f.a(), text, &.{ .{ .key = "host.cpu", .value = "1" }, .{ .key = "host.cpu", .value = "2" } }, &f.d));
+    try t.expect(std.mem.indexOf(u8, f.d.msg, "given twice") != null);
+    try t.expectError(error.InvalidConfig, c.setTexts(f.a(), text, &.{ .{ .key = "host.memory", .value = "512MiB" }, .{ .key = "host.cpu", .value = "2" } }, &f.d));
+}
+
+test "f-reload: parsePairs takes key=value lists and the older key value form" {
+    var f = Fx.init();
+    defer f.deinit();
+    const one = (try c.parsePairs(f.a(), &.{ "host.cpu", "2.5" })).?;
+    try t.expectEqualStrings("host.cpu", one[0].key);
+    try t.expectEqualStrings("2.5", one[0].value);
+    const many = (try c.parsePairs(f.a(), &.{ "host.cpu=2.5", "host.pids_max=900", "security.socket_group=a=b" })).?;
+    try t.expectEqual(@as(usize, 3), many.len);
+    try t.expectEqualStrings("900", many[1].value);
+    try t.expectEqualStrings("a=b", many[2].value);
+    try t.expect((try c.parsePairs(f.a(), &.{})) == null);
+    try t.expect((try c.parsePairs(f.a(), &.{"host.cpu"})) == null);
+    try t.expect((try c.parsePairs(f.a(), &.{ "host.cpu=1", "host.memory" })) == null);
+    try t.expect((try c.parsePairs(f.a(), &.{"=1"})) == null);
+}
+
+test "f-reload: host.pids_max defaults to 0 (no host-wide cap)" {
+    const cfg: c.Config = .{};
+    try t.expectEqual(@as(u32, 0), cfg.host.pids_max);
 }
 
 test "setText refuses invalid results and invalid files" {
@@ -963,4 +1025,19 @@ test "jf-cli: swap_max and memory keys take human units; pids_max must be >= 1" 
     try t.expectEqual(512 * MiB, cfg2.instance.memory_max);
     try c.setKey(f.a(), &cfg2, "instance.pids_max", "8192");
     try t.expectEqual(@as(u32, 8192), cfg2.instance.pids_max);
+}
+
+test "f-net: network = host and egress_allow parse; bad entries are refused with the entry named" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok("[security]\nnetwork = \"host\"\negress_allow = [\"api.anthropic.com\", \"*.openai.com\", \"10.0.0.5\"]\n");
+    try t.expectEqual(c.Network.host, cfg.security.network);
+    try t.expectEqual(@as(usize, 3), cfg.security.egress_allow.len);
+    try t.expectEqualStrings("*.openai.com", cfg.security.egress_allow[1]);
+    const empty = try f.ok("[security]\nnetwork = \"allow\"\negress_allow = []\n");
+    try t.expectEqual(@as(usize, 0), empty.security.egress_allow.len);
+    try f.bad("[security]\negress_allow = [\"https://api.anthropic.com\"]\n", 2, "'https://api.anthropic.com' is not a host name");
+    try f.bad("[security]\negress_allow = [\"a.com:443\"]\n", 2, "egress_allow");
+    // The shipped template parses (empty egress_allow, the new comments).
+    _ = try f.ok(c.default_template);
 }
