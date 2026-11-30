@@ -434,15 +434,39 @@ UNIT_TMP=$WORK/unit
 
 # ---- uninstall ----
 RC=0
+# Every removal goes through rm_path, which checks rm's status and that the
+# path is really gone before it says "removed". A failure warns, sets RC=1
+# and FAILED=1 (the uninstall then keeps the record so a re-run can finish)
+# and returns 1. Nothing here runs in a subshell or as an `if` condition, so
+# no failure is lost to set -e being off.
+FAILED=0 KEEPFILES=
+if rm --help 2>&1 | grep -q one-file-system; then RM_ONEFS=1; else RM_ONEFS=0; fi
+rm_path() { # rm_path PATH [-r]
+	_rc=0
+	if [ "${2:-}" = -r ] && [ "$RM_ONEFS" = 1 ]; then
+		rm -rf --one-file-system -- "$1" || _rc=$?
+	elif [ "${2:-}" = -r ]; then
+		rm -rf -- "$1" || _rc=$?
+	else
+		rm -f -- "$1" || _rc=$?
+	fi
+	if [ "$_rc" = 0 ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then
+		say "removed $1"
+		return 0
+	fi
+	warn "could not remove $1 (rm exited $_rc)"
+	RC=1 FAILED=1
+	return 1
+}
 # rm_recorded FILE: remove a file the record says we installed, after checking
-# the chain above it, and only while it is still a regular file.
+# the chain above it, and only while it is still a regular file. One that
+# cannot be removed stays in the record.
 rm_recorded() {
 	trusted_chain "$(dirname "$1")"
 	if [ -L "$1" ]; then
 		warn "not removing $1: it is now a symbolic link"
 	elif [ -f "$1" ]; then
-		rm -f "$1"
-		say "removed $1"
+		rm_path "$1" || KEEPFILES="$KEEPFILES$1$NL"
 	elif [ -e "$1" ]; then
 		warn "not removing $1: it is not a regular file"
 	fi
@@ -489,16 +513,12 @@ no_mounts() {
 	fi
 	[ -z "$mnt" ] || die "refusing to purge $1: mount point at or below it: $(printf '%s' "$mnt" | tr '\n' ' ')"
 }
-# purge_data: rm -rf the data dir after purge_check passes again.
+# purge_data: rm -rf the data dir after purge_check passes again. Returns 1
+# if anything of it is left.
 purge_data() {
 	purge_check
 	[ -e "$DATADIR" ] || return 0
-	if rm --help 2>&1 | grep -q one-file-system; then
-		rm -rf --one-file-system "$DATADIR"
-	else
-		rm -rf "$DATADIR"
-	fi
-	say "removed $DATADIR"
+	rm_path "$DATADIR" -r
 }
 
 # The daemon lock. --purge takes the very lock the daemon takes at startup
@@ -550,8 +570,7 @@ release_lock() {
 	_l=$RUNDIR/pelican.lock
 	trusted_chain "$RUNDIR"
 	if [ -f "$_l" ] && [ ! -L "$_l" ] && [ "$(stat -c %d:%i "$_l")" = "$LOCK_ID" ]; then
-		rm -f "$_l"
-		say "removed $_l"
+		rm_path "$_l" || :
 	fi
 	exec 9>&-
 	LOCKED=0
@@ -561,16 +580,16 @@ release_lock() {
 # purge_runtime: what the daemon leaves behind, which no record lists:
 # CONFDIR/pelican.toml.lock, and in the run dir pelican.pid, pelican.sock and
 # payloads/ (pelican.lock goes last, in release_lock). Each path passes the
-# trusted-path check first; the caller holds the daemon lock. Run it in a
-# subshell: a failed check (die) skips this cleanup and the uninstall goes on.
+# trusted-path check first; the caller holds the daemon lock. Runs in the
+# main shell: a failed check stops the uninstall (die), a failed removal sets
+# FAILED and the caller keeps the data dir and record.
 purge_runtime() {
 	trusted_chain "$CONFDIR"
 	_l=$CONFDIR/pelican.toml.lock
 	if [ -L "$_l" ]; then
 		warn "not removing $_l: it is a symbolic link"
 	elif [ -f "$_l" ]; then
-		rm -f "$_l"
-		say "removed $_l"
+		rm_path "$_l" || :
 	fi
 	[ "$LOCKED" = 1 ] || die "internal error: run dir cleanup without the daemon lock"
 	# Checked again (chain, type, no mount point at or below) right before
@@ -581,8 +600,7 @@ purge_runtime() {
 		if [ -L "$_p" ]; then
 			warn "not removing $_p: it is a symbolic link"
 		elif [ -f "$_p" ] || [ -S "$_p" ]; then
-			rm -f "$_p"
-			say "removed $_p"
+			rm_path "$_p" || :
 		fi
 	done
 	_p=$RUNDIR/payloads
@@ -591,8 +609,7 @@ purge_runtime() {
 	elif [ -d "$_p" ]; then
 		trusted_dir "$_p"
 		no_mounts "$_p"
-		if rm --help 2>&1 | grep -q one-file-system; then rm -rf --one-file-system "$_p"; else rm -rf "$_p"; fi
-		say "removed $_p"
+		rm_path "$_p" -r || :
 	fi
 }
 
@@ -749,19 +766,15 @@ if [ "$UNINSTALL" = 1 ]; then
 	elif [ -e "$CONF" ]; then
 		say "kept $CONF (not installed by this script)"
 	fi
-	if [ "$PURGE" = 1 ]; then
-		if (purge_runtime); then :; else
-			warn "skipped the run dir cleanup (see above); the rest of the uninstall goes on"
-			RC=1
-		fi
-	fi
+	if [ "$PURGE" = 1 ]; then purge_runtime; fi
 	PURGED=0
 	if [ "$PURGE" = 1 ] && [ "$ACCT_FAIL" = 1 ]; then
 		warn "kept $DATADIR: it holds the install record, which still lists accounts to remove; re-run --uninstall --purge"
+	elif [ "$PURGE" = 1 ] && [ "$FAILED" = 1 ]; then
+		warn "kept $DATADIR: a removal above failed, and it holds the install record a re-run needs; fix that and re-run --uninstall --purge"
 	elif [ "$PURGE" = 1 ]; then
 		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then
-			purge_data
-			PURGED=1
+			if purge_data; then PURGED=1; fi
 		elif [ -d "$DATADIR" ]; then
 			say "kept $DATADIR (not created by this script)"
 		fi
@@ -783,6 +796,11 @@ if [ "$UNINSTALL" = 1 ]; then
 				if [ -n "$d" ] && [ -d "$d" ]; then printf 'dir %s\n' "$d"; fi
 			done
 			if [ "$conf_kept" = 1 ]; then printf 'file %s\nconfig_sum %s\n' "$CONF" "$config_sum"; fi
+			# Recorded files that could not be removed stay recorded.
+			printf '%s' "$KEEPFILES" | while IFS= read -r f; do
+				if [ -n "$f" ] && [ "$f" != "$SELF" ] && { [ "$f" != "$CONF" ] || [ "$conf_kept" = 0 ]; }; then printf 'file %s\n' "$f"; fi
+				if [ "$f" = "$CONF" ] && [ "$conf_kept" = 0 ] && [ -n "$config_sum" ]; then printf 'config_sum %s\n' "$config_sum"; fi
+			done
 			if [ -n "$rec_rundir" ]; then printf 'rundir %s\n' "$rec_rundir"; fi
 			if [ "$self_kept" = 1 ]; then printf 'file %s\n' "$SELF"; fi
 			if [ "$group_created" = 1 ]; then

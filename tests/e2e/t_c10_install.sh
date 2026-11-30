@@ -10,6 +10,7 @@ if [[ "$(id -u)" != 0 ]]; then echo "skip: needs root (setpriv to 65534)"; exit 
 T="$(mktemp -d /tmp/pelican-c10-XXXXXX)"
 chmod 755 "$T"
 SD_CREATED=0 SDNAME=
+IMMUT=()   # files this run made immutable (chattr +i); cleanup clears the flag
 DPID= CG= CG_CREATED=0
 kill_cg_tree() { # $1 = a cgroup dir this run created: kill everything in it, rmdir depth first
   local d
@@ -37,6 +38,8 @@ cleanup() {
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl reset-failed "$SDNAME.service" >/dev/null 2>&1 || true
   fi
+  local f
+  for f in "${IMMUT[@]}"; do chattr -i "$f" 2>/dev/null || true; done
   rm -rf "$T"
 }
 trap cleanup EXIT
@@ -165,6 +168,31 @@ grep -q 'group- or other-writable' "$T/log" || fail "root: untrusted run dir not
 [[ -f "$R/run/pelican/pelican.pid" && -x "$R/usr/local/bin/pelican" && -f "$R/var/lib/pelican/.install-state" ]] \
   || fail "root: untrusted run dir: purge still removed files: $(left "$R")"
 rm -rf "$R"
+
+# A removal that fails is reported, never claimed: an immutable file in
+# payloads/ and an immutable binary make rm fail even as root. The purge
+# exits non-zero, prints no "removed" for them, keeps the data dir, the
+# record (still listing the binary) and the kept copy; a retry finishes.
+inst --prefix "$R" --no-systemd
+plant_run "$R/run/pelican" "$R/etc/pelican"
+if chattr +i "$R/run/pelican/payloads/a1.json" 2>/dev/null; then
+  IMMUT+=("$R/run/pelican/payloads/a1.json" "$R/usr/local/bin/pelican")
+  chattr +i "$R/usr/local/bin/pelican"
+  if sh "$self" --prefix "$R" --uninstall --purge >"$T/log" 2>&1; then fail "root: purge with failing removals exited 0"; fi
+  grep -qF "could not remove $R/run/pelican/payloads" "$T/log" || fail "root: failed payloads removal not reported: $(cat "$T/log")"
+  grep -qF "removed $R/run/pelican/payloads" "$T/log" && fail "root: failed payloads removal claimed: $(cat "$T/log")"
+  grep -qF "removed $R/usr/local/bin/pelican" "$T/log" && fail "root: failed binary removal claimed: $(cat "$T/log")"
+  grep -q 'uninstalled, with the errors above' "$T/log" || fail "root: failed purge not summarised as failed: $(cat "$T/log")"
+  [[ -f "$R/var/lib/pelican/.install-state" && -f "$self" ]] || fail "root: failed purge dropped the record or kept copy: $(left "$R")"
+  grep -qxF "file $R/usr/local/bin/pelican" "$R/var/lib/pelican/.install-state" || fail "root: record forgot the binary it could not remove"
+  chattr -i "${IMMUT[@]}"; IMMUT=()
+  sinst --prefix "$R" --uninstall --purge
+  [[ "$(left "$R")" == "./run " ]] || fail "root: purge retry left: $(left "$R")"
+  rmdir "$R/run"
+else
+  echo "[untested] failed removals: chattr +i not supported on $(df --output=fstype "$R" | tail -1)"
+  rm -rf "$R"
+fi
 
 # ---- 1b. symlinks in the destination are refused; nothing lands outside ----
 R="$T/rootln" O="$T/outside"
