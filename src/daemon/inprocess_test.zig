@@ -909,3 +909,32 @@ test "in-process daemon: one event to many awaiters is encoded once, each gets i
     try testing.expectEqualStrings("fan.out", e2.topic);
     try testing.expectEqual(@as(i64, 3), e2.payload.?.integer);
 }
+
+test "in-process daemon: a raw write refused before its body closes the connection; the body is never read as frames" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() } });
+    defer hs.stop();
+    // The body is itself a valid frame: if it were parsed, id 77 would answer.
+    const body = "{\"v\":1,\"id\":77,\"method\":\"ping\"}\n";
+    const cases = [_][]const u8{
+        // Invalid append (checkParams), missing name, missing path.
+        "{\"v\":1,\"id\":5,\"method\":\"write\",\"params\":{\"name\":\"web\",\"path\":\"f\",\"append\":\"yes\",\"raw_len\":" ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "}}\n",
+        "{\"v\":1,\"id\":5,\"method\":\"write\",\"params\":{\"path\":\"f\",\"raw_len\":" ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "}}\n",
+        "{\"v\":1,\"id\":5,\"method\":\"write\",\"params\":{\"name\":\"web\",\"raw_len\":" ++ std.fmt.comptimePrint("{d}", .{body.len}) ++ "}}\n",
+    };
+    inline for (cases) |head| {
+        var c = try hs.client();
+        defer c.close();
+        c.sendRaw(head ++ body);
+        const r = (try c.recv()).response;
+        try testing.expectEqual(@as(u64, 5), r.id);
+        try testing.expectEqualStrings(protocol.code.bad_params, r.@"error".?.code);
+        try testing.expectError(error.Closed, c.recv());
+    }
+    // A valid raw write still works on a fresh connection.
+    var ok = try hs.client();
+    defer ok.close();
+    ok.sendRaw("{\"v\":1,\"id\":6,\"method\":\"write\",\"params\":{\"name\":\"web\",\"path\":\"f\",\"raw_len\":3}}\nabc");
+    const w = (try ok.recv()).response;
+    try testing.expectEqual(@as(u64, 6), w.id);
+    try testing.expect(w.@"error" == null);
+}

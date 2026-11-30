@@ -758,6 +758,20 @@ pub const Server = struct {
     // ---- requests ----
 
     fn onRequest(self: *Server, c: *Conn, arena: std.mem.Allocator, req: protocol.Request) void {
+        self.onRequestFramed(c, arena, req);
+        // A write that announced a raw body (any raw_len) but was answered
+        // without entering body mode: its body bytes would be read as
+        // frames. Closed instead (the error was sent first).
+        if (req.method == .write and c.raw == null and !c.closing) {
+            const rl = protocol.getField(req.params, "raw_len");
+            if (rl != null and rl.? != .null) {
+                self.log("client {d}: raw write {d} refused before its body; closing", .{ c.id, req.id });
+                c.closing = true;
+            }
+        }
+    }
+
+    fn onRequestFramed(self: *Server, c: *Conn, arena: std.mem.Allocator, req: protocol.Request) void {
         if (!c.hello and req.method != .hello) {
             self.sendError(c, req.id, protocol.code.handshake_required, "send a hello request with your protocol version first");
             return;
