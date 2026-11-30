@@ -335,8 +335,12 @@ pub fn write(io: Io, gpa: std.mem.Allocator, inst: Dir, min_generation: u64, ses
 
     // A damaged history (Corrupt) just means a full checkpoint; an I/O
     // error is returned, so it never silently drops the predecessor.
+    var info_corrupt = false;
     const raw = readInfo(io, gpa, inst) catch |e| switch (e) {
-        error.Corrupt => null,
+        error.Corrupt => blk: {
+            info_corrupt = true;
+            break :blk null;
+        },
         else => return e,
     };
     const prev: ?Gen = if (raw) |ri| (if (resolveInfo(io, inst, ri, opts.faults)) |r| r.gen else |e| switch (e) {
@@ -355,8 +359,11 @@ pub fn write(io: Io, gpa: std.mem.Allocator, inst: Dir, min_generation: u64, ses
 
     var nb: [48]u8 = undefined;
     // "Keep the previous blob" with nothing committed yet: keep the one an
-    // interrupted first checkpoint left (or the spec would be lost).
-    const orphan: ?[]u8 = if (session == null and raw == null) try uncommittedSession(io, arena, inst, std.math.maxInt(u32)) else null;
+    // interrupted first checkpoint left (or the spec would be lost). Only when
+    // checkpoint.json is absent: a malformed one may hide a committed history
+    // whose newer session.<n> was abandoned, which must not be republished
+    // (codex r125).
+    const orphan: ?[]u8 = if (session == null and raw == null and !info_corrupt) try uncommittedSession(io, arena, inst, std.math.maxInt(u32)) else null;
     if (session orelse orphan) |blob| {
         const crc = std.hash.Crc32.hash(blob);
         const same = prev != null and prev.?.session_gen != 0 and prev.?.session_len == blob.len and prev.?.session_crc == crc;
@@ -575,6 +582,23 @@ test "a first checkpoint killed before its commit keeps its session blob" {
     const s2 = try readSession(io, gpa, tmp.dir, 1 << 20);
     defer gpa.free(s2);
     try testing.expectEqualStrings("argv", s2);
+}
+
+test "a malformed checkpoint.json never republishes an abandoned session blob (codex r125)" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    _ = try write(io, gpa, tmp.dir, 1, "old", 0, 100, .{});
+    // A newer session blob is renamed into place, then its commit fails.
+    try testing.expectError(error.InjectedFault, write(io, gpa, tmp.dir, 1, "abandoned", 0, 200, .{ .faults = .{ .point = .ckpt_commit } }));
+    try tmp.dir.writeFile(io, .{ .sub_path = info_name, .data = "{not json" });
+    const c = try write(io, gpa, tmp.dir, 1, null, 0, 300, .{});
+    if (c.session_gen != 0) {
+        const s = try readSession(io, gpa, tmp.dir, 1 << 20);
+        defer gpa.free(s);
+        try testing.expect(!std.mem.eql(u8, s, "abandoned"));
+    }
 }
 
 test "damaged current generation falls back to the previous one" {
