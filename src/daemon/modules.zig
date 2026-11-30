@@ -82,6 +82,9 @@ const limit_fail_quarantine = 3;
 
 const Proc = struct {
     child: isolation.Child,
+    /// Inode of the init's pid namespace (0 = none/unknown): identifies the
+    /// instance's processes in /proc without a cgroup.
+    pidns_ino: u64 = 0,
     /// isolation's launch arena must outlive the Child.
     arena: *std.heap.ArenaAllocator,
 };
@@ -1059,7 +1062,7 @@ pub const Modules = struct {
         const note = describeReduced(ia, child.reduced);
         if (note.len > 0) try self.warnings.put(self.gpa, try ia.dupe(u8, name), note);
         if (self.procs.contains(name)) return error.Exists;
-        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa });
+        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0 });
         if (self.failed.fetchRemove(name)) |_| {}
         if (meta.state == .created or meta.state == .evicted) {
             _ = self.st.resumeInstance(a, name) catch |e| self.say("store: resume {s}: {s}", .{ name, @errorName(e) });
@@ -1158,6 +1161,11 @@ pub const Modules = struct {
     /// tracking it (a pid-namespace init only finishes exiting once every
     /// task of its namespace is reaped).
     fn killChild(self: *Modules, child: isolation.Child, name: []const u8) bool {
+        return self.killChildNs(child, name, 0);
+    }
+
+    /// killChild; `pidns_ino` != 0: the child is that pid namespace's init.
+    fn killChildNs(self: *Modules, child: isolation.Child, name: []const u8, pidns_ino: u64) bool {
         if (self.fail_kill) {
             self.say("instance {s}: kill: InjectedFailure", .{name});
             return false;
@@ -1184,11 +1192,11 @@ pub const Modules = struct {
             }
             // A pid-namespace init stays unreapable until every task of its
             // namespace is reaped, and an exec's zombie is the server's to
-            // reap (later this turn). Once the init is exiting its
-            // namespace is being torn down by the kernel (every member
-            // SIGKILLed, inevitably): the stop is confirmed, and the init
-            // is reaped later through `bg`.
-            if (waited >= 100 and hasPidNs(child) and procExiting(child.pid)) {
+            // reap (later this turn). The stop is confirmed only once the
+            // namespace (or the cgroup) is verified empty: no live task
+            // left, only zombies and the exiting init. The init is reaped
+            // later through `bg`.
+            if (waited >= 50 and pidns_ino != 0 and procExiting(child.pid) and self.verifiedEmpty(name, pidns_ino, child.pid)) {
                 const fd = dupFd(child.pidfd);
                 if (fd >= 0) {
                     self.bg.append(self.gpa, fd) catch {
@@ -1208,6 +1216,16 @@ pub const Modules = struct {
         self.dropPidRecord(name);
         isolation.release(child);
         return true;
+    }
+
+    /// No live task of the instance is left: its cgroup is unpopulated
+    /// (zombies are not members), or without a cgroup a /proc scan finds
+    /// in its pid namespace only zombies and the exiting init `init_pid`.
+    fn verifiedEmpty(self: *Modules, name: []const u8, pidns_ino: u64, init_pid: i32) bool {
+        if (self.groupFor(name)) |g| return !(cgroup.isPopulated(g.*) catch true);
+        var n: NsScan = .{ .ino = pidns_ino, .skip = init_pid };
+        if (!n.run()) return false;
+        return n.live == 0;
     }
 
     /// killChild for a transient child (a refused launch or exec): one
@@ -1472,7 +1490,7 @@ pub const Modules = struct {
     fn stopProc(self: *Modules, name: []const u8) bool {
         const p = self.procs.getPtr(name) orelse return true;
         // Everything in the instance cgroup goes, not just the main pid.
-        if (!self.killChild(p.child, name)) return false;
+        if (!self.killChildNs(p.child, name, p.pidns_ino)) return false;
         const kv = self.procs.fetchRemove(name).?;
         kv.value.arena.deinit();
         self.gpa.destroy(kv.value.arena);
@@ -1951,6 +1969,12 @@ pub const Modules = struct {
             return .{ .cpu_usec = cpu, .io_bytes = io };
         }
         const p = self.procs.get(name) orelse return null;
+        // Every task of its pid namespace, not only the init (a busy
+        // child the init never reaped would look idle otherwise).
+        if (p.pidns_ino != 0) {
+            var n: NsScan = .{ .ino = p.pidns_ino };
+            if (n.run() and n.cpu_usec > 0) return .{ .cpu_usec = n.cpu_usec, .io_bytes = 0 };
+        }
         return .{ .cpu_usec = procCpuUsec(p.child.pid) orelse return null, .io_bytes = 0 };
     }
 
@@ -2312,30 +2336,69 @@ fn ioBytes(text: []const u8) u64 {
     return sum;
 }
 
-/// The process is in do_exit (PF_EXITING in /proc/<pid>/stat flags).
-fn procExiting(pid: i32) bool {
-    var pb: [32]u8 = undefined;
-    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return false;
-    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(r) != .SUCCESS) return false;
-    const fd: i32 = @intCast(r);
-    defer fsx.closeFd(fd);
-    var buf: [1024]u8 = undefined;
-    const n = linux.read(fd, &buf, buf.len);
-    if (linux.errno(n) != .SUCCESS) return false;
-    const close = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return false;
-    var f = std.mem.tokenizeScalar(u8, buf[close + 1 .. n], ' ');
-    var i: usize = 0;
-    // Fields after ')': state(3) ppid pgrp session tty_nr tpgid flags(9).
-    while (f.next()) |t| : (i += 1) if (i == 6) {
-        const flags = std.fmt.parseInt(u64, t, 10) catch return false;
-        return flags & 0x4 != 0; // PF_EXITING
-    };
-    return false;
+/// Inode of /proc/<pid>/ns/pid; 0 = unknown.
+fn pidNsIno(pid: i32) u64 {
+    var pb: [48]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/pid", .{pid}) catch return 0;
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &st)) != .SUCCESS) return 0;
+    return st.ino;
 }
 
-/// utime+stime+cutime+cstime of `pid`, in microseconds (USER_HZ = 100).
-fn procCpuUsec(pid: i32) ?u64 {
+/// One pass over /proc for the tasks of pid namespace `ino`: how many are
+/// alive (not zombies) besides `skip`, and their summed CPU (utime + stime
+/// + cutime + cstime, so reaped children count once). `run` is false when
+/// the scan cannot be trusted (an unreadable task that may be ours).
+const NsScan = struct {
+    ino: u64,
+    skip: i32 = 0,
+    live: usize = 0,
+    cpu_usec: u64 = 0,
+
+    fn run(self: *NsScan) bool {
+        const r = linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(r) != .SUCCESS) return false;
+        const dfd: i32 = @intCast(r);
+        defer fsx.closeFd(dfd);
+        const me_uid = linux.geteuid();
+        var buf: [8192]u8 align(@alignOf(linux.dirent64)) = undefined;
+        while (true) {
+            const n = linux.getdents64(dfd, &buf, buf.len);
+            if (linux.errno(n) != .SUCCESS) return false;
+            if (n == 0) break;
+            var off: usize = 0;
+            while (off < n) {
+                const ent: *align(1) const linux.dirent64 = @ptrCast(&buf[off]);
+                const nm = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[off + @offsetOf(linux.dirent64, "name")])), 0);
+                off += ent.reclen;
+                const pid = std.fmt.parseInt(i32, nm, 10) catch continue;
+                const ino = pidNsIno(pid);
+                if (ino == 0) {
+                    // Gone, or not ours to inspect. A task of another user
+                    // cannot sit in a namespace we own; one of ours (or of
+                    // the sandbox) we cannot read makes the scan unsure.
+                    var pb: [32]u8 = undefined;
+                    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}", .{pid}) catch continue;
+                    var st: linux.Statx = undefined;
+                    if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .UID = true }, &st)) != .SUCCESS) continue; // gone
+                    if (st.uid == me_uid and me_uid != 0) return false;
+                    continue;
+                }
+                if (ino != self.ino) continue;
+                const info = procStat(pid) orelse continue; // gone meanwhile
+                self.cpu_usec +|= info.cpu_usec;
+                if (pid == self.skip or info.state == 'Z') continue;
+                self.live += 1;
+            }
+        }
+        return true;
+    }
+};
+
+const ProcStat = struct { state: u8, flags: u64, cpu_usec: u64 };
+
+/// State, flags and utime+stime+cutime+cstime (usec) of /proc/<pid>/stat.
+fn procStat(pid: i32) ?ProcStat {
     var pb: [32]u8 = undefined;
     const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return null;
     const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -2347,14 +2410,30 @@ fn procCpuUsec(pid: i32) ?u64 {
     if (linux.errno(n) != .SUCCESS) return null;
     const close = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return null;
     var f = std.mem.tokenizeScalar(u8, buf[close + 1 .. n], ' ');
+    var out: ProcStat = .{ .state = 0, .flags = 0, .cpu_usec = 0 };
     var i: usize = 0;
     var ticks: u64 = 0;
-    // Fields after ')': state(3) ... utime(14) stime(15) cutime(16) cstime(17).
+    // Fields after ')': state(3) ppid pgrp session tty tpgid flags(9) ...
+    // utime(14) stime(15) cutime(16) cstime(17).
     while (f.next()) |t| : (i += 1) {
+        if (i == 0) out.state = t[0];
+        if (i == 6) out.flags = std.fmt.parseInt(u64, t, 10) catch 0;
         if (i >= 11 and i <= 14) ticks += std.fmt.parseInt(u64, t, 10) catch 0;
         if (i > 14) break;
     }
-    return ticks * 10_000;
+    out.cpu_usec = ticks * 10_000;
+    return out;
+}
+
+/// The process is in do_exit (PF_EXITING in /proc/<pid>/stat flags).
+fn procExiting(pid: i32) bool {
+    const st = procStat(pid) orelse return false;
+    return st.flags & 0x4 != 0; // PF_EXITING
+}
+
+/// utime+stime+cutime+cstime of `pid`, in microseconds (USER_HZ = 100).
+fn procCpuUsec(pid: i32) ?u64 {
+    return (procStat(pid) orelse return null).cpu_usec;
 }
 
 /// The config file's text sets `key` (a `key =` line)?
