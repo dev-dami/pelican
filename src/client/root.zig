@@ -508,7 +508,7 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
         .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools" } },
-        .turn => .{ .valued = &.{"timeout"}, .booleans = &.{"json"} },
+        .turn => .{ .valued = &.{"timeout"}, .booleans = &.{ "json", "detach" } },
         .read => .{ .valued = &.{ "offset", "length" } },
         .write => .{ .booleans = &.{"append"} },
         .emit => .{},
@@ -557,6 +557,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             try o.str(a, "instance", p.pos.items[0]);
             try o.str(a, "prompt", p.pos.items[1]);
             if (p.get("timeout")) |v| try o.int(a, "timeout_s", @max(1, (parseDuration(v) orelse return error.BadArgs) / 1000));
+            if (p.get("detach") != null) try o.boolean(a, "detach", true);
         },
         .exec => {
             const p = try parseArgs(a, args, &.{}, &.{});
@@ -906,6 +907,8 @@ const StreamCtx = struct {
     events: u32 = 0,
     /// `pelican turn`: events are agent output.
     turn: bool = false,
+    /// The turn waited in the admission queue.
+    queued: bool = false,
     streamed: bool = false,
 };
 
@@ -913,6 +916,20 @@ const StreamCtx = struct {
 /// (session, tool calls, notices, usage) as short lines on stderr.
 fn turnHuman(s: *StreamCtx, e: protocol.EventMsg) void {
     const topic = e.topic;
+    // Admission (a2-admit): `<inst>.turn.queued` / `.started`.
+    if (std.mem.indexOf(u8, topic, ".turn.")) |td| {
+        const what = topic[td + ".turn.".len ..];
+        const pl = e.payload;
+        if (std.mem.eql(u8, what, "queued")) {
+            s.err.print("[queued] position {d} of {d}; live turns {d}/{d} ({s})\n", .{ protocol.getU64(pl, "position") orelse 0, protocol.getU64(pl, "queued") orelse 0, protocol.getU64(pl, "live") orelse 0, protocol.getU64(pl, "limit") orelse 0, protocol.getStr(pl, "why") orelse "?" }) catch {};
+            s.queued = true;
+        } else if (std.mem.eql(u8, what, "started") and s.queued) {
+            const ms = protocol.getU64(pl, "waited_ms") orelse 0;
+            s.err.print("[started] after {d}.{d:0>1} s in the queue\n", .{ ms / 1000, ms % 1000 / 100 }) catch {};
+        }
+        s.err.flush() catch {};
+        return;
+    }
     const dot = std.mem.indexOf(u8, topic, ".agent.") orelse return;
     const what = topic[dot + ".agent.".len ..];
     const pl = e.payload;
@@ -1210,6 +1227,17 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         },
         .write => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
         .turn => {
+            if (protocol.getBool(r, "detached") orelse false) {
+                if (json_out) try writeJson(ctx.out, r) else {
+                    const inst = protocol.getStr(r, "instance") orelse "?";
+                    if (protocol.getU64(r, "position")) |n|
+                        try ctx.out.print("{s}: turn queued (position {d}), detached\n", .{ inst, n })
+                    else
+                        try ctx.out.print("{s}: turn started, detached\n", .{inst});
+                    try ctx.err.print("pelican turn: follow it with: pelican await '{s}.*'\n", .{inst});
+                }
+                return 0;
+            }
             const ok = protocol.getBool(r, "ok") orelse false;
             if (json_out) try writeJson(ctx.out, r) else {
                 if (sc.streamed) try ctx.out.writeByte('\n');

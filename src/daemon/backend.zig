@@ -112,6 +112,37 @@ pub const TurnRequest = struct {
     timeout_s: ?u64 = null,
 };
 
+/// Turn admission (card a2-admit): whether one more turn may start now.
+/// The server owns the queue and asks before starting each queued turn.
+pub const TurnSlots = struct {
+    /// K: turns allowed at once.
+    limit: u32,
+    /// Turns running now.
+    live: u32,
+    /// A turn (of the instance asked about) may start now.
+    open: bool,
+    /// Why not, or "open".
+    why: []const u8 = "open",
+    max_queued: u32 = 10_000,
+    /// 0 = never.
+    queue_timeout_ms: u64 = 0,
+    /// The refusal depends on this turn's kind (a memory check): another
+    /// instance's queued turn may still fit, so the server tries it.
+    kind_bound: bool = false,
+};
+
+/// Turn admission: a queued turn's instance check (Backend.turn_check).
+pub const TurnCheck = struct {
+    /// Why the turn cannot run (not an agent instance, hibernated, storage
+    /// stopped, gone); null = it may.
+    err: ?ErrorBody = null,
+    /// The instance's identity (created_ms): a queued turn runs only on
+    /// the instance it was queued for, never on a same-name replacement.
+    created_ms: i64 = 0,
+    /// governor.queue_timeout from the live config (null = unknown).
+    queue_timeout_ms: ?u64 = null,
+};
+
 /// How a turn's process ended, as the server saw it.
 pub const TurnEnd = struct {
     /// Exit status was collected.
@@ -232,7 +263,30 @@ pub const Status = struct {
     queued: []const Queued = &.{},
     /// Live instance count per owner uid is not exposed; `active` and
     /// `total` are host-wide counters.
+    /// Turn admission numbers (card a2-admit); null = no agent turns.
+    turns: ?Turns = null,
     pub const Queued = struct { name: []const u8, reason: []const u8 };
+    pub const Turns = struct {
+        live: u32,
+        limit: u32,
+        k_mem: u32,
+        k_cpu: u32,
+        /// "config", "memory" or "cpu".
+        binding: []const u8,
+        m_live: u64,
+        c_turn_ms: u64,
+        t_turn_ms: u64,
+        /// Finished turns learned from.
+        learned: u64,
+        cpus: f64,
+        /// PSI some avg10 (%) of the Pelican cgroup; NaN = unknown.
+        cpu_psi: f32,
+        mem_psi: f32,
+        cpu_pressure_max: f32,
+        memory_pressure_max: f32,
+        gate: []const u8,
+        max_queued: u32,
+    };
 };
 
 /// An event the backend produced on its own (instance exit
@@ -293,6 +347,13 @@ pub const Backend = struct {
         has_program: ?*const fn (ptr: *anyopaque, name: []const u8) ?bool = null,
         /// Start one agent turn. Optional: null = unsupported.
         turn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, req: TurnRequest) Outcome(TurnHandle) = null,
+        /// Turn admission: may a turn on `name` start now? null = no
+        /// admission control (every turn starts at once).
+        turn_slots: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) TurnSlots = null,
+        /// Refusals known before queueing (not an agent instance,
+        /// hibernated, storage stopped), plus the instance identity; asked
+        /// again for every queued turn before it starts.
+        turn_check: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) TurnCheck = null,
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
@@ -339,6 +400,14 @@ pub const Backend = struct {
     pub fn owner(b: Backend, n: []const u8) ?u32 {
         const f = b.vt.owner orelse return null;
         return f(b.ptr, n);
+    }
+    pub fn turnSlots(b: Backend, a: std.mem.Allocator, name: []const u8) ?TurnSlots {
+        const f = b.vt.turn_slots orelse return null;
+        return f(b.ptr, a, name);
+    }
+    pub fn turnCheck(b: Backend, a: std.mem.Allocator, name: []const u8) ?TurnCheck {
+        const f = b.vt.turn_check orelse return null;
+        return f(b.ptr, a, name);
     }
     pub fn turn(b: Backend, a: std.mem.Allocator, c: Caller, req: TurnRequest) Outcome(TurnHandle) {
         const f = b.vt.turn orelse return fail(TurnHandle, protocol.code.not_implemented, "turn: not supported by this backend");
