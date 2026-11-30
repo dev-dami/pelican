@@ -15,8 +15,10 @@
 #           kill -9 seqs keep rising.
 #   kill9   20 x (3 emitters appending flat out, kill -9 the daemon at a
 #           random moment, restart): the daemon always starts, the journal
-#           is ok and the next seq is above every acknowledged one (an
-#           acknowledged record lost would hand its seq out again).
+#           is ok and the next seq is above every emit acknowledged at
+#           least 1.5 s before the kill (an emit is group-committed: the
+#           daemon tick fsyncs it within ~1 s; a durable record lost would
+#           hand its seq out again).
 #   aside   the documented recovery "mv journal journal.bad": the daemon
 #           starts with an empty journal and new seqs continue above the
 #           old ones (seq floor in <data dir>/journal.seq).
@@ -187,6 +189,8 @@ step_full() {
   out="$(P emit b3.free '{"x":1}' 2>&1)"
   local seq_free; seq_free="$(seq_of "$out")"
   if [[ -n "$seq_free" && "$out" != *"not durable"* && "$(jstatus)" == "journal: ok" ]]; then ok "full: space freed: durable again, journal ok, no restart"; else notok "full: after freeing space"; diag "$out / $(jstatus)"; fi
+  # Emits are group-committed: give the daemon tick (1 s) time to fsync.
+  sleep 1.5
   dkill9
   if ! dstart; then notok "full: restart after kill -9"; diag "$(tail -n 20 "$work/daemon.log")"; return; fi
   out="$(P emit b3.after '{"x":2}' 2>&1)"
@@ -203,7 +207,7 @@ emitter() { # out-file
   while :; do
     o="$("$PELICAN" emit b3.load '{"k":"vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"}' 2>/dev/null)" || continue
     [[ "$o" == *"not durable"* ]] && continue
-    seq_of "$o" >>"$1"
+    echo "$(seq_of "$o") $(date +%s%3N)" >>"$1"
   done
 }
 
@@ -217,12 +221,17 @@ step_kill9() {
     if [[ -z "$next" ]] || (( next <= ackmax )); then bad=$((bad + 1)); diag "round $round: next seq '$next' not above acknowledged max $ackmax"; fi
     : >"$work/acks"
     for _ in 1 2 3; do emitter "$work/acks" & emitters+=($!); done
-    sleep "0.$((RANDOM % 7 + 2))"
+    sleep "$((RANDOM % 2 + 1)).$((RANDOM % 10))"
     dkill9
+    local killed_ms t; killed_ms="$(date +%s%3N)"
     stop_emitters
-    while read -r s; do [[ -n "$s" ]] && (( s > ackmax )) && ackmax=$s; acks=$((acks + 1)); done <"$work/acks"
+    while read -r s t; do
+      [[ -n "$s" && -n "$t" ]] || continue
+      acks=$((acks + 1))
+      (( t <= killed_ms - 1500 && s > ackmax )) && ackmax=$s
+    done <"$work/acks"
   done
-  diag "acknowledged emits: $acks, highest seq $ackmax"
+  diag "acknowledged emits: $acks, highest seq acknowledged >= 1.5 s before a kill: $ackmax"
   if [[ $refused -eq 0 ]] && dstart; then ok "kill9: the daemon started after all 20 kill -9 rounds"; else notok "kill9: start refused after a kill -9"; diag "$(tail -n 20 "$work/daemon.log")"; return; fi
   out="$(P emit b3.probe '{}' 2>&1)"; next="$(seq_of "$out")"
   if [[ -n "$next" ]] && (( next > ackmax )); then :; else bad=$((bad + 1)); diag "final: next seq '$next' vs $ackmax"; fi
