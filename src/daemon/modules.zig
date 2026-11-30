@@ -183,6 +183,8 @@ pub const Modules = struct {
     fail_persist: bool = false,
     /// Test hook: opening an action payload fails.
     fail_payload: bool = false,
+    /// Test hook: pidfd_open of a recorded leftover fails with EMFILE.
+    fail_pidfd_open: bool = false,
     /// Test hook: committing the no-cgroup pid record fails.
     fail_pid_record: bool = false,
 
@@ -1891,8 +1893,17 @@ pub const Modules = struct {
                 self.say("restart: pid record of {s} is not trusted (owner, type, links, format or boot); ignored", .{name});
                 continue;
             };
-            const pr = linux.pidfd_open(rec.pid, 0);
-            if (linux.errno(pr) != .SUCCESS) continue; // gone
+            const pr = if (self.fail_pidfd_open) @as(usize, @bitCast(-@as(isize, @intFromEnum(linux.E.MFILE)))) else linux.pidfd_open(rec.pid, 0);
+            switch (linux.errno(pr)) {
+                .SUCCESS => {},
+                .SRCH => continue, // gone: the only error that says so
+                else => |e| {
+                    self.say("restart: leftover init pid {d} of instance {s} cannot be checked (pidfd_open: {s}); its pid record is kept", .{ rec.pid, name, @tagName(e) });
+                    stuck = true;
+                    keep = true;
+                    continue;
+                },
+            }
             const pfd: i32 = @intCast(pr);
             defer fsx.closeFd(pfd);
             // Same process (start time checked after the pidfd pinned it)?
@@ -2968,6 +2979,12 @@ test "i2: pid records: only a trusted v2 record of this boot naming itself is ho
     m.fail_kill = true;
     try std.testing.expectError(error.LeftoversRemain, m.killRecordedLeftovers());
     m.fail_kill = false;
+    try std.testing.expect(linux.errno(linux.access(try a.dupeZ(u8, recp), 0)) == .SUCCESS);
+    // pidfd_open failing for another reason than ESRCH is not "gone":
+    // startup refuses and the record stays.
+    m.fail_pidfd_open = true;
+    try std.testing.expectError(error.LeftoversRemain, m.killRecordedLeftovers());
+    m.fail_pidfd_open = false;
     try std.testing.expect(linux.errno(linux.access(try a.dupeZ(u8, recp), 0)) == .SUCCESS);
     // Trusted and killable: killed, then the record goes.
     try m.killRecordedLeftovers();
