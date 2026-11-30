@@ -2069,9 +2069,10 @@ pub const Modules = struct {
             .host, .isolated => {},
         }
         const meta = self.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+        // Storage first: an instance it evicted says why, not just "hibernated".
+        if (self.storageRefusal(a, name, "exec")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
         if (meta.state == .evicted)
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
-        if (self.storageRefusal(a, name, "exec")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
         if (d == .host) {
             const oom_base = self.oomBase(name);
             var h = self.hostExec(a, name, argv) catch |e| return hostExecFail(a, e);
