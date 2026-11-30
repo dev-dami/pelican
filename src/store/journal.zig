@@ -60,9 +60,14 @@
 //! the journal read-only until reopened.
 //!
 //! Seq floor: `<data_dir>/journal.seq` (outside `journal/`) holds a value
-//! above every seq handed out, moved `seq_reserve` ahead at a time. A
-//! journal created where none exists (first start, or the old one moved
-//! aside) starts at it, so seqs never go back.
+//! above every seq handed out, moved `seq_reserve` ahead at a time, and set
+//! to the exact next seq on a clean close. Every open continues at
+//! max(journal, floor), so seqs never go back: not after a crash, not after
+//! the journal is moved aside. It has two slots (0 and 512), each a
+//! CRC-checked text line; the floor is the larger valid one. A move
+//! overwrites the older slot in place (fsync), so it needs no free space
+//! once the file exists and a torn write leaves the newer slot standing; a
+//! lower value (the exact floor at close) is written to both, older first.
 //!
 //! MANIFEST publication has three outcomes (`Commit`): committed;
 //! not_committed (failed before the rename: the old MANIFEST stands, the new
@@ -141,6 +146,26 @@ pub const commit_name = "COMMIT";
 /// out is below it, so a journal recreated after the old one was moved
 /// aside continues above the old seqs.
 pub const seq_floor_name = "journal.seq";
+/// Slot i of journal.seq starts at i * seq_slot_stride.
+const seq_slot_stride = 512;
+const seq_slot_len = 64;
+const seq_file_len = seq_slot_stride + seq_slot_len;
+
+/// The floor in a journal.seq image: the larger valid slot, or the single
+/// line an older (one-slot) file holds; null if nothing is valid.
+pub fn parseSeqFile(bytes: []const u8) ?[2]?u64 {
+    if (bytes.len < seq_file_len) {
+        const v = parseSeqFloor(bytes) orelse return null;
+        return .{ v, null };
+    }
+    var out: [2]?u64 = .{ null, null };
+    for (0..2) |i| {
+        const slot = bytes[i * seq_slot_stride ..][0..seq_slot_len];
+        out[i] = parseSeqFloor(slot);
+    }
+    if (out[0] == null and out[1] == null) return null;
+    return out;
+}
 
 pub fn formatSeqFloor(buf: []u8, next: u64) []const u8 {
     var body: [48]u8 = undefined;
@@ -148,7 +173,8 @@ pub fn formatSeqFloor(buf: []u8, next: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{s}crc {x}\n", .{ b, std.hash.Crc32.hash(b) }) catch unreachable;
 }
 
-pub fn parseSeqFloor(text: []const u8) ?u64 {
+pub fn parseSeqFloor(text_in: []const u8) ?u64 {
+    const text = std.mem.trimEnd(u8, text_in, " \n\x00");
     const at = std.mem.lastIndexOf(u8, text, "crc ") orelse return null;
     const body = text[0..at];
     const crc = std.fmt.parseInt(u32, std.mem.trim(u8, text[at + 4 ..], "\n"), 16) catch return null;
@@ -390,6 +416,10 @@ pub const Journal = struct {
     root: Dir,
     /// Every seq handed out is below this (persisted in `seq_floor_name`).
     seq_reserved: u64 = 0,
+    /// What each journal.seq slot holds (null: invalid or absent); `seq_two`
+    /// false until the file has the two-slot layout.
+    seq_slots: [2]?u64 = .{ null, null },
+    seq_two: bool = false,
 
     /// Lock, then open or create `<data_dir>/journal`, verify it, find the
     /// next seq.
@@ -705,15 +735,18 @@ pub const Journal = struct {
 
     /// The seq floor (`<data_dir>/journal.seq`); 0 when absent.
     fn readSeqFloor(self: *Journal) !u64 {
-        var b: [128]u8 = undefined;
-        const text = self.root.readFile(self.io, seq_floor_name, &b) catch |e| switch (e) {
+        var b: [seq_file_len + 64]u8 = undefined;
+        const bytes = self.root.readFile(self.io, seq_floor_name, &b) catch |e| switch (e) {
             error.FileNotFound => return 0,
             else => return e,
         };
-        return parseSeqFloor(text) orelse {
+        const slots = parseSeqFile(bytes) orelse {
             fsutil.diagSet(self.opts.diag, "journal corrupt: {s} unreadable (it only keeps new seqs above old ones: delete it to start anyway)", .{seq_floor_name});
             return error.Corrupt;
         };
+        self.seq_two = bytes.len >= seq_file_len;
+        self.seq_slots = slots;
+        return @max(slots[0] orelse 0, slots[1] orelse 0);
     }
 
     /// Persist a floor `seq_reserve` above `next_seq` (tmp + fsync + rename
@@ -724,17 +757,48 @@ pub const Journal = struct {
     }
 
     fn writeSeqFloor(self: *Journal, hw: u64) !void {
-        var b: [96]u8 = undefined;
+        try self.faults.step(.seq_floor);
+        var b: [seq_slot_len]u8 = @splat(' ');
         const text = formatSeqFloor(&b, hw);
-        {
-            const f = try self.root.createFile(self.io, seq_floor_name ++ ".tmp", .{ .truncate = true });
-            defer f.close(self.io);
-            try f.writeStreamingAll(self.io, text);
-            try f.sync(self.io);
+        @memset(b[text.len..], ' ');
+        b[seq_slot_len - 1] = '\n';
+        if (!self.seq_two) {
+            // First write (or an older one-slot file): tmp + fsync + rename
+            // + dir fsync, both slots holding hw.
+            var img: [seq_file_len]u8 = @splat(' ');
+            img[seq_slot_stride - 1] = '\n';
+            @memcpy(img[0..seq_slot_len], &b);
+            @memcpy(img[seq_slot_stride..][0..seq_slot_len], &b);
+            {
+                const f = try self.root.createFile(self.io, seq_floor_name ++ ".tmp", .{ .truncate = true });
+                defer f.close(self.io);
+                try f.writeStreamingAll(self.io, &img);
+                try f.sync(self.io);
+            }
+            try Dir.rename(self.root, seq_floor_name ++ ".tmp", self.root, seq_floor_name, self.io);
+            try fsutil.fsyncDir(self.root);
+            self.seq_two = true;
+            self.seq_slots = .{ hw, hw };
+            self.seq_reserved = hw;
+            return;
         }
-        try Dir.rename(self.root, seq_floor_name ++ ".tmp", self.root, seq_floor_name, self.io);
-        try fsutil.fsyncDir(self.root);
+        // In place: the older (or invalid) slot first; the newer one too
+        // when hw is below it (the exact floor at close).
+        const s0 = self.seq_slots[0] orelse 0;
+        const s1 = self.seq_slots[1] orelse 0;
+        const older: usize = if (self.seq_slots[0] == null or (self.seq_slots[1] != null and s0 < s1)) 0 else 1;
+        const f = try self.root.openFile(self.io, seq_floor_name, .{ .mode = .read_write });
+        defer f.close(self.io);
+        try self.writeSeqSlot(f, older, &b, hw);
+        if (hw < (self.seq_slots[1 - older] orelse 0)) try self.writeSeqSlot(f, 1 - older, &b, hw);
         self.seq_reserved = hw;
+    }
+
+    fn writeSeqSlot(self: *Journal, f: Io.File, i: usize, b: *const [seq_slot_len]u8, hw: u64) !void {
+        self.seq_slots[i] = null; // unknown until the fsync lands
+        try f.writePositionalAll(self.io, b, i * seq_slot_stride);
+        try f.sync(self.io);
+        self.seq_slots[i] = hw;
     }
 
     /// A seq for an event the journal could not take (e.g. disk full). It is

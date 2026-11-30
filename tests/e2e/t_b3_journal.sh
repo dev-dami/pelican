@@ -186,7 +186,7 @@ step_full() {
   done
   if [[ "$js" == *"blocked"*"no space left on device"* && "$out" == *"not durable"* ]]; then ok "full: emits go not durable, status says journal blocked: no space left"; else notok "full: journal while full"; diag "$js / $out"; fi
   rm -f "$(dirname "$data")/fill"; sync
-  out="$(P emit b3.free '{"x":"b3tok-0-0-0-x"}' 2>&1)"
+  out="$(P emit b3.free '{"x":"b3tok-0-0-x"}' 2>&1)"
   local seq_free; seq_free="$(seq_of "$out")"
   if [[ -n "$seq_free" && "$out" != *"not durable"* && "$(jstatus)" == "journal: ok" ]]; then ok "full: space freed: durable again, journal ok, no restart"; else notok "full: after freeing space"; diag "$out / $(jstatus)"; fi
   dkill9
@@ -219,12 +219,12 @@ step_kill9() {
     out="$(P emit b3.probe '{}' 2>&1)"; next="$(seq_of "$out")"
     if [[ -z "$next" ]] || (( next <= ackmax )); then bad=$((bad + 1)); diag "round $round: next seq '$next' not above every seq handed out ($ackmax)"; fi
     # Every durable emit of earlier rounds is still in the journal.
-    cat "$PELICAN_DATA_DIR"/journal/seg-*.log 2>/dev/null | grep -aoE 'b3tok-[0-9]+-[0-9]+-[0-9]+-x' | sort -u >"$work/present"
+    cat "$PELICAN_DATA_DIR"/journal/seg-*.log 2>/dev/null | grep -aoE 'b3tok-[0-9]+-[0-9]+-x' | sort -u >"$work/present"
     t="$(sort -u "$work/durable" | comm -23 - "$work/present" | wc -l)"
     if (( t > 0 )); then lost=$((lost + t)); bad=$((bad + 1)); diag "round $round: $t durable emits missing, e.g. $(sort -u "$work/durable" | comm -23 - "$work/present" | head -2 | tr '\n' ' ')"; fi
     : >"$work/acks"
     for k in 1 2 3; do emitter "$work/acks" "$round$k" & emitters+=($!); done
-    sleep "0.$((RANDOM % 7 + 2))"
+    sleep "$((RANDOM % 2 + 1)).$((RANDOM % 10))"
     dkill9
     stop_emitters
     while read -r s t; do
@@ -238,7 +238,7 @@ step_kill9() {
   if [[ $refused -eq 0 ]] && dstart; then ok "kill9: the daemon started after all 20 kill -9 rounds"; else notok "kill9: start refused after a kill -9"; diag "$(tail -n 20 "$work/daemon.log")"; return; fi
   out="$(P emit b3.probe '{}' 2>&1)"; next="$(seq_of "$out")"
   if [[ -n "$next" ]] && (( next > ackmax )); then :; else bad=$((bad + 1)); diag "final: next seq '$next' vs $ackmax"; fi
-  cat "$PELICAN_DATA_DIR"/journal/seg-*.log 2>/dev/null | grep -aoE 'b3tok-[0-9]+-[0-9]+-[0-9]+-x' | sort -u >"$work/present"
+  cat "$PELICAN_DATA_DIR"/journal/seg-*.log 2>/dev/null | grep -aoE 'b3tok-[0-9]+-[0-9]+-x' | sort -u >"$work/present"
   t="$(sort -u "$work/durable" | comm -23 - "$work/present" | wc -l)"
   if (( t > 0 )); then bad=$((bad + 1)); diag "final: $t durable emits missing"; fi
   if [[ $bad -eq 0 && $acks -gt 100 ]]; then ok "kill9: journal ok, every durable emit kept, no seq handed out twice, in every round"; else notok "kill9: $bad bad rounds ($acks durable emits)"; fi

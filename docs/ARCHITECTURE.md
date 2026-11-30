@@ -578,10 +578,13 @@ trusted; a damaged slot is resealed (written and fsynced) before any append.
 `journal_b3_test.zig` covers it with a process crash, a reopen + append,
 then a power loss that keeps only what either process fsynced.
 
-**Seq floor.** `<data dir>/journal.seq` (outside `journal/`, written
-tmp + fsync + rename) holds a floor above every seq handed out, moved ahead
-1,024 at a time (`journal.seq_reserve`), and set exactly to the next seq on a
-clean stop. Open continues at the floor, so a seq is never handed out twice:
+**Seq floor.** `<data dir>/journal.seq` (outside `journal/`) holds a floor
+above every seq handed out, moved ahead 1,024 at a time, and set exactly to
+the next seq on a clean stop. It has two CRC-checked slots (offsets 0 and
+512); a move overwrites the older slot in place and fsyncs it, so it needs
+no free space once the file exists (a full disk still hands out seqs) and a
+torn write leaves the newer slot standing; both slots damaged refuses to
+start. Open continues at the floor, so a seq is never handed out twice:
 not after a crash (seqs buffered or taken while the journal was blocked are
 below it), not after the journal is moved aside. After a crash, seqs jump
 by up to 1,024; after a clean stop they continue without a gap. A seq is

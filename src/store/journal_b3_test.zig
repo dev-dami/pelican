@@ -399,8 +399,8 @@ test "b3: crash at every write/fsync step of append+commit: open always succeeds
             workload(&j, &acked, &appended) catch |e| {
                 if (e != error.InjectedFault and e != error.JournalFailed) return e;
             };
+            j.close(); // a crash inside close still sees the journal
             c.j = null;
-            j.close();
         } else |e| if (!c.crashed) return e;
         if (!c.crashed) break;
         points += 1;
@@ -418,7 +418,10 @@ test "b3: crash at every write/fsync step of append+commit: open always succeeds
             defer r.deinit();
             try j.replay(0, &r);
             const m = r.seqs.items.len;
-            for (r.seqs.items, 1..) |s, want| try testing.expectEqual(@as(u64, want), s);
+            for (r.seqs.items, 1..) |s, want| if (s != want) {
+                std.debug.print("crash step {d} ({s}) data={d} slot={d}: seqs {any}\n", .{ at, @tagName(c.point), data, slot, r.seqs.items });
+                return error.TestUnexpectedResult;
+            };
             try testing.expect(!r.bad);
             // Exactly the acknowledged records: frames past the committed
             // boundary are dropped, never accepted. The one exception is a
@@ -598,8 +601,8 @@ test "b3: process crash, reopen + append, then power loss: everything the reopen
             var j = jv;
             c.j = &j;
             workload(&j, &acked1, &appended1) catch {};
-            c.j = null;
             j.close();
+            c.j = null;
         } else |e| if (!c.crashed) return e;
         if (!c.crashed) break;
         // The steps that leave unsynced state behind (the others are
@@ -707,11 +710,12 @@ test "b3: takeSeq never hands out a seq at or above the persisted floor" {
     var td: TestDir = .{};
     const dd = try td.make("b3floor");
     defer td.remove();
-    var j = try Journal.open(gpa, testing.io, dd, .{ .seq_reserve = 3 });
+    var inj: Inject = .{};
+    var j = try Journal.open(gpa, testing.io, dd, .{ .faults = inj.faults(), .seq_reserve = 3 });
     defer j.close();
-    // The floor file cannot be replaced: journal.seq.tmp is a directory.
-    var pb: [128]u8 = undefined;
-    try Dir.cwd().createDirPath(testing.io, pathOf(&pb, dd, "journal.seq.tmp"));
+    // The floor cannot be written from now on.
+    inj.point = .seq_floor;
+    inj.left = 1 << 30;
     var got: u32 = 0;
     for (0..10) |_| {
         const s = j.takeSeq() catch break;
@@ -724,7 +728,39 @@ test "b3: takeSeq never hands out a seq at or above the persisted floor" {
     const before = j.next_seq;
     try testing.expect(std.meta.isError(j.appendKind(.event, "x")));
     try testing.expectEqual(before, j.next_seq);
-    try Dir.cwd().deleteTree(testing.io, pathOf(&pb, dd, "journal.seq.tmp"));
+    inj.left = 0;
+}
+
+test "b3: the seq floor moves in place (no free space needed); a torn slot leaves the newer one" {
+    var td: TestDir = .{};
+    const dd = try td.make("b3floor2");
+    defer td.remove();
+    var pb: [128]u8 = undefined;
+    const fp = pathOf(&pb, dd, jn.seq_floor_name);
+    var top: u64 = 0;
+    {
+        var j = try Journal.open(gpa, testing.io, dd, .{ .seq_reserve = 4 });
+        defer j.close();
+        const ino = (try Dir.cwd().statFile(testing.io, fp, .{})).inode;
+        for (0..20) |_| top = try j.takeSeq();
+        // Moved several times, always in place (same inode, no tmp file).
+        try testing.expectEqual(ino, (try Dir.cwd().statFile(testing.io, fp, .{})).inode);
+        try testing.expect(j.seq_reserved > top);
+        // A torn write of the slot being moved: the other slot stands.
+        const older: usize = if (j.seq_slots[0].? < j.seq_slots[1].?) 0 else 1;
+        try writeFileAt(fp, "\xde\xad", older * 512 + 20);
+    }
+    {
+        // The clean close wrote the exact floor to both slots; the torn
+        // slot is the only damage.
+        var j = try Journal.open(gpa, testing.io, dd, .{});
+        defer j.close();
+        try testing.expect(try j.takeSeq() > top);
+    }
+    // Both slots torn: refused (it cannot tell how far seqs went).
+    try writeFileAt(fp, "\xde\xad", 20);
+    try writeFileAt(fp, "\xde\xad", 512 + 20);
+    try testing.expectError(error.Corrupt, Journal.open(gpa, testing.io, dd, .{}));
 }
 
 test "b3: after an unclean stop, seqs continue above every seq handed out (journaled or not)" {
@@ -741,7 +777,7 @@ test "b3: after an unclean stop, seqs continue above every seq handed out (journ
         _ = try j.appendDurable(.event, "x");
         // Seqs taken while the journal could not take the events.
         for (0..3) |_| top = try j.takeSeq();
-        floor_bytes = try Dir.cwd().readFileAlloc(testing.io, fp, gpa, .limited(256));
+        floor_bytes = try Dir.cwd().readFileAlloc(testing.io, fp, gpa, .limited(4096));
         j.close();
     }
     // A crash leaves the reserved floor (a clean close writes it exactly).

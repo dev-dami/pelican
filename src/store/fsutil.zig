@@ -91,6 +91,8 @@ pub const Fault = enum {
     marker_sync,
     /// Between the cut-back of a failed flush and the fsync of that cut.
     cut_sync,
+    /// Writing the seq floor (`journal.seq`).
+    seq_floor,
     /// Notification (hook only): every journal segment file was fsynced
     /// (crash tests track what a power loss keeps).
     seg_synced,
