@@ -4,6 +4,22 @@ const std = @import("std");
 const c = @import("root.zig");
 const t = std.testing;
 
+test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-trips" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok("[agents]\nclaude = \"/opt/claude\"\nturn_timeout = \"90s\"\n[agents.creds]\nclaude_api_key_file = \"/etc/pelican/claude.key\"\n");
+    try t.expectEqual(@as(usize, 0), f.d.warnings.len);
+    try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
+    try t.expectEqual(@as(u64, 90_000), cfg.agents.turn_timeout_ms);
+    try t.expectEqualStrings("/etc/pelican/claude.key", cfg.agents.@"creds.claude_api_key_file");
+    const dotted = try f.ok("[agents]\ncreds.openai_api_key_file = \"/k\"\n");
+    try t.expectEqualStrings("/k", dotted.agents.@"creds.openai_api_key_file");
+    var aw: std.Io.Writer.Allocating = .init(f.a());
+    try c.writeToml(&cfg, &aw.writer);
+    const again = try f.ok(aw.written());
+    try t.expect(!c.diff(&cfg, &again).any());
+}
+
 const GiB: u64 = 1 << 30;
 const MiB: u64 = 1 << 20;
 
