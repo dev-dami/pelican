@@ -278,6 +278,8 @@ const Plan = struct {
     gid: u32 = 0,
     // rung light
     rules: []const landlock.Rule = &.{},
+    /// Light: the policy allows network, so Landlock leaves TCP alone.
+    net_allowed: bool = false,
     drop_uid: bool = false,
     /// Default-deny: every path that forgets to choose still blocks
     /// socket(AF_UNIX).
@@ -477,7 +479,7 @@ fn lockdownAndExec(p: *const Plan, use_seccomp: bool, use_landlock: bool) noretu
     if (use_seccomp or use_landlock)
         check(p, linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0), "no_new_privs");
     if (use_landlock) {
-        if (landlock.restrict(p.rules)) |f| fail(p, f.step, f.err);
+        if (landlock.restrict(p.rules, p.net_allowed)) |f| fail(p, f.step, f.err);
     }
     if (use_seccomp) {
         const e = seccomp.install(p.net_filter);
@@ -1053,6 +1055,7 @@ fn preparePlan(arena: std.mem.Allocator, x: root.Exec, mode: Mode, pol: *const P
         .gid = pol.gid,
         .rlimits = pol.rlimits,
         .rules = pol.rules,
+        .net_allowed = !pol.no_net,
         .drop_uid = pol.drop_uid,
     };
     if (mode == .light or mode == .limits) {
@@ -2369,6 +2372,9 @@ test "light with network allowed: socket(AF_UNIX) is EPERM, socketpair and inet 
         \\        assert e.errno == errno.EPERM
         \\a, b = socket.socketpair(); a.send(b"x"); assert b.recv(1) == b"x"
         \\socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close()
+        \\# Landlock must leave TCP alone when network is allowed (was EACCES).
+        \\l = socket.socket(); l.bind(("127.0.0.1", 0)); l.listen(1)
+        \\socket.create_connection(l.getsockname(), timeout=5).close()
     ;
     for ([_]bool{ false, true }) |allow| {
         var d: root.Diag = .{};

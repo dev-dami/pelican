@@ -153,6 +153,14 @@ pub const Modules = struct {
     /// Instances re-adopted after a daemon restart: their cgroup and
     /// processes live on, but there is no launch handle (no exec).
     adopted: std.StringHashMapUnmanaged(void) = .empty,
+    /// Instances an `hibernate_after = true` action spawned: when their
+    /// program exits they are hibernated (workspace kept) right after
+    /// `<id>.completed`/`<id>.failed` is published. Keys in instAlloc.
+    hib_after: std.StringHashMapUnmanaged(void) = .empty,
+    /// Instances whose last end was an OOM kill (memory.oom.group takes the
+    /// whole instance): exec says so instead of generic advice. Cleared on
+    /// the next start. Keys in instAlloc.
+    last_oom: std.StringHashMapUnmanaged(void) = .empty,
     /// Last CPU/IO counters per running instance: activity comes from the
     /// workload, not only from API calls (idle eviction).
     activity: std.StringHashMapUnmanaged(Activity) = .empty,
@@ -231,10 +239,11 @@ pub const Modules = struct {
         const pa = m.perm.allocator();
         // 1. config, through the trusted chain (as root a symlinked or
         // group-writable pelican.toml is refused).
-        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths) catch |e| switch (e) {
+        var cfg_why: []const u8 = "";
+        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths, pa, &cfg_why) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                m.say("config: {s}: {s}", .{ configFile(pa, paths), configWhy(e) });
+                m.say("config: {s}: {s}", .{ configFile(pa, paths), cfg_why });
                 return error.InvalidConfig;
             },
         };
@@ -292,7 +301,7 @@ pub const Modules = struct {
         m.settleAfterRestart();
         // 4. images: the default image must exist for the full rung.
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
-            try m.degrade("images: no image built; run `pelican image create minimal` before spawning");
+            try m.degrade(no_image_note ++ "; run `pelican image create minimal` before spawning");
         // 5. governor (stateful: OOM counters, cooldowns, queue aging).
         m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), governor.policy.fair_share);
         // 6. actions + payload dir (one fresh open per child).
@@ -336,6 +345,8 @@ pub const Modules = struct {
         self.cg_info.deinit(self.gpa);
         self.limit_fails.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
+        self.hib_after.deinit(self.gpa);
+        self.last_oom.deinit(self.gpa);
         self.activity.deinit(self.gpa);
         self.warnings.deinit(self.gpa);
         self.failed.deinit(self.gpa);
@@ -574,6 +585,8 @@ pub const Modules = struct {
         self.owners.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.adopted.deinit(self.gpa);
+        self.hib_after.deinit(self.gpa);
+        self.last_oom.deinit(self.gpa);
         var mit = self.inst_mem.valueIterator();
         while (mit.next()) |ar| {
             ar.*.deinit();
@@ -635,6 +648,8 @@ pub const Modules = struct {
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
         _ = self.adopted.remove(name);
+        _ = self.hib_after.remove(name);
+        _ = self.last_oom.remove(name);
         _ = self.activity.remove(name);
         _ = self.warnings.remove(name);
         _ = self.failed.remove(name);
@@ -1112,6 +1127,7 @@ pub const Modules = struct {
     /// Launch the instance's program inside its cgroup with the given limits.
     /// `stdin_fd` >= 0: the program's stdin (an action payload; not taken).
     fn startInstance(self: *Modules, a: std.mem.Allocator, name: []const u8, ad: ?governor.Admit, stdin_fd: i32) !void {
+        _ = self.last_oom.remove(name); // a fresh generation
         const meta = try self.st.get(name);
         const ls = self.specs.get(name) orelse return error.NoCommand;
         if (ls.argv.len == 0) return error.NoCommand;
@@ -1520,8 +1536,11 @@ pub const Modules = struct {
             return be.fail(H, protocol.code.no_program, std.fmt.allocPrint(a, "instance {s} has no program; spawn it with -- <command>", .{name}) catch "instance has no program; spawn it with -- <command>");
         if (self.adopted.contains(name))
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was re-adopted after a daemon restart: its processes run on, but exec needs a fresh launch; hibernate and resume it", .{name}) catch "instance re-adopted; hibernate and resume it");
-        const proc = self.procs.get(name) orelse
+        const proc = self.procs.get(name) orelse {
+            if (self.last_oom.contains(name))
+                return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was killed: out of memory; resume it or raise --memory", .{name}) catch "instance was killed: out of memory; resume it or raise --memory");
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' has no running process (state {s}); resume it first", .{ name, @tagName(meta.state) }) catch "instance not running");
+        };
         var diag: isolation.Diag = .{};
         // OOM baseline before the exec exists: a kill during its start
         // counts too.
@@ -1587,6 +1606,7 @@ pub const Modules = struct {
         o.str(oa, "instance", oa.dupe(u8, name) catch return) catch return;
         if (code) |c| o.int(oa, if (c.exited) "exit_code" else "signal", c.v) catch return;
         if (reason.len > 0) o.str(oa, "reason", reason) catch return;
+        if (std.mem.eql(u8, reason, "oom")) self.markOom(name);
         const topic = std.fmt.allocPrint(oa, "{s}.failed", .{name}) catch return;
         self.say("instance {s} -> {s}{s}{s}", .{ name, topic, if (reason.len > 0) " reason " else "", reason });
         self.publish(topic, "pelican", o.value(), name);
@@ -1793,8 +1813,12 @@ pub const Modules = struct {
             isolation.release(child);
             return true;
         }
-        if (self.st.get(plan.instance)) |_| {
-            self.say("action {s}: instance {s} exists but is not running; resume it to run actions", .{ plan.action.name, plan.instance });
+        if (self.st.get(plan.instance)) |meta| {
+            // Visible, not only a log line: the target's owner (and admins)
+            // see pelican.action.failed with the reason and its state.
+            const state = if (self.pendingIndex(plan.instance) != null) "queued" else @tagName(meta.state);
+            self.say("action {s}: instance {s} exists but is not running (state {s}); resume it to run actions", .{ plan.action.name, plan.instance, state });
+            self.publishActionFailedState(plan.action.name, plan.instance, topic, "target_not_running", state, self.owners.get(plan.instance));
             return false;
         } else |_| {}
         const r = spawn(self, a, .{ .name = plan.instance, .memory_max = plan.memory_max, .cpu_weight = plan.action.cpu_weight, .argv = plan.command, .stdin_fd = stdin_fd });
@@ -1802,8 +1826,23 @@ pub const Modules = struct {
             self.say("action {s}: spawn {s}: {s}", .{ plan.action.name, plan.instance, r.fail.message });
             return false;
         }
+        if (plan.hibernate_after) self.markHibernateAfter(plan.instance);
         // Queued by the governor: it has not started (yet).
         return !std.mem.eql(u8, r.ok.state, "queued");
+    }
+
+    /// The instance's last end was an OOM kill.
+    fn markOom(self: *Modules, name: []const u8) void {
+        if (self.last_oom.contains(name)) return;
+        const ia = self.instAlloc(name) catch return;
+        self.last_oom.put(self.gpa, ia.dupe(u8, name) catch return, {}) catch {};
+    }
+
+    /// Remember that `name`'s program, when it exits, hibernates it.
+    fn markHibernateAfter(self: *Modules, name: []const u8) void {
+        if (self.hib_after.contains(name)) return;
+        const ia = self.instAlloc(name) catch return;
+        self.hib_after.put(self.gpa, ia.dupe(u8, name) catch return, {}) catch {};
     }
 
     /// An action that could not run: logged and published as
@@ -1814,12 +1853,18 @@ pub const Modules = struct {
     }
 
     fn publishActionFailed(self: *Modules, action: []const u8, inst: []const u8, topic: []const u8, why: []const u8, owner: ?u32) void {
+        self.publishActionFailedState(action, inst, topic, why, "", owner);
+    }
+
+    /// `state` (if not "") is the target instance's state.
+    fn publishActionFailedState(self: *Modules, action: []const u8, inst: []const u8, topic: []const u8, why: []const u8, state: []const u8, owner: ?u32) void {
         const oa = self.out_arena.allocator();
         var o = protocol.Obj.init(oa);
         o.str(oa, "action", oa.dupe(u8, action) catch return) catch return;
         if (inst.len > 0) o.str(oa, "instance", oa.dupe(u8, inst) catch return) catch return;
         o.str(oa, "topic", oa.dupe(u8, topic) catch return) catch return;
         o.str(oa, "reason", why) catch return;
+        if (state.len > 0) o.str(oa, "state", state) catch return;
         self.out.append(self.gpa, .{
             .topic = "pelican.action.failed",
             .source = "pelican",
@@ -1866,7 +1911,7 @@ pub const Modules = struct {
         const pr = std.fmt.allocPrint;
         det.append(a, pr(a, "journal: {s}", .{@tagName(self.st.j.healthState())}) catch "") catch {};
         const avg: u64 = if (active > 0) used / active else self.cfg.instance.memory_default;
-        det.append(a, pr(a, "capacity: {d} active instances at ~{d} MiB each (max_active {d}, pool {d} MiB)", .{ governor.capacity(self.budget().pool(), @max(avg, 1), 0), avg >> 20, self.cfg.runtime.max_active_instances, self.budget().pool() >> 20 }) catch "") catch {};
+        det.append(a, capacityLine(a, self.budget().pool(), avg, self.cfg.runtime.max_active_instances)) catch {};
         if (self.last_plan.slot_shortfall > 0) det.append(a, pr(a, "governor: slot_shortfall {d}", .{self.last_plan.slot_shortfall}) catch "") catch {};
         if (self.last_plan.overcommitted) det.append(a, "governor: overcommitted (guarantees above the pool)") catch {};
         if (self.last_plan.shrink_blocked) det.append(a, "governor: parent shrink blocked") catch {};
@@ -1882,19 +1927,37 @@ pub const Modules = struct {
             .active = active,
             .total = total,
             .data_dir = self.paths.data_dir,
-            .degraded = self.degraded.items,
+            .degraded = self.currentDegraded(a),
         };
         st.details = det.items;
         st.queued = queued.items;
         return .{ .ok = st };
     }
 
-    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome(void) {
+    /// Startup notes that still hold: "no image built" goes once an image
+    /// exists.
+    fn currentDegraded(self: *Modules, a: std.mem.Allocator) []const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        var have_image: ?bool = null;
+        for (self.degraded.items) |d| {
+            if (std.mem.startsWith(u8, d, no_image_note)) {
+                if (have_image == null) have_image = images.defaultImage(a, self.io, self.paths.data_dir) != null;
+                if (have_image.?) continue;
+            }
+            out.append(a, d) catch return self.degraded.items;
+        }
+        return out.items;
+    }
+
+    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
         const self = me(p);
+        const V = []const u8;
         var fresh = std.heap.ArenaAllocator.init(self.gpa);
-        const cfg = loadConfig(fresh.allocator(), self.io, self.paths) catch |e| {
+        var why: []const u8 = "";
+        const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why) catch {
+            // `why` lives in `a`, so freeing the parse arena first is safe.
             fresh.deinit();
-            return be.fail(void, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{configWhy(e)}) catch "config reload refused");
+            return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{why}) catch "config reload refused");
         };
         // Compile the new rules before swapping anything: a bad rule keeps
         // the old config and dispatcher.
@@ -1902,9 +1965,14 @@ pub const Modules = struct {
             .ok => |d| d,
             .err => |msg| {
                 fresh.deinit();
-                return be.fail(void, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{msg}) catch "config reload refused");
+                return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{msg}) catch "config reload refused");
             },
         };
+        // The socket's mode and group are set once at startup.
+        const note: []const u8 = if (!optEql(self.cfg.security.socket_group, cfg.security.socket_group))
+            "security.socket_group changes need a daemon restart (the socket keeps its mode and group until then)"
+        else
+            "";
         if (self.dispatcher) |*old| old.deinit(self.gpa);
         self.dispatcher = d;
         self.cfg_arena.deinit();
@@ -1915,8 +1983,8 @@ pub const Modules = struct {
         // raises the parent at once or stages a shrink until the charge
         // fits. Only cpu/pids/swap are written here.
         if (self.tree) |t| self.applyHostNonMemory(t, cfg);
-        self.say("config reloaded from {s}", .{configFile(a, self.paths)});
-        return .{ .ok = {} };
+        self.say("config reloaded from {s}{s}{s}", .{ configFile(a, self.paths), if (note.len > 0) "; " else "", note });
+        return .{ .ok = note };
     }
 
     fn applyHostNonMemory(self: *Modules, t: cgroup.Tree, cfg: config.Config) void {
@@ -2204,10 +2272,19 @@ pub const Modules = struct {
             var o = protocol.Obj.init(oa);
             o.str(oa, "instance", x.name) catch {};
             o.int(oa, if (x.exited) "exit_code" else "signal", x.code) catch {};
-            if (oom) o.str(oa, "reason", "oom") catch {};
+            if (oom) {
+                o.str(oa, "reason", "oom") catch {};
+                self.markOom(x.name);
+            }
             const topic = std.fmt.allocPrint(a, "{s}.{s}", .{ x.name, if (x.clean) "completed" else "failed" }) catch continue;
             self.say("instance {s} exited ({s} {d}{s}) -> {s}", .{ x.name, if (x.exited) "code" else "signal", x.code, if (oom) ", OOM-killed" else "", topic });
             self.publish(topic, "pelican", o.value(), x.name);
+            // hibernate_after: the exit event is out first, then the
+            // instance is hibernated with its workspace kept.
+            if (self.hib_after.remove(x.name)) {
+                const h = self.hibernate(a, x.name);
+                if (h == .fail) self.say("instance {s}: hibernate_after: {s}", .{ x.name, h.fail.message }) else self.say("instance {s}: hibernated after its action program exited (hibernate_after)", .{x.name});
+            }
         }
         var i: usize = 0;
         while (i < self.bg.items.len) {
@@ -2311,15 +2388,19 @@ fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?ins
 /// Config through the trusted chain: every directory on the way and the
 /// file itself must be owned by root or us and not group/other-writable;
 /// as root a symlinked pelican.toml is refused. Missing file = defaults.
-pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths) !config.Config {
+pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std.mem.Allocator, why: *[]const u8) !config.Config {
     // c1's load: trusted chain as root (error.UntrustedConfig otherwise).
+    // On failure `why` is built in `why_a`, never in `arena`: callers free
+    // the arena on error before they report.
     var d: config.Diag = .{};
     const file = configFile(arena, paths);
     const cfg = config.loadFile(arena, io, file, &d) catch |e| {
-        last_config_why = if (d.line > 0)
-            std.fmt.allocPrint(arena, "line {d}:{d}: {s}", .{ d.line, d.col, d.msg }) catch d.msg
+        why.* = if (d.line > 0)
+            std.fmt.allocPrint(why_a, "line {d}:{d}: {s}", .{ d.line, d.col, d.msg }) catch @errorName(e)
+        else if (d.msg.len > 0)
+            why_a.dupe(u8, d.msg) catch @errorName(e)
         else
-            d.msg;
+            @errorName(e);
         return e;
     };
     return cfg;
@@ -2332,13 +2413,30 @@ pub fn configFile(a: std.mem.Allocator, paths: Paths) []const u8 {
     return std.fs.path.join(a, &.{ paths.config_dir, config.file_name }) catch paths.config_dir;
 }
 
-/// Why the last loadConfig failed (points into its arena; read right away).
-var last_config_why: []const u8 = "";
+const no_image_note = "images: no image built";
 
-fn configWhy(e: anyerror) []const u8 {
-    const w = last_config_why;
-    last_config_why = "";
-    return if (w.len > 0) w else @errorName(e);
+/// Status capacity line; no instance count when the per-instance estimate
+/// rounds to 0 MiB (it would read "8192 active instances at ~0 MiB").
+fn capacityLine(a: std.mem.Allocator, pool: u64, avg: u64, max_active: u32) []const u8 {
+    if (avg >> 20 == 0)
+        return std.fmt.allocPrint(a, "capacity: pool {d} MiB (max_active {d}; no per-instance memory estimate yet)", .{ pool >> 20, max_active }) catch "";
+    return std.fmt.allocPrint(a, "capacity: {d} active instances at ~{d} MiB each (max_active {d}, pool {d} MiB)", .{ governor.capacity(pool, avg, 0), avg >> 20, max_active, pool >> 20 }) catch "";
+}
+
+test "jf-judge: capacity line prints no count for a 0 MiB estimate" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const zero = capacityLine(a, 8 << 30, 1000, 64);
+    try std.testing.expect(std.mem.indexOf(u8, zero, "active instances") == null);
+    try std.testing.expect(std.mem.indexOf(u8, zero, "pool 8192 MiB") != null);
+    const some = capacityLine(a, 8 << 30, 256 << 20, 64);
+    try std.testing.expect(std.mem.indexOf(u8, some, "at ~256 MiB each") != null);
+}
+
+fn optEql(x: ?[]const u8, y: ?[]const u8) bool {
+    if (x == null or y == null) return x == null and y == null;
+    return std.mem.eql(u8, x.?, y.?);
 }
 
 fn rejectMessage(a: std.mem.Allocator, r: governor.RejectReason) []const u8 {
@@ -2862,6 +2960,50 @@ test "a bad action rule fails a reload and keeps the old config" {
     try std.testing.expectEqualStrings("ok", m.cfg.actions[0].name);
 }
 
+test "jf-judge: a reload that changes security.socket_group says it needs a restart" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const cfg_path = try std.fs.path.join(a, &.{ m.paths.config_dir, config.file_name });
+    const r0 = m.backend().reload(a);
+    try std.testing.expectEqualStrings("", r0.ok);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[security]\nsocket_group = \"pelican\"\n" });
+    const r1 = m.backend().reload(a);
+    try std.testing.expect(std.mem.indexOf(u8, r1.ok, "need a daemon restart") != null);
+    try std.testing.expectEqualStrings("", m.backend().reload(a).ok);
+}
+
+test "jf-judge B1: a big invalid config fails a reload with its line, after the parse arena is gone" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root = try tmpRoot(a);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
+    const paths = try testPaths(a, root);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(std.testing.io, paths.config_dir);
+    const cfg_path = try std.fs.path.join(a, &.{ paths.config_dir, config.file_name });
+    try cwd.writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[host]\n" });
+    const m = try Modules.init(gpa, std.testing.io, paths, .rootless, null, .{ .probe_rung = false, .use_cgroup = false });
+    defer m.deinit();
+    // ~9 KB of comments, then a bad value: the diag lands in a large
+    // arena block that the old code read after freeing it.
+    var big: std.ArrayList(u8) = .empty;
+    for (0..300) |_| try big.appendSlice(a, "# padding padding padding padding\n");
+    try big.appendSlice(a, "[host]\nmemory = \"lots\"\n");
+    try cwd.writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = big.items });
+    for (0..2) |_| {
+        const r = m.backend().reload(a);
+        try std.testing.expect(r == .fail);
+        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "old config kept") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "line 302") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "memory") != null);
+    }
+}
+
 fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
     const root = try tmpRoot(a);
     const paths = try testPaths(a, root);
@@ -2912,11 +3054,15 @@ test "event ACL: <id>.* of an existing instance is refused; actions need the pub
     const r = b.emit(a, user, "go", "uid:4242", null);
     try std.testing.expectEqual(@as(u32, 0), r.ok.actions);
     try std.testing.expect(if (m.st.get("sys")) |_| false else |_| true);
+    // ...and says so to its owner: pelican.action.failed target_not_running.
     // Daemon events about `mine` are for its owner (and admins) only.
     m.publish("mine.completed", "pelican", null, "mine");
     const evs = b.drain(a);
-    try std.testing.expectEqual(@as(usize, 1), evs.len);
+    try std.testing.expectEqual(@as(usize, 2), evs.len);
+    try std.testing.expectEqualStrings("pelican.action.failed", evs[0].topic);
     try std.testing.expectEqual(@as(?u32, 4242), evs[0].owner);
+    try std.testing.expectEqualStrings("mine.completed", evs[1].topic);
+    try std.testing.expectEqual(@as(?u32, 4242), evs[1].owner);
     m.publish("pelican.daemon.note", "pelican", null, "");
     try std.testing.expectEqual(@as(?u32, null), b.drain(a)[0].owner);
 }
@@ -3248,6 +3394,25 @@ test "jf: an OOM kill is reported once across exit, eviction and stop paths" {
     try std.testing.expect(m.oomPeek("o1") == null);
 }
 
+test "jf-judge: exec after an OOM kill of the instance says so" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    const b = m.backend();
+    // An instance with a saved program that is not running (as after an
+    // OOM kill): a launch spec, a store row, no proc.
+    try std.testing.expect(b.spawn(a, .{ .name = "om" }) == .ok);
+    const ia = try m.instAlloc("om");
+    try m.specs.put(m.gpa, try ia.dupe(u8, "om"), .{ .argv = &.{"/bin/true"} });
+    const plain = b.exec(a, .{ .uid = 0, .gid = 0 }, "om", &.{"/bin/true"});
+    try std.testing.expect(std.mem.indexOf(u8, plain.fail.message, "has no running process") != null);
+    m.publishFailed("om", null, "oom");
+    const e = b.exec(a, .{ .uid = 0, .gid = 0 }, "om", &.{"/bin/true"});
+    try std.testing.expectEqualStrings("instance 'om' was killed: out of memory; resume it or raise --memory", e.fail.message);
+}
+
 test "jf: a programless instance is marked in its row and exec on it says no_program" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
@@ -3300,6 +3465,74 @@ test "jf: no-cgroup activity is judged over windows of clock ticks, not one 10 m
     // proc window it is not.
     try std.testing.expect(!busy(prev, 10_000, 0, proc_window_ms));
     try std.testing.expect(busy(prev, 900_000, 0, proc_window_ms));
+}
+
+test "jf-judge: an action on an existing instance that is not running publishes action.failed target_not_running" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const toml =
+        \\[actions.go]
+        \\on = "go"
+        \\instance = "ws"
+        \\command = ["/bin/true"]
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const s = b.spawn(a, .{ .name = "ws" }); // programless: exists, never runs
+    try std.testing.expect(s == .ok and !s.ok.has_program);
+    _ = b.drain(a);
+    const r = b.emit(a, .{ .uid = 0, .gid = 0 }, "go", "uid:0", null);
+    try std.testing.expect(r == .ok and r.ok.actions == 0);
+    var saw = false;
+    for (b.drain(a)) |e| {
+        if (!std.mem.eql(u8, e.topic, "pelican.action.failed")) continue;
+        const o = e.payload.?.object;
+        try std.testing.expectEqualStrings("target_not_running", o.get("reason").?.string);
+        try std.testing.expectEqualStrings("ws", o.get("instance").?.string);
+        try std.testing.expect(o.get("state").?.string.len > 0);
+        saw = true;
+    }
+    try std.testing.expect(saw);
+}
+
+test "jf-judge: hibernate_after hibernates an action-spawned instance after <id>.completed" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const toml =
+        \\[actions.go]
+        \\on = "go"
+        \\instance = "ha"
+        \\command = ["/bin/true"]
+        \\hibernate_after = true
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    m.sandbox = .{ .uid = 65534, .gid = 65534 }; // light as root drops to a sandbox uid
+    const b = m.backend();
+    const r = b.emit(a, .{ .uid = 0, .gid = 0 }, "go", "uid:0", null);
+    try std.testing.expect(r == .ok);
+    if (r.ok.actions == 0) return error.SkipZigTest; // no light launch on this host
+    var done = false;
+    for (0..200) |_| {
+        m.reap(a);
+        if (!m.procs.contains("ha")) {
+            done = true;
+            break;
+        }
+        std.Io.sleep(std.testing.io, .fromMilliseconds(20), .awake) catch {};
+    }
+    try std.testing.expect(done);
+    var saw = false;
+    for (b.drain(a)) |e| saw = saw or std.mem.eql(u8, e.topic, "ha.completed");
+    try std.testing.expect(saw);
+    try std.testing.expectEqualStrings("evicted", @tagName((try m.st.get("ha")).state));
+    try std.testing.expect(!m.hib_after.contains("ha"));
 }
 
 test "i2: payload that cannot be opened fails the action visibly" {

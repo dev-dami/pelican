@@ -161,7 +161,9 @@ pub const Backend = struct {
         /// an existing instance (`<id>.*`) are refused (server-only).
         emit: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, topic: []const u8, source: []const u8, payload: ?std.json.Value) Outcome(EmitResult),
         status: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome(Status),
-        reload: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome(void),
+        /// ok: a note for the operator ("" = none), e.g. settings that
+        /// only take effect after a restart.
+        reload: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) Outcome([]const u8),
         /// Governor tick; called about once a second.
         tick: *const fn (ptr: *anyopaque, arena: std.mem.Allocator) void,
         /// Graceful stop: checkpoint and stop every instance.
@@ -201,7 +203,7 @@ pub const Backend = struct {
     pub fn status(b: Backend, a: std.mem.Allocator) Outcome(Status) {
         return b.vt.status(b.ptr, a);
     }
-    pub fn reload(b: Backend, a: std.mem.Allocator) Outcome(void) {
+    pub fn reload(b: Backend, a: std.mem.Allocator) Outcome([]const u8) {
         return b.vt.reload(b.ptr, a);
     }
     pub fn tick(b: Backend, a: std.mem.Allocator) void {

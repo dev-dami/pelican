@@ -137,9 +137,9 @@ const Fake = struct {
         for (self.names.items, q) |n, *x| x.* = .{ .name = n, .reason = "memory" };
         return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len), .queued = q } };
     }
-    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome(void) {
+    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
         _ = p;
-        return be.fromError(void, a, "config", "reload", error.NotImplemented);
+        return be.fromError([]const u8, a, "config", "reload", error.NotImplemented);
     }
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
         _ = a;

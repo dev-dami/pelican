@@ -329,7 +329,7 @@ pub const Server = struct {
                     var ar = std.heap.ArenaAllocator.init(self.gpa);
                     defer ar.deinit();
                     switch (self.backend.reload(ar.allocator())) {
-                        .ok => self.log("SIGHUP: config reloaded", .{}),
+                        .ok => |note| self.log("SIGHUP: config reloaded{s}{s}", .{ if (note.len > 0) "; " else "", note }),
                         .fail => |f| self.log("SIGHUP: config reload failed ({s}): {s}", .{ f.code, f.message }),
                     }
                 },
@@ -888,9 +888,10 @@ pub const Server = struct {
             },
             .config_reload => if (self.requireAdmin(c, req.id, "config_reload")) switch (self.backend.reload(a)) {
                 .fail => |f| self.sendFail(c, req.id, f),
-                .ok => {
+                .ok => |note| {
                     var o = Obj.init(a);
                     try o.boolean(a, "reloaded", true);
+                    if (note.len > 0) try o.str(a, "note", note);
                     self.sendResult(c, req.id, o.value());
                 },
             },
