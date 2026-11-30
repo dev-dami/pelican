@@ -143,7 +143,9 @@ if [ "$MODE" = root ]; then
 	UNIT_SRC=pelican.service
 	AAFILE=$PREFIX/etc/apparmor.d/pelican
 	SHAREDIR=$PREFIX/usr/local/share/pelican
-	if [ "$STAGED" = 1 ]; then RUNDIR=$PREFIX/run/pelican; else RUNDIR=/run/pelican; fi
+	# The daemon's run dir. A --runtime-unit runs the staged binary under
+	# systemd with no PELICAN_RUN_DIR, so it uses the live /run/pelican.
+	if [ "$STAGED" = 1 ] && [ "$RUNTIME_UNIT" = 0 ]; then RUNDIR=$PREFIX/run/pelican; else RUNDIR=/run/pelican; fi
 else
 	[ -n "${HOME:-}" ] || die "HOME is not set"
 	case "$HOME" in /*) ;; *) die "HOME must be an absolute path" ;; esac
@@ -299,13 +301,14 @@ load_state() {
 	# into escape sequences.
 	if ! { cat "$snap"; printf '\001end\n'; } | KNOWN="$BINDIR$NL$CONFDIR$NL$DATADIR$NL$UNITDIR$NL$SHAREDIR${AAFILE:+$NL$(dirname "$AAFILE")}" \
 		P_BIN="$BIN" P_CONF="$CONF" P_UNIT="$UNIT" P_AA="$AAFILE" P_SELF="$SELF" \
-		P_STAGED="$STAGED" P_PREFIX="$PREFIX" P_MODE="$MODE" \
+		P_STAGED="$STAGED" P_PREFIX="$PREFIX" P_MODE="$MODE" P_UID="$MYUID" \
 		P_HOME="${HOME:-}" P_CFG="${cfg:-}" P_DAT="${dat:-}" awk '
 		BEGIN {
 			bin = ENVIRON["P_BIN"]; conf = ENVIRON["P_CONF"]; unit = ENVIRON["P_UNIT"]; aa = ENVIRON["P_AA"]
 			self = ENVIRON["P_SELF"]
 			staged = ENVIRON["P_STAGED"]; prefix = ENVIRON["P_PREFIX"]; mode = ENVIRON["P_MODE"]
 			home = ENVIRON["P_HOME"]; cfg = ENVIRON["P_CFG"]; dat = ENVIRON["P_DAT"]
+			uid = ENVIRON["P_UID"]
 		}
 		function bad(why) { printf "refusing install record: line %d: %s\n", NR, why > "/dev/stderr"; failed = 1; exit 1 }
 		function under(p, d) { return d != "" && substr(p "/", 1, length(d) + 1) == d "/" }
@@ -330,6 +333,14 @@ load_state() {
 				if ((val "/") ~ /\/\.\.?\// || val ~ /\/\// || val ~ /\/$/) bad(". or .. or // in " val)
 				if (key == "file" && val != bin && val != conf && val != unit && val != self && (aa == "" || val != aa)) bad("unexpected file " val)
 				if (key == "dir" && !okdir(val)) bad("unexpected directory " val)
+			} else if (key == "rundir") {
+				# The run dir the daemon resolved at install time: one line, and
+				# only a path this script could have recorded.
+				if (nrun++) bad("more than one rundir line")
+				if (val !~ /^\// || (val "/") ~ /\/\.\.?\// || val ~ /\/\// || val ~ /\/$/) bad("bad rundir " val)
+				if (staged == 1) { if (val != prefix "/run/pelican" && !(mode == "root" && val == "/run/pelican")) bad("unexpected rundir " val) }
+				else if (mode == "root") { if (val != "/run/pelican") bad("unexpected rundir " val) }
+				else if (val != "/tmp/pelican-" uid && val !~ /^\/.+\/pelican$/) bad("unexpected rundir " val)
 			} else if (key == "config_sum") {
 				if (val !~ /^[0-9]+-[0-9]+$/) bad("bad config_sum " val)
 			} else if (key == "group_created" || key == "sandbox_user_created") {
@@ -553,10 +564,13 @@ if [ "$UNINSTALL" = 1 ]; then
 		sandbox_created=$(state_get sandbox_user_created)
 		sandbox_uid=$(state_get sandbox_uid)
 		sandbox_gid=$(state_get sandbox_gid)
+		rec_rundir=$(state_get rundir)
 	else
 		# No record: remove only the known files, and only when told to.
 		files= dirs= config_sum= group_created= sandbox_created=
-		group_gid= sandbox_uid= sandbox_gid=
+		group_gid= sandbox_uid= sandbox_gid= rec_rundir=
+		# Which run dir a daemon used is known only from the record.
+		[ "$PURGE" = 0 ] || die "no install record at $STATE: --purge cannot tell which run dir the daemon used; run --uninstall --force, then remove the data dir by hand"
 		for f in "$BIN" "$UNIT" "$SELF" ${AAFILE:+"$AAFILE"}; do
 			if [ -e "$f" ] || [ -L "$f" ]; then files="$files$f$NL"; fi
 		done
@@ -582,6 +596,16 @@ if [ "$UNINSTALL" = 1 ]; then
 		fi
 	done
 	if [ "$PURGE" = 1 ]; then
+		# The run dir comes from the record, never from this caller's
+		# environment (XDG_RUNTIME_DIR may differ from the install's).
+		[ -n "$rec_rundir" ] || die "the install record names no run dir (an older installer wrote it), so --purge cannot tell which one the daemon used; re-run the installer once to update the record, or use --uninstall without --purge"
+		if [ "$STAGED" = 1 ]; then
+			case "$rec_rundir/" in
+			"$PREFIX"/*) ;;
+			*) die "the staged install's daemon (--runtime-unit) used the live run dir $rec_rundir, which a real install shares; --purge would clean it. Use --uninstall without --purge, then remove $PREFIX by hand" ;;
+			esac
+		fi
+		RUNDIR=$rec_rundir
 		trusted_chain "$(dirname "$DATADIR")"
 		if printf '%s\n' "$dirs" | grep -qxF "$DATADIR"; then purge_check; fi
 	fi
@@ -702,6 +726,7 @@ if [ "$UNINSTALL" = 1 ]; then
 				if [ -n "$d" ] && [ -d "$d" ]; then printf 'dir %s\n' "$d"; fi
 			done
 			if [ "$conf_kept" = 1 ]; then printf 'file %s\nconfig_sum %s\n' "$CONF" "$config_sum"; fi
+			if [ -n "$rec_rundir" ]; then printf 'rundir %s\n' "$rec_rundir"; fi
 			if [ "$self_kept" = 1 ]; then printf 'file %s\n' "$SELF"; fi
 			if [ "$group_created" = 1 ]; then
 				printf 'group_created 1\n'
@@ -757,6 +782,13 @@ GROUP_GID=$(state_get group_gid)
 SANDBOX_CREATED=$(state_get sandbox_user_created)
 SANDBOX_UID=$(state_get sandbox_uid)
 SANDBOX_GID=$(state_get sandbox_gid)
+# The record names the one run dir --uninstall --purge cleans. A rootless run
+# dir follows XDG_RUNTIME_DIR, so a re-install from another environment
+# would leave two candidates: refuse instead of guessing.
+OLD_RUNDIR=$(state_get rundir)
+if [ -n "$OLD_RUNDIR" ] && [ "$OLD_RUNDIR" != "$RUNDIR" ]; then
+	die "the install record says the daemon's run dir is $OLD_RUNDIR, but this run resolves $RUNDIR (XDG_RUNTIME_DIR or --runtime-unit differs); re-run with the same environment and flags, or uninstall first"
+fi
 
 # Record what we did, for --uninstall. Written right after an account is
 # created (so a failure later in the run never orphans it) and at the end.
@@ -769,6 +801,7 @@ state_body() {
 	done >"$WORK/oldfiles"
 	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
 	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
+	printf 'rundir %s\n' "$RUNDIR"
 	if [ "$GROUP_CREATED" = 1 ] && [ -n "$GROUP_GID" ]; then printf 'group_created 1\ngroup_gid %s\n' "$GROUP_GID"; fi
 	if [ "$SANDBOX_CREATED" = 1 ] && [ -n "$SANDBOX_UID" ]; then
 		printf 'sandbox_user_created 1\nsandbox_uid %s\nsandbox_gid %s\n' "$SANDBOX_UID" "$SANDBOX_GID"

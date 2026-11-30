@@ -140,8 +140,10 @@ grep -q 'a daemon still holds' "$T/log" || fail "root: held lock not reported: $
   || fail "root: a held run lock stopped the rest of the purge: $(left "$R")"
 # The config lock went (the CONFDIR part ran); now no record: --force cleans up.
 [[ ! -e "$R/etc/pelican/pelican.toml.lock" ]] || fail "root: config lock left"
-inst --prefix "$R" --uninstall --purge --force
-[[ ! -e "$R/run/pelican" ]] || fail "root: --force purge left the run dir: $(left "$R/run")"
+# Without a record no run dir is known: --purge is refused, --force alone runs.
+if sh "$T/pkg/install.sh" --prefix "$R" --uninstall --purge --force >"$T/log" 2>&1; then fail "root: --purge without a record exited 0"; fi
+grep -q 'cannot tell which run dir' "$T/log" || fail "root: no-record --purge not explained: $(cat "$T/log")"
+inst --prefix "$R" --uninstall --force
 rm -rf "$R"
 inst --prefix "$R" --no-systemd
 plant_run "$R/run/pelican" "$R/etc/pelican"
@@ -196,7 +198,8 @@ rm -rf "$R"
 # A tampered record is refused and nothing outside is touched.
 mkdir -p "$O"; echo keep >"$O/victim"
 for bad in "file $O/victim" "dir $O" "dir $T" "dir /" "dir $R/var/lib/pelican/../../.." "file relative/path" "rm -rf /" \
-    "file $R/usr/local/share/pelican/other.sh" "file $R/usr/local/share/install.sh"; do
+    "file $R/usr/local/share/pelican/other.sh" "file $R/usr/local/share/install.sh" \
+    "rundir $O" "rundir $R/run/pelican" "rundir $R/run/../run/pelican"; do
   inst --prefix "$R" --no-systemd
   echo "$bad" >>"$st"
   noun --prefix "$R" --uninstall --purge
@@ -335,8 +338,11 @@ systemd-analyze --user verify "$T/u/pelican.service" >"$T/log" 2>&1 || fail "use
 U="$T/home dir&x"
 mkdir "$U"
 chown 65534:65534 "$U"
+# The user's runtime dir: what the daemon (and the installer) resolve the run
+# dir from, so it lands in the install record.
+mkdir -m 0700 "$U/xrun"; chown 65534:65534 "$U/xrun"
 asuser() {
-  env -i HOME="$U" PATH=/usr/local/bin:/usr/bin:/bin "$@" \
+  env -i HOME="$U" XDG_RUNTIME_DIR="$U/xrun" PATH=/usr/local/bin:/usr/bin:/bin "$@" \
     /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups sh "${UI:-$T/pkg/install.sh}" "${extra[@]}" >"$T/log" 2>&1
 }
 extra=(--no-systemd); asuser || fail "user: install exited $?"
@@ -404,20 +410,30 @@ extra=(--apparmor-userns); if asuser; then fail "user: --apparmor-userns accepte
 ucopy="$U/.local/share/pelican/install.sh"
 [[ -f "$ucopy" && "$(stat -c %u "$ucopy")" == 65534 ]] || fail "user: no kept copy of install.sh at $ucopy"
 grep -qxF "file $ucopy" "$U/.local/share/pelican/.install-state" || fail "user: kept copy not in the install record"
-mkdir -p "$U/xrun"; plant_run "$U/xrun/pelican" "$U/.config/pelican" 65534; chown 65534 "$U/xrun"; chmod 0700 "$U/xrun"
+grep -qxF "rundir $U/xrun/pelican" "$U/.local/share/pelican/.install-state" || fail "user: run dir not recorded"
+# A re-install that would resolve another run dir is refused, not guessed.
+mkdir -m 0700 "$U/other"; chown 65534:65534 "$U/other"
+extra=(--no-systemd); if asuser XDG_RUNTIME_DIR="$U/other"; then fail "user: re-install with another run dir accepted"; fi
+grep -q 'this run resolves' "$T/log" || fail "user: run dir change not explained: $(cat "$T/log")"
+plant_run "$U/xrun/pelican" "$U/.config/pelican" 65534
+mkdir -m 0700 "$U/other/pelican"; echo 1 >"$U/other/pelican/pelican.pid"; chown -R 65534:65534 "$U/other"
 extra=(--uninstall); UI="$ucopy"; asuser || fail "user: uninstall from the kept copy exited $?"
 [[ ! -e "$U/.local/bin/pelican" && -f "$ucopy" ]] || fail "user: plain uninstall: wrong removals: $(left "$U")"
 [[ -f "$U/xrun/pelican/pelican.pid" ]] || fail "user: plain uninstall touched the run dir"
-extra=(--uninstall --purge); asuser XDG_RUNTIME_DIR="$U/xrun" || fail "user: uninstall exited $?"
+grep -qxF "rundir $U/xrun/pelican" "$U/.local/share/pelican/.install-state" || fail "user: rewritten record dropped the run dir"
+# --purge cleans the recorded run dir even when this caller's
+# XDG_RUNTIME_DIR points elsewhere, and leaves that other dir alone.
+extra=(--uninstall --purge); asuser XDG_RUNTIME_DIR="$U/other" || fail "user: uninstall exited $?"
 UI=
-[[ "$(left "$U")" == "./xrun " ]] || fail "user: purge left: $(left "$U")"
-rmdir "$U/xrun"
+[[ "$(left "$U")" == "./other ./other/pelican ./other/pelican/pelican.pid ./xrun " ]] || fail "user: purge left: $(left "$U")"
+rm -rf "$U/other"
 
 # XDG dirs are honoured.
 extra=(--no-systemd); asuser XDG_CONFIG_HOME="$U/cfg" XDG_DATA_HOME="$U/dat" || fail "user xdg: install"
 [[ -f "$U/cfg/pelican/pelican.toml" && -d "$U/dat/pelican" ]] || fail "user xdg: wrong dirs: $(left "$U")"
 extra=(--uninstall --purge); asuser XDG_CONFIG_HOME="$U/cfg" XDG_DATA_HOME="$U/dat" || fail "user xdg: uninstall"
-[[ -z "$(left "$U")" ]] || fail "user xdg: purge left: $(left "$U")"
+[[ "$(left "$U")" == "./xrun " ]] || fail "user xdg: purge left: $(left "$U")"
+rmdir "$U/xrun"
 
 # ---- 4. from a local build dir (packaging/ in the repo) with --binary ----
 R="$T/root3"
@@ -478,7 +494,16 @@ EOF
   [[ -f "/run/systemd/system/$SDNAME.service" ]] || fail "systemd --start: runtime unit not installed"
   grep -q " daemon --foreground$" "$T/sd-ran" 2>/dev/null \
     || fail "systemd --start: the unit's ExecStart never ran: $(systemctl status "$SDNAME.service" 2>&1 | tail -n 5)"
-  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall --purge
+  # Its daemon resolved the live /run/pelican (recorded): --purge is refused
+  # before anything changes, so the live run dir is never cleaned.
+  grep -qxF 'rundir /run/pelican' "$R/var/lib/pelican/.install-state" || fail "systemd: runtime unit's run dir not recorded as /run/pelican"
+  if sh "$T/pkg/install.sh" --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall --purge >"$T/log" 2>&1; then
+    fail "systemd: staged --runtime-unit --purge exited 0"
+  fi
+  grep -q 'used the live run dir /run/pelican' "$T/log" || fail "systemd: shared run dir refusal not explained: $(cat "$T/log")"
+  [[ -f "/run/systemd/system/$SDNAME.service" ]] || fail "systemd: refused purge still removed the unit"
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
+  rm -rf "$R"
 
   # A unit that stays up: --start succeeds; an upgrade try-restarts it (a new
   # exec, new pid); uninstall stops it and the process is gone.
@@ -493,7 +518,8 @@ EOF
   waitfor '[[ "$(wc -l <"$T/sd-ran")" -ge 2 ]]' || fail "systemd upgrade: try-restart did not exec the new binary: $(cat "$T/sd-ran")"
   pid2="$(sed -n '2s/ .*//p' "$T/sd-ran")"
   [[ "$pid2" != "$pid1" ]] && ! kill -0 "$pid1" 2>/dev/null || fail "systemd upgrade: old process survived the restart"
-  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall --purge
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
+  rm -rf "$R"
 
   # Teardown: unit file, links and loaded unit gone; no process survived;
   # the live pelican dirs are exactly as before.
