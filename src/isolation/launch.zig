@@ -66,6 +66,18 @@ pub const hooks = struct {
     /// The child's re-opened lower layer counts as a different dir (a
     /// swap between the parent's check and the child's re-open).
     pub var lower_swapped: bool = false;
+    /// Not a test hook: the daemon sets it around one `launch` call (the
+    /// daemon is single-threaded). It runs in the parent after the
+    /// containment check and before the child is released, with the
+    /// child's pid and the namespaces it got. False = the child is killed
+    /// and reaped before it runs anything; launch fails with SetupFailed.
+    /// Used to commit the crash-recovery pid record before the workload runs.
+    pub var pre_go: ?PreGo = null;
+};
+
+pub const PreGo = struct {
+    ctx: *anyopaque,
+    run: *const fn (ctx: *anyopaque, pid: linux.pid_t, ns_flags: u64) bool,
 };
 
 /// Most `ro_paths` + `rw_paths` a light launch accepts.
@@ -278,6 +290,10 @@ const Plan = struct {
     err_wr: fd_t = -1,
     // enter
     ns_fds: [ns_count]fd_t = @splat(-1),
+    /// Light enter: join the instance init's namespaces through its pidfd
+    /// (one setns, user first) instead of pinned ns fds.
+    join_pidfd: fd_t = -1,
+    join_ns: u64 = 0,
     pid_wr: fd_t = -1,
     proc_fd: fd_t = -1,
     cgroup_fd: fd_t = -1,
@@ -526,6 +542,11 @@ fn childMain(p: *const Plan) noreturn {
 /// it) before anything else, so the caller can reap it even if this helper
 /// dies.
 fn enterMain(p: *const Plan) noreturn {
+    if (p.join_pidfd >= 0) {
+        // User namespace first (the kernel orders it), so the pid namespace
+        // check passes for a rootless daemon too.
+        check(p, linux.setns(p.join_pidfd, @truncate(p.join_ns)), "setns into instance (pidfd)");
+    }
     for (ns_kinds, p.ns_fds) |k, fd| {
         if (fd < 0) continue;
         const rc = linux.setns(fd, 0);
@@ -555,6 +576,15 @@ fn enterMain(p: *const Plan) noreturn {
         _ = sys.writeAll(p.pid_wr, std.mem.asBytes(&report));
         sys.close(p.pid_wr);
         waitGo(p);
+        if (p.mode == .light) {
+            // Same steps as a light launch, inside the instance's own
+            // namespaces: its pid namespace's init dying kills it too.
+            check(p, linux.setsid(), "setsid");
+            setupStdio(p);
+            applyRlimits(p);
+            dropLight(p);
+            lockdownAndExec(p, true, true);
+        }
         if (p.userns) becomeRootInNs(p);
         check(p, linux.setsid(), "setsid");
         setupStdio(p);
@@ -1149,6 +1179,8 @@ const SpawnOpts = struct {
     want_no_net: bool = false,
     /// `Spec.allow_unix`: seccomp keeps socket(AF_UNIX).
     allow_unix: bool = false,
+    /// Run `hooks.pre_go` before "go" (launch only, never enter).
+    pre_go: bool = false,
 };
 
 /// Clone the child described by `plan` under `pol`, run the handshake, and
@@ -1255,6 +1287,10 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
         diagSet(diag, "isolation ({s}): no pid namespace and no cgroup: its descendants could not be stopped, so it is not started", .{@tagName(rung)});
         return error.PermissionDenied;
     }
+    if (o.pre_go) if (hooks.pre_go) |h| if (!h.run(h.ctx, pid, child.ns_flags)) {
+        diagSet(diag, "isolation ({s}): the launcher's pre-start step failed; the program was not started", .{@tagName(rung)});
+        return error.SetupFailed;
+    };
     const fin = finish(diag, rung, child.pidfd, err_rd, sync_wr);
     err_rd = -1;
     sync_wr = -1;
@@ -1337,7 +1373,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     // it; the child has its own copy from clone, so ours goes at the end.
     var ws_pin: fd_t = -1;
     defer sys.close(ws_pin);
-    var o: SpawnOpts = .{ .want_ns = if (mode == .limits) 0 else nsFlags(spec.namespaces, mode), .allow_unix = spec.allow_unix };
+    var o: SpawnOpts = .{ .want_ns = if (mode == .limits) 0 else nsFlags(spec.namespaces, mode), .allow_unix = spec.allow_unix, .pre_go = true };
     if (mode == .full) {
         var opt_rf = spec.rootfs;
         if (spec.rootfs.lower_fds.len > 0) {
@@ -1476,7 +1512,11 @@ pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child 
         },
     }
     try stdio.checkSockets(x.diag, pol);
-    var child = if (pol.rung != .full) try enterSibling(arena, pol, x, stdio.s) else try enterFull(arena, pol, x, stdio.s);
+    // Light with a pid namespace joins the instance's namespaces (setns on
+    // the init's pidfd): a fresh sibling namespace would outlive the init,
+    // and without a cgroup nothing else could stop it.
+    const join = pol.rung == .light and pol.ns_flags & linux.CLONE.NEWPID != 0;
+    var child = if (pol.rung == .full or join) try enterFull(arena, pol, x, stdio.s) else try enterSibling(arena, pol, x, stdio.s);
     child.policy = pol;
     child.policy_id = pol.id;
     child.owns_policy = false;
@@ -1488,9 +1528,16 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
         diagSet(x.diag, "isolation: enter: target has no namespaces", .{});
         return error.InvalidSpec;
     }
-    var plan = try preparePlan(arena, x, .enter, pol);
-    plan.net_filter = netFilterFor(false, true, pol.allow_unix);
-    plan.ns_fds = pol.ns_fds;
+    const light = pol.rung == .light;
+    var plan = try preparePlan(arena, x, if (light) .light else .enter, pol);
+    if (light) {
+        plan.net_filter = netFilterFor(pol.no_net, pol.ns_flags & linux.CLONE.NEWNET != 0, pol.allow_unix);
+        plan.join_pidfd = pol.pidfd;
+        plan.join_ns = pol.ns_flags;
+    } else {
+        plan.net_filter = netFilterFor(false, true, pol.allow_unix);
+        plan.ns_fds = pol.ns_fds;
+    }
     plan.userns = pol.ns_flags & linux.CLONE.NEWUSER != 0;
     plan.cgroup_fd = pol.cgroup_fd;
 
@@ -1499,7 +1546,7 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
     var keep: Fds = .{};
     errdefer keep.closeAll();
 
-    var child: Child = .{ .pid = 0, .pidfd = -1, .rung = .full, .ns_flags = pol.ns_flags };
+    var child: Child = .{ .pid = 0, .pidfd = -1, .rung = pol.rung, .ns_flags = pol.ns_flags };
     plan.stdio[0] = try openStdio(stdio[0], true, &owned, &keep, &child.stdin);
     plan.stdio[1] = try openStdio(stdio[1], false, &owned, &keep, &child.stdout);
     plan.stdio[2] = try openStdio(stdio[2], false, &owned, &keep, &child.stderr);
@@ -1590,7 +1637,7 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
             return if (e == .ACCES or e == .PERM) error.PermissionDenied else error.InvalidSpec;
         }
     }
-    const fin = finish(x.diag, .full, child.pidfd, err_rd, sync_wr);
+    const fin = finish(x.diag, pol.rung, child.pidfd, err_rd, sync_wr);
     err_rd = -1;
     sync_wr = -1;
     try fin;
@@ -1978,6 +2025,113 @@ test "light: no pid namespace and no cgroup is refused before the program runs (
     try testing.expectError(error.PermissionDenied, launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .workspace = ws, .argv = &.{ "/bin/sh", "-c", try std.fmt.allocPrint(a, "touch {s}", .{marker}) }, .stdout = .devnull, .stderr = .devnull, .diag = &d }));
     try testing.expect(std.mem.indexOf(u8, d.message(), "no pid namespace and no cgroup") != null);
     try testing.expect(linux.errno(linux.access(try a.dupeZ(u8, marker), 0)) == .NOENT);
+}
+
+const PreGoProbe = struct {
+    marker: [:0]const u8,
+    allow: bool,
+    calls: u32 = 0,
+    ran_before: bool = false,
+    pid: linux.pid_t = 0,
+    fn run(ctx: *anyopaque, pid: linux.pid_t, ns_flags: u64) bool {
+        const self: *PreGoProbe = @ptrCast(@alignCast(ctx));
+        _ = ns_flags;
+        self.calls += 1;
+        self.pid = pid;
+        self.ran_before = linux.errno(linux.access(self.marker, 0)) != .NOENT;
+        return self.allow;
+    }
+};
+
+test "pre_go runs before the program and a refusal means it never runs (real, root)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "prego");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    const marker = try std.fmt.allocPrintSentinel(a, "{s}/ran", .{ws}, 0);
+    const argv: []const []const u8 = &.{ "/bin/sh", "-c", try std.fmt.allocPrint(a, "touch {s}", .{marker}) };
+    var probe: PreGoProbe = .{ .marker = marker, .allow = false };
+    hooks.pre_go = .{ .ctx = &probe, .run = PreGoProbe.run };
+    defer hooks.pre_go = null;
+    var d: root.Diag = .{};
+    try testing.expectError(error.SetupFailed, launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .workspace = ws, .argv = argv, .stdout = .devnull, .stderr = .devnull, .diag = &d }));
+    try testing.expectEqual(@as(u32, 1), probe.calls);
+    try testing.expect(probe.pid > 0 and !probe.ran_before);
+    try testing.expect(std.mem.indexOf(u8, d.message(), "pre-start step failed") != null);
+    try testing.expect(linux.errno(linux.access(marker, 0)) == .NOENT);
+
+    probe.allow = true;
+    const c = try launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .workspace = ws, .argv = argv, .stdout = .devnull, .stderr = .devnull, .diag = &d });
+    defer root.release(c);
+    try testing.expectEqual(@as(u32, 0), try root.wait(c));
+    try testing.expectEqual(@as(u32, 2), probe.calls);
+    try testing.expectEqual(c.pid, probe.pid);
+    try testing.expect(!probe.ran_before);
+    try testing.expect(linux.errno(linux.access(marker, 0)) == .SUCCESS);
+}
+
+test "light enter joins the instance pid namespace: killing the init kills the exec, no cgroup (real, root)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "joinpid");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    var d: root.Diag = .{};
+    const inst = launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .workspace = ws, .argv = &.{ "/bin/sleep", "30" }, .stdout = .devnull, .stderr = .devnull, .diag = &d }) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    var inst_live = true;
+    defer if (inst_live) {
+        root.kill(inst) catch {};
+        _ = root.wait(inst) catch {};
+        root.release(inst);
+    };
+    if (inst.ns_flags & linux.CLONE.NEWPID == 0) return error.SkipZigTest;
+    const e = root.enterWith(a, inst, .{ .argv = &.{ "/bin/sh", "-c", "echo $$; exec sleep 30" }, .stdout = .pipe, .diag = &d }) catch |err| {
+        std.debug.print("enter: {s}: {s}\n", .{ @errorName(err), d.message() });
+        return err;
+    };
+    defer {
+        _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+        _ = root.wait(e) catch {};
+        root.release(e);
+    }
+    // Inside the instance pid namespace the exec is not pid 1 (the init is)
+    // and it shares the init's namespace.
+    var buf: [32]u8 = undefined;
+    var got: usize = 0;
+    while (got == 0 or buf[got - 1] != '\n') {
+        const n = linux.read(e.stdout.?, buf[got..].ptr, buf.len - got);
+        if (!sys.ok(n) or n == 0) break;
+        got += n;
+    }
+    const inner = try std.fmt.parseInt(i32, std.mem.trim(u8, buf[0..got], " \n"), 10);
+    try testing.expect(inner > 1);
+    var l1: [64]u8 = undefined;
+    var l2: [64]u8 = undefined;
+    const p1 = try std.fmt.allocPrintSentinel(a, "/proc/{d}/ns/pid", .{inst.pid}, 0);
+    const p2 = try std.fmt.allocPrintSentinel(a, "/proc/{d}/ns/pid", .{e.pid}, 0);
+    const n1 = linux.readlink(p1, &l1, l1.len);
+    const n2 = linux.readlink(p2, &l2, l2.len);
+    try testing.expect(sys.ok(n1) and sys.ok(n2));
+    try testing.expectEqualStrings(l1[0..n1], l2[0..n2]);
+    // Kill only the init: the namespace goes, and the exec with it.
+    try root.kill(inst);
+    _ = try root.wait(inst);
+    root.release(inst);
+    inst_live = false;
+    var waited: u32 = 0;
+    while (pidfdState(e.pidfd) == .running and waited < 3000) : (waited += 10) {
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try testing.expect(pidfdState(e.pidfd) == .exited);
 }
 
 test "enter: policy carries rlimits; a helper dying after clone neither hangs nor leaks (real, root)" {
