@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# c10 unit: the daemon under the SHIPPED systemd unit's properties.
+#
+#   PELICAN=/path/to/pelican bash tests/e2e/t_c10_unit.sh      (root, systemd)
+#
+# Every [Service] property of packaging/pelican.service is parsed from the
+# file (so the test cannot drift from what ships) and passed to a transient
+# unit with `systemd-run -p`. Only these are rewritten, to keep the host's
+# real paths untouched: ExecStart (this binary, with test dirs), Group (a temp
+# group), RuntimeDirectory/StateDirectory (test names), plus Restart/
+# RestartSec dropped so a crash fails the test instead of being retried.
+# Through that unit: spawn, exec (instance root = the sandbox user on the
+# host), hibernate, resume, and `status` reports the daemon's own launch
+# probe. Then two regressions the judge found on a real install:
+#   B2  RestrictSUIDSGID=yes: openat2 is ENOSYS; the daemon must blame the
+#       seccomp filter, not the kernel.
+#   B3  ProtectKernelLogs=yes: mount /proc is EPERM; the spawn error names
+#       that step and status says the startup launch probe failed.
+# Creates its own sandbox user, socket group, unit names and dirs; removes
+# exactly those.
+set -uo pipefail
+
+PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/bin/pelican}"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+UNIT_FILE="$repo/packaging/pelican.service"
+[[ -x "$PELICAN" ]] || { echo "t_c10_unit: no binary at $PELICAN" >&2; exit 2; }
+if [[ $(id -u) -ne 0 ]]; then echo "skip: needs root"; exit 0; fi
+if [[ ! -d /run/systemd/system ]] || ! command -v systemd-run >/dev/null; then echo "skip: needs a running systemd"; exit 0; fi
+
+tag="$$"
+sb="ptsb$tag"; sb="${sb:0:31}"
+grp="ptgr$tag"; grp="${grp:0:31}"
+mark="c10unit-$tag-$RANDOM"
+base="$(mktemp -d /var/lib/pelican-test-c10unit-XXXXXX)"   # outside PrivateTmp
+sbase="$(basename "$base")"
+units=()
+sb_created=0 grp_created=0
+
+cleanup() {
+  local u
+  for u in "${units[@]}"; do
+    systemctl stop "$u" >/dev/null 2>&1 || true
+    systemctl reset-failed "$u" >/dev/null 2>&1 || true
+  done
+  pkill -KILL -f "$mark" 2>/dev/null || true
+  if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null || true; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_c10_unit: could not delete user $sb" >&2; fi
+  if [[ $grp_created -eq 1 ]]; then groupdel "$grp" 2>/dev/null || echo "t_c10_unit: could not delete group $grp" >&2; fi
+  rm -rf "$base"
+}
+trap cleanup EXIT
+
+n=0 failed=0
+ok()    { n=$((n + 1)); echo "ok $n - $*"; }
+notok() { n=$((n + 1)); failed=$((failed + 1)); echo "not ok $n - $*"; }
+diag()  { sed 's/^/# /' <<<"$*"; }
+
+id -u "$sb" >/dev/null 2>&1 && { echo "Bail out! user $sb exists"; exit 1; }
+getent group "$grp" >/dev/null && { echo "Bail out! group $grp exists"; exit 1; }
+useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd"; exit 1; }
+sb_created=1
+groupadd --system "$grp" || { echo "Bail out! groupadd"; exit 1; }
+grp_created=1
+
+# --- the shipped [Service] properties, parsed --------------------------------
+props=()
+while IFS= read -r line; do
+  key="${line%%=*}"
+  case "$key" in
+    ExecStart|Restart|RestartSec) continue ;;
+    Group) line="Group=$grp" ;;
+    RuntimeDirectory) line="RuntimeDirectory=$sbase-__RUN__" ;;  # __RUN__: per unit, below
+    StateDirectory) line="StateDirectory=$sbase/data" ;;
+  esac
+  props+=("$line")
+done < <(sed -n '/^\[Service\]/,/^\[/{/^[A-Za-z][A-Za-z]*=/p}' "$UNIT_FILE")
+need=(ProtectSystem=full PrivateTmp=yes ProtectKernelModules=yes Delegate=yes User=root)
+miss=""
+for w in "${need[@]}"; do printf '%s\n' "${props[@]}" | grep -qx "$w" || miss+=" $w"; done
+if [[ -z "$miss" && ${#props[@]} -ge 15 ]]; then ok "parsed ${#props[@]} [Service] properties from the shipped unit"
+else notok "parse shipped unit properties (missing:$miss; got ${#props[@]})"; diag "$(printf '%s\n' "${props[@]}")"; fi
+
+mkdir -p "$base/etc" "$base/data"
+chmod 755 "$base/etc"
+printf '[security]\nsandbox_user = "%s"\n' "$sb" >"$base/etc/pelican.toml"
+chmod 644 "$base/etc/pelican.toml"
+# The image is built before the daemon starts, like an operator would.
+if ! out="$(PELICAN_DATA_DIR="$base/data" PELICAN_CONFIG_DIR="$base/etc" timeout 120 "$PELICAN" image create minimal 2>&1)"; then
+  echo "Bail out! image create minimal: $out"; exit 1
+fi
+
+# start_unit NAME [extra -p props...]: transient unit with the shipped
+# properties (RuntimeDirectory per unit); sets RUN and LOG.
+start_unit() {
+  local name="$1"; shift
+  local p=() x
+  for x in "${props[@]}"; do p+=(-p "${x//__RUN__/$name}"); done
+  for x in "$@"; do p+=(-p "$x"); done
+  RUN="/run/$sbase-$name"
+  LOG="$base/$name.log"
+  units+=("$name.service")
+  systemd-run --quiet --unit="$name" "${p[@]}" \
+    -p "StandardOutput=append:$LOG" -p "StandardError=append:$LOG" \
+    --setenv=PELICAN_CONFIG_DIR="$base/etc" --setenv=PELICAN_DATA_DIR="$base/data" --setenv=PELICAN_RUN_DIR="$RUN" \
+    "$PELICAN" daemon --foreground
+}
+P() { PELICAN_RUN_DIR="$RUN" PELICAN_CONFIG_DIR="$base/etc" PELICAN_DATA_DIR="$base/data" timeout 30 "$PELICAN" "$@"; }
+wait_up() { # $1 unit: 0 when status answers, 1 when the unit died or 10 s passed
+  local i
+  for i in $(seq 100); do
+    P status >/dev/null 2>&1 && return 0
+    systemctl is-active --quiet "$1" || { [[ $i -gt 5 ]] && return 1; }
+    sleep 0.1
+  done
+  return 1
+}
+stop_unit() { systemctl stop "$1" >/dev/null 2>&1 || true; systemctl reset-failed "$1" >/dev/null 2>&1 || true; }
+
+# --- the shipped unit: spawn, exec, hibernate, resume ------------------------
+u="ptunit$tag"
+start_unit "$u"
+if wait_up "$u.service"; then ok "daemon up under the shipped unit's properties"
+else notok "daemon up under the shipped unit's properties"; diag "$(tail -n 20 "$LOG" 2>/dev/null)"; fi
+
+st="$(P status 2>&1)"
+if grep -q "rung probe: full: a real launch works here (daemon side)" <<<"$st"; then ok "status reports the daemon's own launch probe (full works)"
+else notok "status reports the daemon's own launch probe"; diag "$st"; fi
+
+out="$(P spawn u1 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" 2>&1)"; src=$?
+if [[ $src -eq 0 ]] && P list 2>/dev/null | grep -Eq '^u1[[:space:]].*(running|active)'; then ok "spawn u1 through the unit"
+else notok "spawn u1 through the unit"; diag "rc=$src: $out"; diag "$(tail -n 10 "$LOG")"; fi
+
+e_ok=1 e_why=""
+[[ "$(P exec u1 -- id -u 2>&1)" == 0 ]] || { e_ok=0; e_why+=" id-u"; }
+pid="$(pgrep -f -- "$mark" | head -1)"
+grep -Eq "^Uid:[[:space:]]+$(id -u "$sb")[[:space:]]" "/proc/$pid/status" 2>/dev/null || { e_ok=0; e_why+=" host-uid($(grep ^Uid "/proc/$pid/status" 2>/dev/null))"; }
+P exec u1 -- sh -c 'echo h > /proc/sysrq-trigger' >/dev/null 2>&1 && { e_ok=0; e_why+=" sysrq-written"; }
+[[ "$(P exec u1 -- sh -c 'echo keep > note && cat note' 2>&1)" == keep ]] || { e_ok=0; e_why+=" workspace-write"; }
+if [[ $e_ok -eq 1 ]]; then ok "exec u1: root inside, sandbox uid on the host, workspace writable"
+else notok "exec u1; failed:$e_why"; fi
+
+h_ok=1 h_why=""
+P hibernate u1 >/dev/null 2>&1 || { h_ok=0; h_why+=" hibernate"; }
+P list 2>/dev/null | grep -Eq '^u1[[:space:]].*(evicted|hibernated)' || { h_ok=0; h_why+=" list-state"; }
+P resume u1 >/dev/null 2>&1 || { h_ok=0; h_why+=" resume"; }
+[[ "$(P exec u1 -- cat note 2>&1)" == keep ]] || { h_ok=0; h_why+=" note"; }
+if [[ $h_ok -eq 1 ]]; then ok "hibernate + resume u1 keeps the workspace"
+else notok "hibernate + resume u1; failed:$h_why"; diag "$(tail -n 10 "$LOG")"; fi
+P destroy u1 >/dev/null 2>&1 || true
+stop_unit "$u.service"
+if pgrep -f -- "$mark" >/dev/null; then notok "unit stop left instance processes"; else ok "unit stop leaves no instance process"; fi
+
+# --- B3: ProtectKernelLogs=yes -> the real step reaches the client -----------
+u="ptunitkl$tag"
+start_unit "$u" ProtectKernelLogs=yes
+if wait_up "$u.service"; then
+  st="$(P status 2>&1)"
+  if grep -q "rung probe: full: startup launch probe failed: isolation (full): mount /proc: PERM" <<<"$st"; then ok "B3: status says the startup launch probe failed at mount /proc"
+  else notok "B3: status names the failed launch probe"; diag "$st"; fi
+  out="$(P spawn k1 --image minimal -- /bin/true 2>&1)"; src=$?
+  if [[ $src -ne 0 ]] && grep -q "isolation (full): mount /proc: PERM" <<<"$out"; then ok "B3: spawn error names the step (mount /proc: PERM)"
+  else notok "B3: spawn error names the step"; diag "rc=$src: $out"; fi
+else
+  notok "B3: daemon up with ProtectKernelLogs=yes"; diag "$(tail -n 20 "$LOG" 2>/dev/null)"
+fi
+stop_unit "$u.service"
+
+# --- B2: RestrictSUIDSGID=yes -> blame the seccomp filter, not the kernel -----
+u="ptunitsg$tag"
+start_unit "$u" RestrictSUIDSGID=yes
+for _ in $(seq 50); do systemctl is-active --quiet "$u.service" || break; sleep 0.1; done
+if grep -q "openat2(2) is blocked by a seccomp filter" "$LOG" 2>/dev/null && ! grep -q "kernel too old" "$LOG"; then ok "B2: RestrictSUIDSGID refusal blames the seccomp filter"
+else notok "B2: RestrictSUIDSGID refusal blames the seccomp filter"; diag "$(tail -n 10 "$LOG" 2>/dev/null)"; fi
+stop_unit "$u.service"
+
+echo "1..$n"
+if [[ $failed -eq 0 ]]; then echo "# t_c10_unit: all $n passed"; exit 0; fi
+echo "# t_c10_unit: $failed of $n failed"; exit 1

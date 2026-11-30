@@ -512,11 +512,13 @@ pub const Modules = struct {
         return self.launch_diag[0..self.launch_diag_len];
     }
 
-    /// Startup: one real launch of `true` in the probed rung, from this
-    /// process (inside its systemd unit, with its seccomp and mount
-    /// restrictions), so `status` reports what the daemon itself gets, not
-    /// what a shell would. Full: an overlay of /usr, the sandbox mapping,
-    /// /proc, /dev, pivot_root, seccomp. Light: the landlock/seccomp drop.
+    /// Startup: one real launch in the probed rung, from this process
+    /// (inside its systemd unit, with its seccomp and mount restrictions),
+    /// so `status` reports what the daemon itself gets, not what a shell
+    /// would. Full: the sandbox mapping, an overlay of an empty layer in the
+    /// data dir (like an image's), /proc, /dev, pivot_root, seccomp; only
+    /// the exec then fails (nothing to run), which counts as working.
+    /// Light: host `true` after the landlock/seccomp drop.
     fn probeLaunch(self: *Modules) void {
         const rung = self.rung orelse return;
         if (rung == .limits_only) return;
@@ -556,16 +558,20 @@ pub const Modules = struct {
             .stderr = .devnull,
             .diag = &diag,
         };
-        var usr: i32 = -1;
-        defer if (usr >= 0) fsx.closeFd(usr);
+        var low_fd: i32 = -1;
+        defer if (low_fd >= 0) fsx.closeFd(low_fd);
         if (rung == .full) {
-            const urc = linux.open("/usr", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-            if (linux.errno(urc) != .SUCCESS) return "cannot open /usr";
-            usr = @intCast(urc);
+            const low = try std.fs.path.join(a, &.{ dir, "lower" });
             const up = try std.fs.path.join(a, &.{ dir, "upper" });
             const wk = try std.fs.path.join(a, &.{ dir, "work" });
-            for ([_][]const u8{ up, wk }) |d| try cwd.createDirPath(self.io, d);
-            spec.rootfs = .{ .lower = &.{"/usr"}, .lower_fds = try a.dupe(i32, &.{usr}), .upper = up, .work = wk };
+            for ([_][]const u8{ low, up, wk }) |d| try cwd.createDirPath(self.io, d);
+            // Like an image layer: searchable by the sandbox user whatever
+            // the daemon's umask (the unit sets 0027).
+            _ = linux.chmod(try a.dupeZ(u8, low), 0o755);
+            const lrc = linux.open(try a.dupeZ(u8, low), .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+            if (linux.errno(lrc) != .SUCCESS) return "cannot open the probe layer";
+            low_fd = @intCast(lrc);
+            spec.rootfs = .{ .lower = &.{low}, .lower_fds = try a.dupe(i32, &.{low_fd}), .upper = up, .work = wk };
             if (self.sandbox) |sb| {
                 spec.uid_map = .{ .outside = sb.uid };
                 spec.gid_map = .{ .outside = sb.gid };
@@ -578,6 +584,8 @@ pub const Modules = struct {
             chownPath(ws, sb.uid, sb.gid);
         }
         const child = isolation.launch(a, spec) catch |e| {
+            // Every setup step passed; the empty layer has nothing to run.
+            if (rung == .full and std.mem.endsWith(u8, diag.message(), ": exec true: NOENT")) return "";
             return if (diag.len > 0) try a.dupe(u8, diag.message()) else @errorName(e);
         };
         defer isolation.release(child);
