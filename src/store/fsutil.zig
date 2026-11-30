@@ -83,13 +83,38 @@ pub const Fault = enum {
     open_sync,
     /// Reading checkpoint.json during compaction fails with an I/O error.
     compact_ckpt_read,
+    /// Between the journal segment write and its fsync.
+    journal_sync,
+    /// Before a failed journal flush is cut back to the durable length.
+    journal_cut,
+    /// Between the COMMIT slot write and its fsync.
+    marker_sync,
 };
 
 pub const Faults = struct {
     point: Fault = .none,
+    /// Test-only: asked at every journal write/fsync step (crash matrix,
+    /// injected ENOSPC). Production code leaves it null.
+    hook: ?*const Hook = null,
+
+    pub const Action = enum { pass, crash, no_space };
+    pub const Hook = struct {
+        ctx: *anyopaque,
+        f: *const fn (ctx: *anyopaque, p: Fault) Action,
+    };
 
     pub fn hit(self: Faults, p: Fault) error{InjectedFault}!void {
         if (self.point == p) return error.InjectedFault;
+    }
+
+    /// `hit`, then the hook: crash = InjectedFault, no_space = NoSpaceLeft.
+    pub fn step(self: Faults, p: Fault) error{ InjectedFault, NoSpaceLeft }!void {
+        try self.hit(p);
+        if (self.hook) |h| switch (h.f(h.ctx, p)) {
+            .pass => {},
+            .crash => return error.InjectedFault,
+            .no_space => return error.NoSpaceLeft,
+        };
     }
 };
 

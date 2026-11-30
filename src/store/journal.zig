@@ -109,6 +109,8 @@ pub const Options = struct {
     diag: ?*fsutil.Diag = null,
     /// Test-only failure points, active from open on.
     faults: fsutil.Faults = .{},
+    /// Seqs reserved per write of the seq floor file.
+    seq_reserve: u32 = 65536,
 };
 
 /// Outcome of publishing a MANIFEST (see the file comment).
@@ -120,6 +122,26 @@ pub const Commit = enum { committed, not_committed, uncertain };
 pub const Health = enum { ok, blocked, failed };
 
 pub const commit_name = "COMMIT";
+/// Seq floor, in the data dir (outside `journal/`): every seq ever handed
+/// out is below it, so a journal recreated after the old one was moved
+/// aside continues above the old seqs.
+pub const seq_floor_name = "journal.seq";
+
+pub fn formatSeqFloor(buf: []u8, next: u64) []const u8 {
+    var body: [48]u8 = undefined;
+    const b = std.fmt.bufPrint(&body, "pelican-seq 1\nnext {d}\n", .{next}) catch unreachable;
+    return std.fmt.bufPrint(buf, "{s}crc {x}\n", .{ b, std.hash.Crc32.hash(b) }) catch unreachable;
+}
+
+pub fn parseSeqFloor(text: []const u8) ?u64 {
+    const at = std.mem.lastIndexOf(u8, text, "crc ") orelse return null;
+    const body = text[0..at];
+    const crc = std.fmt.parseInt(u32, std.mem.trim(u8, text[at + 4 ..], "\n"), 16) catch return null;
+    if (crc != std.hash.Crc32.hash(body)) return null;
+    const pre = "pelican-seq 1\nnext ";
+    if (!std.mem.startsWith(u8, body, pre)) return null;
+    return std.fmt.parseInt(u64, std.mem.trim(u8, body[pre.len..], "\n"), 10) catch null;
+}
 const marker_slot = 32;
 /// Slot i starts at i * slot_stride: each slot in its own 4 KiB block, so a
 /// torn or misdirected block write can damage at most one of them.
@@ -336,18 +358,25 @@ pub const Journal = struct {
     marker_ctr: u64 = 0,
     /// Error behind the last not_committed / uncertain publication.
     last_err: anyerror = error.Unexpected,
+    /// COMMIT slot writes still owed before the next batch (a failed marker
+    /// write, or an open that found the newest slot damaged).
+    marker_owed: u8 = 0,
+    /// The data dir (holds the seq floor file, outside `journal/`).
+    root: Dir,
+    /// Every seq handed out is below this (persisted in `seq_floor_name`).
+    seq_reserved: u64 = 0,
 
     /// Lock, then open or create `<data_dir>/journal`, verify it, find the
     /// next seq.
     pub fn open(gpa: std.mem.Allocator, io: Io, data_dir: []const u8, opts: Options) Error!Journal {
         var root = try Dir.cwd().createDirPathOpen(io, data_dir, .{ .open_options = .{ .iterate = true } });
-        defer root.close(io);
+        errdefer root.close(io);
         var lock = try fsutil.Lock.acquire(root, opts.diag);
         errdefer lock.release();
         try root.createDirPath(io, "journal");
         try fsutil.fsyncDir(root);
         const dir = try root.openDir(io, "journal", .{ .iterate = true, .follow_symlinks = false });
-        var j: Journal = .{ .io = io, .gpa = gpa, .dir = dir, .lock = lock, .opts = opts, .faults = opts.faults };
+        var j: Journal = .{ .io = io, .gpa = gpa, .dir = dir, .root = root, .lock = lock, .opts = opts, .faults = opts.faults };
         errdefer {
             if (j.file) |f| f.close(io);
             if (j.marker) |f| f.close(io);
@@ -355,6 +384,8 @@ pub const Journal = struct {
             j.dir.close(io);
         }
         _ = try fsutil.cleanTmp(io, dir);
+        const floor = try j.readSeqFloor();
+        j.seq_reserved = floor;
 
         const on_disk = try j.listGens();
         defer gpa.free(on_disk);
@@ -366,17 +397,24 @@ pub const Journal = struct {
                 if (st.size > 0) return j.corrupt(g, 0, "segment present but MANIFEST missing");
             }
             for (on_disk) |g| try j.deleteGen(g);
+            // A fresh journal (first start, or the old one moved aside):
+            // seqs continue above every seq handed out before.
+            j.next_seq = @max(j.next_seq, floor);
             var nb: [32]u8 = undefined;
             const f = try dir.createFile(io, segName(&nb, 1), .{ .truncate = true, .read = true });
             j.file = f;
             j.gen = 1;
             try j.openMarker();
-            try j.writeMarker();
+            try j.writeFreshMarker();
             try fsutil.fsyncDir(dir);
             try j.gens.append(gpa, 1);
             try j.publishOrFail(j.gens.items, j.next_seq);
         } else {
             try j.openMarker();
+            // Older journals left the slot-0 block of COMMIT unallocated;
+            // allocate it now if there is room (a full disk is fine: a
+            // later commit retries its write).
+            j.preallocMarker();
             const mk = try j.readMarker();
             const boundary = mk.boundary;
             const cut: TailAuth = if (boundary == null) .none else if (mk.certain) .certain else .ambiguous;
@@ -411,17 +449,28 @@ pub const Journal = struct {
             const f = try dir.openFile(io, segName(&nb, j.gen), .{ .mode = .read_write });
             j.file = f;
             j.file_off = try f.length(io);
-            // Frames past the old boundary (written, never fsynced, by a
-            // process that died) may sit only in the page cache: make them
-            // durable before the boundary moves over them.
-            try j.faults.hit(.open_sync);
-            try f.sync(io);
-            // Both slots, so the boundary is certain again (adjacent
-            // counters) even if a slot was damaged or never written.
-            try j.writeMarker();
-            try j.writeMarker();
-            try fsutil.fsyncDir(dir);
+            // A certain boundary needs nothing written: what lay past it was
+            // cut by the scan. Otherwise seal what was kept with fresh slots
+            // (one over a damaged newest slot, two when none was valid) so
+            // the boundary is certain again; frames past the old boundary
+            // may sit only in the page cache, so fsync them first.
+            j.marker_owed = switch (cut) {
+                .certain => 0,
+                .ambiguous => 1,
+                .none => 2,
+            };
+            if (j.marker_owed > 0) {
+                try j.faults.hit(.open_sync);
+                try f.sync(io);
+                j.payMarkers() catch |e| {
+                    // Opening must not fail on a full disk: appends retry.
+                    j.health = .blocked;
+                    blockedDiag(opts.diag, e);
+                };
+            }
         }
+        // Keep the seq floor ahead (best effort; appends retry).
+        if (j.next_seq >= j.seq_reserved) j.reserveSeqs() catch {};
         j.stats.segments = @intCast(j.gens.items.len);
         j.stats.compacted_segments = j.stats.segments;
         j.last_sync_ms = nowMs(io);
@@ -434,6 +483,7 @@ pub const Journal = struct {
         if (self.marker) |m| m.close(self.io);
         if (self.file) |f| f.close(self.io);
         self.dir.close(self.io);
+        self.root.close(self.io);
         self.buf.deinit(self.gpa);
         self.gens.deinit(self.gpa);
         self.lock.release();
@@ -504,6 +554,55 @@ pub const Journal = struct {
         return parseMarkerState(b[0..n]);
     }
 
+    /// A new COMMIT file, written whole and fsynced before MANIFEST exists:
+    /// both slots (counters 1 and 2, boundary gen 1 offset 0) and the zeros
+    /// between them, so every block a later commit overwrites is already
+    /// allocated (a disk that fills up later never fails a COMMIT write for
+    /// want of a block) and no slot of a new file is ever all-zero.
+    fn writeFreshMarker(self: *Journal) !void {
+        const m = self.marker.?;
+        var b: [marker_file_max]u8 = @splat(0);
+        encodeMarker(b[slot_stride..][0..marker_slot], 1, self.gen, 0);
+        encodeMarker(b[0..marker_slot], 2, self.gen, 0);
+        try self.faults.step(.marker_write);
+        try m.writePositionalAll(self.io, &b, 0);
+        try self.faults.step(.marker_sync);
+        try m.sync(self.io);
+        self.marker_ctr = 2;
+    }
+
+    /// Best effort: allocate COMMIT's blocks without changing its size (an
+    /// older file shorter than 4 KiB keeps its layout).
+    fn preallocMarker(self: *Journal) void {
+        const m = self.marker orelse return;
+        const FALLOC_FL_KEEP_SIZE = 1;
+        _ = std.os.linux.fallocate(m.handle, FALLOC_FL_KEEP_SIZE, 0, marker_file_max);
+    }
+
+    /// Write the COMMIT slots still owed (see `marker_owed`).
+    fn payMarkers(self: *Journal) !void {
+        while (self.marker_owed > 0) {
+            try self.writeMarker();
+            self.marker_owed -= 1;
+        }
+    }
+
+    fn isNoSpace(e: anyerror) bool {
+        return e == error.NoSpaceLeft or e == error.DiskQuota;
+    }
+
+    /// A COMMIT write failed after its batch became durable. Out of space:
+    /// the slot is owed and the journal blocks until a retry writes it (the
+    /// batch is acknowledged then; a crash before drops it). Anything else:
+    /// read-only.
+    fn markerFailed(self: *Journal, why: []const u8, e: anyerror) anyerror {
+        self.marker_owed = @max(self.marker_owed, 1);
+        if (!isNoSpace(e)) return self.fail(why, e);
+        self.health = .blocked;
+        blockedDiag(self.opts.diag, e);
+        return e;
+    }
+
     /// Record the durable length of the active segment in the next COMMIT
     /// slot and fsync it. Called only after the data fsync succeeded.
     fn writeMarker(self: *Journal) !void {
@@ -511,8 +610,9 @@ pub const Journal = struct {
         const ctr = self.marker_ctr + 1;
         var b: [marker_slot]u8 = undefined;
         encodeMarker(&b, ctr, self.gen, self.file_off);
-        try self.faults.hit(.marker_write);
+        try self.faults.step(.marker_write);
         try m.writePositionalAll(self.io, &b, (ctr % 2) * slot_stride);
+        try self.faults.step(.marker_sync);
         try m.sync(self.io);
         self.marker_ctr = ctr;
     }
@@ -539,11 +639,55 @@ pub const Journal = struct {
         };
     }
 
+    // ------------------------------------------------------------ seq floor
+
+    /// The seq floor (`<data_dir>/journal.seq`); 0 when absent.
+    fn readSeqFloor(self: *Journal) !u64 {
+        var b: [128]u8 = undefined;
+        const text = self.root.readFile(self.io, seq_floor_name, &b) catch |e| switch (e) {
+            error.FileNotFound => return 0,
+            else => return e,
+        };
+        return parseSeqFloor(text) orelse {
+            fsutil.diagSet(self.opts.diag, "journal corrupt: {s} unreadable (it only keeps new seqs above old ones: delete it to start anyway)", .{seq_floor_name});
+            return error.Corrupt;
+        };
+    }
+
+    /// Persist a floor `seq_reserve` above `next_seq` (tmp + fsync + rename
+    /// + dir fsync, outside `journal/` so it survives the journal being
+    /// moved aside).
+    fn reserveSeqs(self: *Journal) !void {
+        const hw = self.next_seq + @max(self.opts.seq_reserve, 1);
+        var b: [96]u8 = undefined;
+        const text = formatSeqFloor(&b, hw);
+        {
+            const f = try self.root.createFile(self.io, seq_floor_name ++ ".tmp", .{ .truncate = true });
+            defer f.close(self.io);
+            try f.writeStreamingAll(self.io, text);
+            try f.sync(self.io);
+        }
+        try Dir.rename(self.root, seq_floor_name ++ ".tmp", self.root, seq_floor_name, self.io);
+        try fsutil.fsyncDir(self.root);
+        self.seq_reserved = hw;
+    }
+
+    /// A seq for an event the journal could not take (e.g. disk full). It is
+    /// never a seq the journal hands out later, and the floor is kept ahead
+    /// when the disk allows, so it is not reused after the journal is
+    /// moved aside either.
+    pub fn takeSeq(self: *Journal) u64 {
+        if (self.next_seq >= self.seq_reserved) self.reserveSeqs() catch {};
+        const seq = self.next_seq;
+        self.next_seq += 1;
+        return seq;
+    }
+
     // ------------------------------------------------------------ manifest
 
     /// Write MANIFEST.tmp and fsync it (before the commit point).
     fn writeManifestTmp(self: *Journal, gens: []const u64, next: u64) !void {
-        try self.faults.hit(.manifest_write);
+        try self.faults.step(.manifest_write);
         var aw: Io.Writer.Allocating = .init(self.gpa);
         defer aw.deinit();
         const w = &aw.writer;
@@ -567,7 +711,7 @@ pub const Journal = struct {
             self.last_err = e;
             return .not_committed;
         };
-        self.faults.hit(.manifest_dirsync) catch |e| {
+        self.faults.step(.manifest_dirsync) catch |e| {
             self.last_err = e;
             return .uncertain;
         };
@@ -630,58 +774,68 @@ pub const Journal = struct {
     /// What the COMMIT file allows recovery to do with a bad tail.
     const TailAuth = enum { none, ambiguous, certain };
 
-    /// Validate a segment and track the max seq. Only the newest segment may
-    /// end in a torn frame, only past `committed` (its COMMIT boundary), and
-    /// only when that boundary is certain (`TailAuth.certain`); such a tail
-    /// is cut off. Without a certain boundary a bad tail fails closed.
+    /// Validate a segment and track the max seq. `committed` is its COMMIT
+    /// boundary (0 when COMMIT names another segment).
+    ///
+    /// The newest segment, under a certain boundary: everything past the
+    /// boundary was never acknowledged (the slot naming it is written only
+    /// after its data fsync, and the newest slot is known), so it is cut
+    /// off whatever it holds: complete frames, a torn tail, garbage. Never
+    /// fatal. Under an ambiguous boundary (newest slot damaged, an older one
+    /// valid) or none, complete frames past it are kept (they were fsynced
+    /// before the damaged slot was written) and a bad tail fails closed: no
+    /// crash leaves that state, so it is damage to acknowledged data.
+    ///
+    /// Always Corrupt: a bad frame in a non-final segment or inside the
+    /// boundary, a segment shorter than its boundary, a boundary that falls
+    /// inside a frame.
     fn scanSegment(self: *Journal, gen: u64, is_last: bool, committed: u64, cut: TailAuth) Error!void {
         var r = try self.openReader(gen);
         defer {
             r.file.close(self.io);
             r.deinit();
         }
-        while (true) switch (try r.next(self.opts.record_max)) {
-            .rec => |rec| {
-                if (rec.seq >= self.next_seq) self.next_seq = rec.seq + 1;
-            },
-            .end => {
-                if (r.off < committed) return self.corrupt(gen, r.off, "segment is shorter than its committed (fsynced) length");
-                return;
-            },
-            .bad => break,
-        };
+        const drop = is_last and cut == .certain;
+        var seq_hi: u64 = 0;
+        var bad = false;
+        while (true) {
+            const start = r.off;
+            switch (try r.next(self.opts.record_max)) {
+                .rec => |rec| {
+                    if (start < committed and r.off > committed) return self.corrupt(gen, start, "COMMIT boundary falls inside a frame");
+                    if (drop and start >= committed) continue;
+                    seq_hi = @max(seq_hi, rec.seq + 1);
+                },
+                .end => break,
+                .bad => {
+                    bad = true;
+                    break;
+                },
+            }
+        }
         const off = r.off;
+        if (off < committed) return self.corrupt(gen, off, if (bad)
+            "bad frame inside the committed (fsynced) part of the segment"
+        else
+            "segment is shorter than its committed (fsynced) length");
+        self.next_seq = @max(self.next_seq, seq_hi);
+        if (drop) {
+            const len = try r.file.length(self.io);
+            if (len == committed) return;
+            var nb: [32]u8 = undefined;
+            const f = try self.dir.openFile(self.io, segName(&nb, gen), .{ .mode = .read_write });
+            defer f.close(self.io);
+            try f.setLength(self.io, committed);
+            try f.sync(self.io);
+            self.stats.repaired_bytes += len - committed;
+            return;
+        }
+        if (!bad) return;
         if (!is_last) return self.corrupt(gen, off, "bad frame in a non-final segment");
-        if (off < committed) return self.corrupt(gen, off, "bad frame inside the committed (fsynced) part of the segment");
-        switch (cut) {
-            .none => return self.corrupt(gen, off, "bad tail and no valid COMMIT boundary: cannot tell a torn write from a damaged acknowledged frame"),
-            .ambiguous => return self.corrupt(gen, off, "bad tail and an ambiguous COMMIT boundary (newest slot damaged or missing, only an older one is valid): cannot tell a torn write from a damaged acknowledged frame"),
-            .certain => {},
-        }
-        const len = try r.file.length(self.io);
-        if (!try self.isTornTail(r.file, off, len)) return self.corrupt(gen, off, "bad frame followed by valid data");
-        var nb: [32]u8 = undefined;
-        const f = try self.dir.openFile(self.io, segName(&nb, gen), .{ .mode = .read_write });
-        defer f.close(self.io);
-        try f.setLength(self.io, off);
-        try f.sync(self.io);
-        self.stats.repaired_bytes += len - off;
-    }
-
-    /// True if `[off, len)` can only be the remains of one interrupted write
-    /// batch: short enough, and no valid frame starts anywhere inside it.
-    fn isTornTail(self: *Journal, f: Io.File, off: u64, len: u64) !bool {
-        const max_tail: u64 = @as(u64, @max(self.opts.sync_bytes, 64 * 1024)) + self.opts.record_max + header_len;
-        const n = len - off;
-        if (n > max_tail) return false;
-        const tail = try self.gpa.alloc(u8, @intCast(n));
-        defer self.gpa.free(tail);
-        if (try f.readPositionalAll(self.io, tail, off) != n) return false;
-        var i: usize = 1;
-        while (i < tail.len) : (i += 1) {
-            if (decodeAt(tail, i, self.opts.record_max) != null) return false;
-        }
-        return true;
+        return switch (cut) {
+            .none => self.corrupt(gen, off, "bad tail and no valid COMMIT boundary: cannot tell a torn write from a damaged acknowledged frame"),
+            else => self.corrupt(gen, off, "bad tail and an ambiguous COMMIT boundary (newest slot damaged or missing, only an older one is valid): cannot tell a torn write from a damaged acknowledged frame"),
+        };
     }
 
     // ------------------------------------------------------------ writing
@@ -690,7 +844,7 @@ pub const Journal = struct {
     /// stays in use until both succeeded.
     fn rotate(self: *Journal) Error!void {
         const ng = self.gen + 1;
-        try self.faults.hit(.rotate_open);
+        try self.faults.step(.rotate_open);
         try self.gens.ensureUnusedCapacity(self.gpa, 1);
         var nb: [32]u8 = undefined;
         const f = try self.dir.createFile(self.io, segName(&nb, ng), .{ .truncate = true, .read = true });
@@ -722,7 +876,7 @@ pub const Journal = struct {
         self.gen = ng;
         self.file_off = 0;
         self.stats.segments = @intCast(self.gens.items.len);
-        self.writeMarker() catch |e| return self.fail("COMMIT marker update failed after rotation", e);
+        self.writeMarker() catch |e| return self.markerFailed("COMMIT marker update failed after rotation", e);
     }
 
     fn frame(self: *Journal, kind: Kind, seq: u64, bytes: []const u8) Error!void {
@@ -749,6 +903,11 @@ pub const Journal = struct {
     pub fn appendKind(self: *Journal, kind: Kind, bytes: []const u8) Error!u64 {
         try self.writable();
         if (bytes.len > self.opts.record_max or header_len + bytes.len > self.opts.segment_max) return error.RecordTooLarge;
+        // Move the seq floor before a seq at or above it is handed out.
+        if (self.next_seq >= self.seq_reserved) self.reserveSeqs() catch |e| {
+            fsutil.diagSet(self.opts.diag, "journal blocked: cannot record the seq floor {s} ({s}); writes resume once it can be written", .{ seq_floor_name, @errorName(e) });
+            return e;
+        };
         // A flush must fit one segment: flush first if this frame would make
         // the buffer larger than an empty segment.
         if (self.buf.items.len > 0 and self.buf.items.len + header_len + bytes.len > self.opts.segment_max) try self.sync();
@@ -781,14 +940,34 @@ pub const Journal = struct {
         return self.buf.items.len;
     }
 
+    /// Cut the active segment back to its durable length and make the cut
+    /// durable, so a crash can never resurrect frames of a failed flush.
+    fn cutBack(self: *Journal, f: Io.File) !void {
+        try self.faults.step(.journal_cut);
+        try f.setLength(self.io, self.file_off);
+        try f.sync(self.io);
+    }
+
     /// Flush buffered records with one write and one fsync. Rotates first if
     /// the write would take a non-empty segment past `segment_max`. On
     /// failure the records stay buffered and the segment is cut back to its
     /// last durable length.
+    ///
+    /// Out of space (at write, segment fsync or COMMIT write) the journal is
+    /// blocked, never half-applied: the batch stays buffered (or, when only
+    /// its COMMIT slot failed, the slot stays owed) and the next `sync` or
+    /// append retries it, so freeing space resumes writes without a restart.
+    /// Any other fsync failure makes it read-only (after a failed fsync the
+    /// page cache state is unknown; a retry could report lost data as
+    /// durable).
     pub fn sync(self: *Journal) Error!void {
         if (self.health == .failed) return error.JournalFailed;
         self.last_sync_ms = nowMs(self.io);
-        if (self.buf.items.len == 0) return;
+        self.payMarkers() catch |e| return self.markerFailed("COMMIT marker update failed; the last batch is durable but was not acknowledged", e);
+        if (self.buf.items.len == 0) {
+            self.health = .ok;
+            return;
+        }
         if (self.file_off > 0 and self.file_off + self.buf.items.len > self.opts.segment_max) {
             self.rotate() catch |e| {
                 if (self.health == .ok) {
@@ -799,27 +978,36 @@ pub const Journal = struct {
             };
         }
         const f = self.file.?;
-        const wr = if (self.faults.hit(.journal_write)) |_| f.writePositionalAll(self.io, self.buf.items, self.file_off) else |e| e;
+        const wr = if (self.faults.step(.journal_write)) |_| f.writePositionalAll(self.io, self.buf.items, self.file_off) else |e| e;
         wr catch |e| {
             // Nothing of this batch is durable; cut the segment back so a
             // retry rewrites the same range. A failed cut-back is fatal.
-            f.setLength(self.io, self.file_off) catch |te| return self.fail("cannot cut a failed write back", te);
+            self.cutBack(f) catch |te| return self.fail("cannot cut a failed write back", te);
             self.health = .blocked;
             blockedDiag(self.opts.diag, e);
             return e;
         };
-        f.sync(self.io) catch |e| {
-            // After a failed fsync the page cache state is unknown; a retry
-            // could report success for lost data.
-            f.setLength(self.io, self.file_off) catch {};
-            return self.fail("segment fsync failed", e);
+        const sr = if (self.faults.step(.journal_sync)) |_| f.sync(self.io) else |e| e;
+        sr catch |e| {
+            if (!isNoSpace(e)) {
+                f.setLength(self.io, self.file_off) catch {};
+                return self.fail("segment fsync failed", e);
+            }
+            // Out of space at fsync (delayed allocation): the pages that
+            // could not be placed are past the durable length. Cut them off
+            // (durably) and keep the batch: the retry writes fresh pages
+            // and fsyncs them again.
+            self.cutBack(f) catch |te| return self.fail("cannot cut a failed write back", te);
+            self.health = .blocked;
+            blockedDiag(self.opts.diag, e);
+            return e;
         };
         self.file_off += self.buf.items.len;
         self.buf.clearRetainingCapacity();
         self.stats.syncs += 1;
-        // The batch is durable but not acknowledged until its boundary is:
-        // a failure here reports the error and never retries the batch.
-        self.writeMarker() catch |e| return self.fail("COMMIT marker update failed; the last batch is durable but was not acknowledged", e);
+        // The batch is durable but not acknowledged until its boundary is.
+        self.marker_owed = 1;
+        self.payMarkers() catch |e| return self.markerFailed("COMMIT marker update failed; the last batch is durable but was not acknowledged", e);
         self.health = .ok;
     }
 
@@ -875,6 +1063,7 @@ pub const Journal = struct {
             self.next_seq += 1;
         }
         try w.finish();
+        if (self.next_seq >= self.seq_reserved) try self.reserveSeqs();
         if (self.faults.point == .compact_corrupt and w.gens.items.len > 0) {
             var nb: [32]u8 = undefined;
             const f = try self.dir.openFile(self.io, segName(&nb, w.gens.items[0]), .{ .mode = .read_write });
@@ -924,9 +1113,9 @@ pub const Journal = struct {
         self.file = af;
         self.gen = ag;
         self.file_off = 0;
-        var marker_err: ?error{JournalFailed} = null;
+        var marker_err: ?anyerror = null;
         self.writeMarker() catch |e| {
-            marker_err = self.fail("COMMIT marker update failed after compaction", e);
+            marker_err = self.markerFailed("COMMIT marker update failed after compaction", e);
         };
         const old = self.gens;
         self.gens = w.gens;
@@ -1027,6 +1216,10 @@ pub const SliceSource = struct {
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
+
+test {
+    _ = @import("journal_b3_test.zig");
+}
 
 /// Exclusive scratch dir `/tmp/pelican-c4-<tag>-<random>` (mkdir fails if
 /// it exists, so a name is never shared or reused).
@@ -1711,11 +1904,11 @@ test "h-c4: every acknowledged batch is inside the fsynced COMMIT boundary" {
         try testing.expectEqual(Health.failed, j.healthState());
         j.faults.point = .none;
     }
-    // The unacknowledged batch was durable; reopen keeps it and moves the
-    // boundary over it.
+    // The unacknowledged batch was durable but lies past the certain
+    // boundary: reopen drops it (b3: never accepted, never fatal).
     var j = try Journal.open(testing.allocator, testing.io, dd, .{ .segment_max = 128 });
     defer j.close();
-    try testing.expectEqual(@as(usize, 7), try countRecords(&j));
+    try testing.expectEqual(@as(usize, 6), try countRecords(&j));
     try testing.expectEqual(j.file_off, (try diskMarker(dd)).?.off);
 }
 
@@ -1736,6 +1929,29 @@ test "h-c4: open fsyncs the recovered segment before COMMIT covers it" {
     defer out.deinit(testing.allocator);
     try appendFrame(testing.allocator, &out, .event, 3, "unsynced");
     try patchFile(segPath(&pb, dd, 1), len, out.items);
+    // Under a certain boundary that frame was never acknowledged: dropped,
+    // nothing fsynced or written to COMMIT.
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{ .faults = .{ .point = .open_sync } });
+        defer j.close();
+        try testing.expectEqual(@as(usize, 2), try countRecords(&j));
+        try testing.expectEqual(@as(u64, out.items.len), j.stats.repaired_bytes);
+    }
+    // With the newest slot damaged (ambiguous) the frame is kept, and open
+    // fsyncs it before a fresh slot covers it.
+    try patchFile(segPath(&pb, dd, 1), len, out.items);
+    var mp: [128]u8 = undefined;
+    const mpath = try std.fmt.bufPrint(&mp, "{s}/journal/" ++ commit_name, .{dd});
+    const newest = (try diskMarker(dd)).?;
+    try patchFile(mpath, (newest.ctr % 2) * slot_stride + 16, "\xde\xad\xbe");
+    len = (try diskMarker(dd)).?.off;
+    try testing.expectEqual(@as(u64, 2) * (header_len + 8) - (header_len + 8), len);
+    var out1: std.ArrayList(u8) = .empty;
+    defer out1.deinit(testing.allocator);
+    try appendFrame(testing.allocator, &out1, .event, 2, "payload!");
+    try out1.appendSlice(testing.allocator, out.items);
+    out.clearRetainingCapacity();
+    try out.appendSlice(testing.allocator, out1.items);
     var before: [marker_file_max]u8 = undefined;
     const mb = try testing.allocator.dupe(u8, try markerBytes(dd, &before));
     defer testing.allocator.free(mb);
@@ -1871,11 +2087,11 @@ test "h2-c4: COMMIT slots live in separate 4 KiB blocks; the older 64-byte layou
     {
         var j = try Journal.open(testing.allocator, testing.io, dd, .{});
         defer j.close();
-        // Fresh: one slot (counter 1, slot 1) and an untouched slot 0.
+        // Fresh (b3): both slots written (counters 1 and 2), zeros between.
         try testing.expectEqual(@as(u64, marker_file_max), try fileLen(mpath));
         const st = try diskMarkerState(dd);
         try testing.expect(st.certain);
-        try testing.expectEqual(@as(u64, 1), st.boundary.?.ctr);
+        try testing.expectEqual(@as(u64, 2), st.boundary.?.ctr);
         _ = try j.appendDurable(.event, "x");
         var b: [marker_file_max]u8 = undefined;
         const bytes = try markerBytes(dd, &b);
