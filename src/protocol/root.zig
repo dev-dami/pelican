@@ -485,13 +485,21 @@ pub fn getStrArray(arena: std.mem.Allocator, obj: ?std.json.Value, key: []const 
 
 pub const ParamKind = enum { string, uint, boolean, str_array };
 
-const ParamRule = struct { method: ?Method, key: []const u8, kind: ParamKind };
+const ParamRule = struct { method: Method, key: []const u8, kind: ParamKind };
 
-/// Optional params with a fixed type. A present field of the wrong type
+/// The typed params each method reads. A present field of the wrong type
 /// (or a negative integer) is refused, never read as "absent": a malformed
-/// await.timeout_ms must not become an indefinite wait. null method = any.
+/// await.timeout_ms must not become an indefinite wait. JSON null is
+/// absent; fields a method does not read are ignored.
 const param_rules = [_]ParamRule{
-    .{ .method = null, .key = "name", .kind = .string },
+    .{ .method = .spawn, .key = "name", .kind = .string },
+    .{ .method = .exec, .key = "name", .kind = .string },
+    .{ .method = .read, .key = "name", .kind = .string },
+    .{ .method = .write, .key = "name", .kind = .string },
+    .{ .method = .checkpoint, .key = "name", .kind = .string },
+    .{ .method = .hibernate, .key = "name", .kind = .string },
+    .{ .method = .@"resume", .key = "name", .kind = .string },
+    .{ .method = .destroy, .key = "name", .kind = .string },
     .{ .method = .hello, .key = "version", .kind = .uint },
     .{ .method = .spawn, .key = "image", .kind = .string },
     .{ .method = .spawn, .key = "memory_max", .kind = .uint },
@@ -529,9 +537,9 @@ pub fn checkParams(arena: std.mem.Allocator, method: Method, params: ?std.json.V
     const p = params orelse return null;
     if (p != .object) return "params must be an object";
     for (param_rules) |r| {
-        if (r.method) |m| if (m != method) continue;
+        if (r.method != method) continue;
         const v = p.object.get(r.key) orelse continue;
-        if (kindOk(v, r.kind)) continue;
+        if (v == .null or kindOk(v, r.kind)) continue;
         const want = switch (r.kind) {
             .string => "a string",
             .uint => "a non-negative integer",
@@ -815,8 +823,14 @@ test "checkParams refuses wrong-type and negative optional fields" {
     try testing.expect((try checkParams(a, .spawn, try P.of(a, "{\"argv\":[\"a\",1]}"))) != null);
     try testing.expect((try checkParams(a, .spawn, try P.of(a, "{\"name\":7}"))) != null);
     try testing.expect((try checkParams(a, .read, try P.of(a, "{\"offset\":-4}"))) != null);
-    // Another method's field is not checked.
+    // Another method's field is not checked; neither is a field this
+    // method does not read (name on ping).
     try testing.expect((try checkParams(a, .ping, try P.of(a, "{\"count\":\"x\"}"))) == null);
+    try testing.expect((try checkParams(a, .ping, try P.of(a, "{\"name\":7}"))) == null);
+    try testing.expect((try checkParams(a, .status, try P.of(a, "{\"name\":[1]}"))) == null);
+    // null is absent.
+    try testing.expect((try checkParams(a, .spawn, try P.of(a, "{\"name\":\"w\",\"image\":null,\"memory_max\":null,\"argv\":null}"))) == null);
+    try testing.expect((try checkParams(a, .await, try P.of(a, "{\"topic\":\"t\",\"timeout_ms\":null}"))) == null);
 }
 
 test "line buffer frames lines and enforces max line" {
