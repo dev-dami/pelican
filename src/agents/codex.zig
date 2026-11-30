@@ -1,11 +1,15 @@
 //! Codex (`codex-cli` 0.171) headless turn: `codex exec --json`, resumed with
 //! `codex exec resume --json <id>`.
 //!
-//! Sandbox: the instance is already sandboxed (namespaces, Landlock, seccomp),
-//! and codex's own Linux sandbox would nest inside it. Every turn passes
-//! `--dangerously-bypass-approvals-and-sandbox` (on both `exec` and
-//! `exec resume`; `-s/--sandbox` exists on `exec` only), so nothing waits for
-//! an approval. `--skip-git-repo-check` lets a workspace that is not a git repo run.
+//! Sandbox: with `TurnSpec.sandboxed` (instance on the full or light rung:
+//! namespaces, Landlock, seccomp) codex's own Linux sandbox would only nest
+//! inside the instance's, so the turn passes
+//! `--dangerously-bypass-approvals-and-sandbox`. Without it (default; the
+//! `limits_only` rung is no boundary) codex keeps its own sandbox:
+//! `-c sandbox_mode="workspace-write" -c approval_policy="never"`. Both forms
+//! work on `exec` and `exec resume` (`-s/--sandbox` exists on `exec` only).
+//! Nothing ever waits for an approval. `--skip-git-repo-check` lets a
+//! workspace that is not a git repo run.
 const std = @import("std");
 const root = @import("root.zig");
 const json = root.json;
@@ -22,11 +26,17 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, bin: []const u8) error{Ou
     errdefer out.deinit(a);
     try out.appendSlice(a, &.{ bin, "exec" });
     if (spec.session != null) try out.append(a, "resume");
-    try out.appendSlice(a, &.{ "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check" });
+    try out.append(a, "--json");
+    if (spec.sandboxed) {
+        try out.append(a, "--dangerously-bypass-approvals-and-sandbox");
+    } else {
+        try out.appendSlice(a, &.{ "-c", "sandbox_mode=\"workspace-write\"", "-c", "approval_policy=\"never\"" });
+    }
+    try out.append(a, "--skip-git-repo-check");
     if (spec.model) |m| try out.appendSlice(a, &.{ "-m", m });
     try out.appendSlice(a, spec.extra_args);
     if (spec.session) |id| try out.append(a, id);
-    try out.appendSlice(a, &.{ "--", spec.prompt });
+    try out.appendSlice(a, &.{ "--", root.argPrompt(spec.prompt) });
     return out.toOwnedSlice(a);
 }
 
@@ -42,7 +52,7 @@ pub fn env(a: std.mem.Allocator, spec: root.TurnSpec, home: []const u8, creds: r
     });
     switch (creds) {
         .none, .codex_auth_json => {},
-        .api_key => |k| try out.append(a, .{ .name = "OPENAI_API_KEY", .value = k }),
+        .api_key => |k| try out.append(a, .{ .name = "OPENAI_API_KEY", .value = k, .secret = true }),
         .oauth_token => return error.CredsMismatch,
     }
     return out.toOwnedSlice(a);

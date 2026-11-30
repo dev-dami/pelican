@@ -72,7 +72,14 @@ run_leg() {
   timeout 90 $R $T/probe codex $cx $d/hx http://127.0.0.1:$PORT/v1 "-continue" "$tid" >$d/x2 2>$d/x2.err
   check "$L codex: resume keeps the thread" "grep -q '^EV session $tid' $d/x2 && grep -q '^EV result ok=true' $d/x2"
   check "$L codex: plugins off (no marketplace clone)" "[[ ! -e $d/hx/.codex/.tmp/plugins ]] && grep -q '^plugins = false' $d/hx/.codex/config.toml"
-  for f in c1 c2 x1 x2; do grep -q 'result ok=true' $d/$f || { echo "# $L $f:"; sed 's/^/#   /' $d/$f $d/$f.err | tail -15; }; done
+  # Not sandboxed (limits_only rung): codex's own workspace-write sandbox, first turn + resume.
+  PROBE_SANDBOXED=0 timeout 90 $R $T/probe codex $cx $d/hx http://127.0.0.1:$PORT/v1 "look around" >$d/x3 2>$d/x3.err
+  local tid3; tid3=$(awk '/^EV session/{print $3; exit}' $d/x3)
+  check "$L codex own sandbox: argv has workspace-write, no bypass" "grep -q 'ARG sandbox_mode=\"workspace-write\"' $d/x3 && ! grep -q 'dangerously' $d/x3"
+  check "$L codex own sandbox: result ok" "grep -q '^EV result ok=true' $d/x3"
+  PROBE_SANDBOXED=0 timeout 90 $R $T/probe codex $cx $d/hx http://127.0.0.1:$PORT/v1 "-" "$tid3" >$d/x4 2>$d/x4.err
+  check "$L codex own sandbox: resume with prompt '-' does not wait on stdin" "grep -q '^EV session $tid3' $d/x4 && grep -q '^EV result ok=true' $d/x4 && grep -q '^ARG  -\$' $d/x4"
+  for f in c1 c2 x1 x2 x3 x4; do grep -q 'result ok=true' $d/$f || { echo "# $L $f:"; sed 's/^/#   /' $d/$f $d/$f.err | tail -15; }; done
 }
 
 run_leg root "" "$CL" "$CX" "$T/root"

@@ -26,8 +26,16 @@ pub const Kind = enum {
 /// One headless turn.
 pub const TurnSpec = struct {
     kind: Kind,
-    /// The user message. Passed after `--`, so it may start with `-`.
+    /// The user message. Passed after `--`, so it may start with `-`. A prompt of
+    /// exactly "-" is sent as " -": codex reads its prompt from stdin for "-",
+    /// even after `--`.
     prompt: []const u8,
+    /// True only when the instance runs on the `full` or `light` isolation rung.
+    /// Codex then skips its own sandbox (`--dangerously-bypass-approvals-and-sandbox`);
+    /// false (default, and required on `limits_only`) keeps codex's own
+    /// `workspace-write` sandbox with approvals `never`. Claude: no effect
+    /// (always `dontAsk` + allowlist).
+    sandboxed: bool = false,
     /// Session id from a previous turn's `.session` event; null starts a new session.
     session: ?[]const u8 = null,
     /// Model name or alias; null keeps the CLI default.
@@ -41,11 +49,19 @@ pub const TurnSpec = struct {
     /// Codex prints whole messages only: ignored.
     partial: bool = false,
     /// API base URL override (proxy, tests). Claude: ANTHROPIC_BASE_URL. Codex: a
-    /// custom model provider in config.toml.
+    /// custom model provider in config.toml. The CLI sends the API key to this
+    /// URL: trusted operator config only, never from an instance or a user message.
     base_url: ?[]const u8 = null,
-    /// Appended before `--` and the prompt, verbatim.
+    /// Appended before `--` and the prompt, verbatim. Trusted operator config only
+    /// (it can change permissions). Flags that disable session persistence
+    /// (`--ephemeral`, `--no-session-persistence`) break resume: InvalidSpec.
     extra_args: []const []const u8 = &.{},
 };
+
+/// The prompt as passed on argv (see `TurnSpec.prompt`).
+pub fn argPrompt(prompt: []const u8) []const u8 {
+    return if (std.mem.eql(u8, prompt, "-")) " -" else prompt;
+}
 
 /// Where the turn runs. `home` is the agent's HOME (inside the instance).
 pub const Paths = struct {
@@ -65,7 +81,12 @@ pub const Creds = union(enum) {
     codex_auth_json: []const u8,
 };
 
-pub const EnvVar = struct { name: []const u8, value: []const u8 };
+pub const EnvVar = struct {
+    name: []const u8,
+    value: []const u8,
+    /// Holds a credential: redact in logs, errors and `ps`-like views.
+    secret: bool = false,
+};
 
 /// A file to write under the agent's home before the turn.
 pub const File = struct {
@@ -131,7 +152,12 @@ fn validate(spec: TurnSpec) Error!void {
     if (spec.prompt.len == 0) return error.InvalidSpec;
     const singles = [_]?[]const u8{ spec.prompt, spec.session, spec.model, spec.base_url };
     for (singles) |o| if (o) |s| if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidSpec;
-    for (spec.extra_args) |s| if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidSpec;
+    for (spec.extra_args) |s| {
+        if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidSpec;
+        for ([_][]const u8{ "--ephemeral", "--no-session-persistence" }) |bad| {
+            if (std.mem.eql(u8, s, bad) or (std.mem.startsWith(u8, s, bad) and s[bad.len] == '=')) return error.InvalidSpec;
+        }
+    }
     if (spec.allowed_tools) |ts| for (ts) |s| if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidSpec;
     if (spec.session) |s| if (s.len == 0 or s[0] == '-') return error.InvalidSpec;
 }
@@ -301,8 +327,32 @@ pub const json = struct {
             else => null,
         };
     }
+    /// Deepest nesting `stringify` re-serialises. std.json.Stringify asserts
+    /// depth <= 256 (a panic), while the parser accepts any depth.
+    pub const max_depth = 64;
+    pub const too_deep = "{\"pelican_truncated\":\"nested deeper than 64 levels\"}";
+
+    /// Re-serialises `v`, or returns `too_deep` past `max_depth` levels.
     pub fn stringify(a: std.mem.Allocator, v: std.json.Value) error{OutOfMemory}![]const u8 {
+        if (deeper(v, max_depth)) return too_deep;
         return std.json.Stringify.valueAlloc(a, v, .{});
+    }
+
+    /// True when `v` nests more than `budget` containers. Recursion stops at
+    /// `budget` frames, so it is bounded however deep `v` is.
+    fn deeper(v: std.json.Value, budget: usize) bool {
+        switch (v) {
+            .array => |items| {
+                if (budget == 0) return true;
+                for (items.items) |c| if (deeper(c, budget - 1)) return true;
+            },
+            .object => |o| {
+                if (budget == 0) return true;
+                for (o.values()) |c| if (deeper(c, budget - 1)) return true;
+            },
+            else => {},
+        }
+        return false;
     }
 };
 

@@ -335,12 +335,17 @@ binding cost). The daemon wiring is card a2-turn.
 | --- | --- |
 | `plan(a, spec, paths, creds)` | `{ argv, env, files }` below, in one call |
 | `argv(a, spec, paths)` | argv for one turn; `argv[0] = paths.bin` |
-| `env(a, spec, paths, creds)` | env without PATH (HOME, CLI config dir, quiet flags, credential) |
+| `env(a, spec, paths, creds)` | env without PATH (HOME, CLI config dir, quiet flags, credential); credential vars have `secret = true`: redact them |
 | `homeFiles(a, spec, creds)` | files to write under the agent's home before the turn (`secret` ones 0600) |
 | `Parser.init(gpa, kind, max_line)` / `feed(bytes, sink)` / `finish(sink)` | incremental stdout parser; `sink.event(Event)` per event |
 
-`TurnSpec { kind: claude|codex, prompt, session: ?id (resume), model, allowed_tools,
-max_turns, partial, base_url, extra_args }`. `Creds = none | api_key |
+`TurnSpec { kind: claude|codex, prompt, sandboxed, session: ?id (resume), model,
+allowed_tools, max_turns, partial, base_url, extra_args }`. **a2-turn passes
+`sandboxed = true` only for the `full` and `light` rungs**; on `limits_only`
+(not a boundary) it stays false and codex keeps its own sandbox. `base_url`
+and `extra_args` are trusted operator config only: the CLI sends the API key
+to `base_url`, and `extra_args` can change permissions; `--ephemeral` and
+`--no-session-persistence` are refused (they break resume). `Creds = none | api_key |
 oauth_token (claude) | codex_auth_json (codex)`; a credential that does not
 fit the CLI is `error.CredsMismatch`. Everything returned is borrowed from
 the inputs or allocated in `a` (use an arena per turn). Spawn with cwd = the
@@ -348,16 +353,17 @@ workspace and stdin = /dev/null (codex otherwise waits on stdin).
 
 | | Claude Code 2.1.x | Codex 0.171 |
 | --- | --- | --- |
-| first turn | `claude -p --output-format stream-json --verbose [--include-partial-messages] --permission-mode dontAsk --allowedTools <list> [--model m] [--max-turns n] -- <prompt>` | `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check [-m m] -- <prompt>` |
+| first turn | `claude -p --output-format stream-json --verbose [--include-partial-messages] --permission-mode dontAsk --allowedTools <list> [--model m] [--max-turns n] -- <prompt>` | `codex exec --json <sandbox> --skip-git-repo-check [-m m] -- <prompt>`; `<sandbox>` = `--dangerously-bypass-approvals-and-sandbox` when `sandboxed`, else `-c sandbox_mode="workspace-write" -c approval_policy="never"` |
 | resume | same plus `--resume <session_id>` | `codex exec resume --json ... <thread_id> -- <prompt>` |
 | session id from | `system/init` event `session_id` | `thread.started` event `thread_id` |
-| permissions | `dontAsk` + explicit allowlist (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`). Claude refuses `--dangerously-skip-permissions`/`bypassPermissions` as root, and instances run as root or the sandbox uid, so neither is used. | Codex's own sandbox would nest inside the instance's: bypassed; the instance sandbox is the boundary. `exec resume` has no `-s`. |
+| permissions | `dontAsk` + explicit allowlist (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`). Claude refuses `--dangerously-skip-permissions`/`bypassPermissions` as root, and instances run as root or the sandbox uid, so neither is used. | `sandboxed` (full/light rung): codex's own sandbox would only nest inside the instance's, so it is bypassed. Otherwise codex's `workspace-write` sandbox with approvals `never`, set with `-c` because `exec resume` has no `-s`. Nothing waits for an approval either way. |
 | home files | `.claude/settings.json`: `cleanupPeriodDays: 3650` (default 30-day cleanup would break resume for idle agents) + quiet env | `.codex/config.toml`: `[features] plugins = false, apps = false` (else a ~105 MB plugin clone per home), `check_for_update_on_startup = false`, and with an API key or base URL a `pelican` provider (`env_key = OPENAI_API_KEY`, `wire_api = "responses"`); `.codex/auth.json` for a ChatGPT login |
 | env | `CLAUDE_CONFIG_DIR=$HOME/.claude`, `DISABLE_AUTOUPDATER`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | `CODEX_HOME=$HOME/.codex`, `OPENAI_API_KEY` |
 | ignored fields | — | `allowed_tools`, `max_turns`, `partial` (no such flags) |
 
 The prompt always follows `--`, so a prompt starting with `-` is not a flag; a
-session id may not start with `-` or hold NUL (`error.InvalidSpec`).
+prompt of exactly `-` is sent as ` -` (codex reads stdin for `-` even after
+`--`). A session id may not start with `-` or hold NUL (`error.InvalidSpec`).
 
 **Events** (slices valid only inside the callback): `session`, `text_delta`
 (claude partial), `text` (whole assistant block / codex agent message),
@@ -365,7 +371,9 @@ session id may not start with `-` or hold NUL (`error.InvalidSpec`).
 {input, output, cache_read, cache_write tokens, cost_usd (claude only)}`,
 `result {ok, message}` (end of turn; a process that exits without one failed),
 `notice` (retries, codex `error` lines), `unknown` (raw line: malformed JSON or
-an unmapped type), `overlong` (bytes dropped). Memory is bounded: one line
+an unmapped type), `overlong` (bytes dropped). Tool inputs/outputs that are
+JSON values are re-serialised only up to 64 levels deep; deeper ones become
+`{"pelican_truncated":...}` (std.json.Stringify panics past 256). Memory is bounded: one line
 buffer (`default_max_line` 256 KiB) plus a per-line arena retained up to
 1 MiB; longer lines are skipped to the newline. Retries are the CLI's own
 (claude retries an auth failure 10 times with backoff), so the daemon needs a

@@ -105,7 +105,7 @@ test "codex argv: exec and exec resume" {
     const paths: agents.Paths = .{ .bin = "/opt/codex", .home = "/home/agent" };
     try expectArgv(&.{
         "/opt/codex", "exec", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "--", "look around",
-    }, try agents.argv(a, .{ .kind = .codex, .prompt = "look around", .max_turns = 3, .allowed_tools = &.{"Bash"} }, paths));
+    }, try agents.argv(a, .{ .kind = .codex, .prompt = "look around", .sandboxed = true, .max_turns = 3, .allowed_tools = &.{"Bash"} }, paths));
     try expectArgv(&.{
         "/opt/codex",   "exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check",
         "-m",           "gpt-5", "-c",    "x=1",    "01a22db4-bbd3-7e61-a243-337582b0bb19",          "--",
@@ -113,10 +113,125 @@ test "codex argv: exec and exec resume" {
     }, try agents.argv(a, .{
         .kind = .codex,
         .prompt = "-continue",
+        .sandboxed = true,
         .session = "01a22db4-bbd3-7e61-a243-337582b0bb19",
         .model = "gpt-5",
         .extra_args = &.{ "-c", "x=1" },
     }, paths));
+}
+
+test "codex argv: not sandboxed keeps codex's own sandbox, on exec and resume" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const paths: agents.Paths = .{ .bin = "/opt/codex", .home = "/h" };
+    try expectArgv(&.{
+        "/opt/codex", "exec", "--json", "-c", "sandbox_mode=\"workspace-write\"", "-c", "approval_policy=\"never\"", "--skip-git-repo-check", "--", "hi",
+    }, try agents.argv(a, .{ .kind = .codex, .prompt = "hi" }, paths));
+    const r = try agents.argv(a, .{ .kind = .codex, .prompt = "hi", .session = "abc" }, paths);
+    try t.expectEqualStrings("resume", r[2]);
+    for (r) |s| try t.expect(std.mem.indexOf(u8, s, "dangerously") == null);
+    try t.expectEqualStrings("sandbox_mode=\"workspace-write\"", r[5]);
+}
+
+test "a prompt of exactly '-' is never read from stdin" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]agents.Kind{ .claude, .codex }) |k| {
+        for ([_]?[]const u8{ null, "abc" }) |sess| {
+            const v = try agents.argv(a, .{ .kind = k, .prompt = "-", .session = sess }, .{ .bin = "b", .home = "/h" });
+            try t.expectEqualStrings("--", v[v.len - 2]);
+            try t.expectEqualStrings(" -", v[v.len - 1]);
+            for (v) |s| try t.expect(!std.mem.eql(u8, s, "-"));
+        }
+        const w = try agents.argv(a, .{ .kind = k, .prompt = "--" }, .{ .bin = "b", .home = "/h" });
+        try t.expectEqualStrings("--", w[w.len - 1]); // only the lone "-" is special
+    }
+}
+
+test "extra_args may not disable session persistence" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: agents.Paths = .{ .bin = "b", .home = "/h" };
+    for ([_][]const u8{ "--ephemeral", "--no-session-persistence", "--ephemeral=true" }) |bad| {
+        try t.expectError(error.InvalidSpec, agents.argv(a, .{ .kind = .codex, .prompt = "x", .extra_args = &.{bad} }, p));
+        try t.expectError(error.InvalidSpec, agents.argv(a, .{ .kind = .claude, .prompt = "x", .extra_args = &.{ "--effort", bad } }, p));
+    }
+    _ = try agents.argv(a, .{ .kind = .codex, .prompt = "x", .extra_args = &.{"--ephemeralx"} }, p);
+}
+
+test "credential env vars are marked secret, others are not" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: agents.Paths = .{ .bin = "b", .home = "/h" };
+    const cases = [_]struct { k: agents.Kind, c: agents.Creds, name: []const u8 }{
+        .{ .k = .claude, .c = .{ .api_key = "s1" }, .name = "ANTHROPIC_API_KEY" },
+        .{ .k = .claude, .c = .{ .oauth_token = "s2" }, .name = "CLAUDE_CODE_OAUTH_TOKEN" },
+        .{ .k = .codex, .c = .{ .api_key = "s3" }, .name = "OPENAI_API_KEY" },
+    };
+    for (cases) |cs| {
+        const vars = try agents.env(a, .{ .kind = cs.k, .prompt = "x", .base_url = "http://u" }, p, cs.c);
+        var found = false;
+        for (vars) |v| {
+            if (std.mem.eql(u8, v.name, cs.name)) {
+                found = true;
+                try t.expect(v.secret);
+            } else try t.expect(!v.secret);
+        }
+        try t.expect(found);
+    }
+}
+
+fn nested(a: std.mem.Allocator, depth: usize) ![]const u8 {
+    var s: std.ArrayList(u8) = .empty;
+    for (0..depth) |_| try s.appendSlice(a, "{\"a\":");
+    try s.append(a, '1');
+    for (0..depth) |_| try s.append(a, '}');
+    return s.items;
+}
+
+test "deeply nested tool input is truncated, never re-serialised past the limit" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ 63, 300, 10_000 }) |depth| {
+        const deep = try nested(a, depth);
+        // claude: tool_use input, and a tool_result whose content is an object.
+        const cl = try std.fmt.allocPrint(a,
+            \\{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Bash","input":{s}}}]}}}}
+            \\{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"t1","content":{s}}}]}}}}
+            \\
+        , .{ deep, deep });
+        var r = try parseAll(.claude, cl, 977, agents.default_max_line);
+        defer r.deinit();
+        try t.expectEqual(@as(usize, 2), r.lines.items.len);
+        if (depth > agents.json.max_depth) {
+            try t.expectEqualStrings("tool_use t1 Bash " ++ agents.json.too_deep, r.lines.items[0]);
+            try t.expectEqualStrings(std.fmt.comptimePrint("tool_result t1 err=false {d}B", .{agents.json.too_deep.len}), r.lines.items[1]);
+        } else {
+            try t.expect(std.mem.endsWith(u8, r.lines.items[0], deep));
+        }
+        // codex: a non-command item is re-serialised on start and on completion.
+        const cx = try std.fmt.allocPrint(a,
+            \\{{"type":"item.started","item":{{"id":"i1","type":"mcp_tool_call","arguments":{s}}}}}
+            \\{{"type":"item.completed","item":{{"id":"i1","type":"mcp_tool_call","result":{s},"status":"completed"}}}}
+            \\
+        , .{ deep, deep });
+        var x = try parseAll(.codex, cx, 977, agents.default_max_line);
+        defer x.deinit();
+        try t.expectEqual(@as(usize, 2), x.lines.items.len);
+        if (depth > agents.json.max_depth) {
+            try t.expectEqualStrings("tool_use i1 mcp_tool_call " ++ agents.json.too_deep, x.lines.items[0]);
+            try t.expectEqualStrings(std.fmt.comptimePrint("tool_result i1 err=false {d}B", .{agents.json.too_deep.len}), x.lines.items[1]);
+        }
+    }
+    // Deep arrays too, through the shared helper.
+    const arr = "[" ** 300 ++ "]" ** 300;
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, arr, .{});
+    try t.expectEqualStrings(agents.json.too_deep, try agents.json.stringify(a, v));
 }
 
 test "argv rejects bad specs" {

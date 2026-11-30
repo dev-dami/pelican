@@ -41,6 +41,8 @@ pub fn main(init: std.process.Init) !u8 {
         .prompt = args[5],
         .session = if (args.len > 6) args[6] else null,
         .base_url = args[4],
+        // PROBE_SANDBOXED=0 keeps codex's own sandbox (the limits_only case).
+        .sandboxed = !std.mem.eql(u8, init.environ_map.get("PROBE_SANDBOXED") orelse "1", "0"),
         .max_turns = 4,
         .partial = true,
     };

@@ -32,7 +32,7 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, bin: []const u8) error{Ou
     if (spec.model) |m| try out.appendSlice(a, &.{ "--model", m });
     if (spec.max_turns) |n| try out.appendSlice(a, &.{ "--max-turns", try std.fmt.allocPrint(a, "{d}", .{n}) });
     try out.appendSlice(a, spec.extra_args);
-    try out.appendSlice(a, &.{ "--", spec.prompt });
+    try out.appendSlice(a, &.{ "--", root.argPrompt(spec.prompt) });
     return out.toOwnedSlice(a);
 }
 
@@ -57,8 +57,8 @@ pub fn env(a: std.mem.Allocator, spec: root.TurnSpec, home: []const u8, creds: r
     if (spec.base_url) |u| try out.append(a, .{ .name = "ANTHROPIC_BASE_URL", .value = u });
     switch (creds) {
         .none => {},
-        .api_key => |k| try out.append(a, .{ .name = "ANTHROPIC_API_KEY", .value = k }),
-        .oauth_token => |t| try out.append(a, .{ .name = "CLAUDE_CODE_OAUTH_TOKEN", .value = t }),
+        .api_key => |k| try out.append(a, .{ .name = "ANTHROPIC_API_KEY", .value = k, .secret = true }),
+        .oauth_token => |t| try out.append(a, .{ .name = "CLAUDE_CODE_OAUTH_TOKEN", .value = t, .secret = true }),
         .codex_auth_json => return error.CredsMismatch,
     }
     return out.toOwnedSlice(a);
