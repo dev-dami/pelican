@@ -256,7 +256,8 @@ step_restart() {
   out="$(P resume r2 2>&1)"
   if [[ "$out" == *"r2 active"* ]]; then ok "restart: r2 resumes after the startup reclaim"; else notok "restart: resume r2 after startup reclaim"; diag "$out"; fi
   dstop
-  if [[ ! -d "$cg/runtime" ]]; then ok "restart: no empty runtime cgroup after a clean stop"; else notok "restart: runtime cgroup left after a clean stop"; fi
+  # runtime/ is kept on a clean stop (it carries the single-writer lock); it must be empty.
+  if [[ ! -d "$cg/runtime" || -z "$(tr -d '[:space:]' <"$cg/runtime/cgroup.procs" 2>/dev/null)" ]]; then ok "restart: runtime cgroup empty after a clean stop"; else notok "restart: processes left in runtime cgroup after a clean stop"; fi
 }
 
 for s in "${steps[@]}"; do

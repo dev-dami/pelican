@@ -2329,10 +2329,11 @@ pub const Modules = struct {
         self.leaveRuntime();
     }
 
-    /// Clean stop: move back to the cgroup we started in and remove the
-    /// then-empty runtime/ (it stayed behind empty before). Best effort:
-    /// if the origin refuses us (e.g. it has controllers enabled for
-    /// children), runtime/ stays and the next start reuses it.
+    /// Clean stop: move back to the cgroup we started in. runtime/ is kept:
+    /// the tree's single-writer flock lives on its inode, and removing it
+    /// while the lock is still held would let a second daemon recreate
+    /// runtime/ and take a fresh lock before this one releases (codex r121).
+    /// The next start reuses it.
     fn leaveRuntime(self: *Modules) void {
         const t = self.tree orelse return;
         if (self.origin_cg < 0) return;
@@ -2342,8 +2343,8 @@ pub const Modules = struct {
         }
         var b: [16]u8 = undefined;
         const pid = std.fmt.bufPrint(&b, "{d}", .{linux.getpid()}) catch return;
+        _ = t;
         cgroup.fs.write(self.origin_cg, "cgroup.procs", pid) catch return;
-        cgroup.fs.rmdirAt(t.base.fd, "runtime") catch {};
     }
 };
 
