@@ -292,7 +292,10 @@ Auto K starts from the density spike's numbers (ADR 0001) and learns each
 finished turn's CPU time, memory peak and length from its cgroup. The CPU
 budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
 online CPUs; memory is `host.memory` minus the daemon, and each turn's
-estimate must also fit under the high watermark. All keys apply live
+estimate must also fit under the high watermark and in the pelican cgroup's
+real headroom (`memory.max - memory.current`, its parents included), the
+first turn too. Only successful turns teach it, and one odd turn moves the
+estimates by at most 1.41x. All keys apply live
 (`pelican config set governor.max_live_turns=8`). `pelican status` shows
 `turns: live L/K`, the queue, the learned numbers and the PSI gate.
 `pelican turn --detach` returns once the turn is queued or started; follow it

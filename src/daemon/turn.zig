@@ -767,6 +767,8 @@ pub const Turn = struct {
     session_len: usize = 0,
     /// Latest result only; message in gpa, at most max_event_str bytes.
     result: ?struct { ok: bool, message: []u8 } = null,
+    /// The turn ended with an ok result (admission learns only from these).
+    succeeded: bool = false,
     usage: ?agents.Usage = null,
     tools: u32 = 0,
     tail: [stderr_tail]u8 = undefined,
@@ -855,7 +857,7 @@ pub const Turn = struct {
             _ = t.m.turns.map.remove(t.name);
         };
         if (t.result) |r| t.m.gpa.free(r.message);
-        admission.finished(t.m, t.name, @intFromPtr(t), t.cg_fd, !t.detached);
+        admission.finished(t.m, t.name, @intFromPtr(t), t.cg_fd, t.succeeded and !t.detached);
         fsx.closeFd(t.pidfd);
         fsx.closeFd(t.cg_fd);
         t.parser.deinit();
@@ -1104,6 +1106,7 @@ pub const Turn = struct {
         if (t.usage) |u| if (usageObj(a, u)) |uo| o.put(a, "usage", uo.value()) catch {} else |_| {};
         if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
         m.say("turn on {s}: done ok={} in {d} ms", .{ t.name, r.ok, dur });
+        t.succeeded = r.ok and end.exited and end.exit_code == 0;
         return .{ .events = out.items, .result = .{ .ok = o.value() } };
     }
 };

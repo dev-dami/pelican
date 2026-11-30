@@ -12,7 +12,9 @@
 # `pelican status` shows live 2/2 and the queue; clients see `[queued]`.
 # Then: a queued client that disconnects never starts; --detach survives
 # its client; the queue bound refuses with limit_reached; a queue timeout
-# fails with a clear error; turn.queued / turn.started reach awaiters.
+# fails with a clear error; turn.queued / turn.started reach awaiters; a
+# queued turn whose instance is destroyed (and re-spawned) or hibernated is
+# dropped with an error and never runs.
 # Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-a2admit-<pid>
 # (root), users ptsb<pid> (sandbox) / pta2a<pid> (--rootless); removes
 # exactly those. No real API is called (fake keys, 127.0.0.1 only).
@@ -285,7 +287,32 @@ out="$(cat "$work/q1.out")"
 check "a turn queued past queue_timeout fails with a clear timeout error" has_all "rc=$rc $out" "^rc=[1-9]" "governor.queue_timeout" || diag "rc=$rc $out"
 wait "$b1" "$b2"
 
-for i in qa qb qc qd qe qf qg qh; do P destroy "$i" >/dev/null 2>&1; done
+# --- a queued turn belongs to its instance: destroy / hibernate drop it ------
+out="$(P config set governor.max_queued_turns=10 governor.queue_timeout=150s 2>&1)"; check "config set restores the queue" test $? -eq 0 || diag "$out"
+for i in qi qj; do P spawn "$i" --agent claude >/dev/null 2>&1 || notok "spawn $i"; done
+P turn qi "r1-$$" >/dev/null 2>&1 &
+r1=$!
+P turn qj "r2-$$" >/dev/null 2>&1 &
+r2=$!
+sleep 1.5
+P turn qa "replaced-$$" >"$work/repl.out" 2>&1 &
+rq=$!
+P await 'qb.turn.error' --timeout 60s --json >"$work/drop.jsonl" 2>&1 &
+dw=$!
+sleep 0.5
+out="$(P turn qb "dropped-$$" --detach 2>&1)"; check "a detached turn queues" grep -q "turn queued" <<<"$out" || diag "$out"
+sleep 0.5
+P destroy qa >/dev/null 2>&1; P spawn qa --agent claude >/dev/null 2>&1
+P hibernate qb >/dev/null 2>&1
+wait "$rq"; rc=$?
+out="$(cat "$work/repl.out")"
+check "destroy + same-name respawn fails the queued turn (never runs on the new one)" has_all "rc=$rc $out" "^rc=[1-9]" "destroyed" || diag "rc=$rc $out"
+wait "$dw"
+check "hibernate drops a detached queued turn with turn.error" has_all "$(cat "$work/drop.jsonl")" "qb.turn.error" "hibernated" || diag "$(cat "$work/drop.jsonl")"
+wait "$r1" "$r2"
+check "neither dropped turn reached the model" bash -c "! grep -qE 'replaced-$$|dropped-$$' '$reqlog'"
+
+for i in qa qb qc qd qe qf qg qh qi qj; do P destroy "$i" >/dev/null 2>&1; done
 sleep 0.3
 check "no agent process left in instance cgroups" test "$(live_now)" -eq 0
 if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(grep -av "^ " "$logf" | tail -40)"; fi

@@ -14,6 +14,9 @@ pub const Psi = struct { some: PsiLine = .{}, full: PsiLine = .{} };
 
 pub const ParseError = error{InvalidFormat};
 
+/// Strict: each "some"/"full" line needs avg10, and averages must be
+/// percentages (0..100). Anything else is InvalidFormat, which callers
+/// treat as unknown pressure, never as zero.
 pub fn psi(text: []const u8) ParseError!Psi {
     var out: Psi = .{};
     var seen_some = false;
@@ -25,6 +28,7 @@ pub fn psi(text: []const u8) ParseError!Psi {
             seen_some = true;
             break :blk &out.some;
         } else if (std.mem.eql(u8, kind, "full")) &out.full else continue;
+        var has_avg10 = false;
         while (it.next()) |kv| {
             const eq = std.mem.indexOfScalar(u8, kv, '=') orelse return error.InvalidFormat;
             const k = kv[0..eq];
@@ -33,9 +37,12 @@ pub fn psi(text: []const u8) ParseError!Psi {
                 dst.total_us = std.fmt.parseInt(u64, v, 10) catch return error.InvalidFormat;
             } else {
                 const f = std.fmt.parseFloat(f32, v) catch return error.InvalidFormat;
+                if (!(f >= 0 and f <= 100)) return error.InvalidFormat;
+                if (std.mem.eql(u8, k, "avg10")) has_avg10 = true;
                 if (std.mem.eql(u8, k, "avg10")) dst.avg10 = f else if (std.mem.eql(u8, k, "avg60")) dst.avg60 = f else if (std.mem.eql(u8, k, "avg300")) dst.avg300 = f;
             }
         }
+        if (!has_avg10) return error.InvalidFormat;
     }
     if (!seen_some) return error.InvalidFormat;
     return out;
@@ -87,6 +94,12 @@ test "psi rejects garbage" {
     try std.testing.expectError(error.InvalidFormat, psi(""));
     try std.testing.expectError(error.InvalidFormat, psi("some avg10=x total=1\n"));
     try std.testing.expectError(error.InvalidFormat, psi("some avg10\n"));
+    // a2-admit: no avg10, or averages outside 0..100 / not finite = unknown.
+    try std.testing.expectError(error.InvalidFormat, psi("some avg60=0.00 avg300=0.00 total=1\n"));
+    try std.testing.expectError(error.InvalidFormat, psi("some avg10=101.0 avg60=0 avg300=0 total=1\n"));
+    try std.testing.expectError(error.InvalidFormat, psi("some avg10=-1 avg60=0 avg300=0 total=1\n"));
+    try std.testing.expectError(error.InvalidFormat, psi("some avg10=nan avg60=0 avg300=0 total=1\n"));
+    try std.testing.expectError(error.InvalidFormat, psi("some avg10=1 avg60=0 avg300=0 total=1\nfull avg60=0 total=2\n"));
 }
 
 test "keyed finds exact key" {

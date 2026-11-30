@@ -76,6 +76,9 @@ pub const Learner = struct {
     turns: [2]u64 = .{ 0, 0 },
     /// Share of recent turns that were claude (EWMA 1/16), for the K mix.
     claude_share: f64 = 0.5,
+    /// Instances of the last 8 samples (ring; 0 = empty slot).
+    recent: [8]u64 = .{0} ** 8,
+    recent_at: usize = 0,
 
     pub const Sample = struct {
         kind: Kind,
@@ -88,24 +91,42 @@ pub const Learner = struct {
         /// uncontended length, else contention would lengthen turns, raise
         /// T_turn and so K, and feed itself.
         stall_ms: u64 = 0,
+        /// Instance identity (nonzero hash), for the per-instance cap.
+        inst: u64 = 0,
     };
 
-    /// Fold one finished turn in. Each value is clamped to a band around
-    /// its prior first (memory /4..x8, CPU 10 ms..10 min, wall 0.5 s..1 h).
+    /// Fold one successful finished turn in (the caller drops failed,
+    /// cancelled and timed-out turns). Robust by construction:
+    ///   - each value is clamped to a band around its prior (memory /4..x8,
+    ///     CPU 10 ms..10 min, wall 0.5 s..1 h),
+    ///   - then to /4..x4 of the current estimate,
+    ///   - then folded in as an EWMA of log values (weight 1/4), so one
+    ///     outlier moves an estimate by at most 4^(1/4) = 1.41x;
+    ///   - an instance that already gave some of the last 8 samples weighs
+    ///     1/(1 + those), so one busy instance cannot drag the estimates
+    ///     alone (inst 0 = anonymous, no cap).
     pub fn observe(l: *Learner, cfg: Config, s: Sample) void {
         const i = @intFromEnum(s.kind);
         const pm = cfg.prior(s.kind);
+        var same: u32 = 0;
+        if (s.inst != 0) for (l.recent) |r| {
+            same += @intFromBool(r == s.inst);
+        };
+        const w = 0.25 / @as(f64, @floatFromInt(1 + same));
         if (s.peak > 0) {
             const x = std.math.clamp(s.peak, @max(pm / 4, 4 * MiB), pm *| 8);
             const cur = if (l.m_live[i] == 0) pm else l.m_live[i];
-            // First sample: halfway from the prior; then EWMA 1/4.
-            l.m_live[i] = if (l.turns[i] == 0) avg(cur, x) else ewma(cur, x);
+            l.m_live[i] = logStep(cur, x, w);
         }
         const c = std.math.clamp(s.cpu_usec, 10_000, 600_000_000);
-        l.c_turn_us[i] = if (l.turns[i] == 0) avg(l.c_turn_us[i], c) else ewma(l.c_turn_us[i], c);
-        const w = std.math.clamp(s.wall_ms -| s.stall_ms, 500, 3_600_000);
-        l.t_turn_ms = ewma(l.t_turn_ms, w);
+        l.c_turn_us[i] = logStep(l.c_turn_us[i], c, w);
+        const wall = std.math.clamp(s.wall_ms -| s.stall_ms, 500, 3_600_000);
+        l.t_turn_ms = logStep(l.t_turn_ms, wall, w);
         l.turns[i] +|= 1;
+        if (s.inst != 0) {
+            l.recent[l.recent_at] = s.inst;
+            l.recent_at = (l.recent_at + 1) % l.recent.len;
+        }
         const one: f64 = if (s.kind == .claude) 1 else 0;
         l.claude_share += (one - l.claude_share) / 16;
     }
@@ -124,13 +145,13 @@ pub const Learner = struct {
     }
 };
 
-fn avg(a: u64, b: u64) u64 {
-    return a / 2 + b / 2;
-}
-
-fn ewma(cur: u64, x: u64) u64 {
-    if (x >= cur) return cur + (x - cur) / 4;
-    return cur - (cur - x) / 4;
+/// One EWMA step of weight `w` on log values, `x` first held to
+/// cur/4..cur*4.
+fn logStep(cur: u64, x: u64, w: f64) u64 {
+    const c: f64 = @floatFromInt(@max(cur, 1));
+    const xv = std.math.clamp(@as(f64, @floatFromInt(@max(x, 1))), c / 4, c * 4);
+    const v = @exp(@log(c) + w * (@log(xv) - @log(c)));
+    return @max(1, @as(u64, @intFromFloat(@min(v, 1.0e18))));
 }
 
 fn mix(share: f64, a: u64, b: u64) u64 {
@@ -147,6 +168,10 @@ pub const Inputs = struct {
     high: u64 = 0,
     /// memory.current of the Pelican parent cgroup; 0 = unknown.
     used: u64 = 0,
+    /// What the Pelican parent cgroup can still take before its memory.max
+    /// (min of memory.max - memory.current up its ancestors); maxInt =
+    /// no limit set or unknown.
+    headroom: u64 = std.math.maxInt(u64),
     /// Bytes live turns may still grow into (sum of m_live - current).
     outstanding: u64 = 0,
     /// CPU budget: min(host.cpu, cpu.max of the parent, online CPUs).
@@ -199,6 +224,9 @@ pub const Verdict = enum {
     memory_pressure,
     /// The memory reservation does not fit under the high watermark.
     memory,
+    /// Not even this turn's reservation fits the parent cgroup's headroom
+    /// (memory.max - memory.current); holds the first turn too.
+    headroom,
 
     pub fn text(v: Verdict) []const u8 {
         return switch (v) {
@@ -207,7 +235,14 @@ pub const Verdict = enum {
             .cpu_pressure => "held: cpu.pressure over cpu_pressure_max",
             .memory_pressure => "held: memory.pressure over memory_pressure_max",
             .memory => "held: memory reservation over the high watermark",
+            .headroom => "held: not enough memory headroom in the pelican cgroup (memory.max - memory.current) for this turn's reservation",
         };
+    }
+
+    /// Whether a refusal depends on the turn's kind (memory checks): another
+    /// instance's head may still fit.
+    pub fn kindBound(v: Verdict) bool {
+        return v == .memory or v == .headroom;
     }
 };
 
@@ -231,7 +266,10 @@ pub const Gate = struct {
     /// May one more turn of `kind` start now? Does not change state.
     pub fn decide(g: *const Gate, cfg: Config, l: *const Learner, lim: Limit, in: Inputs, kind: Kind) Verdict {
         if (in.live >= lim.k) return .full;
-        if (in.live == 0) return .admit; // progress guarantee
+        // The parent's real headroom binds every turn, the first included:
+        // a turn that cannot fit would only be OOM-killed.
+        if (@as(u128, in.outstanding) + l.mLive(cfg, kind) > in.headroom) return .headroom;
+        if (in.live == 0) return .admit; // progress guarantee (PSI only)
         if (g.cpu_held) return .cpu_pressure;
         if (g.mem_held) return .memory_pressure;
         if (in.used > 0 and in.high > 0) {
@@ -301,28 +339,39 @@ pub fn Queue(comptime T: type) type {
         /// Index of the next entry to start: the head of each instance's
         /// FIFO whose instance is not busy, round-robin by instance name
         /// after the last one dispatched. `busy(ctx, inst)`: a turn is
-        /// running on it. `seen` is scratch (cleared here).
+        /// running on it.
         pub fn pick(q: *const Self, arena: std.mem.Allocator, ctx: anytype, comptime busy: fn (@TypeOf(ctx), []const u8) bool) error{OutOfMemory}!?usize {
-            var heads: std.StringHashMapUnmanaged(void) = .empty;
-            defer heads.deinit(arena);
-            var best: ?usize = null;
-            var best_after = false;
+            const hs = try q.heads(arena, ctx, busy, 1);
+            return if (hs.len > 0) hs[0] else null;
+        }
+
+        /// Up to `max` candidate heads in dispatch order (`pick` first,
+        /// then the next instances round-robin): when the first does not
+        /// fit (a memory check that depends on its kind), the caller tries
+        /// the next, so one instance cannot block the others.
+        pub fn heads(q: *const Self, arena: std.mem.Allocator, ctx: anytype, comptime busy: fn (@TypeOf(ctx), []const u8) bool, max: usize) error{OutOfMemory}![]usize {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(arena);
+            var out: std.ArrayList(usize) = .empty;
             for (q.items.items, 0..) |e, i| {
-                const gop = try heads.getOrPut(arena, e.inst);
+                const gop = try seen.getOrPut(arena, e.inst);
                 if (gop.found_existing) continue; // not this instance's head
                 if (busy(ctx, e.inst)) continue;
-                const a = q.after(e.inst);
-                if (best) |b| {
-                    const bn = q.items.items[b].inst;
-                    // Names after the cursor come first, then the smallest.
-                    if (a != best_after) {
-                        if (!a) continue;
-                    } else if (std.mem.order(u8, e.inst, bn) != .lt) continue;
-                }
-                best = i;
-                best_after = a;
+                try out.append(arena, i);
             }
-            return best;
+            const Ctx = struct {
+                q: *const Self,
+                fn lt(c: @This(), a: usize, b: usize) bool {
+                    const an = c.q.items.items[a].inst;
+                    const bn = c.q.items.items[b].inst;
+                    const aa = c.q.after(an);
+                    // Names after the cursor first, then by name.
+                    if (aa != c.q.after(bn)) return aa;
+                    return std.mem.order(u8, an, bn) == .lt;
+                }
+            };
+            std.mem.sort(usize, out.items, Ctx{ .q = q }, Ctx.lt);
+            return out.items[0..@min(max, out.items.len)];
         }
 
         /// Remove the entry at `i` as dispatched: advances the cursor.
@@ -456,6 +505,50 @@ test "learning: clamped, smoothed, converges; K follows" {
     try testing.expect(l2.c_turn_us[1] >= 10_000);
 }
 
+test "gate: the first turn bypasses PSI, never the parent's memory headroom" {
+    const cfg: Config = .{};
+    const l: Learner = .{};
+    const lim = limit(.{ .max_live_turns = 4 }, &l, .{ .pool = 8 * GiB, .cpus = 4 });
+    var g: Gate = .{};
+    var in: Inputs = .{ .pool = 8 * GiB, .cpus = 4, .live = 0, .cpu_psi = 99, .mem_psi = 99 };
+    g.update(cfg, in);
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude)); // PSI bypassed
+    in.headroom = 100 * MiB; // claude needs 128 MiB, codex 40 MiB
+    try testing.expectEqual(Verdict.headroom, g.decide(cfg, &l, lim, in, .claude));
+    try testing.expect(Verdict.headroom.kindBound());
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex));
+    // With turns live, what they may still grow into counts too.
+    in.live = 1;
+    in.cpu_psi = 0;
+    in.mem_psi = 0;
+    g.update(cfg, in);
+    in.outstanding = 70 * MiB; // 70 + 40 > 100
+    try testing.expectEqual(Verdict.headroom, g.decide(cfg, &l, lim, in, .codex));
+    in.headroom = std.math.maxInt(u64); // unknown / no memory.max
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+}
+
+test "learning: a 600 CPU-s outlier moves K by a small factor; one instance's influence is capped" {
+    const cfg: Config = .{};
+    const in: Inputs = .{ .pool = 64 * GiB, .cpus = 2 };
+    var l: Learner = .{ .claude_share = 1 };
+    const k0 = limit(cfg, &l, in).k_cpu;
+    l.observe(cfg, .{ .kind = .claude, .cpu_usec = 600_000_000, .peak = 8 * GiB, .wall_ms = 14_000, .inst = 7 });
+    const k1 = limit(cfg, &l, in).k_cpu;
+    try testing.expect(k1 * 3 >= k0 * 2); // under 1.5x
+    try testing.expect(l.mLive(cfg, .claude) <= 128 * MiB * 3 / 2);
+    // Eight more from the same instance move far less than eight from
+    // eight different instances.
+    var one: Learner = .{ .claude_share = 1 };
+    var many: Learner = .{ .claude_share = 1 };
+    for (0..8) |j| {
+        one.observe(cfg, .{ .kind = .claude, .cpu_usec = 600_000_000, .peak = 0, .wall_ms = 14_000, .inst = 7 });
+        many.observe(cfg, .{ .kind = .claude, .cpu_usec = 600_000_000, .peak = 0, .wall_ms = 14_000, .inst = 100 + j });
+    }
+    try testing.expect(one.c_turn_us[0] * 2 < many.c_turn_us[0]);
+    try testing.expect(limit(cfg, &one, in).k_cpu * 4 >= k0); // within 4x after 8 outliers
+}
+
 fn notBusy(_: void, _: []const u8) bool {
     return false;
 }
@@ -518,4 +611,27 @@ test "queue: busy instance's later entries never jump its head; remove and expir
     try testing.expectEqual(@as(?u32, 2), q.position(t3));
     try testing.expectEqual(@as(?usize, 0), try q.pick(arena.allocator(), {}, notBusy));
     try testing.expect(q.remove(999) == null);
+}
+
+test "queue: heads lists every instance's head in round-robin order (no head-of-line blocking)" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var q: Queue(u8) = .{};
+    defer q.deinit(gpa);
+    _ = try q.push(gpa, 10, "big", 0, 0);
+    _ = try q.push(gpa, 10, "big", 1, 1);
+    _ = try q.push(gpa, 10, "a", 2, 2);
+    _ = try q.push(gpa, 10, "c", 3, 3);
+    const hs = try q.heads(arena.allocator(), {}, notBusy, 16);
+    // a, big, c by name (cursor empty); big's second entry is no head.
+    try testing.expectEqualSlices(usize, &.{ 2, 0, 3 }, hs);
+    // "big" does not fit: the caller dispatches the next head, "c" after
+    // "a" -> cursor at "c"; next round starts after it ("big" wraps last).
+    _ = q.take(2); // a
+    const hs2 = try q.heads(arena.allocator(), {}, notBusy, 16);
+    try testing.expectEqual(@as(usize, 0), hs2[0]); // "big" is after "a"
+    _ = q.take(2); // c (index shifted: big, big, c)
+    const hs3 = try q.heads(arena.allocator(), {}, notBusy, 2);
+    try testing.expectEqualSlices(usize, &.{0}, hs3);
 }

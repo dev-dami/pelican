@@ -1441,15 +1441,18 @@ pub const Modules = struct {
         var insts: std.ArrayList(governor.Instance) = .empty;
         for (ids) |id| {
             const meta = self.st.get(id) catch continue;
+            // An agent instance has processes only during a turn: then it
+            // is running (evicted last, never preempted with preemption
+            // off). Checked before the state: an agent-only instance stays
+            // `created` (no program ever ran), yet its turn's memory counts.
+            const in_turn = meta.state != .evicted and meta.state != .destroyed and self.turns.map.contains(id);
             const st: governor.State = switch (meta.state) {
                 .active, .idle => .idle,
                 .awaiting => .awaiting,
                 .evicted => .evicted,
-                .created, .destroyed => continue,
+                .created => if (in_turn) .running else continue,
+                .destroyed => continue,
             };
-            // An agent instance has processes only during a turn: then it
-            // is running (evicted last, never preempted with preemption off).
-            const in_turn = st != .evicted and self.turns.map.contains(id);
             if (st != .evicted and !self.running(id) and !in_turn) continue;
             var gi: governor.Instance = .{
                 .id = id,
@@ -2209,7 +2212,7 @@ pub const Modules = struct {
         return admission.slots(me(p), a, name);
     }
 
-    fn turnCheckVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) ?be.ErrorBody {
+    fn turnCheckVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
         return admission.check(me(p), a, name);
     }
 
@@ -4881,6 +4884,23 @@ test "i2: hibernate reports evicted only after the cgroup is removed; the old ge
     // A recreated cgroup is a new generation (its counter restarts).
     try m.trackGroup("w", try fakeGroup(a, root, "cg-w2", 0));
     try std.testing.expect(m.cg_info.get("w").?.gen > gen1);
+}
+
+test "a2-admit: an agent-only instance (still created) with a live turn is in the governor snapshot" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "ag" }) == .ok);
+    try std.testing.expectEqual(instance.State.created, (try m.st.get("ag")).state);
+    try std.testing.expect(findInstance(try m.snapshot(a, null), "ag") == null);
+    // A turn registered (never dereferenced by the snapshot).
+    try m.turns.map.put(m.gpa, "ag", @ptrFromInt(@alignOf(turn_mod.Turn)));
+    defer m.turns.map.clearAndFree(m.gpa);
+    const gi = findInstance(try m.snapshot(a, null), "ag") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(governor.State.running, gi.state);
 }
 
 test "i2: limits apply in list order; a failed decrease (max only too) holds increases and admits; repeated failure quarantines" {

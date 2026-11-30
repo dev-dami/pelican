@@ -126,6 +126,21 @@ pub const TurnSlots = struct {
     max_queued: u32 = 10_000,
     /// 0 = never.
     queue_timeout_ms: u64 = 0,
+    /// The refusal depends on this turn's kind (a memory check): another
+    /// instance's queued turn may still fit, so the server tries it.
+    kind_bound: bool = false,
+};
+
+/// Turn admission: a queued turn's instance check (Backend.turn_check).
+pub const TurnCheck = struct {
+    /// Why the turn cannot run (not an agent instance, hibernated, storage
+    /// stopped, gone); null = it may.
+    err: ?ErrorBody = null,
+    /// The instance's identity (created_ms): a queued turn runs only on
+    /// the instance it was queued for, never on a same-name replacement.
+    created_ms: i64 = 0,
+    /// governor.queue_timeout from the live config (null = unknown).
+    queue_timeout_ms: ?u64 = null,
 };
 
 /// How a turn's process ended, as the server saw it.
@@ -323,8 +338,9 @@ pub const Backend = struct {
         /// admission control (every turn starts at once).
         turn_slots: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) TurnSlots = null,
         /// Refusals known before queueing (not an agent instance,
-        /// hibernated, storage stopped); null = would be accepted.
-        turn_check: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) ?ErrorBody = null,
+        /// hibernated, storage stopped), plus the instance identity; asked
+        /// again for every queued turn before it starts.
+        turn_check: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) TurnCheck = null,
     };
 
     pub fn list(b: Backend, a: std.mem.Allocator) Outcome([]const InstanceRow) {
@@ -368,7 +384,7 @@ pub const Backend = struct {
         const f = b.vt.turn_slots orelse return null;
         return f(b.ptr, a, name);
     }
-    pub fn turnCheck(b: Backend, a: std.mem.Allocator, name: []const u8) ?ErrorBody {
+    pub fn turnCheck(b: Backend, a: std.mem.Allocator, name: []const u8) ?TurnCheck {
         const f = b.vt.turn_check orelse return null;
         return f(b.ptr, a, name);
     }

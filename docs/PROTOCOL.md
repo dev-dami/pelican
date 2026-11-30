@@ -341,9 +341,18 @@ accepted and queued: the client first gets an event
 the agent events below as usual. Both also go to matching `await`s. The
 queue is FIFO per instance and round-robin across instances. Closing the
 connection cancels a queued (or running) turn unless `detach`. A turn queued
-longer than `governor.queue_timeout` fails with `timeout`; a detached turn
-that fails or times out before starting sends `<instance>.turn.error`
-(`code`, `message`) instead.
+longer than `governor.queue_timeout` fails with `timeout`. A queued turn
+belongs to the instance it was queued for: if that instance is destroyed
+(even if a new one of the same name is spawned), hibernated or stopped for
+storage while the turn waits, the turn is dropped with an error
+(`invalid_state` / `limit_reached`) and never runs. A detached turn that
+fails, times out or is dropped before starting sends
+`<instance>.turn.error` (`code`, `message`) instead, to its owner's
+`await`s only. Turns are dispatched by the daemon loop after it has read
+its input, never while the request is being handled; a turn that starts at
+once gets no `queued` event. `why` may also say the pelican cgroup lacks
+the memory headroom (`memory.max - memory.current`) for even one turn: then
+the first turn waits too.
 
 Refusals: over its storage limit or host.storage (`limit_reached`, as for
 `exec`), not an agent instance or hibernated (`invalid_state`; resume it

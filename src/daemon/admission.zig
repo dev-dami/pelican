@@ -89,8 +89,9 @@ pub fn started(m: *Modules, name: []const u8, kind: agents.Kind, cg_fd: i32, tok
     gop.value_ptr.* = lv;
 }
 
-/// The turn `token` on `name` ended (or was stopped with its instance:
-/// learn = false, a partial turn teaches nothing). Reads its cgroup before
+/// The turn `token` on `name` ended. learn = it succeeded (a result
+/// event with ok); failed, cancelled, timed-out and stopped turns teach
+/// nothing. Reads its cgroup before
 /// the caller closes `cg_fd`.
 pub fn finished(m: *Modules, name: []const u8, token: usize, cg_fd: i32, learn: bool) void {
     const kv = m.adm.live.getEntry(name) orelse return;
@@ -113,6 +114,7 @@ pub fn finished(m: *Modules, name: []const u8, token: usize, cg_fd: i32, learn: 
         .peak = peak,
         .wall_ms = wall,
         .stall_ms = (s.cpu_pressure.full.total_us -| lv.stall0) / 1000,
+        .inst = std.hash.Wyhash.hash(0, name) | 1,
     });
 }
 
@@ -147,6 +149,33 @@ fn cpuBudget(m: *Modules) f64 {
     return @max(c, 0.01);
 }
 
+/// What the Pelican cgroup can still take: min(memory.max - memory.current)
+/// over it and its ancestors (a delegated parent's limit binds too);
+/// maxInt when no level sets a limit or none can be read.
+fn headroom(base_fd: i32) u64 {
+    var h: u64 = std.math.maxInt(u64);
+    var fd = base_fd;
+    var level: u32 = 0;
+    while (fd >= 0 and level < 32) : (level += 1) {
+        var b: [64]u8 = undefined;
+        const txt = cgroup.fs.read(fd, "memory.max", &b) catch break; // the root has none
+        if (cgroup.parse.maxOrNum(txt) catch null) |max| {
+            var cb: [64]u8 = undefined;
+            const cur = if (cgroup.fs.read(fd, "memory.current", &cb)) |ct|
+                std.fmt.parseInt(u64, std.mem.trim(u8, ct, " \n"), 10) catch max
+            else |_| max;
+            h = @min(h, max -| cur);
+        }
+        const r = linux.openat(fd, "..", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(r) != .SUCCESS) break;
+        const up: i32 = @intCast(r);
+        if (fd != base_fd) cgroup.fs.close(fd);
+        fd = up;
+    }
+    if (fd != base_fd) cgroup.fs.close(fd);
+    return h;
+}
+
 /// Measure now. PSI that cannot be read (cgroup tree present) is NaN,
 /// which the gate treats as pressure; with no cgroup tree there is no PSI
 /// source and the gate stays open.
@@ -157,6 +186,7 @@ pub fn inputs(m: *Modules) admit.Inputs {
         // The daemon's own share (runtime/) is not for turns.
         in.pool -|= cgroup.memoryCurrent(m.io, t.runtime) catch 0;
         in.used = cgroup.memoryCurrent(m.io, t.base) catch 0;
+        in.headroom = headroom(t.base.fd);
         const nan = std.math.nan(f32);
         in.cpu_psi = if (cgroup.readPsi(t.base, .cpu)) |p| p.some.avg10 else |_| nan;
         in.mem_psi = if (cgroup.readPsi(t.base, .memory)) |p| p.some.avg10 else |_| nan;
@@ -179,22 +209,26 @@ pub fn slots(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
     else
         .claude;
     const v = m.adm.gate.decide(cfg, &m.adm.learner, lim, in, kind);
-    return .{ .limit = lim.k, .live = in.live, .open = v == .admit, .why = v.text(), .max_queued = cfg.max_queued_turns, .queue_timeout_ms = cfg.queue_timeout_ms };
+    return .{ .limit = lim.k, .live = in.live, .open = v == .admit, .why = v.text(), .max_queued = cfg.max_queued_turns, .queue_timeout_ms = cfg.queue_timeout_ms, .kind_bound = v.kindBound() };
 }
 
-/// Refusals known before a turn is queued (Backend.turn_check). turn.start
-/// checks the same again when the turn is dispatched.
-pub fn check(m: *Modules, a: std.mem.Allocator, name: []const u8) ?protocol.ErrorBody {
-    const meta = m.st.get(name) catch |e| return switch (be.fromError(void, a, "instance", "lookup", e)) {
+/// Refusals known before a turn is queued, and the instance identity
+/// (Backend.turn_check). The server asks again before each queued turn
+/// starts; turn.start checks the same once more.
+pub fn check(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
+    const tmo = config(m).queue_timeout_ms;
+    const meta = m.st.get(name) catch |e| return .{ .queue_timeout_ms = tmo, .err = switch (be.fromError(void, a, "instance", "lookup", e)) {
         .fail => |f| f,
-        .ok => null,
-    };
+        .ok => .{ .code = protocol.code.not_found, .message = "instance not found" },
+    } };
+    var out: be.TurnCheck = .{ .created_ms = meta.created_ms, .queue_timeout_ms = tmo };
     if (turn_mod.readMeta(m, a, name) == null)
-        return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name}) catch "not an agent instance" };
-    if (meta.state == .evicted)
-        return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" };
-    if (m.storageRefusal(a, name, "turn")) |msg| return .{ .code = protocol.code.limit_reached, .message = msg };
-    return null;
+        out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name}) catch "not an agent instance" }
+    else if (meta.state == .evicted)
+        out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
+    else if (m.storageRefusal(a, name, "turn")) |msg|
+        out.err = .{ .code = protocol.code.limit_reached, .message = msg };
+    return out;
 }
 
 /// `pelican status` numbers.
