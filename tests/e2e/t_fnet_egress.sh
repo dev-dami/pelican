@@ -171,6 +171,7 @@ echo "b_loop $(v 127.0.0.1:$p1)"
 echo "b_meta $(v 169.254.169.254:80)"
 echo "b_name $(v example.invalid:443)"
 echo "c_ext $(v $host:$p2)"
+echo "b_http $(printf 'GET http://%s:%s/ HTTP/1.1\r\nHost: x\r\n\r\n' $host $p2 | nc -w 5 127.0.0.1 3128 2>/dev/null | head -n 1 | awk '{print $2}')"
 echo "d_abs $(grep -c "@$abs" /proc/net/unix)"
 echo "d_ns $(readlink /proc/self/ns/net)"
 echo "e_env $HTTPS_PROXY $NO_PROXY"
@@ -185,6 +186,7 @@ get() { awk -v k="$1" '$1==k{$1=""; sub(/^ /,""); print}' <<<"$res"; }
 [[ "$(get b_meta)" == 403 ]] && ok "b: proxy refuses the metadata IP (403)" || notok "b: metadata IP: $(get b_meta)"
 [[ "$(get b_name)" == 403 ]] && ok "b: proxy refuses a host not in egress_allow (403)" || notok "b: unlisted host: $(get b_name)"
 [[ "$(get c_ext)" == "200:EXTOK" ]] && ok "c: proxy tunnels to the allowed $hostip:$p2 (200, banner)" || notok "c: allowed target: $(get c_ext)"
+[[ "$(get b_http)" == 405 ]] && ok "b: plain absolute-URI http is refused (405, CONNECT only)" || notok "b: absolute-URI http: $(get b_http)"
 host_ns="$(readlink /proc/$daemon_pid/ns/net)"
 [[ "$(get d_abs)" == 0 && -n "$(get d_ns)" && "$(get d_ns)" != "$host_ns" ]] \
   && ok "d: own netns ($(get d_ns) != host $host_ns): host abstract socket @$abs not visible" || notok "d: abstract socket visible=$(get d_abs) ns=$(get d_ns) host=$host_ns"
@@ -214,11 +216,46 @@ write_cfg host
 if start_daemon; then ok "daemon up (network = host)"; else notok "daemon up (host)"; diag "$(tail -n 20 "$logf")"; fi
 grep -q 'WARNING: security.network = "host"' "$logf" && ok "e: daemon log warns about network = host" || notok "e: no daemon warning"
 P status 2>&1 | grep -q 'network: WARNING' && ok "e: status warns about network = host" || notok "e: status lacks the warning"
+P doctor 2>&1 | grep -q "! network: security.network = \"host\"" && ok "e: doctor warns about network = host" || { notok "e: doctor lacks the warning"; diag "$(P doctor 2>&1 | tail -n 8)"; }
 out="$(P spawn n2 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" 2>&1)"
 grep -q 'shares the host network namespace' <<<"$out" && ok "e: spawn warns: shares the host network namespace" || { notok "e: spawn output lacks the warning"; diag "$out"; }
 r3="$(P exec n2 -- /bin/sh -c "nc -w 2 127.0.0.1 $p1 </dev/null; echo abs=\$(grep -c '@$abs' /proc/net/unix)" 2>&1)"
 [[ "$r3" == $'HOSTLOOP\nabs=1' ]] && ok "e: network = host still shares the host netns (loopback + abstract namespace, legacy)" || { notok "e: network = host"; diag "$r3"; }
+# n5 (legacy launch in the host netns) keeps running across a daemon crash.
+P spawn n5 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark-n5" >/dev/null 2>&1
 P destroy n2 >/dev/null 2>&1
+
+# --- crash + re-adopt: proxy restored, legacy host-netns instance refused -----
+kill -KILL "$daemon_pid"; wait "$daemon_pid" 2>/dev/null; daemon_pid=""
+write_cfg allow
+start_daemon || { notok "daemon up (allow, for n4)"; diag "$(tail -n 20 "$logf")"; }
+# n6: the program's FIRST action is a proxied CONNECT (listener bound before exec).
+conn="printf 'CONNECT $hostip:$p2 HTTP/1.1\\r\\n\\r\\n' | nc -w 5 127.0.0.1 3128"
+P spawn n6 --image minimal -- /bin/sh -c "$conn > /workspace/first 2>&1; while :; do $conn > /workspace/loop 2>&1; sleep 1; done; : $mark-n6" >/dev/null 2>&1 \
+  || notok "spawn n6"
+ws6="$PELICAN_DATA_DIR/instances/n6/workspace"
+for _ in $(seq 50); do [[ -s "$ws6/first" ]] && break; sleep 0.1; done
+grep -q EXTOK "$ws6/first" 2>/dev/null && ok "listener exists before the program runs: its first CONNECT works" \
+  || { notok "first CONNECT at program start"; diag "$(cat "$ws6/first" 2>&1)"; }
+kill -KILL "$daemon_pid"; wait "$daemon_pid" 2>/dev/null; daemon_pid=""
+sleep 1.5
+rm -f "$ws6/loop"
+for _ in $(seq 30); do [[ -e "$ws6/loop" ]] && break; sleep 0.1; done
+grep -q EXTOK "$ws6/loop" 2>/dev/null && notok "proxy still answers with the daemon dead?" || ok "daemon killed: the instance's proxy is gone with it"
+start_daemon || { notok "daemon up after crash"; diag "$(tail -n 20 "$logf")"; }
+grep -q 'restart: n6: egress proxy restored' "$logf" && ok "re-adopt: daemon log says the proxy for n6 is restored" || { notok "re-adopt: no restore message"; diag "$(grep -i 'n6\|restart' "$logf" | tail -n 8)"; }
+got=0
+for _ in $(seq 60); do rm -f "$ws6/loop.seen"; grep -q EXTOK "$ws6/loop" 2>/dev/null && { got=1; break; }; sleep 0.2; done
+[[ $got -eq 1 ]] && ok "re-adopt: the running program reaches the allowed target through the restored proxy" || { notok "re-adopt: proxy not working"; diag "$(cat "$ws6/loop" 2>&1)"; }
+grep -q 'restart: n5: pid [0-9]* runs in the host network namespace' "$logf" && ok "re-adopt: n5 (host netns) refused under network = allow" \
+  || { notok "re-adopt: n5 not refused"; diag "$(grep -i 'n5' "$logf" | tail -n 5)"; }
+for _ in $(seq 30); do pgrep -f -- "$mark-n5" >/dev/null || break; sleep 0.1; done
+pgrep -f -- "$mark-n5" >/dev/null && notok "n5 still running in the host netns" || ok "n5 stopped (comes back isolated on resume)"
+th_a="$(nthr)"
+P destroy n6 >/dev/null 2>&1
+P destroy n5 >/dev/null 2>&1
+sleep 0.3
+[[ "$(nthr)" -lt "$th_a" ]] && ok "destroy of a re-adopted instance stops its proxy threads ($th_a -> $(nthr))" || notok "re-adopted proxy threads: $th_a -> $(nthr)"
 stop_daemon
 
 echo "1..$n"

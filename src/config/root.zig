@@ -144,6 +144,9 @@ pub const Security = struct {
     /// link-local (metadata 169.254.169.254), private (RFC 1918/ULA) and
     /// host addresses are refused unless an exact entry names the host.
     egress_allow: []const []const u8 = &.{},
+    /// Proxied connections open at once across all instances (each
+    /// instance is also capped at 64). Past it the proxy answers 503.
+    egress_max_connections: u32 = 512,
     privileged: bool = false,
     /// On a host with no isolation (rung limits_only), let root or the
     /// daemon's own uid run `exec` on the host anyway. Not a sandbox.
@@ -626,6 +629,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
                 return P.mk(arena, try k(arena, pre, "cpu_weight"), "actions.{s}.cpu_weight must be in 1..10000, got {d}", .{ a.name, w });
         }
     }
+    if (c.security.egress_max_connections == 0 or c.security.egress_max_connections > 65536)
+        return P.mk(arena, "security.egress_max_connections", "security.egress_max_connections must be in 1..65536, got {d}", .{c.security.egress_max_connections});
     var bad: []const u8 = "";
     _ = egress_policy.normalize(arena, c.security.egress_allow, &bad) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -963,6 +968,7 @@ pub const default_template =
     \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
     \\egress_allow = []          # network = "allow": hosts the proxy may reach; [] = any public host
     \\                           # e.g. ["api.anthropic.com", "*.openai.com", "github.com"]
+    \\egress_max_connections = 512   # proxied connections open at once, all instances
     \\privileged = false
     \\allow_host_exec = false    # true runs exec on the host when no isolation is available
     \\sandbox_user = "pelican-sandbox"   # account sandboxed commands run as (root mode)

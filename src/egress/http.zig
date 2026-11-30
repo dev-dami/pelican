@@ -1,5 +1,7 @@
-//! Proxy request head parser: `CONNECT host:port HTTP/1.x` and absolute-URI
-//! `GET http://host[:port]/path HTTP/1.x`. Pure functions over a byte
+//! Proxy request head parser: `CONNECT host:port HTTP/1.x` only. Plain
+//! absolute-URI `http://` requests are refused (405): forwarding them would
+//! need Host rewriting and per-request framing, and agents talk https.
+//! Pure functions over a byte
 //! buffer; the proxy reads at most `max_head` bytes before calling `parse`
 //! with the whole buffer seen so far. Nothing here allocates.
 const std = @import("std");
@@ -35,23 +37,13 @@ pub const Status = enum(u16) {
     }
 };
 
-pub const Kind = enum { connect, forward };
-
 pub const Request = struct {
-    kind: Kind,
     /// Host name or IP literal (IPv6 without brackets); slice of the buffer.
     host: []const u8,
     port: u16,
-    /// Bytes of the head, terminator included; anything after is body or
-    /// tunnel data the client already sent.
+    /// Bytes of the head, terminator included; anything after is tunnel
+    /// data the client already sent.
     head_len: usize,
-    /// forward only.
-    method: []const u8 = "",
-    path: []const u8 = "",
-    version: []const u8 = "",
-    /// forward only: header lines after the request line, each ending in
-    /// "\r\n" or "\n", terminator excluded.
-    headers: []const u8 = "",
 };
 
 pub const Result = union(enum) {
@@ -109,39 +101,14 @@ pub fn parse(buf_all: []const u8) Result {
         if (colon == 0) return bad(.bad_request, "empty header name");
         for (h[0..colon]) |c| if (c == ' ' or c == '\t') return bad(.bad_request, "space in header name");
     }
-    // Header block without the final empty line.
-    const hdr_block = blk: {
-        var hb = headers;
-        if (std.mem.endsWith(u8, hb, "\r\n")) hb = hb[0 .. hb.len - 2] else if (std.mem.endsWith(u8, hb, "\n")) hb = hb[0 .. hb.len - 1];
-        break :blk hb;
-    };
-
     if (std.mem.eql(u8, method, "CONNECT")) {
         const hp = splitHostPort(target, null) orelse return bad(.bad_request, "CONNECT target must be host:port");
-        return .{ .ok = .{ .kind = .connect, .host = hp.host, .port = hp.port, .head_len = end } };
+        return .{ .ok = .{ .host = hp.host, .port = hp.port, .head_len = end } };
     }
-    const scheme = "http://";
-    if (target.len < scheme.len or !std.ascii.eqlIgnoreCase(target[0..scheme.len], scheme)) {
-        if (std.ascii.startsWithIgnoreCase(target, "https://")) return bad(.bad_request, "https:// needs CONNECT (set HTTPS_PROXY)");
-        return bad(.method_not_allowed, "only CONNECT or an absolute http:// URI");
-    }
-    const rest = target[scheme.len..];
-    const slash = std.mem.indexOfAny(u8, rest, "/?") orelse rest.len;
-    const authority = rest[0..slash];
-    if (std.mem.indexOfScalar(u8, authority, '@') != null) return bad(.bad_request, "userinfo in URI");
-    const hp = splitHostPort(authority, 80) orelse return bad(.bad_request, "bad host in URI");
-    // "http://h?q" keeps "?q"; writeForward adds the leading '/'.
-    const path = if (slash == rest.len) "/" else rest[slash..];
-    return .{ .ok = .{
-        .kind = .forward,
-        .host = hp.host,
-        .port = hp.port,
-        .head_len = end,
-        .method = method,
-        .path = path,
-        .version = version,
-        .headers = hdr_block,
-    } };
+    if (std.ascii.startsWithIgnoreCase(target, "http://"))
+        return bad(.method_not_allowed, "plain http:// is not proxied; use https (this proxy speaks CONNECT only)");
+    if (std.ascii.startsWithIgnoreCase(target, "https://")) return bad(.bad_request, "https:// needs CONNECT (set HTTPS_PROXY)");
+    return bad(.method_not_allowed, "only CONNECT host:port");
 }
 
 const HostPort = struct { host: []const u8, port: u16 };
@@ -177,31 +144,6 @@ fn splitHostPort(s: []const u8, default_port: ?u16) ?HostPort {
     return .{ .host = host, .port = port };
 }
 
-fn hopByHop(name: []const u8) bool {
-    for ([_][]const u8{ "connection", "proxy-connection", "keep-alive", "proxy-authorization", "proxy-authenticate", "te", "upgrade" }) |h| {
-        if (std.ascii.eqlIgnoreCase(name, h)) return true;
-    }
-    return false;
-}
-
-/// The origin-form request the upstream gets for a `.forward` request:
-/// hop-by-hop and proxy headers dropped, one request per connection
-/// ("Connection: close"), so a reused client connection cannot reach a
-/// second host through the first upstream.
-pub fn writeForward(w: *std.Io.Writer, r: Request) std.Io.Writer.Error!void {
-    const lead: []const u8 = if (r.path.len > 0 and r.path[0] == '?') "/" else "";
-    try w.print("{s} {s}{s} {s}\r\n", .{ r.method, lead, r.path, r.version });
-    var it = std.mem.splitScalar(u8, r.headers, '\n');
-    while (it.next()) |raw| {
-        const h = std.mem.trimEnd(u8, raw, "\r");
-        if (h.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, h, ':').?;
-        if (hopByHop(h[0..colon])) continue;
-        try w.print("{s}\r\n", .{h});
-    }
-    try w.writeAll("Connection: close\r\n\r\n");
-}
-
 /// A short error response; `why` goes in the body for humans and logs.
 pub fn writeStatus(w: *std.Io.Writer, s: Status, why: []const u8) std.Io.Writer.Error!void {
     if (s == .ok) return w.writeAll("HTTP/1.1 200 Connection established\r\n\r\n");
@@ -213,29 +155,12 @@ const testing = std.testing;
 
 test "CONNECT: host:port, v6 literal, head length counts the terminator" {
     const r = parse("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\nTLSDATA").ok;
-    try testing.expectEqual(Kind.connect, r.kind);
     try testing.expectEqualStrings("api.anthropic.com", r.host);
     try testing.expectEqual(@as(u16, 443), r.port);
     try testing.expectEqualStrings("TLSDATA", ("CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\nTLSDATA")[r.head_len..]);
     const v6 = parse("CONNECT [::1]:22 HTTP/1.0\n\n").ok;
     try testing.expectEqualStrings("::1", v6.host);
     try testing.expectEqual(@as(u16, 22), v6.port);
-}
-
-test "forward: absolute URI rewritten to origin form, proxy headers dropped" {
-    const r = parse("GET http://example.com:8080/a/b?c=1 HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: x\r\nAccept: */*\r\n\r\n").ok;
-    try testing.expectEqual(Kind.forward, r.kind);
-    try testing.expectEqualStrings("example.com", r.host);
-    try testing.expectEqual(@as(u16, 8080), r.port);
-    var buf: [512]u8 = undefined;
-    var w: std.Io.Writer = .fixed(&buf);
-    try writeForward(&w, r);
-    try testing.expectEqualStrings("GET /a/b?c=1 HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\nConnection: close\r\n\r\n", w.buffered());
-    const d = parse("HEAD http://example.com HTTP/1.0\r\n\r\n").ok;
-    try testing.expectEqual(@as(u16, 80), d.port);
-    try testing.expectEqualStrings("/", d.path);
-    const q = parse("GET http://example.com?x HTTP/1.1\r\n\r\n").ok;
-    try testing.expectEqualStrings("?x", q.path);
 }
 
 test "incomplete until the blank line; over 8 KiB is 431" {
@@ -270,8 +195,8 @@ test "malformed heads are refused with a status, never a crash" {
         .{ "connect a.com:443 HTTP/1.1\r\n\r\n", .bad_request },
         .{ "GET /local HTTP/1.1\r\n\r\n", .method_not_allowed },
         .{ "GET https://a.com/ HTTP/1.1\r\n\r\n", .bad_request },
-        .{ "GET http://user@a.com/ HTTP/1.1\r\n\r\n", .bad_request },
-        .{ "GET http:/// HTTP/1.1\r\n\r\n", .bad_request },
+        .{ "GET http://a.com/ HTTP/1.1\r\nHost: evil\r\n\r\n", .method_not_allowed },
+        .{ "POST http://user@a.com/ HTTP/1.1\r\n\r\n", .method_not_allowed },
     };
     for (cases) |c| {
         const r = parse(c[0]);

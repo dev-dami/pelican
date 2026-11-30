@@ -11,8 +11,11 @@ const std = @import("std");
 const linux = std.os.linux;
 const policy_mod = @import("policy.zig");
 const http = @import("http.zig");
+const dns = @import("dns.zig");
+const ifaddr = @import("ifaddr.zig");
 const IpAddress = std.Io.net.IpAddress;
 const fd_t = linux.fd_t;
+const sys = @import("../isolation/sys.zig");
 
 /// Port the proxy listens on inside every instance (each has its own netns).
 pub const default_port: u16 = 3128;
@@ -28,7 +31,16 @@ pub const Options = struct {
     idle_timeout_ms: i32 = 15 * 60_000,
     /// Normalized egress_allow (policy.normalize); copied by start.
     allow: []const []const u8 = &.{},
+    /// Daemon-wide cap on proxied connections (all instances together).
+    global_max: u32 = 512,
+    /// Name resolution gives up after this long in total.
+    dns_timeout_ms: u32 = 5000,
+    /// Resolver files (tests point them elsewhere).
+    dns_files: dns.Files = .{},
 };
+
+/// Live proxied connections across every proxy in this process.
+pub var global_live: std.atomic.Value(u32) = .init(0);
 
 pub const Error = error{ OutOfMemory, SystemResources, ListenFailed, NamespaceFailed };
 
@@ -92,6 +104,12 @@ const Bucket = struct {
         return .{ .n = n, .wait_ms = 0 };
     }
 
+    /// bits/s -> bytes/s; any nonzero rate stays a cap (at least 1 B/s).
+    fn bytesPerSec(bps: u64) u64 {
+        if (bps == 0) return 0;
+        return @max(1, bps / 8);
+    }
+
     fn refund(b: *Bucket, n: usize) void {
         if (b.rate == 0 or n == 0) return;
         b.acquireLock();
@@ -100,8 +118,11 @@ const Bucket = struct {
     }
 };
 
+/// `thread` is touched only by the acceptor; `busy`/`done` are what other
+/// threads may read.
 const Slot = struct {
     thread: ?std.Thread = null,
+    busy: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
 };
 
@@ -110,11 +131,19 @@ pub const Stats = struct {
     tunnels: std.atomic.Value(u64) = .init(0),
     refused: std.atomic.Value(u64) = .init(0),
     busy: std.atomic.Value(u64) = .init(0),
+    backoff: std.atomic.Value(u64) = .init(0),
 };
+
+const backoff_ms = 100;
+
+/// Sleep up to `ms`; true when the stop fd fired.
+fn waitStop(stop_fd: fd_t, ms: i32) bool {
+    var pfd = [1]linux.pollfd{.{ .fd = stop_fd, .events = linux.POLL.IN, .revents = 0 }};
+    return linux.poll(&pfd, 1, ms) == 1;
+}
 
 pub const Proxy = struct {
     gpa: std.mem.Allocator,
-    io: std.Io,
     opts: Options,
     allow_arena: std.heap.ArenaAllocator,
     listen_fd: fd_t,
@@ -129,21 +158,21 @@ pub const Proxy = struct {
     /// (`userns_fd` >= 0: enter that user namespace first, which a
     /// non-root daemon needs for the setns), then serve until `stop`.
     /// The fds stay the caller's.
-    pub fn start(gpa: std.mem.Allocator, io: std.Io, netns_fd: fd_t, userns_fd: fd_t, opts: Options) Error!*Proxy {
+    pub fn start(gpa: std.mem.Allocator, netns_fd: fd_t, userns_fd: fd_t, opts: Options) Error!*Proxy {
         const lfd = try listenInNetns(netns_fd, userns_fd, opts.port);
-        errdefer closeFd(lfd);
-        return startOn(gpa, io, lfd, opts);
+        return startOn(gpa, lfd, opts);
     }
 
-    /// Serve on an already listening socket (taken over; tests).
-    pub fn startOn(gpa: std.mem.Allocator, io: std.Io, lfd: fd_t, opts_in: Options) Error!*Proxy {
+    /// Serve on an already listening socket (taken over, even on error).
+    pub fn startOn(gpa: std.mem.Allocator, lfd: fd_t, opts_in: Options) Error!*Proxy {
+        errdefer closeFd(lfd);
         const efd_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
         if (!ok(efd_rc)) return error.SystemResources;
         const efd: fd_t = @intCast(efd_rc);
         errdefer closeFd(efd);
         const p = try gpa.create(Proxy);
         errdefer gpa.destroy(p);
-        p.* = .{ .gpa = gpa, .io = io, .opts = opts_in, .allow_arena = .init(gpa), .listen_fd = lfd, .stop_fd = efd, .slots = &.{} };
+        p.* = .{ .gpa = gpa, .opts = opts_in, .allow_arena = .init(gpa), .listen_fd = lfd, .stop_fd = efd, .slots = &.{} };
         errdefer p.allow_arena.deinit();
         const aa = p.allow_arena.allocator();
         const allow = try aa.alloc([]const u8, opts_in.allow.len);
@@ -152,7 +181,7 @@ pub const Proxy = struct {
         p.slots = try gpa.alloc(Slot, @max(1, opts_in.max_conns));
         errdefer gpa.free(p.slots);
         for (p.slots) |*s| s.* = .{};
-        const bytes_per_s = opts_in.rate_bps / 8;
+        const bytes_per_s = Bucket.bytesPerSec(opts_in.rate_bps);
         p.up.rate = bytes_per_s;
         p.down.rate = bytes_per_s;
         p.acceptor = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, acceptLoop, .{p}) catch return error.SystemResources;
@@ -174,7 +203,7 @@ pub const Proxy = struct {
 
     pub fn live(p: *Proxy) usize {
         var n: usize = 0;
-        for (p.slots) |*s| if (s.thread != null and !s.done.load(.acquire)) {
+        for (p.slots) |*s| if (s.busy.load(.acquire) and !s.done.load(.acquire)) {
             n += 1;
         };
         return n;
@@ -183,7 +212,8 @@ pub const Proxy = struct {
     fn reap(p: *Proxy) void {
         for (p.slots) |*s| if (s.thread) |t| if (s.done.load(.acquire)) {
             t.join();
-            s.* = .{};
+            s.thread = null;
+            s.busy.store(false, .release);
         };
     }
 
@@ -191,7 +221,8 @@ pub const Proxy = struct {
         defer {
             for (p.slots) |*s| if (s.thread) |t| {
                 t.join();
-                s.* = .{};
+                s.thread = null;
+                s.busy.store(false, .release);
             };
         }
         while (true) {
@@ -207,17 +238,38 @@ pub const Proxy = struct {
             if (pfd[0].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0) return;
             if (pfd[0].revents & linux.POLL.IN == 0) continue;
             const arc = linux.accept4(p.listen_fd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
-            if (!ok(arc)) continue; // EAGAIN, ECONNABORTED, EMFILE: try later
+            if (!ok(arc)) {
+                switch (linux.errno(arc)) {
+                    // Out of fds (or memory): the connection stays queued and
+                    // poll would fire again at once; back off instead of spinning.
+                    .MFILE, .NFILE, .NOBUFS, .NOMEM => {
+                        _ = p.stats.backoff.fetchAdd(1, .monotonic);
+                        if (waitStop(p.stop_fd, backoff_ms)) return;
+                    },
+                    else => {}, // EAGAIN, ECONNABORTED: next poll
+                }
+                continue;
+            }
             const cfd: fd_t = @intCast(arc);
             _ = p.stats.accepted.fetchAdd(1, .monotonic);
+            if (global_live.fetchAdd(1, .acq_rel) >= p.opts.global_max) {
+                _ = global_live.fetchSub(1, .acq_rel);
+                _ = p.stats.busy.fetchAdd(1, .monotonic);
+                respond(cfd, .unavailable, "too many proxied connections on this host (security.egress_max_connections)");
+                closeFd(cfd);
+                continue;
+            }
             const slot = for (p.slots) |*s| {
                 if (s.thread == null) break s;
             } else null;
             if (slot) |s| {
                 s.done.store(false, .release);
+                s.busy.store(true, .release);
                 s.thread = std.Thread.spawn(.{ .stack_size = stack_size }, serve, .{ p, s, cfd }) catch null;
                 if (s.thread != null) continue;
+                s.busy.store(false, .release);
             }
+            _ = global_live.fetchSub(1, .acq_rel);
             _ = p.stats.busy.fetchAdd(1, .monotonic);
             respond(cfd, .unavailable, "too many concurrent connections for this instance");
             closeFd(cfd);
@@ -231,6 +283,7 @@ pub const Proxy = struct {
 
     fn serve(p: *Proxy, slot: *Slot, cfd: fd_t) void {
         defer slot.done.store(true, .release);
+        defer _ = global_live.fetchSub(1, .acq_rel);
         defer closeFd(cfd);
         var buf: [http.max_head]u8 = undefined;
         var n: usize = 0;
@@ -263,12 +316,16 @@ pub const Proxy = struct {
         if (m == .none) return p.refuse(cfd, .forbidden, "host is not in security.egress_allow");
 
         var addrs: [16]IpAddress = undefined;
-        const got = resolve(p.io, host, req.port, &addrs) catch return p.refuse(cfd, .bad_gateway, "cannot resolve host");
+        const got = dns.resolve(host, req.port, p.stop_fd, p.opts.dns_timeout_ms, p.opts.dns_files, &addrs) catch |e| switch (e) {
+            error.Stopped => return,
+            error.Timeout => return p.refuse(cfd, .gateway_timeout, "name resolution timed out"),
+            else => return p.refuse(cfd, .bad_gateway, "cannot resolve host"),
+        };
         var permitted: usize = 0;
         var ufd: fd_t = -1;
         var timed_out = false;
         for (addrs[0..got]) |a| {
-            if (!policy_mod.Policy.addressOk(m, a, isLocalAddress(a))) continue;
+            if (!policy_mod.Policy.addressOk(m, a, ifaddr.global.isLocal(a))) continue;
             permitted += 1;
             switch (connectTo(a, p.stop_fd, p.opts.connect_timeout_ms)) {
                 .fd => |f| {
@@ -284,20 +341,21 @@ pub const Proxy = struct {
         if (ufd < 0) return p.refuse(cfd, if (timed_out) .gateway_timeout else .bad_gateway, "cannot connect to the destination");
         defer closeFd(ufd);
         _ = p.stats.tunnels.fetchAdd(1, .monotonic);
-        const extra = buf[req.head_len..n];
-        switch (req.kind) {
-            .connect => {
-                var w: std.Io.Writer = .fixed(&hostbuf);
-                http.writeStatus(&w, .ok, "") catch return;
-                if (!writeAllPoll(cfd, w.buffered(), p.stop_fd, p.opts.idle_timeout_ms)) return;
-            },
-            .forward => {
-                var w: std.Io.Writer = .fixed(&hostbuf);
-                http.writeForward(&w, req) catch return p.refuse(cfd, .too_large, "rewritten request too large");
-                if (!writeAllPoll(ufd, w.buffered(), p.stop_fd, p.opts.idle_timeout_ms)) return;
-            },
+        var w: std.Io.Writer = .fixed(&hostbuf);
+        http.writeStatus(&w, .ok, "") catch return;
+        if (!writeAllPoll(cfd, w.buffered(), p.stop_fd, p.opts.idle_timeout_ms)) return;
+        // Tunnel bytes the client sent along with the head count against
+        // the rate cap like any other.
+        var extra = buf[req.head_len..n];
+        while (extra.len > 0) {
+            const t = p.up.take(extra.len);
+            if (t.n == 0) {
+                if (waitStop(p.stop_fd, t.wait_ms)) return;
+                continue;
+            }
+            if (!writeAllPoll(ufd, extra[0..t.n], p.stop_fd, p.opts.idle_timeout_ms)) return;
+            extra = extra[t.n..];
         }
-        if (extra.len > 0 and !writeAllPoll(ufd, extra, p.stop_fd, p.opts.idle_timeout_ms)) return;
         p.relay(cfd, ufd);
     }
 
@@ -408,29 +466,6 @@ fn respond(fd: fd_t, s: http.Status, why: []const u8) void {
     _ = linux.sendto(fd, w.buffered().ptr, w.buffered().len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
 }
 
-/// Resolve on the host (literals pass through); at most `out.len` addresses.
-fn resolve(io: std.Io, host: []const u8, port: u16, out: []IpAddress) !usize {
-    if (IpAddress.parse(host, port)) |a| {
-        out[0] = a;
-        return 1;
-    } else |_| {}
-    const hn = std.Io.net.HostName.init(host) catch return error.UnknownHostName;
-    var qbuf: [32]std.Io.net.HostName.LookupResult = undefined;
-    var q: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&qbuf);
-    // Guaranteed not to block on the queue with capacity >= 16; closes it.
-    try hn.lookup(io, &q, .{ .port = port });
-    var n: usize = 0;
-    while (q.getOneUncancelable(io)) |r| switch (r) {
-        .address => |a| if (n < out.len) {
-            out[n] = a;
-            n += 1;
-        },
-        .canonical_name => {},
-    } else |_| {}
-    if (n == 0) return error.NoAddressReturned;
-    return n;
-}
-
 const SockAddr = union(enum) {
     in: linux.sockaddr.in,
     in6: linux.sockaddr.in6,
@@ -460,17 +495,6 @@ const SockAddr = union(enum) {
         };
     }
 };
-
-/// Whether `a` is an address of a host interface (bind succeeds), so a
-/// public-looking address cannot reach services on the host itself.
-pub fn isLocalAddress(a: IpAddress) bool {
-    const sa = SockAddr.of(a, 0);
-    const rc = linux.socket(sa.family(), linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
-    if (!ok(rc)) return true; // cannot tell: treat as local (refused)
-    const fd: fd_t = @intCast(rc);
-    defer closeFd(fd);
-    return ok(linux.bind(fd, sa.ptr(), sa.len()));
-}
 
 fn connectTo(a: IpAddress, stop_fd: fd_t, timeout_ms: i32) union(enum) { fd: fd_t, stop, timeout, failed } {
     const sa = SockAddr.of(a, null);
@@ -550,6 +574,12 @@ fn childListen(userns_fd: fd_t, netns_fd: fd_t, port: u16, code: *u8) fd_t {
     }
     if (!ok(linux.setns(netns_fd, linux.CLONE.NEWNET))) {
         code.* = 1;
+        return -1;
+    }
+    // A fresh namespace's loopback is down (no 127.0.0.1 to bind) until
+    // someone brings it up; the instance does the same, idempotently.
+    if (sys.loopbackUp() != .SUCCESS) {
+        code.* = 4;
         return -1;
     }
     const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
@@ -646,14 +676,11 @@ fn fdLink(fd: fd_t, out: []u8) ![]const u8 {
     return out[0..rc];
 }
 
-fn testIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
-}
 
 test "proxy: loopback destination refused (403), slowloris bounded (408), cap gives 503, stop leaks no fd" {
     const before = openFds();
     const l = try testListen(true);
-    const p = try Proxy.startOn(testing.allocator, testIo(), l.fd, .{ .max_conns = 2, .header_timeout_ms = 300 });
+    const p = try Proxy.startOn(testing.allocator, l.fd, .{ .max_conns = 2, .header_timeout_ms = 300 });
     var buf: [1024]u8 = undefined;
     {
         const c = try testConnect(l.port);
@@ -703,7 +730,7 @@ test "proxy: an exact egress_allow entry tunnels to a private address; data flow
     defer closeFd(up.fd);
     const l = try testListen(true);
     // 64 KiB/s per direction (bits/s in config).
-    const p = try Proxy.startOn(testing.allocator, testIo(), l.fd, .{ .allow = &.{"127.0.0.1"}, .rate_bps = 64 * 1024 * 8 });
+    const p = try Proxy.startOn(testing.allocator, l.fd, .{ .allow = &.{"127.0.0.1"}, .rate_bps = 64 * 1024 * 8 });
     const c = try testConnect(l.port);
     var req: [64]u8 = undefined;
     const line = try std.fmt.bufPrint(&req, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\n\r\nhello", .{up.port});
@@ -747,26 +774,77 @@ test "proxy: an exact egress_allow entry tunnels to a private address; data flow
     try testing.expectEqual(before + 2, openFds()); // up.fd and s still open (deferred)
 }
 
-test "proxy: absolute-URI GET is forwarded in origin form with Connection: close" {
-    const up = try testListen(false);
+test "proxy: absolute-URI http is refused (CONNECT only); nothing reaches the target" {
+    const up = try testListen(true);
     defer closeFd(up.fd);
     const l = try testListen(true);
-    const p = try Proxy.startOn(testing.allocator, testIo(), l.fd, .{ .allow = &.{"127.0.0.1"} });
+    const p = try Proxy.startOn(testing.allocator, l.fd, .{ .allow = &.{"127.0.0.1"} });
     defer p.stop();
     const c = try testConnect(l.port);
     defer closeFd(c);
     var req: [128]u8 = undefined;
-    const line = try std.fmt.bufPrint(&req, "GET http://127.0.0.1:{d}/x HTTP/1.1\r\nHost: h\r\nProxy-Connection: keep-alive\r\n\r\n", .{up.port});
+    const line = try std.fmt.bufPrint(&req, "GET http://127.0.0.1:{d}/x HTTP/1.1\r\nHost: evil.example\r\n\r\n", .{up.port});
     _ = linux.write(c, line.ptr, line.len);
-    const s: fd_t = @intCast(linux.accept4(up.fd, null, null, linux.SOCK.CLOEXEC));
-    defer closeFd(s);
-    var buf: [256]u8 = undefined;
-    try testing.expectEqualStrings("GET /x HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n", readSome(s, &buf));
+    var buf: [512]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, readSome(c, &buf), "HTTP/1.1 405 "));
+    try testing.expect(!ok(linux.accept4(up.fd, null, null, linux.SOCK.CLOEXEC)));
 }
 
-test "isLocalAddress: loopback and unspecified are local; a TEST-NET address is not" {
-    try testing.expect(isLocalAddress(try IpAddress.parse("127.0.0.1", 0)));
-    try testing.expect(!isLocalAddress(try IpAddress.parse("192.0.2.77", 0)));
+test "proxy: the daemon-wide cap refuses past it (503) and frees on close" {
+    const l = try testListen(true);
+    const p = try Proxy.startOn(testing.allocator, l.fd, .{ .global_max = 1, .header_timeout_ms = 2000 });
+    defer p.stop();
+    var buf: [512]u8 = undefined;
+    const c1 = try testConnect(l.port);
+    var tries: usize = 0;
+    while (global_live.load(.acquire) < 1 and tries < 200) : (tries += 1) _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5 * std.time.ns_per_ms }, null);
+    const c2 = try testConnect(l.port);
+    defer closeFd(c2);
+    try testing.expect(std.mem.startsWith(u8, readSome(c2, &buf), "HTTP/1.1 503 "));
+    closeFd(c1);
+    tries = 0;
+    while (global_live.load(.acquire) > 0 and tries < 400) : (tries += 1) _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5 * std.time.ns_per_ms }, null);
+    try testing.expectEqual(@as(u32, 0), global_live.load(.acquire));
+}
+
+test "proxy: out of fds, accept backs off instead of spinning (EMFILE)" {
+    const l = try testListen(true);
+    const p = try Proxy.startOn(testing.allocator, l.fd, .{});
+    defer p.stop();
+    var old: linux.rlimit = undefined;
+    _ = linux.getrlimit(.NOFILE, &old);
+    var low = old;
+    low.cur = @min(old.cur, 1024);
+    _ = linux.setrlimit(.NOFILE, &low);
+    defer _ = linux.setrlimit(.NOFILE, &old);
+    var dups: std.ArrayList(fd_t) = .empty;
+    defer {
+        for (dups.items) |d| closeFd(d);
+        dups.deinit(testing.allocator);
+    }
+    while (true) {
+        const rc = linux.fcntl(0, linux.F.DUPFD_CLOEXEC, 0);
+        if (!ok(rc)) break;
+        try dups.append(testing.allocator, @intCast(rc));
+    }
+    // One slot for the client; its connection then waits in the backlog
+    // while every accept fails with EMFILE.
+    closeFd(dups.pop().?);
+    const c = try testConnect(l.port);
+    defer closeFd(c);
+    const b0 = p.stats.backoff.load(.monotonic);
+    _ = linux.nanosleep(&.{ .sec = 0, .nsec = 450 * std.time.ns_per_ms }, null);
+    const n = p.stats.backoff.load(.monotonic) - b0;
+    try testing.expect(n >= 1 and n <= 10);
+}
+
+test "bucket: a rate under 8 bit/s is still a cap, not unlimited" {
+    try testing.expectEqual(@as(u64, 0), Bucket.bytesPerSec(0));
+    try testing.expectEqual(@as(u64, 1), Bucket.bytesPerSec(1));
+    try testing.expectEqual(@as(u64, 1), Bucket.bytesPerSec(7));
+    var b: Bucket = .{ .rate = 1 };
+    try testing.expectEqual(@as(usize, 1), b.take(100).n);
+    try testing.expectEqual(@as(usize, 0), b.take(100).n);
 }
 
 test "listenInNetns: listener lives in a fresh net namespace, not the host's (real, root)" {

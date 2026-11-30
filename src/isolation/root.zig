@@ -393,7 +393,6 @@ pub const seccomp = @import("seccomp.zig");
 pub const landlock = @import("landlock.zig");
 /// Test-only fault injection (refused namespaces, enter helper death).
 pub const test_hooks = impl.hooks;
-pub const dupNsFd = impl.dupNsFd;
 
 test "default spec denies network" {
     const ns: Namespaces = .{};

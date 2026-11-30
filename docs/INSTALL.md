@@ -352,18 +352,25 @@ net namespace; its only way out is the daemon's egress proxy, which listens
 on `127.0.0.1:3128` inside the instance. Every instance process gets
 `HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) set to it and
 `NO_PROXY=localhost,127.0.0.1,::1`, so Claude Code, Codex, git, curl, npm and
-pip use it without setup. The proxy speaks HTTP `CONNECT` (for https and any
-TCP) and plain `http://` requests, resolves names on the host (the instance
-needs no DNS), and connects from the host. It refuses destinations that
+pip use it without setup. The listener exists before the instance's program
+starts. The proxy speaks HTTP `CONNECT` only (https and any other TCP);
+plain `http://` requests get `405` (use https). It resolves names on the
+host from `/etc/hosts` and the `/etc/resolv.conf` name servers (names as
+given, no search domains, 5 s limit; the instance needs no DNS), and
+connects from the host. It refuses destinations that
 resolve to loopback, `0.0.0.0/8`, link-local (including the cloud metadata
 address 169.254.169.254), RFC 1918, CGNAT, IPv6 ULA, multicast, or any
 address of a host interface, unless an exact `security.egress_allow` entry
 names that host. `egress_allow = []` (the default) allows any public host;
 `["api.anthropic.com", "*.openai.com", "github.com"]` allows only those
 (`*.domain` covers subdomains, not the apex; IP literals work). Each instance
-may hold 64 proxied connections at once; `host.network_bandwidth` caps each
-instance's proxied traffic per direction (0 = no cap). Programs that ignore
-proxy variables, raw UDP and ICMP get no network.
+may hold 64 proxied connections at once and the whole host
+`security.egress_max_connections` (default 512); past either the proxy
+answers `503`. `host.network_bandwidth` caps each instance's proxied traffic
+per direction (0 = no cap). Programs that ignore proxy variables, raw UDP
+and ICMP get no network. After a daemon crash, re-adopted instances get
+their proxy back; one found in the host net namespace while `network` is
+not `"host"` is refused (stopped), and resume starts it isolated.
 
 The proxy does not apply on the `light` rung (rootless where user
 namespaces are restricted): there `network = "allow"` shares the host net

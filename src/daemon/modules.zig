@@ -170,7 +170,7 @@ pub const Modules = struct {
     limit_fails: std.StringHashMapUnmanaged(u32) = .empty,
     /// Instances re-adopted after a daemon restart: their cgroup and
     /// processes live on, but there is no launch handle (no exec).
-    adopted: std.StringHashMapUnmanaged(void) = .empty,
+    adopted: std.StringHashMapUnmanaged(?*egress.Proxy) = .empty,
     /// Instances an `hibernate_after = true` action spawned: when their
     /// program exits they are hibernated (workspace kept) right after
     /// `<id>.completed`/`<id>.failed` is published. Keys in instAlloc.
@@ -381,6 +381,7 @@ pub const Modules = struct {
         self.host_ids.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.limit_fails.deinit(self.gpa);
+        self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
         self.last_oom.deinit(self.gpa);
@@ -707,33 +708,119 @@ pub const Modules = struct {
         };
     }
 
-    /// Full rung + network = "allow": start the egress proxy inside the
-    /// instance's net namespace. Null when not wanted. A failure refuses
-    /// the launch (the instance would have no network at all).
-    fn startEgress(self: *Modules, name: []const u8, child: isolation.Child) !?*egress.Proxy {
-        if (child.rung != .full or self.cfg.security.network != .allow) return null;
-        if (child.ns_flags & linux.CLONE.NEWNET == 0) return null;
-        const netns = isolation.dupNsFd(child, linux.CLONE.NEWNET) orelse {
-            self.setLaunchDiag("egress proxy: instance {s}: its net namespace is not pinned", .{name});
+    /// Whether a launch in `rung` gets an egress proxy.
+    fn wantEgress(self: *Modules, rung: platform.Rung) bool {
+        return rung == .full and self.cfg.security.network == .allow;
+    }
+
+    /// A listening socket on 127.0.0.1:3128 in the net namespace of `pid`
+    /// (not root: entering its user namespace first). Used before the
+    /// program is released (pre_go) and on re-adopt. Diag on failure.
+    fn egressListen(self: *Modules, name: []const u8, pid: linux.pid_t) !i32 {
+        var pb: [64]u8 = undefined;
+        const np = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
+        const nrc = linux.open(np, .{ .CLOEXEC = true }, 0);
+        if (linux.errno(nrc) != .SUCCESS) {
+            self.setLaunchDiag("egress proxy: instance {s}: open {s}: {s}", .{ name, np, @tagName(linux.errno(nrc)) });
             return error.EgressProxyFailed;
-        };
+        }
+        const netns: i32 = @intCast(nrc);
         defer fsx.closeFd(netns);
-        // Not root: join the instance's user namespace first (setns into a
-        // net namespace needs CAP_SYS_ADMIN over it).
-        const userns: i32 = if (linux.geteuid() != 0) (isolation.dupNsFd(child, linux.CLONE.NEWUSER) orelse -1) else -1;
+        var userns: i32 = -1;
         defer if (userns >= 0) fsx.closeFd(userns);
-        var ar = std.heap.ArenaAllocator.init(self.gpa);
-        defer ar.deinit();
-        var bad: []const u8 = "";
-        const allow = egress.policy.normalize(ar.allocator(), self.cfg.security.egress_allow, &bad) catch |e| {
-            self.setLaunchDiag("egress proxy: security.egress_allow: {s} ({s})", .{ @errorName(e), bad });
-            return error.EgressProxyFailed;
-        };
-        return egress.Proxy.start(self.gpa, self.io, netns, userns, .{ .allow = allow, .rate_bps = self.cfg.host.network_bandwidth }) catch |e| {
+        if (linux.geteuid() != 0) {
+            var ub: [64]u8 = undefined;
+            const up = std.fmt.bufPrintZ(&ub, "/proc/{d}/ns/user", .{pid}) catch unreachable;
+            const urc = linux.open(up, .{ .CLOEXEC = true }, 0);
+            if (linux.errno(urc) == .SUCCESS) userns = @intCast(urc);
+        }
+        return egress.proxy.listenInNetns(netns, userns, egress.default_port) catch |e| {
             self.setLaunchDiag("egress proxy: instance {s}: cannot listen on 127.0.0.1:{d} in its net namespace: {s}", .{ name, egress.default_port, @errorName(e) });
             self.say("egress: {s}: {s}", .{ name, @errorName(e) });
             return error.EgressProxyFailed;
         };
+    }
+
+    /// Serve the proxy on `lfd` (taken over, even on error).
+    fn egressServe(self: *Modules, name: []const u8, lfd: i32) !*egress.Proxy {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        var bad: []const u8 = "";
+        const allow = egress.policy.normalize(ar.allocator(), self.cfg.security.egress_allow, &bad) catch |e| {
+            fsx.closeFd(lfd);
+            self.setLaunchDiag("egress proxy: security.egress_allow: {s} ({s})", .{ @errorName(e), bad });
+            return error.EgressProxyFailed;
+        };
+        return egress.Proxy.startOn(self.gpa, lfd, .{
+            .allow = allow,
+            .rate_bps = self.cfg.host.network_bandwidth,
+            .global_max = self.cfg.security.egress_max_connections,
+        }) catch |e| {
+            self.setLaunchDiag("egress proxy: instance {s}: {s}", .{ name, @errorName(e) });
+            return error.EgressProxyFailed;
+        };
+    }
+
+    /// Re-adopt (full rung): the instance's net namespace must match the
+    /// policy. In the host namespace while network is not "host" (a launch
+    /// from before f-net, or another config): refused, so it is killed
+    /// and comes back on resume in its own namespace. Own namespace with
+    /// "allow": the proxy is started again (null when not needed).
+    fn adoptNetwork(self: *Modules, id: []const u8, g: cgroup.Group) !?*egress.Proxy {
+        const rung = self.rung orelse return null;
+        if (rung != .full) return null;
+        var hb: [64]u8 = undefined;
+        const hl = linux.readlink("/proc/self/ns/net", &hb, hb.len);
+        if (linux.errno(hl) != .SUCCESS) return error.NetnsUnverifiable;
+        const host = hb[0..hl];
+        const buf = try self.gpa.alloc(linux.pid_t, 8192);
+        defer self.gpa.free(buf);
+        const pids = cgroup.procs(g, buf) catch return error.NetnsUnverifiable;
+        var first: ?linux.pid_t = null;
+        for (pids) |pid| {
+            var pb: [64]u8 = undefined;
+            const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
+            var lb: [64]u8 = undefined;
+            const l = linux.readlink(path, &lb, lb.len);
+            switch (linux.errno(l)) {
+                .SUCCESS => {},
+                .NOENT, .SRCH => continue, // exited meanwhile
+                else => return error.NetnsUnverifiable,
+            }
+            const own = !std.mem.eql(u8, lb[0..l], host);
+            if (!own and self.cfg.security.network != .host) {
+                self.say("restart: {s}: pid {d} runs in the host network namespace but security.network = \"{s}\" requires its own; refusing to re-adopt it (it is stopped; resume starts it isolated)", .{ id, pid, @tagName(self.cfg.security.network) });
+                return error.HostNetns;
+            }
+            if (first == null and own) first = pid;
+        }
+        if (!self.wantEgress(rung)) return null;
+        const pid = first orelse return null;
+        const lfd = self.egressListen(id, pid) catch {
+            self.say("restart: {s}: egress proxy not restored ({s}); the instance has no network until hibernate + resume", .{ id, self.launchDiag() });
+            return null;
+        };
+        const px = self.egressServe(id, lfd) catch {
+            self.say("restart: {s}: egress proxy not restored ({s})", .{ id, self.launchDiag() });
+            return null;
+        };
+        self.say("restart: {s}: egress proxy restored in its net namespace", .{id});
+        return px;
+    }
+
+    fn stopAdoptedProxies(self: *Modules) void {
+        var it = self.adopted.valueIterator();
+        while (it.next()) |v| if (v.*) |px| {
+            px.stop();
+            v.* = null;
+        };
+    }
+
+    /// Untrack a re-adopted instance (stopping its proxy). False: not adopted.
+    fn dropAdopted(self: *Modules, name: []const u8) bool {
+        const kv = self.adopted.fetchRemove(name) orelse return false;
+        if (kv.value) |px| px.stop();
+        return true;
     }
 
     /// Env for an exec into `p`: the defaults, plus the proxy variables
@@ -858,9 +945,11 @@ pub const Modules = struct {
         const meta = try self.st.get(id);
         if (!(cgroup.isPopulated(g) catch false)) return error.Empty;
         if (linux.geteuid() == 0) try self.verifyAdoptable(id, g);
+        const px = try self.adoptNetwork(id, g);
+        errdefer if (px) |e| e.stop();
         try self.trackGroup(id, g);
         const ia = try self.instAlloc(id);
-        try self.adopted.put(self.gpa, try ia.dupe(u8, id), {});
+        try self.adopted.put(self.gpa, try ia.dupe(u8, id), px);
         self.say("restart: re-adopted running instance {s} (state {s}); exec needs a fresh launch (hibernate, then resume)", .{ id, @tagName(meta.state) });
     }
 
@@ -870,6 +959,7 @@ pub const Modules = struct {
         self.owners.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
+        self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
         self.last_oom.deinit(self.gpa);
@@ -949,7 +1039,7 @@ pub const Modules = struct {
         _ = self.owners.remove(name);
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
-        _ = self.adopted.remove(name);
+        _ = self.dropAdopted(name);
         _ = self.hib_after.remove(name);
         _ = self.last_oom.remove(name);
         _ = self.activity.remove(name);
@@ -1525,16 +1615,22 @@ pub const Modules = struct {
         // can stop this workload after a crash: it is committed (or the
         // launch refused) before the program is released.
         try self.refreshLaunchRecord(a, name, ls);
-        var pg: PreGoCtx = .{ .m = self, .name = name };
-        if (g == null) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
+        // Full + allow: the proxy listener is bound in the instance's net
+        // namespace before the program is released (pre_go), so it never
+        // runs without it and cannot take the port first.
+        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = if (self.rung) |r| self.wantEgress(r) else false };
+        if (pg.pid_record or pg.egress) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
         defer isolation.test_hooks.pre_go = null;
         const child = self.launch(pa.allocator(), name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, stdin) catch |e| {
             // isolation killed and reaped the child: a record written for
             // it names a dead process.
             if (pg.wrote) self.dropPidRecord(name);
+            if (pg.listen_fd >= 0) fsx.closeFd(pg.listen_fd);
             if (pg.refused) |why| return why;
             return e;
         };
+        var lfd = pg.listen_fd;
+        defer if (lfd >= 0) fsx.closeFd(lfd);
         // Any failure from here on must not leave the workload running.
         errdefer self.killTransient(child, name);
         // Without a cgroup only a pid namespace contains the descendants
@@ -1548,7 +1644,11 @@ pub const Modules = struct {
         if (note.len > 0) try self.warnings.put(self.gpa, try ia.dupe(u8, name), note);
         if (self.networkNote().len > 0) try self.warnings.put(self.gpa, try ia.dupe(u8, name), self.networkNote());
         if (self.procs.contains(name)) return error.Exists;
-        const px = try self.startEgress(name, child);
+        const px: ?*egress.Proxy = if (lfd >= 0) blk: {
+            const fd = lfd;
+            lfd = -1; // taken over by egressServe
+            break :blk try self.egressServe(name, fd);
+        } else null;
         errdefer if (px) |e| e.stop();
         try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px });
         if (self.failed.fetchRemove(name)) |_| {}
@@ -2100,7 +2200,7 @@ pub const Modules = struct {
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: its process could not be stopped; it is still tracked, retry", .{name}) catch "hibernate: process not stopped");
         if (!self.dropGroup(name))
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: the instance cgroup could not be emptied and removed; processes may remain. Still tracked; retry", .{name}) catch "hibernate: cgroup not removed");
-        _ = self.adopted.remove(name);
+        _ = self.dropAdopted(name);
         if (meta.state == .evicted) return .{ .ok = "evicted" };
         if (meta.state == .created) _ = self.st.resumeInstance(a, name) catch {};
         _ = self.st.evict(name, null) catch |e| {
@@ -2153,7 +2253,7 @@ pub const Modules = struct {
             .destroy => {
                 if (!self.stopProc(name))
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: its process could not be stopped; the instance is kept; retry destroy", .{name}) catch "destroy: process not stopped");
-                _ = self.adopted.remove(name);
+                _ = self.dropAdopted(name);
                 if (self.pendingIndex(name)) |i| fsx.closeFd(self.pending.orderedRemove(i).stdin_fd);
                 // Stopped only once the cgroup is verifiably gone.
                 if (!self.dropGroup(name))
@@ -2695,7 +2795,7 @@ pub const Modules = struct {
             done.append(a, .{ .name = a.dupe(u8, k.*) catch continue, .clean = false, .code = -1, .exited = false }) catch continue;
         }
         for (done.items) |x| {
-            if (self.adopted.remove(x.name)) {
+            if (self.dropAdopted(x.name)) {
                 self.st.transition(x.name, .idle) catch {};
                 if (self.oomSince(x.name)) {
                     self.publishFailed(x.name, null, "oom");
@@ -2990,19 +3090,32 @@ const PidRecord = struct { pid: i32, start: u64 };
 const PreGoCtx = struct {
     m: *Modules,
     name: []const u8,
+    /// No cgroup: commit the crash-recovery pid record first.
+    pid_record: bool = false,
+    /// Full + allow: bind the egress listener in the child's netns.
+    egress: bool = false,
     refused: ?anyerror = null,
     wrote: bool = false,
+    listen_fd: i32 = -1,
     fn run(ctx: *anyopaque, pid: linux.pid_t, ns_flags: u64) bool {
         const self: *PreGoCtx = @ptrCast(@alignCast(ctx));
-        if (ns_flags & linux.CLONE.NEWPID == 0) {
-            self.refused = error.NoContainment;
-            return false;
+        if (self.pid_record) {
+            if (ns_flags & linux.CLONE.NEWPID == 0) {
+                self.refused = error.NoContainment;
+                return false;
+            }
+            if (!self.m.writePidRecord(self.name, pid)) {
+                self.refused = error.PidRecordFailed;
+                return false;
+            }
+            self.wrote = true;
         }
-        if (!self.m.writePidRecord(self.name, pid)) {
-            self.refused = error.PidRecordFailed;
-            return false;
+        if (self.egress and ns_flags & linux.CLONE.NEWNET != 0) {
+            self.listen_fd = self.m.egressListen(self.name, pid) catch {
+                self.refused = error.EgressProxyFailed;
+                return false;
+            };
         }
-        self.wrote = true;
         return true;
     }
 };

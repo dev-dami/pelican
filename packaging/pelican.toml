@@ -62,6 +62,7 @@ suspend_enabled = false    # freeze idle instances in memory before hibernating
 network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
 egress_allow = []          # network = "allow": hosts the proxy may reach; [] = any public host
                            # e.g. ["api.anthropic.com", "*.openai.com", "github.com"]
+egress_max_connections = 512   # proxied connections open at once, all instances
 privileged = false
 allow_host_exec = false    # true runs exec on the host when no isolation is available
 sandbox_user = "pelican-sandbox"   # account sandboxed commands run as (root mode)
