@@ -711,13 +711,14 @@ pub const Modules = struct {
         const buf = try self.gpa.alloc(linux.pid_t, 8192);
         defer self.gpa.free(buf);
         const pids = cgroup.procs(g, buf) catch return error.IdentityUnverifiable;
-        var ar = std.heap.ArenaAllocator.init(self.gpa);
-        defer ar.deinit();
+        const sbuf = try self.gpa.alloc(u8, 16384);
+        defer self.gpa.free(sbuf);
         for (pids) |pid| {
-            _ = ar.reset(.retain_capacity);
-            const path = try std.fmt.allocPrint(ar.allocator(), "/proc/{d}/status", .{pid});
-            const text = std.Io.Dir.cwd().readFileAlloc(self.io, path, ar.allocator(), .limited(16384)) catch |e| switch (e) {
-                error.FileNotFound => continue, // exited meanwhile
+            var pb: [32]u8 = undefined;
+            const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/status", .{pid}) catch unreachable;
+            // procfs stats as size 0: read to EOF, never trust the size.
+            const text = platform.sys.readProc(path, sbuf) catch |e| switch (e) {
+                error.FileNotFound, error.NoSuchProcess => continue, // exited meanwhile
                 else => {
                     self.say("restart: {s}: cannot read {s}: {s}", .{ id, path, @errorName(e) });
                     return error.IdentityUnverifiable;

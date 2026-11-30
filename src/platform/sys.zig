@@ -89,6 +89,26 @@ pub fn readSmall(path: [*:0]const u8, buf: []u8) ?[]u8 {
     return buf[0..n];
 }
 
+/// Read a whole procfs/sysfs file into `buf`, looping read() until EOF.
+/// Such files stat as size 0, so size-trusting readers (readFileAlloc) see
+/// them empty. error.FileTooBig when `buf` fills before EOF (never a
+/// silently truncated result); other failures map through `errnoToError`.
+pub fn readProc(path: [*:0]const u8, buf: []u8) (Error || error{FileTooBig})![]u8 {
+    const fd: i32 = @intCast(try check(linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)));
+    defer _ = linux.close(fd);
+    var n: usize = 0;
+    while (true) {
+        if (n == buf.len) {
+            var probe: [1]u8 = undefined;
+            if (try checkRetry(linux.read, .{ fd, &probe, 1 }) == 0) return buf[0..n];
+            return error.FileTooBig;
+        }
+        const r = try checkRetry(linux.read, .{ fd, buf[n..].ptr, buf.len - n });
+        if (r == 0) return buf[0..n];
+        n += r;
+    }
+}
+
 /// Read a whole file into `arena`, up to `max` bytes. Null on any error.
 pub fn readAlloc(arena: std.mem.Allocator, path: [*:0]const u8, max: usize) ?[]u8 {
     const buf = arena.alloc(u8, max) catch return null;
@@ -326,6 +346,19 @@ test "readInt and readSmall on procfs" {
     var b: [16]u8 = undefined;
     const s = readSmall("/proc/self/stat", &b).?;
     try std.testing.expectEqual(@as(usize, 16), s.len);
+}
+
+test "readProc reads procfs files whose stat size is 0 until EOF" {
+    var st: linux.Statx = undefined;
+    _ = linux.statx(linux.AT.FDCWD, "/proc/self/status", 0, .{ .SIZE = true }, &st);
+    try std.testing.expectEqual(@as(u64, 0), st.size); // the trap readFileAlloc falls into
+    var buf: [16384]u8 = undefined;
+    const text = try readProc("/proc/self/status", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nUid:\t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\nGroups:\t") != null);
+    var tiny: [8]u8 = undefined;
+    try std.testing.expectError(error.FileTooBig, readProc("/proc/self/status", &tiny));
+    try std.testing.expectError(error.FileNotFound, readProc("/proc/self/no-such-file", &buf));
 }
 
 test "landlock abi and statfs" {

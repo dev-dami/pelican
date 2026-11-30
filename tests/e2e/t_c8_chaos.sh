@@ -19,6 +19,9 @@
 #           back hibernated and resume runs its program; an empty unmarked
 #           i-<id> (daemon killed mid-create) is reclaimed at resume and at
 #           startup; a clean stop leaves no empty runtime cgroup.
+#   adopt   kill -9 of a root daemon (outside systemd) with a running
+#           instance: restart re-adopts it (same pids, active, no identity
+#           mismatch from reading /proc/<pid>/status as empty).
 set -uo pipefail
 
 PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/bin/pelican}"
@@ -26,7 +29,7 @@ PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/
 [[ $(id -u) -eq 0 ]] || { echo "skip: t_c8_chaos needs root (cgroup memory limits)"; exit 0; }
 [[ -w /sys/fs/cgroup ]] || { echo "skip: no writable cgroup v2"; exit 0; }
 
-steps=("$@"); [[ ${#steps[@]} -eq 0 ]] && steps=(ghost oom disk restart)
+steps=("$@"); [[ ${#steps[@]} -eq 0 ]] && steps=(ghost oom disk restart adopt)
 
 n=0 failed=0
 ok()    { n=$((n + 1)); echo "ok $n - $*"; }
@@ -272,9 +275,26 @@ step_restart() {
   if [[ ! -d "$cg/runtime" || -z "$(tr -d '[:space:]' <"$cg/runtime/cgroup.procs" 2>/dev/null)" ]]; then ok "restart: runtime cgroup empty after a clean stop"; else notok "restart: processes left in runtime cgroup after a clean stop"; fi
 }
 
+step_adopt() {
+  setup adopt "$base_toml"
+  image
+  if ! dstart; then notok "adopt: daemon up"; diag "$(tail -n 20 "$work/daemon.log")"; return; fi
+  local out pids_before pids_after p alive=1
+  out="$(P spawn a1 --image minimal -- sh -c "sleep 100000; : $mark" 2>&1)"
+  if ! wait_state a1 active 10; then notok "adopt: a1 active"; diag "$out"; return; fi
+  pids_before="$(cat "$cg"/i-a1/cgroup.procs 2>/dev/null | sort | tr '\n' ' ')"
+  dkill9; dstart || { notok "adopt: daemon restarts"; diag "$(tail -n 20 "$work/daemon.log")"; return; }
+  pids_after="$(cat "$cg"/i-a1/cgroup.procs 2>/dev/null | sort | tr '\n' ' ')"
+  for p in $pids_before; do kill -0 "$p" 2>/dev/null || alive=0; done
+  if [[ -n "$pids_before" && $alive -eq 1 && "$pids_before" == "$pids_after" ]]; then ok "adopt: a1's processes survive a daemon kill -9 and restart"; else notok "adopt: a1's processes after restart"; diag "before=[$pids_before] after=[$pids_after]"; diag "$(grep 'restart:' "$work/daemon.log" | tail -n 5)"; fi
+  if [[ "$(state a1)" == active ]]; then ok "adopt: list shows a1 active after re-adopt"; else notok "adopt: a1 state after restart is '$(state a1)'"; fi
+  if ! grep -qE 'does not run as host uid|IdentityMismatch|IdentityUnverifiable' "$work/daemon.log"; then ok "adopt: no identity mismatch on re-adopt"; else notok "adopt: identity check refused a1"; diag "$(grep 'restart:' "$work/daemon.log" | tail -n 5)"; fi
+  dstop
+}
+
 for s in "${steps[@]}"; do
   case "$s" in
-    ghost|oom|disk|restart) "step_$s" ;;
+    ghost|oom|disk|restart|adopt) "step_$s" ;;
     *) echo "t_c8_chaos: unknown step $s" >&2; exit 2 ;;
   esac
 done
