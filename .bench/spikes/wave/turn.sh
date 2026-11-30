@@ -11,6 +11,6 @@ c="$(turn_cmd $k $h $r)"
 eval "$c" >$out 2>$h/last.err
 rc=$?
 # children CPU (user sys) of this turn, for CPU-per-turn accounting
-[ -n "$TURNLOG" ] && echo "$k $id $r $rc $(times | tail -1)" >> $TURNLOG
+times > $h/times; [ -n "$TURNLOG" ] && echo "$k $id $r $rc $(tail -1 $h/times)" >> $TURNLOG
 if [ $k = claude ] && [ ! -s $h/sid ]; then jq -r .session_id $out 2>/dev/null > $h/sid; fi
 exit $rc

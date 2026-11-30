@@ -27,6 +27,9 @@ env_key = "MOCK_OPENAI_KEY"
 wire_api = "responses"
 request_max_retries = 1
 stream_max_retries = 1
+[features]
+plugins = false
+apps = false
 T
   fi
   echo $h
