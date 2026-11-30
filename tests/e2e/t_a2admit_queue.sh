@@ -170,6 +170,10 @@ turn_timeout = "120s"
 claude_api_key_file = "$work/etc/claude.key"
 openai_api_key_file = "$work/etc/openai.key"
 
+[agents.gateway]
+# a2-creds: the base URLs are the gateway's upstreams (plain http to loopback).
+allow_http_loopback = true
+
 [governor]
 max_live_turns = 2
 queue_timeout = "150s"
