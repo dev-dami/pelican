@@ -55,7 +55,15 @@ UMask=0027
 #   ProtectKernelTunables    makes /sys read-only, including the cgroup tree
 #   ProtectHostname          seccomp-blocks sethostname inside instances
 #   MemoryDenyWriteExecute   breaks JIT runtimes (node, java) in instances
-#   PrivateDevices, CapabilityBoundingSet   rootfs setup needs CAP_SYS_ADMIN
+#   PrivateDevices, CapabilityBoundingSet   rootfs setup needs CAP_SYS_ADMIN;
+#                            each full-rung launch creates the user namespace
+#                            as the instance's host ids (so its inotify and
+#                            userns counts are charged there, not to root),
+#                            which needs CAP_SETPCAP CAP_SETUID CAP_SETGID.
+#                            Without them the daemon refuses to start.
+#   SystemCallFilter         ~@setuid breaks that same switch (refusal at
+#                            start with SystemCallErrorNumber=EPERM, SIGSYS
+#                            without); any filter is inherited by instances.
 #   NoNewPrivileges          alone it is fine, but with ANY seccomp-based
 #                            option (each of LockPersonality,
 #                            SystemCallArchitectures, ProtectClock,
