@@ -439,9 +439,12 @@ fi
 
 # --- p. OOM kill is reported: <id>.failed with reason "oom" -----------------------
 if [[ $is_root -eq 1 ]]; then
+  # Subscribe first: the await client must be up (and its request in)
+  # before the trigger, however loaded the host is.
   P await oom1.failed --timeout 25s >"$work/oom.out" 2>&1 &
   aw=$!
-  sleep 0.3
+  for _ in $(seq 50); do pgrep -f "await oom1.failed" >/dev/null && break; sleep 0.1; done
+  sleep 1
   P emit t.oom >/dev/null 2>&1
   wait "$aw"; arc=$?
   if [[ $arc -eq 0 ]] && grep -q '"reason":"oom"' "$work/oom.out"; then ok "OOM-killed instance: oom1.failed with reason oom"

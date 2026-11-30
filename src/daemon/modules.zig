@@ -807,6 +807,10 @@ pub const Modules = struct {
                 continue;
             }
             self.say("governor: evict {s} ({s}, frees {d} bytes)", .{ ev.id, @tagName(ev.reason), ev.freed });
+            // An OOM kill not yet reported by the exit path (the eviction
+            // won the race): read before the cgroup goes, reported once
+            // the eviction is confirmed.
+            const oom = if (ev.reason == .oom_killed) self.oomPeek(ev.id) else null;
             const r = self.hibernate(a, ev.id);
             if (r == .fail) {
                 self.say("governor: evict {s}: {s}", .{ ev.id, r.fail.message });
@@ -814,6 +818,10 @@ pub const Modules = struct {
                 continue;
             }
             // Reported only now: the cgroup removal is confirmed.
+            if (oom) |count| {
+                if (self.cg_info.getPtr(ev.id)) |ci| ci.oom_reported = count;
+                self.publishFailed(ev.id, null, "oom");
+            }
             self.notify(ev.id, "evicted", @tagName(ev.reason));
         }
         for (plan.limits) |l| {
@@ -1451,11 +1459,30 @@ pub const Modules = struct {
     /// The instance's memory.events oom_kill rose since the last exit or
     /// OOM we reported for this cgroup generation.
     fn oomSince(self: *Modules, name: []const u8) bool {
-        const g = self.groupFor(name) orelse return false;
-        const s = cgroup.stats(g.*) catch return false;
-        const ci = self.cg_info.getPtr(name) orelse return false;
-        defer ci.oom_reported = s.events_oom_kill;
-        return s.events_oom_kill > ci.oom_reported;
+        const count = self.oomPeek(name) orelse return false;
+        if (self.cg_info.getPtr(name)) |ci| ci.oom_reported = count;
+        return true;
+    }
+
+    /// The new oom_kill count when it rose past the last reported one.
+    fn oomPeek(self: *Modules, name: []const u8) ?u64 {
+        const g = self.groupFor(name) orelse return null;
+        const s = cgroup.stats(g.*) catch return null;
+        const ci = self.cg_info.getPtr(name) orelse return null;
+        return if (s.events_oom_kill > ci.oom_reported) s.events_oom_kill else null;
+    }
+
+    /// `<id>.failed` for the owner: `code` (exit code or signal, null =
+    /// unknown) and `reason` ("" = none).
+    fn publishFailed(self: *Modules, name: []const u8, code: ?struct { exited: bool, v: i32 }, reason: []const u8) void {
+        const oa = self.out_arena.allocator();
+        var o = protocol.Obj.init(oa);
+        o.str(oa, "instance", oa.dupe(u8, name) catch return) catch return;
+        if (code) |c| o.int(oa, if (c.exited) "exit_code" else "signal", c.v) catch return;
+        if (reason.len > 0) o.str(oa, "reason", reason) catch return;
+        const topic = std.fmt.allocPrint(oa, "{s}.failed", .{name}) catch return;
+        self.say("instance {s} -> {s}{s}{s}", .{ name, topic, if (reason.len > 0) " reason " else "", reason });
+        self.publish(topic, "pelican", o.value(), name);
     }
 
     /// limits_only host exec (gated by `decide`; not a security boundary).
@@ -1491,8 +1518,15 @@ pub const Modules = struct {
     /// process stays tracked (and charged) for a retry.
     fn stopProc(self: *Modules, name: []const u8) bool {
         const p = self.procs.getPtr(name) orelse return true;
+        // Already dead from an OOM kill the exit path has not reported
+        // yet: reported here, once the stop is confirmed.
+        const oom = if (pidfdGone(p.child.pidfd, 0)) self.oomPeek(name) else null;
         // Everything in the instance cgroup goes, not just the main pid.
         if (!self.killChildNs(p.child, name, p.pidns_ino)) return false;
+        if (oom) |count| {
+            if (self.cg_info.getPtr(name)) |ci| ci.oom_reported = count;
+            self.publishFailed(name, null, "oom");
+        }
         const kv = self.procs.fetchRemove(name).?;
         kv.value.arena.deinit();
         self.gpa.destroy(kv.value.arena);
@@ -2025,6 +2059,10 @@ pub const Modules = struct {
         for (done.items) |x| {
             if (self.adopted.remove(x.name)) {
                 self.st.transition(x.name, .idle) catch {};
+                if (self.oomSince(x.name)) {
+                    self.publishFailed(x.name, null, "oom");
+                    continue;
+                }
                 const oa = self.out_arena.allocator();
                 var o = protocol.Obj.init(oa);
                 o.str(oa, "instance", x.name) catch {};
@@ -3016,6 +3054,29 @@ test "jf: pre-go commits the pid record before release; no pid namespace or a fa
     try std.testing.expect(PreGoCtx.run(&c3, me_pid, linux.CLONE.NEWPID));
     try std.testing.expect(c3.wrote and linux.errno(linux.access(recp, 0)) == .SUCCESS);
     m.dropPidRecord("pg");
+}
+
+test "jf: an OOM kill is reported once across exit, eviction and stop paths" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    const g = try fakeGroup(a, root, "cg-oom", 0);
+    try m.trackGroup("o1", g);
+    defer {
+        var gv = m.groups.fetchRemove("o1").?.value;
+        gv.close();
+    }
+    try std.testing.expect(m.oomPeek("o1") == null);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ g.path, "memory.events" }), .data = "oom 1\noom_kill 2\n" });
+    // Peek (the eviction path reads before the cgroup goes) does not
+    // consume; the first path that reports does, the next sees nothing.
+    try std.testing.expectEqual(@as(?u64, 2), m.oomPeek("o1"));
+    try std.testing.expect(m.oomSince("o1"));
+    try std.testing.expect(!m.oomSince("o1"));
+    try std.testing.expect(m.oomPeek("o1") == null);
 }
 
 test "jf: per-instance caps default to pids 4096 / swap 0 and survive every limit write" {
