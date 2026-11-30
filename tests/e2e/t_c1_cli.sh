@@ -21,6 +21,8 @@ export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_
 unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
 mkdir -p "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"
 chmod 700 "$PELICAN_RUN_DIR"
+# Root: instance root maps onto security.sandbox_user; run.sh provides a temp one.
+[[ -n "${PELICAN_TEST_SANDBOX_USER:-}" ]] && printf '[security]\nsandbox_user = "%s"\n' "$PELICAN_TEST_SANDBOX_USER" >"$PELICAN_CONFIG_DIR/pelican.toml"
 cg="$(mktemp -u /sys/fs/cgroup/pelican-test-c1cli-XXXXXX)"
 cg_ours=0; [[ -e "$cg" ]] || cg_ours=1
 mark="c1climark-$$-$RANDOM"

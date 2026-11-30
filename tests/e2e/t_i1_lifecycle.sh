@@ -95,7 +95,7 @@ else
   work="$(mktemp -d /tmp/pelican-i1-XXXX)"; own_work=1
 fi
 export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
-unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE PELICAN_SANDBOX_USER   # this run's own sandbox user, via config
+unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
 mkdir -p "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"
 chmod 700 "$PELICAN_RUN_DIR"
 

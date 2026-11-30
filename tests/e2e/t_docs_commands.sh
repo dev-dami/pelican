@@ -119,6 +119,8 @@ host_before="$(live_host)"
 
 mkdir -m 0700 "$T/cfg" "$T/data" "$T/run"
 export PELICAN_CONFIG_DIR="$T/cfg" PELICAN_DATA_DIR="$T/data" PELICAN_RUN_DIR="$T/run"
+# Root: instance root maps onto security.sandbox_user; run.sh provides a temp one.
+[[ -n "${PELICAN_TEST_SANDBOX_USER:-}" ]] && printf '[security]\nsandbox_user = "%s"\n' "$PELICAN_TEST_SANDBOX_USER" >"$PELICAN_CONFIG_DIR/pelican.toml"
 unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
 # run_argv: run W (with our binary for argv[0]) with "hello" on stdin.
 run_argv() {

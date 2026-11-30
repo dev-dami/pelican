@@ -142,7 +142,6 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     var settings = opts.settings;
     if (paths.cgroup_root == null and mode == .root and nonEmpty(ctx.env.get("INVOCATION_ID")) != null and settings.cgroup_mode == null)
         settings.cgroup_mode = .delegated; // systemd unit with Delegate=yes
-    if (settings.sandbox_user == null) settings.sandbox_user = nonEmpty(ctx.env.get("PELICAN_SANDBOX_USER"));
     const mods = try modules.Modules.init(ctx.gpa, ctx.io, paths, mode, ctx.err, settings);
     defer mods.deinit();
 

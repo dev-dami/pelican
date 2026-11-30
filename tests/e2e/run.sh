@@ -12,14 +12,16 @@ if [[ ! -x "$PELICAN" ]]; then
 fi
 export PELICAN
 
-# As root the full rung maps instance root onto a sandbox user: one temp
-# account for the whole run (tests may make their own), never pelican-sandbox.
+# As root the full rung maps instance root onto security.sandbox_user: one
+# temp account for the whole run, never pelican-sandbox. Tests that start a
+# root daemon put it in their pelican.toml (PELICAN_TEST_SANDBOX_USER is read
+# by the tests only; the daemon knows no such variable).
 sb_created=""
-if [[ $(id -u) -eq 0 && -z "${PELICAN_SANDBOX_USER:-}" ]]; then
+if [[ $(id -u) -eq 0 && -z "${PELICAN_TEST_SANDBOX_USER:-}" ]]; then
   sb="ptsbrun$$"; sb="${sb:0:31}"
   if ! id -u "$sb" >/dev/null 2>&1 && useradd --system --no-create-home --shell /usr/sbin/nologin "$sb"; then
     sb_created="$sb"
-    export PELICAN_SANDBOX_USER="$sb"
+    export PELICAN_TEST_SANDBOX_USER="$sb"
     trap 'pkill -KILL -u "$sb_created" 2>/dev/null; sleep 0.2; userdel "$sb_created" 2>/dev/null || echo "run.sh: could not delete user $sb_created" >&2' EXIT
   fi
 fi

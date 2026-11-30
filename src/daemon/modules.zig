@@ -46,9 +46,6 @@ pub const Settings = struct {
     exec_gid: u32 = 65534,
     /// Test override for the probed rung.
     rung: ?platform.Rung = null,
-    /// Tests (env PELICAN_SANDBOX_USER): overrides security.sandbox_user,
-    /// so an e2e run uses its own temp account.
-    sandbox_user: ?[]const u8 = null,
     /// Tests: false skips the host probe (rung unknown unless `rung` is set).
     probe_rung: bool = true,
     /// Tests: false skips cgroup setup entirely.
@@ -539,7 +536,6 @@ pub const Modules = struct {
     }
 
     fn sandboxName(self: *Modules) []const u8 {
-        if (self.settings.sandbox_user) |u| return u;
         return if (@hasField(config.Security, "sandbox_user")) self.cfg.security.sandbox_user else "pelican-sandbox";
     }
 
