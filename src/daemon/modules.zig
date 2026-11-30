@@ -850,12 +850,18 @@ pub const Modules = struct {
             self.setLaunchDiag("egress proxy: instance {s}: pid {d} exited while its net namespace was opened", .{ name, pid });
             return error.EgressProxyFailed;
         }
+        return self.egressListenFd(name, netns, expect);
+    }
+
+    /// The listener in the namespace of an already opened (pinned) netns
+    /// fd, whose identity must equal `expect` when given. Diag on failure.
+    fn egressListenFd(self: *Modules, name: []const u8, netns: i32, expect: ?egress.proxy.NsId) !i32 {
         const got = egress.proxy.NsId.ofFd(netns) orelse {
             self.setLaunchDiag("egress proxy: instance {s}: cannot stat its net namespace", .{name});
             return error.EgressProxyFailed;
         };
         if (expect) |want| if (!got.eql(want)) {
-            self.setLaunchDiag("egress proxy: instance {s}: pid {d} is no longer in the validated net namespace", .{ name, pid });
+            self.setLaunchDiag("egress proxy: instance {s}: its net namespace is not the validated one", .{name});
             return error.EgressProxyFailed;
         };
         var userns: i32 = -1;
@@ -912,15 +918,20 @@ pub const Modules = struct {
         const pids = try self.allProcs(g);
         defer self.gpa.free(pids.buf);
         var want: ?egress.proxy.NsId = null;
-        var first: ?linux.pid_t = null;
+        // The netns fd of the first pinned member in it: the proxy binds
+        // through this very fd, never through a pid again.
+        var kept: i32 = -1;
+        defer if (kept >= 0) fsx.closeFd(kept);
         for (pids.list) |pid| {
-            var pb: [64]u8 = undefined;
-            const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
-            const ns = egress.proxy.NsId.ofPath(path) orelse {
-                // Exited meanwhile is fine; unreadable while alive is not.
-                if (!pidExists(pid)) continue;
-                return error.NetnsUnverifiable;
+            const m = pinMember(pid, g);
+            const fd = switch (m) {
+                .gone => continue, // exited (or reaped) meanwhile: next member
+                .err => return error.NetnsUnverifiable,
+                .netns => |f| f,
             };
+            var close_fd = true;
+            defer if (close_fd) fsx.closeFd(fd);
+            const ns = egress.proxy.NsId.ofFd(fd) orelse return error.NetnsUnverifiable;
             if (ns.eql(host)) {
                 if (self.cfg.security.network == .host) continue;
                 // Deny on a host that refused the namespace: launched with
@@ -936,15 +947,16 @@ pub const Modules = struct {
                 }
             } else {
                 want = ns;
-                first = pid;
+                kept = fd;
+                close_fd = false;
             }
         }
         if (!self.wantEgress(rung)) return null;
-        const pid = first orelse {
-            self.say("restart: {s}: no process in its own net namespace to restore the egress proxy in; refusing to re-adopt it", .{id});
+        if (kept < 0) {
+            self.say("restart: {s}: no live process in its own net namespace to restore the egress proxy in; refusing to re-adopt it", .{id});
             return error.NetnsUnverifiable;
-        };
-        const lfd = self.egressListen(id, pid, want) catch {
+        }
+        const lfd = self.egressListenFd(id, kept, want) catch {
             self.say("restart: {s}: egress proxy not restored ({s}); refusing to re-adopt it (it is stopped; resume starts it fresh)", .{ id, self.launchDiag() });
             return error.EgressProxyFailed;
         };
@@ -3890,15 +3902,42 @@ const PreGoCtx = struct {
     }
 };
 
+/// One cgroup member, pinned: its net namespace fd, or gone, or doubt.
+const Pinned = union(enum) { netns: i32, gone, err };
+
+/// Pin `pid` with a pidfd, prove the pinned process is (still) in `g`
+/// (cgroup.pidInSubtree on the pidfd: no reuse can slip in after the pin),
+/// open its ns/net, and confirm the process is still alive, so the fd is
+/// the namespace of a real member. Exited, reaped or moved away: gone.
+fn pinMember(pid: linux.pid_t, g: cgroup.Group) Pinned {
+    const prc = linux.pidfd_open(pid, 0);
+    switch (linux.errno(prc)) {
+        .SUCCESS => {},
+        .SRCH => return .gone,
+        else => return .err,
+    }
+    const pidfd: i32 = @intCast(prc);
+    defer fsx.closeFd(pidfd);
+    const inside = cgroup.pidInSubtree(.{ .pidfd = pidfd }, g) catch |e| return if (e == error.NotFound) .gone else .err;
+    if (!inside) return .gone;
+    var pb: [64]u8 = undefined;
+    const np = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
+    const nrc = linux.open(np, .{ .CLOEXEC = true }, 0);
+    switch (linux.errno(nrc)) {
+        .SUCCESS => {},
+        .NOENT, .SRCH => return .gone,
+        else => return .err,
+    }
+    const fd: i32 = @intCast(nrc);
+    if (pidfdGone(pidfd, 0)) {
+        fsx.closeFd(fd);
+        return .gone;
+    }
+    return .{ .netns = fd };
+}
+
 /// NS_GET_USERNS (_IO(0xb7, 0x1)): the user namespace owning a namespace fd.
 const ns_get_userns: u32 = 0xb701;
-
-/// Whether /proc/<pid> exists (false once the pid is gone).
-fn pidExists(pid: linux.pid_t) bool {
-    var pb: [32]u8 = undefined;
-    const p = std.fmt.bufPrintZ(&pb, "/proc/{d}", .{pid}) catch return false;
-    return linux.errno(linux.access(p, linux.F_OK)) != .NOENT;
-}
 
 /// Wait up to `ms` for the process behind `pidfd` to exit (zombie counts).
 fn pidfdGone(pidfd: i32, ms: u32) bool {
