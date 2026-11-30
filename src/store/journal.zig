@@ -45,7 +45,8 @@
 //! is truncated, and only when the COMMIT boundary is certain: with no valid
 //! slot, or only an older one, a bad tail fails closed (Corrupt) instead of
 //! being cut. Every referenced
-//! segment is verified, and MANIFEST durably republished, before any
+//! segment is verified, and MANIFEST made durable (a dir fsync, never a
+//! rewrite, so a full disk cannot stop an open), before any
 //! unreferenced segment file is deleted.
 //!
 //! MANIFEST publication has three outcomes (`Commit`): committed;
@@ -54,7 +55,7 @@
 //! either MANIFEST may survive a crash). On uncertain both segment sets are
 //! kept on disk and the journal turns read-only (`error.JournalFailed`,
 //! reason in the diag); the next open verifies whichever MANIFEST is on
-//! disk, republishes it durably and only then deletes unreferenced
+//! disk, makes it durable (dir fsync) and only then deletes unreferenced
 //! segments. A failed flush blocks appends (`error.JournalFailed`) until a
 //! `sync` succeeds, so the pending buffer cannot grow; a failed segment
 //! fsync or a failed cut-back after a failed write makes the journal
@@ -390,8 +391,13 @@ pub const Journal = struct {
                 try j.scanSegment(g, g == last, committed, cut);
             }
             // 2. Make the MANIFEST we verified durable (it may be one whose
-            // publication was uncertain).
-            try j.publishOrFail(j.gens.items, j.next_seq);
+            // publication was uncertain: renamed, dir fsync failed). Its
+            // bytes were fsynced before the rename, so the dir fsync is all
+            // that is missing; rewriting the same segment list would need
+            // free space and stop a full-disk daemon from ever starting.
+            // `next` in it stays a valid floor: the segments it names still
+            // hold every newer seq, and rotation/compaction republish it.
+            try fsutil.fsyncDir(dir);
             // 3. Only now retire segments it does not reference.
             for (on_disk) |g| {
                 if (std.mem.indexOfScalar(u64, j.gens.items, g) == null) {
@@ -1406,6 +1412,28 @@ test "uncertain MANIFEST during rotation: read-only, both sets kept, reopen repu
     try testing.expectEqual(@as(usize, 1), try countRecords(&j));
     _ = try j.appendDurable(.event, "after");
     try testing.expectEqual(@as(usize, 2), try countRecords(&j));
+}
+
+test "reopen does not rewrite an unchanged MANIFEST (a full disk must not stop startup)" {
+    var td: TestDir = .{};
+    const dd = try td.make("jfull");
+    defer td.remove();
+    var before: [4096]u8 = undefined;
+    var before_len: usize = 0;
+    {
+        var j = try Journal.open(testing.allocator, testing.io, dd, .{});
+        defer j.close();
+        _ = try j.appendDurable(.event, "one");
+        _ = try j.appendDurable(.event, "two");
+        before_len = (try j.dir.readFile(testing.io, manifest_name, &before)).len;
+    }
+    // Any MANIFEST write at open fails (as MANIFEST.tmp would on ENOSPC).
+    var j = try Journal.open(testing.allocator, testing.io, dd, .{ .faults = .{ .point = .manifest_write } });
+    defer j.close();
+    try testing.expectEqual(Health.ok, j.healthState());
+    try testing.expectEqual(@as(usize, 2), try countRecords(&j));
+    var after: [4096]u8 = undefined;
+    try testing.expectEqualStrings(before[0..before_len], try j.dir.readFile(testing.io, manifest_name, &after));
 }
 
 test "uncertain MANIFEST during compaction keeps both sets; either MANIFEST recovers" {
