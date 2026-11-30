@@ -1428,14 +1428,27 @@ const NsOwner = struct {
 
     /// `restore` that reports the first failed step instead of exiting.
     fn restoreChecked(s: Saved) ?Failed {
-        var rc = linux.setresuid(keep, 0, keep);
-        if (!sys.ok(rc)) return .{ .step = "euid 0", .err = sys.errnoOf(rc) };
-        rc = linux.setresgid(keep, s.egid, keep);
-        if (!sys.ok(rc)) return .{ .step = "egid", .err = sys.errnoOf(rc) };
-        _ = linux.syscall1(.setfsuid, s.fsuid);
-        _ = linux.syscall1(.setfsgid, s.fsgid);
-        if (linux.syscall1(.setfsuid, keep) != s.fsuid or linux.syscall1(.setfsgid, keep) != s.fsgid)
-            return .{ .step = "filesystem ids", .err = .PERM };
+        // Only the ids `become` got to change: when it failed at the first
+        // set*id (a seccomp filter on @setuid), calling set*id here again
+        // would fail the same way. get[e]uid/get[e]gid are never filtered.
+        var rc: usize = 0;
+        var moved = false;
+        if (linux.geteuid() != 0) {
+            moved = true;
+            rc = linux.setresuid(keep, 0, keep);
+            if (!sys.ok(rc)) return .{ .step = "euid 0", .err = sys.errnoOf(rc) };
+        }
+        if (linux.getegid() != s.egid) {
+            moved = true;
+            rc = linux.setresgid(keep, s.egid, keep);
+            if (!sys.ok(rc)) return .{ .step = "egid", .err = sys.errnoOf(rc) };
+        }
+        if (moved) {
+            _ = linux.syscall1(.setfsuid, s.fsuid);
+            _ = linux.syscall1(.setfsgid, s.fsgid);
+            if (linux.syscall1(.setfsuid, keep) != s.fsuid or linux.syscall1(.setfsgid, keep) != s.fsgid)
+                return .{ .step = "filesystem ids", .err = .PERM };
+        }
         rc = linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), s.bits, 0, 0, 0);
         if (!sys.ok(rc)) return .{ .step = "securebits", .err = sys.errnoOf(rc) };
         // PR_SET_DUMPABLE takes only 0 or 1. A daemon that started as 2
