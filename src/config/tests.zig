@@ -202,6 +202,11 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     try f.bad("[scheduler]\ncalm_ticks = 0\n", 2, "calm_ticks must be at least 1");
     try f.bad("[scheduler]\nhard_limit_mode = \"lenient\"\n", 2, "one of: \"overcommit\" \"strict\"");
     try f.bad("[security]\nsandbox_user = \"\"\n", 2, "security.sandbox_user must be a user name");
+    try f.bad("[security]\nuid_range = \"100000\"\n", 2, "security.uid_range must be");
+    try f.bad("[security]\nuid_range = \"10:65536\"\n", 2, "security.uid_range must be");
+    try f.bad("[security]\nuid_range = \"100000:1\"\n", 2, "security.uid_range must be");
+    try f.bad("[security]\nuid_range = \"4294967000:1000\"\n", 2, "security.uid_range must be");
+    try t.expectEqualStrings("100000:65536", (try f.ok("[security]\nuid_range = \"100000:65536\"\n")).security.uid_range);
     try f.bad("[security]\nsandbox_user = \"Root!\"\n", 2, "sandbox_user");
     try f.bad("[security]\nsocket_group = \"\"\n", 2, "leave the key out");
     try f.bad("[security]\nsocket_group = \"-x\"\n", 2, "security.socket_group must be a group name");

@@ -344,6 +344,23 @@ Pelican picks the strongest isolation the host allows when the daemon starts.
 | `light` | rootless where user namespaces are restricted (Ubuntu 24.04 by default) | user (unmapped), pid, net, ipc and uts namespaces; no private filesystem view, so Landlock pins the workspace; network `deny`: own net namespace plus Landlock TCP bind/connect denial (ABI 4+), network `allow`: host net namespace (host 127.0.0.1 services included) with TCP left alone; seccomp (also blocks creating unix sockets, which Landlock does not cover); `no_new_privs`; rlimits; cgroup limits if delegated |
 | `limits_only` | no usable namespaces | resource limits only. **This is not a security boundary.** Instances can see and touch everything the daemon's user can. |
 
+**Instance ids (root).** Each full-rung instance runs as its own host
+uid/gid, taken from `security.uid_range = "<start>:<count>"` or, when that
+is empty, the `pelican` entry of `/etc/subuid` and `/etc/subgid`, e.g.:
+
+    echo pelican:2100000000:65536 >>/etc/subuid
+    echo pelican:2100000000:65536 >>/etc/subgid
+
+No account, group or other user's subordinate range may use those ids (the
+daemon refuses full launches and says why). One id is reserved for the
+daemon's startup probe, so `count` ids serve `count - 1` instances. The
+instance's user namespace is owned by that id, so only the instance holds
+capabilities in it, and the kernel's per-user counts (inotify instances
+and watches, nested user namespaces) are its own budget, never host
+root's. Each instance may nest at most 64 user namespaces. Without a
+range every instance shares `security.sandbox_user` and the daemon warns
+at startup: a process running as that user could enter every instance.
+
 **Network.** With `security.network = "deny"` (the default) an instance
 gets its own empty net namespace (loopback only).
 

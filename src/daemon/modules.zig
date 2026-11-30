@@ -21,6 +21,7 @@ const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
 const fsx = @import("fsx.zig");
+const uidpool = @import("uidpool.zig");
 const egress = @import("../egress/root.zig");
 
 pub const Paths = struct {
@@ -218,7 +219,12 @@ pub const Modules = struct {
     /// Child.reduced of the last light launch, described (gpa).
     reduced_note: []u8 = &.{},
     last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false } = .{},
-    sandbox: ?struct { uid: u32, gid: u32 } = null,
+    sandbox: ?HostIds = null,
+    /// Root, rung full: one host uid/gid per instance (see uidpool). null:
+    /// no range configured (instances share `sandbox`, warned) or a range
+    /// that is unusable (`pool_err` says why; full launches are refused).
+    pool: ?uidpool.Range = null,
+    pool_err: []const u8 = "",
     /// The last launch's isolation diagnostic (the failing step), for the
     /// client's error; empty = none.
     launch_diag: [400]u8 = undefined,
@@ -353,7 +359,10 @@ pub const Modules = struct {
         }
         // Root: light drops to the sandbox user and full maps the
         // instance root onto it; never host root.
-        if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) m.sandbox = m.sandboxUser();
+        if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) {
+            if (m.rung == .full) m.resolvePool();
+            m.sandbox = m.sandboxUser();
+        }
         if (settings.probe_rung) m.probeLaunch();
         if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
         return m;
@@ -553,6 +562,8 @@ pub const Modules = struct {
     fn sandboxUser(self: *Modules) @FieldType(Modules, "sandbox") {
         const name = self.sandboxName();
         const pw = lookupUser(self.perm.allocator(), self.io, name) orelse {
+            // Full rung with a uid pool: instances never run as it.
+            if (self.pool != null) return null;
             self.degrade(std.fmt.allocPrint(self.perm.allocator(), "isolation: {s} rung as root needs user '{s}' (security.sandbox_user); create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}", .{ if (self.rung) |r| @tagName(r) else "", name, name }) catch "isolation: sandbox user missing") catch {};
             return null;
         };
@@ -561,6 +572,61 @@ pub const Modules = struct {
             return null;
         }
         return .{ .uid = pw.uid, .gid = pw.gid };
+    }
+
+    /// Root, rung full: pick the uid range and check that no account and
+    /// not the shared sandbox user (light's identity) lives in it.
+    fn resolvePool(self: *Modules) void {
+        const pa = self.perm.allocator();
+        const cfg_range = if (@hasField(config.Security, "uid_range")) self.cfg.security.uid_range else "";
+        const cwd = std.Io.Dir.cwd();
+        const su = cwd.readFileAlloc(self.io, "/etc/subuid", pa, .limited(1 << 20)) catch null;
+        const sg = cwd.readFileAlloc(self.io, "/etc/subgid", pa, .limited(1 << 20)) catch null;
+        const got = uidpool.resolve(cfg_range, su, sg, "pelican");
+        const r = got.range orelse {
+            if (got.source == .config) {
+                self.poolRefuse("security.uid_range \"{s}\" is not \"<start>:<count>\"", .{cfg_range});
+            } else {
+                self.say("isolation: WARNING: no uid range (security.uid_range, or a 'pelican' entry in /etc/subuid and /etc/subgid): every full-rung instance shares the host uid of '{s}', so a process running as that user holds every capability in each instance's user namespace; set security.uid_range = \"<start>:<count>\"", .{self.sandboxName()});
+            }
+            return;
+        };
+        const what = if (got.source == .config) "security.uid_range" else "the pelican entry of /etc/subuid and /etc/subgid";
+        if (cwd.readFileAlloc(self.io, "/etc/passwd", pa, .limited(1 << 22)) catch null) |pw| if (uidpool.accountInRange(pw, r, false)) |n|
+            return self.poolRefuse("{s} ({d}:{d}) contains the uid of account '{s}'; instance ids must belong to no account", .{ what, r.uid, r.count, n });
+        if (cwd.readFileAlloc(self.io, "/etc/group", pa, .limited(1 << 22)) catch null) |gr| if (uidpool.accountInRange(gr, r, true)) |n|
+            return self.poolRefuse("{s} (gids {d}:{d}) contains the gid of group '{s}'; instance ids must belong to no account", .{ what, r.gid, r.count, n });
+        for ([_]?[]const u8{ su, sg }, [_]u32{ r.uid, r.gid }, [_][]const u8{ "subuid", "subgid" }) |txt, start, file| if (txt) |x| if (uidpool.subidOverlap(x, start, r.count, "pelican")) |n|
+            return self.poolRefuse("{s} overlaps the /etc/{s} range of '{s}' (its rootless containers could run as an instance's ids)", .{ what, file, n });
+        self.pool = r;
+        self.say("isolation: full-rung instances get their own host uid/gid from {s}: uids {d}..{d}, gids {d}..{d} ({d} instances)", .{ what, r.uid, r.uid + r.count - 1, r.gid, r.gid + r.count - 1, r.slots() });
+    }
+
+    fn poolRefuse(self: *Modules, comptime fmt: []const u8, args: anytype) void {
+        const pa = self.perm.allocator();
+        self.pool_err = std.fmt.allocPrint(pa, fmt, args) catch "unusable uid range";
+        self.degrade(std.fmt.allocPrint(pa, "isolation: {s}; full launches are refused", .{self.pool_err}) catch "isolation: unusable uid range") catch {};
+    }
+
+    /// Root, rung full: the ids instance `name` runs as. Its launch record
+    /// first (a pool slot, or a legacy shared id it keeps until destroyed),
+    /// else the first slot no record holds. Rootless, light, limits_only
+    /// and no pool: the daemon-wide launch identity.
+    fn instanceIds(self: *Modules, name: []const u8) !HostIds {
+        if (linux.geteuid() != 0 or self.rung != .full) return self.launchIdentity();
+        if (self.pool_err.len > 0) return error.UidRangeUnusable;
+        const r = self.pool orelse return self.launchIdentity();
+        if (self.host_ids.get(name)) |rec| if (rec.uid != 0 and rec.gid != 0) {
+            if (!r.holds(.{ .uid = rec.uid, .gid = rec.gid }))
+                self.say("isolation: {s} keeps host uid {d} gid {d} from before the uid range (shared with other instances); destroy and spawn it again for its own uid", .{ name, rec.uid, rec.gid });
+            return rec;
+        };
+        var held: std.ArrayList(uidpool.Ids) = .empty;
+        defer held.deinit(self.gpa);
+        var it = self.host_ids.iterator();
+        while (it.next()) |kv| if (!std.mem.eql(u8, kv.key_ptr.*, name)) try held.append(self.gpa, .{ .uid = kv.value_ptr.uid, .gid = kv.value_ptr.gid });
+        const ids = uidpool.alloc(r, held.items) orelse return error.UidRangeFull;
+        return .{ .uid = ids.uid, .gid = ids.gid };
     }
 
     /// Open data_dir/instances/<name>/<sub> beneath the trusted data dir
@@ -621,7 +687,8 @@ pub const Modules = struct {
 
     /// "" = the probe program ran and exited 0; else why not (arena `a`).
     fn probeLaunchRun(self: *Modules, a: std.mem.Allocator, rung: platform.Rung) ![]const u8 {
-        if (linux.geteuid() == 0 and self.sandbox == null) return "no sandbox user";
+        if (linux.geteuid() == 0 and rung == .full and self.pool_err.len > 0) return self.pool_err;
+        if (linux.geteuid() == 0 and self.sandbox == null and !(rung == .full and self.pool != null)) return "no sandbox user";
         const dir = try std.fmt.allocPrint(a, "{s}/.rung-probe-{d}", .{ self.paths.data_dir, linux.getpid() });
         const cwd = std.Io.Dir.cwd();
         cwd.deleteTree(self.io, dir) catch {};
@@ -656,7 +723,10 @@ pub const Modules = struct {
             if (linux.errno(lrc) != .SUCCESS) return "cannot open the probe layer";
             low_fd = @intCast(lrc);
             spec.rootfs = .{ .lower = &.{low}, .lower_fds = try a.dupe(i32, &.{low_fd}), .upper = up, .work = wk };
-            if (self.sandbox) |sb| {
+            // With a uid pool the probe runs as its reserved last slot,
+            // never an instance's ids.
+            const probe_ids: ?HostIds = if (self.pool) |r| .{ .uid = r.probe().uid, .gid = r.probe().gid } else if (self.sandbox) |sb| .{ .uid = sb.uid, .gid = sb.gid } else null;
+            if (probe_ids) |sb| {
                 spec.uid_map = .{ .outside = sb.uid };
                 spec.gid_map = .{ .outside = sb.gid };
                 for ([_][]const u8{ ws, up, wk }) |d| chownPath(d, sb.uid, sb.gid);
@@ -844,7 +914,7 @@ pub const Modules = struct {
     /// (durable: the store fsyncs the checkpoint).
     fn persistSpec(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec, owner: u32) !void {
         if (self.fail_persist) return error.InjectedFailure;
-        const ids = self.launchIdentity();
+        const ids = try self.instanceIds(name);
         const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid }, .{});
         _ = try self.st.checkpoint(name, blob, null);
         const ia = try self.instAlloc(name);
@@ -856,7 +926,7 @@ pub const Modules = struct {
     /// an older identity (security.sandbox_user changed, then a resume) is
     /// rewritten, durably, before the program runs.
     fn refreshLaunchRecord(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec) !void {
-        const ids = self.launchIdentity();
+        const ids = try self.instanceIds(name);
         if (self.host_ids.get(name)) |rec| if (rec.uid == ids.uid and rec.gid == ids.gid) return;
         try self.persistSpec(a, name, ls, self.owners.get(name) orelse linux.geteuid());
     }
@@ -1037,6 +1107,7 @@ pub const Modules = struct {
         if (self.pendingIndex(name)) |i| fsx.closeFd(self.pending.orderedRemove(i).stdin_fd);
         _ = self.specs.remove(name);
         _ = self.owners.remove(name);
+        _ = self.host_ids.remove(name); // frees its pool slot
         _ = self.cg_info.remove(name);
         _ = self.limit_fails.remove(name);
         _ = self.dropAdopted(name);
@@ -1719,9 +1790,15 @@ pub const Modules = struct {
                 // (uid_map 0 -> sandbox), never host uid 0; it owns what
                 // it writes. No sandbox user: refused, not run as root.
                 if (linux.geteuid() == 0) {
-                    const sb = self.sandbox orelse {
+                    // The launch record (refreshed just before): this
+                    // instance's own pool ids, or the shared sandbox user.
+                    const rec: ?HostIds = if (self.host_ids.get(name)) |h| (if (h.uid != 0 and h.gid != 0) h else null) else null;
+                    const sb = rec orelse if (self.pool == null) self.sandbox orelse {
                         const n = self.sandboxName();
                         self.setLaunchDiag("isolation (full): as root the instance runs as user '{s}' (security.sandbox_user), which does not exist; create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}, then restart the daemon", .{ n, n });
+                        return error.NoSandboxUser;
+                    } else {
+                        self.setLaunchDiag("isolation (full): {s} has no host uid from the uid range", .{name});
                         return error.NoSandboxUser;
                     };
                     spec.uid_map = .{ .outside = sb.uid };
@@ -2165,7 +2242,8 @@ pub const Modules = struct {
     /// root) is left alone.
     fn writeOwner(self: *Modules, name: []const u8) ?fsx.Owner {
         if (linux.geteuid() != 0) return null;
-        const ids = self.host_ids.get(name) orelse self.launchIdentity();
+        // With a uid pool an instance without a record has no ids yet.
+        const ids = self.host_ids.get(name) orelse if (self.pool != null) return null else self.launchIdentity();
         if (ids.uid == 0 or ids.gid == 0) return null;
         return .{ .uid = ids.uid, .gid = ids.gid };
     }
