@@ -198,6 +198,7 @@ An error for a line whose id could not be read uses `id: 0`.
 | `permission_denied` | Peer not allowed (id 0, connection closed), admin-only method, an instance owned by another uid, a reserved or lifecycle topic, or the module was refused access. See [Authorization](#authorization) |
 | `peer_rejected` | The daemon refused this process itself: it runs inside the pelican cgroup tree or another pid/user namespace, or its identity could not be verified (id 0, connection closed) |
 | `not_applied` | `config.reload` loaded a valid config, but a setting it changed is not live; the message lists each one and why (see [config.reload](#configreload)) |
+| `apply_pending` | `config.reload` loaded a valid config and nothing failed, but some settings are pending (see [config.reload](#configreload)) |
 | `busy` | Too many connections |
 | `unsupported` | Not possible on this host or build (e.g. `exec` while the isolation rung is unknown) |
 | `timeout` | Handshake, idle or unfinished-request deadline passed (connection closed) |
@@ -384,24 +385,35 @@ prints each event as one JSON line. It exits 0 if at least one event came and
 ```
 
 Admin-only (root or the daemon's euid). `SIGHUP` to the daemon does the
-same thing (it logs the outcome). Outcomes:
+same thing (it logs the outcome). The daemon compares the new file with
+what is live (cgroup files, the governor, the launch policy of running
+instances), so a setting stays reported until it really is live, and a
+retry re-attempts it. Every setting not live is one of: `failed` (should be
+live and is not), `pending` (becomes live by itself or after a restart) or
+`unenforced` (this host or build cannot enforce it). Outcomes:
 
 - Invalid file (or a bad action rule): error `bad_params`, message
   `config reload refused, old config kept: ...`. Nothing changes.
-- Every changed setting is live: `{"reloaded":true}`, plus `"note"` when
-  some setting that did not change in this reload is still not live (for
-  example a restart-only setting changed by an earlier reload).
-- The file is valid and loaded, but a setting it changed is not live: error
-  `not_applied`. The message starts `config loaded, but these settings are
-  not live:` and then lists one setting per line, `  <key>: <why>`, changed
-  ones first; standing ones end with `(unchanged by this reload)`. Why is
-  either a cgroup reason (`cpu controller not delegated to <dir> ...;
-  restart won't help`) or `needs a daemon restart (...)`. Every other setting
-  of the new file is in effect.
+- Everything live: `{"reloaded":true}`, plus `"note"` listing `unenforced`
+  settings the reload did not change (e.g. `host.network_bandwidth: not
+  enforced by this build`).
+- Any `failed` setting, or an `unenforced` one this reload changed: error
+  `not_applied`. Message: `config loaded, but these settings are not live:`,
+  then one `  <key>: <why>` per line (failed first; `pending:` ones after).
+- Otherwise, any `pending` setting: error `apply_pending`. Message:
+  `config loaded; these settings are pending, not live yet:` and the list.
+  Pending: a host.memory shrink until usage fits, launch-time settings
+  (`security.network`, `security.privileged`, `security.allow_host_exec`,
+  `instance.memory_*`, `instance.cpu_weight`, `instance.storage_max`) while
+  instances launched before the change run (named), restart-only settings.
 
-`status` lists the settings that are not live in `details` as
-`not live: <key>: <why>`. See INSTALL.md, "Changing settings on a running
-daemon", for what each setting does on reload.
+In both error cases every other setting of the new file is in effect. The
+CLI exits 1 for `not_applied` and 3 for `apply_pending`. `status` lists the
+same in `details` (`not live: <key>: <why>` / `pending: <key>: <why>`) and
+has `config_path`, the file the daemon reloads. The daemon also writes them
+to `<run dir>/drift.json` (`{"items":[{"key","kind","reason"}]}`, 0644),
+which `pelican doctor` shows. See INSTALL.md, "Changing settings on a
+running daemon".
 
 ### shutdown
 

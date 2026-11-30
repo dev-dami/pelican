@@ -150,9 +150,10 @@ pub const commands = [_]Command{
     \\Loads pelican.toml into the running daemon (an invalid file is refused
     \\and the old config kept). Host cpu, pids and swap limits are written at
     \\once; host memory follows the governor. Prints "config reloaded" only
-    \\when every changed setting is live; otherwise it lists each setting not
-    \\applied and why (a controller not delegated, or "needs restart") and
-    \\exits 1. `pelican status` shows settings that are not live.
+    \\when every setting is live; otherwise it lists each one and why, and
+    \\exits 1 (a setting failed: a controller not enabled, a refused cap) or
+    \\3 (pending: a memory shrink, instances on the old launch policy, a
+    \\needed restart). `pelican status` and `doctor` show what is not live.
     \\
     },
     // Host.
