@@ -2121,17 +2121,19 @@ test "light enter joins the instance pid namespace: killing the init kills the e
     const n2 = linux.readlink(p2, &l2, l2.len);
     try testing.expect(sys.ok(n1) and sys.ok(n2));
     try testing.expectEqualStrings(l1[0..n1], l2[0..n2]);
-    // Kill only the init: the namespace goes, and the exec with it.
+    // Kill only the init: the namespace goes, and the exec with it. (The
+    // init finishes exiting only once we reap the exec, our child.)
     try root.kill(inst);
-    _ = try root.wait(inst);
-    root.release(inst);
-    inst_live = false;
     var waited: u32 = 0;
     while (pidfdState(e.pidfd) == .running and waited < 3000) : (waited += 10) {
         const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
         _ = linux.nanosleep(&ts, null);
     }
     try testing.expect(pidfdState(e.pidfd) == .exited);
+    _ = root.wait(e) catch {};
+    _ = try root.wait(inst);
+    root.release(inst);
+    inst_live = false;
 }
 
 test "enter: policy carries rlimits; a helper dying after clone neither hangs nor leaks (real, root)" {

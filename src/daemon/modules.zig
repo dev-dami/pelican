@@ -1182,6 +1182,22 @@ pub const Modules = struct {
                 self.say("instance {s}: wait: {s}", .{ name, @tagName(linux.errno(r)) });
                 return false;
             }
+            // A pid-namespace init stays unreapable until every task of its
+            // namespace is reaped, and an exec's zombie is the server's to
+            // reap (later this turn). Once the init is exiting its
+            // namespace is being torn down by the kernel (every member
+            // SIGKILLed, inevitably): the stop is confirmed, and the init
+            // is reaped later through `bg`.
+            if (waited >= 100 and hasPidNs(child) and procExiting(child.pid)) {
+                const fd = dupFd(child.pidfd);
+                if (fd >= 0) {
+                    self.bg.append(self.gpa, fd) catch {
+                        fsx.closeFd(fd);
+                        continue;
+                    };
+                    break;
+                }
+            }
             if (waited >= 2000) {
                 self.say("instance {s}: killed process not reaped yet; still tracked", .{name});
                 return false;
@@ -2296,6 +2312,28 @@ fn ioBytes(text: []const u8) u64 {
     return sum;
 }
 
+/// The process is in do_exit (PF_EXITING in /proc/<pid>/stat flags).
+fn procExiting(pid: i32) bool {
+    var pb: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return false;
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return false;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    var buf: [1024]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return false;
+    const close = std.mem.lastIndexOfScalar(u8, buf[0..n], ')') orelse return false;
+    var f = std.mem.tokenizeScalar(u8, buf[close + 1 .. n], ' ');
+    var i: usize = 0;
+    // Fields after ')': state(3) ppid pgrp session tty_nr tpgid flags(9).
+    while (f.next()) |t| : (i += 1) if (i == 6) {
+        const flags = std.fmt.parseInt(u64, t, 10) catch return false;
+        return flags & 0x4 != 0; // PF_EXITING
+    };
+    return false;
+}
+
 /// utime+stime+cutime+cstime of `pid`, in microseconds (USER_HZ = 100).
 fn procCpuUsec(pid: i32) ?u64 {
     var pb: [32]u8 = undefined;
@@ -2570,10 +2608,13 @@ test "event ACL: <id>.* of an existing instance is refused; actions need the pub
         const r = b.emit(a, c, "mine.started", "uid:x", null);
         try std.testing.expectEqualStrings(protocol.code.permission_denied, r.fail.code);
     }
-    // A non-admin publisher fires only the action on its own instance
-    // (`sys` would be a fresh, daemon-owned spawn).
+    // A non-admin publisher may fire only the action on its own instance
+    // (`sys` would be a fresh, daemon-owned spawn: refused, never created).
+    // `mine` exists but runs nothing, so its action does not run either:
+    // `actions` counts only actions that started.
     const r = b.emit(a, user, "go", "uid:4242", null);
-    try std.testing.expectEqual(@as(u32, 1), r.ok.actions);
+    try std.testing.expectEqual(@as(u32, 0), r.ok.actions);
+    try std.testing.expect(if (m.st.get("sys")) |_| false else |_| true);
     // Daemon events about `mine` are for its owner (and admins) only.
     m.publish("mine.completed", "pelican", null, "mine");
     const evs = b.drain(a);
@@ -2832,7 +2873,7 @@ test "i2: pid records: only a trusted v2 record of this boot naming itself is ho
         if (!reaped) _ = isolation.wait(child) catch {};
         isolation.release(child);
     }
-    m.writePidRecord("web", child.pid);
+    try std.testing.expect(m.writePidRecord("web", child.pid));
     // A record with a second hard link is untrusted (ignored, removed).
     var nb: [128]u8 = undefined;
     const rec = Modules.pidRecordName(&nb, false, "web").?;
@@ -2842,17 +2883,70 @@ test "i2: pid records: only a trusted v2 record of this boot naming itself is ho
     try m.killRecordedLeftovers();
     try std.testing.expect(linux.errno(linux.kill(child.pid, @enumFromInt(0))) == .SUCCESS); // not killed
     _ = linux.unlink(try a.dupeZ(u8, link));
-    // A trusted record whose kill fails: startup refuses.
-    m.writePidRecord("web", child.pid);
+    // A trusted record whose kill fails: startup refuses, and the record
+    // stays for the next start (never dropped before exit is confirmed).
+    try std.testing.expect(m.writePidRecord("web", child.pid));
     m.fail_kill = true;
     try std.testing.expectError(error.LeftoversRemain, m.killRecordedLeftovers());
     m.fail_kill = false;
-    // Trusted and killable: killed.
-    m.writePidRecord("web", child.pid);
+    try std.testing.expect(linux.errno(linux.access(try a.dupeZ(u8, recp), 0)) == .SUCCESS);
+    // Trusted and killable: killed, then the record goes.
     try m.killRecordedLeftovers();
+    try std.testing.expect(linux.errno(linux.access(try a.dupeZ(u8, recp), 0)) == .NOENT);
     const st = isolation.wait(child) catch 0;
     reaped = true;
     try std.testing.expect(st != 0);
+}
+
+test "jf: pre-go commits the pid record before release; no pid namespace or a failed record refuses" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    var nb: [128]u8 = undefined;
+    const recp = try std.fs.path.joinZ(a, &.{ m.paths.run_dir, Modules.pidRecordName(&nb, false, "pg").? });
+    const me_pid: i32 = linux.getpid();
+    var c1: PreGoCtx = .{ .m = m, .name = "pg" };
+    try std.testing.expect(!PreGoCtx.run(&c1, me_pid, 0));
+    try std.testing.expectEqual(@as(?anyerror, error.NoContainment), c1.refused);
+    m.fail_pid_record = true;
+    var c2: PreGoCtx = .{ .m = m, .name = "pg" };
+    try std.testing.expect(!PreGoCtx.run(&c2, me_pid, linux.CLONE.NEWPID));
+    try std.testing.expectEqual(@as(?anyerror, error.PidRecordFailed), c2.refused);
+    try std.testing.expect(linux.errno(linux.access(recp, 0)) == .NOENT);
+    m.fail_pid_record = false;
+    var c3: PreGoCtx = .{ .m = m, .name = "pg" };
+    try std.testing.expect(PreGoCtx.run(&c3, me_pid, linux.CLONE.NEWPID));
+    try std.testing.expect(c3.wrote and linux.errno(linux.access(recp, 0)) == .SUCCESS);
+    m.dropPidRecord("pg");
+}
+
+test "jf: per-instance caps default to pids 4096 / swap 0 and survive every limit write" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    try std.testing.expectEqual(default_pids_max, instancePidsMax(m.cfg));
+    try std.testing.expectEqual(default_swap_max, instanceSwapMax(m.cfg));
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    var g = try fakeGroup(a, root, "cg-caps", 0);
+    defer g.close();
+    g.ctl.pids = true;
+    const l = m.withInstanceCaps(g, .{ .memory_max = 1 << 30 });
+    try std.testing.expectEqual(@as(?u32, 4096), l.pids_max);
+    try std.testing.expectEqual(@as(?u64, 1 << 30), l.memory_max);
+    try std.testing.expectEqual(@as(u32, 7), cfgInt(u32, @as(?u64, 7), 1));
+    try std.testing.expectEqual(@as(u32, 1), cfgInt(u32, @as(?u64, null), 1));
+}
+
+test "jf: no-cgroup activity is judged over windows of clock ticks, not one 10 ms tick per second" {
+    const prev: Activity = .{ .cpu_usec = 0, .at_ms = 0 };
+    // One stray tick (10 ms) in 1 s counted as busy before; over the
+    // proc window it is not.
+    try std.testing.expect(!busy(prev, 10_000, 0, proc_window_ms));
+    try std.testing.expect(busy(prev, 900_000, 0, proc_window_ms));
 }
 
 test "i2: payload that cannot be opened fails the action visibly" {
