@@ -292,7 +292,7 @@ pub const Modules = struct {
     /// Test hook: committing the no-cgroup pid record fails.
     fail_pid_record: bool = false,
 
-    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe };
+    pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, paths: Paths, mode: platform.Mode, log: ?*std.Io.Writer, settings: Settings) InitError!*Modules {
         const m = try gpa.create(Modules);
@@ -408,6 +408,7 @@ pub const Modules = struct {
         if (m.rung != null and m.rung != .limits_only and linux.geteuid() == 0) {
             if (m.rung == .full) m.resolvePool();
             m.sandbox = m.sandboxUser();
+            if (m.rung == .full) try m.checkNsOwner();
         }
         if (settings.probe_rung) m.probeLaunch();
         if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
@@ -654,6 +655,20 @@ pub const Modules = struct {
             return self.poolRefuse("{s} overlaps the /etc/{s} range of '{s}' (its rootless containers could run as an instance's ids)", .{ what, file, n });
         self.pool = r;
         self.say("isolation: full-rung instances get their own host uid/gid from {s}: uids {d}..{d}, gids {d}..{d} ({d} instances)", .{ what, r.uid, r.uid + r.count - 1, r.gid, r.gid + r.count - 1, r.slots() });
+    }
+
+    /// Root, rung full: every launch switches the launching thread to the
+    /// instance's host ids around clone3 (isolation.checkNsOwner). Without
+    /// what that needs, no full instance could ever start, so refuse to
+    /// start now with the reason rather than at the first spawn. Light and
+    /// limits_only never switch and are not checked.
+    fn checkNsOwner(self: *Modules) error{NsOwnerUnusable}!void {
+        const ids: HostIds = if (self.pool) |r| .{ .uid = r.probe().uid, .gid = r.probe().gid } else self.sandbox orelse return;
+        var diag: isolation.Diag = .{};
+        isolation.checkNsOwner(ids.uid, ids.gid, &diag) catch {
+            self.say("{s}; every full-rung launch needs it, refusing to start", .{diag.message()});
+            return error.NsOwnerUnusable;
+        };
     }
 
     fn poolRefuse(self: *Modules, comptime fmt: []const u8, args: anytype) void {
