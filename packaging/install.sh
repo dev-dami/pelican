@@ -479,10 +479,15 @@ purge_check() {
 	[ -d "$DATADIR" ] || die "refusing to purge $DATADIR: not a directory"
 	trusted_chain "$DATADIR"
 	[ "${DATADIR##*/}" = pelican ] || die "refusing to purge $DATADIR: not a pelican data dir"
-	if mnt=$(mounts_at_or_below "$DATADIR"); then :; else
-		die "refusing to purge $DATADIR: cannot read /proc/self/mountinfo to rule out mount points"
+	no_mounts "$DATADIR"
+}
+# no_mounts DIR: die unless /proc/self/mountinfo is readable and lists no
+# mount point at DIR or below it (fail closed).
+no_mounts() {
+	if mnt=$(mounts_at_or_below "$1"); then :; else
+		die "refusing to purge $1: cannot read /proc/self/mountinfo to rule out mount points"
 	fi
-	[ -z "$mnt" ] || die "refusing to purge $DATADIR: mount point at or below it: $(printf '%s' "$mnt" | tr '\n' ' ')"
+	[ -z "$mnt" ] || die "refusing to purge $1: mount point at or below it: $(printf '%s' "$mnt" | tr '\n' ' ')"
 }
 # purge_data: rm -rf the data dir after purge_check passes again.
 purge_data() {
@@ -509,6 +514,9 @@ run_dir_check() {
 	[ -e "$RUNDIR" ] || [ -L "$RUNDIR" ] || return 0
 	[ ! -L "$RUNDIR" ] || die "refusing run dir $RUNDIR: it is a symbolic link"
 	[ -d "$RUNDIR" ] || die "refusing run dir $RUNDIR: not a directory"
+	trusted_chain "$RUNDIR"
+	# payloads/ or anything else in the run dir may be a bind mount.
+	no_mounts "$RUNDIR"
 	[ ! -L "$RUNDIR/pelican.lock" ] || die "refusing run dir $RUNDIR: pelican.lock is a symbolic link"
 	if [ -e "$RUNDIR/pelican.lock" ] && [ ! -f "$RUNDIR/pelican.lock" ]; then
 		die "refusing run dir $RUNDIR: pelican.lock is not a regular file"
@@ -564,11 +572,10 @@ purge_runtime() {
 		rm -f "$_l"
 		say "removed $_l"
 	fi
-	[ -e "$RUNDIR" ] || [ -L "$RUNDIR" ] || return 0
-	[ ! -L "$RUNDIR" ] || die "not cleaning run dir $RUNDIR: it is a symbolic link"
-	[ -d "$RUNDIR" ] || die "not cleaning run dir $RUNDIR: not a directory"
-	trusted_chain "$RUNDIR"
 	[ "$LOCKED" = 1 ] || die "internal error: run dir cleanup without the daemon lock"
+	# Checked again (chain, type, no mount point at or below) right before
+	# the removals.
+	run_dir_check
 	for _f in pelican.sock pelican.pid; do
 		_p=$RUNDIR/$_f
 		if [ -L "$_p" ]; then
@@ -583,6 +590,7 @@ purge_runtime() {
 		warn "not removing $_p: it is a symbolic link"
 	elif [ -d "$_p" ]; then
 		trusted_dir "$_p"
+		no_mounts "$_p"
 		if rm --help 2>&1 | grep -q one-file-system; then rm -rf --one-file-system "$_p"; else rm -rf "$_p"; fi
 		say "removed $_p"
 	fi

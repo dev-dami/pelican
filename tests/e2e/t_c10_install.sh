@@ -297,6 +297,21 @@ if unshare -m --propagation private true 2>/dev/null; then
       || fail "purge: refused purge ($sub) still tore down the install: $(left "$R")"
     rm -rf "$R"
   done
+  # The same guard covers the run dir: a bind mount at it, at payloads/ or
+  # below stops the purge before anything is removed.
+  for sub in "" /payloads /payloads/inner; do
+    inst --prefix "$R" --no-systemd
+    plant_run "$R/run/pelican" "$R/etc/pelican"
+    mkdir -p "$R/run/pelican$sub"
+    if unshare -m --propagation private sh -c 'mount --bind "$1" "$1" && exec sh "$2" --prefix "$3" --uninstall --purge' \
+        _ "$R/run/pelican$sub" "$T/pkg/install.sh" "$R" >"$T/log" 2>&1; then
+      fail "purge cleaned a run dir with a bind mount at run/pelican$sub"
+    fi
+    grep -q "mount point at or below" "$T/log" || fail "purge: run dir mount point ($sub) not reported: $(cat "$T/log")"
+    [[ -f "$R/run/pelican/payloads/a1.json" && -S "$R/run/pelican/pelican.sock" && -x "$R/usr/local/bin/pelican" && -f "$R/var/lib/pelican/.install-state" ]] \
+      || fail "purge: run dir mount point ($sub): still removed files: $(left "$R")"
+    rm -rf "$R"
+  done
 else
   echo "[untested] purge vs bind mount: unshare -m not usable here"
 fi
