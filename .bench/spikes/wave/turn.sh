@@ -1,0 +1,12 @@
+#!/bin/bash
+# THROWAWAY SPIKE: run one headless agent turn inside the spike cgroup.
+# usage: turn.sh <claude|codex> <agent-id> <resume 0|1> [cgroup-subdir, default agents]
+source /root/sail.work/.claude/worktrees/agent-ad76e4993e0a5c0e8/.bench/spikes/wave/lib.sh
+k=$1; id=$2; r=$3; sub=${4:-agents}
+echo $$ > $CG/$sub/cgroup.procs || exit 99
+h=$(agent_home $id)
+out=$h/last.out
+eval "$(turn_cmd $k $h $r)" >$out 2>$h/last.err
+rc=$?
+if [ $k = claude ] && [ ! -s $h/sid ]; then jq -r .session_id $out 2>/dev/null > $h/sid; fi
+exit $rc

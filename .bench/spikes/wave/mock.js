@@ -1,0 +1,114 @@
+// THROWAWAY SPIKE (spike-wave): local mock LLM for Claude Code (Anthropic Messages API)
+// and Codex (OpenAI Responses API). No real LLM calls. Streams a slow reply.
+// Turn shape: request 1 -> slow text stream, then one tool call (ls / git status);
+// request 2 (carries the tool result) -> short text, end of turn.
+// env: PORT (default 8787), STREAM_SECS (slow-stream length, default 8), LOG=1
+const http = require('http');
+const PORT = +process.env.PORT || 8787;
+const STREAM_SECS = +process.env.STREAM_SECS || 8;
+const stats = { req: 0, anth: 0, oai: 0, other: 0, open: 0, aborted: 0, done: 0 };
+const log = (...a) => process.env.LOG && console.error(new Date().toISOString(), ...a);
+const WORDS = 'Looking at the repository layout first so I can see what is there before changing anything . '.split(' ');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function sse(res, event, data) {
+  if (res.destroyed) return false;
+  return res.write((event ? `event: ${event}\n` : '') + `data: ${JSON.stringify(data)}\n\n`);
+}
+
+async function slowText(res, emit, secs) {
+  const n = Math.max(1, Math.round(secs * 5)); // 5 chunks/s
+  for (let i = 0; i < n && !res.destroyed; i++) {
+    emit(WORDS[i % WORDS.length] + ' ');
+    await sleep(200);
+  }
+}
+
+function hasToolResult(body) {
+  const s = JSON.stringify(body.messages || body.input || []);
+  return /tool_result|function_call_output/.test(s);
+}
+
+async function anthropic(req, res, body) {
+  stats.anth++;
+  const model = body.model || 'claude-mock';
+  if (!body.stream) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    return res.end(JSON.stringify({ id: 'msg_mock', type: 'message', role: 'assistant', model,
+      content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', stop_sequence: null,
+      usage: { input_tokens: 10, output_tokens: 1 } }));
+  }
+  const follow = hasToolResult(body);
+  const wantTool = !follow && (body.tools || []).some((t) => t.name === 'Bash');
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+  sse(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + Date.now(), type: 'message', role: 'assistant', model,
+    content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 1 } } });
+  sse(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+  await slowText(res, (t) => sse(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t } }),
+    follow ? 1 : STREAM_SECS);
+  sse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
+  if (wantTool) {
+    sse(res, 'content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_' + Date.now(), name: 'Bash', input: {} } });
+    sse(res, 'content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ command: 'ls -la && git status --short 2>&1 | head -5', description: 'List files' }) } });
+    sse(res, 'content_block_stop', { type: 'content_block_stop', index: 1 });
+  }
+  sse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: wantTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 50 } });
+  sse(res, 'message_stop', { type: 'message_stop' });
+  res.end();
+}
+
+async function openai(req, res, body) {
+  stats.oai++;
+  const follow = hasToolResult(body);
+  const tools = (body.tools || []).map((t) => t.name || (t.function && t.function.name));
+  log('oai tools', tools.join(','));
+  let call = null;
+  if (!follow) {
+    if (tools.includes('exec_command')) call = { name: 'exec_command', arguments: JSON.stringify({ cmd: 'ls -la && git status --short 2>&1 | head -5' }) };
+    else if (tools.includes('shell_command')) call = { name: 'shell_command', arguments: JSON.stringify({ command: 'ls -la && git status --short 2>&1 | head -5' }) };
+    else if (tools.includes('shell')) call = { name: 'shell', arguments: JSON.stringify({ command: ['bash', '-lc', 'ls -la && git status --short 2>&1 | head -5'] }) };
+  }
+  const id = 'resp_' + Date.now();
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+  const base = { id, object: 'response', created_at: Math.floor(Date.now() / 1000), model: body.model || 'gpt-mock', status: 'in_progress', output: [] };
+  sse(res, 'response.created', { type: 'response.created', response: base });
+  const msgId = 'msg_' + Date.now();
+  sse(res, 'response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { id: msgId, type: 'message', role: 'assistant', status: 'in_progress', content: [] } });
+  sse(res, 'response.content_part.added', { type: 'response.content_part.added', item_id: msgId, output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } });
+  let text = '';
+  await slowText(res, (t) => { text += t; sse(res, 'response.output_text.delta', { type: 'response.output_text.delta', item_id: msgId, output_index: 0, content_index: 0, delta: t }); },
+    follow ? 1 : STREAM_SECS);
+  const msgItem = { id: msgId, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] };
+  sse(res, 'response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: msgItem });
+  const output = [msgItem];
+  if (call) {
+    const item = { id: 'fc_' + Date.now(), type: 'function_call', status: 'completed', call_id: 'call_' + Date.now(), ...call };
+    sse(res, 'response.output_item.added', { type: 'response.output_item.added', output_index: 1, item: { ...item, status: 'in_progress', arguments: '' } });
+    sse(res, 'response.output_item.done', { type: 'response.output_item.done', output_index: 1, item });
+    output.push(item);
+  }
+  sse(res, 'response.completed', { type: 'response.completed', response: { ...base, status: 'completed', output,
+    usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 0 }, output_tokens: 50, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 150 } } });
+  res.end();
+}
+
+http.createServer((req, res) => {
+  stats.req++; stats.open++;
+  let raw = '';
+  req.on('data', (c) => (raw += c));
+  res.on('close', () => { stats.open--; if (!res.writableEnded) stats.aborted++; else stats.done++; });
+  req.on('end', async () => {
+    log(req.method, req.url, raw.length);
+    if (req.url === '/__stats') { res.writeHead(200); return res.end(JSON.stringify(stats)); }
+    let body = {};
+    try { body = raw ? JSON.parse(raw) : {}; } catch {}
+    try {
+      if (req.method === 'POST' && /\/v1\/messages(\?|$)/.test(req.url)) return await anthropic(req, res, body);
+      if (req.method === 'POST' && /\/responses(\?|$)/.test(req.url)) return await openai(req, res, body);
+      if (/count_tokens/.test(req.url)) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{"input_tokens":100}'); }
+      if (/\/models/.test(req.url)) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{"data":[],"models":[]}'); }
+      stats.other++;
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}');
+    } catch (e) { log('err', e); res.destroy(); }
+  });
+}).listen(PORT, '127.0.0.1', () => console.error('mock listening', PORT, 'stream', STREAM_SECS + 's'));
