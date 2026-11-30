@@ -895,7 +895,7 @@ pub const default_template =
     \\# The share of this machine Pelican may use. It never assumes it owns the host.
     \\memory = "6GiB"            # aggregate memory limit of the pelican cgroup
     \\cpu = 3.0                  # CPUs (fractions allowed)
-    \\storage = "60GiB"          # disk for instances, checkpoints and images
+    \\storage = "60GiB"          # disk for instances: spawn/resume refused once their measured total reaches it
     \\swap = "2GiB"
     \\network_bandwidth = "100Mbps"   # 0 = unlimited
     \\
@@ -912,7 +912,7 @@ pub const default_template =
     \\memory_max = "4GiB"
     \\memory_elastic = true
     \\cpu_weight = 100           # cgroup cpu.weight, 1..10000
-    \\storage_max = "5GiB"
+    \\storage_max = "5GiB"        # workspace+upper per instance: prjquota if the data fs has it, else scan + freeze
     \\pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
     \\swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
     \\

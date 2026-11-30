@@ -318,6 +318,49 @@ journal/MANIFEST: MANIFEST checksum mismatch`. A torn write at the very end
    - Report it with the message and the copied `journal/` directory if
      you want it looked at before choosing.
 
+## Storage quotas
+
+`instance.storage_max` caps what one instance can write (its `workspace/`
+and its rootfs `upper/` under `<data dir>/instances/<id>/`); `host.storage`
+caps the total. At startup the daemon probes the data filesystem and picks
+the strongest mechanism it has; `pelican status` says which:
+
+- **hard** (root daemon, data dir on ext4 or XFS mounted with `prjquota`):
+  each instance's trees get their own project id and a kernel quota. Writes
+  past the limit fail with "Disk quota exceeded"; the instance keeps
+  running and can delete files. Usage comes from the kernel (exact).
+- **soft** (everything else, rootless always): the daemon measures the
+  trees (allocated blocks, so sparse files cost what they occupy; a hard
+  link counts once; symlinks are never followed; other mounts are skipped;
+  one bounded walk per scan). A running instance is rescanned at most every
+  2 s, others every 30 s, and right after `pelican write`. Over the limit,
+  the instance cgroup is frozen, `instance.storage_exceeded` is published,
+  and `exec`, `resume` and growing `write`s are refused with a message
+  saying how to recover. Between scans, RLIMIT_FSIZE (= storage_max) stops
+  any single file from growing past the limit.
+
+To recover a soft-frozen instance, free space (`pelican write <name> <file>
+< /dev/null` empties a file; deleting under the data dir works too) or raise
+`instance.storage_max` and run `pelican config reload`. The next scan thaws it
+and publishes `instance.storage_ok`.
+
+`pelican status <name>` shows the instance's line:
+
+```
+storage: 1.2GiB / 5GiB (soft, scanned 3s ago)
+```
+
+`host.storage` counts what instances use now (the last measurement), not
+their `storage_max`: 1,000 instances × 5GiB against a 60GiB budget is
+allowed. `spawn` is refused once the measured total reaches `host.storage`,
+`resume` once it passes it. Checkpoints, the journal and images are not
+counted. After a daemon restart usage is re-measured within a few ticks
+(unscanned instances first); until then they count 0.
+
+To get hard quotas on a dedicated data disk: `mkfs.xfs /dev/sdX` (or
+`mkfs.ext4 -O quota,project`, which needs the kernel's `quota_v2` module),
+mount it with `prjquota`, and point `runtime.data_dir` at it.
+
 ## Disk full
 
 When the data dir's filesystem is full, commands fail with "no space left on

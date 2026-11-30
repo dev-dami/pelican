@@ -1512,8 +1512,7 @@ pub const Modules = struct {
             .stderr = .devnull,
         };
         // Per-file backstop between quota scans (soft) and under prjquota.
-        const smax = self.storageLimit();
-        if (smax != 0) spec.rlimits = try a.dupe(isolation.Rlimit, &.{.{ .resource = .FSIZE, .soft = smax, .hard = smax }});
+        spec.rlimits = try fsizeRlimit(a, self.fsizeLimit(name));
         var diag: isolation.Diag = .{};
         spec.diag = &diag;
         self.launch_diag_len = 0;
@@ -1828,6 +1827,9 @@ pub const Modules = struct {
         }
         if (self.st.get(spec.name)) |_| return be.fail(R, protocol.code.exists, nameTaken(a, spec.name)) else |_| {}
         _ = self.st.create(meta) catch |e| return be.fromError(R, a, "store", "create", e);
+        // Quota in force before anything runs (hard: the project id is on
+        // the empty trees, so every write is charged).
+        self.storageScan(spec.name);
         if (ref) |*rf| {
             rf.release();
             ref = null;
@@ -1902,7 +1904,7 @@ pub const Modules = struct {
         // counts too.
         const oom_base = self.oomBase(name);
         // Enter scratch lives in the request arena, not the instance's.
-        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = &.{ default_path, "HOME=/workspace" }, .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag }) catch |e| {
+        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = &.{ default_path, "HOME=/workspace" }, .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null }) catch |e| {
             if (diag.len > 0) return be.fail(H, protocol.code.internal, std.fmt.allocPrint(a, "exec: {s} ({s})", .{ diag.message(), @errorName(e) }) catch "exec failed");
             return be.fromError(H, a, "isolation", "exec (enter)", e);
         };
@@ -2625,6 +2627,13 @@ pub const Modules = struct {
         return self.cfg.instance.storage_max;
     }
 
+    /// RLIMIT_FSIZE for the instance's processes: the soft backstop; none under a
+    /// project quota (the kernel's EDQUOT is the clearer failure there).
+    fn fsizeLimit(self: *Modules, name: []const u8) u64 {
+        if (self.stor.get(name)) |i| if (i.projid != 0) return 0;
+        return self.storageLimit();
+    }
+
     /// Throttled, bounded scans (see storage.zig) and their verdicts.
     fn storageTick(self: *Modules, a: std.mem.Allocator) void {
         const ids = self.st.reg.list(a) catch return;
@@ -2736,7 +2745,7 @@ pub const Modules = struct {
         while (it.next()) |e| {
             e.value_ptr.dirty = true;
             if (e.value_ptr.projid != 0) store.quota.setLimit(self.data_fd, e.value_ptr.projid, limit) catch |er| self.say("storage: {s}: quota limit: {s}", .{ e.key_ptr.*, @errorName(er) });
-            if (self.groupFor(e.key_ptr.*)) |g| setFsizeAll(g.fd, limit);
+            if (e.value_ptr.projid == 0) if (self.groupFor(e.key_ptr.*)) |g| setFsizeAll(g.fd, limit);
         }
     }
 
@@ -3420,7 +3429,19 @@ fn fmtMax(buf: []u8, v: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d}", .{v}) catch "max";
 }
 
-/// RLIMIT_FSIZE = `limit` (0 = unlimited) for every process in the cgroup
+/// RLIMIT_FSIZE for instance processes: soft = storage_max (0 = none),
+/// hard unlimited, so a reload can raise it again without CAP_SYS_RESOURCE
+/// (a backstop between scans, not the enforcement itself).
+fn fsizeRlimit(a: std.mem.Allocator, limit: u64) ![]const isolation.Rlimit {
+    if (limit == 0) return &.{};
+    // Hard stays what the daemon has (normally unlimited): raising it
+    // would need CAP_SYS_RESOURCE.
+    var cur: linux.rlimit = .{ .cur = 0, .max = std.math.maxInt(u64) };
+    _ = linux.prlimit(0, .FSIZE, null, &cur);
+    return a.dupe(isolation.Rlimit, &.{.{ .resource = .FSIZE, .soft = @min(limit, cur.max), .hard = cur.max }});
+}
+
+/// RLIMIT_FSIZE soft = `limit` (0 = unlimited) for every process in the cgroup
 /// `cg_fd` (best effort: a process may exit or refuse meanwhile).
 fn setFsizeAll(cg_fd: i32, limit: u64) void {
     const Each = struct {
@@ -3430,8 +3451,10 @@ fn setFsizeAll(cg_fd: i32, limit: u64) void {
             _ = linux.prlimit(pid, .FSIZE, &c.lim, null);
         }
     };
-    const v: u64 = if (limit == 0) std.math.maxInt(u64) else limit;
-    cgroup.fs.eachLine(cg_fd, "cgroup.procs", Each{ .lim = .{ .cur = v, .max = v } }, Each.each) catch {};
+    var cur: linux.rlimit = .{ .cur = 0, .max = std.math.maxInt(u64) };
+    _ = linux.prlimit(0, .FSIZE, null, &cur);
+    const v: u64 = if (limit == 0) cur.max else @min(limit, cur.max);
+    cgroup.fs.eachLine(cg_fd, "cgroup.procs", Each{ .lim = .{ .cur = v, .max = cur.max } }, Each.each) catch {};
 }
 
 fn dupFd(fd: i32) i32 {

@@ -123,6 +123,8 @@ Daemon-generated events:
 | `pelican.instance.rejected` | the governor refuses a queued request | `{"instance":"<id>","reason":"..."}` |
 | `pelican.instance.evicted` | the governor evicts an instance to free memory | `{"instance":"<id>","reason":"..."}` |
 | `pelican.instance.launch_failed` | an admitted instance's process could not start | `{"instance":"<id>","reason":"..."}` |
+| `instance.storage_exceeded` | an instance passed `instance.storage_max` (soft: it is frozen and exec/resume/growing writes are refused; hard: it reached its project quota) | `{"instance":"<id>","used":N,"limit":N,"mode":"soft"}` or `"hard"` (+ `"incomplete":true` when the scan ran out of entry budget) |
+| `instance.storage_ok` | it is back under the limit (files removed, or the limit raised by a reload); soft: thawed | same as above |
 | `pelican.action.failed` | an `[actions]` rule could not run | `{"action":"...","instance":"<id>","topic":"...","reason":"..."}` |
 
 All of them carry `source: "pelican"`. A client can never forge one: the
@@ -239,6 +241,13 @@ running without them.
 
 States: `created active idle awaiting evicted destroyed`. `last_active_ms` is
 wall-clock milliseconds since the epoch, and 0 means never active.
+
+Each row also carries the storage quota: `storage_used` (bytes, last
+measurement), `storage_max` (bytes, 0 = unlimited), `storage_mode` (`soft`
+or `hard`), `storage_scanned_ms` (wall ms of the measurement, 0 = not yet)
+and `storage_exceeded` (bool). `exec`, `resume` and a non-empty `write` of
+an instance over its soft limit fail with `limit_reached`; so do `spawn` and
+`resume` once the measured total reaches `host.storage`.
 
 ### spawn
 
