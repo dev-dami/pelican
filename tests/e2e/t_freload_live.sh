@@ -7,8 +7,9 @@
 #   (non-root: every case is a TAP skip; the rootless run needs root to delegate a cgroup)
 #
 # Root run: the cgroup tree sits at <O>/mid/base, O = /sys/fs/cgroup/pelican-test-f-reload-<pid>.
-# O enables only +cpu +memory for mid, so pids is NOT delegated to mid until
-# the test enables it in O: that is the "controller not delegated" case.
+# O and mid enable only +cpu +memory, so pids is not available to the base
+# until the test (as the operator) enables it: Pelican must never write O or
+# mid itself, and must report instance.pids_max / host.pids_max meanwhile.
 # Rootless run: temp user ptfreload<pid> in its own delegated cgroup
 # /sys/fs/cgroup/pelican-test-f-reload-rl-<pid> (chowned to it), tree at <D>/pelican.
 #
@@ -73,33 +74,52 @@ steps() { # $1 = base, $2 = root|rootless
   local base="$1" kind="$2" out rc sum
   check "$kind: daemon applied host.cpu at start (cpu.max 200000)" [ "$(rd "$base/cpu.max")" = "200000 100000" ]
 
-  out="$("$PELICAN" config set host.cpu=1.5 2>&1)"; rc=$?
-  check "$kind: config set host.cpu=1.5 exits 0 and says reloaded" rcgrep eq "config reloaded"
-  check "$kind: cpu.max changed live to 150000 without a restart" [ "$(rd "$base/cpu.max")" = "150000 100000" ]
+  if [[ $kind == root ]]; then
+    # mid enables cpu and memory for the base, not pids: the instances
+    # cannot get pids.max, so nothing reports a clean reload.
+    out="$("$PELICAN" config set host.cpu=1.5 2>&1)"; rc=$?
+    echo "$out" | sed 's/^/# /'
+    check "root: pids not available for instances -> config set exits non-zero" [ $rc -ne 0 ]
+    check "root: the outcome names instance.pids_max and says why" grep -q "instance.pids_max: pids controller not available in $base" <<<"$out"
+    check "root: and never says config reloaded" bash -c '! grep -q "config reloaded" <<<"$1"' _ "$out"
+    check "root: host.cpu was still applied live" [ "$(rd "$base/cpu.max")" = "150000 100000" ]
+    check "root: status shows the drift" bash -c '"$1" status | grep -q "not live: instance.pids_max"' _ "$PELICAN"
+    check "root: doctor shows the drift (drift.json)" bash -c '"$1" doctor | grep -q "instance.pids_max"' _ "$PELICAN"
+    out="$("$PELICAN" config set host.pids_max=500 2>&1)"; rc=$?
+    check "root: host.pids_max with pids off on $O/mid -> non-zero, parent named, not written" grep -q "host.pids_max: pids controller not enabled on $O/mid, which Pelican does not own" <<<"$out"
+    check "root: Pelican did not touch $O/mid/cgroup.subtree_control" [ "$(rd "$O/mid/cgroup.subtree_control")" = "cpu memory" ]
+    # The operator delegates pids; a plain reload enables it for instances
+    # (in the base, which is Pelican's) and applies.
+    echo "+pids" >"$O/cgroup.subtree_control"; echo "+pids" >"$O/mid/cgroup.subtree_control"
+    out="$("$PELICAN" config reload 2>&1)"; rc=$?
+    echo "$out" | sed 's/^/# /'
+    check "root: once delegated, reload exits 0" rcgrep eq "config reloaded"
+    check "root: pids.max is 500 live" [ "$(rd "$base/pids.max")" = "500" ]
+    check "root: status no longer shows drift" bash -c '! "$1" status | grep -Eq "not live: (host|instance)\.(cpu|pids)"' _ "$PELICAN"
+  else
+    out="$("$PELICAN" config set host.cpu=1.5 2>&1)"; rc=$?
+    check "rootless: config set host.cpu=1.5 exits 0 and says reloaded" rcgrep eq "config reloaded"
+    check "rootless: cpu.max changed live to 150000 without a restart" [ "$(rd "$base/cpu.max")" = "150000 100000" ]
+    out="$("$PELICAN" config set host.pids_max=500 2>&1)"; rc=$?
+    check "rootless: config set host.pids_max=500 exits 0" [ $rc -eq 0 ]
+    check "rootless: pids.max is 500 live" [ "$(rd "$base/pids.max")" = "500" ]
+  fi
 
   sed -i 's/^cpu = .*/cpu = 1.0/' "$PELICAN_CONFIG_DIR/pelican.toml"
   out="$("$PELICAN" config reload 2>&1)"; rc=$?
   check "$kind: edit + config reload exits 0" rcgrep eq "config reloaded"
   check "$kind: cpu.max now 100000" [ "$(rd "$base/cpu.max")" = "100000 100000" ]
 
-  if [[ $kind == root ]]; then
-    out="$("$PELICAN" config set host.pids_max=500 2>&1)"; rc=$?
-    echo "$out" | sed 's/^/# /'
-    check "root: pids not delegated -> config set exits non-zero" [ $rc -ne 0 ]
-    check "root: the outcome names host.pids_max and says why" grep -q "host.pids_max: pids controller not delegated" <<<"$out"
-    check "root: and never says config reloaded" bash -c '! grep -q "config reloaded" <<<"$1"' _ "$out"
-    check "root: status shows the drift" bash -c '"$1" status | grep -q "not live: host.pids_max"' _ "$PELICAN"
-    # Delegate pids to mid: a plain reload now enables it there and applies.
-    echo "+pids" >"$O/cgroup.subtree_control"
-    out="$("$PELICAN" config reload 2>&1)"; rc=$?
-    check "root: once delegated, reload enables pids in the parent and exits 0" [ $rc -eq 0 ]
-    check "root: pids.max is 500 live" [ "$(rd "$base/pids.max")" = "500" ]
-    check "root: status no longer shows drift" bash -c '! "$1" status | grep -q "not live:"' _ "$PELICAN"
-  else
-    out="$("$PELICAN" config set host.pids_max=500 2>&1)"; rc=$?
-    check "rootless: config set host.pids_max=500 exits 0" [ $rc -eq 0 ]
-    check "rootless: pids.max is 500 live" [ "$(rd "$base/pids.max")" = "500" ]
-  fi
+  # A pids cap below the running tasks + headroom is refused, not written.
+  out="$("$PELICAN" config set host.pids_max=5 2>&1)"; rc=$?
+  check "$kind: pids cap below usage refused (non-zero, named)" rcgrep ne "host.pids_max: refused:"
+  check "$kind: pids.max kept at 500" [ "$(rd "$base/pids.max")" = "500" ]
+  out="$("$PELICAN" config set host.pids_max=500 2>&1)"; rc=$?
+  check "$kind: back to 500 exits 0" [ $rc -eq 0 ]
+
+  # config set on another file: not reloaded, says which file the daemon reads.
+  out="$("$PELICAN" config set --config "$W/other.toml" host.cpu=1.2 2>&1)"; rc=$?
+  check "$kind: set on another file: non-zero, names the daemon's file" rcgrep ne "the daemon reads $PELICAN_CONFIG_DIR/pelican.toml: not reloaded"
 
   # A setting read only at startup: non-zero, named "needs a daemon restart".
   out="$("$PELICAN" config set runtime.max_instances=500 2>&1)"; rc=$?
@@ -187,8 +207,10 @@ trap cleanup EXIT
 
 if mkdir "$O" 2>/dev/null; then
   O_created=1
+  # The operator's levels: O and mid enable cpu and memory, not pids.
   echo "+cpu +memory" >"$O/cgroup.subtree_control"
   mkdir "$O/mid"
+  echo "+cpu +memory" >"$O/mid/cgroup.subtree_control"
   if start_daemon --cgroup-root "$O/mid/base"; then
     ok "root: daemon starts with its tree at $O/mid/base"
     if "$PELICAN" status | grep -q "cgroup: $O/mid/base (root)"; then
