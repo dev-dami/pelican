@@ -12,6 +12,24 @@ const isolation = @import("../isolation/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const so_peerpidfd: u32 = 77; // SO_PEERPIDFD, Linux >= 6.5
 
+/// Every peer is identified by SO_PEERPIDFD (no pidfd = refused), so a
+/// kernel without it would answer every client with peer_rejected.
+pub const peer_pidfd_floor_msg = "this kernel lacks SO_PEERPIDFD, which the daemon needs to identify socket peers; Linux 6.5 or newer is required; refusing to start";
+
+/// Does this kernel hand out SO_PEERPIDFD? Probed on a socketpair.
+pub fn peerPidfdSupported() bool {
+    var sv: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)) != .SUCCESS) return false;
+    defer for (sv) |fd| {
+        _ = linux.close(fd);
+    };
+    var pidfd: i32 = -1;
+    var plen: linux.socklen_t = @sizeOf(i32);
+    if (linux.errno(linux.getsockopt(sv[0], linux.SOL.SOCKET, so_peerpidfd, std.mem.asBytes(&pidfd), &plen)) != .SUCCESS or pidfd < 0) return false;
+    _ = linux.close(pidfd);
+    return true;
+}
+
 const Obj = protocol.Obj;
 
 /// Who may talk to the daemon (checked with SO_PEERCRED on accept).
@@ -174,6 +192,8 @@ pub const Server = struct {
     started_ms: i64,
     next_tick: i64,
     emitted: u64 = 0,
+    /// Events encoded for waiters (one per event, not per waiter).
+    event_encodes: u64 = 0,
     /// Test hook: make registering an exec's fds fail.
     fail_watch: bool = false,
     /// Test hook: treat every new peer as this uid (after the peer checks).
@@ -653,6 +673,28 @@ pub const Server = struct {
             return;
         };
         c.out = aw.toArrayList();
+        self.queued(c);
+    }
+
+    /// `line`: an encoded message whose id is 0 (`{"v":1,"id":0,...`),
+    /// queued with `id` in its place.
+    fn queueWithId(self: *Server, c: *Conn, line: []const u8, id: u64) void {
+        const head = std.fmt.comptimePrint("{{\"v\":{d},\"id\":", .{protocol.version});
+        std.debug.assert(std.mem.startsWith(u8, line, head ++ "0"));
+        var num: [20]u8 = undefined;
+        const ids = std.fmt.bufPrint(&num, "{d}", .{id}) catch unreachable;
+        const tail = line[head.len + 1 ..];
+        c.out.ensureUnusedCapacity(self.gpa, head.len + ids.len + tail.len) catch {
+            c.closing = true;
+            return;
+        };
+        c.out.appendSliceAssumeCapacity(head);
+        c.out.appendSliceAssumeCapacity(ids);
+        c.out.appendSliceAssumeCapacity(tail);
+        self.queued(c);
+    }
+
+    fn queued(self: *Server, c: *Conn) void {
         self.flush(c);
         // Caps apply to what is left after a flush attempt, so one large
         // message to a reader that keeps up is fine.
@@ -763,6 +805,9 @@ pub const Server = struct {
 
     fn serve(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request) error{OutOfMemory}!void {
         const p = req.params;
+        // A typed field present with the wrong type is an error, never a
+        // default (a string timeout_ms would otherwise wait forever).
+        if (try protocol.checkParams(a, req.method, p)) |why| return self.sendError(c, req.id, protocol.code.bad_params, why);
         switch (req.method) {
             .hello => {
                 const want = protocol.getU64(p, "version") orelse protocol.version;
@@ -917,9 +962,11 @@ pub const Server = struct {
                         c.closing = true;
                         return;
                     }
+                    const raw_name = try self.gpa.dupe(u8, name);
+                    errdefer self.gpa.free(raw_name);
                     c.raw = .{
                         .req_id = req.id,
-                        .name = try self.gpa.dupe(u8, name),
+                        .name = raw_name,
                         .path = try self.gpa.dupe(u8, path),
                         .len = @intCast(n),
                         .append = append,
@@ -1025,6 +1072,10 @@ pub const Server = struct {
     fn deliver(self: *Server, topic: []const u8, source: []const u8, seq: u64, payload: ?std.json.Value, owner: ?u32, admins: bool) u32 {
         var n: u32 = 0;
         var i: usize = 0;
+        // Encoded once (with id 0), on the first waiter that takes it; each
+        // waiter gets the same bytes with its own request id spliced in.
+        var line: ?[]u8 = null;
+        defer if (line) |l| self.gpa.free(l);
         while (i < self.waiters.items.len) {
             const w = &self.waiters.items[i];
             const allowed = (admins and w.admin) or (if (owner) |o| o == w.uid else false);
@@ -1036,7 +1087,19 @@ pub const Server = struct {
                 i += 1;
                 continue;
             };
-            self.queue(c, .{ .event = .{ .id = w.req_id, .topic = topic, .source = source, .seq = seq, .payload = payload } });
+            // A closing connection takes no more output.
+            if (c.closing) {
+                i += 1;
+                continue;
+            }
+            if (line == null) {
+                self.event_encodes += 1;
+                line = protocol.encodeAlloc(self.gpa, .{ .event = .{ .id = 0, .topic = topic, .source = source, .seq = seq, .payload = payload } }) catch {
+                    i += 1;
+                    continue;
+                };
+            }
+            self.queueWithId(c, line.?, w.req_id);
             n += 1;
             w.delivered += 1;
             if (w.remaining != 0 and w.delivered >= w.remaining) {
