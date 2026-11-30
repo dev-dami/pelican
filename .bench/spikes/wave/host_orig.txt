@@ -1,0 +1,10 @@
+run=0
+pages_to_scan=100
+sleep_millisecs=20
+merge_across_nodes=1
+use_zero_pages=0
+max_page_sharing=256
+zswap_enabled=N
+zswap_compressor=lzo
+zswap_zpool=zbud
+zswap_max_pool_percent=20

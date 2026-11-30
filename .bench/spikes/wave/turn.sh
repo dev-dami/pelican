@@ -6,7 +6,9 @@ k=$1; id=$2; r=$3; sub=${4:-agents}
 echo $$ > $CG/$sub/cgroup.procs || exit 99
 h=$(agent_home $id)
 out=$h/last.out
-eval "$(turn_cmd $k $h $r)" >$out 2>$h/last.err
+c="$(turn_cmd $k $h $r)"
+[ "$KSM_WRAP" = 1 ] && c="${c/env -i/python3 $W/ksm_exec.py env -i}"
+eval "$c" >$out 2>$h/last.err
 rc=$?
 if [ $k = claude ] && [ ! -s $h/sid ]; then jq -r .session_id $out 2>/dev/null > $h/sid; fi
 exit $rc

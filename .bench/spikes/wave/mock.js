@@ -5,7 +5,7 @@
 // env: PORT (default 8787), STREAM_SECS (slow-stream length, default 8), LOG=1
 const http = require('http');
 const PORT = +process.env.PORT || 8787;
-const STREAM_SECS = +process.env.STREAM_SECS || 8;
+let STREAM_SECS = +process.env.STREAM_SECS || 8;
 const stats = { req: 0, anth: 0, oai: 0, other: 0, open: 0, aborted: 0, done: 0 };
 const log = (...a) => process.env.LOG && console.error(new Date().toISOString(), ...a);
 const WORDS = 'Looking at the repository layout first so I can see what is there before changing anything . '.split(' ');
@@ -93,12 +93,13 @@ async function openai(req, res, body) {
 }
 
 http.createServer((req, res) => {
-  stats.req++; stats.open++;
+  stats.req++; stats.open++; stats.lastReqAt = Date.now();
   let raw = '';
   req.on('data', (c) => (raw += c));
-  res.on('close', () => { stats.open--; if (!res.writableEnded) stats.aborted++; else stats.done++; });
+  res.on('close', () => { stats.open--; if (!res.writableEnded) stats.aborted++; else { stats.done++; stats.lastEndAt = Date.now(); } });
   req.on('end', async () => {
     log(req.method, req.url, raw.length);
+    if (req.url.startsWith('/__set?secs=')) { STREAM_SECS = +req.url.split('=')[1]; res.writeHead(200); return res.end('ok'); }
     if (req.url === '/__stats') { res.writeHead(200); return res.end(JSON.stringify(stats)); }
     let body = {};
     try { body = raw ? JSON.parse(raw) : {}; } catch {}
