@@ -1,74 +1,393 @@
-//! Storage quota enforcement: `instance.storage_max` per instance and
-//! `host.storage` across them. Modules wires it (scan on tick, refusals in
-//! exec/write/spawn/resume, freeze/thaw, events); this file holds the state
-//! and the decisions, so they are testable without a daemon.
+//! Storage quota enforcement: `instance.storage_max` / `instance.inodes_max`
+//! per instance and `host.storage` across them. Modules wires it (scan on
+//! tick, refusals in exec/write/spawn/resume/launch/actions, freeze, evict,
+//! events); this file holds the state, the incremental scanner and the
+//! decisions, so they are testable without a daemon.
 //!
 //! Mechanism, picked at startup by probing the data filesystem, never
 //! assumed:
-//!   hard  project quota (ext4/XFS prjquota, root only): the kernel caps
-//!         workspace/ + upper/ + work/ and writes past it fail with EDQUOT;
-//!         usage comes from quotactl (exact, no walk).
-//!   soft  the daemon measures upper/ + workspace/ (store.quota: allocated
-//!         blocks, hard links once, symlinks never followed, other mounts
-//!         skipped, one bounded readdir budget) and on overrun freezes the
-//!         instance cgroup, publishes `instance.storage_exceeded` and
-//!         refuses exec, resume and growing writes until usage is back under
-//!         the limit (`instance.storage_ok`). RLIMIT_FSIZE = storage_max on
-//!         instance processes is a per-file backstop between scans.
+//!   hard  project quota (ext4/XFS prjquota, root only): the kernel caps the
+//!         blocks and inodes of workspace/ + upper/ + work/; writes past it
+//!         fail (EDQUOT on ext4, ENOSPC on XFS). Usage comes from quotactl.
+//!   soft  the daemon measures upper/ + workspace/ with an incremental scan
+//!         (below) and, over a limit, stops the instance: cgroup.freeze, or
+//!         where there is no cgroup to freeze, eviction (processes killed,
+//!         files kept). exec, resume, launches, action execs and growing
+//!         writes are refused until the next scan finds it under the limit.
+//!         RLIMIT_FSIZE = storage_max on instance processes is a per-file
+//!         backstop between scans (root: soft = hard, so the instance cannot
+//!         raise it).
 //!
-//! Scans are throttled: an instance with a running process at most every
-//! `interval_running_ms`, others every `interval_idle_ms`, a dirty one
-//! (after `write`, a reload, a resume) on the next tick, never-scanned ones
-//! first; at most `max_per_tick` scans and `tick_budget_ms` per tick.
+//! The soft scan is resumable: one instance at a time, `entries_per_tick`
+//! readdir entries per tick, its open dirs kept across ticks (one fd per
+//! level, openat per level, so path length never limits it; depth bounded by
+//! `max_depth`). It counts allocated blocks (sparse files cost what they
+//! occupy), a hard-linked inode once, never follows a symlink, skips other
+//! mounts, and stops early once the inode budget is passed (that is over
+//! anyway). At the end it adds files the instance's processes hold open
+//! after unlinking them (/proc/<pid>/fd, st_nlink == 0, on the data fs).
+//! A scan that fails counts: too deep at once, any other error after
+//! `fail_closed_after` consecutive failures, as over the limit with a reason.
 //!
-//! host.storage reserve: an instance reserves what it uses now (last scan),
-//! not its storage_max: 1,000 x 5GiB against a 60GiB host is the design
-//! point (overcommit). Spawn is refused when the measured total is at or
-//! over host.storage, resume when it is over.
+//! host.storage: admission reserves what an instance uses now (overcommit:
+//! 1,000 x 5GiB against 60GiB is the design point). At runtime, when the
+//! measured total passes host.storage, the instances that grew most past
+//! their reservation are stopped like an instance over its own limit until
+//! the total is back under (`host.storage_exceeded` / `host.storage_ok`).
 const std = @import("std");
+const linux = std.os.linux;
 const store = @import("../store/root.zig");
 const quota = store.quota;
 
 pub const Mode = enum { soft, hard };
 
-pub const Inst = struct {
-    used: u64 = 0,
-    files: u64 = 0,
-    /// Wall ms of the last scan; 0 = never scanned.
-    scanned_ms: i64 = 0,
-    /// The last soft scan ran out of entry budget (usage is a lower bound).
-    incomplete: bool = false,
-    /// Over its limit now (soft: frozen and refused; hard: at the cap).
-    exceeded: bool = false,
-    /// Rescan on the next tick.
-    dirty: bool = true,
-    /// Hard mode: project id in force (0 = none; soft for this instance).
-    projid: u32 = 0,
-    /// Hard setup was tried (successfully or not).
-    hard_tried: bool = false,
-    /// Soft: the daemon froze its cgroup for this overrun.
-    frozen: bool = false,
+pub const Reason = enum {
+    none,
+    bytes,
+    inodes,
+    too_deep,
+    scan_failed,
+    pub fn text(r: Reason) []const u8 {
+        return switch (r) {
+            .none => "",
+            .bytes => "storage_max",
+            .inodes => "inodes_max",
+            .too_deep => "tree deeper than the scan allows",
+            .scan_failed => "scan failed",
+        };
+    }
 };
 
+pub const Inst = struct {
+    used: u64 = 0,
+    inodes: u64 = 0,
+    /// Wall ms of the last completed scan; 0 = never.
+    scanned_ms: i64 = 0,
+    dirty: bool = true,
+    /// Over its own limit (reason says which), or its scans fail closed.
+    exceeded: bool = false,
+    reason: Reason = .none,
+    /// Consecutive failed scans and the last error name (static).
+    fails: u8 = 0,
+    last_error: []const u8 = "",
+    /// Stopped because the host total passed host.storage.
+    host_over: bool = false,
+    /// What it used when admitted (spawn: 0, resume / first scan: usage).
+    reserved: u64 = 0,
+    reserved_set: bool = false,
+    /// Hard mode: project id in force (0 = soft for this instance).
+    projid: u32 = 0,
+    hard_tried: bool = false,
+    /// The stop is in force (frozen, evicted, or nothing left to stop).
+    applied: bool = false,
+    /// This daemon froze the cgroup (and owns the thaw).
+    frozen: bool = false,
+    /// It was evicted for storage (no cgroup to freeze).
+    evicted: bool = false,
+};
+
+/// Must the instance be stopped and refused? Hard mode lets an instance at
+/// its own cap run (the kernel refuses growth, it can delete files).
+pub fn stops(i: *const Inst) bool {
+    return i.host_over or (i.exceeded and (i.projid == 0 or i.reason == .too_deep or i.reason == .scan_failed));
+}
+
 pub const Change = enum { none, exceeded, recovered };
+
+pub const Limits = struct {
+    bytes: u64,
+    inodes: u64,
+};
+
+/// The verdict for `i` after a successful measurement (0 = unlimited).
+/// Soft: over when usage passes a limit. Hard: at the cap counts (the kernel
+/// stops it there).
+pub fn judge(i: *Inst, l: Limits) Change {
+    const hard = i.projid != 0;
+    const over_b = l.bytes != 0 and (if (hard) i.used >= l.bytes else i.used > l.bytes);
+    const over_i = l.inodes != 0 and (if (hard) i.inodes >= l.inodes else i.inodes > l.inodes);
+    return setVerdict(i, over_b or over_i, if (over_b) .bytes else if (over_i) .inodes else .none);
+}
+
+fn setVerdict(i: *Inst, over: bool, reason: Reason) Change {
+    const was = i.exceeded;
+    i.exceeded = over;
+    i.reason = reason;
+    if (over and !was) return .exceeded;
+    if (!over and was) return .recovered;
+    return .none;
+}
+
+/// A failed scan: too deep is over at once; other errors after
+/// `after` consecutive failures. Until then the old verdict stands.
+pub fn scanFailed(i: *Inst, err: anyerror, after: u8) Change {
+    i.fails +|= 1;
+    i.last_error = @errorName(err);
+    i.dirty = true;
+    if (err == error.TooDeep) return setVerdict(i, true, .too_deep);
+    if (i.fails >= after) return setVerdict(i, true, .scan_failed);
+    return .none;
+}
+
+/// Would writing `add` more bytes push it past `limit` (soft only)?
+pub fn writeWouldExceed(i: ?*const Inst, add: u64, limit: u64) bool {
+    const x = i orelse return false;
+    if (limit == 0 or x.projid != 0) return false;
+    return x.used +| add > limit;
+}
+
+// ------------------------------------------------------------- scanner
+
+const Frame = struct {
+    fd: i32,
+    buf: [4096]u8 align(8) = undefined,
+    pos: usize = 0,
+    len: usize = 0,
+};
+
+pub const ScanOpts = struct {
+    max_depth: u32 = 256,
+    max_links: u32 = 65_536,
+    /// Stop early past this many inodes (the verdict is over anyway); 0 = no cap.
+    inodes_max: u64 = 0,
+    /// Readdir entries a whole scan may consume (hard links and skipped
+    /// mounts too); past it error.TooManyEntries (fails closed).
+    max_entries: u64 = 8_000_000,
+};
+
+/// One instance's incremental walk over `upper/` then `workspace/`.
+pub const Scan = struct {
+    gpa: std.mem.Allocator,
+    name: []u8,
+    inst_fd: i32,
+    opts: ScanOpts,
+    stack: std.ArrayList(*Frame) = .empty,
+    seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
+    phase: u8 = 0,
+    root_dev: u64 = 0,
+    root_mnt: u64 = 0,
+    bytes: u64 = 0,
+    inodes: u64 = 0,
+    entries: u64 = 0,
+    started_ms: i64 = 0,
+
+    const subs = [_][:0]const u8{ "upper", "workspace" };
+
+    /// `inst_fd` is the instance dir (owned by the scan from now on).
+    pub fn init(gpa: std.mem.Allocator, name: []const u8, inst_fd: i32, opts: ScanOpts) !*Scan {
+        const s = try gpa.create(Scan);
+        errdefer gpa.destroy(s);
+        s.* = .{ .gpa = gpa, .name = try gpa.dupe(u8, name), .inst_fd = inst_fd, .opts = opts };
+        return s;
+    }
+
+    pub fn deinit(s: *Scan) void {
+        for (s.stack.items) |f| {
+            _ = linux.close(f.fd);
+            s.gpa.destroy(f);
+        }
+        s.stack.deinit(s.gpa);
+        s.seen.deinit(s.gpa);
+        _ = linux.close(s.inst_fd);
+        s.gpa.free(s.name);
+        s.gpa.destroy(s);
+    }
+
+    fn push(s: *Scan, fd: i32) !void {
+        const f = s.gpa.create(Frame) catch |e| {
+            _ = linux.close(fd);
+            return e;
+        };
+        f.* = .{ .fd = fd };
+        s.stack.append(s.gpa, f) catch |e| {
+            _ = linux.close(fd);
+            s.gpa.destroy(f);
+            return e;
+        };
+    }
+
+    fn pop(s: *Scan) void {
+        const f = s.stack.pop().?;
+        _ = linux.close(f.fd);
+        s.gpa.destroy(f);
+    }
+
+    /// Walk at most `budget` entries. True when the tree walk is complete.
+    pub fn step(s: *Scan, budget_in: u64) !bool {
+        var budget = budget_in;
+        while (budget > 0) {
+            if (s.stack.items.len == 0) {
+                if (s.phase >= subs.len) return true;
+                const sub = subs[s.phase];
+                s.phase += 1;
+                const fd = openDir(s.inst_fd, sub) catch |e| switch (e) {
+                    error.FileNotFound => continue,
+                    else => return e,
+                };
+                const st = statxAt(fd, "", linux.AT.EMPTY_PATH) catch |e| {
+                    _ = linux.close(fd);
+                    return e;
+                };
+                s.root_dev = st.dev;
+                s.root_mnt = st.mnt;
+                try s.push(fd);
+                continue;
+            }
+            const top = s.stack.items[s.stack.items.len - 1];
+            if (top.pos >= top.len) {
+                const rc = linux.getdents64(top.fd, &top.buf, top.buf.len);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {},
+                    else => return error.ReadDirFailed,
+                }
+                if (rc == 0) {
+                    s.pop();
+                    continue;
+                }
+                top.len = rc;
+                top.pos = 0;
+            }
+            // struct linux_dirent64: u64 ino, i64 off, u16 reclen, u8 type, name[]
+            const p = top.pos;
+            const reclen = std.mem.readInt(u16, top.buf[p + 16 ..][0..2], .little);
+            top.pos += reclen;
+            const name_z: [*:0]const u8 = @ptrCast(&top.buf[p + 19]);
+            const name = std.mem.span(name_z);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            budget -= 1;
+            s.entries += 1;
+            if (s.entries > s.opts.max_entries) return error.TooManyEntries;
+            const st = statxAt(top.fd, name_z, linux.AT.SYMLINK_NOFOLLOW) catch |e| switch (e) {
+                error.FileNotFound => continue, // vanished meanwhile
+                else => return e,
+            };
+            if (st.dev != s.root_dev or (st.mnt != 0 and s.root_mnt != 0 and st.mnt != s.root_mnt)) continue;
+            if (!st.is_dir and st.nlink > 1) {
+                const key: [2]u64 = .{ st.dev, st.ino };
+                if (s.seen.contains(key)) continue;
+                if (s.seen.count() < s.opts.max_links) try s.seen.put(s.gpa, key, {});
+            }
+            s.bytes += st.blocks * 512;
+            s.inodes += 1;
+            if (s.opts.inodes_max != 0 and s.inodes > s.opts.inodes_max) return true;
+            if (st.is_dir) {
+                if (s.stack.items.len >= s.opts.max_depth) return error.TooDeep;
+                const fd = openDir(top.fd, name_z) catch |e| switch (e) {
+                    error.FileNotFound => continue,
+                    else => return e,
+                };
+                try s.push(fd);
+            }
+        }
+        return false;
+    }
+};
+
+const St = struct { dev: u64, mnt: u64, ino: u64, nlink: u32, blocks: u64, is_dir: bool, is_reg: bool };
+
+fn statxAt(dfd: i32, name: [*:0]const u8, flags: u32) !St {
+    var x: linux.Statx = undefined;
+    const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .NLINK = true, .INO = true, .BLOCKS = true, .MNT_ID = true };
+    const rc = linux.statx(dfd, name, flags, mask, &x);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => .{
+            .dev = (@as(u64, x.dev_major) << 32) | x.dev_minor,
+            .mnt = if (x.mask.MNT_ID) x.mnt_id else 0,
+            .ino = x.ino,
+            .nlink = x.nlink,
+            .blocks = x.blocks,
+            .is_dir = x.mode & linux.S.IFMT == linux.S.IFDIR,
+            .is_reg = x.mode & linux.S.IFMT == linux.S.IFREG,
+        },
+        .NOENT, .NOTDIR => error.FileNotFound,
+        else => error.StatFailed,
+    };
+}
+
+fn openDir(dfd: i32, name: [*:0]const u8) !i32 {
+    const rc = linux.openat(dfd, name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        // Replaced by a non-dir or a symlink meanwhile: not entered.
+        .NOENT, .NOTDIR, .LOOP => error.FileNotFound,
+        else => error.OpenDirFailed,
+    };
+}
+
+/// Device of the filesystem holding `fd`.
+pub fn devOf(fd: i32) u64 {
+    const st = statxAt(fd, "", linux.AT.EMPTY_PATH) catch return 0;
+    return st.dev;
+}
+
+/// Allocated bytes of regular files the processes `pids` hold open after
+/// unlinking them (st_nlink == 0) on one of `devs`, each inode once. Reads
+/// at most `max_fds` fd entries in all. Unreadable processes are skipped
+/// (they exited, or are not ours to inspect).
+pub fn openUnlinked(gpa: std.mem.Allocator, pids: []const i32, devs: []const u64, max_fds: u32) u64 {
+    var seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
+    defer seen.deinit(gpa);
+    var bytes: u64 = 0;
+    var left = max_fds;
+    for (pids) |pid| {
+        var pb: [32]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/fd", .{pid}) catch continue;
+        const fd = openDir(linux.AT.FDCWD, path) catch continue;
+        defer _ = linux.close(fd);
+        var buf: [4096]u8 align(8) = undefined;
+        while (left > 0) {
+            const rc = linux.getdents64(fd, &buf, buf.len);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+            var p: usize = 0;
+            while (p < rc and left > 0) {
+                const reclen = std.mem.readInt(u16, buf[p + 16 ..][0..2], .little);
+                const name_z: [*:0]const u8 = @ptrCast(&buf[p + 19]);
+                p += reclen;
+                if (name_z[0] == '.') continue;
+                left -= 1;
+                // Follow the magic link: the stat of the open file itself.
+                const st = statxAt(fd, name_z, 0) catch continue;
+                if (!st.is_reg or st.nlink != 0) continue;
+                if (std.mem.indexOfScalar(u64, devs, st.dev) == null) continue;
+                const key: [2]u64 = .{ st.dev, st.ino };
+                if (seen.contains(key)) continue;
+                seen.put(gpa, key, {}) catch {};
+                bytes += st.blocks * 512;
+            }
+        }
+    }
+    return bytes;
+}
+
+// ------------------------------------------------------------- state
 
 pub const Storage = struct {
     gpa: std.mem.Allocator,
     mode: Mode,
     /// Why the mode is soft (probe result); empty in hard mode.
     why: []const u8,
+    /// Device of the data filesystem.
+    data_dev: u64 = 0,
     insts: std.StringHashMapUnmanaged(Inst) = .empty,
+    /// The soft scan in progress (one at a time).
+    cur: ?*Scan = null,
+    /// host.storage is passed now.
+    host_over: bool = false,
     interval_running_ms: i64 = 2000,
     interval_idle_ms: i64 = 30_000,
     max_per_tick: u32 = 8,
-    tick_budget_ms: i64 = 100,
+    entries_per_tick: u64 = 20_000,
+    fail_closed_after: u8 = 3,
+    scan: ScanOpts = .{},
 
     pub fn init(gpa: std.mem.Allocator, data_fd: i32) Storage {
         const p = quota.probe(data_fd);
-        return .{ .gpa = gpa, .mode = if (p.enforced) .hard else .soft, .why = p.why };
+        return .{ .gpa = gpa, .mode = if (p.enforced) .hard else .soft, .why = p.why, .data_dev = devOf(data_fd) };
     }
 
     pub fn deinit(self: *Storage) void {
+        if (self.cur) |s| s.deinit();
+        self.cur = null;
         var it = self.insts.keyIterator();
         while (it.next()) |k| self.gpa.free(k.*);
         self.insts.deinit(self.gpa);
@@ -91,6 +410,10 @@ pub const Storage = struct {
     }
 
     pub fn forget(self: *Storage, name: []const u8) void {
+        if (self.cur) |s| if (std.mem.eql(u8, s.name, name)) {
+            s.deinit();
+            self.cur = null;
+        };
         const kv = self.insts.fetchRemove(name) orelse return;
         self.gpa.free(kv.key);
     }
@@ -104,14 +427,19 @@ pub const Storage = struct {
         while (it.next()) |i| i.dirty = true;
     }
 
-    /// Exec/resume must be refused (soft mode only: hard mode lets the
-    /// instance run so it can delete files; the kernel refuses growth).
-    pub fn blocks(self: *Storage, name: []const u8) ?*Inst {
-        const i = self.insts.getPtr(name) orelse return null;
-        return if (i.exceeded and i.projid == 0) i else null;
+    /// Admitted now: its reservation is what it uses now.
+    pub fn reserve(self: *Storage, name: []const u8) void {
+        const i = self.entry(name) catch return;
+        i.reserved = i.used;
+        i.reserved_set = true;
     }
 
-    /// Sum of the last measured usage of every instance.
+    /// Stopped and refused (see `stops`); null = allowed.
+    pub fn blocks(self: *Storage, name: []const u8) ?*Inst {
+        const i = self.insts.getPtr(name) orelse return null;
+        return if (stops(i)) i else null;
+    }
+
     pub fn hostUsed(self: *Storage) u64 {
         var t: u64 = 0;
         var it = self.insts.valueIterator();
@@ -119,24 +447,67 @@ pub const Storage = struct {
         return t;
     }
 
-    /// Record a scan result and say whether the verdict flipped.
-    pub fn record(self: *Storage, name: []const u8, used: u64, files: u64, incomplete: bool, limit: u64, now: i64) !Change {
+    /// Record a completed measurement.
+    pub fn record(self: *Storage, name: []const u8, used: u64, inodes: u64, l: Limits, now: i64) !Change {
         const i = try self.entry(name);
         i.used = used;
-        i.files = files;
-        i.incomplete = incomplete;
+        i.inodes = inodes;
         i.scanned_ms = now;
         i.dirty = false;
-        return judge(i, limit);
+        i.fails = 0;
+        i.last_error = "";
+        if (!i.reserved_set) {
+            i.reserved = used;
+            i.reserved_set = true;
+        }
+        return judge(i, l);
     }
 
-    /// Instances to scan this tick (at most `max_per_tick`): dirty and
-    /// never-scanned first, then the most overdue. `live[k]` says whether
-    /// `ids[k]` has a running process.
+    pub const HostChange = enum { none, exceeded, recovered };
+
+    /// Runtime host.storage: past `cap`, mark the instances that grew most
+    /// past their reservation (largest first) until their growth covers the
+    /// excess; marks stay until the total is back at or under the cap.
+    pub fn hostCheck(self: *Storage, a: std.mem.Allocator, cap: u64) !HostChange {
+        const total = self.hostUsed();
+        if (cap == 0 or total <= cap) {
+            if (!self.host_over) return .none;
+            self.host_over = false;
+            var it = self.insts.valueIterator();
+            while (it.next()) |i| i.host_over = false;
+            return .recovered;
+        }
+        const excess = total - cap;
+        const G = struct { i: *Inst, g: u64 };
+        var gs: std.ArrayList(G) = .empty;
+        var covered: u64 = 0;
+        var it = self.insts.valueIterator();
+        while (it.next()) |i| {
+            const g = i.used -| i.reserved;
+            if (i.host_over) covered +|= g else if (g > 0) try gs.append(a, .{ .i = i, .g = g });
+        }
+        std.mem.sort(G, gs.items, {}, struct {
+            fn gt(_: void, x: G, y: G) bool {
+                return x.g > y.g;
+            }
+        }.gt);
+        for (gs.items) |x| {
+            if (covered >= excess) break;
+            x.i.host_over = true;
+            covered +|= x.g;
+        }
+        if (self.host_over) return .none;
+        self.host_over = true;
+        return .exceeded;
+    }
+
+    /// Instances to measure this tick: dirty and never-scanned first, then
+    /// the most overdue. `live[k]` says whether `ids[k]` runs.
     pub fn pick(self: *Storage, a: std.mem.Allocator, ids: []const []const u8, live: []const bool, now: i64) ![]const []const u8 {
         const Cand = struct { id: []const u8, key: i64 };
         var c: std.ArrayList(Cand) = .empty;
         for (ids, live) |id, l| {
+            if (self.cur) |s| if (std.mem.eql(u8, s.name, id)) continue;
             const i = self.insts.getPtr(id);
             if (i == null or i.?.dirty or i.?.scanned_ms == 0) {
                 try c.append(a, .{ .id = id, .key = std.math.minInt(i64) });
@@ -156,22 +527,20 @@ pub const Storage = struct {
         return out;
     }
 
-    /// Hard mode: give `name`'s trees a project id and cap it at `limit`.
-    /// false = this instance stays soft (setup failed; logged by caller).
-    pub fn setupHard(self: *Storage, io: std.Io, st: *store.Store, data_fd: i32, name: []const u8, limit: u64, max_entries: u64) !bool {
+    /// Hard mode: give `name`'s trees a project id and cap blocks + inodes.
+    /// false = this instance stays soft.
+    pub fn setupHard(self: *Storage, io: std.Io, st: *store.Store, data_fd: i32, name: []const u8, l: Limits, max_entries: u64) !bool {
         const i = try self.entry(name);
         i.hard_tried = true;
         if (self.mode != .hard) return false;
         var d = st.openInstance(name) catch return false;
         defer d.close(io);
-        // Reuse the id already on the workspace (survives restarts) if it is
-        // ours and no other instance holds it; otherwise probe a free one.
         var id: u32 = 0;
-        if (openSub(d, "workspace")) |fd| {
-            defer _ = std.os.linux.close(fd);
+        if (openDir(d.handle, "workspace")) |fd| {
+            defer _ = linux.close(fd);
             const cur = quota.getProjid(fd) catch 0;
             if (quota.inRange(cur) and !self.projidTaken(cur, name)) id = cur;
-        }
+        } else |_| {}
         var attempt: u32 = 0;
         while (id == 0) : (attempt += 1) {
             if (attempt > 64) return false;
@@ -180,7 +549,7 @@ pub const Storage = struct {
         }
         for ([_][]const u8{ "workspace", "upper", "work" }) |sub|
             quota.tagTree(io, self.gpa, d, sub, id, max_entries) catch return false;
-        quota.setLimit(data_fd, id, limit) catch return false;
+        quota.setLimit(data_fd, id, l.bytes, l.inodes) catch return false;
         i.projid = id;
         return true;
     }
@@ -191,33 +560,6 @@ pub const Storage = struct {
         return false;
     }
 };
-
-fn openSub(d: std.Io.Dir, sub: [:0]const u8) ?i32 {
-    const linux = std.os.linux;
-    const rc = linux.openat(d.handle, sub, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return null;
-    return @intCast(rc);
-}
-
-/// The verdict for `i` against `limit` (0 = unlimited): over when usage
-/// passes the limit, or (soft) when the scan was incomplete, since its
-/// usage is only a lower bound. Hard mode: at the cap counts as exceeded
-/// (the kernel stops it there).
-pub fn judge(i: *Inst, limit: u64) Change {
-    const over = limit != 0 and (if (i.projid != 0) i.used >= limit else (i.used > limit or i.incomplete));
-    defer i.exceeded = over;
-    if (over and !i.exceeded) return .exceeded;
-    if (!over and i.exceeded) return .recovered;
-    return .none;
-}
-
-/// Would writing `add` more bytes push `name` past `limit` (soft only;
-/// the last scan is the base)?
-pub fn writeWouldExceed(i: ?*const Inst, add: u64, limit: u64) bool {
-    const x = i orelse return false;
-    if (limit == 0 or x.projid != 0) return false;
-    return x.used +| add > limit;
-}
 
 /// Bytes for people: "21.3MiB", "5GiB".
 pub const Human = struct {
@@ -233,74 +575,233 @@ pub const Human = struct {
     }
 };
 
+/// Marker in the instance dir (daemon-owned, not instance-writable): this
+/// daemon froze the instance for storage, so a restarted daemon that
+/// re-adopts it owns the thaw.
+pub const frozen_marker: [:0]const u8 = "storage-frozen";
+
+pub fn setMarker(inst_fd: i32, on: bool) void {
+    if (on) {
+        const rc = linux.openat(inst_fd, frozen_marker, .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+        if (linux.errno(rc) == .SUCCESS) _ = linux.close(@intCast(rc));
+    } else _ = linux.unlinkat(inst_fd, frozen_marker, 0);
+}
+
+pub fn hasMarker(inst_fd: i32) bool {
+    _ = statxAt(inst_fd, frozen_marker, linux.AT.SYMLINK_NOFOLLOW) catch return false;
+    return true;
+}
+
 // ---------------------------------------------------------------- tests
 
 const testing = std.testing;
 
-test "judge: soft over/recover, incomplete counts as over, hard at cap" {
-    var i: Inst = .{ .used = 10 };
-    try testing.expectEqual(Change.none, judge(&i, 20));
+test "judge: soft bytes/inodes over and recover; hard at cap; 0 = unlimited" {
+    var i: Inst = .{ .used = 10, .inodes = 1 };
+    try testing.expectEqual(Change.none, judge(&i, .{ .bytes = 20, .inodes = 5 }));
     i.used = 21;
-    try testing.expectEqual(Change.exceeded, judge(&i, 20));
-    try testing.expect(i.exceeded);
-    try testing.expectEqual(Change.none, judge(&i, 20));
-    // Raising the limit recovers it.
-    try testing.expectEqual(Change.recovered, judge(&i, 40));
-    try testing.expect(!i.exceeded);
-    // An incomplete scan is a lower bound: over.
-    i.used = 1;
-    i.incomplete = true;
-    try testing.expectEqual(Change.exceeded, judge(&i, 40));
-    i.incomplete = false;
-    try testing.expectEqual(Change.recovered, judge(&i, 40));
-    // 0 = unlimited.
+    try testing.expectEqual(Change.exceeded, judge(&i, .{ .bytes = 20, .inodes = 5 }));
+    try testing.expectEqual(Reason.bytes, i.reason);
+    try testing.expect(stops(&i));
+    try testing.expectEqual(Change.recovered, judge(&i, .{ .bytes = 40, .inodes = 5 }));
+    i.inodes = 6;
+    try testing.expectEqual(Change.exceeded, judge(&i, .{ .bytes = 40, .inodes = 5 }));
+    try testing.expectEqual(Reason.inodes, i.reason);
     i.used = 1 << 40;
-    try testing.expectEqual(Change.none, judge(&i, 0));
-    // Hard: the kernel caps at the limit, so equal is exceeded.
+    i.inodes = 1 << 30;
+    try testing.expectEqual(Change.recovered, judge(&i, .{ .bytes = 0, .inodes = 0 }));
     var h: Inst = .{ .used = 20, .projid = quota.projidFor("h", 0) };
-    try testing.expectEqual(Change.exceeded, judge(&h, 20));
+    try testing.expectEqual(Change.exceeded, judge(&h, .{ .bytes = 20, .inodes = 0 }));
+    try testing.expect(!stops(&h)); // the kernel caps it; it may run and delete
 }
 
-test "pick: dirty and new first, then overdue; running scanned more often; bounded" {
+test "scan failures fail closed: too deep at once, others after N" {
+    var i: Inst = .{};
+    try testing.expectEqual(Change.none, scanFailed(&i, error.ReadDirFailed, 3));
+    try testing.expectEqual(Change.none, scanFailed(&i, error.ReadDirFailed, 3));
+    try testing.expectEqual(Change.exceeded, scanFailed(&i, error.ReadDirFailed, 3));
+    try testing.expectEqual(Reason.scan_failed, i.reason);
+    try testing.expectEqualStrings("ReadDirFailed", i.last_error);
+    try testing.expect(stops(&i));
+    var d: Inst = .{ .projid = 7 };
+    try testing.expectEqual(Change.exceeded, scanFailed(&d, error.TooDeep, 3));
+    try testing.expect(stops(&d)); // even hard: a failing scan cannot vouch for it
+}
+
+test "host check: largest growth past reservation stopped first; cleared under cap" {
+    var s: Storage = .{ .gpa = testing.allocator, .mode = .soft, .why = "" };
+    defer s.deinit();
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const L: Limits = .{ .bytes = 1000, .inodes = 0 };
+    _ = try s.record("a", 100, 1, L, 1); // reserved 100
+    _ = try s.record("b", 100, 1, L, 1);
+    _ = try s.record("c", 100, 1, L, 1);
+    _ = try s.record("a", 150, 1, L, 2); // +50
+    _ = try s.record("b", 400, 1, L, 2); // +300
+    _ = try s.record("c", 120, 1, L, 2); // +20
+    // total 670, cap 500: excess 170 -> b alone covers it.
+    try testing.expectEqual(Storage.HostChange.exceeded, try s.hostCheck(ar.allocator(), 500));
+    try testing.expect(s.get("b").?.host_over);
+    try testing.expect(!s.get("a").?.host_over and !s.get("c").?.host_over);
+    try testing.expect(s.blocks("b") != null and s.blocks("a") == null);
+    // Still over, a grows more: covered already by b (300 >= 220).
+    _ = try s.record("a", 200, 1, L, 3);
+    try testing.expectEqual(Storage.HostChange.none, try s.hostCheck(ar.allocator(), 500));
+    try testing.expect(!s.get("a").?.host_over);
+    // b frees space: back under the cap, everyone released.
+    _ = try s.record("b", 100, 1, L, 4);
+    try testing.expectEqual(Storage.HostChange.recovered, try s.hostCheck(ar.allocator(), 500));
+    try testing.expect(!s.get("b").?.host_over);
+    try testing.expect(s.blocks("b") == null);
+}
+
+test "pick: dirty and new first, then overdue; running more often; bounded" {
     var s: Storage = .{ .gpa = testing.allocator, .mode = .soft, .why = "" };
     defer s.deinit();
     s.max_per_tick = 2;
-    _ = try s.record("a", 1, 1, false, 100, 1000);
-    _ = try s.record("b", 1, 1, false, 100, 1000);
-    _ = try s.record("c", 1, 1, false, 100, 500);
+    const L: Limits = .{ .bytes = 100, .inodes = 0 };
+    _ = try s.record("a", 1, 1, L, 1000);
+    _ = try s.record("b", 1, 1, L, 1000);
+    _ = try s.record("c", 1, 1, L, 500);
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const ids = [_][]const u8{ "a", "b", "c", "new" };
-    // 1.5 s later: nothing running is due except the never-scanned one.
     var p = try s.pick(a, &ids, &.{ false, false, false, false }, 2500);
     try testing.expectEqual(@as(usize, 1), p.len);
     try testing.expectEqualStrings("new", p[0]);
-    // Running ones are due after 2 s; the most overdue first, at most 2.
     p = try s.pick(a, &ids, &.{ true, true, true, false }, 3100);
     try testing.expectEqual(@as(usize, 2), p.len);
     try testing.expectEqualStrings("new", p[0]);
     try testing.expectEqualStrings("c", p[1]);
-    // Dirty jumps the queue.
     s.markDirty("b");
-    p = try s.pick(a, &ids[0..3].*, &.{ false, false, false }, 1001);
+    p = try s.pick(a, ids[0..3], &.{ false, false, false }, 1001);
     try testing.expectEqual(@as(usize, 1), p.len);
     try testing.expectEqualStrings("b", p[0]);
 }
 
-test "host total, blocks, writeWouldExceed, forget" {
-    var s: Storage = .{ .gpa = testing.allocator, .mode = .soft, .why = "" };
-    defer s.deinit();
-    try testing.expectEqual(Change.exceeded, try s.record("x", 30, 1, false, 20, 1));
-    _ = try s.record("y", 5, 1, false, 20, 1);
-    try testing.expectEqual(@as(u64, 35), s.hostUsed());
-    try testing.expect(s.blocks("x") != null);
-    try testing.expect(s.blocks("y") == null);
-    try testing.expect(writeWouldExceed(s.get("y"), 16, 20));
-    try testing.expect(!writeWouldExceed(s.get("y"), 15, 20));
-    try testing.expect(!writeWouldExceed(s.get("y"), 1 << 40, 0));
+test "writeWouldExceed" {
+    var i: Inst = .{ .used = 5 };
+    try testing.expect(writeWouldExceed(&i, 16, 20));
+    try testing.expect(!writeWouldExceed(&i, 15, 20));
+    try testing.expect(!writeWouldExceed(&i, 1 << 40, 0));
     try testing.expect(!writeWouldExceed(null, 1 << 40, 20));
-    s.forget("x");
-    try testing.expectEqual(@as(u64, 5), s.hostUsed());
-    try testing.expect(s.blocks("x") == null);
+}
+
+fn openTmpInst(tmp: *std.testing.TmpDir) !i32 {
+    const rc = linux.openat(tmp.dir.handle, ".", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+    return @intCast(rc);
+}
+
+fn runScan(s: *Scan, per_step: u64) !u32 {
+    var steps: u32 = 0;
+    while (!(try s.step(per_step))) steps += 1;
+    return steps;
+}
+
+test "scan: blocks not sizes, hard link once (across trees), symlink not followed, resumable" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "upper/a/b");
+    try tmp.dir.createDirPath(io, "workspace");
+    {
+        const f = try tmp.dir.createFile(io, "workspace/sparse", .{});
+        defer f.close(io);
+        try f.setLength(io, 1 << 30);
+    }
+    const blob = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(blob);
+    @memset(blob, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "upper/a/b/data", .data = blob });
+    try tmp.dir.hardLink("upper/a/b/data", tmp.dir, "workspace/link", io, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside", .data = blob });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside2", .data = blob });
+    try tmp.dir.symLink(io, "../outside", "workspace/sym", .{});
+    for (0..50) |k| {
+        var nb: [32]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&nb, "upper/f{d}", .{k}), .data = "" });
+    }
+    const s = try Scan.init(testing.allocator, "t", try openTmpInst(&tmp), .{});
+    defer s.deinit();
+    // 7 entries per tick: many ticks, same answer as one big step.
+    const steps = try runScan(s, 7);
+    try testing.expect(steps > 5);
+    try testing.expect(s.bytes >= 64 * 1024 and s.bytes < 2 * 64 * 1024);
+    // a, b, data, 50 empty files, sparse, sym (link counted once).
+    try testing.expectEqual(@as(u64, 55), s.inodes);
+}
+
+test "scan: deep trees walk per level; too deep fails closed; inode cap stops early; entry cap" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Deeper than PATH_MAX allows as one path: 300 levels of 20-char names.
+    try tmp.dir.createDirPath(io, "workspace");
+    var d = try tmp.dir.openDir(io, "workspace", .{});
+    for (0..300) |_| {
+        try d.createDirPath(io, "dddddddddddddddddddd");
+        const n = try d.openDir(io, "dddddddddddddddddddd", .{});
+        d.close(io);
+        d = n;
+    }
+    try d.writeFile(io, .{ .sub_path = "leaf", .data = "x" });
+    d.close(io);
+    {
+        const s = try Scan.init(testing.allocator, "t", try openTmpInst(&tmp), .{ .max_depth = 400 });
+        defer s.deinit();
+        _ = try runScan(s, 1000);
+        try testing.expectEqual(@as(u64, 301), s.inodes);
+    }
+    {
+        const s = try Scan.init(testing.allocator, "t", try openTmpInst(&tmp), .{ .max_depth = 100 });
+        defer s.deinit();
+        try testing.expectError(error.TooDeep, runScan(s, 1000));
+    }
+    {
+        const s = try Scan.init(testing.allocator, "t", try openTmpInst(&tmp), .{ .max_depth = 400, .inodes_max = 10 });
+        defer s.deinit();
+        _ = try runScan(s, 1000);
+        try testing.expectEqual(@as(u64, 11), s.inodes);
+    }
+    {
+        const s = try Scan.init(testing.allocator, "t", try openTmpInst(&tmp), .{ .max_depth = 400, .max_entries = 50 });
+        defer s.deinit();
+        try testing.expectError(error.TooManyEntries, runScan(s, 1000));
+    }
+}
+
+test "openUnlinked: a deleted-but-open file is counted once, a linked one not" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const blob = try testing.allocator.alloc(u8, 128 * 1024);
+    defer testing.allocator.free(blob);
+    @memset(blob, 'u');
+    try tmp.dir.writeFile(io, .{ .sub_path = "gone", .data = blob });
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept", .data = blob });
+    const f1 = try tmp.dir.openFile(io, "gone", .{});
+    defer f1.close(io);
+    const f2 = try tmp.dir.openFile(io, "gone", .{});
+    defer f2.close(io);
+    const f3 = try tmp.dir.openFile(io, "kept", .{});
+    defer f3.close(io);
+    try tmp.dir.deleteFile(io, "gone");
+    const dev = devOf(tmp.dir.handle);
+    const me = linux.getpid();
+    const b = openUnlinked(testing.allocator, &.{me}, &.{dev}, 100_000);
+    try testing.expect(b >= 128 * 1024 and b < 2 * 128 * 1024);
+    try testing.expectEqual(@as(u64, 0), openUnlinked(testing.allocator, &.{me}, &.{dev +% 1}, 100_000));
+}
+
+test "frozen marker round trip" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expect(!hasMarker(tmp.dir.handle));
+    setMarker(tmp.dir.handle, true);
+    try testing.expect(hasMarker(tmp.dir.handle));
+    setMarker(tmp.dir.handle, false);
+    try testing.expect(!hasMarker(tmp.dir.handle));
 }

@@ -63,6 +63,12 @@ pub const InstanceRow = struct {
     storage_mode: []const u8 = "",
     storage_scanned_ms: i64 = 0,
     storage_exceeded: bool = false,
+    storage_inodes: u64 = 0,
+    /// Why it is over ("storage_max", "inodes_max", "scan failed: X",
+    /// "host.storage exceeded"); "" = not over.
+    storage_reason: []const u8 = "",
+    /// What storage did to it: frozen, evicted, refused; "" = nothing.
+    storage_action: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {

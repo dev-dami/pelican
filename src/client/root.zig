@@ -726,13 +726,21 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         const at: i64 = if (protocol.getField(row, "storage_scanned_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
         const lim = protocol.getU64(row, "storage_max") orelse 0;
         const over = protocol.getBool(row, "storage_exceeded") orelse false;
-        try w.print("storage: {s} / {s} ({s}, scanned {s}){s}\n", .{
+        try w.print("storage: {s} / {s} ({s}, scanned {s})", .{
             fmtBytes(&b4, protocol.getU64(row, "storage_used") orelse 0),
             if (lim == 0) "unlimited" else fmtBytes(&b5, lim),
             mode,
             fmtAgo(&b6, at, now_ms),
-            if (!over) "" else if (std.mem.eql(u8, mode, "hard")) " AT LIMIT" else " OVER LIMIT: frozen, exec refused",
         });
+        if (over) {
+            const action = protocol.getStr(row, "storage_action") orelse "";
+            const reason = protocol.getStr(row, "storage_reason") orelse "";
+            if (action.len == 0) {
+                try w.writeAll(" AT LIMIT");
+            } else try w.print(" OVER LIMIT: {s}, exec refused", .{action});
+            if (reason.len > 0) try w.print(" ({s})", .{reason});
+        }
+        try w.writeAll("\n");
     }
     if (protocol.getBool(row, "has_program")) |hp| if (!hp)
         try w.writeAll("program: none (spawned without a command)\n");
@@ -1431,10 +1439,10 @@ test "status <name> renders one instance row" {
     try testing.expect(std.mem.indexOf(u8, o, "5s ago") != null);
     try testing.expect(std.mem.indexOf(u8, o, "program: none") != null);
     // f-quota: the storage line.
-    const v2 = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"name\":\"q\",\"state\":\"active\",\"storage_used\":1288490188,\"storage_max\":5368709120,\"storage_mode\":\"soft\",\"storage_scanned_ms\":3000,\"storage_exceeded\":true}", .{});
+    const v2 = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"name\":\"q\",\"state\":\"active\",\"storage_used\":1288490188,\"storage_max\":5368709120,\"storage_mode\":\"soft\",\"storage_scanned_ms\":3000,\"storage_exceeded\":true,\"storage_reason\":\"storage_max\",\"storage_action\":\"frozen\"}", .{});
     var w2: std.Io.Writer = .fixed(&buf);
     try writeInstance(&w2, v2, 6000);
-    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "storage: 1.2GiB / 5GiB (soft, scanned 3s ago) OVER LIMIT: frozen, exec refused\n") != null);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "storage: 1.2GiB / 5GiB (soft, scanned 3s ago) OVER LIMIT: frozen, exec refused (storage_max)\n") != null);
 }
 
 test "killed exec: oom only with reason=oom; signal from the daemon; a plain exit 137 is just a code" {

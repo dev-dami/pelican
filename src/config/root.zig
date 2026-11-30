@@ -49,6 +49,9 @@ pub const Instance = struct {
     memory_elastic: bool = true,
     cpu_weight: u32 = 100,
     storage_max: u64 = 5 * GiB,
+    /// Files, dirs and links per instance (workspace + upper): the project
+    /// quota's inode limit (hard) or the scan's budget (soft). 0 = no limit.
+    inodes_max: u64 = 1_000_000,
     /// cgroup pids.max per instance: a fork bomb stops at this many tasks
     /// instead of exhausting the operator's TasksMax.
     pids_max: u32 = 4096,
@@ -938,6 +941,7 @@ pub const default_template =
     \\memory_elastic = true
     \\cpu_weight = 100           # cgroup cpu.weight, 1..10000
     \\storage_max = "5GiB"        # workspace+upper per instance: prjquota if the data fs has it, else scan + freeze
+    \\inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = no limit
     \\pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
     \\swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
     \\

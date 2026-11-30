@@ -49,6 +49,7 @@ const Q_GETQUOTA: u32 = 0x800007;
 const Q_SETQUOTA: u32 = 0x800008;
 const Q_XGETQSTAT: u32 = (('X' << 8) + 5);
 const QIF_BLIMITS: u32 = 1;
+const QIF_ILIMITS: u32 = 4;
 const FS_QUOTA_PDQ_ACCT: u16 = 0x0010;
 const FS_QUOTA_PDQ_ENFD: u16 = 0x0020;
 
@@ -112,11 +113,14 @@ pub fn setProjid(fd: fd_t, id: u32, is_dir: bool) !void {
     };
 }
 
-/// Cap project `id` at `bytes` (rounded up to 1 KiB; 0 = no limit).
-pub fn setLimit(fs_fd: fd_t, id: u32, bytes: u64) !void {
-    var q: DqBlk = .{ .valid = QIF_BLIMITS };
+/// Cap project `id` at `bytes` (rounded up to 1 KiB) and `inodes` (0 = no
+/// limit for either).
+pub fn setLimit(fs_fd: fd_t, id: u32, bytes: u64, inodes: u64) !void {
+    var q: DqBlk = .{ .valid = QIF_BLIMITS | QIF_ILIMITS };
     q.bhardlimit = (bytes + 1023) / 1024;
     q.bsoftlimit = q.bhardlimit;
+    q.ihardlimit = inodes;
+    q.isoftlimit = inodes;
     return switch (quotactlFd(fs_fd, qcmd(Q_SETQUOTA, PRJQUOTA), id, @intFromPtr(&q))) {
         .SUCCESS => {},
         .PERM, .ACCES => error.AccessDenied,

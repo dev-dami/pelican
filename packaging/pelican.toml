@@ -32,6 +32,7 @@ memory_max = "4GiB"
 memory_elastic = true
 cpu_weight = 100           # cgroup cpu.weight, 1..10000
 storage_max = "5GiB"        # workspace+upper per instance: prjquota if the data fs has it, else scan + freeze
+inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = no limit
 pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
 swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
 

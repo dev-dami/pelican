@@ -97,7 +97,7 @@ Per request:
   uid from `SO_PEERCRED` (`src/daemon/server.zig`). Every event the daemon
   raises itself (lifecycle, `pelican.instance.*`, `pelican.action.failed`)
   carries `source: "pelican"` (`src/daemon/modules.zig`).
-- Reserved topics: `pelican.*` and `instance.*` are emitted only by the
+- Reserved topics: `pelican.*`, `instance.*` and `host.storage*` are emitted only by the
   daemon. An `emit` on them gets `permission_denied`. So are lifecycle
   topics: `<name>.completed` and `<name>.failed` for any name, and every
   `<id>.*` topic whose `<id>` is an existing instance, admin or not.
