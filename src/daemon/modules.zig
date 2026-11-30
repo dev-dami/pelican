@@ -1836,14 +1836,15 @@ pub const Modules = struct {
         return .{ .ok = st };
     }
 
-    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome(void) {
+    fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
         const self = me(p);
+        const V = []const u8;
         var fresh = std.heap.ArenaAllocator.init(self.gpa);
         var why: []const u8 = "";
         const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why) catch {
             // `why` lives in `a`, so freeing the parse arena first is safe.
             fresh.deinit();
-            return be.fail(void, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{why}) catch "config reload refused");
+            return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{why}) catch "config reload refused");
         };
         // Compile the new rules before swapping anything: a bad rule keeps
         // the old config and dispatcher.
@@ -1851,9 +1852,14 @@ pub const Modules = struct {
             .ok => |d| d,
             .err => |msg| {
                 fresh.deinit();
-                return be.fail(void, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{msg}) catch "config reload refused");
+                return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{msg}) catch "config reload refused");
             },
         };
+        // The socket's mode and group are set once at startup.
+        const note: []const u8 = if (!optEql(self.cfg.security.socket_group, cfg.security.socket_group))
+            "security.socket_group changes need a daemon restart (the socket keeps its mode and group until then)"
+        else
+            "";
         if (self.dispatcher) |*old| old.deinit(self.gpa);
         self.dispatcher = d;
         self.cfg_arena.deinit();
@@ -1864,8 +1870,8 @@ pub const Modules = struct {
         // raises the parent at once or stages a shrink until the charge
         // fits. Only cpu/pids/swap are written here.
         if (self.tree) |t| self.applyHostNonMemory(t, cfg);
-        self.say("config reloaded from {s}", .{configFile(a, self.paths)});
-        return .{ .ok = {} };
+        self.say("config reloaded from {s}{s}{s}", .{ configFile(a, self.paths), if (note.len > 0) "; " else "", note });
+        return .{ .ok = note };
     }
 
     fn applyHostNonMemory(self: *Modules, t: cgroup.Tree, cfg: config.Config) void {
@@ -2287,6 +2293,11 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
 pub fn configFile(a: std.mem.Allocator, paths: Paths) []const u8 {
     if (paths.config_file.len > 0) return paths.config_file;
     return std.fs.path.join(a, &.{ paths.config_dir, config.file_name }) catch paths.config_dir;
+}
+
+fn optEql(x: ?[]const u8, y: ?[]const u8) bool {
+    if (x == null or y == null) return x == null and y == null;
+    return std.mem.eql(u8, x.?, y.?);
 }
 
 fn rejectMessage(a: std.mem.Allocator, r: governor.RejectReason) []const u8 {
@@ -2808,6 +2819,21 @@ test "a bad action rule fails a reload and keeps the old config" {
     try std.testing.expect(r == .fail);
     try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "old config kept") != null);
     try std.testing.expectEqualStrings("ok", m.cfg.actions[0].name);
+}
+
+test "jf-judge: a reload that changes security.socket_group says it needs a restart" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const cfg_path = try std.fs.path.join(a, &.{ m.paths.config_dir, config.file_name });
+    const r0 = m.backend().reload(a);
+    try std.testing.expectEqualStrings("", r0.ok);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[security]\nsocket_group = \"pelican\"\n" });
+    const r1 = m.backend().reload(a);
+    try std.testing.expect(std.mem.indexOf(u8, r1.ok, "need a daemon restart") != null);
+    try std.testing.expectEqualStrings("", m.backend().reload(a).ok);
 }
 
 test "jf-judge B1: a big invalid config fails a reload with its line, after the parse arena is gone" {

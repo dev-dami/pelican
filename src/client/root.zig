@@ -1089,7 +1089,10 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 try ctx.err.print("pelican resume: note: '{s}' has no program (it was spawned without a command); nothing is running in it\n", .{protocol.getStr(r, "name") orelse "?"});
         },
         .write => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
-        .config_reload => try ctx.out.writeAll("config reloaded\n"),
+        .config_reload => {
+            try ctx.out.writeAll("config reloaded\n");
+            if (protocol.getStr(r, "note")) |n| try ctx.err.print("pelican config reload: note: {s}\n", .{n});
+        },
         else => try writeJson(ctx.out, r),
     }
     return 0;
