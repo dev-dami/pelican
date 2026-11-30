@@ -182,7 +182,10 @@ if [[ ${#withs[@]} -gt 0 ]]; then
   out="$(P image extend agent --with bind:/proc:/proc 2>&1)"; [[ "$out" == *reserved* ]] && ok "bind: onto /proc refused" || { notok "bind: /proc not refused"; diag "$out"; }
 fi
 
-printf '[security]\nsandbox_user = "%s"\nnetwork = "allow"\n' "$sb" >"$PELICAN_CONFIG_DIR/pelican.toml"
+# network = "allow": own netns, egress only through the daemon's CONNECT
+# proxy (HTTPS_PROXY). The local TLS test server is on host loopback, which
+# the proxy refuses unless egress_allow names it.
+printf '[security]\nsandbox_user = "%s"\nnetwork = "allow"\negress_allow = ["127.0.0.1"]\n' "$sb" >"$PELICAN_CONFIG_DIR/pelican.toml"
 (umask 0027; exec "$PELICAN" daemon --foreground --cgroup-root "$cg") >"$logf" 2>&1 </dev/null &
 daemon_pid=$!
 up=0
@@ -260,8 +263,11 @@ s.socket = c.wrap_socket(s.socket, server_side=True); s.serve_forever()" "$2" "$
   disown $! 2>/dev/null || true
   for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null && break; sleep 0.1; done
   P write ag ca.pem <"$t/ca.pem" >/dev/null 2>&1
-  with_ca="$(X "git -c http.sslVerify=true -c http.sslCAInfo=/workspace/ca.pem ls-remote https://127.0.0.1:$port/r.git")"
-  no_ca="$(X "git -c http.sslVerify=true ls-remote https://127.0.0.1:$port/r.git")"
+  # NO_PROXY covers 127.0.0.1: drop it so git goes through HTTPS_PROXY.
+  pre='unset NO_PROXY no_proxy; echo "proxy=$HTTPS_PROXY" >&2;'
+  with_ca="$(X "$pre git -c http.sslVerify=true -c http.sslCAInfo=/workspace/ca.pem ls-remote https://127.0.0.1:$port/r.git")"
+  no_ca="$(X "$pre git -c http.sslVerify=true ls-remote https://127.0.0.1:$port/r.git")"
+  grep -q '^proxy=http://127.0.0.1:' <<<"$with_ca" && ok "git sees HTTPS_PROXY (egress proxy)" || { notok "no HTTPS_PROXY in the instance"; diag "$with_ca"; }
   # The bare test server answers 501: an HTTP status means TLS succeeded.
   if ! grep -qiE 'certificate|ssl|tls' <<<"$with_ca" && grep -qiE 'returned error: [0-9]{3}|not found|repository' <<<"$with_ca"; then ok "TLS verifies with the test CA (got HTTP after handshake)"; else notok "TLS with test CA"; diag "$with_ca"; fi
   if grep -qiE 'certificate|verif' <<<"$no_ca" && ! grep -qi 'error setting certificate' <<<"$no_ca"; then ok "default bundle loads and rejects the unknown CA"; else notok "default bundle"; diag "$no_ca"; fi
