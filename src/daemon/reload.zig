@@ -47,6 +47,7 @@ pub const restart_keys = [_][]const u8{
     "runtime.data_dir",
     "runtime.max_instances",
     "security.sandbox_user",
+    "security.uid_range",
     "security.socket_group",
 };
 
@@ -263,6 +264,23 @@ test "f-reload: restart-only settings are pending against the startup values" {
     try t.expect(!r2[0].changed);
     try t.expectEqual(Outcome.pending, outcome(r2));
     try t.expectEqual(@as(usize, 0), (try restartItems(a, boot, &c1, &boot_cfg)).len);
+}
+
+test "a2-install: the instance identity (uid range, sandbox user) is restart-only" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const boot_cfg: config.Config = .{};
+    const boot = Boot.of(&boot_cfg);
+    var c1 = boot_cfg;
+    c1.security.uid_range = "300000:65536";
+    c1.security.sandbox_user = "agents";
+    const r = try restartItems(a, boot, &boot_cfg, &c1);
+    try t.expectEqual(@as(usize, 2), r.len);
+    try t.expectEqualStrings("security.sandbox_user", r[0].key);
+    try t.expectEqualStrings("security.uid_range", r[1].key);
+    try t.expectEqual(Outcome.pending, outcome(r));
+    try t.expect(keyChanged(&boot_cfg, &c1, "security.uid_range"));
 }
 
 test "f-reload: outcome: failed beats pending; unenforced fails only when changed" {

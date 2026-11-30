@@ -140,6 +140,7 @@ checked before anything acts on it, so a bad path stops the run before
 | Service | `pelican.service` (system) | `pelican.service` (systemd `--user`) |
 | Group | `pelican`: members may use the socket | none |
 | Sandbox user | `pelican-sandbox` (system, nologin, no home): instances drop to it | none |
+| Instance ids | `pelican:<start>:65536` in `/etc/subuid` and `/etc/subgid`, and `security.uid_range` set to it (see "Instance ids") | none |
 | Isolation | `full` | `full`, `light` or `limits_only`; see below |
 
 **Root.** The unit sets `Delegate=yes`, so the daemon owns the cgroup subtree
@@ -278,7 +279,7 @@ file the daemon reads and exits 1.
 | `instance.storage_max`, `instance.inodes_max`, `host.storage` | at once for every instance: project quota limits rewritten (a refused one fails the reload, exit code not_applied), RLIMIT_FSIZE of running processes updated, every instance re-judged on its next scan (see Storage quotas) |
 | `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value |
 | `[actions]`, `[hibernation]` | at once |
-| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
+| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
 
 ### cgroup delegation
 
@@ -319,9 +320,10 @@ is refused and not written.
 --apparmor-userns  root only, opt-in; see "Rootless on Ubuntu" below
 --uninstall        remove what was installed; keeps data, an edited config
                    and the kept copy of install.sh
---purge            with --uninstall: also remove config, the group, the kept
-                   copy of install.sh, what the daemon left in its run dir,
-                   and the data dir if the installer created it
+--purge            with --uninstall: also remove config, the group, the
+                   pelican subuid/subgid entry if the installer added it, the
+                   kept copy of install.sh, what the daemon left in its run
+                   dir, and the data dir if the installer created it
 --purge-data       --purge, and remove the data dir even if the installer did
                    not create it (all instances, images and checkpoints)
 ```
@@ -361,7 +363,7 @@ can `--purge` later. `--purge` removes it last.
 
 `--purge` also removes what the daemon leaves behind, which no record lists:
 `pelican.toml.lock` in the config dir, and `pelican.pid`, `pelican.sock`,
-`payloads/` and finally `pelican.lock` in the run dir; then the run dir itself
+`drift.json`, `payloads/` and finally `pelican.lock` in the run dir; then the run dir itself
 if it is empty. The run dir is the one the installer resolved at install
 time and wrote to the record (`rundir` line): `/run/pelican` for root,
 `$XDG_RUNTIME_DIR/pelican` (or `/tmp/pelican-<uid>` when `XDG_RUNTIME_DIR` is
@@ -425,6 +427,18 @@ If `userdel` or `groupdel` fails (for example, processes still run as the
 user), the uninstall exits non-zero, the record keeps the entry, and `--purge`
 keeps the data dir that holds the record, so a later run can retry. Files under
 a kept data dir that belonged to that user then show a bare uid.
+
+`--purge` removes the `pelican` line of `/etc/subuid` and `/etc/subgid` only
+if the record has the `subid_created <start>:<count>` line the installer wrote
+when it added that entry, and only while the line in each file is still
+exactly `pelican:<start>:<count>`; only its first exact match goes, every
+other line stays. It holds the same locks as the install, checks both files
+(the filtered copy must have exactly one line fewer) before it changes either,
+and keeps each file's owner, mode, ACLs and SELinux context. A failed check
+or edit keeps the claim in the record and the data dir, exits non-zero, and a
+re-run retries. An entry you added yourself is never removed. A plain `--uninstall` keeps the entry (instances
+hibernated on disk still hold ids in it). If the installer created the file
+itself, `--purge` removes it once nothing else is in it.
 
 ## If the daemon refuses to start: "journal corrupt"
 
@@ -547,7 +561,45 @@ Pelican picks the strongest isolation the host allows when the daemon starts.
 
 **Instance ids (root).** Each full-rung instance runs as its own host
 uid/gid, taken from `security.uid_range = "<start>:<count>"` or, when that
-is empty, the `pelican` entry of `/etc/subuid` and `/etc/subgid`, e.g.:
+is empty, the `pelican` entry of `/etc/subuid` and `/etc/subgid`. The daemon
+logs which range it uses at startup.
+
+The root installer sets this up: when neither file has a `pelican` entry it
+appends `pelican:<start>:65536` to both, with the lowest start from 100000 up
+that overlaps no other subordinate range and no uid or gid in `/etc/passwd`,
+`/etc/group`, or what `getent passwd` and `getent group` list. It records that
+it added the entry before it edits either file, so a re-install completes an
+entry it left one-sided and `--purge` can undo it. A re-install keeps the
+entry; an existing `pelican` entry is used as it is, and the config is not
+touched. If only one of the two files has an entry the installer did not add,
+it warns and adds nothing. A staged install (`--prefix`) edits
+`<prefix>/etc/subuid` and `<prefix>/etc/subgid`. `--uninstall --purge`
+removes the entry (see "Uninstall"). A rootless install never touches them.
+
+While it reads and edits the files, the installer holds the per-file locks
+shadow's tools take (`/etc/passwd.lock`, `/etc/group.lock`,
+`/etc/subuid.lock`, `/etc/subgid.lock`: a hard link made with `ln`), so a
+concurrent `useradd` or `usermod` waits or fails instead of racing it. An
+existing lock stops the installer before it changes anything; it never breaks
+one, even a stale one. It does not take shadow's `fcntl` lock on
+`/etc/.pwd.lock` (no shell tool can); shadow's tools take the per-file locks
+as well. Each file is replaced by a rename of a copy that carries its owner,
+group, mode, ACLs and SELinux context. CRLF line ends and a missing newline at
+the end are tolerated.
+
+`security.uid_range` is set to the same range in `pelican.toml` only when the
+key is unset and the file has a layout the installer edits safely: one
+`[security]` table, the key as a plain `uid_range = "..."` line (indentation,
+comments and the header's comment are kept), no dotted or quoted `security`
+or `uid_range` keys, no multi-line strings, no CRLF. The edited file must pass
+the binary's own config check before it replaces the old one. Otherwise the
+config is left as it is and the installer prints the line to add.
+
+Residual risk: accounts that NSS (LDAP, SSSD, ...) serves but does not
+enumerate are invisible to `getent passwd`, so the installer cannot rule out
+that one of them has an id in the range. The daemon (a static binary with no
+NSS) checks the flat files only. On such hosts, pick a range your directory
+does not use and set `security.uid_range` yourself. By hand:
 
     echo pelican:2100000000:65536 >>/etc/subuid
     echo pelican:2100000000:65536 >>/etc/subgid
@@ -561,6 +613,9 @@ and watches, nested user namespaces) are its own budget, never host
 root's. Each instance may nest at most 64 user namespaces. Without a
 range every instance shares `security.sandbox_user` and the daemon warns
 at startup: a process running as that user could enter every instance.
+When every slot is held, a spawn fails with `no free instance uid in range
+<start>:<count> (<n> instances hold them); widen security.uid_range`.
+Changing `security.uid_range` (or the subuid entry) needs a daemon restart.
 
 **Network.** With `security.network = "deny"` (the default) an instance
 gets its own empty net namespace (loopback only).
