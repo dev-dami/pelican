@@ -1351,11 +1351,14 @@ const SpawnOpts = struct {
 /// syscalls; nothing broadcasts them to the daemon's other threads) and
 /// SECBIT_NO_SETUID_FIXUP keeps this thread's caps for the clone
 /// (CLONE_INTO_CGROUP). Only the effective ids switch: real, saved and
-/// filesystem ids stay 0, so the child still checks host paths as kuid 0
-/// before it becomes root in its namespace, exactly as when the namespace
-/// was owned by root. `restore` switches back right after clone3. The
-/// child starts with fresh caps in its new namespace either way (full
-/// there, none on the host, default securebits).
+/// filesystem ids keep the daemon's own (uid 0; gid 0, or the unit's
+/// Group=), so the child still checks host paths as it did before it
+/// becomes root in its namespace, exactly as when the namespace was owned
+/// by root. `restore` switches back right after clone3. The child starts
+/// with fresh caps in its new namespace either way (full there, none on
+/// the host, default securebits). Needs CAP_SETPCAP, CAP_SETUID and
+/// CAP_SETGID with set*id syscalls not filtered; `checkNsOwner` tries the
+/// round trip once at daemon start.
 const NsOwner = struct {
     uid: u32,
     gid: u32,
@@ -1364,7 +1367,10 @@ const NsOwner = struct {
 
     /// What the switch changes on the thread (and, for dumpability, on
     /// the whole process: it lives in the shared mm) that `restore` puts back.
-    const Saved = struct { bits: usize, dumpable: usize, pdeathsig: u32 };
+    const Saved = struct { bits: usize, dumpable: usize, pdeathsig: u32, egid: u32, fsuid: u32, fsgid: u32 };
+
+    /// The first step that failed, with its errno.
+    const Failed = struct { step: []const u8, err: linux.E };
 
     fn become(o: NsOwner, diag: ?*root.Diag) Error!Saved {
         const bits = linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0);
@@ -1374,51 +1380,105 @@ const NsOwner = struct {
         var pdeathsig: u32 = 0;
         var rc = linux.prctl(@intFromEnum(linux.PR.GET_PDEATHSIG), @intFromPtr(&pdeathsig), 0, 0, 0);
         if (!sys.ok(rc)) return ownerErr(diag, "get pdeathsig", sys.errnoOf(rc));
-        const saved: Saved = .{ .bits = bits, .dumpable = dumpable, .pdeathsig = pdeathsig };
+        var rgid: u32 = 0;
+        var egid: u32 = 0;
+        var sgid: u32 = 0;
+        rc = linux.getresgid(&rgid, &egid, &sgid);
+        if (!sys.ok(rc)) return ownerErr(diag, "get group ids", sys.errnoOf(rc));
+        // setfs[ug]id(-1) changes nothing and returns the current id.
+        const fsuid: u32 = @truncate(linux.syscall1(.setfsuid, keep));
+        const fsgid: u32 = @truncate(linux.syscall1(.setfsgid, keep));
+        const saved: Saved = .{ .bits = bits, .dumpable = dumpable, .pdeathsig = pdeathsig, .egid = egid, .fsuid = fsuid, .fsgid = fsgid };
         rc = linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), bits | no_setuid_fixup, 0, 0, 0);
         if (!sys.ok(rc)) return ownerErr(diag, "set securebits", sys.errnoOf(rc));
+        var step: []const u8 = "switch effective gid";
         rc = linux.setresgid(keep, o.gid, keep);
         if (sys.ok(rc)) {
+            step = "switch effective uid";
             rc = linux.setresuid(keep, o.uid, keep);
             if (sys.ok(rc)) {
-                // Filesystem ids back to 0: the child resolves host paths
-                // as before (repinLowers, openWorkspace) until it becomes
-                // root in its namespace.
-                _ = linux.syscall1(.setfsuid, 0);
-                _ = linux.syscall1(.setfsgid, 0);
-                if (linux.syscall1(.setfsuid, keep) == 0 and linux.syscall1(.setfsgid, keep) == 0) return saved;
+                // Filesystem ids back to the daemon's: the child resolves
+                // host paths as before (repinLowers, openWorkspace) until
+                // it becomes root in its namespace.
+                _ = linux.syscall1(.setfsuid, fsuid);
+                _ = linux.syscall1(.setfsgid, fsgid);
+                if (linux.syscall1(.setfsuid, keep) == fsuid and linux.syscall1(.setfsgid, keep) == fsgid) return saved;
                 restore(saved);
-                return ownerErr(diag, "keep filesystem ids 0", .PERM);
+                return ownerErr(diag, "keep filesystem ids", .PERM);
             }
         }
         const e = sys.errnoOf(rc);
         restore(saved);
-        return ownerErr(diag, "switch effective ids", e);
+        return ownerErr(diag, step, e);
     }
 
-    /// Back to euid/egid 0 and the old securebits. An id change also makes
-    /// the process non-dumpable (fs.suid_dumpable, usually 0: /proc/<pid>
-    /// files turn root-only, ptrace-based tools break) and clears this
-    /// thread's parent-death signal; both are put back. Cannot fail for a
-    /// thread whose saved ids are 0 and that kept CAP_SETPCAP; if it ever
-    /// did, the daemon must not go on with a half-switched thread.
+    /// Back to euid 0, the daemon's egid and filesystem ids, and the old
+    /// securebits. An id change also makes the process non-dumpable (it
+    /// takes fs.suid_dumpable: /proc/<pid> files turn root-only,
+    /// ptrace-based tools break) and clears this thread's parent-death
+    /// signal; both are put back. Cannot fail for a thread whose saved ids
+    /// are the daemon's and that kept CAP_SETPCAP; if it ever did, the
+    /// daemon must not go on with a half-switched thread.
     fn restore(s: Saved) void {
-        if (!sys.ok(linux.setresuid(keep, 0, keep)) or
-            !sys.ok(linux.setresgid(keep, 0, keep)) or
-            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), s.bits, 0, 0, 0)) or
-            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), s.dumpable, 0, 0, 0)) or
-            !sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), s.pdeathsig, 0, 0, 0)))
-        {
-            std.debug.print("pelican: isolation: could not restore root ids after creating a user namespace; exiting\n", .{});
+        if (restoreChecked(s)) |f| {
+            std.debug.print("pelican: isolation: could not restore root ids after creating a user namespace ({s}: {s}); exiting\n", .{ f.step, @tagName(f.err) });
             linux.exit_group(70);
         }
     }
 
+    /// `restore` that reports the first failed step instead of exiting.
+    fn restoreChecked(s: Saved) ?Failed {
+        var rc = linux.setresuid(keep, 0, keep);
+        if (!sys.ok(rc)) return .{ .step = "euid 0", .err = sys.errnoOf(rc) };
+        rc = linux.setresgid(keep, s.egid, keep);
+        if (!sys.ok(rc)) return .{ .step = "egid", .err = sys.errnoOf(rc) };
+        _ = linux.syscall1(.setfsuid, s.fsuid);
+        _ = linux.syscall1(.setfsgid, s.fsgid);
+        if (linux.syscall1(.setfsuid, keep) != s.fsuid or linux.syscall1(.setfsgid, keep) != s.fsgid)
+            return .{ .step = "filesystem ids", .err = .PERM };
+        rc = linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), s.bits, 0, 0, 0);
+        if (!sys.ok(rc)) return .{ .step = "securebits", .err = sys.errnoOf(rc) };
+        // PR_SET_DUMPABLE takes only 0 or 1. A daemon that started as 2
+        // (SUID_DUMP_ROOT: systemd's User=root starts it so where
+        // fs.suid_dumpable=2, Ubuntu's default) got that same value back
+        // from the id change itself, unless the sysctl changed since; then
+        // it keeps the sysctl's current policy.
+        if (s.dumpable <= 1 and linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0) != s.dumpable) {
+            rc = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), s.dumpable, 0, 0, 0);
+            if (!sys.ok(rc)) return .{ .step = "dumpable", .err = sys.errnoOf(rc) };
+        }
+        rc = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), s.pdeathsig, 0, 0, 0);
+        if (!sys.ok(rc)) return .{ .step = "pdeathsig", .err = sys.errnoOf(rc) };
+        return null;
+    }
+
     fn ownerErr(diag: ?*root.Diag, step: []const u8, e: linux.E) Error {
-        diagSet(diag, "isolation: user namespace owner: {s}: {s}", .{ step, @tagName(e) });
+        diagSet(diag, "isolation: user namespace owner: {s}: {s}{s}", .{ step, @tagName(e), hint(step, e) });
         return error.PermissionDenied;
     }
+
+    /// What an operator can do about a failed step.
+    fn hint(step: []const u8, e: linux.E) []const u8 {
+        if (e != .PERM) return "";
+        if (std.mem.eql(u8, step, "set securebits"))
+            return " (the daemon lacks CAP_SETPCAP, e.g. a systemd CapabilityBoundingSet= without it; it needs CAP_SETPCAP CAP_SETUID CAP_SETGID)";
+        if (std.mem.startsWith(u8, step, "switch effective") or std.mem.eql(u8, step, "keep filesystem ids"))
+            return " (the daemon lacks CAP_SETUID/CAP_SETGID or a seccomp filter blocks set*id, e.g. a systemd CapabilityBoundingSet= without them or SystemCallFilter=~@setuid)";
+        return "";
+    }
 };
+
+/// Root daemon, rung full: try the user-namespace owner switch (see
+/// `NsOwner`) once as `uid`/`gid`, without cloning. The daemon calls it at
+/// start, so a unit or container that takes away what the switch needs
+/// fails there with the reason in `diag` instead of at the first spawn.
+/// Rootless: nothing to check.
+pub fn checkNsOwner(uid: u32, gid: u32, diag: ?*root.Diag) Error!void {
+    if (linux.geteuid() != 0) return;
+    const old_mask = sys.blockAll();
+    defer sys.setMask(&old_mask);
+    NsOwner.restore(try (NsOwner{ .uid = uid, .gid = gid }).become(diag));
+}
 
 /// Clone the child described by `plan` under `pol`, run the handshake, and
 /// return it. `pol` is only written when `o.pin_ns`.
@@ -2666,6 +2726,54 @@ test "light with ruid 0 but euid != 0 is refused, not run with uid 0 (real, fork
                 linux.exit_group(12);
             } else |e| if (e != error.PermissionDenied) linux.exit_group(13);
             if (std.mem.indexOf(u8, d.message(), "cannot be dropped") == null) linux.exit_group(14);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "ns owner round trip under systemd's User=root + Group=: dumpable 2 and a non-zero egid survive, the daemon does not exit (real, forked, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    const T = struct {
+        fn body() noreturn {
+            // Like `User=root Group=pelican`: gid 4242 everywhere, and an id
+            // change already made the process take fs.suid_dumpable.
+            if (!sys.ok(linux.setresgid(4242, 4242, 4242))) linux.exit_group(10);
+            const start = linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
+            var d: root.Diag = .{};
+            checkNsOwner(test_sandbox_id, test_sandbox_id, &d) catch linux.exit_group(11);
+            var r: u32 = 0;
+            var e: u32 = 0;
+            var s: u32 = 0;
+            _ = linux.getresgid(&r, &e, &s);
+            if (r != 4242 or e != 4242 or s != 4242) linux.exit_group(12);
+            if (linux.syscall1(.setfsgid, NsOwner.keep) != 4242) linux.exit_group(13);
+            if (linux.geteuid() != 0 or linux.syscall1(.setfsuid, NsOwner.keep) != 0) linux.exit_group(14);
+            if (linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0) != 0) linux.exit_group(15);
+            if (linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0) != start) linux.exit_group(16);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "ns owner check without CAP_SETPCAP names the missing capability and leaves root ids (real, forked, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    const T = struct {
+        const Hdr = extern struct { version: u32, pid: i32 };
+        const Data = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+        fn body() noreturn {
+            var h: Hdr = .{ .version = 0x20080522, .pid = 0 };
+            var data: [2]Data = undefined;
+            if (!sys.ok(linux.syscall2(.capget, @intFromPtr(&h), @intFromPtr(&data)))) linux.exit_group(10);
+            data[0].effective &= ~@as(u32, 1 << linux.CAP.SETPCAP);
+            data[0].permitted &= ~@as(u32, 1 << linux.CAP.SETPCAP);
+            if (!sys.ok(linux.syscall2(.capset, @intFromPtr(&h), @intFromPtr(&data)))) linux.exit_group(11);
+            var d: root.Diag = .{};
+            if (checkNsOwner(test_sandbox_id, test_sandbox_id, &d)) |_| linux.exit_group(12) else |_| {}
+            if (std.mem.indexOf(u8, d.message(), "set securebits: PERM") == null) linux.exit_group(13);
+            if (std.mem.indexOf(u8, d.message(), "lacks CAP_SETPCAP") == null) linux.exit_group(14);
+            if (linux.geteuid() != 0 or linux.getegid() != 0) linux.exit_group(15);
             linux.exit_group(0);
         }
     };

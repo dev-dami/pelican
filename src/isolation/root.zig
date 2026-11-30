@@ -352,6 +352,14 @@ pub fn release(c: Child) void {
 /// Most `ro_paths` + `rw_paths` per launch (more is InvalidSpec).
 pub const max_paths = impl.max_paths;
 
+/// Root daemon, rung full: try once, at start, the switch that makes the
+/// sandbox ids own each instance's user namespace (CAP_SETPCAP,
+/// CAP_SETUID, CAP_SETGID, set*id syscalls). Fails with the reason and
+/// the missing capability in `diag`. Rootless: no-op.
+pub fn checkNsOwner(uid: u32, gid: u32, diag: ?*Diag) Error!void {
+    return impl.checkNsOwner(uid, gid, diag);
+}
+
 /// Fds kept per instance between launch and release, for admission against
 /// RLIMIT_NOFILE (see the doc in launch.zig: + rw_paths, + pipe ends).
 pub fn fdsPerInstance(rung: Rung) usize {
