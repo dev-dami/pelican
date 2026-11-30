@@ -193,6 +193,15 @@ pub const Base = struct {
     /// root: the base's PARENT dir (the base may not exist yet), on cgroup2.
     /// delegated: the base dir itself (our own delegated cgroup).
     dir_fd: i32 = -1,
+    /// Rootless: the delegated cgroup was inferred from a restart inside
+    /// `<delegated>/pelican/runtime` (see `delegatedFromSelf`). `setup` then
+    /// accepts the existing tree only if its deployment marker equals
+    /// `deployment`; nothing is moved or adopted otherwise.
+    inferred: bool = false,
+    /// Rootless: this daemon's deployment identity (its data dir). Recorded
+    /// on `<delegated>/pelican` as `deployment_xattr` when the tree is made
+    /// (or first claimed); an existing tree with another marker is refused.
+    deployment: []const u8 = "",
 
     pub fn deinit(b: *Base) void {
         fs.close(b.dir_fd);
@@ -212,6 +221,8 @@ pub const Base = struct {
 pub const owner_xattr = "trusted.pelican.owner";
 pub const owner_xattr_user = "user.pelican.owner";
 pub const owner_value = "pelican";
+/// Rootless: which deployment (data dir) owns `<delegated>/pelican`.
+pub const deployment_xattr = "user.pelican.deployment";
 
 fn markerName(mode: Mode) [:0]const u8 {
     return if (mode == .root) owner_xattr else owner_xattr_user;
@@ -339,6 +350,53 @@ pub const Probe = union(enum) {
     unavailable: []const u8,
 };
 
+/// Rootless: the delegated cgroup for a process sitting at `rel`. A daemon
+/// restarted after a crash cannot rejoin its delegated cgroup (it has
+/// controllers enabled and children: EBUSY), so a supervisor starts it in
+/// the tree's own leaf `<delegated>/pelican/runtime`; that leaf names the
+/// delegated cgroup two levels up, whose subtree it then re-adopts.
+fn delegatedFromSelf(rel: []const u8) []const u8 {
+    const suffix = "/" ++ managed_child ++ "/" ++ runtime_child;
+    if (rel.len > suffix.len and std.mem.endsWith(u8, rel, suffix)) return rel[0 .. rel.len - suffix.len];
+    return rel;
+}
+
+test "checkDeployment: inferred restarts need a matching marker; another deployment is refused" {
+    // Any dir with user xattrs works for the marker logic (tmpfs does).
+    var pb: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&pb, "/dev/shm/pelican-a2-lightnet-dep-{d}", .{linux.getpid()});
+    if (!fs_ok(linux.mkdirat(linux.AT.FDCWD, dir, 0o700))) return error.SkipZigTest;
+    defer _ = linux.unlinkat(linux.AT.FDCWD, dir, linux.AT.REMOVEDIR);
+    const fd: i32 = @intCast(linux.open(dir, .{ .DIRECTORY = true, .CLOEXEC = true }, 0));
+    defer fs.close(fd);
+    // No marker yet: an inferred restart cannot prove anything.
+    try std.testing.expectError(error.NotOwned, checkDeployment(fd, "/srv/a", true, false));
+    // A normal start claims it (records /srv/a), unless xattrs are missing.
+    checkDeployment(fd, "/srv/a", false, false) catch |e| return if (e == error.Unsupported) error.SkipZigTest else e;
+    var vb: [64]u8 = undefined;
+    const got = fs.getXattr(fd, deployment_xattr, &vb) catch return error.SkipZigTest;
+    try std.testing.expectEqualStrings("/srv/a", got);
+    // Same deployment: accepted (normal and inferred).
+    try checkDeployment(fd, "/srv/a", true, false);
+    try checkDeployment(fd, "/srv/a", false, false);
+    // A second deployment under the same uid: refused either way.
+    try std.testing.expectError(error.NotOwned, checkDeployment(fd, "/srv/b", true, false));
+    try std.testing.expectError(error.NotOwned, checkDeployment(fd, "/srv/b", false, false));
+    // An inferred restart without an identity: refused.
+    try std.testing.expectError(error.NotOwned, checkDeployment(fd, "", true, false));
+}
+
+fn fs_ok(rc: usize) bool {
+    return linux.errno(rc) == .SUCCESS;
+}
+
+test "delegatedFromSelf: a restart in <delegated>/pelican/runtime names <delegated>" {
+    try std.testing.expectEqualStrings("/user.slice/x.service", delegatedFromSelf("/user.slice/x.service/pelican/runtime"));
+    try std.testing.expectEqualStrings("/user.slice/x.service", delegatedFromSelf("/user.slice/x.service"));
+    try std.testing.expectEqualStrings("/pelican/runtime", delegatedFromSelf("/pelican/runtime"));
+    try std.testing.expectEqualStrings("/a/xpelican/runtime", delegatedFromSelf("/a/xpelican/runtime"));
+}
+
 /// Find the base this process may use. Never fails hard: problems come
 /// back as `.unavailable` with a reason. `.available` holds an fd: deinit it.
 pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
@@ -364,7 +422,8 @@ pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
             var buf: [4096]u8 = undefined;
             const text = readAbs(opts.proc_self_cgroup, &buf) catch return .{ .unavailable = "cannot read /proc/self/cgroup" };
             const rel_raw = parse.selfCgroupV2(text) orelse return .{ .unavailable = "no cgroup v2 entry in /proc/self/cgroup" };
-            const rel = std.mem.trimEnd(u8, rel_raw, "\n");
+            const own = std.mem.trimEnd(u8, rel_raw, "\n");
+            const rel = delegatedFromSelf(own);
             if (std.mem.eql(u8, rel, "/")) return .{ .unavailable = "rootless process sits in the root cgroup" };
             const not_delegated = "own cgroup is not delegated (run under systemd --user with Delegate=yes)";
             const fd = walk(mfd, rel) catch return .{ .unavailable = not_delegated };
@@ -376,7 +435,7 @@ pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
                 fs.close(fd);
                 return .{ .unavailable = "out of memory" };
             };
-            return .{ .available = .{ .path = path, .mode = .delegated, .mount = opts.mount, .dir_fd = fd } };
+            return .{ .available = .{ .path = path, .mode = .delegated, .mount = opts.mount, .dir_fd = fd, .inferred = rel.len != own.len } };
         },
     }
 }
@@ -787,7 +846,7 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
         // The management subtree gets what the delegated cgroup offers.
         var cb: [512]u8 = undefined;
         try checkControllers(offeredControllers(try fsE(fs.read(parent_fd, "cgroup.controllers", &cb))), host);
-        base_fd = try claimManaged(parent_fd);
+        base_fd = try claimManaged(parent_fd, base.deployment, base.inferred);
         base_path = try std.fmt.allocPrint(arena, "{s}/" ++ managed_child, .{base.path});
         src_fd = parent_fd;
     }
@@ -919,8 +978,9 @@ fn claimBase(parent_fd: i32, leaf: []const u8) Error!i32 {
 /// created exclusively and must still be empty when opened; one left by an
 /// earlier run is reused as is (its leftovers are `adoptOrKill`'s job, and
 /// the tree lock taken next proves no live tree uses it).
-fn claimManaged(parent_fd: i32) Error!i32 {
-    const created = try fsE(fs.mkdirAt(parent_fd, managed_child));
+fn claimManaged(parent_fd: i32, deployment: []const u8, inferred: bool) Error!i32 {
+    // An inferred restart only re-enters an existing tree, never makes one.
+    const created = if (inferred) false else try fsE(fs.mkdirAt(parent_fd, managed_child));
     errdefer if (created) fs.rmdirAt(parent_fd, managed_child) catch {};
     const fd = try fsE(fs.openDir(parent_fd, managed_child));
     errdefer fs.close(fd);
@@ -931,7 +991,36 @@ fn claimManaged(parent_fd: i32) Error!i32 {
         // Informational only (ownership is the tree lock plus records).
         fs.setXattrCreate(fd, owner_xattr_user, owner_value) catch {};
     }
+    try checkDeployment(fd, deployment, inferred, created);
     return fd;
+}
+
+/// The deployment marker on `<delegated>/pelican` (`fd`) must name this
+/// daemon. Fresh tree: recorded now. Existing tree with a marker: it must
+/// match. Existing tree without one (made before markers): claimed and
+/// recorded on a normal start, refused on an inferred restart (nothing
+/// proves it is ours). An inferred restart with no identity, or on a
+/// kernel without cgroupfs user xattrs, is refused too. Every refusal is
+/// NotOwned, returned before any process is moved or group adopted.
+fn checkDeployment(fd: i32, deployment: []const u8, inferred: bool, created: bool) Error!void {
+    if (deployment.len == 0) {
+        if (inferred) return error.NotOwned;
+        return;
+    }
+    var vb: [4096]u8 = undefined;
+    if (!created) {
+        if (fs.getXattr(fd, deployment_xattr, &vb)) |got| {
+            if (!std.mem.eql(u8, got, deployment)) return error.NotOwned;
+            return;
+        } else |e| switch (e) {
+            error.Unsupported, error.NotFound => if (inferred) return error.NotOwned,
+            else => return errE(e),
+        }
+    }
+    fs.setXattrCreate(fd, deployment_xattr, deployment) catch |e| {
+        if (inferred) return error.NotOwned;
+        if (e != error.Unsupported) return errE(e);
+    };
 }
 
 fn hasSubdir(fd: i32) Error!bool {

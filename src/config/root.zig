@@ -33,7 +33,7 @@ pub const Host = struct {
     /// (each instance still has instance.pids_max).
     pids_max: u32 = 0,
     /// Bits per second, per instance and direction, enforced by the egress
-    /// proxy (full rung, network = "allow"). 0 = unlimited.
+    /// proxy (network = "allow"). 0 = unlimited.
     network_bandwidth: u64 = 100_000_000,
 };
 
@@ -134,17 +134,18 @@ pub const Hibernation = struct {
     suspend_enabled: bool = false,
 };
 
-/// deny: no network (full rung: own net namespace, loopback only).
-/// allow: full rung keeps its own net namespace and reaches out only
-///   through the daemon's egress proxy (HTTPS_PROXY), filtered by
-///   egress_allow and the private-address policy; light rung: host network.
+/// deny: no network (own net namespace, loopback only).
+/// allow: full and light rungs keep their own net namespace and reach out
+///   only through the daemon's egress proxy (HTTPS_PROXY), filtered by
+///   egress_allow and the private-address policy. A light host that cannot
+///   create a net namespace refuses it (choose "host" explicitly).
 /// host: legacy, NOT isolated: the instance shares the host network
 ///   namespace (host loopback services and abstract unix sockets).
 pub const Network = enum { deny, allow, host };
 
 pub const Security = struct {
     network: Network = .deny,
-    /// network = "allow" (full rung): hosts the egress proxy may reach.
+    /// network = "allow" (full and light rungs): hosts the egress proxy may reach.
     /// Empty = any public host. Entries: "api.anthropic.com" (exact),
     /// "*.openai.com" (any subdomain), "*", or an IP literal. Loopback,
     /// link-local (metadata 169.254.169.254), private (RFC 1918/ULA) and
