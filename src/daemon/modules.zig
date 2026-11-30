@@ -2445,9 +2445,7 @@ pub const Modules = struct {
     /// before (also across restarts) nor one the journal hands out later
     /// (seq 0 made the server count from 1 again after every restart).
     fn reserveSeq(self: *Modules) u64 {
-        const seq = self.st.j.next_seq;
-        self.st.j.next_seq += 1;
-        return seq;
+        return self.st.j.takeSeq();
     }
 
     /// `actor`: whose rights the actions it fires run with; null = the
