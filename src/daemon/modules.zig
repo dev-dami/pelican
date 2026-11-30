@@ -212,10 +212,11 @@ pub const Modules = struct {
         const pa = m.perm.allocator();
         // 1. config, through the trusted chain (as root a symlinked or
         // group-writable pelican.toml is refused).
-        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths) catch |e| switch (e) {
+        var cfg_why: []const u8 = "";
+        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths, pa, &cfg_why) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                m.say("config: {s}: {s}", .{ configFile(pa, paths), configWhy(e) });
+                m.say("config: {s}: {s}", .{ configFile(pa, paths), cfg_why });
                 return error.InvalidConfig;
             },
         };
@@ -1813,9 +1814,11 @@ pub const Modules = struct {
     fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome(void) {
         const self = me(p);
         var fresh = std.heap.ArenaAllocator.init(self.gpa);
-        const cfg = loadConfig(fresh.allocator(), self.io, self.paths) catch |e| {
+        var why: []const u8 = "";
+        const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why) catch {
+            // `why` lives in `a`, so freeing the parse arena first is safe.
             fresh.deinit();
-            return be.fail(void, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{configWhy(e)}) catch "config reload refused");
+            return be.fail(void, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{why}) catch "config reload refused");
         };
         // Compile the new rules before swapping anything: a bad rule keeps
         // the old config and dispatcher.
@@ -2230,15 +2233,19 @@ fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?ins
 /// Config through the trusted chain: every directory on the way and the
 /// file itself must be owned by root or us and not group/other-writable;
 /// as root a symlinked pelican.toml is refused. Missing file = defaults.
-pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths) !config.Config {
+pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std.mem.Allocator, why: *[]const u8) !config.Config {
     // c1's load: trusted chain as root (error.UntrustedConfig otherwise).
+    // On failure `why` is built in `why_a`, never in `arena`: callers free
+    // the arena on error before they report.
     var d: config.Diag = .{};
     const file = configFile(arena, paths);
     const cfg = config.loadFile(arena, io, file, &d) catch |e| {
-        last_config_why = if (d.line > 0)
-            std.fmt.allocPrint(arena, "line {d}:{d}: {s}", .{ d.line, d.col, d.msg }) catch d.msg
+        why.* = if (d.line > 0)
+            std.fmt.allocPrint(why_a, "line {d}:{d}: {s}", .{ d.line, d.col, d.msg }) catch @errorName(e)
+        else if (d.msg.len > 0)
+            why_a.dupe(u8, d.msg) catch @errorName(e)
         else
-            d.msg;
+            @errorName(e);
         return e;
     };
     return cfg;
@@ -2249,15 +2256,6 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths) !config.Co
 pub fn configFile(a: std.mem.Allocator, paths: Paths) []const u8 {
     if (paths.config_file.len > 0) return paths.config_file;
     return std.fs.path.join(a, &.{ paths.config_dir, config.file_name }) catch paths.config_dir;
-}
-
-/// Why the last loadConfig failed (points into its arena; read right away).
-var last_config_why: []const u8 = "";
-
-fn configWhy(e: anyerror) []const u8 {
-    const w = last_config_why;
-    last_config_why = "";
-    return if (w.len > 0) w else @errorName(e);
 }
 
 fn rejectMessage(a: std.mem.Allocator, r: governor.RejectReason) []const u8 {
@@ -2779,6 +2777,35 @@ test "a bad action rule fails a reload and keeps the old config" {
     try std.testing.expect(r == .fail);
     try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "old config kept") != null);
     try std.testing.expectEqualStrings("ok", m.cfg.actions[0].name);
+}
+
+test "jf-judge B1: a big invalid config fails a reload with its line, after the parse arena is gone" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root = try tmpRoot(a);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
+    const paths = try testPaths(a, root);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(std.testing.io, paths.config_dir);
+    const cfg_path = try std.fs.path.join(a, &.{ paths.config_dir, config.file_name });
+    try cwd.writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = "[host]\n" });
+    const m = try Modules.init(gpa, std.testing.io, paths, .rootless, null, .{ .probe_rung = false, .use_cgroup = false });
+    defer m.deinit();
+    // ~9 KB of comments, then a bad value: the diag lands in a large
+    // arena block that the old code read after freeing it.
+    var big: std.ArrayList(u8) = .empty;
+    for (0..300) |_| try big.appendSlice(a, "# padding padding padding padding\n");
+    try big.appendSlice(a, "[host]\nmemory = \"lots\"\n");
+    try cwd.writeFile(std.testing.io, .{ .sub_path = cfg_path, .data = big.items });
+    for (0..2) |_| {
+        const r = m.backend().reload(a);
+        try std.testing.expect(r == .fail);
+        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "old config kept") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "line 302") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r.fail.message, "memory") != null);
+    }
 }
 
 fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {

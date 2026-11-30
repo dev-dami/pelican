@@ -413,6 +413,28 @@ P resume w1 >/dev/null 2>&1 || { n_ok=0; n_why+=" resume"; }
 if [[ $n_ok -eq 1 ]]; then ok "exec in w1 is stopped with w1 on hibernate (no orphan)"
 else notok "exec in w1 is stopped with w1 on hibernate;$n_why"; diag "$(tail -n 6 "$logf")"; fi
 
+# --- q. a big invalid config is refused by reload; daemon and w1 live on ---------
+# Regression (B1): the refusal text was read from the freed parse arena, so a
+# reload of an invalid file of ~7 KB or more crashed the daemon and evicted
+# every instance. ~9 KB of comments, then a bad value on a known line (unknown
+# keys are warnings, not errors, so a bad value is what makes it invalid).
+q_ok=1 q_why=""
+cp "$PELICAN_CONFIG_DIR/pelican.toml" "$work/pelican.toml.good"
+{ for _ in $(seq 280); do echo "# padding padding padding padding"; done; printf '[host]\nmemory = "lots"\n'; } >"$PELICAN_CONFIG_DIR/pelican.toml"
+q_size=$(stat -c %s "$PELICAN_CONFIG_DIR/pelican.toml")
+[[ $q_size -ge 9000 ]] || { q_ok=0; q_why+=" file-only-${q_size}B"; }
+out="$(P config reload 2>&1)" && { q_ok=0; q_why+=" reload-accepted"; }
+grep -q "old config kept" <<<"$out" || { q_ok=0; q_why+=" no-refusal"; }
+grep -q "line 282" <<<"$out" || { q_ok=0; q_why+=" no-line"; }
+kill -0 "$daemon_pid" 2>/dev/null || { q_ok=0; q_why+=" daemon-died"; }
+P status >/dev/null 2>&1 || { q_ok=0; q_why+=" daemon-unresponsive"; }
+pgrep -f "$mark" >/dev/null || { q_ok=0; q_why+=" w1-not-running"; }
+P list 2>/dev/null | grep -Eq '^w1[[:space:]].*(running|active|idle)' || { q_ok=0; q_why+=" w1-list-state"; }
+cp "$work/pelican.toml.good" "$PELICAN_CONFIG_DIR/pelican.toml"
+P config reload >/dev/null 2>&1 || { q_ok=0; q_why+=" reload-good"; }
+if [[ $q_ok -eq 1 ]]; then ok "reload of a ${q_size}-byte invalid config refused at its line; daemon and w1 still running"
+else notok "reload of a big invalid config refused, daemon and w1 alive;$q_why"; diag "$out"; diag "$(tail -n 6 "$logf")"; fi
+
 # --- o. per-instance pids.max 4096 / swap 0; a fork bomb stays inside -------------
 if [[ $is_root -eq 1 ]]; then
   o_ok=1 o_why=""
