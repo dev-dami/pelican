@@ -744,7 +744,11 @@ test "proxy: loopback destination refused (403), slowloris bounded (408), cap gi
         try testing.expect(monoNs() - t0 < 3 * std.time.ns_per_s);
     }
     {
-        // Two idle clients hold both slots; the third is told 503.
+        // Two idle clients hold both slots; the third is told 503. Earlier
+        // connections must have released their slots first (under load a
+        // closing one could still count toward live()).
+        var idle: usize = 0;
+        while (p.live() > 0 and idle < 400) : (idle += 1) _ = linux.nanosleep(&.{ .sec = 0, .nsec = 5 * std.time.ns_per_ms }, null);
         const c1 = try testConnect(l.port);
         defer closeFd(c1);
         const c2 = try testConnect(l.port);
