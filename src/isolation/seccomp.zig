@@ -52,8 +52,8 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) SockFilter {
     return .{ .code = code, .jt = jt, .jf = jf, .k = k };
 }
 
-/// Socket policy added to the filter. socket() is an allowlist in every
-/// rung: at most AF_INET, AF_INET6, AF_NETLINK and (with `Spec.allow_unix`)
+/// Socket policy added to the filter. socket() is an allowlist in the full
+/// and light rungs (limits_only installs no seccomp): at most AF_INET, AF_INET6, AF_NETLINK and (with `Spec.allow_unix`)
 /// AF_UNIX; every other family fails with EPERM. A net namespace does not
 /// cover every family: AF_VSOCK reaches the host (CID 1/2) from inside one,
 /// so a network=deny instance could talk to a host vsock service. The

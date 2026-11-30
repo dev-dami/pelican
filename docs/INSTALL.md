@@ -346,9 +346,10 @@ gets its own empty net namespace. With `network = "allow"`, the `full` and
 loopback services: ssh, databases and admin ports bound to 127.0.0.1.
 Use `network = "deny"` unless instances need the network, or firewall those
 services from the sandbox user (for example an nftables `meta skuid` rule).
-In every rung seccomp lets an instance create only inet, inet6 and netlink
-sockets; unix, vsock and other families fail
-with EPERM, because vsock reaches the host from any net namespace.
+In the `full` and `light` rungs seccomp lets an instance create only inet,
+inet6 and netlink sockets; unix, vsock and other families fail with EPERM,
+because vsock reaches the host from any net namespace. `limits_only` has no
+seccomp and no network policy: instances there use the host network freely.
 
 ### Rootless on Ubuntu
 
