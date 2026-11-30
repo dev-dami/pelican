@@ -211,7 +211,7 @@ file it installs.
 ```sh
 # root install
 sudo sh /usr/local/share/pelican/install.sh --uninstall           # keeps /var/lib/pelican, an edited config and the copy
-sudo sh /usr/local/share/pelican/install.sh --uninstall --purge   # removes everything, including the data and the copy
+sudo sh /usr/local/share/pelican/install.sh --uninstall --purge   # also removes the data dir it created, run-dir leftovers and the copy
 sudo sh /usr/local/share/pelican/install.sh --uninstall --purge-data   # also a data dir that existed before the install
 
 # rootless install
@@ -241,8 +241,10 @@ A staged `--runtime-unit` install runs its daemon under systemd with the live
 
 After stopping the service and before removing anything, `--purge` takes the
 daemon's own lock: it opens `<run dir>/pelican.lock` (creating the run dir if
-needed) and holds `flock` on it until the last removal, data dir included. A
-daemon that starts meanwhile finds the lock taken and exits. If a daemon
+needed) and holds `flock` on it while it removes the data dir and the run-dir files. A
+daemon that starts meanwhile finds the lock taken and exits. The checks
+guard against mistakes and stale state, not against another root process
+changing these paths during the purge: don't run two purges at once. If a daemon
 already holds it, the purge stops before removing anything, keeps the record
 and the copy of `install.sh`, and exits non-zero: stop the daemon and re-run.
 The run dir must pass the trusted-path check and have no mount point at or
