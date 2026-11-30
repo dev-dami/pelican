@@ -136,6 +136,12 @@ pub const Security = struct {
     allow_host_exec: bool = false,
     /// Unprivileged account sandboxed commands run as (root mode).
     sandbox_user: []const u8 = "pelican-sandbox",
+    /// Root, rung full: host ids reserved for instances, "<start>:<count>".
+    /// Each instance gets its own uid (and the gid of the same number),
+    /// the owner of its user namespace; the last one is kept for the
+    /// daemon's startup probe. "" = the `pelican` entry of /etc/subuid and
+    /// /etc/subgid, else every instance shares sandbox_user (warned).
+    uid_range: []const u8 = "",
     /// Group allowed to connect to the daemon socket. null = only root and
     /// the daemon's own uid (TOML: leave the key out).
     socket_group: ?[]const u8 = null,
@@ -588,6 +594,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     if (s.calm_ticks == 0) return P.mk(arena, "scheduler.calm_ticks", "scheduler.calm_ticks must be at least 1", .{});
     if (!accountName(c.security.sandbox_user))
         return P.mk(arena, "security.sandbox_user", "security.sandbox_user must be a user name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"", .{c.security.sandbox_user});
+    if (c.security.uid_range.len > 0) _ = parseIdRange(c.security.uid_range) orelse
+        return P.mk(arena, "security.uid_range", "security.uid_range must be \"<start>:<count>\" with start >= 1000, count {d}..{d} and the range below 4294967295, got \"{s}\"; leave it empty to use /etc/subuid", .{ id_range_min, id_range_max, c.security.uid_range });
     if (c.security.socket_group) |g| if (!accountName(g))
         return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
@@ -616,6 +624,21 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
 }
 
 /// A portable user/group name (the useradd default rule, ASCII only).
+pub const id_range_min: u32 = 2;
+pub const id_range_max: u32 = 1 << 20;
+
+/// "<start>:<count>" (security.uid_range, or the numbers of a subuid
+/// line): null unless start >= 1000, id_range_min <= count <= id_range_max
+/// and the whole range stays below 2^32-1 (the kernel's invalid id).
+pub fn parseIdRange(s: []const u8) ?struct { start: u32, count: u32 } {
+    const colon = std.mem.indexOfScalar(u8, s, ':') orelse return null;
+    const start = std.fmt.parseInt(u32, s[0..colon], 10) catch return null;
+    const count = std.fmt.parseInt(u32, s[colon + 1 ..], 10) catch return null;
+    if (start < 1000 or count < id_range_min or count > id_range_max) return null;
+    if (@as(u64, start) + count > std.math.maxInt(u32)) return null;
+    return .{ .start = start, .count = count };
+}
+
 fn accountName(s: []const u8) bool {
     if (s.len == 0 or s.len > 32) return false;
     if (std.ascii.isDigit(s[0]) or s[0] == '-') return false;
@@ -944,6 +967,8 @@ pub const default_template =
     \\privileged = false
     \\allow_host_exec = false    # true runs exec on the host when no isolation is available
     \\sandbox_user = "pelican-sandbox"   # account sandboxed commands run as (root mode)
+    \\uid_range = ""             # root, full rung: "<start>:<count>" host ids, one per instance
+    \\                           # ("" = the pelican entry in /etc/subuid and /etc/subgid)
     \\# socket_group = "pelican"   # opt-in: this group may use the daemon socket
     \\#                            # (default: only root and the daemon's own user)
     \\
