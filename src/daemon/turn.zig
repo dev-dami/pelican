@@ -410,6 +410,9 @@ fn openHome(m: *Modules, name: []const u8, uid: u32, gid: u32) !i32 {
     const fd: i32 = @intCast(r);
     errdefer fsx.closeFd(fd);
     if (linux.geteuid() == 0 and linux.errno(linux.fchown(fd, uid, gid)) != .SUCCESS) return error.ChownFailed;
+    // Hard storage mode: the home is charged to the instance's project
+    // (setupHard tags it at admission; this covers a home made since).
+    m.stor.tagNew(name, fd) catch return error.QuotaTagFailed;
     return fd;
 }
 

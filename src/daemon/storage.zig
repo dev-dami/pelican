@@ -7,9 +7,10 @@
 //! Mechanism, picked at startup by probing the data filesystem, never
 //! assumed:
 //!   hard  project quota (ext4/XFS prjquota, root only): the kernel caps the
-//!         blocks and inodes of workspace/ + upper/ + work/; writes past it
-//!         fail (EDQUOT on ext4, ENOSPC on XFS). Usage comes from quotactl.
-//!   soft  the daemon measures upper/ + workspace/ with an incremental scan
+//!         blocks and inodes of every instance-writable tree (`trees`);
+//!         writes past it fail (EDQUOT on ext4, ENOSPC on XFS). Usage comes
+//!         from quotactl.
+//!   soft  the daemon measures the same `trees` with an incremental scan
 //!         (below) and, over a limit, stops the instance: cgroup.freeze, or
 //!         where there is no cgroup to freeze, eviction (processes killed,
 //!         files kept). exec, resume, launches, action execs and growing
@@ -138,6 +139,14 @@ pub fn writeWouldExceed(i: ?*const Inst, add: u64, limit: u64) bool {
 
 // ------------------------------------------------------------- scanner
 
+/// Every tree under instances/<name>/ the instance or its turns can write:
+/// the overlay upper and its work dir (full), the workspace, the agent home
+/// (turns: $HOME, bound at /opt/pelican/home on full, Landlock rw on light)
+/// and the light rung's TMPDIR. Both mechanisms count all of them: the soft
+/// scan walks them, the hard path tags them with the project id (+
+/// PROJINHERIT). Everything else in the instance dir is daemon-written.
+pub const trees = [_][:0]const u8{ "upper", "work", "workspace", "agent", "tmp" };
+
 const Frame = struct {
     fd: i32,
     buf: [4096]u8 align(8) = undefined,
@@ -155,7 +164,7 @@ pub const ScanOpts = struct {
     max_entries: u64 = 8_000_000,
 };
 
-/// One instance's incremental walk over `upper/` then `workspace/`.
+/// One instance's incremental walk over each of `trees` in turn.
 pub const Scan = struct {
     gpa: std.mem.Allocator,
     name: []u8,
@@ -171,7 +180,7 @@ pub const Scan = struct {
     entries: u64 = 0,
     started_ms: i64 = 0,
 
-    const subs = [_][:0]const u8{ "upper", "workspace" };
+    const subs = trees;
 
     /// `inst_fd` is the instance dir (owned by the scan from now on).
     pub fn init(gpa: std.mem.Allocator, name: []const u8, inst_fd: i32, opts: ScanOpts) !*Scan {
@@ -547,11 +556,28 @@ pub const Storage = struct {
             const cand = quota.projidFor(name, attempt);
             if (!self.projidTaken(cand, name)) id = cand;
         }
-        for ([_][]const u8{ "workspace", "upper", "work" }) |sub|
+        // Every writable tree, made now when missing (the agent home is
+        // created at the first turn, tmp at a light launch) so it carries
+        // the id before anything writes there. Existing trees (an instance
+        // from before, a v0.1 agent home) are re-tagged recursively: this
+        // migration runs at each daemon start (hard_tried is per process).
+        for (trees) |sub| {
+            const mk = linux.mkdirat(d.handle, sub, 0o700);
+            if (linux.errno(mk) != .SUCCESS and linux.errno(mk) != .EXIST) return false;
             quota.tagTree(io, self.gpa, d, sub, id, max_entries) catch return false;
+        }
         quota.setLimit(data_fd, id, l.bytes, l.inodes) catch return false;
         i.projid = id;
         return true;
+    }
+
+    /// A writable tree opened after setupHard (the agent home at a turn):
+    /// make sure it carries the instance's project id + PROJINHERIT.
+    /// No-op for a soft instance.
+    pub fn tagNew(self: *Storage, name: []const u8, dir_fd: i32) !void {
+        const i = self.insts.getPtr(name) orelse return;
+        if (i.projid == 0) return;
+        try quota.setProjid(dir_fd, i.projid, true);
     }
 
     fn projidTaken(self: *Storage, id: u32, except: []const u8) bool {
@@ -732,6 +758,29 @@ test "scan: blocks not sizes, hard link once (across trees), symlink not followe
     try testing.expect(s.bytes >= 64 * 1024 and s.bytes < 2 * 64 * 1024);
     // a, b, data, 50 empty files, sparse, sym (link counted once).
     try testing.expectEqual(@as(u64, 55), s.inodes);
+}
+
+test "jf2-quota: the agent home, light tmp and overlay work dir count; daemon files do not" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const blob = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(blob);
+    @memset(blob, 'h');
+    try tmp.dir.createDirPath(io, "agent/.codex/sessions");
+    try tmp.dir.createDirPath(io, "tmp");
+    try tmp.dir.createDirPath(io, "work/index");
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/.codex/sessions/big", .data = blob });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/t", .data = blob });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/index/w", .data = blob });
+    // Daemon-written files beside the trees are not the instance's.
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent.json", .data = blob });
+    const s = try Scan.init(testing.allocator, "t", try openTmpInst(&tmp), .{});
+    defer s.deinit();
+    _ = try runScan(s, 1000);
+    try testing.expect(s.bytes >= 3 * 64 * 1024 and s.bytes < 4 * 64 * 1024);
+    // .codex, sessions, big, t, index, w
+    try testing.expectEqual(@as(u64, 6), s.inodes);
 }
 
 test "scan: deep trees walk per level; too deep fails closed; inode cap stops early; entry cap" {
