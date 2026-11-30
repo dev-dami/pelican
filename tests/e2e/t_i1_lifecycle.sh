@@ -18,7 +18,7 @@
 #   pelican exec NAME -- cmd...          (cwd = the workspace on both rungs)
 #   pelican await TOPIC --timeout 5s     (prints the event JSON, rc 0)
 #   pelican emit TOPIC
-#   pelican write NAME PATH < data | read NAME PATH
+#   pelican write NAME PATH < data | read NAME PATH (instance can read/rm what write made)
 #   pelican checkpoint|hibernate|resume|destroy NAME
 #   daemon stops on SIGTERM; pid in $PELICAN_RUN_DIR/pelican.pid
 #   [actions.X] on/instance/command in $PELICAN_CONFIG_DIR/pelican.toml
@@ -209,7 +209,10 @@ if [[ $is_root -eq 1 ]]; then
     echo "Bail out! daemon has no --cgroup-root; refusing to run as root"; exit 1
   fi
 fi
-"$PELICAN" "${dargs[@]}" >"$logf" 2>&1 </dev/null &
+# Root: the unit's UMask=0027 (packaging/pelican.service), so files the
+# daemon makes are checked under the umask a real install has.
+dumask=022; [[ $is_root -eq 1 ]] && dumask=0027
+(umask "$dumask"; exec "$PELICAN" "${dargs[@]}") >"$logf" 2>&1 </dev/null &
 daemon_pid=$!
 up=0
 for _ in $(seq 100); do
@@ -252,6 +255,31 @@ if [[ $is_root -eq 1 ]]; then
   if [[ $d_ok -eq 1 ]]; then ok "instance root = sandbox uid $sbu on the host; core_pattern, sysrq-trigger refused; /proc/1 = init; workspace writable"
   else notok "instance root is not host root; failed:$d_why"; fi
 fi
+
+# --- d3. files sent with `write` belong to the instance (jf-write B1) ----------
+# Root: the daemon (UMask=0027 like the unit) must hand every file and dir it
+# creates to the sandbox uid, or the instance can neither read nor remove them.
+d3_ok=1 d3_why=""
+wsd="$PELICAN_DATA_DIR/instances/w1/workspace"
+printf 'hello\n' | P write w1 notes.txt >/dev/null 2>&1 || { d3_ok=0; d3_why+=" write"; }
+printf 'deep\n' | P write w1 a/b/c.txt >/dev/null 2>&1 || { d3_ok=0; d3_why+=" write-nested"; }
+[[ "$(P exec w1 -- cat notes.txt 2>&1)" == hello ]] || { d3_ok=0; d3_why+=" cat-notes"; }
+[[ "$(P exec w1 -- cat a/b/c.txt 2>&1)" == deep ]] || { d3_ok=0; d3_why+=" cat-nested"; }
+P exec w1 -- sh -c 'echo more >> notes.txt' >/dev/null 2>&1 || { d3_ok=0; d3_why+=" append-inside"; }
+printf 'again\n' | P write w1 notes.txt >/dev/null 2>&1 || { d3_ok=0; d3_why+=" overwrite"; }
+P exec w1 -- sh -c 'echo inst > made.txt' >/dev/null 2>&1 || { d3_ok=0; d3_why+=" inst-create"; }
+[[ "$(P read w1 made.txt 2>&1)" == inst ]] || { d3_ok=0; d3_why+=" read-inst-file"; }
+if [[ $is_root -eq 1 ]]; then
+  for f in notes.txt a a/b a/b/c.txt; do
+    [[ "$(stat -c %u:%g "$wsd/$f" 2>&1)" == "$sbu:$sbg" ]] || { d3_ok=0; d3_why+=" owner($f=$(stat -c %u:%g "$wsd/$f" 2>&1))"; }
+  done
+  diag "$(ls -lnR "$wsd" 2>&1 | head -n 12)"
+fi
+P exec w1 -- rm -r a >/dev/null 2>&1 || { d3_ok=0; d3_why+=" rm-r-inside"; }
+[[ -e "$wsd/a" ]] && { d3_ok=0; d3_why+=" a-still-there"; }
+P exec w1 -- rm notes.txt made.txt >/dev/null 2>&1 || { d3_ok=0; d3_why+=" rm-files"; }
+if [[ $d3_ok -eq 1 ]]; then ok "write: notes.txt and a/b/c.txt readable, overwritable and removable by the instance$([[ $is_root -eq 1 ]] && echo "; owned by sandbox $sbu:$sbg on the host")"
+else notok "write: files belong to the instance; failed:$d3_why"; fi
 
 # --- e. emit / await -------------------------------------------------------------
 P await t.ping --timeout 5s >"$work/await.out" 2>&1 &
@@ -568,6 +596,39 @@ if [[ $is_root -eq 1 ]]; then
 else
   ok "skipped: OOM reason needs an instance cgroup with a memory cap (rootless light has none)"
 fi
+
+# --- d4. AF_VSOCK is denied (it crosses a net namespace; network = deny) -------
+vs_py='import socket, errno
+try:
+    socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    print("created")
+except OSError as e:
+    print("denied" if e.errno in (errno.EPERM, errno.EACCES) else "errno %d" % e.errno)'
+vs_inst=w1 vs_spawned=0
+if ! P exec w1 -- sh -c 'command -v python3' >/dev/null 2>&1; then
+  vs_inst=""
+  # Full rung on minimal (busybox): try the zero-copy host image (binds
+  # /usr) for python3. Run last: creating it makes it the default image,
+  # which the action instances above must not pick up. Removed after.
+  vs_img=0 vs_why=""
+  if ! P image list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx host; then
+    vs_why="$(P image create host 2>&1)" && vs_img=1
+  fi
+  if vs_why="$(P spawn v1 --image host -- /usr/bin/python3 -c "import time; time.sleep(9999)" "$mark" 2>&1)"; then
+    vs_spawned=1
+    vs_why="$(P exec v1 -- /usr/bin/python3 -c pass 2>&1)" && vs_inst=v1
+  fi
+fi
+if [[ -z "$vs_inst" ]]; then
+  ok "skipped: AF_VSOCK check needs python3 inside an instance"; diag "$vs_why"
+else
+  out="$(P exec "$vs_inst" -- /usr/bin/python3 -c "$vs_py" 2>&1)"
+  if [[ "$out" == denied ]]; then ok "socket(AF_VSOCK) inside $vs_inst fails with EPERM"
+  else notok "socket(AF_VSOCK) inside $vs_inst is not denied"; diag "$out"; fi
+fi
+[[ $vs_spawned -eq 1 ]] && P destroy v1 >/dev/null 2>&1
+[[ ${vs_img:-0} -eq 1 ]] && P image rm host >/dev/null 2>&1
+
 
 # --- i. destroy removes cgroup and instance dir ----------------------------------
 i_cg_before=0 i_dir_before=0
