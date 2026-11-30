@@ -117,9 +117,13 @@ const Bucket = struct {
             b.last_ns = now;
             b.tokens = b.capacity();
         }
-        const add = (now - b.last_ns) * b.rate / std.time.ns_per_s;
+        // Elapsed time clamped (1000 s fills any bucket: 8 bits at 1 bit/s
+        // take 8 s) and multiplied in u128, so a long idle at a high rate
+        // never overflows; the result is clamped to the capacity.
+        const elapsed: u128 = @min(now -| b.last_ns, 1000 * std.time.ns_per_s);
+        const add: u64 = @intCast(@min(elapsed * b.rate / std.time.ns_per_s, b.capacity()));
         if (add > 0) {
-            b.tokens = @min(b.capacity(), b.tokens + add);
+            b.tokens = @min(b.capacity(), b.tokens +| add);
             b.last_ns = now;
         }
         if (b.tokens < 8) {
@@ -899,6 +903,15 @@ test "bucket: a rate under 8 bit/s is still a cap, never rounded up past it" {
     c.last_ns -= 8 * std.time.ns_per_s;
     moved += c.take(1000).n;
     try testing.expect(moved * 8 <= 8 + 7 * 8);
+    // 1 Gbit/s (and the u64 maximum) after a long idle: no overflow, a
+    // full one-second bucket.
+    for ([_]u64{ 1_000_000_000, std.math.maxInt(u64) }) |rate| {
+        var g: Bucket = .{ .rate = rate };
+        _ = g.take(1);
+        g.last_ns -|= 3600 * std.time.ns_per_s;
+        const got = g.take(std.math.maxInt(u32));
+        try testing.expect(got.n > 0 and @as(u64, got.n) * 8 <= g.capacity());
+    }
     // Unlimited stays unlimited.
     var u: Bucket = .{};
     try testing.expectEqual(@as(usize, 5000), u.take(5000).n);
