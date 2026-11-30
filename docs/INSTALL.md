@@ -7,7 +7,7 @@ Measured on x86_64 (`zig build -Doptimize=ReleaseSmall`, version
 
 | What | Size |
 | --- | --- |
-| `pelican` binary (static, musl, stripped) | 1,100,880 bytes, about 1.1 MiB |
+| `pelican` binary (static, musl, stripped) | 1,100,880 bytes, about 1.05 MiB |
 | release tree from `scripts/stage.sh` | 1,154,054 bytes (`du -sb`), about 1.1 MiB |
 | that tree as a `.tar.gz` | 537,675 bytes, about 525 KiB |
 
@@ -67,8 +67,12 @@ From a source tree, build first and run the installer from `packaging/`:
 
 ```sh
 zig build -Doptimize=ReleaseSmall
-sudo sh packaging/install.sh            # or without sudo for rootless
+sudo sh packaging/install.sh --start    # or without sudo for rootless
 ```
+
+Without `--start` the service is installed but not running, and
+`pelican status` below has no daemon to answer; start it later with
+`systemctl enable --now pelican` (`--user` for rootless).
 
 ### First run
 
@@ -77,7 +81,7 @@ rootless one (add `~/.local/bin` to your `PATH`, or use the full path).
 
 ```sh
 pelican --help      # every command
-pelican doctor      # host checks and the isolation rung you get
+pelican doctor      # host checks and the isolation rung you get; passes with the daemon running
 pelican status      # the daemon answers on its socket
 ```
 
@@ -223,16 +227,32 @@ A plain `--uninstall` keeps the copy next to the data and the record, so you
 can `--purge` later. `--purge` removes it last.
 
 `--purge` also removes what the daemon leaves behind, which no record lists:
-`pelican.toml.lock` in the config dir, and `pelican.lock`, `pelican.pid`,
-`pelican.sock` and `payloads/` in the run dir; then the run dir itself if it
-is empty. The run dir is `/run/pelican` for root, `$XDG_RUNTIME_DIR/pelican`
-(or `/tmp/pelican-<uid>` when `XDG_RUNTIME_DIR` is not a directory you own)
-for a rootless install, and `<prefix>/run/pelican` for a staged one. It runs
-after the service is stopped, and checks with `flock -n` that no daemon still
-holds `pelican.lock`. If a daemon holds it, or the run dir fails the
-trusted-path check, that cleanup is skipped with a message, the rest of the
-uninstall still runs, and `--uninstall` exits non-zero. Stop the daemon and
-re-run (add `--force` if the record is already gone).
+`pelican.toml.lock` in the config dir, and `pelican.pid`, `pelican.sock`,
+`payloads/` and finally `pelican.lock` in the run dir; then the run dir itself
+if it is empty. The run dir is the one the installer resolved at install
+time and wrote to the record (`rundir` line): `/run/pelican` for root,
+`$XDG_RUNTIME_DIR/pelican` (or `/tmp/pelican-<uid>` when `XDG_RUNTIME_DIR` is
+not a directory you own) for a rootless install, and `<prefix>/run/pelican`
+for a staged one. `--uninstall` never recomputes it from the caller's
+environment; a re-install that would resolve a different run dir is refused.
+A staged `--runtime-unit` install runs its daemon under systemd with the live
+`/run/pelican`, which a real install shares, so `--purge` refuses it: use
+`--uninstall` and remove the prefix by hand.
+
+After stopping the service and before removing anything, `--purge` takes the
+daemon's own lock: it opens `<run dir>/pelican.lock` (creating the run dir if
+needed) and holds `flock` on it until the last removal, data dir included. A
+daemon that starts meanwhile finds the lock taken and exits. If a daemon
+already holds it, the purge stops before removing anything, keeps the record
+and the copy of `install.sh`, and exits non-zero: stop the daemon and re-run.
+The run dir must pass the trusted-path check and have no mount point at or
+below it (the same `/proc/self/mountinfo` check as the data dir); otherwise
+the purge stops before removing anything.
+
+Every removal is checked: the installer says "removed" only once the path is
+gone. If one fails, it warns, keeps the data dir with the record and the copy
+of `install.sh` (and keeps any recorded file it could not remove in the
+record), and exits non-zero, so a re-run can finish.
 
 The installer writes what it created to `<data dir>/.install-state` and removes
 only those files and directories. It reads the record once, into a private

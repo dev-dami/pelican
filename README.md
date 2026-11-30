@@ -66,7 +66,7 @@ a rootless one; a rootless install puts `pelican` in `~/.local/bin`):
 pelican --help                       # every command
 pelican doctor                       # what this host allows, and the isolation rung
 pelican status                       # the daemon is up
-pelican image create minimal         # the base rootfs that instances use by default
+pelican image create minimal         # the base rootfs for instances (a `host` image, if built, takes precedence)
 pelican spawn hello -- sleep 3600    # an instance with one long-running process
 pelican list
 pelican exec hello -- echo hi
@@ -91,7 +91,7 @@ root runs them against a temporary daemon.
 
 ## Status
 
-Pre-alpha, heading for `v0.1.0-alpha.1`. One static binary (about 1.1 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
+Pre-alpha, heading for `v0.1.0-alpha.1`. One static binary (about 1.05 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
 
 Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`, `hibernate`/`resume`, `destroy`, `list`/`status`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
 
