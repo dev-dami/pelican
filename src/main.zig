@@ -207,4 +207,5 @@ test "spawn without a name is a usage error; --help, -h and --version answer" {
 test {
     // Pull in every module's tests.
     std.testing.refAllDecls(@This());
+    _ = @import("agents_native_test.zig");
 }

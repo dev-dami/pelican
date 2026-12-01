@@ -1719,6 +1719,11 @@ pub const Turn = struct {
         // stays until its agent.result is journaled and durable.
         if (t.m.turns.map.get(t.name) == null and t.pid_record) t.m.dropPidRecord(t.name);
         admission.finished(t.m, t.name, @intFromPtr(t), t.cg_fd, t.succeeded and !t.detached);
+        // Its writes are measured on the next storage tick, not at the idle
+        // interval (30 s): on XFS the hard wall is a stall seen within
+        // wall_window_ms of the last growth (storage.noteHardRead), and a
+        // turn whose writer the kernel refused usually ends right after.
+        t.m.stor.markDirty(t.name);
         fsx.closeFd(t.leaf_fd);
         t.leaf_fd = -1;
         fsx.closeFd(t.pidfd);

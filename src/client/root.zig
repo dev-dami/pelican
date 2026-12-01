@@ -565,7 +565,7 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
-        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "network", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "network", "lifecycle", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
         .turn => .{ .valued = &.{ "prompt-file", "timeout", "session" }, .booleans = &.{ "wake", "json", "detach" } },
         .exec => .{ .valued = &.{"name"}, .booleans = &.{ "detach", "wake" } },
         .upload_begin => .{ .valued = &.{"resume"} },
@@ -634,6 +634,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.get("cpu-weight")) |v| try o.int(a, "cpu_weight", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
             if (p.get("profile")) |v| try o.str(a, "profile", v);
             if (p.get("network")) |v| try o.str(a, "network", v);
+            if (p.get("lifecycle")) |v| try o.str(a, "lifecycle", v);
             if (p.rest.len > 0) try o.put(a, "argv", try strArray(a, p.rest));
             if (p.get("agent")) |v| try o.str(a, "agent", v);
             if (p.get("model")) |v| try o.str(a, "model", v);
@@ -1024,6 +1025,20 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
     });
     try w.print("active:  {s}\n", .{fmtAgo(&b3, last, now_ms)});
     if (protocol.getStr(row, "profile")) |pf| try w.print("profile: {s}\n", .{pf});
+    if (protocol.getStr(row, "lifecycle")) |lc| {
+        try w.print("lifecycle: {s} ({s})", .{ lc, protocol.getStr(row, "lifecycle_mode") orelse "?" });
+        if (protocol.getStr(row, "next_transition")) |nx| {
+            try w.print(", next: {s}", .{nx});
+            if (protocol.getU64(row, "next_transition_ms")) |at| {
+                var ts: std.os.linux.timespec = undefined;
+                _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+                const now: i64 = @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+                const d = @as(i64, @intCast(at)) - now;
+                if (d > 0) try w.print(" in {d}s", .{@divTrunc(d + 999, 1000)}) else try w.writeAll(" now");
+            }
+        }
+        try w.writeByte('\n');
+    }
     if (protocol.getStr(row, "storage_mode")) |mode| {
         var b4: [32]u8 = undefined;
         var b5: [32]u8 = undefined;
