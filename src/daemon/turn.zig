@@ -144,7 +144,9 @@ const max_meta_bytes = 64 * 1024;
 pub fn checkSpawn(a: std.mem.Allocator, ag: be.AgentSpec, has_argv: bool) ?[]const u8 {
     if (agents.Kind.parse(ag.kind) == null)
         return std.fmt.allocPrint(a, "unknown agent '{s}': use claude or codex", .{ag.kind}) catch "unknown agent: use claude or codex";
-    if (has_argv) return "an --agent instance runs no program of its own (each `pelican turn` runs the CLI); drop the `-- <command>`";
+    // dx-env: argv and agent together are allowed (argv is the program,
+    // the agent its session `default`).
+    _ = has_argv;
     if (ag.model) |m| if (m.len == 0 or m.len > 128 or !printable(m)) return "model must be 1..128 printable characters";
     if (ag.tools) |ts| {
         if (ts.len > 64) return "at most 64 tools";
@@ -2037,7 +2039,8 @@ test "checkSpawn" {
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, false) == null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "codex", .model = "gpt-5" }, false) == null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "gemini" }, false) != null);
-    try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, true) != null);
+    // dx-env: agent and argv together are allowed.
+    try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, true) == null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .model = "a\nb" }, false) != null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .tools = &.{"Bash,Edit"} }, false) != null);
 }

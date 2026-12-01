@@ -192,7 +192,10 @@ procs_of() {
   fi
   agent_procs
 }
-meta_session() { sed -n 's/.*"session":"\([^"]*\)".*/\1/p' "$PELICAN_DATA_DIR/instances/$1/agent.json" 2>/dev/null; }
+# dx-env: the session lives in sessions/default.json (a v0.2 agent.json
+# until the first save moves it there).
+meta_file() { local d="$PELICAN_DATA_DIR/instances/$1"; if [[ -f $d/sessions/default.json ]]; then echo "$d/sessions/default.json"; else echo "$d/agent.json"; fi; }
+meta_session() { sed -n 's/.*"\(harness_\)\{0,1\}session":"\([^"]*\)".*/\2/p' "$(meta_file "$1")" 2>/dev/null | sed 's/^default$//'; }
 # Last LLM request whose body mentions $1: does it also carry $2 (history)?
 history_has() { grep -F -- "$1" "$reqlog" | tail -1 | grep -qF -- "$2"; }
 
@@ -206,7 +209,7 @@ leg() { # $1 = claude|codex  $2 = instance name
   out="$(P turn "$i" "first-$kind-$$ look around" 2>"$work/$i.t1.err")"; rc=$?
   check "$kind: turn 1 exits 0" test $rc -eq 0 || { diag "$out"; diag "$(cat "$work/$i.t1.err")"; diag "$(tail -15 "$logf")"; }
   s1="$(meta_session "$i")"
-  check "$kind: turn 1 saved the CLI session in agent.json" test -n "$s1"
+  check "$kind: turn 1 saved the CLI session in sessions/default.json" test -n "$s1"
   check "$kind: turn 1 streamed a tool call and a result" grep -q '^\[tool\]' "$work/$i.t1.err" || { diag "$out"; diag "$(cat "$work/$i.t1.err")"; }
   out="$(P read "$i" "marker-$kind.txt" 2>&1)"
   check "$kind: the tool's shell command ran inside the instance (workspace side effect)" test "$out" = "side-effect-$kind" || diag "read: $out"
@@ -285,7 +288,7 @@ wait $bg
 mockset "/__set?secs=1"
 check "the destroyed instance's turn ends with 'instance stopped'" grep -q "instance stopped" "$work/stop3.out" || diag "$(cat "$work/stop3.out")"
 sleep 0.5
-check "the respawned same-name instance has no session from the old turn" test -z "$(meta_session c3)" || diag "$(cat "$PELICAN_DATA_DIR/instances/c3/agent.json")"
+check "the respawned same-name instance has no session from the old turn" test -z "$(meta_session c3)" || diag "$(cat "$(meta_file c3)")"
 check "no agent process left after destroy killed the turn" test -z "$(agent_procs)" || diag "$(agent_procs)"
 
 # --- prompt cap (one argv element) ---------------------------------------------

@@ -2304,7 +2304,12 @@ pub const Modules = struct {
         var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = if (self.rung) |r| self.wantEgress(r) else false, .deny = self.cfg.security.network == .deny and self.rung != null and self.rung.? == .light, .a = a, .ls = ls };
         if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
         defer isolation.test_hooks.pre_go = null;
-        const child = self.launch(pa.allocator(), name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, stdin) catch |e| {
+        // dx-env: an instance with agent sessions as well binds their
+        // binaries and home in, so a turn can join the program.
+        var extra: LaunchExtra = .{};
+        var ab = try turn_mod.anchorExtra(self, a, name, &extra);
+        defer ab.deinit();
+        const child = self.launchWith(pa.allocator(), name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, stdin, extra) catch |e| {
             // isolation killed and reaped the child: a record written for
             // it names a dead process.
             if (pg.wrote) self.dropPidRecord(name);
@@ -2672,7 +2677,7 @@ pub const Modules = struct {
         var argv0: []const u8 = self.self_exe;
         if (rung == .full) {
             var failed: []const u8 = "";
-            exe_bind = images.store.openBinds(a, &.{.{ .src = self.self_exe, .dst = "/" ++ anchor_path }}, &failed) catch |e| {
+            exe_bind = images.store.openBinds(a, &.{.{ .src = self.self_exe, .dst = "/" ++ anchor_path, .file = true }}, &failed) catch |e| {
                 self.setLaunchDiag("namespace anchor: cannot bind {s} read-only into the instance ({s}); every directory on its path must be root-owned and not group/other-writable", .{ self.self_exe, @errorName(e) });
                 return e;
             };
@@ -5879,7 +5884,12 @@ fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
 
 /// deinit and remove the temp root (paths live in the test's arena).
 fn dropTestModules(m: *Modules) void {
-    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    // Copy first: data_dir may live in the Modules' own arena (a data_dir
+    // from the config), which deinit frees.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const d = std.fs.path.dirname(m.paths.data_dir).?;
+    @memcpy(buf[0..d.len], d);
+    const root = buf[0..d.len];
     m.deinit();
     std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
 }

@@ -430,6 +430,29 @@ instead of running to `agents.turn_timeout`. All keys apply live
 `pelican turn --detach` returns once the turn is queued or started; follow it
 with `pelican await '<name>.*'`.
 
+### Services, exec and several sessions in one instance (v0.3, dx-env)
+
+An agent instance is a full environment: start a dev server next to the
+agent, exec into it, and run more than one agent session:
+
+```
+pelican spawn helper --agent claude
+pelican proc start helper web -- python3 -m http.server 8000
+pelican exec helper -- curl -s http://127.0.0.1:8000/   # same loopback and pid space
+pelican session open helper review --agent claude
+pelican turn helper "review the last commit" --session review
+pelican proc ls helper
+pelican proc attach helper web       # replays its output, follows it
+pelican proc kill helper web         # the namespace anchor exits with the last process
+```
+
+While something runs in an agent instance, a small namespace anchor
+(`pelican __anchor`, the daemon binary itself) holds its namespaces; turns
+join them. With nothing running it is gone, so an idle agent instance still
+costs no process. On the full rung the anchor binary is bound read-only into
+the instance, so every directory on the daemon binary's path must be
+root-owned and not group/other-writable (true for /usr/local/bin).
+
 ### Changing settings on a running daemon
 
 ```sh

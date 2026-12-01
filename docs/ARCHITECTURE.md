@@ -882,6 +882,43 @@ overtaking), and no real key in any instance; it writes a results table to
 `tests/e2e/results/a2wave-<date>.txt`. Under `tests/e2e/run.sh` it runs a
 reduced rung (N=20) unless `PELICAN_DENSITY=1`.
 
+## 12a. Instances as environments (card dx-env, ADR 0002 §1)
+
+An instance is an environment (rootfs, workspace, cgroup, namespaces,
+limits); processes inside it are first-class and named
+(`src/daemon/proc.zig`). Every process joins the instance's **namespace
+holder** (`Modules.ensureHolder`): its running program, or, for an instance
+without one, the **namespace anchor** `pelican __anchor` (multi-call: the
+daemon's own binary, bound read-only at `/opt/pelican/init` on the full rung,
+a Landlock read path on light). The anchor is pid 1 of the instance's pid
+namespace and only reaps (signalfd + waitpid loop, no allocation); it is
+launched like a program (egress proxy, private loopback for the credential
+gateway, the agent binaries and home of every session bound in so a turn can
+join it) and stopped by the fast tick once nothing but itself has run for
+300 ms (`anchorSweep`). A per-turn agent instance with nothing else running
+holds 0 processes between turns (ADR 0001 holds). [observed] the anchor's
+RSS on this host: see the t_dx_env.sh diag line.
+
+cgroup layout: the instance group `i-<id>` gets one leaf per process,
+started there with CLONE_INTO_CGROUP: `p-<name>` (services), `x-<seq>`
+(execs and action execs; v0.2 `exec-<seq>` leaves are still swept), `t-<session>-<seq>`
+(turns), `init` (the anchor). A v0.2 program stays in `i-<id>` itself. No
+controller is enabled in the instance's `subtree_control` (the flat layout:
+the instance's limits are hierarchical and cover every leaf; the governor,
+admission, freeze and `cgroup.kill` of the instance are unchanged), so
+per-process limits are not offered yet. A turn's kills and its end-of-tree
+check use its own leaf, so a running dev server is never touched by a turn
+timeout. Without cgroups (rootless, no delegation) processes are tracked by
+pidfd and the anchor's idleness by a pid-namespace scan.
+
+Agent sessions (`src/daemon/session.zig`): `instances/<n>/sessions/<s>.json`
+(v2 schema, daemon-owned tmp + fsync + rename). A v0.2 `agent.json` is read
+as session `default` and moved on its next save; spawn still writes
+`agent.json`. Turns of one instance run one at a time (the registry and the
+turn queue stay keyed by instance; `limits.max_turns_per_instance` > 1 is
+dx-limits' and not wired yet); each turn records its session and saves only
+that session's harness session id and usage.
+
 ## 13. Store: journal durability
 
 The journal (`<data dir>/journal/`, `src/store/journal.zig`) is append-only:

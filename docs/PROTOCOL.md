@@ -172,6 +172,12 @@ gets `handshake_required`.
 < {"v":1,"id":1,"result":{"server":"pelican 0.2.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
 ```
 
+A v0.3 daemon adds `features` to the reply: the names of the optional
+method families it implements (ADR 0002 "protocol negotiation"). Card dx-env
+adds `proc` (named processes) and `sessions` (agent sessions). A client checks
+`features` before sending a new method or field; a v0.2 daemon has no
+`features` and ignores fields it does not read. v0.2 clients ignore the field.
+
 There are two kinds of version mismatch, and in both the daemon answers and
 then closes the connection:
 
@@ -610,6 +616,52 @@ daemon or is over 4 KiB is ignored) and loaded when the daemon starts, so `await
 after a restart: exit 0 if `ok`, else 1. With no last result known it
 exits 3. A `--timeout` that runs out before the result exits 124, even
 after events were shown.
+
+### Instance environment: proc.* and session.* (feature `proc`, `sessions`; card dx-env)
+
+An instance is an environment; processes inside it are named (ADR 0002 §1).
+Every process joins the instance's namespaces: its program, or for an
+instance without one (an agent instance) a small namespace anchor
+(`pelican __anchor`, pid 1 of the instance's pid namespace, cgroup leaf
+`init`) that the first process starts and that exits as soon as nothing else
+runs in the instance. A per-turn agent instance with nothing else running
+therefore holds 0 processes between turns. Each process lives in its own
+cgroup leaf of the instance group: `p-<name>` (named processes), `x-<seq>`
+(execs), `t-<session>-<seq>` (turns), `init` (the anchor).
+
+| method | params | result |
+|---|---|---|
+| `proc.start` | `instance`, `name` (`[a-z0-9-]{1,32}`; not `main`, `init`, `x-*`, `t-*`, `a-*`), `argv`, `env?` (`["K=V"]`), `cwd?` (relative to /workspace), `restart?` (`never` \| `on-failure` \| `always`) | `{instance, proc, state:"running"}` |
+| `proc.list` | `instance` | `{procs:[{name, kind, state, pid?, started_ms?, exit_code?, signal?, attached, restarts, output_bytes}]}`; the program (`main`) or anchor (`init`) first |
+| `proc.attach` (streamed) | `instance`, `proc`, `since?` (byte offset in the output ring) | `chunk`s (`stdout`; stdout and stderr interleaved), then `{exit_code, signal?, offset}` once the process exited and its output went out. Closing the connection detaches; the process runs on. |
+| `proc.input` | `instance`, `proc`, `data` (base64, ≤ `max_data`), `eof?` | `{written}` (what the pipe took now) |
+| `proc.signal` | `instance`, `proc`, `signal` (`TERM`, `KILL`, `INT`, `HUP`, `STOP`, `CONT`) | `{}`; `KILL` takes the process's whole leaf; `TERM`/`KILL` cancel a restart |
+| `session.open` | `instance`, `session` (`[a-z0-9-]{1,32}`), `agent`, `model?`, `tools?` | `{instance, session}` |
+| `session.list` | `instance` | `{sessions:[{session, agent, model?, harness_session?, turn}]}` |
+| `session.close` | `instance`, `session` | `{}` (busy while a turn runs in it) |
+| `turn` | + `session?` (default `default`, or the instance's only session) | as before |
+
+```
+> {"v":1,"id":20,"method":"proc.start","params":{"instance":"helper","name":"web","argv":["python3","-m","http.server","8000"]}}
+< {"v":1,"id":20,"result":{"instance":"helper","proc":"web","state":"running"}}
+> {"v":1,"id":21,"method":"proc.attach","params":{"instance":"helper","proc":"web","since":0}}
+< {"v":1,"id":21,"chunk":{"stream":"stdout","data":"U2VydmluZyBIVFRQ..."}}
+```
+
+- Output goes to a 1 MiB ring per process; `attach` replays from `since`
+  (clamped to the oldest byte kept). At most 32 named processes per
+  instance (exited ones are kept for `list` until the slot is needed).
+- `exec` keeps its v0.2 contract and is now also allowed on agent instances
+  (it starts the anchor). A turn on an instance whose anchor or program runs
+  joins it (shared filesystem view, loopback and pid space); without one it
+  runs in its own sandbox as in v0.2.
+- Named processes are not re-adopted across a daemon restart (an agent
+  instance's leftovers are killed, as turns are); `hibernate`/`destroy` stop
+  them with the instance.
+- Not yet in this daemon: `pty` (terminals, `proc.resize`), per-process
+  `limits`, `durable`/`log`, and `spawn.session` (the first session is
+  always `default`). `spawn` may now carry `agent` and `argv` together: argv
+  is the program, the agent its session `default`. See ADR 0002 §1.
 
 ### checkpoint, hibernate, resume, destroy
 
