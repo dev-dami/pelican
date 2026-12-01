@@ -1125,6 +1125,45 @@ second however many clients ask. At
 JSON about 9 ms, and the per-instance Prometheus text (580 KB) about 2 ms,
 on top of the `list` itself.
 
+### Orchestration API (`[api]`, v0.6)
+
+An external control plane (a scheduler, CI, a web backend) can drive the daemon
+over HTTP instead of the unix socket: `POST /v1/<method>` with a JSON body, the
+same methods, owner checks and error codes (full reference: PROTOCOL.md, "HTTP
+API"). It is off by default.
+
+```toml
+[api]
+listen = "127.0.0.1:7070"                # or "[::1]:7070", or "unix:/run/pelican/api.sock"
+tokens_file = "/etc/pelican/api-tokens"  # "<sha256 hex of token> <uid> [admin]" per line
+```
+
+```sh
+# one token per control plane, kept by the caller; the daemon stores only its hash
+tok=$(head -c32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
+printf '%s 1000\n' "$(printf %s "$tok" | sha256sum | cut -d' ' -f1)" | sudo tee -a /etc/pelican/api-tokens
+sudo chmod 600 /etc/pelican/api-tokens && sudo kill -HUP "$(cat /run/pelican/pelican.pid)"
+curl -s -H "Authorization: Bearer $tok" http://127.0.0.1:7070/v1/list -d ''
+```
+
+- **No TLS in the daemon.** A non-loopback TCP `listen` is refused when the
+  config loads, with a message saying so: bind to loopback (or a unix socket)
+  and put a TLS-terminating reverse proxy (nginx, Caddy, envoy) in front, which
+  can also rate-limit and expire tokens.
+- **The token is the identity.** A line `<hash> 1000` acts as uid 1000: it owns
+  what it spawns and cannot touch other uids' instances (`403
+  permission_denied`). `<hash> 0 admin` has admin authority (every instance,
+  `config.reload`, `shutdown`); keep admin tokens few.
+- **The tokens file** must be a regular file owned by the daemon user, mode
+  `0600`, else the API stays off and the daemon log says why. A bad line refuses
+  the whole file. `SIGHUP` or `pelican config reload` re-reads it (revoke a
+  token by deleting its line; open connections using it are dropped).
+- `GET /v1/health` needs no token and returns the version only. Bounds: 8 KiB
+  head, ~1 MiB body (`413` beyond), 10 s to send a request, `max_connections`
+  (default 64) open at once.
+- The unix socket form is created `0600` for the daemon user; the bearer token
+  is still required.
+
 ### Changing settings on a running daemon
 
 ```sh
@@ -1155,9 +1194,10 @@ file the daemon reads and exits 1.
 | `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
 | `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` network/privileged/egress_allow/egress_max_connections, `host.network_bandwidth` | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
 | `[actions]`, `[hibernation]` | at once |
+| `api.tokens_file` | re-read at once (a failed read keeps the old table; connections of removed tokens are dropped) |
 | `[limits]` | the next request (read per request); requests in flight keep what they started with |
 | `[governor]` park_after, reclaim_after, prefetch, no_park | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
-| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
+| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group`, `[metrics]`, `api.listen`, `api.max_connections` | need a daemon restart (the reload says so: pending, exit 3) |
 
 ### cgroup delegation
 

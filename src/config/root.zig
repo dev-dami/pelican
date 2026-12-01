@@ -397,6 +397,20 @@ pub const Metrics = struct {
     host_totals_for_owners: bool = true,
 };
 
+/// `[api]` (card p6-api, ADR 0002 section 9): the Orchestration API, the v1
+/// protocol over HTTP/1.1 for an external control plane.
+pub const Api = struct {
+    /// "" = off; "127.0.0.1:PORT", "[::1]:PORT" or "unix:/abs/path". A
+    /// non-loopback TCP address is refused (no TLS in the daemon: put a
+    /// TLS-terminating proxy in front). Read at daemon start.
+    listen: []const u8 = "",
+    /// "<sha256 hex of token> <uid> [admin]" per line; must be a regular
+    /// file owned by the daemon user, mode 0600. Re-read on SIGHUP.
+    tokens_file: []const u8 = "/etc/pelican/api-tokens",
+    /// API connections open at once (each request is one connection).
+    max_connections: u32 = 64,
+};
+
 /// One `[agents.<name>]` table (card dx-harness, ADR 0002 §2): a harness
 /// adapter. Strings are checked by `problem` (agents/adapter.zig parses
 /// them at turn time). On `claude` / `codex` only `command` is allowed
@@ -504,6 +518,7 @@ pub const Config = struct {
     governor: Governor = .{},
     limits: Limits = .{},
     metrics: Metrics = .{},
+    api: Api = .{},
     actions: []const Action = &.{},
     /// `[agents.<name>]` tables (dx-harness), in file order.
     agent_adapters: []const AgentAdapter = &.{},
@@ -1659,6 +1674,15 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     }
     if (try adapterProblem(arena, c)) |p| return p;
     if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
+    if (c.api.listen.len > 0) switch (listen.parseApi(c.api.listen)) {
+        .ok => {},
+        .bad => return P.mk(arena, "api.listen", "api.listen must be \"\" (off), a numeric loopback host:port such as \"127.0.0.1:7070\" or \"[::1]:7070\", or \"unix:/absolute/path\", got \"{s}\"", .{c.api.listen}),
+        .not_loopback => return P.mk(arena, "api.listen", "api.listen \"{s}\" is not a loopback address: the daemon has no TLS server, so bearer tokens would cross the network in clear text. Listen on 127.0.0.1, [::1] or a unix: socket and put a TLS-terminating reverse proxy (nginx, Caddy, envoy) in front", .{c.api.listen}),
+    };
+    if (c.api.tokens_file.len == 0 or c.api.tokens_file[0] != '/')
+        return P.mk(arena, "api.tokens_file", "api.tokens_file must be an absolute path, got '{s}'", .{c.api.tokens_file});
+    if (c.api.max_connections == 0 or c.api.max_connections > 4096)
+        return P.mk(arena, "api.max_connections", "api.max_connections must be in 1..4096, got {d}", .{c.api.max_connections});
     if (c.metrics.listen.len > 0 and listen.parse(c.metrics.listen) == null)
         return P.mk(arena, "metrics.listen", "metrics.listen must be \"\" (off) or a numeric host:port such as \"127.0.0.1:9464\" or \"[::1]:9464\", got \"{s}\"", .{c.metrics.listen});
     if (c.metrics.token_file.len > 0 and c.metrics.token_file[0] != '/')
@@ -2084,6 +2108,8 @@ pub const Changes = struct {
     /// Live: read per request (server.zig).
     limits: bool = false,
     metrics: bool = false,
+    /// p6-api: listen / max_connections need a restart; tokens_file is re-read.
+    api: bool = false,
     actions: bool = false,
     agent_adapters: bool = false,
     agent_mcp: bool = false,
@@ -2305,6 +2331,13 @@ pub const default_template =
     \\token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
     \\per_instance = false       # instance/owner series; over HTTP only with token_file
     \\host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
+    \\
+    \\[api]
+    \\# Orchestration API: the v1 protocol over HTTP (docs/PROTOCOL.md "HTTP API"). Read at daemon start.
+    \\listen = ""                # "" = off; "127.0.0.1:7070", "[::1]:7070" or "unix:/run/pelican/api.sock"
+    \\                           # (loopback or unix only: put a TLS-terminating proxy in front)
+    \\tokens_file = "/etc/pelican/api-tokens" # lines "<sha256 hex of token> <uid> [admin]"; 0600, daemon-owned; re-read on SIGHUP
+    \\max_connections = 64      # API connections open at once
     \\
     \\[limits]
     \\# Protocol limits are operator ceilings: a client asks per connection (hello.limits)
