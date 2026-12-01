@@ -609,19 +609,25 @@ auto_wake = true                # a turn or exec on a hibernated instance resume
 ```
 
 - Prompts over `max_prompt` (124 KiB, one argv element) go by upload
-  (`upload.begin {purpose: "prompt"}` then `turn {prompt_upload}`), up to
-  `max_prompt_upload` (8 MiB), and reach the agent CLI on stdin.
-- Files of any size up to `max_upload` stream into the workspace in chunks,
-  checked against the instance's storage limit as they arrive, and resume by
-  offset after a dropped connection for `upload_resume` (10 min).
-- `exec` with `detach`/`proc` starts a durable process that survives its
-  client; its last `proc_ring` bytes of output are replayed on re-attach. At
+  (`pelican turn <name> --prompt-file F` does it; on the wire
+  `upload.begin {purpose: "prompt"}` then `turn {prompt_upload}`), up to
+  `max_prompt_upload` (8 MiB). claude and codex get such a prompt on stdin;
+  an `[agents.<name>]` adapter needs `prompt = "stdin"` or `"file"` (argv
+  takes at most 124 KiB).
+- Files of any size up to `max_upload` stream into the workspace in chunks
+  (`pelican upload <name> <local-file> <path>`), checked against the
+  instance's storage limit as they arrive, and resume by offset after a
+  dropped connection for `upload_resume` (10 min): `pelican upload ...
+  --resume <id>` (the id is printed when the upload starts).
+- `pelican exec <name> --detach [--name P] -- cmd` starts a durable process
+  that survives its client; `pelican attach <name> P [--since N]` replays its
+  last `proc_ring` bytes of output and follows it to its exit code. At
   most `max_durable_procs` per instance; not kept across a daemon restart.
+- `--wake` on `pelican turn` / `pelican exec` resumes a hibernated instance
+  first (what `auto_wake = true` does for every request).
 - `turn_timeout` is the default turn timeout; `agents.turn_timeout` stays an
   alias (used while `limits.turn_timeout` is left at "10m").
 - `pelican status --json` shows the ceilings under `limits`.
-- The CLI does not drive uploads, detach or attach yet; they are protocol
-  methods (tests/e2e/dx_limits_client.py is a small client).
 
 ### Monitoring: `pelican top` and metrics
 
