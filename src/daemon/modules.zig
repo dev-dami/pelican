@@ -5467,6 +5467,34 @@ test "governor apply: a failed eviction publishes nothing and holds admits; a fa
     try std.testing.expect(!m.inst_mem.contains("q") and !m.failed.contains("q"));
 }
 
+test "jf2-chaos2: a completed spawn has no marker; an interrupted one is rolled back; a broken one refuses all but destroy" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const root: be.Caller = .{ .uid = 0, .gid = 0 };
+    try std.testing.expect(b.spawn(a, .{ .name = "ok1", .caller = root }) == .ok);
+    try std.testing.expect(!turn_mod.hasMarker(m, "ok1", spawn_incomplete_file));
+    // A spawn the daemon died in: born with its marker, rolled back at start.
+    _ = try m.st.createWith(makeMeta("half", "", 64 << 20, 100).?, &.{.{ .name = spawn_incomplete_file, .data = "" }});
+    try std.testing.expect(turn_mod.hasMarker(m, "half", spawn_incomplete_file));
+    try std.testing.expect(m.rollbackIncompleteSpawn("half"));
+    try std.testing.expect(if (m.st.get("half")) |_| false else |_| true);
+    try std.testing.expect(!m.rollbackIncompleteSpawn("ok1"));
+    // A rollback that failed: every request but destroy is refused.
+    m.markBroken("ok1", "test");
+    const msg = "is broken: its spawn was interrupted";
+    try std.testing.expect(std.mem.indexOf(u8, b.read(a, "ok1", "x", 0, 16).fail.message, msg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, b.write(a, "ok1", "x", "y", false).fail.message, msg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, b.lifecycle(a, "ok1", .hibernate).fail.message, msg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, b.lifecycle(a, "ok1", .@"resume").fail.message, msg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, b.turnCheck(a, "ok1").?.err.?.message, msg) != null);
+    try std.testing.expect(b.lifecycle(a, "ok1", .destroy) == .ok);
+    try std.testing.expect(!m.broken.contains("ok1"));
+}
+
 fn markerAlive(marker: []const u8) bool {
     var d = std.Io.Dir.cwd().openDir(std.testing.io, "/proc", .{ .iterate = true }) catch return false;
     defer d.close(std.testing.io);
