@@ -67,7 +67,7 @@ behaviour:
 ```
 > {"v":1,"id":1,"method":"hello","params":{"version":1,"features":["uploads","durable"],"limits":{"max_execs":64,"turn_timeout_ms":3600000,"on_disconnect":"detach"}}}
 < {"v":1,"id":1,"result":{"server":"pelican 0.3.0","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216,
-   "features":["limits","uploads","durable","wake","profiles"],
+   "features":["limits","uploads","durable","wake","profiles","scheduler"],
    "limits":{"max_execs":24,"max_execs_ceiling":24,"max_prompt":126976,"max_prompt_upload":8388608,"max_raw_write":16777216,
              "max_upload":4294967296,"max_uploads":8,"upload_resume_ms":600000,"turn_timeout_ms":3600000,
              "max_turn_timeout_ms":21600000,"on_disconnect":"detach","proc_ring":1048576,"max_durable_procs":32,"auto_wake":false}}}
@@ -387,6 +387,14 @@ a daemon restart or re-adopt keeps them; `config reload` re-resolves them
 against the new config and applies what changed live (see INSTALL "Resource
 profiles"). `list` / `status` rows carry `"profile":"<name>"` (absent = none).
 
+`status` (card dx-sched, feature `"scheduler"`) carries
+`"scheduler":{"policy":"fair-share"|"priority"|"deadline"|"bin-packing"|"reserved"|"external","reservations":N,
+"external":{"status":"none"|"ok"|"timeout"|"unreachable"|"garbage"|"oversized"|"stale","active":bool,
+"accepted":N,"refused":N,"dropped_ids":N,"clamped_weights":N,"last_ms":wall_ms}}` and a details line
+`scheduler: policy <p>; external <status> (<a> accepted, <r> refused)[; fair-share decides]`.
+`metrics` (text) adds `pelican_scheduler_policy{policy}`, `pelican_scheduler_external_status{status}`
+and `pelican_scheduler_external_proposals_total{result="accepted"|"refused"}`.
+
 `agent`, `model`, `tools`, `mcp` (parsed), `hooks` (normalized) and
 `settings` are recorded in the instance's `agent.json` (daemon-owned, next
 to its workspace) before the reply; the whole record is capped at 60 KiB.
@@ -443,6 +451,7 @@ workspace. Between turns the instance runs no process.
 | `prompt_upload` | string | instead of `prompt`: a committed prompt upload (see `upload.*`), up to `limits.max_prompt_upload`; claude and codex get it on stdin, an `[agents.<name>]` adapter per its `prompt` mode (an argv adapter takes at most 124 KiB: `too_large`) |
 | `wake` | bool | optional; resume a hibernated instance first (see Auto-wake) |
 | `timeout_s` | int | optional, at most `limits.max_turn_timeout` (6 h; more is `bad_params`); default the connection's `hello.limits.turn_timeout_ms`, else `limits.turn_timeout` / `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
+| `deadline_ms` | int | optional (card dx-sched): start within this many ms of the request (at most 7 days). Only `[scheduler] policy = "deadline"` orders by it (earliest first; a turn without one counts as due 5 min after it was queued, and no deadline counts later than that, so nothing starves). Other policies ignore it |
 | `detach` | bool | optional (card a2-admit). The reply comes at once: `{"instance","detached":true,"state":"queued"\|"running","position"?}`; the turn runs on with no client (events still reach `await`s) |
 
 Admission (card a2-admit): only K turns run at once on the host

@@ -592,6 +592,38 @@ instead of running to `agents.turn_timeout`. All keys apply live
 `pelican turn --detach` returns once the turn is queued or started; follow it
 with `pelican await '<name>.*'`.
 
+### Scheduler policy (`[scheduler] policy`)
+
+The governor's ordering and sharing are pluggable (live on `config reload`):
+
+```toml
+[scheduler]
+policy = "fair-share"   # default, v0.2 behaviour
+# "priority":    [profiles.<name>] priority = -128..127, highest first
+# "deadline":    turn protocol param `deadline_ms`, earliest first
+# "bin-packing": largest turn/spawn that fits first
+# "reserved":    the tables below
+# "external":    your proposer process (below)
+
+[scheduler.reserved.team-a]
+owner = 1001            # a uid, or profile = "<name>" (default: the table name)
+memory = "1GiB"         # guaranteed to its resident instances, never lent away
+cpu_weight = 400        # least split/CPU weight
+
+[scheduler.external]
+socket = "/run/pelican-sched.sock"   # you run the proposer; root-owned 0600 is wise
+timeout = "200ms"                    # 10ms..2s
+```
+
+Reservations must add up to at most `host.memory` (the load refuses more).
+With `external`, the daemon writes one JSON line per tick
+(`{"t":"sched.snapshot","epoch":N,...}`) to a new connection on `socket` and
+reads one line back (`{"t":"sched.propose","epoch":N,"weights":{...},
+"turn_order":[...],"admit_order":[...],"evict_order":[...]}`); see
+ARCHITECTURE §3 "Scheduler policies". Pelican clamps every proposal and falls
+back to fair-share on a timeout, an unreachable socket or garbage;
+`pelican status` shows `scheduler: policy external; external ok|timeout|...`.
+
 ### Resource profiles (`[profiles.<name>]`)
 
 A profile names per-instance limits; `pelican spawn <n> --profile <name>`
