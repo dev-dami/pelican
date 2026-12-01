@@ -624,7 +624,7 @@ network = "default"          # features when they land; stored as given
 - `[instance]` is the operator ceiling: every profile value is clamped to
   `instance.memory_max`, `storage_max`, `pids_max`, `swap_max`, raised to
   `instance.memory_min`, and `cpu_max` is clamped to `host.cpu`. The daemon
-  log and `config check` warn when a value is clamped.
+  log and `pelican config get` print a warning when a value is clamped.
 - The governor still enforces the aggregate: a profile whose `memory_min`
   can never fit the pool is refused at spawn. `hibernate = false` instances
   count against the budget like any other; a spawn whose non-evictable
