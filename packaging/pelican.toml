@@ -56,6 +56,18 @@ backfill_window = "1m"     # small requests may pass a blocked one this long
 head_timeout = "3m"        # then a blocked request preempts or fails; "0s" = never
 resume_backoff = "30s"     # an evicted instance waits this long to resume (doubles)
 calm_ticks = 3             # calm samples that waive the resume backoff
+# policy: "fair-share" (default) | "priority" (profile priority, highest first)
+# | "deadline" (turn deadline_ms, earliest first) | "bin-packing" (largest
+# that fits first) | "reserved" (the [scheduler.reserved.<name>] floors below)
+# | "external" (an operator process proposes orders and weights; Pelican
+# clamps them and falls back to fair-share on timeout or garbage).
+# [scheduler.external]
+# socket = "/run/pelican-sched.sock"   # JSON lines over a unix socket
+# timeout = "200ms"                     # 10ms..2s; then fair-share this tick
+# [scheduler.reserved.team-a]
+# owner = 1001                          # a uid, or profile = "<name>"
+# memory = "1GiB"                       # guaranteed, never lent to others
+# cpu_weight = 400                      # least split/CPU weight
 
 [hibernation]
 enabled = true
