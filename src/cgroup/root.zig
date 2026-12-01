@@ -39,6 +39,8 @@ const std = @import("std");
 const linux = std.os.linux;
 pub const fs = @import("fs.zig");
 pub const parse = @import("parse.zig");
+/// Park helpers (c4-park): memory.reclaim, swap readings, prefetch.
+pub const park = @import("park.zig");
 
 /// Default parent group name under /sys/fs/cgroup.
 pub const name = "pelican";
@@ -1743,46 +1745,158 @@ pub fn killAll(g: Group) Error!void {
     try fsE(fs.write(g.fd, "cgroup.kill", "1"));
 }
 
-/// Per-exec child groups `<instance>/exec-<seq>` (jf2-root2). The daemon
-/// starts every exec's leader inside one (CLONE_INTO_CGROUP), so a storage
-/// stop can kill exactly that exec's tree with cgroup.kill: membership
-/// follows descendants across setsid/double-fork and names no pid (no reuse
-/// race). The instance's main program stays in the instance group itself.
-/// No controller is ever enabled in an instance's subtree_control, so the
-/// no-internal-process rule does not apply; the instance's limits (memory,
-/// pids, cpu, freeze, kill) are hierarchical and still cover every exec.
-pub const exec_prefix = "exec-";
+/// Process leaves of an instance group (ADR 0002 §1, dx-env). Every
+/// process the daemon starts in an instance lives in one leaf, started
+/// there with CLONE_INTO_CGROUP, so one process's whole tree can be
+/// stopped with that leaf's cgroup.kill (membership follows descendants
+/// across setsid/double-fork and names no pid: no reuse race):
+///   `p-<name>`            named processes (services, terminals)
+///   `x-<seq>`             execs (v0.2 `exec-<seq>`, jf2-root2)
+///   `t-<session>-<seq>`   agent turns
+///   `init`                the namespace anchor (pelican-init)
+/// A v0.2 program stays in the instance group itself. No controller is
+/// enabled in an instance's subtree_control (the flat layout: per-process
+/// limits are not offered yet), so the no-internal-process rule does not
+/// apply; the instance's limits (memory, pids, cpu, freeze, kill) are
+/// hierarchical and cover every leaf.
+pub const exec_prefix = "x-";
+/// The v0.2 name of exec leaves; still swept (an upgrade leaves them).
+pub const legacy_exec_prefix = "exec-";
+pub const proc_prefix = "p-";
+pub const turn_prefix = "t-";
+pub const anchor_leaf = "init";
 
-/// Make `<g>/exec-<seq>` (the next free seq at or after `seq.*`, which is
+/// Make `<g>/x-<seq>` (the next free seq at or after `seq.*`, which is
 /// advanced) and return its dir fd (caller closes). Empty exec groups of
 /// earlier execs are removed first, so they never pile up.
 pub fn createExecGroup(g: Group, seq: *u64) Error!i32 {
-    sweepExecGroups(g.fd);
+    sweepLeaves(g.fd, exec_prefix);
+    sweepLeaves(g.fd, legacy_exec_prefix);
+    return createSeqLeaf(g.fd, exec_prefix, seq);
+}
+
+/// Make `<dfd>/<prefix><seq>` at the next free seq at or after `seq.*`
+/// (advanced) and return its dir fd (caller closes). An existing dir is
+/// never reused: it may hold another process.
+pub fn createSeqLeaf(dfd: i32, prefix: []const u8, seq: *u64) Error!i32 {
     var tries: u32 = 0;
     while (tries < 16) : (tries += 1) {
-        var b: [40]u8 = undefined;
-        const leaf = std.fmt.bufPrint(&b, exec_prefix ++ "{d}", .{seq.*}) catch unreachable;
+        var b: [96]u8 = undefined;
+        const leaf = std.fmt.bufPrint(&b, "{s}{d}", .{ prefix, seq.* }) catch return error.InvalidId;
         seq.* +%= 1;
-        // An existing dir is never reused: it may hold another exec.
-        if (!try fsE(fs.mkdirAt(g.fd, leaf))) continue;
-        return fsE(fs.openDir(g.fd, leaf)) catch |e| {
-            fs.rmdirAt(g.fd, leaf) catch {};
+        if (!try fsE(fs.mkdirAt(dfd, leaf))) continue;
+        return fsE(fs.openDir(dfd, leaf)) catch |e| {
+            fs.rmdirAt(dfd, leaf) catch {};
             return e;
         };
     }
     return error.Exists;
 }
 
-/// rmdir every unpopulated `exec-*` child of `dfd` (the kernel refuses a
-/// populated one: Busy, left alone). Best effort.
+/// Open `<dfd>/<leaf>`, creating it; an existing leaf is reused only when
+/// it is empty (error.Busy otherwise). Returns its dir fd (caller closes).
+pub fn openLeaf(dfd: i32, leaf: []const u8) Error!i32 {
+    if (leaf.len == 0 or leaf.len > 64 or std.mem.indexOfScalar(u8, leaf, '/') != null or leaf[0] == '.') return error.InvalidId;
+    _ = try fsE(fs.mkdirAt(dfd, leaf));
+    const fd = try fsE(fs.openDir(dfd, leaf));
+    if (isPopulated(.{ .path = "", .fd = fd }) catch false) {
+        fs.close(fd);
+        return error.Busy;
+    }
+    return fd;
+}
+
+/// rmdir `<dfd>/<leaf>` if it is unpopulated (best effort).
+pub fn removeLeaf(dfd: i32, leaf: []const u8) void {
+    fs.rmdirAt(dfd, leaf) catch {};
+}
+
+/// Back-compat name of `sweepLeaves(dfd, exec_prefix)`.
 pub fn sweepExecGroups(dfd: i32) void {
+    sweepLeaves(dfd, exec_prefix);
+    sweepLeaves(dfd, legacy_exec_prefix);
+}
+
+/// rmdir every unpopulated child of `dfd` whose name starts with `prefix`
+/// (the kernel refuses a populated one: Busy, left alone). Best effort.
+pub fn sweepLeaves(dfd: i32, prefix: []const u8) void {
     const C = struct {
-        fn each(d: i32, child: []const u8) fs.Error!void {
-            if (!std.mem.startsWith(u8, child, exec_prefix)) return;
-            fs.rmdirAt(d, child) catch {};
+        d: i32,
+        p: []const u8,
+        fn each(c: @This(), child: []const u8) fs.Error!void {
+            if (!std.mem.startsWith(u8, child, c.p)) return;
+            fs.rmdirAt(c.d, child) catch {};
         }
     };
-    fs.eachSubdir(dfd, dfd, C.each) catch {};
+    fs.eachSubdir(dfd, C{ .d = dfd, .p = prefix }, C.each) catch {};
+}
+
+/// Whether any child of `dfd` whose name starts with `prefix` holds a
+/// process. Unreadable children count as populated (fail safe).
+pub fn leavesPopulated(dfd: i32, prefix: []const u8) bool {
+    const C = struct {
+        d: i32,
+        p: []const u8,
+        hit: *bool,
+        fn each(c: @This(), child: []const u8) fs.Error!void {
+            if (!std.mem.startsWith(u8, child, c.p)) return;
+            const cfd = fs.openDir(c.d, child) catch |e| switch (e) {
+                error.NotFound => return,
+                else => {
+                    c.hit.* = true;
+                    return;
+                },
+            };
+            defer fs.close(cfd);
+            if (isPopulated(.{ .path = "", .fd = cfd }) catch true) c.hit.* = true;
+        }
+    };
+    var hit = false;
+    fs.eachSubdir(dfd, C{ .d = dfd, .p = prefix, .hit = &hit }, C.each) catch return true;
+    return hit;
+}
+
+/// cgroup.kill every child of `dfd` whose name starts with `prefix`
+/// (best effort).
+pub fn killLeaves(dfd: i32, prefix: []const u8) void {
+    const C = struct {
+        d: i32,
+        p: []const u8,
+        fn each(c: @This(), child: []const u8) fs.Error!void {
+            if (!std.mem.startsWith(u8, child, c.p)) return;
+            const cfd = fs.openDir(c.d, child) catch return;
+            defer fs.close(cfd);
+            killGroupFd(cfd) catch {};
+        }
+    };
+    fs.eachSubdir(dfd, C{ .d = dfd, .p = prefix }, C.each) catch {};
+}
+
+/// Whether the instance group `dfd` holds a process outside the anchor
+/// leaf: in the group itself or in any other leaf.
+pub fn populatedBesides(dfd: i32, leaf: []const u8) bool {
+    var b: [1]linux.pid_t = undefined;
+    if ((procs(.{ .path = "", .fd = dfd }, &b) catch return true).len > 0) return true;
+    const C = struct {
+        d: i32,
+        skip: []const u8,
+        hit: *bool,
+        fn each(c: @This(), child: []const u8) fs.Error!void {
+            if (std.mem.eql(u8, child, c.skip)) return;
+            const cfd = fs.openDir(c.d, child) catch |e| switch (e) {
+                error.NotFound => return,
+                else => {
+                    c.hit.* = true;
+                    return;
+                },
+            };
+            defer fs.close(cfd);
+            if (isPopulated(.{ .path = "", .fd = cfd }) catch true) c.hit.* = true;
+        }
+    };
+    var hit = false;
+    fs.eachSubdir(dfd, C{ .d = dfd, .skip = leaf, .hit = &hit }, C.each) catch return true;
+    return hit;
 }
 
 /// SIGKILL every process of an exec group and its descendants: cgroup.kill,
@@ -2025,6 +2139,36 @@ pub const PidRef = union(enum) { pid: linux.pid_t, pidfd: i32 };
 /// A pid given as a number can still be reused before this call pins it;
 /// prefer a pidfd (SO_PEERPIDFD) when the kernel has one.
 pub fn pidInSubtree(who: PidRef, base: Group) Error!bool {
+    return pidInSubtreeWith(who, base, null);
+}
+
+/// A sorted pid list read once from a group (see `memberSet`): lets a
+/// pass over N members check each against the list instead of re-reading
+/// cgroup.procs N times (quadratic for a large group).
+pub const MemberSet = struct {
+    sorted: []const linux.pid_t,
+    pub fn contains(s: MemberSet, pid: linux.pid_t) bool {
+        return std.sort.binarySearch(linux.pid_t, s.sorted, pid, struct {
+            fn order(k: linux.pid_t, v: linux.pid_t) std.math.Order {
+                return std.math.order(k, v);
+            }
+        }.order) != null;
+    }
+};
+
+/// Sort `pids` in place and view it as a set.
+pub fn memberSet(pids: []linux.pid_t) MemberSet {
+    std.mem.sort(linux.pid_t, pids, {}, std.sort.asc(linux.pid_t));
+    return .{ .sorted = pids };
+}
+
+/// `pidInSubtree` with the final "listed in cgroup.procs" step (4) answered
+/// from `set` (read once, by the caller, from `base`'s subtree) instead of
+/// re-reading the file. Steps 1, 2, 3 and 5 are unchanged: the pidfd pin, the
+/// /proc/<pid>/cgroup walk by inode identity and the post-check that the
+/// pidfd still names the same live pid. A pid absent from the set is
+/// NotFound (it joined after the set was read, or left).
+pub fn pidInSubtreeWith(who: PidRef, base: Group, set: ?MemberSet) Error!bool {
     if (base.fd < 0) return error.InvalidArgument;
     var own_m: i32 = -1;
     defer fs.close(own_m);
@@ -2033,7 +2177,7 @@ pub fn pidInSubtree(who: PidRef, base: Group) Error!bool {
     if (fs.sameIdent(base_id, try fsE(fs.ident(mfd, "")))) return error.InvalidArgument;
     var pin = try Pinned.open(who);
     defer pin.deinit();
-    return pin.within(mfd, base_id);
+    return pin.within(mfd, base_id, set);
 }
 
 /// A process pinned by a pidfd (owned only when we opened it).
@@ -2073,17 +2217,21 @@ const Pinned = struct {
     }
 
     /// Steps 2-5 of `pidInSubtree`.
-    fn within(p: Pinned, mfd: i32, base_id: fs.Ident) Error!bool {
+    fn within(p: Pinned, mfd: i32, base_id: fs.Ident, set: ?MemberSet) Error!bool {
         var pb: [40]u8 = undefined;
         const path = std.fmt.bufPrint(&pb, "/proc/{d}/cgroup", .{p.pid}) catch unreachable;
         var b: [fs.max_path + 64]u8 = undefined;
         const text = try readAbs(path, &b);
         const cur = std.mem.trimEnd(u8, parse.selfCgroupV2(text) orelse return error.InvalidFormat, "\n");
-        return p.judge(cur, mfd, base_id);
+        return p.judgeWith(cur, mfd, base_id, set);
     }
 
     /// Steps 3-5 for the cgroup path `cur` as /proc showed it.
     fn judge(p: Pinned, cur: []const u8, mfd: i32, base_id: fs.Ident) Error!bool {
+        return p.judgeWith(cur, mfd, base_id, null);
+    }
+
+    fn judgeWith(p: Pinned, cur: []const u8, mfd: i32, base_id: fs.Ident, set: ?MemberSet) Error!bool {
         // A removed cgroup: its name may now belong to another group.
         if (std.mem.endsWith(u8, cur, " (deleted)")) return error.NotFound;
         if (cur.len == 0 or cur[0] != '/') return error.InvalidFormat;
@@ -2101,7 +2249,8 @@ const Pinned = struct {
                 if (!inside and fs.sameIdent(try fsE(fs.ident(dir, "")), base_id)) inside = true;
             }
         }
-        if (!try procsContains(dir, p.pid)) return error.NotFound;
+        const listed = if (set) |s| s.contains(p.pid) else try procsContains(dir, p.pid);
+        if (!listed) return error.NotFound;
         try p.alive();
         return inside;
     }
@@ -2151,7 +2300,7 @@ fn verifyView(g: Group) Error!void {
     const gid = try fsE(fs.ident(g.fd, ""));
     var pin = try Pinned.open(.{ .pid = linux.getpid() });
     defer pin.deinit();
-    _ = pin.within(mfd, gid) catch |e| return switch (e) {
+    _ = pin.within(mfd, gid, null) catch |e| return switch (e) {
         error.OutOfMemory, error.AccessDenied => e,
         else => error.Unsupported,
     };
@@ -2548,6 +2697,20 @@ test "pidInSubtree: identity by held fds, ancestors, strangers, reaped and bad r
     defer fs.close(cfd);
     _ = try child.wait(io);
     try std.testing.expectError(error.NotFound, pidInSubtree(.{ .pidfd = cfd }, g));
+}
+
+test "b3-ux: MemberSet answers membership for a 4096+ pid list without re-reading" {
+    var pids: [5000]linux.pid_t = undefined;
+    // Descending, odd pids only: unsorted input, gaps everywhere.
+    for (&pids, 0..) |*p, i| p.* = @intCast((5000 - i) * 2 - 1);
+    const s = memberSet(&pids);
+    try std.testing.expectEqual(@as(linux.pid_t, 1), s.sorted[0]);
+    for (1..5001) |k| {
+        try std.testing.expect(s.contains(@intCast(k * 2 - 1)));
+        try std.testing.expect(!s.contains(@intCast(k * 2)));
+    }
+    try std.testing.expect(!s.contains(0));
+    try std.testing.expect(!(MemberSet{ .sorted = &.{} }).contains(7));
 }
 
 test "pidInSubtree judge: denies deleted, non-plain and mismatching paths instead of answering" {

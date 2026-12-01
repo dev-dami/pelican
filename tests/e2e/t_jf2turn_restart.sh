@@ -110,8 +110,12 @@ start_daemon() {
 check "daemon up" start_daemon || { diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; }
 out="$(P image create host 2>&1)" && ok "image create host" || { notok "image create host"; diag "$out"; }
 
-inst_procs() { local d; d="$(find "$cg" -type d -name "i-$1" 2>/dev/null | head -1)"; [[ -n $d ]] && cat "$d/cgroup.procs" 2>/dev/null; }
-meta_session() { sed -n 's/.*"session":"\([^"]*\)".*/\1/p' "$PELICAN_DATA_DIR/instances/$1/agent.json" 2>/dev/null; }
+# dx-env: a turn runs in the leaf <instance>/t-<session>-<seq>: read the subtree.
+inst_procs() { local d; d="$(find "$cg" -type d -name "i-$1" 2>/dev/null | head -1)"; [[ -n $d ]] && find "$d" -name cgroup.procs -exec cat {} + 2>/dev/null; }
+# dx-env: the session lives in sessions/default.json (a v0.2 agent.json
+# until the first save moves it there).
+meta_file() { local d="$PELICAN_DATA_DIR/instances/$1"; if [[ -f $d/sessions/default.json ]]; then echo "$d/sessions/default.json"; else echo "$d/agent.json"; fi; }
+meta_session() { sed -n 's/.*"\(harness_\)\{0,1\}session":"\([^"]*\)".*/\2/p' "$(meta_file "$1")" 2>/dev/null | sed 's/^default$//'; }
 max_seq() { grep -o '"seq":[0-9]*' "$@" 2>/dev/null | cut -d: -f2 | sort -n | tail -1; }
 state_of() { P list 2>/dev/null | awk -v i="$1" '$1 == i {print $2}'; }
 
@@ -154,7 +158,7 @@ check "status --json agrees with the text (idle)" test "$(P status d2 --json | j
 mockset "/__set?secs=8"; mockset "/__set?always=1"
 P turn d1 "orphan-$$" >"$work/orphan.out" 2>&1 &
 bg=$!
-usage_in() { sed -n 's/.*"usage_input_tokens":\([0-9]*\).*/\1/p' "$PELICAN_DATA_DIR/instances/$1/agent.json" 2>/dev/null; }
+usage_in() { sed -n 's/.*"usage_input_tokens":\([0-9]*\).*/\1/p' "$(meta_file "$1")" 2>/dev/null; }
 in0="$(usage_in d1)"
 for _ in $(seq 50); do [[ -n "$(inst_procs d1)" ]] && break; sleep 0.1; done
 # Past one 5 s usage save while the stream (8 s) still runs (jf2-chaos2).
@@ -226,8 +230,9 @@ check "the next turn on d3 works (not bricked)" test $rc -eq 0 || diag "$out"
 
 # --- a stored session with no session file (instance bricked by an older build) ---
 bogus="00000000-dead-beef-0000-000000000000"
-sed -i "s/\"session\":\"[^\"]*\"/\"session\":\"$bogus\"/" "$PELICAN_DATA_DIR/instances/d3/agent.json"
-grep -q "$bogus" "$PELICAN_DATA_DIR/instances/d3/agent.json" || sed -i "s/}\$/,\"session\":\"$bogus\"}/" "$PELICAN_DATA_DIR/instances/d3/agent.json"
+mf="$(meta_file d3)"; sk=session; [[ $mf == */sessions/default.json ]] && sk=harness_session
+sed -i "s/\"$sk\":\"[^\"]*\"/\"$sk\":\"$bogus\"/" "$mf"
+grep -q "$bogus" "$mf" || sed -i "s/}\$/,\"$sk\":\"$bogus\"}/" "$mf"
 out="$(P turn d3 "heal-$$" --json 2>&1)"; rc=$?
 check "a turn with a lost stored session heals and works" test $rc -eq 0 || diag "${out:0:600}"
 check "... with a notice saying the session could not be resumed" grep -q 'cannot be resumed' <<<"$out"

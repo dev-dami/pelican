@@ -49,16 +49,31 @@ pub const routes = [_]Route{
     .{ .name = "spawn", .run = viaClient(.spawn) },
     .{ .name = "exec", .run = viaClient(.exec) },
     .{ .name = "turn", .run = viaClient(.turn) },
+    .{ .name = "upload", .run = viaClient(.upload_begin) },
+    .{ .name = "attach", .run = viaClient(.proc_attach) },
     .{ .name = "read", .run = viaClient(.read) },
     .{ .name = "write", .run = viaClient(.write) },
     .{ .name = "emit", .run = viaClient(.emit) },
     .{ .name = "await", .run = viaClient(.await) },
     .{ .name = "checkpoint", .run = viaClient(.checkpoint) },
+    .{ .name = "restore", .run = viaClient(.restore) },
+    .{ .name = "fork", .run = viaClient(.fork) },
     .{ .name = "hibernate", .run = viaClient(.hibernate) },
     .{ .name = "resume", .run = viaClient(.@"resume") },
     .{ .name = "destroy", .run = viaClient(.destroy) },
     .{ .name = "list", .run = viaClient(.list) },
     .{ .name = "status", .run = viaClient(.status) },
+    .{ .name = "proc start", .run = viaClient(.proc_start) },
+    .{ .name = "proc ls", .run = viaClient(.proc_list) },
+    .{ .name = "proc attach", .run = viaClient(.proc_attach) },
+    .{ .name = "proc input", .run = viaClient(.proc_input) },
+    .{ .name = "proc kill", .run = viaClient(.proc_signal) },
+    .{ .name = "session open", .run = viaClient(.session_open) },
+    .{ .name = "session ls", .run = viaClient(.session_list) },
+    .{ .name = "session close", .run = viaClient(.session_close) },
+    .{ .name = "top", .run = client.top.cmdTop },
+    .{ .name = "term", .run = client.term.cmdTerm },
+    .{ .name = "metrics", .run = client.top.cmdMetrics },
     .{ .name = "config get", .run = config.cmdGet },
     .{ .name = "config set", .run = configSet },
     .{ .name = "config init", .run = config.cmdInit },
@@ -125,6 +140,9 @@ pub fn dispatch(ctx: *Ctx, argv: []const []const u8) u8 {
 }
 
 pub fn main(init: std.process.Init) u8 {
+    // dx-env: `pelican __anchor` is an instance's namespace anchor (pid 1
+    // of its namespaces); it runs before anything else is set up.
+    if (init.minimal.args.vector.len == 2 and std.mem.eql(u8, std.mem.span(init.minimal.args.vector[1]), daemon.anchor_arg)) daemon.anchorMain();
     const io = init.io;
     var out_buf: [4096]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
@@ -157,7 +175,8 @@ test "every documented command routes" {
         &.{"write"},      &.{"emit"},    &.{"await"},         &.{"checkpoint"},
         &.{"hibernate"},  &.{"resume"},  &.{"destroy"},       &.{"list"},
         &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" }, &.{ "config", "init" },
-        &.{"image"},      &.{"doctor"},  &.{"version"},
+        &.{"image"},      &.{"doctor"},  &.{"version"},       &.{"top"},
+        &.{"metrics"},    &.{"upload"},  &.{"attach"},
     };
     for (want) |argv| try std.testing.expect(match(argv) != null);
     try std.testing.expect(match(&.{"nope"}) == null);
@@ -187,4 +206,5 @@ test "spawn without a name is a usage error; --help, -h and --version answer" {
 test {
     // Pull in every module's tests.
     std.testing.refAllDecls(@This());
+    _ = @import("agents_native_test.zig");
 }

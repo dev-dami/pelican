@@ -4,6 +4,7 @@
 //! plug in fakes.
 const std = @import("std");
 const protocol = @import("../protocol/root.zig");
+const config = @import("../config/root.zig");
 
 pub const ErrorBody = protocol.ErrorBody;
 
@@ -60,6 +61,12 @@ pub const InstanceRow = struct {
     /// Isolation the launch asked for but did not get (Child.reduced), as
     /// an actionable warning; empty = none.
     warning: []const u8 = "",
+    /// How its last run ended when that is worth telling ("oom" = killed
+    /// by the kernel OOM killer; "" = nothing to say), with the wall ms
+    /// and a sentence for people.
+    last_exit: []const u8 = "",
+    last_exit_ms: i64 = 0,
+    last_exit_message: []const u8 = "",
     /// The instance has a program (spawned with `-- cmd`); false = a
     /// workspace only.
     has_program: bool = false,
@@ -88,6 +95,22 @@ pub const InstanceRow = struct {
     storage_reason: []const u8 = "",
     /// What storage did to it: frozen, evicted, refused; "" = nothing.
     storage_action: []const u8 = "",
+    /// c4-top: instance cgroup cpu.stat usage_usec (cumulative); 0 = no
+    /// cgroup or unreadable.
+    cpu_usec: u64 = 0,
+    /// c4-park: "parked" or "reclaimed" ("" = live), bytes on swap.
+    park: []const u8 = "",
+    swap_bytes: u64 = 0,
+    /// dx-env: live named processes, agent sessions, and whether its
+    /// namespace anchor runs.
+    procs: u32 = 0,
+    sessions: u32 = 0,
+    anchor: bool = false,
+    /// d5-fork: its checkpoints and their bytes.
+    checkpoints: u64 = 0,
+    checkpoint_bytes: u64 = 0,
+    /// dx-profiles: the profile it was spawned with ("" = none).
+    profile: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -104,6 +127,10 @@ pub const SpawnSpec = struct {
     stdin_fd: i32 = -1,
     /// `--agent`: a per-turn agent instance (no program; `turn` runs the CLI).
     agent: ?AgentSpec = null,
+    /// dx-env: the name of the agent's first session (default `default`).
+    session: ?[]const u8 = null,
+    /// dx-profiles: `[profiles.<name>]` to resolve; null = instance.profile.
+    profile: ?[]const u8 = null,
 };
 
 /// What `spawn --agent` records for an instance (card a2-turn).
@@ -113,14 +140,84 @@ pub const AgentSpec = struct {
     model: ?[]const u8 = null,
     /// Claude `--allowedTools`; null = the adapter default.
     tools: ?[]const []const u8 = null,
+    /// d5-mcp: `--mcp <name>=<spec>` strings (agents.native.parseMcpSpec).
+    mcp: ?[]const []const u8 = null,
+    /// d5-mcp: hooks file contents (JSON) and settings fragment (JSON object).
+    hooks: ?[]const u8 = null,
+    settings: ?[]const u8 = null,
 };
 
 /// One agent turn (`turn` request).
+/// dx-limits: `[limits]` plus the effective default turn timeout.
+pub const LiveLimits = struct {
+    l: config.Limits = .{},
+    turn_timeout_ms: u64 = 600_000,
+};
+
+pub const UploadFsOp = enum { commit, remove };
+
 pub const TurnRequest = struct {
     name: []const u8,
     prompt: []const u8,
     /// null = config agents.turn_timeout.
     timeout_s: ?u64 = null,
+    /// dx-env: the agent session; null = `default` (or the only one).
+    session: ?[]const u8 = null,
+};
+
+/// dx-env (`proc.*`, `session.*`): one row of `proc.list`.
+pub const ProcRow = struct {
+    name: []const u8,
+    kind: []const u8,
+    state: []const u8,
+    pid: i32 = 0,
+    started_ms: i64 = 0,
+    exit_code: ?i32 = null,
+    signal: ?i32 = null,
+    attached: u32 = 0,
+    restarts: u32 = 0,
+    output_bytes: u64 = 0,
+    adopted: bool = false,
+    tty: bool = false,
+};
+
+/// dx-env: what `proc.start` asks for (the server parses the wire params).
+pub const ProcStart = struct {
+    name: []const u8,
+    argv: []const []const u8,
+    env: []const []const u8 = &.{},
+    cwd: ?[]const u8 = null,
+    restart: []const u8 = "never",
+    /// A terminal (feature `pty`): its window size.
+    pty: ?struct { rows: u16, cols: u16 } = null,
+};
+
+/// dx-env: a slice of a process's output ring (`proc.attach`).
+pub const ProcChunk = struct {
+    data: []const u8,
+    next: u64,
+    from: u64,
+    done: bool = false,
+    exit_code: ?i32 = null,
+    signal: ?i32 = null,
+    /// Identity of the process record read (bind an attach to it).
+    serial: u64 = 0,
+};
+
+/// dx-env: one row of `session.list`.
+pub const SessionRow = struct {
+    session: []const u8,
+    agent: []const u8,
+    model: ?[]const u8 = null,
+    harness_session: ?[]const u8 = null,
+    turn: []const u8 = "idle",
+};
+
+pub const SessionOpen = struct {
+    session: []const u8,
+    agent: []const u8,
+    model: ?[]const u8 = null,
+    tools: ?[]const []const u8 = null,
 };
 
 /// Turn admission (card a2-admit): whether one more turn may start now.
@@ -243,7 +340,7 @@ pub const ExecHandle = struct {
     /// count rose was OOM-killed (result reason "oom").
     oom_fd: i32 = -1,
     oom_base: u64 = 0,
-    /// The exec's own child cgroup (`<instance>/exec-<seq>`, dir fd; -1 =
+    /// The exec's own child cgroup (`<instance>/x-<seq>`, dir fd; -1 =
     /// none). A storage stop writes its cgroup.kill (jf2-root2).
     cg_fd: i32 = -1,
 };
@@ -272,6 +369,21 @@ pub const EmitResult = struct {
 
 pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
 
+/// User checkpoints (card d5-fork): `checkpoint` (create, list, rm),
+/// `restore` and `fork`.
+pub const SnapshotOp = enum { create, list, rm, restore, fork };
+
+pub const SnapshotRequest = struct {
+    op: SnapshotOp,
+    /// The instance (fork: the source).
+    name: []const u8,
+    /// The checkpoint name; null = automatic (create) / current state (fork).
+    checkpoint: ?[]const u8 = null,
+    /// fork: the new instance.
+    new_name: ?[]const u8 = null,
+    caller: Caller,
+};
+
 pub const Status = struct {
     mode: []const u8,
     rung: []const u8,
@@ -298,6 +410,9 @@ pub const Status = struct {
     /// `total` are host-wide counters.
     /// Turn admission numbers (card a2-admit); null = no agent turns.
     turns: ?Turns = null,
+    /// c4-top: measured instance storage in total and host.storage.
+    storage_used: u64 = 0,
+    storage_limit: u64 = 0,
     pub const Queued = struct { name: []const u8, reason: []const u8 };
     pub const Turns = struct {
         live: u32,
@@ -402,6 +517,9 @@ pub const Backend = struct {
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
+        /// User checkpoints, restore, fork (card d5-fork); the result
+        /// object goes back as is. null = `checkpoint` is the lifecycle op.
+        snapshot: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: SnapshotRequest) Outcome(std.json.Value) = null,
         /// A light check run between ticks (storage write watch); returns
         /// the ms until it wants to run again (clamped 10..1000 by the
         /// server). Optional: null = none.
@@ -422,7 +540,35 @@ pub const Backend = struct {
         /// Each agent instance's last turn result saved by an earlier run
         /// (asked once at server start). Optional: null = none kept.
         last_results: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const SavedResult = null,
+        /// dx-env (feature `proc`): named processes of an instance. All
+        /// optional: null = the method answers unsupported.
+        proc_start: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, instance: []const u8, spec: ProcStart) Outcome([]const u8) = null,
+        proc_list: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) Outcome([]const ProcRow) = null,
+        proc_signal: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, signal: []const u8) Outcome(void) = null,
+        proc_input: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, data: []const u8, eof: bool) Outcome(usize) = null,
+        /// A terminal's window size (feature `pty`).
+        proc_resize: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, rows: u16, cols: u16) Outcome(void) = null,
+        /// Output of `proc` from byte offset `since` (at most `max`).
+        proc_read: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize, serial: u64) Outcome(ProcChunk) = null,
+        /// An attach began (up) or ended (down): bookkeeping only.
+        proc_attached: ?*const fn (ptr: *anyopaque, instance: []const u8, proc: []const u8, serial: u64, up: bool) void = null,
+        /// dx-env (feature `sessions`).
+        session_open: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, spec: SessionOpen) Outcome(void) = null,
+        session_list: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) Outcome([]const SessionRow) = null,
+        session_close: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, session: []const u8) Outcome(void) = null,
+        /// dx-limits: the live `[limits]` and the effective default turn
+        /// timeout (read per request, so a reload applies to new requests).
+        /// null = built-in defaults.
+        limits: ?*const fn (ptr: *anyopaque) LiveLimits = null,
+        /// dx-limits: finish a streamed upload's temp file in the workspace
+        /// of `name`: rename `tmp` onto `final` (commit) or remove `tmp`.
+        upload_fs: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: UploadFsOp, tmp: []const u8, final: []const u8) Outcome(u64) = null,
     };
+
+    pub fn limits(b: Backend) LiveLimits {
+        const f = b.vt.limits orelse return .{};
+        return f(b.ptr);
+    }
 
     pub fn hasSeqAllocator(b: Backend) bool {
         return b.vt.take_seq != null;

@@ -37,12 +37,12 @@ order; match them by `id`. Reusing an `id` still in flight on the connection
 | Bytes buffered across all connections (unparsed input + unsent output) | 64 MiB | input side: `busy`, connection closed; output side: slow client dropped, except one running a turn (its droppable events are dropped/coalesced, other output skipped) |
 | Unsent output per connection (checked after encoding each message) | 8 MiB | client dropped |
 | Open `await`s per connection / in total | 64 / 4096 | `limit_reached` / `busy` |
-| Running `exec`s per connection | 16 | `limit_reached` |
-| Connections | 128, checked before anything is allocated for the new one | `busy` (id 0), connection closed |
+| Running `exec`s per connection | 16, or what the connection asked in `hello.limits.max_execs` up to `[limits] max_execs_per_connection` | `limit_reached` |
+| Connections | `[limits] max_connections` (default 4096), checked before anything is allocated for the new one | `busy` (id 0), connection closed |
 | Accepts per loop turn | 32 (the rest are accepted on the next turn) | - |
 | `hello` after connecting | 5 s | `timeout` (id 0), connection closed |
 | JSON nesting depth of a request line | 32 levels | `bad_params`, line not parsed |
-| Idle connection (no input, no open `await`/`exec`) | 60 s | `timeout` (id 0), connection closed |
+| Idle connection (no input, no open `await`/`exec`) | `[limits] idle_connection` (default 60 s) | `timeout` (id 0), connection closed |
 
 Parameter types are strict: each method type-checks only the fields it reads,
 a field with the wrong type or a negative number is `bad_params` (never a
@@ -56,6 +56,31 @@ What stays synchronous on the daemon's single loop: workspace `read`/`write`
 so a FIFO or device can never block it), journal appends, checkpoint files,
 cgroup file writes and config reloads. These are small local file operations;
 a slow disk slows every client while one runs.
+
+### Negotiated limits and features (v0.3, card dx-limits)
+
+Every limit in `[limits]` (pelican.toml, see INSTALL) is an operator
+**ceiling**. `hello` takes two optional params and the reply carries the
+effective values; a v0.2 client that sends neither gets exactly the v0.2
+behaviour:
+
+```
+> {"v":1,"id":1,"method":"hello","params":{"version":1,"features":["uploads","durable"],"limits":{"max_execs":64,"turn_timeout_ms":3600000,"on_disconnect":"detach"}}}
+< {"v":1,"id":1,"result":{"server":"pelican 0.3.0","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216,
+   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles"],
+   "limits":{"max_execs":24,"max_execs_ceiling":24,"max_prompt":126976,"max_prompt_upload":8388608,"max_raw_write":16777216,
+             "max_upload":4294967296,"max_uploads":8,"upload_resume_ms":600000,"turn_timeout_ms":3600000,
+             "max_turn_timeout_ms":21600000,"on_disconnect":"detach","proc_ring":1048576,"max_durable_procs":32,"auto_wake":false}}}
+```
+
+- Asks (`limits.max_execs`, `turn_timeout_ms`, `on_disconnect`) are
+  per connection; each numeric ask becomes `min(asked, ceiling)`; omitted =
+  the v0.2 value (16 execs, the configured turn timeout).
+  `max_raw` follows `limits.max_raw_write`.
+- `features` lists what the daemon implements; clients must check it before
+  sending a new method or field (an older daemon ignores unknown fields).
+  `status` repeats `features` and shows the ceilings under `limits`.
+- A lowered ceiling (config reload) applies to the next request at once.
 
 ## Authorization
 
@@ -90,8 +115,9 @@ Per request:
   Other admitted peers get `permission_denied`.
 - Instances are owned by the uid that spawned them. Admins may act on any
   instance; any other peer gets `permission_denied` for an instance it does
-  not own (`exec`, `read`, `write`, `checkpoint`, `hibernate`, `resume`,
-  `destroy`, `status <id>`). `list` shows a non-admin only its own instances.
+  not own (`exec`, `read`, `write`, `checkpoint`, `restore`, `fork`,
+  `hibernate`, `resume`, `destroy`, `status <id>`). A `fork`'s new instance
+  belongs to the peer that asked for it. `list` shows a non-admin only its own instances.
 - `emit`: the server assigns the event `source`; a client-supplied `source`
   is ignored. Events from a socket peer get `source: "uid:<n>"`, the peer's
   uid from `SO_PEERCRED` (`src/daemon/server.zig`). Every event the daemon
@@ -168,9 +194,15 @@ exactly one final response. Events and chunks for that request come before it.
 gets `handshake_required`.
 
 ```
-> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.2.0-alpha.1"}}
-< {"v":1,"id":1,"result":{"server":"pelican 0.2.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
+> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.3.0-alpha.1"}}
+< {"v":1,"id":1,"result":{"server":"pelican 0.3.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
 ```
+
+A v0.3 daemon adds `features` to the reply: the names of the optional
+method families it implements (ADR 0002 "protocol negotiation"). Card dx-env
+adds `proc` (named processes) and `sessions` (agent sessions). A client checks
+`features` before sending a new method or field; a v0.2 daemon has no
+`features` and ignores fields it does not read. v0.2 clients ignore the field.
 
 There are two kinds of version mismatch, and in both the daemon answers and
 then closes the connection:
@@ -230,7 +262,7 @@ Sizes are in bytes and durations in milliseconds.
 
 ```
 > {"v":1,"id":3,"method":"status"}
-< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.2.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
+< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.3.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
    "mode":"root","rung":"full","budget":6442450944,"used":73400320,"active":1,"total":3,"data_dir":"/var/lib/pelican",
    "degraded":["store: journal unavailable (not implemented); events are not durable"],
    "launch":{"ok":true}}}
@@ -251,6 +283,57 @@ not on the wording of `degraded`.
 %, null = unknown) and `gate` (`open` or why turns wait). The same numbers
 appear as `turns: ...` lines in `details`.
 
+### metrics
+
+Compact numbers for `pelican top` and `pelican metrics` (card c4-top). Any
+admitted peer may call it; rows are filtered like `list` (a non-admin gets
+only instances it owns, `hidden` counts the rest), while `host` and
+`counters` are host-wide, unless `[metrics] host_totals_for_owners = false`
+and the peer is not an admin: then `scoped` is true, `host` keeps only
+uptime, restarts, K and the peer's own live/queued turns and instance
+count, `counters` keeps only the peer's own gateway totals, and `hidden` is
+0. Optional param `rows` (bool, default true): false drops the rows (header
+numbers only). The backend side is collected at most once a second and
+shared by every caller in that window.
+
+```
+> {"v":1,"id":5,"method":"metrics"}
+< {"v":1,"id":5,"result":{"now_ms":1764427000000,
+   "host":{"mem_total":8326909952,"mem_available":3516227584,"swap_total":8589930496,"swap_used":3410550784,
+           "budget":6442450944,"used":1032192,"psi_cpu":45.7,"psi_mem":1.9,"psi_io":25.5,
+           "live_turns":1,"turn_limit":19,"queued_turns":0,"wait_p50_ms":0,"wait_p95_ms":0,
+           "storage_used":0,"storage_limit":64424509440,"instances":2,"uptime_ms":2183,"restarts":0},
+   "counters":{"turns":[[1,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0]],"wait_buckets":[1,0,0,0,0,0,0,0,0,0,0,0],
+               "wait_sum_ms":0,"wait_count":1,"tokens":[5321,0,0],"requests":[2,0,0]},
+   "cols":["name","owner","kind","state","mem","mem_max","cpu_usec","storage","storage_max","tokens_today","tokens_in","tokens_out","requests","last_turn_ms"],
+   "rows":[["ia",0,"claude","turn",1048576,201326592,151000,0,67108864,5321,5000,321,2,1764426999000]],
+   "hidden":0,"per_instance":true,"states":[0,1,0,0,0,0,0,0,1,0],"tokens_today":5321,"scoped":false}}
+```
+
+- `host`: `/proc/meminfo` (bytes), the pool (`budget` = `host.memory`,
+  `used` = the pelican cgroup's `memory.current`), host-wide PSI some avg10
+  (%, `null` = unknown), turns live / K / queued, queue wait p50/p95 (ms,
+  over the last 1024 starts and the turns still waiting), measured instance
+  storage and `host.storage`, uptime and daemon restarts.
+- `counters.turns[kind][result]`: kind order `claude, codex, other`; result
+  order `ok, failed, error, timeout, cancelled`. `wait_buckets`: turns per
+  queue-wait bucket with upper bounds 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120,
+  300, 600 s and +Inf (not cumulative). `tokens` / `requests`: gateway
+  totals per kind, destroyed instances included.
+- `rows`: arrays in `cols` order (about 120 bytes each, so 1500 instances
+  fit one line). `state`: `running turn queued parked reclaimed hibernated
+  evicted frozen-storage idle failed`. `cpu_usec` is the instance cgroup's
+  cumulative `usage_usec` (CPU % comes from two samples). A newer daemon may
+  append columns; clients ignore extra ones.
+- `states`: instances per state in the order above, and `tokens_today`:
+  gateway tokens today, both over every instance the totals cover (all, or
+  the caller's own when `scoped`), so counts need no rows. Absent from an
+  older daemon: count the rows.
+
+The Prometheus text (`pelican metrics`, `[metrics] listen`) is rendered from
+the same snapshot (`src/protocol/metrics.zig`); docs/INSTALL.md lists the
+families.
+
 ### list
 
 ```
@@ -260,6 +343,16 @@ appear as `turns: ...` lines in `details`.
 
 States: `created active idle awaiting evicted destroyed`. `last_active_ms` is
 wall-clock milliseconds since the epoch, and 0 means never active.
+
+When the instance's last run was killed by the kernel OOM killer (its
+cgroup's `memory.events` oom_kill rose), the row has `last_exit: "oom"` until
+the next start, also after a daemon restart; a program instance's row then
+also has `last_result`: `{"ok":false,"code":"oom","message":"out of memory:
+killed by the kernel OOM killer (signal 9) at its memory_max 64 MiB",
+"ended_ms":...}` (the signal part only when the daemon saw the exit). `pelican
+list` shows such an `idle` instance as `oom-killed`, and `pelican status
+<name>` prints `last exit: failed (oom), ...: <message>`. The
+`<name>.failed` event for that end carries the same `message`.
 
 Each row also carries the storage quota: `storage_used` (bytes, last
 measurement), `storage_max` (bytes, 0 = unlimited), `storage_mode` (`soft`
@@ -282,15 +375,29 @@ non-empty `write` of a stopped instance fail with `limit_reached`; so do
 | --- | --- | --- |
 | `name` | string | required, `[a-z0-9-]{1,63}` |
 | `image` | string | optional image name |
-| `memory_max` | int | bytes; default `instance.memory_default`, must lie within `instance.memory_min`..`memory_max` |
-| `cpu_weight` | int | 1..10000 |
+| `memory_max` | int | bytes; default `instance.memory_default` (or the profile's `memory_max`), must lie within `instance.memory_min`..`memory_max` (with a profile: its `memory_min`..`memory_max`, clamped to those) |
+| `cpu_weight` | int | 1..10000; overrides the profile's |
+| `profile` | string | optional (feature `profiles`, dx-profiles): a `[profiles.<name>]` of the daemon's config; default `instance.profile` ("" = none, the v0.2 `[instance]` values). Unknown: `bad_params`. A profile whose `memory_min` can never fit the governor's pool, or a `hibernate = false` profile whose floor plus the other non-evictable instances' floors exceeds the pool: `limit_reached` |
 | `argv` | string[] | optional; when given, the instance is launched and its state becomes `active` |
-| `agent` | string | optional, `claude` or `codex`: a per-turn agent instance (see `turn`); refused together with `argv` |
+| `agent` | string | optional, an adapter name: `claude`, `codex` or an `[agents.<name>]` table of the daemon's config (dx-harness); a per-turn agent instance (see `turn`); refused together with `argv`; an unknown name is `bad_params` naming the configured adapters |
 | `model` | string | with `agent`: the model passed to the CLI (default: the CLI's own) |
 | `tools` | string[] | with `agent`: claude `--allowedTools` (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`; codex ignores it) |
+| `mcp` | string[] | with `agent` (d5-mcp): MCP servers, each `<name>=<spec>`; spec = a command line (stdio, split on whitespace), an `http(s)://` URL (remote streamable HTTP), or a JSON object `{"command","args","env"}` / `{"url","headers"}`. Name `[A-Za-z0-9_-]{1,64}`, at most 32 |
+| `hooks` | string | with `agent`: hooks JSON in the Claude Code schema, bare (`{"PostToolUse":[...]}`) or `{"hooks":{...}}`; at most 16 KiB |
+| `settings` | string | with `agent`: a settings fragment, a JSON object merged into claude's `settings.json` / rendered into codex's `config.toml`; security keys are refused (`bad_params`, the message names the key); at most 16 KiB |
 
-`agent`, `model` and `tools` are recorded in the instance's `agent.json`
-(daemon-owned, next to its workspace) before the reply.
+With a profile, the resolved values (memory_min/max, storage_max, cpu_weight,
+cpu_max, pids_max, swap_max, hibernate, lifecycle, network) are recorded in
+the instance's `profile` file before the reply and are its limits from then on:
+a daemon restart or re-adopt keeps them; `config reload` re-resolves them
+against the new config and applies what changed live (see INSTALL "Resource
+profiles"). `list` / `status` rows carry `"profile":"<name>"` (absent = none).
+
+`agent`, `model`, `tools`, `mcp` (parsed), `hooks` (normalized) and
+`settings` are recorded in the instance's `agent.json` (daemon-owned, next
+to its workspace) before the reply; the whole record is capped at 60 KiB.
+`pelican spawn --instructions FILE` is client sugar: after the spawn it sends
+a `write` of the file to `CLAUDE.md` (claude) or `AGENTS.md` (codex).
 
 ```
 > {"v":1,"id":5,"method":"spawn","params":{"name":"web","memory_max":268435456,"argv":["sleep","600"]}}
@@ -338,8 +445,10 @@ workspace. Between turns the instance runs no process.
 | Param | Type | Notes |
 | --- | --- | --- |
 | `instance` | string | required (`name` is accepted too) |
-| `prompt` | string | required, 1 byte .. 124 KiB (126976 bytes: one argv element, under the kernel's 128 KiB MAX_ARG_STRLEN), no NUL |
-| `timeout_s` | int | optional; default config `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
+| `prompt` | string | required unless `prompt_upload`; 1 byte .. `limits.max_prompt` (default 124 KiB = 126976 bytes: one argv element, under the kernel's 128 KiB MAX_ARG_STRLEN), no NUL |
+| `prompt_upload` | string | instead of `prompt`: a committed prompt upload (see `upload.*`), up to `limits.max_prompt_upload`; claude and codex get it on stdin, an `[agents.<name>]` adapter per its `prompt` mode (an argv adapter takes at most 124 KiB: `too_large`) |
+| `wake` | bool | optional; resume a hibernated instance first (see Auto-wake) |
+| `timeout_s` | int | optional, at most `limits.max_turn_timeout` (6 h; more is `bad_params`); default the connection's `hello.limits.turn_timeout_ms`, else `limits.turn_timeout` / `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
 | `detach` | bool | optional (card a2-admit). The reply comes at once: `{"instance","detached":true,"state":"queued"\|"running","position"?}`; the turn runs on with no client (events still reach `await`s) |
 
 Admission (card a2-admit): only K turns run at once on the host
@@ -426,10 +535,20 @@ and `agent`:
 | `text` | `text` (a whole assistant message; after claude's deltas it repeats them) |
 | `tool_use` | `id`, `name`, `input`: always a JSON object. Claude: the tool's input (a non-object is wrapped as `{"value":...}`). Codex: `{"command":"..."}` for a shell command, else the whole item. Over 64 KiB: `{"pelican_truncated":"<first 64 KiB>"}` |
 | `tool_result` | `id`, `output`, `is_error` |
-| `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` and `max_tokens_per_day` (when set) |
+| `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` (the instance's, all sessions), `session_day_tokens` (this session's) and `max_tokens_per_day` (when set) |
 | `result` | `ok`, `message` (the CLI's end of turn: claude's final text; codex prints none, so its last agent message is used). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)` |
+| `progress` | `data` (any JSON, at most 64 KiB serialised): a pelican-jsonl harness's `progress` line (dx-harness; never sent by claude or codex) |
 | `notice` | `message` (retries, codex errors, dropped over-long lines, a stored session dropped or a lost one retried fresh, the instance resumed for this turn, events dropped for a slow client: then also `dropped`) |
 | `error` | `reason`, `message` (the turn failed; sent before the error reply) |
+
+`agent` is the adapter name (identical to the v0.2 kind for claude and
+codex). A custom adapter's harness prints pelican-jsonl v1 (one JSON object
+per line with field `t`: `hello` (`pelican: 1`), `session` (`id`), `text`
+(`text`, `delta?`), `tool_use` (`id`, `name`, `input`), `tool_result` (`id`,
+`output`, `is_error?`), `usage`, `notice` (`message`), `progress` (`data`),
+`result` (`ok`, `message?`); see ADR 0002 §2) or plain text (each line is a
+`text_delta`; with `result = "exit-code"` the turn's `result` is `ok` when
+the process exits 0 and its `message` is the last 64 KiB of stdout).
 
 Strings are cut at 64 KiB and the instance's gateway placeholder token is
 replaced by `[REDACTED]` (the real key never reaches the instance). The CLI's stdout is parsed line by line with a 256 KiB line
@@ -499,6 +618,74 @@ once with a fresh session (`notice`), the reply being the retry's. During a
 turn the gateway usage is saved to `agent.json` every 5 s, so a daemon crash
 cannot refund the day's token budget. Hibernate and resume keep the session. `pelican turn` exits 0 when `ok`, 1 otherwise, 124 on a
 timeout.
+
+### upload.begin, upload.data, upload.raw, upload.commit, upload.abort (feature `uploads`)
+
+Streamed uploads: a prompt larger than `limits.max_prompt` (124 KiB: one
+argv element) or a workspace file larger than one `write`.
+
+| method | params | reply |
+| --- | --- | --- |
+| `upload.begin` | `purpose` (`"prompt"` or `"file"`), `size` (total bytes); file: `instance`, `path` (workspace-relative) | `{upload, offset: 0, size, purpose}` |
+| `upload.begin` (resume) | `resume`: an upload id of yours | `{upload, offset, size, purpose}`: continue at `offset` |
+| `upload.data` | `upload`, `data` (base64, ≤ `max_data`), `offset?` | `{upload, offset}` (bytes received so far) |
+| `upload.raw` | `upload`, `raw_len` (≤ `limits.max_raw_write`), `offset?`; then `raw_len` raw bytes | `{upload, offset}` |
+| `upload.commit` | `upload` (all `size` bytes received) | file: `{upload, size, instance, path}`; prompt: `{upload, size}` |
+| `upload.abort` | `upload` | `{upload, aborted: true}` |
+
+- A chunk's `offset`, when given, must equal the daemon's offset
+  (`bad_params` "chunk offset N does not follow: the daemon has M bytes"):
+  a client that lost a reply resends from the daemon's offset.
+- File chunks go to `<dir of path>/.pelican-upload-<n>.part` as they arrive,
+  each through the same path checks and storage quota as `write`: a chunk
+  that would pass the instance's storage limit ends the upload
+  (`limit_reached`, "upload uN stopped and removed", temp file removed).
+  `upload.commit` renames the temp file onto `path` (replacing a file there).
+- A prompt upload is held in daemon memory (≤ `limits.max_prompt_upload`,
+  counted with queued turns against `limits.max_queued_prompts`), then used
+  once by `turn {"instance": .., "prompt_upload": "<id>"}` instead of
+  `prompt`. The daemon gives such a prompt to claude or codex on stdin (to an adapter by its `prompt` mode).
+- A disconnect parks the connection's uploads (an `upload.raw` body cut
+  short is discarded; the offset stays at the last whole chunk). The same
+  user resumes from any connection with `upload.begin {resume}` within
+  `limits.upload_resume` (default 10 min); after that the temp file is
+  removed. At most `limits.max_uploads` uploads are open per connection;
+  `size` is at most `limits.max_upload` (file) / `max_prompt_upload` (prompt).
+
+### exec detach and proc.attach (feature `durable`)
+
+`exec` takes three more optional params: `detach` (bool), `proc` (a name,
+`[A-Za-z0-9._-]{1,64}`, not starting with `-` or `.`), `wake` (bool, below).
+
+- `exec {"detach": true, "proc": "build"}` answers at once with
+  `{"instance", "proc", "state": "running"}`; the process runs on, its output
+  kept in a ring of `limits.proc_ring` bytes (oldest output dropped first).
+  Without `proc` the name is `p<n>`. A running name is `exists`. At most
+  `limits.max_durable_procs` per instance (an ended one is dropped first to
+  make room, else `limit_reached`).
+- An attached `exec` with `proc` is durable too: if its client disconnects it
+  keeps running instead of being killed. With `on_disconnect = "detach"`
+  (config or hello ask) every plain exec of the connection survives a
+  disconnect, but only one started with `proc` can be found again.
+- `proc.attach {"instance", "proc", "since"?}` (streamed): replays the ring from
+  byte offset `since` (default 0; clamped to the oldest byte kept) as
+  `stdout`/`stderr` chunks, then streams live output, and ends with
+  `{"exit_code", "signal"?}` like `exec`. Attaching from another connection
+  takes the process over: the previous attach ends with
+  `{"detached": true, "offset"}`. A process that ended is kept for 10 minutes
+  for one last attach, which gets the rest of the ring and
+  `{"exit_code", "offset", "proc"}`; then it is gone (`not_found`).
+- Only the owner (or an admin) may attach. Durable processes are not kept
+  across a daemon restart. This is an adapter over the exec path until the
+  process table of ADR 0002 §1 (`proc.*`) lands; the wire contract stays.
+
+### Auto-wake (feature `wake`)
+
+`turn` and `exec` take `wake` (bool). With `wake: true`, or
+`[limits] auto_wake = true` and no `wake: false`, a hibernated instance is
+resumed before the request runs (as `pelican resume` would; a failed resume
+is the request's error). Default: v0.2 behaviour (an explicitly hibernated
+instance stays so until `resume`).
 
 ### read
 
@@ -611,6 +798,80 @@ after a restart: exit 0 if `ok`, else 1. With no last result known it
 exits 3. A `--timeout` that runs out before the result exits 124, even
 after events were shown.
 
+### Instance environment: proc.* and session.* (features `proc`, `pty`, `sessions`; card dx-env)
+
+An instance is an environment; processes inside it are named (ADR 0002 §1).
+Every process joins the instance's namespaces: its program, or for an
+instance without one (an agent instance) a small namespace anchor
+(`pelican __anchor`, pid 1 of the instance's pid namespace, cgroup leaf
+`init`) that the first process starts and that exits as soon as nothing else
+runs in the instance. A per-turn agent instance with nothing else running
+therefore holds 0 processes between turns. Each process lives in its own
+cgroup leaf of the instance group: `p-<name>` (named processes), `x-<seq>`
+(execs), `t-<session>-<seq>` (turns), `init` (the anchor).
+
+| method | params | result |
+|---|---|---|
+| `proc.start` | `instance`, `name` (`[a-z0-9-]{1,32}`; not `main`, `init`, `x-*`, `t-*`, `a-*`), `argv`, `env?` (`["K=V"]`), `cwd?` (relative to /workspace), `restart?` (`never` \| `on-failure` \| `always`), `pty?` (`{rows, cols}`, 1..1000: a terminal; never restarted) | `{instance, proc, state:"running"}` |
+| `proc.list` | `instance` | `{procs:[{name, kind, state, pid?, started_ms?, exit_code?, signal?, attached, restarts, output_bytes, adopted?, tty?}]}`; the program (`main`) or anchor (`init`) first |
+| `proc.resize` | `instance`, `proc`, `rows`, `cols` (1..1000) | `{}`; a terminal only |
+| `proc.attach` (streamed) | `instance`, `proc`, `since?` (byte offset in the output ring) | `chunk`s (`stdout`; stdout and stderr interleaved), then `{exit_code, signal?, offset}` once the process exited and its output went out. Closing the connection detaches; the process runs on. A durable exec of that name (feature `durable`) is attached first. The attach is bound to the process it found: ownership is checked again on every output pump (`permission_denied` ends it), a process re-created under the same name is never streamed to it (`not_found` ends it), and destroying or hibernating the instance ends it with `{ended: "destroyed"\|"hibernated", offset}`. |
+| `proc.input` | `instance`, `proc`, `data` (base64, ≤ `max_data`), `eof?` | `{written}` (what the pipe or pty took now; `eof` on a terminal sends ^D) |
+| `proc.signal` | `instance`, `proc`, `signal` (`TERM`, `KILL`, `INT`, `HUP`, `STOP`, `CONT`) | `{}`; `KILL` takes the process's whole leaf; `TERM`/`KILL` cancel a restart |
+| `session.open` | `instance`, `session` (`[a-z0-9-]{1,32}`), `agent`, `model?`, `tools?` | `{instance, session}` |
+| `session.list` | `instance` | `{sessions:[{session, agent, model?, harness_session?, turn}]}` |
+| `session.close` | `instance`, `session` | `{}` (busy while a turn runs in it) |
+| `turn` | + `session?` (default `default`, or the instance's only session) | as before |
+
+```
+> {"v":1,"id":20,"method":"proc.start","params":{"instance":"helper","name":"web","argv":["python3","-m","http.server","8000"]}}
+< {"v":1,"id":20,"result":{"instance":"helper","proc":"web","state":"running"}}
+> {"v":1,"id":21,"method":"proc.attach","params":{"instance":"helper","proc":"web","since":0}}
+< {"v":1,"id":21,"chunk":{"stream":"stdout","data":"U2VydmluZyBIVFRQ..."}}
+```
+
+- Output goes to a 1 MiB ring per process; `attach` replays from `since`
+  (clamped to the oldest byte kept). At most 32 named processes per
+  instance (exited ones are kept for `list` until the slot is needed).
+- `exec` keeps its v0.2 contract and is now also allowed on agent instances
+  (it starts the anchor). A turn on an instance whose anchor or program runs
+  joins it (shared filesystem view, loopback and pid space); without one it
+  runs in its own sandbox as in v0.2.
+- A service's stdout and stderr go to `instances/<n>/procs/<name>.out`
+  (restarted at 2 MiB; the ring keeps the tail), not a pipe: it survives a
+  daemon restart. Each service has a launch record `procs/<name>.json`.
+- Daemon restart (crash, upgrade, `kill -9`): an agent instance's anchor and
+  services are re-adopted when the instance's launch record verifies (root:
+  every process runs as its recorded host uid/gid) and each service's own
+  record names the pid in its leaf (pinned by pidfd); a re-adopted service is
+  listed (`adopted: true`), signalled and attached (its output file is
+  replayed), but its stdin is gone, its exit status is unknown and it is not
+  restarted. Terminals and services without a record are killed, as is a
+  turn or exec the old daemon left (recorded as a failed turn). Until the
+  re-adopted services end, new processes (`proc.start`, `exec`) are refused
+  (their anchor cannot be joined: hibernate and resume for a fresh one) and
+  a turn runs in its own sandbox beside them (a notice says so). A clean
+  `pelican daemon stop` hibernates every instance, as before.
+- Terminals: the daemon opens a pty pair (host `/dev/ptmx`, the slave by
+  `TIOCGPTPEER`); the slave is the process's stdio and controlling tty
+  (`TERM=xterm-256color`). Inside a full-rung rootfs the slave has no
+  `/dev/pts` path (`tty` says "not a tty"; `isatty` is true).
+  `pelican term <inst> [proc] [-- cmd]` attaches the local terminal in raw
+  mode (window size followed, Ctrl-] detaches).
+- A parked instance is woken before a process starts in it.
+- `list`/`status` rows carry `procs` (live named processes), `sessions`
+  and `anchor` (bool) when nonzero.
+- `spawn` may carry `agent` and `argv` together (argv is the program, the
+  agent its first session) and `session` (that session's name, default
+  `default`).
+- Checkpoints keep every session (`sessions.json`; `agent.json` holds the
+  primary one for older daemons); restore puts each session's config and
+  harness session back (usage counters stay); fork copies every session,
+  each resuming as a fork.
+- Not yet in this daemon: concurrent turns in different sessions of one
+  instance (one turn at a time per instance, as in v0.2), per-process
+  `limits`, `durable`/`log`. See ADR 0002 §1.
+
 ### checkpoint, hibernate, resume, destroy
 
 ```
@@ -618,10 +879,73 @@ after events were shown.
 < {"v":1,"id":12,"result":{"name":"web","state":"evicted"}}
 ```
 
-- `checkpoint` saves the session and leaves the instance running.
+- `checkpoint` saves the session and leaves the instance running; it also
+  takes a named user checkpoint (below).
 - `hibernate` checkpoints, stops the processes, evicts, and sets the state to `evicted`.
 - `resume` restores the checkpoint, relaunches, and sets the state to `active`.
 - `destroy` kills, removes the cgroup, purges the files, and unregisters.
+
+### checkpoint (create, list, rm), restore, fork
+
+User checkpoints (card d5-fork): a named copy of an instance's writable
+state (overlay upper, workspace, agent home with the CLI session files, and
+agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
+
+```
+> {"v":1,"id":20,"method":"checkpoint","params":{"name":"helper","checkpoint":"before"}}
+< {"v":1,"id":20,"result":{"name":"helper","checkpoint":"before","created_ms":1796085996938,"bytes":61440,"entries":14,"reflinked":0,"copied":9,"session":"5d0c...","agent":"claude","state":"checkpointed before (generation 4)"}}
+> {"v":1,"id":21,"method":"checkpoint","params":{"name":"helper","op":"list"}}
+< {"v":1,"id":21,"result":{"name":"helper","checkpoints":[{"name":"helper","checkpoint":"before",...}],"bytes":61440}}
+> {"v":1,"id":22,"method":"checkpoint","params":{"name":"helper","op":"rm","checkpoint":"before"}}
+< {"v":1,"id":22,"result":{"name":"helper","checkpoint":"before","bytes":61440,"state":"removed"}}
+> {"v":1,"id":23,"method":"restore","params":{"name":"helper","checkpoint":"before"}}
+< {"v":1,"id":23,"result":{"name":"helper","checkpoint":"before","state":"active","session":"5d0c..."}}
+> {"v":1,"id":24,"method":"fork","params":{"name":"helper","new":"helper2","checkpoint":"before"}}
+< {"v":1,"id":24,"result":{"name":"helper2","from":"helper","checkpoint":"before","state":"created","bytes":61440,"uid":100007,"session_fork":"claude --resume --fork-session"}}
+```
+
+- `checkpoint` params: `name`, optional `checkpoint` (1..64 of
+  `A-Za-z0-9._-`, not starting with `.` or `-`; default `c<N>`), optional
+  `op`: `create` (default), `list`, `rm` (`rm` needs `checkpoint`). A
+  checkpoint is taken only between turns (`busy` while a turn runs); a
+  running program is frozen (`cgroup.freeze`) for the copy only and thawed
+  right after (`frozen_ms` in the result says how long). Files are
+  reflinked (FICLONE) where the filesystem allows, else copied; credential
+  files of the agent home are left out, only `user.*` and
+  `trusted.overlay.*` xattrs are copied. With no `checkpoint`, past `c999999999`
+  the create is refused (`limit_reached`): give a name.
+  `bytes` counts the allocated blocks of the copied trees. Refused with
+  `limit_reached` when the instance's live usage + its checkpoints + the new
+  one would pass `instance.storage_max`, when all instances + all
+  checkpoints would pass `host.storage` (checked again after the copy with
+  its real size), past min(1,000,000, `instance.inodes_max`) entries, or
+  past 32 checkpoints per instance; `exists` for a name already taken. The create also writes the
+  store checkpoint `checkpoint` always wrote.
+- `restore` params: `name`, `checkpoint`. Stops the instance (a running turn
+  is killed), copies the checkpoint into a stage beside the live trees and
+  swaps upper, workspace and agent home in by rename (a failed copy changes
+  nothing; a crash mid-swap is finished at the next daemon start; the live
+  credential files are kept),
+  puts the checkpoint's session back in agent.json (gateway usage counters
+  stay), and resumes the instance if it was running. `state` is the state
+  after it.
+- `fork` params: `name` (source), `new`, optional `checkpoint` (default: the
+  current state; `busy` while a turn runs). Creates `new` with the source's
+  image, limits and agent config, owned by the caller, and copies the state
+  into it. Root, full rung: `new` gets its own pool uid (`uid`) and copied
+  files owned by the source's uid/gid are handed to it. Its gateway token is
+  its own (minted by its first turn). An agent's first turn resumes the
+  copied session as a fork: `claude --resume <id> --fork-session` or `codex
+  exec fork <id>`, so it gets a new session id with the old history
+  (`session_fork` names the form). Setuid/setgid bits are cleared and no
+  credential file is copied. Instances with a program are refused
+  (`unsupported`) in this build.
+- Events (daemon only, to the instance's owner and admins):
+  `instance.checkpointed` `{instance, checkpoint, bytes}`,
+  `instance.restored` `{instance, checkpoint}`, `instance.forked`
+  `{instance, from, checkpoint?}`.
+- `list` rows carry `checkpoints` and `checkpoint_bytes` when an instance has
+  any; `status` details have a `checkpoints: N (bytes)` line.
 
 ### config.reload
 

@@ -106,6 +106,8 @@ pub const admit = @import("admit.zig");
 /// fair share (6a, jf2-mem): a tool that allocates in one go (120 MiB in
 /// the judge's scenario) needs room between two governor ticks.
 pub const live_grow_min: u64 = 64 * MiB;
+/// Park ladder policy (c4-park): freeze, reclaim to swap, prefetch on wake.
+pub const park = @import("park.zig");
 pub const Policy = policy.Policy;
 
 const MiB: u64 = 1 << 20;
@@ -160,6 +162,10 @@ pub const Settings = struct {
     /// Freeze idle instances (Suspend level). Off in v0.1.
     suspend_enabled: bool = false,
     suspend_after_ms: u64 = 5_000,
+    /// [governor] park ladder on: a frozen (parked) instance is kept alive
+    /// in place of idle_timeout hibernation; it is still a pressure
+    /// victim, after unparked idle ones (fair-share tiers).
+    park_enabled: bool = false,
     /// Per instance: no limit decrease within this long of the last change,
     /// and no pressure/slot eviction within this long of admission.
     cooldown_ms: u64 = 10_000,
@@ -269,6 +275,18 @@ pub const Instance = struct {
     /// oldest first when the pool is short (jf2-mem).
     live_since_ms: ?i64 = null,
     psi: Pressure = .{},
+    /// The park ladder reclaimed, prefetched or woke this instance within
+    /// its grace window (daemon park.zig: activity_grace_ms). Global memory
+    /// PSI then reflects park's own swap traffic (memory.reclaim stalls the
+    /// writer; the read-back stalls on swap-in), not demand: a PSI-only
+    /// pressure round never evicts it. Real overcommit (used above the high
+    /// watermark, guarantees above the pool) still does.
+    park_grace: bool = false,
+    /// dx-profiles `hibernate = false`: never a victim (idle, slot,
+    /// pressure, budget, preemption, shrink). It still counts against the
+    /// budget; the daemon refuses a spawn whose pinned floors exceed the
+    /// pool. An OOM kill (already dead) is still accounted.
+    pinned: bool = false,
 
     pub fn used(self: *const Instance) u64 {
         return self.memory_committed orelse self.memory_current;
@@ -450,6 +468,13 @@ pub const Plan = struct {
     overhead: u64 = 0,
     live_room: u64 = 0,
     live_short: u128 = 0,
+    /// Inputs of the pressure decision (logged with each eviction): global
+    /// memory PSI avg10 and the high watermark in bytes.
+    psi_full_avg10: f32 = 0,
+    psi_some_avg10: f32 = 0,
+    high_watermark: u128 = 0,
+    /// Instances a PSI-only pressure round left alone (park_grace).
+    park_grace_skipped: u32 = 0,
 
     pub fn decisionCount(self: Plan) usize {
         return self.limits.len + self.admit.len + self.queue.len + self.reject.len + self.evict.len + self.freeze.len;
@@ -872,7 +897,7 @@ const Victims = struct {
     fn build(arena: std.mem.Allocator, src: []const *Work, max_prio: ?i32) Error!Victims {
         var n: usize = 0;
         for (src) |w| {
-            if (!w.live() or w.protected) continue;
+            if (!w.live() or w.inst.pinned or w.protected) continue;
             if (max_prio) |mp| if (@as(i32, w.inst.priority) > mp) continue;
             n += 1;
         }
@@ -883,7 +908,7 @@ const Victims = struct {
         pm[0] = 0;
         var k: usize = 0;
         for (src) |w| {
-            if (!w.live() or w.protected) continue;
+            if (!w.live() or w.inst.pinned or w.protected) continue;
             if (max_prio) |mp| if (@as(i32, w.inst.priority) > mp) continue;
             list[k] = w;
             pc[k + 1] = pc[k] + w.inst.used();
@@ -1033,7 +1058,8 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
 
     // 1. Idle detection.
     if (s.hibernation) for (works.items) |*w| {
-        if (!w.live() or w.protected or w.inst.state == .running) continue;
+        if (!w.live() or w.inst.pinned or w.protected or w.inst.state == .running) continue;
+        if (s.park_enabled and w.inst.state == .frozen) continue;
         if (w.inst.isAwaiting()) {
             if (s.hibernate_on_await) try ev.f(w, .awaiting);
         } else if (elapsed(w.inst.last_active_ms, now) >= s.idle_timeout_ms) {
@@ -1060,12 +1086,12 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         while (pass < 2 and proj.active > bud.max_active) : (pass += 1) {
             for (passive.items) |w| {
                 if (proj.active <= bud.max_active) break;
-                if (!w.live() or (pass == 0 and w.protected)) continue;
+                if (!w.live() or w.inst.pinned or (pass == 0 and w.protected)) continue;
                 try ev.f(w, .slot);
             }
             if (s.preemption) for (running.items) |w| {
                 if (proj.active <= bud.max_active) break;
-                if (!w.live() or (pass == 0 and w.protected)) continue;
+                if (!w.live() or w.inst.pinned or (pass == 0 and w.protected)) continue;
                 try ev.f(w, .slot);
             };
         }
@@ -1075,23 +1101,35 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     // 2. Pressure / budget. Pressure preempts only on behalf of a
     // higher-priority running exec.
     const beneficiary = top_running;
+    var park_grace_skipped: u32 = 0;
     {
         // Unknown (NaN) pressure is treated as a spike: conservative.
         const psi_spike = !(snap.psi.full_avg10 < s.evict_psi_full);
         var target: u128 = low_b;
         if (psi_spike and proj.used <= low_b) target = proj.used -| 1; // shed one
+        // Only PSI says "pressure" (no watermark or guarantee overrun): an
+        // instance park is reclaiming or waking is no victim (park_grace).
+        const psi_only = psi_spike and !(proj.used > high_b) and !(proj.guaranteed > spool);
         if (proj.used > high_b or psi_spike or proj.guaranteed > spool) {
             // Pass 0 honours cooldown protection; pass 1 only for hard limits.
             var pass: u8 = 0;
             while (pass < 2) : (pass += 1) {
                 for (passive.items) |w| {
                     if (!(proj.used > target or proj.guaranteed > spool)) break;
-                    if (!w.live() or (pass == 0 and w.protected)) continue;
+                    if (!w.live() or w.inst.pinned or (pass == 0 and w.protected)) continue;
+                    if (psi_only and w.inst.park_grace) {
+                        if (pass == 0) park_grace_skipped += 1;
+                        continue;
+                    }
                     try ev.f(w, if (proj.guaranteed > spool) .budget else .pressure);
                 }
                 for (running.items) |w| {
                     if (!(proj.used > target or proj.guaranteed > spool)) break;
-                    if (!w.live() or (pass == 0 and w.protected)) continue;
+                    if (!w.live() or w.inst.pinned or (pass == 0 and w.protected)) continue;
+                    if (psi_only and w.inst.park_grace) {
+                        if (pass == 0) park_grace_skipped += 1;
+                        continue;
+                    }
                     // Sorted by priority. Guarantees above the pool are a hard
                     // limit: with preemption on, running execs go in policy
                     // order rather than being squeezed toward an OOM kill.
@@ -1127,7 +1165,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                     var charge: u128 = proj.used -| bud.runtime_reserve;
                     for ([_][]*Work{ passive.items, running.items }) |lst| for (lst) |w| {
                         if (charge <= pool) break;
-                        if (!w.live()) continue;
+                        if (!w.live() or w.inst.pinned) continue;
                         charge -= @min(charge, w.inst.used());
                         try ev.f(w, .shrink);
                     };
@@ -1616,6 +1654,10 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         .overhead = overhead,
         .live_room = live_room,
         .live_short = live_short,
+        .psi_full_avg10 = snap.psi.full_avg10,
+        .psi_some_avg10 = snap.psi.some_avg10,
+        .high_watermark = high_b,
+        .park_grace_skipped = park_grace_skipped,
     };
 }
 

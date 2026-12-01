@@ -231,11 +231,19 @@ pub fn encodeMarker(out: *[marker_slot]u8, ctr: u64, gen: u64, off: u64) void {
 /// What a COMMIT file says. `boundary` is the newest valid slot (null if
 /// none is valid). `certain` is true only when that slot is provably the
 /// newest one ever written: the other slot holds the adjacent counter, or
-/// (first write / legacy file) the other slot was never written. A damaged,
+/// (legacy single PJC1 record, counter 0) there is no other slot. A damaged,
 /// lost or zeroed newest slot leaves an older one that is not certain; such
 /// a boundary may still bound the committed region (a bad frame before it is
 /// Corrupt), but it never authorizes cutting a tail.
-pub const MarkerState = struct { boundary: ?Boundary = null, certain: bool = false };
+///
+/// `first`: counter 1 alone, the other slot all-zero. Only a v0.1.0-alpha.1
+/// COMMIT looks like that (it allocated slot 1 alone; a newer COMMIT is
+/// created with both slots written, so none of its slots is ever all-zero),
+/// and it cannot tell "slot 0 never written" from "counter 2 written there,
+/// then lost". Zeros never authorize cutting complete frames: they are kept
+/// (fsynced before any COMMIT named them), only a torn tail after the last
+/// complete frame is cut, and the slots are resealed.
+pub const MarkerState = struct { boundary: ?Boundary = null, certain: bool = false, first: bool = false };
 
 /// Bytes of slot `i` in a COMMIT file's contents `b` (up to
 /// `marker_file_max`); shorter than a slot when the file ends inside it.
@@ -282,7 +290,7 @@ pub fn parseMarkerState(b: []const u8) MarkerState {
     for (0..2) |i| if (v[i]) |c| {
         const other = r[1 - i];
         const pristine = std.mem.allEqual(u8, other, 0);
-        return .{ .boundary = c, .certain = c.ctr <= 1 and pristine };
+        return .{ .boundary = c, .certain = c.ctr == 0 and pristine, .first = c.ctr == 1 and pristine };
     };
     return .{};
 }
@@ -455,15 +463,10 @@ pub const Journal = struct {
             // A fresh journal (first start, or the old one moved aside):
             // seqs continue above every seq handed out before.
             j.next_seq = @max(j.next_seq, floor);
-            var nb: [32]u8 = undefined;
-            const f = try dir.createFile(io, segName(&nb, 1), .{ .truncate = true, .read = true });
-            j.file = f;
-            j.gen = 1;
-            try j.openMarker();
-            try j.writeFreshMarker();
-            try fsutil.fsyncDir(dir);
-            try j.gens.append(gpa, 1);
-            try j.publishOrFail(j.gens.items, j.next_seq);
+            j.createFresh() catch |e| {
+                if (isNoSpace(e)) j.freshNoSpaceDiag(data_dir);
+                return e;
+            };
         } else {
             try j.openMarker();
             // Older journals left the slot-0 block of COMMIT unallocated;
@@ -481,7 +484,7 @@ pub const Journal = struct {
             try j.faults.step(.marker_synced);
             const mk = try j.readMarker();
             const boundary = mk.boundary;
-            const cut: TailAuth = if (boundary == null) .none else if (mk.certain) .certain else .ambiguous;
+            const cut: TailAuth = if (boundary == null) .none else if (mk.certain) .certain else if (mk.first) .first else .ambiguous;
             const last = j.gens.items[j.gens.items.len - 1];
             if (boundary) |b| {
                 if (b.gen > last) return j.corrupt(b.gen, b.off, "COMMIT names a segment newer than MANIFEST");
@@ -519,8 +522,13 @@ pub const Journal = struct {
             // (one over a damaged newest slot, two when none was valid) so
             // the boundary is certain again; frames past the old boundary
             // may sit only in the page cache, so fsync them first.
+            // An alpha.1 `first` COMMIT with nothing past its boundary needs
+            // nothing either (open writes nothing on a full disk); with
+            // frames kept past it, one slot (counter 2, into the zeroed one)
+            // makes the boundary certain again.
             j.marker_owed = switch (cut) {
                 .certain => 0,
+                .first => if (j.file_off > boundary.?.off or boundary.?.gen != last) 1 else 0,
                 .ambiguous => 1,
                 .none => 2,
             };
@@ -645,6 +653,31 @@ pub const Journal = struct {
         try m.sync(self.io);
         self.faults.step(.marker_synced) catch {};
         self.marker_ctr = 2;
+    }
+
+    /// Lay down a brand-new journal: segment 1, COMMIT (both slots), then
+    /// MANIFEST. Out of space leaves nothing a later open trips over (an
+    /// empty segment without MANIFEST is deleted, COMMIT rewritten whole).
+    fn createFresh(self: *Journal) !void {
+        var nb: [32]u8 = undefined;
+        self.file = try self.dir.createFile(self.io, segName(&nb, 1), .{ .truncate = true, .read = true });
+        self.gen = 1;
+        try self.openMarker();
+        try self.writeFreshMarker();
+        try fsutil.fsyncDir(self.dir);
+        try self.gens.append(self.gpa, 1);
+        try self.publishOrFail(self.gens.items, self.next_seq);
+    }
+
+    /// Free space a brand-new journal needs, with room to spare: COMMIT (two
+    /// 4 KiB slot blocks), MANIFEST and its tmp, journal.seq, a few dirs.
+    pub const fresh_space_kib = 64;
+
+    fn freshNoSpaceDiag(self: *Journal, data_dir: []const u8) void {
+        const free = fsutil.freeBytes(self.root);
+        fsutil.diagSet(self.opts.diag, "no space left on device: a new journal in {s} needs about {d} KiB free on that filesystem ({d} KiB free); free space there and start again", .{
+            data_dir, fresh_space_kib, (free orelse 0) / 1024,
+        });
     }
 
     /// Best effort: allocate COMMIT's blocks without changing its size (an
@@ -900,8 +933,21 @@ pub const Journal = struct {
         return .{ .io = self.io, .gpa = self.gpa, .file = f, .faults = self.faults };
     }
 
+    /// Cut segment `gen` (now `len` bytes) back to `at` and fsync it.
+    fn cutSegment(self: *Journal, gen: u64, at: u64, len: u64) !void {
+        if (len == at) return;
+        var nb: [32]u8 = undefined;
+        const f = try self.dir.openFile(self.io, segName(&nb, gen), .{ .mode = .read_write });
+        defer f.close(self.io);
+        try f.setLength(self.io, at);
+        try f.sync(self.io);
+        self.stats.repaired_bytes += len - at;
+    }
+
     /// What the COMMIT file allows recovery to do with a bad tail.
-    const TailAuth = enum { none, ambiguous, certain };
+    /// `first`: an alpha.1 COMMIT whose only slot is counter 1 (see
+    /// `MarkerState.first`).
+    const TailAuth = enum { none, ambiguous, first, certain };
 
     /// Validate a segment and track the max seq. `committed` is its COMMIT
     /// boundary (0 when COMMIT names another segment).
@@ -913,7 +959,11 @@ pub const Journal = struct {
     /// fatal. Under an ambiguous boundary (newest slot damaged, an older one
     /// valid) or none, complete frames past it are kept (they were fsynced
     /// before the damaged slot was written) and a bad tail fails closed: no
-    /// crash leaves that state, so it is damage to acknowledged data.
+    /// crash leaves that state, so it is damage to acknowledged data. Under
+    /// a `first` boundary complete frames are kept too, and a bad tail after
+    /// them is cut: at most one commit (counter 2) can have landed, so any
+    /// frames after the ones it named came from a flush whose COMMIT write
+    /// never happened.
     ///
     /// Always Corrupt: a bad frame in a non-final segment or inside the
     /// boundary, a segment shorter than its boundary, a boundary that falls
@@ -948,19 +998,10 @@ pub const Journal = struct {
         else
             "segment is shorter than its committed (fsynced) length");
         self.next_seq = @max(self.next_seq, seq_hi);
-        if (drop) {
-            const len = try r.file.length(self.io);
-            if (len == committed) return;
-            var nb: [32]u8 = undefined;
-            const f = try self.dir.openFile(self.io, segName(&nb, gen), .{ .mode = .read_write });
-            defer f.close(self.io);
-            try f.setLength(self.io, committed);
-            try f.sync(self.io);
-            self.stats.repaired_bytes += len - committed;
-            return;
-        }
+        if (drop) return self.cutSegment(gen, committed, try r.file.length(self.io));
         if (!bad) return;
         if (!is_last) return self.corrupt(gen, off, "bad frame in a non-final segment");
+        if (cut == .first) return self.cutSegment(gen, off, try r.file.length(self.io));
         return switch (cut) {
             .none => self.corrupt(gen, off, "bad tail and no valid COMMIT boundary: cannot tell a torn write from a damaged acknowledged frame"),
             else => self.corrupt(gen, off, "bad tail and an ambiguous COMMIT boundary (newest slot damaged or missing, only an older one is valid): cannot tell a torn write from a damaged acknowledged frame"),

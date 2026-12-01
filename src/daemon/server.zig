@@ -11,6 +11,9 @@ const Loop = loop_mod.Loop;
 const isolation = @import("../isolation/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const admit = @import("../governor/root.zig").admit;
+const upload = @import("upload.zig");
+const durable_mod = @import("durable.zig");
+const metrics_mod = @import("metrics.zig");
 const so_peerpidfd: u32 = 77; // SO_PEERPIDFD, Linux >= 6.5
 
 /// Every peer is identified by SO_PEERPIDFD (no pidfd = refused), so a
@@ -102,6 +105,22 @@ pub const Options = struct {
     /// no path strings). null = unknown: only admins are admitted (the
     /// namespace check still applies).
     cgroup_base: ?cgroup.Group = null,
+    /// c4-top: the `[metrics] listen` socket (non-blocking), or -1.
+    metrics_fd: i32 = -1,
+    metrics_per_instance: bool = false,
+    /// SHA-256 of `[metrics] token_file`; null = no token. Without one the
+    /// endpoint never serves instance rows, whatever per_instance says.
+    metrics_token: ?[32]u8 = null,
+    /// false: non-admin `metrics` callers get only their own instances'
+    /// totals (no host-wide numbers).
+    metrics_host_totals_for_owners: bool = true,
+    /// One collection (backend status + list) serves every request in
+    /// this window; the rendered scrape body is cached as long.
+    metrics_ttl_ms: i64 = 1000,
+    /// Scrapes answered 200 per second; more get 429.
+    metrics_scrapes_per_s: u32 = 20,
+    /// Daemon restarts on this data dir (pelican_daemon_restarts_total).
+    restarts: u64 = 0,
 };
 
 /// Buffers above this are released once empty, so idle conns stay small.
@@ -110,7 +129,41 @@ const read_chunk: usize = 64 * 1024;
 /// stopExecs: pipe reads per exec when its leader already exited.
 const max_drain_chunks: u32 = 16;
 
-const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6 };
+const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6, metrics_listen = 7, metrics_conn = 8 };
+
+/// One scrape on the `[metrics] listen` socket (c4-top): read the request
+/// head, answer once, close. Reachable by anyone who can connect, so
+/// tightly bounded.
+const MConn = struct {
+    id: u32,
+    fd: i32,
+    in: [metrics_mod.max_request]u8 = undefined,
+    in_len: usize = 0,
+    /// The response (gpa) and how much of it went out.
+    out: []u8 = &.{},
+    sent: usize = 0,
+    since_ms: i64,
+};
+/// Scrapes open at once; more are closed at accept.
+const max_mconns = 8;
+/// A slot with no request byte for this long is reclaimed when all are taken.
+const mconn_idle_ms: i64 = 250;
+/// The request head must arrive within this...
+const mconn_head_ms: i64 = 2_000;
+/// ...and the whole scrape (request in, response out) within this.
+const mconn_timeout_ms: i64 = 5_000;
+
+/// The backend side of a `metrics` answer, kept for `metrics_ttl_ms` so a
+/// scrape storm costs one collection per window (c4-top r1).
+const MCache = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Monotonic ms of the collection; 0 = empty.
+    at_ms: i64 = 0,
+    status: be.Status = undefined,
+    rows: []const be.InstanceRow = &.{},
+    owners: []const ?u32 = &.{},
+    host: protocol.metrics.Host = .{},
+};
 
 fn tagOf(kind: Kind, id: u32) u64 {
     return (@as(u64, @intFromEnum(kind)) << 32) | id;
@@ -118,6 +171,9 @@ fn tagOf(kind: Kind, id: u32) u64 {
 
 const RawWrite = struct {
     req_id: u64,
+    /// dx-limits: an `upload.raw` chunk of this upload (0 = a `write`).
+    upload: u32 = 0,
+    upload_off: ?u64 = null,
     name: []u8,
     path: []u8,
     len: usize,
@@ -146,6 +202,10 @@ const Conn = struct {
     last_input_ms: i64 = 0,
     /// Monotonic ms when `closing` was first seen; 0 = not yet.
     closing_ms: i64 = 0,
+    /// dx-limits: limits negotiated in hello (0 / null = the defaults).
+    max_execs: u32 = 0,
+    turn_timeout_ms: u64 = 0,
+    on_disconnect: ?@import("../config/root.zig").OnDisconnect = null,
 };
 
 const Waiter = struct {
@@ -247,11 +307,30 @@ const Exec = struct {
     coalesced: std.ArrayList(u8) = .empty,
     /// The turn's request, kept for one retry (TurnFinish.retry; gpa).
     turn_prompt: []u8 = &.{},
+    /// dx-env: the turn's agent session ("" = default), for a retry.
+    turn_session: []u8 = &.{},
     turn_timeout_s: ?u64 = null,
     turn_caller: be.Caller = .{ .uid = 0, .gid = 0 },
     retried: bool = false,
     turn_agent: [16]u8 = undefined,
     turn_agent_len: usize = 0,
+    /// dx-limits: a durable process (output also kept in its ring for
+    /// proc.attach); survives its client's disconnect.
+    durable: ?*Durable = null,
+};
+
+/// A durable process (durable.zig adapter): its name, owner, output ring
+/// and, once it ended, its exit status. gpa.
+const Durable = struct {
+    inst: []u8,
+    name: []u8,
+    owner: u32,
+    ring: durable_mod.Ring,
+    /// The running exec; null once it ended.
+    exec: ?*Exec = null,
+    exit_code: i32 = -1,
+    signal: i32 = 0,
+    done_ms: i64 = 0,
 };
 
 /// The last terminal event of an instance's turn (`<inst>.agent.result`
@@ -292,6 +371,21 @@ pub fn utf8Cut(s: []const u8, max: usize) []const u8 {
 /// children still writing) before the tree is killed and the turn ends.
 pub const turn_grace_ms: i64 = 2000;
 
+/// dx-env: one open `proc.attach` (strings in gpa).
+const Attach = struct {
+    conn_id: u32,
+    req_id: u64,
+    inst: []u8,
+    proc: []u8,
+    off: u64,
+    /// The process record attached to (backend ProcChunk.serial): output
+    /// of any other record under the same instance/process name (destroyed
+    /// and re-created, maybe by another owner) never reaches this attach.
+    serial: u64,
+};
+/// Bytes one attach sends per step at most (one chunk event each).
+const attach_chunk: usize = 32 * 1024;
+
 /// A `turn` waiting for an admission slot (card a2-admit). Strings in gpa.
 const QueuedTurn = struct {
     /// 0 = detached (`--detach`): no client; survives disconnects.
@@ -300,6 +394,8 @@ const QueuedTurn = struct {
     name: []u8,
     prompt: []u8,
     timeout_s: ?u64,
+    /// dx-env: the agent session (gpa; "" = default / the only one).
+    session: []u8 = &.{},
     uid: u32,
     gid: u32,
     /// Monotonic ms it was queued.
@@ -340,6 +436,9 @@ pub const Server = struct {
     waiters: std.ArrayList(Waiter) = .empty,
     pending_emits: std.ArrayList(PendingEmit) = .empty,
     execs: std.ArrayList(*Exec) = .empty,
+    /// dx-env: streamed `proc.attach` requests (pulled from the backend's
+    /// output rings each step while any is open).
+    attaches: std.ArrayList(Attach) = .empty,
     /// Killed execs not reaped yet (pidfd still open, retried each turn).
     reaping: std.ArrayList(*Exec) = .empty,
     next_id: u32 = 1,
@@ -365,6 +464,18 @@ pub const Server = struct {
     /// Re-check every queued turn's instance before the next pump (tick,
     /// lifecycle requests).
     turnq_sweep: bool = false,
+    /// c4-top: counters for `metrics` / the scrape endpoint.
+    metrics: metrics_mod.Collector,
+    mconns: std.ArrayList(*MConn) = .empty,
+    mcache: MCache,
+    /// The last rendered scrape response (gpa) and when (monotonic ms).
+    mhttp: []u8 = &.{},
+    mhttp_at: i64 = 0,
+    /// Rate limit: the current 1 s window and scrapes answered in it.
+    mrate_start: i64 = 0,
+    mrate_n: u32 = 0,
+    /// Backend collections done for metrics (tests, bench).
+    metrics_collections: u64 = 0,
     /// Position updates: when the last pass ran (monotonic ms), where the
     /// next one starts, and what the last pass sent (tests).
     turnq_update_ms: i64 = 0,
@@ -374,14 +485,22 @@ pub const Server = struct {
     turnq_announce_max_us: i64 = 0,
     /// Last turn outcome per instance (keys gpa), see LastResult.
     last_results: std.StringHashMapUnmanaged(LastResult) = .empty,
+    /// dx-limits: streamed uploads, and durable processes (running or
+    /// ended and not re-attached yet).
+    uploads: upload.Table = .{},
+    durables: std.ArrayList(*Durable) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, backend: be.Backend, opts: Options) !Server {
         var l = try Loop.init();
         errdefer l.deinit();
         try l.add(opts.listen_fd, tagOf(.listen, 0), false);
         if (opts.signal_fd >= 0) try l.add(opts.signal_fd, tagOf(.signal, 0), false);
+        if (opts.metrics_fd >= 0) try l.add(opts.metrics_fd, tagOf(.metrics_listen, 0), false);
         const now = loop_mod.nowMs();
-        var s: Server = .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms };
+        var m = metrics_mod.Collector.init(gpa);
+        m.per_instance = opts.metrics_per_instance;
+        m.restarts = opts.restarts;
+        var s: Server = .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms, .metrics = m, .mcache = .{ .arena = .init(gpa) } };
         s.loadLastResults();
         return s;
     }
@@ -411,6 +530,11 @@ pub const Server = struct {
         self.pending_emits.deinit(self.gpa);
         for (self.execs.items) |e| self.cancelExec(e);
         self.execs.deinit(self.gpa);
+        for (self.attaches.items) |at| self.freeAttach(at);
+        self.attaches.deinit(self.gpa);
+        self.uploads.deinit(self.gpa);
+        for (self.durables.items) |d| self.freeDurable(d);
+        self.durables.deinit(self.gpa);
         // Last chance: the processes were SIGKILLed; wait for each.
         for (self.reaping.items) |e| {
             reapBlocking(e.pidfd);
@@ -419,6 +543,11 @@ pub const Server = struct {
             self.destroyExec(e);
         }
         self.reaping.deinit(self.gpa);
+        for (self.mconns.items) |m| self.freeMConn(m);
+        self.mconns.deinit(self.gpa);
+        self.metrics.deinit();
+        self.mcache.arena.deinit();
+        self.gpa.free(self.mhttp);
         self.loop.deinit();
     }
 
@@ -462,6 +591,8 @@ pub const Server = struct {
             due = @min(due, self.connDeadline(c.*));
         }
         if (self.reaping.items.len > 0) due = @min(due, now + 50);
+        if (self.attaches.items.len > 0) due = @min(due, now + 20);
+        for (self.mconns.items) |m| due = @min(due, m.since_ms + (if (m.out.len == 0) mconn_head_ms else mconn_timeout_ms));
         // Held emit replies: come back soon to flush the group commit.
         if (self.pending_emits.items.len > 0) due = @min(due, now + 2);
         for (self.execs.items) |e| if (e.turn != null and !e.timed_out) {
@@ -478,6 +609,7 @@ pub const Server = struct {
         self.expireTurns(loop_mod.nowMs());
         self.expireBodies(loop_mod.nowMs());
         self.expireConns(loop_mod.nowMs());
+        self.expireMConns(loop_mod.nowMs());
         self.retryReap();
         if (loop_mod.nowMs() >= self.next_tick) {
             self.next_tick = loop_mod.nowMs() + self.opts.tick_ms;
@@ -486,6 +618,8 @@ pub const Server = struct {
             self.backend.tick(ar.allocator());
             self.drainBackend(ar.allocator());
             self.stopExecs(ar.allocator());
+            self.expireUploads(ar.allocator(), loop_mod.nowMs());
+            self.expireDurables(loop_mod.nowMs());
             self.turnq_sweep = true;
             self.turnq_dirty = true;
         }
@@ -497,6 +631,7 @@ pub const Server = struct {
             self.drainBackend(ar.allocator());
             self.stopExecs(ar.allocator());
         };
+        if (self.attaches.items.len > 0) self.pumpAttaches();
         self.reapClosed();
         // Queued turns are dispatched here, after this iteration's reads
         // and EOFs, never inline while a request is being handled.
@@ -516,6 +651,11 @@ pub const Server = struct {
         switch (kind) {
             .listen => self.acceptAll(),
             .signal => self.onSignal(),
+            .metrics_listen => self.acceptMetrics(),
+            .metrics_conn => for (self.mconns.items, 0..) |m, i| if (m.id == id) {
+                self.onMConn(i, r);
+                break;
+            },
             .conn => {
                 const c0 = self.conns.get(id) orelse return;
                 if (r.writable) self.flush(c0);
@@ -581,7 +721,7 @@ pub const Server = struct {
             }
             const fd: i32 = @intCast(r);
             // The connection cap is checked before anything is allocated.
-            if (self.conns.count() >= self.opts.max_conns) {
+            if (self.conns.count() >= self.maxConns()) {
                 const line = "{\"v\":1,\"id\":0,\"error\":{\"code\":\"busy\",\"message\":\"too many connections\"}}\n";
                 _ = linux.sendto(fd, line, line.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
                 _ = linux.close(fd);
@@ -710,15 +850,338 @@ pub const Server = struct {
             }
         }
         i = 0;
+        const detach_all = (c.on_disconnect orelse self.limits().l.on_disconnect) == .detach;
         while (i < self.execs.items.len) {
             const e = self.execs.items[i];
             if (e.conn_id == c.id) {
+                if (e.durable != null or (detach_all and e.turn == null)) {
+                    // Runs on; output goes to its ring (proc.attach).
+                    e.conn_id = 0;
+                    i += 1;
+                    continue;
+                }
                 _ = self.execs.swapRemove(i);
                 self.cancelExec(e);
             } else i += 1;
         }
+        i = 0;
+        while (i < self.attaches.items.len) {
+            if (self.attaches.items[i].conn_id == c.id) {
+                self.freeAttach(self.attaches.swapRemove(i));
+            } else i += 1;
+        }
+        self.uploads.park(c.id, loop_mod.nowMs());
         _ = self.conns.remove(c.id);
         self.freeConn(c);
+    }
+
+    fn freeAttach(self: *Server, at: Attach) void {
+        if (self.backend.vt.proc_attached) |f| f(self.backend.ptr, at.inst, at.proc, at.serial, false);
+        self.gpa.free(at.inst);
+        self.gpa.free(at.proc);
+    }
+
+    /// Send each open attach what its process wrote since its offset; the
+    /// final reply once the process exited and all output went out.
+    fn pumpAttaches(self: *Server) void {
+        const rd = self.backend.vt.proc_read orelse return;
+        var i: usize = 0;
+        while (i < self.attaches.items.len) {
+            const at = &self.attaches.items[i];
+            const c = self.conns.get(at.conn_id) orelse {
+                self.freeAttach(self.attaches.swapRemove(i));
+                continue;
+            };
+            // Ownership is checked on every pump, not once: the instance may
+            // have changed hands (destroyed, re-created by someone else).
+            if (!self.mayTouch(c, at.inst)) {
+                self.sendError(c, at.req_id, protocol.code.permission_denied, "the instance is no longer yours; attach ended");
+                self.freeAttach(self.attaches.swapRemove(i));
+                continue;
+            }
+            // A slow reader is not fed more until its queue drains.
+            if (c.closing or c.out.items.len > self.opts.max_out / 4) {
+                i += 1;
+                continue;
+            }
+            var ar = std.heap.ArenaAllocator.init(self.gpa);
+            defer ar.deinit();
+            const a = ar.allocator();
+            switch (rd(self.backend.ptr, a, at.inst, at.proc, at.off, attach_chunk, at.serial)) {
+                .fail => |f| {
+                    self.sendFail(c, at.req_id, f);
+                    self.freeAttach(self.attaches.swapRemove(i));
+                    continue;
+                },
+                .ok => |ch| {
+                    if (ch.data.len > 0) self.queue(c, .{ .chunk = .{ .id = at.req_id, .stream = .stdout, .data = ch.data } });
+                    at.off = ch.next;
+                    if (ch.done) {
+                        var o = Obj.init(a);
+                        if (ch.exit_code) |x| o.int(a, "exit_code", x) catch {};
+                        if (ch.signal) |x| {
+                            o.int(a, "signal", x) catch {};
+                            o.int(a, "exit_code", 128 + x) catch {};
+                        }
+                        o.int(a, "offset", ch.next) catch {};
+                        self.sendResult(c, at.req_id, o.value());
+                        self.freeAttach(self.attaches.swapRemove(i));
+                        continue;
+                    }
+                },
+            }
+            i += 1;
+        }
+    }
+
+    // ---- metrics (card c4-top) ----
+
+    /// The backend side of a snapshot: fresh within metrics_ttl_ms, else
+    /// collected once more (status, list, owners, /proc host readings).
+    fn metricsCollect(self: *Server) !*const MCache {
+        const now = loop_mod.nowMs();
+        const c = &self.mcache;
+        if (c.at_ms != 0 and now - c.at_ms < self.opts.metrics_ttl_ms) return c;
+        c.at_ms = 0;
+        _ = c.arena.reset(.retain_capacity);
+        const a = c.arena.allocator();
+        // Kept past this call: only numbers and strings copied into the
+        // cache arena (a backend may answer with slices of its own state,
+        // which can change or go away before the window ends).
+        const st = switch (self.backend.status(a)) {
+            .ok => |x| x,
+            .fail => return error.StatusUnavailable,
+        };
+        c.status = .{ .mode = "", .rung = "", .budget = st.budget, .used = st.used, .active = st.active, .total = st.total, .storage_used = st.storage_used, .storage_limit = st.storage_limit };
+        if (st.turns) |t| {
+            var tc = t;
+            tc.binding = "";
+            c.status.turns = tc;
+        }
+        const listed = switch (self.backend.list(a)) {
+            .ok => |x| x,
+            .fail => return error.ListUnavailable,
+        };
+        const rows = try a.alloc(be.InstanceRow, listed.len);
+        for (listed, rows) |r, *d| d.* = .{
+            .name = try a.dupe(u8, r.name),
+            .state = try a.dupe(u8, r.state),
+            .agent = try a.dupe(u8, r.agent),
+            .storage_action = try a.dupe(u8, r.storage_action),
+            .memory_current = r.memory_current,
+            .memory_max = r.memory_max,
+            .cpu_usec = r.cpu_usec,
+            .storage_used = r.storage_used,
+            .storage_max = r.storage_max,
+            .agent_input_tokens = r.agent_input_tokens,
+            .agent_output_tokens = r.agent_output_tokens,
+            .agent_requests = r.agent_requests,
+            .agent_day_tokens = r.agent_day_tokens,
+            .last_active_ms = r.last_active_ms,
+        };
+        c.rows = rows;
+        const owners = try a.alloc(?u32, c.rows.len);
+        for (c.rows, 0..) |r, i| owners[i] = self.backend.owner(r.name);
+        c.owners = owners;
+        c.host = metrics_mod.readHost();
+        c.at_ms = now;
+        self.metrics_collections += 1;
+        return c;
+    }
+
+    /// Who a snapshot is for: a unix-socket peer, or the scrape endpoint
+    /// (`authorized` = it presented the token).
+    const Viewer = union(enum) { conn: *const Conn, http: struct { authorized: bool } };
+
+    /// The `metrics` answer: host-wide numbers count every instance (unless
+    /// host_totals_for_owners = false and the peer is no admin); rows only
+    /// those the viewer may touch. The scrape endpoint gets rows only with
+    /// per_instance AND a configured token it presented.
+    fn metricsSnapshot(self: *Server, a: std.mem.Allocator, viewer: Viewer, want_rows: bool) !protocol.metrics.Snapshot {
+        const c = try self.metricsCollect();
+        const visible = try a.alloc(bool, c.rows.len);
+        var with_rows = want_rows;
+        var scoped = false;
+        switch (viewer) {
+            .conn => |v| {
+                const admin = self.isAdmin(v);
+                for (c.owners, 0..) |o, i| visible[i] = admin or (o != null and o.? == v.uid);
+                scoped = !admin and !self.opts.metrics_host_totals_for_owners;
+            },
+            .http => |h| {
+                const rows_ok = h.authorized and self.opts.metrics_token != null and self.opts.metrics_per_instance;
+                @memset(visible, rows_ok);
+                with_rows = with_rows and rows_ok;
+            },
+        }
+        var live: std.ArrayList([]const u8) = .empty;
+        for (self.execs.items) |e| if (e.turn != null) try live.append(a, e.turn_name);
+        const now = loop_mod.nowMs();
+        const qs = try a.alloc(metrics_mod.Collector.Queued, self.turnq.count());
+        for (self.turnq.items.items, 0..) |q, i| qs[i] = .{ .name = q.payload.name, .age_ms = @intCast(@max(0, now - q.payload.since_ms)) };
+        return self.metrics.build(a, .{
+            .status = c.status,
+            .rows = c.rows,
+            .owners = c.owners,
+            .visible = visible,
+            .with_rows = with_rows,
+            .scoped = scoped,
+            .live = live.items,
+            .queued = qs,
+            .host = c.host,
+            .now_wall_ms = loop_mod.wallMs(),
+            .uptime_ms = @intCast(@max(0, now - self.started_ms)),
+        });
+    }
+
+    /// The 200 response for an accepted scrape: cached for metrics_ttl_ms
+    /// (every scraper in the window shares one render).
+    fn scrapeResponse(self: *Server, authorized: bool) ?[]const u8 {
+        const now = loop_mod.nowMs();
+        if (self.mhttp.len > 0 and now - self.mhttp_at < self.opts.metrics_ttl_ms) return self.mhttp;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const snap = self.metricsSnapshot(a, .{ .http = .{ .authorized = authorized } }, true) catch |e| {
+            self.log("metrics scrape: {s}", .{@errorName(e)});
+            return null;
+        };
+        var body: std.Io.Writer.Allocating = .init(a);
+        const per_instance = snap.rows.len > 0 or (authorized and self.opts.metrics_per_instance and self.opts.metrics_token != null);
+        protocol.metrics.writePrometheus(&body.writer, &snap, per_instance) catch return null;
+        const full = metrics_mod.httpResponse(a, "200 OK", "", body.written()) catch return null;
+        const kept = self.gpa.dupe(u8, full) catch return null;
+        self.gpa.free(self.mhttp);
+        self.mhttp = kept;
+        self.mhttp_at = now;
+        return kept;
+    }
+
+    /// Drop the cached collection and scrape body (state changed).
+    fn metricsDirty(self: *Server) void {
+        self.mcache.at_ms = 0;
+        self.mhttp_at = 0;
+    }
+
+    /// Count one answered scrape; false = over metrics_scrapes_per_s.
+    fn scrapeAllowed(self: *Server) bool {
+        const now = loop_mod.nowMs();
+        if (now - self.mrate_start >= 1000) {
+            self.mrate_start = now;
+            self.mrate_n = 0;
+        }
+        if (self.mrate_n >= self.opts.metrics_scrapes_per_s) return false;
+        self.mrate_n += 1;
+        return true;
+    }
+
+    fn acceptMetrics(self: *Server) void {
+        var n: usize = 0;
+        while (n < 16) : (n += 1) {
+            const r = linux.accept4(self.opts.metrics_fd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
+            switch (linux.errno(r)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return,
+            }
+            const fd: i32 = @intCast(r);
+            // Full: reclaim the oldest slot still waiting for its request
+            // head past mconn_idle_ms (an idle or slow client; a fresh one
+            // is about to send it) before refusing a new one.
+            if (self.mconns.items.len >= max_mconns) {
+                var oldest: ?usize = null;
+                const now_ms = loop_mod.nowMs();
+                for (self.mconns.items, 0..) |m, i| if (m.out.len == 0 and m.in_len == 0 and now_ms - m.since_ms >= mconn_idle_ms) {
+                    if (oldest == null or m.since_ms < self.mconns.items[oldest.?].since_ms) oldest = i;
+                };
+                if (oldest) |i| self.dropMConn(i);
+            }
+            if (self.mconns.items.len >= max_mconns) {
+                const busy = "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                _ = linux.sendto(fd, busy, busy.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+                _ = linux.close(fd);
+                continue;
+            }
+            const m = self.gpa.create(MConn) catch {
+                _ = linux.close(fd);
+                continue;
+            };
+            m.* = .{ .id = self.newId(), .fd = fd, .since_ms = loop_mod.nowMs() };
+            self.loop.add(fd, tagOf(.metrics_conn, m.id), false) catch {
+                _ = linux.close(fd);
+                self.gpa.destroy(m);
+                continue;
+            };
+            self.mconns.append(self.gpa, m) catch {
+                self.freeMConn(m);
+                continue;
+            };
+        }
+    }
+
+    fn freeMConn(self: *Server, m: *MConn) void {
+        self.loop.remove(m.fd);
+        _ = linux.close(m.fd);
+        self.gpa.free(m.out);
+        self.gpa.destroy(m);
+    }
+
+    fn dropMConn(self: *Server, i: usize) void {
+        self.freeMConn(self.mconns.swapRemove(i));
+    }
+
+    fn onMConn(self: *Server, i: usize, r: loop_mod.Ready) void {
+        const m = self.mconns.items[i];
+        if (m.out.len == 0) {
+            if (!r.readable and r.hangup) return self.dropMConn(i);
+            const k = linux.read(m.fd, m.in[m.in_len..].ptr, m.in.len - m.in_len);
+            switch (linux.errno(k)) {
+                .SUCCESS => {},
+                .AGAIN, .INTR => return,
+                else => return self.dropMConn(i),
+            }
+            if (k == 0) return self.dropMConn(i);
+            m.in_len += k;
+            const req = metrics_mod.parseHttp(m.in[0..m.in_len]);
+            var ar = std.heap.ArenaAllocator.init(self.gpa);
+            defer ar.deinit();
+            const a = ar.allocator();
+            const resp: []const u8 = switch (req) {
+                .partial => return,
+                .reject => |why| metrics_mod.httpResponse(a, why, "", "") catch return self.dropMConn(i),
+                .metrics => |q| blk: {
+                    const authorized = if (self.opts.metrics_token) |t| (q.auth != null and metrics_mod.tokenMatches(t, q.auth.?)) else false;
+                    if (self.opts.metrics_token != null and !authorized)
+                        break :blk metrics_mod.httpResponse(a, "401 Unauthorized", "WWW-Authenticate: Bearer realm=\"pelican\"\r\n", "") catch return self.dropMConn(i);
+                    if (!self.scrapeAllowed())
+                        break :blk metrics_mod.httpResponse(a, "429 Too Many Requests", "Retry-After: 1\r\n", "") catch return self.dropMConn(i);
+                    const full = self.scrapeResponse(authorized) orelse
+                        break :blk metrics_mod.httpResponse(a, "500 Internal Server Error", "", "") catch return self.dropMConn(i);
+                    break :blk if (q.head) full[0 .. std.mem.indexOf(u8, full, "\r\n\r\n").? + 4] else full;
+                },
+            };
+            m.out = self.gpa.dupe(u8, resp) catch return self.dropMConn(i);
+            self.loop.modifyEx(m.fd, tagOf(.metrics_conn, m.id), false, true) catch return self.dropMConn(i);
+        }
+        while (m.sent < m.out.len) {
+            const k = linux.sendto(m.fd, m.out[m.sent..].ptr, m.out.len - m.sent, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+            switch (linux.errno(k)) {
+                .SUCCESS => m.sent += k,
+                .AGAIN => return,
+                .INTR => continue,
+                else => return self.dropMConn(i),
+            }
+        }
+        self.dropMConn(i);
+    }
+
+    fn expireMConns(self: *Server, now: i64) void {
+        var i: usize = 0;
+        while (i < self.mconns.items.len) {
+            const m = self.mconns.items[i];
+            const limit = if (m.out.len == 0) mconn_head_ms else mconn_timeout_ms;
+            if (now - m.since_ms >= limit) self.dropMConn(i) else i += 1;
+        }
     }
 
     fn reapClosed(self: *Server) void {
@@ -763,7 +1226,7 @@ pub const Server = struct {
         if (c.closing) return if (c.closing_ms == 0) loop_mod.nowMs() else c.closing_ms +| self.opts.close_timeout_ms;
         if (!c.hello) return c.opened_ms +| self.opts.handshake_timeout_ms;
         if (self.busyConn(c.id)) return std.math.maxInt(i64);
-        return c.last_input_ms +| self.opts.idle_timeout_ms;
+        return c.last_input_ms +| self.idleMs();
     }
 
     /// True while `conn_id` has an await or exec streaming.
@@ -797,7 +1260,7 @@ pub const Server = struct {
                 self.log("client {d}: no hello within {d} ms; closing", .{ c.id, self.opts.handshake_timeout_ms });
                 self.sendError(c, 0, protocol.code.timeout, "handshake not completed in time; closing");
             } else {
-                self.log("client {d}: idle for {d} ms; closing", .{ c.id, self.opts.idle_timeout_ms });
+                self.log("client {d}: idle for {d} ms; closing", .{ c.id, self.idleMs() });
                 self.sendError(c, 0, protocol.code.timeout, "connection idle too long; closing");
             }
             c.closing = true;
@@ -873,6 +1336,10 @@ pub const Server = struct {
                 var ar = std.heap.ArenaAllocator.init(self.gpa);
                 defer ar.deinit();
                 c.partial_since = 0;
+                if (raw.upload != 0) {
+                    self.uploadChunk(c, ar.allocator(), raw.req_id, raw.upload, raw.upload_off, body);
+                    continue;
+                }
                 self.finishWrite(c, ar.allocator(), raw.req_id, raw.name, raw.path, body, raw.opts);
                 continue;
             }
@@ -1014,7 +1481,7 @@ pub const Server = struct {
         // A write that announced a raw body (any raw_len) but was answered
         // without entering body mode: its body bytes would be read as
         // frames. Closed instead (the error was sent first).
-        if (req.method == .write and c.raw == null and !c.closing) {
+        if ((req.method == .write or req.method == .upload_raw) and c.raw == null and !c.closing) {
             const rl = protocol.getField(req.params, "raw_len");
             if (rl != null and rl.? != .null) {
                 self.log("client {d}: raw write {d} refused before its body; closing", .{ c.id, req.id });
@@ -1061,6 +1528,38 @@ pub const Server = struct {
         return .{ .waiters = w, .execs = e };
     }
 
+    /// `checkpoint` (create/list/rm), `restore`, `fork` (card d5-fork).
+    /// The owner check on `name` is done; a fork's new instance belongs to
+    /// the caller.
+    fn serveSnapshot(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request, name: []const u8) error{OutOfMemory}!void {
+        const p = req.params;
+        const f = self.backend.vt.snapshot orelse return self.sendError(c, req.id, protocol.code.not_implemented, "checkpoints are not supported by this backend");
+        const op: be.SnapshotOp = switch (req.method) {
+            .restore => .restore,
+            .fork => .fork,
+            else => blk: {
+                const s = protocol.getStr(p, "op") orelse break :blk .create;
+                if (std.mem.eql(u8, s, "create")) break :blk .create;
+                if (std.mem.eql(u8, s, "list")) break :blk .list;
+                if (std.mem.eql(u8, s, "rm")) break :blk .rm;
+                return self.sendError(c, req.id, protocol.code.bad_params, "params.op must be create, list or rm");
+            },
+        };
+        const ck = protocol.getStr(p, "checkpoint");
+        if ((op == .restore or op == .rm) and ck == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.checkpoint (checkpoint name) is required");
+        const new_name = protocol.getStr(p, "new");
+        if (op == .fork and new_name == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.new (the new instance's name) is required");
+        // Restore stops the instance: its queued turns are dropped.
+        defer if (op == .restore and self.turnq.count() > 0) {
+            self.turnq_sweep = true;
+            self.turnq_dirty = true;
+        };
+        switch (f(self.backend.ptr, a, .{ .op = op, .name = name, .checkpoint = ck, .new_name = new_name, .caller = .{ .uid = c.uid, .gid = c.gid } })) {
+            .fail => |e| self.sendFail(c, req.id, e),
+            .ok => |v| self.sendResult(c, req.id, v),
+        }
+    }
+
     fn requireName(self: *Server, c: *Conn, req: protocol.Request) ?[]const u8 {
         const n = protocol.getStr(req.params, "name") orelse {
             self.sendError(c, req.id, protocol.code.bad_params, "params.name (instance name) is required");
@@ -1074,6 +1573,13 @@ pub const Server = struct {
         // A typed field present with the wrong type is an error, never a
         // default (a string timeout_ms would otherwise wait forever).
         if (try protocol.checkParams(a, req.method, p)) |why| return self.sendError(c, req.id, protocol.code.bad_params, why);
+        // Anything that may change the instance set or their state: the
+        // next metrics answer collects afresh (the cache is for storms of
+        // reads, never a stale answer after one's own change).
+        switch (req.method) {
+            .hello, .ping, .status, .list, .metrics, .await, .read => {},
+            else => self.metricsDirty(),
+        }
         switch (req.method) {
             .hello => {
                 const want = protocol.getU64(p, "version") orelse protocol.version;
@@ -1083,12 +1589,43 @@ pub const Server = struct {
                     return;
                 }
                 c.hello = true;
+                const ll = self.limits();
+                const l = ll.l;
+                // Per-connection asks (ADR 0002): min(asked, ceiling);
+                // omitted = the v0.2 value.
+                const ask = protocol.getField(p, "limits");
+                const ask_obj: ?std.json.Value = if (ask != null and ask.? == .object) ask else null;
+                c.max_execs = @intCast(upload.clamp(protocol.getU64(ask_obj, "max_execs"), 16, self.execCeiling()));
+                c.turn_timeout_ms = upload.clamp(protocol.getU64(ask_obj, "turn_timeout_ms"), ll.turn_timeout_ms, l.max_turn_timeout_ms);
+                if (protocol.getStr(ask_obj, "on_disconnect")) |od| c.on_disconnect = std.meta.stringToEnum(@import("../config/root.zig").OnDisconnect, od);
                 var o = Obj.init(a);
                 try o.str(a, "server", "pelican " ++ cli_version);
                 try o.int(a, "version", protocol.version);
                 try o.int(a, "max_line", protocol.max_line);
                 try o.int(a, "max_data", protocol.max_data);
-                try o.int(a, "max_raw", protocol.max_raw);
+                try o.int(a, "max_raw", l.max_raw_write);
+                // A v0.2 client (no features/limits in its hello) gets the
+                // v0.2 reply: its CLI parses it in a 4 KiB buffer.
+                if (protocol.getField(p, "features") == null and ask_obj == null) return self.sendResult(c, req.id, o.value());
+                var fa = std.json.Array.init(a);
+                for (protocol.features) |f| try fa.append(.{ .string = f });
+                try o.put(a, "features", .{ .array = fa });
+                var lo = Obj.init(a);
+                try lo.int(a, "max_execs", c.max_execs);
+                try lo.int(a, "max_execs_ceiling", self.execCeiling());
+                try lo.int(a, "max_prompt", l.max_prompt);
+                try lo.int(a, "max_prompt_upload", l.max_prompt_upload);
+                try lo.int(a, "max_raw_write", l.max_raw_write);
+                try lo.int(a, "max_upload", l.max_upload);
+                try lo.int(a, "max_uploads", l.max_uploads);
+                try lo.int(a, "upload_resume_ms", l.upload_resume_ms);
+                try lo.int(a, "turn_timeout_ms", c.turn_timeout_ms);
+                try lo.int(a, "max_turn_timeout_ms", l.max_turn_timeout_ms);
+                try lo.str(a, "on_disconnect", @tagName(c.on_disconnect orelse l.on_disconnect));
+                try lo.int(a, "proc_ring", l.proc_ring);
+                try lo.int(a, "max_durable_procs", l.max_durable_procs);
+                try lo.boolean(a, "auto_wake", l.auto_wake);
+                try o.put(a, "limits", lo.value());
                 self.sendResult(c, req.id, o.value());
             },
             .ping => {
@@ -1166,8 +1703,17 @@ pub const Server = struct {
                         try o.put(a, "turns", to.value());
                     }
                     try o.put(a, "details", .{ .array = det });
+                    var fa = std.json.Array.init(a);
+                    for (protocol.features) |f| try fa.append(.{ .string = f });
+                    try o.put(a, "features", .{ .array = fa });
+                    try o.put(a, "limits", try self.limitsJson(a));
                     self.sendResult(c, req.id, o.value());
                 },
+            },
+            .metrics => {
+                const snap = self.metricsSnapshot(a, .{ .conn = c }, protocol.getBool(p, "rows") orelse true) catch |e|
+                    return self.sendError(c, req.id, protocol.code.internal, try std.fmt.allocPrint(a, "metrics: {s}", .{@errorName(e)}));
+                self.sendResult(c, req.id, try protocol.metrics.toJson(a, &snap));
             },
             .list => switch (self.backend.list(a)) {
                 .fail => |f| self.sendFail(c, req.id, f),
@@ -1207,12 +1753,17 @@ pub const Server = struct {
                     .memory_max = protocol.getU64(p, "memory_max"),
                     .cpu_weight = if (cw) |w| @intCast(w) else null,
                     .argv = argv,
+                    .profile = protocol.getStr(p, "profile"),
                     .caller = .{ .uid = c.uid, .gid = c.gid },
                     .agent = if (protocol.getStr(p, "agent")) |k| .{
                         .kind = k,
                         .model = protocol.getStr(p, "model"),
                         .tools = try protocol.getStrArray(a, p, "tools"),
+                        .mcp = try protocol.getStrArray(a, p, "mcp"),
+                        .hooks = protocol.getStr(p, "hooks"),
+                        .settings = protocol.getStr(p, "settings"),
                     } else null,
+                    .session = protocol.getStr(p, "session"),
                 };
                 switch (self.backend.spawn(a, spec)) {
                     .fail => |f| self.sendFail(c, req.id, f),
@@ -1222,9 +1773,15 @@ pub const Server = struct {
                     },
                 }
             },
+            .restore, .fork => {
+                const name = self.requireName(c, req) orelse return;
+                if (!self.requireOwner(c, req.id, name)) return;
+                return self.serveSnapshot(c, a, req, name);
+            },
             .checkpoint, .hibernate, .@"resume", .destroy => {
                 const name = self.requireName(c, req) orelse return;
                 if (!self.requireOwner(c, req.id, name)) return;
+                if (req.method == .checkpoint and self.backend.vt.snapshot != null) return self.serveSnapshot(c, a, req, name);
                 const op: be.Lifecycle = switch (req.method) {
                     .checkpoint => .checkpoint,
                     .hibernate => .hibernate,
@@ -1247,6 +1804,7 @@ pub const Server = struct {
                             self.sweepQueuedTurns();
                         }
                         if (op == .destroy) self.forgetLastResult(name);
+                        if (op == .destroy or op == .hibernate) self.retireAttaches(a, name, if (op == .destroy) "destroyed" else "hibernated");
                         var o = Obj.init(a);
                         try o.str(a, "name", name);
                         try o.str(a, "state", state);
@@ -1279,9 +1837,10 @@ pub const Server = struct {
                 const path = protocol.getStr(p, "path") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.path is required");
                 const wopts: be.WriteOpts = .{ .append = protocol.getBool(p, "append") orelse false, .home = protocol.getBool(p, "home") orelse false };
                 if (protocol.getU64(p, "raw_len")) |n| {
-                    if (n > protocol.max_raw) {
+                    const max_raw = self.limits().l.max_raw_write;
+                    if (n > max_raw) {
                         // Cannot skip the body safely: answer and close.
-                        self.sendError(c, req.id, protocol.code.too_large, "raw_len exceeds max_raw (16 MiB)");
+                        self.sendError(c, req.id, protocol.code.too_large, try std.fmt.allocPrint(a, "raw_len {d} exceeds max_raw ({d} bytes, limits.max_raw_write); send larger files with a streamed upload (upload.begin)", .{ n, max_raw }));
                         c.closing = true;
                         return;
                     }
@@ -1372,41 +1931,642 @@ pub const Server = struct {
                 if (!self.requireOwner(c, req.id, name)) return;
                 const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
                 if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
-                if (self.countFor(c.id).execs >= self.opts.max_execs_per_conn)
-                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs on this connection (max {d})", .{self.opts.max_execs_per_conn}));
+                const detach = protocol.getBool(p, "detach") orelse false;
+                const pname = protocol.getStr(p, "proc");
+                if (!detach and self.countFor(c.id).execs >= self.maxExecs(c))
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs on this connection (max {d}; ask up to limits.max_execs_per_connection = {d} in hello.limits.max_execs)", .{ self.maxExecs(c), self.execCeiling() }));
+                if (pname) |n| if (!validProcName(n)) return self.sendError(c, req.id, protocol.code.bad_params, "params.proc must be 1..64 chars of [A-Za-z0-9._-], not starting with '-' or '.'");
+                if (detach or pname != null) if (try self.durableRefusal(a, name, pname)) |why| return self.sendError(c, req.id, why.code, why.message);
+                if (!try self.wakeFor(c, a, req.id, name, protocol.getBool(p, "wake"))) return;
                 switch (self.backend.exec(a, .{ .uid = c.uid, .gid = c.gid }, name, argv)) {
                     .fail => |f| self.sendFail(c, req.id, f),
                     .ok => |h| {
                         const before = self.execs.items.len;
-                        self.startExec(c, req.id, h);
-                        if (self.execs.items.len > before)
-                            self.execs.items[self.execs.items.len - 1].inst = self.gpa.dupe(u8, name) catch &.{};
+                        self.startExecFor(if (detach) 0 else c.id, c, req.id, h);
+                        if (self.execs.items.len > before) {
+                            const e = self.execs.items[self.execs.items.len - 1];
+                            e.inst = self.gpa.dupe(u8, name) catch &.{};
+                            if (detach or pname != null) {
+                                const d = self.newDurable(e, name, pname, c.uid) orelse {
+                                    if (detach) {
+                                        _ = self.execs.pop();
+                                        self.cancelExec(e);
+                                        return self.sendError(c, req.id, protocol.code.internal, "out of memory; process killed");
+                                    }
+                                    return;
+                                };
+                                if (detach) {
+                                    var o = Obj.init(a);
+                                    try o.str(a, "instance", name);
+                                    try o.str(a, "proc", d.name);
+                                    try o.str(a, "state", "running");
+                                    self.sendResult(c, req.id, o.value());
+                                }
+                            }
+                        }
                     },
+                }
+            },
+            .proc_start => {
+                const f = self.backend.vt.proc_start orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.start (feature proc)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const pname = protocol.getStr(p, "name") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.name (the process name) is required");
+                const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
+                if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
+                const env = (try protocol.getStrArray(a, p, "env")) orelse &.{};
+                var pty: @FieldType(be.ProcStart, "pty") = null;
+                if (protocol.getField(p, "pty")) |pv| {
+                    if (pv != .object) return self.sendError(c, req.id, protocol.code.bad_params, "params.pty must be an object {rows, cols}");
+                    const rows = protocol.getU64(pv, "rows") orelse 24;
+                    const cols = protocol.getU64(pv, "cols") orelse 80;
+                    if (rows == 0 or cols == 0 or rows > 1000 or cols > 1000) return self.sendError(c, req.id, protocol.code.bad_params, "pty rows and cols must be 1..1000");
+                    pty = .{ .rows = @intCast(rows), .cols = @intCast(cols) };
+                }
+                switch (f(self.backend.ptr, a, .{ .uid = c.uid, .gid = c.gid }, name, .{ .name = pname, .argv = argv, .env = env, .cwd = protocol.getStr(p, "cwd"), .restart = protocol.getStr(p, "restart") orelse "never", .pty = pty })) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |pn| {
+                        var o = Obj.init(a);
+                        try o.str(a, "instance", name);
+                        try o.str(a, "proc", pn);
+                        try o.str(a, "state", "running");
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .proc_list => {
+                const f = self.backend.vt.proc_list orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.list (feature proc)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                switch (f(self.backend.ptr, a, name)) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |rows| {
+                        var arr: std.json.Array = .init(a);
+                        for (rows) |r| {
+                            var o = Obj.init(a);
+                            try o.str(a, "name", r.name);
+                            try o.str(a, "kind", r.kind);
+                            try o.str(a, "state", r.state);
+                            if (r.pid != 0) try o.int(a, "pid", r.pid);
+                            if (r.started_ms != 0) try o.int(a, "started_ms", r.started_ms);
+                            if (r.exit_code) |x| try o.int(a, "exit_code", x);
+                            if (r.signal) |x| try o.int(a, "signal", x);
+                            try o.int(a, "attached", r.attached);
+                            try o.int(a, "restarts", r.restarts);
+                            try o.int(a, "output_bytes", r.output_bytes);
+                            if (r.adopted) try o.boolean(a, "adopted", true);
+                            if (r.tty) try o.boolean(a, "tty", true);
+                            try arr.append(o.value());
+                        }
+                        var o = Obj.init(a);
+                        try o.put(a, "procs", .{ .array = arr });
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .proc_attach => {
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                // A durable exec (dx-limits) of that name first, then a named
+                // process (dx-env).
+                if (self.findDurable(name, pname) != null) return self.procAttach(c, a, req);
+                const rd = self.backend.vt.proc_read orelse return self.procAttach(c, a, req);
+                if (!self.requireOwner(c, req.id, name)) return;
+                if (self.countFor(c.id).execs + self.attachesFor(c.id) >= self.maxExecs(c))
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs/attaches on this connection (max {d})", .{self.maxExecs(c)}));
+                const since = protocol.getU64(p, "since") orelse 0;
+                // Validate now (unknown process: an error, not a stream) and
+                // bind the attach to the record found.
+                const serial = switch (rd(self.backend.ptr, a, name, pname, since, 0, 0)) {
+                    .fail => |e| return self.sendFail(c, req.id, e),
+                    .ok => |ch| ch.serial,
+                };
+                const in = try self.gpa.dupe(u8, name);
+                const pn = self.gpa.dupe(u8, pname) catch {
+                    self.gpa.free(in);
+                    return error.OutOfMemory;
+                };
+                self.attaches.append(self.gpa, .{ .conn_id = c.id, .req_id = req.id, .inst = in, .proc = pn, .off = since, .serial = serial }) catch {
+                    self.gpa.free(in);
+                    self.gpa.free(pn);
+                    return error.OutOfMemory;
+                };
+                if (self.backend.vt.proc_attached) |f| f(self.backend.ptr, name, pname, serial, true);
+            },
+            .proc_input => {
+                const f = self.backend.vt.proc_input orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.input (feature proc)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                const b64 = protocol.getStr(p, "data") orelse "";
+                const data = protocol.decodeBase64(a, b64) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return self.sendError(c, req.id, protocol.code.bad_params, "params.data is not valid base64"),
+                };
+                switch (f(self.backend.ptr, a, name, pname, data, protocol.getBool(p, "eof") orelse false)) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |n| {
+                        var o = Obj.init(a);
+                        try o.int(a, "written", n);
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .proc_resize => {
+                const f = self.backend.vt.proc_resize orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.resize (feature pty)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                const rows = protocol.getU64(p, "rows") orelse 0;
+                const cols = protocol.getU64(p, "cols") orelse 0;
+                if (rows == 0 or cols == 0 or rows > 1000 or cols > 1000) return self.sendError(c, req.id, protocol.code.bad_params, "params.rows and params.cols must be 1..1000");
+                switch (f(self.backend.ptr, a, name, pname, @intCast(rows), @intCast(cols))) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => self.sendResult(c, req.id, Obj.init(a).value()),
+                }
+            },
+            .proc_signal => {
+                const f = self.backend.vt.proc_signal orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.signal (feature proc)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                switch (f(self.backend.ptr, a, name, pname, protocol.getStr(p, "signal") orelse "TERM")) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => self.sendResult(c, req.id, Obj.init(a).value()),
+                }
+            },
+            .session_open => {
+                const f = self.backend.vt.session_open orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support session.open (feature sessions)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const sn = protocol.getStr(p, "session") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.session is required");
+                const ag = protocol.getStr(p, "agent") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.agent is required");
+                switch (f(self.backend.ptr, a, name, .{ .session = sn, .agent = ag, .model = protocol.getStr(p, "model"), .tools = try protocol.getStrArray(a, p, "tools") })) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => {
+                        var o = Obj.init(a);
+                        try o.str(a, "instance", name);
+                        try o.str(a, "session", sn);
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .session_list => {
+                const f = self.backend.vt.session_list orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support session.list (feature sessions)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                switch (f(self.backend.ptr, a, name)) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |rows| {
+                        var arr: std.json.Array = .init(a);
+                        for (rows) |r| {
+                            var o = Obj.init(a);
+                            try o.str(a, "session", r.session);
+                            try o.str(a, "agent", r.agent);
+                            if (r.model) |x| try o.str(a, "model", x);
+                            if (r.harness_session) |x| try o.str(a, "harness_session", x);
+                            try o.str(a, "turn", r.turn);
+                            try arr.append(o.value());
+                        }
+                        var o = Obj.init(a);
+                        try o.put(a, "sessions", .{ .array = arr });
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .session_close => {
+                const f = self.backend.vt.session_close orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support session.close (feature sessions)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const sn = protocol.getStr(p, "session") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.session is required");
+                switch (f(self.backend.ptr, a, name, sn)) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => self.sendResult(c, req.id, Obj.init(a).value()),
                 }
             },
             .turn => {
                 const name = protocol.getStr(p, "instance") orelse protocol.getStr(p, "name") orelse
                     return self.sendError(c, req.id, protocol.code.bad_params, "params.instance (instance name) is required");
                 if (!self.requireOwner(c, req.id, name)) return;
-                const prompt = protocol.getStr(p, "prompt") orelse
-                    return self.sendError(c, req.id, protocol.code.bad_params, "params.prompt (the user message) is required");
+                const l = self.limits().l;
+                const inline_prompt = protocol.getStr(p, "prompt");
+                const up_key = protocol.getStr(p, "prompt_upload");
+                if (inline_prompt != null and up_key != null) return self.sendError(c, req.id, protocol.code.bad_params, "give params.prompt or params.prompt_upload, not both");
+                if (inline_prompt) |ip| if (ip.len > l.max_prompt)
+                    return self.sendError(c, req.id, protocol.code.bad_params, try std.fmt.allocPrint(a, "prompt is {d} bytes; an inline prompt is at most {d} (limits.max_prompt); send a longer one by upload (upload.begin purpose \"prompt\", then turn prompt_upload), up to {d} bytes", .{ ip.len, l.max_prompt, l.max_prompt_upload }));
+                const prompt = inline_prompt orelse if (up_key) |k| blk: {
+                    const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours", .{k}));
+                    if (u.purpose != .prompt or !u.committed) return self.sendError(c, req.id, protocol.code.invalid_state, try std.fmt.allocPrint(a, "upload '{s}' is not a committed prompt upload", .{k}));
+                    const bytes = try a.dupe(u8, u.buf.items);
+                    self.uploads.remove(self.gpa, u);
+                    break :blk bytes;
+                } else return self.sendError(c, req.id, protocol.code.bad_params, "params.prompt (the user message) or params.prompt_upload is required");
                 const detach = protocol.getBool(p, "detach") orelse false;
-                if (!detach and self.countFor(c.id).execs + self.queuedFor(c.id) >= self.opts.max_execs_per_conn)
-                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running or queued execs/turns on this connection (max {d})", .{self.opts.max_execs_per_conn}));
-                const timeout_s = protocol.getU64(p, "timeout_s");
+                if (!detach and self.countFor(c.id).execs + self.queuedFor(c.id) >= self.maxExecs(c))
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running or queued execs/turns on this connection (max {d}; ask up to limits.max_execs_per_connection = {d} in hello.limits.max_execs)", .{ self.maxExecs(c), self.execCeiling() }));
+                const max_to_s = l.max_turn_timeout_ms / 1000;
+                const timeout_s: ?u64 = if (protocol.getU64(p, "timeout_s")) |t| blk: {
+                    if (t > max_to_s) return self.sendError(c, req.id, protocol.code.bad_params, try std.fmt.allocPrint(a, "timeout_s {d} exceeds limits.max_turn_timeout ({d} s)", .{ t, max_to_s }));
+                    break :blk t;
+                } else if (c.turn_timeout_ms != 0 and c.turn_timeout_ms != self.limits().turn_timeout_ms) @max(1, c.turn_timeout_ms / 1000) else null;
+                if (!try self.wakeFor(c, a, req.id, name, protocol.getBool(p, "wake"))) return;
+                const session = protocol.getStr(p, "session");
                 // No admission control in this backend: start at once.
                 const slots = self.backend.turnSlots(a, name) orelse {
                     if (detach) return self.sendError(c, req.id, protocol.code.unsupported, "turn --detach needs turn admission, which this backend lacks");
-                    switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = timeout_s })) {
+                    switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = timeout_s, .session = session })) {
                         .fail => |f| self.sendFail(c, req.id, f),
-                        .ok => |th| self.startTurn(c.id, c, req.id, name, th, .{ .uid = c.uid, .gid = c.gid }, prompt, timeout_s),
+                        .ok => |th| self.startTurn(c.id, c, req.id, name, th, .{ .uid = c.uid, .gid = c.gid }, prompt, timeout_s, 0),
                     }
                     return;
                 };
                 self.turnq_timeout_ms = slots.queue_timeout_ms;
-                self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued);
+                self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued, session);
+            },
+            .upload_begin => try self.uploadBegin(c, a, req),
+            .upload_data => {
+                const k = protocol.getStr(p, "upload") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.upload is required");
+                const b64 = protocol.getStr(p, "data") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.data (base64) is required");
+                const data = protocol.decodeBase64(a, b64) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return self.sendError(c, req.id, protocol.code.bad_params, "params.data is not valid base64"),
+                };
+                const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours", .{k}));
+                self.uploadChunk(c, a, req.id, u.id, protocol.getU64(p, "offset"), data);
+            },
+            .upload_raw => {
+                const k = protocol.getStr(p, "upload") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.upload is required");
+                const n = protocol.getU64(p, "raw_len") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.raw_len is required");
+                const max_raw = self.limits().l.max_raw_write;
+                if (n > max_raw) return self.sendError(c, req.id, protocol.code.too_large, try std.fmt.allocPrint(a, "raw_len {d} exceeds max_raw ({d} bytes, limits.max_raw_write); send smaller chunks", .{ n, max_raw }));
+                const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours", .{k}));
+                if (u.conn_id != c.id) return self.sendError(c, req.id, protocol.code.invalid_state, try std.fmt.allocPrint(a, "upload '{s}' is not open on this connection; resume it first (upload.begin resume)", .{k}));
+                c.raw = .{ .req_id = req.id, .upload = u.id, .upload_off = protocol.getU64(p, "offset"), .name = try self.gpa.dupe(u8, ""), .path = try self.gpa.dupe(u8, ""), .len = @intCast(n), .opts = .{} };
+            },
+            .upload_commit, .upload_abort => {
+                const k = protocol.getStr(p, "upload") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.upload is required");
+                const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours", .{k}));
+                if (req.method == .upload_abort) {
+                    self.dropUpload(a, u);
+                    var o = Obj.init(a);
+                    try o.str(a, "upload", k);
+                    try o.boolean(a, "aborted", true);
+                    return self.sendResult(c, req.id, o.value());
+                }
+                if (u.offset != u.size) return self.sendError(c, req.id, protocol.code.invalid_state, try std.fmt.allocPrint(a, "upload '{s}' has {d} of {d} bytes; send the rest first", .{ k, u.offset, u.size }));
+                var o = Obj.init(a);
+                try o.str(a, "upload", k);
+                try o.int(a, "size", u.size);
+                switch (u.purpose) {
+                    .prompt => u.committed = true,
+                    .file => {
+                        const f = self.backend.vt.upload_fs orelse return self.sendError(c, req.id, protocol.code.unsupported, "this backend cannot commit uploads");
+                        switch (f(self.backend.ptr, a, u.inst, .commit, u.tmp, u.path)) {
+                            .fail => |e| {
+                                self.dropUpload(a, u);
+                                return self.sendFail(c, req.id, e);
+                            },
+                            .ok => {},
+                        }
+                        try o.str(a, "instance", try a.dupe(u8, u.inst));
+                        try o.str(a, "path", try a.dupe(u8, u.path));
+                        self.uploads.remove(self.gpa, u);
+                    },
+                }
+                self.sendResult(c, req.id, o.value());
             },
         }
+    }
+
+    // ---- dx-limits: limits, uploads, durable processes, wake ----
+
+    fn limits(self: *Server) be.LiveLimits {
+        return self.backend.limits();
+    }
+
+    /// Daemon connection cap: limits.max_connections (Options.max_conns
+    /// stays a hard ceiling, for tests).
+    fn maxConns(self: *Server) usize {
+        if (self.backend.vt.limits == null) return self.opts.max_conns;
+        return @min(self.opts.max_conns, self.limits().l.max_connections);
+    }
+
+    fn idleMs(self: *Server) i64 {
+        if (self.backend.vt.limits == null) return self.opts.idle_timeout_ms;
+        return @intCast(@min(self.limits().l.idle_connection_ms, std.math.maxInt(i32)));
+    }
+
+    fn execCeiling(self: *Server) u64 {
+        if (self.backend.vt.limits == null) return self.opts.max_execs_per_conn;
+        return self.limits().l.max_execs_per_connection;
+    }
+
+    /// The connection's exec/turn cap: its hello ask, else 16 (v0.2), within
+    /// the ceiling (re-read: a lowered ceiling applies at once).
+    fn maxExecs(self: *Server, c: *const Conn) usize {
+        const want: u64 = if (c.max_execs != 0) c.max_execs else 16;
+        return @intCast(@min(want, self.execCeiling()));
+    }
+
+    fn limitsJson(self: *Server, a: std.mem.Allocator) !std.json.Value {
+        const ll = self.limits();
+        const l = ll.l;
+        var lo = Obj.init(a);
+        try lo.int(a, "max_connections", self.maxConns());
+        try lo.int(a, "max_execs_per_connection", self.execCeiling());
+        try lo.int(a, "idle_connection_ms", self.idleMs());
+        try lo.int(a, "max_prompt", l.max_prompt);
+        try lo.int(a, "max_prompt_upload", l.max_prompt_upload);
+        try lo.int(a, "max_queued_prompts", l.max_queued_prompts);
+        try lo.int(a, "max_raw_write", l.max_raw_write);
+        try lo.int(a, "max_upload", l.max_upload);
+        try lo.int(a, "max_uploads", l.max_uploads);
+        try lo.int(a, "upload_resume_ms", l.upload_resume_ms);
+        try lo.int(a, "turn_timeout_ms", ll.turn_timeout_ms);
+        try lo.int(a, "max_turn_timeout_ms", l.max_turn_timeout_ms);
+        try lo.str(a, "on_disconnect", @tagName(l.on_disconnect));
+        try lo.int(a, "proc_ring", l.proc_ring);
+        try lo.int(a, "max_durable_procs", l.max_durable_procs);
+        try lo.boolean(a, "auto_wake", l.auto_wake);
+        try lo.int(a, "uploads_open", self.uploads.items.items.len);
+        try lo.int(a, "durable_procs", self.durables.items.len);
+        return lo.value();
+    }
+
+    /// Auto-wake (limits.auto_wake or the request's `wake`): a hibernated
+    /// instance is resumed before the turn or exec. false = answered.
+    fn wakeFor(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, asked: ?bool) !bool {
+        if (!(asked orelse self.limits().l.auto_wake)) return true;
+        const rows = switch (self.backend.list(a)) {
+            .fail => return true,
+            .ok => |r| r,
+        };
+        const st = for (rows) |r| {
+            if (std.mem.eql(u8, r.name, name)) break r.state;
+        } else return true; // the request itself says not found
+        if (!std.mem.eql(u8, st, "evicted") and !std.mem.eql(u8, st, "hibernated")) return true;
+        switch (self.backend.lifecycle(a, name, .@"resume")) {
+            .fail => |f| {
+                self.sendError(c, id, f.code, try std.fmt.allocPrint(a, "instance '{s}' is hibernated and could not be woken: {s}", .{ name, f.message }));
+                return false;
+            },
+            .ok => {
+                self.log("woke {s} for a request (auto-wake)", .{name});
+                return true;
+            },
+        }
+    }
+
+    fn uploadBegin(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request) !void {
+        const p = req.params;
+        const l = self.limits().l;
+        if (protocol.getStr(p, "resume")) |k| {
+            const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours (it expired after limits.upload_resume, was committed or aborted)", .{k}));
+            if (u.conn_id != 0 and u.conn_id != c.id) {
+                if (self.conns.get(u.conn_id) != null) return self.sendError(c, req.id, protocol.code.busy, try std.fmt.allocPrint(a, "upload '{s}' is open on another connection", .{k}));
+            }
+            u.conn_id = c.id;
+            return self.sendUploadState(c, a, req.id, u);
+        }
+        const purpose_s = protocol.getStr(p, "purpose") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.purpose (\"prompt\" or \"file\") or params.resume is required");
+        const purpose = std.meta.stringToEnum(upload.Purpose, purpose_s) orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.purpose must be \"prompt\" or \"file\"");
+        const size = protocol.getU64(p, "size") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.size (total bytes) is required");
+        if (self.uploads.countFor(c.id) >= l.max_uploads)
+            return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many open uploads on this connection (max {d}, limits.max_uploads)", .{l.max_uploads}));
+        switch (purpose) {
+            .prompt => {
+                if (size == 0 or size > l.max_prompt_upload)
+                    return self.sendError(c, req.id, protocol.code.too_large, try std.fmt.allocPrint(a, "a prompt upload is 1..{d} bytes (limits.max_prompt_upload); got {d}", .{ l.max_prompt_upload, size }));
+                if (self.turnq_bytes + self.uploads.prompt_bytes + size > l.max_queued_prompts)
+                    return self.sendError(c, req.id, protocol.code.limit_reached, "queued prompts and prompt uploads hold too much memory (limits.max_queued_prompts); retry later");
+                const u = try self.uploads.create(self.gpa, c.uid, c.id, .prompt, size);
+                self.sendUploadState(c, a, req.id, u);
+            },
+            .file => {
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required for a file upload");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const path = protocol.getStr(p, "path") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.path (workspace-relative) is required");
+                if (be.safeRelPath(path) == null) return self.sendError(c, req.id, protocol.code.bad_params, "path must be relative to the workspace, without '..'");
+                if (size > l.max_upload)
+                    return self.sendError(c, req.id, protocol.code.too_large, try std.fmt.allocPrint(a, "upload of {d} bytes exceeds limits.max_upload ({d})", .{ size, l.max_upload }));
+                const u = try self.uploads.create(self.gpa, c.uid, c.id, .file, size);
+                u.inst = self.gpa.dupe(u8, name) catch |e| {
+                    self.uploads.remove(self.gpa, u);
+                    return e;
+                };
+                u.path = self.gpa.dupe(u8, path) catch |e| {
+                    self.uploads.remove(self.gpa, u);
+                    return e;
+                };
+                u.tmp = upload.tmpPath(self.gpa, path, u.id) catch |e| {
+                    self.uploads.remove(self.gpa, u);
+                    return e;
+                };
+                // The temp file exists (and its path is checked) from the start.
+                switch (self.backend.write(a, name, u.tmp, "", .{})) {
+                    .fail => |f| {
+                        self.uploads.remove(self.gpa, u);
+                        return self.sendFail(c, req.id, f);
+                    },
+                    .ok => {},
+                }
+                self.sendUploadState(c, a, req.id, u);
+            },
+        }
+    }
+
+    fn sendUploadState(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, u: *const upload.Upload) void {
+        var o = Obj.init(a);
+        o.str(a, "upload", a.dupe(u8, u.key()) catch "") catch {};
+        o.int(a, "offset", u.offset) catch {};
+        o.int(a, "size", u.size) catch {};
+        o.str(a, "purpose", @tagName(u.purpose)) catch {};
+        self.sendResult(c, id, o.value());
+    }
+
+    /// Remove an upload and its temp file.
+    fn dropUpload(self: *Server, a: std.mem.Allocator, u: *upload.Upload) void {
+        if (u.purpose == .file and u.tmp.len > 0) if (self.backend.vt.upload_fs) |f| {
+            _ = f(self.backend.ptr, a, u.inst, .remove, u.tmp, "");
+        };
+        self.uploads.remove(self.gpa, u);
+    }
+
+    fn expireUploads(self: *Server, a: std.mem.Allocator, now: i64) void {
+        const keep = self.limits().l.upload_resume_ms;
+        while (self.uploads.expired(now, keep)) |u| {
+            self.log("upload {s}: not resumed within {d} ms; removed", .{ u.key(), keep });
+            self.dropUpload(a, u);
+        }
+    }
+
+    /// One chunk (upload.data or an upload.raw body) of upload `uid`.
+    fn uploadChunk(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, uid: u32, offset: ?u64, data: []const u8) void {
+        const u = for (self.uploads.items.items) |x| {
+            if (x.id == uid and x.owner == c.uid) break x;
+        } else return self.sendError(c, id, protocol.code.not_found, "upload not found (expired or aborted)");
+        if (u.conn_id != c.id) {
+            if (u.conn_id != 0 and self.conns.get(u.conn_id) != null) return self.sendError(c, id, protocol.code.busy, "upload is open on another connection");
+            u.conn_id = c.id;
+        }
+        if (upload.chunkRefusal(u, offset, data.len)) |why| return self.sendError(c, id, protocol.code.bad_params, switch (why) {
+            .committed => "upload already committed",
+            .wrong_offset => std.fmt.allocPrint(a, "chunk offset {d} does not follow: the daemon has {d} bytes of upload {s} (resend from there)", .{ offset.?, u.offset, u.key() }) catch "chunk offset does not follow",
+            .past_size => std.fmt.allocPrint(a, "chunk would take upload {s} past its declared size {d}", .{ u.key(), u.size }) catch "chunk past the declared size",
+        });
+        switch (u.purpose) {
+            .prompt => u.buf.appendSlice(self.gpa, data) catch return self.sendError(c, id, protocol.code.internal, "out of memory"),
+            .file => switch (self.backend.write(a, u.inst, u.tmp, data, .{ .append = true })) {
+                // Quota checked as it streams: a refused chunk ends the upload.
+                .fail => |f| {
+                    const k = a.dupe(u8, u.key()) catch "";
+                    self.dropUpload(a, u);
+                    return self.sendError(c, id, f.code, std.fmt.allocPrint(a, "upload {s} stopped and removed: {s}", .{ k, f.message }) catch f.message);
+                },
+                .ok => {},
+            },
+        }
+        u.offset += data.len;
+        self.sendUploadState(c, a, id, u);
+    }
+
+    fn validProcName(n: []const u8) bool {
+        if (n.len == 0 or n.len > 64 or n[0] == '-' or n[0] == '.') return false;
+        for (n) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-')) return false;
+        return true;
+    }
+
+    fn findDurable(self: *Server, inst: []const u8, name: []const u8) ?usize {
+        for (self.durables.items, 0..) |d, i| if (std.mem.eql(u8, d.inst, inst) and std.mem.eql(u8, d.name, name)) return i;
+        return null;
+    }
+
+    /// A durable process may start on `inst` (name free, under
+    /// limits.max_durable_procs; an ended one is dropped to make room).
+    fn durableRefusal(self: *Server, a: std.mem.Allocator, inst: []const u8, name: ?[]const u8) !?protocol.ErrorBody {
+        if (name) |n| if (self.findDurable(inst, n)) |i| {
+            const d = self.durables.items[i];
+            if (d.exec != null) return .{ .code = protocol.code.exists, .message = try std.fmt.allocPrint(a, "process '{s}' is already running on '{s}'; attach to it (proc.attach) or pick another name", .{ n, inst }) };
+            _ = self.durables.orderedRemove(i);
+            self.freeDurable(d);
+        };
+        const max = self.limits().l.max_durable_procs;
+        var n_inst: usize = 0;
+        var oldest_done: ?usize = null;
+        for (self.durables.items, 0..) |d, i| if (std.mem.eql(u8, d.inst, inst)) {
+            n_inst += 1;
+            if (d.exec == null and oldest_done == null) oldest_done = i;
+        };
+        if (n_inst < max) return null;
+        if (oldest_done) |i| {
+            self.freeDurable(self.durables.orderedRemove(i));
+            return null;
+        }
+        return .{ .code = protocol.code.limit_reached, .message = try std.fmt.allocPrint(a, "instance '{s}' has {d} durable processes running (limits.max_durable_procs)", .{ inst, max }) };
+    }
+
+    fn newDurable(self: *Server, e: *Exec, inst: []const u8, name: ?[]const u8, owner: u32) ?*Durable {
+        const d = self.gpa.create(Durable) catch return null;
+        const nm = if (name) |n| self.gpa.dupe(u8, n) catch null else std.fmt.allocPrint(self.gpa, "p{d}", .{e.id}) catch null;
+        const in = self.gpa.dupe(u8, inst) catch null;
+        if (nm == null or in == null) {
+            if (nm) |x| self.gpa.free(x);
+            if (in) |x| self.gpa.free(x);
+            self.gpa.destroy(d);
+            return null;
+        }
+        d.* = .{ .inst = in.?, .name = nm.?, .owner = owner, .ring = .{ .cap = @intCast(self.limits().l.proc_ring) }, .exec = e };
+        self.durables.append(self.gpa, d) catch {
+            self.freeDurable(d);
+            return null;
+        };
+        e.durable = d;
+        return d;
+    }
+
+    /// The instance was destroyed or hibernated: every attach to its named
+    /// processes ends now (final reply `ended`), and its durable processes
+    /// are forgotten (a running one finishes as a plain exec of its current
+    /// client), so nothing of it reaches a later same-named instance.
+    fn retireAttaches(self: *Server, a: std.mem.Allocator, inst: []const u8, why: []const u8) void {
+        var i: usize = 0;
+        while (i < self.attaches.items.len) {
+            const at = self.attaches.items[i];
+            if (!std.mem.eql(u8, at.inst, inst)) {
+                i += 1;
+                continue;
+            }
+            if (self.conns.get(at.conn_id)) |c| {
+                var o = Obj.init(a);
+                o.str(a, "ended", why) catch {};
+                o.int(a, "offset", at.off) catch {};
+                self.sendResult(c, at.req_id, o.value());
+            }
+            self.freeAttach(self.attaches.swapRemove(i));
+        }
+        i = 0;
+        while (i < self.durables.items.len) {
+            const d = self.durables.items[i];
+            if (std.mem.eql(u8, d.inst, inst)) {
+                _ = self.durables.orderedRemove(i);
+                self.freeDurable(d);
+            } else i += 1;
+        }
+    }
+
+    fn freeDurable(self: *Server, d: *Durable) void {
+        if (d.exec) |e| e.durable = null;
+        d.ring.deinit(self.gpa);
+        self.gpa.free(d.inst);
+        self.gpa.free(d.name);
+        self.gpa.destroy(d);
+    }
+
+    fn expireDurables(self: *Server, now: i64) void {
+        var i: usize = 0;
+        while (i < self.durables.items.len) {
+            const d = self.durables.items[i];
+            if (d.exec == null and now - d.done_ms >= durable_mod.keep_done_ms) {
+                _ = self.durables.orderedRemove(i);
+                self.freeDurable(d);
+            } else i += 1;
+        }
+    }
+
+    /// proc.attach: replay a durable process's ring from `since`, then
+    /// stream it live (or end with its exit status if it already ended).
+    fn procAttach(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request) !void {
+        const p = req.params;
+        const inst = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+        const name = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+        const idx = self.findDurable(inst, name) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no durable process '{s}' on '{s}' (it may have ended more than 10 minutes ago, or the daemon restarted)", .{ name, inst }));
+        const d = self.durables.items[idx];
+        if (d.owner != c.uid and !self.isAdmin(c)) return self.sendError(c, req.id, protocol.code.permission_denied, "not your process");
+        if (d.exec) |e| if (e.conn_id != 0 and !(e.conn_id == c.id and e.req_id == req.id)) {
+            // Taken over: the previous client's attach ends.
+            if (self.conns.get(e.conn_id)) |old| {
+                var o = Obj.init(a);
+                try o.boolean(a, "detached", true);
+                try o.int(a, "offset", d.ring.total);
+                self.sendResult(old, e.req_id, o.value());
+            }
+            e.conn_id = 0;
+        };
+        var it = d.ring.from(protocol.getU64(p, "since") orelse 0);
+        while (it.next()) |pc| self.queue(c, .{ .chunk = .{ .id = req.id, .stream = if (pc.stream == .stdout) .stdout else .stderr, .data = pc.data } });
+        if (d.exec) |e| {
+            e.conn_id = c.id;
+            e.req_id = req.id;
+            return;
+        }
+        var o = Obj.init(a);
+        try o.int(a, "exit_code", d.exit_code);
+        if (d.signal != 0) try o.int(a, "signal", d.signal);
+        try o.int(a, "offset", d.ring.total);
+        try o.str(a, "proc", try a.dupe(u8, d.name));
+        self.sendResult(c, req.id, o.value());
+        _ = self.durables.orderedRemove(idx);
+        self.freeDurable(d);
     }
 
     /// Both write forms end here (raw bodies once fully read, so a denied
@@ -1684,7 +2844,7 @@ pub const Server = struct {
 
     /// startExec for an agent turn: the sink parses stdout; a deadline
     /// and the instance cgroup kill the whole tree on timeout.
-    fn startTurn(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, name: []const u8, th: be.TurnHandle, caller: be.Caller, prompt: []const u8, timeout_s: ?u64) void {
+    fn startTurn(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, name: []const u8, th: be.TurnHandle, caller: be.Caller, prompt: []const u8, timeout_s: ?u64, waited_ms: u64) void {
         const before = self.execs.items.len;
         self.startExecFor(conn_id, c, req_id, th.exec);
         if (self.execs.items.len == before) {
@@ -1697,6 +2857,8 @@ pub const Server = struct {
             return;
         }
         const e = self.execs.items[self.execs.items.len - 1];
+        self.metrics.turnStarted(waited_ms);
+        self.metricsDirty();
         e.turn = th.sink;
         e.kill_fd = th.kill_fd;
         e.turn_name = self.gpa.dupe(u8, name) catch &.{};
@@ -1714,11 +2876,11 @@ pub const Server = struct {
     fn requeueTurn(self: *Server, a: std.mem.Allocator, e: *Exec) ?protocol.ErrorBody {
         const caller = e.turn_caller;
         const slots = self.backend.turnSlots(a, e.turn_name) orelse {
-            switch (self.backend.turn(a, caller, .{ .name = e.turn_name, .prompt = e.turn_prompt, .timeout_s = e.turn_timeout_s })) {
+            switch (self.backend.turn(a, caller, .{ .name = e.turn_name, .prompt = e.turn_prompt, .timeout_s = e.turn_timeout_s, .session = if (e.turn_session.len > 0) e.turn_session else null })) {
                 .fail => |f| return f,
                 .ok => |th| {
                     const before = self.execs.items.len;
-                    self.startTurn(e.conn_id, self.conns.get(e.conn_id), e.req_id, e.turn_name, th, caller, e.turn_prompt, e.turn_timeout_s);
+                    self.startTurn(e.conn_id, self.conns.get(e.conn_id), e.req_id, e.turn_name, th, caller, e.turn_prompt, e.turn_timeout_s, 0);
                     if (self.execs.items.len > before) self.execs.items[self.execs.items.len - 1].retried = true;
                     return null;
                 },
@@ -1744,6 +2906,7 @@ pub const Server = struct {
             .created_ms = ck.created_ms,
             .owner = self.backend.owner(e.turn_name),
             .retried = true,
+            .session = if (e.turn_session.len > 0) (self.gpa.dupe(u8, e.turn_session) catch &.{}) else &.{},
         };
         _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
             self.gpa.free(nm);
@@ -1773,6 +2936,13 @@ pub const Server = struct {
         self.turnq_bytes -|= q.prompt.len;
         self.gpa.free(q.name);
         self.gpa.free(q.prompt);
+        self.gpa.free(q.session);
+    }
+
+    fn attachesFor(self: *const Server, conn_id: u32) usize {
+        var n: usize = 0;
+        for (self.attaches.items) |at| n += @intFromBool(at.conn_id == conn_id);
+        return n;
     }
 
     fn queuedFor(self: *const Server, conn_id: u32) usize {
@@ -1861,14 +3031,15 @@ pub const Server = struct {
     /// Nothing starts here: the next loop pass dispatches (pumpTurns) and
     /// then announces what still waits (`<inst>.turn.queued`, and the
     /// `--detach` reply).
-    fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32) void {
+    fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32, session: ?[]const u8) void {
         const ck = self.backend.turnCheck(a, name) orelse be.TurnCheck{};
         if (ck.err) |f| return self.sendFail(c, req_id, f);
-        if (prompt.len == 0 or prompt.len > 128 * 1024)
-            return self.sendError(c, req_id, protocol.code.bad_params, "prompt must be 1 byte to 128 KiB");
+        const lq = self.limits().l;
+        if (prompt.len == 0 or prompt.len > lq.max_prompt_upload)
+            return self.sendError(c, req_id, protocol.code.bad_params, std.fmt.allocPrint(a, "prompt must be 1 byte to {d} bytes (limits.max_prompt_upload)", .{lq.max_prompt_upload}) catch "prompt too large");
         if (self.turnq.count() >= max_queued)
             return self.sendError(c, req_id, protocol.code.limit_reached, std.fmt.allocPrint(a, "the turn queue is full ({d} waiting, governor.max_queued_turns); retry later", .{self.turnq.count()}) catch "the turn queue is full");
-        if (self.turnq_bytes + prompt.len > max_queued_prompt_bytes)
+        if (self.turnq_bytes + self.uploads.prompt_bytes + prompt.len > lq.max_queued_prompts)
             return self.sendError(c, req_id, protocol.code.limit_reached, "queued prompts hold too much memory; retry later");
         const nm = self.gpa.dupe(u8, name) catch return self.sendError(c, req_id, protocol.code.internal, "out of memory");
         const pr = self.gpa.dupe(u8, prompt) catch {
@@ -1887,10 +3058,12 @@ pub const Server = struct {
             .since_ms = loop_mod.nowMs(),
             .created_ms = ck.created_ms,
             .owner = self.backend.owner(name),
+            .session = if (session) |sn| (self.gpa.dupe(u8, sn) catch &.{}) else &.{},
         };
         _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
             self.gpa.free(nm);
             self.gpa.free(pr);
+            self.gpa.free(q.session);
             return self.sendError(c, req_id, protocol.code.internal, "out of memory");
         };
         self.turnq_bytes += pr.len;
@@ -2035,7 +3208,7 @@ pub const Server = struct {
         defer self.freeQueued(q);
         const conn: ?*Conn = if (q.conn_id != 0) self.conns.get(q.conn_id) else null;
         const reply: ?*Conn = if (q.reply_conn != 0) self.conns.get(q.reply_conn) else null;
-        switch (self.backend.turn(a, .{ .uid = q.uid, .gid = q.gid }, .{ .name = q.name, .prompt = q.prompt, .timeout_s = q.timeout_s })) {
+        switch (self.backend.turn(a, .{ .uid = q.uid, .gid = q.gid }, .{ .name = q.name, .prompt = q.prompt, .timeout_s = q.timeout_s, .session = if (q.session.len > 0) q.session else null })) {
             .fail => |f| {
                 if (conn) |cn| {
                     self.sendFail(cn, q.req_id, f);
@@ -2061,8 +3234,9 @@ pub const Server = struct {
                     self.sendResult(cn, q.req_id, o.value());
                 };
                 const before = self.execs.items.len;
-                self.startTurn(q.conn_id, conn, q.req_id, q.name, th, .{ .uid = q.uid, .gid = q.gid }, q.prompt, q.timeout_s);
+                self.startTurn(q.conn_id, conn, q.req_id, q.name, th, .{ .uid = q.uid, .gid = q.gid }, q.prompt, q.timeout_s, @intCast(@max(0, loop_mod.nowMs() - q.since_ms)));
                 if (q.retried and self.execs.items.len > before) self.execs.items[self.execs.items.len - 1].retried = true;
+                if (q.session.len > 0 and self.execs.items.len > before) self.execs.items[self.execs.items.len - 1].turn_session = self.gpa.dupe(u8, q.session) catch &.{};
             },
         }
     }
@@ -2402,6 +3576,9 @@ pub const Server = struct {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         const fin = sink.finish(ar.allocator(), end);
+        const how = metrics_mod.Collector.classify(end, fin.result);
+        self.metrics.turnEnded(e.turn_name, how[1], how[0], loop_mod.wallMs());
+        self.metricsDirty();
         self.sendTurnEvents(e, conn, fin.events);
         // The stored session was lost (and cleared): the same turn once
         // more, fresh, for the same client, through the admission queue
@@ -2478,6 +3655,7 @@ pub const Server = struct {
         self.gpa.free(e.turn_name);
         self.gpa.free(e.inst);
         self.gpa.free(e.turn_prompt);
+        self.gpa.free(e.turn_session);
         e.coalesced.deinit(self.gpa);
         closeFd(e.oom_fd);
         closeFd(e.cg_fd);
@@ -2520,8 +3698,9 @@ pub const Server = struct {
                         defer ar.deinit();
                         self.sendTurnEvents(e, c, sink.stdout(ar.allocator(), buf[0..r]));
                     } else sink.stderr(buf[0..r]);
-                } else if (c) |conn| {
-                    self.queue(conn, .{ .chunk = .{ .id = e.req_id, .stream = if (kind == .exec_out) .stdout else .stderr, .data = buf[0..r] } });
+                } else {
+                    if (e.durable) |d| d.ring.append(self.gpa, if (kind == .exec_out) .stdout else .stderr, buf[0..r]) catch {};
+                    if (c) |conn| self.queue(conn, .{ .chunk = .{ .id = e.req_id, .stream = if (kind == .exec_out) .stdout else .stderr, .data = buf[0..r] } });
                 }
             },
             .exec_pid => {
@@ -2576,6 +3755,21 @@ pub const Server = struct {
             return;
         }
         if (e.exited and e.out_fd < 0 and e.err_fd < 0) {
+            if (e.durable) |d| {
+                d.exit_code = e.exit_code;
+                d.signal = e.signal;
+                d.done_ms = loop_mod.nowMs();
+                d.exec = null;
+                e.durable = null;
+                if (c != null) {
+                    // Its client saw the end: nothing left to attach to.
+                    for (self.durables.items, 0..) |x, i| if (x == d) {
+                        _ = self.durables.orderedRemove(i);
+                        break;
+                    };
+                    self.freeDurable(d);
+                }
+            }
             if (c) |conn| {
                 if (e.stop_len > 0) {
                     self.sendError(conn, e.req_id, protocol.code.limit_reached, e.stop_msg[0..e.stop_len]);
@@ -2886,7 +4080,29 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "memory_max", r.memory_max);
     try o.int(a, "last_active_ms", r.last_active_ms);
     if (r.warning.len > 0) try o.str(a, "warning", r.warning);
+    if (r.last_exit.len > 0) {
+        try o.str(a, "last_exit", r.last_exit);
+        // A program instance's last result is how its run ended (an agent
+        // instance's is its last turn, added by the server).
+        if (r.agent.len == 0) {
+            var lr = Obj.init(a);
+            try lr.boolean(a, "ok", false);
+            try lr.str(a, "code", r.last_exit);
+            try lr.str(a, "message", r.last_exit_message);
+            try lr.int(a, "ended_ms", r.last_exit_ms);
+            try o.put(a, "last_result", lr.value());
+        }
+    }
     try o.boolean(a, "has_program", r.has_program);
+    if (r.profile.len > 0) try o.str(a, "profile", r.profile);
+    if (r.park.len > 0) {
+        try o.str(a, "park", r.park);
+        try o.int(a, "swap_bytes", r.swap_bytes);
+    }
+    if (r.checkpoints > 0) {
+        try o.int(a, "checkpoints", r.checkpoints);
+        try o.int(a, "checkpoint_bytes", r.checkpoint_bytes);
+    }
     if (r.storage_mode.len > 0) {
         try o.int(a, "storage_used", r.storage_used);
         try o.int(a, "storage_max", r.storage_max);
@@ -2897,6 +4113,9 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
         if (r.storage_reason.len > 0) try o.str(a, "storage_reason", r.storage_reason);
         if (r.storage_action.len > 0) try o.str(a, "storage_action", r.storage_action);
     }
+    if (r.procs > 0) try o.int(a, "procs", r.procs);
+    if (r.sessions > 0) try o.int(a, "sessions", r.sessions);
+    if (r.anchor) try o.boolean(a, "anchor", true);
     if (r.agent.len > 0) {
         try o.str(a, "agent", r.agent);
         if (r.agent_turn.len > 0) try o.str(a, "turn", r.agent_turn);
@@ -2909,6 +4128,21 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
         try o.put(a, "agent_usage", u.value());
     }
     return o.value();
+}
+
+test "b3-proc: an OOM-killed program instance's row carries last_exit and last_result" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const v = try rowJson(a, .{ .name = "x", .state = "idle", .last_exit = "oom", .last_exit_ms = 7, .last_exit_message = "out of memory: killed by the kernel OOM killer (signal 9) at its memory_max 64 MiB" });
+    try std.testing.expectEqualStrings("oom", protocol.getStr(v, "last_exit").?);
+    const lr = protocol.getField(v, "last_result").?;
+    try std.testing.expectEqual(@as(?bool, false), protocol.getBool(lr, "ok"));
+    try std.testing.expectEqualStrings("oom", protocol.getStr(lr, "code").?);
+    try std.testing.expect(std.mem.startsWith(u8, protocol.getStr(lr, "message").?, "out of memory"));
+    const plain = try rowJson(a, .{ .name = "y", .state = "idle" });
+    try std.testing.expect(protocol.getField(plain, "last_exit") == null);
+    try std.testing.expect(protocol.getField(plain, "last_result") == null);
 }
 
 test "peer policy" {

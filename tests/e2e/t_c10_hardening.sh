@@ -33,13 +33,14 @@ sed -e 's|^PATH=/usr/sbin:/usr/bin:/sbin:/bin$|PATH=${PELICAN_TEST_PATH:+$PELICA
   "$I" >"$TI"
 [[ "$(grep -c 'PELICAN_TEST_' "$TI")" == 2 ]] || fail "test copy of install.sh: patch points moved: $(grep -n 'PELICAN_TEST_' "$TI")"
 
-# ---- shipped units: default KillMode, Delegate=yes, no env overrides ----
+# ---- shipped units: KillMode=mixed, Delegate=yes, no env overrides ----
 for u in pelican.service pelican-user.service; do
   f="$repo/packaging/$u"
   grep -qx 'Delegate=yes' "$f" || fail "$u: no Delegate=yes"
-  if grep -E '^KillMode=' "$f" | grep -vqx 'KillMode=control-group'; then
-    fail "$u: KillMode is not the default control-group: $(grep ^KillMode= "$f")"
-  fi
+  # mixed: SIGTERM to the daemon, then SIGKILL to the whole tree (a crash
+  # is not held up by instance inits ignoring SIGTERM). process/none would
+  # let instances outlive the daemon.
+  grep -qx 'KillMode=mixed' "$f" || fail "$u: KillMode is not mixed: $(grep ^KillMode= "$f")"
   if grep -Eq '^(Environment|EnvironmentFile|PassEnvironment)=' "$f" || grep -v '^#' "$f" | grep -q 'PELICAN_'; then
     fail "$u: sets environment overrides: $(grep -E 'Environment|PELICAN_' "$f")"
   fi

@@ -7,7 +7,7 @@ const exit = @import("../ctx.zig").exit;
 
 pub const help = @import("help.zig");
 
-pub const version = "0.2.0-alpha.1";
+pub const version = "0.3.0-alpha.1";
 
 /// Git commit the binary was built from, or "unknown". Filled from a
 /// `build_options` module re-exported by the root source file
@@ -320,7 +320,7 @@ test "help --help describes help" {
 test "every routed command has help text" {
     const routes = @import("../main.zig").routes;
     for (routes) |r| {
-        var buf: [2048]u8 = undefined;
+        var buf: [4096]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try std.testing.expect(try writeCommandHelp(&w, r.name));
     }

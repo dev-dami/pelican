@@ -19,41 +19,95 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--agent KIND] [--model M] [--tools LIST] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
-    \\no program: `exec` has nothing to enter until you spawn it again with
-    \\a command.
+    \\no program: `exec` has nothing to enter. A name already in use is
+    \\refused, so to give it a program `destroy` it and `spawn` it again
+    \\with a command.
     \\
     \\  --image NAME      rootfs image to use (default: host, else minimal;
     \\                    with --agent: agent, else host)
     \\  --memory SIZE     memory cap (memory.max), e.g. 512M, 1G, 1.5GiB;
-    \\                    within instance.memory_min..memory_max
+    \\                    within instance.memory_min..memory_max (or the
+    \\                    profile's memory_min..memory_max)
     \\  --cpu-weight N    cgroup cpu.weight, 1..10000
+    \\  --profile NAME    a [profiles.NAME] from the config: memory, cpu,
+    \\                    pids, swap and storage limits, evictable or not
+    \\                    (default: instance.profile, if set)
     \\  --agent KIND      a per-turn agent instance (claude or codex): no
     \\                    program; each `pelican turn` runs the CLI once
     \\  --model M         agent model (default: the CLI's); codex offers
     \\                    its shell tool only for a model it knows, e.g.
     \\                    --model gpt-5.1-codex
     \\  --tools LIST      claude tools allowed without a prompt (a,b,c)
+    \\  --mcp NAME=SPEC   an MCP server for this agent (repeatable). SPEC is a
+    \\                    command line (stdio: runs inside the instance), an
+    \\                    http(s) URL (remote: through the network policy), or
+    \\                    JSON {"command","args","env"} / {"url","headers"}
+    \\  --hooks FILE      Claude Code hooks JSON (codex reads the same schema);
+    \\                    the hooks run inside the instance
+    \\  --settings FILE   settings fragment (JSON) merged into the CLI's own
+    \\                    config; only known-safe keys (model, presentation,
+    \\                    checked env) are accepted, others are refused
+    \\  --instructions FILE
+    \\                    written to the workspace as CLAUDE.md (claude) or
+    \\                    AGENTS.md (codex), which the CLI reads every turn
     \\
     \\Example:
     \\  pelican spawn review-agent --memory 1G -- sleep infinity
     \\  pelican spawn helper --agent claude
     \\
     },
-    .{ .name = "exec", .group = .instances, .summary = "run a command inside an instance", .usage = "exec <name> -- <command> [args...]", .body =
+    .{ .name = "exec", .group = .instances, .summary = "run a command inside an instance", .usage = "exec <name> [--detach] [--name PROC] [--wake] -- <command> [args...]", .body =
     \\Runs <command> in instance <name> next to its program and streams its
     \\output. The exit code of pelican is the exit code of the command.
     \\A command killed for exceeding the memory cap exits 137 and pelican
     \\says so; raise the cap with `spawn --memory`.
     \\
+    \\  --detach      start it as a durable process and return at once; it
+    \\                runs on with its output kept (limits.proc_ring) and
+    \\                prints its name; follow it with `pelican attach`
+    \\  --name PROC   name the durable process (default p<n>); with or
+    \\                without --detach it survives this client exiting
+    \\  --wake        resume a hibernated instance first
+    \\
     \\Example:
     \\  pelican exec review-agent -- make test
+    \\  pelican exec review-agent --detach --name build -- make all
+    \\  pelican attach review-agent build
     \\
     },
-    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--timeout DURATION] [--detach] [--json]", .body =
+    .{ .name = "attach", .group = .instances, .summary = "follow a durable process started with exec --detach/--name", .usage = "attach <name> <proc> [--since N]", .body =
+    \\Replays the output a durable process kept (from byte N, default 0),
+    \\then streams the rest live. Exits with the process's exit code once it
+    \\ends. Attaching from another client takes the process over (this one
+    \\then stops, exit 0). A process that ended is kept 10 minutes for one
+    \\last attach. Durable processes are not kept across a daemon restart.
+    \\Without a durable process of that name, attaches to the named
+    \\process <proc> (same as pelican proc attach). Destroying or
+    \\hibernating the instance ends the attach (exit 1).
+    \\
+    \\  --since N   start the replay at byte offset N of its output
+    \\
+    },
+    .{ .name = "upload", .group = .instances, .summary = "stream a local file of any size into an instance", .usage = "upload <name> <local-file> <path> [--resume UPLOAD]", .body =
+    \\Copies <local-file> to <path> in the instance workspace in chunks, up
+    \\to limits.max_upload (4 GiB by default), checked against the
+    \\instance's storage limit as it arrives. The file appears at <path>
+    \\only once every byte arrived (it replaces a file there). The upload
+    \\id is printed first (stderr); if the transfer is cut off, run the same
+    \\command with --resume <id> within limits.upload_resume (10 min) to
+    \\send only the rest.
+    \\
+    \\  --resume UPLOAD   continue an interrupted upload at the daemon's offset
+    \\
+    \\Example:
+    \\  pelican upload helper ./dataset.tar data/dataset.tar
+    \\
+    },
+    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--session S] [--timeout DURATION] [--wake] [--detach] [--json]", .body =
     \\Runs the instance's agent CLI (claude or codex) once, headless, on
     \\<prompt>, resuming the agent's session from the previous turn. The
     \\reply streams to stdout; tool calls and usage go to stderr. Between
@@ -65,18 +119,71 @@ pub const commands = [_]Command{
     \\Exit code: 0 when the agent reports success, 1 otherwise, 124 on a
     \\timeout.
     \\
+    \\  --prompt-file F   read the prompt from file F (then no <prompt>);
+    \\                    one over 124 KiB is sent by upload (up to
+    \\                    limits.max_prompt_upload, 8 MiB) and reaches the
+    \\                    agent on stdin
     \\  --timeout D       kill the turn (its whole process tree) after D,
     \\                    e.g. 90s, 10m (default: agents.turn_timeout)
+    \\  --wake            resume a hibernated instance first
     \\  --detach          return once the turn is queued or started; it
     \\                    runs on after the client exits (follow it to
     \\                    its end with pelican await --until result <name>)
     \\  --json            print every event as a JSON line
+    \\  --session S       run in agent session S (pelican session open);
+    \\                    default: `default`, or the instance's only one
     \\
     \\Example:
     \\  pelican spawn helper --agent claude
     \\  pelican turn helper "add a README with build steps"
     \\
     },
+    .{ .name = "proc start", .group = .instances, .summary = "start a named process (a service) in an instance", .usage = "proc start <name> <proc> [--restart never|on-failure|always] [--cwd DIR] [--env K=V,...] [--tty] [--rows N] [--cols N] -- <command> [args...]", .body =
+    \\Starts <command> as process <proc> inside instance <name>: it joins the
+    \\instance's namespaces (its program, or a small namespace anchor that
+    \\an agent instance starts on demand) and its own cgroup leaf p-<proc>.
+    \\It runs on after the client exits; its output is kept in a 1 MiB ring
+    \\that `proc attach` replays (a service's output also goes to a file, so
+    \\it survives a daemon restart). --cwd is relative to /workspace.
+    \\--tty gives it a terminal (a pty, --rows x --cols, default 24x80)
+    \\instead of pipes; `pelican term` attaches to one interactively.
+    \\
+    \\Example:
+    \\  pelican proc start helper web -- python3 -m http.server 8000
+    \\
+    },
+    .{ .name = "term", .group = .instances, .summary = "an interactive terminal in an instance", .usage = "term <name> [<proc>] [-- <command> [args...]]", .body =
+    \\Attaches this terminal (raw mode) to terminal process <proc> of
+    \\instance <name>; without <proc> it starts a new one, `term-<n>`,
+    \\running <command> (default: sh). Window size changes follow. The
+    \\process ends when its shell exits; closing the client detaches (the
+    \\process runs on; `pelican term <name> <proc>` reattaches).
+    \\
+    \\Example:
+    \\  pelican term helper
+    \\
+    },
+    .{ .name = "proc ls", .group = .instances, .summary = "list an instance's processes", .usage = "proc ls <name> [--json]" },
+    .{ .name = "proc attach", .group = .instances, .summary = "stream a process's output (replayed from its ring)", .usage = "proc attach <name> <proc> [--since OFFSET]", .body =
+    \\Prints the output process <proc> kept (from byte OFFSET, default the
+    \\oldest kept) and then what it writes, until it exits; exits with its
+    \\exit code. Closing the client detaches; the process runs on.
+    \\
+    },
+    .{ .name = "proc input", .group = .instances, .summary = "write to a process's stdin", .usage = "proc input <name> <proc> [<text>] [--eof]" },
+    .{ .name = "proc kill", .group = .instances, .summary = "signal a process (default TERM)", .usage = "proc kill <name> <proc> [--signal TERM|KILL|INT|HUP|STOP|CONT]" },
+    .{ .name = "session open", .group = .instances, .summary = "open another agent session in an instance", .usage = "session open <name> <session> --agent claude|codex [--model M] [--tools a,b]", .body =
+    \\An instance holds any number of agent sessions, each with its own
+    \\agent, model, harness session and usage; `turn --session S` runs in
+    \\one. Turns of one instance still run one at a time.
+    \\
+    \\Example:
+    \\  pelican session open helper review --agent codex
+    \\  pelican turn helper "review the last commit" --session review
+    \\
+    },
+    .{ .name = "session ls", .group = .instances, .summary = "list an instance's agent sessions", .usage = "session ls <name> [--json]" },
+    .{ .name = "session close", .group = .instances, .summary = "forget an agent session", .usage = "session close <name> <session>" },
     .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <name> <path> [--offset N] [--length N]", .body =
     \\Writes the contents of <path>, relative to the instance workspace,
     \\to stdout.
@@ -132,7 +239,41 @@ pub const commands = [_]Command{
     \\  pelican await --until result helper
     \\
     },
-    .{ .name = "checkpoint", .group = .instances, .summary = "persist an instance's state", .usage = "checkpoint <name>" },
+    .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint create <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint>", .body =
+    \\Copies the instance's writable state (overlay upper, workspace, agent
+    \\home with the CLI session) into a named checkpoint (default c1, c2,
+    \\...), reflinked where the filesystem allows. Only between turns; a
+    \\running program is frozen for the copy. The instance's live usage plus
+    \\its checkpoints must fit instance.storage_max, and everything must fit
+    \\host.storage. `destroy` removes an instance's checkpoints.
+    \\
+    \\  create <name> [<ck>]    the explicit create form (an instance named
+    \\                          list, ls, rm or create needs it)
+    \\  list|ls <name>          the instance's checkpoints
+    \\  rm <name> <checkpoint>  remove one
+    \\  --json                  JSON output
+    \\
+    \\Example:
+    \\  pelican checkpoint helper before-refactor
+    \\  pelican restore helper before-refactor
+    \\
+    },
+    .{ .name = "restore", .group = .instances, .summary = "roll an instance back to a checkpoint", .usage = "restore <name> <checkpoint>", .body =
+    \\Stops the instance (a running turn is killed), replaces its upper,
+    \\workspace and agent home with the checkpoint's, and resumes it if it
+    \\was running. An agent's next turn resumes the checkpointed session.
+    \\
+    },
+    .{ .name = "fork", .group = .instances, .summary = "new instance from a checkpoint or the current state", .usage = "fork <name> <new> [--from CHECKPOINT]", .body =
+    \\Creates instance <new> (yours) with a copy of <name>'s state: its
+    \\current state, or checkpoint CHECKPOINT. The new instance gets its own
+    \\uid, its own gateway token, and its own CLI session: its first turn
+    \\forks the copied session (claude --fork-session, codex exec fork).
+    \\Agent and workspace-only instances can be forked.
+    \\
+    \\  --from CHECKPOINT   fork that checkpoint instead of the current state
+    \\
+    },
     .{ .name = "hibernate", .group = .instances, .summary = "release an instance's compute", .usage = "hibernate <name>", .body =
     \\Checkpoints the instance and frees its memory. In v0.1 this is
     \\eviction: the processes stop and `resume` starts them from the
@@ -145,6 +286,23 @@ pub const commands = [_]Command{
     .{ .name = "status", .group = .instances, .summary = "show daemon or instance status", .usage = "status [<name>] [--json]", .body =
     \\Without <name>: daemon status, budget use and isolation rung.
     \\With <name>: state, image, memory and last activity of one instance.
+    \\
+    },
+    .{ .name = "top", .group = .daemon, .summary = "live view of the host and its instances", .usage = "top [--once] [--json] [--sort KEY] [--filter EXPR] [--interval 1s]", .body =
+    \\Refreshes every second over the daemon socket (raw ANSI, works over
+    \\plain ssh). Header: pool memory and headroom, swap, PSI, live turns /
+    \\K, queue depth and wait p50/p95, storage, gateway req/s and tokens.
+    \\Keys: q quit, s sort (S back), f filter, F clear filter, space refresh.
+    \\KEY: instance owner kind state mem cpu storage tokens last.
+    \\EXPR: state=turn, owner=1000, kind=codex (or just turn, 1000, codex).
+    \\Not a terminal, or --once: one plain snapshot; --json: the raw answer.
+    \\A non-admin sees only their own instances.
+    \\
+    },
+    .{ .name = "metrics", .group = .daemon, .summary = "print Prometheus metrics", .usage = "metrics [--per-instance] [--json]", .body =
+    \\The same text the optional [metrics] listen endpoint serves.
+    \\--per-instance adds instance/owner labelled series ([metrics]
+    \\per_instance turns them on for the endpoint too).
     \\
     },
     // Daemon.
@@ -341,6 +499,12 @@ test "find matches whole words only" {
     try std.testing.expect(find(&.{}) == null);
     try std.testing.expect(isGroupPrefix("config"));
     try std.testing.expect(!isGroupPrefix("spawn"));
+}
+
+test "spawn help names the real recovery path for a taken name" {
+    const c = find(&.{"spawn"}).?;
+    try std.testing.expect(std.mem.indexOf(u8, c.body, "`destroy` it and `spawn` it again") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c.body, "until you spawn it again") == null);
 }
 
 test "group help keeps usage and summary apart" {

@@ -10,6 +10,7 @@
 //!   chunk     {"v":1,"id":7,"chunk":{"stream":"stdout","data":"<base64>"}}
 //! Events and chunks are streamed before the final response of request `id`.
 const std = @import("std");
+pub const metrics = @import("metrics.zig");
 
 /// Bump on any incompatible change. Peers reject other versions.
 pub const version: u32 = 1;
@@ -53,20 +54,71 @@ pub const Method = enum {
     hello,
     /// One agent turn (card a2-turn): streams `<inst>.agent.*` events.
     turn,
+    /// Compact numbers for `pelican top` / `pelican metrics` (card c4-top).
+    metrics,
+    /// Roll an instance back to one of its checkpoints (card d5-fork).
+    restore,
+    /// A new instance from a checkpoint or the current state (card d5-fork).
+    fork,
+    /// Named processes of an instance (card dx-env, feature `proc`).
+    proc_start,
+    proc_list,
+    /// Streamed: replays the output ring from `since`, then live output.
+    /// Also re-attaches to a durable exec (feature `durable`; ADR 0002 §1/§7).
+    proc_attach,
+    proc_input,
+    proc_signal,
+    /// A terminal's window size (feature `pty`).
+    proc_resize,
+    /// Agent sessions of an instance (card dx-env, feature `sessions`).
+    session_open,
+    session_list,
+    session_close,
+    /// Streamed uploads (card dx-limits, feature `uploads`): a prompt or a
+    /// workspace file sent in chunks, resumable by offset.
+    upload_begin,
+    upload_data,
+    upload_raw,
+    upload_commit,
+    upload_abort,
+
+    /// Dotted wire names (`config.reload`, `proc.start`, `upload.begin`, ...).
+    const dotted = [_]struct { m: Method, w: []const u8 }{
+        .{ .m = .config_reload, .w = "config.reload" },
+        .{ .m = .proc_start, .w = "proc.start" },
+        .{ .m = .proc_list, .w = "proc.list" },
+        .{ .m = .proc_attach, .w = "proc.attach" },
+        .{ .m = .proc_input, .w = "proc.input" },
+        .{ .m = .proc_signal, .w = "proc.signal" },
+        .{ .m = .proc_resize, .w = "proc.resize" },
+        .{ .m = .session_open, .w = "session.open" },
+        .{ .m = .session_list, .w = "session.list" },
+        .{ .m = .session_close, .w = "session.close" },
+        .{ .m = .upload_begin, .w = "upload.begin" },
+        .{ .m = .upload_data, .w = "upload.data" },
+        .{ .m = .upload_raw, .w = "upload.raw" },
+        .{ .m = .upload_commit, .w = "upload.commit" },
+        .{ .m = .upload_abort, .w = "upload.abort" },
+    };
 
     pub fn wireName(m: Method) []const u8 {
-        return switch (m) {
-            .config_reload => "config.reload",
-            else => @tagName(m),
-        };
+        inline for (dotted) |d| if (m == d.m) return d.w;
+        return @tagName(m);
     }
 
     pub fn fromWire(s: []const u8) ?Method {
-        if (std.mem.eql(u8, s, "config.reload")) return .config_reload;
-        if (std.mem.eql(u8, s, "config_reload")) return null;
+        inline for (dotted) |d| {
+            if (std.mem.eql(u8, s, d.w)) return d.m;
+            // The underscore spelling is never accepted.
+            if (std.mem.eql(u8, s, @tagName(d.m))) return null;
+        }
         return std.meta.stringToEnum(Method, s);
     }
 };
+
+/// Features this daemon implements (hello/status `features`; ADR 0002
+/// "protocol negotiation"): dx-limits, dx-env, dx-profiles.
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "profiles" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -528,11 +580,19 @@ const ParamRule = struct { method: Method, key: []const u8, kind: ParamKind };
 /// await.timeout_ms must not become an indefinite wait. JSON null is
 /// absent; fields a method does not read are ignored.
 const param_rules = [_]ParamRule{
+    .{ .method = .metrics, .key = "rows", .kind = .boolean },
     .{ .method = .spawn, .key = "name", .kind = .string },
     .{ .method = .exec, .key = "name", .kind = .string },
     .{ .method = .read, .key = "name", .kind = .string },
     .{ .method = .write, .key = "name", .kind = .string },
     .{ .method = .checkpoint, .key = "name", .kind = .string },
+    .{ .method = .checkpoint, .key = "checkpoint", .kind = .string },
+    .{ .method = .checkpoint, .key = "op", .kind = .string },
+    .{ .method = .restore, .key = "name", .kind = .string },
+    .{ .method = .restore, .key = "checkpoint", .kind = .string },
+    .{ .method = .fork, .key = "name", .kind = .string },
+    .{ .method = .fork, .key = "new", .kind = .string },
+    .{ .method = .fork, .key = "checkpoint", .kind = .string },
     .{ .method = .hibernate, .key = "name", .kind = .string },
     .{ .method = .@"resume", .key = "name", .kind = .string },
     .{ .method = .destroy, .key = "name", .kind = .string },
@@ -544,6 +604,10 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "agent", .kind = .string },
     .{ .method = .spawn, .key = "model", .kind = .string },
     .{ .method = .spawn, .key = "tools", .kind = .str_array },
+    .{ .method = .spawn, .key = "mcp", .kind = .str_array },
+    .{ .method = .spawn, .key = "hooks", .kind = .string },
+    .{ .method = .spawn, .key = "settings", .kind = .string },
+    .{ .method = .spawn, .key = "profile", .kind = .string },
     .{ .method = .turn, .key = "name", .kind = .string },
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },
@@ -561,6 +625,55 @@ const param_rules = [_]ParamRule{
     .{ .method = .await, .key = "topic", .kind = .string },
     .{ .method = .await, .key = "timeout_ms", .kind = .uint },
     .{ .method = .await, .key = "count", .kind = .uint },
+    .{ .method = .spawn, .key = "session", .kind = .string },
+    .{ .method = .turn, .key = "session", .kind = .string },
+    .{ .method = .proc_start, .key = "instance", .kind = .string },
+    .{ .method = .proc_start, .key = "name", .kind = .string },
+    .{ .method = .proc_start, .key = "argv", .kind = .str_array },
+    .{ .method = .proc_start, .key = "env", .kind = .str_array },
+    .{ .method = .proc_start, .key = "cwd", .kind = .string },
+    .{ .method = .proc_start, .key = "restart", .kind = .string },
+    .{ .method = .proc_list, .key = "instance", .kind = .string },
+    .{ .method = .proc_attach, .key = "instance", .kind = .string },
+    .{ .method = .proc_attach, .key = "proc", .kind = .string },
+    .{ .method = .proc_attach, .key = "since", .kind = .uint },
+    .{ .method = .proc_input, .key = "instance", .kind = .string },
+    .{ .method = .proc_input, .key = "proc", .kind = .string },
+    .{ .method = .proc_input, .key = "data", .kind = .string },
+    .{ .method = .proc_input, .key = "eof", .kind = .boolean },
+    .{ .method = .proc_signal, .key = "instance", .kind = .string },
+    .{ .method = .proc_signal, .key = "proc", .kind = .string },
+    .{ .method = .proc_signal, .key = "signal", .kind = .string },
+    .{ .method = .proc_resize, .key = "instance", .kind = .string },
+    .{ .method = .proc_resize, .key = "proc", .kind = .string },
+    .{ .method = .proc_resize, .key = "rows", .kind = .uint },
+    .{ .method = .proc_resize, .key = "cols", .kind = .uint },
+    .{ .method = .session_open, .key = "instance", .kind = .string },
+    .{ .method = .session_open, .key = "session", .kind = .string },
+    .{ .method = .session_open, .key = "agent", .kind = .string },
+    .{ .method = .session_open, .key = "model", .kind = .string },
+    .{ .method = .session_open, .key = "tools", .kind = .str_array },
+    .{ .method = .session_list, .key = "instance", .kind = .string },
+    .{ .method = .session_close, .key = "instance", .kind = .string },
+    .{ .method = .session_close, .key = "session", .kind = .string },
+    .{ .method = .turn, .key = "prompt_upload", .kind = .string },
+    .{ .method = .turn, .key = "wake", .kind = .boolean },
+    .{ .method = .exec, .key = "wake", .kind = .boolean },
+    .{ .method = .exec, .key = "detach", .kind = .boolean },
+    .{ .method = .exec, .key = "proc", .kind = .string },
+    .{ .method = .upload_begin, .key = "purpose", .kind = .string },
+    .{ .method = .upload_begin, .key = "instance", .kind = .string },
+    .{ .method = .upload_begin, .key = "path", .kind = .string },
+    .{ .method = .upload_begin, .key = "size", .kind = .uint },
+    .{ .method = .upload_begin, .key = "resume", .kind = .string },
+    .{ .method = .upload_data, .key = "upload", .kind = .string },
+    .{ .method = .upload_data, .key = "offset", .kind = .uint },
+    .{ .method = .upload_data, .key = "data", .kind = .string },
+    .{ .method = .upload_raw, .key = "upload", .kind = .string },
+    .{ .method = .upload_raw, .key = "offset", .kind = .uint },
+    .{ .method = .upload_raw, .key = "raw_len", .kind = .uint },
+    .{ .method = .upload_commit, .key = "upload", .kind = .string },
+    .{ .method = .upload_abort, .key = "upload", .kind = .string },
 };
 
 fn kindOk(v: std.json.Value, kind: ParamKind) bool {
@@ -733,6 +846,14 @@ test "version and method names are stable" {
     try testing.expectEqual(Method.config_reload, Method.fromWire("config.reload").?);
     try testing.expectEqual(Method.await, Method.fromWire("await").?);
     try testing.expect(Method.fromWire("nope") == null);
+    try testing.expectEqual(Method.proc_start, Method.fromWire("proc.start").?);
+    try testing.expect(Method.fromWire("proc_start") == null);
+    try testing.expect(Method.fromWire("session_open") == null);
+    try testing.expectEqualStrings("session.list", Method.session_list.wireName());
+    try testing.expectEqual(Method.upload_begin, Method.fromWire("upload.begin").?);
+    try testing.expect(Method.fromWire("upload_begin") == null);
+    try testing.expect(Method.fromWire("proc_attach") == null);
+    try testing.expectEqualStrings("proc.attach", Method.proc_attach.wireName());
     const r: Request = .{ .id = 1, .method = .spawn };
     try testing.expectEqual(version, r.v);
 }

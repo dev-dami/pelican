@@ -1,8 +1,8 @@
 # Pelican Core
 
-> Codename: **Project Sail**. Pre-alpha: working daemon and CLI, not yet tagged for release.
+> Codename: **Project Sail**. Alpha: tagged pre-releases, `v0.3.0-alpha.1` is the latest.
 
-**Pelican Core is a minimal, extensible execution runtime for AI coding agents, written in Zig.** It turns ordinary Linux servers into elastic pools of persistent, isolated coding environments, with event-driven scheduling, dynamic resource allocation and automatic hibernation. You define how your instances behave. Pelican Core decides when and where they run.
+**Pelican Core is a programmable, elastic execution runtime optimized for AI agents, written in Zig.** It turns ordinary Linux servers into elastic pools of persistent, isolated environments (an agent, a terminal, a dev server, any process you bring), with event-driven scheduling, dynamic resource allocation and automatic hibernation. You define how your instances behave. Pelican Core decides when and where they run.
 
 A server per agent is wasteful. Pelican Core takes the slice of a VPS that you give it and runs thousands of agent instances in it. Idle agents sleep and hold no RAM, so only the ones doing work use compute.
 
@@ -42,7 +42,7 @@ hibernate_after = true
 | M3 | memory governor, evict/resume | 1,000 instances in 6 GiB, about 23 active; session resume <50 ms |
 | M4 | portable and declarative extensions; review→fix→test chain | coding env ready <500 ms |
 
-The targets are stretch goals, not measurements. Not in v0.1: `fork`, workspace restore from a checkpoint, suspend/hibernate levels (eviction only), native extensions, bandwidth caps. See [docs/SCOPE.md](docs/SCOPE.md).
+The targets are stretch goals, not measurements. Not in v0.1: suspend/hibernate levels (eviction only), native extensions, bandwidth caps. `checkpoint`/`restore`/`fork` of instance state landed early from v0.5 (see [docs/INSTALL.md](docs/INSTALL.md#checkpoints-restore-fork)). See [docs/SCOPE.md](docs/SCOPE.md).
 
 ## Security: read this
 
@@ -101,6 +101,9 @@ pelican spawn helper --agent claude            # or: --agent codex --model gpt-5
 pelican turn helper "list the files and write a short README"
 pelican turn helper "now add a build section"  # resumes the same session
 pelican hibernate helper                       # the session survives on disk; resume before the next turn
+pelican checkpoint helper before               # files + CLI session, named
+pelican restore helper before                  # roll back in place
+pelican fork helper helper-b                   # same history, new session, own uid
 ```
 
 `spawn --agent` uses the `agent` image (else `host`) unless you pass
@@ -115,14 +118,59 @@ succeeded); `pelican await 'helper.agent.*'` stops after the first event.
 Without a key file in `[agents.creds]` turns are refused up front, and
 `pelican doctor` checks each key file the daemon will read.
 
-Getting a repo in: `exec` is refused on agent instances (no process runs
-between turns to enter). Write a tarball and let a turn unpack it, or let
-the agent clone it:
+An agent instance is an environment like any other: `exec`, named
+processes (`pelican proc`), terminals and dev servers run beside the agent
+and share its files. Getting a repo in:
 
 ```sh
 tar czf - -C ~/src/myrepo . | pelican write helper repo.tgz   # up to 16 MiB per write
-pelican turn helper "unpack repo.tgz here (tar xzf repo.tgz), then run the tests"
+pelican exec helper -- tar xzf repo.tgz                       # or let a turn unpack or clone it
 ```
+
+Each CLI's own features work per instance, written into its native config
+before every turn:
+
+```sh
+pelican spawn helper --agent claude \
+  --mcp 'docs=python3 tools/mcp_docs.py' \
+  --mcp 'gh=https://api.githubcopilot.com/mcp/' \
+  --hooks hooks.json --settings settings.json --instructions RULES.md
+```
+
+`--mcp` takes a command line (a stdio server, run inside the instance with
+the same isolation), an http(s) URL (a remote server, reached through the
+instance's network policy) or JSON (`{"command","args","env"}` /
+`{"url","headers"}`). `--hooks` is Claude Code hooks JSON (codex reads the
+same schema), `--settings` a fragment merged into the CLI's settings.json /
+config.toml, `--instructions` becomes CLAUDE.md (AGENTS.md for codex).
+
+`[agents.mcp.<name>]` tables and `agents.hooks_file` give every agent
+instance the same servers and hooks. A settings fragment may set only an
+allowlist of known-safe keys (model, presentation, a checked `env`); the
+spawn is refused otherwise and the message names the key. Configuration a
+turn writes into its workspace (`.claude/settings*.json`, `.mcp.json`,
+`.codex/`) never applies to the next turn. On the `limits_only` rung (no
+containment) stdio MCP servers and hooks are refused. `pelican write helper CLAUDE.md < file`
+works too: both CLIs read their instructions file from the workspace on
+every turn.
+
+## Watching the host: `pelican top` and metrics
+
+```sh
+pelican top                          # live view, refreshes every second (q quit, s sort, f filter)
+pelican top --once --sort mem        # one plain snapshot (also what you get without a TTY)
+pelican top --json                   # the raw numbers
+pelican metrics                      # Prometheus text
+```
+
+The header shows pool memory and headroom, swap, host PSI, live turns / K,
+the turn queue with its p50/p95 wait, storage, and gateway req/s and tokens
+today; one row per instance (owner, agent kind, state, memory, CPU %,
+storage, tokens, last turn). A non-admin sees only their own instances. An
+optional Prometheus endpoint (`[metrics] listen = "127.0.0.1:9464"`, off by
+default) serves the host-wide numbers, and per-instance series only to a
+scraper holding the `[metrics] token_file` bearer token; see
+[docs/INSTALL.md](docs/INSTALL.md#monitoring-pelican-top-and-metrics).
 
 ## Docs
 
@@ -133,8 +181,8 @@ pelican turn helper "unpack repo.tgz here (tar xzf repo.tgz), then run the tests
 
 ## Status
 
-Alpha, `v0.2.0-alpha.1`. One static binary (about 2 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
+Alpha, `v0.3.0-alpha.1`. One static binary (about 2.5 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
 
-Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`, `hibernate`/`resume`, `destroy`, `list`/`status`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
+Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`/`restore`/`fork`, `hibernate`/`resume`, `destroy`, `list`/`status`, `top`/`metrics`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
 
 Known open issues are tracked by the maintainers; install steps are in [docs/INSTALL.md](docs/INSTALL.md). Open questions: license (alpha builds are all rights reserved) and public release hosting.
