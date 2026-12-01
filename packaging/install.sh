@@ -1063,6 +1063,13 @@ rm_dir() {
 
 if [ "$UNINSTALL" = 1 ]; then
 	[ "$STAGED" = 1 ] && say "staged uninstall under $PREFIX"
+	# runtime.data_dir in the config (read before --purge removes it): the
+	# daemon's data may live there, outside what this script recorded.
+	CFG_DATADIR=""
+	if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then
+		CFG_DATADIR=$(awk '/^[ \t]*\[/ { sec = $0; gsub(/[ \t]/, "", sec) } sec == "[runtime]" && /^[ \t]*data_dir[ \t]*=/ { sub(/^[^=]*=[ \t]*"/, ""); sub(/".*/, ""); print; exit }' "$CONF" 2>/dev/null)
+		[ "${CFG_DATADIR%/}" = "${DATADIR%/}" ] && CFG_DATADIR=""
+	fi
 	load_state
 	if [ -n "$PARSED" ]; then
 		# Read the parsed snapshot first: --purge deletes the record.
@@ -1307,6 +1314,10 @@ if [ "$UNINSTALL" = 1 ]; then
 		else
 			say "kept $CONFDIR (empty, not created by this script); remove it by hand if you want: rmdir $CONFDIR"
 		fi
+	fi
+	# The install record and --purge cover $DATADIR only (jf2-root2 r1).
+	if [ -n "$CFG_DATADIR" ]; then
+		say "left $CFG_DATADIR alone (runtime.data_dir in $CONF): this script neither created nor records it, so --purge/--purge-data do not touch it; remove it by hand once its instances are no longer needed"
 	fi
 	if [ "$RC" = 0 ]; then say "uninstalled"; else warn "uninstalled, with the errors above"; fi
 	exit "$RC"

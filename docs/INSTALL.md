@@ -722,6 +722,22 @@ start when `runtime.data_dir` names another dir while the default one still
 holds instances (they would vanish from view): stop the daemon, move the
 old dir's contents (`mv /var/lib/pelican/* /mnt/pelican/`), then start it.
 A move between two configured dirs is not detected: move the data first.
+`pelican doctor [--data-dir <dir>]` applies the same rules (absolute path,
+instances stranded under the old dir) and fails where the daemon would.
+
+The shipped unit runs with `ProtectSystem=full` (`/usr`, `/boot`, `/etc`
+read-only for the daemon). A custom `runtime.data_dir` under one of those
+trees needs a unit override, or the daemon cannot write there:
+
+```
+sudo systemctl edit pelican
+# [Service]
+# ReadWritePaths=/usr/local/pelican-data
+```
+
+`install.sh --uninstall [--purge|--purge-data]` records and removes only the
+default data dir (`/var/lib/pelican`, which also holds the install record);
+a custom `runtime.data_dir` is left alone and the uninstall says so.
 
 ## Disk full
 

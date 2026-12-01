@@ -4509,33 +4509,12 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
     return cfg;
 }
 
-pub const DataDirPick = union(enum) {
-    /// Flag/env given, or runtime.data_dir unset or the same dir.
-    keep,
-    use: []const u8,
-    relative,
-    /// The default dir still holds instances (moving would hide them).
-    stranded,
-};
+pub const DataDirPick = config.DataDirPick;
 
 /// runtime.data_dir applies only when neither --data-dir nor
-/// PELICAN_DATA_DIR set the dir (jf2-root2).
+/// PELICAN_DATA_DIR set the dir (jf2-root2; doctor shares the rule).
 pub fn pickDataDir(io: std.Io, paths: Paths, cfg_dir: []const u8) DataDirPick {
-    if (!paths.data_dir_from_default or cfg_dir.len == 0) return .keep;
-    if (!std.fs.path.isAbsolute(cfg_dir)) return .relative;
-    if (std.mem.eql(u8, std.mem.trimEnd(u8, cfg_dir, "/"), std.mem.trimEnd(u8, paths.data_dir, "/"))) return .keep;
-    if (hasInstances(io, paths.data_dir)) return .stranded;
-    return .{ .use = cfg_dir };
-}
-
-/// `<dir>/instances` exists and holds at least one entry.
-fn hasInstances(io: std.Io, dir: []const u8) bool {
-    var b: [4096]u8 = undefined;
-    const p = std.fmt.bufPrint(&b, "{s}/instances", .{dir}) catch return false;
-    var d = std.Io.Dir.cwd().openDir(io, p, .{ .iterate = true }) catch return false;
-    defer d.close(io);
-    var it = d.iterate();
-    return (it.next(io) catch null) != null;
+    return config.pickDataDir(io, paths.data_dir, paths.data_dir_from_default, cfg_dir);
 }
 
 /// The config file the daemon reads: Paths.config_file, else

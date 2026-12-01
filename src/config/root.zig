@@ -879,6 +879,45 @@ pub fn dataDir(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Env
     return (try platform.resolvePaths(arena, platform.detectMode(), env)).data_dir;
 }
 
+/// runtime.data_dir from the config file the daemon would read ("" = unset
+/// or no readable config).
+pub fn configDataDir(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) []const u8 {
+    const cp = resolvePath(arena, env, null) catch return "";
+    var d: Diag = .{};
+    const cfg = loadFile(arena, io, cp, &d) catch return "";
+    return cfg.runtime.data_dir;
+}
+
+pub const DataDirPick = union(enum) {
+    /// Flag/env given, or runtime.data_dir unset or the same dir.
+    keep,
+    use: []const u8,
+    relative,
+    /// The default dir still holds instances (moving would hide them).
+    stranded,
+};
+
+/// runtime.data_dir applies only when neither --data-dir nor
+/// PELICAN_DATA_DIR set the dir (`from_default`); `current` is the dir in
+/// force without it. Shared by the daemon and doctor (jf2-root2).
+pub fn pickDataDir(io: std.Io, current: []const u8, from_default: bool, cfg_dir: []const u8) DataDirPick {
+    if (!from_default or cfg_dir.len == 0) return .keep;
+    if (!std.fs.path.isAbsolute(cfg_dir)) return .relative;
+    if (std.mem.eql(u8, std.mem.trimEnd(u8, cfg_dir, "/"), std.mem.trimEnd(u8, current, "/"))) return .keep;
+    if (hasInstances(io, current)) return .stranded;
+    return .{ .use = cfg_dir };
+}
+
+/// `<dir>/instances` exists and holds at least one entry.
+fn hasInstances(io: std.Io, dir: []const u8) bool {
+    var b: [4096]u8 = undefined;
+    const p = std.fmt.bufPrint(&b, "{s}/instances", .{dir}) catch return false;
+    var d = std.Io.Dir.cwd().openDir(io, p, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    var it = d.iterate();
+    return (it.next(io) catch null) != null;
+}
+
 pub fn parseSize(s: []const u8) error{ NotImplemented, InvalidConfig }!u64 {
     return units.parseSize(s) catch error.InvalidConfig;
 }

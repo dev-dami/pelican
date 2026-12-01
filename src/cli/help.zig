@@ -219,7 +219,7 @@ pub const commands = [_]Command{
     \\  image rm NAME                              refuses while in use
     \\
     },
-    .{ .name = "doctor", .group = .host, .summary = "check this host and report the isolation rung", .usage = "doctor [--json]", .body =
+    .{ .name = "doctor", .group = .host, .summary = "check this host and report the isolation rung", .usage = "doctor [--json] [--data-dir <dir>]", .body =
     \\Checks cgroup v2, delegation, user namespaces, Landlock and seccomp,
     \\and prints the isolation rung this host allows:
     \\
@@ -228,6 +228,9 @@ pub const commands = [_]Command{
     \\  limits_only  resource limits only: NOT a security boundary
     \\
     \\  --json   machine-readable report
+    \\  --data-dir <dir>   check the data dir a daemon with that flag would
+    \\           use (default: PELICAN_DATA_DIR, runtime.data_dir, then the
+    \\           platform default; refused as the daemon refuses it)
     \\
     },
     // Info.
