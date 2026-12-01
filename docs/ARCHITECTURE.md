@@ -804,7 +804,18 @@ turn timeout.
   wait on the stop eventfd with a deadline, one ~130 KiB heap buffer set):
   read the head (16 KiB, 5 s; until the token is checked a connection
   also counts against a pre-auth cap, 16 in a netns, 8 on host loopback),
-  route by path prefix, require exactly the instance's token (`x-api-key`
+  route by path prefix (dx-secrets: `targetOf` maps `/anthropic`,
+  `/openai/v1`, `/p/<provider>/`, `/git/<secret>/<host>/` and
+  `/h/<secret>/<host>/` onto the gateway's route table, `ProviderRoute`:
+  upstream, auth scheme — x-api-key, bearer, `header:<Name>`,
+  `query:<param>`, Basic for git, none —, call preset, error shape,
+  output-cap field, model allowlist, budget scopes; built from
+  `[providers.*]` / `[secrets.*]` per turn by `egress/secrets.zig`
+  `forTurn`, keys read then and wiped when the gateway stops; the daemon's
+  `Ledger` holds requests and tokens per day for the provider, project and
+  instance scopes and is shared by every gateway; reservations and the
+  jf2-chaos2 cap use the strictest scope; every held key is scrubbed from
+  every response), require exactly the instance's token (`x-api-key`
   or `Authorization: Bearer`; constant-time compare; two different
   credentials refused), then require a canonical path (`canonicalPath`:
   matched literally, never normalized) and a method + path on the
