@@ -237,3 +237,21 @@ test "normalize: lowercases, strips dots and brackets, rejects junk" {
     @memset(long, "a.com");
     try testing.expectError(error.TooManyEntries, normalize(a, long, &bad));
 }
+
+/// dx-net: whether CONNECT may reach destination `port`. `ports` null =
+/// any port (the v0.2 legacy policy, which has no list); a defined network
+/// lists its ports ([443] unless it says otherwise) and an empty list
+/// (`ports = []`) allows none.
+pub fn portAllowed(ports: ?[]const u16, port: u16) bool {
+    const list = ports orelse return true;
+    return std.mem.indexOfScalar(u16, list, port) != null;
+}
+
+test "portAllowed: null = any (legacy); a list is exact; empty = none" {
+    try std.testing.expect(portAllowed(null, 22));
+    try std.testing.expect(portAllowed(&.{ 443, 5432 }, 5432));
+    try std.testing.expect(!portAllowed(&.{443}, 80));
+    try std.testing.expect(!portAllowed(&.{443}, 0));
+    try std.testing.expect(!portAllowed(&.{}, 443));
+    try std.testing.expect(!portAllowed(&.{}, 22));
+}

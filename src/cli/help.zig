@@ -19,7 +19,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--lifecycle NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--network NAME] [--lifecycle NAME] [--project NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -36,9 +36,14 @@ pub const commands = [_]Command{
     \\  --profile NAME    a [profiles.NAME] from the config: memory, cpu,
     \\                    pids, swap and storage limits, evictable or not
     \\                    (default: instance.profile, if set)
+    \\  --network NAME    a [networks.NAME] policy (outbound, ports, forward
+    \\                    endpoints, project, unix sockets); default: the
+    \\                    profile's network, else [instance.network]
     \\  --lifecycle NAME  a [lifecycle.NAME] or a mode: ephemeral, persistent,
     \\                    reactive, resident, scheduled, manual (default: the
     \\                    profile's lifecycle, else instance.lifecycle)
+    \\  --project NAME    join [projects.NAME] (only its listed owners may);
+    \\                    project: grants for providers and secrets match it
     \\  --agent KIND      a per-turn agent instance (claude or codex): no
     \\                    program; each `pelican turn` runs the CLI once
     \\  --model M         agent model (default: the CLI's); codex offers
@@ -93,6 +98,26 @@ pub const commands = [_]Command{
     \\hibernating the instance ends the attach (exit 1).
     \\
     \\  --since N   start the replay at byte offset N of its output
+    \\
+    },
+    .{ .name = "port", .group = .instances, .summary = "forward a daemon-side TCP port to an instance port", .usage = "port <name> <port> [--auth token|private] [--private] [--json] | port close <name> <port> | port list [<name>]", .body =
+    \\Listens on the daemon side ([instance.ports] bind, default 127.0.0.1;
+    \\the kernel picks the port) and relays each connection to 127.0.0.1:<port>
+    \\inside the instance's own net namespace (never the host's). Only the
+    \\instance's owner or an admin may open or close one.
+    \\
+    \\  --auth token   (default) prints a 256-bit token; every connection must
+    \\                 send it as its first line, else it is closed
+    \\                 (cleartext: a non-loopback bind needs [instance.ports]
+    \\                 insecure_bind = true)
+    \\  --private      loopback only, and only connections made by the
+    \\                 instance owner's uid are relayed (checked per connection)
+    \\
+    \\The forward lasts while the daemon runs; it stops listening while the
+    \\instance is stopped and listens again when it starts.
+    \\
+    \\Example:
+    \\  pelican port web 8000 --private
     \\
     },
     .{ .name = "upload", .group = .instances, .summary = "stream a local file of any size into an instance", .usage = "upload <name> <local-file> <path> [--resume UPLOAD]", .body =
@@ -412,6 +437,32 @@ pub const commands = [_]Command{
     \\  --data-dir <dir>   check the data dir a daemon with that flag would
     \\           use (default: PELICAN_DATA_DIR, runtime.data_dir, then the
     \\           platform default; refused as the daemon refuses it)
+    \\
+    },
+    .{ .name = "migrate", .group = .host, .summary = "report the data dir format and pending migrations; rewrite deprecated config keys", .usage = "migrate [--check | --dry-run | --prune] [--data-dir DIR] [--config-dir DIR]\n       migrate --config [--dry-run] [--config-dir DIR]", .body =
+    \\The daemon migrates the data dir itself at start, before it opens
+    \\anything (FORMAT names the format; see INSTALL "Upgrading"). It never
+    \\rewrites your config file. This command reports, removes the backups a
+    \\migration kept, or (--config) rewrites deprecated config keys on request.
+    \\
+    \\  --dry-run   (default) list every step and file the next start changes
+    \\  --check     exit 0 when current, 3 when a migration is pending, 1 when
+    \\              the daemon would refuse the dir (newer format, bad FORMAT)
+    \\  --prune     remove <data dir>/migrate-backup now (the next start that
+    \\              migrates nothing removes it anyway). Needs the daemon
+    \\              stopped; refused while a migration step is pending
+    \\  --config    rewrite pelican.toml: agents.turn_timeout -> limits.turn_timeout,
+    \\              agents.claude / agents.codex = "..." -> [agents.<name>] command.
+    \\              Prints the diff and the backup path (<file>.pelican-bak, beside
+    \\              the file). With --dry-run only prints the diff. Takes the config
+    \\              lock and replaces the file only while it still holds the bytes
+    \\              it read; an editor that ignores the lock and saves in the few
+    \\              microseconds before the rename is overwritten (the backup holds
+    \\              what was migrated), so run it while nobody edits the file. Exits
+    \\              non-zero if the file was replaced but the directory fsync failed
+    \\              (the change may not be durable). The old keys keep working
+    \\              until you run it; the daemon logs a deprecation warning.
+    \\  --data-dir DIR, --config-dir DIR   as for `pelican daemon`
     \\
     },
     // Info.

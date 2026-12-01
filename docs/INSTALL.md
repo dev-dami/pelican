@@ -272,9 +272,86 @@ decides the result. On the full rung the binary's directory is bound
 read-only at `/opt/pelican/agents/<name>` (every directory on its path must
 be root-owned and not group/other-writable); a script's interpreter must
 exist in the instance image. `pelican config check` names a bad key.
-Not yet: `session = "persistent"`, `provider` other than `"none"` (no
-credential gateway for custom adapters), `session_id = "file:..."`,
-`home_template`.
+Not yet: `session = "persistent"`, `session_id = "file:..."`,
+`home_template`. A custom adapter reaches an API through the credential
+gateway with `provider = "<a [providers.*] table>"`, `key_env` and
+`base_url_env` (below).
+
+**Providers and secrets** (dx-secrets). `[secrets.<name>]` holds a value
+the daemon reads at each turn from `file` (0600, owned by the daemon user,
+one line: the v0.2 key file rules) or `from_env` (the daemon's own
+environment). `grant` is required. Every entry matches a daemon record,
+never what a caller chose to name an instance: `*`; `owner:<uid>` (the uid
+that spawned it); `project:<p>`, a `[projects.<p>]` table you declare with
+`owners = ["1000", "alice"]` (uids or user names): only a listed owner may
+`pelican spawn <n> --project <p>`, the project is recorded in the
+instance's launch record and `project:` grants match only that field (a
+name like `web-1` grants nothing by itself); `instance:<id>`, the 16-hex id
+`pelican status <name>` shows (a fresh one per spawn: a destroyed and
+re-spawned name does not inherit the grant); `agent:<adapter>` only narrows
+the others (`["owner:1000", "agent:aider"]`), and a list of `agent:`
+entries alone is refused.
+A secret's value never enters an instance (no env, no file): kinds are
+`api-key` (a provider's key), `git-token` and `header`.
+
+`[providers.<name>]` is an API the gateway serves at
+`http://127.0.0.1:<port>/p/<name>/` (port 3129 in the turn's own net
+namespace). `preset` fills the defaults: `openrouter`
+(`https://openrouter.ai/api/v1`), `gemini` (Gemini's OpenAI-compatible
+endpoint `.../v1beta/openai`), `glm` (`https://open.bigmodel.cn/api/paas/v4`),
+all bearer auth, the chat-completions call list and `max_tokens` as the
+output cap; `local` takes `upstream = "http://<IP>:<port>/v1"`: plain http
+only to an IP address you wrote down (no name, no DNS), `auth = "none"`.
+Without a preset set `upstream` (https), `auth` (`bearer`, `x-api-key`,
+`header:<Name>`, `query:<param>`, `none`), `secret`, `calls` (`anthropic`,
+`openai`, `openai-chat`, `any`; `extra_calls = ["METHOD /path"]` adds exact
+calls), `output_field` (the body's output-limit field the gateway caps
+under a token budget; `output_insert = "true"` adds it when absent, the
+body is then buffered and sent with its new Content-Length), `models` (an
+allowlist of the body's `model`), `headers` (non-secret, `"Name: value"`)
+and `grant`. An https upstream (and a `git-token` / `header` host) that
+resolves to a loopback, private, link-local or metadata address is refused
+unless the table sets `allow_private = true`; the address checked is the
+one connected to. With a model allowlist, or any token budget on the route,
+the gateway buffers the whole request body (a chunked one too, sent on
+with a Content-Length; at most `[agents.gateway] max_request_body`) and
+parses it fully: a duplicate top-level key, a missing `model` (allowlist),
+or an output cap that is not a plain non-negative integer or is written
+with escapes (budget) is refused with 400. `usage = "none"` reads no token
+counts, so it refuses the `*_tokens_per_day` keys (request budgets work).
+Budgets: `budget_tokens_per_day` / `budget_requests_per_day`
+(the provider over all instances), `project_*` and `instance_*` the same
+per project and per instance; the strictest exhausted scope answers 429
+naming it (`daily request budget for instance web-2 on or reached`). The
+v0.2 `agents.max_tokens_per_day` still caps each instance over every
+provider. The built-ins `anthropic` / `openai` keep their `[agents]` keys;
+a `[providers.anthropic]` table may add only `grant`, `models` and budgets.
+The day counters of every scope (provider, project, instance) are saved
+to `<data_dir>/gateway-ledger.json` (atomic, 0600, read back only if it is
+a regular file the daemon owns) during and after each turn and reloaded at
+start: a restart does not reset a day's budget. Codex in auth.json mode
+(`agents.creds.codex_auth_json_file` without `openai_api_key_file`) talks
+to OpenAI past the gateway, so a `[providers.openai]` table (grants,
+models, budgets) is refused while that mode is on: switch to the gateway
+key mode. `pelican status` and `pelican doctor` name the mode.
+
+A custom adapter with `provider = "openrouter"` gets the instance's
+placeholder token in `key_env` and `http://127.0.0.1:<port>/p/openrouter` in
+`base_url_env`. A `git-token` secret with `hosts = ["github.com"]` makes the
+turn's git use the gateway: `GIT_CONFIG_*` sets
+`url."http://127.0.0.1:<port>/git/<secret>/github.com/".insteadOf =
+"https://github.com/"` and sends the placeholder to the gateway only
+(`http.<gateway>/.extraHeader`); the gateway forwards git smart-HTTP (ref
+discovery, upload-pack, receive-pack) to `https://github.com/` with
+`Authorization: Basic x-access-token:<token>`. No TLS interception: the
+gateway is the client of the real host. A `header` secret serves
+`/h/<secret>/<host>/...` the same way with `auth`. Every wire form of a
+route's key the gateway itself sends (the raw key, the percent-encoded
+query value, base64 of a Basic credential, the full header value) is
+scrubbed from that route's responses; an allowlisted response header that
+echoes one is dropped whole. A git response is never altered (pkt-line
+lengths): one whose head echoes the token is answered 502, one whose body
+does is cut off, and git reports a broken transfer.
 
 Key file paths must be absolute (the daemon and `pelican doctor` run in
 different working directories). When the daemon cannot use a key file, the
@@ -692,8 +769,8 @@ swap_max = "0"
 memory_min = "256MiB"
 memory_max = "2GiB"
 hibernate = false            # never evicted or parked by the governor
-lifecycle = "resident"       # names, validated by the lifecycle / network
-network = "default"          # features when they land; stored as given
+lifecycle = "resident"       # a name, validated by the lifecycle feature
+network = "backend"          # must name a [networks.backend] (see Networks)
 ```
 
 - A key left out takes the `[instance]` value. Unknown keys are refused
@@ -718,6 +795,120 @@ network = "default"          # features when they land; stored as given
   `profile: <name>`. Profiles are edited in the file (`config set` does not
   write `profiles.*` keys), then `pelican config reload`.
 
+### Networks and port forwarding (`[networks.<name>]`, `pelican port`)
+
+Each instance gets a network policy: `pelican spawn <n> --network <name>`,
+else its profile's `network`, else `[instance.network]` (same keys), else the
+v0.2 `[security] network` / `egress_allow` (`allow` = mode `isolated` with
+outbound `public`, or `allowlist` with the list; any CONNECT port). The name
+`default` (spawn `--network default` or a profile's `network = "default"`)
+always means that default policy and needs no table (it is recorded as
+`default`, so it never falls back to the profile's network); `[networks.default]` is
+refused as a reserved name.
+
+```toml
+[networks.backend]
+mode = "isolated"            # isolated | deny ("host" only in [instance.network])
+outbound = "allowlist"       # public | allowlist | none: the CONNECT proxy (127.0.0.1:3128)
+allow = ["github.com", "*.npmjs.org"]
+ports = [443, 22]            # CONNECT destination ports; default [443]; [] = none
+forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
+unix_sockets = false         # AF_UNIX inside the instance (full rung only)
+project = true               # same-owner instances on it reach each other by name
+expose = [8000]              # ports each member offers its peers
+owners = [1000, 1001]        # uids that may pick it at spawn (default: anyone allowed to spawn)
+```
+
+- **owners**: without it, any user allowed to spawn may select the network
+  (by `--network` or through a profile); with it, a spawn by another uid is
+  refused with a message. Only on named networks.
+
+- **forward**: for clients that ignore proxies (database drivers, ssh). On the
+  full rung each endpoint listens inside the instance on `127.78.0.<i>:<port>`
+  (i = its position, from 1) and its host name maps there in the instance's
+  `/etc/hosts` (a daemon-owned file bound read-only; an IP literal gets no
+  name); on light it listens on `127.0.0.1:<port>`. The daemon resolves and
+  dials the endpoint from its own namespace. Forward entries are operator
+  config and count as exact allow entries (private and loopback addresses are
+  allowed, as for an exact `egress_allow` entry).
+- **project**: instances of one owner on the same project network get
+  `<instance>` and `<instance>.<network>.pelican` in `/etc/hosts`
+  (127.77.x.y), served by a relay in the member's namespace that dials
+  `127.0.0.1:<port>` inside the peer's own namespace, for the peer's `expose`
+  ports only. Members never share a namespace; another owner's instances on
+  the same network name are never linked or named. Links follow the
+  instances: hibernate drops them, resume brings them back. Names need the
+  full rung (light: no mount namespace, so no hosts file).
+- **unix_sockets**: picks the seccomp filter that allows AF_UNIX for that
+  launch only, and only on the full rung (own mount and net namespace: pathname
+  sockets resolve inside the rootfs, abstract ones are per netns). On light
+  or limits_only the spawn is refused with a message, never silently relaxed.
+  A pathname socket reachable through a bind would still connect out
+  (connect() on a socket inode crosses namespaces), and a live tree cannot be
+  checked for that (a socket can appear right after a scan; host changes show
+  through read-only binds). So **`unix_sockets = true` needs sealed images**:
+  the launch binds only the instance's own dirs (workspace, agent home, hosts
+  file) and image layers from the daemon's store that are sealed. An image
+  is sealed when its build recorded `socket_free` in its manifest (the layer
+  was scanned once, at `image create`: no socket, fifo or device node, no
+  group/other-writable dir apart from the top-level `tmp` and `workspace`,
+  which every launch covers with a tmpfs and the instance's own dir) and it
+  binds no host dir; at launch every layer's manifest must carry it, and the
+  pinned layer dir, its image dir and the store dir must be owned by root or
+  the daemon's user and not writable by anyone else. `minimal`, `agent` and
+  images extended from them are sealed; the `host` image (live host dirs),
+  any `bind:` image, operator host binds and agent binaries bound from the
+  host are not: the launch is refused with a message naming the path or the
+  image. Images built before this release lack the record: rebuild them
+  (`pelican image rm <name> && pelican image create <name>`).
+- **deny**: no proxy, no forwards, no links.
+- Bandwidth: `host.network_bandwidth` caps the proxy and, separately, all of
+  an instance's relays together (per direction).
+- Caps (`[network]`): `max_forwards` (256), `max_project_links` (1024),
+  `max_relay_connections` (512, all relayed connections) with
+  `max_relay_connections_per_owner` (128) for one owner's relays. A client of
+  a token or private port forward first holds a slot of a separate small
+  pre-auth pool, `max_relay_handshakes` (64; one forward takes at most min(8, max(1, N/4)) of
+  them, so one forward's silent clients cannot starve the others), for at most
+  `relay_handshake_timeout_ms` (3000, the private forward's peer lookup
+  included); only once authenticated does it count against the quotas above,
+  so unauthenticated clients cannot exhaust them. Per-owner counts free their
+  slot when an owner's last connection ends; with 256 owners holding live
+  connections at once, a new owner's connection is refused.
+  `relay_idle_timeout_s` (300) closes relayed connections without traffic.
+  Every connection into an instance's namespace forks a short-lived setns
+  helper; `relay_dials_per_second` (20, per target instance; 200 daemon-wide)
+  bounds that fork rate.
+
+Port forwarding into an instance (never into the host namespace):
+
+```sh
+pelican port web 8000              # token: prints address + 256-bit token
+pelican port web 8000 --private    # loopback, only your uid's connections
+pelican port list
+pelican port close web 8000
+```
+
+A token forward listens on `[instance.ports] bind` (default 127.0.0.1) and
+relays a connection only after its first line equals the token. The token
+travels in cleartext: a `bind` other than loopback is refused unless
+`[instance.ports] insecure_bind = true` (prefer 127.0.0.1 and an SSH tunnel).
+A private forward listens on 127.0.0.1 and relays only connections whose peer
+socket belongs to the instance owner: per connection, the daemon finds its
+own accepted socket by inode in `/proc/net/tcp` and exactly one ESTABLISHED
+peer row mirroring it in `/proc/net/tcp` or `/proc/net/tcp6` (an IPv6 client
+on `::ffff:127.0.0.1`); none or several: refused. Any doubt refuses too:
+either table unreadable (a host booted with `ipv6.disable=1` has no tcp6, so
+private forwards are refused there: use a token forward), a read error, an
+over-long line, more than 1 000 000 rows, or the handshake timeout. Only the owner or an
+admin opens or closes one; `[instance.ports] max` (8) per instance. Forwards
+live while the daemon runs (not across a restart) and need a running program
+or, for an agent instance, its namespace anchor (turns join the anchor's
+namespace, so forward endpoints, project links and port forwards are there
+for them). An instance re-adopted after a daemon restart gets its forward
+endpoints and project links back in its verified namespace; `pelican port`
+forwards are not persisted and must be opened again. Network changes in the
+config apply at each instance's next launch.
 
 ### Lifecycle policies (`[lifecycle.<name>]`)
 
@@ -1021,6 +1212,100 @@ on the caller's `PATH` (which `sudo -E` or `su` can carry over). No
 environment variable switches on account changes for a staged install, or any
 other test behaviour; the e2e tests use their own patched copies under their
 temp dirs.
+
+## Upgrading
+
+The data dir carries its format in `<data dir>/FORMAT` (`format = N`; none
+means a v0.1/v0.2 dir). The daemon migrates the dir itself at start, before
+it opens the journal or any instance, one numbered step at a time, and logs
+every change (`migrate: ...` in the journal of the unit, or the daemon's
+stderr). A crash or power loss mid-step is safe: each step stages the new
+bytes and fsyncs them, installs them without replacing anything, and only
+then moves FORMAT on; the next start redoes the step that did not finish.
+Out of disk space, or any other error while converting one instance, is not
+fatal either: the daemon logs it, leaves that instance as it was, starts with
+FORMAT at the last finished step, and the next start redoes the rest (no
+step is needed for this release to run).
+
+**The daemon never rewrites your config file.** Deprecated keys keep working;
+the daemon logs `config: ... is deprecated, use <new key>` at start. To move
+to the new keys, run `pelican migrate --config` yourself (below).
+
+Procedure:
+
+1. Check first (optional, read-only, works while the old daemon runs):
+   `pelican migrate --dry-run` with the **new** binary lists every step and
+   every file the next start will change; `pelican migrate --check` exits 0
+   (current), 3 (a migration is pending) or 1 (the daemon would refuse the
+   dir). Both take `--data-dir` and `--config-dir` like the daemon.
+2. Stop the daemon: `systemctl stop pelican` (`--user` for rootless).
+3. Install the new binary (rerun the installer, or copy it).
+4. Start it: `systemctl start pelican`. The installer's `try-restart` does
+   steps 2 to 4 for a running service.
+5. Check: `pelican status`, `pelican list`, `pelican migrate --check`
+   (exit 0, "format N (current)").
+
+Steps today:
+
+| format | step | what it changes |
+| --- | --- | --- |
+| 1 | `layout-v02` | nothing: the v0.1/v0.2 layout is checked and kept (`instances/<n>/agent.json` stays where v0.2 reads it) |
+| 2 | `journal-alpha1` | nothing: the journal itself reads a v0.1.0-alpha.1 single-slot `COMMIT` and reseals it on open |
+| 3 | `config-keys` | nothing: kept as a no-op step so a data dir already at format 3 or 4 reads correctly. The config file is not touched at start; see `pelican migrate --config` below |
+| 4 | `sessions` | per-session state (ADR 0002, dx-env): `instances/<n>/sessions/default.json` is created from a v0.2 `agent.json` (every field kept; `agent.json` stays until the daemon next saves the session) unless it already exists |
+
+**Rewriting the config: `pelican migrate --config [--dry-run]`.** The only
+way deprecated keys are ever rewritten, and only when you run it:
+`agents.turn_timeout` moves to `limits.turn_timeout` (dropped if
+`limits.turn_timeout` is already set to something other than 10m, since that
+wins), a non-empty `agents.claude = "..."` / `agents.codex = "..."` becomes
+`[agents.claude]` / `[agents.codex]` `command = "..."`. Comments and every
+other line are kept (a legacy line's trailing comment moves with it, or is
+appended to the kept line); the file is rewritten only if the result loads to
+exactly the same settings, otherwise it is left as is and the output says
+why. `--dry-run` prints the diff and writes nothing. A real run takes the
+config lock, copies the original to `<config file>.pelican-bak` beside it
+(`.pelican-bak.1`, ... if one exists; same mode), prints the diff and the
+backup path, and replaces the file only while it still holds the bytes it
+read. If the file was replaced but the directory fsync failed, it says so
+and exits non-zero (the change may not survive a crash; run it again or
+`sync`). Residual race: an editor that does not take the config lock and
+saves in the few microseconds between that last re-read and the rename is
+overwritten (its text is not in the backup, which holds what was migrated),
+so run it while nobody edits the file. To undo, copy the backup back.
+
+**Backups.** The sessions step only creates files, so a start keeps no
+backup of its own now. A data dir an earlier alpha migrated may still hold
+`<data dir>/migrate-backup/`; it stays until the next start that has nothing
+to migrate comes up (it removes it and logs it), or until `pelican migrate
+--prune`, which needs the daemon stopped and refuses while a step is still
+pending. A removal whose directory fsync fails puts the backups back (and
+says so only when that worked), and a leftover `migrate-backup.pruning` is
+deleted only after its rename has been fsynced.
+
+**One daemon per data dir.** The migration runs under the data dir's
+`store.lock`, the lock the running daemon holds: a second daemon pointed at
+the same data dir refuses to start before it changes anything.
+
+**What the sessions step skips.** An instance whose `instances/<n>/`,
+`sessions/` or `agent.json` is a symlink, not owned by the daemon's user, a
+hard-linked `agent.json`, or one whose converted session the daemon would
+not read, is left as it is (logged); its `agent.json` keeps working. The
+session file is installed with `renameat2(RENAME_NOREPLACE)`, or, on a
+filesystem without it, `linkat` + `unlinkat` (still never replacing). An
+instance whose staging, install or directory fsync fails is skipped the same
+way, its stage file removed; the step is then retried at the next start
+(FORMAT stays below 4) and the daemon starts regardless.
+
+**Downgrade is not supported.** A daemon refuses to start on a data dir
+whose FORMAT is newer than it knows, and says so:
+`data dir ... is in format 5 ...; this binary ... knows formats up to 4.
+Downgrade is not supported`. Nothing is touched. Run the newer binary
+again, or restore a copy of the data dir taken before the upgrade (stop the
+daemon, `cp -a` the data dir and the config). An unreadable FORMAT is
+refused too; if the dir was never run by a pelican newer than v0.2, removing
+FORMAT makes the next start treat it as v0.1/v0.2 again (every step is
+idempotent).
 
 ## Uninstall
 

@@ -143,6 +143,17 @@ http.createServer((req, res) => {
       const g = process.env.REQLOG_GREP ? { m: [...new Set(raw.match(new RegExp(process.env.REQLOG_GREP, 'g')) || [])], t: Date.now() } : { body: raw };
       try { fs.appendFileSync(process.env.REQLOG, JSON.stringify({ url: req.url, key, cl: req.headers['content-length'], te: req.headers['transfer-encoding'], ...g }) + '\n'); } catch {}
     }
+    // dx-secrets: a generic OpenAI-compatible provider (/chat/completions,
+    // bearer, x-custom-key header or ?key= query): the credential seen and
+    // the body's output cap are logged to CHATLOG; usage is returned.
+    if (req.method === 'POST' && /\/chat\/completions(\?|$)/.test(req.url)) {
+      const u = new URL(req.url, 'http://x');
+      const key = (req.headers['authorization'] || '').replace(/^Bearer /, '') || req.headers['x-custom-key'] || u.searchParams.get('key') || '';
+      let b = {}; try { b = JSON.parse(raw); } catch { b = { unparsed: raw.slice(0, 200) }; }
+      if (process.env.CHATLOG) { try { fs.appendFileSync(process.env.CHATLOG, JSON.stringify({ url: req.url, key, custom: req.headers['x-custom-key'] || '', referer: req.headers['http-referer'] || '', model: b.model, max_tokens: b.max_tokens, unparsed: b.unparsed, cl: req.headers['content-length'], te: req.headers['transfer-encoding'] || '' }) + '\n'); } catch {} }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion', model: b.model || 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'chat-ok ' + (key ? 'keyed' : 'nokey') }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }));
+    }
     let body = {};
     try { body = raw ? JSON.parse(raw) : {}; } catch {}
     try {

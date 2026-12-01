@@ -21,7 +21,8 @@ const Modules = modules.Modules;
 pub const default_name = "default";
 /// Sessions per instance at most (each is one small file; `list` reads all).
 pub const max_sessions: usize = 32;
-const max_bytes = 64 * 1024;
+/// Largest session file `read` takes (d5-migrate checks its output against it).
+pub const max_bytes = 64 * 1024;
 
 /// What a turn needs from a session (dx-harness reads `agent` as the
 /// adapter name).
@@ -139,6 +140,12 @@ fn readAt(m: *Modules, a: std.mem.Allocator, rel: [:0]const u8) ?[]u8 {
     return buf[0..n];
 }
 
+/// d5-migrate's check of a converted v0.2 agent.json: `read` takes it
+/// whole (not past the cap) and decodes it as session `default`.
+pub fn acceptsMigrated(a: std.mem.Allocator, bytes: []const u8) bool {
+    return bytes.len <= max_bytes and decode(a, default_name, bytes) != null;
+}
+
 /// Session `name` of instance `inst`; null = no such session. `default`
 /// falls back to a v0.2 `agent.json`.
 pub fn read(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const u8) ?turn.Meta {
@@ -225,7 +232,7 @@ pub fn write(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const 
     const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/sessions/{s}.json.tmp", .{ inst, name }) catch return error.BadPath;
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/sessions/{s}.json", .{ inst, name }) catch return error.BadPath;
     try turn.writeFileAtomic(m, tmp, fin, blob);
-    if (std.mem.eql(u8, name, default_name)) _ = turn.retireLegacyMeta(m, inst);
+    if (std.mem.eql(u8, name, default_name)) _ = try turn.retireLegacyMetaDurable(m, inst);
 }
 
 /// The instance-wide token count of one UTC day (every session, closed
@@ -261,13 +268,35 @@ pub fn writeInstDay(m: *Modules, a: std.mem.Allocator, inst: []const u8, u: DayU
     try turn.writeFileAtomic(m, tmp, fin, blob);
 }
 
-/// Remove session `name`. false = it did not exist.
-pub fn remove(m: *Modules, inst: []const u8, name: []const u8) bool {
+/// Remove session `name`. false = it did not exist. An unlink that fails
+/// for any reason but "not there" is returned and the session stays.
+/// `default`: the v0.2 agent.json goes first and its removal is made
+/// durable before sessions/default.json is unlinked (and that one fsynced):
+/// `read` falls back to agent.json when sessions/default.json is missing,
+/// so any other order, or an agent.json that outlives a failed unlink,
+/// would bring a closed session back.
+pub fn remove(m: *Modules, inst: []const u8, name: []const u8) !bool {
     if (!validName(name)) return false;
     var fb: [200]u8 = undefined;
+    var db: [200]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/sessions/{s}.json", .{ inst, name }) catch return false;
-    var gone = linux.errno(linux.unlinkat(m.data_fd, fin, 0)) == .SUCCESS;
-    if (std.mem.eql(u8, name, default_name) and turn.retireLegacyMeta(m, inst)) gone = true;
+    var gone = false;
+    if (std.mem.eql(u8, name, default_name)) {
+        // The instance dir is fsynced after the unlink attempt even when
+        // there was nothing to unlink (ENOENT): a retry after an fsync
+        // failure must not trust that the earlier unlink is on disk.
+        if (try turn.retireLegacyMetaDurable(m, inst)) gone = true;
+    }
+    const e = linux.errno(linux.unlinkat(m.data_fd, fin, 0));
+    switch (e) {
+        .SUCCESS => {
+            gone = true;
+            const sdir = std.fmt.bufPrintZ(&db, "instances/{s}/sessions", .{inst}) catch return error.BadPath;
+            try turn.fsyncDirRel(m, sdir);
+        },
+        .NOENT => {},
+        else => return turn.ioErrPub(e, error.IoFailed),
+    }
     return gone;
 }
 

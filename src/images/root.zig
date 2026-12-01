@@ -152,6 +152,8 @@ pub fn acquireRef(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
 }
 
 /// Every lower layer and every bind of an image, opened for mounting.
+pub const Unsealed = struct { image: []const u8, why: []const u8 };
+
 pub const OpenedLayers = struct {
     /// Pinned layer dir fds, lowest first, opened relative to the anchored
     /// store fd with O_DIRECTORY|O_NOFOLLOW at each step. Mount FROM these
@@ -159,6 +161,10 @@ pub const OpenedLayers = struct {
     /// (top first), or a bind of `/proc/self/fd/<fd>` for a single layer.
     /// `path` is for messages only; never re-resolve it.
     lower: []store.LowerLayer,
+    /// dx-net: why this image cannot back a `unix_sockets` launch (a layer
+    /// not recorded socket-free at publish, a store dir not root/daemon-
+    /// owned or writable by others, host binds); null = sealed.
+    unsealed: ?Unsealed = null,
     binds: []OpenBind,
 };
 
@@ -194,6 +200,18 @@ pub const OpenedLayers = struct {
 /// - Mount in list order; `closeLayers` when done. tests/e2e/t_c7_images.sh
 ///   (assemble.py) is a working reference, including a symlinked-dst case.
 pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8, failed: ?*[]const u8) !OpenedLayers {
+    return openLayersFor(arena, io, data_dir, name, failed, false);
+}
+
+/// Live bind-source scans done by `openLayers` (test observation: a launch
+/// refused for unix_sockets must not walk any host tree).
+pub var bind_scans: usize = 0;
+
+/// `openLayers`; with `unix` (a unix_sockets launch) an image that records
+/// any host bind is refused (`error.UnixHostBind`, `failed` = the first
+/// source) right after its manifest is read: before any bind source or
+/// layer is opened, and before any live tree is scanned.
+pub fn openLayersFor(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8, failed: ?*[]const u8, unix: bool) !OpenedLayers {
     const sdir = try store.openStore(arena, io, data_dir, false, false);
     defer fsx.close(sdir);
     const m = try store.readManifestAt(arena, sdir, name);
@@ -203,6 +221,10 @@ pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
         if (failed) |f| f.* = b.src;
         return error.BadBind;
     };
+    if (unix and m.binds.len > 0) {
+        if (failed) |f| f.* = m.binds[0].src;
+        return error.UnixHostBind;
+    }
     const lower = try store.openLowersAt(arena, sdir, data_dir, m);
     errdefer store.closeLowers(lower);
     const binds = try store.openBinds(arena, m.binds, failed);
@@ -214,6 +236,7 @@ pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
     for (binds) |b| {
         if (b.file or isDefaultHostPath(b.src)) continue;
         var budget: u64 = builder.bind_scan_max_entries;
+        bind_scans += 1;
         store.noSocketsIn(b.src_fd, &budget, 0) catch |e| {
             if (failed) |f| f.* = b.src;
             return switch (e) {
@@ -223,7 +246,8 @@ pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
             };
         };
     }
-    return .{ .lower = lower, .binds = binds };
+    const us: ?Unsealed = if (store.unsealedLayer(arena, sdir, m, lower)) |u| .{ .image = u.image, .why = u.why } else null;
+    return .{ .lower = lower, .binds = binds, .unsealed = us };
 }
 
 fn isDefaultHostPath(p: []const u8) bool {

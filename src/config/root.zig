@@ -13,10 +13,13 @@ const platform = @import("../platform/root.zig");
 pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
 pub const listen = @import("listen.zig");
-const edit = @import("edit.zig");
+/// dx-net: [networks.<name>], [instance.network], [instance.ports], [network].
+pub const net = @import("net.zig");
+pub const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
 const egress_gateway = @import("../egress/gateway.zig");
+const egress_secrets = @import("../egress/secrets.zig");
 const agents_adapter = @import("../agents/adapter.zig");
 const agents_native = @import("../agents/root.zig").native;
 
@@ -506,12 +509,100 @@ pub const Config = struct {
     agent_adapters: []const AgentAdapter = &.{},
     /// d5-mcp: `[agents.mcp.<name>]` tables (not settable with `config set`).
     agent_mcp: []const AgentMcp = &.{},
+    /// dx-secrets: `[providers.<name>]` tables, in file order.
+    providers: []const ProviderCfg = &.{},
+    /// dx-secrets: `[secrets.<name>]` tables, in file order.
+    secrets: []const SecretCfg = &.{},
     /// dx-profiles: `[profiles.<name>]` tables, in file order.
     profiles: []const Profile = &.{},
+    /// dx-net: network policies, port forwarding, operator caps (net.zig).
+    net: net.Net = .{},
     /// dx-lifecycle: `[lifecycle.<name>]` tables, in file order.
     lifecycles: []const LifecyclePolicy = &.{},
     /// dx-sched: `[scheduler.reserved.<name>]` tables, in file order.
     scheduler_reserved: []const SchedReserved = &.{},
+    /// dx-secrets: `[projects.<name>]` tables (who may spawn into a project).
+    projects: []const ProjectCfg = &.{},
+};
+
+/// One `[projects.<name>]` table (dx-secrets r1): the operator-declared
+/// owners who may `spawn --project <name>`. The project is recorded in the
+/// instance's launch record and `project:<name>` grants match only that
+/// recorded field (never a name prefix).
+pub const ProjectCfg = struct {
+    name: []const u8,
+    /// uids ("1000") or user names ("alice", looked up in /etc/passwd).
+    owners: []const []const u8 = &.{},
+};
+
+/// One `[providers.<name>]` table (card dx-secrets, ADR 0002 §8): an API
+/// the credential gateway serves at `/p/<name>/`. Checked by
+/// `providerProblem`; egress/secrets.zig applies the preset and builds the
+/// gateway route at turn time.
+pub const ProviderCfg = struct {
+    name: []const u8,
+    /// openrouter | gemini | glm | local | "" (defaults for the keys below).
+    preset: []const u8 = "",
+    upstream: []const u8 = "",
+    /// bearer | x-api-key | header:<Name> | query:<param> | none.
+    auth: []const u8 = "",
+    /// The `[secrets.<name>]` holding the key (kind = "api-key").
+    secret: []const u8 = "",
+    /// anthropic | openai | openai-chat | any.
+    calls: []const u8 = "",
+    /// More calls: "METHOD /path" after the upstream root, exact.
+    extra_calls: []const []const u8 = &.{},
+    /// Token usage dialect: tokens (input/output or prompt/completion
+    /// tokens in the response) | none.
+    usage: []const u8 = "",
+    /// The request's top-level output-limit field ("" = the preset's;
+    /// "none" = no cap the gateway may rewrite).
+    output_field: []const u8 = "",
+    /// Insert the output field under a budget when the body has none (the
+    /// provider's default is the model's maximum). "" = the preset's.
+    output_insert: []const u8 = "",
+    /// Allowed top-level "model" values (empty = any).
+    models: []const []const u8 = &.{},
+    /// Non-secret request headers, "Name: value".
+    headers: []const []const u8 = &.{},
+    /// Who may use it: * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only).
+    grant: []const []const u8 = &.{"*"},
+    budget_tokens_per_day: u64 = 0,
+    budget_requests_per_day: u64 = 0,
+    project_tokens_per_day: u64 = 0,
+    project_requests_per_day: u64 = 0,
+    instance_tokens_per_day: u64 = 0,
+    instance_requests_per_day: u64 = 0,
+    /// https upstreams: allow one that resolves to a loopback, private or
+    /// link-local address (operator config; refused by default).
+    allow_private: bool = false,
+};
+
+/// One `[secrets.<name>]` table (card dx-secrets): a value the daemon reads
+/// from a file or its own environment and never places inside an instance
+/// (the gateway injects it).
+pub const SecretCfg = struct {
+    name: []const u8,
+    /// api-key (a provider's key) | git-token (git over HTTPS) | header (an API host).
+    kind: []const u8 = "api-key",
+    /// 0600, owned by the daemon user, one line (the v0.2 key file rules).
+    file: []const u8 = "",
+    /// A variable of the daemon's own environment.
+    from_env: []const u8 = "",
+    /// git-token / header: `host[:port]` the secret is sent to.
+    hosts: []const []const u8 = &.{},
+    /// git-token / header: https, or http to a loopback host with
+    /// agents.gateway.allow_http_loopback (tests).
+    scheme: []const u8 = "https",
+    /// header kind: bearer | x-api-key | header:<Name> (default bearer).
+    auth: []const u8 = "",
+    /// git-token: the Basic auth user name.
+    user: []const u8 = "x-access-token",
+    /// git-token / header over https: allow a host resolving to a
+    /// loopback, private or link-local address (refused by default).
+    allow_private: bool = false,
+    /// Who may use it (required): * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only).
+    grant: []const []const u8 = &.{},
 };
 
 /// UntrustedConfig: as root, the config file or a directory on its path is
@@ -717,7 +808,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -849,6 +940,37 @@ fn actionNameOf(path: []const u8) ?[]const u8 {
     const rest = path["actions.".len..];
     const d = std.mem.lastIndexOfScalar(u8, rest, '.') orelse return null;
     return rest[0..d];
+}
+
+/// `<sec>.<name>.<key>` / `[<sec>.<name>]` for providers and secrets.
+const NamedKey = struct { name: []const u8, field: []const u8 };
+fn namedKey(comptime sec: []const u8, path: []const u8) ?NamedKey {
+    if (!std.mem.startsWith(u8, path, sec ++ ".")) return null;
+    const rest = path[sec.len + 1 ..];
+    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    if (d == 0 or std.mem.indexOfScalar(u8, rest[d + 1 ..], '.') != null) return null;
+    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
+}
+fn namedTable(comptime sec: []const u8, path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, sec ++ ".")) return null;
+    const n = path[sec.len + 1 ..];
+    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
+    return n;
+}
+fn namedField(comptime T: type, item: *T, field: []const u8, v: toml.Value, want: *[]const u8) FieldErr!bool {
+    inline for (std.meta.fields(T)) |ff| {
+        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+        if (std.mem.eql(u8, field, ff.name)) {
+            want.* = what(ff.type, .plain);
+            @field(item.*, ff.name) = try fromToml(ff.type, .plain, v);
+            return true;
+        }
+    }
+    return false;
+}
+fn namedIndex(comptime T: type, items: []const T, name: []const u8) ?usize {
+    for (items, 0..) |it, i| if (std.mem.eql(u8, it.name, name)) return i;
+    return null;
 }
 
 fn mcpTableName(path: []const u8) ?[]const u8 {
@@ -1038,6 +1160,23 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
         if (mcpIndex(mcps.items, me.name) == null) try mcps.append(arena, .{ .name = me.name });
     };
     cfg.agent_mcp = mcps.items;
+    // dx-secrets: [providers.<name>] and [secrets.<name>].
+    var provs: std.ArrayList(ProviderCfg) = .empty;
+    var secs: std.ArrayList(SecretCfg) = .empty;
+    var projs: std.ArrayList(ProjectCfg) = .empty;
+    for (doc.tables) |tb| {
+        if (namedTable("projects", tb.path)) |n| if (namedIndex(ProjectCfg, projs.items, n) == null) try projs.append(arena, .{ .name = n });
+        if (namedTable("providers", tb.path)) |n| if (namedIndex(ProviderCfg, provs.items, n) == null) try provs.append(arena, .{ .name = n });
+        if (namedTable("secrets", tb.path)) |n| if (namedIndex(SecretCfg, secs.items, n) == null) try secs.append(arena, .{ .name = n });
+    }
+    for (doc.entries) |e| {
+        if (namedKey("providers", e.path)) |k| if (namedIndex(ProviderCfg, provs.items, k.name) == null) try provs.append(arena, .{ .name = k.name });
+        if (namedKey("secrets", e.path)) |k| if (namedIndex(SecretCfg, secs.items, k.name) == null) try secs.append(arena, .{ .name = k.name });
+        if (namedKey("projects", e.path)) |k| if (namedIndex(ProjectCfg, projs.items, k.name) == null) try projs.append(arena, .{ .name = k.name });
+    }
+    cfg.providers = provs.items;
+    cfg.secrets = secs.items;
+    cfg.projects = projs.items;
     // dx-profiles: [profiles.<name>] tables (or dotted keys under them).
     var profs: std.ArrayList(Profile) = .empty;
     for (doc.tables) |tb| if (profileTableName(tb.path)) |n| {
@@ -1047,6 +1186,8 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
         if (profileIndex(profs.items, pe.name) == null) try profs.append(arena, .{ .name = pe.name });
     };
     cfg.profiles = profs.items;
+    // dx-net: [networks.<name>] and [instance.network] tables.
+    try net.collect(arena, &cfg.net, doc);
     // dx-lifecycle: [lifecycle.<name>] tables (or dotted keys under them).
     var lcs: std.ArrayList(LifecyclePolicy) = .empty;
     for (doc.tables) |tb| if (lifecycleTableName(tb.path)) |n| {
@@ -1070,6 +1211,20 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     for (doc.entries) |e| {
         var want: []const u8 = "";
         const assign = TomlAssign{ .v = e.value, .want = &want };
+        if (net.owns(e.path)) {
+            net.assignPath(arena, &cfg.net, e.path, e.value, &want) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bad => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+                error.Unknown => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown network key (network tables know: {s}; [instance.ports]: bind, max, enabled, insecure_bind; [network]: max_forwards, max_project_links, max_relay_connections, max_relay_connections_per_owner, max_relay_handshakes, relay_handshake_timeout_ms, relay_idle_timeout_s, relay_dials_per_second)", .{ e.path, net.known_keys }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+            };
+            continue;
+        }
         if (std.mem.startsWith(u8, e.path, "scheduler.reserved.")) {
             const re = reservedEntry(e.path) orelse {
                 diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: put reservation keys in a [scheduler.reserved.<name>] table", .{e.path}), .warnings = warnings.items };
@@ -1141,6 +1296,25 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             if (!hit) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
             continue;
         }
+        const named: ?FieldErr!bool = if (namedKey("providers", e.path)) |k|
+            namedField(ProviderCfg, &provs.items[namedIndex(ProviderCfg, provs.items, k.name).?], k.field, e.value, &want)
+        else if (namedKey("secrets", e.path)) |k|
+            namedField(SecretCfg, &secs.items[namedIndex(SecretCfg, secs.items, k.name).?], k.field, e.value, &want)
+        else if (namedKey("projects", e.path)) |k|
+            namedField(ProjectCfg, &projs.items[namedIndex(ProjectCfg, projs.items, k.name).?], k.field, e.value, &want)
+        else
+            null;
+        if (named) |res| {
+            const hit = res catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bad => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+            };
+            if (!hit) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
+            continue;
+        }
         const act: ?usize = if (actionNameOf(e.path)) |n| by_name.get(n) else null;
         // Every action is in by_name, so a miss under "actions." is an
         // unknown key: never fall back to withField's linear scan.
@@ -1160,6 +1334,17 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             },
         };
         if (!found) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
+        // d5-migrate r2: the deprecated spellings keep working; the daemon
+        // never rewrites the file, `pelican migrate --config` does.
+        const new_key: ?[]const u8 = if (std.mem.eql(u8, e.path, "agents.turn_timeout"))
+            "limits.turn_timeout"
+        else if (std.mem.eql(u8, e.path, "agents.claude") and e.value == .string and e.value.string.len > 0)
+            "[agents.claude] command"
+        else if (std.mem.eql(u8, e.path, "agents.codex") and e.value == .string and e.value.string.len > 0)
+            "[agents.codex] command"
+        else
+            null;
+        if (new_key) |nk| try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: {s} is deprecated, use {s} (still works; `pelican migrate --config` rewrites the file)", .{ e.line, e.col, e.path, nk }));
     }
     diag.warnings = warnings.items;
 
@@ -1278,7 +1463,13 @@ fn adapterProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}
             if (eq == 0 or std.mem.indexOfScalar(u8, kv, 0) != null or !envName(kv[0..eq]))
                 return p.mk("env", "env entries are \"NAME=value\" (NAME: letters, digits, '_', not starting with a digit), got '{s}'", .{kv});
         }
-        if (!std.mem.eql(u8, ad.provider, "none")) return p.mk("provider", "provider '{s}': a gateway provider for custom adapters comes with [providers.*] (dx-secrets, v0.5); use \"none\" for now", .{ad.provider});
+        if (!std.mem.eql(u8, ad.provider, "none")) {
+            const known = !std.mem.eql(u8, ad.provider, "anthropic") and !std.mem.eql(u8, ad.provider, "openai") and for (c.providers) |pv| {
+                if (std.mem.eql(u8, pv.name, ad.provider)) break true;
+            } else false;
+            if (!known) return p.mk("provider", "provider '{s}' is not configured: add a [providers.{s}] table (the built-in anthropic / openai keys serve the claude / codex adapters only), or use \"none\"", .{ ad.provider, ad.provider });
+            if (ad.key_env.len == 0 or ad.base_url_env.len == 0) return p.mk("key_env", "provider = \"{s}\" needs key_env (gets the placeholder token) and base_url_env (gets the gateway URL)", .{ad.provider});
+        }
         inline for (.{ "key_env", "base_url_env" }) |k| if (@field(ad, k).len > 0 and !envName(@field(ad, k)))
             return p.mk(k, k ++ " must be an environment variable name", .{});
         if (ad.home_template.len > 0) return p.mk("home_template", "home_template is not supported yet; leave it out", .{});
@@ -1368,6 +1559,11 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         }
     };
     if (try profileProblem(arena, c)) |pp| return pp;
+    {
+        const pn = try arena.alloc([]const u8, c.profiles.len);
+        for (c.profiles, pn) |pr, *o| o.* = pr.network;
+        if (try net.problem(arena, &c.net, pn)) |np| return .{ .key = np.key, .msg = np.msg };
+    }
     if (try @import("../daemon/lifecycle.zig").problem(arena, c)) |lp| return .{ .key = lp.key, .msg = lp.msg };
     const h = c.host;
     const r = c.runtime;
@@ -1462,6 +1658,7 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         }
     }
     if (try adapterProblem(arena, c)) |p| return p;
+    if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
     if (c.metrics.listen.len > 0 and listen.parse(c.metrics.listen) == null)
         return P.mk(arena, "metrics.listen", "metrics.listen must be \"\" (off) or a numeric host:port such as \"127.0.0.1:9464\" or \"[::1]:9464\", got \"{s}\"", .{c.metrics.listen});
     if (c.metrics.token_file.len > 0 and c.metrics.token_file[0] != '/')
@@ -1744,7 +1941,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -1759,6 +1956,20 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
         }
     }
     try writeAdapters(cfg, w);
+    inline for (.{ .{ "providers", ProviderCfg }, .{ "secrets", SecretCfg }, .{ "projects", ProjectCfg } }) |sp| {
+        for (@field(cfg, sp[0])) |item| {
+            try w.writeAll("\n[" ++ sp[0] ++ ".");
+            try writeKeySeg(w, item.name);
+            try w.writeAll("]\n");
+            inline for (std.meta.fields(sp[1])) |ff| {
+                if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+                try w.print("{s} = ", .{ff.name});
+                try writeValue(w, ff.type, .plain, @field(item, ff.name), true);
+                try w.writeByte('\n');
+            }
+        }
+    }
+    try net.writeToml(&cfg.net, w);
     for (cfg.profiles) |pr| {
         try w.writeAll("\n[profiles.");
         try writeKeySeg(w, pr.name);
@@ -1876,10 +2087,15 @@ pub const Changes = struct {
     actions: bool = false,
     agent_adapters: bool = false,
     agent_mcp: bool = false,
+    providers: bool = false,
+    secrets: bool = false,
     profiles: bool = false,
+    /// dx-net: applies at each instance's next launch.
+    net: bool = false,
     lifecycles: bool = false,
     /// dx-sched: live (the governor policy is rebuilt on reload).
     scheduler_reserved: bool = false,
+    projects: bool = false,
 
     pub fn any(c: Changes) bool {
         inline for (std.meta.fields(Changes)) |f| if (@field(c, f.name)) return true;
@@ -2045,7 +2261,6 @@ pub const default_template =
     \\codex = ""                 # native codex binary; "" = PATH (an npm wrapper is resolved)
     \\claude_base_url = ""       # API base URL override (trusted: the API key is sent there)
     \\codex_base_url = ""
-    \\turn_timeout = "10m"       # a turn running longer is killed (its whole process tree)
     \\# API keys: files owned by the daemon user, mode 0600, read at each turn.
     \\creds.claude_api_key_file = ""
     \\creds.openai_api_key_file = ""
@@ -2104,7 +2319,8 @@ pub const default_template =
     \\max_upload = "4GiB"         # one streamed upload (upload.begin size)
     \\max_uploads = 8            # uploads open at once per connection
     \\upload_resume = "10m"      # an interrupted upload is kept this long for a resume
-    \\turn_timeout = "10m"       # default turn timeout (agents.turn_timeout is an alias)
+    \\turn_timeout = "10m"       # default turn timeout; a turn running longer is killed (its whole process tree)
+    \\                           # (agents.turn_timeout is a deprecated alias: `pelican migrate --config` moves it here)
     \\max_turn_timeout = "6h"    # ceiling for a turn's --timeout
     \\on_disconnect = "cancel"   # "cancel" kills a dropped client's execs; "detach" keeps them (proc.attach)
     \\proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
@@ -2137,6 +2353,34 @@ pub const default_template =
     \\# max_line = "256KiB"        # longest stdout line kept
     \\# Placeholders: {prompt} {prompt_file} {session} {model} {workspace} {home};
     \\# a token whose {session} or {model} is unset is dropped. No shell.
+    \\# provider = "openrouter"   # a [providers.*] table: the agent gets a placeholder
+    \\# key_env = "OPENAI_API_KEY" #   token in key_env and http://127.0.0.1:<port>/p/<provider>
+    \\# base_url_env = "OPENAI_API_BASE" # in base_url_env; the real key stays in the daemon
+    \\
+    \\# Providers and secrets (the credential gateway; values never enter an instance).
+    \\# [secrets.or-key]
+    \\# file = "/etc/pelican/secrets/openrouter"   # 0600, owned by the daemon user; or from_env = "VAR"
+    \\# grant = ["*"]              # * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only)
+    \\# [providers.openrouter]
+    \\# preset = "openrouter"      # openrouter | gemini | glm | local (defaults below)
+    \\# secret = "or-key"
+    \\# upstream = ""              # preset's; local: http://<IP>:<port>/v1 (an IP you write down)
+    \\# auth = ""                  # bearer | x-api-key | header:<Name> | query:<param> | none
+    \\# calls = ""                 # anthropic | openai | openai-chat | any; extra_calls = ["POST /x"]
+    \\# output_field = ""          # the body's output cap ("none" = none); output_insert = "true"
+    \\# models = []                # allowed "model" values (empty = any)
+    \\# headers = []               # non-secret extra headers, "Name: value"
+    \\# grant = ["*"]
+    \\# budget_tokens_per_day = 0  # provider-wide; also budget_requests_per_day,
+    \\#                            # project_/instance_tokens_per_day, project_/instance_requests_per_day
+    \\# allow_private = false      # https upstream on a loopback/private address
+    \\# [projects.web]             # `spawn --project web`: listed owners only; project:web grants match it
+    \\# owners = ["1000", "alice"] # uids or user names
+    \\# [secrets.github]           # git over HTTPS: the instance's git is rewritten to the gateway
+    \\# kind = "git-token"         # api-key (default) | git-token | header
+    \\# file = "/etc/pelican/secrets/github"
+    \\# hosts = ["github.com"]
+    \\# grant = ["project:web"]
     \\
     \\# Resource profiles (`pelican spawn <n> --profile <name>`; [instance] profile is
     \\# the default). A key left out takes the [instance] value; every value is
@@ -2154,7 +2398,39 @@ pub const default_template =
     \\# swap_max = "0"
     \\# hibernate = true           # false = never evicted or parked by the governor
     \\# lifecycle = "reactive"     # a [lifecycle.<name>] or a built-in mode name
-    \\# network = "default"        # a name, used by [networks.*] (later)
+    \\# network = "dev"            # a [networks.<name>] (below)
+    \\
+    \\# Networks (dx-net). Named policies for `spawn --network <name>` or a profile's
+    \\# `network`; [instance.network] (same keys) replaces [security] network /
+    \\# egress_allow as the default. Everything is a userspace relay into the
+    \\# instance's own net namespace; the host namespace is never offered.
+    \\# [networks.dev]
+    \\# mode = "isolated"          # isolated | deny (host: only [instance.network])
+    \\# outbound = "allowlist"     # public | allowlist | none (the CONNECT proxy)
+    \\# allow = ["github.com", "*.npmjs.org"]
+    \\# ports = [443, 80]          # CONNECT destination ports (default [443]; [] = none)
+    \\# forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
+    \\# unix_sockets = false       # AF_UNIX inside (full rung only; else refused). Needs
+    \\#                            # sealed images (minimal/agent, no host binds): the host
+    \\#                            # image and host bind sources are refused
+    \\# project = false            # same-owner members reach each other by name
+    \\# expose = [8000]            # ports members offer their project peers
+    \\# owners = [1000]            # uids allowed to pick it at spawn (default: anyone
+    \\#                            # allowed to spawn). "default" names the default policy
+    \\# [instance.ports]           # `pelican port <instance> <port>`
+    \\# bind = "127.0.0.1"         # where token-authenticated listeners bind
+    \\# max = 8                    # forwards per instance
+    \\# enabled = true
+    \\# insecure_bind = false      # true: allow a non-loopback bind (cleartext token)
+    \\# [network]                  # caps over all instances
+    \\# max_forwards = 256
+    \\# max_project_links = 1024
+    \\# max_relay_connections = 512
+    \\# max_relay_connections_per_owner = 128
+    \\# max_relay_handshakes = 64  # unauthenticated port-forward clients, apart
+    \\# relay_handshake_timeout_ms = 3000
+    \\# relay_idle_timeout_s = 300
+    \\# relay_dials_per_second = 20   # per instance namespace
     \\
     \\# Lifecycle policies (`pelican spawn <n> --lifecycle <name>`; else the profile's
     \\# lifecycle, else [instance] lifecycle; none = persistent, the v0.2 behaviour).
@@ -2432,7 +2708,13 @@ pub fn setTexts(arena: std.mem.Allocator, text: []const u8, pairs: []const Pair,
             return error.InvalidConfig;
         };
         const lit = try literalKey(arena, &cfg, p.key);
-        out = edit.setValue(arena, out, cur, p.key, lit) catch |e| switch (e) {
+        // d5-migrate: `agents.claude` written as [agents.claude] command
+        // (the migrated form) is set there, not as a clashing scalar.
+        const at = if ((std.mem.eql(u8, p.key, "agents.claude") or std.mem.eql(u8, p.key, "agents.codex")) and cur.tableKind(p.key) != null)
+            try std.fmt.allocPrint(arena, "{s}.command", .{p.key})
+        else
+            p.key;
+        out = edit.setValue(arena, out, cur, at, lit) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InlineTable => {
                 d.* = .{ .msg = try std.fmt.allocPrint(arena, "cannot add '{s}': its table is an inline table ({{ ... }}) in the file; edit that line by hand", .{p.key}) };
