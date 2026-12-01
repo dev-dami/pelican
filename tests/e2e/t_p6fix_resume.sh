@@ -29,22 +29,31 @@ cg="/sys/fs/cgroup/pelican-test-p6fix-$$"; cg_ours=0; [[ -e $cg ]] || cg_ours=1
 DP=""
 kill_tree() { [[ -d $1 ]] || return 0; while IFS= read -r d; do echo 1 >"$d/cgroup.kill" 2>/dev/null; done < <(find "$1" -depth -type d); for _ in $(seq 50); do [[ -z "$(find "$1" -name cgroup.procs -size +0 2>/dev/null)" ]] && break; sleep 0.1; done; find "$1" -depth -type d -exec rmdir {} \; 2>/dev/null; }
 stop_daemon() { [[ -n "$DP" ]] && { kill "$DP" 2>/dev/null; for _ in $(seq 100); do kill -0 "$DP" 2>/dev/null || break; sleep 0.1; done; kill -9 "$DP" 2>/dev/null; wait "$DP" 2>/dev/null; }; DP=""; }
-cleanup() { stop_daemon; pkill -KILL -f "$mark" 2>/dev/null; [[ $cg_ours -eq 1 ]] && kill_tree "$cg"; rm -rf "$W"; }
+sb="ptp6s$$"; sb="${sb:0:31}"; sb_created=0
+cleanup() { stop_daemon; pkill -KILL -f "$mark" 2>/dev/null; [[ $sb_created -eq 1 ]] && userdel "$sb" 2>/dev/null; [[ $cg_ours -eq 1 ]] && kill_tree "$cg"; rm -rf "$W"; }
 trap cleanup EXIT
+useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb"; exit 1; }
+sb_created=1
 mkdir "$cg" 2>/dev/null || { echo "Bail out! cannot create $cg"; exit 1; }
-echo 768M >"$cg/memory.max" 2>/dev/null
+echo "+cpu +memory +pids" >"$cg/cgroup.subtree_control"
 cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
 [host]
 memory = "512MiB"
 cpu = 2.0
+[runtime]
+max_active_instances = 4
 [instance]
 memory_default = "64MiB"
 memory_min = "16MiB"
 memory_max = "128MiB"
+[networks.web]
+outbound = "none"
+[security]
+sandbox_user = "$sb"
 EOF
 chmod 600 "$PELICAN_CONFIG_DIR/pelican.toml"
 start_daemon() {
-  "$PELICAN" daemon --foreground --cgroup-root "$cg" >>"$W/daemon.log" 2>&1 &
+  "$PELICAN" daemon --foreground --cgroup-root "$cg/base" >>"$W/daemon.log" 2>&1 &
   DP=$!
   for _ in $(seq 100); do "$PELICAN" status >/dev/null 2>&1 && return 0; kill -0 "$DP" 2>/dev/null || break; sleep 0.1; done
   echo "# daemon did not come up:"; tail -n 20 "$W/daemon.log" | sed 's/^/#   /'
@@ -56,12 +65,12 @@ wait_state() { local i s; for i in $(seq $((${2:-20} * 10))); do s="$(P status d
 
 start_daemon || { echo "Bail out! no daemon"; exit 1; }
 P image create minimal >/dev/null 2>&1 || P image list 2>/dev/null | grep -q minimal || echo "# image create minimal failed"
-P spawn d1 --image minimal >/dev/null 2>&1; check "spawn d1 (no program)" test $? -eq 0
+P spawn d1 --image minimal --network web >/dev/null 2>&1; check "spawn d1 (no program)" test $? -eq 0
 svc() { # name restart-flag...
   local nm="$1"; shift
   P proc start d1 "$nm" "$@" -- /bin/sh -c "while :; do sleep 1; done; : $mark-$nm"
 }
-svc web1 --restart on-resume >/dev/null 2>&1; check "proc start web1 --restart on-resume" test $? -eq 0
+svc web1 --restart on-resume >"$W/svc1.out" 2>&1; check "proc start web1 --restart on-resume" test $? -eq 0; sed "s/^/# /" "$W/svc1.out" | head -3
 svc web2 --restart always >/dev/null 2>&1; check "proc start web2 --restart always" test $? -eq 0
 svc web3 --restart never >/dev/null 2>&1; check "proc start web3 --restart never" test $? -eq 0
 svc web4 --restart on-resume >/dev/null 2>&1; check "proc start web4 --restart on-resume" test $? -eq 0
@@ -102,7 +111,7 @@ if start_daemon; then
   check "web1 (on-resume) runs again after the daemon restart + resume" wait_running web1 15
   pf2="$(P port d1 8000 2>&1)"
   check "asking for the forward again returns the same token" grep -q "$tok" <<<"$pf2"
-  check "the forward listens again (port list: listening)" bash -c 'for i in $(seq 50); do "$1" port list 2>&1 | grep "d1" | grep -qi "listening" && exit 0; sleep 0.2; done; exit 1' _ "$PELICAN"
+  check "the forward listens again at $addr (port list: no 'not listening')" bash -c 'for i in $(seq 50); do l="$("$1" port list 2>&1 | grep "^d1:8000")"; grep -q "$2" <<<"$l" && ! grep -q "not listening" <<<"$l" && exit 0; sleep 0.2; done; exit 1' _ "$PELICAN" "$addr"
   P port close d1 8000 >/dev/null 2>&1
   check "port close removes the record" bash -c '[ ! -e "$1" ]' _ "$W/d/instances/d1/ports"
 else
