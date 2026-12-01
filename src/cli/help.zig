@@ -144,7 +144,41 @@ pub const commands = [_]Command{
     \\  pelican await --until result helper
     \\
     },
-    .{ .name = "checkpoint", .group = .instances, .summary = "persist an instance's state", .usage = "checkpoint <name>" },
+    .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint create <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint>", .body =
+    \\Copies the instance's writable state (overlay upper, workspace, agent
+    \\home with the CLI session) into a named checkpoint (default c1, c2,
+    \\...), reflinked where the filesystem allows. Only between turns; a
+    \\running program is frozen for the copy. The instance's live usage plus
+    \\its checkpoints must fit instance.storage_max, and everything must fit
+    \\host.storage. `destroy` removes an instance's checkpoints.
+    \\
+    \\  create <name> [<ck>]    the explicit create form (an instance named
+    \\                          list, ls, rm or create needs it)
+    \\  list|ls <name>          the instance's checkpoints
+    \\  rm <name> <checkpoint>  remove one
+    \\  --json                  JSON output
+    \\
+    \\Example:
+    \\  pelican checkpoint helper before-refactor
+    \\  pelican restore helper before-refactor
+    \\
+    },
+    .{ .name = "restore", .group = .instances, .summary = "roll an instance back to a checkpoint", .usage = "restore <name> <checkpoint>", .body =
+    \\Stops the instance (a running turn is killed), replaces its upper,
+    \\workspace and agent home with the checkpoint's, and resumes it if it
+    \\was running. An agent's next turn resumes the checkpointed session.
+    \\
+    },
+    .{ .name = "fork", .group = .instances, .summary = "new instance from a checkpoint or the current state", .usage = "fork <name> <new> [--from CHECKPOINT]", .body =
+    \\Creates instance <new> (yours) with a copy of <name>'s state: its
+    \\current state, or checkpoint CHECKPOINT. The new instance gets its own
+    \\uid, its own gateway token, and its own CLI session: its first turn
+    \\forks the copied session (claude --fork-session, codex exec fork).
+    \\Agent and workspace-only instances can be forked.
+    \\
+    \\  --from CHECKPOINT   fork that checkpoint instead of the current state
+    \\
+    },
     .{ .name = "hibernate", .group = .instances, .summary = "release an instance's compute", .usage = "hibernate <name>", .body =
     \\Checkpoints the instance and frees its memory. In v0.1 this is
     \\eviction: the processes stop and `resume` starts them from the

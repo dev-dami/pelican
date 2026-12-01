@@ -42,7 +42,7 @@ hibernate_after = true
 | M3 | memory governor, evict/resume | 1,000 instances in 6 GiB, about 23 active; session resume <50 ms |
 | M4 | portable and declarative extensions; review→fix→test chain | coding env ready <500 ms |
 
-The targets are stretch goals, not measurements. Not in v0.1: `fork`, workspace restore from a checkpoint, suspend/hibernate levels (eviction only), native extensions, bandwidth caps. See [docs/SCOPE.md](docs/SCOPE.md).
+The targets are stretch goals, not measurements. Not in v0.1: suspend/hibernate levels (eviction only), native extensions, bandwidth caps. `checkpoint`/`restore`/`fork` of instance state landed early from v0.5 (see [docs/INSTALL.md](docs/INSTALL.md#checkpoints-restore-fork)). See [docs/SCOPE.md](docs/SCOPE.md).
 
 ## Security: read this
 
@@ -101,6 +101,9 @@ pelican spawn helper --agent claude            # or: --agent codex --model gpt-5
 pelican turn helper "list the files and write a short README"
 pelican turn helper "now add a build section"  # resumes the same session
 pelican hibernate helper                       # the session survives on disk; resume before the next turn
+pelican checkpoint helper before               # files + CLI session, named
+pelican restore helper before                  # roll back in place
+pelican fork helper helper-b                   # same history, new session, own uid
 ```
 
 `spawn --agent` uses the `agent` image (else `host`) unless you pass
@@ -180,6 +183,6 @@ scraper holding the `[metrics] token_file` bearer token; see
 
 Alpha, `v0.2.0-alpha.1`. One static binary (about 2 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
 
-Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`, `hibernate`/`resume`, `destroy`, `list`/`status`, `top`/`metrics`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
+Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`/`restore`/`fork`, `hibernate`/`resume`, `destroy`, `list`/`status`, `top`/`metrics`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
 
 Known open issues are tracked by the maintainers; install steps are in [docs/INSTALL.md](docs/INSTALL.md). Open questions: license (alpha builds are all rights reserved) and public release hosting.

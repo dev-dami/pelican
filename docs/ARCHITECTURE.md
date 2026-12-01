@@ -1061,3 +1061,84 @@ below it), not after the journal is moved aside. After a crash, seqs jump
 by up to 1,024; after a clean stop they continue without a gap. A seq is
 only handed out below the persisted floor: if the floor cannot be moved,
 the append or emit fails.
+
+
+## 14. Checkpoints, restore and fork (card d5-fork)
+
+A user checkpoint is a full copy of an instance's writable state, not the
+store's hibernate checkpoint (session blob + manifest generations, section
+13): `src/store/snapshot.zig` holds the copy and the manifest,
+`src/daemon/checkpoint.zig` the rules and the wiring (one backend entry,
+`snapshot`, serves `checkpoint` create/list/rm, `restore` and `fork`).
+
+```
+instances/<n>/checkpoints/<ck>/manifest.json   commit point (bytes, parts, session id)
+instances/<n>/checkpoints/<ck>/{upper,workspace,agent}/
+instances/<n>/checkpoints/<ck>/agent.json
+```
+
+- **Copy.** Dir fds only. Each entry is opened `O_PATH|O_NOFOLLOW`
+  beneath its parent first and every decision (type, size, owner, mode)
+  is taken on that fd's own `statx`; a regular file is then reopened
+  through `/proc/self/fd/<n>` (the same inode, checked by dev/ino/type), a
+  dir through `openat(fd, ".")`. A name swapped between the stat and the
+  open cannot redirect the copy, and device nodes, fifos and sockets are
+  never opened beyond `O_PATH` (no driver open as root). Symlinks are
+  recreated, never followed. FICLONE first, then `copy_file_range`, then
+  read/write. Owners kept as root (a fork remaps the source's uid/gid to the
+  new instance's pool ids), modes and times kept, whiteouts (char 0:0)
+  recreated. Entries, depth and bytes are capped; a copy past a cap fails
+  and is removed. The copied data is `syncfs`ed before the manifest (or a
+  fork's `agent.json`) is written.
+- **Metadata policy.** xattrs are copied from an allowlist only: `user.*`
+  and `trusted.overlay.*` (what the overlay upper needs). `security.*`
+  (file capabilities, LSM labels) and `system.*` (POSIX ACLs, which name
+  the source's uids) are dropped on every copy. A fork (the files change
+  uid) also clears setuid/setgid bits; checkpoint and restore (same uid)
+  keep them.
+- **Credentials.** `agent/.codex/auth.json`, `agent/.claude/.credentials.json`,
+  `agent/.git-credentials`, `agent/.netrc` and `agent/.config/gh/hosts.yml`
+  are never copied into a checkpoint or a fork (`snapshot.credential_files`).
+  Pelican rewrites codex's `auth.json` before every turn and passes Claude
+  its key/token by environment; a restore carries the live instance's
+  copies of these files over. A fork starts with none.
+- **Atomicity.** Built in `checkpoints/.tmp-<ck>`, `manifest.json` written
+  and fsynced, then renamed into place. `rm` renames away before deleting.
+- **Restore is crash-safe.** The checkpoint is copied into a stage,
+  `checkpoints/.restore/new-<part>` (same filesystem and, in hard mode,
+  the same project id as the live trees), with the final `agent.json`;
+  `syncfs`, then `marker.json`. Only then: per part, rename live `<part>`
+  to `.restore/old-<part>` and `new-<part>` to `<part>`, move `agent.json`
+  in, unlink the marker, remove the stage. A copy failure leaves the live
+  instance untouched (the stage is removed). At daemon start every
+  instance's stage is settled before anything opens its trees: with the
+  marker it is rolled forward (each step is decided by which names exist,
+  so a crash at any point resumes), without it removed.
+- **Consistency.** No live turn (`busy`); a running program is frozen with
+  `cgroup.freeze` for the copy. Agent instances have no process between
+  turns, so their copy is consistent without a freeze.
+- **Accounting.** `bytes` is the allocated blocks of the copied trees
+  (counted in full even when reflinked: shared extents unshare on write).
+  Admission at checkpoint/fork time: live + checkpoints + new <=
+  `instance.storage_max`, instances + all checkpoints + new <=
+  `host.storage`, checked again after the copy with the bytes it really
+  took. A copy holds at most min(1,000,000, `instance.inodes_max`)
+  entries. `checkpoints/` is one of `storage.trees`: the storage scan
+  charges it to the instance (instance limits and host total), and in hard
+  mode it carries the instance's project id (+ PROJINHERIT).
+- **Fork.** `spawn` with the source's image, limits and agent config (the
+  caller owns it), launch record first so the new pool uid is held, copy
+  with the uid remap, then `agent.json` with the source's session id and
+  `fork_session: true`. The first turn passes `--resume <id>
+  --fork-session` (claude) or `exec fork <id>` (codex); the new session id
+  it reports clears the flag. On light/limits_only the claude project dir
+  (keyed by the host workspace path) is renamed to the new instance's key.
+  The gateway token is minted per instance on its first turn, so the fork
+  never shares the source's.
+
+`tests/e2e/t_d5fork_checkpoint.sh` (root: full rung, `--rootless`: light)
+runs real claude and codex CLIs against the mock LLM: restore drops a file
+written after the checkpoint and the next turn resumes the checkpointed
+session (the mock sees the pre-checkpoint history only); a fork takes turns
+on its own session id and, as root, its own uid; a checkpoint past
+`storage_max` is refused; destroy removes the checkpoints.

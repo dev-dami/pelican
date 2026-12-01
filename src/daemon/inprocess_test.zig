@@ -811,6 +811,11 @@ test "in-process daemon: non-admin peers: owner ACL, list filter, admin-only met
         try testing.expect(denied(try c.call(m, try nameParams(&c, "sys"))));
         try testing.expect(!denied(try c.call(m, try nameParams(&c, "mine"))));
     }
+    // d5-fork: restore and fork are owner-checked on the source too.
+    for ([_]protocol.Method{ .restore, .fork }) |m| {
+        try testing.expect(denied(try c.call(m, try nameParams(&c, "theirs"))));
+        try testing.expect(denied(try c.call(m, try nameParams(&c, "sys"))));
+    }
     var ex = c.obj();
     try ex.str(a, "name", "theirs");
     var argv = std.json.Array.init(a);

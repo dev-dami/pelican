@@ -94,6 +94,9 @@ pub const InstanceRow = struct {
     /// c4-park: "parked" or "reclaimed" ("" = live), bytes on swap.
     park: []const u8 = "",
     swap_bytes: u64 = 0,
+    /// d5-fork: its checkpoints and their bytes.
+    checkpoints: u64 = 0,
+    checkpoint_bytes: u64 = 0,
 };
 
 pub const SpawnSpec = struct {
@@ -283,6 +286,21 @@ pub const EmitResult = struct {
 
 pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
 
+/// User checkpoints (card d5-fork): `checkpoint` (create, list, rm),
+/// `restore` and `fork`.
+pub const SnapshotOp = enum { create, list, rm, restore, fork };
+
+pub const SnapshotRequest = struct {
+    op: SnapshotOp,
+    /// The instance (fork: the source).
+    name: []const u8,
+    /// The checkpoint name; null = automatic (create) / current state (fork).
+    checkpoint: ?[]const u8 = null,
+    /// fork: the new instance.
+    new_name: ?[]const u8 = null,
+    caller: Caller,
+};
+
 pub const Status = struct {
     mode: []const u8,
     rung: []const u8,
@@ -416,6 +434,9 @@ pub const Backend = struct {
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
+        /// User checkpoints, restore, fork (card d5-fork); the result
+        /// object goes back as is. null = `checkpoint` is the lifecycle op.
+        snapshot: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: SnapshotRequest) Outcome(std.json.Value) = null,
         /// A light check run between ticks (storage write watch); returns
         /// the ms until it wants to run again (clamped 10..1000 by the
         /// server). Optional: null = none.

@@ -90,8 +90,9 @@ Per request:
   Other admitted peers get `permission_denied`.
 - Instances are owned by the uid that spawned them. Admins may act on any
   instance; any other peer gets `permission_denied` for an instance it does
-  not own (`exec`, `read`, `write`, `checkpoint`, `hibernate`, `resume`,
-  `destroy`, `status <id>`). `list` shows a non-admin only its own instances.
+  not own (`exec`, `read`, `write`, `checkpoint`, `restore`, `fork`,
+  `hibernate`, `resume`, `destroy`, `status <id>`). A `fork`'s new instance
+  belongs to the peer that asked for it. `list` shows a non-admin only its own instances.
 - `emit`: the server assigns the event `source`; a client-supplied `source`
   is ignored. Events from a socket peer get `source: "uid:<n>"`, the peer's
   uid from `SO_PEERCRED` (`src/daemon/server.zig`). Every event the daemon
@@ -675,10 +676,73 @@ after events were shown.
 < {"v":1,"id":12,"result":{"name":"web","state":"evicted"}}
 ```
 
-- `checkpoint` saves the session and leaves the instance running.
+- `checkpoint` saves the session and leaves the instance running; it also
+  takes a named user checkpoint (below).
 - `hibernate` checkpoints, stops the processes, evicts, and sets the state to `evicted`.
 - `resume` restores the checkpoint, relaunches, and sets the state to `active`.
 - `destroy` kills, removes the cgroup, purges the files, and unregisters.
+
+### checkpoint (create, list, rm), restore, fork
+
+User checkpoints (card d5-fork): a named copy of an instance's writable
+state (overlay upper, workspace, agent home with the CLI session files, and
+agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
+
+```
+> {"v":1,"id":20,"method":"checkpoint","params":{"name":"helper","checkpoint":"before"}}
+< {"v":1,"id":20,"result":{"name":"helper","checkpoint":"before","created_ms":1796085996938,"bytes":61440,"entries":14,"reflinked":0,"copied":9,"session":"5d0c...","agent":"claude","state":"checkpointed before (generation 4)"}}
+> {"v":1,"id":21,"method":"checkpoint","params":{"name":"helper","op":"list"}}
+< {"v":1,"id":21,"result":{"name":"helper","checkpoints":[{"name":"helper","checkpoint":"before",...}],"bytes":61440}}
+> {"v":1,"id":22,"method":"checkpoint","params":{"name":"helper","op":"rm","checkpoint":"before"}}
+< {"v":1,"id":22,"result":{"name":"helper","checkpoint":"before","bytes":61440,"state":"removed"}}
+> {"v":1,"id":23,"method":"restore","params":{"name":"helper","checkpoint":"before"}}
+< {"v":1,"id":23,"result":{"name":"helper","checkpoint":"before","state":"active","session":"5d0c..."}}
+> {"v":1,"id":24,"method":"fork","params":{"name":"helper","new":"helper2","checkpoint":"before"}}
+< {"v":1,"id":24,"result":{"name":"helper2","from":"helper","checkpoint":"before","state":"created","bytes":61440,"uid":100007,"session_fork":"claude --resume --fork-session"}}
+```
+
+- `checkpoint` params: `name`, optional `checkpoint` (1..64 of
+  `A-Za-z0-9._-`, not starting with `.` or `-`; default `c<N>`), optional
+  `op`: `create` (default), `list`, `rm` (`rm` needs `checkpoint`). A
+  checkpoint is taken only between turns (`busy` while a turn runs); a
+  running program is frozen (`cgroup.freeze`) for the copy only and thawed
+  right after (`frozen_ms` in the result says how long). Files are
+  reflinked (FICLONE) where the filesystem allows, else copied; credential
+  files of the agent home are left out, only `user.*` and
+  `trusted.overlay.*` xattrs are copied. With no `checkpoint`, past `c999999999`
+  the create is refused (`limit_reached`): give a name.
+  `bytes` counts the allocated blocks of the copied trees. Refused with
+  `limit_reached` when the instance's live usage + its checkpoints + the new
+  one would pass `instance.storage_max`, when all instances + all
+  checkpoints would pass `host.storage` (checked again after the copy with
+  its real size), past min(1,000,000, `instance.inodes_max`) entries, or
+  past 32 checkpoints per instance; `exists` for a name already taken. The create also writes the
+  store checkpoint `checkpoint` always wrote.
+- `restore` params: `name`, `checkpoint`. Stops the instance (a running turn
+  is killed), copies the checkpoint into a stage beside the live trees and
+  swaps upper, workspace and agent home in by rename (a failed copy changes
+  nothing; a crash mid-swap is finished at the next daemon start; the live
+  credential files are kept),
+  puts the checkpoint's session back in agent.json (gateway usage counters
+  stay), and resumes the instance if it was running. `state` is the state
+  after it.
+- `fork` params: `name` (source), `new`, optional `checkpoint` (default: the
+  current state; `busy` while a turn runs). Creates `new` with the source's
+  image, limits and agent config, owned by the caller, and copies the state
+  into it. Root, full rung: `new` gets its own pool uid (`uid`) and copied
+  files owned by the source's uid/gid are handed to it. Its gateway token is
+  its own (minted by its first turn). An agent's first turn resumes the
+  copied session as a fork: `claude --resume <id> --fork-session` or `codex
+  exec fork <id>`, so it gets a new session id with the old history
+  (`session_fork` names the form). Setuid/setgid bits are cleared and no
+  credential file is copied. Instances with a program are refused
+  (`unsupported`) in this build.
+- Events (daemon only, to the instance's owner and admins):
+  `instance.checkpointed` `{instance, checkpoint, bytes}`,
+  `instance.restored` `{instance, checkpoint}`, `instance.forked`
+  `{instance, from, checkpoint?}`.
+- `list` rows carry `checkpoints` and `checkpoint_bytes` when an instance has
+  any; `status` details have a `checkpoints: N (bytes)` line.
 
 ### config.reload
 

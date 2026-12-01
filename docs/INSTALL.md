@@ -1020,7 +1020,9 @@ the measured total reaches `host.storage`, `resume` once it passes it. At
 runtime, when the total passes `host.storage`, the instances that grew the
 most past what they used when admitted are stopped (as above) until the
 total is back under, with `host.storage_exceeded` / `host.storage_ok`
-(admins only). Checkpoints, the journal and images are not counted. After a
+(admins only). The journal and images are not counted; user checkpoints
+(`pelican checkpoint`, below) are counted with the instance they belong to,
+both when one is taken and by the runtime scan. After a
 daemon restart usage is re-measured within a few ticks (unscanned instances
 first); until then they count 0.
 
@@ -1055,6 +1057,66 @@ sudo systemctl edit pelican
 `install.sh --uninstall [--purge|--purge-data]` records and removes only the
 default data dir (`/var/lib/pelican`, which also holds the install record);
 a custom `runtime.data_dir` is left alone and the uninstall says so.
+
+## Checkpoints, restore, fork
+
+`pelican checkpoint <name> [<checkpoint>]` copies an instance's writable
+state into `<data dir>/instances/<name>/checkpoints/<checkpoint>/` (default
+names c1, c2, ...): the overlay `upper/`, the `workspace/`, and for an
+agent instance its home (`agent/`, with the Claude Code / Codex session
+files) plus `agent.json` (the session id).
+
+```sh
+pelican checkpoint helper before-refactor
+pelican turn helper "refactor the parser"
+pelican restore helper before-refactor     # files and session as they were
+pelican fork helper helper-b --from before-refactor
+pelican checkpoint list helper
+pelican checkpoint rm helper before-refactor
+pelican checkpoint create list c1           # explicit form: an instance named "list"
+```
+
+- A checkpoint is taken only between turns (`busy` while a turn runs). An
+  instance with a running program is frozen (`cgroup.freeze`) for the copy
+  only (measured before) and thawed after; the result and the daemon log
+  say how long (`frozen_ms`). One without an instance cgroup has to be
+  hibernated first.
+- Files are reflinked (FICLONE: btrfs, XFS with reflink) where the data
+  filesystem shares extents, else copied in the kernel (`copy_file_range`).
+  On ext4 a checkpoint costs the full size. Overlay whiteouts are kept;
+  only `user.*` and `trusted.overlay.*` xattrs are copied (never
+  `security.*` or ACLs); hard links become separate files; device nodes
+  and sockets are skipped (never opened). Credential files in the agent
+  home (`.codex/auth.json`, `.claude/.credentials.json`, `.git-credentials`,
+  `.netrc`, `.config/gh/hosts.yml`) are never copied. The copy runs on the daemon thread: a large workspace on a
+  filesystem without reflink holds the daemon while it copies.
+- Limits: the instance's live usage + its checkpoints + the new one must fit
+  `instance.storage_max`, all instances + all checkpoints must fit
+  `host.storage` (checked before and after the copy), one checkpoint holds
+  at most `instance.inodes_max` entries, and an instance keeps at most 32.
+  The storage scan counts checkpoints in the instance's usage. A checkpoint is
+  committed by renaming it into place after its `manifest.json` is fsynced,
+  so a crash leaves a whole checkpoint or a leftover the next checkpoint
+  removes.
+- `pelican restore <name> <checkpoint>` stops the instance (a running turn
+  is killed), copies the checkpoint into a stage beside the live trees,
+  swaps them in by rename and resumes it if it was running. A failed copy
+  changes nothing; a crash during the swap is finished at the next daemon
+  start. It needs free space for one more copy of the checkpoint while it
+  runs. Credential files of the live instance are kept. The next agent turn resumes the checkpointed session. Gateway
+  usage counters are not rolled back.
+- `pelican fork <name> <new> [--from <checkpoint>]` creates `<new>` (owned
+  by you) from a checkpoint or the current state, with the same image,
+  limits and agent config. As root on the full rung it runs as its own pool
+  uid, and the copied files are handed to it. It gets its own gateway token
+  and its own CLI session: its first turn forks the copied session (`claude
+  --resume <id> --fork-session`, `codex exec fork <id>`), so both instances
+  go on from the same history with different session ids. Setuid/setgid
+  bits are cleared on the copy, and no credential file is copied. Instances with a
+  program are not forked yet (checkpoint and restore work for them).
+- `pelican status <name>` shows `checkpoints: N (bytes)`; `pelican status`
+  the total. `destroy` removes an instance's checkpoints with it. Events:
+  `instance.checkpointed`, `instance.restored`, `instance.forked`.
 
 ## Disk full
 

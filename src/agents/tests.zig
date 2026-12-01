@@ -560,3 +560,21 @@ test "Kind.parse" {
     try t.expectEqual(agents.Kind.codex, agents.Kind.parse("codex").?);
     try t.expect(agents.Kind.parse("gemini") == null);
 }
+
+test "fork_session (d5-fork): claude --resume <id> --fork-session, codex exec fork <id>" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const paths: agents.Paths = .{ .bin = "/opt/x", .home = "/home/agent" };
+    const cl = try agents.argv(a, .{ .kind = .claude, .prompt = "go", .session = "s-1", .fork_session = true }, paths);
+    var at: ?usize = null;
+    for (cl, 0..) |x, i| if (std.mem.eql(u8, x, "--resume")) {
+        at = i;
+    };
+    try t.expectEqualStrings("s-1", cl[at.? + 1]);
+    try t.expectEqualStrings("--fork-session", cl[at.? + 2]);
+    try expectArgv(&.{ "/opt/x", "exec", "fork", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "t-1", "--", "go" }, try agents.argv(a, .{ .kind = .codex, .prompt = "go", .sandboxed = true, .session = "t-1", .fork_session = true }, paths));
+    // Without a session there is nothing to fork: a fresh first turn.
+    const fresh = try agents.argv(a, .{ .kind = .claude, .prompt = "go", .fork_session = true }, paths);
+    for (fresh) |x| try t.expect(!std.mem.eql(u8, x, "--fork-session"));
+}

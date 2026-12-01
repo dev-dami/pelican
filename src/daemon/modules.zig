@@ -31,6 +31,7 @@ const uidpool = @import("uidpool.zig");
 const reload_mod = @import("reload.zig");
 const egress = @import("../egress/root.zig");
 const agents_mod = @import("../agents/root.zig");
+const checkpoint_mod = @import("checkpoint.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -438,6 +439,9 @@ pub const Modules = struct {
         m.stor = storage.Storage.init(gpa, m.data_fd);
         errdefer m.stor.deinit();
         if (m.stor.mode == .hard) m.say("storage: hard (project quota)", .{}) else m.say("storage: soft (daemon scan + freeze; {s})", .{m.stor.why});
+        // d5-fork: a restore a crash interrupted is finished (or rolled
+        // back) before anything opens or recreates an instance's trees.
+        checkpoint_mod.recoverAll(m);
         errdefer m.dropRuntimeMaps();
         // Learned turn estimates from the last run (jf2-mem).
         admission.loadLearner(m);
@@ -1669,6 +1673,9 @@ pub const Modules = struct {
 
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         var r = self.rowBase(a, meta);
+        const ck = checkpoint_mod.countFor(self, a, r.name);
+        r.checkpoints = ck.n;
+        r.checkpoint_bytes = ck.bytes;
         // a2-creds: agent kind + gateway usage; a codex ChatGPT login warns.
         if (turn_mod.readMeta(self, a, r.name)) |am| {
             r.agent = am.kind;
@@ -2646,11 +2653,19 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
         if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
         if (@hasField(be.Backend.VTable, "turn_check")) v.turn_check = turnCheckVt;
+        v.snapshot = snapshotVt;
         break :blk v;
     };
 
     fn me(p: *anyopaque) *Modules {
         return @ptrCast(@alignCast(p));
+    }
+
+    fn snapshotVt(p: *anyopaque, a: std.mem.Allocator, req: be.SnapshotRequest) be.Outcome(std.json.Value) {
+        const self = me(p);
+        self.holdEvents();
+        defer self.releaseEvents();
+        return checkpoint_mod.serve(self, a, req);
     }
 
     /// A turn's `<inst>.agent.result`, journaled (and its actions fired)
@@ -3142,7 +3157,7 @@ pub const Modules = struct {
     /// are confirmed is the instance evicted (and its capacity credited).
     /// On failure nothing is reported evicted: the instance stays tracked
     /// and charged, and a later hibernate or destroy retries.
-    fn hibernate(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
+    pub fn hibernate(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
         const S = []const u8;
         const meta = self.st.get(name) catch |e| return be.lookupError(S, a, name, e);
         // Its processes end: files they held open unlinked are freed.
@@ -3483,6 +3498,8 @@ pub const Modules = struct {
             if (self.stor.mode == .hard) "" else pr(a, "{s})", .{self.stor.why}) catch ")",
             storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage }, storage.Human{ .b = self.storageLimit() },
         }) catch "") catch {};
+        const cks = checkpoint_mod.countAll(self, a);
+        det.append(a, pr(a, "checkpoints: {d} ({f}; counted against instance.storage_max and host.storage when taken)", .{ cks.n, storage.Human{ .b = cks.bytes } }) catch "") catch {};
         // Configured but not live, as the last reload recorded it.
         for (self.computeDrift(a) catch &.{}) |it|
             det.append(a, pr(a, "{s}: {s}: {s}", .{ if (it.kind == .pending) "pending" else "not live", it.key, it.reason }) catch "") catch {};

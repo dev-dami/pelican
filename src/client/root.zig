@@ -568,6 +568,8 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .emit => .{},
         .await => .{ .valued = &.{ "timeout", "count", "until" }, .booleans = &.{"json"} },
         .list, .status => .{ .booleans = &.{"json"} },
+        .checkpoint => .{ .booleans = &.{"json"} },
+        .fork => .{ .valued = &.{"from"} },
         else => .{},
     };
 }
@@ -679,10 +681,47 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.get("timeout")) |v| try o.int(a, "timeout_ms", parseDuration(v) orelse return error.BadArgs);
             if (p.get("count")) |v| try o.int(a, "count", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
         },
-        .checkpoint, .hibernate, .@"resume", .destroy => {
+        .hibernate, .@"resume", .destroy => {
             const p = try parseArgs(a, args, &.{}, &.{});
             if (p.pos.items.len != 1) return error.BadArgs;
             try o.str(a, "name", p.pos.items[0]);
+        },
+        // checkpoint create <name> [<ck>] | checkpoint list|ls <name> |
+        // checkpoint rm <name> <ck> | checkpoint <name> [<ck>]. The short
+        // form takes any instance name; for an instance named list, ls, rm
+        // or create, use `checkpoint create <name> [<ck>]`.
+        .checkpoint => {
+            const p = try parseFor(a, method, args);
+            const pos = p.pos.items;
+            if (pos.len >= 1 and std.mem.eql(u8, pos[0], "create")) {
+                if (pos.len < 2 or pos.len > 3) return error.BadArgs;
+                try o.str(a, "op", "create");
+                try o.str(a, "name", pos[1]);
+                if (pos.len == 3) try o.str(a, "checkpoint", pos[2]);
+            } else if (pos.len == 2 and (std.mem.eql(u8, pos[0], "list") or std.mem.eql(u8, pos[0], "ls"))) {
+                try o.str(a, "op", "list");
+                try o.str(a, "name", pos[1]);
+            } else if (pos.len == 3 and std.mem.eql(u8, pos[0], "rm")) {
+                try o.str(a, "op", "rm");
+                try o.str(a, "name", pos[1]);
+                try o.str(a, "checkpoint", pos[2]);
+            } else if (pos.len == 1 or pos.len == 2) {
+                try o.str(a, "name", pos[0]);
+                if (pos.len == 2) try o.str(a, "checkpoint", pos[1]);
+            } else return error.BadArgs;
+        },
+        .restore => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "name", p.pos.items[0]);
+            try o.str(a, "checkpoint", p.pos.items[1]);
+        },
+        .fork => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "name", p.pos.items[0]);
+            try o.str(a, "new", p.pos.items[1]);
+            if (p.get("from")) |v| try o.str(a, "checkpoint", v);
         },
         .list => {
             const p = try parseFor(a, method, args);
@@ -851,6 +890,10 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         else
             try w.writeAll("program: none (spawned without a command)\n");
     };
+    if (protocol.getU64(row, "checkpoints")) |n| {
+        var b7: [32]u8 = undefined;
+        try w.print("checkpoints: {d} ({s}; pelican checkpoint list {s})\n", .{ n, fmtBytes(&b7, protocol.getU64(row, "checkpoint_bytes") orelse 0), protocol.getStr(row, "name") orelse "?" });
+    }
     if (protocol.getStr(row, "agent")) |ag| {
         const u = protocol.getField(row, "agent_usage");
         const g = struct {
@@ -1551,7 +1594,28 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 try ctx.out.print("wrote {s} ({d} bytes)\n", .{ file, data.len });
             }
         },
-        .checkpoint, .hibernate, .@"resume", .destroy => {
+        .checkpoint => if (json_out) try writeJson(ctx.out, r) else if (protocol.getField(r, "checkpoints")) |cks| {
+            var b1: [32]u8 = undefined;
+            var b2: [32]u8 = undefined;
+            const items = if (cks == .array) cks.array.items else &.{};
+            if (items.len == 0) try ctx.out.print("{s}: no checkpoints\n", .{protocol.getStr(r, "name") orelse "?"});
+            if (items.len > 0) try ctx.out.print("{s:<24} {s:>10} {s:>10}  {s}\n", .{ "CHECKPOINT", "BYTES", "CREATED", "SESSION" });
+            for (items) |it| {
+                const at: i64 = if (protocol.getField(it, "created_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
+                try ctx.out.print("{s:<24} {s:>10} {s:>10}  {s}\n", .{ protocol.getStr(it, "checkpoint") orelse "?", fmtBytes(&b1, protocol.getU64(it, "bytes") orelse 0), fmtAgo(&b2, at, wallMs()), protocol.getStr(it, "session") orelse "-" });
+            }
+        } else {
+            var b1: [32]u8 = undefined;
+            try ctx.out.print("{s} {s}", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
+            if (protocol.getU64(r, "bytes")) |n| try ctx.out.print(" ({s})", .{fmtBytes(&b1, n)});
+            try ctx.out.writeAll("\n");
+        },
+        .restore => try ctx.out.print("{s} restored to {s}; {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "checkpoint") orelse "?", protocol.getStr(r, "state") orelse "?" }),
+        .fork => {
+            try ctx.out.print("{s} forked from {s}{s}{s}; {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "from") orelse "?", if (protocol.getStr(r, "checkpoint") != null) " checkpoint " else "", protocol.getStr(r, "checkpoint") orelse "", protocol.getStr(r, "state") orelse "?" });
+            if (protocol.getStr(r, "session_fork")) |sf| try ctx.err.print("pelican fork: its next turn forks the copied session ({s}): a new session id\n", .{sf});
+        },
+        .hibernate, .@"resume", .destroy => {
             try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
             if (method == .@"resume") if (protocol.getBool(r, "has_program")) |hp| if (!hp) {
                 const rn = protocol.getStr(r, "name") orelse "?";
@@ -1635,6 +1699,19 @@ test "paramsFromArgs: exec, emit, await, read, list" {
     try testing.expect((try paramsFromArgs(a, .list, &.{"--json"})) == null);
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .list, &.{"x"}));
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .config_reload, &.{"x"}));
+    // d5-fork: checkpoint forms; an instance named "list" via `create`.
+    const cl = (try paramsFromArgs(a, .checkpoint, &.{ "ls", "web" })).?;
+    try testing.expectEqualStrings("list", protocol.getStr(cl, "op").?);
+    const cc = (try paramsFromArgs(a, .checkpoint, &.{ "create", "list", "c9" })).?;
+    try testing.expectEqualStrings("create", protocol.getStr(cc, "op").?);
+    try testing.expectEqualStrings("list", protocol.getStr(cc, "name").?);
+    try testing.expectEqualStrings("c9", protocol.getStr(cc, "checkpoint").?);
+    const cs = (try paramsFromArgs(a, .checkpoint, &.{ "web", "before" })).?;
+    try testing.expectEqualStrings("web", protocol.getStr(cs, "name").?);
+    try testing.expect(protocol.getStr(cs, "op") == null);
+    const c1 = (try paramsFromArgs(a, .checkpoint, &.{"list"})).?;
+    try testing.expectEqualStrings("list", protocol.getStr(c1, "name").?);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .checkpoint, &.{"create"}));
 }
 
 test "size and duration parsing" {
@@ -1952,7 +2029,7 @@ test "every help usage line names exactly the flags the parser takes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const methods = [_]protocol.Method{ .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
+    const methods = [_]protocol.Method{ .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .restore, .fork, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
     for (methods) |m| {
         const usage = usageFor(m);
         const spec = flagSpec(m);

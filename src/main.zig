@@ -54,6 +54,8 @@ pub const routes = [_]Route{
     .{ .name = "emit", .run = viaClient(.emit) },
     .{ .name = "await", .run = viaClient(.await) },
     .{ .name = "checkpoint", .run = viaClient(.checkpoint) },
+    .{ .name = "restore", .run = viaClient(.restore) },
+    .{ .name = "fork", .run = viaClient(.fork) },
     .{ .name = "hibernate", .run = viaClient(.hibernate) },
     .{ .name = "resume", .run = viaClient(.@"resume") },
     .{ .name = "destroy", .run = viaClient(.destroy) },
