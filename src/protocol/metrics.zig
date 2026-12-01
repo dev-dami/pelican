@@ -166,6 +166,14 @@ pub fn toJson(a: std.mem.Allocator, s: *const Snapshot) error{OutOfMemory}!std.j
         try h.put(a, f.name, if (f.type == f64) flt(v) else uint(v));
     }
     try o.put(a, "host", .{ .object = h });
+    if (s.sched_policy.len > 0) {
+        var sc: std.json.ObjectMap = .empty;
+        try sc.put(a, "policy", .{ .string = s.sched_policy });
+        try sc.put(a, "external", .{ .string = s.sched_external });
+        try sc.put(a, "accepted", uint(s.sched_accepted));
+        try sc.put(a, "refused", uint(s.sched_refused));
+        try o.put(a, "scheduler", .{ .object = sc });
+    }
     var c: std.json.ObjectMap = .empty;
     var turns = std.json.Array.init(a);
     for (s.counters.turns) |row| {
@@ -269,6 +277,17 @@ pub fn fromJson(a: std.mem.Allocator, v: std.json.Value) error{ OutOfMemory, Bad
             const x = hv.object.get(f.name);
             @field(s.host, f.name) = if (f.type == f64) getF(x) else @intCast(@min(getU(x), std.math.maxInt(f.type)));
         }
+    };
+    if (o.get("scheduler")) |sv| if (sv == .object) {
+        const sc = sv.object;
+        if (sc.get("policy")) |x| if (x == .string) {
+            s.sched_policy = try a.dupe(u8, x.string);
+        };
+        if (sc.get("external")) |x| if (x == .string) {
+            s.sched_external = try a.dupe(u8, x.string);
+        };
+        s.sched_accepted = getU(sc.get("accepted"));
+        s.sched_refused = getU(sc.get("refused"));
     };
     if (o.get("counters")) |cv| if (cv == .object) {
         const c = cv.object;

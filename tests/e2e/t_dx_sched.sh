@@ -57,7 +57,7 @@ ok()    { n=$((n + 1)); echo "ok $n - $*"; }
 notok() { n=$((n + 1)); failed=$((failed + 1)); echo "not ok $n - $*"; }
 check() { local what="$1"; shift; if "$@"; then ok "$what"; else notok "$what"; return 1; fi; }
 diag()  { sed 's/^/# /' <<<"$*"; }
-P()     { timeout 90 "$PELICAN" "$@"; }
+P()     { timeout 40 "$PELICAN" "$@"; }
 echo "# t_dx_sched: work=$work"
 
 SOCK="$work/run/sched.sock"
@@ -65,6 +65,9 @@ write_config() { # $1 = [scheduler] body, $2 = extra tables
   cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
 [host]
 memory = "1GiB"
+
+[runtime]
+max_active_instances = 16
 
 [instance]
 memory_min = "32MiB"
@@ -81,7 +84,7 @@ turn_timeout = "60s"
 
 [agents.sleeper]
 command = "/bin/sh"
-args = ["-c", "sleep 2; echo stamp=\$(date +%s%N) \"\$1\"", "sh", "{prompt}"]
+args = ["-c", "case \"\$1\" in blocker*) sleep 5;; *) sleep 2;; esac; echo stamp=\$(date +%s%N) \"\$1\"", "sh", "{prompt}"]
 protocol = "text"
 result = "exit-code"
 session_id = "none"
@@ -122,20 +125,20 @@ check "status reports scheduler policy priority" grep -q '"policy":"priority"' <
 P spawn blk --agent sleeper --profile lo >/dev/null 2>&1 || notok "spawn blk"
 P spawn plo --agent sleeper --profile lo >/dev/null 2>&1 || notok "spawn plo"
 P spawn phi --agent sleeper --profile hi >/dev/null 2>&1 || notok "spawn phi"
-P turn blk "blocker" >"$work/blk.out" 2>&1 &
+P turn blk "blocker" >"$work/blk.out" 2>&1 & t1=$!
 sleep 0.7
-P turn plo "low" >"$work/plo.out" 2>&1 &
+P turn plo "low" >"$work/plo.out" 2>&1 & t2=$!
 sleep 0.3
-P turn phi "high" >"$work/phi.out" 2>&1 &
-wait
+P turn phi "high" >"$work/phi.out" 2>&1 & t3=$!
+wait "$t1" "$t2" "$t3"
 lo=$(stamp "$work/plo.out"); hi=$(stamp "$work/phi.out")
 if [[ -n $lo && -n $hi ]]; then
   check "priority: the priority-50 turn queued later ran before the priority-0 one" test "$hi" -lt "$lo" || diag "hi=$hi lo=$lo"
 else
   notok "priority: both queued turns ran"; diag "$(cat "$work/plo.out" "$work/phi.out")"; diag "$(tail -15 "$logf")"
 fi
-out="$(P metrics --text 2>/dev/null || P metrics 2>/dev/null)"
-check "metrics name the active policy" grep -q 'priority' <<<"$out" || diag "$(head -c 600 <<<"$out")"
+out="$(P metrics 2>/dev/null)"
+check "metrics name the active policy" grep -q 'pelican_scheduler_policy{policy="priority"} 1' <<<"$out" || diag "$(head -c 600 <<<"$out")"
 
 # ---- 2. reserved -------------------------------------------------------------
 reload 'policy = "reserved"' $'[scheduler.reserved.team]\nprofile = "res"\nmemory = "160MiB"'
@@ -191,12 +194,12 @@ for _ in $(seq 30); do out="$(P status 2>&1)"; grep -q "external ok" <<<"$out" &
 check "external: status shows policy external and an accepted proposal" grep -q "scheduler: policy external; external ok" <<<"$out" || diag "$out"
 P spawn ex1 --agent sleeper >/dev/null 2>&1 || notok "spawn ex1"
 P spawn ex2 --agent sleeper >/dev/null 2>&1 || notok "spawn ex2"
-P turn blk "blocker2" >"$work/blk2.out" 2>&1 &
+P turn blk "blocker2" >"$work/blk2.out" 2>&1 & t1=$!
 sleep 0.7
-P turn ex1 "first-queued" >"$work/ex1.out" 2>&1 &
-sleep 1.5
-P turn ex2 "second-queued" >"$work/ex2.out" 2>&1 &
-wait
+P turn ex1 "first-queued" >"$work/ex1.out" 2>&1 & t2=$!
+sleep 1
+P turn ex2 "second-queued" >"$work/ex2.out" 2>&1 & t3=$!
+wait "$t1" "$t2" "$t3"
 e1=$(stamp "$work/ex1.out"); e2=$(stamp "$work/ex2.out")
 if [[ -n $e1 && -n $e2 ]]; then
   check "external: the proposer's order ran the later turn first" test "$e2" -lt "$e1" || diag "e1=$e1 e2=$e2"
