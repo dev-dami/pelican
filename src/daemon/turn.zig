@@ -28,6 +28,7 @@ const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
 const egress = @import("../egress/root.zig");
 const admission = @import("admission.zig");
+const storage = @import("storage.zig");
 const Modules = modules.Modules;
 
 /// Instances with a turn running now (names owned by their Turn).
@@ -1139,6 +1140,9 @@ pub const Turn = struct {
     /// Stopped by its instance (hibernate, destroy, storage): no longer in
     /// the registry; its end touches neither cgroup nor agent.json.
     detached: bool = false,
+    /// Killed by the storage stop (stopStart): the turn says so instead of
+    /// "exited on signal 9 without a result event" (jf2-root2).
+    storage_stop: bool = false,
     /// A stream session id that failed validation: the turn fails.
     bad_session: bool = false,
     /// Latest session id only (bounded, no arena growth).
@@ -1596,6 +1600,11 @@ pub const Turn = struct {
             m.say("turn on {s}: killed: out of memory ({s})", .{ t.name, lim });
             return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} was killed: out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max){s}", .{ @tagName(t.kind), lim, tail_msg }) catch "killed: out of memory");
         }
+        if (t.storage_stop and t.result == null) {
+            const msg = storageStopMsg(m, a, t.name);
+            m.say("turn on {s}: {s}", .{ t.name, msg });
+            return fail(t, a, &out, protocol.code.limit_reached, msg);
+        }
         const r = t.result orelse {
             const how = if (!end.exited) "with an unknown status" else if (end.signal != 0) std.fmt.allocPrint(a, "on signal {d}", .{end.signal}) catch "on a signal" else std.fmt.allocPrint(a, "with code {d}", .{end.exit_code}) catch "";
             m.say("turn on {s}: {s} exited {s} without a result", .{ t.name, @tagName(t.kind), how });
@@ -1660,12 +1669,21 @@ pub fn stopFor(m: *Modules, name: []const u8) bool {
     return true;
 }
 
+/// Why a turn the storage stop killed ended: the instance's usage and limit.
+pub fn storageStopMsg(m: *Modules, a: std.mem.Allocator, name: []const u8) []const u8 {
+    const i = m.stor.get(name) orelse return "turn stopped: instance over its storage limit";
+    if (!i.exceeded and i.host_over)
+        return std.fmt.allocPrint(a, "turn stopped: host.storage exceeded (instances use {f} of {f}); see `pelican status {s}`", .{ storage.Human{ .b = m.stor.hostUsed() }, storage.Human{ .b = m.cfg.host.storage }, name }) catch "turn stopped: host.storage exceeded";
+    return std.fmt.allocPrint(a, "turn stopped: instance over its storage limit ({f} of {f}); see `pelican status {s}` for how to free space", .{ storage.Human{ .b = i.used }, storage.Human{ .b = m.cfg.instance.storage_max }, name }) catch "turn stopped: instance over its storage limit";
+}
+
 /// `stopFor` without waiting (the daemon loop's storage stop): revoke the
 /// gateway, SIGKILL the tree, and if it is already gone finish the turn.
 /// false = not gone yet; the caller calls again on a later tick (each call
 /// kills again, so a fork in flight is caught).
 pub fn stopStart(m: *Modules, name: []const u8) bool {
     const t = m.turns.map.get(name) orelse return true;
+    t.storage_stop = true;
     if (t.gw) |g| g.revoke();
     t.killTree();
     if (!t.treeGone()) return false;

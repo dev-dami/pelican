@@ -4077,7 +4077,25 @@ pub const Modules = struct {
                 };
             } else if (self.groupFor(e.key_ptr.*)) |g| setFsizeAll(g.fd, l.bytes);
         }
+        // The verdict follows the new limits at once from the last
+        // measurement (a raise used to read "64MiB used of 512MiB ... over
+        // its storage limit" until the next scan, jf2-root2); the rescan
+        // above still confirms it.
+        self.storageRejudge(a);
         return failed.items;
+    }
+
+    /// Judge every measured instance again against the limits in force and
+    /// make the stops match (thaw / freeze) without waiting for a tick.
+    fn storageRejudge(self: *Modules, a: std.mem.Allocator) void {
+        const l = self.storageLimits();
+        var it = self.stor.insts.iterator();
+        while (it.next()) |e| {
+            const i = e.value_ptr;
+            if (!storage.rejudgeable(i)) continue;
+            self.storageVerdict(e.key_ptr.*, storage.judge(i, l));
+        }
+        self.storageSettle(a);
     }
 
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
@@ -6398,6 +6416,31 @@ test "jf2-root2: runtime.data_dir moves the data dir only without flag/env; stra
     // --data-dir / PELICAN_DATA_DIR win over the config.
     p.data_dir_from_default = false;
     try std.testing.expect(pickDataDir(io, p, new) == .keep);
+}
+
+test "jf2-root2: a limit raised by reload clears the storage verdict at once, a cut sets it" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "[instance]\nstorage_max = \"64MiB\"\n", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const used: u64 = 70 << 20;
+    _ = try m.stor.record("q1", used, 10, m.storageLimits(), 1000);
+    try std.testing.expect(m.storageRefusal(a, "q1", "exec") != null);
+    // What a reload to 512MiB does (storageReload), no rescan in between.
+    m.cfg.instance.storage_max = 512 << 20;
+    _ = m.storageReload(a);
+    try std.testing.expect(m.storageRefusal(a, "q1", "exec") == null);
+    try std.testing.expect(!m.stor.get("q1").?.exceeded);
+    m.cfg.instance.storage_max = 32 << 20;
+    _ = m.storageReload(a);
+    try std.testing.expect(m.storageRefusal(a, "q1", "exec") != null);
+    // A failed scan's verdict is not overruled by a limit change.
+    const i = m.stor.get("q1").?;
+    _ = storage.scanFailed(i, error.TooDeep, 3);
+    m.cfg.instance.storage_max = 512 << 20;
+    _ = m.storageReload(a);
+    try std.testing.expect(m.stor.get("q1").?.exceeded);
 }
 
 test "jf2-root2: the daemon opens runtime.data_dir from the config and status shows it" {

@@ -290,6 +290,13 @@ pub fn judge(i: *Inst, l: Limits) Change {
     return setVerdict(i, over_b or over_i, if (over_b) .bytes else if (over_i) .inodes else .none);
 }
 
+/// Can `judge` run again on the last measurement (a limit changed)? Only
+/// a measured instance whose verdict came from its usage: a failed or too
+/// deep scan keeps its verdict until a scan succeeds.
+pub fn rejudgeable(i: *const Inst) bool {
+    return i.scanned_ms != 0 and i.reason != .too_deep and i.reason != .scan_failed;
+}
+
 /// 1/32 of the cap, at most 4 MiB.
 pub fn hardSlack(limit: u64) u64 {
     return @min(limit / 32, 4 << 20);

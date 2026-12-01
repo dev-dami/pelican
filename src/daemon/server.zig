@@ -199,6 +199,10 @@ const Exec = struct {
     out_fd: i32,
     err_fd: i32,
     pidfd: i32,
+    /// The leader's pid (host pid ns), read from the pidfd at start; it is
+    /// the exec's session id (the isolation layer setsid()s every exec), so
+    /// a storage stop finds every process of the session (jf2-root2).
+    pid: i32 = 0,
     exited: bool = false,
     exit_code: i32 = -1,
     signal: i32 = 0,
@@ -1631,7 +1635,7 @@ pub const Server = struct {
             killReapClose(h);
             return self.sendErrorOpt(c, req_id, protocol.code.internal, "out of memory; process killed");
         };
-        e.* = .{ .id = self.newId(), .conn_id = conn_id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd, .oom_fd = h.oom_fd, .oom_base = h.oom_base };
+        e.* = .{ .id = self.newId(), .conn_id = conn_id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd, .pid = pidOfPidfd(h.pidfd), .oom_fd = h.oom_fd, .oom_base = h.oom_base };
         if (h.warning.len > 0) e.warning = self.gpa.dupe(u8, h.warning) catch &.{};
         self.execs.append(self.gpa, e) catch {
             e.oom_fd = -1; // killReapClose closes it
@@ -2135,6 +2139,14 @@ pub const Server = struct {
                 i += 1;
                 continue;
             };
+            // Every process of the exec's session goes, not only the
+            // leader: frozen background children (`dd & ...; wait`) would
+            // otherwise hold their files open, so neither a truncate nor
+            // a host rm gave the space back (jf2-root2). A fatal signal
+            // ends a frozen task; the session id cannot be reused while
+            // any member lives.
+            const killed = killSession(e.pid);
+            if (killed > 0) self.log("exec on {s}: killed {d} process(es) of its session", .{ e.inst, killed });
             if (e.exited) {
                 // The leader already exited on its own: its exit status
                 // stands. Hand over what its pipes hold now (frozen
@@ -2593,6 +2605,143 @@ pub const Server = struct {
         self.log("stopped", .{});
     }
 };
+
+/// The pid behind a pidfd (host pid ns), from /proc/self/fdinfo; 0 when
+/// unknown (already reaped: the kernel reports -1).
+pub fn pidOfPidfd(pidfd: i32) i32 {
+    if (pidfd < 0) return 0;
+    var pb: [64]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/self/fdinfo/{d}", .{pidfd}) catch return 0;
+    var buf: [512]u8 = undefined;
+    const text = readSmall(path, &buf) orelse return 0;
+    const at = std.mem.indexOf(u8, text, "\nPid:") orelse return 0;
+    const rest = std.mem.trimStart(u8, text[at + 5 ..], " \t");
+    const pid = std.fmt.parseInt(i32, std.mem.sliceTo(rest, '\n'), 10) catch return 0;
+    return if (pid > 0) pid else 0;
+}
+
+fn readSmall(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer closeFd(fd);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const k = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(k) != .SUCCESS or k == 0) break;
+        n += k;
+    }
+    return buf[0..n];
+}
+
+/// Session id (field 6 of /proc/<pid>/stat, in our pid ns); null = gone.
+pub fn sessionOf(pid: i32) ?i32 {
+    var pb: [48]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return null;
+    var buf: [1024]u8 = undefined;
+    const text = readSmall(path, &buf) orelse return null;
+    // comm may hold spaces and ')': fields start after the last ')'.
+    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
+    // state ppid pgrp session
+    var i: u32 = 0;
+    while (it.next()) |f| : (i += 1) if (i == 3) return std.fmt.parseInt(i32, f, 10) catch null;
+    return null;
+}
+
+/// SIGKILL every process whose session id is `sid` (the exec leader's pid;
+/// bounded walk of /proc). Returns how many were signalled.
+pub fn killSession(sid: i32) u32 {
+    if (sid <= 1) return 0;
+    const r = linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return 0;
+    const dfd: i32 = @intCast(r);
+    defer closeFd(dfd);
+    var killed: u32 = 0;
+    var buf: [8192]u8 align(8) = undefined;
+    var seen: u32 = 0;
+    while (seen < 1 << 20) {
+        const n = linux.getdents64(dfd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const d: *align(1) linux.dirent64 = @ptrCast(&buf[off]);
+            off += d.reclen;
+            seen += 1;
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&d.name)), 0);
+            const pid = std.fmt.parseInt(i32, name, 10) catch continue;
+            if (sessionOf(pid) == sid) {
+                _ = linux.kill(pid, .KILL);
+                killed += 1;
+            }
+        }
+    }
+    return killed;
+}
+
+test "jf2-root2: killSession takes every process of an exec's session, children included" {
+    // A session leader (setsid) with two background children, as an exec
+    // of `sh -c 'sleep & sleep & wait'` looks.
+    const pid = linux.fork();
+    if (pid == 0) {
+        _ = linux.setsid();
+        var k: u32 = 0;
+        while (k < 2) : (k += 1) {
+            if (linux.fork() == 0) {
+                const ts: linux.timespec = .{ .sec = 30, .nsec = 0 };
+                _ = linux.nanosleep(&ts, null);
+                linux.exit(0);
+            }
+        }
+        const ts: linux.timespec = .{ .sec = 30, .nsec = 0 };
+        _ = linux.nanosleep(&ts, null);
+        linux.exit(0);
+    }
+    const leader: i32 = @intCast(pid);
+    // Wait until the session holds the leader and both children.
+    var tries: u32 = 0;
+    var members: u32 = 0;
+    while (tries < 200) : (tries += 1) {
+        members = countSession(leader);
+        if (members >= 3) break;
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 3), members);
+    try std.testing.expectEqual(@as(?i32, leader), sessionOf(leader));
+    try std.testing.expect(killSession(leader) >= 3);
+    var st: u32 = 0;
+    _ = linux.waitpid(leader, &st, 0);
+    tries = 0;
+    while (tries < 200 and countSession(leader) > 0) : (tries += 1) {
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), countSession(leader));
+    try std.testing.expectEqual(@as(u32, 0), killSession(1));
+}
+
+fn countSession(sid: i32) u32 {
+    var n: u32 = 0;
+    var d = std.Io.Dir.openDirAbsolute(std.testing.io, "/proc", .{ .iterate = true }) catch return 0;
+    defer d.close(std.testing.io);
+    var it = d.iterate();
+    while (it.next(std.testing.io) catch null) |e| {
+        const pid = std.fmt.parseInt(i32, e.name, 10) catch continue;
+        // Zombies keep their session until reaped by init; only live ones count.
+        if (sessionOf(pid) == sid and !isZombie(pid)) n += 1;
+    }
+    return n;
+}
+
+fn isZombie(pid: i32) bool {
+    var pb: [48]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return false;
+    var buf: [1024]u8 = undefined;
+    const text = readSmall(path, &buf) orelse return false;
+    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return false;
+    return text.len > close + 2 and text[close + 2] == 'Z';
+}
 
 fn closeFd(fd: i32) void {
     if (fd >= 0) _ = linux.close(fd);
