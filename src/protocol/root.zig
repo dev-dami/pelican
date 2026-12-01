@@ -69,6 +69,10 @@ pub const Method = enum {
     upload_abort,
     /// Re-attach to a durable process (feature `durable`; ADR 0002 §1/§7).
     proc_attach,
+    /// dx-net (feature `ports`): authenticated port forwarding.
+    port_forward,
+    port_close,
+    port_list,
 
     /// Dotted wire names (`config.reload`, `upload.begin`, ...).
     const dotted = [_]struct { m: Method, w: []const u8 }{
@@ -79,6 +83,9 @@ pub const Method = enum {
         .{ .m = .upload_commit, .w = "upload.commit" },
         .{ .m = .upload_abort, .w = "upload.abort" },
         .{ .m = .proc_attach, .w = "proc.attach" },
+        .{ .m = .port_forward, .w = "port.forward" },
+        .{ .m = .port_close, .w = "port.close" },
+        .{ .m = .port_list, .w = "port.list" },
     };
 
     pub fn wireName(m: Method) []const u8 {
@@ -97,7 +104,7 @@ pub const Method = enum {
 };
 
 /// Features this daemon implements (hello/status `features`; ADR 0002).
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "profiles" };
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "profiles", "ports" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -587,6 +594,13 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "hooks", .kind = .string },
     .{ .method = .spawn, .key = "settings", .kind = .string },
     .{ .method = .spawn, .key = "profile", .kind = .string },
+    .{ .method = .spawn, .key = "network", .kind = .string },
+    .{ .method = .port_forward, .key = "instance", .kind = .string },
+    .{ .method = .port_forward, .key = "port", .kind = .uint },
+    .{ .method = .port_forward, .key = "auth", .kind = .string },
+    .{ .method = .port_close, .key = "instance", .kind = .string },
+    .{ .method = .port_close, .key = "port", .kind = .uint },
+    .{ .method = .port_list, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "name", .kind = .string },
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },

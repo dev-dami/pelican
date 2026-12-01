@@ -564,7 +564,7 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
-        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions" } },
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "network", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions" } },
         .turn => .{ .valued = &.{ "prompt-file", "timeout" }, .booleans = &.{ "wake", "json", "detach" } },
         .exec => .{ .valued = &.{"name"}, .booleans = &.{ "detach", "wake" } },
         .upload_begin => .{ .valued = &.{"resume"} },
@@ -576,6 +576,9 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .list, .status => .{ .booleans = &.{"json"} },
         .checkpoint => .{ .booleans = &.{"json"} },
         .fork => .{ .valued = &.{"from"} },
+        .port_forward => .{ .valued = &.{"auth"}, .booleans = &.{ "private", "json" } },
+        .port_close => .{},
+        .port_list => .{ .booleans = &.{"json"} },
         else => .{},
     };
 }
@@ -596,6 +599,26 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
     }
     var o = protocol.Obj.init(a);
     switch (method) {
+        .port_forward, .port_close => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "instance", p.pos.items[0]);
+            const port = std.fmt.parseInt(u16, p.pos.items[1], 10) catch return error.BadArgs;
+            if (port == 0) return error.BadArgs;
+            try o.int(a, "port", port);
+            if (method == .port_forward) {
+                const priv = p.get("private") != null;
+                const auth = p.get("auth") orelse (if (priv) "private" else "token");
+                if (priv and !std.mem.eql(u8, auth, "private")) return error.BadArgs;
+                if (!std.mem.eql(u8, auth, "token") and !std.mem.eql(u8, auth, "private")) return error.BadArgs;
+                try o.str(a, "auth", auth);
+            }
+        },
+        .port_list => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len > 1) return error.BadArgs;
+            if (p.pos.items.len == 1) try o.str(a, "instance", p.pos.items[0]);
+        },
         .spawn => {
             const p = try parseFor(a, method, args);
             if (p.pos.items.len != 1) return error.BadArgs;
@@ -604,6 +627,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.get("memory")) |v| try o.int(a, "memory_max", parseSize(v) orelse return error.BadArgs);
             if (p.get("cpu-weight")) |v| try o.int(a, "cpu_weight", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
             if (p.get("profile")) |v| try o.str(a, "profile", v);
+            if (p.get("network")) |v| try o.str(a, "network", v);
             if (p.rest.len > 0) try o.put(a, "argv", try strArray(a, p.rest));
             if (p.get("agent")) |v| try o.str(a, "agent", v);
             if (p.get("model")) |v| try o.str(a, "model", v);
@@ -798,6 +822,7 @@ fn usageFor(method: protocol.Method) []const u8 {
         .ping, .hello => "help",
         .upload_begin => "upload",
         .proc_attach => "attach",
+        .port_forward, .port_close, .port_list => "port",
         else => method.wireName(),
     };
     var it = std.mem.tokenizeScalar(u8, name, ' ');
@@ -1482,6 +1507,14 @@ fn samePath(a: std.mem.Allocator, x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, rx, ry);
 }
 
+/// `pelican port <instance> <port> [--auth token|--private]`,
+/// `pelican port close <instance> <port>`, `pelican port list [instance]`.
+pub fn cmdPort(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+    if (args.len > 0 and std.mem.eql(u8, args[0], "close")) return cmd(ctx, .port_close, args[1..]);
+    if (args.len > 0 and std.mem.eql(u8, args[0], "list")) return cmd(ctx, .port_list, args[1..]);
+    return cmd(ctx, .port_forward, args);
+}
+
 pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerror!u8 {
     const a = ctx.arena;
     const name = method.wireName();
@@ -1489,6 +1522,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         .config_reload => "config reload",
         .upload_begin => "upload",
         .proc_attach => "attach",
+        .port_forward, .port_close, .port_list => "port",
         else => name,
     };
     for (args) |x| {
@@ -1736,6 +1770,14 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     if (protocol.getStr(r, "warning")) |w| if (w.len > 0)
         try ctx.err.print("pelican {s}: warning: reduced isolation: {s}\n", .{ cmd_name, w });
     switch (method) {
+        .port_forward, .port_list => if (json_out) try writeJson(ctx.out, r) else {
+            const items = if (protocol.getField(r, "forwards")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
+            for (items) |row| {
+                try ctx.out.print("{s}:{d} -> {s} ({s}{s})\n", .{ protocol.getStr(row, "instance") orelse "?", protocol.getU64(row, "port") orelse 0, protocol.getStr(row, "address") orelse "?", protocol.getStr(row, "auth") orelse "?", if (protocol.getBool(row, "listening") orelse true) "" else ", not listening: instance stopped" });
+                if (protocol.getStr(row, "token")) |t| try ctx.out.print("token: {s}\n(send it as the first line of each connection)\n", .{t});
+            }
+        },
+        .port_close => {},
         .list => {
             const items = if (protocol.getField(r, "instances")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
             if (json_out) {

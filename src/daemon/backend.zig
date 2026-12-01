@@ -124,6 +124,9 @@ pub const SpawnSpec = struct {
     agent: ?AgentSpec = null,
     /// dx-profiles: `[profiles.<name>]` to resolve; null = instance.profile.
     profile: ?[]const u8 = null,
+    /// dx-net: `[networks.<name>]` for this instance; null = the profile's
+    /// network, else the default policy.
+    network: ?[]const u8 = null,
 };
 
 /// What `spawn --agent` records for an instance (card a2-turn).
@@ -252,6 +255,25 @@ pub const TurnHandle = struct {
 
 /// The socket peer behind a request (SO_PEERCRED).
 pub const Caller = struct { uid: u32, gid: u32 };
+
+/// dx-net: `port.forward` / `port.close` / `port.list`.
+pub const PortRequest = struct {
+    op: enum { forward, close, list },
+    instance: []const u8 = "",
+    port: u16 = 0,
+    auth: enum { token, private } = .token,
+};
+pub const PortRow = struct {
+    instance: []const u8,
+    port: u16,
+    auth: []const u8,
+    /// "a.b.c.d:port" the daemon listens on.
+    address: []const u8,
+    /// Only in a port.forward answer for auth "token".
+    token: []const u8 = "",
+    /// false while the instance is not running.
+    listening: bool = true,
+};
 
 /// A running exec. fds are -1 when that stream is not available. The server
 /// takes ownership of every fd and closes it.
@@ -483,6 +505,9 @@ pub const Backend = struct {
         /// dx-limits: finish a streamed upload's temp file in the workspace
         /// of `name`: rename `tmp` onto `final` (commit) or remove `tmp`.
         upload_fs: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: UploadFsOp, tmp: []const u8, final: []const u8) Outcome(u64) = null,
+        /// dx-net: port forwards. `admin`: the caller is an admin (list
+        /// shows every owner's). null = unsupported.
+        port: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, admin: bool, req: PortRequest) Outcome([]const PortRow) = null,
     };
 
     pub fn limits(b: Backend) LiveLimits {

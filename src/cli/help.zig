@@ -19,7 +19,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--network NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -36,6 +36,9 @@ pub const commands = [_]Command{
     \\  --profile NAME    a [profiles.NAME] from the config: memory, cpu,
     \\                    pids, swap and storage limits, evictable or not
     \\                    (default: instance.profile, if set)
+    \\  --network NAME    a [networks.NAME] policy (outbound, ports, forward
+    \\                    endpoints, project, unix sockets); default: the
+    \\                    profile's network, else [instance.network]
     \\  --agent KIND      a per-turn agent instance (claude or codex): no
     \\                    program; each `pelican turn` runs the CLI once
     \\  --model M         agent model (default: the CLI's); codex offers
@@ -87,6 +90,24 @@ pub const commands = [_]Command{
     \\last attach. Durable processes are not kept across a daemon restart.
     \\
     \\  --since N   start the replay at byte offset N of its output
+    \\
+    },
+    .{ .name = "port", .group = .instances, .summary = "forward a daemon-side TCP port to an instance port", .usage = "port <name> <port> [--auth token|private] [--private] [--json] | port close <name> <port> | port list [<name>]", .body =
+    \\Listens on the daemon side ([instance.ports] bind, default 127.0.0.1;
+    \\the kernel picks the port) and relays each connection to 127.0.0.1:<port>
+    \\inside the instance's own net namespace (never the host's). Only the
+    \\instance's owner or an admin may open or close one.
+    \\
+    \\  --auth token   (default) prints a 256-bit token; every connection must
+    \\                 send it as its first line, else it is closed
+    \\  --private      loopback only, and only connections made by the
+    \\                 instance owner's uid are relayed (checked per connection)
+    \\
+    \\The forward lasts while the daemon runs; it stops listening while the
+    \\instance is stopped and listens again when it starts.
+    \\
+    \\Example:
+    \\  pelican port web 8000 --private
     \\
     },
     .{ .name = "upload", .group = .instances, .summary = "stream a local file of any size into an instance", .usage = "upload <name> <local-file> <path> [--resume UPLOAD]", .body =

@@ -51,6 +51,7 @@ pub const routes = [_]Route{
     .{ .name = "turn", .run = viaClient(.turn) },
     .{ .name = "upload", .run = viaClient(.upload_begin) },
     .{ .name = "attach", .run = viaClient(.proc_attach) },
+    .{ .name = "port", .run = client.cmdPort },
     .{ .name = "read", .run = viaClient(.read) },
     .{ .name = "write", .run = viaClient(.write) },
     .{ .name = "emit", .run = viaClient(.emit) },

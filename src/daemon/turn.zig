@@ -1124,7 +1124,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // Own net namespace: the listener is 127.0.0.1:3129 inside it; shared
     // host network (network = "host", limits_only): an ephemeral port on
     // the host's loopback.
-    const gw_in_ns = rung != .limits_only and m.wantNetns();
+    const gw_in_ns = rung != .limits_only and m.wantNetnsFor(name);
     switch (creds) {
         .api_key, .oauth_token => |real| {
             const which = switch (kind) {
@@ -1278,7 +1278,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // Full + network allow: the egress proxy listens in the turn's net
     // namespace before the CLI runs (as for a program launch).
     // a2-creds: the gateway's listener too (own netns only).
-    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null, .egress = m.wantEgress(rung), .gateway = gw_route != null and gw_in_ns };
+    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null, .egress = m.wantEgressFor(name, rung), .gateway = gw_route != null and gw_in_ns };
     // Cgroup-less: the crash-recovery pid record is committed before the
     // CLI runs, whatever else the hook does (egress, gateway).
     if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = modules.PreGoCtx.run };
