@@ -198,7 +198,7 @@ diag "cgroup base: $base"
 
 out="$(P status 2>&1)"
 check "status shows the turn admission line (live 0/2)" grep -q "turns: live 0/2" <<<"$out" || diag "$out"
-check "status shows learned c_turn / m_live and PSI" has_all "$out" "c_turn .* m_live .* T_turn" "psi some avg10 cpu" || diag "$out"
+check "status shows learned c_turn / m_live and PSI" has_all "$out" "c_turn .* m_live .* T_turn" "psi full avg10 cpu" || diag "$out"
 
 for i in qa qb; do P spawn "$i" --agent claude >/dev/null 2>&1 || notok "spawn $i"; done
 for i in qc qd; do P spawn "$i" --agent codex --model gpt-5.1-codex >/dev/null 2>&1 || notok "spawn $i"; done
