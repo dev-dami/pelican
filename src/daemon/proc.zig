@@ -258,13 +258,19 @@ fn ensureProcDir(m: *Modules, inst: []const u8) !void {
     const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/procs", .{inst}) catch return error.InvalidName;
     switch (linux.errno(linux.mkdirat(m.data_fd, rel, 0o700))) {
         .SUCCESS, .EXIST => {},
-        else => return error.AccessDenied,
+        else => |e| {
+            m.setLaunchDiag("cannot create {s} beneath the data dir: {s}", .{ rel, @tagName(e) });
+            return error.AccessDenied;
+        },
     }
 }
 
 fn openAt(m: *Modules, rel: [:0]const u8, flags: linux.O) !i32 {
-    const r = fsx.openat2(m.data_fd, rel.ptr, flags, 0o600, fsx.resolve_strict);
-    if (linux.errno(r) != .SUCCESS) return error.AccessDenied;
+    const r = fsx.openat2(m.data_fd, rel.ptr, flags, if (flags.CREAT) 0o600 else 0, fsx.resolve_strict);
+    if (linux.errno(r) != .SUCCESS) {
+        m.setLaunchDiag("cannot open {s} beneath the data dir: {s}", .{ rel, @tagName(linux.errno(r)) });
+        return error.AccessDenied;
+    }
     return @intCast(r);
 }
 
