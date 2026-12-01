@@ -195,7 +195,8 @@ echo '{"env":{"PELICAN_D5_SETTING":"set-ok","ENABLE_TOOL_SEARCH":"false"}}' >"$w
 echo '{"shell_environment_policy":{"set":{"PELICAN_D5_SETTING":"set-ok"}}}' >"$work/in/settings-codex.json"
 
 leg() { # $1 = claude|codex  $2 = instance
-  local kind=$1 i=$2 out rc instr="PELICAN-D5-INSTR-$kind-$$" file
+  local kind=$1 i=$2 out rc instr file
+  instr="PELICAN-D5-INSTR-$kind-$$"
   file=CLAUDE.md; [[ $kind == codex ]] && file=AGENTS.md
   printf '# Project rules\n\nAlways mention %s.\n' "$instr" >"$work/in/instr-$kind.md"
   local extra=(--settings "$work/in/settings-$kind.json" --instructions "$work/in/instr-$kind.md")
@@ -215,7 +216,12 @@ leg() { # $1 = claude|codex  $2 = instance
   out="$(P read "$i" mcp-called.txt 2>&1)"
   check "$kind: the stdio MCP server ran inside the instance (workspace side effect)" grep -qx "mcp-$kind-$$" <<<"$out" || diag "read: $out"
   if [[ $is_root -eq 1 ]]; then
-    check "$kind: the MCP server ran as the instance's uid, not root" bash -c "! grep -qF 'mcp-echo:mcp-$kind-$$:tag-$kind:uid0' '$reqlog'" || diag "$(grep -oF "mcp-echo:mcp-$kind-$$:tag-$kind:uid[0-9]*" "$reqlog" | head -1)"
+    # Inside the instance's user namespace it may see itself as uid 0; on the
+    # host, the file it wrote belongs to the instance's uid, never root.
+    local f owner
+    f="$(find "$PELICAN_DATA_DIR/instances/$i" -name mcp-called.txt -not -path '*/agent/*' 2>/dev/null | head -1)"
+    owner="$(stat -c %u "$f" 2>/dev/null)"
+    check "$kind: the MCP server ran as the instance's host uid, not root (file owner $owner)" test -n "$owner" -a "$owner" != 0 || diag "file: $f"
   fi
   check "$kind: $file content reached the mock's request" grep -qF "$instr" "$reqlog"
   out="$(P read "$i" hook-fired.txt 2>&1)"
