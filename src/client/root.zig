@@ -742,6 +742,8 @@ fn wallMs() i64 {
 /// during a turn, `queued` while one waits; hibernated stays as it is.
 pub fn shownState(row: std.json.Value) []const u8 {
     const st = protocol.getStr(row, "state") orelse "?";
+    // A program killed by the kernel OOM killer is not merely idle.
+    if (std.mem.eql(u8, st, "idle") and std.mem.eql(u8, protocol.getStr(row, "last_exit") orelse "", "oom")) return "oom-killed";
     const turn = protocol.getStr(row, "turn") orelse return st;
     if (std.mem.eql(u8, st, "created") or std.mem.eql(u8, st, "active")) return turn;
     return st;
@@ -858,7 +860,7 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         const ok = protocol.getBool(lr, "ok") orelse false;
         const code = protocol.getStr(lr, "code") orelse "";
         const msg = protocol.getStr(lr, "message") orelse "";
-        try w.print("last turn: {s}", .{if (ok) "ok" else "failed"});
+        try w.print("{s}: {s}", .{ if (protocol.getStr(row, "agent") != null) "last turn" else "last exit", if (ok) "ok" else "failed" });
         if (!ok and code.len > 0) try w.print(" ({s})", .{code});
         try w.print(", {s}", .{fmtAgo(&b7, at, now_ms)});
         if (!ok and msg.len > 0) try w.print(": {s}", .{msg});
@@ -878,6 +880,16 @@ fn agreeState(a: std.mem.Allocator, row: *std.json.Value) void {
     if (std.mem.eql(u8, st, shown)) return;
     row.object.put(a, "instance_state", .{ .string = st }) catch return;
     row.object.put(a, "state", .{ .string = shown }) catch return;
+}
+
+test "b3-proc: an OOM-killed idle program instance shows oom-killed" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"name\":\"p\",\"state\":\"idle\",\"last_exit\":\"oom\"}", .{});
+    try testing.expectEqualStrings("oom-killed", shownState(row));
+    const hib = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"state\":\"hibernated\",\"last_exit\":\"oom\"}", .{});
+    try testing.expectEqualStrings("hibernated", shownState(hib));
 }
 
 test "agreeState: --json rows say idle like the text, the daemon's state kept apart" {
