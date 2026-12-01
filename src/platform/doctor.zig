@@ -329,6 +329,7 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var r = try buildReport(arena, p);
     r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
     r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
+    r.checks = try metricsCheck(arena, r.checks, configMetrics(arena, ctx));
     r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
@@ -348,6 +349,31 @@ fn configNetwork(arena: std.mem.Allocator, ctx: *Ctx) ?config.Network {
     var d: config.Diag = .{};
     const cfg = config.loadFile(arena, ctx.io, path, &d) catch return null;
     return cfg.security.network;
+}
+
+fn configMetrics(arena: std.mem.Allocator, ctx: *Ctx) ?config.Metrics {
+    const path = config.resolvePath(arena, ctx.env, null) catch return null;
+    var d: config.Diag = .{};
+    const cfg = config.loadFile(arena, ctx.io, path, &d) catch return null;
+    return cfg.metrics;
+}
+
+/// c4-top: the Prometheus endpoint has no auth; warn unless it listens on
+/// loopback only.
+fn metricsCheck(arena: std.mem.Allocator, checks: []const Check, m: ?config.Metrics) error{OutOfMemory}![]const Check {
+    const mc = m orelse return checks;
+    if (mc.listen.len == 0) return checks;
+    const addr = config.listen.parse(mc.listen);
+    if (addr != null and addr.?.loopback()) return checks;
+    const out = try arena.alloc(Check, checks.len + 1);
+    @memcpy(out[0..checks.len], checks);
+    out[checks.len] = .{
+        .name = "metrics",
+        .status = .warn,
+        .detail = try std.fmt.allocPrint(arena, "metrics.listen = \"{s}\" is not loopback: the endpoint has no auth, so anyone who can reach it reads host and instance metrics{s}", .{ mc.listen, if (mc.per_instance) " (per_instance: names and owners too)" else "" }),
+        .hint = "listen on 127.0.0.1 (or ::1) and scrape through an ssh tunnel or a local agent",
+    };
+    return out;
 }
 
 /// `checks` plus a warning when the config shares the host network.
@@ -436,6 +462,18 @@ test "f-reload: doctor turns drift.json into not-live warnings" {
 }
 
 // ---------------------------------------------------------------- tests
+
+test "doctor warns when metrics.listen is not loopback" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, null)).len);
+    try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, .{})).len);
+    try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, .{ .listen = "127.0.0.1:9464" })).len);
+    try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, .{ .listen = "[::1]:9464" })).len);
+    const w = try metricsCheck(a.allocator(), &.{}, .{ .listen = "0.0.0.0:9464", .per_instance = true });
+    try testing.expectEqual(Status.warn, w[0].status);
+    try testing.expect(std.mem.indexOf(u8, w[0].detail, "no auth") != null);
+}
 
 test "doctor warns when security.network = host" {
     var a = std.heap.ArenaAllocator.init(testing.allocator);
