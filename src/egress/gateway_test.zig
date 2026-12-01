@@ -849,6 +849,95 @@ test "gateway: under a budget an Anthropic body's max_tokens is capped in place 
 }
 
 
+test "dx-secrets: chat max_tokens inserted in place (valid JSON, new length)" {
+    const body = "{\"model\":\"some/model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    var buf: [body.len + gw.cap_slack]u8 = undefined;
+    @memcpy(buf[0..body.len], body);
+    const D = struct {
+        pub fn decide(_: *const @This(), v: ?u64) gw.CapDecision {
+            return if (v == null) .{ .cap = 99983 } else .keep;
+        }
+    };
+    var cf: gw.CapField = .{ .field = "max_tokens", .insert = true };
+    const n = gw.capInPlace(&cf, &buf, body.len, &D{}).?;
+    try testing.expectEqualStrings("{\"model\":\"some/model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":99983}", buf[0..n]);
+}
+
+test "dx-secrets: routes, auth schemes, git calls, model field, multi-key scrub, request budget" {
+    const t = testing;
+    try t.expect(gw.targetOf("/p/openrouter/chat/completions").?.kind == .api);
+    try t.expectEqualStrings("/chat/completions", gw.targetOf("/p/openrouter/chat/completions").?.rest);
+    try t.expect(gw.targetOf("/p/anthropic/v1/messages").?.builtin.? == .anthropic);
+    try t.expect(gw.targetOf("/anthropic/v1/messages").?.builtin.? == .anthropic);
+    const g = gw.targetOf("/git/gh/github.com/o/r.git/info/refs?service=git-upload-pack").?;
+    try t.expect(g.kind == .git);
+    try t.expectEqualStrings("github.com", g.host);
+    try t.expectEqualStrings("/o/r.git/info/refs?service=git-upload-pack", g.rest);
+    try t.expect(gw.targetOf("/p/Bad/x") == null);
+    try t.expect(gw.targetOf("/git/gh/") == null);
+    try t.expect(gw.gitCall("GET", "/o/r.git/info/refs", "?service=git-upload-pack"));
+    try t.expect(gw.gitCall("POST", "/o/r.git/git-upload-pack", ""));
+    try t.expect(!gw.gitCall("GET", "/o/r.git/objects/ab/cd", ""));
+    try t.expect(!gw.gitCall("GET", "/info/refs", "?service=git-upload-pack"));
+    try t.expect(!gw.gitCall("GET", "/o/r.git/info/refs", "?service=x"));
+    try t.expectEqualStrings("m1", gw.topString("model", "{\"messages\":[{\"model\":\"x\"}],\"model\":\"m1\"}").?);
+    try t.expect(gw.topString("model", "{\"a\":{\"model\":\"x\"}}") == null);
+    try t.expect(gw.topString("model", "{\"model\":\"a\\\"b\"}") == null);
+    try t.expect(gw.queryHas("?a=1&key=2", "key") and !gw.queryHas("?keys=1", "key"));
+    // Auth schemes in the rewritten head.
+    var store: [gw.max_headers]gw.Header = undefined;
+    const h = try headOf("POST /p/x/chat/completions?a=1 HTTP/1.1\r\nAuthorization: Bearer sk-pelican-gw-x\r\nx-goog-api-key: client\r\nContent-Length: 2\r\n\r\n", &store);
+    var buf: [2048]u8 = undefined;
+    const up = try gw.parseUpstream("https://h.example/v1", false);
+    var w: std.Io.Writer = .fixed(&buf);
+    _ = try gw.rewriteRequest(&w, h, "/chat/completions?a=1", .{ .upstream = up, .key = "K1", .style = .{ .header = "x-goog-api-key" }, .extra_headers = &.{.{ .name = "HTTP-Referer", .value = "https://p" }} });
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "x-goog-api-key: K1\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "client") == null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "HTTP-Referer: https://p\r\n") != null);
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "sk-pelican-gw-x") == null);
+    w = .fixed(&buf);
+    _ = try gw.rewriteRequest(&w, h, "/chat/completions?a=1", .{ .upstream = up, .key = "K/2", .style = .{ .query = "key" } });
+    try t.expect(std.mem.startsWith(u8, w.buffered(), "POST /v1/chat/completions?a=1&key=K%2F2 HTTP/1.1\r\n"));
+    w = .fixed(&buf);
+    _ = try gw.rewriteRequest(&w, h, "/o/r.git/git-upload-pack", .{ .upstream = up, .key = "tok", .style = .{ .basic = "x-access-token" } });
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "Authorization: Basic eC1hY2Nlc3MtdG9rZW46dG9r\r\n") != null);
+    w = .fixed(&buf);
+    _ = try gw.rewriteRequest(&w, h, "/x", .{ .upstream = up, .key = "", .style = .none });
+    try t.expect(std.mem.indexOf(u8, w.buffered(), "uthorization") == null);
+    // Every held key is scrubbed, at any split.
+    const E = struct {
+        out: std.ArrayList(u8) = .empty,
+        pub fn emit(e: *@This(), b: []const u8) bool {
+            e.out.appendSlice(testing.allocator, b) catch return false;
+            return true;
+        }
+    };
+    const text = "a KEY-ONE b KEY-TWO-LONGER c";
+    for (0..text.len + 1) |cut| {
+        var carry: [64]u8 = undefined;
+        var scratch: [256]u8 = undefined;
+        var e: E = .{};
+        defer e.out.deinit(testing.allocator);
+        var s: gw.Scrub = .{ .secret = "KEY-ONE", .more = &.{ "KEY-TWO-LONGER", "KEY-ONE" }, .carry = &carry };
+        try t.expect(s.feed(&scratch, text[0..cut], &e));
+        try t.expect(s.feed(&scratch, text[cut..], &e));
+        try t.expect(s.finish(&e));
+        try t.expectEqualStrings("a [REDACTED] b [REDACTED] c", e.out.items);
+    }
+    // Requests per day: counted on every scope, the first exhausted refuses.
+    var l = gw.Ledger.init(testing.allocator);
+    defer l.deinit();
+    const p = try l.entry("p:or", "provider or", 0, 0);
+    const i = try l.entry("i:web-1:or", "instance web-1 on or", 0, 2);
+    const scopes = [_]*gw.Ledger.Entry{ p, i };
+    try t.expect(l.takeRequest(&scopes) == null);
+    try t.expect(l.takeRequest(&scopes) == null);
+    try t.expect(l.takeRequest(&scopes).? == i);
+    try t.expectEqual(@as(u64, 2), p.total_requests);
+    try t.expect((try l.entry("p:or", "provider or", 5, 0)) == p);
+    try t.expectEqual(@as(u64, 5), p.max_tokens);
+}
+
 test "gateway: revoke cuts a streaming response at once" {
     const ml = try gw.listenHostLoopback();
     var mock: Mock = .{ .lfd = ml.fd, .port = ml.port };

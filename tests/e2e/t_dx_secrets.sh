@@ -113,8 +113,8 @@ git_pid=$!
 for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$PORT/__stats" && break; sleep 0.1; done
 
 # The agent: /bin/sh, the prompt is the model; it dumps its env and calls
-# the provider with the placeholder it was given.
-SH_CHAT='env >"$2/env.txt"; curl -sS -H "Authorization: Bearer $KEY" -H "content-type: application/json" --data "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" "$BASE/chat/completions"; echo'
+# the provider with the placeholder it was given ({{ is a literal brace).
+SH_CHAT='env >"$2/env.txt"; curl -sS -H "Authorization: Bearer $KEY" -H "content-type: application/json" --data "{{\"model\":\"$1\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}]}" "$BASE/chat/completions"; echo'
 SH_GIT='env >"$2/env.txt"; git clone -q "http://127.0.0.1:'"$GPORT"'/repo.git" "$2/clone" 2>&1 && cat "$2/clone/README"'
 
 write_config() { # $1 = extra TOML appended
