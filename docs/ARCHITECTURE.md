@@ -372,6 +372,81 @@ Apply order (daemon): **evict → limits → admits → parent.** `Plan.limits`
 lists `memory.max` decreases before increases, so applying it in order never
 exceeds the total, and admits land only after room was made.
 
+### Park ladder (v0.4, `[governor]`)
+
+For instances with a live program (a dev server, an interactive session)
+that go idle. Per-turn agents have no process between turns and are never
+parked mid-turn (a turn starting on a parked instance wakes it first).
+Policy: `src/governor/park.zig` (pure, unit-tested). Kernel helpers:
+`src/cgroup/park.zig`. Wiring: `src/daemon/park.zig`. Numbers: ADR 0001.
+
+| rung | when | what | cost to undo |
+| --- | --- | --- | --- |
+| parked | idle ≥ `park_after` | `cgroup.freeze` | thaw, ms |
+| reclaimed | idle ≥ `reclaim_after`, swap usable | `memory.reclaim` while frozen: the heap goes to swap, resident drops to a few MB | prefetch, then thaw |
+| live | wake: `exec`, `turn`, `resume`; or parking no longer allowed (turned off, `no_park`) | reclaimed + `prefetch = true`: `process_madvise(MADV_WILLNEED)` over every private writable mapping while still frozen, wait until most of it is resident (bounded 5 s), then thaw | — |
+
+Spike: wake of a reclaimed agent 36 s → 2.6 s with prefetch. Reclaim is
+skipped when the host has no free swap or `instance.swap_max` is 0 (the
+freeze stays). Reclaim never stalls the loop: `memory.reclaim` is written in
+16 MiB chunks from the fast tick (every 50 ms while a reclaim runs), at most
+a 20 ms budget of writes per pass across all instances, each write sized to
+what is left of it at the measured rate. The budget is soft: one
+`memory.reclaim` write blocks in the kernel until done and can take 40-120 ms
+under swap contention, so a pass is bounded by the budget plus one write
+(the e2e asserts ≤ 250 ms per pass; the daemon logs the longest pass). A hard
+20 ms bound needs the writes on a worker thread the loop polls (follow-up).
+While park reclaims or wakes an instance, and for 20 s after (PSI avg10
+decay; the window restarts while the woken program still stalls reading its
+memory back, by its own memory PSI, for up to 60 s after the wake), the parent's memory PSI is largely park's own swap traffic
+(`memory.reclaim` stalls its writer, the read-back stalls on swap-in): the
+governor does not evict that instance for PSI alone (park grace); used memory
+over the high watermark or guarantees over the pool still evict it, and the
+daemon logs each eviction with its inputs (used, watermark, PSI). Only a reclaim that freed memory
+is reported `reclaimed`; a failed write or zero bytes freed leaves the
+instance `parked` (frozen) and is not retried until its next wake.
+
+- **Launch rule.** Nothing is started in a frozen group. `exec`, `turn`,
+  `resume` and actions into a running program wake a parked instance first;
+  a failed thaw refuses them ("instance could not be woken: ..."), and so
+  does a group still frozen afterwards (`cgroup.freeze` 1 or `cgroup.events`
+  frozen 1: storage, or another owner). A wake puts memory.high back at the
+  governor's live share before the prefetch: for 10 s after a wake the plan
+  sees it at its size when parked (never its shrunken resident set), without
+  its swap-in pressure.
+
+- **Before eviction.** The daemon runs the ladder each tick *before* the
+  governor plans. Under memory pressure (usage at the high watermark, or PSI
+  full at `evict_psi_full`) an instance idle for `park_after` is parked and
+  reclaimed at once, and a parked one reclaimed at once, so the plan sees
+  the freed memory and evicts only what reclaim could not cover. Parked
+  instances reach the governor as state `frozen`: exempt from
+  `idle_timeout` hibernation, and in fair-share's eviction order after idle
+  and awaiting ones (their heap is mostly on swap; evicting them frees the
+  least).
+- **Freeze ownership.** `cgroup.freeze` is one bit with two owners: storage
+  (over quota) and park. Each records its own claim; the bit goes to 0 only
+  when neither holds it. A wake never thaws a storage freeze, and a storage
+  release never thaws a parked instance; `resume` with a storage co-owner
+  reports "still frozen by storage limit". Park fsyncs its marker
+  (`park-frozen` in the instance dir) before it freezes, and parks nothing
+  when the marker cannot be written. At startup both owners' markers are
+  read back before any storage settle or wake: a frozen group with the park
+  marker is parked again (with parking off, the first tick wakes it); a
+  marker whose group is not frozen (the daemon died between marker and
+  freeze, or between thaw and unlink) is dropped. A parked program that
+  exits or is OOM-killed is parked no more (its emptied group is thawed
+  unless storage holds it). Park never claims a group frozen by anyone else.
+- **Status and events.** `list`/`status` show state `parked` or `reclaimed`
+  and the resident memory; the list row also carries `park` and
+  `swap_bytes`. Events: `instance.parked` (`stage` parked|reclaimed,
+  `resident`, `swap`) and `instance.woken` (`reason`, `wake_ms` from the
+  wake request to thawed, `reclaimed`, `prefetch`, `prefetched`,
+  `resident`).
+- **Prefetch rights.** `process_madvise` on another process needs
+  CAP_SYS_NICE: root has it; a rootless daemon gets EPERM and logs once that
+  wake pays swap-in faults.
+
 ## 4. Pi-inspired minimalism
 
 The core provides only these primitives:
@@ -793,6 +868,47 @@ turn timeout.
   checkpoint trees (session/, workspace/, upper/).
 - `sandboxed` is true on full and light, false on limits_only (codex keeps
   its own sandbox there).
+- **Native features** (card d5-mcp, `src/agents/native.zig`): `TurnSpec`
+  carries `mcp: []McpServer` (`name`, `command`/`args`/`env` for stdio or
+  `url`/`headers` for remote), `hooks` (the hooks object as JSON) and
+  `settings` (an operator fragment). Claude: `.claude/pelican-mcp.json`
+  (`{"mcpServers":{n:{"type":"stdio"|"http",...}}}`) passed as
+  `--mcp-config=<file>`, `mcp__<name>` and `ToolSearch` added to
+  `--allowedTools`; settings.json is built as a JSON tree (pelican's keys,
+  the fragment deep-merged, then `"hooks"`). Codex: config.toml is built as
+  a tree (pelican's keys, the fragment merged, `mcp_servers`) and rendered
+  once by `native.renderToml` (plain keys before tables, so nothing
+  collides or lands in the wrong table); hooks go to `.codex/hooks.json`
+  with `--dangerously-bypass-hook-trust` on exec and resume. Not
+  `sandboxed` (limits_only, no containment): stdio servers and hooks are
+  refused for both CLIs (`agents.noContainment`, `limits_only_refusal`; at
+  spawn in `modules` and at every turn in `turn.nativeFor`); url servers
+  stay. Workspace configuration never applies (r1): claude always gets
+  `--setting-sources user --strict-mcp-config --add-dir .` plus
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` (`claude.isolation_flags`,
+  `claude_md_env`: the last two keep the workspace CLAUDE.md, which
+  `--setting-sources user` drops), so a turn-written `.claude/settings*.json`
+  or `.mcp.json` is ignored;
+  codex loads `<cwd>/.codex/` only for a project trusted in config.toml,
+  which pelican rewrites every turn without `projects`. `native.checkSettings`
+  accepts only an allowlist (`claude_allowed`, `codex_allowed`, with
+  `envDenied` for `env` / `shell_environment_policy.set`, codex `features`
+  false-only); `claude_denied` / `codex_denied` give the "set by pelican"
+  message. Checked at spawn and again at every turn. Hook handlers are
+  shape-checked (`native.normalizeHooks`); `turn.checkHooksFile` runs at
+  config load and reload (`modules.loadConfig`), so a bad
+  `agents.hooks_file` refuses the reload. The daemon (`turn.nativeFor`) merges
+  `[agents.mcp.*]` with the instance's `--mcp` (the instance wins a name)
+  and takes the instance's hooks or else `agents.hooks_file` (operator file:
+  owned by root or the daemon user, not group/other-writable, 16 KiB);
+  `agents.optionalFiles(kind)` not in the plan are removed from the home,
+  so a dropped server or hook stops applying. stdio servers and hooks are
+  child processes of the CLI: same cgroup, namespaces, Landlock, seccomp
+  and uid. Remote servers are fetched from inside the instance through its
+  network policy; `turn.remoteMcpWarning` (status) and doctor's `mcpCheck`
+  flag a server that `deny` or `egress_allow` blocks. `agent.json` keeps
+  the instance's own `mcp`, `hooks`, `settings` (capped at 60 KiB in all);
+  the turn's end rewrites it from a deep copy, so they survive.
 - Restarts and recovery (card jf2-turn): an agent instance runs no
   program, so its empty cgroup is its idle state. At startup its cgroup is
   never "re-adopted" (that path is for programs): anything in it is the tree
@@ -846,6 +962,8 @@ turn timeout.
 - Not re-adopted: a turn across a daemon restart (it is killed and recorded
   failed instead; its client is gone with the old daemon).
 
+Tests (d5-mcp): `src/agents/native_test.zig` renders MCP, hooks and settings per CLI with hostile bytes (quotes, backslashes, newlines) and parses every file back (JSON, and TOML with the config parser), plus the refused keys; `tests/e2e/t_d5mcp_native.sh` (root: full, `--rootless`: light) has the mock call a stdio MCP server (`tests/e2e/d5_mcp_echo.py`, in the workspace) from both CLIs, per-instance and `[agents.mcp.*]`, checks the hooks, CLAUDE.md / AGENTS.md and settings reaching the CLI, and the refusals; r1 adds a turn that plants `.claude/settings.local.json` + `.mcp.json` (claude) and `.codex/config.toml` + `.codex/hooks.json` (codex) and checks the next turn honours none of them (hook, allow rule on a Read-only instance, MCP start, shell env), the allowlist refusals, and `config reload` refusing a FIFO or malformed `hooks_file`.
+
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and
 random input, deep nesting. `tests/e2e/t_a2_agent_live.sh` runs both CLIs with
@@ -881,6 +999,58 @@ host.memory, live turns never above K, a fair queue (bounded max wait and
 overtaking), and no real key in any instance; it writes a results table to
 `tests/e2e/results/a2wave-<date>.txt`. Under `tests/e2e/run.sh` it runs a
 reduced rung (N=20) unless `PELICAN_DENSITY=1`.
+
+### Harness adapters (card dx-harness, ADR 0002 §2)
+
+Any executable can be an agent. `[agents.<name>]` tables define adapters
+(`src/config`: `Config.agent_adapters`, names `[a-z][a-z0-9-]{0,31}`,
+`creds`/`gateway`/`mcp` reserved); claude and codex are **built-in adapters**
+that exist without a table and keep the v0.2 builders above unchanged
+(`[agents.claude] command` is read as the v0.2 `agents.claude` path; a file
+with both is refused; any other key on a built-in table is refused).
+
+- `src/agents/adapter.zig`: `Adapter { name, builtin: ?Kind, command, args,
+  resume_args, env, protocol, session, prompt, session_id, result, provider,
+  key_env, base_url_env, max_line }`, placeholder expansion (`{prompt}`
+  argv mode only, `{prompt_file}` file mode only, `{session}`, `{model}`,
+  `{workspace}`, `{home}`; whole token or inside one; a token whose
+  `{session}`/`{model}` is unset is dropped; `{{` is a literal brace; no
+  shell), and `planFor(a, ad, spec, paths, creds)`: built-ins call `plan`
+  (byte-identical argv/env/files, unit-tested); a generic adapter gets
+  `[bin] ++ expand(resume_args if resuming and set, else args)`, `HOME`, its
+  `env`, and no home files.
+- Parsers: `Parser.init(gpa, Protocol, max_line)` (was `Kind`):
+  `claude_stream_json`, `codex_jsonl` (built-ins only), `pelican_jsonl`
+  (`src/agents/pelican_jsonl.zig`, the schema in ADR 0002: `hello`,
+  `session`, `text`, `tool_use`, `tool_result`, `usage`, `notice`,
+  `progress` (new `Event.progress`, topic `<i>.agent.progress`, data ≤ 64
+  KiB), `result`), and `text` (each stdout line is a `text_delta`; with
+  `result = "exit-code"` exit 0 is `ok` and the message is the last 64 KiB of
+  stdout).
+- `src/daemon/harness.zig`: adapter lookup (`adapterFor`, `checkAgent` at
+  spawn: unknown → `bad_params` naming the configured adapters), binary
+  resolution (`resolveBin`/`packageRoot` for built-ins; `resolveCommand` for
+  a generic `command`: absolute or on the daemon's PATH, a regular
+  executable, as root owned by root), creds (`readCreds`,
+  `credsConfigured`, `upstreamUrl`) and the plan. On the full rung a generic
+  adapter's binary dir is bound read-only at `/opt/pelican/agents/<name>`;
+  on light it is a Landlock read-only path.
+- Prompt delivery: `argv`; `file` (written 0600 as the instance uid to
+  `<home>/.pelican/prompt`, rewritten each turn); `stdin` (that file opened
+  by the daemon as the harness's stdin). The built-in CLIs read a prompt on
+  stdin too (`claude -p` with no prompt argument and `codex exec -`, verified
+  on claude 2.1.333 and codex 0.171.0 against the mock); they still use argv
+  because the prompt limit (124 KiB) is the argv limit until dx-limits
+  raises it.
+- Sessions: `session_id = "event"` stores the harness's `session` id in
+  `agent.json` like the built-ins' and passes it as `{session}`; `none`
+  ignores session lines. A generic adapter's stored session is not checked
+  against files in the home (the built-ins' `sessionPresence`).
+- Not yet: `session = "persistent"` (parsed and validated; a turn is refused
+  with `unsupported` until dx-env's process manager lands), `provider`
+  other than `none` (dx-secrets), `session_id = "file:..."` and
+  `home_template` (refused by config check). A generic adapter's turn is
+  admitted under the claude memory prior.
 
 ## 13. Store: journal durability
 
@@ -950,3 +1120,84 @@ below it), not after the journal is moved aside. After a crash, seqs jump
 by up to 1,024; after a clean stop they continue without a gap. A seq is
 only handed out below the persisted floor: if the floor cannot be moved,
 the append or emit fails.
+
+
+## 14. Checkpoints, restore and fork (card d5-fork)
+
+A user checkpoint is a full copy of an instance's writable state, not the
+store's hibernate checkpoint (session blob + manifest generations, section
+13): `src/store/snapshot.zig` holds the copy and the manifest,
+`src/daemon/checkpoint.zig` the rules and the wiring (one backend entry,
+`snapshot`, serves `checkpoint` create/list/rm, `restore` and `fork`).
+
+```
+instances/<n>/checkpoints/<ck>/manifest.json   commit point (bytes, parts, session id)
+instances/<n>/checkpoints/<ck>/{upper,workspace,agent}/
+instances/<n>/checkpoints/<ck>/agent.json
+```
+
+- **Copy.** Dir fds only. Each entry is opened `O_PATH|O_NOFOLLOW`
+  beneath its parent first and every decision (type, size, owner, mode)
+  is taken on that fd's own `statx`; a regular file is then reopened
+  through `/proc/self/fd/<n>` (the same inode, checked by dev/ino/type), a
+  dir through `openat(fd, ".")`. A name swapped between the stat and the
+  open cannot redirect the copy, and device nodes, fifos and sockets are
+  never opened beyond `O_PATH` (no driver open as root). Symlinks are
+  recreated, never followed. FICLONE first, then `copy_file_range`, then
+  read/write. Owners kept as root (a fork remaps the source's uid/gid to the
+  new instance's pool ids), modes and times kept, whiteouts (char 0:0)
+  recreated. Entries, depth and bytes are capped; a copy past a cap fails
+  and is removed. The copied data is `syncfs`ed before the manifest (or a
+  fork's `agent.json`) is written.
+- **Metadata policy.** xattrs are copied from an allowlist only: `user.*`
+  and `trusted.overlay.*` (what the overlay upper needs). `security.*`
+  (file capabilities, LSM labels) and `system.*` (POSIX ACLs, which name
+  the source's uids) are dropped on every copy. A fork (the files change
+  uid) also clears setuid/setgid bits; checkpoint and restore (same uid)
+  keep them.
+- **Credentials.** `agent/.codex/auth.json`, `agent/.claude/.credentials.json`,
+  `agent/.git-credentials`, `agent/.netrc` and `agent/.config/gh/hosts.yml`
+  are never copied into a checkpoint or a fork (`snapshot.credential_files`).
+  Pelican rewrites codex's `auth.json` before every turn and passes Claude
+  its key/token by environment; a restore carries the live instance's
+  copies of these files over. A fork starts with none.
+- **Atomicity.** Built in `checkpoints/.tmp-<ck>`, `manifest.json` written
+  and fsynced, then renamed into place. `rm` renames away before deleting.
+- **Restore is crash-safe.** The checkpoint is copied into a stage,
+  `checkpoints/.restore/new-<part>` (same filesystem and, in hard mode,
+  the same project id as the live trees), with the final `agent.json`;
+  `syncfs`, then `marker.json`. Only then: per part, rename live `<part>`
+  to `.restore/old-<part>` and `new-<part>` to `<part>`, move `agent.json`
+  in, unlink the marker, remove the stage. A copy failure leaves the live
+  instance untouched (the stage is removed). At daemon start every
+  instance's stage is settled before anything opens its trees: with the
+  marker it is rolled forward (each step is decided by which names exist,
+  so a crash at any point resumes), without it removed.
+- **Consistency.** No live turn (`busy`); a running program is frozen with
+  `cgroup.freeze` for the copy. Agent instances have no process between
+  turns, so their copy is consistent without a freeze.
+- **Accounting.** `bytes` is the allocated blocks of the copied trees
+  (counted in full even when reflinked: shared extents unshare on write).
+  Admission at checkpoint/fork time: live + checkpoints + new <=
+  `instance.storage_max`, instances + all checkpoints + new <=
+  `host.storage`, checked again after the copy with the bytes it really
+  took. A copy holds at most min(1,000,000, `instance.inodes_max`)
+  entries. `checkpoints/` is one of `storage.trees`: the storage scan
+  charges it to the instance (instance limits and host total), and in hard
+  mode it carries the instance's project id (+ PROJINHERIT).
+- **Fork.** `spawn` with the source's image, limits and agent config (the
+  caller owns it), launch record first so the new pool uid is held, copy
+  with the uid remap, then `agent.json` with the source's session id and
+  `fork_session: true`. The first turn passes `--resume <id>
+  --fork-session` (claude) or `exec fork <id>` (codex); the new session id
+  it reports clears the flag. On light/limits_only the claude project dir
+  (keyed by the host workspace path) is renamed to the new instance's key.
+  The gateway token is minted per instance on its first turn, so the fork
+  never shares the source's.
+
+`tests/e2e/t_d5fork_checkpoint.sh` (root: full rung, `--rootless`: light)
+runs real claude and codex CLIs against the mock LLM: restore drops a file
+written after the checkpoint and the next turn resumes the checkpointed
+session (the mock sees the pre-checkpoint history only); a fork takes turns
+on its own session id and, as root, its own uid; a checkpoint past
+`storage_max` is refused; destroy removes the checkpoints.

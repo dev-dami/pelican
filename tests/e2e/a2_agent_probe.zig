@@ -22,6 +22,7 @@ const Sink = struct {
             .usage => |u| try self.out.print("EV usage in={d} out={d}\n", .{ u.input_tokens, u.output_tokens }),
             .result => |r| try self.out.print("EV result ok={} {s}\n", .{ r.ok, r.message }),
             .notice => |s| try self.out.print("EV notice {s}\n", .{s}),
+            .progress => |s| try self.out.print("EV progress {s}\n", .{s}),
             .unknown => |s| try self.out.print("EV unknown {d}B\n", .{s.len}),
             .overlong => |n| try self.out.print("EV overlong {d}\n", .{n}),
         }
@@ -66,7 +67,7 @@ pub fn main(init: std.process.Init) !u8 {
         .stdout = .pipe,
         .stderr = .inherit,
     });
-    var p = try agents.Parser.init(init.gpa, kind, agents.default_max_line);
+    var p = try agents.Parser.init(init.gpa, agents.protocolOf(kind), agents.default_max_line);
     defer p.deinit();
     var sink: Sink = .{ .out = out, .gpa = a };
     var rb: [512]u8 = undefined; // small reads: exercise chunk boundaries

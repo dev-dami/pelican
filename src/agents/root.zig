@@ -4,7 +4,8 @@
 //! what the CLI prints. It spawns nothing and stores nothing; credentials are
 //! passed in per call and only copied into the returned slices. The daemon
 //! (card a2-turn) spawns the process with cwd = the workspace, stdin = /dev/null
-//! (codex otherwise waits to read stdin), the returned env plus PATH, and feeds
+//! (codex otherwise waits to read stdin) or the prompt file when
+//! `TurnSpec.prompt_stdin` is set, the returned env plus PATH, and feeds
 //! stdout to a `Parser`.
 //!
 //! Ownership: every builder takes an allocator `a` and returns slices that are
@@ -13,6 +14,22 @@
 const std = @import("std");
 pub const claude = @import("claude.zig");
 pub const codex = @import("codex.zig");
+pub const adapter = @import("adapter.zig");
+pub const pelican_jsonl = @import("pelican_jsonl.zig");
+pub const Adapter = adapter.Adapter;
+pub const Protocol = adapter.Protocol;
+pub const SessionMode = adapter.SessionMode;
+pub const PromptMode = adapter.PromptMode;
+pub const SessionIdFrom = adapter.SessionIdFrom;
+pub const ResultFrom = adapter.ResultFrom;
+pub const planFor = adapter.planFor;
+
+/// A turn's prompt: in memory, or a file the daemon already holds (dx-limits
+/// uploads). Built-ins and argv mode need `bytes`.
+pub const PromptSource = union(enum) { bytes: []const u8, file: []const u8 };
+/// d5-mcp: MCP servers, hooks and settings fragments in each CLI's format.
+pub const native = @import("native.zig");
+pub const McpServer = native.McpServer;
 
 pub const Kind = enum {
     claude,
@@ -38,6 +55,9 @@ pub const TurnSpec = struct {
     sandboxed: bool = false,
     /// Session id from a previous turn's `.session` event; null starts a new session.
     session: ?[]const u8 = null,
+    /// d5-fork: resume `session` as a fork (a new session id with the old
+    /// one's history): claude `--fork-session`, codex `exec fork`.
+    fork_session: bool = false,
     /// Model name or alias; null keeps the CLI default.
     model: ?[]const u8 = null,
     /// Claude: tools allowed without a prompt (`--allowedTools`); null = `claude.default_tools`.
@@ -57,6 +77,28 @@ pub const TurnSpec = struct {
     /// (it can change permissions). Flags that disable session persistence
     /// (`--ephemeral`, `--no-session-persistence`) break resume: InvalidSpec.
     extra_args: []const []const u8 = &.{},
+    /// dx-limits: the prompt is on the CLI's stdin, not argv (a prompt over
+    /// the 124 KiB argv limit). Claude: no prompt argument (`claude -p`
+    /// reads stdin); codex: `-- -` (`codex exec -` reads stdin; verified on
+    /// 0.171.0). The daemon gives the prompt file as stdin.
+    prompt_stdin: bool = false,
+    /// d5-mcp: MCP servers (config + instance, merged). Claude: a
+    /// `--mcp-config` file in its config dir and `mcp__<name>` added to the
+    /// allowlist. Codex: `[mcp_servers.<name>]` in config.toml. stdio
+    /// servers run inside the instance; url servers go through its network.
+    /// stdio servers need `sandboxed` (`limits_only_refusal`), else InvalidSpec.
+    mcp: []const McpServer = &.{},
+    /// d5-mcp: the hooks object as JSON (`native.normalizeHooks`). Claude:
+    /// settings.json `"hooks"`. Codex: `hooks.json` plus
+    /// `--dangerously-bypass-hook-trust` (trust only for this file: codex
+    /// loads a workspace's own .codex/ only for a trusted project, and
+    /// pelican's config.toml trusts none). Both CLIs: only when `sandboxed`
+    /// (`limits_only_refusal`), otherwise InvalidSpec.
+    hooks: ?[]const u8 = null,
+    /// d5-mcp: an operator settings fragment (JSON object) merged into the
+    /// generated settings.json / config.toml; `native.checkSettings` must
+    /// accept it (security keys are refused), else InvalidSpec.
+    settings: ?[]const u8 = null,
 };
 
 /// The prompt as passed on argv (see `TurnSpec.prompt`).
@@ -69,6 +111,9 @@ pub const Paths = struct {
     /// The CLI executable.
     bin: []const u8,
     home: []const u8,
+    /// The workspace as the harness sees it (`{workspace}`): /workspace on
+    /// the full rung, the host path on light / limits_only.
+    workspace: []const u8 = "/workspace",
 };
 
 /// Credentials for one turn. Never stored by this module.
@@ -125,7 +170,7 @@ pub fn plan(a: std.mem.Allocator, spec: TurnSpec, paths: Paths, creds: Creds) Er
 pub fn argv(a: std.mem.Allocator, spec: TurnSpec, paths: Paths) Error![]const []const u8 {
     try validate(spec);
     return switch (spec.kind) {
-        .claude => claude.argv(a, spec, paths.bin),
+        .claude => claude.argv(a, spec, paths),
         .codex => codex.argv(a, spec, paths.bin),
     };
 }
@@ -161,6 +206,36 @@ fn validate(spec: TurnSpec) Error!void {
     }
     if (spec.allowed_tools) |ts| for (ts) |s| if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidSpec;
     if (spec.session) |s| if (s.len == 0 or s[0] == '-') return error.InvalidSpec;
+    if (spec.mcp.len > native.max_mcp) return error.InvalidSpec;
+    for (spec.mcp, 0..) |m, i| {
+        if (native.checkMcp(m) != null) return error.InvalidSpec;
+        for (spec.mcp[0..i]) |o| if (std.mem.eql(u8, o.name, m.name)) return error.InvalidSpec;
+    }
+    if (!spec.sandboxed and noContainment(spec) != null) return error.InvalidSpec;
+}
+
+/// limits_only (`sandboxed` false) has no containment: codex launches MCP
+/// servers and hooks outside its own sandbox, and claude runs them as the
+/// host account. So stdio MCP servers and hooks are refused there, for both
+/// CLIs; a remote (url) server runs nothing locally and stays allowed.
+pub const limits_only_refusal = "limits_only has no containment: stdio MCP servers and hooks are refused; use full or light";
+
+/// What `spec` asks for that needs containment ("stdio MCP server '<n>'"
+/// or "hooks"), or null. Checked only when not sandboxed.
+pub fn noContainment(spec: TurnSpec) ?[]const u8 {
+    if (spec.hooks != null) return "hooks";
+    for (spec.mcp) |m| if (m.command.len > 0) return "stdio MCP server";
+    return null;
+}
+
+/// Files under the agent home an adapter writes only for some turns
+/// (d5-mcp). The daemon removes the ones a plan does not include, so a
+/// server or hook dropped from the config stops applying.
+pub fn optionalFiles(kind: Kind) []const []const u8 {
+    return switch (kind) {
+        .claude => &.{claude.mcp_file},
+        .codex => &.{codex.hooks_file},
+    };
 }
 
 // ---- stream parsing -------------------------------------------------------
@@ -217,6 +292,8 @@ pub const Event = union(enum) {
     result: Result,
     /// Non-fatal error or retry note (api_retry, "Reconnecting...").
     notice: []const u8,
+    /// pelican-jsonl `progress`: its `data`, re-serialised JSON (<= 64 KiB).
+    progress: []const u8,
     /// A line this parser does not map (or malformed JSON): the raw line.
     unknown: []const u8,
     /// A line longer than the cap was dropped; the number of bytes dropped.
@@ -225,13 +302,14 @@ pub const Event = union(enum) {
 
 pub const default_max_line: usize = 256 * 1024;
 
-/// Incremental JSON-lines parser for `claude -p --output-format stream-json`
-/// and `codex exec --json`. Memory is bounded: one line buffer of `max_line`
+/// Incremental parser for a harness's stdout: JSON lines of
+/// `claude -p --output-format stream-json`, `codex exec --json` or
+/// pelican-jsonl v1, or plain text (`.text`: each line a `.text_delta`). Memory is bounded: one line buffer of `max_line`
 /// bytes plus a per-line arena (retained up to 1 MiB between lines). Longer
 /// lines are skipped to their newline and reported as `.overlong`. Never panics
 /// on any input.
 pub const Parser = struct {
-    kind: Kind,
+    protocol: Protocol,
     gpa: std.mem.Allocator,
     buf: []u8,
     len: usize = 0,
@@ -241,12 +319,15 @@ pub const Parser = struct {
     /// The last `.text` (cut at `max_last_text`), for a result without text.
     last_text: []u8,
     last_len: usize = 0,
+    /// Text protocol: the last `max_last_text` bytes of stdout (in
+    /// `last_text`), for a result taken from the exit code.
+    tail_full: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, kind: Kind, max_line: usize) error{OutOfMemory}!Parser {
+    pub fn init(gpa: std.mem.Allocator, protocol: Protocol, max_line: usize) error{OutOfMemory}!Parser {
         const buf = try gpa.alloc(u8, @max(max_line, 1));
         errdefer gpa.free(buf);
         return .{
-            .kind = kind,
+            .protocol = protocol,
             .gpa = gpa,
             .buf = buf,
             .arena = std.heap.ArenaAllocator.init(gpa),
@@ -294,17 +375,55 @@ pub const Parser = struct {
         if (self.dropping > 0) return sink.event(.{ .overlong = self.dropping });
         var line = self.buf[0..self.len];
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-        if (std.mem.trim(u8, line, " \t").len == 0) return;
         const a = self.arena.allocator();
+        if (self.protocol == .text) return self.textLine(a, line, sink);
+        if (std.mem.trim(u8, line, " \t").len == 0) return;
         const v = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{
             .duplicate_field_behavior = .use_last,
         }) catch return sink.event(.{ .unknown = line });
         if (v != .object) return sink.event(.{ .unknown = line });
         const w: LastText(@TypeOf(sink)) = .{ .p = self, .inner = sink };
-        switch (self.kind) {
-            .claude => try claude.mapLine(a, v.object, line, w),
-            .codex => try codex.mapLine(a, v.object, line, w),
+        switch (self.protocol) {
+            .claude_stream_json => try claude.mapLine(a, v.object, line, w),
+            .codex_jsonl => try codex.mapLine(a, v.object, line, w),
+            .pelican_jsonl => try pelican_jsonl.mapLine(a, v.object, line, w),
+            .text => unreachable,
         }
+    }
+
+    /// Text protocol: the line (with its newline) is a `.text_delta`, and
+    /// joins the stdout tail.
+    fn textLine(self: *Parser, a: std.mem.Allocator, line: []const u8, sink: anytype) !void {
+        const l = try std.mem.concat(a, u8, &.{ line, "\n" });
+        self.keepTail(l);
+        return sink.event(.{ .text_delta = l });
+    }
+
+    fn keepTail(self: *Parser, s: []const u8) void {
+        const cap = self.last_text.len;
+        if (s.len >= cap) {
+            @memcpy(self.last_text, s[s.len - cap ..]);
+            self.last_len = cap;
+            return;
+        }
+        if (self.last_len + s.len > cap) {
+            const drop = self.last_len + s.len - cap;
+            std.mem.copyForwards(u8, self.last_text[0 .. self.last_len - drop], self.last_text[drop..self.last_len]);
+            self.last_len -= drop;
+        }
+        @memcpy(self.last_text[self.last_len..][0..s.len], s);
+        self.last_len += s.len;
+    }
+
+    /// `result = "exit-code"`: the turn's result from the harness's exit
+    /// (0 = ok). Text: the message is the last 64 KiB of stdout (whole
+    /// UTF-8 characters); JSON protocols: the last `.text`.
+    pub fn exitResult(self: *const Parser, exit_code: i64) Result {
+        var m = self.last_text[0..self.last_len];
+        var i: usize = 0;
+        while (i < m.len and i < 4 and (m[i] & 0xC0) == 0x80) i += 1;
+        m = m[i..];
+        return .{ .ok = exit_code == 0, .message = std.mem.trimEnd(u8, m, "\n") };
     }
 
     /// Passes events on; remembers the last `.text` and puts it into a
@@ -333,6 +452,14 @@ pub const Parser = struct {
         };
     }
 };
+
+/// The parser a built-in kind uses (v0.2).
+pub fn protocolOf(k: Kind) Protocol {
+    return switch (k) {
+        .claude => .claude_stream_json,
+        .codex => .codex_jsonl,
+    };
+}
 
 // ---- JSON helpers shared by claude.zig and codex.zig -----------------------
 
@@ -382,7 +509,7 @@ pub const json = struct {
 
     /// True when `v` nests more than `budget` containers. Recursion stops at
     /// `budget` frames, so it is bounded however deep `v` is.
-    fn deeper(v: std.json.Value, budget: usize) bool {
+    pub fn deeper(v: std.json.Value, budget: usize) bool {
         switch (v) {
             .array => |items| {
                 if (budget == 0) return true;
@@ -423,4 +550,5 @@ pub fn tomlString(a: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]cons
 test {
     std.testing.refAllDecls(@This());
     _ = @import("tests.zig");
+    _ = @import("native_test.zig");
 }

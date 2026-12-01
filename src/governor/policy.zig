@@ -29,7 +29,9 @@ pub const Policy = struct {
 /// - demand: running instances want max(default, 1.25 x current), busy ones
 ///   1.5 x peak; resident non-running ones shrink to current + 1/8, at most
 ///   default, which is the headroom lent to busy instances
-/// - eviction: idle/frozen LRU, then awaiting (LRU), priority breaks ties
+/// - eviction: idle LRU, then awaiting (LRU), then frozen (parked: its heap
+///   is mostly on swap already, so evicting it frees the least), priority
+///   breaks ties
 /// - admission: highest priority first, then FIFO
 pub const fair_share: Policy = .{
     .name = "fair-share",
@@ -62,10 +64,11 @@ fn fsDemand(_: ?*anyopaque, inst: *const Instance, s: *const Settings) u64 {
 }
 
 fn tier(inst: *const Instance) u8 {
+    if (inst.state == .frozen) return 2;
     if (inst.isAwaiting()) return 1;
     return switch (inst.state) {
-        .idle, .frozen => 0,
-        else => 2,
+        .idle => 0,
+        else => 3,
     };
 }
 
@@ -91,6 +94,15 @@ test "fair-share weight grows with priority" {
     try std.testing.expect(fsWeight(null, &lo) < fsWeight(null, &mid));
     try std.testing.expect(fsWeight(null, &mid) < fsWeight(null, &hi));
     try std.testing.expectEqual(@as(u64, 100), fsWeight(null, &mid));
+}
+
+test "fair-share eviction tiers: parked (frozen) after idle and awaiting" {
+    const idle: Instance = .{ .id = "i", .state = .idle, .last_active_ms = 9 };
+    const aw: Instance = .{ .id = "a", .state = .awaiting, .last_active_ms = 9 };
+    const parked: Instance = .{ .id = "p", .state = .frozen, .last_active_ms = 0 };
+    try std.testing.expect(fsEvictBefore(null, &idle, &parked, 0));
+    try std.testing.expect(fsEvictBefore(null, &aw, &parked, 0));
+    try std.testing.expect(!fsEvictBefore(null, &parked, &idle, 0));
 }
 
 test "fair-share eviction tiers: idle LRU, then awaiting" {

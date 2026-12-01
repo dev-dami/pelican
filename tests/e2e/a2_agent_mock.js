@@ -34,6 +34,12 @@ async function slowText(res, emit, secs) {
 // ALWAYS (GET /__set?always=1): ask for the tool on every turn (only the
 // last message counts), not just in a fresh session.
 let ALWAYS = false;
+// d5-mcp: MCP (GET /__set?mcp=<substr>&text=<t>): call the first offered
+// tool whose name contains <substr> (an MCP tool: claude `mcp__srv__tool`,
+// codex its own naming) with {"text": <t>} instead of the shell tool.
+// GET /__set?mcp= turns it off.
+let MCP = '', MCP_TEXT = '';
+function mcpTool(names) { return MCP ? names.find((n) => n && n.includes(MCP)) : undefined; }
 function hasToolResult(body) {
   const arr = body.messages || body.input || [];
   const s = JSON.stringify(ALWAYS && Array.isArray(arr) ? arr[arr.length - 1] || {} : arr);
@@ -50,7 +56,8 @@ async function anthropic(req, res, body) {
       usage: { input_tokens: 10, output_tokens: 1 } }));
   }
   const follow = hasToolResult(body);
-  const wantTool = !follow && (body.tools || []).some((t) => t.name === 'Bash');
+  const mcp = follow ? undefined : mcpTool((body.tools || []).map((t) => t.name));
+  const wantTool = !follow && (mcp || (body.tools || []).some((t) => t.name === 'Bash'));
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
   sse(res, 'message_start', { type: 'message_start', message: { id: 'msg_' + Date.now(), type: 'message', role: 'assistant', model,
     content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 100, output_tokens: 1 } } });
@@ -59,8 +66,9 @@ async function anthropic(req, res, body) {
     follow ? 1 : STREAM_SECS);
   sse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
   if (wantTool) {
-    sse(res, 'content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_' + Date.now(), name: 'Bash', input: {} } });
-    sse(res, 'content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(Object.assign({ command: TOOL_CMD, description: 'Run a command' }, BASH_TIMEOUT > 0 ? { timeout: BASH_TIMEOUT } : {})) } });
+    const input = mcp ? { text: MCP_TEXT } : Object.assign({ command: TOOL_CMD, description: 'Run a command' }, BASH_TIMEOUT > 0 ? { timeout: BASH_TIMEOUT } : {});
+    sse(res, 'content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_' + Date.now(), name: mcp || 'Bash', input: {} } });
+    sse(res, 'content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } });
     sse(res, 'content_block_stop', { type: 'content_block_stop', index: 1 });
   }
   sse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: wantTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 50 } });
@@ -74,7 +82,15 @@ async function openai(req, res, body) {
   const tools = (body.tools || []).map((t) => t.name || (t.function && t.function.name));
   log('oai tools', tools.join(','));
   let call = null;
-  if (!follow) {
+  // codex 0.171 offers MCP tools as {type:"namespace", name:"mcp__<srv>", tools:[...]}.
+  let mcpNs;
+  if (!follow && MCP) for (const t of body.tools || []) {
+    if (t.type === 'namespace') for (const f of t.tools || []) if ((t.name + '__' + f.name).includes(MCP)) mcpNs = mcpNs || { namespace: t.name, name: f.name };
+  }
+  const mcp = follow || mcpNs ? undefined : mcpTool(tools);
+  if (mcpNs) call = { ...mcpNs, arguments: JSON.stringify({ text: MCP_TEXT }) };
+  else if (mcp) call = { name: mcp, arguments: JSON.stringify({ text: MCP_TEXT }) };
+  else if (!follow) {
     if (tools.includes('exec_command')) call = { name: 'exec_command', arguments: JSON.stringify({ cmd: TOOL_CMD }) };
     else if (tools.includes('shell_command')) call = { name: 'shell_command', arguments: JSON.stringify({ command: TOOL_CMD }) };
     else if (tools.includes('shell')) call = { name: 'shell', arguments: JSON.stringify({ command: ['bash', '-lc', TOOL_CMD] }) };
@@ -113,6 +129,11 @@ http.createServer((req, res) => {
     if (process.env.URLLOG) { try { fs.appendFileSync(process.env.URLLOG, req.method + ' ' + req.url + '\n'); } catch {} }
     if (req.url.startsWith('/__set?secs=')) { STREAM_SECS = +req.url.split('=')[1]; res.writeHead(200); return res.end('ok'); }
     if (req.url.startsWith('/__set?always=')) { ALWAYS = req.url.endsWith('=1'); res.writeHead(200); return res.end('ok'); }
+    if (req.url.startsWith('/__set?mcp=')) {
+      const q = new URLSearchParams(req.url.slice('/__set?'.length));
+      MCP = q.get('mcp') || ''; MCP_TEXT = q.get('text') || '';
+      res.writeHead(200); return res.end('ok');
+    }
     if (req.url === '/__stats') { res.writeHead(200); return res.end(JSON.stringify(stats)); }
     if (req.url.startsWith('/__set?bash_timeout=')) { BASH_TIMEOUT = +req.url.split('=')[1]; res.writeHead(200); return res.end('ok'); }
     if (req.url.startsWith('/__set?cmd=')) { TOOL_CMD = decodeURIComponent(req.url.slice('/__set?cmd='.length)); res.writeHead(200); return res.end('ok'); }

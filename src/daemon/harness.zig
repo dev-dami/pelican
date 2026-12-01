@@ -197,3 +197,86 @@ pub const PlanError = agents.Error;
 pub fn plan(a: std.mem.Allocator, spec: agents.TurnSpec, paths: agents.Paths, creds: agents.Creds) PlanError!agents.Plan {
     return agents.plan(a, spec, paths, creds);
 }
+
+/// The launch of one turn of `ad` (src/agents `planFor`): built-ins go
+/// through `plan` unchanged.
+pub fn planFor(a: std.mem.Allocator, ad: *const agents.Adapter, spec: agents.TurnSpec, paths: agents.Paths, creds: agents.Creds) PlanError!agents.Plan {
+    return agents.planFor(a, ad, spec, paths, creds);
+}
+
+// ---- adapters (dx-harness) ----------------------------------------------------
+
+const config = @import("../config/root.zig");
+
+/// The adapter called `name`: a built-in (claude, codex), else an
+/// `[agents.<name>]` table. Strings borrow from the config.
+pub fn adapterFor(m: *Modules, name: []const u8) ?agents.Adapter {
+    if (agents.Kind.parse(name)) |k| return agents.adapter.builtinAdapter(k);
+    for (m.cfg.agent_adapters) |*c| if (std.mem.eql(u8, c.name, name)) return fromConfig(c);
+    return null;
+}
+
+/// A validated `[agents.<name>]` table as an Adapter (config validation
+/// already refused every value the parses below could reject).
+pub fn fromConfig(c: *const config.AgentAdapter) agents.Adapter {
+    const A = agents.adapter;
+    return .{
+        .name = c.name,
+        .command = c.command,
+        .args = c.args,
+        .resume_args = c.resume_args,
+        .env = c.env,
+        .protocol = A.Protocol.parse(c.protocol) orelse .pelican_jsonl,
+        .session = A.SessionMode.parse(c.session) orelse .per_turn,
+        .prompt = A.PromptMode.parse(c.prompt) orelse .argv,
+        .session_id = A.SessionIdFrom.parse(c.session_id) orelse .event,
+        .result = A.ResultFrom.parse(c.result) orelse .event,
+        .provider = c.provider,
+        .key_env = c.key_env,
+        .base_url_env = c.base_url_env,
+        .max_line = @intCast(c.max_line),
+        .idle_exit_ms = c.idle_exit_ms,
+    };
+}
+
+/// Spawn-time check of `agent`: null = an adapter exists; else the
+/// bad_params message naming the configured ones.
+pub fn checkAgent(m: *Modules, a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+    if (adapterFor(m, name) != null) return null;
+    var names: std.ArrayList(u8) = .empty;
+    names.appendSlice(a, "claude, codex") catch return "unknown agent";
+    for (m.cfg.agent_adapters) |c| {
+        names.appendSlice(a, ", ") catch break;
+        names.appendSlice(a, c.name) catch break;
+    }
+    return std.fmt.allocPrint(a, "unknown agent '{s}': the adapters configured are {s} (add an [agents.<name>] table to pelican.toml and run pelican config reload)", .{ name, names.items }) catch "unknown agent";
+}
+
+/// The binary a turn of `ad` runs (host path, symlinks resolved).
+/// Built-ins: `resolveBin` (v0.2 rules); generic: `command` as an
+/// absolute path or a name on the daemon's PATH, a regular executable,
+/// as root owned by root.
+pub fn resolveCommand(m: *Modules, a: std.mem.Allocator, ad: *const agents.Adapter) ![]const u8 {
+    if (ad.builtin) |k| return resolveBin(m, a, k);
+    const path = procEnv(a, "PATH") orelse platform_agents.daemon_default_path;
+    const t = try platform_agents.resolveCommand(a, m.io, ad.command, path, linux.geteuid() == 0) orelse return error.BinaryNotFound;
+    return t.real;
+}
+
+/// The dir bound read-only into the instance for `ad`'s binary: the
+/// built-ins' `packageRoot`, else the binary's own dir.
+pub fn bindRoot(a: std.mem.Allocator, ad: *const agents.Adapter, real_bin: []const u8) ?[]const u8 {
+    if (ad.builtin) |k| return packageRoot(a, k, real_bin);
+    return std.fs.path.dirname(real_bin);
+}
+
+test "adapterFor: configured tables become adapters; built-ins keep their parsers" {
+    const c: config.AgentAdapter = .{ .name = "aider", .command = "/opt/aider", .args = &.{"{prompt}"}, .protocol = "text", .result = "exit-code" };
+    const ad = fromConfig(&c);
+    try std.testing.expectEqual(agents.Protocol.text, ad.protocol);
+    try std.testing.expectEqual(agents.ResultFrom.exit_code, ad.result);
+    try std.testing.expect(ad.builtin == null);
+    const b = agents.adapter.builtinAdapter(.codex);
+    try std.testing.expectEqual(agents.Protocol.codex_jsonl, b.protocol);
+    try std.testing.expectEqualStrings("codex", b.name);
+}
