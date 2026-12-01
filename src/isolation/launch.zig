@@ -455,10 +455,17 @@ fn makeMountpoint(p: *const Plan, rfd: fd_t, dst: Z, file: bool) void {
     sys.close(cur);
 }
 
-/// Bind every pinned Rootfs.binds entry at its mountpoint, then remount it
-/// nosuid,nodev (+ro unless writable), keeping the flags the kernel locks
-/// on a mount copied into a user namespace (noexec, atime, ro). The target
-/// is always reached through an fd opened beneath the rootfs (cwd).
+/// Bind every pinned Rootfs.binds entry at its mountpoint, recursively, then
+/// make the whole bound tree nosuid,nodev (+ro unless writable).
+///
+/// Recursive because a host dir may carry submounts: systemd's
+/// ProtectKernelModules=yes mounts over /usr/lib/modules in the daemon's
+/// namespace, and a non-recursive bind of a tree with a locked child is
+/// EINVAL in a user namespace (it would reveal what the child covers). The
+/// flags go on with mount_setattr(AT_RECURSIVE), which only sets
+/// attributes: flags the kernel locks on a copied mount (noexec, atime, ro)
+/// are kept, and every submount ends up read-only too. The target is always
+/// reached through an fd opened beneath the rootfs (cwd).
 fn bindAll(p: *const Plan) void {
     var sb: [160]u8 = undefined;
     if (p.bind_pins.len == 0) return;
@@ -471,22 +478,12 @@ fn bindAll(p: *const Plan) void {
         var tbuf: [32]u8 = undefined;
         const src = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{b.pin.fd}) catch unreachable;
         const tgt = std.fmt.bufPrintZ(&tbuf, "/proc/self/fd/{d}", .{tfd}) catch unreachable;
-        check(p, linux.mount(src, tgt, null, linux.MS.BIND, 0), std.fmt.bufPrint(&sb, "bind {s} at /{s}", .{ b.pin.path, b.dst }) catch "bind");
+        check(p, linux.mount(src, tgt, null, linux.MS.BIND | linux.MS.REC, 0), std.fmt.bufPrint(&sb, "bind {s} at /{s}", .{ b.pin.path, b.dst }) catch "bind");
         sys.close(tfd);
-        // Re-opened: now the new mount's rfd.
+        // Re-opened: now the new mount's root.
         const mfd = openBeneath(p, rfd, b.dst, !b.file);
         defer sys.close(mfd);
-        const mnt = std.fmt.bufPrintZ(&tbuf, "/proc/self/fd/{d}", .{mfd}) catch unreachable;
-        var flags: u32 = linux.MS.BIND | linux.MS.REMOUNT | linux.MS.NOSUID | linux.MS.NODEV;
-        if (!b.writable) flags |= linux.MS.RDONLY;
-        if (sys.mountFlags(mnt)) |st| {
-            if (st & 1 != 0) flags |= linux.MS.RDONLY; // ST_RDONLY
-            if (st & 8 != 0) flags |= linux.MS.NOEXEC; // ST_NOEXEC
-            if (st & 1024 != 0) flags |= linux.MS.NOATIME;
-            if (st & 2048 != 0) flags |= linux.MS.NODIRATIME;
-            if (st & 4096 != 0) flags |= linux.MS.RELATIME;
-        }
-        check(p, linux.mount(null, mnt, null, flags, 0), std.fmt.bufPrint(&sb, "remount bind /{s} (nosuid,nodev{s})", .{ b.dst, if (b.writable) "" else ",ro" }) catch "remount bind");
+        check(p, sys.mountSetattrRec(mfd, !b.writable), std.fmt.bufPrint(&sb, "set bind /{s} nosuid,nodev{s} (recursive)", .{ b.dst, if (b.writable) "" else ",ro" }) catch "mount_setattr bind");
     }
 }
 

@@ -259,6 +259,10 @@ fn agentChecks(arena: std.mem.Allocator, l: *std.ArrayList(Check), ag: agents.Ho
         try missing.appendSlice(arena, "CA certificates, ");
         try pkgs.appendSlice(arena, " ca-certificates");
     }
+    if (ag.bash == null) {
+        try missing.appendSlice(arena, "bash, ");
+        try pkgs.appendSlice(arena, " bash");
+    }
     if (!busybox_ok) {
         try missing.appendSlice(arena, "static busybox, ");
         try pkgs.appendSlice(arena, " busybox-static");
@@ -327,11 +331,95 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     }
     p.agent = try agents.find(arena, ctx.io, lookup);
     var r = try buildReport(arena, p);
+    // The claude/codex lines say what the daemon will run, not this shell.
+    r.checks = try daemonCliChecks(arena, r.checks, p.agent.?, try daemonView(arena, ctx.io, ctx.env, lookup));
     r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
     r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
     r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
+}
+
+/// How the daemon will resolve the agent CLIs (turn.resolveBin): the
+/// configured `[agents]` path, else its own PATH, never a HOME dir.
+pub const DaemonView = struct {
+    claude: ?agents.Tool = null,
+    codex: ?agents.Tool = null,
+    claude_configured: []const u8 = "",
+    codex_configured: []const u8 = "",
+    /// Which PATH was searched, for the message.
+    source: []const u8,
+};
+
+/// systemd's PATH for a system service (what the shipped unit gets).
+pub const systemd_service_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The running daemon's PATH (its pid file next to the socket, then
+/// /proc/<pid>/environ); else, as root, systemd's service PATH; else this
+/// shell's PATH (a rootless daemon started from a shell inherits it).
+fn daemonView(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, shell: agents.Lookup) !DaemonView {
+    var path: []const u8 = shell.path_env;
+    var source: []const u8 = "this shell's PATH (no daemon is running; a rootless daemon uses the PATH it was started with)";
+    if (std.os.linux.geteuid() == 0) {
+        path = systemd_service_path;
+        source = "systemd's PATH for the service (no daemon is running)";
+    }
+    const socks = client.socketCandidates(arena, env) catch &.{};
+    for (socks) |s| {
+        const dir = std.fs.path.dirname(s) orelse continue;
+        const pid_text = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ dir, "pelican.pid" }), arena, .limited(64)) catch continue;
+        const pid = std.fmt.parseInt(u32, std.mem.trim(u8, pid_text, " \n"), 10) catch continue;
+        const environ = std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(arena, "/proc/{d}/environ", .{pid}), arena, .limited(256 * 1024)) catch continue;
+        // turn.searchPath's default when the daemon has no PATH.
+        path = "/usr/local/bin:/usr/bin:/bin";
+        var it = std.mem.splitScalar(u8, environ, 0);
+        while (it.next()) |kv| if (std.mem.startsWith(u8, kv, "PATH=")) {
+            path = kv[5..];
+        };
+        source = try std.fmt.allocPrint(arena, "the running daemon's PATH (pid {d})", .{pid});
+        break;
+    }
+    const l: agents.Lookup = .{ .path_env = path, .claude_path = shell.claude_path, .codex_path = shell.codex_path, .privileged = shell.privileged };
+    return .{
+        .claude = try agents.findClaude(arena, io, l),
+        .codex = try agents.findCodex(arena, io, l),
+        .claude_configured = shell.claude_path,
+        .codex_configured = shell.codex_path,
+        .source = source,
+    };
+}
+
+/// Replace the claude/codex lines (found from this shell) with what the
+/// daemon will run; a CLI only this shell finds is a warning with the
+/// `[agents]` line that fixes it.
+pub fn daemonCliChecks(arena: std.mem.Allocator, checks: []const Check, shell: agents.Host, v: DaemonView) ![]const Check {
+    const f = std.fmt.allocPrint;
+    var l: std.ArrayList(Check) = .empty;
+    for (checks) |c| {
+        const is_claude = std.mem.eql(u8, c.name, "claude");
+        if (!is_claude and !std.mem.eql(u8, c.name, "codex")) {
+            try l.append(arena, c);
+            continue;
+        }
+        const d = if (is_claude) v.claude else v.codex;
+        const s = if (is_claude) shell.claude else shell.codex;
+        const conf = if (is_claude) v.claude_configured else v.codex_configured;
+        const name = c.name;
+        if (conf.len > 0) {
+            try l.append(arena, if (d) |t|
+                .{ .name = name, .status = .ok, .detail = try f(arena, "{s} ({s}), set by agents.{s}", .{ t.version orelse "version unknown", t.real, name }) }
+            else
+                .{ .name = name, .status = .warn, .detail = try f(arena, "agents.{s} = \"{s}\" is not an executable file the daemon can use (as root: owned by root); turns with this agent fail", .{ name, conf }), .hint = try f(arena, "point agents.{s} in pelican.toml at the installed binary", .{name}) });
+        } else if (d) |t| {
+            try l.append(arena, .{ .name = name, .status = .ok, .detail = try f(arena, "{s} ({s}), as the daemon finds it on {s}", .{ t.version orelse "version unknown", t.real, v.source }) });
+        } else if (s) |t| {
+            // claude: the stable link (not the versioned file an update
+            // replaces); codex: the native binary behind the npm wrapper.
+            const pin = if (is_claude) t.path else t.real;
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "found at {s} from this shell, but the daemon will not find it on {s}; turns with this agent fail", .{ t.path, v.source }), .hint = try f(arena, "set agents.{s} = \"{s}\" in pelican.toml, then restart the daemon", .{ name, pin }) });
+        } else try l.append(arena, c);
+    }
+    return l.items;
 }
 
 /// security.network from the config file the daemon would read; null when
@@ -667,4 +755,35 @@ test "report: root run dir 0755/0750 is usable; a group/other write bit is not; 
     rl.uid = 1000;
     rl.run_dir_mode = 0o755;
     try testing.expect(!(try buildReport(ar, rl)).usable);
+}
+
+test "jf2-agentpath: claude/codex lines say what the daemon will run, not this shell" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const shell: agents.Host = .{
+        .claude = .{ .path = "/root/.local/bin/claude", .real = "/root/.local/share/claude/versions/2.1.332", .version = "2.1.332" },
+        .codex = .{ .path = "/usr/local/bin/codex", .real = "/usr/local/bin/codex" },
+    };
+    const checks = [_]Check{
+        .{ .name = "claude", .status = .ok, .detail = "shell" },
+        .{ .name = "codex", .status = .ok, .detail = "shell" },
+        .{ .name = "other", .status = .ok, .detail = "kept" },
+    };
+    // The daemon's PATH (systemd's) has codex but not ~/.local/bin/claude.
+    const v: DaemonView = .{ .codex = shell.codex, .source = "systemd's PATH for the service (no daemon is running)" };
+    const out = try daemonCliChecks(a, &checks, shell, v);
+    try testing.expectEqual(@as(usize, 3), out.len);
+    try testing.expectEqual(Status.warn, out[0].status);
+    try testing.expect(std.mem.indexOf(u8, out[0].detail, "found at /root/.local/bin/claude from this shell, but the daemon will not find it on systemd's PATH") != null);
+    try testing.expectEqualStrings("set agents.claude = \"/root/.local/bin/claude\" in pelican.toml, then restart the daemon", out[0].hint.?);
+    try testing.expectEqual(Status.ok, out[1].status);
+    try testing.expect(std.mem.indexOf(u8, out[1].detail, "as the daemon finds it on systemd's PATH") != null);
+    try testing.expectEqualStrings("kept", out[2].detail);
+    // Configured: that path only, named as such.
+    const vc: DaemonView = .{ .claude = shell.claude, .claude_configured = "/root/.local/bin/claude", .codex_configured = "/nope", .source = "x" };
+    const oc = try daemonCliChecks(a, &checks, shell, vc);
+    try testing.expect(std.mem.indexOf(u8, oc[0].detail, "set by agents.claude") != null);
+    try testing.expectEqual(Status.warn, oc[1].status);
+    try testing.expect(std.mem.indexOf(u8, oc[1].detail, "agents.codex = \"/nope\" is not an executable file") != null);
 }

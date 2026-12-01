@@ -87,9 +87,12 @@ pub const full_bin_dir = "opt/pelican/agents";
 pub const full_home = "home/agent";
 const no_core = [_]isolation.Rlimit{.{ .resource = .CORE, .soft = 0, .hard = 0 }};
 /// Every turn's env besides the adapter's (a2-image `builder.agent_env`).
+/// SHELL: claude runs its Bash tool only through a bash or zsh it finds
+/// via $SHELL or in /bin, /usr/bin (else "No suitable shell found").
 pub const agent_env = [_][]const u8{
     "LANG=C.UTF-8",
     "LC_ALL=C.UTF-8",
+    "SHELL=/bin/bash",
     "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
     "SSL_CERT_DIR=/etc/ssl/certs",
     "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",

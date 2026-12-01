@@ -222,6 +222,15 @@ pub fn defaultImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) 
     return null;
 }
 
+/// Image for an agent instance (`spawn --agent`) when the caller names
+/// none: `agent` if built, else `host` (both carry bash, git and the glibc
+/// the CLIs need). Never `minimal`: a turn cannot run there.
+pub fn defaultAgentImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) ?[]const u8 {
+    if (store.exists(io, arena, data_dir, "agent")) return "agent";
+    if (store.exists(io, arena, data_dir, "host")) return "host";
+    return null;
+}
+
 /// `Users` backed by the instance registry. A stub registry
 /// (NotImplemented) counts as no users.
 pub fn registryUsers(reg: *instance.Registry) Users {

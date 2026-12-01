@@ -95,16 +95,22 @@ CLI once, headless, resuming its own session (see
 and the API key files).
 
 ```sh
-pelican image create host                      # full rung: host userland (glibc, bash, git)
+pelican image create agent                     # once: busybox + bash + git + CA certs; claude/codex are bound in per turn
+pelican doctor                                 # claude/codex: what the daemon will run (set [agents] paths if it cannot find them)
 pelican spawn helper --agent claude            # or: --agent codex --model gpt-5.1-codex
 pelican turn helper "list the files and write a short README"
 pelican turn helper "now add a build section"  # resumes the same session
-pelican hibernate helper                       # the session survives on disk
+pelican hibernate helper                       # the session survives on disk; resume before the next turn
 ```
 
-The reply streams to stdout, tool calls to stderr; `--json` prints every
-`helper.agent.*` event. `pelican await 'helper.agent.*'` watches turns from
-elsewhere.
+`spawn --agent` uses the `agent` image (else `host`) unless you pass
+`--image`. Codex needs a model it knows to offer its shell tool: pass
+`--model` (e.g. `gpt-5.1-codex`); without one the instance uses codex's
+own default. The reply streams to stdout, tool calls to stderr; `--json`
+prints every `helper.agent.*` event. `pelican await 'helper.agent.*'`
+watches turns from elsewhere. A daemon restart leaves agent instances as
+they were (they run no process between turns); only `pelican hibernate`
+makes the next turn ask for a `resume`.
 
 ## Docs
 

@@ -1222,6 +1222,11 @@ pub const Modules = struct {
         for (ids) |id| {
             const meta = self.st.get(id) catch continue;
             if (self.adopted.contains(id)) continue;
+            // An agent instance (no program; `turn` runs the CLI) holds no
+            // process between turns, so a restart takes nothing from it: it
+            // keeps its state and the next turn just runs. Only a user's
+            // `hibernate` leaves it evicted (then `turn` asks for a resume).
+            if (meta.state != .evicted and self.specs.get(id) == null and turn_mod.readMeta(self, ar.allocator(), id) != null) continue;
             switch (meta.state) {
                 .active, .idle, .awaiting => _ = self.st.evict(id, null) catch |e|
                     self.say("restart: evict {s}: {s}", .{ id, @errorName(e) }),
@@ -2278,8 +2283,11 @@ pub const Modules = struct {
             ref = images.acquireRef(a, self.io, self.paths.data_dir, spec.image) catch
                 return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "image '{s}' not found; `pelican image ls` lists built images", .{spec.image}) catch "image not found");
         } else if ((spec.argv.len > 0 or spec.agent != null) and self.rung == .full) {
-            const img = self.imageFor(a, "");
-            if (img.len == 0) return be.fail(R, protocol.code.not_found, "no image built; run `pelican image create minimal` first");
+            const img = if (spec.agent != null) images.defaultAgentImage(a, self.io, self.paths.data_dir) orelse "" else self.imageFor(a, "");
+            if (img.len == 0) return be.fail(R, protocol.code.not_found, if (spec.agent != null)
+                "no agent image built; run `pelican image create agent` first (or pass --image)"
+            else
+                "no image built; run `pelican image create minimal` first");
             ref = images.acquireRef(a, self.io, self.paths.data_dir, img) catch
                 return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "image '{s}' not found; `pelican image ls` lists built images", .{img}) catch "image not found");
             @memcpy(meta.image[0..img.len], img);
@@ -5051,6 +5059,28 @@ test "i2: launch spec and owner persist across a restart; running instances not 
     try std.testing.expect(decodeSpec(a, "{\"pelican_launch\":1,\"argv\":[\"x\"],\"cwd\":\"rel\"}") == null);
     // The record carries the host identity the instance runs as.
     try std.testing.expectEqual(HostIds{ .uid = linux.geteuid(), .gid = linux.getegid() }, m.host_ids.get("job").?);
+}
+
+test "jf2-agentpath: a restart keeps agent instances as they were; only a user hibernate leaves one evicted" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    const paths = m.paths;
+    const root = std.fs.path.dirname(paths.data_dir).?;
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
+    const b = m.backend();
+    for ([_][]const u8{ "fresh", "used", "slept" }) |n|
+        try std.testing.expect(b.spawn(a, .{ .name = n, .agent = .{ .kind = "claude" } }) == .ok);
+    try std.testing.expect(b.lifecycle(a, "used", .@"resume") == .ok);
+    try std.testing.expect(b.lifecycle(a, "slept", .hibernate) == .ok);
+    try std.testing.expectEqual(instance.State.active, (try m.st.get("used")).state);
+    m.deinit();
+    m = try Modules.init(std.testing.allocator, std.testing.io, paths, .rootless, null, .{ .probe_rung = false, .use_cgroup = false });
+    defer m.deinit();
+    try std.testing.expectEqual(instance.State.created, (try m.st.get("fresh")).state);
+    try std.testing.expectEqual(instance.State.active, (try m.st.get("used")).state);
+    try std.testing.expectEqual(instance.State.evicted, (try m.st.get("slept")).state);
 }
 
 test "instance dirs are given to the sandbox user by inode beneath the data dir; a symlink is refused" {

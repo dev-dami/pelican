@@ -241,6 +241,21 @@ pub fn fsMagic(fd: fd_t) ?u64 {
     return std.mem.readInt(u64, buf[0..8], @import("builtin").cpu.arch.endian()) & 0xffff_ffff;
 }
 
+/// struct mount_attr (linux/mount.h, MOUNT_ATTR_SIZE_VER0).
+const MountAttr = extern struct { attr_set: u64, attr_clr: u64, propagation: u64, userns_fd: u64 };
+
+/// mount_setattr(fd, "", AT_EMPTY_PATH | AT_RECURSIVE) setting nosuid,nodev
+/// (+ro) on the mount `fd` is the root of and on every mount below it. It
+/// only sets, never clears, so a flag the kernel locks on a copied mount
+/// stays. Raw: std's wrapper passes three of the syscall's five arguments.
+pub fn mountSetattrRec(fd: fd_t, ro: bool) usize {
+    var set: u64 = 0x2 | 0x4; // MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV
+    if (ro) set |= 0x1; // MOUNT_ATTR_RDONLY
+    var attr: MountAttr = .{ .attr_set = set, .attr_clr = 0, .propagation = 0, .userns_fd = 0 };
+    const at_recursive: u32 = 0x8000;
+    return linux.syscall5(.mount_setattr, @bitCast(@as(isize, fd)), @intFromPtr(@as([*:0]const u8, "")), linux.AT.EMPTY_PATH | at_recursive, @intFromPtr(&attr), @sizeOf(MountAttr));
+}
+
 /// statfs f_flags (ST_*) of the mount `path` is on; null on error.
 pub fn mountFlags(path: [*:0]const u8) ?u64 {
     // x86_64/aarch64 struct statfs: ten 8-byte fields, then f_flags.

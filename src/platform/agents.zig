@@ -41,6 +41,9 @@ pub const Host = struct {
     certs: ?Tool = null,
     ssh: ?Tool = null,
     rg: ?Tool = null,
+    /// The agent CLIs' shell: claude refuses to run a Bash tool call
+    /// without a bash or zsh, and codex runs its commands through bash.
+    bash: ?Tool = null,
     claude: ?Tool = null,
     /// The native codex binary (behind the npm wrapper when there is one).
     codex: ?Tool = null,
@@ -109,6 +112,7 @@ pub fn find(arena: std.mem.Allocator, io: Io, l: Lookup) error{OutOfMemory}!Host
     };
     h.ssh = try which(arena, io, l, "ssh", false);
     h.rg = try which(arena, io, l, "rg", false);
+    h.bash = try which(arena, io, l, "bash", false);
     h.claude = try findClaude(arena, io, l);
     h.codex = try findCodex(arena, io, l);
     return h;
