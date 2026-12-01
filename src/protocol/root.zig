@@ -10,6 +10,7 @@
 //!   chunk     {"v":1,"id":7,"chunk":{"stream":"stdout","data":"<base64>"}}
 //! Events and chunks are streamed before the final response of request `id`.
 const std = @import("std");
+pub const metrics = @import("metrics.zig");
 
 /// Bump on any incompatible change. Peers reject other versions.
 pub const version: u32 = 1;
@@ -53,6 +54,12 @@ pub const Method = enum {
     hello,
     /// One agent turn (card a2-turn): streams `<inst>.agent.*` events.
     turn,
+    /// Compact numbers for `pelican top` / `pelican metrics` (card c4-top).
+    metrics,
+    /// Roll an instance back to one of its checkpoints (card d5-fork).
+    restore,
+    /// A new instance from a checkpoint or the current state (card d5-fork).
+    fork,
 
     pub fn wireName(m: Method) []const u8 {
         return switch (m) {
@@ -528,11 +535,19 @@ const ParamRule = struct { method: Method, key: []const u8, kind: ParamKind };
 /// await.timeout_ms must not become an indefinite wait. JSON null is
 /// absent; fields a method does not read are ignored.
 const param_rules = [_]ParamRule{
+    .{ .method = .metrics, .key = "rows", .kind = .boolean },
     .{ .method = .spawn, .key = "name", .kind = .string },
     .{ .method = .exec, .key = "name", .kind = .string },
     .{ .method = .read, .key = "name", .kind = .string },
     .{ .method = .write, .key = "name", .kind = .string },
     .{ .method = .checkpoint, .key = "name", .kind = .string },
+    .{ .method = .checkpoint, .key = "checkpoint", .kind = .string },
+    .{ .method = .checkpoint, .key = "op", .kind = .string },
+    .{ .method = .restore, .key = "name", .kind = .string },
+    .{ .method = .restore, .key = "checkpoint", .kind = .string },
+    .{ .method = .fork, .key = "name", .kind = .string },
+    .{ .method = .fork, .key = "new", .kind = .string },
+    .{ .method = .fork, .key = "checkpoint", .kind = .string },
     .{ .method = .hibernate, .key = "name", .kind = .string },
     .{ .method = .@"resume", .key = "name", .kind = .string },
     .{ .method = .destroy, .key = "name", .kind = .string },
@@ -544,6 +559,9 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "agent", .kind = .string },
     .{ .method = .spawn, .key = "model", .kind = .string },
     .{ .method = .spawn, .key = "tools", .kind = .str_array },
+    .{ .method = .spawn, .key = "mcp", .kind = .str_array },
+    .{ .method = .spawn, .key = "hooks", .kind = .string },
+    .{ .method = .spawn, .key = "settings", .kind = .string },
     .{ .method = .turn, .key = "name", .kind = .string },
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },

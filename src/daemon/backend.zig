@@ -60,6 +60,12 @@ pub const InstanceRow = struct {
     /// Isolation the launch asked for but did not get (Child.reduced), as
     /// an actionable warning; empty = none.
     warning: []const u8 = "",
+    /// How its last run ended when that is worth telling ("oom" = killed
+    /// by the kernel OOM killer; "" = nothing to say), with the wall ms
+    /// and a sentence for people.
+    last_exit: []const u8 = "",
+    last_exit_ms: i64 = 0,
+    last_exit_message: []const u8 = "",
     /// The instance has a program (spawned with `-- cmd`); false = a
     /// workspace only.
     has_program: bool = false,
@@ -88,6 +94,15 @@ pub const InstanceRow = struct {
     storage_reason: []const u8 = "",
     /// What storage did to it: frozen, evicted, refused; "" = nothing.
     storage_action: []const u8 = "",
+    /// c4-top: instance cgroup cpu.stat usage_usec (cumulative); 0 = no
+    /// cgroup or unreadable.
+    cpu_usec: u64 = 0,
+    /// c4-park: "parked" or "reclaimed" ("" = live), bytes on swap.
+    park: []const u8 = "",
+    swap_bytes: u64 = 0,
+    /// d5-fork: its checkpoints and their bytes.
+    checkpoints: u64 = 0,
+    checkpoint_bytes: u64 = 0,
 };
 
 pub const SpawnSpec = struct {
@@ -113,6 +128,11 @@ pub const AgentSpec = struct {
     model: ?[]const u8 = null,
     /// Claude `--allowedTools`; null = the adapter default.
     tools: ?[]const []const u8 = null,
+    /// d5-mcp: `--mcp <name>=<spec>` strings (agents.native.parseMcpSpec).
+    mcp: ?[]const []const u8 = null,
+    /// d5-mcp: hooks file contents (JSON) and settings fragment (JSON object).
+    hooks: ?[]const u8 = null,
+    settings: ?[]const u8 = null,
 };
 
 /// One agent turn (`turn` request).
@@ -272,6 +292,21 @@ pub const EmitResult = struct {
 
 pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
 
+/// User checkpoints (card d5-fork): `checkpoint` (create, list, rm),
+/// `restore` and `fork`.
+pub const SnapshotOp = enum { create, list, rm, restore, fork };
+
+pub const SnapshotRequest = struct {
+    op: SnapshotOp,
+    /// The instance (fork: the source).
+    name: []const u8,
+    /// The checkpoint name; null = automatic (create) / current state (fork).
+    checkpoint: ?[]const u8 = null,
+    /// fork: the new instance.
+    new_name: ?[]const u8 = null,
+    caller: Caller,
+};
+
 pub const Status = struct {
     mode: []const u8,
     rung: []const u8,
@@ -298,6 +333,9 @@ pub const Status = struct {
     /// `total` are host-wide counters.
     /// Turn admission numbers (card a2-admit); null = no agent turns.
     turns: ?Turns = null,
+    /// c4-top: measured instance storage in total and host.storage.
+    storage_used: u64 = 0,
+    storage_limit: u64 = 0,
     pub const Queued = struct { name: []const u8, reason: []const u8 };
     pub const Turns = struct {
         live: u32,
@@ -402,6 +440,9 @@ pub const Backend = struct {
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
+        /// User checkpoints, restore, fork (card d5-fork); the result
+        /// object goes back as is. null = `checkpoint` is the lifecycle op.
+        snapshot: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: SnapshotRequest) Outcome(std.json.Value) = null,
         /// A light check run between ticks (storage write watch); returns
         /// the ms until it wants to run again (clamped 10..1000 by the
         /// server). Optional: null = none.

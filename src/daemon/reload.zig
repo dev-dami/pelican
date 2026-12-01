@@ -52,6 +52,10 @@ pub const restart_keys = [_][]const u8{
     "security.sandbox_user",
     "security.uid_range",
     "security.socket_group",
+    "metrics.listen",
+    "metrics.per_instance",
+    "metrics.token_file",
+    "metrics.host_totals_for_owners",
 };
 
 /// Settings an instance takes when it is launched (security) or spawned

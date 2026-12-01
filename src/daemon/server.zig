@@ -11,6 +11,7 @@ const Loop = loop_mod.Loop;
 const isolation = @import("../isolation/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const admit = @import("../governor/root.zig").admit;
+const metrics_mod = @import("metrics.zig");
 const so_peerpidfd: u32 = 77; // SO_PEERPIDFD, Linux >= 6.5
 
 /// Every peer is identified by SO_PEERPIDFD (no pidfd = refused), so a
@@ -102,6 +103,22 @@ pub const Options = struct {
     /// no path strings). null = unknown: only admins are admitted (the
     /// namespace check still applies).
     cgroup_base: ?cgroup.Group = null,
+    /// c4-top: the `[metrics] listen` socket (non-blocking), or -1.
+    metrics_fd: i32 = -1,
+    metrics_per_instance: bool = false,
+    /// SHA-256 of `[metrics] token_file`; null = no token. Without one the
+    /// endpoint never serves instance rows, whatever per_instance says.
+    metrics_token: ?[32]u8 = null,
+    /// false: non-admin `metrics` callers get only their own instances'
+    /// totals (no host-wide numbers).
+    metrics_host_totals_for_owners: bool = true,
+    /// One collection (backend status + list) serves every request in
+    /// this window; the rendered scrape body is cached as long.
+    metrics_ttl_ms: i64 = 1000,
+    /// Scrapes answered 200 per second; more get 429.
+    metrics_scrapes_per_s: u32 = 20,
+    /// Daemon restarts on this data dir (pelican_daemon_restarts_total).
+    restarts: u64 = 0,
 };
 
 /// Buffers above this are released once empty, so idle conns stay small.
@@ -110,7 +127,41 @@ const read_chunk: usize = 64 * 1024;
 /// stopExecs: pipe reads per exec when its leader already exited.
 const max_drain_chunks: u32 = 16;
 
-const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6 };
+const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6, metrics_listen = 7, metrics_conn = 8 };
+
+/// One scrape on the `[metrics] listen` socket (c4-top): read the request
+/// head, answer once, close. Reachable by anyone who can connect, so
+/// tightly bounded.
+const MConn = struct {
+    id: u32,
+    fd: i32,
+    in: [metrics_mod.max_request]u8 = undefined,
+    in_len: usize = 0,
+    /// The response (gpa) and how much of it went out.
+    out: []u8 = &.{},
+    sent: usize = 0,
+    since_ms: i64,
+};
+/// Scrapes open at once; more are closed at accept.
+const max_mconns = 8;
+/// A slot with no request byte for this long is reclaimed when all are taken.
+const mconn_idle_ms: i64 = 250;
+/// The request head must arrive within this...
+const mconn_head_ms: i64 = 2_000;
+/// ...and the whole scrape (request in, response out) within this.
+const mconn_timeout_ms: i64 = 5_000;
+
+/// The backend side of a `metrics` answer, kept for `metrics_ttl_ms` so a
+/// scrape storm costs one collection per window (c4-top r1).
+const MCache = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Monotonic ms of the collection; 0 = empty.
+    at_ms: i64 = 0,
+    status: be.Status = undefined,
+    rows: []const be.InstanceRow = &.{},
+    owners: []const ?u32 = &.{},
+    host: protocol.metrics.Host = .{},
+};
 
 fn tagOf(kind: Kind, id: u32) u64 {
     return (@as(u64, @intFromEnum(kind)) << 32) | id;
@@ -365,6 +416,18 @@ pub const Server = struct {
     /// Re-check every queued turn's instance before the next pump (tick,
     /// lifecycle requests).
     turnq_sweep: bool = false,
+    /// c4-top: counters for `metrics` / the scrape endpoint.
+    metrics: metrics_mod.Collector,
+    mconns: std.ArrayList(*MConn) = .empty,
+    mcache: MCache,
+    /// The last rendered scrape response (gpa) and when (monotonic ms).
+    mhttp: []u8 = &.{},
+    mhttp_at: i64 = 0,
+    /// Rate limit: the current 1 s window and scrapes answered in it.
+    mrate_start: i64 = 0,
+    mrate_n: u32 = 0,
+    /// Backend collections done for metrics (tests, bench).
+    metrics_collections: u64 = 0,
     /// Position updates: when the last pass ran (monotonic ms), where the
     /// next one starts, and what the last pass sent (tests).
     turnq_update_ms: i64 = 0,
@@ -380,8 +443,12 @@ pub const Server = struct {
         errdefer l.deinit();
         try l.add(opts.listen_fd, tagOf(.listen, 0), false);
         if (opts.signal_fd >= 0) try l.add(opts.signal_fd, tagOf(.signal, 0), false);
+        if (opts.metrics_fd >= 0) try l.add(opts.metrics_fd, tagOf(.metrics_listen, 0), false);
         const now = loop_mod.nowMs();
-        var s: Server = .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms };
+        var m = metrics_mod.Collector.init(gpa);
+        m.per_instance = opts.metrics_per_instance;
+        m.restarts = opts.restarts;
+        var s: Server = .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms, .metrics = m, .mcache = .{ .arena = .init(gpa) } };
         s.loadLastResults();
         return s;
     }
@@ -419,6 +486,11 @@ pub const Server = struct {
             self.destroyExec(e);
         }
         self.reaping.deinit(self.gpa);
+        for (self.mconns.items) |m| self.freeMConn(m);
+        self.mconns.deinit(self.gpa);
+        self.metrics.deinit();
+        self.mcache.arena.deinit();
+        self.gpa.free(self.mhttp);
         self.loop.deinit();
     }
 
@@ -462,6 +534,7 @@ pub const Server = struct {
             due = @min(due, self.connDeadline(c.*));
         }
         if (self.reaping.items.len > 0) due = @min(due, now + 50);
+        for (self.mconns.items) |m| due = @min(due, m.since_ms + (if (m.out.len == 0) mconn_head_ms else mconn_timeout_ms));
         // Held emit replies: come back soon to flush the group commit.
         if (self.pending_emits.items.len > 0) due = @min(due, now + 2);
         for (self.execs.items) |e| if (e.turn != null and !e.timed_out) {
@@ -478,6 +551,7 @@ pub const Server = struct {
         self.expireTurns(loop_mod.nowMs());
         self.expireBodies(loop_mod.nowMs());
         self.expireConns(loop_mod.nowMs());
+        self.expireMConns(loop_mod.nowMs());
         self.retryReap();
         if (loop_mod.nowMs() >= self.next_tick) {
             self.next_tick = loop_mod.nowMs() + self.opts.tick_ms;
@@ -516,6 +590,11 @@ pub const Server = struct {
         switch (kind) {
             .listen => self.acceptAll(),
             .signal => self.onSignal(),
+            .metrics_listen => self.acceptMetrics(),
+            .metrics_conn => for (self.mconns.items, 0..) |m, i| if (m.id == id) {
+                self.onMConn(i, r);
+                break;
+            },
             .conn => {
                 const c0 = self.conns.get(id) orelse return;
                 if (r.writable) self.flush(c0);
@@ -719,6 +798,256 @@ pub const Server = struct {
         }
         _ = self.conns.remove(c.id);
         self.freeConn(c);
+    }
+
+    // ---- metrics (card c4-top) ----
+
+    /// The backend side of a snapshot: fresh within metrics_ttl_ms, else
+    /// collected once more (status, list, owners, /proc host readings).
+    fn metricsCollect(self: *Server) !*const MCache {
+        const now = loop_mod.nowMs();
+        const c = &self.mcache;
+        if (c.at_ms != 0 and now - c.at_ms < self.opts.metrics_ttl_ms) return c;
+        c.at_ms = 0;
+        _ = c.arena.reset(.retain_capacity);
+        const a = c.arena.allocator();
+        // Kept past this call: only numbers and strings copied into the
+        // cache arena (a backend may answer with slices of its own state,
+        // which can change or go away before the window ends).
+        const st = switch (self.backend.status(a)) {
+            .ok => |x| x,
+            .fail => return error.StatusUnavailable,
+        };
+        c.status = .{ .mode = "", .rung = "", .budget = st.budget, .used = st.used, .active = st.active, .total = st.total, .storage_used = st.storage_used, .storage_limit = st.storage_limit };
+        if (st.turns) |t| {
+            var tc = t;
+            tc.binding = "";
+            c.status.turns = tc;
+        }
+        const listed = switch (self.backend.list(a)) {
+            .ok => |x| x,
+            .fail => return error.ListUnavailable,
+        };
+        const rows = try a.alloc(be.InstanceRow, listed.len);
+        for (listed, rows) |r, *d| d.* = .{
+            .name = try a.dupe(u8, r.name),
+            .state = try a.dupe(u8, r.state),
+            .agent = try a.dupe(u8, r.agent),
+            .storage_action = try a.dupe(u8, r.storage_action),
+            .memory_current = r.memory_current,
+            .memory_max = r.memory_max,
+            .cpu_usec = r.cpu_usec,
+            .storage_used = r.storage_used,
+            .storage_max = r.storage_max,
+            .agent_input_tokens = r.agent_input_tokens,
+            .agent_output_tokens = r.agent_output_tokens,
+            .agent_requests = r.agent_requests,
+            .agent_day_tokens = r.agent_day_tokens,
+            .last_active_ms = r.last_active_ms,
+        };
+        c.rows = rows;
+        const owners = try a.alloc(?u32, c.rows.len);
+        for (c.rows, 0..) |r, i| owners[i] = self.backend.owner(r.name);
+        c.owners = owners;
+        c.host = metrics_mod.readHost();
+        c.at_ms = now;
+        self.metrics_collections += 1;
+        return c;
+    }
+
+    /// Who a snapshot is for: a unix-socket peer, or the scrape endpoint
+    /// (`authorized` = it presented the token).
+    const Viewer = union(enum) { conn: *const Conn, http: struct { authorized: bool } };
+
+    /// The `metrics` answer: host-wide numbers count every instance (unless
+    /// host_totals_for_owners = false and the peer is no admin); rows only
+    /// those the viewer may touch. The scrape endpoint gets rows only with
+    /// per_instance AND a configured token it presented.
+    fn metricsSnapshot(self: *Server, a: std.mem.Allocator, viewer: Viewer, want_rows: bool) !protocol.metrics.Snapshot {
+        const c = try self.metricsCollect();
+        const visible = try a.alloc(bool, c.rows.len);
+        var with_rows = want_rows;
+        var scoped = false;
+        switch (viewer) {
+            .conn => |v| {
+                const admin = self.isAdmin(v);
+                for (c.owners, 0..) |o, i| visible[i] = admin or (o != null and o.? == v.uid);
+                scoped = !admin and !self.opts.metrics_host_totals_for_owners;
+            },
+            .http => |h| {
+                const rows_ok = h.authorized and self.opts.metrics_token != null and self.opts.metrics_per_instance;
+                @memset(visible, rows_ok);
+                with_rows = with_rows and rows_ok;
+            },
+        }
+        var live: std.ArrayList([]const u8) = .empty;
+        for (self.execs.items) |e| if (e.turn != null) try live.append(a, e.turn_name);
+        const now = loop_mod.nowMs();
+        const qs = try a.alloc(metrics_mod.Collector.Queued, self.turnq.count());
+        for (self.turnq.items.items, 0..) |q, i| qs[i] = .{ .name = q.payload.name, .age_ms = @intCast(@max(0, now - q.payload.since_ms)) };
+        return self.metrics.build(a, .{
+            .status = c.status,
+            .rows = c.rows,
+            .owners = c.owners,
+            .visible = visible,
+            .with_rows = with_rows,
+            .scoped = scoped,
+            .live = live.items,
+            .queued = qs,
+            .host = c.host,
+            .now_wall_ms = loop_mod.wallMs(),
+            .uptime_ms = @intCast(@max(0, now - self.started_ms)),
+        });
+    }
+
+    /// The 200 response for an accepted scrape: cached for metrics_ttl_ms
+    /// (every scraper in the window shares one render).
+    fn scrapeResponse(self: *Server, authorized: bool) ?[]const u8 {
+        const now = loop_mod.nowMs();
+        if (self.mhttp.len > 0 and now - self.mhttp_at < self.opts.metrics_ttl_ms) return self.mhttp;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const snap = self.metricsSnapshot(a, .{ .http = .{ .authorized = authorized } }, true) catch |e| {
+            self.log("metrics scrape: {s}", .{@errorName(e)});
+            return null;
+        };
+        var body: std.Io.Writer.Allocating = .init(a);
+        const per_instance = snap.rows.len > 0 or (authorized and self.opts.metrics_per_instance and self.opts.metrics_token != null);
+        protocol.metrics.writePrometheus(&body.writer, &snap, per_instance) catch return null;
+        const full = metrics_mod.httpResponse(a, "200 OK", "", body.written()) catch return null;
+        const kept = self.gpa.dupe(u8, full) catch return null;
+        self.gpa.free(self.mhttp);
+        self.mhttp = kept;
+        self.mhttp_at = now;
+        return kept;
+    }
+
+    /// Drop the cached collection and scrape body (state changed).
+    fn metricsDirty(self: *Server) void {
+        self.mcache.at_ms = 0;
+        self.mhttp_at = 0;
+    }
+
+    /// Count one answered scrape; false = over metrics_scrapes_per_s.
+    fn scrapeAllowed(self: *Server) bool {
+        const now = loop_mod.nowMs();
+        if (now - self.mrate_start >= 1000) {
+            self.mrate_start = now;
+            self.mrate_n = 0;
+        }
+        if (self.mrate_n >= self.opts.metrics_scrapes_per_s) return false;
+        self.mrate_n += 1;
+        return true;
+    }
+
+    fn acceptMetrics(self: *Server) void {
+        var n: usize = 0;
+        while (n < 16) : (n += 1) {
+            const r = linux.accept4(self.opts.metrics_fd, null, null, linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC);
+            switch (linux.errno(r)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return,
+            }
+            const fd: i32 = @intCast(r);
+            // Full: reclaim the oldest slot still waiting for its request
+            // head past mconn_idle_ms (an idle or slow client; a fresh one
+            // is about to send it) before refusing a new one.
+            if (self.mconns.items.len >= max_mconns) {
+                var oldest: ?usize = null;
+                const now_ms = loop_mod.nowMs();
+                for (self.mconns.items, 0..) |m, i| if (m.out.len == 0 and m.in_len == 0 and now_ms - m.since_ms >= mconn_idle_ms) {
+                    if (oldest == null or m.since_ms < self.mconns.items[oldest.?].since_ms) oldest = i;
+                };
+                if (oldest) |i| self.dropMConn(i);
+            }
+            if (self.mconns.items.len >= max_mconns) {
+                const busy = "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                _ = linux.sendto(fd, busy, busy.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+                _ = linux.close(fd);
+                continue;
+            }
+            const m = self.gpa.create(MConn) catch {
+                _ = linux.close(fd);
+                continue;
+            };
+            m.* = .{ .id = self.newId(), .fd = fd, .since_ms = loop_mod.nowMs() };
+            self.loop.add(fd, tagOf(.metrics_conn, m.id), false) catch {
+                _ = linux.close(fd);
+                self.gpa.destroy(m);
+                continue;
+            };
+            self.mconns.append(self.gpa, m) catch {
+                self.freeMConn(m);
+                continue;
+            };
+        }
+    }
+
+    fn freeMConn(self: *Server, m: *MConn) void {
+        self.loop.remove(m.fd);
+        _ = linux.close(m.fd);
+        self.gpa.free(m.out);
+        self.gpa.destroy(m);
+    }
+
+    fn dropMConn(self: *Server, i: usize) void {
+        self.freeMConn(self.mconns.swapRemove(i));
+    }
+
+    fn onMConn(self: *Server, i: usize, r: loop_mod.Ready) void {
+        const m = self.mconns.items[i];
+        if (m.out.len == 0) {
+            if (!r.readable and r.hangup) return self.dropMConn(i);
+            const k = linux.read(m.fd, m.in[m.in_len..].ptr, m.in.len - m.in_len);
+            switch (linux.errno(k)) {
+                .SUCCESS => {},
+                .AGAIN, .INTR => return,
+                else => return self.dropMConn(i),
+            }
+            if (k == 0) return self.dropMConn(i);
+            m.in_len += k;
+            const req = metrics_mod.parseHttp(m.in[0..m.in_len]);
+            var ar = std.heap.ArenaAllocator.init(self.gpa);
+            defer ar.deinit();
+            const a = ar.allocator();
+            const resp: []const u8 = switch (req) {
+                .partial => return,
+                .reject => |why| metrics_mod.httpResponse(a, why, "", "") catch return self.dropMConn(i),
+                .metrics => |q| blk: {
+                    const authorized = if (self.opts.metrics_token) |t| (q.auth != null and metrics_mod.tokenMatches(t, q.auth.?)) else false;
+                    if (self.opts.metrics_token != null and !authorized)
+                        break :blk metrics_mod.httpResponse(a, "401 Unauthorized", "WWW-Authenticate: Bearer realm=\"pelican\"\r\n", "") catch return self.dropMConn(i);
+                    if (!self.scrapeAllowed())
+                        break :blk metrics_mod.httpResponse(a, "429 Too Many Requests", "Retry-After: 1\r\n", "") catch return self.dropMConn(i);
+                    const full = self.scrapeResponse(authorized) orelse
+                        break :blk metrics_mod.httpResponse(a, "500 Internal Server Error", "", "") catch return self.dropMConn(i);
+                    break :blk if (q.head) full[0 .. std.mem.indexOf(u8, full, "\r\n\r\n").? + 4] else full;
+                },
+            };
+            m.out = self.gpa.dupe(u8, resp) catch return self.dropMConn(i);
+            self.loop.modifyEx(m.fd, tagOf(.metrics_conn, m.id), false, true) catch return self.dropMConn(i);
+        }
+        while (m.sent < m.out.len) {
+            const k = linux.sendto(m.fd, m.out[m.sent..].ptr, m.out.len - m.sent, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
+            switch (linux.errno(k)) {
+                .SUCCESS => m.sent += k,
+                .AGAIN => return,
+                .INTR => continue,
+                else => return self.dropMConn(i),
+            }
+        }
+        self.dropMConn(i);
+    }
+
+    fn expireMConns(self: *Server, now: i64) void {
+        var i: usize = 0;
+        while (i < self.mconns.items.len) {
+            const m = self.mconns.items[i];
+            const limit = if (m.out.len == 0) mconn_head_ms else mconn_timeout_ms;
+            if (now - m.since_ms >= limit) self.dropMConn(i) else i += 1;
+        }
     }
 
     fn reapClosed(self: *Server) void {
@@ -1061,6 +1390,38 @@ pub const Server = struct {
         return .{ .waiters = w, .execs = e };
     }
 
+    /// `checkpoint` (create/list/rm), `restore`, `fork` (card d5-fork).
+    /// The owner check on `name` is done; a fork's new instance belongs to
+    /// the caller.
+    fn serveSnapshot(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request, name: []const u8) error{OutOfMemory}!void {
+        const p = req.params;
+        const f = self.backend.vt.snapshot orelse return self.sendError(c, req.id, protocol.code.not_implemented, "checkpoints are not supported by this backend");
+        const op: be.SnapshotOp = switch (req.method) {
+            .restore => .restore,
+            .fork => .fork,
+            else => blk: {
+                const s = protocol.getStr(p, "op") orelse break :blk .create;
+                if (std.mem.eql(u8, s, "create")) break :blk .create;
+                if (std.mem.eql(u8, s, "list")) break :blk .list;
+                if (std.mem.eql(u8, s, "rm")) break :blk .rm;
+                return self.sendError(c, req.id, protocol.code.bad_params, "params.op must be create, list or rm");
+            },
+        };
+        const ck = protocol.getStr(p, "checkpoint");
+        if ((op == .restore or op == .rm) and ck == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.checkpoint (checkpoint name) is required");
+        const new_name = protocol.getStr(p, "new");
+        if (op == .fork and new_name == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.new (the new instance's name) is required");
+        // Restore stops the instance: its queued turns are dropped.
+        defer if (op == .restore and self.turnq.count() > 0) {
+            self.turnq_sweep = true;
+            self.turnq_dirty = true;
+        };
+        switch (f(self.backend.ptr, a, .{ .op = op, .name = name, .checkpoint = ck, .new_name = new_name, .caller = .{ .uid = c.uid, .gid = c.gid } })) {
+            .fail => |e| self.sendFail(c, req.id, e),
+            .ok => |v| self.sendResult(c, req.id, v),
+        }
+    }
+
     fn requireName(self: *Server, c: *Conn, req: protocol.Request) ?[]const u8 {
         const n = protocol.getStr(req.params, "name") orelse {
             self.sendError(c, req.id, protocol.code.bad_params, "params.name (instance name) is required");
@@ -1074,6 +1435,13 @@ pub const Server = struct {
         // A typed field present with the wrong type is an error, never a
         // default (a string timeout_ms would otherwise wait forever).
         if (try protocol.checkParams(a, req.method, p)) |why| return self.sendError(c, req.id, protocol.code.bad_params, why);
+        // Anything that may change the instance set or their state: the
+        // next metrics answer collects afresh (the cache is for storms of
+        // reads, never a stale answer after one's own change).
+        switch (req.method) {
+            .hello, .ping, .status, .list, .metrics, .await, .read => {},
+            else => self.metricsDirty(),
+        }
         switch (req.method) {
             .hello => {
                 const want = protocol.getU64(p, "version") orelse protocol.version;
@@ -1169,6 +1537,11 @@ pub const Server = struct {
                     self.sendResult(c, req.id, o.value());
                 },
             },
+            .metrics => {
+                const snap = self.metricsSnapshot(a, .{ .conn = c }, protocol.getBool(p, "rows") orelse true) catch |e|
+                    return self.sendError(c, req.id, protocol.code.internal, try std.fmt.allocPrint(a, "metrics: {s}", .{@errorName(e)}));
+                self.sendResult(c, req.id, try protocol.metrics.toJson(a, &snap));
+            },
             .list => switch (self.backend.list(a)) {
                 .fail => |f| self.sendFail(c, req.id, f),
                 .ok => |rows| {
@@ -1212,6 +1585,9 @@ pub const Server = struct {
                         .kind = k,
                         .model = protocol.getStr(p, "model"),
                         .tools = try protocol.getStrArray(a, p, "tools"),
+                        .mcp = try protocol.getStrArray(a, p, "mcp"),
+                        .hooks = protocol.getStr(p, "hooks"),
+                        .settings = protocol.getStr(p, "settings"),
                     } else null,
                 };
                 switch (self.backend.spawn(a, spec)) {
@@ -1222,9 +1598,15 @@ pub const Server = struct {
                     },
                 }
             },
+            .restore, .fork => {
+                const name = self.requireName(c, req) orelse return;
+                if (!self.requireOwner(c, req.id, name)) return;
+                return self.serveSnapshot(c, a, req, name);
+            },
             .checkpoint, .hibernate, .@"resume", .destroy => {
                 const name = self.requireName(c, req) orelse return;
                 if (!self.requireOwner(c, req.id, name)) return;
+                if (req.method == .checkpoint and self.backend.vt.snapshot != null) return self.serveSnapshot(c, a, req, name);
                 const op: be.Lifecycle = switch (req.method) {
                     .checkpoint => .checkpoint,
                     .hibernate => .hibernate,
@@ -1399,7 +1781,7 @@ pub const Server = struct {
                     if (detach) return self.sendError(c, req.id, protocol.code.unsupported, "turn --detach needs turn admission, which this backend lacks");
                     switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = timeout_s })) {
                         .fail => |f| self.sendFail(c, req.id, f),
-                        .ok => |th| self.startTurn(c.id, c, req.id, name, th, .{ .uid = c.uid, .gid = c.gid }, prompt, timeout_s),
+                        .ok => |th| self.startTurn(c.id, c, req.id, name, th, .{ .uid = c.uid, .gid = c.gid }, prompt, timeout_s, 0),
                     }
                     return;
                 };
@@ -1684,7 +2066,7 @@ pub const Server = struct {
 
     /// startExec for an agent turn: the sink parses stdout; a deadline
     /// and the instance cgroup kill the whole tree on timeout.
-    fn startTurn(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, name: []const u8, th: be.TurnHandle, caller: be.Caller, prompt: []const u8, timeout_s: ?u64) void {
+    fn startTurn(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, name: []const u8, th: be.TurnHandle, caller: be.Caller, prompt: []const u8, timeout_s: ?u64, waited_ms: u64) void {
         const before = self.execs.items.len;
         self.startExecFor(conn_id, c, req_id, th.exec);
         if (self.execs.items.len == before) {
@@ -1697,6 +2079,8 @@ pub const Server = struct {
             return;
         }
         const e = self.execs.items[self.execs.items.len - 1];
+        self.metrics.turnStarted(waited_ms);
+        self.metricsDirty();
         e.turn = th.sink;
         e.kill_fd = th.kill_fd;
         e.turn_name = self.gpa.dupe(u8, name) catch &.{};
@@ -1718,7 +2102,7 @@ pub const Server = struct {
                 .fail => |f| return f,
                 .ok => |th| {
                     const before = self.execs.items.len;
-                    self.startTurn(e.conn_id, self.conns.get(e.conn_id), e.req_id, e.turn_name, th, caller, e.turn_prompt, e.turn_timeout_s);
+                    self.startTurn(e.conn_id, self.conns.get(e.conn_id), e.req_id, e.turn_name, th, caller, e.turn_prompt, e.turn_timeout_s, 0);
                     if (self.execs.items.len > before) self.execs.items[self.execs.items.len - 1].retried = true;
                     return null;
                 },
@@ -2061,7 +2445,7 @@ pub const Server = struct {
                     self.sendResult(cn, q.req_id, o.value());
                 };
                 const before = self.execs.items.len;
-                self.startTurn(q.conn_id, conn, q.req_id, q.name, th, .{ .uid = q.uid, .gid = q.gid }, q.prompt, q.timeout_s);
+                self.startTurn(q.conn_id, conn, q.req_id, q.name, th, .{ .uid = q.uid, .gid = q.gid }, q.prompt, q.timeout_s, @intCast(@max(0, loop_mod.nowMs() - q.since_ms)));
                 if (q.retried and self.execs.items.len > before) self.execs.items[self.execs.items.len - 1].retried = true;
             },
         }
@@ -2402,6 +2786,9 @@ pub const Server = struct {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         const fin = sink.finish(ar.allocator(), end);
+        const how = metrics_mod.Collector.classify(end, fin.result);
+        self.metrics.turnEnded(e.turn_name, how[1], how[0], loop_mod.wallMs());
+        self.metricsDirty();
         self.sendTurnEvents(e, conn, fin.events);
         // The stored session was lost (and cleared): the same turn once
         // more, fresh, for the same client, through the admission queue
@@ -2886,7 +3273,28 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "memory_max", r.memory_max);
     try o.int(a, "last_active_ms", r.last_active_ms);
     if (r.warning.len > 0) try o.str(a, "warning", r.warning);
+    if (r.last_exit.len > 0) {
+        try o.str(a, "last_exit", r.last_exit);
+        // A program instance's last result is how its run ended (an agent
+        // instance's is its last turn, added by the server).
+        if (r.agent.len == 0) {
+            var lr = Obj.init(a);
+            try lr.boolean(a, "ok", false);
+            try lr.str(a, "code", r.last_exit);
+            try lr.str(a, "message", r.last_exit_message);
+            try lr.int(a, "ended_ms", r.last_exit_ms);
+            try o.put(a, "last_result", lr.value());
+        }
+    }
     try o.boolean(a, "has_program", r.has_program);
+    if (r.park.len > 0) {
+        try o.str(a, "park", r.park);
+        try o.int(a, "swap_bytes", r.swap_bytes);
+    }
+    if (r.checkpoints > 0) {
+        try o.int(a, "checkpoints", r.checkpoints);
+        try o.int(a, "checkpoint_bytes", r.checkpoint_bytes);
+    }
     if (r.storage_mode.len > 0) {
         try o.int(a, "storage_used", r.storage_used);
         try o.int(a, "storage_max", r.storage_max);
@@ -2909,6 +3317,21 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
         try o.put(a, "agent_usage", u.value());
     }
     return o.value();
+}
+
+test "b3-proc: an OOM-killed program instance's row carries last_exit and last_result" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const v = try rowJson(a, .{ .name = "x", .state = "idle", .last_exit = "oom", .last_exit_ms = 7, .last_exit_message = "out of memory: killed by the kernel OOM killer (signal 9) at its memory_max 64 MiB" });
+    try std.testing.expectEqualStrings("oom", protocol.getStr(v, "last_exit").?);
+    const lr = protocol.getField(v, "last_result").?;
+    try std.testing.expectEqual(@as(?bool, false), protocol.getBool(lr, "ok"));
+    try std.testing.expectEqualStrings("oom", protocol.getStr(lr, "code").?);
+    try std.testing.expect(std.mem.startsWith(u8, protocol.getStr(lr, "message").?, "out of memory"));
+    const plain = try rowJson(a, .{ .name = "y", .state = "idle" });
+    try std.testing.expect(protocol.getField(plain, "last_exit") == null);
+    try std.testing.expect(protocol.getField(plain, "last_result") == null);
 }
 
 test "peer policy" {

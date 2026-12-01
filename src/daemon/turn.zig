@@ -25,6 +25,7 @@ const fsx = @import("fsx.zig");
 const hostexec = @import("hostexec.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
+const park_mod = @import("park.zig");
 const egress = @import("../egress/root.zig");
 const admission = @import("admission.zig");
 const storage = @import("storage.zig");
@@ -116,7 +117,16 @@ pub const Meta = struct {
     kind: []const u8,
     model: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
+    /// d5-mcp: the instance's own MCP servers, hooks object (normalized
+    /// JSON) and settings fragment (JSON), from `spawn`. Config-wide ones
+    /// ([agents.mcp.*], agents.hooks_file) are added at turn time.
+    mcp: ?[]const agents.McpServer = null,
+    hooks: ?[]const u8 = null,
+    settings: ?[]const u8 = null,
     session: ?[]const u8 = null,
+    /// d5-fork: the next turn resumes `session` as a fork (a new session
+    /// id: claude --fork-session, codex exec fork); cleared once it has one.
+    fork_session: bool = false,
     /// a2-creds: usage counted at the credential gateway, all turns of
     /// this instance (requests, input/output tokens), and the tokens of
     /// UTC day `usage_day` (days since the epoch) for max_tokens_per_day.
@@ -152,6 +162,67 @@ pub fn checkSpawn(a: std.mem.Allocator, ag: be.AgentSpec, has_argv: bool) ?[]con
         for (ts) |t| if (t.len == 0 or t.len > 256 or !printable(t) or std.mem.indexOfScalar(u8, t, ',') != null)
             return "each tool must be 1..256 printable characters without ','";
     }
+    var why: []const u8 = "";
+    _ = metaFor(a, ag, &why) catch return why;
+    return null;
+}
+
+/// The `agent.json` a valid `spawn --agent` records (d5-mcp: MCP specs
+/// parsed, hooks normalized, the settings fragment checked against the
+/// denylist). error.InvalidSpec with `why` set otherwise.
+pub fn metaFor(a: std.mem.Allocator, ag: be.AgentSpec, why: *[]const u8) error{ OutOfMemory, InvalidSpec }!Meta {
+    var meta: Meta = .{ .kind = ag.kind, .model = ag.model, .tools = ag.tools };
+    // dx-harness: any adapter name (harness.checkAgent checks it exists);
+    // --mcp, --hooks and --settings are in the built-in CLIs' formats.
+    const kind = agents.Kind.parse(ag.kind) orelse {
+        if (!agents.adapter.validName(ag.kind)) {
+            why.* = "unknown agent: an agent is claude, codex or an [agents.<name>] adapter";
+            return error.InvalidSpec;
+        }
+        if (ag.mcp != null or ag.hooks != null or ag.settings != null) {
+            why.* = "--mcp, --hooks and --settings apply to claude and codex only, not to a custom adapter";
+            return error.InvalidSpec;
+        }
+        return meta;
+    };
+    if (ag.mcp) |specs| {
+        if (specs.len > agents.native.max_mcp) {
+            why.* = "at most 32 --mcp servers";
+            return error.InvalidSpec;
+        }
+        const out = try a.alloc(agents.McpServer, specs.len);
+        for (specs, 0..) |s, i| {
+            out[i] = agents.native.parseMcpSpec(a, s, why) catch |e| {
+                if (e == error.InvalidSpec) why.* = std.fmt.allocPrint(a, "--mcp {s}: {s}", .{ s[0 .. std.mem.indexOfScalar(u8, s, '=') orelse s.len], why.* }) catch why.*;
+                return e;
+            };
+            for (out[0..i]) |o| if (std.mem.eql(u8, o.name, out[i].name)) {
+                why.* = "--mcp: the same server name twice";
+                return error.InvalidSpec;
+            };
+        }
+        meta.mcp = out;
+    }
+    if (ag.hooks) |h| meta.hooks = try agents.native.normalizeHooks(a, h, why) orelse return error.InvalidSpec;
+    if (ag.settings) |s| {
+        _ = try agents.native.checkSettings(a, kind, s, why) orelse return error.InvalidSpec;
+        meta.settings = s;
+    }
+    // agent.json is read back capped at max_meta_bytes; keep room for the
+    // session id and usage counters written later.
+    const blob = try std.json.Stringify.valueAlloc(a, meta, .{ .emit_null_optional_fields = false });
+    if (blob.len > max_meta_bytes - 4096) {
+        why.* = "the agent config (--mcp, --hooks, --settings together) is over 60 KiB";
+        return error.InvalidSpec;
+    }
+    return meta;
+}
+
+/// d5-mcp r1: the instance's own option that needs a contained rung
+/// ("hooks" or "mcp" for a stdio server), or null.
+pub fn containmentNeed(am: Meta) ?[]const u8 {
+    if (am.hooks != null) return "hooks";
+    for (am.mcp orelse &.{}) |s| if (s.command.len > 0) return "mcp";
     return null;
 }
 
@@ -229,6 +300,127 @@ pub const upstreamUrl = harness.upstreamUrl;
 pub const resolveBin = harness.resolveBin;
 pub const procEnv = harness.procEnv;
 pub const packageRoot = harness.packageRoot;
+
+/// d5-mcp: an operator file (agents.hooks_file): regular, owned by root or
+/// the daemon user, not group/other-writable, at most 16 KiB. Its hooks run
+/// inside every agent instance, so nobody else may edit it. Opened
+/// O_NONBLOCK|O_NOFOLLOW: a FIFO at the path cannot block the daemon (the
+/// open returns at once and the type check refuses it), a symlink fails.
+fn readOperatorFile(a: std.mem.Allocator, path: []const u8, why: *[]const u8) ?[]const u8 {
+    var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch {
+        why.* = "path too long";
+        return null;
+    };
+    const r = linux.open(z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0);
+    if (linux.errno(r) != .SUCCESS) {
+        why.* = "cannot open it (missing, a symlink, or not readable)";
+        return null;
+    }
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    const st = fsx.fstat(fd) catch {
+        why.* = "cannot stat it";
+        return null;
+    };
+    if (!linux.S.ISREG(st.mode) or (st.uid != 0 and st.uid != linux.geteuid()) or st.mode & 0o022 != 0 or st.size > agents.native.max_json_fragment) {
+        why.* = "it must be a regular file owned by root or the daemon user, not group/other-writable, at most 16 KiB";
+        return null;
+    }
+    const buf = a.alloc(u8, @intCast(st.size)) catch {
+        why.* = "out of memory";
+        return null;
+    };
+    var n: usize = 0;
+    while (n < buf.len) {
+        const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) {
+            why.* = "read failed";
+            return null;
+        }
+        if (rc == 0) break;
+        n += rc;
+    }
+    return buf[0..n];
+}
+
+/// d5-mcp r1: agents.hooks_file as a turn would read it (file checks, then
+/// the hooks shape). Config load and reload call it, so a bad file is
+/// refused up front with the reason instead of failing every turn.
+/// null = usable (or unset); else the reason, allocated in `a`.
+pub fn checkHooksFile(a: std.mem.Allocator, path: []const u8) ?[]const u8 {
+    if (path.len == 0) return null;
+    var why: []const u8 = "";
+    const text = readOperatorFile(a, path, &why) orelse
+        return std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ path, why }) catch "agents.hooks_file: unusable";
+    _ = (agents.native.normalizeHooks(a, text, &why) catch return "out of memory") orelse
+        return std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ path, why }) catch "agents.hooks_file: unusable";
+    return null;
+}
+
+/// d5-mcp: what a turn gets besides the CLI basics: MCP servers (config
+/// [agents.mcp.*] plus the instance's, the instance's winning a name),
+/// hooks (the instance's, else agents.hooks_file) and the settings fragment.
+pub const Native = struct {
+    mcp: []const agents.McpServer = &.{},
+    hooks: ?[]const u8 = null,
+    settings: ?[]const u8 = null,
+};
+
+pub fn nativeFor(m: *Modules, a: std.mem.Allocator, kind: agents.Kind, am: Meta, sandboxed: bool, why: *[]const u8) error{ OutOfMemory, InvalidSpec }!Native {
+    const cfg_mcp = try a.alloc(agents.McpServer, m.cfg.agent_mcp.len);
+    for (m.cfg.agent_mcp, cfg_mcp) |s, *o| o.* = .{ .name = s.name, .command = s.command, .args = s.args, .env = s.env, .url = s.url, .headers = s.headers };
+    var n: Native = .{
+        .mcp = try agents.native.mergeServers(a, cfg_mcp, am.mcp orelse &.{}),
+        .hooks = am.hooks,
+        .settings = am.settings,
+    };
+    if (n.mcp.len > agents.native.max_mcp) {
+        why.* = "more than 32 MCP servers ([agents.mcp.*] plus the instance's --mcp)";
+        return error.InvalidSpec;
+    }
+    if (n.hooks == null and m.cfg.agents.hooks_file.len > 0) {
+        var fwhy: []const u8 = "";
+        const text = readOperatorFile(a, m.cfg.agents.hooks_file, &fwhy) orelse {
+            why.* = try std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ m.cfg.agents.hooks_file, fwhy });
+            return error.InvalidSpec;
+        };
+        n.hooks = try agents.native.normalizeHooks(a, text, &fwhy) orelse {
+            why.* = try std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ m.cfg.agents.hooks_file, fwhy });
+            return error.InvalidSpec;
+        };
+    }
+    if (!sandboxed) if (agents.noContainment(.{ .kind = kind, .prompt = "-", .mcp = n.mcp, .hooks = n.hooks })) |what| {
+        why.* = try std.fmt.allocPrint(a, "{s} (this turn has {s})", .{ agents.limits_only_refusal, what });
+        return error.InvalidSpec;
+    };
+    if (n.settings) |s| _ = try agents.native.checkSettings(a, kind, s, why) orelse return error.InvalidSpec;
+    return n;
+}
+
+/// d5-mcp: remote MCP servers the instance's network policy will block,
+/// as a note for status and doctor ("" = none). network = "deny" blocks
+/// every one; "allow" needs the host in security.egress_allow; "host"
+/// shares the host network.
+pub fn remoteMcpWarning(m: *Modules, a: std.mem.Allocator, servers: []const agents.McpServer) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var bad: []const u8 = "";
+    const pol: egress.policy.Policy = .{ .allow = egress.policy.normalize(a, m.cfg.security.egress_allow, &bad) catch &.{} };
+    for (servers) |s| {
+        if (s.url.len == 0) continue;
+        const host = agents.native.urlHost(s.url);
+        const blocked = switch (m.cfg.security.network) {
+            .deny => true,
+            .allow => pol.match(host) == .none,
+            .host => false,
+        };
+        if (!blocked) continue;
+        if (out.items.len > 0) out.appendSlice(a, "; ") catch return "";
+        out.print(a, "MCP server '{s}' ({s}) is unreachable: {s}", .{ s.name, host, if (m.cfg.security.network == .deny) "security.network = \"deny\"" else "its host is not in security.egress_allow" }) catch return "";
+    }
+    return out.items;
+}
 
 /// Replace every occurrence of `secret` in `s` (no-op when empty).
 pub fn redact(a: std.mem.Allocator, s: []const u8, secret: []const u8) []const u8 {
@@ -863,6 +1055,9 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return be.fail(H, protocol.code.unsupported, why);
     const g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
     if (g) |grp| {
+        // Never a turn into a frozen group: a parked one is woken first;
+        // a failed wake or a freeze by another owner refuses the turn.
+        if (park_mod.ensureLaunchable(m, a, name, "turn")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
         // Between turns the cgroup is ours and must be empty.
         if (cgroup.isPopulated(grp.*) catch false) {
             cgroup.killAll(grp.*) catch {};
@@ -975,16 +1170,27 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .claude => m.cfg.agents.claude_base_url,
         .codex => m.cfg.agents.codex_base_url,
     };
+    const sandboxed = rung == .full or rung == .light;
+    var nwhy: []const u8 = "";
+    // d5-mcp MCP servers, hooks and settings are the built-in CLIs' formats.
+    const nat: Native = if (!builtin) .{} else nativeFor(m, a, kind, am, sandboxed, &nwhy) catch |e| return switch (e) {
+        error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
+        error.InvalidSpec => be.fail(H, protocol.code.bad_params, nwhy),
+    };
     const spec: agents.TurnSpec = .{
         .kind = kind,
         .prompt = req.prompt,
-        .sandboxed = rung == .full or rung == .light,
+        .sandboxed = sandboxed,
         .session = am.session,
+        .fork_session = am.fork_session and am.session != null,
         .model = am.model,
         .allowed_tools = am.tools,
         // text_delta events (claude); codex prints whole messages only.
         .partial = true,
         .base_url = gw_base orelse if (base_url.len > 0) base_url else null,
+        .mcp = nat.mcp,
+        .hooks = nat.hooks,
+        .settings = nat.settings,
     };
     // file / stdin prompts: a 0600 file in the agent home, rewritten every
     // turn (stdin: opened before the launch as the harness's stdin).
@@ -1002,10 +1208,19 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const plan = harness.planFor(a, &ad, spec, paths, cli_creds) catch |e| return switch (e) {
         error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
         error.CredsMismatch => be.fail(H, protocol.code.bad_params, "the configured credential does not fit this agent"),
-        error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools or session id)"),
+        error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools, session id, MCP servers, hooks or settings)"),
     };
     for (plan.files) |f| writeHomeFile(home_fd, f, ids.uid, ids.gid) catch |e|
         return if (isDiskFull(e)) diskFullMsg(m, a, name, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home", e) else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
+    // d5-mcp: an MCP config or hooks file from an earlier turn that this
+    // plan no longer has (server or hooks removed) must stop applying.
+    if (builtin) for (agents.optionalFiles(kind)) |opt| {
+        const planned = for (plan.files) |f| {
+            if (std.mem.eql(u8, f.path, opt)) break true;
+        } else false;
+        if (!planned) unlinkHomeFile(home_fd, opt) catch |e|
+            return failMsg(a, protocol.code.internal, "agent home: cannot remove a stale {s} ({s})", .{ opt, @errorName(e) });
+    };
     // API-key (gateway) mode: an auth.json left from codex_auth_json mode
     // would hold a live credential the gateway no longer stands in for.
     if (builtin and kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
@@ -1264,21 +1479,11 @@ pub const Turn = struct {
         t.name = try a.dupe(u8, name);
         t.agent = try a.dupe(u8, ad.name);
         t.secret = try a.dupe(u8, secret);
-        t.meta = .{
-            .kind = try a.dupe(u8, am.kind),
-            .model = if (am.model) |x| try a.dupe(u8, x) else null,
-            .tools = if (am.tools) |ts| blk: {
-                const out = try a.alloc([]const u8, ts.len);
-                for (ts, out) |x, *o| o.* = try a.dupe(u8, x);
-                break :blk out;
-            } else null,
-            .session = if (am.session) |x| try a.dupe(u8, x) else null,
-            .usage_requests = am.usage_requests,
-            .usage_input_tokens = am.usage_input_tokens,
-            .usage_output_tokens = am.usage_output_tokens,
-            .usage_day = am.usage_day,
-            .usage_day_tokens = am.usage_day_tokens,
-        };
+        // A deep copy of every field (d5-mcp added nested ones): the end of
+        // the turn rewrites agent.json from it.
+        const blob = try std.json.Stringify.valueAlloc(m.gpa, am, .{ .emit_null_optional_fields = false });
+        defer m.gpa.free(blob);
+        t.meta = std.json.parseFromSliceLeaky(Meta, a, blob, .{ .allocate = .alloc_always }) catch return error.OutOfMemory;
         t.parser = try agents.Parser.init(m.gpa, ad.protocol, ad.max_line);
         errdefer t.parser.deinit();
         try m.turns.map.put(m.gpa, t.name, t);
@@ -1664,7 +1869,10 @@ pub const Turn = struct {
         if (counted) addUsage(&meta, gu.?);
         if (new_session or counted) {
             if (m.st.get(t.name)) |_| {
-                if (new_session) meta.session = t.session();
+                if (new_session) {
+                    meta.session = t.session();
+                    meta.fork_session = false;
+                }
                 writeMeta(m, a, t.name, meta) catch |e| {
                     if (new_session) persisted = false;
                     m.say("turn on {s}: cannot save agent.json (session, usage): {s}", .{ t.name, @errorName(e) });
