@@ -259,7 +259,11 @@ instance can read it, and `pelican doctor` / `status` warn; an
 `openai_api_key_file` wins when both are set.
 
 A system service's PATH does not include `~/.local/bin`: set the paths
-explicitly, e.g. `claude = "/root/.local/bin/claude"`. As root, every
+explicitly, e.g. `claude = "/root/.local/bin/claude"`. `pelican doctor`
+resolves claude and codex the way the daemon will: the configured path, else
+the running daemon's own PATH (read from `/proc/<pid>/environ`), else, as
+root with no daemon running, systemd's service PATH. A CLI only your shell
+finds is a warning that names the `[agents]` line to add. As root, every
 directory on the binary's path must be root-owned and not group/other
 writable (it is bound into instances). Key files: one line, owned by the
 daemon user, `chmod 600`; read at every turn, never stored, never given to
@@ -268,9 +272,18 @@ trusted config only. Turns reach the API through the gateway whatever
 `security.network` says; `"allow"` adds the egress proxy for everything else.
 
 ```sh
+pelican image create agent        # once; spawn --agent uses `agent`, else `host`
 pelican spawn helper --agent claude
 pelican turn helper "add a README with build steps"
+pelican spawn coder --agent codex --model gpt-5.1-codex
 ```
+
+The `agent` image carries bash (`/bin/bash`, `SHELL=/bin/bash` in every
+turn): Claude Code runs its Bash tool only through bash or zsh. Codex
+chooses its tools from what it knows about the model: name one with
+`--model` (recorded in the instance's `agent.json`, passed on every turn).
+Without it codex uses its own default, and when the provider does not
+describe that model (a proxy, a mock) codex offers no shell tool at all.
 
 #### Turn admission (`[governor]`)
 

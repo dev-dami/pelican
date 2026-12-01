@@ -603,6 +603,7 @@ test "report: agent image and agent CLI lines" {
         .git = .{ .path = "/usr/bin/git", .real = "/usr/bin/git" },
         .git_remote_http = .{ .path = "/usr/lib/git-core/git-remote-http", .real = "/usr/lib/git-core/git-remote-http" },
         .certs = .{ .path = "/etc/ssl/certs/ca-certificates.crt", .real = "/etc/ssl/certs/ca-certificates.crt" },
+        .bash = .{ .path = "/usr/bin/bash", .real = "/usr/bin/bash" },
         .claude = .{ .path = "/root/.local/bin/claude", .real = "/root/.local/share/claude/versions/2.1.332", .version = "2.1.332" },
     };
     var buf: [8192]u8 = undefined;

@@ -65,7 +65,7 @@ fn toImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, m: Manife
 }
 
 /// Build a base image: `minimal` (static busybox), `host` (zero-copy binds)
-/// or `agent` (busybox + git + certs + ssh/rg, copied; for agent turns).
+/// or `agent` (busybox + bash + git + certs + ssh/rg, copied; for agent turns).
 pub fn create(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8) Error!Image {
     var d: Diag = .{};
     const m = try createWith(arena, io, data_dir, name, name, .{}, &d);
@@ -256,7 +256,7 @@ const usage =
     \\usage: pelican image <command> [--data-dir DIR]
     \\  create minimal|host|agent [--name NAME]
     \\         build a base image (alias: build; or build --base KIND)
-    \\         agent: busybox + git + CA certs (+ ssh, rg), copied from the
+    \\         agent: busybox + bash + git + CA certs (+ ssh, rg), copied from the
     \\         host with their libraries; claude/codex are bound at turn
     \\         time under /opt/pelican/agents/<kind>
     \\  extend BASE --with SPEC... [--name NAME]

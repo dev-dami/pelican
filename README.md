@@ -71,7 +71,7 @@ pelican --help                       # every command
 pelican doctor                       # what this host allows, and the isolation rung
 pelican status                       # the daemon is up
 pelican image create minimal         # the base rootfs for instances; needs a static busybox on the host (Ubuntu: apt install busybox-static). A `host` image, if built, takes precedence
-pelican image create agent           # rootfs for Claude Code / Codex turns: busybox + git + CA certs (+ ssh, rg), copied from the host (apt install git ca-certificates busybox-static); ~36 MiB
+pelican image create agent           # rootfs for Claude Code / Codex turns: busybox + bash + git + CA certs (+ ssh, rg), copied from the host (apt install git ca-certificates busybox-static); ~38 MiB
 pelican spawn hello -- sleep 3600    # an instance with one long-running process
 pelican list
 pelican exec hello -- echo hi
@@ -108,9 +108,7 @@ pelican hibernate helper                       # the session survives on disk; r
 `--model` (e.g. `gpt-5.1-codex`); without one the instance uses codex's
 own default. The reply streams to stdout, tool calls to stderr; `--json`
 prints every `helper.agent.*` event. `pelican await 'helper.agent.*'`
-watches turns from elsewhere. A daemon restart leaves agent instances as
-they were (they run no process between turns); only `pelican hibernate`
-makes the next turn ask for a `resume`.
+watches turns from elsewhere.
 
 ## Docs
 

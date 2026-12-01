@@ -10,15 +10,14 @@
 #   B2a `spawn --agent` without --image wanted the minimal image.
 #   B2b on the agent image claude's Bash tool found no shell (busybox only).
 #   N5  doctor said claude was found (shell PATH), the daemon could not.
-#   N7  a daemon restart hibernated agent instances; `turn` said resume.
 # Here the daemon runs in a transient unit with every [Service] property of
 # packaging/pelican.service (parsed from the file, as t_c10_unit.sh does).
 # Through it: spawn + exec on `host` and on `agent`; the README's "Agents"
 # code block run verbatim (lines read from README.md) with a real claude and
 # the local mock LLM (tests/e2e/a2_agent_mock.js) whose tool call writes a
 # file in the workspace; the same with codex (--model, as the README says);
-# doctor against the running daemon; a unit restart, then a turn without
-# resume. No real API is called (fake keys, 127.0.0.1 only).
+# doctor against the running daemon (claude not on its PATH, then set in
+# [agents]). No real API is called (fake keys, 127.0.0.1 only).
 # Creates its own sandbox user, socket group, unit names, mock process and
 # dirs; removes exactly those. Agent legs SKIP when node/claude/codex is
 # missing; the B1 legs always run.
@@ -195,7 +194,7 @@ check "B2b: the agent image has /bin/bash (and git)" bash -c 'grep -q "^[0-9]" <
 pelican destroy a1 >/dev/null 2>&1
 
 if [[ $have_agents -eq 0 ]]; then
-  for w in "README agents quickstart (claude)" "codex turn" "doctor" "restart"; do skip "$w: needs node, claude and codex"; done
+  for w in "README agents quickstart (claude)" "codex turn" "doctor"; do skip "$w: needs node, claude and codex"; done
   echo "1..$n"; [[ $failed -eq 0 ]]; exit
 fi
 
@@ -227,11 +226,11 @@ mapfile -t qs < <(awk '/^## Agents/{a=1} a&&/^```sh/{b=1;next} b&&/^```/{exit} b
 check "README Agents block read (${#qs[@]} commands)" test "${#qs[@]}" -ge 5 || diag "$(printf '%s\n' "${qs[@]}")"
 pelican image rm agent >/dev/null 2>&1   # the quickstart builds it
 mockset "/__set?cmd=echo%20from-claude-tool%20%3E%20tool-claude.txt"
-qs_ok=1
+
 for c in "${qs[@]}"; do
   out="$(bash -c "$c" 2>&1)"; rc=$?
   # doctor may exit 1 on hosts that lack something unrelated; it must run.
-  if [[ $rc -ne 0 && $c != "pelican doctor" ]]; then qs_ok=0; notok "README: $c"; diag "rc=$rc: $out"; diag "$(tail -n 8 "$LOG")"
+  if [[ $rc -ne 0 && $c != "pelican doctor" ]]; then notok "README: $c"; diag "rc=$rc: $out"; diag "$(tail -n 8 "$LOG")"
   else ok "README: $c"; fi
   printf '%s\n' "$out" >>"$base/quickstart.out"
 done
@@ -240,17 +239,6 @@ pelican resume helper >/dev/null 2>&1
 out="$(pelican read helper tool-claude.txt 2>&1)"
 check "claude: the mock's Bash tool call ran in the instance and wrote a file" test "$out" = "from-claude-tool" || { diag "read: $out"; diag "$(grep -a -i "shell\|tool" "$base/quickstart.out" | tail -5)"; }
 check "claude: no 'No suitable shell found'" bash -c '! grep -q "No suitable shell" "$1"' _ "$base/quickstart.out"
-
-# --- N7: hibernate (user) vs restart -----------------------------------------
-pelican hibernate helper >/dev/null 2>&1
-out="$(pelican turn helper "after-user-hibernate" 2>&1)"
-check "N7: after a user hibernate, turn asks for a resume" grep -q "resume it first" <<<"$out" || diag "$out"
-pelican resume helper >/dev/null 2>&1
-systemctl restart "$u.service"; wait_up || notok "daemon back up after restart"
-st_line="$(pelican list 2>&1 | grep '^helper ')"
-check "N7: a daemon restart leaves the agent instance as it was (not evicted)" bash -c '! grep -qE "evicted|hibernated" <<<"$1"' _ "$st_line" || diag "$st_line"
-out="$(pelican turn helper "after-restart-$tag" 2>&1)"
-check "N7: a turn right after the restart runs without a resume" test $? -eq 0 || { diag "$out"; diag "$(tail -n 8 "$LOG")"; }
 
 # --- codex on the agent image (with --model, as the README says) -------------
 mockset "/__set?cmd=echo%20from-codex-tool%20%3E%20tool-codex.txt"

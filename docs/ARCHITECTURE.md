@@ -360,8 +360,12 @@ it is a unix socket, fifo or device node. The socket walk never follows
 links and is bounded (200,000 entries, 32 levels; a bigger tree is refused).
 It runs at build time only. The path rules are checked again at every launch.
 Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime` are
-refused. The full rung mounts every image bind read-only, nosuid and nodev
-(isolation `Rootfs.binds`). A bind whose source cannot be opened or mounted
+refused. The full rung mounts every image bind recursively (`MS_BIND|MS_REC`, so a
+host submount such as the one systemd's `ProtectKernelModules=yes` puts on
+`/usr/lib/modules` comes along instead of making the bind EINVAL) and then
+sets read-only, nosuid and nodev on the whole bound tree with
+`mount_setattr(AT_RECURSIVE)`, which only adds flags, so flags the kernel
+locks on a copied mount stay (isolation `Rootfs.binds`). A bind whose source cannot be opened or mounted
 fails the launch; the instance never starts without it.
 
 Discovery of git, certs, claude and codex (with versions read from the
