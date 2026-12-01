@@ -236,6 +236,13 @@ Sizes are in bytes and durations in milliseconds.
 `degraded` lists modules that are stubs or failed at startup. The daemon keeps
 running without them.
 
+`turns` (card a2-admit, when the backend runs agent turns): `live`, `limit`
+(K), `queued`, `max_queued`, `k_memory`, `k_cpu`, `binding`
+(`config`\|`memory`\|`cpu`), learned `m_live` (bytes), `c_turn_ms`,
+`t_turn_ms`, `learned_turns`, `cpus`, `cpu_psi` / `memory_psi` (some avg10
+%, null = unknown) and `gate` (`open` or why turns wait). The same numbers
+appear as `turns: ...` lines in `details`.
+
 ### list
 
 ```
@@ -328,12 +335,38 @@ workspace. Between turns the instance runs no process.
 | `instance` | string | required (`name` is accepted too) |
 | `prompt` | string | required, 1 byte .. 124 KiB (126976 bytes: one argv element, under the kernel's 128 KiB MAX_ARG_STRLEN), no NUL |
 | `timeout_s` | int | optional; default config `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
+| `detach` | bool | optional (card a2-admit). The reply comes at once: `{"instance","detached":true,"state":"queued"\|"running","position"?}`; the turn runs on with no client (events still reach `await`s) |
+
+Admission (card a2-admit): only K turns run at once on the host
+(`[governor] max_live_turns`, auto by default). A turn that has no slot yet,
+or whose instance is already running a turn (one at a time per instance), is
+accepted and queued: the client first gets an event
+`<instance>.turn.queued` (payload `position` (1-based, arrival order),
+`queued`, `live`, `limit`, `why`, `detached`), later
+`<instance>.turn.started` (`waited_ms`, `live`, `limit`, `detached`), then
+the agent events below as usual. Both also go to matching `await`s. The
+queue is FIFO per instance and round-robin across instances. Closing the
+connection cancels a queued (or running) turn unless `detach`. A turn queued
+longer than `governor.queue_timeout` fails with `timeout`. A queued turn
+belongs to the instance it was queued for: if that instance is destroyed
+(even if a new one of the same name is spawned), hibernated or stopped for
+storage while the turn waits, the turn is dropped with an error
+(`invalid_state` / `limit_reached`) and never runs. A detached turn that
+fails, times out or is dropped before starting sends
+`<instance>.turn.error` (`code`, `message`) instead, to its owner's
+`await`s only. Turns are dispatched by the daemon loop after it has read
+its input, never while the request is being handled; a turn that starts at
+once gets no `queued` event. `why` may also say the pelican cgroup lacks
+the memory headroom (`memory.max - memory.current`) for even one turn: then
+the first turn waits too.
 
 Refusals: over its storage limit or host.storage (`limit_reached`, as for
 `exec`), not an agent instance or hibernated (`invalid_state`; resume it
-first), a turn already running on it (`busy`: one turn at a time per
-instance, not queued), CLI binary not found (`not_found`), unsafe key file
-(`permission_denied`), the rungs' exec gates as for `exec`.
+first), the queue full (`limit_reached`: `governor.max_queued_turns`, or 64
+MiB of queued prompts), too many running or queued turns on this connection
+(`limit_reached`), CLI binary not found (`not_found`), unsafe key file
+(`permission_denied`), the rungs' exec gates as for `exec`. Checks that need
+no slot run before queueing; the rest when the turn starts.
 
 While it runs the daemon streams `event` messages (same `id`), each also
 delivered to matching `await`s of the instance's owner and admins (not

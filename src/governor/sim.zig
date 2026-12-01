@@ -814,3 +814,263 @@ test "sim: VPS shape (8 GiB, 20 slots, 2,000 hibernated, 5-10% wake bursts, conf
     try std.testing.expect(try w.latencyPercentile(50) <= 60);
     try std.testing.expect(try w.latencyPercentile(99) <= 240);
 }
+
+// ---- turn admission (card a2-admit) -----------------------------------------
+//
+// Per-turn exec agents (ADR 0001): N logical agents think, then ask for a
+// turn. Turns are admitted through governor.admit (K, PSI gate, memory
+// reservation, fair queue) as the daemon's server pumps them. The world
+// models one box: a turn waits `stream_s` on the LLM, then burns `cpu_s`
+// CPU-s; CPUs are shared, so with more CPU demand than CPUs every turn
+// slows and cpu.pressure "some" rises (avg10 smoothed). Memory: m per live
+// turn plus a base; over the pool, memory.pressure rises. Checks every
+// step: live <= K, queue <= max_queued_turns.
+
+const admit = gov.admit;
+
+pub const TurnOptions = struct {
+    agents: u32 = 1500,
+    seed: u64 = 0xA2AD,
+    /// Simulation step (ms).
+    step_ms: u64 = 100,
+    cpus: f64 = 2,
+    pool: u64 = 1536 * MiB,
+    /// Share of agents that are claude.
+    claude_share: f64 = 0.5,
+    /// Mean think time between an agent's turns (s, exponential).
+    think_s: f64 = 40 * 60,
+    /// What a turn really costs (the learner starts from the priors).
+    cpu_s: [2]f64 = .{ 2.8, 1.5 },
+    mem: [2]u64 = .{ 120 * MiB, 35 * MiB },
+    /// LLM wait per turn before its CPU work (s): 8 + ~2-3 CPU-s gives the
+    /// spike's ~11-14 s turns.
+    stream_s: f64 = 8,
+    cfg: admit.Config = .{},
+    /// Memory used besides live turns (daemon, page cache).
+    base_mem: u64 = 100 * MiB,
+};
+
+pub const TurnStats = struct {
+    finished: u64 = 0,
+    refused_full: u64 = 0,
+    max_live: u32 = 0,
+    max_queue: usize = 0,
+    /// live > K seen (never allowed).
+    over_k: u64 = 0,
+    /// Steps with memory over the pool (thrash).
+    over_pool_ticks: u64 = 0,
+    /// Max cpu.pressure avg10 seen (%).
+    max_cpu_psi: f32 = 0,
+    wait_ms_max: u64 = 0,
+    wait_ms_sum: u64 = 0,
+    last_k: u32 = 0,
+    learned_c_us: [2]u64 = .{ 0, 0 },
+    learned_m: [2]u64 = .{ 0, 0 },
+};
+
+pub const TurnWorld = struct {
+    const Agent = struct { kind: admit.Kind, next_ms: u64, live: bool = false, queued: bool = false };
+    const Live = struct { agent: u32, cpu_left: f64, stream_left: f64, cpu_used: f64, started_ms: u64, stall_s: f64 = 0 };
+    const Q = admit.Queue(u32);
+
+    gpa: std.mem.Allocator,
+    o: TurnOptions,
+    prng: std.Random.DefaultPrng,
+    agents: []Agent,
+    names: [][]u8,
+    live: std.ArrayList(Live) = .empty,
+    q: Q = .{},
+    learner: admit.Learner = .{},
+    gate: admit.Gate = .{},
+    now_ms: u64 = 0,
+    cpu_psi: f32 = 0,
+    mem_psi: f32 = 0,
+    stats: TurnStats = .{},
+
+    pub fn init(gpa: std.mem.Allocator, o: TurnOptions) !TurnWorld {
+        var w: TurnWorld = .{ .gpa = gpa, .o = o, .prng = .init(o.seed), .agents = try gpa.alloc(Agent, o.agents), .names = try gpa.alloc([]u8, o.agents) };
+        const r = w.prng.random();
+        for (w.agents, w.names, 0..) |*a, *n, i| {
+            a.* = .{ .kind = if (r.float(f64) < o.claude_share) .claude else .codex, .next_ms = w.think(r) };
+            n.* = try std.fmt.allocPrint(gpa, "agent-{d:0>5}", .{i});
+        }
+        return w;
+    }
+
+    pub fn deinit(w: *TurnWorld) void {
+        for (w.names) |n| w.gpa.free(n);
+        w.gpa.free(w.names);
+        w.gpa.free(w.agents);
+        w.live.deinit(w.gpa);
+        w.q.deinit(w.gpa);
+    }
+
+    fn think(w: *TurnWorld, r: std.Random) u64 {
+        return w.now_ms + @as(u64, @intFromFloat(r.floatExp(f64) * w.o.think_s * 1000));
+    }
+
+    fn busy(w: *const TurnWorld, inst: []const u8) bool {
+        const i = std.fmt.parseInt(usize, inst["agent-".len..], 10) catch return true;
+        return w.agents[i].live;
+    }
+
+    fn memUsed(w: *const TurnWorld) u64 {
+        var m = w.o.base_mem;
+        for (w.live.items) |l| m += w.o.mem[@intFromEnum(w.agents[l.agent].kind)];
+        return m;
+    }
+
+    pub fn step(w: *TurnWorld, arena: std.mem.Allocator) !void {
+        const dt = @as(f64, @floatFromInt(w.o.step_ms)) / 1000;
+        const r = w.prng.random();
+        // 1. Arrivals.
+        for (w.agents, 0..) |*a, i| if (!a.live and !a.queued and a.next_ms <= w.now_ms) {
+            _ = w.q.push(w.gpa, w.o.cfg.max_queued_turns, w.names[i], @intCast(w.now_ms), @intCast(i)) catch |e| switch (e) {
+                error.Full => {
+                    w.stats.refused_full += 1;
+                    a.next_ms = w.think(r);
+                    continue;
+                },
+                else => return e,
+            };
+            a.queued = true;
+        };
+        // 2. Progress: CPU shared by the turns that still need it.
+        var demand: f64 = 0;
+        for (w.live.items) |l| demand += if (l.stream_left <= 0 and l.cpu_left > 0) 1 else 0;
+        const share = if (demand > w.o.cpus) w.o.cpus / demand else 1;
+        var i: usize = 0;
+        while (i < w.live.items.len) {
+            const l = &w.live.items[i];
+            // Stream first, then the tool run and exit (CPU).
+            if (l.stream_left > 0) {
+                l.stream_left = @max(0, l.stream_left - dt);
+            } else if (l.cpu_left > 0) {
+                const d = @min(l.cpu_left, share * dt);
+                l.cpu_left -= d;
+                l.cpu_used += d;
+                l.stall_s += dt * (1 - share);
+            }
+            if (l.cpu_left <= 0 and l.stream_left <= 0) {
+                const a = &w.agents[l.agent];
+                w.learner.observe(w.o.cfg, .{ .kind = a.kind, .cpu_usec = @intFromFloat(l.cpu_used * 1e6), .peak = w.o.mem[@intFromEnum(a.kind)], .wall_ms = w.now_ms - l.started_ms, .stall_ms = @intFromFloat(l.stall_s * 1000) });
+                a.live = false;
+                a.next_ms = w.think(r);
+                w.stats.finished += 1;
+                _ = w.live.swapRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+        // 3. PSI (avg10 ~ EWMA over 10 s of the instantaneous stall share).
+        const inst_cpu: f32 = if (demand > w.o.cpus) @floatCast(100 * (1 - w.o.cpus / demand)) else 0;
+        const used = w.memUsed();
+        const inst_mem: f32 = if (used > w.o.pool) 100 else 0;
+        if (used > w.o.pool) w.stats.over_pool_ticks += 1;
+        const alpha: f32 = @floatCast(dt / 10);
+        w.cpu_psi += (inst_cpu - w.cpu_psi) * alpha;
+        w.mem_psi += (inst_mem - w.mem_psi) * alpha;
+        w.stats.max_cpu_psi = @max(w.stats.max_cpu_psi, w.cpu_psi);
+        // 4. Admission, as the server pumps it.
+        var outstanding: u64 = 0;
+        for (w.live.items) |l| {
+            // A turn's memory arrives over its first 2 s.
+            const k = w.agents[l.agent].kind;
+            const age = w.now_ms - l.started_ms;
+            if (age < 2000) outstanding += w.learner.mLive(w.o.cfg, k) * (2000 - age) / 2000;
+        }
+        var in: admit.Inputs = .{ .pool = w.o.pool, .high = w.o.pool / 100 * 85, .used = used, .outstanding = outstanding, .cpus = w.o.cpus, .cpu_psi = w.cpu_psi, .mem_psi = w.mem_psi, .live = @intCast(w.live.items.len) };
+        w.gate.update(w.o.cfg, in);
+        while (w.q.count() > 0) {
+            const lim = admit.limit(w.o.cfg, &w.learner, in);
+            w.stats.last_k = lim.k;
+            const idx = (try w.q.pick(arena, w, busy)) orelse break;
+            const ai = w.q.items.items[idx].payload;
+            if (w.gate.decide(w.o.cfg, &w.learner, lim, in, w.agents[ai].kind) != .admit) break;
+            const e = w.q.take(idx);
+            const a = &w.agents[e.payload];
+            a.queued = false;
+            a.live = true;
+            const wait = w.now_ms - @as(u64, @intCast(e.arrived_ms));
+            w.stats.wait_ms_max = @max(w.stats.wait_ms_max, wait);
+            w.stats.wait_ms_sum += wait;
+            const k = @intFromEnum(a.kind);
+            try w.live.append(w.gpa, .{ .agent = e.payload, .cpu_left = w.o.cpu_s[k], .stream_left = w.o.stream_s, .cpu_used = 0, .started_ms = w.now_ms });
+            in.live += 1;
+            in.outstanding += w.learner.mLive(w.o.cfg, a.kind);
+            if (in.live > lim.k) w.stats.over_k += 1;
+        }
+        w.stats.max_live = @max(w.stats.max_live, @as(u32, @intCast(w.live.items.len)));
+        w.stats.max_queue = @max(w.stats.max_queue, w.q.count());
+        w.stats.learned_c_us = w.learner.c_turn_us;
+        w.stats.learned_m = .{ w.learner.mLive(w.o.cfg, .claude), w.learner.mLive(w.o.cfg, .codex) };
+        w.now_ms += w.o.step_ms;
+    }
+
+    pub fn run(w: *TurnWorld, seconds: u64) !void {
+        var arena: std.heap.ArenaAllocator = .init(w.gpa);
+        defer arena.deinit();
+        const steps = seconds * 1000 / w.o.step_ms;
+        for (0..steps) |_| {
+            _ = arena.reset(.retain_capacity);
+            try w.step(arena.allocator());
+        }
+    }
+};
+
+test "turn sim: 1,500 agents on the spike box (2 CPU, 1.5 GiB): CPU binds, no thrash, waits bounded" {
+    var w = try TurnWorld.init(std.testing.allocator, .{});
+    defer w.deinit();
+    try w.run(15 * 60);
+    const s = w.stats;
+    try std.testing.expectEqual(@as(u64, 0), s.over_k);
+    try std.testing.expectEqual(@as(u64, 0), s.over_pool_ticks);
+    try std.testing.expect(s.finished > 400);
+    // CPU-bound K near the ADR's 12-14, never the memory bound (~18).
+    try std.testing.expect(s.max_live <= 16);
+    try std.testing.expect(s.last_k >= 7 and s.last_k <= 16);
+    // The PSI gate keeps the cpu stall near its threshold, not runaway.
+    // (avg10 lags, so it overshoots the 40% gate a little.)
+    try std.testing.expect(s.max_cpu_psi < 70);
+    // Mean queue wait well under a turn's length at this load (ADR spike:
+    // p50 0.05 s, p95 14.6 s); bursts bounded.
+    try std.testing.expect(s.wait_ms_sum / s.finished < 30_000);
+    try std.testing.expect(s.wait_ms_max < 180_000);
+}
+
+test "turn sim: learning converges to the real per-turn costs" {
+    // Real turns cost more CPU than the priors (claude 4 s, codex 2 s).
+    var w = try TurnWorld.init(std.testing.allocator, .{ .agents = 400, .think_s = 120, .cpus = 4, .pool = 4 * GiB, .cpu_s = .{ 4, 2 } });
+    defer w.deinit();
+    try w.run(10 * 60);
+    const s = w.stats;
+    try std.testing.expect(s.finished > 200);
+    try std.testing.expect(s.learned_c_us[0] > 3_600_000 and s.learned_c_us[0] < 4_400_000);
+    try std.testing.expect(s.learned_c_us[1] > 1_800_000 and s.learned_c_us[1] < 2_200_000);
+    try std.testing.expect(s.learned_m[0] > 115 * MiB and s.learned_m[0] < 125 * MiB);
+    try std.testing.expectEqual(@as(u64, 0), s.over_k);
+}
+
+test "turn sim: memory-bound box (8 CPU, 600 MiB) holds turns on memory, never over the pool" {
+    var w = try TurnWorld.init(std.testing.allocator, .{ .agents = 600, .think_s = 60, .cpus = 8, .pool = 600 * MiB, .claude_share = 1 });
+    defer w.deinit();
+    try w.run(5 * 60);
+    const s = w.stats;
+    try std.testing.expectEqual(@as(u64, 0), s.over_pool_ticks);
+    try std.testing.expect(s.max_live <= 4); // (600 - 100) MiB / 120 MiB
+    try std.testing.expect(s.finished > 50);
+}
+
+test "turn sim: the queue is bounded; past it turns are refused" {
+    var cfg: admit.Config = .{};
+    cfg.max_queued_turns = 50;
+    cfg.max_live_turns = 2;
+    var w = try TurnWorld.init(std.testing.allocator, .{ .agents = 1000, .think_s = 30, .cfg = cfg });
+    defer w.deinit();
+    try w.run(120);
+    const s = w.stats;
+    try std.testing.expect(s.max_queue <= 50);
+    try std.testing.expect(s.refused_full > 0);
+    try std.testing.expect(s.max_live <= 2);
+    try std.testing.expectEqual(@as(u64, 0), s.over_k);
+}

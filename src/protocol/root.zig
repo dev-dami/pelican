@@ -526,6 +526,7 @@ const param_rules = [_]ParamRule{
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },
     .{ .method = .turn, .key = "timeout_s", .kind = .uint },
+    .{ .method = .turn, .key = "detach", .kind = .boolean },
     .{ .method = .exec, .key = "argv", .kind = .str_array },
     .{ .method = .read, .key = "path", .kind = .string },
     .{ .method = .read, .key = "offset", .kind = .uint },

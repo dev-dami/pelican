@@ -62,16 +62,23 @@ pub const commands = [_]Command{
     \\  pelican exec review-agent -- make test
     \\
     },
-    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--timeout DURATION] [--json]", .body =
+    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--timeout DURATION] [--detach] [--json]", .body =
     \\Runs the instance's agent CLI (claude or codex) once, headless, on
     \\<prompt>, resuming the agent's session from the previous turn. The
     \\reply streams to stdout; tool calls and usage go to stderr. Between
     \\turns nothing runs in the instance. One turn at a time per instance.
+    \\Only governor.max_live_turns turns run at once on the host (auto by
+    \\default, from memory and CPU): a turn without a free slot waits in a
+    \\fair queue (stderr shows `[queued] position N`) and then streams.
+    \\Closing the client cancels a queued or running turn unless --detach.
     \\Exit code: 0 when the agent reports success, 1 otherwise, 124 on a
     \\timeout.
     \\
     \\  --timeout D       kill the turn (its whole process tree) after D,
     \\                    e.g. 90s, 10m (default: agents.turn_timeout)
+    \\  --detach          return once the turn is queued or started; it
+    \\                    runs on after the client exits (follow it with
+    \\                    pelican await '<name>.*')
     \\  --json            print every event as a JSON line
     \\
     \\Example:

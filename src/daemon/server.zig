@@ -10,6 +10,7 @@ const loop_mod = @import("loop.zig");
 const Loop = loop_mod.Loop;
 const isolation = @import("../isolation/root.zig");
 const cgroup = @import("../cgroup/root.zig");
+const admit = @import("../governor/root.zig").admit;
 const so_peerpidfd: u32 = 77; // SO_PEERPIDFD, Linux >= 6.5
 
 /// Every peer is identified by SO_PEERPIDFD (no pidfd = refused), so a
@@ -209,6 +210,33 @@ const Exec = struct {
 /// children still writing) before the tree is killed and the turn ends.
 pub const turn_grace_ms: i64 = 2000;
 
+/// A `turn` waiting for an admission slot (card a2-admit). Strings in gpa.
+const QueuedTurn = struct {
+    /// 0 = detached (`--detach`): no client; survives disconnects.
+    conn_id: u32,
+    req_id: u64,
+    name: []u8,
+    prompt: []u8,
+    timeout_s: ?u64,
+    uid: u32,
+    gid: u32,
+    /// Monotonic ms it was queued.
+    since_ms: i64,
+    /// The instance it was queued for (Backend.turn_check created_ms) and
+    /// that instance's owner then: a destroyed, replaced or re-owned
+    /// instance never runs it, and its events go to that owner only.
+    created_ms: i64,
+    owner: ?u32,
+    /// `--detach`: the requesting connection still waits for its one
+    /// reply (queued / running / refused); 0 = answered.
+    reply_conn: u32 = 0,
+    /// Its `queued` event was sent (or it started first).
+    announced: bool = false,
+};
+const TurnQueue = admit.Queue(QueuedTurn);
+/// Prompt bytes held by queued turns at most (each prompt < 128 KiB).
+pub const max_queued_prompt_bytes: usize = 64 << 20;
+
 pub const Server = struct {
     gpa: std.mem.Allocator,
     backend: be.Backend,
@@ -231,6 +259,16 @@ pub const Server = struct {
     fail_watch: bool = false,
     /// Test hook: treat every new peer as this uid (after the peer checks).
     test_peer_uid: ?u32 = null,
+    /// Agent turns waiting for a slot (card a2-admit), and their prompt bytes.
+    turnq: TurnQueue = .{},
+    turnq_bytes: usize = 0,
+    /// governor.queue_timeout as last reported by the backend (0 = never).
+    turnq_timeout_ms: u64 = 0,
+    /// Something changed since the last pump (a turn queued or ended).
+    turnq_dirty: bool = false,
+    /// Re-check every queued turn's instance before the next pump (tick,
+    /// lifecycle requests).
+    turnq_sweep: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, backend: be.Backend, opts: Options) !Server {
         var l = try Loop.init();
@@ -247,6 +285,8 @@ pub const Server = struct {
         self.conns.deinit(self.gpa);
         for (self.waiters.items) |w| self.gpa.free(w.pattern);
         self.waiters.deinit(self.gpa);
+        for (self.turnq.items.items) |q| self.freeQueued(q.payload);
+        self.turnq.deinit(self.gpa);
         self.pending_emits.deinit(self.gpa);
         for (self.execs.items) |e| self.cancelExec(e);
         self.execs.deinit(self.gpa);
@@ -323,8 +363,20 @@ pub const Server = struct {
             defer ar.deinit();
             self.backend.tick(ar.allocator());
             self.drainBackend(ar.allocator());
+            self.turnq_sweep = true;
+            self.turnq_dirty = true;
         }
         self.reapClosed();
+        // Queued turns are dispatched here, after this iteration's reads
+        // and EOFs, never inline while a request is being handled.
+        if (self.turnq_sweep) {
+            self.turnq_sweep = false;
+            self.sweepQueuedTurns();
+        }
+        if (self.turnq_dirty) {
+            self.turnq_dirty = false;
+            self.pumpTurns();
+        }
     }
 
     fn onReady(self: *Server, r: loop_mod.Ready) void {
@@ -517,6 +569,16 @@ pub const Server = struct {
             } else i += 1;
         }
         i = 0;
+        while (i < self.turnq.items.items.len) {
+            const q = &self.turnq.items.items[i].payload;
+            if (q.conn_id == c.id) {
+                self.freeQueued(self.turnq.removeAt(i).payload);
+            } else {
+                if (q.reply_conn == c.id) q.reply_conn = 0;
+                i += 1;
+            }
+        }
+        i = 0;
         while (i < self.execs.items.len) {
             const e = self.execs.items[i];
             if (e.conn_id == c.id) {
@@ -572,6 +634,8 @@ pub const Server = struct {
     fn busyConn(self: *Server, conn_id: u32) bool {
         for (self.waiters.items) |w| if (w.conn_id == conn_id) return true;
         for (self.execs.items) |e| if (e.conn_id == conn_id) return true;
+        // A turn waiting for an admission slot is in progress too.
+        for (self.turnq.items.items) |q| if (q.payload.conn_id == conn_id or q.payload.reply_conn == conn_id) return true;
         return false;
     }
 
@@ -929,6 +993,29 @@ pub const Server = struct {
                     try det.append(.{ .string = try std.fmt.allocPrint(a, "queue: {d}", .{nq}) });
                     for (s.queued) |q| if (self.mayTouch(c, q.name))
                         try det.append(.{ .string = try std.fmt.allocPrint(a, "  queued {s} ({s})", .{ q.name, q.reason }) });
+                    if (s.turns) |t| {
+                        const ntq = self.turnq.count();
+                        try det.append(.{ .string = try std.fmt.allocPrint(a, "turns: live {d}/{d} (auto: memory {d}, cpu {d}; binding {s}), queued {d} (max {d})", .{ t.live, t.limit, t.k_mem, t.k_cpu, t.binding, ntq, t.max_queued }) });
+                        try det.append(.{ .string = try std.fmt.allocPrint(a, "turns: learned from {d} turns: c_turn {d}.{d:0>1} CPU-s, m_live {d} MiB, T_turn {d}.{d:0>1} s; {d:.2} CPUs", .{ t.learned, t.c_turn_ms / 1000, t.c_turn_ms % 1000 / 100, t.m_live >> 20, t.t_turn_ms / 1000, t.t_turn_ms % 1000 / 100, t.cpus }) });
+                        try det.append(.{ .string = try std.fmt.allocPrint(a, "turns: psi some avg10 cpu {d:.2}% (max {d:.0}), memory {d:.2}% (max {d:.0}); gate: {s}", .{ t.cpu_psi, t.cpu_pressure_max, t.mem_psi, t.memory_pressure_max, t.gate }) });
+                        var to = Obj.init(a);
+                        try to.int(a, "live", t.live);
+                        try to.int(a, "limit", t.limit);
+                        try to.int(a, "queued", ntq);
+                        try to.int(a, "max_queued", t.max_queued);
+                        try to.int(a, "k_memory", t.k_mem);
+                        try to.int(a, "k_cpu", t.k_cpu);
+                        try to.str(a, "binding", t.binding);
+                        try to.int(a, "m_live", t.m_live);
+                        try to.int(a, "c_turn_ms", t.c_turn_ms);
+                        try to.int(a, "t_turn_ms", t.t_turn_ms);
+                        try to.int(a, "learned_turns", t.learned);
+                        try to.put(a, "cpus", .{ .float = t.cpus });
+                        try to.put(a, "cpu_psi", if (std.math.isNan(t.cpu_psi)) .null else .{ .float = t.cpu_psi });
+                        try to.put(a, "memory_psi", if (std.math.isNan(t.mem_psi)) .null else .{ .float = t.mem_psi });
+                        try to.str(a, "gate", t.gate);
+                        try o.put(a, "turns", to.value());
+                    }
                     try o.put(a, "details", .{ .array = det });
                     self.sendResult(c, req.id, o.value());
                 },
@@ -987,6 +1074,11 @@ pub const Server = struct {
                     .hibernate => .hibernate,
                     .@"resume" => .@"resume",
                     else => .destroy,
+                };
+                // Destroy / hibernate drop the instance's queued turns.
+                defer if (self.turnq.count() > 0) {
+                    self.turnq_sweep = true;
+                    self.turnq_dirty = true;
                 };
                 switch (self.backend.lifecycle(a, name, op)) {
                     .fail => |f| self.sendFail(c, req.id, f),
@@ -1127,12 +1219,21 @@ pub const Server = struct {
                 if (!self.requireOwner(c, req.id, name)) return;
                 const prompt = protocol.getStr(p, "prompt") orelse
                     return self.sendError(c, req.id, protocol.code.bad_params, "params.prompt (the user message) is required");
-                if (self.countFor(c.id).execs >= self.opts.max_execs_per_conn)
-                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs/turns on this connection (max {d})", .{self.opts.max_execs_per_conn}));
-                switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = protocol.getU64(p, "timeout_s") })) {
-                    .fail => |f| self.sendFail(c, req.id, f),
-                    .ok => |th| self.startTurn(c, req.id, name, th),
-                }
+                const detach = protocol.getBool(p, "detach") orelse false;
+                if (!detach and self.countFor(c.id).execs + self.queuedFor(c.id) >= self.opts.max_execs_per_conn)
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running or queued execs/turns on this connection (max {d})", .{self.opts.max_execs_per_conn}));
+                const timeout_s = protocol.getU64(p, "timeout_s");
+                // No admission control in this backend: start at once.
+                const slots = self.backend.turnSlots(a, name) orelse {
+                    if (detach) return self.sendError(c, req.id, protocol.code.unsupported, "turn --detach needs turn admission, which this backend lacks");
+                    switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = timeout_s })) {
+                        .fail => |f| self.sendFail(c, req.id, f),
+                        .ok => |th| self.startTurn(c.id, c, req.id, name, th),
+                    }
+                    return;
+                };
+                self.turnq_timeout_ms = slots.queue_timeout_ms;
+                self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued);
             },
         }
     }
@@ -1263,17 +1364,27 @@ pub const Server = struct {
     // ---- exec ----
 
     fn startExec(self: *Server, c: *Conn, req_id: u64, h: be.ExecHandle) void {
+        self.startExecFor(c.id, c, req_id, h);
+    }
+
+    /// Error answer to a connection that may be gone (detached turn): logged.
+    fn sendErrorOpt(self: *Server, c: ?*Conn, id: u64, code: []const u8, message: []const u8) void {
+        if (c) |cn| return self.sendError(cn, id, code, message);
+        self.log("detached turn: {s}: {s}", .{ code, message });
+    }
+
+    fn startExecFor(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, h: be.ExecHandle) void {
         const e = self.gpa.create(Exec) catch {
             killReapClose(h);
-            return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
+            return self.sendErrorOpt(c, req_id, protocol.code.internal, "out of memory; process killed");
         };
-        e.* = .{ .id = self.newId(), .conn_id = c.id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd, .oom_fd = h.oom_fd, .oom_base = h.oom_base };
+        e.* = .{ .id = self.newId(), .conn_id = conn_id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd, .oom_fd = h.oom_fd, .oom_base = h.oom_base };
         if (h.warning.len > 0) e.warning = self.gpa.dupe(u8, h.warning) catch &.{};
         self.execs.append(self.gpa, e) catch {
             e.oom_fd = -1; // killReapClose closes it
             self.destroyExec(e);
             killReapClose(h);
-            return self.sendError(c, req_id, protocol.code.internal, "out of memory; process killed");
+            return self.sendErrorOpt(c, req_id, protocol.code.internal, "out of memory; process killed");
         };
         if (!self.watchExec(e)) {
             // Roll back: unregister, kill, reap, report.
@@ -1282,15 +1393,15 @@ pub const Server = struct {
             e.oom_fd = -1; // killReapClose closes it
             self.destroyExec(e);
             killReapClose(h);
-            return self.sendError(c, req_id, protocol.code.internal, "cannot watch the process; killed");
+            return self.sendErrorOpt(c, req_id, protocol.code.internal, "cannot watch the process; killed");
         }
     }
 
     /// startExec for an agent turn: the sink parses stdout; a deadline
     /// and the instance cgroup kill the whole tree on timeout.
-    fn startTurn(self: *Server, c: *Conn, req_id: u64, name: []const u8, th: be.TurnHandle) void {
+    fn startTurn(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, name: []const u8, th: be.TurnHandle) void {
         const before = self.execs.items.len;
-        self.startExec(c, req_id, th.exec);
+        self.startExecFor(conn_id, c, req_id, th.exec);
         if (self.execs.items.len == before) {
             // Not taken (startExec killed and reported it): end the turn.
             var ar = std.heap.ArenaAllocator.init(self.gpa);
@@ -1305,6 +1416,265 @@ pub const Server = struct {
         e.turn_name = self.gpa.dupe(u8, name) catch &.{};
         const ms: i64 = @intCast(@min(th.timeout_ms, 365 * 24 * 3600 * 1000));
         e.deadline = loop_mod.nowMs() +| ms;
+    }
+
+    // ---- turn admission queue (card a2-admit) ----
+
+    fn freeQueued(self: *Server, q: QueuedTurn) void {
+        self.turnq_bytes -|= q.prompt.len;
+        self.gpa.free(q.name);
+        self.gpa.free(q.prompt);
+    }
+
+    fn queuedFor(self: *const Server, conn_id: u32) usize {
+        var n: usize = 0;
+        for (self.turnq.items.items) |q| n += @intFromBool(q.payload.conn_id == conn_id);
+        return n;
+    }
+
+    /// Queued turns (tests, status).
+    pub fn queuedTurns(self: *const Server) usize {
+        return self.turnq.count();
+    }
+
+    fn turnBusy(self: *Server, inst: []const u8) bool {
+        for (self.execs.items) |e| if (e.turn != null and std.mem.eql(u8, e.turn_name, inst)) return true;
+        return false;
+    }
+
+    /// `<inst>.turn.<what>`: to the turn's client (if any) and to awaiters
+    /// that may see `owner`'s events.
+    fn turnEvent(self: *Server, conn: ?*Conn, req_id: u64, name: []const u8, what: []const u8, payload: std.json.Value, owner: ?u32) void {
+        var tb: [320]u8 = undefined;
+        const topic = std.fmt.bufPrint(&tb, "{s}.turn.{s}", .{ name, what }) catch return;
+        self.emitted += 1;
+        const seq = self.emitted;
+        if (conn) |cn| if (!cn.closing) self.queue(cn, .{ .event = .{ .id = req_id, .topic = topic, .source = "pelican", .seq = seq, .payload = payload } });
+        _ = self.deliver(topic, "pelican", seq, payload, owner, true);
+    }
+
+    /// Accept a turn: checks that need no slot, then the queue (bounded).
+    /// Nothing starts here: the next loop pass dispatches (pumpTurns) and
+    /// then announces what still waits (`<inst>.turn.queued`, and the
+    /// `--detach` reply).
+    fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32) void {
+        const ck = self.backend.turnCheck(a, name) orelse be.TurnCheck{};
+        if (ck.err) |f| return self.sendFail(c, req_id, f);
+        if (prompt.len == 0 or prompt.len > 128 * 1024)
+            return self.sendError(c, req_id, protocol.code.bad_params, "prompt must be 1 byte to 128 KiB");
+        if (self.turnq.count() >= max_queued)
+            return self.sendError(c, req_id, protocol.code.limit_reached, std.fmt.allocPrint(a, "the turn queue is full ({d} waiting, governor.max_queued_turns); retry later", .{self.turnq.count()}) catch "the turn queue is full");
+        if (self.turnq_bytes + prompt.len > max_queued_prompt_bytes)
+            return self.sendError(c, req_id, protocol.code.limit_reached, "queued prompts hold too much memory; retry later");
+        const nm = self.gpa.dupe(u8, name) catch return self.sendError(c, req_id, protocol.code.internal, "out of memory");
+        const pr = self.gpa.dupe(u8, prompt) catch {
+            self.gpa.free(nm);
+            return self.sendError(c, req_id, protocol.code.internal, "out of memory");
+        };
+        const q: QueuedTurn = .{
+            .conn_id = if (detach) 0 else c.id,
+            .reply_conn = if (detach) c.id else 0,
+            .req_id = req_id,
+            .name = nm,
+            .prompt = pr,
+            .timeout_s = timeout_s,
+            .uid = c.uid,
+            .gid = c.gid,
+            .since_ms = loop_mod.nowMs(),
+            .created_ms = ck.created_ms,
+            .owner = self.backend.owner(name),
+        };
+        _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
+            self.gpa.free(nm);
+            self.gpa.free(pr);
+            return self.sendError(c, req_id, protocol.code.internal, "out of memory");
+        };
+        self.turnq_bytes += pr.len;
+        self.turnq_dirty = true;
+    }
+
+    /// Why queued turn `q` may not run (any more): it waited past
+    /// governor.queue_timeout, or its instance was destroyed, replaced by a
+    /// same-name instance, re-owned, hibernated or storage-stopped. null =
+    /// it may. `checks` caches turn_check per instance for one pass.
+    fn queuedRefusal(self: *Server, a: std.mem.Allocator, q: *const QueuedTurn, now: i64, checks: ?*std.StringHashMapUnmanaged(be.TurnCheck)) ?protocol.ErrorBody {
+        const lim = self.turnq_timeout_ms;
+        if (lim > 0 and now - q.since_ms >= @as(i64, @intCast(@min(lim, std.math.maxInt(i32)))))
+            return .{ .code = protocol.code.timeout, .message = std.fmt.allocPrint(a, "turn on '{s}' waited {d} s in the admission queue without a free slot (governor.queue_timeout); {d} turns still queued; see `pelican status`", .{ q.name, @divTrunc(now - q.since_ms, 1000), self.turnq.count() -| 1 }) catch "turn timed out in the admission queue" };
+        const ck: be.TurnCheck = blk: {
+            if (checks) |m| if (m.get(q.name)) |hit| break :blk hit;
+            const r = self.backend.turnCheck(a, q.name) orelse return null;
+            if (r.queue_timeout_ms) |t| self.turnq_timeout_ms = t;
+            // Keyed by a copy: the entry (and its name) may be freed.
+            if (checks) |m| m.put(a, a.dupe(u8, q.name) catch break :blk r, r) catch {};
+            break :blk r;
+        };
+        if (ck.err) |e| {
+            if (std.mem.eql(u8, e.code, protocol.code.not_found))
+                return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' was destroyed while this turn was queued; the turn was dropped", .{q.name}) catch "instance destroyed; queued turn dropped" };
+            return .{ .code = e.code, .message = std.fmt.allocPrint(a, "queued turn dropped: {s}", .{e.message}) catch e.message };
+        }
+        const same_owner = if (q.owner) |o| (if (self.backend.owner(q.name)) |now_o| now_o == o else false) else self.backend.owner(q.name) == null;
+        if (ck.created_ms != q.created_ms or !same_owner)
+            return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' was destroyed and replaced while this turn was queued; the turn was dropped (it never runs on another instance)", .{q.name}) catch "instance replaced; queued turn dropped" };
+        return null;
+    }
+
+    /// Fail queued turn `q` (already removed): its client gets the error,
+    /// a detached turn a `<inst>.turn.error` event for its owner (or the
+    /// pending `--detach` reply).
+    fn refuseQueued(self: *Server, a: std.mem.Allocator, q: QueuedTurn, f: protocol.ErrorBody) void {
+        defer self.freeQueued(q);
+        if (q.conn_id != 0) {
+            if (self.conns.get(q.conn_id)) |cn| if (!cn.closing) self.sendFail(cn, q.req_id, f);
+            return;
+        }
+        if (q.reply_conn != 0) if (self.conns.get(q.reply_conn)) |cn| if (!cn.closing) return self.sendFail(cn, q.req_id, f);
+        self.log("detached turn on {s}: {s}: {s}", .{ q.name, f.code, f.message });
+        var o = Obj.init(a);
+        o.str(a, "code", f.code) catch {};
+        o.str(a, "message", f.message) catch {};
+        self.turnEvent(null, q.req_id, q.name, "error", o.value(), q.owner);
+    }
+
+    /// Drop every queued turn that may no longer run (queuedRefusal).
+    fn sweepQueuedTurns(self: *Server) void {
+        if (self.turnq.count() == 0) return;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var checks: std.StringHashMapUnmanaged(be.TurnCheck) = .empty;
+        const now = loop_mod.nowMs();
+        var i: usize = 0;
+        while (i < self.turnq.items.items.len) {
+            const f = self.queuedRefusal(a, &self.turnq.items.items[i].payload, now, &checks) orelse {
+                i += 1;
+                continue;
+            };
+            self.refuseQueued(a, self.turnq.removeAt(i).payload, f);
+        }
+    }
+
+    /// Heads tried per pump step when the first does not fit.
+    const max_head_scan = 16;
+
+    /// Start queued turns while the backend has a slot (fair order:
+    /// governor.admit.Queue.heads). A head refused only for its own kind's
+    /// memory does not block the other instances' heads. Then announce
+    /// what still waits.
+    fn pumpTurns(self: *Server) void {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        var guard: usize = 0;
+        outer: while (self.turnq.count() > 0 and guard < 4096) : (guard += 1) {
+            _ = ar.reset(.retain_capacity);
+            const a = ar.allocator();
+            const hs = self.turnq.heads(a, self, turnBusy, max_head_scan) catch break;
+            for (hs) |idx| {
+                const now = loop_mod.nowMs();
+                // Invalid entries go before any slot check.
+                if (self.queuedRefusal(a, &self.turnq.items.items[idx].payload, now, null)) |f| {
+                    self.refuseQueued(a, self.turnq.removeAt(idx).payload, f);
+                    continue :outer;
+                }
+                {
+                    const q = &self.turnq.items.items[idx].payload;
+                    // Client gone or going: cancelled, never started.
+                    if (q.conn_id != 0) if (self.conns.get(q.conn_id)) |cn| {
+                        if (cn.closing) {
+                            self.freeQueued(self.turnq.removeAt(idx).payload);
+                            continue :outer;
+                        }
+                    } else {
+                        self.freeQueued(self.turnq.removeAt(idx).payload);
+                        continue :outer;
+                    };
+                }
+                const slots = self.backend.turnSlots(a, self.turnq.items.items[idx].inst) orelse break :outer;
+                self.turnq_timeout_ms = slots.queue_timeout_ms;
+                if (!slots.open) {
+                    if (slots.kind_bound) continue; // another kind may fit
+                    break :outer;
+                }
+                self.dispatchQueued(a, self.turnq.take(idx).payload, slots);
+                continue :outer;
+            }
+            break;
+        }
+        self.announceQueued();
+    }
+
+    fn dispatchQueued(self: *Server, a: std.mem.Allocator, q: QueuedTurn, slots: be.TurnSlots) void {
+        defer self.freeQueued(q);
+        const conn: ?*Conn = if (q.conn_id != 0) self.conns.get(q.conn_id) else null;
+        const reply: ?*Conn = if (q.reply_conn != 0) self.conns.get(q.reply_conn) else null;
+        switch (self.backend.turn(a, .{ .uid = q.uid, .gid = q.gid }, .{ .name = q.name, .prompt = q.prompt, .timeout_s = q.timeout_s })) {
+            .fail => |f| {
+                if (conn) |cn| return self.sendFail(cn, q.req_id, f);
+                if (reply) |cn| if (!cn.closing) return self.sendFail(cn, q.req_id, f);
+                self.log("detached turn on {s}: {s}: {s}", .{ q.name, f.code, f.message });
+                var o = Obj.init(a);
+                o.str(a, "code", f.code) catch {};
+                o.str(a, "message", f.message) catch {};
+                self.turnEvent(null, q.req_id, q.name, "error", o.value(), q.owner);
+            },
+            .ok => |th| {
+                {
+                    var o = Obj.init(a);
+                    o.int(a, "waited_ms", @max(0, loop_mod.nowMs() - q.since_ms)) catch {};
+                    o.int(a, "live", slots.live + 1) catch {};
+                    o.int(a, "limit", slots.limit) catch {};
+                    o.boolean(a, "detached", q.conn_id == 0) catch {};
+                    self.turnEvent(conn, q.req_id, q.name, "started", o.value(), q.owner);
+                }
+                if (reply) |cn| if (!cn.closing) {
+                    var o = Obj.init(a);
+                    o.str(a, "instance", q.name) catch {};
+                    o.boolean(a, "detached", true) catch {};
+                    o.str(a, "state", "running") catch {};
+                    self.sendResult(cn, q.req_id, o.value());
+                };
+                self.startTurn(q.conn_id, conn, q.req_id, q.name, th);
+            },
+        }
+    }
+
+    /// After a pump: every turn still waiting that was not announced yet
+    /// gets its `<inst>.turn.queued` event (place, live/K, why) and, for
+    /// `--detach`, its reply.
+    fn announceQueued(self: *Server) void {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var why: ?be.TurnSlots = null;
+        const total = self.turnq.count();
+        for (self.turnq.items.items, 0..) |*e, i| {
+            const q = &e.payload;
+            if (q.announced) continue;
+            q.announced = true;
+            const now = why orelse (self.backend.turnSlots(a, q.name) orelse be.TurnSlots{ .limit = 0, .live = 0, .open = false });
+            why = now;
+            const conn: ?*Conn = if (q.conn_id != 0) self.conns.get(q.conn_id) else null;
+            var o = Obj.init(a);
+            o.int(a, "position", i + 1) catch {};
+            o.int(a, "queued", total) catch {};
+            o.int(a, "live", now.live) catch {};
+            o.int(a, "limit", now.limit) catch {};
+            o.str(a, "why", now.why) catch {};
+            o.boolean(a, "detached", q.conn_id == 0) catch {};
+            self.turnEvent(conn, q.req_id, q.name, "queued", o.value(), q.owner);
+            if (q.reply_conn != 0) {
+                if (self.conns.get(q.reply_conn)) |cn| if (!cn.closing) {
+                    var r = Obj.init(a);
+                    r.str(a, "instance", q.name) catch {};
+                    r.boolean(a, "detached", true) catch {};
+                    r.str(a, "state", "queued") catch {};
+                    r.int(a, "position", i + 1) catch {};
+                    self.sendResult(cn, q.req_id, r.value());
+                };
+                q.reply_conn = 0;
+            }
+        }
     }
 
     /// Kill a turn's whole process tree: cgroup.kill on its instance
@@ -1519,7 +1889,11 @@ pub const Server = struct {
                 _ = self.execs.swapRemove(i);
                 break;
             };
-            return self.freeExec(e);
+            self.freeExec(e);
+            // A slot is free: queued turns start at the end of this step
+            // (not here, mid-iteration over execs).
+            self.turnq_dirty = true;
+            return;
         }
         if (e.exited and e.out_fd < 0 and e.err_fd < 0) {
             if (c) |conn| {

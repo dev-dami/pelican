@@ -88,6 +88,7 @@ const std = @import("std");
 
 pub const policy = @import("policy.zig");
 pub const sim = @import("sim.zig");
+pub const admit = @import("admit.zig");
 pub const Policy = policy.Policy;
 
 const MiB: u64 = 1 << 20;
