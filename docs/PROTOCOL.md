@@ -621,16 +621,24 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
   `A-Za-z0-9._-`, not starting with `.` or `-`; default `c<N>`), optional
   `op`: `create` (default), `list`, `rm` (`rm` needs `checkpoint`). A
   checkpoint is taken only between turns (`busy` while a turn runs); a
-  running program is frozen (`cgroup.freeze`) for the copy and thawed after.
-  Files are reflinked (FICLONE) where the filesystem allows, else copied.
+  running program is frozen (`cgroup.freeze`) for the copy only and thawed
+  right after (`frozen_ms` in the result says how long). Files are
+  reflinked (FICLONE) where the filesystem allows, else copied; credential
+  files of the agent home are left out, only `user.*` and
+  `trusted.overlay.*` xattrs are copied. With no `checkpoint`, past `c999999999`
+  the create is refused (`limit_reached`): give a name.
   `bytes` counts the allocated blocks of the copied trees. Refused with
   `limit_reached` when the instance's live usage + its checkpoints + the new
   one would pass `instance.storage_max`, when all instances + all
-  checkpoints would pass `host.storage`, or past 32 checkpoints per
-  instance; `exists` for a name already taken. The create also writes the
+  checkpoints would pass `host.storage` (checked again after the copy with
+  its real size), past min(1,000,000, `instance.inodes_max`) entries, or
+  past 32 checkpoints per instance; `exists` for a name already taken. The create also writes the
   store checkpoint `checkpoint` always wrote.
 - `restore` params: `name`, `checkpoint`. Stops the instance (a running turn
-  is killed), replaces upper, workspace and agent home with the checkpoint's,
+  is killed), copies the checkpoint into a stage beside the live trees and
+  swaps upper, workspace and agent home in by rename (a failed copy changes
+  nothing; a crash mid-swap is finished at the next daemon start; the live
+  credential files are kept),
   puts the checkpoint's session back in agent.json (gateway usage counters
   stay), and resumes the instance if it was running. `state` is the state
   after it.
@@ -642,7 +650,8 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
   its own (minted by its first turn). An agent's first turn resumes the
   copied session as a fork: `claude --resume <id> --fork-session` or `codex
   exec fork <id>`, so it gets a new session id with the old history
-  (`session_fork` names the form). Instances with a program are refused
+  (`session_fork` names the form). Setuid/setgid bits are cleared and no
+  credential file is copied. Instances with a program are refused
   (`unsupported`) in this build.
 - Events (daemon only, to the instance's owner and admins):
   `instance.checkpointed` `{instance, checkpoint, bytes}`,
