@@ -758,8 +758,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
             error.BadUpstream => P.mk(arena, u[0], "{s}: '{s}' is not an https://host[:port][/path] URL", .{ u[0], u[1] }),
         };
     }
-    if (ag.@"gateway.max_request_body" < 64 << 10 or ag.@"gateway.max_request_body" > 1 << 30)
-        return P.mk(arena, "agents.gateway.max_request_body", "agents.gateway.max_request_body must be between 64KiB and 1GiB", .{});
+    if (ag.@"gateway.max_request_body" < 64 << 10 or ag.@"gateway.max_request_body" > egress_gateway.default_max_buffered_total)
+        return P.mk(arena, "agents.gateway.max_request_body", "agents.gateway.max_request_body must be between 64KiB and 64MiB (the daemon buffers at most 64MiB of request bodies at once)", .{});
     if (ag.@"gateway.extra_paths".len > 64) return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths has more than 64 entries", .{});
     for (ag.@"gateway.extra_paths") |x| if (!egress_gateway.validExtraPath(x))
         return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths: '{s}' is not \"METHOD /anthropic/<path>\" or \"METHOD /openai/v1/<path>\" (upper-case method, no query, no empty, '.' or '..' segment)", .{x});
@@ -1200,7 +1200,7 @@ pub const default_template =
     \\gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
     \\gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
     \\gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
-    \\gateway.max_request_body = "16MiB"   # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
+    \\gateway.max_request_body = "8MiB"    # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
     \\max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
     \\
     \\[governor]

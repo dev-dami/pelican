@@ -96,7 +96,7 @@ creds.codex_auth_json_file = ""      # ChatGPT login: the instance CAN read it (
 gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
 gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
 gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
-gateway.max_request_body = "16MiB"   # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
+gateway.max_request_body = "8MiB"    # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
 max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
 
 # Actions run a command in an instance when an event arrives. Example:

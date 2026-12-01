@@ -673,7 +673,9 @@ turn timeout.
   reader/writer (system CA bundle loaded once, host name verified),
   forward the body (Content-Length as is, chunked re-chunked without
   trailers; CRLF only; under a budget an OpenAI Content-Length body is
-  read whole first, up to `max_request_body` (413 past it), so an
+  read whole first, up to `max_request_body` (413 past it; all gateways
+  together hold at most `max_buffered_total`, 64 MiB, via the shared
+  `global_buffered` counter, else 503 + Retry-After, nothing reserved), so an
   inserted `max_output_tokens` goes with the new Content-Length:
   `readBody` + `capInPlace`; request bodies are never chunked upstream
   unless the client sent them chunked), then parse the response head (ambiguous framing

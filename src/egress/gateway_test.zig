@@ -722,6 +722,28 @@ test "gateway: under a budget an OpenAI body's max_output_tokens is capped, or i
     try testing.expect(std.mem.indexOf(u8, r, "max_request_body") != null);
     try testing.expectEqual(sent, mock.requests.load(.acquire));
     try testing.expectEqual(@as(u64, 0), g.reserved);
+    // The daemon-wide buffered-body cap is used up (by other gateways):
+    // 503 with Retry-After, nothing reserved or sent; served once freed.
+    var others: gw.BufferedBytes = .{ .counter = &gw.global_buffered, .cap = std.math.maxInt(u64) };
+    try testing.expect(others.take(gw.default_max_buffered_total));
+    r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\"}", &buf);
+    others.give();
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, r, "\r\nRetry-After: 1\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, r, "gateway busy") != null);
+    try testing.expectEqual(sent, mock.requests.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), g.reserved);
+    mock.until = "}";
+    r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\"}", &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+    try waitSettled(g, 1);
+    // Returned when the request ends (just after it settles).
+    var w: u32 = 0;
+    while (gw.global_buffered.load(.acquire) != 0) : (w += 10) {
+        if (w > 3000) return error.TestTimeout;
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
 }
 
 test "gateway: under a budget an Anthropic body's max_tokens is capped in place (Content-Length kept, not buffered)" {

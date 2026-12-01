@@ -1211,7 +1211,7 @@ pub fn budgetMessage(buf: []u8, instance: []const u8, max: u64) []const u8 {
     return std.fmt.bufPrint(buf, "daily token budget for instance {s} reached (max_tokens_per_day={d}); resets at 00:00 UTC", .{ instance[0..@min(instance.len, 128)], max }) catch "daily token budget reached (max_tokens_per_day); resets at 00:00 UTC";
 }
 
-pub const default_max_request_body: u64 = 16 << 20;
+pub const default_max_request_body: u64 = 8 << 20;
 
 pub const Options = struct {
     /// The instance's placeholder token (copied).
@@ -1255,6 +1255,10 @@ pub const Options = struct {
     /// max_output_tokens inserted); past it: 413. Upstream request bodies
     /// are never sent chunked when the client sent a length.
     max_request_body: u64 = default_max_request_body,
+    /// All gateways together (`global_buffered`) buffer at most this many
+    /// body bytes at once; a request past it gets 503 with Retry-After,
+    /// nothing reserved.
+    max_buffered_total: u64 = default_max_buffered_total,
     /// For the CA bundle lock (TLS upstreams).
     io: ?std.Io = null,
 };
@@ -1304,6 +1308,77 @@ test "budget: a cut-off request is charged its usage or what was streamed, not t
 
 /// Live gateway connections across every gateway in this process.
 pub var global_live: std.atomic.Value(u32) = .init(0);
+
+/// Request body bytes buffered right now across every gateway in this
+/// process (the daemon): see `BufferedBytes`.
+pub var global_buffered: std.atomic.Value(u64) = .init(0);
+
+/// Daemon-wide cap on buffered request bodies (all gateways together).
+pub const default_max_buffered_total: u64 = 64 << 20;
+
+/// A share of the daemon-wide buffered-body budget (`counter`, at most
+/// `cap` in all). `take` claims `n` bytes or nothing; `give` returns them.
+pub const BufferedBytes = struct {
+    counter: *std.atomic.Value(u64),
+    cap: u64,
+    held: u64 = 0,
+
+    pub fn take(b: *BufferedBytes, n: u64) bool {
+        std.debug.assert(b.held == 0);
+        const before = b.counter.fetchAdd(n, .acq_rel);
+        if (before +| n > b.cap) {
+            _ = b.counter.fetchSub(n, .acq_rel);
+            return false;
+        }
+        b.held = n;
+        return true;
+    }
+
+    pub fn give(b: *BufferedBytes) void {
+        if (b.held == 0) return;
+        _ = b.counter.fetchSub(b.held, .acq_rel);
+        b.held = 0;
+    }
+};
+
+test "BufferedBytes: one shared cap across holders; refused claims take nothing; returned bytes free room" {
+    const t = std.testing;
+    var counter: std.atomic.Value(u64) = .init(0);
+    var a: BufferedBytes = .{ .counter = &counter, .cap = 100 };
+    var b: BufferedBytes = .{ .counter = &counter, .cap = 100 };
+    var c: BufferedBytes = .{ .counter = &counter, .cap = 100 };
+    try t.expect(a.take(60));
+    try t.expect(!b.take(41)); // 60 + 41 > 100
+    try t.expectEqual(@as(u64, 60), counter.load(.acquire));
+    try t.expect(b.take(40)); // exactly the cap
+    try t.expect(!c.take(1));
+    a.give();
+    a.give(); // idempotent
+    try t.expectEqual(@as(u64, 40), counter.load(.acquire));
+    try t.expect(c.take(60));
+    b.give();
+    c.give();
+    try t.expectEqual(@as(u64, 0), counter.load(.acquire));
+    // Many threads racing: the counter never passes the cap and ends at 0.
+    const W = struct {
+        fn run(ctr: *std.atomic.Value(u64), peak: *std.atomic.Value(u64)) void {
+            for (0..2000) |_| {
+                var h: BufferedBytes = .{ .counter = ctr, .cap = 100 };
+                if (h.take(30)) {
+                    _ = peak.fetchMax(ctr.load(.acquire), .acq_rel);
+                    h.give();
+                }
+            }
+        }
+    };
+    var peak: std.atomic.Value(u64) = .init(0);
+    var th: [4]std.Thread = undefined;
+    for (&th) |*x| x.* = try std.Thread.spawn(.{}, W.run, .{ &counter, &peak });
+    for (th) |x| x.join();
+    try t.expectEqual(@as(u64, 0), counter.load(.acquire));
+    // Transient over-adds are rolled back; held bytes alone never pass 90.
+    try t.expect(peak.load(.acquire) <= 100 + 3 * 30);
+}
 
 pub const Usage = struct {
     requests: std.atomic.Value(u64) = .init(0),
@@ -1819,6 +1894,14 @@ pub const Gateway = struct {
         } else 0;
         if (buffered_len > g.opts.max_request_body)
             return g.refuseFmt(cfd, .payload_too_large, is_oai, "request body of {d} bytes is over the gateway's limit of {d} ([agents.gateway] max_request_body)", .{ buffered_len, g.opts.max_request_body });
+        // Daemon-wide: all gateways together buffer at most
+        // max_buffered_total bytes; claimed before anything is reserved.
+        var held: BufferedBytes = .{ .counter = &global_buffered, .cap = g.opts.max_buffered_total };
+        defer held.give();
+        if (buffered_len > 0 and !held.take(buffered_len + cap_slack)) {
+            _ = g.usage.refused.fetchAdd(1, .monotonic);
+            return respondRetry(cfd, .unavailable, "gateway busy: too many large request bodies buffered on this host at once, retry", is_oai, 1);
+        }
         if (rw.expect_continue) {
             if (!proxy.writeAllPoll(cfd, "HTTP/1.1 100 Continue\r\n\r\n", g.stop_fd, g.opts.idle_timeout_ms)) return;
         }
@@ -2300,6 +2383,12 @@ fn jsonStr(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
 }
 
 fn respond(fd: fd_t, s: Status, why: []const u8, openai: bool) void {
+    respondRetry(fd, s, why, openai, null);
+}
+
+/// `respond`; `retry_secs`: the client may retry (`x-should-retry: true`,
+/// `Retry-After`).
+fn respondRetry(fd: fd_t, s: Status, why: []const u8, openai: bool, retry_secs: ?u32) void {
     var body_buf: [1536]u8 = undefined;
     var bw: std.Io.Writer = .fixed(&body_buf);
     if (openai) {
@@ -2327,7 +2416,9 @@ fn respond(fd: fd_t, s: Status, why: []const u8, openai: bool) void {
     }
     var buf: [2048]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    w.print("HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nx-should-retry: false\r\nConnection: close\r\n\r\n{s}", .{ @intFromEnum(s), s.reason(), bw.buffered().len, bw.buffered() }) catch return;
+    w.print("HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n", .{ @intFromEnum(s), s.reason(), bw.buffered().len }) catch return;
+    if (retry_secs) |r| w.print("x-should-retry: true\r\nRetry-After: {d}\r\n", .{r}) catch return else w.writeAll("x-should-retry: false\r\n") catch return;
+    w.print("Connection: close\r\n\r\n{s}", .{bw.buffered()}) catch return;
     _ = linux.sendto(fd, w.buffered().ptr, w.buffered().len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
 }
 
