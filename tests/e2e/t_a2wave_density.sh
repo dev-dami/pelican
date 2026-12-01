@@ -9,8 +9,8 @@
 #
 # Phase A (auto K): spawn --agent xN, then a wave where every agent takes 2-3
 # turns at random times over A2W_WINDOW seconds (default 480). Phase B
-# (max_live_turns = 8): A2W_BURST agents (default 80) each submit two more
-# turns at once, arriving within 60 s, so a deep queue forms. Asserts: 0 failed turns;
+# (max_live_turns = 8): A2W_BURST agents (default 60) each submit three more
+# turns at once, arriving within A2W_BURST_WINDOW (45 s), so a deep queue forms. Asserts: 0 failed turns;
 # every turn after an agent's first resumed its saved session (session event
 # resumed=true with the same id, and the mock saw the agent's first prompt in
 # the history); no process in an instance between its turns; peak memory of
@@ -20,9 +20,9 @@
 # instance (data dir, env dumps, live /proc/<pid>/environ, daemon log).
 # Prints a results table and writes it to tests/e2e/results/a2wave-<date>[-rootless].txt
 # (A2W_RESULTS overrides; A2W_RESULTS=- skips the file).
-# Under tests/e2e/run.sh it runs N=20 (window 60 s, burst 16) and writes no
-# results file, unless PELICAN_DENSITY=1. Runtime at N=200: ~15 min.
-# Knobs: A2W_KEEP (dir for turns.jsonl + status traces), A2W_TURN_TIMEOUT, A2W_PSI_MAX (PSI gate, default 0 = off), A2W_N, A2W_WINDOW, A2W_BURST, A2W_K (phase B limit), A2W_MEMORY (host.memory).
+# Under tests/e2e/run.sh it runs N=20 (wave 40 s, burst 12 agents x 3 turns in
+# 15 s, each phase cut at window + 150 s) and writes no results file, unless PELICAN_DENSITY=1. Runtime at N=200: ~15 min.
+# Knobs: A2W_BURST_WINDOW (s, default 45), A2W_SLACK (deadline = window + slack), A2W_KEEP (dir for turns.jsonl + status traces), A2W_TURN_TIMEOUT, A2W_PSI_MAX (PSI gate, default 0 = off), A2W_N, A2W_WINDOW, A2W_BURST, A2W_K (phase B limit), A2W_MEMORY (host.memory).
 # Creates: mktemp dirs, cgroups /sys/fs/cgroup/pelican-test-a2wave-<pid>[-h]
 # (root), users ptsb<pid> (sandbox) / pta2w<pid> (--rootless); removes
 # exactly those. No real API is called (fake keys, 127.0.0.1 only).
@@ -36,7 +36,8 @@ DRIVER="${A2W_DRIVER:-$repo/tests/e2e/a2wave_driver.js}"
 T_START=$(date +%s)
 # Under tests/e2e/run.sh: a reduced rung (~3 min) unless PELICAN_DENSITY=1.
 if [[ ${PELICAN_E2E_RUNNER:-} == 1 && ${PELICAN_DENSITY:-} != 1 ]]; then
-  export A2W_N="${A2W_N:-20}" A2W_WINDOW="${A2W_WINDOW:-60}" A2W_BURST="${A2W_BURST:-16}" A2W_RESULTS="${A2W_RESULTS:--}"
+  export A2W_N="${A2W_N:-20}" A2W_WINDOW="${A2W_WINDOW:-40}" A2W_BURST="${A2W_BURST:-12}" A2W_BURST_WINDOW="${A2W_BURST_WINDOW:-15}" \
+    A2W_SLACK="${A2W_SLACK:-150}" A2W_RESULTS="${A2W_RESULTS:--}"
 fi
 
 find_bins() {
@@ -60,6 +61,7 @@ if [[ "${1:-}" == "--rootless" ]]; then
   command -v setpriv >/dev/null || { echo "SKIP: no setpriv"; exit 0; }
   rl_user="pta2w$$"; rl_user="${rl_user:0:31}"; rl_created=0 rl_cg="/sys/fs/cgroup/pelican-test-a2wave-rl-$$" rl_cg_created=0
   rl_work="$(mktemp -d /tmp/pelican-a2wave-rl-XXXX)"
+  [[ -n $rl_work && -d $rl_work && $rl_work == /tmp/pelican-a2wave-rl-* ]] || { echo "Bail out! mktemp failed ($rl_work)"; exit 1; }
   rl_cleanup() {
     if [[ $rl_cg_created -eq 1 && -d $rl_cg ]]; then
       local d
@@ -106,7 +108,8 @@ fi
 
 find_bins || { echo "SKIP: needs node, claude, codex"; exit 0; }
 is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
-N="${A2W_N:-200}" WINDOW="${A2W_WINDOW:-480}" BURST="${A2W_BURST:-80}" KB="${A2W_K:-8}" HOSTMEM="${A2W_MEMORY:-1200MiB}"
+N="${A2W_N:-200}" WINDOW="${A2W_WINDOW:-480}" BURST="${A2W_BURST:-60}" KB="${A2W_K:-8}" HOSTMEM="${A2W_MEMORY:-1200MiB}"
+BWIN="${A2W_BURST_WINDOW:-45}" SLACK="${A2W_SLACK:-420}" BTURNS=3
 D=""
 if [[ $is_root -eq 0 && ${A2W_DELEGATED:-} == 1 ]]; then
   # Rootless in a delegated cgroup D: the client, mock and driver sit in
@@ -115,21 +118,7 @@ if [[ $is_root -eq 0 && ${A2W_DELEGATED:-} == 1 ]]; then
   mkdir "$D/cli" "$D/dmn" && echo $$ >"$D/cli/cgroup.procs" && echo "+cpu +memory +pids" >"$D/cgroup.subtree_control" \
     || { echo "Bail out! set up cli/dmn under the delegated $D"; exit 1; }
 fi
-work="$(mktemp -d "${A2T_WORK_PARENT:-/tmp}/pelican-a2wave-XXXX")"; chmod 755 "$work"
-export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
-unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
-mkdir -p "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"; chmod 700 "$PELICAN_RUN_DIR"
-logf="$work/daemon-a2wave.log"; reqlog="$work/requests-a2wave.jsonl"; : >"$reqlog"
-cg="" cg_ours=0 hc="" hc_ours=0 sb="" sb_created=0 daemon_pid="" mock_pid=""
-if [[ $is_root -eq 1 ]]; then
-  cg="/sys/fs/cgroup/pelican-test-a2wave-$$"; [[ -e $cg ]] || cg_ours=1
-  # Helpers (mock, driver, clients) in their own capped test cgroup.
-  hc="/sys/fs/cgroup/pelican-test-a2wave-$$-h"
-  if [[ ! -e $hc ]] && mkdir "$hc"; then hc_ours=1; echo 512M >"$hc/memory.max"; echo $$ >"$hc/cgroup.procs"; fi
-  sb="ptsb$$"; sb="${sb:0:31}"
-  useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb"; exit 1; }
-  sb_created=1
-fi
+work="" cg="" cg_ours=0 hc="" hc_ours=0 sb="" sb_created=0 daemon_pid="" mock_pid="" logf="" reqlog=""
 kill_cgroup_tree() {
   local d; [[ -d $1 ]] || return 0
   while IFS= read -r d; do echo 1 >"$d/cgroup.kill" 2>/dev/null; done < <(find "$1" -depth -type d)
@@ -146,18 +135,38 @@ cleanup() {
   fi
   [[ -n $mock_pid ]] && kill "$mock_pid" 2>/dev/null
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
-  [[ -n ${A2W_LOG_COPY:-} ]] && cp "$logf" "$A2W_LOG_COPY" 2>/dev/null
-  # A2W_KEEP=<dir>: keep the per-turn records, status trace, driver summaries.
-  [[ -n ${A2W_KEEP:-} ]] && mkdir -p "$A2W_KEEP" && cp "$work"/turns.jsonl "$work"/sum-* "$work"/driver-*.err "$A2W_KEEP"/ 2>/dev/null
-  local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
-  rm -rf "$work"
+  if [[ -n $work && -d $work && $work == /tmp/* && $work == */pelican-a2wave-* ]]; then
+    [[ -n ${A2W_LOG_COPY:-} ]] && cp "$logf" "$A2W_LOG_COPY" 2>/dev/null
+    # A2W_KEEP=<dir>: keep the per-turn records, status trace, driver summaries.
+    [[ -n ${A2W_KEEP:-} ]] && mkdir -p "$A2W_KEEP" && cp "$work"/turns.jsonl "$work"/sum-* "$work"/driver-*.err "$A2W_KEEP"/ 2>/dev/null
+    # Only mounts strictly under $work (mount point = field 5 of mountinfo).
+    local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(awk -v w="$work/" 'index($5, w) == 1 {print $5}' /proc/self/mountinfo | sort -r)
+    rm -rf "$work"
+  fi
   if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
   if [[ $hc_ours -eq 1 ]]; then
     echo $$ >/sys/fs/cgroup/cgroup.procs 2>/dev/null
     kill_cgroup_tree "$hc"
   fi
 }
+# Installed before any user, cgroup or directory is created.
 trap cleanup EXIT
+work="$(mktemp -d "${A2T_WORK_PARENT:-/tmp}/pelican-a2wave-XXXX")"
+[[ -n $work && -d $work && $work == /tmp/* && $work == */pelican-a2wave-* ]] || { echo "Bail out! mktemp failed or not under /tmp ($work)"; work=""; exit 1; }
+chmod 755 "$work"
+export PELICAN_CONFIG_DIR="$work/etc" PELICAN_DATA_DIR="$work/data" PELICAN_RUN_DIR="$work/run"
+unset PELICAN_SOCKET PELICAN_CONFIG PELICAN_CGROUP_BASE
+mkdir -p "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"; chmod 700 "$PELICAN_RUN_DIR"
+logf="$work/daemon-a2wave.log"; reqlog="$work/requests-a2wave.jsonl"; : >"$reqlog"
+if [[ $is_root -eq 1 ]]; then
+  cg="/sys/fs/cgroup/pelican-test-a2wave-$$"; [[ -e $cg ]] || cg_ours=1
+  # Helpers (mock, driver, clients) in their own capped test cgroup.
+  hc="/sys/fs/cgroup/pelican-test-a2wave-$$-h"
+  if [[ ! -e $hc ]] && mkdir "$hc"; then hc_ours=1; echo 512M >"$hc/memory.max"; echo $$ >"$hc/cgroup.procs"; fi
+  sb="ptsb$$"; sb="${sb:0:31}"
+  useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb"; exit 1; }
+  sb_created=1
+fi
 
 n=0 failed=0
 ok()    { n=$((n + 1)); echo "ok $n - $*"; }
@@ -166,6 +175,21 @@ check() { local what="$1"; shift; if "$@"; then ok "$what"; else notok "$what"; 
 diag()  { sed 's/^/# /' <<<"$*"; }
 P()     { timeout 180 "$PELICAN" "$@"; }
 J()     { jq -r "$@"; }
+# rr_bypass: stdin "<instance> start|end" in daemon dispatch order. After an
+# instance's end its next turn is ready; until its next start, count each
+# other instance's starts. Prints the max count and the number of closed
+# windows (an instance's last end opens a window that never closes: ignored).
+rr_bypass() {
+  awk '{ if ($2=="end") { open[$1]=1; next }
+         if ($1 in open) { for (k in cnt) { split(k, p, SUBSEP); if (p[1]==$1) { if (cnt[k]>mx) mx=cnt[k]; delete cnt[k] } } delete open[$1]; w++ }
+         for (o in open) if (o != $1) cnt[o, $1]++ }
+       END { print mx+0, w+0 }'
+}
+# The fairness check can fail: an unfair order (b passes a twice) reads 2.
+[[ "$(printf '%s\n' "a start" "b start" "a end" "b end" "b start" "b end" "b start" "a start" | rr_bypass)" == "2 3" ]] \
+  || { echo "Bail out! rr_bypass self-test (unfair order)"; exit 1; }
+[[ "$(printf '%s\n' "a start" "b start" "a end" "b end" "b start" "a start" | rr_bypass)" == "1 2" ]] \
+  || { echo "Bail out! rr_bypass self-test (fair order)"; exit 1; }
 echo "# t_a2wave: uid=$(id -u) N=$N window=${WINDOW}s burst=$BURST K_b=$KB host.memory=$HOSTMEM work=$work"
 echo "# claude=$CL codex=$CX"
 
@@ -272,7 +296,8 @@ agents_csv="$(IFS=,; echo "${agents[*]}")"
 run_driver() { # phase mode window agents_csv [extra env...]
   local phase=$1 mode=$2 win=$3 list=$4; shift 4
   env "$@" PELICAN="$PELICAN" AGENTS="$list" MODE="$mode" WINDOW_S="$win" PHASE="$phase" SEED=$(( $$ + ${#phase} )) BASE="$base" ROOT_CG="$base" \
-    KEYS="$key_cl,$key_cx" OUT="$work/sum-$phase.json" TURNS_OUT="$work/turns.jsonl" node "$DRIVER" 2>"$work/driver-$phase.err"
+    KEYS="$key_cl,$key_cx" OUT="$work/sum-$phase.json" TURNS_OUT="$work/turns.jsonl" DEADLINE_S=$((win + SLACK)) \
+    node "$DRIVER" 2>"$work/driver-$phase.err"
 }
 
 # --- phase A: the wave, auto K ---------------------------------------------------
@@ -288,9 +313,10 @@ learned_a="$(P status --json 2>/dev/null | jq -c '.turns // .result.turns | {lim
 # --- phase B: burst, max_live_turns = KB -----------------------------------------
 out="$(P config set "governor.max_live_turns=$KB" 2>&1)"; check "config set governor.max_live_turns=$KB" test $? -eq 0 || diag "$out"
 burst_csv="$(printf '%s\n' "${agents[@]}" | awk -v b="$BURST" -v n="$N" 'BEGIN{s=int(n/b); if(s<1)s=1} (NR-1)%s==0 && c<b {print; c++}' | paste -sd,)"
-diag "phase B: $(tr ',' '\n' <<<"$burst_csv" | wc -l) agents x 2 turns (submitted together) arriving within 60 s, K=$KB"
+diag "phase B: $(tr ',' '\n' <<<"$burst_csv" | wc -l) agents x $BTURNS turns (submitted together) arriving within ${BWIN} s, K=$KB"
 cpu2=$(inst_cpu); tb=$(date +%s)
-run_driver b burst 60 "$burst_csv"
+log_b0=$(wc -l <"$logf")
+run_driver b burst "$BWIN" "$burst_csv" BURST_TURNS=$BTURNS
 cpu3=$(inst_cpu); tb_end=$(date +%s)
 sb_json="$work/sum-b.json"
 check "phase B: driver finished" test -s "$sb_json" || diag "$(tail -5 "$work/driver-b.err")"
@@ -301,18 +327,22 @@ T="$work/turns.jsonl"
 for ph in a b; do
   s="$work/sum-$ph.json"; [[ -s $s ]] || continue
   nt="$(J .turns "$s")"; nf="$(J '.failed | length' "$s")"
-  check "phase $ph: 0 failed turns ($nt turns)" test "$nf" -eq 0 -a "$nt" -gt 0 || diag "$(J -c '.failed[:5]' "$s")"
+  check "phase $ph: 0 failed turns ($nt turns, $(J .not_run "$s") not run before the deadline)" test "$nf" -eq 0 -a "$nt" -gt 0 -a "$(J .not_run "$s")" -eq 0 || diag "$(J -c '.failed[:5]' "$s")"
   check "phase $ph: no process in an idle instance between turns (cgroup sampler, $(J .samples "$s") samples)" test "$(J .idle_busy_n "$s")" -eq 0 || diag "$(J -c '.idle_busy' "$s")"
-  # K can drop while turns run (learning): a running turn is never cut, so the
-  # bound is checked where it applies, at each start (the daemon's turn.started
-  # live/limit), plus status, plus the cgroup sampler against the largest K.
-  over_start="$(jq -s --arg ph "$ph" '[.[] | select(.phase==$ph and .live != null and .live > .limit)] | length' "$T")"
-  check "phase $ph: no turn started above K (turn.started live <= limit; status; sampler max $(J .live_max "$s") <= K max $(J .limit_max "$s"))" \
-    test "$over_start" -eq 0 -a "$(J .status_live_over_limit "$s")" -eq 0 -a "$(J .live_max "$s")" -le "$(J .limit_max "$s")" \
-    || diag "starts over K: $over_start; status samples live>limit: $(J .status_live_over_limit "$s"); sampler samples over the K of the last 6 s: $(J .live_over_k "$s")"
+  # The K bound is judged from the daemon's own turn.started event (live
+  # including this turn, and the limit then): every successful turn must
+  # carry a complete one. K can drop while turns run (learning), so the
+  # cgroup sampler and status samples are diagnostics only.
+  nostart="$(jq -s --arg ph "$ph" '[.[] | select(.phase==$ph and .rc==0 and (.started == null or .live == null or .limit == null))] | length' "$T")"
+  over_start="$(jq -s --arg ph "$ph" '[.[] | select(.phase==$ph and .live != null and .limit != null and .live > .limit)] | length' "$T")"
+  check "phase $ph: every successful turn has a complete turn.started event ($nostart missing)" test "$nostart" -eq 0
+  check "phase $ph: no turn started above K (turn.started live <= limit; $over_start over)" test "$over_start" -eq 0 \
+    || diag "starts over K: $over_start"
+  diag "phase $ph: sampler max live $(J .live_max "$s"), K $(J .limit_min "$s")..$(J .limit_max "$s"), status samples live>limit $(J .status_live_over_limit "$s"), sampler samples over the K of the last 6 s $(J .live_over_k "$s")"
   check "phase $ph: turns do not stall on memory (instances' memory.pressure full: $(J '.mem_stall_per_turn_s*100|round/100' "$s") s per turn <= 1 s)" \
     bash -c 'jq -e ".mem_stall_per_turn_s <= 1" "$1" >/dev/null' _ "$s"
-  check "phase $ph: no real key in a live agent process's environ ($(J .environ_checked "$s") environs read)" test "$(J '.key_hits | length' "$s")" -eq 0
+  check "phase $ph: no real key in a live agent process's environ ($(J .environ_checked "$s") environs read, every pid of every live instance each second; $(J .environ_unreadable "$s") unreadable)" \
+    test "$(J '.key_hits | length' "$s")" -eq 0 -a "$(J .environ_checked "$s")" -gt 0 -a "$(J .environ_unreadable "$s")" -eq 0
 done
 nb_ag="$(tr ',' '\n' <<<"$burst_csv" | wc -l)"
 check "phase B: the limit was $KB and the sampler never saw more than $KB live" test "$(J .limit_max "$sb_json")" -eq "$KB" -a "$(J .live_max "$sb_json")" -le "$KB"
@@ -334,22 +364,28 @@ hist_bad="$(jq -s -r --slurpfile R "$reqlog" '
   | select(($r == null) or (($r.m | index($first)) == null)) | "\($p) first=\($first) req=\($r.m)"' "$T")"
 nres="$(jq -s '[group_by(.name)[] | .[1:][]] | length' "$T")"
 check "mock log: all $nres resumed turns sent the agent's earlier history" test -z "$hist_bad" -a "$nres" -gt 0 || diag "$(head -10 <<<"$hist_bad")"
-badkey="$(jq -r --arg a "$key_cl" --arg b "$key_cx" 'select(.key != $a and .key != $b) | .url' "$reqlog" | sort | uniq -c)"
-check "the mock received only the REAL keys (gateway swap; $(wc -l <"$reqlog") requests)" test -z "$badkey" -a -s "$reqlog" || diag "$badkey"
+# Per provider: Anthropic requests carry the real Anthropic key, OpenAI ones the real OpenAI key.
+badkey="$(jq -r --arg a "$key_cl" --arg b "$key_cx" 'select((.url | test("/v1/messages")) and .key != $a or (.url | test("/responses")) and .key != $b or ((.url | test("/v1/messages|/responses")) | not)) | .url' "$reqlog" | sort | uniq -c)"
+n_anth="$(grep -c '"url":"/v1/messages' "$reqlog")"; n_oai="$(grep -c '"url":"[^"]*/responses' "$reqlog")"
+check "the mock received the REAL key of each provider ($n_anth Anthropic, $n_oai OpenAI requests; gateway swap)" test -z "$badkey" -a "$n_anth" -gt 0 -a "$n_oai" -gt 0 || diag "$badkey"
 
-# Fairness under the K=$KB burst (2 turns per agent, so every instance has a
-# FIFO): bounded max wait, and round-robin: while a turn T is ready (queued,
-# its instance free), no other instance starts more than one turn (2 allowed
-# for clock skew between client-side start times and dispatch).
-read -r b_n b_wall_p50 b_wait_max b_rr_max < <(jq -s -r '[.[] | select(.phase=="b")] as $b
+# Fairness under the K=$KB burst ($BTURNS turns per agent submitted together,
+# so each instance has a FIFO): bounded max wait, a backlog really formed, and
+# round-robin measured from the daemon's own dispatch order (its log): once an
+# instance's turn k ends, its turn k+1 is ready (already queued); until it
+# starts, no other instance may start more than one turn. A FIFO-by-arrival
+# or unfair queue lets an instance with 3 queued turns pass twice.
+read -r b_n b_wall_p50 b_wait_max < <(jq -s -r '[.[] | select(.phase=="b")] as $b
   | ($b | map(.end - .started) | sort) as $w
-  | [$b[] | . as $t | ([$b[] | select(.name == $t.name and .k < $t.k) | .end] | max // 0) as $free
-     | ([$t.submit, $free] | max) as $from
-     | [$b[] | select(.name != $t.name and .started > $from and .started < $t.started) | .name] | group_by(.) | map(length) | max // 0] as $rr
-  | "\($b|length) \($w[(($w|length)/2|floor)]) \($b | map(.waited_ms) | max) \($rr | max)"' "$T")
+  | "\($b|length) \($w[(($w|length)/2|floor)]) \($b | map(.waited_ms) | max)"' "$T")
 bound=$(( b_n * b_wall_p50 / KB * 3 / 2 + 30000 ))
 check "phase B fair: max queue wait ${b_wait_max} ms <= 1.5 x drain time + 30 s (${bound} ms)" test "${b_wait_max:-999999999}" -le "$bound"
-check "phase B fair: round-robin, no instance started more than 2 turns while another's turn was ready (max ${b_rr_max})" test "${b_rr_max:-999}" -le 2
+check "phase B: a backlog formed (status queued max $(J .queued_max "$sb_json") >= 2K)" test "$(J .queued_max "$sb_json")" -ge $((2 * KB))
+read -r b_rr_max b_rr_windows < <(tail -n +"$((log_b0 + 1))" "$logf" | grep -aoE 'turn on [a-z0-9]+: ([a-z]+ started|done|timed out after)' \
+  | awk '{n=$3; sub(":","",n); ev=($4=="done"||$4=="timed")?"end":"start"; print n, ev}' \
+  | rr_bypass)
+check "phase B fair: round-robin from daemon order, no instance started twice while another's next turn was ready (max ${b_rr_max}, ${b_rr_windows} windows)" \
+  test "${b_rr_max:-9}" -le 1 -a "${b_rr_windows:-0}" -gt 0
 
 # Memory and processes after the run.
 peak="$(cat "$base/memory.peak" 2>/dev/null || echo 0)"; maxb="$(cat "$base/memory.max" 2>/dev/null)"
@@ -361,8 +397,12 @@ check "no process in any instance after the wave" test "$(live_now)" -eq 0
 
 # The real key: never in the data dir (agent homes, sessions, workspaces with
 # the tool's env dumps), never in the daemon log; the dumps hold the placeholder.
-check "no real key anywhere in the data dir ($(du -sh "$PELICAN_DATA_DIR" 2>/dev/null | cut -f1))" bash -c "! grep -rlF -e '$key_cl' -e '$key_cx' '$PELICAN_DATA_DIR'"
-check "no real key in the daemon log" bash -c "! grep -qF -e '$key_cl' -e '$key_cx' '$logf'"
+# grep: 1 = no match (what we want), 0 = a hit, 2 = an error (no proof): only 1 passes.
+grep -rlF -e "$key_cl" -e "$key_cx" "$PELICAN_DATA_DIR" >"$work/keyhits.txt" 2>"$work/keyerr.txt"; grc=$?
+nfiles="$(find "$PELICAN_DATA_DIR" -type f | wc -l)"
+check "no real key anywhere in the data dir ($nfiles files, $(du -sh "$PELICAN_DATA_DIR" 2>/dev/null | cut -f1); grep rc $grc)" test "$grc" -eq 1 -a "$nfiles" -gt 0 || diag "$(head -5 "$work/keyhits.txt" "$work/keyerr.txt")"
+grep -qF -e "$key_cl" -e "$key_cx" "$logf"; grc=$?
+check "no real key in the daemon log (grep rc $grc)" test "$grc" -eq 1
 envs_ok=0; envs_n=0
 for nm in "${names[@]:0:5}" "${names[@]: -5}"; do
   envs_n=$((envs_n + 1)); e="$(P read "$nm" .wave-env.txt 2>/dev/null)"
@@ -385,7 +425,7 @@ res="$work/results.txt"
   echo "# host: $(nproc) CPUs, $(free -m | awk '/Mem:/{print $2}') MB RAM, load $(cut -d' ' -f1-3 /proc/loadavg) at end; kernel $(uname -r)"
   echo "# claude $("$CL" --version 2>/dev/null | head -1), codex $("$CX" --version 2>/dev/null | head -1); mock: 3 s stream + 1 Bash tool call per turn"
   echo "# N=$N agents (half claude, half codex), host.memory=$HOSTMEM, network=${A2W_NETWORK:-deny} via the credential gateway, PSI gate max ${A2W_PSI_MAX:-0} (0 = off)"
-  echo "# phase a: wave, each agent 2-3 turns at random times over ${WINDOW}s, auto K; phase b: $nb_ag agents x 2 turns (submitted together) within 60 s, max_live_turns=$KB"
+  echo "# phase a: wave, each agent 2-3 turns at random times over ${WINDOW}s, auto K; phase b: $nb_ag agents x $BTURNS turns (submitted together) within ${BWIN} s, max_live_turns=$KB"
   echo
   echo "| phase | turns | K | duration | turns/min | queue wait p50 / p95 | turn wall p50 / p95 | CPU-s/turn measured |"
   echo "|---|---|---|---|---|---|---|---|"
@@ -403,7 +443,7 @@ res="$work/results.txt"
   echo "| CPU-s/turn learned (c_turn) vs measured | $(jq -r '.c_turn_ms/1000' <<<"$learned_b") vs a $(bc -l <<<"scale=2; ($cpu1 - $cpu0) / 1000000 / $(J .turns "$sa")"), b $(bc -l <<<"scale=2; ($cpu3 - $cpu2) / 1000000 / $(J .turns "$sb_json")") (instances' cgroups, cpu.stat) |"
   echo "| memory stall (instances' memory.pressure full) per turn | a $(J '.mem_stall_per_turn_s*100|round/100' "$sa") s, b $(J '.mem_stall_per_turn_s*100|round/100' "$sb_json") s |"
   echo "| status samples with the PSI gate held | a $(J .gate_held "$sa")/$(J .status_n "$sa"), b $(J .gate_held "$sb_json")/$(J .status_n "$sb_json") |"
-  echo "| phase b max wait / max turns one instance started while another was ready | ${b_wait_max} ms / ${b_rr_max} |"
+  echo "| phase b max wait / max turns one instance started while another's next turn was ready | ${b_wait_max} ms / ${b_rr_max} (${b_rr_windows} windows, daemon order) |"
   echo "| disk per agent | $(( disk_kb / N )) KiB (data/instances total $((disk_kb >> 10)) MiB) |"
   echo "| resumed turns checked (session + mock history) | $nres |"
 } >"$res"
