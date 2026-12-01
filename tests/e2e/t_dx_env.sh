@@ -189,7 +189,12 @@ fi
 
 # exec is allowed on the agent instance and joins the same namespaces.
 out="$(P exec $i -- sh -c "pgrep -f 'http[.]server $WEB' >/dev/null && echo same-pidns; python3 -c 'import urllib.request;print(urllib.request.urlopen(\"http://127.0.0.1:$WEB/\").status)'" 2>&1)"
-check "exec on the agent instance sees the dev server (same pid namespace)" grep -q same-pidns <<<"$out" || diag "$out"
+# light has no private /proc (no filesystem view), so pgrep cannot list the
+# namespace's processes there: the pid-namespace checks are full-rung only.
+rung="$(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
+if [[ $rung == full* ]]; then
+  check "exec on the agent instance sees the dev server (same pid namespace)" grep -q same-pidns <<<"$out" || diag "$out"
+fi
 check "exec reaches the dev server over loopback" grep -qx 200 <<<"$(tail -1 <<<"$out")" || diag "$out"
 
 # A second agent session.
@@ -200,7 +205,9 @@ out="$(P turn $i "rev-first-$$" --session rev 2>"$work/t2.err")"; check "turn in
 s_rev="$(sess_field $i rev harness_session)"
 check "session rev has its own harness session" test -n "$s_rev" -a "$s_rev" != "$s_def"
 out="$(P read $i seen-rev.txt 2>&1)"
-check "the turn joined the instance's namespaces (its tool saw the dev server)" test -n "$out" || diag "read: $out"
+if [[ $rung == full* ]]; then
+  check "the turn joined the instance's namespaces (its tool saw the dev server)" test -n "$out" || diag "read: $out"
+fi
 mockset "/__set?cmd=$(urlenc "echo t3 > t3.txt")"
 out="$(P turn $i "second-default-$$" 2>"$work/t3.err")"; check "turn in session default while the dev server runs" test $? -eq 0 || { diag "$out"; diag "$(cat "$work/t3.err")"; }
 check "session default kept its harness session" test "$(sess_field $i default harness_session)" = "$s_def"
