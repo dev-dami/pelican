@@ -14,7 +14,7 @@
 # every turn after an agent's first resumed its saved session (session event
 # resumed=true with the same id, and the mock saw the agent's first prompt in
 # the history); no process in an instance between its turns; peak memory of
-# the pelican cgroup (memory.peak) under host.memory with no OOM kill; live
+# the pelican cgroup (memory.peak) under host.memory with no OOM kill;
 # no turn started above K (turn.started live/limit, status, sampler); the queue is fair (bounded
 # max wait, round-robin across instances); the real keys reach the mock but never an
 # instance (data dir, env dumps, live /proc/<pid>/environ, daemon log).
