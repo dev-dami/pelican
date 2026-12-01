@@ -15,7 +15,7 @@
 # resumed=true with the same id, and the mock saw the agent's first prompt in
 # the history); no process in an instance between its turns; peak memory of
 # the pelican cgroup (memory.peak) under host.memory with no OOM kill; live
-# turns never above K (cgroup sampler and status); the queue is fair (bounded
+# no turn started above K (turn.started live/limit, status, sampler); the queue is fair (bounded
 # max wait, round-robin across instances); the real keys reach the mock but never an
 # instance (data dir, env dumps, live /proc/<pid>/environ, daemon log).
 # Prints a results table and writes it to tests/e2e/results/a2wave-<date>[-rootless].txt
@@ -303,10 +303,15 @@ for ph in a b; do
   nt="$(J .turns "$s")"; nf="$(J '.failed | length' "$s")"
   check "phase $ph: 0 failed turns ($nt turns)" test "$nf" -eq 0 -a "$nt" -gt 0 || diag "$(J -c '.failed[:5]' "$s")"
   check "phase $ph: no process in an idle instance between turns (cgroup sampler, $(J .samples "$s") samples)" test "$(J .idle_busy_n "$s")" -eq 0 || diag "$(J -c '.idle_busy' "$s")"
-  check "phase $ph: live turns never above K (sampler max $(J .live_max "$s"), K $(J .limit_min "$s")..$(J .limit_max "$s"))" \
-    test "$(J .live_over_k "$s")" -eq 0 -a "$(J .status_live_over_limit "$s")" -eq 0
+  # K can drop while turns run (learning): a running turn is never cut, so the
+  # bound is checked where it applies, at each start (the daemon's turn.started
+  # live/limit), plus status, plus the cgroup sampler against the largest K.
+  over_start="$(jq -s --arg ph "$ph" '[.[] | select(.phase==$ph and .live != null and .live > .limit)] | length' "$T")"
+  check "phase $ph: no turn started above K (turn.started live <= limit; status; sampler max $(J .live_max "$s") <= K max $(J .limit_max "$s"))" \
+    test "$over_start" -eq 0 -a "$(J .status_live_over_limit "$s")" -eq 0 -a "$(J .live_max "$s")" -le "$(J .limit_max "$s")" \
+    || diag "starts over K: $over_start; status samples live>limit: $(J .status_live_over_limit "$s"); sampler samples over the K of the last 6 s: $(J .live_over_k "$s")"
   check "phase $ph: turns do not stall on memory (instances' memory.pressure full: $(J '.mem_stall_per_turn_s*100|round/100' "$s") s per turn <= 1 s)" \
-    jq -e '.mem_stall_per_turn_s <= 1' "$s" >/dev/null
+    bash -c 'jq -e ".mem_stall_per_turn_s <= 1" "$1" >/dev/null' _ "$s"
   check "phase $ph: no real key in a live agent process's environ ($(J .environ_checked "$s") environs read)" test "$(J '.key_hits | length' "$s")" -eq 0
 done
 nb_ag="$(tr ',' '\n' <<<"$burst_csv" | wc -l)"
