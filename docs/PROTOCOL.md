@@ -168,8 +168,8 @@ exactly one final response. Events and chunks for that request come before it.
 gets `handshake_required`.
 
 ```
-> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.1.0-alpha.1"}}
-< {"v":1,"id":1,"result":{"server":"pelican 0.1.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
+> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.2.0-alpha.1"}}
+< {"v":1,"id":1,"result":{"server":"pelican 0.2.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
 ```
 
 There are two kinds of version mismatch, and in both the daemon answers and
@@ -230,7 +230,7 @@ Sizes are in bytes and durations in milliseconds.
 
 ```
 > {"v":1,"id":3,"method":"status"}
-< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.1.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
+< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.2.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
    "mode":"root","rung":"full","budget":6442450944,"used":73400320,"active":1,"total":3,"data_dir":"/var/lib/pelican",
    "degraded":["store: journal unavailable (not implemented); events are not durable"],
    "launch":{"ok":true}}}

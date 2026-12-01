@@ -133,7 +133,7 @@ pelican turn helper "unpack repo.tgz here (tar xzf repo.tgz), then run the tests
 
 ## Status
 
-Pre-alpha, heading for `v0.1.0-alpha.1`. One static binary (about 1.05 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
+Alpha, `v0.2.0-alpha.1`. One static binary (about 2 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
 
 Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`, `hibernate`/`resume`, `destroy`, `list`/`status`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
 
