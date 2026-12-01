@@ -131,6 +131,16 @@ pub fn reservationIn(m: *Modules, name: []const u8, kind: admit.Kind, room: u64)
     return admit.clampReserve(r, prior, room);
 }
 
+/// dx-sched: a queued turn's expected reservation for turn-order policies
+/// (bin-packing), without the room clamp (no snapshot: cheap per push).
+pub fn estimate(m: *Modules, a: std.mem.Allocator, name: []const u8) u64 {
+    const kind: admit.Kind = if (turn_mod.readMeta(m, a, name)) |am|
+        (if (agents.Kind.parse(am.kind)) |k| kindOf(k) else .claude)
+    else
+        .claude;
+    return reservationIn(m, name, kind, std.math.maxInt(u64));
+}
+
 /// A turn started on `name` (its instance cgroup fd, -1 = none) with the
 /// reservation it was admitted with (`reservation`).
 pub fn started(m: *Modules, name: []const u8, kind: agents.Kind, cg_fd: i32, token: usize, reserve: u64) void {

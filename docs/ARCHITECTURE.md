@@ -372,6 +372,41 @@ Apply order (daemon): **evict → limits → admits → parent.** `Plan.limits`
 lists `memory.max` decreases before increases, so applying it in order never
 exceeds the total, and admits land only after room was made.
 
+### Scheduler policies (card dx-sched, ADR 0002 §5, `[scheduler] policy`)
+
+`governor.Policy` (src/governor/policy.zig) decides two things and nothing
+else: **ordering** (which queued spawn/resume and which queued turn goes
+next, which resident is evicted first) and **weights** (how the elastic split
+shares discretionary memory, plus optional extra floors). The core clamps
+every output to its invariants: memory.high in [min, max], Σ floors and Σ high
+within the pool, pinned instances never victims, eviction only among what the
+core already marks evictable, every turn still passes the admission memory
+checks (`Gate.decide`). The turn queue takes the policy's `turnBefore` hook in
+`admit.Queue.headsOrdered`/`ranksOrdered`; ties keep the v0.2 round-robin.
+
+| policy | ordering | weights / floors |
+|---|---|---|
+| `fair-share` (default) | v0.2 byte for byte: spawns priority then FIFO, turns round-robin, idle LRU evicted first | cpu_weight × priority |
+| `priority` | highest profile `priority` first (turns age one step per 30 s); lowest priority evicted first | 4× per 64 priority steps |
+| `deadline` | turn/spawn `deadline_ms` earliest first; no deadline = due 5 min after queueing, and that also caps far deadlines (starvation guard) | fair-share |
+| `bin-packing` | largest request first (turns by expected reservation; the pump tries the next head when one does not fit); eviction frees the most inside a tier | fair-share |
+| `reserved` | reserved owners'/profiles' work first; their instances evicted last | `[scheduler.reserved.<name>]` memory split over the matching residents as extra floors (dropped whole if they would pass the floor pool), `cpu_weight` as least weight; turn admission counts the floors, so they are never lent to another owner's turn |
+| `external` | the last accepted proposal (`turn_order`, `admit_order`, `evict_order`) | proposal `weights` clamped to 1..10000 |
+
+`external` (src/governor/external.zig pure, src/daemon/sched.zig I/O): once
+per governor tick the daemon connects to `[scheduler.external] socket`, sends
+one JSON line `sched.snapshot` (budget, instances with owner/profile/state/
+tier/priority/memory, queued spawns, queued turns; no prompts, env or paths)
+and reads one line `sched.propose` within `timeout` (≤ 2 s, 256 KiB cap,
+≤ 4096 ids per list). Unknown ids are dropped, duplicates keep their first
+place, unranked ids follow in fair-share order, stale epochs, wrong types,
+oversized or late replies are refused whole and fair-share decides until the
+next accepted proposal. A proposal never sets limits, the budget, K or
+max_active. `status.scheduler` and the `pelican_scheduler_*` metrics show the
+policy and the last exchange. Known limits: the exchange blocks the daemon
+loop for at most `timeout` per tick; a reservation holds memory only while a
+matching instance is resident (an owner with nothing resident lends it).
+
 ### Park ladder (v0.4, `[governor]`)
 
 For instances with a live program (a dev server, an interactive session)

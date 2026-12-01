@@ -5,6 +5,8 @@
 const std = @import("std");
 const protocol = @import("../protocol/root.zig");
 const config = @import("../config/root.zig");
+const sched_policy = @import("../governor/policy.zig");
+const sched_external = @import("../governor/external.zig");
 
 pub const ErrorBody = protocol.ErrorBody;
 
@@ -424,7 +426,26 @@ pub const Status = struct {
     /// c4-top: measured instance storage in total and host.storage.
     storage_used: u64 = 0,
     storage_limit: u64 = 0,
+    /// dx-sched: the active [scheduler] policy and the external proposer's
+    /// last exchange; null = not reported. Strings are static.
+    scheduler: ?Scheduler = null,
     pub const Queued = struct { name: []const u8, reason: []const u8 };
+    pub const Scheduler = struct {
+        policy: []const u8,
+        /// "none" unless policy = "external": ok, timeout, unreachable,
+        /// garbage, oversized, stale.
+        external: []const u8 = "none",
+        /// A proposal is in force (else fair-share decides).
+        external_active: bool = false,
+        accepted: u64 = 0,
+        refused: u64 = 0,
+        /// Ids dropped and weights clamped in the last accepted proposal.
+        dropped: u32 = 0,
+        clamped: u32 = 0,
+        /// Wall ms of the last exchange; 0 = none.
+        last_ms: i64 = 0,
+        reservations: u32 = 0,
+    };
     pub const Turns = struct {
         live: u32,
         limit: u32,
@@ -574,7 +595,29 @@ pub const Backend = struct {
         /// dx-limits: finish a streamed upload's temp file in the workspace
         /// of `name`: rename `tmp` onto `final` (commit) or remove `tmp`.
         upload_fs: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: UploadFsOp, tmp: []const u8, final: []const u8) Outcome(u64) = null,
+        /// dx-sched: the active policy's turn-order hook (null result = v0.2
+        /// round-robin); asked once per pump. null = round-robin.
+        turn_order: ?*const fn (ptr: *anyopaque) ?sched_policy.TurnOrder = null,
+        /// dx-sched: scheduling metadata of a turn queued now on `name`
+        /// (priority, expected memory, owner, profile). null = defaults.
+        turn_meta: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) sched_policy.TurnMeta = null,
+        /// dx-sched: the queued turns, handed over before each tick (what
+        /// an external proposer sees). null = not needed.
+        sched_queue: ?*const fn (ptr: *anyopaque, q: []const sched_external.QueuedTurn) void = null,
     };
+
+    pub fn turnOrder(b: Backend) ?sched_policy.TurnOrder {
+        const f = b.vt.turn_order orelse return null;
+        return f(b.ptr);
+    }
+    pub fn turnMeta(b: Backend, a: std.mem.Allocator, name: []const u8) sched_policy.TurnMeta {
+        const f = b.vt.turn_meta orelse return .{};
+        return f(b.ptr, a, name);
+    }
+    pub fn schedQueue(b: Backend, q: []const sched_external.QueuedTurn) void {
+        const f = b.vt.sched_queue orelse return;
+        f(b.ptr, q);
+    }
 
     pub fn limits(b: Backend) LiveLimits {
         const f = b.vt.limits orelse return .{};

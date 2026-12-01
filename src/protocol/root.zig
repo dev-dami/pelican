@@ -117,8 +117,8 @@ pub const Method = enum {
 };
 
 /// Features this daemon implements (hello/status `features`; ADR 0002
-/// "protocol negotiation"): dx-limits, dx-env, dx-profiles, dx-lifecycle.
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "profiles", "lifecycle" };
+/// "protocol negotiation"): dx-limits, dx-env, dx-profiles, dx-lifecycle, dx-sched.
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "profiles", "lifecycle", "scheduler" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -613,6 +613,8 @@ const param_rules = [_]ParamRule{
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },
     .{ .method = .turn, .key = "timeout_s", .kind = .uint },
+    // dx-sched: start within this many ms (scheduler policy "deadline").
+    .{ .method = .turn, .key = "deadline_ms", .kind = .uint },
     .{ .method = .turn, .key = "detach", .kind = .boolean },
     .{ .method = .exec, .key = "argv", .kind = .str_array },
     .{ .method = .read, .key = "path", .kind = .string },
