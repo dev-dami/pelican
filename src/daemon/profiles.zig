@@ -349,6 +349,8 @@ test "parse: profiles, defaults inherit [instance], unknown key refused" {
         \\network = "default"
         \\[profiles.big]
         \\memory_max = "2GiB"
+        \\[networks.default]
+        \\outbound = "public"
         \\
     );
     try t.expectEqual(@as(usize, 2), c.profiles.len);
@@ -367,6 +369,9 @@ test "parse: profiles, defaults inherit [instance], unknown key refused" {
     try t.expectError(error.InvalidConfig, config.parseDiag(ar.allocator(), "[profiles.x]\nmemory_min = \"2GiB\"\nmemory_max = \"1GiB\"\n", &d));
     try t.expectError(error.InvalidConfig, config.parseDiag(ar.allocator(), "[profiles.X]\ncpu_weight = 5\n", &d));
     try t.expectError(error.InvalidConfig, config.parseDiag(ar.allocator(), "[profiles.x]\nnetwork = \"Bad Name\"\n", &d));
+    // dx-net: a profile's network must name a [networks.<name>].
+    try t.expectError(error.InvalidConfig, config.parseDiag(ar.allocator(), "[profiles.x]\nnetwork = \"nope\"\n", &d));
+    try t.expect(std.mem.indexOf(u8, d.msg, "no [networks.nope]") != null);
     try t.expectError(error.InvalidConfig, config.parseDiag(ar.allocator(), "[instance]\nprofile = \"nope\"\n", &d));
     try t.expect(std.mem.indexOf(u8, d.msg, "names no [profiles.nope]") != null);
     try t.expectError(error.InvalidConfig, config.parseDiag(ar.allocator(), "[profiles]\nx = 1\n", &d));

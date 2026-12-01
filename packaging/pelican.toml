@@ -194,5 +194,27 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # swap_max = "0"
 # hibernate = true           # false = never evicted or parked by the governor
 # lifecycle = "reactive"     # a name, used by [lifecycle] (later)
-# network = "default"        # a name, used by [networks.*] (later)
+# network = "dev"            # a [networks.<name>] (below)
+
+# Networks (dx-net). Named policies for `spawn --network <name>` or a profile's
+# `network`; [instance.network] (same keys) replaces [security] network /
+# egress_allow as the default. Everything is a userspace relay into the
+# instance's own net namespace; the host namespace is never offered.
+# [networks.dev]
+# mode = "isolated"          # isolated | deny (host: only [instance.network])
+# outbound = "allowlist"     # public | allowlist | none (the CONNECT proxy)
+# allow = ["github.com", "*.npmjs.org"]
+# ports = [443, 80]          # CONNECT destination ports (default [443])
+# forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
+# unix_sockets = false       # AF_UNIX inside (full rung only; else refused)
+# project = false            # same-owner members reach each other by name
+# expose = [8000]            # ports members offer their project peers
+# [instance.ports]           # `pelican port <instance> <port>`
+# bind = "127.0.0.1"         # where token-authenticated listeners bind
+# max = 8                    # forwards per instance
+# enabled = true
+# [network]                  # caps over all instances
+# max_forwards = 256
+# max_project_links = 1024
+# max_relay_connections = 512
 

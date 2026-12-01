@@ -1135,10 +1135,12 @@ pub const Modules = struct {
             defer if (close_fd) fsx.closeFd(fd);
             const ns = egress.proxy.NsId.ofFd(fd) orelse return error.NetnsUnverifiable;
             if (ns.eql(host)) {
-                if (self.cfg.security.network == .host) continue;
+                // dx-net: the instance's own policy (legacy: [security] network).
+                const pmode = net_mod.policyOf(self, id).mode;
+                if (pmode == .host) continue;
                 // Deny on a host that refused the namespace: launched with
                 // the no-sockets seccomp fallback (its launch record says so).
-                if (self.cfg.security.network == .deny and self.net_fallback.contains(id)) continue;
+                if (pmode == .deny and self.net_fallback.contains(id)) continue;
                 self.say("restart: {s}: pid {d} runs in the host network namespace but security.network = \"{s}\" requires its own; refusing to re-adopt it (it is stopped; resume starts it isolated)", .{ id, pid, @tagName(self.cfg.security.network) });
                 return error.HostNetns;
             }

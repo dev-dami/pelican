@@ -615,8 +615,8 @@ swap_max = "0"
 memory_min = "256MiB"
 memory_max = "2GiB"
 hibernate = false            # never evicted or parked by the governor
-lifecycle = "resident"       # names, validated by the lifecycle / network
-network = "default"          # features when they land; stored as given
+lifecycle = "resident"       # a name, validated by the lifecycle feature
+network = "backend"          # must name a [networks.backend] (see Networks)
 ```
 
 - A key left out takes the `[instance]` value. Unknown keys are refused
@@ -640,6 +640,69 @@ network = "default"          # features when they land; stored as given
 - `pelican list` has a PROFILE column; `pelican status <n>` prints
   `profile: <name>`. Profiles are edited in the file (`config set` does not
   write `profiles.*` keys), then `pelican config reload`.
+
+### Networks and port forwarding (`[networks.<name>]`, `pelican port`)
+
+Each instance gets a network policy: `pelican spawn <n> --network <name>`,
+else its profile's `network`, else `[instance.network]` (same keys), else the
+v0.2 `[security] network` / `egress_allow` (`allow` = mode `isolated` with
+outbound `public`, or `allowlist` with the list; any CONNECT port).
+
+```toml
+[networks.backend]
+mode = "isolated"            # isolated | deny ("host" only in [instance.network])
+outbound = "allowlist"       # public | allowlist | none: the CONNECT proxy (127.0.0.1:3128)
+allow = ["github.com", "*.npmjs.org"]
+ports = [443, 22]            # CONNECT destination ports; default [443]
+forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
+unix_sockets = false         # AF_UNIX inside the instance (full rung only)
+project = true               # same-owner instances on it reach each other by name
+expose = [8000]              # ports each member offers its peers
+```
+
+- **forward**: for clients that ignore proxies (database drivers, ssh). On the
+  full rung each endpoint listens inside the instance on `127.78.0.<i>:<port>`
+  (i = its position, from 1) and its host name maps there in the instance's
+  `/etc/hosts` (a daemon-owned file bound read-only; an IP literal gets no
+  name); on light it listens on `127.0.0.1:<port>`. The daemon resolves and
+  dials the endpoint from its own namespace. Forward entries are operator
+  config and count as exact allow entries (private and loopback addresses are
+  allowed, as for an exact `egress_allow` entry).
+- **project**: instances of one owner on the same project network get
+  `<instance>` and `<instance>.<network>.pelican` in `/etc/hosts`
+  (127.77.x.y), served by a relay in the member's namespace that dials
+  `127.0.0.1:<port>` inside the peer's own namespace, for the peer's `expose`
+  ports only. Members never share a namespace; another owner's instances on
+  the same network name are never linked or named. Links follow the
+  instances: hibernate drops them, resume brings them back. Names need the
+  full rung (light: no mount namespace, so no hosts file).
+- **unix_sockets**: picks the seccomp filter that allows AF_UNIX for that
+  launch only, and only on the full rung (own mount and net namespace: pathname
+  sockets resolve inside the rootfs, abstract ones are per netns). On light
+  or limits_only the spawn is refused with a message, never silently relaxed.
+- **deny**: no proxy, no forwards, no links.
+- Bandwidth: `host.network_bandwidth` caps the proxy and, separately, all of
+  an instance's relays together (per direction).
+- Caps: `[network] max_forwards` (256), `max_project_links` (1024),
+  `max_relay_connections` (512).
+
+Port forwarding into an instance (never into the host namespace):
+
+```sh
+pelican port web 8000              # token: prints address + 256-bit token
+pelican port web 8000 --private    # loopback, only your uid's connections
+pelican port list
+pelican port close web 8000
+```
+
+A token forward listens on `[instance.ports] bind` (default 127.0.0.1) and
+relays a connection only after its first line equals the token. A private
+forward listens on 127.0.0.1 and relays only connections whose peer socket
+belongs to the instance owner (looked up per connection). Only the owner or an
+admin opens or closes one; `[instance.ports] max` (8) per instance. Forwards
+live while the daemon runs (not across a restart) and need a running program
+(agent instances have none between turns). Network changes in the config
+apply at each instance's next launch.
 
 ### Protocol limits (`[limits]`)
 
