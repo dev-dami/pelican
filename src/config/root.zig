@@ -370,6 +370,19 @@ fn fromToml(comptime T: type, comptime kind: Kind, v: toml.Value) FieldErr!Base(
     }
 }
 
+/// A string value as typed on `config set`: a TOML string literal
+/// ('""', '"a b"', "'x'") is read as TOML (so 'k=""' sets the empty
+/// string, not two quote characters); anything else is taken as is.
+fn unquoted(arena: std.mem.Allocator, s: []const u8) FieldErr![]const u8 {
+    const quoted = s.len >= 2 and (s[0] == '"' or s[0] == '\'') and s[s.len - 1] == s[0];
+    if (!quoted) return try arena.dupe(u8, s);
+    const text = try std.fmt.allocPrint(arena, "v = {s}\n", .{s});
+    var d: toml.Diag = .{};
+    const doc = toml.parse(arena, text, &d) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Bad;
+    if (doc.entries.len != 1 or doc.entries[0].value != .string) return error.Bad;
+    return doc.entries[0].value.string;
+}
+
 fn fromString(arena: std.mem.Allocator, comptime T: type, comptime kind: Kind, s: []const u8) FieldErr!Base(T) {
     const B = Base(T);
     if (kind != .plain) return std.math.cast(B, try fromUnits(kind, s)) orelse error.Bad;
@@ -379,7 +392,7 @@ fn fromString(arena: std.mem.Allocator, comptime T: type, comptime kind: Kind, s
         .bool => return if (std.mem.eql(u8, s, "true")) true else if (std.mem.eql(u8, s, "false")) false else error.Bad,
         .@"enum" => return std.meta.stringToEnum(B, s) orelse error.Bad,
         .pointer => {
-            if (B == []const u8) return try arena.dupe(u8, s);
+            if (B == []const u8) return try unquoted(arena, s);
             // An array is given in TOML syntax: '["make", "test"]'.
             const text = try std.fmt.allocPrint(arena, "v = {s}\n", .{s});
             var d: toml.Diag = .{};

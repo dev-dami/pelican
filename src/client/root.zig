@@ -530,7 +530,7 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .read => .{ .valued = &.{ "offset", "length" } },
         .write => .{ .booleans = &.{"append"} },
         .emit => .{},
-        .await => .{ .valued = &.{ "timeout", "count" }, .booleans = &.{"json"} },
+        .await => .{ .valued = &.{ "timeout", "count", "until" }, .booleans = &.{"json"} },
         .list, .status => .{ .booleans = &.{"json"} },
         else => .{},
     };
@@ -617,6 +617,18 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
         .await => {
             const p = try parseFor(a, method, args);
             if (p.pos.items.len != 1) return error.BadArgs;
+            if (p.get("until")) |u| {
+                // `await --until result NAME`: follow NAME's turn to its end
+                // (client side: topic NAME.*, stream, stop at the result).
+                if (!std.mem.eql(u8, u, "result") or p.get("count") != null) return error.BadArgs;
+                const inst = p.pos.items[0];
+                if (inst.len == 0 or std.mem.indexOfAny(u8, inst, ".*") != null) return error.BadArgs;
+                try o.str(a, "topic", try std.fmt.allocPrint(a, "{s}.*", .{inst}));
+                try o.int(a, "count", 0);
+                try o.str(a, "until", inst);
+                if (p.get("timeout")) |v| try o.int(a, "timeout_ms", parseDuration(v) orelse return error.BadArgs);
+                return o.value();
+            }
             if (!protocol.validTopic(p.pos.items[0], true)) return error.BadArgs;
             try o.str(a, "topic", p.pos.items[0]);
             if (p.get("timeout")) |v| try o.int(a, "timeout_ms", parseDuration(v) orelse return error.BadArgs);
@@ -693,8 +705,18 @@ fn wallMs() i64 {
 }
 
 /// The `list` table: NAME STATE MEM LAST ACTIVE.
+/// STATE as `list` shows it: an agent instance between turns is `idle`
+/// (the daemon says created or active for that same state), `running`
+/// during a turn, `queued` while one waits; hibernated stays as it is.
+pub fn shownState(row: std.json.Value) []const u8 {
+    const st = protocol.getStr(row, "state") orelse "?";
+    const turn = protocol.getStr(row, "turn") orelse return st;
+    if (std.mem.eql(u8, st, "created") or std.mem.eql(u8, st, "active")) return turn;
+    return st;
+}
+
 pub fn writeTable(w: *std.Io.Writer, instances: []const std.json.Value, now_ms: i64) !void {
-    try w.print("{s:<24} {s:<10} {s:<22} {s}\n", .{ "NAME", "STATE", "MEM", "LAST ACTIVE" });
+    try w.print("{s:<24} {s:<10} {s:<7} {s:<22} {s}\n", .{ "NAME", "STATE", "AGENT", "MEM", "LAST ACTIVE" });
     for (instances) |row| {
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
@@ -704,9 +726,10 @@ pub fn writeTable(w: *std.Io.Writer, instances: []const std.json.Value, now_ms: 
         const max = fmtBytes(&b2, protocol.getU64(row, "memory_max") orelse 0);
         const mem = std.fmt.bufPrint(&b3, "{s}/{s}", .{ cur, max }) catch "?";
         const last: i64 = if (protocol.getField(row, "last_active_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
-        try w.print("{s:<24} {s:<10} {s:<22} {s}\n", .{
+        try w.print("{s:<24} {s:<10} {s:<7} {s:<22} {s}\n", .{
             protocol.getStr(row, "name") orelse "?",
-            protocol.getStr(row, "state") orelse "?",
+            shownState(row),
+            protocol.getStr(row, "agent") orelse "-",
             mem,
             fmtAgo(&b4, last, now_ms),
         });
@@ -747,7 +770,7 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
     const image = protocol.getStr(row, "image") orelse "";
     const last: i64 = if (protocol.getField(row, "last_active_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
     try w.print("name:    {s}\n", .{protocol.getStr(row, "name") orelse "?"});
-    try w.print("state:   {s}\n", .{protocol.getStr(row, "state") orelse "?"});
+    try w.print("state:   {s}\n", .{shownState(row)});
     try w.print("image:   {s}\n", .{if (image.len == 0) "(default)" else image});
     try w.print("memory:  {s} used, {s} max (memory.max)\n", .{
         fmtBytes(&b1, protocol.getU64(row, "memory_current") orelse 0),
@@ -777,8 +800,12 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         }
         try w.writeAll("\n");
     }
-    if (protocol.getBool(row, "has_program")) |hp| if (!hp)
-        try w.writeAll("program: none (spawned without a command)\n");
+    if (protocol.getBool(row, "has_program")) |hp| if (!hp) {
+        if (protocol.getStr(row, "agent") != null)
+            try w.writeAll("program: agent instance (per-turn): the CLI runs only during a turn\n")
+        else
+            try w.writeAll("program: none (spawned without a command)\n");
+    };
     if (protocol.getStr(row, "agent")) |ag| {
         const u = protocol.getField(row, "agent_usage");
         const g = struct {
@@ -928,7 +955,34 @@ const StreamCtx = struct {
     /// The turn waited in the admission queue.
     queued: bool = false,
     streamed: bool = false,
+    /// `await --until result NAME`: NAME; its result (or turn error) ends
+    /// the wait: the socket's read side is shut (fd) and `done` set.
+    until: ?[]const u8 = null,
+    fd: i32 = -1,
+    done: bool = false,
+    done_ok: bool = false,
 };
+
+/// `await --until result`: `<name>.agent.result` or `<name>.turn.error`.
+fn untilEnd(s: *StreamCtx, e: protocol.EventMsg) void {
+    const name = s.until orelse return;
+    if (!std.mem.startsWith(u8, e.topic, name) or e.topic.len <= name.len or e.topic[name.len] != '.') return;
+    const rest = e.topic[name.len + 1 ..];
+    const is_result = std.mem.eql(u8, rest, "agent.result");
+    if (!is_result and !std.mem.eql(u8, rest, "turn.error")) return;
+    s.done = true;
+    s.done_ok = is_result and (protocol.getBool(e.payload, "ok") orelse false);
+    if (!s.json) {
+        if (is_result) {
+            if (s.streamed) s.out.writeByte('\n') catch {};
+            s.out.flush() catch {};
+            s.err.print("[result] ok={}\n", .{s.done_ok}) catch {};
+            if (!s.done_ok) s.err.print("pelican await: the agent reported an error: {s}\n", .{protocol.getStr(e.payload, "message") orelse "?"}) catch {};
+        } else s.err.print("pelican await: the turn failed: {s} ({s})\n", .{ protocol.getStr(e.payload, "message") orelse "?", protocol.getStr(e.payload, "code") orelse "?" }) catch {};
+        s.err.flush() catch {};
+    }
+    if (s.fd >= 0) _ = linux.shutdown(s.fd, linux.SHUT.RD);
+}
 
 /// `pelican turn` without --json: the agent's text to stdout, the rest
 /// (session, tool calls, notices, usage) as short lines on stderr.
@@ -939,7 +993,8 @@ fn turnHuman(s: *StreamCtx, e: protocol.EventMsg) void {
         const what = topic[td + ".turn.".len ..];
         const pl = e.payload;
         if (std.mem.eql(u8, what, "queued")) {
-            s.err.print("[queued] position {d} of {d}; live turns {d}/{d} ({s})\n", .{ protocol.getU64(pl, "position") orelse 0, protocol.getU64(pl, "queued") orelse 0, protocol.getU64(pl, "live") orelse 0, protocol.getU64(pl, "limit") orelse 0, protocol.getStr(pl, "why") orelse "?" }) catch {};
+            const upd = protocol.getBool(pl, "update") orelse false;
+            s.err.print("[queued] {s}position {d} of {d}; live turns {d}/{d} ({s})\n", .{ if (upd) "now " else "", protocol.getU64(pl, "position") orelse 0, protocol.getU64(pl, "queued") orelse 0, protocol.getU64(pl, "live") orelse 0, protocol.getU64(pl, "limit") orelse 0, protocol.getStr(pl, "why") orelse "?" }) catch {};
             s.queued = true;
         } else if (std.mem.eql(u8, what, "started") and s.queued) {
             const ms = protocol.getU64(pl, "waited_ms") orelse 0;
@@ -959,8 +1014,11 @@ fn turnHuman(s: *StreamCtx, e: protocol.EventMsg) void {
         if (!s.streamed) s.out.print("{s}\n", .{protocol.getStr(pl, "text") orelse ""}) catch {};
         s.streamed = false;
     } else if (std.mem.eql(u8, what, "tool_use")) {
-        const input = protocol.getStr(pl, "input") orelse "";
-        s.err.print("[tool] {s} {s}\n", .{ protocol.getStr(pl, "name") orelse "?", input[0..@min(input.len, 200)] }) catch {};
+        // input is a JSON object (PROTOCOL); first 200 bytes of it.
+        var ib: [200]u8 = undefined;
+        var iw: std.Io.Writer = .fixed(&ib);
+        if (protocol.getField(pl, "input")) |v| std.json.Stringify.value(v, .{}, &iw) catch {};
+        s.err.print("[tool] {s} {s}\n", .{ protocol.getStr(pl, "name") orelse "?", iw.buffered() }) catch {};
     } else if (std.mem.eql(u8, what, "session")) {
         const resumed = protocol.getBool(pl, "resumed") orelse false;
         s.err.print("[session] {s}{s}\n", .{ protocol.getStr(pl, "session") orelse "?", if (resumed) " (resumed)" else "" }) catch {};
@@ -973,6 +1031,11 @@ fn turnHuman(s: *StreamCtx, e: protocol.EventMsg) void {
 
 fn onStream(p: ?*anyopaque, m: protocol.Message) void {
     const s: *StreamCtx = @ptrCast(@alignCast(p.?));
+    if (s.until != null and m == .event) {
+        if (s.done) return;
+        defer untilEnd(s, m.event);
+        if (!s.json) return turnHuman(s, m.event);
+    }
     if (s.turn and !s.json) if (m == .event) return turnHuman(s, m.event);
     switch (m) {
         .chunk => |c| {
@@ -1078,6 +1141,9 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     // `status <name>` is answered from `list`; the name comes from the one
     // parse above (params), never from a second scan of argv.
     const status_name: ?[]const u8 = if (method == .status) protocol.getStr(params, "name") else null;
+    // `await --until result NAME`: client side only.
+    const until: ?[]const u8 = if (method == .await) protocol.getStr(params, "until") else null;
+    if (until != null) _ = params.?.object.orderedRemove("until");
     if (method == .status and status_name != null) params = null;
 
     // write: body from stdin, sent raw after the request line.
@@ -1128,15 +1194,46 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     }
     defer client.close();
 
-    var sc: StreamCtx = .{ .out = ctx.out, .err = ctx.err, .json = json_out, .turn = method == .turn };
-    const resp = if (method == .write) blk: {
+    var sc: StreamCtx = .{ .out = ctx.out, .err = ctx.err, .json = json_out, .turn = method == .turn, .until = until, .fd = client.fd };
+    const resp_or = if (method == .write) blk: {
         const id = try client.send(a, method, params);
         try client.sendBytes(raw.?);
-        break :blk try client.wait(a, id, &sc, onStream);
+        break :blk client.wait(a, id, &sc, onStream);
     } else if (status_name != null)
-        try client.call(a, .list, null)
-    else
-        try client.callStream(a, method, params, &sc, onStream);
+        client.call(a, .list, null)
+    else if (until) |inst| blk: {
+        // The await is registered before the list answers, so a turn
+        // that ends after the check is seen; one that ended before is not
+        // followed (there is nothing left to wait for).
+        const id = try client.send(a, method, params);
+        const lr = try client.call(a, .list, null);
+        const row = if (lr.result) |res| findRow(res, inst) else null;
+        if (row == null) {
+            try ctx.err.print("pelican await: no instance named '{s}' (see `pelican list`)\n", .{inst});
+            return 1;
+        }
+        const turn = protocol.getStr(row.?, "turn") orelse {
+            try ctx.err.print("pelican await: '{s}' is not an agent instance; --until result follows agent turns\n", .{inst});
+            return 64;
+        };
+        if (std.mem.eql(u8, turn, "idle")) {
+            try ctx.err.print("pelican await: no turn is running or queued on '{s}'; nothing to follow (a turn that already ended: see `pelican status {s}`)\n", .{ inst, inst });
+            return 0;
+        }
+        break :blk client.wait(a, id, &sc, onStream);
+    } else client.callStream(a, method, params, &sc, onStream);
+    if (sc.done) return if (sc.done_ok) 0 else 1;
+    const resp = resp_or catch |e| switch (e) {
+        error.ConnectionClosed => {
+            try ctx.out.flush();
+            if (method == .turn or until != null) {
+                const inst = protocol.getStr(params, "instance") orelse until orelse "?";
+                try ctx.err.print("pelican {s}: lost connection to the daemon (it stopped or restarted); the turn's state: check `pelican status {s}`\n", .{ cmd_name, inst });
+            } else try ctx.err.print("pelican {s}: lost connection to the daemon (it stopped or restarted)\n", .{cmd_name});
+            return 1;
+        },
+        else => return e,
+    };
 
     if (resp.@"error") |e| {
         if (method == .exec and isNoProgramError(e.code, e.message)) {
@@ -1240,8 +1337,19 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         },
         .checkpoint, .hibernate, .@"resume", .destroy => {
             try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
-            if (method == .@"resume") if (protocol.getBool(r, "has_program")) |hp| if (!hp)
-                try ctx.err.print("pelican resume: note: '{s}' has no program (it was spawned without a command); nothing is running in it\n", .{protocol.getStr(r, "name") orelse "?"});
+            if (method == .@"resume") if (protocol.getBool(r, "has_program")) |hp| if (!hp) {
+                const rn = protocol.getStr(r, "name") orelse "?";
+                var is_agent = false;
+                if (client.call(a, .list, null)) |lr| {
+                    if (lr.result) |res| if (findRow(res, rn)) |row| {
+                        is_agent = protocol.getStr(row, "agent") != null;
+                    };
+                } else |_| {}
+                if (is_agent)
+                    try ctx.err.print("pelican resume: '{s}' is an agent instance (per-turn): nothing runs until its next turn\n", .{rn})
+                else
+                    try ctx.err.print("pelican resume: note: '{s}' has no program (it was spawned without a command); nothing is running in it\n", .{rn});
+            };
         },
         .write => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
         .turn => {
@@ -1252,7 +1360,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                         try ctx.out.print("{s}: turn queued (position {d}), detached\n", .{ inst, n })
                     else
                         try ctx.out.print("{s}: turn started, detached\n", .{inst});
-                    try ctx.err.print("pelican turn: follow it with: pelican await '{s}.*'\n", .{inst});
+                    try ctx.err.print("pelican turn: follow it to its end with: pelican await --until result {s}\n", .{inst});
                 }
                 return 0;
             }
@@ -1546,6 +1654,35 @@ test "every help usage line names exactly the flags the parser takes" {
             try testing.expect(found);
         };
     }
+}
+
+test "jf2-author: await --until result NAME; agent rows show idle/running and an AGENT column" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const p = (try paramsFromArgs(a, .await, &.{ "helper", "--until", "result" })).?;
+    try testing.expectEqualStrings("helper.*", protocol.getStr(p, "topic").?);
+    try testing.expectEqual(@as(u64, 0), protocol.getU64(p, "count").?);
+    try testing.expectEqualStrings("helper", protocol.getStr(p, "until").?);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .await, &.{ "helper", "--until", "text" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .await, &.{ "helper.*", "--until", "result" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .await, &.{ "helper", "--until", "result", "--count", "2" }));
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[{\"name\":\"h\",\"state\":\"created\",\"agent\":\"claude\",\"turn\":\"idle\",\"has_program\":false},{\"name\":\"g\",\"state\":\"active\",\"agent\":\"codex\",\"turn\":\"running\"},{\"name\":\"z\",\"state\":\"evicted\",\"agent\":\"claude\",\"turn\":\"idle\"},{\"name\":\"w\",\"state\":\"active\"}]", .{});
+    var b: [2048]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&b);
+    try writeTable(&w, v.array.items, 0);
+    const o = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, o, "AGENT") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "idle       claude") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "running    codex") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "evicted    claude") != null);
+    try testing.expect(std.mem.indexOf(u8, o, "active     -") != null);
+    var b2: [2048]u8 = undefined;
+    var w2: std.Io.Writer = .fixed(&b2);
+    try writeInstance(&w2, v.array.items[0], 0);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "state:   idle\n") != null);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "agent instance (per-turn)") != null);
+    try testing.expect(std.mem.indexOf(u8, w2.buffered(), "no program") == null);
 }
 
 test "help usage forms parse: spawn -- cmd, await TOPIC, status NAME" {

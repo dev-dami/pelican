@@ -106,9 +106,23 @@ pelican hibernate helper                       # the session survives on disk; r
 `spawn --agent` uses the `agent` image (else `host`) unless you pass
 `--image`. Codex needs a model it knows to offer its shell tool: pass
 `--model` (e.g. `gpt-5.1-codex`); without one the instance uses codex's
-own default. The reply streams to stdout, tool calls to stderr; `--json`
-prints every `helper.agent.*` event. `pelican await 'helper.agent.*'`
-watches turns from elsewhere.
+own default. Claude's reply streams to stdout as it is written (text
+deltas); codex prints each message whole (its `exec --json` has no
+deltas). Tool calls go to stderr; `--json` prints every `helper.agent.*`
+event. A turn started with `--detach` (or from elsewhere) is followed to
+its end with `pelican await --until result helper` (exit 0 when the turn
+succeeded); `pelican await 'helper.agent.*'` stops after the first event.
+Without a key file in `[agents.creds]` turns are refused up front, and
+`pelican doctor` checks each key file the daemon will read.
+
+Getting a repo in: `exec` is refused on agent instances (no process runs
+between turns to enter). Write a tarball and let a turn unpack it, or let
+the agent clone it:
+
+```sh
+tar czf - -C ~/src/myrepo . | pelican write helper repo.tgz   # up to 16 MiB per write
+pelican turn helper "unpack repo.tgz here (tar xzf repo.tgz), then run the tests"
+```
 
 ## Docs
 

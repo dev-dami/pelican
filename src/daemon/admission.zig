@@ -222,8 +222,13 @@ pub fn check(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
         .ok => .{ .code = protocol.code.not_found, .message = "instance not found" },
     } };
     var out: be.TurnCheck = .{ .created_ms = meta.created_ms, .queue_timeout_ms = tmo };
-    if (turn_mod.readMeta(m, a, name) == null)
+    const am = turn_mod.readMeta(m, a, name);
+    const kind: ?agents.Kind = if (am) |x| agents.Kind.parse(x.kind) else null;
+    if (am == null)
         out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name}) catch "not an agent instance" }
+    else if (kind != null and !turn_mod.credsConfigured(m, kind.?))
+        // Before queueing: the CLI would only say "Not logged in".
+        out.err = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage(kind.?) }
     else if (meta.state == .evicted and turn_mod.userHibernated(m, name))
         out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' was hibernated with `pelican hibernate`; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
     else if (m.storageRefusal(a, name, "turn")) |msg|

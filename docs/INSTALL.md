@@ -267,8 +267,18 @@ resolves claude and codex with the daemon's own resolver: the configured
 path, else the running daemon's PATH (the daemon is the process on the
 other end of its socket, SO_PEERCRED; its PATH comes from
 `/proc/<pid>/environ`), else, as root with no daemon running, systemd's
-service PATH. When the daemon's environment cannot be read, doctor says so
-(run it as root) instead of guessing. A CLI only your shell finds is a
+service PATH. `/proc/<pid>/environ` is read to its end (procfs reports
+size 0); an empty environment or one without PATH is named, with the
+built-in PATH the daemon then searches. When the daemon's environment
+cannot be read, doctor says so (path and errno; run it as root) instead of
+guessing. Doctor also checks, per agent, the `[agents.creds]` key file the
+daemon will read: present, a regular file (not a symlink), owned by the
+daemon's user, mode 0600; or warns that no key is configured, in which case
+that agent's turns are refused up front (`no API key configured for
+claude: set [agents.creds] ...`) instead of the CLI's "Not logged in". A
+turn the gateway refuses for `max_tokens_per_day` fails with `pelican:
+daily token budget for instance X reached (max_tokens_per_day=N); resets
+at 00:00 UTC`. A CLI only your shell finds is a
 warning that names the `[agents]` line to add. An `agent` image built before
 it carried bash is named by doctor, `spawn --agent` and `turn`, with the
 rebuild command. As root, every

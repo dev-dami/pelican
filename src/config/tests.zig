@@ -372,6 +372,16 @@ test "setText edits one value and keeps comments" {
     try t.expectEqualStrings("[security]\nnetwork = \"allow\"\n", out3);
 }
 
+test "jf2-author: config set of a quoted string reads it as TOML ('' and \"\" are empty)" {
+    var f = Fx.init();
+    defer f.deinit();
+    const text = "[agents]\nclaude = \"/x\"\n";
+    try t.expectEqualStrings("[agents]\nclaude = \"\"\n", try c.setText(f.a(), text, "agents.claude", "\"\"", &f.d));
+    try t.expectEqualStrings("[agents]\nclaude = \"\"\n", try c.setText(f.a(), text, "agents.claude", "''", &f.d));
+    try t.expectEqualStrings("[agents]\nclaude = \"/a b\"\n", try c.setText(f.a(), text, "agents.claude", "\"/a b\"", &f.d));
+    try t.expectEqualStrings("[agents]\nclaude = \"/plain\"\n", try c.setText(f.a(), text, "agents.claude", "/plain", &f.d));
+}
+
 test "f-reload: setTexts lowers dependent keys together, in any order" {
     var f = Fx.init();
     defer f.deinit();
