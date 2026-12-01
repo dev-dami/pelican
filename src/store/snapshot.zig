@@ -184,17 +184,48 @@ fn copyXattrs(src: i32, dst: i32) void {
     }
 }
 
-fn copyData(src: i32, dst: i32, o: Options, st: *Stats) Error!void {
+const SEEK_DATA = 3;
+const SEEK_HOLE = 4;
+
+/// Copy a regular file's data. Only the data extents are copied (SEEK_DATA
+/// / SEEK_HOLE) and the size set after, so a sparse file stays sparse: the
+/// copy allocates what the source does, which is what the byte budget
+/// (st_blocks) counted. Never past `size` (the file as measured).
+fn copyData(src: i32, dst: i32, size: u64, o: Options, st: *Stats) Error!void {
     if (o.reflink and ok(linux.ioctl(dst, FICLONE, @intCast(src)))) {
         st.reflinked += 1;
         return;
     }
     st.copied += 1;
-    // In-kernel copy; falls back to read/write where unsupported.
-    while (true) {
-        const r = linux.copy_file_range(src, null, dst, null, 1 << 30, 0);
+    const end: i64 = @intCast(@min(size, std.math.maxInt(i63)));
+    var off: i64 = 0;
+    while (off < end) {
+        const d = linux.lseek(src, off, SEEK_DATA);
+        if (!ok(d)) {
+            if (linux.errno(d) == .NXIO) break; // only a hole is left
+            return errOf(d);
+        }
+        const data: i64 = @intCast(d);
+        if (data >= end) break;
+        const h = linux.lseek(src, data, SEEK_HOLE);
+        const hole: i64 = if (ok(h)) @min(@as(i64, @intCast(h)), end) else end;
+        try copyRange(src, dst, data, hole - data);
+        off = hole;
+    }
+    const t = linux.ftruncate(dst, end);
+    if (!ok(t)) return errOf(t);
+}
+
+/// Copy [off, off+len) at the same offsets: copy_file_range, else pread/pwrite.
+fn copyRange(src: i32, dst: i32, off: i64, len: i64) Error!void {
+    var in_off = off;
+    var out_off = off;
+    var left = len;
+    while (left > 0) {
+        const r = linux.copy_file_range(src, &in_off, dst, &out_off, @intCast(@min(left, 1 << 30)), 0);
         if (ok(r)) {
-            if (r == 0) return;
+            if (r == 0) return; // shrank meanwhile
+            left -= @intCast(r);
             continue;
         }
         switch (linux.errno(r)) {
@@ -204,18 +235,21 @@ fn copyData(src: i32, dst: i32, o: Options, st: *Stats) Error!void {
         }
     }
     var buf: [64 * 1024]u8 = undefined;
-    while (true) {
-        const n = linux.read(src, &buf, buf.len);
+    while (left > 0) {
+        const n = linux.pread(src, &buf, @intCast(@min(left, buf.len)), in_off);
         if (linux.errno(n) == .INTR) continue;
         if (!ok(n)) return errOf(n);
         if (n == 0) return;
-        var off: usize = 0;
-        while (off < n) {
-            const w = linux.write(dst, buf[off..n].ptr, n - off);
+        var w_off: usize = 0;
+        while (w_off < n) {
+            const w = linux.pwrite(dst, buf[w_off..n].ptr, n - w_off, out_off);
             if (linux.errno(w) == .INTR) continue;
             if (!ok(w)) return errOf(w);
-            off += w;
+            w_off += w;
+            out_off += @intCast(w);
         }
+        in_off += @intCast(n);
+        left -= @intCast(n);
     }
 }
 
@@ -295,7 +329,7 @@ fn entry(gpa: std.mem.Allocator, src: i32, dst: i32, name: [:0]const u8, o: Opti
             const df: i32 = @intCast(dr);
             defer closeFd(df);
             st.files += 1;
-            try copyData(sf, df, o, st);
+            try copyData(sf, df, stx.size, o, st);
             copyXattrs(sf, df);
             try finish(df, stx, o);
         },
@@ -585,14 +619,26 @@ test "copyTree: files, dirs, symlinks, modes, times; measure; clear" {
     closeFd(ro);
     closeFd(sub);
 
+    // A 1 GiB sparse file: measured by its blocks, copied as a hole.
+    {
+        const r = linux.openat(src, "sparse", .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+        try testing.expect(ok(r));
+        defer closeFd(@intCast(r));
+        try testing.expect(ok(linux.pwrite(@intCast(r), "end", 3, 1 << 30)));
+    }
+
     var ms: Stats = .{};
     try measure(gpa, src, .{}, &ms);
-    try testing.expectEqual(@as(u64, 6), ms.entries);
+    try testing.expectEqual(@as(u64, 7), ms.entries);
+    try testing.expect(ms.bytes < 1 << 20);
 
     var st: Stats = .{};
-    try copyTree(gpa, src, dst, .{}, &st);
-    try testing.expectEqual(@as(u64, 6), st.entries);
-    try testing.expectEqual(@as(u64, 3), st.files);
+    try copyTree(gpa, src, dst, .{ .max_bytes = 1 << 20 }, &st);
+    try testing.expectEqual(@as(u64, 7), st.entries);
+    try testing.expectEqual(@as(u64, 4), st.files);
+    const sp = try statAt(dst, "sparse");
+    try testing.expectEqual(@as(u64, (1 << 30) + 3), sp.size);
+    try testing.expect(sp.blocks * 512 < 1 << 20);
     try testing.expectEqual(st.files, st.reflinked + st.copied);
     try testing.expectEqual(ms.bytes, st.bytes);
 
