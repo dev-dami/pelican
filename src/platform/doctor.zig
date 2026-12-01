@@ -324,6 +324,10 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var p = try probe_mod.probeWith(arena, ctx.env);
+    // runtime.data_dir in the config moves the data dir (jf2-root2).
+    if (config.dataDir(arena, ctx.io, ctx.env, null)) |dd| {
+        if (!std.mem.eql(u8, dd, p.data_dir)) try probe_mod.setDataDir(arena, &p, dd);
+    } else |_| {}
     // Configured [agents] paths first; as root no HOME search and only
     // files owned by root (or SUDO_UID) count.
     var lookup = agents.Lookup.forProcess(ctx.env);
@@ -467,8 +471,8 @@ pub fn daemonCliChecks(arena: std.mem.Allocator, checks: []const Check, shell: a
 
 /// jf2-agentpath: an `agent` image built before it carried bash.
 fn agentImageCheck(arena: std.mem.Allocator, ctx: *Ctx, checks: []const Check) ![]const Check {
-    const paths = platform.resolvePaths(arena, platform.detectMode(), ctx.env) catch return checks;
-    const why = images.agentImageProblem(arena, ctx.io, paths.data_dir, "agent") orelse return checks;
+    const dd = config.dataDir(arena, ctx.io, ctx.env, null) catch return checks;
+    const why = images.agentImageProblem(arena, ctx.io, dd, "agent") orelse return checks;
     return try std.mem.concat(arena, Check, &.{ checks, &.{.{ .name = "agent image (built)", .status = .warn, .detail = why }} });
 }
 

@@ -863,6 +863,22 @@ pub fn resolvePath(arena: std.mem.Allocator, env: *const std.process.Environ.Map
     return std.fs.path.join(arena, &.{ paths.config_dir, file_name });
 }
 
+/// The data dir in the daemon's order (jf2-root2): `flag` (--data-dir) >
+/// $PELICAN_DATA_DIR > runtime.data_dir in the config the daemon reads >
+/// the platform default. An unreadable config counts as unset (the daemon
+/// itself refuses to start on it).
+pub fn dataDir(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, flag: ?[]const u8) ![]const u8 {
+    if (flag) |f| if (f.len > 0) return f;
+    if (env.get("PELICAN_DATA_DIR")) |d| if (d.len > 0) return d;
+    if (resolvePath(arena, env, null)) |cp| {
+        var d: Diag = .{};
+        if (loadFile(arena, io, cp, &d)) |cfg| {
+            if (cfg.runtime.data_dir.len > 0) return cfg.runtime.data_dir;
+        } else |_| {}
+    } else |_| {}
+    return (try platform.resolvePaths(arena, platform.detectMode(), env)).data_dir;
+}
+
 pub fn parseSize(s: []const u8) error{ NotImplemented, InvalidConfig }!u64 {
     return units.parseSize(s) catch error.InvalidConfig;
 }

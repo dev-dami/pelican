@@ -34,6 +34,9 @@ pub const Paths = struct {
     /// naming a .toml file sets it.
     config_file: []const u8 = "",
     data_dir: []const u8,
+    /// data_dir is the platform default (no --data-dir, no
+    /// PELICAN_DATA_DIR): runtime.data_dir in the config replaces it.
+    data_dir_from_default: bool = false,
     run_dir: []const u8,
     socket: []const u8,
     /// Root mode: cgroup base path (verified by cgroup.probe: a plain path
@@ -323,7 +326,8 @@ pub const Modules = struct {
 
     pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable };
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, paths: Paths, mode: platform.Mode, log: ?*std.Io.Writer, settings: Settings) InitError!*Modules {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, paths_in: Paths, mode: platform.Mode, log: ?*std.Io.Writer, settings: Settings) InitError!*Modules {
+        var paths = paths_in;
         const m = try gpa.create(Modules);
         errdefer gpa.destroy(m);
         m.* = .{
@@ -356,6 +360,24 @@ pub const Modules = struct {
                 return error.InvalidConfig;
             },
         };
+        // runtime.data_dir (flag > env > config > default). Instances left
+        // under the old default dir would vanish from view: refused.
+        switch (pickDataDir(io, paths, m.cfg.runtime.data_dir)) {
+            .keep => {},
+            .use => |d| {
+                paths.data_dir = pa.dupe(u8, d) catch return error.OutOfMemory;
+                m.paths.data_dir = paths.data_dir;
+                m.say("data dir {s} (runtime.data_dir in {s})", .{ d, configFile(pa, paths) });
+            },
+            .relative => {
+                m.say("config: runtime.data_dir = \"{s}\" must be an absolute path", .{m.cfg.runtime.data_dir});
+                return error.InvalidConfig;
+            },
+            .stranded => {
+                m.say("data dir: runtime.data_dir = {s}, but instances exist under the old data dir {s}/instances; the daemon would not see them. Stop the daemon and move the old dir's contents to {s} (mv {s}/* {s}/), or remove runtime.data_dir; refusing to start", .{ m.cfg.runtime.data_dir, paths.data_dir, m.cfg.runtime.data_dir, paths.data_dir, m.cfg.runtime.data_dir });
+                return error.DataDirUnsafe;
+            },
+        }
         // data dir: opened once through a verified chain.
         var why: []const u8 = "";
         m.data_fd = fsx.openTrustedDir(paths.data_dir, 0o700, true, &why) catch |e| {
@@ -4349,6 +4371,35 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
     return cfg;
 }
 
+pub const DataDirPick = union(enum) {
+    /// Flag/env given, or runtime.data_dir unset or the same dir.
+    keep,
+    use: []const u8,
+    relative,
+    /// The default dir still holds instances (moving would hide them).
+    stranded,
+};
+
+/// runtime.data_dir applies only when neither --data-dir nor
+/// PELICAN_DATA_DIR set the dir (jf2-root2).
+pub fn pickDataDir(io: std.Io, paths: Paths, cfg_dir: []const u8) DataDirPick {
+    if (!paths.data_dir_from_default or cfg_dir.len == 0) return .keep;
+    if (!std.fs.path.isAbsolute(cfg_dir)) return .relative;
+    if (std.mem.eql(u8, std.mem.trimEnd(u8, cfg_dir, "/"), std.mem.trimEnd(u8, paths.data_dir, "/"))) return .keep;
+    if (hasInstances(io, paths.data_dir)) return .stranded;
+    return .{ .use = cfg_dir };
+}
+
+/// `<dir>/instances` exists and holds at least one entry.
+fn hasInstances(io: std.Io, dir: []const u8) bool {
+    var b: [4096]u8 = undefined;
+    const p = std.fmt.bufPrint(&b, "{s}/instances", .{dir}) catch return false;
+    var d = std.Io.Dir.cwd().openDir(io, p, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    var it = d.iterate();
+    return (it.next(io) catch null) != null;
+}
+
 /// The config file the daemon reads: Paths.config_file, else
 /// `<config_dir>/pelican.toml`.
 pub fn configFile(a: std.mem.Allocator, paths: Paths) []const u8 {
@@ -6322,4 +6373,52 @@ test "b3: an emit is durable only once fsynced; a pending one turns durable thro
     m.st.j.opts.sync_interval_ms = 0; // the interval is due
     const st = b.flush().?;
     try std.testing.expect(!st.blocked and st.durable_seq >= r.ok.seq);
+}
+
+test "jf2-root2: runtime.data_dir moves the data dir only without flag/env; stranded instances refuse" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const root = try tmpRoot(a);
+    defer cwd.deleteTree(io, root) catch {};
+    const old = try std.fs.path.join(a, &.{ root, "old" });
+    const new = try std.fs.path.join(a, &.{ root, "new" });
+    var p: Paths = .{ .config_dir = root, .data_dir = old, .run_dir = root, .socket = "s", .data_dir_from_default = true };
+    try std.testing.expectEqualStrings(new, pickDataDir(io, p, new).use);
+    try std.testing.expect(pickDataDir(io, p, "") == .keep);
+    try std.testing.expect(pickDataDir(io, p, old) == .keep);
+    try std.testing.expect(pickDataDir(io, p, "rel/dir") == .relative);
+    // An empty instances dir is not stranded; one entry is.
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ old, "instances" }));
+    try std.testing.expect(pickDataDir(io, p, new) == .use);
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ old, "instances", "web" }));
+    try std.testing.expect(pickDataDir(io, p, new) == .stranded);
+    // --data-dir / PELICAN_DATA_DIR win over the config.
+    p.data_dir_from_default = false;
+    try std.testing.expect(pickDataDir(io, p, new) == .keep);
+}
+
+test "jf2-root2: the daemon opens runtime.data_dir from the config and status shows it" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const root = try tmpRoot(a);
+    var paths = try testPaths(a, root);
+    paths.data_dir_from_default = true;
+    const moved = try std.fs.path.join(a, &.{ root, "moved" });
+    try cwd.createDirPath(io, paths.config_dir);
+    const toml = try std.fmt.allocPrint(a, "[runtime]\ndata_dir = \"{s}\"\n", .{moved});
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ paths.config_dir, config.file_name }), .data = toml });
+    const m = try Modules.init(std.testing.allocator, io, paths, .rootless, null, .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    try std.testing.expectEqualStrings(moved, m.paths.data_dir);
+    const st = m.backend().status(a);
+    try std.testing.expectEqualStrings(moved, st.ok.data_dir);
+    // The store lives there; the default dir was never made.
+    try cwd.access(io, moved, .{});
+    try std.testing.expectError(error.FileNotFound, cwd.access(io, try std.fs.path.join(a, &.{ root, "data" }), .{}));
 }
