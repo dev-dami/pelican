@@ -1620,7 +1620,8 @@ pub const Modules = struct {
 
     /// The governor's guaranteed memory for an instance: instance.memory_min,
     /// raised while a turn runs to the reservation that turn was admitted
-    /// with (stored on it, never repriced by later learning). Admission
+    /// with (stored on it, never repriced by later learning or by its own
+    /// growth: jf2-mem grows `reserve`, not this floor). Admission
     /// checks that the floors fit the governor's pool (`floorsInUse`,
     /// `floorPool`); without the floor the elastic split could hand a
     /// claude turn (~115 MiB) a fair share like 67 MiB as memory.high, and
@@ -1628,7 +1629,7 @@ pub const Modules = struct {
     fn turnFloor(self: *Modules, id: []const u8) u64 {
         const base_min = self.cfg.instance.memory_min;
         const lv = self.adm.live.get(id) orelse return base_min;
-        return @max(base_min, lv.reserve);
+        return @max(base_min, lv.floor);
     }
 
     /// The governor's pool for minimums: the pool, less parent_reserve in

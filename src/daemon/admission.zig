@@ -40,6 +40,12 @@ pub const Live = struct {
     /// The instance's memory_max (0 = none): the cap a growing reservation
     /// stops at (jf2-mem).
     memory_max: u64 = 0,
+    /// The reservation it was admitted with: its governor floor
+    /// (memory_min), fixed. `reserve` grows past it (jf2-mem) and counts
+    /// for admission; the growth itself comes from the split's live-turn
+    /// step (oldest first), not from raising the floor, so floors never
+    /// outgrow the pool and force a proportional squeeze of every turn.
+    floor: u64 = 0,
     /// Committed memory max sampled: the turn's need so far (jf2-mem).
     max_committed: u64 = 0,
     /// Peak last fed to the learner while live (observeLive).
@@ -101,7 +107,7 @@ pub fn reservation(m: *Modules, name: []const u8, kind: admit.Kind) u64 {
 /// A turn started on `name` (its instance cgroup fd, -1 = none) with the
 /// reservation it was admitted with (`reservation`).
 pub fn started(m: *Modules, name: []const u8, kind: agents.Kind, cg_fd: i32, token: usize, reserve: u64) void {
-    var lv: Live = .{ .kind = kindOf(kind), .token = token, .started_ms = loop_mod.nowMs(), .reserve = reserve };
+    var lv: Live = .{ .kind = kindOf(kind), .token = token, .started_ms = loop_mod.nowMs(), .reserve = reserve, .floor = reserve };
     if (m.st.get(name)) |meta| {
         lv.memory_max = meta.memory_max;
     } else |_| {}

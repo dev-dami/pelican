@@ -1299,8 +1299,14 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     // to its max, oldest turn first; when the pool is short the newest
     // turns wait at their floor instead of every turn throttling at once.
     // Idle residents keep their minimum and are evicted by the pressure
-    // step above; new turns are held by admission.
-    if (s.memory_elastic and remaining > 0) {
+    // step above; new turns are held by admission. The lend_reserve slice
+    // and a reserved head's room stay out of it, as out of the fair share
+    // below: that slack keeps the daemon and the turns' helpers (gateway,
+    // proxy) under the parent's memory.max while live turns fill the rest
+    // (without it the e2e heavy phase hit the parent limit: OOM kills).
+    const keep0: u64 = @max(if (s.memory_elastic) @min(remaining, fracOf(spool, std.math.clamp(s.lend_reserve, 0, 1))) else 0, @min(remaining, head_reserve));
+    if (s.memory_elastic and remaining > keep0) {
+        var room = remaining - keep0;
         const order = try arena.alloc(usize, n);
         var nl: usize = 0;
         var k: usize = 0; // items[] holds the live works first, in this order
@@ -1323,11 +1329,12 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         };
         std.mem.sort(usize, order[0..nl], Ord{ .it = items }, Ord.lt);
         for (order[0..nl]) |i| {
-            if (remaining == 0) break;
+            if (room == 0) break;
             const it = &items[i];
             const want = std.math.clamp(it.cur +| @max(it.cur / 4, live_grow_min), it.b.min, it.b.max);
-            const give = @min(want -| it.alloc, remaining);
+            const give = @min(want -| it.alloc, room);
             it.alloc += give;
+            room -= give;
             remaining -= give;
         }
     }

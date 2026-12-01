@@ -1582,9 +1582,13 @@ test "jf2-mem: live turns are demanding: memory.high reaches memory_max while th
         if (std.mem.eql(u8, l.id, "idle")) high[6] = l.high;
     }
     // The oldest turns get room over their usage (150 + 64 MiB), the next
-    // what is left (464 MiB of minimums, 560 MiB to grow into) ...
+    // what is left (464 MiB of minimums, 560 MiB to grow into, less the
+    // 10% lend_reserve slice the split always keeps back) ...
     for (high[0..3]) |h| try t.expectEqual(@as(u64, 214 * MiB), h);
-    try t.expect(high[3] > 150 * MiB);
+    try t.expect(high[3] > 100 * MiB);
+    var sum: u64 = 0;
+    for (high) |h| sum += h;
+    try t.expect(sum <= 1024 * MiB - 102 * MiB); // the slack stays free
     // ... the newest wait at (about) their floor instead of all throttling,
     for (high[4..6]) |h| try t.expect(h < 80 * MiB);
     // and the idle resident is not lent anything above its minimum.

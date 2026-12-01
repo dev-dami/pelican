@@ -250,8 +250,11 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
   2. Growth and live learning (`admission.sample`, every tick): the turn's
      need is the sampled max of its committed memory; past its
      reservation the reservation grows in place to that peak plus 1/8
-     (`admit.grownReserve`, at most memory_max), which raises both the
-     outstanding growth and the governor floor, so new turns hold. The peak
+     (`admit.grownReserve`, at most memory_max), which raises the
+     outstanding growth admission counts, so new turns hold. The governor
+     floor stays the admitted reservation: grown floors could outgrow the
+     pool and force a proportional squeeze of every turn; step 6a gives the
+     growth instead, oldest first, inside the lend_reserve slack. The peak
      also feeds `Learner.observeLive` (raise only, the same per-sample and
      per-instance bounds as finished turns, at most once per 1/4 growth).
      The learner is saved to `<data_dir>/admission.json` (tmp + fsync +
