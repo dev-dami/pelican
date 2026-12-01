@@ -710,3 +710,55 @@ below it), not after the journal is moved aside. After a crash, seqs jump
 by up to 1,024; after a clean stop they continue without a gap. A seq is
 only handed out below the persisted floor: if the floor cannot be moved,
 the append or emit fails.
+
+
+## 14. Checkpoints, restore and fork (card d5-fork)
+
+A user checkpoint is a full copy of an instance's writable state, not the
+store's hibernate checkpoint (session blob + manifest generations, section
+13): `src/store/snapshot.zig` holds the copy and the manifest,
+`src/daemon/checkpoint.zig` the rules and the wiring (one backend entry,
+`snapshot`, serves `checkpoint` create/list/rm, `restore` and `fork`).
+
+```
+instances/<n>/checkpoints/<ck>/manifest.json   commit point (bytes, parts, session id)
+instances/<n>/checkpoints/<ck>/{upper,workspace,agent}/
+instances/<n>/checkpoints/<ck>/agent.json
+```
+
+- **Copy.** Dir fds only: every open is `O_NOFOLLOW` beneath its parent,
+  symlinks are recreated, never followed, so an instance-written tree
+  cannot steer the copy. FICLONE first, then `copy_file_range`, then
+  read/write. Owners kept as root (a fork remaps the source's uid/gid to the
+  new instance's pool ids), modes, times and xattrs (overlay's
+  `trusted.overlay.*`) kept, whiteouts (char 0:0) recreated. Entries,
+  depth and bytes are capped; a copy past a cap fails and is removed.
+- **Atomicity.** Built in `checkpoints/.tmp-<ck>`, `manifest.json` written
+  and fsynced, then renamed into place. `rm` renames away before deleting.
+  Restore clears and refills the live trees in place (keeping their inodes,
+  so project-quota ids and ownership of the top dirs stay); a restore that
+  fails part way says so and can be re-run, the checkpoint is untouched.
+- **Consistency.** No live turn (`busy`); a running program is frozen with
+  `cgroup.freeze` for the copy. Agent instances have no process between
+  turns, so their copy is consistent without a freeze.
+- **Accounting.** `bytes` is the allocated blocks of the copied trees
+  (counted in full even when reflinked: shared extents unshare on write).
+  Admission at checkpoint/fork time: live + checkpoints + new <=
+  `instance.storage_max`, instances + all checkpoints + new <=
+  `host.storage`. The storage scan (section 2) does not walk checkpoints.
+- **Fork.** `spawn` with the source's image, limits and agent config (the
+  caller owns it), launch record first so the new pool uid is held, copy
+  with the uid remap, then `agent.json` with the source's session id and
+  `fork_session: true`. The first turn passes `--resume <id>
+  --fork-session` (claude) or `exec fork <id>` (codex); the new session id
+  it reports clears the flag. On light/limits_only the claude project dir
+  (keyed by the host workspace path) is renamed to the new instance's key.
+  The gateway token is minted per instance on its first turn, so the fork
+  never shares the source's.
+
+`tests/e2e/t_d5fork_checkpoint.sh` (root: full rung, `--rootless`: light)
+runs real claude and codex CLIs against the mock LLM: restore drops a file
+written after the checkpoint and the next turn resumes the checkpointed
+session (the mock sees the pre-checkpoint history only); a fork takes turns
+on its own session id and, as root, its own uid; a checkpoint past
+`storage_max` is refused; destroy removes the checkpoints.

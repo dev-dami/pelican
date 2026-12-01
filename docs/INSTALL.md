@@ -575,7 +575,9 @@ the measured total reaches `host.storage`, `resume` once it passes it. At
 runtime, when the total passes `host.storage`, the instances that grew the
 most past what they used when admitted are stopped (as above) until the
 total is back under, with `host.storage_exceeded` / `host.storage_ok`
-(admins only). Checkpoints, the journal and images are not counted. After a
+(admins only). The journal and images are not counted; user checkpoints
+(`pelican checkpoint`, below) are counted when one is taken, not by the
+runtime scan. After a
 daemon restart usage is re-measured within a few ticks (unscanned instances
 first); until then they count 0.
 
@@ -586,6 +588,55 @@ reload` fails with the instances that keep their old limit.
 To get hard quotas on a dedicated data disk: `mkfs.xfs /dev/sdX` (or
 `mkfs.ext4 -O quota,project`, which needs the kernel's `quota_v2` module),
 mount it with `prjquota`, and point `runtime.data_dir` at it.
+
+## Checkpoints, restore, fork
+
+`pelican checkpoint <name> [<checkpoint>]` copies an instance's writable
+state into `<data dir>/instances/<name>/checkpoints/<checkpoint>/` (default
+names c1, c2, ...): the overlay `upper/`, the `workspace/`, and for an
+agent instance its home (`agent/`, with the Claude Code / Codex session
+files) plus `agent.json` (the session id).
+
+```sh
+pelican checkpoint helper before-refactor
+pelican turn helper "refactor the parser"
+pelican restore helper before-refactor     # files and session as they were
+pelican fork helper helper-b --from before-refactor
+pelican checkpoint list helper
+pelican checkpoint rm helper before-refactor
+```
+
+- A checkpoint is taken only between turns (`busy` while a turn runs). An
+  instance with a running program is frozen (`cgroup.freeze`) for the copy
+  and thawed after; one without an instance cgroup has to be hibernated
+  first.
+- Files are reflinked (FICLONE: btrfs, XFS with reflink) where the data
+  filesystem shares extents, else copied in the kernel (`copy_file_range`).
+  On ext4 a checkpoint costs the full size. Overlay whiteouts and xattrs are
+  kept; hard links become separate files; device nodes and sockets are
+  skipped. The copy runs on the daemon thread: a large workspace on a
+  filesystem without reflink holds the daemon while it copies.
+- Limits: the instance's live usage + its checkpoints + the new one must fit
+  `instance.storage_max`, all instances + all checkpoints must fit
+  `host.storage`, and an instance keeps at most 32. A checkpoint is
+  committed by renaming it into place after its `manifest.json` is fsynced,
+  so a crash leaves a whole checkpoint or a leftover the next checkpoint
+  removes.
+- `pelican restore <name> <checkpoint>` stops the instance (a running turn
+  is killed), replaces its trees with the checkpoint's and resumes it if it
+  was running. The next agent turn resumes the checkpointed session. Gateway
+  usage counters are not rolled back.
+- `pelican fork <name> <new> [--from <checkpoint>]` creates `<new>` (owned
+  by you) from a checkpoint or the current state, with the same image,
+  limits and agent config. As root on the full rung it runs as its own pool
+  uid, and the copied files are handed to it. It gets its own gateway token
+  and its own CLI session: its first turn forks the copied session (`claude
+  --resume <id> --fork-session`, `codex exec fork <id>`), so both instances
+  go on from the same history with different session ids. Instances with a
+  program are not forked yet (checkpoint and restore work for them).
+- `pelican status <name>` shows `checkpoints: N (bytes)`; `pelican status`
+  the total. `destroy` removes an instance's checkpoints with it. Events:
+  `instance.checkpointed`, `instance.restored`, `instance.forked`.
 
 ## Disk full
 

@@ -391,7 +391,7 @@ fn restore(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) 
         defer snap.closeFd(s);
         snap.copyTree(m.gpa, s, live, o, &st) catch |e| return copyFail(a, "restore", e, &st);
     }
-    if (man.agent) if (turn_mod.readMeta(m, a, name)) |cur| {
+    if (turn_mod.readMeta(m, a, name)) |cur| if (man.agent) {
         // The checkpoint's agent config and session; usage stays (accounting).
         const text = snap.readSmall(a, cfd, "agent.json", 64 * 1024) orelse "";
         const old = std.json.parseFromSliceLeaky(turn_mod.Meta, a, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
@@ -403,7 +403,14 @@ fn restore(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) 
             nm.fork_session = x.fork_session;
         }
         turn_mod.writeMeta(m, a, name, nm) catch |e| return be.fromError(J, a, "agent", "write agent.json", e);
-    };
+    } else {
+        // Checkpointed before it was an agent with a session: the home that
+        // held the session is gone, so the next turn starts a new one.
+        var nm = cur;
+        nm.session = null;
+        nm.fork_session = false;
+        turn_mod.writeMeta(m, a, name, nm) catch |e| return be.fromError(J, a, "agent", "write agent.json", e);
+    }
     m.stor.markDirty(name);
     var state: []const u8 = "evicted";
     if (was_running) switch (m.backend().lifecycle(a, name, .@"resume")) {
