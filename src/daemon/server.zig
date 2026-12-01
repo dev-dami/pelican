@@ -64,7 +64,11 @@ pub const Options = struct {
     tick_ms: i64 = 1000,
     /// Log lines (flushed per line); null = quiet.
     log: ?*std.Io.Writer = null,
-    max_conns: usize = 128,
+    /// Connections open at once. An attached `pelican turn` holds one for
+    /// as long as it is queued, so this bounds the attached backlog (a2-e2e:
+    /// 128 refused clients of a 180-turn burst). Memory stays bounded by
+    /// max_buffered; the daemon raises RLIMIT_NOFILE at start.
+    max_conns: usize = 4096,
     socket_path: []const u8 = "",
     /// Per-connection output cap, checked after encoding; a client that
     /// falls this far behind is dropped.
@@ -1686,6 +1690,9 @@ pub const Server = struct {
             _ = ar.reset(.retain_capacity);
             const a = ar.allocator();
             const hs = self.turnq.heads(a, self, turnBusy, max_head_scan) catch break;
+            // A head refused for its kind's memory keeps its round-robin
+            // place: dispatching a later head past it leaves the cursor.
+            var skipped = false;
             for (hs) |idx| {
                 const now = loop_mod.nowMs();
                 // Invalid entries go before any slot check.
@@ -1709,10 +1716,14 @@ pub const Server = struct {
                 const slots = self.backend.turnSlots(a, self.turnq.items.items[idx].inst) orelse break :outer;
                 self.turnq_timeout_ms = slots.queue_timeout_ms;
                 if (!slots.open) {
-                    if (slots.kind_bound) continue; // another kind may fit
+                    if (slots.kind_bound) {
+                        skipped = true;
+                        continue; // another kind may fit
+                    }
                     break :outer;
                 }
-                self.dispatchQueued(a, self.turnq.take(idx).payload, slots);
+                const e = if (skipped) self.turnq.takeKeepCursor(idx) else self.turnq.take(idx);
+                self.dispatchQueued(a, e.payload, slots);
                 continue :outer;
             }
             break;
