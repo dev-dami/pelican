@@ -393,6 +393,9 @@ pub const Modules = struct {
         m.stor = storage.Storage.init(gpa, m.data_fd);
         errdefer m.stor.deinit();
         if (m.stor.mode == .hard) m.say("storage: hard (project quota)", .{}) else m.say("storage: soft (daemon scan + freeze; {s})", .{m.stor.why});
+        // d5-fork: a restore a crash interrupted is finished (or rolled
+        // back) before anything opens or recreates an instance's trees.
+        checkpoint_mod.recoverAll(m);
         errdefer m.dropRuntimeMaps();
         // Restart policy: what each instance runs comes back from the
         // store; instances it marks running are re-adopted when their

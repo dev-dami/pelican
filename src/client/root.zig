@@ -672,11 +672,19 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.pos.items.len != 1) return error.BadArgs;
             try o.str(a, "name", p.pos.items[0]);
         },
-        // checkpoint <name> [<ck>] | checkpoint list <name> | checkpoint rm <name> <ck>
+        // checkpoint create <name> [<ck>] | checkpoint list|ls <name> |
+        // checkpoint rm <name> <ck> | checkpoint <name> [<ck>]. The short
+        // form takes any instance name; for an instance named list, ls, rm
+        // or create, use `checkpoint create <name> [<ck>]`.
         .checkpoint => {
             const p = try parseFor(a, method, args);
             const pos = p.pos.items;
-            if (pos.len == 2 and std.mem.eql(u8, pos[0], "list")) {
+            if (pos.len >= 1 and std.mem.eql(u8, pos[0], "create")) {
+                if (pos.len < 2 or pos.len > 3) return error.BadArgs;
+                try o.str(a, "op", "create");
+                try o.str(a, "name", pos[1]);
+                if (pos.len == 3) try o.str(a, "checkpoint", pos[2]);
+            } else if (pos.len == 2 and (std.mem.eql(u8, pos[0], "list") or std.mem.eql(u8, pos[0], "ls"))) {
                 try o.str(a, "op", "list");
                 try o.str(a, "name", pos[1]);
             } else if (pos.len == 3 and std.mem.eql(u8, pos[0], "rm")) {
@@ -1569,6 +1577,19 @@ test "paramsFromArgs: exec, emit, await, read, list" {
     try testing.expect((try paramsFromArgs(a, .list, &.{"--json"})) == null);
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .list, &.{"x"}));
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .config_reload, &.{"x"}));
+    // d5-fork: checkpoint forms; an instance named "list" via `create`.
+    const cl = (try paramsFromArgs(a, .checkpoint, &.{ "ls", "web" })).?;
+    try testing.expectEqualStrings("list", protocol.getStr(cl, "op").?);
+    const cc = (try paramsFromArgs(a, .checkpoint, &.{ "create", "list", "c9" })).?;
+    try testing.expectEqualStrings("create", protocol.getStr(cc, "op").?);
+    try testing.expectEqualStrings("list", protocol.getStr(cc, "name").?);
+    try testing.expectEqualStrings("c9", protocol.getStr(cc, "checkpoint").?);
+    const cs = (try paramsFromArgs(a, .checkpoint, &.{ "web", "before" })).?;
+    try testing.expectEqualStrings("web", protocol.getStr(cs, "name").?);
+    try testing.expect(protocol.getStr(cs, "op") == null);
+    const c1 = (try paramsFromArgs(a, .checkpoint, &.{"list"})).?;
+    try testing.expectEqualStrings("list", protocol.getStr(c1, "name").?);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .checkpoint, &.{"create"}));
 }
 
 test "size and duration parsing" {

@@ -361,8 +361,13 @@ pub fn writeWouldExceed(i: ?*const Inst, add: u64, limit: u64) bool {
 /// (turns: $HOME, bound at /opt/pelican/home on full, Landlock rw on light)
 /// and the light rung's TMPDIR. Both mechanisms count all of them: the soft
 /// scan walks them, the hard path tags them with the project id (+
-/// PROJINHERIT). Everything else in the instance dir is daemon-written.
-pub const trees = [_][:0]const u8{ "upper", "work", "workspace", "agent", "tmp" };
+/// PROJINHERIT). `checkpoints` (d5-fork: user checkpoints and a restore's
+/// stage) is daemon-written but charged to the instance the same way: its
+/// copies count against instance.storage_max / inodes_max and host.storage,
+/// and in hard mode carry the instance's project id, so a restore's
+/// renames between it and the live trees stay within one project.
+/// Everything else in the instance dir is daemon-written.
+pub const trees = [_][:0]const u8{ "upper", "work", "workspace", "agent", "tmp", "checkpoints" };
 
 const Frame = struct {
     fd: i32,
@@ -1041,14 +1046,17 @@ test "jf2-quota: the agent home, light tmp and overlay work dir count; daemon fi
     try tmp.dir.writeFile(io, .{ .sub_path = "agent/.codex/sessions/big", .data = blob });
     try tmp.dir.writeFile(io, .{ .sub_path = "tmp/t", .data = blob });
     try tmp.dir.writeFile(io, .{ .sub_path = "work/index/w", .data = blob });
+    // d5-fork: checkpoints are charged to the instance too.
+    try tmp.dir.createDirPath(io, "checkpoints/c1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "checkpoints/c1/f", .data = blob });
     // Daemon-written files beside the trees are not the instance's.
     try tmp.dir.writeFile(io, .{ .sub_path = "agent.json", .data = blob });
     const s = try Scan.init(testing.allocator, "t", try openTmpInst(&tmp), .{});
     defer s.deinit();
     _ = try runScan(s, 1000);
-    try testing.expect(s.bytes >= 3 * 64 * 1024 and s.bytes < 4 * 64 * 1024);
-    // .codex, sessions, big, t, index, w
-    try testing.expectEqual(@as(u64, 6), s.inodes);
+    try testing.expect(s.bytes >= 4 * 64 * 1024 and s.bytes < 5 * 64 * 1024);
+    // .codex, sessions, big, t, index, w, c1, f
+    try testing.expectEqual(@as(u64, 8), s.inodes);
 }
 
 test "scan: deep trees walk per level; too deep fails closed; inode cap stops early; entry cap" {

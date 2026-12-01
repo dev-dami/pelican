@@ -125,7 +125,7 @@ pub const commands = [_]Command{
     \\  pelican await --until result helper
     \\
     },
-    .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint>", .body =
+    .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint create <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint>", .body =
     \\Copies the instance's writable state (overlay upper, workspace, agent
     \\home with the CLI session) into a named checkpoint (default c1, c2,
     \\...), reflinked where the filesystem allows. Only between turns; a
@@ -133,7 +133,9 @@ pub const commands = [_]Command{
     \\its checkpoints must fit instance.storage_max, and everything must fit
     \\host.storage. `destroy` removes an instance's checkpoints.
     \\
-    \\  list <name>             the instance's checkpoints
+    \\  create <name> [<ck>]    the explicit create form (an instance named
+    \\                          list, ls, rm or create needs it)
+    \\  list|ls <name>          the instance's checkpoints
     \\  rm <name> <checkpoint>  remove one
     \\  --json                  JSON output
     \\

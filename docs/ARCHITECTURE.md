@@ -851,18 +851,43 @@ instances/<n>/checkpoints/<ck>/{upper,workspace,agent}/
 instances/<n>/checkpoints/<ck>/agent.json
 ```
 
-- **Copy.** Dir fds only: every open is `O_NOFOLLOW` beneath its parent,
-  symlinks are recreated, never followed, so an instance-written tree
-  cannot steer the copy. FICLONE first, then `copy_file_range`, then
+- **Copy.** Dir fds only. Each entry is opened `O_PATH|O_NOFOLLOW`
+  beneath its parent first and every decision (type, size, owner, mode)
+  is taken on that fd's own `statx`; a regular file is then reopened
+  through `/proc/self/fd/<n>` (the same inode, checked by dev/ino/type), a
+  dir through `openat(fd, ".")`. A name swapped between the stat and the
+  open cannot redirect the copy, and device nodes, fifos and sockets are
+  never opened beyond `O_PATH` (no driver open as root). Symlinks are
+  recreated, never followed. FICLONE first, then `copy_file_range`, then
   read/write. Owners kept as root (a fork remaps the source's uid/gid to the
-  new instance's pool ids), modes, times and xattrs (overlay's
-  `trusted.overlay.*`) kept, whiteouts (char 0:0) recreated. Entries,
-  depth and bytes are capped; a copy past a cap fails and is removed.
+  new instance's pool ids), modes and times kept, whiteouts (char 0:0)
+  recreated. Entries, depth and bytes are capped; a copy past a cap fails
+  and is removed. The copied data is `syncfs`ed before the manifest (or a
+  fork's `agent.json`) is written.
+- **Metadata policy.** xattrs are copied from an allowlist only: `user.*`
+  and `trusted.overlay.*` (what the overlay upper needs). `security.*`
+  (file capabilities, LSM labels) and `system.*` (POSIX ACLs, which name
+  the source's uids) are dropped on every copy. A fork (the files change
+  uid) also clears setuid/setgid bits; checkpoint and restore (same uid)
+  keep them.
+- **Credentials.** `agent/.codex/auth.json`, `agent/.claude/.credentials.json`,
+  `agent/.git-credentials`, `agent/.netrc` and `agent/.config/gh/hosts.yml`
+  are never copied into a checkpoint or a fork (`snapshot.credential_files`).
+  Pelican rewrites codex's `auth.json` before every turn and passes Claude
+  its key/token by environment; a restore carries the live instance's
+  copies of these files over. A fork starts with none.
 - **Atomicity.** Built in `checkpoints/.tmp-<ck>`, `manifest.json` written
   and fsynced, then renamed into place. `rm` renames away before deleting.
-  Restore clears and refills the live trees in place (keeping their inodes,
-  so project-quota ids and ownership of the top dirs stay); a restore that
-  fails part way says so and can be re-run, the checkpoint is untouched.
+- **Restore is crash-safe.** The checkpoint is copied into a stage,
+  `checkpoints/.restore/new-<part>` (same filesystem and, in hard mode,
+  the same project id as the live trees), with the final `agent.json`;
+  `syncfs`, then `marker.json`. Only then: per part, rename live `<part>`
+  to `.restore/old-<part>` and `new-<part>` to `<part>`, move `agent.json`
+  in, unlink the marker, remove the stage. A copy failure leaves the live
+  instance untouched (the stage is removed). At daemon start every
+  instance's stage is settled before anything opens its trees: with the
+  marker it is rolled forward (each step is decided by which names exist,
+  so a crash at any point resumes), without it removed.
 - **Consistency.** No live turn (`busy`); a running program is frozen with
   `cgroup.freeze` for the copy. Agent instances have no process between
   turns, so their copy is consistent without a freeze.
@@ -870,7 +895,11 @@ instances/<n>/checkpoints/<ck>/agent.json
   (counted in full even when reflinked: shared extents unshare on write).
   Admission at checkpoint/fork time: live + checkpoints + new <=
   `instance.storage_max`, instances + all checkpoints + new <=
-  `host.storage`. The storage scan (section 2) does not walk checkpoints.
+  `host.storage`, checked again after the copy with the bytes it really
+  took. A copy holds at most min(1,000,000, `instance.inodes_max`)
+  entries. `checkpoints/` is one of `storage.trees`: the storage scan
+  charges it to the instance (instance limits and host total), and in hard
+  mode it carries the instance's project id (+ PROJINHERIT).
 - **Fork.** `spawn` with the source's image, limits and agent config (the
   caller owns it), launch record first so the new pool uid is held, copy
   with the uid remap, then `agent.json` with the source's session id and

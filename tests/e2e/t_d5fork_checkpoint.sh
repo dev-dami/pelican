@@ -186,9 +186,14 @@ out="$(P turn ca "first-$$" 2>&1)"; rc=$?
 check "ca: first turn exits 0" test $rc -eq 0 || { diag "${out:0:1500}"; diag "$(tail -20 "$logf")"; }
 s1="$(session_of ca)"
 check "ca: has a CLI session" test -n "$s1"
+# A credential store in the agent home (as if someone logged in inside).
+cred="$D/ca/agent/.claude/.credentials.json"
+printf '{"claudeAiOauth":{"accessToken":"sk-test-%s"}}' "$$" >"$cred"
+chown --reference="$D/ca/agent/.claude" "$cred" 2>/dev/null; chmod 0600 "$cred"
 out="$(P checkpoint ca c1 2>&1)"; rc=$?
 check "checkpoint ca c1" test $rc -eq 0 || diag "$out"
 check "the checkpoint holds the agent home with the CLI session file" bash -c "find '$D/ca/checkpoints/c1/agent' -name '$s1.jsonl' | grep -q ."
+check "the checkpoint holds no credential file" test ! -e "$D/ca/checkpoints/c1/agent/.claude/.credentials.json" -a ! -e "$D/ca/checkpoints/c1/agent/.codex/auth.json"
 st="$(P status ca 2>&1)"
 check "status ca shows the checkpoint count and bytes" grep -qE '^checkpoints: 1 \([0-9.]+[KMG]?i?B' <<<"$st" || diag "$st"
 dst="$(P status 2>&1)"
@@ -198,8 +203,13 @@ toolcmd "echo rolled-back > after.txt"
 out="$(P turn ca "write-$$" 2>&1)"; rc=$?
 check "ca: a turn that writes after.txt" test $rc -eq 0 -a "$(P read ca after.txt 2>/dev/null)" = "rolled-back" || diag "${out:0:1500}"
 toolcmd "true"
+# A stage a crash left before its marker: rolled back by the next restore.
+mkdir -p "$D/ca/checkpoints/.restore/new-workspace" && echo junk >"$D/ca/checkpoints/.restore/new-workspace/junk"
+chown -R --reference="$D/ca/checkpoints" "$D/ca/checkpoints/.restore" 2>/dev/null
 out="$(P restore ca c1 2>&1)"; rc=$?
 check "restore ca c1" test $rc -eq 0 || diag "$out"
+check "restore: no stage left behind (the stale one rolled back, its own removed)" test ! -e "$D/ca/checkpoints/.restore"
+check "restore keeps the live credential file" bash -c "grep -q 'sk-test-$$' '$cred'"
 check "after restore after.txt is gone" bash -c "! timeout 30 '$PELICAN' read ca after.txt >/dev/null 2>&1"
 check "after restore agent.json names the checkpointed session" test "$(session_of ca)" = "$s1"
 out="$(P turn ca "after-restore-$$" --json 2>&1)"; rc=$?
@@ -214,6 +224,7 @@ out="$(P fork ca cf 2>&1)"; rc=$?
 check "fork ca cf" test $rc -eq 0 || diag "$out"
 check "fork says the next turn forks the session" grep -q "fork-session" <<<"$out" || diag "$out"
 check "cf has ca's files (post.txt)" test "$(P read cf post.txt 2>/dev/null)" = marker
+check "cf inherits no credential file" test ! -e "$D/cf/agent/.claude/.credentials.json"
 out="$(P turn cf "fork-first-$$" --json 2>&1)"; rc=$?
 check "cf: first turn exits 0" test $rc -eq 0 || { diag "${out:0:1500}"; diag "$(tail -20 "$logf")"; }
 sf="$(session_of cf)"
@@ -241,6 +252,11 @@ out="$(P checkpoint list ca 2>&1)"
 check "checkpoint list ca shows c1 and the automatic c2" bash -c "grep -q '^c1 ' <<<\"\$1\" && grep -q '^c2 ' <<<\"\$1\"" _ "$out" || diag "$out"
 out="$(P checkpoint rm ca c2 2>&1)"; rc=$?
 check "checkpoint rm ca c2" test $rc -eq 0 -a ! -e "$D/ca/checkpoints/c2" || diag "$out"
+out="$(P checkpoint create ca c3 2>&1)"; rc=$?
+check "checkpoint create ca c3 (explicit form)" test $rc -eq 0 -a -e "$D/ca/checkpoints/c3/manifest.json" || diag "$out"
+out="$(P checkpoint ls ca 2>&1)"
+check "checkpoint ls ca shows c3" grep -q '^c3 ' <<<"$out" || diag "$out"
+P checkpoint rm ca c3 >/dev/null 2>&1
 out="$(P checkpoint ca c1 2>&1)"
 check "a second checkpoint named c1 is refused (exists)" grep -q "already has a checkpoint 'c1'" <<<"$out" || diag "$out"
 

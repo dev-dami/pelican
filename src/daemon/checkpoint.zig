@@ -4,20 +4,26 @@
 //! file decides when they may run and wires them to the instance's state.
 //!
 //! - checkpoint: only between turns (a live turn: busy). A running program
-//!   is frozen (cgroup.freeze) for the copy and thawed after. The store's
+//!   is frozen (cgroup.freeze) for the copy only and thawed right after
+//!   (the result says how long: frozen_ms). Credential files are left out
+//!   (snapshot.credential_files); the copy is syncfs'ed before its
+//!   manifest; the budget is checked before and after the copy. The store's
 //!   own checkpoint (session + manifest generation) is written first, as
 //!   before. Bounded: the instance's live usage + its checkpoints + the new
 //!   one must fit instance.storage_max, and all instances + all
 //!   checkpoints must fit host.storage.
-//! - restore: the instance is stopped (hibernated), its upper, workspace
-//!   and agent home are replaced by the checkpoint's, agent.json gets the
-//!   checkpoint's session back (usage counters stay: they are accounting),
-//!   and an instance that was running is resumed.
+//! - restore: the instance is stopped (hibernated); the checkpoint is
+//!   copied into a stage beside the live trees and swapped in by renames
+//!   (snapshot.buildStage / finishRestore: a failed copy changes nothing,
+//!   a crash mid-swap is finished by recoverAll at the next start);
+//!   agent.json gets the checkpoint's session back (usage counters stay:
+//!   they are accounting), and an instance that was running is resumed.
 //! - fork: a new instance (the caller owns it) from a checkpoint or the
 //!   current state, with its own pool uid (copied files remapped), a fresh
 //!   gateway token (minted by its first turn) and a new CLI session
 //!   lineage: its first turn resumes the copied session as a fork
 //!   (`claude --resume <id> --fork-session`, `codex exec fork <id>`).
+//!   Setuid/setgid bits are cleared and no credential file is copied.
 //!
 //! The copy runs on the daemon thread: a large non-reflink workspace holds
 //! the daemon for as long as the copy takes.
@@ -61,7 +67,7 @@ fn copyFail(a: std.mem.Allocator, what: []const u8, e: anyerror, st: *const snap
     return switch (e) {
         error.NoSpaceLeft => failf(a, protocol.code.limit_reached, "{s} failed: no space left on device{s}{s} (free space on the data dir's filesystem and retry)", .{ what, if (at.len > 0) " at " else "", at }),
         error.OverBudget => failf(a, protocol.code.limit_reached, "{s} refused: the copy grew past the storage budget it was given (files changed while copying?)", .{what}),
-        error.TooManyEntries, error.TooDeep => failf(a, protocol.code.limit_reached, "{s} refused: {s} (more than {d} entries, or nested deeper than 128)", .{ what, @errorName(e), max_entries }),
+        error.TooManyEntries, error.TooDeep => failf(a, protocol.code.limit_reached, "{s} refused: {s} (more entries than one copy may hold: {d} or instance.inodes_max, whichever is lower; or nested deeper than 128)", .{ what, @errorName(e), max_entries }),
         else => failf(a, protocol.code.internal, "{s} failed: {s}{s}{s}", .{ what, @errorName(e), if (at.len > 0) " at " else "", at }),
     };
 }
@@ -107,6 +113,8 @@ fn entries(m: *Modules, a: std.mem.Allocator, root: i32, gc: bool) ![]Entry {
             const nm = std.mem.span(@as([*:0]const u8, @ptrCast(buf[pos + 19 ..].ptr)));
             pos += reclen;
             if (std.mem.eql(u8, nm, ".") or std.mem.eql(u8, nm, "..")) continue;
+            // A restore's stage: finished or rolled back by finishRestore only.
+            if (std.mem.eql(u8, nm, snap.stage_name)) continue;
             const name = try a.dupeZ(u8, nm);
             const man = loadManifest(a, root, name);
             if (man) |mf| try out.append(a, .{ .name = name, .manifest = mf }) else try junk.append(a, name);
@@ -168,7 +176,7 @@ fn measureParts(m: *Modules, a: std.mem.Allocator, src: i32, st: *snap.Stats) !v
     for (snap.parts) |p| {
         const d = snap.openDir(src, z(a, p).ptr) catch |e| if (e == error.NotFound) continue else return e;
         defer snap.closeFd(d);
-        try snap.measure(m.gpa, d, .{ .max_entries = max_entries }, st);
+        try snap.measure(m.gpa, d, partOpts(.{ .max_entries = entryCap(m) }, p), st);
     }
 }
 
@@ -179,16 +187,83 @@ fn storageRefusal(m: *Modules, a: std.mem.Allocator, what: []const u8, name: []c
         return failf(a, protocol.code.limit_reached, "{s} refused: instance '{s}' would pass instance.storage_max ({f} live + {f} in its checkpoints + {f} new > {f}). Remove a checkpoint (pelican checkpoint rm {s} <name>), free space, or raise instance.storage_max", .{ what, name, human(live), human(mine), human(bytes), human(lim), name });
     const cap = m.cfg.host.storage;
     if (cap > 0) {
-        const all = countAll(m, a).bytes;
-        const used = m.stor.hostUsed();
-        if (used +| all +| bytes > cap)
-            return failf(a, protocol.code.limit_reached, "{s} refused: host.storage would be passed (instances use {f}, checkpoints {f}, {f} new > {f}). Remove checkpoints or instances, or raise host.storage", .{ what, human(used), human(all), human(bytes), human(cap) });
+        const h = hostUsage(m, a);
+        if (h.live +| h.checkpoints +| bytes > cap)
+            return failf(a, protocol.code.limit_reached, "{s} refused: host.storage would be passed (instances use {f}, checkpoints {f}, {f} new > {f}). Remove checkpoints or instances, or raise host.storage", .{ what, human(h.live), human(h.checkpoints), human(bytes), human(cap) });
     }
     return null;
 }
 
-fn copyOpts(remap: ?snap.Remap) snap.Options {
-    return .{ .chown = linux.geteuid() == 0, .remap = remap, .max_entries = max_entries };
+/// Host usage split: the storage scan counts each instance's checkpoints
+/// with its trees (storage.trees has "checkpoints"), but a checkpoint
+/// taken since its last scan is not in it yet. So per instance: scanned
+/// usage minus the checkpoints in it, plus the checkpoints' manifests.
+const HostUsage = struct { live: u64 = 0, checkpoints: u64 = 0 };
+
+fn hostUsage(m: *Modules, a: std.mem.Allocator) HostUsage {
+    var h: HostUsage = .{};
+    const ids = m.st.reg.list(a) catch return .{ .live = m.stor.hostUsed(), .checkpoints = countAll(m, a).bytes };
+    for (ids) |id| {
+        const c = countFor(m, a, id);
+        const used = if (m.stor.get(id)) |i| i.used else 0;
+        h.live +|= used -| c.bytes;
+        h.checkpoints +|= c.bytes;
+    }
+    return h;
+}
+
+/// Entries one copy may hold: max_entries, and instance.inodes_max (the
+/// copy lands in the instance's quota: a checkpoint larger than the whole
+/// inode budget is refused, not written).
+fn entryCap(m: *Modules) u64 {
+    const lim = m.cfg.instance.inodes_max;
+    return if (lim > 0) @min(max_entries, lim) else max_entries;
+}
+
+fn copyOpts(m: *Modules, remap: ?snap.Remap) snap.Options {
+    return .{ .chown = linux.geteuid() == 0, .remap = remap, .max_entries = entryCap(m) };
+}
+
+/// The credential files (snapshot.credential_files) are left out of the
+/// agent home's copy; other parts are copied whole.
+fn partOpts(o: snap.Options, part: []const u8) snap.Options {
+    var x = o;
+    if (std.mem.eql(u8, part, "agent")) x.exclude = &snap.credential_files;
+    return x;
+}
+
+/// Everything copied under `fd`'s filesystem on disk (MED: before a
+/// manifest or agent.json says the copy is whole).
+fn syncCopy(fd: i32) !void {
+    if (linux.errno(linux.syncfs(fd)) != .SUCCESS) return error.IoFailed;
+}
+
+/// Finish or roll back a restore a crash interrupted (snapshot.finishRestore)
+/// for every instance; run at daemon start before anything opens the trees.
+pub fn recoverAll(m: *Modules) void {
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    const ids = m.st.reg.list(ar.allocator()) catch return;
+    for (ids) |id| recoverOne(m, id);
+}
+
+fn recoverOne(m: *Modules, name: []const u8) void {
+    const inst = openInst(m, name) catch return;
+    defer snap.closeFd(inst);
+    const root = (openRoot(inst, false) catch return) orelse return;
+    defer snap.closeFd(root);
+    const r = snap.finishRestore(m.gpa, inst, root, null) catch |e| {
+        m.say("restore {s}: an interrupted restore could not be finished: {s}; its stage stays in instances/{s}/checkpoints/{s} (retried at the next start)", .{ name, @errorName(e), name, snap.stage_name });
+        return;
+    };
+    switch (r) {
+        .none => {},
+        .rolled_back => m.say("restore {s}: an unfinished restore was rolled back (the instance kept its files)", .{name}),
+        .finished => {
+            m.say("restore {s}: an interrupted restore was finished", .{name});
+            m.stor.markDirty(name);
+        },
+    }
 }
 
 // ---- create -----------------------------------------------------------------
@@ -202,6 +277,9 @@ fn create(m: *Modules, a: std.mem.Allocator, name: []const u8, want: ?[]const u8
     defer snap.closeFd(inst);
     const root = (openRoot(inst, true) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoints dir", e)).?;
     defer snap.closeFd(root);
+    // Hard mode: the instance's project id (+ PROJINHERIT) on the dir, so
+    // every copy below is charged to it (no-op when soft).
+    m.stor.tagNew(name, root) catch |e| m.say("checkpoint {s}: cannot tag the checkpoints dir with the instance's project id: {s}", .{ name, @errorName(e) });
     const have = entries(m, a, root, true) catch |e| return be.fromError(J, a, "checkpoint", "list checkpoints", e);
     var names: std.ArrayList([]const u8) = .empty;
     var mine: u64 = 0;
@@ -210,30 +288,22 @@ fn create(m: *Modules, a: std.mem.Allocator, name: []const u8, want: ?[]const u8
         mine +|= e.manifest.bytes;
     }
     var nb: [32]u8 = undefined;
-    const ck = want orelse snap.autoName(&nb, names.items);
+    const auto: ?[]const u8 = if (want == null) snap.autoName(&nb, names.items) else null;
+    const ck: []const u8 = want orelse auto orelse
+        return failf(a, protocol.code.limit_reached, "instance '{s}': no automatic checkpoint name left (c{d} is the last); give one: pelican checkpoint create {s} <name>", .{ name, snap.max_auto, name });
     for (have) |e| if (std.mem.eql(u8, e.name, ck))
         return failf(a, protocol.code.exists, "instance '{s}' already has a checkpoint '{s}' (pelican checkpoint rm {s} {s} first)", .{ name, ck, name, ck });
     if (have.len >= snap.max_per_instance)
         return failf(a, protocol.code.limit_reached, "instance '{s}' has {d} checkpoints, the most kept; remove one first (pelican checkpoint rm {s} <name>)", .{ name, have.len, name });
 
-    // Freeze a running program for the copy (thawed after); a cgroup that
-    // was already frozen (storage) stays as it was.
-    var frozen: ?*cgroup.Group = null;
-    if (m.procs.contains(name) or m.adopted.contains(name)) {
-        const g = m.groupFor(name) orelse
-            return failf(a, protocol.code.invalid_state, "'{s}' runs without an instance cgroup, so it cannot be frozen for a consistent copy; hibernate it first (pelican hibernate {s})", .{ name, name });
-        var fb: [8]u8 = undefined;
-        const cur = cgroup.fs.read(g.fd, "cgroup.freeze", &fb) catch "0";
-        if (!std.mem.startsWith(u8, cur, "1")) {
-            cgroup.freeze(g.*, 2000) catch |e| return failf(a, protocol.code.internal, "checkpoint {s}: cannot freeze its processes ({s}); retry", .{ name, @errorName(e) });
-            frozen = g;
-        }
-    }
-    defer if (frozen) |g| cgroup.thaw(g.*, 2000) catch |e| m.say("checkpoint {s}: thaw failed: {s}", .{ name, @errorName(e) });
-
+    // Measured while it runs on (the copy has slack, and the budget is
+    // checked again with what the copy took).
     var ms: snap.Stats = .{};
     measureParts(m, a, inst, &ms) catch |e| return copyFail(a, "checkpoint (measure)", e, &ms);
     if (storageRefusal(m, a, "checkpoint", name, ms.bytes, mine, ms.bytes)) |r| return r;
+    const running = m.procs.contains(name) or m.adopted.contains(name);
+    const group: ?*cgroup.Group = if (running) (m.groupFor(name) orelse
+        return failf(a, protocol.code.invalid_state, "'{s}' runs without an instance cgroup, so it cannot be frozen for a consistent copy; hibernate it first (pelican hibernate {s})", .{ name, name })) else null;
 
     const tmp = std.fmt.allocPrintSentinel(a, ".tmp-{s}", .{ck}, 0) catch return be.fail(J, protocol.code.internal, "out of memory");
     snap.removeTree(m.gpa, root, tmp.ptr) catch {};
@@ -245,18 +315,42 @@ fn create(m: *Modules, a: std.mem.Allocator, name: []const u8, want: ?[]const u8
     }
     var st: snap.Stats = .{};
     var parts_done: std.ArrayList([]const u8) = .empty;
-    var o = copyOpts(null);
+    var o = copyOpts(m, null);
     // A little slack over the measurement: files the copy finds grown.
     o.max_bytes = ms.bytes +| ms.bytes / 8 +| (1 << 20);
+    // A running program is frozen for the copy only (thawed right after
+    // it, or on any error); a cgroup already frozen (storage) stays so.
+    var frozen: ?*cgroup.Group = null;
+    var frozen_ms: i64 = 0;
+    var freeze_at: i64 = 0;
+    if (group) |g| {
+        var fb: [8]u8 = undefined;
+        const cur = cgroup.fs.read(g.fd, "cgroup.freeze", &fb) catch "0";
+        if (!std.mem.startsWith(u8, cur, "1")) {
+            freeze_at = loop_mod.nowMs();
+            cgroup.freeze(g.*, 2000) catch |e| return failf(a, protocol.code.internal, "checkpoint {s}: cannot freeze its processes ({s}); retry", .{ name, @errorName(e) });
+            frozen = g;
+        }
+    }
+    defer if (frozen) |g| cgroup.thaw(g.*, 2000) catch |e| m.say("checkpoint {s}: thaw failed: {s}", .{ name, @errorName(e) });
     for (snap.parts) |p| {
         const pz = z(a, p);
         const s = snap.openDir(inst, pz.ptr) catch |e| if (e == error.NotFound) continue else return copyFail(a, "checkpoint", e, &st);
         defer snap.closeFd(s);
         const d = snap.makeDir(tfd, pz.ptr, 0o700) catch |e| return copyFail(a, "checkpoint", e, &st);
         defer snap.closeFd(d);
-        snap.copyTree(m.gpa, s, d, o, &st) catch |e| return copyFail(a, "checkpoint", e, &st);
+        snap.copyTree(m.gpa, s, d, partOpts(o, p), &st) catch |e| return copyFail(a, "checkpoint", e, &st);
         parts_done.append(a, p) catch {};
     }
+    if (frozen) |g| {
+        cgroup.thaw(g.*, 2000) catch |e| m.say("checkpoint {s}: thaw failed: {s}", .{ name, @errorName(e) });
+        frozen = null;
+        frozen_ms = loop_mod.nowMs() - freeze_at;
+        m.say("checkpoint {s}: its processes were frozen {d} ms for the copy", .{ name, frozen_ms });
+    }
+    // The budget again, with what the copy really took (files may have
+    // grown between the measurement and the copy).
+    if (st.bytes > ms.bytes) if (storageRefusal(m, a, "checkpoint", name, ms.bytes, mine, st.bytes)) |r| return r;
     const am = turn_mod.readMeta(m, a, name);
     if (am != null) {
         const text = snap.readSmall(a, inst, "agent.json", 64 * 1024) orelse return be.fail(J, protocol.code.internal, "checkpoint: cannot read agent.json");
@@ -277,11 +371,15 @@ fn create(m: *Modules, a: std.mem.Allocator, name: []const u8, want: ?[]const u8
         .session = if (am) |x| x.session else null,
     };
     const text = snap.encodeManifest(a, man) catch return be.fail(J, protocol.code.internal, "out of memory");
+    // The copies on disk before the manifest makes them a checkpoint.
+    syncCopy(tfd) catch return be.fail(J, protocol.code.internal, "checkpoint: syncfs failed; nothing was kept");
     snap.writeAtomic(tfd, "manifest.json", text, 0o600) catch |e| return copyFail(a, "checkpoint (manifest)", e, &st);
     const ckz = z(a, ck);
     if (linux.errno(linux.renameat(root, tmp.ptr, root, ckz.ptr)) != .SUCCESS) return be.fail(J, protocol.code.internal, "checkpoint: cannot commit (rename)");
     committed = true;
     _ = linux.fsync(root);
+    // The storage scan counts checkpoints with the instance's trees.
+    m.stor.markDirty(name);
     m.say("checkpoint {s}: {s} ({d} entries, {d} files reflinked, {d} copied)", .{ name, ck, st.entries, st.reflinked, st.copied });
 
     var ev = protocol.Obj.init(a);
@@ -291,6 +389,7 @@ fn create(m: *Modules, a: std.mem.Allocator, name: []const u8, want: ?[]const u8
     m.publish("instance.checkpointed", "pelican", ev.value(), name);
 
     var r = manifestJson(a, man) catch return be.fail(J, protocol.code.internal, "out of memory");
+    if (group != null) r.int(a, "frozen_ms", frozen_ms) catch {};
     r.str(a, "state", std.fmt.allocPrint(a, "checkpointed {s} (generation {d})", .{ ck, info.generation }) catch "checkpointed") catch {};
     return .{ .ok = r.value() };
 }
@@ -366,7 +465,6 @@ fn restore(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) 
     const man = loadManifest(a, root, ckz) orelse return failf(a, protocol.code.not_found, "instance '{s}' has no checkpoint '{s}' (pelican checkpoint list {s})", .{ name, ck, name });
     const cfd = snap.openDir(root, ckz.ptr) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoint", e);
     defer snap.closeFd(cfd);
-
     // Stopped first (a live turn is killed; its token revoked).
     const meta = m.st.get(name) catch |e| return be.fromError(J, a, "instance", "lookup", e);
     const was_running = meta.state != .evicted or m.procs.contains(name) or m.adopted.contains(name);
@@ -374,42 +472,41 @@ fn restore(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) 
         .ok => {},
         .fail => |f| return failf(a, f.code, "restore {s}: could not stop it first: {s}", .{ name, f.message }),
     }
-    var st: snap.Stats = .{};
-    const o = copyOpts(null);
-    for (snap.parts ++ [_][]const u8{"work"}) |p| {
-        const pz = z(a, p);
-        var in_ck = false;
-        for (man.parts) |x| in_ck = in_ck or std.mem.eql(u8, x, p);
-        const live = (if (in_ck) snap.makeDir(inst, pz.ptr, 0o700) else snap.openDir(inst, pz.ptr)) catch |e| {
-            if (e == error.NotFound) continue;
-            return copyFail(a, "restore", e, &st);
-        };
-        defer snap.closeFd(live);
-        snap.clearTree(m.gpa, live) catch |e| return copyFail(a, "restore (clear)", e, &st);
-        if (!in_ck) continue;
-        const s = snap.openDir(cfd, pz.ptr) catch |e| return copyFail(a, "restore", e, &st);
-        defer snap.closeFd(s);
-        snap.copyTree(m.gpa, s, live, o, &st) catch |e| return copyFail(a, "restore", e, &st);
-    }
-    if (turn_mod.readMeta(m, a, name)) |cur| if (man.agent) {
-        // The checkpoint's agent config and session; usage stays (accounting).
-        const text = snap.readSmall(a, cfd, "agent.json", 64 * 1024) orelse "";
-        const old = std.json.parseFromSliceLeaky(turn_mod.Meta, a, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
+    // An earlier restore a crash interrupted: finished (or rolled back)
+    // first; buildStage would otherwise drop its stage.
+    _ = snap.finishRestore(m.gpa, inst, root, null) catch |e| return failf(a, protocol.code.internal, "restore {s}: an earlier interrupted restore could not be finished ({s}); see the daemon log", .{ name, @errorName(e) });
+    // The agent.json the restored instance gets: the checkpoint's config
+    // and session; usage counters stay (accounting).
+    var agent_json: ?[]const u8 = null;
+    if (turn_mod.readMeta(m, a, name)) |cur| {
         var nm = cur;
-        nm.session = if (old) |x| x.session else man.session;
-        if (old) |x| {
-            nm.model = x.model;
-            nm.tools = x.tools;
-            nm.fork_session = x.fork_session;
+        if (man.agent) {
+            const text = snap.readSmall(a, cfd, "agent.json", 64 * 1024) orelse "";
+            const old = std.json.parseFromSliceLeaky(turn_mod.Meta, a, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
+            nm.session = if (old) |x| x.session else man.session;
+            if (old) |x| {
+                nm.model = x.model;
+                nm.tools = x.tools;
+                nm.fork_session = x.fork_session;
+            }
+        } else {
+            // Checkpointed before it was an agent with a session: the home
+            // that held the session is gone, so the next turn starts anew.
+            nm.session = null;
+            nm.fork_session = false;
         }
-        turn_mod.writeMeta(m, a, name, nm) catch |e| return be.fromError(J, a, "agent", "write agent.json", e);
-    } else {
-        // Checkpointed before it was an agent with a session: the home that
-        // held the session is gone, so the next turn starts a new one.
-        var nm = cur;
-        nm.session = null;
-        nm.fork_session = false;
-        turn_mod.writeMeta(m, a, name, nm) catch |e| return be.fromError(J, a, "agent", "write agent.json", e);
+        agent_json = std.json.Stringify.valueAlloc(a, nm, .{ .emit_null_optional_fields = false }) catch return be.fail(J, protocol.code.internal, "out of memory");
+    }
+    // Crash-safe: the whole checkpoint is copied into a stage beside the
+    // live trees first (a failure here leaves the instance as it was),
+    // then swapped in by renames (snapshot.buildStage / finishRestore).
+    var st: snap.Stats = .{};
+    const marker = std.fmt.allocPrint(a, "{{\"pelican_restore\":1,\"checkpoint\":\"{s}\"}}\n", .{ck}) catch "{}\n";
+    snap.buildStage(m.gpa, inst, root, cfd, .{ .ck_parts = man.parts, .agent_json = agent_json, .marker = marker }, copyOpts(m, null), &st) catch |e|
+        return copyFail(a, "restore (nothing was changed)", e, &st);
+    _ = snap.finishRestore(m.gpa, inst, root, null) catch |e| {
+        m.say("restore {s}: swap stopped: {s}; finished at the next daemon start", .{ name, @errorName(e) });
+        return failf(a, protocol.code.internal, "restore {s}: the swap stopped ({s}); the daemon finishes it at its next start (or retry the restore)", .{ name, @errorName(e) });
     };
     m.stor.markDirty(name);
     var state: []const u8 = "evicted";
@@ -505,8 +602,11 @@ fn fork(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
     const ninst = openInst(m, new) catch |e| return be.fromError(J, a, "instance", "open new instance dir", e);
     defer snap.closeFd(ninst);
     var st: snap.Stats = .{};
-    var o = copyOpts(remap);
+    var o = copyOpts(m, remap);
     o.max_bytes = ms.bytes +| ms.bytes / 8 +| (1 << 20);
+    // The uid boundary: no set-id bit and no security.* xattr crosses it
+    // (snapshot.xattrAllowed), and no credential file.
+    o.strip_setid = true;
     for (snap.parts) |p| {
         const pz = z(a, p);
         const s = snap.openDir(from, pz.ptr) catch |e| if (e == error.NotFound) continue else return copyFail(a, "fork", e, &st);
@@ -516,8 +616,11 @@ fn fork(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
         if (std.mem.eql(u8, p, "agent")) if (new_ids) |ids| {
             _ = linux.fchown(d, ids.uid, ids.gid);
         };
-        snap.copyTree(m.gpa, s, d, o, &st) catch |e| return copyFail(a, "fork", e, &st);
+        snap.copyTree(m.gpa, s, d, partOpts(o, p), &st) catch |e| return copyFail(a, "fork", e, &st);
     }
+    if (st.bytes > ms.bytes) if (storageRefusal(m, a, "fork", new, 0, 0, st.bytes)) |r| return r;
+    // The copy on disk before agent.json makes the new instance usable.
+    syncCopy(ninst) catch return be.fail(J, protocol.code.internal, "fork: syncfs failed");
     var lineage: []const u8 = "";
     if (am) |x| {
         var nm: turn_mod.Meta = .{ .kind = x.kind, .model = x.model, .tools = x.tools, .session = x.session };
