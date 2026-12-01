@@ -104,6 +104,8 @@ pub const InstanceRow = struct {
     /// d5-fork: its checkpoints and their bytes.
     checkpoints: u64 = 0,
     checkpoint_bytes: u64 = 0,
+    /// dx-profiles: the profile it was spawned with ("" = none).
+    profile: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -120,6 +122,8 @@ pub const SpawnSpec = struct {
     stdin_fd: i32 = -1,
     /// `--agent`: a per-turn agent instance (no program; `turn` runs the CLI).
     agent: ?AgentSpec = null,
+    /// dx-profiles: `[profiles.<name>]` to resolve; null = instance.profile.
+    profile: ?[]const u8 = null,
 };
 
 /// What `spawn --agent` records for an instance (card a2-turn).

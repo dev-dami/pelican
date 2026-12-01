@@ -13,7 +13,9 @@
 //! and `diff` says which values changed (all of them live-appliable except
 //! lifecycle and network, which take effect at the next launch).
 const std = @import("std");
+const linux = std.os.linux;
 const config = @import("../config/root.zig");
+const fsx = @import("fsx.zig");
 
 /// The record file in the instance directory.
 pub const record_file = "profile";
@@ -265,6 +267,50 @@ pub fn decode(text: []const u8) ?Resolved {
     }
     if (seen != 7 or r.cpu_weight < 1 or r.cpu_weight > 10000 or r.memory_max == 0) return null;
     return r;
+}
+
+/// Read `instances/<name>/profile` beneath the data dir; null = none or
+/// unreadable (the instance then uses the [instance] values, as in v0.2).
+pub fn readRecord(a: std.mem.Allocator, data_fd: i32, name: []const u8) ?Resolved {
+    var fb: [160]u8 = undefined;
+    const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/" ++ record_file, .{name}) catch return null;
+    const r = fsx.openat2(data_fd, fin.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    var buf: [1024]u8 = undefined;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        n += rc;
+    }
+    const rec = decode(buf[0..n]) orelse return null;
+    return dupe(a, rec) catch null;
+}
+
+/// Replace the record atomically (tmp + fsync + rename) beneath the data dir.
+pub fn writeRecord(a: std.mem.Allocator, data_fd: i32, name: []const u8, r: Resolved) !void {
+    const blob = try encode(a, r);
+    var tb: [160]u8 = undefined;
+    var fb: [160]u8 = undefined;
+    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/" ++ record_file ++ ".tmp", .{name}) catch return error.BadPath;
+    const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/" ++ record_file, .{name}) catch return error.BadPath;
+    _ = linux.unlinkat(data_fd, tmp, 0);
+    const rc = fsx.openat2(data_fd, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600, fsx.resolve_strict);
+    if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+    const fd: i32 = @intCast(rc);
+    defer fsx.closeFd(fd);
+    var off: usize = 0;
+    while (off < blob.len) {
+        const w = linux.write(fd, blob[off..].ptr, blob.len - off);
+        if (linux.errno(w) == .INTR) continue;
+        if (linux.errno(w) != .SUCCESS) return error.IoFailed;
+        off += w;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    if (linux.errno(linux.renameat(data_fd, tmp, data_fd, fin)) != .SUCCESS) return error.IoFailed;
 }
 
 /// Copy the strings of `r` into `a`.

@@ -749,6 +749,14 @@ pub fn parseDiag(arena: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     };
     const cfg = try fromDoc(arena, doc, diag);
     try validateAt(arena, &cfg, doc, diag);
+    // dx-profiles: values above the operator ceilings are clamped; say so.
+    const clamped = try @import("../daemon/profiles.zig").warnings(arena, &cfg);
+    if (clamped.len > 0) {
+        const all = try arena.alloc([]const u8, diag.warnings.len + clamped.len);
+        @memcpy(all[0..diag.warnings.len], diag.warnings);
+        @memcpy(all[diag.warnings.len..], clamped);
+        diag.warnings = all;
+    }
     return cfg;
 }
 
@@ -1707,6 +1715,7 @@ pub const default_template =
     \\inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = no limit
     \\pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
     \\swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
+    \\profile = ""               # default [profiles.<name>] for spawn; "" = the values above
     \\
     \\[scheduler]
     \\policy = "fair-share"
@@ -1843,6 +1852,24 @@ pub const default_template =
     \\# max_line = "256KiB"        # longest stdout line kept
     \\# Placeholders: {prompt} {prompt_file} {session} {model} {workspace} {home};
     \\# a token whose {session} or {model} is unset is dropped. No shell.
+    \\
+    \\# Resource profiles (`pelican spawn <n> --profile <name>`; [instance] profile is
+    \\# the default). A key left out takes the [instance] value; every value is
+    \\# clamped to the [instance] maxima (memory_max, storage_max, pids_max, swap_max),
+    \\# raised to instance.memory_min, and cpu_max to host.cpu. Unknown keys are refused.
+    \\# `config reload` applies a changed profile to running instances (memory, cpu,
+    \\# pids, swap, storage and hibernate live; lifecycle and network at the next launch).
+    \\# [profiles.small]
+    \\# memory_min = "64MiB"       # guaranteed floor (the governor's memory_min)
+    \\# memory_max = "512MiB"      # memory size; --memory may ask within min..max
+    \\# storage_max = "2GiB"
+    \\# cpu_weight = 50
+    \\# cpu_max = 1.0              # cgroup cpu.max in CPUs; 0 = none
+    \\# pids_max = 512
+    \\# swap_max = "0"
+    \\# hibernate = true           # false = never evicted or parked by the governor
+    \\# lifecycle = "reactive"     # a name, used by [lifecycle] (later)
+    \\# network = "default"        # a name, used by [networks.*] (later)
     \\
 ;
 

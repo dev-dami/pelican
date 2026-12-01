@@ -171,6 +171,11 @@ pub fn optedOut(list: []const []const u8, name: []const u8) bool {
     return false;
 }
 
+/// dx-profiles: a `hibernate = false` profile is never parked either.
+fn pinned(m: *Modules, name: []const u8) bool {
+    return if (m.profileOf(name)) |r| !r.hibernate else false;
+}
+
 /// Status word for `list`/`status`: "parked", "reclaimed", or null. An
 /// empty group (its program exited) is never shown parked.
 pub fn stateWord(m: *Modules, name: []const u8) ?[]const u8 {
@@ -251,7 +256,7 @@ pub fn tick(m: *Modules, a: std.mem.Allocator) void {
             .stage = rec.stage,
             .idle_ms = if (now > last) @intCast(now - last) else 0,
             .in_turn = m.turns.map.contains(name),
-            .opt_out = optedOut(m.cfg.governor.no_park, name),
+            .opt_out = optedOut(m.cfg.governor.no_park, name) or pinned(m, name),
             .freezable = g != null,
             .pressure = press,
         };
@@ -283,7 +288,7 @@ pub fn reloaded(m: *Modules, a: std.mem.Allocator) void {
     var it = m.park.recs.iterator();
     while (it.next()) |e| {
         if (e.value_ptr.stage == .live) continue;
-        if (s.enabled() and !optedOut(m.cfg.governor.no_park, e.key_ptr.*)) continue;
+        if (s.enabled() and !optedOut(m.cfg.governor.no_park, e.key_ptr.*) and !pinned(m, e.key_ptr.*)) continue;
         names.append(a, a.dupe(u8, e.key_ptr.*) catch continue) catch {};
     }
     for (names.items) |n| switch (wake(m, a, n, if (s.enabled()) "opted out" else "parking off")) {
