@@ -147,7 +147,10 @@ checked before anything acts on it, so a bad path stops the run before
 below its unit and can give each instance its own limits. It keeps the
 default `KillMode=control-group`: stopping, restarting or a crash of the
 daemon kills every process in that tree, instances included. Do not override
-`KillMode`. The unit sets no `Environment=`; the `PELICAN_*` environment
+`KillMode`. Agent instances (`spawn --agent`) need nothing after a restart:
+idle ones stay turn-ready, and a turn that was running is reported as a
+failed turn (`<name>.agent.result`, `"error":"daemon restarted"`); send it
+again. The unit sets no `Environment=`; the `PELICAN_*` environment
 overrides (for example `PELICAN_CGROUP_BASE`) are for tests, not for the
 service. The installer creates the unprivileged `pelican-sandbox` system user
 if it does not exist, and records that it did, with its uid and gid. The unit
