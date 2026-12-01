@@ -79,7 +79,46 @@ test "dx-harness: [agents.<name>] adapter tables, built-in command alias, valida
     try f.bad("[agents.x]\nargs = [\"a\"]\n", 0, "needs command");
     try f.bad("[agents.Bad]\ncommand = \"/x\"\n", 0, "adapter name");
     try f.bad("[agents.x]\ncommand = \"/x\"\nsession = \"persistent\"\n", 0, "prompt = \"stdin\"");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"openai\"\n", 3, "dx-secrets");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"openai\"\n", 3, "serve the claude / codex adapters only");
+}
+
+test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
+    var f = Fx.init();
+    defer f.deinit();
+    const good =
+        \\[secrets.k]
+        \\file = "/etc/k"
+        \\grant = ["project:web"]
+        \\[providers.or]
+        \\preset = "openrouter"
+        \\secret = "k"
+        \\instance_requests_per_day = 2
+        \\models = ["a/b"]
+        \\[agents.x]
+        \\command = "/x"
+        \\provider = "or"
+        \\key_env = "K"
+        \\base_url_env = "B"
+        \\
+    ;
+    const cf = try f.ok(good);
+    try t.expectEqual(@as(usize, 1), cf.providers.len);
+    try t.expectEqualStrings("openrouter", cf.providers[0].preset);
+    try t.expectEqual(@as(u64, 2), cf.providers[0].instance_requests_per_day);
+    try t.expectEqualStrings("project:web", cf.secrets[0].grant[0]);
+    try f.bad("[providers.p]\nupstream = \"https://h\"\n", 0, "needs secret");
+    try f.bad("[secrets.s]\nfile = \"/x\"\n", 0, "needs grant");
+    try f.bad("[secrets.s]\nfile = \"/x\"\nfrom_env = \"V\"\ngrant = [\"*\"]\n", 2, "exactly one of file");
+    try f.bad("[secrets.s]\nkind = \"env\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 2, "never placed inside");
+    try f.bad("[secrets.s]\nkind = \"git-token\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 0, "needs 1 to 16 hosts");
+    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"team:x\"]\n", 3, "grant entry");
+    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://ollama.lan:1/v1\"\n", 3, "IP address you write down");
+    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:11434/v1\"\n");
+    try f.bad("[providers.p]\npreset = \"nope\"\n", 2, "preset must be");
+    try f.bad("[providers.anthropic]\nupstream = \"https://h\"\n", 2, "built-in provider takes only");
+    _ = try f.ok("[providers.anthropic]\ninstance_tokens_per_day = 5\ngrant = [\"owner:1000\"]\n");
+    try f.bad("[secrets.k]\nfile = \"/k\"\ngrant = [\"*\"]\n[providers.p]\nupstream = \"https://h\"\nsecret = \"k\"\nheaders = [\"Authorization: x\"]\n", 7, "Name: value");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"nope\"\n", 3, "is not configured");
 }
 
 const GiB: u64 = 1 << 30;

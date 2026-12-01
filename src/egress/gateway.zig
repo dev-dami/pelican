@@ -71,6 +71,9 @@ pub const Upstream = struct {
     port: u16,
     /// Path prefix without a trailing '/' ("" = none).
     prefix: []const u8,
+    /// Plain http to this IP literal is allowed (a `local` provider at an
+    /// address the operator wrote down; no name, so no DNS rebinding).
+    plain_ok: bool = false,
 };
 
 pub const UpstreamError = error{ BadUpstream, PlainHttpRefused };
@@ -78,6 +81,12 @@ pub const UpstreamError = error{ BadUpstream, PlainHttpRefused };
 /// `https://host[:port][/prefix]`, or `http://` to a loopback host when
 /// `allow_http_loopback` (tests against a local mock). Slices borrow `url`.
 pub fn parseUpstream(url: []const u8, allow_http_loopback: bool) UpstreamError!Upstream {
+    return parseUpstreamWith(url, allow_http_loopback, false);
+}
+
+/// `parseUpstream`; `allow_http_literal`: plain http also to an IP
+/// literal (dx-secrets `local` providers: only the configured address).
+pub fn parseUpstreamWith(url: []const u8, allow_http_loopback: bool, allow_http_literal: bool) UpstreamError!Upstream {
     var rest: []const u8 = undefined;
     var is_tls = true;
     if (std.mem.startsWith(u8, url, "https://")) {
@@ -112,6 +121,8 @@ pub fn parseUpstream(url: []const u8, allow_http_loopback: bool) UpstreamError!U
         'a'...'z', 'A'...'Z', '0'...'9', '.', '-', ':' => {},
         else => return error.BadUpstream,
     };
+    const literal = if (IpAddress.parse(host, port)) |_| true else |_| false;
+    if (!is_tls and allow_http_literal and literal) return .{ .tls = false, .host = host, .port = port, .prefix = prefix, .plain_ok = true };
     if (!is_tls and !(allow_http_loopback and isLoopbackHost(host))) return error.PlainHttpRefused;
     return .{ .tls = is_tls, .host = host, .port = port, .prefix = prefix };
 }
@@ -2007,7 +2018,7 @@ pub const Gateway = struct {
         std.crypto.secureZero(u8, &g.opts.token);
     }
 
-    fn builtinRoute(b: Provider, r: Route) ProviderRoute {
+    pub fn builtinRoute(b: Provider, r: Route) ProviderRoute {
         return switch (b) {
             .anthropic => .{ .name = "anthropic", .route = r, .calls = .anthropic, .errors = .anthropic, .cap_field = "max_tokens", .builtin = .anthropic },
             .openai => .{ .name = "openai", .route = r, .calls = .openai, .errors = .openai, .cap_field = "max_output_tokens", .cap_insert = true, .builtin = .openai },
@@ -2954,7 +2965,7 @@ pub const Gateway = struct {
         for (addrs[0..got]) |a| {
             // Plain http is allowed to loopback only: checked on the
             // resolved address, never just the name.
-            if (!u.tls and !isLoopbackAddr(a)) continue;
+            if (!u.tls and !u.plain_ok and !isLoopbackAddr(a)) continue;
             tried = true;
             switch (proxy.connectTo(a, g.stop_fd, g.opts.connect_timeout_ms)) {
                 .fd => |f| return f,

@@ -272,9 +272,57 @@ decides the result. On the full rung the binary's directory is bound
 read-only at `/opt/pelican/agents/<name>` (every directory on its path must
 be root-owned and not group/other-writable); a script's interpreter must
 exist in the instance image. `pelican config check` names a bad key.
-Not yet: `session = "persistent"`, `provider` other than `"none"` (no
-credential gateway for custom adapters), `session_id = "file:..."`,
-`home_template`.
+Not yet: `session = "persistent"`, `session_id = "file:..."`,
+`home_template`. A custom adapter reaches an API through the credential
+gateway with `provider = "<a [providers.*] table>"`, `key_env` and
+`base_url_env` (below).
+
+**Providers and secrets** (dx-secrets). `[secrets.<name>]` holds a value
+the daemon reads at each turn from `file` (0600, owned by the daemon user,
+one line: the v0.2 key file rules) or `from_env` (the daemon's own
+environment). `grant` is required: `*`, `owner:<uid>`, `project:<p>` (an
+instance's project is its name up to the first `-`, `web-1` -> `web`, until
+instances carry a project field), `instance:<name>`, `agent:<adapter>`.
+A secret's value never enters an instance (no env, no file): kinds are
+`api-key` (a provider's key), `git-token` and `header`.
+
+`[providers.<name>]` is an API the gateway serves at
+`http://127.0.0.1:<port>/p/<name>/` (port 3129 in the turn's own net
+namespace). `preset` fills the defaults: `openrouter`
+(`https://openrouter.ai/api/v1`), `gemini` (Gemini's OpenAI-compatible
+endpoint `.../v1beta/openai`), `glm` (`https://open.bigmodel.cn/api/paas/v4`),
+all bearer auth, the chat-completions call list and `max_tokens` as the
+output cap; `local` takes `upstream = "http://<IP>:<port>/v1"`: plain http
+only to an IP address you wrote down (no name, no DNS), `auth = "none"`.
+Without a preset set `upstream` (https), `auth` (`bearer`, `x-api-key`,
+`header:<Name>`, `query:<param>`, `none`), `secret`, `calls` (`anthropic`,
+`openai`, `openai-chat`, `any`; `extra_calls = ["METHOD /path"]` adds exact
+calls), `output_field` (the body's output-limit field the gateway caps
+under a token budget; `output_insert = "true"` adds it when absent, the
+body is then buffered and sent with its new Content-Length), `models` (an
+allowlist of the body's `model`), `headers` (non-secret, `"Name: value"`)
+and `grant`. Budgets: `budget_tokens_per_day` / `budget_requests_per_day`
+(the provider over all instances), `project_*` and `instance_*` the same
+per project and per instance; the strictest exhausted scope answers 429
+naming it (`daily request budget for instance web-2 on or reached`). The
+v0.2 `agents.max_tokens_per_day` still caps each instance over every
+provider. The built-ins `anthropic` / `openai` keep their `[agents]` keys;
+a `[providers.anthropic]` table may add only `grant`, `models` and budgets.
+Budget and usage counts live in the daemon (they restart at 0 with it; the
+instance budget stays persisted as before).
+
+A custom adapter with `provider = "openrouter"` gets the instance's
+placeholder token in `key_env` and `http://127.0.0.1:<port>/p/openrouter` in
+`base_url_env`. A `git-token` secret with `hosts = ["github.com"]` makes the
+turn's git use the gateway: `GIT_CONFIG_*` sets
+`url."http://127.0.0.1:<port>/git/<secret>/github.com/".insteadOf =
+"https://github.com/"` and sends the placeholder to the gateway only
+(`http.<gateway>/.extraHeader`); the gateway forwards git smart-HTTP (ref
+discovery, upload-pack, receive-pack) to `https://github.com/` with
+`Authorization: Basic x-access-token:<token>`. No TLS interception: the
+gateway is the client of the real host. A `header` secret serves
+`/h/<secret>/<host>/...` the same way with `auth`. Every key the gateway
+holds is scrubbed from every response it relays.
 
 Key file paths must be absolute (the daemon and `pelican doctor` run in
 different working directories). When the daemon cannot use a key file, the
