@@ -57,7 +57,7 @@ pub const reclaim_period_ms: i64 = 50;
 const reclaim_floor: u64 = 4 * MiB;
 /// Wake: how long the prefetch may run before thaw (advice + read-back).
 const prefetch_wait_ms: u64 = 5000;
-/// After a wake the governor sees the instance as running (its memory.high
+/// After a wake the governor plans the instance at its parked size (its memory.high
 /// back at the live share, never the parked one) for this long.
 pub const woke_grace_ms: i64 = 10_000;
 /// Marker in the instance dir: a restarted daemon finds a group it froze.
@@ -156,13 +156,13 @@ pub fn stateWord(m: *Modules, name: []const u8) ?[]const u8 {
     };
 }
 
-/// Woken less than woke_grace_ms ago: the governor sees it running.
+/// Woken less than woke_grace_ms ago: the governor plans it at its live size (liveView).
 pub fn justWoken(m: *Modules, name: []const u8, now: i64) bool {
     const r = m.park.recs.get(name) orelse return false;
     return r.stage == .live and r.woke_ms > 0 and now - r.woke_ms < woke_grace_ms;
 }
 
-/// Snapshot view of a just-woken instance (state running): its memory as
+/// Snapshot view of a just-woken instance (woke_grace_ms): its memory as
 /// it was when parked, peak no higher, and no pressure from the read-back
 /// (swap-in faults are not growth), so its memory.high goes back to the
 /// live share without a pressure eviction of the instance just woken.
@@ -488,7 +488,7 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, name: []const u8, why: []const u8
         drop(m, name);
         return .not_parked;
     }
-    // The governor plans with this instance running (justWoken): memory.high
+    // The governor plans it at its live size (justWoken, liveView): memory.high
     // goes back to its live share before anything is read back. The plan
     // may stop other instances; this one is re-read after it.
     const prev = m.park.recs.get(name).?;

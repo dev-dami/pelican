@@ -1681,7 +1681,7 @@ pub const Modules = struct {
             if (st != .evicted and !self.running(id) and !in_turn) continue;
             var gi: governor.Instance = .{
                 .id = id,
-                .state = if (in_turn) .running else if (st != .evicted and self.park.holds(id)) .frozen else if (st != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) .running else st,
+                .state = if (in_turn) .running else if (st != .evicted and self.park.holds(id)) .frozen else st,
                 .memory_min = @min(self.turnFloor(id), meta.memory_max),
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
@@ -1710,7 +1710,7 @@ pub const Modules = struct {
             } else |_| {};
             // Just woken (park.zig): planned at its live size, not the
             // parked one, and its swap-in pressure is not "busy" growth.
-            if (gi.state == .running and !in_turn) park_mod.liveView(self, id, &gi);
+            if (!in_turn and gi.state != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) park_mod.liveView(self, id, &gi);
             try insts.append(a, gi);
         }
         var reqs: std.ArrayList(governor.Request) = .empty;

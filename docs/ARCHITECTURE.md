@@ -266,8 +266,9 @@ instance `parked` (frozen) and is not retried until its next wake.
   a failed thaw refuses them ("instance could not be woken: ..."), and so
   does a group still frozen afterwards (`cgroup.freeze` 1 or `cgroup.events`
   frozen 1: storage, or another owner). A wake puts memory.high back at the
-  governor's live share before the prefetch (the plan sees the instance
-  running for 10 s after a wake, never idle at its parked size).
+  governor's live share before the prefetch: for 10 s after a wake the plan
+  sees it at its size when parked (never its shrunken resident set), without
+  its swap-in pressure.
 
 - **Before eviction.** The daemon runs the ladder each tick *before* the
   governor plans. Under memory pressure (usage at the high watermark, or PSI
