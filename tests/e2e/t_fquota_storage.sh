@@ -172,8 +172,8 @@ await_after() {
 
 freeze_state() { # $1 = instance; prints 1/0, or "none" without a cgroup
   local f
-  # The instance group itself, not one of its exec-<seq> children (jf2-root2).
-  f="$(find "$cg_base-$2" -path "*$1*" -not -path "*/exec-*" -name cgroup.freeze 2>/dev/null | head -1)"
+  # The instance group itself, not one of its x-<seq> / p- / t- / init leaves (jf2-root2).
+  f="$(find "$cg_base-$2" -path "*$1*" -not -path "*/i-*/*/*" -name cgroup.freeze 2>/dev/null | head -1)"
   [[ -n "$f" ]] && cat "$f" || echo none
 }
 
