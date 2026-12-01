@@ -31,7 +31,7 @@ const t0 = now();
 
 // ---- turns -------------------------------------------------------------------
 const turns = [];
-const inflight = new Map(); // name -> { started: bool }
+const inflight = new Map(); // name -> turns in flight (queued or running)
 const lastEnd = new Map(); // name -> ms
 const turnsOut = process.env.TURNS_OUT ? fs.openSync(process.env.TURNS_OUT, 'a') : null;
 
@@ -40,7 +40,7 @@ function runTurn(ag, k) {
     const prompt = `wave-${ag.name}-${PHASE}-t${k} continue the work`;
     const rec = { name: ag.name, kind: ag.kind, phase: PHASE, k, submit: now(), started: null, waited_ms: null, end: null,
       rc: null, session: null, resumed: null, ok: null, limit: null, live: null, queued_pos: null, err: '' };
-    inflight.set(ag.name, rec);
+    inflight.set(ag.name, (inflight.get(ag.name) || 0) + 1);
     const c = spawn(PELICAN, ['turn', ag.name, prompt, '--json'], { stdio: ['ignore', 'pipe', 'pipe'] });
     let buf = '';
     const onLine = (line) => {
@@ -59,7 +59,9 @@ function runTurn(ag, k) {
       if (buf) onLine(buf);
       rec.end = now(); rec.rc = code;
       if (rec.started === null && rec.waited_ms === null) rec.waited_ms = 0; // started at once: no queued/started split
-      inflight.delete(ag.name); lastEnd.set(ag.name, rec.end);
+      const left = (inflight.get(ag.name) || 1) - 1;
+      if (left > 0) inflight.set(ag.name, left); else inflight.delete(ag.name);
+      lastEnd.set(ag.name, rec.end);
       turns.push(rec);
       if (turnsOut !== null) fs.writeSync(turnsOut, JSON.stringify(rec) + '\n');
       resolve(rec);
@@ -80,9 +82,13 @@ async function agentWave(ag) {
     await runTurn(ag, k);
   }
 }
-async function agentBurst(ag, k) {
+// Burst: BURST_TURNS turns per agent submitted 300 ms apart without waiting,
+// so each instance has a FIFO of its own in the daemon's queue.
+async function agentBurst(ag) {
   await sleep(rnd() * WINDOW_S * 1000);
-  await runTurn(ag, k);
+  const n = +process.env.BURST_TURNS || 2; const ps = [];
+  for (let k = 1; k <= n; k++) { ps.push(runTurn(ag, k)); if (k < n) await sleep(300); }
+  await Promise.all(ps);
 }
 
 // ---- samplers ----------------------------------------------------------------
@@ -154,7 +160,7 @@ function sampleStatus() {
   const stLoop = (async () => { while (!done) { await sampleStatus(); await sleep(2000); } })();
   await sampleStatus();
   if (MODE === 'wave') await Promise.all(AGENTS.map(agentWave));
-  else await Promise.all(AGENTS.map((ag) => agentBurst(ag, +process.env.BURST_K || 1)));
+  else await Promise.all(AGENTS.map(agentBurst));
   await sleep(2000); sampleCgroups(); await sampleStatus();
   done = true; await cgLoop; await stLoop;
   const elapsed = (now() - t0) / 1000;

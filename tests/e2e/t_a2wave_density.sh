@@ -9,20 +9,20 @@
 #
 # Phase A (auto K): spawn --agent xN, then a wave where every agent takes 2-3
 # turns at random times over A2W_WINDOW seconds (default 480). Phase B
-# (max_live_turns = 8): A2W_BURST agents (default 120) each take one more turn,
-# all arriving within 60 s, so a deep queue forms. Asserts: 0 failed turns;
+# (max_live_turns = 8): A2W_BURST agents (default 80) each submit two more
+# turns at once, arriving within 60 s, so a deep queue forms. Asserts: 0 failed turns;
 # every turn after an agent's first resumed its saved session (session event
 # resumed=true with the same id, and the mock saw the agent's first prompt in
 # the history); no process in an instance between its turns; peak memory of
 # the pelican cgroup (memory.peak) under host.memory with no OOM kill; live
 # turns never above K (cgroup sampler and status); the queue is fair (bounded
-# max wait, bounded overtaking); the real keys reach the mock but never an
+# max wait, round-robin across instances); the real keys reach the mock but never an
 # instance (data dir, env dumps, live /proc/<pid>/environ, daemon log).
 # Prints a results table and writes it to tests/e2e/results/a2wave-<date>[-rootless].txt
 # (A2W_RESULTS overrides; A2W_RESULTS=- skips the file).
 # Under tests/e2e/run.sh it runs N=20 (window 60 s, burst 16) and writes no
 # results file, unless PELICAN_DENSITY=1. Runtime at N=200: ~15 min.
-# Knobs: A2W_PSI_MAX (PSI gate, default 0 = off), A2W_N, A2W_WINDOW, A2W_BURST, A2W_K (phase B limit), A2W_MEMORY (host.memory).
+# Knobs: A2W_KEEP (dir for turns.jsonl + status traces), A2W_TURN_TIMEOUT, A2W_PSI_MAX (PSI gate, default 0 = off), A2W_N, A2W_WINDOW, A2W_BURST, A2W_K (phase B limit), A2W_MEMORY (host.memory).
 # Creates: mktemp dirs, cgroups /sys/fs/cgroup/pelican-test-a2wave-<pid>[-h]
 # (root), users ptsb<pid> (sandbox) / pta2w<pid> (--rootless); removes
 # exactly those. No real API is called (fake keys, 127.0.0.1 only).
@@ -106,7 +106,7 @@ fi
 
 find_bins || { echo "SKIP: needs node, claude, codex"; exit 0; }
 is_root=0; [[ $(id -u) -eq 0 ]] && is_root=1
-N="${A2W_N:-200}" WINDOW="${A2W_WINDOW:-480}" BURST="${A2W_BURST:-120}" KB="${A2W_K:-8}" HOSTMEM="${A2W_MEMORY:-1200MiB}"
+N="${A2W_N:-200}" WINDOW="${A2W_WINDOW:-480}" BURST="${A2W_BURST:-80}" KB="${A2W_K:-8}" HOSTMEM="${A2W_MEMORY:-1200MiB}"
 D=""
 if [[ $is_root -eq 0 && ${A2W_DELEGATED:-} == 1 ]]; then
   # Rootless in a delegated cgroup D: the client, mock and driver sit in
@@ -147,6 +147,8 @@ cleanup() {
   [[ -n $mock_pid ]] && kill "$mock_pid" 2>/dev/null
   [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
   [[ -n ${A2W_LOG_COPY:-} ]] && cp "$logf" "$A2W_LOG_COPY" 2>/dev/null
+  # A2W_KEEP=<dir>: keep the per-turn records, status trace, driver summaries.
+  [[ -n ${A2W_KEEP:-} ]] && mkdir -p "$A2W_KEEP" && cp "$work"/turns.jsonl "$work"/sum-* "$work"/driver-*.err "$A2W_KEEP"/ 2>/dev/null
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   rm -rf "$work"
   if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
@@ -199,7 +201,7 @@ $([[ $is_root -eq 1 ]] && echo "sandbox_user = \"$sb\"")
 [agents]
 claude = "$CL"
 codex = "$CX"
-turn_timeout = "300s"
+turn_timeout = "${A2W_TURN_TIMEOUT:-300s}"
 
 [agents.creds]
 claude_api_key_file = "$work/etc/claude.key"
@@ -286,7 +288,7 @@ learned_a="$(P status --json 2>/dev/null | jq -c '.turns // .result.turns | {lim
 # --- phase B: burst, max_live_turns = KB -----------------------------------------
 out="$(P config set "governor.max_live_turns=$KB" 2>&1)"; check "config set governor.max_live_turns=$KB" test $? -eq 0 || diag "$out"
 burst_csv="$(printf '%s\n' "${agents[@]}" | awk -v b="$BURST" -v n="$N" 'BEGIN{s=int(n/b); if(s<1)s=1} (NR-1)%s==0 && c<b {print; c++}' | paste -sd,)"
-diag "phase B: $(tr ',' '\n' <<<"$burst_csv" | wc -l) agents x 1 turn arriving within 60 s, K=$KB"
+diag "phase B: $(tr ',' '\n' <<<"$burst_csv" | wc -l) agents x 2 turns (submitted together) arriving within 60 s, K=$KB"
 cpu2=$(inst_cpu); tb=$(date +%s)
 run_driver b burst 60 "$burst_csv"
 cpu3=$(inst_cpu); tb_end=$(date +%s)
@@ -328,14 +330,19 @@ check "mock log: all $nres resumed turns sent the agent's earlier history" test 
 badkey="$(jq -r --arg a "$key_cl" --arg b "$key_cx" 'select(.key != $a and .key != $b) | .url' "$reqlog" | sort | uniq -c)"
 check "the mock received only the REAL keys (gateway swap; $(wc -l <"$reqlog") requests)" test -z "$badkey" -a -s "$reqlog" || diag "$badkey"
 
-# Fairness under the K=$KB burst: bounded max wait and bounded overtaking.
-read -r b_n b_wall_p50 b_wait_max b_over_max b_span < <(jq -s -r '[.[] | select(.phase=="b")] as $b
-  | ($b | map(.end - .started) | sort) as $w | ($b | sort_by(.submit)) as $s
-  | [range(0; $s|length) as $i | $s[$i].started as $st | [$s[$i+1:][] | select(.started < $st)] | length] as $ov
-  | "\($b|length) \($w[(($w|length)/2|floor)]) \($b | map(.waited_ms) | max) \($ov | max) \(($b|map(.end)|max) - ($b|map(.submit)|min))"' "$T")
+# Fairness under the K=$KB burst (2 turns per agent, so every instance has a
+# FIFO): bounded max wait, and round-robin: while a turn T is ready (queued,
+# its instance free), no other instance starts more than one turn (2 allowed
+# for clock skew between client-side start times and dispatch).
+read -r b_n b_wall_p50 b_wait_max b_rr_max < <(jq -s -r '[.[] | select(.phase=="b")] as $b
+  | ($b | map(.end - .started) | sort) as $w
+  | [$b[] | . as $t | ([$b[] | select(.name == $t.name and .k < $t.k) | .end] | max // 0) as $free
+     | ([$t.submit, $free] | max) as $from
+     | [$b[] | select(.name != $t.name and .started > $from and .started < $t.started) | .name] | group_by(.) | map(length) | max // 0] as $rr
+  | "\($b|length) \($w[(($w|length)/2|floor)]) \($b | map(.waited_ms) | max) \($rr | max)"' "$T")
 bound=$(( b_n * b_wall_p50 / KB * 3 / 2 + 30000 ))
 check "phase B fair: max queue wait ${b_wait_max} ms <= 1.5 x drain time + 30 s (${bound} ms)" test "${b_wait_max:-999999999}" -le "$bound"
-check "phase B fair: no turn overtaken by more than 2K later arrivals (max ${b_over_max})" test "${b_over_max:-999}" -le $((2 * KB))
+check "phase B fair: round-robin, no instance started more than 2 turns while another's turn was ready (max ${b_rr_max})" test "${b_rr_max:-999}" -le 2
 
 # Memory and processes after the run.
 peak="$(cat "$base/memory.peak" 2>/dev/null || echo 0)"; maxb="$(cat "$base/memory.max" 2>/dev/null)"
@@ -371,7 +378,7 @@ res="$work/results.txt"
   echo "# host: $(nproc) CPUs, $(free -m | awk '/Mem:/{print $2}') MB RAM, load $(cut -d' ' -f1-3 /proc/loadavg) at end; kernel $(uname -r)"
   echo "# claude $("$CL" --version 2>/dev/null | head -1), codex $("$CX" --version 2>/dev/null | head -1); mock: 3 s stream + 1 Bash tool call per turn"
   echo "# N=$N agents (half claude, half codex), host.memory=$HOSTMEM, network=${A2W_NETWORK:-deny} via the credential gateway, PSI gate max ${A2W_PSI_MAX:-0} (0 = off)"
-  echo "# phase a: wave, each agent 2-3 turns at random times over ${WINDOW}s, auto K; phase b: $nb_ag agents x 1 turn within 60 s, max_live_turns=$KB"
+  echo "# phase a: wave, each agent 2-3 turns at random times over ${WINDOW}s, auto K; phase b: $nb_ag agents x 2 turns (submitted together) within 60 s, max_live_turns=$KB"
   echo
   echo "| phase | turns | K | duration | turns/min | queue wait p50 / p95 | turn wall p50 / p95 | CPU-s/turn measured |"
   echo "|---|---|---|---|---|---|---|---|"
@@ -388,7 +395,7 @@ res="$work/results.txt"
   echo "| learned after phase b | $learned_b |"
   echo "| CPU-s/turn learned (c_turn) vs measured | $(jq -r '.c_turn_ms/1000' <<<"$learned_b") vs a $(bc -l <<<"scale=2; ($cpu1 - $cpu0) / 1000000 / $(J .turns "$sa")"), b $(bc -l <<<"scale=2; ($cpu3 - $cpu2) / 1000000 / $(J .turns "$sb_json")") (instances' cgroups, cpu.stat) |"
   echo "| status samples with the PSI gate held | a $(J .gate_held "$sa")/$(J .status_n "$sa"), b $(J .gate_held "$sb_json")/$(J .status_n "$sb_json") |"
-  echo "| phase b max wait / max overtaken | ${b_wait_max} ms / ${b_over_max} |"
+  echo "| phase b max wait / max turns one instance started while another was ready | ${b_wait_max} ms / ${b_rr_max} |"
   echo "| disk per agent | $(( disk_kb / N )) KiB (data/instances total $((disk_kb >> 10)) MiB) |"
   echo "| resumed turns checked (session + mock history) | $nres |"
 } >"$res"
