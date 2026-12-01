@@ -1685,6 +1685,66 @@ pelican checkpoint create list c1           # explicit form: an instance named "
   the total. `destroy` removes an instance's checkpoints with it. Events:
   `instance.checkpointed`, `instance.restored`, `instance.forked`.
 
+## Storage backend: export, import, offload (`[storage]`)
+
+Archives that leave an instance's live trees go to a StorageBackend. The
+journal, the live workspace and cgroups never do: they stay on local disk.
+
+```toml
+[storage]
+backend = "local"          # local (<data_dir>/store) | s3
+offload_after = "0s"       # evicted this long -> workspace archived, local copy freed; "0s" = never
+
+[storage.s3]               # only with backend = "s3"
+endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, ...)
+bucket = "pelican"
+region = "eu-central-1"
+prefix = "host-a/"
+credentials = "s3-main"    # a [secrets.s3-main] with kind = "aws-keys"
+# credentials_file = "/etc/pelican/s3-credentials"   # or an AWS shared-credentials file
+path_style = false         # true for https://endpoint/bucket/key (MinIO)
+part_size = "64MiB"        # multipart upload above this size (5MiB..5GiB)
+
+[secrets.s3-main]
+kind = "aws-keys"          # value: "<access key id>:<secret access key>" on one line
+file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_env = "VAR")
+```
+
+- Keys: `instances/<id>/checkpoints/<name>.tar.zst` and
+  `instances/<id>/workspace.tar.zst` (behind `prefix` on S3). An archive is
+  a POSIX tar (owners, modes, symlinks, overlay whiteouts, `user.*` and
+  `trusted.overlay.*` xattrs) in a zstd frame. Pelican writes it with stored
+  (uncompressed) zstd blocks: std Zig has no zstd compressor yet. `zstd -d` and
+  `tar --zstd` read it, and `import` also reads archives made by real zstd.
+- `pelican checkpoint export <name> <ck>` copies a checkpoint to the
+  backend. The local copy stays. `pelican checkpoint import <name> <ck>`
+  fetches it back as a new checkpoint. It is refused if a checkpoint of
+  that name exists, and it must fit `instance.storage_max` and
+  `host.storage`. Paths in the archive are checked: nothing lands outside
+  the checkpoint dir or goes through a symlink.
+- `offload_after`: an instance evicted (hibernated, nothing running) for
+  this long has its `workspace` and `upper` archived to the backend. Once
+  the object is stored, `instances/<id>/offloaded.json` is written and the
+  local trees are emptied. The agent home stays local, because it holds
+  credential files. `resume`, or a turn that auto-resumes, downloads the
+  archive first. That needs the archive's recorded size free under
+  `host.storage` and `storage_max`, or the resume is refused with
+  `limit_reached`. Then the trees come back, the marker goes and the
+  remote object is deleted. `checkpoint`, `restore` and `fork` of an
+  offloaded instance say to resume it first. `destroy` deletes the remote
+  workspace object.
+- S3: requests are signed with AWS SigV4, and the payload hash is the
+  body's real SHA-256. https uses the system CA bundle. `http://` is
+  accepted only to a loopback endpoint (a local MinIO, tests). Each
+  request opens a new connection, and every socket wait has a 30 s limit.
+  The tests run against `tests/mock/s3_mock.py`, a stdlib-only mock that
+  checks every signature.
+- `backend`, the `s3.*` keys and the credentials are read when the daemon
+  starts (a reload reports them as pending until a restart).
+  `offload_after` applies live. Export, import, offload and the download
+  on resume run on the daemon thread, so a large archive holds the daemon
+  for as long as the transfer takes.
+
 ## Session transcript GC (`[gc]`, `pelican gc`)
 
 A long-running agent instance grows without bound: every session leaves its
