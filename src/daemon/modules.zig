@@ -2100,6 +2100,12 @@ pub const Modules = struct {
                 var failed: []const u8 = "";
                 const l = images.openLayers(a, self.io, self.paths.data_dir, image, &failed) catch |e| {
                     self.say("images: {s}: {s} {s}", .{ image, @errorName(e), failed });
+                    switch (e) {
+                        error.BindSourceHasSocket => self.setLaunchDiag("image '{s}': bind source {s} now holds a socket, fifo or device node (mounts below it included); refusing to bind it", .{ image, failed }),
+                        error.BindSourceTooBig => self.setLaunchDiag("image '{s}': bind source {s} is too large or deep to check for sockets (a mount such as proc below it?); refusing to bind it", .{ image, failed }),
+                        error.BindSourceUnreadable => self.setLaunchDiag("image '{s}': bind source {s} cannot be read to check for sockets; refusing to bind it", .{ image, failed }),
+                        else => {},
+                    }
                     return e;
                 };
                 binds = l.binds;
@@ -2412,13 +2418,18 @@ pub const Modules = struct {
             ref = images.acquireRef(a, self.io, self.paths.data_dir, spec.image) catch
                 return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "image '{s}' not found; `pelican image ls` lists built images", .{spec.image}) catch "image not found");
         } else if ((spec.argv.len > 0 or spec.agent != null) and self.rung == .full) {
-            const img = self.imageFor(a, "");
-            if (img.len == 0) return be.fail(R, protocol.code.not_found, "no image built; run `pelican image create minimal` first");
+            const img = if (spec.agent != null) images.defaultAgentImage(a, self.io, self.paths.data_dir) orelse "" else self.imageFor(a, "");
+            if (img.len == 0) return be.fail(R, protocol.code.not_found, if (spec.agent != null)
+                "no agent image built; run `pelican image create agent` first (or pass --image)"
+            else
+                "no image built; run `pelican image create minimal` first");
             ref = images.acquireRef(a, self.io, self.paths.data_dir, img) catch
                 return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "image '{s}' not found; `pelican image ls` lists built images", .{img}) catch "image not found");
             @memcpy(meta.image[0..img.len], img);
             meta.image_len = @intCast(img.len);
         }
+        if (spec.agent != null and self.rung == .full) if (images.agentImageProblem(a, self.io, self.paths.data_dir, meta.imageSlice())) |why|
+            return be.fail(R, protocol.code.unsupported, why);
         if (self.hostStorageRefusal(a, "spawn", true)) |msg| return be.fail(R, protocol.code.limit_reached, msg);
         meta.storage_max = self.storageLimit();
         meta.created_ms = loop_mod.wallMs();
