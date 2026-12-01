@@ -85,6 +85,11 @@ pub const turn_keys = [_][]const u8{
     "agents.codex_base_url",
     "security.egress_allow",
     "security.egress_max_connections",
+    // The turn's sandbox and egress proxy (network mode, privileged,
+    // bandwidth) are set up when it starts, like the gateway.
+    "security.network",
+    "security.privileged",
+    "host.network_bandwidth",
 };
 
 pub const TurnHashes = [turn_keys.len]u64;
@@ -108,14 +113,57 @@ pub fn launchHashes(c: *const config.Config) LaunchHashes {
     return h;
 }
 
+/// Launch-time keys an instance keeps from its spawn across every resume
+/// (its stored size and weight: meta.memory_max, meta.cpu_weight); the
+/// others take the value current at each launch.
+pub fn keptFromSpawn(comptime key: []const u8) bool {
+    return comptime std.mem.eql(u8, key, "instance.memory_default") or
+        std.mem.eql(u8, key, "instance.memory_max") or
+        std.mem.eql(u8, key, "instance.cpu_weight");
+}
+
+/// The launch policy record of a launch (`launch-policy` in the instance
+/// dir, written at each launch, read when a later daemon re-adopts it):
+/// the hashes it launched with. `prev` = the record from an earlier launch
+/// (null = first launch), whose spawn-time keys are kept.
+pub fn launchRecord(c: *const config.Config, prev: ?LaunchHashes) LaunchHashes {
+    var h = launchHashes(c);
+    if (prev) |p| inline for (launch_keys, 0..) |k, i| {
+        if (comptime keptFromSpawn(k)) h[i] = p[i];
+    };
+    return h;
+}
+
+/// "key=hex\n" per launch key.
+pub fn encodeLaunch(a: std.mem.Allocator, h: LaunchHashes) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    inline for (launch_keys, 0..) |k, i| try out.print(a, "{s}={x}\n", .{ k, h[i] });
+    return out.items;
+}
+
+/// Parse a record; a key missing or unreadable takes `fallback`'s value
+/// (a record from an older build, or none at all).
+pub fn decodeLaunch(text: []const u8, fallback: LaunchHashes) LaunchHashes {
+    var h = fallback;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const v = std.fmt.parseInt(u64, line[eq + 1 ..], 16) catch continue;
+        inline for (launch_keys, 0..) |k, i| if (std.mem.eql(u8, line[0..eq], k)) {
+            h[i] = v;
+        };
+    }
+    return h;
+}
+
 /// Hashes of the restart-only values at startup (captured before the first
 /// reload swaps the config).
 pub const Boot = struct {
     captured: bool = false,
     h: [restart_keys.len]u64 = @splat(0),
-    /// Launch-time values at startup: what instances re-adopted from an
-    /// earlier daemon are assumed to run with (their own launch values are
-    /// not on record).
+    /// Launch-time values at startup: what an instance re-adopted from an
+    /// earlier daemon is assumed to run with when it has no launch policy
+    /// record (launched by a build from before the record).
     launch: LaunchHashes = @splat(0),
 
     pub fn of(c: *const config.Config) Boot {
@@ -373,4 +421,41 @@ test "f-reload: Reasons owns copies" {
     try t.expectEqualStrings("r", d.get("host.cpu").?);
     d.set(t.allocator, &.{});
     try t.expect(d.get("host.cpu") == null);
+}
+
+test "jf2-quota r1: a resume keeps the spawn-time size and weight in its launch record; the record round-trips" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const spawn_cfg: config.Config = .{};
+    const first = launchRecord(&spawn_cfg, null);
+    // Later the defaults change, and the instance is resumed.
+    var now = spawn_cfg;
+    now.instance.cpu_weight = spawn_cfg.instance.cpu_weight + 50;
+    now.host.network_bandwidth = spawn_cfg.host.network_bandwidth + 1000;
+    const resumed = launchRecord(&now, first);
+    const now_h = launchHashes(&now);
+    inline for (launch_keys, 0..) |k, i| {
+        if (comptime std.mem.eql(u8, k, "instance.cpu_weight")) {
+            // It still launches with the stored weight: drifts.
+            try t.expect(resumed[i] == first[i] and resumed[i] != now_h[i]);
+        } else if (comptime std.mem.eql(u8, k, "host.network_bandwidth")) {
+            // Taken at each launch: current.
+            try t.expectEqual(now_h[i], resumed[i]);
+        }
+    }
+    const text = try encodeLaunch(a, resumed);
+    try t.expectEqual(resumed, decodeLaunch(text, @splat(7)));
+    // A record without a key (older build) falls back for that key only.
+    const fb: LaunchHashes = @splat(9);
+    const part = decodeLaunch("instance.cpu_weight=ff\njunk\n", fb);
+    inline for (launch_keys, 0..) |k, i| try t.expectEqual(if (comptime std.mem.eql(u8, k, "instance.cpu_weight")) @as(u64, 0xff) else 9, part[i]);
+}
+
+test "jf2-quota r1: turn-time drift covers network, privileged and bandwidth" {
+    inline for (.{ "security.network", "security.privileged", "host.network_bandwidth" }) |k| {
+        var found = false;
+        for (turn_keys) |x| found = found or std.mem.eql(u8, x, k);
+        try t.expect(found);
+    }
 }

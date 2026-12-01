@@ -281,6 +281,24 @@ pub fn peerUid(fd: i32) ?u32 {
     return cred.uid;
 }
 
+pub const Peer = struct { pid: i32, uid: u32 };
+
+/// The trusted daemon listening on `socket_path` (SO_PEERCRED of a
+/// connection that sends nothing), or why there is none.
+pub fn daemonPeer(socket_path: []const u8) error{ AccessDenied, NoDaemon, UntrustedDaemon }!Peer {
+    const fd = connectUnix(socket_path) catch |e| return switch (e) {
+        error.AccessDenied => error.AccessDenied,
+        error.UntrustedDaemon => error.UntrustedDaemon,
+        else => error.NoDaemon,
+    };
+    defer _ = linux.close(fd);
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    const r = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len);
+    if (linux.errno(r) != .SUCCESS or len != @sizeOf(Ucred) or cred.pid <= 0) return error.NoDaemon;
+    return .{ .pid = cred.pid, .uid = cred.uid };
+}
+
 /// A daemon is trusted only if it runs as root or as the client's own euid.
 pub fn peerTrusted(server_uid: u32, my_euid: u32) bool {
     return server_uid == 0 or server_uid == my_euid;

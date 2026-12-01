@@ -103,6 +103,8 @@ pub const Options = struct {
 /// Buffers above this are released once empty, so idle conns stay small.
 const shrink_above: usize = 1 << 20;
 const read_chunk: usize = 64 * 1024;
+/// stopExecs: pipe reads per exec when its leader already exited.
+const max_drain_chunks: u32 = 16;
 
 const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6 };
 
@@ -210,6 +212,17 @@ const Exec = struct {
     inst: []u8 = &.{},
     stop_msg: [320]u8 = undefined,
     stop_len: usize = 0,
+    /// A slow turn client: events not sent to it, and its text deltas
+    /// coalesced meanwhile (gpa, at most max_coalesced).
+    dropped: u64 = 0,
+    coalesced: std.ArrayList(u8) = .empty,
+    /// The turn's request, kept for one retry (TurnFinish.retry; gpa).
+    turn_prompt: []u8 = &.{},
+    turn_timeout_s: ?u64 = null,
+    turn_caller: be.Caller = .{ .uid = 0, .gid = 0 },
+    retried: bool = false,
+    turn_agent: [16]u8 = undefined,
+    turn_agent_len: usize = 0,
 };
 
 /// After a turn's leader exits, how long its pipes may stay open (tool
@@ -238,6 +251,8 @@ const QueuedTurn = struct {
     reply_conn: u32 = 0,
     /// Its `queued` event was sent (or it started first).
     announced: bool = false,
+    /// A lost-session retry (jf2-turn): never retried again.
+    retried: bool = false,
 };
 const TurnQueue = admit.Queue(QueuedTurn);
 /// Prompt bytes held by queued turns at most (each prompt < 128 KiB).
@@ -623,6 +638,8 @@ pub const Server = struct {
         var n: usize = 0;
         var it = self.conns.valueIterator();
         while (it.next()) |c| n += c.*.inbuf.pending() + c.*.out.items.len;
+        // Slow turn clients' coalesced text (jf2-turn) shares the budget.
+        for (self.execs.items) |e| n += e.coalesced.items.len;
         return n;
     }
 
@@ -824,12 +841,21 @@ pub const Server = struct {
         // Caps apply to what is left after a flush attempt, so one large
         // message to a reader that keeps up is fine.
         if (c.out.items.len > self.opts.max_out or (c.out.items.len > 0 and self.buffered() > self.opts.max_buffered)) {
+            // A running turn is never cancelled because its client is slow:
+            // its own events are dropped/coalesced upstream (sendTurnEvents)
+            // and other output to it is skipped (deliver).
+            if (self.hostsTurn(c.id)) return;
             self.log("dropping slow client {d} ({d} bytes queued)", .{ c.id, c.out.items.len });
             c.out.clearAndFree(self.gpa);
             c.closing = true;
             return;
         }
         if (c.out.items.len == 0 and c.out.capacity > shrink_above) c.out.clearAndFree(self.gpa);
+    }
+
+    fn hostsTurn(self: *const Server, conn_id: u32) bool {
+        for (self.execs.items) |e| if (e.turn != null and e.conn_id == conn_id) return true;
+        return false;
     }
 
     fn flush(self: *Server, c: *Conn) void {
@@ -1001,6 +1027,10 @@ pub const Server = struct {
                     var deg = std.json.Array.init(a);
                     for (s.degraded) |x| try deg.append(.{ .string = x });
                     try o.put(a, "degraded", .{ .array = deg });
+                    var lo = Obj.init(a);
+                    try lo.put(a, "ok", .{ .bool = s.launch_refused.len == 0 });
+                    if (s.launch_refused.len > 0) try lo.str(a, "reason", s.launch_refused);
+                    try o.put(a, "launch", lo.value());
                     var det = std.json.Array.init(a);
                     for (s.details) |x| try det.append(.{ .string = x });
                     // Queued names: only those this caller may touch.
@@ -1098,6 +1128,13 @@ pub const Server = struct {
                 switch (self.backend.lifecycle(a, name, op)) {
                     .fail => |f| self.sendFail(c, req.id, f),
                     .ok => |state| {
+                        // Queued turns of a hibernated or destroyed instance
+                        // are refused now, before a pipelined resume (same
+                        // read) could make them look valid again.
+                        if (op == .hibernate or op == .destroy) {
+                            self.dropQueuedFor(a, name, if (op == .hibernate) "hibernated" else "destroyed");
+                            self.sweepQueuedTurns();
+                        }
                         var o = Obj.init(a);
                         try o.str(a, "name", name);
                         try o.str(a, "state", state);
@@ -1167,6 +1204,8 @@ pub const Server = struct {
                 // existing instance.
                 if (protocol.isLifecycleTopic(topic))
                     return self.sendError(c, req.id, protocol.code.permission_denied, try std.fmt.allocPrint(a, "'{s}' is a lifecycle topic; only the daemon publishes <instance>.completed/.failed", .{topic}));
+                if (protocol.isDaemonTopic(topic))
+                    return self.sendError(c, req.id, protocol.code.permission_denied, try std.fmt.allocPrint(a, "'{s}' is a daemon topic; only the daemon publishes <instance>.agent.* and <instance>.turn.*", .{topic}));
                 // The source is who sent it, not what the client claims: a
                 // client-supplied params.source is ignored (not rejected, so
                 // older clients keep working).
@@ -1175,8 +1214,8 @@ pub const Server = struct {
                 switch (self.backend.emit(a, .{ .uid = c.uid, .gid = c.gid }, topic, source, payload)) {
                     .fail => |f| self.sendFail(c, req.id, f),
                     .ok => |r| {
-                        self.emitted += 1;
-                        const seq = if (r.seq != 0) r.seq else self.emitted;
+                        const seq = if (r.seq != 0) self.noteSeq(r.seq) else self.nextSeq() orelse
+                            return self.sendError(c, req.id, protocol.code.internal, "no event seq could be allocated (the journal's seq floor cannot be written); the event was not delivered");
                         // A client event is visible to its emitter and admins.
                         // Scoped (another owner's instance namespace): the
                         // publisher alone, admins excluded.
@@ -1248,7 +1287,7 @@ pub const Server = struct {
                     if (detach) return self.sendError(c, req.id, protocol.code.unsupported, "turn --detach needs turn admission, which this backend lacks");
                     switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = timeout_s })) {
                         .fail => |f| self.sendFail(c, req.id, f),
-                        .ok => |th| self.startTurn(c.id, c, req.id, name, th),
+                        .ok => |th| self.startTurn(c.id, c, req.id, name, th, .{ .uid = c.uid, .gid = c.gid }, prompt, timeout_s),
                     }
                     return;
                 };
@@ -1295,8 +1334,9 @@ pub const Server = struct {
                 i += 1;
                 continue;
             };
-            // A closing connection takes no more output.
-            if (c.closing) {
+            // A closing connection takes no more output; nor does a slow
+            // one running a turn (it is never dropped, so it is not fed).
+            if (c.closing or (c.out.items.len > self.turnSoftOut() and self.hostsTurn(c.id))) {
                 i += 1;
                 continue;
             }
@@ -1322,8 +1362,11 @@ pub const Server = struct {
     /// Deliver the events the backend produced on its own since the last tick.
     fn drainBackend(self: *Server, a: std.mem.Allocator) void {
         for (self.backend.drain(a)) |ev| {
-            self.emitted += 1;
-            _ = self.deliver(ev.topic, ev.source, if (ev.seq != 0) ev.seq else self.emitted, ev.payload, ev.owner, true);
+            const seq = if (ev.seq != 0) self.noteSeq(ev.seq) else self.nextSeq() orelse {
+                self.log("events: no seq could be allocated (journal seq floor not writable); {s} not delivered", .{ev.topic});
+                continue;
+            };
+            _ = self.deliver(ev.topic, ev.source, seq, ev.payload, ev.owner, true);
         }
     }
 
@@ -1419,14 +1462,15 @@ pub const Server = struct {
 
     /// startExec for an agent turn: the sink parses stdout; a deadline
     /// and the instance cgroup kill the whole tree on timeout.
-    fn startTurn(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, name: []const u8, th: be.TurnHandle) void {
+    fn startTurn(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, name: []const u8, th: be.TurnHandle, caller: be.Caller, prompt: []const u8, timeout_s: ?u64) void {
         const before = self.execs.items.len;
         self.startExecFor(conn_id, c, req_id, th.exec);
         if (self.execs.items.len == before) {
             // Not taken (startExec killed and reported it): end the turn.
             var ar = std.heap.ArenaAllocator.init(self.gpa);
             defer ar.deinit();
-            _ = th.sink.finish(ar.allocator(), .{ .cancelled = true });
+            const fin = th.sink.finish(ar.allocator(), .{ .cancelled = true });
+            self.publishTurnEvents(fin.events);
             closeFd(th.kill_fd);
             return;
         }
@@ -1434,11 +1478,74 @@ pub const Server = struct {
         e.turn = th.sink;
         e.kill_fd = th.kill_fd;
         e.turn_name = self.gpa.dupe(u8, name) catch &.{};
+        e.turn_prompt = self.gpa.dupe(u8, prompt) catch &.{};
+        e.turn_caller = caller;
+        e.turn_timeout_s = timeout_s;
         const ms: i64 = @intCast(@min(th.timeout_ms, 365 * 24 * 3600 * 1000));
         e.deadline = loop_mod.nowMs() +| ms;
     }
 
     // ---- turn admission queue (card a2-admit) ----
+
+    /// Queue turn `e` once more (lost-session retry, jf2-turn). null =
+    /// queued (or started at once without admission); else why not.
+    fn requeueTurn(self: *Server, a: std.mem.Allocator, e: *Exec) ?protocol.ErrorBody {
+        const caller = e.turn_caller;
+        const slots = self.backend.turnSlots(a, e.turn_name) orelse {
+            switch (self.backend.turn(a, caller, .{ .name = e.turn_name, .prompt = e.turn_prompt, .timeout_s = e.turn_timeout_s })) {
+                .fail => |f| return f,
+                .ok => |th| {
+                    const before = self.execs.items.len;
+                    self.startTurn(e.conn_id, self.conns.get(e.conn_id), e.req_id, e.turn_name, th, caller, e.turn_prompt, e.turn_timeout_s);
+                    if (self.execs.items.len > before) self.execs.items[self.execs.items.len - 1].retried = true;
+                    return null;
+                },
+            }
+        };
+        const ck = self.backend.turnCheck(a, e.turn_name) orelse be.TurnCheck{};
+        if (ck.err) |f| return f;
+        if (self.turnq.count() >= slots.max_queued) return .{ .code = protocol.code.limit_reached, .message = "the turn queue is full; the lost-session retry was not queued; send the turn again" };
+        const nm = self.gpa.dupe(u8, e.turn_name) catch return .{ .code = protocol.code.internal, .message = "out of memory" };
+        const pr = self.gpa.dupe(u8, e.turn_prompt) catch {
+            self.gpa.free(nm);
+            return .{ .code = protocol.code.internal, .message = "out of memory" };
+        };
+        const q: QueuedTurn = .{
+            .conn_id = e.conn_id,
+            .req_id = e.req_id,
+            .name = nm,
+            .prompt = pr,
+            .timeout_s = e.turn_timeout_s,
+            .uid = caller.uid,
+            .gid = caller.gid,
+            .since_ms = loop_mod.nowMs(),
+            .created_ms = ck.created_ms,
+            .owner = self.backend.owner(e.turn_name),
+            .retried = true,
+        };
+        _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
+            self.gpa.free(nm);
+            self.gpa.free(pr);
+            return .{ .code = protocol.code.internal, .message = "out of memory" };
+        };
+        self.turnq_bytes += pr.len;
+        self.turnq_dirty = true;
+        return null;
+    }
+
+    /// Drop every queued turn of instance `name` now (hibernate, destroy),
+    /// whatever its backend check says later.
+    fn dropQueuedFor(self: *Server, a: std.mem.Allocator, name: []const u8, what: []const u8) void {
+        var i: usize = 0;
+        while (i < self.turnq.items.items.len) {
+            if (!std.mem.eql(u8, self.turnq.items.items[i].payload.name, name)) {
+                i += 1;
+                continue;
+            }
+            const msg = std.fmt.allocPrint(a, "instance '{s}' was {s} while this turn waited in the admission queue; it did not run", .{ name, what }) catch "instance stopped while the turn waited";
+            self.refuseQueued(a, self.turnq.removeAt(i).payload, .{ .code = protocol.code.invalid_state, .message = msg });
+        }
+    }
 
     fn freeQueued(self: *Server, q: QueuedTurn) void {
         self.turnq_bytes -|= q.prompt.len;
@@ -1467,8 +1574,10 @@ pub const Server = struct {
     fn turnEvent(self: *Server, conn: ?*Conn, req_id: u64, name: []const u8, what: []const u8, payload: std.json.Value, owner: ?u32) void {
         var tb: [320]u8 = undefined;
         const topic = std.fmt.bufPrint(&tb, "{s}.turn.{s}", .{ name, what }) catch return;
-        self.emitted += 1;
-        const seq = self.emitted;
+        const seq = self.nextSeq() orelse {
+            self.log("events: no seq could be allocated (journal seq floor not writable); {s} not delivered", .{topic});
+            return;
+        };
         if (conn) |cn| if (!cn.closing) self.queue(cn, .{ .event = .{ .id = req_id, .topic = topic, .source = "pelican", .seq = seq, .payload = payload } });
         _ = self.deliver(topic, "pelican", seq, payload, owner, true);
     }
@@ -1654,7 +1763,9 @@ pub const Server = struct {
                     o.str(a, "state", "running") catch {};
                     self.sendResult(cn, q.req_id, o.value());
                 };
-                self.startTurn(q.conn_id, conn, q.req_id, q.name, th);
+                const before = self.execs.items.len;
+                self.startTurn(q.conn_id, conn, q.req_id, q.name, th, .{ .uid = q.uid, .gid = q.gid }, q.prompt, q.timeout_s);
+                if (q.retried and self.execs.items.len > before) self.execs.items[self.execs.items.len - 1].retried = true;
             },
         }
     }
@@ -1729,11 +1840,18 @@ pub const Server = struct {
                 i += 1;
                 continue;
             };
-            const n = @min(why.len, e.stop_msg.len);
-            @memcpy(e.stop_msg[0..n], why[0..n]);
-            e.stop_len = n;
-            self.log("exec on {s}: {s}", .{ e.inst, e.stop_msg[0..n] });
-            if (e.pidfd >= 0 and !e.exited) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+            if (e.exited) {
+                // The leader already exited on its own: its exit status
+                // stands. Hand over what its pipes hold now (frozen
+                // descendants may keep them open, so no EOF is awaited).
+                self.drainExec(e);
+            } else {
+                const n = @min(why.len, e.stop_msg.len);
+                @memcpy(e.stop_msg[0..n], why[0..n]);
+                e.stop_len = n;
+                self.log("exec on {s}: {s}", .{ e.inst, e.stop_msg[0..n] });
+                if (e.pidfd >= 0) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+            }
             for ([_]*i32{ &e.out_fd, &e.err_fd }) |fd| if (fd.* >= 0) {
                 self.loop.remove(fd.*);
                 _ = linux.close(fd.*);
@@ -1742,6 +1860,21 @@ pub const Server = struct {
             const before = self.execs.items.len;
             self.settleExec(e, self.conns.get(e.conn_id));
             if (self.execs.items.len == before) i += 1;
+        }
+    }
+
+    /// Forward what an exec's pipes hold right now (bounded: at most
+    /// `max_drain_chunks` reads per pipe; never waits).
+    fn drainExec(self: *Server, e: *Exec) void {
+        for ([_]Kind{ .exec_out, .exec_err }) |kind| {
+            var k: u32 = 0;
+            while (k < max_drain_chunks) : (k += 1) {
+                const fd = if (kind == .exec_out) e.out_fd else e.err_fd;
+                if (fd < 0) break;
+                var avail: c_int = 0;
+                if (linux.errno(linux.ioctl(fd, linux.T.FIONREAD, @intFromPtr(&avail))) != .SUCCESS or avail <= 0) break;
+                self.onExec(e, kind);
+            }
         }
     }
 
@@ -1777,12 +1910,140 @@ pub const Server = struct {
         }
     }
 
+    /// One seq space (jf2-turn): every event the server publishes takes
+    /// its seq from the backend's journal allocator (persisted floor), so a
+    /// seq is never reused, not even across a restart.
+    /// null: the backend allocates seqs but could not (seq floor not
+    /// writable): the event is not delivered rather than numbered from a
+    /// private counter a restart could repeat. A backend without an
+    /// allocator (no journal) is numbered here.
+    fn nextSeq(self: *Server) ?u64 {
+        if (!self.backend.hasSeqAllocator()) {
+            self.emitted += 1;
+            return self.emitted;
+        }
+        const s = self.backend.takeSeq();
+        if (s == 0) return null;
+        return self.noteSeq(s);
+    }
+
+    /// A turn event's seq, allocated when it is sent: journaled (its own
+    /// seq) when `durable`, else from the allocator. null = not delivered.
+    fn turnSeq(self: *Server, ev: be.Event) ?u64 {
+        if (ev.durable) if (self.backend.journalEvent(ev.topic, ev.source, ev.payload, ev.owner)) |js| {
+            if (js != 0) return self.noteSeq(js);
+            self.log("events: {s} could not be journaled; delivered unjournaled", .{ev.topic});
+        };
+        return self.nextSeq();
+    }
+
+    /// A seq the backend gave; the local fallback counter stays above it.
+    fn noteSeq(self: *Server, s: u64) u64 {
+        self.emitted = @max(self.emitted, s);
+        return s;
+    }
+
+    /// A slow turn client's backlog past this stops taking droppable turn
+    /// events (text deltas coalesce); below `turn_resume_out` they flow
+    /// again, after a notice saying what was dropped.
+    fn turnSoftOut(self: *const Server) usize {
+        return self.opts.max_out / 2;
+    }
+    fn turnResumeOut(self: *const Server) usize {
+        return self.opts.max_out / 8;
+    }
+    /// Text kept for a slow client while its deltas are coalesced.
+    const max_coalesced: usize = 256 * 1024;
+
+    fn droppable(topic: []const u8) bool {
+        const kinds = [_][]const u8{ ".agent.text_delta", ".agent.text", ".agent.tool_use", ".agent.tool_result", ".agent.usage" };
+        for (kinds) |k| if (std.mem.endsWith(u8, topic, k)) return true;
+        return false;
+    }
+
+    /// Owed to a slow turn client: the coalesced text as one text_delta
+    /// and a notice of what was dropped.
+    fn flushTurnBacklog(self: *Server, e: *Exec, cn: *Conn) void {
+        if (e.dropped == 0 and e.coalesced.items.len == 0) return;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const head = e.turn_name;
+        const inst = e.turn_name;
+        const agent = e.turn_agent[0..e.turn_agent_len];
+        if (e.coalesced.items.len > 0) {
+            var o = Obj.init(a);
+            o.str(a, "instance", inst) catch {};
+            o.str(a, "agent", agent) catch {};
+            o.str(a, "text", e.coalesced.items) catch {};
+            o.boolean(a, "coalesced", true) catch {};
+            const topic = std.fmt.allocPrint(a, "{s}.agent.text_delta", .{head}) catch "";
+            if (self.nextSeq()) |sq| self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = topic, .source = "pelican", .seq = sq, .payload = o.value() } });
+        }
+        var o = Obj.init(a);
+        o.str(a, "instance", inst) catch {};
+        o.str(a, "agent", agent) catch {};
+        o.str(a, "message", std.fmt.allocPrint(a, "this client fell behind: {d} events were dropped and {d} bytes of text deltas coalesced; the turn kept running", .{ e.dropped, e.coalesced.items.len }) catch "client fell behind; events dropped") catch {};
+        o.int(a, "dropped", e.dropped) catch {};
+        const topic = std.fmt.allocPrint(a, "{s}.agent.notice", .{head}) catch "";
+        if (self.nextSeq()) |sq| self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = topic, .source = "pelican", .seq = sq, .payload = o.value() } });
+        self.log("turn client {d}: fell behind; {d} events dropped, {d} text bytes coalesced", .{ cn.id, e.dropped, e.coalesced.items.len });
+        e.dropped = 0;
+        e.coalesced.clearAndFree(self.gpa);
+    }
+
     /// Stream turn events to the turn's client and to matching awaiters.
+    /// A client that falls behind never gets its turn killed: past
+    /// turnSoftOut its droppable events are dropped (text deltas
+    /// coalesced), and it gets a notice once it catches up; session,
+    /// result and error events always go through.
     fn sendTurnEvents(self: *Server, e: *Exec, conn: ?*Conn, evs: []const be.Event) void {
         for (evs) |ev| {
-            self.emitted += 1;
-            const seq = self.emitted;
-            if (conn) |cn| if (!cn.closing) self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = ev.topic, .source = ev.source, .seq = seq, .payload = ev.payload } });
+            var send_to: ?*Conn = null;
+            if (conn) |cn| if (!cn.closing) send: {
+                if (droppable(ev.topic) and self.turnClientBehind(e, cn)) {
+                    if (e.turn_agent_len == 0) if (protocol.getStr(ev.payload orelse .null, "agent")) |ag| {
+                        e.turn_agent_len = @min(ag.len, e.turn_agent.len);
+                        @memcpy(e.turn_agent[0..e.turn_agent_len], ag[0..e.turn_agent_len]);
+                    };
+                    const text = if (std.mem.endsWith(u8, ev.topic, ".agent.text_delta")) protocol.getStr(ev.payload orelse .null, "text") else null;
+                    // Coalesced text counts in the shared buffer budget;
+                    // past it, deltas are dropped too.
+                    const room = self.buffered() + (if (text) |t| t.len else 0) <= self.opts.max_buffered;
+                    if (text != null and room and e.coalesced.items.len + text.?.len <= max_coalesced) {
+                        e.coalesced.appendSlice(self.gpa, text.?) catch {
+                            e.dropped += 1;
+                        };
+                    } else e.dropped += 1;
+                    break :send;
+                }
+                // What it missed goes first, so seqs follow send order.
+                self.flushTurnBacklog(e, cn);
+                if (!cn.closing) send_to = cn;
+            };
+            // Numbered now, after anything sent before it.
+            const seq = self.turnSeq(ev) orelse {
+                self.log("events: no seq could be allocated (journal seq floor not writable); {s} not delivered", .{ev.topic});
+                continue;
+            };
+            if (send_to) |cn| self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = ev.topic, .source = ev.source, .seq = seq, .payload = ev.payload } });
+            _ = self.deliver(ev.topic, ev.source, seq, ev.payload, ev.owner, true);
+        }
+    }
+
+    /// The turn client is behind: over its soft cap, still catching up
+    /// after drops, or the shared buffer budget is half spent.
+    fn turnClientBehind(self: *Server, e: *const Exec, cn: *const Conn) bool {
+        if (cn.out.items.len > self.turnSoftOut()) return true;
+        if ((e.dropped > 0 or e.coalesced.items.len > 0) and cn.out.items.len > self.turnResumeOut()) return true;
+        return cn.out.items.len > 0 and self.buffered() > self.opts.max_buffered / 2;
+    }
+
+    /// Events of a turn the server could not take (no exec): journaled and
+    /// delivered to awaiters like any turn event.
+    fn publishTurnEvents(self: *Server, evs: []const be.Event) void {
+        for (evs) |ev| {
+            const seq = self.turnSeq(ev) orelse continue;
             _ = self.deliver(ev.topic, ev.source, seq, ev.payload, ev.owner, true);
         }
     }
@@ -1795,6 +2056,17 @@ pub const Server = struct {
         defer ar.deinit();
         const fin = sink.finish(ar.allocator(), end);
         self.sendTurnEvents(e, conn, fin.events);
+        // The stored session was lost (and cleared): the same turn once
+        // more, fresh, for the same client, through the admission queue
+        // (slots, storage and instance checks as any turn); its answer is
+        // the retry's.
+        if (fin.retry and !e.retried and e.turn_prompt.len > 0 and (conn != null or e.conn_id == 0)) {
+            if (self.requeueTurn(ar.allocator(), e)) |f| {
+                if (conn) |cn| self.sendFail(cn, e.req_id, f);
+            }
+            return;
+        }
+        if (conn) |cn| if (!cn.closing) self.flushTurnBacklog(e, cn);
         if (conn) |cn| switch (fin.result) {
             .ok => |v| self.sendResult(cn, e.req_id, v),
             .fail => |f| self.sendFail(cn, e.req_id, f),
@@ -1858,6 +2130,8 @@ pub const Server = struct {
         closeFd(e.kill_fd);
         self.gpa.free(e.turn_name);
         self.gpa.free(e.inst);
+        self.gpa.free(e.turn_prompt);
+        e.coalesced.deinit(self.gpa);
         closeFd(e.oom_fd);
         self.gpa.free(e.warning);
         self.gpa.destroy(e);
@@ -1934,11 +2208,14 @@ pub const Server = struct {
     /// Complete an exec (or turn) once it exited and its pipes are closed.
     fn settleExec(self: *Server, e: *Exec, c: ?*Conn) void {
         if (e.exited and e.out_fd < 0 and e.err_fd < 0 and e.turn != null) {
+            const oom = execOom(e) != null;
             self.finishTurn(e, c, .{
                 .exited = e.wait_errno == .SUCCESS,
                 .exit_code = e.exit_code,
                 .signal = e.signal,
                 .timed_out = e.timed_out,
+                .oom = oom,
+                .memory_max = e.oom_max,
             });
             for (self.execs.items, 0..) |x, i| if (x == e) {
                 _ = self.execs.swapRemove(i);

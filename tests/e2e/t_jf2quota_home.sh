@@ -204,9 +204,19 @@ else
   stop_daemon
   rm -f "$hdir/big1" "$hdir/big2"
   if command -v chattr >/dev/null && chattr -R -p 0 "$hdir" 2>/dev/null; then
+    # A host file (outside the instance, same fs, project 0) hard-linked
+    # into the home before the migration: never moved into the project.
+    head -c 2097152 /dev/zero >"$loop_mnt/host-file-jf2"
+    ln "$loop_mnt/host-file-jf2" "$hdir/host-link"
+    ln -s /etc/hostname "$hdir/old-symlink"
     start_daemon hard "$loop_mnt/data" || notok "daemon restart (hard)"
     for _ in $(seq 30); do [[ "$(lsattr -pd "$hdir" 2>/dev/null | awk '{print $1}')" == "$pid_ws" ]] && break; sleep 0.2; done
     [[ "$(lsattr -pd "$hdir" 2>/dev/null | awk '{print $1}')" == "$pid_ws" ]] && ok "hard: an untagged home is migrated at daemon start" || notok "hard: home not re-tagged: $(lsattr -pd "$hdir" 2>&1)"
+    hp=$(lsattr -p "$loop_mnt/host-file-jf2" 2>/dev/null | awk '{print $1}')
+    [[ $hp == 0 ]] && grep -q 'more than one hard link' "$logf" && ok "hard: a host file hard-linked into the home keeps its project id (0), logged" || notok "hard: host file project id '$hp' (want 0)"; diag "$(grep 'hard link' "$logf" | tail -1)"
+    for _ in $(seq 30); do hu=$(P status h1 2>&1 | sed -n 's/^storage: \([0-9.]*\)\(KiB\|MiB\).*/\1\2/p'); [[ $hu == *MiB* ]] && break; sleep 0.2; done
+    [[ $hu == *MiB* ]] && ok "hard: the linked file is charged to the instance ($hu)" || notok "hard: linked file not charged: '$hu'"
+    rm -f "$hdir/host-link" "$hdir/old-symlink" "$loop_mnt/host-file-jf2"
     P resume h1 >/dev/null 2>&1
     P turn h1 "fill the home again" >"$work/h1.t2.out" 2>&1
     kib=$(home_kib h1)

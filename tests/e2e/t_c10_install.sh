@@ -543,6 +543,27 @@ for body in '# mine\n[runtime]\nmax_instances = 100\n' '[security]\nnetwork = "d
   cmp -s "$T/conf.orig" "$R/etc/pelican/pelican.toml" || fail "sub3: purge left the config changed: $(diff "$T/conf.orig" "$R/etc/pelican/pelican.toml")"
   rm -rf "$R"
 done
+# jf2-quota r1: the admin's own `uid_range = ""` filled in place is put
+# back by --purge (comment and indentation too); a plain --uninstall keeps
+# the record so a later --purge still can; a config without a final newline
+# keeps it that way through install and purge.
+for body in '[security]\n  uid_range = ""   # mine\nnetwork = "deny"\n' '[security]\nuid_range = ""' '# x\n[runtime]\nmax_instances = 9'; do
+  R="$T/sub4"
+  mkdir -p "$R/etc/pelican"
+  printf "$body" >"$R/etc/pelican/pelican.toml"; cp "$R/etc/pelican/pelican.toml" "$T/conf.orig"
+  inst --prefix "$R" --no-systemd
+  RANGE=$(sub_range "$R/etc/subuid")
+  [[ "$("$R/usr/local/bin/pelican" config get security.uid_range --config "$R/etc/pelican/pelican.toml")" == "$RANGE" ]] || fail "sub4: range not set: $(cat "$R/etc/pelican/pelican.toml")"
+  grep -qxF "config_range_added $RANGE" "$R/var/lib/pelican/.install-state" || fail "sub4: change not recorded: $body"
+  if [[ -n "$(tail -c 1 "$T/conf.orig")" ]]; then
+    [[ -n "$(tail -c 1 "$R/etc/pelican/pelican.toml")" ]] || fail "sub4: install added a final newline: $body"
+  fi
+  inst --prefix "$R" --uninstall
+  grep -qxF "config_range_added $RANGE" "$R/var/lib/pelican/.install-state" || fail "sub4: plain --uninstall dropped the range record: $(cat "$R/var/lib/pelican/.install-state")"
+  inst --prefix "$R" --uninstall --purge
+  cmp -s "$T/conf.orig" "$R/etc/pelican/pelican.toml" || fail "sub4: purge did not restore the config byte for byte ($body): $(diff <(od -c "$T/conf.orig") <(od -c "$R/etc/pelican/pelican.toml"))"
+  rm -rf "$R"
+done
 
 # ---- 2. root, staged, with units and the AppArmor profile ----
 # The prefix has a space, & and % in it: units and profile must still be valid.
@@ -767,19 +788,35 @@ EOF
   # jf2-quota: up is not healthy. A daemon that reports a degraded uid range,
   # or does not answer status, fails --start with the reason.
   : >"$T/sd-ran"; echo stay >"$T/sd-mode"
-  printf 'rung:    full\ndegraded:\n  - isolation: security.uid_range (100:5) contains the uid of account %s; full launches are refused\n' "'daemon'" >"$T/sd-status"
+  # jf2-quota r1: decided by status --json `launch.ok`, not by the text.
+  printf '{\n  "rung": "full",\n  "degraded": ["isolation: security.uid_range (100:5) contains the uid of account daemon; full launches are refused"],\n  "launch": {"ok": false, "reason": "uid range: security.uid_range (100:5) contains the uid of account daemon"}\n}\n' >"$T/sd-status"
   if PELICAN_START_SETTLE=1 sdinst --start; then fail "systemd --start: a degraded uid range was reported as done: $(cat "$T/log")"; fi
   grep -q "uid range is unusable" "$T/log" && grep -q "daemon degraded: isolation: security.uid_range" "$T/log" \
     || fail "systemd --start: degraded uid range not explained: $(cat "$T/log")"
   ! grep -q "^pelican-install: done" "$T/log" || fail "systemd --start: printed done although unhealthy"
   inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
   rm -rf "$R"
+  # Any refusal of full launches fails, whatever the wording (a failed launch probe).
+  : >"$T/sd-ran"
+  printf '{"rung":"full","degraded":[],"launch":{"ok":false,"reason":"full: startup launch probe failed: EPERM"}}\n' >"$T/sd-status"
+  if PELICAN_START_SETTLE=1 sdinst --start; then fail "systemd --start: refused launches (probe) reported as done: $(cat "$T/log")"; fi
+  grep -q "refuses every full-rung instance launch: full: startup launch probe failed" "$T/log" || fail "systemd --start: probe refusal not explained: $(cat "$T/log")"
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
+  rm -rf "$R"
+  # PELICAN_START_WAIT bounds the whole wait (settle + health), not each part.
+  : >"$T/sd-ran"; echo "no daemon at the socket" >"$T/sd-status"; echo 1 >"$T/sd-status-rc"
+  t0=$(date +%s)
+  PELICAN_START_WAIT=4 PELICAN_START_SETTLE=1 sdinst --start
+  el=$(($(date +%s) - t0))
+  [[ $el -le 9 ]] || fail "systemd --start: PELICAN_START_WAIT=4 took ${el}s"
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
+  rm -rf "$R" "$T/sd-status-rc"
   : >"$T/sd-ran"; echo "no daemon at the socket" >"$T/sd-status"; echo 1 >"$T/sd-status-rc"
   if PELICAN_START_WAIT=2 PELICAN_START_SETTLE=1 sdinst --start; then fail "systemd --start: a daemon not answering status was reported as done"; fi
   grep -q "does not answer \`pelican status\`" "$T/log" || fail "systemd --start: silent daemon not explained: $(cat "$T/log")"
   inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
   rm -rf "$R" "$T/sd-status-rc"
-  printf 'rung:    full\n' >"$T/sd-status"
+  printf '{"rung":"full","degraded":[],"launch":{"ok":true}}\n' >"$T/sd-status"
 
   : >"$T/sd-ran"; echo stay >"$T/sd-mode"
   PELICAN_START_SETTLE=1 sdinst --start || fail "systemd --start: a running unit was reported as failed: $(cat "$T/log")"

@@ -115,10 +115,12 @@ exits non-zero. `--start` also exits non-zero when it cannot start anything
 (no systemd, no user bus, or `--no-systemd`), except for a staged
 `--prefix` install, where it is ignored.
 Once the unit is settled, `--start` also asks the daemon itself
-(`pelican status` on the run dir's socket): no answer within 15 seconds,
-or a degraded uid range (every full-rung launch would be refused), exits
-non-zero with the reason instead of printing "done"; other degraded notes
-are printed as warnings.
+(`pelican status --json` on the run dir's socket): no answer, or
+`launch.ok` false (the daemon refuses every full-rung launch: an unusable
+uid range, a failed startup launch probe), exits non-zero with the reason
+instead of printing "done"; other degraded notes are printed as warnings.
+`PELICAN_START_WAIT` (default 15 seconds) bounds the whole wait, settling
+and health check together.
 
 **Trusted paths.** A shell script cannot work relative to an open directory,
 so the installer only writes where nobody else can swap paths under it (the
@@ -152,7 +154,10 @@ checked before anything acts on it, so a bad path stops the run before
 below its unit and can give each instance its own limits. It keeps the
 default `KillMode=control-group`: stopping, restarting or a crash of the
 daemon kills every process in that tree, instances included. Do not override
-`KillMode`. The unit sets no `Environment=`; the `PELICAN_*` environment
+`KillMode`. Agent instances (`spawn --agent`) need nothing after a restart:
+idle ones stay turn-ready, and a turn that was running is reported as a
+failed turn (`<name>.agent.result`, `"error":"daemon restarted"`); send it
+again. The unit sets no `Environment=`; the `PELICAN_*` environment
 overrides (for example `PELICAN_CGROUP_BASE`) are for tests, not for the
 service. The installer creates the unprivileged `pelican-sandbox` system user
 if it does not exist, and records that it did, with its uid and gid. The unit
@@ -263,7 +268,16 @@ instance can read it, and `pelican doctor` / `status` warn; an
 `openai_api_key_file` wins when both are set.
 
 A system service's PATH does not include `~/.local/bin`: set the paths
-explicitly, e.g. `claude = "/root/.local/bin/claude"`. As root, every
+explicitly, e.g. `claude = "/root/.local/bin/claude"`. `pelican doctor`
+resolves claude and codex with the daemon's own resolver: the configured
+path, else the running daemon's PATH (the daemon is the process on the
+other end of its socket, SO_PEERCRED; its PATH comes from
+`/proc/<pid>/environ`), else, as root with no daemon running, systemd's
+service PATH. When the daemon's environment cannot be read, doctor says so
+(run it as root) instead of guessing. A CLI only your shell finds is a
+warning that names the `[agents]` line to add. An `agent` image built before
+it carried bash is named by doctor, `spawn --agent` and `turn`, with the
+rebuild command. As root, every
 directory on the binary's path must be root-owned and not group/other
 writable (it is bound into instances). Key files: one line, owned by the
 daemon user, `chmod 600`; read at every turn, never stored, never given to
@@ -272,9 +286,18 @@ trusted config only. Turns reach the API through the gateway whatever
 `security.network` says; `"allow"` adds the egress proxy for everything else.
 
 ```sh
+pelican image create agent        # once; spawn --agent uses `agent`, else `host`
 pelican spawn helper --agent claude
 pelican turn helper "add a README with build steps"
+pelican spawn coder --agent codex --model gpt-5.1-codex
 ```
+
+The `agent` image carries bash (`/bin/bash`, `SHELL=/bin/bash` in every
+turn): Claude Code runs its Bash tool only through bash or zsh. Codex
+chooses its tools from what it knows about the model: name one with
+`--model` (recorded in the instance's `agent.json`, passed on every turn).
+Without it codex uses its own default, and when the provider does not
+describe that model (a proxy, a mock) codex offers no shell tool at all.
 
 #### Turn admission (`[governor]`)
 
@@ -332,8 +355,8 @@ file the daemon reads and exits 1.
 | `host.memory`, `runtime.max_active_instances`, `[scheduler]` | the governor uses them from its next plan (a parent shrink waits until usage fits) |
 | `instance.pids_max`, `instance.swap_max` | written at once to every running instance, and used for new ones |
 | `instance.storage_max`, `instance.inodes_max`, `host.storage` | at once for every instance: project quota limits rewritten (a refused one fails the reload, exit code not_applied), RLIMIT_FSIZE of running processes updated, every instance re-judged on its next scan (see Storage quotas) |
-| `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count |
-| `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` egress_allow/egress_max_connections | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
+| `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
+| `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` network/privileged/egress_allow/egress_max_connections, `host.network_bandwidth` | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
 | `[actions]`, `[hibernation]` | at once |
 | `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
 
@@ -537,7 +560,19 @@ the strongest mechanism it has; `pelican status` says which:
   each instance's trees get their own project id and a kernel quota on
   blocks and inodes. Writes past it fail ("Disk quota exceeded" on ext4,
   "No space left on device" on XFS); the instance keeps running and can
-  delete files. Usage comes from the kernel (exact).
+  delete files. Usage comes from the kernel (exact). On XFS the kernel
+  refuses a writer a little under the cap (its preallocation): there an
+  instance whose usage grew and then stood still within 1/32 of the cap
+  (at most 4 MiB) counts as at its limit; an instance that merely sits
+  near the cap does not, and on ext4 only the cap itself counts.
+  Existing trees are tagged at each daemon start, with two exceptions
+  that keep their old project id and are charged to the instance by the
+  daemon instead (until the next start): a regular file with more than
+  one hard link (another link may lie outside the instance, and re-tagging
+  as root would move that host file into the instance's quota; the daemon
+  logs how many), and symlinks, fifos and devices from before the tree
+  was tagged (they cannot be opened for the tag; ones made later inherit
+  the id from their directory).
 - **soft** (everything else, rootless always): the daemon measures the
   trees itself. The scan is incremental (one instance at a time, a bounded
   number of directory entries per tick, resumed on the next tick), opens one
@@ -552,7 +587,12 @@ the strongest mechanism it has; `pelican status` says which:
   writes; a quiet one is checked every 100 ms by `memory.current` alone
   (page-cache writes raise it) and in full every 500 ms. Once it has
   written a quarter of what is left under its limit (at least 1 MiB), it
-  is rescanned and, if over, frozen at once. An instance in an agent turn
+  is rescanned at once and, if over, frozen. The watch never stalls the
+  daemon: one pass only reads counters (a read budget per pass; instances
+  left over come first in the next pass), a rescan advances 256 entries
+  per pass, and a stop is requested (cgroup.freeze, SIGKILL of a running
+  turn) and confirmed on a later pass, never waited for. Measured: a pass
+  over 200 instances takes about 1 ms. An instance in an agent turn
   counts as running. The residual overshoot is what the instance writes
   in one watch interval plus one scan of its tree, at its write rate:
   about rate x (50 to 150 ms + scan time). Measured here (six parallel
@@ -582,7 +622,8 @@ the instance cannot raise it.
 To recover, free space (`pelican write <name> <file> < /dev/null` empties a
 file; deleting under the data dir works too) or raise the limit and run
 `pelican config reload`. The next scan publishes `instance.storage_ok` and
-thaws the instance (an evicted one is resumed with `pelican resume`). The
+thaws the instance (also when its stop never completed, e.g. a turn that
+did not die in time; a failed thaw is retried every tick) (an evicted one is resumed with `pelican resume`). The
 daemon only thaws a freeze it made: it records it in the instance dir
 (`storage-frozen`), so a daemon restarted after a crash keeps and later
 releases it, and never thaws a freeze someone else made.

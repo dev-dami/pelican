@@ -88,7 +88,13 @@ written a quarter of its headroom, and an instance in an agent turn counts
 as running. Both mechanisms cover every instance-writable tree
 (storage.trees: upper, work, workspace, the agent home, light tmp); hard
 mode tags missing trees at admission and re-tags existing ones at each
-daemon start. Over a limit the
+daemon start (never a multi-link regular file: another link may be a host
+file; it and pre-existing symlinks/fifos/devices are charged to the
+instance by the daemon instead, quota.Untagged). The write watch pass is
+bounded (counter reads only, a read budget with a rotating cursor, 256 scan
+entries per pass) and stops are requested and confirmed on later ticks
+(cgroup.freeze without waiting, turn SIGKILL, eviction SIGKILL then reap):
+nothing in the loop sleeps. Over a limit the
 instance is frozen (cgroup.freeze, ownership recorded so only storage thaws
 it, across daemon restarts) or, with no cgroup, evicted, and exec / resume /
 launches / action execs / growing writes are refused (a running exec is
@@ -369,8 +375,23 @@ it is a unix socket, fifo or device node. The socket walk never follows
 links and is bounded (200,000 entries, 32 levels; a bigger tree is refused).
 It runs at build time only. The path rules are checked again at every launch.
 Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime` are
-refused. The full rung mounts every image bind read-only, nosuid and nodev
-(isolation `Rootfs.binds`). A bind whose source cannot be opened or mounted
+refused. The full rung mounts every read-only bind (image dirs, the agent CLI dir)
+recursively (`MS_BIND|MS_REC`, so a host submount such as the one systemd's
+`ProtectKernelModules=yes` puts on `/usr/lib/modules` comes along instead of
+making the bind EINVAL) and then sets read-only, nosuid and nodev on the
+whole bound tree with `mount_setattr(AT_RECURSIVE)`, which only adds flags,
+so flags the kernel locks on a copied mount stay (isolation
+`Rootfs.binds`). The kernel locks those submounts in the instance's user
+namespace (they cannot be unmounted there), so before the launch forks the
+daemon reads its `/proc/self/mountinfo` and vets every mount below each
+bind source (`isolation/submounts.zig`): proc, sysfs, devtmpfs, devpts,
+mqueue, cgroup/cgroup2, securityfs, debugfs, tracefs, bpf, configfs,
+fusectl, efivarfs, pstore, binfmt_misc, hugetlbfs, autofs and nsfs refuse
+the launch, naming the mount, and a tmpfs or ramfs is walked (bounded) for
+a socket, fifo or device node. Writable binds (the agent home, the
+workspace) are never recursive, and any mount below their source refuses
+the launch. A custom `bind:` source is also rescanned for sockets, fifos
+and devices at every launch, mounts below it included. A bind whose source cannot be opened or mounted
 fails the launch; the instance never starts without it.
 
 Discovery of git, certs, claude and codex (with versions read from the
@@ -627,9 +648,42 @@ turn timeout.
   checkpoint trees (session/, workspace/, upper/).
 - `sandboxed` is true on full and light, false on limits_only (codex keeps
   its own sandbox there).
-- Not yet: governor admission of turns (K live turns, CPU-gated, per the
-  ADR), turns queued instead of refused, auto-resume of a hibernated
-  instance, re-adopting a turn across a daemon restart.
+- Restarts and recovery (card jf2-turn): an agent instance runs no
+  program, so its empty cgroup is its idle state. At startup its cgroup is
+  never "re-adopted" (that path is for programs): anything in it is the tree
+  of a turn that was running when the daemon died; it is killed
+  (`cgroup.kill`), the emptied group stays tracked, the instance keeps its
+  state (turn-ready, no resume) and the turn is published as failed
+  (`<i>.agent.result {"ok":false,"error":"daemon restarted"}`, journaled).
+  `instances/<n>/turn.running` is written before the CLI can run; the
+  turn's one `<i>.agent.result` is journaled when sent
+  (`Backend.journal_event`), the marker then says `result <seq>` and goes
+  once that seq is durable, so a restart never contradicts a recorded
+  result (an empty marker = died mid-turn). A cgroup-less turn always
+  commits a crash-recovery pid record before the CLI runs (pre-start hook),
+  which the next start kills from, as for program launches.
+  `instances/<n>/agent.hibernated` marks a user `hibernate`: written and
+  fsynced before anything is stopped (else the hibernate fails), removed
+  only after a successful `resume`; an agent instance evicted without it
+  (governor) is resumed by its next turn. Storage freezes
+  (`storage-frozen`) are restored at startup before any request and refuse
+  turn/exec/resume until a scan releases them. The session id is stored
+  only when resumable (a result, or the CLI's session file exists); a
+  stored one whose file is definitely gone is dropped at the next start
+  (an inconclusive scan keeps it), and a "No conversation found" answer
+  clears it (a failed clear is reported, not retried) and queues the turn
+  once more, fresh, through the admission queue: the client sees a notice,
+  then the retry's events and result. Gateway usage is saved every 5 s
+  during a turn, in-flight reservations counted as spent. Every event's
+  seq comes from the journal's allocator (`Backend.take_seq`), numbered in
+  send order; if it cannot reserve seqs the event is dropped with a logged
+  error, never numbered from a private counter. A slow turn client gets
+  droppable events dropped (text deltas coalesced, inside the shared
+  64 MiB budget) and a notice; its connection is never closed for being
+  slow while it runs a turn, so a turn ends only on its own or an explicit
+  disconnect.
+- Not re-adopted: a turn across a daemon restart (it is killed and recorded
+  failed instead; its client is gone with the old daemon).
 
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and

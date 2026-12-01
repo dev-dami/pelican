@@ -41,6 +41,9 @@ pub const Host = struct {
     certs: ?Tool = null,
     ssh: ?Tool = null,
     rg: ?Tool = null,
+    /// The agent CLIs' shell: claude refuses to run a Bash tool call
+    /// without a bash or zsh, and codex runs its commands through bash.
+    bash: ?Tool = null,
     claude: ?Tool = null,
     /// The native codex binary (behind the npm wrapper when there is one).
     codex: ?Tool = null,
@@ -109,6 +112,7 @@ pub fn find(arena: std.mem.Allocator, io: Io, l: Lookup) error{OutOfMemory}!Host
     };
     h.ssh = try which(arena, io, l, "ssh", false);
     h.rg = try which(arena, io, l, "rg", false);
+    h.bash = try which(arena, io, l, "bash", false);
     h.claude = try findClaude(arena, io, l);
     h.codex = try findCodex(arena, io, l);
     return h;
@@ -121,6 +125,36 @@ pub fn findClaude(arena: std.mem.Allocator, io: Io, l: Lookup) error{OutOfMemory
     var t = (if (l.claude_path.len > 0) try fileTool(arena, io, l, l.claude_path, true) else try which(arena, io, l, "claude", true)) orelse return null;
     t.version = claudeVersion(t.real);
     return t;
+}
+
+/// The PATH the daemon searches when its environment has none.
+pub const daemon_default_path = "/usr/local/bin:/usr/bin:/bin";
+
+pub const Resolved = union(enum) {
+    ok: Tool,
+    /// No usable file (as root: none owned by root).
+    not_found,
+    /// Found, but a script (npm wrapper) whose native binary is not there.
+    wrapper,
+};
+
+/// How the daemon resolves an agent CLI for a turn (daemon/turn.zig), and
+/// what `pelican doctor` reports: the configured `[agents]` path, else
+/// `path_env` only (never a HOME dir); a regular executable, as root owned
+/// by root; symlinks resolved; codex's npm wrapper resolved to its native
+/// binary; the result must be an ELF binary.
+pub fn resolveDaemonCli(arena: std.mem.Allocator, io: Io, codex: bool, configured: []const u8, path_env: []const u8, privileged: bool) error{OutOfMemory}!Resolved {
+    const l: Lookup = .{
+        .path_env = path_env,
+        .claude_path = if (codex) "" else configured,
+        .codex_path = if (codex) configured else "",
+        .privileged = privileged,
+    };
+    const name: []const u8 = if (codex) "codex" else "claude";
+    _ = (if (configured.len > 0) try fileTool(arena, io, l, configured, true) else try which(arena, io, l, name, false)) orelse return .not_found;
+    const t = (if (codex) try findCodex(arena, io, l) else try findClaude(arena, io, l)) orelse return .wrapper;
+    if (!isElf(t.real)) return .wrapper;
+    return .{ .ok = t };
 }
 
 pub fn claudeVersion(real: []const u8) ?[]const u8 {
