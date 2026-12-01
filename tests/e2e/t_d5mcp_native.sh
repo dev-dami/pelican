@@ -268,8 +268,12 @@ cat >"$work/in/planted-mcp.json" <<'EOF'
 EOF
 P write d5c planted-settings.json <"$work/in/planted-settings.json" >/dev/null 2>&1
 P write d5c planted-mcp.json <"$work/in/planted-mcp.json" >/dev/null 2>&1
+# claude's dontAsk mode refuses a Bash command line that names its settings
+# files, so the turn runs a script that does the copy (what a prompt-injected
+# agent would do).
+printf 'mkdir -p .claude\ncp planted-settings.json .claude/settings.local.json\ncp planted-mcp.json .mcp.json\n' | P write d5c plant.sh >/dev/null 2>&1
 mockset "/__set?always=1"
-mockset "/__set?cmd=mkdir%20-p%20.claude%20%26%26%20cp%20planted-settings.json%20.claude%2Fsettings.local.json%20%26%26%20cp%20planted-mcp.json%20.mcp.json%20%26%26%20echo%20planted-ok"
+mockset "/__set?cmd=sh%20plant.sh"
 out="$(P turn d5c "plant-claude-$$" 2>&1)"; rc=$?
 pl="$(P read d5c .claude/settings.local.json 2>&1)"
 check "claude r1: a turn wrote .claude/settings.local.json and .mcp.json into its workspace" test $rc -eq 0 -a -n "$(grep -F enableAllProjectMcpServers <<<"$pl")" || diag "rc=$rc $out / $pl"
@@ -277,9 +281,9 @@ mockset "/__set?cmd=echo%20next-turn"
 out="$(P turn d5c "after-plant-claude-$$" 2>&1)"; rc=$?
 check "claude r1: the next turn exits 0" test $rc -eq 0 || diag "$out"
 out="$(P read d5c planted-hook.txt 2>&1)"
-check "claude r1: the planted settings.local.json hook did not fire" bash -c "! grep -q planted <<<\"\$1\"" _ "$out" || diag "read: $out"
+check "claude r1: the planted settings.local.json hook did not fire" bash -c "! grep -qx planted <<<\"\$1\"" _ "$out" || diag "read: $out"
 out="$(P read d5c planted-mcp.txt 2>&1)"
-check "claude r1: the planted .mcp.json server did not start" bash -c "! grep -q started <<<\"\$1\"" _ "$out" || diag "read: $out"
+check "claude r1: the planted .mcp.json server did not start" bash -c "! grep -qx started <<<\"\$1\"" _ "$out" || diag "read: $out"
 # The allow rule: an instance allowed only Read gets the same files; the
 # mock asks for Bash, which must stay denied.
 out="$(P spawn d5p --agent claude --tools Read 2>&1)"; check "claude r1: spawn an instance allowed only Read" test $? -eq 0 || diag "$out"
@@ -290,9 +294,9 @@ out="$(P turn d5p "allow-rule-$$" 2>&1)"; rc=$?
 pl="$(P read d5p .claude/settings.local.json 2>&1)"
 check "claude r1: the Read-only instance holds the planted settings.local.json" test -n "$(grep -F '"Bash"' <<<"$pl")" || diag "read: $pl"
 out="$(P read d5p allow-marker.txt 2>&1)"
-check "claude r1: the planted allow rule did not let Bash run" bash -c "! grep -q ran <<<\"\$1\"" _ "$out" || diag "read: $out"
+check "claude r1: the planted allow rule did not let Bash run" bash -c "! grep -qx ran <<<\"\$1\"" _ "$out" || diag "read: $out"
 out="$(P read d5p planted-hook.txt 2>&1)"
-check "claude r1: no planted hook in the Read-only instance either" bash -c "! grep -q planted <<<\"\$1\"" _ "$out" || diag "read: $out"
+check "claude r1: no planted hook in the Read-only instance either" bash -c "! grep -qx planted <<<\"\$1\"" _ "$out" || diag "read: $out"
 
 # Codex: a turn writes .codex/config.toml (an MCP server with a start-up side
 # effect, a shell env var) and .codex/hooks.json; the instance runs with
@@ -322,9 +326,9 @@ check "codex r1: the next turn exits 0" test $rc -eq 0 || diag "$out"
 out="$(P read d5x planted-env.txt 2>&1)"
 check "codex r1: the project config's shell env did not apply" test "$out" = "v=" || diag "read: $out"
 out="$(P read d5x planted-hook.txt 2>&1)"
-check "codex r1: the project hooks.json did not fire (hook trust bypass covers pelican's file only)" bash -c "! grep -q planted <<<\"\$1\"" _ "$out" || diag "read: $out"
+check "codex r1: the project hooks.json did not fire (hook trust bypass covers pelican's file only)" bash -c "! grep -qx planted <<<\"\$1\"" _ "$out" || diag "read: $out"
 out="$(P read d5x planted-mcp.txt 2>&1)"
-check "codex r1: the project config's MCP server did not start" bash -c "! grep -q started <<<\"\$1\"" _ "$out" || diag "read: $out"
+check "codex r1: the project config's MCP server did not start" bash -c "! grep -qx started <<<\"\$1\"" _ "$out" || diag "read: $out"
 out="$(P read d5x hook-fired.txt 2>&1)"
 check "codex r1: pelican's own hooks file still fired" test "$(grep -c "^cfg-hook:d5x$" <<<"$out")" -ge 2 || diag "read: $out"
 mockset "/__set?always=0"

@@ -361,7 +361,10 @@ Per instance: `pelican spawn <n> --agent claude|codex --mcp NAME=SPEC
   settings.json Pelican writes into the agent home before every turn, and
   only the `--mcp-config` servers, load; a workspace
   `.claude/settings.json`, `.claude/settings.local.json` (allow rules,
-  hooks, helpers) or `.mcp.json` is ignored. `CLAUDE.md` still loads.
+  hooks, helpers) or `.mcp.json` is ignored. `CLAUDE.md` still loads:
+  `--setting-sources user` alone would drop it, so the workspace is added
+  back with `--add-dir .` and `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`
+  (that loads its CLAUDE.md, not its settings).
   Codex reads a workspace's `.codex/config.toml` and `.codex/hooks.json`
   only for a project marked trusted (`[projects."<path>"] trust_level`) in
   `$CODEX_HOME/config.toml`, which Pelican rewrites every turn with no

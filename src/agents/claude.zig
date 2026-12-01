@@ -32,9 +32,14 @@ pub const mcp_file = config_dir ++ "/pelican-mcp.json";
 /// `.mcp.json`, not `.claude.json` user/local scopes). Both verified in
 /// 2.1.333 `--help`, and by a probe: without them a workspace
 /// settings.local.json hook fired, its Bash allow rule applied and a
-/// `.mcp.json` server started; with them none did. CLAUDE.md is memory,
-/// not a setting source: it still loads.
-pub const isolation_flags = [_][]const u8{ "--setting-sources", "user", "--strict-mcp-config" };
+/// `.mcp.json` server started; with them none did.
+/// `--setting-sources user` also drops the project CLAUDE.md (probed), so
+/// the workspace (the cwd) is added back as an extra directory whose
+/// CLAUDE.md loads (`--add-dir .` plus `claude_md_env`): probed, CLAUDE.md
+/// reaches the request while a planted `.claude/settings.json`,
+/// `settings.local.json` and `.mcp.json` still do nothing.
+pub const isolation_flags = [_][]const u8{ "--setting-sources", "user", "--strict-mcp-config", "--add-dir", "." };
+pub const claude_md_env: root.EnvVar = .{ .name = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", .value = "1" };
 
 pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, paths: root.Paths) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -91,6 +96,7 @@ pub fn env(a: std.mem.Allocator, spec: root.TurnSpec, home: []const u8, creds: r
         .{ .name = "NO_COLOR", .value = "1" },
     });
     try out.appendSlice(a, &quiet_env);
+    try out.append(a, claude_md_env);
     if (spec.base_url) |u| try out.append(a, .{ .name = "ANTHROPIC_BASE_URL", .value = u });
     switch (creds) {
         .none => {},

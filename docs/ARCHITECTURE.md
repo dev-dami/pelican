@@ -665,8 +665,11 @@ turn timeout.
   refused for both CLIs (`agents.noContainment`, `limits_only_refusal`; at
   spawn in `modules` and at every turn in `turn.nativeFor`); url servers
   stay. Workspace configuration never applies (r1): claude always gets
-  `--setting-sources user --strict-mcp-config` (`claude.isolation_flags`),
-  so a turn-written `.claude/settings*.json` or `.mcp.json` is ignored;
+  `--setting-sources user --strict-mcp-config --add-dir .` plus
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` (`claude.isolation_flags`,
+  `claude_md_env`: the last two keep the workspace CLAUDE.md, which
+  `--setting-sources user` drops), so a turn-written `.claude/settings*.json`
+  or `.mcp.json` is ignored;
   codex loads `<cwd>/.codex/` only for a project trusted in config.toml,
   which pelican rewrites every turn without `projects`. `native.checkSettings`
   accepts only an allowlist (`claude_allowed`, `codex_allowed`, with
