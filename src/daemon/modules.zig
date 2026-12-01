@@ -1345,6 +1345,10 @@ pub const Modules = struct {
             const meta = self.st.get(id) catch continue;
             switch (meta.state) {
                 .active, .idle, .awaiting => out.append(a, id) catch {},
+                // dx-env: an agent instance (no program; often never
+                // leaves `created`) may hold services and their anchor:
+                // readoptAgentGroup decides (it kills what it cannot keep).
+                .created => if (self.isAgentInstance(id)) out.append(a, id) catch {},
                 else => {},
             }
         }

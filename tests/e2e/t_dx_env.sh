@@ -213,12 +213,95 @@ out="$(P turn $i "second-default-$$" 2>"$work/t3.err")"; check "turn in session 
 check "session default kept its harness session" test "$(sess_field $i default harness_session)" = "$s_def"
 check "the default turn resumed its own history" bash -c 'grep -F -- "second-default-$1" "$2" | tail -1 | grep -qF -- "first-$1"' _ "$$" "$reqlog"
 check "the dev server survived both turns" bash -c '(exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null' _ "$WEB"
+out="$(P list 2>&1; P status $i 2>&1)"
+check "status counts the instance's processes and sessions" grep -Eq '^env: +1 process\(es\) \+ namespace anchor, 2 session' <<<"$out" || diag "$out"
+
+# Checkpoint and fork carry every session (dr-r1).
+out="$(P checkpoint $i ck1 2>&1)"; check "checkpoint with two sessions and a dev server" test $? -eq 0 || diag "$out"
+out="$(P fork $i e2 --from ck1 2>&1)"; check "fork e2 from the checkpoint" test $? -eq 0 || diag "$out"
+check "the fork has both sessions, each resuming as a fork of its own harness session" bash -c '
+  d="$1/instances/e2/sessions"; grep -q "\"harness_session\":\"$2\"" "$d/default.json" && grep -q "\"harness_session\":\"$3\"" "$d/rev.json" &&
+  grep -q "\"fork_session\":true" "$d/default.json" && grep -q "\"fork_session\":true" "$d/rev.json"' _ "$PELICAN_DATA_DIR" "$s_def" "$s_rev" ||
+  diag "$(ls "$PELICAN_DATA_DIR/instances/e2/sessions" 2>&1; cat "$PELICAN_DATA_DIR"/instances/e2/sessions/*.json 2>&1)"
+out="$(P fork $i e3 2>&1)"; check "fork e3 from the live state carries both sessions" test $? -eq 0 -a -e "$PELICAN_DATA_DIR/instances/e3/sessions/rev.json" || diag "$out"
+P destroy e2 >/dev/null 2>&1; P destroy e3 >/dev/null 2>&1
+
+# A terminal (pty): the shell has a tty of the size asked; input/output round trip.
+out="$(P proc start $i tt --tty --rows 33 --cols 101 -- sh 2>&1)"; check "proc start tt --tty" test $? -eq 0 || diag "$out"
+P proc input $i tt $'[ -t 0 ] && echo isatty-yes; stty size; echo pty-ok-$(('"$$"$'+1)); exit\n' >/dev/null 2>&1
+out="$(timeout 20 "$PELICAN" proc attach $i tt 2>&1)"
+check "the terminal process has a tty" grep -q '^isatty-yes' <<<"$out" || diag "$out"
+check "its window size is the one asked" grep -q '33 101' <<<"$out" || diag "$out"
+check "pty input/output round trip" grep -q "pty-ok-$(($$ + 1))" <<<"$out" || diag "$out"
+# pelican term from a real pty (python's pty module), its window size following.
+out="$(TERM_ERR="$work/term.err" python3 - "$PELICAN" "$i" "$(($$ + 2))" <<'PY' 2>&1
+import os, pty, sys, time, select, fcntl, termios, struct
+pel, inst, tag = sys.argv[1:4]
+pid, fd = pty.fork()
+if pid == 0:
+    if os.environ.get("TERM_ERR"):
+        e = os.open(os.environ["TERM_ERR"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.dup2(e, 2)
+    os.execv(pel, [pel, "term", inst, "--", "sh"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+buf = b""; sent = False; end = time.time() + 25
+while time.time() < end:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            d = os.read(fd, 4096)
+        except OSError:
+            break
+        if not d:
+            break
+        buf += d
+    if not sent and time.time() > end - 22:
+        time.sleep(1.0)
+        os.write(fd, ("stty size; echo term-ok-$((%s-1)); exit\r" % tag).encode())
+        sent = True
+_, st = os.waitpid(pid, 0)
+sys.stdout.write(buf.decode("utf-8", "replace"))
+print("\nEXIT", os.waitstatus_to_exitcode(st))
+PY
+)"
+check "pelican term: a shell in a pty, the window size follows the local one" grep -q "40 120" <<<"$out" || diag "$out; $(cat "$work/term.err" 2>/dev/null)"
+check "pelican term: keys and output round trip; exits with the shell" bash -c 'grep -q "term-ok-$1" <<<"$2" && grep -q "EXIT 0" <<<"$2"' _ "$(($$ + 1))" "$out" || diag "$out"
 
 # Input / attach round trip.
 out="$(P proc start $i echo -- cat 2>&1)"; check "proc start echo (cat)" test $? -eq 0 || diag "$out"
 out="$(P proc input $i echo "hello-rt-$$" --eof 2>&1)"; check "proc input" test $? -eq 0 || diag "$out"
 out="$(P proc attach $i echo 2>&1)"; rc=$?
 check "proc attach replays the round trip and ends with the exit code" test $rc -eq 0 -a "$out" = "hello-rt-$$" || diag "rc=$rc out=$out"
+
+# Park with a dev server (needs a cgroup to freeze): the idle instance is
+# frozen, and an exec wakes it and reaches the dev server.
+webup() { (exec 3<>/dev/tcp/127.0.0.1/$WEB) 2>/dev/null; }
+if [[ $is_root -eq 1 ]]; then
+  cp "$PELICAN_CONFIG_DIR/pelican.toml" "$work/pelican.toml.keep"
+  printf '\n[governor]\npark_after = "2s"\n' >>"$PELICAN_CONFIG_DIR/pelican.toml"
+  P config reload >/dev/null 2>&1
+  parked=0; for _ in $(seq 80); do [[ "$(P status $i 2>/dev/null | awk '/^state:/ {print $2}')" == parked ]] && { parked=1; break; }; sleep 0.25; done
+  check "idle with a dev server: parked (frozen)" test $parked -eq 1 || diag "$(P status $i 2>&1 | head -4); $(grep -i park "$logf" | tail -3)"
+  out="$(P exec $i -- python3 -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:$WEB/').status)" 2>&1)"
+  check "exec on the parked instance wakes it and reaches the dev server" grep -qx 200 <<<"$(tail -1 <<<"$out")" || diag "$out"
+  cp "$work/pelican.toml.keep" "$PELICAN_CONFIG_DIR/pelican.toml"; P config reload >/dev/null 2>&1
+
+  # Daemon restart with the dev server running: it survives, is re-adopted
+  # and listed; a turn runs beside it.
+  kill -KILL "$daemon_pid"; for _ in $(seq 100); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+  check "daemon killed (crash or upgrade); the dev server runs on" webup
+  (umask 022; exec "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
+  check "daemon restarted" test $up -eq 1 || diag "$(tail -20 "$logf")"
+  check "the dev server survived the daemon restart" webup || diag "$(tail -25 "$logf")"
+  out="$(P proc ls $i 2>&1)"
+  check "proc ls lists the re-adopted dev server" grep -Eq '^web +service +running' <<<"$out" || diag "$out; $(grep -iE 'restart|adopt' "$logf" | tail -6)"
+  out="$(timeout 2 "$PELICAN" proc attach $i web --since 0 2>&1)"
+  check "its output from before the restart is replayed" grep -q 'GET / ' <<<"$out" || diag "$out"
+  mockset "/__set?cmd=$(urlenc "echo t5 > t5.txt")"
+  out="$(P turn $i "after-restart-$$" 2>&1)"; check "a turn after the restart runs beside the re-adopted dev server" test $? -eq 0 || diag "$out; $(tail -10 "$logf")"
+  check "the dev server still runs after that turn" webup
+fi
 
 # Stop the dev server: the anchor goes, the instance is back to 0 processes.
 out="$(P proc kill $i web 2>&1)"; check "proc kill web" test $? -eq 0 || diag "$out"

@@ -185,8 +185,9 @@ pub const Table = struct {
     pub fn deinit(t: *Table, gpa: std.mem.Allocator) void {
         var it = t.map.iterator();
         while (it.next()) |kv| {
+            // Left running, like programs: a daemon restart re-adopts the
+            // services (readopt); only the daemon's handles go.
             for (kv.value_ptr.*.list.items) |e| {
-                if (!e.exited and e.pidfd >= 0) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
                 e.free(gpa);
                 gpa.destroy(e);
             }
@@ -860,7 +861,11 @@ fn readoptOne(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const
     const prc = linux.pidfd_open(rec.pid, 0);
     if (linux.errno(prc) != .SUCCESS) return "its recorded process is gone";
     const pidfd: i32 = @intCast(prc);
-    const inside = cgroup.pidInSubtree(.{ .pidfd = pidfd }, .{ .path = "", .fd = lfd }) catch false;
+    // Pinned first, then found among the leaf's members, then still alive:
+    // the pid in the leaf was that very process (not a reuse).
+    var pids: [256]linux.pid_t = undefined;
+    const members = cgroup.procs(.{ .path = "", .fd = lfd }, &pids) catch &.{};
+    const inside = std.mem.indexOfScalar(linux.pid_t, members, rec.pid) != null;
     if (!inside or pidfdExited(pidfd)) {
         fsx.closeFd(pidfd);
         return "its recorded pid is another process now";
