@@ -4,6 +4,7 @@
 // request 2 (carries the tool result) -> short text, end of turn.
 // env: PORT (default 8787), STREAM_SECS (slow-stream length, default 8), LOG=1,
 //      REQLOG=<file> (one JSON line per LLM request: url, api key seen, body),
+//      REQLOG_GREP=<regex> (log the body's distinct matches `m` and a time `t` instead of the body),
 //      TOOL_CMD (the tool call's shell command; also GET /__set?cmd=<urlencoded>).
 const http = require('http');
 const fs = require('fs');
@@ -135,7 +136,9 @@ http.createServer((req, res) => {
     if (req.url.startsWith('/__set?cmd=')) { TOOL_CMD = decodeURIComponent(req.url.slice('/__set?cmd='.length)); res.writeHead(200); return res.end('ok'); }
     if (process.env.REQLOG && req.method === 'POST' && /\/v1\/messages(\?|$)|\/responses(\?|$)/.test(req.url)) {
       const key = req.headers['x-api-key'] || (req.headers['authorization'] || '').replace(/^Bearer /, '');
-      try { fs.appendFileSync(process.env.REQLOG, JSON.stringify({ url: req.url, key, body: raw }) + '\n'); } catch {}
+      // REQLOG_GREP=<regex>: log only the body's matches (bounded log for big runs).
+      const g = process.env.REQLOG_GREP ? { m: [...new Set(raw.match(new RegExp(process.env.REQLOG_GREP, 'g')) || [])], t: Date.now() } : { body: raw };
+      try { fs.appendFileSync(process.env.REQLOG, JSON.stringify({ url: req.url, key, ...g }) + '\n'); } catch {}
     }
     let body = {};
     try { body = raw ? JSON.parse(raw) : {}; } catch {}

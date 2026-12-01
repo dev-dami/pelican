@@ -22,6 +22,10 @@ pub const Live = struct {
     kind: admit.Kind,
     /// Identity of the Turn (its address): a stale end never removes a newer turn.
     token: usize,
+    /// The reservation fixed at admission (m_live of its kind then, capped
+    /// at the instance's memory_max): the governor floor and outstanding
+    /// growth use it, so a learner update never reprices a running turn.
+    reserve: u64 = 0,
     started_ms: i64,
     cpu0: u64 = 0,
     stall0: u64 = 0,
@@ -69,9 +73,20 @@ fn group(fd: i32) cgroup.Group {
     return .{ .path = "", .fd = fd };
 }
 
-/// A turn started on `name` (its instance cgroup fd, -1 = none).
-pub fn started(m: *Modules, name: []const u8, kind: agents.Kind, cg_fd: i32, token: usize) void {
-    var lv: Live = .{ .kind = kindOf(kind), .token = token, .started_ms = loop_mod.nowMs() };
+/// The reservation a turn of `kind` on `name` gets if admitted now: the
+/// kind's m_live, at least instance.memory_min (the governor never
+/// guarantees less) and at most the instance's memory_max. It is also the
+/// turn's governor floor.
+pub fn reservation(m: *Modules, name: []const u8, kind: admit.Kind) u64 {
+    const r = @max(m.adm.learner.mLive(config(m), kind), m.cfg.instance.memory_min);
+    const meta = m.st.get(name) catch return r;
+    return if (meta.memory_max > 0) @min(r, meta.memory_max) else r;
+}
+
+/// A turn started on `name` (its instance cgroup fd, -1 = none) with the
+/// reservation it was admitted with (`reservation`).
+pub fn started(m: *Modules, name: []const u8, kind: agents.Kind, cg_fd: i32, token: usize, reserve: u64) void {
+    var lv: Live = .{ .kind = kindOf(kind), .token = token, .started_ms = loop_mod.nowMs(), .reserve = reserve };
     if (cg_fd >= 0) if (cgroup.stats(group(cg_fd))) |s| {
         lv.cpu0 = s.cpu_usage_usec;
         lv.stall0 = s.cpu_pressure.full.total_us;
@@ -100,6 +115,7 @@ pub fn finished(m: *Modules, name: []const u8, token: usize, cg_fd: i32, learn: 
     const key = kv.key_ptr.*;
     m.adm.live.removeByPtr(kv.key_ptr);
     m.gpa.free(key);
+    releaseFloor(m, name);
     if (!learn or cg_fd < 0) return;
     const s = cgroup.stats(group(cg_fd)) catch return;
     // memory.peak is the cgroup's lifetime peak (kernel 6.8 cannot reset
@@ -116,6 +132,26 @@ pub fn finished(m: *Modules, name: []const u8, token: usize, cg_fd: i32, learn: 
         .stall_ms = (s.cpu_pressure.full.total_us -| lv.stall0) / 1000,
         .inst = std.hash.Wyhash.hash(0, name) | 1,
     });
+}
+
+/// The turn's floor is gone. An agent-only instance (still `created`)
+/// leaves the governor snapshot with it, so nothing would ever lower the
+/// memory.high the split gave it for the turn: reset it to "max" (the
+/// value a turn start writes) so no stale knob outlives the turn.
+fn releaseFloor(m: *Modules, name: []const u8) void {
+    const meta = m.st.get(name) catch return;
+    if (meta.state != .created) return; // still a resident: the governor owns its limits
+    const g = m.groupFor(name) orelse return;
+    cgroup.fs.write(g.fd, "memory.high", "max") catch |e|
+        m.say("turn on {s}: reset memory.high after the turn: {s}", .{ name, @errorName(e) });
+}
+
+/// Sum of reservations of live turns (their governor floors).
+pub fn reserved(m: *const Modules) u64 {
+    var sum: u64 = 0;
+    var it = m.adm.live.valueIterator();
+    while (it.next()) |lv| sum +|= lv.reserve;
+    return sum;
 }
 
 /// Each governor tick: sample live turns' memory.current.
@@ -191,9 +227,9 @@ pub fn inputs(m: *Modules) admit.Inputs {
         in.cpu_psi = if (cgroup.readPsi(t.base, .cpu)) |p| p.some.avg10 else |_| nan;
         in.mem_psi = if (cgroup.readPsi(t.base, .memory)) |p| p.some.avg10 else |_| nan;
     }
-    const cfg = config(m);
     var it = m.adm.live.valueIterator();
-    while (it.next()) |lv| in.outstanding +|= m.adm.learner.mLive(cfg, lv.kind) -| lv.cur;
+    while (it.next()) |lv| in.outstanding +|= lv.reserve -| lv.cur;
+    in.floor_pool = m.floorPool();
     return in;
 }
 
@@ -208,7 +244,10 @@ pub fn slots(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
         (if (agents.Kind.parse(am.kind)) |k| kindOf(k) else .claude)
     else
         .claude;
-    const v = m.adm.gate.decide(cfg, &m.adm.learner, lim, in, kind);
+    var din = in;
+    din.reserve = reservation(m, name, kind);
+    din.floors = m.floorsInUse(a);
+    const v = m.adm.gate.decide(cfg, &m.adm.learner, lim, din, kind);
     return .{ .limit = lim.k, .live = in.live, .open = v == .admit, .why = v.text(), .max_queued = cfg.max_queued_turns, .queue_timeout_ms = cfg.queue_timeout_ms, .kind_bound = v.kindBound() };
 }
 
@@ -224,8 +263,8 @@ pub fn check(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
     var out: be.TurnCheck = .{ .created_ms = meta.created_ms, .queue_timeout_ms = tmo };
     if (turn_mod.readMeta(m, a, name) == null)
         out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name}) catch "not an agent instance" }
-    else if (meta.state == .evicted)
-        out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
+    else if (meta.state == .evicted and turn_mod.userHibernated(m, name))
+        out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' was hibernated with `pelican hibernate`; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
     else if (m.storageRefusal(a, name, "turn")) |msg|
         out.err = .{ .code = protocol.code.limit_reached, .message = msg };
     return out;

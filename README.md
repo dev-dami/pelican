@@ -71,7 +71,7 @@ pelican --help                       # every command
 pelican doctor                       # what this host allows, and the isolation rung
 pelican status                       # the daemon is up
 pelican image create minimal         # the base rootfs for instances; needs a static busybox on the host (Ubuntu: apt install busybox-static). A `host` image, if built, takes precedence
-pelican image create agent           # rootfs for Claude Code / Codex turns: busybox + git + CA certs (+ ssh, rg), copied from the host (apt install git ca-certificates busybox-static); ~36 MiB
+pelican image create agent           # rootfs for Claude Code / Codex turns: busybox + bash + git + CA certs (+ ssh, rg), copied from the host (apt install git ca-certificates busybox-static); ~38 MiB
 pelican spawn hello -- sleep 3600    # an instance with one long-running process
 pelican list
 pelican exec hello -- echo hi
@@ -95,16 +95,20 @@ CLI once, headless, resuming its own session (see
 and the API key files).
 
 ```sh
-pelican image create host                      # full rung: host userland (glibc, bash, git)
+pelican image create agent                     # once: busybox + bash + git + CA certs; claude/codex are bound in per turn
+pelican doctor                                 # claude/codex: what the daemon will run (set [agents] paths if it cannot find them)
 pelican spawn helper --agent claude            # or: --agent codex --model gpt-5.1-codex
 pelican turn helper "list the files and write a short README"
 pelican turn helper "now add a build section"  # resumes the same session
-pelican hibernate helper                       # the session survives on disk
+pelican hibernate helper                       # the session survives on disk; resume before the next turn
 ```
 
-The reply streams to stdout, tool calls to stderr; `--json` prints every
-`helper.agent.*` event. `pelican await 'helper.agent.*'` watches turns from
-elsewhere.
+`spawn --agent` uses the `agent` image (else `host`) unless you pass
+`--image`. Codex needs a model it knows to offer its shell tool: pass
+`--model` (e.g. `gpt-5.1-codex`); without one the instance uses codex's
+own default. The reply streams to stdout, tool calls to stderr; `--json`
+prints every `helper.agent.*` event. `pelican await 'helper.agent.*'`
+watches turns from elsewhere.
 
 Each CLI's own features work per instance, written into its native config
 before every turn:

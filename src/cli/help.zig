@@ -26,13 +26,16 @@ pub const commands = [_]Command{
     \\no program: `exec` has nothing to enter until you spawn it again with
     \\a command.
     \\
-    \\  --image NAME      rootfs image to use (default: minimal)
+    \\  --image NAME      rootfs image to use (default: host, else minimal;
+    \\                    with --agent: agent, else host)
     \\  --memory SIZE     memory cap (memory.max), e.g. 512M, 1G, 1.5GiB;
     \\                    within instance.memory_min..memory_max
     \\  --cpu-weight N    cgroup cpu.weight, 1..10000
     \\  --agent KIND      a per-turn agent instance (claude or codex): no
     \\                    program; each `pelican turn` runs the CLI once
-    \\  --model M         agent model (default: the CLI's)
+    \\  --model M         agent model (default: the CLI's); codex offers
+    \\                    its shell tool only for a model it knows, e.g.
+    \\                    --model gpt-5.1-codex
     \\  --tools LIST      claude tools allowed without a prompt (a,b,c)
     \\  --mcp NAME=SPEC   an MCP server for this agent (repeatable). SPEC is a
     \\                    command line (stdio: runs inside the instance), an
@@ -201,8 +204,9 @@ pub const commands = [_]Command{
     .{ .name = "image", .group = .host, .summary = "manage rootfs images", .usage = "image <create|extend|list|inspect|rm> [args] [--data-dir DIR]", .body =
     \\  image create minimal|host|agent [--name NAME]
     \\                       build a base image (alias: build, or build --base
-    \\                       KIND); agent = busybox + git + CA certs (+ ssh,
-    \\                       rg) copied from the host, for claude/codex turns
+    \\                       KIND); agent = busybox + bash + git + CA certs
+    \\                       (+ ssh, rg) copied from the host, for
+    \\                       claude/codex turns
     \\  image extend BASE --with SPEC... [--name NAME]
     \\                       add layers; SPEC: dir:/abs/path, host:<binary>,
     \\                       bind:/host/path:/dst, node, python, zig

@@ -31,7 +31,7 @@ pub const Client = struct {
     const Stashed = struct { id: u64, line: []u8 };
     const max_stash_bytes: usize = 16 << 20;
 
-    pub const Error = error{ NotImplemented, DaemonNotRunning, OutOfMemory, PermissionDenied, ConnectionClosed, DaemonError, UntrustedDaemon, PeerRejected } || protocol.Error;
+    pub const Error = error{ NotImplemented, DaemonNotRunning, OutOfMemory, PermissionDenied, ConnectionClosed, DaemonError, UntrustedDaemon, PeerRejected, DaemonBusy } || protocol.Error;
 
     /// Why the daemon refused this process (code peer_rejected).
     pub const Rejection = struct {
@@ -79,6 +79,14 @@ pub const Client = struct {
                     @memcpy(out.buf[0..out.len], e.message[0..out.len]);
                 }
                 return error.PeerRejected;
+            }
+            if (std.mem.eql(u8, e.code, protocol.code.busy)) {
+                // Refused at accept: the daemon's connection cap (a2-e2e).
+                if (rej) |out| {
+                    out.len = @min(e.message.len, out.buf.len);
+                    @memcpy(out.buf[0..out.len], e.message[0..out.len]);
+                }
+                return error.DaemonBusy;
             }
             return error.DaemonError;
         }
@@ -279,6 +287,24 @@ pub fn peerUid(fd: i32) ?u32 {
     const r = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len);
     if (linux.errno(r) != .SUCCESS or len != @sizeOf(Ucred)) return null;
     return cred.uid;
+}
+
+pub const Peer = struct { pid: i32, uid: u32 };
+
+/// The trusted daemon listening on `socket_path` (SO_PEERCRED of a
+/// connection that sends nothing), or why there is none.
+pub fn daemonPeer(socket_path: []const u8) error{ AccessDenied, NoDaemon, UntrustedDaemon }!Peer {
+    const fd = connectUnix(socket_path) catch |e| return switch (e) {
+        error.AccessDenied => error.AccessDenied,
+        error.UntrustedDaemon => error.UntrustedDaemon,
+        else => error.NoDaemon,
+    };
+    defer _ = linux.close(fd);
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    const r = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len);
+    if (linux.errno(r) != .SUCCESS or len != @sizeOf(Ucred) or cred.pid <= 0) return error.NoDaemon;
+    return .{ .pid = cred.pid, .uid = cred.uid };
 }
 
 /// A daemon is trusted only if it runs as root or as the client's own euid.
@@ -1135,6 +1161,10 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 try ctx.err.print("pelican: the daemon at {s} rejected this process: {s} ({s})\n", .{ s, rej.message(), protocol.code.peer_rejected });
                 return 1;
             },
+            error.DaemonBusy => {
+                try ctx.err.print("pelican: the daemon at {s} is busy: {s} ({s}); retry later, or follow long turns with `pelican turn --detach` and `pelican await`\n", .{ s, rej.message(), protocol.code.busy });
+                return 1;
+            },
             error.VersionMismatch => {
                 try ctx.err.print("pelican: protocol version mismatch with the daemon at {s}: this client speaks v{d}. Restart the daemon with this pelican build.\n", .{ s, protocol.version });
                 return 1;
@@ -1514,6 +1544,34 @@ test "client refuses a daemon that is neither root nor us" {
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+fn busyOnce(fd: i32) void {
+    const c = linux.accept4(fd, null, null, linux.SOCK.CLOEXEC);
+    if (linux.errno(c) != .SUCCESS) return;
+    const line = "{\"v\":1,\"id\":0,\"error\":{\"code\":\"busy\",\"message\":\"too many connections\"}}\n";
+    _ = linux.write(@intCast(c), line, line.len);
+    _ = linux.close(@intCast(c));
+}
+
+test "a2-e2e client: a busy refusal at accept is DaemonBusy with the daemon's reason, not a bare DaemonError" {
+    var pb: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "/tmp/pelican-a2e2e-busy-{d}.sock", .{linux.getpid()});
+    var zb: [97]u8 = undefined;
+    const zp = try std.fmt.bufPrintZ(&zb, "{s}", .{path});
+    _ = linux.unlink(zp);
+    defer _ = linux.unlink(zp);
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(addr.path[0..path.len], path);
+    const fd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    defer _ = linux.close(fd);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))));
+    _ = linux.listen(fd, 4);
+    const th = try std.Thread.spawn(.{}, busyOnce, .{fd});
+    var rej: Client.Rejection = .{};
+    try testing.expectError(error.DaemonBusy, Client.connectWith(testing.io, path, &rej));
+    th.join();
+    try testing.expect(std.mem.indexOf(u8, rej.message(), "too many connections") != null);
 }
 
 fn rejectOnce(fd: i32) void {

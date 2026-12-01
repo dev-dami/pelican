@@ -81,10 +81,26 @@ project id per instance with PROJINHERIT, quotactl block + inode limits,
 usage read back from the kernel); **soft** = an incremental scan (one
 instance at a time, an entry budget per tick, openat per level, st_blocks,
 hard links once, no symlink follow, plus unlinked-but-open files from
-/proc/<pid>/fd), failing closed when it cannot finish. Over a limit the
+/proc/<pid>/fd), failing closed when it cannot finish; between scans a
+write watch (the server's fast_tick: cgroup io.stat wbytes + memory.stat
+file_dirty, 50 ms while writing) rescans an instance at once when it has
+written a quarter of its headroom, and an instance in an agent turn counts
+as running. Both mechanisms cover every instance-writable tree
+(storage.trees: upper, work, workspace, the agent home, light tmp); hard
+mode tags missing trees at admission and re-tags existing ones at each
+daemon start (never a multi-link regular file: another link may be a host
+file; it and pre-existing symlinks/fifos/devices are charged to the
+instance by the daemon instead, quota.Untagged). The write watch pass is
+bounded (counter reads only, a read budget with a rotating cursor, 256 scan
+entries per pass) and stops are requested and confirmed on later ticks
+(cgroup.freeze without waiting, turn SIGKILL checked on later ticks); only
+the no-cgroup eviction (rootless without delegation) still reaps the killed
+process in place (normally a few ms, at most 2 s). Over a limit the
 instance is frozen (cgroup.freeze, ownership recorded so only storage thaws
 it, across daemon restarts) or, with no cgroup, evicted, and exec / resume /
-launches / action execs / growing writes are refused until a scan finds it
+launches / action execs / growing writes are refused (a running exec is
+killed and answered "instance frozen: storage limit exceeded" via the
+backend's exec_stop) until a scan finds it
 under (`instance.storage_exceeded` / `instance.storage_ok`); RLIMIT_FSIZE
 = storage_max is a per-file backstop (root: soft = hard). `host.storage`
 admits spawn/resume against the measured total (reserve = current usage,
@@ -360,8 +376,23 @@ it is a unix socket, fifo or device node. The socket walk never follows
 links and is bounded (200,000 entries, 32 levels; a bigger tree is refused).
 It runs at build time only. The path rules are checked again at every launch.
 Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime` are
-refused. The full rung mounts every image bind read-only, nosuid and nodev
-(isolation `Rootfs.binds`). A bind whose source cannot be opened or mounted
+refused. The full rung mounts every read-only bind (image dirs, the agent CLI dir)
+recursively (`MS_BIND|MS_REC`, so a host submount such as the one systemd's
+`ProtectKernelModules=yes` puts on `/usr/lib/modules` comes along instead of
+making the bind EINVAL) and then sets read-only, nosuid and nodev on the
+whole bound tree with `mount_setattr(AT_RECURSIVE)`, which only adds flags,
+so flags the kernel locks on a copied mount stay (isolation
+`Rootfs.binds`). The kernel locks those submounts in the instance's user
+namespace (they cannot be unmounted there), so before the launch forks the
+daemon reads its `/proc/self/mountinfo` and vets every mount below each
+bind source (`isolation/submounts.zig`): proc, sysfs, devtmpfs, devpts,
+mqueue, cgroup/cgroup2, securityfs, debugfs, tracefs, bpf, configfs,
+fusectl, efivarfs, pstore, binfmt_misc, hugetlbfs, autofs and nsfs refuse
+the launch, naming the mount, and a tmpfs or ramfs is walked (bounded) for
+a socket, fifo or device node. Writable binds (the agent home, the
+workspace) are never recursive, and any mount below their source refuses
+the launch. A custom `bind:` source is also rescanned for sockets, fifos
+and devices at every launch, mounts below it included. A bind whose source cannot be opened or mounted
 fails the launch; the instance never starts without it.
 
 Discovery of git, certs, claude and codex (with versions read from the
@@ -644,9 +675,42 @@ turn timeout.
   flag a server that `deny` or `egress_allow` blocks. `agent.json` keeps
   the instance's own `mcp`, `hooks`, `settings` (capped at 60 KiB in all);
   the turn's end rewrites it from a deep copy, so they survive.
-- Not yet: governor admission of turns (K live turns, CPU-gated, per the
-  ADR), turns queued instead of refused, auto-resume of a hibernated
-  instance, re-adopting a turn across a daemon restart.
+- Restarts and recovery (card jf2-turn): an agent instance runs no
+  program, so its empty cgroup is its idle state. At startup its cgroup is
+  never "re-adopted" (that path is for programs): anything in it is the tree
+  of a turn that was running when the daemon died; it is killed
+  (`cgroup.kill`), the emptied group stays tracked, the instance keeps its
+  state (turn-ready, no resume) and the turn is published as failed
+  (`<i>.agent.result {"ok":false,"error":"daemon restarted"}`, journaled).
+  `instances/<n>/turn.running` is written before the CLI can run; the
+  turn's one `<i>.agent.result` is journaled when sent
+  (`Backend.journal_event`), the marker then says `result <seq>` and goes
+  once that seq is durable, so a restart never contradicts a recorded
+  result (an empty marker = died mid-turn). A cgroup-less turn always
+  commits a crash-recovery pid record before the CLI runs (pre-start hook),
+  which the next start kills from, as for program launches.
+  `instances/<n>/agent.hibernated` marks a user `hibernate`: written and
+  fsynced before anything is stopped (else the hibernate fails), removed
+  only after a successful `resume`; an agent instance evicted without it
+  (governor) is resumed by its next turn. Storage freezes
+  (`storage-frozen`) are restored at startup before any request and refuse
+  turn/exec/resume until a scan releases them. The session id is stored
+  only when resumable (a result, or the CLI's session file exists); a
+  stored one whose file is definitely gone is dropped at the next start
+  (an inconclusive scan keeps it), and a "No conversation found" answer
+  clears it (a failed clear is reported, not retried) and queues the turn
+  once more, fresh, through the admission queue: the client sees a notice,
+  then the retry's events and result. Gateway usage is saved every 5 s
+  during a turn, in-flight reservations counted as spent. Every event's
+  seq comes from the journal's allocator (`Backend.take_seq`), numbered in
+  send order; if it cannot reserve seqs the event is dropped with a logged
+  error, never numbered from a private counter. A slow turn client gets
+  droppable events dropped (text deltas coalesced, inside the shared
+  64 MiB budget) and a notice; its connection is never closed for being
+  slow while it runs a turn, so a turn ends only on its own or an explicit
+  disconnect.
+- Not re-adopted: a turn across a daemon restart (it is killed and recorded
+  failed instead; its client is gone with the old daemon).
 
 Tests (d5-mcp): `src/agents/native_test.zig` renders MCP, hooks and settings per CLI with hostile bytes (quotes, backslashes, newlines) and parses every file back (JSON, and TOML with the config parser), plus the refused keys; `tests/e2e/t_d5mcp_native.sh` (root: full, `--rootless`: light) has the mock call a stdio MCP server (`tests/e2e/d5_mcp_echo.py`, in the workspace) from both CLIs, per-instance and `[agents.mcp.*]`, checks the hooks, CLAUDE.md / AGENTS.md and settings reaching the CLI, and the refusals.
 
@@ -675,7 +739,16 @@ resolves off loopback, the pre-auth cap, bounded stop). `tests/e2e/t_a2creds_gat
 and codex turns through the gateway: the mock sees the real key, the
 instance env only the placeholder; A's token is refused at B's gateway; a
 resume rotates it; after destroy it is refused; no real key in the data dir
-or log; status/events show the usage; the daily budget refuses.
+or log; status/events show the usage; the daily budget refuses. `tests/e2e/t_a2wave_density.sh` is the
+density proof (root: full rung, N=200; `--rootless`: light, N=50): N agents,
+half claude and half codex, take 2-3 turns each at random times through the
+gateway under auto K, then a burst under `max_live_turns = 8`. It asserts 0
+failed turns, every resume on the saved session (session event and the mock's
+request history), no process in an idle instance, memory.peak under
+host.memory, live turns never above K, a fair queue (bounded max wait and
+overtaking), and no real key in any instance; it writes a results table to
+`tests/e2e/results/a2wave-<date>.txt`. Under `tests/e2e/run.sh` it runs a
+reduced rung (N=20) unless `PELICAN_DENSITY=1`.
 
 ## 13. Store: journal durability
 
