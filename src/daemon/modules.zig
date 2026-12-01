@@ -5619,7 +5619,7 @@ test "jf2-chaos2: a completed spawn has no marker; an interrupted one is rolled 
     m.markBroken("ok1", "test");
     const msg = "is broken: its spawn was interrupted";
     try std.testing.expect(std.mem.indexOf(u8, b.read(a, "ok1", "x", 0, 16).fail.message, msg) != null);
-    try std.testing.expect(std.mem.indexOf(u8, b.write(a, "ok1", "x", "y", false).fail.message, msg) != null);
+    try std.testing.expect(std.mem.indexOf(u8, b.write(a, "ok1", "x", "y", .{}).fail.message, msg) != null);
     try std.testing.expect(std.mem.indexOf(u8, b.lifecycle(a, "ok1", .hibernate).fail.message, msg) != null);
     try std.testing.expect(std.mem.indexOf(u8, b.lifecycle(a, "ok1", .@"resume").fail.message, msg) != null);
     try std.testing.expect(std.mem.indexOf(u8, b.turnCheck(a, "ok1").?.err.?.message, msg) != null);
