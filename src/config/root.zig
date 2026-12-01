@@ -68,6 +68,37 @@ pub const Instance = struct {
     /// dx-profiles: the [profiles.<name>] a spawn without --profile uses;
     /// "" = none (the values above).
     profile: []const u8 = "",
+    /// dx-lifecycle: the lifecycle policy a spawn uses when neither
+    /// --lifecycle nor its profile names one: a [lifecycle.<name>] table or
+    /// a built-in mode name; "" = persistent (v0.2 behaviour).
+    lifecycle: []const u8 = "",
+};
+
+/// One `[lifecycle.<name>]` table (card dx-lifecycle, ADR 0002 §3). The
+/// six mode names are also built-in policies with these defaults; a table
+/// of the same name overrides them. Unknown keys are refused; modes,
+/// eviction and schedule are validated by daemon/lifecycle.zig.
+pub const LifecyclePolicy = struct {
+    name: []const u8,
+    /// ephemeral | persistent | reactive | resident | scheduled | manual;
+    /// "" = the table's name when it is a mode, else persistent.
+    mode: []const u8 = "",
+    /// Idle this long -> hibernate (ephemeral: destroy); null =
+    /// hibernation.idle_timeout.
+    idle_timeout_ms: ?u64 = null,
+    /// A turn/exec on a hibernated instance resumes it first; null = the
+    /// mode's default (reactive: true, manual: always false, else
+    /// limits.auto_wake).
+    auto_resume: ?bool = null,
+    /// graceful (SIGTERM, wait `grace`, then kill) | immediate (kill).
+    eviction: []const u8 = "",
+    grace_ms: ?u64 = null,
+    /// scheduled: "@every <duration>" or a 5-field cron line (UTC).
+    schedule: []const u8 = "",
+    /// ephemeral: destroyed this long after spawn even if still running.
+    max_lifetime_ms: ?u64 = null,
+    /// ephemeral: hibernate (keep the workspace) instead of destroying.
+    keep_workspace: bool = false,
 };
 
 /// One `[profiles.<name>]` table (card dx-profiles, ADR 0002 §4): named
@@ -435,6 +466,8 @@ pub const Config = struct {
     agent_mcp: []const AgentMcp = &.{},
     /// dx-profiles: `[profiles.<name>]` tables, in file order.
     profiles: []const Profile = &.{},
+    /// dx-lifecycle: `[lifecycle.<name>]` tables, in file order.
+    lifecycles: []const LifecyclePolicy = &.{},
 };
 
 /// UntrustedConfig: as root, the config file or a directory on its path is
@@ -640,7 +673,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -845,6 +878,38 @@ fn profileField(pr: *Profile, field: []const u8, visitor: anytype) FieldErr!bool
     return false;
 }
 
+fn lifecycleTableName(path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, "lifecycle.")) return null;
+    const n = path["lifecycle.".len..];
+    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
+    return n;
+}
+
+/// "lifecycle.<name>.<field>" (field may hold dots: an unknown key).
+fn lifecycleEntry(path: []const u8) ?McpEntry {
+    if (!std.mem.startsWith(u8, path, "lifecycle.")) return null;
+    const rest = path["lifecycle.".len..];
+    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    if (d == 0) return null;
+    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
+}
+
+fn lifecycleIndex(items: []const LifecyclePolicy, name: []const u8) ?usize {
+    for (items, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return i;
+    return null;
+}
+
+fn lifecycleField(lc: *LifecyclePolicy, field: []const u8, visitor: anytype) FieldErr!bool {
+    inline for (std.meta.fields(LifecyclePolicy)) |ff| {
+        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+        if (std.mem.eql(u8, field, comptime keyName(ff.name))) {
+            try visitor.visit(ff.type, comptime kindOf(ff.name), &@field(lc.*, ff.name));
+            return true;
+        }
+    }
+    return false;
+}
+
 fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     var cfg: Config = .{};
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -904,6 +969,15 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
         if (profileIndex(profs.items, pe.name) == null) try profs.append(arena, .{ .name = pe.name });
     };
     cfg.profiles = profs.items;
+    // dx-lifecycle: [lifecycle.<name>] tables (or dotted keys under them).
+    var lcs: std.ArrayList(LifecyclePolicy) = .empty;
+    for (doc.tables) |tb| if (lifecycleTableName(tb.path)) |n| {
+        if (lifecycleIndex(lcs.items, n) == null) try lcs.append(arena, .{ .name = n });
+    };
+    for (doc.entries) |e| if (lifecycleEntry(e.path)) |le| {
+        if (lifecycleIndex(lcs.items, le.name) == null) try lcs.append(arena, .{ .name = le.name });
+    };
+    cfg.lifecycles = lcs.items;
 
     for (doc.entries) |e| {
         var want: []const u8 = "";
@@ -923,6 +997,24 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             };
             if (!hit) {
                 diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown profile key '{s}' (known: memory_min, memory_max, storage_max, cpu_weight, cpu_max, pids_max, swap_max, hibernate, lifecycle, network)", .{ e.path, pe.field }), .warnings = warnings.items };
+                return error.InvalidConfig;
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, e.path, "lifecycle.")) {
+            const le = lifecycleEntry(e.path) orelse {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: put lifecycle keys in a [lifecycle.<name>] table", .{e.path}), .warnings = warnings.items };
+                return error.InvalidConfig;
+            };
+            const hit = lifecycleField(&lcs.items[lifecycleIndex(lcs.items, le.name).?], le.field, assign) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bad => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+            };
+            if (!hit) {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown lifecycle key '{s}' (known: mode, idle_timeout, auto_resume, eviction, grace, schedule, max_lifetime, keep_workspace)", .{ e.path, le.field }), .warnings = warnings.items };
                 return error.InvalidConfig;
             }
             continue;
@@ -1142,6 +1234,7 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         }
     };
     if (try profileProblem(arena, c)) |pp| return pp;
+    if (try @import("../daemon/lifecycle.zig").problem(arena, c)) |lp| return .{ .key = lp.key, .msg = lp.msg };
     const h = c.host;
     const r = c.runtime;
     const i = c.instance;
@@ -1514,7 +1607,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -1539,6 +1632,21 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
             const skip = if (@typeInfo(ff.type) == .optional) v == null else if (ff.type == []const u8) v.len == 0 else false;
             if (!skip) {
                 try w.print("{s} = ", .{ff.name});
+                try writeValue(w, ff.type, comptime kindOf(ff.name), v, true);
+                try w.writeByte('\n');
+            }
+        }
+    }
+    for (cfg.lifecycles) |lc| {
+        try w.writeAll("\n[lifecycle.");
+        try writeKeySeg(w, lc.name);
+        try w.writeAll("]\n");
+        inline for (std.meta.fields(LifecyclePolicy)) |ff| {
+            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+            const v = @field(lc, ff.name);
+            const skip = if (@typeInfo(ff.type) == .optional) v == null else if (ff.type == []const u8) v.len == 0 else if (ff.type == bool) !v else false;
+            if (!skip) {
+                try w.print("{s} = ", .{comptime keyName(ff.name)});
                 try writeValue(w, ff.type, comptime kindOf(ff.name), v, true);
                 try w.writeByte('\n');
             }
@@ -1615,6 +1723,7 @@ pub const Changes = struct {
     agent_adapters: bool = false,
     agent_mcp: bool = false,
     profiles: bool = false,
+    lifecycles: bool = false,
 
     pub fn any(c: Changes) bool {
         inline for (std.meta.fields(Changes)) |f| if (@field(c, f.name)) return true;

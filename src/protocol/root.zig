@@ -587,6 +587,7 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "hooks", .kind = .string },
     .{ .method = .spawn, .key = "settings", .kind = .string },
     .{ .method = .spawn, .key = "profile", .kind = .string },
+    .{ .method = .spawn, .key = "lifecycle", .kind = .string },
     .{ .method = .turn, .key = "name", .kind = .string },
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },

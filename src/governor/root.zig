@@ -287,6 +287,17 @@ pub const Instance = struct {
     /// budget; the daemon refuses a spawn whose pinned floors exceed the
     /// pool. An OOM kill (already dead) is still accounted.
     pinned: bool = false,
+    /// dx-lifecycle (written only by daemon/lifecycle.zig `annotate`):
+    /// 0 = no policy; 1 ephemeral/reactive/scheduled, 2 manual, 3 resident.
+    /// Read by policies (dx-sched), not by the core.
+    tier: u2 = 0,
+    /// The park ladder may freeze it (only persistent and no policy).
+    park: bool = true,
+    /// The idle step may evict it (idle_timeout, awaiting). false: never by
+    /// idle (the lifecycle runs its own timers); pressure still may.
+    idle_evict: bool = true,
+    /// Its idle timeout; 0 = Settings.idle_timeout_ms.
+    idle_timeout_ms: u64 = 0,
 
     pub fn used(self: *const Instance) u64 {
         return self.memory_committed orelse self.memory_current;
@@ -1058,11 +1069,11 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
 
     // 1. Idle detection.
     if (s.hibernation) for (works.items) |*w| {
-        if (!w.live() or w.inst.pinned or w.protected or w.inst.state == .running) continue;
+        if (!w.live() or w.inst.pinned or !w.inst.idle_evict or w.protected or w.inst.state == .running) continue;
         if (s.park_enabled and w.inst.state == .frozen) continue;
         if (w.inst.isAwaiting()) {
             if (s.hibernate_on_await) try ev.f(w, .awaiting);
-        } else if (elapsed(w.inst.last_active_ms, now) >= s.idle_timeout_ms) {
+        } else if (elapsed(w.inst.last_active_ms, now) >= (if (w.inst.idle_timeout_ms > 0) w.inst.idle_timeout_ms else s.idle_timeout_ms)) {
             try ev.f(w, .idle_timeout);
         }
     };
