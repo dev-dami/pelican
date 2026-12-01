@@ -1474,7 +1474,7 @@ pub const Stats = struct {
     memory_peak: ?u64 = null,
     anon: u64 = 0,
     file: u64 = 0,
-    /// memory.current less reclaimable page cache and slab
+    /// memory.current less clean, droppable page cache
     /// (`parse.committed`); what admission and the governor count as used.
     committed: u64 = 0,
     events_high: u64 = 0,
@@ -1550,7 +1550,7 @@ pub fn memoryCurrent(io: std.Io, g: Group) Error!u64 {
 }
 
 /// Committed memory in bytes: memory.current less reclaimable page cache
-/// and slab (`parse.committed`). memory.stat that cannot be read leaves
+/// (`parse.committed`). memory.stat that cannot be read leaves
 /// memory.current as is (fail safe).
 pub fn memoryCommitted(g: Group) Error!u64 {
     const cur = try readNum(g, "memory.current");

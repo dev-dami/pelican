@@ -77,8 +77,8 @@
 //! Parent limits (Plan.parent): raising the parent max is immediate. A
 //! shrink is staged: children's high/max follow the new pool at once, the
 //! parent memory.high drops at once, but the parent memory.max drops only
-//! once a fresh charge reading (Snapshot.parent_memory_current) is at or
-//! under the new pool; until then Plan.pending_parent_max carries the target.
+//! once a fresh raw charge reading (Snapshot.parent_memory_raw: memory.current,
+//! never the committed figure) is at or under the new pool; until then Plan.pending_parent_max carries the target.
 //! After shrink_converge_ticks without converging the governor evicts by
 //! policy (preemption on) or reports Plan.shrink_blocked (preemption off).
 //!
@@ -225,8 +225,8 @@ pub const Instance = struct {
     /// memory.stat anon. Informational: reclaim is credited only once a
     /// snapshot shows the victim gone, whatever its anon.
     memory_anon: u64 = 0,
-    /// Committed memory: memory.current less reclaimable page cache and
-    /// slab (cgroup.parse.committed); null = unknown, memory_current is
+    /// Committed memory: memory.current less clean, droppable page cache
+    /// (cgroup.parse.committed); null = unknown, memory_current is
     /// used. What the accounting counts as used (admission, watermarks,
     /// victims' freed bytes), consistent with turn admission; the elastic
     /// split still compares memory_current with memory.high, as the kernel
@@ -296,9 +296,16 @@ pub const Snapshot = struct {
     /// Instance.memory_committed) of the instances' parent cgroup, read directly for
     /// this snapshot AFTER the instance states (so it reflects every
     /// teardown they report); null = unknown. Includes file cache left by
-    /// evicted instances. Only this reading credits evicted bytes or lands
-    /// a staged parent shrink; base_memory_current never does.
+    /// evicted instances. Only this reading credits evicted bytes;
+    /// base_memory_current never does.
     parent_memory_current: ?u64 = null,
+    /// Raw memory.current of the instances' parent cgroup, sampled fresh
+    /// for this snapshot. The only reading that lands a staged parent
+    /// memory.max shrink: the kernel enforces memory.max on the raw charge,
+    /// so a target under it that the committed figure would allow (dirty
+    /// cache, slab) is one reclaim may never reach. null = not sampled
+    /// apart: parent_memory_current is used (callers with one reading).
+    parent_memory_raw: ?u64 = null,
     /// memory.max applied to the instances' parent cgroup; 0 = unknown (the
     /// governor then uses what it last decided).
     parent_memory_max: u64 = 0,
@@ -324,7 +331,14 @@ pub const EvictReason = enum {
     /// A staged parent shrink did not converge in time.
     shrink,
 };
-pub const Evict = struct { id: []const u8, reason: EvictReason, freed: u64 };
+pub const Evict = struct {
+    id: []const u8,
+    reason: EvictReason,
+    /// A projection: the victim's committed memory when chosen, what its
+    /// eviction is expected to free. Nothing is admitted on it; only a fresh
+    /// parent reading (Snapshot.parent_memory_current) credits the bytes.
+    freed: u64,
+};
 pub const Admit = struct {
     id: []const u8,
     kind: RequestKind,
@@ -1063,7 +1077,9 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     var shrink_blocked = false;
     {
         const applied: u64 = if (snap.parent_memory_max > 0) snap.parent_memory_max else if (carry.parent_max > 0) carry.parent_max else std.math.maxInt(u64);
-        const converged = if (fresh_parent) |fp| fp <= pool else false;
+        // Raw charge, never committed (Snapshot.parent_memory_raw).
+        const raw_parent: ?u64 = snap.parent_memory_raw orelse snap.parent_memory_current;
+        const converged = if (raw_parent) |rp| rp <= pool else false;
         if (pool < applied and !converged) {
             parent.max = applied;
             pending_parent_max = pool;

@@ -168,7 +168,14 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
   resident (agent-only, no program, or evicted) waits while
   `max_active_instances` residents exist, since the governor would
   otherwise evict an idle resident for it; with no turn live one may start
-  whatever the PSI and the active cap), and the `Queue` (FIFO per instance,
+  whatever the PSI, and past the active cap only if the resident the
+  governor would evict for its slot has been idle 60 s or more
+  (`active_cap_recent`, a churn damper); `cpu_oversubscribed`: while the
+  pelican cgroup's cpu.pressure `some` avg10 is at or over 80% (resume
+  under 60%) and live turns are at or over K's learned CPU term `k_cpu`, no
+  new turn starts. Auto K never exceeds `k_cpu`, so the guard binds only an
+  explicit `max_live_turns` set over it; it is off with
+  `cpu_pressure_max = 0`), and the `Queue` (FIFO per instance,
   round-robin across instance names, bounded; `heads` lists the candidates
   in that order; a head refused for its kind or for `active_cap` is skipped
   so the next instance's head may go).
@@ -179,28 +186,39 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
   `some` is mostly the neighbours' load (the 200-agent density test held
   live turns at 1 with 95 queued and had to run with the gate off). Memory
   `full` is real thrashing. CPU `full` at the cgroup level (reported since
-  5.13; only the system-level value is undefined) means the whole pool got
-  no CPU while it wanted some: it is starved and more turns would only
-  queue. Over-commit made by Pelican itself is bound by K's CPU term, not by
-  the gate (8 busy threads on 4 CPUs of the busy test host: some 56%, full
-  17%). "pelican `some` minus host `some` (/proc/pressure/cpu)" was
+  5.13; only the system-level value is undefined) is a starvation signal:
+  time when every runnable pelican task waited for a CPU, so more turns
+  would only queue. It is not "the pool is oversubscribed": while any one
+  pelican task runs, `full` stays 0, so a pool whose own turns occupy every
+  CPU can read `full` near 0 (8 busy threads on 4 CPUs of the busy test
+  host: some 56%, full 17%). Over-commit made by Pelican itself is bound by
+  K's CPU term and, for an explicit `max_live_turns`, by the `some`-based
+  oversubscription guard above. "pelican `some` minus host `some` (/proc/pressure/cpu)" was
   rejected: the host figure includes Pelican's own waiting tasks, so
   contention Pelican makes raises both and the difference stays near zero
   (4 busy threads: pelican some 31%, host 52%). A cgroup cpu.pressure
   without a `full` line (kernel < 5.13) falls back to `some`.
 - Committed memory (`cgroup.parse.committed`): `memory.current` less the
-  file LRUs (`active_file + inactive_file`) and `slab_reclaimable`. Page
-  cache is dropped before the kernel OOM-kills anything under `memory.max`,
-  so counting it refused claude turns under load that would have fit.
-  shmem/tmpfs (swap-backed, on the anon LRU), kernel stacks, page tables,
-  unreclaimable slab and anything else `memory.current` charges stay
-  counted; a key missing from memory.stat is not subtracted (fail safe).
+  clean part of the file LRUs, `active_file + inactive_file - file_dirty -
+  file_writeback` floored at 0. Clean page cache is dropped before the
+  kernel OOM-kills anything under `memory.max`, so counting it refused
+  claude turns under load that would have fit. Dirty and writeback cache
+  cannot be dropped until written out (under a hard limit the writer
+  stalls first), and `slab_reclaimable` shrinks only at the shrinkers'
+  pace, so both stay counted, with shmem/tmpfs (swap-backed, on the anon
+  LRU), kernel stacks, page tables and anything else `memory.current`
+  charges; a key missing from memory.stat is not subtracted (fail safe).
   Turn admission (headroom, watermark, the runtime's share, each live
-  turn's use of its reservation) and the governor snapshot (each
+  turn's use of its reservation) and the governor's accounting (each
   instance's `memory_committed`, the base/parent readings that credit
-  evictions and land parent shrinks) use the same definition. The elastic
-  split still compares `memory.current` with `memory.high`, as the kernel
-  does.
+  evictions) use the same definition. Two things use raw `memory.current`
+  instead: the elastic split, which compares it with `memory.high` as the
+  kernel does, and the staged parent `memory.max` shrink, which lands only
+  once a fresh raw parent sample (`Snapshot.parent_memory_raw`) is under
+  the target, so the kernel is never asked to reclaim to a limit it cannot
+  reach. A victim's `freed` bytes are a projection (logged as "expected to
+  free ~X MiB"); nothing is admitted on them until a fresh parent reading
+  shows the memory gone.
 - `src/daemon/admission.zig` measures: the pelican cgroup's PSI,
   committed memory and `cpu.max`; each turn's cgroup `cpu.stat usage_usec`,
   `cpu.pressure` full total and `memory.peak` (above its value at the start;

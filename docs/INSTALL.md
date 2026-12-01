@@ -339,15 +339,25 @@ budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
 online CPUs; memory is `host.memory` minus the daemon, and each turn's
 estimate must also fit under the high watermark and in the pelican cgroup's
 real headroom (`memory.max` minus committed memory, its parents included),
-the first turn too. Committed memory is `memory.current` without
-reclaimable page cache and slab (`active_file`, `inactive_file`,
-`slab_reclaimable` in memory.stat), so a busy file cache does not hold
-turns. The PSI gate reads `full` avg10, the share of time every task in the
-pelican cgroup was stalled at once, not `some`: on a shared VPS `some`
-mostly reflects the neighbours' load. A turn that would make one more
-resident instance while `runtime.max_active_instances` are already resident
-waits (`held: runtime.max_active_instances ...`) rather than evicting an
-idle one; the first turn always starts. Each turn's reservation (its kind's estimate when it is
+the first turn too. Committed memory is `memory.current` without the
+clean page cache (`active_file + inactive_file - file_dirty -
+file_writeback` in memory.stat), so a busy file cache does not hold turns;
+dirty and writeback cache and all slab still count. The PSI gate reads
+`full` avg10, a starvation signal (every runnable task in the pelican
+cgroup waited at once), not `some`: on a shared VPS `some` mostly reflects
+the neighbours' load. `full` can stay near 0 while pelican's own turns fill
+every CPU, so with an explicit `max_live_turns` above the learned CPU bound
+new turns also wait while cpu.pressure `some` avg10 is 80% or more and live
+turns are at that bound (`held: cpu.pressure some avg10 over 80% ...`). A
+turn that would make one more resident instance while
+`runtime.max_active_instances` are already resident waits (`held:
+runtime.max_active_instances ...`) rather than evicting an idle one. With
+no turn live the first turn may still take a slot, which evicts a resident:
+a run of turns one at a time on non-resident instances would otherwise
+evict, each time, the resident the previous turn made. So the first turn
+takes a slot only from a resident idle for 60 s or more and otherwise waits
+(`held: ... none idle for 60 s ...`); raise `max_active_instances` if turns
+on many instances should not take turns being resident. Each turn's reservation (its kind's estimate when it is
 admitted, at least `instance.memory_min`, at most the instance's memory_max)
 is fixed for the turn and is also the governor's memory floor for its
 instance, so a running turn is never squeezed below it; a turn waits while

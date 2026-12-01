@@ -78,21 +78,29 @@ pub fn keyed(text: []const u8, key: []const u8) ?u64 {
     return null;
 }
 
-/// Committed memory of a cgroup (jf2-admit2): memory.current less what the
-/// kernel can drop without swap, i.e. the file LRUs (active_file +
-/// inactive_file: clean or written-back page cache) and reclaimable slab
-/// (dentries, inodes). Everything else stays counted: anon, shmem/tmpfs
-/// (swap-backed, it sits on the anon LRU, so it is not in the file LRUs
+/// Committed memory of a cgroup (jf2-admit2): memory.current less the page
+/// cache the kernel can drop at once, without swap or I/O: the file LRUs
+/// (active_file + inactive_file) minus their dirty and writeback part
+/// (file_dirty + file_writeback), floored at 0. Dirty and writeback pages
+/// sit on the file LRUs but cannot be dropped until written out; under a
+/// hard memory.max the writer stalls in reclaim (or is OOM-killed) first,
+/// so they count as committed. Reclaimable slab (slab_reclaimable:
+/// dentries, inodes) stays counted as well: it is freed only through
+/// shrinkers, at their pace and not reliably under a cgroup limit, so it
+/// is not budgeted as free (deducting half of it would be a guess with no
+/// kernel guarantee behind it). Everything else stays counted too: anon,
+/// shmem/tmpfs (swap-backed, on the anon LRU, so not in the file LRUs
 /// although memory.stat "file" includes it), kernel stacks, page tables,
 /// unreclaimable slab, sockets, percpu, vmalloc, and any charge a later
 /// kernel adds to memory.current. Subtracting known-reclaimable keys from
-/// memory.current (rather than adding anon + kernel) fails safe: a key that
-/// is missing or unreadable is simply not subtracted. active_file counts as
-/// reclaimable: under pressure the kernel deactivates and drops it; a
-/// workload that needs it back refaults, which shows as memory pressure.
+/// memory.current (rather than adding anon + kernel) fails safe: a missing
+/// LRU key subtracts nothing. active_file counts as reclaimable: under
+/// pressure the kernel deactivates and drops it; a workload that needs it
+/// back refaults, which shows as memory pressure.
 pub fn committed(memory_current: u64, stat: []const u8) u64 {
-    const cache = (keyed(stat, "active_file") orelse 0) +| (keyed(stat, "inactive_file") orelse 0) +| (keyed(stat, "slab_reclaimable") orelse 0);
-    return memory_current -| cache;
+    const lru = (keyed(stat, "active_file") orelse 0) +| (keyed(stat, "inactive_file") orelse 0);
+    const pinned = (keyed(stat, "file_dirty") orelse 0) +| (keyed(stat, "file_writeback") orelse 0);
+    return memory_current -| (lru -| pinned);
 }
 
 /// Single value file: a number or "max" (null).
@@ -154,7 +162,7 @@ test "keyed finds exact key" {
     try std.testing.expectEqual(@as(?u64, 3), keyed("low 0\nhigh 3\noom_kill 1\n", "high"));
 }
 
-test "committed excludes reclaimable page cache and slab, keeps shmem and kernel" {
+test "committed excludes clean page cache only, keeps shmem, kernel and reclaimable slab" {
     // Shape of a real 6.8 memory.stat: file (3 MiB) includes shmem (1 MiB),
     // which is not on the file LRUs (active 1.5 + inactive 0.5 = 2 MiB).
     const st =
@@ -171,13 +179,37 @@ test "committed excludes reclaimable page cache and slab, keeps shmem and kernel
         \\
     ;
     const cur: u64 = 10485760 + 3145728 + 2097152;
-    // current - (active_file + inactive_file) - slab_reclaimable =
-    // anon + shmem + kernel - slab_reclaimable.
-    try std.testing.expectEqual(@as(u64, 10485760 + 1048576 + 2097152 - 262144), committed(cur, st));
+    // current - (active_file + inactive_file) = anon + shmem + kernel:
+    // reclaimable slab (inside kernel) stays counted.
+    try std.testing.expectEqual(@as(u64, 10485760 + 1048576 + 2097152), committed(cur, st));
     // Unknown keys subtract nothing (fail safe); never below zero.
     try std.testing.expectEqual(@as(u64, 4096), committed(4096, "anon 4096\n"));
     try std.testing.expectEqual(@as(u64, 4096), committed(4096, ""));
     try std.testing.expectEqual(@as(u64, 0), committed(4096, "active_file 8192\n"));
+    try std.testing.expectEqual(@as(u64, 4096), committed(4096, "slab_reclaimable 4096\n"));
+}
+
+test "committed counts dirty and writeback page cache" {
+    // A writer under a hard limit: 64 MiB of file LRU, 40 MiB of it dirty
+    // and 8 MiB under writeback. Only the clean 16 MiB can be dropped.
+    const M: u64 = 1 << 20;
+    const st =
+        \\anon 33554432
+        \\file 67108864
+        \\file_dirty 41943040
+        \\file_writeback 8388608
+        \\inactive_file 50331648
+        \\active_file 16777216
+        \\slab_reclaimable 1048576
+        \\
+    ;
+    const cur: u64 = 32 * M + 64 * M + 2 * M;
+    try std.testing.expectEqual(cur - 16 * M, committed(cur, st));
+    // The whole file LRU dirty or under writeback: nothing is deducted.
+    try std.testing.expectEqual(100 * M, committed(100 * M, "active_file 10485760\ninactive_file 10485760\nfile_dirty 15728640\nfile_writeback 5242880\n"));
+    // Dirty plus writeback over the LRUs (counters sampled apart): the
+    // deduction floors at 0, it never adds.
+    try std.testing.expectEqual(100 * M, committed(100 * M, "active_file 1048576\ninactive_file 1048576\nfile_dirty 8388608\nfile_writeback 8388608\n"));
 }
 
 test "maxOrNum" {

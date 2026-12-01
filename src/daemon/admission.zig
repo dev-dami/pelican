@@ -235,7 +235,15 @@ pub fn inputs(m: *Modules) admit.Inputs {
         // "full", not "some" (jf2-admit2, see governor/admit.zig): the
         // pelican cgroup as a whole stalled, not one of its tasks waiting
         // behind a neighbour.
-        in.cpu_psi = if (cgroup.readPsi(t.base, .cpu)) |p| p.stallAvg10() else |_| nan;
+        // One read: full (starvation gate) and some (oversubscription
+        // guard, governor/admit.zig 5.).
+        if (cgroup.readPsi(t.base, .cpu)) |p| {
+            in.cpu_psi = p.stallAvg10();
+            in.cpu_some = p.some.avg10;
+        } else |_| {
+            in.cpu_psi = nan;
+            in.cpu_some = nan;
+        }
         in.mem_psi = if (cgroup.readPsi(t.base, .memory)) |p| p.stallAvg10() else |_| nan;
     }
     var it = m.adm.live.valueIterator();
@@ -262,6 +270,7 @@ pub fn slots(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
     din.active = load.active;
     din.max_active = m.budget().max_active;
     din.adds_active = !load.resident;
+    din.victim_idle_ms = load.victim_idle_ms;
     const v = m.adm.gate.decide(cfg, &m.adm.learner, lim, din, kind);
     return .{ .limit = lim.k, .live = in.live, .open = v == .admit, .why = v.text(), .max_queued = cfg.max_queued_turns, .queue_timeout_ms = cfg.queue_timeout_ms, .kind_bound = v.kindBound() };
 }
@@ -313,7 +322,7 @@ pub fn status(m: *Modules) be.Status.Turns {
         .mem_psi = in.mem_psi,
         .cpu_pressure_max = cfg.cpu_pressure_max,
         .memory_pressure_max = cfg.memory_pressure_max,
-        .gate = if (gin.live >= lim.k) admit.Verdict.full.text() else if (m.adm.gate.cpu_held) admit.Verdict.cpu_pressure.text() else if (m.adm.gate.mem_held) admit.Verdict.memory_pressure.text() else "open",
+        .gate = if (gin.live >= lim.k) admit.Verdict.full.text() else if (m.adm.gate.cpu_held) admit.Verdict.cpu_pressure.text() else if (m.adm.gate.mem_held) admit.Verdict.memory_pressure.text() else if (m.adm.gate.oversub_held and gin.live >= lim.k_cpu) admit.Verdict.cpu_oversubscribed.text() else "open",
         .max_queued = cfg.max_queued_turns,
     };
 }
