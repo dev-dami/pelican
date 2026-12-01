@@ -167,10 +167,18 @@ pub fn forget(m: *Modules, name: []const u8) void {
 }
 
 /// The instance's effective policy. A record naming a network that is no
-/// longer in the config falls back to deny (never wider).
+/// longer in the config, or one whose `owners` no longer lists the
+/// instance's owner (a reload, or a legacy instance without a record that
+/// takes its profile's network), falls back to deny (never wider).
 pub fn policyOf(m: *Modules, name: []const u8) Policy {
-    const n = netName(m, name);
-    return policyNamed(&m.cfg, n) orelse .{ .name = n, .mode = .deny };
+    return effectivePolicy(&m.cfg, netName(m, name), m.owners.get(name) orelse linux.geteuid());
+}
+
+/// `policyOf` for network name `n` and instance owner `owner`.
+pub fn effectivePolicy(cfg: *const config.Config, n: []const u8, owner: u32) Policy {
+    const p = policyNamed(cfg, n) orelse return .{ .name = n, .mode = .deny };
+    if (!ownerMay(p, owner)) return .{ .name = n, .mode = .deny };
+    return p;
 }
 
 /// Own net namespace (anything but host).
@@ -204,30 +212,25 @@ pub fn unixRefusal(p: Policy, rung: ?platform.Rung) ?[]const u8 {
 
 /// unix_sockets = true: a pathname socket reachable through any bind would
 /// let the instance connect out of its namespace (connect() on a socket
-/// inode crosses net namespaces). Every bind source except the instance's
-/// own dirs (`own_dir`: workspace, agent home, hosts file) is walked
-/// (never following links, bounded: 200k entries and 32 levels per
-/// source); a socket, fifo or device node, or a tree too big to check,
-/// refuses the launch and names the path. Operators must not bind host
-/// socket dirs (/run, /var/run, /tmp) into instances with unix_sockets.
+/// inode crosses net namespaces), and a mutable tree cannot be scanned
+/// for that (a socket can appear right after the scan, and host-side
+/// changes show through read-only binds). So such a launch binds only the
+/// instance's own dirs (`own_dir`: workspace, agent home, hosts file) and
+/// sealed image layers (checked by images.openLayers: socket-free at
+/// publish, root/daemon-owned, not writable by others). Any other bind
+/// source (an operator host bind, agent binaries bound from the host)
+/// refuses the launch and names the path. No tree is walked here.
 pub fn unixBindRefusal(a: std.mem.Allocator, binds: []const isolation.Bind, own_dir: []const u8) ?[]const u8 {
     for (binds) |b| {
         if (b.src.len > own_dir.len and std.mem.startsWith(u8, b.src, own_dir) and b.src[own_dir.len] == '/') continue;
-        if (b.file) {
-            const st = fsx.fstat(b.src_fd) catch return std.fmt.allocPrint(a, "bind source {s} cannot be checked for sockets; refusing (unix_sockets = true)", .{b.src}) catch "bind source unreadable";
-            const t = st.mode & linux.S.IFMT;
-            if (t == linux.S.IFSOCK or t == linux.S.IFIFO or t == linux.S.IFCHR or t == linux.S.IFBLK)
-                return std.fmt.allocPrint(a, "bind source {s} is a socket, fifo or device node; with unix_sockets = true the instance could connect through it: refusing (do not bind host socket paths)", .{b.src}) catch "bind source is a socket";
-            continue;
-        }
-        var budget: u64 = images.builder.bind_scan_max_entries;
-        images.store.noSocketsIn(b.src_fd, &budget, 0) catch |e| return switch (e) {
-            error.SocketFound => std.fmt.allocPrint(a, "bind source {s} contains a socket, fifo or device node; with unix_sockets = true the instance could connect through it: refusing (do not bind host socket dirs such as /run, /var/run or /tmp)", .{b.src}) catch "bind source contains a socket",
-            error.TooBig => std.fmt.allocPrint(a, "bind source {s} is too large or deep to check for sockets (over 200000 entries or 32 levels); refusing (unix_sockets = true)", .{b.src}) catch "bind source too big to check",
-            else => std.fmt.allocPrint(a, "bind source {s} cannot be read to check for sockets; refusing (unix_sockets = true)", .{b.src}) catch "bind source unreadable",
-        };
+        return std.fmt.allocPrint(a, "bind source {s} is a host path: unix_sockets = true needs sealed images (the instance binds only its own dirs and image layers recorded socket-free; no host binds, no host image that binds live host dirs)", .{b.src}) catch "unix_sockets = true needs sealed images: a host bind source";
     }
     return null;
+}
+
+/// The refusal for an image that is not sealed (images.OpenedLayers.unsealed).
+pub fn unsealedMessage(a: std.mem.Allocator, image: []const u8, layer: []const u8, why: []const u8) []const u8 {
+    return std.fmt.allocPrint(a, "image '{s}': layer '{s}': {s}; unix_sockets = true needs sealed images (built by this pelican from image layers only, e.g. minimal, agent or one extended from them, with no host binds)", .{ image, layer, why }) catch "unix_sockets = true needs sealed images";
 }
 
 // ---------------------------------------------------------------- spawn
@@ -235,17 +238,28 @@ pub fn unixBindRefusal(a: std.mem.Allocator, binds: []const isolation.Bind, own_
 /// Spawn-time check of `asked` (spawn param) or the profile's network.
 /// Returns the name to record ("" = none) or a refusal message.
 /// `owner`: the spawning uid (checked against the network's `owners`).
-pub fn checkSpawn(m: *Modules, a: std.mem.Allocator, asked: ?[]const u8, profile_net: []const u8, owner: u32) union(enum) { ok: []const u8, refuse: []const u8 } {
+pub fn checkSpawn(m: *Modules, a: std.mem.Allocator, asked: ?[]const u8, profile_net: []const u8, owner: u32) SpawnCheck {
+    return resolveSpawn(&m.cfg, m.rung, a, asked, profile_net, owner);
+}
+
+pub const SpawnCheck = union(enum) { ok: []const u8, refuse: []const u8 };
+
+/// `checkSpawn` without the daemon: the network actually resolved (the
+/// spawn's, else the profile's, else the default) is the one checked
+/// (exists, owners, unix sockets on this rung) and the one recorded. The
+/// default is recorded as "default", never as none, so a launch never
+/// falls back to the profile's network (which the owners check may not
+/// have covered).
+pub fn resolveSpawn(cfg: *const config.Config, rung: ?platform.Rung, a: std.mem.Allocator, asked: ?[]const u8, profile_net: []const u8, owner: u32) SpawnCheck {
     const n0 = asked orelse profile_net;
-    // "default" is the default policy: recorded as none.
-    const n = if (std.mem.eql(u8, n0, config.net.default_name)) "" else n0;
-    if (n.len == 0) {
-        if (unixRefusal(defaultPolicy(&m.cfg), m.rung)) |why| return .{ .refuse = why };
-        return .{ .ok = "" };
+    if (n0.len == 0 or std.mem.eql(u8, n0, config.net.default_name)) {
+        if (unixRefusal(defaultPolicy(cfg), rung)) |why| return .{ .refuse = why };
+        return .{ .ok = config.net.default_name };
     }
-    const p = policyNamed(&m.cfg, n) orelse return .{ .refuse = std.fmt.allocPrint(a, "unknown network '{s}'; define [networks.{s}] in the config", .{ n, n }) catch "unknown network" };
+    const n = n0;
+    const p = policyNamed(cfg, n) orelse return .{ .refuse = std.fmt.allocPrint(a, "unknown network '{s}'; define [networks.{s}] in the config", .{ n, n }) catch "unknown network" };
     if (!ownerMay(p, owner)) return .{ .refuse = std.fmt.allocPrint(a, "network '{s}' is restricted to its owners list ([networks.{s}] owners); uid {d} is not on it", .{ n, n, owner }) catch "network restricted to its owners" };
-    if (unixRefusal(p, m.rung)) |why| return .{ .refuse = std.fmt.allocPrint(a, "network '{s}': {s}", .{ n, why }) catch why };
+    if (unixRefusal(p, rung)) |why| return .{ .refuse = std.fmt.allocPrint(a, "network '{s}': {s}", .{ n, why }) catch why };
     return .{ .ok = n };
 }
 
@@ -391,12 +405,30 @@ fn relayOpts(m: *Modules, shaper: *relay.Shaper, target: relay.Target, owner: u3
 /// logged (the instance runs without that relay), never widen anything.
 pub fn onStart(m: *Modules, name: []const u8, pid: linux.pid_t) void {
     const p = policyOf(m, name);
-    if (p.mode != .isolated) return;
-    if (m.net.runs.contains(name)) return; // already up (anchor and program)
+    if (p.mode != .isolated) {
+        onStop(m, name); // a stale run of an earlier launch
+        return;
+    }
     const ns = openNetns(pid) orelse {
+        onStop(m, name);
         m.say("net: {s}: cannot open its net namespace; no forwards or project links", .{name});
         return;
     };
+    if (m.net.runs.get(name)) |old| {
+        // Already up for this very namespace (a program and its anchor):
+        // keep it. A run of an earlier namespace (an anchor that idled
+        // out, a program that exited on a path that missed onStop) is
+        // stale: its relays would dial a dead netns. Replace it.
+        const a = egress.proxy.NsId.ofFd(old.netns);
+        const b = egress.proxy.NsId.ofFd(ns.netns);
+        if (a != null and b != null and a.?.eql(b.?)) {
+            fsx.closeFd(ns.netns);
+            fsx.closeFd(ns.userns);
+            return;
+        }
+        m.say("net: {s}: relays of an earlier namespace dropped; restarting them in the new one", .{name});
+        onStop(m, name);
+    }
     startIn(m, name, p, ns.netns, ns.userns);
 }
 
@@ -774,50 +806,58 @@ test "ownerMay / tokenBindRefusal" {
     try testing.expect(tokenBindRefusal(.{ 0, 0, 0, 0 }, true) == null);
 }
 
-test "unixBindRefusal: a socket below a bind source refuses, the instance's own dirs are skipped" {
+test "unixBindRefusal: only the instance's own dirs; any host bind refuses, nothing is walked" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
-    const tools = try std.fs.path.join(a, &.{ root, "tools", "deep" });
-    const own = try std.fs.path.join(a, &.{ root, "inst" });
-    for ([_][]const u8{ try std.fs.path.join(a, &.{ root, "tools" }), tools, own, try std.fs.path.join(a, &.{ own, "agent" }) }) |d| {
-        const z = try a.dupeZ(u8, d);
-        if (linux.errno(linux.mkdir(z, 0o755)) != .SUCCESS) return error.Mkdir;
-    }
-    const open = struct {
-        fn dir(p: []const u8) !i32 {
-            var zb: [512]u8 = undefined;
-            const z = try std.fmt.bufPrintZ(&zb, "{s}", .{p});
-            const rc = linux.open(z, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-            if (linux.errno(rc) != .SUCCESS) return error.Open;
-            return @intCast(rc);
-        }
+    const own = "/var/lib/pelican/instances/u1";
+    const mine = [_]isolation.Bind{
+        .{ .src = own ++ "/agent", .src_fd = -1, .dst = "home/agent", .writable = true },
+        .{ .src = own ++ "/hosts", .src_fd = -1, .dst = "etc/hosts", .file = true },
     };
-    const tfd = try open.dir(try std.fs.path.join(a, &.{ root, "tools" }));
-    defer fsx.closeFd(tfd);
-    const hfd = try open.dir(try std.fs.path.join(a, &.{ own, "agent" }));
-    defer fsx.closeFd(hfd);
-    const binds = [_]isolation.Bind{
-        .{ .src = try std.fs.path.join(a, &.{ root, "tools" }), .src_fd = tfd, .dst = "opt/tools" },
-        .{ .src = try std.fs.path.join(a, &.{ own, "agent" }), .src_fd = hfd, .dst = "home/agent", .writable = true },
-    };
-    try testing.expect(unixBindRefusal(a, &binds, own) == null);
-    // A unix socket appears deep in the tools dir (and in the home: skipped).
-    for ([_][]const u8{ try std.fs.path.join(a, &.{ tools, "s.sock" }), try std.fs.path.join(a, &.{ own, "agent", "h.sock" }) }) |sp| {
-        const fd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
-        defer fsx.closeFd(fd);
-        var sa: linux.sockaddr.un = .{ .path = undefined };
-        @memset(&sa.path, 0);
-        if (sp.len >= sa.path.len) return error.SkipZigTest;
-        @memcpy(sa.path[0..sp.len], sp);
-        if (linux.errno(linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.SkipZigTest;
+    try testing.expect(unixBindRefusal(a, &mine, own) == null);
+    // A host tool dir (even read-only, even empty today) refuses by path.
+    const with_host = [_]isolation.Bind{ mine[0], .{ .src = "/opt/tools", .src_fd = -1, .dst = "opt/tools" } };
+    const why = unixBindRefusal(a, &with_host, own) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, why, "/opt/tools") != null);
+    try testing.expect(std.mem.indexOf(u8, why, "sealed images") != null);
+    // A sibling dir sharing the prefix is not "own".
+    const sib = [_]isolation.Bind{.{ .src = own ++ "x/agent", .src_fd = -1, .dst = "home/agent" }};
+    try testing.expect(unixBindRefusal(a, &sib, own) != null);
+}
+
+test "resolveSpawn: explicit default is recorded as default; owners checked on the network resolved" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var cfg: config.Config = .{};
+    const nets = [_]NetDef{.{ .name = "mine", .outbound = .none, .owners = &.{0}, .set = true }};
+    cfg.net.networks = &nets;
+    // Explicit default, profile network "mine": the default, recorded as such.
+    switch (resolveSpawn(&cfg, .full, a, "default", "mine", 1000)) {
+        .ok => |n| try testing.expectEqualStrings("default", n),
+        .refuse => return error.TestUnexpectedResult,
     }
-    const why = unixBindRefusal(a, &binds, own) orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, why, "tools") != null);
-    try testing.expect(std.mem.indexOf(u8, why, "contains a socket") != null);
-    // The home alone (own dir) is never walked.
-    try testing.expect(unixBindRefusal(a, binds[1..], own) == null);
+    // No --network, no profile network: also recorded as "default".
+    switch (resolveSpawn(&cfg, .full, a, null, "", 1000)) {
+        .ok => |n| try testing.expectEqualStrings("default", n),
+        .refuse => return error.TestUnexpectedResult,
+    }
+    // From the profile: owners apply (uid 1000 is not on it; 0 is).
+    switch (resolveSpawn(&cfg, .full, a, null, "mine", 1000)) {
+        .ok => return error.TestUnexpectedResult,
+        .refuse => |why| try testing.expect(std.mem.indexOf(u8, why, "owners") != null),
+    }
+    switch (resolveSpawn(&cfg, .full, a, null, "mine", 0)) {
+        .ok => |n| try testing.expectEqualStrings("mine", n),
+        .refuse => return error.TestUnexpectedResult,
+    }
+    // Explicit: owners apply too.
+    try testing.expect(resolveSpawn(&cfg, .full, a, "mine", "", 1000) == .refuse);
+    // At launch: a recorded "default" is the default policy, never the
+    // profile's; a named policy whose owners exclude the owner is deny.
+    try testing.expectEqual(defaultPolicy(&cfg).mode, effectivePolicy(&cfg, "default", 1000).mode);
+    try testing.expectEqual(Mode.deny, effectivePolicy(&cfg, "mine", 1000).mode);
+    try testing.expectEqual(Outbound.none, effectivePolicy(&cfg, "mine", 0).outbound);
+    try testing.expectEqual(Mode.isolated, effectivePolicy(&cfg, "mine", 0).mode);
 }

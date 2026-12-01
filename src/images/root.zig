@@ -152,6 +152,8 @@ pub fn acquireRef(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
 }
 
 /// Every lower layer and every bind of an image, opened for mounting.
+pub const Unsealed = struct { image: []const u8, why: []const u8 };
+
 pub const OpenedLayers = struct {
     /// Pinned layer dir fds, lowest first, opened relative to the anchored
     /// store fd with O_DIRECTORY|O_NOFOLLOW at each step. Mount FROM these
@@ -159,6 +161,10 @@ pub const OpenedLayers = struct {
     /// (top first), or a bind of `/proc/self/fd/<fd>` for a single layer.
     /// `path` is for messages only; never re-resolve it.
     lower: []store.LowerLayer,
+    /// dx-net: why this image cannot back a `unix_sockets` launch (a layer
+    /// not recorded socket-free at publish, a store dir not root/daemon-
+    /// owned or writable by others, host binds); null = sealed.
+    unsealed: ?Unsealed = null,
     binds: []OpenBind,
 };
 
@@ -223,7 +229,8 @@ pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
             };
         };
     }
-    return .{ .lower = lower, .binds = binds };
+    const us: ?Unsealed = if (store.unsealedLayer(arena, sdir, m, lower)) |u| .{ .image = u.image, .why = u.why } else null;
+    return .{ .lower = lower, .binds = binds, .unsealed = us };
 }
 
 fn isDefaultHostPath(p: []const u8) bool {

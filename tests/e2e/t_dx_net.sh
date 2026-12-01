@@ -10,11 +10,14 @@
 #   d1  network db      forward = ["127.0.0.2:5432"], outbound none
 #   p1, p2 (root)       network proj, project = true, expose = [8000]
 #   o1  (other owner)   network proj: must not reach p1/p2
-#   u1  network unix    unix_sockets = true
+#   u1  network unix    unix_sockets = true, image minimal (sealed; uprobe helper)
+#   u2  network unix    image host: refused (binds live host dirs)
+#   a1  network db      no program: a namespace anchor per exec (idles out)
 #   c1  network closed  mode = "deny"
 set -uo pipefail
 
-PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/bin/pelican}"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
 [[ -x "$PELICAN" ]] || { echo "t_dx_net: no binary at $PELICAN" >&2; exit 2; }
 if [[ $(id -u) -ne 0 ]]; then echo "1..0 # skip: needs root (full rung, a second owner)"; exit 0; fi
 command -v python3 >/dev/null || { echo "1..0 # skip: no python3"; exit 0; }
@@ -137,6 +140,9 @@ ports = []
 outbound = "none"
 owners = [0]
 
+[profiles.minep]
+network = "mine"
+
 [network]
 max_relay_handshakes = 2
 EOF
@@ -166,11 +172,22 @@ while True:
 P spawn d1 --image host --network db -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn d1 (network db)" || { notok "spawn d1"; diag "$(tail -n 5 "$logf")"; }
 P spawn p1 --image host --network proj -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn p1 (network proj)" || notok "spawn p1"
 P spawn p2 --image host --network proj -- /usr/bin/env WHO=p2 python3 -c "$srv" >/dev/null 2>&1 && ok "spawn p2 (network proj, serves :8000)" || notok "spawn p2"
-P spawn u1 --image host --network unix -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn u1 (network unix)" || notok "spawn u1"
+# unix_sockets needs a sealed image: minimal (busybox) plus a static probe.
+P image list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx minimal || P image create minimal >/dev/null 2>&1 || notok "image create minimal"
+(cd "$work" && cp "$repo/tests/e2e/dx_net_uprobe.zig" uprobe.zig && zig build-exe -j1 -target x86_64-linux-musl -OReleaseSmall uprobe.zig >uprobe.log 2>&1) || { notok "uprobe helper build: $(tail -n 3 "$work/uprobe.log")"; }
+out="$(P spawn u1 --image minimal --network unix -- /bin/sh -c "$idle" 2>&1)" && ok "spawn u1 (network unix, sealed image minimal)" || { notok "spawn u1: $out"; diag "$(tail -n 5 "$logf")"; }
+out="$(P spawn u2 --image host --network unix -- /bin/sh -c "$idle" 2>&1)"
+[[ $? -ne 0 && "$out" == *"sealed images"* && "$out" == *"bind source /"* ]] && ok "unix_sockets on the host image (live host binds) is refused, naming the path" || notok "u2 on host image: $out"
 P spawn c1 --image host --network closed -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn c1 (network closed = deny)" || notok "spawn c1"
 P spawn n1 --image host --network noports -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn n1 (network noports: ports = [])" || notok "spawn n1"
 P spawn m1 --image host --network mine -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn m1 (network mine, owner root on its owners list)" || notok "spawn m1"
 P spawn z1 --image host --network default -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn z1 --network default (no [networks.default] table needed)" || notok "spawn --network default"
+P spawn a1 --image host --network db >/dev/null 2>&1 && ok "spawn a1 (network db, no program: anchor per exec)" || notok "spawn a1"
+# The profile's network is owner-restricted: checked on the network resolved.
+out="$(OP spawn q1 --image host --profile minep -- sleep 1 2>&1)"
+[[ $? -ne 0 && "$out" == *"owners"* ]] && ok "profile network with owners: another uid is refused" || notok "profile network owners: $out"
+out="$(OP spawn q2 --image host --profile minep --network default -- /bin/sh -c "$idle" 2>&1)" && ok "explicit --network default overrides the profile's network" || notok "q2: $out"
+[[ "$(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>/dev/null)" == default ]] && ok "explicit default is recorded as 'default' (never falls back to the profile's)" || notok "q2 record: $(cat "$PELICAN_DATA_DIR/instances/q2/network" 2>&1)"
 out="$(OP spawn o1 --image host --network proj -- /usr/bin/env WHO=o1 python3 -c "$srv" 2>&1)" && ok "other owner spawns o1 on network proj" || { notok "spawn o1"; diag "$out"; }
 sleep 1
 
@@ -236,7 +253,22 @@ P port list 2>&1 | grep -q 'p1:8000' && ok "port list shows the forwards" || not
 OP port list 2>&1 | grep -q 'p1:8000' && notok "other owner sees root's forwards" || ok "port list hides other owners' forwards"
 P port close p2 8000 >/dev/null 2>&1 && ! P port list 2>&1 | grep -q 'p2:8000' && ok "port close removes it" || notok "port close"
 
-# 6. unix sockets: allowed in u1 (full rung), denied in d1
+# 6. unix sockets: allowed in u1 (full rung, sealed image), denied in d1
+uws="$PELICAN_DATA_DIR/instances/u1/workspace"
+cp "$work/uprobe" "$uws/uprobe.tmp" 2>/dev/null && chmod 755 "$uws/uprobe.tmp" && mv "$uws/uprobe.tmp" "$uws/uprobe"
+r="$(P exec u1 -- /workspace/uprobe 2>&1)"
+[[ "$r" == UNIXOK ]] && ok "unix_sockets: server and client inside u1 (full rung, sealed image)" || notok "unix in u1: $r"
+# A socket planted in the image store after the build stays outside (the
+# layer's tmp is under the launch's own tmpfs; other dirs are not writable).
+late="$PELICAN_DATA_DIR/images/minimal/layer/tmp/late.sock"
+if [[ -d "${late%/*}" ]]; then
+  python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(5)' "$late" "$mark" 2>/dev/null &
+  lpid=$!
+  sleep 0.3
+  r="$(P exec u1 -- /workspace/uprobe /tmp/late.sock 2>&1)"
+  [[ "$r" == fail:* ]] && ok "a socket planted in the layer's tmp after the build is not reachable inside ($r)" || notok "late socket: $r"
+  kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null; rm -f "$late"
+fi
 ucode='import socket,os,threading
 p="/tmp/u.sock"
 try: os.unlink(p)
@@ -246,12 +278,23 @@ def srv():
     c,_=s.accept(); c.sendall(b"UNIXOK"); c.close()
 threading.Thread(target=srv).start()
 c=socket.socket(socket.AF_UNIX); c.connect(p); print(c.recv(16).decode())'
-r="$(P exec u1 -- python3 -c "$ucode" 2>&1)"
-[[ "$r" == UNIXOK ]] && ok "unix_sockets: server and client inside u1 (full rung)" || notok "unix in u1: $r"
 r="$(P exec d1 -- python3 -c 'import socket
 try: socket.socket(socket.AF_UNIX); print("allowed")
 except OSError as e: print("denied")' 2>&1)"
 [[ "$r" == denied ]] && ok "unix sockets stay denied where the network does not ask for them" || notok "unix in d1: $r"
+
+# 6b. anchor: a1 has no program; a named process starts its namespace
+# anchor (execs join it), which idles out once nothing runs. The forward
+# must follow into the NEW anchor's netns.
+out="$(P proc start a1 hold1 -- sleep 3 2>&1)" || { notok "proc start a1 hold1: $out"; diag "$(tail -n 5 "$logf")"; }
+r="$(P exec a1 -- python3 -c "$pyc" 127.78.0.1 5432 2>&1)"
+[[ "$r" == PGOK ]] && ok "anchor 1: a1 reaches the forward" || notok "anchor 1 forward: $r"
+for _ in $(seq 80); do grep -q "instance a1: namespace anchor stopped" "$logf" && break; sleep 0.1; done
+grep -q "instance a1: namespace anchor stopped" "$logf" && ok "a1's anchor idled out" || notok "a1 anchor did not stop"
+out="$(P proc start a1 hold2 -- sleep 3 2>&1)" || { notok "proc start a1 hold2: $out"; diag "$(tail -n 5 "$logf")"; }
+r="$(P exec a1 -- python3 -c "$pyc" 127.78.0.1 5432 2>&1)"
+[[ "$r" == PGOK ]] && ok "anchor 2: the forward works in the new anchor's netns" || { notok "anchor 2 forward: $r"; diag "$(grep 'a1' "$logf" | tail -n 6)"; }
+[[ "$(grep -c 'instance a1: namespace anchor started' "$logf")" -ge 2 ]] && ok "a second anchor was started" || notok "anchor count: $(grep -c 'instance a1: namespace anchor started' "$logf")"
 
 # 7. deny mode: no egress at all
 r="$(P exec c1 -- python3 -c "$pyc" 127.0.0.2 5432 2>&1) $(P exec c1 -- python3 -c "$pyc" 127.0.0.1 3128 2>&1) $(P exec c1 -- /bin/sh -c 'echo ${HTTPS_PROXY:-none}' 2>&1)"

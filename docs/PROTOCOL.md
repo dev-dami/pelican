@@ -979,8 +979,12 @@ instance (default: its profile's `network`, else `[instance.network]`, else
 the legacy `[security] network`; `"default"` names that default policy
 explicitly). Unknown names, a network whose `owners` list does not hold the
 caller's uid, or a network with `unix_sockets = true` on a host whose rung is
-not `full`, are refused (`bad_params`). The name is recorded in
-`instances/<id>/network`.
+not `full`, are refused (`bad_params`). The owners check runs on the
+network actually resolved (the spawn's or the profile's). The name is
+recorded in `instances/<id>/network` (the default policy as `default`, so a
+launch never falls back to the profile's network). With `unix_sockets =
+true` the launch needs a sealed image (see INSTALL: Networks); else the
+spawn or launch fails naming the host bind path or the unsealed layer.
 
 | Method | Params | Who |
 | --- | --- | --- |
@@ -994,10 +998,13 @@ The daemon listens on `[instance.ports] bind` (token, default 127.0.0.1) or
 connection must send the 64-hex-character token and `\n` first, else it is
 answered `pelican: wrong token` and closed (within
 `[network] relay_handshake_timeout_ms`, default 3 s, from a separate pool of
-`max_relay_handshakes` unauthenticated connections; past it:
+`max_relay_handshakes` unauthenticated connections, at most 8 of them per
+forward; past it:
 `pelican: too many unauthenticated connections; retry`). `private`: only
 connections whose loopback peer socket belongs to the instance owner's uid
-are relayed (exactly one matching ESTABLISHED socket, IPv4 or v4-mapped IPv6).
+are relayed (exactly one matching ESTABLISHED socket, IPv4 or v4-mapped IPv6;
+an unreadable tcp or tcp6 table, a read error, the row cap or the handshake
+timeout refuses).
 An authenticated connection past `max_relay_connections` or the owner's
 `max_relay_connections_per_owner` gets `pelican: relay connection limit
 reached ...`. A token forward on a non-loopback `bind` is refused

@@ -2770,12 +2770,20 @@ pub const Modules = struct {
                 @memcpy(all[l.binds.len..][0..x.binds.len], x.binds);
                 if (hb) |h| all[all.len - 1] = h.bind;
                 spec.rootfs.binds = all;
-                // dx-net: with AF_UNIX allowed, no bind source but the
-                // instance's own dirs may hold a socket (bounded scan).
-                if (spec.allow_unix) if (net_mod.unixBindRefusal(a, all, dir)) |why| {
-                    self.setLaunchDiag("instance {s}: {s}", .{ name, why });
-                    return error.UnixSocketInBind;
-                };
+                // dx-net: with AF_UNIX allowed, only sealed image layers
+                // (socket-free at publish, root/daemon-owned, not
+                // writable by others) and the instance's own dirs; no
+                // live tree is scanned here.
+                if (spec.allow_unix) {
+                    if (net_mod.unixBindRefusal(a, all, dir)) |why| {
+                        self.setLaunchDiag("instance {s}: {s}", .{ name, why });
+                        return error.UnixSocketInBind;
+                    }
+                    if (l.unsealed) |u| {
+                        self.setLaunchDiag("instance {s}: {s}", .{ name, net_mod.unsealedMessage(a, image, u.image, u.why) });
+                        return error.UnsealedImage;
+                    }
+                }
                 // Root: the instance root is the sandbox user on the host
                 // (uid_map 0 -> sandbox), never host uid 0; it owns what
                 // it writes. No sandbox user: refused, not run as root.
@@ -3144,6 +3152,10 @@ pub const Modules = struct {
         if (!self.killChildNs(p.child, name, p.pidns_ino)) return;
         self.dropPidRecord(name);
         const kv = self.procs.fetchRemove(name).?;
+        // dx-net: its forwards, project links and port-forward listeners
+        // dial into the namespace that just went; the next anchor starts
+        // them again in its own.
+        net_mod.onStop(self, name);
         kv.value.free(self.gpa);
         _ = self.anchor_idle_since.remove(name);
         if (self.groupFor(name)) |g| cgroup.removeLeaf(g.fd, cgroup.anchor_leaf);

@@ -725,7 +725,8 @@ else its profile's `network`, else `[instance.network]` (same keys), else the
 v0.2 `[security] network` / `egress_allow` (`allow` = mode `isolated` with
 outbound `public`, or `allowlist` with the list; any CONNECT port). The name
 `default` (spawn `--network default` or a profile's `network = "default"`)
-always means that default policy and needs no table; `[networks.default]` is
+always means that default policy and needs no table (it is recorded as
+`default`, so it never falls back to the profile's network); `[networks.default]` is
 refused as a reserved name.
 
 ```toml
@@ -765,14 +766,24 @@ owners = [1000, 1001]        # uids that may pick it at spawn (default: anyone a
   launch only, and only on the full rung (own mount and net namespace: pathname
   sockets resolve inside the rootfs, abstract ones are per netns). On light
   or limits_only the spawn is refused with a message, never silently relaxed.
-  A pathname socket bound in from the host would still be reachable (connect()
-  on a socket inode crosses namespaces), so with `unix_sockets = true` every
-  bind source except the instance's own workspace and home (image `bind:`
-  dirs, the host system dirs, agent binaries) is walked at each launch,
-  bounded (200 000 entries, 32 levels); a socket, fifo or device node, or a
-  tree too big to check, refuses the launch and names the path. **Do not bind
-  host socket directories (`/run`, `/var/run`, `/tmp`, a docker or ssh-agent
-  socket dir) into an image used with `unix_sockets`.**
+  A pathname socket reachable through a bind would still connect out
+  (connect() on a socket inode crosses namespaces), and a live tree cannot be
+  checked for that (a socket can appear right after a scan; host changes show
+  through read-only binds). So **`unix_sockets = true` needs sealed images**:
+  the launch binds only the instance's own dirs (workspace, agent home, hosts
+  file) and image layers from the daemon's store that are sealed. An image
+  is sealed when its build recorded `socket_free` in its manifest (the layer
+  was scanned once, at `image create`: no socket, fifo or device node, no
+  group/other-writable dir apart from the top-level `tmp` and `workspace`,
+  which every launch covers with a tmpfs and the instance's own dir) and it
+  binds no host dir; at launch every layer's manifest must carry it, and the
+  pinned layer dir, its image dir and the store dir must be owned by root or
+  the daemon's user and not writable by anyone else. `minimal`, `agent` and
+  images extended from them are sealed; the `host` image (live host dirs),
+  any `bind:` image, operator host binds and agent binaries bound from the
+  host are not: the launch is refused with a message naming the path or the
+  image. Images built before this release lack the record: rebuild them
+  (`pelican image rm <name> && pelican image create <name>`).
 - **deny**: no proxy, no forwards, no links.
 - Bandwidth: `host.network_bandwidth` caps the proxy and, separately, all of
   an instance's relays together (per direction).
@@ -780,9 +791,13 @@ owners = [1000, 1001]        # uids that may pick it at spawn (default: anyone a
   `max_relay_connections` (512, all relayed connections) with
   `max_relay_connections_per_owner` (128) for one owner's relays. A client of
   a token or private port forward first holds a slot of a separate small
-  pre-auth pool, `max_relay_handshakes` (64), for at most
-  `relay_handshake_timeout_ms` (3000); only once authenticated does it count
-  against the quotas above, so unauthenticated clients cannot exhaust them.
+  pre-auth pool, `max_relay_handshakes` (64; one forward takes at most 8 of
+  them, so one forward's silent clients cannot starve the others), for at most
+  `relay_handshake_timeout_ms` (3000, the private forward's peer lookup
+  included); only once authenticated does it count against the quotas above,
+  so unauthenticated clients cannot exhaust them. Per-owner counts free their
+  slot when an owner's last connection ends; with 256 owners holding live
+  connections at once, a new owner's connection is refused.
   `relay_idle_timeout_s` (300) closes relayed connections without traffic.
   Every connection into an instance's namespace forks a short-lived setns
   helper; `relay_dials_per_second` (20, per target instance; 200 daemon-wide)
@@ -805,7 +820,10 @@ A private forward listens on 127.0.0.1 and relays only connections whose peer
 socket belongs to the instance owner: per connection, the daemon finds its
 own accepted socket by inode in `/proc/net/tcp` and exactly one ESTABLISHED
 peer row mirroring it in `/proc/net/tcp` or `/proc/net/tcp6` (an IPv6 client
-on `::ffff:127.0.0.1`); none or several: refused. Only the owner or an
+on `::ffff:127.0.0.1`); none or several: refused. Any doubt refuses too:
+either table unreadable (a host booted with `ipv6.disable=1` has no tcp6, so
+private forwards are refused there: use a token forward), a read error, an
+over-long line, more than 1 000 000 rows, or the handshake timeout. Only the owner or an
 admin opens or closes one; `[instance.ports] max` (8) per instance. Forwards
 live while the daemon runs (not across a restart) and need a running program
 or, for an agent instance, its namespace anchor (turns join the anchor's

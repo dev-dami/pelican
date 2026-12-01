@@ -219,9 +219,9 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # allow = ["github.com", "*.npmjs.org"]
 # ports = [443, 80]          # CONNECT destination ports (default [443]; [] = none)
 # forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
-# unix_sockets = false       # AF_UNIX inside (full rung only; else refused). Never
-#                            # bind host socket dirs (/run, /var/run, /tmp): a launch
-#                            # with sockets in a bind source is refused
+# unix_sockets = false       # AF_UNIX inside (full rung only; else refused). Needs
+#                            # sealed images (minimal/agent, no host binds): the host
+#                            # image and host bind sources are refused
 # project = false            # same-owner members reach each other by name
 # expose = [8000]            # ports members offer their project peers
 # owners = [1000]            # uids allowed to pick it at spawn (default: anyone
