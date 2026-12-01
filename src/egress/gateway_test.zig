@@ -737,13 +737,79 @@ test "gateway: under a budget an OpenAI body's max_output_tokens is capped, or i
     r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\"}", &buf);
     try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
     try waitSettled(g, 1);
-    // Returned when the request ends (just after it settles).
+    try waitBuffered0();
+    // The buffer and its claim are released once the body is upstream,
+    // while the response is still streaming (codex r183).
+    mock.auto_go.store(false, .release);
+    {
+        const fd = try connectLoop(gl.port);
+        defer proxy.closeFd(fd);
+        var rb: [512]u8 = undefined;
+        const req = try std.fmt.bufPrint(&rb, "POST {s} HTTP/1.1\r\n{s}\r\nContent-Length: 13\r\n\r\n{{\"model\":\"m\"}}", .{ path, auth });
+        _ = linux.write(fd, req.ptr, req.len);
+        const n = readUntil(fd, &buf, 0, "message_start", 3000);
+        try testing.expect(std.mem.indexOf(u8, buf[0..n], "message_start") != null);
+        try waitBuffered0(); // the mock holds the rest of the response
+        try testing.expect(std.mem.indexOf(u8, buf[0..n], "message_delta") == null);
+        mock.go_on.store(true, .release);
+        _ = readUntil(fd, &buf, n, "\r\n0\r\n\r\n", 3000);
+    }
+    mock.auto_go.store(true, .release);
+    try waitSettled(g, 1);
+}
+
+fn waitBuffered0() !void {
     var w: u32 = 0;
     while (gw.global_buffered.load(.acquire) != 0) : (w += 10) {
         if (w > 3000) return error.TestTimeout;
         const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
         _ = linux.nanosleep(&ts, null);
     }
+}
+
+test "gateway: a buffered body that trickles in past its total deadline gets 408 and frees its claim" {
+    const ml = try gw.listenHostLoopback();
+    var mock: Mock = .{ .lfd = ml.fd, .port = ml.port, .until = "}" };
+    defer proxy.closeFd(ml.fd);
+    mock.auto_go.store(true, .release);
+    mock.thread = try std.Thread.spawn(.{}, Mock.run, .{&mock});
+    defer {
+        mock.quit.store(true, .release);
+        mock.go_on.store(true, .release);
+        mock.thread.?.join();
+    }
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{ml.port});
+    const token = try gw.mint();
+    const gl = try gw.listenHostLoopback();
+    const g = try gw.Gateway.startOn(testing.allocator, gl.fd, .{
+        .token = token,
+        .openai = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-oai-REAL-test-key", .style = .bearer },
+        .max_tokens_per_day = 1000,
+        .body_read_floor_ms = 400,
+    });
+    defer g.stop();
+    const fd = try connectLoop(gl.port);
+    defer proxy.closeFd(fd);
+    var rb: [512]u8 = undefined;
+    const req = try std.fmt.bufPrint(&rb, "POST /openai/v1/responses HTTP/1.1\r\nAuthorization: Bearer {s}\r\nContent-Length: 100\r\n\r\n{{\"model\"", .{&token});
+    _ = linux.write(fd, req.ptr, req.len);
+    // One byte every 100 ms: never idle long enough for the idle timeout.
+    const t0 = proxy.monoNs();
+    var buf: [2048]u8 = undefined;
+    var n: usize = 0;
+    var i: u32 = 0;
+    while (i < 30) : (i += 1) {
+        n = readUntil(fd, &buf, n, "\r\n\r\n", 100);
+        if (n > 0) break;
+        _ = linux.write(fd, " ", 1);
+    }
+    n = readUntil(fd, &buf, n, "}}", 1000);
+    try testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 408 "));
+    try testing.expect(proxy.monoNs() - t0 < 2500 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 0), mock.requests.load(.acquire));
+    try waitBuffered0();
+    try testing.expectEqual(@as(u64, 0), g.reserved);
 }
 
 test "gateway: under a budget an Anthropic body's max_tokens is capped in place (Content-Length kept, not buffered)" {

@@ -774,6 +774,14 @@ pub const CapField = struct {
             if (s.stopped) return;
             const c = bytes[i];
             if (s.in_tail) {
+                if (s.tail_len == s.tail.len and isWs(s.tail[1..s.tail_len])) {
+                    // Only whitespace after the closing brace so far: it
+                    // goes out now, ahead of the held brace (where the
+                    // member will be inserted; still the same JSON), so
+                    // any amount of trailing whitespace keeps the insert.
+                    sink.emit(s.tail[1..s.tail_len]);
+                    s.tail_len = 1;
+                }
                 if (s.tail_len == s.tail.len) {
                     // More after the closing brace than whitespace: forward
                     // as is, insert nothing.
@@ -935,6 +943,11 @@ pub const CapField = struct {
     }
 };
 
+fn isWs(b: []const u8) bool {
+    for (b) |c| if (!(c == ' ' or c == '\t' or c == '\r' or c == '\n')) return false;
+    return true;
+}
+
 /// A CapField sink that only learns the field's value (nothing emitted).
 pub const ProbeSink = struct {
     value: ?u64 = null,
@@ -1062,6 +1075,12 @@ test "CapField: OpenAI max_output_tokens rewritten in place, or inserted when ab
     const e = try capRun("max_output_tokens", "{\"max_output_tokens\":1500.0}", .{ .cap = 7 }, true);
     defer t.allocator.free(e);
     try t.expectEqualStrings("{\"max_output_tokens\":1500.0}", e);
+    // Any amount of trailing whitespace keeps the insert (codex r183): the
+    // whitespace past the held brace goes out ahead of it.
+    const ws = " \n" ** 50;
+    const f = try capRun("max_output_tokens", "{\"model\":\"gpt\"}" ++ ws, .{ .cap = 7 }, true);
+    defer t.allocator.free(f);
+    try t.expectEqualStrings("{\"model\":\"gpt\"" ++ ws[0..63] ++ ",\"max_output_tokens\":7}" ++ ws[63..], f);
 }
 
 test "capInPlace: same result as a streamed CapField, in the body's own buffer" {
@@ -1078,6 +1097,7 @@ test "capInPlace: same result as a streamed CapField, in the body's own buffer" 
         .{ .f = "max_output_tokens", .body = "{}", .c = .{ .cap = 7 }, .ins = true },
         .{ .f = "max_tokens", .body = "{\"max_tokens\": 64000,\"stream\":true}", .c = .{ .cap = 900 }, .ins = false },
         .{ .f = "max_output_tokens", .body = "{\"model\":\"gpt\"}", .c = .keep, .ins = true },
+        .{ .f = "max_output_tokens", .body = "{\"model\":\"gpt\"}" ++ " \n" ** 50, .c = .{ .cap = 7 }, .ins = true },
     };
     for (cases) |cs| {
         const want = try capRun(cs.f, cs.body, cs.c, cs.ins);
@@ -1259,6 +1279,8 @@ pub const Options = struct {
     /// body bytes at once; a request past it gets 503 with Retry-After,
     /// nothing reserved.
     max_buffered_total: u64 = default_max_buffered_total,
+    /// A buffered body must arrive whole within this, plus 1 s per MiB.
+    body_read_floor_ms: u32 = 30_000,
     /// For the CA bundle lock (TLS upstreams).
     io: ?std.Io = null,
 };
@@ -1892,8 +1914,10 @@ pub const Gateway = struct {
             .length => |l| l,
             else => 0,
         } else 0;
-        if (buffered_len > g.opts.max_request_body)
-            return g.refuseFmt(cfd, .payload_too_large, is_oai, "request body of {d} bytes is over the gateway's limit of {d} ([agents.gateway] max_request_body)", .{ buffered_len, g.opts.max_request_body });
+        // Never more than the daemon-wide cap can hold (else 503 forever).
+        const body_max = @min(g.opts.max_request_body, g.opts.max_buffered_total -| cap_slack);
+        if (buffered_len > body_max)
+            return g.refuseFmt(cfd, .payload_too_large, is_oai, "request body of {d} bytes is over the gateway's limit of {d} ([agents.gateway] max_request_body)", .{ buffered_len, body_max });
         // Daemon-wide: all gateways together buffer at most
         // max_buffered_total bytes; claimed before anything is reserved.
         var held: BufferedBytes = .{ .counter = &global_buffered, .cap = g.opts.max_buffered_total };
@@ -1995,6 +2019,13 @@ pub const Gateway = struct {
         up_w.flush() catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         if (use_tls) c.fdio.writer.flush() catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         acct.sent = true;
+        // The body is upstream: its buffer and claim go now, not when the
+        // (possibly long, streamed) response ends.
+        if (body_buf.len > 0) {
+            g.gpa.free(body_buf);
+            body_buf = &.{};
+        }
+        held.give();
         // 5. Response head (interim 1xx skipped).
         const head_req = std.mem.eql(u8, head.method, "HEAD");
         const rh = while (true) {
@@ -2085,8 +2116,16 @@ pub const Gateway = struct {
     fn readBody(g: *Gateway, cfd: fd_t, dst: []u8, pre: []const u8, is_oai: bool) bool {
         var got: usize = @min(pre.len, dst.len);
         @memcpy(dst[0..got], pre[0..got]);
+        // A total deadline too (the buffer and its share of the daemon-wide
+        // cap are held meanwhile): body_read_floor_ms, plus 1 s per MiB.
+        const deadline = proxy.monoNs() + (@as(u64, g.opts.body_read_floor_ms) + (dst.len >> 20) * 1000) * std.time.ns_per_ms;
         while (got < dst.len) {
-            switch (proxy.waitIo(cfd, linux.POLL.IN, g.stop_fd, g.opts.idle_timeout_ms)) {
+            const now = proxy.monoNs();
+            if (now >= deadline) {
+                g.refuse(cfd, .request_timeout, "request body not complete in time", is_oai);
+                return false;
+            }
+            switch (proxy.waitIo(cfd, linux.POLL.IN, g.stop_fd, @min(g.opts.idle_timeout_ms, proxy.msUntil(now, deadline)))) {
                 .ready => {},
                 .timeout => {
                     g.refuse(cfd, .request_timeout, "request body not complete in time", is_oai);

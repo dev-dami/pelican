@@ -230,8 +230,8 @@ test "keys requested by other modules: defaults, parse, validation, dump" {
     _ = try f.ok("[agents.gateway]\nextra_paths = [\"POST /anthropic/v1/messages/batches\", \"GET /openai/v1/files\"]\n");
     try t.expectEqual(@as(u64, 8 << 20), (try f.ok("")).agents.@"gateway.max_request_body");
     try t.expectEqual(@as(u64, 32 << 20), (try f.ok("[agents.gateway]\nmax_request_body = \"32MiB\"\n")).agents.@"gateway.max_request_body");
-    try f.bad("[agents.gateway]\nmax_request_body = \"1KiB\"\n", 2, "between 64KiB and 64MiB");
-    try f.bad("[agents.gateway]\nmax_request_body = \"65MiB\"\n", 2, "between 64KiB and 64MiB");
+    try f.bad("[agents.gateway]\nmax_request_body = \"1KiB\"\n", 2, "between 64KiB and 32MiB");
+    try f.bad("[agents.gateway]\nmax_request_body = \"33MiB\"\n", 2, "between 64KiB and 32MiB");
     try t.expectEqualStrings("100000:65536", (try f.ok("[security]\nuid_range = \"100000:65536\"\n")).security.uid_range);
     try f.bad("[security]\nsandbox_user = \"Root!\"\n", 2, "sandbox_user");
     try f.bad("[security]\nsocket_group = \"\"\n", 2, "leave the key out");
