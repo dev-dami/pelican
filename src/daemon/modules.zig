@@ -1087,7 +1087,7 @@ pub const Modules = struct {
             .argv = ls.argv,
             .env = ls.env,
             .workspace = ws,
-            .cwd = try iso_backend.ext.hostCwd(a, ws, ls.cwd),
+            .cwd = ls.cwd,
             .cgroup_fd = fd,
             .drop = if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null,
             .filter = filter,

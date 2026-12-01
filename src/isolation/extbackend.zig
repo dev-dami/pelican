@@ -192,7 +192,7 @@ pub fn launch(arena: std.mem.Allocator, h: *const Helper, l: Launch) Error!Child
         .argv = l.argv,
         .env = l.env,
         .workspace = l.workspace,
-        .cwd = if (l.cwd.len > 0) l.cwd else l.workspace,
+        .cwd = l.cwd,
         .cgroup_fd = l.cgroup_fd,
         .drop = l.drop,
         .filter = l.filter,
@@ -240,7 +240,7 @@ pub fn join(arena: std.mem.Allocator, target: Child, x: Exec) Error!Child {
         .argv = x.argv,
         .env = x.env,
         .workspace = ws,
-        .cwd = hostCwd(arena, ws, x.cwd) catch return error.OutOfMemory,
+        .cwd = x.cwd,
         .cgroup_fd = x.cgroup_fd orelse e.cgroup_fd,
         .drop = if (e.drop) |d| .{ .uid = d.uid, .gid = d.gid } else null,
         .filter = e.filter,
@@ -265,14 +265,22 @@ pub fn release(c: Child) void {
     if (c.stderr) |fd| sys.close(fd);
 }
 
-/// "/workspace/x" (the sandbox view the daemon's exec paths use) onto the
-/// host workspace; an absolute host path under it as is; anything else is
-/// the workspace itself.
-pub fn hostCwd(arena: std.mem.Allocator, ws: []const u8, cwd: []const u8) ![]const u8 {
-    if (std.mem.eql(u8, cwd, "/workspace") or cwd.len == 0) return ws;
-    if (std.mem.startsWith(u8, cwd, "/workspace/")) return std.fs.path.join(arena, &.{ ws, cwd["/workspace/".len..] });
-    if (std.mem.startsWith(u8, cwd, ws) and (cwd.len == ws.len or cwd[ws.len] == '/')) return cwd;
-    return ws;
+/// The cwd below the workspace, relative ("" = the workspace itself):
+/// "/workspace/x" (the sandbox view the daemon's exec paths use) or an
+/// absolute host path under `ws`; anything else is the workspace. A ".."
+/// component is refused. The helper enters `ws` before its uid drop (the
+/// data dir above it is the daemon's alone) and this part after it, as the
+/// sandbox ids, so a symlink in the workspace cannot lead out of it.
+pub fn relCwd(ws: []const u8, cwd: []const u8) error{InvalidSpec}![]const u8 {
+    var rel: []const u8 = "";
+    if (std.mem.startsWith(u8, cwd, "/workspace/")) {
+        rel = cwd["/workspace/".len..];
+    } else if (ws.len > 0 and std.mem.startsWith(u8, cwd, ws) and cwd.len > ws.len and cwd[ws.len] == '/') {
+        rel = cwd[ws.len + 1 ..];
+    }
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    while (it.next()) |c| if (std.mem.eql(u8, c, "..")) return error.InvalidSpec;
+    return std.mem.trim(u8, rel, "/");
 }
 
 // ------------------------------------------------------------ probe
@@ -313,7 +321,7 @@ pub fn probe(arena: std.mem.Allocator, h: *const Helper, drop: ?struct { uid: u3
         .instance = "",
         .argv = &.{},
         .workspace = "/",
-        .cwd = "/",
+        .cwd = "",
         .cgroup_fd = -1,
         .drop = if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null,
         .filter = .no_sockets,
@@ -587,10 +595,13 @@ fn zlist(arena: std.mem.Allocator, items: []const []const u8) ![*:null]const ?Z 
 fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch) Error!Spawned {
     const oom = error.OutOfMemory;
     // argv: the extension command, then the workload argv.
-    const argv_s = std.mem.concat(arena, []const u8, &.{ h.argv, l.argv }) catch return oom;
+    // A privileged helper (root) gets the workload only in the request:
+    // client-chosen argv and env (LD_PRELOAD, PATH) never reach a root
+    // process's own argv or environment.
+    const argv_s = if (h.privileged) h.argv else std.mem.concat(arena, []const u8, &.{ h.argv, l.argv }) catch return oom;
     var env_l: std.ArrayList([]const u8) = .empty;
     var has_path = false;
-    for (l.env) |kv| {
+    for (if (h.privileged) &[_][]const u8{} else l.env) |kv| {
         if (std.mem.startsWith(u8, kv, "PELICAN_ISOLATION_OP=") or std.mem.startsWith(u8, kv, "PELICAN_EXT_NAME=") or std.mem.startsWith(u8, kv, "PELICAN_PROTOCOL=")) continue;
         if (std.mem.startsWith(u8, kv, "PATH=")) has_path = true;
         env_l.append(arena, kv) catch return oom;
@@ -603,7 +614,12 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch) Er
     const exe_z = arena.dupeZ(u8, h.exe) catch return oom;
     const argv = zlist(arena, argv_s) catch return oom;
     const envp = zlist(arena, env_l.items) catch return oom;
-    const cwd_z = arena.dupeZ(u8, l.cwd) catch return oom;
+    const rel = relCwd(l.workspace, l.cwd) catch {
+        diagSet(l.diag, "isolation ({s}): cwd '{s}' leaves the workspace (\"..\"); refused", .{ h.label, l.cwd });
+        return error.InvalidSpec;
+    };
+    const ws_z = arena.dupeZ(u8, l.workspace) catch return oom;
+    const rel_z: ?Z = if (rel.len > 0) arena.dupeZ(u8, rel) catch return oom else null;
 
     // Stdio: child fds and parent ends.
     var child_io: [3]fd_t = .{ -1, -1, -1 };
@@ -707,7 +723,7 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch) Er
         }
         // Before the uid drop: the data dir above the workspace is the
         // daemon's alone (0700); the workspace itself is the sandbox ids'.
-        const cd = linux.chdir(cwd_z);
+        const cd = linux.chdir(ws_z);
         if (linux.errno(cd) != .SUCCESS) childFail(4, "chdir", cd);
         if (drop) |d| if (linux.geteuid() == 0) {
             const none = [_]linux.gid_t{};
@@ -718,6 +734,10 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch) Er
             const ui = linux.setresuid(d.uid, d.uid, d.uid);
             if (linux.errno(ui) != .SUCCESS) childFail(4, "setuid", ui);
         };
+        if (rel_z) |rz| {
+            const cr = linux.chdir(rz);
+            if (linux.errno(cr) != .SUCCESS) childFail(4, "chdir", cr);
+        }
         const nn = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
         if (linux.errno(nn) != .SUCCESS) childFail(4, "no_new_privs", nn);
         const sc = seccomp.install(filter);
@@ -747,15 +767,15 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch) Er
     return sp;
 }
 
-test "hostCwd maps the sandbox view onto the workspace" {
-    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ab.deinit();
-    const a = ab.allocator();
-    try std.testing.expectEqualStrings("/d/ws", try hostCwd(a, "/d/ws", "/workspace"));
-    try std.testing.expectEqualStrings("/d/ws/sub", try hostCwd(a, "/d/ws", "/workspace/sub"));
-    try std.testing.expectEqualStrings("/d/ws/x", try hostCwd(a, "/d/ws", "/d/ws/x"));
-    try std.testing.expectEqualStrings("/d/ws", try hostCwd(a, "/d/ws", "/etc"));
-    try std.testing.expectEqualStrings("/d/ws", try hostCwd(a, "/d/ws", "/d/wsx"));
+test "relCwd: below the workspace only, never through .." {
+    try std.testing.expectEqualStrings("", try relCwd("/d/ws", "/workspace"));
+    try std.testing.expectEqualStrings("", try relCwd("/d/ws", ""));
+    try std.testing.expectEqualStrings("sub/x", try relCwd("/d/ws", "/workspace/sub/x/"));
+    try std.testing.expectEqualStrings("x", try relCwd("/d/ws", "/d/ws/x"));
+    try std.testing.expectEqualStrings("", try relCwd("/d/ws", "/etc"));
+    try std.testing.expectEqualStrings("", try relCwd("/d/ws", "/d/wsx"));
+    try std.testing.expectError(error.InvalidSpec, relCwd("/d/ws", "/workspace/../../etc"));
+    try std.testing.expectError(error.InvalidSpec, relCwd("/d/ws", "/d/ws/a/../.."));
 }
 
 test "meet keeps only claims the core saw" {
