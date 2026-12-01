@@ -110,7 +110,8 @@ start_daemon() {
 check "daemon up" start_daemon || { diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; }
 out="$(P image create host 2>&1)" && ok "image create host" || { notok "image create host"; diag "$out"; }
 
-inst_procs() { local d; d="$(find "$cg" -type d -name "i-$1" 2>/dev/null | head -1)"; [[ -n $d ]] && cat "$d/cgroup.procs" 2>/dev/null; }
+# dx-env: a turn runs in the leaf <instance>/t-<session>-<seq>: read the subtree.
+inst_procs() { local d; d="$(find "$cg" -type d -name "i-$1" 2>/dev/null | head -1)"; [[ -n $d ]] && find "$d" -name cgroup.procs -exec cat {} + 2>/dev/null; }
 # dx-env: the session lives in sessions/default.json (a v0.2 agent.json
 # until the first save moves it there).
 meta_file() { local d="$PELICAN_DATA_DIR/instances/$1"; if [[ -f $d/sessions/default.json ]]; then echo "$d/sessions/default.json"; else echo "$d/agent.json"; fi; }
