@@ -2815,7 +2815,11 @@ pub const Modules = struct {
         else
             fsx.openWorkspace(self.data_fd, name, true) catch |e| return be.fromError(u64, a, "instance", "write", e);
         defer fsx.closeFd(ws);
-        const r = fsx.writeIn(a, ws, path, data, opts.append, self.writeOwner(name));
+        var r = fsx.writeIn(a, ws, path, data, opts.append, self.writeOwner(name));
+        // Under a project quota at its limit the kernel says ENOSPC/EDQUOT:
+        // that is the instance's limit, not a full disk (jf2-root2).
+        if (r == .fail and std.mem.eql(u8, r.fail.code, protocol.code.limit_reached))
+            r.fail.message = std.fmt.allocPrint(a, "write {s}: {s}", .{ path, turn_mod.diskFullWhy(self, a, name, error.NoSpaceLeft) }) catch r.fail.message;
         // Rescanned on a later tick (never inline); until then the bytes
         // count against it, so back-to-back writes cannot slip past.
         if (self.stor.entry(name)) |i| {

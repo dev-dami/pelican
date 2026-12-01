@@ -220,7 +220,8 @@ else
   [[ $kib -le 65536 ]] && ok "hard: the kernel caps the home at storage_max (${kib}KiB <= 64MiB)" || notok "hard: home ${kib}KiB past 64MiB"
   [[ $arc -eq 0 ]] && grep -q '"mode":"hard"' "$work/hx.out" && ok "hard: instance.storage_exceeded (hard)" || { notok "hard: storage_exceeded"; diag "$(cat "$work/hx.out")"; }
   out="$(head -c 8388608 /dev/zero | P write h1 more 2>&1)"; rc=$?
-  [[ $rc -ne 0 ]] && grep -qiE 'quota|no space' <<<"$out" && ok "hard: further writes refused by the kernel" || { notok "hard: further writes"; diag "rc=$rc $out"; }
+  # jf2-root2: ENOSPC under a project quota at its limit is the instance's limit, not a full disk.
+  [[ $rc -ne 0 ]] && grep -q 'instance storage limit reached' <<<"$out" && ! grep -q 'no space left on device' <<<"$out" && ok "hard: further writes refused by the kernel, named as the instance storage limit" || { notok "hard: further writes"; diag "rc=$rc $out"; }
   # Migration: a home from before (project id cleared) is re-tagged at the
   # next daemon start, and a turn's writes are capped again.
   stop_daemon

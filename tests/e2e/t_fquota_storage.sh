@@ -345,6 +345,9 @@ else
     if [[ $arc -eq 0 ]] && grep -q '"mode":"hard"' "$work/hx.out"; then ok "instance.storage_exceeded (hard)"; else notok "storage_exceeded hard"; diag "$(cat "$work/hx.out")"; fi
     st="$(P status h1 2>&1)"
     grep -Eq '^storage: (19\.[0-9]|20)(\.[0-9])?MiB / 20MiB \(hard' <<<"$st" && ok "status h1: exact usage from the kernel" || { notok "status h1 hard usage"; diag "$st"; }
+    # jf2-root2: at the project limit ENOSPC/EDQUOT is the instance's limit, not a full disk.
+    out="$(head -c 4194304 /dev/zero | P write h1 wq.bin 2>&1)"; rc=$?
+    if [[ $rc -ne 0 ]] && grep -q 'storage limit' <<<"$out" && ! grep -q 'no space left on device' <<<"$out"; then ok "a write at the project limit names the instance storage limit, not a full disk"; else notok "write at the project limit message"; diag "rc=$rc $out"; fi
     write_config 64MiB 100MiB
     P config reload >/dev/null 2>&1
     out="$(P exec h1 -- dd if=/dev/zero of=b bs=1M count=30 2>&1)"; rc=$?
