@@ -368,9 +368,11 @@ go up while it runs; `pelican_daemon_restarts_total` counts starts on this
 data dir (`<data dir>/daemon.starts`).
 
 Cost: nothing runs per tick. A `metrics` request or a scrape lists every
-instance once (the same work as `pelican list`) and builds the answer; at
-1500 instances the build is about 1 ms and the JSON about 180 KB (see the
-bench test in `src/daemon/metrics.zig`).
+instance once (the same work as `pelican list`) and builds the answer. At
+1500 instances (bench test in `src/daemon/metrics.zig`, ReleaseFast, this
+4-CPU host) building the snapshot takes about 1.6 ms, encoding its 180 KB
+JSON about 9 ms, and the per-instance Prometheus text (580 KB) about 2 ms,
+on top of the `list` itself.
 
 ### Changing settings on a running daemon
 
