@@ -1005,7 +1005,16 @@ pub const Server = struct {
                 if (self.gpa.dupe(u8, np)) |d| {
                     self.gpa.free(self.api_tokens_path);
                     self.api_tokens_path = d;
-                } else |_| self.log("api: out of memory taking the new tokens_file path; reading the old one", .{});
+                } else |_| {
+                    // Never fall back to the old file: it may hold tokens
+                    // the new configuration revoked. Fail closed.
+                    self.log("api: out of memory taking the new tokens_file path; failing closed: all API tokens dropped until a reload succeeds", .{});
+                    var old = self.api_tokens;
+                    self.api_tokens = .{};
+                    old.deinit(self.gpa);
+                    self.dropStaleApiConns(&.{}, current);
+                    return;
+                }
             }
         }
         if (self.api_tokens_path.len == 0) return;

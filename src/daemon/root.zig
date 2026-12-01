@@ -237,6 +237,11 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     // fail-closed rule as the metrics token.
     var api_fd: i32 = -1;
     var api_spec: ?config_listen.ApiListen = null;
+    // Registered before the listener cleanup below, so it runs after it.
+    defer if (api_spec) |sp| switch (sp) {
+        .unix => |path| ctx.gpa.free(path),
+        .tcp => {},
+    };
     var api_tokens: api.Tokens = .{};
     const ac = mods.cfg.api;
     if (ac.listen.len > 0) api_start: {
@@ -259,7 +264,15 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
             api_tokens = .{};
             break :api_start;
         };
-        api_spec = spec;
+        // The config arena is freed by a reload: keep our own copy of a
+        // unix path for the cleanup at exit.
+        api_spec = switch (spec) {
+            .tcp => spec,
+            .unix => |path| if (ctx.gpa.dupe(u8, path)) |own| .{ .unix = own } else |_| blk: {
+                logLine(ctx.err, "api: out of memory copying {s}; the socket file is left at exit", .{path});
+                break :blk null;
+            },
+        };
         logLine(ctx.err, "api: serving the v1 protocol over HTTP on {s} ({d} token(s) from {s})", .{ ac.listen, api_tokens.list.len, ac.tokens_file });
     }
     defer if (api_fd >= 0) {
