@@ -804,13 +804,18 @@ EOF
   inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
   rm -rf "$R"
   # PELICAN_START_WAIT bounds the whole wait (settle + health), not each part.
-  : >"$T/sd-ran"; echo "no daemon at the socket" >"$T/sd-status"; echo 1 >"$T/sd-status-rc"
-  t0=$(date +%s)
-  PELICAN_START_WAIT=4 PELICAN_START_SETTLE=1 sdinst --start || true
-  el=$(($(date +%s) - t0))
-  [[ $el -le 9 ]] || fail "systemd --start: PELICAN_START_WAIT=4 took ${el}s"
-  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
-  rm -rf "$R" "$T/sd-status-rc"
+  # Install time itself varies, so compare WAIT=1 with WAIT=4: the extra
+  # time must be about 3 s (bounded), not settle + health stacked.
+  timed_start() { # $1 = PELICAN_START_WAIT; prints elapsed seconds
+    : >"$T/sd-ran"; echo "no daemon at the socket" >"$T/sd-status"; echo 1 >"$T/sd-status-rc"
+    local t0; t0=$(date +%s)
+    PELICAN_START_WAIT=$1 PELICAN_START_SETTLE=1 sdinst --start >/dev/null 2>&1 || true
+    echo $(($(date +%s) - t0))
+    inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall >/dev/null 2>&1
+    rm -rf "$R" "$T/sd-status-rc"
+  }
+  el1=$(timed_start 1); el4=$(timed_start 4)
+  [[ $((el4 - el1)) -le 6 ]] || fail "systemd --start: PELICAN_START_WAIT=4 took ${el4}s vs ${el1}s for WAIT=1 (wait not bounded)"
   : >"$T/sd-ran"; echo "no daemon at the socket" >"$T/sd-status"; echo 1 >"$T/sd-status-rc"
   if PELICAN_START_WAIT=2 PELICAN_START_SETTLE=1 sdinst --start; then fail "systemd --start: a daemon not answering status was reported as done"; fi
   grep -q "does not answer \`pelican status\`" "$T/log" || fail "systemd --start: silent daemon not explained: $(cat "$T/log")"
