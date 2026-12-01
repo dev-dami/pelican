@@ -67,7 +67,7 @@ behaviour:
 ```
 > {"v":1,"id":1,"method":"hello","params":{"version":1,"features":["uploads","durable"],"limits":{"max_execs":64,"turn_timeout_ms":3600000,"on_disconnect":"detach"}}}
 < {"v":1,"id":1,"result":{"server":"pelican 0.3.0","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216,
-   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles"],
+   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles","lifecycle","scheduler"],
    "limits":{"max_execs":24,"max_execs_ceiling":24,"max_prompt":126976,"max_prompt_upload":8388608,"max_raw_write":16777216,
              "max_upload":4294967296,"max_uploads":8,"upload_resume_ms":600000,"turn_timeout_ms":3600000,
              "max_turn_timeout_ms":21600000,"on_disconnect":"detach","proc_ring":1048576,"max_durable_procs":32,"auto_wake":false}}}
@@ -378,6 +378,7 @@ non-empty `write` of a stopped instance fail with `limit_reached`; so do
 | `memory_max` | int | bytes; default `instance.memory_default` (or the profile's `memory_max`), must lie within `instance.memory_min`..`memory_max` (with a profile: its `memory_min`..`memory_max`, clamped to those) |
 | `cpu_weight` | int | 1..10000; overrides the profile's |
 | `profile` | string | optional (feature `profiles`, dx-profiles): a `[profiles.<name>]` of the daemon's config; default `instance.profile` ("" = none, the v0.2 `[instance]` values). Unknown: `bad_params`. A profile whose `memory_min` can never fit the governor's pool, or a `hibernate = false` profile whose floor plus the other non-evictable instances' floors exceeds the pool: `limit_reached` |
+| `lifecycle` | string | optional (feature `lifecycle`, dx-lifecycle): a `[lifecycle.<name>]` of the daemon's config or a built-in mode name (`ephemeral`, `persistent`, `reactive`, `resident`, `scheduled`, `manual`); default the profile's `lifecycle`, else `instance.lifecycle` ("" = none: persistent, v0.2 behaviour). Unknown: `bad_params`. `scheduled` without `argv`: `bad_params`. `resident` whose floor plus the other non-evictable floors exceeds the pool: `limit_reached` |
 | `argv` | string[] | optional; when given, the instance is launched and its state becomes `active` |
 | `agent` | string | optional, an adapter name: `claude`, `codex` or an `[agents.<name>]` table of the daemon's config (dx-harness); a per-turn agent instance (see `turn`); refused together with `argv`; an unknown name is `bad_params` naming the configured adapters |
 | `model` | string | with `agent`: the model passed to the CLI (default: the CLI's own) |
@@ -392,6 +393,29 @@ the instance's `profile` file before the reply and are its limits from then on:
 a daemon restart or re-adopt keeps them; `config reload` re-resolves them
 against the new config and applies what changed live (see INSTALL "Resource
 profiles"). `list` / `status` rows carry `"profile":"<name>"` (absent = none).
+
+With a lifecycle, the resolved policy (mode, idle_timeout, auto_resume,
+eviction, grace, schedule, max_lifetime, keep_workspace, spawn time) is
+recorded in the instance's `lifecycle` file before the reply; a daemon restart
+reads it back and re-arms the timers from absolute times. `list` / `status`
+rows then carry `"lifecycle":"<name>"`, `"lifecycle_mode":"<mode>"`,
+`"next_transition"` (`destroy`, `hibernate`, `wake`, `resume on request`,
+`hibernate when its run ends`, `none (resident)`, `none (manual)`, ...) and
+`"next_transition_ms"` (wall ms; absent = on an event). A turn or exec on a
+hibernated instance resumes it first when its policy's `auto_resume` holds
+(reactive by default) unless the request's `wake` says otherwise; `manual`
+(and `auto_resume = false`) refuse a turn on an evicted instance with
+`invalid_state` until `resume`. Lifecycle stops publish
+`<instance>.lifecycle.hibernated` / `<instance>.lifecycle.destroyed`; each
+schedule tick publishes `<instance>.schedule.tick`.
+
+`status` (card dx-sched, feature `"scheduler"`) carries
+`"scheduler":{"policy":"fair-share"|"priority"|"deadline"|"bin-packing"|"reserved"|"external","reservations":N,
+"external":{"status":"none"|"ok"|"timeout"|"unreachable"|"garbage"|"oversized"|"stale","active":bool,
+"accepted":N,"refused":N,"dropped_ids":N,"clamped_weights":N,"last_ms":wall_ms}}` and a details line
+`scheduler: policy <p>; external <status> (<a> accepted, <r> refused)[; fair-share decides]`.
+`metrics` (text) adds `pelican_scheduler_policy{policy}`, `pelican_scheduler_external_status{status}`
+and `pelican_scheduler_external_proposals_total{result="accepted"|"refused"}`.
 
 `agent`, `model`, `tools`, `mcp` (parsed), `hooks` (normalized) and
 `settings` are recorded in the instance's `agent.json` (daemon-owned, next
@@ -449,6 +473,7 @@ workspace. Between turns the instance runs no process.
 | `prompt_upload` | string | instead of `prompt`: a committed prompt upload (see `upload.*`), up to `limits.max_prompt_upload`; claude and codex get it on stdin, an `[agents.<name>]` adapter per its `prompt` mode (an argv adapter takes at most 124 KiB: `too_large`) |
 | `wake` | bool | optional; resume a hibernated instance first (see Auto-wake) |
 | `timeout_s` | int | optional, at most `limits.max_turn_timeout` (6 h; more is `bad_params`); default the connection's `hello.limits.turn_timeout_ms`, else `limits.turn_timeout` / `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
+| `deadline_ms` | int | optional (card dx-sched): start within this many ms of the request (at most 7 days). Only `[scheduler] policy = "deadline"` orders by it (earliest first; a turn without one counts as due 5 min after it was queued, and no deadline counts later than that, so nothing starves). Other policies ignore it |
 | `detach` | bool | optional (card a2-admit). The reply comes at once: `{"instance","detached":true,"state":"queued"\|"running","position"?}`; the turn runs on with no client (events still reach `await`s) |
 
 Admission (card a2-admit): only K turns run at once on the host
