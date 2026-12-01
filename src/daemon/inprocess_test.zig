@@ -204,7 +204,7 @@ const Fake = struct {
         _ = max;
         return be.fromError(be.ReadResult, a, "instance", "read", error.NotImplemented);
     }
-    fn write(p: *anyopaque, a: std.mem.Allocator, n: []const u8, path: []const u8, d: []const u8, ap: bool) be.Outcome(u64) {
+    fn write(p: *anyopaque, a: std.mem.Allocator, n: []const u8, path: []const u8, d: []const u8, ap: be.WriteOpts) be.Outcome(u64) {
         _ = p;
         _ = a;
         _ = n;

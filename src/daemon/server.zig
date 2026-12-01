@@ -121,7 +121,7 @@ const RawWrite = struct {
     name: []u8,
     path: []u8,
     len: usize,
-    append: bool,
+    opts: be.WriteOpts,
 };
 
 const Conn = struct {
@@ -199,6 +199,17 @@ const Exec = struct {
     out_fd: i32,
     err_fd: i32,
     pidfd: i32,
+    /// The exec's own child cgroup (ExecHandle.cg_fd, owned; -1 = none).
+    /// A storage stop writes its cgroup.kill: every process the exec
+    /// started, setsid or double-fork included, no pid involved (jf2-root2).
+    cg_fd: i32 = -1,
+    /// Fallback without a cgroup (rootless, no delegation): the leader's
+    /// pid (host pid ns, from the pidfd at start) is the exec's session id
+    /// (the isolation layer setsid()s every exec), and `pidns_ino` the pid
+    /// namespace it runs in (such an exec always has one). A process that
+    /// calls setsid() itself leaves the session and escapes this fallback.
+    pid: i32 = 0,
+    pidns_ino: u64 = 0,
     exited: bool = false,
     exit_code: i32 = -1,
     signal: i32 = 0,
@@ -862,7 +873,7 @@ pub const Server = struct {
                 var ar = std.heap.ArenaAllocator.init(self.gpa);
                 defer ar.deinit();
                 c.partial_since = 0;
-                self.finishWrite(c, ar.allocator(), raw.req_id, raw.name, raw.path, body, raw.append);
+                self.finishWrite(c, ar.allocator(), raw.req_id, raw.name, raw.path, body, raw.opts);
                 continue;
             }
             const line = c.inbuf.nextLine() catch {
@@ -1266,7 +1277,7 @@ pub const Server = struct {
             .write => {
                 const name = self.requireName(c, req) orelse return;
                 const path = protocol.getStr(p, "path") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.path is required");
-                const append = protocol.getBool(p, "append") orelse false;
+                const wopts: be.WriteOpts = .{ .append = protocol.getBool(p, "append") orelse false, .home = protocol.getBool(p, "home") orelse false };
                 if (protocol.getU64(p, "raw_len")) |n| {
                     if (n > protocol.max_raw) {
                         // Cannot skip the body safely: answer and close.
@@ -1281,7 +1292,7 @@ pub const Server = struct {
                         .name = raw_name,
                         .path = try self.gpa.dupe(u8, path),
                         .len = @intCast(n),
-                        .append = append,
+                        .opts = wopts,
                     };
                     return;
                 }
@@ -1290,7 +1301,7 @@ pub const Server = struct {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return self.sendError(c, req.id, protocol.code.bad_params, "params.data is not valid base64"),
                 };
-                self.finishWrite(c, a, req.id, name, path, data, append);
+                self.finishWrite(c, a, req.id, name, path, data, wopts);
             },
             .emit => {
                 const topic = protocol.getStr(p, "topic") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.topic is required");
@@ -1400,9 +1411,9 @@ pub const Server = struct {
 
     /// Both write forms end here (raw bodies once fully read, so a denied
     /// raw write still consumes its body), so the owner check lives here.
-    fn finishWrite(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, path: []const u8, data: []const u8, append: bool) void {
+    fn finishWrite(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, path: []const u8, data: []const u8, opts: be.WriteOpts) void {
         if (!self.requireOwner(c, id, name)) return;
-        switch (self.backend.write(a, name, path, data, append)) {
+        switch (self.backend.write(a, name, path, data, opts)) {
             .fail => |f| self.sendFail(c, id, f),
             .ok => |n| {
                 var o = Obj.init(a);
@@ -1649,10 +1660,12 @@ pub const Server = struct {
             killReapClose(h);
             return self.sendErrorOpt(c, req_id, protocol.code.internal, "out of memory; process killed");
         };
-        e.* = .{ .id = self.newId(), .conn_id = conn_id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd, .oom_fd = h.oom_fd, .oom_base = h.oom_base };
+        e.* = .{ .id = self.newId(), .conn_id = conn_id, .req_id = req_id, .out_fd = h.stdout_fd, .err_fd = h.stderr_fd, .pidfd = h.pidfd, .pid = pidOfPidfd(h.pidfd), .cg_fd = h.cg_fd, .oom_fd = h.oom_fd, .oom_base = h.oom_base };
         if (h.warning.len > 0) e.warning = self.gpa.dupe(u8, h.warning) catch &.{};
+        if (e.cg_fd < 0) e.pidns_ino = pidNsIno(e.pid);
         self.execs.append(self.gpa, e) catch {
             e.oom_fd = -1; // killReapClose closes it
+            e.cg_fd = -1;
             self.destroyExec(e);
             killReapClose(h);
             return self.sendErrorOpt(c, req_id, protocol.code.internal, "out of memory; process killed");
@@ -1662,6 +1675,7 @@ pub const Server = struct {
             _ = self.execs.pop();
             for ([_]i32{ e.out_fd, e.err_fd, e.pidfd }) |fd| if (fd >= 0) self.loop.remove(fd);
             e.oom_fd = -1; // killReapClose closes it
+            e.cg_fd = -1;
             self.destroyExec(e);
             killReapClose(h);
             return self.sendErrorOpt(c, req_id, protocol.code.internal, "cannot watch the process; killed");
@@ -2157,6 +2171,20 @@ pub const Server = struct {
                 i += 1;
                 continue;
             };
+            // Every process of the exec's session goes, not only the
+            // leader: frozen background children (`dd & ...; wait`) would
+            // otherwise hold their files open, so neither a truncate nor
+            // a host rm gave the space back (jf2-root2). A fatal signal
+            // ends a frozen task; the session id cannot be reused while
+            // any member lives.
+            if (e.cg_fd >= 0) {
+                cgroup.killGroupFd(e.cg_fd) catch |err| self.log("exec on {s}: cgroup.kill of its exec cgroup failed: {s}", .{ e.inst, @errorName(err) });
+            } else {
+                // Unscoped once the leader is reaped (its pid could be
+                // reused): only members of the exec's pid namespace.
+                const killed = killSession(e.pid, e.pidns_ino);
+                if (killed > 0) self.log("exec on {s}: killed {d} process(es) of its session", .{ e.inst, killed });
+            }
             if (e.exited) {
                 // The leader already exited on its own: its exit status
                 // stands. Hand over what its pipes hold now (frozen
@@ -2452,6 +2480,7 @@ pub const Server = struct {
         self.gpa.free(e.turn_prompt);
         e.coalesced.deinit(self.gpa);
         closeFd(e.oom_fd);
+        closeFd(e.cg_fd);
         self.gpa.free(e.warning);
         self.gpa.destroy(e);
     }
@@ -2616,6 +2645,163 @@ pub const Server = struct {
     }
 };
 
+/// The pid behind a pidfd (host pid ns), from /proc/self/fdinfo; 0 when
+/// unknown (already reaped: the kernel reports -1).
+pub fn pidOfPidfd(pidfd: i32) i32 {
+    if (pidfd < 0) return 0;
+    var pb: [64]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/self/fdinfo/{d}", .{pidfd}) catch return 0;
+    var buf: [512]u8 = undefined;
+    const text = readSmall(path, &buf) orelse return 0;
+    const at = std.mem.indexOf(u8, text, "\nPid:") orelse return 0;
+    const rest = std.mem.trimStart(u8, text[at + 5 ..], " \t");
+    const pid = std.fmt.parseInt(i32, std.mem.sliceTo(rest, '\n'), 10) catch return 0;
+    return if (pid > 0) pid else 0;
+}
+
+fn readSmall(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer closeFd(fd);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const k = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(k) != .SUCCESS or k == 0) break;
+        n += k;
+    }
+    return buf[0..n];
+}
+
+/// Session id (field 6 of /proc/<pid>/stat, in our pid ns); null = gone.
+pub fn sessionOf(pid: i32) ?i32 {
+    var pb: [48]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return null;
+    var buf: [1024]u8 = undefined;
+    const text = readSmall(path, &buf) orelse return null;
+    // comm may hold spaces and ')': fields start after the last ')'.
+    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return null;
+    var it = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
+    // state ppid pgrp session
+    var i: u32 = 0;
+    while (it.next()) |f| : (i += 1) if (i == 3) return std.fmt.parseInt(i32, f, 10) catch null;
+    return null;
+}
+
+/// Inode of the pid namespace `pid` runs in; 0 = unknown.
+pub fn pidNsIno(pid: i32) u64 {
+    var pb: [48]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/pid", .{pid}) catch return 0;
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &st)) != .SUCCESS) return 0;
+    return st.ino;
+}
+
+/// Fallback storage stop without a cgroup: SIGKILL every process whose
+/// session id is `sid` (the exec leader's pid) and, when `ns_ino` != 0,
+/// whose pid namespace is that one (bounded walk of /proc). Each pid is
+/// pinned with a pidfd BEFORE its session is checked and signalled through
+/// that pidfd, so a pid reused meanwhile is never hit. `ns_ino` == 0 kills
+/// nothing (a session id alone could name a reused, unrelated session).
+/// A member that called setsid() itself is not reached. Returns how many
+/// were signalled.
+pub fn killSession(sid: i32, ns_ino: u64) u32 {
+    if (sid <= 1 or ns_ino == 0) return 0;
+    const r = linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return 0;
+    const dfd: i32 = @intCast(r);
+    defer closeFd(dfd);
+    var killed: u32 = 0;
+    var buf: [8192]u8 align(8) = undefined;
+    var seen: u32 = 0;
+    while (seen < 1 << 20) {
+        const n = linux.getdents64(dfd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const d: *align(1) linux.dirent64 = @ptrCast(&buf[off]);
+            off += d.reclen;
+            seen += 1;
+            const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&d.name)), 0);
+            const pid = std.fmt.parseInt(i32, name, 10) catch continue;
+            const pr = linux.pidfd_open(pid, 0);
+            if (linux.errno(pr) != .SUCCESS) continue; // gone
+            const pfd: i32 = @intCast(pr);
+            defer closeFd(pfd);
+            // Pinned: from here `pid` names this very process.
+            if (sessionOf(pid) != sid or pidNsIno(pid) != ns_ino) continue;
+            if (linux.errno(linux.pidfd_send_signal(pfd, .KILL, null, 0)) == .SUCCESS) killed += 1;
+        }
+    }
+    return killed;
+}
+
+test "jf2-root2: killSession takes every process of an exec's session, children included" {
+    // A session leader (setsid) with two background children, as an exec
+    // of `sh -c 'sleep & sleep & wait'` looks.
+    const pid = linux.fork();
+    if (pid == 0) {
+        _ = linux.setsid();
+        var k: u32 = 0;
+        while (k < 2) : (k += 1) {
+            if (linux.fork() == 0) {
+                const ts: linux.timespec = .{ .sec = 30, .nsec = 0 };
+                _ = linux.nanosleep(&ts, null);
+                linux.exit(0);
+            }
+        }
+        const ts: linux.timespec = .{ .sec = 30, .nsec = 0 };
+        _ = linux.nanosleep(&ts, null);
+        linux.exit(0);
+    }
+    const leader: i32 = @intCast(pid);
+    // Wait until the session holds the leader and both children.
+    var tries: u32 = 0;
+    var members: u32 = 0;
+    while (tries < 200) : (tries += 1) {
+        members = countSession(leader);
+        if (members >= 3) break;
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 3), members);
+    try std.testing.expectEqual(@as(?i32, leader), sessionOf(leader));
+    // Without the pid namespace nothing is killed (a bare sid may be reused).
+    try std.testing.expectEqual(@as(u32, 0), killSession(leader, 0));
+    try std.testing.expect(killSession(leader, pidNsIno(leader)) >= 3);
+    var st: u32 = 0;
+    _ = linux.waitpid(leader, &st, 0);
+    tries = 0;
+    while (tries < 200 and countSession(leader) > 0) : (tries += 1) {
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try std.testing.expectEqual(@as(u32, 0), countSession(leader));
+    try std.testing.expectEqual(@as(u32, 0), killSession(1, pidNsIno(1)));
+}
+
+fn countSession(sid: i32) u32 {
+    var n: u32 = 0;
+    var d = std.Io.Dir.openDirAbsolute(std.testing.io, "/proc", .{ .iterate = true }) catch return 0;
+    defer d.close(std.testing.io);
+    var it = d.iterate();
+    while (it.next(std.testing.io) catch null) |e| {
+        const pid = std.fmt.parseInt(i32, e.name, 10) catch continue;
+        // Zombies keep their session until reaped by init; only live ones count.
+        if (sessionOf(pid) == sid and !isZombie(pid)) n += 1;
+    }
+    return n;
+}
+
+fn isZombie(pid: i32) bool {
+    var pb: [48]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/stat", .{pid}) catch return false;
+    var buf: [1024]u8 = undefined;
+    const text = readSmall(path, &buf) orelse return false;
+    const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse return false;
+    return text.len > close + 2 and text[close + 2] == 'Z';
+}
+
 fn closeFd(fd: i32) void {
     if (fd >= 0) _ = linux.close(fd);
 }
@@ -2679,6 +2865,7 @@ test "oomKillCount reads oom_kill, not oom_group_kill" {
 }
 
 fn killReapClose(h: be.ExecHandle) void {
+    if (h.cg_fd >= 0) cgroup.killGroupFd(h.cg_fd) catch {};
     if (h.pidfd >= 0) {
         _ = linux.pidfd_send_signal(h.pidfd, .KILL, null, 0);
         reapBlocking(h.pidfd);
@@ -2687,6 +2874,7 @@ fn killReapClose(h: be.ExecHandle) void {
     closeFd(h.stderr_fd);
     closeFd(h.pidfd);
     closeFd(h.oom_fd);
+    closeFd(h.cg_fd);
 }
 
 fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {

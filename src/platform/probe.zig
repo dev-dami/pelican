@@ -319,6 +319,16 @@ pub fn probe(arena: std.mem.Allocator) error{ NotImplemented, OutOfMemory }!Prob
     return p;
 }
 
+/// Point the data dir checks at `dir` (doctor: runtime.data_dir from the
+/// config, which the platform paths do not know).
+pub fn setDataDir(arena: std.mem.Allocator, p: *Probe, dir: []const u8) error{OutOfMemory}!void {
+    p.data_dir = dir;
+    p.data_dir_free = null;
+    const anc = try paths.nearestExisting(arena, dir);
+    p.data_dir_writable = sys.isDir(anc) and sys.canAccess(anc, sys.W_OK | sys.X_OK);
+    if (sys.statfs(anc)) |s| p.data_dir_free = s.bavail * @as(u64, @intCast(s.bsize));
+}
+
 /// Full probe including run dir and data dir checks.
 pub fn probeWith(arena: std.mem.Allocator, env: *const std.process.Environ.Map) error{OutOfMemory}!Probe {
     const t0 = sys.monoNs();
@@ -337,13 +347,10 @@ pub fn probeWith(arena: std.mem.Allocator, env: *const std.process.Environ.Map) 
     }
     if (p.mode == .rootless) p.user_bus = try findUserBus(arena, p.xdg_runtime_dir, p.uid);
     p.home_fallback = ps.home_fallback;
-    p.data_dir = ps.data_dir;
     p.run_dir_state = rdw.info.state;
     p.run_dir_mode = rdw.info.mode;
     p.run_dir = rdw.info.path; // normalised: the path that was actually checked
-    const anc = try paths.nearestExisting(arena, ps.data_dir);
-    p.data_dir_writable = sys.isDir(anc) and sys.canAccess(anc, sys.W_OK | sys.X_OK);
-    if (sys.statfs(anc)) |s| p.data_dir_free = s.bavail * @as(u64, @intCast(s.bsize));
+    try setDataDir(arena, &p, ps.data_dir);
     try finish(arena, &p);
     p.probe_us = (sys.monoNs() - t0) / 1000;
     return p;

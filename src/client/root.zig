@@ -559,7 +559,7 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools" } },
         .turn => .{ .valued = &.{"timeout"}, .booleans = &.{ "json", "detach" } },
         .read => .{ .valued = &.{ "offset", "length" } },
-        .write => .{ .booleans = &.{"append"} },
+        .write => .{ .booleans = &.{ "append", "home" } },
         .emit => .{},
         .await => .{ .valued = &.{ "timeout", "count", "until" }, .booleans = &.{"json"} },
         .list, .status => .{ .booleans = &.{"json"} },
@@ -634,6 +634,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             try o.str(a, "name", p.pos.items[0]);
             try o.str(a, "path", p.pos.items[1]);
             if (p.get("append") != null) try o.boolean(a, "append", true);
+            if (p.get("home") != null) try o.boolean(a, "home", true);
         },
         .emit => {
             const p = try parseFor(a, method, args);
@@ -1369,6 +1370,9 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     }
     const resp = resp_or catch |e| switch (e) {
         error.ConnectionClosed => {
+            // Streamed text cut mid-line: end it first, so the error gets
+            // its own line (jf2-root2: daemon kill -9 during a turn).
+            endLine(&sc);
             try ctx.out.flush();
             if (method == .turn or until != null) {
                 const inst = protocol.getStr(params, "instance") orelse until orelse "?";

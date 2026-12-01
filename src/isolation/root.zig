@@ -286,6 +286,12 @@ pub const Exec = struct {
     /// Overrides the launch policy's rlimits for this process (the daemon
     /// passes a reloaded RLIMIT_FSIZE); null = the policy's.
     rlimits: ?[]const Rlimit = null,
+    /// Cgroup dir fd this process starts in instead of the instance's
+    /// (CLONE_INTO_CGROUP, else cgroup.procs before it runs). The daemon
+    /// passes a per-exec child of the instance cgroup, so one exec's whole
+    /// tree can be killed (cgroup.kill) even past setsid. Must lie inside
+    /// the instance's cgroup; null = the instance's own.
+    cgroup_fd: ?std.posix.fd_t = null,
 };
 
 pub const Child = struct {

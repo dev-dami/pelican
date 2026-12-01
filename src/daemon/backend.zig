@@ -222,6 +222,14 @@ pub const Caller = struct { uid: u32, gid: u32 };
 
 /// A running exec. fds are -1 when that stream is not available. The server
 /// takes ownership of every fd and closes it.
+/// `write` options: append instead of replace; `home` = the path is in the
+/// instance's agent home (the turn's $HOME) instead of its workspace, so an
+/// agent instance over its storage limit can be cleared (jf2-root2).
+pub const WriteOpts = struct {
+    append: bool = false,
+    home: bool = false,
+};
+
 pub const ExecHandle = struct {
     stdout_fd: i32 = -1,
     stderr_fd: i32 = -1,
@@ -235,6 +243,9 @@ pub const ExecHandle = struct {
     /// count rose was OOM-killed (result reason "oom").
     oom_fd: i32 = -1,
     oom_base: u64 = 0,
+    /// The exec's own child cgroup (`<instance>/exec-<seq>`, dir fd; -1 =
+    /// none). A storage stop writes its cgroup.kill (jf2-root2).
+    cg_fd: i32 = -1,
 };
 
 pub const ReadResult = struct {
@@ -356,7 +367,7 @@ pub const Backend = struct {
         /// `caller` is the peer (SO_PEERCRED) that asked; host exec is gated on it.
         exec: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, name: []const u8, argv: []const []const u8) Outcome(ExecHandle),
         read: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) Outcome(ReadResult),
-        write: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) Outcome(u64),
+        write: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, opts: WriteOpts) Outcome(u64),
         lifecycle: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: Lifecycle) Outcome([]const u8),
         /// A client event. `caller` is the publisher: actions it triggers
         /// may only act on instances the caller may touch, and topics about
@@ -445,8 +456,8 @@ pub const Backend = struct {
     pub fn read(b: Backend, a: std.mem.Allocator, n: []const u8, p: []const u8, off: u64, max: usize) Outcome(ReadResult) {
         return b.vt.read(b.ptr, a, n, p, off, max);
     }
-    pub fn write(b: Backend, a: std.mem.Allocator, n: []const u8, p: []const u8, d: []const u8, append: bool) Outcome(u64) {
-        return b.vt.write(b.ptr, a, n, p, d, append);
+    pub fn write(b: Backend, a: std.mem.Allocator, n: []const u8, p: []const u8, d: []const u8, opts: WriteOpts) Outcome(u64) {
+        return b.vt.write(b.ptr, a, n, p, d, opts);
     }
     pub fn lifecycle(b: Backend, a: std.mem.Allocator, n: []const u8, op: Lifecycle) Outcome([]const u8) {
         return b.vt.lifecycle(b.ptr, a, n, op);
