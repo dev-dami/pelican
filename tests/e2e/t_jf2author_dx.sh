@@ -264,9 +264,14 @@ q3=$!
 sleep 0.5
 P turn c3 "q4-$$" >"$work/q4.out" 2>"$work/q4.err" &
 q4=$!
-wait $q1 $q2 $q3 $q4
+sleep 0.5
+P turn c2 "q5-$$" >"$work/q5.out" 2>"$work/q5.err" &
+q5=$!
+wait $q1 $q2 $q3 $q4 $q5
 check "a turn behind its own busy instance says so" grep -q "waiting for this instance's current turn" "$work/q2.err" || diag "$(cat "$work/q2.err")"
-check "the last queued turn got a position update when its place changed" grep -q '\[queued\] now position [12] of' "$work/q4.err" || diag "$(cat "$work/q4.err")"
+# Four wait behind one slot: whatever the fair order, a turn still waiting
+# moves up as others start, and is told.
+check "a queued turn got a position update when its place changed" grep -q '\[queued\] now position [1-3] of' "$work"/q[2-5].err || diag "$(cat "$work"/q[2-5].err)"
 mockset "/__set?secs=1"
 
 # --- 8. a killed daemon -------------------------------------------------------
