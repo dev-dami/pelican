@@ -28,6 +28,8 @@ const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
 const egress = @import("../egress/root.zig");
 const admission = @import("admission.zig");
+const storage = @import("storage.zig");
+const store = @import("../store/root.zig");
 const Modules = modules.Modules;
 
 /// Instances with a turn running now (names owned by their Turn).
@@ -675,7 +677,7 @@ pub fn sessionFileExists(home_fd: i32, kind: agents.Kind, id: []const u8) bool {
 }
 
 /// The agent home, read-only (null: missing or not a plain dir).
-fn openHomeRo(m: *Modules, name: []const u8) ?i32 {
+pub fn openHomeRo(m: *Modules, name: []const u8) ?i32 {
     var b: [160]u8 = undefined;
     const rel = std.fmt.bufPrint(&b, "instances/{s}/agent", .{name}) catch return null;
     return openSubdir(m.data_fd, rel);
@@ -708,9 +710,64 @@ fn isDiskFull(e: anyerror) bool {
     return e == error.NoSpaceLeft or e == error.DiskQuota;
 }
 
-/// The message for a full disk (or quota), naming the data dir.
-fn diskFullMsg(m: *Modules, a: std.mem.Allocator, what: []const u8) be.Outcome(be.TurnHandle) {
-    return failMsg(a, protocol.code.limit_reached, "turn: {s}: no space left on device (data dir {s}); free space there and retry", .{ what, m.st.abs_dir });
+/// The message for a full disk (or quota) during instance `name`'s turn.
+fn diskFullMsg(m: *Modules, a: std.mem.Allocator, name: []const u8, what: []const u8, e: anyerror) be.Outcome(be.TurnHandle) {
+    return failMsg(a, protocol.code.limit_reached, "turn: {s}: {s}", .{ what, diskFullWhy(m, a, name, e) });
+}
+
+/// EDQUOT, or ENOSPC from an instance under a project quota at its limit
+/// (XFS says ENOSPC there): the instance's own storage limit, not a full
+/// disk (jf2-root2: the turn said "no space left on device" with 432M
+/// free). The project's live usage against its limit tells them apart.
+pub fn diskFullWhy(m: *Modules, a: std.mem.Allocator, name: []const u8, e: anyerror) []const u8 {
+    // Live kernel usage of the instance's project against the limits its
+    // quota holds (what the kernel enforces), bytes and inodes.
+    var live: ?Live = null;
+    if (m.stor.get(name)) |i| if (i.projid != 0) {
+        const kl = storage.effective(i, m.storageLimitsPub());
+        if (store.quota.usage(m.data_fd, i.projid)) |u| {
+            live = .{ .bytes = u.bytes, .inodes = u.inodes, .limit = kl };
+        } else |_| {}
+    };
+    return switch (fullKind(e, live)) {
+        .bytes => std.fmt.allocPrint(a, "instance storage limit reached ({f} of storage_max {f}); free space in the instance (`pelican status {s}` lists the ways) or raise instance.storage_max and run `pelican config reload`", .{ storage.Human{ .b = live.?.bytes }, storage.Human{ .b = live.?.limit.bytes }, name }) catch "instance storage limit reached (storage_max)",
+        .inodes => std.fmt.allocPrint(a, "instance file count limit reached ({d} of inodes_max {d} files and dirs; space is not the problem); delete files in the instance (`pelican status {s}` lists the ways) or raise instance.inodes_max and run `pelican config reload`", .{ live.?.inodes, live.?.limit.inodes, name }) catch "instance file count limit reached (inodes_max)",
+        .host_quota => std.fmt.allocPrint(a, "disk quota exceeded on the data dir {s}: a host quota, not instance '{s}''s own storage limit; free space or raise that quota", .{ m.st.abs_dir, name }) catch "disk quota exceeded (host quota)",
+        .disk => std.fmt.allocPrint(a, "no space left on device (data dir {s}); free space there and retry", .{m.st.abs_dir}) catch "no space left on device",
+    };
+}
+
+/// A project's live kernel usage and the limits its quota holds.
+pub const Live = struct { bytes: u64, inodes: u64, limit: storage.Limits };
+
+pub const FullKind = enum { bytes, inodes, host_quota, disk };
+
+/// ENOSPC / EDQUOT: the instance's limit only when its live kernel usage
+/// is at an applied limit (bytes within XFS's slack of the cap, or inodes
+/// at the cap); otherwise EDQUOT is some other quota and ENOSPC a full
+/// filesystem. Never inferred from the error code alone.
+pub fn fullKind(e: anyerror, live: ?Live) FullKind {
+    if (live) |l| {
+        if (l.limit.bytes != 0 and l.bytes +| storage.hardSlack(l.limit.bytes) >= l.limit.bytes) return .bytes;
+        if (l.limit.inodes != 0 and l.inodes >= l.limit.inodes) return .inodes;
+    }
+    return if (e == error.DiskQuota) .host_quota else .disk;
+}
+
+test "jf2-root2: ENOSPC / EDQUOT name the instance limit only from live usage vs applied limits, inodes apart" {
+    const M: u64 = 1 << 20;
+    const lim: storage.Limits = .{ .bytes = 64 * M, .inodes = 100 };
+    try std.testing.expectEqual(FullKind.bytes, fullKind(error.NoSpaceLeft, .{ .bytes = 64 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.bytes, fullKind(error.DiskQuota, .{ .bytes = 63 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.inodes, fullKind(error.DiskQuota, .{ .bytes = 1 * M, .inodes = 100, .limit = lim }));
+    try std.testing.expectEqual(FullKind.inodes, fullKind(error.NoSpaceLeft, .{ .bytes = 1 * M, .inodes = 100, .limit = lim }));
+    // EDQUOT far from both limits (or no project): someone else's quota.
+    try std.testing.expectEqual(FullKind.host_quota, fullKind(error.DiskQuota, .{ .bytes = 1 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.host_quota, fullKind(error.DiskQuota, null));
+    try std.testing.expectEqual(FullKind.disk, fullKind(error.NoSpaceLeft, .{ .bytes = 1 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.disk, fullKind(error.NoSpaceLeft, null));
+    // Unlimited inodes never match.
+    try std.testing.expectEqual(FullKind.disk, fullKind(error.NoSpaceLeft, .{ .bytes = 1 * M, .inodes = 1 << 30, .limit = .{ .bytes = 64 * M, .inodes = 0 } }));
 }
 
 // ---- agent home -------------------------------------------------------------
@@ -935,7 +992,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     m.refreshLaunchRecord(a, name, m.specs.get(name) orelse .{}) catch |e| return be.fromError(H, a, "store", "launch record", e);
     const ids = m.instanceIds(name) catch |e| return be.fromError(H, a, "isolation", "instance ids", e);
     const home_fd = openHome(m, name, ids.uid, ids.gid) catch |e|
-        return if (isDiskFull(e)) diskFullMsg(m, a, "prepare the agent home") else be.fromError(H, a, "agent", "prepare agent home", e);
+        return if (isDiskFull(e)) diskFullMsg(m, a, name, "prepare the agent home", e) else be.fromError(H, a, "agent", "prepare agent home", e);
     defer fsx.closeFd(home_fd);
     // A stored session the CLI has no record of (an earlier turn killed
     // after printing its id, before writing it) cannot be resumed: drop it
@@ -977,7 +1034,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools or session id)"),
     };
     for (plan.files) |f| writeHomeFile(home_fd, f, ids.uid, ids.gid) catch |e|
-        return if (isDiskFull(e)) diskFullMsg(m, a, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home") else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
+        return if (isDiskFull(e)) diskFullMsg(m, a, name, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home", e) else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
     // API-key (gateway) mode: an auth.json left from codex_auth_json mode
     // would hold a live credential the gateway no longer stands in for.
     if (kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
@@ -1139,6 +1196,9 @@ pub const Turn = struct {
     /// Stopped by its instance (hibernate, destroy, storage): no longer in
     /// the registry; its end touches neither cgroup nor agent.json.
     detached: bool = false,
+    /// Killed by the storage stop (stopStart): the turn says so instead of
+    /// "exited on signal 9 without a result event" (jf2-root2).
+    storage_stop: bool = false,
     /// A stream session id that failed validation: the turn fails.
     bad_session: bool = false,
     /// Latest session id only (bounded, no arena growth).
@@ -1560,7 +1620,7 @@ pub const Turn = struct {
             writeMeta(m, a, t.name, cm) catch |e| {
                 // Not cleared: a retry would fail the same way. Reported.
                 m.say("turn on {s}: cannot clear the lost session {s}: {s}; not retried", .{ t.name, sid, @errorName(e) });
-                const why = if (isDiskFull(e)) std.fmt.allocPrint(a, "no space left on device (data dir {s})", .{m.st.abs_dir}) catch "no space left on device" else @errorName(e);
+                const why = if (isDiskFull(e)) diskFullWhy(m, a, t.name, e) else @errorName(e);
                 return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} has no record of the stored session {s}, and clearing it failed ({s}); the turn was not retried", .{ @tagName(t.kind), sid, why }) catch "stored session lost; clearing it failed");
             };
             m.say("turn on {s}: {s} has no record of session {s}; cleared it, retrying once with a fresh session", .{ t.name, @tagName(t.kind), sid });
@@ -1582,7 +1642,7 @@ pub const Turn = struct {
                     if (new_session) persisted = false;
                     m.say("turn on {s}: cannot save agent.json (session, usage): {s}", .{ t.name, @errorName(e) });
                     var no = protocol.Obj.init(a);
-                    const why = if (isDiskFull(e)) std.fmt.allocPrint(a, "no space left on device (data dir {s})", .{m.st.abs_dir}) catch "no space left on device" else @errorName(e);
+                    const why = if (isDiskFull(e)) diskFullWhy(m, a, t.name, e) else @errorName(e);
                     no.str(a, "message", std.fmt.allocPrint(a, "the session and usage of this turn were not saved: {s}; the next turn resumes the previous session", .{why}) catch "the session and usage of this turn were not saved") catch {};
                     t.push(a, &out, "notice", no) catch {};
                 };
@@ -1615,6 +1675,11 @@ pub const Turn = struct {
             const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
             m.say("turn on {s}: killed: out of memory ({s})", .{ t.name, lim });
             return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} was killed: out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max){s}", .{ @tagName(t.kind), lim, tail_msg }) catch "killed: out of memory");
+        }
+        if (t.storage_stop and t.result == null) {
+            const msg = storageStopMsg(m, a, t.name);
+            m.say("turn on {s}: {s}", .{ t.name, msg });
+            return fail(t, a, &out, protocol.code.limit_reached, msg);
         }
         const r = t.result orelse {
             const how = if (!end.exited) "with an unknown status" else if (end.signal != 0) std.fmt.allocPrint(a, "on signal {d}", .{end.signal}) catch "on a signal" else std.fmt.allocPrint(a, "with code {d}", .{end.exit_code}) catch "";
@@ -1680,12 +1745,21 @@ pub fn stopFor(m: *Modules, name: []const u8) bool {
     return true;
 }
 
+/// Why a turn the storage stop killed ended: the instance's usage and limit.
+pub fn storageStopMsg(m: *Modules, a: std.mem.Allocator, name: []const u8) []const u8 {
+    const i = m.stor.get(name) orelse return "turn stopped: instance over its storage limit";
+    if (!i.exceeded and i.host_over)
+        return std.fmt.allocPrint(a, "turn stopped: host.storage exceeded (instances use {f} of {f}); see `pelican status {s}`", .{ storage.Human{ .b = m.stor.hostUsed() }, storage.Human{ .b = m.cfg.host.storage }, name }) catch "turn stopped: host.storage exceeded";
+    return std.fmt.allocPrint(a, "turn stopped: instance over its storage limit ({f} of {f}); see `pelican status {s}` for how to free space", .{ storage.Human{ .b = i.used }, storage.Human{ .b = m.cfg.instance.storage_max }, name }) catch "turn stopped: instance over its storage limit";
+}
+
 /// `stopFor` without waiting (the daemon loop's storage stop): revoke the
 /// gateway, SIGKILL the tree, and if it is already gone finish the turn.
 /// false = not gone yet; the caller calls again on a later tick (each call
 /// kills again, so a fork in flight is caught).
 pub fn stopStart(m: *Modules, name: []const u8) bool {
     const t = m.turns.map.get(name) orelse return true;
+    t.storage_stop = true;
     if (t.gw) |g| g.revoke();
     t.killTree();
     if (!t.treeGone()) return false;

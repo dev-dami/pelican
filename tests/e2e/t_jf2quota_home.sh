@@ -115,6 +115,9 @@ EOF
 }
 home_kib() { du -sk "$PELICAN_DATA_DIR/instances/$1/agent" 2>/dev/null | awk '{print $1}'; }
 dd_home='for f in big1 big2; do dd if=/dev/zero of="$HOME/$f" bs=1M count=40 2>&1 | tail -n 1; done; echo wrote-home'
+# Soft: the turn stays alive past the limit, so the storage stop (not the
+# turn's own end) decides how it finishes (jf2-root2 r1).
+dd_home_live="$dd_home; sleep 60"
 
 # ============================ soft path ============================
 if start_daemon soft "$work/soft/data"; then ok "daemon up (soft data dir)"; else notok "daemon up (soft)"; echo "1..$n"; exit 1; fi
@@ -122,7 +125,7 @@ out="$(P image create host 2>&1)" || { notok "image create host"; diag "$out"; }
 grep -q '^storage: soft' <<<"$(P status 2>&1)" && ok "status reports soft storage" || notok "status reports soft storage"
 out="$(P spawn s1 --agent claude 2>&1)" || { notok "spawn s1 --agent claude"; diag "$out"; }
 sleep 2.5
-mockset "/__set?cmd=$(urlenc "$dd_home")"
+mockset "/__set?cmd=$(urlenc "$dd_home_live")"
 P await instance.storage_exceeded --timeout 40s >"$work/sx.out" 2>&1 & ap=$!; sleep 0.3
 P turn s1 "fill the home" >"$work/s1.t1.out" 2>&1; trc=$?
 wait "$ap"; arc=$?
@@ -133,9 +136,33 @@ st="$(P status s1 2>&1)"
 if grep -q 'OVER LIMIT' <<<"$st" && grep -Eq '^storage: [0-9.]+MiB / 64MiB' <<<"$st"; then ok "soft: status s1 shows the home's usage, over the limit"; else notok "soft: status s1 over limit"; diag "$st"; fi
 used=$(grep -Eo '^storage: [0-9.]+MiB' <<<"$st" | grep -Eo '[0-9.]+')
 [[ -n $used && ${used%.*} -ge 64 && $((kib / 1024)) -ge 64 ]] && ok "soft: reported usage ($used MiB) matches the home on disk ($((kib / 1024)) MiB)" || notok "soft: usage $used MiB vs du $((kib / 1024)) MiB"
+grep -Eq 'turn stopped: instance over its storage limit \([0-9.]+MiB of 64MiB\)' "$work/s1.t1.out" \
+  && ok "soft: the stopped turn says 'turn stopped: instance over its storage limit (X of 64MiB)'" \
+  || { notok "soft: stopped turn message"; diag "$(tail -3 "$work/s1.t1.out")"; }
 out="$(P turn s1 "again" 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && grep -q 'storage limit' <<<"$out" && ok "soft: the next turn is refused with the storage reason" || { notok "soft: next turn refused"; diag "rc=$rc $out"; }
-rm -f "$PELICAN_DATA_DIR/instances/s1/agent/big1" "$PELICAN_DATA_DIR/instances/s1/agent/big2"
+grep -qF 'pelican write s1 --home <path> < /dev/null' <<<"$out" && grep -q 'config reload' <<<"$out" \
+  && ok "soft: the agent refusal lists write --home and raising the limit" || { notok "soft: agent ways out"; diag "$out"; }
+# The way out it names: empty the turn's files in the agent home.
+P await instance.storage_ok --timeout 40s >"$work/so.out" 2>&1 & ap=$!; sleep 0.3
+o1="$(P write s1 --home big1 </dev/null 2>&1)" && o2="$(P write s1 --home big2 </dev/null 2>&1)"; wrc=$?
+wait "$ap"; arc=$?
+if [[ $wrc -eq 0 && $arc -eq 0 ]] && ! grep -q 'OVER LIMIT' <<<"$(P status s1 2>&1)"; then ok "soft: write --home < /dev/null frees the agent home -> instance.storage_ok"; else notok "soft: write --home recovery (write rc=$wrc await rc=$arc)"; diag "${o1:-} ${o2:-} $(cat "$work/so.out")"; fi
+out="$(echo x | P write s1 --home big1 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && grep -q 'only empties a file' <<<"$out" && ok "soft: write --home with data is refused" || { notok "soft: write --home with data"; diag "rc=$rc $out"; }
+# write --home refuses what is not the instance's own single file: a symlink
+# to a host file, a host file hard-linked in (even one the instance owns),
+# a missing file (never created). The host files stay untouched.
+shome="$PELICAN_DATA_DIR/instances/s1/agent"; suid=$(stat -c %u "$shome")
+printf 'host secret\n' >"$work/host-a"; printf 'host owned by instance\n' >"$work/host-b"; chown "$suid" "$work/host-b"
+ln -s "$work/host-a" "$shome/lnk"; ln "$work/host-b" "$shome/hl"
+out="$(P write s1 --home lnk </dev/null 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && grep -q 'symlink' <<<"$out" && [[ $(stat -c %s "$work/host-a") -gt 0 ]] && ok "soft: write --home refuses a symlink to a host file, which stays intact" || { notok "soft: write --home symlink"; diag "rc=$rc $out"; }
+out="$(P write s1 --home hl </dev/null 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && grep -q 'hard link' <<<"$out" && [[ $(stat -c %s "$work/host-b") -gt 0 ]] && ok "soft: write --home refuses a hard-linked host file, which stays intact" || { notok "soft: write --home hard link"; diag "rc=$rc $out"; }
+out="$(P write s1 --home nothere/new.log </dev/null 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && grep -q 'no such file' <<<"$out" && [[ ! -e $shome/nothere ]] && ok "soft: write --home on a missing file creates nothing" || { notok "soft: write --home missing file"; diag "rc=$rc $out"; }
+rm -f "$shome/lnk" "$shome/hl"
 P destroy s1 >/dev/null 2>&1
 
 # --- overshoot: six parallel writers against 64MiB ---
@@ -143,16 +170,35 @@ P spawn w1 --image host -- /bin/sh -c 'while :; do sleep 1; done' >/dev/null 2>&
 sleep 2.5
 P await instance.storage_exceeded --timeout 40s >"$work/wx.out" 2>&1 & ap=$!; sleep 0.3
 t0=$(date +%s%N)
-P exec w1 -- /bin/sh -c 'for i in 1 2 3 4 5 6; do dd if=/dev/zero of=/workspace/p$i bs=1M count=60 2>/dev/null & done; wait' >"$work/w1.out" 2>&1; erc=$?
+# Writers stay alive past the limit (deterministic stop); one leaves the
+# exec's session (setsid) and keeps appending: the stop must reach it too.
+P exec w1 -- /bin/sh -c 'setsid /bin/sh -c "while :; do echo y >>/workspace/q; sleep 0.05; done" </dev/null >/dev/null 2>&1 & for i in 1 2 3 4 5 6; do (dd if=/dev/zero of=/workspace/p$i bs=1M count=60 2>/dev/null; while :; do echo x >>/workspace/p$i; sleep 0.1; done) & done; wait' >"$work/w1.out" 2>&1; erc=$?
 wait "$ap"
 t1=$(date +%s%N)
 peak_kib=$(du -sk "$PELICAN_DATA_DIR/instances/w1/workspace" 2>/dev/null | awk '{print $1}')
 diag "six writers: exec rc=$erc after $(((t1 - t0) / 1000000)) ms; workspace ${peak_kib}KiB at the freeze ($(tail -1 "$work/w1.out"))"
 if [[ $((peak_kib / 1024)) -lt 128 ]]; then ok "overshoot bounded: $((peak_kib / 1024)) MiB against 64MiB (< 2x)"; else notok "overshoot $((peak_kib / 1024)) MiB against 64MiB"; fi
 if [[ $erc -ne 0 ]] && grep -q 'instance frozen: storage limit exceeded' "$work/w1.out"; then ok "the exec running at the freeze ends with 'instance frozen: storage limit exceeded'"; else notok "frozen exec message"; diag "rc=$erc $(cat "$work/w1.out")"; fi
-# A slower writer that keeps going (fresh instance: w1's frozen writers
-# still hold their files open): it must not hang past the freeze.
-out="$(P destroy w1 2>&1)" || { notok "destroy a storage-frozen instance"; diag "$out"; }
+# jf2-root2: the exec ran in its own cgroup <instance>/exec-<seq>; the stop
+# cgroup.kills it (setsid child included), the instance's program lives on.
+wcg="$cg-soft/i-w1"
+exec_procs() { cat "$wcg"/exec-*/cgroup.procs 2>/dev/null; }
+for _ in $(seq 30); do [[ -z $(exec_procs) ]] && break; sleep 0.1; done
+ls -d "$wcg"/exec-* >/dev/null 2>&1 && [[ -z $(exec_procs) ]] && ok "storage stop emptied the exec's own cgroup (every writer, the setsid one too)" || { notok "storage stop left exec processes: $(exec_procs | tr '\n' ' ')"; diag "$(ls -d "$wcg"/* 2>&1 | head)"; }
+[[ -n $(cat "$wcg/cgroup.procs" 2>/dev/null) ]] && ok "the instance's own program (outside the exec cgroup) was not killed" || notok "the instance's program is gone" 
+out="$(P exec w1 -- true 2>&1)"
+grep -qF 'pelican write w1 <path> < /dev/null' <<<"$out" && ok "the program instance refusal lists write and raising the limit" || { notok "program ways out"; diag "$out"; }
+P await instance.storage_ok --timeout 40s >"$work/wo.out" 2>&1 & ap=$!; sleep 0.3
+for i in 1 2 3 4 5 6; do P write w1 "p$i" </dev/null >/dev/null 2>&1; done
+wait "$ap"; arc=$?
+out="$(P exec w1 -- echo thawed 2>&1)"; rc=$?
+if [[ $arc -eq 0 && $rc -eq 0 && $out == thawed ]]; then ok "emptying the files recovers the instance (storage_ok, exec runs again)"; else notok "recovery after emptying (await rc=$arc exec rc=$rc)"; diag "$out $(cat "$work/wo.out")"; fi
+# Thawed: nothing of the stopped exec writes any more (the setsid child is dead).
+q0=$(stat -c %s "$PELICAN_DATA_DIR/instances/w1/workspace/q" 2>/dev/null || echo none); sleep 1
+q1=$(stat -c %s "$PELICAN_DATA_DIR/instances/w1/workspace/q" 2>/dev/null || echo none)
+[[ $q0 != none && $q0 == "$q1" ]] && ok "the setsid writer of the stopped exec no longer writes after the thaw ($q0 bytes)" || notok "setsid writer still writing after the thaw ($q0 -> $q1)" 
+# A slower writer that keeps going: it must not hang past the freeze.
+out="$(P destroy w1 2>&1)" || { notok "destroy w1"; diag "$out"; }
 P spawn w2 --image host -- /bin/sh -c 'while :; do sleep 1; done' >/dev/null 2>&1
 sleep 2.5
 s=$(date +%s)
@@ -198,7 +244,8 @@ else
   [[ $kib -le 65536 ]] && ok "hard: the kernel caps the home at storage_max (${kib}KiB <= 64MiB)" || notok "hard: home ${kib}KiB past 64MiB"
   [[ $arc -eq 0 ]] && grep -q '"mode":"hard"' "$work/hx.out" && ok "hard: instance.storage_exceeded (hard)" || { notok "hard: storage_exceeded"; diag "$(cat "$work/hx.out")"; }
   out="$(head -c 8388608 /dev/zero | P write h1 more 2>&1)"; rc=$?
-  [[ $rc -ne 0 ]] && grep -qiE 'quota|no space' <<<"$out" && ok "hard: further writes refused by the kernel" || { notok "hard: further writes"; diag "rc=$rc $out"; }
+  # jf2-root2: ENOSPC under a project quota at its limit is the instance's limit, not a full disk.
+  [[ $rc -ne 0 ]] && grep -q 'instance storage limit reached' <<<"$out" && ! grep -q 'no space left on device' <<<"$out" && ok "hard: further writes refused by the kernel, named as the instance storage limit" || { notok "hard: further writes"; diag "rc=$rc $out"; }
   # Migration: a home from before (project id cleared) is re-tagged at the
   # next daemon start, and a turn's writes are capped again.
   stop_daemon

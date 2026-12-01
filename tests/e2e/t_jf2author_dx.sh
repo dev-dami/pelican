@@ -285,11 +285,15 @@ mockset "/__set?secs=1"
 
 # --- 8. a killed daemon -------------------------------------------------------
 mockset "/__set?secs=8"
-P turn c2 "killme-$$" >"$work/k.out" 2>"$work/k.err" &
+# stdout and stderr in one file (`>log 2>&1`): the slow text is cut
+# mid-line, and the error must still start its own line (jf2-root2).
+P turn c2 "killme-$$" >"$work/k.err" 2>&1 &
 kp=$!
 for _ in $(seq 50); do grep -q '\[session\]' "$work/k.err" 2>/dev/null && break; sleep 0.2; done
+sleep 1
 kill -KILL "$daemon_pid"; wait $kp
 check "a killed daemon: 'lost connection to the daemon', points at status" has_all "$(cat "$work/k.err")" 'lost connection to the daemon \(it stopped or restarted\)' 'pelican status c2' || diag "$(cat "$work/k.err")"
+check "a killed daemon mid-text: the error starts its own line" grep -q '^pelican turn: lost connection' "$work/k.err" || diag "$(cat "$work/k.err")"
 daemon_pid=""
 
 if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(grep -av "^ " "$logf" | tail -40)"; fi
