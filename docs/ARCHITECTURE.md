@@ -236,7 +236,38 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
   connection with a queued turn is not idle.
 - In the elastic memory governor an instance with a live turn is `running`:
   evicted after idle and awaiting ones, never preempted while preemption is
-  off. `src/governor/sim.zig` `TurnWorld` replays 1,500 agents on the spike
+  off.
+- The reservation is a floor, never a ceiling (card jf2-mem; the chaos
+  judge saw 24 turns whose tool touched 120 MiB sit at memory.high = their
+  reservation, 19 timing out at 300 s). Four parts:
+  1. Live turns are demanding: before any fair share or `lend_reserve`, the
+     elastic split (`root.zig` step 6a) gives each instance with a live
+     turn (`Instance.live_since_ms`) room over its usage, `current +
+     max(current/4, 64 MiB)` up to its max, oldest turn first. With room
+     the fair share then takes it to its memory_max; when the pool is
+     short the newest turns wait at their floor instead of every turn
+     throttling at once, and idle residents keep only their minimum.
+  2. Growth and live learning (`admission.sample`, every tick): the turn's
+     need is the sampled max of its committed memory; past its
+     reservation the reservation grows in place to that peak plus 1/8
+     (`admit.grownReserve`, at most memory_max), which raises both the
+     outstanding growth and the governor floor, so new turns hold. The peak
+     also feeds `Learner.observeLive` (raise only, the same per-sample and
+     per-instance bounds as finished turns, at most once per 1/4 growth).
+     The learner is saved to `<data_dir>/admission.json` (tmp + fsync +
+     rename, at most every 5 s and at stop) and loaded at start, clamped to
+     the band `observe` allows; a bad file is ignored.
+  3. Priors are measured: memory.peak of a real CLI turn (mock LLM, one
+     tool call) on the agent image, claude 120-121 MiB and codex 29-34 MiB,
+     plus 40 MiB for tools: 160 / 72 MiB (were 128 / 40 from the spike).
+  4. Stall detection (`admit.Stall`): `memory.events high` rising 50/s or
+     more, memory.pressure full avg10 40% or more, and memory.high below
+     memory_max (the pool could not give more) for 20 s publishes
+     `<instance>.turn.stalled`; for 60 s the turn's tree is killed and the
+     turn fails with `turn stalled: out of memory headroom (pool X MiB,
+     instance ...)`, not at `turn_timeout`.
+  Order under pool pressure: grow live turns → evict/park idle residents
+  (the pressure step) → hold new turns (admission) → fail a stalled turn. `src/governor/sim.zig` `TurnWorld` replays 1,500 agents on the spike
   box (2 CPUs, 1.5 GiB): CPU binds near K = 10, no thrash, bounded waits.
 
 ### Governor limit model

@@ -1144,7 +1144,7 @@ pub const default_template =
     \\[governor]
     \\# Agent turn admission: only K turns run at once, the rest queue (fair across instances).
     \\max_live_turns = 0         # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn), learned
-    \\turn_memory_estimate = "0"  # per-turn memory; "0" = per agent (claude 128MiB, codex 40MiB)
+    \\turn_memory_estimate = "0"  # per-turn memory; "0" = per agent (claude 160MiB, codex 72MiB)
     \\cpu_pressure_max = 40.0    # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
     \\memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue; 0 = off
     \\max_queued_turns = 10000   # past it `turn` is refused (limit_reached)

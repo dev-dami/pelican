@@ -375,6 +375,15 @@ once gets no `queued` event. `why` may also say the pelican cgroup lacks
 the memory headroom (`memory.max - memory.current`) for even one turn: then
 the first turn waits too.
 
+A running turn throttled at its `memory.high` while the pool cannot give it
+more (card jf2-mem: memory.events `high` rising fast, memory.pressure full
+avg10 40% or more, memory.high below the instance's memory_max) sends
+`<instance>.turn.stalled` (`instance`, `reason`, `stalled_ms` 20000,
+`fails_in_ms` 40000) to its owner's `await`s after 20 s. After 60 s its
+process tree is killed and the turn fails with `turn_failed`, message
+`turn stalled: out of memory headroom (pool X MiB, instance <name> at Y MiB
+of memory.high Z MiB, memory_max M MiB; memory.pressure full P%)`.
+
 Refusals: over its storage limit or host.storage (`limit_reached`, as for
 `exec`), not an agent instance or hibernated with `pelican hibernate`
 (`invalid_state`; resume it first), the queue full (`limit_reached`: `governor.max_queued_turns`, or 64

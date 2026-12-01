@@ -326,15 +326,20 @@ then stream as usual. Defaults suit most hosts:
 ```toml
 [governor]
 max_live_turns = 0            # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn)
-turn_memory_estimate = "0"    # per-turn memory; "0" = per agent (claude 128MiB, codex 40MiB)
+turn_memory_estimate = "0"    # per-turn memory; "0" = per agent (claude 160MiB, codex 72MiB)
 cpu_pressure_max = 40.0       # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
 memory_pressure_max = 20.0    # memory.pressure full avg10 (%) that holds the queue; 0 = off
 max_queued_turns = 10000      # past it `turn` is refused (limit_reached)
 queue_timeout = "10m"         # a turn queued this long fails; "0s" = never
 ```
 
-Auto K starts from the density spike's numbers (ADR 0001) and learns each
-finished turn's CPU time, memory peak and length from its cgroup. The CPU
+Auto K starts from measured priors (per-turn memory: the real CLIs' turn
+peak on the agent image, claude ~121 MiB and codex ~34 MiB, plus 40 MiB for
+tools; CPU and turn length from the density spike, ADR 0001) and learns
+each finished turn's CPU time, memory peak and length from its cgroup.
+What it learned is kept in `<data_dir>/admission.json` (saved at most every
+5 s and when the daemon stops), so a restart does not start over from the
+priors; delete the file to start cold. The CPU
 budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
 online CPUs; memory is `host.memory` minus the daemon, and each turn's
 estimate must also fit under the high watermark and in the pelican cgroup's
@@ -359,12 +364,25 @@ takes a slot only from a resident idle for 60 s or more and otherwise waits
 (`held: ... none idle for 60 s ...`); raise `max_active_instances` if turns
 on many instances should not take turns being resident. Each turn's reservation (its kind's estimate when it is
 admitted, at least `instance.memory_min`, at most the instance's memory_max)
-is fixed for the turn and is also the governor's memory floor for its
-instance, so a running turn is never squeezed below it; a turn waits while
-the floors in use (every resident's minimum, live turns' reservations) plus
-its own would exceed the governor's pool (minus `parent_reserve` in strict
-mode). Only successful turns teach it, and one odd turn moves the
-estimates by at most 1.41x. All keys apply live
+is the governor's memory floor for its instance, so a running turn is
+never squeezed below it; a turn waits while the floors in use (every
+resident's minimum, live turns' reservations) plus its own would exceed
+the governor's pool (minus `parent_reserve` in strict mode). The
+reservation is a floor, not a ceiling: while the pool has room a live
+turn's `memory.high` is its memory_max, and when a live turn's memory goes
+past its reservation the reservation grows in place (its peak plus 1/8, at
+most memory_max; daemon log `reservation grown to`), which holds new turns
+until it is released. Live peaks also teach the per-kind estimate during
+the turn (bounded steps, raise only), so a cold learner catches up within
+the first wave; finished turns teach it only when they succeeded, and one
+odd turn moves an estimate by at most 1.41x. Under real pool pressure the
+order is: grow live turns (oldest first) → evict idle residents → hold new
+turns → fail a stalled turn. A live turn throttled at its `memory.high`
+(memory.events `high` rising 50/s or more, memory.pressure full avg10 40%
+or more) while the pool cannot raise it to its memory_max sends
+`<instance>.turn.stalled` after 20 s and fails after 60 s with `turn
+stalled: out of memory headroom (pool X MiB, instance ...)` instead of
+running to `agents.turn_timeout`. All keys apply live
 (`pelican config set governor.max_live_turns=8`). `pelican status` shows
 `turns: live L/K`, the queue, the learned numbers and the PSI gate.
 `pelican turn --detach` returns once the turn is queued or started; follow it
