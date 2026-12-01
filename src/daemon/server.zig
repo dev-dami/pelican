@@ -245,7 +245,14 @@ const QueuedTurn = struct {
     announced: bool = false,
     /// A lost-session retry (jf2-turn): never retried again.
     retried: bool = false,
+    /// jf2-author: the position last sent in a `queued` event, and when
+    /// (monotonic ms); a changed position is re-sent at most once a second.
+    sent_pos: usize = 0,
+    sent_ms: i64 = 0,
 };
+/// Least time between two position updates of one queued turn.
+pub const queue_update_ms: i64 = 1000;
+pub const own_turn_why = "waiting for this instance's current turn (one turn at a time per instance)";
 const TurnQueue = admit.Queue(QueuedTurn);
 /// Prompt bytes held by queued turns at most (each prompt < 128 KiB).
 pub const max_queued_prompt_bytes: usize = 64 << 20;
@@ -1049,7 +1056,11 @@ pub const Server = struct {
                 .ok => |rows| {
                     var arr = std.json.Array.init(a);
                     // Non-admins see only their own instances.
-                    for (rows) |r| if (self.mayTouch(c, r.name)) try arr.append(try rowJson(a, r));
+                    for (rows) |r| if (self.mayTouch(c, r.name)) {
+                        var rr = r;
+                        if (std.mem.eql(u8, rr.agent_turn, "idle") and self.turnQueuedFor(rr.name)) rr.agent_turn = "queued";
+                        try arr.append(try rowJson(a, rr));
+                    };
                     var o = Obj.init(a);
                     try o.put(a, "instances", .{ .array = arr });
                     self.sendResult(c, req.id, o.value());
@@ -1535,6 +1546,11 @@ pub const Server = struct {
         return self.turnq.count();
     }
 
+    fn turnQueuedFor(self: *const Server, inst: []const u8) bool {
+        for (self.turnq.items.items) |e| if (std.mem.eql(u8, e.payload.name, inst)) return true;
+        return false;
+    }
+
     fn turnBusy(self: *Server, inst: []const u8) bool {
         for (self.execs.items) |e| if (e.turn != null and std.mem.eql(u8, e.turn_name, inst)) return true;
         return false;
@@ -1750,10 +1766,16 @@ pub const Server = struct {
         const a = ar.allocator();
         var why: ?be.TurnSlots = null;
         const total = self.turnq.count();
+        const ms = loop_mod.nowMs();
         for (self.turnq.items.items, 0..) |*e, i| {
             const q = &e.payload;
-            if (q.announced) continue;
+            // Announced: re-sent only when its place moved, rate-bounded
+            // (a held-back update goes out on a later pump; every tick pumps).
+            const update = q.announced;
+            if (update and (q.sent_pos == i + 1 or ms - q.sent_ms < queue_update_ms)) continue;
             q.announced = true;
+            q.sent_pos = i + 1;
+            q.sent_ms = ms;
             const now = why orelse (self.backend.turnSlots(a, q.name) orelse be.TurnSlots{ .limit = 0, .live = 0, .open = false });
             why = now;
             const conn: ?*Conn = if (q.conn_id != 0) self.conns.get(q.conn_id) else null;
@@ -1762,8 +1784,9 @@ pub const Server = struct {
             o.int(a, "queued", total) catch {};
             o.int(a, "live", now.live) catch {};
             o.int(a, "limit", now.limit) catch {};
-            o.str(a, "why", now.why) catch {};
+            o.str(a, "why", if (self.turnBusy(q.name)) own_turn_why else now.why) catch {};
             o.boolean(a, "detached", q.conn_id == 0) catch {};
+            if (update) o.boolean(a, "update", true) catch {};
             self.turnEvent(conn, q.req_id, q.name, "queued", o.value(), q.owner);
             if (q.reply_conn != 0) {
                 if (self.conns.get(q.reply_conn)) |cn| if (!cn.closing) {
@@ -2304,6 +2327,7 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     }
     if (r.agent.len > 0) {
         try o.str(a, "agent", r.agent);
+        if (r.agent_turn.len > 0) try o.str(a, "turn", r.agent_turn);
         var u = Obj.init(a);
         try u.int(a, "requests", r.agent_requests);
         try u.int(a, "input_tokens", r.agent_input_tokens);

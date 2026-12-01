@@ -217,7 +217,7 @@ pub fn slots(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
 /// starts; turn.start checks the same once more.
 pub fn check(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
     const tmo = config(m).queue_timeout_ms;
-    const meta = m.st.get(name) catch |e| return .{ .queue_timeout_ms = tmo, .err = switch (be.fromError(void, a, "instance", "lookup", e)) {
+    const meta = m.st.get(name) catch |e| return .{ .queue_timeout_ms = tmo, .err = switch (be.lookupError(void, a, name, e)) {
         .fail => |f| f,
         .ok => .{ .code = protocol.code.not_found, .message = "instance not found" },
     } };

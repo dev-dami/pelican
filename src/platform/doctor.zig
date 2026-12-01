@@ -385,16 +385,21 @@ fn daemonView(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
             error.UntrustedDaemon => continue,
         };
         privileged = peer.uid == 0;
-        const environ = std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(arena, "/proc/{d}/environ", .{peer.pid}), arena, .limited(256 * 1024)) catch {
-            v.unknown = try std.fmt.allocPrint(arena, "can't read the environment of the running daemon (pid {d}); run doctor as root", .{peer.pid});
+        // procfs stats as size 0: read to EOF (readProc), never by size.
+        const env_path = try std.fmt.allocPrintSentinel(arena, "/proc/{d}/environ", .{peer.pid}, 0);
+        const env_buf = try arena.alloc(u8, 256 * 1024);
+        const environ = platform.sys.readProc(env_path, env_buf) catch |e| {
+            v.unknown = try std.fmt.allocPrint(arena, "can't read the environment of the running daemon (pid {d}, {s}: {s}); run doctor as root or as the daemon's user", .{ peer.pid, env_path, @errorName(e) });
             break;
         };
-        path = agents.daemon_default_path;
-        var it = std.mem.splitScalar(u8, environ, 0);
-        while (it.next()) |kv| if (std.mem.startsWith(u8, kv, "PATH=")) {
-            path = kv[5..];
-        };
-        v.source = try std.fmt.allocPrint(arena, "the running daemon's PATH (pid {d})", .{peer.pid});
+        const found = environPath(environ);
+        path = found orelse agents.daemon_default_path;
+        v.source = if (found != null)
+            try std.fmt.allocPrint(arena, "the running daemon's PATH (pid {d})", .{peer.pid})
+        else if (environ.len == 0)
+            try std.fmt.allocPrint(arena, "the built-in PATH {s} (the running daemon, pid {d}, has an empty environment)", .{ agents.daemon_default_path, peer.pid })
+        else
+            try std.fmt.allocPrint(arena, "the built-in PATH {s} (the running daemon, pid {d}, has no PATH in its environment)", .{ agents.daemon_default_path, peer.pid });
         break;
     }
     // A configured path does not depend on PATH: resolve it even when the
@@ -402,6 +407,23 @@ fn daemonView(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
     if (v.unknown == null or shell.claude_path.len > 0) v.claude = try agents.resolveDaemonCli(arena, io, false, shell.claude_path, path, privileged);
     if (v.unknown == null or shell.codex_path.len > 0) v.codex = try agents.resolveDaemonCli(arena, io, true, shell.codex_path, path, privileged);
     return v;
+}
+
+/// PATH from a NUL-separated /proc/<pid>/environ (the last one wins, as
+/// getenv's first match is not guaranteed); null when there is none.
+pub fn environPath(environ: []const u8) ?[]const u8 {
+    var path: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, environ, 0);
+    while (it.next()) |kv| if (std.mem.startsWith(u8, kv, "PATH=")) {
+        path = kv[5..];
+    };
+    return path;
+}
+
+test "environPath: PATH from an environ block, null when absent or empty" {
+    try std.testing.expectEqualStrings("/a:/b", environPath("HOME=/root\x00PATH=/a:/b\x00X=1\x00").?);
+    try std.testing.expect(environPath("") == null);
+    try std.testing.expect(environPath("HOME=/\x00") == null);
 }
 
 /// Replace the claude/codex lines (found from this shell) with what the

@@ -404,7 +404,7 @@ pub const Modules = struct {
         m.restoreStorageFreezes();
         // 4. images: the default image must exist for the full rung.
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
-            try m.degrade(no_image_note ++ "; run `pelican image create minimal` before spawning");
+            try m.degrade(no_image_note ++ "; run `pelican image create agent` (agent instances) or `pelican image create minimal` (programs) before spawning");
         // 5. governor (stateful: OOM counters, cooldowns, queue aging).
         m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), governor.policy.fair_share);
         // 6. actions + payload dir (one fresh open per child).
@@ -1486,6 +1486,7 @@ pub const Modules = struct {
         // a2-creds: agent kind + gateway usage; a codex ChatGPT login warns.
         if (turn_mod.readMeta(self, a, r.name)) |am| {
             r.agent = am.kind;
+            r.agent_turn = if (self.turns.map.contains(r.name)) "running" else "idle";
             r.agent_requests = am.usage_requests;
             r.agent_input_tokens = am.usage_input_tokens;
             r.agent_output_tokens = am.usage_output_tokens;
@@ -2516,7 +2517,7 @@ pub const Modules = struct {
             .refuse_not_opted_in, .refuse_caller => return be.fail(H, protocol.code.permission_denied, d.message()),
             .host, .isolated => {},
         }
-        const meta = self.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+        const meta = self.st.get(name) catch |e| return be.lookupError(H, a, name, e);
         // Storage first: an instance it evicted says why, not just "hibernated".
         if (self.storageRefusal(a, name, "exec")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
         if (meta.state == .evicted)
@@ -2528,6 +2529,8 @@ pub const Modules = struct {
             meta.last_active_ms = loop_mod.wallMs();
             return .{ .ok = h };
         }
+        if (!self.hasProgram(name) and turn_mod.readMeta(self, a, name) != null)
+            return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, agent_exec_msg, .{ name, name }) catch "agent instance (per-turn): nothing to exec into");
         if (!self.hasProgram(name))
             return be.fail(H, protocol.code.no_program, std.fmt.allocPrint(a, "instance {s} has no program; spawn it with -- <command>", .{name}) catch "instance has no program; spawn it with -- <command>");
         if (self.adopted.contains(name))
@@ -2692,7 +2695,7 @@ pub const Modules = struct {
     /// and charged, and a later hibernate or destroy retries.
     fn hibernate(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
         const S = []const u8;
-        const meta = self.st.get(name) catch |e| return be.fromError(S, a, "instance", "lookup", e);
+        const meta = self.st.get(name) catch |e| return be.lookupError(S, a, name, e);
         // Its processes end: files they held open unlinked are freed.
         self.stor.markDirty(name);
         if (meta.state == .evicted and !self.groups.contains(name)) return .{ .ok = "evicted" };
@@ -2749,7 +2752,7 @@ pub const Modules = struct {
         self.holdEvents();
         defer self.releaseEvents();
         const S = []const u8;
-        const meta = self.st.get(name) catch |e| return be.fromError(S, a, "instance", "lookup", e);
+        const meta = self.st.get(name) catch |e| return be.lookupError(S, a, name, e);
         switch (op) {
             .checkpoint => {
                 const info = self.st.checkpoint(name, null, null) catch |e| return be.fromError(S, a, "store", "checkpoint", e);
@@ -3046,7 +3049,7 @@ pub const Modules = struct {
         var have_image: ?bool = null;
         for (self.degraded.items) |d| {
             if (std.mem.startsWith(u8, d, no_image_note)) {
-                if (have_image == null) have_image = images.defaultImage(a, self.io, self.paths.data_dir) != null;
+                if (have_image == null) have_image = images.defaultImage(a, self.io, self.paths.data_dir) != null or images.defaultAgentImage(a, self.io, self.paths.data_dir) != null;
                 if (have_image.?) continue;
             }
             out.append(a, d) catch return self.degraded.items;
@@ -4128,6 +4131,9 @@ pub fn configFile(a: std.mem.Allocator, paths: Paths) []const u8 {
 }
 
 const no_image_note = "images: no image built";
+/// exec on an agent instance (jf2-author): it runs no process between
+/// turns, so there is nothing to enter. Says how to get files in.
+const agent_exec_msg = "instance '{s}' is an agent instance (per-turn): no process runs between turns, so there is nothing to exec into. Copy files in with `pelican write {s} <path> <file>` (a repo: write a tarball, then ask a turn to unpack it, e.g. `tar xzf repo.tgz`), or let the agent fetch it in a turn (git clone; needs network)";
 
 /// Status capacity line; no instance count when the per-instance estimate
 /// rounds to 0 MiB (it would read "8192 active instances at ~0 MiB").

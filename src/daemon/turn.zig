@@ -763,7 +763,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return be.fail(H, protocol.code.bad_params, "prompt must be 1 byte or more with no NUL");
     if (req.prompt.len > max_prompt)
         return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (it is passed as one command-line argument, limit 128 KiB)", .{ req.prompt.len, max_prompt });
-    var meta = m.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+    var meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
     var am = readMeta(m, a, name) orelse
         return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
     const kind = agents.Kind.parse(am.kind).?;
@@ -780,7 +780,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .fail => |f| return be.fail(H, f.code, std.fmt.allocPrint(a, "instance '{s}' was evicted by the daemon and could not be resumed for this turn: {s}", .{ name, f.message }) catch f.message),
             .ok => {},
         }
-        meta = m.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+        meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
         if (meta.state == .evicted) return failMsg(a, protocol.code.busy, "instance '{s}' was evicted by the daemon and its resume is queued (no capacity yet); retry shortly", .{name});
         notices.append(a, "the instance had been evicted by the daemon (idle or memory pressure); it was resumed for this turn") catch {};
         m.say("turn on {s}: resumed the evicted instance for this turn", .{name});
