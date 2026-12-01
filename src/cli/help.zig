@@ -210,6 +210,26 @@ pub const commands = [_]Command{
     },
     .{ .name = "session ls", .group = .instances, .summary = "list an instance's agent sessions", .usage = "session ls <name> [--json]" },
     .{ .name = "session close", .group = .instances, .summary = "forget an agent session", .usage = "session close <name> <session>" },
+    .{ .name = "gc", .group = .instances, .summary = "delete old agent session transcripts", .usage = "gc [<name>] [--dry-run] [--json]", .body =
+    \\Frees disk held by agent CLI session transcripts (claude's
+    \\.claude/projects, codex's .codex/sessions) in the agent home. Removes,
+    \\per instance: transcripts of closed sessions older than
+    \\[gc] closed_session_keep_days, transcripts of no live session older
+    \\than transcript_keep_days, then the oldest non-live ones while the
+    \\total is above transcript_max_bytes_per_instance. A live session's
+    \\transcript (the one a resume needs) and the workspace are never
+    \\touched; an instance with a running turn is skipped. Files are
+    \\deleted whole, never compressed.
+    \\
+    \\Without <name> it covers every instance you own (an admin: all).
+    \\--dry-run prints what would go and deletes nothing. The daemon also
+    \\runs this every [gc] interval.
+    \\
+    \\Example:
+    \\  pelican gc --dry-run
+    \\  pelican gc helper
+    \\
+    },
     .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <name> <path> [--offset N] [--length N]", .body =
     \\Writes the contents of <path>, relative to the instance workspace,
     \\to stdout.

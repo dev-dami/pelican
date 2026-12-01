@@ -1514,6 +1514,73 @@ pelican checkpoint create list c1           # explicit form: an instance named "
   the total. `destroy` removes an instance's checkpoints with it. Events:
   `instance.checkpointed`, `instance.restored`, `instance.forked`.
 
+## Session transcript GC (`[gc]`, `pelican gc`)
+
+A long-running agent instance grows without bound: every session leaves its
+transcript in the agent home (`$HOME` of a turn, `<data dir>/instances/<name>/agent`).
+Claude Code keeps them at `.claude/projects/<cwd>/<session id>.jsonl`, Codex at
+`.codex/sessions/<Y>/<M>/<D>/rollout-<time>-<session id>.jsonl`, and the CLI
+resumes a session from exactly that file. The daemon deletes the ones nothing
+will resume. Per instance, in this order:
+
+1. the transcript of a **closed** session (`pelican session close` notes its
+   id) older than `closed_session_keep_days` (default 7);
+2. a transcript that belongs to **no live session** older than
+   `transcript_keep_days` (default 30);
+3. still above `transcript_max_bytes_per_instance` (default 256MiB, all
+   transcripts counted): the oldest non-live ones, until under it.
+
+```toml
+[gc]
+enabled = true                                   # the periodic run; `pelican gc` works either way
+transcript_keep_days = 30
+transcript_max_bytes_per_instance = "256MiB"     # 0 = no cap
+closed_session_keep_days = 7
+interval = "1h"                                  # at least 1s
+```
+
+All five are operator ceilings, read live (`pelican config reload`). What is
+never touched:
+
+- the transcript of a **live** session (the one `session ls` shows as its
+  harness session, which a resume needs), however old or big; a session
+  whose records cannot all be read makes the instance be skipped;
+- anything modified in the last 5 minutes;
+- the workspace, `sessions/*.json`, credentials, anything that is not a
+  plain `*.jsonl` transcript at the CLI's own path depth;
+- symlinks (never followed, never removed), files owned by another uid than
+  the instance's, files with more than one hard link;
+- an instance with a running turn (skipped; the next run takes it).
+
+Files are deleted whole. There is no compaction: a compressed transcript
+could not be resumed, so the choice is keep or delete. The walk goes by file
+descriptors (`openat` with `O_NOFOLLOW`, `statx` without following), and each
+removal re-checks the file (same size and mtime, still the instance's) just
+before it unlinks it.
+
+The governor tick runs a pass every `interval`, starting the first one
+shortly after the daemon starts, a few instances per tick under an entry
+budget (20000 directory entries a tick), so a host with thousands of
+instances never stalls a tick. A tree above 200000 entries is cut off: its
+age rules apply to what was read, its byte cap does not.
+
+On demand:
+
+```
+pelican gc                    # every instance you own (an admin: all)
+pelican gc helper --dry-run   # what would go, and how many bytes, deleting nothing
+pelican gc helper --json
+```
+
+It prints, per instance, the files removed (or that would be) with the rule
+that picked each, and the bytes freed. A non-owner gets `permission_denied`
+for someone else's instance. `pelican status` has a `gc:` line (when the last
+run was, by whom, files and bytes, and the total freed); `pelican metrics`
+has `pelican_gc_files_removed_total`, `pelican_gc_bytes_freed_total` and
+`pelican_gc_last_run_timestamp_seconds`. After a removal the instance's
+storage is measured again at the next scan, so `status <name>` and the
+storage quota follow within a tick or two.
+
 ## Disk full
 
 When the data dir's filesystem is full, commands fail with "no space left on

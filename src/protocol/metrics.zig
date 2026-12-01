@@ -143,6 +143,13 @@ pub const Snapshot = struct {
     sched_external: []const u8 = "none",
     sched_accepted: u64 = 0,
     sched_refused: u64 = 0,
+    /// c4-gc: transcripts removed and bytes freed by the agent-session GC
+    /// since the daemon started; the last run's wall ms (0 = none yet).
+    /// `gc_reported` = the daemon reports them.
+    gc_reported: bool = false,
+    gc_files_total: u64 = 0,
+    gc_bytes_total: u64 = 0,
+    gc_last_ms: u64 = 0,
 };
 
 /// Column order of a compact row array.
@@ -173,6 +180,13 @@ pub fn toJson(a: std.mem.Allocator, s: *const Snapshot) error{OutOfMemory}!std.j
         try sc.put(a, "accepted", uint(s.sched_accepted));
         try sc.put(a, "refused", uint(s.sched_refused));
         try o.put(a, "scheduler", .{ .object = sc });
+    }
+    if (s.gc_reported) {
+        var gc: std.json.ObjectMap = .empty;
+        try gc.put(a, "files_total", uint(s.gc_files_total));
+        try gc.put(a, "bytes_total", uint(s.gc_bytes_total));
+        try gc.put(a, "last_ms", uint(s.gc_last_ms));
+        try o.put(a, "gc", .{ .object = gc });
     }
     var c: std.json.ObjectMap = .empty;
     var turns = std.json.Array.init(a);
@@ -289,6 +303,12 @@ pub fn fromJson(a: std.mem.Allocator, v: std.json.Value) error{ OutOfMemory, Bad
         s.sched_accepted = getU(sc.get("accepted"));
         s.sched_refused = getU(sc.get("refused"));
     };
+    if (o.get("gc")) |gv| if (gv == .object) {
+        s.gc_reported = true;
+        s.gc_files_total = getU(gv.object.get("files_total"));
+        s.gc_bytes_total = getU(gv.object.get("bytes_total"));
+        s.gc_last_ms = getU(gv.object.get("last_ms"));
+    };
     if (o.get("counters")) |cv| if (cv == .object) {
         const c = cv.object;
         if (c.get("turns")) |t| if (t == .array) for (t.array.items, 0..) |row, k| {
@@ -393,6 +413,14 @@ pub fn writePrometheus(w: *std.Io.Writer, s: *const Snapshot, per_instance: bool
         try head(w, "pelican_scheduler_external_proposals_total", "counter", "External proposals, by outcome.");
         try w.print("pelican_scheduler_external_proposals_total{{result=\"accepted\"}} {d}\n", .{s.sched_accepted});
         try w.print("pelican_scheduler_external_proposals_total{{result=\"refused\"}} {d}\n", .{s.sched_refused});
+    }
+    if (!s.scoped and s.gc_reported) {
+        try head(w, "pelican_gc_bytes_freed_total", "counter", "Bytes of agent session transcripts removed by the disk GC.");
+        try w.print("pelican_gc_bytes_freed_total {d}\n", .{s.gc_bytes_total});
+        try head(w, "pelican_gc_files_removed_total", "counter", "Agent session transcript files removed by the disk GC.");
+        try w.print("pelican_gc_files_removed_total {d}\n", .{s.gc_files_total});
+        try head(w, "pelican_gc_last_run_timestamp_seconds", "gauge", "Unix time of the last GC run (0 = none yet).");
+        try w.print("pelican_gc_last_run_timestamp_seconds {d}\n", .{s.gc_last_ms / 1000});
     }
     try writeTail(w, s, per_instance);
 }

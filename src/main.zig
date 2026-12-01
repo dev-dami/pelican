@@ -72,6 +72,7 @@ pub const routes = [_]Route{
     .{ .name = "session open", .run = viaClient(.session_open) },
     .{ .name = "session ls", .run = viaClient(.session_list) },
     .{ .name = "session close", .run = viaClient(.session_close) },
+    .{ .name = "gc", .run = viaClient(.gc) },
     .{ .name = "top", .run = client.top.cmdTop },
     .{ .name = "term", .run = client.term.cmdTerm },
     .{ .name = "metrics", .run = client.top.cmdMetrics },

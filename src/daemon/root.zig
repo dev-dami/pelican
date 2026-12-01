@@ -486,4 +486,5 @@ test {
     _ = @import("proc.zig");
     _ = @import("profiles.zig");
     _ = @import("lifecycle.zig");
+    _ = @import("gc.zig");
 }

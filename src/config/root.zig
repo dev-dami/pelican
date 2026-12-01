@@ -205,6 +205,26 @@ pub const Scheduler = struct {
 
 pub const Compression = enum { none, lz4 };
 
+/// `[gc]` (card c4-gc): disk GC of agent CLI session transcripts. All
+/// values are operator ceilings, read live (a reload applies at the next
+/// run). Only transcripts the CLI would resume from are ever removed, and
+/// only whole (never compressed); a live session's current one never.
+pub const Gc = struct {
+    /// false: no periodic run (`pelican gc` still works).
+    enabled: bool = true,
+    /// Transcripts of no live session older than this go (0 = keep none
+    /// beyond the closed-session rule and the byte cap).
+    transcript_keep_days: u32 = 30,
+    /// Per instance: transcripts together above this lose their oldest
+    /// non-live files first (0 = no cap).
+    transcript_max_bytes_per_instance: u64 = 256 * 1024 * 1024,
+    /// Transcripts of a closed session go after this many days.
+    closed_session_keep_days: u32 = 7,
+    /// How often the periodic run starts (it works through the instances
+    /// a few per governor tick).
+    interval_ms: u64 = 60 * 60_000,
+};
+
 pub const Hibernation = struct {
     enabled: bool = true,
     /// An instance with no CPU or IO activity for this long is hibernated.
@@ -477,6 +497,7 @@ pub const Config = struct {
     instance: Instance = .{},
     scheduler: Scheduler = .{},
     hibernation: Hibernation = .{},
+    gc: Gc = .{},
     security: Security = .{},
     agents: Agents = .{},
     governor: Governor = .{},
@@ -523,7 +544,7 @@ fn kindOf(comptime field: []const u8) Kind {
     @setEvalBranchQuota(10_000);
     if (comptime std.mem.endsWith(u8, field, "_ms")) return .duration_ms;
     if (comptime std.mem.eql(u8, field, "network_bandwidth")) return .rate;
-    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate", "gateway.max_request_body", "max_prompt", "max_prompt_upload", "max_queued_prompts", "max_raw_write", "max_upload", "proc_ring", "max_line" }) |n| {
+    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate", "gateway.max_request_body", "max_prompt", "max_prompt_upload", "max_queued_prompts", "max_raw_write", "max_upload", "proc_ring", "max_line", "transcript_max_bytes_per_instance" }) |n| {
         if (comptime std.mem.eql(u8, field, n)) return .size;
     }
     return .plain;
@@ -1418,6 +1439,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
         return P.mk(arena, "hibernation.idle_timeout", "hibernation.idle_timeout must be greater than 0 when hibernation is enabled", .{});
+    if (c.gc.interval_ms < 1000)
+        return P.mk(arena, "gc.interval", "gc.interval must be at least 1s", .{});
     {
         const l = c.limits;
         if (l.max_connections == 0) return P.mk(arena, "limits.max_connections", "limits.max_connections must be at least 1", .{});
@@ -1868,6 +1891,8 @@ pub const Changes = struct {
     instance: bool = false,
     scheduler: bool = false,
     hibernation: bool = false,
+    /// Live: read on every run.
+    gc: bool = false,
     security: bool = false,
     agents: bool = false,
     governor: bool = false,
@@ -2020,6 +2045,13 @@ pub const default_template =
     \\compression = "lz4"        # "lz4" or "none"
     \\lazy_restore = true
     \\suspend_enabled = false    # freeze idle instances in memory before hibernating
+    \\
+    \\[gc]
+    \\enabled = true                       # periodic disk GC of agent session transcripts (pelican gc runs it now)
+    \\transcript_keep_days = 30            # transcripts of no live session older than this are deleted
+    \\transcript_max_bytes_per_instance = "256MiB"   # over this, the oldest non-live transcripts go first
+    \\closed_session_keep_days = 7         # transcripts of a closed session are deleted after this many days
+    \\interval = "1h"                      # how often the periodic run starts
     \\
     \\[security]
     \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)

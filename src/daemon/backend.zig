@@ -229,6 +229,39 @@ pub const SessionRow = struct {
     turn: []const u8 = "idle",
 };
 
+/// c4-gc: a `gc` request: the instances to sweep (already scoped to what
+/// the caller may touch) and whether to only report.
+pub const GcRequest = struct {
+    instances: []const []const u8,
+    dry_run: bool = false,
+};
+
+pub const GcRemoved = struct { path: []const u8, bytes: u64, reason: []const u8 };
+
+pub const GcInstance = struct {
+    instance: []const u8,
+    files: u64 = 0,
+    bytes: u64 = 0,
+    /// Live-session transcripts kept / transcripts found.
+    live: u32 = 0,
+    seen: u32 = 0,
+    seen_bytes: u64 = 0,
+    /// Why the instance was not swept ("" = it was).
+    skipped: []const u8 = "",
+    /// The walk hit its entry limit (the byte cap was not enforced).
+    truncated: bool = false,
+    failed: u32 = 0,
+    /// The first removed (or, in a dry run, removable) files.
+    removed: []const GcRemoved = &.{},
+};
+
+pub const GcResult = struct {
+    dry_run: bool,
+    instances: []const GcInstance,
+    files: u64,
+    bytes: u64,
+};
+
 pub const SessionOpen = struct {
     session: []const u8,
     agent: []const u8,
@@ -451,6 +484,17 @@ pub const Status = struct {
     /// dx-sched: the active [scheduler] policy and the external proposer's
     /// last exchange; null = not reported. Strings are static.
     scheduler: ?Scheduler = null,
+    /// c4-gc: the last GC run and the running totals; null = not reported.
+    gc: ?Gc = null,
+    pub const Gc = struct {
+        /// Wall ms of the last run (0 = none yet), its totals and who ran it.
+        last_ms: i64 = 0,
+        last_files: u64 = 0,
+        last_bytes: u64 = 0,
+        last_dry_run: bool = false,
+        files_total: u64 = 0,
+        bytes_total: u64 = 0,
+    };
     pub const Queued = struct { name: []const u8, reason: []const u8 };
     pub const Scheduler = struct {
         policy: []const u8,
@@ -610,6 +654,8 @@ pub const Backend = struct {
         session_open: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, spec: SessionOpen) Outcome(void) = null,
         session_list: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) Outcome([]const SessionRow) = null,
         session_close: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, session: []const u8) Outcome(void) = null,
+        /// c4-gc: sweep agent session transcripts now (feature `gc`).
+        gc: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: GcRequest) Outcome(GcResult) = null,
         /// dx-limits: the live `[limits]` and the effective default turn
         /// timeout (read per request, so a reload applies to new requests).
         /// null = built-in defaults.

@@ -67,7 +67,7 @@ behaviour:
 ```
 > {"v":1,"id":1,"method":"hello","params":{"version":1,"features":["uploads","durable"],"limits":{"max_execs":64,"turn_timeout_ms":3600000,"on_disconnect":"detach"}}}
 < {"v":1,"id":1,"result":{"server":"pelican 0.3.0","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216,
-   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles","lifecycle","scheduler","ports"],
+   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles","lifecycle","scheduler","ports","gc"],
    "limits":{"max_execs":24,"max_execs_ceiling":24,"max_prompt":126976,"max_prompt_upload":8388608,"max_raw_write":16777216,
              "max_upload":4294967296,"max_uploads":8,"upload_resume_ms":600000,"turn_timeout_ms":3600000,
              "max_turn_timeout_ms":21600000,"on_disconnect":"detach","proc_ring":1048576,"max_durable_procs":32,"auto_wake":false}}}
@@ -896,6 +896,36 @@ cgroup leaf of the instance group: `p-<name>` (named processes), `x-<seq>`
 - Not yet in this daemon: concurrent turns in different sessions of one
   instance (one turn at a time per instance, as in v0.2), per-process
   `limits`, `durable`/`log`. See ADR 0002 §1.
+
+### gc (feature `gc`; card c4-gc)
+
+Deletes agent session transcripts nothing will resume (see INSTALL, "Session
+transcript GC"). Params: `instance` (optional; without it every instance the
+peer owns, an admin gets all), `dry_run` (bool, default false: report only).
+An instance the peer does not own is `permission_denied`; an unknown one
+`not_found`. The daemon runs the same code every `[gc] interval`.
+
+```
+> {"v":1,"id":9,"method":"gc","params":{"instance":"helper","dry_run":true}}
+< {"v":1,"id":9,"result":{"dry_run":true,"files":3,"bytes":147244,"instances":[
+   {"instance":"helper","files":3,"bytes":147244,"live":2,"seen":7,"seen_bytes":2650000,
+    "removed":[{"path":".claude/projects/-workspace/45956e1f-....jsonl","bytes":147211,
+                "reason":"closed session past closed_session_keep_days"}]}]}}
+```
+
+Per instance: `files` / `bytes` removed (would be, in a dry run), `live`
+transcripts kept and `seen` found (`seen_bytes`), `removed` the first 64
+files with the rule that picked each (`closed session past
+closed_session_keep_days`, `no live session, past transcript_keep_days`,
+`over transcript_max_bytes_per_instance (oldest first)`), `skipped` (a
+reason string, present when nothing was done: "a turn is running", "a
+session record is unreadable", ...), `truncated` (the walk hit its entry
+limit, the byte cap was not applied) and `failed` (files that changed or
+could not be removed). `status` carries a `gc` object (`last_ms`,
+`last_files`, `last_bytes`, `last_dry_run`, `files_total`, `bytes_total`) and
+a `gc:` line in `details`; `metrics` carries `gc` totals and the Prometheus
+text has `pelican_gc_files_removed_total`, `pelican_gc_bytes_freed_total` and
+`pelican_gc_last_run_timestamp_seconds`.
 
 ### checkpoint, hibernate, resume, destroy
 
