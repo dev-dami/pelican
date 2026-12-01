@@ -381,8 +381,10 @@ pub fn grownReserve(reserve: u64, peak: u64, memory_max: u64) u64 {
 /// its memory.pressure full avg10, its cpu.stat usage_usec, and whether the
 /// pool blocks it: its memory.high is under both its memory_max and its
 /// applied memory.max (else its own limit binds, not the pool). A tick
-/// counts as stalling while the pool blocks it, its CPU use since the last
-/// tick is under stall_cpu_permille of one CPU, and it presses on
+/// counts as stalling while the pool blocks it, its user CPU since the
+/// last tick is under stall_cpu_permille of one CPU (user time: a task
+/// throttled at memory.high burns system time in reclaim, ~30% of a CPU on
+/// this host [observed], which is no progress), and it presses on
 /// memory.high (`high` events rose since the last tick, or memory PSI full
 /// avg10 is at or over stall_psi_full). A turn waiting on the model uses
 /// little CPU too, but raises no `high` events and no memory PSI.
@@ -409,7 +411,7 @@ pub const Stall = struct {
         high_events: u64,
         /// memory.pressure full avg10 (%) of the instance; NaN = unknown.
         psi_full: f32 = 0,
-        /// cpu.stat usage_usec of the instance (cumulative).
+        /// cpu.stat user_usec of the instance (cumulative).
         cpu_usec: u64 = 0,
         /// The pool blocks this turn's growth: memory.high < memory_max and
         /// memory.high < its applied memory.max.

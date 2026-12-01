@@ -308,7 +308,7 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
      that warm it.
   6. Stall detection (`admit.Stall`): a turn counts as stalling while the
      POOL blocks its growth (its memory.high under both its memory_max and
-     its applied memory.max), its CPU use is under 10% of one CPU, and it
+     its applied memory.max), its user CPU is under 10% of one CPU (reclaim burns system time; that is no progress), and it
      presses on memory.high (`memory.events high` rose since the last
      tick, or memory.pressure full avg10 ≥ 40%). A turn waiting on the
      model uses little CPU too but presses on nothing. 20 s publishes

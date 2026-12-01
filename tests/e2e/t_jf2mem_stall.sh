@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # jf2-mem (r181): a turn the POOL starves is reported, then failed, and its
 # reservation goes to the next queued turn. Real daemon, real codex CLI, the
-# local mock LLM (tests/e2e/a2_agent_mock.js), root only.
+# local mock LLM (tests/e2e/a2_agent_mock.js), root only. Turn 1 runs on claude
+# (its Bash tool timeout set to 600 s: codex's own tool timer fired first),
+# turn 2 on codex.
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_jf2mem_stall.sh
 #
-# host.memory 640 MiB = instance memory_max, max_live_turns 1, two codex
-# instances. Turn 1's tool grows until the kernel throttles it at its
+# host.memory 640 MiB = instance memory_max, max_live_turns 1, two
+# instances (claude h1, codex h2). Turn 1's tool grows until the kernel throttles it at its
 # memory.high (the pool: lend_reserve and the daemon's share keep its high
 # under memory_max and under its memory.max), then keeps allocating and
 # freeing a 16 MiB chunk over the high: it presses on memory.high with
@@ -25,7 +27,8 @@ PELICAN="${PELICAN:-$repo/zig-out/bin/pelican}"
 [[ -x "$PELICAN" ]] || { echo "t_jf2mem_stall: no binary at $PELICAN" >&2; exit 2; }
 MOCK="${A2T_MOCK:-$repo/tests/e2e/a2_agent_mock.js}"
 [[ $(id -u) -eq 0 ]] || { echo "SKIP: root only (the rootless rung has no memory.high per instance here)"; exit 0; }
-command -v node >/dev/null && command -v codex >/dev/null && command -v python3 >/dev/null || { echo "SKIP: needs node, codex, python3"; exit 0; }
+command -v node >/dev/null && command -v claude >/dev/null && command -v codex >/dev/null && command -v python3 >/dev/null || { echo "SKIP: needs node, claude, codex, python3"; exit 0; }
+CL="${A2T_CLAUDE:-$(readlink -f "$(command -v claude)")}"
 CX="${A2T_CODEX:-}"
 if [[ -z $CX ]]; then
   js="$(readlink -f "$(command -v codex)")"
@@ -84,7 +87,7 @@ urlenc() { node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "
 # for ever (mmap/munmap: every round charges fresh pages).
 hog='import mmap, time
 def touch(n):
-    m = mmap.mmap(-1, n)
+    m = mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     for i in range(0, n, 4096):
         m[i] = 1
     return m
@@ -97,9 +100,11 @@ while True:
 while True:
     touch(16 << 20).close()'
 mockset "/__set?always=1"
+mockset "/__set?bash_timeout=600000"
 mockset "/__set?cmd=$(urlenc "python3 -c '$hog'")"
 
-printf 'sk-fake-%s-openaikey\n' "$$" >"$work/etc/openai.key"; chmod 600 "$work/etc/openai.key"
+printf 'sk-ant-fake-%s-claudekey\n' "$$" >"$work/etc/claude.key"; printf 'sk-fake-%s-openaikey\n' "$$" >"$work/etc/openai.key"
+chmod 600 "$work/etc/claude.key" "$work/etc/openai.key"
 cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
 [host]
 memory = "640MiB"
@@ -115,11 +120,14 @@ network = "host"
 sandbox_user = "$sb"
 
 [agents]
+claude = "$CL"
 codex = "$CX"
+claude_base_url = "http://127.0.0.1:$PORT"
 codex_base_url = "http://127.0.0.1:$PORT/v1"
 turn_timeout = "400s"
 
 [agents.creds]
+claude_api_key_file = "$work/etc/claude.key"
 openai_api_key_file = "$work/etc/openai.key"
 
 [agents.gateway]
@@ -137,7 +145,8 @@ up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; slee
 if [[ $up -eq 1 ]]; then ok "daemon up"; else notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
 base="/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/$daemon_pid/cgroup")"; base="${base%/runtime}"
 oom0="$(sed -n 's/^oom_kill //p' "$base/memory.events" 2>/dev/null)"
-for i in h1 h2; do P spawn "$i" --agent codex --model gpt-5.1-codex >/dev/null 2>&1 || notok "spawn $i"; done
+P spawn h1 --agent claude >/dev/null 2>&1 || notok "spawn h1"
+P spawn h2 --agent codex --model gpt-5.1-codex >/dev/null 2>&1 || notok "spawn h2"
 P await 'h1.turn.stalled' --count 1 --timeout 300s --json >"$work/await-stalled.jsonl" 2>&1 &
 await_pid=$!
 sleep 0.3
@@ -156,7 +165,7 @@ check "turn 1 is reported stalled (log 'stalled for', after ${t_rep} s)" grep -a
 mockset "/__set?cmd=$(urlenc 'echo ok')"
 wait "$await_pid"
 check "h1.turn.stalled reached an awaiter" grep -q 'turn.stalled' "$work/await-stalled.jsonl" || diag "$(head -c 400 "$work/await-stalled.jsonl")"
-i1="$(find "$base" -maxdepth 2 -path '*/i-*' -name memory.high 2>/dev/null | head -1)"
+i1="$base/i-h1/memory.high"; i1v="$(cat "$i1" 2>/dev/null)"
 wait "$t1_pid"; rc1=$?
 t_fail=$(( $(date +%s) - t0 ))
 check "turn 1 fails 'turn stalled' (rc $rc1, after ${t_fail} s, before turn_timeout)" bash -c '[[ $1 -ne 0 ]] && grep -aq "turn stalled" "$2" && [[ $3 -lt 380 ]]' _ "$rc1" "$work/t1.err" "$t_fail" \
@@ -168,7 +177,7 @@ check "nothing was OOM-killed (parent oom_kill ${oom0:-?} -> ${oom1:-?})" test "
 out="$(P status 2>&1)"
 check "reservation released: status live 0 after both turns" grep -q "turns: live 0/1" <<<"$out" || diag "$(grep turns: <<<"$out")"
 check "turn 1's failure carries the stall reason" grep -aq 'out of memory headroom' "$work/t1.err" || diag "$(tail -2 "$work/t1.err")"
-[[ -n $i1 ]] && diag "instance high during the stall: $(cat "$i1" 2>/dev/null)"
+diag "instance h1 memory.high during the stall: ${i1v:-?}"
 diag "$(grep -a 'stalled for\|reservation grown' "$logf" | head -3)"
 pg="$(pgrep -f 'mmap.mmap' | head -3)"
 check "no hog process left" test -z "$pg"

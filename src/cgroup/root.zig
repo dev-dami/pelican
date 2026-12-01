@@ -1484,6 +1484,9 @@ pub const Stats = struct {
     memory_pressure: Psi = .{},
     cpu_pressure: Psi = .{},
     cpu_usage_usec: u64 = 0,
+    /// cpu.stat user_usec: CPU spent in user space (system time includes
+    /// the kernel reclaiming on the cgroup's behalf).
+    cpu_user_usec: u64 = 0,
     pids_current: u64 = 0,
 };
 
@@ -1510,6 +1513,7 @@ pub fn stats(g: Group) Error!Stats {
     s.cpu_pressure = try readPsi(g, .cpu);
     const cs = try fsE(fs.read(g.fd, "cpu.stat", &b));
     s.cpu_usage_usec = parse.keyed(cs, "usage_usec") orelse 0;
+    s.cpu_user_usec = parse.keyed(cs, "user_usec") orelse 0;
     if (g.ctl.pids) s.pids_current = try readNum(g, "pids.current");
     return s;
 }

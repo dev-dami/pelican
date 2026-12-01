@@ -268,7 +268,7 @@ fn stallCheck(m: *Modules, name: []const u8, lv: *Live, g: cgroup.Group, s: cgro
     const blocked = (lv.memory_max == 0 or high < lv.memory_max) and high < hard;
     const due = if (lv.stall.since_ms) |since| now - since >= stall_limits.fail_ms else false;
     const may_fail = !due or !othersCanYield(m, name, lv);
-    const v = lv.stall.stepWith(.{ .now_ms = now, .high_events = s.events_high, .psi_full = s.memory_pressure.full.avg10, .cpu_usec = s.cpu_usage_usec, .pool_blocked = blocked, .may_fail = may_fail }, stall_limits);
+    const v = lv.stall.stepWith(.{ .now_ms = now, .high_events = s.events_high, .psi_full = s.memory_pressure.full.avg10, .cpu_usec = s.cpu_user_usec, .pool_blocked = blocked, .may_fail = may_fail }, stall_limits);
     if (v != .report and v != .fail) return;
     const oa = m.out_arena.allocator();
     const reason = std.fmt.allocPrint(oa, "out of memory headroom (pool {d} MiB, instance {s} at {d} MiB of memory.high {d} MiB, memory_max {d} MiB; memory.pressure full {d:.0}%)", .{ m.floorPool() >> 20, name, s.memory_current >> 20, high >> 20, lv.memory_max >> 20, s.memory_pressure.full.avg10 }) catch "out of memory headroom";

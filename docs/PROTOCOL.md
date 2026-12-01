@@ -376,7 +376,7 @@ the memory headroom (`memory.max - memory.current`) for even one turn: then
 the first turn waits too.
 
 A running turn the pool starves (card jf2-mem: its memory.high below both
-the instance's memory_max and its applied memory.max, under 10% of one CPU,
+the instance's memory_max and its applied memory.max, under 10% of one CPU in user time,
 and pressing on memory.high: memory.events `high` rising or memory.pressure
 full avg10 40% or more) sends `<instance>.turn.stalled` (`instance`,
 `reason`, `stalled_ms` 20000, `fails_in_ms` 100000) to its owner's `await`s
