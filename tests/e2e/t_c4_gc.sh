@@ -37,9 +37,13 @@ CL="$(readlink -f "$(command -v claude)")"
 work="$(mktemp -d /tmp/pelican-c4gc-XXXX)"; chmod 755 "$work"
 cg="/sys/fs/cgroup/pelican-test-c4gc-$$"
 sb="ptgc$$"; sb="${sb:0:31}"
-st="ptgs$$"; st="${st:0:31}"
+st="ptgs$$"; st="${st:0:31}"; sg="ptgg$$"; sg="${sg:0:31}"
 useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb"; exit 1; }
-sb_created=1 st_created=0 daemon_pid="" mock_pid=""
+sb_created=1 st_created=0 sg_created=0 daemon_pid="" mock_pid=""
+if groupadd --system "$sg" 2>/dev/null; then
+  sg_created=1
+  useradd --system --no-create-home --shell /usr/sbin/nologin -g "$sg" "$st" 2>/dev/null && st_created=1
+fi
 kill_cgroup_tree() {
   local d; [[ -d $1 ]] || return 0
   while IFS= read -r d; do echo 1 >"$d/cgroup.kill" 2>/dev/null; done < <(find "$1" -depth -type d)
@@ -61,6 +65,7 @@ cleanup() {
   rm -rf "$work"
   if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null; sleep 0.2; userdel "$sb" 2>/dev/null; fi
   if [[ $st_created -eq 1 ]]; then userdel "$st" 2>/dev/null; fi
+  if [[ $sg_created -eq 1 ]]; then groupdel "$sg" 2>/dev/null; fi
 }
 trap cleanup EXIT
 
@@ -97,6 +102,7 @@ memory_max = "256MiB"
 [security]
 network = "host"
 sandbox_user = "$sb"
+$([[ $sg_created -eq 1 ]] && printf 'socket_group = "%s"\n' "$sg")
 
 [agents]
 claude = "$CL"
@@ -247,22 +253,16 @@ out="$(P gc g1 2>&1)"
 [[ ! -e $pdir/orphan-off.jsonl ]] && ok "pelican gc still works on demand when the periodic pass is off" || { notok "on-demand gc while disabled"; diag "$out"; }
 
 # ---------------- owner scoping ----------------
-if useradd --system --no-create-home --shell /usr/sbin/nologin "$st" 2>/dev/null; then
-  st_created=1
-  # The daemon's socket is root-only unless the user is an admin; a stranger
-  # that can connect (socket group) must not gc someone else's instance.
-  sock="$PELICAN_RUN_DIR/pelican.sock"
-  if [[ -S $sock ]]; then
-    chmod 0777 "$PELICAN_RUN_DIR" "$sock" 2>/dev/null
-    out="$(setpriv --reuid="$st" --regid="$st" --clear-groups env PELICAN_SOCKET="$sock" "$PELICAN" gc g1 2>&1)"; rc=$?
-    if [[ $rc -ne 0 ]] && grep -q 'not yours' <<<"$out"; then ok "a non-owner cannot gc someone else's instance"; else notok "non-owner gc: rc=$rc $out"; fi
-    out="$(setpriv --reuid="$st" --regid="$st" --clear-groups env PELICAN_SOCKET="$sock" "$PELICAN" gc 2>&1)"; rc=$?
-    if [[ $rc -eq 0 ]] && ! grep -q 'g1' <<<"$out"; then ok "a non-owner's bare 'gc' covers none of someone else's instances"; else notok "non-owner bare gc: rc=$rc $out"; fi
-  else
-    ok "# SKIP no socket path for the stranger check"
-  fi
+if [[ $st_created -eq 1 ]]; then
+  # The stranger (socket_group member, not admin) owns nothing here.
+  cp "$PELICAN" "$work/pelican-other"; chmod 755 "$work/pelican-other"
+  OP() { timeout 60 setpriv --reuid "$st" --regid "$sg" --clear-groups env -i PATH=/usr/bin:/bin HOME="$work" PELICAN_RUN_DIR="$PELICAN_RUN_DIR" "$work/pelican-other" "$@"; }
+  out="$(OP gc g1 2>&1)"; rc=$?
+  if [[ $rc -ne 0 ]] && grep -q 'not yours' <<<"$out"; then ok "a non-owner cannot gc someone else's instance"; else notok "non-owner gc: rc=$rc $out"; fi
+  out="$(OP gc --dry-run 2>&1)"; rc=$?
+  if [[ $rc -eq 0 ]] && ! grep -q 'g1' <<<"$out"; then ok "a non-owner's bare 'gc' covers none of someone else's instances"; else notok "non-owner bare gc: rc=$rc $out"; fi
 else
-  ok "# SKIP could not create the stranger user"
+  ok "# SKIP could not create the stranger user or group"
 fi
 
 echo "1..$n"

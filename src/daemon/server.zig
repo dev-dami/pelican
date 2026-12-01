@@ -981,6 +981,7 @@ pub const Server = struct {
             c.status.turns = tc;
         }
         c.status.scheduler = st.scheduler; // static strings only (dx-sched)
+        c.status.gc = st.gc; // numbers only (c4-gc)
         const listed = switch (self.backend.list(a)) {
             .ok => |x| x,
             .fail => return error.ListUnavailable,
