@@ -1276,6 +1276,20 @@ inet6 and netlink sockets; unix, vsock and other families fail with EPERM,
 because vsock reaches the host from any net namespace. `limits_only` has no
 seccomp and no network policy: instances there use the host network freely.
 
+Nested user namespaces. Pelican does not block `unshare(CLONE_NEWUSER)`
+inside an instance: seccomp has no rule against it, because agents'
+own sandboxes (bubblewrap in Claude Code and Codex) need it. In the `full`
+rung the instance's namespace caps how many it may create at 64
+(`/proc/sys/user/max_user_namespaces`, written before the capabilities
+are dropped, so the program cannot raise it), and each instance is owned
+by its own uid, so one instance cannot use up another's budget. Nested
+namespaces only hold capabilities over themselves, so they add no access
+to the host. In the `light` rung the instance's namespace is unmapped and
+the kernel (or Ubuntu's AppArmor restriction) decides: where it refuses
+user namespaces for unprivileged processes, bubblewrap fails inside the
+instance and the agent's own sandbox must be switched off (the instance's
+Landlock and seccomp still apply).
+
 Instance processes in `full` and `light` start with umask `022`, whatever
 the daemon's own umask (the unit sets `UMask=0027`).
 

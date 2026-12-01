@@ -102,6 +102,13 @@ grep -q '^\[runtime\]$' "$cfg" || fail "runtime table appended"
 rm -f "$orig"
 ls "$tmp/etc" | grep -q '\.tmp\.' && fail "temp file left behind"
 
+# Several pairs in one call: the whole result is validated, so order is free
+# (memory_default above the old memory_max, host.memory last, and reversed).
+mp="$tmp/multi.toml"; cp "$cfg" "$mp"
+"$P" config set --config "$mp" --no-reload instance.memory_default=3GiB instance.memory_max=4GiB host.memory=16GiB || fail "multi-pair set (default,max,host) refused"
+"$P" config set --config "$mp" --no-reload host.memory=6GiB instance.memory_max=2GiB instance.memory_default=512MiB || fail "multi-pair set (host,max,default) refused"
+[[ "$("$P" config get --config "$mp" instance.memory_default)" == *512* ]] || fail "multi-pair set did not apply"
+
 # Invalid set: refused, file untouched.
 before="$(sha256sum "$cfg")"
 if "$P" config set --config "$cfg" instance.memory_max 9GiB 2>"$tmp/err"; then fail "accepted memory_max > host.memory"; fi

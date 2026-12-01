@@ -1000,6 +1000,9 @@ take_lock() {
 	if ! flock -n 9; then
 		die "a daemon still holds $_l: stop it and re-run --uninstall --purge. The purge stopped before removing anything; the install record and $SELF are kept"
 	fi
+	# Repeat the identity check now that the lock is held: a path swapped
+	# between the first check and flock would leave us holding an orphan.
+	[ ! -L "$_l" ] && [ "$(stat -c %d:%i "$_l")" = "$LOCK_ID" ] || die "$_l changed while it was locked; nothing was removed"
 	LOCKED=1
 }
 # release_lock: unlink pelican.lock (still the inode we hold), close fd 9,
@@ -1244,6 +1247,13 @@ if [ "$UNINSTALL" = 1 ]; then
 	elif [ "$PURGE" = 1 ] && [ "$FAILED" = 1 ]; then
 		warn "kept $DATADIR: a removal above failed, and it holds the install record a re-run needs; fix that and re-run --uninstall --purge"
 	elif [ "$PURGE" = 1 ]; then
+		# The recorded-inode match was taken before the service stopped:
+		# verify it again right before the removal.
+		if [ "$DATA_RM" = 1 ] && [ "$PURGE_DATA" != 1 ] && [ -d "$DATADIR" ] &&
+			[ "$(stat -c %d:%i "$DATADIR")" != "$data_created" ]; then
+			DATA_RM=0
+			warn "$DATADIR is no longer the directory this script created; not removing it"
+		fi
 		if [ "$DATA_RM" = 1 ]; then
 			if purge_data; then PURGED=1; fi
 		elif [ -d "$DATADIR" ]; then
