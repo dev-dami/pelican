@@ -122,6 +122,8 @@ test "create host: binds dirs, mirrors merged-usr links, is the default" {
         try std.testing.expectEqualStrings("usr/bin", buf[0..n]);
     }
     try std.testing.expectEqualStrings("host", images.defaultImage(a, io, t.path).?);
+    // An agent instance takes `host` too when no `agent` image is built.
+    try std.testing.expectEqualStrings("host", images.defaultAgentImage(a, io, t.path).?);
 }
 
 test "extend: dir copy, host binary with libs, stacking order, rm guards" {
@@ -977,4 +979,175 @@ test "MetaUsers: fd-anchored walk, symlinked instance dirs never followed (h2-c7
     var mu3: store.MetaUsers = .{ .io = io, .data_dir = away };
     const um3 = mu3.users();
     try std.testing.expectEqual(@as(usize, 0), (try um3.usersOf(um3.ptr, a, "host")).len);
+}
+
+test "create agent: copied userland, closure, passwd/gitconfig, mountpoints, size cap" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    var rep: builder.AgentReport = .{};
+    const m = builder.createAgentReport(a, io, t.path, "agent", .{}, &d, &rep) catch |e| switch (e) {
+        // A host without git or CA certs: covered by the refusal test below.
+        error.BinaryMissing => return error.SkipZigTest,
+        else => return e,
+    };
+    try std.testing.expectEqualStrings("base", m.kind);
+    try std.testing.expect(m.size_bytes < builder.agent_max_bytes);
+    const layer = try store.layerDir(a, t.path, "agent");
+    const git_real = rep.host.git.?.real;
+    for ([_][]const u8{ "bin/busybox", "etc/ssl/certs/ca-certificates.crt", "etc/gitconfig", "etc/profile", git_real[1..] }) |f| {
+        const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, f }), .{});
+        try std.testing.expectEqual(std.Io.File.Kind.file, s.kind);
+    }
+    // bash (claude's Bash tool needs it) at its realpath, linked from /bin
+    // and /usr/bin, with its libraries (resolved below like git's).
+    const bash_real = rep.host.bash.?.real;
+    _ = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, bash_real }), .{});
+    for ([_][]const u8{ "/bin/bash", "/usr/bin/bash" }) |l| {
+        if (std.mem.eql(u8, l, bash_real)) continue;
+        var lb: [256]u8 = undefined;
+        const n = try Dir.cwd().readLink(io, try std.fs.path.join(a, &.{ layer, l }), &lb);
+        try std.testing.expectEqualStrings(bash_real, lb[0..n]);
+    }
+    var bd: builder.Diag = .{};
+    const blibs = try builder.resolveLibs(a, io, bash_real, &builder.lib_dirs, &bd);
+    defer builder.closeLibs(blibs);
+    for (blibs) |lib| _ = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, lib.dir_real, std.fs.path.basename(lib.path) }), .{});
+    // An agent image without /bin/bash (built before jf2-agentpath) is named.
+    try std.testing.expect(images.agentImageProblem(a, io, t.path, "agent") == null);
+    {
+        const bin = try std.fmt.allocPrintSentinel(a, "{s}/bin", .{layer}, 0);
+        _ = std.os.linux.chmod(bin, 0o755);
+        _ = std.os.linux.unlink(try std.fmt.allocPrintSentinel(a, "{s}/bin/bash", .{layer}, 0));
+        defer _ = std.os.linux.chmod(bin, 0o555);
+        try std.testing.expectEqualStrings(images.agent_predates_bash, images.agentImageProblem(a, io, t.path, "agent").?);
+        _ = std.os.linux.symlink(try a.dupeZ(u8, bash_real), try std.fmt.allocPrintSentinel(a, "{s}/bin/bash", .{layer}, 0));
+    }
+    const prof = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/profile" }), a, .limited(4096));
+    try std.testing.expect(std.mem.indexOf(u8, prof, "export SHELL=/bin/bash\n") != null);
+    for ([_][]const u8{ "opt/pelican/agents/claude", "opt/pelican/agents/codex", "tmp", "workspace" }) |dir| {
+        const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, dir }), .{});
+        try std.testing.expectEqual(std.Io.File.Kind.directory, s.kind);
+    }
+    const pw = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/passwd" }), a, .limited(4096));
+    try std.testing.expect(std.mem.startsWith(u8, pw, "root:x:0:0:pelican agent:/workspace:/bin/sh\n"));
+    const gc = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/gitconfig" }), a, .limited(4096));
+    try std.testing.expect(std.mem.indexOf(u8, gc, "email = agent@pelican.invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gc, "directory = /workspace\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gc, "directory = *") == null);
+    const ca = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/ssl/certs/ca-certificates.crt" }), a, .limited(8 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, ca, "-----BEGIN CERTIFICATE-----") != null);
+    if (rep.host.git_remote_http) |rh| {
+        var buf: [256]u8 = undefined;
+        const dir = std.fs.path.dirname(rh.real).?;
+        const n = try Dir.cwd().readLink(io, try std.fmt.allocPrint(a, "{s}{s}/git-remote-https", .{ layer, dir }), &buf);
+        try std.testing.expectEqualStrings("git-remote-http", buf[0..n]);
+    }
+    // Every DT_NEEDED of the copied git resolves inside the layer.
+    var dd: builder.Diag = .{};
+    const libs = try builder.resolveLibs(a, io, git_real, &builder.lib_dirs, &dd);
+    defer builder.closeLibs(libs);
+    for (libs) |lib| {
+        const p = try std.fs.path.join(a, &.{ layer, lib.dir_real, std.fs.path.basename(lib.path) });
+        _ = try Dir.cwd().statFile(io, p, .{});
+    }
+    // The copied git runs through the copied loader on the copied libs only
+    // (no chroot: works rootless, and git wants a /dev/null a bare layer
+    // lacks).
+    if (libs.len > 0) {
+        var lp: std.ArrayList(u8) = .empty;
+        for (libs[1..]) |lib| {
+            const dir = try std.fs.path.join(a, &.{ layer, lib.dir_real });
+            if (std.mem.indexOf(u8, lp.items, dir) != null) continue;
+            if (lp.items.len > 0) try lp.append(a, ':');
+            try lp.appendSlice(a, dir);
+        }
+        const ld = try std.fs.path.join(a, &.{ layer, libs[0].dir_real, std.fs.path.basename(libs[0].path) });
+        const r = try std.process.run(a, io, .{ .argv = &.{ ld, "--library-path", lp.items, try std.fs.path.join(a, &.{ layer, git_real }), "--version" } });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, r.term);
+        try std.testing.expect(std.mem.startsWith(u8, r.stdout, "git version"));
+    }
+    // A tiny cap stops the build during the copy (busybox alone is ~2 MB),
+    // with a clear message, publishing nothing.
+    var d2: builder.Diag = .{};
+    try std.testing.expectError(error.BuildFailed, builder.createAgent(a, io, t.path, "agent2", .{ .agent_max_bytes = 1024 * 1024 }, &d2));
+    try std.testing.expect(std.mem.indexOf(u8, d2.msg(), "size cap of 1048576 bytes during the copy") != null);
+    try std.testing.expect(!store.exists(io, a, t.path, "agent2"));
+}
+
+test "create agent refuses without git, names the package" {
+    var t = try Tmp.init();
+    defer t.deinit();
+    var d: builder.Diag = .{};
+    try std.testing.expectError(error.BinaryMissing, images.createWith(t.arena(), io, t.path, "agent", "agent", .{ .path_env = "/nonexistent-a2image" }, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "apt install git") != null);
+    try std.testing.expectEqual(@as(usize, 0), (try store.listNames(t.arena(), io, t.path)).len);
+}
+
+test "extend bind: spec: validated, recorded as a read-only bind with a mountpoint" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    const m = try builder.extend(a, io, t.path, "minimal", "m-b", &.{ "bind:/usr/bin:/opt/pelican/agents/claude", "bind:/usr/bin/env:/opt/x/env" }, .{}, &d);
+    try std.testing.expectEqual(@as(usize, 2), m.binds.len);
+    var saw_dir = false;
+    var saw_file = false;
+    for (m.binds) |b| {
+        if (std.mem.eql(u8, b.dst, "/opt/pelican/agents/claude")) {
+            saw_dir = !b.file;
+            try std.testing.expectEqualStrings("/usr/bin", b.src);
+        }
+        if (std.mem.eql(u8, b.dst, "/opt/x/env")) saw_file = b.file;
+    }
+    try std.testing.expect(saw_dir and saw_file);
+    const layer = try store.layerDir(a, t.path, "m-b");
+    const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, "opt/pelican/agents/claude" }), .{});
+    try std.testing.expectEqual(std.Io.File.Kind.directory, s.kind);
+    for ([_][]const u8{ "bind:/usr/bin", "bind:usr:/x", "bind:/usr:/", "bind:/usr:/proc/x", "bind:/usr:/workspace", "bind:/usr:/a/../b", "bind:/nonexistent-a2:/x" }) |w| {
+        d = .{};
+        try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{w}, .{}, &d));
+        try std.testing.expect(d.msg().len > 0);
+    }
+}
+
+test "bind: spec refuses policy-denied sources and dirs holding a socket" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    for ([_][]const u8{ "bind:/:/opt/x", "bind:/etc:/opt/x", "bind:/root:/opt/x", "bind:/dev:/opt/x" }) |w| {
+        d = .{};
+        try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{w}, .{}, &d));
+        try std.testing.expect(std.mem.indexOf(u8, d.msg(), "refusing source") != null);
+    }
+    // The data dir itself (and anything under it).
+    d = .{};
+    try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{try std.fmt.allocPrint(a, "bind:{s}/images:/opt/x", .{t.path})}, .{}, &d));
+    // Configured pelican dirs.
+    const cfg = try std.fmt.allocPrint(a, "{s}-cfg", .{t.path});
+    try Dir.cwd().createDirPath(io, cfg);
+    defer Dir.cwd().deleteTree(io, cfg) catch {};
+    d = .{};
+    try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{try std.fmt.allocPrint(a, "bind:{s}:/opt/x", .{cfg})}, .{ .deny_bind_roots = &.{cfg} }, &d));
+    // A unix socket two levels down.
+    const sd = try std.fmt.allocPrint(a, "{s}-sock/sub", .{t.path});
+    try Dir.cwd().createDirPath(io, sd);
+    defer Dir.cwd().deleteTree(io, std.fs.path.dirname(sd).?) catch {};
+    const sp = try std.fmt.allocPrintSentinel(a, "{s}/s.sock", .{sd}, 0);
+    const fd: i32 = @intCast(std.os.linux.socket(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM, 0));
+    defer _ = std.os.linux.close(fd);
+    var addr: std.os.linux.sockaddr.un = .{ .family = std.os.linux.AF.UNIX, .path = undefined };
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..sp.len], sp);
+    try std.testing.expectEqual(@as(usize, 0), std.os.linux.bind(fd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.un)));
+    d = .{};
+    try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{try std.fmt.allocPrint(a, "bind:{s}:/opt/x", .{std.fs.path.dirname(sd).?})}, .{}, &d));
+    try std.testing.expect(std.mem.indexOf(u8, d.msg(), "socket") != null);
 }

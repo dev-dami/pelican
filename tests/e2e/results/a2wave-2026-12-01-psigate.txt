@@ -1,0 +1,27 @@
+# a2wave density run 2026-12-01T03:03:42Z (root, rung: full)
+# host: 4 CPUs, 7941 MB RAM, load 8.02 9.94 8.93 at end; kernel 6.8.0-151-generic
+# claude 2.1.333 (Claude Code), codex codex-cli 0.171.0; mock: 3 s stream + 1 Bash tool call per turn
+# N=200 agents (half claude, half codex), host.memory=1200MiB, network=deny via the credential gateway, PSI gate max default: full avg10 cpu 40 / memory 20 (0 = off)
+# phase a: wave, each agent 2-3 turns at random times over 480s, auto K; phase b: 60 agents x 3 turns (submitted together) within 45 s, max_live_turns=8
+
+| phase | turns | K | duration | turns/min | queue wait p50 / p95 | turn wall p50 / p95 | CPU-s/turn measured |
+|---|---|---|---|---|---|---|---|
+| a | 504 | 8..19 | 495 s | 61.1 | 0.1 / 7 s | 10.4 / 13.5 s | 1.69 |
+| b | 180 | 8..8 | 233 s | 46.4 | 93.1 / 178 s | 10.4 / 13.5 s | 2.05 |
+
+| metric | value |
+|---|---|
+| failed turns | 0 |
+| spawn --agent x200 | 40169 ms (200 ms each, 8 parallel clients) |
+| peak RAM, pelican cgroup (memory.peak) | 1109 MiB (max memory.current sampled: a 1109 MiB, b 867 MiB) |
+| live turns max (sampler) | a 16, b 8 |
+| auto K after phase a | {"limit":16,"k_memory":16,"k_cpu":17,"binding":"memory","c_turn_ms":1580,"m_live":72946460,"t_turn_ms":9397,"learned_turns":504} |
+| learned after phase b | {"limit":8,"c_turn_ms":2315,"m_live":81116493,"t_turn_ms":8829,"learned_turns":684} |
+| CPU-s/turn learned (c_turn) vs measured | 2.315 vs a 1.69, b 2.05 (instances' cgroups, cpu.stat) |
+| memory stall (instances' memory.pressure full) per turn | a 0 s, b 0 s |
+| status samples with the PSI gate held | a 0/229, b 0/107 |
+| phase b max wait / max turns one instance started while another's next turn was ready | 191626 ms / 1 (120 windows, daemon order) |
+| disk per agent | 850 KiB (data/instances total 166 MiB) |
+| resumed turns checked (session + mock history) | 484 |
+# Run notes (jf2-admit2): root, shared host, PSI gate ON at product defaults (cpu/memory full avg10 40 / 20). TAP pass.
+# Max cpu.pressure full avg10 of the pelican cgroup in status samples: a 29.95, b 28.96 (gate never held). Before (some avg10, max 40/30) the gate held live turns at ~1 with 95 queued, so earlier runs used A2W_PSI_MAX=0.

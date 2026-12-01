@@ -19,20 +19,28 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--agent KIND] [--model M] [--tools LIST] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
     \\no program: `exec` has nothing to enter until you spawn it again with
     \\a command.
     \\
-    \\  --image NAME      rootfs image to use (default: minimal)
+    \\  --image NAME      rootfs image to use (default: host, else minimal;
+    \\                    with --agent: agent, else host)
     \\  --memory SIZE     memory cap (memory.max), e.g. 512M, 1G, 1.5GiB;
     \\                    within instance.memory_min..memory_max
     \\  --cpu-weight N    cgroup cpu.weight, 1..10000
+    \\  --agent KIND      a per-turn agent instance (claude or codex): no
+    \\                    program; each `pelican turn` runs the CLI once
+    \\  --model M         agent model (default: the CLI's); codex offers
+    \\                    its shell tool only for a model it knows, e.g.
+    \\                    --model gpt-5.1-codex
+    \\  --tools LIST      claude tools allowed without a prompt (a,b,c)
     \\
     \\Example:
     \\  pelican spawn review-agent --memory 1G -- sleep infinity
+    \\  pelican spawn helper --agent claude
     \\
     },
     .{ .name = "exec", .group = .instances, .summary = "run a command inside an instance", .usage = "exec <name> -- <command> [args...]", .body =
@@ -45,6 +53,30 @@ pub const commands = [_]Command{
     \\  pelican exec review-agent -- make test
     \\
     },
+    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--timeout DURATION] [--detach] [--json]", .body =
+    \\Runs the instance's agent CLI (claude or codex) once, headless, on
+    \\<prompt>, resuming the agent's session from the previous turn. The
+    \\reply streams to stdout; tool calls and usage go to stderr. Between
+    \\turns nothing runs in the instance. One turn at a time per instance.
+    \\Only governor.max_live_turns turns run at once on the host (auto by
+    \\default, from memory and CPU): a turn without a free slot waits in a
+    \\fair queue (stderr shows `[queued] position N`) and then streams.
+    \\Closing the client cancels a queued or running turn unless --detach.
+    \\Exit code: 0 when the agent reports success, 1 otherwise, 124 on a
+    \\timeout.
+    \\
+    \\  --timeout D       kill the turn (its whole process tree) after D,
+    \\                    e.g. 90s, 10m (default: agents.turn_timeout)
+    \\  --detach          return once the turn is queued or started; it
+    \\                    runs on after the client exits (follow it to
+    \\                    its end with pelican await --until result <name>)
+    \\  --json            print every event as a JSON line
+    \\
+    \\Example:
+    \\  pelican spawn helper --agent claude
+    \\  pelican turn helper "add a README with build steps"
+    \\
+    },
     .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <name> <path> [--offset N] [--length N]", .body =
     \\Writes the contents of <path>, relative to the instance workspace,
     \\to stdout.
@@ -53,13 +85,20 @@ pub const commands = [_]Command{
     \\  --length N   stop after N bytes
     \\
     },
-    .{ .name = "write", .group = .instances, .summary = "write stdin to a file in an instance", .usage = "write <name> <path> [--append]", .body =
+    .{ .name = "write", .group = .instances, .summary = "write stdin to a file in an instance", .usage = "write <name> <path> [--append | --home]", .body =
     \\Replaces <path>, relative to the instance workspace, with stdin.
     \\
     \\  --append   add to the end of <path> instead of replacing it
+    \\  --home     <path> is in the agent home (a turn's $HOME) instead; only
+    \\             an empty write (< /dev/null) is allowed: it frees space
+    \\             in an agent instance over its storage limit
+    \\
+    \\An empty write is allowed while the instance is over its storage
+    \\limit: it is how space comes back.
     \\
     \\Example:
     \\  echo 'hello' | pelican write review-agent notes.txt
+    \\  pelican write review-agent --home .cache/big.log < /dev/null
     \\
     },
     .{ .name = "emit", .group = .instances, .summary = "deliver an event", .usage = "emit <topic> [<json>|@<file>]", .body =
@@ -71,17 +110,26 @@ pub const commands = [_]Command{
     \\  pelican emit review.failed '{"pr": 42}'
     \\
     },
-    .{ .name = "await", .group = .instances, .summary = "wait for an event", .usage = "await <topic> [--timeout DURATION] [--count N] [--json]", .body =
+    .{ .name = "await", .group = .instances, .summary = "wait for an event", .usage = "await <topic> [--timeout DURATION] [--count N] [--until EVENT] [--json]", .body =
     \\Blocks until an event on <topic> arrives (a trailing `*` matches a
     \\prefix, e.g. `review.*`), then prints it as a JSON line. Exits 124
     \\on timeout.
     \\
     \\  --timeout DURATION   give up after this long, e.g. 30s, 5m
     \\  --count N            wait for N events (default 1)
+    \\  --until result       (EVENT is `result`; <topic> is then an agent
+    \\                       instance's name) follow its running
+    \\                       or queued turn to the end (agent output as
+    \\                       `pelican turn` prints it, or JSON lines with
+    \\                       --json); exit 0 if the turn succeeded, 1 if not.
+    \\                       A turn that already ended: its last result
+    \\                       (exit 0/1); none known: exit 3; --timeout
+    \\                       before the result: exit 124
     \\  --json               JSON lines (already the output form)
     \\
     \\Example:
     \\  pelican await review.done --timeout 10m
+    \\  pelican await --until result helper
     \\
     },
     .{ .name = "checkpoint", .group = .instances, .summary = "persist an instance's state", .usage = "checkpoint <name>" },
@@ -133,27 +181,45 @@ pub const commands = [_]Command{
     \\Refuses to overwrite an existing file unless --force is given.
     \\
     },
-    .{ .name = "config set", .group = .config, .summary = "change a setting in pelican.toml", .usage = "config set [--config PATH] <key> <value>", .body =
-    \\Edits pelican.toml on disk. Run `pelican config reload` to apply the
-    \\change to a running daemon. Sizes take units: 512M, 1G, 6GiB.
+    .{ .name = "config set", .group = .config, .summary = "change settings and apply them", .usage = "config set [--config PATH] [--no-reload] <key>=<value>... | <key> <value>", .body =
+    \\Sets every key given, checks the whole resulting config (so related
+    \\keys can change together in any order), writes pelican.toml atomically
+    \\keeping comments, then reloads a running daemon (see config reload).
+    \\Nothing is written if the result is invalid. --no-reload only writes.
+    \\Exits non-zero when a setting did not take effect live.
+    \\Sizes take units: 512M, 1G, 6GiB.
     \\
-    \\Example:
-    \\  pelican config set host.memory 6GiB
+    \\Examples:
+    \\  pelican config set host.cpu=2.5 host.pids_max=20000
+    \\  pelican config set host.memory=4GiB instance.memory_max=2GiB instance.memory_default=512MiB
     \\
     },
-    .{ .name = "config reload", .group = .config, .summary = "apply pelican.toml to the running daemon", .usage = "config reload" },
+    .{ .name = "config reload", .group = .config, .summary = "apply pelican.toml to the running daemon", .usage = "config reload", .body =
+    \\Loads pelican.toml into the running daemon (an invalid file is refused
+    \\and the old config kept). Host cpu, pids and swap limits are written at
+    \\once; host memory follows the governor. Prints "config reloaded" only
+    \\when every setting is live; otherwise it lists each one and why, and
+    \\exits 1 (a setting failed: a controller not enabled, a refused cap) or
+    \\3 (pending: a memory shrink, instances on the old launch policy, a
+    \\needed restart). `pelican status` and `doctor` show what is not live.
+    \\
+    },
     // Host.
     .{ .name = "image", .group = .host, .summary = "manage rootfs images", .usage = "image <create|extend|list|inspect|rm> [args] [--data-dir DIR]", .body =
-    \\  image create minimal|host [--name NAME]    build a base image
+    \\  image create minimal|host|agent [--name NAME]
+    \\                       build a base image (alias: build, or build --base
+    \\                       KIND); agent = busybox + bash + git + CA certs
+    \\                       (+ ssh, rg) copied from the host, for
+    \\                       claude/codex turns
     \\  image extend BASE --with SPEC... [--name NAME]
     \\                       add layers; SPEC: dir:/abs/path, host:<binary>,
-    \\                       node, python, zig
+    \\                       bind:/host/path:/dst, node, python, zig
     \\  image list                                 images, kind, size, layers
     \\  image inspect NAME                         manifest and resolved layers
     \\  image rm NAME                              refuses while in use
     \\
     },
-    .{ .name = "doctor", .group = .host, .summary = "check this host and report the isolation rung", .usage = "doctor [--json]", .body =
+    .{ .name = "doctor", .group = .host, .summary = "check this host and report the isolation rung", .usage = "doctor [--json] [--data-dir <dir>]", .body =
     \\Checks cgroup v2, delegation, user namespaces, Landlock and seccomp,
     \\and prints the isolation rung this host allows:
     \\
@@ -162,6 +228,9 @@ pub const commands = [_]Command{
     \\  limits_only  resource limits only: NOT a security boundary
     \\
     \\  --json   machine-readable report
+    \\  --data-dir <dir>   check the data dir a daemon with that flag would
+    \\           use (default: PELICAN_DATA_DIR, runtime.data_dir, then the
+    \\           platform default; refused as the daemon refuses it)
     \\
     },
     // Info.

@@ -43,6 +43,10 @@ cleanup() {
   rm -rf "$T"
 }
 trap cleanup EXIT
+# The host's own pelican entries (other tests may add temp users' lines).
+host_subid() { local f; for f in /etc/subuid /etc/subgid; do
+  if [[ -e "$f" ]]; then echo "$f"; grep '^pelican:' "$f" || true; else echo "$f absent"; fi; done; }
+subid_before="$(host_subid)"
 fail() { echo "FAIL: $*"; [[ -f "$T/log" ]] && sed 's/^/  | /' "$T/log"; exit 1; }
 inst() { sh "$T/pkg/install.sh" "$@" >"$T/log" 2>&1 || fail "install.sh $* exited $?"; }
 left() { [[ -d "$1" ]] || return 0; (cd "$1" && find . -mindepth 1 | sort | tr '\n' ' '); }
@@ -85,7 +89,15 @@ R="$T/root"
 inst --prefix "$R" --no-systemd
 [[ -x "$R/usr/local/bin/pelican" ]] || fail "root: binary not installed"
 "$R/usr/local/bin/pelican" version | grep -q '^pelican ' || fail "root: installed binary does not run"
-cmp -s "$R/etc/pelican/pelican.toml" "$T/pkg/pelican.toml" || fail "root: config not installed"
+# The config is the template, with security.uid_range set to the pelican
+# subuid/subgid entry the installer added (staged: under the prefix).
+sub_range() { awk -F: '$1 == "pelican" { print $2 ":" $3 }' "$1"; }
+RANGE=$(sub_range "$R/etc/subuid")
+[[ "$RANGE" =~ ^[0-9]+:65536$ ]] || fail "root: no pelican:<start>:65536 in $R/etc/subuid: $(cat "$R/etc/subuid" 2>&1)"
+[[ "$(cat "$R/etc/subuid")" == "pelican:$RANGE" && "$(cat "$R/etc/subgid")" == "pelican:$RANGE" ]] || fail "root: subuid/subgid: $(cat "$R/etc/subuid" "$R/etc/subgid")"
+diff <(grep -v '^uid_range' "$T/pkg/pelican.toml") <(grep -v '^uid_range' "$R/etc/pelican/pelican.toml") >/dev/null || fail "root: config not installed"
+[[ "$("$R/usr/local/bin/pelican" config get security.uid_range --config "$R/etc/pelican/pelican.toml")" == "$RANGE" ]] || fail "root: config does not name the range $RANGE"
+grep -qxF "subid_created $RANGE" "$R/var/lib/pelican/.install-state" || fail "root: record does not say the installer added pelican:$RANGE"
 [[ -d "$R/var/lib/pelican" ]] || fail "root: data dir missing"
 [[ ! -e "$R/etc/systemd/system/pelican.service" ]] || fail "root: unit installed despite --no-systemd"
 grep -qi 'staged' "$T/log" || fail "root: staged install not announced"
@@ -222,7 +234,18 @@ st="$R/var/lib/pelican/.install-state"
 # A directory that existed before the install is never rmdir'd, even empty.
 mkdir -p "$R/usr/local/bin" "$R/etc/systemd/system"
 inst --prefix "$R" --no-systemd
+# An API key file the operator added: --purge keeps it and says so (jf2-root2).
+echo sk-test >"$R/etc/pelican/claude.key"
+# A custom runtime.data_dir is neither recorded nor purged: the uninstall
+# says it left it alone (jf2-root2 r1).
+sed -i 's|^data_dir = ""|data_dir = "/srv/pelican-c10-custom"|' "$R/etc/pelican/pelican.toml"
 inst --prefix "$R" --uninstall --purge
+grep -qF "left /srv/pelican-c10-custom alone (runtime.data_dir in $R/etc/pelican/pelican.toml)" "$T/log" \
+  || fail "uninstall did not say it left the configured data_dir alone: $(cat "$T/log")"
+[[ -f "$R/etc/pelican/claude.key" ]] || fail "purge removed an operator's key file"
+grep -qF "kept $R/etc/pelican (config and API keys: claude.key)" "$T/log" && grep -qF "remove it by hand" "$T/log" \
+  || fail "purge did not say it kept the config dir and why: $(cat "$T/log")"
+rm -rf "$R/etc/pelican"
 [[ -d "$R/usr/local/bin" && -d "$R/etc/systemd/system" ]] || fail "purge removed directories it did not create"
 [[ ! -e "$R/var/lib/pelican" && ! -e "$R/usr/local/bin/pelican" ]] || fail "purge left its own files: $(left "$R")"
 # The data dir is removed recursively only if the install created it: a
@@ -371,6 +394,188 @@ else
   echo "[untested] purge vs bind mount: unshare -m not usable here"
 fi
 
+# ---- 1f. the pelican subuid/subgid entry (instance host ids) ----
+# Staged: the installer edits subuid/subgid under the prefix, picks a start
+# clear of every subordinate range and passwd/group id under the prefix and
+# on this host (the daemon checks the same), records it, and --purge removes
+# only that line. The prefix has spaces and glob characters; the planted
+# subuid has a CRLF line and no newline at its end.
+R="$T/sub 1*[x]"
+mkdir -p "$R/etc"
+# Host ranges and ids count too (the staged daemon runs here): plant a
+# passwd id right where the first free range would start.
+hostend=$(awk -F: '$1 !~ /^#/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $2 + $3 > m { m = $2 + $3 } END { print (m > 100000 ? m : 100000) }' /etc/subuid /etc/subgid 2>/dev/null)
+printf 'alice:100000:65536\r\n# comment:1:2\nwide:%s:70000' "$hostend" >"$R/etc/subuid"
+printf 'alice:100000:65536\n' >"$R/etc/subgid"
+printf 'root:x:0:0::/root:/bin/sh\nsvc:x:%s:%s::/:/bin/sh\n' "$((hostend + 70000 + 5))" "$((hostend + 70000 + 5))" >"$R/etc/passwd"
+printf 'grp:x:%s:\n' "$((hostend + 70000 + 6))" >"$R/etc/group"
+# Owner, group, mode and ACLs of the file survive every edit.
+chgrp 42 "$R/etc/subuid"; chmod 0640 "$R/etc/subuid"; setfacl -m u:65534:r "$R/etc/subuid"
+cp "$R/etc/subuid" "$T/subuid.orig"; cp "$R/etc/subgid" "$T/subgid.orig"
+attrs() { stat -c '%a %u %g' "$1"; getfacl -cpn "$1" 2>/dev/null | grep -c '^user:65534:r--' || :; }
+attrs0=$(attrs "$R/etc/subuid")
+inst --prefix "$R" --no-systemd
+RANGE=$(sub_range "$R/etc/subuid")
+start=${RANGE%%:*}
+[[ "$RANGE" == "$((hostend + 70000 + 7)):65536" ]] || fail "sub: picked $RANGE, want $((hostend + 70000 + 7)):65536 (clear of host ranges, wide, svc and grp)"
+[[ "$(sub_range "$R/etc/subgid")" == "$RANGE" ]] || fail "sub: subgid entry differs from subuid"
+# Every other line kept, the entry appended.
+cmp -s <(cat "$T/subuid.orig"; echo; echo "pelican:$RANGE") "$R/etc/subuid" || fail "sub: subuid rewritten: $(od -c "$R/etc/subuid")"
+[[ "$(attrs "$R/etc/subuid")" == "$attrs0" ]] || fail "sub: subuid owner/mode/ACL changed: $(attrs "$R/etc/subuid") (was $attrs0)"
+[[ -z "$(find "$R/etc" -maxdepth 1 \( -name '*.lock' -o -name '*pelican-lock*' \))" ]] || fail "sub: lock files left: $(ls -a "$R/etc")"
+# Independent overlap check against everything the daemon would reject.
+python3 - "$start" 65536 "$R/etc/subuid" "$R/etc/subgid" /etc/subuid /etc/subgid -- "$R/etc/passwd" "$R/etc/group" /etc/passwd /etc/group <<'EOF' || fail "sub: picked range overlaps something"
+import sys
+a = sys.argv[1:]; start, n = int(a[0]), int(a[1]); i = a.index('--')
+for f in a[2:i]:
+    for l in open(f) if __import__('os').path.exists(f) else []:
+        p = l.strip().split(':')
+        if len(p) == 3 and p[0] != 'pelican' and not p[0].startswith('#') and p[1].isdigit() and p[2].isdigit():
+            s, c = int(p[1]), int(p[2])
+            if s < start + n and start < s + c: sys.exit(f"{f}: {l}")
+for f in a[i + 1:]:
+    for l in open(f) if __import__('os').path.exists(f) else []:
+        p = l.split(':')
+        if len(p) > 2 and p[2].isdigit() and start <= int(p[2]) < start + n: sys.exit(f"{f}: {l}")
+EOF
+[[ "$("$R/usr/local/bin/pelican" config get security.uid_range --config "$R/etc/pelican/pelican.toml")" == "$RANGE" ]] || fail "sub: config does not name $RANGE"
+grep -q "added pelican:$RANGE" "$T/log" || fail "sub: install did not say what it added"
+# Idempotent: no second entry, no second config edit.
+cp "$R/etc/pelican/pelican.toml" "$T/conf.1"
+inst --prefix "$R" --no-systemd
+[[ "$(grep -c '^pelican:' "$R/etc/subuid")" == 1 && "$(grep -c '^pelican:' "$R/etc/subgid")" == 1 ]] || fail "sub: re-install added a second entry"
+cmp -s "$T/conf.1" "$R/etc/pelican/pelican.toml" || fail "sub: re-install changed the config"
+grep -q "kept pelican:$RANGE" "$T/log" || fail "sub: re-install did not keep the recorded entry"
+# A shadow tool's lock (FILE.lock) stops the install before anything changes,
+# and the locks this run took are gone again.
+grep -vxF "pelican:$RANGE" "$R/etc/subgid" >"$T/sg" || true; cat "$T/sg" >"$R/etc/subgid"
+cp "$R/etc/subuid" "$T/subuid.1"; cp "$R/etc/subgid" "$T/subgid.1"
+: >"$R/etc/subgid.lock"
+if sh "$T/pkg/install.sh" --prefix "$R" --no-systemd >"$T/log" 2>&1; then fail "sub: install ran past a held subgid.lock"; fi
+grep -q 'subgid.lock exists' "$T/log" || fail "sub: lock refusal does not name the lock"
+cmp -s "$T/subuid.1" "$R/etc/subuid" && cmp -s "$T/subgid.1" "$R/etc/subgid" || fail "sub: files changed under a held lock"
+[[ "$(cd "$R/etc" && ls -a | grep -c 'lock')" == 1 ]] || fail "sub: lock files after a refusal: $(ls -a "$R/etc")"
+rm "$R/etc/subgid.lock"
+# A one-sided entry recorded as ours (an install stopped between the files)
+# is completed.
+inst --prefix "$R" --no-systemd
+grep -q "completed pelican:$RANGE" "$T/log" || fail "sub: re-install did not complete the recorded entry"
+[[ "$(sub_range "$R/etc/subgid")" == "$RANGE" ]] || fail "sub: subgid entry not completed"
+# A purge that fails part way keeps the claim; a re-run finishes.
+chattr +i "$R/etc/subgid"; IMMUT+=("$R/etc/subgid")
+if sh "$T/pkg/install.sh" --prefix "$R" --uninstall --purge >"$T/log" 2>&1; then fail "sub: purge with an immutable subgid exited 0"; fi
+grep -qxF "subid_created $RANGE" "$R/var/lib/pelican/.install-state" || fail "sub: failed purge dropped the claim"
+[[ "$(sub_range "$R/etc/subgid")" == "$RANGE" ]] || fail "sub: immutable subgid changed"
+chattr -i "$R/etc/subgid"
+# --purge removes only the recorded line; the files stay (they existed), with
+# their attributes; the unterminated last line now ends in a newline.
+inst --prefix "$R" --uninstall --purge
+cmp -s <(cat "$T/subuid.orig"; echo) "$R/etc/subuid" && cmp -s "$T/subgid.orig" "$R/etc/subgid" || fail "sub: purge did not restore subuid/subgid: $(od -c "$R/etc/subuid"; cat "$R/etc/subgid")"
+[[ "$(attrs "$R/etc/subuid")" == "$attrs0" ]] || fail "sub: purge changed subuid owner/mode/ACL: $(attrs "$R/etc/subuid")"
+{ cat "$T/subuid.orig"; echo; } >"$R/etc/subuid"
+
+# An existing pelican entry (the admin's) is used, never recorded or removed,
+# and the config is left alone.
+printf 'pelican:500000:1000\n' >>"$R/etc/subuid"; printf 'pelican:600000:1000\n' >>"$R/etc/subgid"
+cp "$R/etc/subuid" "$T/subuid.admin"
+inst --prefix "$R" --no-systemd
+cmp -s "$T/subuid.admin" "$R/etc/subuid" || fail "sub: install changed an existing pelican entry"
+! grep -q '^subid_created' "$R/var/lib/pelican/.install-state" || fail "sub: recorded an entry it did not add"
+grep -q 'using the existing pelican entries' "$T/log" || fail "sub: did not say it uses the existing entry"
+[[ -z "$("$R/usr/local/bin/pelican" config get security.uid_range --config "$R/etc/pelican/pelican.toml")" ]] || fail "sub: set uid_range over an admin's entry"
+inst --prefix "$R" --uninstall --purge
+cmp -s "$T/subuid.admin" "$R/etc/subuid" || fail "sub: purge removed the admin's pelican entry"
+# Only one of the pair: warned, nothing added.
+cp "$T/subgid.orig" "$R/etc/subgid"
+inst --prefix "$R" --no-systemd
+grep -q 'only one of' "$T/log" || fail "sub: a lone subuid entry was not warned about"
+cmp -s "$T/subgid.orig" "$R/etc/subgid" || fail "sub: added to subgid next to a lone subuid entry"
+inst --prefix "$R" --uninstall --purge
+rm -rf "$R"
+
+# Fresh files under an empty prefix: created, then removed by --purge (the
+# record says this script created them). A config that already sets
+# uid_range keeps its value; one that leaves it unset gets the range, and an
+# edited config stays edited (only the key is filled in).
+R="$T/sub2"
+mkdir -p "$R/etc/pelican"
+printf '[security]\nuid_range = "400000:2000"\n' >"$R/etc/pelican/pelican.toml"
+inst --prefix "$R" --no-systemd
+RANGE=$(sub_range "$R/etc/subuid")
+[[ -n "$RANGE" ]] || fail "sub2: no entry added to a fresh subuid"
+grep -qx 'uid_range = "400000:2000"' "$R/etc/pelican/pelican.toml" || fail "sub2: overwrote a set uid_range"
+grep -qxF "subuid_newfile 1" "$R/var/lib/pelican/.install-state" || fail "sub2: record does not say it created subuid"
+printf "# mine\n[runtime]\nmax_instances = 100\n" >"$R/etc/pelican/pelican.toml"
+inst --prefix "$R" --no-systemd
+[[ "$("$R/usr/local/bin/pelican" config get security.uid_range --config "$R/etc/pelican/pelican.toml")" == "$RANGE" ]] || fail "sub2: unset uid_range not filled in: $(cat "$R/etc/pelican/pelican.toml")"
+[[ "$("$R/usr/local/bin/pelican" config get runtime.max_instances --config "$R/etc/pelican/pelican.toml")" == 100 ]] || fail "sub2: config edit lost"
+# Header comments, indentation and inline comments are kept.
+C="$R/etc/pelican/pelican.toml"
+printf '[security] # mine\n  uid_range = ""   # keep me\n' >"$C"
+inst --prefix "$R" --no-systemd
+[[ "$(cat "$C")" == "$(printf '[security] # mine\n  uid_range = "%s"   # keep me' "$RANGE")" ]] || fail "sub2: comment-preserving edit: $(cat "$C")"
+# Layouts not trivially safe to edit (dotted or quoted keys, a second
+# [security]) and an edit the config check rejects: untouched, the line to add
+# is printed.
+for body in 'security.uid_range = ""\n' '[security]\n"uid_range" = ""\n' '[security]\n[security]\n' '[security]\nx = """\n"""\n'; do
+  printf "$body" >"$C"; cp "$C" "$T/conf.b"
+  inst --prefix "$R" --no-systemd
+  cmp -s "$T/conf.b" "$C" || fail "sub2: edited an unsafe layout: $(cat "$C")"
+  grep -qF "add under [security]: uid_range = \"$RANGE\"" "$T/log" || fail "sub2: did not print the line to add for: $body"
+done
+printf '[runtime]\nmax_instances = 7\n' >"$C"; cp "$C" "$T/conf.b"
+inst --prefix "$R" --no-systemd
+cmp -s "$T/conf.b" "$C" || fail "sub2: wrote a config that fails the check"
+grep -q 'does not pass the config check' "$T/log" || fail "sub2: no warning for a config that fails the check"
+inst --prefix "$R" --uninstall --purge
+[[ ! -e "$R/etc/subuid" && ! -e "$R/etc/subgid" ]] || fail "sub2: purge left the subuid/subgid files it created"
+# A duplicate of the recorded line: --purge removes only the first, and a
+# file it created stays while anything else is in it.
+inst --prefix "$R" --no-systemd
+RANGE=$(sub_range "$R/etc/subuid" | head -n 1)
+echo "pelican:$RANGE" >>"$R/etc/subuid"
+inst --prefix "$R" --uninstall --purge
+[[ "$(cat "$R/etc/subuid")" == "pelican:$RANGE" && ! -e "$R/etc/subgid" ]] || fail "sub2: duplicate purge: $(cat "$R/etc/subuid" 2>&1)"
+rm -rf "$R"
+
+# jf2-quota: the uid_range line added to a config this script did not
+# install is recorded, and --purge takes exactly it (and a [security] header
+# it added with it) back out; the admin's config is byte-for-byte as before.
+for body in '# mine\n[runtime]\nmax_instances = 100\n' '[security]\nnetwork = "deny"\n\n[runtime]\nmax_instances = 90\n'; do
+  R="$T/sub3"
+  mkdir -p "$R/etc/pelican"
+  printf "$body" >"$R/etc/pelican/pelican.toml"; cp "$R/etc/pelican/pelican.toml" "$T/conf.orig"
+  inst --prefix "$R" --no-systemd
+  RANGE=$(sub_range "$R/etc/subuid")
+  grep -qF "uid_range = \"$RANGE\"   # set by install.sh" "$R/etc/pelican/pelican.toml" || fail "sub3: range not added: $(cat "$R/etc/pelican/pelican.toml")"
+  grep -qxF "config_range_added $RANGE" "$R/var/lib/pelican/.install-state" || fail "sub3: added line not recorded"
+  inst --prefix "$R" --uninstall --purge
+  grep -q "removed the uid_range line install.sh added" "$T/log" || fail "sub3: purge did not say it removed the line"
+  cmp -s "$T/conf.orig" "$R/etc/pelican/pelican.toml" || fail "sub3: purge left the config changed: $(diff "$T/conf.orig" "$R/etc/pelican/pelican.toml")"
+  rm -rf "$R"
+done
+# jf2-quota r1: the admin's own `uid_range = ""` filled in place is put
+# back by --purge (comment and indentation too); a plain --uninstall keeps
+# the record so a later --purge still can; a config without a final newline
+# keeps it that way through install and purge.
+for body in '[security]\n  uid_range = ""   # mine\nnetwork = "deny"\n' '[security]\nuid_range = ""' '# x\n[runtime]\nmax_instances = 100'; do
+  R="$T/sub4"
+  mkdir -p "$R/etc/pelican"
+  printf "$body" >"$R/etc/pelican/pelican.toml"; cp "$R/etc/pelican/pelican.toml" "$T/conf.orig"
+  inst --prefix "$R" --no-systemd
+  RANGE=$(sub_range "$R/etc/subuid")
+  [[ "$("$R/usr/local/bin/pelican" config get security.uid_range --config "$R/etc/pelican/pelican.toml")" == "$RANGE" ]] || fail "sub4: range not set: $(cat "$R/etc/pelican/pelican.toml")"
+  grep -qxF "config_range_added $RANGE" "$R/var/lib/pelican/.install-state" || fail "sub4: change not recorded: $body"
+  if [[ -n "$(tail -c 1 "$T/conf.orig")" ]]; then
+    [[ -n "$(tail -c 1 "$R/etc/pelican/pelican.toml")" ]] || fail "sub4: install added a final newline: $body"
+  fi
+  inst --prefix "$R" --uninstall
+  grep -qxF "config_range_added $RANGE" "$R/var/lib/pelican/.install-state" || fail "sub4: plain --uninstall dropped the range record: $(cat "$R/var/lib/pelican/.install-state")"
+  inst --prefix "$R" --uninstall --purge
+  cmp -s "$T/conf.orig" "$R/etc/pelican/pelican.toml" || fail "sub4: purge did not restore the config byte for byte ($body): $(diff <(od -c "$T/conf.orig") <(od -c "$R/etc/pelican/pelican.toml"))"
+  rm -rf "$R"
+done
+
 # ---- 2. root, staged, with units and the AppArmor profile ----
 # The prefix has a space, & and % in it: units and profile must still be valid.
 R="$T/root 2&x%y"
@@ -403,9 +608,9 @@ for m in 711:711 550:550 500:500 775:755 4755:755 757:755; do
   [[ "$got" == "${m#*:}" ]] || fail "root2: reinstall over mode ${m%%:*} gave $got, want ${m#*:}"
 done
 [[ "$(stat -c %g "$R/usr/local/bin/pelican")" == 0 ]] || fail "root2: a reset mode kept a foreign group"
-# Unchanged config goes with uninstall; only data stays.
+# Unchanged config goes with uninstall; data and the subuid/subgid entry (--purge) stay.
 inst --prefix "$R" --uninstall
-[[ "$(left "$R")" == "./usr ./usr/local ./usr/local/share ./usr/local/share/pelican ./usr/local/share/pelican/install.sh ./var ./var/lib ./var/lib/pelican ./var/lib/pelican/.install-state " ]] \
+[[ "$(left "$R")" == "./etc ./etc/subgid ./etc/subuid ./usr ./usr/local ./usr/local/share ./usr/local/share/pelican ./usr/local/share/pelican/install.sh ./var ./var/lib ./var/lib/pelican ./var/lib/pelican/.install-state " ]] \
   || fail "root2: uninstall left: $(left "$R")"
 inst --prefix "$R" --uninstall --purge
 [[ -z "$(left "$R")" ]] || fail "root2: purge left: $(left "$R")"
@@ -473,7 +678,9 @@ extra=(--start)
 UI="$T/tpkg/install.sh"
 if asuser "$fpath" PELICAN_START_WAIT=0 PELICAN_START_SETTLE=0; then fail "user --start: dead unit reported as success"; fi
 grep -q 'did not stay running' "$T/log" || fail "user --start: failure not reported: $(cat "$T/log")"
-asuser "$fpath" PELICAN_START_WAIT=0 PELICAN_START_SETTLE=0 FAKE_ACTIVE_RC=0 || fail "user --start: active unit reported as failure"
+# The fake manager runs no daemon: skip the status check here (the
+# systemd section checks it against a stand-in that answers).
+asuser "$fpath" PELICAN_START_WAIT=0 PELICAN_START_SETTLE=0 PELICAN_START_HEALTH=0 FAKE_ACTIVE_RC=0 || fail "user --start: active unit reported as failure"
 UI=
 grep -q 'enabled and active' "$T/log" || fail "user --start: success not reported"
 [[ -f "$U/.config/systemd/user/pelican.service" ]] || fail "user --start: unit not installed"
@@ -548,7 +755,8 @@ if [[ -d /run/systemd/system ]] && systemctl show-environment >/dev/null 2>&1; t
   live_before="$(live_state)"
   cat >"$T/sd-bin" <<EOF
 #!/bin/sh
-case "\$1" in version) echo "pelican 0.0.0-e2e"; exit 0 ;; esac
+case "\$1" in version) echo "pelican 0.0.0-e2e"; exit 0 ;; config) exit 1 ;;
+  status) cat "$T/sd-status" 2>/dev/null; exit "\$(cat "$T/sd-status-rc" 2>/dev/null || echo 0)" ;; esac
 echo "\$\$ \$*" >>"$T/sd-ran"
 [ "\$(cat "$T/sd-mode")" = stay ] && exec sleep 600
 exit 3
@@ -588,9 +796,48 @@ EOF
 
   # A unit that stays up: --start succeeds; an upgrade try-restarts it (a new
   # exec, new pid); uninstall stops it and the process is gone.
+  # jf2-quota: up is not healthy. A daemon that reports a degraded uid range,
+  # or does not answer status, fails --start with the reason.
+  : >"$T/sd-ran"; echo stay >"$T/sd-mode"
+  # jf2-quota r1: decided by status --json `launch.ok`, not by the text.
+  printf '{\n  "rung": "full",\n  "degraded": ["isolation: security.uid_range (100:5) contains the uid of account daemon; full launches are refused"],\n  "launch": {"ok": false, "reason": "uid range: security.uid_range (100:5) contains the uid of account daemon"}\n}\n' >"$T/sd-status"
+  if PELICAN_START_SETTLE=1 sdinst --start; then fail "systemd --start: a degraded uid range was reported as done: $(cat "$T/log")"; fi
+  grep -q "uid range is unusable" "$T/log" && grep -q "daemon degraded: isolation: security.uid_range" "$T/log" \
+    || fail "systemd --start: degraded uid range not explained: $(cat "$T/log")"
+  ! grep -q "^pelican-install: done" "$T/log" || fail "systemd --start: printed done although unhealthy"
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
+  rm -rf "$R"
+  # Any refusal of full launches fails, whatever the wording (a failed launch probe).
+  : >"$T/sd-ran"
+  printf '{"rung":"full","degraded":[],"launch":{"ok":false,"reason":"full: startup launch probe failed: EPERM"}}\n' >"$T/sd-status"
+  if PELICAN_START_SETTLE=1 sdinst --start; then fail "systemd --start: refused launches (probe) reported as done: $(cat "$T/log")"; fi
+  grep -q "refuses every full-rung instance launch: full: startup launch probe failed" "$T/log" || fail "systemd --start: probe refusal not explained: $(cat "$T/log")"
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
+  rm -rf "$R"
+  # PELICAN_START_WAIT bounds the whole wait (settle + health), not each part.
+  # Install time itself varies, so compare WAIT=1 with WAIT=4: the extra
+  # time must be about 3 s (bounded), not settle + health stacked.
+  timed_start() { # $1 = PELICAN_START_WAIT; prints elapsed seconds
+    : >"$T/sd-ran"; echo "no daemon at the socket" >"$T/sd-status"; echo 1 >"$T/sd-status-rc"
+    local t0; t0=$(date +%s)
+    PELICAN_START_WAIT=$1 PELICAN_START_SETTLE=1 sdinst --start >/dev/null 2>&1 || true
+    echo $(($(date +%s) - t0))
+    inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall >/dev/null 2>&1
+    rm -rf "$R" "$T/sd-status-rc"
+  }
+  el1=$(timed_start 1); el4=$(timed_start 4)
+  [[ $((el4 - el1)) -le 6 ]] || fail "systemd --start: PELICAN_START_WAIT=4 took ${el4}s vs ${el1}s for WAIT=1 (wait not bounded)"
+  : >"$T/sd-ran"; echo "no daemon at the socket" >"$T/sd-status"; echo 1 >"$T/sd-status-rc"
+  if PELICAN_START_WAIT=2 PELICAN_START_SETTLE=1 sdinst --start; then fail "systemd --start: a daemon not answering status was reported as done"; fi
+  grep -q "does not answer \`pelican status\`" "$T/log" || fail "systemd --start: silent daemon not explained: $(cat "$T/log")"
+  inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
+  rm -rf "$R" "$T/sd-status-rc"
+  printf '{"rung":"full","degraded":[],"launch":{"ok":true}}\n' >"$T/sd-status"
+
   : >"$T/sd-ran"; echo stay >"$T/sd-mode"
   PELICAN_START_SETTLE=1 sdinst --start || fail "systemd --start: a running unit was reported as failed: $(cat "$T/log")"
   grep -q "$SDNAME.service is enabled and active" "$T/log" || fail "systemd --start: success not reported"
+  grep -q "pelican status: daemon healthy" "$T/log" || fail "systemd --start: health not checked: $(cat "$T/log")"
   pid1="$(sed -n '1s/ .*//p' "$T/sd-ran")"
   [[ -n "$pid1" ]] && kill -0 "$pid1" 2>/dev/null || fail "systemd --start: daemon stand-in not running"
   echo "# upgraded" >>"$T/sd-bin"
@@ -653,6 +900,13 @@ done
 [[ "$up" == 1 ]] || { cp "$T/daemon.log" "$T/log"; fail "live: installed daemon not answering status within 10s"; }
 sleep 3
 kill -0 "$DPID" 2>/dev/null || { cp "$T/daemon.log" "$T/log"; fail "live: installed daemon exited within 3s"; }
+# The installed config's uid range is what the daemon uses (full rung);
+# never the shared-sandbox-user WARNING.
+LR=$(awk -F: '$1 == "pelican" { print $2 }' "$R/etc/subuid")
+if grep -q 'own host uid/gid from' "$T/daemon.log"; then
+  grep -q "own host uid/gid from security.uid_range: uids $LR\.\." "$T/daemon.log" || { cp "$T/daemon.log" "$T/log"; fail "live: daemon did not use the installed uid range $LR"; }
+fi
+! grep -q 'WARNING: no uid range' "$T/daemon.log" || { cp "$T/daemon.log" "$T/log"; fail "live: daemon fell back to the shared sandbox user despite the installed range"; }
 "${denv[@]}" timeout 10 "$IB" status >"$T/log" 2>&1 || fail "live: status failed after 3s"
 [[ -d "$CG" ]] || fail "live: daemon did not use the test cgroup root $CG"
 # --purge takes the same lock file and inode as the running daemon: it is
@@ -679,4 +933,5 @@ rmdir "$R/run"
 # Bad flag: usage error, nothing installed.
 if sh "$T/pkg/install.sh" --prefix "$T/bad" --bogus >"$T/log" 2>&1; then fail "bad flag accepted"; fi
 [[ ! -e "$T/bad" ]] || fail "bad flag still installed something"
+[[ "$(host_subid)" == "$subid_before" ]] || fail "host /etc/subuid or /etc/subgid changed"
 echo "c10 install: ok"

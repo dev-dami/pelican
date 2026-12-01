@@ -250,7 +250,9 @@ rm -rf "$R"
 : >"$A/calls"
 PELICAN_TEST_PATH="$T/fakeacct" sh "$TI" --prefix "$R" --no-systemd >"$T/log" 2>&1 || fail "staged: install"
 PELICAN_TEST_PATH="$T/fakeacct" sh "$TI" --prefix "$R" --uninstall --purge >"$T/log" 2>&1 || fail "staged: uninstall"
-[[ ! -s "$A/calls" ]] || fail "staged install touched accounts: $(cat "$A/calls")"
+# Read-only NSS enumeration (getent, used to pick a free subid range) is allowed.
+chg="$(grep -v '^getent ' "$A/calls" || true)"
+[[ -z "$chg" ]] || fail "staged install touched accounts: $chg"
 rm -rf "$R"
 
 # ---- env ignored: the shipped scripts have no test hooks ----

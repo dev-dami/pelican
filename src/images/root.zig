@@ -9,6 +9,7 @@ const std = @import("std");
 const Ctx = @import("../ctx.zig").Ctx;
 const exit = @import("../ctx.zig").exit;
 const platform = @import("../platform/root.zig");
+const config = @import("../config/root.zig");
 const instance = @import("../instance/root.zig");
 
 pub const store = @import("store.zig");
@@ -63,18 +64,20 @@ fn toImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, m: Manife
     return .{ .name = m.name, .layers = l.lower, .kind = m.kind, .binds = l.binds };
 }
 
-/// Build a base image: `minimal` (static busybox) or `host` (zero-copy binds).
+/// Build a base image: `minimal` (static busybox), `host` (zero-copy binds)
+/// or `agent` (busybox + bash + git + certs + ssh/rg, copied; for agent turns).
 pub fn create(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8) Error!Image {
     var d: Diag = .{};
     const m = try createWith(arena, io, data_dir, name, name, .{}, &d);
     return toImage(arena, io, data_dir, m);
 }
 
-/// `kind` is "minimal" or "host"; the image is stored as `name`.
+/// `kind` is "minimal", "host" or "agent"; the image is stored as `name`.
 pub fn createWith(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, kind: []const u8, name: []const u8, opts: Options, diag: *Diag) Error!Manifest {
     if (std.mem.eql(u8, kind, "minimal")) return builder.createMinimal(arena, io, data_dir, name, opts, diag);
     if (std.mem.eql(u8, kind, "host")) return builder.createHost(arena, io, data_dir, name, opts, diag);
-    diag.set("unknown base '{s}': use 'minimal' or 'host'", .{kind});
+    if (std.mem.eql(u8, kind, "agent")) return builder.createAgent(arena, io, data_dir, name, opts, diag);
+    diag.set("unknown base '{s}': use 'minimal', 'host' or 'agent'", .{kind});
     return error.BadSpec;
 }
 
@@ -194,9 +197,38 @@ pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
     const sdir = try store.openStore(arena, io, data_dir, false, false);
     defer fsx.close(sdir);
     const m = try store.readManifestAt(arena, sdir, name);
+    // Re-check every bind source against the policy at launch (a manifest
+    // from an older build, or a host that changed since).
+    for (m.binds) |b| if (store.bindSourceRefusal(b.src, &.{data_dir}) != null) {
+        if (failed) |f| f.* = b.src;
+        return error.BadBind;
+    };
     const lower = try store.openLowersAt(arena, sdir, data_dir, m);
     errdefer store.closeLowers(lower);
-    return .{ .lower = lower, .binds = try store.openBinds(arena, m.binds, failed) };
+    const binds = try store.openBinds(arena, m.binds, failed);
+    errdefer store.closeBinds(binds);
+    // A custom `bind:` dir is scanned again at every launch, mounts below
+    // it included: a socket, fifo or device that appeared since the build
+    // refuses the launch. (The host image's system dirs are not walked;
+    // their submounts are vetted by isolation at launch.)
+    for (binds) |b| {
+        if (b.file or isDefaultHostPath(b.src)) continue;
+        var budget: u64 = builder.bind_scan_max_entries;
+        store.noSocketsIn(b.src_fd, &budget, 0) catch |e| {
+            if (failed) |f| f.* = b.src;
+            return switch (e) {
+                error.SocketFound => error.BindSourceHasSocket,
+                error.TooBig => error.BindSourceTooBig,
+                else => error.BindSourceUnreadable,
+            };
+        };
+    }
+    return .{ .lower = lower, .binds = binds };
+}
+
+fn isDefaultHostPath(p: []const u8) bool {
+    for (builder.default_host_paths) |h| if (std.mem.eql(u8, p, h)) return true;
+    return false;
 }
 
 pub const closeBinds = store.closeBinds;
@@ -211,6 +243,32 @@ pub fn defaultImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) 
     if (store.exists(io, arena, data_dir, "host")) return "host";
     if (store.exists(io, arena, data_dir, "minimal")) return "minimal";
     return null;
+}
+
+/// Image for an agent instance (`spawn --agent`) when the caller names
+/// none: `agent` if built, else `host` (both carry bash, git and the glibc
+/// the CLIs need). Never `minimal`: a turn cannot run there.
+pub fn defaultAgentImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) ?[]const u8 {
+    if (store.exists(io, arena, data_dir, "agent")) return "agent";
+    if (store.exists(io, arena, data_dir, "host")) return "host";
+    return null;
+}
+
+/// Why an agent turn cannot work on image `name`, built by an older
+/// pelican: an `agent` base image without /bin/bash (claude's Bash tool
+/// needs it). null when fine or not an agent image.
+pub const agent_predates_bash = "the agent image predates bash (claude's Bash tool needs it): rebuild it with `pelican image rm agent && pelican image create agent` (instances using it must be destroyed first)";
+
+pub fn agentImageProblem(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, name, "agent")) return null;
+    if (!store.exists(io, arena, data_dir, name)) return null;
+    const layer = store.layerDir(arena, data_dir, name) catch return null;
+    const lz = arena.dupeZ(u8, layer) catch return null;
+    const rc = std.os.linux.open(lz, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    const fd: fsx.Fd = @intCast(rc);
+    defer fsx.close(fd);
+    return if (fsx.existsInRoot(fd, "bin/bash")) null else agent_predates_bash;
 }
 
 /// `Users` backed by the instance registry. A stub registry
@@ -236,9 +294,14 @@ fn registryUsersOf(ptr: *anyopaque, arena: std.mem.Allocator, image: []const u8)
 
 const usage =
     \\usage: pelican image <command> [--data-dir DIR]
-    \\  create minimal|host [--name NAME]   build a base image
+    \\  create minimal|host|agent [--name NAME]
+    \\         build a base image (alias: build; or build --base KIND)
+    \\         agent: busybox + bash + git + CA certs (+ ssh, rg), copied from the
+    \\         host with their libraries; claude/codex are bound at turn
+    \\         time under /opt/pelican/agents/<kind>
     \\  extend BASE --with SPEC... [--name NAME]
     \\         SPEC: dir:/abs/path | host:<binary> | node | python | zig
+    \\               | bind:/host/dir:/abs/dst  (read-only bind at launch)
     \\  list                                 images, kind, size, layers
     \\  inspect NAME                         manifest and resolved layers
     \\  rm NAME                              refuses while in use
@@ -258,12 +321,13 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
     const a = ctx.arena;
     var data_dir: ?[]const u8 = null;
     var name: ?[]const u8 = null;
+    var base: ?[]const u8 = null;
     var withs: std.ArrayList([]const u8) = .empty;
     var pos: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const s = args[i];
-        const flag = for ([_][]const u8{ "--data-dir", "--name", "--with" }) |f| {
+        const flag = for ([_][]const u8{ "--data-dir", "--name", "--with", "--base" }) |f| {
             if (std.mem.eql(u8, s, f)) break f;
         } else null;
         if (flag) |f| {
@@ -273,7 +337,7 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
             }
             i += 1;
             const v = args[i];
-            if (std.mem.eql(u8, f, "--data-dir")) data_dir = v else if (std.mem.eql(u8, f, "--name")) name = v else try withs.append(a, v);
+            if (std.mem.eql(u8, f, "--data-dir")) data_dir = v else if (std.mem.eql(u8, f, "--name")) name = v else if (std.mem.eql(u8, f, "--base")) base = v else try withs.append(a, v);
         } else if (std.mem.eql(u8, s, "-h") or std.mem.eql(u8, s, "--help")) {
             try ctx.out.writeAll(usage);
             return exit.ok;
@@ -286,14 +350,33 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
         try ctx.err.writeAll(usage);
         return exit.usage;
     }
-    const dd = data_dir orelse (platform.resolvePaths(a, platform.detectMode(), ctx.env) catch {
+    // Same order as the daemon: --data-dir > PELICAN_DATA_DIR > runtime.data_dir > default.
+    const dd = config.dataDir(a, ctx.io, ctx.env, data_dir) catch {
         try ctx.err.writeAll("pelican image: cannot find a data dir (set HOME or pass --data-dir)\n");
         return exit.failure;
-    }).data_dir;
+    };
     const sub = pos.items[0];
     const rest = pos.items[1..];
     var opts: Options = .{};
     if (ctx.env.get("PATH")) |p| opts.path_env = p;
+    // claude/codex lookup: configured [agents] paths first; as root no
+    // HOME search and only root- (or SUDO_UID-) owned files.
+    var lookup = platform.agents.Lookup.forProcess(ctx.env);
+    var deny: std.ArrayList([]const u8) = .empty;
+    if (platform.resolvePaths(a, platform.detectMode(), ctx.env)) |ps| {
+        try deny.appendSlice(a, &.{ ps.config_dir, ps.data_dir, ps.run_dir });
+    } else |_| {}
+    try deny.append(a, dd);
+    if (config.resolvePath(a, ctx.env, null)) |cp| {
+        var cd: config.Diag = .{};
+        if (config.loadFile(a, ctx.io, cp, &cd)) |cfg| {
+            lookup.claude_path = cfg.agents.claude;
+            lookup.codex_path = cfg.agents.codex;
+        } else |_| {}
+        if (std.fs.path.dirname(cp)) |d| try deny.append(a, d);
+    } else |_| {}
+    opts.agents_lookup = lookup;
+    opts.deny_bind_roots = deny.items;
     if (ctx.env.get("PELICAN_IMAGE_BUDGET_MB")) |b| {
         const mb = std.fmt.parseInt(u64, b, 10) catch {
             try ctx.err.print("pelican image: PELICAN_IMAGE_BUDGET_MB must be a whole number of MiB, got '{s}'\n", .{b});
@@ -305,10 +388,16 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
     const users = users_opt orelse meta_users.users();
     var diag: Diag = .{};
 
-    if (std.mem.eql(u8, sub, "create")) {
-        if (rest.len != 1) return usageErr(ctx, "create takes one base: minimal or host");
-        const m = createWith(a, ctx.io, dd, rest[0], name orelse rest[0], opts, &diag) catch |e| return fail(ctx, &diag, e);
-        try ctx.out.print("created {s} ({s}, {d} bytes)\n", .{ m.name, m.kind, m.size_bytes });
+    if (base != null and !(std.mem.eql(u8, sub, "create") or std.mem.eql(u8, sub, "build")))
+        return usageErr(ctx, "--base goes with create/build");
+    if (std.mem.eql(u8, sub, "create") or std.mem.eql(u8, sub, "build")) {
+        var kinds: std.ArrayList([]const u8) = .empty;
+        try kinds.appendSlice(a, rest);
+        if (base) |b| try kinds.append(a, b);
+        if (kinds.items.len != 1) return usageErr(ctx, "create takes one base: minimal, host or agent");
+        const kind = kinds.items[0];
+        const m = createWith(a, ctx.io, dd, kind, name orelse kind, opts, &diag) catch |e| return fail(ctx, &diag, e);
+        try ctx.out.print("created {s} ({s}, {d} bytes, {d}.{d} MiB on disk)\n", .{ m.name, m.kind, m.size_bytes, m.size_bytes >> 20, ((m.size_bytes & 0xfffff) * 10) >> 20 });
         try warnDiag(ctx, &diag);
         return exit.ok;
     }

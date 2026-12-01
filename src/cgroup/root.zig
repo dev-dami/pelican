@@ -193,6 +193,15 @@ pub const Base = struct {
     /// root: the base's PARENT dir (the base may not exist yet), on cgroup2.
     /// delegated: the base dir itself (our own delegated cgroup).
     dir_fd: i32 = -1,
+    /// Rootless: the delegated cgroup was inferred from a restart inside
+    /// `<delegated>/pelican/runtime` (see `delegatedFromSelf`). `setup` then
+    /// accepts the existing tree only if its deployment marker equals
+    /// `deployment`; nothing is moved or adopted otherwise.
+    inferred: bool = false,
+    /// Rootless: this daemon's deployment identity (its data dir). Recorded
+    /// on `<delegated>/pelican` as `deployment_xattr` when the tree is made
+    /// (or first claimed); an existing tree with another marker is refused.
+    deployment: []const u8 = "",
 
     pub fn deinit(b: *Base) void {
         fs.close(b.dir_fd);
@@ -212,6 +221,8 @@ pub const Base = struct {
 pub const owner_xattr = "trusted.pelican.owner";
 pub const owner_xattr_user = "user.pelican.owner";
 pub const owner_value = "pelican";
+/// Rootless: which deployment (data dir) owns `<delegated>/pelican`.
+pub const deployment_xattr = "user.pelican.deployment";
 
 fn markerName(mode: Mode) [:0]const u8 {
     return if (mode == .root) owner_xattr else owner_xattr_user;
@@ -339,6 +350,53 @@ pub const Probe = union(enum) {
     unavailable: []const u8,
 };
 
+/// Rootless: the delegated cgroup for a process sitting at `rel`. A daemon
+/// restarted after a crash cannot rejoin its delegated cgroup (it has
+/// controllers enabled and children: EBUSY), so a supervisor starts it in
+/// the tree's own leaf `<delegated>/pelican/runtime`; that leaf names the
+/// delegated cgroup two levels up, whose subtree it then re-adopts.
+fn delegatedFromSelf(rel: []const u8) []const u8 {
+    const suffix = "/" ++ managed_child ++ "/" ++ runtime_child;
+    if (rel.len > suffix.len and std.mem.endsWith(u8, rel, suffix)) return rel[0 .. rel.len - suffix.len];
+    return rel;
+}
+
+test "checkDeployment: inferred restarts need a matching marker; another deployment is refused" {
+    // Any dir with user xattrs works for the marker logic (tmpfs does).
+    var pb: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&pb, "/dev/shm/pelican-a2-lightnet-dep-{d}", .{linux.getpid()});
+    if (!fs_ok(linux.mkdirat(linux.AT.FDCWD, dir, 0o700))) return error.SkipZigTest;
+    defer _ = linux.unlinkat(linux.AT.FDCWD, dir, linux.AT.REMOVEDIR);
+    const fd: i32 = @intCast(linux.open(dir, .{ .DIRECTORY = true, .CLOEXEC = true }, 0));
+    defer fs.close(fd);
+    // No marker yet: an inferred restart cannot prove anything.
+    try std.testing.expectError(error.NotOwned, checkDeployment(fd, "/srv/a", true, false));
+    // A normal start claims it (records /srv/a), unless xattrs are missing.
+    checkDeployment(fd, "/srv/a", false, false) catch |e| return if (e == error.Unsupported) error.SkipZigTest else e;
+    var vb: [64]u8 = undefined;
+    const got = fs.getXattr(fd, deployment_xattr, &vb) catch return error.SkipZigTest;
+    try std.testing.expectEqualStrings("/srv/a", got);
+    // Same deployment: accepted (normal and inferred).
+    try checkDeployment(fd, "/srv/a", true, false);
+    try checkDeployment(fd, "/srv/a", false, false);
+    // A second deployment under the same uid: refused either way.
+    try std.testing.expectError(error.NotOwned, checkDeployment(fd, "/srv/b", true, false));
+    try std.testing.expectError(error.NotOwned, checkDeployment(fd, "/srv/b", false, false));
+    // An inferred restart without an identity: refused.
+    try std.testing.expectError(error.NotOwned, checkDeployment(fd, "", true, false));
+}
+
+fn fs_ok(rc: usize) bool {
+    return linux.errno(rc) == .SUCCESS;
+}
+
+test "delegatedFromSelf: a restart in <delegated>/pelican/runtime names <delegated>" {
+    try std.testing.expectEqualStrings("/user.slice/x.service", delegatedFromSelf("/user.slice/x.service/pelican/runtime"));
+    try std.testing.expectEqualStrings("/user.slice/x.service", delegatedFromSelf("/user.slice/x.service"));
+    try std.testing.expectEqualStrings("/pelican/runtime", delegatedFromSelf("/pelican/runtime"));
+    try std.testing.expectEqualStrings("/a/xpelican/runtime", delegatedFromSelf("/a/xpelican/runtime"));
+}
+
 /// Find the base this process may use. Never fails hard: problems come
 /// back as `.unavailable` with a reason. `.available` holds an fd: deinit it.
 pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
@@ -364,7 +422,8 @@ pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
             var buf: [4096]u8 = undefined;
             const text = readAbs(opts.proc_self_cgroup, &buf) catch return .{ .unavailable = "cannot read /proc/self/cgroup" };
             const rel_raw = parse.selfCgroupV2(text) orelse return .{ .unavailable = "no cgroup v2 entry in /proc/self/cgroup" };
-            const rel = std.mem.trimEnd(u8, rel_raw, "\n");
+            const own = std.mem.trimEnd(u8, rel_raw, "\n");
+            const rel = delegatedFromSelf(own);
             if (std.mem.eql(u8, rel, "/")) return .{ .unavailable = "rootless process sits in the root cgroup" };
             const not_delegated = "own cgroup is not delegated (run under systemd --user with Delegate=yes)";
             const fd = walk(mfd, rel) catch return .{ .unavailable = not_delegated };
@@ -376,7 +435,7 @@ pub fn probe(arena: std.mem.Allocator, opts: Options) Probe {
                 fs.close(fd);
                 return .{ .unavailable = "out of memory" };
             };
-            return .{ .available = .{ .path = path, .mode = .delegated, .mount = opts.mount, .dir_fd = fd } };
+            return .{ .available = .{ .path = path, .mode = .delegated, .mount = opts.mount, .dir_fd = fd, .inferred = rel.len != own.len } };
         },
     }
 }
@@ -550,6 +609,7 @@ pub const Tree = struct {
         var adopted: std.ArrayList(Group) = .empty;
         errdefer for (adopted.items) |*g| g.close();
         var killed: std.ArrayList([]const u8) = .empty;
+        var emptied: std.ArrayList([]const u8) = .empty;
         var failed: std.ArrayList(Recovery.Failure) = .empty;
         var foreign: std.ArrayList([]const u8) = .empty;
         const names = try subdirNames(arena, t.base.fd);
@@ -586,6 +646,8 @@ pub const Tree = struct {
                 try adopted.append(arena, g);
                 continue;
             }
+            // Nothing ran there: a removal, not a kill (logged apart).
+            const populated = isPopulated(g) catch true;
             removeWait(g, timeout_ms) catch |e| {
                 g.close();
                 try failed.append(arena, .{ .leaf = leaf, .err = e });
@@ -593,11 +655,12 @@ pub const Tree = struct {
             };
             g.close();
             dropRecord(t.base.fd, t.mode, id, id_fd.ino);
-            try killed.append(arena, leaf);
+            try (if (populated) &killed else &emptied).append(arena, leaf);
         }
         rec.stale_records = try t.dropStaleRecords(arena);
         rec.adopted = adopted.items;
         rec.killed = killed.items;
+        rec.emptied = emptied.items;
         rec.failed = failed.items;
         rec.foreign = foreign.items;
         return rec;
@@ -651,8 +714,10 @@ pub const Recovery = struct {
     pub const Failure = struct { leaf: []const u8, err: Error };
     /// Re-adopted, owned handles (close them).
     adopted: []Group = &.{},
-    /// Leaves killed and removed.
+    /// Leaves that had processes: killed and removed.
     killed: []const []const u8 = &.{},
+    /// Leaves that were empty (no process): removed, nothing killed.
+    emptied: []const []const u8 = &.{},
     /// Provably ours, not kept, but removal failed (left in place).
     failed: []const Failure = &.{},
     /// Not provably ours: left untouched.
@@ -787,7 +852,7 @@ pub fn setup(arena: std.mem.Allocator, base: Base, host: Limits) Error!Tree {
         // The management subtree gets what the delegated cgroup offers.
         var cb: [512]u8 = undefined;
         try checkControllers(offeredControllers(try fsE(fs.read(parent_fd, "cgroup.controllers", &cb))), host);
-        base_fd = try claimManaged(parent_fd);
+        base_fd = try claimManaged(parent_fd, base.deployment, base.inferred);
         base_path = try std.fmt.allocPrint(arena, "{s}/" ++ managed_child, .{base.path});
         src_fd = parent_fd;
     }
@@ -919,8 +984,9 @@ fn claimBase(parent_fd: i32, leaf: []const u8) Error!i32 {
 /// created exclusively and must still be empty when opened; one left by an
 /// earlier run is reused as is (its leftovers are `adoptOrKill`'s job, and
 /// the tree lock taken next proves no live tree uses it).
-fn claimManaged(parent_fd: i32) Error!i32 {
-    const created = try fsE(fs.mkdirAt(parent_fd, managed_child));
+fn claimManaged(parent_fd: i32, deployment: []const u8, inferred: bool) Error!i32 {
+    // An inferred restart only re-enters an existing tree, never makes one.
+    const created = if (inferred) false else try fsE(fs.mkdirAt(parent_fd, managed_child));
     errdefer if (created) fs.rmdirAt(parent_fd, managed_child) catch {};
     const fd = try fsE(fs.openDir(parent_fd, managed_child));
     errdefer fs.close(fd);
@@ -931,7 +997,36 @@ fn claimManaged(parent_fd: i32) Error!i32 {
         // Informational only (ownership is the tree lock plus records).
         fs.setXattrCreate(fd, owner_xattr_user, owner_value) catch {};
     }
+    try checkDeployment(fd, deployment, inferred, created);
     return fd;
+}
+
+/// The deployment marker on `<delegated>/pelican` (`fd`) must name this
+/// daemon. Fresh tree: recorded now. Existing tree with a marker: it must
+/// match. Existing tree without one (made before markers): claimed and
+/// recorded on a normal start, refused on an inferred restart (nothing
+/// proves it is ours). An inferred restart with no identity, or on a
+/// kernel without cgroupfs user xattrs, is refused too. Every refusal is
+/// NotOwned, returned before any process is moved or group adopted.
+fn checkDeployment(fd: i32, deployment: []const u8, inferred: bool, created: bool) Error!void {
+    if (deployment.len == 0) {
+        if (inferred) return error.NotOwned;
+        return;
+    }
+    var vb: [4096]u8 = undefined;
+    if (!created) {
+        if (fs.getXattr(fd, deployment_xattr, &vb)) |got| {
+            if (!std.mem.eql(u8, got, deployment)) return error.NotOwned;
+            return;
+        } else |e| switch (e) {
+            error.Unsupported, error.NotFound => if (inferred) return error.NotOwned,
+            else => return errE(e),
+        }
+    }
+    fs.setXattrCreate(fd, deployment_xattr, deployment) catch |e| {
+        if (inferred) return error.NotOwned;
+        if (e != error.Unsupported) return errE(e);
+    };
 }
 
 fn hasSubdir(fd: i32) Error!bool {
@@ -961,6 +1056,104 @@ pub fn setHostLimits(t: Tree, host: Limits) Error!void {
         .io = fs.writable(t.base.fd, "io.max"),
     };
     try applyLimits(g, host);
+}
+
+/// The [host] limits a live reload writes on the base (memory is the
+/// governor's job: it raises or stages the parent's memory.max itself).
+pub const HostLive = struct {
+    /// cpu.max as CPUs; null = "max".
+    cpu: ?f64 = null,
+    cpu_period_us: u32 = 100_000,
+    /// pids.max; null = "max".
+    pids_max: ?u32 = null,
+    /// memory.swap.max in bytes; null = "max".
+    swap_max: ?u64 = null,
+};
+
+/// One [host] field a live apply could not write, and why.
+pub const LiveMiss = struct {
+    /// Config key, e.g. "host.cpu".
+    key: []const u8,
+    /// Why, for the operator (allocated in the arena passed in).
+    reason: []const u8,
+};
+
+/// Tasks a host pids cap must leave free above the current count: the
+/// daemon's own runtime/ group sits under the same cap.
+pub const host_pids_headroom = 64;
+
+/// Write `want` on the base's cpu.max, pids.max and memory.swap.max. A
+/// controller missing on the base is enabled in the parent only when
+/// Pelican owns the parent (rootless: the delegated cgroup) and it offers
+/// the controller; in root mode the parent (e.g. /sys/fs/cgroup) is never
+/// written. Nothing is enabled for a limit that is "max". A pids cap below
+/// the running tasks plus `host_pids_headroom` is refused. Every field is
+/// tried; the ones not live are returned (empty = all live).
+pub fn applyHostLive(arena: std.mem.Allocator, t: Tree, want: HostLive) error{OutOfMemory}![]const LiveMiss {
+    var miss: std.ArrayList(LiveMiss) = .empty;
+    const parent = std.fs.path.dirname(t.base.path) orelse t.base.path;
+    var cb: [64]u8 = undefined;
+    if (fmtCpuMax(&cb, want.cpu, want.cpu_period_us)) |line| {
+        if (try liveWrite(arena, t, parent, "cpu", "cpu.max", line, want.cpu == null)) |why| try miss.append(arena, .{ .key = "host.cpu", .reason = why });
+    } else |_| try miss.append(arena, .{ .key = "host.cpu", .reason = "invalid value" });
+    var pb: [24]u8 = undefined;
+    const pids_line = if (want.pids_max) |p| std.fmt.bufPrint(&pb, "{d}", .{p}) catch unreachable else "max";
+    const pids_refused: ?[]const u8 = blk: {
+        const cap = want.pids_max orelse break :blk null;
+        var rb: [32]u8 = undefined;
+        const cur = std.fmt.parseInt(u64, std.mem.trim(u8, fs.read(t.base.fd, "pids.current", &rb) catch break :blk null, " \n"), 10) catch break :blk null;
+        if (cap >= cur + host_pids_headroom) break :blk null;
+        break :blk try std.fmt.allocPrint(arena, "refused: {d} tasks run in {s} now and the cap is {d}; the daemon's runtime/ sits under this cap too, so it must be at least {d} (current + {d})", .{ cur, t.base.path, cap, cur + host_pids_headroom, host_pids_headroom });
+    };
+    if (pids_refused) |why| try miss.append(arena, .{ .key = "host.pids_max", .reason = why }) else if (try liveWrite(arena, t, parent, "pids", "pids.max", pids_line, want.pids_max == null)) |why| try miss.append(arena, .{ .key = "host.pids_max", .reason = why });
+    // memory.swap.max: missing only without swap accounting (the caller
+    // reports that as not enforceable).
+    var sb: [24]u8 = undefined;
+    const swap_line = if (want.swap_max) |sw| std.fmt.bufPrint(&sb, "{d}", .{sw}) catch unreachable else "max";
+    if (fs.exists(t.base.fd, "memory.swap.max")) fs.write(t.base.fd, "memory.swap.max", swap_line) catch |e|
+        try miss.append(arena, .{ .key = "host.swap", .reason = try std.fmt.allocPrint(arena, "cannot write {s}/memory.swap.max ({s})", .{ t.base.path, @errorName(e) }) });
+    return miss.items;
+}
+
+/// Write `file` on the base (see `applyHostLive`). null = written, or
+/// nothing to do (`unlimited` and the controller is off).
+fn liveWrite(arena: std.mem.Allocator, t: Tree, parent: []const u8, comptime ctl: []const u8, comptime file: []const u8, line: []const u8, unlimited: bool) error{OutOfMemory}!?[]const u8 {
+    if (!fs.exists(t.base.fd, file)) {
+        if (unlimited) return null;
+        if (t.mode == .root or t.base_parent_fd < 0)
+            return try std.fmt.allocPrint(arena, ctl ++ " controller not enabled on {s}, which Pelican does not own; enable it yourself: echo +" ++ ctl ++ " > {s}/cgroup.subtree_control (and in every parent above it); see INSTALL.md \"cgroup delegation\"", .{ parent, parent });
+        var buf: [512]u8 = undefined;
+        const offered = fs.read(t.base_parent_fd, "cgroup.controllers", &buf) catch |e|
+            return try std.fmt.allocPrint(arena, "cannot read {s}/cgroup.controllers ({s})", .{ parent, @errorName(e) });
+        if (!parse.hasWord(offered, ctl))
+            return try std.fmt.allocPrint(arena, ctl ++ " controller not delegated to {s} (missing from its cgroup.controllers); restart won't help; see INSTALL.md \"cgroup delegation\"", .{parent});
+        fs.write(t.base_parent_fd, "cgroup.subtree_control", "+" ++ ctl) catch |e|
+            return try std.fmt.allocPrint(arena, "cannot enable " ++ ctl ++ " in {s}/cgroup.subtree_control ({s}); see INSTALL.md \"cgroup delegation\"", .{ parent, @errorName(e) });
+        if (!fs.exists(t.base.fd, file))
+            return try std.fmt.allocPrint(arena, "enabled " ++ ctl ++ " in {s} but {s}/{s} did not appear", .{ parent, t.base.path, file });
+    }
+    fs.write(t.base.fd, file, line) catch |e|
+        return try std.fmt.allocPrint(arena, "cannot write {s}/{s} ({s})", .{ t.base.path, file, @errorName(e) });
+    return null;
+}
+
+/// Enable `ctl` ("pids", "memory") for the instances: in the base's own
+/// cgroup.subtree_control (the base is Pelican's). null = enabled (or
+/// already on); else why not.
+pub fn enableForInstances(arena: std.mem.Allocator, t: Tree, comptime ctl: []const u8) error{OutOfMemory}!?[]const u8 {
+    var buf: [512]u8 = undefined;
+    const on = fs.read(t.base.fd, "cgroup.subtree_control", &buf) catch |e|
+        return try std.fmt.allocPrint(arena, "cannot read {s}/cgroup.subtree_control ({s})", .{ t.base.path, @errorName(e) });
+    if (parse.hasWord(on, ctl)) return null;
+    const offered = fs.read(t.base.fd, "cgroup.controllers", &buf) catch |e|
+        return try std.fmt.allocPrint(arena, "cannot read {s}/cgroup.controllers ({s})", .{ t.base.path, @errorName(e) });
+    if (!parse.hasWord(offered, ctl)) {
+        const parent = std.fs.path.dirname(t.base.path) orelse t.base.path;
+        return try std.fmt.allocPrint(arena, ctl ++ " controller not available in {s}: {s} does not enable it for its children; enable it there yourself (echo +" ++ ctl ++ " > {s}/cgroup.subtree_control); see INSTALL.md \"cgroup delegation\"", .{ t.base.path, parent, parent });
+    }
+    fs.write(t.base.fd, "cgroup.subtree_control", "+" ++ ctl) catch |e|
+        return try std.fmt.allocPrint(arena, "cannot enable " ++ ctl ++ " in {s}/cgroup.subtree_control ({s})", .{ t.base.path, @errorName(e) });
+    return null;
 }
 
 /// True when the base's memory.max is writable (host budget enforceable).
@@ -1287,6 +1480,9 @@ pub const Stats = struct {
     memory_peak: ?u64 = null,
     anon: u64 = 0,
     file: u64 = 0,
+    /// memory.current less clean, droppable page cache
+    /// (`parse.committed`); what admission and the governor count as used.
+    committed: u64 = 0,
     events_high: u64 = 0,
     events_max: u64 = 0,
     events_oom: u64 = 0,
@@ -1294,6 +1490,9 @@ pub const Stats = struct {
     memory_pressure: Psi = .{},
     cpu_pressure: Psi = .{},
     cpu_usage_usec: u64 = 0,
+    /// cpu.stat user_usec: CPU spent in user space (system time includes
+    /// the kernel reclaiming on the cgroup's behalf).
+    cpu_user_usec: u64 = 0,
     pids_current: u64 = 0,
 };
 
@@ -1309,6 +1508,7 @@ pub fn stats(g: Group) Error!Stats {
         const st = try fsE(fs.read(g.fd, "memory.stat", &b));
         s.anon = parse.keyed(st, "anon") orelse 0;
         s.file = parse.keyed(st, "file") orelse 0;
+        s.committed = parse.committed(s.memory_current, st);
         const ev = try fsE(fs.read(g.fd, "memory.events", &b));
         s.events_high = parse.keyed(ev, "high") orelse 0;
         s.events_max = parse.keyed(ev, "max") orelse 0;
@@ -1319,6 +1519,7 @@ pub fn stats(g: Group) Error!Stats {
     s.cpu_pressure = try readPsi(g, .cpu);
     const cs = try fsE(fs.read(g.fd, "cpu.stat", &b));
     s.cpu_usage_usec = parse.keyed(cs, "usage_usec") orelse 0;
+    s.cpu_user_usec = parse.keyed(cs, "user_usec") orelse 0;
     if (g.ctl.pids) s.pids_current = try readNum(g, "pids.current");
     return s;
 }
@@ -1356,6 +1557,16 @@ pub fn readPressure(io: std.Io, g: Group) Error!Pressure {
 pub fn memoryCurrent(io: std.Io, g: Group) Error!u64 {
     _ = io;
     return readNum(g, "memory.current");
+}
+
+/// Committed memory in bytes: memory.current less reclaimable page cache
+/// (`parse.committed`). memory.stat that cannot be read leaves
+/// memory.current as is (fail safe).
+pub fn memoryCommitted(g: Group) Error!u64 {
+    const cur = try readNum(g, "memory.current");
+    var b: [8192]u8 = undefined;
+    const st = fs.read(g.fd, "memory.stat", &b) catch return cur;
+    return parse.committed(cur, st);
 }
 
 pub const TriggerKind = enum { some, full };
@@ -1489,6 +1700,32 @@ pub fn freezeAs(g: Group, timeout_ms: u32, wait: WaitFn, self: PidRef) Error!voi
     };
 }
 
+/// Ask for a freeze without waiting (a caller on an event loop): writes
+/// cgroup.freeze=1 under the group lock, taken only if free at once (Timeout
+/// otherwise; retry later). `isFrozen` says when it took effect; until then
+/// the caller must not treat the group as stopped. Busy when the caller
+/// sits in `g`.
+pub fn freezeStart(g: Group) Error!void {
+    try refuseSelf(g, .{ .pid = linux.getpid() });
+    const lk = try lockGroup(g, 0);
+    defer unlockGroup(lk);
+    try fsE(fs.write(lk, "cgroup.freeze", "1"));
+}
+
+/// Undo a freeze without waiting for the tasks to run again (the kernel
+/// thaws them on its own once cgroup.freeze is 0). Timeout when the group
+/// lock is held; retry later.
+pub fn thawStart(g: Group) Error!void {
+    const lk = try lockGroup(g, 0);
+    defer unlockGroup(lk);
+    try fsE(fs.write(lk, "cgroup.freeze", "0"));
+}
+
+/// cgroup.events frozen=1: every task of the group is frozen.
+pub fn isFrozen(g: Group) Error!bool {
+    return try eventsKey(g.fd, "frozen") != 0;
+}
+
 pub fn thaw(g: Group, timeout_ms: u32) Error!void {
     const deadline = fs.nowMs() + timeout_ms;
     const lk = try lockGroup(g, timeout_ms);
@@ -1504,6 +1741,100 @@ pub fn isPopulated(g: Group) Error!bool {
 /// SIGKILL every process in the group and its descendants (cgroup.kill).
 pub fn killAll(g: Group) Error!void {
     try fsE(fs.write(g.fd, "cgroup.kill", "1"));
+}
+
+/// Per-exec child groups `<instance>/exec-<seq>` (jf2-root2). The daemon
+/// starts every exec's leader inside one (CLONE_INTO_CGROUP), so a storage
+/// stop can kill exactly that exec's tree with cgroup.kill: membership
+/// follows descendants across setsid/double-fork and names no pid (no reuse
+/// race). The instance's main program stays in the instance group itself.
+/// No controller is ever enabled in an instance's subtree_control, so the
+/// no-internal-process rule does not apply; the instance's limits (memory,
+/// pids, cpu, freeze, kill) are hierarchical and still cover every exec.
+pub const exec_prefix = "exec-";
+
+/// Make `<g>/exec-<seq>` (the next free seq at or after `seq.*`, which is
+/// advanced) and return its dir fd (caller closes). Empty exec groups of
+/// earlier execs are removed first, so they never pile up.
+pub fn createExecGroup(g: Group, seq: *u64) Error!i32 {
+    sweepExecGroups(g.fd);
+    var tries: u32 = 0;
+    while (tries < 16) : (tries += 1) {
+        var b: [40]u8 = undefined;
+        const leaf = std.fmt.bufPrint(&b, exec_prefix ++ "{d}", .{seq.*}) catch unreachable;
+        seq.* +%= 1;
+        // An existing dir is never reused: it may hold another exec.
+        if (!try fsE(fs.mkdirAt(g.fd, leaf))) continue;
+        return fsE(fs.openDir(g.fd, leaf)) catch |e| {
+            fs.rmdirAt(g.fd, leaf) catch {};
+            return e;
+        };
+    }
+    return error.Exists;
+}
+
+/// rmdir every unpopulated `exec-*` child of `dfd` (the kernel refuses a
+/// populated one: Busy, left alone). Best effort.
+pub fn sweepExecGroups(dfd: i32) void {
+    const C = struct {
+        fn each(d: i32, child: []const u8) fs.Error!void {
+            if (!std.mem.startsWith(u8, child, exec_prefix)) return;
+            fs.rmdirAt(d, child) catch {};
+        }
+    };
+    fs.eachSubdir(dfd, dfd, C.each) catch {};
+}
+
+/// SIGKILL every process of an exec group and its descendants: cgroup.kill,
+/// or (kernel < 5.14) each pid pinned by a pidfd and re-checked as a member
+/// before the signal.
+pub fn killGroupFd(dfd: i32) Error!void {
+    fs.write(dfd, "cgroup.kill", "1") catch |e| switch (e) {
+        error.NotFound => return killPidsTree(dfd),
+        else => return errE(e),
+    };
+}
+
+/// f(ctx, line) for every line of cgroup.procs in the group `dfd` and in
+/// every group below it (exec groups included). Best effort.
+pub fn eachProcTree(dfd: i32, ctx: anytype, comptime f: fn (@TypeOf(ctx), []const u8) void) void {
+    fs.eachLine(dfd, "cgroup.procs", ctx, f) catch {};
+    const D = struct {
+        parent: i32,
+        c: @TypeOf(ctx),
+        fn each(d: @This(), child: []const u8) fs.Error!void {
+            const cfd = fs.openDir(d.parent, child) catch return;
+            defer fs.close(cfd);
+            eachProcTree(cfd, d.c, f);
+        }
+    };
+    fs.eachSubdir(dfd, D{ .parent = dfd, .c = ctx }, D.each) catch {};
+}
+
+/// Pids in the group and every group below it (exec groups included), up
+/// to out.len.
+pub fn procsTree(g: Group, out: []linux.pid_t) Error![]linux.pid_t {
+    var n: usize = (try procs(g, out)).len;
+    const D = struct {
+        parent: i32,
+        out: []linux.pid_t,
+        n: *usize,
+        fn each(c: @This(), child: []const u8) fs.Error!void {
+            const cfd = fs.openDir(c.parent, child) catch |e| switch (e) {
+                error.NotFound => return,
+                else => return e,
+            };
+            defer fs.close(cfd);
+            const sub: Group = .{ .path = "", .fd = cfd };
+            const got = procsTree(sub, c.out[c.n.*..]) catch |e| return toFs(e);
+            c.n.* += got.len;
+        }
+    };
+    fsE(fs.eachSubdir(g.fd, D{ .parent = g.fd, .out = out, .n = &n }, D.each)) catch |e| switch (e) {
+        error.NotFound => {},
+        else => return e,
+    };
+    return out[0..n];
 }
 
 pub const RemoveOptions = struct {

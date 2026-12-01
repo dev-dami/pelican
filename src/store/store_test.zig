@@ -759,3 +759,44 @@ const FailOnce = struct {
         testing.allocator.rawFree(m, a, ra);
     }
 };
+
+test "f-quota: quota counts allocated blocks, a hard link once, never follows a symlink" {
+    var td: TestDir = .{};
+    const dd = try td.make("fquota");
+    defer td.remove();
+    var s = try Store.open(testing.allocator, testing.io, dd, .{});
+    defer s.close();
+    var m = mk("fq");
+    m.storage_max = 64 * 1024;
+    _ = try s.create(m);
+    const io = testing.io;
+    // A sparse 1 GiB file occupies (almost) nothing.
+    {
+        const f = try s.inst.createFile(io, "fq/workspace/sparse", .{});
+        defer f.close(io);
+        try f.setLength(io, 1 << 30);
+    }
+    const q0 = try s.checkQuota("fq");
+    try testing.expect(q0.used < 64 * 1024);
+    // 40 KiB of data, then a hard link to it: charged once.
+    const blob = try testing.allocator.alloc(u8, 40 * 1024);
+    defer testing.allocator.free(blob);
+    @memset(blob, 'q');
+    try s.inst.writeFile(io, .{ .sub_path = "fq/workspace/data", .data = blob });
+    try s.inst.hardLink("fq/workspace/data", s.inst, "fq/upper/data-link", io, .{});
+    const q1 = try s.checkQuota("fq");
+    try testing.expect(q1.used >= 40 * 1024 and q1.used < 64 * 1024);
+    // A symlink to a big file outside the instance costs only the link.
+    const big = try testing.allocator.alloc(u8, 200 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 'b');
+    try s.root.writeFile(io, .{ .sub_path = "outside-big", .data = big });
+    const target = try s.root.realPathFileAlloc(io, "outside-big", testing.allocator);
+    defer testing.allocator.free(target);
+    try s.inst.symLink(io, target, "fq/workspace/link", .{});
+    const q2 = try s.checkQuota("fq");
+    try testing.expect(q2.used < 64 * 1024);
+    // Real data past the cap is over.
+    try s.inst.writeFile(io, .{ .sub_path = "fq/workspace/more", .data = blob });
+    try testing.expectError(error.QuotaExceeded, s.checkQuota("fq"));
+}

@@ -8,6 +8,7 @@ const root = @import("root.zig");
 const sys = @import("sys.zig");
 const seccomp = @import("seccomp.zig");
 const landlock = @import("landlock.zig");
+const submounts = @import("submounts.zig");
 
 const Spec = root.Spec;
 const Child = root.Child;
@@ -119,6 +120,10 @@ pub const Policy = struct {
     /// The spec asked for no network (namespaces.net): no stdio socket of
     /// any family is accepted.
     no_net: bool = false,
+    /// `Spec.net_proxy`: the own net namespace is the instance's network
+    /// (egress proxy on its loopback): light keeps TCP and inet sockets and
+    /// never runs without that namespace.
+    net_proxy: bool = false,
     /// `Spec.allow_unix`: seccomp keeps socket(AF_UNIX) and AF_UNIX stdio
     /// is accepted (when the network is allowed).
     allow_unix: bool = false,
@@ -281,6 +286,9 @@ const Plan = struct {
     /// never resolves a host path it may not be allowed to search.
     dir_pins: []const LowerPin = &.{},
     merged_fd: fd_t = -1,
+    /// Rootfs.binds, pinned by the parent; re-pinned by the child like
+    /// `lower_pins`, then bound in setupRootfs.
+    bind_pins: []const BindPin = &.{},
     /// Workspace path and the dir the parent pinned for it.
     workspace: ?Z = null,
     ws_pin: fd_t = -1,
@@ -315,6 +323,7 @@ const Plan = struct {
 };
 
 const LowerPin = struct { path: Z, fd: fd_t, ino: u64, major: u32, minor: u32 };
+const BindPin = struct { pin: LowerPin, dst: Z, file: bool, writable: bool };
 
 // ---------------------------------------------------------------- child side
 
@@ -359,6 +368,20 @@ fn becomeRootInNs(p: *const Plan) void {
     check(p, linux.setresuid(0, 0, 0), "setresuid 0 in user namespace");
 }
 
+/// User namespaces a full-rung instance may nest (its agents' own
+/// sandboxes, e.g. bubblewrap, need a few). The kernel checks this limit
+/// in the instance's namespace on top of the per-user one above it (the
+/// owner, the sandbox uid), so one instance cannot use up that shared
+/// budget; the program runs without CAP_SYS_RESOURCE and cannot raise it.
+pub const nested_userns_max = 64;
+
+/// Written as root in the new namespace (the user sysctls are the writer's
+/// own namespace's), after /proc is mounted, before the caps are dropped.
+fn capNestedUserns(p: *const Plan) void {
+    const e = sys.writeFileAt(linux.AT.FDCWD, "/proc/sys/user/max_user_namespaces", std.fmt.comptimePrint("{d}\n", .{nested_userns_max}));
+    if (e != .SUCCESS) fail(p, "cap nested user namespaces (/proc/sys/user/max_user_namespaces)", e);
+}
+
 /// In our own mount namespace: re-open every pinned lower layer by path,
 /// require the pinned dir (device + inode), and put the fresh fd (whose
 /// mount is in this namespace, as overlayfs requires) at the pin's number.
@@ -367,6 +390,105 @@ fn becomeRootInNs(p: *const Plan) void {
 fn repinLowers(p: *const Plan) void {
     repinList(p, p.lower_pins, "rootfs lower layer", hooks.lower_swapped);
     repinList(p, p.dir_pins, "rootfs upper/work/merged dir", false);
+    repinBinds(p);
+}
+
+/// Rootfs.binds: like repinList, for files or dirs, refusing symlinks.
+fn repinBinds(p: *const Plan) void {
+    var sb: [160]u8 = undefined;
+    for (p.bind_pins) |b| {
+        const nfd = switch (sys.openat2(linux.AT.FDCWD, b.pin.path, .{ .PATH = true, .CLOEXEC = true }, sys.RESOLVE_NO_SYMLINKS | sys.RESOLVE_NO_MAGICLINKS)) {
+            .fd => |f| f,
+            .err => |e| fail(p, std.fmt.bufPrint(&sb, "re-open bind source {s} (no symlinks)", .{b.pin.path}) catch "re-open bind source", e),
+        };
+        var st: linux.Statx = undefined;
+        check(p, linux.statx(nfd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st), "stat bind source");
+        if (!st.mask.INO or st.ino != b.pin.ino or st.dev_major != b.pin.major or st.dev_minor != b.pin.minor)
+            fail(p, std.fmt.bufPrint(&sb, "bind source {s} no longer names the pinned file", .{b.pin.path}) catch "bind source replaced", .STALE);
+        check(p, linux.dup3(nfd, b.pin.fd, @as(u32, @bitCast(linux.O{ .CLOEXEC = true }))), "dup3 bind source");
+        sys.close(nfd);
+    }
+}
+
+/// Mountpoint `dst` (relative to the cwd, the merged root): every parent
+/// dir, then a dir or an empty file. Existing entries are fine.
+const beneath = sys.RESOLVE_BENEATH | sys.RESOLVE_NO_SYMLINKS | sys.RESOLVE_NO_MAGICLINKS;
+
+/// O_PATH fd of `rel` beneath `rfd` (no symlink, no "..").
+fn openBeneath(p: *const Plan, rfd: fd_t, rel: Z, dir: bool) fd_t {
+    var sb: [160]u8 = undefined;
+    return switch (sys.openat2(rfd, rel, .{ .PATH = true, .DIRECTORY = dir, .CLOEXEC = true }, beneath)) {
+        .fd => |f| f,
+        .err => |e| fail(p, std.fmt.bufPrint(&sb, "bind destination /{s} (beneath the rootfs, no symlinks)", .{rel}) catch "bind destination", e),
+    };
+}
+
+/// Create the mountpoint `dst` (relative) beneath `rfd` one component at
+/// a time with openat2 RESOLVE_BENEATH|NO_SYMLINKS, so a symlink planted
+/// in the image or overlay cannot redirect it outside the rootfs.
+fn makeMountpoint(p: *const Plan, rfd: fd_t, dst: Z, file: bool) void {
+    var sb: [160]u8 = undefined;
+    const d = std.mem.span(dst);
+    var cur: fd_t = openBeneath(p, rfd, ".", true);
+    var it = std.mem.splitScalar(u8, d, '/');
+    var comp_buf: [256]u8 = undefined;
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) fail(p, "bind destination has an empty, . or .. component", .INVAL);
+        if (comp.len >= comp_buf.len) fail(p, "bind destination component too long", .NAMETOOLONG);
+        @memcpy(comp_buf[0..comp.len], comp);
+        comp_buf[comp.len] = 0;
+        const cz: Z = @ptrCast(&comp_buf);
+        const last = it.peek() == null;
+        if (last and file) {
+            const rc = switch (sys.openat2(cur, cz, .{ .ACCMODE = .RDONLY, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, beneath)) {
+                .fd => |f| f,
+                .err => |e| fail(p, std.fmt.bufPrint(&sb, "create bind mountpoint /{s}", .{d}) catch "create bind mountpoint", e),
+            };
+            sys.close(rc);
+        } else {
+            const e = sys.errnoOf(linux.mkdirat(cur, cz, 0o755));
+            if (e != .SUCCESS and e != .EXIST) fail(p, std.fmt.bufPrint(&sb, "mkdir /{s}", .{d}) catch "mkdir", e);
+            const next = openBeneath(p, cur, cz, true);
+            sys.close(cur);
+            cur = next;
+        }
+    }
+    sys.close(cur);
+}
+
+/// Bind every pinned Rootfs.binds entry at its mountpoint (read-only ones
+/// recursively), then make the whole bound tree nosuid,nodev (+ro unless
+/// writable).
+///
+/// Read-only binds are recursive because a host dir may carry submounts:
+/// systemd's ProtectKernelModules=yes mounts over /usr/lib/modules in the
+/// daemon's namespace, and a non-recursive bind of a tree with a locked
+/// child is EINVAL in a user namespace. Every submount was vetted by the
+/// parent (submounts.zig: no proc/sysfs/cgroup/..., no socket in a tmpfs).
+/// Writable binds stay non-recursive; the parent refused any with a
+/// submount. The flags go on with mount_setattr(AT_RECURSIVE), which only
+/// sets attributes: flags the kernel locks on a copied mount (noexec,
+/// atime, ro) are kept, and every submount ends up read-only too. The
+/// target is always reached through an fd opened beneath the rootfs (cwd).
+fn bindAll(p: *const Plan) void {
+    var sb: [160]u8 = undefined;
+    if (p.bind_pins.len == 0) return;
+    const rfd = openBeneath(p, linux.AT.FDCWD, ".", true);
+    defer sys.close(rfd);
+    for (p.bind_pins) |b| {
+        makeMountpoint(p, rfd, b.dst, b.file);
+        const tfd = openBeneath(p, rfd, b.dst, !b.file);
+        var buf: [32]u8 = undefined;
+        var tbuf: [32]u8 = undefined;
+        const src = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{b.pin.fd}) catch unreachable;
+        const tgt = std.fmt.bufPrintZ(&tbuf, "/proc/self/fd/{d}", .{tfd}) catch unreachable;
+        check(p, linux.mount(src, tgt, null, linux.MS.BIND | (if (b.writable) @as(u32, 0) else linux.MS.REC), 0), std.fmt.bufPrint(&sb, "bind {s} at /{s}", .{ b.pin.path, b.dst }) catch "bind");
+        sys.close(tfd);
+        // Re-opened: now the new mount's root.
+        const mfd = openBeneath(p, rfd, b.dst, !b.file);
+        defer sys.close(mfd);
+        check(p, sys.mountSetattrRec(mfd, !b.writable), std.fmt.bufPrint(&sb, "set bind /{s} nosuid,nodev{s} (recursive)", .{ b.dst, if (b.writable) "" else ",ro" }) catch "mount_setattr bind");
+    }
 }
 
 fn repinList(p: *const Plan, pins: []const LowerPin, what: []const u8, swapped: bool) void {
@@ -439,9 +561,10 @@ fn setupRootfs(p: *const Plan, ws_fd: fd_t) void {
     if (ws_fd >= 0) {
         var buf: [32]u8 = undefined;
         const src = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{ws_fd}) catch unreachable;
-        check(p, linux.mount(src, "workspace", null, linux.MS.BIND | linux.MS.REC, 0), "bind workspace at /workspace");
+        check(p, linux.mount(src, "workspace", null, linux.MS.BIND, 0), "bind workspace at /workspace");
         sys.close(ws_fd);
     }
+    bindAll(p);
     // hidepid=invisible: a process of another uid (none should exist in
     // the namespace) is not even listed.
     check(p, linux.mount("proc", "proc", "proc", linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC, @intFromPtr(@as(Z, "hidepid=invisible"))), "mount /proc");
@@ -591,6 +714,7 @@ fn childMain(p: *const Plan) noreturn {
             if (p.userns) becomeRootInNs(p);
             check(p, linux.setsid(), "setsid");
             setupRootfs(p, ws_fd);
+            if (p.userns) capNestedUserns(p);
             if (p.set_hostname) check(p, sys.sethostname(p.hostname), "sethostname");
             if (p.lo_up) {
                 const e = sys.loopbackUp();
@@ -944,6 +1068,93 @@ fn dirPins(arena: std.mem.Allocator, diag: ?*root.Diag, paths: []const []const u
     return out;
 }
 
+/// Check and stat every Rootfs.binds entry (parent side).
+fn bindPins(arena: std.mem.Allocator, diag: ?*root.Diag, binds: []const root.Bind) Error![]const BindPin {
+    const out = try arena.alloc(BindPin, binds.len);
+    var mountinfo: ?[]const u8 = null;
+    for (binds, out) |b, *bp| {
+        if (!b.file) {
+            if (mountinfo == null) mountinfo = try readMountinfo(arena, diag);
+            try vetBindSource(arena, diag, mountinfo.?, b.src, b.writable);
+        }
+        if (!validBindDst(b.dst) or b.src.len == 0 or b.src[0] != '/') {
+            diagSet(diag, "isolation: bind {s} -> {s}: destination must be relative with no '.', '..' or empty component; source absolute", .{ b.src, b.dst });
+            return error.InvalidSpec;
+        }
+        var st: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .INO = true };
+        if (b.src_fd < 3 or !sys.ok(linux.statx(b.src_fd, "", linux.AT.EMPTY_PATH, mask, &st)) or !st.mask.INO) {
+            diagSet(diag, "isolation: bind {s}: fd {d} is not an open file (>= 3)", .{ b.src, b.src_fd });
+            return error.InvalidSpec;
+        }
+        if (if (b.file) !linux.S.ISREG(st.mode) else !linux.S.ISDIR(st.mode)) {
+            diagSet(diag, "isolation: bind {s}: expected a {s}", .{ b.src, if (b.file) "regular file" else "directory" });
+            return error.InvalidSpec;
+        }
+        bp.* = .{
+            .pin = .{ .path = try arena.dupeZ(u8, b.src), .fd = b.src_fd, .ino = st.ino, .major = st.dev_major, .minor = st.dev_minor },
+            .dst = try arena.dupeZ(u8, b.dst),
+            .file = b.file,
+            .writable = b.writable,
+        };
+    }
+    return out;
+}
+
+/// /proc/self/mountinfo of the daemon (the namespace the child clones).
+fn readMountinfo(arena: std.mem.Allocator, diag: ?*root.Diag) Error![]const u8 {
+    const rc = linux.open("/proc/self/mountinfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (!sys.ok(rc)) {
+        diagSet(diag, "isolation: read /proc/self/mountinfo: {s}", .{@tagName(sys.errnoOf(rc))});
+        return error.SetupFailed;
+    }
+    const fd: fd_t = @intCast(rc);
+    defer sys.close(fd);
+    const cap = 16 << 20;
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &buf, buf.len);
+        if (!sys.ok(n)) {
+            diagSet(diag, "isolation: read /proc/self/mountinfo: {s}", .{@tagName(sys.errnoOf(n))});
+            return error.SetupFailed;
+        }
+        if (n == 0) break;
+        if (out.items.len + n > cap) {
+            diagSet(diag, "isolation: /proc/self/mountinfo is over {d} bytes", .{cap});
+            return error.SystemResources;
+        }
+        try out.appendSlice(arena, buf[0..n]);
+    }
+    return out.items;
+}
+
+/// Refuse a bind source whose submounts must not reach an instance.
+fn vetBindSource(arena: std.mem.Allocator, diag: ?*root.Diag, mountinfo: []const u8, src: []const u8, writable: bool) Error!void {
+    const r = (try submounts.vet(arena, mountinfo, src, writable, &submounts.scanPath)) orelse return;
+    diagSet(diag, "isolation: bind {s}: refusing the {s} mount at {s} below it: {s}", .{ src, r.fstype, r.point, r.why });
+    return error.InvalidSpec;
+}
+
+fn validBindDst(d: []const u8) bool {
+    if (d.len == 0 or d[0] == '/' or std.mem.indexOfScalar(u8, d, 0) != null) return false;
+    var it = std.mem.splitScalar(u8, d, '/');
+    while (it.next()) |c| {
+        if (c.len == 0 or std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) return false;
+    }
+    return true;
+}
+
+test "validBindDst" {
+    try std.testing.expect(validBindDst("usr"));
+    try std.testing.expect(validBindDst("opt/pelican/agents/claude"));
+    try std.testing.expect(!validBindDst("/usr"));
+    try std.testing.expect(!validBindDst("a/../b"));
+    try std.testing.expect(!validBindDst("a//b"));
+    try std.testing.expect(!validBindDst(""));
+    try std.testing.expect(!validBindDst("a/."));
+}
+
 /// `lowerdir=top:...:bottom,upperdir=U,workdir=W[,userxattr]`.
 pub fn overlayOptions(arena: std.mem.Allocator, rf: root.Rootfs, userxattr: bool) error{ OutOfMemory, InvalidSpec }!Z {
     if (rf.lower.len == 0 or rf.upper.len == 0 or rf.work.len == 0) return error.InvalidSpec;
@@ -1187,9 +1398,9 @@ fn preparePlan(arena: std.mem.Allocator, x: root.Exec, mode: Mode, pol: *const P
         .set_hostname = pol.set_hostname,
         .uid = pol.uid,
         .gid = pol.gid,
-        .rlimits = pol.rlimits,
+        .rlimits = x.rlimits orelse pol.rlimits,
         .rules = pol.rules,
-        .net_allowed = !pol.no_net,
+        .net_allowed = !pol.no_net or pol.net_proxy,
         .drop_uid = pol.drop_uid,
     };
     if (mode == .light or mode == .limits) {
@@ -1318,11 +1529,237 @@ const SpawnOpts = struct {
     pin_ns: bool = false,
     /// Light, the spec asked for no network.
     want_no_net: bool = false,
+    /// Light, network through a proxy in the own net namespace: a refused
+    /// CLONE_NEWNET fails the launch (no fallback to the host network).
+    require_netns: bool = false,
     /// `Spec.allow_unix`: seccomp keeps socket(AF_UNIX).
     allow_unix: bool = false,
     /// Run `hooks.pre_go` before "go" (launch only, never enter).
     pre_go: bool = false,
+    /// Root daemon, rung full: the host ids the user namespace is created
+    /// as (its owner), see `NsOwner`.
+    ns_owner: ?NsOwner = null,
 };
+
+/// The kernel charges a user namespace's ucounts (inotify instances and
+/// watches, nested user namespaces, mqueue bytes, ...) up the namespace
+/// chain to its owner: the euid that created it. Created by the root
+/// daemon, every instance would be charged to host root and could exhaust
+/// root's fs.inotify.max_user_instances. So the launching thread creates
+/// the namespace as the sandbox ids. Credentials are per thread (raw
+/// syscalls; nothing broadcasts them to the daemon's other threads) and
+/// SECBIT_NO_SETUID_FIXUP keeps this thread's caps for the clone
+/// (CLONE_INTO_CGROUP). Only the effective ids switch: real, saved and
+/// filesystem ids keep the daemon's own (uid 0; gid 0, or the unit's
+/// Group=), so the child still checks host paths as it did before it
+/// becomes root in its namespace, exactly as when the namespace was owned
+/// by root. `restore` switches back right after clone3. The child starts
+/// with fresh caps in its new namespace either way (full there, none on
+/// the host, default securebits). Needs CAP_SETPCAP, CAP_SETUID and
+/// CAP_SETGID with set*id syscalls not filtered; `checkNsOwner` tries the
+/// round trip once at daemon start.
+const NsOwner = struct {
+    uid: u32,
+    gid: u32,
+    const no_setuid_fixup: usize = 1 << 2;
+    const keep: u32 = std.math.maxInt(u32);
+
+    /// One switch at a time in the process: dumpability lives in the
+    /// shared mm, so an overlapping caller could save another's transient
+    /// value. Held from `become` to `restore`/`restoreChecked`.
+    var lock: std.atomic.Mutex = .unlocked;
+
+    fn lockSwitch() void {
+        while (!lock.tryLock()) {
+            std.atomic.spinLoopHint();
+            _ = linux.syscall0(.sched_yield);
+        }
+    }
+
+    /// This thread's effective and filesystem ids, as the kernel reports
+    /// them in /proc/thread-self/status ("Uid:" and "Gid:": real,
+    /// effective, saved, filesystem). setfs[ug]id cannot report errors
+    /// (a seccomp EPERM comes back as an id-shaped value), so every save
+    /// and every check reads them from here.
+    const Ids = struct { euid: u32, fsuid: u32, egid: u32, fsgid: u32 };
+
+    fn readIds() ?Ids {
+        const fd = linux.open("/proc/thread-self/status", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (!sys.ok(fd)) return null;
+        defer sys.close(@intCast(fd));
+        var buf: [4096]u8 = undefined;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const r = linux.read(@intCast(fd), buf[n..].ptr, buf.len - n);
+            if (!sys.ok(r)) return null;
+            if (r == 0) break;
+            n += r;
+        }
+        return parseIds(buf[0..n]);
+    }
+
+    fn parseIds(text: []const u8) ?Ids {
+        const u = field4(text, "Uid:") orelse return null;
+        const g = field4(text, "Gid:") orelse return null;
+        return .{ .euid = u[1], .fsuid = u[3], .egid = g[1], .fsgid = g[3] };
+    }
+
+    fn field4(text: []const u8, key: []const u8) ?[4]u32 {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, key)) continue;
+            var it = std.mem.tokenizeAny(u8, line[key.len..], " \t");
+            var out: [4]u32 = undefined;
+            for (&out) |*x| x.* = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+            return out;
+        }
+        return null;
+    }
+
+    /// What the switch changes on the thread (and, for dumpability, on
+    /// the whole process: it lives in the shared mm) that `restore` puts back.
+    const Saved = struct { bits: usize, dumpable: usize, pdeathsig: u32, ids: Ids };
+
+    /// The first step that failed, with its errno. `ids_ok`: the thread's
+    /// ids were verified back to the saved ones (only a prctl step failed).
+    const Failed = struct { step: []const u8, err: linux.E, ids_ok: bool };
+
+    /// Holds `lock` on success (released by `restore`/`restoreChecked`).
+    fn become(o: NsOwner, diag: ?*root.Diag) Error!Saved {
+        lockSwitch();
+        errdefer lock.unlock();
+        const bits = linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0);
+        if (!sys.ok(bits)) return ownerErr(diag, "get securebits", sys.errnoOf(bits));
+        const dumpable = linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
+        if (!sys.ok(dumpable)) return ownerErr(diag, "get dumpable", sys.errnoOf(dumpable));
+        var pdeathsig: u32 = 0;
+        var rc = linux.prctl(@intFromEnum(linux.PR.GET_PDEATHSIG), @intFromPtr(&pdeathsig), 0, 0, 0);
+        if (!sys.ok(rc)) return ownerErr(diag, "get pdeathsig", sys.errnoOf(rc));
+        const ids = readIds() orelse return ownerErr(diag, "read /proc/thread-self/status", .NOENT);
+        const saved: Saved = .{ .bits = bits, .dumpable = dumpable, .pdeathsig = pdeathsig, .ids = ids };
+        rc = linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), bits | no_setuid_fixup, 0, 0, 0);
+        if (!sys.ok(rc)) return ownerErr(diag, "set securebits", sys.errnoOf(rc));
+        var step: []const u8 = "switch effective gid";
+        rc = linux.setresgid(keep, o.gid, keep);
+        if (sys.ok(rc)) {
+            step = "switch effective uid";
+            rc = linux.setresuid(keep, o.uid, keep);
+        }
+        if (sys.ok(rc)) {
+            // Filesystem ids back to the daemon's: the child resolves host
+            // paths as before (repinLowers, openWorkspace) until it
+            // becomes root in its namespace.
+            _ = linux.syscall1(.setfsgid, ids.fsgid);
+            _ = linux.syscall1(.setfsuid, ids.fsuid);
+            step = "keep filesystem ids";
+            rc = @bitCast(-@as(isize, @intFromEnum(linux.E.PERM)));
+            if (readIds()) |now| if (now.euid == o.uid and now.egid == o.gid and now.fsuid == ids.fsuid and now.fsgid == ids.fsgid) return saved;
+        }
+        const e = sys.errnoOf(rc);
+        // Roll back. Ids not verified back: the thread is half-switched
+        // and must not go on.
+        if (restoreLocked(saved)) |f| if (!f.ids_ok) exitHalfSwitched(f);
+        return ownerErr(diag, step, e); // errdefer releases the lock
+    }
+
+    /// Back to the daemon's euid, egid and filesystem ids and the old
+    /// securebits. An id change also makes the process non-dumpable (it
+    /// takes fs.suid_dumpable: /proc/<pid> files turn root-only,
+    /// ptrace-based tools break) and clears this thread's parent-death
+    /// signal; both are put back. Cannot fail for a thread whose saved ids
+    /// are the daemon's and that kept CAP_SETPCAP; if it ever did, the
+    /// daemon must not go on with a half-switched thread.
+    fn restore(s: Saved) void {
+        if (restoreChecked(s)) |f| exitHalfSwitched(f);
+    }
+
+    /// `restore` that reports the first failed step instead of exiting.
+    /// Releases `lock`.
+    fn restoreChecked(s: Saved) ?Failed {
+        defer lock.unlock();
+        return restoreLocked(s);
+    }
+
+    fn restoreLocked(s: Saved) ?Failed {
+        // Each id class on its own, re-read after every change: only what
+        // differs from the saved value is touched (when `become` stopped
+        // at a filtered set*id, calling it again would fail the same way),
+        // and a setresgid that moved fsgid along is caught even when the
+        // egid itself is back.
+        var now = readIds() orelse return .{ .step = "read ids", .err = .NOENT, .ids_ok = false };
+        var rc: usize = 0;
+        if (now.euid != s.ids.euid) {
+            rc = linux.setresuid(keep, s.ids.euid, keep);
+            if (!sys.ok(rc)) return .{ .step = "euid", .err = sys.errnoOf(rc), .ids_ok = false };
+            now = readIds() orelse return .{ .step = "read ids", .err = .NOENT, .ids_ok = false };
+        }
+        if (now.egid != s.ids.egid) {
+            rc = linux.setresgid(keep, s.ids.egid, keep);
+            if (!sys.ok(rc)) return .{ .step = "egid", .err = sys.errnoOf(rc), .ids_ok = false };
+            now = readIds() orelse return .{ .step = "read ids", .err = .NOENT, .ids_ok = false };
+        }
+        if (now.fsuid != s.ids.fsuid or now.fsgid != s.ids.fsgid) {
+            _ = linux.syscall1(.setfsuid, s.ids.fsuid);
+            _ = linux.syscall1(.setfsgid, s.ids.fsgid);
+            now = readIds() orelse return .{ .step = "read ids", .err = .NOENT, .ids_ok = false };
+        }
+        if (!std.meta.eql(now, s.ids)) return .{ .step = "ids", .err = .PERM, .ids_ok = false };
+        rc = linux.prctl(@intFromEnum(linux.PR.SET_SECUREBITS), s.bits, 0, 0, 0);
+        if (!sys.ok(rc)) return .{ .step = "securebits", .err = sys.errnoOf(rc), .ids_ok = true };
+        // PR_SET_DUMPABLE takes only 0 or 1. A daemon that started as 2
+        // (SUID_DUMP_ROOT: systemd's User=root starts it so where
+        // fs.suid_dumpable=2, Ubuntu's default) got that same value back
+        // from the id change itself, unless the sysctl changed since; then
+        // it keeps the sysctl's current policy.
+        if (s.dumpable <= 1 and linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0) != s.dumpable) {
+            rc = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), s.dumpable, 0, 0, 0);
+            if (!sys.ok(rc)) return .{ .step = "dumpable", .err = sys.errnoOf(rc), .ids_ok = true };
+        }
+        rc = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), s.pdeathsig, 0, 0, 0);
+        if (!sys.ok(rc)) return .{ .step = "pdeathsig", .err = sys.errnoOf(rc), .ids_ok = true };
+        return null;
+    }
+
+    fn exitHalfSwitched(f: Failed) noreturn {
+        std.debug.print("pelican: isolation: could not restore root ids after creating a user namespace ({s}: {s}); exiting\n", .{ f.step, @tagName(f.err) });
+        linux.exit_group(70);
+    }
+
+    fn ownerErr(diag: ?*root.Diag, step: []const u8, e: linux.E) Error {
+        diagSet(diag, "isolation: user namespace owner: {s}: {s}{s}", .{ step, @tagName(e), hint(step, e) });
+        return error.PermissionDenied;
+    }
+
+    /// What an operator can do about a failed step.
+    fn hint(step: []const u8, e: linux.E) []const u8 {
+        if (e != .PERM) return "";
+        if (std.mem.eql(u8, step, "set securebits"))
+            return " (the daemon lacks CAP_SETPCAP, e.g. a systemd CapabilityBoundingSet= without it; it needs CAP_SETPCAP CAP_SETUID CAP_SETGID)";
+        if (std.mem.startsWith(u8, step, "switch effective") or std.mem.eql(u8, step, "keep filesystem ids"))
+            return " (the daemon lacks CAP_SETUID/CAP_SETGID or a seccomp filter blocks set*id, e.g. a systemd CapabilityBoundingSet= without them or SystemCallFilter=~@setuid)";
+        if (std.mem.startsWith(u8, step, "restore "))
+            return " (the switch itself worked; a prctl could not be undone)";
+        return "";
+    }
+};
+
+/// Root daemon, rung full: try the user-namespace owner switch (see
+/// `NsOwner`) once as `uid`/`gid`, without cloning. The daemon calls it at
+/// start, so a unit or container that takes away what the switch needs
+/// fails there with the reason in `diag` instead of at the first spawn.
+/// Only a thread whose ids cannot be put back exits (with the reason).
+/// Rootless: nothing to check.
+pub fn checkNsOwner(uid: u32, gid: u32, diag: ?*root.Diag) Error!void {
+    if (linux.geteuid() != 0) return;
+    const old_mask = sys.blockAll();
+    defer sys.setMask(&old_mask);
+    const s = try (NsOwner{ .uid = uid, .gid = gid }).become(diag);
+    if (NsOwner.restoreChecked(s)) |f| {
+        if (!f.ids_ok) NsOwner.exitHalfSwitched(f);
+        var b: [32]u8 = undefined;
+        return NsOwner.ownerErr(diag, std.fmt.bufPrint(&b, "restore {s}", .{f.step}) catch "restore", f.err);
+    }
+}
 
 /// Clone the child described by `plan` under `pol`, run the handshake, and
 /// return it. `pol` is only written when `o.pin_ns`.
@@ -1349,7 +1786,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     plan.sync_rd = syncp[0];
     plan.sync_wr = syncp[1];
 
-    const cg = pol.cgroup_fd;
+    const cg = if (plan.cgroup_fd >= 0) plan.cgroup_fd else pol.cgroup_fd;
     const ns = o.want_ns;
     var pidfd: fd_t = -1;
     var flags: u64 = ns | linux.CLONE.PIDFD;
@@ -1359,6 +1796,10 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     // Everything blocked across clone; the child resets dispositions and
     // unblocks just before exec.
     const old_mask = sys.blockAll();
+    const owner_saved: ?NsOwner.Saved = if (o.ns_owner) |w| if (ns & linux.CLONE.NEWUSER != 0) (w.become(diag) catch |e| {
+        sys.setMask(&old_mask);
+        return e;
+    }) else null else null;
     while (true) {
         // Plan is copied into the child at clone: decide per attempt.
         plan.net_filter = netFilterFor(o.want_no_net, flags & linux.CLONE.NEWNET != 0, o.allow_unix);
@@ -1382,6 +1823,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
             into_cgroup = cg >= 0;
             continue;
         }
+        if (owner_saved) |b| NsOwner.restore(b);
         sys.setMask(&old_mask);
         if (ns & linux.CLONE.NEWUSER != 0 and (e == .PERM or e == .NOSPC or e == .USERS)) {
             diagSet(diag, "isolation: clone3 with user namespace: {s}; use rung light", .{@tagName(e)});
@@ -1390,6 +1832,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
         diagSet(diag, "isolation: clone3: {s}", .{@tagName(e)});
         return if (e == .AGAIN or e == .NOMEM) error.SystemResources else error.PermissionDenied;
     }
+    if (owner_saved) |b| NsOwner.restore(b);
     sys.setMask(&old_mask);
     const pid: linux.pid_t = @intCast(rc);
     child.pid = pid;
@@ -1426,6 +1869,10 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     // still waits for "go" (the errdefer kills and reaps it).
     if (cg < 0 and ns & linux.CLONE.NEWPID != 0 and child.ns_flags & linux.CLONE.NEWPID == 0) {
         diagSet(diag, "isolation ({s}): no pid namespace and no cgroup: its descendants could not be stopped, so it is not started", .{@tagName(rung)});
+        return error.PermissionDenied;
+    }
+    if (o.require_netns and child.ns_flags & linux.CLONE.NEWNET == 0) {
+        diagSet(diag, "isolation ({s}): security.network = \"allow\" needs the instance's own net namespace (its egress proxy lives there) and this host refused one to this daemon; set security.network = \"host\" explicitly to share the host network (host loopback services reachable), or run the daemon as root", .{@tagName(rung)});
         return error.PermissionDenied;
     }
     if (o.pre_go) if (hooks.pre_go) |h| if (!h.run(h.ctx, pid, child.ns_flags)) {
@@ -1505,6 +1952,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
     pol.set_hostname = mode != .limits and spec.namespaces.uts;
     pol.drop_uid = mode == .light and euid == 0;
     pol.no_net = mode != .limits and spec.namespaces.net;
+    pol.net_proxy = pol.no_net and spec.net_proxy;
     pol.allow_unix = spec.allow_unix;
     try stdio.checkSockets(spec.diag, pol);
     // Validate argv before touching the filesystem.
@@ -1543,6 +1991,7 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
         plan.overlay = try overlayOptions(arena, opt_rf, false);
         plan.overlay_ux = try overlayOptions(arena, opt_rf, true);
         plan.merged_fd = plan.dir_pins[2].fd;
+        plan.bind_pins = try bindPins(arena, spec.diag, spec.rootfs.binds);
         if (spec.workspace) |ws| {
             if (spec.workspace_fd) |g| {
                 try checkGivenPin(spec.diag, "workspace", ws, g);
@@ -1553,6 +2002,8 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             }
             plan.workspace = try arena.dupeZ(u8, ws);
             try checkRunDir(spec.diag, spec.run_dir, &.{.{ .path = plan.workspace.?, .kind = .rw, .fd = plan.ws_pin }});
+            // Bound non-recursively: a mount below the workspace is refused.
+            try vetBindSource(arena, spec.diag, try readMountinfo(arena, spec.diag), ws, true);
         }
         plan.lo_up = spec.namespaces.net;
         plan.userns = spec.namespaces.user;
@@ -1567,13 +2018,16 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             .gid = mapText(arena, spec.gid_map, euid, linux.getegid()) catch |e| return mapErr(spec.diag, "gid", e),
         };
         o.pin_ns = true;
+        // Root: the namespace is owned by the id its root maps to.
+        if (euid == 0 and spec.namespaces.user) o.ns_owner = .{ .uid = spec.uid_map.?.outside, .gid = spec.gid_map.?.outside };
     } else if (mode == .limits) {
         if (spec.workspace) |ws| pol.ws_fd = try pin(pol, spec.diag, "workspace", ws);
     } else if (mode == .light) {
         pol.rules = try lightRules(spec, pol);
         try checkRunDir(spec.diag, spec.run_dir, pol.rules);
         o.fallback = true;
-        o.want_no_net = spec.namespaces.net;
+        o.want_no_net = spec.namespaces.net and !pol.net_proxy;
+        o.require_netns = pol.net_proxy;
         // Root: map the drop target 1:1 so the child can switch to it.
         if (pol.drop_uid) o.maps = .{
             .uid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ spec.uid, spec.uid }),
@@ -1616,7 +2070,9 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
 fn enterSibling(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]root.Stdio) Error!Child {
     const mode: Mode = if (pol.rung == .light) .light else .limits;
     var plan = try preparePlan(arena, x, mode, pol);
-    var o: SpawnOpts = .{ .want_ns = pol.ns_flags, .want_no_net = mode == .light and pol.no_net, .allow_unix = pol.allow_unix };
+    // A per-exec cgroup (daemon) wins over the instance's; launch leaves -1.
+    plan.cgroup_fd = x.cgroup_fd orelse -1;
+    var o: SpawnOpts = .{ .want_ns = pol.ns_flags, .want_no_net = mode == .light and pol.no_net and !pol.net_proxy, .require_netns = mode == .light and pol.net_proxy, .allow_unix = pol.allow_unix };
     if (pol.drop_uid) o.maps = .{
         .uid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ pol.uid, pol.uid }),
         .gid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ pol.gid, pol.gid }),
@@ -1676,6 +2132,13 @@ pub fn enter(arena: std.mem.Allocator, target: Child, x: root.Exec) Error!Child 
     // the init's pidfd): a fresh sibling namespace would outlive the init,
     // and without a cgroup nothing else could stop it.
     const join = pol.rung == .light and pol.ns_flags & linux.CLONE.NEWPID != 0;
+    // A sibling gets fresh namespaces: with network through the proxy that
+    // would be an empty net namespace (no proxy, and a second identity a
+    // re-adopt would refuse). Joining needs the pid namespace, so refuse.
+    if (pol.rung == .light and !join and pol.net_proxy) {
+        diagSet(x.diag, "isolation: exec into this light instance is refused: security.network = \"allow\" needs it to join the instance's net namespace (its egress proxy lives there), which takes the instance's pid namespace, and this host refused one at launch", .{});
+        return error.PermissionDenied;
+    }
     var child = if (pol.rung == .full or join) try enterFull(arena, pol, x, stdio.s) else try enterSibling(arena, pol, x, stdio.s);
     child.policy = pol;
     child.policy_id = pol.id;
@@ -1691,7 +2154,7 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
     const light = pol.rung == .light;
     var plan = try preparePlan(arena, x, if (light) .light else .enter, pol);
     if (light) {
-        plan.net_filter = netFilterFor(pol.no_net, pol.ns_flags & linux.CLONE.NEWNET != 0, pol.allow_unix);
+        plan.net_filter = netFilterFor(pol.no_net and !pol.net_proxy, pol.ns_flags & linux.CLONE.NEWNET != 0, pol.allow_unix);
         plan.join_pidfd = pol.pidfd;
         plan.join_ns = pol.ns_flags;
     } else {
@@ -1702,7 +2165,7 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
     // The launch's group policy: an exec into a root-launched full
     // instance clears its groups (setgroups 0 must succeed) before the ids.
     plan.strict_groups = !light and pol.strict_groups;
-    plan.cgroup_fd = pol.cgroup_fd;
+    plan.cgroup_fd = x.cgroup_fd orelse pol.cgroup_fd;
 
     var owned: Fds = .{};
     defer owned.closeAll();
@@ -2024,6 +2487,13 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         \\echo x 2>/dev/null >/proc/sys/kernel/core_pattern && echo core=written || echo core=denied
         \\echo h 2>/dev/null >/proc/sysrq-trigger && echo sysrq=written || echo sysrq=denied
         \\$B grep -q 'Groups:.[0-9]' /proc/self/status && echo groups=some || echo groups=none
+        \\echo "userns_max=$($B cat /proc/sys/user/max_user_namespaces)"
+        \\$B unshare -U true && echo nested=ok || echo nested=refused
+        \\i=0; while [ $i -lt 64 ]; do $B unshare -U $B sleep 8 >/dev/null 2>&1 & i=$((i+1)); done
+        \\me=$($B readlink /proc/self/ns/user); live=0; t=0
+        \\while [ $t -lt 50 ]; do live=$(for q in /proc/[0-9]*; do $B readlink $q/ns/user 2>/dev/null; done | $B grep -vxF "$me" |$B sort -u | $B wc -l); [ "$live" -ge 64 ] && break; $B sleep 0.1; t=$((t+1)); done
+        \\echo "nest_live=$live"
+        \\$B unshare -U true 2>/dev/null && echo nest65=ok || echo nest65=refused
     ;
     const r = try runCapture(a, .{
         .rung = .full,
@@ -2040,7 +2510,9 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
         "root=bin dev proc tmp workspace \n", "pid=1\n",
         "net=no\n",                           "CapEff:\t0000000000000000\n",
         "core=denied\n",                      "sysrq=denied\n",
-        "groups=none\n",
+        "groups=none\n",                     "userns_max=64\n",
+        "nested=ok\n",                       "nest_live=64\n",
+        "nest65=refused\n",
     };
     for (want) |w| {
         if (std.mem.indexOf(u8, r.out, w) == null) {
@@ -2062,6 +2534,73 @@ test "rung full: root in ns, own hostname, private root, no net, writes land in 
     }
     // The lower layer is untouched.
     try testing.expectError(error.FileNotFound, cwd.access(testing.io, try j(a, &.{ base, "low/newfile" }), .{}));
+}
+
+/// NS_GET_OWNER_UID: the host uid that created (owns) a user namespace.
+fn nsOwnerUid(pid: linux.pid_t) !u32 {
+    var buf: [48]u8 = undefined;
+    const p = try std.fmt.bufPrintZ(&buf, "/proc/{d}/ns/user", .{pid});
+    const rc = linux.open(p, .{ .CLOEXEC = true }, 0);
+    if (!sys.ok(rc)) return error.OpenNs;
+    const fd: fd_t = @intCast(rc);
+    defer sys.close(fd);
+    var uid: u32 = std.math.maxInt(u32);
+    if (!sys.ok(linux.ioctl(fd, 0xb704, @intFromPtr(&uid)))) return error.Ioctl;
+    return uid;
+}
+
+test "rung full as root: the user namespace is owned by the sandbox uid, so ucounts (inotify, nested userns) never charge host root (real, root)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = (try testRootfs(a)) orelse return error.SkipZigTest;
+    defer std.Io.Dir.cwd().deleteTree(testing.io, base) catch {};
+    const j = std.fs.path.join;
+    // The image layer sits under a root-only dir (like the daemon's image
+    // store): the child re-opens it by path before it becomes root in its
+    // namespace, so its filesystem ids must still be host 0 then.
+    const sec = try j(a, &.{ base, "sec" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, sec);
+    try testing.expect(sys.ok(linux.fchmodat(linux.AT.FDCWD, try a.dupeZ(u8, sec), 0o700)));
+    try testing.expect(sys.ok(linux.renameat(linux.AT.FDCWD, try a.dupeZ(u8, try j(a, &.{ base, "low" })), linux.AT.FDCWD, try a.dupeZ(u8, try j(a, &.{ sec, "low" })))));
+    const low = try j(a, &.{ sec, "low" });
+    const low_fd = switch (sys.pinDir(try a.dupeZ(u8, low))) {
+        .fd => |x| x,
+        .err => return error.SkipZigTest,
+    };
+    defer sys.close(low_fd);
+    try testing.expect(sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.USR2), 0, 0, 0)));
+    var d: root.Diag = .{};
+    const c = launch(a, .{
+        .rung = .full,
+        .rootfs = .{ .lower = &.{low}, .lower_fds = &.{low_fd}, .upper = try j(a, &.{ base, "up" }), .work = try j(a, &.{ base, "wk" }) },
+        .uid_map = test_map,
+        .gid_map = test_map,
+        .stdout = .pipe,
+        .diag = &d,
+        .argv = &.{ "/bin/busybox", "sh", "-c", "echo up; exec /bin/busybox sleep 30" },
+    }) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    defer root.release(c);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3), sys.readAll(c.stdout.?, buf[0..3]));
+    const owner = nsOwnerUid(c.pid);
+    _ = linux.pidfd_send_signal(c.pidfd, .KILL, null, 0);
+    _ = root.wait(c) catch {};
+    try testing.expectEqual(test_sandbox_id, try owner);
+    // The launching thread is root again, with its caps and securebits.
+    const ids = sys.ids();
+    for (ids.uid ++ ids.gid) |x| try testing.expectEqual(@as(u32, 0), x);
+    try testing.expectEqual(@as(usize, 0), linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0));
+    // The id round trip must not leave the daemon non-dumpable (its
+    // /proc/<pid> files root-only for every reader) or drop pdeathsig.
+    try testing.expectEqual(@as(usize, 1), linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0));
+    var sig: u32 = 0;
+    _ = linux.prctl(@intFromEnum(linux.PR.GET_PDEATHSIG), @intFromPtr(&sig), 0, 0, 0);
+    try testing.expect(sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), 0, 0, 0, 0)));
+    try testing.expectEqual(@as(u32, @intFromEnum(linux.SIG.USR2)), sig);
 }
 
 test "rung full as root without a sandbox map is refused, never host root (real, root)" {
@@ -2256,6 +2795,103 @@ test "light: refused net namespace keeps the others, denies inet sockets, report
     try testing.expect(c.reduced.unix_denied);
     try testing.expect(!c.reduced.host_unix);
     try testing.expect(c.policy.?.no_net);
+}
+
+test "light net_proxy: a refused net namespace fails the launch, never the host network (real, root)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "proxynonet");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    hooks.refuse_ns = linux.CLONE.NEWNET;
+    defer hooks.refuse_ns = 0;
+    var d: root.Diag = .{};
+    try testing.expectError(error.PermissionDenied, launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .net_proxy = true, .workspace = ws, .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdout = .devnull, .diag = &d }));
+    try testing.expect(std.mem.indexOf(u8, d.message(), "network = \"host\"") != null);
+}
+
+test "light net_proxy: own net namespace, host loopback unreachable, TCP not denied by Landlock, unix denied (real, root, python3)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    if (!sys.ok(linux.access("/usr/bin/python3", linux.X_OK))) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "proxyns");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    // A host loopback listener the instance must not reach.
+    const l = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try testing.expect(sys.ok(l));
+    defer sys.close(@intCast(l));
+    var sa: linux.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    try testing.expect(sys.ok(linux.bind(@intCast(l), @ptrCast(&sa), @sizeOf(linux.sockaddr.in))));
+    try testing.expect(sys.ok(linux.listen(@intCast(l), 4)));
+    var sl: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    try testing.expect(sys.ok(linux.getsockname(@intCast(l), @ptrCast(&sa), &sl)));
+    const port = std.mem.bigToNative(u16, sa.port);
+    const py = try std.fmt.allocPrint(a,
+        \\import socket, errno, sys
+        \\try:
+        \\    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); sys.exit(3)
+        \\except PermissionError: pass
+        \\s = socket.socket()
+        \\e = s.connect_ex(("127.0.0.1", {d}))
+        \\# Not EACCES/EPERM (Landlock or seccomp): the namespace has no route.
+        \\sys.exit(0 if e in (errno.ENETUNREACH, errno.ECONNREFUSED, errno.EADDRNOTAVAIL) else 10 + e)
+    , .{port});
+    var d: root.Diag = .{};
+    const c = launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .net_proxy = true, .workspace = ws, .argv = &.{ "/usr/bin/python3", "-c", py }, .stdout = .devnull, .stderr = .devnull, .diag = &d }) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    defer root.release(c);
+    try testing.expectEqual(@as(u32, 0), try root.wait(c));
+    try testing.expect(c.ns_flags & linux.CLONE.NEWNET != 0);
+    try testing.expect(!c.reduced.inet_seccomp and !c.reduced.host_unix);
+}
+
+test "light net_proxy without a pid namespace: exec is refused, never a fresh empty netns (real, root)" {
+    if (linux.geteuid() != 0 or landlock.abiVersion() == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmpDir(a, "proxynopid");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, ws) catch {};
+    _ = linux.chmod(ws, 0o777);
+    // A cgroup contains it (no pid namespace without one is refused).
+    const cg = try std.fmt.allocPrintSentinel(a, "/sys/fs/cgroup/pelican-test-a2-lightnet-u{d}", .{linux.getpid()}, 0);
+    if (!sys.ok(linux.mkdirat(linux.AT.FDCWD, cg, 0o755))) return error.SkipZigTest;
+    defer {
+        const kp = std.fmt.allocPrintSentinel(a, "{s}/cgroup.kill", .{cg}, 0) catch unreachable;
+        const kf = linux.open(kp, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+        if (sys.ok(kf)) {
+            _ = linux.write(@intCast(kf), "1", 1);
+            _ = linux.close(@intCast(kf));
+        }
+        var i: usize = 0;
+        while (i < 100 and !sys.ok(linux.unlinkat(linux.AT.FDCWD, cg, linux.AT.REMOVEDIR))) : (i += 1) {
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = 10 * std.time.ns_per_ms }, null);
+        }
+    }
+    hooks.refuse_ns = linux.CLONE.NEWPID;
+    var d: root.Diag = .{};
+    const c = launch(a, .{ .rung = .light, .uid = 65534, .gid = 65534, .net_proxy = true, .cgroup_path = cg, .workspace = ws, .argv = &.{ "/bin/sh", "-c", "sleep 30" }, .stdout = .devnull, .stderr = .devnull, .diag = &d }) catch |e| {
+        hooks.refuse_ns = 0;
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), d.message() });
+        return e;
+    };
+    hooks.refuse_ns = 0;
+    defer root.release(c);
+    defer {
+        root.kill(c) catch {};
+        _ = root.wait(c) catch {}; // reaped: no zombie for later tests
+    }
+    try testing.expect(c.ns_flags & linux.CLONE.NEWPID == 0 and c.ns_flags & linux.CLONE.NEWNET != 0);
+    var d2: root.Diag = .{};
+    try testing.expectError(error.PermissionDenied, root.enterWith(a, c, .{ .argv = &.{"/bin/true"}, .cwd = "/workspace", .stdin = .devnull, .stdout = .devnull, .stderr = .devnull, .diag = &d2 }));
+    try testing.expect(std.mem.indexOf(u8, d2.message(), "join the instance's net namespace") != null);
 }
 
 test "light: no pid namespace and no cgroup is refused before the program runs (real, root)" {
@@ -2486,6 +3122,130 @@ test "light with ruid 0 but euid != 0 is refused, not run with uid 0 (real, fork
                 linux.exit_group(12);
             } else |e| if (e != error.PermissionDenied) linux.exit_group(13);
             if (std.mem.indexOf(u8, d.message(), "cannot be dropped") == null) linux.exit_group(14);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "ns owner round trip under systemd's User=root + Group=: dumpable 2 and a non-zero egid survive, the daemon does not exit (real, forked, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    const T = struct {
+        fn body() noreturn {
+            // Like `User=root Group=pelican`: gid 4242 everywhere, and an id
+            // change already made the process take fs.suid_dumpable.
+            if (!sys.ok(linux.setresgid(4242, 4242, 4242))) linux.exit_group(10);
+            const start = linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0);
+            var d: root.Diag = .{};
+            checkNsOwner(test_sandbox_id, test_sandbox_id, &d) catch linux.exit_group(11);
+            var r: u32 = 0;
+            var e: u32 = 0;
+            var s: u32 = 0;
+            _ = linux.getresgid(&r, &e, &s);
+            if (r != 4242 or e != 4242 or s != 4242) linux.exit_group(12);
+            if (linux.syscall1(.setfsgid, NsOwner.keep) != 4242) linux.exit_group(13);
+            if (linux.geteuid() != 0 or linux.syscall1(.setfsuid, NsOwner.keep) != 0) linux.exit_group(14);
+            if (linux.prctl(@intFromEnum(linux.PR.GET_SECUREBITS), 0, 0, 0, 0) != 0) linux.exit_group(15);
+            if (linux.prctl(@intFromEnum(linux.PR.GET_DUMPABLE), 0, 0, 0, 0) != start) linux.exit_group(16);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "ns owner ids: /proc status Uid:/Gid: lines give effective (2nd) and filesystem (4th) ids" {
+    const t = "Name:\tx\nUid:\t0\t2100000000\t0\t7\nGid:\t5\t4242\t5\t9\nGroups:\t\n";
+    const ids = NsOwner.parseIds(t).?;
+    try testing.expectEqual(NsOwner.Ids{ .euid = 2100000000, .fsuid = 7, .egid = 4242, .fsgid = 9 }, ids);
+    try testing.expect(NsOwner.parseIds("Uid:\t0\t0\t0\nGid:\t0\t0\t0\t0\n") == null);
+    try testing.expect(NsOwner.parseIds("Gid:\t0\t0\t0\t0\n") == null);
+}
+
+/// Forked-test helpers: drop one capability from this thread's effective
+/// and permitted sets; filter syscalls `nrs` with EPERM.
+const TestCreds = struct {
+    const Hdr = extern struct { version: u32, pid: i32 };
+    const Data = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+    fn dropCap(cap: u5) bool {
+        var h: Hdr = .{ .version = 0x20080522, .pid = 0 };
+        var data: [2]Data = undefined;
+        if (!sys.ok(linux.syscall2(.capget, @intFromPtr(&h), @intFromPtr(&data)))) return false;
+        data[0].effective &= ~(@as(u32, 1) << cap);
+        data[0].permitted &= ~(@as(u32, 1) << cap);
+        return sys.ok(linux.syscall2(.capset, @intFromPtr(&h), @intFromPtr(&data)));
+    }
+    const Insn = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+    const Prog = extern struct { len: u16, filter: [*]const Insn };
+    fn eperm(comptime nrs: [2]linux.SYS) bool {
+        const ld_nr: u16 = 0x20; // BPF_LD|BPF_W|BPF_ABS, offset 0 = nr
+        const jeq: u16 = 0x15; // BPF_JMP|BPF_JEQ|BPF_K
+        const ret: u16 = 0x06; // BPF_RET|BPF_K
+        const insns = [_]Insn{
+            .{ .code = ld_nr, .jt = 0, .jf = 0, .k = 0 },
+            .{ .code = jeq, .jt = 2, .jf = 0, .k = @intCast(@intFromEnum(nrs[0])) },
+            .{ .code = jeq, .jt = 1, .jf = 0, .k = @intCast(@intFromEnum(nrs[1])) },
+            .{ .code = ret, .jt = 0, .jf = 0, .k = 0x7fff0000 }, // ALLOW
+            .{ .code = ret, .jt = 0, .jf = 0, .k = 0x00050000 | @as(u32, @intFromEnum(linux.E.PERM)) }, // ERRNO
+        };
+        const prog: Prog = .{ .len = insns.len, .filter = &insns };
+        return sys.ok(linux.prctl(@intFromEnum(linux.PR.SET_SECCOMP), 2, @intFromPtr(&prog), 0, 0));
+    }
+};
+
+test "ns owner rollback restores fsgid on its own: target gid = daemon egid, fsgid differs, setresuid refused (real, forked, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    const T = struct {
+        fn body() noreturn {
+            if (!sys.ok(linux.setresgid(4242, 4242, 4242))) linux.exit_group(10);
+            _ = linux.syscall1(.setfsgid, 0);
+            if (!TestCreds.dropCap(linux.CAP.SETUID)) linux.exit_group(11);
+            var d: root.Diag = .{};
+            if (checkNsOwner(test_sandbox_id, 4242, &d)) |_| linux.exit_group(12) else |_| {}
+            if (std.mem.indexOf(u8, d.message(), "switch effective uid: PERM") == null) linux.exit_group(13);
+            const now = NsOwner.readIds() orelse linux.exit_group(14);
+            if (now.euid != 0 or now.fsuid != 0 or now.egid != 4242) linux.exit_group(15);
+            if (now.fsgid != 0) linux.exit_group(16);
+            if (!NsOwner.lock.tryLock()) linux.exit_group(17);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "ns owner with setfsuid/setfsgid filtered (EPERM) fails closed and rolls back, never reads the errno as an id (real, forked, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    const T = struct {
+        fn body() noreturn {
+            if (!TestCreds.eperm(.{ .setfsuid, .setfsgid })) linux.exit_group(10);
+            var d: root.Diag = .{};
+            if (checkNsOwner(test_sandbox_id, test_sandbox_id, &d)) |_| linux.exit_group(11) else |_| {}
+            if (std.mem.indexOf(u8, d.message(), "keep filesystem ids: PERM") == null) linux.exit_group(12);
+            const now = NsOwner.readIds() orelse linux.exit_group(13);
+            if (now.euid != 0 or now.fsuid != 0 or now.egid != 0 or now.fsgid != 0) linux.exit_group(14);
+            if (!NsOwner.lock.tryLock()) linux.exit_group(15);
+            linux.exit_group(0);
+        }
+    };
+    try testing.expectEqual(@as(u32, 0), try forked(T.body));
+}
+
+test "ns owner check without CAP_SETPCAP names the missing capability and leaves root ids (real, forked, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    const T = struct {
+        const Hdr = extern struct { version: u32, pid: i32 };
+        const Data = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+        fn body() noreturn {
+            var h: Hdr = .{ .version = 0x20080522, .pid = 0 };
+            var data: [2]Data = undefined;
+            if (!sys.ok(linux.syscall2(.capget, @intFromPtr(&h), @intFromPtr(&data)))) linux.exit_group(10);
+            data[0].effective &= ~@as(u32, 1 << linux.CAP.SETPCAP);
+            data[0].permitted &= ~@as(u32, 1 << linux.CAP.SETPCAP);
+            if (!sys.ok(linux.syscall2(.capset, @intFromPtr(&h), @intFromPtr(&data)))) linux.exit_group(11);
+            var d: root.Diag = .{};
+            if (checkNsOwner(test_sandbox_id, test_sandbox_id, &d)) |_| linux.exit_group(12) else |_| {}
+            if (std.mem.indexOf(u8, d.message(), "set securebits: PERM") == null) linux.exit_group(13);
+            if (std.mem.indexOf(u8, d.message(), "lacks CAP_SETPCAP") == null) linux.exit_group(14);
+            if (linux.geteuid() != 0 or linux.getegid() != 0) linux.exit_group(15);
             linux.exit_group(0);
         }
     };
@@ -2842,4 +3602,54 @@ test "release racing enter: no use after free, policy freed, no fd leak (real, t
     }
     try testing.expectEqual(live0, liveCount());
     try testing.expectEqual(fds0, openFdCount());
+}
+
+/// jf2-agentpath: in a private mount namespace, mount under a temp bind
+/// source and check what vetBindSource says. 0 = all as expected.
+fn submountProbe(dir: []const u8) u8 {
+    var ab: [256 << 10]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&ab);
+    const a = fba.allocator();
+    if (!sys.ok(linux.unshare(linux.CLONE.NEWNS))) return 10;
+    if (!sys.ok(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0))) return 11;
+    const src = std.fmt.allocPrintSentinel(a, "{s}/src", .{dir}, 0) catch return 12;
+    const t = std.fmt.allocPrintSentinel(a, "{s}/src/t", .{dir}, 0) catch return 12;
+    const pp = std.fmt.allocPrintSentinel(a, "{s}/src/p", .{dir}, 0) catch return 12;
+    for ([_]Z{ src, t, pp }) |d| if (!sys.ok(linux.mkdir(d, 0o755))) return 13;
+    // An empty tmpfs below (as ProtectKernelModules leaves /usr/lib/modules): fine.
+    if (!sys.ok(linux.mount("tmpfs", t, "tmpfs", 0, @intFromPtr(@as(Z, "mode=000"))))) return 14;
+    var d: root.Diag = .{};
+    vetBindSource(a, &d, readMountinfo(a, &d) catch return 15, src, false) catch return 16;
+    // ... but not under a writable bind.
+    if (vetBindSource(a, &d, readMountinfo(a, &d) catch return 15, src, true)) |_| return 17 else |_| {}
+    if (std.mem.indexOf(u8, d.message(), "writable bind") == null) return 18;
+    // A unix socket in it: refused, naming the mount.
+    const s = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0);
+    if (!sys.ok(s)) return 19;
+    var sa: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = undefined };
+    @memset(&sa.path, 0);
+    const sp = std.fmt.allocPrint(a, "{s}/sock", .{t}) catch return 12;
+    @memcpy(sa.path[0..sp.len], sp);
+    if (!sys.ok(linux.bind(@intCast(s), @ptrCast(&sa), @sizeOf(linux.sockaddr.un)))) return 20;
+    if (vetBindSource(a, &d, readMountinfo(a, &d) catch return 15, src, false)) |_| return 21 else |_| {}
+    if (std.mem.indexOf(u8, d.message(), "socket") == null or std.mem.indexOf(u8, d.message(), t) == null) return 22;
+    if (!sys.ok(linux.umount2(t, linux.MNT.DETACH))) return 23;
+    // A proc instance below: refused.
+    if (!sys.ok(linux.mount("proc", pp, "proc", 0, 0))) return 24;
+    if (vetBindSource(a, &d, readMountinfo(a, &d) catch return 15, src, false)) |_| return 25 else |_| {}
+    if (std.mem.indexOf(u8, d.message(), "proc mount") == null) return 26;
+    return 0;
+}
+
+test "jf2-agentpath: a bind source with proc or a socket-holding tmpfs below is refused; an empty tmpfs passes read-only only" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var nb: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&nb, "/tmp/pelican-jf2-sub-{d}", .{linux.getpid()});
+    try std.testing.expect(sys.ok(linux.mkdir(dir, 0o755)));
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+    const pid = linux.fork();
+    if (pid == 0) linux.exit_group(submountProbe(dir));
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(pid), &status, 0);
+    try std.testing.expectEqual(@as(u32, 0), status);
 }

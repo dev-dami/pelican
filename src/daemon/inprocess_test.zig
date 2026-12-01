@@ -24,6 +24,22 @@ const Fake = struct {
     last_source: [32]u8 = @splat(0),
     /// Owner stamped on the drained `web.completed` (null = admins only).
     web_owner: ?u32 = null,
+    /// a2-admit turn fakes, parallel to `names`: identity, hibernated.
+    gens: std.ArrayList(i64) = .empty,
+    hib: std.ArrayList(bool) = .empty,
+    next_gen: i64 = 1,
+    /// K for turn_slots; a turn runs `sleep <prompt>`.
+    turn_limit: u32 = 1,
+    turn_live: u32 = 0,
+    turns_started: std.atomic.Value(u32) = .init(0),
+    /// jf2-turn: a turn whose prompt is "flood" writes ~24 MB of text,
+    /// one text_delta event per stdout chunk.
+    flood: bool = false,
+    /// jf2-quota: set from the test thread: exec_stop answers for every
+    /// instance (a storage freeze).
+    stop_execs: std.atomic.Value(bool) = .init(false),
+    /// turn_slots max_queued.
+    max_queued: u32 = 100,
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -39,7 +55,87 @@ const Fake = struct {
         .shutdown = shutdown,
         .owner = owner,
         .drain = drain,
+        .turn = turn,
+        .turn_slots = turnSlots,
+        .turn_check = turnCheck,
+        .fast_tick = fastTick,
+        .exec_stop = execStop,
     };
+    fn fastTick(_: *anyopaque, _: std.mem.Allocator) i64 {
+        return 10;
+    }
+    fn execStop(p: *anyopaque, _: std.mem.Allocator, _: []const u8) ?[]const u8 {
+        return if (me(p).stop_execs.load(.acquire)) "exec stopped: instance frozen: storage limit exceeded" else null;
+    }
+    const sink_vt: be.TurnSink.VTable = .{ .stdout = sinkOut, .stderr = sinkErr, .finish = sinkFinish };
+    fn indexOf(self: *Fake, name: []const u8) ?usize {
+        for (self.names.items, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+        return null;
+    }
+    fn turn(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, req: be.TurnRequest) be.Outcome(be.TurnHandle) {
+        _ = caller;
+        const self = me(p);
+        if (self.indexOf(req.name) == null) return be.fail(be.TurnHandle, protocol.code.not_found, "no such instance");
+        if (std.mem.eql(u8, req.prompt, "failstart")) return be.fail(be.TurnHandle, protocol.code.turn_failed, "the fake refuses to start this turn");
+        self.flood = std.mem.eql(u8, req.prompt, "flood");
+        const flood_argv = [_][]const u8{ "/bin/sh", "-c", "head -c 24000000 /dev/zero | tr '\\0' a" };
+        const sleep_argv = [_][]const u8{ "sleep", req.prompt };
+        const argv: []const []const u8 = if (self.flood) &flood_argv else &sleep_argv;
+        const child = std.process.spawn(testing.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.TurnHandle, a, "fake", "spawn", e);
+        const pfd = linux.pidfd_open(child.id.?, 0);
+        self.turn_live += 1;
+        _ = self.turns_started.fetchAdd(1, .acq_rel);
+        return .{ .ok = .{
+            .exec = .{ .stdout_fd = child.stdout.?.handle, .stderr_fd = child.stderr.?.handle, .pidfd = @intCast(pfd) },
+            .sink = .{ .ptr = self, .vt = &sink_vt },
+            .timeout_ms = 20_000,
+        } };
+    }
+    fn sinkOut(p: *anyopaque, a: std.mem.Allocator, bytes: []const u8) []const be.Event {
+        const self = me(p);
+        if (!self.flood) return &.{};
+        var o = protocol.Obj.init(a);
+        o.str(a, "instance", "f") catch return &.{};
+        o.str(a, "text", a.dupe(u8, bytes) catch return &.{}) catch return &.{};
+        const evs = a.alloc(be.Event, 1) catch return &.{};
+        evs[0] = .{ .topic = "f.agent.text_delta", .source = "pelican", .payload = o.value() };
+        return evs;
+    }
+    fn sinkErr(p: *anyopaque, bytes: []const u8) void {
+        _ = p;
+        _ = bytes;
+    }
+    fn sinkFinish(p: *anyopaque, a: std.mem.Allocator, end: be.TurnEnd) be.TurnFinish {
+        _ = a;
+        _ = end;
+        const self = me(p);
+        self.turn_live -|= 1;
+        return .{ .result = .{ .ok = .{ .bool = true } } };
+    }
+    /// K = turn_limit; a "big*" instance does not fit while any turn runs
+    /// (a kind-bound memory refusal).
+    fn turnSlots(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
+        _ = a;
+        const self = me(p);
+        var s: be.TurnSlots = .{ .limit = self.turn_limit, .live = self.turn_live, .open = true, .max_queued = self.max_queued };
+        if (self.turn_live >= self.turn_limit) {
+            s.open = false;
+            s.why = "all slots busy";
+        } else if (std.mem.startsWith(u8, name, "big") and self.turn_live > 0) {
+            s.open = false;
+            s.kind_bound = true;
+            s.why = "memory";
+        }
+        return s;
+    }
+    fn turnCheck(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
+        _ = a;
+        const self = me(p);
+        const i = self.indexOf(name) orelse return .{ .err = .{ .code = protocol.code.not_found, .message = "no such instance" } };
+        if (i >= self.gens.items.len) return .{};
+        if (self.hib.items[i]) return .{ .created_ms = self.gens.items[i], .err = .{ .code = protocol.code.invalid_state, .message = "instance is hibernated" } };
+        return .{ .created_ms = self.gens.items[i] };
+    }
     fn owner(p: *anyopaque, name: []const u8) ?u32 {
         const self = me(p);
         for (self.names.items, 0..) |n, i| if (std.mem.eql(u8, n, name)) {
@@ -64,7 +160,7 @@ const Fake = struct {
     fn list(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const be.InstanceRow) {
         const self = me(p);
         const rows = a.alloc(be.InstanceRow, self.names.items.len) catch unreachable;
-        for (self.names.items, 0..) |n, i| rows[i] = .{ .name = n, .state = "active", .memory_max = 256 << 20, .memory_current = 1 << 20, .last_active_ms = 1 };
+        for (self.names.items, 0..) |n, i| rows[i] = .{ .name = n, .state = "active", .memory_max = 256 << 20, .memory_current = 1 << 20, .last_active_ms = 1, .agent = if (std.mem.startsWith(u8, n, "ag")) "claude" else "" };
         return .{ .ok = rows };
     }
     fn spawn(p: *anyopaque, a: std.mem.Allocator, s: be.SpawnSpec) be.Outcome(be.InstanceRow) {
@@ -73,6 +169,9 @@ const Fake = struct {
         for (self.names.items) |n| if (std.mem.eql(u8, n, s.name)) return be.fail(be.InstanceRow, protocol.code.exists, "exists");
         self.names.append(self.gpa, self.gpa.dupe(u8, s.name) catch unreachable) catch unreachable;
         self.owners.append(self.gpa, if (s.caller) |c| c.uid else std.math.maxInt(u32)) catch unreachable;
+        self.gens.append(self.gpa, self.next_gen) catch unreachable;
+        self.next_gen += 1;
+        self.hib.append(self.gpa, false) catch unreachable;
         return .{ .ok = .{ .name = s.name, .state = "created", .memory_max = s.memory_max orelse 0 } };
     }
     fn exec(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
@@ -105,7 +204,7 @@ const Fake = struct {
         _ = max;
         return be.fromError(be.ReadResult, a, "instance", "read", error.NotImplemented);
     }
-    fn write(p: *anyopaque, a: std.mem.Allocator, n: []const u8, path: []const u8, d: []const u8, ap: bool) be.Outcome(u64) {
+    fn write(p: *anyopaque, a: std.mem.Allocator, n: []const u8, path: []const u8, d: []const u8, ap: be.WriteOpts) be.Outcome(u64) {
         _ = p;
         _ = a;
         _ = n;
@@ -114,9 +213,21 @@ const Fake = struct {
         return .{ .ok = d.len };
     }
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, n: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
-        _ = p;
         _ = a;
-        _ = n;
+        const self = me(p);
+        // Only names that came through spawn (other tests append names
+        // directly, without the turn fakes' parallel lists).
+        if (self.indexOf(n)) |i| if (i < self.gens.items.len) switch (op) {
+            .destroy => {
+                self.gpa.free(self.names.orderedRemove(i));
+                _ = self.owners.orderedRemove(i);
+                _ = self.gens.orderedRemove(i);
+                _ = self.hib.orderedRemove(i);
+            },
+            .hibernate => self.hib.items[i] = true,
+            .@"resume" => self.hib.items[i] = false,
+            .checkpoint => {},
+        };
         return .{ .ok = @tagName(op) };
     }
     fn emit(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, t: []const u8, s: []const u8, pl: ?std.json.Value) be.Outcome(be.EmitResult) {
@@ -277,6 +388,8 @@ const Harness = struct {
         for (h.fake.names.items) |n| gpa.free(n);
         h.fake.names.deinit(gpa);
         h.fake.owners.deinit(gpa);
+        h.fake.gens.deinit(gpa);
+        h.fake.hib.deinit(gpa);
         h.arena.deinit();
         gpa.destroy(h);
     }
@@ -562,6 +675,46 @@ test "in-process daemon: exec cancelled by disconnect is killed and reaped" {
         _ = linux.kill(pid, .KILL);
         return error.ChildLeaked;
     }
+}
+
+fn collectExec(c: *Conn, id: u64, out: *std.ArrayList(u8)) !protocol.Response {
+    while (true) {
+        const m = try c.recv();
+        switch (m) {
+            .chunk => |ch| if (ch.stream == .stdout) try out.appendSlice(testing.allocator, ch.data),
+            .response => |r| {
+                try testing.expectEqual(id, r.id);
+                return r;
+            },
+            else => return error.Unexpected,
+        }
+    }
+}
+
+test "jf2-quota r1: a storage stop keeps the exit status and output of a leader that already exited" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    // The leader exits 3 at once; a background child keeps the pipes open
+    // (as frozen descendants would), so the exec has not settled.
+    const id = try c.send(.exec, try execParams(&c, &.{ "/bin/sh", "-c", "echo hi; sleep 1 & exit 3" }));
+    const ts: linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
+    hs.fake.stop_execs.store(true, .release);
+    defer hs.fake.stop_execs.store(false, .release);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const r = try collectExec(&c, id, &out);
+    try testing.expect(r.@"error" == null);
+    try testing.expectEqual(@as(u64, 3), protocol.getU64(r.result, "exit_code").?);
+    try testing.expectEqualStrings("hi\n", out.items);
+    // A leader still running is killed and answered with the reason.
+    const id2 = try c.send(.exec, try execParams(&c, &.{ "/bin/sleep", "30" }));
+    var out2: std.ArrayList(u8) = .empty;
+    defer out2.deinit(testing.allocator);
+    const r2 = try collectExec(&c, id2, &out2);
+    try testing.expect(std.mem.indexOf(u8, r2.@"error".?.message, "instance frozen") != null);
 }
 
 test "in-process daemon: exec registration failure kills and reaps; wait error is an error" {
@@ -937,4 +1090,317 @@ test "in-process daemon: a raw write refused before its body closes the connecti
     const w = (try ok.recv()).response;
     try testing.expectEqual(@as(u64, 6), w.id);
     try testing.expect(w.@"error" == null);
+}
+
+// ---- a2-admit: the turn admission queue -------------------------------------
+
+fn nap(ms: u32) void {
+    const ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
+    _ = linux.nanosleep(&ts, null);
+}
+
+fn turnParams(c: *Conn, name: []const u8, secs: []const u8, detach: bool) !std.json.Value {
+    const a = c.arena.allocator();
+    var o = c.obj();
+    try o.str(a, "instance", name);
+    try o.str(a, "prompt", secs);
+    if (detach) try o.boolean(a, "detach", true);
+    return o.value();
+}
+
+fn spawnName(c: *Conn, name: []const u8) !void {
+    var o = c.obj();
+    try o.str(c.arena.allocator(), "name", name);
+    const r = try c.call(.spawn, o.value());
+    try testing.expect(r.@"error" == null);
+}
+
+fn lifecycleCall(c: *Conn, m: protocol.Method, name: []const u8) !void {
+    var o = c.obj();
+    try o.str(c.arena.allocator(), "name", name);
+    const r = try c.call(m, o.value());
+    try testing.expect(r.@"error" == null);
+}
+
+const TurnSeen = struct { queued: u32 = 0, started: u32 = 0, resp: protocol.Response };
+
+/// Read until the response to `id`, counting its queued/started events.
+fn turnUntil(c: *Conn, id: u64) !TurnSeen {
+    var seen: TurnSeen = .{ .resp = undefined };
+    while (true) {
+        switch (try c.recv()) {
+            .event => |e| if (e.id == id) {
+                if (std.mem.endsWith(u8, e.topic, ".turn.queued")) seen.queued += 1;
+                if (std.mem.endsWith(u8, e.topic, ".turn.started")) seen.started += 1;
+            },
+            .response => |r| if (r.id == id) {
+                seen.resp = r;
+                return seen;
+            },
+            else => {},
+        }
+    }
+}
+
+test "in-process daemon: queued turns wait idle-safe, start deferred, and never run on a replacement" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50, .idle_timeout_ms = 300 });
+    defer hs.stop();
+    var c1 = try hs.client();
+    defer c1.close();
+    var c2 = try hs.client();
+    defer c2.close();
+    var c3 = try hs.client();
+    defer c3.close();
+    try spawnName(&c3, "a");
+    // A free slot: started at once (no queued event), after the request
+    // was read (dispatch is deferred to the loop, not inline).
+    const quick = try turnUntil(&c1, try c1.send(.turn, try turnParams(&c1, "a", "0.05", false)));
+    try testing.expect(quick.resp.@"error" == null);
+    try testing.expectEqual(@as(u32, 0), quick.queued);
+    try testing.expectEqual(@as(u32, 1), quick.started);
+    // K = 1: a hold, then a second turn waits longer than idle_timeout
+    // (300 ms) without input and is not dropped as idle.
+    const hold = try c1.send(.turn, try turnParams(&c1, "a", "0.8", false));
+    nap(100);
+    const waited = try turnUntil(&c2, try c2.send(.turn, try turnParams(&c2, "a", "0.05", false)));
+    try testing.expect(waited.resp.@"error" == null);
+    try testing.expectEqual(@as(u32, 1), waited.queued);
+    try testing.expectEqual(@as(u32, 1), waited.started);
+    _ = try turnUntil(&c1, hold);
+    // Replacement: queued behind a hold, then the instance is destroyed and
+    // a same-name one spawned. The queued turn fails; it never runs.
+    // (Fresh connections: the idle clock counts from the last input.)
+    c1.close();
+    c1 = try hs.client();
+    const hold2 = try c1.send(.turn, try turnParams(&c1, "a", "0.8", false));
+    nap(100);
+    c2.close();
+    c2 = try hs.client();
+    const victim = try c2.send(.turn, try turnParams(&c2, "a", "0.05", false));
+    nap(100);
+    const before = hs.fake.turns_started.load(.acquire);
+    c3.close();
+    c3 = try hs.client();
+    try lifecycleCall(&c3, .destroy, "a");
+    try spawnName(&c3, "a");
+    const v = try turnUntil(&c2, victim);
+    const err = v.resp.@"error" orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, err.message, "destroyed") != null);
+    try testing.expectEqual(@as(u32, 0), v.started);
+    _ = try turnUntil(&c1, hold2);
+    nap(200);
+    try testing.expectEqual(before, hs.fake.turns_started.load(.acquire));
+}
+
+test "jf2-turn: a turn client that stops reading under an event flood keeps its turn; deltas are coalesced and a notice says so" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    try spawnName(&c, "f");
+    const id = try c.send(.turn, try turnParams(&c, "f", "flood", false));
+    // Read nothing while ~24 MB of events (3x max_out) are produced.
+    nap(2500);
+    var notices: u32 = 0;
+    var coalesced: u32 = 0;
+    var deltas: u32 = 0;
+    while (true) {
+        _ = c.arena.reset(.retain_capacity);
+        switch (try c.recv()) {
+            .event => |e| if (e.id == id) {
+                if (std.mem.endsWith(u8, e.topic, ".agent.notice")) notices += 1;
+                if (std.mem.endsWith(u8, e.topic, ".agent.text_delta")) {
+                    deltas += 1;
+                    if (protocol.getBool(e.payload orelse .null, "coalesced") orelse false) coalesced += 1;
+                }
+            },
+            .response => |r| if (r.id == id) {
+                try testing.expect(r.@"error" == null);
+                break;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(deltas > 0);
+    try testing.expect(notices >= 1);
+    try testing.expect(coalesced >= 1);
+}
+
+test "in-process daemon: a detached queued turn dropped by hibernate emits turn.error; a non-fitting head does not block others" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c1 = try hs.client();
+    defer c1.close();
+    var c2 = try hs.client();
+    defer c2.close();
+    var w = try hs.client();
+    defer w.close();
+    try spawnName(&c1, "h");
+    try spawnName(&c1, "b");
+    try spawnName(&c1, "big1");
+    try spawnName(&c1, "c");
+    // Watch b's turn events.
+    var ap = w.obj();
+    try ap.str(w.arena.allocator(), "topic", "b.turn.error");
+    try ap.int(w.arena.allocator(), "timeout_ms", 4000);
+    const wid = try w.send(.await, ap.value());
+    nap(100);
+    const hold = try c1.send(.turn, try turnParams(&c1, "h", "1.0", false));
+    nap(100);
+    // Detached: the reply says queued.
+    const d = try turnUntil(&c2, try c2.send(.turn, try turnParams(&c2, "b", "0.05", true)));
+    try testing.expectEqualStrings("queued", protocol.getStr(d.resp.result, "state").?);
+    try lifecycleCall(&c2, .hibernate, "b");
+    var got_err = false;
+    while (!got_err) switch (try w.recv()) {
+        .event => |e| got_err = e.id == wid and std.mem.eql(u8, e.topic, "b.turn.error"),
+        .response => break,
+        else => {},
+    };
+    try testing.expect(got_err);
+    _ = try turnUntil(&c1, hold);
+    // K = 2, one hold running: "big1" (queued first) does not fit its
+    // memory; "c" behind it starts anyway and finishes before big1 starts.
+    hs.fake.turn_limit = 2;
+    const hold2 = try c1.send(.turn, try turnParams(&c1, "h", "0.8", false));
+    nap(100);
+    const big = try c2.send(.turn, try turnParams(&c2, "big1", "0.05", false));
+    nap(50);
+    var c3 = try hs.client();
+    defer c3.close();
+    const cr = try turnUntil(&c3, try c3.send(.turn, try turnParams(&c3, "c", "0.05", false)));
+    try testing.expect(cr.resp.@"error" == null);
+    // big1 is still waiting (the hold runs): its response has not come.
+    const bg = try turnUntil(&c2, big);
+    try testing.expect(bg.resp.@"error" == null);
+    try testing.expectEqual(@as(u32, 1), bg.queued);
+    _ = try turnUntil(&c1, hold2);
+}
+
+test "jf2-author r1: a queued attached turn that fails to start sends turn.error to followers; list keeps it as last_result" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c1 = try hs.client();
+    defer c1.close();
+    var w = try hs.client();
+    defer w.close();
+    try spawnName(&c1, "ag1");
+    var ap = w.obj();
+    try ap.str(w.arena.allocator(), "topic", "ag1.*");
+    try ap.int(w.arena.allocator(), "timeout_ms", 4000);
+    const wid = try w.send(.await, ap.value());
+    nap(100);
+    const r = try turnUntil(&c1, try c1.send(.turn, try turnParams(&c1, "ag1", "failstart", false)));
+    const err = r.resp.@"error" orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(protocol.code.turn_failed, err.code);
+    var got = false;
+    while (!got) switch (try w.recv()) {
+        .event => |e| got = e.id == wid and std.mem.eql(u8, e.topic, "ag1.turn.error"),
+        .response => break,
+        else => {},
+    };
+    try testing.expect(got);
+    const lr = try c1.call(.list, null);
+    const rows = protocol.getField(lr.result, "instances").?.array.items;
+    const last = protocol.getField(rows[0], "last_result") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(false, protocol.getBool(last, "ok").?);
+    try testing.expectEqualStrings(protocol.code.turn_failed, protocol.getStr(last, "code").?);
+    try testing.expect(std.mem.indexOf(u8, protocol.getStr(last, "message").?, "refuses") != null);
+    // Destroy forgets it.
+    try lifecycleCall(&c1, .destroy, "ag1");
+    try spawnName(&c1, "ag1");
+    const lr2 = try c1.call(.list, null);
+    try testing.expect(protocol.getField(protocol.getField(lr2.result, "instances").?.array.items[0], "last_result") == null);
+}
+
+test "jf2-author r1: 2000 queued turns: announce passes stay bounded, position updates batched and capped" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    hs.fake.max_queued = 4096;
+    var c1 = try hs.client();
+    defer c1.close();
+    var c2 = try hs.client();
+    defer c2.close();
+    try spawnName(&c1, "h");
+    var nb: [8]u8 = undefined;
+    const n_inst = 40;
+    for (0..n_inst) |i| try spawnName(&c1, try std.fmt.bufPrint(&nb, "q{d:0>2}", .{i}));
+    const hold = try c1.send(.turn, try turnParams(&c1, "h", "4", false));
+    nap(100);
+    // 2000 detached turns, 50 per instance; each is answered "queued".
+    const total = 2000;
+    var sent: usize = 0;
+    var answered: usize = 0;
+    while (sent < total) : (sent += 1) {
+        _ = c2.arena.reset(.retain_capacity);
+        const name = try std.fmt.bufPrint(&nb, "q{d:0>2}", .{sent % n_inst});
+        _ = try c2.send(.turn, try turnParams(&c2, name, "30", true));
+    }
+    while (answered < total) {
+        _ = c2.arena.reset(.retain_capacity);
+        switch (try c2.recv()) {
+            .response => |r| {
+                try testing.expect(r.@"error" == null);
+                answered += 1;
+            },
+            else => {},
+        }
+    }
+    try testing.expectEqual(@as(usize, total), hs.srv.queuedTurns());
+    // The hold ends: one queued turn starts, every other place moves.
+    _ = try turnUntil(&c1, hold);
+    nap(2500);
+    const max_us = hs.srv.turnq_announce_max_us;
+    const upd = hs.srv.turnq_update_sent;
+    try testing.expect(upd <= server.max_queue_updates_per_pass);
+    try testing.expect(upd > 0);
+    // Debug build, 2000 entries: far below a tick.
+    try testing.expect(max_us < 250_000);
+}
+
+test "jf2-author r1: a standalone await follower that stops reading under a flood is not dropped; deltas coalesce" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    var w = try hs.client();
+    defer w.close();
+    try spawnName(&c, "f");
+    var ap = w.obj();
+    try ap.str(w.arena.allocator(), "topic", "f.*");
+    try ap.int(w.arena.allocator(), "timeout_ms", 4500);
+    try ap.int(w.arena.allocator(), "count", 0);
+    const wid = try w.send(.await, ap.value());
+    nap(100);
+    const id = try c.send(.turn, try turnParams(&c, "f", "flood", false));
+    // The turn client reads everything; the follower reads nothing.
+    while (true) {
+        _ = c.arena.reset(.retain_capacity);
+        switch (try c.recv()) {
+            .response => |r| if (r.id == id) break,
+            else => {},
+        }
+    }
+    var notices: u32 = 0;
+    var coalesced: u32 = 0;
+    var ended = false;
+    while (true) {
+        _ = w.arena.reset(.retain_capacity);
+        const m = w.recv() catch break;
+        switch (m) {
+            .event => |e| if (e.id == wid) {
+                if (std.mem.endsWith(u8, e.topic, ".agent.notice")) notices += 1;
+                if (protocol.getBool(e.payload orelse .null, "coalesced") orelse false) coalesced += 1;
+            },
+            .response => |r| if (r.id == wid) {
+                ended = true;
+                break;
+            },
+            else => {},
+        }
+    }
+    // Not dropped: its await ended normally (timeout), with a notice.
+    try testing.expect(ended);
+    try testing.expect(notices >= 1);
+    try testing.expect(coalesced >= 1);
 }

@@ -14,7 +14,12 @@ zig build -Dcommit=$(git rev-parse --short HEAD)   # stamp the commit into `peli
 zig build e2e                               # tests/e2e/t_*.sh against zig-out/bin/pelican
 bash tests/e2e/run.sh [filter]              # same, by hand; honours $PELICAN
 zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl   # static release, ~150 KB
+zig build -Doptimize=ReleaseSmall -Dtest-hooks=true              # release + fault-injection hooks
 ```
+
+Fault-injection hooks (`PELICAN_TEST_CRASH_AT=spawn`, used by
+`t_jf2turn_restart.sh`) are compiled in only with `-Dtest-hooks`, which
+defaults to on for Debug builds and off for every release build.
 
 Run all four before you hand work back. On this shared host build with
 `zig build -j2` to cap memory.
@@ -65,10 +70,11 @@ One future worker per directory. A worker edits only its own directory.
 | `src/actions/` | `[actions]` matching to run plans | |
 | `src/governor/` | memory policy decisions | |
 | `src/protocol/` | JSON-lines wire types, `version`, encode/decode | |
-| `src/daemon/` | daemon wiring, socket server, request handling | `daemon` |
-| `src/client/` | socket client, argv to params | spawn exec read write emit await checkpoint hibernate resume destroy list status, `config reload` |
+| `src/daemon/` | daemon wiring, socket server, request handling; `turn.zig`: agent turns | `daemon` |
+| `src/client/` | socket client, argv to params | spawn exec turn read write emit await checkpoint hibernate resume destroy list status, `config reload` |
 | `src/extensions/` | extension host (portable, declarative) | |
 | `src/images/` | rootfs layers | `image` |
+| `src/agents/` | per-turn argv/env/home files for Claude Code and Codex, bounded stdout parser (pure: no spawning) | `turn` (via src/daemon/turn.zig) |
 | `src/cli/` | usage, version, flag parsing | `version`, `help` |
 
 Integrator only: `build.zig`, `build.zig.zon`, `src/main.zig`, `src/ctx.zig`, `tests/e2e/run.sh`, this file.

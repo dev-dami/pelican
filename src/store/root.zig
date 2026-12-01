@@ -160,6 +160,7 @@ const instance = @import("../instance/root.zig");
 pub const fsutil = @import("fsutil.zig");
 pub const meta = @import("meta.zig");
 pub const checkpoint = @import("checkpoint.zig");
+pub const quota = @import("quota.zig");
 pub const store = @import("store.zig");
 pub const Store = store.Store;
 test {

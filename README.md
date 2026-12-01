@@ -18,7 +18,7 @@ Host (8 GiB VPS)
 
 ## Core ideas
 
-- **You set the budget.** Pelican Core never assumes it owns the box. A parent cgroup v2 caps memory and CPU, and each instance gets its own child cgroup with memory, process and swap limits. Network access is allow or deny per host. Storage quotas and bandwidth caps are not enforced in v0.1.
+- **You set the budget.** Pelican Core never assumes it owns the box. A parent cgroup v2 caps memory and CPU, and each instance gets its own child cgroup with memory, process and swap limits. Network access is allow or deny per host. Per-instance storage is capped (kernel project quota where the data disk has `prjquota`, otherwise a daemon scan that freezes an instance over its limit) and `host.storage` caps the total. Bandwidth caps are not enforced yet.
 - **Primitives, not a platform.** `spawn` `exec` `read` `write` `emit` `await` `checkpoint` `hibernate` `resume` `fork` `destroy`. Everything else is an extension.
 - **Event-driven.** Actions fire on events from HTTP, sockets, schedules, extensions or other instances. When an agent waits on an event, it is evicted.
 - **No OS per agent.** Agents run as native processes on shared read-only toolchain layers, each with its own writable workspace. Pelican Core needs no Docker, KVM, Firecracker, Redis or Kubernetes.
@@ -42,13 +42,15 @@ hibernate_after = true
 | M3 | memory governor, evict/resume | 1,000 instances in 6 GiB, about 23 active; session resume <50 ms |
 | M4 | portable and declarative extensions; review→fix→test chain | coding env ready <500 ms |
 
-The targets are stretch goals, not measurements. Not in v0.1: `fork`, workspace restore from a checkpoint, suspend/hibernate levels (eviction only), native extensions, storage quotas, bandwidth caps. See [docs/SCOPE.md](docs/SCOPE.md).
+The targets are stretch goals, not measurements. Not in v0.1: `fork`, workspace restore from a checkpoint, suspend/hibernate levels (eviction only), native extensions, bandwidth caps. See [docs/SCOPE.md](docs/SCOPE.md).
 
 ## Security: read this
 
 v0.1 isolates instances with Linux namespaces, cgroups v2, overlayfs, Landlock and seccomp. **Instances share the host kernel.** One kernel privilege-escalation bug can let an instance escape. Pelican Core is **not** a microVM and does not offer hardware isolation. If you run untrusted code, put Pelican Core inside a VM.
 
-With `security.network = "allow"`, instances share the host network namespace and can reach services on the host's 127.0.0.1 (ssh, databases). Keep the default `network = "deny"` or firewall those services; see [docs/INSTALL.md](docs/INSTALL.md#isolation-rungs).
+Network: on the `full` and rootless `light` rungs every instance has its own net namespace. With `security.network = "allow"` it reaches out only through the daemon's egress proxy (`HTTPS_PROXY`), which refuses host loopback, private, link-local and metadata addresses and can be limited to `security.egress_allow` hosts. A light host that cannot create a net namespace refuses `"allow"` rather than share the host network. The legacy `network = "host"` shares the host network namespace on any rung, so instances can reach services on the host's 127.0.0.1 (ssh, databases). Keep the default `network = "deny"` where you can; see [docs/INSTALL.md](docs/INSTALL.md#isolation-rungs).
+
+Agent credentials: the provider API keys (`[agents.creds]`) never enter an instance. Each turn's CLI gets a random per-instance placeholder token and talks to the daemon's credential gateway on `127.0.0.1:3129` inside its own net namespace; the gateway swaps in the real key and forwards over TLS, so an agent told to print its environment shows only the placeholder, which no other instance's gateway accepts and which dies when the instance hibernates or is destroyed. Usage is metered per instance (`pelican status`, optional `agents.max_tokens_per_day`). The exception is a ChatGPT login for codex (`creds.codex_auth_json_file`, off by default): it is copied into the instance, which can read it.
 
 ## Quick start
 
@@ -69,6 +71,7 @@ pelican --help                       # every command
 pelican doctor                       # what this host allows, and the isolation rung
 pelican status                       # the daemon is up
 pelican image create minimal         # the base rootfs for instances; needs a static busybox on the host (Ubuntu: apt install busybox-static). A `host` image, if built, takes precedence
+pelican image create agent           # rootfs for Claude Code / Codex turns: busybox + bash + git + CA certs (+ ssh, rg), copied from the host (apt install git ca-certificates busybox-static); ~38 MiB
 pelican spawn hello -- sleep 3600    # an instance with one long-running process
 pelican list
 pelican exec hello -- echo hi
@@ -84,6 +87,43 @@ In a script, pipe the content in instead: `echo hello | pelican write hello note
 `tests/e2e/t_docs_commands.sh` checks that these lines still parse, and as
 root runs them against a temporary daemon.
 
+## Agents: Claude Code and Codex
+
+An agent instance runs no process between turns; each `pelican turn` runs the
+CLI once, headless, resuming its own session (see
+[docs/INSTALL.md](docs/INSTALL.md#agents-claude-code-codex) for `[agents]`
+and the API key files).
+
+```sh
+pelican image create agent                     # once: busybox + bash + git + CA certs; claude/codex are bound in per turn
+pelican doctor                                 # claude/codex: what the daemon will run (set [agents] paths if it cannot find them)
+pelican spawn helper --agent claude            # or: --agent codex --model gpt-5.1-codex
+pelican turn helper "list the files and write a short README"
+pelican turn helper "now add a build section"  # resumes the same session
+pelican hibernate helper                       # the session survives on disk; resume before the next turn
+```
+
+`spawn --agent` uses the `agent` image (else `host`) unless you pass
+`--image`. Codex needs a model it knows to offer its shell tool: pass
+`--model` (e.g. `gpt-5.1-codex`); without one the instance uses codex's
+own default. Claude's reply streams to stdout as it is written (text
+deltas); codex prints each message whole (its `exec --json` has no
+deltas). Tool calls go to stderr; `--json` prints every `helper.agent.*`
+event. A turn started with `--detach` (or from elsewhere) is followed to
+its end with `pelican await --until result helper` (exit 0 when the turn
+succeeded); `pelican await 'helper.agent.*'` stops after the first event.
+Without a key file in `[agents.creds]` turns are refused up front, and
+`pelican doctor` checks each key file the daemon will read.
+
+Getting a repo in: `exec` is refused on agent instances (no process runs
+between turns to enter). Write a tarball and let a turn unpack it, or let
+the agent clone it:
+
+```sh
+tar czf - -C ~/src/myrepo . | pelican write helper repo.tgz   # up to 16 MiB per write
+pelican turn helper "unpack repo.tgz here (tar xzf repo.tgz), then run the tests"
+```
+
 ## Docs
 
 - [Install](docs/INSTALL.md): root and rootless installs, isolation rungs, uninstall
@@ -93,7 +133,7 @@ root runs them against a temporary daemon.
 
 ## Status
 
-Pre-alpha, heading for `v0.1.0-alpha.1`. One static binary (about 1.05 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
+Alpha, `v0.2.0-alpha.1`. One static binary (about 2 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
 
 Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`, `hibernate`/`resume`, `destroy`, `list`/`status`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
 

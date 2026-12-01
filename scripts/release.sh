@@ -5,7 +5,7 @@
 #
 # Produces <out>/current/pelican-<ver>-<arch>-linux.tar.gz and
 # <out>/current/sha256sums. Default out dir: dist/ in the repo. Fails if any
-# unpacked tree is over the 300 MB size gate (the app is about 1 MB).
+# unpacked tree is over the 300 MB size gate (the app is about 2 MB).
 # Each run writes a new, never-rewritten generation dir
 # <out>/generations/<ver>-<commit>-<utc time>-<id>/ and then switches the
 # <out>/current symlink to it in one rename, so tarballs and sha256sums seen

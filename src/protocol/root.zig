@@ -51,6 +51,8 @@ pub const Method = enum {
     ping,
     /// Version handshake; must be the first request on a connection.
     hello,
+    /// One agent turn (card a2-turn): streams `<inst>.agent.*` events.
+    turn,
 
     pub fn wireName(m: Method) []const u8 {
         return switch (m) {
@@ -93,6 +95,15 @@ pub const code = struct {
     pub const peer_rejected = "peer_rejected";
     /// exec on an instance that was spawned without a program.
     pub const no_program = "no_program";
+    /// An agent turn ended without a result (card a2-turn).
+    pub const turn_failed = "turn_failed";
+    /// config.reload loaded a valid config but some changed settings are
+    /// not live (the message lists each and why); the rest are applied.
+    pub const not_applied = "not_applied";
+    /// config.reload loaded a valid config and nothing failed, but some
+    /// settings are pending (a governor shrink waiting for usage to drop,
+    /// running instances on the old launch policy, a needed restart).
+    pub const apply_pending = "apply_pending";
 };
 
 /// Lifecycle event names the daemon publishes as `<instance>.<verb>`.
@@ -106,6 +117,31 @@ pub fn isLifecycleTopic(topic: []const u8) bool {
     const rest = topic[dot + 1 ..];
     for (lifecycle_verbs) |v| if (std.mem.eql(u8, rest, v)) return true;
     return false;
+}
+
+/// Event families the daemon publishes per instance (`<name>.agent.*`,
+/// `<name>.turn.*`): reserved whether or not instance `<name>` exists, so
+/// no client can wake an awaiter of an instance created later.
+pub const daemon_families = [_][]const u8{ "agent", "turn" };
+
+pub fn isDaemonTopic(topic: []const u8) bool {
+    if (isLifecycleTopic(topic)) return true;
+    const dot = std.mem.indexOfScalar(u8, topic, '.') orelse return false;
+    if (dot == 0) return false;
+    const rest = topic[dot + 1 ..];
+    for (daemon_families) |f| if (std.mem.startsWith(u8, rest, f) and (rest.len == f.len or rest[f.len] == '.')) return true;
+    return false;
+}
+
+test "isDaemonTopic" {
+    try std.testing.expect(isDaemonTopic("job.agent.result"));
+    try std.testing.expect(isDaemonTopic("job.turn.started"));
+    try std.testing.expect(isDaemonTopic("job.agent"));
+    try std.testing.expect(isDaemonTopic("job.completed"));
+    try std.testing.expect(!isDaemonTopic("job.agents"));
+    try std.testing.expect(!isDaemonTopic("job.turnover"));
+    try std.testing.expect(!isDaemonTopic("agent.result"));
+    try std.testing.expect(!isDaemonTopic(".agent.x"));
 }
 
 /// The instance-name segment of a topic (`web` in `web.completed`).
@@ -505,6 +541,14 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "memory_max", .kind = .uint },
     .{ .method = .spawn, .key = "cpu_weight", .kind = .uint },
     .{ .method = .spawn, .key = "argv", .kind = .str_array },
+    .{ .method = .spawn, .key = "agent", .kind = .string },
+    .{ .method = .spawn, .key = "model", .kind = .string },
+    .{ .method = .spawn, .key = "tools", .kind = .str_array },
+    .{ .method = .turn, .key = "name", .kind = .string },
+    .{ .method = .turn, .key = "instance", .kind = .string },
+    .{ .method = .turn, .key = "prompt", .kind = .string },
+    .{ .method = .turn, .key = "timeout_s", .kind = .uint },
+    .{ .method = .turn, .key = "detach", .kind = .boolean },
     .{ .method = .exec, .key = "argv", .kind = .str_array },
     .{ .method = .read, .key = "path", .kind = .string },
     .{ .method = .read, .key = "offset", .kind = .uint },

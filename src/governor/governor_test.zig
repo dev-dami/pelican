@@ -943,6 +943,39 @@ test "F2: a parent shrink is staged until a fresh charge reading fits, then appl
     try t.expectEqual(@as(u64, 0), p2.pending_parent_max);
 }
 
+test "jf2-admit2: a parent shrink lands on raw memory.current, never on committed (committed < target < raw)" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const st: gov.Settings = .{ .hibernation = false, .shrink_converge_ticks = 2 };
+    var g = gov.Governor.initAlloc(t.allocator, budget6, st, gov.policy.fair_share);
+    defer g.deinit();
+    // 600 MiB committed (anon), the rest of a 1.8 GiB charge dirty cache
+    // and slab that reclaim cannot drop on demand.
+    const insts = [_]gov.Instance{.{ .id = "w", .state = .running, .memory_current = 1800 * MiB, .memory_committed = 600 * MiB, .memory_min = 64 * MiB, .memory_high = 3 * GiB, .limit_max = 4 * GiB }};
+    var snap: gov.Snapshot = .{ .now_ms = 0, .budget = budget6, .settings = st, .instances = &insts, .parent_memory_current = 600 * MiB, .parent_memory_raw = 1800 * MiB };
+    const p0 = try g.plan(arena.allocator(), snap);
+    snap.parent_memory_max = p0.parent.max;
+    // Target 1 GiB: committed (600 MiB) is under it, raw (1.8 GiB) is not.
+    snap.budget = .{ .memory = 1 * GiB };
+    var tick: u32 = 0;
+    while (tick < 5) : (tick += 1) {
+        snap.now_ms += 1000;
+        const p = try g.plan(arena.allocator(), snap);
+        // Staged: the applied max stays, the target is pending.
+        try t.expectEqual(p0.parent.max, p.parent.max);
+        try t.expectEqual(@as(u64, 1 * GiB), p.pending_parent_max);
+        // Past the converge ticks nothing is evicted for it either: the
+        // committed charge already fits; the per-instance highs reclaim.
+        try t.expectEqual(@as(usize, 0), p.evict.len);
+    }
+    // Raw falls under the target: the shrink lands.
+    snap.parent_memory_raw = 900 * MiB;
+    snap.now_ms += 1000;
+    const p = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(u64, 1 * GiB), p.parent.max);
+    try t.expectEqual(@as(u64, 0), p.pending_parent_max);
+}
+
 test "F2: a shrink that does not converge evicts by policy (preemption on) or reports shrink_blocked (off)" {
     var arena: Arena = .init(t.allocator);
     defer arena.deinit();
@@ -1513,4 +1546,192 @@ test "jf-chaos C1: repeated evictions never wedge admission when the parent is r
     // Without a direct reading the ghost of ~1.25 GiB of evictions wedges
     // admission (what the daemon did before it passed the base reading).
     try t.expect(try evictionCycles(false) < 32);
+}
+
+fn highOf(p: gov.Plan, id: []const u8) ?u64 {
+    for (p.limits) |l| if (std.mem.eql(u8, l.id, id)) return l.high;
+    return null;
+}
+
+fn maxOf(p: gov.Plan, id: []const u8) ?u64 {
+    for (p.limits) |l| if (std.mem.eql(u8, l.id, id)) return l.max;
+    return null;
+}
+
+/// The r181 live-turn invariant: sum(live highs) + sum(other residents'
+/// max(min, used)) + overhead <= parent max - lend_reserve.
+fn checkLiveInvariant(snap: gov.Snapshot, p: gov.Plan) !void {
+    const s = snap.settings;
+    const spool = if (s.hard_limit_mode == .strict) p.pool -| s.parent_reserve else p.pool;
+    const lend: u64 = if (s.memory_elastic) @intFromFloat(@as(f64, @floatFromInt(spool)) * s.lend_reserve) else 0;
+    const pmax = if (p.pending_parent_max > 0) p.pending_parent_max else p.parent.max;
+    var sum: u128 = p.overhead;
+    for (snap.instances) |i| {
+        if (!i.resident()) continue;
+        if (i.state == .running and i.live_since_ms != null) {
+            sum += highOf(p, i.id) orelse i.memory_high;
+        } else sum += @max(i.memory_min, i.memory_current);
+    }
+    // fracOf rounds through permille: allow 1 MiB.
+    try t.expect(sum <= @as(u128, pmax) - lend + 1 * MiB);
+}
+
+test "jf2-mem: live turns are demanding: memory.high reaches memory_max while the pool has room; when short, they share by unmet need and idle residents keep only their minimum" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB, .runtime_reserve = 0, .high_watermark = 1, .low_watermark = 1 };
+    const st: gov.Settings = .{ .hibernation = false };
+    // Room: 3 live turns (codex reservation 72 MiB) and an idle resident.
+    const roomy = [_]gov.Instance{
+        .{ .id = "t1", .state = .running, .memory_min = 72 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB, .memory_current = 150 * MiB, .live_since_ms = 1 },
+        .{ .id = "t2", .state = .running, .memory_min = 72 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB, .memory_current = 30 * MiB, .live_since_ms = 2 },
+        .{ .id = "t3", .state = .running, .memory_min = 160 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB, .memory_current = 120 * MiB, .live_since_ms = 3 },
+        .{ .id = "idle", .state = .idle, .memory_current = 40 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .settings = st, .instances = &roomy });
+    try checkInvariants(.{ .now_ms = 0, .budget = b, .settings = st, .instances = &roomy }, p);
+    try checkLiveInvariant(.{ .now_ms = 0, .budget = b, .settings = st, .instances = &roomy }, p);
+    for (p.limits) |l| {
+        if (l.id[0] == 't') try t.expectEqual(@as(u64, 256 * MiB), l.high); // the reservation is not the ceiling
+    }
+    // Short: 6 live turns at 150 MiB (a 120 MiB tool each) in 1 GiB.
+    var short: [7]gov.Instance = undefined;
+    const names = [_][]const u8{ "s1", "s2", "s3", "s4", "s5", "s6" };
+    for (names, 0..) |n, i| short[i] = .{ .id = n, .state = .running, .memory_min = 72 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB, .memory_current = 150 * MiB, .live_since_ms = @intCast(10 + i) };
+    short[6] = .{ .id = "idle", .state = .idle, .memory_current = 40 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB };
+    var g2 = gov.Governor.init(budget6);
+    const snap2: gov.Snapshot = .{ .now_ms = 0, .budget = b, .settings = st, .instances = &short };
+    const p2 = try g2.plan(arena.allocator(), snap2);
+    try checkInvariants(snap2, p2);
+    try checkLiveInvariant(snap2, p2);
+    // Equal need, equal share: no turn waits at its floor (r181: oldest-first
+    // starved the newest), each well above its 72 MiB floor ...
+    var lo: u64 = std.math.maxInt(u64);
+    var hi: u64 = 0;
+    for (names) |n| {
+        const h = highOf(p2, n).?;
+        lo = @min(lo, h);
+        hi = @max(hi, h);
+    }
+    try t.expect(hi - lo <= 1 * MiB);
+    try t.expect(lo > 140 * MiB);
+    // ... and the idle resident is not lent anything above its minimum.
+    try t.expect(highOf(p2, "idle").? <= 40 * MiB);
+    // Unequal need: every turn gets the same share of what it lacks (the
+    // newest small one ~63% of its 12 MiB, like the others), and the room
+    // it does not need goes to the big ones.
+    var mixed2 = short;
+    mixed2[5].memory_current = 20 * MiB; // newest, needs 84 - 72 = 12 MiB
+    var g3 = gov.Governor.init(budget6);
+    const p3 = try g3.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .settings = st, .instances = &mixed2 });
+    try t.expect(highOf(p3, "s6").? > 78 * MiB);
+    try t.expect(highOf(p3, "s1").? > highOf(p2, "s1").?);
+}
+
+test "r181 6b: live highs + other residents + measured overhead fit the parent max less lend_reserve" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const b: gov.Budget = .{ .memory = 1 * GiB, .runtime_reserve = 0, .high_watermark = 1, .low_watermark = 1 };
+    const st: gov.Settings = .{ .hibernation = false };
+    var insts: [4]gov.Instance = undefined;
+    for (0..3) |i| insts[i] = .{ .id = ([_][]const u8{ "a", "b", "c" })[i], .state = .running, .memory_min = 72 * MiB, .memory_default = 512 * MiB, .memory_max = 512 * MiB, .memory_current = 200 * MiB, .live_since_ms = @intCast(i) };
+    insts[3] = .{ .id = "idle", .state = .idle, .memory_min = 32 * MiB, .memory_current = 60 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB };
+    // Raw parent: the instances' 660 MiB plus a 150 MiB daemon/gateway/cache overhead.
+    var snap: gov.Snapshot = .{ .now_ms = 0, .budget = b, .settings = st, .instances = &insts, .parent_memory_raw = 810 * MiB, .parent_memory_current = 700 * MiB };
+    var g = gov.Governor.init(b);
+    const p = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(u64, 150 * MiB), p.overhead);
+    try checkLiveInvariant(snap, p);
+    var sum: u64 = 0;
+    for ([_][]const u8{ "a", "b", "c" }) |n| sum += highOf(p, n).?;
+    // 1024 - 102 lend - 150 overhead - 60 idle used = ~712 MiB for live highs.
+    try t.expect(sum <= 713 * MiB and sum >= 700 * MiB);
+    try t.expectEqual(@as(u128, 0), p.live_short);
+    // Without the overhead term the live highs would take ~860 MiB.
+    snap.parent_memory_raw = 660 * MiB;
+    var g0 = gov.Governor.init(b);
+    const p0 = try g0.plan(arena.allocator(), snap);
+    var sum0: u64 = 0;
+    for ([_][]const u8{ "a", "b", "c" }) |n| sum0 += highOf(p0, n).?;
+    try t.expect(sum0 > sum + 100 * MiB);
+    // Floors alone over the room: never cut below them, the excess reported.
+    snap.parent_memory_raw = 660 * MiB + 900 * MiB;
+    var g1 = gov.Governor.init(b);
+    const p1 = try g1.plan(arena.allocator(), snap);
+    for ([_][]const u8{ "a", "b", "c" }) |n| try t.expectEqual(@as(u64, 72 * MiB), highOf(p1, n).?);
+    try t.expect(p1.live_short > 0);
+}
+
+test "r181 6b: hysteresis may not spend the cushion: retained live highs drop first, even in cooldown" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const b: gov.Budget = .{ .memory = 1 * GiB, .runtime_reserve = 0, .high_watermark = 1, .low_watermark = 1 };
+    const st: gov.Settings = .{ .hibernation = false, .cooldown_ms = 60_000 };
+    var g = gov.Governor.initAlloc(t.allocator, b, st, gov.policy.fair_share);
+    defer g.deinit();
+    var insts = [_]gov.Instance{
+        .{ .id = "a", .state = .running, .memory_min = 72 * MiB, .memory_default = 512 * MiB, .memory_max = 512 * MiB, .memory_current = 300 * MiB, .live_since_ms = 1 },
+        .{ .id = "b", .state = .running, .memory_min = 72 * MiB, .memory_default = 512 * MiB, .memory_max = 512 * MiB, .memory_current = 300 * MiB, .live_since_ms = 2 },
+    };
+    var snap: gov.Snapshot = .{ .now_ms = 1000, .budget = b, .settings = st, .instances = &insts, .parent_memory_raw = 620 * MiB };
+    const p0 = try g.plan(arena.allocator(), snap);
+    try checkLiveInvariant(snap, p0);
+    // Applied; then a turn finishes its growth (usage drops: a lower split)
+    // and the overhead grows by 200 MiB, inside the cooldown.
+    for (&insts) |*i| {
+        i.memory_high = highOf(p0, i.id).?;
+        i.limit_max = maxOf(p0, i.id).?;
+    }
+    insts[0].memory_current = 100 * MiB;
+    snap.parent_memory_raw = 400 * MiB + 220 * MiB;
+    snap.now_ms = 3000;
+    const p1 = try g.plan(arena.allocator(), snap);
+    try checkLiveInvariant(snap, p1);
+    // a's retained high was dropped (forced inside its cooldown).
+    try t.expect(highOf(p1, "a").? < insts[0].memory_high);
+    try t.expect(p1.forced_decreases >= 1);
+}
+
+test "r181: a failed raw parent read lands no shrink, whatever the committed figure says" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const st: gov.Settings = .{ .hibernation = false };
+    var g = gov.Governor.initAlloc(t.allocator, budget6, st, gov.policy.fair_share);
+    defer g.deinit();
+    const insts = [_]gov.Instance{.{ .id = "w", .state = .running, .memory_current = 600 * MiB, .memory_min = 64 * MiB, .memory_high = 3 * GiB, .limit_max = 4 * GiB }};
+    var snap: gov.Snapshot = .{ .now_ms = 0, .budget = budget6, .settings = st, .instances = &insts, .parent_memory_current = 600 * MiB, .parent_memory_raw = 700 * MiB };
+    const p0 = try g.plan(arena.allocator(), snap);
+    snap.parent_memory_max = p0.parent.max;
+    snap.budget = .{ .memory = 1 * GiB };
+    snap.parent_memory_raw = null;
+    snap.parent_raw_failed = true;
+    snap.now_ms = 1000;
+    const p = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(p0.parent.max, p.parent.max); // not lowered
+    try t.expectEqual(@as(u64, 1 * GiB), p.pending_parent_max);
+    // The overhead of the last good reading stands.
+    try t.expectEqual(p0.overhead, p.overhead);
+    // The read works again: it lands.
+    snap.parent_raw_failed = false;
+    snap.parent_memory_raw = 600 * MiB;
+    snap.now_ms = 2000;
+    const p2 = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(u64, 1 * GiB), p2.parent.max);
+}
+
+test "r181 overcommit: memory.max may exceed memory.high, but the highs alone fit the invariant" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const b: gov.Budget = .{ .memory = 1 * GiB, .runtime_reserve = 0, .high_watermark = 1, .low_watermark = 1 };
+    const st: gov.Settings = .{ .hibernation = false, .hard_limit_mode = .overcommit };
+    var insts: [5]gov.Instance = undefined;
+    for (0..5) |i| insts[i] = .{ .id = ([_][]const u8{ "a", "b", "c", "d", "e" })[i], .state = .running, .memory_min = 72 * MiB, .memory_default = 512 * MiB, .memory_max = 512 * MiB, .memory_current = 180 * MiB, .live_since_ms = @intCast(i) };
+    const snap: gov.Snapshot = .{ .now_ms = 0, .budget = b, .settings = st, .instances = &insts, .parent_memory_raw = 900 * MiB + 80 * MiB };
+    var g = gov.Governor.init(b);
+    const p = try g.plan(arena.allocator(), snap);
+    try checkLiveInvariant(snap, p);
+    var over = false;
+    for (p.limits) |l| over = over or l.max > l.high;
+    try t.expect(over); // the residual: an instance may run past its high up to its max
 }

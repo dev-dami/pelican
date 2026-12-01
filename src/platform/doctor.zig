@@ -1,4 +1,4 @@
-//! `pelican doctor [--json]`: host checklist, selected isolation rung with an
+//! `pelican doctor [--json] [--data-dir <dir>]`: host checklist, selected isolation rung with an
 //! honest security claim, and concrete fix hints. Exit 0 when pelican can run
 //! here, 1 when it cannot.
 const std = @import("std");
@@ -7,6 +7,11 @@ const exit = @import("../ctx.zig").exit;
 const probe_mod = @import("probe.zig");
 const Probe = probe_mod.Probe;
 const Rung = probe_mod.Rung;
+const agents = @import("agents.zig");
+const client = @import("../client/root.zig");
+const config = @import("../config/root.zig");
+const platform = @import("root.zig");
+const images = @import("../images/root.zig");
 
 pub const Status = enum {
     ok,
@@ -199,6 +204,8 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
     else
         .{ .name = "busybox", .status = .warn, .detail = "no static busybox; default base rootfs unavailable", .hint = "sudo apt install busybox-static (or import an image)" });
 
+    if (p.agent) |ag| try agentChecks(arena, &l, ag, p.busybox != null and p.busybox_static);
+
     try l.append(arena, .{ .name = "resources", .status = .ok, .detail = try f(arena, "{d} CPUs, {d} MiB available of {d} MiB", .{ p.cpus, p.mem_available >> 20, p.mem_total >> 20 }) });
 
     // paths (fatal when unusable)
@@ -223,7 +230,10 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
             .ok => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (mode {o:0>4}, ours)", .{ p.run_dir, p.run_dir_mode orelse 0 }) },
             .bad_path => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} must be an absolute path without '..'", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR to an absolute path" },
             .unsafe_ancestor => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} has an ancestor (mode {o:0>4}) that other users could write or own; the path could be swapped", .{ p.run_dir, p.run_dir_mode orelse 0 }), .hint = "use a run dir whose parents are root-owned or yours, and not group/other-writable unless sticky (like /tmp)" },
-            .creatable => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (will be created 0700)", .{p.run_dir}) },
+            // Root: the shipped unit makes it 0750 group pelican (the
+            // socket group must reach the socket); a daemon started by hand
+            // makes it 0755 (the socket's own 0600/0660 guards it).
+            .creatable => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (will be created {s})", .{ p.run_dir, if (p.mode == .root) "0750 group pelican by the systemd unit, 0755 by a daemon started by hand" else "0700" }) },
             .parent_unwritable => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} cannot be created", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR or XDG_RUNTIME_DIR to a directory you own" },
             .not_dir => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s}: it or a component on the way is a symlink or not a directory", .{p.run_dir}), .hint = "use a path made only of real directories" },
             .not_owned => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} is owned by another user (possible squatting)", .{p.run_dir}), .hint = "remove it as root, or set PELICAN_RUN_DIR" },
@@ -238,6 +248,48 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
     }
 
     return .{ .usable = usable, .rung = p.rung, .claim = p.rung.claim(), .checks = try l.toOwnedSlice(arena), .probe = p };
+}
+
+/// "agent image" (can `pelican image create agent` work here?) plus one line
+/// per agent CLI with its version. Never fatal: they gate turns, not pelican.
+fn agentChecks(arena: std.mem.Allocator, l: *std.ArrayList(Check), ag: agents.Host, busybox_ok: bool) error{OutOfMemory}!void {
+    const f = std.fmt.allocPrint;
+    var missing: std.ArrayList(u8) = .empty;
+    var pkgs: std.ArrayList(u8) = .empty;
+    if (ag.git == null) {
+        try missing.appendSlice(arena, "git, ");
+        try pkgs.appendSlice(arena, " git");
+    }
+    if (ag.certs == null) {
+        try missing.appendSlice(arena, "CA certificates, ");
+        try pkgs.appendSlice(arena, " ca-certificates");
+    }
+    if (ag.bash == null) {
+        try missing.appendSlice(arena, "bash, ");
+        try pkgs.appendSlice(arena, " bash");
+    }
+    if (!busybox_ok) {
+        try missing.appendSlice(arena, "static busybox, ");
+        try pkgs.appendSlice(arena, " busybox-static");
+    }
+    if (missing.items.len == 0) {
+        try l.append(arena, .{ .name = "agent image", .status = .ok, .detail = try f(arena, "can be built: git {s}{s}, certs {s}, ssh {s}, rg {s}", .{
+            ag.git.?.real,
+            if (ag.git_remote_http == null) " (no git-remote-http: https remotes will not work)" else " + https",
+            ag.certs.?.real,
+            if (ag.ssh) |t| t.real else "absent",
+            if (ag.rg) |t| t.real else "absent",
+        }) });
+    } else {
+        try l.append(arena, .{ .name = "agent image", .status = .warn, .detail = try f(arena, "cannot be built: missing {s}", .{missing.items[0 .. missing.items.len - 2]}), .hint = try f(arena, "sudo apt install{s}", .{pkgs.items}) });
+    }
+    inline for (.{ .{ "claude", "curl -fsSL https://claude.ai/install.sh | bash" }, .{ "codex", "npm install -g @openai/codex" } }) |k| {
+        const t: ?agents.Tool = @field(ag, k[0]);
+        try l.append(arena, if (t) |x|
+            .{ .name = k[0], .status = .ok, .detail = try f(arena, "{s} ({s})", .{ x.version orelse "version unknown", x.real }) }
+        else
+            .{ .name = k[0], .status = .warn, .detail = "not found in PATH or ~/.local/bin; turns with this agent are unavailable", .hint = k[1] });
+    }
 }
 
 pub fn writeText(w: *std.Io.Writer, r: Report) std.Io.Writer.Error!void {
@@ -260,27 +312,458 @@ pub fn writeJson(w: *std.Io.Writer, r: Report) std.Io.Writer.Error!void {
 
 pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var json = false;
-    for (args) |a| {
+    var data_flag: ?[]const u8 = null;
+    var k: usize = 0;
+    while (k < args.len) : (k += 1) {
+        const a = args[k];
         if (std.mem.eql(u8, a, "--json")) {
             json = true;
+        } else if (std.mem.eql(u8, a, "--data-dir")) {
+            k += 1;
+            if (k == args.len or args[k].len == 0) {
+                try ctx.err.print("pelican doctor: --data-dir needs a directory\nusage: pelican doctor [--json] [--data-dir <dir>]\n", .{});
+                return exit.usage;
+            }
+            data_flag = args[k];
+        } else if (std.mem.startsWith(u8, a, "--data-dir=")) {
+            data_flag = a["--data-dir=".len..];
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
-            try ctx.out.print("usage: pelican doctor [--json]\nChecks what this host allows and which isolation rung pelican will use.\nExit 0 if pelican can run here, 1 if not.\n", .{});
+            try ctx.out.print("usage: pelican doctor [--json] [--data-dir <dir>]\nChecks what this host allows and which isolation rung pelican will use.\n--data-dir: check the data dir a daemon started with that flag would use.\nExit 0 if pelican can run here, 1 if not.\n", .{});
             return exit.ok;
         } else {
-            try ctx.err.print("pelican doctor: unknown argument '{s}'\nusage: pelican doctor [--json]\n", .{a});
+            try ctx.err.print("pelican doctor: unknown argument '{s}'\nusage: pelican doctor [--json] [--data-dir <dir>]\n", .{a});
             return exit.usage;
         }
     }
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const p = try probe_mod.probeWith(arena, ctx.env);
-    const r = try buildReport(arena, p);
+    var p = try probe_mod.probeWith(arena, ctx.env);
+    // The data dir the daemon would pick (flag > env > runtime.data_dir >
+    // default), with the daemon's own refusals (jf2-root2).
+    const dd = dataDirVerdict(arena, ctx.io, ctx.env, data_flag, p.data_dir);
+    if (!std.mem.eql(u8, dd.dir, p.data_dir)) try probe_mod.setDataDir(arena, &p, dd.dir);
+    // Configured [agents] paths first; as root no HOME search and only
+    // files owned by root (or SUDO_UID) count.
+    var lookup = agents.Lookup.forProcess(ctx.env);
+    if (configAgents(arena, ctx)) |ag| {
+        lookup.claude_path = ag.claude;
+        lookup.codex_path = ag.codex;
+    }
+    p.agent = try agents.find(arena, ctx.io, lookup);
+    var r = try buildReport(arena, p);
+    // The claude/codex lines say what the daemon will run, not this shell.
+    r.checks = try daemonCliChecks(arena, r.checks, p.agent.?, try daemonView(arena, ctx.io, ctx.env, lookup));
+    r.checks = try agentImageCheck(arena, ctx, r.checks, dd.dir);
+    r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
+    r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
+    r.checks = try keyFileChecks(arena, r.checks, configAgents(arena, ctx), daemonUid(arena, ctx.env) orelse std.os.linux.geteuid());
+    r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
+    if (dd.problem) |c| {
+        r.checks = try std.mem.concat(arena, Check, &.{ r.checks, &.{c} });
+        r.usable = false;
+    }
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
 }
 
+/// What the daemon will run for each agent CLI (agents.resolveDaemonCli,
+/// the resolver the daemon's turns use): the configured `[agents]` path,
+/// else its own PATH, never a HOME dir.
+pub const DaemonView = struct {
+    claude: agents.Resolved = .not_found,
+    codex: agents.Resolved = .not_found,
+    claude_configured: []const u8 = "",
+    codex_configured: []const u8 = "",
+    /// Which PATH was searched, for the message.
+    source: []const u8,
+    /// Set when the daemon runs but its PATH cannot be known (its
+    /// environment is unreadable to this user): nothing was resolved.
+    unknown: ?[]const u8 = null,
+};
+
+/// systemd's PATH for a system service (what the shipped unit gets).
+pub const systemd_service_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// The running daemon is the process on the other end of its socket
+/// (SO_PEERCRED, not a pid file); its PATH comes from /proc/<pid>/environ.
+/// No daemon: as root, systemd's service PATH; else this shell's PATH (a
+/// rootless daemon started from a shell inherits it).
+fn daemonView(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, shell: agents.Lookup) !DaemonView {
+    var path: []const u8 = shell.path_env;
+    var source: []const u8 = "this shell's PATH (no daemon is running; a rootless daemon uses the PATH it was started with)";
+    var privileged = std.os.linux.geteuid() == 0;
+    if (privileged) {
+        path = systemd_service_path;
+        source = "systemd's PATH for the service (no daemon is running)";
+    }
+    var v: DaemonView = .{ .claude_configured = shell.claude_path, .codex_configured = shell.codex_path, .source = source };
+    const socks = client.socketCandidates(arena, env) catch &.{};
+    for (socks) |sock| {
+        const peer = client.daemonPeer(sock) catch |e| switch (e) {
+            error.NoDaemon => continue,
+            error.AccessDenied => {
+                v.unknown = try std.fmt.allocPrint(arena, "a daemon listens on {s} but this user may not connect to it; run doctor as the daemon's user (root for a system install)", .{sock});
+                break;
+            },
+            error.UntrustedDaemon => continue,
+        };
+        privileged = peer.uid == 0;
+        // procfs stats as size 0: read to EOF (readProc), never by size.
+        const env_path = try std.fmt.allocPrintSentinel(arena, "/proc/{d}/environ", .{peer.pid}, 0);
+        const env_buf = try arena.alloc(u8, 256 * 1024);
+        const environ = platform.sys.readProc(env_path, env_buf) catch |e| {
+            v.unknown = try std.fmt.allocPrint(arena, "can't read the environment of the running daemon (pid {d}, {s}: {s}); run doctor as root or as the daemon's user", .{ peer.pid, env_path, @errorName(e) });
+            break;
+        };
+        const found = environPath(environ);
+        path = found orelse agents.daemon_default_path;
+        v.source = if (found != null)
+            try std.fmt.allocPrint(arena, "the running daemon's PATH (pid {d})", .{peer.pid})
+        else if (environ.len == 0)
+            try std.fmt.allocPrint(arena, "the built-in PATH {s} (the running daemon, pid {d}, has an empty environment)", .{ agents.daemon_default_path, peer.pid })
+        else
+            try std.fmt.allocPrint(arena, "the built-in PATH {s} (the running daemon, pid {d}, has no PATH in its environment)", .{ agents.daemon_default_path, peer.pid });
+        break;
+    }
+    // A configured path does not depend on PATH: resolve it even when the
+    // daemon's environment is unknown.
+    if (v.unknown == null or shell.claude_path.len > 0) v.claude = try agents.resolveDaemonCli(arena, io, false, shell.claude_path, path, privileged);
+    if (v.unknown == null or shell.codex_path.len > 0) v.codex = try agents.resolveDaemonCli(arena, io, true, shell.codex_path, path, privileged);
+    return v;
+}
+
+/// PATH from a NUL-separated /proc/<pid>/environ (the last one wins, as
+/// getenv's first match is not guaranteed); null when there is none.
+pub fn environPath(environ: []const u8) ?[]const u8 {
+    var path: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, environ, 0);
+    while (it.next()) |kv| if (std.mem.startsWith(u8, kv, "PATH=")) {
+        path = kv[5..];
+    };
+    return path;
+}
+
+test "environPath: PATH from an environ block, null when absent or empty" {
+    try std.testing.expectEqualStrings("/a:/b", environPath("HOME=/root\x00PATH=/a:/b\x00X=1\x00").?);
+    try std.testing.expect(environPath("") == null);
+    try std.testing.expect(environPath("HOME=/\x00") == null);
+}
+
+/// Replace the claude/codex lines (found from this shell) with what the
+/// daemon will run; a CLI only this shell finds is a warning with the
+/// `[agents]` line that fixes it.
+pub fn daemonCliChecks(arena: std.mem.Allocator, checks: []const Check, shell: agents.Host, v: DaemonView) ![]const Check {
+    const f = std.fmt.allocPrint;
+    var l: std.ArrayList(Check) = .empty;
+    for (checks) |c| {
+        const is_claude = std.mem.eql(u8, c.name, "claude");
+        if (!is_claude and !std.mem.eql(u8, c.name, "codex")) {
+            try l.append(arena, c);
+            continue;
+        }
+        const d = if (is_claude) v.claude else v.codex;
+        const s = if (is_claude) shell.claude else shell.codex;
+        const conf = if (is_claude) v.claude_configured else v.codex_configured;
+        const name = c.name;
+        if (d == .ok) {
+            const t = d.ok;
+            try l.append(arena, .{ .name = name, .status = .ok, .detail = if (conf.len > 0)
+                try f(arena, "{s} ({s}), set by agents.{s}", .{ t.version orelse "version unknown", t.real, name })
+            else
+                try f(arena, "{s} ({s}), as the daemon finds it on {s}", .{ t.version orelse "version unknown", t.real, v.source }) });
+        } else if (d == .wrapper) {
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "the daemon finds a wrapper script for {s}, not its native binary; turns with this agent fail", .{name}), .hint = try f(arena, "set agents.{s} = \"/path/to/native/{s}\" in pelican.toml", .{ name, name }) });
+        } else if (conf.len > 0) {
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "agents.{s} = \"{s}\" is not an executable file the daemon can use (as root: owned by root); turns with this agent fail", .{ name, conf }), .hint = try f(arena, "point agents.{s} in pelican.toml at the installed binary", .{name}) });
+        } else if (v.unknown) |why| {
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "unknown whether the daemon finds it: {s}", .{why}), .hint = try f(arena, "or set agents.{s} in pelican.toml to pin the binary", .{name}) });
+        } else if (s) |t| {
+            // claude: the stable link (not the versioned file an update
+            // replaces); codex: the native binary behind the npm wrapper.
+            const pin = if (is_claude) t.path else t.real;
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "found at {s} from this shell, but the daemon will not find it on {s}; turns with this agent fail", .{ t.path, v.source }), .hint = try f(arena, "set agents.{s} = \"{s}\" in pelican.toml, then restart the daemon", .{ name, pin }) });
+        } else try l.append(arena, c);
+    }
+    return l.items;
+}
+
+/// The data dir a daemon would use and, when it would refuse to start, why
+/// (the daemon's checks: an absolute path; runtime.data_dir never hides
+/// instances still under the old dir).
+pub const DataDirVerdict = struct { dir: []const u8, problem: ?Check = null };
+
+pub fn dataDirVerdict(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, flag: ?[]const u8, default_dir: []const u8) DataDirVerdict {
+    const f = std.fmt.allocPrint;
+    const env_dir: ?[]const u8 = if (env.get("PELICAN_DATA_DIR")) |d| (if (d.len > 0) d else null) else null;
+    const current = flag orelse env_dir orelse default_dir;
+    if (!std.fs.path.isAbsolute(current))
+        return .{ .dir = current, .problem = .{ .name = "data dir (config)", .status = .fail, .detail = f(arena, "{s} must be an absolute path", .{current}) catch "data dir must be an absolute path", .hint = if (flag != null) "pass --data-dir an absolute path" else "set PELICAN_DATA_DIR to an absolute path" } };
+    const cfg_dir = config.configDataDir(arena, io, env);
+    return switch (config.pickDataDir(io, current, flag == null and env_dir == null, cfg_dir)) {
+        .keep => .{ .dir = current },
+        .use => |d| .{ .dir = d },
+        .relative => .{ .dir = current, .problem = .{ .name = "data dir (config)", .status = .fail, .detail = f(arena, "runtime.data_dir = \"{s}\" must be an absolute path; the daemon refuses to start", .{cfg_dir}) catch "runtime.data_dir must be absolute", .hint = "set runtime.data_dir to an absolute path, or remove it" } },
+        .stranded => .{ .dir = current, .problem = .{ .name = "data dir (config)", .status = .fail, .detail = f(arena, "runtime.data_dir = {s}, but instances exist under the old data dir {s}/instances; the daemon refuses to start (it would not see them)", .{ cfg_dir, current }) catch "instances stranded under the old data dir", .hint = f(arena, "stop the daemon and move {s}/* to {s}/, or remove runtime.data_dir", .{ current, cfg_dir }) catch null } },
+    };
+}
+
+test "jf2-root2: doctor's data dir verdict follows the daemon (flag > env > config; relative and stranded refused)" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const root = try std.fmt.allocPrint(a, "/tmp/pelican-jf2r2-doctor-{d}", .{std.os.linux.getpid()});
+    defer cwd.deleteTree(io, root) catch {};
+    const etc = try std.fs.path.join(a, &.{ root, "etc" });
+    const old = try std.fs.path.join(a, &.{ root, "old" });
+    const new = try std.fs.path.join(a, &.{ root, "new" });
+    try cwd.createDirPath(io, etc);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PELICAN_CONFIG_DIR", etc);
+    const cfgp = try std.fs.path.join(a, &.{ etc, "pelican.toml" });
+    try cwd.writeFile(io, .{ .sub_path = cfgp, .data = try std.fmt.allocPrint(a, "[runtime]\ndata_dir = \"{s}\"\n", .{new}) });
+    var v = dataDirVerdict(a, io, &env, null, old);
+    try testing.expectEqualStrings(new, v.dir);
+    try testing.expect(v.problem == null);
+    // An instance under the old dir: refused, as the daemon does.
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ old, "instances", "web" }));
+    v = dataDirVerdict(a, io, &env, null, old);
+    try testing.expect(v.problem != null and v.problem.?.status == .fail);
+    try testing.expect(std.mem.indexOf(u8, v.problem.?.detail, "old data dir") != null);
+    // --data-dir wins over the config (no stranded question then).
+    v = dataDirVerdict(a, io, &env, old, "/var/lib/pelican");
+    try testing.expectEqualStrings(old, v.dir);
+    try testing.expect(v.problem == null);
+    v = dataDirVerdict(a, io, &env, "rel/dir", old);
+    try testing.expect(v.problem != null);
+    // A relative runtime.data_dir is refused.
+    try cwd.writeFile(io, .{ .sub_path = cfgp, .data = "[runtime]\ndata_dir = \"rel\"\n" });
+    v = dataDirVerdict(a, io, &env, null, new);
+    try testing.expect(v.problem != null and std.mem.indexOf(u8, v.problem.?.detail, "absolute") != null);
+}
+
+/// jf2-agentpath: an `agent` image built before it carried bash.
+fn agentImageCheck(arena: std.mem.Allocator, ctx: *Ctx, checks: []const Check, dd: []const u8) ![]const Check {
+    const why = images.agentImageProblem(arena, ctx.io, dd, "agent") orelse return checks;
+    return try std.mem.concat(arena, Check, &.{ checks, &.{.{ .name = "agent image (built)", .status = .warn, .detail = why }} });
+}
+
+/// security.network from the config file the daemon would read; null when
+/// it cannot be read (doctor still runs).
+fn configAgents(arena: std.mem.Allocator, ctx: *Ctx) ?config.Agents {
+    const path = config.resolvePath(arena, ctx.env, null) catch return null;
+    var d: config.Diag = .{};
+    const cfg = config.loadFile(arena, ctx.io, path, &d) catch return null;
+    return cfg.agents;
+}
+
+fn configNetwork(arena: std.mem.Allocator, ctx: *Ctx) ?config.Network {
+    const path = config.resolvePath(arena, ctx.env, null) catch return null;
+    var d: config.Diag = .{};
+    const cfg = config.loadFile(arena, ctx.io, path, &d) catch return null;
+    return cfg.security.network;
+}
+
+/// `checks` plus a warning when the config shares the host network.
+fn networkCheck(arena: std.mem.Allocator, checks: []const Check, net: ?config.Network) error{OutOfMemory}![]const Check {
+    if (net != .host) return checks;
+    const out = try arena.alloc(Check, checks.len + 1);
+    @memcpy(out[0..checks.len], checks);
+    out[checks.len] = .{
+        .name = "network",
+        .status = .warn,
+        .detail = "security.network = \"host\": instances share the host network namespace (host 127.0.0.1 services and abstract unix sockets are reachable)",
+        .hint = "set security.network = \"allow\" (egress proxy with egress_allow) or \"deny\"",
+    };
+    return out;
+}
+
+/// a2-creds: a ChatGPT login for codex (`agents.creds.codex_auth_json_file`)
+/// cannot go through the credential gateway; it is copied into every codex
+/// instance, which can read it. Warn when it is the codex credential.
+fn credsCheck(arena: std.mem.Allocator, checks: []const Check, ag: ?config.Agents) error{OutOfMemory}![]const Check {
+    const a = ag orelse return checks;
+    if (a.@"creds.codex_auth_json_file".len == 0 or a.@"creds.openai_api_key_file".len > 0) return checks;
+    const out = try arena.alloc(Check, checks.len + 1);
+    @memcpy(out[0..checks.len], checks);
+    out[checks.len] = .{
+        .name = "agent creds",
+        .status = .warn,
+        .detail = "agents.creds.codex_auth_json_file: the ChatGPT login is copied into every codex instance's agent home; the instance (and whoever drives it) can read it",
+        .hint = "use agents.creds.openai_api_key_file instead: API keys stay in the daemon behind the credential gateway",
+    };
+    return out;
+}
+
+/// The uid of the running daemon (its socket's peer), or null.
+fn daemonUid(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?u32 {
+    const socks = client.socketCandidates(arena, env) catch return null;
+    for (socks) |sock| {
+        const peer = client.daemonPeer(sock) catch continue;
+        return peer.uid;
+    }
+    return null;
+}
+
+/// Per agent: the `[agents.creds]` key file the daemon (uid `daemon_uid`)
+/// reads at each turn exists, is a regular file (not a symlink), is owned
+/// by the daemon user and is 0600-like; or no key is configured (turns
+/// fail up front). Nothing is read: only lstat'ed.
+pub fn keyFileChecks(arena: std.mem.Allocator, checks: []const Check, ag_opt: ?config.Agents, daemon_uid: u32) error{OutOfMemory}![]const Check {
+    const ag = ag_opt orelse return checks;
+    const f = std.fmt.allocPrint;
+    var l: std.ArrayList(Check) = .empty;
+    try l.appendSlice(arena, checks);
+    const Item = struct { agent: []const u8, keys: [2][]const u8, paths: [2][]const u8, base_url: []const u8 };
+    const items = [_]Item{
+        .{ .agent = "claude", .keys = .{ "claude_api_key_file", "claude_oauth_token_file" }, .paths = .{ ag.@"creds.claude_api_key_file", ag.@"creds.claude_oauth_token_file" }, .base_url = ag.claude_base_url },
+        .{ .agent = "codex", .keys = .{ "openai_api_key_file", "codex_auth_json_file" }, .paths = .{ ag.@"creds.openai_api_key_file", ag.@"creds.codex_auth_json_file" }, .base_url = ag.codex_base_url },
+    };
+    for (items) |it| {
+        const name = try f(arena, "{s} key", .{it.agent});
+        // The daemon reads the first one set (turn.readCreds).
+        const idx: ?usize = if (it.paths[0].len > 0) 0 else if (it.paths[1].len > 0) 1 else null;
+        const i = idx orelse {
+            if (it.base_url.len > 0) {
+                try l.append(arena, .{ .name = name, .status = .ok, .detail = try f(arena, "no key file; agents.{s}_base_url is set (the endpoint there must hold the key)", .{it.agent}) });
+            } else try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "no API key configured for {s}: its turns are refused", .{it.agent}), .hint = try f(arena, "set [agents.creds] {s} = \"/path/to/key\" (mode 0600, owned by the daemon user) in pelican.toml, then pelican config reload", .{it.keys[0]}) });
+            continue;
+        };
+        const key = it.keys[i];
+        const path = it.paths[i];
+        var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch {
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "agents.creds.{s}: path too long", .{key}) });
+            continue;
+        };
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        const rc = linux.statx(linux.AT.FDCWD, z, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true }, &st);
+        const e = linux.errno(rc);
+        if (e != .SUCCESS) {
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = if (e == .ACCES)
+                try f(arena, "agents.creds.{s} = \"{s}\": this user cannot check it ({s}); run doctor as the daemon's user", .{ key, path, @tagName(e) })
+            else
+                try f(arena, "agents.creds.{s} = \"{s}\": the daemon cannot read it ({s}); its turns fail", .{ key, path, @tagName(e) }), .hint = if (e == .NOENT) "create the file (one line: the key), mode 0600, owned by the daemon user" else null });
+            continue;
+        }
+        const mode: u32 = st.mode;
+        const why: ?[]const u8 = if (!linux.S.ISREG(mode))
+            "is not a regular file (a symlink is refused)"
+        else if (st.uid != daemon_uid)
+            try f(arena, "is owned by uid {d}, not the daemon user (uid {d})", .{ st.uid, daemon_uid })
+        else if (mode & 0o077 != 0)
+            try f(arena, "has mode {o}: group/other bits must be off (chmod 600)", .{mode & 0o777})
+        else if (mode & 0o400 == 0)
+            "is not readable by its owner (chmod 600)"
+        else
+            null;
+        // Another user sees only what its own permissions allow (a parent
+        // directory it cannot search hides the file from it, not from the
+        // daemon); say so.
+        const me = linux.geteuid();
+        const as = if (me != 0 and me != daemon_uid) try f(arena, " (checked as uid {d}: doctor sees only what this user can see; run it as root or the daemon's user)", .{me}) else "";
+        if (why) |w| {
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "agents.creds.{s} = \"{s}\" {s}; its turns fail{s}", .{ key, path, w, as }) });
+        } else try l.append(arena, .{ .name = name, .status = .ok, .detail = try f(arena, "agents.creds.{s} = \"{s}\" (readable by the daemon, uid {d}){s}", .{ key, path, daemon_uid, as }) });
+    }
+    return l.items;
+}
+
+test "keyFileChecks: none configured warns; a 0600 file of the daemon user is ok; 0644, missing or another owner warn" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const me = std.os.linux.geteuid();
+    const none = try keyFileChecks(a, &.{}, .{}, me);
+    try testing.expectEqual(@as(usize, 2), none.len);
+    try testing.expect(none[0].status == .warn and std.mem.indexOf(u8, none[0].detail, "no API key configured for claude") != null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "k", .data = "sk-x\n" });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const k = try std.fs.path.join(a, &.{ dir, "k" });
+    const kz = try a.dupeZ(u8, k);
+    _ = std.os.linux.chmod(kz, 0o600);
+    const ok = try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me);
+    try testing.expect(ok[0].status == .ok);
+    const other = (try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me + 1))[0].detail;
+    try testing.expect(std.mem.indexOf(u8, other, "not the daemon user") != null);
+    // Checked by someone else than root or the daemon user: said so.
+    if (me != 0) try testing.expect(std.mem.indexOf(u8, other, "doctor sees only what this user can see") != null);
+    _ = std.os.linux.chmod(kz, 0o644);
+    try testing.expect(std.mem.indexOf(u8, (try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me))[0].detail, "chmod 600") != null);
+    const gone = try keyFileChecks(a, &.{}, .{ .@"creds.openai_api_key_file" = "/nonexistent/pelican-key" }, me);
+    try testing.expect(gone[1].status == .warn and std.mem.indexOf(u8, gone[1].detail, "NOENT") != null);
+}
+
+test "credsCheck: warns only for a codex ChatGPT login without an API key" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const none = try credsCheck(ar.allocator(), &.{}, null);
+    try testing.expectEqual(@as(usize, 0), none.len);
+    const keyed = try credsCheck(ar.allocator(), &.{}, .{ .@"creds.codex_auth_json_file" = "/x", .@"creds.openai_api_key_file" = "/k" });
+    try testing.expectEqual(@as(usize, 0), keyed.len);
+    const warned = try credsCheck(ar.allocator(), &.{}, .{ .@"creds.codex_auth_json_file" = "/x" });
+    try testing.expectEqual(@as(usize, 1), warned.len);
+    try testing.expect(warned[0].status == .warn);
+}
+
+/// Append a "not live" (or "pending") warning per entry of a running
+/// daemon's `<run dir>/drift.json` (settings configured but not live; see
+/// daemon/reload.zig). No daemon or no file: `checks` unchanged.
+fn withDrift(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, checks: []const Check) ![]const Check {
+    const socks = client.socketCandidates(arena, env) catch return checks;
+    for (socks) |s| {
+        const dir = std.fs.path.dirname(s) orelse continue;
+        const path = try std.fs.path.join(arena, &.{ dir, "drift.json" });
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch continue;
+        return try driftChecks(arena, checks, text, path);
+    }
+    return checks;
+}
+
+fn driftChecks(arena: std.mem.Allocator, checks: []const Check, text: []const u8, path: []const u8) ![]const Check {
+    const Entry = struct { key: []const u8, kind: []const u8, reason: []const u8 };
+    const Doc = struct { items: []const Entry };
+    const doc = std.json.parseFromSliceLeaky(Doc, arena, text, .{ .ignore_unknown_fields = true }) catch
+        return try std.mem.concat(arena, Check, &.{ checks, &.{.{ .name = "config drift", .status = .warn, .detail = try std.fmt.allocPrint(arena, "{s} is not valid JSON", .{path}) }} });
+    var l: std.ArrayList(Check) = .empty;
+    try l.appendSlice(arena, checks);
+    for (doc.items) |it| try l.append(arena, .{
+        .name = if (std.mem.eql(u8, it.kind, "pending")) "pending" else if (std.mem.eql(u8, it.kind, "notice")) "instance" else "not live",
+        .status = .warn,
+        .detail = try std.fmt.allocPrint(arena, "{s}: {s}", .{ it.key, it.reason }),
+        .hint = "reported by the running daemon (pelican status lists the same)",
+    });
+    return l.items;
+}
+
+test "f-reload: doctor turns drift.json into not-live warnings" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const out = try driftChecks(a, &.{}, "{\"items\":[{\"key\":\"host.cpu\",\"kind\":\"failed\",\"reason\":\"not delegated\"},{\"key\":\"host.memory\",\"kind\":\"pending\",\"reason\":\"later\"}]}", "x");
+    try std.testing.expectEqual(@as(usize, 2), out.len);
+    try std.testing.expectEqualStrings("not live", out[0].name);
+    try std.testing.expectEqualStrings("host.cpu: not delegated", out[0].detail);
+    try std.testing.expectEqualStrings("pending", out[1].name);
+    try std.testing.expectEqual(@as(usize, 1), (try driftChecks(a, &.{}, "nope", "x")).len);
+}
+
 // ---------------------------------------------------------------- tests
+
+test "doctor warns when security.network = host" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const none = try networkCheck(a.allocator(), &.{}, .allow);
+    try testing.expectEqual(@as(usize, 0), none.len);
+    const w = try networkCheck(a.allocator(), &.{}, .host);
+    try testing.expectEqual(Status.warn, w[0].status);
+    try testing.expect(std.mem.indexOf(u8, w[0].detail, "host network namespace") != null);
+}
 
 const testing = std.testing;
 
@@ -339,6 +822,41 @@ test "report: rootless light host with hints" {
     defer parsed.deinit();
     try testing.expectEqualStrings("limits_only", parsed.value.object.get("rung").?.string);
     try testing.expectEqual(false, parsed.value.object.get("usable").?.bool);
+}
+
+test "report: agent image and agent CLI lines" {
+    var a = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a.deinit();
+    const ar = a.allocator();
+    var p: Probe = .{ .mode = .root, .uid = 0, .rung = .full, .busybox = "/usr/bin/busybox", .busybox_static = true, .reasons = &.{} };
+    p.agent = .{
+        .git = .{ .path = "/usr/bin/git", .real = "/usr/bin/git" },
+        .git_remote_http = .{ .path = "/usr/lib/git-core/git-remote-http", .real = "/usr/lib/git-core/git-remote-http" },
+        .certs = .{ .path = "/etc/ssl/certs/ca-certificates.crt", .real = "/etc/ssl/certs/ca-certificates.crt" },
+        .bash = .{ .path = "/usr/bin/bash", .real = "/usr/bin/bash" },
+        .claude = .{ .path = "/root/.local/bin/claude", .real = "/root/.local/share/claude/versions/2.1.332", .version = "2.1.332" },
+    };
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeText(&w, try buildReport(ar, p));
+    var out = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, out, "✓ agent image: can be built: git /usr/bin/git + https, certs /etc/ssl/certs/ca-certificates.crt, ssh absent, rg absent") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "✓ claude: 2.1.332 (/root/.local/share/claude/versions/2.1.332)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "! codex: not found") != null);
+
+    p.agent.?.git = null;
+    p.busybox_static = false;
+    w = .fixed(&buf);
+    try writeText(&w, try buildReport(ar, p));
+    out = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, out, "! agent image: cannot be built: missing git, static busybox") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "fix: sudo apt install git busybox-static") != null);
+
+    // Not probed (unit Probe): no agent lines at all.
+    p.agent = null;
+    w = .fixed(&buf);
+    try writeText(&w, try buildReport(ar, p));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "agent image") == null);
 }
 
 test "cmdDoctor: bad flag and real run" {
@@ -451,6 +969,16 @@ test "report: root run dir 0755/0750 is usable; a group/other write bit is not; 
         const r = try buildReport(ar, p);
         for (r.checks) |c| if (std.mem.eql(u8, c.name, "run dir")) try testing.expect(c.status == .ok);
     }
+    // jf2-root2: a run dir still to be made is announced with the mode the
+    // unit gives it (0750, socket group), not 0700; rootless says 0700.
+    for ([_]probe_mod.Mode{ .root, .rootless }) |md| {
+        var p = base;
+        p.mode = md;
+        p.run_dir_state = .creatable;
+        const r = try buildReport(ar, p);
+        for (r.checks) |c| if (std.mem.eql(u8, c.name, "run dir"))
+            try testing.expect(std.mem.indexOf(u8, c.detail, if (md == .root) "0750 group pelican by the systemd unit" else "(will be created 0700)") != null);
+    }
     for ([_]u32{ 0o775, 0o757, 0o1777 }) |m| {
         var p = base;
         p.run_dir_mode = m;
@@ -468,4 +996,42 @@ test "report: root run dir 0755/0750 is usable; a group/other write bit is not; 
     rl.uid = 1000;
     rl.run_dir_mode = 0o755;
     try testing.expect(!(try buildReport(ar, rl)).usable);
+}
+
+test "jf2-agentpath: claude/codex lines say what the daemon will run, not this shell" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const shell: agents.Host = .{
+        .claude = .{ .path = "/root/.local/bin/claude", .real = "/root/.local/share/claude/versions/2.1.332", .version = "2.1.332" },
+        .codex = .{ .path = "/usr/local/bin/codex", .real = "/usr/local/bin/codex" },
+    };
+    const checks = [_]Check{
+        .{ .name = "claude", .status = .ok, .detail = "shell" },
+        .{ .name = "codex", .status = .ok, .detail = "shell" },
+        .{ .name = "other", .status = .ok, .detail = "kept" },
+    };
+    // The daemon's PATH (systemd's) has codex but not ~/.local/bin/claude.
+    const v: DaemonView = .{ .codex = .{ .ok = shell.codex.? }, .source = "systemd's PATH for the service (no daemon is running)" };
+    const out = try daemonCliChecks(a, &checks, shell, v);
+    try testing.expectEqual(@as(usize, 3), out.len);
+    try testing.expectEqual(Status.warn, out[0].status);
+    try testing.expect(std.mem.indexOf(u8, out[0].detail, "found at /root/.local/bin/claude from this shell, but the daemon will not find it on systemd's PATH") != null);
+    try testing.expectEqualStrings("set agents.claude = \"/root/.local/bin/claude\" in pelican.toml, then restart the daemon", out[0].hint.?);
+    try testing.expectEqual(Status.ok, out[1].status);
+    try testing.expect(std.mem.indexOf(u8, out[1].detail, "as the daemon finds it on systemd's PATH") != null);
+    try testing.expectEqualStrings("kept", out[2].detail);
+    // Configured: that path only, named as such; a wrapper is its own case.
+    const vc: DaemonView = .{ .claude = .{ .ok = shell.claude.? }, .codex = .not_found, .claude_configured = "/root/.local/bin/claude", .codex_configured = "/nope", .source = "x" };
+    const oc = try daemonCliChecks(a, &checks, shell, vc);
+    try testing.expect(std.mem.indexOf(u8, oc[0].detail, "set by agents.claude") != null);
+    try testing.expectEqual(Status.warn, oc[1].status);
+    try testing.expect(std.mem.indexOf(u8, oc[1].detail, "agents.codex = \"/nope\" is not an executable file") != null);
+    const vw: DaemonView = .{ .claude = .wrapper, .source = "x" };
+    try testing.expect(std.mem.indexOf(u8, (try daemonCliChecks(a, &checks, shell, vw))[0].detail, "wrapper script") != null);
+    // A daemon whose environment cannot be read: say so, never "no daemon".
+    const vu: DaemonView = .{ .source = "x", .unknown = "can't read the environment of the running daemon (pid 7); run doctor as root" };
+    const ou = try daemonCliChecks(a, &checks, shell, vu);
+    try testing.expect(std.mem.indexOf(u8, ou[0].detail, "can't read the environment of the running daemon (pid 7)") != null);
+    try testing.expect(std.mem.indexOf(u8, ou[0].detail, "no daemon") == null);
 }

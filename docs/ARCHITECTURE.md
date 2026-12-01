@@ -67,9 +67,56 @@ compression = "lz4"
 lazy_restore = true
 
 [security]
-network = "deny"
+network = "deny"        # "deny", "allow" (egress proxy) or "host" (legacy, not isolated)
+egress_allow = []       # network = "allow": hosts the proxy may reach; [] = any public host
+egress_max_connections = 512   # proxied connections open at once, all instances
 privileged = false
 ```
+
+Storage (src/daemon/storage.zig, src/store/quota.zig): `instance.storage_max`
+and `instance.inodes_max` cover an instance's `workspace/` and `upper/`
+(+ `work/` under a project quota). The daemon probes the data filesystem at
+startup and never assumes: **hard** = ext4/XFS `prjquota` (root only; one
+project id per instance with PROJINHERIT, quotactl block + inode limits,
+usage read back from the kernel); **soft** = an incremental scan (one
+instance at a time, an entry budget per tick, openat per level, st_blocks,
+hard links once, no symlink follow, plus unlinked-but-open files from
+/proc/<pid>/fd), failing closed when it cannot finish; between scans a
+write watch (the server's fast_tick: cgroup io.stat wbytes + memory.stat
+file_dirty, 50 ms while writing) rescans an instance at once when it has
+written a quarter of its headroom, and an instance in an agent turn counts
+as running. Both mechanisms cover every instance-writable tree
+(storage.trees: upper, work, workspace, the agent home, light tmp); hard
+mode tags missing trees at admission and re-tags existing ones at each
+daemon start (never a multi-link regular file: another link may be a host
+file; it and pre-existing symlinks/fifos/devices are charged to the
+instance by the daemon instead, quota.Untagged). The write watch pass is
+bounded (counter reads only, a read budget with a rotating cursor, 256 scan
+entries per pass) and stops are requested and confirmed on later ticks
+(cgroup.freeze without waiting, turn SIGKILL checked on later ticks); only
+the no-cgroup eviction (rootless without delegation) still reaps the killed
+process in place (normally a few ms, at most 2 s). Over a limit the
+instance is frozen (cgroup.freeze, ownership recorded so only storage thaws
+it, across daemon restarts) or, with no cgroup, evicted, and exec / resume /
+launches / action execs / growing writes are refused (a running exec is
+killed and answered "instance frozen: storage limit exceeded" via the
+backend's exec_stop: every exec starts in its own child cgroup
+`<instance>/exec-<seq>` (CLONE_INTO_CGROUP; the instance's program stays in
+the instance group, no controller is enabled below it, so its limits still
+cover every exec), and the stop writes that child's cgroup.kill, which
+reaches every process the exec started, setsid or double fork included,
+with no pid involved. Without a cgroup (rootless, no delegation) the stop
+falls back to the exec's session inside its pid namespace, each pid pinned
+by a pidfd before it is checked and signalled; a process that called
+setsid() itself escapes that fallback. Empty exec groups are removed when
+the next exec starts) until a scan finds it
+under (`instance.storage_exceeded` / `instance.storage_ok`); RLIMIT_FSIZE
+= storage_max is a per-file backstop (root: soft = hard). `host.storage`
+admits spawn/resume against the measured total (reserve = current usage,
+not storage_max: storage is overcommitted like memory) and, at runtime,
+stops the instances that grew most past their reservation while the total
+is over (`host.storage_exceeded`). A reload applies new limits at once and
+fails loudly if a project quota change is refused.
 
 Byte sizes take units: `K`/`M`/`G`/`T` and `KiB`/`MiB`/`GiB`/`TiB` are binary
 (`"512M"` and `"1G"` are 512×1024² and 1024³ bytes); `KB`/`MB`/`GB`/`TB` are
@@ -78,12 +125,14 @@ decimal (`"512MB"` is 512×1000² bytes), as in cgroup `memory.max`.
 Settings can be edited while Sail runs. Existing workloads are reconciled safely, with no full restart:
 
 ```sh
-sail config set host.memory 6GiB
-sail config set host.cpu 3
-sail config set runtime.max_instances 1000
-sail config set instance.memory_max 4GiB
-sail config reload
+pelican config set host.memory=6GiB host.cpu=3 instance.memory_max=4GiB   # checks, writes, reloads
+pelican config reload                                                       # after a hand edit
 ```
+
+A reload says `config reloaded` only when every changed setting is live;
+otherwise it names each one that is not (a cgroup controller not delegated,
+or a setting read only at startup) and exits non-zero. INSTALL.md lists what
+each setting does on reload.
 
 ## 3. Global elastic memory governor
 
@@ -102,6 +151,175 @@ Host
 ```
 
 The governor splits memory using pressure signals (PSI), actual use and instance priority. cgroups v2 already provide adjustable memory limits, pressure-based throttling and hierarchical accounting. Sail puts its own policy on top.
+
+### Turn admission (card a2-admit, ADR 0001)
+
+Agent instances hold no process between turns, so their count is bound by
+turn rate, not memory. The governor admits turns: only K run at once.
+
+```
+K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [governor] max_live_turns
+```
+
+- `src/governor/admit.zig` (pure): `limit` (K and which bound binds), the
+  `Learner` (m_live, c_turn per agent kind, T_turn, from successful turns
+  only; each sample clamped to a band around the spike prior, then to /4..x4
+  of the estimate, folded in as an EWMA of log values (1/4), so one outlier
+  moves an estimate by at most 1.41x; an instance that gave some of the last
+  8 samples weighs less; T_turn is wall time minus the turn's CPU stall, so
+  contention cannot inflate K), the `Gate` (cpu.pressure and memory.pressure
+  **full** avg10 of the pelican cgroup, hysteresis down to 3/4 of each max;
+  unknown or malformed PSI counts as pressure; the memory reservation
+  `committed + what live turns may still grow into + reservation <= high
+  watermark`, and `outstanding + reservation <= headroom` (min of
+  `memory.max - committed` up the pelican cgroup's ancestors), which binds
+  the first turn too; `active_cap`: a turn that would make its instance a
+  resident (agent-only, no program, or evicted) waits while
+  `max_active_instances` residents exist, since the governor would
+  otherwise evict an idle resident for it; with no turn live one may start
+  whatever the PSI, and past the active cap only if the resident the
+  governor would evict for its slot has been idle 60 s or more
+  (`active_cap_recent`, a churn damper); `cpu_oversubscribed`: while the
+  pelican cgroup's cpu.pressure `some` avg10 is at or over 80% (resume
+  under 60%) and live turns are at or over K's learned CPU term `k_cpu`, no
+  new turn starts. Auto K never exceeds `k_cpu`, so the guard binds only an
+  explicit `max_live_turns` set over it; it is off with
+  `cpu_pressure_max = 0`), and the `Queue` (FIFO per instance,
+  round-robin across instance names, bounded; `heads` lists the candidates
+  in that order; a head refused for its kind or for `active_cap` is skipped
+  so the next instance's head may go).
+- PSI `full`, not `some` (card jf2-admit2; kernel
+  `Documentation/accounting/psi.rst`): `some` is the share of time at least
+  one task of the group waited, `full` the share during which all its
+  non-idle tasks stalled at once. On a shared VPS the pelican cgroup's
+  `some` is mostly the neighbours' load (the 200-agent density test held
+  live turns at 1 with 95 queued and had to run with the gate off). Memory
+  `full` is real thrashing. CPU `full` at the cgroup level (reported since
+  5.13; only the system-level value is undefined) is a starvation signal:
+  time when every runnable pelican task waited for a CPU, so more turns
+  would only queue. It is not "the pool is oversubscribed": while any one
+  pelican task runs, `full` stays 0, so a pool whose own turns occupy every
+  CPU can read `full` near 0 (8 busy threads on 4 CPUs of the busy test
+  host: some 56%, full 17%). Over-commit made by Pelican itself is bound by
+  K's CPU term and, for an explicit `max_live_turns`, by the `some`-based
+  oversubscription guard above. "pelican `some` minus host `some` (/proc/pressure/cpu)" was
+  rejected: the host figure includes Pelican's own waiting tasks, so
+  contention Pelican makes raises both and the difference stays near zero
+  (4 busy threads: pelican some 31%, host 52%). A cgroup cpu.pressure
+  without a `full` line (kernel < 5.13) falls back to `some`.
+- Committed memory (`cgroup.parse.committed`): `memory.current` less the
+  clean part of the file LRUs, `active_file + inactive_file - file_dirty -
+  file_writeback` floored at 0. Clean page cache is dropped before the
+  kernel OOM-kills anything under `memory.max`, so counting it refused
+  claude turns under load that would have fit. Dirty and writeback cache
+  cannot be dropped until written out (under a hard limit the writer
+  stalls first), and `slab_reclaimable` shrinks only at the shrinkers'
+  pace, so both stay counted, with shmem/tmpfs (swap-backed, on the anon
+  LRU), kernel stacks, page tables and anything else `memory.current`
+  charges; a key missing from memory.stat is not subtracted (fail safe).
+  Turn admission (headroom, watermark, the runtime's share, each live
+  turn's use of its reservation) and the governor's accounting (each
+  instance's `memory_committed`, the base/parent readings that credit
+  evictions) use the same definition. Two things use raw `memory.current`
+  instead: the elastic split, which compares it with `memory.high` as the
+  kernel does, and the staged parent `memory.max` shrink, which lands only
+  once a fresh raw parent sample (`Snapshot.parent_memory_raw`) is under
+  the target, so the kernel is never asked to reclaim to a limit it cannot
+  reach. A victim's `freed` bytes are a projection (logged as "expected to
+  free ~X MiB"); nothing is admitted on them until a fresh parent reading
+  shows the memory gone.
+- `src/daemon/admission.zig` measures: the pelican cgroup's PSI,
+  committed memory and `cpu.max`; each turn's cgroup `cpu.stat usage_usec`,
+  `cpu.pressure` full total and `memory.peak` (above its value at the start;
+  else the sampled max of `memory.current`) at start and end.
+  `turn.zig` reports each turn's start and end.
+- The server owns the queue (connections, prompts): a `turn` is checked,
+  queued with its instance's identity (`created_ms`, owner), and started
+  when the backend reports a slot (`turn_slots`). Dispatch runs in the loop
+  after reads and EOFs (on arrival, when a turn ends, every tick), never
+  inline in a request. Each entry is re-checked first (`turn_check`):
+  destroyed, replaced, re-owned, hibernated or storage-stopped instances and
+  entries past `queue_timeout` (read live) are dropped with an error, never
+  run. When the first head is refused only for its kind's memory, the next
+  heads (up to 16) are tried. Disconnect cancels unless `--detach`; a
+  connection with a queued turn is not idle.
+- In the elastic memory governor an instance with a live turn is `running`:
+  evicted after idle and awaiting ones, never preempted while preemption is
+  off.
+- The reservation is a floor, never a ceiling (card jf2-mem; the chaos
+  judge saw 24 turns whose tool touched 120 MiB sit at memory.high = their
+  reservation, 19 timing out at 300 s; fix round r181). Six parts:
+  1. Live turns are demanding: before any fair share or `lend_reserve`, the
+     elastic split (`root.zig` step 6a) shares the room over the live
+     turns' floors (`Instance.live_since_ms`) in proportion to each one's
+     unmet need, `current + max(current/4, 64 MiB)` up to its max, less its
+     floor: every live turn gets its floor plus a fair slice (oldest-first
+     starved the newest turns at their floors). With room the fair share
+     then takes them to memory_max; idle residents keep only their minimum.
+  2. Live-turn invariant (step 6b), every plan: Σ live turns' memory.high
+     + Σ other residents' max(memory_min, usage) + overhead ≤ parent
+     memory.max − lend_reserve. The overhead is measured: the raw parent
+     charge minus the resident instances' raw charge (the daemon, helpers,
+     cache reparented from evicted instances). Live highs that do not fit
+     are cut, the ones hysteresis retained above their split value first
+     (even inside their cooldown: hysteresis may not spend the cushion),
+     then proportionally toward their floors; floors are never cut, what
+     they alone exceed is `Plan.live_short`. A failed raw parent read keeps
+     the last measured overhead and lands no parent shrink that tick; the
+     daemon re-reads the raw charge after writing child limits and lowers
+     the parent memory.max only if it already fits. In overcommit mode an
+     instance's memory.max may sit above its memory.high (up to the room
+     the other residents' minimums leave): the invariant binds the highs
+     only, so the residual risk is an instance running past its high
+     (memory.high throttles, it does not cap) while the others hold theirs;
+     if the parent then reaches its memory.max the kernel OOM-kills one
+     whole instance (oom.group), which the governor accounts. Strict mode
+     has no such residual (Σ memory.max ≤ pool − parent_reserve).
+  3. Growth (`admission.sample`, every tick): the turn's need is the
+     sampled max of its committed memory; past its reservation the
+     reservation grows in place to that peak plus 1/8
+     (`admit.grownReserve`, at most memory_max), which raises the
+     outstanding growth admission counts, so new turns hold. The governor
+     floor stays the admitted reservation (6a/6b give the growth).
+  4. Learning: a successful turn folds its peak, CPU and wall into the
+     learner (`observe`); a turn that ends otherwise (failed, stalled,
+     timed out) teaches memory once, with its final peak
+     (`observeLive`, raise only): never one step per growth. Estimates
+     decay toward the priors with a 6 h half-life of wall time, at load
+     and before every update. The learner is saved to
+     `<data_dir>/admission.json` (tmp + fsync + rename, at most every 5 s
+     and at stop) and loaded at start: opened O_NONBLOCK | O_NOFOLLOW
+     beneath the data dir, read only when it is a regular file owned by
+     the daemon's user and not group/other-writable, its values clamped to
+     the band `observe` allows and its counters to 2^40; a bad file is
+     ignored.
+  5. Priors are measured: memory.peak of a real CLI turn (mock LLM, one
+     tool call) on the agent image, claude 120-121 MiB and codex 29-34 MiB,
+     plus 40 MiB for tools: 160 / 72 MiB. Priors are still guesses about
+     the workload: while a kind has fewer than `cold_turns` (4) finished
+     turns its turns reserve the instance's memory_max
+     (`Learner.reserveFor`; an explicit turn_memory_estimate is trusted).
+     Any reservation, cold or learned, is then held to what zero live
+     turns would leave (`admit.zeroLiveRoom`: the floor pool less the
+     non-turn residents' floors, and the parent headroom plus what live
+     turns commit, less lend_reserve), never below the prior
+     (`admit.clampReserve`): with memory_max = host.memory a cold kind
+     could otherwise never start its first turn, nor produce the samples
+     that warm it.
+  6. Stall detection (`admit.Stall`): a turn counts as stalling while the
+     POOL blocks its growth (its memory.high under both its memory_max and
+     its applied memory.max), its user CPU is under 10% of one CPU (reclaim burns system time; that is no progress), and it
+     presses on memory.high (`memory.events high` rose since the last
+     tick, or memory.pressure full avg10 ≥ 40%). A turn waiting on the
+     model uses little CPU too but presses on nothing. 20 s publishes
+     `<instance>.turn.stalled`; at 120 s the turn's tree is killed and it
+     fails with `turn stalled: out of memory headroom (pool X MiB,
+     instance ...)`, but only once no idle resident could be evicted and
+     no older live turn holds room over its usage (the split hands that
+     over first).
+  Order under pool pressure: grow live turns → evict/park idle residents
+  (the pressure step) → hold new turns (admission) → fail a stalled turn. `src/governor/sim.zig` `TurnWorld` replays 1,500 agents on the spike
+  box (2 CPUs, 1.5 GiB): CPU binds near K = 10, no thrash, bounded waits.
 
 ### Governor limit model
 
@@ -249,6 +467,76 @@ sail image extend minimal --with zig
 
 Instances share read-only toolchain layers. Each one keeps its own writable workspace.
 
+### The `agent` base image (v0.2)
+
+`pelican image create agent` (alias `pelican image build --base agent`) builds the
+rootfs that Claude Code and Codex turns run on. It is a single copied layer,
+built from the host's own binaries: no downloads, no package manager.
+
+| Part | Source | How |
+|---|---|---|
+| shell + coreutils | static busybox (`busybox-static`) | copy + applet links, as `minimal` |
+| git, `git-remote-http(s)` | host git (`/usr/lib/git-core`) | copy + ELF closure (PT_INTERP + DT_NEEDED, from `elf.zig`) |
+| ssh, rg | host, when present | copy + ELF closure; skipped with a warning if absent |
+| CA certificates | `/etc/ssl/certs/ca-certificates.crt` | copy (one bundle file; its realpath must be under `/etc/ssl`, `/usr/share/ca-certificates` or `/etc/pki`, and it must be PEM certificates with no `PRIVATE KEY`) |
+| C.UTF-8 locale, git templates | `/usr/lib/locale/C.utf8`, `/usr/share/git-core/templates` | copy |
+| glibc compat libs (libm, libdl, librt, libpthread, libgcc_s, libstdc++) and claude's own closure | host lib dirs | copy, so a bound claude (a glibc Bun build) runs |
+| `/etc/passwd`, `/etc/group` | generated | root (the instance user, uid 0 in its user namespace) with HOME `/workspace` |
+| `/etc/gitconfig` | generated | identity `Pelican Agent <agent@pelican.invalid>`, `safe.directory` = `/workspace`, `/workspace/*` and `/home/agent` (never `*`), `init.defaultBranch=main`, CA bundle |
+| `/etc/profile`, `/etc/environment` | generated | `LANG=LC_ALL=C.UTF-8`, `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS` |
+| `/opt/pelican/agents/{claude,codex}` | empty dirs | mountpoints for the agent CLIs |
+
+On Ubuntu 24.04 the layer is about 36 MiB on disk. A hard cap of 128 MiB is
+charged while files are copied, so a build that would pass it aborts mid-copy
+and publishes nothing. Copies rather than binds keep
+the image independent of host upgrades. They also mean the full rung needs no
+image binds just to run git.
+
+The claude and codex binaries are not in the image. Turns bind them read-only:
+the claude release dir (`~/.local/share/claude/versions`, exec
+`/opt/pelican/agents/claude/<version>`) and the codex vendor dir (the static musl
+build behind the npm wrapper, exec `/opt/pelican/agents/codex/bin/codex`). The
+same binds can be baked into a derived image with
+`pelican image extend agent --with bind:/host/dir:/opt/pelican/agents/claude`.
+`bind:` sources are resolved to their realpath at build time and, as root, must
+sit on a root-owned, not group/other-writable chain (checked again at every
+launch). A source is refused when it is `/`, `/root`, `/home` or a whole
+`/home/<user>`; when it is, lies under, or contains `/proc`, `/sys`, `/dev`,
+`/run`, `/var/run`, `/etc/ssh`, `/etc/sudoers.d`, pelican's config, data or
+run dir, or the password files (`/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`);
+when a component of its path is a credential dir (`.ssh`, `.gnupg`, `.aws`,
+`.kube`, `.docker`, `.config`, `.claude`, `.codex`); or when anything under
+it is a unix socket, fifo or device node. The socket walk never follows
+links and is bounded (200,000 entries, 32 levels; a bigger tree is refused).
+It runs at build time only. The path rules are checked again at every launch.
+Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime` are
+refused. The full rung mounts every read-only bind (image dirs, the agent CLI dir)
+recursively (`MS_BIND|MS_REC`, so a host submount such as the one systemd's
+`ProtectKernelModules=yes` puts on `/usr/lib/modules` comes along instead of
+making the bind EINVAL) and then sets read-only, nosuid and nodev on the
+whole bound tree with `mount_setattr(AT_RECURSIVE)`, which only adds flags,
+so flags the kernel locks on a copied mount stay (isolation
+`Rootfs.binds`). The kernel locks those submounts in the instance's user
+namespace (they cannot be unmounted there), so before the launch forks the
+daemon reads its `/proc/self/mountinfo` and vets every mount below each
+bind source (`isolation/submounts.zig`): proc, sysfs, devtmpfs, devpts,
+mqueue, cgroup/cgroup2, securityfs, debugfs, tracefs, bpf, configfs,
+fusectl, efivarfs, pstore, binfmt_misc, hugetlbfs, autofs and nsfs refuse
+the launch, naming the mount, and a tmpfs or ramfs is walked (bounded) for
+a socket, fifo or device node. Writable binds (the agent home, the
+workspace) are never recursive, and any mount below their source refuses
+the launch. A custom `bind:` source is also rescanned for sockets, fifos
+and devices at every launch, mounts below it included. A bind whose source cannot be opened or mounted
+fails the launch; the instance never starts without it.
+
+Discovery of git, certs, claude and codex (with versions read from the
+install layout, never by running them) lives in `platform/agents.zig`.
+`pelican doctor` and the image builder both use it. Configured `[agents]
+claude`/`codex` paths win. Otherwise PATH is searched, plus `~/.local/bin`
+when not root. As root, only files owned by root (or by `SUDO_UID`) count.
+Codex's `package.json` is opened `O_NOFOLLOW|O_NONBLOCK`, must be a regular
+file and is read up to 256 KiB.
+
 ## 8. Performance-first design
 
 One second is the most a normal startup may take. It is a ceiling, not the average to aim for.
@@ -279,6 +567,8 @@ Benchmarks must report these separately: raw sandbox start vs full agent start, 
 | Evict | Durable agent session, events, workspace | All instance process RAM |
 
 When an agent is waiting on an external event and doesn't need its native processes kept, eviction is the default, because it packs the most agents onto a host. Full process hibernation comes later, since it is much harder than resuming a session.
+
+For Claude Code and Codex agents, eviction takes the form of per-turn exec: no process between turns, the CLI's own session resume on the next turn, and admission limited by CPU as well as RAM. Suspend is `cgroup.freeze` for short holds. The measurements and the reasoning are in [ADR 0001: agent density](adr/0001-agent-density.md).
 
 ## 10. Repository layout (target)
 
@@ -312,10 +602,344 @@ One project, one Zig codebase, one distributed binary that can launch its own wo
 - **Isolated:** each instance has its own filesystem, memory, processes and permissions.
 - **Standalone:** no Docker, KVM, Firecracker, Redis or Kubernetes required.
 
-**Network on the light rung:** with `security.network = "deny"` the instance gets its own net namespace (loopback only) and, on Landlock ABI 4+, TCP bind and connect are denied as well. With `"allow"` it shares the host net namespace and Landlock leaves TCP alone, so agents reach LLM APIs and can bind dev servers; this includes services listening on the host's 127.0.0.1.
+**Network on the full rung:** every instance has its own net namespace (loopback up), except with the legacy `security.network = "host"`. With `"allow"` the daemon (src/egress) runs a per-instance proxy. Its listener is made in the launch's pre-start step, after the child's namespaces exist and before the program is released: a forked helper setns()es into the child's net namespace (and, when not root, its user namespace first), brings loopback up, binds `127.0.0.1:3128` and passes the listening socket back over SCM_RIGHTS, so the daemon's own threads never change namespace and the program can never run without (or ahead of) its proxy. One acceptor thread per instance and one thread per connection (at most 64 per instance and `security.egress_max_connections` per daemon, default 512; past either: 503; EMFILE/ENFILE on accept backs off 100 ms) parse an HTTP `CONNECT` head (8 KiB, 100 lines, 10 s deadline; absolute-URI `http://` is refused with 405, as forwarding it would need Host rewriting and per-request framing), check the host against `security.egress_allow`, resolve it with a small built-in resolver (/etc/hosts, then A + AAAA over UDP to the resolv.conf servers with random query ids, 5 s total, at most 16 addresses kept, no search domains, no TCP fallback; an answer counts only if it echoes exactly our question (name, type, class IN), and only records of the asked type whose owner is the name or a CNAME target reached from it count; names are decoded with 63-byte labels, 255 bytes total, compared as wire labels (a label containing '.' never matches two labels), and compression pointers that go backward and land on the start of a label already read; the resolver files are read with blocking reads outside the cancellable wait, and a partial last line of a hosts file over 64 KiB is dropped), drop special addresses (loopback, link-local/metadata, RFC 1918, CGNAT, ULA, multicast, and the host's own interface addresses from a netlink RTM_GETADDR dump cached 5 s for hits, while a "not a host address" answer always comes from a dump made for that check (a miss on the cache re-dumps); an interrupted dump (NLM_F_DUMP_INTR) or any lookup failure counts as a host address) unless an exact entry names the host, connect, and relay with a per-direction token bucket (`host.network_bandwidth`, also charged for tunnel bytes sent with the head; counted in bits, so a rate is never rounded above its cap, with the elapsed time clamped and multiplied in 128 bits (no overflow after a long idle); a rate under 8 bit/s moves one byte every 8/rate seconds). Every wait (head read, DNS, connect, write, relay, rate limit) polls one eventfd and has a deadline, so hibernate, destroy and exit stop the proxy, join its threads and close its fds in bounded time before the instance is untracked. The instance env gets `HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) and `NO_PROXY`. Re-adopt after a daemon crash checks each instance's net namespace (full and light) against the config, by namespace identity (nsfs device + inode) over its complete cgroup.procs list: one process in the host namespace while `network` is not `"host"`, or processes split across namespaces, and the instance is refused (killed; resume starts it isolated). With `"allow"` the proxy is started again in exactly the verified namespace: the daemon pins a process with a pidfd, opens its `ns/net` once, checks the process is still alive and the fd's identity is the validated one (a reused pid cannot redirect the listener), takes the owning user namespace from that fd (NS_GET_USERNS), and the helper re-checks the identity on the fd it joins and after setns. If that or the proxy start fails, the instance is refused too, never adopted without its proxy. A rootless daemon restarted after a crash cannot rejoin its delegated cgroup (controllers enabled, children: EBUSY); started in the tree's own leaf `<delegated>/pelican/runtime`, it treats `<delegated>` as its delegated cgroup and re-adopts the tree, but only if the tree's deployment marker (`user.pelican.deployment` on `<delegated>/pelican`, the data dir, recorded when the tree is made) names this daemon's data dir; otherwise it refuses before moving or adopting anything, so a second deployment under the same uid cannot take over the first one's tree. The adopt scan pins each cgroup member (pidfd, membership checked on the pidfd, `ns/net` opened, still alive), skips members that exit, and binds the proxy through that pinned namespace fd. A light `deny` launch that got no net namespace (the host refused it; seccomp's no-sockets fallback) is recorded in its launch record before it runs, and re-adopt accepts its host namespace; `allow` never accepts it. An exec into a light `allow` instance without a pid namespace is refused (it could not join the instance's net namespace).
+
+**Network on the light rung:** the instance always gets its own net namespace (inside its unmapped user namespace), except with the legacy `"host"`, which carries the same warning as on full. With `security.network = "deny"` its loopback stays down and, on Landlock ABI 4+, TCP bind and connect are denied as well. With `"allow"` (isolation `Spec.net_proxy`) Landlock leaves TCP alone, seccomp keeps inet/inet6 (unix and vsock denied), and the daemon runs the same egress proxy as on full: the rootless daemon owns the instance's user namespace, so the pre-start helper can setns() into it and then into the net namespace, bring loopback up (the instance itself holds no capabilities there on AppArmor-restricted hosts) and bind `127.0.0.1:3128`. A refused net namespace fails the launch with a message naming `network = "host"` and root mode; there is no fallback to the host network. Re-adopt restores the proxy as on full. An exec into a light instance without a pid namespace (fallback hosts only) gets a fresh net namespace without the proxy, so it has no network rather than the host's.
 
 **Unix sockets:** every rung that installs seccomp (full and light, whatever the network policy) fails `socket(AF_UNIX)` with EPERM; `socketpair(AF_UNIX)` stream/seqpacket still works because it is connected at birth and names no address. Why: Landlock ABI 4 limits file opens but does not mediate `connect()` on a pathname unix socket, and the light rung has no mount namespace, so an instance could otherwise reach the operator's systemd user bus (`/run/user/<uid>/bus`) and run commands outside the sandbox via `StartTransientUnit`; any instance in the host network namespace would also reach host abstract sockets. An AF_UNIX socket passed as stdio is refused (SCM_RIGHTS could hand in a host socket) and every other inherited fd is closed at exec. The only opt-in is the isolation `Spec.allow_unix` flag, off by default and not exposed in config. `limits_only` installs no seccomp and is not a boundary.
 
 **Cross-process access:** the same seccomp rungs deny `ptrace`, `pidfd_getfd`, `process_vm_readv` and `process_vm_writev` with EPERM, even between processes of one instance (the light rung has no pid namespace guarantee against the operator's other same-uid processes), so debuggers and tracers such as gdb and strace do not work inside instances in alpha.
 
+**Instance identity (full rung, root daemon):** each instance gets its own host uid/gid from a reserved range (`security.uid_range = "<start>:<count>"`, else the `pelican` entry of `/etc/subuid` and `/etc/subgid`; gid = the same slot of the gid range). That uid is the target of its `uid_map`/`gid_map` (`0 <uid> 1`) and the owner of its user namespace; no account, group or other user's subordinate range may overlap the range (the daemon refuses full launches otherwise), and light and limits_only never run as a pool id (light runs as `security.sandbox_user`, which must lie outside it). Why the owner matters: the owner holds every capability in the namespace (`setns`, `ptrace`, signals), and the kernel charges the namespace's ucounts (inotify instances and watches, nested user namespaces, mqueue bytes) up the chain to it. Created by the root daemon as before, every instance was charged to host root; owned by one shared sandbox uid, any process running as that uid could enter every instance. The slot is chosen at spawn (first slot no launch record holds; the last slot is reserved for the startup probe), written into the launch record before the program runs, reused by re-adopt, `write` (fchown), hibernate/resume, and freed on destroy; the free set is rebuilt from the records at startup, so a crash never hands out a held id. Mechanism: only the launching thread's effective ids switch for the `clone3` (per-thread credentials; `SECBIT_NO_SETUID_FIXUP` keeps its caps for `CLONE_INTO_CGROUP`; real, saved and filesystem ids stay the daemon's own (uid 0; gid 0 or the unit's `Group=`), so the child re-checks its host paths as before), then the thread is root again with its own egid, its dumpability (a value of 2, which systemd's `User=root` gives under `fs.suid_dumpable=2`, is left as the id change set it: `PR_SET_DUMPABLE` cannot write 2) and its parent-death signal restored, and writes the maps. The switch needs `CAP_SETPCAP`, `CAP_SETUID`, `CAP_SETGID` and unfiltered set*id syscalls; the daemon tries it once at start and refuses to start, naming what is missing, when it fails (a unit with `CapabilityBoundingSet=` or `SystemCallFilter=~@setuid`). Each instance's own namespace also caps nested user namespaces at 64 (`/proc/sys/user/max_user_namespaces`, written as root in the namespace before the caps are dropped): its agents' bubblewrap sandboxes fit, and since the instance's uid is its own, the per-user limits above it (`user.max_user_namespaces`, `fs.inotify.*` on the host) are a budget no other instance shares. Without a range the daemon falls back to the shared `security.sandbox_user` with a startup warning; instances whose launch record names that shared uid (spawned before the range was set) keep it until destroyed and spawned again.
+
 **Isolation limit:** without hardware virtualization or a separate userspace kernel, the first version shares the host Linux kernel. It must never be advertised as microVM-grade or hardware isolation.
+
+## 12. Agents: Claude Code and Codex, one process per turn
+
+`src/agents` (pure: spawns nothing, stores nothing) turns one agent turn into
+what the daemon must run, and parses what the CLI prints. Each turn is one
+headless process that exits when the turn ends; the CLI's own session file
+(under the agent's home) carries the conversation, so an idle agent costs no
+process and no RAM (spike-wave: 518/518 turns green, CPU per turn is the
+binding cost). The daemon wiring (card a2-turn) is `src/daemon/turn.zig`,
+described at the end of this section.
+
+| Call | Returns |
+| --- | --- |
+| `plan(a, spec, paths, creds)` | `{ argv, env, files }` below, in one call |
+| `argv(a, spec, paths)` | argv for one turn; `argv[0] = paths.bin` |
+| `env(a, spec, paths, creds)` | env without PATH (HOME, CLI config dir, quiet flags, credential); credential vars have `secret = true`: redact them |
+| `homeFiles(a, spec, creds)` | files to write under the agent's home before the turn (`secret` ones 0600) |
+| `Parser.init(gpa, kind, max_line)` / `feed(bytes, sink)` / `finish(sink)` | incremental stdout parser; `sink.event(Event)` per event |
+
+`TurnSpec { kind: claude|codex, prompt, sandboxed, session: ?id (resume), model,
+allowed_tools, max_turns, partial, base_url, extra_args }`. **a2-turn passes
+`sandboxed = true` only for the `full` and `light` rungs**; on `limits_only`
+(not a boundary) it stays false and codex keeps its own sandbox. `base_url`
+and `extra_args` are trusted operator config only: the CLI sends the API key
+to `base_url`, and `extra_args` can change permissions; `--ephemeral` and
+`--no-session-persistence` are refused (they break resume). `Creds = none | api_key |
+oauth_token (claude) | codex_auth_json (codex)`; a credential that does not
+fit the CLI is `error.CredsMismatch`. Everything returned is borrowed from
+the inputs or allocated in `a` (use an arena per turn). Spawn with cwd = the
+workspace and stdin = /dev/null (codex otherwise waits on stdin).
+
+| | Claude Code 2.1.x | Codex 0.171 |
+| --- | --- | --- |
+| first turn | `claude -p --output-format stream-json --verbose [--include-partial-messages] --permission-mode dontAsk --allowedTools <list> [--model m] [--max-turns n] -- <prompt>` | `codex exec --json <sandbox> --skip-git-repo-check [-m m] -- <prompt>`; `<sandbox>` = `--dangerously-bypass-approvals-and-sandbox` when `sandboxed`, else `-c sandbox_mode="workspace-write" -c approval_policy="never"` |
+| resume | same plus `--resume <session_id>` | `codex exec resume --json ... <thread_id> -- <prompt>` |
+| session id from | `system/init` event `session_id` | `thread.started` event `thread_id` |
+| permissions | `dontAsk` + explicit allowlist (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`). Claude refuses `--dangerously-skip-permissions`/`bypassPermissions` as root, and instances run as root or the sandbox uid, so neither is used. | `sandboxed` (full/light rung): codex's own sandbox would only nest inside the instance's, so it is bypassed. Otherwise codex's `workspace-write` sandbox with approvals `never`, set with `-c` because `exec resume` has no `-s`. Nothing waits for an approval either way. |
+| home files | `.claude/settings.json`: `cleanupPeriodDays: 3650` (default 30-day cleanup would break resume for idle agents) + quiet env | `.codex/config.toml`: `[features] plugins = false, apps = false` (else a ~105 MB plugin clone per home), `check_for_update_on_startup = false`, and with an API key or base URL a `pelican` provider (`env_key = OPENAI_API_KEY`, `wire_api = "responses"`); `.codex/auth.json` for a ChatGPT login |
+| env | `CLAUDE_CONFIG_DIR=$HOME/.claude`, `DISABLE_AUTOUPDATER`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` | `CODEX_HOME=$HOME/.codex`, `OPENAI_API_KEY` |
+| ignored fields | — | `allowed_tools`, `max_turns`, `partial` (no such flags) |
+
+The prompt always follows `--`, so a prompt starting with `-` is not a flag; a
+prompt of exactly `-` is sent as ` -` (codex reads stdin for `-` even after
+`--`). A session id may not start with `-` or hold NUL (`error.InvalidSpec`).
+
+**Events** (slices valid only inside the callback): `session`, `text_delta`
+(claude partial), `text` (whole assistant block / codex agent message),
+`tool_use {id, name, input}`, `tool_result {id, output, is_error}`, `usage
+{input, output, cache_read, cache_write tokens, cost_usd (claude only)}`,
+`result {ok, message}` (end of turn; a process that exits without one failed),
+`notice` (retries, codex `error` lines), `unknown` (raw line: malformed JSON or
+an unmapped type), `overlong` (bytes dropped). Tool inputs/outputs that are
+JSON values are re-serialised only up to 64 levels deep; deeper ones become
+`{"pelican_truncated":...}` (std.json.Stringify panics past 256). Memory is bounded: one line
+buffer (`default_max_line` 256 KiB) plus a per-line arena retained up to
+1 MiB; longer lines are skipped to the newline. Retries are the CLI's own
+(claude retries an auth failure 10 times with backoff), so the daemon needs a
+turn timeout.
+
+### Daemon wiring: `turn` (src/daemon/turn.zig)
+
+- **Instance:** `spawn <n> --agent claude|codex [--model m] [--tools a,b]`
+  makes a workspace-only instance (no program) and writes
+  `<data>/instances/<n>/agent.json` (`kind`, `model`, `tools`, later
+  `session`), daemon-owned, written tmp + fsync + rename.
+- **Turn** (`turn {instance, prompt, timeout_s?, detach?}`): refused when
+  hibernated or not an agent instance; otherwise admitted through the turn
+  queue (see "Turn admission" in §3: one turn per instance, K on the host).
+  `start` still refuses `busy` if a turn runs there. The instance cgroup must be empty (leftovers are killed
+  first) and gets the instance's limits. Then: resolve the binary, read the
+  key file, `agents.plan`, write the home files, launch through
+  `Modules.launchWith` (the same `launch` path a program uses: rung, cgroup,
+  Landlock, seccomp, uid pool, egress proxy for full + `allow`) with stdout
+  and stderr pipes. The server owns the process like an `exec` (pidfd,
+  pipes) plus a deadline; `TurnSink` (backend.zig) gets stdout bytes and
+  returns `<inst>.agent.*` events, keeps a 4 KiB stderr tail, and on exit
+  answers, saves the session id, kills anything left in the cgroup and stops
+  the turn's egress proxy. Timeout or disconnect: `cgroup.kill` + SIGKILL.
+- **Agent home:** `<data>/instances/<n>/agent/`, owned by the instance's
+  host uid (its launch record), written with openat2 beneath the home, no
+  symlinks, temp file renamed over the old (the instance can write there).
+  Full rung: bound read-write at `/home/agent`; light: a Landlock rw path,
+  `HOME` is the host path, `TMPDIR` the instance tmp dir.
+- **Binaries** (zero copy, one page cache for every instance): `[agents]
+  claude/codex` or the daemon's PATH, symlinks resolved; codex's npm wrapper
+  resolves to the vendored musl binary. Full rung: a read-only bind at
+  `/opt/pelican/agents/<kind>` of the binary's dir (claude: `versions/`,
+  exec `.../claude/<version>`; codex: its vendored `<triple>/` package, exec
+  `bin/codex`, `codex-path` first on PATH, since codex finds its helpers next
+  to itself). Light: a Landlock read+exec rule on the same dir. Binds come
+  from `isolation.Rootfs.binds`, which also mounts the image's own host
+  binds (`host` image): re-opened in the child with no symlinks, checked
+  against the parent's pin, nosuid,nodev, ro unless writable.
+- **Env:** the adapter's env, `PATH`, `PELICAN_INSTANCE`, `LANG`/`LC_ALL`
+  `C.UTF-8`, `SSL_CERT_FILE`/`SSL_CERT_DIR`/`NODE_EXTRA_CA_CERTS`, the egress
+  proxy variables on full + `allow` (`NO_PROXY` covers the gateway).
+- **Credentials** (`readCreds`): `[agents.creds] claude_api_key_file` (or
+  `claude_oauth_token_file`) / `openai_api_key_file`, read at every turn;
+  regular file owned by the daemon user, mode 0600 or stricter, at most
+  16 KiB, one line. The real credential never enters the instance (card
+  a2-creds, the **credential gateway**, `src/egress/gateway.zig`): the CLI
+  gets the instance's placeholder token (`sk-pelican-gw-` + 256 bits from
+  getrandom; `turn.Registry.tokens`, minted by the first turn after spawn or
+  resume, revoked by `stopProc` on hibernate, destroy and storage stops, gone
+  with the daemon) in the credential's env form, and a base URL on the
+  gateway (`/anthropic`, `/openai/v1`). The gateway is per turn: its
+  listener is bound on `127.0.0.1:3129` in the turn's net namespace by the
+  same pre-start helper as the egress proxy (`PreGoCtx.gateway`; light with
+  `network = "deny"` launches with `LaunchExtra.private_net`, i.e. loopback
+  up and TCP not denied by Landlock inside its own namespace, which holds
+  nothing but the gateway), or on an ephemeral host-loopback port when the
+  instance shares the host network. Per connection (one thread, at most 64
+  per instance and `security.egress_max_connections` per daemon, every
+  wait on the stop eventfd with a deadline, one ~130 KiB heap buffer set):
+  read the head (16 KiB, 5 s; until the token is checked a connection
+  also counts against a pre-auth cap, 16 in a netns, 8 on host loopback),
+  route by path prefix, require exactly the instance's token (`x-api-key`
+  or `Authorization: Bearer`; constant-time compare; two different
+  credentials refused), then require a canonical path (`canonicalPath`:
+  matched literally, never normalized) and a method + path on the
+  allowlist (`allowedCall`: the Claude Code / codex calls, from their
+  request logs and binaries, plus `[agents.gateway] extra_paths`), else
+  403; rewrite the head (drop hop-by-hop headers, those a `Connection`
+  header nominates, the presented credential, `Accept-Encoding` and the
+  framing headers; set `Host`, the real credential, `Accept-Encoding:
+  identity`, the gateway's own framing, `Connection: close`; a
+  non-canonical or repeated Content-Length, or both Content-Length and
+  Transfer-Encoding, is refused), reserve the budget estimate (below),
+  connect (the egress resolver; a plain-http upstream must resolve to a
+  loopback address), TLS via std `tls.Client` over fd-backed `std.Io`
+  reader/writer (system CA bundle loaded once, host name verified),
+  forward the body (Content-Length as is, chunked re-chunked without
+  trailers; CRLF only; under a budget an OpenAI Content-Length body is
+  read whole first, up to `max_request_body` (413 past it; all gateways
+  together hold at most `max_buffered_total`, 64 MiB, via the shared
+  `global_buffered` counter, else 503 + Retry-After, nothing reserved), so an
+  inserted `max_output_tokens` goes with the new Content-Length:
+  `readBody` + `capInPlace`; request bodies are never chunked upstream
+  unless the client sent them chunked), then parse the response head (ambiguous framing
+  refused), pass only allowlisted headers (`forwardedResponseHeader`,
+  values scrubbed) and re-frame the body as chunks as it arrives, through
+  `Scrub` (the real key replaced across read boundaries) while
+  `UsageScan` counts the last `"input_tokens"`/`"output_tokens"` (or
+  prompt/completion) JSON keys in the payload (escaped quotes never start
+  a key). Budget: per request, under one lock, the UTC day is checked (a
+  new day restarts the count), an estimate is reserved before the request
+  completes upstream (body / 4 plus `max_tokens` / `max_output_tokens`
+  read from the body, else 4096, capped at what is left of the day; 429
+  when less than `budget_floor` (1024, or a tenth of the budget) is left), and
+  settled when the request ends: the measured usage, or the reservation
+  if a complete 2xx reported none; cut off: the reported usage (output at
+  least relayed bytes / 4), else the input estimate + relayed bytes / 4,
+  at most the reservation; nothing if it never went upstream. Usage is
+  added to the counters as the stream reports it (`BodyOut.publish`), so
+  the 5 s save during a turn sees it before the request ends. `revoke` marks the
+  gateway revoked, shuts its listener down, signals the stop eventfd that
+  every wait of every connection polls, and shuts down every live
+  upstream socket; `stopFor` revokes the running turn's gateway, so it
+  takes effect at once; the turn's end stops it
+  (threads joined, key and token wiped) and adds its counts to `agent.json`
+  (`usage_*`, `usage_day`/`usage_day_tokens` from the gateway's day
+  account). A codex ChatGPT login (`creds.codex_auth_json_file`) cannot be
+  proxied: it is written into the agent home and the instance can read it
+  (status and doctor warn); in API-key mode a stale `auth.json` is removed
+  from the agent home. The daemon's copies of a credential (the file read
+  buffer, the turn-start copy, the gateway's copy, the rewritten head) are
+  wiped when no longer needed, on failures too. With a shared host network
+  the placeholder in the CLI's env is readable by same-uid host processes
+  (documented in INSTALL).
+- **Ownership:** a turn belongs to its instance: hibernate, destroy and a
+  storage stop kill its tree (`cgroup.kill` on the turn's own cgroup fd,
+  SIGKILL on its pidfd) and wait until it is gone (else the stop is refused
+  and retried). The turn's end checks the instance's `created_ms` before it
+  touches `agent.json`, and never resolves the cgroup by name, so a
+  same-name respawn is never touched. Without a cgroup the leader is its pid
+  namespace's init: killing it ends the namespace. Turns run with
+  RLIMIT_CORE 0 (the placeholder token is in their env); the agent home is outside the
+  checkpoint trees (session/, workspace/, upper/).
+- `sandboxed` is true on full and light, false on limits_only (codex keeps
+  its own sandbox there).
+- Restarts and recovery (card jf2-turn): an agent instance runs no
+  program, so its empty cgroup is its idle state. At startup its cgroup is
+  never "re-adopted" (that path is for programs): anything in it is the tree
+  of a turn that was running when the daemon died; it is killed
+  (`cgroup.kill`), the emptied group stays tracked, the instance keeps its
+  state (turn-ready, no resume) and the turn is published as failed
+  (`<i>.agent.result {"ok":false,"error":"daemon restarted"}`, journaled).
+  Every journaled `agent.result` is also saved as `instances/<n>/last_result`
+  (tmp + rename), loaded into the server's last results at start
+  (`Backend.last_results`). A spawn creates the instance dir with
+  `agent.json` (for `--agent`) and a `spawn.incomplete` marker inside it
+  before the store's atomic rename; the marker goes (unlink + instance dir
+  fsync) before the spawn answers success. A restart removes any instance
+  still marked (the daemon died mid-spawn; its client never got an
+  answer), unless its program was re-adopted (then only the marker goes,
+  durably; if that fails it is logged and the instance stays adopted). A
+  rollback that fails (cgroup or dir not removable) marks the instance
+  broken: every request on it but `destroy` is refused with a message
+  saying so. `last_result` is written (fsynced) before `turn.running`
+  records the seq. Test hook (compiled in only with `-Dtest-hooks`, the
+  Debug default): `PELICAN_TEST_CRASH_AT=spawn` SIGKILLs the daemon right
+  after the create. Empty instance cgroups found at start are
+  removed and logged as one count, not as killed leftovers.
+  `instances/<n>/turn.running` is written before the CLI can run; the
+  turn's one `<i>.agent.result` is journaled when sent
+  (`Backend.journal_event`), the marker then says `result <seq>` and goes
+  once that seq is durable, so a restart never contradicts a recorded
+  result (an empty marker = died mid-turn). A cgroup-less turn always
+  commits a crash-recovery pid record before the CLI runs (pre-start hook),
+  which the next start kills from, as for program launches.
+  `instances/<n>/agent.hibernated` marks a user `hibernate`: written and
+  fsynced before anything is stopped (else the hibernate fails), removed
+  only after a successful `resume`; an agent instance evicted without it
+  (governor) is resumed by its next turn. Storage freezes
+  (`storage-frozen`) are restored at startup before any request and refuse
+  turn/exec/resume until a scan releases them. The session id is stored
+  only when resumable (a result, or the CLI's session file exists); a
+  stored one whose file is definitely gone is dropped at the next start
+  (an inconclusive scan keeps it), and a "No conversation found" answer
+  clears it (a failed clear is reported, not retried) and queues the turn
+  once more, fresh, through the admission queue: the client sees a notice,
+  then the retry's events and result. Gateway usage is saved every 5 s
+  during a turn, in-flight reservations counted as spent. Every event's
+  seq comes from the journal's allocator (`Backend.take_seq`), numbered in
+  send order; if it cannot reserve seqs the event is dropped with a logged
+  error, never numbered from a private counter. A slow turn client gets
+  droppable events dropped (text deltas coalesced, inside the shared
+  64 MiB budget) and a notice; its connection is never closed for being
+  slow while it runs a turn, so a turn ends only on its own or an explicit
+  disconnect.
+- Not re-adopted: a turn across a daemon restart (it is killed and recorded
+  failed instead; its client is gone with the old daemon).
+
+Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
+against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and
+random input, deep nesting. `tests/e2e/t_a2_agent_live.sh` runs both CLIs with
+the module's exact argv/env/files (first turn + resume) against
+`tests/e2e/a2_agent_mock.js`, as root and as a temp non-root user.
+`tests/e2e/t_a2turn_agents.sh` drives `pelican spawn --agent` / `pelican turn`
+against a real daemon (root: full rung, `--rootless`: light): resume across
+turns and across hibernate/resume, a tool's shell command running in the
+instance, a second concurrent turn queueing behind the first, timeout
+killing the tree, key redaction. `tests/e2e/t_a2admit_queue.sh` covers
+admission (K = 2, fairness, cancel, detach, queue bound and timeout).
+`src/egress/gateway_test.zig` covers token mint/verify, upstream parsing,
+the head rewrite (strict framing, Connection-nominated headers), the
+path canonicalizer and allowlist, response header filtering, chunked
+framing, key scrubbing and usage scanning at every split, and an in-process
+gateway against a mock upstream (real key swapped in and scrubbed from the
+response, Set-Cookie dropped, SSE streamed before the upstream finishes,
+off-list and non-canonical paths 403 with nothing forwarded, wrong tokens
+401, budget reservation / settlement / cut-off charge and 429, revoke
+cutting a live stream within a second, plain http refused when the name
+resolves off loopback, the pre-auth cap, bounded stop). `tests/e2e/t_a2creds_gateway.sh` (root: full,
+`--rootless`: light; `network = "deny"`, or `A2C_NETWORK=allow`) runs claude
+and codex turns through the gateway: the mock sees the real key, the
+instance env only the placeholder; A's token is refused at B's gateway; a
+resume rotates it; after destroy it is refused; no real key in the data dir
+or log; status/events show the usage; the daily budget refuses. `tests/e2e/t_a2wave_density.sh` is the
+density proof (root: full rung, N=200; `--rootless`: light, N=50): N agents,
+half claude and half codex, take 2-3 turns each at random times through the
+gateway under auto K, then a burst under `max_live_turns = 8`. It asserts 0
+failed turns, every resume on the saved session (session event and the mock's
+request history), no process in an idle instance, memory.peak under
+host.memory, live turns never above K, a fair queue (bounded max wait and
+overtaking), and no real key in any instance; it writes a results table to
+`tests/e2e/results/a2wave-<date>.txt`. Under `tests/e2e/run.sh` it runs a
+reduced rung (N=20) unless `PELICAN_DENSITY=1`.
+
+## 13. Store: journal durability
+
+The journal (`<data dir>/journal/`, `src/store/journal.zig`) is append-only:
+checksummed frames in segments named by `MANIFEST`, group-committed (one
+write + one fsync per batch). A batch is acknowledged only after its data
+fsync **and** the fsync of a `COMMIT` slot naming the new durable length.
+
+**COMMIT rule.** `COMMIT` holds two checksummed slots (counter, segment,
+offset) in separate 4 KiB blocks; counter n goes to slot n % 2, so a crash
+can tear at most the slot being written. Recovery takes the valid slot with
+the highest counter:
+
+- Both slots valid with adjacent counters (or a never-written peer):
+  the boundary is *certain*. Everything past it in the newest segment was
+  never acknowledged and is cut off, whatever it holds (complete frames, a
+  torn tail, garbage). Never fatal, never accepted.
+- Newest slot damaged, an older one valid: the frames past the older
+  boundary were fsynced before the damaged slot was written, so they are
+  kept and resealed with a fresh slot. A bad frame there fails closed
+  (`journal corrupt`): no crash produces it, only damage.
+- Always `journal corrupt`: a bad frame inside the boundary or in an older
+  segment, a segment shorter than its boundary, a boundary inside a frame.
+
+`src/store/journal_b3_test.zig` crashes at every write/fsync step of
+append + commit + rotation + an ENOSPC retry, with unsynced data lost,
+torn or kept and the pending slot kept, zeroed or torn, and checks that
+open always succeeds with exactly the acknowledged records (plus the one
+fully fsynced batch whose slot was in flight).
+
+**Full disk.** A new `COMMIT` is written whole (both slots and the zeros
+between) before `MANIFEST` exists, so later commits only overwrite
+allocated blocks; open writes nothing unless it must reseal a damaged slot
+(older journals get their missing block allocated with `fallocate` where
+space allows). Out of space at a segment write or fsync, the segment is cut
+back (durably) to its last acknowledged length and the batch stays in
+memory (if the cut itself runs out of space it is retried before the next
+write); at a COMMIT write the slot stays owed. Either way the journal is
+`blocked`, never half-applied, and the next change or daemon tick retries,
+so freeing space resumes writes without a restart. Other fsync errors make
+it read-only until reopened.
+
+**Open makes what it read durable.** A dead process may leave a COMMIT
+slot written but never fsynced, and frames past it, in the page cache. Open
+fsyncs every referenced segment and COMMIT before it reads the boundary, so
+a power loss after the new process appends can never tear a slot it already
+trusted; a damaged slot is resealed (written and fsynced) before any append.
+`journal_b3_test.zig` covers it with a process crash, a reopen + append,
+then a power loss that keeps only what either process fsynced.
+
+**Seq floor.** `<data dir>/journal.seq` (outside `journal/`) holds a floor
+above every seq handed out, moved ahead 1,024 at a time, and set exactly to
+the next seq on a clean stop. It has two CRC-checked slots (offsets 0 and
+512); a move overwrites the older slot in place and fsyncs it, so it needs
+no free space once the file exists (a full disk still hands out seqs) and a
+torn write leaves the newer slot standing; both slots damaged refuses to
+start. Open continues at the floor, so a seq is never handed out twice:
+not after a crash (seqs buffered or taken while the journal was blocked are
+below it), not after the journal is moved aside. After a crash, seqs jump
+by up to 1,024; after a clean stop they continue without a gap. A seq is
+only handed out below the persisted floor: if the floor cannot be moved,
+the append or emit fails.

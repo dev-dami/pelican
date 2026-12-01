@@ -42,6 +42,13 @@ pub fn fromError(comptime T: type, arena: std.mem.Allocator, module: []const u8,
     return .{ .fail = .{ .code = c, .message = msg } };
 }
 
+/// An instance lookup that failed: NotFound names the instance.
+pub fn lookupError(comptime T: type, arena: std.mem.Allocator, name: []const u8, err: anyerror) Outcome(T) {
+    if (err == error.NotFound or err == error.FileNotFound)
+        return .{ .fail = .{ .code = protocol.code.not_found, .message = std.fmt.allocPrint(arena, "no instance named '{s}' (pelican list shows them)", .{name}) catch "no such instance" } };
+    return fromError(T, arena, "instance", "lookup", err);
+}
+
 pub const InstanceRow = struct {
     name: []const u8,
     state: []const u8,
@@ -56,6 +63,31 @@ pub const InstanceRow = struct {
     /// The instance has a program (spawned with `-- cmd`); false = a
     /// workspace only.
     has_program: bool = false,
+    /// Storage quota: last measured bytes, limit, mechanism (soft|hard),
+    /// wall ms of the measurement (0 = not yet), over the limit now.
+    storage_used: u64 = 0,
+    storage_max: u64 = 0,
+    storage_mode: []const u8 = "",
+    storage_scanned_ms: i64 = 0,
+    storage_exceeded: bool = false,
+    storage_inodes: u64 = 0,
+    /// a2-creds: agent instances only ("" = not one): kind and the usage
+    /// counted at the credential gateway (agent.json).
+    agent: []const u8 = "",
+    /// jf2-author: agent instances only: "running" (a turn is live),
+    /// "finishing" (its result is out, its tree exits), "queued" (the
+    /// server's queue holds one) or "idle".
+    agent_turn: []const u8 = "",
+    agent_requests: u64 = 0,
+    agent_input_tokens: u64 = 0,
+    agent_output_tokens: u64 = 0,
+    agent_day_tokens: u64 = 0,
+    agent_max_tokens_per_day: u64 = 0,
+    /// Why it is over ("storage_max", "inodes_max", "scan failed: X",
+    /// "host.storage exceeded"); "" = not over.
+    storage_reason: []const u8 = "",
+    /// What storage did to it: frozen, evicted, refused; "" = nothing.
+    storage_action: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -70,6 +102,119 @@ pub const SpawnSpec = struct {
     /// Internal (actions): the program's stdin, e.g. an action payload;
     /// not taken over (the backend dups it if it must keep it). -1 = none.
     stdin_fd: i32 = -1,
+    /// `--agent`: a per-turn agent instance (no program; `turn` runs the CLI).
+    agent: ?AgentSpec = null,
+};
+
+/// What `spawn --agent` records for an instance (card a2-turn).
+pub const AgentSpec = struct {
+    /// "claude" or "codex".
+    kind: []const u8,
+    model: ?[]const u8 = null,
+    /// Claude `--allowedTools`; null = the adapter default.
+    tools: ?[]const []const u8 = null,
+};
+
+/// One agent turn (`turn` request).
+pub const TurnRequest = struct {
+    name: []const u8,
+    prompt: []const u8,
+    /// null = config agents.turn_timeout.
+    timeout_s: ?u64 = null,
+};
+
+/// Turn admission (card a2-admit): whether one more turn may start now.
+/// The server owns the queue and asks before starting each queued turn.
+pub const TurnSlots = struct {
+    /// K: turns allowed at once.
+    limit: u32,
+    /// Turns running now.
+    live: u32,
+    /// A turn (of the instance asked about) may start now.
+    open: bool,
+    /// Why not, or "open".
+    why: []const u8 = "open",
+    max_queued: u32 = 10_000,
+    /// 0 = never.
+    queue_timeout_ms: u64 = 0,
+    /// The refusal depends on this turn's kind (a memory check): another
+    /// instance's queued turn may still fit, so the server tries it.
+    kind_bound: bool = false,
+};
+
+/// Turn admission: a queued turn's instance check (Backend.turn_check).
+pub const TurnCheck = struct {
+    /// Why the turn cannot run (not an agent instance, hibernated, storage
+    /// stopped, gone); null = it may.
+    err: ?ErrorBody = null,
+    /// The instance's identity (created_ms): a queued turn runs only on
+    /// the instance it was queued for, never on a same-name replacement.
+    created_ms: i64 = 0,
+    /// governor.queue_timeout from the live config (null = unknown).
+    queue_timeout_ms: ?u64 = null,
+};
+
+/// How a turn's process ended, as the server saw it.
+pub const TurnEnd = struct {
+    /// Exit status was collected.
+    exited: bool = false,
+    exit_code: i32 = -1,
+    signal: i32 = 0,
+    /// The server killed it at its deadline.
+    timed_out: bool = false,
+    /// The client went away or the daemon is stopping: nobody gets the result.
+    cancelled: bool = false,
+    /// The instance cgroup's oom_kill count rose during the turn, and its
+    /// memory.max then (null = "max").
+    oom: bool = false,
+    memory_max: ?u64 = null,
+};
+
+/// The final answer of a turn: events to stream before it, then the result
+/// (or an error).
+pub const TurnFinish = struct {
+    events: []const Event = &.{},
+    result: Outcome(std.json.Value),
+    /// Start the same turn once more (the stored session was lost and
+    /// cleared); `result` answers if the retry cannot start.
+    retry: bool = false,
+};
+
+/// Turns the CLI's stdout into events. The backend owns it; the server
+/// calls `finish` exactly once (also on cancel), after which it is gone.
+pub const TurnSink = struct {
+    ptr: *anyopaque,
+    vt: *const VTable,
+
+    pub const VTable = struct {
+        /// Events for these stdout bytes, allocated in `arena`.
+        stdout: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, bytes: []const u8) []const Event,
+        /// Stderr bytes (the sink keeps a bounded tail).
+        stderr: *const fn (ptr: *anyopaque, bytes: []const u8) void,
+        finish: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, end: TurnEnd) TurnFinish,
+    };
+
+    pub fn stdout(s: TurnSink, a: std.mem.Allocator, bytes: []const u8) []const Event {
+        return s.vt.stdout(s.ptr, a, bytes);
+    }
+    pub fn stderr(s: TurnSink, bytes: []const u8) void {
+        s.vt.stderr(s.ptr, bytes);
+    }
+    pub fn finish(s: TurnSink, a: std.mem.Allocator, end: TurnEnd) TurnFinish {
+        return s.vt.finish(s.ptr, a, end);
+    }
+};
+
+/// A running turn: the CLI process (stdout/stderr pipes, pidfd), its sink,
+/// and how to kill its whole process tree.
+pub const TurnHandle = struct {
+    exec: ExecHandle,
+    sink: TurnSink,
+    /// Kill the turn this long after it started.
+    timeout_ms: u64,
+    /// The instance cgroup dir (owned dup; -1 = none): a timeout or cancel
+    /// writes cgroup.kill there, so tool children die with the CLI.
+    kill_fd: i32 = -1,
 };
 
 /// The socket peer behind a request (SO_PEERCRED).
@@ -77,6 +222,14 @@ pub const Caller = struct { uid: u32, gid: u32 };
 
 /// A running exec. fds are -1 when that stream is not available. The server
 /// takes ownership of every fd and closes it.
+/// `write` options: append instead of replace; `home` = the path is in the
+/// instance's agent home (the turn's $HOME) instead of its workspace, so an
+/// agent instance over its storage limit can be cleared (jf2-root2).
+pub const WriteOpts = struct {
+    append: bool = false,
+    home: bool = false,
+};
+
 pub const ExecHandle = struct {
     stdout_fd: i32 = -1,
     stderr_fd: i32 = -1,
@@ -90,6 +243,9 @@ pub const ExecHandle = struct {
     /// count rose was OOM-killed (result reason "oom").
     oom_fd: i32 = -1,
     oom_base: u64 = 0,
+    /// The exec's own child cgroup (`<instance>/exec-<seq>`, dir fd; -1 =
+    /// none). A storage stop writes its cgroup.kill (jf2-root2).
+    cg_fd: i32 = -1,
 };
 
 pub const ReadResult = struct {
@@ -101,7 +257,11 @@ pub const ReadResult = struct {
 
 pub const EmitResult = struct {
     seq: u64,
+    /// The event is fsynced (inside an fsynced COMMIT boundary).
     durable: bool,
+    /// Journaled with `seq` but not fsynced yet: the server holds the reply
+    /// until `flush` reports it durable (or the journal blocked).
+    pending: bool = false,
     /// Number of `[actions]` plans this event started.
     actions: u32 = 0,
     /// The topic is in the namespace of an instance the publisher does not
@@ -120,8 +280,15 @@ pub const Status = struct {
     active: u32,
     total: u32,
     data_dir: []const u8 = "",
+    /// The config file this daemon loads on reload (`config set` reloads
+    /// only when it wrote this file).
+    config_path: []const u8 = "",
     /// Modules that are still stubs or failed to start ("cgroup: ...").
     degraded: []const []const u8 = &.{},
+    /// Why full instance launches are refused right now ("" = they work):
+    /// an unusable uid range, or a failed startup launch probe. Machine
+    /// readable for installers and monitors (status JSON `launch`).
+    launch_refused: []const u8 = "",
     /// Extra status lines: journal health, governor capacity, queue,
     /// rung warnings (Child.reduced).
     details: []const []const u8 = &.{},
@@ -129,7 +296,30 @@ pub const Status = struct {
     queued: []const Queued = &.{},
     /// Live instance count per owner uid is not exposed; `active` and
     /// `total` are host-wide counters.
+    /// Turn admission numbers (card a2-admit); null = no agent turns.
+    turns: ?Turns = null,
     pub const Queued = struct { name: []const u8, reason: []const u8 };
+    pub const Turns = struct {
+        live: u32,
+        limit: u32,
+        k_mem: u32,
+        k_cpu: u32,
+        /// "config", "memory" or "cpu".
+        binding: []const u8,
+        m_live: u64,
+        c_turn_ms: u64,
+        t_turn_ms: u64,
+        /// Finished turns learned from.
+        learned: u64,
+        cpus: f64,
+        /// PSI some avg10 (%) of the Pelican cgroup; NaN = unknown.
+        cpu_psi: f32,
+        mem_psi: f32,
+        cpu_pressure_max: f32,
+        memory_pressure_max: f32,
+        gate: []const u8,
+        max_queued: u32,
+    };
 };
 
 /// An event the backend produced on its own (instance exit
@@ -144,6 +334,27 @@ pub const Event = struct {
     /// Who may await it besides admins: the owner uid of the instance it
     /// is about. null = admins only.
     owner: ?u32 = null,
+    /// Journal it when it is sent (Backend.journal_event): a turn's one
+    /// `<inst>.agent.result` (jf2-turn).
+    durable: bool = false,
+};
+
+/// An instance's last turn result kept across restarts
+/// (Backend.last_results): the `<inst>.agent.result` payload fields.
+pub const SavedResult = struct {
+    name: []const u8,
+    payload: std.json.Value,
+    /// Wall ms it was recorded.
+    ended_ms: i64,
+};
+
+/// See `Backend.VTable.flush`.
+pub const FlushState = struct {
+    /// Every event with seq <= this is durable.
+    durable_seq: u64,
+    /// The journal cannot write now (e.g. disk full): pending events stay
+    /// journaled but are answered `durable: false`.
+    blocked: bool,
 };
 
 pub const Backend = struct {
@@ -156,7 +367,7 @@ pub const Backend = struct {
         /// `caller` is the peer (SO_PEERCRED) that asked; host exec is gated on it.
         exec: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, name: []const u8, argv: []const []const u8) Outcome(ExecHandle),
         read: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) Outcome(ReadResult),
-        write: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) Outcome(u64),
+        write: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, opts: WriteOpts) Outcome(u64),
         lifecycle: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: Lifecycle) Outcome([]const u8),
         /// A client event. `caller` is the publisher: actions it triggers
         /// may only act on instances the caller may touch, and topics about
@@ -179,7 +390,59 @@ pub const Backend = struct {
         drain: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const Event = null,
         /// Whether instance `name` has a program; null = unknown.
         has_program: ?*const fn (ptr: *anyopaque, name: []const u8) ?bool = null,
+        /// Start one agent turn. Optional: null = unsupported.
+        turn: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, req: TurnRequest) Outcome(TurnHandle) = null,
+        /// Turn admission: may a turn on `name` start now? null = no
+        /// admission control (every turn starts at once).
+        turn_slots: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) TurnSlots = null,
+        /// Refusals known before queueing (not an agent instance,
+        /// hibernated, storage stopped), plus the instance identity; asked
+        /// again for every queued turn before it starts.
+        turn_check: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) TurnCheck = null,
+        /// Group commit: flush what is due and report how far events are
+        /// durable. Optional: null = every emit answers at once.
+        flush: ?*const fn (ptr: *anyopaque) FlushState = null,
+        /// A light check run between ticks (storage write watch); returns
+        /// the ms until it wants to run again (clamped 10..1000 by the
+        /// server). Optional: null = none.
+        fast_tick: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) i64 = null,
+        /// Why execs on `name` must end now (the instance was frozen or
+        /// evicted for storage); null = they run on. The server kills the
+        /// exec, stops waiting on its pipes and answers with this message.
+        /// Optional: null = never.
+        exec_stop: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) ?[]const u8 = null,
+        /// A fresh event seq from the same space the journal hands out
+        /// (persisted floor: never reused after a restart), for events the
+        /// server publishes without journaling (agent.*, turn.*). 0 = none
+        /// available; null = the server counts on its own.
+        take_seq: ?*const fn (ptr: *anyopaque) u64 = null,
+        /// Journal an event the server sends now (Event.durable) and fire
+        /// its actions; its seq, 0 = not recorded.
+        journal_event: ?*const fn (ptr: *anyopaque, topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32) u64 = null,
+        /// Each agent instance's last turn result saved by an earlier run
+        /// (asked once at server start). Optional: null = none kept.
+        last_results: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const SavedResult = null,
     };
+
+    pub fn hasSeqAllocator(b: Backend) bool {
+        return b.vt.take_seq != null;
+    }
+
+    /// null = the backend journals nothing (the server numbers it).
+    pub fn journalEvent(b: Backend, topic: []const u8, source: []const u8, payload: ?std.json.Value, who: ?u32) ?u64 {
+        const f = b.vt.journal_event orelse return null;
+        return f(b.ptr, topic, source, payload, who);
+    }
+
+    pub fn takeSeq(b: Backend) u64 {
+        const f = b.vt.take_seq orelse return 0;
+        return f(b.ptr);
+    }
+
+    pub fn flush(b: Backend) ?FlushState {
+        const f = b.vt.flush orelse return null;
+        return f(b.ptr);
+    }
 
     pub fn list(b: Backend, a: std.mem.Allocator) Outcome([]const InstanceRow) {
         return b.vt.list(b.ptr, a);
@@ -193,8 +456,8 @@ pub const Backend = struct {
     pub fn read(b: Backend, a: std.mem.Allocator, n: []const u8, p: []const u8, off: u64, max: usize) Outcome(ReadResult) {
         return b.vt.read(b.ptr, a, n, p, off, max);
     }
-    pub fn write(b: Backend, a: std.mem.Allocator, n: []const u8, p: []const u8, d: []const u8, append: bool) Outcome(u64) {
-        return b.vt.write(b.ptr, a, n, p, d, append);
+    pub fn write(b: Backend, a: std.mem.Allocator, n: []const u8, p: []const u8, d: []const u8, opts: WriteOpts) Outcome(u64) {
+        return b.vt.write(b.ptr, a, n, p, d, opts);
     }
     pub fn lifecycle(b: Backend, a: std.mem.Allocator, n: []const u8, op: Lifecycle) Outcome([]const u8) {
         return b.vt.lifecycle(b.ptr, a, n, op);
@@ -217,6 +480,18 @@ pub const Backend = struct {
     pub fn owner(b: Backend, n: []const u8) ?u32 {
         const f = b.vt.owner orelse return null;
         return f(b.ptr, n);
+    }
+    pub fn turnSlots(b: Backend, a: std.mem.Allocator, name: []const u8) ?TurnSlots {
+        const f = b.vt.turn_slots orelse return null;
+        return f(b.ptr, a, name);
+    }
+    pub fn turnCheck(b: Backend, a: std.mem.Allocator, name: []const u8) ?TurnCheck {
+        const f = b.vt.turn_check orelse return null;
+        return f(b.ptr, a, name);
+    }
+    pub fn turn(b: Backend, a: std.mem.Allocator, c: Caller, req: TurnRequest) Outcome(TurnHandle) {
+        const f = b.vt.turn orelse return fail(TurnHandle, protocol.code.not_implemented, "turn: not supported by this backend");
+        return f(b.ptr, a, c, req);
     }
     pub fn drain(b: Backend, a: std.mem.Allocator) []const Event {
         const f = b.vt.drain orelse return &.{};

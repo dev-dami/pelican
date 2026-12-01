@@ -19,6 +19,8 @@ pub const daemon = @import("daemon/root.zig");
 pub const client = @import("client/root.zig");
 pub const extensions = @import("extensions/root.zig");
 pub const images = @import("images/root.zig");
+pub const agents = @import("agents/root.zig");
+pub const egress = @import("egress/root.zig");
 pub const cli = @import("cli/root.zig");
 pub const build_options = @import("build_options");
 
@@ -37,10 +39,16 @@ fn viaClient(comptime method: protocol.Method) CmdFn {
     }.run;
 }
 
+/// `config set` writes the file, then reloads a running daemon.
+fn configSet(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
+    return config.cmdSetWith(ctx, args, client.reloadAfterSet);
+}
+
 pub const routes = [_]Route{
     .{ .name = "daemon", .run = daemon.cmd },
     .{ .name = "spawn", .run = viaClient(.spawn) },
     .{ .name = "exec", .run = viaClient(.exec) },
+    .{ .name = "turn", .run = viaClient(.turn) },
     .{ .name = "read", .run = viaClient(.read) },
     .{ .name = "write", .run = viaClient(.write) },
     .{ .name = "emit", .run = viaClient(.emit) },
@@ -52,7 +60,7 @@ pub const routes = [_]Route{
     .{ .name = "list", .run = viaClient(.list) },
     .{ .name = "status", .run = viaClient(.status) },
     .{ .name = "config get", .run = config.cmdGet },
-    .{ .name = "config set", .run = config.cmdSet },
+    .{ .name = "config set", .run = configSet },
     .{ .name = "config init", .run = config.cmdInit },
     .{ .name = "config reload", .run = viaClient(.config_reload) },
     .{ .name = "image", .run = images.cmd },
@@ -104,6 +112,11 @@ pub fn dispatch(ctx: *Ctx, argv: []const []const u8) u8 {
             ctx.err.print("pelican: {s}: not implemented\n", .{m.route.name}) catch {};
             return exit.not_implemented;
         },
+        // Any client path that loses the daemon mid-call says so plainly.
+        error.ConnectionClosed => {
+            ctx.err.print("pelican {s}: lost connection to the daemon (it stopped or restarted); check `pelican status`\n", .{m.route.name}) catch {};
+            return exit.failure;
+        },
         else => {
             ctx.err.print("pelican: {s}: {s}\n", .{ m.route.name, @errorName(e) }) catch {};
             return exit.failure;
@@ -115,8 +128,11 @@ pub fn main(init: std.process.Init) u8 {
     const io = init.io;
     var out_buf: [4096]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
-    var out_w: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
-    var err_w: std.Io.File.Writer = .init(.stderr(), io, &err_buf);
+    // Streaming (write/writev, no offset), never positional: stdout and
+    // stderr may share one O_APPEND or already-written file (`>log 2>&1`,
+    // `{ echo H; pelican read ..; } >f`), and pwrite at offset 0 clobbers it.
+    var out_w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
+    var err_w: std.Io.File.Writer = .initStreaming(.stderr(), io, &err_buf);
 
     const arena = init.arena.allocator();
     const all = init.minimal.args.toSlice(arena) catch return exit.failure;
