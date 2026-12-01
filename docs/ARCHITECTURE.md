@@ -93,8 +93,9 @@ file; it and pre-existing symlinks/fifos/devices are charged to the
 instance by the daemon instead, quota.Untagged). The write watch pass is
 bounded (counter reads only, a read budget with a rotating cursor, 256 scan
 entries per pass) and stops are requested and confirmed on later ticks
-(cgroup.freeze without waiting, turn SIGKILL, eviction SIGKILL then reap):
-nothing in the loop sleeps. Over a limit the
+(cgroup.freeze without waiting, turn SIGKILL checked on later ticks); only
+the no-cgroup eviction (rootless without delegation) still reaps the killed
+process in place (normally a few ms, at most 2 s). Over a limit the
 instance is frozen (cgroup.freeze, ownership recorded so only storage thaws
 it, across daemon restarts) or, with no cgroup, evicted, and exec / resume /
 launches / action execs / growing writes are refused (a running exec is

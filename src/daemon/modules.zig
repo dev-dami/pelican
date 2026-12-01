@@ -3658,9 +3658,10 @@ pub const Modules = struct {
             self.storageVerdict(id, storage.scanFailed(i, e, self.stor.fail_closed_after));
             return;
         };
-        storage.noteHardRead(i, u.bytes +| i.untagged_bytes, self.storageLimit(), self.stor.xfs, loop_mod.wallMs());
+        const again = storage.noteHardRead(i, u.bytes +| i.untagged_bytes, self.storageLimit(), self.stor.xfs, loop_mod.wallMs());
         // Plus what the migration could not move into the project.
         const ch = self.stor.record(id, u.bytes +| i.untagged_bytes, u.inodes +| i.untagged_inodes, self.storageLimits(), loop_mod.wallMs()) catch return;
+        if (again) i.dirty = true; // read again next tick (XFS wall check)
         self.storageVerdict(id, ch);
     }
 
@@ -3907,20 +3908,17 @@ pub const Modules = struct {
                 }
                 i.applied = turn_gone and (cgroup.isFrozen(g.*) catch false);
             } else if (self.procs.contains(name) or self.adopted.contains(name) or (has_turn and !turn_gone)) {
-                // Nothing to freeze: evict (processes killed, files kept).
-                // SIGKILL now, the eviction (which reaps) on a later tick.
+                // Nothing to freeze (rootless without a delegated cgroup):
+                // evict (processes killed, files kept) once a turn is gone.
+                // hibernate reaps the SIGKILLed process itself (normally a
+                // few ms; at most 2 s before it reports failure), so the
+                // exit path never reports the kill as a crash.
                 if (!turn_gone) return;
-                if (!i.kill_sent) {
-                    if (self.procs.get(name)) |p| isolation.kill(p.child) catch {};
-                    i.kill_sent = true;
-                    return;
-                }
                 const o = self.hibernate(a, name);
                 switch (o) {
                     .ok => {
                         i.evicted = true;
                         i.applied = true;
-                        i.kill_sent = false;
                         self.say("storage: {s}: no cgroup to freeze; evicted", .{name});
                     },
                     .fail => |f| self.say("storage: {s}: evict failed: {s}; retried next tick", .{ name, f.message }),
@@ -3942,7 +3940,6 @@ pub const Modules = struct {
         }
         i.evicted = false;
         i.applied = false;
-        i.kill_sent = false;
     }
 
     fn storageMarker(self: *Modules, name: []const u8, on: bool) void {

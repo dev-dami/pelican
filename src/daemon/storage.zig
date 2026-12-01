@@ -103,9 +103,6 @@ pub const Inst = struct {
     mem_last: u64 = 0,
     full_next_ms: i64 = 0,
     hot: bool = false,
-    /// No-cgroup eviction: SIGKILL sent on an earlier tick; the eviction
-    /// (reap, checkpoint) follows on the next one, so no tick waits.
-    kill_sent: bool = false,
     /// Hard mode on XFS (`hardSlack`): usage at the previous kernel read,
     /// when it last grew, and whether the writer was seen stopped by the
     /// kernel just under the cap (sticky until usage drops out of the slack).
@@ -269,7 +266,7 @@ pub fn stops(i: *const Inst) bool {
 /// failed thaw (still `frozen`) is retried every tick.
 pub fn needsApply(i: *const Inst) bool {
     const want = stops(i);
-    const need = want != i.applied or (!want and (i.frozen or i.evicted or i.kill_sent));
+    const need = want != i.applied or (!want and (i.frozen or i.evicted));
     return need and (i.scanned_ms != 0 or want);
 }
 
@@ -306,15 +303,20 @@ pub const wall_window_ms: i64 = 10_000;
 /// on XFS (`xfs`): usage that was growing and now stands still within
 /// `hardSlack` of the cap means the kernel refused the writer (EDQUOT /
 /// ENOSPC) under the cap: `at_wall`, kept until usage leaves the slack.
-/// Elsewhere (ext4 charges up to the cap exactly) never.
-pub fn noteHardRead(i: *Inst, used: u64, limit: u64, xfs: bool, now: i64) void {
+/// Elsewhere (ext4 charges up to the cap exactly) never. Returns true when
+/// the caller should read it again on the next tick (it grew into the
+/// slack: the stall, if any, must be seen inside the window even once it
+/// is idle and read rarely).
+pub fn noteHardRead(i: *Inst, used: u64, limit: u64, xfs: bool, now: i64) bool {
     defer i.hard_prev = used;
-    if (used > i.hard_prev) i.hard_grew_ms = now;
+    const grew = used > i.hard_prev;
+    if (grew) i.hard_grew_ms = now;
     if (!xfs or limit == 0 or used +| hardSlack(limit) < limit) {
         i.at_wall = false;
-        return;
+        return false;
     }
-    if (used == i.hard_prev and i.hard_grew_ms != 0 and now - i.hard_grew_ms <= wall_window_ms) i.at_wall = true;
+    if (!grew and i.hard_grew_ms != 0 and now - i.hard_grew_ms <= wall_window_ms) i.at_wall = true;
+    return grew;
 }
 
 /// statfs f_type of the filesystem holding `fd` is XFS.
@@ -869,23 +871,23 @@ test "judge: soft bytes/inodes over and recover; hard at cap; 0 = unlimited" {
     // (usage grew, then stood still in the slack); idle at 62/64 is not.
     var x: Inst = .{ .used = 64 * M - 700 * 1024, .projid = 7 };
     try testing.expectEqual(Change.none, judge(&x, .{ .bytes = 64 * M, .inodes = 0 }));
-    noteHardRead(&x, 62 * M, 64 * M, true, 1000); // first look: grew from 0
-    noteHardRead(&x, 63 * M, 64 * M, false, 2000); // ext4: never
+    _ = noteHardRead(&x, 62 * M, 64 * M, true, 1000); // first look: grew from 0
+    _ = noteHardRead(&x, 63 * M, 64 * M, false, 2000); // ext4: never
     try testing.expect(!x.at_wall);
     var y: Inst = .{ .projid = 7 };
-    noteHardRead(&y, 62 * M, 64 * M, true, 1000);
+    try testing.expect(noteHardRead(&y, 62 * M, 64 * M, true, 1000)); // re-read next tick
     try testing.expect(!y.at_wall); // still growing
-    noteHardRead(&y, 62 * M, 64 * M, true, 2000);
+    try testing.expect(!noteHardRead(&y, 62 * M, 64 * M, true, 2000));
     try testing.expect(y.at_wall); // grew 1 s ago, now stalled: refused
     y.used = 62 * M;
     try testing.expectEqual(Change.exceeded, judge(&y, .{ .bytes = 64 * M, .inodes = 0 }));
-    noteHardRead(&y, 62 * M, 64 * M, true, 60_000);
+    _ = noteHardRead(&y, 62 * M, 64 * M, true, 60_000);
     try testing.expect(y.at_wall); // sticky while in the slack
-    noteHardRead(&y, 50 * M, 64 * M, true, 61_000);
+    _ = noteHardRead(&y, 50 * M, 64 * M, true, 61_000);
     y.used = 50 * M;
     try testing.expectEqual(Change.recovered, judge(&y, .{ .bytes = 64 * M, .inodes = 0 }));
     var idle: Inst = .{ .projid = 7, .hard_prev = 62 * M, .hard_grew_ms = 1000 };
-    noteHardRead(&idle, 62 * M, 64 * M, true, 1000 + wall_window_ms + 1);
+    _ = noteHardRead(&idle, 62 * M, 64 * M, true, 1000 + wall_window_ms + 1);
     try testing.expect(!idle.at_wall); // sat there long: not the kernel's doing
 }
 
@@ -1127,8 +1129,8 @@ test "jf2-quota r1: a freeze whose stop never completed is still released when t
     try testing.expect(needsApply(&o));
     o.applied = true;
     try testing.expect(!needsApply(&o));
-    // Kill sent for an eviction, then recovered: released too.
-    var e: Inst = .{ .scanned_ms = 1, .kill_sent = true };
+    // Evicted, then recovered: released too.
+    var e: Inst = .{ .scanned_ms = 1, .evicted = true };
     try testing.expect(needsApply(&e));
 }
 

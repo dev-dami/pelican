@@ -547,7 +547,7 @@ done
 # back by --purge (comment and indentation too); a plain --uninstall keeps
 # the record so a later --purge still can; a config without a final newline
 # keeps it that way through install and purge.
-for body in '[security]\n  uid_range = ""   # mine\nnetwork = "deny"\n' '[security]\nuid_range = ""' '# x\n[runtime]\nmax_instances = 9'; do
+for body in '[security]\n  uid_range = ""   # mine\nnetwork = "deny"\n' '[security]\nuid_range = ""' '# x\n[runtime]\nmax_instances = 100'; do
   R="$T/sub4"
   mkdir -p "$R/etc/pelican"
   printf "$body" >"$R/etc/pelican/pelican.toml"; cp "$R/etc/pelican/pelican.toml" "$T/conf.orig"
