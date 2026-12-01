@@ -684,6 +684,13 @@ tokens_file = "/etc/pelican/api-tokens"      # "<sha256 of token> <uid> [admin]"
   microVM's VMM is charged to the instance); `Caps` declares which §6 features (own netns, own
   mount ns) it gives, and the core selects seccomp/unix/forwarding from `Caps`, never from the
   backend's say-so alone.
+  *Landed in v0.6 (p6-iso):* first as a commit with no behaviour change that put the daemon's
+  call sites behind the seam, then `extension:<name>`. The extension runs as one helper per process
+  (fd 3 control socket, `probe`/`launch`/`join`, `go` only after the core checked cgroup membership
+  and namespace inodes). The core's seccomp filter is applied to the helper, and a claimed cap
+  counts only if the probe process's namespace inode differs (docs/EXTENSIONS.md "Capability
+  isolation"). Not yet: the egress proxy and forwards into an extension's netns, agent sessions
+  on an extension backend, re-adopting extension instances after a daemon restart.
 - **Orchestration API**: the same v1 protocol, reachable by an external control plane over
   `[api] listen`: HTTP `POST /v1/<method>` with a JSON body = `params`, response = `result` or
   `error`; streamed methods answer `application/x-ndjson` with the same event/chunk objects.
