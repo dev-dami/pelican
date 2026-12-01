@@ -22,6 +22,8 @@ pub const modules = @import("modules.zig");
 pub const fsx = @import("fsx.zig");
 pub const rundir = @import("rundir.zig");
 pub const hostexec = @import("hostexec.zig");
+pub const metrics = @import("metrics.zig");
+const config_listen = @import("../config/root.zig").listen;
 
 pub const Options = struct {
     /// Override config dir (default: platform paths).
@@ -197,7 +199,22 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     const pid_id = try rundir.writePid(dfd);
     defer _ = rundir.unlinkIfOurs(dfd, rundir.pid_name, pid_id);
 
+    // c4-top: optional Prometheus endpoint (read at start), restart count.
+    var metrics_fd: i32 = -1;
+    defer if (metrics_fd >= 0) {
+        _ = linux.close(metrics_fd);
+    };
+    if (mods.cfg.metrics.listen.len > 0) if (config_listen.parse(mods.cfg.metrics.listen)) |addr| {
+        if (metrics.listenTcp(addr)) |fd| {
+            metrics_fd = fd;
+            logLine(ctx.err, "metrics: serving Prometheus text on http://{s}/metrics{s}", .{ mods.cfg.metrics.listen, if (addr.loopback()) "" else " (NOT loopback: anyone who can reach it reads instance metrics; no auth)" });
+        } else |e| logLine(ctx.err, "metrics: cannot listen on {s} ({s}); endpoint off", .{ mods.cfg.metrics.listen, @errorName(e) });
+    };
+    const restarts = metrics.bumpRestarts(paths.data_dir);
     var srv = try server.Server.init(ctx.gpa, mods.backend(), .{
+        .metrics_fd = metrics_fd,
+        .metrics_per_instance = mods.cfg.metrics.per_instance,
+        .restarts = restarts,
         .listen_fd = bound.listen_fd,
         .signal_fd = sfd,
         .policy = policy,

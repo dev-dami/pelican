@@ -12,6 +12,7 @@ const exit = @import("../ctx.zig").exit;
 const platform = @import("../platform/root.zig");
 pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
+pub const listen = @import("listen.zig");
 const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
@@ -233,6 +234,15 @@ pub const Governor = struct {
     queue_timeout_ms: u64 = 600_000,
 };
 
+/// `[metrics]` (card c4-top): the optional Prometheus text endpoint.
+pub const Metrics = struct {
+    /// "host:port" (numeric); "" = off. Loopback unless explicitly set
+    /// otherwise (`pelican doctor` warns). Read at daemon start.
+    listen: []const u8 = "",
+    /// Add instance/owner labelled series (one per instance each).
+    per_instance: bool = false,
+};
+
 /// One `[actions.<name>]` table (§5).
 pub const Action = struct {
     name: []const u8,
@@ -260,6 +270,7 @@ pub const Config = struct {
     security: Security = .{},
     agents: Agents = .{},
     governor: Governor = .{},
+    metrics: Metrics = .{},
     actions: []const Action = &.{},
 };
 
@@ -708,6 +719,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
                 return P.mk(arena, try k(arena, pre, "cpu_weight"), "actions.{s}.cpu_weight must be in 1..10000, got {d}", .{ a.name, w });
         }
     }
+    if (c.metrics.listen.len > 0 and listen.parse(c.metrics.listen) == null)
+        return P.mk(arena, "metrics.listen", "metrics.listen must be \"\" (off) or a numeric host:port such as \"127.0.0.1:9464\" or \"[::1]:9464\", got \"{s}\"", .{c.metrics.listen});
     const g = c.governor;
     if (g.max_live_turns > 4096) return P.mk(arena, "governor.max_live_turns", "governor.max_live_turns must be 0 (auto) or 1..4096, got {d}", .{g.max_live_turns});
     if (g.turn_memory_estimate != 0 and (g.turn_memory_estimate < 4 << 20 or g.turn_memory_estimate > h.memory))
@@ -963,6 +976,7 @@ pub const Changes = struct {
     security: bool = false,
     agents: bool = false,
     governor: bool = false,
+    metrics: bool = false,
     actions: bool = false,
 
     pub fn any(c: Changes) bool {
@@ -1130,6 +1144,11 @@ pub const default_template =
     \\memory_pressure_max = 30.0 # memory.pressure some avg10 (%) that holds the queue; 0 = off
     \\max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
     \\queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
+    \\
+    \\[metrics]
+    \\# Prometheus text endpoint (GET /metrics), no auth: keep it on loopback. Read at daemon start.
+    \\listen = ""                # "" = off; e.g. "127.0.0.1:9464"
+    \\per_instance = false       # add instance/owner labelled series (one per instance each)
     \\
     \\# Actions run a command in an instance when an event arrives. Example:
     \\# [actions.review]

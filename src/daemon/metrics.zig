@@ -1,0 +1,537 @@
+//! Card c4-top: daemon-side metrics. The Collector keeps O(1) counters fed
+//! by the server (turn ended, queue wait at dispatch) and builds a
+//! protocol.metrics.Snapshot on demand from backend status + list rows.
+//! Nothing here runs per tick: the cost is paid only when a `metrics`
+//! request or a scrape arrives (see the 1500-instance bench test).
+//! Also: the `[metrics] listen` TCP socket and its tiny HTTP/1.0 parser,
+//! host readings (/proc/meminfo, /proc/pressure), and the restart counter.
+const std = @import("std");
+const linux = std.os.linux;
+const protocol = @import("../protocol/root.zig");
+const config = @import("../config/root.zig");
+const be = @import("backend.zig");
+const pm = protocol.metrics;
+
+/// Recent queue waits kept for p50/p95.
+pub const ring_len = 1024;
+
+const Seen = struct {
+    kind: pm.Kind,
+    tokens: u64,
+    requests: u64,
+    /// Wall ms of the last turn end seen by this daemon; 0 = none.
+    last_turn_ms: i64,
+    gen: u32,
+};
+
+pub const Collector = struct {
+    gpa: std.mem.Allocator,
+    counters: pm.Counters = .{},
+    ring: [ring_len]u32 = @splat(0),
+    ring_n: usize = 0,
+    ring_i: usize = 0,
+    /// Per instance name (gpa keys): last gateway totals, so a destroyed
+    /// instance's tokens move to `retired` and the totals never go down.
+    seen: std.StringHashMapUnmanaged(Seen) = .empty,
+    retired_tokens: [pm.n_kinds]u64 = @splat(0),
+    retired_requests: [pm.n_kinds]u64 = @splat(0),
+    gen: u32 = 0,
+    restarts: u64 = 0,
+    per_instance: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator) Collector {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(c: *Collector) void {
+        var it = c.seen.keyIterator();
+        while (it.next()) |k| c.gpa.free(k.*);
+        c.seen.deinit(c.gpa);
+    }
+
+    /// A queued turn started after waiting `waited_ms` (0 for a turn that
+    /// started at once).
+    pub fn turnStarted(c: *Collector, waited_ms: u64) void {
+        var b: usize = pm.wait_buckets_ms.len;
+        for (pm.wait_buckets_ms, 0..) |ub, i| if (waited_ms <= ub) {
+            b = i;
+            break;
+        };
+        c.counters.wait_buckets[b] += 1;
+        c.counters.wait_sum_ms +|= waited_ms;
+        c.counters.wait_count += 1;
+        c.ring[c.ring_i] = @intCast(@min(waited_ms, std.math.maxInt(u32)));
+        c.ring_i = (c.ring_i + 1) % ring_len;
+        c.ring_n = @min(c.ring_n + 1, ring_len);
+    }
+
+    /// A turn ended. `kind` from its result ("" = unknown: taken from the
+    /// last snapshot that saw the instance).
+    pub fn turnEnded(c: *Collector, name: []const u8, kind: []const u8, result: pm.TurnResult, wall_ms: i64) void {
+        var k: pm.Kind = if (kind.len > 0) pm.Kind.of(kind) else .other;
+        if (c.seen.getPtr(name)) |s| {
+            if (kind.len == 0) k = s.kind;
+            s.last_turn_ms = wall_ms;
+        } else if (c.gpa.dupe(u8, name)) |key| {
+            c.seen.put(c.gpa, key, .{ .kind = k, .tokens = 0, .requests = 0, .last_turn_ms = wall_ms, .gen = c.gen }) catch c.gpa.free(key);
+        } else |_| {}
+        c.counters.turns[@intFromEnum(k)][@intFromEnum(result)] += 1;
+    }
+
+    /// Classify a finished turn from the server's view and the backend's
+    /// final answer.
+    pub fn classify(end: be.TurnEnd, result: be.Outcome(std.json.Value)) struct { pm.TurnResult, []const u8 } {
+        const kind: []const u8 = switch (result) {
+            .ok => |v| protocol.getStr(v, "agent") orelse "",
+            .fail => "",
+        };
+        if (end.timed_out) return .{ .timeout, kind };
+        if (end.cancelled) return .{ .cancelled, kind };
+        return switch (result) {
+            .ok => |v| .{ if (protocol.getBool(v, "ok") orelse false) .ok else .failed, kind },
+            .fail => .{ .@"error", kind },
+        };
+    }
+
+    pub const Input = struct {
+        status: be.Status,
+        /// All instances (host-wide numbers count every one).
+        rows: []const be.InstanceRow,
+        /// Parallel to rows: owner uid (null = unknown) and whether the
+        /// caller may see the row.
+        owners: []const ?u32,
+        visible: []const bool,
+        /// Instances with a live turn now, and queued turns (name, age).
+        live: []const []const u8,
+        queued: []const Queued,
+        host: pm.Host = .{},
+        now_wall_ms: i64,
+        uptime_ms: u64,
+    };
+    pub const Queued = struct { name: []const u8, age_ms: u64 };
+
+    /// Build the snapshot. O(rows + live + queued + ring); allocations in
+    /// `a` (the request arena) except the `seen` map.
+    pub fn build(c: *Collector, a: std.mem.Allocator, in: Input) error{OutOfMemory}!pm.Snapshot {
+        var s: pm.Snapshot = .{ .now_ms = in.now_wall_ms, .per_instance = c.per_instance };
+        s.host = in.host;
+        s.host.budget = in.status.budget;
+        s.host.used = in.status.used;
+        s.host.storage_used = in.status.storage_used;
+        s.host.storage_limit = in.status.storage_limit;
+        s.host.instances = @intCast(in.rows.len);
+        s.host.uptime_ms = in.uptime_ms;
+        s.host.restarts = c.restarts;
+        s.host.live_turns = @intCast(in.live.len);
+        s.host.queued_turns = @intCast(in.queued.len);
+        if (in.status.turns) |t| {
+            s.host.turn_limit = t.limit;
+            s.host.live_turns = @max(s.host.live_turns, t.live);
+        }
+        // p50/p95: recent dispatches plus the ages of turns still waiting.
+        const nq = @min(in.queued.len, ring_len);
+        const xs = try a.alloc(u64, c.ring_n + nq);
+        for (c.ring[0..c.ring_n], 0..) |x, i| xs[i] = x;
+        for (in.queued[0..nq], 0..) |q, i| xs[c.ring_n + i] = q.age_ms;
+        s.host.wait_p50_ms = pm.percentile(xs, 50);
+        s.host.wait_p95_ms = pm.percentile(xs, 95);
+
+        var busy: std.StringHashMapUnmanaged(pm.State) = .empty;
+        try busy.ensureTotalCapacity(a, @intCast(in.live.len + in.queued.len));
+        for (in.queued) |q| busy.putAssumeCapacity(q.name, .queued);
+        for (in.live) |n| busy.putAssumeCapacity(n, .turn);
+
+        c.gen +%= 1;
+        var live_tokens: [pm.n_kinds]u64 = @splat(0);
+        var live_requests: [pm.n_kinds]u64 = @splat(0);
+        var nvis: usize = 0;
+        for (in.visible) |v| nvis += @intFromBool(v);
+        const rows = try a.alloc(pm.Row, nvis);
+        var n: usize = 0;
+        for (in.rows, 0..) |r, i| {
+            const k = pm.Kind.of(r.agent);
+            const tokens = r.agent_input_tokens +| r.agent_output_tokens;
+            live_tokens[@intFromEnum(k)] +|= tokens;
+            live_requests[@intFromEnum(k)] +|= r.agent_requests;
+            var last_turn: i64 = r.last_active_ms;
+            if (c.seen.getPtr(r.name)) |sn| {
+                // Same name, smaller totals: a new instance replaced it.
+                if (tokens < sn.tokens or r.agent_requests < sn.requests) c.retire(sn);
+                sn.* = .{ .kind = k, .tokens = tokens, .requests = r.agent_requests, .last_turn_ms = sn.last_turn_ms, .gen = c.gen };
+                last_turn = @max(last_turn, sn.last_turn_ms);
+            } else if (c.gpa.dupe(u8, r.name)) |key| {
+                c.seen.put(c.gpa, key, .{ .kind = k, .tokens = tokens, .requests = r.agent_requests, .last_turn_ms = 0, .gen = c.gen }) catch c.gpa.free(key);
+            } else |_| {}
+            if (!in.visible[i]) continue;
+            rows[n] = .{
+                .name = r.name,
+                .owner = in.owners[i] orelse 0,
+                .kind = r.agent,
+                .state = stateOf(r, busy.get(r.name)),
+                .mem = r.memory_current,
+                .mem_max = r.memory_max,
+                .cpu_usec = r.cpu_usec,
+                .storage = r.storage_used,
+                .storage_max = r.storage_max,
+                .tokens_today = r.agent_day_tokens,
+                .tokens_in = r.agent_input_tokens,
+                .tokens_out = r.agent_output_tokens,
+                .requests = r.agent_requests,
+                .last_turn_ms = last_turn,
+            };
+            n += 1;
+        }
+        // Instances gone since the last snapshot: keep their totals.
+        var it = c.seen.iterator();
+        var gone: std.ArrayList([]const u8) = .empty;
+        while (it.next()) |e| if (e.value_ptr.gen != c.gen) {
+            c.retire(e.value_ptr);
+            try gone.append(a, e.key_ptr.*);
+        };
+        for (gone.items) |key| {
+            _ = c.seen.remove(key);
+            c.gpa.free(key);
+        }
+        for (0..pm.n_kinds) |k| {
+            s.counters.tokens[k] = c.retired_tokens[k] +| live_tokens[k];
+            s.counters.requests[k] = c.retired_requests[k] +| live_requests[k];
+        }
+        const tok = s.counters.tokens;
+        const req = s.counters.requests;
+        s.counters = c.counters;
+        s.counters.tokens = tok;
+        s.counters.requests = req;
+        s.rows = rows[0..n];
+        s.hidden = @intCast(in.rows.len - n);
+        return s;
+    }
+
+    fn retire(c: *Collector, sn: *Seen) void {
+        c.retired_tokens[@intFromEnum(sn.kind)] +|= sn.tokens;
+        c.retired_requests[@intFromEnum(sn.kind)] +|= sn.requests;
+        sn.tokens = 0;
+        sn.requests = 0;
+    }
+};
+
+/// The state `top` shows: storage stops first (they explain everything
+/// else), then a live or queued turn, then the lifecycle state.
+pub fn stateOf(r: be.InstanceRow, busy: ?pm.State) pm.State {
+    if (std.mem.eql(u8, r.storage_action, "frozen")) return .frozen_storage;
+    if (std.mem.eql(u8, r.storage_action, "evicted")) return .evicted;
+    if (busy) |b| return b;
+    const eq = std.mem.eql;
+    if (eq(u8, r.state, "active")) return .running;
+    if (eq(u8, r.state, "evicted")) return .hibernated;
+    if (eq(u8, r.state, "queued")) return .queued;
+    if (eq(u8, r.state, "launch_failed")) return .failed;
+    return .idle;
+}
+
+// ---- host readings ----
+
+fn readSmall(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const k = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(k) != .SUCCESS or k == 0) break;
+        n += k;
+    }
+    return buf[0..n];
+}
+
+/// `Key:   123 kB` from /proc/meminfo, in bytes.
+pub fn meminfoKey(text: []const u8, key: []const u8) ?u64 {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, key) or line.len <= key.len or line[key.len] != ':') continue;
+        var f = std.mem.tokenizeScalar(u8, line[key.len + 1 ..], ' ');
+        const v = std.fmt.parseInt(u64, f.next() orelse return null, 10) catch return null;
+        const unit = f.next() orelse "";
+        return if (std.mem.eql(u8, unit, "kB")) v * 1024 else v;
+    }
+    return null;
+}
+
+/// `some avg10=1.23 ...` -> 1.23; NaN when absent.
+pub fn psiSome(text: []const u8) f64 {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "some ")) continue;
+        const i = std.mem.indexOf(u8, line, "avg10=") orelse return std.math.nan(f64);
+        var end = i + 6;
+        while (end < line.len and line[end] != ' ') end += 1;
+        return std.fmt.parseFloat(f64, line[i + 6 .. end]) catch std.math.nan(f64);
+    }
+    return std.math.nan(f64);
+}
+
+/// Host memory, swap and PSI (4 small /proc reads).
+pub fn readHost() pm.Host {
+    var h: pm.Host = .{};
+    var b: [4096]u8 = undefined;
+    if (readSmall("/proc/meminfo", &b)) |t| {
+        h.mem_total = meminfoKey(t, "MemTotal") orelse 0;
+        h.mem_available = meminfoKey(t, "MemAvailable") orelse 0;
+        h.swap_total = meminfoKey(t, "SwapTotal") orelse 0;
+        h.swap_used = h.swap_total -| (meminfoKey(t, "SwapFree") orelse h.swap_total);
+    }
+    var pb: [256]u8 = undefined;
+    if (readSmall("/proc/pressure/cpu", &pb)) |t| h.psi_cpu = psiSome(t);
+    if (readSmall("/proc/pressure/memory", &pb)) |t| h.psi_mem = psiSome(t);
+    if (readSmall("/proc/pressure/io", &pb)) |t| h.psi_io = psiSome(t);
+    return h;
+}
+
+// ---- restart counter ----
+
+/// Count this start in `<data_dir>/daemon.starts`; returns restarts (starts
+/// minus the first). Best effort: 0 if the file cannot be kept.
+pub fn bumpRestarts(data_dir: []const u8) u64 {
+    var pb: [4096]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "{s}/daemon.starts", .{data_dir}) catch return 0;
+    var b: [32]u8 = undefined;
+    var starts: u64 = 0;
+    if (readSmall(path, &b)) |t| starts = std.fmt.parseInt(u64, std.mem.trim(u8, t, " \n"), 10) catch 0;
+    starts += 1;
+    const r = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
+    if (linux.errno(r) != .SUCCESS) return starts - 1;
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    const s = std.fmt.bufPrint(&b, "{d}\n", .{starts}) catch return starts - 1;
+    _ = linux.write(fd, s.ptr, s.len);
+    return starts - 1;
+}
+
+// ---- the [metrics] listen endpoint ----
+
+/// Bind + listen (non-blocking, CLOEXEC, SO_REUSEADDR) on a parsed
+/// `metrics.listen`.
+pub fn listenTcp(addr: config.listen.Addr) !i32 {
+    const fam: u32 = if (addr.v6) linux.AF.INET6 else linux.AF.INET;
+    const r = linux.socket(fam, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(r) != .SUCCESS) return error.SocketFailed;
+    const fd: i32 = @intCast(r);
+    errdefer _ = linux.close(fd);
+    const one: c_int = 1;
+    _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(c_int));
+    const port_be = std.mem.nativeToBig(u16, addr.port);
+    const br = if (addr.v6) blk: {
+        var sa: linux.sockaddr.in6 = .{ .port = port_be, .flowinfo = 0, .addr = addr.ip, .scope_id = 0 };
+        break :blk linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in6));
+    } else blk: {
+        var sa: linux.sockaddr.in = .{ .port = port_be, .addr = @bitCast(addr.ip[0..4].*) };
+        break :blk linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+    };
+    switch (linux.errno(br)) {
+        .SUCCESS => {},
+        .ADDRINUSE => return error.AddressInUse,
+        .ACCES => return error.AccessDenied,
+        .ADDRNOTAVAIL => return error.AddressNotAvailable,
+        else => return error.BindFailed,
+    }
+    if (linux.errno(linux.listen(fd, 16)) != .SUCCESS) return error.ListenFailed;
+    return fd;
+}
+
+/// Request heads longer than this are refused (431).
+pub const max_request = 4096;
+
+pub const HttpReq = union(enum) {
+    /// Need more bytes.
+    partial,
+    /// GET /metrics (or /): serve the exposition.
+    metrics,
+    /// Answer with this status line and close.
+    reject: []const u8,
+};
+
+/// Parse what arrived so far of an HTTP/1.x request head.
+pub fn parseHttp(buf: []const u8) HttpReq {
+    const end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse std.mem.indexOf(u8, buf, "\n\n") orelse
+        return if (buf.len >= max_request) .{ .reject = "431 Request Header Fields Too Large" } else .partial;
+    const line_end = std.mem.indexOfAny(u8, buf[0..end], "\r\n") orelse end;
+    var it = std.mem.tokenizeScalar(u8, buf[0..line_end], ' ');
+    const method = it.next() orelse return .{ .reject = "400 Bad Request" };
+    const target = it.next() orelse return .{ .reject = "400 Bad Request" };
+    const ver = it.next() orelse return .{ .reject = "400 Bad Request" };
+    if (!std.mem.startsWith(u8, ver, "HTTP/1.")) return .{ .reject = "400 Bad Request" };
+    if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "HEAD")) return .{ .reject = "405 Method Not Allowed" };
+    const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    if (std.mem.eql(u8, path, "/metrics") or std.mem.eql(u8, path, "/")) return .metrics;
+    return .{ .reject = "404 Not Found" };
+}
+
+/// A complete HTTP/1.0 response (Connection: close).
+pub fn httpResponse(a: std.mem.Allocator, status: []const u8, body: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "HTTP/1.0 {s}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body });
+}
+
+// ---- tests ----
+
+test "host readers parse /proc formats" {
+    const mi = "MemTotal:        8131764 kB\nMemFree:  1 kB\nMemAvailable:    3411000 kB\nSwapTotal:       8388604 kB\nSwapFree:        5234000 kB\n";
+    try std.testing.expectEqual(@as(?u64, 8131764 * 1024), meminfoKey(mi, "MemTotal"));
+    try std.testing.expectEqual(@as(?u64, 3411000 * 1024), meminfoKey(mi, "MemAvailable"));
+    try std.testing.expectEqual(@as(?u64, null), meminfoKey(mi, "Mem"));
+    try std.testing.expectEqual(@as(f64, 2.5), psiSome("some avg10=2.50 avg60=0.00 avg300=0.00 total=1\nfull avg10=9.00 avg60=0 avg300=0 total=0\n"));
+    try std.testing.expect(std.math.isNan(psiSome("full avg10=1.00\n")));
+    try std.testing.expect(std.math.isNan(psiSome("some avg10=zz avg60=1\n")));
+    // The live host: readable, sane.
+    const h = readHost();
+    try std.testing.expect(h.mem_total > 0 and h.mem_available <= h.mem_total);
+}
+
+test "http request parsing" {
+    try std.testing.expect(parseHttp("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n") == .metrics);
+    try std.testing.expect(parseHttp("GET /metrics?x=1 HTTP/1.0\r\n\r\n") == .metrics);
+    try std.testing.expect(parseHttp("GET /metrics HTTP/1.1\r\nHost: x\r\n") == .partial);
+    try std.testing.expectEqualStrings("404 Not Found", parseHttp("GET /nope HTTP/1.1\r\n\r\n").reject);
+    try std.testing.expectEqualStrings("405 Method Not Allowed", parseHttp("POST /metrics HTTP/1.1\r\n\r\n").reject);
+    try std.testing.expectEqualStrings("400 Bad Request", parseHttp("garbage\r\n\r\n").reject);
+    const big = [_]u8{'a'} ** max_request;
+    try std.testing.expectEqualStrings("431 Request Header Fields Too Large", parseHttp(&big).reject);
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const r = try httpResponse(ar.allocator(), "200 OK", "x 1\n");
+    try std.testing.expect(std.mem.endsWith(u8, r, "Content-Length: 4\r\nConnection: close\r\n\r\nx 1\n"));
+}
+
+test "tcp listener binds loopback and refuses a taken port" {
+    const fd = try listenTcp(config.listen.parse("127.0.0.1:0") orelse .{ .v6 = false, .ip = .{ 127, 0, 0, 1 } ++ @as([12]u8, @splat(0)), .port = 0 });
+    defer _ = linux.close(fd);
+    var sa: linux.sockaddr.in = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+    try std.testing.expect(linux.errno(linux.getsockname(fd, @ptrCast(&sa), &len)) == .SUCCESS);
+    const port = std.mem.bigToNative(u16, sa.port);
+    try std.testing.expect(port != 0);
+    try std.testing.expectError(error.AddressInUse, listenTcp(.{ .v6 = false, .ip = .{ 127, 0, 0, 1 } ++ @as([12]u8, @splat(0)), .port = port }));
+}
+
+test "collector: states, visibility, counters, retired tokens" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var c = Collector.init(std.testing.allocator);
+    defer c.deinit();
+    c.turnStarted(50);
+    c.turnStarted(20_000);
+    c.turnEnded("a", "claude", .ok, 1000);
+    c.turnEnded("zz", "", .@"error", 1000);
+    const rows = [_]be.InstanceRow{
+        .{ .name = "a", .state = "active", .agent = "claude", .agent_input_tokens = 10, .agent_output_tokens = 5, .agent_requests = 2 },
+        .{ .name = "b", .state = "evicted", .agent = "codex", .agent_input_tokens = 7 },
+        .{ .name = "c", .state = "active", .storage_action = "frozen" },
+        .{ .name = "d", .state = "idle" },
+    };
+    const owners = [_]?u32{ 1000, 1000, 0, 0 };
+    const vis = [_]bool{ true, true, false, true };
+    const st: be.Status = .{ .mode = "root", .rung = "full", .budget = 100, .used = 10, .active = 1, .total = 4 };
+    var s = try c.build(a, .{ .status = st, .rows = &rows, .owners = &owners, .visible = &vis, .live = &.{"a"}, .queued = &.{.{ .name = "d", .age_ms = 4000 }}, .now_wall_ms = 5, .uptime_ms = 9 });
+    try std.testing.expectEqual(@as(usize, 3), s.rows.len);
+    try std.testing.expectEqual(@as(u32, 1), s.hidden);
+    try std.testing.expectEqual(pm.State.turn, s.rows[0].state);
+    try std.testing.expectEqual(pm.State.hibernated, s.rows[1].state);
+    try std.testing.expectEqual(pm.State.queued, s.rows[2].state);
+    try std.testing.expectEqual(@as(i64, 1000), s.rows[0].last_turn_ms);
+    try std.testing.expectEqual(@as(u64, 1), s.counters.turns[@intFromEnum(pm.Kind.claude)][@intFromEnum(pm.TurnResult.ok)]);
+    try std.testing.expectEqual(@as(u64, 1), s.counters.turns[@intFromEnum(pm.Kind.other)][@intFromEnum(pm.TurnResult.@"error")]);
+    try std.testing.expectEqual(@as(u64, 15), s.counters.tokens[@intFromEnum(pm.Kind.claude)]);
+    try std.testing.expectEqual(@as(u64, 7), s.counters.tokens[@intFromEnum(pm.Kind.codex)]);
+    try std.testing.expectEqual(@as(u64, 2), s.counters.wait_count);
+    try std.testing.expectEqual(@as(u64, 4000), s.host.wait_p50_ms);
+    try std.testing.expectEqual(@as(u64, 20_000), s.host.wait_p95_ms);
+    try std.testing.expectEqual(@as(u32, 1), s.host.live_turns);
+    try std.testing.expectEqual(pm.State.frozen_storage, stateOf(rows[2], .turn));
+    // "a" destroyed: its tokens stay counted; "b" replaced by a fresh
+    // same-name instance with fewer tokens: the old ones are retired too.
+    const rows2 = [_]be.InstanceRow{.{ .name = "b", .state = "active", .agent = "codex", .agent_input_tokens = 1 }};
+    s = try c.build(a, .{ .status = st, .rows = &rows2, .owners = &.{0}, .visible = &.{true}, .live = &.{}, .queued = &.{}, .now_wall_ms = 6, .uptime_ms = 10 });
+    try std.testing.expectEqual(@as(u64, 15), s.counters.tokens[@intFromEnum(pm.Kind.claude)]);
+    try std.testing.expectEqual(@as(u64, 8), s.counters.tokens[@intFromEnum(pm.Kind.codex)]);
+    try std.testing.expectEqual(@as(u32, 1), c.seen.count());
+}
+
+test "classify turn results" {
+    const ok: be.Outcome(std.json.Value) = .{ .fail = .{ .code = "x", .message = "y" } };
+    try std.testing.expectEqual(pm.TurnResult.@"error", Collector.classify(.{ .exited = true }, ok)[0]);
+    try std.testing.expectEqual(pm.TurnResult.timeout, Collector.classify(.{ .timed_out = true }, ok)[0]);
+    try std.testing.expectEqual(pm.TurnResult.cancelled, Collector.classify(.{ .cancelled = true }, ok)[0]);
+}
+
+// Per-request cost at 1500 instances (card c4-top acceptance 3): build the
+// snapshot, encode it as the wire JSON, decode it as the client does, and
+// render the Prometheus text with per-instance series. Prints the timings
+// (ReleaseFast numbers are in the PR report). Nothing of this runs per
+// tick: the server's tick does no metrics work at all.
+test "bench: metrics snapshot for 1500 instances" {
+    const n = 1500;
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const rows = try a.alloc(be.InstanceRow, n);
+    const owners = try a.alloc(?u32, n);
+    const vis = try a.alloc(bool, n);
+    const live = try a.alloc([]const u8, 64);
+    const queued = try a.alloc(Collector.Queued, 500);
+    for (rows, 0..) |*r, i| {
+        r.* = .{ .name = try std.fmt.allocPrint(a, "agent-{d:0>5}", .{i}), .state = if (i % 3 == 0) "active" else "evicted", .agent = if (i % 2 == 0) "claude" else "codex", .memory_current = 40 << 20, .memory_max = 1 << 30, .cpu_usec = i * 1000, .storage_used = 5 << 20, .storage_max = 5 << 30, .agent_input_tokens = i * 10, .agent_output_tokens = i, .agent_requests = i, .agent_day_tokens = i, .last_active_ms = 1_700_000_000_000 };
+        owners[i] = @intCast(1000 + i % 20);
+        vis[i] = true;
+    }
+    for (live, 0..) |*l, i| l.* = rows[i * 7].name;
+    for (queued, 0..) |*q, i| q.* = .{ .name = rows[i * 3 + 1].name, .age_ms = i * 10 };
+    var c = Collector.init(gpa);
+    defer c.deinit();
+    for (0..ring_len) |i| c.turnStarted(i * 37 % 60_000);
+    const st: be.Status = .{ .mode = "root", .rung = "full", .budget = 6 << 30, .used = 3 << 30, .active = 500, .total = n };
+    const in: Collector.Input = .{ .status = st, .rows = rows, .owners = owners, .visible = vis, .live = live, .queued = queued, .host = readHost(), .now_wall_ms = 1, .uptime_ms = 1 };
+
+    const rounds = 20;
+    var t_build: u64 = 0;
+    var t_json: u64 = 0;
+    var t_decode: u64 = 0;
+    var t_prom: u64 = 0;
+    var json_len: usize = 0;
+    var prom_len: usize = 0;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (0..rounds) |_| {
+        var ra = std.heap.ArenaAllocator.init(gpa);
+        defer ra.deinit();
+        const x = ra.allocator();
+        var t0 = nowNs();
+        const s = try c.build(x, in);
+        t_build += nowNs() - t0;
+        t0 = nowNs();
+        const text = try std.json.Stringify.valueAlloc(x, try pm.toJson(x, &s), .{});
+        t_json += nowNs() - t0;
+        json_len = text.len;
+        t0 = nowNs();
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, x, text, .{});
+        const back = try pm.fromJson(x, v);
+        t_decode += nowNs() - t0;
+        try std.testing.expectEqual(@as(usize, n), back.rows.len);
+        out.clearRetainingCapacity();
+        t0 = nowNs();
+        try pm.writePrometheus(&out.writer, &s, true);
+        t_prom += nowNs() - t0;
+        prom_len = out.written().len;
+    }
+    std.debug.print("\n[c4-top bench] {d} instances, mean of {d}: build {d} us, json encode {d} us ({d} bytes), client decode {d} us, prometheus per_instance {d} us ({d} bytes); per tick: 0 (no metrics work in the tick)\n", .{ n, rounds, t_build / rounds / 1000, t_json / rounds / 1000, json_len, t_decode / rounds / 1000, t_prom / rounds / 1000, prom_len });
+    // The wire line must fit protocol.max_line with room to spare.
+    try std.testing.expect(json_len < protocol.max_line / 2);
+    // Bound (debug build, shared host): well under one 1 s tick.
+    try std.testing.expect((t_build + t_json) / rounds < 250 * std.time.ns_per_ms);
+}
+
+fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}

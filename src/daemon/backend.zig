@@ -77,6 +77,9 @@ pub const InstanceRow = struct {
     storage_reason: []const u8 = "",
     /// What storage did to it: frozen, evicted, refused; "" = nothing.
     storage_action: []const u8 = "",
+    /// c4-top: instance cgroup cpu.stat usage_usec (cumulative); 0 = no
+    /// cgroup or unreadable.
+    cpu_usec: u64 = 0,
 };
 
 pub const SpawnSpec = struct {
@@ -265,6 +268,9 @@ pub const Status = struct {
     /// `total` are host-wide counters.
     /// Turn admission numbers (card a2-admit); null = no agent turns.
     turns: ?Turns = null,
+    /// c4-top: measured instance storage in total and host.storage.
+    storage_used: u64 = 0,
+    storage_limit: u64 = 0,
     pub const Queued = struct { name: []const u8, reason: []const u8 };
     pub const Turns = struct {
         live: u32,

@@ -1396,7 +1396,12 @@ pub const Modules = struct {
     fn rowBase(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         const name = meta.idSlice();
         var cur: u64 = 0;
-        if (self.groupFor(name)) |g| cur = cgroup.memoryCurrent(self.io, g.*) catch 0;
+        var cpu_usec: u64 = 0;
+        if (self.groupFor(name)) |g| {
+            cur = cgroup.memoryCurrent(self.io, g.*) catch 0;
+            var cb: [1024]u8 = undefined;
+            if (cgroup.fs.read(g.fd, "cpu.stat", &cb)) |cs| cpu_usec = keyedU64(cs, "usage_usec") orelse 0 else |_| {}
+        }
         var state: []const u8 = @tagName(meta.state);
         for (self.pending.items) |p| if (std.mem.eql(u8, p.name, name)) {
             state = "queued";
@@ -1420,6 +1425,7 @@ pub const Modules = struct {
             .storage_inodes = if (si) |i| i.inodes else 0,
             .storage_reason = if (si) |i| (if (i.host_over and !i.exceeded) "host.storage exceeded" else if (i.exceeded) reasonText(a, i) else "") else "",
             .storage_action = if (si) |i| (if (i.evicted) "evicted" else if (i.frozen) "frozen" else if (storage.stops(i)) "refused" else "") else "",
+            .cpu_usec = cpu_usec,
         };
     }
 
@@ -2867,6 +2873,8 @@ pub const Modules = struct {
             .data_dir = self.paths.data_dir,
             .config_path = configFile(a, self.paths),
             .degraded = self.currentDegraded(a),
+            .storage_used = self.stor.hostUsed(),
+            .storage_limit = self.cfg.host.storage,
         };
         st.details = det.items;
         st.queued = queued.items;

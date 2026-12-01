@@ -622,7 +622,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.pos.items.len == 1) try o.str(a, "name", p.pos.items[0]) else if (p.rest.len == 1) try o.str(a, "name", p.rest[0]) else return null;
             return o.value();
         },
-        .config_reload, .ping, .shutdown, .hello => {
+        .config_reload, .ping, .shutdown, .hello, .metrics => {
             if (args.len != 0) return error.BadArgs;
             return null;
         },
