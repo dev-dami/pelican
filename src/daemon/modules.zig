@@ -3722,6 +3722,15 @@ pub const Modules = struct {
             det.append(a, pr(a, "journal: {s} ({s})", .{ @tagName(jh), self.jdiag.message() }) catch "") catch {};
         const avg: u64 = if (active > 0) used / active else self.cfg.instance.memory_default;
         det.append(a, capacityLine(a, self.budget().pool(), avg, self.cfg.runtime.max_active_instances)) catch {};
+        // dx-secrets r1: how codex reaches OpenAI (auth.json mode is past
+        // the gateway: no grant, model allowlist or budget holds there).
+        const ag = &self.cfg.agents;
+        det.append(a, if (ag.@"creds.openai_api_key_file".len > 0)
+            "codex creds: gateway key mode (agents.creds.openai_api_key_file; OpenAI grants, models and budgets enforced)"
+        else if (ag.@"creds.codex_auth_json_file".len > 0)
+            "codex creds: auth.json mode (agents.creds.codex_auth_json_file; the instance can read the login and reaches OpenAI past the gateway: no OpenAI grants, models or budgets)"
+        else
+            "codex creds: none") catch {};
         // The capacity line is an estimate at the average size, not the
         // admission limit: admission reserves each instance's memory_min
         // and shares the rest elastically.

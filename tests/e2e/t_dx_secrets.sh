@@ -12,6 +12,11 @@
 # the scope); a git clone through the gateway's insteadOf rewrite against a
 # local smart-HTTP server that wants the real token; no real key anywhere in
 # the instance's env, the data dir or the daemon log; bad tables refused.
+# r1: project: grants match only the project recorded at spawn (`spawn
+# --project`, listed owners only; a name prefix grants nothing), instance:
+# grants bind to the per-spawn unique id (a reused name does not inherit),
+# an upstream echoing the key never reaches the agent, the ledger's day
+# counters are saved to the data dir.
 # Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-dxs-<pid> (root),
 # users ptdxssb<pid> (sandbox) / ptdxs<pid> (--rootless); removes exactly
 # those. No real API (fake keys, 127.0.0.1 only).
@@ -137,9 +142,15 @@ gateway.allow_http_loopback = true
 file = "$work/keys/acme"
 grant = ["*"]
 
+[projects.web]
+owners = ["$(id -u)"]
+
+[projects.locked]
+owners = ["4242424"]
+
 [secrets.or-key]
 file = "$work/keys/or"
-grant = ["project:web", "instance:solo"]
+grant = ["project:web"$OR_EXTRA]
 
 [secrets.gh]
 kind = "git-token"
@@ -192,6 +203,7 @@ session_id = "none"
 $1
 EOF
 }
+OR_EXTRA=""
 write_config ""
 cp "$PELICAN_CONFIG_DIR/pelican.toml" "$work/good.toml"
 write_config $'[providers.broken]\nupstream = "https://example.com"\n'
@@ -226,7 +238,7 @@ out="$(P turn web-1 m2 2>&1)"
 check "acme: a model outside the allowlist is refused (403 naming it)" grep -q "model 'm2' is not allowed on 'acme'" <<<"$out" || diag "$out"
 
 # 2. openrouter preset, token budget (output cap inserted, Content-Length kept), requests budget.
-P spawn web-2 --agent chat-or >/dev/null 2>&1 || notok "spawn web-2"
+P spawn web-2 --agent chat-or --project web >/dev/null 2>&1 || notok "spawn web-2 --project web"
 out="$(P turn web-2 some/model 2>&1)"
 check "openrouter preset: the call reached the mock with the real bearer key" bash -c 'grep -q "chat-ok keyed" <<<"$1" && grep -q "\"url\":\"/api/v1/chat/completions\",\"key\":\"$2\"" "$3"' _ "$out" "$key_or" "$chatlog" || { diag "$out"; diag "$(tail -3 "$chatlog")"; }
 check "openrouter preset: max_tokens inserted under the token budget, sent with a Content-Length" bash -c 'tail -1 "$1" | grep -qE "\"max_tokens\":[0-9]+,\"cl\":\"[0-9]+\",\"te\":\"\""' _ "$chatlog" || diag "$(tail -1 "$chatlog")"
@@ -236,6 +248,29 @@ check "requests budget: the 3rd request of the day is refused (429 naming the sc
 P spawn api-1 --agent chat-or >/dev/null 2>&1
 out="$(P turn api-1 some/model 2>&1)"
 check "grant: or-key is not granted to project api (refused, the daemon log says why)" bash -c 'grep -q "not granted to instance" <<<"$1" && grep -q "secret or-key is not granted" "$2"' _ "$out" "$logf" || diag "$out"
+# r1: a name prefix is not a project; only listed owners join one.
+P spawn web-3 --agent chat-or >/dev/null 2>&1
+out="$(P turn web-3 some/model 2>&1)"
+check "project: web-3 spawned without --project gets nothing from project:web (no name-prefix trust)" grep -q "not granted to instance" <<<"$out" || diag "$out"
+out="$(P spawn intruder --agent chat-or --project locked 2>&1)"; rc=$?
+check "project: a uid not listed in [projects.locked] owners cannot join it" bash -c '[[ $1 -ne 0 ]] && grep -q "is not an owner of project .locked." <<<"$2"' _ "$rc" "$out" || diag "$out"
+out="$(P status web-2 2>&1)"
+check "project: status shows the recorded project and the instance id" bash -c 'grep -q "^project: web$" <<<"$1" && grep -qE "^id: +[0-9a-f]{16}$" <<<"$1"' _ "$out" || diag "$out"
+# r1: instance: grants bind to the unique id; a reused name does not inherit.
+P spawn solo --agent chat-or >/dev/null 2>&1 || notok "spawn solo"
+sid="$(P status solo 2>/dev/null | sed -n 's/^id: *//p')"
+OR_EXTRA=", \"instance:$sid\""
+write_config ""
+out="$(P config reload 2>&1)" || diag "$out"
+out="$(P turn solo some/model 2>&1)"
+check "instance: grant by id: solo ($sid) uses or-key" grep -q "chat-ok keyed" <<<"$out" || diag "$out"
+P destroy solo >/dev/null 2>&1
+P spawn solo --agent chat-or >/dev/null 2>&1 || notok "respawn solo"
+sid2="$(P status solo 2>/dev/null | sed -n 's/^id: *//p')"
+out="$(P turn solo some/model 2>&1)"
+check "instance: a destroyed-and-respawned solo ($sid2) does not inherit the grant" bash -c '[[ $1 != "$2" ]] && grep -q "not granted to instance" <<<"$3"' _ "$sid" "$sid2" "$out" || diag "$out"
+lf="$PELICAN_DATA_DIR/gateway-ledger.json"
+check "ledger: day counters saved to the data dir (0600 regular file, web-2's requests on it)" bash -c '[[ -f $1 && ! -L $1 && $(stat -c %a "$1") == 600 ]] && grep -q "instance web-2 on or" "$1"' _ "$lf" || diag "$(ls -l "$lf" 2>&1)"
 
 # 3. git clone through the gateway rewrite.
 P spawn g-1 --agent gitter >/dev/null 2>&1 || notok "spawn g-1"
