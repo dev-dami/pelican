@@ -903,12 +903,15 @@ either table unreadable (a host booted with `ipv6.disable=1` has no tcp6, so
 private forwards are refused there: use a token forward), a read error, an
 over-long line, more than 1 000 000 rows, or the handshake timeout. Only the owner or an
 admin opens or closes one; `[instance.ports] max` (8) per instance. Forwards
-live while the daemon runs (not across a restart) and need a running program
+are saved with the instance (`instances/<n>/ports`, 0600: it holds the
+tokens) and come back after a daemon restart with the same token and local
+port (any free port if that one was taken meanwhile); they need a running program
 or, for an agent instance, its namespace anchor (turns join the anchor's
 namespace, so forward endpoints, project links and port forwards are there
 for them). An instance re-adopted after a daemon restart gets its forward
-endpoints and project links back in its verified namespace; `pelican port`
-forwards are not persisted and must be opened again. Network changes in the
+endpoints and project links back in its verified namespace; saved
+`pelican port` forwards listen again once the instance runs (`port list`
+shows them meanwhile, not listening). Network changes in the
 config apply at each instance's next launch.
 
 ### Lifecycle policies (`[lifecycle.<name>]`)
