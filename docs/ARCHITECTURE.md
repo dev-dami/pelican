@@ -672,7 +672,11 @@ turn timeout.
   loopback address), TLS via std `tls.Client` over fd-backed `std.Io`
   reader/writer (system CA bundle loaded once, host name verified),
   forward the body (Content-Length as is, chunked re-chunked without
-  trailers; CRLF only), then parse the response head (ambiguous framing
+  trailers; CRLF only; under a budget an OpenAI Content-Length body is
+  read whole first, up to `max_request_body` (413 past it), so an
+  inserted `max_output_tokens` goes with the new Content-Length:
+  `readBody` + `capInPlace`; request bodies are never chunked upstream
+  unless the client sent them chunked), then parse the response head (ambiguous framing
   refused), pass only allowlisted headers (`forwardedResponseHeader`,
   values scrubbed) and re-frame the body as chunks as it arrives, through
   `Scrub` (the real key replaced across read boundaries) while

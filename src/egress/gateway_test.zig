@@ -605,9 +605,62 @@ test "gateway: the budget is reserved per request (max_tokens), settled on usage
     try testing.expectEqual(sent, mock.requests.load(.acquire));
 }
 
-test "gateway: under a budget an OpenAI body's max_output_tokens is capped, or inserted when absent" {
+/// The upstream request `seen` by the mock: its head and its body (decoded
+/// when chunked).
+const Seen = struct {
+    b: [4096]u8 = undefined,
+    n: usize = 0,
+    head: []const u8 = "",
+    pub fn payload(k: *@This(), x: []const u8) void {
+        @memcpy(k.b[k.n..][0..x.len], x);
+        k.n += x.len;
+    }
+    fn of(k: *@This(), seen_: []const u8) ![]const u8 {
+        k.n = 0;
+        const e = std.mem.indexOf(u8, seen_, "\r\n\r\n") orelse return error.NoHead;
+        k.head = seen_[0 .. e + 4];
+        const rest = seen_[e + 4 ..];
+        if (std.mem.indexOf(u8, k.head, "Transfer-Encoding: chunked\r\n") != null) {
+            var d: gw.Dechunk = .{};
+            _ = try d.feed(rest, k);
+            try testing.expect(d.done());
+            return k.b[0..k.n];
+        }
+        return rest;
+    }
+    /// The body went with exactly this Content-Length and no Transfer-Encoding.
+    fn expectLength(k: *const @This(), body: []const u8) !void {
+        var lb: [64]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, k.head, try std.fmt.bufPrint(&lb, "\r\nContent-Length: {d}\r\n", .{body.len})) != null);
+        try testing.expect(std.mem.indexOf(u8, k.head, "Transfer-Encoding") == null);
+    }
+};
+
+fn waitSettled(gg: *gw.Gateway, min_used: u64) !void {
+    var w: u32 = 0;
+    while (gg.dayUsed() < min_used or gg.reserved != 0) : (w += 10) {
+        if (w > 3000) return error.TestTimeout;
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+}
+
+/// POST `body` to `path` with `framing` headers ("" = Content-Length).
+fn sendTo(port: u16, path: []const u8, auth: []const u8, framing: []const u8, body: []const u8, out: []u8) ![]const u8 {
+    const fd = try connectLoop(port);
+    defer proxy.closeFd(fd);
+    var rb: [1024]u8 = undefined;
+    var lb: [64]u8 = undefined;
+    const fr = if (framing.len > 0) framing else try std.fmt.bufPrint(&lb, "Content-Length: {d}\r\n", .{body.len});
+    const req = try std.fmt.bufPrint(&rb, "POST {s} HTTP/1.1\r\n{s}\r\n{s}\r\n{s}", .{ path, auth, fr, body });
+    _ = linux.write(fd, req.ptr, req.len);
+    return out[0..readUntil(fd, out, 0, "\r\n0\r\n\r\n", 3000)];
+}
+
+test "gateway: under a budget an OpenAI body's max_output_tokens is capped, or inserted when absent (sent with its Content-Length, never chunked)" {
     const ml = try gw.listenHostLoopback();
-    var mock: Mock = .{ .lfd = ml.fd, .port = ml.port, .until = "\r\n0\r\n\r\n" };
+    // Every body here ends at its only '}'.
+    var mock: Mock = .{ .lfd = ml.fd, .port = ml.port, .until = "}" };
     defer proxy.closeFd(ml.fd);
     mock.auto_go.store(true, .release);
     mock.thread = try std.Thread.spawn(.{}, Mock.run, .{&mock});
@@ -624,65 +677,89 @@ test "gateway: under a budget an OpenAI body's max_output_tokens is capped, or i
         .token = token,
         .openai = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-oai-REAL-test-key", .style = .bearer },
         .max_tokens_per_day = 1000,
+        .max_request_body = 64,
     });
     defer g.stop();
     var buf: [4096]u8 = undefined;
-    const send = struct {
-        fn f(port: u16, tok: []const u8, body: []const u8, out: []u8) ![]const u8 {
-            const fd = try connectLoop(port);
-            defer proxy.closeFd(fd);
-            var rb: [512]u8 = undefined;
-            const req = try std.fmt.bufPrint(&rb, "POST /openai/v1/responses HTTP/1.1\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ tok, body.len, body });
-            _ = linux.write(fd, req.ptr, req.len);
-            return out[0..readUntil(fd, out, 0, "\r\n0\r\n\r\n", 3000)];
-        }
-    }.f;
-    const wait = struct {
-        fn f(gg: *gw.Gateway, min_used: u64) !void {
-            var w: u32 = 0;
-            while (gg.dayUsed() < min_used or gg.reserved != 0) : (w += 10) {
-                if (w > 3000) return error.TestTimeout;
-                const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-                _ = linux.nanosleep(&ts, null);
-            }
-        }
-    }.f;
+    var ab: [128]u8 = undefined;
+    const auth = try std.fmt.bufPrint(&ab, "Authorization: Bearer {s}", .{&token});
+    const path = "/openai/v1/responses";
+    var seen: Seen = .{};
     // Present and over what is left: rewritten in place (1000 - 40/4 = 990),
-    // sent chunked.
-    var r = try send(gl.port, &token, "{\"model\":\"m\",\"max_output_tokens\":128000}", &buf);
+    // same Content-Length.
+    var r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\",\"max_output_tokens\":128000}", &buf);
     try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-    try wait(g, 1);
-    const Body = struct {
-        b: [4096]u8 = undefined,
-        n: usize = 0,
-        pub fn payload(k: *@This(), x: []const u8) void {
-            @memcpy(k.b[k.n..][0..x.len], x);
-            k.n += x.len;
-        }
-        fn of(k: *@This(), seen_: []const u8) ![]const u8 {
-            k.n = 0;
-            const e = std.mem.indexOf(u8, seen_, "\r\n\r\n") orelse return error.NoHead;
-            var d: gw.Dechunk = .{};
-            _ = try d.feed(seen_[e + 4 ..], k);
-            try testing.expect(d.done());
-            return k.b[0..k.n];
-        }
-    };
-    var body: Body = .{};
-    var seen = mock.seen[0..mock.seen_len];
-    try testing.expect(std.mem.indexOf(u8, seen, "Transfer-Encoding: chunked\r\n") != null);
-    try testing.expect(std.mem.indexOf(u8, seen, "Content-Length") == null);
-    try testing.expectEqualStrings("{\"model\":\"m\",\"max_output_tokens\":990   }", try body.of(seen));
-    const used = g.dayUsed();
-    // Absent: inserted as the last member, what is left minus 13/4 input.
-    r = try send(gl.port, &token, "{\"model\":\"m\"}", &buf);
+    try waitSettled(g, 1);
+    var body = try seen.of(mock.seen[0..mock.seen_len]);
+    try testing.expectEqualStrings("{\"model\":\"m\",\"max_output_tokens\":990   }", body);
+    try seen.expectLength(body);
+    var used = g.dayUsed();
+    // Absent: inserted as the last member, what is left minus 13/4 input;
+    // the body grew and went with its new Content-Length (jf2-cl).
+    r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\"}", &buf);
     try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-    try wait(g, used + 1);
-    seen = mock.seen[0..mock.seen_len];
+    try waitSettled(g, used + 1);
     var want_buf: [64]u8 = undefined;
-    const want = try std.fmt.bufPrint(&want_buf, "{{\"model\":\"m\",\"max_output_tokens\":{d}}}", .{1000 - used - 3});
-    try testing.expectEqualStrings(want, try body.of(seen));
+    var want = try std.fmt.bufPrint(&want_buf, "{{\"model\":\"m\",\"max_output_tokens\":{d}}}", .{1000 - used - 3});
+    body = try seen.of(mock.seen[0..mock.seen_len]);
+    try testing.expectEqualStrings(want, body);
+    try seen.expectLength(body);
+    // A chunked client body is still forwarded chunked (field inserted).
+    used = g.dayUsed();
+    mock.until = "\r\n0\r\n\r\n";
+    r = try sendTo(gl.port, path, auth, "Transfer-Encoding: chunked\r\n", "d\r\n{\"model\":\"m\"}\r\n0\r\n\r\n", &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+    try waitSettled(g, used + 1);
+    body = try seen.of(mock.seen[0..mock.seen_len]);
+    try testing.expect(std.mem.indexOf(u8, seen.head, "Transfer-Encoding: chunked\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, seen.head, "Content-Length") == null);
+    want = try std.fmt.bufPrint(&want_buf, "{{\"model\":\"m\",\"max_output_tokens\":{d}}}", .{1000 - used - 3});
+    try testing.expectEqualStrings(want, body);
+    // Over [agents.gateway] max_request_body: 413, nothing sent upstream.
+    const sent = mock.requests.load(.acquire);
+    r = try sendTo(gl.port, path, auth, "", "{\"model\":\"m\",\"input\":\"" ++ "x" ** 64 ++ "\"}", &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 413 "));
+    try testing.expect(std.mem.indexOf(u8, r, "max_request_body") != null);
+    try testing.expectEqual(sent, mock.requests.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), g.reserved);
 }
+
+test "gateway: under a budget an Anthropic body's max_tokens is capped in place (Content-Length kept, not buffered)" {
+    const ml = try gw.listenHostLoopback();
+    var mock: Mock = .{ .lfd = ml.fd, .port = ml.port, .until = "}" };
+    defer proxy.closeFd(ml.fd);
+    mock.auto_go.store(true, .release);
+    mock.thread = try std.Thread.spawn(.{}, Mock.run, .{&mock});
+    defer {
+        mock.quit.store(true, .release);
+        mock.go_on.store(true, .release);
+        mock.thread.?.join();
+    }
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{ml.port});
+    const token = try gw.mint();
+    const gl = try gw.listenHostLoopback();
+    const g = try gw.Gateway.startOn(testing.allocator, gl.fd, .{
+        .token = token,
+        .anthropic = .{ .upstream = try gw.parseUpstream(url, true), .key = "sk-ant-REAL-test-key", .style = .x_api_key },
+        .max_tokens_per_day = 1000,
+        // Only the OpenAI insert path buffers: a larger Anthropic body
+        // streams through with no 413.
+        .max_request_body = 16,
+    });
+    defer g.stop();
+    var buf: [4096]u8 = undefined;
+    var ab: [128]u8 = undefined;
+    const auth = try std.fmt.bufPrint(&ab, "x-api-key: {s}", .{&token});
+    var seen: Seen = .{};
+    const r = try sendTo(gl.port, "/anthropic/v1/messages", auth, "", "{\"model\":\"m\",\"max_tokens\":64000}", &buf);
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+    try waitSettled(g, 1);
+    const body = try seen.of(mock.seen[0..mock.seen_len]);
+    try testing.expectEqualStrings("{\"model\":\"m\",\"max_tokens\":992  }", body);
+    try seen.expectLength(body);
+}
+
 
 test "gateway: revoke cuts a streaming response at once" {
     const ml = try gw.listenHostLoopback();

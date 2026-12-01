@@ -220,6 +220,7 @@ anthropic_upstream = ""     # "" = claude_base_url, else https://api.anthropic.c
 openai_upstream = ""        # "" = codex_base_url, else https://api.openai.com/v1
 # allow_http_loopback = false   # tests only: http:// to a loopback mock
 # extra_paths = ["POST /anthropic/v1/messages/batches"]   # more calls to forward
+# max_request_body = "16MiB"   # OpenAI bodies under a budget are buffered to send their new Content-Length; larger: 413
 ```
 
 Key file paths must be absolute (the daemon and `pelican doctor` run in
@@ -269,8 +270,14 @@ what is left. When the cap leaves less output than the request asks for,
 the forwarded body's `max_tokens` (Anthropic) / `max_output_tokens`
 (OpenAI) is rewritten down to the reservation minus the input estimate (in
 place, padded with spaces, nothing else in the body changes); an OpenAI
-request without `max_output_tokens` gets it added as the last member, so
-under a budget OpenAI bodies go upstream chunked. The upstream therefore
+request without `max_output_tokens` gets it added as the last member. A
+request body the client sent with `Content-Length` always goes upstream
+with a `Content-Length`, never chunked: under a budget an OpenAI body is
+buffered whole (up to `[agents.gateway] max_request_body`, default
+`"16MiB"`, 64KiB to 1GiB; a larger one gets 413 and nothing goes upstream),
+rewritten, and sent with its new length. Anthropic bodies are only
+rewritten in place and are never buffered. A body the client sent chunked
+is forwarded chunked. The upstream therefore
 cannot spend past the day's budget by more than the input estimate's error
 (body bytes / 4 against the real tokenizer; for a chunked request body, the
 bytes seen when the cap was decided). What a request costs above its

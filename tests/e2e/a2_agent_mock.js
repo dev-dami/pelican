@@ -117,7 +117,7 @@ http.createServer((req, res) => {
       const key = req.headers['x-api-key'] || (req.headers['authorization'] || '').replace(/^Bearer /, '');
       // REQLOG_GREP=<regex>: log only the body's matches (bounded log for big runs).
       const g = process.env.REQLOG_GREP ? { m: [...new Set(raw.match(new RegExp(process.env.REQLOG_GREP, 'g')) || [])], t: Date.now() } : { body: raw };
-      try { fs.appendFileSync(process.env.REQLOG, JSON.stringify({ url: req.url, key, ...g }) + '\n'); } catch {}
+      try { fs.appendFileSync(process.env.REQLOG, JSON.stringify({ url: req.url, key, cl: req.headers['content-length'], te: req.headers['transfer-encoding'], ...g }) + '\n'); } catch {}
     }
     let body = {};
     try { body = raw ? JSON.parse(raw) : {}; } catch {}

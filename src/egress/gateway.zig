@@ -144,6 +144,7 @@ pub const Status = enum(u16) {
     forbidden = 403,
     not_found = 404,
     request_timeout = 408,
+    payload_too_large = 413,
     too_large = 431,
     too_many = 429,
     not_implemented = 501,
@@ -158,6 +159,7 @@ pub const Status = enum(u16) {
             .forbidden => "Forbidden",
             .not_found => "Not Found",
             .request_timeout => "Request Timeout",
+            .payload_too_large => "Content Too Large",
             .too_large => "Request Header Fields Too Large",
             .too_many => "Too Many Requests",
             .not_implemented => "Not Implemented",
@@ -373,12 +375,13 @@ pub const RewriteError = error{ WriteFailed, BadFraming, Unsupported };
 /// credential, `Accept-Encoding: identity` (usage is read from the body),
 /// the gateway's own framing (bodies are re-framed) and `Connection: close`.
 pub fn rewriteRequest(w: *std.Io.Writer, head: Head, rest: []const u8, r: Route) RewriteError!Rewrite {
-    return rewriteRequestFramed(w, head, rest, r, false);
+    return rewriteRequestFramed(w, head, rest, r, null);
 }
 
-/// `rewriteRequest`; `chunk_up`: a Content-Length body goes upstream
-/// chunked (its length may change: CapField inserts an output cap).
-pub fn rewriteRequestFramed(w: *std.Io.Writer, head: Head, rest: []const u8, r: Route, chunk_up: bool) RewriteError!Rewrite {
+/// `rewriteRequest`; `body_len`: a Content-Length body goes upstream with
+/// this length instead (the gateway buffered and rewrote it: CapField
+/// inserted an output cap). Never chunked when the client sent a length.
+pub fn rewriteRequestFramed(w: *std.Io.Writer, head: Head, rest: []const u8, r: Route, body_len: ?u64) RewriteError!Rewrite {
     const te = findHeader(head.headers, "transfer-encoding");
     const cl = findHeader(head.headers, "content-length");
     if (countHeader(head.headers, "transfer-encoding") > 1 or countHeader(head.headers, "content-length") > 1) return error.BadFraming;
@@ -407,7 +410,7 @@ pub fn rewriteRequestFramed(w: *std.Io.Writer, head: Head, rest: []const u8, r: 
         .bearer => try w.print("Authorization: Bearer {s}\r\n", .{r.key}),
     }
     switch (framing) {
-        .length => |n| if (chunk_up and n > 0) try w.writeAll("Transfer-Encoding: chunked\r\n") else try w.print("Content-Length: {d}\r\n", .{n}),
+        .length => |n| try w.print("Content-Length: {d}\r\n", .{body_len orelse n}),
         .chunked => try w.writeAll("Transfer-Encoding: chunked\r\n"),
         else => {},
     }
@@ -728,8 +731,10 @@ pub const CapDecision = union(enum) {
 /// padded with spaces to the same length (JSON whitespace), so a
 /// Content-Length body keeps its length. When the field is absent and
 /// `insert` is set, the sink's cap is added as the object's last member
-/// (`,"max_output_tokens":N` before the closing brace; the body grows, so
-/// the caller sends it chunked). A non-integer value is left alone.
+/// (`,"max_output_tokens":N` before the closing brace; the body grows: a
+/// chunked body stays chunked, a Content-Length one is buffered and run
+/// through `capInPlace` so the new length is known before the head goes).
+/// A non-integer value is left alone.
 ///
 /// The sink (anytype) has `emit(bytes) void` and `decide(?u64)
 /// CapDecision`: the field's value when its number ends, or null at the
@@ -949,6 +954,38 @@ pub fn topValue(field: []const u8, body: []const u8) ?u64 {
     return p.value;
 }
 
+/// Room a buffered body needs past its own length for an inserted member
+/// (`,"max_output_tokens":` plus 20 digits).
+pub const cap_slack: usize = 64;
+
+/// Run `cf` over the body `buf[0..len]`, writing the result over it in
+/// place; `buf.len >= len + cap_slack`. Safe because CapField never emits
+/// more bytes than it has read (held digits come back the same length,
+/// the held tail as it was) until `finish`, where the inserted member
+/// lands after the last byte read. `decider` has `decide(?u64)
+/// CapDecision`. Returns the new length, or null when `cf` stopped (the
+/// decider refused, or the value is not a u64: `cf.bad`).
+pub fn capInPlace(cf: *CapField, buf: []u8, len: usize, decider: anytype) ?usize {
+    std.debug.assert(buf.len >= len + cap_slack);
+    const Sink = struct {
+        buf: []u8,
+        at: usize = 0,
+        d: @TypeOf(decider),
+        pub fn emit(k: *@This(), b: []const u8) void {
+            std.mem.copyForwards(u8, k.buf[k.at..][0..b.len], b);
+            k.at += b.len;
+        }
+        pub fn decide(k: *@This(), v: ?u64) CapDecision {
+            return k.d.decide(v);
+        }
+    };
+    var k: Sink = .{ .buf = buf, .d = decider };
+    cf.feed(buf[0..len], &k);
+    cf.finish(&k);
+    if (cf.stopped) return null;
+    return k.at;
+}
+
 const CapTestSink = struct {
     out: std.ArrayList(u8) = .empty,
     cap: CapDecision,
@@ -1025,6 +1062,38 @@ test "CapField: OpenAI max_output_tokens rewritten in place, or inserted when ab
     const e = try capRun("max_output_tokens", "{\"max_output_tokens\":1500.0}", .{ .cap = 7 }, true);
     defer t.allocator.free(e);
     try t.expectEqualStrings("{\"max_output_tokens\":1500.0}", e);
+}
+
+test "capInPlace: same result as a streamed CapField, in the body's own buffer" {
+    const t = std.testing;
+    const D = struct {
+        c: CapDecision,
+        pub fn decide(d: *const @This(), _: ?u64) CapDecision {
+            return d.c;
+        }
+    };
+    const cases = [_]struct { f: []const u8, body: []const u8, c: CapDecision, ins: bool }{
+        .{ .f = "max_output_tokens", .body = "{\"model\":\"gpt\",\"input\":[{\"max_output_tokens\":5}]}\n", .c = .{ .cap = std.math.maxInt(u64) }, .ins = true },
+        .{ .f = "max_output_tokens", .body = "{\"model\":\"gpt\",\"max_output_tokens\":128000,\"x\":\"}\"}", .c = .{ .cap = 2048 }, .ins = true },
+        .{ .f = "max_output_tokens", .body = "{}", .c = .{ .cap = 7 }, .ins = true },
+        .{ .f = "max_tokens", .body = "{\"max_tokens\": 64000,\"stream\":true}", .c = .{ .cap = 900 }, .ins = false },
+        .{ .f = "max_output_tokens", .body = "{\"model\":\"gpt\"}", .c = .keep, .ins = true },
+    };
+    for (cases) |cs| {
+        const want = try capRun(cs.f, cs.body, cs.c, cs.ins);
+        defer t.allocator.free(want);
+        var buf: [256]u8 = undefined;
+        @memcpy(buf[0..cs.body.len], cs.body);
+        var cf: CapField = .{ .field = cs.f, .insert = cs.ins };
+        const n = capInPlace(&cf, &buf, cs.body.len, &D{ .c = cs.c }) orelse return error.Stopped;
+        try t.expectEqualStrings(want, buf[0..n]);
+    }
+    var buf: [128]u8 = undefined;
+    const bad = "{\"max_output_tokens\":123456789012345678901234567}";
+    @memcpy(buf[0..bad.len], bad);
+    var cf: CapField = .{ .field = "max_output_tokens", .insert = true };
+    try t.expectEqual(@as(?usize, null), capInPlace(&cf, &buf, bad.len, &D{ .c = .keep }));
+    try t.expect(cf.bad);
 }
 
 // ---- fd-backed std.Io reader / writer (for tls.Client) -------------------------------
@@ -1142,6 +1211,8 @@ pub fn budgetMessage(buf: []u8, instance: []const u8, max: u64) []const u8 {
     return std.fmt.bufPrint(buf, "daily token budget for instance {s} reached (max_tokens_per_day={d}); resets at 00:00 UTC", .{ instance[0..@min(instance.len, 128)], max }) catch "daily token budget reached (max_tokens_per_day); resets at 00:00 UTC";
 }
 
+pub const default_max_request_body: u64 = 16 << 20;
+
 pub const Options = struct {
     /// The instance's placeholder token (copied).
     token: Token,
@@ -1179,6 +1250,11 @@ pub const Options = struct {
     /// what is left) and, when less is left, gets max_output_tokens
     /// inserted (jf2-chaos2).
     implicit_output: u64 = 128_000,
+    /// Largest Content-Length body the gateway buffers to rewrite it with
+    /// its new length (an OpenAI body under a budget, which may get
+    /// max_output_tokens inserted); past it: 413. Upstream request bodies
+    /// are never sent chunked when the client sent a length.
+    max_request_body: u64 = default_max_request_body,
     /// For the CA bundle lock (TLS upstreams).
     io: ?std.Io = null,
 };
@@ -1728,14 +1804,21 @@ pub const Gateway = struct {
         if (!g.budgetOpen())
             return g.refuseBudget(cfd, is_oai);
         var ow: std.Io.Writer = .fixed(&c.out);
-        // Under a budget an OpenAI body may get max_output_tokens inserted
-        // (CapField): it goes upstream chunked.
-        const chunk_up = is_oai and g.opts.max_tokens_per_day > 0;
-        const rw = rewriteRequestFramed(&ow, head, ro.rest, route, chunk_up) catch |e| return switch (e) {
+        const rw = rewriteRequestFramed(&ow, head, ro.rest, route, null) catch |e| return switch (e) {
             error.Unsupported => g.refuse(cfd, .not_implemented, "only Transfer-Encoding: chunked is supported", is_oai),
             error.BadFraming => g.refuse(cfd, .bad_request, "conflicting, repeated or non-canonical Content-Length / Transfer-Encoding", is_oai),
             error.WriteFailed => g.refuse(cfd, .too_large, "request head too large", is_oai),
         };
+        // Under a budget an OpenAI Content-Length body may get
+        // max_output_tokens inserted (CapField) and grow: it is buffered
+        // whole and rewritten first, so it goes upstream with its new
+        // Content-Length, never chunked (jf2-cl).
+        const buffered_len: u64 = if (is_oai and g.opts.max_tokens_per_day > 0) switch (rw.framing) {
+            .length => |l| l,
+            else => 0,
+        } else 0;
+        if (buffered_len > g.opts.max_request_body)
+            return g.refuseFmt(cfd, .payload_too_large, is_oai, "request body of {d} bytes is over the gateway's limit of {d} ([agents.gateway] max_request_body)", .{ buffered_len, g.opts.max_request_body });
         if (rw.expect_continue) {
             if (!proxy.writeAllPoll(cfd, "HTTP/1.1 100 Continue\r\n\r\n", g.stop_fd, g.opts.idle_timeout_ms)) return;
         }
@@ -1744,6 +1827,35 @@ pub const Gateway = struct {
         var acct: Acct = .{};
         defer g.settle(&acct);
         const pre = c.head[head.head_len..n];
+        var body_buf: []u8 = &.{};
+        defer if (body_buf.len > 0) g.gpa.free(body_buf);
+        var body_len: usize = 0;
+        if (buffered_len > 0) {
+            body_len = @intCast(buffered_len);
+            body_buf = g.gpa.alloc(u8, body_len + cap_slack) catch
+                return g.refuse(cfd, .unavailable, "out of memory buffering the request body", is_oai);
+            if (!g.readBody(cfd, body_buf[0..body_len], pre, is_oai)) return;
+            if (!g.reserveFor(&acct, buffered_len, topValue("max_output_tokens", body_buf[0..body_len]), is_oai))
+                return g.refuseBudget(cfd, is_oai);
+            const Grant = struct {
+                g: *Gateway,
+                acct: *Acct,
+                /// What the reservation left for output; capped there.
+                pub fn decide(d: *const @This(), v: ?u64) CapDecision {
+                    const want = d.g.outWant(v, true);
+                    const granted = d.acct.est -| d.acct.in_est;
+                    return if (granted < want) .{ .cap = granted } else .keep;
+                }
+            };
+            var cf: CapField = .{ .field = "max_output_tokens", .insert = true };
+            body_len = capInPlace(&cf, body_buf, body_len, &Grant{ .g = g, .acct = &acct }) orelse
+                return g.refuse(cfd, .bad_request, "max_tokens / max_output_tokens is not a number the gateway can meter", is_oai);
+            if (body_len != buffered_len) {
+                ow = .fixed(&c.out);
+                _ = rewriteRequestFramed(&ow, head, ro.rest, route, body_len) catch
+                    return g.refuse(cfd, .too_large, "request head too large", is_oai);
+            }
+        }
         switch (rw.framing) {
             .none, .length => {
                 const len: u64 = if (rw.framing == .length) rw.framing.length else 0;
@@ -1794,7 +1906,9 @@ pub const Gateway = struct {
         // before its last byte leaves (an incomplete request is never run).
         up_w.writeAll(ow.buffered()) catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         std.crypto.secureZero(u8, ow.buffered());
-        if (!g.sendBody(c, cfd, up_w, rw.framing, chunk_up, pre, &acct, is_oai)) return;
+        if (buffered_len > 0) {
+            up_w.writeAll(body_buf[0..body_len]) catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
+        } else if (!g.sendBody(c, cfd, up_w, rw.framing, pre, &acct, is_oai)) return;
         up_w.flush() catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         if (use_tls) c.fdio.writer.flush() catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         acct.sent = true;
@@ -1881,8 +1995,34 @@ pub const Gateway = struct {
         return g.reserve(a, body_bytes / 4, g.outWant(want, is_oai));
     }
 
+    /// Read a Content-Length body whole into `dst` (its exact length):
+    /// `pre` first (bytes read with the head; any past the length are
+    /// dropped, as when forwarding), the rest from the client. False: the
+    /// client was answered or is gone.
+    fn readBody(g: *Gateway, cfd: fd_t, dst: []u8, pre: []const u8, is_oai: bool) bool {
+        var got: usize = @min(pre.len, dst.len);
+        @memcpy(dst[0..got], pre[0..got]);
+        while (got < dst.len) {
+            switch (proxy.waitIo(cfd, linux.POLL.IN, g.stop_fd, g.opts.idle_timeout_ms)) {
+                .ready => {},
+                .timeout => {
+                    g.refuse(cfd, .request_timeout, "request body not complete in time", is_oai);
+                    return false;
+                },
+                .stop, .err => return false,
+            }
+            const rc = linux.read(cfd, dst[got..].ptr, dst.len - got);
+            if (linux.errno(rc) == .AGAIN or linux.errno(rc) == .INTR) continue;
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return false;
+            got += rc;
+        }
+        return true;
+    }
+
     /// Forward the request body (`pre`: bytes read with the head first):
-    /// Content-Length bodies as they are (or chunked: `chunk_up`), chunked
+    /// Content-Length bodies as they are (same length: a cap is rewritten
+    /// in place; an OpenAI one under a budget is buffered by the caller
+    /// instead: readBody + capInPlace), chunked
     /// ones re-chunked without trailers. The reservation is made before
     /// the last byte (or the final chunk) is written, so a refused request
     /// never completes. Under a daily budget the body's output cap is
@@ -1890,7 +2030,7 @@ pub const Gateway = struct {
     /// the upstream cannot spend past the day's budget by more than the
     /// input estimate's error (body bytes / 4; for a chunked body, the
     /// bytes seen when the cap was decided).
-    fn sendBody(g: *Gateway, c: *Conn, cfd: fd_t, w: *std.Io.Writer, framing: Framing, chunk_up: bool, pre: []const u8, acct: *Acct, is_oai: bool) bool {
+    fn sendBody(g: *Gateway, c: *Conn, cfd: fd_t, w: *std.Io.Writer, framing: Framing, pre: []const u8, acct: *Acct, is_oai: bool) bool {
         const capping = g.opts.max_tokens_per_day > 0;
         const field: []const u8 = if (is_oai) "max_output_tokens" else "max_tokens";
         const total: ?u64 = switch (framing) {
@@ -1970,10 +2110,10 @@ pub const Gateway = struct {
             .acct = acct,
             .w = w,
             .is_oai = is_oai,
-            .chunked = framing == .chunked or chunk_up,
+            .chunked = framing == .chunked,
             .total = total,
             .capping = capping,
-            .cap = .{ .field = field, .insert = is_oai and (framing == .chunked or chunk_up) },
+            .cap = .{ .field = field, .insert = is_oai and framing == .chunked },
             .probe = .{ .field = field },
         };
         const refuseFor = struct {
@@ -2178,7 +2318,7 @@ fn respond(fd: fd_t, s: Status, why: []const u8, openai: bool) void {
             .forbidden => "permission_error",
             .too_many => "rate_limit_error",
             .not_found => "not_found_error",
-            .bad_request, .too_large, .not_implemented => "invalid_request_error",
+            .bad_request, .too_large, .payload_too_large, .not_implemented => "invalid_request_error",
             else => "api_error",
         };
         bw.print("{{\"type\":\"error\",\"error\":{{\"type\":\"{s}\",\"message\":\"pelican gateway: ", .{typ}) catch return;

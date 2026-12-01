@@ -209,6 +209,10 @@ pub const Agents = struct {
     /// (Claude Code / codex calls): "METHOD /anthropic/<path>" or
     /// "METHOD /openai/v1/<path>", matched exactly. Everything else: 403.
     @"gateway.extra_paths": []const []const u8 = &.{},
+    /// Largest request body the gateway buffers to rewrite with its new
+    /// Content-Length (an OpenAI body under max_tokens_per_day, which may
+    /// get max_output_tokens inserted); larger ones get 413.
+    @"gateway.max_request_body": u64 = egress_gateway.default_max_request_body,
     /// Per instance, input + output tokens per UTC day counted at the
     /// gateway; past it requests get 429. 0 = no budget.
     max_tokens_per_day: u64 = 0,
@@ -289,7 +293,7 @@ fn kindOf(comptime field: []const u8) Kind {
     @setEvalBranchQuota(10_000);
     if (comptime std.mem.endsWith(u8, field, "_ms")) return .duration_ms;
     if (comptime std.mem.eql(u8, field, "network_bandwidth")) return .rate;
-    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate" }) |n| {
+    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate", "gateway.max_request_body" }) |n| {
         if (comptime std.mem.eql(u8, field, n)) return .size;
     }
     return .plain;
@@ -754,6 +758,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
             error.BadUpstream => P.mk(arena, u[0], "{s}: '{s}' is not an https://host[:port][/path] URL", .{ u[0], u[1] }),
         };
     }
+    if (ag.@"gateway.max_request_body" < 64 << 10 or ag.@"gateway.max_request_body" > 1 << 30)
+        return P.mk(arena, "agents.gateway.max_request_body", "agents.gateway.max_request_body must be between 64KiB and 1GiB", .{});
     if (ag.@"gateway.extra_paths".len > 64) return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths has more than 64 entries", .{});
     for (ag.@"gateway.extra_paths") |x| if (!egress_gateway.validExtraPath(x))
         return P.mk(arena, "agents.gateway.extra_paths", "agents.gateway.extra_paths: '{s}' is not \"METHOD /anthropic/<path>\" or \"METHOD /openai/v1/<path>\" (upper-case method, no query, no empty, '.' or '..' segment)", .{x});
@@ -1194,6 +1200,7 @@ pub const default_template =
     \\gateway.anthropic_upstream = ""    # "" = claude_base_url, else https://api.anthropic.com
     \\gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
     \\gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
+    \\gateway.max_request_body = "16MiB"   # an OpenAI body under max_tokens_per_day is buffered (to send its new Content-Length); larger: 413
     \\max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
     \\
     \\[governor]
