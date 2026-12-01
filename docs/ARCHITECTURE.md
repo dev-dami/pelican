@@ -1163,12 +1163,30 @@ the append or emit fails.
 `src/store/migrate.zig` keeps an ordered list of steps, each taking the dir
 from N-1 to N. `Modules.init` runs them once the data dir is verified and
 before `Store.open` (journal replay) or checkpoint recovery touches
-anything, under `<data dir>/migrate.lock` (flock; also taken by `pelican
-migrate --prune`). A step backs up each file it rewrites to
-`migrate-backup/v<N>-<name>/` (copy + fsync + rename, never over an existing
-backup), stages the new bytes in `<file>.migrate-tmp` + fsync, renames them
-over the file + fsyncs the dir, and only then FORMAT is replaced (tmp +
-fsync + rename + fsync dir). Steps decide from what is on disk, so they are
+anything. Ownership: FORMAT is read first and a newer or unreadable one is
+refused before anything is created; then `migrate.run` takes the data dir's
+`store.lock` (the Store's own flock), re-reads FORMAT under it, runs the
+steps and hands the held lock to `Store.open` (`journal.Options.held_lock`):
+one owner from the first step on, so a second daemon on the same data dir
+refuses (StoreUnavailable, "locked by another process") before it touches
+anything, and `pelican migrate --prune` refuses while a daemon runs. An
+existing lock file is opened without O_CREAT (a full disk does not keep the
+daemon down). A step backs up each file it rewrites to
+`migrate-backup/v<N>-<name>/` (copy + fsync + rename with the original's
+mode, never over an existing backup: if the live bytes differ from it they
+get the next `<file>.N`; the backup dirs are fsynced on every attempt),
+stages the new bytes in a fresh file (O_CREAT|O_EXCL|O_NOFOLLOW) + fsync,
+renames them into place + fsyncs the dir, and only then FORMAT is replaced
+(tmp + fsync + rename + fsync dir). The sessions step walks the instance
+tree strictly by fds (openat O_NOFOLLOW|O_DIRECTORY per component from the
+instances dir fd); `instances/`, `instances/<n>/`, `sessions/` and the
+`agent.json` it reads must be daemon-owned (the file regular with one
+link), otherwise the instance is skipped and logged; `default.json` is
+installed with renameat2(RENAME_NOREPLACE), and only when its size is
+within the session reader's cap and `session.decode` accepts it (else
+`agent.json` stays authoritative). Closing session `default` unlinks the
+legacy `agent.json` before `sessions/default.json`, so a crash between the
+two cannot bring the session back. Steps decide from what is on disk, so they are
 idempotent and a crash at any point resumes: FORMAT still names the old
 version, the step runs again, finds swapped files done, keeps the first
 backup. A FORMAT above `migrate.current_version` (or unparseable) refuses
@@ -1178,12 +1196,19 @@ Steps: 1 layout (checks only), 2 journal alpha.1 (no-op: the journal reseals
 an alpha.1 COMMIT itself, under its own lock and crash rules), 3 config keys
 (`pelican.toml` through the trusted `safefile` writer, only if the result
 parses to the same `config.diff`; on any doubt it is left alone and logged,
-never fatal), 4 sessions (`sessions/default.json` from `agent.json`, gated by
+never fatal; the write is `safefile.writeExpect`: the live file is re-read
+right before the rename and an operator's edit meanwhile aborts the step;
+trailing comments move with a rewritten key; owner, group and mode kept), 4 sessions (`sessions/default.json` from `agent.json`, gated by
 `migrate.sessions_layout_landed`, on since dx-env: the current format is
 4). Unit tests inject a crash after every step's stage and swap and check
-the rerun ends identical to a clean run. ENOSPC in a step or at the FORMAT
-write is not fatal (b3: the daemon starts on a full disk): the run stops
-there, FORMAT names the last finished step, the next start goes on; so a
+the rerun ends identical to a clean run. A deferral is not fatal (b3: the
+daemon starts on a full disk): ENOSPC in a step or at the FORMAT write, a
+config edited during the rewrite, a config write that failed (also when
+only its dir fsync failed) or a config lock held by another writer stop
+the run there, FORMAT names the last finished step, the next start goes
+on. `--prune` (and the daemon's own prune) refuse while FORMAT is behind
+the build's format, finish a `migrate-backup.pruning` tombstone a crash
+left, and put the backups back if the fsync after the rename fails; so a
 step must leave the dir usable by this build when it has not run (all four
 do: each only adds or renames to a form the old one is still read beside).
 `tests/e2e/t_d5_migrate.sh`

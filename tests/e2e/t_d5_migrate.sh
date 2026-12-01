@@ -171,8 +171,8 @@ if dstart "$PELICAN" "$work/new.log"; then
   cfg="$(cat "$work/etc/pelican.toml")"
   agents_tbl="$(awk '/^\[/{t=$0; next} t=="[agents]"' "$work/etc/pelican.toml")"
   limits_tbl="$(awk '/^\[/{t=$0; next} t=="[limits]"' "$work/etc/pelican.toml")"
-  if [[ "$cfg" == *$'[agents.claude]\ncommand = "/opt/claude-d5m/bin/claude"'* && "$limits_tbl" == *'turn_timeout = "90s"'* && "$agents_tbl" != *turn_timeout* && "$agents_tbl" != *claude* && "$cfg" == *"# d5-migrate e2e"* ]]; then
-    ok "upgrade: pelican.toml rewritten (agents.claude -> [agents.claude] command, turn_timeout -> [limits]), comments kept"
+  if [[ "$cfg" == *$'[agents.claude]\ncommand = "/opt/claude-d5m/bin/claude"   # pinned path'* && "$limits_tbl" == *'turn_timeout = "90s"   # long turns'* && "$agents_tbl" != *turn_timeout* && "$agents_tbl" != *claude* && "$cfg" == *"# d5-migrate e2e"* ]]; then
+    ok "upgrade: pelican.toml rewritten (agents.claude -> [agents.claude] command, turn_timeout -> [limits]), comments kept (trailing ones move with their key)"
   else notok "upgrade: config rewrite"; diag "$cfg"; fi
   [[ "$(P config get limits.turn_timeout 2>&1)" == *90s* || "$(P config get limits.turn_timeout 2>&1)" == *1m30s* ]] && [[ "$(P config get agents.claude 2>&1)" == *claude-d5m* ]] && ok "upgrade: the rewritten config means the same (limits.turn_timeout 90s, agents.claude)" || { notok "upgrade: config meaning"; diag "$(P config get limits.turn_timeout 2>&1) / $(P config get agents.claude 2>&1)"; }
   bk="$work/data/migrate-backup/v3-config-keys/config/pelican.toml"
@@ -192,6 +192,17 @@ if dstart "$PELICAN" "$work/new2.log"; then
     ok "prune: the next start (nothing to migrate) removed the backups"
   else notok "prune: backups after the second start"; diag "$(grep migrate "$work/new2.log"; ls "$work/data")"; fi
   if [[ $have_inst -eq 1 ]]; then [[ "$(P read keep notes.txt 2>&1)" == "kept across the upgrade" ]] && ok "prune: instance still fine" || notok "prune: instance after restart"; fi
+  # One owner: a second daemon on this data dir (own run dir) refuses at
+  # the store lock before any migration step; --prune refuses too.
+  mkdir -p "$work/run2"; chmod 700 "$work/run2"
+  cfg_before="$(cat "$work/etc/pelican.toml")"; fmt_before="$(cat "$work/data/FORMAT")"
+  out2="$(PELICAN_RUN_DIR="$work/run2" timeout 20 "$PELICAN" daemon --foreground --cgroup-root "$cg-second" 2>&1 </dev/null)"; rc2=$?
+  if [[ $rc2 -ne 0 && "$out2" == *"locked by another process"* && "$(cat "$work/etc/pelican.toml")" == "$cfg_before" && "$(cat "$work/data/FORMAT")" == "$fmt_before" ]] && timeout 10 "$PELICAN" status >/dev/null 2>&1; then
+    ok "lock: a second daemon on the same data dir refuses at the store lock; the first keeps serving"
+  else notok "lock: second daemon"; diag "rc=$rc2 $(tail -n 5 <<<"$out2")"; fi
+  rmdir "$cg-second" 2>/dev/null || true
+  out="$(P migrate --prune 2>&1)"; rc=$?
+  [[ $rc -ne 0 && "$out" == *"running pelican daemon"* ]] && ok "lock: migrate --prune refuses while the daemon holds the data dir" || { notok "lock: prune while running"; diag "rc=$rc $out"; }
   dstop
 else notok "prune: second start"; diag "$(tail -n 20 "$work/new2.log")"; fi
 out="$(P migrate --prune 2>&1)"

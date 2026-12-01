@@ -962,10 +962,29 @@ Steps today:
 | 4 | `sessions` | per-session state (ADR 0002, dx-env): `instances/<n>/sessions/default.json` is created from a v0.2 `agent.json` (every field kept; `agent.json` stays until the daemon next saves the session) unless it already exists |
 
 **Backups.** Every file a step rewrites is first copied to
-`<data dir>/migrate-backup/v<N>-<step>/` (the config under `config/`). The
-backups stay until the next start that has nothing to migrate comes up (it
-removes them and logs it), or until `pelican migrate --prune`. To undo a
-config rewrite, copy the backup back.
+`<data dir>/migrate-backup/v<N>-<step>/` (the config under `config/`, with
+its original mode). If a step is retried and the file changed in between,
+the first backup stays and the newer bytes go to `pelican.toml.1`, `.2`, ...
+The backups stay until the next start that has nothing to migrate comes up
+(it removes them and logs it), or until `pelican migrate --prune`, which
+needs the daemon stopped and refuses while a step is still pending. To undo
+a config rewrite, copy the backup back.
+
+**Editing the config during an upgrade is safe.** The config step rewrites
+`pelican.toml` only if it still holds exactly the bytes it read; if you
+saved it meanwhile, your version is kept, the step is retried at the next
+start (the daemon starts anyway; the old keys still work), and FORMAT stays
+at the step before. The same happens when the rewrite cannot be written or
+made durable, or when the disk is full.
+
+**One daemon per data dir.** The migration runs under the data dir's
+`store.lock`, the lock the running daemon holds: a second daemon pointed at
+the same data dir refuses to start before it changes anything.
+
+**What the sessions step skips.** An instance whose `instances/<n>/`,
+`sessions/` or `agent.json` is a symlink, not owned by the daemon's user, a
+hard-linked `agent.json`, or one whose converted session the daemon would
+not read, is left as it is (logged); its `agent.json` keeps working.
 
 **Downgrade is not supported.** A daemon refuses to start on a data dir
 whose FORMAT is newer than it knows, and says so:

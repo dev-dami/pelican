@@ -400,7 +400,8 @@ pub const commands = [_]Command{
     \\  --check     exit 0 when current, 3 when a migration is pending, 1 when
     \\              the daemon would refuse the dir (newer format, bad FORMAT)
     \\  --prune     remove <data dir>/migrate-backup now (the next start that
-    \\              migrates nothing removes it anyway)
+    \\              migrates nothing removes it anyway). Needs the daemon
+    \\              stopped; refused while a migration step is pending
     \\  --data-dir DIR, --config-dir DIR   as for `pelican daemon`
     \\
     },
