@@ -150,6 +150,13 @@ token_file = ""            # absolute path, 0600 file with a bearer token; "" = 
 per_instance = false       # instance/owner series; over HTTP only with token_file
 host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
 
+[api]
+# Orchestration API: the v1 protocol over HTTP (docs/PROTOCOL.md "HTTP API"). Read at daemon start.
+listen = ""                # "" = off; "127.0.0.1:7070", "[::1]:7070" or "unix:/run/pelican/api.sock"
+                           # (loopback or unix only: put a TLS-terminating proxy in front)
+tokens_file = "/etc/pelican/api-tokens" # lines "<sha256 hex of token> <uid> [admin]"; 0600, daemon-owned; re-read on SIGHUP
+max_connections = 64      # API connections open at once
+
 [limits]
 # Protocol limits are operator ceilings: a client asks per connection (hello.limits)
 # and gets min(asked, ceiling). The defaults are the v0.2 values.

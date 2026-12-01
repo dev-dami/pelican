@@ -437,6 +437,16 @@ test "validation rules" {
     try f.bad("[metrics]\nlisten = \"127.0.0.1:9_464\"\n", 2, "numeric host:port");
     _ = try f.ok("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\ntoken_file = \"/etc/pelican/metrics.token\"\n");
     _ = try f.ok("[metrics]\nper_instance = true\nhost_totals_for_owners = false\n");
+    // p6-api: loopback or unix only; a TLS proxy for anything else.
+    _ = try f.ok("[api]\nlisten = \"127.0.0.1:7070\"\n");
+    _ = try f.ok("[api]\nlisten = \"[::1]:7070\"\ntokens_file = \"/etc/pelican/t\"\nmax_connections = 8\n");
+    _ = try f.ok("[api]\nlisten = \"unix:/run/pelican/api.sock\"\n");
+    try f.bad("[api]\nlisten = \"0.0.0.0:7070\"\n", 2, "TLS-terminating");
+    try f.bad("[api]\nlisten = \"10.0.0.5:7070\"\n", 2, "not a loopback address");
+    try f.bad("[api]\nlisten = \"localhost:7070\"\n", 2, "api.listen must be");
+    try f.bad("[api]\nlisten = \"unix:rel\"\n", 2, "api.listen must be");
+    try f.bad("[api]\ntokens_file = \"rel\"\n", 2, "absolute path");
+    try f.bad("[api]\nmax_connections = 0\n", 2, "1..4096");
     // Disabled hibernation may have a zero timeout.
     _ = try f.ok("[hibernation]\nenabled = false\nidle_timeout = \"0ms\"\n");
 }
