@@ -177,7 +177,7 @@ diag "rung: $(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
 # --- 1. negotiation: defaults, raised, clamped (python: the CLI asks nothing) --
 h="$(D hello '{}')"
 check "hello: features listed; no ask = v0.2 values (max_execs 16, max_prompt 126976, turn_timeout 120s alias)" \
-  test "$(J "$h" 'sorted(d["result"]["features"])==["durable","limits","proc","pty","sessions","uploads","wake"] and d["result"]["limits"]["max_execs"]==16 and d["result"]["limits"]["max_prompt"]==126976 and d["result"]["limits"]["turn_timeout_ms"]==120000')" = True || diag "$h"
+  test "$(J "$h" 'sorted(d["result"]["features"])==["durable","limits","proc","profiles","pty","sessions","uploads","wake"] and d["result"]["limits"]["max_execs"]==16 and d["result"]["limits"]["max_prompt"]==126976 and d["result"]["limits"]["turn_timeout_ms"]==120000')" = True || diag "$h"
 h="$(D hello '{"max_execs":20}')"
 check "hello: an ask under the ceiling is granted (20 of 24)" test "$(J "$h" 'd["result"]["limits"]["max_execs"]')" = 20 || diag "$h"
 h="$(D hello '{"max_execs":1000,"turn_timeout_ms":99999999999}')"

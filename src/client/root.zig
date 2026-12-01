@@ -565,7 +565,7 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
-        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
         .turn => .{ .valued = &.{ "prompt-file", "timeout", "session" }, .booleans = &.{ "wake", "json", "detach" } },
         .exec => .{ .valued = &.{"name"}, .booleans = &.{ "detach", "wake" } },
         .upload_begin => .{ .valued = &.{"resume"} },
@@ -609,6 +609,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.get("image")) |v| try o.str(a, "image", v);
             if (p.get("memory")) |v| try o.int(a, "memory_max", parseSize(v) orelse return error.BadArgs);
             if (p.get("cpu-weight")) |v| try o.int(a, "cpu_weight", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
+            if (p.get("profile")) |v| try o.str(a, "profile", v);
             if (p.rest.len > 0) try o.put(a, "argv", try strArray(a, p.rest));
             if (p.get("agent")) |v| try o.str(a, "agent", v);
             if (p.get("model")) |v| try o.str(a, "model", v);
@@ -935,7 +936,7 @@ pub fn shownState(row: std.json.Value) []const u8 {
 }
 
 pub fn writeTable(w: *std.Io.Writer, instances: []const std.json.Value, now_ms: i64) !void {
-    try w.print("{s:<24} {s:<10} {s:<7} {s:<22} {s}\n", .{ "NAME", "STATE", "AGENT", "MEM", "LAST ACTIVE" });
+    try w.print("{s:<24} {s:<10} {s:<7} {s:<10} {s:<22} {s}\n", .{ "NAME", "STATE", "AGENT", "PROFILE", "MEM", "LAST ACTIVE" });
     for (instances) |row| {
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
@@ -945,10 +946,11 @@ pub fn writeTable(w: *std.Io.Writer, instances: []const std.json.Value, now_ms: 
         const max = fmtBytes(&b2, protocol.getU64(row, "memory_max") orelse 0);
         const mem = std.fmt.bufPrint(&b3, "{s}/{s}", .{ cur, max }) catch "?";
         const last: i64 = if (protocol.getField(row, "last_active_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
-        try w.print("{s:<24} {s:<10} {s:<7} {s:<22} {s}\n", .{
+        try w.print("{s:<24} {s:<10} {s:<7} {s:<10} {s:<22} {s}\n", .{
             protocol.getStr(row, "name") orelse "?",
             shownState(row),
             protocol.getStr(row, "agent") orelse "-",
+            protocol.getStr(row, "profile") orelse "-",
             mem,
             fmtAgo(&b4, last, now_ms),
         });
@@ -996,6 +998,7 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         fmtBytes(&b2, protocol.getU64(row, "memory_max") orelse 0),
     });
     try w.print("active:  {s}\n", .{fmtAgo(&b3, last, now_ms)});
+    if (protocol.getStr(row, "profile")) |pf| try w.print("profile: {s}\n", .{pf});
     if (protocol.getStr(row, "storage_mode")) |mode| {
         var b4: [32]u8 = undefined;
         var b5: [32]u8 = undefined;

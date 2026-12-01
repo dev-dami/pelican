@@ -890,7 +890,7 @@ pub fn diskFullWhy(m: *Modules, a: std.mem.Allocator, name: []const u8, e: anyer
     // quota holds (what the kernel enforces), bytes and inodes.
     var live: ?Live = null;
     if (m.stor.get(name)) |i| if (i.projid != 0) {
-        const kl = storage.effective(i, m.storageLimitsPub());
+        const kl = storage.effective(i, m.storageLimitsPubFor(name));
         if (store.quota.usage(m.data_fd, i.projid)) |u| {
             live = .{ .bytes = u.bytes, .inodes = u.inodes, .limit = kl };
         } else |_| {}

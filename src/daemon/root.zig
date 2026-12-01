@@ -484,4 +484,5 @@ test {
     _ = @import("reload.zig");
     _ = @import("session.zig");
     _ = @import("proc.zig");
+    _ = @import("profiles.zig");
 }
