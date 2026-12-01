@@ -1754,6 +1754,7 @@ pub const Server = struct {
                     .cpu_weight = if (cw) |w| @intCast(w) else null,
                     .argv = argv,
                     .profile = protocol.getStr(p, "profile"),
+                    .lifecycle = protocol.getStr(p, "lifecycle"),
                     .caller = .{ .uid = c.uid, .gid = c.gid },
                     .agent = if (protocol.getStr(p, "agent")) |k| .{
                         .kind = k,
@@ -2296,14 +2297,16 @@ pub const Server = struct {
     /// Auto-wake (limits.auto_wake or the request's `wake`): a hibernated
     /// instance is resumed before the turn or exec. false = answered.
     fn wakeFor(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, asked: ?bool) !bool {
-        if (!(asked orelse self.limits().l.auto_wake)) return true;
         const rows = switch (self.backend.list(a)) {
             .fail => return true,
             .ok => |r| r,
         };
-        const st = for (rows) |r| {
-            if (std.mem.eql(u8, r.name, name)) break r.state;
+        const row = for (rows) |r| {
+            if (std.mem.eql(u8, r.name, name)) break r;
         } else return true; // the request itself says not found
+        // dx-lifecycle: the instance's policy decides when the request does not.
+        if (!(asked orelse row.auto_resume orelse self.limits().l.auto_wake)) return true;
+        const st = row.state;
         if (!std.mem.eql(u8, st, "evicted") and !std.mem.eql(u8, st, "hibernated")) return true;
         switch (self.backend.lifecycle(a, name, .@"resume")) {
             .fail => |f| {
@@ -4095,6 +4098,12 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     }
     try o.boolean(a, "has_program", r.has_program);
     if (r.profile.len > 0) try o.str(a, "profile", r.profile);
+    if (r.lifecycle.len > 0) {
+        try o.str(a, "lifecycle", r.lifecycle);
+        try o.str(a, "lifecycle_mode", r.lifecycle_mode);
+        if (r.next_transition.len > 0) try o.str(a, "next_transition", r.next_transition);
+        if (r.next_transition_ms > 0) try o.int(a, "next_transition_ms", r.next_transition_ms);
+    }
     if (r.park.len > 0) {
         try o.str(a, "park", r.park);
         try o.int(a, "swap_bytes", r.swap_bytes);

@@ -117,8 +117,8 @@ pub const Method = enum {
 };
 
 /// Features this daemon implements (hello/status `features`; ADR 0002
-/// "protocol negotiation"): dx-limits, dx-env, dx-profiles.
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "profiles" };
+/// "protocol negotiation"): dx-limits, dx-env, dx-profiles, dx-lifecycle.
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "profiles", "lifecycle" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -608,6 +608,7 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "hooks", .kind = .string },
     .{ .method = .spawn, .key = "settings", .kind = .string },
     .{ .method = .spawn, .key = "profile", .kind = .string },
+    .{ .method = .spawn, .key = "lifecycle", .kind = .string },
     .{ .method = .turn, .key = "name", .kind = .string },
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },

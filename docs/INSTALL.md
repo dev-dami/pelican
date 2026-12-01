@@ -686,6 +686,63 @@ network = "default"          # features when they land; stored as given
   `profile: <name>`. Profiles are edited in the file (`config set` does not
   write `profiles.*` keys), then `pelican config reload`.
 
+
+### Lifecycle policies (`[lifecycle.<name>]`)
+
+A lifecycle policy says when an instance is parked, hibernated, destroyed or
+woken. `pelican spawn <n> --lifecycle <name>` picks one; else the profile's
+`lifecycle`, else `[instance] lifecycle`; none = persistent (the v0.2
+behaviour). The six mode names are built-in policies, so
+`--lifecycle ephemeral` works without a table; a table of the same name
+overrides the built-in. Unknown names and unknown keys are refused.
+
+```toml
+[instance]
+lifecycle = "persistent"     # default for spawns without --lifecycle
+
+[lifecycle.quick]
+mode = "reactive"            # ephemeral | persistent | reactive | resident | scheduled | manual
+idle_timeout = "2m"          # default hibernation.idle_timeout
+auto_resume = true           # a turn or exec on a hibernated instance resumes it
+eviction = "graceful"        # SIGTERM, wait `grace`, then kill | immediate
+grace = "10s"
+
+[lifecycle.nightly]
+mode = "scheduled"
+schedule = "0 3 * * *"       # 5-field cron (UTC: minute hour day month weekday) or "@every 10m"
+
+[lifecycle.oneshot]
+mode = "ephemeral"
+max_lifetime = "1h"          # destroyed this long after spawn even if still running
+keep_workspace = false       # true: hibernate (keep the files) instead of destroying
+```
+
+- **ephemeral**: destroyed when its program exits (an agent instance: when its
+  first turn ends), when idle for `idle_timeout`, or at `max_lifetime`.
+- **persistent**: idle → parked (if `[governor] park_after`) → hibernated
+  after `idle_timeout`; evicted under pressure; resumed on request when
+  `limits.auto_wake` (or the request's `wake`) says so.
+- **reactive**: never parked; hibernated after `idle_timeout` (also after its
+  program exited); a turn or exec resumes it first (`auto_resume`, default on).
+- **resident**: never parked, never evicted by idle or pressure. Like a
+  `hibernate = false` profile it counts in the non-evictable floor check: a
+  spawn whose floor plus the other residents' floors exceeds the pool is
+  refused (`limit_reached`).
+- **scheduled**: needs a program. It runs at spawn, is hibernated when the
+  program exits, and on each `schedule` tick is woken (its program runs again
+  through admission); a tick while the last run still runs is skipped. Each
+  tick publishes `<instance>.schedule.tick`.
+- **manual**: never hibernated by idle, never auto-resumed: `pelican resume`.
+
+The resolved policy is the instance's record (`lifecycle` in its directory);
+a daemon restart reads it back and re-arms every timer from absolute times
+(spawn time, last activity, the schedule grid). `pelican status <n>` shows
+`lifecycle: <name> (<mode>), next: <transition> in <N>s`; `list --json`
+rows carry `lifecycle`, `lifecycle_mode`, `next_transition` and
+`next_transition_ms`. Policies are edited in the file, then
+`pelican config reload`; a changed policy applies to new spawns (existing
+instances keep their record).
+
 ### Protocol limits (`[limits]`)
 
 Every protocol limit that was a constant in v0.2 is a key under `[limits]`

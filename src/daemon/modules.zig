@@ -35,6 +35,7 @@ const egress = @import("../egress/root.zig");
 const agents_mod = @import("../agents/root.zig");
 const checkpoint_mod = @import("checkpoint.zig");
 const profiles = @import("profiles.zig");
+const lifecycle_mod = @import("lifecycle.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -250,6 +251,8 @@ pub const Modules = struct {
     /// dx-profiles: each instance's launch record (resolved profile), read
     /// once from its directory; null = no profile ([instance] values).
     prof: std.StringHashMapUnmanaged(?profiles.Resolved) = .empty,
+    /// dx-lifecycle: each instance's policy record and timers (lifecycle.zig).
+    lc: lifecycle_mod.State = .{},
     /// Instances whose launch record says network = "deny" ran without a
     /// net namespace (host refused it): seccomp's no-sockets fallback. Their
     /// host netns is expected on re-adopt.
@@ -564,6 +567,7 @@ pub const Modules = struct {
         self.owners.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
+        self.lc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.adm.deinit(self.gpa);
@@ -1502,6 +1506,7 @@ pub const Modules = struct {
         self.owners.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
+        self.lc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.stopAdoptedProxies();
@@ -1622,8 +1627,27 @@ pub const Modules = struct {
     }
 
     /// Has live processes we track: launched by us, or re-adopted.
-    fn running(self: *Modules, name: []const u8) bool {
+    pub fn running(self: *Modules, name: []const u8) bool {
         return self.procs.contains(name) or self.adopted.contains(name);
+    }
+
+    /// Its program runs (launched or re-adopted); the namespace anchor of
+    /// an instance without a program is not one.
+    pub fn programRunning(self: *Modules, name: []const u8) bool {
+        if (self.procs.get(name)) |p| return !p.anchor;
+        return self.adopted.contains(name) and self.hasProgram(name);
+    }
+
+    /// dx-lifecycle × dx-env: work that keeps an instance from being idle
+    /// besides its program: a turn, a named process (a dev server), or an
+    /// exec. The park ladder still freezes such an instance; idle
+    /// hibernation and idle eviction leave it alone.
+    pub fn envBusy(self: *Modules, name: []const u8) bool {
+        if (self.turns.map.contains(name)) return true;
+        if (proc_mod.liveCount(self, name) > 0) return true;
+        if (self.groupFor(name)) |g| return cgroup.leavesPopulated(g.fd, cgroup.exec_prefix);
+        if (self.procs.getPtr(name)) |p| if (p.anchor) return !self.anchorIdle(name, p);
+        return false;
     }
 
     pub fn groupFor(self: *Modules, name: []const u8) ?*cgroup.Group {
@@ -1753,6 +1777,15 @@ pub const Modules = struct {
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         var r = self.rowBase(a, meta);
         if (self.profileOf(r.name)) |pr| r.profile = a.dupe(u8, pr.profile) catch "";
+        if (lifecycle_mod.policyOf(self, r.name)) |pol| {
+            r.lifecycle = a.dupe(u8, pol.name) catch "";
+            r.lifecycle_mode = @tagName(pol.mode);
+            r.auto_resume = pol.autoResume(self.cfg.limits.auto_wake);
+            if (lifecycle_mod.next(self, r.name)) |nx| {
+                r.next_transition = nx.what;
+                r.next_transition_ms = nx.at_ms;
+            }
+        }
         const ck = checkpoint_mod.countFor(self, a, r.name);
         r.checkpoints = ck.n;
         r.checkpoint_bytes = ck.bytes;
@@ -2076,6 +2109,8 @@ pub const Modules = struct {
             // liveView clears its own PSI).
             gi.park_grace = gi.state != .evicted and park_mod.inGrace(self, id, loop_mod.wallMs(), gi.psi.some_avg10);
             if (!in_turn and gi.state != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) park_mod.liveView(self, id, &gi);
+            // dx-lifecycle: the one writer of tier/park/idle_evict.
+            lifecycle_mod.annotate(self, &gi);
             try insts.append(a, gi);
         }
         var reqs: std.ArrayList(governor.Request) = .empty;
@@ -2400,7 +2435,7 @@ pub const Modules = struct {
         self.notify(name, "launch_failed", @errorName(e));
     }
 
-    fn pendingIndex(self: *Modules, name: []const u8) ?usize {
+    pub fn pendingIndex(self: *Modules, name: []const u8) ?usize {
         for (self.pending.items, 0..) |p, i| if (std.mem.eql(u8, p.name, name)) return i;
         return null;
     }
@@ -3236,6 +3271,9 @@ pub const Modules = struct {
     /// jf2-turn: a turn on an agent instance the daemon evicted (idle,
     /// memory pressure) resumes it first, as `pelican resume` would.
     pub fn resumeForTurn(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
+        // dx-lifecycle: manual (or auto_resume = false) waits for `resume`.
+        if (lifecycle_mod.policyOf(self, name)) |pol| if (pol.mode == .manual or pol.auto_resume == false)
+            return be.fail([]const u8, protocol.code.invalid_state, std.fmt.allocPrint(a, "lifecycle '{s}' ({s}) does not auto-resume; run `pelican resume {s}` first", .{ pol.name, @tagName(pol.mode), name }) catch "this lifecycle does not auto-resume; resume it first");
         return lifecycle(self, a, name, .@"resume");
     }
 
@@ -3320,6 +3358,23 @@ pub const Modules = struct {
                     return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "profile '{s}' has hibernate = false: non-evictable instances would guarantee {f} + {f} > the pool {f}; destroy one, use an evictable profile, or raise host.memory", .{ pname, Size{ .b = pinned }, Size{ .b = res.memory_min }, Size{ .b = pool } }) catch "non-evictable floors exceed the pool");
             }
         }
+        // dx-lifecycle: --lifecycle, else the profile's, else [instance].
+        const lname = lifecycle_mod.pick(&self.cfg, spec.lifecycle, res.lifecycle);
+        var lpol: ?lifecycle_mod.Policy = null;
+        if (lname.len > 0) {
+            var pol = lifecycle_mod.resolve(&self.cfg, lname) catch
+                return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "unknown lifecycle '{s}'; use ephemeral, persistent, reactive, resident, scheduled, manual or define [lifecycle.{s}] in the config", .{ lname, lname }) catch "unknown lifecycle");
+            if (pol.mode == .scheduled and spec.argv.len == 0)
+                return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "lifecycle '{s}' is scheduled: it needs a program to run on each tick (--argv / `-- cmd ...`)", .{lname}) catch "scheduled needs a program");
+            if (pol.mode == .resident and res.hibernate) {
+                const pool = self.floorPool();
+                const pinned = self.pinnedFloors(a);
+                if (pinned +| res.memory_min > pool)
+                    return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "lifecycle '{s}' is resident: non-evictable instances would guarantee {f} + {f} > the pool {f}; destroy one, pick another lifecycle, or raise host.memory", .{ lname, Size{ .b = pinned }, Size{ .b = res.memory_min }, Size{ .b = pool } }) catch "non-evictable floors exceed the pool");
+            }
+            pol.created_ms = loop_mod.wallMs();
+            lpol = pol;
+        }
         if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0) orelse @import("harness.zig").checkAgent(self, a, ag.kind)) |why| return be.fail(R, protocol.code.bad_params, why);
         // Agent instance: kind, model, tools and the d5-mcp config (MCP
         // servers, hooks, settings) are recorded at birth in agent.json.
@@ -3397,7 +3452,7 @@ pub const Modules = struct {
         // atomic rename): a daemon killed before the spawn answers leaves
         // an instance the next start rolls back, never a half-made one
         // (jf2-chaos2).
-        var born: [3]store.Store.NewFile = undefined;
+        var born: [4]store.Store.NewFile = undefined;
         var nborn: usize = 0;
         born[nborn] = .{ .name = spawn_incomplete_file, .data = "" };
         nborn += 1;
@@ -3405,6 +3460,10 @@ pub const Modules = struct {
         // or re-adopt reads them back; a reload re-resolves them).
         if (pname.len > 0) {
             born[nborn] = .{ .name = profiles.record_file, .data = profiles.encode(a, res) catch return be.fail(R, protocol.code.internal, "out of memory") };
+            nborn += 1;
+        }
+        if (lpol) |pol| {
+            born[nborn] = .{ .name = lifecycle_mod.record_file, .data = lifecycle_mod.encode(a, pol) catch return be.fail(R, protocol.code.internal, "out of memory") };
             nborn += 1;
         }
         if (agent_meta) |am| {
@@ -4875,7 +4934,7 @@ pub const Modules = struct {
 
     /// Pids of the instance (bounded): its cgroup's processes, else the
     /// tasks of its pid namespace.
-    fn instancePids(self: *Modules, a: std.mem.Allocator, name: []const u8) []const i32 {
+    pub fn instancePids(self: *Modules, a: std.mem.Allocator, name: []const u8) []const i32 {
         var out: std.ArrayList(i32) = .empty;
         const cap = 4096;
         if (self.groupFor(name)) |g| {
@@ -5148,6 +5207,8 @@ pub const Modules = struct {
             return;
         };
         _ = self.apply(a, plan, null);
+        // dx-lifecycle: timers, ends of runs, graceful stops.
+        lifecycle_mod.tick(self, a);
         const now = loop_mod.wallMs();
         if (now >= self.drift_next_ms) {
             self.drift_next_ms = now + 2000;

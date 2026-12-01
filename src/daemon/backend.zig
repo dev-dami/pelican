@@ -111,6 +111,14 @@ pub const InstanceRow = struct {
     checkpoint_bytes: u64 = 0,
     /// dx-profiles: the profile it was spawned with ("" = none).
     profile: []const u8 = "",
+    /// dx-lifecycle: its policy name and mode ("" = none: v0.2
+    /// persistent), whether a request wakes it, and the next transition
+    /// ("destroy", "hibernate", "wake", ...) at wall ms (0 = on an event).
+    lifecycle: []const u8 = "",
+    lifecycle_mode: []const u8 = "",
+    auto_resume: ?bool = null,
+    next_transition: []const u8 = "",
+    next_transition_ms: i64 = 0,
 };
 
 pub const SpawnSpec = struct {
@@ -131,6 +139,9 @@ pub const SpawnSpec = struct {
     session: ?[]const u8 = null,
     /// dx-profiles: `[profiles.<name>]` to resolve; null = instance.profile.
     profile: ?[]const u8 = null,
+    /// dx-lifecycle: lifecycle policy name; null = the profile's, else
+    /// instance.lifecycle.
+    lifecycle: ?[]const u8 = null,
 };
 
 /// What `spawn --agent` records for an instance (card a2-turn).
