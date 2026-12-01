@@ -42,6 +42,13 @@ pub fn fromError(comptime T: type, arena: std.mem.Allocator, module: []const u8,
     return .{ .fail = .{ .code = c, .message = msg } };
 }
 
+/// An instance lookup that failed: NotFound names the instance.
+pub fn lookupError(comptime T: type, arena: std.mem.Allocator, name: []const u8, err: anyerror) Outcome(T) {
+    if (err == error.NotFound or err == error.FileNotFound)
+        return .{ .fail = .{ .code = protocol.code.not_found, .message = std.fmt.allocPrint(arena, "no instance named '{s}' (pelican list shows them)", .{name}) catch "no such instance" } };
+    return fromError(T, arena, "instance", "lookup", err);
+}
+
 pub const InstanceRow = struct {
     name: []const u8,
     state: []const u8,
@@ -67,6 +74,10 @@ pub const InstanceRow = struct {
     /// a2-creds: agent instances only ("" = not one): kind and the usage
     /// counted at the credential gateway (agent.json).
     agent: []const u8 = "",
+    /// jf2-author: agent instances only: "running" (a turn is live),
+    /// "finishing" (its result is out, its tree exits), "queued" (the
+    /// server's queue holds one) or "idle".
+    agent_turn: []const u8 = "",
     agent_requests: u64 = 0,
     agent_input_tokens: u64 = 0,
     agent_output_tokens: u64 = 0,
@@ -263,6 +274,10 @@ pub const Status = struct {
     config_path: []const u8 = "",
     /// Modules that are still stubs or failed to start ("cgroup: ...").
     degraded: []const []const u8 = &.{},
+    /// Why full instance launches are refused right now ("" = they work):
+    /// an unusable uid range, or a failed startup launch probe. Machine
+    /// readable for installers and monitors (status JSON `launch`).
+    launch_refused: []const u8 = "",
     /// Extra status lines: journal health, governor capacity, queue,
     /// rung warnings (Child.reduced).
     details: []const []const u8 = &.{},
@@ -367,6 +382,15 @@ pub const Backend = struct {
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
+        /// A light check run between ticks (storage write watch); returns
+        /// the ms until it wants to run again (clamped 10..1000 by the
+        /// server). Optional: null = none.
+        fast_tick: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) i64 = null,
+        /// Why execs on `name` must end now (the instance was frozen or
+        /// evicted for storage); null = they run on. The server kills the
+        /// exec, stops waiting on its pipes and answers with this message.
+        /// Optional: null = never.
+        exec_stop: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) ?[]const u8 = null,
         /// A fresh event seq from the same space the journal hands out
         /// (persisted floor: never reused after a restart), for events the
         /// server publishes without journaling (agent.*, turn.*). 0 = none

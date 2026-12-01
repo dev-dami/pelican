@@ -88,6 +88,13 @@ pub fn nowMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
+/// Monotonic microseconds.
+pub fn nowUs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1_000_000 + @divTrunc(@as(i64, ts.nsec), 1000);
+}
+
 /// Wall-clock milliseconds since the epoch.
 pub fn wallMs() i64 {
     var ts: linux.timespec = undefined;

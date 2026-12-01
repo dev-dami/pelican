@@ -1690,6 +1690,32 @@ pub fn freezeAs(g: Group, timeout_ms: u32, wait: WaitFn, self: PidRef) Error!voi
     };
 }
 
+/// Ask for a freeze without waiting (a caller on an event loop): writes
+/// cgroup.freeze=1 under the group lock, taken only if free at once (Timeout
+/// otherwise; retry later). `isFrozen` says when it took effect; until then
+/// the caller must not treat the group as stopped. Busy when the caller
+/// sits in `g`.
+pub fn freezeStart(g: Group) Error!void {
+    try refuseSelf(g, .{ .pid = linux.getpid() });
+    const lk = try lockGroup(g, 0);
+    defer unlockGroup(lk);
+    try fsE(fs.write(lk, "cgroup.freeze", "1"));
+}
+
+/// Undo a freeze without waiting for the tasks to run again (the kernel
+/// thaws them on its own once cgroup.freeze is 0). Timeout when the group
+/// lock is held; retry later.
+pub fn thawStart(g: Group) Error!void {
+    const lk = try lockGroup(g, 0);
+    defer unlockGroup(lk);
+    try fsE(fs.write(lk, "cgroup.freeze", "0"));
+}
+
+/// cgroup.events frozen=1: every task of the group is frozen.
+pub fn isFrozen(g: Group) Error!bool {
+    return try eventsKey(g.fd, "frozen") != 0;
+}
+
 pub fn thaw(g: Group, timeout_ms: u32) Error!void {
     const deadline = fs.nowMs() + timeout_ms;
     const lk = try lockGroup(g, timeout_ms);
