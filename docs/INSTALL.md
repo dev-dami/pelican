@@ -339,7 +339,10 @@ tools; CPU and turn length from the density spike, ADR 0001) and learns
 each finished turn's CPU time, memory peak and length from its cgroup.
 What it learned is kept in `<data_dir>/admission.json` (saved at most every
 5 s and when the daemon stops), so a restart does not start over from the
-priors; delete the file to start cold. The CPU
+priors; delete the file to start cold. While a kind is cold (fewer than 4
+of its turns finished), its turns reserve their instance's memory_max, so a
+first wave starts a few turns and prices the next ones on what their live
+peaks showed (an explicit `turn_memory_estimate` is used as is). The CPU
 budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
 online CPUs; memory is `host.memory` minus the daemon, and each turn's
 estimate must also fit under the high watermark and in the pelican cgroup's

@@ -263,6 +263,12 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
   3. Priors are measured: memory.peak of a real CLI turn (mock LLM, one
      tool call) on the agent image, claude 120-121 MiB and codex 29-34 MiB,
      plus 40 MiB for tools: 160 / 72 MiB (were 128 / 40 from the spike).
+     Priors are still guesses about the workload: while a kind has fewer
+     than `cold_turns` (4) finished turns its turns reserve the instance's
+     memory_max (`Learner.reserveFor`; an explicit turn_memory_estimate is
+     trusted). In the e2e heavy phase a cold wave priced on the priors
+     admitted 8 turns needing ~1.6 GiB of 1 GiB before any reached its
+     peak, and the ones that could not grow were OOM-killed.
   4. Stall detection (`admit.Stall`): `memory.events high` rising 50/s or
      more, memory.pressure full avg10 40% or more, and memory.high below
      memory_max (the pool could not give more) for 20 s publishes
