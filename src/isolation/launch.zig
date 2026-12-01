@@ -8,6 +8,7 @@ const root = @import("root.zig");
 const sys = @import("sys.zig");
 const seccomp = @import("seccomp.zig");
 const landlock = @import("landlock.zig");
+const submounts = @import("submounts.zig");
 
 const Spec = root.Spec;
 const Child = root.Child;
@@ -455,17 +456,20 @@ fn makeMountpoint(p: *const Plan, rfd: fd_t, dst: Z, file: bool) void {
     sys.close(cur);
 }
 
-/// Bind every pinned Rootfs.binds entry at its mountpoint, recursively, then
-/// make the whole bound tree nosuid,nodev (+ro unless writable).
+/// Bind every pinned Rootfs.binds entry at its mountpoint (read-only ones
+/// recursively), then make the whole bound tree nosuid,nodev (+ro unless
+/// writable).
 ///
-/// Recursive because a host dir may carry submounts: systemd's
-/// ProtectKernelModules=yes mounts over /usr/lib/modules in the daemon's
-/// namespace, and a non-recursive bind of a tree with a locked child is
-/// EINVAL in a user namespace (it would reveal what the child covers). The
-/// flags go on with mount_setattr(AT_RECURSIVE), which only sets
-/// attributes: flags the kernel locks on a copied mount (noexec, atime, ro)
-/// are kept, and every submount ends up read-only too. The target is always
-/// reached through an fd opened beneath the rootfs (cwd).
+/// Read-only binds are recursive because a host dir may carry submounts:
+/// systemd's ProtectKernelModules=yes mounts over /usr/lib/modules in the
+/// daemon's namespace, and a non-recursive bind of a tree with a locked
+/// child is EINVAL in a user namespace. Every submount was vetted by the
+/// parent (submounts.zig: no proc/sysfs/cgroup/..., no socket in a tmpfs).
+/// Writable binds stay non-recursive; the parent refused any with a
+/// submount. The flags go on with mount_setattr(AT_RECURSIVE), which only
+/// sets attributes: flags the kernel locks on a copied mount (noexec,
+/// atime, ro) are kept, and every submount ends up read-only too. The
+/// target is always reached through an fd opened beneath the rootfs (cwd).
 fn bindAll(p: *const Plan) void {
     var sb: [160]u8 = undefined;
     if (p.bind_pins.len == 0) return;
@@ -478,7 +482,7 @@ fn bindAll(p: *const Plan) void {
         var tbuf: [32]u8 = undefined;
         const src = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{b.pin.fd}) catch unreachable;
         const tgt = std.fmt.bufPrintZ(&tbuf, "/proc/self/fd/{d}", .{tfd}) catch unreachable;
-        check(p, linux.mount(src, tgt, null, linux.MS.BIND | linux.MS.REC, 0), std.fmt.bufPrint(&sb, "bind {s} at /{s}", .{ b.pin.path, b.dst }) catch "bind");
+        check(p, linux.mount(src, tgt, null, linux.MS.BIND | (if (b.writable) @as(u32, 0) else linux.MS.REC), 0), std.fmt.bufPrint(&sb, "bind {s} at /{s}", .{ b.pin.path, b.dst }) catch "bind");
         sys.close(tfd);
         // Re-opened: now the new mount's root.
         const mfd = openBeneath(p, rfd, b.dst, !b.file);
@@ -557,7 +561,7 @@ fn setupRootfs(p: *const Plan, ws_fd: fd_t) void {
     if (ws_fd >= 0) {
         var buf: [32]u8 = undefined;
         const src = std.fmt.bufPrintZ(&buf, "/proc/self/fd/{d}", .{ws_fd}) catch unreachable;
-        check(p, linux.mount(src, "workspace", null, linux.MS.BIND | linux.MS.REC, 0), "bind workspace at /workspace");
+        check(p, linux.mount(src, "workspace", null, linux.MS.BIND, 0), "bind workspace at /workspace");
         sys.close(ws_fd);
     }
     bindAll(p);
@@ -1067,7 +1071,12 @@ fn dirPins(arena: std.mem.Allocator, diag: ?*root.Diag, paths: []const []const u
 /// Check and stat every Rootfs.binds entry (parent side).
 fn bindPins(arena: std.mem.Allocator, diag: ?*root.Diag, binds: []const root.Bind) Error![]const BindPin {
     const out = try arena.alloc(BindPin, binds.len);
+    var mountinfo: ?[]const u8 = null;
     for (binds, out) |b, *bp| {
+        if (!b.file) {
+            if (mountinfo == null) mountinfo = try readMountinfo(arena, diag);
+            try vetBindSource(arena, diag, mountinfo.?, b.src, b.writable);
+        }
         if (!validBindDst(b.dst) or b.src.len == 0 or b.src[0] != '/') {
             diagSet(diag, "isolation: bind {s} -> {s}: destination must be relative with no '.', '..' or empty component; source absolute", .{ b.src, b.dst });
             return error.InvalidSpec;
@@ -1090,6 +1099,41 @@ fn bindPins(arena: std.mem.Allocator, diag: ?*root.Diag, binds: []const root.Bin
         };
     }
     return out;
+}
+
+/// /proc/self/mountinfo of the daemon (the namespace the child clones).
+fn readMountinfo(arena: std.mem.Allocator, diag: ?*root.Diag) Error![]const u8 {
+    const rc = linux.open("/proc/self/mountinfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (!sys.ok(rc)) {
+        diagSet(diag, "isolation: read /proc/self/mountinfo: {s}", .{@tagName(sys.errnoOf(rc))});
+        return error.SetupFailed;
+    }
+    const fd: fd_t = @intCast(rc);
+    defer sys.close(fd);
+    const cap = 16 << 20;
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &buf, buf.len);
+        if (!sys.ok(n)) {
+            diagSet(diag, "isolation: read /proc/self/mountinfo: {s}", .{@tagName(sys.errnoOf(n))});
+            return error.SetupFailed;
+        }
+        if (n == 0) break;
+        if (out.items.len + n > cap) {
+            diagSet(diag, "isolation: /proc/self/mountinfo is over {d} bytes", .{cap});
+            return error.SystemResources;
+        }
+        try out.appendSlice(arena, buf[0..n]);
+    }
+    return out.items;
+}
+
+/// Refuse a bind source whose submounts must not reach an instance.
+fn vetBindSource(arena: std.mem.Allocator, diag: ?*root.Diag, mountinfo: []const u8, src: []const u8, writable: bool) Error!void {
+    const r = (try submounts.vet(arena, mountinfo, src, writable, &submounts.scanPath)) orelse return;
+    diagSet(diag, "isolation: bind {s}: refusing the {s} mount at {s} below it: {s}", .{ src, r.fstype, r.point, r.why });
+    return error.InvalidSpec;
 }
 
 fn validBindDst(d: []const u8) bool {
@@ -1958,6 +2002,8 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
             }
             plan.workspace = try arena.dupeZ(u8, ws);
             try checkRunDir(spec.diag, spec.run_dir, &.{.{ .path = plan.workspace.?, .kind = .rw, .fd = plan.ws_pin }});
+            // Bound non-recursively: a mount below the workspace is refused.
+            try vetBindSource(arena, spec.diag, try readMountinfo(arena, spec.diag), ws, true);
         }
         plan.lo_up = spec.namespaces.net;
         plan.userns = spec.namespaces.user;
@@ -3554,4 +3600,54 @@ test "release racing enter: no use after free, policy freed, no fd leak (real, t
     }
     try testing.expectEqual(live0, liveCount());
     try testing.expectEqual(fds0, openFdCount());
+}
+
+/// jf2-agentpath: in a private mount namespace, mount under a temp bind
+/// source and check what vetBindSource says. 0 = all as expected.
+fn submountProbe(dir: []const u8) u8 {
+    var ab: [256 << 10]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&ab);
+    const a = fba.allocator();
+    if (!sys.ok(linux.unshare(linux.CLONE.NEWNS))) return 10;
+    if (!sys.ok(linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0))) return 11;
+    const src = std.fmt.allocPrintSentinel(a, "{s}/src", .{dir}, 0) catch return 12;
+    const t = std.fmt.allocPrintSentinel(a, "{s}/src/t", .{dir}, 0) catch return 12;
+    const pp = std.fmt.allocPrintSentinel(a, "{s}/src/p", .{dir}, 0) catch return 12;
+    for ([_]Z{ src, t, pp }) |d| if (!sys.ok(linux.mkdir(d, 0o755))) return 13;
+    // An empty tmpfs below (as ProtectKernelModules leaves /usr/lib/modules): fine.
+    if (!sys.ok(linux.mount("tmpfs", t, "tmpfs", 0, @intFromPtr(@as(Z, "mode=000"))))) return 14;
+    var d: root.Diag = .{};
+    vetBindSource(a, &d, readMountinfo(a, &d) catch return 15, src, false) catch return 16;
+    // ... but not under a writable bind.
+    if (vetBindSource(a, &d, readMountinfo(a, &d) catch return 15, src, true)) |_| return 17 else |_| {}
+    if (std.mem.indexOf(u8, d.message(), "writable bind") == null) return 18;
+    // A unix socket in it: refused, naming the mount.
+    const s = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM, 0);
+    if (!sys.ok(s)) return 19;
+    var sa: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = undefined };
+    @memset(&sa.path, 0);
+    const sp = std.fmt.allocPrint(a, "{s}/sock", .{t}) catch return 12;
+    @memcpy(sa.path[0..sp.len], sp);
+    if (!sys.ok(linux.bind(@intCast(s), @ptrCast(&sa), @sizeOf(linux.sockaddr.un)))) return 20;
+    if (vetBindSource(a, &d, readMountinfo(a, &d) catch return 15, src, false)) |_| return 21 else |_| {}
+    if (std.mem.indexOf(u8, d.message(), "socket") == null or std.mem.indexOf(u8, d.message(), t) == null) return 22;
+    if (!sys.ok(linux.umount2(t, linux.MNT.DETACH))) return 23;
+    // A proc instance below: refused.
+    if (!sys.ok(linux.mount("proc", pp, "proc", 0, 0))) return 24;
+    if (vetBindSource(a, &d, readMountinfo(a, &d) catch return 15, src, false)) |_| return 25 else |_| {}
+    if (std.mem.indexOf(u8, d.message(), "proc mount") == null) return 26;
+    return 0;
+}
+
+test "jf2-agentpath: a bind source with proc or a socket-holding tmpfs below is refused; an empty tmpfs passes read-only only" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var nb: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&nb, "/tmp/pelican-jf2-sub-{d}", .{linux.getpid()});
+    try std.testing.expect(sys.ok(linux.mkdir(dir, 0o755)));
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+    const pid = linux.fork();
+    if (pid == 0) linux.exit_group(submountProbe(dir));
+    var status: u32 = 0;
+    _ = linux.waitpid(@intCast(pid), &status, 0);
+    try std.testing.expectEqual(@as(u32, 0), status);
 }

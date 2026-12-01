@@ -16,6 +16,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const agents = @import("../agents/root.zig");
+const platform_agents = @import("../platform/agents.zig");
 const protocol = @import("../protocol/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const isolation = @import("../isolation/root.zig");
@@ -296,38 +297,21 @@ pub fn addUsage(meta: *Meta, u: gateway.Gateway.Snapshot) void {
 
 // ---- CLI binaries -----------------------------------------------------------
 
-/// The CLI binary for `kind`: config `[agents] <kind>`, else the daemon's
-/// PATH; symlinks resolved; codex's npm wrapper (codex.js) resolved to the
-/// vendored native binary.
+/// The CLI binary for `kind`, resolved exactly as `pelican doctor` reports
+/// it (platform/agents.zig resolveDaemonCli): config `[agents] <kind>`,
+/// else the daemon's own PATH; symlinks resolved; codex's npm wrapper
+/// resolved to the vendored native binary; as root, owned by root.
 pub fn resolveBin(m: *Modules, a: std.mem.Allocator, kind: agents.Kind) ![]const u8 {
     const configured = switch (kind) {
         .claude => m.cfg.agents.claude,
         .codex => m.cfg.agents.codex,
     };
-    const found = if (configured.len > 0) configured else (try searchPath(a, @tagName(kind))) orelse return error.BinaryNotFound;
-    var real = try realPath(a, found);
-    if (kind == .codex and isScript(real)) {
-        const arch = switch (@import("builtin").cpu.arch) {
-            .aarch64 => "codex-linux-arm64/vendor/aarch64-unknown-linux-musl",
-            else => "codex-linux-x64/vendor/x86_64-unknown-linux-musl",
-        };
-        const dir = std.fs.path.dirname(real) orelse "/";
-        const cand = try std.fmt.allocPrint(a, "{s}/../node_modules/@openai/{s}/bin/codex", .{ dir, arch });
-        real = realPath(a, cand) catch return error.WrapperNotResolved;
-    }
-    if (isScript(real)) return error.WrapperNotResolved;
-    return real;
-}
-
-fn searchPath(a: std.mem.Allocator, name: []const u8) !?[]const u8 {
-    const path = procEnv(a, "PATH") orelse "/usr/local/bin:/usr/bin:/bin";
-    var it = std.mem.tokenizeScalar(u8, path, ':');
-    while (it.next()) |d| {
-        if (d.len == 0 or d[0] != '/') continue;
-        const full = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ d, name }, 0);
-        if (linux.errno(linux.faccessat(linux.AT.FDCWD, full, linux.X_OK, 0)) == .SUCCESS) return full;
-    }
-    return null;
+    const path = procEnv(a, "PATH") orelse platform_agents.daemon_default_path;
+    return switch (try platform_agents.resolveDaemonCli(a, m.io, kind == .codex, configured, path, linux.geteuid() == 0)) {
+        .ok => |t| t.real,
+        .not_found => error.BinaryNotFound,
+        .wrapper => error.WrapperNotResolved,
+    };
 }
 
 /// A variable of the daemon's own environment (/proc/self/environ).
@@ -350,24 +334,6 @@ fn procEnv(a: std.mem.Allocator, key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Symlinks resolved (open O_PATH, read /proc/self/fd/N); must be a regular file.
-fn realPath(a: std.mem.Allocator, path: []const u8) ![]const u8 {
-    var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return error.BadPath;
-    const r = linux.open(z, .{ .PATH = true, .CLOEXEC = true }, 0);
-    if (linux.errno(r) != .SUCCESS) return error.BinaryNotFound;
-    const fd: i32 = @intCast(r);
-    defer fsx.closeFd(fd);
-    const st = fsx.fstat(fd) catch return error.BinaryNotFound;
-    if (!linux.S.ISREG(st.mode)) return error.BinaryNotFound;
-    var lb: [32]u8 = undefined;
-    const link = std.fmt.bufPrintZ(&lb, "/proc/self/fd/{d}", .{fd}) catch unreachable;
-    var out: [std.fs.max_path_bytes]u8 = undefined;
-    const n = linux.readlink(link, &out, out.len);
-    if (linux.errno(n) != .SUCCESS) return error.BinaryNotFound;
-    return a.dupe(u8, out[0..n]);
-}
-
 /// The dir bound read-only at /opt/pelican/agents/<kind> on the full rung.
 /// Claude: the binary's own dir (`~/.local/share/claude/versions`; the
 /// binary is one self-contained ELF, exec'd as .../claude/<version>).
@@ -384,19 +350,6 @@ pub fn packageRoot(a: std.mem.Allocator, kind: agents.Kind, real_bin: []const u8
     const marker = std.fmt.allocPrintSentinel(a, "{s}/codex-package.json", .{root}, 0) catch return null;
     if (linux.errno(linux.faccessat(linux.AT.FDCWD, marker, linux.R_OK, 0)) != .SUCCESS) return null;
     return root;
-}
-
-/// Starts with "#!" (a wrapper script, not the native CLI).
-fn isScript(path: []const u8) bool {
-    var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return false;
-    const r = linux.open(z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(r) != .SUCCESS) return std.mem.endsWith(u8, path, ".js");
-    const fd: i32 = @intCast(r);
-    defer fsx.closeFd(fd);
-    var b: [2]u8 = undefined;
-    const n = linux.read(fd, &b, 2);
-    return linux.errno(n) == .SUCCESS and n == 2 and b[0] == '#' and b[1] == '!';
 }
 
 // ---- agent home -------------------------------------------------------------
@@ -511,6 +464,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .host, .isolated => {},
     }
     const rung = m.rung.?;
+    if (rung == .full) if (images.agentImageProblem(a, m.io, m.paths.data_dir, meta.imageSlice())) |why|
+        return be.fail(H, protocol.code.unsupported, why);
     const g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
     if (g) |grp| {
         // Between turns the cgroup is ours and must be empty.
@@ -530,7 +485,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
 
     const real_bin = resolveBin(m, a, kind) catch |e| return switch (e) {
         error.WrapperNotResolved => failMsg(a, protocol.code.unsupported, "{s}: found a wrapper script, not the native binary; set [agents] {s} = \"/path/to/native/{s}\"", .{ @tagName(kind), @tagName(kind), @tagName(kind) }),
-        else => failMsg(a, protocol.code.not_found, "{s} binary not found ({s}); install it or set [agents] {s} = \"/path/to/{s}\" and run pelican config reload", .{ @tagName(kind), @errorName(e), @tagName(kind), @tagName(kind) }),
+        else => failMsg(a, protocol.code.not_found, "{s} binary not found ({s}) on the daemon's PATH or at [agents] {s} (as root it must be owned by root); install it or set [agents] {s} = \"/path/to/{s}\" and run pelican config reload (`pelican doctor` shows what the daemon finds)", .{ @tagName(kind), @errorName(e), @tagName(kind), @tagName(kind), @tagName(kind) }),
     };
     var creds_key: []const u8 = "";
     const creds = readCreds(m, a, kind, &creds_key) catch |e| return switch (e) {

@@ -1015,6 +1015,16 @@ test "create agent: copied userland, closure, passwd/gitconfig, mountpoints, siz
     const blibs = try builder.resolveLibs(a, io, bash_real, &builder.lib_dirs, &bd);
     defer builder.closeLibs(blibs);
     for (blibs) |lib| _ = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, lib.dir_real, std.fs.path.basename(lib.path) }), .{});
+    // An agent image without /bin/bash (built before jf2-agentpath) is named.
+    try std.testing.expect(images.agentImageProblem(a, io, t.path, "agent") == null);
+    {
+        const bin = try std.fmt.allocPrintSentinel(a, "{s}/bin", .{layer}, 0);
+        _ = std.os.linux.chmod(bin, 0o755);
+        _ = std.os.linux.unlink(try std.fmt.allocPrintSentinel(a, "{s}/bin/bash", .{layer}, 0));
+        defer _ = std.os.linux.chmod(bin, 0o555);
+        try std.testing.expectEqualStrings(images.agent_predates_bash, images.agentImageProblem(a, io, t.path, "agent").?);
+        _ = std.os.linux.symlink(try a.dupeZ(u8, bash_real), try std.fmt.allocPrintSentinel(a, "{s}/bin/bash", .{layer}, 0));
+    }
     const prof = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/profile" }), a, .limited(4096));
     try std.testing.expect(std.mem.indexOf(u8, prof, "export SHELL=/bin/bash\n") != null);
     for ([_][]const u8{ "opt/pelican/agents/claude", "opt/pelican/agents/codex", "tmp", "workspace" }) |dir| {
