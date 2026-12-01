@@ -60,6 +60,12 @@ pub const InstanceRow = struct {
     /// Isolation the launch asked for but did not get (Child.reduced), as
     /// an actionable warning; empty = none.
     warning: []const u8 = "",
+    /// How its last run ended when that is worth telling ("oom" = killed
+    /// by the kernel OOM killer; "" = nothing to say), with the wall ms
+    /// and a sentence for people.
+    last_exit: []const u8 = "",
+    last_exit_ms: i64 = 0,
+    last_exit_message: []const u8 = "",
     /// The instance has a program (spawned with `-- cmd`); false = a
     /// workspace only.
     has_program: bool = false,

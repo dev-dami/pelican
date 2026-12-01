@@ -2886,6 +2886,19 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "memory_max", r.memory_max);
     try o.int(a, "last_active_ms", r.last_active_ms);
     if (r.warning.len > 0) try o.str(a, "warning", r.warning);
+    if (r.last_exit.len > 0) {
+        try o.str(a, "last_exit", r.last_exit);
+        // A program instance's last result is how its run ended (an agent
+        // instance's is its last turn, added by the server).
+        if (r.agent.len == 0) {
+            var lr = Obj.init(a);
+            try lr.boolean(a, "ok", false);
+            try lr.str(a, "code", r.last_exit);
+            try lr.str(a, "message", r.last_exit_message);
+            try lr.int(a, "ended_ms", r.last_exit_ms);
+            try o.put(a, "last_result", lr.value());
+        }
+    }
     try o.boolean(a, "has_program", r.has_program);
     if (r.storage_mode.len > 0) {
         try o.int(a, "storage_used", r.storage_used);
@@ -2909,6 +2922,21 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
         try o.put(a, "agent_usage", u.value());
     }
     return o.value();
+}
+
+test "b3-proc: an OOM-killed program instance's row carries last_exit and last_result" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const v = try rowJson(a, .{ .name = "x", .state = "idle", .last_exit = "oom", .last_exit_ms = 7, .last_exit_message = "out of memory: killed by the kernel OOM killer (signal 9) at its memory_max 64 MiB" });
+    try std.testing.expectEqualStrings("oom", protocol.getStr(v, "last_exit").?);
+    const lr = protocol.getField(v, "last_result").?;
+    try std.testing.expectEqual(@as(?bool, false), protocol.getBool(lr, "ok"));
+    try std.testing.expectEqualStrings("oom", protocol.getStr(lr, "code").?);
+    try std.testing.expect(std.mem.startsWith(u8, protocol.getStr(lr, "message").?, "out of memory"));
+    const plain = try rowJson(a, .{ .name = "y", .state = "idle" });
+    try std.testing.expect(protocol.getField(plain, "last_exit") == null);
+    try std.testing.expect(protocol.getField(plain, "last_result") == null);
 }
 
 test "peer policy" {

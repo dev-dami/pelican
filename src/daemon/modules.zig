@@ -88,6 +88,13 @@ pub const LaunchExtra = struct {
     private_net: bool = false,
 };
 
+/// How an instance's last run ended in an OOM kill (memory.events
+/// oom_kill rose): the exit signal (0 = unknown: re-adopted or evicted),
+/// its memory_max then, wall ms.
+const OomEnd = struct { signal: i32 = 0, memory_max: u64 = 0, at_ms: i64 = 0 };
+/// Marker file beneath instances/<id>/ holding an OomEnd.
+const oom_end_file = "oom_end";
+
 const CgInfo = struct { gen: u64 = 0, oom_kill: u64 = 0, oom_reported: u64 = 0 };
 
 const Activity = struct { cpu_usec: u64 = 0, io_bytes: u64 = 0, at_ms: i64 = 0 };
@@ -243,9 +250,10 @@ pub const Modules = struct {
     /// (turn.settlePending). Names in gpa.
     turn_markers: std.ArrayList(TurnMarker) = .empty,
     /// Instances whose last end was an OOM kill (memory.oom.group takes the
-    /// whole instance): exec says so instead of generic advice. Cleared on
+    /// whole instance): exec, list and status say so instead of `idle`.
+    /// Kept in the instance dir (`oom_end`) across restarts; cleared on
     /// the next start. Keys in instAlloc.
-    last_oom: std.StringHashMapUnmanaged(void) = .empty,
+    last_oom: std.StringHashMapUnmanaged(OomEnd) = .empty,
     /// Last CPU/IO counters per running instance: activity comes from the
     /// workload, not only from API calls (idle eviction).
     activity: std.StringHashMapUnmanaged(Activity) = .empty,
@@ -436,6 +444,7 @@ pub const Modules = struct {
         // cgroup is provably ours (processes live on), every other one is
         // killed and marked hibernated, so a resume relaunches it.
         m.loadSpecs();
+        m.loadOomEnds();
         {
             var ear = std.heap.ArenaAllocator.init(gpa);
             defer ear.deinit();
@@ -1253,26 +1262,23 @@ pub const Modules = struct {
             self.say("restart: {s}: launch record says it runs as host uid {d} gid {d}", .{ id, want.uid, want.gid });
             return error.RunsAsHostRoot;
         }
-        const buf = try self.gpa.alloc(linux.pid_t, 8192);
-        defer self.gpa.free(buf);
-        const pids = cgroup.procsTree(g, buf) catch return error.IdentityUnverifiable;
+        // Every member (the list grows to fit, never truncated).
+        const got = self.allProcs(g) catch return error.IdentityUnverifiable;
+        defer self.gpa.free(got.buf);
+        const pids = got.list;
         const sbuf = try self.gpa.alloc(u8, 16384);
         defer self.gpa.free(sbuf);
-        for (pids) |pid| {
-            var pb: [32]u8 = undefined;
-            const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/status", .{pid}) catch unreachable;
-            // procfs stats as size 0: read to EOF, never trust the size.
-            const text = platform.sys.readProc(path, sbuf) catch |e| switch (e) {
-                error.FileNotFound, error.NoSuchProcess => continue, // exited meanwhile
-                else => {
-                    self.say("restart: {s}: cannot read {s}: {s}", .{ id, path, @errorName(e) });
-                    return error.IdentityUnverifiable;
-                },
-            };
-            if (!statusIdsMatch(text, want)) {
-                self.say("restart: {s}: pid {d} does not run as host uid {d} gid {d} without groups", .{ id, pid, want.uid, want.gid });
+        var bad: linux.pid_t = 0;
+        switch (verifyMembers(pids, g, want, sbuf, &bad)) {
+            .ok => {},
+            .mismatch => {
+                self.say("restart: {s}: pid {d} does not run as host uid {d} gid {d} without groups", .{ id, bad, want.uid, want.gid });
                 return error.IdentityMismatch;
-            }
+            },
+            .unreadable => {
+                self.say("restart: {s}: cannot verify pid {d} (/proc/{d}/status or its cgroup unreadable)", .{ id, bad, bad });
+                return error.IdentityUnverifiable;
+            },
         }
     }
 
@@ -1686,8 +1692,12 @@ pub const Modules = struct {
             std.fmt.allocPrint(a, "{s}{s}" ++ legacy_uid_note ++ " (runs as host uid {d} gid {d}, shared with other instances)", .{ w0, if (w0.len > 0) "; " else "", h.uid, h.gid }) catch w0
         else
             w0;
+        const oom = self.last_oom.get(name);
         return .{
             .warning = warning,
+            .last_exit = if (oom != null) "oom" else "",
+            .last_exit_ms = if (oom) |e| e.at_ms else 0,
+            .last_exit_message = if (oom) |e| oomMessage(a, e) else "",
             .name = a.dupe(u8, name) catch name,
             .state = state,
             .image = a.dupe(u8, meta.image[0..meta.image_len]) catch "",
@@ -2256,7 +2266,7 @@ pub const Modules = struct {
             self.setLaunchDiag("{s}", .{msg});
             return error.StorageExceeded;
         }
-        _ = self.last_oom.remove(name); // a fresh generation
+        self.clearOom(name); // a fresh generation
         const meta = try self.st.get(name);
         const ls = self.specs.get(name) orelse return error.NoCommand;
         if (ls.argv.len == 0) return error.NoCommand;
@@ -2930,7 +2940,8 @@ pub const Modules = struct {
         o.str(oa, "instance", oa.dupe(u8, name) catch return) catch return;
         if (code) |c| o.int(oa, if (c.exited) "exit_code" else "signal", c.v) catch return;
         if (reason.len > 0) o.str(oa, "reason", reason) catch return;
-        if (std.mem.eql(u8, reason, "oom")) self.markOom(name);
+        if (std.mem.eql(u8, reason, "oom")) o.str(oa, "message", oomMessage(oa, .{ .signal = if (code) |c| (if (c.exited) 0 else c.v) else 0, .memory_max = if (self.st.get(name)) |mt| mt.memory_max else |_| 0 })) catch return;
+        if (std.mem.eql(u8, reason, "oom")) self.markOom(name, if (code) |c| (if (c.exited) 0 else c.v) else 0);
         const topic = std.fmt.allocPrint(oa, "{s}.failed", .{name}) catch return;
         self.say("instance {s} -> {s}{s}{s}", .{ name, topic, if (reason.len > 0) " reason " else "", reason });
         self.publish(topic, "pelican", o.value(), name);
@@ -3287,11 +3298,47 @@ pub const Modules = struct {
         return !std.mem.eql(u8, r.ok.state, "queued");
     }
 
-    /// The instance's last end was an OOM kill.
-    fn markOom(self: *Modules, name: []const u8) void {
+    /// The instance's last end was an OOM kill (`signal` 0 = unknown).
+    /// Saved in its instance dir, so a restarted daemon still says so.
+    fn markOom(self: *Modules, name: []const u8, signal: i32) void {
         if (self.last_oom.contains(name)) return;
+        const mm: u64 = if (self.st.get(name)) |meta| meta.memory_max else |_| 0;
+        const e: OomEnd = .{ .signal = signal, .memory_max = mm, .at_ms = loop_mod.wallMs() };
         const ia = self.instAlloc(name) catch return;
-        self.last_oom.put(self.gpa, ia.dupe(u8, name) catch return, {}) catch {};
+        self.last_oom.put(self.gpa, ia.dupe(u8, name) catch return, e) catch return;
+        var b: [96]u8 = undefined;
+        const txt = std.fmt.bufPrint(&b, "{d} {d} {d}\n", .{ e.signal, e.memory_max, e.at_ms }) catch return;
+        _ = turn_mod.writeMarker(self, name, oom_end_file, txt, false);
+    }
+
+    /// A fresh start (or destroy): the OOM end no longer describes it.
+    fn clearOom(self: *Modules, name: []const u8) void {
+        _ = self.last_oom.remove(name);
+        _ = turn_mod.setMarker(self, name, oom_end_file, false);
+    }
+
+    /// Restart: the OOM ends saved by an earlier run.
+    fn loadOomEnds(self: *Modules) void {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const ids = self.st.reg.list(ar.allocator()) catch return;
+        for (ids) |id| {
+            var b: [96]u8 = undefined;
+            const txt = turn_mod.readMarker(self, id, oom_end_file, &b) orelse continue;
+            const e = parseOomEnd(txt) orelse continue;
+            const ia = self.instAlloc(id) catch continue;
+            const gop = self.last_oom.getOrPut(self.gpa, ia.dupe(u8, id) catch continue) catch continue;
+            gop.value_ptr.* = e;
+        }
+    }
+
+    /// "out of memory: killed by the kernel OOM killer (signal 9) at its
+    /// memory_max 64 MiB", in `a`.
+    fn oomMessage(a: std.mem.Allocator, e: OomEnd) []const u8 {
+        var sb: [32]u8 = undefined;
+        const sig = if (e.signal > 0) (std.fmt.bufPrint(&sb, " (signal {d})", .{e.signal}) catch "") else "";
+        if (e.memory_max == 0) return std.fmt.allocPrint(a, "out of memory: killed by the kernel OOM killer{s}", .{sig}) catch "out of memory";
+        return std.fmt.allocPrint(a, "out of memory: killed by the kernel OOM killer{s} at its memory_max {d} MiB", .{ sig, e.memory_max >> 20 }) catch "out of memory";
     }
 
     /// Remember that `name`'s program, when it exits, hibernates it.
@@ -4441,7 +4488,8 @@ pub const Modules = struct {
             o.int(oa, if (x.exited) "exit_code" else "signal", x.code) catch {};
             if (oom) {
                 o.str(oa, "reason", "oom") catch {};
-                self.markOom(x.name);
+                o.str(oa, "message", oomMessage(oa, .{ .signal = if (x.exited) 0 else x.code, .memory_max = if (self.st.get(x.name)) |mt| mt.memory_max else |_| 0 })) catch {};
+                self.markOom(x.name, if (x.exited) 0 else x.code);
             }
             const topic = std.fmt.allocPrint(a, "{s}.{s}", .{ x.name, if (x.clean) "completed" else "failed" }) catch continue;
             self.say("instance {s} exited ({s} {d}{s}) -> {s}", .{ x.name, if (x.exited) "code" else "signal", x.code, if (oom) ", OOM-killed" else "", topic });
@@ -4812,6 +4860,69 @@ fn pinMember(pid: linux.pid_t, g: cgroup.Group) Pinned {
         return .gone;
     }
     return .{ .netns = fd };
+}
+
+/// An `oom_end` marker: "<signal> <memory_max> <wall ms>".
+fn parseOomEnd(text: []const u8) ?OomEnd {
+    var it = std.mem.tokenizeAny(u8, text, " \n");
+    const sig = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+    const mm = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+    const at = std.fmt.parseInt(i64, it.next() orelse return null, 10) catch return null;
+    if (it.next() != null or sig < 0 or sig > 64) return null;
+    return .{ .signal = sig, .memory_max = mm, .at_ms = at };
+}
+
+pub const MemberCheck = enum { ok, mismatch, unreadable };
+
+/// Root re-adopt: every pid enumerated from `g` runs as exactly `want`
+/// (no supplementary groups). `bad` = the pid that failed.
+///
+/// A pid from the enumeration can exit and be reused by an unrelated
+/// process before its /proc entry is read; trusting that read would call
+/// the instance a mismatch and kill its survivors. So each pid is pinned
+/// with pidfd_open first, its membership in `g` re-checked through the
+/// pidfd, its status read, and the read kept only if the pinned process
+/// is still alive (so /proc/<pid> was that very process). A pid that is
+/// gone, or now belongs to a process outside `g`, is skipped.
+fn verifyMembers(pids: []const linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8, bad: *linux.pid_t) MemberCheck {
+    for (pids) |pid| {
+        switch (checkMember(pid, g, want, sbuf)) {
+            .gone, .ok => continue,
+            .mismatch => {
+                bad.* = pid;
+                return .mismatch;
+            },
+            .unreadable => {
+                bad.* = pid;
+                return .unreadable;
+            },
+        }
+    }
+    return .ok;
+}
+
+fn checkMember(pid: linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8) enum { ok, gone, mismatch, unreadable } {
+    if (pid <= 0) return .gone;
+    const prc = linux.pidfd_open(pid, 0);
+    switch (linux.errno(prc)) {
+        .SUCCESS => {},
+        .SRCH => return .gone,
+        else => return .unreadable,
+    }
+    const pidfd: i32 = @intCast(prc);
+    defer fsx.closeFd(pidfd);
+    const inside = cgroup.pidInSubtree(.{ .pidfd = pidfd }, g) catch |e| return if (e == error.NotFound) .gone else .unreadable;
+    if (!inside) return .gone; // reused by a process outside the instance
+    var pb: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/status", .{pid}) catch unreachable;
+    // procfs stats as size 0: read to EOF, never trust the size.
+    const text = platform.sys.readProc(path, sbuf) catch |e| switch (e) {
+        error.FileNotFound, error.NoSuchProcess => return .gone,
+        else => return .unreadable,
+    };
+    // Exited since the pin: the pid may name another process by now.
+    if (pidfdGone(pidfd, 0)) return .gone;
+    return if (statusIdsMatch(text, want)) .ok else .mismatch;
 }
 
 /// NS_GET_USERNS (_IO(0xb7, 0x1)): the user namespace owning a namespace fd.
@@ -6476,6 +6587,81 @@ test "jf-judge: exec after an OOM kill of the instance says so" {
     m.publishFailed("om", null, "oom");
     const e = b.exec(a, .{ .uid = 0, .gid = 0 }, "om", &.{"/bin/true"});
     try std.testing.expectEqualStrings("instance 'om' was killed: out of memory; resume it or raise --memory", e.fail.message);
+}
+
+test "b3-proc: an OOM-killed instance's row says out of memory, also after a restart" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "om2", .memory_max = 64 << 20 }) == .ok);
+    const before = rowNamed(b.list(a).ok, "om2").?;
+    try std.testing.expectEqualStrings("", before.last_exit);
+    // The exit path saw SIGKILL and a risen memory.events oom_kill.
+    m.markOom("om2", 9);
+    const r = rowNamed(b.list(a).ok, "om2").?;
+    try std.testing.expectEqualStrings("oom", r.last_exit);
+    try std.testing.expect(r.last_exit_ms > 0);
+    try std.testing.expectEqualStrings("out of memory: killed by the kernel OOM killer (signal 9) at its memory_max 64 MiB", r.last_exit_message);
+    // A restarted daemon reads it back from the instance dir.
+    m.last_oom.clearRetainingCapacity();
+    m.loadOomEnds();
+    const r2 = rowNamed(b.list(a).ok, "om2").?;
+    try std.testing.expectEqualStrings("oom", r2.last_exit);
+    try std.testing.expectEqualStrings(r.last_exit_message, r2.last_exit_message);
+    // A fresh start clears it (in memory and on disk).
+    m.clearOom("om2");
+    m.loadOomEnds();
+    try std.testing.expectEqualStrings("", rowNamed(b.list(a).ok, "om2").?.last_exit);
+}
+
+fn rowNamed(rows: []const be.InstanceRow, name: []const u8) ?be.InstanceRow {
+    for (rows) |r| if (std.mem.eql(u8, r.name, name)) return r;
+    return null;
+}
+
+test "b3-proc: verifyMembers skips a pid reused by a process outside the instance cgroup" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const mfd = cgroup.openMount("/sys/fs/cgroup") catch return error.SkipZigTest;
+    defer cgroup.fs.close(mfd);
+    const leaf = try std.fmt.allocPrint(a, "pelican-test-b3-proc-{d}", .{linux.getpid()});
+    _ = cgroup.fs.mkdirAt(mfd, leaf) catch return error.SkipZigTest;
+    defer _ = linux.unlinkat(mfd, @ptrCast((a.dupeZ(u8, leaf) catch unreachable).ptr), linux.AT.REMOVEDIR);
+    var g = try cgroup.openGroup(a, "/sys/fs/cgroup", try std.fmt.allocPrint(a, "/sys/fs/cgroup/{s}", .{leaf}));
+    defer g.close();
+    const want: HostIds = .{ .uid = 54321, .gid = 54321 };
+    // The enumeration saw a pid that has since been reused by a process
+    // outside the group (here: this root test process). Reading its
+    // /proc status unpinned would call it an identity mismatch and kill
+    // the instance's survivors; pinned and re-checked, it is skipped.
+    const sbuf = try a.alloc(u8, 16384);
+    var bad: linux.pid_t = 0;
+    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{linux.getpid()}, g, want, sbuf, &bad));
+    // A pid gone entirely is skipped too.
+    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{0x3fff_fff0}, g, want, sbuf, &bad));
+    // A real member running as the wrong identity is still refused.
+    const pid: linux.pid_t = @intCast(linux.fork());
+    if (pid == 0) {
+        var i: u32 = 0;
+        while (i < 200) : (i += 1) {
+            const ts: linux.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+        }
+        linux.exit_group(0);
+    }
+    defer {
+        _ = linux.kill(pid, .KILL);
+        var st: u32 = 0;
+        _ = linux.waitpid(pid, &st, 0);
+    }
+    try cgroup.addPid(g, pid);
+    try std.testing.expectEqual(MemberCheck.mismatch, verifyMembers(&.{pid}, g, want, sbuf, &bad));
+    try std.testing.expectEqual(pid, bad);
 }
 
 test "jf: a programless instance is marked in its row and exec on it says no_program" {
