@@ -119,6 +119,31 @@ pub fn isLifecycleTopic(topic: []const u8) bool {
     return false;
 }
 
+/// Event families the daemon publishes per instance (`<name>.agent.*`,
+/// `<name>.turn.*`): reserved whether or not instance `<name>` exists, so
+/// no client can wake an awaiter of an instance created later.
+pub const daemon_families = [_][]const u8{ "agent", "turn" };
+
+pub fn isDaemonTopic(topic: []const u8) bool {
+    if (isLifecycleTopic(topic)) return true;
+    const dot = std.mem.indexOfScalar(u8, topic, '.') orelse return false;
+    if (dot == 0) return false;
+    const rest = topic[dot + 1 ..];
+    for (daemon_families) |f| if (std.mem.startsWith(u8, rest, f) and (rest.len == f.len or rest[f.len] == '.')) return true;
+    return false;
+}
+
+test "isDaemonTopic" {
+    try std.testing.expect(isDaemonTopic("job.agent.result"));
+    try std.testing.expect(isDaemonTopic("job.turn.started"));
+    try std.testing.expect(isDaemonTopic("job.agent"));
+    try std.testing.expect(isDaemonTopic("job.completed"));
+    try std.testing.expect(!isDaemonTopic("job.agents"));
+    try std.testing.expect(!isDaemonTopic("job.turnover"));
+    try std.testing.expect(!isDaemonTopic("agent.result"));
+    try std.testing.expect(!isDaemonTopic(".agent.x"));
+}
+
 /// The instance-name segment of a topic (`web` in `web.completed`).
 pub fn topicHead(topic: []const u8) []const u8 {
     const dot = std.mem.indexOfScalar(u8, topic, '.') orelse return topic;

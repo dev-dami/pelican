@@ -32,6 +32,9 @@ const Fake = struct {
     turn_limit: u32 = 1,
     turn_live: u32 = 0,
     turns_started: std.atomic.Value(u32) = .init(0),
+    /// jf2-turn: a turn whose prompt is "flood" writes ~24 MB of text,
+    /// one text_delta event per stdout chunk.
+    flood: bool = false,
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -60,7 +63,11 @@ const Fake = struct {
         _ = caller;
         const self = me(p);
         if (self.indexOf(req.name) == null) return be.fail(be.TurnHandle, protocol.code.not_found, "no such instance");
-        const child = std.process.spawn(testing.io, .{ .argv = &.{ "sleep", req.prompt }, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.TurnHandle, a, "fake", "spawn", e);
+        self.flood = std.mem.eql(u8, req.prompt, "flood");
+        const flood_argv = [_][]const u8{ "/bin/sh", "-c", "head -c 24000000 /dev/zero | tr '\\0' a" };
+        const sleep_argv = [_][]const u8{ "sleep", req.prompt };
+        const argv: []const []const u8 = if (self.flood) &flood_argv else &sleep_argv;
+        const child = std.process.spawn(testing.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.TurnHandle, a, "fake", "spawn", e);
         const pfd = linux.pidfd_open(child.id.?, 0);
         self.turn_live += 1;
         _ = self.turns_started.fetchAdd(1, .acq_rel);
@@ -71,10 +78,14 @@ const Fake = struct {
         } };
     }
     fn sinkOut(p: *anyopaque, a: std.mem.Allocator, bytes: []const u8) []const be.Event {
-        _ = p;
-        _ = a;
-        _ = bytes;
-        return &.{};
+        const self = me(p);
+        if (!self.flood) return &.{};
+        var o = protocol.Obj.init(a);
+        o.str(a, "instance", "f") catch return &.{};
+        o.str(a, "text", a.dupe(u8, bytes) catch return &.{}) catch return &.{};
+        const evs = a.alloc(be.Event, 1) catch return &.{};
+        evs[0] = .{ .topic = "f.agent.text_delta", .source = "pelican", .payload = o.value() };
+        return evs;
     }
     fn sinkErr(p: *anyopaque, bytes: []const u8) void {
         _ = p;
@@ -1125,6 +1136,40 @@ test "in-process daemon: queued turns wait idle-safe, start deferred, and never 
     _ = try turnUntil(&c1, hold2);
     nap(200);
     try testing.expectEqual(before, hs.fake.turns_started.load(.acquire));
+}
+
+test "jf2-turn: a turn client that stops reading under an event flood keeps its turn; deltas are coalesced and a notice says so" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    try spawnName(&c, "f");
+    const id = try c.send(.turn, try turnParams(&c, "f", "flood", false));
+    // Read nothing while ~24 MB of events (3x max_out) are produced.
+    nap(2500);
+    var notices: u32 = 0;
+    var coalesced: u32 = 0;
+    var deltas: u32 = 0;
+    while (true) {
+        _ = c.arena.reset(.retain_capacity);
+        switch (try c.recv()) {
+            .event => |e| if (e.id == id) {
+                if (std.mem.endsWith(u8, e.topic, ".agent.notice")) notices += 1;
+                if (std.mem.endsWith(u8, e.topic, ".agent.text_delta")) {
+                    deltas += 1;
+                    if (protocol.getBool(e.payload orelse .null, "coalesced") orelse false) coalesced += 1;
+                }
+            },
+            .response => |r| if (r.id == id) {
+                try testing.expect(r.@"error" == null);
+                break;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(deltas > 0);
+    try testing.expect(notices >= 1);
+    try testing.expect(coalesced >= 1);
 }
 
 test "in-process daemon: a detached queued turn dropped by hibernate emits turn.error; a non-fitting head does not block others" {

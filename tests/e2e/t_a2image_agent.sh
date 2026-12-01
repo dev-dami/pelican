@@ -160,7 +160,9 @@ else skip "claude not installed or not readable here"; fi
 dout="$(P doctor 2>&1)"
 grep -q "agent image: can be built" <<<"$dout" && ok "doctor: agent image can be built" || { notok "doctor agent image line"; diag "$(grep -i agent <<<"$dout")"; }
 if [[ -n "$claude_bin" && -r "$claude_bin" ]]; then
-  grep -Eq "✓ claude: [0-9]" <<<"$dout" && ok "doctor: claude version" || { notok "doctor claude line"; diag "$(grep claude <<<"$dout")"; }
+  # jf2-agentpath: doctor reports what the DAEMON will run; a claude only
+  # this shell finds (e.g. ~/.local/bin as root) is a named warning.
+  grep -Eq "✓ claude: [0-9]|! claude: found at .* but the daemon will not find it" <<<"$dout" && ok "doctor: claude line (daemon view)" || { notok "doctor claude line"; diag "$(grep claude <<<"$dout")"; }
 else grep -q "claude:" <<<"$dout" && ok "doctor: claude line present" || notok "doctor: claude line"; fi
 grep -q "codex:" <<<"$dout" && ok "doctor: codex line present" || notok "doctor: codex line"
 djson="$(P doctor --json 2>&1)"

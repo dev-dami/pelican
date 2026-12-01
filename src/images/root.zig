@@ -65,7 +65,7 @@ fn toImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, m: Manife
 }
 
 /// Build a base image: `minimal` (static busybox), `host` (zero-copy binds)
-/// or `agent` (busybox + git + certs + ssh/rg, copied; for agent turns).
+/// or `agent` (busybox + bash + git + certs + ssh/rg, copied; for agent turns).
 pub fn create(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8) Error!Image {
     var d: Diag = .{};
     const m = try createWith(arena, io, data_dir, name, name, .{}, &d);
@@ -205,7 +205,30 @@ pub fn openLayers(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, na
     };
     const lower = try store.openLowersAt(arena, sdir, data_dir, m);
     errdefer store.closeLowers(lower);
-    return .{ .lower = lower, .binds = try store.openBinds(arena, m.binds, failed) };
+    const binds = try store.openBinds(arena, m.binds, failed);
+    errdefer store.closeBinds(binds);
+    // A custom `bind:` dir is scanned again at every launch, mounts below
+    // it included: a socket, fifo or device that appeared since the build
+    // refuses the launch. (The host image's system dirs are not walked;
+    // their submounts are vetted by isolation at launch.)
+    for (binds) |b| {
+        if (b.file or isDefaultHostPath(b.src)) continue;
+        var budget: u64 = builder.bind_scan_max_entries;
+        store.noSocketsIn(b.src_fd, &budget, 0) catch |e| {
+            if (failed) |f| f.* = b.src;
+            return switch (e) {
+                error.SocketFound => error.BindSourceHasSocket,
+                error.TooBig => error.BindSourceTooBig,
+                else => error.BindSourceUnreadable,
+            };
+        };
+    }
+    return .{ .lower = lower, .binds = binds };
+}
+
+fn isDefaultHostPath(p: []const u8) bool {
+    for (builder.default_host_paths) |h| if (std.mem.eql(u8, p, h)) return true;
+    return false;
 }
 
 pub const closeBinds = store.closeBinds;
@@ -220,6 +243,32 @@ pub fn defaultImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) 
     if (store.exists(io, arena, data_dir, "host")) return "host";
     if (store.exists(io, arena, data_dir, "minimal")) return "minimal";
     return null;
+}
+
+/// Image for an agent instance (`spawn --agent`) when the caller names
+/// none: `agent` if built, else `host` (both carry bash, git and the glibc
+/// the CLIs need). Never `minimal`: a turn cannot run there.
+pub fn defaultAgentImage(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8) ?[]const u8 {
+    if (store.exists(io, arena, data_dir, "agent")) return "agent";
+    if (store.exists(io, arena, data_dir, "host")) return "host";
+    return null;
+}
+
+/// Why an agent turn cannot work on image `name`, built by an older
+/// pelican: an `agent` base image without /bin/bash (claude's Bash tool
+/// needs it). null when fine or not an agent image.
+pub const agent_predates_bash = "the agent image predates bash (claude's Bash tool needs it): rebuild it with `pelican image rm agent && pelican image create agent` (instances using it must be destroyed first)";
+
+pub fn agentImageProblem(arena: std.mem.Allocator, io: std.Io, data_dir: []const u8, name: []const u8) ?[]const u8 {
+    if (!std.mem.eql(u8, name, "agent")) return null;
+    if (!store.exists(io, arena, data_dir, name)) return null;
+    const layer = store.layerDir(arena, data_dir, name) catch return null;
+    const lz = arena.dupeZ(u8, layer) catch return null;
+    const rc = std.os.linux.open(lz, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    const fd: fsx.Fd = @intCast(rc);
+    defer fsx.close(fd);
+    return if (fsx.existsInRoot(fd, "bin/bash")) null else agent_predates_bash;
 }
 
 /// `Users` backed by the instance registry. A stub registry
@@ -247,7 +296,7 @@ const usage =
     \\usage: pelican image <command> [--data-dir DIR]
     \\  create minimal|host|agent [--name NAME]
     \\         build a base image (alias: build; or build --base KIND)
-    \\         agent: busybox + git + CA certs (+ ssh, rg), copied from the
+    \\         agent: busybox + bash + git + CA certs (+ ssh, rg), copied from the
     \\         host with their libraries; claude/codex are bound at turn
     \\         time under /opt/pelican/agents/<kind>
     \\  extend BASE --with SPEC... [--name NAME]

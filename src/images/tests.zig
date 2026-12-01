@@ -122,6 +122,8 @@ test "create host: binds dirs, mirrors merged-usr links, is the default" {
         try std.testing.expectEqualStrings("usr/bin", buf[0..n]);
     }
     try std.testing.expectEqualStrings("host", images.defaultImage(a, io, t.path).?);
+    // An agent instance takes `host` too when no `agent` image is built.
+    try std.testing.expectEqualStrings("host", images.defaultAgentImage(a, io, t.path).?);
 }
 
 test "extend: dir copy, host binary with libs, stacking order, rm guards" {
@@ -999,6 +1001,32 @@ test "create agent: copied userland, closure, passwd/gitconfig, mountpoints, siz
         const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, f }), .{});
         try std.testing.expectEqual(std.Io.File.Kind.file, s.kind);
     }
+    // bash (claude's Bash tool needs it) at its realpath, linked from /bin
+    // and /usr/bin, with its libraries (resolved below like git's).
+    const bash_real = rep.host.bash.?.real;
+    _ = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, bash_real }), .{});
+    for ([_][]const u8{ "/bin/bash", "/usr/bin/bash" }) |l| {
+        if (std.mem.eql(u8, l, bash_real)) continue;
+        var lb: [256]u8 = undefined;
+        const n = try Dir.cwd().readLink(io, try std.fs.path.join(a, &.{ layer, l }), &lb);
+        try std.testing.expectEqualStrings(bash_real, lb[0..n]);
+    }
+    var bd: builder.Diag = .{};
+    const blibs = try builder.resolveLibs(a, io, bash_real, &builder.lib_dirs, &bd);
+    defer builder.closeLibs(blibs);
+    for (blibs) |lib| _ = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, lib.dir_real, std.fs.path.basename(lib.path) }), .{});
+    // An agent image without /bin/bash (built before jf2-agentpath) is named.
+    try std.testing.expect(images.agentImageProblem(a, io, t.path, "agent") == null);
+    {
+        const bin = try std.fmt.allocPrintSentinel(a, "{s}/bin", .{layer}, 0);
+        _ = std.os.linux.chmod(bin, 0o755);
+        _ = std.os.linux.unlink(try std.fmt.allocPrintSentinel(a, "{s}/bin/bash", .{layer}, 0));
+        defer _ = std.os.linux.chmod(bin, 0o555);
+        try std.testing.expectEqualStrings(images.agent_predates_bash, images.agentImageProblem(a, io, t.path, "agent").?);
+        _ = std.os.linux.symlink(try a.dupeZ(u8, bash_real), try std.fmt.allocPrintSentinel(a, "{s}/bin/bash", .{layer}, 0));
+    }
+    const prof = try Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ layer, "etc/profile" }), a, .limited(4096));
+    try std.testing.expect(std.mem.indexOf(u8, prof, "export SHELL=/bin/bash\n") != null);
     for ([_][]const u8{ "opt/pelican/agents/claude", "opt/pelican/agents/codex", "tmp", "workspace" }) |dir| {
         const s = try Dir.cwd().statFile(io, try std.fs.path.join(a, &.{ layer, dir }), .{});
         try std.testing.expectEqual(std.Io.File.Kind.directory, s.kind);

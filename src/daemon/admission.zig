@@ -263,8 +263,8 @@ pub fn check(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
     var out: be.TurnCheck = .{ .created_ms = meta.created_ms, .queue_timeout_ms = tmo };
     if (turn_mod.readMeta(m, a, name) == null)
         out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name}) catch "not an agent instance" }
-    else if (meta.state == .evicted)
-        out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
+    else if (meta.state == .evicted and turn_mod.userHibernated(m, name))
+        out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' was hibernated with `pelican hibernate`; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
     else if (m.storageRefusal(a, name, "turn")) |msg|
         out.err = .{ .code = protocol.code.limit_reached, .message = msg };
     return out;

@@ -680,6 +680,7 @@ const agent_gitconfig =
 pub const agent_env = [_][]const u8{
     "LANG=C.UTF-8",
     "LC_ALL=C.UTF-8",
+    "SHELL=/bin/bash",
     "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
     "GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt",
     "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt",
@@ -719,6 +720,10 @@ pub fn createAgentReport(arena: std.mem.Allocator, io: Io, data_dir: []const u8,
         diag.set("the agent image needs git on the host and none is in PATH ({s}); install it (Ubuntu: apt install git)", .{opts.path_env});
         return error.BinaryMissing;
     };
+    const bash = host.bash orelse {
+        diag.set("the agent image needs bash on the host (claude runs its Bash tool through it) and none is in PATH ({s}); install it (Ubuntu: apt install bash)", .{opts.path_env});
+        return error.BinaryMissing;
+    };
     const certs = host.certs orelse {
         diag.set("the agent image needs a CA bundle and none was found (/etc/ssl/certs/ca-certificates.crt, ...); install it (Ubuntu: apt install ca-certificates)", .{});
         return error.BinaryMissing;
@@ -755,7 +760,7 @@ pub fn createAgentReport(arena: std.mem.Allocator, io: Io, data_dir: []const u8,
     st.limits.bytes_left = @min(st.limits.bytes_left, opts.agent_max_bytes);
     var x: Ext = .{ .st = &st, .lowers = &.{}, .opts = opts, .diag = diag, .binds = .empty, .copied = .empty };
     var skipped: std.ArrayList(u8) = .empty;
-    buildAgent(&x, b, cert_data, git, host, &skipped) catch |e| {
+    buildAgent(&x, b, cert_data, git, bash, host, &skipped) catch |e| {
         if (e == error.LimitExceeded and diag.len == 0) diag.set("agent image passed its size cap of {d} bytes during the copy; aborted, nothing published", .{opts.agent_max_bytes});
         st.limitMsg(e, opts);
         if (diag.len == 0) diag.set("building agent layer failed: {s}", .{@errorName(e)});
@@ -773,7 +778,7 @@ pub fn createAgentReport(arena: std.mem.Allocator, io: Io, data_dir: []const u8,
     }, opts.agent_max_bytes, opts.store_budget_bytes);
 }
 
-fn buildAgent(x: *Ext, b: Busybox, cert_data: []const u8, git: platform.agents.Tool, host: platform.agents.Host, skipped: *std.ArrayList(u8)) !void {
+fn buildAgent(x: *Ext, b: Busybox, cert_data: []const u8, git: platform.agents.Tool, bash: platform.agents.Tool, host: platform.agents.Host, skipped: *std.ArrayList(u8)) !void {
     const st = x.st;
     const a = st.arena;
     try buildMinimalWith(st, b.hf, b.applets, agent_passwd);
@@ -797,6 +802,14 @@ fn buildAgent(x: *Ext, b: Busybox, cert_data: []const u8, git: platform.agents.T
     try st.mkdir("usr/local/bin", 0o755);
 
     try x.copyBinary(git.real);
+    // bash at its realpath (with its libraries), reachable as /bin/bash
+    // and /usr/bin/bash: claude looks for bash/zsh via $SHELL and in /bin,
+    // /usr/bin and PATH; busybox has no bash applet.
+    try x.copyBinary(bash.real);
+    for ([_][]const u8{ "/bin/bash", "/usr/bin/bash" }) |l| {
+        if (std.mem.eql(u8, l, bash.real)) continue;
+        try st.symlink(bash.real, l[1..]);
+    }
     if (host.git_remote_http) |rh| {
         try x.copyBinary(rh.real);
         const dir = std.fs.path.dirname(rh.real) orelse "/";
