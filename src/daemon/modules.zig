@@ -3993,7 +3993,7 @@ pub const Modules = struct {
                     c.l.append(c.a, pid) catch {};
                 }
             };
-            cgroup.fs.eachLine(g.fd, "cgroup.procs", C{ .l = &out, .a = a }, C.each) catch {};
+            cgroup.eachProcTree(g.fd, C{ .l = &out, .a = a }, C.each);
             return out.items;
         }
         const p = self.procs.get(name) orelse return &.{};
@@ -5039,7 +5039,7 @@ fn setFsizeAll(cg_fd: i32, limit: u64) void {
             _ = linux.prlimit(pid, .FSIZE, &c.lim, null);
         }
     };
-    cgroup.fs.eachLine(cg_fd, "cgroup.procs", Each{ .lim = fsizeValues(limit) }, Each.each) catch {};
+    cgroup.eachProcTree(cg_fd, Each{ .lim = fsizeValues(limit) }, Each.each);
 }
 
 pub fn dupFd(fd: i32) i32 {

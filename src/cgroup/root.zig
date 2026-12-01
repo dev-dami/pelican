@@ -1785,6 +1785,22 @@ pub fn killGroupFd(dfd: i32) Error!void {
     };
 }
 
+/// f(ctx, line) for every line of cgroup.procs in the group `dfd` and in
+/// every group below it (exec groups included). Best effort.
+pub fn eachProcTree(dfd: i32, ctx: anytype, comptime f: fn (@TypeOf(ctx), []const u8) void) void {
+    fs.eachLine(dfd, "cgroup.procs", ctx, f) catch {};
+    const D = struct {
+        parent: i32,
+        c: @TypeOf(ctx),
+        fn each(d: @This(), child: []const u8) fs.Error!void {
+            const cfd = fs.openDir(d.parent, child) catch return;
+            defer fs.close(cfd);
+            eachProcTree(cfd, d.c, f);
+        }
+    };
+    fs.eachSubdir(dfd, D{ .parent = dfd, .c = ctx }, D.each) catch {};
+}
+
 /// Pids in the group and every group below it (exec groups included), up
 /// to out.len.
 pub fn procsTree(g: Group, out: []linux.pid_t) Error![]linux.pid_t {

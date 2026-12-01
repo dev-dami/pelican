@@ -172,7 +172,8 @@ await_after() {
 
 freeze_state() { # $1 = instance; prints 1/0, or "none" without a cgroup
   local f
-  f="$(find "$cg_base-$2" -path "*$1*" -name cgroup.freeze 2>/dev/null | head -1)"
+  # The instance group itself, not one of its exec-<seq> children (jf2-root2).
+  f="$(find "$cg_base-$2" -path "*$1*" -not -path "*/exec-*" -name cgroup.freeze 2>/dev/null | head -1)"
   [[ -n "$f" ]] && cat "$f" || echo none
 }
 
@@ -207,7 +208,7 @@ else notok "instance.storage_exceeded"; diag "rc=$arc $(cat "$work/ex1.out")"; f
 st="$(P status q1 2>&1)"
 if [[ $is_root -eq 1 ]]; then
   grep -q 'OVER LIMIT: frozen, exec refused (storage_max)' <<<"$st" && ok "status q1: over limit, frozen, reason" || { notok "status q1 over limit"; diag "$st"; }
-  fz="$(freeze_state q1 soft)"; [[ "$fz" == 1 ]] && ok "instance cgroup frozen" || notok "instance cgroup frozen (cgroup.freeze=$fz)"
+  fz="$(freeze_state q1 soft)"; [[ "$fz" == 1 ]] && ok "instance cgroup frozen" || { notok "instance cgroup frozen (cgroup.freeze=$fz)"; diag "$(find "$cg_base-soft" -name cgroup.freeze -exec grep -H . {} + 2>&1)"; }
 else
   grep -q 'OVER LIMIT: evicted, exec refused (storage_max)' <<<"$st" && ok "no freezer (rootless, no cgroup): evicted instead" || { notok "rootless eviction"; diag "$st"; }
   out="$(P resume q1 2>&1)"; rc=$?
