@@ -81,10 +81,26 @@ project id per instance with PROJINHERIT, quotactl block + inode limits,
 usage read back from the kernel); **soft** = an incremental scan (one
 instance at a time, an entry budget per tick, openat per level, st_blocks,
 hard links once, no symlink follow, plus unlinked-but-open files from
-/proc/<pid>/fd), failing closed when it cannot finish. Over a limit the
+/proc/<pid>/fd), failing closed when it cannot finish; between scans a
+write watch (the server's fast_tick: cgroup io.stat wbytes + memory.stat
+file_dirty, 50 ms while writing) rescans an instance at once when it has
+written a quarter of its headroom, and an instance in an agent turn counts
+as running. Both mechanisms cover every instance-writable tree
+(storage.trees: upper, work, workspace, the agent home, light tmp); hard
+mode tags missing trees at admission and re-tags existing ones at each
+daemon start (never a multi-link regular file: another link may be a host
+file; it and pre-existing symlinks/fifos/devices are charged to the
+instance by the daemon instead, quota.Untagged). The write watch pass is
+bounded (counter reads only, a read budget with a rotating cursor, 256 scan
+entries per pass) and stops are requested and confirmed on later ticks
+(cgroup.freeze without waiting, turn SIGKILL checked on later ticks); only
+the no-cgroup eviction (rootless without delegation) still reaps the killed
+process in place (normally a few ms, at most 2 s). Over a limit the
 instance is frozen (cgroup.freeze, ownership recorded so only storage thaws
 it, across daemon restarts) or, with no cgroup, evicted, and exec / resume /
-launches / action execs / growing writes are refused until a scan finds it
+launches / action execs / growing writes are refused (a running exec is
+killed and answered "instance frozen: storage limit exceeded" via the
+backend's exec_stop) until a scan finds it
 under (`instance.storage_exceeded` / `instance.storage_ok`); RLIMIT_FSIZE
 = storage_max is a per-file backstop (root: soft = hard). `host.storage`
 admits spawn/resume against the measured total (reserve = current usage,
@@ -143,16 +159,68 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
   moves an estimate by at most 1.41x; an instance that gave some of the last
   8 samples weighs less; T_turn is wall time minus the turn's CPU stall, so
   contention cannot inflate K), the `Gate` (cpu.pressure and memory.pressure
-  some avg10 of the pelican cgroup, hysteresis down to 3/4 of each max;
+  **full** avg10 of the pelican cgroup, hysteresis down to 3/4 of each max;
   unknown or malformed PSI counts as pressure; the memory reservation
-  `used + what live turns may still grow into + m_live <= high watermark`,
-  and `outstanding + m_live <= headroom` (min of `memory.max -
-  memory.current` up the pelican cgroup's ancestors), which binds the first
-  turn too; with no turn live one may start whatever the PSI), and the
-  `Queue` (FIFO per instance, round-robin across instance names, bounded;
-  `heads` lists the candidates in that order).
+  `committed + what live turns may still grow into + reservation <= high
+  watermark`, and `outstanding + reservation <= headroom` (min of
+  `memory.max - committed` up the pelican cgroup's ancestors), which binds
+  the first turn too; `active_cap`: a turn that would make its instance a
+  resident (agent-only, no program, or evicted) waits while
+  `max_active_instances` residents exist, since the governor would
+  otherwise evict an idle resident for it; with no turn live one may start
+  whatever the PSI, and past the active cap only if the resident the
+  governor would evict for its slot has been idle 60 s or more
+  (`active_cap_recent`, a churn damper); `cpu_oversubscribed`: while the
+  pelican cgroup's cpu.pressure `some` avg10 is at or over 80% (resume
+  under 60%) and live turns are at or over K's learned CPU term `k_cpu`, no
+  new turn starts. Auto K never exceeds `k_cpu`, so the guard binds only an
+  explicit `max_live_turns` set over it; it is off with
+  `cpu_pressure_max = 0`), and the `Queue` (FIFO per instance,
+  round-robin across instance names, bounded; `heads` lists the candidates
+  in that order; a head refused for its kind or for `active_cap` is skipped
+  so the next instance's head may go).
+- PSI `full`, not `some` (card jf2-admit2; kernel
+  `Documentation/accounting/psi.rst`): `some` is the share of time at least
+  one task of the group waited, `full` the share during which all its
+  non-idle tasks stalled at once. On a shared VPS the pelican cgroup's
+  `some` is mostly the neighbours' load (the 200-agent density test held
+  live turns at 1 with 95 queued and had to run with the gate off). Memory
+  `full` is real thrashing. CPU `full` at the cgroup level (reported since
+  5.13; only the system-level value is undefined) is a starvation signal:
+  time when every runnable pelican task waited for a CPU, so more turns
+  would only queue. It is not "the pool is oversubscribed": while any one
+  pelican task runs, `full` stays 0, so a pool whose own turns occupy every
+  CPU can read `full` near 0 (8 busy threads on 4 CPUs of the busy test
+  host: some 56%, full 17%). Over-commit made by Pelican itself is bound by
+  K's CPU term and, for an explicit `max_live_turns`, by the `some`-based
+  oversubscription guard above. "pelican `some` minus host `some` (/proc/pressure/cpu)" was
+  rejected: the host figure includes Pelican's own waiting tasks, so
+  contention Pelican makes raises both and the difference stays near zero
+  (4 busy threads: pelican some 31%, host 52%). A cgroup cpu.pressure
+  without a `full` line (kernel < 5.13) falls back to `some`.
+- Committed memory (`cgroup.parse.committed`): `memory.current` less the
+  clean part of the file LRUs, `active_file + inactive_file - file_dirty -
+  file_writeback` floored at 0. Clean page cache is dropped before the
+  kernel OOM-kills anything under `memory.max`, so counting it refused
+  claude turns under load that would have fit. Dirty and writeback cache
+  cannot be dropped until written out (under a hard limit the writer
+  stalls first), and `slab_reclaimable` shrinks only at the shrinkers'
+  pace, so both stay counted, with shmem/tmpfs (swap-backed, on the anon
+  LRU), kernel stacks, page tables and anything else `memory.current`
+  charges; a key missing from memory.stat is not subtracted (fail safe).
+  Turn admission (headroom, watermark, the runtime's share, each live
+  turn's use of its reservation) and the governor's accounting (each
+  instance's `memory_committed`, the base/parent readings that credit
+  evictions) use the same definition. Two things use raw `memory.current`
+  instead: the elastic split, which compares it with `memory.high` as the
+  kernel does, and the staged parent `memory.max` shrink, which lands only
+  once a fresh raw parent sample (`Snapshot.parent_memory_raw`) is under
+  the target, so the kernel is never asked to reclaim to a limit it cannot
+  reach. A victim's `freed` bytes are a projection (logged as "expected to
+  free ~X MiB"); nothing is admitted on them until a fresh parent reading
+  shows the memory gone.
 - `src/daemon/admission.zig` measures: the pelican cgroup's PSI,
-  `memory.current` and `cpu.max`; each turn's cgroup `cpu.stat usage_usec`,
+  committed memory and `cpu.max`; each turn's cgroup `cpu.stat usage_usec`,
   `cpu.pressure` full total and `memory.peak` (above its value at the start;
   else the sampled max of `memory.current`) at start and end.
   `turn.zig` reports each turn's start and end.
@@ -360,8 +428,23 @@ it is a unix socket, fifo or device node. The socket walk never follows
 links and is bounded (200,000 entries, 32 levels; a bigger tree is refused).
 It runs at build time only. The path rules are checked again at every launch.
 Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime` are
-refused. The full rung mounts every image bind read-only, nosuid and nodev
-(isolation `Rootfs.binds`). A bind whose source cannot be opened or mounted
+refused. The full rung mounts every read-only bind (image dirs, the agent CLI dir)
+recursively (`MS_BIND|MS_REC`, so a host submount such as the one systemd's
+`ProtectKernelModules=yes` puts on `/usr/lib/modules` comes along instead of
+making the bind EINVAL) and then sets read-only, nosuid and nodev on the
+whole bound tree with `mount_setattr(AT_RECURSIVE)`, which only adds flags,
+so flags the kernel locks on a copied mount stay (isolation
+`Rootfs.binds`). The kernel locks those submounts in the instance's user
+namespace (they cannot be unmounted there), so before the launch forks the
+daemon reads its `/proc/self/mountinfo` and vets every mount below each
+bind source (`isolation/submounts.zig`): proc, sysfs, devtmpfs, devpts,
+mqueue, cgroup/cgroup2, securityfs, debugfs, tracefs, bpf, configfs,
+fusectl, efivarfs, pstore, binfmt_misc, hugetlbfs, autofs and nsfs refuse
+the launch, naming the mount, and a tmpfs or ramfs is walked (bounded) for
+a socket, fifo or device node. Writable binds (the agent home, the
+workspace) are never recursive, and any mount below their source refuses
+the launch. A custom `bind:` source is also rescanned for sockets, fifos
+and devices at every launch, mounts below it included. A bind whose source cannot be opened or mounted
 fails the launch; the instance never starts without it.
 
 Discovery of git, certs, claude and codex (with versions read from the
@@ -618,9 +701,42 @@ turn timeout.
   checkpoint trees (session/, workspace/, upper/).
 - `sandboxed` is true on full and light, false on limits_only (codex keeps
   its own sandbox there).
-- Not yet: governor admission of turns (K live turns, CPU-gated, per the
-  ADR), turns queued instead of refused, auto-resume of a hibernated
-  instance, re-adopting a turn across a daemon restart.
+- Restarts and recovery (card jf2-turn): an agent instance runs no
+  program, so its empty cgroup is its idle state. At startup its cgroup is
+  never "re-adopted" (that path is for programs): anything in it is the tree
+  of a turn that was running when the daemon died; it is killed
+  (`cgroup.kill`), the emptied group stays tracked, the instance keeps its
+  state (turn-ready, no resume) and the turn is published as failed
+  (`<i>.agent.result {"ok":false,"error":"daemon restarted"}`, journaled).
+  `instances/<n>/turn.running` is written before the CLI can run; the
+  turn's one `<i>.agent.result` is journaled when sent
+  (`Backend.journal_event`), the marker then says `result <seq>` and goes
+  once that seq is durable, so a restart never contradicts a recorded
+  result (an empty marker = died mid-turn). A cgroup-less turn always
+  commits a crash-recovery pid record before the CLI runs (pre-start hook),
+  which the next start kills from, as for program launches.
+  `instances/<n>/agent.hibernated` marks a user `hibernate`: written and
+  fsynced before anything is stopped (else the hibernate fails), removed
+  only after a successful `resume`; an agent instance evicted without it
+  (governor) is resumed by its next turn. Storage freezes
+  (`storage-frozen`) are restored at startup before any request and refuse
+  turn/exec/resume until a scan releases them. The session id is stored
+  only when resumable (a result, or the CLI's session file exists); a
+  stored one whose file is definitely gone is dropped at the next start
+  (an inconclusive scan keeps it), and a "No conversation found" answer
+  clears it (a failed clear is reported, not retried) and queues the turn
+  once more, fresh, through the admission queue: the client sees a notice,
+  then the retry's events and result. Gateway usage is saved every 5 s
+  during a turn, in-flight reservations counted as spent. Every event's
+  seq comes from the journal's allocator (`Backend.take_seq`), numbered in
+  send order; if it cannot reserve seqs the event is dropped with a logged
+  error, never numbered from a private counter. A slow turn client gets
+  droppable events dropped (text deltas coalesced, inside the shared
+  64 MiB budget) and a notice; its connection is never closed for being
+  slow while it runs a turn, so a turn ends only on its own or an explicit
+  disconnect.
+- Not re-adopted: a turn across a daemon restart (it is killed and recorded
+  failed instead; its client is gone with the old daemon).
 
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and
@@ -647,7 +763,16 @@ resolves off loopback, the pre-auth cap, bounded stop). `tests/e2e/t_a2creds_gat
 and codex turns through the gateway: the mock sees the real key, the
 instance env only the placeholder; A's token is refused at B's gateway; a
 resume rotates it; after destroy it is refused; no real key in the data dir
-or log; status/events show the usage; the daily budget refuses.
+or log; status/events show the usage; the daily budget refuses. `tests/e2e/t_a2wave_density.sh` is the
+density proof (root: full rung, N=200; `--rootless`: light, N=50): N agents,
+half claude and half codex, take 2-3 turns each at random times through the
+gateway under auto K, then a burst under `max_live_turns = 8`. It asserts 0
+failed turns, every resume on the saved session (session event and the mock's
+request history), no process in an idle instance, memory.peak under
+host.memory, live turns never above K, a fair queue (bounded max wait and
+overtaking), and no real key in any instance; it writes a results table to
+`tests/e2e/results/a2wave-<date>.txt`. Under `tests/e2e/run.sh` it runs a
+reduced rung (N=20) unless `PELICAN_DENSITY=1`.
 
 ## 13. Store: journal durability
 

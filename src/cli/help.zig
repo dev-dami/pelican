@@ -26,13 +26,16 @@ pub const commands = [_]Command{
     \\no program: `exec` has nothing to enter until you spawn it again with
     \\a command.
     \\
-    \\  --image NAME      rootfs image to use (default: minimal)
+    \\  --image NAME      rootfs image to use (default: host, else minimal;
+    \\                    with --agent: agent, else host)
     \\  --memory SIZE     memory cap (memory.max), e.g. 512M, 1G, 1.5GiB;
     \\                    within instance.memory_min..memory_max
     \\  --cpu-weight N    cgroup cpu.weight, 1..10000
     \\  --agent KIND      a per-turn agent instance (claude or codex): no
     \\                    program; each `pelican turn` runs the CLI once
-    \\  --model M         agent model (default: the CLI's)
+    \\  --model M         agent model (default: the CLI's); codex offers
+    \\                    its shell tool only for a model it knows, e.g.
+    \\                    --model gpt-5.1-codex
     \\  --tools LIST      claude tools allowed without a prompt (a,b,c)
     \\
     \\Example:
@@ -65,8 +68,8 @@ pub const commands = [_]Command{
     \\  --timeout D       kill the turn (its whole process tree) after D,
     \\                    e.g. 90s, 10m (default: agents.turn_timeout)
     \\  --detach          return once the turn is queued or started; it
-    \\                    runs on after the client exits (follow it with
-    \\                    pelican await '<name>.*')
+    \\                    runs on after the client exits (follow it to
+    \\                    its end with pelican await --until result <name>)
     \\  --json            print every event as a JSON line
     \\
     \\Example:
@@ -100,17 +103,26 @@ pub const commands = [_]Command{
     \\  pelican emit review.failed '{"pr": 42}'
     \\
     },
-    .{ .name = "await", .group = .instances, .summary = "wait for an event", .usage = "await <topic> [--timeout DURATION] [--count N] [--json]", .body =
+    .{ .name = "await", .group = .instances, .summary = "wait for an event", .usage = "await <topic> [--timeout DURATION] [--count N] [--until EVENT] [--json]", .body =
     \\Blocks until an event on <topic> arrives (a trailing `*` matches a
     \\prefix, e.g. `review.*`), then prints it as a JSON line. Exits 124
     \\on timeout.
     \\
     \\  --timeout DURATION   give up after this long, e.g. 30s, 5m
     \\  --count N            wait for N events (default 1)
+    \\  --until result       (EVENT is `result`; <topic> is then an agent
+    \\                       instance's name) follow its running
+    \\                       or queued turn to the end (agent output as
+    \\                       `pelican turn` prints it, or JSON lines with
+    \\                       --json); exit 0 if the turn succeeded, 1 if not.
+    \\                       A turn that already ended: its last result
+    \\                       (exit 0/1); none known: exit 3; --timeout
+    \\                       before the result: exit 124
     \\  --json               JSON lines (already the output form)
     \\
     \\Example:
     \\  pelican await review.done --timeout 10m
+    \\  pelican await --until result helper
     \\
     },
     .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint>", .body =
@@ -221,8 +233,9 @@ pub const commands = [_]Command{
     .{ .name = "image", .group = .host, .summary = "manage rootfs images", .usage = "image <create|extend|list|inspect|rm> [args] [--data-dir DIR]", .body =
     \\  image create minimal|host|agent [--name NAME]
     \\                       build a base image (alias: build, or build --base
-    \\                       KIND); agent = busybox + git + CA certs (+ ssh,
-    \\                       rg) copied from the host, for claude/codex turns
+    \\                       KIND); agent = busybox + bash + git + CA certs
+    \\                       (+ ssh, rg) copied from the host, for
+    \\                       claude/codex turns
     \\  image extend BASE --with SPEC... [--name NAME]
     \\                       add layers; SPEC: dir:/abs/path, host:<binary>,
     \\                       bind:/host/path:/dst, node, python, zig

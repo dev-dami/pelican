@@ -943,6 +943,39 @@ test "F2: a parent shrink is staged until a fresh charge reading fits, then appl
     try t.expectEqual(@as(u64, 0), p2.pending_parent_max);
 }
 
+test "jf2-admit2: a parent shrink lands on raw memory.current, never on committed (committed < target < raw)" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const st: gov.Settings = .{ .hibernation = false, .shrink_converge_ticks = 2 };
+    var g = gov.Governor.initAlloc(t.allocator, budget6, st, gov.policy.fair_share);
+    defer g.deinit();
+    // 600 MiB committed (anon), the rest of a 1.8 GiB charge dirty cache
+    // and slab that reclaim cannot drop on demand.
+    const insts = [_]gov.Instance{.{ .id = "w", .state = .running, .memory_current = 1800 * MiB, .memory_committed = 600 * MiB, .memory_min = 64 * MiB, .memory_high = 3 * GiB, .limit_max = 4 * GiB }};
+    var snap: gov.Snapshot = .{ .now_ms = 0, .budget = budget6, .settings = st, .instances = &insts, .parent_memory_current = 600 * MiB, .parent_memory_raw = 1800 * MiB };
+    const p0 = try g.plan(arena.allocator(), snap);
+    snap.parent_memory_max = p0.parent.max;
+    // Target 1 GiB: committed (600 MiB) is under it, raw (1.8 GiB) is not.
+    snap.budget = .{ .memory = 1 * GiB };
+    var tick: u32 = 0;
+    while (tick < 5) : (tick += 1) {
+        snap.now_ms += 1000;
+        const p = try g.plan(arena.allocator(), snap);
+        // Staged: the applied max stays, the target is pending.
+        try t.expectEqual(p0.parent.max, p.parent.max);
+        try t.expectEqual(@as(u64, 1 * GiB), p.pending_parent_max);
+        // Past the converge ticks nothing is evicted for it either: the
+        // committed charge already fits; the per-instance highs reclaim.
+        try t.expectEqual(@as(usize, 0), p.evict.len);
+    }
+    // Raw falls under the target: the shrink lands.
+    snap.parent_memory_raw = 900 * MiB;
+    snap.now_ms += 1000;
+    const p = try g.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(u64, 1 * GiB), p.parent.max);
+    try t.expectEqual(@as(u64, 0), p.pending_parent_max);
+}
+
 test "F2: a shrink that does not converge evicts by policy (preemption on) or reports shrink_blocked (off)" {
     var arena: Arena = .init(t.allocator);
     defer arena.deinit();

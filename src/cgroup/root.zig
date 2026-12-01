@@ -1474,6 +1474,9 @@ pub const Stats = struct {
     memory_peak: ?u64 = null,
     anon: u64 = 0,
     file: u64 = 0,
+    /// memory.current less clean, droppable page cache
+    /// (`parse.committed`); what admission and the governor count as used.
+    committed: u64 = 0,
     events_high: u64 = 0,
     events_max: u64 = 0,
     events_oom: u64 = 0,
@@ -1496,6 +1499,7 @@ pub fn stats(g: Group) Error!Stats {
         const st = try fsE(fs.read(g.fd, "memory.stat", &b));
         s.anon = parse.keyed(st, "anon") orelse 0;
         s.file = parse.keyed(st, "file") orelse 0;
+        s.committed = parse.committed(s.memory_current, st);
         const ev = try fsE(fs.read(g.fd, "memory.events", &b));
         s.events_high = parse.keyed(ev, "high") orelse 0;
         s.events_max = parse.keyed(ev, "max") orelse 0;
@@ -1543,6 +1547,16 @@ pub fn readPressure(io: std.Io, g: Group) Error!Pressure {
 pub fn memoryCurrent(io: std.Io, g: Group) Error!u64 {
     _ = io;
     return readNum(g, "memory.current");
+}
+
+/// Committed memory in bytes: memory.current less reclaimable page cache
+/// (`parse.committed`). memory.stat that cannot be read leaves
+/// memory.current as is (fail safe).
+pub fn memoryCommitted(g: Group) Error!u64 {
+    const cur = try readNum(g, "memory.current");
+    var b: [8192]u8 = undefined;
+    const st = fs.read(g.fd, "memory.stat", &b) catch return cur;
+    return parse.committed(cur, st);
 }
 
 pub const TriggerKind = enum { some, full };
@@ -1674,6 +1688,32 @@ pub fn freezeAs(g: Group, timeout_ms: u32, wait: WaitFn, self: PidRef) Error!voi
         fs.write(lk, "cgroup.freeze", "0") catch return error.ThawFailed;
         return e;
     };
+}
+
+/// Ask for a freeze without waiting (a caller on an event loop): writes
+/// cgroup.freeze=1 under the group lock, taken only if free at once (Timeout
+/// otherwise; retry later). `isFrozen` says when it took effect; until then
+/// the caller must not treat the group as stopped. Busy when the caller
+/// sits in `g`.
+pub fn freezeStart(g: Group) Error!void {
+    try refuseSelf(g, .{ .pid = linux.getpid() });
+    const lk = try lockGroup(g, 0);
+    defer unlockGroup(lk);
+    try fsE(fs.write(lk, "cgroup.freeze", "1"));
+}
+
+/// Undo a freeze without waiting for the tasks to run again (the kernel
+/// thaws them on its own once cgroup.freeze is 0). Timeout when the group
+/// lock is held; retry later.
+pub fn thawStart(g: Group) Error!void {
+    const lk = try lockGroup(g, 0);
+    defer unlockGroup(lk);
+    try fsE(fs.write(lk, "cgroup.freeze", "0"));
+}
+
+/// cgroup.events frozen=1: every task of the group is frozen.
+pub fn isFrozen(g: Group) Error!bool {
+    return try eventsKey(g.fd, "frozen") != 0;
 }
 
 pub fn thaw(g: Group, timeout_ms: u32) Error!void {

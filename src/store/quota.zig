@@ -101,13 +101,18 @@ pub fn getProjid(fd: fd_t) !u32 {
 
 /// Set `fd`'s project id; dirs also get PROJINHERIT.
 pub fn setProjid(fd: fd_t, id: u32, is_dir: bool) !void {
+    _ = try setProjidChanged(fd, id, is_dir);
+}
+
+/// `setProjid`; true when it was not already set (dirs: with PROJINHERIT).
+pub fn setProjidChanged(fd: fd_t, id: u32, is_dir: bool) !bool {
     var x: FsXattr = .{};
     if (linux.errno(linux.ioctl(fd, FS_IOC_FSGETXATTR, @intFromPtr(&x))) != .SUCCESS) return error.Unsupported;
-    if (x.projid == id and (!is_dir or x.xflags & FS_XFLAG_PROJINHERIT != 0)) return;
+    if (x.projid == id and (!is_dir or x.xflags & FS_XFLAG_PROJINHERIT != 0)) return false;
     x.projid = id;
     if (is_dir) x.xflags |= FS_XFLAG_PROJINHERIT;
     return switch (linux.errno(linux.ioctl(fd, FS_IOC_FSSETXATTR, @intFromPtr(&x)))) {
-        .SUCCESS => {},
+        .SUCCESS => true,
         .PERM, .ACCES => error.AccessDenied,
         else => error.Unsupported,
     };
@@ -156,27 +161,112 @@ pub fn inRange(id: u32) bool {
     return id > projid_base and id <= projid_base + projid_span;
 }
 
-/// Give every dir and regular file below `parent/name` project `id` (dirs
-/// inherit it for what comes later). Symlinks, devices and fifos are left
-/// (they cannot be opened safely; symlinks cost one inode). Bounded by
-/// `max_entries`: past it error.TooManyFiles (the caller falls back).
-pub fn tagTree(io: std.Io, gpa: std.mem.Allocator, parent: std.Io.Dir, name: []const u8, id: u32, max_entries: u64) !void {
+/// What `tagTree` left with its old project id, so the caller can charge
+/// it to the instance itself (hard mode adds it to the kernel's figure):
+///  - regular files with more than one hard link: another link may lie
+///    outside the instance (a host file linked in before a migration), and
+///    FS_IOC_FSSETXATTR as root would move that host inode into the
+///    instance's project. Never re-tagged; counted once per inode.
+///    One that already carries the id (linked inside the tree after it was
+///    tagged) is charged by the kernel and not counted again.
+///  - symlinks, fifos, sockets and devices: they cannot be opened for the
+///    ioctl safely (O_PATH fds refuse it, so their id cannot even be read).
+///    Counted only when their dir got the id in this pass: under a dir
+///    that already had it (PROJINHERIT) the inode was created after
+///    tagging and inherited it (a rename in from another project fails
+///    with EXDEV), so the kernel charges it already.
+pub const Untagged = struct {
+    inodes: u64 = 0,
+    bytes: u64 = 0,
+    /// Of those, multi-link regular files.
+    links: u64 = 0,
+    seen: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
+
+    pub fn deinit(u: *Untagged, gpa: std.mem.Allocator) void {
+        u.seen.deinit(gpa);
+    }
+
+    fn add(u: *Untagged, gpa: std.mem.Allocator, st: Lst, link: bool) !void {
+        if (st.nlink > 1) {
+            const gop = try u.seen.getOrPut(gpa, .{ st.dev, st.ino });
+            if (gop.found_existing) return;
+        }
+        u.inodes += 1;
+        u.bytes +|= st.blocks * 512;
+        if (link) u.links += 1;
+    }
+};
+
+/// Give every dir and single-link regular file below `parent/name` project
+/// `id` (dirs inherit it for what comes later); what is left is added to
+/// `left` (see Untagged). Bounded by `max_entries`: past it
+/// error.TooManyFiles (the caller falls back).
+pub fn tagTree(io: std.Io, gpa: std.mem.Allocator, parent: std.Io.Dir, name: []const u8, id: u32, max_entries: u64, left: *Untagged) !void {
+    return tagTreeWith(io, gpa, parent, name, id, max_entries, left, setProjidChanged);
+}
+
+/// `tagTree` with the ioctl injected (tests record what would be tagged).
+pub fn tagTreeWith(io: std.Io, gpa: std.mem.Allocator, parent: std.Io.Dir, name: []const u8, id: u32, max_entries: u64, left: *Untagged, comptime set: fn (fd_t, u32, bool) anyerror!bool) !void {
     const root = try openNoFollow(parent.handle, name, true);
     defer _ = linux.close(root);
-    try setProjid(root, id, true);
+    // Dirs that got the id in this pass (dev, ino): their pre-existing
+    // specials are not charged to it yet.
+    var fresh: std.AutoHashMapUnmanaged([2]u64, void) = .empty;
+    defer fresh.deinit(gpa);
+    if (try set(root, id, true)) {
+        const rs = try lstatAt(root, "");
+        try fresh.put(gpa, .{ rs.dev, rs.ino }, {});
+    }
     var w = try fsutil.Walker.init(gpa, io, parent, name, .{ .max_entries = max_entries });
     defer w.deinit();
     while (try w.next()) |e| {
         const is_dir = e.stat.kind == .dir;
-        if (!is_dir and e.stat.kind != .file) continue;
+        if (!is_dir and e.stat.kind != .file) {
+            const ps = try lstatAt(e.parent_fd, "");
+            if (!fresh.contains(.{ ps.dev, ps.ino })) continue;
+            const st = lstatAt(e.parent_fd, e.name) catch continue;
+            try left.add(gpa, st, false);
+            continue;
+        }
         const fd = openNoFollow(e.parent_fd, e.name, is_dir) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
         defer _ = linux.close(fd);
-        try setProjid(fd, id, is_dir);
+        // Judged on the inode actually opened (the entry may have been
+        // swapped since the walker's stat).
+        const st = try lstatAt(fd, "");
+        if (st.kind != @as(u32, if (is_dir) linux.S.IFDIR else linux.S.IFREG)) {
+            try left.add(gpa, st, false);
+            continue;
+        }
+        if (!is_dir and !retaggable(st)) {
+            if ((getProjid(fd) catch 0) != id) try left.add(gpa, st, true);
+            continue;
+        }
+        if (try set(fd, id, is_dir) and is_dir) try fresh.put(gpa, .{ st.dev, st.ino }, {});
     }
     if (w.exhausted) return error.TooManyFiles;
+}
+
+/// May a regular file be moved into the instance's project? Only when this
+/// is its only link (no other name, inside or outside the instance).
+pub fn retaggable(st: Lst) bool {
+    return st.nlink <= 1;
+}
+
+pub const Lst = struct { dev: u64, ino: u64, nlink: u32, blocks: u64, kind: u32 };
+
+/// statx without following a symlink; "" = `dfd` itself.
+pub fn lstatAt(dfd: fd_t, name: [:0]const u8) !Lst {
+    var x: linux.Statx = undefined;
+    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | (if (name.len == 0) @as(u32, linux.AT.EMPTY_PATH) else 0);
+    const rc = linux.statx(dfd, name.ptr, flags, .{ .TYPE = true, .NLINK = true, .INO = true, .BLOCKS = true }, &x);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => .{ .dev = (@as(u64, x.dev_major) << 32) | x.dev_minor, .ino = x.ino, .nlink = x.nlink, .blocks = x.blocks, .kind = x.mode & linux.S.IFMT },
+        .NOENT, .NOTDIR => error.FileNotFound,
+        else => error.Unexpected,
+    };
 }
 
 fn openNoFollow(dfd: fd_t, name: []const u8, dir: bool) !fd_t {
@@ -214,6 +304,40 @@ test "probe on a tmp dir never claims enforcement it cannot prove" {
     defer tmp.cleanup();
     const p = probe(tmp.dir.handle);
     if (!p.enforced) try testing.expect(p.why.len > 0);
+}
+
+test "tagTree never retags a file hard-linked from outside the tree; specials are counted" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "t/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "host-secret", .data = "x" ** 5000 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "t/own", .data = "y" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "t/sub/inner-a", .data = "z" });
+    // A host file linked into the tree (same fs), and a link pair inside.
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.linkat(tmp.dir.handle, "host-secret", tmp.dir.handle, "t/link", 0)));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.linkat(tmp.dir.handle, "t/sub/inner-a", tmp.dir.handle, "t/inner-b", 0)));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.symlinkat("/etc/passwd", tmp.dir.handle, "t/sym")));
+    const R = struct {
+        var n_dirs: u32 = 0;
+        var n_files: u32 = 0;
+        fn set(fd: fd_t, _: u32, is_dir: bool) !bool {
+            const st = try lstatAt(fd, "");
+            // Never a multi-link file (host-secret's inode included).
+            if (!is_dir) try testing.expectEqual(@as(u32, 1), st.nlink);
+            if (is_dir) n_dirs += 1 else n_files += 1;
+            return true;
+        }
+    };
+    var left: Untagged = .{};
+    defer left.deinit(testing.allocator);
+    try tagTreeWith(io, testing.allocator, tmp.dir, "t", 7, 1000, &left, R.set);
+    try testing.expectEqual(@as(u32, 2), R.n_dirs); // t, t/sub
+    try testing.expectEqual(@as(u32, 1), R.n_files); // t/own only
+    // host-secret's inode once, inner-a/inner-b once, the symlink.
+    try testing.expectEqual(@as(u64, 3), left.inodes);
+    try testing.expectEqual(@as(u64, 2), left.links);
+    try testing.expect(left.bytes >= 4096);
 }
 
 test "struct layouts match the uapi" {

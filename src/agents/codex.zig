@@ -130,7 +130,8 @@ pub fn mapLine(a: std.mem.Allocator, o: std.json.ObjectMap, line: []const u8, si
     const id = json.str(item, "id") orelse "";
     const is_cmd = std.mem.eql(u8, it, "command_execution");
     if (started) {
-        const input = if (is_cmd) (json.str(item, "command") orelse "") else try json.stringify(a, .{ .object = item });
+        // Always a JSON object (PROTOCOL): a shell command is {"command": ...}.
+        const input = if (is_cmd) try std.json.Stringify.valueAlloc(a, .{ .command = json.str(item, "command") orelse "" }, .{}) else try json.stringify(a, .{ .object = item });
         return sink.event(.{ .tool_use = .{ .id = id, .name = it, .input = input } });
     }
     const status = json.str(item, "status") orelse "";

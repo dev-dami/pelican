@@ -125,8 +125,11 @@ pub fn main(init: std.process.Init) u8 {
     const io = init.io;
     var out_buf: [4096]u8 = undefined;
     var err_buf: [1024]u8 = undefined;
-    var out_w: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
-    var err_w: std.Io.File.Writer = .init(.stderr(), io, &err_buf);
+    // Streaming (write/writev, no offset), never positional: stdout and
+    // stderr may share one O_APPEND or already-written file (`>log 2>&1`,
+    // `{ echo H; pelican read ..; } >f`), and pwrite at offset 0 clobbers it.
+    var out_w: std.Io.File.Writer = .initStreaming(.stdout(), io, &out_buf);
+    var err_w: std.Io.File.Writer = .initStreaming(.stderr(), io, &err_buf);
 
     const arena = init.arena.allocator();
     const all = init.minimal.args.toSlice(arena) catch return exit.failure;
