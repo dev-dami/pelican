@@ -1145,6 +1145,9 @@ pub const Server = struct {
                 try o.int(a, "max_line", protocol.max_line);
                 try o.int(a, "max_data", protocol.max_data);
                 try o.int(a, "max_raw", l.max_raw_write);
+                // A v0.2 client (no features/limits in its hello) gets the
+                // v0.2 reply: its CLI parses it in a 4 KiB buffer.
+                if (protocol.getField(p, "features") == null and ask_obj == null) return self.sendResult(c, req.id, o.value());
                 var fa = std.json.Array.init(a);
                 for (protocol.features) |f| try fa.append(.{ .string = f });
                 try o.put(a, "features", .{ .array = fa });
