@@ -870,14 +870,35 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
 /// `--json` rows say the STATE the text shows (shownState: an agent
 /// instance between turns is `idle`); the daemon's own value moves to
 /// `instance_state`. Rows are edited in place (arena-owned).
-fn agreeState(a: std.mem.Allocator, row: std.json.Value) void {
-    if (row != .object) return;
-    const st = protocol.getStr(row, "state") orelse return;
-    const shown = shownState(row);
+fn agreeState(a: std.mem.Allocator, row: *std.json.Value) void {
+    if (row.* != .object) return;
+    const st = protocol.getStr(row.*, "state") orelse return;
+    const shown = shownState(row.*);
     if (std.mem.eql(u8, st, shown)) return;
-    var obj = row.object;
-    obj.put(a, "instance_state", .{ .string = st }) catch return;
-    obj.put(a, "state", .{ .string = shown }) catch return;
+    row.object.put(a, "instance_state", .{ .string = st }) catch return;
+    row.object.put(a, "state", .{ .string = shown }) catch return;
+}
+
+test "agreeState: --json rows say idle like the text, the daemon's state kept apart" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"instances\":[{\"name\":\"c\",\"state\":\"active\",\"agent\":\"claude\",\"turn\":\"idle\"}]}", .{});
+    agreeState(a, findRowPtr(&v, "c").?);
+    const row = findRow(v, "c").?;
+    try testing.expectEqualStrings("idle", protocol.getStr(row, "state").?);
+    try testing.expectEqualStrings("active", protocol.getStr(row, "instance_state").?);
+}
+
+/// `findRow`, for editing the row in place.
+fn findRowPtr(r: *std.json.Value, name: []const u8) ?*std.json.Value {
+    if (r.* != .object) return null;
+    const v = r.object.getPtr("instances") orelse return null;
+    if (v.* != .array) return null;
+    for (v.array.items) |*row| {
+        if (std.mem.eql(u8, protocol.getStr(row.*, "name") orelse "", name)) return row;
+    }
+    return null;
 }
 
 /// The row named `name` in a `list` result.
@@ -1388,7 +1409,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         .list => {
             const items = if (protocol.getField(r, "instances")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
             if (json_out) {
-                for (items) |row| agreeState(a, row);
+                if (protocol.getField(r, "instances")) |v| if (v == .array) for (v.array.items) |*row| agreeState(a, row);
                 try writeJson(ctx.out, r);
             } else try writeTable(ctx.out, items, wallMs());
         },
@@ -1398,8 +1419,10 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 return 1;
             };
             if (json_out) {
-                agreeState(a, row);
-                try writeJson(ctx.out, row);
+                var rr = r;
+                const rp = findRowPtr(&rr, sn) orelse return 1;
+                agreeState(a, rp);
+                try writeJson(ctx.out, rp.*);
             } else try writeInstance(ctx.out, row, wallMs());
         } else if (json_out) try writeJson(ctx.out, r) else try writeStatus(ctx.out, r),
         .exec => {
