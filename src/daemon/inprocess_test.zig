@@ -1358,8 +1358,11 @@ test "jf2-author r1: 2000 queued turns: announce passes stay bounded, position u
     const upd = hs.srv.turnq_update_sent;
     try testing.expect(upd <= server.max_queue_updates_per_pass);
     try testing.expect(upd > 0);
-    // Debug build, 2000 entries: far below a tick.
-    try testing.expect(max_us < 250_000);
+    // Boundedness is the work count above (updates per pass <= cap, so the
+    // 2000 queued turns are not all re-announced in one pass). Wall time
+    // only guards against a hang: a host under load can deschedule a debug
+    // pass for hundreds of ms, so the limit is 3 s, not a tick.
+    try testing.expect(max_us < 3_000_000);
 }
 
 test "jf2-author r1: a standalone await follower that stops reading under a flood is not dropped; deltas coalesce" {

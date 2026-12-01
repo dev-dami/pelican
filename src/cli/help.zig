@@ -23,8 +23,9 @@ pub const commands = [_]Command{
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
-    \\no program: `exec` has nothing to enter until you spawn it again with
-    \\a command.
+    \\no program: `exec` has nothing to enter. A name already in use is
+    \\refused, so to give it a program `destroy` it and `spawn` it again
+    \\with a command.
     \\
     \\  --image NAME      rootfs image to use (default: host, else minimal;
     \\                    with --agent: agent, else host)
@@ -443,6 +444,12 @@ test "find matches whole words only" {
     try std.testing.expect(find(&.{}) == null);
     try std.testing.expect(isGroupPrefix("config"));
     try std.testing.expect(!isGroupPrefix("spawn"));
+}
+
+test "spawn help names the real recovery path for a taken name" {
+    const c = find(&.{"spawn"}).?;
+    try std.testing.expect(std.mem.indexOf(u8, c.body, "`destroy` it and `spawn` it again") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c.body, "until you spawn it again") == null);
 }
 
 test "group help keeps usage and summary apart" {

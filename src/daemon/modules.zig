@@ -1094,13 +1094,14 @@ pub const Modules = struct {
         const host = egress.proxy.NsId.ofPath("/proc/self/ns/net") orelse return error.NetnsUnverifiable;
         const pids = try self.allProcs(g);
         defer self.gpa.free(pids.buf);
+        const set = cgroup.memberSet(pids.list);
         var want: ?egress.proxy.NsId = null;
         // The netns fd of the first pinned member in it: the proxy binds
         // through this very fd, never through a pid again.
         var kept: i32 = -1;
         defer if (kept >= 0) fsx.closeFd(kept);
         for (pids.list) |pid| {
-            const m = pinMember(pid, g);
+            const m = pinMember(pid, g, set);
             const fd = switch (m) {
                 .gone => continue, // exited (or reaped) meanwhile: next member
                 .err => return error.NetnsUnverifiable,
@@ -1287,7 +1288,7 @@ pub const Modules = struct {
         const sbuf = try self.gpa.alloc(u8, 16384);
         defer self.gpa.free(sbuf);
         var bad: linux.pid_t = 0;
-        switch (verifyMembers(pids, g, want, sbuf, &bad)) {
+        switch (verifyMembers(pids, g, cgroup.memberSet(got.list), want, sbuf, &bad)) {
             .ok => {},
             .mismatch => {
                 self.say("restart: {s}: pid {d} does not run as host uid {d} gid {d} without groups", .{ id, bad, want.uid, want.gid });
@@ -2335,7 +2336,6 @@ pub const Modules = struct {
             self.setLaunchDiag("{s}", .{msg});
             return error.StorageExceeded;
         }
-        self.clearOom(name); // a fresh generation
         const meta = try self.st.get(name);
         const ls = self.specs.get(name) orelse return error.NoCommand;
         if (ls.argv.len == 0) return error.NoCommand;
@@ -2396,6 +2396,9 @@ pub const Modules = struct {
         errdefer if (px) |e| e.stop();
         try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name) });
         if (self.failed.fetchRemove(name)) |_| {}
+        // The launch succeeded: the previous OOM end no longer describes
+        // this generation (a failed launch keeps it).
+        self.clearOom(name);
         if (meta.state == .created or meta.state == .evicted) {
             _ = self.st.resumeInstance(a, name) catch |e| self.say("store: resume {s}: {s}", .{ name, @errorName(e) });
         } else if (meta.state != .active) {
@@ -3434,13 +3437,15 @@ pub const Modules = struct {
         self.last_oom.put(self.gpa, ia.dupe(u8, name) catch return, e) catch return;
         var b: [96]u8 = undefined;
         const txt = std.fmt.bufPrint(&b, "{d} {d} {d}\n", .{ e.signal, e.memory_max, e.at_ms }) catch return;
-        _ = turn_mod.writeMarker(self, name, oom_end_file, txt, false);
+        if (!turn_mod.writeMarker(self, name, oom_end_file, txt, false))
+            self.say("instance {s}: cannot save its OOM end marker ({s}); a restarted daemon will not report it", .{ name, oom_end_file });
     }
 
     /// A fresh start (or destroy): the OOM end no longer describes it.
     fn clearOom(self: *Modules, name: []const u8) void {
         _ = self.last_oom.remove(name);
-        _ = turn_mod.setMarker(self, name, oom_end_file, false);
+        if (!turn_mod.setMarker(self, name, oom_end_file, false))
+            self.say("instance {s}: cannot remove its old OOM end marker ({s}); a restarted daemon may report a stale OOM end", .{ name, oom_end_file });
     }
 
     /// Restart: the OOM ends saved by an earlier run.
@@ -4993,7 +4998,7 @@ const Pinned = union(enum) { netns: i32, gone, err };
 /// (cgroup.pidInSubtree on the pidfd: no reuse can slip in after the pin),
 /// open its ns/net, and confirm the process is still alive, so the fd is
 /// the namespace of a real member. Exited, reaped or moved away: gone.
-fn pinMember(pid: linux.pid_t, g: cgroup.Group) Pinned {
+fn pinMember(pid: linux.pid_t, g: cgroup.Group, set: ?cgroup.MemberSet) Pinned {
     const prc = linux.pidfd_open(pid, 0);
     switch (linux.errno(prc)) {
         .SUCCESS => {},
@@ -5002,7 +5007,7 @@ fn pinMember(pid: linux.pid_t, g: cgroup.Group) Pinned {
     }
     const pidfd: i32 = @intCast(prc);
     defer fsx.closeFd(pidfd);
-    const inside = cgroup.pidInSubtree(.{ .pidfd = pidfd }, g) catch |e| return if (e == error.NotFound) .gone else .err;
+    const inside = cgroup.pidInSubtreeWith(.{ .pidfd = pidfd }, g, set) catch |e| return if (e == error.NotFound) .gone else .err;
     if (!inside) return .gone;
     var pb: [64]u8 = undefined;
     const np = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
@@ -5042,9 +5047,9 @@ pub const MemberCheck = enum { ok, mismatch, unreadable };
 /// pidfd, its status read, and the read kept only if the pinned process
 /// is still alive (so /proc/<pid> was that very process). A pid that is
 /// gone, or now belongs to a process outside `g`, is skipped.
-fn verifyMembers(pids: []const linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8, bad: *linux.pid_t) MemberCheck {
+fn verifyMembers(pids: []const linux.pid_t, g: cgroup.Group, set: ?cgroup.MemberSet, want: HostIds, sbuf: []u8, bad: *linux.pid_t) MemberCheck {
     for (pids) |pid| {
-        switch (checkMember(pid, g, want, sbuf)) {
+        switch (checkMember(pid, g, set, want, sbuf)) {
             .gone, .ok => continue,
             .mismatch => {
                 bad.* = pid;
@@ -5059,7 +5064,7 @@ fn verifyMembers(pids: []const linux.pid_t, g: cgroup.Group, want: HostIds, sbuf
     return .ok;
 }
 
-fn checkMember(pid: linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8) enum { ok, gone, mismatch, unreadable } {
+fn checkMember(pid: linux.pid_t, g: cgroup.Group, set: ?cgroup.MemberSet, want: HostIds, sbuf: []u8) enum { ok, gone, mismatch, unreadable } {
     if (pid <= 0) return .gone;
     const prc = linux.pidfd_open(pid, 0);
     switch (linux.errno(prc)) {
@@ -5069,7 +5074,7 @@ fn checkMember(pid: linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8) enu
     }
     const pidfd: i32 = @intCast(prc);
     defer fsx.closeFd(pidfd);
-    const inside = cgroup.pidInSubtree(.{ .pidfd = pidfd }, g) catch |e| return if (e == error.NotFound) .gone else .unreadable;
+    const inside = cgroup.pidInSubtreeWith(.{ .pidfd = pidfd }, g, set) catch |e| return if (e == error.NotFound) .gone else .unreadable;
     if (!inside) return .gone; // reused by a process outside the instance
     var pb: [32]u8 = undefined;
     const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/status", .{pid}) catch unreachable;
@@ -6799,9 +6804,9 @@ test "b3-proc: verifyMembers skips a pid reused by a process outside the instanc
     // the instance's survivors; pinned and re-checked, it is skipped.
     const sbuf = try a.alloc(u8, 16384);
     var bad: linux.pid_t = 0;
-    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{linux.getpid()}, g, want, sbuf, &bad));
+    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{linux.getpid()}, g, null, want, sbuf, &bad));
     // A pid gone entirely is skipped too.
-    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{0x3fff_fff0}, g, want, sbuf, &bad));
+    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{0x3fff_fff0}, g, null, want, sbuf, &bad));
     // A real member running as the wrong identity is still refused.
     const pid: linux.pid_t = @intCast(linux.fork());
     if (pid == 0) {
@@ -6818,7 +6823,7 @@ test "b3-proc: verifyMembers skips a pid reused by a process outside the instanc
         _ = linux.waitpid(pid, &st, 0);
     }
     try cgroup.addPid(g, pid);
-    try std.testing.expectEqual(MemberCheck.mismatch, verifyMembers(&.{pid}, g, want, sbuf, &bad));
+    try std.testing.expectEqual(MemberCheck.mismatch, verifyMembers(&.{pid}, g, null, want, sbuf, &bad));
     try std.testing.expectEqual(pid, bad);
 }
 
