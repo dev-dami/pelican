@@ -2139,6 +2139,36 @@ pub const PidRef = union(enum) { pid: linux.pid_t, pidfd: i32 };
 /// A pid given as a number can still be reused before this call pins it;
 /// prefer a pidfd (SO_PEERPIDFD) when the kernel has one.
 pub fn pidInSubtree(who: PidRef, base: Group) Error!bool {
+    return pidInSubtreeWith(who, base, null);
+}
+
+/// A sorted pid list read once from a group (see `memberSet`): lets a
+/// pass over N members check each against the list instead of re-reading
+/// cgroup.procs N times (quadratic for a large group).
+pub const MemberSet = struct {
+    sorted: []const linux.pid_t,
+    pub fn contains(s: MemberSet, pid: linux.pid_t) bool {
+        return std.sort.binarySearch(linux.pid_t, s.sorted, pid, struct {
+            fn order(k: linux.pid_t, v: linux.pid_t) std.math.Order {
+                return std.math.order(k, v);
+            }
+        }.order) != null;
+    }
+};
+
+/// Sort `pids` in place and view it as a set.
+pub fn memberSet(pids: []linux.pid_t) MemberSet {
+    std.mem.sort(linux.pid_t, pids, {}, std.sort.asc(linux.pid_t));
+    return .{ .sorted = pids };
+}
+
+/// `pidInSubtree` with the final "listed in cgroup.procs" step (4) answered
+/// from `set` (read once, by the caller, from `base`'s subtree) instead of
+/// re-reading the file. Steps 1, 2, 3 and 5 are unchanged: the pidfd pin, the
+/// /proc/<pid>/cgroup walk by inode identity and the post-check that the
+/// pidfd still names the same live pid. A pid absent from the set is
+/// NotFound (it joined after the set was read, or left).
+pub fn pidInSubtreeWith(who: PidRef, base: Group, set: ?MemberSet) Error!bool {
     if (base.fd < 0) return error.InvalidArgument;
     var own_m: i32 = -1;
     defer fs.close(own_m);
@@ -2147,7 +2177,7 @@ pub fn pidInSubtree(who: PidRef, base: Group) Error!bool {
     if (fs.sameIdent(base_id, try fsE(fs.ident(mfd, "")))) return error.InvalidArgument;
     var pin = try Pinned.open(who);
     defer pin.deinit();
-    return pin.within(mfd, base_id);
+    return pin.within(mfd, base_id, set);
 }
 
 /// A process pinned by a pidfd (owned only when we opened it).
@@ -2187,17 +2217,21 @@ const Pinned = struct {
     }
 
     /// Steps 2-5 of `pidInSubtree`.
-    fn within(p: Pinned, mfd: i32, base_id: fs.Ident) Error!bool {
+    fn within(p: Pinned, mfd: i32, base_id: fs.Ident, set: ?MemberSet) Error!bool {
         var pb: [40]u8 = undefined;
         const path = std.fmt.bufPrint(&pb, "/proc/{d}/cgroup", .{p.pid}) catch unreachable;
         var b: [fs.max_path + 64]u8 = undefined;
         const text = try readAbs(path, &b);
         const cur = std.mem.trimEnd(u8, parse.selfCgroupV2(text) orelse return error.InvalidFormat, "\n");
-        return p.judge(cur, mfd, base_id);
+        return p.judgeWith(cur, mfd, base_id, set);
     }
 
     /// Steps 3-5 for the cgroup path `cur` as /proc showed it.
     fn judge(p: Pinned, cur: []const u8, mfd: i32, base_id: fs.Ident) Error!bool {
+        return p.judgeWith(cur, mfd, base_id, null);
+    }
+
+    fn judgeWith(p: Pinned, cur: []const u8, mfd: i32, base_id: fs.Ident, set: ?MemberSet) Error!bool {
         // A removed cgroup: its name may now belong to another group.
         if (std.mem.endsWith(u8, cur, " (deleted)")) return error.NotFound;
         if (cur.len == 0 or cur[0] != '/') return error.InvalidFormat;
@@ -2215,7 +2249,8 @@ const Pinned = struct {
                 if (!inside and fs.sameIdent(try fsE(fs.ident(dir, "")), base_id)) inside = true;
             }
         }
-        if (!try procsContains(dir, p.pid)) return error.NotFound;
+        const listed = if (set) |s| s.contains(p.pid) else try procsContains(dir, p.pid);
+        if (!listed) return error.NotFound;
         try p.alive();
         return inside;
     }
@@ -2265,7 +2300,7 @@ fn verifyView(g: Group) Error!void {
     const gid = try fsE(fs.ident(g.fd, ""));
     var pin = try Pinned.open(.{ .pid = linux.getpid() });
     defer pin.deinit();
-    _ = pin.within(mfd, gid) catch |e| return switch (e) {
+    _ = pin.within(mfd, gid, null) catch |e| return switch (e) {
         error.OutOfMemory, error.AccessDenied => e,
         else => error.Unsupported,
     };
@@ -2662,6 +2697,20 @@ test "pidInSubtree: identity by held fds, ancestors, strangers, reaped and bad r
     defer fs.close(cfd);
     _ = try child.wait(io);
     try std.testing.expectError(error.NotFound, pidInSubtree(.{ .pidfd = cfd }, g));
+}
+
+test "b3-ux: MemberSet answers membership for a 4096+ pid list without re-reading" {
+    var pids: [5000]linux.pid_t = undefined;
+    // Descending, odd pids only: unsorted input, gaps everywhere.
+    for (&pids, 0..) |*p, i| p.* = @intCast((5000 - i) * 2 - 1);
+    const s = memberSet(&pids);
+    try std.testing.expectEqual(@as(linux.pid_t, 1), s.sorted[0]);
+    for (1..5001) |k| {
+        try std.testing.expect(s.contains(@intCast(k * 2 - 1)));
+        try std.testing.expect(!s.contains(@intCast(k * 2)));
+    }
+    try std.testing.expect(!s.contains(0));
+    try std.testing.expect(!(MemberSet{ .sorted = &.{} }).contains(7));
 }
 
 test "pidInSubtree judge: denies deleted, non-plain and mismatching paths instead of answering" {

@@ -49,6 +49,8 @@ pub const routes = [_]Route{
     .{ .name = "spawn", .run = viaClient(.spawn) },
     .{ .name = "exec", .run = viaClient(.exec) },
     .{ .name = "turn", .run = viaClient(.turn) },
+    .{ .name = "upload", .run = viaClient(.upload_begin) },
+    .{ .name = "attach", .run = viaClient(.proc_attach) },
     .{ .name = "read", .run = viaClient(.read) },
     .{ .name = "write", .run = viaClient(.write) },
     .{ .name = "emit", .run = viaClient(.emit) },
@@ -174,7 +176,7 @@ test "every documented command routes" {
         &.{"hibernate"},  &.{"resume"},  &.{"destroy"},       &.{"list"},
         &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" }, &.{ "config", "init" },
         &.{"image"},      &.{"doctor"},  &.{"version"},       &.{"top"},
-        &.{"metrics"},
+        &.{"metrics"},    &.{"upload"},  &.{"attach"},
     };
     for (want) |argv| try std.testing.expect(match(argv) != null);
     try std.testing.expect(match(&.{"nope"}) == null);

@@ -580,6 +580,12 @@ fn setupRootfs(p: *const Plan, ws_fd: fd_t) void {
         if (!sys.ok(mrc) and !std.mem.eql(u8, std.mem.span(n[0]), "/dev/tty")) fail(p, std.mem.span(n[1]), sys.errnoOf(mrc));
     }
     for (dev_links) |l| check(p, linux.symlinkat(l[0], linux.AT.FDCWD, l[1]), "symlink in /dev");
+    // A devpts of its own (dx-env): the daemon opens a terminal's pty from
+    // it (proc --tty, pelican term), so `tty` names /dev/pts/N inside. Best
+    // effort: without it a terminal uses the host's ptmx (no name inside).
+    mkdirOk(p, "dev/pts");
+    if (sys.ok(linux.mount("devpts", "dev/pts", "devpts", linux.MS.NOSUID | linux.MS.NOEXEC, @intFromPtr(@as(Z, "newinstance,ptmxmode=0666,mode=0620")))))
+        _ = linux.symlinkat("pts/ptmx", linux.AT.FDCWD, "dev/ptmx");
     mkdirOk(p, "dev/shm");
     check(p, linux.mount("tmpfs", "dev/shm", "tmpfs", linux.MS.NOSUID | linux.MS.NODEV, @intFromPtr(@as(Z, "mode=1777"))), "mount /dev/shm");
     check(p, linux.mount("tmpfs", "tmp", "tmpfs", linux.MS.NOSUID | linux.MS.NODEV, @intFromPtr(@as(Z, "mode=1777"))), "mount /tmp tmpfs");

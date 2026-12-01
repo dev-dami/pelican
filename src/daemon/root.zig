@@ -24,6 +24,8 @@ pub const rundir = @import("rundir.zig");
 pub const hostexec = @import("hostexec.zig");
 pub const anchorMain = @import("proc.zig").anchorMain;
 pub const anchor_arg = modules.anchor_arg;
+pub const upload = @import("upload.zig");
+pub const durable = @import("durable.zig");
 pub const metrics = @import("metrics.zig");
 const config_listen = @import("../config/root.zig").listen;
 

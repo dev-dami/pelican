@@ -234,10 +234,13 @@ P destroy e2 >/dev/null 2>&1; P destroy e3 >/dev/null 2>&1
 
 # A terminal (pty): the shell has a tty of the size asked; input/output round trip.
 out="$(P proc start $i tt --tty --rows 33 --cols 101 -- sh 2>&1)"; check "proc start tt --tty" test $? -eq 0 || diag "$out"
-P proc input $i tt $'[ -t 0 ] && echo isatty-yes; stty size; echo pty-ok-$(('"$$"$'+1)); exit\n' >/dev/null 2>&1
+P proc input $i tt $'[ -t 0 ] && echo isatty-yes; stty size; echo "ttyname=$(tty)"; echo pty-ok-$(('"$$"$'+1)); exit\n' >/dev/null 2>&1
 out="$(timeout 20 "$PELICAN" proc attach $i tt 2>&1)"
 check "the terminal process has a tty" grep -q '^isatty-yes' <<<"$out" || diag "$out"
 check "its window size is the one asked" grep -q '33 101' <<<"$out" || diag "$out"
+if [[ $is_root -eq 1 ]]; then
+  check "tty names the pty (/dev/pts/N of the instance's own devpts)" grep -q '^ttyname=/dev/pts/[0-9]' <<<"$out" || diag "$out"
+fi
 check "pty input/output round trip" grep -q "pty-ok-$(($$ + 1))" <<<"$out" || diag "$out"
 # pelican term from a real pty (python's pty module), its window size following.
 out="$(TERM_ERR="$work/term.err" python3 - "$PELICAN" "$i" "$(($$ + 2))" <<'PY' 2>&1
@@ -315,6 +318,29 @@ check "after the last process the anchor exits: 0 processes" wait_empty $i || di
 mockset "/__set?cmd=$(urlenc "echo t4 > t4.txt")"
 out="$(P turn $i "after-$$" 2>&1)"; check "a turn after the environment emptied runs on its own" test $? -eq 0 || diag "$out"
 check "0 processes between turns again" wait_empty $i
+
+# dx-env-r2: an attach is bound to the process record and its instance.
+# Destroying the instance ends it at once; a re-created instance of the same
+# name (any owner) with a process of the same name never reaches it.
+out="$(P spawn ra --agent claude 2>&1)"; check "spawn ra" test $? -eq 0 || diag "$out"
+out="$(P proc start ra web -- sh -c "echo first-$$; exec sleep 300" 2>&1)"; check "proc start ra web" test $? -eq 0 || diag "$out"
+( timeout 60 "$PELICAN" proc attach ra web >"$work/ra.att" 2>&1; echo "rc=$?" >>"$work/ra.att" ) &
+apid=$!
+for _ in $(seq 50); do grep -q "first-$$" "$work/ra.att" 2>/dev/null && break; sleep 0.1; done
+check "the attach follows ra/web" grep -q "first-$$" "$work/ra.att" || diag "$(cat "$work/ra.att")"
+ap="$(anchor_pid)"
+[[ -n $ap ]] && diag "anchor $ap: uid $(awk '/^Uid:/{print $2}' /proc/$ap/status 2>/dev/null), environ owner $(stat -c %u /proc/$ap/environ 2>/dev/null), uid_map $(tr -s " " < /proc/$ap/uid_map 2>/dev/null | head -1)"
+out="$(P destroy ra 2>&1)"; check "destroy ra (its process attached)" test $? -eq 0 || diag "$out"
+for _ in $(seq 50); do kill -0 $apid 2>/dev/null || break; sleep 0.1; done
+check "destroying the instance ended its attach" bash -c '! kill -0 $1 2>/dev/null && grep -q "^rc=" "$2"' _ $apid "$work/ra.att" || diag "$(cat "$work/ra.att")"
+kill $apid 2>/dev/null; wait $apid 2>/dev/null
+out="$(P spawn ra --agent claude 2>&1)"; check "spawn ra again (same name)" test $? -eq 0 || diag "$out"
+out="$(P proc start ra web -- sh -c "echo second-$$; exec sleep 300" 2>&1)"; check "proc start ra web again (same name)" test $? -eq 0 || diag "$out"
+sleep 1
+check "the re-created instance's process never reached the old attach" bash -c '! grep -q "second-$2" "$1"' _ "$work/ra.att" $$ || diag "$(cat "$work/ra.att")"
+out="$(P proc attach ra web --since 0 2>&1 & sleep 1; kill %1 2>/dev/null)"
+check "a new attach sees only the new process" bash -c 'grep -q "second-$2" <<<"$1" && ! grep -q "first-$2" <<<"$1"' _ "$out" $$ || diag "$out"
+P destroy ra >/dev/null 2>&1
 
 echo "1..$n"
 [[ $failed -eq 0 ]]

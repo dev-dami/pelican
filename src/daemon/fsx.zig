@@ -361,6 +361,54 @@ pub fn writeInRaw(ws: i32, rel: []const u8, data: []const u8, append: bool, owne
     return writeInner(ws, rel, data, append, owner);
 }
 
+/// The parent dir of workspace-relative `rel` (opened beneath `ws`, no
+/// links on the way; `ws` itself, not owned, for a top-level name) and
+/// the last component.
+fn openParent(ws: i32, rel_in: []const u8, buf: []u8) Error!struct { fd: i32, base: [*:0]const u8 } {
+    const rel = try checkRel(rel_in);
+    const slash = std.mem.lastIndexOfScalar(u8, rel, '/');
+    const base = if (slash) |s| rel[s + 1 ..] else rel;
+    if (base.len == 0 or std.mem.eql(u8, base, ".")) return error.BadPath;
+    if (rel.len + 1 > buf.len) return error.BadPath;
+    @memcpy(buf[0..rel.len], rel);
+    buf[rel.len] = 0;
+    const bz: [*:0]const u8 = @ptrCast(buf[rel.len - base.len ..].ptr);
+    const s = slash orelse return .{ .fd = ws, .base = bz };
+    if (s == 0) return error.BadPath;
+    buf[s] = 0;
+    const r = openat2(ws, @ptrCast(buf[0..s].ptr), .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, resolve_strict);
+    if (linux.errno(r) != .SUCCESS) return mapErrno(linux.errno(r));
+    return .{ .fd = @intCast(r), .base = bz };
+}
+
+/// Rename the regular file `from` onto `to` (same directory, both
+/// workspace-relative, card dx-limits uploads). Returns the file's size.
+pub fn renameIn(ws: i32, from: []const u8, to: []const u8) Error!u64 {
+    var b1: [4097]u8 = undefined;
+    var b2: [4097]u8 = undefined;
+    const pf = try openParent(ws, from, &b1);
+    defer if (pf.fd != ws) closeFd(pf.fd);
+    const pt = try openParent(ws, to, &b2);
+    defer if (pt.fd != ws) closeFd(pt.fd);
+    const st = (try lstatAt(pf.fd, pf.base)) orelse return error.NotFound;
+    if (!linux.S.ISREG(st.mode)) return error.NotRegularFile;
+    const r = linux.renameat(pf.fd, pf.base, pt.fd, pt.base);
+    if (linux.errno(r) != .SUCCESS) return mapErrno(linux.errno(r));
+    return st.size;
+}
+
+/// Remove the file `rel` (workspace-relative, no links on the way).
+pub fn unlinkIn(ws: i32, rel: []const u8) Error!void {
+    var b: [4097]u8 = undefined;
+    const p = try openParent(ws, rel, &b);
+    defer if (p.fd != ws) closeFd(p.fd);
+    const r = linux.unlinkat(p.fd, p.base, 0);
+    switch (linux.errno(r)) {
+        .SUCCESS, .NOENT => {},
+        else => |e| return mapErrno(e),
+    }
+}
+
 /// Why `truncateHomeAs` refused (exit code of its helper; 0 = emptied).
 pub const TruncateRefusal = enum(u8) {
     ok = 0,

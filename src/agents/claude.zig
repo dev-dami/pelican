@@ -84,7 +84,7 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, paths: root.Paths) error{
     if (spec.model) |m| try out.appendSlice(a, &.{ "--model", m });
     if (spec.max_turns) |n| try out.appendSlice(a, &.{ "--max-turns", try std.fmt.allocPrint(a, "{d}", .{n}) });
     try out.appendSlice(a, spec.extra_args);
-    try out.appendSlice(a, &.{ "--", root.argPrompt(spec.prompt) });
+    if (!spec.prompt_stdin) try out.appendSlice(a, &.{ "--", root.argPrompt(spec.prompt) });
     return out.toOwnedSlice(a);
 }
 

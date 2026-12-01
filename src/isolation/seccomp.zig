@@ -90,7 +90,16 @@ const off_arg1 = 24;
 const BPF_ALU_AND_K: u16 = 0x04 | 0x50 | 0x00;
 const sock_type_mask: u32 = 0xf;
 
-const base_len = 6 + 2 * (deny_eperm.len + deny_enosys.len) + 1;
+/// ioctl requests denied with EPERM: TIOCSTI pushes bytes into a tty's
+/// input queue and TIOCLINUX (selection paste) can too, so a process with
+/// an fd on a terminal it shares (a pty `pelican term`/`proc --tty` opens,
+/// an operator's tty) could type commands into it. The kernel compares
+/// the request as an unsigned int: the low 32 bits of args[1].
+const TIOCSTI: u32 = 0x5412;
+const TIOCLINUX: u32 = 0x541C;
+const ioctl_len = 6;
+
+const base_len = 6 + ioctl_len + 2 * (deny_eperm.len + deny_enosys.len) + 1;
 
 /// The families socket() may create under `f`.
 pub fn families(f: NetFilter) []const u32 {
@@ -199,6 +208,15 @@ fn build(comptime f: NetFilter) [base_len + netLen(f)]SockFilter {
             i = socketpairStreamOnly(&p, i);
         },
     }
+    // ioctl(fd, TIOCSTI | TIOCLINUX, ...): EPERM; every other request is
+    // allowed. Every branch returns.
+    p[i] = jump(BPF_JMP_JEQ_K, sysNr("ioctl"), 0, 5);
+    p[i + 1] = stmt(BPF_LD_W_ABS, off_arg1);
+    p[i + 2] = jump(BPF_JMP_JEQ_K, TIOCSTI, 2, 0);
+    p[i + 3] = jump(BPF_JMP_JEQ_K, TIOCLINUX, 1, 0);
+    p[i + 4] = stmt(BPF_RET_K, SECCOMP.RET.ALLOW);
+    p[i + 5] = stmt(BPF_RET_K, ret_eperm);
+    i += ioctl_len;
     for (deny_eperm) |name| {
         p[i] = jump(BPF_JMP_JEQ_K, sysNr(name), 0, 1);
         p[i + 1] = stmt(BPF_RET_K, ret_eperm);
@@ -240,7 +258,7 @@ test "filter checks arch first and ends with allow" {
     try std.testing.expectEqual(SECCOMP.RET.ALLOW, program[program.len - 1].k);
     // After the socket rules, every deny rule is a jeq followed by an
     // errno return.
-    var i: usize = 6 + netLen(.with_unix);
+    var i: usize = 6 + netLen(.with_unix) + ioctl_len;
     while (i < program.len - 1) : (i += 2) {
         try std.testing.expectEqual(BPF_JMP_JEQ_K, program[i].code);
         try std.testing.expectEqual(SECCOMP.RET.ERRNO, program[i + 1].k & SECCOMP.RET.ACTION_FULL);
@@ -259,6 +277,13 @@ test "installed filter denies keyctl, mount, ptrace, pidfd_getfd, process_vm_* b
         if (linux.errno(linux.mount("none", "/", null, 0, 0)) != .PERM) linux.exit_group(13);
         if (linux.errno(linux.syscall2(.io_uring_setup, 1, 0)) != .NOSYS) linux.exit_group(14);
         if (linux.getpid() <= 0) linux.exit_group(15);
+        // TIOCSTI / TIOCLINUX: EPERM from the filter (the kernel would say
+        // EBADF on fd -1); another request reaches the kernel.
+        var ch: u8 = 'x';
+        if (linux.errno(linux.ioctl(-1, TIOCSTI, @intFromPtr(&ch))) != .PERM) linux.exit_group(22);
+        if (linux.errno(linux.syscall3(.ioctl, @bitCast(@as(isize, -1)), 0xffffffff00000000 | @as(usize, TIOCSTI), @intFromPtr(&ch))) != .PERM) linux.exit_group(23);
+        if (linux.errno(linux.ioctl(-1, TIOCLINUX, @intFromPtr(&ch))) != .PERM) linux.exit_group(24);
+        if (linux.errno(linux.ioctl(-1, 0x5413, @intFromPtr(&ch))) != .BADF) linux.exit_group(25); // TIOCGWINSZ
         // Cross-process access to the parent (same uid): EPERM from the
         // filter, not ESRCH/EBADF from the kernel.
         const parent = linux.getppid();

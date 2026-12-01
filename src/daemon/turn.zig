@@ -17,6 +17,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const agents = @import("../agents/root.zig");
 const protocol = @import("../protocol/root.zig");
+const config = @import("../config/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const isolation = @import("../isolation/root.zig");
 const images = @import("../images/root.zig");
@@ -86,7 +87,7 @@ pub fn deinitRegistry(m: *Modules) void {
 /// Largest string carried in one event or result (bytes); longer ones are cut.
 pub const max_event_str: usize = 64 * 1024;
 /// The prompt is one argv element: under MAX_ARG_STRLEN (128 KiB) with a
-/// margin. Longer prompts would go through a file or stdin (not yet).
+/// margin. Longer prompts go on stdin (built-ins) or the adapter's mode.
 pub const max_prompt: usize = 128 * 1024 - 4096;
 /// A CLI session id: [A-Za-z0-9._:-], no leading '-', at most this long.
 pub const max_session: usize = 128;
@@ -1037,8 +1038,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const name = req.name;
     if (req.prompt.len == 0 or std.mem.indexOfScalar(u8, req.prompt, 0) != null)
         return be.fail(H, protocol.code.bad_params, "prompt must be 1 byte or more with no NUL");
-    if (req.prompt.len > max_prompt)
-        return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (it is passed as one command-line argument, limit 128 KiB)", .{ req.prompt.len, max_prompt });
+    // dx-limits: up to max_prompt on argv; longer (an uploaded prompt, up to
+    // limits.max_prompt_upload) goes to the CLI on stdin.
+    if (req.prompt.len > m.cfg.limits.max_prompt_upload)
+        return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (limits.max_prompt_upload)", .{ req.prompt.len, m.cfg.limits.max_prompt_upload });
     var meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
     // dx-env: the session this turn runs in (default: `default`, or the
     // instance's only session).
@@ -1059,6 +1062,16 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // on `builtin`; `kind` names a generic adapter's admission class.
     const builtin = ad.builtin != null;
     const kind = ad.builtin orelse .claude;
+    // dx-limits + dx-harness: how the prompt (inline, or an uploaded prompt
+    // up to limits.max_prompt_upload) reaches the agent. A built-in takes it
+    // on argv up to max_prompt (one argv element) and on stdin past that; a
+    // configured adapter uses its `prompt` mode, and argv cannot carry more.
+    const delivery: agents.PromptMode = if (builtin)
+        (if (req.prompt.len > max_prompt) .stdin else .argv)
+    else
+        ad.prompt;
+    if (delivery == .argv and req.prompt.len > max_prompt)
+        return failMsg(a, protocol.code.too_large, "prompt is {d} bytes; agent '{s}' takes its prompt on argv, at most {d} bytes (one command-line argument); set prompt = \"stdin\" or \"file\" in [agents.{s}] for larger prompts", .{ req.prompt.len, ad.name, max_prompt, ad.name });
     // Notices for the turn's client, sent before the CLI's first event.
     var notices: std.ArrayList([]const u8) = .empty;
     if (meta.state == .evicted) {
@@ -1254,19 +1267,22 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .mcp = nat.mcp,
         .hooks = nat.hooks,
         .settings = nat.settings,
+        .prompt_stdin = delivery == .stdin,
     };
     // file / stdin prompts: a 0600 file in the agent home, rewritten every
     // turn (stdin: opened before the launch as the harness's stdin).
-    if (!builtin and ad.prompt != .argv) writeHomeFile(home_fd, .{ .path = agents.adapter.prompt_file_rel, .contents = req.prompt, .secret = true }, ids.uid, ids.gid) catch |e|
+    if (delivery != .argv) writeHomeFile(home_fd, .{ .path = agents.adapter.prompt_file_rel, .contents = req.prompt, .secret = true }, ids.uid, ids.gid) catch |e|
         return if (isDiskFull(e)) diskFullMsg(m, a, name, "agent home: write the prompt file", e) else failMsg(a, protocol.code.internal, "agent home: cannot write the prompt file ({s})", .{@errorName(e)});
     var stdin: isolation.Stdio = .devnull;
     var stdin_fd: i32 = -1;
     defer if (stdin_fd >= 0) fsx.closeFd(stdin_fd);
-    if (!builtin and ad.prompt == .stdin) {
-        const r = linux.openat(home_fd, agents.adapter.prompt_file_rel, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (delivery == .stdin) {
+        const r = fsx.openat2(home_fd, agents.adapter.prompt_file_rel, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
         if (linux.errno(r) != .SUCCESS) return failMsg(a, protocol.code.internal, "agent home: cannot open the prompt file ({s})", .{@tagName(linux.errno(r))});
         stdin_fd = @intCast(r);
         stdin = .{ .fd = stdin_fd };
+        // The open fd is all the CLI needs: the prompt does not stay on disk.
+        unlinkHomeFile(home_fd, agents.adapter.prompt_file_rel) catch {};
     }
     const plan = harness.planFor(a, &ad, spec, paths, cli_creds) catch |e| return switch (e) {
         error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
@@ -1343,8 +1359,14 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     };
     const child = if (holder) |hc| blk: {
         // Joining the holder: the gateway listens in its net namespace.
-        if (gw_route != null and gw_in_ns) pg.gw_fd = m.listenInChildNs(name, hc.pid, null, gateway.default_port) catch |e|
-            return modules.launchFail(H, a, "turn (gateway listener)", e, m.launchDiag());
+        // Only in the namespace the holder was launched in: a pid that now
+        // names another process (holder gone, pid reused) is refused.
+        if (gw_route != null and gw_in_ns) {
+            const want = m.holderNetId(name) orelse
+                return failMsg(a, protocol.code.internal, "turn on '{s}': the namespace holder's net namespace was not recorded at launch; cannot place the credential gateway safely (hibernate and resume the instance)", .{name});
+            pg.gw_fd = m.listenInChildNs(name, hc.pid, want, gateway.default_port) catch |e|
+                return modules.launchFail(H, a, "turn (gateway listener)", e, m.launchDiag());
+        }
         var diag: isolation.Diag = .{};
         const rl = std.mem.concat(a, isolation.Rlimit, &.{ m.fsizeRlimitFor(a, name) orelse &.{}, &no_core }) catch return be.fail(H, protocol.code.internal, "out of memory");
         break :blk isolation.enterWith(a, hc, .{ .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .stdin = stdin, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = rl, .cgroup_fd = if (leaf_fd >= 0) leaf_fd else null }) catch |e| {
@@ -1364,6 +1386,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         };
     }
     var gw: ?*gateway.Gateway = null;
+    // The daily budget is the instance's, over all its sessions (not the
+    // session's own count: switching sessions must not reset it).
+    const inst_day = utcDay();
+    const inst_day_base = session_mod.instDayTokens(m, a, name, inst_day);
     if (gw_route) |route| {
         const lfd = if (gw_in_ns) pg.gw_fd else host_lfd;
         if (gw_in_ns) pg.gw_fd = -1 else host_lfd = -1;
@@ -1376,7 +1402,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .max_request_body = m.cfg.agents.@"gateway.max_request_body",
             .max_tokens_per_day = m.cfg.agents.max_tokens_per_day,
             .instance = name,
-            .day_base = dayTokens(am, utcDay()),
+            .day_base = inst_day_base,
             .day = utcDay(),
             // Unauthenticated connections: a short head deadline and a small
             // cap of their own (on host loopback any local process can connect).
@@ -1403,7 +1429,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .warning = modules.describeReduced(a, child.reduced),
         },
         .sink = undefined,
-        .timeout_ms = if (req.timeout_s) |s| @min(s, 7 * 24 * 3600) * 1000 else m.cfg.agents.turn_timeout_ms,
+        .timeout_ms = if (req.timeout_s) |s| @min(s, 7 * 24 * 3600) * 1000 else config.effectiveTurnTimeoutMs(&m.cfg),
         .kill_fd = if (leaf_fd >= 0) modules.dupFd(leaf_fd) else if (g) |grp| modules.dupFd(grp.fd) else -1,
     };
     m.oomWatch(name, &h.exec, oom_base);
@@ -1422,6 +1448,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return be.fail(H, protocol.code.internal, "out of memory; turn killed");
     };
     h.sink = .{ .ptr = t, .vt = &Turn.vtable };
+    t.inst_day = inst_day;
+    t.inst_day_base = inst_day_base;
     going = true;
     t.notices = t.dupeAll(notices.items);
     t.pid_record = g == null and holder == null;
@@ -1561,6 +1589,10 @@ pub const Turn = struct {
     /// Monotonic ms of the last incremental usage save (persistUsage).
     usage_saved_ms: i64 = 0,
     usage_saved: gateway.Gateway.Snapshot = .{},
+    /// The instance-wide day count (session.DayUsage) when the turn
+    /// started: the gateway's budget base, and what saveInstUsage adds to.
+    inst_day: u64 = 0,
+    inst_day_base: u64 = 0,
     /// Set by admission's stall detection (jf2-mem) before it kills the
     /// tree: the turn fails with this message, not its exit status.
     stall_buf: [256]u8 = undefined,
@@ -1742,7 +1774,7 @@ pub const Turn = struct {
 
     /// `<inst>.agent.usage` with `"source":"gateway"`: this turn's counts
     /// at the credential gateway plus the instance's totals.
-    fn gatewayUsageObj(a: std.mem.Allocator, u: gateway.Gateway.Snapshot, meta: Meta, max_day: u64) error{OutOfMemory}!protocol.Obj {
+    fn gatewayUsageObj(a: std.mem.Allocator, u: gateway.Gateway.Snapshot, meta: Meta, max_day: u64, inst_day_tokens: u64) error{OutOfMemory}!protocol.Obj {
         var o = protocol.Obj.init(a);
         try o.str(a, "source", "gateway");
         try o.int(a, "requests", u.requests);
@@ -1752,7 +1784,8 @@ pub const Turn = struct {
         try o.int(a, "total_requests", meta.usage_requests);
         try o.int(a, "total_input_tokens", meta.usage_input_tokens);
         try o.int(a, "total_output_tokens", meta.usage_output_tokens);
-        try o.int(a, "day_tokens", dayTokens(meta, utcDay()));
+        try o.int(a, "day_tokens", inst_day_tokens);
+        try o.int(a, "session_day_tokens", dayTokens(meta, utcDay()));
         if (max_day > 0) try o.int(a, "max_tokens_per_day", max_day);
         return o;
     }
@@ -1930,7 +1963,10 @@ pub const Turn = struct {
             if (doneBeforeStop(t.result_pushed, t.result)) {
                 const r = t.result.?;
                 var meta = t.meta;
-                if (gu) |u| if (u.requests > 0) addUsage(&meta, u);
+                if (gu) |u| if (u.requests > 0) {
+                    addUsage(&meta, u);
+                    saveInstUsage(t, a, u);
+                };
                 const s = t.session();
                 var saved = false;
                 if (alive) {
@@ -1953,7 +1989,7 @@ pub const Turn = struct {
                 o.int(a, "tool_calls", t.tools) catch {};
                 o.str(a, "stopped_after_result", why.msg) catch {};
                 if (t.usage) |u| if (usageObj(a, u)) |uo| o.put(a, "usage", uo.value()) catch {} else |_| {};
-                if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
+                if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day, instDayNow(t, u))) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
                 // (t.succeeded stays false: admission learns nothing from a
                 // process tree the governor killed.)
                 return .{ .events = out.items, .result = .{ .ok = o.value() } };
@@ -1964,6 +2000,7 @@ pub const Turn = struct {
                     var meta = t.meta;
                     addUsage(&meta, u);
                     session_mod.write(m, a, t.name, t.sess, meta) catch {};
+                    saveInstUsage(t, a, u);
                 }
             };
             const why = stopMessage(a, t.stop_why_buf[0..t.stop_why_len], end);
@@ -1993,7 +2030,10 @@ pub const Turn = struct {
             (lostSession(t.tail[0..t.tail_len]) or (if (t.result) |rr| lostSession(rr.message) else false));
         if (lost and !end.cancelled and !end.timed_out) {
             var cm = t.meta;
-            if (gu) |u| addUsage(&cm, u);
+            if (gu) |u| {
+                addUsage(&cm, u);
+                saveInstUsage(t, a, u);
+            }
             cm.session = null;
             const sid = t.meta.session.?;
             session_mod.write(m, a, t.name, t.sess, cm) catch |e| {
@@ -2013,7 +2053,10 @@ pub const Turn = struct {
         const new_session = if (t.session()) |s| resumable and (t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s)) else false;
         const counted = if (gu) |u| u.requests > 0 else false;
         var meta = t.meta;
-        if (counted) addUsage(&meta, gu.?);
+        if (counted) {
+            addUsage(&meta, gu.?);
+            saveInstUsage(t, a, gu.?);
+        }
         if (new_session or counted) {
             if (m.st.get(t.name)) |_| {
                 if (new_session) {
@@ -2030,7 +2073,7 @@ pub const Turn = struct {
                 };
             } else |_| {}
         }
-        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| {
+        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day, instDayNow(t, u))) |uo| {
             t.push(a, &out, "usage", uo) catch {};
         } else |_| {};
         const dur = loop_mod.wallMs() - t.started_ms;
@@ -2084,7 +2127,7 @@ pub const Turn = struct {
         o.int(a, "duration_ms", dur) catch {};
         o.int(a, "tool_calls", t.tools) catch {};
         if (t.usage) |u| if (usageObj(a, u)) |uo| o.put(a, "usage", uo.value()) catch {} else |_| {};
-        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
+        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day, instDayNow(t, u))) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
         m.say("turn on {s}: done ok={} in {d} ms", .{ t.name, r.ok, dur });
         t.succeeded = r.ok and end.exited and end.exit_code == 0;
         return .{ .events = out.items, .result = .{ .ok = o.value() } };
@@ -2234,12 +2277,28 @@ pub fn persistUsage(m: *Modules, a: std.mem.Allocator, now_ms: i64) void {
         if (std.meta.eql(snap, t.usage_saved)) continue;
         var meta = t.meta;
         addUsage(&meta, snap);
+        saveInstUsage(t, a, snap);
         session_mod.write(m, a, t.name, t.sess, meta) catch |e| {
             m.say("turn on {s}: cannot save usage so far: {s}", .{ t.name, @errorName(e) });
             continue;
         };
         t.usage_saved = snap;
     }
+}
+
+/// The instance-wide day count = its value when the turn started + this
+/// turn's gateway count so far (idempotent, like the session file; one
+/// turn at a time per instance).
+fn instDayNow(t: *const Turn, u: gateway.Gateway.Snapshot) u64 {
+    if (u.day < t.inst_day) return t.inst_day_base;
+    return if (u.day == t.inst_day) t.inst_day_base +| u.day_tokens else u.day_tokens;
+}
+
+fn saveInstUsage(t: *const Turn, a: std.mem.Allocator, u: gateway.Gateway.Snapshot) void {
+    if (u.day < t.inst_day or u.day_tokens == 0) return;
+    const tokens = instDayNow(t, u);
+    session_mod.writeInstDay(t.m, a, t.name, .{ .day = u.day, .day_tokens = tokens }) catch |e|
+        t.m.say("turn on {s}: cannot save the instance's token count: {s}", .{ t.name, @errorName(e) });
 }
 
 /// Restart (jf2-turn): an agent instance whose turn was running when the

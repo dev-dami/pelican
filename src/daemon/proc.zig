@@ -152,6 +152,13 @@ pub const Entry = struct {
     /// there too).
     rows: u16 = 24,
     cols: u16 = 80,
+    /// Daemon-wide identity of this record, never reused (an attach is bound
+    /// to it: a destroyed-and-recreated instance or a re-created process of
+    /// the same name is a different record, whoever owns it).
+    serial: u64 = 0,
+    /// No cgroup leaf (cg_fd < 0): the instance's pid namespace, so the
+    /// process's session is swept when it exits (nsSessionSweep).
+    pidns_ino: u64 = 0,
 
     fn closeFds(e: *Entry) void {
         for ([_]*i32{ &e.stdin_fd, &e.out_fd, &e.err_fd, &e.log_fd, &e.log_wfd }) |fd| {
@@ -174,6 +181,14 @@ pub const Entry = struct {
         return "exited";
     }
 };
+
+/// Next Entry.serial (daemon-wide; 0 = "any" in `read`).
+var next_serial: u64 = 1;
+fn newSerial() u64 {
+    const s = next_serial;
+    next_serial += 1;
+    return s;
+}
 
 pub const Inst = struct {
     list: std.ArrayList(*Entry) = .empty,
@@ -329,10 +344,36 @@ fn setWinsize(fd: i32, rows: u16, cols: u16) void {
     _ = linux.ioctl(fd, TIOCSWINSZ, @intFromPtr(&ws));
 }
 
-/// A new pty pair from the host's /dev/ptmx: the master (daemon side) and
-/// the slave opened through the master (TIOCGPTPEER: no path lookup).
-fn openPty(rows: u16, cols: u16) !struct { master: i32, slave: i32 } {
-    const r = linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
+/// The ptmx of the devpts instance mounted in the namespace holder's
+/// root (rung full), resolved inside that root (RESOLVE_IN_ROOT: a link
+/// the instance planted cannot point the daemon at a host path) and
+/// checked to be a ptmx device (char 5:2). -1 = none (use the host's).
+fn instancePtmx(holder_pid: i32) i32 {
+    var pb: [32]u8 = undefined;
+    const root = std.fmt.bufPrintZ(&pb, "/proc/{d}/root", .{holder_pid}) catch return -1;
+    const rr = linux.open(root, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rr) != .SUCCESS) return -1;
+    const rfd: i32 = @intCast(rr);
+    defer fsx.closeFd(rfd);
+    const r = fsx.openat2(rfd, "dev/pts/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true, .NOFOLLOW = true }, 0, 0x10 | 0x02 | 0x04); // IN_ROOT | NO_MAGICLINKS | NO_SYMLINKS
+    if (linux.errno(r) != .SUCCESS) return -1;
+    const fd: i32 = @intCast(r);
+    var st: linux.Statx = undefined;
+    const ok = linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) == .SUCCESS;
+    if (!ok or (st.mode & linux.S.IFMT) != linux.S.IFCHR or st.rdev_major != 5 or st.rdev_minor != 2) {
+        fsx.closeFd(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/// A new pty pair: from the instance's own devpts when `holder_pid` > 0
+/// has one (rung full), else the host's /dev/ptmx. The master (daemon
+/// side) and the slave opened through the master (TIOCGPTPEER: no path
+/// lookup).
+fn openPty(rows: u16, cols: u16, holder_pid: i32) !struct { master: i32, slave: i32 } {
+    const own = if (holder_pid > 0) instancePtmx(holder_pid) else -1;
+    const r: usize = if (own >= 0) @intCast(own) else linux.open("/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true }, 0);
     if (linux.errno(r) != .SUCCESS) return error.NoPty;
     const master: i32 = @intCast(r);
     errdefer fsx.closeFd(master);
@@ -407,7 +448,7 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
     var slave: i32 = -1;
     defer fsx.closeFd(slave);
     if (e.kind == .terminal) {
-        const pp = try openPty(e.rows, e.cols);
+        const pp = try openPty(e.rows, e.cols, if (m.rung != null and m.rung.? == .full) holder.pid else 0);
         e.out_fd = pp.master;
         slave = pp.slave;
     } else try openLog(m, inst, e);
@@ -433,6 +474,7 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
     }
     e.pidfd = modules.dupFd(child.pidfd);
     e.pid = child.pid;
+    if (e.cg_fd < 0) e.pidns_ino = modules.pidNsInoOf(child.pid);
     e.stdin_fd = if (child.stdin) |fd| modules.dupFd(fd) else -1;
     isolation.release(child);
     setNonblock(e.out_fd);
@@ -495,8 +537,22 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, instance: []c
         };
         if (!dropped) return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "instance '{s}' already runs {d} processes (the most per instance)", .{ instance, max_procs }) catch "too many processes");
     }
+    // Without an instance cgroup, processes that left their named
+    // process's session (daemonized) count toward the limit too.
+    if (m.groupFor(instance) == null and !m.turns.map.contains(instance)) if (m.procs.get(instance)) |h| if (h.pidns_ino != 0) {
+        var keep: [max_procs]i32 = undefined;
+        var nk: usize = 0;
+        var nlive: usize = 0;
+        for (inst.list.items) |x| if (!x.exited and x.pid > 0) {
+            keep[nk] = x.pid;
+            nk += 1;
+            nlive += 1;
+        };
+        const strays = modules.nsSessionSweep(h.pidns_ino, h.child.pid, 0, keep[0..nk]);
+        if (nlive + strays >= max_procs) return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "instance '{s}' runs {d} named processes and {d} other tasks outside them (no instance cgroup on this host: they count toward the {d}-process limit; stop some)", .{ instance, nlive, strays, max_procs }) catch "too many processes");
+    };
     const e = m.gpa.create(Entry) catch return be.fail(R, protocol.code.internal, "out of memory");
-    e.* = .{ .name = undefined, .kind = if (spec.pty != null) .terminal else .service, .argv = undefined, .env = undefined, .cwd = undefined, .restart = spec.restart, .arena = .init(m.gpa) };
+    e.* = .{ .name = undefined, .kind = if (spec.pty != null) .terminal else .service, .argv = undefined, .env = undefined, .cwd = undefined, .restart = spec.restart, .arena = .init(m.gpa), .serial = newSerial() };
     if (spec.pty) |pt| {
         e.rows = pt.rows;
         e.cols = pt.cols;
@@ -634,23 +690,30 @@ pub const ReadOut = struct {
     done: bool = false,
     exit_code: ?i32 = null,
     signal: ?i32 = null,
+    /// The record read (Entry.serial).
+    serial: u64 = 0,
 };
 
 /// Output of `proc` from absolute offset `since` (at most `max` bytes).
-pub fn read(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize) be.Outcome(ReadOut) {
+/// `serial` != 0: only that record (an attach bound at its start); another
+/// record under the same name (instance destroyed and re-created, process
+/// re-created) answers not_found, so its output never reaches the attach.
+pub fn read(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize, serial: u64) be.Outcome(ReadOut) {
     const e = find(m, instance, proc) orelse return notFound(ReadOut, a, instance, proc);
+    if (serial != 0 and e.serial != serial) return notFound(ReadOut, a, instance, proc);
     pumpEntry(m, e);
     const from = @max(since, e.ring.first());
     const buf = a.alloc(u8, @min(max, @as(usize, @intCast(e.ring.total -| from)))) catch return be.fail(ReadOut, protocol.code.internal, "out of memory");
     const n = e.ring.copyOut(from, buf);
     const next = from + n;
     const drained = e.out_fd < 0 and e.err_fd < 0 and e.log_fd < 0;
-    return .{ .ok = .{ .data = buf[0..n], .next = next, .from = from, .done = e.exited and e.restart_at == 0 and drained and next >= e.ring.total, .exit_code = e.exit_code, .signal = e.signal } };
+    return .{ .ok = .{ .data = buf[0..n], .next = next, .from = from, .done = e.exited and e.restart_at == 0 and drained and next >= e.ring.total, .exit_code = e.exit_code, .signal = e.signal, .serial = e.serial } };
 }
 
-/// Attach bookkeeping (list column `attached`).
-pub fn attachDelta(m: *Modules, instance: []const u8, proc: []const u8, up: bool) void {
+/// Attach bookkeeping (list column `attached`), for record `serial` only.
+pub fn attachDelta(m: *Modules, instance: []const u8, proc: []const u8, serial: u64, up: bool) void {
     const e = find(m, instance, proc) orelse return;
+    if (e.serial != serial) return;
     if (up) e.attached += 1 else e.attached -|= 1;
 }
 
@@ -722,6 +785,10 @@ fn pumpEntry(m: *Modules, e: *Entry) void {
             if (info.code == @intFromEnum(linux.CLD.EXITED)) e.exit_code = st else e.signal = st;
         }
     }
+    // Without a cgroup leaf its descendants are found by session in the
+    // instance's pid namespace and killed with it (a process that left the
+    // session lives until the namespace anchor ends; ADR 0002).
+    if (e.cg_fd < 0 and e.pidns_ino != 0 and e.pid > 0) _ = modules.nsSessionSweep(e.pidns_ino, 0, e.pid, &.{});
     fsx.closeFd(e.pidfd);
     e.pidfd = -1;
     fsx.closeFd(e.stdin_fd);
@@ -878,7 +945,7 @@ fn readoptOne(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const
         fsx.closeFd(pidfd);
         return "out of memory";
     };
-    e.* = .{ .name = undefined, .kind = .service, .argv = undefined, .env = &.{}, .cwd = undefined, .restart = rec.restart, .arena = .init(m.gpa), .adopted = true, .pidfd = pidfd, .pid = rec.pid, .cg_fd = lfd, .started_ms = rec.started_ms, .restarts = rec.restarts };
+    e.* = .{ .name = undefined, .kind = .service, .argv = undefined, .env = &.{}, .cwd = undefined, .restart = rec.restart, .arena = .init(m.gpa), .adopted = true, .pidfd = pidfd, .pid = rec.pid, .cg_fd = lfd, .started_ms = rec.started_ms, .restarts = rec.restarts, .serial = newSerial() };
     const ea = e.arena.allocator();
     const ok = blk: {
         e.name = ea.dupe(u8, name) catch break :blk false;
@@ -981,6 +1048,12 @@ pub fn anchorMain() noreturn {
     const sfd = linux.signalfd(-1, &set, linux.SFD.CLOEXEC);
     if (linux.errno(sfd) != .SUCCESS) linux.exit_group(70);
     for (0..3) |fd| _ = linux.close(@intCast(fd));
+    // Setup done: not dumpable, so a workload process of the same uid can
+    // neither ptrace it nor read its /proc files (the anchor holds the
+    // instance's namespaces). Signals from that uid are not stopped by
+    // this; without a pid namespace the daemon notices the anchor's exit,
+    // stops the instance's processes and says so (light rung, ADR 0002).
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_DUMPABLE), 0, 0, 0, 0);
     var info: [128]u8 align(8) = undefined;
     while (true) {
         const r = linux.read(@intCast(sfd), &info, info.len);

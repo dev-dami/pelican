@@ -52,7 +52,7 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, bin: []const u8) error{Ou
     if (spec.model) |m| try out.appendSlice(a, &.{ "-m", m });
     try out.appendSlice(a, spec.extra_args);
     if (spec.session) |id| try out.append(a, id);
-    try out.appendSlice(a, &.{ "--", root.argPrompt(spec.prompt) });
+    try out.appendSlice(a, &.{ "--", if (spec.prompt_stdin) "-" else root.argPrompt(spec.prompt) });
     return out.toOwnedSlice(a);
 }
 

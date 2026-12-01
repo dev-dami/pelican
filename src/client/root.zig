@@ -24,6 +24,8 @@ pub const Client = struct {
     err_code_len: usize = 0,
     err_msg: [512]u8 = undefined,
     err_msg_len: usize = 0,
+    /// The daemon's raw-body limit from hello (`max_raw`; limits.max_raw_write).
+    max_raw: u64 = protocol.max_raw,
     /// Ids sent and not yet answered.
     pending: std.ArrayList(u64) = .empty,
     /// Lines that arrived for another pending id while waiting on one id;
@@ -93,6 +95,7 @@ pub const Client = struct {
             }
             return error.DaemonError;
         }
+        if (protocol.getU64(r.result orelse .null, "max_raw")) |m| c.max_raw = m;
         return c;
     }
 
@@ -563,7 +566,9 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
         .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
-        .turn => .{ .valued = &.{ "timeout", "session" }, .booleans = &.{ "json", "detach" } },
+        .turn => .{ .valued = &.{ "prompt-file", "timeout", "session" }, .booleans = &.{ "wake", "json", "detach" } },
+        .exec => .{ .valued = &.{"name"}, .booleans = &.{ "detach", "wake" } },
+        .upload_begin => .{ .valued = &.{"resume"} },
         .proc_start => .{ .valued = &.{ "restart", "cwd", "env", "rows", "cols" }, .booleans = &.{"tty"} },
         .proc_list, .session_list => .{ .booleans = &.{"json"} },
         .proc_attach => .{ .valued = &.{"since"} },
@@ -625,10 +630,19 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
         },
         .turn => {
             const p = try parseFor(a, method, args);
-            if (p.pos.items.len != 2 or p.pos.items[1].len == 0) return error.BadArgs;
+            // `--prompt-file F`: `cmd` reads F (client-side key prompt_file).
+            const want: usize = if (p.get("prompt-file") != null) 1 else 2;
+            if (p.pos.items.len != want or p.pos.items[0].len == 0) return error.BadArgs;
             try o.str(a, "instance", p.pos.items[0]);
-            try o.str(a, "prompt", p.pos.items[1]);
+            if (p.get("prompt-file")) |f| {
+                if (f.len == 0) return error.BadArgs;
+                try o.str(a, "prompt_file", f);
+            } else {
+                if (p.pos.items[1].len == 0) return error.BadArgs;
+                try o.str(a, "prompt", p.pos.items[1]);
+            }
             if (p.get("timeout")) |v| try o.int(a, "timeout_s", @max(1, (parseDuration(v) orelse return error.BadArgs) / 1000));
+            if (p.get("wake") != null) try o.boolean(a, "wake", true);
             if (p.get("detach") != null) try o.boolean(a, "detach", true);
             if (p.get("session")) |v| try o.str(a, "session", v);
         },
@@ -704,7 +718,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             try o.str(a, "session", p.pos.items[1]);
         },
         .exec => {
-            const p = try parseArgs(a, args, &.{}, &.{});
+            const p = try parseFor(a, method, args);
             if (p.has_dashdash) {
                 if (p.pos.items.len != 1 or p.rest.len == 0) return error.BadArgs;
                 try o.str(a, "name", p.pos.items[0]);
@@ -713,6 +727,26 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
                 if (p.pos.items.len < 2) return error.BadArgs;
                 try o.str(a, "name", p.pos.items[0]);
                 try o.put(a, "argv", try strArray(a, p.pos.items[1..]));
+            }
+            // dx-limits: durable processes and auto-wake.
+            if (p.get("detach") != null) try o.boolean(a, "detach", true);
+            if (p.get("name")) |v| try o.str(a, "proc", v);
+            if (p.get("wake") != null) try o.boolean(a, "wake", true);
+        },
+        // upload <inst> <local> <path> [--resume U]: `cmd` opens <local>
+        // (client-side key local_file) and drives upload.raw/commit.
+        .upload_begin => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 3) return error.BadArgs;
+            for (p.pos.items) |x| if (x.len == 0) return error.BadArgs;
+            try o.str(a, "local_file", p.pos.items[1]);
+            if (p.get("resume")) |u| {
+                if (u.len == 0) return error.BadArgs;
+                try o.str(a, "resume", u);
+            } else {
+                try o.str(a, "purpose", "file");
+                try o.str(a, "instance", p.pos.items[0]);
+                try o.str(a, "path", p.pos.items[2]);
             }
         },
         .read => {
@@ -820,6 +854,8 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (args.len != 0) return error.BadArgs;
             return null;
         },
+        // Protocol-only steps of an upload (driven by `pelican upload`).
+        .upload_data, .upload_raw, .upload_commit, .upload_abort => return error.NotImplemented,
     }
     return o.value();
 }
@@ -836,6 +872,7 @@ pub fn cliName(method: protocol.Method) []const u8 {
         .session_open => "session open",
         .session_list => "session ls",
         .session_close => "session close",
+        .upload_begin => "upload",
         else => method.wireName(),
     };
 }
@@ -1203,6 +1240,134 @@ fn untilEnded(ctx: *Ctx, client: *Client, a: std.mem.Allocator, id: u64, sc: *St
     return if (ok) 0 else 1;
 }
 
+/// `turn --prompt-file`: inline up to the v0.2 prompt limit (one argv
+/// element, protocol default `limits.max_prompt`), by upload past it.
+const inline_prompt_max: usize = 124 * 1024;
+/// Largest prompt file read (the daemon's ceiling is limits.max_prompt_upload).
+const max_prompt_file: usize = 64 << 20;
+
+fn noopHandler(_: ?*anyopaque, _: protocol.Message) void {}
+
+const UploadSrc = union(enum) { fd: i32, mem: []const u8 };
+
+/// Sends bytes [from, size) of `src` to upload `id` as `upload.raw`
+/// chunks. False (the reason printed) when the daemon or the file fails.
+fn sendUpload(ctx: *Ctx, client: *Client, cmd_name: []const u8, id: []const u8, src: UploadSrc, from: u64, size: u64) !bool {
+    const pa = std.heap.page_allocator;
+    const chunk: usize = @intCast(std.math.clamp(client.max_raw, 4096, 4 << 20));
+    const buf: []u8 = if (src == .fd) try pa.alloc(u8, chunk) else &.{};
+    defer if (src == .fd) pa.free(buf);
+    var scratch = std.heap.ArenaAllocator.init(pa);
+    defer scratch.deinit();
+    var off = from;
+    while (off < size) {
+        _ = scratch.reset(.retain_capacity);
+        const sa = scratch.allocator();
+        const n: usize = @intCast(@min(size - off, chunk));
+        const bytes: []const u8 = switch (src) {
+            .mem => |m| m[@intCast(off)..][0..n],
+            .fd => |fd| blk: {
+                var got: usize = 0;
+                while (got < n) {
+                    const r = linux.pread(fd, buf[got..n].ptr, n - got, @intCast(off + got));
+                    switch (linux.errno(r)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        else => |e| {
+                            try ctx.err.print("pelican {s}: reading the local file at byte {d}: {s}\n", .{ cmd_name, off + got, @tagName(e) });
+                            return false;
+                        },
+                    }
+                    if (r == 0) {
+                        try ctx.err.print("pelican {s}: the local file shrank to {d} bytes while uploading\n", .{ cmd_name, off + got });
+                        return false;
+                    }
+                    got += r;
+                }
+                break :blk buf[0..n];
+            },
+        };
+        var p = protocol.Obj.init(sa);
+        try p.str(sa, "upload", id);
+        try p.int(sa, "offset", off);
+        try p.int(sa, "raw_len", n);
+        const rid = try client.send(sa, .upload_raw, p.value());
+        try client.sendBytes(bytes);
+        const resp = try client.wait(sa, rid, null, noopHandler);
+        if (resp.@"error") |e| {
+            try ctx.err.print("pelican {s}: {s} ({s})\n", .{ cmd_name, try humanizeBytes(sa, e.message), e.code });
+            return false;
+        }
+        off += n;
+    }
+    return true;
+}
+
+/// `pelican upload`: begin (or resume), stream the rest, commit.
+fn runUpload(ctx: *Ctx, client: *Client, a: std.mem.Allocator, params: std.json.Value, fd: i32, size: u64) !u8 {
+    const resp = try client.call(a, .upload_begin, params);
+    if (resp.@"error") |e| {
+        try ctx.err.print("pelican upload: {s} ({s})\n", .{ try humanizeBytes(a, e.message), e.code });
+        return if (std.mem.eql(u8, e.code, protocol.code.unknown_method)) 2 else 1;
+    }
+    const r = resp.result orelse std.json.Value.null;
+    const id = protocol.getStr(r, "upload") orelse {
+        try ctx.err.print("pelican upload: the daemon sent no upload id\n", .{});
+        return 1;
+    };
+    const from = protocol.getU64(r, "offset") orelse 0;
+    const want = protocol.getU64(r, "size") orelse size;
+    if (want != size) {
+        try ctx.err.print("pelican upload: upload {s} is {d} bytes but the local file has {d}: not the same file\n", .{ id, want, size });
+        return 1;
+    }
+    if (protocol.getStr(params, "resume") != null)
+        try ctx.err.print("pelican upload: resuming {s} at byte {d} of {d}\n", .{ id, from, size })
+    else
+        try ctx.err.print("pelican upload: upload {s} started ({d} bytes); if it is cut off, rerun with --resume {s}\n", .{ id, size, id });
+    try ctx.err.flush();
+    if (!try sendUpload(ctx, client, "upload", id, .{ .fd = fd }, from, size)) return 1;
+    var p = protocol.Obj.init(a);
+    try p.str(a, "upload", id);
+    const cr = try client.call(a, .upload_commit, p.value());
+    if (cr.@"error") |e| {
+        try ctx.err.print("pelican upload: commit: {s} ({s})\n", .{ try humanizeBytes(a, e.message), e.code });
+        return 1;
+    }
+    const res = cr.result orelse std.json.Value.null;
+    try ctx.err.print("pelican upload: {d} bytes to {s}:{s}\n", .{ protocol.getU64(res, "size") orelse size, protocol.getStr(res, "instance") orelse "?", protocol.getStr(res, "path") orelse "?" });
+    return 0;
+}
+
+/// `turn --prompt-file` past the inline limit: a prompt upload; its id, or
+/// null with the reason printed.
+fn uploadPrompt(ctx: *Ctx, client: *Client, a: std.mem.Allocator, data: []const u8) !?[]const u8 {
+    var p = protocol.Obj.init(a);
+    try p.str(a, "purpose", "prompt");
+    try p.int(a, "size", data.len);
+    const resp = try client.call(a, .upload_begin, p.value());
+    if (resp.@"error") |e| {
+        if (std.mem.eql(u8, e.code, protocol.code.unknown_method))
+            try ctx.err.print("pelican turn: the prompt is {d} bytes and this daemon takes at most {d} inline (no prompt uploads: it predates v0.3)\n", .{ data.len, inline_prompt_max })
+        else
+            try ctx.err.print("pelican turn: prompt upload: {s} ({s})\n", .{ try humanizeBytes(a, e.message), e.code });
+        return null;
+    }
+    const id = protocol.getStr(resp.result orelse std.json.Value.null, "upload") orelse {
+        try ctx.err.print("pelican turn: the daemon sent no upload id\n", .{});
+        return null;
+    };
+    if (!try sendUpload(ctx, client, "turn", id, .{ .mem = data }, 0, data.len)) return null;
+    var c = protocol.Obj.init(a);
+    try c.str(a, "upload", id);
+    const cr = try client.call(a, .upload_commit, c.value());
+    if (cr.@"error") |e| {
+        try ctx.err.print("pelican turn: prompt upload: {s} ({s})\n", .{ try humanizeBytes(a, e.message), e.code });
+        return null;
+    }
+    return id;
+}
+
 fn readAllFd(a: std.mem.Allocator, fd: i32, limit: usize) ![]u8 {
     var list: std.ArrayList(u8) = .empty;
     while (true) {
@@ -1484,6 +1649,45 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         try params.?.object.put(a, "raw_len", .{ .integer = @intCast(raw.?.len) });
     }
 
+    // dx-limits: `upload` streams a local file; `turn --prompt-file` reads
+    // its prompt here and sends one over the inline limit by upload.
+    var up_fd: i32 = -1;
+    defer if (up_fd >= 0) {
+        _ = linux.close(up_fd);
+    };
+    var up_size: u64 = 0;
+    if (method == .upload_begin) {
+        const path = protocol.getStr(params, "local_file").?;
+        _ = params.?.object.orderedRemove("local_file");
+        const z = try a.dupeZ(u8, path);
+        const r = linux.open(z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(r) != .SUCCESS) {
+            try ctx.err.print("pelican upload: cannot open {s}: {s}\n", .{ path, @tagName(linux.errno(r)) });
+            return 1;
+        }
+        up_fd = @intCast(r);
+        const end = linux.lseek(up_fd, 0, linux.SEEK.END);
+        if (linux.errno(end) != .SUCCESS) {
+            try ctx.err.print("pelican upload: {s} is not a regular file ({s}); upload needs a file it can read by offset\n", .{ path, @tagName(linux.errno(end)) });
+            return 1;
+        }
+        up_size = end;
+        if (protocol.getStr(params, "resume") == null) try params.?.object.put(a, "size", .{ .integer = @intCast(up_size) });
+    }
+    var prompt_upload: ?[]const u8 = null;
+    if (method == .turn) if (protocol.getStr(params, "prompt_file")) |pf| {
+        _ = params.?.object.orderedRemove("prompt_file");
+        const data = readLocalFile(a, pf, max_prompt_file) catch |e| {
+            try ctx.err.print("pelican turn: cannot read {s}: {s}\n", .{ pf, if (e == error.TooLarge) "too large (over 64 MiB)" else @errorName(e) });
+            return 1;
+        };
+        if (data.len == 0) {
+            try ctx.err.print("pelican turn: {s} is empty; a prompt needs at least 1 byte\n", .{pf});
+            return 1;
+        }
+        if (data.len <= inline_prompt_max) try params.?.object.put(a, "prompt", .{ .string = data }) else prompt_upload = data;
+    };
+
     const socks = try socketCandidates(a, ctx.env);
     var client: Client = undefined;
     var connected = false;
@@ -1529,6 +1733,11 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         return 1;
     }
     defer client.close();
+    if (method == .upload_begin) return runUpload(ctx, &client, a, params.?, up_fd, up_size);
+    if (prompt_upload) |data| {
+        const id = (try uploadPrompt(ctx, &client, a, data)) orelse return 1;
+        try params.?.object.put(a, "prompt_upload", .{ .string = id });
+    }
 
     var sc: StreamCtx = .{ .out = ctx.out, .err = ctx.err, .json = json_out, .turn = method == .turn, .until = until, .fd = client.fd };
     const resp_or = if (method == .write) blk: {
@@ -1632,7 +1841,28 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 try writeJson(ctx.out, rp.*);
             } else try writeInstance(ctx.out, row, wallMs());
         } else if (json_out) try writeJson(ctx.out, r) else try writeStatus(ctx.out, r),
+        .proc_attach => {
+            if (sc.mid_line) try ctx.out.writeByte('\n');
+            if (protocol.getStr(r, "ended")) |why| {
+                try ctx.err.print("pelican attach: instance {s} was {s}; the attach ended\n", .{ protocol.getStr(params, "instance") orelse "?", why });
+                return 1;
+            }
+            if (protocol.getBool(r, "detached") orelse false) {
+                try ctx.err.print("pelican attach: another client took the process over (at output byte {d})\n", .{protocol.getU64(r, "offset") orelse 0});
+                return 0;
+            }
+            _ = try writeKilled(ctx.err, protocol.getStr(params, "instance") orelse "?", protocol.getStr(r, "reason"), protocol.getU64(r, "signal"), protocol.getU64(r, "memory_max"));
+            if (protocol.getField(r, "exit_code")) |c| if (c == .integer) return @intCast(std.math.clamp(c.integer, 0, 255));
+            return if (protocol.getU64(r, "signal") != null) 1 else 0;
+        },
         .exec => {
+            // exec --detach: running on as a durable process; print its name.
+            if (protocol.getField(r, "exit_code") == null) if (protocol.getStr(r, "proc")) |pn| {
+                const inst = protocol.getStr(params, "name") orelse "?";
+                try ctx.out.print("{s}\n", .{pn});
+                try ctx.err.print("pelican exec: running as durable process '{s}' on {s}; follow it with: pelican attach {s} {s}\n", .{ pn, inst, inst, pn });
+                return 0;
+            };
             const code = protocol.getField(r, "exit_code");
             const reason = protocol.getStr(r, "reason");
             const oom = reason != null and std.mem.eql(u8, reason.?, "oom");
@@ -1758,11 +1988,6 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 const ex = if (protocol.getU64(row, "exit_code")) |x| std.fmt.bufPrint(&eb, "{d}", .{x}) catch "?" else if (protocol.getU64(row, "signal")) |x| std.fmt.bufPrint(&eb, "sig{d}", .{x}) catch "?" else "-";
                 try ctx.out.print("{s:<20} {s:<9} {s:<10} {s:>8} {s:>6}\n", .{ protocol.getStr(row, "name") orelse "?", protocol.getStr(row, "kind") orelse "?", protocol.getStr(row, "state") orelse "?", pid, ex });
             }
-        },
-        .proc_attach => {
-            if (sc.mid_line) try ctx.out.writeByte('\n');
-            if (protocol.getField(r, "exit_code")) |c| if (c == .integer) return @intCast(std.math.clamp(c.integer, 0, 255));
-            return 0;
         },
         .proc_input => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
         .proc_signal, .session_close => {},
@@ -2165,11 +2390,43 @@ fn usageFlags(a: std.mem.Allocator, usage: []const u8) ![]UsageFlag {
     return out.items;
 }
 
+test "dx-limits CLI: upload, attach, exec --detach/--name/--wake, turn --prompt-file/--wake" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const u = (try paramsFromArgs(a, .upload_begin, &.{ "p1", "./big.bin", "data/big.bin" })).?;
+    try testing.expectEqualStrings("file", protocol.getStr(u, "purpose").?);
+    try testing.expectEqualStrings("p1", protocol.getStr(u, "instance").?);
+    try testing.expectEqualStrings("data/big.bin", protocol.getStr(u, "path").?);
+    try testing.expectEqualStrings("./big.bin", protocol.getStr(u, "local_file").?);
+    const ur = (try paramsFromArgs(a, .upload_begin, &.{ "p1", "./big.bin", "data/big.bin", "--resume", "u3" })).?;
+    try testing.expectEqualStrings("u3", protocol.getStr(ur, "resume").?);
+    try testing.expect(protocol.getStr(ur, "purpose") == null);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .upload_begin, &.{ "p1", "./big.bin" }));
+    const at = (try paramsFromArgs(a, .proc_attach, &.{ "p1", "job", "--since", "7" })).?;
+    try testing.expectEqualStrings("job", protocol.getStr(at, "proc").?);
+    try testing.expectEqual(@as(u64, 7), protocol.getU64(at, "since").?);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .proc_attach, &.{ "p1", "job", "--since", "x" }));
+    const e = (try paramsFromArgs(a, .exec, &.{ "p1", "--detach", "--name", "build", "--wake", "--", "make", "--all" })).?;
+    try testing.expect(protocol.getBool(e, "detach").?);
+    try testing.expect(protocol.getBool(e, "wake").?);
+    try testing.expectEqualStrings("build", protocol.getStr(e, "proc").?);
+    try testing.expectEqual(@as(usize, 2), protocol.getField(e, "argv").?.array.items.len);
+    const e2 = (try paramsFromArgs(a, .exec, &.{ "p1", "--", "ls", "--detach" })).?;
+    try testing.expect(protocol.getBool(e2, "detach") == null); // after `--`: the command's own
+    const t1 = (try paramsFromArgs(a, .turn, &.{ "c1", "--prompt-file", "p.txt", "--wake" })).?;
+    try testing.expectEqualStrings("p.txt", protocol.getStr(t1, "prompt_file").?);
+    try testing.expect(protocol.getStr(t1, "prompt") == null);
+    try testing.expect(protocol.getBool(t1, "wake").?);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .turn, &.{ "c1", "hi", "--prompt-file", "p.txt" }));
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .turn, &.{"c1"}));
+}
+
 test "every help usage line names exactly the flags the parser takes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const methods = [_]protocol.Method{ .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .restore, .fork, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
+    const methods = [_]protocol.Method{ .upload_begin, .proc_attach, .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .restore, .fork, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
     for (methods) |m| {
         const usage = usageFor(m);
         const spec = flagSpec(m);

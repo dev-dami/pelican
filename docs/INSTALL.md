@@ -217,7 +217,7 @@ into each instance (no copy). Install the CLIs on the host, then:
 claude = ""        # "" = found in the daemon's PATH; symlinks are resolved
 codex = ""         # the native binary; an npm wrapper (codex.js) is resolved
 turn_timeout = "10m"
-# max_tokens_per_day = 0    # per instance, input + output tokens per UTC day (0 = no budget)
+# max_tokens_per_day = 0    # per instance (all its sessions together), input + output tokens per UTC day (0 = no budget)
 
 [agents.creds]
 claude_api_key_file = "/etc/pelican/claude.key"
@@ -615,10 +615,64 @@ costs no process. On the full rung the anchor binary is bound read-only into
 the instance, so every directory on the daemon binary's path must be
 root-owned and not group/other-writable (true for /usr/local/bin).
 
+The daily token budget (`agents.max_tokens_per_day`) counts every session
+of the instance together (`instances/<n>/usage.json`); opening a new session
+or closing one does not reset or reduce the day's total. Each session's own
+counts are shown for information.
+
+Named processes are contained by their cgroup leaf. On a host without an
+instance cgroup (rootless without delegation) the instance has its own pid
+namespace instead: when a named process exits, the rest of its session is
+killed with it, and tasks that left their session (daemonized) count toward
+the 32-process limit until the namespace anchor ends. The anchor is not
+dumpable (no same-uid ptrace or /proc reads); without a pid namespace a
+process of the workload uid could still signal it: the daemon then stops the
+instance's processes and logs it, and the next `proc start` or turn starts
+a fresh anchor. Terminals on the full rung get the instance's own devpts, so
+`tty` prints `/dev/pts/N`; TIOCSTI and TIOCLINUX (typing into a terminal)
+fail with EPERM in every sandbox.
+
 `pelican term helper` opens an interactive shell in the instance (a pty;
 Ctrl-] detaches). Services survive a daemon crash or upgrade restart: they
 are re-adopted and listed (`pelican proc ls`), their output replayed; a
 clean `pelican daemon stop` hibernates instances as before.
+
+### Protocol limits (`[limits]`)
+
+Every protocol limit that was a constant in v0.2 is a key under `[limits]`
+whose default is the v0.2 value. They are **ceilings**: a client asks per
+connection (`hello.limits`, docs/PROTOCOL.md) and gets `min(asked, ceiling)`;
+a client that asks nothing gets v0.2 behaviour.
+
+```toml
+[limits]
+max_execs_per_connection = 64   # let clients ask for up to 64 running execs/turns per connection (default ask stays 16)
+max_upload = "16GiB"            # one streamed upload (upload.begin)
+max_turn_timeout = "12h"        # ceiling for `pelican turn --timeout`
+on_disconnect = "detach"        # a dropped client's execs keep running (re-attach with proc.attach)
+auto_wake = true                # a turn or exec on a hibernated instance resumes it first
+```
+
+- Prompts over `max_prompt` (124 KiB, one argv element) go by upload
+  (`pelican turn <name> --prompt-file F` does it; on the wire
+  `upload.begin {purpose: "prompt"}` then `turn {prompt_upload}`), up to
+  `max_prompt_upload` (8 MiB). claude and codex get such a prompt on stdin;
+  an `[agents.<name>]` adapter needs `prompt = "stdin"` or `"file"` (argv
+  takes at most 124 KiB).
+- Files of any size up to `max_upload` stream into the workspace in chunks
+  (`pelican upload <name> <local-file> <path>`), checked against the
+  instance's storage limit as they arrive, and resume by offset after a
+  dropped connection for `upload_resume` (10 min): `pelican upload ...
+  --resume <id>` (the id is printed when the upload starts).
+- `pelican exec <name> --detach [--name P] -- cmd` starts a durable process
+  that survives its client; `pelican attach <name> P [--since N]` replays its
+  last `proc_ring` bytes of output and follows it to its exit code. At
+  most `max_durable_procs` per instance; not kept across a daemon restart.
+- `--wake` on `pelican turn` / `pelican exec` resumes a hibernated instance
+  first (what `auto_wake = true` does for every request).
+- `turn_timeout` is the default turn timeout; `agents.turn_timeout` stays an
+  alias (used while `limits.turn_timeout` is left at "10m").
+- `pelican status --json` shows the ceilings under `limits`.
 
 ### Monitoring: `pelican top` and metrics
 
@@ -764,6 +818,7 @@ file the daemon reads and exits 1.
 | `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
 | `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` network/privileged/egress_allow/egress_max_connections, `host.network_bandwidth` | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
 | `[actions]`, `[hibernation]` | at once |
+| `[limits]` | the next request (read per request); requests in flight keep what they started with |
 | `[governor]` park_after, reclaim_after, prefetch, no_park | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
 | `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
 
@@ -1346,6 +1401,20 @@ In the `full` and `light` rungs seccomp lets an instance create only inet,
 inet6 and netlink sockets; unix, vsock and other families fail with EPERM,
 because vsock reaches the host from any net namespace. `limits_only` has no
 seccomp and no network policy: instances there use the host network freely.
+
+Nested user namespaces. Pelican does not block `unshare(CLONE_NEWUSER)`
+inside an instance: seccomp has no rule against it, because agents'
+own sandboxes (bubblewrap in Claude Code and Codex) need it. In the `full`
+rung the instance's namespace caps how many it may create at 64
+(`/proc/sys/user/max_user_namespaces`, written before the capabilities
+are dropped, so the program cannot raise it), and each instance is owned
+by its own uid, so one instance cannot use up another's budget. Nested
+namespaces only hold capabilities over themselves, so they add no access
+to the host. In the `light` rung the instance's namespace is unmapped and
+the kernel (or Ubuntu's AppArmor restriction) decides: where it refuses
+user namespaces for unprivileged processes, bubblewrap fails inside the
+instance and the agent's own sandbox must be switched off (the instance's
+Landlock and seccomp still apply).
 
 Instance processes in `full` and `light` start with umask `022`, whatever
 the daemon's own umask (the unit sets `UMask=0027`).

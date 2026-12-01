@@ -4,7 +4,8 @@
 //! what the CLI prints. It spawns nothing and stores nothing; credentials are
 //! passed in per call and only copied into the returned slices. The daemon
 //! (card a2-turn) spawns the process with cwd = the workspace, stdin = /dev/null
-//! (codex otherwise waits to read stdin), the returned env plus PATH, and feeds
+//! (codex otherwise waits to read stdin) or the prompt file when
+//! `TurnSpec.prompt_stdin` is set, the returned env plus PATH, and feeds
 //! stdout to a `Parser`.
 //!
 //! Ownership: every builder takes an allocator `a` and returns slices that are
@@ -76,6 +77,11 @@ pub const TurnSpec = struct {
     /// (it can change permissions). Flags that disable session persistence
     /// (`--ephemeral`, `--no-session-persistence`) break resume: InvalidSpec.
     extra_args: []const []const u8 = &.{},
+    /// dx-limits: the prompt is on the CLI's stdin, not argv (a prompt over
+    /// the 124 KiB argv limit). Claude: no prompt argument (`claude -p`
+    /// reads stdin); codex: `-- -` (`codex exec -` reads stdin; verified on
+    /// 0.171.0). The daemon gives the prompt file as stdin.
+    prompt_stdin: bool = false,
     /// d5-mcp: MCP servers (config + instance, merged). Claude: a
     /// `--mcp-config` file in its config dir and `mcp__<name>` added to the
     /// allowlist. Codex: `[mcp_servers.<name>]` in config.toml. stdio

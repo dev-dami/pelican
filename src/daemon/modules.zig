@@ -149,6 +149,9 @@ const Proc = struct {
     /// dx-env: the namespace anchor (`pelican-init`) of an instance without
     /// a program; it exits once nothing else runs (anchorSweep), silently.
     anchor: bool = false,
+    /// Identity of its net namespace at launch (read while its pidfd pinned
+    /// the pid): a joined turn's gateway listens only in that namespace.
+    net_id: ?egress.proxy.NsId = null,
 
     /// Stop the proxy (joins its threads, closes its fds) and free the
     /// launch arena. The Child is released by the caller.
@@ -1022,6 +1025,11 @@ pub const Modules = struct {
     }
 
     /// `egressListen` for any port (the a2-creds gateway uses 3129).
+    /// The launch-time net namespace identity of `name`'s holder.
+    pub fn holderNetId(self: *Modules, name: []const u8) ?egress.proxy.NsId {
+        return (self.procs.get(name) orelse return null).net_id;
+    }
+
     pub fn listenInChildNs(self: *Modules, name: []const u8, pid: linux.pid_t, expect: ?egress.proxy.NsId, port: u16) !i32 {
         const prc = linux.pidfd_open(pid, 0);
         if (linux.errno(prc) != .SUCCESS) {
@@ -1110,13 +1118,14 @@ pub const Modules = struct {
         const host = egress.proxy.NsId.ofPath("/proc/self/ns/net") orelse return error.NetnsUnverifiable;
         const pids = try self.allProcs(g);
         defer self.gpa.free(pids.buf);
+        const set = cgroup.memberSet(pids.list);
         var want: ?egress.proxy.NsId = null;
         // The netns fd of the first pinned member in it: the proxy binds
         // through this very fd, never through a pid again.
         var kept: i32 = -1;
         defer if (kept >= 0) fsx.closeFd(kept);
         for (pids.list) |pid| {
-            const m = pinMember(pid, g);
+            const m = pinMember(pid, g, set);
             const fd = switch (m) {
                 .gone => continue, // exited (or reaped) meanwhile: next member
                 .err => return error.NetnsUnverifiable,
@@ -1303,7 +1312,7 @@ pub const Modules = struct {
         const sbuf = try self.gpa.alloc(u8, 16384);
         defer self.gpa.free(sbuf);
         var bad: linux.pid_t = 0;
-        switch (verifyMembers(pids, g, want, sbuf, &bad)) {
+        switch (verifyMembers(pids, g, cgroup.memberSet(got.list), want, sbuf, &bad)) {
             .ok => {},
             .mismatch => {
                 self.say("restart: {s}: pid {d} does not run as host uid {d} gid {d} without groups", .{ id, bad, want.uid, want.gid });
@@ -1748,7 +1757,7 @@ pub const Modules = struct {
             r.agent_requests = am.usage_requests;
             r.agent_input_tokens = am.usage_input_tokens;
             r.agent_output_tokens = am.usage_output_tokens;
-            r.agent_day_tokens = turn_mod.dayTokens(am, turn_mod.utcDay());
+            r.agent_day_tokens = session_mod.instDayTokens(self, a, r.name, turn_mod.utcDay());
             r.agent_max_tokens_per_day = self.cfg.agents.max_tokens_per_day;
             const ag = self.cfg.agents;
             if (std.mem.eql(u8, am.kind, "codex") and ag.@"creds.codex_auth_json_file".len > 0 and ag.@"creds.openai_api_key_file".len == 0) {
@@ -2394,7 +2403,6 @@ pub const Modules = struct {
             self.setLaunchDiag("{s}", .{msg});
             return error.StorageExceeded;
         }
-        self.clearOom(name); // a fresh generation
         const meta = try self.st.get(name);
         const ls = self.specs.get(name) orelse return error.NoCommand;
         if (ls.argv.len == 0) return error.NoCommand;
@@ -2458,8 +2466,11 @@ pub const Modules = struct {
             break :blk try self.egressServe(name, fd);
         } else null;
         errdefer if (px) |e| e.stop();
-        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name) });
+        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name), .net_id = launchNetId(child) });
         if (self.failed.fetchRemove(name)) |_| {}
+        // The launch succeeded: the previous OOM end no longer describes
+        // this generation (a failed launch keeps it).
+        self.clearOom(name);
         if (meta.state == .created or meta.state == .evicted) {
             _ = self.st.resumeInstance(a, name) catch |e| self.say("store: resume {s}: {s}", .{ name, @errorName(e) });
         } else if (meta.state != .active) {
@@ -2844,7 +2855,7 @@ pub const Modules = struct {
             break :blk try self.egressServe(name, fd);
         } else null;
         errdefer if (px) |e| e.stop();
-        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name), .anchor = true });
+        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name), .anchor = true, .net_id = launchNetId(child) });
         self.anchor_idle_since.put(self.gpa, try ia.dupe(u8, name), 0) catch {};
         self.say("instance {s}: namespace anchor started (pid {d})", .{ name, child.pid });
     }
@@ -2945,6 +2956,8 @@ pub const Modules = struct {
         v.session_open = sessionOpenVt;
         v.session_list = sessionListVt;
         v.session_close = sessionCloseVt;
+        v.limits = limitsVt;
+        v.upload_fs = uploadFsVt;
         v.snapshot = snapshotVt;
         break :blk v;
     };
@@ -2992,15 +3005,15 @@ pub const Modules = struct {
         return proc_mod.input(me(p), a, instance_name, proc_name, data, eof);
     }
 
-    fn procReadVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, since: u64, max: usize) be.Outcome(be.ProcChunk) {
-        return switch (proc_mod.read(me(p), a, instance_name, proc_name, since, max)) {
+    fn procReadVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, since: u64, max: usize, serial: u64) be.Outcome(be.ProcChunk) {
+        return switch (proc_mod.read(me(p), a, instance_name, proc_name, since, max, serial)) {
             .fail => |f| .{ .fail = f },
-            .ok => |r| .{ .ok = .{ .data = r.data, .next = r.next, .from = r.from, .done = r.done, .exit_code = r.exit_code, .signal = r.signal } },
+            .ok => |r| .{ .ok = .{ .data = r.data, .next = r.next, .from = r.from, .done = r.done, .exit_code = r.exit_code, .signal = r.signal, .serial = r.serial } },
         };
     }
 
-    fn procAttachedVt(p: *anyopaque, instance_name: []const u8, proc_name: []const u8, up: bool) void {
-        proc_mod.attachDelta(me(p), instance_name, proc_name, up);
+    fn procAttachedVt(p: *anyopaque, instance_name: []const u8, proc_name: []const u8, serial: u64, up: bool) void {
+        proc_mod.attachDelta(me(p), instance_name, proc_name, serial, up);
     }
 
     fn sessionOpenVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, spec: be.SessionOpen) be.Outcome(void) {
@@ -3045,6 +3058,26 @@ pub const Modules = struct {
             return be.fail(V, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no session '{s}'", .{ instance_name, sn }) catch "no such session");
         self.say("instance {s}: session {s} closed", .{ instance_name, sn });
         return .{ .ok = {} };
+    }
+
+    fn limitsVt(p: *anyopaque) be.LiveLimits {
+        const self = me(p);
+        return .{ .l = self.cfg.limits, .turn_timeout_ms = config.effectiveTurnTimeoutMs(&self.cfg) };
+    }
+
+    /// dx-limits: commit (rename into place) or remove a streamed upload's
+    /// temp file in the workspace; storage is rescanned on a later tick.
+    fn uploadFsVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.UploadFsOp, tmp: []const u8, final: []const u8) be.Outcome(u64) {
+        const self = me(p);
+        _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "upload", e);
+        const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(u64, a, "instance", "upload", e);
+        defer fsx.closeFd(ws);
+        const r: be.Outcome(u64) = switch (op) {
+            .commit => if (fsx.renameIn(ws, tmp, final)) |n| .{ .ok = n } else |e| fsx.failFor(u64, a, "upload commit", final, e),
+            .remove => if (fsx.unlinkIn(ws, tmp)) .{ .ok = 0 } else |e| fsx.failFor(u64, a, "upload abort", tmp, e),
+        };
+        if (self.stor.entry(name)) |i| i.dirty = true else |_| {}
+        return r;
     }
 
     fn snapshotVt(p: *anyopaque, a: std.mem.Allocator, req: be.SnapshotRequest) be.Outcome(std.json.Value) {
@@ -3809,13 +3842,15 @@ pub const Modules = struct {
         self.last_oom.put(self.gpa, ia.dupe(u8, name) catch return, e) catch return;
         var b: [96]u8 = undefined;
         const txt = std.fmt.bufPrint(&b, "{d} {d} {d}\n", .{ e.signal, e.memory_max, e.at_ms }) catch return;
-        _ = turn_mod.writeMarker(self, name, oom_end_file, txt, false);
+        if (!turn_mod.writeMarker(self, name, oom_end_file, txt, false))
+            self.say("instance {s}: cannot save its OOM end marker ({s}); a restarted daemon will not report it", .{ name, oom_end_file });
     }
 
     /// A fresh start (or destroy): the OOM end no longer describes it.
     fn clearOom(self: *Modules, name: []const u8) void {
         _ = self.last_oom.remove(name);
-        _ = turn_mod.setMarker(self, name, oom_end_file, false);
+        if (!turn_mod.setMarker(self, name, oom_end_file, false))
+            self.say("instance {s}: cannot remove its old OOM end marker ({s}); a restarted daemon may report a stale OOM end", .{ name, oom_end_file });
     }
 
     /// Restart: the OOM ends saved by an earlier run.
@@ -5011,6 +5046,13 @@ pub const Modules = struct {
             if (kv.value.anchor) {
                 // The anchor went (its last process ended, or it was
                 // stopped): nothing to report, the instance stays idle.
+                // Killed with processes still running (on a deployment
+                // without a pid namespace a process of the workload uid
+                // can signal it): their namespaces are gone, so they are
+                // stopped and that is reported; the next proc start or
+                // turn starts a fresh anchor.
+                const live = proc_mod.liveCount(self, x.name);
+                if (live > 0) self.say("instance {s}: its namespace anchor ended ({s} {d}) while {d} process(es) ran; they were stopped (start them again with pelican proc start)", .{ x.name, if (x.exited) "exit" else "signal", x.code, live });
                 proc_mod.stopInstance(self, x.name);
                 if (self.groupFor(x.name)) |g| cgroup.killAll(g.*) catch {};
                 isolation.release(kv.value.child);
@@ -5401,7 +5443,7 @@ const Pinned = union(enum) { netns: i32, gone, err };
 /// (cgroup.pidInSubtree on the pidfd: no reuse can slip in after the pin),
 /// open its ns/net, and confirm the process is still alive, so the fd is
 /// the namespace of a real member. Exited, reaped or moved away: gone.
-fn pinMember(pid: linux.pid_t, g: cgroup.Group) Pinned {
+fn pinMember(pid: linux.pid_t, g: cgroup.Group, set: ?cgroup.MemberSet) Pinned {
     const prc = linux.pidfd_open(pid, 0);
     switch (linux.errno(prc)) {
         .SUCCESS => {},
@@ -5410,7 +5452,7 @@ fn pinMember(pid: linux.pid_t, g: cgroup.Group) Pinned {
     }
     const pidfd: i32 = @intCast(prc);
     defer fsx.closeFd(pidfd);
-    const inside = cgroup.pidInSubtree(.{ .pidfd = pidfd }, g) catch |e| return if (e == error.NotFound) .gone else .err;
+    const inside = cgroup.pidInSubtreeWith(.{ .pidfd = pidfd }, g, set) catch |e| return if (e == error.NotFound) .gone else .err;
     if (!inside) return .gone;
     var pb: [64]u8 = undefined;
     const np = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{pid}) catch unreachable;
@@ -5450,9 +5492,9 @@ pub const MemberCheck = enum { ok, mismatch, unreadable };
 /// pidfd, its status read, and the read kept only if the pinned process
 /// is still alive (so /proc/<pid> was that very process). A pid that is
 /// gone, or now belongs to a process outside `g`, is skipped.
-fn verifyMembers(pids: []const linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8, bad: *linux.pid_t) MemberCheck {
+fn verifyMembers(pids: []const linux.pid_t, g: cgroup.Group, set: ?cgroup.MemberSet, want: HostIds, sbuf: []u8, bad: *linux.pid_t) MemberCheck {
     for (pids) |pid| {
-        switch (checkMember(pid, g, want, sbuf)) {
+        switch (checkMember(pid, g, set, want, sbuf)) {
             .gone, .ok => continue,
             .mismatch => {
                 bad.* = pid;
@@ -5467,7 +5509,7 @@ fn verifyMembers(pids: []const linux.pid_t, g: cgroup.Group, want: HostIds, sbuf
     return .ok;
 }
 
-fn checkMember(pid: linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8) enum { ok, gone, mismatch, unreadable } {
+fn checkMember(pid: linux.pid_t, g: cgroup.Group, set: ?cgroup.MemberSet, want: HostIds, sbuf: []u8) enum { ok, gone, mismatch, unreadable } {
     if (pid <= 0) return .gone;
     const prc = linux.pidfd_open(pid, 0);
     switch (linux.errno(prc)) {
@@ -5477,7 +5519,7 @@ fn checkMember(pid: linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8) enu
     }
     const pidfd: i32 = @intCast(prc);
     defer fsx.closeFd(pidfd);
-    const inside = cgroup.pidInSubtree(.{ .pidfd = pidfd }, g) catch |e| return if (e == error.NotFound) .gone else .unreadable;
+    const inside = cgroup.pidInSubtreeWith(.{ .pidfd = pidfd }, g, set) catch |e| return if (e == error.NotFound) .gone else .unreadable;
     if (!inside) return .gone; // reused by a process outside the instance
     var pb: [32]u8 = undefined;
     const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/status", .{pid}) catch unreachable;
@@ -5609,6 +5651,61 @@ fn ioBytes(text: []const u8) u64 {
 }
 
 /// Inode of /proc/<pid>/ns/pid; 0 = unknown.
+/// dx-env, cgroup-less hosts: the live tasks of pid namespace `ino`
+/// (besides `skip`), and with `kill_sid` != 0 SIGKILL to those of session
+/// `kill_sid` (daemon-view ids). Pinned: each task's namespace is checked
+/// before and, through its pidfd, after it is opened, so a task outside
+/// the instance is never signalled. Returns the live tasks (before kills)
+/// outside the sessions `keep`.
+pub fn nsSessionSweep(ino: u64, skip: i32, kill_sid: i32, keep: []const i32) usize {
+    if (ino == 0) return 0;
+    const r = linux.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return 0;
+    const dfd: i32 = @intCast(r);
+    defer fsx.closeFd(dfd);
+    var live: usize = 0;
+    var buf: [8192]u8 align(@alignOf(linux.dirent64)) = undefined;
+    while (true) {
+        const n = linux.getdents64(dfd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const ent: *align(1) const linux.dirent64 = @ptrCast(&buf[off]);
+            const nm = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[off + @offsetOf(linux.dirent64, "name")])), 0);
+            off += ent.reclen;
+            const pid = std.fmt.parseInt(i32, nm, 10) catch continue;
+            if (pid == skip or pidNsIno(pid) != ino) continue;
+            const ps = procStat(pid) orelse continue;
+            if (ps.state == 'Z') continue;
+            if (std.mem.indexOfScalar(i32, keep, ps.session) == null) live += 1;
+            if (kill_sid == 0 or ps.session != kill_sid) continue;
+            const pfd = linux.pidfd_open(pid, 0);
+            if (linux.errno(pfd) != .SUCCESS) continue;
+            defer fsx.closeFd(@intCast(pfd));
+            // Still that task (the pidfd pins it): same namespace, same session.
+            if (pidNsIno(pid) != ino) continue;
+            const ps2 = procStat(pid) orelse continue;
+            if (ps2.session != kill_sid) continue;
+            _ = linux.pidfd_send_signal(@intCast(pfd), .KILL, null, 0);
+        }
+    }
+    return live;
+}
+
+/// The net namespace identity of a child we just launched (its pidfd is
+/// open and it is not reaped, so its pid names it); null = unreadable.
+fn launchNetId(child: isolation.Child) ?egress.proxy.NsId {
+    var pb: [48]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/net", .{child.pid}) catch return null;
+    const id = egress.proxy.NsId.ofPath(path) orelse return null;
+    if (pidfdGone(child.pidfd, 0)) return null;
+    return id;
+}
+
+pub fn pidNsInoOf(pid: i32) u64 {
+    return pidNsIno(pid);
+}
+
 fn pidNsIno(pid: i32) u64 {
     var pb: [48]u8 = undefined;
     const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/ns/pid", .{pid}) catch return 0;
@@ -5739,7 +5836,7 @@ fn nsDepth(pid: i32, mine: usize) enum { same, deeper, unknown } {
     return if (lv <= mine) .same else .deeper;
 }
 
-const ProcStat = struct { state: u8, flags: u64, cpu_usec: u64 };
+const ProcStat = struct { state: u8, flags: u64, cpu_usec: u64, session: i32 = 0 };
 
 /// State, flags and utime+stime+cutime+cstime (usec) of /proc/<pid>/stat.
 fn procStat(pid: i32) ?ProcStat {
@@ -5761,6 +5858,7 @@ fn procStat(pid: i32) ?ProcStat {
     // utime(14) stime(15) cutime(16) cstime(17).
     while (f.next()) |t| : (i += 1) {
         if (i == 0) out.state = t[0];
+        if (i == 3) out.session = std.fmt.parseInt(i32, t, 10) catch 0;
         if (i == 6) out.flags = std.fmt.parseInt(u64, t, 10) catch 0;
         if (i >= 11 and i <= 14) ticks += std.fmt.parseInt(u64, t, 10) catch 0;
         if (i > 14) break;
@@ -7212,9 +7310,9 @@ test "b3-proc: verifyMembers skips a pid reused by a process outside the instanc
     // the instance's survivors; pinned and re-checked, it is skipped.
     const sbuf = try a.alloc(u8, 16384);
     var bad: linux.pid_t = 0;
-    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{linux.getpid()}, g, want, sbuf, &bad));
+    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{linux.getpid()}, g, null, want, sbuf, &bad));
     // A pid gone entirely is skipped too.
-    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{0x3fff_fff0}, g, want, sbuf, &bad));
+    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{0x3fff_fff0}, g, null, want, sbuf, &bad));
     // A real member running as the wrong identity is still refused.
     const pid: linux.pid_t = @intCast(linux.fork());
     if (pid == 0) {
@@ -7231,7 +7329,7 @@ test "b3-proc: verifyMembers skips a pid reused by a process outside the instanc
         _ = linux.waitpid(pid, &st, 0);
     }
     try cgroup.addPid(g, pid);
-    try std.testing.expectEqual(MemberCheck.mismatch, verifyMembers(&.{pid}, g, want, sbuf, &bad));
+    try std.testing.expectEqual(MemberCheck.mismatch, verifyMembers(&.{pid}, g, null, want, sbuf, &bad));
     try std.testing.expectEqual(pid, bad);
 }
 

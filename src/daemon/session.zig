@@ -228,6 +228,39 @@ pub fn write(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const 
     if (std.mem.eql(u8, name, default_name)) _ = turn.retireLegacyMeta(m, inst);
 }
 
+/// The instance-wide token count of one UTC day (every session, closed
+/// ones included): `instances/<n>/usage.json`. agents.max_tokens_per_day
+/// is enforced on it; the sessions' own counts are for display, and
+/// closing a session never takes its tokens out of the day's total.
+pub const DayUsage = struct { day: u64 = 0, day_tokens: u64 = 0 };
+
+/// Tokens the instance spent on UTC day `today`. Without the file (a data
+/// dir from before it), the sum of the sessions' counts of today.
+pub fn instDayTokens(m: *Modules, a: std.mem.Allocator, inst: []const u8, today: u64) u64 {
+    var pb: [192]u8 = undefined;
+    const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/usage.json", .{inst}) catch return 0;
+    if (readAt(m, a, rel)) |bytes| {
+        if (std.json.parseFromSliceLeaky(DayUsage, a, bytes, .{ .ignore_unknown_fields = true })) |u|
+            return if (u.day == today) u.day_tokens else 0
+        else |_| {}
+    }
+    var sum: u64 = 0;
+    for (list(m, a, inst)) |sn| if (read(m, a, inst, sn)) |x| {
+        sum +|= turn.dayTokens(x, today);
+    };
+    return sum;
+}
+
+/// Save the instance-wide day count atomically.
+pub fn writeInstDay(m: *Modules, a: std.mem.Allocator, inst: []const u8, u: DayUsage) !void {
+    const blob = try std.json.Stringify.valueAlloc(a, u, .{});
+    var tb: [200]u8 = undefined;
+    var fb: [200]u8 = undefined;
+    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/usage.json.tmp", .{inst}) catch return error.BadPath;
+    const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/usage.json", .{inst}) catch return error.BadPath;
+    try turn.writeFileAtomic(m, tmp, fin, blob);
+}
+
 /// Remove session `name`. false = it did not exist.
 pub fn remove(m: *Modules, inst: []const u8, name: []const u8) bool {
     if (!validName(name)) return false;

@@ -64,6 +64,7 @@ pub const Method = enum {
     proc_start,
     proc_list,
     /// Streamed: replays the output ring from `since`, then live output.
+    /// Also re-attaches to a durable exec (feature `durable`; ADR 0002 §1/§7).
     proc_attach,
     proc_input,
     proc_signal,
@@ -73,8 +74,15 @@ pub const Method = enum {
     session_open,
     session_list,
     session_close,
+    /// Streamed uploads (card dx-limits, feature `uploads`): a prompt or a
+    /// workspace file sent in chunks, resumable by offset.
+    upload_begin,
+    upload_data,
+    upload_raw,
+    upload_commit,
+    upload_abort,
 
-    /// Dotted wire names (`config.reload`, `proc.start`, ...).
+    /// Dotted wire names (`config.reload`, `proc.start`, `upload.begin`, ...).
     const dotted = [_]struct { m: Method, w: []const u8 }{
         .{ .m = .config_reload, .w = "config.reload" },
         .{ .m = .proc_start, .w = "proc.start" },
@@ -86,6 +94,11 @@ pub const Method = enum {
         .{ .m = .session_open, .w = "session.open" },
         .{ .m = .session_list, .w = "session.list" },
         .{ .m = .session_close, .w = "session.close" },
+        .{ .m = .upload_begin, .w = "upload.begin" },
+        .{ .m = .upload_data, .w = "upload.data" },
+        .{ .m = .upload_raw, .w = "upload.raw" },
+        .{ .m = .upload_commit, .w = "upload.commit" },
+        .{ .m = .upload_abort, .w = "upload.abort" },
     };
 
     pub fn wireName(m: Method) []const u8 {
@@ -103,9 +116,9 @@ pub const Method = enum {
     }
 };
 
-/// Features of card dx-env this daemon implements (hello/status
-/// `features`; ADR 0002 "protocol negotiation").
-pub const env_features = [_][]const u8{ "proc", "pty", "sessions" };
+/// Features this daemon implements (hello/status `features`; ADR 0002
+/// "protocol negotiation"): dx-limits then dx-env.
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -642,6 +655,24 @@ const param_rules = [_]ParamRule{
     .{ .method = .session_list, .key = "instance", .kind = .string },
     .{ .method = .session_close, .key = "instance", .kind = .string },
     .{ .method = .session_close, .key = "session", .kind = .string },
+    .{ .method = .turn, .key = "prompt_upload", .kind = .string },
+    .{ .method = .turn, .key = "wake", .kind = .boolean },
+    .{ .method = .exec, .key = "wake", .kind = .boolean },
+    .{ .method = .exec, .key = "detach", .kind = .boolean },
+    .{ .method = .exec, .key = "proc", .kind = .string },
+    .{ .method = .upload_begin, .key = "purpose", .kind = .string },
+    .{ .method = .upload_begin, .key = "instance", .kind = .string },
+    .{ .method = .upload_begin, .key = "path", .kind = .string },
+    .{ .method = .upload_begin, .key = "size", .kind = .uint },
+    .{ .method = .upload_begin, .key = "resume", .kind = .string },
+    .{ .method = .upload_data, .key = "upload", .kind = .string },
+    .{ .method = .upload_data, .key = "offset", .kind = .uint },
+    .{ .method = .upload_data, .key = "data", .kind = .string },
+    .{ .method = .upload_raw, .key = "upload", .kind = .string },
+    .{ .method = .upload_raw, .key = "offset", .kind = .uint },
+    .{ .method = .upload_raw, .key = "raw_len", .kind = .uint },
+    .{ .method = .upload_commit, .key = "upload", .kind = .string },
+    .{ .method = .upload_abort, .key = "upload", .kind = .string },
 };
 
 fn kindOk(v: std.json.Value, kind: ParamKind) bool {
@@ -818,6 +849,10 @@ test "version and method names are stable" {
     try testing.expect(Method.fromWire("proc_start") == null);
     try testing.expect(Method.fromWire("session_open") == null);
     try testing.expectEqualStrings("session.list", Method.session_list.wireName());
+    try testing.expectEqual(Method.upload_begin, Method.fromWire("upload.begin").?);
+    try testing.expect(Method.fromWire("upload_begin") == null);
+    try testing.expect(Method.fromWire("proc_attach") == null);
+    try testing.expectEqualStrings("proc.attach", Method.proc_attach.wireName());
     const r: Request = .{ .id = 1, .method = .spawn };
     try testing.expectEqual(version, r.v);
 }

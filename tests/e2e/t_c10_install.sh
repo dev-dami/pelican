@@ -929,6 +929,12 @@ inst --prefix "$R" --uninstall --purge
 [[ "$(left "$R")" == "./run " ]] || fail "live: purge left: $(left "$R")"
 rmdir "$R/run"
 
+# r107 races: the lock identity is checked again after flock, the recorded
+# data-dir inode again right before the rm, and INT/TERM run the EXIT cleanup.
+sh -n "$T/pkg/install.sh" || fail "install.sh does not parse"
+[[ "$(grep -c 'changed while it was' "$T/pkg/install.sh")" -ge 2 ]] || fail "lock identity not re-checked after flock"
+grep -q 'no longer the directory this script created' "$T/pkg/install.sh" || fail "data_created not re-verified before removal"
+grep -qx "trap 'exit 130' INT" "$T/pkg/install.sh" && grep -qx "trap 'exit 143' TERM" "$T/pkg/install.sh" || fail "INT/TERM traps missing"
 
 # Bad flag: usage error, nothing installed.
 if sh "$T/pkg/install.sh" --prefix "$T/bad" --bogus >"$T/log" 2>&1; then fail "bad flag accepted"; fi

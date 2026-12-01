@@ -130,6 +130,26 @@ token_file = ""            # absolute path, 0600 file with a bearer token; "" = 
 per_instance = false       # instance/owner series; over HTTP only with token_file
 host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
 
+[limits]
+# Protocol limits are operator ceilings: a client asks per connection (hello.limits)
+# and gets min(asked, ceiling). The defaults are the v0.2 values.
+max_connections = 4096     # daemon connections open at once
+max_execs_per_connection = 16   # ceiling of running execs/turns per connection
+idle_connection = "1m"     # a silent connection with nothing streaming is closed
+max_prompt = "124KiB"       # inline turn prompt (one argv element); larger ones by upload
+max_prompt_upload = "8MiB"  # a prompt sent by upload (given to the agent on stdin)
+max_queued_prompts = "64MiB"   # prompt bytes held for queued turns and prompt uploads
+max_raw_write = "16MiB"     # one-shot `write`; larger files by streaming upload
+max_upload = "4GiB"         # one streamed upload (upload.begin size)
+max_uploads = 8            # uploads open at once per connection
+upload_resume = "10m"      # an interrupted upload is kept this long for a resume
+turn_timeout = "10m"       # default turn timeout (agents.turn_timeout is an alias)
+max_turn_timeout = "6h"    # ceiling for a turn's --timeout
+on_disconnect = "cancel"   # "cancel" kills a dropped client's execs; "detach" keeps them (proc.attach)
+proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
+max_durable_procs = 32     # durable processes (exec --detach) per instance
+auto_wake = false          # true: a turn or exec on a hibernated instance resumes it first
+
 # Actions run a command in an instance when an event arrives. Example:
 # [actions.review]
 # on = "github.pull_request.opened"

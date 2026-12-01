@@ -157,9 +157,21 @@ P resume u1 >/dev/null 2>&1 || { h_ok=0; h_why+=" resume"; }
 [[ "$(P exec u1 -- cat note 2>&1)" == keep ]] || { h_ok=0; h_why+=" note"; }
 if [[ $h_ok -eq 1 ]]; then ok "hibernate + resume u1 keeps the workspace"
 else notok "hibernate + resume u1; failed:$h_why"; diag "$(tail -n 10 "$LOG")"; fi
-P destroy u1 >/dev/null 2>&1 || true
+# Normal stop with a live instance (not destroyed first): the stop must end
+# its processes, and after the next start it is hibernated and resumes.
 stop_unit "$u.service"
 if pgrep -f -- "$mark" >/dev/null; then notok "unit stop left instance processes"; else ok "unit stop leaves no instance process"; fi
+start_unit "$u"
+s_ok=1 s_why=""
+wait_up "$u.service" || { s_ok=0; s_why+=" restart"; }
+P list 2>/dev/null | grep -Eq '^u1[[:space:]].*(evicted|hibernated)' || { s_ok=0; s_why+=" hibernated-after-stop($(P list 2>&1 | grep '^u1'))"; }
+P resume u1 >/dev/null 2>&1 || { s_ok=0; s_why+=" resume"; }
+[[ "$(P exec u1 -- cat note 2>&1)" == keep ]] || { s_ok=0; s_why+=" note"; }
+if [[ $s_ok -eq 1 ]]; then ok "unit stop hibernates a live instance; it resumes after the next start"
+else notok "unit stop with a live instance; failed:$s_why"; diag "$(tail -n 10 "$LOG")"; fi
+P destroy u1 >/dev/null 2>&1 || true
+stop_unit "$u.service"
+if pgrep -f -- "$mark" >/dev/null; then notok "second unit stop left instance processes"; else ok "second unit stop leaves no instance process"; fi
 
 # --- b3-proc: kill -9 of the daemon -> back within seconds, not ~30 s --------
 # Restart/RestartSec as shipped (put back for this case only). A running
