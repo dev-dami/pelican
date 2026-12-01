@@ -1124,7 +1124,7 @@ pub const Server = struct {
                         const ntq = self.turnq.count();
                         try det.append(.{ .string = try std.fmt.allocPrint(a, "turns: live {d}/{d} (auto: memory {d}, cpu {d}; binding {s}), queued {d} (max {d})", .{ t.live, t.limit, t.k_mem, t.k_cpu, t.binding, ntq, t.max_queued }) });
                         try det.append(.{ .string = try std.fmt.allocPrint(a, "turns: learned from {d} turns: c_turn {d}.{d:0>1} CPU-s, m_live {d} MiB, T_turn {d}.{d:0>1} s; {d:.2} CPUs", .{ t.learned, t.c_turn_ms / 1000, t.c_turn_ms % 1000 / 100, t.m_live >> 20, t.t_turn_ms / 1000, t.t_turn_ms % 1000 / 100, t.cpus }) });
-                        try det.append(.{ .string = try std.fmt.allocPrint(a, "turns: psi some avg10 cpu {d:.2}% (max {d:.0}), memory {d:.2}% (max {d:.0}); gate: {s}", .{ t.cpu_psi, t.cpu_pressure_max, t.mem_psi, t.memory_pressure_max, t.gate }) });
+                        try det.append(.{ .string = try std.fmt.allocPrint(a, "turns: psi full avg10 cpu {d:.2}% (max {d:.0}), memory {d:.2}% (max {d:.0}); gate: {s}", .{ t.cpu_psi, t.cpu_pressure_max, t.mem_psi, t.memory_pressure_max, t.gate }) });
                         var to = Obj.init(a);
                         try to.int(a, "live", t.live);
                         try to.int(a, "limit", t.limit);
