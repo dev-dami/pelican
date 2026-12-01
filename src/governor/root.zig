@@ -77,8 +77,8 @@
 //! Parent limits (Plan.parent): raising the parent max is immediate. A
 //! shrink is staged: children's high/max follow the new pool at once, the
 //! parent memory.high drops at once, but the parent memory.max drops only
-//! once a fresh charge reading (Snapshot.parent_memory_current) is at or
-//! under the new pool; until then Plan.pending_parent_max carries the target.
+//! once a fresh raw charge reading (Snapshot.parent_memory_raw: memory.current,
+//! never the committed figure) is at or under the new pool; until then Plan.pending_parent_max carries the target.
 //! After shrink_converge_ticks without converging the governor evicts by
 //! policy (preemption on) or reports Plan.shrink_blocked (preemption off).
 //!
@@ -225,6 +225,13 @@ pub const Instance = struct {
     /// memory.stat anon. Informational: reclaim is credited only once a
     /// snapshot shows the victim gone, whatever its anon.
     memory_anon: u64 = 0,
+    /// Committed memory: memory.current less clean, droppable page cache
+    /// (cgroup.parse.committed); null = unknown, memory_current is
+    /// used. What the accounting counts as used (admission, watermarks,
+    /// victims' freed bytes), consistent with turn admission; the elastic
+    /// split still compares memory_current with memory.high, as the kernel
+    /// does.
+    memory_committed: ?u64 = null,
     /// memory.events oom_kill (cumulative). A rise since the last snapshot
     /// means the kernel killed this instance (oom.group): it is evicted and
     /// counted. Needs a stateful governor (initAlloc). For an evicted
@@ -242,6 +249,9 @@ pub const Instance = struct {
     awaiting: bool = false,
     psi: Pressure = .{},
 
+    pub fn used(self: *const Instance) u64 {
+        return self.memory_committed orelse self.memory_current;
+    }
     pub fn resident(self: *const Instance) bool {
         return self.state != .evicted;
     }
@@ -279,15 +289,23 @@ pub const Snapshot = struct {
     requests: []const Request = &.{},
     /// Global (base cgroup) PSI.
     psi: Pressure = .{},
-    /// memory.current of the pelican base cgroup (instances plus runtime);
-    /// 0 = unknown.
+    /// Committed memory (memory.current less reclaimable cache) of the
+    /// pelican base cgroup (instances plus runtime); 0 = unknown.
     base_memory_current: u64 = 0,
-    /// memory.current of the instances' parent cgroup, read directly for
+    /// Committed memory (memory.current less reclaimable cache, as
+    /// Instance.memory_committed) of the instances' parent cgroup, read directly for
     /// this snapshot AFTER the instance states (so it reflects every
     /// teardown they report); null = unknown. Includes file cache left by
-    /// evicted instances. Only this reading credits evicted bytes or lands
-    /// a staged parent shrink; base_memory_current never does.
+    /// evicted instances. Only this reading credits evicted bytes;
+    /// base_memory_current never does.
     parent_memory_current: ?u64 = null,
+    /// Raw memory.current of the instances' parent cgroup, sampled fresh
+    /// for this snapshot. The only reading that lands a staged parent
+    /// memory.max shrink: the kernel enforces memory.max on the raw charge,
+    /// so a target under it that the committed figure would allow (dirty
+    /// cache, slab) is one reclaim may never reach. null = not sampled
+    /// apart: parent_memory_current is used (callers with one reading).
+    parent_memory_raw: ?u64 = null,
     /// memory.max applied to the instances' parent cgroup; 0 = unknown (the
     /// governor then uses what it last decided).
     parent_memory_max: u64 = 0,
@@ -313,7 +331,14 @@ pub const EvictReason = enum {
     /// A staged parent shrink did not converge in time.
     shrink,
 };
-pub const Evict = struct { id: []const u8, reason: EvictReason, freed: u64 };
+pub const Evict = struct {
+    id: []const u8,
+    reason: EvictReason,
+    /// A projection: the victim's committed memory when chosen, what its
+    /// eviction is expected to free. Nothing is admitted on it; only a fresh
+    /// parent reading (Snapshot.parent_memory_current) credits the bytes.
+    freed: u64,
+};
 pub const Admit = struct {
     id: []const u8,
     kind: RequestKind,
@@ -788,7 +813,7 @@ const Acct = struct {
             a.guaranteed + rmin <= @as(u128, spool) + fg;
     }
     fn remove(a: *Acct, w: *const Work) void {
-        a.used -= @min(a.used, w.inst.memory_current);
+        a.used -= @min(a.used, w.inst.used());
         a.guaranteed -= @min(a.guaranteed, w.b.min);
         a.active -= @min(a.active, 1);
     }
@@ -826,7 +851,7 @@ const Victims = struct {
             if (!w.live() or w.protected) continue;
             if (max_prio) |mp| if (@as(i32, w.inst.priority) > mp) continue;
             list[k] = w;
-            pc[k + 1] = pc[k] + w.inst.memory_current;
+            pc[k + 1] = pc[k] + w.inst.used();
             pm[k + 1] = pm[k] + w.b.min;
             k += 1;
         }
@@ -921,11 +946,11 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             // cooldown; then it is a candidate again (eviction lost).
             if (mm.evict_ms) |t| w.inflight = !oom and inst.state != .frozen and inCooldown(t, now, s.cooldown_ms);
         };
-        ver.used += inst.memory_current;
+        ver.used += inst.used();
         ver.guaranteed += w.b.min;
         ver.active += 1;
         if (w.inflight) {
-            inflight.used += inst.memory_current;
+            inflight.used += inst.used();
             inflight.guaranteed += w.b.min;
             inflight.active += 1;
             inflight_max += if (w.prev_max > 0) w.prev_max else w.b.max;
@@ -960,7 +985,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                 .pressure, .budget, .slot, .shrink, .preempted, .oom_killed => e.shed.* = true,
                 .idle_timeout, .awaiting => {},
             }
-            try e.list.append(e.a, .{ .id = w.inst.id, .reason = why, .freed = w.inst.memory_current });
+            try e.list.append(e.a, .{ .id = w.inst.id, .reason = why, .freed = w.inst.used() });
         }
     };
     const ev: Ev = .{ .a = arena, .list = &evicts, .proj = &proj, .shed = &shed };
@@ -1052,7 +1077,9 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     var shrink_blocked = false;
     {
         const applied: u64 = if (snap.parent_memory_max > 0) snap.parent_memory_max else if (carry.parent_max > 0) carry.parent_max else std.math.maxInt(u64);
-        const converged = if (fresh_parent) |fp| fp <= pool else false;
+        // Raw charge, never committed (Snapshot.parent_memory_raw).
+        const raw_parent: ?u64 = snap.parent_memory_raw orelse snap.parent_memory_current;
+        const converged = if (raw_parent) |rp| rp <= pool else false;
         if (pool < applied and !converged) {
             parent.max = applied;
             pending_parent_max = pool;
@@ -1064,7 +1091,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                     for ([_][]*Work{ passive.items, running.items }) |lst| for (lst) |w| {
                         if (charge <= pool) break;
                         if (!w.live()) continue;
-                        charge -= @min(charge, w.inst.memory_current);
+                        charge -= @min(charge, w.inst.used());
                         try ev.f(w, .shrink);
                     };
                 } else shrink_blocked = true;

@@ -34,7 +34,7 @@ order; match them by `id`. Reusing an `id` still in flight on the connection
 | Limit | Value | When exceeded |
 | --- | --- | --- |
 | Unfinished request line or raw body | 30 s from its first byte | `timeout` error, connection closed |
-| Bytes buffered across all connections (unparsed input + unsent output) | 64 MiB | input side: `busy`, connection closed; output side: slow client dropped |
+| Bytes buffered across all connections (unparsed input + unsent output) | 64 MiB | input side: `busy`, connection closed; output side: slow client dropped, except one running a turn (its droppable events are dropped/coalesced, other output skipped) |
 | Unsent output per connection (checked after encoding each message) | 8 MiB | client dropped |
 | Open `await`s per connection / in total | 64 / 4096 | `limit_reached` / `busy` |
 | Running `exec`s per connection | 16 | `limit_reached` |
@@ -99,8 +99,10 @@ Per request:
   carries `source: "pelican"` (`src/daemon/modules.zig`).
 - Reserved topics: `pelican.*`, `instance.*` and `host.storage*` are emitted only by the
   daemon. An `emit` on them gets `permission_denied`. So are lifecycle
-  topics: `<name>.completed` and `<name>.failed` for any name, and every
-  `<id>.*` topic whose `<id>` is an existing instance, admin or not.
+  topics: `<name>.completed` and `<name>.failed` for any name, the turn
+  families `<name>.agent.*` and `<name>.turn.*` for any name (whether or
+  not the instance exists yet), and every `<id>.*` topic whose `<id>` is an
+  existing instance, admin or not.
 - `await` delivery: admins receive every matching event. Any other peer
   receives only events about instances it owns (lifecycle and
   `pelican.instance.*` events carry the instance owner) and events it
@@ -230,16 +232,22 @@ Sizes are in bytes and durations in milliseconds.
 > {"v":1,"id":3,"method":"status"}
 < {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.1.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
    "mode":"root","rung":"full","budget":6442450944,"used":73400320,"active":1,"total":3,"data_dir":"/var/lib/pelican",
-   "degraded":["store: journal unavailable (not implemented); events are not durable"]}}
+   "degraded":["store: journal unavailable (not implemented); events are not durable"],
+   "launch":{"ok":true}}}
 ```
 
 `degraded` lists modules that are stubs or failed at startup. The daemon keeps
 running without them.
 
+`launch` (jf2-quota): `{"ok":true}` when full instance launches work, else
+`{"ok":false,"reason":"..."}`: an unusable uid range (`uid range: ...`) or a
+failed startup launch probe. Installers and monitors decide on this field,
+not on the wording of `degraded`.
+
 `turns` (card a2-admit, when the backend runs agent turns): `live`, `limit`
 (K), `queued`, `max_queued`, `k_memory`, `k_cpu`, `binding`
 (`config`\|`memory`\|`cpu`), learned `m_live` (bytes), `c_turn_ms`,
-`t_turn_ms`, `learned_turns`, `cpus`, `cpu_psi` / `memory_psi` (some avg10
+`t_turn_ms`, `learned_turns`, `cpus`, `cpu_psi` / `memory_psi` (full avg10
 %, null = unknown) and `gate` (`open` or why turns wait). The same numbers
 appear as `turns: ...` lines in `details`.
 
@@ -301,7 +309,10 @@ or `hard`), `storage_scanned_ms` (wall ms of the measurement, 0 = not yet)
 `storage_inodes`, `storage_exceeded` (bool), and when over `storage_reason`
 (`storage_max`, `inodes_max`, `scan failed: ...`, `host.storage exceeded`)
 and `storage_action` (`frozen`, `evicted`, `refused`). An agent instance's
-row also has `agent` (`claude` or `codex`) and `agent_usage`: `requests`,
+row also has `agent` (`claude` or `codex`), `turn` (`running`, `finishing`
+(its result is out, its process tree is exiting), `queued` or `idle`; `pelican list` shows `idle`/`running`/`queued` as its STATE for an
+agent instance whose `state` is `created` or `active`, plus an AGENT
+column) and `agent_usage`: `requests`,
 `input_tokens`, `output_tokens` counted at the credential gateway over all
 its turns, `day_tokens` (today, UTC) and `max_tokens_per_day` when set. `exec`, `resume` and a
 non-empty `write` of a stopped instance fail with `limit_reached`; so do
@@ -377,32 +388,62 @@ Admission (card a2-admit): only K turns run at once on the host
 (`[governor] max_live_turns`, auto by default). A turn that has no slot yet,
 or whose instance is already running a turn (one at a time per instance), is
 accepted and queued: the client first gets an event
-`<instance>.turn.queued` (payload `position` (1-based, arrival order),
+`<instance>.turn.queued` (payload `position` (1-based place in dispatch
+order: round-robin across instances, FIFO inside one; an estimate, since a
+busy instance or a head that does not fit memory goes later),
 `queued`, `live`, `limit`, `why`, `detached`), later
 `<instance>.turn.started` (`waited_ms`, `live`, `limit`, `detached`), then
-the agent events below as usual. Both also go to matching `await`s. The
+the agent events below as usual. While it waits and its place changes,
+it gets the `queued` event again with `"update":true`. Updates go out in
+one batched pass over the queue at most once a second, at most 256 per
+pass (the rest in the next passes), so a long queue costs the daemon
+little. `why` is `waiting for this instance's current turn (one turn at
+a time per instance)` when the instance itself is busy. Both also go to
+matching `await`s. The
 queue is FIFO per instance and round-robin across instances. Closing the
 connection cancels a queued (or running) turn unless `detach`. A turn queued
 longer than `governor.queue_timeout` fails with `timeout`. A queued turn
 belongs to the instance it was queued for: if that instance is destroyed
 (even if a new one of the same name is spawned), hibernated or stopped for
 storage while the turn waits, the turn is dropped with an error
-(`invalid_state` / `limit_reached`) and never runs. A detached turn that
-fails, times out or is dropped before starting sends
-`<instance>.turn.error` (`code`, `message`) instead, to its owner's
-`await`s only. Turns are dispatched by the daemon loop after it has read
+(`invalid_state` / `limit_reached`) and never runs. Any queued turn that
+fails, times out, is dropped or is cancelled (its client disconnected)
+before starting also sends `<instance>.turn.error` (`code`, `message`,
+`detached`) to its owner's `await`s, attached or detached, so a follower
+(`await --until result`) always sees an end; an attached client gets the
+error reply as well. Turns are dispatched by the daemon loop after it has read
 its input, never while the request is being handled; a turn that starts at
 once gets no `queued` event. `why` may also say the pelican cgroup lacks
 the memory headroom (`memory.max - memory.current`) for even one turn: then
 the first turn waits too.
 
 Refusals: over its storage limit or host.storage (`limit_reached`, as for
-`exec`), not an agent instance or hibernated (`invalid_state`; resume it
-first), the queue full (`limit_reached`: `governor.max_queued_turns`, or 64
+`exec`), not an agent instance or hibernated with `pelican hibernate`
+(`invalid_state`; resume it first), the queue full (`limit_reached`: `governor.max_queued_turns`, or 64
 MiB of queued prompts), too many running or queued turns on this connection
-(`limit_reached`), CLI binary not found (`not_found`), unsafe key file
-(`permission_denied`), the rungs' exec gates as for `exec`. Checks that need
+(`limit_reached`), CLI binary not found (`not_found`), no credential
+configured for the agent (`bad_params`, before queueing: `no API key
+configured for claude: set [agents.creds] claude_api_key_file ...`; a
+legacy `[agents] <kind>_base_url` counts as configured), unsafe key file
+(`permission_denied`), a key file the daemon cannot open
+(`not_found`/`permission_denied`, naming the key, the path and the
+errno), the rungs' exec gates as for `exec`. `exec` on an agent instance
+is refused (`invalid_state`): no process runs between turns; copy files in
+with `write` (a tarball, unpacked by a turn). Checks that need
 no slot run before queueing; the rest when the turn starts.
+
+Hibernation and restarts (card jf2-turn): an agent instance runs no
+program, so having no process between turns is its idle state. An instance
+the user hibernated (`hibernate`) stays so until `resume`; one the daemon
+evicted (idle, memory pressure, quarantine) is resumed by its next turn,
+which says so in a `notice` event. A daemon restart (SIGTERM or SIGKILL)
+keeps idle agent instances as they are: their next turn needs no resume. A
+turn that was running when the daemon died is not adopted: at the next
+start its whole tree is killed (`cgroup.kill` on the instance cgroup, or its
+crash-recovery pid record when the instance has no cgroup) and it is
+recorded as failed with a journaled event `<instance>.agent.result`
+`{"ok":false,"error":"daemon restarted","message":...}`; nothing of it is
+saved and the next turn runs normally.
 
 While it runs the daemon streams `event` messages (same `id`), each also
 delivered to matching `await`s of the instance's owner and admins (not
@@ -412,19 +453,36 @@ and `agent`:
 | kind | payload |
 | --- | --- |
 | `session` | `session` (the CLI session id), `resumed` (bool) |
-| `text_delta` | `text` (claude partial output) |
-| `text` | `text` (a whole assistant message) |
-| `tool_use` | `id`, `name`, `input` |
+| `text_delta` | `text` (claude only: every turn runs `--include-partial-messages`, so the reply arrives as it is written; codex `exec --json` prints whole messages only, so codex turns send no `text_delta`) |
+| `text` | `text` (a whole assistant message; after claude's deltas it repeats them) |
+| `tool_use` | `id`, `name`, `input`: always a JSON object. Claude: the tool's input (a non-object is wrapped as `{"value":...}`). Codex: `{"command":"..."}` for a shell command, else the whole item. Over 64 KiB: `{"pelican_truncated":"<first 64 KiB>"}` |
 | `tool_result` | `id`, `output`, `is_error` |
 | `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` and `max_tokens_per_day` (when set) |
-| `result` | `ok`, `message` (the CLI's end of turn) |
-| `notice` | `message` (retries, codex errors, dropped over-long lines) |
+| `result` | `ok`, `message` (the CLI's end of turn: claude's final text; codex prints none, so its last agent message is used). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)` |
+| `notice` | `message` (retries, codex errors, dropped over-long lines, a stored session dropped or a lost one retried fresh, the instance resumed for this turn, events dropped for a slow client: then also `dropped`) |
 | `error` | `reason`, `message` (the turn failed; sent before the error reply) |
 
 Strings are cut at 64 KiB and the instance's gateway placeholder token is
 replaced by `[REDACTED]` (the real key never reaches the instance). The CLI's stdout is parsed line by line with a 256 KiB line
-cap; a client that stops reading is dropped at the per-connection output cap
-(8 MiB) and its turn killed.
+cap. Each event's `seq` comes from the same allocator as journaled events
+(one seq space, never reused, also not after a restart). A turn client that
+falls behind never gets its turn killed: once 4 MiB (half the per-connection
+output cap) wait unsent, its `text_delta`, `text`, `tool_use`,
+`tool_result` and `usage` events are dropped (text deltas coalesced, up to
+256 KiB), and when it is back under 1 MiB, or before the next `session`,
+`result`, `error` or `notice` event (never dropped), it gets the coalesced
+text as one `text_delta` with `"coalesced":true` and a `notice` with
+`dropped` (the count). A streaming `await` (`count` 0) that falls behind
+is treated the same way instead of being disconnected: its droppable turn
+events are dropped (text deltas coalesced, up to 256 KiB), and before its
+next non-droppable event or its final reply it gets the coalesced
+`text_delta` and a `notice` ("this await fell behind ..."), each only if
+its topic pattern matches.
+
+Compatibility (jf2-author): `tool_use.input` changed from a string to a
+JSON object (codex: `{"command":"..."}`); a client that printed it as a
+string must serialise the object. `list` rows of agent instances gained
+`turn` and `last_result`.
 
 The final reply when the CLI printed a result:
 
@@ -440,7 +498,10 @@ result: the same object as the `source: "gateway"` usage event.
 
 `ok` is the CLI's own verdict. A CLI that exits without a result is
 `turn_failed` with the exit code or signal and the last 4 KiB of its stderr;
-a deadline is `timeout`. Once the CLI exits, its pipes get 2 s (tool
+one the kernel OOM-killed (the instance cgroup's `memory.events` oom_kill
+rose) says `killed: out of memory (memory_max <N> MiB)`; a full data dir
+(ENOSPC, EDQUOT) is `limit_reached` with `no space left on device (data dir
+<path>)`; a deadline is `timeout`. Once the CLI exits, its pipes get 2 s (tool
 children still writing); then whatever is left is killed and the turn
 completes normally. If the instance is hibernated, destroyed or stopped by
 a storage verdict during a turn, the turn's tree is killed and reaped first,
@@ -448,9 +509,17 @@ a `result` event `{"ok":false,"error":"instance stopped"}` is sent and the
 reply is `invalid_state`; nothing is saved. A session id the CLI prints that
 is not `[A-Za-z0-9._:-]{1,128}` (no leading `-`) fails the turn
 (`turn_failed`) and is never saved. A cancelled turn (client gone, daemon stopping) is
-killed. The CLI session id is saved in `agent.json` whenever the CLI printed
-one (also for a failed turn), so the next turn resumes it; hibernate and
-resume keep it. `pelican turn` exits 0 when `ok`, 1 otherwise, 124 on a
+killed. The CLI session id is saved in `agent.json` only when the CLI can
+resume it: the turn reached a result, or the CLI's session file exists in
+the agent home (claude `.claude/projects/<cwd-key>/<id>.jsonl`, codex
+`.codex/sessions/<Y>/<M>/<D>/rollout-<time>-<id>.jsonl`); otherwise a
+`notice` says it was not saved. A stored session whose file is gone is
+dropped when the next turn starts (`notice`; that turn starts fresh). If the
+CLI still answers that it has no record of the session ("No conversation
+found" and the codex equivalents), it is cleared and the same turn is retried
+once with a fresh session (`notice`), the reply being the retry's. During a
+turn the gateway usage is saved to `agent.json` every 5 s, so a daemon crash
+cannot refund the day's token budget. Hibernate and resume keep the session. `pelican turn` exits 0 when `ok`, 1 otherwise, 124 on a
 timeout.
 
 ### read
@@ -499,7 +568,7 @@ sends stdin this way.
 
 | Param | Type | Notes |
 | --- | --- | --- |
-| `topic` | string | `[A-Za-z0-9._-]{1,127}`; `pelican.*`, `instance.*`, `<name>.completed`, `<name>.failed` and `<existing instance>.*` are reserved |
+| `topic` | string | `[A-Za-z0-9._-]{1,127}`; `pelican.*`, `instance.*`, `host.storage*`, `<name>.completed`, `<name>.failed`, `<name>.agent.*`, `<name>.turn.*` and `<existing instance>.*` are reserved |
 | `payload` | any JSON | optional |
 | `source` | string | ignored; the server assigns it (`uid:<n>` for a socket peer). See [Authorization](#authorization) |
 
@@ -542,6 +611,20 @@ it matched.
 On timeout the result is `{"events":N,"timed_out":true}`. `pelican await`
 prints each event as one JSON line. It exits 0 if at least one event came and
 124 if the wait timed out with none.
+
+`pelican await --until result <name>` (client side) follows an agent
+instance's turn to its end: it awaits `<name>.*` with `count` 0, then
+checks with `list` that a turn is running or queued (`"turn"` in the row),
+prints the turn as `pelican turn` does (or JSON lines with `--json`) and
+stops at `<name>.agent.result` (exit 0 if `ok`, else 1) or
+`<name>.turn.error` (exit 1). A result that arrived while `list` was asked
+is processed before deciding. With no turn running or queued it reports
+the row's `last_result` (the daemon keeps each agent instance's last
+`agent.result` / `turn.error` in memory: `ok`, `code`, `message` cut to
+512 bytes, `ended_ms` wall time; forgotten on destroy or respawn and on a
+daemon restart): exit 0 if `ok`, else 1. With no last result known it
+exits 3. A `--timeout` that runs out before the result exits 124, even
+after events were shown.
 
 ### checkpoint, hibernate, resume, destroy
 

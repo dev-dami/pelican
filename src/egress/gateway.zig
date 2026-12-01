@@ -812,6 +812,12 @@ pub fn deinitCa() void {
 
 // ---- the gateway -------------------------------------------------------------------
 
+/// "daily token budget for instance X reached (max_tokens_per_day=N); resets
+/// at 00:00 UTC", in `buf` (cut to fit).
+pub fn budgetMessage(buf: []u8, instance: []const u8, max: u64) []const u8 {
+    return std.fmt.bufPrint(buf, "daily token budget for instance {s} reached (max_tokens_per_day={d}); resets at 00:00 UTC", .{ instance[0..@min(instance.len, 128)], max }) catch "daily token budget reached (max_tokens_per_day); resets at 00:00 UTC";
+}
+
 pub const Options = struct {
     /// The instance's placeholder token (copied).
     token: Token,
@@ -834,6 +840,8 @@ pub const Options = struct {
     /// before its last byte goes upstream and is refused (429) when
     /// `day_base` + settled + reserved tokens would pass it.
     max_tokens_per_day: u64 = 0,
+    /// The instance's name, for budget refusals (copied).
+    instance: []const u8 = "",
     /// Tokens the instance already spent on UTC day `day` (agent.json).
     day_base: u64 = 0,
     /// UTC day of `day_base` (0: today).
@@ -946,6 +954,9 @@ pub const Gateway = struct {
     revoked: std.atomic.Value(bool) = .init(false),
     preauth: std.atomic.Value(u32) = .init(0),
     budget_lock: std.atomic.Mutex = .unlocked,
+    /// A request was refused for the daily token budget (jf2-author: the
+    /// turn's result then says so instead of the CLI's own 429 text).
+    budget_hit: std.atomic.Value(bool) = .init(false),
     day: u64 = 0,
     day_base: u64 = 0,
     /// Tokens charged on `day` by this gateway (measured, or the
@@ -986,6 +997,7 @@ pub const Gateway = struct {
         const xs = try aa.alloc([]const u8, opts_in.extra_paths.len);
         for (opts_in.extra_paths, xs) |s, *d| d.* = try aa.dupe(u8, s);
         g.opts.extra_paths = xs;
+        g.opts.instance = try aa.dupe(u8, opts_in.instance);
         g.slots = try gpa.alloc(proxy.Slot, @max(1, opts_in.max_conns));
         errdefer gpa.free(g.slots);
         for (g.slots) |*s| s.* = .{};
@@ -1054,6 +1066,23 @@ pub const Gateway = struct {
         g.arena.deinit();
         g.gpa.destroy(g);
         return snap;
+    }
+
+    /// The counts so far, while it runs (jf2-turn: saved during a turn so
+    /// a daemon crash cannot refund spend). `day_tokens` counts in-flight
+    /// reservations as spent until they settle: a crash mid-request never
+    /// hands the reservation back.
+    pub fn snapshot(g: *Gateway) Snapshot {
+        spinLock(&g.budget_lock);
+        defer g.budget_lock.unlock();
+        return .{
+            .requests = g.usage.requests.load(.acquire),
+            .input_tokens = g.usage.input_tokens.load(.acquire),
+            .output_tokens = g.usage.output_tokens.load(.acquire),
+            .refused = g.usage.refused.load(.acquire),
+            .day = g.day,
+            .day_tokens = g.day_used +| g.reserved,
+        };
     }
 
     /// Measured tokens so far (input + output).
@@ -1227,6 +1256,18 @@ pub const Gateway = struct {
         respond(cfd, s, why, openai);
     }
 
+    /// 429 for the daily token budget: names the instance and the limit.
+    fn refuseBudget(g: *Gateway, cfd: fd_t, openai: bool) void {
+        g.budget_hit.store(true, .release);
+        var b: [384]u8 = undefined;
+        g.refuse(cfd, .too_many, budgetMessage(&b, g.opts.instance, g.opts.max_tokens_per_day), openai);
+    }
+
+    /// True once a request was refused for the daily token budget.
+    pub fn budgetHit(g: *const Gateway) bool {
+        return g.budget_hit.load(.acquire);
+    }
+
     fn refuseFmt(g: *Gateway, cfd: fd_t, s: Status, openai: bool, comptime fmt: []const u8, args: anytype) void {
         var b: [384]u8 = undefined;
         g.refuse(cfd, s, std.fmt.bufPrint(&b, fmt, args) catch "refused", openai);
@@ -1271,7 +1312,7 @@ pub const Gateway = struct {
         if (!allowedCall(ro.provider, head.method, pq.path, g.opts.extra_paths))
             return g.refuseFmt(cfd, .forbidden, is_oai, "{s} {s}{s} is not an API call this gateway forwards (operators can add it to [agents.gateway] extra_paths)", .{ head.method, if (is_oai) openai_prefix else anthropic_prefix, pq.path });
         if (!g.budgetOpen())
-            return g.refuse(cfd, .too_many, "the instance's daily token budget ([agents] max_tokens_per_day) is used up; it resets at 00:00 UTC", is_oai);
+            return g.refuseBudget(cfd, is_oai);
         var ow: std.Io.Writer = .fixed(&c.out);
         const rw = rewriteRequest(&ow, head, ro.rest, route) catch |e| return switch (e) {
             error.Unsupported => g.refuse(cfd, .not_implemented, "only Transfer-Encoding: chunked is supported", is_oai),
@@ -1293,7 +1334,7 @@ pub const Gateway = struct {
                     var rs: UsageScan = .{};
                     rs.payload(pre[0..@intCast(len)]);
                     if (!g.reserveFor(&acct, len, &rs))
-                        return g.refuse(cfd, .too_many, "the instance's daily token budget ([agents] max_tokens_per_day) would be passed by this request; it resets at 00:00 UTC", is_oai);
+                        return g.refuseBudget(cfd, is_oai);
                 }
             },
             else => {},
@@ -1420,7 +1461,6 @@ pub const Gateway = struct {
     /// trailers. The reservation is made before the last byte (or the
     /// final chunk) is written, so a refused request never completes.
     fn sendBody(g: *Gateway, c: *Conn, cfd: fd_t, w: *std.Io.Writer, framing: Framing, pre: []const u8, acct: *Acct, is_oai: bool) bool {
-        const over = "the instance's daily token budget ([agents] max_tokens_per_day) would be passed by this request; it resets at 00:00 UTC";
         var rs: UsageScan = .{};
         const Fwd = struct {
             w: *std.Io.Writer,
@@ -1452,7 +1492,7 @@ pub const Gateway = struct {
         };
         if (framing == .none or (framing == .length and left == 0)) {
             if (!g.reserveFor(acct, 0, &rs)) {
-                g.refuse(cfd, .too_many, over, is_oai);
+                g.refuseBudget(cfd, is_oai);
                 return false;
             }
             return true;
@@ -1469,7 +1509,7 @@ pub const Gateway = struct {
                         if (fwd.failed) return false;
                         if (dc.done()) {
                             if (!g.reserveFor(acct, fwd.bytes, &rs)) {
-                                g.refuse(cfd, .too_many, over, is_oai);
+                                g.refuseBudget(cfd, is_oai);
                                 return false;
                             }
                             w.writeAll("0\r\n\r\n") catch return false;
@@ -1482,7 +1522,7 @@ pub const Gateway = struct {
                         fwd.bytes += take;
                         left -= take;
                         if (left == 0 and !g.reserveFor(acct, fwd.bytes, &rs)) {
-                            g.refuse(cfd, .too_many, over, is_oai);
+                            g.refuseBudget(cfd, is_oai);
                             return false;
                         }
                         w.writeAll(chunk[0..take]) catch return false;

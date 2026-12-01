@@ -7,9 +7,10 @@
 //! Mechanism, picked at startup by probing the data filesystem, never
 //! assumed:
 //!   hard  project quota (ext4/XFS prjquota, root only): the kernel caps the
-//!         blocks and inodes of workspace/ + upper/ + work/; writes past it
-//!         fail (EDQUOT on ext4, ENOSPC on XFS). Usage comes from quotactl.
-//!   soft  the daemon measures upper/ + workspace/ with an incremental scan
+//!         blocks and inodes of every instance-writable tree (`trees`);
+//!         writes past it fail (EDQUOT on ext4, ENOSPC on XFS). Usage comes
+//!         from quotactl.
+//!   soft  the daemon measures the same `trees` with an incremental scan
 //!         (below) and, over a limit, stops the instance: cgroup.freeze, or
 //!         where there is no cgroup to freeze, eviction (processes killed,
 //!         files kept). exec, resume, launches, action execs and growing
@@ -78,18 +79,195 @@ pub const Inst = struct {
     /// Hard mode: project id in force (0 = soft for this instance).
     projid: u32 = 0,
     hard_tried: bool = false,
+    /// Hard mode: what the migration left on its old project id
+    /// (quota.Untagged: multi-link files, pre-existing symlinks / fifos /
+    /// devices), added to the kernel's figure. Measured at each daemon
+    /// start (setupHard); a later delete of one lowers it at the next start.
+    untagged_bytes: u64 = 0,
+    untagged_inodes: u64 = 0,
+    /// Of those, multi-link regular files (logged: never re-tagged).
+    untagged_links: u64 = 0,
     /// The stop is in force (frozen, evicted, or nothing left to stop).
     applied: bool = false,
     /// This daemon froze the cgroup (and owns the thaw).
     frozen: bool = false,
     /// It was evicted for storage (no cgroup to freeze).
     evicted: bool = false,
+    /// Write watch (soft, with a cgroup): the cgroup's write counter
+    /// (`writeCounter`) when the last scan started, and when to look next.
+    w_mark: u64 = 0,
+    w_set: bool = false,
+    watch_next_ms: i64 = 0,
+    /// Quiet instances: memory.current at the last look (a cheap read;
+    /// page-cache writes raise it) and when the full counters are due.
+    mem_last: u64 = 0,
+    full_next_ms: i64 = 0,
+    hot: bool = false,
+    /// Hard mode on XFS (`hardSlack`): usage at the previous kernel read,
+    /// when it last grew, and whether the writer was seen stopped by the
+    /// kernel just under the cap (sticky until usage drops out of the slack).
+    hard_prev: u64 = 0,
+    hard_grew_ms: i64 = 0,
+    at_wall: bool = false,
 };
+
+/// Bytes the cgroup has written (recursive): io.stat wbytes summed over
+/// devices plus memory.stat file_dirty (page-cache writes not written back
+/// yet, which io.stat does not see). Deleting a dirty file lowers it, so
+/// callers take deltas with saturation. Overwrites count; that only makes
+/// a rescan come early.
+pub fn writeCounter(io_stat: []const u8, mem_stat: []const u8) u64 {
+    var w: u64 = 0;
+    var lines = std.mem.tokenizeScalar(u8, io_stat, '\n');
+    while (lines.next()) |line| {
+        var f = std.mem.tokenizeScalar(u8, line, ' ');
+        while (f.next()) |kv| if (std.mem.startsWith(u8, kv, "wbytes=")) {
+            w +|= std.fmt.parseInt(u64, kv["wbytes=".len..], 10) catch 0;
+        };
+    }
+    var ml = std.mem.tokenizeScalar(u8, mem_stat, '\n');
+    while (ml.next()) |line| if (std.mem.startsWith(u8, line, "file_dirty ")) {
+        w +|= std.fmt.parseInt(u64, std.mem.trim(u8, line["file_dirty ".len..], " "), 10) catch 0;
+        break;
+    };
+    return w;
+}
+
+/// Write watch timing (ms): an instance that wrote since its last look is
+/// looked at again in `hot`, a quiet one in `idle`; a quiet one whose
+/// memory.current did not move gets the full counters every `full`.
+pub const WatchTiming = struct {
+    hot: i64 = 50,
+    idle: i64 = 100,
+    full: i64 = 500,
+    /// Work one pass may do, in reads: a quiet look costs 1, the full
+    /// counters `full_cost` (two files, memory.stat parsed). Instances left
+    /// over stay due and come first in the next pass (`WatchOut.cursor`).
+    budget: u32 = 256,
+    full_cost: u32 = 8,
+};
+
+/// One instance cgroup the write watch reads.
+pub const WatchSrc = struct { name: []const u8, inst: *Inst, cg_fd: i32 };
+
+pub const WatchOut = struct {
+    /// ms until the next pass is due.
+    next_ms: i64,
+    /// The instance that most needs a rescan now (marked dirty), if any.
+    target: ?[]const u8 = null,
+    /// Where the next pass starts (rotates past instances this pass did
+    /// not reach, so none starves).
+    cursor: usize = 0,
+};
+
+/// One write-watch pass: counter reads only (memory.current for quiet
+/// instances, io.stat + memory.stat for hot ones), no scan and no stop, so
+/// it stays cheap with hundreds of instances (bounded: a few small file
+/// reads per due instance). Soft instances with a completed scan and no
+/// stop in force only.
+pub fn watchPass(srcs: []const WatchSrc, limit: u64, now: i64, t: WatchTiming, cursor: usize) WatchOut {
+    if (limit == 0 or srcs.len == 0) return .{ .next_ms = t.idle };
+    var next: i64 = t.idle;
+    var best: ?[]const u8 = null;
+    var best_ratio: f64 = 0;
+    var spent: u32 = 0;
+    var k: usize = 0;
+    const start = cursor % srcs.len;
+    while (k < srcs.len) : (k += 1) {
+        const src = srcs[(start + k) % srcs.len];
+        const i = src.inst;
+        if (i.projid != 0 or i.applied or i.scanned_ms == 0) continue;
+        if (now < i.watch_next_ms) {
+            next = @min(next, i.watch_next_ms - now);
+            continue;
+        }
+        if (spent + t.full_cost > t.budget) {
+            // Out of budget: the rest is due now, first in the next pass.
+            return .{ .next_ms = 0, .target = best, .cursor = (start + k) % srcs.len };
+        }
+        // Quiet: one cheap read per look; the full counters only when it
+        // moved by 1 MiB or every `full` ms.
+        if (!i.hot and i.w_set) {
+            spent += 1;
+            var mb: [32]u8 = undefined;
+            const mc = std.fmt.parseInt(u64, std.mem.trim(u8, readAt(src.cg_fd, "memory.current", &mb) catch "0", " \n"), 10) catch 0;
+            const moved = (if (mc > i.mem_last) mc - i.mem_last else i.mem_last - mc) >= 1 << 20;
+            i.mem_last = mc;
+            if (!moved and now < i.full_next_ms) {
+                i.watch_next_ms = now + t.idle;
+                next = @min(next, t.idle);
+                continue;
+            }
+        }
+        spent += t.full_cost;
+        var ib: [4096]u8 = undefined;
+        var sb: [8192]u8 = undefined;
+        const ios = readAt(src.cg_fd, "io.stat", &ib) catch "";
+        const ms = readAt(src.cg_fd, "memory.stat", &sb) catch continue;
+        const w = writeCounter(ios, ms);
+        i.full_next_ms = now + t.full;
+        if (!i.w_set) {
+            i.w_mark = w;
+            i.w_set = true;
+        }
+        const d = w -| i.w_mark;
+        i.hot = d > 0;
+        i.watch_next_ms = now + if (d > 0) t.hot else t.idle;
+        next = @min(next, i.watch_next_ms - now);
+        if (!watchWantsScan(i.used, limit, d)) continue;
+        i.dirty = true;
+        const head: f64 = @floatFromInt(@max(limit -| i.used, 1));
+        const ratio = @as(f64, @floatFromInt(d)) / head;
+        if (best == null or ratio > best_ratio) {
+            best = src.name;
+            best_ratio = ratio;
+        }
+    }
+    return .{ .next_ms = next, .target = best, .cursor = start };
+}
+
+/// Read a small file under `dfd` (a cgroup dir) into `buf`.
+pub fn readAt(dfd: i32, name: [*:0]const u8, buf: []u8) ![]const u8 {
+    const rc = linux.openat(dfd, name, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(r) != .SUCCESS) return error.ReadFailed;
+        if (r == 0) break;
+        n += r;
+    }
+    return buf[0..n];
+}
+
+/// Write watch verdict for a soft instance: has it written enough since
+/// its last scan (`delta`) to need a rescan now? Past a quarter of what is
+/// left under the limit (at least 1 MiB of writes, so a quiet instance near
+/// its limit is not rescanned for every log line).
+pub fn watchWantsScan(used: u64, limit: u64, delta: u64) bool {
+    if (limit == 0 or delta == 0) return false;
+    const head = limit -| used;
+    return delta >= @max(head / 4, @min(@as(u64, 1 << 20), head));
+}
 
 /// Must the instance be stopped and refused? Hard mode lets an instance at
 /// its own cap run (the kernel refuses growth, it can delete files).
 pub fn stops(i: *const Inst) bool {
     return i.host_over or (i.exceeded and (i.projid == 0 or i.reason == .too_deep or i.reason == .scan_failed));
+}
+
+/// Does `i`'s stop differ from its verdict (storageSettle acts on it)?
+/// Never released before a first measurement (a restarted daemon keeps a
+/// recorded freeze until it has looked). A freeze or eviction with no
+/// verdict behind it is released whether or not the stop was ever
+/// confirmed (a turn that would not die leaves `applied` false), and a
+/// failed thaw (still `frozen`) is retried every tick.
+pub fn needsApply(i: *const Inst) bool {
+    const want = stops(i);
+    const need = want != i.applied or (!want and (i.frozen or i.evicted));
+    return need and (i.scanned_ms != 0 or want);
 }
 
 pub const Change = enum { none, exceeded, recovered };
@@ -104,9 +282,49 @@ pub const Limits = struct {
 /// stops it there).
 pub fn judge(i: *Inst, l: Limits) Change {
     const hard = i.projid != 0;
-    const over_b = l.bytes != 0 and (if (hard) i.used >= l.bytes else i.used > l.bytes);
+    // Hard: at the cap counts. XFS refuses an allocation a little under it
+    // (its preallocation), so there a writer the kernel stopped within
+    // `hardSlack` of the cap (`at_wall`, see noteHardRead) counts too.
+    const over_b = l.bytes != 0 and (if (hard) (i.used >= l.bytes or i.at_wall) else i.used > l.bytes);
     const over_i = l.inodes != 0 and (if (hard) i.inodes >= l.inodes else i.inodes > l.inodes);
     return setVerdict(i, over_b or over_i, if (over_b) .bytes else if (over_i) .inodes else .none);
+}
+
+/// 1/32 of the cap, at most 4 MiB.
+pub fn hardSlack(limit: u64) u64 {
+    return @min(limit / 32, 4 << 20);
+}
+
+/// How recently usage must have grown for a stall in the slack to count as
+/// the kernel refusing the writer (not an instance that just sits there).
+pub const wall_window_ms: i64 = 10_000;
+
+/// Hard mode, before `record`: a new kernel reading `used` for `i`. Only
+/// on XFS (`xfs`): usage that was growing and now stands still within
+/// `hardSlack` of the cap means the kernel refused the writer (EDQUOT /
+/// ENOSPC) under the cap: `at_wall`, kept until usage leaves the slack.
+/// Elsewhere (ext4 charges up to the cap exactly) never. Returns true when
+/// the caller should read it again on the next tick (it grew into the
+/// slack: the stall, if any, must be seen inside the window even once it
+/// is idle and read rarely).
+pub fn noteHardRead(i: *Inst, used: u64, limit: u64, xfs: bool, now: i64) bool {
+    defer i.hard_prev = used;
+    const grew = used > i.hard_prev;
+    if (grew) i.hard_grew_ms = now;
+    if (!xfs or limit == 0 or used +| hardSlack(limit) < limit) {
+        i.at_wall = false;
+        return false;
+    }
+    if (!grew and i.hard_grew_ms != 0 and now - i.hard_grew_ms <= wall_window_ms) i.at_wall = true;
+    return grew;
+}
+
+/// statfs f_type of the filesystem holding `fd` is XFS.
+pub fn isXfs(fd: i32) bool {
+    var buf: [120]u8 align(8) = undefined;
+    const rc = linux.syscall2(.fstatfs, @as(usize, @bitCast(@as(isize, fd))), @intFromPtr(&buf));
+    if (linux.errno(rc) != .SUCCESS) return false;
+    return std.mem.readInt(i64, buf[0..8], .little) == 0x58465342;
 }
 
 fn setVerdict(i: *Inst, over: bool, reason: Reason) Change {
@@ -138,6 +356,14 @@ pub fn writeWouldExceed(i: ?*const Inst, add: u64, limit: u64) bool {
 
 // ------------------------------------------------------------- scanner
 
+/// Every tree under instances/<name>/ the instance or its turns can write:
+/// the overlay upper and its work dir (full), the workspace, the agent home
+/// (turns: $HOME, bound at /opt/pelican/home on full, Landlock rw on light)
+/// and the light rung's TMPDIR. Both mechanisms count all of them: the soft
+/// scan walks them, the hard path tags them with the project id (+
+/// PROJINHERIT). Everything else in the instance dir is daemon-written.
+pub const trees = [_][:0]const u8{ "upper", "work", "workspace", "agent", "tmp" };
+
 const Frame = struct {
     fd: i32,
     buf: [4096]u8 align(8) = undefined,
@@ -155,7 +381,7 @@ pub const ScanOpts = struct {
     max_entries: u64 = 8_000_000,
 };
 
-/// One instance's incremental walk over `upper/` then `workspace/`.
+/// One instance's incremental walk over each of `trees` in turn.
 pub const Scan = struct {
     gpa: std.mem.Allocator,
     name: []u8,
@@ -171,7 +397,7 @@ pub const Scan = struct {
     entries: u64 = 0,
     started_ms: i64 = 0,
 
-    const subs = [_][:0]const u8{ "upper", "workspace" };
+    const subs = trees;
 
     /// `inst_fd` is the instance dir (owned by the scan from now on).
     pub fn init(gpa: std.mem.Allocator, name: []const u8, inst_fd: i32, opts: ScanOpts) !*Scan {
@@ -368,6 +594,8 @@ pub const Storage = struct {
     why: []const u8,
     /// Device of the data filesystem.
     data_dev: u64 = 0,
+    /// The data fs is XFS (hardSlack applies).
+    xfs: bool = false,
     insts: std.StringHashMapUnmanaged(Inst) = .empty,
     /// The soft scan in progress (one at a time).
     cur: ?*Scan = null,
@@ -382,7 +610,7 @@ pub const Storage = struct {
 
     pub fn init(gpa: std.mem.Allocator, data_fd: i32) Storage {
         const p = quota.probe(data_fd);
-        return .{ .gpa = gpa, .mode = if (p.enforced) .hard else .soft, .why = p.why, .data_dev = devOf(data_fd) };
+        return .{ .gpa = gpa, .mode = if (p.enforced) .hard else .soft, .why = p.why, .data_dev = devOf(data_fd), .xfs = isXfs(data_fd) };
     }
 
     pub fn deinit(self: *Storage) void {
@@ -437,7 +665,9 @@ pub const Storage = struct {
     /// Stopped and refused (see `stops`); null = allowed.
     pub fn blocks(self: *Storage, name: []const u8) ?*Inst {
         const i = self.insts.getPtr(name) orelse return null;
-        return if (stops(i)) i else null;
+        // A freeze in force (also one restored from its marker at startup,
+        // before the first scan) refuses too (jf2-turn).
+        return if (stops(i) or i.frozen) i else null;
     }
 
     pub fn hostUsed(self: *Storage) u64 {
@@ -547,11 +777,33 @@ pub const Storage = struct {
             const cand = quota.projidFor(name, attempt);
             if (!self.projidTaken(cand, name)) id = cand;
         }
-        for ([_][]const u8{ "workspace", "upper", "work" }) |sub|
-            quota.tagTree(io, self.gpa, d, sub, id, max_entries) catch return false;
+        // Every writable tree, made now when missing (the agent home is
+        // created at the first turn, tmp at a light launch) so it carries
+        // the id before anything writes there. Existing trees (an instance
+        // from before, a v0.1 agent home) are re-tagged recursively: this
+        // migration runs at each daemon start (hard_tried is per process).
+        var left: quota.Untagged = .{};
+        defer left.deinit(self.gpa);
+        for (trees) |sub| {
+            const mk = linux.mkdirat(d.handle, sub, 0o700);
+            if (linux.errno(mk) != .SUCCESS and linux.errno(mk) != .EXIST) return false;
+            quota.tagTree(io, self.gpa, d, sub, id, max_entries, &left) catch return false;
+        }
         quota.setLimit(data_fd, id, l.bytes, l.inodes) catch return false;
         i.projid = id;
+        i.untagged_bytes = left.bytes;
+        i.untagged_inodes = left.inodes;
+        i.untagged_links = left.links;
         return true;
+    }
+
+    /// A writable tree opened after setupHard (the agent home at a turn):
+    /// make sure it carries the instance's project id + PROJINHERIT.
+    /// No-op for a soft instance.
+    pub fn tagNew(self: *Storage, name: []const u8, dir_fd: i32) !void {
+        const i = self.insts.getPtr(name) orelse return;
+        if (i.projid == 0) return;
+        try quota.setProjid(dir_fd, i.projid, true);
     }
 
     fn projidTaken(self: *Storage, id: u32, except: []const u8) bool {
@@ -613,6 +865,30 @@ test "judge: soft bytes/inodes over and recover; hard at cap; 0 = unlimited" {
     var h: Inst = .{ .used = 20, .projid = quota.projidFor("h", 0) };
     try testing.expectEqual(Change.exceeded, judge(&h, .{ .bytes = 20, .inodes = 0 }));
     try testing.expect(!stops(&h)); // the kernel caps it; it may run and delete
+    // jf2-quota: XFS stops a writer just under the cap (preallocation).
+    const M: u64 = 1 << 20;
+    // jf2-quota r1: only on XFS, and only once the writer hit the wall
+    // (usage grew, then stood still in the slack); idle at 62/64 is not.
+    var x: Inst = .{ .used = 64 * M - 700 * 1024, .projid = 7 };
+    try testing.expectEqual(Change.none, judge(&x, .{ .bytes = 64 * M, .inodes = 0 }));
+    _ = noteHardRead(&x, 62 * M, 64 * M, true, 1000); // first look: grew from 0
+    _ = noteHardRead(&x, 63 * M, 64 * M, false, 2000); // ext4: never
+    try testing.expect(!x.at_wall);
+    var y: Inst = .{ .projid = 7 };
+    try testing.expect(noteHardRead(&y, 62 * M, 64 * M, true, 1000)); // re-read next tick
+    try testing.expect(!y.at_wall); // still growing
+    try testing.expect(!noteHardRead(&y, 62 * M, 64 * M, true, 2000));
+    try testing.expect(y.at_wall); // grew 1 s ago, now stalled: refused
+    y.used = 62 * M;
+    try testing.expectEqual(Change.exceeded, judge(&y, .{ .bytes = 64 * M, .inodes = 0 }));
+    _ = noteHardRead(&y, 62 * M, 64 * M, true, 60_000);
+    try testing.expect(y.at_wall); // sticky while in the slack
+    _ = noteHardRead(&y, 50 * M, 64 * M, true, 61_000);
+    y.used = 50 * M;
+    try testing.expectEqual(Change.recovered, judge(&y, .{ .bytes = 64 * M, .inodes = 0 }));
+    var idle: Inst = .{ .projid = 7, .hard_prev = 62 * M, .hard_grew_ms = 1000 };
+    _ = noteHardRead(&idle, 62 * M, 64 * M, true, 1000 + wall_window_ms + 1);
+    try testing.expect(!idle.at_wall); // sat there long: not the kernel's doing
 }
 
 test "scan failures fail closed: too deep at once, others after N" {
@@ -734,6 +1010,47 @@ test "scan: blocks not sizes, hard link once (across trees), symlink not followe
     try testing.expectEqual(@as(u64, 55), s.inodes);
 }
 
+test "jf2-quota: write watch counter and rescan trigger" {
+    const io_stat = "8:0 rbytes=10 wbytes=1000 rios=1 wios=2 dbytes=0 dios=0\n253:1 rbytes=0 wbytes=24 rios=0 wios=1\n";
+    const mem_stat = "anon 4096\nfile 8192\nfile_dirty 300\nfile_writeback 50\n";
+    try testing.expectEqual(@as(u64, 1324), writeCounter(io_stat, mem_stat));
+    try testing.expectEqual(@as(u64, 0), writeCounter("", ""));
+    const M: u64 = 1 << 20;
+    // 64 MiB limit, 8 MiB used: headroom 56 MiB, trigger at 14 MiB written.
+    try testing.expect(!watchWantsScan(8 * M, 64 * M, 13 * M));
+    try testing.expect(watchWantsScan(8 * M, 64 * M, 14 * M));
+    // Near the limit: at least 1 MiB of writes, or all that is left.
+    try testing.expect(!watchWantsScan(62 * M, 64 * M, M / 2));
+    try testing.expect(watchWantsScan(62 * M, 64 * M, M));
+    try testing.expect(watchWantsScan(64 * M - 100, 64 * M, 100));
+    try testing.expect(watchWantsScan(70 * M, 64 * M, 1));
+    try testing.expect(!watchWantsScan(0, 0, 1 << 40)); // unlimited
+    try testing.expect(!watchWantsScan(0, 64 * M, 0));
+}
+
+test "jf2-quota: the agent home, light tmp and overlay work dir count; daemon files do not" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const blob = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(blob);
+    @memset(blob, 'h');
+    try tmp.dir.createDirPath(io, "agent/.codex/sessions");
+    try tmp.dir.createDirPath(io, "tmp");
+    try tmp.dir.createDirPath(io, "work/index");
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/.codex/sessions/big", .data = blob });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tmp/t", .data = blob });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/index/w", .data = blob });
+    // Daemon-written files beside the trees are not the instance's.
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent.json", .data = blob });
+    const s = try Scan.init(testing.allocator, "t", try openTmpInst(&tmp), .{});
+    defer s.deinit();
+    _ = try runScan(s, 1000);
+    try testing.expect(s.bytes >= 3 * 64 * 1024 and s.bytes < 4 * 64 * 1024);
+    // .codex, sessions, big, t, index, w
+    try testing.expectEqual(@as(u64, 6), s.inodes);
+}
+
 test "scan: deep trees walk per level; too deep fails closed; inode cap stops early; entry cap" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -796,6 +1113,27 @@ test "openUnlinked: a deleted-but-open file is counted once, a linked one not" {
     try testing.expectEqual(@as(u64, 0), openUnlinked(testing.allocator, &.{me}, &.{dev +% 1}, 100_000));
 }
 
+test "jf2-quota r1: a freeze whose stop never completed is still released when the verdict clears" {
+    // Frozen, turn shutdown incomplete (applied false), verdict cleared.
+    var i: Inst = .{ .scanned_ms = 5, .frozen = true, .applied = false };
+    try testing.expect(needsApply(&i));
+    // Thaw failed: still frozen, so retried next tick.
+    try testing.expect(needsApply(&i));
+    i.frozen = false;
+    try testing.expect(!needsApply(&i)); // released
+    // Restored from the marker, not measured yet: kept.
+    var r: Inst = .{ .frozen = true, .applied = true };
+    try testing.expect(!needsApply(&r));
+    // Over its limit, stop pending: acted on (even unmeasured).
+    var o: Inst = .{ .exceeded = true, .reason = .bytes };
+    try testing.expect(needsApply(&o));
+    o.applied = true;
+    try testing.expect(!needsApply(&o));
+    // Evicted, then recovered: released too.
+    var e: Inst = .{ .scanned_ms = 1, .evicted = true };
+    try testing.expect(needsApply(&e));
+}
+
 test "frozen marker round trip" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -804,4 +1142,129 @@ test "frozen marker round trip" {
     try testing.expect(hasMarker(tmp.dir.handle));
     setMarker(tmp.dir.handle, false);
     try testing.expect(!hasMarker(tmp.dir.handle));
+}
+
+fn sub_write(d: std.Io.Dir, sub: []const u8, name: []const u8, data: []const u8) !void {
+    var x = try d.openDir(testing.io, sub, .{});
+    defer x.close(testing.io);
+    try x.writeFile(testing.io, .{ .sub_path = name, .data = data });
+}
+
+fn monoNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn medianNs(xs: []u64) u64 {
+    std.mem.sort(u64, xs, {}, std.sort.asc(u64));
+    return xs[xs.len / 2];
+}
+
+test "jf2-quota r1: a write-watch pass over 200 instances and a fast scan step stay within 5 ms" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const n = 200;
+    var insts: [n]Inst = undefined;
+    var srcs: [n]WatchSrc = undefined;
+    var names: [n][8]u8 = undefined;
+    var fds: [n]i32 = undefined;
+    // Cgroup-shaped dirs with the files the watch reads (sizes like a real
+    // cgroup's: io.stat with a few devices, a full memory.stat).
+    var mem_stat: std.ArrayList(u8) = .empty;
+    defer mem_stat.deinit(gpa);
+    for (0..40) |k| try mem_stat.print(gpa, "stat_{d} {d}\n", .{ k, k * 4096 });
+    try mem_stat.appendSlice(gpa, "file_dirty 0\n");
+    for (0..n) |k| {
+        const nm = try std.fmt.bufPrintZ(&names[k], "i{d}", .{k});
+        try tmp.dir.createDirPath(io, nm);
+        var sub = try tmp.dir.openDir(io, nm, .{});
+        defer sub.close(io);
+        try sub.writeFile(io, .{ .sub_path = "memory.current", .data = "123456789\n" });
+        try sub.writeFile(io, .{ .sub_path = "io.stat", .data = "8:0 rbytes=1 wbytes=4096 rios=1 wios=1 dbytes=0 dios=0\n253:0 rbytes=1 wbytes=8192 rios=1 wios=1 dbytes=0 dios=0\n" });
+        try sub.writeFile(io, .{ .sub_path = "memory.stat", .data = mem_stat.items });
+        const rc = linux.openat(tmp.dir.handle, nm, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        fds[k] = @intCast(rc);
+        insts[k] = .{ .used = 1 << 20, .scanned_ms = 1 };
+        srcs[k] = .{ .name = names[k][0..nm.len], .inst = &insts[k], .cg_fd = fds[k] };
+    }
+    defer for (fds) |fd| {
+        _ = linux.close(fd);
+    };
+    const limit: u64 = 64 << 20;
+    var quiet: [21]u64 = undefined;
+    var hot: [21]u64 = undefined;
+    var now: i64 = 1000;
+    // Marks set (every instance reached, over several passes).
+    var cur: usize = 0;
+    for (0..n) |_| {
+        const o = watchPass(&srcs, limit, now, .{}, cur);
+        cur = o.cursor;
+        if (o.next_ms > 0) break;
+    }
+    for (&insts) |*i| try testing.expect(i.w_set);
+    for (&quiet, &hot) |*q, *h| {
+        // Quiet pass: memory.current only.
+        now += 200;
+        for (&insts) |*i| i.full_next_ms = now + 10_000;
+        var t0 = monoNs();
+        _ = watchPass(&srcs, limit, now, .{}, cur);
+        q.* = monoNs() - t0;
+        // Hot pass: every instance due with full counters; one pass does
+        // its budget and leaves the rest for the next.
+        now += 200;
+        for (&insts) |*i| i.hot = true;
+        t0 = monoNs();
+        const out = watchPass(&srcs, limit, now, .{}, cur);
+        h.* = monoNs() - t0;
+        try testing.expect(out.target == null); // nothing grew
+        try testing.expectEqual(@as(i64, 0), out.next_ms); // more due
+        cur = out.cursor;
+    }
+    // The cursor rotates: a growing instance anywhere is found within
+    // n / (budget / full_cost) passes.
+    for (&insts) |*i| {
+        i.hot = true;
+        i.watch_next_ms = 0;
+    }
+    try sub_write(tmp.dir, "i150", "io.stat", "8:0 wbytes=99999999\n");
+    var found = false;
+    for (0..(n / 32) + 2) |_| {
+        now += 1;
+        const o = watchPass(&srcs, limit, now, .{}, cur);
+        cur = o.cursor;
+        if (o.target) |tg| if (std.mem.eql(u8, tg, "i150")) {
+            found = true;
+            break;
+        };
+    }
+    try testing.expect(found);
+    const qm = medianNs(&quiet);
+    const hm = medianNs(&hot);
+    std.debug.print("\njf2-quota watch pass, 200 instances: quiet median {d}us, all-hot median {d}us\n", .{ qm / 1000, hm / 1000 });
+    try testing.expect(qm < 5 * std.time.ns_per_ms);
+    try testing.expect(hm < 5 * std.time.ns_per_ms);
+
+    // A fast scan step (256 entries, what one fast-tick pass may walk).
+    try tmp.dir.createDirPath(io, "inst/workspace");
+    var ws = try tmp.dir.openDir(io, "inst/workspace", .{});
+    for (0..3000) |k| {
+        var nb: [16]u8 = undefined;
+        try ws.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&nb, "f{d}", .{k}), .data = "x" });
+    }
+    ws.close(io);
+    const ifd = linux.openat(tmp.dir.handle, "inst", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    const s = try Scan.init(gpa, "inst", @intCast(ifd), .{});
+    defer s.deinit();
+    var steps: [3]u64 = undefined;
+    for (&steps) |*st| {
+        const t0 = monoNs();
+        _ = try s.step(256);
+        st.* = monoNs() - t0;
+    }
+    const sm = medianNs(&steps);
+    std.debug.print("jf2-quota fast scan step (256 entries): median {d}us\n", .{sm / 1000});
+    try testing.expect(sm < 5 * std.time.ns_per_ms);
 }
