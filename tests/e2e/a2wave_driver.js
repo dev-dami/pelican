@@ -153,8 +153,17 @@ function sampleStatus() {
   });
 }
 
+// Sum over instances of memory.pressure "full" stall (µs) — time every task
+// of an instance waited on memory (reclaim under memory.high).
+function memStallUs() {
+  let sum = 0;
+  for (const d of instanceDirs()) { const m = /full .*total=(\d+)/.exec(rd(path.join(d.dir, 'memory.pressure'))); if (m) sum += +m[1]; }
+  return sum;
+}
+
 // ---- main --------------------------------------------------------------------
 (async () => {
+  const stall0 = memStallUs();
   let done = false;
   const cgLoop = (async () => { while (!done) { sampleCgroups(); await sleep(250); } })();
   const stLoop = (async () => { while (!done) { await sampleStatus(); await sleep(2000); } })();
@@ -164,12 +173,13 @@ function sampleStatus() {
   await sleep(2000); sampleCgroups(); await sampleStatus();
   done = true; await cgLoop; await stLoop;
   const elapsed = (now() - t0) / 1000;
+  const memStallS = (memStallUs() - stall0) / 1e6;
   const summary = { phase: PHASE, mode: MODE, agents: AGENTS.length, elapsed_s: elapsed, turns: turns.length,
     failed: turns.filter((r) => r.rc !== 0 || r.ok === false).map((r) => ({ name: r.name, k: r.k, rc: r.rc, err: r.err.slice(-300) })),
     ...S, idle_busy_n: S.idle_busy.length, idle_busy: S.idle_busy.slice(0, 10), status_last: S.status[S.status.length - 1] || null,
     limit_max: Math.max(0, ...S.status.map((s) => s.limit)), limit_min: Math.min(...S.status.map((s) => s.limit).concat([1e9])),
     status_live_over_limit: S.status.filter((s) => s.live > s.limit).length,
-    status_n: S.status.length, gate_held: S.status.filter((s) => /^held/.test(s.gate || '')).length };
+    status_n: S.status.length, mem_stall_s: memStallS, mem_stall_per_turn_s: memStallS / Math.max(1, turns.length), gate_held: S.status.filter((s) => /^held/.test(s.gate || '')).length };
   delete summary.status;
   fs.writeFileSync(process.env.OUT, JSON.stringify(summary));
   fs.writeFileSync(process.env.OUT + '.status', JSON.stringify(S.status));

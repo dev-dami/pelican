@@ -305,6 +305,8 @@ for ph in a b; do
   check "phase $ph: no process in an idle instance between turns (cgroup sampler, $(J .samples "$s") samples)" test "$(J .idle_busy_n "$s")" -eq 0 || diag "$(J -c '.idle_busy' "$s")"
   check "phase $ph: live turns never above K (sampler max $(J .live_max "$s"), K $(J .limit_min "$s")..$(J .limit_max "$s"))" \
     test "$(J .live_over_k "$s")" -eq 0 -a "$(J .status_live_over_limit "$s")" -eq 0
+  check "phase $ph: turns do not stall on memory (instances' memory.pressure full: $(J '.mem_stall_per_turn_s*100|round/100' "$s") s per turn <= 1 s)" \
+    jq -e '.mem_stall_per_turn_s <= 1' "$s" >/dev/null
   check "phase $ph: no real key in a live agent process's environ ($(J .environ_checked "$s") environs read)" test "$(J '.key_hits | length' "$s")" -eq 0
 done
 nb_ag="$(tr ',' '\n' <<<"$burst_csv" | wc -l)"
@@ -394,6 +396,7 @@ res="$work/results.txt"
   echo "| auto K after phase a | $learned_a |"
   echo "| learned after phase b | $learned_b |"
   echo "| CPU-s/turn learned (c_turn) vs measured | $(jq -r '.c_turn_ms/1000' <<<"$learned_b") vs a $(bc -l <<<"scale=2; ($cpu1 - $cpu0) / 1000000 / $(J .turns "$sa")"), b $(bc -l <<<"scale=2; ($cpu3 - $cpu2) / 1000000 / $(J .turns "$sb_json")") (instances' cgroups, cpu.stat) |"
+  echo "| memory stall (instances' memory.pressure full) per turn | a $(J '.mem_stall_per_turn_s*100|round/100' "$sa") s, b $(J '.mem_stall_per_turn_s*100|round/100' "$sb_json") s |"
   echo "| status samples with the PSI gate held | a $(J .gate_held "$sa")/$(J .status_n "$sa"), b $(J .gate_held "$sb_json")/$(J .status_n "$sb_json") |"
   echo "| phase b max wait / max turns one instance started while another was ready | ${b_wait_max} ms / ${b_rr_max} |"
   echo "| disk per agent | $(( disk_kb / N )) KiB (data/instances total $((disk_kb >> 10)) MiB) |"

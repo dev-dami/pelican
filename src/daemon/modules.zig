@@ -1436,6 +1436,18 @@ pub const Modules = struct {
 
     // ---- governor ----
 
+    /// The governor's guaranteed memory for an instance: instance.memory_min,
+    /// raised while a turn runs to that turn's admitted reservation (m_live of
+    /// its agent kind). Turn admission already counted the reservation
+    /// against the budget; without the floor the elastic split could hand a
+    /// claude turn (~115 MiB) a fair share like 67 MiB as memory.high, and
+    /// with no swap it stalls in reclaim for tens of seconds (a2-e2e).
+    fn turnFloor(self: *Modules, id: []const u8) u64 {
+        const base_min = self.cfg.instance.memory_min;
+        const lv = self.adm.live.get(id) orelse return base_min;
+        return @max(base_min, self.adm.learner.mLive(admission.config(self), lv.kind));
+    }
+
     fn snapshot(self: *Modules, a: std.mem.Allocator, extra: ?governor.Request) !governor.Snapshot {
         const ids = try self.st.reg.list(a);
         var insts: std.ArrayList(governor.Instance) = .empty;
@@ -1457,7 +1469,7 @@ pub const Modules = struct {
             var gi: governor.Instance = .{
                 .id = id,
                 .state = if (in_turn) .running else st,
-                .memory_min = @min(self.cfg.instance.memory_min, meta.memory_max),
+                .memory_min = @min(self.turnFloor(id), meta.memory_max),
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
                 .cpu_weight = meta.cpu_weight,
