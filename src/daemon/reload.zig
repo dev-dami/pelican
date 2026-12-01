@@ -78,6 +78,7 @@ pub const launch_keys = [_][]const u8{
 pub const turn_keys = [_][]const u8{
     "agents.max_tokens_per_day",
     "agents.gateway.extra_paths",
+    "agents.gateway.max_request_body",
     "agents.gateway.anthropic_upstream",
     "agents.gateway.openai_upstream",
     "agents.gateway.allow_http_loopback",

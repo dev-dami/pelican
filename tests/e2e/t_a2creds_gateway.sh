@@ -236,6 +236,23 @@ check "no real key in the daemon log" bash -c "! grep -qF -e '$key_cl' -e '$key_
 check "no real key anywhere in the data dir (agent homes and workspaces included)" \
   bash -c "! grep -rlF -e '$key_cl' -e '$key_cx' '$PELICAN_DATA_DIR'"
 
+# --- under a budget the OpenAI body's max_output_tokens goes with a Content-Length (jf2-cl)
+# A budget below the 128000 implicit output: the gateway inserts (or caps)
+# max_output_tokens, buffers the body and sends its new length, never chunked.
+out="$(P config set agents.max_tokens_per_day=50000 2>&1)"; check "config set agents.max_tokens_per_day=50000" test $? -eq 0 || diag "$out"
+toolcmd "true"
+out="$(P turn xa "codex-capped-$$" 2>&1)"; rc=$?
+check "codex under a budget: a turn through the gateway exits 0" test $rc -eq 0 || diag "rc=$rc ${out:0:1500}"
+# shellcheck disable=SC2016
+cl_ok='const L=require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n").map(l=>{try{return JSON.parse(l)}catch{return {}}});
+const x=L.filter(e=>typeof e.body==="string"&&e.body.includes(process.argv[2])&&/"max_output_tokens":\s*[0-9]+/.test(e.body)).pop();
+if(!x){console.log("no capped request");process.exit(1)}
+console.log("cl="+x.cl+" te="+x.te+" bytes="+Buffer.byteLength(x.body)+" "+(x.body.match(/"max_output_tokens":\s*[0-9]+/)||[""])[0]);
+process.exit(!x.te&&x.cl!==undefined&&+x.cl===Buffer.byteLength(x.body)?0:1)'
+res="$(node -e "$cl_ok" "$reqlog" "codex-capped-$$" 2>&1)"; rc=$?
+check "codex under a budget: upstream got max_output_tokens with a correct Content-Length, no Transfer-Encoding" test $rc -eq 0 || diag "$res"
+diag "capped request: $res"
+
 # --- daily budget ------------------------------------------------------------------------
 out="$(P config set agents.max_tokens_per_day=1 2>&1)"; check "config set agents.max_tokens_per_day=1" test $? -eq 0 || diag "$out"
 toolcmd "true"

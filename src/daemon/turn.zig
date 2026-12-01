@@ -1218,6 +1218,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .openai = if (kind == .codex) route else null,
             .global_max = m.cfg.security.egress_max_connections,
             .extra_paths = m.cfg.agents.@"gateway.extra_paths",
+            .max_request_body = m.cfg.agents.@"gateway.max_request_body",
             .max_tokens_per_day = m.cfg.agents.max_tokens_per_day,
             .instance = name,
             .day_base = dayTokens(am, utcDay()),
