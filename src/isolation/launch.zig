@@ -308,6 +308,8 @@ const Plan = struct {
     rlimits: []const root.Rlimit = &.{},
     /// Child ends for fd 0,1,2; -1 = inherit.
     stdio: [3]fd_t = .{ -1, -1, -1 },
+    /// fd 0 becomes the controlling tty (Exec.ctty).
+    ctty: bool = false,
     sync_rd: fd_t = -1,
     sync_wr: fd_t = -1,
     err_wr: fd_t = -1,
@@ -578,6 +580,12 @@ fn setupRootfs(p: *const Plan, ws_fd: fd_t) void {
         if (!sys.ok(mrc) and !std.mem.eql(u8, std.mem.span(n[0]), "/dev/tty")) fail(p, std.mem.span(n[1]), sys.errnoOf(mrc));
     }
     for (dev_links) |l| check(p, linux.symlinkat(l[0], linux.AT.FDCWD, l[1]), "symlink in /dev");
+    // A devpts of its own (dx-env): the daemon opens a terminal's pty from
+    // it (proc --tty, pelican term), so `tty` names /dev/pts/N inside. Best
+    // effort: without it a terminal uses the host's ptmx (no name inside).
+    mkdirOk(p, "dev/pts");
+    if (sys.ok(linux.mount("devpts", "dev/pts", "devpts", linux.MS.NOSUID | linux.MS.NOEXEC, @intFromPtr(@as(Z, "newinstance,ptmxmode=0666,mode=0620")))))
+        _ = linux.symlinkat("pts/ptmx", linux.AT.FDCWD, "dev/ptmx");
     mkdirOk(p, "dev/shm");
     check(p, linux.mount("tmpfs", "dev/shm", "tmpfs", linux.MS.NOSUID | linux.MS.NODEV, @intFromPtr(@as(Z, "mode=1777"))), "mount /dev/shm");
     check(p, linux.mount("tmpfs", "tmp", "tmpfs", linux.MS.NOSUID | linux.MS.NODEV, @intFromPtr(@as(Z, "mode=1777"))), "mount /tmp tmpfs");
@@ -615,6 +623,9 @@ fn setupStdio(p: *const Plan) void {
         if (fd < 0) continue;
         check(p, linux.dup3(fd, @intCast(target), 0), "stdio dup3");
     }
+    // After setsid (every mode calls it first): the pty slave on fd 0
+    // becomes the session's controlling terminal.
+    if (p.ctty) check(p, linux.ioctl(0, 0x540E, 0), "TIOCSCTTY");
 }
 
 fn applyRlimits(p: *const Plan) void {
@@ -1389,6 +1400,7 @@ fn preparePlan(arena: std.mem.Allocator, x: root.Exec, mode: Mode, pol: *const P
     }
     var plan: Plan = .{
         .mode = mode,
+        .ctty = x.ctty,
         .argv = try cstrs(arena, x.argv),
         .envp = try cstrs(arena, x.env),
         .exec_paths = try execCandidates(arena, x.argv[0], x.env),

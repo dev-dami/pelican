@@ -36,6 +36,7 @@ const be = @import("backend.zig");
 const fsx = @import("fsx.zig");
 const modules = @import("modules.zig");
 const turn_mod = @import("turn.zig");
+const session_mod = @import("session.zig");
 const loop_mod = @import("loop.zig");
 const Modules = modules.Modules;
 const snap = store.snapshot;
@@ -92,6 +93,60 @@ fn openRoot(inst: i32, make: bool) !?i32 {
 
 fn z(a: std.mem.Allocator, s: []const u8) [:0]const u8 {
     return a.dupeZ(u8, s) catch "";
+}
+
+// ---- sessions (dx-env) ----------------------------------------------------------
+
+/// Every session of the instance, in a checkpoint: a JSON array of the
+/// session files (session.encode), `agent.json` beside it holding the
+/// primary one for older daemons.
+const sessions_file = "sessions.json";
+
+const NamedMeta = struct { name: []const u8, meta: turn_mod.Meta };
+
+fn sessionsBlob(m: *Modules, a: std.mem.Allocator, name: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(a, '[');
+    var first = true;
+    for (session_mod.list(m, a, name)) |sn| {
+        const meta = session_mod.read(m, a, name, sn) orelse continue;
+        if (!first) try out.append(a, ',');
+        first = false;
+        try out.appendSlice(a, try session_mod.encode(a, sn, meta));
+    }
+    try out.append(a, ']');
+    return out.items;
+}
+
+fn liveSessions(m: *Modules, a: std.mem.Allocator, name: []const u8) []const NamedMeta {
+    var out: std.ArrayList(NamedMeta) = .empty;
+    for (session_mod.list(m, a, name)) |sn| if (session_mod.read(m, a, name, sn)) |x|
+        out.append(a, .{ .name = sn, .meta = x }) catch {};
+    return out.items;
+}
+
+/// A checkpoint's sessions: its sessions.json, else (written by an older
+/// daemon) its agent.json as session `default`.
+fn ckSessions(a: std.mem.Allocator, cfd: i32, man: snap.Manifest) []const NamedMeta {
+    var out: std.ArrayList(NamedMeta) = .empty;
+    if (snap.readSmall(a, cfd, sessions_file, 32 * 64 * 1024)) |text| {
+        const arr = std.json.parseFromSliceLeaky([]const std.json.Value, a, text, .{}) catch &.{};
+        for (arr) |v| {
+            if (v != .object) continue;
+            const sn = v.object.get("session") orelse continue;
+            if (sn != .string) continue;
+            const bytes = std.json.Stringify.valueAlloc(a, v, .{}) catch continue;
+            const meta = session_mod.decode(a, sn.string, bytes) orelse continue;
+            out.append(a, .{ .name = sn.string, .meta = meta }) catch {};
+        }
+        return out.items;
+    }
+    if (!man.agent) return &.{};
+    const text = snap.readSmall(a, cfd, "agent.json", 64 * 1024) orelse return &.{};
+    var meta = std.json.parseFromSliceLeaky(turn_mod.Meta, a, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return &.{};
+    if (meta.session == null) meta.session = man.session;
+    out.append(a, .{ .name = session_mod.default_name, .meta = meta }) catch {};
+    return out.items;
 }
 
 pub const Entry = struct { name: []const u8, manifest: snap.Manifest };
@@ -352,9 +407,13 @@ fn create(m: *Modules, a: std.mem.Allocator, name: []const u8, want: ?[]const u8
     // grown between the measurement and the copy).
     if (st.bytes > ms.bytes) if (storageRefusal(m, a, "checkpoint", name, ms.bytes, mine, st.bytes)) |r| return r;
     const am = turn_mod.readMeta(m, a, name);
-    if (am != null) {
-        const text = snap.readSmall(a, inst, "agent.json", 64 * 1024) orelse return be.fail(J, protocol.code.internal, "checkpoint: cannot read agent.json");
+    if (am) |x| {
+        // dx-env: agent.json is the primary session (as older daemons
+        // wrote it); sessions.json holds every session.
+        const text = turn_mod.metaJson(a, x) catch return be.fail(J, protocol.code.internal, "out of memory");
         snap.writeAtomic(tfd, "agent.json", text, 0o600) catch |e| return copyFail(a, "checkpoint (agent.json)", e, &st);
+        const all = sessionsBlob(m, a, name) catch return be.fail(J, protocol.code.internal, "out of memory");
+        snap.writeAtomic(tfd, sessions_file, all, 0o600) catch |e| return copyFail(a, "checkpoint (sessions)", e, &st);
     }
     const man: snap.Manifest = .{
         .name = ck,
@@ -475,28 +534,38 @@ fn restore(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) 
     // An earlier restore a crash interrupted: finished (or rolled back)
     // first; buildStage would otherwise drop its stage.
     _ = snap.finishRestore(m.gpa, inst, root, null) catch |e| return failf(a, protocol.code.internal, "restore {s}: an earlier interrupted restore could not be finished ({s}); see the daemon log", .{ name, @errorName(e) });
-    // The agent.json the restored instance gets: the checkpoint's config
-    // and session; usage counters stay (accounting).
-    var agent_json: ?[]const u8 = null;
-    if (turn_mod.readMeta(m, a, name)) |cur| {
-        var nm = cur;
-        if (man.agent) {
-            const text = snap.readSmall(a, cfd, "agent.json", 64 * 1024) orelse "";
-            const old = std.json.parseFromSliceLeaky(turn_mod.Meta, a, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
-            nm.session = if (old) |x| x.session else man.session;
-            if (old) |x| {
-                nm.model = x.model;
-                nm.tools = x.tools;
-                nm.fork_session = x.fork_session;
-            }
-        } else {
-            // Checkpointed before it was an agent with a session: the home
-            // that held the session is gone, so the next turn starts anew.
+    // dx-env: the sessions the restored instance gets (written after the
+    // swap): each checkpointed session's config and harness session, the
+    // live usage counters kept (accounting). A session opened since keeps
+    // its config but starts anew (the home that held it is rolled back);
+    // one closed since comes back.
+    var restored: std.ArrayList(NamedMeta) = .empty;
+    if (session_mod.any(m, a, name)) {
+        const ck_sess = ckSessions(a, cfd, man);
+        for (session_mod.list(m, a, name)) |sn| {
+            var nm = session_mod.read(m, a, name, sn) orelse continue;
             nm.session = null;
             nm.fork_session = false;
+            for (ck_sess) |c| if (std.mem.eql(u8, c.name, sn)) {
+                nm.kind = c.meta.kind;
+                nm.session = c.meta.session;
+                nm.fork_session = c.meta.fork_session;
+                nm.model = c.meta.model;
+                nm.tools = c.meta.tools;
+                nm.mcp = c.meta.mcp;
+                nm.hooks = c.meta.hooks;
+                nm.settings = c.meta.settings;
+            };
+            restored.append(a, .{ .name = sn, .meta = nm }) catch {};
         }
-        agent_json = std.json.Stringify.valueAlloc(a, nm, .{ .emit_null_optional_fields = false }) catch return be.fail(J, protocol.code.internal, "out of memory");
+        for (ck_sess) |c| {
+            const have = for (restored.items) |r| {
+                if (std.mem.eql(u8, r.name, c.name)) break true;
+            } else false;
+            if (!have) restored.append(a, c) catch {};
+        }
     }
+    const agent_json: ?[]const u8 = null;
     // Crash-safe: the whole checkpoint is copied into a stage beside the
     // live trees first (a failure here leaves the instance as it was),
     // then swapped in by renames (snapshot.buildStage / finishRestore).
@@ -508,6 +577,8 @@ fn restore(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) 
         m.say("restore {s}: swap stopped: {s}; finished at the next daemon start", .{ name, @errorName(e) });
         return failf(a, protocol.code.internal, "restore {s}: the swap stopped ({s}); the daemon finishes it at its next start (or retry the restore)", .{ name, @errorName(e) });
     };
+    for (restored.items) |r| session_mod.write(m, a, name, r.name, r.meta) catch |e|
+        m.say("restore {s}: session {s} could not be saved: {s}", .{ name, r.name, @errorName(e) });
     m.stor.markDirty(name);
     var state: []const u8 = "evicted";
     if (was_running) switch (m.backend().lifecycle(a, name, .@"resume")) {
@@ -558,11 +629,14 @@ fn fork(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
     } else if (m.turns.map.contains(src)) {
         return failf(a, protocol.code.busy, "a turn is running on '{s}'; fork it when the turn ends, or fork a checkpoint (--from)", .{src});
     }
-    const am: ?turn_mod.Meta = if (man) |mf| blk: {
-        if (!mf.agent) break :blk null;
-        const text = snap.readSmall(a, from, "agent.json", 64 * 1024) orelse break :blk null;
-        break :blk std.json.parseFromSliceLeaky(turn_mod.Meta, a, text, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
-    } else turn_mod.readMeta(m, a, src);
+    // dx-env: every session of the source (or of the checkpoint) goes with
+    // the fork; the primary one (`default`, else the first) is its spawn's.
+    const sess: []const NamedMeta = if (man) |mf| ckSessions(a, from, mf) else liveSessions(m, a, src);
+    const primary: ?NamedMeta = if (sess.len == 0) null else blk: {
+        for (sess) |x| if (std.mem.eql(u8, x.name, session_mod.default_name)) break :blk x;
+        break :blk sess[0];
+    };
+    const am: ?turn_mod.Meta = if (primary) |x| x.meta else null;
 
     var ms: snap.Stats = .{};
     measureParts(m, a, from, &ms) catch |e| return copyFail(a, "fork (measure)", e, &ms);
@@ -577,6 +651,7 @@ fn fork(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
         .cpu_weight = meta.cpu_weight,
         .caller = req.caller,
         .agent = if (am) |x| .{ .kind = x.kind, .model = x.model, .tools = x.tools } else null,
+        .session = if (primary) |x| x.name else null,
     };
     const row = switch (m.backend().spawn(a, spec)) {
         .ok => |r| r,
@@ -622,15 +697,25 @@ fn fork(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
     // The copy on disk before agent.json makes the new instance usable.
     syncCopy(ninst) catch return be.fail(J, protocol.code.internal, "fork: syncfs failed");
     var lineage: []const u8 = "";
-    if (am) |x| {
-        var nm: turn_mod.Meta = .{ .kind = x.kind, .model = x.model, .tools = x.tools, .session = x.session };
+    var renamed_claude = false;
+    var dropped_codex = false;
+    for (sess) |sx| {
+        const x = sx.meta;
+        var nm: turn_mod.Meta = .{ .kind = x.kind, .model = x.model, .tools = x.tools, .mcp = x.mcp, .hooks = x.hooks, .settings = x.settings, .session = x.session };
         if (x.session != null) {
             nm.fork_session = true;
-            lineage = if (std.mem.eql(u8, x.kind, "codex")) "codex exec fork" else "claude --resume --fork-session";
-            if (std.mem.eql(u8, x.kind, "claude") and m.rung != .full) renameClaudeProject(m, a, src, new, ninst);
-            if (std.mem.eql(u8, x.kind, "codex") and m.rung != .full) dropCodexIndex(m, ninst);
+            if (am != null and std.mem.eql(u8, x.kind, am.?.kind) and lineage.len == 0)
+                lineage = if (std.mem.eql(u8, x.kind, "codex")) "codex exec fork" else "claude --resume --fork-session";
+            if (std.mem.eql(u8, x.kind, "claude") and m.rung != .full and !renamed_claude) {
+                renameClaudeProject(m, a, src, new, ninst);
+                renamed_claude = true;
+            }
+            if (std.mem.eql(u8, x.kind, "codex") and m.rung != .full and !dropped_codex) {
+                dropCodexIndex(m, ninst);
+                dropped_codex = true;
+            }
         }
-        turn_mod.writeMeta(m, a, new, nm) catch |e| return be.fromError(J, a, "agent", "write agent.json", e);
+        session_mod.write(m, a, new, sx.name, nm) catch |e| return be.fromError(J, a, "agent", "write the session files", e);
     }
     m.stor.markDirty(new);
     done = true;

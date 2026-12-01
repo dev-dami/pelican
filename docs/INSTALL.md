@@ -217,7 +217,7 @@ into each instance (no copy). Install the CLIs on the host, then:
 claude = ""        # "" = found in the daemon's PATH; symlinks are resolved
 codex = ""         # the native binary; an npm wrapper (codex.js) is resolved
 turn_timeout = "10m"
-# max_tokens_per_day = 0    # per instance, input + output tokens per UTC day (0 = no budget)
+# max_tokens_per_day = 0    # per instance (all its sessions together), input + output tokens per UTC day (0 = no budget)
 
 [agents.creds]
 claude_api_key_file = "/etc/pelican/claude.key"
@@ -591,6 +591,51 @@ instead of running to `agents.turn_timeout`. All keys apply live
 `turns: live L/K`, the queue, the learned numbers and the PSI gate.
 `pelican turn --detach` returns once the turn is queued or started; follow it
 with `pelican await '<name>.*'`.
+
+### Services, exec and several sessions in one instance (v0.3, dx-env)
+
+An agent instance is a full environment: start a dev server next to the
+agent, exec into it, and run more than one agent session:
+
+```
+pelican spawn helper --agent claude
+pelican proc start helper web -- python3 -m http.server 8000
+pelican exec helper -- curl -s http://127.0.0.1:8000/   # same loopback and pid space
+pelican session open helper review --agent claude
+pelican turn helper "review the last commit" --session review
+pelican proc ls helper
+pelican proc attach helper web       # replays its output, follows it
+pelican proc kill helper web         # the namespace anchor exits with the last process
+```
+
+While something runs in an agent instance, a small namespace anchor
+(`pelican __anchor`, the daemon binary itself) holds its namespaces; turns
+join them. With nothing running it is gone, so an idle agent instance still
+costs no process. On the full rung the anchor binary is bound read-only into
+the instance, so every directory on the daemon binary's path must be
+root-owned and not group/other-writable (true for /usr/local/bin).
+
+The daily token budget (`agents.max_tokens_per_day`) counts every session
+of the instance together (`instances/<n>/usage.json`); opening a new session
+or closing one does not reset or reduce the day's total. Each session's own
+counts are shown for information.
+
+Named processes are contained by their cgroup leaf. On a host without an
+instance cgroup (rootless without delegation) the instance has its own pid
+namespace instead: when a named process exits, the rest of its session is
+killed with it, and tasks that left their session (daemonized) count toward
+the 32-process limit until the namespace anchor ends. The anchor is not
+dumpable (no same-uid ptrace or /proc reads); without a pid namespace a
+process of the workload uid could still signal it: the daemon then stops the
+instance's processes and logs it, and the next `proc start` or turn starts
+a fresh anchor. Terminals on the full rung get the instance's own devpts, so
+`tty` prints `/dev/pts/N`; TIOCSTI and TIOCLINUX (typing into a terminal)
+fail with EPERM in every sandbox.
+
+`pelican term helper` opens an interactive shell in the instance (a pty;
+Ctrl-] detaches). Services survive a daemon crash or upgrade restart: they
+are re-adopted and listed (`pelican proc ls`), their output replayed; a
+clean `pelican daemon stop` hibernates instances as before.
 
 ### Resource profiles (`[profiles.<name>]`)
 

@@ -60,6 +60,20 @@ pub const Method = enum {
     restore,
     /// A new instance from a checkpoint or the current state (card d5-fork).
     fork,
+    /// Named processes of an instance (card dx-env, feature `proc`).
+    proc_start,
+    proc_list,
+    /// Streamed: replays the output ring from `since`, then live output.
+    /// Also re-attaches to a durable exec (feature `durable`; ADR 0002 §1/§7).
+    proc_attach,
+    proc_input,
+    proc_signal,
+    /// A terminal's window size (feature `pty`).
+    proc_resize,
+    /// Agent sessions of an instance (card dx-env, feature `sessions`).
+    session_open,
+    session_list,
+    session_close,
     /// Streamed uploads (card dx-limits, feature `uploads`): a prompt or a
     /// workspace file sent in chunks, resumable by offset.
     upload_begin,
@@ -67,22 +81,28 @@ pub const Method = enum {
     upload_raw,
     upload_commit,
     upload_abort,
-    /// Re-attach to a durable process (feature `durable`; ADR 0002 §1/§7).
-    proc_attach,
     /// dx-net (feature `ports`): authenticated port forwarding.
     port_forward,
     port_close,
     port_list,
 
-    /// Dotted wire names (`config.reload`, `upload.begin`, ...).
+    /// Dotted wire names (`config.reload`, `proc.start`, `upload.begin`, ...).
     const dotted = [_]struct { m: Method, w: []const u8 }{
         .{ .m = .config_reload, .w = "config.reload" },
+        .{ .m = .proc_start, .w = "proc.start" },
+        .{ .m = .proc_list, .w = "proc.list" },
+        .{ .m = .proc_attach, .w = "proc.attach" },
+        .{ .m = .proc_input, .w = "proc.input" },
+        .{ .m = .proc_signal, .w = "proc.signal" },
+        .{ .m = .proc_resize, .w = "proc.resize" },
+        .{ .m = .session_open, .w = "session.open" },
+        .{ .m = .session_list, .w = "session.list" },
+        .{ .m = .session_close, .w = "session.close" },
         .{ .m = .upload_begin, .w = "upload.begin" },
         .{ .m = .upload_data, .w = "upload.data" },
         .{ .m = .upload_raw, .w = "upload.raw" },
         .{ .m = .upload_commit, .w = "upload.commit" },
         .{ .m = .upload_abort, .w = "upload.abort" },
-        .{ .m = .proc_attach, .w = "proc.attach" },
         .{ .m = .port_forward, .w = "port.forward" },
         .{ .m = .port_close, .w = "port.close" },
         .{ .m = .port_list, .w = "port.list" },
@@ -103,8 +123,9 @@ pub const Method = enum {
     }
 };
 
-/// Features this daemon implements (hello/status `features`; ADR 0002).
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "profiles", "ports" };
+/// Features this daemon implements (hello/status `features`; ADR 0002
+/// "protocol negotiation"): dx-limits, dx-env, dx-profiles, dx-net.
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "profiles", "ports" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -618,6 +639,37 @@ const param_rules = [_]ParamRule{
     .{ .method = .await, .key = "topic", .kind = .string },
     .{ .method = .await, .key = "timeout_ms", .kind = .uint },
     .{ .method = .await, .key = "count", .kind = .uint },
+    .{ .method = .spawn, .key = "session", .kind = .string },
+    .{ .method = .turn, .key = "session", .kind = .string },
+    .{ .method = .proc_start, .key = "instance", .kind = .string },
+    .{ .method = .proc_start, .key = "name", .kind = .string },
+    .{ .method = .proc_start, .key = "argv", .kind = .str_array },
+    .{ .method = .proc_start, .key = "env", .kind = .str_array },
+    .{ .method = .proc_start, .key = "cwd", .kind = .string },
+    .{ .method = .proc_start, .key = "restart", .kind = .string },
+    .{ .method = .proc_list, .key = "instance", .kind = .string },
+    .{ .method = .proc_attach, .key = "instance", .kind = .string },
+    .{ .method = .proc_attach, .key = "proc", .kind = .string },
+    .{ .method = .proc_attach, .key = "since", .kind = .uint },
+    .{ .method = .proc_input, .key = "instance", .kind = .string },
+    .{ .method = .proc_input, .key = "proc", .kind = .string },
+    .{ .method = .proc_input, .key = "data", .kind = .string },
+    .{ .method = .proc_input, .key = "eof", .kind = .boolean },
+    .{ .method = .proc_signal, .key = "instance", .kind = .string },
+    .{ .method = .proc_signal, .key = "proc", .kind = .string },
+    .{ .method = .proc_signal, .key = "signal", .kind = .string },
+    .{ .method = .proc_resize, .key = "instance", .kind = .string },
+    .{ .method = .proc_resize, .key = "proc", .kind = .string },
+    .{ .method = .proc_resize, .key = "rows", .kind = .uint },
+    .{ .method = .proc_resize, .key = "cols", .kind = .uint },
+    .{ .method = .session_open, .key = "instance", .kind = .string },
+    .{ .method = .session_open, .key = "session", .kind = .string },
+    .{ .method = .session_open, .key = "agent", .kind = .string },
+    .{ .method = .session_open, .key = "model", .kind = .string },
+    .{ .method = .session_open, .key = "tools", .kind = .str_array },
+    .{ .method = .session_list, .key = "instance", .kind = .string },
+    .{ .method = .session_close, .key = "instance", .kind = .string },
+    .{ .method = .session_close, .key = "session", .kind = .string },
     .{ .method = .turn, .key = "prompt_upload", .kind = .string },
     .{ .method = .turn, .key = "wake", .kind = .boolean },
     .{ .method = .exec, .key = "wake", .kind = .boolean },
@@ -636,9 +688,6 @@ const param_rules = [_]ParamRule{
     .{ .method = .upload_raw, .key = "raw_len", .kind = .uint },
     .{ .method = .upload_commit, .key = "upload", .kind = .string },
     .{ .method = .upload_abort, .key = "upload", .kind = .string },
-    .{ .method = .proc_attach, .key = "instance", .kind = .string },
-    .{ .method = .proc_attach, .key = "proc", .kind = .string },
-    .{ .method = .proc_attach, .key = "since", .kind = .uint },
 };
 
 fn kindOk(v: std.json.Value, kind: ParamKind) bool {
@@ -811,6 +860,10 @@ test "version and method names are stable" {
     try testing.expectEqual(Method.config_reload, Method.fromWire("config.reload").?);
     try testing.expectEqual(Method.await, Method.fromWire("await").?);
     try testing.expect(Method.fromWire("nope") == null);
+    try testing.expectEqual(Method.proc_start, Method.fromWire("proc.start").?);
+    try testing.expect(Method.fromWire("proc_start") == null);
+    try testing.expect(Method.fromWire("session_open") == null);
+    try testing.expectEqualStrings("session.list", Method.session_list.wireName());
     try testing.expectEqual(Method.upload_begin, Method.fromWire("upload.begin").?);
     try testing.expect(Method.fromWire("upload_begin") == null);
     try testing.expect(Method.fromWire("proc_attach") == null);

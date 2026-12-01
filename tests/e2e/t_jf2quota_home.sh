@@ -179,12 +179,12 @@ peak_kib=$(du -sk "$PELICAN_DATA_DIR/instances/w1/workspace" 2>/dev/null | awk '
 diag "six writers: exec rc=$erc after $(((t1 - t0) / 1000000)) ms; workspace ${peak_kib}KiB at the freeze ($(tail -1 "$work/w1.out"))"
 if [[ $((peak_kib / 1024)) -lt 128 ]]; then ok "overshoot bounded: $((peak_kib / 1024)) MiB against 64MiB (< 2x)"; else notok "overshoot $((peak_kib / 1024)) MiB against 64MiB"; fi
 if [[ $erc -ne 0 ]] && grep -q 'instance frozen: storage limit exceeded' "$work/w1.out"; then ok "the exec running at the freeze ends with 'instance frozen: storage limit exceeded'"; else notok "frozen exec message"; diag "rc=$erc $(cat "$work/w1.out")"; fi
-# jf2-root2: the exec ran in its own cgroup <instance>/exec-<seq>; the stop
+# jf2-root2: the exec ran in its own cgroup <instance>/x-<seq> (exec-<seq> before dx-env); the stop
 # cgroup.kills it (setsid child included), the instance's program lives on.
 wcg="$cg-soft/i-w1"
-exec_procs() { cat "$wcg"/exec-*/cgroup.procs 2>/dev/null; }
+exec_procs() { cat "$wcg"/x-*/cgroup.procs 2>/dev/null; }
 for _ in $(seq 30); do [[ -z $(exec_procs) ]] && break; sleep 0.1; done
-ls -d "$wcg"/exec-* >/dev/null 2>&1 && [[ -z $(exec_procs) ]] && ok "storage stop emptied the exec's own cgroup (every writer, the setsid one too)" || { notok "storage stop left exec processes: $(exec_procs | tr '\n' ' ')"; diag "$(ls -d "$wcg"/* 2>&1 | head)"; }
+ls -d "$wcg"/x-* >/dev/null 2>&1 && [[ -z $(exec_procs) ]] && ok "storage stop emptied the exec's own cgroup (every writer, the setsid one too)" || { notok "storage stop left exec processes: $(exec_procs | tr '\n' ' ')"; diag "$(ls -d "$wcg"/* 2>&1 | head)"; }
 [[ -n $(cat "$wcg/cgroup.procs" 2>/dev/null) ]] && ok "the instance's own program (outside the exec cgroup) was not killed" || notok "the instance's program is gone" 
 out="$(P exec w1 -- true 2>&1)"
 grep -qF 'pelican write w1 <path> < /dev/null' <<<"$out" && ok "the program instance refusal lists write and raising the limit" || { notok "program ways out"; diag "$out"; }
