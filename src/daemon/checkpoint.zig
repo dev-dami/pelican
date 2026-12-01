@@ -525,6 +525,7 @@ fn fork(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
             nm.fork_session = true;
             lineage = if (std.mem.eql(u8, x.kind, "codex")) "codex exec fork" else "claude --resume --fork-session";
             if (std.mem.eql(u8, x.kind, "claude") and m.rung != .full) renameClaudeProject(m, a, src, new, ninst);
+            if (std.mem.eql(u8, x.kind, "codex") and m.rung != .full) dropCodexIndex(m, ninst);
         }
         turn_mod.writeMeta(m, a, new, nm) catch |e| return be.fromError(J, a, "agent", "write agent.json", e);
     }
@@ -545,6 +546,41 @@ fn fork(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
     if (new_ids) |ids| r.int(a, "uid", ids.uid) catch {};
     if (lineage.len > 0) r.str(a, "session_fork", lineage) catch {};
     return .{ .ok = r.value() };
+}
+
+/// Light / limits_only: codex's thread index (`state_<n>.sqlite*` in
+/// CODEX_HOME) records each rollout file by its absolute host path, i.e.
+/// in the source's home, which the fork cannot read. Dropped from the
+/// copy, codex rebuilds it from the copied `sessions/` on the next turn.
+fn dropCodexIndex(m: *Modules, ninst: i32) void {
+    const r = fsx.openat2(ninst, "agent/.codex", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    if (linux.errno(r) != .SUCCESS) return;
+    const d: i32 = @intCast(r);
+    defer snap.closeFd(d);
+    var buf: [8192]u8 = undefined;
+    var names: [16][64]u8 = undefined;
+    var lens: [16]usize = undefined;
+    var k: usize = 0;
+    while (k < names.len) {
+        const n = linux.getdents64(d, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var pos: usize = 0;
+        while (pos < n and k < names.len) {
+            const reclen = std.mem.readInt(u16, buf[pos + 16 ..][0..2], .little);
+            const nm = std.mem.span(@as([*:0]const u8, @ptrCast(buf[pos + 19 ..].ptr)));
+            pos += reclen;
+            if (!std.mem.startsWith(u8, nm, "state_") or std.mem.indexOf(u8, nm, ".sqlite") == null or nm.len >= 64) continue;
+            @memcpy(names[k][0..nm.len], nm);
+            names[k][nm.len] = 0;
+            lens[k] = nm.len;
+            k += 1;
+        }
+    }
+    for (names[0..k], lens[0..k]) |*nb, len| {
+        const nz: [*:0]const u8 = @ptrCast(nb);
+        const u = linux.unlinkat(d, nz, 0);
+        if (linux.errno(u) != .SUCCESS and linux.errno(u) != .NOENT) m.say("fork: cannot drop the copied codex index {s}: {s}", .{ nb[0..len], @tagName(linux.errno(u)) });
+    }
 }
 
 /// Light / limits_only: claude's cwd is the host workspace path, which
