@@ -261,6 +261,16 @@ appear as `turns: ...` lines in `details`.
 States: `created active idle awaiting evicted destroyed`. `last_active_ms` is
 wall-clock milliseconds since the epoch, and 0 means never active.
 
+When the instance's last run was killed by the kernel OOM killer (its
+cgroup's `memory.events` oom_kill rose), the row has `last_exit: "oom"` until
+the next start, also after a daemon restart; a program instance's row then
+also has `last_result`: `{"ok":false,"code":"oom","message":"out of memory:
+killed by the kernel OOM killer (signal 9) at its memory_max 64 MiB",
+"ended_ms":...}` (the signal part only when the daemon saw the exit). `pelican
+list` shows such an `idle` instance as `oom-killed`, and `pelican status
+<name>` prints `last exit: failed (oom), ...: <message>`. The
+`<name>.failed` event for that end carries the same `message`.
+
 Each row also carries the storage quota: `storage_used` (bytes, last
 measurement), `storage_max` (bytes, 0 = unlimited), `storage_mode` (`soft`
 or `hard`), `storage_scanned_ms` (wall ms of the measurement, 0 = not yet)
