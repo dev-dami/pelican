@@ -618,9 +618,27 @@ turn timeout.
   checkpoint trees (session/, workspace/, upper/).
 - `sandboxed` is true on full and light, false on limits_only (codex keeps
   its own sandbox there).
-- Not yet: governor admission of turns (K live turns, CPU-gated, per the
-  ADR), turns queued instead of refused, auto-resume of a hibernated
-  instance, re-adopting a turn across a daemon restart.
+- Restarts and recovery (card jf2-turn): an agent instance runs no
+  program, so its empty cgroup is its idle state. At startup its cgroup is
+  never "re-adopted" (that path is for programs): anything in it is the tree
+  of a turn that was running when the daemon died; it is killed
+  (`cgroup.kill`), the emptied group stays tracked, the instance keeps its
+  state (turn-ready, no resume) and the turn is published as failed
+  (`<i>.agent.result {"ok":false,"error":"daemon restarted"}`, journaled).
+  `instances/<n>/turn.running` marks a running turn (also the cgroup-less
+  case, whose tree a crash-recovery pid record lets the next start kill, as
+  for program launches). `instances/<n>/agent.hibernated` marks a user
+  `hibernate`; an agent instance evicted without it (governor) is resumed by
+  its next turn. The session id is stored only when resumable (a result, or
+  the CLI's session file exists); a stored one whose file is gone is
+  dropped at the next start, and a "No conversation found" answer clears it
+  and retries the turn once fresh (`TurnFinish.retry`). Gateway usage is
+  saved every 5 s during a turn. Agent and turn events take their seq from
+  the journal's allocator (`Backend.take_seq`), so one seq space covers
+  every event. A slow turn client gets droppable events dropped (text
+  deltas coalesced) and a notice, never a killed turn.
+- Not re-adopted: a turn across a daemon restart (it is killed and recorded
+  failed instead; its client is gone with the old daemon).
 
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and
