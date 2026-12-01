@@ -44,6 +44,9 @@ pub const Error = error{
     /// The new file replaced the old one, but the directory fsync failed:
     /// the change may not survive a crash. Distinct from a failed write.
     WrittenNotDurable,
+    /// `writeExpect`: the live file no longer holds the expected bytes (an
+    /// operator edited it meanwhile); nothing was replaced.
+    Changed,
     SystemError,
 };
 
@@ -55,6 +58,9 @@ const LOCK_NB = 4;
 
 /// How long `lock` waits for another config writer.
 pub const lock_timeout_ms: u64 = 10_000;
+
+/// Largest live file `writeExpect` re-reads to compare.
+const max_expect: usize = 4 << 20;
 
 fn errnoOf(r: usize) linux.E {
     return linux.errno(r);
@@ -183,6 +189,16 @@ pub const Target = struct {
     /// and xattrs (a new file: 0666 minus umask), fsync, renameat, fsync
     /// the dir. error.WrittenNotDurable means the rename happened.
     pub fn write(t: *const Target, arena: std.mem.Allocator, data: []const u8, f: *Fail) Error!void {
+        return t.writeExpect(arena, data, null, f);
+    }
+
+    /// `write`, but only while the live file still holds `expect` (null:
+    /// unconditionally): it is re-read right before the rename, and on a
+    /// mismatch the temp file is dropped and error.Changed returned. For
+    /// writers that do not hold the editor's attention (d5-migrate): an
+    /// operator's concurrent edit is never overwritten. The window between
+    /// that re-read and the rename is a few syscalls.
+    pub fn writeExpect(t: *const Target, arena: std.mem.Allocator, data: []const u8, expect: ?[]const u8, f: *Fail) Error!void {
         var old_fd: i32 = -1;
         defer if (old_fd >= 0) {
             _ = linux.close(old_fd);
@@ -225,6 +241,10 @@ pub const Target = struct {
                 if (linux.geteuid() == 0) {
                     const cr = linux.fchown(tfd, o.uid, o.gid);
                     if (errnoOf(cr) != .SUCCESS) return failf(arena, f, error.SystemError, "{s}: fchown: {s}", .{ t.path, @tagName(errnoOf(cr)) });
+                } else if (o.gid != linux.getegid()) {
+                    // Not root: keep the group where we may (a group we are
+                    // in); otherwise the new file has our primary group.
+                    _ = linux.fchown(tfd, std.math.maxInt(u32), o.gid);
                 }
                 // Permission bits only: a config file never needs set-id or
                 // sticky, and a privileged rewrite must not restore them.
@@ -237,6 +257,12 @@ pub const Target = struct {
                 if (errnoOf(linux.fchmod(tfd, 0o666 & ~mask)) != .SUCCESS) return failf(arena, f, error.SystemError, "{s}: fchmod failed", .{t.path});
             }
             if (errnoOf(linux.fsync(tfd)) != .SUCCESS) return failf(arena, f, error.SystemError, "{s}: fsync of new file failed", .{t.path});
+        }
+        if (expect) |want| {
+            var rf: Fail = .{};
+            const live = t.readImpl(arena, max_expect, false, &rf) catch null;
+            const same = if (live) |l| std.mem.eql(u8, l, want) else false;
+            if (!same) return failf(arena, f, error.Changed, "{s} changed while it was being rewritten (edited by someone else?); left as it is now", .{t.path});
         }
         const rr = linux.renameat(t.dir, tmp, t.dir, t.name);
         if (errnoOf(rr) != .SUCCESS) return failf(arena, f, error.SystemError, "{s}: rename: {s}", .{ t.path, @tagName(errnoOf(rr)) });

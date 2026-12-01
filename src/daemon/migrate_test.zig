@@ -37,3 +37,57 @@ test "migrated session file decodes in dx-env with every agent.json field" {
     try std.testing.expectEqual(@as(u64, 150), got.usage_day_tokens);
     try std.testing.expectEqual(@as(u64, 100), got.usage_input_tokens);
 }
+
+const Modules = @import("modules.zig").Modules;
+const linux = std.os.linux;
+
+fn dataModules(tmp: *std.testing.TmpDir) !Modules {
+    var m: Modules = undefined; // session.read/remove use only data_fd
+    const r = linux.openat(tmp.dir.handle, "data", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return error.TestUnexpectedResult;
+    m.data_fd = @intCast(r);
+    return m;
+}
+
+test "a mixed tree (sessions step deferred part way) reads correctly; daemon's check accepts the converter's output" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "data/instances/old/workspace");
+    try tmp.dir.createDirPath(io, "data/instances/new/workspace");
+    const aj_old = try turn.metaJson(a, .{ .kind = "codex", .session = "old-sess" });
+    const aj_new = try turn.metaJson(a, .{ .kind = "claude", .session = "new-sess" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/old/agent.json", .data = aj_old });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/new/agent.json", .data = aj_new });
+    var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &b);
+    const data = try std.fs.path.join(a, &.{ b[0..n], "data" });
+    // Format 3 (as a deferral at the sessions step leaves it) with one
+    // instance already converted, the other not.
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/FORMAT", .data = "format = 3\n" });
+    const blob = try store.migrate.sessionJson(a, aj_new);
+    try std.testing.expect(session.acceptsMigrated(a, blob));
+    try tmp.dir.createDirPath(io, "data/instances/new/sessions");
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/new/sessions/default.json", .data = blob });
+    var m = try dataModules(&tmp);
+    defer _ = linux.close(m.data_fd);
+    try std.testing.expectEqualStrings("old-sess", session.read(&m, a, "old", session.default_name).?.session.?);
+    try std.testing.expectEqualStrings("new-sess", session.read(&m, a, "new", session.default_name).?.session.?);
+    // The next start finishes the step with the daemon's own check.
+    var fail: store.migrate.Fail = .{};
+    const rep = try store.migrate.run(a, io, data, .{ .session_check = session.acceptsMigrated, .session_max = session.max_bytes }, &fail);
+    try std.testing.expectEqual(@as(u32, 4), rep.to);
+    try std.testing.expect(!rep.deferred);
+    try std.testing.expectEqualStrings("old-sess", session.read(&m, a, "old", session.default_name).?.session.?);
+    try std.testing.expectEqualStrings("new-sess", session.read(&m, a, "new", session.default_name).?.session.?);
+    // Closing `default` retires agent.json first: a crash between the two
+    // unlinks cannot bring the session back (simulated: agent.json gone,
+    // default.json still there reads as the live session, never the
+    // legacy one; after both, nothing).
+    try std.testing.expect(session.remove(&m, "old", session.default_name));
+    try std.testing.expect(session.read(&m, a, "old", session.default_name) == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data/instances/old/agent.json", .{}));
+}

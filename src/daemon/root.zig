@@ -260,7 +260,7 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     // earlier migrating start kept have done their job.
     if (mods.migrate_prune) {
         var mf: store.migrate.Fail = .{};
-        if (store.migrate.pruneBackups(a, ctx.io, mods.paths.data_dir, &mf)) |gone| {
+        if (store.migrate.pruneBackups(a, ctx.io, mods.paths.data_dir, .{ .lock_held = true }, &mf)) |gone| {
             if (gone) logLine(ctx.err, "migrate: removed the migration backups ({s}/{s})", .{ mods.paths.data_dir, store.migrate.backup_dir });
         } else |e| logLine(ctx.err, "migrate: backups kept: {s} ({s})", .{ mf.msg, @errorName(e) });
     }

@@ -8,17 +8,27 @@
 //!
 //! No FORMAT means format 0: a v0.1/v0.2 data dir (or a brand-new one).
 //! At start, before anything opens the journal or an instance tree, the
-//! daemon calls `run`: it takes `<data dir>/migrate.lock`, reads the format
-//! and runs every registered step above it, in order. A step:
+//! daemon calls `run`. It reads FORMAT first (a newer or unreadable one is
+//! refused before anything is created), then takes the data dir's
+//! `store.lock` (the lock the Store holds while the daemon runs), re-reads
+//! FORMAT under it and runs every registered step above it, in order. The
+//! daemon hands that held lock to `Store.open`, so one owner holds the dir
+//! from the first migration step on and a second daemon refuses before it
+//! touches anything. A step:
 //!
 //!   1. backs up every file it will rewrite to
 //!      `<data dir>/migrate-backup/v<N>-<name>/` (copy, fsync, rename; an
-//!      existing backup is never replaced, so a re-run after a crash keeps
-//!      the original),
-//!   2. stages the new bytes in `<file>.migrate-tmp` and fsyncs them,
-//!   3. renames them over the file and fsyncs the directory (atomic swap),
+//!      existing backup is never replaced: when the live bytes differ from
+//!      it, a numbered one `<file>.1`, `.2`, ... keeps them too),
+//!   2. stages the new bytes (O_CREAT|O_EXCL, never through an existing
+//!      file) and fsyncs them,
+//!   3. renames them into place and fsyncs the directory (atomic swap),
 //!   4. and only then FORMAT is rewritten (tmp + fsync + rename + fsync dir)
 //!      with the step's version.
+//!
+//! A step that cannot finish for a reason that may pass (out of space, the
+//! config edited meanwhile, a config write that failed) defers: FORMAT stays
+//! at the last finished step, the daemon starts, the next start retries.
 //!
 //! Every step is idempotent (it looks at what is on disk, not at what it
 //! meant to do), so a crash anywhere resumes cleanly: FORMAT still names the
@@ -28,7 +38,7 @@
 //!
 //! Backups stay until the next start that comes up with nothing to migrate
 //! (the daemon calls `pruneBackups` once it listens), or `pelican migrate
-//! --prune`.
+//! --prune` (daemon stopped, nothing pending).
 const std = @import("std");
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -41,8 +51,12 @@ const exit = @import("../ctx.zig").exit;
 
 pub const format_file = "FORMAT";
 pub const backup_dir = "migrate-backup";
-pub const lock_file = "migrate.lock";
+/// The data dir's lock: the one `Store.open` takes (store/fsutil.zig).
+pub const lock_file = fsutil.lock_name;
 const stage_suffix = ".migrate-tmp";
+const pruning_dir = backup_dir ++ ".pruning";
+/// Largest v0.2 agent.json the sessions step reads (turn.zig's cap).
+const max_legacy: usize = 64 * 1024;
 const max_small: usize = 1 << 20;
 
 /// dx-env (ADR 0002 §1, daemon/session.zig) keeps session state in
@@ -76,6 +90,16 @@ pub const Options = struct {
     crash: ?Crash = null,
     /// Goes into FORMAT (`written_by`).
     written_by: []const u8 = "pelican",
+    /// Not a dry run: the store lock `run` took is handed over here (the
+    /// caller passes it to `Store.open`, which then owns it). null: `run`
+    /// releases it when it returns.
+    hold: ?*?fsutil.Lock = null,
+    /// Largest session file the session reader takes (daemon/session.zig).
+    session_max: usize = 64 * 1024,
+    /// The session reader's own check of a converted file (the daemon
+    /// passes session.zig's decode); false = not installed, agent.json
+    /// stays authoritative.
+    session_check: ?*const fn (std.mem.Allocator, []const u8) bool = null,
 };
 
 pub const Report = struct {
@@ -90,12 +114,13 @@ pub const Report = struct {
     prune_after_start: bool = false,
     /// A backup dir exists (after this run).
     backups: bool = false,
-    /// Out of space: the steps from the one that hit it on run at the next
-    /// start (the daemon starts anyway; every step is idempotent).
+    /// A step deferred (out of space, config edited meanwhile, config write
+    /// failed): it and the steps after it run at the next start (the daemon
+    /// starts anyway; every step is idempotent).
     deferred: bool = false,
 };
 
-pub const Error = error{ OutOfMemory, NewerFormat, BadFormat, Locked, MigrationFailed, InjectedCrash, NoSpace };
+pub const Error = error{ OutOfMemory, NewerFormat, BadFormat, Locked, MigrationFailed, InjectedCrash, Deferred, Pending };
 
 /// Why `run` failed, for the operator. Lives in the caller's arena.
 pub const Fail = struct { msg: []const u8 = "" };
@@ -141,7 +166,17 @@ const StepCtx = struct {
     /// full disk never keeps the daemon down (b3: it starts on a full disk).
     fn ioFail(c: *StepCtx, e: anyerror, comptime fmt: []const u8, args: anytype) Error {
         _ = @errorName(c.failf(fmt, args)); // sets c.fail.msg
-        return if (e == error.NoSpaceLeft) error.NoSpace else error.MigrationFailed;
+        return if (e == error.NoSpaceLeft or e == error.DiskQuota) error.Deferred else error.MigrationFailed;
+    }
+
+    fn errnoFail(c: *StepCtx, e: linux.E, comptime fmt: []const u8, args: anytype) Error {
+        return c.ioFail(if (e == .NOSPC or e == .DQUOT) error.NoSpaceLeft else error.Unexpected, fmt, args);
+    }
+
+    /// Retry this step (and the ones after it) at the next start.
+    fn deferf(c: *StepCtx, comptime fmt: []const u8, args: anytype) Error {
+        _ = @errorName(c.failf(fmt, args));
+        return error.Deferred;
     }
 
     fn crashAt(c: *StepCtx, p: Point) Error!void {
@@ -153,50 +188,29 @@ const StepCtx = struct {
         return std.fmt.allocPrint(c.a, "{s}/v{d}-{s}", .{ backup_dir, c.step.to, c.step.name });
     }
 
-    /// Copy `bytes` (the original of `what`) to `<backup>/<rel>` unless a
-    /// backup is already there (a re-run after a crash keeps the first).
-    fn backup(c: *StepCtx, rel: []const u8, bytes: []const u8) Error!void {
+    /// Copy `bytes` (the live original) to `<backup>/<rel>` with `mode`.
+    /// An existing backup is never replaced (a re-run after a crash keeps
+    /// the first); when it holds other bytes (the file was edited between
+    /// attempts) they go to the first free `<rel>.N` instead, unless one
+    /// already holds them. The backup dirs are fsynced on every attempt.
+    fn backup(c: *StepCtx, rel: []const u8, bytes: []const u8, mode: u32) Error!void {
         const sub = c.backupSub() catch return error.OutOfMemory;
         const full = std.fs.path.join(c.a, &.{ sub, rel }) catch return error.OutOfMemory;
-        if (c.data.statFile(c.io, full, .{ .follow_symlinks = false })) |_| return else |_| {}
         const parent = std.fs.path.dirname(full).?;
         mkdirs(c.io, c.data, parent) catch |e| return c.ioFail(e, "backup dir {s}/{s}: {s}", .{ c.data_path, parent, @errorName(e) });
-        writeDurable(c.io, c.data, full, bytes) catch |e| return c.ioFail(e, "backup {s}/{s}: {s}", .{ c.data_path, full, @errorName(e) });
-    }
-
-    /// Rewrite `rel` (under the data dir) to `bytes`: backup, stage, swap.
-    fn rewriteData(c: *StepCtx, rel: []const u8, old: []const u8, bytes: []const u8) Error!void {
-        c.changes += 1;
-        if (c.opts.dry_run) {
-            c.say("would rewrite {s}", .{rel});
-            return;
-        }
-        try c.backup(std.fs.path.join(c.a, &.{ "data", rel }) catch return error.OutOfMemory, old);
-        try c.swapData(rel, bytes);
-        c.say("rewrote {s} (backup in {s}/{s})", .{ rel, c.data_path, c.backupSub() catch "" });
-    }
-
-    /// Create `rel`, which must not exist yet (an earlier interrupted run
-    /// may have; then it is left alone).
-    fn createData(c: *StepCtx, rel: []const u8, bytes: []const u8) Error!void {
-        c.changes += 1;
-        if (c.opts.dry_run) {
-            c.say("would create {s}", .{rel});
-            return;
-        }
-        try c.swapData(rel, bytes);
-        c.say("created {s}", .{rel});
-    }
-
-    fn swapData(c: *StepCtx, rel: []const u8, bytes: []const u8) Error!void {
-        const tmp = std.fmt.allocPrint(c.a, "{s}{s}", .{ rel, stage_suffix }) catch return error.OutOfMemory;
-        writeFile(c.io, c.data, tmp, bytes) catch |e| {
-            c.data.deleteFile(c.io, tmp) catch {};
-            return c.ioFail(e, "stage {s}/{s}: {s}", .{ c.data_path, tmp, @errorName(e) });
-        };
-        try c.crashAt(.staged);
-        Dir.rename(c.data, tmp, c.data, rel, c.io) catch |e| return c.failf("swap {s}/{s}: {s}", .{ c.data_path, rel, @errorName(e) });
-        syncParent(c.io, c.data, rel) catch |e| return c.failf("fsync dir of {s}/{s}: {s}", .{ c.data_path, rel, @errorName(e) });
+        syncChain(c.io, c.data, parent) catch |e| return c.ioFail(e, "fsync backup dir {s}/{s}: {s}", .{ c.data_path, parent, @errorName(e) });
+        var n: u32 = 0;
+        const name = while (n < 100) : (n += 1) {
+            const cand = if (n == 0) full else std.fmt.allocPrint(c.a, "{s}.{d}", .{ full, n }) catch return error.OutOfMemory;
+            const have = c.data.readFileAlloc(c.io, cand, c.a, .limited(max_small)) catch |e| switch (e) {
+                error.FileNotFound => break cand,
+                error.OutOfMemory => return error.OutOfMemory,
+                error.StreamTooLong => continue,
+                else => return c.ioFail(e, "read backup {s}/{s}: {s}", .{ c.data_path, cand, @errorName(e) }),
+            };
+            if (std.mem.eql(u8, have, bytes)) return;
+        } else return c.failf("{s}/{s}: 100 backups of one file; remove old ones", .{ c.data_path, full });
+        writeDurable(c.io, c.data, name, bytes, mode) catch |e| return c.ioFail(e, "backup {s}/{s}: {s}", .{ c.data_path, name, @errorName(e) });
     }
 };
 
@@ -226,6 +240,7 @@ pub fn parseFormat(text: []const u8) ?Found {
         const k = std.mem.trim(u8, line[0..eq], " \t");
         const v = std.mem.trim(u8, line[eq + 1 ..], " \t");
         if (std.mem.eql(u8, k, "format")) {
+            if (have) return null; // two versions: which one? refuse
             out.version = std.fmt.parseInt(u32, v, 10) catch return null;
             have = true;
         } else if (std.mem.eql(u8, k, "written_by")) {
@@ -253,14 +268,27 @@ pub fn run(a: std.mem.Allocator, io: Io, data_path: []const u8, opts: Options, f
         return error.MigrationFailed;
     };
     defer data.close(io);
-    var lock_fd: i32 = -1;
-    defer if (lock_fd >= 0) {
-        _ = linux.close(lock_fd);
-    };
-    if (!opts.dry_run) lock_fd = try takeLock(a, data, data_path, fail);
-
     const target = targetVersion(opts.sessions_layout);
-    var rep: Report = .{ .to = target };
+    // Refusals first: a dir this build will not touch gets nothing, not
+    // even a lock file.
+    _ = try checkFormat(a, io, data, data_path, target, opts.written_by, fail);
+    var lock: ?fsutil.Lock = null;
+    if (!opts.dry_run) lock = try takeLock(a, data, data_path, fail);
+    const rep = runLocked(a, io, data, data_path, target, opts, fail) catch |e| {
+        if (lock) |*l| l.release();
+        return e;
+    };
+    if (lock) |l| {
+        if (opts.hold) |h| h.* = l else {
+            var x = l;
+            x.release();
+        }
+    }
+    return rep;
+}
+
+/// FORMAT, or the refusal of a newer / unreadable one.
+fn checkFormat(a: std.mem.Allocator, io: Io, data: Dir, data_path: []const u8, target: u32, by: []const u8, fail: *Fail) Error!?Found {
     const found = readFormat(a, io, data) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadFormat => {
@@ -268,12 +296,19 @@ pub fn run(a: std.mem.Allocator, io: Io, data_path: []const u8, opts: Options, f
             return error.BadFormat;
         },
     };
-    rep.from = if (found) |f| f.version else 0;
-    const had_backups = exists(io, data, backup_dir);
-    if (rep.from > target) {
-        fail.msg = newerMsg(a, data_path, found.?, target, opts.written_by);
+    if (found) |f| if (f.version > target) {
+        fail.msg = newerMsg(a, data_path, f, target, by);
         return error.NewerFormat;
-    }
+    };
+    return found;
+}
+
+fn runLocked(a: std.mem.Allocator, io: Io, data: Dir, data_path: []const u8, target: u32, opts: Options, fail: *Fail) Error!Report {
+    var rep: Report = .{ .to = target };
+    // Re-read under the lock: another pelican may have moved it on.
+    const found = try checkFormat(a, io, data, data_path, target, opts.written_by, fail);
+    rep.from = if (found) |f| f.version else 0;
+    const had_backups = exists(io, data, backup_dir) or exists(io, data, pruning_dir);
     if (rep.from == target) {
         rep.backups = had_backups;
         rep.prune_after_start = had_backups and !opts.dry_run;
@@ -289,12 +324,12 @@ pub fn run(a: std.mem.Allocator, io: Io, data_path: []const u8, opts: Options, f
         c.say("{s}", .{s.about});
         runStep(&c) catch |e| {
             rep.changes += c.changes;
-            if (e != error.NoSpace) return e;
+            if (e != error.Deferred) return e;
             // FORMAT still names the last finished step: the next start
             // redoes this one and the rest.
             data.deleteFile(io, format_file ++ ".tmp") catch {};
             rep.deferred = true;
-            c.say("{s}; no space left on device: the rest of the migration runs at the next start (nothing half-done: every step is redone whole)", .{fail.msg});
+            c.say("{s}; the rest of the migration runs at the next start (FORMAT stays at {d}; nothing half-done: every step is redone whole)", .{ fail.msg, s.to - 1 });
             fail.msg = "";
             break;
         };
@@ -316,46 +351,88 @@ fn runStep(c: *StepCtx) Error!void {
     fsutil.atomicWrite(c.io, c.data, format_file, text) catch |e| return c.ioFail(e, "write {s}/{s}: {s}", .{ c.data_path, format_file, @errorName(e) });
 }
 
-fn takeLock(a: std.mem.Allocator, data: Dir, data_path: []const u8, fail: *Fail) Error!i32 {
-    const rc = linux.openat(data.handle, lock_file, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
-    if (linux.errno(rc) != .SUCCESS) {
-        fail.msg = std.fmt.allocPrint(a, "{s}/{s}: cannot open: {s}", .{ data_path, lock_file, @tagName(linux.errno(rc)) }) catch "";
-        return error.MigrationFailed;
-    }
-    const fd: i32 = @intCast(rc);
-    const lr = linux.flock(fd, 2 | 4); // LOCK_EX | LOCK_NB
-    if (linux.errno(lr) != .SUCCESS) {
-        _ = linux.close(fd);
-        fail.msg = std.fmt.allocPrint(a, "{s}/{s} is held: another pelican is migrating or pruning this data dir", .{ data_path, lock_file }) catch "";
-        return error.Locked;
-    }
-    return fd;
+/// The data dir's store lock (the one `Store.open` takes).
+fn takeLock(a: std.mem.Allocator, data: Dir, data_path: []const u8, fail: *Fail) Error!fsutil.Lock {
+    var d: fsutil.Diag = .{};
+    return fsutil.Lock.acquire(data, &d) catch |e| {
+        fail.msg = std.fmt.allocPrint(a, "data dir {s}: {s}", .{ data_path, if (d.len > 0) d.message() else @errorName(e) }) catch "";
+        return if (e == error.Locked) error.Locked else error.MigrationFailed;
+    };
 }
 
-/// Remove `<data dir>/migrate-backup` (under the migrate lock).
-pub fn pruneBackups(a: std.mem.Allocator, io: Io, data_path: []const u8, fail: *Fail) Error!bool {
+pub const PruneOptions = struct {
+    /// The caller (the daemon, through its Store) holds the store lock.
+    lock_held: bool = false,
+    /// The format the dir must be in: backups go only once nothing is
+    /// pending.
+    target: u32 = current_version,
+    written_by: []const u8 = "pelican",
+};
+
+/// Remove `<data dir>/migrate-backup` (under the store lock: refused while
+/// a daemon holds the dir, unless it is the caller). Refused while FORMAT
+/// is behind `target` (a step is pending or deferred: its backups may be
+/// all that is left of the original). A `.pruning` tombstone a crash left
+/// is finished first. false = nothing to remove.
+pub fn pruneBackups(a: std.mem.Allocator, io: Io, data_path: []const u8, po: PruneOptions, fail: *Fail) Error!bool {
     var data = Dir.cwd().openDir(io, data_path, .{ .iterate = true, .follow_symlinks = false }) catch |e| {
         fail.msg = std.fmt.allocPrint(a, "data dir {s}: {s}", .{ data_path, @errorName(e) }) catch "";
         return error.MigrationFailed;
     };
     defer data.close(io);
-    const fd = try takeLock(a, data, data_path, fail);
-    defer _ = linux.close(fd);
-    if (!exists(io, data, backup_dir)) return false;
+    var lock: ?fsutil.Lock = null;
+    defer if (lock) |*l| l.release();
+    if (!po.lock_held) lock = takeLock(a, data, data_path, fail) catch |e| {
+        if (e == error.Locked) fail.msg = std.fmt.allocPrint(a, "data dir {s} is held by a running pelican daemon ({s}); stop it first (a daemon prunes the backups itself at a start with nothing to migrate)", .{ data_path, lock_file }) catch "";
+        return e;
+    };
+    const found = try checkFormat(a, io, data, data_path, po.target, po.written_by, fail);
+    const v: u32 = if (found) |f| f.version else 0;
+    if (v != po.target) {
+        fail.msg = std.fmt.allocPrint(a, "data dir {s} is in format {d}, this pelican uses {d}: a migration step is pending; its backups are kept until the daemon finishes it (start the daemon, then prune)", .{ data_path, v, po.target }) catch "";
+        return error.Pending;
+    }
+    var removed = false;
+    if (exists(io, data, pruning_dir)) {
+        // A crash mid-removal: the tombstone is already out of the way.
+        data.deleteTree(io, pruning_dir) catch |e| {
+            fail.msg = std.fmt.allocPrint(a, "{s}/{s}: {s}", .{ data_path, pruning_dir, @errorName(e) }) catch "";
+            return error.MigrationFailed;
+        };
+        removed = true;
+    }
+    if (!exists(io, data, backup_dir)) {
+        if (removed) fsutil.fsyncDir(data) catch {};
+        return removed;
+    }
     // Renamed away first, so a crash mid-removal never leaves a half
     // backup that looks whole.
-    const gone = backup_dir ++ ".pruning";
-    data.deleteTree(io, gone) catch {};
-    Dir.rename(data, backup_dir, data, gone, io) catch |e| {
+    Dir.rename(data, backup_dir, data, pruning_dir, io) catch |e| {
         fail.msg = std.fmt.allocPrint(a, "{s}/{s}: {s}", .{ data_path, backup_dir, @errorName(e) }) catch "";
         return error.MigrationFailed;
     };
-    fsutil.fsyncDir(data) catch {};
-    data.deleteTree(io, gone) catch |e| {
-        fail.msg = std.fmt.allocPrint(a, "{s}/{s}: {s}", .{ data_path, gone, @errorName(e) }) catch "";
+    syncPrune(data) catch |e| {
+        // Not durable: put the backups back rather than remove what a
+        // crash could still need.
+        Dir.rename(data, pruning_dir, data, backup_dir, io) catch {};
+        fsutil.fsyncDir(data) catch {};
+        fail.msg = std.fmt.allocPrint(a, "{s}: fsync failed ({s}); migration backups kept", .{ data_path, @errorName(e) }) catch "";
         return error.MigrationFailed;
     };
+    data.deleteTree(io, pruning_dir) catch |e| {
+        fail.msg = std.fmt.allocPrint(a, "{s}/{s}: {s} (removed at the next prune)", .{ data_path, pruning_dir, @errorName(e) }) catch "";
+        return error.MigrationFailed;
+    };
+    fsutil.fsyncDir(data) catch {};
     return true;
+}
+
+/// Test hook: the fsync after the prune rename fails.
+var prune_fsync_fail: bool = false;
+
+fn syncPrune(data: Dir) !void {
+    if (prune_fsync_fail) return error.InputOutput;
+    try fsutil.fsyncDir(data);
 }
 
 // ------------------------------------------------------------ steps
@@ -407,8 +484,8 @@ fn stepConfig(c: *StepCtx) Error!void {
     };
     defer tg.close();
     if (!c.opts.dry_run) tg.lock(c.a, config.safefile.lock_timeout_ms, &f) catch |e| {
-        c.say("{s}: {s} ({s}); left as is", .{ path, f.msg, @errorName(e) });
-        return;
+        // Another config writer holds it: try again at the next start.
+        return c.deferf("{s}: {s} ({s})", .{ path, f.msg, @errorName(e) });
     };
     const text = (tg.read(c.a, config.max_file_bytes, &f) catch |e| {
         c.say("{s}: {s} ({s}); left as is", .{ path, f.msg, @errorName(e) });
@@ -432,48 +509,255 @@ fn stepConfig(c: *StepCtx) Error!void {
     c.changes += 1;
     for (notes.items) |n| c.say("{s}: {s}{s}", .{ path, if (c.opts.dry_run) "would rewrite " else "", n });
     if (c.opts.dry_run) return;
-    try c.backup(std.fs.path.join(c.a, &.{ "config", std.fs.path.basename(path) }) catch return error.OutOfMemory, text);
+    var sx: linux.Statx = undefined;
+    const mode: u32 = if (linux.errno(linux.statx(tg.dir, tg.name, linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true }, &sx)) == .SUCCESS) sx.mode & 0o777 else 0o600;
+    try c.backup(std.fs.path.join(c.a, &.{ "config", std.fs.path.basename(path) }) catch return error.OutOfMemory, text, mode);
     try c.crashAt(.staged);
-    tg.write(c.a, out, &f) catch |e| {
-        // Not fatal: the old keys still work. The backup stays.
-        c.say("{s}: cannot write ({s}: {s}); left as is", .{ path, @errorName(e), f.msg });
-        return;
+    if (config_edit_hook) |h| h(path);
+    // Written only while the live file still holds the bytes migrated: an
+    // operator's edit meanwhile wins and the step is retried next start.
+    tg.writeExpect(c.a, out, text, &f) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // The rename happened, the dir fsync did not: FORMAT stays, the
+        // next start sees the keys already rewritten and moves on.
+        else => return c.deferf("{s}: {s} ({s}); the deprecated keys still work", .{ path, if (f.msg.len > 0) f.msg else "cannot write", @errorName(e) }),
     };
     c.say("{s}: rewritten (backup in {s}/{s}/config/)", .{ path, c.data_path, c.backupSub() catch "" });
 }
 
+/// Test hook: runs between the backup and the config rewrite (an operator
+/// editing the file at that moment).
+var config_edit_hook: ?*const fn ([]const u8) void = null;
+
+const dir_flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+
+fn statFd(fd: i32) ?linux.Statx {
+    var x: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true, .NLINK = true, .SIZE = true }, &x)) != .SUCCESS) return null;
+    return x;
+}
+
+fn isKind(x: linux.Statx, k: u32) bool {
+    return (@as(u32, x.mode) & linux.S.IFMT) == k;
+}
+
+/// A dir of the metadata tree the daemon may write in: a real dir it owns.
+fn ownedDir(fd: i32) bool {
+    const x = statFd(fd) orelse return false;
+    return isKind(x, linux.S.IFDIR) and x.uid == linux.geteuid();
+}
+
+fn closeFd(fd: i32) void {
+    _ = linux.close(fd);
+}
+
 fn stepSessions(c: *StepCtx) Error!void {
-    var inst = c.data.openDir(c.io, "instances", .{ .iterate = true, .follow_symlinks = false }) catch {
-        c.say("no instances", .{});
+    // Strictly by fds from the data dir: every component opened with
+    // O_NOFOLLOW|O_DIRECTORY and checked to be a daemon-owned dir; an
+    // instance whose metadata tree is anything else is skipped (agent.json
+    // stays what the daemon reads).
+    const ir = linux.openat(c.data.handle, "instances", dir_flags, 0);
+    switch (linux.errno(ir)) {
+        .SUCCESS => {},
+        .NOENT => {
+            c.say("no instances", .{});
+            return;
+        },
+        else => |e| return c.failf("{s}/instances: {s}", .{ c.data_path, @tagName(e) }),
+    }
+    const ifd: i32 = @intCast(ir);
+    defer closeFd(ifd);
+    if (!ownedDir(ifd)) {
+        c.say("{s}/instances is not a dir owned by uid {d}; sessions step skipped (agent.json files stay authoritative)", .{ c.data_path, linux.geteuid() });
+        return;
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    var buf: [4096]u8 align(8) = undefined;
+    while (true) {
+        const n = linux.getdents64(ifd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS) return c.failf("list instances: {s}", .{@tagName(linux.errno(n))});
+        if (n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const d: *align(1) linux.dirent64 = @ptrCast(&buf[off]);
+            const np: [*:0]const u8 = @ptrCast(&buf[off + @offsetOf(linux.dirent64, "name")]);
+            off += d.reclen;
+            const name = std.mem.span(np);
+            if (name.len == 0 or name[0] == '.') continue;
+            names.append(c.a, c.a.dupe(u8, name) catch return error.OutOfMemory) catch return error.OutOfMemory;
+        }
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    for (names.items) |name| try sessionOne(c, ifd, name);
+}
+
+/// Read a regular, daemon-owned, single-link file `name` in `dirfd`
+/// (O_NOFOLLOW). null + a log line: anything else, or larger than `max`.
+fn readOwned(c: *StepCtx, dirfd: i32, name: [:0]const u8, what: []const u8, max: usize) ?[]u8 {
+    const r = linux.openat(dirfd, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .NOENT => return null,
+        else => |e| {
+            c.say("{s}: {s}; skipped", .{ what, @tagName(e) });
+            return null;
+        },
+    }
+    const fd: i32 = @intCast(r);
+    defer closeFd(fd);
+    const x = statFd(fd) orelse return null;
+    if (!isKind(x, linux.S.IFREG) or x.uid != linux.geteuid() or x.nlink != 1) {
+        c.say("{s}: not a regular single-link file owned by uid {d} (uid {d}); skipped", .{ what, linux.geteuid(), x.uid });
+        return null;
+    }
+    if (x.size > max) {
+        c.say("{s}: {d} bytes, more than the {d} the daemon reads; skipped", .{ what, x.size, max });
+        return null;
+    }
+    const out = c.a.alloc(u8, @intCast(x.size)) catch return null;
+    var n: usize = 0;
+    while (n < out.len) {
+        const rc = linux.read(fd, out[n..].ptr, out.len - n);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) {
+            c.say("{s}: read: {s}; skipped", .{ what, @tagName(linux.errno(rc)) });
+            return null;
+        }
+        if (rc == 0) break;
+        n += rc;
+    }
+    return out[0..n];
+}
+
+fn sessionOne(c: *StepCtx, ifd: i32, name: []const u8) Error!void {
+    const where = std.fmt.allocPrint(c.a, "instances/{s}", .{name}) catch return error.OutOfMemory;
+    const zname = c.a.dupeZ(u8, name) catch return error.OutOfMemory;
+    const dr = linux.openat(ifd, zname, dir_flags, 0);
+    switch (linux.errno(dr)) {
+        .SUCCESS => {},
+        .NOTDIR => return, // a file: not an instance
+        else => |e| {
+            c.say("{s}: {s}; skipped", .{ where, @tagName(e) });
+            return;
+        },
+    }
+    const idir: i32 = @intCast(dr);
+    defer closeFd(idir);
+    if (!ownedDir(idir)) {
+        c.say("{s}: not owned by uid {d}; skipped", .{ where, linux.geteuid() });
+        return;
+    }
+    const aj = std.fmt.allocPrint(c.a, "{s}/agent.json", .{where}) catch return error.OutOfMemory;
+    const sj = std.fmt.allocPrint(c.a, "{s}/sessions/default.json", .{where}) catch return error.OutOfMemory;
+    // sessions/ first: a default.json already there means done.
+    var sfd: i32 = -1;
+    defer if (sfd >= 0) closeFd(sfd);
+    const sr = linux.openat(idir, "sessions", dir_flags, 0);
+    switch (linux.errno(sr)) {
+        .SUCCESS => {
+            sfd = @intCast(sr);
+            if (!ownedDir(sfd)) {
+                c.say("{s}/sessions: not a dir owned by uid {d}; skipped", .{ where, linux.geteuid() });
+                return;
+            }
+            var x: linux.Statx = undefined;
+            if (linux.errno(linux.statx(sfd, "default.json", linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &x)) != .NOENT) return;
+        },
+        .NOENT => {},
+        else => |e| {
+            c.say("{s}/sessions: {s}; skipped", .{ where, @tagName(e) });
+            return;
+        },
+    }
+    const text = readOwned(c, idir, "agent.json", aj, max_legacy) orelse return;
+    const blob = sessionJson(c.a, text) catch |er| switch (er) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            c.say("{s}: not a v0.2 agent.json; left for the daemon to report", .{aj});
+            return;
+        },
+    };
+    // The session reader must take it as is, or agent.json stays.
+    if (blob.len > c.opts.session_max) {
+        c.say("{s}: converted file is {d} bytes, more than the session reader's {d}; agent.json kept authoritative", .{ sj, blob.len, c.opts.session_max });
+        return;
+    }
+    if (c.opts.session_check) |check| if (!check(c.a, blob)) {
+        c.say("{s}: the session reader does not accept the converted file; agent.json kept authoritative", .{sj});
         return;
     };
-    defer inst.close(c.io);
-    var it = inst.iterate();
-    while (it.next(c.io) catch |e| return c.failf("list instances: {s}", .{@errorName(e)})) |e| {
-        if (e.kind != .directory or e.name.len == 0 or e.name[0] == '.') continue;
-        const aj = std.fmt.allocPrint(c.a, "instances/{s}/agent.json", .{e.name}) catch return error.OutOfMemory;
-        const sj = std.fmt.allocPrint(c.a, "instances/{s}/sessions/default.json", .{e.name}) catch return error.OutOfMemory;
-        const st = c.data.statFile(c.io, aj, .{ .follow_symlinks = false }) catch continue;
-        if (st.kind != .file) continue;
-        if (c.data.statFile(c.io, sj, .{ .follow_symlinks = false })) |_| continue else |_| {}
-        const text = c.data.readFileAlloc(c.io, aj, c.a, .limited(64 * 1024)) catch |er| return c.failf("read {s}: {s}", .{ aj, @errorName(er) });
-        const blob = sessionJson(c.a, text) catch |er| switch (er) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                c.say("{s}: not a v0.2 agent.json; left for the daemon to report", .{aj});
-                continue;
-            },
-        };
-        if (!c.opts.dry_run) {
-            const sd = std.fmt.allocPrint(c.a, "instances/{s}/sessions", .{e.name}) catch return error.OutOfMemory;
-            c.data.createDir(c.io, sd, .fromMode(0o700)) catch |er| switch (er) {
-                error.PathAlreadyExists => {},
-                else => return c.ioFail(er, "mkdir {s}: {s}", .{ sd, @errorName(er) }),
-            };
-            syncParent(c.io, c.data, sd) catch |er| return c.failf("fsync {s}: {s}", .{ sd, @errorName(er) });
-        }
-        try c.createData(sj, blob);
+    c.changes += 1;
+    if (c.opts.dry_run) {
+        c.say("would create {s}", .{sj});
+        return;
     }
+    if (sfd < 0) {
+        switch (linux.errno(linux.mkdirat(idir, "sessions", 0o700))) {
+            .SUCCESS, .EXIST => {},
+            else => |e| return c.errnoFail(e, "mkdir {s}/sessions: {s}", .{ where, @tagName(e) }),
+        }
+        fsutil.fsyncFd(idir) catch |e| return c.failf("fsync {s}: {s}", .{ where, @errorName(e) });
+        const r2 = linux.openat(idir, "sessions", dir_flags, 0);
+        if (linux.errno(r2) != .SUCCESS) {
+            c.say("{s}/sessions: {s}; skipped", .{ where, @tagName(linux.errno(r2)) });
+            return;
+        }
+        sfd = @intCast(r2);
+        if (!ownedDir(sfd)) {
+            c.say("{s}/sessions: not a dir owned by uid {d}; skipped", .{ where, linux.geteuid() });
+            return;
+        }
+    }
+    // Stage: a fresh file (O_EXCL), never written through anything there.
+    const tmp = "default.json" ++ stage_suffix;
+    switch (linux.errno(linux.unlinkat(sfd, tmp, 0))) {
+        .SUCCESS, .NOENT => {},
+        else => |e| {
+            c.say("{s}/sessions/{s}: {s}; skipped", .{ where, tmp, @tagName(e) });
+            return;
+        },
+    }
+    const tr = linux.openat(sfd, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(tr) != .SUCCESS) return c.errnoFail(linux.errno(tr), "stage {s}: {s}", .{ sj, @tagName(linux.errno(tr)) });
+    const tfd: i32 = @intCast(tr);
+    var staged = true;
+    defer if (staged) {
+        _ = linux.unlinkat(sfd, tmp, 0);
+    };
+    {
+        defer closeFd(tfd);
+        var off: usize = 0;
+        while (off < blob.len) {
+            const w = linux.write(tfd, blob[off..].ptr, blob.len - off);
+            switch (linux.errno(w)) {
+                .SUCCESS => off += w,
+                .INTR => {},
+                else => |e| return c.errnoFail(e, "stage {s}: {s}", .{ sj, @tagName(e) }),
+            }
+        }
+        const fr = linux.fsync(tfd);
+        if (linux.errno(fr) != .SUCCESS) return c.errnoFail(linux.errno(fr), "fsync {s}: {s}", .{ sj, @tagName(linux.errno(fr)) });
+    }
+    if (c.opts.crash) |cr| if (cr.step == c.step.to and cr.point == .staged) {
+        staged = false; // a crash leaves it behind
+        return error.InjectedCrash;
+    };
+    // NOREPLACE: a default.json that appeared meanwhile (the daemon is not
+    // up yet, but nothing is ever clobbered) wins.
+    switch (linux.errno(linux.renameat2(sfd, tmp, sfd, "default.json", .{ .NOREPLACE = true }))) {
+        .SUCCESS => staged = false,
+        .EXIST => {
+            c.say("{s}: appeared meanwhile; kept", .{sj});
+            return;
+        },
+        else => |e| return c.failf("swap {s}: {s}", .{ sj, @tagName(e) }),
+    }
+    fsutil.fsyncFd(sfd) catch |e| return c.failf("fsync dir of {s}: {s}", .{ sj, @errorName(e) });
+    c.say("created {s}", .{sj});
 }
 
 /// v0.2 `agent.json` (daemon/turn.zig Meta): the fields a session keeps.
@@ -577,10 +861,10 @@ pub fn rewriteConfigText(a: std.mem.Allocator, text: []const u8, notes: *std.Arr
             return error.Unsafe;
         };
         if (before.limits.turn_timeout_ms == (config.Limits{}).turn_timeout_ms) {
-            out = try setKey(a, cut, "limits.turn_timeout", lit, notes) orelse return error.Unsafe;
+            out = try setKey(a, cut.text, "limits.turn_timeout", lit, cut.comment, notes) orelse return error.Unsafe;
             try notes.append(a, try std.fmt.allocPrint(a, "agents.turn_timeout = {s} -> limits.turn_timeout = {s}", .{ lit, lit }));
         } else {
-            out = cut;
+            out = cut.text;
             try notes.append(a, try std.fmt.allocPrint(a, "agents.turn_timeout = {s} removed (limits.turn_timeout = \"{s}\" already wins)", .{ lit, lim.?.value.string }));
         }
         changed = true;
@@ -590,7 +874,7 @@ pub fn rewriteConfigText(a: std.mem.Allocator, text: []const u8, notes: *std.Arr
         if (doc.find("agents." ++ name)) |e| if (e.value == .string and e.value.string.len > 0) {
             const lit = try a.dupe(u8, out[e.value_start..e.value_end]);
             const cut = try removeLine(a, out, e.*, notes) orelse return error.Unsafe;
-            out = try setKey(a, cut, "agents." ++ name ++ ".command", lit, notes) orelse return error.Unsafe;
+            out = try setKey(a, cut.text, "agents." ++ name ++ ".command", lit, cut.comment, notes) orelse return error.Unsafe;
             try notes.append(a, try std.fmt.allocPrint(a, "agents.{s} = {s} -> [agents.{s}] command = {s}", .{ name, lit, name, lit }));
             changed = true;
             doc = config.toml.parse(a, out, &td) catch return error.Unsafe;
@@ -631,9 +915,12 @@ fn lineStart(text: []const u8, line: u32) ?usize {
     return i;
 }
 
+const Cut = struct { text: []const u8, comment: []const u8 };
+
 /// `text` without the line holding entry `e` (key, value, a trailing
-/// comment). null if that line holds anything else.
-fn removeLine(a: std.mem.Allocator, text: []const u8, e: config.toml.Entry, notes: *std.ArrayList([]const u8)) !?[]const u8 {
+/// comment, returned so the new line keeps it). null if that line holds
+/// anything else.
+fn removeLine(a: std.mem.Allocator, text: []const u8, e: config.toml.Entry, notes: *std.ArrayList([]const u8)) !?Cut {
     const ls = lineStart(text, e.line) orelse return null;
     const eol = std.mem.indexOfScalarPos(u8, text, e.value_end, '\n') orelse text.len;
     const key_at = ls + (e.col -| 1);
@@ -644,16 +931,19 @@ fn removeLine(a: std.mem.Allocator, text: []const u8, e: config.toml.Entry, note
         return null;
     }
     const end = if (eol < text.len) eol + 1 else eol;
-    return try std.mem.concat(a, u8, &.{ text[0..ls], text[end..] });
+    return .{ .text = try std.mem.concat(a, u8, &.{ text[0..ls], text[end..] }), .comment = try a.dupe(u8, after) };
 }
 
-fn setKey(a: std.mem.Allocator, text: []const u8, key: []const u8, lit: []const u8, notes: *std.ArrayList([]const u8)) !?[]const u8 {
+/// `key = lit` set in `text`; a new line carries `comment` (the removed
+/// line's), an existing one keeps its own.
+fn setKey(a: std.mem.Allocator, text: []const u8, key: []const u8, lit: []const u8, comment: []const u8, notes: *std.ArrayList([]const u8)) !?[]const u8 {
     var td: config.toml.Diag = .{};
     const doc = config.toml.parse(a, text, &td) catch {
         try notes.append(a, "intermediate file does not parse");
         return null;
     };
-    return config.edit.setValue(a, text, doc, key, lit) catch |e| switch (e) {
+    const val = if (comment.len > 0 and doc.find(key) == null) try std.fmt.allocPrint(a, "{s}   {s}", .{ lit, comment }) else lit;
+    return config.edit.setValue(a, text, doc, key, val) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InlineTable => {
             try notes.append(a, try std.fmt.allocPrint(a, "cannot add {s}: its table is an inline table", .{key}));
@@ -694,19 +984,37 @@ fn syncParent(io: Io, d: Dir, rel: []const u8) !void {
     try fsutil.fsyncDir(p);
 }
 
-/// Create (or truncate) `rel` 0600 with `bytes`, fsynced.
-fn writeFile(io: Io, d: Dir, rel: []const u8, bytes: []const u8) !void {
-    const f = try d.createFile(io, rel, .{ .truncate = true, .permissions = .fromMode(0o600) });
-    defer f.close(io);
-    try f.writeStreamingAll(io, bytes);
-    try f.sync(io);
+/// fsync `d` and every dir on `rel` (each entry durable in its parent).
+fn syncChain(io: Io, d: Dir, rel: []const u8) !void {
+    try fsutil.fsyncDir(d);
+    var i: usize = 0;
+    while (i <= rel.len) : (i += 1) {
+        if (i < rel.len and rel[i] != '/') continue;
+        const part = rel[0..i];
+        if (part.len == 0) continue;
+        var p = try d.openDir(io, part, .{ .iterate = true, .follow_symlinks = false });
+        defer p.close(io);
+        try fsutil.fsyncDir(p);
+    }
 }
 
-/// `rel` written whole or not at all: tmp + fsync + rename + fsync dir.
-fn writeDurable(io: Io, d: Dir, rel: []const u8, bytes: []const u8) !void {
+/// `rel` written whole or not at all, with `mode`: a fresh tmp (an old
+/// one from a crash is removed first, never written through) + fsync +
+/// rename + fsync dir. Only for paths inside the daemon's own backup dir.
+fn writeDurable(io: Io, d: Dir, rel: []const u8, bytes: []const u8, mode: u32) !void {
     var b: [Dir.max_path_bytes]u8 = undefined;
     const tmp = try std.fmt.bufPrint(&b, "{s}.tmp", .{rel});
-    try writeFile(io, d, tmp, bytes);
+    d.deleteFile(io, tmp) catch |e| switch (e) {
+        error.FileNotFound => {},
+        else => return e,
+    };
+    {
+        const f = try d.createFile(io, tmp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, bytes);
+        if (linux.errno(linux.fchmod(f.handle, mode & 0o777)) != .SUCCESS) return error.AccessDenied;
+        try f.sync(io);
+    }
     try Dir.rename(d, tmp, d, rel, io);
     try syncParent(io, d, rel);
 }
@@ -754,23 +1062,30 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         break :blk (try platform.resolvePaths(a, platform.detectMode(), ctx.env)).data_dir;
     };
     var fail: Fail = .{};
+    const by = "pelican " ++ @import("../cli/root.zig").version;
+    if (Dir.cwd().statFile(ctx.io, data_path, .{})) |_| {} else |e| switch (e) {
+        error.FileNotFound => {
+            try ctx.out.print("data dir {s}: does not exist yet; the first start creates it in format {d}\n", .{ data_path, current_version });
+            return exit.ok;
+        },
+        else => {
+            try ctx.err.print("pelican migrate: data dir {s}: {s}\n", .{ data_path, @errorName(e) });
+            return exit.failure;
+        },
+    }
     if (mode == .prune) {
-        const removed = pruneBackups(a, ctx.io, data_path, &fail) catch |e| {
+        const removed = pruneBackups(a, ctx.io, data_path, .{ .written_by = by }, &fail) catch |e| {
             try ctx.err.print("pelican migrate: {s} ({s})\n", .{ fail.msg, @errorName(e) });
             return exit.failure;
         };
         try ctx.out.print("{s}\n", .{if (removed) "migration backups removed" else "no migration backups"});
         return exit.ok;
     }
-    if (Dir.cwd().statFile(ctx.io, data_path, .{})) |_| {} else |_| {
-        try ctx.out.print("data dir {s}: does not exist yet; the first start creates it in format {d}\n", .{ data_path, current_version });
-        return exit.ok;
-    }
     const rep = run(a, ctx.io, data_path, .{
         .config_path = cfg_path,
         .dry_run = true,
         .log = if (mode == .dry_run) ctx.out else null,
-        .written_by = "pelican " ++ @import("../cli/root.zig").version,
+        .written_by = by,
     }, &fail) catch |e| {
         try ctx.err.print("pelican migrate: {s} ({s})\n", .{ fail.msg, @errorName(e) });
         return exit.failure;
@@ -933,9 +1248,9 @@ test "every step is idempotent: a second run changes nothing, then prunes" {
         try testing.expectEqualStrings(cfg1, try f.get("etc/pelican.toml"));
     }
     var fail: Fail = .{};
-    try testing.expect(try pruneBackups(f.arena.allocator(), testing.io, f.data, &fail));
+    try testing.expect(try pruneBackups(f.arena.allocator(), testing.io, f.data, .{}, &fail));
     try testing.expect(!f.has("data/" ++ backup_dir));
-    try testing.expect(!(try pruneBackups(f.arena.allocator(), testing.io, f.data, &fail)));
+    try testing.expect(!(try pruneBackups(f.arena.allocator(), testing.io, f.data, .{}, &fail)));
 }
 
 test "a crash after each step's stage or swap resumes to the same result, keeping the first backup" {
@@ -1069,4 +1384,219 @@ test "out of space at a step defers the rest to the next start instead of refusi
     const r2 = try f.go(f.opts());
     try testing.expect(!r2.deferred);
     try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
+}
+
+// ------------------------------------------------------------ r1 tests
+
+test "the store lock is taken before any step and handed over; a second owner refuses before touching anything" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var held: ?fsutil.Lock = null;
+    var o = f.opts();
+    o.hold = &held;
+    _ = try f.go(o);
+    try testing.expect(held != null);
+    defer if (held) |*l| l.release();
+    // The handed-over lock is the Store's: a second migrating start, a
+    // Store.open and a prune all refuse while it is held.
+    try f.put("data/FORMAT", "format = 2\n");
+    const cfg_before = try f.get("etc/pelican.toml");
+    var fail: Fail = .{};
+    try testing.expectError(error.Locked, run(f.arena.allocator(), testing.io, f.data, f.opts(), &fail));
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "another pelican daemon") != null);
+    try testing.expectEqualStrings("format = 2\n", try f.get("data/FORMAT"));
+    try testing.expectEqualStrings(cfg_before, try f.get("etc/pelican.toml"));
+    try testing.expectError(error.Locked, pruneBackups(f.arena.allocator(), testing.io, f.data, .{}, &fail));
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "running pelican daemon") != null);
+    var d = try f.tmp.dir.openDir(testing.io, "data", .{});
+    defer d.close(testing.io);
+    try testing.expectError(error.Locked, fsutil.Lock.acquire(d, null));
+    // Handed to the journal: it owns it, the Store opens under it.
+    var st = try @import("store.zig").Store.open(testing.allocator, testing.io, f.data, .{ .journal = .{ .held_lock = held } });
+    held = null;
+    try testing.expectError(error.Locked, fsutil.Lock.acquire(d, null));
+    st.close();
+    var again = try fsutil.Lock.acquire(d, null);
+    again.release();
+}
+
+test "a newer or unreadable FORMAT is refused before the lock file is created" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var fail: Fail = .{};
+    try f.put("data/FORMAT", "format = 99\n");
+    try testing.expectError(error.NewerFormat, run(f.arena.allocator(), testing.io, f.data, f.opts(), &fail));
+    try testing.expect(!f.has("data/" ++ lock_file));
+    try f.put("data/FORMAT", "format = 2\nformat = 4\n");
+    try testing.expectError(error.BadFormat, run(f.arena.allocator(), testing.io, f.data, f.opts(), &fail));
+    try testing.expect(!f.has("data/" ++ lock_file));
+    try testing.expectEqual(@as(?Found, null), parseFormat("format = 2\nformat = 2\n"));
+}
+
+test "sessions step walks by fds: symlinks anywhere in the tree are skipped, nothing outside is written" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const aj = "{\"pelican_agent\":1,\"kind\":\"codex\"}";
+    try f.tmp.dir.createDirPath(testing.io, "outside/sess");
+    try f.put("outside/target.json", "keep");
+    try f.put("outside/agent.json", aj);
+    // s1: sessions/ is a symlink to a dir outside.
+    try f.tmp.dir.createDirPath(testing.io, "data/instances/s1");
+    try f.put("data/instances/s1/agent.json", aj);
+    try f.tmp.dir.symLink(testing.io, "../../../outside/sess", "data/instances/s1/sessions", .{});
+    // s2: agent.json is a symlink to a file outside.
+    try f.tmp.dir.createDirPath(testing.io, "data/instances/s2");
+    try f.tmp.dir.symLink(testing.io, "../../../outside/agent.json", "data/instances/s2/agent.json", .{});
+    // s3: the instance dir itself is a symlink.
+    try f.tmp.dir.symLink(testing.io, "../../outside", "data/instances/s3", .{});
+    // s4: a planted stage file pointing outside is never written through.
+    try f.tmp.dir.createDirPath(testing.io, "data/instances/s4/sessions");
+    try f.put("data/instances/s4/agent.json", aj);
+    try f.tmp.dir.symLink(testing.io, "../../../../outside/target.json", "data/instances/s4/sessions/default.json" ++ stage_suffix, .{});
+    // s5: agent.json hard-linked (two links): not trusted as ours alone.
+    try f.tmp.dir.createDirPath(testing.io, "data/instances/s5");
+    try f.put("data/instances/s5/agent.json", aj);
+    try Dir.hardLink(f.tmp.dir, "data/instances/s5/agent.json", f.tmp.dir, "outside/s5-link.json", testing.io, .{});
+
+    var logb: [16384]u8 = undefined;
+    var log: Io.Writer = .fixed(&logb);
+    var o = f.opts();
+    o.log = &log;
+    const rep = try f.go(o);
+    try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
+    try testing.expect(!rep.deferred);
+    try testing.expect(!f.has("outside/sess/default.json"));
+    try testing.expect(!f.has("data/instances/s2/sessions"));
+    try testing.expect(!f.has("outside/sessions"));
+    try testing.expect(!f.has("data/instances/s5/sessions/default.json"));
+    try testing.expectEqualStrings("keep", try f.get("outside/target.json"));
+    // s4 is migrated through a fresh file; the planted link is gone.
+    try testing.expect(f.has("data/instances/s4/sessions/default.json"));
+    try testing.expect(!f.has("data/instances/s4/sessions/default.json" ++ stage_suffix));
+    try testing.expect(f.has("data/instances/a1/sessions/default.json"));
+    try testing.expect(std.mem.indexOf(u8, log.buffered(), "instances/s1/sessions: not a dir owned") != null or std.mem.indexOf(u8, log.buffered(), "instances/s1/sessions: LOOP") != null or std.mem.indexOf(u8, log.buffered(), "instances/s1/sessions: NOTDIR") != null);
+}
+
+test "sessions step skips an instance tree the daemon does not own (root only)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(testing.io, "data/instances/u1");
+    try f.put("data/instances/u1/agent.json", "{\"pelican_agent\":1,\"kind\":\"codex\"}");
+    try f.tmp.dir.createDirPath(testing.io, "data/instances/u2/sessions");
+    try f.put("data/instances/u2/agent.json", "{\"pelican_agent\":1,\"kind\":\"codex\"}");
+    const a = f.arena.allocator();
+    const z1 = try std.fmt.allocPrintSentinel(a, "{s}/instances/u1", .{f.data}, 0);
+    const z2 = try std.fmt.allocPrintSentinel(a, "{s}/instances/u2/sessions", .{f.data}, 0);
+    _ = linux.chown(z1, 65534, 65534);
+    _ = linux.chown(z2, 65534, 65534);
+    _ = try f.go(f.opts());
+    try testing.expect(!f.has("data/instances/u1/sessions"));
+    try testing.expect(!f.has("data/instances/u2/sessions/default.json"));
+    try testing.expect(f.has("data/instances/a1/sessions/default.json"));
+}
+
+fn rejectAll(_: std.mem.Allocator, _: []const u8) bool {
+    return false;
+}
+
+test "a converted session the reader would not take is not installed; agent.json stays" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var o = f.opts();
+    o.session_check = rejectAll;
+    _ = try f.go(o);
+    try testing.expect(!f.has("data/instances/a1/sessions/default.json"));
+    try testing.expect(f.has("data/instances/a1/agent.json"));
+    var f2 = try Fixture.init();
+    defer f2.deinit();
+    var o2 = f2.opts();
+    o2.session_max = 16;
+    _ = try f2.go(o2);
+    try testing.expect(!f2.has("data/instances/a1/sessions/default.json"));
+}
+
+var hook_edit: []const u8 = "";
+fn operatorEdits(path: []const u8) void {
+    var d = Dir.cwd();
+    d.writeFile(testing.io, .{ .sub_path = path, .data = hook_edit }) catch {};
+}
+
+test "an operator's config edit during the rewrite wins: step deferred, retried next start with a new backup" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const edited = legacy_cfg ++ "# edited by the operator\n";
+    hook_edit = edited;
+    config_edit_hook = operatorEdits;
+    defer config_edit_hook = null;
+    const rep = try f.go(f.opts());
+    config_edit_hook = null;
+    try testing.expect(rep.deferred);
+    try testing.expectEqualStrings(edited, try f.get("etc/pelican.toml"));
+    try testing.expectEqual(@as(u32, 2), parseFormat(try f.get("data/FORMAT")).?.version);
+    try testing.expect(!f.has("data/instances/a1/sessions")); // later steps wait
+    // Next start: the operator's version is migrated; its bytes get their
+    // own numbered backup next to the first.
+    const r2 = try f.go(f.opts());
+    try testing.expect(!r2.deferred);
+    try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
+    const cfg = try f.get("etc/pelican.toml");
+    try testing.expect(std.mem.indexOf(u8, cfg, "# edited by the operator") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg, "[agents.claude]\ncommand = \"/opt/claude/bin/claude\"   # pinned") != null);
+    try testing.expectEqualStrings(legacy_cfg, try f.get("data/" ++ backup_dir ++ "/v3-config-keys/config/pelican.toml"));
+    try testing.expectEqualStrings(edited, try f.get("data/" ++ backup_dir ++ "/v3-config-keys/config/pelican.toml.1"));
+}
+
+test "config rewrite keeps trailing comments and the backup keeps the original mode" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const z = try std.fmt.allocPrintSentinel(f.arena.allocator(), "{s}", .{f.cfg}, 0);
+    _ = linux.chmod(z, 0o640);
+    _ = try f.go(f.opts());
+    const cfg = try f.get("etc/pelican.toml");
+    try testing.expect(std.mem.indexOf(u8, cfg, "turn_timeout = \"90s\"   # long turns") != null);
+    var bd = try f.tmp.dir.openDir(testing.io, "data/" ++ backup_dir ++ "/v3-config-keys/config", .{});
+    defer bd.close(testing.io);
+    const st = try bd.statFile(testing.io, "pelican.toml", .{});
+    try testing.expectEqual(@as(u32, 0o640), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+}
+
+test "prune: refused while a step is pending, finishes a leftover tombstone, keeps backups when fsync fails" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var fail: Fail = .{};
+    const a = f.arena.allocator();
+    // Deferred at the config step: FORMAT behind, backups kept.
+    var o = f.opts();
+    o.crash = .{ .step = 3, .point = .format_full };
+    _ = try f.go(o);
+    try testing.expect(f.has("data/" ++ backup_dir));
+    try testing.expectError(error.Pending, pruneBackups(a, testing.io, f.data, .{}, &fail));
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "pending") != null);
+    try testing.expect(f.has("data/" ++ backup_dir));
+    _ = try f.go(f.opts());
+    // fsync failure after the rename: put back.
+    prune_fsync_fail = true;
+    try testing.expectError(error.MigrationFailed, pruneBackups(a, testing.io, f.data, .{}, &fail));
+    prune_fsync_fail = false;
+    try testing.expect(f.has("data/" ++ backup_dir));
+    try testing.expect(!f.has("data/" ++ pruning_dir));
+    // A crash mid-removal left a tombstone: the next prune finishes it.
+    try f.tmp.dir.createDirPath(testing.io, "data/" ++ pruning_dir ++ "/v3-config-keys");
+    try testing.expect(try pruneBackups(a, testing.io, f.data, .{}, &fail));
+    try testing.expect(!f.has("data/" ++ pruning_dir));
+    try testing.expect(!f.has("data/" ++ backup_dir));
+    try f.tmp.dir.createDirPath(testing.io, "data/" ++ pruning_dir);
+    try testing.expect(try pruneBackups(a, testing.io, f.data, .{}, &fail));
+    try testing.expect(!f.has("data/" ++ pruning_dir));
+}
+
+test "store lock: an existing lock file opens without O_CREAT" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("data/" ++ lock_file, "");
+    var d = try f.tmp.dir.openDir(testing.io, "data", .{});
+    defer d.close(testing.io);
+    var l = try fsutil.Lock.acquire(d, null);
+    l.release();
 }

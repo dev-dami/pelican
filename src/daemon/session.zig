@@ -21,7 +21,8 @@ const Modules = modules.Modules;
 pub const default_name = "default";
 /// Sessions per instance at most (each is one small file; `list` reads all).
 pub const max_sessions: usize = 32;
-const max_bytes = 64 * 1024;
+/// Largest session file `read` takes (d5-migrate checks its output against it).
+pub const max_bytes = 64 * 1024;
 
 /// What a turn needs from a session (dx-harness reads `agent` as the
 /// adapter name).
@@ -137,6 +138,12 @@ fn readAt(m: *Modules, a: std.mem.Allocator, rel: [:0]const u8) ?[]u8 {
         n += rc;
     }
     return buf[0..n];
+}
+
+/// d5-migrate's check of a converted v0.2 agent.json: `read` takes it
+/// whole (not past the cap) and decodes it as session `default`.
+pub fn acceptsMigrated(a: std.mem.Allocator, bytes: []const u8) bool {
+    return bytes.len <= max_bytes and decode(a, default_name, bytes) != null;
 }
 
 /// Session `name` of instance `inst`; null = no such session. `default`
@@ -266,8 +273,11 @@ pub fn remove(m: *Modules, inst: []const u8, name: []const u8) bool {
     if (!validName(name)) return false;
     var fb: [200]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/sessions/{s}.json", .{ inst, name }) catch return false;
-    var gone = linux.errno(linux.unlinkat(m.data_fd, fin, 0)) == .SUCCESS;
-    if (std.mem.eql(u8, name, default_name) and turn.retireLegacyMeta(m, inst)) gone = true;
+    // `default`: the v0.2 agent.json goes first. `read` falls back to it
+    // when sessions/default.json is missing, so the other order would let
+    // a crash between the two unlinks bring a closed session back.
+    var gone = std.mem.eql(u8, name, default_name) and turn.retireLegacyMeta(m, inst);
+    if (linux.errno(linux.unlinkat(m.data_fd, fin, 0)) == .SUCCESS) gone = true;
     return gone;
 }
 

@@ -450,7 +450,12 @@ pub const Modules = struct {
         };
         errdefer fsx.closeFd(m.run_fd);
         // d5-migrate: the data dir is brought to the current format (or
-        // refused) before the journal or any instance tree is opened.
+        // refused) before the journal or any instance tree is opened. The
+        // store lock migrate takes before its first step is handed to
+        // Store.open: one owner from the migration on, and a second daemon
+        // on this data dir refuses before it touches anything.
+        var data_lock: ?store.fsutil.Lock = null;
+        errdefer if (data_lock) |*l| l.release();
         {
             var mar = std.heap.ArenaAllocator.init(gpa);
             defer mar.deinit();
@@ -459,8 +464,17 @@ pub const Modules = struct {
                 .config_path = configFile(mar.allocator(), paths),
                 .log = log,
                 .written_by = "pelican " ++ @import("../cli/root.zig").version,
+                .hold = &data_lock,
+                .session_max = session_mod.max_bytes,
+                .session_check = session_mod.acceptsMigrated,
             }, &mf) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
+                // Another daemon holds the data dir: as when Store.open
+                // finds it locked.
+                error.Locked => {
+                    m.say("store {s}: {s}", .{ paths.data_dir, mf.msg });
+                    return error.StoreUnavailable;
+                },
                 else => {
                     m.say("{s}", .{mf.msg});
                     return error.DataDirUnsafe;
@@ -480,10 +494,12 @@ pub const Modules = struct {
         // In Modules, not on this stack: the journal keeps the pointer and
         // writes later reasons (disk full, read-only) into it.
         const jd = &m.jdiag;
+        const held = data_lock;
+        data_lock = null; // the journal owns it now (released on failure too)
         m.st = store.Store.open(gpa, io, paths.data_dir, .{
             .max_instances = m.cfg.runtime.max_instances,
             .host_storage_max = m.cfg.host.storage,
-            .journal = .{ .diag = jd },
+            .journal = .{ .diag = jd, .held_lock = held },
         }) catch |e| {
             m.say("store {s}: {s} {s}", .{ paths.data_dir, @errorName(e), jd.message() });
             return error.StoreUnavailable;
