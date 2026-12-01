@@ -138,6 +138,9 @@ pub const lib_dirs = [_][]const u8{
 
 /// Entries a `bind:` source dir may hold (scanned for sockets at build).
 pub const bind_scan_max_entries: u64 = 200_000;
+/// Entries the publish-time seal scan walks (Manifest.socket_free); a
+/// bigger layer is published unsealed.
+pub const seal_scan_max_entries: u64 = 1_000_000;
 
 /// The minimal image must stay under this (§7).
 pub const minimal_max_bytes: u64 = 5 * 1024 * 1024;
@@ -341,6 +344,11 @@ const Stage = struct {
             if (total > b) diag.warn("image store would use {d} bytes, over the {d}-byte budget", .{ total, b });
         }
         man.created_s = Io.Clock.real.now(self.io).toSeconds();
+        // dx-net: scanned once here, never per launch. Sealed (usable with
+        // unix_sockets = true) only without host binds and with a clean
+        // layer; a launch refuses a manifest without it.
+        var seal_budget: u64 = seal_scan_max_entries;
+        man.socket_free = man.binds.len == 0 and store.sealScan(self.lfd, &seal_budget);
         store.writeManifestAt(self.arena, self.rfd, man) catch |e| {
             diag.set("cannot write manifest: {s}", .{@errorName(e)});
             return error.BuildFailed;

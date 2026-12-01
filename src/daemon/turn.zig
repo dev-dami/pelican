@@ -1188,7 +1188,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // Own net namespace: the listener is 127.0.0.1:3129 inside it; shared
     // host network (network = "host", limits_only): an ephemeral port on
     // the host's loopback.
-    const gw_in_ns = rung != .limits_only and m.wantNetns();
+    const gw_in_ns = rung != .limits_only and m.wantNetnsFor(name);
     switch (creds) {
         .api_key, .oauth_token => |real| {
             const which = switch (kind) {
@@ -1383,13 +1383,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         extra.ro_paths = a.dupe([]const u8, &.{pkg orelse real_bin}) catch return be.fail(H, protocol.code.internal, "out of memory");
         extra.rw_paths = a.dupe([]const u8, &.{host_home}) catch return be.fail(H, protocol.code.internal, "out of memory");
     }
-    if (holder != null and m.wantEgress(rung)) env.appendSlice(a, &egress.proxy_env) catch {};
+    if (holder != null and m.wantEgressFor(name, rung)) env.appendSlice(a, &egress.proxy_env) catch {};
     const ls: modules.LaunchSpec = .{ .argv = plan.argv, .env = env.items, .cwd = "/workspace" };
     const oom_base = m.oomBase(name);
     // Full + network allow: the egress proxy listens in the turn's net
     // namespace before the CLI runs (as for a program launch).
     // a2-creds: the gateway's listener too (own netns only).
-    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null and holder == null, .egress = m.wantEgress(rung) and holder == null, .gateway = need_gw and gw_in_ns and holder == null };
+    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null and holder == null, .egress = m.wantEgressFor(name, rung) and holder == null, .gateway = need_gw and gw_in_ns and holder == null };
     // Cgroup-less: the crash-recovery pid record is committed before the
     // CLI runs, whatever else the hook does (egress, gateway).
     if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = modules.PreGoCtx.run };

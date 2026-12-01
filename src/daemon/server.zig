@@ -1789,6 +1789,7 @@ pub const Server = struct {
                     .cpu_weight = if (cw) |w| @intCast(w) else null,
                     .argv = argv,
                     .profile = protocol.getStr(p, "profile"),
+                    .network = protocol.getStr(p, "network"),
                     .lifecycle = protocol.getStr(p, "lifecycle"),
                     .project = protocol.getStr(p, "project"),
                     .caller = .{ .uid = c.uid, .gid = c.gid },
@@ -2273,6 +2274,7 @@ pub const Server = struct {
                 self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued, session, deadline_ms);
             },
             .upload_begin => try self.uploadBegin(c, a, req),
+            .port_forward, .port_close, .port_list => try self.portReq(c, a, req),
             .upload_data => {
                 const k = protocol.getStr(p, "upload") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.upload is required");
                 const b64 = protocol.getStr(p, "data") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.data (base64) is required");
@@ -2404,6 +2406,47 @@ pub const Server = struct {
             .ok => {
                 self.log("woke {s} for a request (auto-wake)", .{name});
                 return true;
+            },
+        }
+    }
+
+    /// dx-net: port.forward / port.close (owner or admin of the instance)
+    /// and port.list (one's own forwards; admins all).
+    fn portReq(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request) !void {
+        const p = req.params;
+        const f = self.backend.vt.port orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon has no port forwarding");
+        const inst = protocol.getStr(p, "instance") orelse "";
+        var pr: be.PortRequest = .{ .op = switch (req.method) {
+            .port_forward => .forward,
+            .port_close => .close,
+            else => .list,
+        }, .instance = inst };
+        if (pr.op != .list) {
+            if (inst.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+            if (!self.requireOwner(c, req.id, inst)) return;
+            const port = protocol.getU64(p, "port") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.port (1..65535) is required");
+            if (port == 0 or port > 65535) return self.sendError(c, req.id, protocol.code.bad_params, "params.port must be 1..65535");
+            pr.port = @intCast(port);
+            const auth = protocol.getStr(p, "auth") orelse "token";
+            pr.auth = if (std.mem.eql(u8, auth, "token")) .token else if (std.mem.eql(u8, auth, "private")) .private else return self.sendError(c, req.id, protocol.code.bad_params, "params.auth must be \"token\" or \"private\"");
+        }
+        switch (f(self.backend.ptr, a, .{ .uid = c.uid, .gid = c.gid }, self.isAdmin(c), pr)) {
+            .fail => |e| self.sendFail(c, req.id, e),
+            .ok => |rows| {
+                var arr = std.json.Array.init(a);
+                for (rows) |r| {
+                    var o = Obj.init(a);
+                    try o.str(a, "instance", r.instance);
+                    try o.int(a, "port", r.port);
+                    try o.str(a, "auth", r.auth);
+                    try o.str(a, "address", r.address);
+                    if (r.token.len > 0) try o.str(a, "token", r.token);
+                    try o.boolean(a, "listening", r.listening);
+                    try arr.append(o.value());
+                }
+                var res = Obj.init(a);
+                try res.put(a, "forwards", .{ .array = arr });
+                self.sendResult(c, req.id, res.value());
             },
         }
     }

@@ -769,8 +769,8 @@ swap_max = "0"
 memory_min = "256MiB"
 memory_max = "2GiB"
 hibernate = false            # never evicted or parked by the governor
-lifecycle = "resident"       # names, validated by the lifecycle / network
-network = "default"          # features when they land; stored as given
+lifecycle = "resident"       # a name, validated by the lifecycle feature
+network = "backend"          # must name a [networks.backend] (see Networks)
 ```
 
 - A key left out takes the `[instance]` value. Unknown keys are refused
@@ -795,6 +795,120 @@ network = "default"          # features when they land; stored as given
   `profile: <name>`. Profiles are edited in the file (`config set` does not
   write `profiles.*` keys), then `pelican config reload`.
 
+### Networks and port forwarding (`[networks.<name>]`, `pelican port`)
+
+Each instance gets a network policy: `pelican spawn <n> --network <name>`,
+else its profile's `network`, else `[instance.network]` (same keys), else the
+v0.2 `[security] network` / `egress_allow` (`allow` = mode `isolated` with
+outbound `public`, or `allowlist` with the list; any CONNECT port). The name
+`default` (spawn `--network default` or a profile's `network = "default"`)
+always means that default policy and needs no table (it is recorded as
+`default`, so it never falls back to the profile's network); `[networks.default]` is
+refused as a reserved name.
+
+```toml
+[networks.backend]
+mode = "isolated"            # isolated | deny ("host" only in [instance.network])
+outbound = "allowlist"       # public | allowlist | none: the CONNECT proxy (127.0.0.1:3128)
+allow = ["github.com", "*.npmjs.org"]
+ports = [443, 22]            # CONNECT destination ports; default [443]; [] = none
+forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
+unix_sockets = false         # AF_UNIX inside the instance (full rung only)
+project = true               # same-owner instances on it reach each other by name
+expose = [8000]              # ports each member offers its peers
+owners = [1000, 1001]        # uids that may pick it at spawn (default: anyone allowed to spawn)
+```
+
+- **owners**: without it, any user allowed to spawn may select the network
+  (by `--network` or through a profile); with it, a spawn by another uid is
+  refused with a message. Only on named networks.
+
+- **forward**: for clients that ignore proxies (database drivers, ssh). On the
+  full rung each endpoint listens inside the instance on `127.78.0.<i>:<port>`
+  (i = its position, from 1) and its host name maps there in the instance's
+  `/etc/hosts` (a daemon-owned file bound read-only; an IP literal gets no
+  name); on light it listens on `127.0.0.1:<port>`. The daemon resolves and
+  dials the endpoint from its own namespace. Forward entries are operator
+  config and count as exact allow entries (private and loopback addresses are
+  allowed, as for an exact `egress_allow` entry).
+- **project**: instances of one owner on the same project network get
+  `<instance>` and `<instance>.<network>.pelican` in `/etc/hosts`
+  (127.77.x.y), served by a relay in the member's namespace that dials
+  `127.0.0.1:<port>` inside the peer's own namespace, for the peer's `expose`
+  ports only. Members never share a namespace; another owner's instances on
+  the same network name are never linked or named. Links follow the
+  instances: hibernate drops them, resume brings them back. Names need the
+  full rung (light: no mount namespace, so no hosts file).
+- **unix_sockets**: picks the seccomp filter that allows AF_UNIX for that
+  launch only, and only on the full rung (own mount and net namespace: pathname
+  sockets resolve inside the rootfs, abstract ones are per netns). On light
+  or limits_only the spawn is refused with a message, never silently relaxed.
+  A pathname socket reachable through a bind would still connect out
+  (connect() on a socket inode crosses namespaces), and a live tree cannot be
+  checked for that (a socket can appear right after a scan; host changes show
+  through read-only binds). So **`unix_sockets = true` needs sealed images**:
+  the launch binds only the instance's own dirs (workspace, agent home, hosts
+  file) and image layers from the daemon's store that are sealed. An image
+  is sealed when its build recorded `socket_free` in its manifest (the layer
+  was scanned once, at `image create`: no socket, fifo or device node, no
+  group/other-writable dir apart from the top-level `tmp` and `workspace`,
+  which every launch covers with a tmpfs and the instance's own dir) and it
+  binds no host dir; at launch every layer's manifest must carry it, and the
+  pinned layer dir, its image dir and the store dir must be owned by root or
+  the daemon's user and not writable by anyone else. `minimal`, `agent` and
+  images extended from them are sealed; the `host` image (live host dirs),
+  any `bind:` image, operator host binds and agent binaries bound from the
+  host are not: the launch is refused with a message naming the path or the
+  image. Images built before this release lack the record: rebuild them
+  (`pelican image rm <name> && pelican image create <name>`).
+- **deny**: no proxy, no forwards, no links.
+- Bandwidth: `host.network_bandwidth` caps the proxy and, separately, all of
+  an instance's relays together (per direction).
+- Caps (`[network]`): `max_forwards` (256), `max_project_links` (1024),
+  `max_relay_connections` (512, all relayed connections) with
+  `max_relay_connections_per_owner` (128) for one owner's relays. A client of
+  a token or private port forward first holds a slot of a separate small
+  pre-auth pool, `max_relay_handshakes` (64; one forward takes at most min(8, max(1, N/4)) of
+  them, so one forward's silent clients cannot starve the others), for at most
+  `relay_handshake_timeout_ms` (3000, the private forward's peer lookup
+  included); only once authenticated does it count against the quotas above,
+  so unauthenticated clients cannot exhaust them. Per-owner counts free their
+  slot when an owner's last connection ends; with 256 owners holding live
+  connections at once, a new owner's connection is refused.
+  `relay_idle_timeout_s` (300) closes relayed connections without traffic.
+  Every connection into an instance's namespace forks a short-lived setns
+  helper; `relay_dials_per_second` (20, per target instance; 200 daemon-wide)
+  bounds that fork rate.
+
+Port forwarding into an instance (never into the host namespace):
+
+```sh
+pelican port web 8000              # token: prints address + 256-bit token
+pelican port web 8000 --private    # loopback, only your uid's connections
+pelican port list
+pelican port close web 8000
+```
+
+A token forward listens on `[instance.ports] bind` (default 127.0.0.1) and
+relays a connection only after its first line equals the token. The token
+travels in cleartext: a `bind` other than loopback is refused unless
+`[instance.ports] insecure_bind = true` (prefer 127.0.0.1 and an SSH tunnel).
+A private forward listens on 127.0.0.1 and relays only connections whose peer
+socket belongs to the instance owner: per connection, the daemon finds its
+own accepted socket by inode in `/proc/net/tcp` and exactly one ESTABLISHED
+peer row mirroring it in `/proc/net/tcp` or `/proc/net/tcp6` (an IPv6 client
+on `::ffff:127.0.0.1`); none or several: refused. Any doubt refuses too:
+either table unreadable (a host booted with `ipv6.disable=1` has no tcp6, so
+private forwards are refused there: use a token forward), a read error, an
+over-long line, more than 1 000 000 rows, or the handshake timeout. Only the owner or an
+admin opens or closes one; `[instance.ports] max` (8) per instance. Forwards
+live while the daemon runs (not across a restart) and need a running program
+or, for an agent instance, its namespace anchor (turns join the anchor's
+namespace, so forward endpoints, project links and port forwards are there
+for them). An instance re-adopted after a daemon restart gets its forward
+endpoints and project links back in its verified namespace; `pelican port`
+forwards are not persisted and must be opened again. Network changes in the
+config apply at each instance's next launch.
 
 ### Lifecycle policies (`[lifecycle.<name>]`)
 

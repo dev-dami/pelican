@@ -12,6 +12,7 @@ pub const dns = @import("dns.zig");
 pub const ifaddr = @import("ifaddr.zig");
 pub const gateway = @import("gateway.zig");
 pub const secrets = @import("secrets.zig");
+pub const relay = @import("relay.zig");
 pub const Proxy = proxy.Proxy;
 pub const default_port = proxy.default_port;
 

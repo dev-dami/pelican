@@ -67,7 +67,7 @@ behaviour:
 ```
 > {"v":1,"id":1,"method":"hello","params":{"version":1,"features":["uploads","durable"],"limits":{"max_execs":64,"turn_timeout_ms":3600000,"on_disconnect":"detach"}}}
 < {"v":1,"id":1,"result":{"server":"pelican 0.3.0","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216,
-   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles","lifecycle","scheduler","gc"],
+   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles","lifecycle","scheduler","ports","gc"],
    "limits":{"max_execs":24,"max_execs_ceiling":24,"max_prompt":126976,"max_prompt_upload":8388608,"max_raw_write":16777216,
              "max_upload":4294967296,"max_uploads":8,"upload_resume_ms":600000,"turn_timeout_ms":3600000,
              "max_turn_timeout_ms":21600000,"on_disconnect":"detach","proc_ring":1048576,"max_durable_procs":32,"auto_wake":false}}}
@@ -1005,6 +1005,56 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
   `{instance, from, checkpoint?}`.
 - `list` rows carry `checkpoints` and `checkpoint_bytes` when an instance has
   any; `status` details have a `checkpoints: N (bytes)` line.
+
+### port.forward, port.close, port.list (feature `ports`, card dx-net)
+
+`spawn` also takes `network` (string): a `[networks.<name>]` policy for the
+instance (default: its profile's `network`, else `[instance.network]`, else
+the legacy `[security] network`; `"default"` names that default policy
+explicitly). Unknown names, a network whose `owners` list does not hold the
+caller's uid, or a network with `unix_sockets = true` on a host whose rung is
+not `full`, are refused (`bad_params`). The owners check runs on the
+network actually resolved (the spawn's or the profile's). The name is
+recorded in `instances/<id>/network` (the default policy as `default`, so a
+launch never falls back to the profile's network). With `unix_sockets =
+true` the launch needs a sealed image (see INSTALL: Networks); else the
+spawn or launch fails naming the host bind path or the unsealed layer.
+
+| Method | Params | Who |
+| --- | --- | --- |
+| `port.forward` | `instance`, `port` (1..65535), `auth` = `"token"` (default) or `"private"` | the instance's owner or an admin |
+| `port.close` | `instance`, `port` | the instance's owner or an admin |
+| `port.list` | `instance` (optional) | everyone; non-admins see their own instances' forwards |
+
+The daemon listens on `[instance.ports] bind` (token, default 127.0.0.1) or
+127.0.0.1 (private), port chosen by the kernel, and relays each connection to
+`127.0.0.1:<port>` inside the instance's own net namespace. `token`: each
+connection must send the 64-hex-character token and `\n` first, else it is
+answered `pelican: wrong token` and closed (within
+`[network] relay_handshake_timeout_ms`, default 3 s, from a separate pool of
+`max_relay_handshakes` unauthenticated connections, at most min(8, max(1, N/4)) of them per
+forward; past it:
+`pelican: too many unauthenticated connections; retry`). `private`: only
+connections whose loopback peer socket belongs to the instance owner's uid
+are relayed (exactly one matching ESTABLISHED socket, IPv4 or v4-mapped IPv6;
+an unreadable tcp or tcp6 table, a read error, the row cap or the handshake
+timeout refuses).
+An authenticated connection past `max_relay_connections` or the owner's
+`max_relay_connections_per_owner` gets `pelican: relay connection limit
+reached ...`. A token forward on a non-loopback `bind` is refused
+(`permission_denied`) unless `[instance.ports] insecure_bind = true`. The
+instance must be running (`invalid_state` otherwise); a forward stops
+listening while the instance is stopped and listens again on the same address
+when it starts. Mode `deny` refuses (`permission_denied`), mode `host` is
+`unsupported`. Caps: `[instance.ports] max` per instance, `[network]
+max_forwards` overall (`limit_reached`). All three answer
+`{"forwards":[{"instance","port","auth","address","listening","token"?}]}`;
+`token` only in the `port.forward` answer.
+
+```
+> {"v":1,"id":9,"method":"port.forward","params":{"instance":"web","port":8000,"auth":"token"}}
+< {"v":1,"id":9,"result":{"forwards":[{"instance":"web","port":8000,"auth":"token","address":"127.0.0.1:41733","token":"9f0c...","listening":true}]}}
+```
 
 ### config.reload
 

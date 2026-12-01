@@ -13,6 +13,8 @@ const platform = @import("../platform/root.zig");
 pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
 pub const listen = @import("listen.zig");
+/// dx-net: [networks.<name>], [instance.network], [instance.ports], [network].
+pub const net = @import("net.zig");
 const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
@@ -513,6 +515,8 @@ pub const Config = struct {
     secrets: []const SecretCfg = &.{},
     /// dx-profiles: `[profiles.<name>]` tables, in file order.
     profiles: []const Profile = &.{},
+    /// dx-net: network policies, port forwarding, operator caps (net.zig).
+    net: net.Net = .{},
     /// dx-lifecycle: `[lifecycle.<name>]` tables, in file order.
     lifecycles: []const LifecyclePolicy = &.{},
     /// dx-sched: `[scheduler.reserved.<name>]` tables, in file order.
@@ -804,7 +808,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved") or std.mem.eql(u8, sf.name, "projects")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -1182,6 +1186,8 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
         if (profileIndex(profs.items, pe.name) == null) try profs.append(arena, .{ .name = pe.name });
     };
     cfg.profiles = profs.items;
+    // dx-net: [networks.<name>] and [instance.network] tables.
+    try net.collect(arena, &cfg.net, doc);
     // dx-lifecycle: [lifecycle.<name>] tables (or dotted keys under them).
     var lcs: std.ArrayList(LifecyclePolicy) = .empty;
     for (doc.tables) |tb| if (lifecycleTableName(tb.path)) |n| {
@@ -1205,6 +1211,20 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     for (doc.entries) |e| {
         var want: []const u8 = "";
         const assign = TomlAssign{ .v = e.value, .want = &want };
+        if (net.owns(e.path)) {
+            net.assignPath(arena, &cfg.net, e.path, e.value, &want) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bad => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+                error.Unknown => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown network key (network tables know: {s}; [instance.ports]: bind, max, enabled, insecure_bind; [network]: max_forwards, max_project_links, max_relay_connections, max_relay_connections_per_owner, max_relay_handshakes, relay_handshake_timeout_ms, relay_idle_timeout_s, relay_dials_per_second)", .{ e.path, net.known_keys }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+            };
+            continue;
+        }
         if (std.mem.startsWith(u8, e.path, "scheduler.reserved.")) {
             const re = reservedEntry(e.path) orelse {
                 diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: put reservation keys in a [scheduler.reserved.<name>] table", .{e.path}), .warnings = warnings.items };
@@ -1528,6 +1548,11 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         }
     };
     if (try profileProblem(arena, c)) |pp| return pp;
+    {
+        const pn = try arena.alloc([]const u8, c.profiles.len);
+        for (c.profiles, pn) |pr, *o| o.* = pr.network;
+        if (try net.problem(arena, &c.net, pn)) |np| return .{ .key = np.key, .msg = np.msg };
+    }
     if (try @import("../daemon/lifecycle.zig").problem(arena, c)) |lp| return .{ .key = lp.key, .msg = lp.msg };
     const h = c.host;
     const r = c.runtime;
@@ -1905,7 +1930,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved") or std.mem.eql(u8, sf.name, "projects")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved") or std.mem.eql(u8, sf.name, "projects") or std.mem.eql(u8, sf.name, "net")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -1933,6 +1958,7 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
             }
         }
     }
+    try net.writeToml(&cfg.net, w);
     for (cfg.profiles) |pr| {
         try w.writeAll("\n[profiles.");
         try writeKeySeg(w, pr.name);
@@ -2053,6 +2079,8 @@ pub const Changes = struct {
     providers: bool = false,
     secrets: bool = false,
     profiles: bool = false,
+    /// dx-net: applies at each instance's next launch.
+    net: bool = false,
     lifecycles: bool = false,
     /// dx-sched: live (the governor policy is rebuilt on reload).
     scheduler_reserved: bool = false,
@@ -2359,7 +2387,39 @@ pub const default_template =
     \\# swap_max = "0"
     \\# hibernate = true           # false = never evicted or parked by the governor
     \\# lifecycle = "reactive"     # a [lifecycle.<name>] or a built-in mode name
-    \\# network = "default"        # a name, used by [networks.*] (later)
+    \\# network = "dev"            # a [networks.<name>] (below)
+    \\
+    \\# Networks (dx-net). Named policies for `spawn --network <name>` or a profile's
+    \\# `network`; [instance.network] (same keys) replaces [security] network /
+    \\# egress_allow as the default. Everything is a userspace relay into the
+    \\# instance's own net namespace; the host namespace is never offered.
+    \\# [networks.dev]
+    \\# mode = "isolated"          # isolated | deny (host: only [instance.network])
+    \\# outbound = "allowlist"     # public | allowlist | none (the CONNECT proxy)
+    \\# allow = ["github.com", "*.npmjs.org"]
+    \\# ports = [443, 80]          # CONNECT destination ports (default [443]; [] = none)
+    \\# forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
+    \\# unix_sockets = false       # AF_UNIX inside (full rung only; else refused). Needs
+    \\#                            # sealed images (minimal/agent, no host binds): the host
+    \\#                            # image and host bind sources are refused
+    \\# project = false            # same-owner members reach each other by name
+    \\# expose = [8000]            # ports members offer their project peers
+    \\# owners = [1000]            # uids allowed to pick it at spawn (default: anyone
+    \\#                            # allowed to spawn). "default" names the default policy
+    \\# [instance.ports]           # `pelican port <instance> <port>`
+    \\# bind = "127.0.0.1"         # where token-authenticated listeners bind
+    \\# max = 8                    # forwards per instance
+    \\# enabled = true
+    \\# insecure_bind = false      # true: allow a non-loopback bind (cleartext token)
+    \\# [network]                  # caps over all instances
+    \\# max_forwards = 256
+    \\# max_project_links = 1024
+    \\# max_relay_connections = 512
+    \\# max_relay_connections_per_owner = 128
+    \\# max_relay_handshakes = 64  # unauthenticated port-forward clients, apart
+    \\# relay_handshake_timeout_ms = 3000
+    \\# relay_idle_timeout_s = 300
+    \\# relay_dials_per_second = 20   # per instance namespace
     \\
     \\# Lifecycle policies (`pelican spawn <n> --lifecycle <name>`; else the profile's
     \\# lifecycle, else [instance] lifecycle; none = persistent, the v0.2 behaviour).

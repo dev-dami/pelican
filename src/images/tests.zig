@@ -1151,3 +1151,26 @@ test "bind: spec refuses policy-denied sources and dirs holding a socket" {
     try std.testing.expectError(error.BadSpec, builder.extend(a, io, t.path, "minimal", "m-bad", &.{try std.fmt.allocPrint(a, "bind:{s}:/opt/x", .{std.fs.path.dirname(sd).?})}, .{}, &d));
     try std.testing.expect(std.mem.indexOf(u8, d.msg(), "socket") != null);
 }
+
+test "openLayersFor unix: a host-bind image is refused before any bind scan (dx-net-r3)" {
+    if (!haveStaticBusybox()) return error.SkipZigTest;
+    var t = try Tmp.init();
+    defer t.deinit();
+    const a = t.arena();
+    var d: builder.Diag = .{};
+    _ = try images.createWith(a, io, t.path, "minimal", "minimal", .{}, &d);
+    _ = try builder.extend(a, io, t.path, "minimal", "m-b", &.{"bind:/usr/bin:/opt/pelican/agents/claude"}, .{}, &d);
+    // Without unix_sockets the custom bind is scanned at launch.
+    const before = images.bind_scans;
+    const ol = try images.openLayers(a, io, t.path, "m-b", null);
+    images.closeLayers(ol);
+    try std.testing.expectEqual(before + 1, images.bind_scans);
+    // With unix_sockets the launch is refused with no scan (and no bind opened).
+    var failed: []const u8 = "";
+    try std.testing.expectError(error.UnixHostBind, images.openLayersFor(a, io, t.path, "m-b", &failed, true));
+    try std.testing.expectEqualStrings("/usr/bin", failed);
+    try std.testing.expectEqual(before + 1, images.bind_scans);
+    // A sealed image (no binds) still opens.
+    const ok = try images.openLayersFor(a, io, t.path, "minimal", null, true);
+    images.closeLayers(ok);
+}
