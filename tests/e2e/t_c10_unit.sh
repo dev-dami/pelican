@@ -20,8 +20,8 @@
 #       the user-namespace owner switch cannot work; the daemon refuses at
 #       start and names the cause (it used to start, then exit at the first
 #       spawn with "could not restore root ids").
-# The plain shipped unit (User=root) starts the daemon non-dumpable (2, from
-# fs.suid_dumpable); the owner switch's restore must not trip on that.
+# The daemon may start non-dumpable (2, from fs.suid_dumpable, as an earlier
+# unit's User=root did); the owner switch's restore must not trip on that.
 # Creates its own sandbox user, socket group, unit names and dirs; removes
 # exactly those.
 set -uo pipefail
@@ -82,8 +82,11 @@ while IFS= read -r line; do
   esac
   props+=("$line")
 done < <(sed -n '/^\[Service\]/,/^\[/{/^[A-Za-z][A-Za-z]*=/p}' "$UNIT_FILE")
-need=(ProtectSystem=full PrivateTmp=yes ProtectKernelModules=yes Delegate=yes User=root)
+need=(ProtectSystem=full PrivateTmp=yes ProtectKernelModules=yes Delegate=yes NoNewPrivileges=yes KillMode=mixed)
+# No User= (root by default): with it, NNP plus a seccomp option makes systemd
+# drop CAP_SETUID (b3-proc).
 miss=""
+if printf '%s\n' "${props[@]}" | grep -q '^User='; then miss+=" (User= set)"; fi
 for w in "${need[@]}"; do printf '%s\n' "${props[@]}" | grep -qx "$w" || miss+=" $w"; done
 if [[ -z "$miss" && ${#props[@]} -ge 15 ]]; then ok "parsed ${#props[@]} [Service] properties from the shipped unit"
 else notok "parse shipped unit properties (missing:$miss; got ${#props[@]})"; diag "$(printf '%s\n' "${props[@]}")"; fi

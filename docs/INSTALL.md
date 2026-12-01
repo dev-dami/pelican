@@ -168,8 +168,14 @@ if it does not exist, and records that it did, with its uid and gid. The unit
 has no `ConfigurationDirectory=`, so systemd never changes the owner or mode
 of `/etc/pelican`; the installer sets them (root, 0755). It also sets
 `Restart=on-failure` and a hardening subset that still allows namespaces,
-overlay mounts and cgroup writes. The unit file lists the options it leaves
-out and why. The installer starts nothing unless you pass `--start`.
+overlay mounts and cgroup writes, including `NoNewPrivileges=yes`. The unit
+has no `User=root` line (root is systemd's default): with `User=` set, systemd
+drops `CAP_SETUID` from the daemon when `NoNewPrivileges=yes` meets a seccomp
+option (`LockPersonality`, `SystemCallArchitectures`, `ProtectClock`,
+`RestrictRealtime`) or `ProtectKernelModules`, and the daemon then refuses to
+start ("user namespace owner: switch effective uid: PERM"). Do not add
+`User=root` in an override. The unit file lists the options it leaves out and
+why. The installer starts nothing unless you pass `--start`.
 
 **Rootless.** If you have a systemd user session, the installer adds a
 `systemd --user` unit with `Delegate=yes`. On a headless VPS the user manager

@@ -34,8 +34,13 @@ Delegate=yes
 TasksMax=infinity
 LimitNOFILE=1048576
 
-# Socket group: members of `pelican` may talk to the daemon.
-User=root
+# Socket group: members of `pelican` may talk to the daemon. The daemon runs
+# as root, systemd's default. No User=root line: with User= set, systemd drops
+# CAP_SETUID from the daemon's permitted and effective sets whenever
+# NoNewPrivileges=yes meets a seccomp option (LockPersonality,
+# SystemCallArchitectures, ProtectClock, RestrictRealtime) or a bounding-set
+# change (ProtectKernelModules); without CAP_SETUID the user-namespace owner
+# switch (setresuid) and every uid_map naming an instance uid are EPERM.
 Group=pelican
 RuntimeDirectory=pelican
 RuntimeDirectoryMode=0750
@@ -54,6 +59,7 @@ ProtectClock=yes
 RestrictRealtime=yes
 LockPersonality=yes
 SystemCallArchitectures=native
+NoNewPrivileges=yes
 UMask=0027
 # Deliberately NOT set (each breaks isolation or instances):
 #   RestrictNamespaces       instances need user/pid/mount/net/ipc/uts ns
@@ -70,22 +76,6 @@ UMask=0027
 #   SystemCallFilter         ~@setuid breaks that same switch (refusal at
 #                            start with SystemCallErrorNumber=EPERM, SIGSYS
 #                            without); any filter is inherited by instances.
-#   NoNewPrivileges          alone it is fine, but with ANY seccomp-based
-#                            option (each of LockPersonality,
-#                            SystemCallArchitectures, ProtectClock,
-#                            RestrictRealtime tested alone with it) the root
-#                            daemon's write of an instance uid_map naming the
-#                            sandbox user ("0 <uid> 1") is EPERM, so no
-#                            full-rung instance starts. No LSM denial is
-#                            logged (journalctl -k shows only AppArmor's
-#                            "userns_create ... transitioning profile
-#                            unprivileged_userns" audit). Observed on Ubuntu
-#                            24.04, kernel 6.8, apparmor_restrict_unprivileged
-#                            _userns=1. Not one directive to drop, so NNP stays
-#                            off and the seccomp options stay on: for a root
-#                            daemon no_new_privs only stops set-id transitions
-#                            it does not make, and every instance sets
-#                            no_new_privs itself before exec.
 #   RestrictSUIDSGID         its seccomp filter also returns ENOSYS for
 #                            openat2(2), which the daemon needs to confine
 #                            workspace access (it refuses to start). Instances
