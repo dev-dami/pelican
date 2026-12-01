@@ -40,6 +40,8 @@ const Fake = struct {
     stop_execs: std.atomic.Value(bool) = .init(false),
     /// turn_slots max_queued.
     max_queued: u32 = 100,
+    /// p6-fix: execs the backend was told ended.
+    execs_ended: std.atomic.Value(u32) = .init(0),
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -60,7 +62,11 @@ const Fake = struct {
         .turn_check = turnCheck,
         .fast_tick = fastTick,
         .exec_stop = execStop,
+        .exec_ended = execEnded,
     };
+    fn execEnded(p: *anyopaque, _: []const u8) void {
+        _ = me(p).execs_ended.fetchAdd(1, .acq_rel);
+    }
     fn fastTick(_: *anyopaque, _: std.mem.Allocator) i64 {
         return 10;
     }
@@ -1632,4 +1638,32 @@ test "c4-top r1: scrape storm at 600 instances: one collection per TTL, ping lat
     // Debug build, shared host, 8 scraper threads on few CPUs: a loose
     // bound (typical max is tens of ms).
     try testing.expect(max_us < 1_000_000);
+}
+
+test "p6-fix: the backend is told when an exec ends (the storage re-check), whatever way it ends" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const id = try c.send(.exec, try execParams(&c, &.{ "/bin/sh", "-c", "echo hi" }));
+    const r = try collectExec(&c, id, &out);
+    try testing.expectEqual(@as(u64, 0), protocol.getU64(r.result, "exit_code").?);
+    var n: usize = 0;
+    while (hs.fake.execs_ended.load(.acquire) < 1 and n < 200) : (n += 1) {
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try testing.expectEqual(@as(u32, 1), hs.fake.execs_ended.load(.acquire));
+    // Killed by its client leaving: told too.
+    var c2 = try hs.client();
+    _ = try c2.send(.exec, try execParams(&c2, &.{ "/bin/sleep", "30" }));
+    c2.close();
+    n = 0;
+    while (hs.fake.execs_ended.load(.acquire) < 2 and n < 300) : (n += 1) {
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try testing.expectEqual(@as(u32, 2), hs.fake.execs_ended.load(.acquire));
 }

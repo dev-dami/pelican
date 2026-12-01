@@ -3275,6 +3275,7 @@ pub const Modules = struct {
         v.turn_order = turnOrderVt;
         v.turn_meta = turnMetaVt;
         v.sched_queue = schedQueueVt;
+        v.exec_ended = execEndedVt;
         v.snapshot = snapshotVt;
         v.port = portVt;
         break :blk v;
@@ -3498,6 +3499,10 @@ pub const Modules = struct {
         }
         t.memory = admission.estimate(self, a, name);
         return t;
+    }
+
+    fn execEndedVt(p: *anyopaque, name: []const u8) void {
+        me(p).stor.markDirty(name);
     }
 
     fn schedQueueVt(p: *anyopaque, q: []const governor.external.QueuedTurn) void {

@@ -3806,6 +3806,9 @@ pub const Server = struct {
 
     fn destroyExec(self: *Server, e: *Exec) void {
         if (e.turn != null) self.finishTurn(e, null, .{ .cancelled = true });
+        // p6-fix: an exec's writes count against its instance's storage cap:
+        // re-measure on the next storage tick, not at the idle interval.
+        if (e.inst.len > 0) self.backend.execEnded(e.inst);
         closeFd(e.kill_fd);
         self.gpa.free(e.turn_name);
         self.gpa.free(e.inst);

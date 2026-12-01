@@ -681,6 +681,9 @@ pub const Backend = struct {
         /// dx-sched: the queued turns, handed over before each tick (what
         /// an external proposer sees). null = not needed.
         sched_queue: ?*const fn (ptr: *anyopaque, q: []const sched_external.QueuedTurn) void = null,
+        /// p6-fix: a plain exec on `name` ended (its writes are measured on
+        /// the next storage tick, like a turn's). null = nothing to do.
+        exec_ended: ?*const fn (ptr: *anyopaque, name: []const u8) void = null,
     };
 
     pub fn turnOrder(b: Backend) ?sched_policy.TurnOrder {
@@ -690,6 +693,10 @@ pub const Backend = struct {
     pub fn turnMeta(b: Backend, a: std.mem.Allocator, name: []const u8) sched_policy.TurnMeta {
         const f = b.vt.turn_meta orelse return .{};
         return f(b.ptr, a, name);
+    }
+    pub fn execEnded(b: Backend, name: []const u8) void {
+        const f = b.vt.exec_ended orelse return;
+        f(b.ptr, name);
     }
     pub fn schedQueue(b: Backend, q: []const sched_external.QueuedTurn) void {
         const f = b.vt.sched_queue orelse return;
