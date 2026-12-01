@@ -806,7 +806,7 @@ EOF
   # PELICAN_START_WAIT bounds the whole wait (settle + health), not each part.
   : >"$T/sd-ran"; echo "no daemon at the socket" >"$T/sd-status"; echo 1 >"$T/sd-status-rc"
   t0=$(date +%s)
-  PELICAN_START_WAIT=4 PELICAN_START_SETTLE=1 sdinst --start
+  PELICAN_START_WAIT=4 PELICAN_START_SETTLE=1 sdinst --start || true
   el=$(($(date +%s) - t0))
   [[ $el -le 9 ]] || fail "systemd --start: PELICAN_START_WAIT=4 took ${el}s"
   inst --prefix "$R" --unit-name "$SDNAME" --runtime-unit --uninstall
