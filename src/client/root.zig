@@ -9,6 +9,8 @@ const cli_version = @import("../cli/root.zig").version;
 const help = @import("../cli/root.zig").help;
 const cfg_units = @import("../config/root.zig").units;
 
+pub const top = @import("top.zig");
+
 pub const Client = struct {
     io: std.Io,
     next_id: u64 = 1,
@@ -423,7 +425,7 @@ fn socketGid(a: std.mem.Allocator, sock: []const u8) ?u32 {
 }
 
 /// Why no daemon could be reached, with the advice that fits.
-fn explainNoDaemon(ctx: anytype, a: std.mem.Allocator, own: []const u8, denied: ?[]const u8) !void {
+pub fn explainNoDaemon(ctx: anytype, a: std.mem.Allocator, own: []const u8, denied: ?[]const u8) !void {
     const env = ctx.env;
     const pinned = nonEmpty(env.get("PELICAN_SOCKET")) != null or nonEmpty(env.get("PELICAN_RUN_DIR")) != null;
     const rootless = linux.geteuid() != 0;
@@ -497,6 +499,8 @@ const Parsed = struct {
     flags: std.StringHashMapUnmanaged([]const u8) = .empty,
     rest: []const []const u8 = &.{},
     has_dashdash: bool = false,
+    /// d5-mcp: every `--mcp` value, in order (the only repeatable flag).
+    mcp: std.ArrayList([]const u8) = .empty,
 
     fn get(self: *const Parsed, name: []const u8) ?[]const u8 {
         return self.flags.get(name);
@@ -527,6 +531,7 @@ fn parseArgs(a: std.mem.Allocator, args: []const []const u8, valued: []const []c
                     val = args[i];
                 }
                 try p.flags.put(a, name, val.?);
+                if (std.mem.eql(u8, name, "mcp")) try p.mcp.append(a, val.?);
             } else if (inList(booleans, name)) {
                 if (val) |v| if (!std.mem.eql(u8, v, "true")) return error.BadArgs;
                 try p.flags.put(a, name, "true");
@@ -556,7 +561,7 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
-        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools" } },
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
         .turn => .{ .valued = &.{ "timeout", "session" }, .booleans = &.{ "json", "detach" } },
         .proc_start => .{ .valued = &.{ "restart", "cwd", "env" } },
         .proc_list, .session_list => .{ .booleans = &.{"json"} },
@@ -569,6 +574,8 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .emit => .{},
         .await => .{ .valued = &.{ "timeout", "count", "until" }, .booleans = &.{"json"} },
         .list, .status => .{ .booleans = &.{"json"} },
+        .checkpoint => .{ .booleans = &.{"json"} },
+        .fork => .{ .valued = &.{"from"} },
         else => .{},
     };
 }
@@ -605,6 +612,15 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
                 while (it.next()) |t| try list.append(a, std.mem.trim(u8, t, " "));
                 try o.put(a, "tools", try strArray(a, list.items));
             }
+            // d5-mcp: agent-only; the files are read by `run` (the caller's
+            // own rights) and sent as their contents.
+            const agent_only = p.mcp.items.len > 0 or p.get("hooks") != null or p.get("settings") != null or p.get("instructions") != null or p.get("session") != null;
+            if (agent_only and p.get("agent") == null) return error.BadArgs;
+            if (p.get("session")) |v| try o.str(a, "session", v);
+            if (p.mcp.items.len > 0) try o.put(a, "mcp", try strArray(a, p.mcp.items));
+            if (p.get("hooks")) |v| try o.str(a, "hooks_file", v);
+            if (p.get("settings")) |v| try o.str(a, "settings_file", v);
+            if (p.get("instructions")) |v| try o.str(a, "instructions_file", v);
         },
         .turn => {
             const p = try parseFor(a, method, args);
@@ -738,10 +754,47 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.get("timeout")) |v| try o.int(a, "timeout_ms", parseDuration(v) orelse return error.BadArgs);
             if (p.get("count")) |v| try o.int(a, "count", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
         },
-        .checkpoint, .hibernate, .@"resume", .destroy => {
+        .hibernate, .@"resume", .destroy => {
             const p = try parseArgs(a, args, &.{}, &.{});
             if (p.pos.items.len != 1) return error.BadArgs;
             try o.str(a, "name", p.pos.items[0]);
+        },
+        // checkpoint create <name> [<ck>] | checkpoint list|ls <name> |
+        // checkpoint rm <name> <ck> | checkpoint <name> [<ck>]. The short
+        // form takes any instance name; for an instance named list, ls, rm
+        // or create, use `checkpoint create <name> [<ck>]`.
+        .checkpoint => {
+            const p = try parseFor(a, method, args);
+            const pos = p.pos.items;
+            if (pos.len >= 1 and std.mem.eql(u8, pos[0], "create")) {
+                if (pos.len < 2 or pos.len > 3) return error.BadArgs;
+                try o.str(a, "op", "create");
+                try o.str(a, "name", pos[1]);
+                if (pos.len == 3) try o.str(a, "checkpoint", pos[2]);
+            } else if (pos.len == 2 and (std.mem.eql(u8, pos[0], "list") or std.mem.eql(u8, pos[0], "ls"))) {
+                try o.str(a, "op", "list");
+                try o.str(a, "name", pos[1]);
+            } else if (pos.len == 3 and std.mem.eql(u8, pos[0], "rm")) {
+                try o.str(a, "op", "rm");
+                try o.str(a, "name", pos[1]);
+                try o.str(a, "checkpoint", pos[2]);
+            } else if (pos.len == 1 or pos.len == 2) {
+                try o.str(a, "name", pos[0]);
+                if (pos.len == 2) try o.str(a, "checkpoint", pos[1]);
+            } else return error.BadArgs;
+        },
+        .restore => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "name", p.pos.items[0]);
+            try o.str(a, "checkpoint", p.pos.items[1]);
+        },
+        .fork => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "name", p.pos.items[0]);
+            try o.str(a, "new", p.pos.items[1]);
+            if (p.get("from")) |v| try o.str(a, "checkpoint", v);
         },
         .list => {
             const p = try parseFor(a, method, args);
@@ -756,7 +809,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.pos.items.len == 1) try o.str(a, "name", p.pos.items[0]) else if (p.rest.len == 1) try o.str(a, "name", p.rest[0]) else return null;
             return o.value();
         },
-        .config_reload, .ping, .shutdown, .hello => {
+        .config_reload, .ping, .shutdown, .hello, .metrics => {
             if (args.len != 0) return error.BadArgs;
             return null;
         },
@@ -830,6 +883,8 @@ fn wallMs() i64 {
 /// during a turn, `queued` while one waits; hibernated stays as it is.
 pub fn shownState(row: std.json.Value) []const u8 {
     const st = protocol.getStr(row, "state") orelse "?";
+    // A program killed by the kernel OOM killer is not merely idle.
+    if (std.mem.eql(u8, st, "idle") and std.mem.eql(u8, protocol.getStr(row, "last_exit") orelse "", "oom")) return "oom-killed";
     const turn = protocol.getStr(row, "turn") orelse return st;
     if (std.mem.eql(u8, st, "created") or std.mem.eql(u8, st, "active")) return turn;
     return st;
@@ -926,6 +981,10 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         else
             try w.writeAll("program: none (spawned without a command)\n");
     };
+    if (protocol.getU64(row, "checkpoints")) |n| {
+        var b7: [32]u8 = undefined;
+        try w.print("checkpoints: {d} ({s}; pelican checkpoint list {s})\n", .{ n, fmtBytes(&b7, protocol.getU64(row, "checkpoint_bytes") orelse 0), protocol.getStr(row, "name") orelse "?" });
+    }
     if (protocol.getStr(row, "agent")) |ag| {
         const u = protocol.getField(row, "agent_usage");
         const g = struct {
@@ -946,7 +1005,7 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         const ok = protocol.getBool(lr, "ok") orelse false;
         const code = protocol.getStr(lr, "code") orelse "";
         const msg = protocol.getStr(lr, "message") orelse "";
-        try w.print("last turn: {s}", .{if (ok) "ok" else "failed"});
+        try w.print("{s}: {s}", .{ if (protocol.getStr(row, "agent") != null) "last turn" else "last exit", if (ok) "ok" else "failed" });
         if (!ok and code.len > 0) try w.print(" ({s})", .{code});
         try w.print(", {s}", .{fmtAgo(&b7, at, now_ms)});
         if (!ok and msg.len > 0) try w.print(": {s}", .{msg});
@@ -966,6 +1025,16 @@ fn agreeState(a: std.mem.Allocator, row: *std.json.Value) void {
     if (std.mem.eql(u8, st, shown)) return;
     row.object.put(a, "instance_state", .{ .string = st }) catch return;
     row.object.put(a, "state", .{ .string = shown }) catch return;
+}
+
+test "b3-proc: an OOM-killed idle program instance shows oom-killed" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"name\":\"p\",\"state\":\"idle\",\"last_exit\":\"oom\"}", .{});
+    try testing.expectEqualStrings("oom-killed", shownState(row));
+    const hib = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"state\":\"hibernated\",\"last_exit\":\"oom\"}", .{});
+    try testing.expectEqualStrings("hibernated", shownState(hib));
 }
 
 test "agreeState: --json rows say idle like the text, the daemon's state kept apart" {
@@ -1137,6 +1206,21 @@ fn readAllFd(a: std.mem.Allocator, fd: i32, limit: usize) ![]u8 {
         if (list.items.len > limit) return error.TooLarge;
     }
     return list.items;
+}
+
+/// A local file named on the command line (spawn --hooks etc.).
+fn readLocalFile(a: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
+    const z = try a.dupeZ(u8, path);
+    const r = linux.open(z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .NOENT => return error.FileNotFound,
+        .ACCES, .PERM => return error.AccessDenied,
+        else => return error.OpenFailed,
+    }
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    return readAllFd(a, fd, limit);
 }
 
 const StreamCtx = struct {
@@ -1360,6 +1444,23 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     if (until != null) _ = params.?.object.orderedRemove("until");
     if (method == .status and status_name != null) params = null;
 
+    // d5-mcp: spawn --hooks/--settings/--instructions name local files,
+    // read here with the caller's rights; hooks and settings travel as
+    // their contents, instructions are written after the spawn.
+    var instructions: ?[]const u8 = null;
+    if (method == .spawn) {
+        const files = [_][2][]const u8{ .{ "hooks_file", "hooks" }, .{ "settings_file", "settings" }, .{ "instructions_file", "" } };
+        for (files) |f| {
+            const path = protocol.getStr(params, f[0]) orelse continue;
+            _ = params.?.object.orderedRemove(f[0]);
+            const data = readLocalFile(a, path, if (f[1].len == 0) protocol.max_raw else 64 * 1024) catch |e| {
+                try ctx.err.print("pelican spawn: cannot read {s}: {s}\n", .{ path, if (e == error.TooLarge) "too large" else @errorName(e) });
+                return 1;
+            };
+            if (f[1].len == 0) instructions = data else try params.?.object.put(a, f[1], .{ .string = data });
+        }
+    }
+
     // write: body from stdin, sent raw after the request line.
     var raw: ?[]const u8 = null;
     if (method == .write) {
@@ -1577,8 +1678,46 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
             if (protocol.getField(params, "argv") == null and protocol.getField(params, "agent") == null)
                 try ctx.err.print("pelican spawn: note: '{s}' has no program (no `-- <command>` given); exec needs one: pelican spawn <name> -- <command>\n", .{protocol.getStr(r, "name") orelse "?"});
+            if (instructions) |data| {
+                // d5-mcp: the project instructions file each CLI reads from its cwd.
+                const file = if (std.mem.eql(u8, protocol.getStr(params, "agent") orelse "", "codex")) "AGENTS.md" else "CLAUDE.md";
+                var wo = protocol.Obj.init(a);
+                try wo.str(a, "name", protocol.getStr(params, "name") orelse "");
+                try wo.str(a, "path", file);
+                try wo.int(a, "raw_len", data.len);
+                const wp: std.json.Value = .{ .object = wo.map };
+                const id = try client.send(a, .write, wp);
+                try client.sendBytes(data);
+                const wr = try client.wait(a, id, &sc, onStream);
+                if (wr.@"error") |e| {
+                    try ctx.err.print("pelican spawn: the instance exists, but writing {s} failed: {s} ({s}); retry with: pelican write {s} {s} < FILE\n", .{ file, e.message, e.code, protocol.getStr(params, "name") orelse "?", file });
+                    return 1;
+                }
+                try ctx.out.print("wrote {s} ({d} bytes)\n", .{ file, data.len });
+            }
         },
-        .checkpoint, .hibernate, .@"resume", .destroy => {
+        .checkpoint => if (json_out) try writeJson(ctx.out, r) else if (protocol.getField(r, "checkpoints")) |cks| {
+            var b1: [32]u8 = undefined;
+            var b2: [32]u8 = undefined;
+            const items = if (cks == .array) cks.array.items else &.{};
+            if (items.len == 0) try ctx.out.print("{s}: no checkpoints\n", .{protocol.getStr(r, "name") orelse "?"});
+            if (items.len > 0) try ctx.out.print("{s:<24} {s:>10} {s:>10}  {s}\n", .{ "CHECKPOINT", "BYTES", "CREATED", "SESSION" });
+            for (items) |it| {
+                const at: i64 = if (protocol.getField(it, "created_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
+                try ctx.out.print("{s:<24} {s:>10} {s:>10}  {s}\n", .{ protocol.getStr(it, "checkpoint") orelse "?", fmtBytes(&b1, protocol.getU64(it, "bytes") orelse 0), fmtAgo(&b2, at, wallMs()), protocol.getStr(it, "session") orelse "-" });
+            }
+        } else {
+            var b1: [32]u8 = undefined;
+            try ctx.out.print("{s} {s}", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
+            if (protocol.getU64(r, "bytes")) |n| try ctx.out.print(" ({s})", .{fmtBytes(&b1, n)});
+            try ctx.out.writeAll("\n");
+        },
+        .restore => try ctx.out.print("{s} restored to {s}; {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "checkpoint") orelse "?", protocol.getStr(r, "state") orelse "?" }),
+        .fork => {
+            try ctx.out.print("{s} forked from {s}{s}{s}; {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "from") orelse "?", if (protocol.getStr(r, "checkpoint") != null) " checkpoint " else "", protocol.getStr(r, "checkpoint") orelse "", protocol.getStr(r, "state") orelse "?" });
+            if (protocol.getStr(r, "session_fork")) |sf| try ctx.err.print("pelican fork: its next turn forks the copied session ({s}): a new session id\n", .{sf});
+        },
+        .hibernate, .@"resume", .destroy => {
             try ctx.out.print("{s} {s}\n", .{ protocol.getStr(r, "name") orelse "?", protocol.getStr(r, "state") orelse "?" });
             if (method == .@"resume") if (protocol.getBool(r, "has_program")) |hp| if (!hp) {
                 const rn = protocol.getStr(r, "name") orelse "?";
@@ -1687,6 +1826,19 @@ test "paramsFromArgs: exec, emit, await, read, list" {
     try testing.expect((try paramsFromArgs(a, .list, &.{"--json"})) == null);
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .list, &.{"x"}));
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .config_reload, &.{"x"}));
+    // d5-fork: checkpoint forms; an instance named "list" via `create`.
+    const cl = (try paramsFromArgs(a, .checkpoint, &.{ "ls", "web" })).?;
+    try testing.expectEqualStrings("list", protocol.getStr(cl, "op").?);
+    const cc = (try paramsFromArgs(a, .checkpoint, &.{ "create", "list", "c9" })).?;
+    try testing.expectEqualStrings("create", protocol.getStr(cc, "op").?);
+    try testing.expectEqualStrings("list", protocol.getStr(cc, "name").?);
+    try testing.expectEqualStrings("c9", protocol.getStr(cc, "checkpoint").?);
+    const cs = (try paramsFromArgs(a, .checkpoint, &.{ "web", "before" })).?;
+    try testing.expectEqualStrings("web", protocol.getStr(cs, "name").?);
+    try testing.expect(protocol.getStr(cs, "op") == null);
+    const c1 = (try paramsFromArgs(a, .checkpoint, &.{"list"})).?;
+    try testing.expectEqualStrings("list", protocol.getStr(c1, "name").?);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .checkpoint, &.{"create"}));
 }
 
 test "size and duration parsing" {
@@ -2004,7 +2156,7 @@ test "every help usage line names exactly the flags the parser takes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const methods = [_]protocol.Method{ .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
+    const methods = [_]protocol.Method{ .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .restore, .fork, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
     for (methods) |m| {
         const usage = usageFor(m);
         const spec = flagSpec(m);

@@ -28,9 +28,12 @@ const proc_mod = @import("proc.zig");
 const session_mod = @import("session.zig");
 const admission = @import("admission.zig");
 const storage = @import("storage.zig");
+const park_mod = @import("park.zig");
 const uidpool = @import("uidpool.zig");
 const reload_mod = @import("reload.zig");
 const egress = @import("../egress/root.zig");
+const agents_mod = @import("../agents/root.zig");
+const checkpoint_mod = @import("checkpoint.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -90,9 +93,22 @@ pub const LaunchExtra = struct {
     private_net: bool = false,
 };
 
+/// How an instance's last run ended in an OOM kill (memory.events
+/// oom_kill rose): the exit signal (0 = unknown: re-adopted or evicted),
+/// its memory_max then, wall ms.
+const OomEnd = struct { signal: i32 = 0, memory_max: u64 = 0, at_ms: i64 = 0 };
+/// Marker file beneath instances/<id>/ holding an OomEnd.
+const oom_end_file = "oom_end";
+
 const CgInfo = struct { gen: u64 = 0, oom_kill: u64 = 0, oom_reported: u64 = 0 };
 
-const Activity = struct { cpu_usec: u64 = 0, io_bytes: u64 = 0, at_ms: i64 = 0 };
+/// Per running instance, from the tick's sampling. `mem` is memory.current
+/// (cgroup only; `has_mem`), so list/metrics rows reuse the tick's reads
+/// instead of reading every cgroup again (c4-top r1).
+const Activity = struct { cpu_usec: u64 = 0, io_bytes: u64 = 0, at_ms: i64 = 0, mem: u64 = 0, has_mem: bool = false };
+/// A tick sample younger than this stands in for a fresh cgroup read in
+/// list rows.
+const activity_fresh_ms: i64 = 2_500;
 
 /// CPU use over a tick window that counts as activity: 1% of one CPU.
 const active_cpu_permille = 10;
@@ -208,6 +224,8 @@ pub const Modules = struct {
     gov: governor.Governor,
     /// Storage quota state (storage.zig): mechanism, usage, verdicts.
     stor: storage.Storage = undefined,
+    /// Park ladder state (park.zig): which instances park holds frozen.
+    park: park_mod.Park = .{},
     /// Storage write watch: where the next pass starts (storage.watchPass).
     watch_cursor: usize = 0,
     dispatcher: ?actions.Dispatcher = null,
@@ -256,9 +274,10 @@ pub const Modules = struct {
     /// (turn.settlePending). Names in gpa.
     turn_markers: std.ArrayList(TurnMarker) = .empty,
     /// Instances whose last end was an OOM kill (memory.oom.group takes the
-    /// whole instance): exec says so instead of generic advice. Cleared on
+    /// whole instance): exec, list and status say so instead of `idle`.
+    /// Kept in the instance dir (`oom_end`) across restarts; cleared on
     /// the next start. Keys in instAlloc.
-    last_oom: std.StringHashMapUnmanaged(void) = .empty,
+    last_oom: std.StringHashMapUnmanaged(OomEnd) = .empty,
     /// Last CPU/IO counters per running instance: activity comes from the
     /// workload, not only from API calls (idle eviction).
     activity: std.StringHashMapUnmanaged(Activity) = .empty,
@@ -300,7 +319,7 @@ pub const Modules = struct {
     degraded: std.ArrayList([]const u8) = .empty,
     /// Child.reduced of the last light launch, described (gpa).
     reduced_note: []u8 = &.{},
-    last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false } = .{},
+    last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false, park_grace_skipped: u32 = 0 } = .{},
     sandbox: ?HostIds = null,
     /// Root, rung full: one host uid/gid per instance (see uidpool). null:
     /// no range configured (instances share `sandbox`, warned) or a range
@@ -442,6 +461,9 @@ pub const Modules = struct {
         m.stor = storage.Storage.init(gpa, m.data_fd);
         errdefer m.stor.deinit();
         if (m.stor.mode == .hard) m.say("storage: hard (project quota)", .{}) else m.say("storage: soft (daemon scan + freeze; {s})", .{m.stor.why});
+        // d5-fork: a restore a crash interrupted is finished (or rolled
+        // back) before anything opens or recreates an instance's trees.
+        checkpoint_mod.recoverAll(m);
         errdefer m.dropRuntimeMaps();
         // Learned turn estimates from the last run (jf2-mem).
         admission.loadLearner(m);
@@ -450,6 +472,7 @@ pub const Modules = struct {
         // cgroup is provably ours (processes live on), every other one is
         // killed and marked hibernated, so a resume relaunches it.
         m.loadSpecs();
+        m.loadOomEnds();
         {
             var ear = std.heap.ArenaAllocator.init(gpa);
             defer ear.deinit();
@@ -476,6 +499,8 @@ pub const Modules = struct {
         // Storage freezes a previous daemon recorded hold from now on: no
         // turn, exec or resume is accepted before the first scan decides.
         m.restoreStorageFreezes();
+        // Then park's: both owners are known before any settle or wake.
+        park_mod.restore(m);
         // 4. images: the default image must exist for the full rung.
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
             try m.degrade(no_image_note ++ "; run `pelican image create agent` (agent instances) or `pelican image create minimal` (programs) before spawning");
@@ -543,6 +568,7 @@ pub const Modules = struct {
         self.adopt_h.deinit(self.gpa);
         turn_mod.deinitRegistry(self);
         self.env_procs.deinit(self.gpa);
+        self.park.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
         self.anchor_idle_since.deinit(self.gpa);
         self.agent_orphans.deinit(self.gpa);
@@ -620,6 +646,7 @@ pub const Modules = struct {
             inline else => |m| @field(governor.HardLimitMode, @tagName(m)),
         };
         s.suspend_enabled = c.hibernation.suspend_enabled;
+        s.park_enabled = c.governor.park_after_ms > 0;
         return s;
     }
 
@@ -683,7 +710,7 @@ pub const Modules = struct {
             for (rec.adopted) |*g| {
                 const id = if (std.mem.startsWith(u8, g.leaf, "i-")) g.leaf[2..] else g.leaf;
                 if (self.isAgentInstance(id)) {
-                    if (!self.settleAgentGroup(tree, id, g.*)) stuck = true;
+                    if (!self.readoptAgentGroup(tree, id, g.*)) stuck = true;
                     continue;
                 }
                 self.adopt(id, g.*) catch |e| {
@@ -1269,26 +1296,23 @@ pub const Modules = struct {
             self.say("restart: {s}: launch record says it runs as host uid {d} gid {d}", .{ id, want.uid, want.gid });
             return error.RunsAsHostRoot;
         }
-        const buf = try self.gpa.alloc(linux.pid_t, 8192);
-        defer self.gpa.free(buf);
-        const pids = cgroup.procsTree(g, buf) catch return error.IdentityUnverifiable;
+        // Every member (the list grows to fit, never truncated).
+        const got = self.allProcs(g) catch return error.IdentityUnverifiable;
+        defer self.gpa.free(got.buf);
+        const pids = got.list;
         const sbuf = try self.gpa.alloc(u8, 16384);
         defer self.gpa.free(sbuf);
-        for (pids) |pid| {
-            var pb: [32]u8 = undefined;
-            const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/status", .{pid}) catch unreachable;
-            // procfs stats as size 0: read to EOF, never trust the size.
-            const text = platform.sys.readProc(path, sbuf) catch |e| switch (e) {
-                error.FileNotFound, error.NoSuchProcess => continue, // exited meanwhile
-                else => {
-                    self.say("restart: {s}: cannot read {s}: {s}", .{ id, path, @errorName(e) });
-                    return error.IdentityUnverifiable;
-                },
-            };
-            if (!statusIdsMatch(text, want)) {
-                self.say("restart: {s}: pid {d} does not run as host uid {d} gid {d} without groups", .{ id, pid, want.uid, want.gid });
+        var bad: linux.pid_t = 0;
+        switch (verifyMembers(pids, g, want, sbuf, &bad)) {
+            .ok => {},
+            .mismatch => {
+                self.say("restart: {s}: pid {d} does not run as host uid {d} gid {d} without groups", .{ id, bad, want.uid, want.gid });
                 return error.IdentityMismatch;
-            }
+            },
+            .unreadable => {
+                self.say("restart: {s}: cannot verify pid {d} (/proc/{d}/status or its cgroup unreadable)", .{ id, bad, bad });
+                return error.IdentityUnverifiable;
+            },
         }
     }
 
@@ -1368,6 +1392,39 @@ pub const Modules = struct {
             };
             var gg = g;
             gg.close();
+        };
+        return true;
+    }
+
+    /// Restart (dx-env): an agent instance whose namespace anchor and
+    /// services the previous daemon left running keeps them: a turn or
+    /// exec it left is killed (recorded as a failed turn), each service is
+    /// re-adopted by its launch record (proc.readopt), and the instance is
+    /// re-adopted like a program (identity verified as root: adopt). No
+    /// anchor, no service, or a failed check: settleAgentGroup (all killed).
+    fn readoptAgentGroup(self: *Modules, tree: cgroup.Tree, id: []const u8, g: cgroup.Group) bool {
+        const anchor_up = blk: {
+            const fd = cgroup.fs.openDir(g.fd, cgroup.anchor_leaf) catch break :blk false;
+            defer fsx.closeFd(fd);
+            break :blk cgroup.isPopulated(.{ .path = "", .fd = fd }) catch false;
+        };
+        if (!anchor_up or !cgroup.leavesPopulated(g.fd, cgroup.proc_prefix)) return self.settleAgentGroup(tree, id, g);
+        if (cgroup.leavesPopulated(g.fd, cgroup.turn_prefix)) {
+            self.say("restart: agent instance {s}: killed the turn left running by the previous daemon", .{id});
+            const ia = self.instAlloc(id) catch null;
+            if (ia) |x| self.agent_orphans.put(self.gpa, x.dupe(u8, id) catch id, {}) catch {};
+        }
+        for ([_][]const u8{ cgroup.turn_prefix, cgroup.exec_prefix, cgroup.legacy_exec_prefix }) |pfx| cgroup.killLeaves(g.fd, pfx);
+        var waited: u32 = 0;
+        while (waited < 2000 and (cgroup.leavesPopulated(g.fd, cgroup.turn_prefix) or cgroup.leavesPopulated(g.fd, cgroup.exec_prefix))) : (waited += 20) {
+            const ts: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+        }
+        if (proc_mod.readopt(self, id, g.fd) == 0) return self.settleAgentGroup(tree, id, g);
+        self.adopt(id, g) catch |e| {
+            self.say("restart: agent instance {s}: its services cannot be re-adopted ({s}); killing them", .{ id, @errorName(e) });
+            proc_mod.stopInstance(self, id);
+            return self.settleAgentGroup(tree, id, g);
         };
         return true;
     }
@@ -1497,7 +1554,7 @@ pub const Modules = struct {
         for (ids) |id| {
             if (self.rollbackIncompleteSpawn(id)) continue;
             const meta = self.st.get(id) catch continue;
-            if (self.adopted.contains(id)) continue;
+            if (self.adopted.contains(id) and !self.isAgentInstance(id)) continue;
             // Agent instances run no program: idle between turns is their
             // normal state, kept as is (turn-ready, no resume needed). A
             // turn the previous daemon left running was killed above
@@ -1585,6 +1642,7 @@ pub const Modules = struct {
         _ = self.failed.remove(name);
         if (self.broken.fetchRemove(name)) |kv| self.gpa.free(kv.key);
         self.stor.forget(name);
+        park_mod.drop(self, name);
         std.debug.assert(!self.procs.contains(name) and !self.groups.contains(name));
         const kv = self.inst_mem.fetchRemove(name) orelse return;
         kv.value.deinit();
@@ -1635,7 +1693,7 @@ pub const Modules = struct {
     }
 
     /// Track a new (or re-adopted) instance cgroup under a fresh generation.
-    fn trackGroup(self: *Modules, name: []const u8, g: cgroup.Group) !void {
+    pub fn trackGroup(self: *Modules, name: []const u8, g: cgroup.Group) !void {
         const ia = try self.instAlloc(name);
         const key = try ia.dupe(u8, name);
         try self.cg_info.ensureUnusedCapacity(self.gpa, 1);
@@ -1666,11 +1724,15 @@ pub const Modules = struct {
         var gv = g.*;
         _ = self.groups.remove(name);
         gv.close();
+        park_mod.drop(self, name);
         return true;
     }
 
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         var r = self.rowBase(a, meta);
+        const ck = checkpoint_mod.countFor(self, a, r.name);
+        r.checkpoints = ck.n;
+        r.checkpoint_bytes = ck.bytes;
         // a2-creds: agent kind + gateway usage; a codex ChatGPT login warns.
         if (turn_mod.readMeta(self, a, r.name)) |am| {
             r.agent = am.kind;
@@ -1685,6 +1747,16 @@ pub const Modules = struct {
                 const w = "agents.creds.codex_auth_json_file: the ChatGPT login is copied into this instance's agent home; the instance can read it (use openai_api_key_file for the credential gateway)";
                 r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, w }) catch w) else w;
             }
+            // d5-mcp: a remote MCP server the network policy blocks.
+            var why: []const u8 = "";
+            const kind = agents_mod.Kind.parse(am.kind) orelse .claude;
+            const w: []const u8 = if (turn_mod.nativeFor(self, a, kind, am, true, &why)) |nat|
+                turn_mod.remoteMcpWarning(self, a, nat.mcp)
+            else |e| switch (e) {
+                error.InvalidSpec => std.fmt.allocPrint(a, "agent config: {s} (turns are refused)", .{why}) catch why,
+                error.OutOfMemory => "",
+            };
+            if (w.len > 0) r.warning = if (r.warning.len > 0) (std.fmt.allocPrint(a, "{s}; {s}", .{ r.warning, w }) catch w) else w;
         }
         return r;
     }
@@ -1692,20 +1764,37 @@ pub const Modules = struct {
     fn rowBase(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         const name = meta.idSlice();
         var cur: u64 = 0;
-        if (self.groupFor(name)) |g| cur = cgroup.memoryCurrent(self.io, g.*) catch 0;
+        var cpu_usec: u64 = 0;
+        if (self.groupFor(name)) |g| {
+            // The tick sampled it moments ago: no second read per row.
+            const act = self.activity.get(name);
+            if (act != null and act.?.has_mem and loop_mod.wallMs() - act.?.at_ms <= activity_fresh_ms) {
+                cur = act.?.mem;
+                cpu_usec = act.?.cpu_usec;
+            } else {
+                cur = cgroup.memoryCurrent(self.io, g.*) catch 0;
+                var cb: [1024]u8 = undefined;
+                if (cgroup.fs.read(g.fd, "cpu.stat", &cb)) |cs| cpu_usec = keyedU64(cs, "usage_usec") orelse 0 else |_| {}
+            }
+        }
         var state: []const u8 = @tagName(meta.state);
         for (self.pending.items) |p| if (std.mem.eql(u8, p.name, name)) {
             state = "queued";
         };
         if (self.failed.contains(name)) state = "launch_failed";
+        if (park_mod.stateWord(self, name)) |w| state = w;
         const si = self.stor.get(name);
         const w0: []const u8 = if (self.warnings.get(name)) |w| (a.dupe(u8, w) catch "") else "";
         const warning: []const u8 = if (self.legacySharedUid(name)) |h|
             std.fmt.allocPrint(a, "{s}{s}" ++ legacy_uid_note ++ " (runs as host uid {d} gid {d}, shared with other instances)", .{ w0, if (w0.len > 0) "; " else "", h.uid, h.gid }) catch w0
         else
             w0;
+        const oom = self.last_oom.get(name);
         return .{
             .warning = warning,
+            .last_exit = if (oom != null) "oom" else "",
+            .last_exit_ms = if (oom) |e| e.at_ms else 0,
+            .last_exit_message = if (oom) |e| oomMessage(a, e) else "",
             .name = a.dupe(u8, name) catch name,
             .state = state,
             .image = a.dupe(u8, meta.image[0..meta.image_len]) catch "",
@@ -1721,10 +1810,13 @@ pub const Modules = struct {
             .storage_inodes = if (si) |i| i.inodes else 0,
             .storage_reason = if (si) |i| (if (i.host_over and !i.exceeded) "host.storage exceeded" else if (i.exceeded) reasonText(a, i) else "") else "",
             .storage_action = if (si) |i| (if (i.evicted) "evicted" else if (i.frozen) "frozen" else if (storage.stops(i)) "refused" else "") else "",
+            .cpu_usec = cpu_usec,
+            .park = park_mod.stateWord(self, name) orelse "",
+            .swap_bytes = if (self.park.holds(name)) (if (self.groupFor(name)) |g| cgroup.park.swapCurrent(g.*) else 0) else 0,
         };
     }
 
-    fn hasProgram(self: *Modules, name: []const u8) bool {
+    pub fn hasProgram(self: *Modules, name: []const u8) bool {
         const ls = self.specs.get(name) orelse return false;
         return ls.argv.len > 0;
     }
@@ -1824,7 +1916,7 @@ pub const Modules = struct {
             if (st != .evicted and !self.running(id) and !in_turn) continue;
             var gi: governor.Instance = .{
                 .id = id,
-                .state = if (in_turn) .running else st,
+                .state = if (in_turn) .running else if (st != .evicted and self.park.holds(id)) .frozen else st,
                 .memory_min = @min(self.turnFloor(id), meta.memory_max),
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
@@ -1853,6 +1945,13 @@ pub const Modules = struct {
                 gi.oom_kill = s.events_oom_kill;
                 gi.psi = .{ .some_avg10 = s.memory_pressure.some.avg10, .full_avg10 = s.memory_pressure.full.avg10 };
             } else |_| {};
+            // Just woken (park.zig): planned at its live size, not the
+            // parked one, and its swap-in pressure is not "busy" growth.
+            // Park's own reclaim/read-back drives the parent PSI: no PSI-only
+            // eviction of the instance it is parking or waking (read before
+            // liveView clears its own PSI).
+            gi.park_grace = gi.state != .evicted and park_mod.inGrace(self, id, loop_mod.wallMs(), gi.psi.some_avg10);
+            if (!in_turn and gi.state != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) park_mod.liveView(self, id, &gi);
             try insts.append(a, gi);
         }
         var reqs: std.ArrayList(governor.Request) = .empty;
@@ -1913,6 +2012,18 @@ pub const Modules = struct {
     /// Apply a plan in the safe order: evict -> limits (in the plan's list
     /// order: the governor puts decreases first) -> admits -> parent.
     /// Returns the admit for `want` (if any).
+    /// Plan and apply now (outside the tick): limits follow the current
+    /// snapshot at once. False when no plan could be made.
+    pub fn replan(self: *Modules, a: std.mem.Allocator) bool {
+        const snap = self.snapshot(a, null) catch return false;
+        const plan = self.gov.plan(a, snap) catch |e| {
+            self.say("governor plan: {s}", .{@errorName(e)});
+            return false;
+        };
+        _ = self.apply(a, plan, null);
+        return true;
+    }
+
     fn apply(self: *Modules, a: std.mem.Allocator, plan: governor.Plan, want: ?[]const u8) ?governor.Admit {
         return self.applyAs(a, plan, want, null);
     }
@@ -1922,7 +2033,8 @@ pub const Modules = struct {
     fn applyAs(self: *Modules, a: std.mem.Allocator, plan: governor.Plan, want: ?[]const u8, requester: ?u32) ?governor.Admit {
         // Said once when it starts, not every tick.
         if (plan.shrink_blocked and !self.last_plan.shrink_blocked) self.say("governor: parent shrink blocked (preemption off)", .{});
-        self.last_plan = .{ .active = plan.active, .pool = plan.pool, .slot_shortfall = plan.slot_shortfall, .shrink_blocked = plan.shrink_blocked, .overcommitted = plan.overcommitted };
+        if (plan.park_grace_skipped > 0 and self.last_plan.park_grace_skipped == 0) self.say("governor: memory psi full {d:.1}% some {d:.1}% with used {d} MiB under the high watermark {d} MiB: {d} instance(s) park is reclaiming or waking not evicted for it (park grace)", .{ plan.psi_full_avg10, plan.psi_some_avg10, plan.used_before >> 20, plan.high_watermark >> 20, plan.park_grace_skipped });
+        self.last_plan = .{ .active = plan.active, .pool = plan.pool, .slot_shortfall = plan.slot_shortfall, .shrink_blocked = plan.shrink_blocked, .overcommitted = plan.overcommitted, .park_grace_skipped = plan.park_grace_skipped };
         // A step that frees memory (evict, limit decrease) failing means
         // the memory the rest of the plan counts on is not there: increases,
         // admits and the parent write wait for the next plan, which reads
@@ -1934,7 +2046,7 @@ pub const Modules = struct {
                 held = "cross-owner preemption is off";
                 continue;
             }
-            self.say("governor: evict {s} ({s}, expected to free ~{d} MiB committed; credited only once a fresh parent reading shows it)", .{ ev.id, @tagName(ev.reason), ev.freed >> 20 });
+            self.say("governor: evict {s} ({s}, expected to free ~{d} MiB committed; credited only once a fresh parent reading shows it; inputs: used {d} MiB, high watermark {d} MiB, pool {d} MiB, memory psi full {d:.1}% some {d:.1}%)", .{ ev.id, @tagName(ev.reason), ev.freed >> 20, plan.used_before >> 20, plan.high_watermark >> 20, plan.pool >> 20, plan.psi_full_avg10, plan.psi_some_avg10 });
             // An OOM kill not yet reported by the exit path (the eviction
             // won the race): read before the cgroup goes, reported once
             // the eviction is confirmed.
@@ -2274,7 +2386,7 @@ pub const Modules = struct {
             self.setLaunchDiag("{s}", .{msg});
             return error.StorageExceeded;
         }
-        _ = self.last_oom.remove(name); // a fresh generation
+        self.clearOom(name); // a fresh generation
         const meta = try self.st.get(name);
         const ls = self.specs.get(name) orelse return error.NoCommand;
         if (ls.argv.len == 0) return error.NoCommand;
@@ -2588,7 +2700,10 @@ pub const Modules = struct {
     pub fn ensureHolder(self: *Modules, a: std.mem.Allocator, name: []const u8) !isolation.Child {
         if (self.procs.get(name)) |p| return p.child;
         if (self.adopted.contains(name)) {
-            self.setLaunchDiag("instance '{s}' was re-adopted after a daemon restart: its processes run on, but new ones need a fresh launch; hibernate and resume it", .{name});
+            if (!self.hasProgram(name))
+                self.setLaunchDiag("instance '{s}' runs services re-adopted after a daemon restart: they run on, but a new process needs a fresh namespace anchor; stop them (pelican proc kill) or hibernate and resume it", .{name})
+            else
+                self.setLaunchDiag("instance '{s}' was re-adopted after a daemon restart: its processes run on, but new ones need a fresh launch; hibernate and resume it", .{name});
             return error.Readopted;
         }
         if (self.hasProgram(name)) {
@@ -2818,6 +2933,7 @@ pub const Modules = struct {
         v.session_open = sessionOpenVt;
         v.session_list = sessionListVt;
         v.session_close = sessionCloseVt;
+        v.snapshot = snapshotVt;
         break :blk v;
     };
 
@@ -2913,6 +3029,13 @@ pub const Modules = struct {
             return be.fail(V, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no session '{s}'", .{ instance_name, sn }) catch "no such session");
         self.say("instance {s}: session {s} closed", .{ instance_name, sn });
         return .{ .ok = {} };
+    }
+
+    fn snapshotVt(p: *anyopaque, a: std.mem.Allocator, req: be.SnapshotRequest) be.Outcome(std.json.Value) {
+        const self = me(p);
+        self.holdEvents();
+        defer self.releaseEvents();
+        return checkpoint_mod.serve(self, a, req);
     }
 
     /// A turn's `<inst>.agent.result`, journaled (and its actions fired)
@@ -3013,7 +3136,22 @@ pub const Modules = struct {
             return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "memory must be between {f} and {f} (instance.memory_min/max)", .{ Size{ .b = self.cfg.instance.memory_min }, Size{ .b = self.cfg.instance.memory_max } }) catch "memory out of range");
         var meta = makeMeta(spec.name, spec.image, mem, spec.cpu_weight orelse self.cfg.instance.cpu_weight) orelse
             return be.fail(R, protocol.code.bad_params, "instance name must be 1..63 chars of [a-z0-9-]; image name likewise");
-        if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0)) |why| return be.fail(R, protocol.code.bad_params, why);
+        if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0) orelse @import("harness.zig").checkAgent(self, a, ag.kind)) |why| return be.fail(R, protocol.code.bad_params, why);
+        // Agent instance: kind, model, tools and the d5-mcp config (MCP
+        // servers, hooks, settings) are recorded at birth in agent.json.
+        var agent_meta: ?turn_mod.Meta = null;
+        if (spec.session) |sn| {
+            if (spec.agent == null) return be.fail(R, protocol.code.bad_params, "session names an agent session: it needs --agent");
+            if (!session_mod.validName(sn)) return be.fail(R, protocol.code.bad_params, "session must be 1..32 chars of [a-z0-9-]");
+        }
+        if (spec.agent) |ag| {
+            var why: []const u8 = "";
+            const am = turn_mod.metaFor(a, ag, &why) catch |e| return if (e == error.InvalidSpec) be.fail(R, protocol.code.bad_params, why) else be.fail(R, protocol.code.internal, "out of memory");
+            // d5-mcp r1: refused at spawn too, not first at the turn.
+            if (self.rung == .limits_only) if (turn_mod.containmentNeed(am)) |what|
+                return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "{s} (--{s})", .{ agents_mod.limits_only_refusal, what }) catch agents_mod.limits_only_refusal);
+            agent_meta = am;
+        }
         if (spec.argv.len > 0) if (spec.caller) |c| {
             const d = hostexec.decide(self.rung, self.allowHostExec(), c.uid, linux.geteuid());
             switch (d) {
@@ -3079,11 +3217,19 @@ pub const Modules = struct {
         var nborn: usize = 0;
         born[nborn] = .{ .name = spawn_incomplete_file, .data = "" };
         nborn += 1;
-        if (spec.agent) |ag| {
-            born[nborn] = .{ .name = "agent.json", .data = turn_mod.metaJson(a, .{ .kind = ag.kind, .model = ag.model, .tools = ag.tools }) catch return be.fail(R, protocol.code.internal, "out of memory") };
+        if (agent_meta) |am| {
+            born[nborn] = .{ .name = "agent.json", .data = turn_mod.metaJson(a, am) catch return be.fail(R, protocol.code.internal, "out of memory") };
             nborn += 1;
         }
         _ = self.st.createWith(meta, born[0..nborn]) catch |e| return be.fromError(R, a, "store", "create", e);
+        // dx-env: a first session not named `default` (spawn.session).
+        if (agent_meta) |am| if (spec.session) |sn| if (!std.mem.eql(u8, sn, session_mod.default_name)) {
+            session_mod.write(self, a, spec.name, sn, am) catch |e| {
+                _ = self.st.destroy(spec.name, .{ .processes_stopped = true }) catch {};
+                return be.fromError(R, a, "agent", "write the session file", e);
+            };
+            _ = turn_mod.retireLegacyMeta(self, spec.name);
+        };
         if (test_hooks and self.crash_at_spawn) {
             // Test hook (PELICAN_TEST_CRASH_AT=spawn): die like kill -9.
             _ = linux.kill(linux.getpid(), linux.SIG.KILL);
@@ -3154,7 +3300,11 @@ pub const Modules = struct {
         if (self.storageRefusal(a, name, "exec")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
         if (meta.state == .evicted)
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
+        // A parked instance is woken first: an exec into a frozen group
+        // would freeze with it. A failed wake refuses. An exec refused for
+        // another reason (below) never wakes it.
         if (d == .host) {
+            if (park_mod.ensureLaunchable(self, a, name, "exec")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
             const oom_base = self.oomBase(name);
             var h = self.hostExec(a, name, argv) catch |e| return hostExecFail(a, e);
             self.oomWatch(name, &h, oom_base);
@@ -3171,6 +3321,7 @@ pub const Modules = struct {
             return be.fail(H, protocol.code.no_program, std.fmt.allocPrint(a, "instance {s} has no program; spawn it with -- <command>", .{name}) catch "instance has no program; spawn it with -- <command>");
         if (self.adopted.contains(name))
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was re-adopted after a daemon restart: its processes run on, but exec needs a fresh launch; hibernate and resume it", .{name}) catch "instance re-adopted; hibernate and resume it");
+        if (self.procs.contains(name)) if (park_mod.ensureLaunchable(self, a, name, "exec")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
         const proc = self.procs.get(name) orelse {
             if (self.last_oom.contains(name))
                 return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was killed: out of memory; resume it or raise --memory", .{name}) catch "instance was killed: out of memory; resume it or raise --memory");
@@ -3258,7 +3409,8 @@ pub const Modules = struct {
         o.str(oa, "instance", oa.dupe(u8, name) catch return) catch return;
         if (code) |c| o.int(oa, if (c.exited) "exit_code" else "signal", c.v) catch return;
         if (reason.len > 0) o.str(oa, "reason", reason) catch return;
-        if (std.mem.eql(u8, reason, "oom")) self.markOom(name);
+        if (std.mem.eql(u8, reason, "oom")) o.str(oa, "message", oomMessage(oa, .{ .signal = if (code) |c| (if (c.exited) 0 else c.v) else 0, .memory_max = if (self.st.get(name)) |mt| mt.memory_max else |_| 0 })) catch return;
+        if (std.mem.eql(u8, reason, "oom")) self.markOom(name, if (code) |c| (if (c.exited) 0 else c.v) else 0);
         const topic = std.fmt.allocPrint(oa, "{s}.failed", .{name}) catch return;
         self.say("instance {s} -> {s}{s}{s}", .{ name, topic, if (reason.len > 0) " reason " else "", reason });
         self.publish(topic, "pelican", o.value(), name);
@@ -3394,7 +3546,7 @@ pub const Modules = struct {
     /// are confirmed is the instance evicted (and its capacity credited).
     /// On failure nothing is reported evicted: the instance stays tracked
     /// and charged, and a later hibernate or destroy retries.
-    fn hibernate(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
+    pub fn hibernate(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
         const S = []const u8;
         const meta = self.st.get(name) catch |e| return be.lookupError(S, a, name, e);
         // Its processes end: files they held open unlinked are freed.
@@ -3421,6 +3573,12 @@ pub const Modules = struct {
 
     fn resumeInner(self: *Modules, a: std.mem.Allocator, name: []const u8, meta: anytype) be.Outcome([]const u8) {
         const S = []const u8;
+        switch (park_mod.wake(self, a, name, "resume")) {
+            .woken => |ms| return .{ .ok = std.fmt.allocPrint(a, "woken in {d} ms", .{ms}) catch "woken" },
+            .storage_holds => return be.fail(S, protocol.code.limit_reached, std.fmt.allocPrint(a, "unparked, but still frozen by storage limit; free space or raise instance.storage_max (see `pelican status {s}`)", .{name}) catch "still frozen by storage limit"),
+            .failed => |why| return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "instance could not be woken: {s}", .{why}) catch "instance could not be woken"),
+            .not_parked => {},
+        }
         if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
         if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
         if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
@@ -3585,6 +3743,11 @@ pub const Modules = struct {
             self.actionFailed(plan, topic, msg);
             return false;
         }
+        // Never a child into a frozen group: a parked target is woken first.
+        if (self.procs.contains(plan.instance)) if (park_mod.ensureLaunchable(self, a, plan.instance, "action")) |msg| {
+            self.actionFailed(plan, topic, msg);
+            return false;
+        };
         if (self.procs.get(plan.instance)) |proc| {
             // Its own exec leaf, like an exec (killable as one tree).
             const cg_fd = self.execGroup(plan.instance) catch -1;
@@ -3620,11 +3783,47 @@ pub const Modules = struct {
         return !std.mem.eql(u8, r.ok.state, "queued");
     }
 
-    /// The instance's last end was an OOM kill.
-    fn markOom(self: *Modules, name: []const u8) void {
+    /// The instance's last end was an OOM kill (`signal` 0 = unknown).
+    /// Saved in its instance dir, so a restarted daemon still says so.
+    fn markOom(self: *Modules, name: []const u8, signal: i32) void {
         if (self.last_oom.contains(name)) return;
+        const mm: u64 = if (self.st.get(name)) |meta| meta.memory_max else |_| 0;
+        const e: OomEnd = .{ .signal = signal, .memory_max = mm, .at_ms = loop_mod.wallMs() };
         const ia = self.instAlloc(name) catch return;
-        self.last_oom.put(self.gpa, ia.dupe(u8, name) catch return, {}) catch {};
+        self.last_oom.put(self.gpa, ia.dupe(u8, name) catch return, e) catch return;
+        var b: [96]u8 = undefined;
+        const txt = std.fmt.bufPrint(&b, "{d} {d} {d}\n", .{ e.signal, e.memory_max, e.at_ms }) catch return;
+        _ = turn_mod.writeMarker(self, name, oom_end_file, txt, false);
+    }
+
+    /// A fresh start (or destroy): the OOM end no longer describes it.
+    fn clearOom(self: *Modules, name: []const u8) void {
+        _ = self.last_oom.remove(name);
+        _ = turn_mod.setMarker(self, name, oom_end_file, false);
+    }
+
+    /// Restart: the OOM ends saved by an earlier run.
+    fn loadOomEnds(self: *Modules) void {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const ids = self.st.reg.list(ar.allocator()) catch return;
+        for (ids) |id| {
+            var b: [96]u8 = undefined;
+            const txt = turn_mod.readMarker(self, id, oom_end_file, &b) orelse continue;
+            const e = parseOomEnd(txt) orelse continue;
+            const ia = self.instAlloc(id) catch continue;
+            const gop = self.last_oom.getOrPut(self.gpa, ia.dupe(u8, id) catch continue) catch continue;
+            gop.value_ptr.* = e;
+        }
+    }
+
+    /// "out of memory: killed by the kernel OOM killer (signal 9) at its
+    /// memory_max 64 MiB", in `a`.
+    fn oomMessage(a: std.mem.Allocator, e: OomEnd) []const u8 {
+        var sb: [32]u8 = undefined;
+        const sig = if (e.signal > 0) (std.fmt.bufPrint(&sb, " (signal {d})", .{e.signal}) catch "") else "";
+        if (e.memory_max == 0) return std.fmt.allocPrint(a, "out of memory: killed by the kernel OOM killer{s}", .{sig}) catch "out of memory";
+        return std.fmt.allocPrint(a, "out of memory: killed by the kernel OOM killer{s} at its memory_max {d} MiB", .{ sig, e.memory_max >> 20 }) catch "out of memory";
     }
 
     /// Remember that `name`'s program, when it exits, hibernates it.
@@ -3727,6 +3926,8 @@ pub const Modules = struct {
             if (self.stor.mode == .hard) "" else pr(a, "{s})", .{self.stor.why}) catch ")",
             storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage }, storage.Human{ .b = self.storageLimit() },
         }) catch "") catch {};
+        const cks = checkpoint_mod.countAll(self, a);
+        det.append(a, pr(a, "checkpoints: {d} ({f}; counted against instance.storage_max and host.storage when taken)", .{ cks.n, storage.Human{ .b = cks.bytes } }) catch "") catch {};
         // Configured but not live, as the last reload recorded it.
         for (self.computeDrift(a) catch &.{}) |it|
             det.append(a, pr(a, "{s}: {s}: {s}", .{ if (it.kind == .pending) "pending" else "not live", it.key, it.reason }) catch "") catch {};
@@ -3740,6 +3941,8 @@ pub const Modules = struct {
             .data_dir = self.paths.data_dir,
             .config_path = configFile(a, self.paths),
             .degraded = self.currentDegraded(a),
+            .storage_used = self.stor.hostUsed(),
+            .storage_limit = self.cfg.host.storage,
         };
         if (self.pool_err.len > 0 and linux.geteuid() == 0 and self.rung == .full)
             st.launch_refused = pr(a, "uid range: {s}", .{self.pool_err}) catch self.pool_err
@@ -3808,6 +4011,9 @@ pub const Modules = struct {
         {
             self.holdEvents();
             defer self.releaseEvents();
+            // Parking off (or opted out) now: woken before the governor
+            // plans without the park exemption.
+            park_mod.reloaded(self, a);
             if (self.snapshot(a, null)) |snap| {
                 if (self.gov.plan(a, snap)) |plan| {
                     _ = self.apply(a, plan, null);
@@ -4188,7 +4394,7 @@ pub const Modules = struct {
                     self.activity.removeByPtr(gop.key_ptr);
                     continue;
                 };
-                gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now };
+                gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now, .mem = cur.mem orelse 0, .has_mem = cur.mem != null };
                 continue;
             }
             const prev = gop.value_ptr.*;
@@ -4197,21 +4403,21 @@ pub const Modules = struct {
             // already "1% busy", so a sleeping loop never looked idle. Such
             // windows are judged only once they span proc_window_ms.
             if (self.groupFor(name) == null and now - prev.at_ms < proc_window_ms) continue;
-            gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now };
+            gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now, .mem = cur.mem orelse 0, .has_mem = cur.mem != null };
             if (busy(prev, cur.cpu_usec, cur.io_bytes, now)) {
                 if (self.st.get(name)) |meta| meta.last_active_ms = now else |_| {}
             }
         }
     }
 
-    fn readActivity(self: *Modules, name: []const u8) ?struct { cpu_usec: u64, io_bytes: u64 } {
+    fn readActivity(self: *Modules, name: []const u8) ?struct { cpu_usec: u64, io_bytes: u64, mem: ?u64 = null } {
         if (self.groupFor(name)) |g| {
             var b: [4096]u8 = undefined;
             const cs = cgroup.fs.read(g.fd, "cpu.stat", &b) catch return null;
             const cpu = keyedU64(cs, "usage_usec") orelse return null;
             var io: u64 = 0;
             if (cgroup.fs.read(g.fd, "io.stat", &b)) |t| io = ioBytes(t) else |_| {}
-            return .{ .cpu_usec = cpu, .io_bytes = io };
+            return .{ .cpu_usec = cpu, .io_bytes = io, .mem = cgroup.memoryCurrent(self.io, g.*) catch null };
         }
         const p = self.procs.get(name) orelse return null;
         // Every task of its pid namespace, not only the init (a busy
@@ -4401,7 +4607,8 @@ pub const Modules = struct {
         self.holdEvents();
         defer self.releaseEvents();
         const w = self.storageWatch(a);
-        return @min(w, proc_mod.pump(self, a));
+        const pw = proc_mod.pump(self, a);
+        return @min(w, @min(pw, park_mod.reclaimPass(self, a)));
     }
 
     /// backend exec_stop: an exec on an instance storage froze or evicted
@@ -4535,17 +4742,26 @@ pub const Modules = struct {
                     var b: [8]u8 = undefined;
                     const cur = cgroup.fs.read(g.fd, "cgroup.freeze", &b) catch "0";
                     if (std.mem.startsWith(u8, cur, "1")) {
-                        // Frozen by someone else: refused, but not ours to thaw.
-                        i.applied = turn_gone;
-                        return;
+                        // Parked (park.zig): storage co-owns the freeze, so
+                        // a wake leaves it frozen until storage releases it.
+                        if (self.park.holds(name)) {
+                            i.frozen = true;
+                            self.storageMarker(name, true);
+                            self.say("storage: {s}: frozen (already parked; storage holds the freeze too)", .{name});
+                        } else {
+                            // Frozen by someone else: refused, but not ours to thaw.
+                            i.applied = turn_gone;
+                            return;
+                        }
+                    } else {
+                        cgroup.freezeStart(g.*) catch |e| {
+                            self.say("storage: {s}: freeze failed: {s}; refused, retried next tick", .{ name, @errorName(e) });
+                            return;
+                        };
+                        i.frozen = true;
+                        self.storageMarker(name, true);
+                        self.say("storage: {s}: frozen", .{name});
                     }
-                    cgroup.freezeStart(g.*) catch |e| {
-                        self.say("storage: {s}: freeze failed: {s}; refused, retried next tick", .{ name, @errorName(e) });
-                        return;
-                    };
-                    i.frozen = true;
-                    self.storageMarker(name, true);
-                    self.say("storage: {s}: frozen", .{name});
                 }
                 i.applied = turn_gone and (cgroup.isFrozen(g.*) catch false);
             } else if (self.procs.contains(name) or self.adopted.contains(name) or (has_turn and !turn_gone)) {
@@ -4568,16 +4784,19 @@ pub const Modules = struct {
             return;
         }
         // Release: thaw only a freeze this daemon made (cgroup.freeze=0;
-        // the kernel resumes the tasks on its own). A failure keeps
+        // the kernel resumes the tasks on its own), and only when park does
+        // not hold it too (it stays parked until woken). A failure keeps
         // `frozen`, so the next tick tries again.
         if (i.frozen) {
-            if (self.groupFor(name)) |g| cgroup.thawStart(g.*) catch |e| {
+            if (self.park.holds(name)) {
+                self.say("storage: {s}: storage released; stays frozen (parked)", .{name});
+            } else if (self.groupFor(name)) |g| cgroup.thawStart(g.*) catch |e| {
                 self.say("storage: {s}: thaw failed: {s}; retried next tick", .{ name, @errorName(e) });
                 return;
             };
             i.frozen = false;
             self.storageMarker(name, false);
-            self.say("storage: {s}: thawed", .{name});
+            if (!self.park.holds(name)) self.say("storage: {s}: thawed", .{name});
         }
         i.evicted = false;
         i.applied = false;
@@ -4708,6 +4927,9 @@ pub const Modules = struct {
         admission.sample(self);
         turn_mod.persistUsage(self, a, loop_mod.nowMs());
         turn_mod.settlePending(self);
+        // Park ladder before the plan: what reclaim frees is in the
+        // snapshot, so eviction covers only the rest.
+        park_mod.tick(self, a);
         const snap = self.snapshot(a, null) catch return;
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});
@@ -4745,6 +4967,14 @@ pub const Modules = struct {
         for (done.items) |x| {
             if (self.dropAdopted(x.name)) {
                 self.st.transition(x.name, .idle) catch {};
+                park_mod.drop(self, x.name);
+                // dx-env: a re-adopted agent instance's anchor and services
+                // ended: idle, as between turns; nothing to report.
+                if (!self.hasProgram(x.name) and self.isAgentInstance(x.name)) {
+                    proc_mod.stopInstance(self, x.name);
+                    self.say("instance {s}: its re-adopted processes are gone; idle", .{x.name});
+                    continue;
+                }
                 if (self.oomSince(x.name)) {
                     self.publishFailed(x.name, null, "oom");
                     continue;
@@ -4771,6 +5001,8 @@ pub const Modules = struct {
                 kv.value.free(self.gpa);
                 continue;
             }
+            // A parked program that died (OOM, SIGKILL) is parked no more.
+            park_mod.drop(self, x.name);
             // Read before the cgroup is emptied: an OOM kill of this
             // generation since the last report ends it as failed/oom.
             const oom = !x.clean and self.oomSince(x.name);
@@ -4784,7 +5016,8 @@ pub const Modules = struct {
             o.int(oa, if (x.exited) "exit_code" else "signal", x.code) catch {};
             if (oom) {
                 o.str(oa, "reason", "oom") catch {};
-                self.markOom(x.name);
+                o.str(oa, "message", oomMessage(oa, .{ .signal = if (x.exited) 0 else x.code, .memory_max = if (self.st.get(x.name)) |mt| mt.memory_max else |_| 0 })) catch {};
+                self.markOom(x.name, if (x.exited) 0 else x.code);
             }
             const topic = std.fmt.allocPrint(a, "{s}.{s}", .{ x.name, if (x.clean) "completed" else "failed" }) catch continue;
             self.say("instance {s} exited ({s} {d}{s}) -> {s}", .{ x.name, if (x.exited) "code" else "signal", x.code, if (oom) ", OOM-killed" else "", topic });
@@ -5002,6 +5235,12 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
             @errorName(e);
         return e;
     };
+    // d5-mcp r1: the hooks file is part of the config: a reload (or start)
+    // with one that a turn could not use is refused with the reason.
+    if (turn_mod.checkHooksFile(why_a, cfg.agents.hooks_file)) |msg| {
+        why.* = msg;
+        return error.InvalidConfig;
+    }
     return cfg;
 }
 
@@ -5171,6 +5410,69 @@ fn pinMember(pid: linux.pid_t, g: cgroup.Group) Pinned {
         return .gone;
     }
     return .{ .netns = fd };
+}
+
+/// An `oom_end` marker: "<signal> <memory_max> <wall ms>".
+fn parseOomEnd(text: []const u8) ?OomEnd {
+    var it = std.mem.tokenizeAny(u8, text, " \n");
+    const sig = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+    const mm = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+    const at = std.fmt.parseInt(i64, it.next() orelse return null, 10) catch return null;
+    if (it.next() != null or sig < 0 or sig > 64) return null;
+    return .{ .signal = sig, .memory_max = mm, .at_ms = at };
+}
+
+pub const MemberCheck = enum { ok, mismatch, unreadable };
+
+/// Root re-adopt: every pid enumerated from `g` runs as exactly `want`
+/// (no supplementary groups). `bad` = the pid that failed.
+///
+/// A pid from the enumeration can exit and be reused by an unrelated
+/// process before its /proc entry is read; trusting that read would call
+/// the instance a mismatch and kill its survivors. So each pid is pinned
+/// with pidfd_open first, its membership in `g` re-checked through the
+/// pidfd, its status read, and the read kept only if the pinned process
+/// is still alive (so /proc/<pid> was that very process). A pid that is
+/// gone, or now belongs to a process outside `g`, is skipped.
+fn verifyMembers(pids: []const linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8, bad: *linux.pid_t) MemberCheck {
+    for (pids) |pid| {
+        switch (checkMember(pid, g, want, sbuf)) {
+            .gone, .ok => continue,
+            .mismatch => {
+                bad.* = pid;
+                return .mismatch;
+            },
+            .unreadable => {
+                bad.* = pid;
+                return .unreadable;
+            },
+        }
+    }
+    return .ok;
+}
+
+fn checkMember(pid: linux.pid_t, g: cgroup.Group, want: HostIds, sbuf: []u8) enum { ok, gone, mismatch, unreadable } {
+    if (pid <= 0) return .gone;
+    const prc = linux.pidfd_open(pid, 0);
+    switch (linux.errno(prc)) {
+        .SUCCESS => {},
+        .SRCH => return .gone,
+        else => return .unreadable,
+    }
+    const pidfd: i32 = @intCast(prc);
+    defer fsx.closeFd(pidfd);
+    const inside = cgroup.pidInSubtree(.{ .pidfd = pidfd }, g) catch |e| return if (e == error.NotFound) .gone else .unreadable;
+    if (!inside) return .gone; // reused by a process outside the instance
+    var pb: [32]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/proc/{d}/status", .{pid}) catch unreachable;
+    // procfs stats as size 0: read to EOF, never trust the size.
+    const text = platform.sys.readProc(path, sbuf) catch |e| switch (e) {
+        error.FileNotFound, error.NoSuchProcess => return .gone,
+        else => return .unreadable,
+    };
+    // Exited since the pin: the pid may name another process by now.
+    if (pidfdGone(pidfd, 0)) return .gone;
+    return if (statusIdsMatch(text, want)) .ok else .mismatch;
 }
 
 /// NS_GET_USERNS (_IO(0xb7, 0x1)): the user namespace owning a namespace fd.
@@ -5872,7 +6174,7 @@ test "jf-judge B1: a big invalid config fails a reload with its line, after the 
     }
 }
 
-fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
+pub fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
     const root = try tmpRoot(a);
     const paths = try testPaths(a, root);
     const cwd = std.Io.Dir.cwd();
@@ -5883,7 +6185,7 @@ fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
 }
 
 /// deinit and remove the temp root (paths live in the test's arena).
-fn dropTestModules(m: *Modules) void {
+pub fn dropTestModules(m: *Modules) void {
     // Copy first: data_dir may live in the Modules' own arena (a data_dir
     // from the config), which deinit frees.
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -6050,7 +6352,7 @@ test "no cgroup and no pid namespace: spawn refused and the process killed" {
 
 /// A cgroup-shaped temp dir (memory/cpu files) standing in for an
 /// instance group in unit tests without cgroup access.
-fn fakeGroup(a: std.mem.Allocator, root: []const u8, leaf: []const u8, oom_kill: u64) !cgroup.Group {
+pub fn fakeGroup(a: std.mem.Allocator, root: []const u8, leaf: []const u8, oom_kill: u64) !cgroup.Group {
     const dir = try std.fs.path.join(a, &.{ root, leaf });
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(std.testing.io, dir);
@@ -6840,6 +7142,81 @@ test "jf-judge: exec after an OOM kill of the instance says so" {
     m.publishFailed("om", null, "oom");
     const e = b.exec(a, .{ .uid = 0, .gid = 0 }, "om", &.{"/bin/true"});
     try std.testing.expectEqualStrings("instance 'om' was killed: out of memory; resume it or raise --memory", e.fail.message);
+}
+
+test "b3-proc: an OOM-killed instance's row says out of memory, also after a restart" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false, .rung = .light });
+    defer dropTestModules(m);
+    const b = m.backend();
+    try std.testing.expect(b.spawn(a, .{ .name = "om2", .memory_max = 64 << 20 }) == .ok);
+    const before = rowNamed(b.list(a).ok, "om2").?;
+    try std.testing.expectEqualStrings("", before.last_exit);
+    // The exit path saw SIGKILL and a risen memory.events oom_kill.
+    m.markOom("om2", 9);
+    const r = rowNamed(b.list(a).ok, "om2").?;
+    try std.testing.expectEqualStrings("oom", r.last_exit);
+    try std.testing.expect(r.last_exit_ms > 0);
+    try std.testing.expectEqualStrings("out of memory: killed by the kernel OOM killer (signal 9) at its memory_max 64 MiB", r.last_exit_message);
+    // A restarted daemon reads it back from the instance dir.
+    m.last_oom.clearRetainingCapacity();
+    m.loadOomEnds();
+    const r2 = rowNamed(b.list(a).ok, "om2").?;
+    try std.testing.expectEqualStrings("oom", r2.last_exit);
+    try std.testing.expectEqualStrings(r.last_exit_message, r2.last_exit_message);
+    // A fresh start clears it (in memory and on disk).
+    m.clearOom("om2");
+    m.loadOomEnds();
+    try std.testing.expectEqualStrings("", rowNamed(b.list(a).ok, "om2").?.last_exit);
+}
+
+fn rowNamed(rows: []const be.InstanceRow, name: []const u8) ?be.InstanceRow {
+    for (rows) |r| if (std.mem.eql(u8, r.name, name)) return r;
+    return null;
+}
+
+test "b3-proc: verifyMembers skips a pid reused by a process outside the instance cgroup" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const mfd = cgroup.openMount("/sys/fs/cgroup") catch return error.SkipZigTest;
+    defer cgroup.fs.close(mfd);
+    const leaf = try std.fmt.allocPrint(a, "pelican-test-b3-proc-{d}", .{linux.getpid()});
+    _ = cgroup.fs.mkdirAt(mfd, leaf) catch return error.SkipZigTest;
+    defer _ = linux.unlinkat(mfd, @ptrCast((a.dupeZ(u8, leaf) catch unreachable).ptr), linux.AT.REMOVEDIR);
+    var g = try cgroup.openGroup(a, "/sys/fs/cgroup", try std.fmt.allocPrint(a, "/sys/fs/cgroup/{s}", .{leaf}));
+    defer g.close();
+    const want: HostIds = .{ .uid = 54321, .gid = 54321 };
+    // The enumeration saw a pid that has since been reused by a process
+    // outside the group (here: this root test process). Reading its
+    // /proc status unpinned would call it an identity mismatch and kill
+    // the instance's survivors; pinned and re-checked, it is skipped.
+    const sbuf = try a.alloc(u8, 16384);
+    var bad: linux.pid_t = 0;
+    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{linux.getpid()}, g, want, sbuf, &bad));
+    // A pid gone entirely is skipped too.
+    try std.testing.expectEqual(MemberCheck.ok, verifyMembers(&.{0x3fff_fff0}, g, want, sbuf, &bad));
+    // A real member running as the wrong identity is still refused.
+    const pid: linux.pid_t = @intCast(linux.fork());
+    if (pid == 0) {
+        var i: u32 = 0;
+        while (i < 200) : (i += 1) {
+            const ts: linux.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+        }
+        linux.exit_group(0);
+    }
+    defer {
+        _ = linux.kill(pid, .KILL);
+        var st: u32 = 0;
+        _ = linux.waitpid(pid, &st, 0);
+    }
+    try cgroup.addPid(g, pid);
+    try std.testing.expectEqual(MemberCheck.mismatch, verifyMembers(&.{pid}, g, want, sbuf, &bad));
+    try std.testing.expectEqual(pid, bad);
 }
 
 test "jf: a programless instance is marked in its row and exec on it says no_program" {

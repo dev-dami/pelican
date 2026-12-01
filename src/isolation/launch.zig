@@ -308,6 +308,8 @@ const Plan = struct {
     rlimits: []const root.Rlimit = &.{},
     /// Child ends for fd 0,1,2; -1 = inherit.
     stdio: [3]fd_t = .{ -1, -1, -1 },
+    /// fd 0 becomes the controlling tty (Exec.ctty).
+    ctty: bool = false,
     sync_rd: fd_t = -1,
     sync_wr: fd_t = -1,
     err_wr: fd_t = -1,
@@ -615,6 +617,9 @@ fn setupStdio(p: *const Plan) void {
         if (fd < 0) continue;
         check(p, linux.dup3(fd, @intCast(target), 0), "stdio dup3");
     }
+    // After setsid (every mode calls it first): the pty slave on fd 0
+    // becomes the session's controlling terminal.
+    if (p.ctty) check(p, linux.ioctl(0, 0x540E, 0), "TIOCSCTTY");
 }
 
 fn applyRlimits(p: *const Plan) void {
@@ -1389,6 +1394,7 @@ fn preparePlan(arena: std.mem.Allocator, x: root.Exec, mode: Mode, pol: *const P
     }
     var plan: Plan = .{
         .mode = mode,
+        .ctty = x.ctty,
         .argv = try cstrs(arena, x.argv),
         .envp = try cstrs(arena, x.env),
         .exec_paths = try execCandidates(arena, x.argv[0], x.env),

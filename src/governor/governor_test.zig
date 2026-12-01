@@ -33,6 +33,24 @@ fn checkInvariants(snap: gov.Snapshot, p: gov.Plan) !void {
 
 const budget6: gov.Budget = .{ .memory = 6 * GiB, .runtime_reserve = 128 * MiB, .max_active = 64 };
 
+test "c4-park: a parked (frozen) instance is exempt from idle_timeout when parking is on" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const insts = [_]gov.Instance{
+        .{ .id = "parked", .state = .frozen, .last_active_ms = 0, .memory_current = 64 * MiB },
+        .{ .id = "idle", .state = .idle, .last_active_ms = 0, .memory_current = 64 * MiB },
+    };
+    var snap: gov.Snapshot = .{ .now_ms = 3_600_000, .budget = budget6, .settings = .{ .idle_timeout_ms = 60_000, .park_enabled = true }, .instances = &insts };
+    var g = gov.Governor.init(budget6);
+    const p = try g.plan(arena.allocator(), snap);
+    try expectIds(&.{"idle"}, try ids(arena.allocator(), p.evict));
+    // Parking off: a frozen instance idles out like any other.
+    snap.settings.park_enabled = false;
+    var g2 = gov.Governor.init(budget6);
+    const p2 = try g2.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 2), p2.evict.len);
+}
+
 test "idle_timeout and hibernate_on_await produce evictions; running never" {
     var arena: Arena = .init(t.allocator);
     defer arena.deinit();
@@ -92,13 +110,14 @@ test "budget shrink mid-run evicts idle LRU, then awaiting, then lowest priority
     try checkInvariants(snap, p0);
 
     // Shrink to 1.5 GiB: low watermark ~ 998 MiB -> keep at most one 512 MiB
-    // instance. Order: idle-a, idle-b, frozen (idle tier, LRU), await-b,
-    // await-a (awaiting, LRU), then running lowest priority: run-p1, run-p3.
+    // instance. Order: idle-a, idle-b (idle, LRU), await-b, await-a
+    // (awaiting, LRU), frozen (parked: after awaiting, c4-park), then
+    // running lowest priority: run-p1, run-p3.
     // run-p5 is the beneficiary (top running priority) and stays.
     snap.budget.memory = 1536 * MiB;
     const p1 = try g.plan(arena.allocator(), snap);
     try checkInvariants(snap, p1);
-    try expectIds(&.{ "idle-a", "idle-b", "frozen", "await-b", "await-a", "run-p1", "run-p3" }, try ids(arena.allocator(), p1.evict));
+    try expectIds(&.{ "idle-a", "idle-b", "await-b", "await-a", "frozen", "run-p1", "run-p3" }, try ids(arena.allocator(), p1.evict));
     try t.expectEqual(gov.EvictReason.preempted, p1.evict[5].reason);
     try t.expect(p1.used_after <= snap.budget.lowBytes());
 
@@ -109,7 +128,7 @@ test "budget shrink mid-run evicts idle LRU, then awaiting, then lowest priority
     var g2 = gov.Governor.init(budget6);
     const p2 = try g2.plan(arena.allocator(), snap);
     try checkInvariants(snap, p2);
-    try expectIds(&.{ "idle-a", "idle-b", "frozen", "await-b", "await-a" }, try ids(arena.allocator(), p2.evict));
+    try expectIds(&.{ "idle-a", "idle-b", "await-b", "await-a", "frozen" }, try ids(arena.allocator(), p2.evict));
     for (p2.evict) |e| try t.expect(e.reason != .preempted);
 }
 
@@ -394,6 +413,36 @@ test "global PSI full spike sheds one idle instance even below the watermarks" {
     };
     const p = try g.plan(arena.allocator(), .{ .now_ms = 6, .budget = budget6, .settings = .{ .hibernation = false }, .instances = &insts, .psi = .{ .full_avg10 = 35 } });
     try expectIds(&.{"i2"}, try ids(arena.allocator(), p.evict));
+}
+
+test "PSI-only spike never evicts an instance in park grace (park's own swap traffic)" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    // i2 (oldest, first victim) was just woken by park: skipped.
+    const insts = [_]gov.Instance{
+        .{ .id = "i1", .state = .idle, .last_active_ms = 5, .memory_current = 64 * MiB },
+        .{ .id = "i2", .state = .idle, .last_active_ms = 2, .memory_current = 64 * MiB, .park_grace = true },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 6, .budget = budget6, .settings = .{ .hibernation = false, .park_enabled = true }, .instances = &insts, .psi = .{ .full_avg10 = 60 } });
+    try expectIds(&.{"i1"}, try ids(arena.allocator(), p.evict));
+    try t.expectEqual(@as(u32, 1), p.park_grace_skipped);
+    try t.expectEqual(@as(f32, 60), p.psi_full_avg10);
+    // Alone, it stays: nothing else is shed for park's own pressure.
+    const solo = [_]gov.Instance{insts[1]};
+    var g2 = gov.Governor.init(budget6);
+    const p2 = try g2.plan(arena.allocator(), .{ .now_ms = 6, .budget = budget6, .settings = .{ .hibernation = false, .park_enabled = true }, .instances = &solo, .psi = .{ .full_avg10 = 60 } });
+    try t.expectEqual(@as(usize, 0), p2.evict.len);
+}
+
+test "park grace does not shield an instance from real overcommit" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 256 * MiB };
+    const insts = [_]gov.Instance{.{ .id = "p", .state = .frozen, .memory_current = 250 * MiB, .park_grace = true }};
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 6, .budget = b, .settings = .{ .hibernation = false, .park_enabled = true }, .instances = &insts, .psi = .{ .full_avg10 = 60 } });
+    try expectIds(&.{"p"}, try ids(arena.allocator(), p.evict));
 }
 
 test "base cgroup memory.current counts unattributed usage" {

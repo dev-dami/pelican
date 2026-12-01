@@ -157,6 +157,17 @@ pub fn resolveDaemonCli(arena: std.mem.Allocator, io: Io, codex: bool, configure
     return .{ .ok = t };
 }
 
+/// A generic harness adapter's `command` (dx-harness): an absolute path, or
+/// a bare name looked up in `path_env`; a regular executable (as root
+/// owned by root); symlinks resolved. null = not found / not usable.
+pub fn resolveCommand(arena: std.mem.Allocator, io: Io, command: []const u8, path_env: []const u8, privileged: bool) error{OutOfMemory}!?Tool {
+    const l: Lookup = .{ .path_env = path_env, .privileged = privileged };
+    if (command.len == 0) return null;
+    if (command[0] == '/') return fileTool(arena, io, l, command, true);
+    if (std.mem.indexOfScalar(u8, command, '/') != null) return null;
+    return which(arena, io, l, command, false);
+}
+
 pub fn claudeVersion(real: []const u8) ?[]const u8 {
     const dir = std.fs.path.dirname(real) orelse return null;
     if (!std.mem.eql(u8, std.fs.path.basename(dir), "versions")) return null;

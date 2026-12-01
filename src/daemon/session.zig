@@ -40,7 +40,13 @@ const File = struct {
     agent: []const u8,
     model: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
+    /// d5-mcp: the session's own MCP servers, hooks and settings fragment.
+    mcp: ?[]const @import("../agents/root.zig").McpServer = null,
+    hooks: ?[]const u8 = null,
+    settings: ?[]const u8 = null,
     harness_session: ?[]const u8 = null,
+    /// d5-fork: the next turn resumes `harness_session` as a fork.
+    fork_session: bool = false,
     usage_requests: u64 = 0,
     usage_input_tokens: u64 = 0,
     usage_output_tokens: u64 = 0,
@@ -69,7 +75,11 @@ pub fn encode(a: std.mem.Allocator, name: []const u8, m: turn.Meta) ![]u8 {
         .agent = m.kind,
         .model = m.model,
         .tools = m.tools,
+        .mcp = m.mcp,
+        .hooks = m.hooks,
+        .settings = m.settings,
         .harness_session = m.session,
+        .fork_session = m.fork_session,
         .usage_requests = m.usage_requests,
         .usage_input_tokens = m.usage_input_tokens,
         .usage_output_tokens = m.usage_output_tokens,
@@ -88,7 +98,11 @@ pub fn decode(a: std.mem.Allocator, name: []const u8, bytes: []const u8) ?turn.M
         .kind = f.agent,
         .model = f.model,
         .tools = f.tools,
+        .mcp = f.mcp,
+        .hooks = f.hooks,
+        .settings = f.settings,
         .session = f.harness_session,
+        .fork_session = f.fork_session,
         .usage_requests = f.usage_requests,
         .usage_input_tokens = f.usage_input_tokens,
         .usage_output_tokens = f.usage_output_tokens,
@@ -242,7 +256,7 @@ test "session file round trip and name check" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const m: turn.Meta = .{ .kind = "codex", .model = "o4", .session = "abc-1", .usage_requests = 3, .usage_day = 9, .usage_day_tokens = 70 };
+    const m: turn.Meta = .{ .kind = "codex", .model = "o4", .session = "abc-1", .fork_session = true, .hooks = "{}", .usage_requests = 3, .usage_day = 9, .usage_day_tokens = 70 };
     const b = try encode(a, "review", m);
     try std.testing.expect(std.mem.indexOf(u8, b, "\"v\":2") != null);
     try std.testing.expect(std.mem.indexOf(u8, b, "\"harness_session\":\"abc-1\"") != null);
@@ -250,6 +264,9 @@ test "session file round trip and name check" {
     try std.testing.expectEqualStrings("codex", back.kind);
     try std.testing.expectEqualStrings("abc-1", back.session.?);
     try std.testing.expectEqual(@as(u64, 70), back.usage_day_tokens);
+    // Every agent.json field survives (fork lineage, hooks).
+    try std.testing.expect(back.fork_session);
+    try std.testing.expectEqualStrings("{}", back.hooks.?);
     // A file renamed to another session's name is refused.
     try std.testing.expect(decode(a, "other", b) == null);
     try std.testing.expect(decode(a, "review", "{\"v\":1,\"session\":\"review\",\"agent\":\"claude\"}") == null);
