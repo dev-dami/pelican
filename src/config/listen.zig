@@ -53,6 +53,34 @@ fn parsePort(s: []const u8) ?u16 {
     return if (p == 0) null else p;
 }
 
+/// `[api] listen`: "" never reaches here. TCP must be loopback (the daemon
+/// has no TLS); `unix:` takes an absolute path.
+pub const ApiListen = union(enum) { tcp: Addr, unix: []const u8 };
+pub const ApiParse = union(enum) { ok: ApiListen, bad, not_loopback };
+
+pub fn parseApi(s: []const u8) ApiParse {
+    if (std.mem.startsWith(u8, s, "unix:")) {
+        const path = s["unix:".len..];
+        if (path.len < 2 or path[0] != '/' or path.len >= 108) return .bad;
+        for (path) |ch| if (ch < 0x21 or ch > 0x7e) return .bad;
+        return .{ .ok = .{ .unix = path } };
+    }
+    const a = parse(s) orelse return .bad;
+    if (!a.loopback()) return .not_loopback;
+    return .{ .ok = .{ .tcp = a } };
+}
+
+test "api listen parse" {
+    try std.testing.expect(parseApi("127.0.0.1:7070").ok.tcp.port == 7070);
+    try std.testing.expect(parseApi("[::1]:7070").ok.tcp.v6);
+    try std.testing.expectEqualStrings("/run/p/a.sock", parseApi("unix:/run/p/a.sock").ok.unix);
+    try std.testing.expect(parseApi("0.0.0.0:7070") == .not_loopback);
+    try std.testing.expect(parseApi("10.1.2.3:7070") == .not_loopback);
+    try std.testing.expect(parseApi("[::]:7070") == .not_loopback);
+    for ([_][]const u8{ "unix:", "unix:rel", "unix:/", "localhost:7070", "127.0.0.1", "unix:/a b" }) |bad|
+        try std.testing.expect(parseApi(bad) == .bad);
+}
+
 test "metrics listen parse and loopback" {
     const a = parse("127.0.0.1:9464").?;
     try std.testing.expect(!a.v6 and a.loopback() and a.port == 9464);

@@ -163,6 +163,12 @@ offload_after = "0s"       # evicted this long -> workspace archived to the back
 # credentials_file = ""       # or an AWS shared-credentials file (0600)
 # path_style = false          # true for MinIO-style https://endpoint/bucket/key
 # part_size = "64MiB"         # multipart upload above this size
+[api]
+# Orchestration API: the v1 protocol over HTTP (docs/PROTOCOL.md "HTTP API"). Read at daemon start.
+listen = ""                # "" = off; "127.0.0.1:7070", "[::1]:7070" or "unix:/run/pelican/api.sock"
+                           # (loopback or unix only: put a TLS-terminating proxy in front)
+tokens_file = "/etc/pelican/api-tokens" # lines "<sha256 hex of token> <uid> [admin]"; 0600, daemon-owned; re-read on SIGHUP
+max_connections = 64      # API connections open at once
 
 [limits]
 # Protocol limits are operator ceilings: a client asks per connection (hello.limits)

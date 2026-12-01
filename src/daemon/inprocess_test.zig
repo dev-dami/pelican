@@ -1633,3 +1633,131 @@ test "c4-top r1: scrape storm at 600 instances: one collection per TTL, ping lat
     // bound (typical max is tens of ms).
     try testing.expect(max_us < 1_000_000);
 }
+
+// ---- p6-api: the HTTP front onto the same dispatch ----
+
+/// One HTTP exchange over the API unix socket: send `req`, read to EOF.
+fn httpExchange(sock: []const u8, req: []const u8) ![]u8 {
+    var c = try Conn.open(sock);
+    defer c.close();
+    c.sendRaw(req);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const r = linux.read(c.fd, &buf, buf.len);
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        try out.appendSlice(testing.allocator, buf[0..r]);
+    }
+    return out.toOwnedSlice(testing.allocator);
+}
+
+fn httpPost(sock: []const u8, tok: ?[]const u8, method: []const u8, body: []const u8) ![]u8 {
+    const req = try std.fmt.allocPrint(testing.allocator, "POST /v1/{s} HTTP/1.1\r\nHost: x\r\n{s}{s}{s}Content-Length: {d}\r\n\r\n{s}", .{
+        method, if (tok != null) "Authorization: Bearer " else "", tok orelse "", if (tok != null) "\r\n" else "", body.len, body,
+    });
+    defer testing.allocator.free(req);
+    return httpExchange(sock, req);
+}
+
+fn contains(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "p6-api: HTTP front: auth, owner ACL, admin token, ndjson exec, bounds" {
+    const gpa = testing.allocator;
+    const sock_path = try std.fmt.allocPrint(gpa, "/tmp/pelican-p6api-ip-{d}.sock", .{linux.getpid()});
+    defer gpa.free(sock_path);
+    const spec: @import("../config/root.zig").listen.ApiListen = .{ .unix = sock_path };
+    const api_fd = try daemon.api.listen(spec);
+    defer daemon.api.cleanup(spec);
+    defer _ = linux.close(api_fd);
+    const toks = try gpa.dupe(daemon.api.Token, &.{
+        .{ .hash = daemon.api.hashOf("tok-a"), .uid = 4242, .gid = 4242, .admin = false },
+        .{ .hash = daemon.api.hashOf("tok-b"), .uid = 4343, .gid = 4343, .admin = false },
+        .{ .hash = daemon.api.hashOf("tok-root"), .uid = 0, .gid = 0, .admin = true },
+    });
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() +% 1 }, .tick_ms = 50, .api_fd = api_fd, .api_tokens = .{ .list = toks }, .api_max_conns = 3 });
+    defer hs.stop();
+    const sock = sock_path;
+
+    // health: no token, version only.
+    const h = try httpExchange(sock, "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n");
+    defer gpa.free(h);
+    try testing.expect(contains(h, "HTTP/1.1 200 OK") and contains(h, "{\"result\":{\"version\":\""));
+    // No / wrong token: 401, nothing runs.
+    for ([_]?[]const u8{ null, "tok-x", "tok-" }) |t| {
+        const r = try httpPost(sock, t, "spawn", "{\"name\":\"nope\"}");
+        defer gpa.free(r);
+        try testing.expect(contains(r, "HTTP/1.1 401") and contains(r, "\"code\":\"unauthorized\""));
+    }
+    try testing.expectEqual(@as(usize, 0), hs.fake.names.items.len);
+    // A spawns; the owner is A's uid.
+    const sp = try httpPost(sock, "tok-a", "spawn", "{\"name\":\"ha1\"}");
+    defer gpa.free(sp);
+    try testing.expect(contains(sp, "HTTP/1.1 200 OK") and contains(sp, "{\"result\":{"));
+    try testing.expectEqual(@as(u32, 4242), hs.fake.owners.items[0]);
+    // B: refused on A's instance (the socket's owner check), list hides it.
+    const be_exec = try httpPost(sock, "tok-b", "exec", "{\"name\":\"ha1\",\"argv\":[\"/bin/true\"]}");
+    defer gpa.free(be_exec);
+    try testing.expect(contains(be_exec, "HTTP/1.1 403") and contains(be_exec, "\"code\":\"permission_denied\""));
+    const bd = try httpPost(sock, "tok-b", "destroy", "{\"name\":\"ha1\"}");
+    defer gpa.free(bd);
+    try testing.expect(contains(bd, "HTTP/1.1 403"));
+    const bl = try httpPost(sock, "tok-b", "list", "");
+    defer gpa.free(bl);
+    try testing.expect(contains(bl, "HTTP/1.1 200") and !contains(bl, "ha1"));
+    const al = try httpPost(sock, "tok-a", "list", "{}");
+    defer gpa.free(al);
+    try testing.expect(contains(al, "ha1"));
+    // B (non-admin) cannot shut the daemon down.
+    const bs = try httpPost(sock, "tok-b", "shutdown", "");
+    defer gpa.free(bs);
+    try testing.expect(contains(bs, "HTTP/1.1 403"));
+    // exec streams ndjson: chunk lines, then the result line.
+    const ex = try httpPost(sock, "tok-a", "exec", "{\"name\":\"ha1\",\"argv\":[\"/bin/sh\",\"-c\",\"echo hi\"]}");
+    defer gpa.free(ex);
+    try testing.expect(contains(ex, "HTTP/1.1 200 OK") and contains(ex, "Content-Type: application/x-ndjson") and !contains(ex, "Content-Length"));
+    try testing.expect(contains(ex, "\r\n\r\n{\"chunk\":{\"stream\":\"stdout\",\"data\":\"aGkK\"}}\n{\"result\":{\"exit_code\":0"));
+    // Unknown method / verb.
+    const um = try httpPost(sock, "tok-a", "frobnicate", "{}");
+    defer gpa.free(um);
+    try testing.expect(contains(um, "HTTP/1.1 404") and contains(um, "unknown_method"));
+    const gm = try httpExchange(sock, "GET /v1/list HTTP/1.1\r\nAuthorization: Bearer tok-a\r\n\r\n");
+    defer gpa.free(gm);
+    try testing.expect(contains(gm, "HTTP/1.1 405"));
+    // Bounds: an oversized body is refused from the head; bad JSON, a
+    // non-object and deep nesting are 400.
+    const big = try httpExchange(sock, "POST /v1/emit HTTP/1.1\r\nAuthorization: Bearer tok-a\r\nContent-Length: 2000000\r\n\r\n");
+    defer gpa.free(big);
+    try testing.expect(contains(big, "HTTP/1.1 413") and contains(big, "too_large"));
+    for ([_][]const u8{ "{\"topic\": ", "[1]", "{\"a\":" ** 40 ++ "1" ++ "}" ** 40 }) |bad| {
+        const r = try httpPost(sock, "tok-a", "emit", bad);
+        defer gpa.free(r);
+        try testing.expect(contains(r, "HTTP/1.1 400"));
+    }
+    // A raw body is a socket form.
+    const rw = try httpPost(sock, "tok-a", "write", "{\"name\":\"ha1\",\"path\":\"f\",\"raw_len\":3}");
+    defer gpa.free(rw);
+    try testing.expect(contains(rw, "HTTP/1.1 400") and contains(rw, "raw bodies"));
+    // Admin token: touches anyone's instance.
+    const ad = try httpPost(sock, "tok-root", "destroy", "{\"name\":\"ha1\"}");
+    defer gpa.free(ad);
+    try testing.expect(contains(ad, "HTTP/1.1 200 OK"));
+    try testing.expectEqual(@as(usize, 0), hs.fake.names.items.len);
+    // Bounded connections (api_max_conns = 3): three half-sent requests
+    // hold the slots, a fourth is refused with 503 and the daemon goes on.
+    var held: [3]Conn = undefined;
+    var opened: usize = 0;
+    defer for (held[0..opened]) |*c| c.close();
+    for (&held) |*c| {
+        c.* = try Conn.open(sock);
+        opened += 1;
+        c.sendRaw("POST /v1/list HTTP/1.1\r\n");
+    }
+    // Let the loop accept all three before the fourth arrives.
+    nap(200);
+    const busy = try httpExchange(sock, "GET /v1/health HTTP/1.1\r\n\r\n");
+    defer gpa.free(busy);
+    try testing.expect(contains(busy, "HTTP/1.1 503") and contains(busy, "\"code\":\"busy\""));
+}

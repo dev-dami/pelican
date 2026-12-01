@@ -66,6 +66,8 @@ pub const restart_keys = [_][]const u8{
     "storage.s3.credentials_file",
     "storage.s3.path_style",
     "storage.s3.part_size",
+    "api.listen",
+    "api.max_connections",
 };
 
 /// Settings an instance takes when it is launched (security) or spawned
