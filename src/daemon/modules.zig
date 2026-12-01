@@ -20,6 +20,7 @@ const actions = @import("../actions/root.zig");
 const governor = @import("../governor/root.zig");
 const isolation = @import("../isolation/root.zig");
 const iso_backend = isolation.backend;
+const ext_isolation = @import("../extensions/isolation.zig");
 const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
@@ -595,6 +596,7 @@ pub const Modules = struct {
             if (m.rung == .full) try m.checkNsOwner();
         }
         if (settings.probe_rung) m.probeLaunch();
+        m.setupIsolationBackend();
         if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
         return m;
     }
@@ -984,6 +986,126 @@ pub const Modules = struct {
         }
     }
 
+    /// p6-iso: `[isolation] backend = "extension:<name>"`: resolve the
+    /// helper and probe its caps (as the instance sandbox ids, under the
+    /// core's strictest filter). Any problem refuses every launch with it.
+    fn setupIsolationBackend(self: *Modules) void {
+        const ename = config.isolationExtension(self.cfg.isolation.backend) orelse return;
+        const pa = self.perm.allocator();
+        self.iso = .{ .kind = .extension };
+        if (linux.geteuid() == 0 and self.sandbox == null) self.sandbox = self.sandboxUser();
+        switch (ext_isolation.resolve(pa, self.io, self.paths.config_dir, ename)) {
+            .problem => |why| self.iso.probe_error = why,
+            .helper => |h| {
+                const hp = pa.create(iso_backend.ExtHelper) catch return;
+                hp.* = h;
+                self.iso.ext = hp;
+                const drop: ?HostIds = if (linux.geteuid() == 0 and !h.privileged) self.sandbox else null;
+                if (linux.geteuid() == 0 and !h.privileged and drop == null) {
+                    self.iso.probe_error = std.fmt.allocPrint(pa, "as root the helper runs as user '{s}' (security.sandbox_user), which does not exist", .{self.sandboxName()}) catch "no sandbox user";
+                } else {
+                    const pr = iso_backend.ext.probe(pa, hp, if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null);
+                    self.iso.probe_error = pr.err;
+                    self.iso.declared = pr.declared;
+                    self.iso.verified = pr.verified;
+                }
+            },
+        }
+        if (self.iso.probe_error.len > 0) {
+            self.degrade(std.fmt.allocPrint(pa, "isolation: backend {s}: {s}; every launch is refused", .{ self.cfg.isolation.backend, self.iso.probe_error }) catch "isolation: backend unavailable") catch {};
+        } else {
+            self.say("isolation: backend {s}: caps {s}", .{ self.iso.name(), ext_isolation.describeCaps(pa, self.iso.declared, self.iso.verified) });
+        }
+    }
+
+    /// p6-iso: one status line for the isolation backend.
+    pub fn isolationLine(self: *Modules, a: std.mem.Allocator) []const u8 {
+        if (self.iso.kind == .namespaces) {
+            const c = self.iso.probe(self.rung);
+            return std.fmt.allocPrint(a, "isolation backend: namespaces (rung {s}): {s}", .{ if (self.rung) |r| @tagName(r) else "unknown", ext_isolation.describeCaps(a, c, c) }) catch "";
+        }
+        if (self.iso.probe_error.len > 0) return std.fmt.allocPrint(a, "isolation backend: {s}: unavailable: {s}", .{ self.cfg.isolation.backend, self.iso.probe_error }) catch "";
+        return std.fmt.allocPrint(a, "isolation backend: {s}: caps {s}", .{ self.iso.name(), ext_isolation.describeCaps(a, self.iso.declared, self.iso.verified) }) catch "";
+    }
+
+    /// p6-iso: launch through an extension backend. The core decides from
+    /// the caps it verified (never the helper's say-so): which seccomp
+    /// filter the helper and everything it starts run under, and which
+    /// network policies can be honoured at all.
+    fn launchExt(self: *Modules, a: std.mem.Allocator, name: []const u8, cg_fd: ?i32, ls: LaunchSpec, stdin: isolation.Stdio, x: LaunchExtra) !isolation.Child {
+        const label = self.cfg.isolation.backend;
+        self.launch_diag_len = 0;
+        if (self.iso.probe_error.len > 0 or self.iso.ext == null) {
+            self.setLaunchDiag("isolation backend {s} is unavailable: {s}", .{ label, self.iso.probe_error });
+            return error.IsolationBackendUnavailable;
+        }
+        const h = self.iso.ext.?;
+        const caps = self.iso.verified;
+        const fd = cg_fd orelse {
+            self.setLaunchDiag("isolation backend {s} needs the instance cgroup (every process it starts is charged to it and killed with it); this daemon has none", .{label});
+            return error.IsolationNoCgroup;
+        };
+        const pol = net_mod.policyOf(self, name);
+        const pname = if (pol.name.len > 0) pol.name else "default";
+        if (pol.mode == .isolated or x.private_net) {
+            if (!caps.own_netns) {
+                self.setLaunchDiag("instance {s}: network '{s}' (mode isolated: egress proxy, forwards) needs the instance's own network namespace, which isolation backend {s} does not give (verified caps: {s}); use a network with mode = \"deny\"", .{ name, pname, label, ext_isolation.describeCaps(a, self.iso.declared, caps) });
+            } else {
+                self.setLaunchDiag("instance {s}: network '{s}' (mode isolated: egress proxy, forwards) is not wired into extension backends yet; use a network with mode = \"deny\"", .{ name, pname });
+            }
+            return error.NetworkUnsupported;
+        }
+        if (pol.unix_sockets and !(caps.own_netns and caps.own_mountns)) {
+            self.setLaunchDiag("instance {s}: network '{s}': unix_sockets = true needs own mount and net namespaces, which isolation backend {s} does not give", .{ name, pname, label });
+            return error.UnixSocketsUnsupported;
+        }
+        const filter: isolation.seccomp.NetFilter = switch (pol.mode) {
+            .host => if (pol.unix_sockets) .with_unix else .no_unix,
+            // No verified own netns: no socket family at all (host
+            // abstract unix sockets included); socketpair still works.
+            else => if (!caps.own_netns) .no_sockets else if (pol.unix_sockets) .with_unix else .no_unix,
+        };
+        var drop: ?HostIds = null;
+        if (linux.geteuid() == 0 and !h.privileged) {
+            const rec: ?HostIds = if (self.host_ids.get(name)) |hi| (if (hi.uid != 0 and hi.gid != 0) hi else null) else null;
+            const ids = rec orelse self.sandbox orelse {
+                const n = self.sandboxName();
+                self.setLaunchDiag("isolation ({s}): as root the helper runs as user '{s}' (security.sandbox_user), which does not exist; create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}, then restart the daemon", .{ label, n, n });
+                return error.NoSandboxUser;
+            };
+            drop = ids;
+            const wfd = self.ownInstanceDir(name, "workspace", ids.uid, ids.gid) catch |e| {
+                self.setLaunchDiag("isolation ({s}): instance dir {s}/workspace: cannot give it to the sandbox user: {s}", .{ label, name, @errorName(e) });
+                return e;
+            };
+            fsx.closeFd(wfd);
+        }
+        const ws = try std.fs.path.join(a, &.{ self.st.abs_dir, "instances", name, "workspace" });
+        var diag: isolation.Diag = .{};
+        return iso_backend.ext.launch(a, h, .{
+            .instance = name,
+            .argv = ls.argv,
+            .env = ls.env,
+            .workspace = ws,
+            .cwd = try iso_backend.ext.hostCwd(a, ws, ls.cwd),
+            .cgroup_fd = fd,
+            .drop = if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null,
+            .filter = filter,
+            .rlimits = try std.mem.concat(a, isolation.Rlimit, &.{ try fsizeRlimit(a, self.fsizeLimit(name)), x.rlimits }),
+            .expect = caps,
+            .stdin = stdin,
+            .stdout = x.stdout,
+            .stderr = x.stderr,
+            .diag = &diag,
+        }) catch |e| {
+            if (diag.len > 0) {
+                self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
+                self.setLaunchDiag("{s}", .{diag.message()});
+            }
+            return e;
+        };
+    }
+
     /// "" = the probe program ran and exited 0; else why not (arena `a`).
     fn probeLaunchRun(self: *Modules, a: std.mem.Allocator, rung: platform.Rung) ![]const u8 {
         if (linux.geteuid() == 0 and rung == .full and self.pool_err.len > 0) return self.pool_err;
@@ -1037,7 +1159,9 @@ pub const Modules = struct {
             spec.ro_paths = &.{ "/usr", "/bin", "/lib", "/lib64" };
             chownPath(ws, sb.uid, sb.gid);
         }
-        const child = self.iso.launch(a, spec) catch |e| {
+        // The rung probe is the namespaces backend's, whatever [isolation] says.
+        const ns_backend: iso_backend.Backend = .{};
+        const child = ns_backend.launch(a, spec) catch |e| {
             // Every setup step passed; the empty layer has nothing to run.
             if (rung == .full and std.mem.endsWith(u8, diag.message(), ": exec true: NOENT")) return "";
             return if (diag.len > 0) try a.dupe(u8, diag.message()) else @errorName(e);
@@ -2744,6 +2868,7 @@ pub const Modules = struct {
     }
 
     pub fn launchWith(self: *Modules, a: std.mem.Allocator, name: []const u8, image_in: []const u8, cg_fd: ?i32, ls: LaunchSpec, stdin: isolation.Stdio, x: LaunchExtra) !isolation.Child {
+        if (self.iso.kind == .extension) return self.launchExt(a, name, cg_fd, ls, stdin, x);
         const rung = self.rung orelse return error.RungUnknown;
         if (rung == .limits_only and !self.allowHostExec()) return error.HostExecOff;
         const dir = try std.fs.path.join(a, &.{ self.st.abs_dir, "instances", name });
@@ -3602,6 +3727,10 @@ pub const Modules = struct {
             pol.created_ms = loop_mod.wallMs();
             lpol = pol;
         }
+        // p6-iso: agent sessions bind their CLI and home into a namespaces
+        // sandbox; an extension backend runs workloads on its own terms.
+        if (spec.agent != null and self.iso.kind == .extension)
+            return be.fail(R, protocol.code.unsupported, std.fmt.allocPrint(a, "agent sessions need [isolation] backend = \"namespaces\"; this daemon uses {s} (spawn a program instance instead)", .{self.cfg.isolation.backend}) catch "agent sessions need the namespaces isolation backend");
         if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0) orelse @import("harness.zig").checkAgent(self, a, ag.kind)) |why| return be.fail(R, protocol.code.bad_params, why);
         // Agent instance: kind, model, tools and the d5-mcp config (MCP
         // servers, hooks, settings) are recorded at birth in agent.json.
@@ -3634,7 +3763,7 @@ pub const Modules = struct {
         if (spec.image.len > 0) {
             ref = images.acquireRef(a, self.io, self.paths.data_dir, spec.image) catch
                 return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "image '{s}' not found; `pelican image ls` lists built images", .{spec.image}) catch "image not found");
-        } else if ((spec.argv.len > 0 or spec.agent != null) and self.rung == .full) {
+        } else if ((spec.argv.len > 0 or spec.agent != null) and self.rung == .full and self.iso.kind == .namespaces) {
             const img = if (spec.agent != null) images.defaultAgentImage(a, self.io, self.paths.data_dir) orelse "" else self.imageFor(a, "");
             if (img.len == 0) return be.fail(R, protocol.code.not_found, if (spec.agent != null)
                 "no agent image built; run `pelican image create agent` first (or pass --image)"
@@ -4423,6 +4552,7 @@ pub const Modules = struct {
         if (self.reduced_note.len > 0) det.append(a, pr(a, "rung warning: {s}", .{self.reduced_note}) catch "") catch {};
         det.append(a, self.networkLine(a)) catch {};
         if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
+        det.append(a, self.isolationLine(a)) catch {};
         if (self.tree) |t| det.append(a, pr(a, "cgroup: {s} ({s})", .{ t.base.path, @tagName(t.mode) }) catch "") catch {};
         det.append(a, pr(a, "storage: {s}{s}{s}; instances use {f} of {f} (host.storage), {f} each (instance.storage_max)", .{
             if (self.stor.mode == .hard) "hard (project quota)" else "soft (daemon scan, freeze on overrun",
@@ -5673,6 +5803,7 @@ pub fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: a
         o.fail.message = a.dupe(u8, detail) catch detail;
         if (e == error.NoSandboxUser) o.fail.code = protocol.code.unsupported;
         if (e == error.UidRangeFull) o.fail.code = protocol.code.limit_reached;
+        if (e == error.NetworkUnsupported or e == error.IsolationBackendUnavailable or e == error.IsolationNoCgroup) o.fail.code = protocol.code.unsupported;
         return o;
     }
     return switch (e) {

@@ -1917,6 +1917,10 @@ Landlock and seccomp still apply).
 Instance processes in `full` and `light` start with umask `022`, whatever
 the daemon's own umask (the unit sets `UMask=0027`).
 
+### Isolation backend (`[isolation]`)
+
+The rungs above are the built-in `namespaces` backend, the default. `[isolation] backend = "extension:<name>"` hands process startup to a portable extension instead (for example a microVM or gVisor wrapper). The daemon runs that extension's command as a helper for every instance process. The helper is born inside the instance cgroup and runs under the core's seccomp filter, dropped to the sandbox user. The core trusts only the namespaces it can verify, so with a backend that has no network namespace of its own, `deny` is enforced by seccomp (no sockets at all), and an `isolated` network (egress proxy, forwards) or `unix_sockets` is refused. Agent sessions need the namespaces backend. The setting is read at daemon start. `pelican status` and `pelican doctor` show the backend and its verified caps. The protocol is in [EXTENSIONS.md](EXTENSIONS.md#capability-isolation-isolationbackend).
+
 ### Rootless on Ubuntu
 
 Ubuntu 23.10 and later set `kernel.apparmor_restrict_unprivileged_userns=1`.

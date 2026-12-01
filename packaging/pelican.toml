@@ -150,6 +150,10 @@ token_file = ""            # absolute path, 0600 file with a bearer token; "" = 
 per_instance = false       # instance/owner series; over HTTP only with token_file
 host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
 
+[isolation]
+# How instance processes are isolated. Read at daemon start; `pelican doctor` shows the backend and its caps.
+backend = "namespaces"     # namespaces (built-in rungs) | "extension:<name>" (docs/EXTENSIONS.md, capability isolation)
+
 [limits]
 # Protocol limits are operator ceilings: a client asks per connection (hello.limits)
 # and gets min(asked, ceiling). The defaults are the v0.2 values.

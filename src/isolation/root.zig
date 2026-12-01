@@ -508,4 +508,6 @@ test {
     std.testing.refAllDecls(@This());
     _ = impl;
     _ = @import("submounts.zig");
+    _ = @import("backend.zig");
+    _ = @import("extbackend.zig");
 }

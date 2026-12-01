@@ -379,6 +379,21 @@ pub const Governor = struct {
 };
 
 /// `[metrics]` (card c4-top): the optional Prometheus text endpoint.
+/// `[isolation]` (card p6-iso, ADR 0002 §9): which IsolationBackend starts
+/// every instance process. Read at daemon start.
+pub const Isolation = struct {
+    /// "namespaces" (the v0.2 rungs) or "extension:<name>" (a portable
+    /// extension in [extensions.<name>] with the capability "isolation").
+    backend: []const u8 = "namespaces",
+};
+
+/// The `[extensions.<name>]` an `[isolation] backend` names, or null for
+/// "namespaces" (or anything else, which validation refuses).
+pub fn isolationExtension(backend: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, backend, "extension:")) return null;
+    return backend["extension:".len..];
+}
+
 pub const Metrics = struct {
     /// "host:port" (numeric); "" = off. Loopback unless explicitly set
     /// otherwise (`pelican doctor` warns). Read at daemon start.
@@ -504,6 +519,7 @@ pub const Config = struct {
     governor: Governor = .{},
     limits: Limits = .{},
     metrics: Metrics = .{},
+    isolation: Isolation = .{},
     actions: []const Action = &.{},
     /// `[agents.<name>]` tables (dx-harness), in file order.
     agent_adapters: []const AgentAdapter = &.{},
@@ -1659,6 +1675,14 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     }
     if (try adapterProblem(arena, c)) |p| return p;
     if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
+    if (!std.mem.eql(u8, c.isolation.backend, "namespaces")) {
+        const n = isolationExtension(c.isolation.backend) orelse "";
+        var good = n.len > 0 and n.len <= 64;
+        for (n) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) {
+            good = false;
+        };
+        if (!good) return P.mk(arena, "isolation.backend", "isolation.backend must be \"namespaces\" or \"extension:<name>\" (an [extensions.<name>] whose hello lists the capability \"isolation\"), got \"{s}\"", .{c.isolation.backend});
+    }
     if (c.metrics.listen.len > 0 and listen.parse(c.metrics.listen) == null)
         return P.mk(arena, "metrics.listen", "metrics.listen must be \"\" (off) or a numeric host:port such as \"127.0.0.1:9464\" or \"[::1]:9464\", got \"{s}\"", .{c.metrics.listen});
     if (c.metrics.token_file.len > 0 and c.metrics.token_file[0] != '/')
@@ -2084,6 +2108,8 @@ pub const Changes = struct {
     /// Live: read per request (server.zig).
     limits: bool = false,
     metrics: bool = false,
+    /// p6-iso: restart-only.
+    isolation: bool = false,
     actions: bool = false,
     agent_adapters: bool = false,
     agent_mcp: bool = false,
@@ -2305,6 +2331,10 @@ pub const default_template =
     \\token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
     \\per_instance = false       # instance/owner series; over HTTP only with token_file
     \\host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
+    \\
+    \\[isolation]
+    \\# How instance processes are isolated. Read at daemon start; `pelican doctor` shows the backend and its caps.
+    \\backend = "namespaces"     # namespaces (built-in rungs) | "extension:<name>" (docs/EXTENSIONS.md, capability isolation)
     \\
     \\[limits]
     \\# Protocol limits are operator ceilings: a client asks per connection (hello.limits)

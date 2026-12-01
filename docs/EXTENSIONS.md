@@ -144,6 +144,59 @@ Rules:
 - `required = true` makes `on_spawn` fail closed for that extension. Its hello must list `on_spawn` in `hooks`, or the handshake fails and the extension is restarted with backoff; spawns are denied until a hello registers it. Also, if it is not ready (starting, in backoff, disabled after a failure), its queue is full, or it times out or crashes during the hook, the spawn is denied with a reason naming it. Other hooks stay fail-open. Declarative denials (`deny_spawn`) always stand; no extension can turn a deny into an allow.
 - One request per extension is outstanding at a time. Replies with a stale `id` are ignored, and so is a reply read after that extension's own deadline, checked when it is received.
 
+## Capability `isolation` (IsolationBackend)
+
+An extension can be the daemon's isolation backend (ADR 0002 §9). The operator selects it in `pelican.toml` (read at daemon start):
+
+```toml
+[isolation]
+backend = "extension:setsid"     # default "namespaces": the built-in rungs
+
+[extensions.setsid]              # here or in extensions.d
+command = ["/usr/local/lib/pelican/iso-setsid"]
+timeout = "3s"                   # bounds the probe hello and each launch reply
+privileged = false               # root daemon: true keeps root for the helper (pelican.toml only)
+```
+
+The daemon runs the extension's `command` as a **helper**, once per process (the instance's program, each `exec`), and once at startup as a **probe**:
+
+- The helper is born in the target cgroup with clone3 `CLONE_INTO_CGROUP`: the instance's group, or an exec's leaf below it. It and everything it starts is charged to the instance and dies with its `cgroup.kill` (destroy, stop, a refused launch). Without an instance cgroup, launches are refused.
+- Its stdin, stdout and stderr are the process's. fd 3 is the control socket. Every other fd is closed.
+- argv is the extension command followed by the workload argv. env is the workload env plus `PELICAN_ISOLATION_OP` (`probe`, `launch` or `join`), `PELICAN_EXT_NAME`, `PELICAN_PROTOCOL=1` and the extension's `env`. The cwd is the instance workspace.
+- A root daemon drops it to the instance's sandbox ids (`security.sandbox_user` or the uid range), with no groups, unless the extension is `privileged`. It always gets `no_new_privs`, `RLIMIT_CORE=0`, the instance's rlimits, and a seccomp filter the core picks (below). The filter also denies `mount`, `ptrace`, `bpf` and the rest of the sandbox denylist, so a helper can create namespaces with `unshare` but cannot mount.
+
+Probe (fd 3, at daemon start, no cgroup, own session, the strictest filter):
+
+```json
+{"pelican":1,"type":"hello","daemon":"pelican","op":"probe"}
+{"pelican":1,"type":"hello","name":"setsid","version":"0.1.0","capabilities":["isolation"],"isolation":{"own_userns":false,"own_pidns":false,"own_mountns":false,"own_netns":false}}
+{"pelican":1,"type":"shutdown"}
+```
+
+The hello must list `"isolation"` in `capabilities` and carry the `isolation` caps object. While the probe process waits for `shutdown`, the daemon compares its namespace inodes (`/proc/<pid>/ns/{user,pid,pid_for_children,mnt,net}`) with its own. A claim counts only if the inode really differs. The core never acts on a claim alone. A failed probe leaves the backend unavailable: every launch is refused, and `status` and `doctor` say why.
+
+Launch and join (fd 3):
+
+```json
+{"pelican":1,"type":"isolation","op":"launch","instance":"a1","workspace":"/var/lib/pelican/instances/a1/workspace","cwd":"...","argv":["sh","-c","..."],"env":["PATH=..."],"caps":{"own_netns":false,...}}
+{"pelican":1,"type":"isolation_result","ok":true}
+{"pelican":1,"type":"go"}
+```
+
+After `ok`, the daemon checks that the helper is in the cgroup it was given (`cgroup.procs`) and that it has every namespace the verified caps promise. Then it sends `go` and closes fd 3. Only then may the helper run the workload. The helper's exit status is the process's exit status, so it should `exec` the workload or wait for it. `{"ok":false,"error":"..."}`, a missing reply within `timeout`, or a failed check refuses the launch with that reason, and the target cgroup is killed.
+
+What the core decides from the **verified** caps:
+
+| Instance network | Verified own net ns | Result |
+| --- | --- | --- |
+| mode `deny` | no | seccomp: no socket family at all (socketpair only) |
+| mode `deny` | yes | seccomp: inet/inet6/netlink only (`with_unix` with `unix_sockets`) |
+| mode `isolated` (egress proxy, forwards) | no | refused: "needs the instance's own network namespace" |
+| mode `isolated` | yes | refused in v0.6: proxy and forward wiring into an extension's netns is not built yet |
+| `unix_sockets = true` | needs own mount and net ns | refused otherwise |
+
+Agent sessions (`--agent`) need the namespaces backend and are refused with an extension backend. `pelican status` and `pelican doctor` show the backend and its caps, marking a claim the core could not confirm as `claimed, unverified: not used`. The example helper `tests/e2e/p6_iso_setsid.sh` (plain `setsid` in the given cgroup, no caps) is exercised by `tests/e2e/t_p6_iso.sh`.
+
 ## Webhook security
 
 `github-webhook` checks `X-Hub-Signature-256: sha256=<HMAC-SHA256(secret, body)>` on every request and answers 401, emitting nothing, when the header is missing, is not `sha256=` plus 64 hex digits, or does not match. The comparison XORs every digit pair into one accumulator and decides once at the end, so its time does not depend on where the digests differ. Set the same secret on GitHub and give it to the extension in a file:
