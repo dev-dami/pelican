@@ -315,7 +315,13 @@ budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
 online CPUs; memory is `host.memory` minus the daemon, and each turn's
 estimate must also fit under the high watermark and in the pelican cgroup's
 real headroom (`memory.max - memory.current`, its parents included), the
-first turn too. Only successful turns teach it, and one odd turn moves the
+first turn too. Each turn's reservation (its kind's estimate when it is
+admitted, at least `instance.memory_min`, at most the instance's memory_max)
+is fixed for the turn and is also the governor's memory floor for its
+instance, so a running turn is never squeezed below it; a turn waits while
+the floors in use (every resident's minimum, live turns' reservations) plus
+its own would exceed the governor's pool (minus `parent_reserve` in strict
+mode). Only successful turns teach it, and one odd turn moves the
 estimates by at most 1.41x. All keys apply live
 (`pelican config set governor.max_live_turns=8`). `pelican status` shows
 `turns: live L/K`, the queue, the learned numbers and the PSI gate.

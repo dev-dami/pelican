@@ -1543,6 +1543,40 @@ pub const Modules = struct {
 
     // ---- governor ----
 
+    /// The governor's guaranteed memory for an instance: instance.memory_min,
+    /// raised while a turn runs to the reservation that turn was admitted
+    /// with (stored on it, never repriced by later learning). Admission
+    /// checks that the floors fit the governor's pool (`floorsInUse`,
+    /// `floorPool`); without the floor the elastic split could hand a
+    /// claude turn (~115 MiB) a fair share like 67 MiB as memory.high, and
+    /// with no swap it stalls in reclaim for tens of seconds (a2-e2e).
+    fn turnFloor(self: *Modules, id: []const u8) u64 {
+        const base_min = self.cfg.instance.memory_min;
+        const lv = self.adm.live.get(id) orelse return base_min;
+        return @max(base_min, lv.reserve);
+    }
+
+    /// The governor's pool for minimums: the pool, less parent_reserve in
+    /// strict mode (what planImpl splits).
+    pub fn floorPool(self: *Modules) u64 {
+        const s = self.govSettings();
+        const pool = self.budget().pool();
+        return if (s.hard_limit_mode == .strict) pool -| s.parent_reserve else pool;
+    }
+
+    /// Sum of the memory_min the governor would guarantee now (every
+    /// resident, live turns at their stored reservation). Exactly what the
+    /// next plan's snapshot holds; on error the check fails closed.
+    pub fn floorsInUse(self: *Modules, a: std.mem.Allocator) u64 {
+        const snap = self.snapshot(a, null) catch return std.math.maxInt(u64);
+        var sum: u64 = 0;
+        for (snap.instances) |i| {
+            if (i.state == .evicted) continue;
+            sum +|= i.memory_min;
+        }
+        return sum;
+    }
+
     fn snapshot(self: *Modules, a: std.mem.Allocator, extra: ?governor.Request) !governor.Snapshot {
         const ids = try self.st.reg.list(a);
         var insts: std.ArrayList(governor.Instance) = .empty;
@@ -1564,7 +1598,7 @@ pub const Modules = struct {
             var gi: governor.Instance = .{
                 .id = id,
                 .state = if (in_turn) .running else st,
-                .memory_min = @min(self.cfg.instance.memory_min, meta.memory_max),
+                .memory_min = @min(self.turnFloor(id), meta.memory_max),
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
                 .cpu_weight = meta.cpu_weight,
@@ -5169,6 +5203,144 @@ test "i2: a stop that cannot be verified keeps the process tracked and charged" 
     try std.testing.expect(b.lifecycle(a, "s", .hibernate) == .ok);
     try std.testing.expect(!m.procs.contains("s"));
     try std.testing.expect(linux.errno(linux.kill(child.pid, @enumFromInt(0))) == .SRCH);
+}
+
+test "a2-e2e: turn floors are fixed at admission, fit the strict pool with residents, and are released by every end" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // 1200 MiB, strict: the governor's pool for minimums is 1200 - 256 = 944 MiB.
+    const toml =
+        \\[host]
+        \\memory = "1200MiB"
+        \\[runtime]
+        \\max_active_instances = 16
+        \\[instance]
+        \\memory_min = "64MiB"
+        \\memory_default = "256MiB"
+        \\memory_max = "256MiB"
+        \\[scheduler]
+        \\hard_limit_mode = "strict"
+        \\[governor]
+        \\max_live_turns = 50
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const MiB: u64 = 1 << 20;
+    try std.testing.expectEqual(944 * MiB, m.floorPool());
+
+    // A resident (a running non-agent instance) with its 64 MiB minimum.
+    try std.testing.expect(b.spawn(a, .{ .name = "res" }) == .ok);
+    _ = try m.st.resumeInstance(a, "res");
+    const pa = try m.gpa.create(std.heap.ArenaAllocator);
+    pa.* = .init(m.gpa);
+    const child = try isolation.launch(pa.allocator(), .{ .rung = .limits_only, .argv = &.{ "/bin/sleep", "30" }, .cwd = "/", .stdout = .devnull, .stderr = .devnull, .stdin = .devnull });
+    try m.procs.put(m.gpa, try (try m.instAlloc("res")).dupe(u8, "res"), .{ .child = child, .arena = pa });
+    defer _ = b.lifecycle(a, "res", .hibernate);
+    try std.testing.expectEqual(64 * MiB, m.floorsInUse(a));
+
+    // Agent instances, claude and codex alternating. Reservations from the
+    // priors, at least memory_min: claude 128 MiB, codex 64 MiB (40 raised).
+    const names = [_][]const u8{ "c0", "x0", "c1", "x1", "c2", "x2", "c3", "x3", "c4", "x4", "x5" };
+    for (names) |n| {
+        try std.testing.expect(b.spawn(a, .{ .name = n }) == .ok);
+        try turn_mod.writeMeta(m, a, n, .{ .kind = if (n[0] == 'c') "claude" else "codex" });
+    }
+    defer m.turns.map.clearAndFree(m.gpa);
+    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
+    var token: usize = 100;
+    const Start = struct {
+        fn go(mm: *Modules, aa: std.mem.Allocator, n: []const u8, tok: usize, f: *turn_mod.Turn) !bool {
+            const sl = admission.slots(mm, aa, n);
+            if (!sl.open) return false;
+            const claude = n[0] == 'c';
+            try mm.turns.map.put(mm.gpa, n, f);
+            admission.started(mm, n, if (claude) .claude else .codex, -1, tok, admission.reservation(mm, n, if (claude) .claude else .codex));
+            return true;
+        }
+    };
+    // 64 + 4 x (128 + 64) = 832 MiB: c0..x3 fit; c4 (128) would make 960.
+    for (names[0..8]) |n| {
+        token += 1;
+        try std.testing.expect(try Start.go(m, a, n, token, fake));
+    }
+    try std.testing.expectEqual(832 * MiB, m.floorsInUse(a));
+    const refused = admission.slots(m, a, "c4");
+    try std.testing.expect(!refused.open);
+    try std.testing.expect(std.mem.indexOf(u8, refused.why, "floors") != null);
+    try std.testing.expect(refused.kind_bound); // a smaller head may still fit
+    // Near the boundary: a codex (64 MiB) makes 896 MiB and fits ...
+    token += 1;
+    try std.testing.expect(try Start.go(m, a, "x4", token, fake));
+    try std.testing.expectEqual(896 * MiB, m.floorsInUse(a));
+    // ... and one more (960 > 944) does not.
+    try std.testing.expect(!admission.slots(m, a, "x5").open);
+
+    // The plan never squeezes the resident below its minimum.
+    const plan = try m.gov.plan(a, try m.snapshot(a, null));
+    for (plan.limits) |l| if (std.mem.eql(u8, l.id, "res")) try std.testing.expect(l.high >= 64 * MiB);
+    for (plan.evict) |e| try std.testing.expect(!std.mem.eql(u8, e.id, "res"));
+
+    // The learner moves mid-turn: running turns keep their floors and their
+    // outstanding growth (no admission decision reprices them).
+    const out0 = admission.inputs(m).outstanding;
+    for (0..20) |_| m.adm.learner.observe(admission.config(m), .{ .kind = .claude, .cpu_usec = 2_000_000, .peak = 250 * MiB, .wall_ms = 9000, .stall_ms = 0 });
+    try std.testing.expect(m.adm.learner.mLive(admission.config(m), .claude) > 200 * MiB);
+    try std.testing.expectEqual(896 * MiB, m.floorsInUse(a));
+    try std.testing.expectEqual(out0, admission.inputs(m).outstanding);
+    try std.testing.expectEqual(128 * MiB, findInstance(try m.snapshot(a, null), "c0").?.memory_min);
+
+    // A stale end token releases nothing; the right one releases floor and
+    // reservation together (failed and timed-out turns end with learn=false;
+    // a storage stop goes through the same call in turn.stopFor).
+    const tok_c0 = m.adm.live.get("c0").?.token;
+    admission.finished(m, "c0", tok_c0 + 999, -1, false);
+    try std.testing.expectEqual(896 * MiB, m.floorsInUse(a));
+    _ = m.turns.map.remove("c0");
+    admission.finished(m, "c0", tok_c0, -1, false);
+    try std.testing.expectEqual(768 * MiB, m.floorsInUse(a));
+    try std.testing.expect(m.adm.live.get("c0") == null);
+    // A replacement turn on c0 (new token, admitted at the new estimate,
+    // capped at memory_max 256 MiB) is not released by the old token.
+    token += 1;
+    const res_c0 = admission.reservation(m, "c0", .claude);
+    try std.testing.expect(res_c0 > 200 * MiB and res_c0 <= 256 * MiB);
+    try m.turns.map.put(m.gpa, "c0", fake);
+    admission.started(m, "c0", .claude, -1, token, res_c0);
+    admission.finished(m, "c0", tok_c0, -1, false);
+    try std.testing.expectEqual(768 * MiB + res_c0, m.floorsInUse(a));
+    // Every end releases: all turns finish, only the resident's minimum stays.
+    const End = struct { n: []const u8, t: usize };
+    var ends: std.ArrayList(End) = .empty;
+    var it = m.adm.live.iterator();
+    while (it.next()) |kv| try ends.append(a, .{ .n = try a.dupe(u8, kv.key_ptr.*), .t = kv.value_ptr.token });
+    for (ends.items, 0..) |e, i| {
+        _ = m.turns.map.remove(e.n);
+        admission.finished(m, e.n, e.t, -1, i % 2 == 0);
+    }
+    try std.testing.expectEqual(64 * MiB, m.floorsInUse(a));
+    try std.testing.expectEqual(@as(u64, 0), admission.inputs(m).outstanding);
+}
+
+test "a2-e2e: an agent-only instance's memory.high is reset to max when its turn's floor is released" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const root = std.fs.path.dirname(m.paths.data_dir).?;
+    try std.testing.expect(b.spawn(a, .{ .name = "ag" }) == .ok);
+    try m.trackGroup("ag", try fakeGroup(a, root, "cg-ag", 0)); // memory.high 100000000
+    admission.started(m, "ag", .claude, -1, 7, 128 << 20);
+    admission.finished(m, "ag", 8, -1, false); // stale token: nothing changes
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("100000000", std.mem.trim(u8, try cgroup.fs.read(m.groupFor("ag").?.fd, "memory.high", &buf), " \n"));
+    admission.finished(m, "ag", 7, -1, false);
+    // (A real cgroup file is replaced whole; the fake regular file keeps old bytes past "max".)
+    try std.testing.expect(std.mem.startsWith(u8, try cgroup.fs.read(m.groupFor("ag").?.fd, "memory.high", &buf), "max"));
 }
 
 test "a2-install: a full uid pool refuses a spawn with a message naming the range" {
