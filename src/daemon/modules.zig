@@ -24,6 +24,8 @@ const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
 const fsx = @import("fsx.zig");
 const turn_mod = @import("turn.zig");
+const proc_mod = @import("proc.zig");
+const session_mod = @import("session.zig");
 const admission = @import("admission.zig");
 const storage = @import("storage.zig");
 const uidpool = @import("uidpool.zig");
@@ -128,6 +130,9 @@ const Proc = struct {
     launch_h: reload_mod.LaunchHashes = @splat(0),
     /// network = "allow" (full and light): the egress proxy in its netns.
     egress: ?*egress.Proxy = null,
+    /// dx-env: the namespace anchor (`pelican-init`) of an instance without
+    /// a program; it exits once nothing else runs (anchorSweep), silently.
+    anchor: bool = false,
 
     /// Stop the proxy (joins its threads, closes its fds) and free the
     /// launch arena. The Child is released by the caller.
@@ -173,6 +178,11 @@ pub const reserved_prefixes = [_][]const u8{ "pelican.", "instance.", "host.stor
 pub const Modules = struct {
     /// Agent turns running now, one per instance (turn.zig).
     turns: turn_mod.Registry = .{},
+    /// Named processes of each instance (proc.zig, dx-env).
+    env_procs: proc_mod.Table = .{},
+    /// The daemon's own executable (multi-call `pelican __anchor` is the
+    /// namespace anchor); "" = unknown.
+    self_exe: []const u8 = "",
     /// Turn admission measurements and learning (admission.zig, a2-admit).
     adm: admission.State = .{},
     gpa: std.mem.Allocator,
@@ -226,7 +236,10 @@ pub const Modules = struct {
     /// Instances re-adopted after a daemon restart: their cgroup and
     /// processes live on, but there is no launch handle (no exec).
     adopted: std.StringHashMapUnmanaged(?*egress.Proxy) = .empty,
-    /// Next `exec-<seq>` child cgroup (jf2-root2); starts at the wall clock
+    /// dx-env: when each anchor was first seen idle (0 = busy). Keys in
+    /// instAlloc.
+    anchor_idle_since: std.StringHashMapUnmanaged(i64) = .empty,
+    /// Next `x-<seq>` exec leaf (jf2-root2); starts at the wall clock
     /// so a restarted daemon does not meet its predecessor's names.
     exec_seq: u64 = 0,
     /// Re-adopted instances: the launch policy they were launched with (their
@@ -364,6 +377,7 @@ pub const Modules = struct {
             m.degraded.deinit(gpa);
         }
         const pa = m.perm.allocator();
+        m.self_exe = selfExe(pa);
         // 1. config, through the trusted chain (as root a symlinked or
         // group-writable pelican.toml is refused).
         var cfg_why: []const u8 = "";
@@ -528,7 +542,9 @@ pub const Modules = struct {
         }
         self.adopt_h.deinit(self.gpa);
         turn_mod.deinitRegistry(self);
+        self.env_procs.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
+        self.anchor_idle_since.deinit(self.gpa);
         self.agent_orphans.deinit(self.gpa);
         turn_mod.deinitPending(self);
         self.last_oom.deinit(self.gpa);
@@ -1414,6 +1430,7 @@ pub const Modules = struct {
         self.adopted.deinit(self.gpa);
         self.adopt_h.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
+        self.anchor_idle_since.deinit(self.gpa);
         self.agent_orphans.deinit(self.gpa);
         turn_mod.deinitPending(self);
         self.last_oom.deinit(self.gpa);
@@ -1561,6 +1578,7 @@ pub const Modules = struct {
         _ = self.limit_fails.remove(name);
         _ = self.dropAdopted(name);
         _ = self.hib_after.remove(name);
+        _ = self.anchor_idle_since.remove(name);
         _ = self.last_oom.remove(name);
         _ = self.activity.remove(name);
         _ = self.warnings.remove(name);
@@ -2556,6 +2574,208 @@ pub const Modules = struct {
         isolation.release(child);
     }
 
+
+    // ---- environment (dx-env) ----
+
+    /// The process every later process of `name` joins (setns through its
+    /// pidfd): the running program, else the namespace anchor, started on
+    /// demand. Errors name why (not running, hibernated, launch failure).
+    pub fn ensureHolder(self: *Modules, a: std.mem.Allocator, name: []const u8) !isolation.Child {
+        if (self.procs.get(name)) |p| return p.child;
+        if (self.adopted.contains(name)) {
+            self.setLaunchDiag("instance '{s}' was re-adopted after a daemon restart: its processes run on, but new ones need a fresh launch; hibernate and resume it", .{name});
+            return error.Readopted;
+        }
+        if (self.hasProgram(name)) {
+            self.setLaunchDiag("instance '{s}' has a program that is not running; resume it first", .{name});
+            return error.NotRunning;
+        }
+        try self.startAnchor(a, name);
+        const p = self.procs.get(name) orelse return error.NotRunning;
+        return p.child;
+    }
+
+    /// The holder's pid and whether it is the anchor (proc.list).
+    pub fn holderInfo(self: *Modules, name: []const u8) ?struct { pid: i32, anchor: bool } {
+        const p = self.procs.get(name) orelse return null;
+        return .{ .pid = p.child.pid, .anchor = p.anchor };
+    }
+
+    /// The env every process joining `name`'s holder gets.
+    pub fn holderEnv(self: *Modules, a: std.mem.Allocator, name: []const u8) []const []const u8 {
+        const p = self.procs.getPtr(name) orelse return &exec_env_base;
+        return execEnv(a, p);
+    }
+
+    pub fn fsizeRlimitFor(self: *Modules, a: std.mem.Allocator, name: []const u8) ?[]const isolation.Rlimit {
+        return fsizeRlimit(a, self.fsizeLimit(name)) catch null;
+    }
+
+    pub fn touch(self: *Modules, name: []const u8) void {
+        const meta = self.st.get(name) catch return;
+        meta.last_active_ms = loop_mod.wallMs();
+    }
+
+    /// Why a new process cannot start in `name` now (null = it may).
+    pub fn envRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8, what: []const u8) ?protocol.ErrorBody {
+        if (self.brokenRefusal(a, name)) |e| return e;
+        const meta = self.st.get(name) catch |e| return be.lookupError(void, a, name, e).fail;
+        if (self.storageRefusal(a, name, what)) |msg| return .{ .code = protocol.code.limit_reached, .message = msg };
+        if (meta.state == .evicted) return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated" };
+        if (self.rung == null) return .{ .code = protocol.code.unsupported, .message = "isolation rung unknown; see pelican doctor" };
+        if (self.rung.? == .limits_only) return .{ .code = protocol.code.unsupported, .message = "named processes need a namespace anchor, which the limits_only rung has not; see pelican doctor" };
+        // A turn that runs on its own (no anchor) is the instance's only
+        // namespace: a process joining it would die with the turn.
+        if (self.turns.map.contains(name) and !self.procs.contains(name))
+            return .{ .code = protocol.code.busy, .message = std.fmt.allocPrint(a, "a turn is running on '{s}' in its own sandbox; start processes before or after it", .{name}) catch "turn running; retry after it" };
+        return null;
+    }
+
+    /// Start the namespace anchor of `name` (an instance without a running
+    /// program): `pelican __anchor` as pid 1 of the instance's namespaces,
+    /// in the cgroup leaf `init`, with the agent binaries and home bound in
+    /// (turns join it), and the egress proxy / loopback a launch gets.
+    fn startAnchor(self: *Modules, a: std.mem.Allocator, name: []const u8) !void {
+        self.launch_diag_len = 0;
+        if (self.storageRefusal(a, name, "launch")) |msg| {
+            self.setLaunchDiag("{s}", .{msg});
+            return error.StorageExceeded;
+        }
+        if (self.self_exe.len == 0) {
+            self.setLaunchDiag("the daemon cannot find its own executable (/proc/self/exe) for the namespace anchor", .{});
+            return error.NoAnchorBinary;
+        }
+        const meta = try self.st.get(name);
+        const g = try self.ensureGroup(name);
+        if (g == null and self.rung == .limits_only) return error.NoContainment;
+        var leaf_fd: i32 = -1;
+        defer fsx.closeFd(leaf_fd);
+        if (g) |grp| {
+            try cgroup.setLimits(self.io, grp.*, self.withInstanceCaps(grp.*, .{ .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight }));
+            leaf_fd = cgroup.openLeaf(grp.fd, cgroup.anchor_leaf) catch |e| blk: {
+                if (e != error.Busy) return e;
+                // A stale anchor of an earlier generation: kill and reuse.
+                const fd = try cgroup.fs.openDir(grp.fd, cgroup.anchor_leaf);
+                cgroup.killGroupFd(fd) catch {};
+                break :blk fd;
+            };
+        }
+        const rung = self.rung orelse return error.RungUnknown;
+        var extra: LaunchExtra = .{};
+        var ab = turn_mod.anchorExtra(self, a, name, &extra) catch |e| {
+            if (self.launch_diag_len == 0) self.setLaunchDiag("namespace anchor: agent binds: {s}", .{@errorName(e)});
+            return e;
+        };
+        defer ab.deinit();
+        var exe_bind: []images.OpenBind = &.{};
+        defer images.closeBinds(exe_bind);
+        var argv0: []const u8 = self.self_exe;
+        if (rung == .full) {
+            var failed: []const u8 = "";
+            exe_bind = images.store.openBinds(a, &.{.{ .src = self.self_exe, .dst = "/" ++ anchor_path }}, &failed) catch |e| {
+                self.setLaunchDiag("namespace anchor: cannot bind {s} read-only into the instance ({s}); every directory on its path must be root-owned and not group/other-writable", .{ self.self_exe, @errorName(e) });
+                return e;
+            };
+            const all = try a.alloc(isolation.Bind, extra.binds.len + 1);
+            @memcpy(all[0..extra.binds.len], extra.binds);
+            all[extra.binds.len] = .{ .src = self.self_exe, .src_fd = exe_bind[0].src_fd, .dst = anchor_path, .file = true };
+            extra.binds = all;
+            argv0 = "/" ++ anchor_path;
+        } else if (rung == .light) {
+            extra.ro_paths = try std.mem.concat(a, []const u8, &.{ extra.ro_paths, &.{self.self_exe} });
+        }
+        const ls: LaunchSpec = .{ .argv = try a.dupe([]const u8, &.{ argv0, anchor_arg }), .env = &.{default_path}, .cwd = "/workspace" };
+        const pa = try self.gpa.create(std.heap.ArenaAllocator);
+        pa.* = .init(self.gpa);
+        errdefer {
+            pa.deinit();
+            self.gpa.destroy(pa);
+        }
+        try self.refreshLaunchRecord(a, name, self.specs.get(name) orelse .{});
+        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = self.wantEgress(rung), .deny = self.cfg.security.network == .deny and rung == .light and !extra.private_net, .a = a, .ls = ls };
+        if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
+        defer isolation.test_hooks.pre_go = null;
+        const child = self.launchWith(pa.allocator(), name, meta.image[0..meta.image_len], if (g != null) leaf_fd else null, ls, .devnull, extra) catch |e| {
+            if (pg.wrote) self.dropPidRecord(name);
+            if (pg.listen_fd >= 0) fsx.closeFd(pg.listen_fd);
+            if (pg.refused) |why| return why;
+            return e;
+        };
+        var lfd = pg.listen_fd;
+        defer if (lfd >= 0) fsx.closeFd(lfd);
+        errdefer self.killTransient(child, name);
+        if (g == null and !hasPidNs(child)) return error.NoContainment;
+        const ia = try self.instAlloc(name);
+        if (self.procs.contains(name)) return error.Exists;
+        const px: ?*egress.Proxy = if (lfd >= 0) blk: {
+            const fd = lfd;
+            lfd = -1;
+            break :blk try self.egressServe(name, fd);
+        } else null;
+        errdefer if (px) |e| e.stop();
+        try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name), .anchor = true });
+        self.anchor_idle_since.put(self.gpa, try ia.dupe(u8, name), 0) catch {};
+        self.say("instance {s}: namespace anchor started (pid {d})", .{ name, child.pid });
+    }
+
+    /// Whether `name`'s anchor holds nothing but itself: no named process,
+    /// no turn, and (cgroup) no process outside the `init` leaf or (no
+    /// cgroup) none but the anchor in its pid namespace.
+    fn anchorIdle(self: *Modules, name: []const u8, p: *const Proc) bool {
+        if (proc_mod.liveCount(self, name) > 0) return false;
+        if (self.turns.map.contains(name)) return false;
+        if (self.groupFor(name)) |g| return !cgroup.populatedBesides(g.fd, cgroup.anchor_leaf);
+        var n: NsScan = .{ .ino = p.pidns_ino, .skip = p.child.pid };
+        if (!n.run()) return false;
+        return n.live == 0;
+    }
+
+    /// Stop `name`'s anchor now if it is idle (after a failed start).
+    pub fn anchorCheck(self: *Modules, name: []const u8) void {
+        const p = self.procs.getPtr(name) orelse return;
+        if (!p.anchor or !self.anchorIdle(name, p)) return;
+        self.stopAnchor(name);
+    }
+
+    /// Anchors idle for `anchor_linger_ms` are stopped (fast tick): a
+    /// per-turn agent instance with nothing else running holds no process
+    /// between turns (ADR 0001).
+    pub fn anchorSweep(self: *Modules) void {
+        var stop: [16][]const u8 = undefined;
+        var n: usize = 0;
+        var it = self.procs.iterator();
+        const now = loop_mod.nowMs();
+        while (it.next()) |kv| {
+            if (!kv.value_ptr.anchor) continue;
+            const since = self.anchor_idle_since.getPtr(kv.key_ptr.*) orelse continue;
+            if (!self.anchorIdle(kv.key_ptr.*, kv.value_ptr)) {
+                since.* = 0;
+                continue;
+            }
+            if (since.* == 0) {
+                since.* = now;
+                continue;
+            }
+            if (now - since.* >= anchor_linger_ms and n < stop.len) {
+                stop[n] = kv.key_ptr.*;
+                n += 1;
+            }
+        }
+        for (stop[0..n]) |name| self.stopAnchor(name);
+    }
+
+    fn stopAnchor(self: *Modules, name: []const u8) void {
+        const p = self.procs.getPtr(name) orelse return;
+        if (!p.anchor) return;
+        if (!self.killChildNs(p.child, name, p.pidns_ino)) return;
+        self.dropPidRecord(name);
+        const kv = self.procs.fetchRemove(name).?;
+        kv.value.free(self.gpa);
+        _ = self.anchor_idle_since.remove(name);
+        if (self.groupFor(name)) |g| cgroup.removeLeaf(g.fd, cgroup.anchor_leaf);
+        self.say("instance {s}: namespace anchor stopped (nothing left running)", .{name});
+    }
+
     // ---- vtable ----
 
     const vtable: be.Backend.VTable = blk: {
@@ -2584,11 +2804,110 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
         if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
         if (@hasField(be.Backend.VTable, "turn_check")) v.turn_check = turnCheckVt;
+        v.proc_start = procStartVt;
+        v.proc_list = procListVt;
+        v.proc_signal = procSignalVt;
+        v.proc_input = procInputVt;
+        v.proc_read = procReadVt;
+        v.proc_attached = procAttachedVt;
+        v.session_open = sessionOpenVt;
+        v.session_list = sessionListVt;
+        v.session_close = sessionCloseVt;
         break :blk v;
     };
 
     fn me(p: *anyopaque) *Modules {
         return @ptrCast(@alignCast(p));
+    }
+
+    // ---- dx-env: proc.* / session.* ----
+
+    fn procStartVt(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, instance_name: []const u8, spec: be.ProcStart) be.Outcome([]const u8) {
+        const self = me(p);
+        self.holdEvents();
+        defer self.releaseEvents();
+        const restart = std.meta.stringToEnum(proc_mod.Restart, if (std.mem.eql(u8, spec.restart, "on-failure")) "on_failure" else spec.restart) orelse
+            return be.fail([]const u8, protocol.code.bad_params, "restart must be never, on-failure or always");
+        return switch (proc_mod.start(self, a, caller, instance_name, .{ .name = spec.name, .argv = spec.argv, .env = spec.env, .cwd = spec.cwd, .restart = restart })) {
+            .fail => |f| .{ .fail = f },
+            .ok => |r| .{ .ok = r.proc },
+        };
+    }
+
+    fn procListVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8) be.Outcome([]const be.ProcRow) {
+        const self = me(p);
+        const rows = switch (proc_mod.list(self, a, instance_name)) {
+            .fail => |f| return .{ .fail = f },
+            .ok => |r| r,
+        };
+        const out = a.alloc(be.ProcRow, rows.len) catch return be.fail([]const be.ProcRow, protocol.code.internal, "out of memory");
+        for (rows, out) |r, *o| o.* = .{ .name = r.name, .kind = r.kind, .state = r.state, .pid = r.pid, .started_ms = r.started_ms, .exit_code = r.exit_code, .signal = r.signal, .attached = r.attached, .restarts = r.restarts, .output_bytes = r.output_bytes };
+        return .{ .ok = out };
+    }
+
+    fn procSignalVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, sig: []const u8) be.Outcome(void) {
+        const self = me(p);
+        const s = proc_mod.parseSignal(sig) orelse return be.fail(void, protocol.code.bad_params, "signal must be TERM, KILL, INT, HUP, STOP or CONT");
+        return proc_mod.signal(self, a, instance_name, proc_name, s);
+    }
+
+    fn procInputVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, data: []const u8, eof: bool) be.Outcome(usize) {
+        return proc_mod.input(me(p), a, instance_name, proc_name, data, eof);
+    }
+
+    fn procReadVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, since: u64, max: usize) be.Outcome(be.ProcChunk) {
+        return switch (proc_mod.read(me(p), a, instance_name, proc_name, since, max)) {
+            .fail => |f| .{ .fail = f },
+            .ok => |r| .{ .ok = .{ .data = r.data, .next = r.next, .from = r.from, .done = r.done, .exit_code = r.exit_code, .signal = r.signal } },
+        };
+    }
+
+    fn procAttachedVt(p: *anyopaque, instance_name: []const u8, proc_name: []const u8, up: bool) void {
+        proc_mod.attachDelta(me(p), instance_name, proc_name, up);
+    }
+
+    fn sessionOpenVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, spec: be.SessionOpen) be.Outcome(void) {
+        const self = me(p);
+        const V = void;
+        if (self.brokenRefusal(a, instance_name)) |e| return .{ .fail = e };
+        _ = self.st.get(instance_name) catch |e| return be.lookupError(V, a, instance_name, e);
+        if (!session_mod.validName(spec.session)) return be.fail(V, protocol.code.bad_params, "session must be 1..32 chars of [a-z0-9-]");
+        if (turn_mod.checkSpawn(a, .{ .kind = spec.agent, .model = spec.model, .tools = spec.tools }, false)) |why| return be.fail(V, protocol.code.bad_params, why);
+        if (session_mod.read(self, a, instance_name, spec.session) != null)
+            return be.fail(V, protocol.code.exists, std.fmt.allocPrint(a, "instance '{s}' already has a session '{s}'", .{ instance_name, spec.session }) catch "session exists");
+        if (session_mod.list(self, a, instance_name).len >= session_mod.max_sessions)
+            return be.fail(V, protocol.code.limit_reached, "too many sessions on this instance (32 at most)");
+        if (self.rung == .full) if (images.agentImageProblem(a, self.io, self.paths.data_dir, (self.st.get(instance_name) catch unreachable).imageSlice())) |why|
+            return be.fail(V, protocol.code.unsupported, why);
+        session_mod.write(self, a, instance_name, spec.session, .{ .kind = spec.agent, .model = spec.model, .tools = spec.tools }) catch |e|
+            return be.fromError(V, a, "session", "save", e);
+        self.say("instance {s}: session {s} opened ({s})", .{ instance_name, spec.session, spec.agent });
+        return .{ .ok = {} };
+    }
+
+    fn sessionListVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8) be.Outcome([]const be.SessionRow) {
+        const self = me(p);
+        const R = []const be.SessionRow;
+        _ = self.st.get(instance_name) catch |e| return be.lookupError(R, a, instance_name, e);
+        var out: std.ArrayList(be.SessionRow) = .empty;
+        const cur_sess: ?[]const u8 = if (self.turns.map.get(instance_name)) |t| t.sess else null;
+        for (session_mod.list(self, a, instance_name)) |sn| {
+            const sm = session_mod.read(self, a, instance_name, sn) orelse continue;
+            out.append(a, .{ .session = sn, .agent = sm.kind, .model = sm.model, .harness_session = sm.session, .turn = if (cur_sess != null and std.mem.eql(u8, cur_sess.?, sn)) turn_mod.turnState(self, instance_name) else "idle" }) catch {};
+        }
+        return .{ .ok = out.items };
+    }
+
+    fn sessionCloseVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, sn: []const u8) be.Outcome(void) {
+        const self = me(p);
+        const V = void;
+        _ = self.st.get(instance_name) catch |e| return be.lookupError(V, a, instance_name, e);
+        if (self.turns.map.get(instance_name)) |t| if (std.mem.eql(u8, t.sess, sn))
+            return be.fail(V, protocol.code.busy, "a turn is running in this session; wait for it or cancel it first");
+        if (!session_mod.remove(self, instance_name, sn))
+            return be.fail(V, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no session '{s}'", .{ instance_name, sn }) catch "no such session");
+        self.say("instance {s}: session {s} closed", .{ instance_name, sn });
+        return .{ .ok = {} };
     }
 
     /// A turn's `<inst>.agent.result`, journaled (and its actions fired)
@@ -2837,9 +3156,13 @@ pub const Modules = struct {
             meta.last_active_ms = loop_mod.wallMs();
             return .{ .ok = h };
         }
-        if (!self.hasProgram(name) and turn_mod.readMeta(self, a, name) != null)
-            return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, agent_exec_msg, .{ name, name }) catch "agent instance (per-turn): nothing to exec into");
-        if (!self.hasProgram(name))
+        // dx-env: an agent instance (or one with named processes) runs the
+        // exec in its namespace anchor, started on demand.
+        if (!self.hasProgram(name) and (turn_mod.readMeta(self, a, name) != null or proc_mod.liveCount(self, name) > 0)) {
+            if (meta.state == .evicted)
+                return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
+            _ = self.ensureHolder(a, name) catch |e| return launchFail(H, a, "exec (anchor)", e, self.launchDiag());
+        } else if (!self.hasProgram(name))
             return be.fail(H, protocol.code.no_program, std.fmt.allocPrint(a, "instance {s} has no program; spawn it with -- <command>", .{name}) catch "instance has no program; spawn it with -- <command>");
         if (self.adopted.contains(name))
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was re-adopted after a daemon restart: its processes run on, but exec needs a fresh launch; hibernate and resume it", .{name}) catch "instance re-adopted; hibernate and resume it");
@@ -2881,7 +3204,7 @@ pub const Modules = struct {
         return .{ .ok = h };
     }
 
-    /// A fresh `exec-<seq>` child of the instance cgroup (dir fd, caller
+    /// A fresh `x-<seq>` exec leaf of the instance cgroup (dir fd, caller
     /// owns), or -1 when the instance has no cgroup (rootless without
     /// delegation: the storage stop then falls back to the exec's session,
     /// which a setsid() escapes; see ARCHITECTURE).
@@ -3045,6 +3368,8 @@ pub const Modules = struct {
         if (!turn_mod.stopFor(self, name)) return false;
         // Its gateway token dies with it (rotated by the next turn).
         turn_mod.revokeToken(self, name);
+        // Named processes (dx-env) die with the environment.
+        proc_mod.stopInstance(self, name);
         const p = self.procs.getPtr(name) orelse return true;
         // Already dead from an OOM kill the exit path has not reported
         // yet: reported here, once the stop is confirmed.
@@ -3256,7 +3581,10 @@ pub const Modules = struct {
             return false;
         }
         if (self.procs.get(plan.instance)) |proc| {
-            const child = isolation.enterWith(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull, .rlimits = fsizeRlimit(a, self.fsizeLimit(plan.instance)) catch null }) catch |e| {
+            // Its own exec leaf, like an exec (killable as one tree).
+            const cg_fd = self.execGroup(plan.instance) catch -1;
+            defer fsx.closeFd(cg_fd);
+            const child = isolation.enterWith(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull, .rlimits = fsizeRlimit(a, self.fsizeLimit(plan.instance)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
                 self.say("action {s}: exec in {s}: {s}", .{ plan.action.name, plan.instance, @errorName(e) });
                 return false;
             };
@@ -4067,7 +4395,8 @@ pub const Modules = struct {
         const self = me(p);
         self.holdEvents();
         defer self.releaseEvents();
-        return self.storageWatch(a);
+        const w = self.storageWatch(a);
+        return @min(w, proc_mod.pump(self, a));
     }
 
     /// backend exec_stop: an exec on an instance storage froze or evicted
@@ -4428,6 +4757,15 @@ pub const Modules = struct {
             // an action targeting this instance sees it stopped.
             const kv = self.procs.fetchRemove(x.name) orelse continue;
             self.dropPidRecord(x.name);
+            if (kv.value.anchor) {
+                // The anchor went (its last process ended, or it was
+                // stopped): nothing to report, the instance stays idle.
+                proc_mod.stopInstance(self, x.name);
+                if (self.groupFor(x.name)) |g| cgroup.killAll(g.*) catch {};
+                isolation.release(kv.value.child);
+                kv.value.free(self.gpa);
+                continue;
+            }
             // Read before the cgroup is emptied: an OOM kill of this
             // generation since the last report ends it as failed/oom.
             const oom = !x.clean and self.oomSince(x.name);
@@ -4506,6 +4844,16 @@ pub const Modules = struct {
 
 /// The daemon's current cgroup (from /proc/self/cgroup), opened under the
 /// cgroup2 mount `mount`; -1 when unknown.
+/// The daemon's own executable path ("" = unknown).
+fn selfExe(a: std.mem.Allocator) []const u8 {
+    var buf: [4096]u8 = undefined;
+    const n = linux.readlink("/proc/self/exe", &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS or n == 0 or n >= buf.len) return "";
+    const p = buf[0..n];
+    if (p[0] != '/' or std.mem.endsWith(u8, p, " (deleted)")) return "";
+    return a.dupe(u8, p) catch "";
+}
+
 fn originCgroup(mount: []const u8) i32 {
     var buf: [4096]u8 = undefined;
     const f = std.posix.openatZ(linux.AT.FDCWD, "/proc/self/cgroup", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return -1;
@@ -4670,7 +5018,13 @@ pub fn configFile(a: std.mem.Allocator, paths: Paths) []const u8 {
 const no_image_note = "images: no image built";
 /// exec on an agent instance (jf2-author): it runs no process between
 /// turns, so there is nothing to enter. Says how to get files in.
-const agent_exec_msg = "instance '{s}' is an agent instance (per-turn): no process runs between turns, so there is nothing to exec into. Copy files in with `pelican write {s} <path> <file>` (a repo: write a tarball, then ask a turn to unpack it, e.g. `tar xzf repo.tgz`), or let the agent fetch it in a turn (git clone; needs network)";
+/// Where the anchor binary is bound in a full-rung rootfs, and its argv[1].
+pub const anchor_path = "opt/pelican/init";
+pub const anchor_arg = "__anchor";
+/// An idle anchor lingers this long before it is stopped (so an exec right
+/// after a turn does not pay a fresh launch).
+const anchor_linger_ms: i64 = 300;
+const agent_exec_msg_unused = "instance '{s}' is an agent instance (per-turn): no process runs between turns, so there is nothing to exec into. Copy files in with `pelican write {s} <path> <file>` (a repo: write a tarball, then ask a turn to unpack it, e.g. `tar xzf repo.tgz`), or let the agent fetch it in a turn (git clone; needs network)";
 
 /// Status capacity line; no instance count when the per-instance estimate
 /// rounds to 0 MiB (it would read "8192 active instances at ~0 MiB").

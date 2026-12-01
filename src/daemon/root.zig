@@ -22,6 +22,8 @@ pub const modules = @import("modules.zig");
 pub const fsx = @import("fsx.zig");
 pub const rundir = @import("rundir.zig");
 pub const hostexec = @import("hostexec.zig");
+pub const anchorMain = @import("proc.zig").anchorMain;
+pub const anchor_arg = modules.anchor_arg;
 
 pub const Options = struct {
     /// Override config dir (default: platform paths).
@@ -444,4 +446,6 @@ test {
     _ = @import("storage.zig");
     _ = @import("uidpool.zig");
     _ = @import("reload.zig");
+    _ = @import("session.zig");
+    _ = @import("proc.zig");
 }

@@ -1,0 +1,647 @@
+//! Named processes of an instance (ADR 0002 §1, card dx-env).
+//!
+//! An instance is an environment; processes inside it are first-class and
+//! named. This module keeps the daemon's process table: services and
+//! terminals started with `proc.start`, each in its own cgroup leaf
+//! `p-<name>` of the instance group (CLONE_INTO_CGROUP), joining the
+//! instance's namespace holder (its program, or the `pelican-init` anchor
+//! of an instance without one: Modules.ensureHolder). Output goes to a
+//! bounded ring per process (`ring_max`) that `proc.attach` replays from
+//! any byte offset; input goes to the process's stdin pipe.
+//!
+//! Single-threaded: the server's fast tick drains every process's pipes
+//! (non-blocking) and collects exits (waitid on the pidfd); `read` drains
+//! the one asked about first, so an attached client sees output at once.
+//! The anchor exits as soon as no process but itself is left
+//! (Modules.anchorIdle), so a per-turn agent instance with nothing else
+//! running holds 0 processes between turns (ADR 0001).
+const std = @import("std");
+const linux = std.os.linux;
+const be = @import("backend.zig");
+const protocol = @import("../protocol/root.zig");
+const cgroup = @import("../cgroup/root.zig");
+const isolation = @import("../isolation/root.zig");
+const fsx = @import("fsx.zig");
+const loop_mod = @import("loop.zig");
+const modules = @import("modules.zig");
+const Modules = modules.Modules;
+
+/// Per-process output ring (ADR `limits.proc_ring` default).
+pub const ring_max: usize = 1 << 20;
+/// Named processes per instance (running or exited, kept for `list`).
+pub const max_procs: usize = 32;
+/// Bytes drained from one pipe per pump (keeps a tick short).
+const pump_chunk: usize = 64 * 1024;
+/// A restarting service waits this long between exit and relaunch.
+const restart_delay_ms: i64 = 1000;
+
+pub const Restart = enum { never, on_failure, always };
+
+pub const ProcSpec = struct {
+    name: []const u8,
+    argv: []const []const u8,
+    env: []const []const u8 = &.{},
+    cwd: ?[]const u8 = null,
+    pty: ?struct { rows: u16, cols: u16 } = null,
+    restart: Restart = .never,
+    durable: bool = false,
+    log: bool = false,
+    limits: struct { memory_max: ?u64 = null, pids_max: ?u32 = null, cpu_weight: ?u32 = null } = .{},
+};
+
+pub const ProcRef = struct { instance: []const u8, proc: []const u8 };
+
+pub const Kind = enum { program, service, terminal, exec, turn, harness, anchor };
+
+/// A bounded byte ring: the last `cap` bytes written, addressed by their
+/// absolute offset since the process started.
+pub const Ring = struct {
+    buf: []u8 = &.{},
+    /// Bytes ever written.
+    total: u64 = 0,
+    cap: usize = ring_max,
+
+    pub fn deinit(r: *Ring, gpa: std.mem.Allocator) void {
+        gpa.free(r.buf);
+        r.* = .{};
+    }
+
+    /// Append (grows the buffer up to `cap`, then overwrites the oldest).
+    pub fn write(r: *Ring, gpa: std.mem.Allocator, data: []const u8) void {
+        if (data.len == 0) return;
+        if (r.buf.len < r.cap) {
+            const need = @min(r.cap, @as(usize, @intCast(@min(r.total, r.cap))) + data.len);
+            if (need > r.buf.len) {
+                const want = @min(r.cap, @max(need, r.buf.len * 2, 4096));
+                if (gpa.alloc(u8, want)) |nb| {
+                    const have: usize = @intCast(@min(r.total, r.buf.len));
+                    const first_off = r.total - have;
+                    var i: usize = 0;
+                    while (i < have) : (i += 1) nb[@intCast((first_off + i) % want)] = r.buf[@intCast((first_off + i) % r.buf.len)];
+                    gpa.free(r.buf);
+                    r.buf = nb;
+                } else |_| {}
+            }
+        }
+        r.overwrite(data);
+    }
+
+    fn overwrite(r: *Ring, data: []const u8) void {
+        if (r.buf.len == 0) {
+            r.total += data.len;
+            return;
+        }
+        for (data, 0..) |b, i| r.buf[@intCast((r.total + i) % r.buf.len)] = b;
+        r.total += data.len;
+    }
+
+    /// Oldest offset still held.
+    pub fn first(r: *const Ring) u64 {
+        return r.total - @min(r.total, r.buf.len);
+    }
+
+    /// Copy bytes from absolute offset `from` (clamped to what is held)
+    /// into `out`; returns how many.
+    pub fn copyOut(r: *const Ring, from_in: u64, out: []u8) usize {
+        const from = @max(from_in, r.first());
+        if (from >= r.total or r.buf.len == 0) return 0;
+        const n: usize = @intCast(@min(@as(u64, out.len), r.total - from));
+        for (out[0..n], 0..) |*b, i| b.* = r.buf[@intCast((from + i) % r.buf.len)];
+        return n;
+    }
+};
+
+pub const Entry = struct {
+    name: []u8,
+    kind: Kind,
+    argv: []const []const u8,
+    env: []const []const u8,
+    cwd: []const u8,
+    restart: Restart,
+    /// Holds name/argv/env/cwd.
+    arena: std.heap.ArenaAllocator,
+    pidfd: i32 = -1,
+    pid: i32 = 0,
+    stdin_fd: i32 = -1,
+    out_fd: i32 = -1,
+    err_fd: i32 = -1,
+    /// The process's own leaf `p-<name>` (dir fd; -1 = no cgroup).
+    cg_fd: i32 = -1,
+    ring: Ring = .{},
+    started_ms: i64 = 0,
+    exited: bool = false,
+    exit_code: ?i32 = null,
+    signal: ?i32 = null,
+    /// Monotonic ms a restart is due (0 = none).
+    restart_at: i64 = 0,
+    restarts: u32 = 0,
+    attached: u32 = 0,
+    stopped: bool = false,
+
+    fn closeFds(e: *Entry) void {
+        for ([_]*i32{ &e.stdin_fd, &e.out_fd, &e.err_fd }) |fd| {
+            fsx.closeFd(fd.*);
+            fd.* = -1;
+        }
+    }
+
+    fn free(e: *Entry, gpa: std.mem.Allocator) void {
+        e.closeFds();
+        fsx.closeFd(e.pidfd);
+        fsx.closeFd(e.cg_fd);
+        e.ring.deinit(gpa);
+        e.arena.deinit();
+    }
+
+    pub fn state(e: *const Entry) []const u8 {
+        if (!e.exited) return "running";
+        if (e.restart_at != 0) return "restarting";
+        return "exited";
+    }
+};
+
+pub const Inst = struct {
+    list: std.ArrayList(*Entry) = .empty,
+};
+
+pub const Table = struct {
+    map: std.StringHashMapUnmanaged(*Inst) = .empty,
+
+    pub fn deinit(t: *Table, gpa: std.mem.Allocator) void {
+        var it = t.map.iterator();
+        while (it.next()) |kv| {
+            for (kv.value_ptr.*.list.items) |e| {
+                if (!e.exited and e.pidfd >= 0) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+                e.free(gpa);
+                gpa.destroy(e);
+            }
+            kv.value_ptr.*.list.deinit(gpa);
+            gpa.destroy(kv.value_ptr.*);
+            gpa.free(kv.key_ptr.*);
+        }
+        t.map.deinit(gpa);
+    }
+};
+
+/// Process names: `[a-z0-9-]{1,32}`, not starting with '-'; `main`,
+/// `init` and the exec/turn/harness prefixes are the daemon's.
+pub fn validName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 32 or s[0] == '-') return false;
+    for (s) |c| switch (c) {
+        'a'...'z', '0'...'9', '-' => {},
+        else => return false,
+    };
+    if (std.mem.eql(u8, s, "main") or std.mem.eql(u8, s, "init")) return false;
+    for ([_][]const u8{ "x-", "t-", "a-" }) |p| if (std.mem.startsWith(u8, s, p)) return false;
+    return true;
+}
+
+pub fn parseSignal(s: []const u8) ?linux.SIG {
+    const map = [_]struct { []const u8, linux.SIG }{
+        .{ "TERM", .TERM }, .{ "KILL", .KILL }, .{ "INT", .INT }, .{ "HUP", .HUP }, .{ "STOP", .STOP }, .{ "CONT", .CONT },
+    };
+    for (map) |kv| if (std.ascii.eqlIgnoreCase(s, kv[0]) or (s.len > 3 and std.ascii.eqlIgnoreCase(s[0..3], "SIG") and std.ascii.eqlIgnoreCase(s[3..], kv[0]))) return kv[1];
+    return null;
+}
+
+fn instOf(m: *Modules, name: []const u8) ?*Inst {
+    return m.env_procs.map.get(name);
+}
+
+fn find(m: *Modules, inst: []const u8, proc: []const u8) ?*Entry {
+    const i = instOf(m, inst) orelse return null;
+    for (i.list.items) |e| if (std.mem.eql(u8, e.name, proc)) return e;
+    return null;
+}
+
+/// Live named processes of `inst` (running or restarting).
+pub fn liveCount(m: *Modules, inst: []const u8) usize {
+    const i = instOf(m, inst) orelse return 0;
+    var n: usize = 0;
+    for (i.list.items) |e| if (!e.exited or e.restart_at != 0) {
+        n += 1;
+    };
+    return n;
+}
+
+fn setNonblock(fd: i32) void {
+    if (fd < 0) return;
+    const fl = linux.fcntl(fd, linux.F.GETFL, 0);
+    if (linux.errno(fl) != .SUCCESS) return;
+    _ = linux.fcntl(fd, linux.F.SETFL, fl | @as(usize, 0o4000)); // O_NONBLOCK
+}
+
+/// Start (or restart) `e` inside the instance's namespace holder.
+fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void {
+    const holder = try m.ensureHolder(a, inst);
+    if (e.cg_fd < 0) if (m.groupFor(inst)) |g| {
+        var lb: [48]u8 = undefined;
+        const leaf = std.fmt.bufPrint(&lb, cgroup.proc_prefix ++ "{s}", .{e.name}) catch return error.InvalidName;
+        e.cg_fd = try cgroup.openLeaf(g.fd, leaf);
+    };
+    var diag: isolation.Diag = .{};
+    const env = try std.mem.concat(a, []const u8, &.{ m.holderEnv(a, inst), e.env });
+    const child = isolation.enterWith(a, holder, .{
+        .argv = e.argv,
+        .env = env,
+        .cwd = e.cwd,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .diag = &diag,
+        .rlimits = m.fsizeRlimitFor(a, inst),
+        .cgroup_fd = if (e.cg_fd >= 0) e.cg_fd else null,
+    }) catch |err| {
+        if (diag.len > 0) m.setLaunchDiag("proc {s}: {s}", .{ e.name, diag.message() });
+        return err;
+    };
+    if (m.groupFor(inst) == null and !modules.hasPidNs(child)) {
+        m.killTransient(child, inst);
+        return error.NoContainment;
+    }
+    e.pidfd = modules.dupFd(child.pidfd);
+    e.pid = child.pid;
+    e.stdin_fd = if (child.stdin) |fd| modules.dupFd(fd) else -1;
+    e.out_fd = if (child.stdout) |fd| modules.dupFd(fd) else -1;
+    e.err_fd = if (child.stderr) |fd| modules.dupFd(fd) else -1;
+    isolation.release(child);
+    setNonblock(e.out_fd);
+    setNonblock(e.err_fd);
+    setNonblock(e.stdin_fd);
+    e.exited = false;
+    e.exit_code = null;
+    e.signal = null;
+    e.restart_at = 0;
+    e.started_ms = loop_mod.wallMs();
+}
+
+/// `proc.start`: a named process in instance `instance`.
+pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, instance: []const u8, spec: ProcSpec) be.Outcome(ProcRef) {
+    const R = ProcRef;
+    _ = caller;
+    if (!validName(spec.name)) return be.fail(R, protocol.code.bad_params, "proc name must be 1..32 chars of [a-z0-9-] (not main, init, or starting with x-, t-, a-, -)");
+    if (spec.argv.len == 0) return be.fail(R, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
+    if (spec.pty != null) return be.fail(R, protocol.code.unsupported, "proc.start with a pty is not implemented by this daemon yet (feature pty absent)");
+    for (spec.env) |kv| if (std.mem.indexOfScalar(u8, kv, '=') == null or kv[0] == '=' or std.mem.indexOfScalar(u8, kv, 0) != null)
+        return be.fail(R, protocol.code.bad_params, "each env entry must be K=V");
+    const cwd = cwdFor(a, spec.cwd) orelse return be.fail(R, protocol.code.bad_params, "cwd must be a relative path under the workspace (no '..')");
+    if (m.envRefusal(a, instance, "proc.start")) |f| return .{ .fail = f };
+    const gop = m.env_procs.map.getOrPut(m.gpa, instance) catch return be.fail(R, protocol.code.internal, "out of memory");
+    if (!gop.found_existing) {
+        gop.key_ptr.* = m.gpa.dupe(u8, instance) catch {
+            _ = m.env_procs.map.remove(instance);
+            return be.fail(R, protocol.code.internal, "out of memory");
+        };
+        gop.value_ptr.* = m.gpa.create(Inst) catch {
+            const k = gop.key_ptr.*;
+            _ = m.env_procs.map.remove(instance);
+            m.gpa.free(k);
+            return be.fail(R, protocol.code.internal, "out of memory");
+        };
+        gop.value_ptr.*.* = .{};
+    }
+    const inst = gop.value_ptr.*;
+    // A name is reused only once its earlier process is gone.
+    for (inst.list.items, 0..) |e, i| if (std.mem.eql(u8, e.name, spec.name)) {
+        if (!e.exited or e.restart_at != 0) return be.fail(R, protocol.code.exists, std.fmt.allocPrint(a, "process '{s}' is already running in '{s}'; stop it first (pelican proc kill)", .{ spec.name, instance }) catch "process already running");
+        e.free(m.gpa);
+        m.gpa.destroy(e);
+        _ = inst.list.orderedRemove(i);
+        break;
+    };
+    if (inst.list.items.len >= max_procs) {
+        // Drop the oldest exited one to make room.
+        var dropped = false;
+        for (inst.list.items, 0..) |e, i| if (e.exited and e.restart_at == 0) {
+            e.free(m.gpa);
+            m.gpa.destroy(e);
+            _ = inst.list.orderedRemove(i);
+            dropped = true;
+            break;
+        };
+        if (!dropped) return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "instance '{s}' already runs {d} processes (the most per instance)", .{ instance, max_procs }) catch "too many processes");
+    }
+    const e = m.gpa.create(Entry) catch return be.fail(R, protocol.code.internal, "out of memory");
+    e.* = .{ .name = undefined, .kind = .service, .argv = undefined, .env = undefined, .cwd = undefined, .restart = spec.restart, .arena = .init(m.gpa) };
+    const ea = e.arena.allocator();
+    const dup = struct {
+        fn all(x: std.mem.Allocator, xs: []const []const u8) ![]const []const u8 {
+            const out = try x.alloc([]const u8, xs.len);
+            for (xs, out) |s, *o| o.* = try x.dupe(u8, s);
+            return out;
+        }
+    };
+    e.name = ea.dupe(u8, spec.name) catch return oom(m, e);
+    e.argv = dup.all(ea, spec.argv) catch return oom(m, e);
+    e.env = dup.all(ea, spec.env) catch return oom(m, e);
+    e.cwd = ea.dupe(u8, cwd) catch return oom(m, e);
+    launch(m, a, instance, e) catch |err| {
+        e.free(m.gpa);
+        m.gpa.destroy(e);
+        m.anchorCheck(instance);
+        return modules.launchFail(R, a, "proc.start", err, m.launchDiag());
+    };
+    inst.list.append(m.gpa, e) catch {
+        _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+        if (e.cg_fd >= 0) cgroup.killGroupFd(e.cg_fd) catch {};
+        e.free(m.gpa);
+        m.gpa.destroy(e);
+        return be.fail(R, protocol.code.internal, "out of memory; process killed");
+    };
+    m.touch(instance);
+    m.say("proc: {s}/{s} started (pid {d})", .{ instance, e.name, e.pid });
+    return .{ .ok = .{ .instance = instance, .proc = e.name } };
+}
+
+fn oom(m: *Modules, e: *Entry) be.Outcome(ProcRef) {
+    e.arena.deinit();
+    m.gpa.destroy(e);
+    return be.fail(ProcRef, protocol.code.internal, "out of memory");
+}
+
+/// "/workspace" or "/workspace/<rel>" for a client cwd; null = refused.
+fn cwdFor(a: std.mem.Allocator, rel: ?[]const u8) ?[]const u8 {
+    const r = rel orelse return "/workspace";
+    if (r.len == 0 or std.mem.eql(u8, r, ".")) return "/workspace";
+    const safe = be.safeRelPath(r) orelse return null;
+    return std.fmt.allocPrint(a, "/workspace/{s}", .{safe}) catch null;
+}
+
+pub const Row = struct {
+    name: []const u8,
+    kind: []const u8,
+    state: []const u8,
+    pid: i32 = 0,
+    started_ms: i64 = 0,
+    exit_code: ?i32 = null,
+    signal: ?i32 = null,
+    attached: u32 = 0,
+    restarts: u32 = 0,
+    output_bytes: u64 = 0,
+};
+
+/// `proc.list`: the program or anchor (if running), then named processes.
+pub fn list(m: *Modules, a: std.mem.Allocator, instance: []const u8) be.Outcome([]const Row) {
+    const R = []const Row;
+    _ = m.st.get(instance) catch |e| return be.lookupError(R, a, instance, e);
+    var out: std.ArrayList(Row) = .empty;
+    if (m.holderInfo(instance)) |h| out.append(a, .{ .name = if (h.anchor) "init" else "main", .kind = if (h.anchor) "anchor" else "program", .state = "running", .pid = h.pid }) catch {};
+    if (instOf(m, instance)) |inst| for (inst.list.items) |e| {
+        pumpEntry(m, e);
+        out.append(a, .{ .name = e.name, .kind = @tagName(e.kind), .state = e.state(), .pid = if (e.exited) 0 else e.pid, .started_ms = e.started_ms, .exit_code = e.exit_code, .signal = e.signal, .attached = e.attached, .restarts = e.restarts, .output_bytes = e.ring.total }) catch {};
+    };
+    return .{ .ok = out.items };
+}
+
+/// `proc.signal`.
+pub fn signal(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []const u8, sig: linux.SIG) be.Outcome(void) {
+    const e = find(m, instance, proc) orelse return notFound(void, a, instance, proc);
+    if (e.exited) {
+        // A pending restart is cancelled by TERM/KILL.
+        if (e.restart_at != 0 and (sig == .TERM or sig == .KILL)) {
+            e.restart_at = 0;
+            e.stopped = true;
+            return .{ .ok = {} };
+        }
+        return be.fail(void, protocol.code.invalid_state, std.fmt.allocPrint(a, "process '{s}' already exited", .{proc}) catch "process already exited");
+    }
+    if (sig == .TERM or sig == .KILL) e.stopped = true;
+    // KILL takes the whole tree (its leaf), not only the leader.
+    if (sig == .KILL and e.cg_fd >= 0) cgroup.killGroupFd(e.cg_fd) catch {};
+    const r = linux.pidfd_send_signal(e.pidfd, sig, null, 0);
+    if (linux.errno(r) != .SUCCESS and linux.errno(r) != .SRCH) return be.fail(void, protocol.code.internal, "signal failed");
+    return .{ .ok = {} };
+}
+
+/// `proc.input`: bytes to the process's stdin (non-blocking: what the pipe
+/// takes now); `eof` closes it afterwards.
+pub fn input(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []const u8, data: []const u8, eof: bool) be.Outcome(usize) {
+    const e = find(m, instance, proc) orelse return notFound(usize, a, instance, proc);
+    if (e.exited) return be.fail(usize, protocol.code.invalid_state, std.fmt.allocPrint(a, "process '{s}' already exited", .{proc}) catch "process already exited");
+    if (e.stdin_fd < 0) return be.fail(usize, protocol.code.invalid_state, "the process's stdin is closed");
+    var off: usize = 0;
+    while (off < data.len) {
+        const r = linux.write(e.stdin_fd, data[off..].ptr, data.len - off);
+        switch (linux.errno(r)) {
+            .SUCCESS => off += r,
+            .INTR => continue,
+            .AGAIN => break,
+            else => break,
+        }
+    }
+    if (eof) {
+        fsx.closeFd(e.stdin_fd);
+        e.stdin_fd = -1;
+    }
+    return .{ .ok = off };
+}
+
+pub const ReadOut = struct {
+    data: []const u8,
+    /// Offset after `data`.
+    next: u64,
+    /// Offset the data starts at (> since: older bytes were dropped).
+    from: u64,
+    /// The process exited and all its output was read.
+    done: bool = false,
+    exit_code: ?i32 = null,
+    signal: ?i32 = null,
+};
+
+/// Output of `proc` from absolute offset `since` (at most `max` bytes).
+pub fn read(m: *Modules, a: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize) be.Outcome(ReadOut) {
+    const e = find(m, instance, proc) orelse return notFound(ReadOut, a, instance, proc);
+    pumpEntry(m, e);
+    const from = @max(since, e.ring.first());
+    const buf = a.alloc(u8, @min(max, @as(usize, @intCast(e.ring.total -| from)))) catch return be.fail(ReadOut, protocol.code.internal, "out of memory");
+    const n = e.ring.copyOut(from, buf);
+    const next = from + n;
+    const drained = e.out_fd < 0 and e.err_fd < 0;
+    return .{ .ok = .{ .data = buf[0..n], .next = next, .from = from, .done = e.exited and e.restart_at == 0 and drained and next >= e.ring.total, .exit_code = e.exit_code, .signal = e.signal } };
+}
+
+/// Attach bookkeeping (list column `attached`).
+pub fn attachDelta(m: *Modules, instance: []const u8, proc: []const u8, up: bool) void {
+    const e = find(m, instance, proc) orelse return;
+    if (up) e.attached += 1 else e.attached -|= 1;
+}
+
+/// Validate an attach target; the server then reads with `read`.
+pub fn attach(m: *Modules, a: std.mem.Allocator, caller: be.Caller, ref: ProcRef, since: u64) be.Outcome(u64) {
+    _ = caller;
+    const e = find(m, ref.instance, ref.proc) orelse return notFound(u64, a, ref.instance, ref.proc);
+    return .{ .ok = @max(since, e.ring.first()) };
+}
+
+fn notFound(comptime T: type, a: std.mem.Allocator, instance: []const u8, proc: []const u8) be.Outcome(T) {
+    return be.fail(T, protocol.code.not_found, std.fmt.allocPrint(a, "no process '{s}' in instance '{s}' (pelican proc ls {s})", .{ proc, instance, instance }) catch "no such process");
+}
+
+fn drain(m: *Modules, e: *Entry, fdp: *i32) void {
+    var buf: [16 * 1024]u8 = undefined;
+    var got: usize = 0;
+    while (fdp.* >= 0 and got < pump_chunk) {
+        const r = linux.read(fdp.*, &buf, buf.len);
+        switch (linux.errno(r)) {
+            .SUCCESS => {
+                if (r == 0) {
+                    fsx.closeFd(fdp.*);
+                    fdp.* = -1;
+                    return;
+                }
+                e.ring.write(m.gpa, buf[0..r]);
+                got += r;
+            },
+            .INTR => continue,
+            .AGAIN => return,
+            else => {
+                fsx.closeFd(fdp.*);
+                fdp.* = -1;
+                return;
+            },
+        }
+    }
+}
+
+/// Drain one process's pipes and collect its exit.
+fn pumpEntry(m: *Modules, e: *Entry) void {
+    drain(m, e, &e.out_fd);
+    drain(m, e, &e.err_fd);
+    if (e.exited or e.pidfd < 0) return;
+    var info: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
+    const r = linux.waitid(.PIDFD, e.pidfd, &info, linux.W.EXITED | linux.W.NOHANG, null);
+    if (linux.errno(r) == .SUCCESS and info.fields.common.first.piduid.pid == 0) return;
+    e.exited = true;
+    if (linux.errno(r) == .SUCCESS) {
+        const st = info.fields.common.second.sigchld.status;
+        if (info.code == @intFromEnum(linux.CLD.EXITED)) e.exit_code = st else e.signal = st;
+    }
+    fsx.closeFd(e.pidfd);
+    e.pidfd = -1;
+    fsx.closeFd(e.stdin_fd);
+    e.stdin_fd = -1;
+    // Its tree goes with it (a service's stray children never outlive it).
+    if (e.cg_fd >= 0) cgroup.killGroupFd(e.cg_fd) catch {};
+    const failed = e.signal != null or (e.exit_code orelse 1) != 0;
+    if (!e.stopped and (e.restart == .always or (e.restart == .on_failure and failed)))
+        e.restart_at = loop_mod.nowMs() + restart_delay_ms;
+}
+
+/// Fast tick: drain every process, collect exits, run due restarts, and
+/// let idle anchors go. Returns ms until it wants to run again.
+pub fn pump(m: *Modules, a: std.mem.Allocator) i64 {
+    var want: i64 = 1000;
+    var it = m.env_procs.map.iterator();
+    while (it.next()) |kv| {
+        const name = kv.key_ptr.*;
+        for (kv.value_ptr.*.list.items) |e| {
+            pumpEntry(m, e);
+            if (!e.exited) want = @min(want, @as(i64, if (e.attached > 0) 20 else 100));
+            if (e.exited and e.restart_at != 0) {
+                if (loop_mod.nowMs() >= e.restart_at) {
+                    e.closeFds();
+                    e.restarts += 1;
+                    launch(m, a, name, e) catch |err| {
+                        m.say("proc: {s}/{s}: restart failed: {s}", .{ name, e.name, @errorName(err) });
+                        e.restart_at = loop_mod.nowMs() + restart_delay_ms * 5;
+                    };
+                } else want = @min(want, e.restart_at - loop_mod.nowMs());
+            }
+        }
+    }
+    m.anchorSweep();
+    return want;
+}
+
+/// Kill every named process of `instance` (hibernate, destroy, storage
+/// stop) and forget them.
+pub fn stopInstance(m: *Modules, instance: []const u8) void {
+    const kv = m.env_procs.map.fetchRemove(instance) orelse return;
+    for (kv.value.list.items) |e| {
+        if (e.cg_fd >= 0) cgroup.killGroupFd(e.cg_fd) catch {};
+        if (!e.exited and e.pidfd >= 0) {
+            _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+            var info: linux.siginfo_t = std.mem.zeroes(linux.siginfo_t);
+            _ = linux.waitid(.PIDFD, e.pidfd, &info, linux.W.EXITED, null);
+        }
+        e.free(m.gpa);
+        m.gpa.destroy(e);
+    }
+    kv.value.list.deinit(m.gpa);
+    m.gpa.destroy(kv.value);
+    m.gpa.free(kv.key);
+}
+
+test "proc names and signals" {
+    try std.testing.expect(validName("web"));
+    try std.testing.expect(validName("dev-server-2"));
+    try std.testing.expect(!validName("main"));
+    try std.testing.expect(!validName("init"));
+    try std.testing.expect(!validName("x-1"));
+    try std.testing.expect(!validName("t-default-3"));
+    try std.testing.expect(!validName("Web"));
+    try std.testing.expect(!validName(""));
+    try std.testing.expect(parseSignal("TERM").? == .TERM);
+    try std.testing.expect(parseSignal("sigkill").? == .KILL);
+    try std.testing.expect(parseSignal("USR1") == null);
+}
+
+test "ring keeps the last cap bytes at their offsets" {
+    const gpa = std.testing.allocator;
+    var r: Ring = .{ .cap = 8 };
+    defer r.deinit(gpa);
+    r.write(gpa, "abc");
+    var out: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("abc", out[0..r.copyOut(0, &out)]);
+    r.write(gpa, "defgh");
+    try std.testing.expectEqualStrings("abcdefgh", out[0..r.copyOut(0, &out)]);
+    r.write(gpa, "XYZ");
+    try std.testing.expectEqual(@as(u64, 11), r.total);
+    try std.testing.expectEqual(@as(u64, 3), r.first());
+    try std.testing.expectEqualStrings("defghXYZ", out[0..r.copyOut(0, &out)]);
+    try std.testing.expectEqualStrings("hXYZ", out[0..r.copyOut(7, &out)]);
+    try std.testing.expectEqual(@as(usize, 0), r.copyOut(11, &out));
+    // One write larger than the ring keeps its tail.
+    r.write(gpa, "0123456789");
+    try std.testing.expectEqual(@as(u64, 21), r.total);
+    try std.testing.expectEqualStrings("23456789", out[0..r.copyOut(0, &out)]);
+}
+
+test "cwd stays under the workspace" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.expectEqualStrings("/workspace", cwdFor(a, null).?);
+    try std.testing.expectEqualStrings("/workspace/app", cwdFor(a, "app").?);
+    try std.testing.expect(cwdFor(a, "../etc") == null);
+    try std.testing.expect(cwdFor(a, "/etc") == null);
+}
+
+/// `pelican __anchor`: an instance's namespace anchor (ADR 0002 §1). It
+/// runs as pid 1 of the instance's pid namespace and only reaps: every
+/// orphan re-parents to it. SIGTERM/SIGINT/SIGHUP end it (the daemon
+/// normally kills its leaf). It touches no allocator and no file, so its
+/// resident memory is the few pages of this loop.
+pub fn anchorMain() noreturn {
+    var set = linux.sigemptyset();
+    for ([_]linux.SIG{ .CHLD, .TERM, .INT, .HUP }) |sg| linux.sigaddset(&set, sg);
+    _ = linux.sigprocmask(linux.SIG.BLOCK, &set, null);
+    // Not pid 1 (no pid namespace): still reap re-parented descendants.
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
+    const sfd = linux.signalfd(-1, &set, linux.SFD.CLOEXEC);
+    if (linux.errno(sfd) != .SUCCESS) linux.exit_group(70);
+    for (0..3) |fd| _ = linux.close(@intCast(fd));
+    var info: [128]u8 align(8) = undefined;
+    while (true) {
+        const r = linux.read(@intCast(sfd), &info, info.len);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS or r < 4) linux.exit_group(71);
+        const signo = std.mem.readInt(u32, info[0..4], .little);
+        if (signo != @intFromEnum(linux.SIG.CHLD)) linux.exit_group(0);
+        var st: u32 = 0;
+        while (true) {
+            const w = linux.waitpid(-1, &st, linux.W.NOHANG);
+            if (linux.errno(w) != .SUCCESS or w == 0) break;
+        }
+    }
+}

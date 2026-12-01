@@ -557,7 +557,13 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
         .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools" } },
-        .turn => .{ .valued = &.{"timeout"}, .booleans = &.{ "json", "detach" } },
+        .turn => .{ .valued = &.{ "timeout", "session" }, .booleans = &.{ "json", "detach" } },
+        .proc_start => .{ .valued = &.{ "restart", "cwd", "env" } },
+        .proc_list, .session_list => .{ .booleans = &.{"json"} },
+        .proc_attach => .{ .valued = &.{"since"} },
+        .proc_input => .{ .booleans = &.{"eof"} },
+        .proc_signal => .{ .valued = &.{"signal"} },
+        .session_open => .{ .valued = &.{ "agent", "model", "tools" } },
         .read => .{ .valued = &.{ "offset", "length" } },
         .write => .{ .booleans = &.{ "append", "home" } },
         .emit => .{},
@@ -578,7 +584,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
     // Only spawn and exec take a command after `--` (status takes its name
     // there too); anything else trailing is an error, not silently dropped.
     switch (method) {
-        .spawn, .exec, .status => {},
+        .spawn, .exec, .status, .proc_start => {},
         else => if ((try parseFor(a, method, args)).rest.len > 0) return error.BadArgs,
     }
     var o = protocol.Obj.init(a);
@@ -607,6 +613,72 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             try o.str(a, "prompt", p.pos.items[1]);
             if (p.get("timeout")) |v| try o.int(a, "timeout_s", @max(1, (parseDuration(v) orelse return error.BadArgs) / 1000));
             if (p.get("detach") != null) try o.boolean(a, "detach", true);
+            if (p.get("session")) |v| try o.str(a, "session", v);
+        },
+        .proc_start => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2 or p.rest.len == 0) return error.BadArgs;
+            try o.str(a, "instance", p.pos.items[0]);
+            try o.str(a, "name", p.pos.items[1]);
+            try o.put(a, "argv", try strArray(a, p.rest));
+            if (p.get("restart")) |v| try o.str(a, "restart", v);
+            if (p.get("cwd")) |v| try o.str(a, "cwd", v);
+            if (p.get("env")) |v| {
+                var list: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.tokenizeScalar(u8, v, ',');
+                while (it.next()) |t| try list.append(a, t);
+                try o.put(a, "env", try strArray(a, list.items));
+            }
+        },
+        .proc_list, .session_list => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 1) return error.BadArgs;
+            try o.str(a, "instance", p.pos.items[0]);
+        },
+        .proc_attach => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "instance", p.pos.items[0]);
+            try o.str(a, "proc", p.pos.items[1]);
+            if (p.get("since")) |v| try o.int(a, "since", std.fmt.parseInt(u64, v, 10) catch return error.BadArgs);
+        },
+        .proc_input => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len < 2 or p.pos.items.len > 3) return error.BadArgs;
+            try o.str(a, "instance", p.pos.items[0]);
+            try o.str(a, "proc", p.pos.items[1]);
+            const text = if (p.pos.items.len == 3) p.pos.items[2] else "";
+            const enc = std.base64.standard.Encoder;
+            const buf = try a.alloc(u8, enc.calcSize(text.len));
+            try o.str(a, "data", enc.encode(buf, text));
+            if (p.get("eof") != null) try o.boolean(a, "eof", true);
+        },
+        .proc_signal => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "instance", p.pos.items[0]);
+            try o.str(a, "proc", p.pos.items[1]);
+            try o.str(a, "signal", p.get("signal") orelse "TERM");
+        },
+        .session_open => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "instance", p.pos.items[0]);
+            try o.str(a, "session", p.pos.items[1]);
+            try o.str(a, "agent", p.get("agent") orelse return error.BadArgs);
+            if (p.get("model")) |v| try o.str(a, "model", v);
+            if (p.get("tools")) |v| {
+                var list: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.tokenizeScalar(u8, v, ',');
+                while (it.next()) |t| try list.append(a, std.mem.trim(u8, t, " "));
+                try o.put(a, "tools", try strArray(a, list.items));
+            }
+        },
+        .session_close => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len != 2) return error.BadArgs;
+            try o.str(a, "instance", p.pos.items[0]);
+            try o.str(a, "session", p.pos.items[1]);
         },
         .exec => {
             const p = try parseArgs(a, args, &.{}, &.{});
@@ -692,6 +764,22 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
     return o.value();
 }
 
+/// The CLI words of a method (`proc.list` is `proc ls`).
+pub fn cliName(method: protocol.Method) []const u8 {
+    return switch (method) {
+        .config_reload => "config reload",
+        .proc_start => "proc start",
+        .proc_list => "proc ls",
+        .proc_attach => "proc attach",
+        .proc_input => "proc input",
+        .proc_signal => "proc kill",
+        .session_open => "session open",
+        .session_list => "session ls",
+        .session_close => "session close",
+        else => method.wireName(),
+    };
+}
+
 /// Usage line from the `pelican help` table, so `--help`, a bad-arguments
 /// error and `pelican help <cmd>` print the same text.
 fn usageFor(method: protocol.Method) []const u8 {
@@ -699,7 +787,7 @@ fn usageFor(method: protocol.Method) []const u8 {
         .config_reload => "config reload",
         .shutdown => "daemon",
         .ping, .hello => "help",
-        else => method.wireName(),
+        else => cliName(method),
     };
     var it = std.mem.tokenizeScalar(u8, name, ' ');
     var words: [2][]const u8 = undefined;
@@ -1225,7 +1313,8 @@ fn samePath(a: std.mem.Allocator, x: []const u8, y: []const u8) bool {
 pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerror!u8 {
     const a = ctx.arena;
     const name = method.wireName();
-    const cmd_name: []const u8 = if (method == .config_reload) "config reload" else name;
+    _ = name;
+    const cmd_name: []const u8 = cliName(method);
     for (args) |x| {
         if (std.mem.eql(u8, x, "--")) break;
         if (std.mem.eql(u8, x, "--help") or std.mem.eql(u8, x, "-h")) {
@@ -1506,6 +1595,31 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             };
         },
         .write => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
+        .proc_start => try ctx.out.print("{s}/{s} {s}\n", .{ protocol.getStr(r, "instance") orelse "?", protocol.getStr(r, "proc") orelse "?", protocol.getStr(r, "state") orelse "?" }),
+        .proc_list => if (json_out) try writeJson(ctx.out, r) else {
+            const items = if (protocol.getField(r, "procs")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
+            try ctx.out.print("{s:<20} {s:<9} {s:<10} {s:>8} {s:>6}\n", .{ "NAME", "KIND", "STATE", "PID", "EXIT" });
+            for (items) |row| {
+                var pb: [16]u8 = undefined;
+                var eb: [16]u8 = undefined;
+                const pid = if (protocol.getU64(row, "pid")) |x| std.fmt.bufPrint(&pb, "{d}", .{x}) catch "?" else "-";
+                const ex = if (protocol.getU64(row, "exit_code")) |x| std.fmt.bufPrint(&eb, "{d}", .{x}) catch "?" else if (protocol.getU64(row, "signal")) |x| std.fmt.bufPrint(&eb, "sig{d}", .{x}) catch "?" else "-";
+                try ctx.out.print("{s:<20} {s:<9} {s:<10} {s:>8} {s:>6}\n", .{ protocol.getStr(row, "name") orelse "?", protocol.getStr(row, "kind") orelse "?", protocol.getStr(row, "state") orelse "?", pid, ex });
+            }
+        },
+        .proc_attach => {
+            if (sc.mid_line) try ctx.out.writeByte('\n');
+            if (protocol.getField(r, "exit_code")) |c| if (c == .integer) return @intCast(std.math.clamp(c.integer, 0, 255));
+            return 0;
+        },
+        .proc_input => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
+        .proc_signal, .session_close => {},
+        .session_open => try ctx.out.print("{s}/{s} open\n", .{ protocol.getStr(r, "instance") orelse "?", protocol.getStr(r, "session") orelse "?" }),
+        .session_list => if (json_out) try writeJson(ctx.out, r) else {
+            const items = if (protocol.getField(r, "sessions")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
+            try ctx.out.print("{s:<20} {s:<10} {s:<10} {s}\n", .{ "SESSION", "AGENT", "TURN", "HARNESS SESSION" });
+            for (items) |row| try ctx.out.print("{s:<20} {s:<10} {s:<10} {s}\n", .{ protocol.getStr(row, "session") orelse "?", protocol.getStr(row, "agent") orelse "?", protocol.getStr(row, "turn") orelse "?", protocol.getStr(row, "harness_session") orelse "-" });
+        },
         .turn => {
             if (protocol.getBool(r, "detached") orelse false) {
                 if (json_out) try writeJson(ctx.out, r) else {

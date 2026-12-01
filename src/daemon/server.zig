@@ -247,6 +247,8 @@ const Exec = struct {
     coalesced: std.ArrayList(u8) = .empty,
     /// The turn's request, kept for one retry (TurnFinish.retry; gpa).
     turn_prompt: []u8 = &.{},
+    /// dx-env: the turn's agent session ("" = default), for a retry.
+    turn_session: []u8 = &.{},
     turn_timeout_s: ?u64 = null,
     turn_caller: be.Caller = .{ .uid = 0, .gid = 0 },
     retried: bool = false,
@@ -292,6 +294,17 @@ pub fn utf8Cut(s: []const u8, max: usize) []const u8 {
 /// children still writing) before the tree is killed and the turn ends.
 pub const turn_grace_ms: i64 = 2000;
 
+/// dx-env: one open `proc.attach` (strings in gpa).
+const Attach = struct {
+    conn_id: u32,
+    req_id: u64,
+    inst: []u8,
+    proc: []u8,
+    off: u64,
+};
+/// Bytes one attach sends per step at most (one chunk event each).
+const attach_chunk: usize = 32 * 1024;
+
 /// A `turn` waiting for an admission slot (card a2-admit). Strings in gpa.
 const QueuedTurn = struct {
     /// 0 = detached (`--detach`): no client; survives disconnects.
@@ -300,6 +313,8 @@ const QueuedTurn = struct {
     name: []u8,
     prompt: []u8,
     timeout_s: ?u64,
+    /// dx-env: the agent session (gpa; "" = default / the only one).
+    session: []u8 = &.{},
     uid: u32,
     gid: u32,
     /// Monotonic ms it was queued.
@@ -340,6 +355,9 @@ pub const Server = struct {
     waiters: std.ArrayList(Waiter) = .empty,
     pending_emits: std.ArrayList(PendingEmit) = .empty,
     execs: std.ArrayList(*Exec) = .empty,
+    /// dx-env: streamed `proc.attach` requests (pulled from the backend's
+    /// output rings each step while any is open).
+    attaches: std.ArrayList(Attach) = .empty,
     /// Killed execs not reaped yet (pidfd still open, retried each turn).
     reaping: std.ArrayList(*Exec) = .empty,
     next_id: u32 = 1,
@@ -411,6 +429,8 @@ pub const Server = struct {
         self.pending_emits.deinit(self.gpa);
         for (self.execs.items) |e| self.cancelExec(e);
         self.execs.deinit(self.gpa);
+        for (self.attaches.items) |at| self.freeAttach(at);
+        self.attaches.deinit(self.gpa);
         // Last chance: the processes were SIGKILLed; wait for each.
         for (self.reaping.items) |e| {
             reapBlocking(e.pidfd);
@@ -462,6 +482,7 @@ pub const Server = struct {
             due = @min(due, self.connDeadline(c.*));
         }
         if (self.reaping.items.len > 0) due = @min(due, now + 50);
+        if (self.attaches.items.len > 0) due = @min(due, now + 20);
         // Held emit replies: come back soon to flush the group commit.
         if (self.pending_emits.items.len > 0) due = @min(due, now + 2);
         for (self.execs.items) |e| if (e.turn != null and !e.timed_out) {
@@ -497,6 +518,7 @@ pub const Server = struct {
             self.drainBackend(ar.allocator());
             self.stopExecs(ar.allocator());
         };
+        if (self.attaches.items.len > 0) self.pumpAttaches();
         self.reapClosed();
         // Queued turns are dispatched here, after this iteration's reads
         // and EOFs, never inline while a request is being handled.
@@ -717,8 +739,66 @@ pub const Server = struct {
                 self.cancelExec(e);
             } else i += 1;
         }
+        i = 0;
+        while (i < self.attaches.items.len) {
+            if (self.attaches.items[i].conn_id == c.id) {
+                self.freeAttach(self.attaches.swapRemove(i));
+            } else i += 1;
+        }
         _ = self.conns.remove(c.id);
         self.freeConn(c);
+    }
+
+    fn freeAttach(self: *Server, at: Attach) void {
+        if (self.backend.vt.proc_attached) |f| f(self.backend.ptr, at.inst, at.proc, false);
+        self.gpa.free(at.inst);
+        self.gpa.free(at.proc);
+    }
+
+    /// Send each open attach what its process wrote since its offset; the
+    /// final reply once the process exited and all output went out.
+    fn pumpAttaches(self: *Server) void {
+        const rd = self.backend.vt.proc_read orelse return;
+        var i: usize = 0;
+        while (i < self.attaches.items.len) {
+            const at = &self.attaches.items[i];
+            const c = self.conns.get(at.conn_id) orelse {
+                self.freeAttach(self.attaches.swapRemove(i));
+                continue;
+            };
+            // A slow reader is not fed more until its queue drains.
+            if (c.closing or c.out.items.len > self.opts.max_out / 4) {
+                i += 1;
+                continue;
+            }
+            var ar = std.heap.ArenaAllocator.init(self.gpa);
+            defer ar.deinit();
+            const a = ar.allocator();
+            switch (rd(self.backend.ptr, a, at.inst, at.proc, at.off, attach_chunk)) {
+                .fail => |f| {
+                    self.sendFail(c, at.req_id, f);
+                    self.freeAttach(self.attaches.swapRemove(i));
+                    continue;
+                },
+                .ok => |ch| {
+                    if (ch.data.len > 0) self.queue(c, .{ .chunk = .{ .id = at.req_id, .stream = .stdout, .data = ch.data } });
+                    at.off = ch.next;
+                    if (ch.done) {
+                        var o = Obj.init(a);
+                        if (ch.exit_code) |x| o.int(a, "exit_code", x) catch {};
+                        if (ch.signal) |x| {
+                            o.int(a, "signal", x) catch {};
+                            o.int(a, "exit_code", 128 + x) catch {};
+                        }
+                        o.int(a, "offset", ch.next) catch {};
+                        self.sendResult(c, at.req_id, o.value());
+                        self.freeAttach(self.attaches.swapRemove(i));
+                        continue;
+                    }
+                },
+            }
+            i += 1;
+        }
     }
 
     fn reapClosed(self: *Server) void {
@@ -1089,6 +1169,11 @@ pub const Server = struct {
                 try o.int(a, "max_line", protocol.max_line);
                 try o.int(a, "max_data", protocol.max_data);
                 try o.int(a, "max_raw", protocol.max_raw);
+                // dx-env: features (ADR 0002 negotiation); a v0.2 client
+                // ignores the field.
+                var feats: std.json.Array = .init(a);
+                for (protocol.env_features) |f| try feats.append(.{ .string = f });
+                try o.put(a, "features", .{ .array = feats });
                 self.sendResult(c, req.id, o.value());
             },
             .ping => {
@@ -1384,6 +1469,157 @@ pub const Server = struct {
                     },
                 }
             },
+            .proc_start => {
+                const f = self.backend.vt.proc_start orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.start (feature proc)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const pname = protocol.getStr(p, "name") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.name (the process name) is required");
+                const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
+                if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
+                const env = (try protocol.getStrArray(a, p, "env")) orelse &.{};
+                if (protocol.getField(p, "pty") != null) return self.sendError(c, req.id, protocol.code.unsupported, "proc.start with a pty is not supported by this daemon yet (feature pty absent)");
+                switch (f(self.backend.ptr, a, .{ .uid = c.uid, .gid = c.gid }, name, .{ .name = pname, .argv = argv, .env = env, .cwd = protocol.getStr(p, "cwd"), .restart = protocol.getStr(p, "restart") orelse "never" })) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |pn| {
+                        var o = Obj.init(a);
+                        try o.str(a, "instance", name);
+                        try o.str(a, "proc", pn);
+                        try o.str(a, "state", "running");
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .proc_list => {
+                const f = self.backend.vt.proc_list orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.list (feature proc)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                switch (f(self.backend.ptr, a, name)) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |rows| {
+                        var arr: std.json.Array = .init(a);
+                        for (rows) |r| {
+                            var o = Obj.init(a);
+                            try o.str(a, "name", r.name);
+                            try o.str(a, "kind", r.kind);
+                            try o.str(a, "state", r.state);
+                            if (r.pid != 0) try o.int(a, "pid", r.pid);
+                            if (r.started_ms != 0) try o.int(a, "started_ms", r.started_ms);
+                            if (r.exit_code) |x| try o.int(a, "exit_code", x);
+                            if (r.signal) |x| try o.int(a, "signal", x);
+                            try o.int(a, "attached", r.attached);
+                            try o.int(a, "restarts", r.restarts);
+                            try o.int(a, "output_bytes", r.output_bytes);
+                            try arr.append(o.value());
+                        }
+                        var o = Obj.init(a);
+                        try o.put(a, "procs", .{ .array = arr });
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .proc_attach => {
+                const rd = self.backend.vt.proc_read orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.attach (feature proc)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                if (self.countFor(c.id).execs + self.attachesFor(c.id) >= self.opts.max_execs_per_conn)
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs/attaches on this connection (max {d})", .{self.opts.max_execs_per_conn}));
+                const since = protocol.getU64(p, "since") orelse 0;
+                // Validate now (unknown process: an error, not a stream).
+                switch (rd(self.backend.ptr, a, name, pname, since, 0)) {
+                    .fail => |e| return self.sendFail(c, req.id, e),
+                    .ok => {},
+                }
+                const in = try self.gpa.dupe(u8, name);
+                const pn = self.gpa.dupe(u8, pname) catch {
+                    self.gpa.free(in);
+                    return error.OutOfMemory;
+                };
+                self.attaches.append(self.gpa, .{ .conn_id = c.id, .req_id = req.id, .inst = in, .proc = pn, .off = since }) catch {
+                    self.gpa.free(in);
+                    self.gpa.free(pn);
+                    return error.OutOfMemory;
+                };
+                if (self.backend.vt.proc_attached) |f| f(self.backend.ptr, name, pname, true);
+            },
+            .proc_input => {
+                const f = self.backend.vt.proc_input orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.input (feature proc)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                const b64 = protocol.getStr(p, "data") orelse "";
+                const data = protocol.decodeBase64(a, b64) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return self.sendError(c, req.id, protocol.code.bad_params, "params.data is not valid base64"),
+                };
+                switch (f(self.backend.ptr, a, name, pname, data, protocol.getBool(p, "eof") orelse false)) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |n| {
+                        var o = Obj.init(a);
+                        try o.int(a, "written", n);
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .proc_signal => {
+                const f = self.backend.vt.proc_signal orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.signal (feature proc)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                switch (f(self.backend.ptr, a, name, pname, protocol.getStr(p, "signal") orelse "TERM")) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => self.sendResult(c, req.id, Obj.init(a).value()),
+                }
+            },
+            .session_open => {
+                const f = self.backend.vt.session_open orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support session.open (feature sessions)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const sn = protocol.getStr(p, "session") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.session is required");
+                const ag = protocol.getStr(p, "agent") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.agent is required");
+                switch (f(self.backend.ptr, a, name, .{ .session = sn, .agent = ag, .model = protocol.getStr(p, "model"), .tools = try protocol.getStrArray(a, p, "tools") })) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => {
+                        var o = Obj.init(a);
+                        try o.str(a, "instance", name);
+                        try o.str(a, "session", sn);
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .session_list => {
+                const f = self.backend.vt.session_list orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support session.list (feature sessions)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                switch (f(self.backend.ptr, a, name)) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |rows| {
+                        var arr: std.json.Array = .init(a);
+                        for (rows) |r| {
+                            var o = Obj.init(a);
+                            try o.str(a, "session", r.session);
+                            try o.str(a, "agent", r.agent);
+                            if (r.model) |x| try o.str(a, "model", x);
+                            if (r.harness_session) |x| try o.str(a, "harness_session", x);
+                            try o.str(a, "turn", r.turn);
+                            try arr.append(o.value());
+                        }
+                        var o = Obj.init(a);
+                        try o.put(a, "sessions", .{ .array = arr });
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
+            .session_close => {
+                const f = self.backend.vt.session_close orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support session.close (feature sessions)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const sn = protocol.getStr(p, "session") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.session is required");
+                switch (f(self.backend.ptr, a, name, sn)) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => self.sendResult(c, req.id, Obj.init(a).value()),
+                }
+            },
             .turn => {
                 const name = protocol.getStr(p, "instance") orelse protocol.getStr(p, "name") orelse
                     return self.sendError(c, req.id, protocol.code.bad_params, "params.instance (instance name) is required");
@@ -1394,17 +1630,18 @@ pub const Server = struct {
                 if (!detach and self.countFor(c.id).execs + self.queuedFor(c.id) >= self.opts.max_execs_per_conn)
                     return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running or queued execs/turns on this connection (max {d})", .{self.opts.max_execs_per_conn}));
                 const timeout_s = protocol.getU64(p, "timeout_s");
+                const session = protocol.getStr(p, "session");
                 // No admission control in this backend: start at once.
                 const slots = self.backend.turnSlots(a, name) orelse {
                     if (detach) return self.sendError(c, req.id, protocol.code.unsupported, "turn --detach needs turn admission, which this backend lacks");
-                    switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = timeout_s })) {
+                    switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = timeout_s, .session = session })) {
                         .fail => |f| self.sendFail(c, req.id, f),
                         .ok => |th| self.startTurn(c.id, c, req.id, name, th, .{ .uid = c.uid, .gid = c.gid }, prompt, timeout_s),
                     }
                     return;
                 };
                 self.turnq_timeout_ms = slots.queue_timeout_ms;
-                self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued);
+                self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued, session);
             },
         }
     }
@@ -1714,7 +1951,7 @@ pub const Server = struct {
     fn requeueTurn(self: *Server, a: std.mem.Allocator, e: *Exec) ?protocol.ErrorBody {
         const caller = e.turn_caller;
         const slots = self.backend.turnSlots(a, e.turn_name) orelse {
-            switch (self.backend.turn(a, caller, .{ .name = e.turn_name, .prompt = e.turn_prompt, .timeout_s = e.turn_timeout_s })) {
+            switch (self.backend.turn(a, caller, .{ .name = e.turn_name, .prompt = e.turn_prompt, .timeout_s = e.turn_timeout_s, .session = if (e.turn_session.len > 0) e.turn_session else null })) {
                 .fail => |f| return f,
                 .ok => |th| {
                     const before = self.execs.items.len;
@@ -1744,6 +1981,7 @@ pub const Server = struct {
             .created_ms = ck.created_ms,
             .owner = self.backend.owner(e.turn_name),
             .retried = true,
+            .session = if (e.turn_session.len > 0) (self.gpa.dupe(u8, e.turn_session) catch &.{}) else &.{},
         };
         _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
             self.gpa.free(nm);
@@ -1773,6 +2011,13 @@ pub const Server = struct {
         self.turnq_bytes -|= q.prompt.len;
         self.gpa.free(q.name);
         self.gpa.free(q.prompt);
+        self.gpa.free(q.session);
+    }
+
+    fn attachesFor(self: *const Server, conn_id: u32) usize {
+        var n: usize = 0;
+        for (self.attaches.items) |at| n += @intFromBool(at.conn_id == conn_id);
+        return n;
     }
 
     fn queuedFor(self: *const Server, conn_id: u32) usize {
@@ -1861,7 +2106,7 @@ pub const Server = struct {
     /// Nothing starts here: the next loop pass dispatches (pumpTurns) and
     /// then announces what still waits (`<inst>.turn.queued`, and the
     /// `--detach` reply).
-    fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32) void {
+    fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32, session: ?[]const u8) void {
         const ck = self.backend.turnCheck(a, name) orelse be.TurnCheck{};
         if (ck.err) |f| return self.sendFail(c, req_id, f);
         if (prompt.len == 0 or prompt.len > 128 * 1024)
@@ -1887,10 +2132,12 @@ pub const Server = struct {
             .since_ms = loop_mod.nowMs(),
             .created_ms = ck.created_ms,
             .owner = self.backend.owner(name),
+            .session = if (session) |sn| (self.gpa.dupe(u8, sn) catch &.{}) else &.{},
         };
         _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
             self.gpa.free(nm);
             self.gpa.free(pr);
+            self.gpa.free(q.session);
             return self.sendError(c, req_id, protocol.code.internal, "out of memory");
         };
         self.turnq_bytes += pr.len;
@@ -2035,7 +2282,7 @@ pub const Server = struct {
         defer self.freeQueued(q);
         const conn: ?*Conn = if (q.conn_id != 0) self.conns.get(q.conn_id) else null;
         const reply: ?*Conn = if (q.reply_conn != 0) self.conns.get(q.reply_conn) else null;
-        switch (self.backend.turn(a, .{ .uid = q.uid, .gid = q.gid }, .{ .name = q.name, .prompt = q.prompt, .timeout_s = q.timeout_s })) {
+        switch (self.backend.turn(a, .{ .uid = q.uid, .gid = q.gid }, .{ .name = q.name, .prompt = q.prompt, .timeout_s = q.timeout_s, .session = if (q.session.len > 0) q.session else null })) {
             .fail => |f| {
                 if (conn) |cn| {
                     self.sendFail(cn, q.req_id, f);
@@ -2063,6 +2310,7 @@ pub const Server = struct {
                 const before = self.execs.items.len;
                 self.startTurn(q.conn_id, conn, q.req_id, q.name, th, .{ .uid = q.uid, .gid = q.gid }, q.prompt, q.timeout_s);
                 if (q.retried and self.execs.items.len > before) self.execs.items[self.execs.items.len - 1].retried = true;
+                if (q.session.len > 0 and self.execs.items.len > before) self.execs.items[self.execs.items.len - 1].turn_session = self.gpa.dupe(u8, q.session) catch &.{};
             },
         }
     }
@@ -2478,6 +2726,7 @@ pub const Server = struct {
         self.gpa.free(e.turn_name);
         self.gpa.free(e.inst);
         self.gpa.free(e.turn_prompt);
+        self.gpa.free(e.turn_session);
         e.coalesced.deinit(self.gpa);
         closeFd(e.oom_fd);
         closeFd(e.cg_fd);

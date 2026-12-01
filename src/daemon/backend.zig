@@ -121,6 +121,58 @@ pub const TurnRequest = struct {
     prompt: []const u8,
     /// null = config agents.turn_timeout.
     timeout_s: ?u64 = null,
+    /// dx-env: the agent session; null = `default` (or the only one).
+    session: ?[]const u8 = null,
+};
+
+/// dx-env (`proc.*`, `session.*`): one row of `proc.list`.
+pub const ProcRow = struct {
+    name: []const u8,
+    kind: []const u8,
+    state: []const u8,
+    pid: i32 = 0,
+    started_ms: i64 = 0,
+    exit_code: ?i32 = null,
+    signal: ?i32 = null,
+    attached: u32 = 0,
+    restarts: u32 = 0,
+    output_bytes: u64 = 0,
+};
+
+/// dx-env: what `proc.start` asks for (the server parses the wire params).
+pub const ProcStart = struct {
+    name: []const u8,
+    argv: []const []const u8,
+    env: []const []const u8 = &.{},
+    cwd: ?[]const u8 = null,
+    restart: []const u8 = "never",
+    pty: bool = false,
+};
+
+/// dx-env: a slice of a process's output ring (`proc.attach`).
+pub const ProcChunk = struct {
+    data: []const u8,
+    next: u64,
+    from: u64,
+    done: bool = false,
+    exit_code: ?i32 = null,
+    signal: ?i32 = null,
+};
+
+/// dx-env: one row of `session.list`.
+pub const SessionRow = struct {
+    session: []const u8,
+    agent: []const u8,
+    model: ?[]const u8 = null,
+    harness_session: ?[]const u8 = null,
+    turn: []const u8 = "idle",
+};
+
+pub const SessionOpen = struct {
+    session: []const u8,
+    agent: []const u8,
+    model: ?[]const u8 = null,
+    tools: ?[]const []const u8 = null,
 };
 
 /// Turn admission (card a2-admit): whether one more turn may start now.
@@ -243,7 +295,7 @@ pub const ExecHandle = struct {
     /// count rose was OOM-killed (result reason "oom").
     oom_fd: i32 = -1,
     oom_base: u64 = 0,
-    /// The exec's own child cgroup (`<instance>/exec-<seq>`, dir fd; -1 =
+    /// The exec's own child cgroup (`<instance>/x-<seq>`, dir fd; -1 =
     /// none). A storage stop writes its cgroup.kill (jf2-root2).
     cg_fd: i32 = -1,
 };
@@ -422,6 +474,20 @@ pub const Backend = struct {
         /// Each agent instance's last turn result saved by an earlier run
         /// (asked once at server start). Optional: null = none kept.
         last_results: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const SavedResult = null,
+        /// dx-env (feature `proc`): named processes of an instance. All
+        /// optional: null = the method answers unsupported.
+        proc_start: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, caller: Caller, instance: []const u8, spec: ProcStart) Outcome([]const u8) = null,
+        proc_list: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) Outcome([]const ProcRow) = null,
+        proc_signal: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, signal: []const u8) Outcome(void) = null,
+        proc_input: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, data: []const u8, eof: bool) Outcome(usize) = null,
+        /// Output of `proc` from byte offset `since` (at most `max`).
+        proc_read: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize) Outcome(ProcChunk) = null,
+        /// An attach began (up) or ended (down): bookkeeping only.
+        proc_attached: ?*const fn (ptr: *anyopaque, instance: []const u8, proc: []const u8, up: bool) void = null,
+        /// dx-env (feature `sessions`).
+        session_open: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, spec: SessionOpen) Outcome(void) = null,
+        session_list: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) Outcome([]const SessionRow) = null,
+        session_close: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, session: []const u8) Outcome(void) = null,
     };
 
     pub fn hasSeqAllocator(b: Backend) bool {

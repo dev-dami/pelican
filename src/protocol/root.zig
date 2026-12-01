@@ -53,20 +53,49 @@ pub const Method = enum {
     hello,
     /// One agent turn (card a2-turn): streams `<inst>.agent.*` events.
     turn,
+    /// Named processes of an instance (card dx-env, feature `proc`).
+    proc_start,
+    proc_list,
+    /// Streamed: replays the output ring from `since`, then live output.
+    proc_attach,
+    proc_input,
+    proc_signal,
+    /// Agent sessions of an instance (card dx-env, feature `sessions`).
+    session_open,
+    session_list,
+    session_close,
+
+    /// Dotted wire names (`config.reload`, `proc.start`, ...).
+    const dotted = [_]struct { m: Method, w: []const u8 }{
+        .{ .m = .config_reload, .w = "config.reload" },
+        .{ .m = .proc_start, .w = "proc.start" },
+        .{ .m = .proc_list, .w = "proc.list" },
+        .{ .m = .proc_attach, .w = "proc.attach" },
+        .{ .m = .proc_input, .w = "proc.input" },
+        .{ .m = .proc_signal, .w = "proc.signal" },
+        .{ .m = .session_open, .w = "session.open" },
+        .{ .m = .session_list, .w = "session.list" },
+        .{ .m = .session_close, .w = "session.close" },
+    };
 
     pub fn wireName(m: Method) []const u8 {
-        return switch (m) {
-            .config_reload => "config.reload",
-            else => @tagName(m),
-        };
+        inline for (dotted) |d| if (m == d.m) return d.w;
+        return @tagName(m);
     }
 
     pub fn fromWire(s: []const u8) ?Method {
-        if (std.mem.eql(u8, s, "config.reload")) return .config_reload;
-        if (std.mem.eql(u8, s, "config_reload")) return null;
+        inline for (dotted) |d| {
+            if (std.mem.eql(u8, s, d.w)) return d.m;
+            // The underscore spelling is never accepted.
+            if (std.mem.eql(u8, s, @tagName(d.m))) return null;
+        }
         return std.meta.stringToEnum(Method, s);
     }
 };
+
+/// Features of card dx-env this daemon implements (hello/status
+/// `features`; ADR 0002 "protocol negotiation").
+pub const env_features = [_][]const u8{ "proc", "sessions" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -561,6 +590,33 @@ const param_rules = [_]ParamRule{
     .{ .method = .await, .key = "topic", .kind = .string },
     .{ .method = .await, .key = "timeout_ms", .kind = .uint },
     .{ .method = .await, .key = "count", .kind = .uint },
+    .{ .method = .spawn, .key = "session", .kind = .string },
+    .{ .method = .turn, .key = "session", .kind = .string },
+    .{ .method = .proc_start, .key = "instance", .kind = .string },
+    .{ .method = .proc_start, .key = "name", .kind = .string },
+    .{ .method = .proc_start, .key = "argv", .kind = .str_array },
+    .{ .method = .proc_start, .key = "env", .kind = .str_array },
+    .{ .method = .proc_start, .key = "cwd", .kind = .string },
+    .{ .method = .proc_start, .key = "restart", .kind = .string },
+    .{ .method = .proc_list, .key = "instance", .kind = .string },
+    .{ .method = .proc_attach, .key = "instance", .kind = .string },
+    .{ .method = .proc_attach, .key = "proc", .kind = .string },
+    .{ .method = .proc_attach, .key = "since", .kind = .uint },
+    .{ .method = .proc_input, .key = "instance", .kind = .string },
+    .{ .method = .proc_input, .key = "proc", .kind = .string },
+    .{ .method = .proc_input, .key = "data", .kind = .string },
+    .{ .method = .proc_input, .key = "eof", .kind = .boolean },
+    .{ .method = .proc_signal, .key = "instance", .kind = .string },
+    .{ .method = .proc_signal, .key = "proc", .kind = .string },
+    .{ .method = .proc_signal, .key = "signal", .kind = .string },
+    .{ .method = .session_open, .key = "instance", .kind = .string },
+    .{ .method = .session_open, .key = "session", .kind = .string },
+    .{ .method = .session_open, .key = "agent", .kind = .string },
+    .{ .method = .session_open, .key = "model", .kind = .string },
+    .{ .method = .session_open, .key = "tools", .kind = .str_array },
+    .{ .method = .session_list, .key = "instance", .kind = .string },
+    .{ .method = .session_close, .key = "instance", .kind = .string },
+    .{ .method = .session_close, .key = "session", .kind = .string },
 };
 
 fn kindOk(v: std.json.Value, kind: ParamKind) bool {
@@ -733,6 +789,10 @@ test "version and method names are stable" {
     try testing.expectEqual(Method.config_reload, Method.fromWire("config.reload").?);
     try testing.expectEqual(Method.await, Method.fromWire("await").?);
     try testing.expect(Method.fromWire("nope") == null);
+    try testing.expectEqual(Method.proc_start, Method.fromWire("proc.start").?);
+    try testing.expect(Method.fromWire("proc_start") == null);
+    try testing.expect(Method.fromWire("session_open") == null);
+    try testing.expectEqualStrings("session.list", Method.session_list.wireName());
     const r: Request = .{ .id = 1, .method = .spawn };
     try testing.expectEqual(version, r.v);
 }
