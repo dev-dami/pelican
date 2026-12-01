@@ -375,17 +375,24 @@ reservation is a floor, not a ceiling: while the pool has room a live
 turn's `memory.high` is its memory_max, and when a live turn's memory goes
 past its reservation the reservation grows in place (its peak plus 1/8, at
 most memory_max; daemon log `reservation grown to`), which holds new turns
-until it is released. Live peaks also teach the per-kind estimate during
-the turn (bounded steps, raise only), so a cold learner catches up within
-the first wave; finished turns teach it only when they succeeded, and one
-odd turn moves an estimate by at most 1.41x. Under real pool pressure the
-order is: grow live turns (oldest first) → evict idle residents → hold new
-turns → fail a stalled turn. A live turn throttled at its `memory.high`
-(memory.events `high` rising 50/s or more, memory.pressure full avg10 40%
-or more) while the pool cannot raise it to its memory_max sends
-`<instance>.turn.stalled` after 20 s and fails after 60 s with `turn
-stalled: out of memory headroom (pool X MiB, instance ...)` instead of
-running to `agents.turn_timeout`. All keys apply live
+until it is released. Live turns share the pool's room in proportion to
+what each still lacks, and their `memory.high`s plus the other residents'
+usage plus the daemon's own share stay under the parent's memory.max less
+`lend_reserve`, checked every plan. A turn's reservation is never more
+than what the pool could give it with no turn live (never less than the
+kind's prior), so even a cold kind with memory_max = host.memory starts
+its first turn. A turn that succeeds teaches the per-kind estimate; one
+that fails teaches its memory peak once; one odd turn moves an estimate by
+at most 1.41x, and estimates fade back toward the priors with a 6 h
+half-life. They are kept in `<data_dir>/admission.json` (read only if it
+is a regular file of the daemon's user, not group/other-writable). Under
+real pool pressure the order is: grow live turns → evict idle residents →
+hold new turns → fail a stalled turn. A live turn the pool starves (its
+`memory.high` under its memory_max and its memory.max, pressing on it with
+almost no CPU progress) sends `<instance>.turn.stalled` after 20 s and,
+once no idle resident or older turn can give it room, fails after 120 s
+with `turn stalled: out of memory headroom (pool X MiB, instance ...)`
+instead of running to `agents.turn_timeout`. All keys apply live
 (`pelican config set governor.max_live_turns=8`). `pelican status` shows
 `turns: live L/K`, the queue, the learned numbers and the PSI gate.
 `pelican turn --detach` returns once the turn is queued or started; follow it

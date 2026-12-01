@@ -436,6 +436,31 @@ if [[ $CN -gt 0 ]]; then
     learned_c="$(P status --json 2>/dev/null | jq -c '.turns // .result.turns | {limit,k_memory,k_cpu,binding,m_live,learned_turns}')"
     diag "phase C: learned after: $learned_c"
   fi
+  # Phase C2 (r181): the same heavy burst after a restart WITH the learner
+  # loaded from admission.json (warm: m_live learned from phase C, clamped
+  # to what zero live turns leave, decayed for the seconds since).
+  kill -TERM "$daemon_pid"; for _ in $(seq 150); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+  check "phase C2: the learner was saved at stop" test -s "$PELICAN_DATA_DIR/admission.json"
+  log_c2=$(wc -l <"$logf")
+  check "phase C2: daemon restarted with the saved learner" start_daemon || diag "$(tail -20 "$logf")"
+  check "phase C2: learned estimates loaded from admission.json" bash -c 'tail -n +"$(($2 + 1))" "$1" | grep -aq "learned estimates loaded from admission.json"' _ "$logf" "$log_c2" \
+    || diag "$(tail -n +"$((log_c2 + 1))" "$logf" | grep -a admission | head -3)"
+  diag "$(P status 2>/dev/null | grep 'turns:')"
+  oom_c2="$(sed -n 's/^oom_kill //p' "$base/memory.events" 2>/dev/null)"
+  tc2=$(date +%s)
+  run_driver c2 burst 2 "$heavy_csv" BURST_TURNS=1
+  sc2="$work/sum-c2.json"
+  check "phase C2: driver finished" test -s "$sc2" || diag "$(tail -5 "$work/driver-c2.err")"
+  if [[ -s $sc2 ]]; then
+    nt="$(J .turns "$sc2")"; nf="$(J '.failed | length' "$sc2")"
+    check "phase C2: $CN heavy-tool turns at once after a warm restart: 0 failed ($nt turns in $(( $(date +%s) - tc2 )) s, $nf failed)" \
+      test "$nt" -eq "$CN" -a "$nf" -eq 0 -a "$(J .not_run "$sc2")" -eq 0 || diag "$(J -c '.failed[:5]' "$sc2")"
+    oom_c3="$(sed -n 's/^oom_kill //p' "$base/memory.events" 2>/dev/null)"
+    cbud="$(numfmt --from=iec "${CMEM%iB}" 2>/dev/null || echo 0)"
+    check "phase C2: memory of the pelican cgroup <= host.memory (max sampled $(( $(J .mem_max "$sc2") >> 20 )) MiB; oom_kill ${oom_c2:-?} -> ${oom_c3:-?})" \
+      test "$(J .mem_max "$sc2")" -gt 0 -a "$(J .mem_max "$sc2")" -le "$cbud" -a "${oom_c3:-1}" -eq "${oom_c2:-0}"
+    diag "phase C2: sampler max live $(J .live_max "$sc2"), K $(J .limit_min "$sc2")..$(J .limit_max "$sc2")"
+  fi
 fi
 
 # Memory and processes after the run.

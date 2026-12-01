@@ -306,6 +306,9 @@ pub const Modules = struct {
     /// The governor's last failed write of the parent memory.max ("" = none).
     mem_err: [96]u8 = undefined,
     mem_err_len: usize = 0,
+    /// A parent memory.max decrease is held until a fresh raw reading fits
+    /// (said once per hold).
+    parent_lower_held: bool = false,
     /// drift.json: hash of what was last written, next check time.
     drift_hash: u64 = 0,
     drift_next_ms: i64 = 0,
@@ -559,7 +562,7 @@ pub const Modules = struct {
         };
     }
 
-    fn govSettings(self: *Modules) governor.Settings {
+    pub fn govSettings(self: *Modules) governor.Settings {
         const c = self.cfg;
         var s: governor.Settings = .{
             .preemption = c.scheduler.preemption,
@@ -1675,6 +1678,9 @@ pub const Modules = struct {
     pub const GovernorLoad = struct {
         /// Sum of memory_min of residents (`floorsInUse`).
         floors: u64,
+        /// The same over residents that are not live turns (what stays with
+        /// no turn live; admit.zeroLiveRoom).
+        floors_other: u64 = 0,
         /// Residents counted against max_active.
         active: u32,
         /// `name` is one of them.
@@ -1690,13 +1696,14 @@ pub const Modules = struct {
     /// whether `name` is already one, and how long the first slot victim
     /// has been idle. On error it fails closed.
     pub fn governorLoad(self: *Modules, a: std.mem.Allocator, name: []const u8) GovernorLoad {
-        const snap = self.snapshot(a, null) catch return .{ .floors = std.math.maxInt(u64), .active = std.math.maxInt(u32), .resident = false };
+        const snap = self.snapshot(a, null) catch return .{ .floors = std.math.maxInt(u64), .floors_other = std.math.maxInt(u64), .active = std.math.maxInt(u32), .resident = false };
         var out: GovernorLoad = .{ .floors = 0, .active = 0, .resident = false };
         const pol = self.gov.policy;
         var victim: ?*const governor.Instance = null;
         for (snap.instances) |*i| {
             if (i.state == .evicted) continue;
             out.floors +|= i.memory_min;
+            if (!self.adm.live.contains(i.id)) out.floors_other +|= i.memory_min;
             out.active +|= 1;
             if (std.mem.eql(u8, i.id, name)) out.resident = true;
             if (i.state == .running) continue;
@@ -1789,6 +1796,9 @@ pub const Modules = struct {
             // charge, and a limit under it that reclaim cannot reach (dirty
             // cache, slab) would OOM-kill instead.
             snap.parent_memory_raw = cgroup.memoryCurrent(self.io, t.base) catch null;
+            // r181: a failed raw read must not fall back to the committed
+            // figure for the shrink (nor for the live-turn overhead).
+            snap.parent_raw_failed = snap.parent_memory_raw == null;
             snap.parent_memory_max = readMax(t.base.fd, "memory.max") orelse 0;
             if (cgroup.readPressure(self.io, t.base)) |p| {
                 snap.psi = .{ .some_avg10 = p.some_avg10, .full_avg10 = p.full_avg10 };
@@ -1923,7 +1933,18 @@ pub const Modules = struct {
             _ = plan.parent.high;
             cgroup.fs.write(t.base.fd, "memory.high", "max") catch |e|
                 self.say("governor: parent memory.high: {s}", .{@errorName(e)});
-            if (cgroup.fs.write(t.base.fd, "memory.max", fmtMax(&buf, plan.parent.max))) {
+            // r181: lowering the parent max is decided on a raw reading taken
+            // before the child limits above were written; read it again now
+            // and keep the applied max while the charge is still over the
+            // new one (or cannot be read): the next plan retries.
+            const applied = readMax(t.base.fd, "memory.max");
+            const lowering = if (applied) |ap| plan.parent.max < ap else false;
+            const raw_now: ?u64 = if (lowering) (cgroup.memoryCurrent(self.io, t.base) catch null) else null;
+            if (lowering and (raw_now == null or raw_now.? > plan.parent.max)) {
+                if (!self.parent_lower_held) self.say("governor: parent memory.max stays {d} MiB for now: the raw charge ({s}) is over the new {d} MiB", .{ applied.? >> 20, if (raw_now) |r| std.fmt.bufPrint(&buf, "{d} MiB", .{r >> 20}) catch "?" else "unreadable", plan.parent.max >> 20 });
+                self.parent_lower_held = true;
+            } else if (cgroup.fs.write(t.base.fd, "memory.max", fmtMax(&buf, plan.parent.max))) {
+                self.parent_lower_held = false;
                 self.mem_err_len = 0;
             } else |e| {
                 self.say("governor: parent memory.max: {s}", .{@errorName(e)});
@@ -5747,6 +5768,54 @@ test "a2-e2e: turn floors are fixed at admission, fit the strict pool with resid
     try std.testing.expectEqual(@as(u64, 0), admission.inputs(m).outstanding);
 }
 
+test "r181: a cold kind with memory_max = host.memory (strict) is not blocked from its own first turn" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // host.memory 1 GiB, strict: floor pool 1024 - 256 = 768 MiB. A cold
+    // claude reserved its memory_max (1 GiB) and could never start.
+    const toml =
+        \\[host]
+        \\memory = "1GiB"
+        \\[instance]
+        \\memory_min = "8MiB"
+        \\memory_default = "1GiB"
+        \\memory_max = "1GiB"
+        \\[scheduler]
+        \\hard_limit_mode = "strict"
+        \\[governor]
+        \\max_live_turns = 8
+        \\
+    ;
+    const m = try testModules(a, toml, .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const b = m.backend();
+    const MiB: u64 = 1 << 20;
+    try std.testing.expectEqual(768 * MiB, m.floorPool());
+    try std.testing.expect(b.spawn(a, .{ .name = "c0" }) == .ok);
+    try turn_mod.writeMeta(m, a, "c0", .{ .kind = "claude" });
+    try std.testing.expect(b.spawn(a, .{ .name = "c1" }) == .ok);
+    try turn_mod.writeMeta(m, a, "c1", .{ .kind = "claude" });
+    try std.testing.expectEqual(@as(u64, 0), m.adm.learner.turns[0]); // cold
+    // Held to what zero live turns leave: the floor pool less the 10%
+    // lend_reserve cushion (691.2 MiB), never below the prior.
+    const r = admission.reservation(m, "c0", .claude);
+    try std.testing.expect(r > 690 * MiB and r < 692 * MiB);
+    const sl = admission.slots(m, a, "c0");
+    try std.testing.expect(sl.open); // the first turn starts
+    defer m.turns.map.clearAndFree(m.gpa);
+    const fake: *turn_mod.Turn = @ptrFromInt(@alignOf(turn_mod.Turn));
+    try m.turns.map.put(m.gpa, "c0", fake);
+    admission.started(m, "c0", .claude, -1, 1, r);
+    // The next cold turn waits for it (its floor holds the pool), but its
+    // own reservation is still what zero live turns would leave.
+    try std.testing.expect(!admission.slots(m, a, "c1").open);
+    try std.testing.expectEqual(r, admission.reservation(m, "c1", .claude));
+    _ = m.turns.map.remove("c0");
+    admission.finished(m, "c0", 1, -1, false);
+    try std.testing.expect(admission.slots(m, a, "c1").open);
+}
+
 test "jf2-mem: the learner is saved beneath the data dir and loaded at start; a corrupt file falls back to the priors" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
@@ -5756,7 +5825,7 @@ test "jf2-mem: the learner is saved beneath the data dir and loaded at start; a 
     const MiB: u64 = 1 << 20;
     const cfg = admission.config(m);
     for (0..30) |_| m.adm.learner.observe(cfg, .{ .kind = .codex, .cpu_usec = 1_000_000, .peak = 190 * MiB, .wall_ms = 9000 });
-    m.adm.learner.observeLive(cfg, .claude, 240 * MiB, 7);
+    m.adm.learner.observeLive(cfg, .claude, 240 * MiB, 7, 0);
     const want = m.adm.learner;
     m.adm.dirty = true;
     admission.saveLearner(m);
@@ -5766,6 +5835,12 @@ test "jf2-mem: the learner is saved beneath the data dir and loaded at start; a 
     try std.testing.expectEqual(want.m_live, m.adm.learner.m_live);
     try std.testing.expectEqual(want.turns, m.adm.learner.turns);
     try std.testing.expect(m.adm.learner.mLive(cfg, .codex) > 150 * MiB); // not the 72 MiB prior
+    // r181: a group/other-writable file is not trusted (nor read).
+    _ = linux.fchmodat(m.data_fd, admission.state_file, 0o666);
+    m.adm.learner = .{};
+    admission.loadLearner(m);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, m.adm.learner.m_live);
+    _ = linux.fchmodat(m.data_fd, admission.state_file, 0o600);
     // A corrupt file: ignored, priors kept.
     const fd: i32 = @intCast(linux.openat(m.data_fd, admission.state_file, .{ .ACCMODE = .WRONLY, .TRUNC = true, .CLOEXEC = true }, 0));
     _ = linux.write(fd, "{garbage", 8);

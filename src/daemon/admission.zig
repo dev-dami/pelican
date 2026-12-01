@@ -48,8 +48,6 @@ pub const Live = struct {
     floor: u64 = 0,
     /// Committed memory max sampled: the turn's need so far (jf2-mem).
     max_committed: u64 = 0,
-    /// Peak last fed to the learner while live (observeLive).
-    fed_peak: u64 = 0,
     stall: admit.Stall = .{},
 };
 
@@ -96,14 +94,41 @@ fn group(fd: i32) cgroup.Group {
 
 /// The reservation a turn of `kind` on `name` gets if admitted now: the
 /// kind's m_live, at least instance.memory_min (the governor never
-/// guarantees less) and at most the instance's memory_max. It is also the
-/// turn's governor floor.
+/// guarantees less) and at most the instance's memory_max, then held to
+/// what is achievable with no turn live (admit.clampReserve, never below
+/// the prior). It is also the turn's governor floor.
 pub fn reservation(m: *Modules, name: []const u8, kind: admit.Kind) u64 {
-    const meta = m.st.get(name) catch return @max(m.adm.learner.mLive(config(m), kind), m.cfg.instance.memory_min);
+    var arena: std.heap.ArenaAllocator = .init(m.gpa);
+    defer arena.deinit();
+    const load = m.governorLoad(arena.allocator(), name);
+    return reservationIn(m, name, kind, zeroLiveRoom(m, load));
+}
+
+/// admit.zeroLiveRoom from the daemon's measurements: the floor pool less
+/// the floors of residents that are not live turns, and the parent's
+/// headroom plus what live turns commit now.
+pub fn zeroLiveRoom(m: *Modules, load: Modules.GovernorLoad) u64 {
+    var live_used: u64 = 0;
+    var it = m.adm.live.valueIterator();
+    while (it.next()) |lv| live_used +|= lv.cur;
+    const hr = if (m.tree) |t| headroom(t.base.fd) else std.math.maxInt(u64);
+    const gs = m.govSettings();
+    const fp = m.floorPool();
+    const lend: u64 = if (gs.memory_elastic) @intFromFloat(@as(f64, @floatFromInt(fp)) * std.math.clamp(gs.lend_reserve, 0, 1)) else 0;
+    return admit.zeroLiveRoom(fp, load.floors_other, hr, live_used, lend);
+}
+
+pub fn reservationIn(m: *Modules, name: []const u8, kind: admit.Kind, room: u64) u64 {
+    const cfg = config(m);
+    const prior = @max(cfg.prior(kind), m.cfg.instance.memory_min);
+    const meta = m.st.get(name) catch return admit.clampReserve(@max(m.adm.learner.mLive(cfg, kind), m.cfg.instance.memory_min), prior, room);
     // Cold start (jf2-mem): a kind with too few finished turns reserves
     // the instance's memory_max (Learner.reserveFor).
-    const r = @max(m.adm.learner.reserveFor(config(m), kind, meta.memory_max), m.cfg.instance.memory_min);
-    return if (meta.memory_max > 0) @min(r, meta.memory_max) else r;
+    const r0 = @max(m.adm.learner.reserveFor(cfg, kind, meta.memory_max), m.cfg.instance.memory_min);
+    const r = if (meta.memory_max > 0) @min(r0, meta.memory_max) else r0;
+    // r181: a cold memory_max (or a learned m_live) over what the pool can
+    // ever hold would block the kind's first turn for ever.
+    return admit.clampReserve(r, prior, room);
 }
 
 /// A turn started on `name` (its instance cgroup fd, -1 = none) with the
@@ -142,7 +167,18 @@ pub fn finished(m: *Modules, name: []const u8, token: usize, cg_fd: i32, learn: 
     m.adm.live.removeByPtr(kv.key_ptr);
     m.gpa.free(key);
     releaseFloor(m, name);
-    if (!learn or cg_fd < 0) return;
+    const now_wall = loop_mod.wallMs();
+    if (!learn) {
+        // r181: a turn that did not succeed teaches memory once, with its
+        // final peak (committed max sampled): never one step per growth.
+        const final_peak = if (cg_fd >= 0) (if (cgroup.stats(group(cg_fd))) |s| @max(lv.max_committed, s.committed) else |_| lv.max_committed) else lv.max_committed;
+        if (final_peak > m.adm.learner.mLive(config(m), lv.kind)) {
+            m.adm.learner.observeLive(config(m), lv.kind, final_peak, std.hash.Wyhash.hash(0, name) | 1, now_wall);
+            m.adm.dirty = true;
+        }
+        return;
+    }
+    if (cg_fd < 0) return;
     const s = cgroup.stats(group(cg_fd)) catch return;
     // memory.peak is the cgroup's lifetime peak (kernel 6.8 cannot reset
     // it): above its value at the start, it is this turn's; else the turn
@@ -158,6 +194,7 @@ pub fn finished(m: *Modules, name: []const u8, token: usize, cg_fd: i32, learn: 
         .wall_ms = wall,
         .stall_ms = (s.cpu_pressure.full.total_us -| lv.stall0) / 1000,
         .inst = std.hash.Wyhash.hash(0, name) | 1,
+        .now_ms = now_wall,
     });
 }
 
@@ -182,12 +219,11 @@ pub fn reserved(m: *const Modules) u64 {
 }
 
 /// Each governor tick, per live turn (jf2-mem): sample its memory; past
-/// its reservation, grow the reservation in place (admission and the
-/// governor floor count it at once, so new turns hold) and feed the peak
-/// to the learner; run stall detection. Then save the learner if due.
+/// its reservation, grow the reservation in place (admission counts it at
+/// once, so new turns hold); run stall detection. The learner hears of
+/// the turn once, when it ends (`finished`). Then save the learner if due.
 pub fn sample(m: *Modules) void {
     const now = loop_mod.nowMs();
-    const cfg = config(m);
     var it = m.adm.live.iterator();
     while (it.next()) |kv| {
         const name = kv.key_ptr.*;
@@ -206,13 +242,6 @@ pub fn sample(m: *Modules) void {
             m.say("turn on {s}: memory peak {d} MiB over its reservation {d} MiB; reservation grown to {d} MiB (new turns hold while it is in use)", .{ name, peak >> 20, lv.reserve >> 20, grown >> 20 });
             lv.reserve = grown;
         }
-        // Feed the learner on the first pass over its estimate and then on
-        // each 1/4 growth: a few bounded steps per turn, not one per tick.
-        if (peak > m.adm.learner.mLive(cfg, lv.kind) and peak > lv.fed_peak +| lv.fed_peak / 4) {
-            m.adm.learner.observeLive(cfg, lv.kind, peak, std.hash.Wyhash.hash(0, name) | 1);
-            lv.fed_peak = peak;
-            m.adm.dirty = true;
-        }
         stallCheck(m, name, lv, g.*, s, now);
     }
     if (m.adm.dirty and now - m.adm.saved_ms >= save_every_ms) saveLearner(m);
@@ -224,24 +253,32 @@ const save_every_ms: i64 = 5_000;
 /// what was learned instead of dropping back to the priors.
 pub const state_file = "admission.json";
 
-/// Stall detection (admit.Stall): a live turn whose memory.high events
-/// rise fast, with memory PSI full high, while the governor could not give
-/// it its memory_max (the pool is short), is reported after 20 s
-/// (`<instance>.turn.stalled`) and failed after 60 s.
+/// Stall thresholds (admit defaults; unit tests shorten them).
+pub var stall_limits: admit.Stall.Limits = .{};
+
+/// Stall detection (admit.Stall, r181): a live turn the POOL blocks (its
+/// memory.high under both its memory_max and its applied memory.max) that
+/// presses on memory.high with almost no CPU progress is reported after
+/// 20 s (`<instance>.turn.stalled`) and failed after 120 s, but only once
+/// no idle resident is left to evict and no older live turn holds room it
+/// does not use (the governor's split hands that room over first).
 fn stallCheck(m: *Modules, name: []const u8, lv: *Live, g: cgroup.Group, s: cgroup.Stats, now: i64) void {
     const high = readHigh(g.fd);
-    const tight = lv.memory_max == 0 or high < lv.memory_max;
-    const v = lv.stall.step(.{ .now_ms = now, .high_events = s.events_high, .psi_full = s.memory_pressure.full.avg10, .pool_tight = tight });
+    const hard = readMaxKnob(g.fd);
+    const blocked = (lv.memory_max == 0 or high < lv.memory_max) and high < hard;
+    const due = if (lv.stall.since_ms) |since| now - since >= stall_limits.fail_ms else false;
+    const may_fail = !due or !othersCanYield(m, name, lv);
+    const v = lv.stall.stepWith(.{ .now_ms = now, .high_events = s.events_high, .psi_full = s.memory_pressure.full.avg10, .cpu_usec = s.cpu_usage_usec, .pool_blocked = blocked, .may_fail = may_fail }, stall_limits);
     if (v != .report and v != .fail) return;
     const oa = m.out_arena.allocator();
     const reason = std.fmt.allocPrint(oa, "out of memory headroom (pool {d} MiB, instance {s} at {d} MiB of memory.high {d} MiB, memory_max {d} MiB; memory.pressure full {d:.0}%)", .{ m.floorPool() >> 20, name, s.memory_current >> 20, high >> 20, lv.memory_max >> 20, s.memory_pressure.full.avg10 }) catch "out of memory headroom";
     if (v == .report) {
-        m.say("turn on {s}: stalled for {d} s: {s}; it fails after {d} s more", .{ name, @divTrunc(admit.stall_report_ms, 1000), reason, @divTrunc(admit.stall_fail_ms - admit.stall_report_ms, 1000) });
+        m.say("turn on {s}: stalled for {d} s: {s}; it fails after {d} s more", .{ name, @divTrunc(stall_limits.report_ms, 1000), reason, @divTrunc(stall_limits.fail_ms - stall_limits.report_ms, 1000) });
         var o = protocol.Obj.init(oa);
         o.str(oa, "instance", name) catch {};
         o.str(oa, "reason", reason) catch {};
-        o.int(oa, "stalled_ms", admit.stall_report_ms) catch {};
-        o.int(oa, "fails_in_ms", admit.stall_fail_ms - admit.stall_report_ms) catch {};
+        o.int(oa, "stalled_ms", stall_limits.report_ms) catch {};
+        o.int(oa, "fails_in_ms", stall_limits.fail_ms - stall_limits.report_ms) catch {};
         const topic = std.fmt.allocPrint(oa, "{s}.turn.stalled", .{name}) catch return;
         m.publish(topic, "pelican", o.value(), name);
         return;
@@ -259,14 +296,47 @@ fn readHigh(fd: i32) u64 {
     return (cgroup.parse.maxOrNum(txt) catch null) orelse std.math.maxInt(u64);
 }
 
+/// memory.max in bytes; maxInt for "max" or unreadable.
+fn readMaxKnob(fd: i32) u64 {
+    var b: [64]u8 = undefined;
+    const txt = cgroup.fs.read(fd, "memory.max", &b) catch return std.math.maxInt(u64);
+    return (cgroup.parse.maxOrNum(txt) catch null) orelse std.math.maxInt(u64);
+}
+
+/// Before a stalled turn fails: could the pool still give it room without
+/// killing it? Yes while a resident with no running exec could be evicted
+/// (the governor's idle and pressure steps do it), or an older live turn's
+/// memory.high is over both its floor and its usage plus live_grow_min
+/// (room it holds but does not use; the split hands it over next plan).
+fn othersCanYield(m: *Modules, name: []const u8, lv: *const Live) bool {
+    var arena: std.heap.ArenaAllocator = .init(m.gpa);
+    defer arena.deinit();
+    if (m.governorLoad(arena.allocator(), name).victim_idle_ms != null) return true;
+    var it = m.adm.live.iterator();
+    while (it.next()) |kv| {
+        const o = kv.value_ptr;
+        if (o.started_ms >= lv.started_ms or std.mem.eql(u8, kv.key_ptr.*, name)) continue;
+        const g = m.groupFor(kv.key_ptr.*) orelse continue;
+        const h = readHigh(g.fd);
+        if (h != std.math.maxInt(u64) and h > @max(o.floor, o.cur +| governor.live_grow_min)) return true;
+    }
+    return false;
+}
+
 /// Load the saved learner (state_file) at start. A missing file is a
-/// fresh install (the priors); a bad one is ignored, said once.
+/// fresh install (the priors); a bad one is ignored, said once. Opened
+/// O_NONBLOCK | O_NOFOLLOW beneath the data dir, and read only if it is a
+/// regular file owned by the daemon's user and not group/other-writable
+/// (r181): a FIFO cannot hang the start, nobody else can plant estimates.
 pub fn loadLearner(m: *Modules) void {
     if (m.data_fd < 0) return;
-    const r = fsx.openat2(m.data_fd, state_file, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    const r = fsx.openat2(m.data_fd, state_file, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
     if (linux.errno(r) != .SUCCESS) return;
     const fd: i32 = @intCast(r);
     defer fsx.closeFd(fd);
+    const st = fsx.fstat(fd) catch return m.say("turn admission: cannot stat {s}; starting from the priors", .{state_file});
+    if (!learnerFileOk(st, linux.geteuid()))
+        return m.say("turn admission: {s} is not a regular file owned by uid {d} with mode 0600-like (got mode {o}, uid {d}); ignored, starting from the priors", .{ state_file, linux.geteuid(), st.mode, st.uid });
     var buf: [4096]u8 = undefined;
     var n: usize = 0;
     while (n < buf.len) {
@@ -275,10 +345,33 @@ pub fn loadLearner(m: *Modules) void {
         if (linux.errno(rc) != .SUCCESS or rc == 0) break;
         n += rc;
     }
-    if (admit.Learner.decode(config(m), m.gpa, buf[0..n])) |l| {
+    if (admit.Learner.decode(config(m), m.gpa, buf[0..n], loop_mod.wallMs())) |l| {
         m.adm.learner = l;
-        m.say("turn admission: learned estimates loaded from {s} ({d} turns; m_live claude {d} MiB, codex {d} MiB)", .{ state_file, l.turns[0] + l.turns[1], l.mLive(config(m), .claude) >> 20, l.mLive(config(m), .codex) >> 20 });
+        m.say("turn admission: learned estimates loaded from {s} ({d} turns; m_live claude {d} MiB, codex {d} MiB)", .{ state_file, l.turns[0] +| l.turns[1], l.mLive(config(m), .claude) >> 20, l.mLive(config(m), .codex) >> 20 });
     } else m.say("turn admission: {s} is not a learner state file; starting from the priors", .{state_file});
+}
+
+/// The learner file may be read: a regular file, owned by `euid`, not
+/// writable by group or others.
+pub fn learnerFileOk(st: fsx.Stat, euid: u32) bool {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    return st.mode & S_IFMT == S_IFREG and st.uid == euid and st.mode & 0o022 == 0;
+}
+
+test "r181: the learner file must be a regular file of the daemon's user, not group/other-writable" {
+    const reg: fsx.Stat = .{ .mode = 0o100600, .uid = 7, .nlink = 1, .ino = 1, .dev_major = 0, .dev_minor = 0, .size = 10 };
+    try std.testing.expect(learnerFileOk(reg, 7));
+    var x = reg;
+    x.uid = 0;
+    try std.testing.expect(!learnerFileOk(x, 7)); // someone else's
+    x = reg;
+    x.mode = 0o100666;
+    try std.testing.expect(!learnerFileOk(x, 7)); // world-writable
+    x.mode = 0o010600;
+    try std.testing.expect(!learnerFileOk(x, 7)); // a FIFO
+    x.mode = 0o040700;
+    try std.testing.expect(!learnerFileOk(x, 7)); // a directory
 }
 
 /// Save the learner (tmp + fsync + rename). A failure is said and retried
@@ -410,8 +503,8 @@ pub fn slots(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
     else
         .claude;
     var din = in;
-    din.reserve = reservation(m, name, kind);
     const load = m.governorLoad(a, name);
+    din.reserve = reservationIn(m, name, kind, zeroLiveRoom(m, load));
     din.floors = load.floors;
     din.active = load.active;
     din.max_active = m.budget().max_active;
@@ -462,7 +555,7 @@ pub fn status(m: *Modules) be.Status.Turns {
         .m_live = lim.m_live,
         .c_turn_ms = lim.c_turn_us / 1000,
         .t_turn_ms = lim.t_turn_ms,
-        .learned = l.turns[0] + l.turns[1],
+        .learned = l.turns[0] +| l.turns[1],
         .cpus = in.cpus,
         .cpu_psi = in.cpu_psi,
         .mem_psi = in.mem_psi,

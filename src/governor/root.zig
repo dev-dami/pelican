@@ -35,9 +35,17 @@
 //!      preempts only runners strictly below its own priority, and its
 //!      reserved room holds through hysteresis in the final allocation.
 //!   5. suspend: freeze candidates, when configured
-//!   6. elastic split: min guaranteed, weighted fair share of demand,
+//!   6. elastic split: min guaranteed, live agent turns share the room over
+//!      their floors by unmet need (6a), weighted fair share of demand,
 //!      leftover lent to busy instances; sum(memory.high) <= pool always
 //!   7. hysteresis: deadband plus a per-instance cooldown on decreases
+//!   6b (after 7). live-turn invariant: sum(live turns' memory.high) +
+//!      sum(other residents' max(min, used)) + measured overhead (raw
+//!      parent charge minus the residents' raw charge) <= parent max -
+//!      lend_reserve; live highs retained by hysteresis are cut first, then
+//!      proportionally toward their floors (Plan.live_short = what floors
+//!      alone exceed). With the raw read failed (Snapshot.parent_raw_failed)
+//!      the last overhead stands and no parent shrink lands.
 //!
 //! Safety rules the core enforces whatever the Policy says: every memory.high
 //! is in [min, max]; sum(min) <= pool and sum(high) <= pool for the resident
@@ -63,7 +71,11 @@
 //!       or the daemon. The governor learns of it from memory.events
 //!       (Instance.oom_kill), evicts and counts it. This is the overcommit
 //!       policy: rare, accounted single-instance OOM kills are the price of
-//!       letting idle headroom be used.
+//!       letting idle headroom be used. The live-turn invariant (6b) binds
+//!       memory.high only; the residual is an instance running past its
+//!       high (a throttle, not a cap) toward its larger max while the rest
+//!       hold theirs: the parent can then reach its max and one whole
+//!       instance is OOM-killed and accounted.
 //!     * strict: sum(memory.max) <= pool - parent_reserve at all times. The
 //!       hard caps are memory.high plus a weighted share of the slack, the
 //!       caps of victims still being torn down (chosen this tick or in
@@ -318,6 +330,10 @@ pub const Snapshot = struct {
     /// memory.max applied to the instances' parent cgroup; 0 = unknown (the
     /// governor then uses what it last decided).
     parent_memory_max: u64 = 0,
+    /// The raw parent read was attempted and failed this tick (r181): no
+    /// parent shrink lands on any other reading, and the live-turn
+    /// invariant uses the last measured overhead.
+    parent_raw_failed: bool = false,
 };
 
 pub const Limit = struct {
@@ -427,6 +443,13 @@ pub const Plan = struct {
     shortfall_bytes: u128 = 0,
     /// Limits lowered inside their cooldown because the pool required it.
     forced_decreases: u32 = 0,
+    /// Live-turn invariant (6b, r181): the parent overhead counted (raw
+    /// parent charge minus the resident instances' raw charge: the daemon,
+    /// helpers, reparented cache), the room live turns' memory.high had to
+    /// fit, and by how much their floors alone still exceeded it (0 = held).
+    overhead: u64 = 0,
+    live_room: u64 = 0,
+    live_short: u128 = 0,
 
     pub fn decisionCount(self: Plan) usize {
         return self.limits.len + self.admit.len + self.queue.len + self.reject.len + self.evict.len + self.freeze.len;
@@ -506,6 +529,9 @@ const Carry = struct {
     pending_total: u128 = 0,
     /// now_ms of the previous plan (eligible-wait accrual).
     last_now: ?i64 = null,
+    /// Last measured parent overhead (raw parent charge minus the resident
+    /// instances' charge): used while the raw reading fails.
+    overhead: u64 = 0,
 };
 
 /// Eligible wait of one request this tick (stateful governor), stored back
@@ -1087,7 +1113,9 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     {
         const applied: u64 = if (snap.parent_memory_max > 0) snap.parent_memory_max else if (carry.parent_max > 0) carry.parent_max else std.math.maxInt(u64);
         // Raw charge, never committed (Snapshot.parent_memory_raw).
-        const raw_parent: ?u64 = snap.parent_memory_raw orelse snap.parent_memory_current;
+        // A failed raw read lands nothing (r181): the committed figure can
+        // sit under a target the raw charge is still over.
+        const raw_parent: ?u64 = if (snap.parent_raw_failed) null else snap.parent_memory_raw orelse snap.parent_memory_current;
         const converged = if (raw_parent) |rp| rp <= pool else false;
         if (pool < applied and !converged) {
             parent.max = applied;
@@ -1293,51 +1321,42 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     // guaranteed <= spool here (scaled or not).
     var remaining: u64 = @intCast(@as(u128, spool) - @min(guaranteed, spool));
     // 6a. Live turns are demanding, never idle (jf2-mem): a running
-    // instance with a live agent turn (live_since_ms set): its floor (memory_min: its turn's reservation) is not its
-    // ceiling. Before any fair share or lend_reserve, each one gets room
-    // over what it uses now (current + max(current/4, live_grow_min)), up
-    // to its max, oldest turn first; when the pool is short the newest
-    // turns wait at their floor instead of every turn throttling at once.
-    // Idle residents keep their minimum and are evicted by the pressure
-    // step above; new turns are held by admission. The lend_reserve slice
-    // and a reserved head's room stay out of it, as out of the fair share
-    // below: that slack keeps the daemon and the turns' helpers (gateway,
-    // proxy) under the parent's memory.max while live turns fill the rest
-    // (without it the e2e heavy phase hit the parent limit: OOM kills).
+    // instance with a live agent turn (live_since_ms set): its floor
+    // (memory_min: its turn's reservation) is not its ceiling. Before any
+    // fair share or lend_reserve, live turns share the room over their
+    // floors in proportion to their unmet need (what each wants, current +
+    // max(current/4, live_grow_min) up to its max, less its floor), so
+    // every one gets its floor plus a fair slice; r181: oldest-first
+    // starved the newest turns at their floors. Idle residents keep their
+    // minimum and are evicted by the pressure step above; new turns are
+    // held by admission. The lend_reserve slice and a reserved head's room
+    // stay out of it, as out of the fair share below: that slack keeps the
+    // daemon and the turns' helpers (gateway, proxy) under the parent's
+    // memory.max while live turns fill the rest (6b holds it per plan).
     const keep0: u64 = @max(if (s.memory_elastic) @min(remaining, fracOf(spool, std.math.clamp(s.lend_reserve, 0, 1))) else 0, @min(remaining, head_reserve));
-    if (s.memory_elastic and remaining > keep0) {
-        var room = remaining - keep0;
-        const order = try arena.alloc(usize, n);
-        var nl: usize = 0;
+    const is_live = try arena.alloc(bool, n);
+    @memset(is_live, false);
+    {
         var k: usize = 0; // items[] holds the live works first, in this order
         for (works.items) |*w| {
             if (!w.live()) continue;
-            if (w.inst.state == .running and w.inst.live_since_ms != null) {
-                order[nl] = k;
-                nl += 1;
-            }
+            is_live[k] = w.inst.state == .running and w.inst.live_since_ms != null;
             k += 1;
         }
-        const Ord = struct {
-            it: []const A,
-            fn lt(o: @This(), x: usize, y: usize) bool {
-                const ax = o.it[x].since;
-                const ay = o.it[y].since;
-                if (ax != ay) return ax < ay;
-                return std.mem.lessThan(u8, o.it[x].id, o.it[y].id);
-            }
-        };
-        std.mem.sort(usize, order[0..nl], Ord{ .it = items }, Ord.lt);
-        for (order[0..nl]) |i| {
-            if (room == 0) break;
-            const it = &items[i];
-            const want = std.math.clamp(it.cur +| @max(it.cur / 4, live_grow_min), it.b.min, it.b.max);
-            const give = @min(want -| it.alloc, room);
-            it.alloc += give;
-            room -= give;
-            remaining -= give;
-        }
     }
+    if (s.memory_elastic and remaining > keep0) {
+        const need = try arena.alloc(u64, n);
+        const got = try arena.alloc(u64, n);
+        for (items, need, is_live) |it, *nd, lv| {
+            nd.* = if (lv) std.math.clamp(it.cur +| @max(it.cur / 4, live_grow_min), it.b.min, it.b.max) -| it.alloc else 0;
+        }
+        // Weighted by need, capped at need: each gets the same fraction of
+        // what it lacks (all of it when the room suffices).
+        const gave = try waterFill(arena, remaining - keep0, need, need, got);
+        for (items, got) |*it, g| it.alloc += g;
+        remaining -= gave;
+    }
+
     {
         const caps = try arena.alloc(u64, n);
         const ws = try arena.alloc(u64, n);
@@ -1430,6 +1449,53 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                 }
             }
             std.debug.assert(over == 0);
+        }
+    }
+
+    // 6b. Live-turn invariant (r181), every plan:
+    //   sum(live turns' memory.high) + sum(other residents' max(min, used))
+    //     + overhead <= parent memory.max - lend_reserve
+    // overhead is the raw parent charge minus the resident instances' raw
+    // charge: the daemon's runtime/ group, helpers outside instance groups
+    // and file cache reparented from evicted instances. The split above
+    // keeps sum(memory.high) <= pool - lend_reserve but knows nothing of
+    // that overhead, and hysteresis (7) could keep retained highs in the
+    // lend_reserve cushion: live turns growing into those highs pushed the
+    // parent into its memory.max (the heavy phase's OOM kills). Cut back
+    // live turns' highs, retained ones (kept by hysteresis above their
+    // split value) first, then proportionally toward their floors. Floors
+    // are never cut (admission keeps them inside the floor pool); what they
+    // alone still exceed is Plan.live_short. With the raw reading failed
+    // the last measured overhead stands.
+    var overhead: u64 = carry.overhead;
+    if (!snap.parent_raw_failed) if (snap.parent_memory_raw orelse snap.parent_memory_current) |rp| {
+        var kids: u128 = 0;
+        for (works.items) |*w| kids += w.inst.memory_current;
+        overhead = @intCast(@as(u128, rp) - @min(rp, kids));
+        carry.overhead = overhead;
+    };
+    const eff_parent_max: u64 = if (pending_parent_max > 0) pending_parent_max else parent.max;
+    const lend: u64 = if (s.memory_elastic) fracOf(spool, std.math.clamp(s.lend_reserve, 0, 1)) else 0;
+    var others: u128 = 0;
+    var sum_live: u128 = 0;
+    for (items, final, is_live) |it, f, lv| {
+        if (lv) sum_live += f else others += @max(it.b.min, it.cur);
+    }
+    const live_room: u64 = @intCast(@as(u128, eff_parent_max) -| (@as(u128, lend) + overhead + others));
+    var live_short: u128 = 0;
+    if (sum_live > live_room) {
+        const before = try arena.dupe(u64, final);
+        const lows = try arena.alloc(u64, n);
+        for (items, final, lows) |it, f, *lo| lo.* = @max(it.b.min, @min(it.alloc, f));
+        var over = trimToward(final, lows, is_live, sum_live - live_room);
+        for (items, lows) |it, *lo| lo.* = it.b.min;
+        over = trimToward(final, lows, is_live, over);
+        live_short = over;
+        for (items, final, before, was_forced) |it, f, b0, *wf| {
+            if (f < b0 and f < it.prev and inCooldown(it.limit_ms, now, s.cooldown_ms) and !wf.*) {
+                wf.* = true;
+                forced += 1;
+            }
         }
     }
 
@@ -1547,7 +1613,31 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         .slot_shortfall = slot_shortfall,
         .overcommitted = overcommitted,
         .forced_decreases = forced,
+        .overhead = overhead,
+        .live_room = live_room,
+        .live_short = live_short,
     };
+}
+
+/// Cut `final` toward `lows` over the items in `mask`, in proportion to each
+/// one's room above its low, by up to `over` in total; returns what is left
+/// of `over` (0 unless every masked item reached its low).
+fn trimToward(final: []u64, lows: []const u64, mask: []const bool, over: u128) u128 {
+    var room: u128 = 0;
+    for (final, lows, mask) |f, lo, m| {
+        if (m and f > lo) room += f - lo;
+    }
+    if (room == 0 or over == 0) return over;
+    const need = @min(over, room);
+    var cut_total: u128 = 0;
+    for (final, lows, mask) |*f, lo, m| {
+        if (!m or f.* <= lo) continue;
+        const r = f.* - lo;
+        const cut: u64 = @intCast(@min(r, (@as(u256, need) * r + room - 1) / room));
+        f.* -= cut;
+        cut_total += cut;
+    }
+    return over - @min(over, cut_total);
 }
 
 /// memory.max for one resident (overcommit): its own max, but never so high
