@@ -59,6 +59,8 @@ pub const routes = [_]Route{
     .{ .name = "destroy", .run = viaClient(.destroy) },
     .{ .name = "list", .run = viaClient(.list) },
     .{ .name = "status", .run = viaClient(.status) },
+    .{ .name = "top", .run = client.top.cmdTop },
+    .{ .name = "metrics", .run = client.top.cmdMetrics },
     .{ .name = "config get", .run = config.cmdGet },
     .{ .name = "config set", .run = configSet },
     .{ .name = "config init", .run = config.cmdInit },
@@ -149,7 +151,8 @@ test "every documented command routes" {
         &.{"write"},      &.{"emit"},    &.{"await"},         &.{"checkpoint"},
         &.{"hibernate"},  &.{"resume"},  &.{"destroy"},       &.{"list"},
         &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" }, &.{ "config", "init" },
-        &.{"image"},      &.{"doctor"},  &.{"version"},
+        &.{"image"},      &.{"doctor"},  &.{"version"},       &.{"top"},
+        &.{"metrics"},
     };
     for (want) |argv| try std.testing.expect(match(argv) != null);
     try std.testing.expect(match(&.{"nope"}) == null);
