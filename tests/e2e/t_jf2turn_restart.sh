@@ -185,6 +185,7 @@ check "the next turn after the orphan works" test $rc -eq 0 || diag "$out"
 check "d1 was never evicted by the restarts" test "$(state_of d1)" != "evicted"
 
 # --- jf2-chaos2: a daemon killed mid agent-spawn leaves no half-made instance ------
+# Needs a binary with test hooks (`zig build`, Debug, or -Dtest-hooks=true).
 stop_daemon TERM
 export PELICAN_TEST_CRASH_AT=spawn
 check "daemon starts with the spawn crash hook" start_daemon || diag "$(tail -20 "$logf")"

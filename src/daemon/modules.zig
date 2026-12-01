@@ -5,6 +5,8 @@
 //! missing optional piece (cgroup delegation rootless) is listed under
 //! `degraded` in status.
 const std = @import("std");
+/// Fault-injection hooks compiled in (-Dtest-hooks; Debug builds by default).
+const test_hooks = @import("build_options").test_hooks;
 const linux = std.os.linux;
 const protocol = @import("../protocol/root.zig");
 const platform = @import("../platform/root.zig");
@@ -250,6 +252,9 @@ pub const Modules = struct {
     /// Queued launches that failed when the governor admitted them; shown
     /// as state `launch_failed` until resumed or destroyed.
     failed: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Instances whose interrupted spawn could not be rolled back at
+    /// startup (keys owned): every request but destroy is refused.
+    broken: std.StringHashMapUnmanaged(void) = .empty,
     pending: std.ArrayList(Pending) = .empty,
     /// Admits of the current plan after the caller's own (apply `want`).
     deferred_admits: std.ArrayList(governor.Admit) = .empty,
@@ -404,7 +409,10 @@ pub const Modules = struct {
         {
             var ear = std.heap.ArenaAllocator.init(gpa);
             defer ear.deinit();
-            if (turn_mod.procEnv(ear.allocator(), "PELICAN_TEST_CRASH_AT")) |v| m.crash_at_spawn = std.mem.eql(u8, v, "spawn");
+            // Compiled in only with -Dtest-hooks (Debug builds by default).
+            if (test_hooks) if (turn_mod.procEnv(ear.allocator(), "PELICAN_TEST_CRASH_AT")) |v| {
+                m.crash_at_spawn = std.mem.eql(u8, v, "spawn");
+            };
         }
         var live_ar = std.heap.ArenaAllocator.init(gpa);
         defer live_ar.deinit();
@@ -483,6 +491,11 @@ pub const Modules = struct {
         self.limit_fails.deinit(self.gpa);
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
+        {
+            var bit = self.broken.keyIterator();
+            while (bit.next()) |k| self.gpa.free(k.*);
+            self.broken.deinit(self.gpa);
+        }
         self.adopt_h.deinit(self.gpa);
         turn_mod.deinitRegistry(self);
         self.hib_after.deinit(self.gpa);
@@ -1336,8 +1349,10 @@ pub const Modules = struct {
             return;
         }
         self.out.append(self.gpa, .{ .topic = topic, .source = "pelican", .seq = r.seq, .payload = o.value(), .owner = self.owners.get(id) }) catch {};
-        turn_mod.resultRecorded(self, id, r.seq);
+        // last_result first: once turn.running records the seq, a restart
+        // must find this result saved (jf2-chaos2).
         turn_mod.saveLastResult(self, id, o.value(), loop_mod.wallMs());
+        turn_mod.resultRecorded(self, id, r.seq);
     }
 
     /// Track a re-adopted instance cgroup: its processes keep running.
@@ -1387,21 +1402,43 @@ pub const Modules = struct {
     fn rollbackIncompleteSpawn(self: *Modules, id: []const u8) bool {
         if (!turn_mod.hasMarker(self, id, spawn_incomplete_file)) return false;
         if (self.adopted.contains(id)) {
-            _ = turn_mod.setMarker(self, id, spawn_incomplete_file, false);
-            self.say("restart: instance {s}: its spawn was interrupted after its program started; kept (re-adopted)", .{id});
+            // Its program runs: the spawn counts as done. The marker must
+            // go durably (unlink + directory fsync), or a later start
+            // would roll back a working instance; if it cannot, the
+            // instance stays adopted and is never deleted for it.
+            if (!turn_mod.setMarkerDurable(self, id, spawn_incomplete_file, false))
+                self.say("restart: instance {s}: its spawn was interrupted after its program started; kept (re-adopted), but its spawn.incomplete marker could not be removed durably; remove instances/{s}/spawn.incomplete beneath the data dir by hand", .{ id, id })
+            else
+                self.say("restart: instance {s}: its spawn was interrupted after its program started; kept (re-adopted)", .{id});
             return false;
         }
         if (!self.dropGroup(id)) {
-            self.say("restart: instance {s}: its spawn was interrupted; its cgroup cannot be removed yet, kept for the next start", .{id});
+            self.markBroken(id, "its cgroup cannot be removed");
             return true;
         }
         _ = self.st.destroy(id, .{ .processes_stopped = true }) catch |e| {
-            self.say("restart: instance {s}: its spawn was interrupted; removing it failed: {s}", .{ id, @errorName(e) });
+            self.markBroken(id, @errorName(e));
             return true;
         };
         self.forget(id);
         self.say("restart: instance {s}: its spawn was interrupted before it completed (daemon killed); rolled back, the name is free", .{id});
         return true;
+    }
+
+    /// An interrupted spawn that could not be rolled back: the instance is
+    /// refused (brokenRefusal) until destroyed, never used half-made.
+    fn markBroken(self: *Modules, id: []const u8, why: []const u8) void {
+        self.say("restart: instance {s}: its spawn was interrupted and rolling it back failed ({s}); marked broken: every request but destroy is refused", .{ id, why });
+        if (self.broken.contains(id)) return;
+        const k = self.gpa.dupe(u8, id) catch return;
+        self.broken.put(self.gpa, k, {}) catch self.gpa.free(k);
+    }
+
+    /// The refusal for a request on a broken instance (markBroken); null =
+    /// not broken.
+    fn brokenRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8) ?protocol.ErrorBody {
+        if (!self.broken.contains(name)) return null;
+        return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance {s} is broken: its spawn was interrupted (daemon killed) and could not be rolled back at startup (see the daemon log); only `pelican destroy {s}` is accepted", .{ name, name }) catch "instance is broken (interrupted spawn not rolled back); only destroy is accepted" };
     }
 
     /// Instances left live by a previous run that were not re-adopted have
@@ -1498,6 +1535,7 @@ pub const Modules = struct {
         _ = self.activity.remove(name);
         _ = self.warnings.remove(name);
         _ = self.failed.remove(name);
+        if (self.broken.fetchRemove(name)) |kv| self.gpa.free(kv.key);
         self.stor.forget(name);
         std.debug.assert(!self.procs.contains(name) and !self.groups.contains(name));
         const kv = self.inst_mem.fetchRemove(name) orelse return;
@@ -2515,8 +2553,8 @@ pub const Modules = struct {
         const r = self.emitCore(ar.allocator(), topic, source, payload, actor);
         if (r.err != null or r.seq == 0) return 0;
         if (std.mem.endsWith(u8, topic, ".agent.result")) {
-            turn_mod.resultRecorded(self, protocol.topicHead(topic), r.seq);
             turn_mod.saveLastResult(self, protocol.topicHead(topic), payload, loop_mod.wallMs());
+            turn_mod.resultRecorded(self, protocol.topicHead(topic), r.seq);
         }
         return r.seq;
     }
@@ -2545,6 +2583,7 @@ pub const Modules = struct {
     }
 
     fn turnVt(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, req: be.TurnRequest) be.Outcome(be.TurnHandle) {
+        if (me(p).brokenRefusal(a, req.name)) |e| return .{ .fail = e };
         return turn_mod.start(me(p), a, caller, req);
     }
 
@@ -2553,6 +2592,7 @@ pub const Modules = struct {
     }
 
     fn turnCheckVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
+        if (me(p).brokenRefusal(a, name)) |e| return .{ .err = e };
         return admission.check(me(p), a, name);
     }
 
@@ -2670,7 +2710,7 @@ pub const Modules = struct {
             nborn += 1;
         }
         _ = self.st.createWith(meta, born[0..nborn]) catch |e| return be.fromError(R, a, "store", "create", e);
-        if (self.crash_at_spawn) {
+        if (test_hooks and self.crash_at_spawn) {
             // Test hook (PELICAN_TEST_CRASH_AT=spawn): die like kill -9.
             _ = linux.kill(linux.getpid(), linux.SIG.KILL);
         }
@@ -2716,8 +2756,9 @@ pub const Modules = struct {
             _ = self.ensureGroup(spec.name) catch |e| return if (e == error.NoSpace) be.fail(R, protocol.code.limit_reached, no_space_msg) else be.fromError(R, a, "cgroup", "create instance group", e);
             // Agent instance: kind, model and tools are durable before any turn.
         }
-        // The spawn is complete only once its marker is gone.
-        if (!turn_mod.setMarker(self, spec.name, spawn_incomplete_file, false))
+        // The spawn is complete only once its marker is gone, durably
+        // (unlink + instance dir fsync) before the reply says so.
+        if (!turn_mod.setMarkerDurable(self, spec.name, spawn_incomplete_file, false))
             return be.fail(R, protocol.code.internal, "spawn could not be completed (removing its spawn.incomplete marker failed); rolled back");
         ok = true;
         const m = self.st.get(spec.name) catch return .{ .ok = .{ .name = spec.name, .state = "created", .memory_max = mem, .has_program = spec.argv.len > 0 } };
@@ -2727,6 +2768,7 @@ pub const Modules = struct {
     fn exec(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, name: []const u8, argv: []const []const u8) be.Outcome(be.ExecHandle) {
         const self = me(p);
         const H = be.ExecHandle;
+        if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         const d = hostexec.decide(self.rung, self.allowHostExec(), caller.uid, linux.geteuid());
         switch (d) {
             .refuse_unknown_rung => return be.fail(H, protocol.code.unsupported, d.message()),
@@ -2842,6 +2884,7 @@ pub const Modules = struct {
 
     fn read(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) be.Outcome(be.ReadResult) {
         const self = me(p);
+        if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         _ = self.st.get(name) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
         const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
         defer fsx.closeFd(ws);
@@ -2850,6 +2893,7 @@ pub const Modules = struct {
 
     fn write(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) be.Outcome(u64) {
         const self = me(p);
+        if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "write", e);
         // Soft quota: no growth while over, nor a write that would pass the
         // limit; an empty write (truncate) is how space comes back.
@@ -2965,6 +3009,7 @@ pub const Modules = struct {
 
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
         const self = me(p);
+        if (op != .destroy) if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         self.holdEvents();
         defer self.releaseEvents();
         const S = []const u8;

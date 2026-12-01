@@ -437,6 +437,18 @@ pub fn setMarker(m: *Modules, name: []const u8, file: []const u8, on: bool) bool
     };
 }
 
+/// `setMarker`, durably: after the create/unlink the instance dir is
+/// fsynced, so a crash right after cannot bring the old state back.
+pub fn setMarkerDurable(m: *Modules, name: []const u8, file: []const u8, on: bool) bool {
+    if (on) return writeMarker(m, name, file, "", true);
+    if (!setMarker(m, name, file, false)) return false;
+    var db: [160]u8 = undefined;
+    const dir = std.fmt.bufPrint(&db, "instances/{s}", .{name}) catch return false;
+    const dfd = openSubdir(m.data_fd, dir) orelse return false;
+    defer fsx.closeFd(dfd);
+    return linux.errno(linux.fsync(dfd)) == .SUCCESS;
+}
+
 /// Write a marker's content (truncating). `durable`: the file and its
 /// instance dir are fsynced before this returns true.
 pub fn writeMarker(m: *Modules, name: []const u8, file: []const u8, content: []const u8, durable: bool) bool {
@@ -521,8 +533,8 @@ pub fn saveLastResult(m: *Modules, name: []const u8, payload: ?std.json.Value, e
     const msg = protocol.getStr(pl, "message") orelse "";
     const rec: Rec = .{
         .ok = protocol.getBool(pl, "ok") orelse false,
-        .@"error" = protocol.getStr(pl, "error") orelse "",
-        .message = msg[0..@min(msg.len, 1024)],
+        .@"error" = utf8Prefix(protocol.getStr(pl, "error") orelse "", 256),
+        .message = utf8Prefix(msg, 1024),
         .ended_ms = ended_ms,
     };
     const blob = std.json.Stringify.valueAlloc(a, rec, .{}) catch return;
@@ -530,7 +542,10 @@ pub fn saveLastResult(m: *Modules, name: []const u8, payload: ?std.json.Value, e
     var fb: [192]u8 = undefined;
     const tmp = markerPath(&tb, name, last_result_file ++ ".tmp") orelse return;
     const fin = markerPath(&fb, name, last_result_file) orelse return;
-    if (!writeMarker(m, name, last_result_file ++ ".tmp", blob, false)) return;
+    // Durable (file + dir fsync) before the rename: it is written before
+    // turn.running records the result's seq (resultRecorded), so a
+    // restart that finds the seq recorded also finds this result.
+    if (!writeMarker(m, name, last_result_file ++ ".tmp", blob, true)) return;
     if (linux.errno(linux.renameat(m.data_fd, tmp, m.data_fd, fin)) != .SUCCESS) _ = linux.unlinkat(m.data_fd, tmp, 0);
 }
 
@@ -540,11 +555,18 @@ pub const SavedResult = struct { payload: std.json.Value, ended_ms: i64 };
 pub fn loadLastResult(m: *Modules, a: std.mem.Allocator, name: []const u8) ?SavedResult {
     var fb: [192]u8 = undefined;
     const fin = markerPath(&fb, name, last_result_file) orelse return null;
-    const r = fsx.openat2(m.data_fd, fin.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    // NONBLOCK: a FIFO planted there never stalls the daemon's start.
+    const r = fsx.openat2(m.data_fd, fin.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0, fsx.resolve_strict);
     if (linux.errno(r) != .SUCCESS) return null;
     const fd: i32 = @intCast(r);
     defer fsx.closeFd(fd);
-    const buf = a.alloc(u8, max_last_result_bytes) catch return null;
+    // A regular file of the daemon's own, within the cap; anything else
+    // is not one the daemon wrote and is ignored.
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .UID = true, .SIZE = true }, &st)) != .SUCCESS) return null;
+    if (!lastResultFileOk(st.mode, st.uid, st.size, linux.geteuid())) return null;
+    // One byte over the cap is read to catch a file that grew since.
+    const buf = a.alloc(u8, max_last_result_bytes + 1) catch return null;
     var n: usize = 0;
     while (n < buf.len) {
         const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
@@ -552,10 +574,34 @@ pub fn loadLastResult(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Save
         if (linux.errno(rc) != .SUCCESS or rc == 0) break;
         n += rc;
     }
+    if (n > max_last_result_bytes) return null;
     const v = std.json.parseFromSliceLeaky(std.json.Value, a, buf[0..n], .{ .allocate = .alloc_always }) catch return null;
     if (v != .object) return null;
     const ended: i64 = if (v.object.get("ended_ms")) |e| (if (e == .integer) e.integer else 0) else 0;
     return .{ .payload = v, .ended_ms = ended };
+}
+
+/// At most `n` bytes of `s`, never cutting a UTF-8 sequence.
+fn utf8Prefix(s: []const u8, n: usize) []const u8 {
+    if (s.len <= n) return s;
+    var k = n;
+    while (k > 0 and (s[k] & 0xC0) == 0x80) k -= 1;
+    return s[0..k];
+}
+
+/// A last_result file the daemon may trust: regular, its own, at most
+/// max_last_result_bytes.
+fn lastResultFileOk(mode: u16, uid: u32, size: u64, euid: u32) bool {
+    return linux.S.ISREG(mode) and uid == euid and size <= max_last_result_bytes;
+}
+
+test "lastResultFileOk: regular, the daemon's own, within the 4 KiB cap" {
+    try std.testing.expect(lastResultFileOk(linux.S.IFREG | 0o600, 0, 120, 0));
+    try std.testing.expect(lastResultFileOk(linux.S.IFREG | 0o600, 0, max_last_result_bytes, 0));
+    try std.testing.expect(!lastResultFileOk(linux.S.IFREG | 0o600, 0, max_last_result_bytes + 1, 0));
+    try std.testing.expect(!lastResultFileOk(linux.S.IFREG | 0o600, 1000, 120, 0));
+    try std.testing.expect(!lastResultFileOk(linux.S.IFIFO | 0o600, 0, 0, 0));
+    try std.testing.expect(!lastResultFileOk(linux.S.IFDIR | 0o700, 0, 0, 0));
 }
 
 /// Remove turn markers whose recorded result is durable now (tick).
@@ -1204,7 +1250,7 @@ pub const Turn = struct {
     session_buf: [max_session]u8 = undefined,
     session_len: usize = 0,
     /// Latest result only; message in gpa, at most max_event_str bytes.
-    result: ?struct { ok: bool, message: []u8 } = null,
+    result: ?CliResult = null,
     /// The turn ended with an ok result (admission learns only from these).
     succeeded: bool = false,
     /// Its journaled `<inst>.agent.result` was handed out.
@@ -1561,9 +1607,45 @@ pub const Turn = struct {
         // Same instance (not stopped, not destroyed and respawned)?
         const same = !t.detached and if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
         if (!same) {
+            const alive = if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
+            // The CLI already reported success (journaled as the turn's
+            // result) before the instance was stopped: the agent's work is
+            // done and the stop only killed what was left of its process
+            // tree. The turn succeeds, so the reply agrees with the
+            // journaled result, last_result and `await` (jf2-chaos2).
+            if (doneBeforeStop(t.result_pushed, t.result)) {
+                const r = t.result.?;
+                var meta = t.meta;
+                if (gu) |u| if (u.requests > 0) addUsage(&meta, u);
+                const s = t.session();
+                var saved = false;
+                if (alive) {
+                    if (s) |sid| meta.session = sid;
+                    saved = s != null;
+                    writeMeta(m, a, t.name, meta) catch {
+                        saved = false;
+                    };
+                }
+                const why = stopMessage(a, t.stop_why_buf[0..t.stop_why_len], end);
+                m.say("turn on {s}: done ok=true; its instance was stopped right after the result ({s})", .{ t.name, why.msg });
+                var o = protocol.Obj.init(a);
+                o.str(a, "instance", a.dupe(u8, t.name) catch "") catch {};
+                o.str(a, "agent", @tagName(t.kind)) catch {};
+                o.boolean(a, "ok", true) catch {};
+                o.str(a, "message", a.dupe(u8, r.message) catch "") catch {};
+                if (s) |sid| o.str(a, "session", a.dupe(u8, sid) catch "") catch {};
+                o.boolean(a, "session_saved", saved) catch {};
+                o.int(a, "duration_ms", loop_mod.wallMs() - t.started_ms) catch {};
+                o.int(a, "tool_calls", t.tools) catch {};
+                o.str(a, "stopped_after_result", why.msg) catch {};
+                if (t.usage) |u| if (usageObj(a, u)) |uo| o.put(a, "usage", uo.value()) catch {} else |_| {};
+                if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
+                // (t.succeeded stays false: admission learns nothing from a
+                // process tree the governor killed.)
+                return .{ .events = out.items, .result = .{ .ok = o.value() } };
+            }
             // Hibernated or stopped (not destroyed): the tokens it spent still count.
             if (gu) |u| if (u.requests > 0) {
-                const alive = if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
                 if (alive) {
                     var meta = t.meta;
                     addUsage(&meta, u);
@@ -1732,6 +1814,23 @@ pub fn stopStart(m: *Modules, name: []const u8) bool {
     t.detached = true;
     m.say("turn on {s}: stopped with its instance; process tree killed", .{name});
     return true;
+}
+
+/// The CLI's own result event of a turn (message gpa-owned).
+pub const CliResult = struct { ok: bool, message: []const u8 };
+
+/// A turn whose instance was stopped under it still succeeded when its
+/// CLI had already reported success as the turn's journaled result.
+fn doneBeforeStop(result_pushed: bool, result: ?CliResult) bool {
+    const r = result orelse return false;
+    return result_pushed and r.ok;
+}
+
+test "doneBeforeStop: a journaled success before the stop wins; anything else fails" {
+    try std.testing.expect(doneBeforeStop(true, .{ .ok = true, .message = "done" }));
+    try std.testing.expect(!doneBeforeStop(true, .{ .ok = false, .message = "x" }));
+    try std.testing.expect(!doneBeforeStop(false, null));
+    try std.testing.expect(!doneBeforeStop(false, .{ .ok = true, .message = "done" }));
 }
 
 /// Longest stop reason a turn keeps (noteStop).

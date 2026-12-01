@@ -19,6 +19,9 @@ pub fn build(b: *std.Build) void {
     // -Dcommit=<sha>: stamped into `pelican version --verbose` (release.sh passes it).
     const opts = b.addOptions();
     opts.addOption([]const u8, "commit", b.option([]const u8, "commit", "Git commit the binary is built from") orelse "unknown");
+    // -Dtest-hooks: fault-injection hooks (PELICAN_TEST_CRASH_AT) compiled
+    // in. On by default only in Debug builds; release binaries never have them.
+    opts.addOption(bool, "test_hooks", b.option(bool, "test-hooks", "Compile in fault-injection test hooks (default: Debug builds only)") orelse (optimize == .Debug));
     root_module.addOptions("build_options", opts);
 
     const exe = b.addExecutable(.{ .name = "pelican", .root_module = root_module });
