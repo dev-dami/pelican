@@ -146,6 +146,8 @@ pub const max_action_chain: u32 = 8;
 /// `owner`: who may await it besides admins (the owner of the instance it
 /// is about); null = admins only.
 pub const Event = struct { topic: []const u8, source: []const u8, seq: u64 = 0, payload: ?std.json.Value = null, owner: ?u32 = null };
+/// A turn marker whose journaled result waits to be durable (name in gpa).
+pub const TurnMarker = struct { name: []u8, seq: u64 };
 
 pub const default_path = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 const exec_env_base = [_][]const u8{ default_path, "HOME=/workspace" };
@@ -209,6 +211,12 @@ pub const Modules = struct {
     /// program exits they are hibernated (workspace kept) right after
     /// `<id>.completed`/`<id>.failed` is published. Keys in instAlloc.
     hib_after: std.StringHashMapUnmanaged(void) = .empty,
+    /// Restart: agent instances whose leftover turn was killed in their
+    /// cgroup (recorded as failed turns). Keys in instAlloc.
+    agent_orphans: std.StringHashMapUnmanaged(void) = .empty,
+    /// Turn markers waiting for their journaled result to be durable
+    /// (turn.settlePending). Names in gpa.
+    turn_markers: std.ArrayList(TurnMarker) = .empty,
     /// Instances whose last end was an OOM kill (memory.oom.group takes the
     /// whole instance): exec says so instead of generic advice. Cleared on
     /// the next start. Keys in instAlloc.
@@ -391,6 +399,9 @@ pub const Modules = struct {
         // found by their pid records (pid + start time) and killed.
         try m.killRecordedLeftovers();
         m.settleAfterRestart();
+        // Storage freezes a previous daemon recorded hold from now on: no
+        // turn, exec or resume is accepted before the first scan decides.
+        m.restoreStorageFreezes();
         // 4. images: the default image must exist for the full rung.
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
             try m.degrade(no_image_note ++ "; run `pelican image create minimal` before spawning");
@@ -452,6 +463,8 @@ pub const Modules = struct {
         self.adopted.deinit(self.gpa);
         turn_mod.deinitRegistry(self);
         self.hib_after.deinit(self.gpa);
+        self.agent_orphans.deinit(self.gpa);
+        turn_mod.deinitPending(self);
         self.last_oom.deinit(self.gpa);
         self.activity.deinit(self.gpa);
         self.warnings.deinit(self.gpa);
@@ -586,6 +599,10 @@ pub const Modules = struct {
             stuck = rec.failed.len > 0;
             for (rec.adopted) |*g| {
                 const id = if (std.mem.startsWith(u8, g.leaf, "i-")) g.leaf[2..] else g.leaf;
+                if (self.isAgentInstance(id)) {
+                    if (!self.settleAgentGroup(tree, id, g.*)) stuck = true;
+                    continue;
+                }
                 self.adopt(id, g.*) catch |e| {
                     self.say("cgroup: re-adopt {s}: {s}; killing it", .{ id, @errorName(e) });
                     tree.removeInstance(g.*, 5000) catch {
@@ -1181,6 +1198,77 @@ pub const Modules = struct {
         return out.items;
     }
 
+    /// An `--agent` instance (agent.json present): it runs no program;
+    /// between turns its cgroup is empty, which is its normal idle state.
+    fn isAgentInstance(self: *Modules, id: []const u8) bool {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        return turn_mod.readMeta(self, ar.allocator(), id) != null;
+    }
+
+    /// Restart (jf2-turn): an agent instance's cgroup. Anything in it is a
+    /// turn that was running when the daemon died (the CLI and its tools):
+    /// killed (cgroup.kill), never adopted as the instance's program, and
+    /// recorded as a failed turn (settleAfterRestart publishes it). The
+    /// emptied group stays tracked: the instance is idle and turn-ready.
+    /// False = its leftovers could not be killed (startup refuses).
+    fn settleAgentGroup(self: *Modules, tree: cgroup.Tree, id: []const u8, g: cgroup.Group) bool {
+        if (cgroup.isPopulated(g) catch true) {
+            cgroup.killAll(g) catch {};
+            var waited: u32 = 0;
+            while (waited < 5000 and (cgroup.isPopulated(g) catch true)) : (waited += 20) {
+                const ts: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+                _ = linux.nanosleep(&ts, null);
+                if (waited % 500 == 0) cgroup.killAll(g) catch {};
+            }
+            if (cgroup.isPopulated(g) catch true) {
+                self.say("restart: agent instance {s}: the turn left running by the previous daemon could not be killed", .{id});
+                var gg = g;
+                gg.close();
+                return false;
+            }
+            self.say("restart: agent instance {s}: killed the turn left running by the previous daemon", .{id});
+            const ia = self.instAlloc(id) catch null;
+            if (ia) |x| self.agent_orphans.put(self.gpa, x.dupe(u8, id) catch id, {}) catch {};
+        }
+        self.trackGroup(id, g) catch {
+            tree.removeInstance(g, 5000) catch {
+                var gg = g;
+                gg.close();
+                return false;
+            };
+            var gg = g;
+            gg.close();
+        };
+        return true;
+    }
+
+    /// Restart: `<id>.agent.result {ok:false, error:"daemon restarted"}`
+    /// for a turn that was running when the daemon died (journaled, so a
+    /// client that reconnects can see what became of it).
+    fn publishOrphanTurn(self: *Modules, id: []const u8) void {
+        const oa = self.out_arena.allocator();
+        var o = protocol.Obj.init(oa);
+        o.str(oa, "instance", oa.dupe(u8, id) catch return) catch return;
+        o.boolean(oa, "ok", false) catch return;
+        o.str(oa, "error", "daemon restarted") catch return;
+        o.str(oa, "message", "the daemon stopped while this turn was running; its process tree was killed at the next start and nothing of the turn was saved; send the turn again") catch return;
+        const topic = std.fmt.allocPrint(oa, "{s}.agent.result", .{id}) catch return;
+        self.say("restart: agent instance {s}: its interrupted turn is recorded as failed ({s})", .{ id, topic });
+        // Journaled here (its seq known): the marker says "result <seq>"
+        // and goes once that is durable, so a second crash never records
+        // the turn twice.
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const r = self.emitCore(ar.allocator(), topic, "pelican", o.value(), null);
+        if (r.err != null or r.seq == 0) {
+            self.say("restart: agent instance {s}: the failed-turn event could not be journaled; kept for the next start", .{id});
+            return;
+        }
+        self.out.append(self.gpa, .{ .topic = topic, .source = "pelican", .seq = r.seq, .payload = o.value(), .owner = self.owners.get(id) }) catch {};
+        turn_mod.resultRecorded(self, id, r.seq);
+    }
+
     /// Track a re-adopted instance cgroup: its processes keep running.
     fn adopt(self: *Modules, id: []const u8, g: cgroup.Group) !void {
         const meta = try self.st.get(id);
@@ -1204,6 +1292,8 @@ pub const Modules = struct {
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
+        self.agent_orphans.deinit(self.gpa);
+        turn_mod.deinitPending(self);
         self.last_oom.deinit(self.gpa);
         var mit = self.inst_mem.valueIterator();
         while (mit.next()) |ar| {
@@ -1222,6 +1312,22 @@ pub const Modules = struct {
         for (ids) |id| {
             const meta = self.st.get(id) catch continue;
             if (self.adopted.contains(id)) continue;
+            // Agent instances run no program: idle between turns is their
+            // normal state, kept as is (turn-ready, no resume needed). A
+            // turn the previous daemon left running was killed above
+            // (cgroup.kill, or its pid record); it is recorded as failed.
+            if (self.isAgentInstance(id)) {
+                switch (turn_mod.turnMarkerState(self, id)) {
+                    // Its result was journaled before the daemon died: never
+                    // contradicted by a "daemon restarted" one.
+                    .recorded => _ = turn_mod.setMarker(self, id, turn_mod.turn_running_file, false),
+                    .running => self.publishOrphanTurn(id),
+                    .none => if (self.agent_orphans.contains(id)) self.publishOrphanTurn(id),
+                }
+                if (meta.state == .created) _ = self.st.resumeInstance(ar.allocator(), id) catch |e|
+                    self.say("restart: settle created agent instance {s}: {s}", .{ id, @errorName(e) });
+                continue;
+            }
             switch (meta.state) {
                 .active, .idle, .awaiting => _ = self.st.evict(id, null) catch |e|
                     self.say("restart: evict {s}: {s}", .{ id, @errorName(e) }),
@@ -1244,6 +1350,7 @@ pub const Modules = struct {
                 else => {},
             }
         }
+        self.agent_orphans.clearAndFree(self.gpa);
     }
 
     fn isAdmin(uid: u32) bool {
@@ -1909,7 +2016,7 @@ pub const Modules = struct {
         // namespace before the program is released (pre_go), so it never
         // runs without it and cannot take the port first.
         var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = if (self.rung) |r| self.wantEgress(r) else false, .deny = self.cfg.security.network == .deny and self.rung != null and self.rung.? == .light, .a = a, .ls = ls };
-        if (pg.pid_record or pg.egress or pg.deny) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
+        if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
         defer isolation.test_hooks.pre_go = null;
         const child = self.launch(pa.allocator(), name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, stdin) catch |e| {
             // isolation killed and reaped the child: a record written for
@@ -2194,6 +2301,8 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "owner")) v.owner = ownerOf;
         if (@hasField(be.Backend.VTable, "drain")) v.drain = drain;
         v.flush = flush;
+        if (@hasField(be.Backend.VTable, "take_seq")) v.take_seq = takeSeqVt;
+        if (@hasField(be.Backend.VTable, "journal_event")) v.journal_event = journalEventVt;
         if (@hasField(be.Backend.VTable, "has_program")) v.has_program = hasProgramVt;
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
         if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
@@ -2203,6 +2312,31 @@ pub const Modules = struct {
 
     fn me(p: *anyopaque) *Modules {
         return @ptrCast(@alignCast(p));
+    }
+
+    /// A turn's `<inst>.agent.result`, journaled (and its actions fired)
+    /// when the server sends it; its seq clears the turn marker once durable.
+    fn journalEventVt(p: *anyopaque, topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32) u64 {
+        const self = me(p);
+        self.holdEvents();
+        defer self.releaseEvents();
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const actor: ?u32 = if (owner) |o| (if (isAdmin(o)) null else o) else null;
+        const r = self.emitCore(ar.allocator(), topic, source, payload, actor);
+        if (r.err != null or r.seq == 0) return 0;
+        if (std.mem.endsWith(u8, topic, ".agent.result")) turn_mod.resultRecorded(self, protocol.topicHead(topic), r.seq);
+        return r.seq;
+    }
+
+    fn takeSeqVt(p: *anyopaque) u64 {
+        return me(p).st.j.takeSeq() catch 0;
+    }
+
+    /// jf2-turn: a turn on an agent instance the daemon evicted (idle,
+    /// memory pressure) resumes it first, as `pelican resume` would.
+    pub fn resumeForTurn(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
+        return lifecycle(self, a, name, .@"resume");
     }
 
     fn turnVt(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, req: be.TurnRequest) be.Outcome(be.TurnHandle) {
@@ -2570,6 +2704,35 @@ pub const Modules = struct {
         return .{ .ok = "evicted" };
     }
 
+    fn resumeInner(self: *Modules, a: std.mem.Allocator, name: []const u8, meta: anytype) be.Outcome([]const u8) {
+        const S = []const u8;
+        if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
+        if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
+        if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
+        if (self.storageRefusal(a, name, "resume")) |msg| return be.fail(S, protocol.code.limit_reached, msg);
+        if (self.hostStorageRefusal(a, "resume", false)) |msg| return be.fail(S, protocol.code.limit_reached, msg);
+        self.stor.reserve(name);
+        self.stor.markDirty(name);
+        if (self.specs.get(name) == null) {
+            if (meta.state == .evicted or meta.state == .created) _ = self.st.resumeInstance(a, name) catch |e| return be.fromError(S, a, "store", "resume", e);
+            // Workspace-only: its cgroup comes back (host exec runs there).
+            _ = self.ensureGroup(name) catch |e| return if (e == error.NoSpace) be.fail(S, protocol.code.limit_reached, no_space_msg) else be.fromError(S, a, "cgroup", "create instance group", e);
+        } else {
+            const snap = self.snapshot(a, .{ .id = name, .kind = .@"resume", .memory_min = @min(self.cfg.instance.memory_min, meta.memory_max), .memory_default = meta.memory_max, .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight, .arrived_ms = loop_mod.wallMs() }) catch return be.fail(S, protocol.code.internal, "out of memory");
+            const plan = self.gov.plan(a, snap) catch |e| return be.fromError(S, a, "governor", "plan", e);
+            for (plan.reject) |rj| if (std.mem.eql(u8, rj.id, name)) return be.fail(S, protocol.code.limit_reached, rejectMessage(a, rj.reason));
+            for (plan.queue) |q| if (std.mem.eql(u8, q.id, name))
+                return be.fail(S, protocol.code.busy, std.fmt.allocPrint(a, "resume queued by the governor ({s}); retry shortly", .{@tagName(q.reason)}) catch "busy");
+            const ad = self.apply(a, plan, name) orelse
+                return be.fail(S, protocol.code.busy, "resume held by the governor (memory not freed yet); retry shortly");
+            defer self.startDeferred(a);
+            self.startInstance(a, name, ad, -1) catch |e| return launchFail(S, a, "relaunch", e, self.launchDiag());
+        }
+        const m = self.st.get(name) catch return .{ .ok = "active" };
+        m.last_active_ms = loop_mod.wallMs();
+        return .{ .ok = @tagName(m.state) };
+    }
+
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
         const self = me(p);
         self.holdEvents();
@@ -2581,33 +2744,24 @@ pub const Modules = struct {
                 const info = self.st.checkpoint(name, null, null) catch |e| return be.fromError(S, a, "store", "checkpoint", e);
                 return .{ .ok = std.fmt.allocPrint(a, "checkpointed (generation {d})", .{info.generation}) catch "checkpointed" };
             },
-            .hibernate => return self.hibernate(a, name),
+            .hibernate => {
+                // An agent instance the user hibernated stays so until
+                // `pelican resume` (a turn does not resume it): the hold is
+                // on disk (fsynced) before anything is stopped, or the
+                // hibernate is refused.
+                const agent = self.isAgentInstance(name);
+                const was_evicted = meta.state == .evicted;
+                if (agent and !turn_mod.writeMarker(self, name, turn_mod.user_hold_file, "", true))
+                    return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: cannot record the hold (instances/{s}/{s}) durably; nothing was stopped. Check the data dir (space, permissions) and retry", .{ name, name, turn_mod.user_hold_file }) catch "hibernate: cannot record the hold");
+                const r = self.hibernate(a, name);
+                if (r == .fail and agent and !was_evicted) _ = turn_mod.setMarker(self, name, turn_mod.user_hold_file, false);
+                return r;
+            },
             .@"resume" => {
-                if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
-                if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
-                if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
-                if (self.storageRefusal(a, name, "resume")) |msg| return be.fail(S, protocol.code.limit_reached, msg);
-                if (self.hostStorageRefusal(a, "resume", false)) |msg| return be.fail(S, protocol.code.limit_reached, msg);
-                self.stor.reserve(name);
-                self.stor.markDirty(name);
-                if (self.specs.get(name) == null) {
-                    if (meta.state == .evicted or meta.state == .created) _ = self.st.resumeInstance(a, name) catch |e| return be.fromError(S, a, "store", "resume", e);
-                    // Workspace-only: its cgroup comes back (host exec runs there).
-                    _ = self.ensureGroup(name) catch |e| return if (e == error.NoSpace) be.fail(S, protocol.code.limit_reached, no_space_msg) else be.fromError(S, a, "cgroup", "create instance group", e);
-                } else {
-                    const snap = self.snapshot(a, .{ .id = name, .kind = .@"resume", .memory_min = @min(self.cfg.instance.memory_min, meta.memory_max), .memory_default = meta.memory_max, .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight, .arrived_ms = loop_mod.wallMs() }) catch return be.fail(S, protocol.code.internal, "out of memory");
-                    const plan = self.gov.plan(a, snap) catch |e| return be.fromError(S, a, "governor", "plan", e);
-                    for (plan.reject) |rj| if (std.mem.eql(u8, rj.id, name)) return be.fail(S, protocol.code.limit_reached, rejectMessage(a, rj.reason));
-                    for (plan.queue) |q| if (std.mem.eql(u8, q.id, name))
-                        return be.fail(S, protocol.code.busy, std.fmt.allocPrint(a, "resume queued by the governor ({s}); retry shortly", .{@tagName(q.reason)}) catch "busy");
-                    const ad = self.apply(a, plan, name) orelse
-                        return be.fail(S, protocol.code.busy, "resume held by the governor (memory not freed yet); retry shortly");
-                    defer self.startDeferred(a);
-                    self.startInstance(a, name, ad, -1) catch |e| return launchFail(S, a, "relaunch", e, self.launchDiag());
-                }
-                const m = self.st.get(name) catch return .{ .ok = "active" };
-                m.last_active_ms = loop_mod.wallMs();
-                return .{ .ok = @tagName(m.state) };
+                const r = self.resumeInner(a, name, meta);
+                // The user's hold goes only once the resume succeeded.
+                if (r == .ok) _ = turn_mod.setMarker(self, name, turn_mod.user_hold_file, false);
+                return r;
             },
             .destroy => {
                 if (!self.stopProc(name))
@@ -3175,7 +3329,7 @@ pub const Modules = struct {
         return true;
     }
 
-    fn dropPidRecord(self: *Modules, name: []const u8) void {
+    pub fn dropPidRecord(self: *Modules, name: []const u8) void {
         if (self.run_fd < 0) return;
         var nb: [128]u8 = undefined;
         const fin = pidRecordName(&nb, false, name) orelse return;
@@ -3392,6 +3546,24 @@ pub const Modules = struct {
         };
         const ch = self.stor.record(id, u.bytes, u.inodes, self.storageLimits(), loop_mod.wallMs()) catch return;
         self.storageVerdict(id, ch);
+    }
+
+    /// Startup: every instance whose dir has the storage-frozen marker is
+    /// frozen and refused again before any request (the first scan
+    /// releases it if usage dropped; storageSettle).
+    fn restoreStorageFreezes(self: *Modules) void {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const ids = self.st.reg.list(ar.allocator()) catch return;
+        for (ids) |id| {
+            var d = self.st.openInstance(id) catch continue;
+            defer d.close(self.io);
+            if (!storage.hasMarker(d.handle)) continue;
+            const i = self.stor.entry(id) catch continue;
+            i.frozen = true;
+            i.applied = true;
+            self.say("storage: {s} was frozen for storage by the previous daemon; refused until a scan says otherwise", .{id});
+        }
     }
 
     fn storageStartScan(self: *Modules, id: []const u8) void {
@@ -3658,6 +3830,8 @@ pub const Modules = struct {
         self.sampleActivity(a, loop_mod.wallMs());
         self.storageTick(a);
         admission.sample(self);
+        turn_mod.persistUsage(self, a, loop_mod.nowMs());
+        turn_mod.settlePending(self);
         const snap = self.snapshot(a, null) catch return;
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});
@@ -4009,6 +4183,11 @@ pub const PreGoCtx = struct {
     /// in the child's netns; a child without one is refused.
     gateway: bool = false,
     gw_fd: i32 = -1,
+    /// Whether the launch needs the hook at all. A cgroup-less launch
+    /// (pid_record) always does, whatever else is on (jf2-turn).
+    pub fn needed(self: *const PreGoCtx) bool {
+        return self.pid_record or self.egress or self.deny or self.gateway;
+    }
     pub fn run(ctx: *anyopaque, pid: linux.pid_t, ns_flags: u64) bool {
         const self: *PreGoCtx = @ptrCast(@alignCast(ctx));
         if (self.pid_record) {
@@ -5079,6 +5258,15 @@ test "instance dirs are given to the sandbox user by inode beneath the data dir;
     defer fsx.closeFd(vfd);
     try std.testing.expectEqual(@as(u32, 0), (try fsx.fstat(vfd)).uid);
     try std.testing.expectError(error.FileNotFound, m.ownInstanceDir("own", "workspace", 4243, 4244));
+}
+
+test "jf2-turn: a cgroup-less launch always installs the pre-start hook (pid record), also with no egress and no gateway" {
+    var pg: PreGoCtx = .{ .m = undefined, .name = "t", .pid_record = true };
+    try std.testing.expect(pg.needed());
+    pg.pid_record = false;
+    try std.testing.expect(!pg.needed());
+    pg.gateway = true;
+    try std.testing.expect(pg.needed());
 }
 
 test "restart: re-adoption needs a launch record with a nonzero host identity that every process matches" {

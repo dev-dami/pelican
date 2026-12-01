@@ -1056,6 +1056,23 @@ pub const Gateway = struct {
         return snap;
     }
 
+    /// The counts so far, while it runs (jf2-turn: saved during a turn so
+    /// a daemon crash cannot refund spend). `day_tokens` counts in-flight
+    /// reservations as spent until they settle: a crash mid-request never
+    /// hands the reservation back.
+    pub fn snapshot(g: *Gateway) Snapshot {
+        spinLock(&g.budget_lock);
+        defer g.budget_lock.unlock();
+        return .{
+            .requests = g.usage.requests.load(.acquire),
+            .input_tokens = g.usage.input_tokens.load(.acquire),
+            .output_tokens = g.usage.output_tokens.load(.acquire),
+            .refused = g.usage.refused.load(.acquire),
+            .day = g.day,
+            .day_tokens = g.day_used +| g.reserved,
+        };
+    }
+
     /// Measured tokens so far (input + output).
     pub fn tokensUsed(g: *Gateway) u64 {
         return g.usage.input_tokens.load(.acquire) + g.usage.output_tokens.load(.acquire);
