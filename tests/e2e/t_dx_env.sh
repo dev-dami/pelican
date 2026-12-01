@@ -216,9 +216,15 @@ check "the dev server survived both turns" bash -c '(exec 3<>/dev/tcp/127.0.0.1/
 out="$(P list 2>&1; P status $i 2>&1)"
 check "status counts the instance's processes and sessions" grep -Eq '^env: +1 process\(es\) \+ namespace anchor, 2 session' <<<"$out" || diag "$out"
 
-# Checkpoint and fork carry every session (dr-r1).
-out="$(P checkpoint $i ck1 2>&1)"; check "checkpoint with two sessions and a dev server" test $? -eq 0 || diag "$out"
-out="$(P fork $i e2 --from ck1 2>&1)"; check "fork e2 from the checkpoint" test $? -eq 0 || diag "$out"
+# Checkpoint and fork carry every session (dx-env-r1). A checkpoint of a
+# running instance freezes its cgroup (root here); rootless without one
+# forks the live state only.
+if [[ $is_root -eq 1 ]]; then
+  out="$(P checkpoint $i ck1 2>&1)"; check "checkpoint with two sessions and a dev server" test $? -eq 0 || diag "$out"
+  out="$(P fork $i e2 --from ck1 2>&1)"; check "fork e2 from the checkpoint" test $? -eq 0 || diag "$out"
+else
+  out="$(P fork $i e2 2>&1)"; check "fork e2 from the live state" test $? -eq 0 || diag "$out"
+fi
 check "the fork has both sessions, each resuming as a fork of its own harness session" bash -c '
   d="$1/instances/e2/sessions"; grep -q "\"harness_session\":\"$2\"" "$d/default.json" && grep -q "\"harness_session\":\"$3\"" "$d/rev.json" &&
   grep -q "\"fork_session\":true" "$d/default.json" && grep -q "\"fork_session\":true" "$d/rev.json"' _ "$PELICAN_DATA_DIR" "$s_def" "$s_rev" ||
