@@ -141,6 +141,8 @@ storage_max = "64MiB"
 [security]
 network = "deny"
 $([[ $is_root -eq 1 ]] && echo "sandbox_user = \"$sb\"")
+# Root: a per-run uid range, so each full-rung instance has its own uid.
+$([[ $is_root -eq 1 ]] && echo "uid_range = \"$((2100000000 + ($$ % 100000) * 64)):64\"")
 
 [agents]
 claude = "$CL"
