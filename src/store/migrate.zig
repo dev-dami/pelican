@@ -589,10 +589,13 @@ fn sessionOne(c: *StepCtx, ifd: i32, name: []const u8) Error!void {
     }
     const aj = std.fmt.allocPrint(c.a, "{s}/agent.json", .{where}) catch return error.OutOfMemory;
     const sj = std.fmt.allocPrint(c.a, "{s}/sessions/default.json", .{where}) catch return error.OutOfMemory;
-    // sessions/ first: a default.json already there means done.
+    // Rule for every retry: a visible file never proves the earlier attempt
+    // was durable. An instance is done only after its sessions dir and the
+    // instance dir were fsynced in THIS run; any error other than ENOENT
+    // marks the step incomplete (FORMAT stays).
     var sfd: i32 = -1;
     defer if (sfd >= 0) closeFd(sfd);
-    const sr = linux.openat(idir, "sessions", dir_flags, 0);
+    const sr = openSessionsDir(idir);
     switch (linux.errno(sr)) {
         .SUCCESS => {
             sfd = @intCast(sr);
@@ -600,14 +603,21 @@ fn sessionOne(c: *StepCtx, ifd: i32, name: []const u8) Error!void {
                 c.say("{s}/sessions: not a dir owned by uid {d}; skipped", .{ where, linux.geteuid() });
                 return;
             }
+            if (!c.opts.dry_run) if (!cleanStage(c, sfd, where)) return;
             var x: linux.Statx = undefined;
-            if (linux.errno(linux.statx(sfd, "default.json", linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &x)) != .NOENT) return;
+            const xe = statxDefault(sfd, &x);
+            switch (xe) {
+                .NOENT => {},
+                .SUCCESS => {
+                    if (c.opts.dry_run) return;
+                    _ = syncBoth(c, sfd, idir, where);
+                    return;
+                },
+                else => return c.skip("{s}: {s}", .{ sj, @tagName(xe) }),
+            }
         },
         .NOENT => {},
-        else => |e| {
-            c.say("{s}/sessions: {s}; skipped", .{ where, @tagName(e) });
-            return;
-        },
+        else => |e| return c.skip("{s}/sessions: {s}", .{ where, @tagName(e) }),
     }
     const text = readOwned(c, idir, "agent.json", aj, max_legacy) orelse return;
     const blob = sessionJson(c.a, text) catch |er| switch (er) {
@@ -689,23 +699,83 @@ fn sessionOne(c: *StepCtx, ifd: i32, name: []const u8) Error!void {
         .SUCCESS => staged = false,
         .EXIST => {
             c.say("{s}: appeared meanwhile; kept", .{sj});
+            _ = syncBoth(c, sfd, idir, where);
             return;
         },
         else => |e| return c.skip("install {s}: {s}", .{ sj, @tagName(e) }),
     }
-    var fsync_err: ?anyerror = null;
+    if (!syncBoth(c, sfd, idir, where)) return;
+    c.say("created {s}", .{sj});
+}
+
+fn openSessionsDir(idir: i32) usize {
+    if (inject.open_errno) |ie| {
+        inject.open_errno = null;
+        return @bitCast(-@as(isize, @intFromEnum(ie)));
+    }
+    return linux.openat(idir, "sessions", dir_flags, 0);
+}
+
+fn statxDefault(sfd: i32, x: *linux.Statx) linux.E {
+    if (inject.statx_errno) |ie| {
+        inject.statx_errno = null;
+        return ie;
+    }
+    return linux.errno(linux.statx(sfd, "default.json", linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, x));
+}
+
+fn syncDir(fd: i32) !void {
+    inject.sync_calls += 1;
     if (inject.dir_fsync_fail) {
         inject.dir_fsync_fail = false;
-        fsync_err = error.InputOutput;
-    } else fsutil.fsyncFd(sfd) catch |e| {
-        fsync_err = e;
+        return error.InputOutput;
+    }
+    try fsutil.fsyncFd(fd);
+}
+
+/// The sessions dir, then the instance dir (it holds the sessions entry):
+/// both fsynced, or the instance is incomplete. true = durable.
+fn syncBoth(c: *StepCtx, sfd: i32, idir: i32, where: []const u8) bool {
+    syncDir(sfd) catch |e| {
+        c.skip("fsync {s}/sessions: {s} (default.json may not be durable)", .{ where, @errorName(e) });
+        return false;
     };
-    if (fsync_err) |e| return c.skip("fsync dir of {s}: {s} (file installed, may not be durable)", .{ sj, @errorName(e) });
-    c.say("created {s}", .{sj});
+    syncDir(idir) catch |e| {
+        c.skip("fsync {s}: {s} (sessions/ may not be durable)", .{ where, @errorName(e) });
+        return false;
+    };
+    return true;
+}
+
+/// A staging file left by an earlier run (it is ours: fixed name in a
+/// daemon-owned dir; unlinkat never follows). Gone, and the unlink fsynced:
+/// this covers a crash between linkat and unlinkat of the link fallback
+/// (the stage and the target are one inode, nlink 2; the unlink makes it 1)
+/// as much as a stage that never became the target. false = incomplete.
+fn cleanStage(c: *StepCtx, sfd: i32, where: []const u8) bool {
+    switch (linux.errno(linux.unlinkat(sfd, "default.json" ++ stage_suffix, 0))) {
+        .NOENT => return true,
+        .SUCCESS => {},
+        else => |e| {
+            c.skip("{s}/sessions/default.json{s}: {s}", .{ where, stage_suffix, @tagName(e) });
+            return false;
+        },
+    }
+    syncDir(sfd) catch |e| {
+        c.skip("fsync {s}/sessions after removing a leftover stage: {s}", .{ where, @errorName(e) });
+        return false;
+    };
+    return true;
 }
 
 /// Test hooks: one injected failure each, consumed when it fires.
 const Inject = struct {
+    /// openat of sessions/ returns this errno instead.
+    open_errno: ?linux.E = null,
+    /// statx of sessions/default.json returns this errno instead.
+    statx_errno: ?linux.E = null,
+    /// Every directory fsync of the sessions step (counted, not injected).
+    sync_calls: u32 = 0,
     /// What renameat2(NOREPLACE) returns instead of its real result.
     rename_errno: ?linux.E = null,
     /// The dir fsync after the install fails.
@@ -1735,6 +1805,86 @@ test "a session that cannot be installed is skipped: stage cleaned, agent.json k
         try testing.expect(!r2.deferred);
         try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
         try testing.expect(f.has("data/instances/a1/sessions/default.json"));
+    }
+}
+
+fn nlinkOf(f: *Fixture, rel: [:0]const u8) !u32 {
+    var x: linux.Statx = undefined;
+    if (linux.errno(linux.statx(f.tmp.dir.handle, rel, linux.AT.SYMLINK_NOFOLLOW, .{ .NLINK = true }, &x)) != .SUCCESS) return error.TestUnexpectedResult;
+    return x.nlink;
+}
+
+test "a retry redoes the dir fsyncs: default.json being visible is not proof it is durable" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    inject = .{ .dir_fsync_fail = true };
+    defer inject = .{};
+    const r1 = try f.go(f.opts());
+    try testing.expect(r1.deferred);
+    try testing.expectEqual(@as(u32, 3), parseFormat(try f.get("data/FORMAT")).?.version);
+    try testing.expect(f.has("data/instances/a1/sessions/default.json")); // visible, maybe not durable
+    // The retry: the fsync hook is called again (sessions dir and instance dir) before FORMAT 4.
+    inject = .{};
+    const r2 = try f.go(f.opts());
+    try testing.expect(!r2.deferred);
+    try testing.expect(inject.sync_calls >= 2);
+    try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
+    // And the retry's own fsync failing keeps FORMAT behind again.
+    try f.put("data/FORMAT", "format = 3\n");
+    inject = .{ .dir_fsync_fail = true };
+    const r3 = try f.go(f.opts());
+    try testing.expect(r3.deferred);
+    try testing.expectEqual(@as(u32, 3), parseFormat(try f.get("data/FORMAT")).?.version);
+    inject = .{};
+    try testing.expect(!(try f.go(f.opts())).deferred);
+    try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
+}
+
+test "a crash between linkat and unlinkat leaves nlink 2 and a stage; the next run leaves nlink 1 and no stage" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(testing.io, "data/instances/a1/sessions");
+    try f.put("data/instances/a1/sessions/default.json", "{}");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.linkat(f.tmp.dir.handle, "data/instances/a1/sessions/default.json", f.tmp.dir.handle, "data/instances/a1/sessions/default.json" ++ stage_suffix, 0)));
+    try testing.expectEqual(@as(u32, 2), try nlinkOf(&f, "data/instances/a1/sessions/default.json"));
+    inject = .{};
+    defer inject = .{};
+    const r = try f.go(f.opts());
+    try testing.expect(!r.deferred);
+    try testing.expect(inject.sync_calls >= 3); // stage unlink, sessions dir, instance dir
+    try testing.expectEqual(@as(u32, 1), try nlinkOf(&f, "data/instances/a1/sessions/default.json"));
+    try testing.expect(!f.has("data/instances/a1/sessions/default.json" ++ stage_suffix));
+    try testing.expectEqualStrings("{}", try f.get("data/instances/a1/sessions/default.json"));
+    try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
+}
+
+test "sessions open or statx errors other than ENOENT keep FORMAT at 3; the next run finishes" {
+    const Case = enum { open_acces, open_io, statx_io };
+    for ([_]Case{ .open_acces, .open_io, .statx_io }) |cs| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        if (cs == .statx_io) {
+            try f.tmp.dir.createDirPath(testing.io, "data/instances/a1/sessions");
+            try f.put("data/instances/a1/sessions/default.json", "{}");
+        }
+        switch (cs) {
+            .open_acces => inject = .{ .open_errno = .ACCES },
+            .open_io => inject = .{ .open_errno = .IO },
+            .statx_io => inject = .{ .statx_errno = .IO },
+        }
+        defer inject = .{};
+        var logb: [8192]u8 = undefined;
+        var log: Io.Writer = .fixed(&logb);
+        var o = f.opts();
+        o.log = &log;
+        const r1 = try f.go(o);
+        try testing.expect(r1.deferred);
+        try testing.expectEqual(@as(u32, 3), parseFormat(try f.get("data/FORMAT")).?.version);
+        try testing.expect(std.mem.indexOf(u8, log.buffered(), "retried at the next start") != null);
+        inject = .{};
+        const r2 = try f.go(f.opts());
+        try testing.expect(!r2.deferred);
+        try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
     }
 }
 

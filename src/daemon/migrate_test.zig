@@ -115,3 +115,32 @@ test "closing default: an agent.json that cannot be unlinked stops the close bef
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data/instances/x/sessions/default.json", .{}));
     try std.testing.expect(!(try session.remove(&m, "x", session.default_name)));
 }
+
+test "closing default: a retry after an instance-dir fsync failure fsyncs again and reports ok only then" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "data/instances/y/sessions");
+    const aj = try turn.metaJson(a, .{ .kind = "claude" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/y/agent.json", .data = aj });
+    const blob = try store.migrate.sessionJson(a, aj);
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/y/sessions/default.json", .data = blob });
+    var m = try dataModules(&tmp);
+    defer _ = linux.close(m.data_fd);
+    turn.test_dir_fsync_fail = 1;
+    defer turn.test_dir_fsync_fail = 0;
+    // agent.json unlinked, the instance-dir fsync fails: close is not ok.
+    try std.testing.expectError(error.IoFailed, session.remove(&m, "y", session.default_name));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data/instances/y/agent.json", .{}));
+    // Retry: agent.json is already gone (ENOENT) yet the instance dir is fsynced again.
+    turn.test_dir_fsync_calls = 0;
+    try std.testing.expect(try session.remove(&m, "y", session.default_name));
+    try std.testing.expect(turn.test_dir_fsync_calls >= 2); // instance dir, then sessions dir
+    // A failing fsync with nothing left to unlink is still returned.
+    turn.test_dir_fsync_fail = 1;
+    try std.testing.expectError(error.IoFailed, session.remove(&m, "y", session.default_name));
+    try std.testing.expect(!(try session.remove(&m, "y", session.default_name)));
+}

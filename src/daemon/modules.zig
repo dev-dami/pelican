@@ -3554,7 +3554,10 @@ pub const Modules = struct {
                 _ = self.st.destroy(spec.name, .{ .processes_stopped = true }) catch {};
                 return be.fromError(R, a, "agent", "write the session file", e);
             };
-            _ = turn_mod.retireLegacyMeta(self, spec.name);
+            _ = turn_mod.retireLegacyMetaDurable(self, spec.name) catch |e| {
+                _ = self.st.destroy(spec.name, .{ .processes_stopped = true }) catch {};
+                return be.fromError(R, a, "agent", "retire agent.json", e);
+            };
         };
         if (test_hooks and self.crash_at_spawn) {
             // Test hook (PELICAN_TEST_CRASH_AT=spawn): die like kill -9.

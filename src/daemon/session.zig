@@ -232,7 +232,7 @@ pub fn write(m: *Modules, a: std.mem.Allocator, inst: []const u8, name: []const 
     const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/sessions/{s}.json.tmp", .{ inst, name }) catch return error.BadPath;
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/sessions/{s}.json", .{ inst, name }) catch return error.BadPath;
     try turn.writeFileAtomic(m, tmp, fin, blob);
-    if (std.mem.eql(u8, name, default_name)) _ = turn.retireLegacyMeta(m, inst);
+    if (std.mem.eql(u8, name, default_name)) _ = try turn.retireLegacyMetaDurable(m, inst);
 }
 
 /// The instance-wide token count of one UTC day (every session, closed
@@ -279,15 +279,13 @@ pub fn remove(m: *Modules, inst: []const u8, name: []const u8) !bool {
     if (!validName(name)) return false;
     var fb: [200]u8 = undefined;
     var db: [200]u8 = undefined;
-    var ib: [200]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/sessions/{s}.json", .{ inst, name }) catch return false;
     var gone = false;
     if (std.mem.eql(u8, name, default_name)) {
-        if (try turn.retireLegacyMetaStrict(m, inst)) {
-            gone = true;
-            const idir = std.fmt.bufPrintZ(&ib, "instances/{s}", .{inst}) catch return error.BadPath;
-            try turn.fsyncDirRel(m, idir);
-        }
+        // The instance dir is fsynced after the unlink attempt even when
+        // there was nothing to unlink (ENOENT): a retry after an fsync
+        // failure must not trust that the earlier unlink is on disk.
+        if (try turn.retireLegacyMetaDurable(m, inst)) gone = true;
     }
     const e = linux.errno(linux.unlinkat(m.data_fd, fin, 0));
     switch (e) {
