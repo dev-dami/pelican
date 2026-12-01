@@ -617,6 +617,13 @@ fn sessionOne(c: *StepCtx, ifd: i32, name: []const u8) Error!void {
             }
         },
         .NOENT => {},
+        // A symlink or non-directory where sessions/ belongs is refused for
+        // good, like a foreign owner above: logged, never migrated, and it
+        // does not hold FORMAT back. Anything else (EACCES, EIO) may pass.
+        .LOOP, .NOTDIR => |e| {
+            c.say("{s}/sessions: {s} (not a dir owned by uid {d}); skipped for good", .{ where, @tagName(e), linux.geteuid() });
+            return;
+        },
         else => |e| return c.skip("{s}/sessions: {s}", .{ where, @tagName(e) }),
     }
     const text = readOwned(c, idir, "agent.json", aj, max_legacy) orelse return;
