@@ -14,6 +14,7 @@ const cli = @import("../cli/root.zig");
 const client = @import("../client/root.zig");
 const events = @import("../events/root.zig");
 const isolation = @import("../isolation/root.zig");
+const store = @import("../store/root.zig");
 
 pub const loop = @import("loop.zig");
 pub const backend = @import("backend.zig");
@@ -252,6 +253,14 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
         _ = linux.write(ready_fd, "1", 1);
         _ = linux.close(ready_fd);
         ready_fd = -1;
+    }
+    // d5-migrate: this start came up without migrating; the backups an
+    // earlier migrating start kept have done their job.
+    if (mods.migrate_prune) {
+        var mf: store.migrate.Fail = .{};
+        if (store.migrate.pruneBackups(a, ctx.io, mods.paths.data_dir, &mf)) |gone| {
+            if (gone) logLine(ctx.err, "migrate: removed the migration backups ({s}/{s})", .{ mods.paths.data_dir, store.migrate.backup_dir });
+        } else |e| logLine(ctx.err, "migrate: backups kept: {s} ({s})", .{ mf.msg, @errorName(e) });
     }
     try srv.run();
 }

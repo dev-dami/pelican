@@ -71,6 +71,7 @@ pub const routes = [_]Route{
     .{ .name = "config reload", .run = viaClient(.config_reload) },
     .{ .name = "image", .run = images.cmd },
     .{ .name = "doctor", .run = platform.cmdDoctor },
+    .{ .name = "migrate", .run = store.migrate.cmd },
     .{ .name = "version", .run = cli.cmdVersion },
     .{ .name = "help", .run = cli.cmdHelp },
 };
@@ -164,7 +165,7 @@ test "every documented command routes" {
         &.{"hibernate"},  &.{"resume"},  &.{"destroy"},       &.{"list"},
         &.{"status"},     &.{ "config", "get" }, &.{ "config", "set" }, &.{ "config", "reload" }, &.{ "config", "init" },
         &.{"image"},      &.{"doctor"},  &.{"version"},       &.{"top"},
-        &.{"metrics"},    &.{"upload"},  &.{"attach"},
+        &.{"metrics"},    &.{"upload"},  &.{"attach"},        &.{"migrate"},
     };
     for (want) |argv| try std.testing.expect(match(argv) != null);
     try std.testing.expect(match(&.{"nope"}) == null);

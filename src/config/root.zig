@@ -13,7 +13,7 @@ const platform = @import("../platform/root.zig");
 pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
 pub const listen = @import("listen.zig");
-const edit = @import("edit.zig");
+pub const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
 const egress_gateway = @import("../egress/gateway.zig");
@@ -2124,7 +2124,13 @@ pub fn setTexts(arena: std.mem.Allocator, text: []const u8, pairs: []const Pair,
             return error.InvalidConfig;
         };
         const lit = try literalKey(arena, &cfg, p.key);
-        out = edit.setValue(arena, out, cur, p.key, lit) catch |e| switch (e) {
+        // d5-migrate: `agents.claude` written as [agents.claude] command
+        // (the migrated form) is set there, not as a clashing scalar.
+        const at = if ((std.mem.eql(u8, p.key, "agents.claude") or std.mem.eql(u8, p.key, "agents.codex")) and cur.tableKind(p.key) != null)
+            try std.fmt.allocPrint(arena, "{s}.command", .{p.key})
+        else
+            p.key;
+        out = edit.setValue(arena, out, cur, at, lit) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InlineTable => {
                 d.* = .{ .msg = try std.fmt.allocPrint(arena, "cannot add '{s}': its table is an inline table ({{ ... }}) in the file; edit that line by hand", .{p.key}) };

@@ -340,6 +340,19 @@ pub const commands = [_]Command{
     \\           platform default; refused as the daemon refuses it)
     \\
     },
+    .{ .name = "migrate", .group = .host, .summary = "report the data dir format and pending migrations", .usage = "migrate [--check | --dry-run | --prune] [--data-dir DIR] [--config-dir DIR]", .body =
+    \\The daemon migrates the data dir itself at start, before it opens
+    \\anything (FORMAT names the format; see INSTALL "Upgrading"). This
+    \\command only reports, or removes the backups a migration kept.
+    \\
+    \\  --dry-run   (default) list every step and file the next start changes
+    \\  --check     exit 0 when current, 3 when a migration is pending, 1 when
+    \\              the daemon would refuse the dir (newer format, bad FORMAT)
+    \\  --prune     remove <data dir>/migrate-backup now (the next start that
+    \\              migrates nothing removes it anyway)
+    \\  --data-dir DIR, --config-dir DIR   as for `pelican daemon`
+    \\
+    },
     // Info.
     .{ .name = "version", .group = .info, .summary = "print the version", .usage = "version [--verbose]", .body =
     \\  -v, --verbose   also print commit, target and build mode

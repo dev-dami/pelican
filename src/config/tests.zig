@@ -1142,3 +1142,14 @@ test "f-net: network = host and egress_allow parse; bad entries are refused with
     // The shipped template parses (empty egress_allow, the new comments).
     _ = try f.ok(c.default_template);
 }
+
+test "d5-migrate: config set agents.claude on the [agents.claude] command form edits that key" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var d: c.Diag = .{};
+    const out = try c.setText(a, "[agents.claude]\ncommand = \"/old\"\n", "agents.claude", "/new", &d);
+    try t.expectEqualStrings("[agents.claude]\ncommand = \"/new\"\n", out);
+    const cfg = try c.parse(a, out);
+    try t.expectEqualStrings("/new", cfg.agents.claude);
+}

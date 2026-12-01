@@ -362,6 +362,9 @@ pub const Modules = struct {
     /// Test hook (env PELICAN_TEST_CRASH_AT=spawn): SIGKILL the daemon
     /// right after a spawn created the instance, before it completes.
     crash_at_spawn: bool = false,
+    /// d5-migrate: migration backups from an earlier start remain and this
+    /// start migrated nothing; removed once the daemon listens.
+    migrate_prune: bool = false,
 
     pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable };
 
@@ -429,6 +432,25 @@ pub const Modules = struct {
             return error.RunDirUnsafe;
         };
         errdefer fsx.closeFd(m.run_fd);
+        // d5-migrate: the data dir is brought to the current format (or
+        // refused) before the journal or any instance tree is opened.
+        {
+            var mar = std.heap.ArenaAllocator.init(gpa);
+            defer mar.deinit();
+            var mf: store.migrate.Fail = .{};
+            const rep = store.migrate.run(mar.allocator(), io, paths.data_dir, .{
+                .config_path = configFile(mar.allocator(), paths),
+                .log = log,
+                .written_by = "pelican " ++ @import("../cli/root.zig").version,
+            }, &mf) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    m.say("{s}", .{mf.msg});
+                    return error.DataDirUnsafe;
+                },
+            };
+            m.migrate_prune = rep.prune_after_start;
+        }
         // rung
         if (settings.probe_rung) {
             if (platform.probe(pa)) |p| {
