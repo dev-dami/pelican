@@ -171,8 +171,10 @@ pub fn optedOut(list: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-/// dx-profiles: a `hibernate = false` profile is never parked either.
+/// dx-profiles: a `hibernate = false` profile is never parked either;
+/// dx-lifecycle: only persistent (or no policy) parks.
 fn pinned(m: *Modules, name: []const u8) bool {
+    if (!@import("lifecycle.zig").mayPark(m, name)) return true;
     return if (m.profileOf(name)) |r| !r.hibernate else false;
 }
 

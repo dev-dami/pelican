@@ -1,6 +1,6 @@
 .{
     .name = .pelican,
-    .version = "0.3.0-alpha.1",
+    .version = "0.4.0-alpha.1",
     .fingerprint = 0xafacd0b99dbe4a2a,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{},

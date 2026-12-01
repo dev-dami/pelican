@@ -74,6 +74,8 @@ pub const Method = enum {
     session_open,
     session_list,
     session_close,
+    /// Disk GC of agent session transcripts (card c4-gc, feature `gc`).
+    gc,
     /// Streamed uploads (card dx-limits, feature `uploads`): a prompt or a
     /// workspace file sent in chunks, resumable by offset.
     upload_begin,
@@ -117,8 +119,8 @@ pub const Method = enum {
 };
 
 /// Features this daemon implements (hello/status `features`; ADR 0002
-/// "protocol negotiation"): dx-limits, dx-env, dx-profiles.
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "profiles" };
+/// "protocol negotiation"): dx-limits, dx-env, dx-profiles, dx-lifecycle, dx-sched.
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "proc", "pty", "sessions", "profiles", "lifecycle", "scheduler", "gc" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -608,10 +610,13 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "hooks", .kind = .string },
     .{ .method = .spawn, .key = "settings", .kind = .string },
     .{ .method = .spawn, .key = "profile", .kind = .string },
+    .{ .method = .spawn, .key = "lifecycle", .kind = .string },
     .{ .method = .turn, .key = "name", .kind = .string },
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },
     .{ .method = .turn, .key = "timeout_s", .kind = .uint },
+    // dx-sched: start within this many ms (scheduler policy "deadline").
+    .{ .method = .turn, .key = "deadline_ms", .kind = .uint },
     .{ .method = .turn, .key = "detach", .kind = .boolean },
     .{ .method = .exec, .key = "argv", .kind = .str_array },
     .{ .method = .read, .key = "path", .kind = .string },
@@ -656,6 +661,8 @@ const param_rules = [_]ParamRule{
     .{ .method = .session_list, .key = "instance", .kind = .string },
     .{ .method = .session_close, .key = "instance", .kind = .string },
     .{ .method = .session_close, .key = "session", .kind = .string },
+    .{ .method = .gc, .key = "instance", .kind = .string },
+    .{ .method = .gc, .key = "dry_run", .kind = .boolean },
     .{ .method = .turn, .key = "prompt_upload", .kind = .string },
     .{ .method = .turn, .key = "wake", .kind = .boolean },
     .{ .method = .exec, .key = "wake", .kind = .boolean },

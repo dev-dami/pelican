@@ -1142,3 +1142,80 @@ test "f-net: network = host and egress_allow parse; bad entries are refused with
     // The shipped template parses (empty egress_allow, the new comments).
     _ = try f.ok(c.default_template);
 }
+
+test "dx-sched: [scheduler] policies, [scheduler.external], [scheduler.reserved.<name>]" {
+    var f = Fx.init();
+    defer f.deinit();
+    try t.expectEqual(c.Policy.@"fair-share", (try f.ok("")).scheduler.policy);
+    inline for (.{ "priority", "deadline", "bin-packing", "reserved" }) |p| {
+        const cfg = try f.ok("[scheduler]\npolicy = \"" ++ p ++ "\"\n");
+        try t.expectEqualStrings(p, @tagName(cfg.scheduler.policy));
+    }
+    const ext = try f.ok("[scheduler]\npolicy = \"external\"\n[scheduler.external]\nsocket = \"/run/s.sock\"\ntimeout = \"500ms\"\n");
+    try t.expectEqualStrings("/run/s.sock", ext.scheduler.@"external.socket");
+    try t.expectEqual(@as(u64, 500), ext.scheduler.@"external.timeout_ms");
+    try f.bad("[scheduler]\npolicy = \"external\"\n", 2, "needs [scheduler.external] socket");
+    try f.bad("[scheduler.external]\nsocket = \"rel.sock\"\n", 2, "absolute unix socket path");
+    try f.bad("[scheduler.external]\ntimeout = \"5s\"\n", 2, "10ms..2s");
+    try f.bad("[scheduler]\npolicy = \"lottery\"\n", 2, "one of:");
+    const r = try f.ok(
+        \\[host]
+        \\memory = "4GiB"
+        \\[scheduler]
+        \\policy = "reserved"
+        \\[scheduler.reserved.team-a]
+        \\owner = 1001
+        \\memory = "1GiB"
+        \\cpu_weight = 400
+        \\[scheduler.reserved]
+        \\small = { memory = "512MiB" }
+        \\
+    );
+    try t.expectEqual(@as(usize, 2), r.scheduler_reserved.len);
+    try t.expectEqualStrings("team-a", r.scheduler_reserved[0].name);
+    try t.expectEqual(@as(?u32, 1001), r.scheduler_reserved[0].owner);
+    try t.expectEqual(@as(u64, 1 << 30), r.scheduler_reserved[0].memory);
+    try t.expectEqual(@as(u32, 400), r.scheduler_reserved[0].cpu_weight);
+    try t.expectEqual(@as(u64, 512 << 20), r.scheduler_reserved[1].memory);
+    // Round trip through writeToml.
+    var aw: std.Io.Writer.Allocating = .init(f.a());
+    try c.writeToml(&r, &aw.writer);
+    try t.expectEqual(@as(usize, 2), (try f.ok(aw.written())).scheduler_reserved.len);
+    try f.bad("[scheduler.reserved.x]\nmemroy = \"1GiB\"\n", 2, "unknown reservation key");
+    try f.bad("[scheduler.reserved.big]\nmemory = \"1TiB\"\n", 0, "reservations must fit the pool");
+    try f.bad("[scheduler.reserved.Bad]\nmemory = \"1MiB\"\n", 0, "a reservation name is");
+}
+
+test "c4-gc: [gc] defaults, parse, validation, round trip" {
+    var f = Fx.init();
+    defer f.deinit();
+    const d: c.Config = .{};
+    try t.expect(d.gc.enabled);
+    try t.expectEqual(@as(u32, 30), d.gc.transcript_keep_days);
+    try t.expectEqual(@as(u64, 256 * MiB), d.gc.transcript_max_bytes_per_instance);
+    try t.expectEqual(@as(u32, 7), d.gc.closed_session_keep_days);
+    try t.expectEqual(@as(u64, 3_600_000), d.gc.interval_ms);
+    const cfg = try f.ok(
+        \\[gc]
+        \\enabled = false
+        \\transcript_keep_days = 3
+        \\transcript_max_bytes_per_instance = "64MiB"
+        \\closed_session_keep_days = 1
+        \\interval = "5m"
+        \\
+    );
+    try t.expect(!cfg.gc.enabled);
+    try t.expectEqual(@as(u32, 3), cfg.gc.transcript_keep_days);
+    try t.expectEqual(@as(u64, 64 * MiB), cfg.gc.transcript_max_bytes_per_instance);
+    try t.expectEqual(@as(u32, 1), cfg.gc.closed_session_keep_days);
+    try t.expectEqual(@as(u64, 300_000), cfg.gc.interval_ms);
+    try t.expect(c.diff(&d, &cfg).gc);
+    var aw: std.Io.Writer.Allocating = .init(f.a());
+    try c.writeToml(&cfg, &aw.writer);
+    const again = try f.ok(aw.written());
+    try t.expect(!c.diff(&cfg, &again).any());
+    try f.bad("[gc]\ninterval = \"500ms\"\n", 2, "gc.interval must be at least 1s");
+    try f.bad("[gc]\ntranscript_keep_days = -1\n", 2, "transcript_keep_days");
+    _ = try f.ok("[gc]\ncompress = true\n");
+    try t.expectEqual(@as(usize, 1), f.d.warnings.len);
+}

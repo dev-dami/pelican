@@ -11,6 +11,7 @@ const Loop = loop_mod.Loop;
 const isolation = @import("../isolation/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const admit = @import("../governor/root.zig").admit;
+const admit_ext = @import("../governor/root.zig").external;
 const upload = @import("upload.zig");
 const durable_mod = @import("durable.zig");
 const metrics_mod = @import("metrics.zig");
@@ -422,10 +423,30 @@ pub const queue_update_ms: i64 = 1000;
 /// Position updates sent per pass at most; the rest go in later passes
 /// (round-robin over the queue, so every entry gets its turn).
 pub const max_queue_updates_per_pass: usize = 256;
+/// dx-sched: the largest `deadline_ms` a turn may carry.
+pub const max_deadline_ms: u64 = 7 * 24 * 3600 * 1000;
 pub const own_turn_why = "waiting for this instance's current turn (one turn at a time per instance)";
 const TurnQueue = admit.Queue(QueuedTurn);
 /// Prompt bytes held by queued turns at most (each prompt < 128 KiB).
 pub const max_queued_prompt_bytes: usize = 64 << 20;
+
+/// dx-sched: `status` scheduler line and `scheduler` object.
+fn schedStatus(a: std.mem.Allocator, o: *Obj, det: *std.json.Array, sc: be.Status.Scheduler) !void {
+    try det.append(.{ .string = try std.fmt.allocPrint(a, "scheduler: policy {s}; external {s} ({d} accepted, {d} refused){s}", .{ sc.policy, sc.external, sc.accepted, sc.refused, if (sc.external_active) "" else "; fair-share decides" }) });
+    var so = Obj.init(a);
+    try so.str(a, "policy", sc.policy);
+    try so.int(a, "reservations", sc.reservations);
+    var eo = Obj.init(a);
+    try eo.str(a, "status", sc.external);
+    try eo.boolean(a, "active", sc.external_active);
+    try eo.int(a, "accepted", sc.accepted);
+    try eo.int(a, "refused", sc.refused);
+    try eo.int(a, "dropped_ids", sc.dropped);
+    try eo.int(a, "clamped_weights", sc.clamped);
+    try eo.int(a, "last_ms", sc.last_ms);
+    try so.put(a, "external", eo.value());
+    try o.put(a, "scheduler", so.value());
+}
 
 pub const Server = struct {
     gpa: std.mem.Allocator,
@@ -615,6 +636,7 @@ pub const Server = struct {
             self.next_tick = loop_mod.nowMs() + self.opts.tick_ms;
             var ar = std.heap.ArenaAllocator.init(self.gpa);
             defer ar.deinit();
+            self.schedQueue(ar.allocator());
             self.backend.tick(ar.allocator());
             self.drainBackend(ar.allocator());
             self.stopExecs(ar.allocator());
@@ -958,6 +980,8 @@ pub const Server = struct {
             tc.binding = "";
             c.status.turns = tc;
         }
+        c.status.scheduler = st.scheduler; // static strings only (dx-sched)
+        c.status.gc = st.gc; // numbers only (c4-gc)
         const listed = switch (self.backend.list(a)) {
             .ok => |x| x,
             .fail => return error.ListUnavailable,
@@ -1702,6 +1726,17 @@ pub const Server = struct {
                         try to.str(a, "gate", t.gate);
                         try o.put(a, "turns", to.value());
                     }
+                    if (s.scheduler) |sc| try schedStatus(a, &o, &det, sc);
+                    if (s.gc) |g| {
+                        var go = Obj.init(a);
+                        try go.int(a, "last_ms", @as(u64, @intCast(@max(g.last_ms, 0))));
+                        try go.int(a, "last_files", g.last_files);
+                        try go.int(a, "last_bytes", g.last_bytes);
+                        try go.boolean(a, "last_dry_run", g.last_dry_run);
+                        try go.int(a, "files_total", g.files_total);
+                        try go.int(a, "bytes_total", g.bytes_total);
+                        try o.put(a, "gc", go.value());
+                    }
                     try o.put(a, "details", .{ .array = det });
                     var fa = std.json.Array.init(a);
                     for (protocol.features) |f| try fa.append(.{ .string = f });
@@ -1754,6 +1789,7 @@ pub const Server = struct {
                     .cpu_weight = if (cw) |w| @intCast(w) else null,
                     .argv = argv,
                     .profile = protocol.getStr(p, "profile"),
+                    .lifecycle = protocol.getStr(p, "lifecycle"),
                     .caller = .{ .uid = c.uid, .gid = c.gid },
                     .agent = if (protocol.getStr(p, "agent")) |k| .{
                         .kind = k,
@@ -2144,6 +2180,53 @@ pub const Server = struct {
                     .ok => self.sendResult(c, req.id, Obj.init(a).value()),
                 }
             },
+            .gc => {
+                const f = self.backend.vt.gc orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support gc (feature gc)");
+                // One instance (owner or admin), else every instance the
+                // caller may touch (an admin: all).
+                var names: std.ArrayList([]const u8) = .empty;
+                if (protocol.getStr(p, "instance")) |name| {
+                    if (!self.requireOwner(c, req.id, name)) return;
+                    try names.append(a, name);
+                } else switch (self.backend.list(a)) {
+                    .fail => |fl| return self.sendFail(c, req.id, fl),
+                    .ok => |rows| for (rows) |r| if (self.mayTouch(c, r.name)) try names.append(a, r.name),
+                }
+                switch (f(self.backend.ptr, a, .{ .instances = names.items, .dry_run = protocol.getBool(p, "dry_run") orelse false })) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |res| {
+                        var arr: std.json.Array = .init(a);
+                        for (res.instances) |r| {
+                            var o = Obj.init(a);
+                            try o.str(a, "instance", r.instance);
+                            try o.int(a, "files", r.files);
+                            try o.int(a, "bytes", r.bytes);
+                            try o.int(a, "live", r.live);
+                            try o.int(a, "seen", r.seen);
+                            try o.int(a, "seen_bytes", r.seen_bytes);
+                            if (r.skipped.len > 0) try o.str(a, "skipped", r.skipped);
+                            if (r.truncated) try o.boolean(a, "truncated", true);
+                            if (r.failed > 0) try o.int(a, "failed", r.failed);
+                            var rem: std.json.Array = .init(a);
+                            for (r.removed) |x| {
+                                var xo = Obj.init(a);
+                                try xo.str(a, "path", x.path);
+                                try xo.int(a, "bytes", x.bytes);
+                                try xo.str(a, "reason", x.reason);
+                                try rem.append(xo.value());
+                            }
+                            try o.put(a, "removed", .{ .array = rem });
+                            try arr.append(o.value());
+                        }
+                        var o = Obj.init(a);
+                        try o.boolean(a, "dry_run", res.dry_run);
+                        try o.int(a, "files", res.files);
+                        try o.int(a, "bytes", res.bytes);
+                        try o.put(a, "instances", .{ .array = arr });
+                        self.sendResult(c, req.id, o.value());
+                    },
+                }
+            },
             .turn => {
                 const name = protocol.getStr(p, "instance") orelse protocol.getStr(p, "name") orelse
                     return self.sendError(c, req.id, protocol.code.bad_params, "params.instance (instance name) is required");
@@ -2181,7 +2264,12 @@ pub const Server = struct {
                     return;
                 };
                 self.turnq_timeout_ms = slots.queue_timeout_ms;
-                self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued, session);
+                // dx-sched: start within this many ms (the `deadline` policy).
+                const deadline_ms: ?u64 = if (protocol.getU64(p, "deadline_ms")) |d| blk: {
+                    if (d > max_deadline_ms) return self.sendError(c, req.id, protocol.code.bad_params, try std.fmt.allocPrint(a, "deadline_ms {d} exceeds {d} (7 days)", .{ d, max_deadline_ms }));
+                    break :blk d;
+                } else null;
+                self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued, session, deadline_ms);
             },
             .upload_begin => try self.uploadBegin(c, a, req),
             .upload_data => {
@@ -2296,14 +2384,16 @@ pub const Server = struct {
     /// Auto-wake (limits.auto_wake or the request's `wake`): a hibernated
     /// instance is resumed before the turn or exec. false = answered.
     fn wakeFor(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, asked: ?bool) !bool {
-        if (!(asked orelse self.limits().l.auto_wake)) return true;
         const rows = switch (self.backend.list(a)) {
             .fail => return true,
             .ok => |r| r,
         };
-        const st = for (rows) |r| {
-            if (std.mem.eql(u8, r.name, name)) break r.state;
+        const row = for (rows) |r| {
+            if (std.mem.eql(u8, r.name, name)) break r;
         } else return true; // the request itself says not found
+        // dx-lifecycle: the instance's policy decides when the request does not.
+        if (!(asked orelse row.auto_resume orelse self.limits().l.auto_wake)) return true;
+        const st = row.state;
         if (!std.mem.eql(u8, st, "evicted") and !std.mem.eql(u8, st, "hibernated")) return true;
         switch (self.backend.lifecycle(a, name, .@"resume")) {
             .fail => |f| {
@@ -2908,7 +2998,7 @@ pub const Server = struct {
             .retried = true,
             .session = if (e.turn_session.len > 0) (self.gpa.dupe(u8, e.turn_session) catch &.{}) else &.{},
         };
-        _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
+        _ = self.turnq.pushMeta(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q, self.backend.turnMeta(a, e.turn_name)) catch {
             self.gpa.free(nm);
             self.gpa.free(pr);
             return .{ .code = protocol.code.internal, .message = "out of memory" };
@@ -3031,7 +3121,9 @@ pub const Server = struct {
     /// Nothing starts here: the next loop pass dispatches (pumpTurns) and
     /// then announces what still waits (`<inst>.turn.queued`, and the
     /// `--detach` reply).
-    fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32, session: ?[]const u8) void {
+    /// dx-sched: `deadline_ms` = start within this many ms (the `deadline`
+    /// policy; null = none). dx-env: `session` = the agent session.
+    fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32, session: ?[]const u8, deadline_ms: ?u64) void {
         const ck = self.backend.turnCheck(a, name) orelse be.TurnCheck{};
         if (ck.err) |f| return self.sendFail(c, req_id, f);
         const lq = self.limits().l;
@@ -3060,7 +3152,9 @@ pub const Server = struct {
             .owner = self.backend.owner(name),
             .session = if (session) |sn| (self.gpa.dupe(u8, sn) catch &.{}) else &.{},
         };
-        _ = self.turnq.push(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q) catch {
+        var meta = self.backend.turnMeta(a, name);
+        if (deadline_ms) |d| meta.deadline_ms = q.since_ms +| @as(i64, @intCast(d));
+        _ = self.turnq.pushMeta(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q, meta) catch {
             self.gpa.free(nm);
             self.gpa.free(pr);
             self.gpa.free(q.session);
@@ -3148,6 +3242,23 @@ pub const Server = struct {
         }
     }
 
+    /// dx-sched: hand the queued turns (bounded, no prompts) to the
+    /// backend before its tick, for an external proposer's snapshot.
+    fn schedQueue(self: *Server, a: std.mem.Allocator) void {
+        const n = @min(self.turnq.count(), 1024);
+        const v = a.alloc(admit_ext.QueuedTurn, n) catch return;
+        const now = loop_mod.nowMs();
+        for (self.turnq.items.items[0..n], v) |*e, *o| o.* = .{
+            .id = e.ticket,
+            .instance = e.inst,
+            .waited_ms = @intCast(@max(0, now - e.arrived_ms)),
+            .priority = e.meta.priority,
+            .memory = e.meta.memory,
+            .deadline_in_ms = if (e.meta.deadline_ms) |d| d - now else null,
+        };
+        self.backend.schedQueue(v);
+    }
+
     /// Heads tried per pump step when the first does not fit.
     const max_head_scan = 16;
 
@@ -3162,7 +3273,7 @@ pub const Server = struct {
         outer: while (self.turnq.count() > 0 and guard < 4096) : (guard += 1) {
             _ = ar.reset(.retain_capacity);
             const a = ar.allocator();
-            const hs = self.turnq.heads(a, self, turnBusy, max_head_scan) catch break;
+            const hs = self.turnq.headsOrdered(a, self, turnBusy, max_head_scan, self.backend.turnOrder(), loop_mod.nowMs()) catch break;
             // A head refused for its kind's memory keeps its round-robin
             // place: dispatching a later head past it leaves the cursor.
             var skipped = false;
@@ -3260,7 +3371,7 @@ pub const Server = struct {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         const a = ar.allocator();
-        const ranks = self.turnq.ranks(a) catch return;
+        const ranks = self.turnq.ranksOrdered(a, self.backend.turnOrder(), loop_mod.nowMs()) catch return;
         var why: ?be.TurnSlots = null;
         // New entries first (each owes its first event / detach reply).
         if (fresh) for (self.turnq.items.items, 0..) |*e, i| {
@@ -4095,6 +4206,12 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     }
     try o.boolean(a, "has_program", r.has_program);
     if (r.profile.len > 0) try o.str(a, "profile", r.profile);
+    if (r.lifecycle.len > 0) {
+        try o.str(a, "lifecycle", r.lifecycle);
+        try o.str(a, "lifecycle_mode", r.lifecycle_mode);
+        if (r.next_transition.len > 0) try o.str(a, "next_transition", r.next_transition);
+        if (r.next_transition_ms > 0) try o.int(a, "next_transition_ms", r.next_transition_ms);
+    }
     if (r.park.len > 0) {
         try o.str(a, "park", r.park);
         try o.int(a, "swap_bytes", r.swap_bytes);

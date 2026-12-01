@@ -3,13 +3,13 @@
 Pelican Core is one static binary plus a config file and a systemd unit. It
 has no runtime dependencies: no Docker, no libc, no package manager.
 Measured on x86_64 (`zig build -Doptimize=ReleaseSmall`, version
-`0.3.0-alpha.1`):
+`0.4.0-alpha.1`):
 
 | What | Size |
 | --- | --- |
-| `pelican` binary (static, musl, stripped) | 2,595,352 bytes, about 2.48 MiB |
-| release tree from `scripts/stage.sh` | 2,693,114 bytes (`du -sb`), about 2.57 MiB |
-| that tree as a `.tar.gz` | 1,235,337 bytes, about 1.18 MiB |
+| `pelican` binary (static, musl, stripped) | 2,696,032 bytes, about 2.57 MiB |
+| release tree from `scripts/stage.sh` | 2,796,612 bytes (`du -sb`), about 2.67 MiB |
+| that tree as a `.tar.gz` | 1,281,823 bytes, about 1.22 MiB |
 
 Needs Linux 6.5 or later with cgroup v2, on x86_64 or aarch64. The daemon
 checks for `SO_PEERPIDFD` (6.5) and `openat2` at startup and refuses to start
@@ -37,7 +37,7 @@ Releases are published as GitHub releases of the (private) `dev-dami/pelican`
 repository, so the download needs `gh` signed in with access to it. Set `VER`
 to the release version. `scripts/release.sh` names tarballs
 `pelican-<VER>-<arch>-linux.tar.gz`, where `<VER>` is `.version` in
-`build.zig.zon` (currently `0.3.0-alpha.1`).
+`build.zig.zon` (currently `0.4.0-alpha.1`).
 
 The steps download into a fresh temp dir, check the tarball against
 `sha256sums` before unpacking anything, and only then run the installer. Do
@@ -45,7 +45,7 @@ not pipe a download into a shell.
 
 ```sh
 set -eu
-VER=0.3.0-alpha.1
+VER=0.4.0-alpha.1
 NAME="pelican-$VER-$(uname -m)-linux"
 DIR="$(mktemp -d)"
 gh release download "v$VER" --repo dev-dami/pelican --dir "$DIR" \
@@ -637,6 +637,38 @@ Ctrl-] detaches). Services survive a daemon crash or upgrade restart: they
 are re-adopted and listed (`pelican proc ls`), their output replayed; a
 clean `pelican daemon stop` hibernates instances as before.
 
+### Scheduler policy (`[scheduler] policy`)
+
+The governor's ordering and sharing are pluggable (live on `config reload`):
+
+```toml
+[scheduler]
+policy = "fair-share"   # default, v0.2 behaviour
+# "priority":    [profiles.<name>] priority = -128..127, highest first
+# "deadline":    turn protocol param `deadline_ms`, earliest first
+# "bin-packing": largest turn/spawn that fits first
+# "reserved":    the tables below
+# "external":    your proposer process (below)
+
+[scheduler.reserved.team-a]
+owner = 1001            # a uid, or profile = "<name>" (default: the table name)
+memory = "1GiB"         # guaranteed to its resident instances, never lent away
+cpu_weight = 400        # least split/CPU weight
+
+[scheduler.external]
+socket = "/run/pelican-sched.sock"   # you run the proposer; root-owned 0600 is wise
+timeout = "200ms"                    # 10ms..2s
+```
+
+Reservations must add up to at most `host.memory` (the load refuses more).
+With `external`, the daemon writes one JSON line per tick
+(`{"t":"sched.snapshot","epoch":N,...}`) to a new connection on `socket` and
+reads one line back (`{"t":"sched.propose","epoch":N,"weights":{...},
+"turn_order":[...],"admit_order":[...],"evict_order":[...]}`); see
+ARCHITECTURE §3 "Scheduler policies". Pelican clamps every proposal and falls
+back to fair-share on a timeout, an unreachable socket or garbage;
+`pelican status` shows `scheduler: policy external; external ok|timeout|...`.
+
 ### Resource profiles (`[profiles.<name>]`)
 
 A profile names per-instance limits; `pelican spawn <n> --profile <name>`
@@ -685,6 +717,71 @@ network = "default"          # features when they land; stored as given
 - `pelican list` has a PROFILE column; `pelican status <n>` prints
   `profile: <name>`. Profiles are edited in the file (`config set` does not
   write `profiles.*` keys), then `pelican config reload`.
+
+
+### Lifecycle policies (`[lifecycle.<name>]`)
+
+A lifecycle policy says when an instance is parked, hibernated, destroyed or
+woken. `pelican spawn <n> --lifecycle <name>` picks one; else the profile's
+`lifecycle`, else `[instance] lifecycle`; none = persistent (the v0.2
+behaviour). The six mode names are built-in policies, so
+`--lifecycle ephemeral` works without a table; a table of the same name
+overrides the built-in. Unknown names and unknown keys are refused.
+
+```toml
+[instance]
+lifecycle = "persistent"     # default for spawns without --lifecycle
+
+[lifecycle.quick]
+mode = "reactive"            # ephemeral | persistent | reactive | resident | scheduled | manual
+idle_timeout = "2m"          # default hibernation.idle_timeout
+auto_resume = true           # a turn or exec on a hibernated instance resumes it
+eviction = "graceful"        # SIGTERM, wait `grace`, then kill | immediate
+grace = "10s"
+
+[lifecycle.nightly]
+mode = "scheduled"
+schedule = "0 3 * * *"       # 5-field cron (UTC: minute hour day month weekday) or "@every 10m"
+
+[lifecycle.oneshot]
+mode = "ephemeral"
+max_lifetime = "1h"          # destroyed this long after spawn even if still running
+keep_workspace = false       # true: hibernate (keep the files) instead of destroying
+```
+
+- **ephemeral**: destroyed when its program exits (an agent instance: when its
+  first turn ends), when idle for `idle_timeout`, or at `max_lifetime`.
+- **persistent**: idle → parked (if `[governor] park_after`) → hibernated
+  after `idle_timeout`; evicted under pressure; resumed on request when
+  `limits.auto_wake` (or the request's `wake`) says so.
+- **reactive**: never parked; hibernated after `idle_timeout` (also after its
+  program exited); a turn or exec resumes it first (`auto_resume`, default on).
+- **resident**: never parked, never evicted by idle or pressure. Like a
+  `hibernate = false` profile it counts in the non-evictable floor check: a
+  spawn whose floor plus the other residents' floors exceeds the pool is
+  refused (`limit_reached`).
+- **scheduled**: needs a program. It runs at spawn, is hibernated when the
+  program exits, and on each `schedule` tick is woken (its program runs again
+  through admission); a tick while the last run still runs is skipped. Each
+  tick publishes `<instance>.schedule.tick`.
+- **manual**: never hibernated by idle, never auto-resumed: `pelican resume`.
+
+Idle means no turn, no exec and no named process running: a dev server
+started with `pelican proc start` keeps an instance (any mode, or none) from
+idle hibernation and idle eviction, though `park_after` may still freeze it.
+An ephemeral agent instance ends when its turn has ended and nothing it
+started runs on. Hibernate and destroy stop every process of the instance
+(the program, named processes, execs, the namespace anchor); named
+processes are not restarted on resume.
+
+The resolved policy is the instance's record (`lifecycle` in its directory);
+a daemon restart reads it back and re-arms every timer from absolute times
+(spawn time, last activity, the schedule grid). `pelican status <n>` shows
+`lifecycle: <name> (<mode>), next: <transition> in <N>s`; `list --json`
+rows carry `lifecycle`, `lifecycle_mode`, `next_transition` and
+`next_transition_ms`. Policies are edited in the file, then
+`pelican config reload`; a changed policy applies to new spawns (existing
+instances keep their record).
 
 ### Protocol limits (`[limits]`)
 
@@ -1302,6 +1399,73 @@ pelican checkpoint create list c1           # explicit form: an instance named "
 - `pelican status <name>` shows `checkpoints: N (bytes)`; `pelican status`
   the total. `destroy` removes an instance's checkpoints with it. Events:
   `instance.checkpointed`, `instance.restored`, `instance.forked`.
+
+## Session transcript GC (`[gc]`, `pelican gc`)
+
+A long-running agent instance grows without bound: every session leaves its
+transcript in the agent home (`$HOME` of a turn, `<data dir>/instances/<name>/agent`).
+Claude Code keeps them at `.claude/projects/<cwd>/<session id>.jsonl`, Codex at
+`.codex/sessions/<Y>/<M>/<D>/rollout-<time>-<session id>.jsonl`, and the CLI
+resumes a session from exactly that file. The daemon deletes the ones nothing
+will resume. Per instance, in this order:
+
+1. the transcript of a **closed** session (`pelican session close` notes its
+   id) older than `closed_session_keep_days` (default 7);
+2. a transcript that belongs to **no live session** older than
+   `transcript_keep_days` (default 30);
+3. still above `transcript_max_bytes_per_instance` (default 256MiB, all
+   transcripts counted): the oldest non-live ones, until under it.
+
+```toml
+[gc]
+enabled = true                                   # the periodic run; `pelican gc` works either way
+transcript_keep_days = 30
+transcript_max_bytes_per_instance = "256MiB"     # 0 = no cap
+closed_session_keep_days = 7
+interval = "1h"                                  # at least 1s
+```
+
+All five are operator ceilings, read live (`pelican config reload`). What is
+never touched:
+
+- the transcript of a **live** session (the one `session ls` shows as its
+  harness session, which a resume needs), however old or big; a session
+  whose records cannot all be read makes the instance be skipped;
+- anything modified in the last 5 minutes;
+- the workspace, `sessions/*.json`, credentials, anything that is not a
+  plain `*.jsonl` transcript at the CLI's own path depth;
+- symlinks (never followed, never removed), files owned by another uid than
+  the instance's, files with more than one hard link;
+- an instance with a running turn (skipped; the next run takes it).
+
+Files are deleted whole. There is no compaction: a compressed transcript
+could not be resumed, so the choice is keep or delete. The walk goes by file
+descriptors (`openat` with `O_NOFOLLOW`, `statx` without following), and each
+removal re-checks the file (same size and mtime, still the instance's) just
+before it unlinks it.
+
+The governor tick runs a pass every `interval`, starting the first one
+shortly after the daemon starts, a few instances per tick under an entry
+budget (20000 directory entries a tick), so a host with thousands of
+instances never stalls a tick. A tree above 200000 entries is cut off: its
+age rules apply to what was read, its byte cap does not.
+
+On demand:
+
+```
+pelican gc                    # every instance you own (an admin: all)
+pelican gc helper --dry-run   # what would go, and how many bytes, deleting nothing
+pelican gc helper --json
+```
+
+It prints, per instance, the files removed (or that would be) with the rule
+that picked each, and the bytes freed. A non-owner gets `permission_denied`
+for someone else's instance. `pelican status` has a `gc:` line (when the last
+run was, by whom, files and bytes, and the total freed); `pelican metrics`
+has `pelican_gc_files_removed_total`, `pelican_gc_bytes_freed_total` and
+`pelican_gc_last_run_timestamp_seconds`. After a removal the instance's
+storage is measured again at the next scan, so `status <name>` and the
+storage quota follow within a tick or two.
 
 ## Disk full
 

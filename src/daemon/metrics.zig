@@ -158,6 +158,18 @@ pub const Collector = struct {
         s.host.used = in.status.used;
         s.host.storage_used = in.status.storage_used;
         s.host.storage_limit = in.status.storage_limit;
+        if (in.status.scheduler) |sc| {
+            s.sched_policy = sc.policy;
+            s.sched_external = sc.external;
+            s.sched_accepted = sc.accepted;
+            s.sched_refused = sc.refused;
+        }
+        if (in.status.gc) |g| {
+            s.gc_reported = true;
+            s.gc_files_total = g.files_total;
+            s.gc_bytes_total = g.bytes_total;
+            s.gc_last_ms = @intCast(@max(g.last_ms, 0));
+        }
         s.host.instances = @intCast(in.rows.len);
         s.host.uptime_ms = in.uptime_ms;
         s.host.restarts = c.restarts;

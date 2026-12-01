@@ -81,6 +81,24 @@ test "idle_timeout and hibernate_on_await produce evictions; running never" {
     try t.expectEqual(@as(usize, 0), p3.evict.len);
 }
 
+test "dx-lifecycle: per-instance idle_timeout and idle_evict = false" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    // settings.idle_timeout_ms is 15 s; now is 60 s.
+    const insts = [_]gov.Instance{
+        .{ .id = "short", .state = .idle, .last_active_ms = 55_000, .idle_timeout_ms = 3_000 },
+        .{ .id = "long", .state = .idle, .last_active_ms = 0, .idle_timeout_ms = 120_000 },
+        .{ .id = "noidle", .state = .idle, .last_active_ms = 0, .idle_evict = false },
+        .{ .id = "noidle-await", .state = .awaiting, .last_active_ms = 0, .idle_evict = false },
+        .{ .id = "plain", .state = .idle, .last_active_ms = 0 },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 60_000, .budget = budget6, .instances = &insts };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try expectIds(&.{ "short", "plain" }, try ids(arena.allocator(), p.evict));
+}
+
 /// A mixed population used by the shrink tests. Every instance holds 512 MiB.
 fn mixed() [8]gov.Instance {
     const m = 512 * MiB;

@@ -19,7 +19,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--lifecycle NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -36,6 +36,9 @@ pub const commands = [_]Command{
     \\  --profile NAME    a [profiles.NAME] from the config: memory, cpu,
     \\                    pids, swap and storage limits, evictable or not
     \\                    (default: instance.profile, if set)
+    \\  --lifecycle NAME  a [lifecycle.NAME] or a mode: ephemeral, persistent,
+    \\                    reactive, resident, scheduled, manual (default: the
+    \\                    profile's lifecycle, else instance.lifecycle)
     \\  --agent KIND      a per-turn agent instance (claude or codex): no
     \\                    program; each `pelican turn` runs the CLI once
     \\  --model M         agent model (default: the CLI's); codex offers
@@ -184,6 +187,26 @@ pub const commands = [_]Command{
     },
     .{ .name = "session ls", .group = .instances, .summary = "list an instance's agent sessions", .usage = "session ls <name> [--json]" },
     .{ .name = "session close", .group = .instances, .summary = "forget an agent session", .usage = "session close <name> <session>" },
+    .{ .name = "gc", .group = .instances, .summary = "delete old agent session transcripts", .usage = "gc [<name>] [--dry-run] [--json]", .body =
+    \\Frees disk held by agent CLI session transcripts (claude's
+    \\.claude/projects, codex's .codex/sessions) in the agent home. Removes,
+    \\per instance: transcripts of closed sessions older than
+    \\[gc] closed_session_keep_days, transcripts of no live session older
+    \\than transcript_keep_days, then the oldest non-live ones while the
+    \\total is above transcript_max_bytes_per_instance. A live session's
+    \\transcript (the one a resume needs) and the workspace are never
+    \\touched; an instance with a running turn is skipped. Files are
+    \\deleted whole, never compressed.
+    \\
+    \\Without <name> it covers every instance you own (an admin: all).
+    \\--dry-run prints what would go and deletes nothing. The daemon also
+    \\runs this every [gc] interval.
+    \\
+    \\Example:
+    \\  pelican gc --dry-run
+    \\  pelican gc helper
+    \\
+    },
     .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <name> <path> [--offset N] [--length N]", .body =
     \\Writes the contents of <path>, relative to the instance workspace,
     \\to stdout.

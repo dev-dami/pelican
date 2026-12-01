@@ -565,12 +565,13 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
-        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "lifecycle", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
         .turn => .{ .valued = &.{ "prompt-file", "timeout", "session" }, .booleans = &.{ "wake", "json", "detach" } },
         .exec => .{ .valued = &.{"name"}, .booleans = &.{ "detach", "wake" } },
         .upload_begin => .{ .valued = &.{"resume"} },
         .proc_start => .{ .valued = &.{ "restart", "cwd", "env", "rows", "cols" }, .booleans = &.{"tty"} },
         .proc_list, .session_list => .{ .booleans = &.{"json"} },
+        .gc => .{ .booleans = &.{ "dry-run", "json" } },
         .proc_attach => .{ .valued = &.{"since"} },
         .proc_input => .{ .booleans = &.{"eof"} },
         .proc_signal => .{ .valued = &.{"signal"} },
@@ -610,6 +611,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.get("memory")) |v| try o.int(a, "memory_max", parseSize(v) orelse return error.BadArgs);
             if (p.get("cpu-weight")) |v| try o.int(a, "cpu_weight", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
             if (p.get("profile")) |v| try o.str(a, "profile", v);
+            if (p.get("lifecycle")) |v| try o.str(a, "lifecycle", v);
             if (p.rest.len > 0) try o.put(a, "argv", try strArray(a, p.rest));
             if (p.get("agent")) |v| try o.str(a, "agent", v);
             if (p.get("model")) |v| try o.str(a, "model", v);
@@ -672,6 +674,12 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             const p = try parseFor(a, method, args);
             if (p.pos.items.len != 1) return error.BadArgs;
             try o.str(a, "instance", p.pos.items[0]);
+        },
+        .gc => {
+            const p = try parseFor(a, method, args);
+            if (p.pos.items.len > 1) return error.BadArgs;
+            if (p.pos.items.len == 1) try o.str(a, "instance", p.pos.items[0]);
+            if (p.get("dry-run") != null) try o.boolean(a, "dry_run", true);
         },
         .proc_attach => {
             const p = try parseFor(a, method, args);
@@ -999,6 +1007,20 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
     });
     try w.print("active:  {s}\n", .{fmtAgo(&b3, last, now_ms)});
     if (protocol.getStr(row, "profile")) |pf| try w.print("profile: {s}\n", .{pf});
+    if (protocol.getStr(row, "lifecycle")) |lc| {
+        try w.print("lifecycle: {s} ({s})", .{ lc, protocol.getStr(row, "lifecycle_mode") orelse "?" });
+        if (protocol.getStr(row, "next_transition")) |nx| {
+            try w.print(", next: {s}", .{nx});
+            if (protocol.getU64(row, "next_transition_ms")) |at| {
+                var ts: std.os.linux.timespec = undefined;
+                _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+                const now: i64 = @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+                const d = @as(i64, @intCast(at)) - now;
+                if (d > 0) try w.print(" in {d}s", .{@divTrunc(d + 999, 1000)}) else try w.writeAll(" now");
+            }
+        }
+        try w.writeByte('\n');
+    }
     if (protocol.getStr(row, "storage_mode")) |mode| {
         var b4: [32]u8 = undefined;
         var b5: [32]u8 = undefined;
@@ -1994,6 +2016,30 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         },
         .proc_input => try ctx.out.print("wrote {d} bytes\n", .{protocol.getU64(r, "written") orelse 0}),
         .proc_signal, .session_close => {},
+        .gc => if (json_out) try writeJson(ctx.out, r) else {
+            const dry = protocol.getBool(r, "dry_run") orelse false;
+            const items = if (protocol.getField(r, "instances")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
+            for (items) |row| {
+                const inst = protocol.getStr(row, "instance") orelse "?";
+                if (protocol.getStr(row, "skipped")) |why| {
+                    try ctx.out.print("{s}: skipped ({s})\n", .{ inst, why });
+                    continue;
+                }
+                const nf = protocol.getU64(row, "files") orelse 0;
+                try ctx.out.print("{s}: {s} {d} file(s), {d} bytes ({d} transcript(s) seen, {d} live kept)\n", .{ inst, if (dry) "would remove" else "removed", nf, protocol.getU64(row, "bytes") orelse 0, protocol.getU64(row, "seen") orelse 0, protocol.getU64(row, "live") orelse 0 });
+                var listed: u64 = 0;
+                if (protocol.getField(row, "removed")) |rv| if (rv == .array) for (rv.array.items) |x| {
+                    listed += 1;
+                    try ctx.out.print("  {s} {s} ({d} bytes; {s})\n", .{ if (dry) "would remove" else "removed", protocol.getStr(x, "path") orelse "?", protocol.getU64(x, "bytes") orelse 0, protocol.getStr(x, "reason") orelse "?" });
+                };
+                if (nf > listed) try ctx.out.print("  ... and {d} more\n", .{nf - listed});
+                if (protocol.getBool(row, "truncated") orelse false)
+                    try ctx.err.print("pelican gc: {s}: very large session tree; only part was read (the byte cap was not applied)\n", .{inst});
+                if (protocol.getU64(row, "failed")) |nfail| if (nfail > 0)
+                    try ctx.err.print("pelican gc: {s}: {d} file(s) could not be removed (changed or in use); run it again\n", .{ inst, nfail });
+            }
+            try ctx.out.print("{s} {d} file(s), {d} bytes {s}\n", .{ if (dry) "dry run: would remove" else "removed", protocol.getU64(r, "files") orelse 0, protocol.getU64(r, "bytes") orelse 0, if (dry) "(nothing was deleted)" else "freed" });
+        },
         .session_open => try ctx.out.print("{s}/{s} open\n", .{ protocol.getStr(r, "instance") orelse "?", protocol.getStr(r, "session") orelse "?" }),
         .session_list => if (json_out) try writeJson(ctx.out, r) else {
             const items = if (protocol.getField(r, "sessions")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
@@ -2429,7 +2475,7 @@ test "every help usage line names exactly the flags the parser takes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const methods = [_]protocol.Method{ .upload_begin, .proc_attach, .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .restore, .fork, .hibernate, .@"resume", .destroy, .list, .status, .config_reload };
+    const methods = [_]protocol.Method{ .upload_begin, .proc_attach, .spawn, .exec, .turn, .read, .write, .emit, .await, .checkpoint, .restore, .fork, .hibernate, .@"resume", .destroy, .list, .status, .config_reload, .gc };
     for (methods) |m| {
         const usage = usageFor(m);
         const spec = flagSpec(m);

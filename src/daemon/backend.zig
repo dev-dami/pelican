@@ -5,6 +5,8 @@
 const std = @import("std");
 const protocol = @import("../protocol/root.zig");
 const config = @import("../config/root.zig");
+const sched_policy = @import("../governor/policy.zig");
+const sched_external = @import("../governor/external.zig");
 
 pub const ErrorBody = protocol.ErrorBody;
 
@@ -111,6 +113,14 @@ pub const InstanceRow = struct {
     checkpoint_bytes: u64 = 0,
     /// dx-profiles: the profile it was spawned with ("" = none).
     profile: []const u8 = "",
+    /// dx-lifecycle: its policy name and mode ("" = none: v0.2
+    /// persistent), whether a request wakes it, and the next transition
+    /// ("destroy", "hibernate", "wake", ...) at wall ms (0 = on an event).
+    lifecycle: []const u8 = "",
+    lifecycle_mode: []const u8 = "",
+    auto_resume: ?bool = null,
+    next_transition: []const u8 = "",
+    next_transition_ms: i64 = 0,
 };
 
 pub const SpawnSpec = struct {
@@ -131,6 +141,9 @@ pub const SpawnSpec = struct {
     session: ?[]const u8 = null,
     /// dx-profiles: `[profiles.<name>]` to resolve; null = instance.profile.
     profile: ?[]const u8 = null,
+    /// dx-lifecycle: lifecycle policy name; null = the profile's, else
+    /// instance.lifecycle.
+    lifecycle: ?[]const u8 = null,
 };
 
 /// What `spawn --agent` records for an instance (card a2-turn).
@@ -211,6 +224,39 @@ pub const SessionRow = struct {
     model: ?[]const u8 = null,
     harness_session: ?[]const u8 = null,
     turn: []const u8 = "idle",
+};
+
+/// c4-gc: a `gc` request: the instances to sweep (already scoped to what
+/// the caller may touch) and whether to only report.
+pub const GcRequest = struct {
+    instances: []const []const u8,
+    dry_run: bool = false,
+};
+
+pub const GcRemoved = struct { path: []const u8, bytes: u64, reason: []const u8 };
+
+pub const GcInstance = struct {
+    instance: []const u8,
+    files: u64 = 0,
+    bytes: u64 = 0,
+    /// Live-session transcripts kept / transcripts found.
+    live: u32 = 0,
+    seen: u32 = 0,
+    seen_bytes: u64 = 0,
+    /// Why the instance was not swept ("" = it was).
+    skipped: []const u8 = "",
+    /// The walk hit its entry limit (the byte cap was not enforced).
+    truncated: bool = false,
+    failed: u32 = 0,
+    /// The first removed (or, in a dry run, removable) files.
+    removed: []const GcRemoved = &.{},
+};
+
+pub const GcResult = struct {
+    dry_run: bool,
+    instances: []const GcInstance,
+    files: u64,
+    bytes: u64,
 };
 
 pub const SessionOpen = struct {
@@ -413,7 +459,37 @@ pub const Status = struct {
     /// c4-top: measured instance storage in total and host.storage.
     storage_used: u64 = 0,
     storage_limit: u64 = 0,
+    /// dx-sched: the active [scheduler] policy and the external proposer's
+    /// last exchange; null = not reported. Strings are static.
+    scheduler: ?Scheduler = null,
+    /// c4-gc: the last GC run and the running totals; null = not reported.
+    gc: ?Gc = null,
+    pub const Gc = struct {
+        /// Wall ms of the last run (0 = none yet), its totals and who ran it.
+        last_ms: i64 = 0,
+        last_files: u64 = 0,
+        last_bytes: u64 = 0,
+        last_dry_run: bool = false,
+        files_total: u64 = 0,
+        bytes_total: u64 = 0,
+    };
     pub const Queued = struct { name: []const u8, reason: []const u8 };
+    pub const Scheduler = struct {
+        policy: []const u8,
+        /// "none" unless policy = "external": ok, timeout, unreachable,
+        /// garbage, oversized, stale.
+        external: []const u8 = "none",
+        /// A proposal is in force (else fair-share decides).
+        external_active: bool = false,
+        accepted: u64 = 0,
+        refused: u64 = 0,
+        /// Ids dropped and weights clamped in the last accepted proposal.
+        dropped: u32 = 0,
+        clamped: u32 = 0,
+        /// Wall ms of the last exchange; 0 = none.
+        last_ms: i64 = 0,
+        reservations: u32 = 0,
+    };
     pub const Turns = struct {
         live: u32,
         limit: u32,
@@ -556,6 +632,8 @@ pub const Backend = struct {
         session_open: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, spec: SessionOpen) Outcome(void) = null,
         session_list: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) Outcome([]const SessionRow) = null,
         session_close: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, session: []const u8) Outcome(void) = null,
+        /// c4-gc: sweep agent session transcripts now (feature `gc`).
+        gc: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, req: GcRequest) Outcome(GcResult) = null,
         /// dx-limits: the live `[limits]` and the effective default turn
         /// timeout (read per request, so a reload applies to new requests).
         /// null = built-in defaults.
@@ -563,7 +641,29 @@ pub const Backend = struct {
         /// dx-limits: finish a streamed upload's temp file in the workspace
         /// of `name`: rename `tmp` onto `final` (commit) or remove `tmp`.
         upload_fs: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: UploadFsOp, tmp: []const u8, final: []const u8) Outcome(u64) = null,
+        /// dx-sched: the active policy's turn-order hook (null result = v0.2
+        /// round-robin); asked once per pump. null = round-robin.
+        turn_order: ?*const fn (ptr: *anyopaque) ?sched_policy.TurnOrder = null,
+        /// dx-sched: scheduling metadata of a turn queued now on `name`
+        /// (priority, expected memory, owner, profile). null = defaults.
+        turn_meta: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8) sched_policy.TurnMeta = null,
+        /// dx-sched: the queued turns, handed over before each tick (what
+        /// an external proposer sees). null = not needed.
+        sched_queue: ?*const fn (ptr: *anyopaque, q: []const sched_external.QueuedTurn) void = null,
     };
+
+    pub fn turnOrder(b: Backend) ?sched_policy.TurnOrder {
+        const f = b.vt.turn_order orelse return null;
+        return f(b.ptr);
+    }
+    pub fn turnMeta(b: Backend, a: std.mem.Allocator, name: []const u8) sched_policy.TurnMeta {
+        const f = b.vt.turn_meta orelse return .{};
+        return f(b.ptr, a, name);
+    }
+    pub fn schedQueue(b: Backend, q: []const sched_external.QueuedTurn) void {
+        const f = b.vt.sched_queue orelse return;
+        f(b.ptr, q);
+    }
 
     pub fn limits(b: Backend) LiveLimits {
         const f = b.vt.limits orelse return .{};

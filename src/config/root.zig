@@ -68,6 +68,37 @@ pub const Instance = struct {
     /// dx-profiles: the [profiles.<name>] a spawn without --profile uses;
     /// "" = none (the values above).
     profile: []const u8 = "",
+    /// dx-lifecycle: the lifecycle policy a spawn uses when neither
+    /// --lifecycle nor its profile names one: a [lifecycle.<name>] table or
+    /// a built-in mode name; "" = persistent (v0.2 behaviour).
+    lifecycle: []const u8 = "",
+};
+
+/// One `[lifecycle.<name>]` table (card dx-lifecycle, ADR 0002 §3). The
+/// six mode names are also built-in policies with these defaults; a table
+/// of the same name overrides them. Unknown keys are refused; modes,
+/// eviction and schedule are validated by daemon/lifecycle.zig.
+pub const LifecyclePolicy = struct {
+    name: []const u8,
+    /// ephemeral | persistent | reactive | resident | scheduled | manual;
+    /// "" = the table's name when it is a mode, else persistent.
+    mode: []const u8 = "",
+    /// Idle this long -> hibernate (ephemeral: destroy); null =
+    /// hibernation.idle_timeout.
+    idle_timeout_ms: ?u64 = null,
+    /// A turn/exec on a hibernated instance resumes it first; null = the
+    /// mode's default (reactive: true, manual: always false, else
+    /// limits.auto_wake).
+    auto_resume: ?bool = null,
+    /// graceful (SIGTERM, wait `grace`, then kill) | immediate (kill).
+    eviction: []const u8 = "",
+    grace_ms: ?u64 = null,
+    /// scheduled: "@every <duration>" or a 5-field cron line (UTC).
+    schedule: []const u8 = "",
+    /// ephemeral: destroyed this long after spawn even if still running.
+    max_lifetime_ms: ?u64 = null,
+    /// ephemeral: hibernate (keep the workspace) instead of destroying.
+    keep_workspace: bool = false,
 };
 
 /// One `[profiles.<name>]` table (card dx-profiles, ADR 0002 §4): named
@@ -89,11 +120,26 @@ pub const Profile = struct {
     /// false: the governor never evicts it (it still counts against the
     /// budget; a spawn whose non-evictable floors exceed the pool is refused).
     hibernate: bool = true,
+    /// dx-sched: the governor priority of its instances (-128..127), read
+    /// live by the `priority` policy (and fair-share weights); null = 0.
+    priority: ?i8 = null,
     lifecycle: []const u8 = "",
     network: []const u8 = "",
 };
 
-pub const Policy = enum { @"fair-share" };
+/// [scheduler] policy (dx-sched, ADR 0002 §5): fair-share is v0.2.
+pub const Policy = enum { @"fair-share", priority, deadline, @"bin-packing", reserved, external };
+
+/// One `[scheduler.reserved.<name>]` table (dx-sched): memory and a CPU
+/// weight guaranteed to the instances of one owner (uid) or profile. With
+/// neither `owner` nor `profile`, the table name is the profile name.
+pub const SchedReserved = struct {
+    name: []const u8,
+    memory: u64 = 0,
+    cpu_weight: u32 = 0,
+    owner: ?u32 = null,
+    profile: []const u8 = "",
+};
 
 /// How the governor sets each instance's memory.max (hard cap).
 pub const HardLimitMode = enum {
@@ -110,6 +156,12 @@ pub const HardLimitMode = enum {
 /// model, and a turn runs from seconds to a few minutes.
 pub const Scheduler = struct {
     policy: Policy = .@"fair-share",
+    /// policy = "external": the proposer's unix socket (absolute path; the
+    /// operator runs the proposer). TOML `external.socket` under
+    /// [scheduler], i.e. a [scheduler.external] table with `socket`.
+    @"external.socket": []const u8 = "",
+    /// No valid proposal within this long: fair-share for that tick.
+    @"external.timeout_ms": u64 = 200,
     memory_high_watermark: f64 = 0.85,
     memory_low_watermark: f64 = 0.65,
     /// Off: a preempted agent loses a turn in progress (work and model
@@ -150,6 +202,26 @@ pub const Scheduler = struct {
 };
 
 pub const Compression = enum { none, lz4 };
+
+/// `[gc]` (card c4-gc): disk GC of agent CLI session transcripts. All
+/// values are operator ceilings, read live (a reload applies at the next
+/// run). Only transcripts the CLI would resume from are ever removed, and
+/// only whole (never compressed); a live session's current one never.
+pub const Gc = struct {
+    /// false: no periodic run (`pelican gc` still works).
+    enabled: bool = true,
+    /// Transcripts of no live session older than this go (0 = keep none
+    /// beyond the closed-session rule and the byte cap).
+    transcript_keep_days: u32 = 30,
+    /// Per instance: transcripts together above this lose their oldest
+    /// non-live files first (0 = no cap).
+    transcript_max_bytes_per_instance: u64 = 256 * 1024 * 1024,
+    /// Transcripts of a closed session go after this many days.
+    closed_session_keep_days: u32 = 7,
+    /// How often the periodic run starts (it works through the instances
+    /// a few per governor tick).
+    interval_ms: u64 = 60 * 60_000,
+};
 
 pub const Hibernation = struct {
     enabled: bool = true,
@@ -423,6 +495,7 @@ pub const Config = struct {
     instance: Instance = .{},
     scheduler: Scheduler = .{},
     hibernation: Hibernation = .{},
+    gc: Gc = .{},
     security: Security = .{},
     agents: Agents = .{},
     governor: Governor = .{},
@@ -435,6 +508,10 @@ pub const Config = struct {
     agent_mcp: []const AgentMcp = &.{},
     /// dx-profiles: `[profiles.<name>]` tables, in file order.
     profiles: []const Profile = &.{},
+    /// dx-lifecycle: `[lifecycle.<name>]` tables, in file order.
+    lifecycles: []const LifecyclePolicy = &.{},
+    /// dx-sched: `[scheduler.reserved.<name>]` tables, in file order.
+    scheduler_reserved: []const SchedReserved = &.{},
 };
 
 /// UntrustedConfig: as root, the config file or a directory on its path is
@@ -463,7 +540,7 @@ fn kindOf(comptime field: []const u8) Kind {
     @setEvalBranchQuota(10_000);
     if (comptime std.mem.endsWith(u8, field, "_ms")) return .duration_ms;
     if (comptime std.mem.eql(u8, field, "network_bandwidth")) return .rate;
-    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate", "gateway.max_request_body", "max_prompt", "max_prompt_upload", "max_queued_prompts", "max_raw_write", "max_upload", "proc_ring", "max_line" }) |n| {
+    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate", "gateway.max_request_body", "max_prompt", "max_prompt_upload", "max_queued_prompts", "max_raw_write", "max_upload", "proc_ring", "max_line", "transcript_max_bytes_per_instance" }) |n| {
         if (comptime std.mem.eql(u8, field, n)) return .size;
     }
     return .plain;
@@ -640,7 +717,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -829,6 +906,40 @@ fn profileEntry(path: []const u8) ?McpEntry {
     return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
 }
 
+fn reservedTableName(path: []const u8) ?[]const u8 {
+    const pre = "scheduler.reserved.";
+    if (!std.mem.startsWith(u8, path, pre)) return null;
+    const n = path[pre.len..];
+    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
+    return n;
+}
+
+/// "scheduler.reserved.<name>.<field>".
+fn reservedEntry(path: []const u8) ?McpEntry {
+    const pre = "scheduler.reserved.";
+    if (!std.mem.startsWith(u8, path, pre)) return null;
+    const rest = path[pre.len..];
+    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    if (d == 0) return null;
+    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
+}
+
+fn reservedIndex(items: []const SchedReserved, name: []const u8) ?usize {
+    for (items, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return i;
+    return null;
+}
+
+fn reservedField(r: *SchedReserved, field: []const u8, visitor: anytype) FieldErr!bool {
+    inline for (std.meta.fields(SchedReserved)) |ff| {
+        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+        if (std.mem.eql(u8, field, ff.name)) {
+            try visitor.visit(ff.type, comptime kindOf(ff.name), &@field(r.*, ff.name));
+            return true;
+        }
+    }
+    return false;
+}
+
 fn profileIndex(items: []const Profile, name: []const u8) ?usize {
     for (items, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return i;
     return null;
@@ -839,6 +950,38 @@ fn profileField(pr: *Profile, field: []const u8, visitor: anytype) FieldErr!bool
         if (comptime std.mem.eql(u8, ff.name, "name")) continue;
         if (std.mem.eql(u8, field, ff.name)) {
             try visitor.visit(ff.type, comptime kindOf(ff.name), &@field(pr.*, ff.name));
+            return true;
+        }
+    }
+    return false;
+}
+
+fn lifecycleTableName(path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, "lifecycle.")) return null;
+    const n = path["lifecycle.".len..];
+    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
+    return n;
+}
+
+/// "lifecycle.<name>.<field>" (field may hold dots: an unknown key).
+fn lifecycleEntry(path: []const u8) ?McpEntry {
+    if (!std.mem.startsWith(u8, path, "lifecycle.")) return null;
+    const rest = path["lifecycle.".len..];
+    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    if (d == 0) return null;
+    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
+}
+
+fn lifecycleIndex(items: []const LifecyclePolicy, name: []const u8) ?usize {
+    for (items, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return i;
+    return null;
+}
+
+fn lifecycleField(lc: *LifecyclePolicy, field: []const u8, visitor: anytype) FieldErr!bool {
+    inline for (std.meta.fields(LifecyclePolicy)) |ff| {
+        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+        if (std.mem.eql(u8, field, comptime keyName(ff.name))) {
+            try visitor.visit(ff.type, comptime kindOf(ff.name), &@field(lc.*, ff.name));
             return true;
         }
     }
@@ -904,10 +1047,47 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
         if (profileIndex(profs.items, pe.name) == null) try profs.append(arena, .{ .name = pe.name });
     };
     cfg.profiles = profs.items;
+    // dx-lifecycle: [lifecycle.<name>] tables (or dotted keys under them).
+    var lcs: std.ArrayList(LifecyclePolicy) = .empty;
+    for (doc.tables) |tb| if (lifecycleTableName(tb.path)) |n| {
+        if (lifecycleIndex(lcs.items, n) == null) try lcs.append(arena, .{ .name = n });
+    };
+    for (doc.entries) |e| if (lifecycleEntry(e.path)) |le| {
+        if (lifecycleIndex(lcs.items, le.name) == null) try lcs.append(arena, .{ .name = le.name });
+    };
+    cfg.lifecycles = lcs.items;
+
+    // dx-sched: [scheduler.reserved.<name>] tables (or dotted keys / inline tables).
+    var resv: std.ArrayList(SchedReserved) = .empty;
+    for (doc.tables) |tb| if (reservedTableName(tb.path)) |n| {
+        if (reservedIndex(resv.items, n) == null) try resv.append(arena, .{ .name = n });
+    };
+    for (doc.entries) |e| if (reservedEntry(e.path)) |re| {
+        if (reservedIndex(resv.items, re.name) == null) try resv.append(arena, .{ .name = re.name });
+    };
+    cfg.scheduler_reserved = resv.items;
 
     for (doc.entries) |e| {
         var want: []const u8 = "";
         const assign = TomlAssign{ .v = e.value, .want = &want };
+        if (std.mem.startsWith(u8, e.path, "scheduler.reserved.")) {
+            const re = reservedEntry(e.path) orelse {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: put reservation keys in a [scheduler.reserved.<name>] table", .{e.path}), .warnings = warnings.items };
+                return error.InvalidConfig;
+            };
+            const hit = reservedField(&resv.items[reservedIndex(resv.items, re.name).?], re.field, assign) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bad => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+            };
+            if (!hit) {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown reservation key '{s}' (known: memory, cpu_weight, owner, profile)", .{ e.path, re.field }), .warnings = warnings.items };
+                return error.InvalidConfig;
+            }
+            continue;
+        }
         // Profiles refuse unknown keys (a typo would silently widen a limit).
         if (std.mem.startsWith(u8, e.path, "profiles.")) {
             const pe = profileEntry(e.path) orelse {
@@ -922,7 +1102,25 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
                 },
             };
             if (!hit) {
-                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown profile key '{s}' (known: memory_min, memory_max, storage_max, cpu_weight, cpu_max, pids_max, swap_max, hibernate, lifecycle, network)", .{ e.path, pe.field }), .warnings = warnings.items };
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown profile key '{s}' (known: memory_min, memory_max, storage_max, cpu_weight, cpu_max, pids_max, swap_max, hibernate, priority, lifecycle, network)", .{ e.path, pe.field }), .warnings = warnings.items };
+                return error.InvalidConfig;
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, e.path, "lifecycle.")) {
+            const le = lifecycleEntry(e.path) orelse {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: put lifecycle keys in a [lifecycle.<name>] table", .{e.path}), .warnings = warnings.items };
+                return error.InvalidConfig;
+            };
+            const hit = lifecycleField(&lcs.items[lifecycleIndex(lcs.items, le.name).?], le.field, assign) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bad => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+            };
+            if (!hit) {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown lifecycle key '{s}' (known: mode, idle_timeout, auto_resume, eviction, grace, schedule, max_lifetime, keep_workspace)", .{ e.path, le.field }), .warnings = warnings.items };
                 return error.InvalidConfig;
             }
             continue;
@@ -1091,6 +1289,34 @@ fn adapterProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}
 
 /// A profile name, and the lifecycle / network names it carries:
 /// [a-z][a-z0-9-]{0,31}.
+/// dx-sched: [scheduler] policy, external proposer and reservations.
+fn schedulerProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Problem {
+    const s = c.scheduler;
+    const sock = s.@"external.socket";
+    if (sock.len > 0 and (sock[0] != '/' or sock.len > 107))
+        return .{ .key = "scheduler.external.socket", .msg = try std.fmt.allocPrint(arena, "scheduler.external.socket must be an absolute unix socket path of at most 107 bytes, got \"{s}\"", .{sock}) };
+    if (s.policy == .external and sock.len == 0)
+        return .{ .key = "scheduler.policy", .msg = "scheduler.policy = \"external\" needs [scheduler.external] socket = \"/path/to/proposer.sock\"" };
+    const t = s.@"external.timeout_ms";
+    if (t < 10 or t > 2000)
+        return .{ .key = "scheduler.external.timeout", .msg = try std.fmt.allocPrint(arena, "scheduler.external.timeout must be in 10ms..2s (the governor tick waits for it), got {d} ms", .{t}) };
+    if (c.scheduler_reserved.len > 256) return .{ .key = "scheduler.reserved", .msg = "at most 256 [scheduler.reserved.<name>] tables" };
+    var total: u128 = 0;
+    for (c.scheduler_reserved) |r| {
+        const key = try std.fmt.allocPrint(arena, "scheduler.reserved.{s}", .{r.name});
+        if (!validProfileName(r.name))
+            return .{ .key = key, .msg = try std.fmt.allocPrint(arena, "[scheduler.reserved.{s}]: a reservation name is [a-z][a-z0-9-]{{0,31}}", .{r.name}) };
+        if (r.profile.len > 0 and !validProfileName(r.profile))
+            return .{ .key = key, .msg = try std.fmt.allocPrint(arena, "[scheduler.reserved.{s}] profile must be a profile name, got \"{s}\"", .{ r.name, r.profile }) };
+        if (r.cpu_weight > 10000)
+            return .{ .key = key, .msg = try std.fmt.allocPrint(arena, "[scheduler.reserved.{s}] cpu_weight must be in 0..10000, got {d}", .{ r.name, r.cpu_weight }) };
+        total += r.memory;
+    }
+    if (total > c.host.memory)
+        return .{ .key = "scheduler.reserved", .msg = try std.fmt.allocPrint(arena, "the [scheduler.reserved.*] memory adds up to {d} bytes, more than host.memory ({d} bytes); reservations must fit the pool", .{ total, c.host.memory }) };
+    return null;
+}
+
 pub fn validProfileName(n: []const u8) bool {
     if (n.len == 0 or n.len > 32 or !std.ascii.isLower(n[0])) return false;
     for (n) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
@@ -1142,6 +1368,7 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         }
     };
     if (try profileProblem(arena, c)) |pp| return pp;
+    if (try @import("../daemon/lifecycle.zig").problem(arena, c)) |lp| return .{ .key = lp.key, .msg = lp.msg };
     const h = c.host;
     const r = c.runtime;
     const i = c.instance;
@@ -1178,6 +1405,7 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     if (s.head_timeout_ms != 0 and s.head_timeout_ms < s.backfill_window_ms)
         return P.mk(arena, "scheduler.head_timeout", "scheduler.head_timeout ({d} ms) must be 0 (never) or at least scheduler.backfill_window ({d} ms)", .{ s.head_timeout_ms, s.backfill_window_ms });
     if (s.calm_ticks == 0) return P.mk(arena, "scheduler.calm_ticks", "scheduler.calm_ticks must be at least 1", .{});
+    if (try schedulerProblem(arena, c)) |sp| return sp;
     if (!accountName(c.security.sandbox_user))
         return P.mk(arena, "security.sandbox_user", "security.sandbox_user must be a user name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"", .{c.security.sandbox_user});
     if (c.security.uid_range.len > 0) _ = parseIdRange(c.security.uid_range) orelse
@@ -1186,6 +1414,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
         return P.mk(arena, "hibernation.idle_timeout", "hibernation.idle_timeout must be greater than 0 when hibernation is enabled", .{});
+    if (c.gc.interval_ms < 1000)
+        return P.mk(arena, "gc.interval", "gc.interval must be at least 1s", .{});
     {
         const l = c.limits;
         if (l.max_connections == 0) return P.mk(arena, "limits.max_connections", "limits.max_connections must be at least 1", .{});
@@ -1514,7 +1744,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "lifecycles") or std.mem.eql(u8, sf.name, "scheduler_reserved")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -1536,6 +1766,36 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
         inline for (std.meta.fields(Profile)) |ff| {
             if (comptime std.mem.eql(u8, ff.name, "name")) continue;
             const v = @field(pr, ff.name);
+            const skip = if (@typeInfo(ff.type) == .optional) v == null else if (ff.type == []const u8) v.len == 0 else false;
+            if (!skip) {
+                try w.print("{s} = ", .{ff.name});
+                try writeValue(w, ff.type, comptime kindOf(ff.name), v, true);
+                try w.writeByte('\n');
+            }
+        }
+    }
+    for (cfg.lifecycles) |lc| {
+        try w.writeAll("\n[lifecycle.");
+        try writeKeySeg(w, lc.name);
+        try w.writeAll("]\n");
+        inline for (std.meta.fields(LifecyclePolicy)) |ff| {
+            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+            const v = @field(lc, ff.name);
+            const skip = if (@typeInfo(ff.type) == .optional) v == null else if (ff.type == []const u8) v.len == 0 else if (ff.type == bool) !v else false;
+            if (!skip) {
+                try w.print("{s} = ", .{comptime keyName(ff.name)});
+                try writeValue(w, ff.type, comptime kindOf(ff.name), v, true);
+                try w.writeByte('\n');
+            }
+        }
+    }
+    for (cfg.scheduler_reserved) |r| {
+        try w.writeAll("\n[scheduler.reserved.");
+        try writeKeySeg(w, r.name);
+        try w.writeAll("]\n");
+        inline for (std.meta.fields(SchedReserved)) |ff| {
+            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+            const v = @field(r, ff.name);
             const skip = if (@typeInfo(ff.type) == .optional) v == null else if (ff.type == []const u8) v.len == 0 else false;
             if (!skip) {
                 try w.print("{s} = ", .{ff.name});
@@ -1605,6 +1865,8 @@ pub const Changes = struct {
     instance: bool = false,
     scheduler: bool = false,
     hibernation: bool = false,
+    /// Live: read on every run.
+    gc: bool = false,
     security: bool = false,
     agents: bool = false,
     governor: bool = false,
@@ -1615,6 +1877,9 @@ pub const Changes = struct {
     agent_adapters: bool = false,
     agent_mcp: bool = false,
     profiles: bool = false,
+    lifecycles: bool = false,
+    /// dx-sched: live (the governor policy is rebuilt on reload).
+    scheduler_reserved: bool = false,
 
     pub fn any(c: Changes) bool {
         inline for (std.meta.fields(Changes)) |f| if (@field(c, f.name)) return true;
@@ -1716,6 +1981,7 @@ pub const default_template =
     \\pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
     \\swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
     \\profile = ""               # default [profiles.<name>] for spawn; "" = the values above
+    \\lifecycle = ""             # default lifecycle policy for spawn; "" = persistent (v0.2)
     \\
     \\[scheduler]
     \\policy = "fair-share"
@@ -1731,6 +1997,18 @@ pub const default_template =
     \\head_timeout = "3m"        # then a blocked request preempts or fails; "0s" = never
     \\resume_backoff = "30s"     # an evicted instance waits this long to resume (doubles)
     \\calm_ticks = 3             # calm samples that waive the resume backoff
+    \\# policy: "fair-share" (default) | "priority" (profile priority, highest first)
+    \\# | "deadline" (turn deadline_ms, earliest first) | "bin-packing" (largest
+    \\# that fits first) | "reserved" (the [scheduler.reserved.<name>] floors below)
+    \\# | "external" (an operator process proposes orders and weights; Pelican
+    \\# clamps them and falls back to fair-share on timeout or garbage).
+    \\# [scheduler.external]
+    \\# socket = "/run/pelican-sched.sock"   # JSON lines over a unix socket
+    \\# timeout = "200ms"                     # 10ms..2s; then fair-share this tick
+    \\# [scheduler.reserved.team-a]
+    \\# owner = 1001                          # a uid, or profile = "<name>"
+    \\# memory = "1GiB"                       # guaranteed, never lent to others
+    \\# cpu_weight = 400                      # least split/CPU weight
     \\
     \\[hibernation]
     \\enabled = true
@@ -1739,6 +2017,13 @@ pub const default_template =
     \\compression = "lz4"        # "lz4" or "none"
     \\lazy_restore = true
     \\suspend_enabled = false    # freeze idle instances in memory before hibernating
+    \\
+    \\[gc]
+    \\enabled = true                       # periodic disk GC of agent session transcripts (pelican gc runs it now)
+    \\transcript_keep_days = 30            # transcripts of no live session older than this are deleted
+    \\transcript_max_bytes_per_instance = "256MiB"   # over this, the oldest non-live transcripts go first
+    \\closed_session_keep_days = 7         # transcripts of a closed session are deleted after this many days
+    \\interval = "1h"                      # how often the periodic run starts
     \\
     \\[security]
     \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
@@ -1868,8 +2153,31 @@ pub const default_template =
     \\# pids_max = 512
     \\# swap_max = "0"
     \\# hibernate = true           # false = never evicted or parked by the governor
-    \\# lifecycle = "reactive"     # a name, used by [lifecycle] (later)
+    \\# lifecycle = "reactive"     # a [lifecycle.<name>] or a built-in mode name
     \\# network = "default"        # a name, used by [networks.*] (later)
+    \\
+    \\# Lifecycle policies (`pelican spawn <n> --lifecycle <name>`; else the profile's
+    \\# lifecycle, else [instance] lifecycle; none = persistent, the v0.2 behaviour).
+    \\# The mode names ephemeral, persistent, reactive, resident, scheduled and manual
+    \\# are built-in policies; a table of the same name overrides one. Unknown keys
+    \\# and unknown names are refused.
+    \\#   ephemeral   destroyed when its program exits (or its first turn ends), at
+    \\#               idle_timeout, or at max_lifetime (keep_workspace: hibernated)
+    \\#   persistent  idle -> park -> hibernate after idle_timeout; pressure evicts
+    \\#   reactive    never parked; hibernated after idle_timeout; a turn or exec
+    \\#               resumes it (auto_resume, default true)
+    \\#   resident    never parked, never evicted (counts in the non-evictable floor)
+    \\#   scheduled   wakes on `schedule`, runs its program, hibernates when it exits
+    \\#   manual      never hibernated by idle, never auto-resumed (`pelican resume`)
+    \\# [lifecycle.nightly]
+    \\# mode = "scheduled"
+    \\# schedule = "0 3 * * *"     # 5-field cron (UTC) or "@every 10m"
+    \\# idle_timeout = "5m"        # default hibernation.idle_timeout
+    \\# auto_resume = true         # default: reactive true, manual false, else limits.auto_wake
+    \\# eviction = "graceful"      # graceful (SIGTERM, wait grace, kill) | immediate
+    \\# grace = "10s"
+    \\# max_lifetime = "1h"        # ephemeral only
+    \\# keep_workspace = false     # ephemeral only: hibernate instead of destroy
     \\
 ;
 
