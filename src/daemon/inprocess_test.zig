@@ -35,6 +35,9 @@ const Fake = struct {
     /// jf2-turn: a turn whose prompt is "flood" writes ~24 MB of text,
     /// one text_delta event per stdout chunk.
     flood: bool = false,
+    /// jf2-quota: set from the test thread: exec_stop answers for every
+    /// instance (a storage freeze).
+    stop_execs: std.atomic.Value(bool) = .init(false),
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -53,7 +56,15 @@ const Fake = struct {
         .turn = turn,
         .turn_slots = turnSlots,
         .turn_check = turnCheck,
+        .fast_tick = fastTick,
+        .exec_stop = execStop,
     };
+    fn fastTick(_: *anyopaque, _: std.mem.Allocator) i64 {
+        return 10;
+    }
+    fn execStop(p: *anyopaque, _: std.mem.Allocator, _: []const u8) ?[]const u8 {
+        return if (me(p).stop_execs.load(.acquire)) "exec stopped: instance frozen: storage limit exceeded" else null;
+    }
     const sink_vt: be.TurnSink.VTable = .{ .stdout = sinkOut, .stderr = sinkErr, .finish = sinkFinish };
     fn indexOf(self: *Fake, name: []const u8) ?usize {
         for (self.names.items, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
@@ -661,6 +672,46 @@ test "in-process daemon: exec cancelled by disconnect is killed and reaped" {
         _ = linux.kill(pid, .KILL);
         return error.ChildLeaked;
     }
+}
+
+fn collectExec(c: *Conn, id: u64, out: *std.ArrayList(u8)) !protocol.Response {
+    while (true) {
+        const m = try c.recv();
+        switch (m) {
+            .chunk => |ch| if (ch.stream == .stdout) try out.appendSlice(testing.allocator, ch.data),
+            .response => |r| {
+                try testing.expectEqual(id, r.id);
+                return r;
+            },
+            else => return error.Unexpected,
+        }
+    }
+}
+
+test "jf2-quota r1: a storage stop keeps the exit status and output of a leader that already exited" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    // The leader exits 3 at once; a background child keeps the pipes open
+    // (as frozen descendants would), so the exec has not settled.
+    const id = try c.send(.exec, try execParams(&c, &.{ "/bin/sh", "-c", "echo hi; sleep 1 & exit 3" }));
+    const ts: linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
+    hs.fake.stop_execs.store(true, .release);
+    defer hs.fake.stop_execs.store(false, .release);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const r = try collectExec(&c, id, &out);
+    try testing.expect(r.@"error" == null);
+    try testing.expectEqual(@as(u64, 3), protocol.getU64(r.result, "exit_code").?);
+    try testing.expectEqualStrings("hi\n", out.items);
+    // A leader still running is killed and answered with the reason.
+    const id2 = try c.send(.exec, try execParams(&c, &.{ "/bin/sleep", "30" }));
+    var out2: std.ArrayList(u8) = .empty;
+    defer out2.deinit(testing.allocator);
+    const r2 = try collectExec(&c, id2, &out2);
+    try testing.expect(std.mem.indexOf(u8, r2.@"error".?.message, "instance frozen") != null);
 }
 
 test "in-process daemon: exec registration failure kills and reaps; wait error is an error" {

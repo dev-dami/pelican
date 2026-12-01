@@ -676,6 +676,9 @@ fn openHome(m: *Modules, name: []const u8, uid: u32, gid: u32) !i32 {
     const fd: i32 = @intCast(r);
     errdefer fsx.closeFd(fd);
     if (linux.geteuid() == 0 and linux.errno(linux.fchown(fd, uid, gid)) != .SUCCESS) return error.ChownFailed;
+    // Hard storage mode: the home is charged to the instance's project
+    // (setupHard tags it at admission; this covers a home made since).
+    m.stor.tagNew(name, fd) catch return error.QuotaTagFailed;
     return fd;
 }
 
@@ -1095,6 +1098,9 @@ pub const Turn = struct {
     /// The turn's credential gateway (a2-creds); stopped at the end, its
     /// usage added to agent.json.
     gw: ?*gateway.Gateway = null,
+    /// The turn-time settings it started with (reload.turnHashes): a
+    /// reload changing one lists this turn as drifted until it ends.
+    cfg_h: @import("reload.zig").TurnHashes = @splat(0),
     /// Notices from start (stale session dropped, instance resumed), sent
     /// before the CLI's first event (arena).
     notices: []const []const u8 = &.{},
@@ -1122,6 +1128,7 @@ pub const Turn = struct {
             .started_ms = loop_mod.wallMs(),
             .created_ms = created_ms,
             .proxy = proxy,
+            .cfg_h = @import("reload.zig").turnHashes(&m.cfg),
         };
         errdefer t.arena.deinit();
         t.pidfd = modules.dupFd(pidfd);
@@ -1563,6 +1570,22 @@ pub fn stopFor(m: *Modules, name: []const u8) bool {
         _ = linux.nanosleep(&ts, null);
         t.killTree();
     }
+    _ = m.turns.map.remove(name);
+    admission.finished(m, name, @intFromPtr(t), t.cg_fd, false);
+    t.detached = true;
+    m.say("turn on {s}: stopped with its instance; process tree killed", .{name});
+    return true;
+}
+
+/// `stopFor` without waiting (the daemon loop's storage stop): revoke the
+/// gateway, SIGKILL the tree, and if it is already gone finish the turn.
+/// false = not gone yet; the caller calls again on a later tick (each call
+/// kills again, so a fork in flight is caught).
+pub fn stopStart(m: *Modules, name: []const u8) bool {
+    const t = m.turns.map.get(name) orelse return true;
+    if (t.gw) |g| g.revoke();
+    t.killTree();
+    if (!t.treeGone()) return false;
     _ = m.turns.map.remove(name);
     admission.finished(m, name, @intFromPtr(t), t.cg_fd, false);
     t.detached = true;

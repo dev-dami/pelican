@@ -232,11 +232,17 @@ Sizes are in bytes and durations in milliseconds.
 > {"v":1,"id":3,"method":"status"}
 < {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.1.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
    "mode":"root","rung":"full","budget":6442450944,"used":73400320,"active":1,"total":3,"data_dir":"/var/lib/pelican",
-   "degraded":["store: journal unavailable (not implemented); events are not durable"]}}
+   "degraded":["store: journal unavailable (not implemented); events are not durable"],
+   "launch":{"ok":true}}}
 ```
 
 `degraded` lists modules that are stubs or failed at startup. The daemon keeps
 running without them.
+
+`launch` (jf2-quota): `{"ok":true}` when full instance launches work, else
+`{"ok":false,"reason":"..."}`: an unusable uid range (`uid range: ...`) or a
+failed startup launch probe. Installers and monitors decide on this field,
+not on the wording of `degraded`.
 
 `turns` (card a2-admit, when the backend runs agent turns): `live`, `limit`
 (K), `queued`, `max_queued`, `k_memory`, `k_cpu`, `binding`

@@ -107,6 +107,8 @@ pub const Options = struct {
 /// Buffers above this are released once empty, so idle conns stay small.
 const shrink_above: usize = 1 << 20;
 const read_chunk: usize = 64 * 1024;
+/// stopExecs: pipe reads per exec when its leader already exited.
+const max_drain_chunks: u32 = 16;
 
 const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6 };
 
@@ -208,6 +210,12 @@ const Exec = struct {
     grace: bool = false,
     /// TurnHandle.kill_fd (owned): the instance cgroup, for cgroup.kill.
     kill_fd: i32 = -1,
+    /// The instance of a plain exec (gpa; "" = unknown), and why the
+    /// backend stopped it (storage freeze): answered as an error instead
+    /// of an exit status once the killed leader is reaped.
+    inst: []u8 = &.{},
+    stop_msg: [320]u8 = undefined,
+    stop_len: usize = 0,
     /// A slow turn client: events not sent to it, and its text deltas
     /// coalesced meanwhile (gpa, at most max_coalesced).
     dropped: u64 = 0,
@@ -269,6 +277,8 @@ pub const Server = struct {
     stopping: bool = false,
     started_ms: i64,
     next_tick: i64,
+    /// When the backend's fast_tick (storage write watch) runs next.
+    next_fast: i64 = 0,
     emitted: u64 = 0,
     /// Events encoded for waiters (one per event, not per waiter).
     event_encodes: u64 = 0,
@@ -350,6 +360,7 @@ pub const Server = struct {
     pub fn step(self: *Server, max_wait_ms: i32) !void {
         const now = loop_mod.nowMs();
         var due = self.next_tick;
+        if (self.backend.vt.fast_tick != null) due = @min(due, self.next_fast);
         for (self.waiters.items) |w| due = @min(due, w.deadline);
         var cit = self.conns.valueIterator();
         while (cit.next()) |c| {
@@ -380,9 +391,18 @@ pub const Server = struct {
             defer ar.deinit();
             self.backend.tick(ar.allocator());
             self.drainBackend(ar.allocator());
+            self.stopExecs(ar.allocator());
             self.turnq_sweep = true;
             self.turnq_dirty = true;
         }
+        if (self.backend.vt.fast_tick) |ft| if (loop_mod.nowMs() >= self.next_fast) {
+            var ar = std.heap.ArenaAllocator.init(self.gpa);
+            defer ar.deinit();
+            const ms = ft(self.backend.ptr, ar.allocator());
+            self.next_fast = loop_mod.nowMs() + std.math.clamp(ms, 10, 1000);
+            self.drainBackend(ar.allocator());
+            self.stopExecs(ar.allocator());
+        };
         self.reapClosed();
         // Queued turns are dispatched here, after this iteration's reads
         // and EOFs, never inline while a request is being handled.
@@ -1011,6 +1031,10 @@ pub const Server = struct {
                     var deg = std.json.Array.init(a);
                     for (s.degraded) |x| try deg.append(.{ .string = x });
                     try o.put(a, "degraded", .{ .array = deg });
+                    var lo = Obj.init(a);
+                    try lo.put(a, "ok", .{ .bool = s.launch_refused.len == 0 });
+                    if (s.launch_refused.len > 0) try lo.str(a, "reason", s.launch_refused);
+                    try o.put(a, "launch", lo.value());
                     var det = std.json.Array.init(a);
                     for (s.details) |x| try det.append(.{ .string = x });
                     // Queued names: only those this caller may touch.
@@ -1244,7 +1268,12 @@ pub const Server = struct {
                     return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs on this connection (max {d})", .{self.opts.max_execs_per_conn}));
                 switch (self.backend.exec(a, .{ .uid = c.uid, .gid = c.gid }, name, argv)) {
                     .fail => |f| self.sendFail(c, req.id, f),
-                    .ok => |h| self.startExec(c, req.id, h),
+                    .ok => |h| {
+                        const before = self.execs.items.len;
+                        self.startExec(c, req.id, h);
+                        if (self.execs.items.len > before)
+                            self.execs.items[self.execs.items.len - 1].inst = self.gpa.dupe(u8, name) catch &.{};
+                    },
                 }
             },
             .turn => {
@@ -1804,6 +1833,62 @@ pub const Server = struct {
         if (e.pidfd >= 0 and !e.exited) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
     }
 
+    /// Plain execs on an instance the backend stopped for storage (frozen:
+    /// the exec would hang with it, silently): the leader is killed (a
+    /// fatal signal ends a frozen task), our pipe ends are closed (frozen
+    /// children may hold theirs open forever), and once the leader is
+    /// reaped the client gets the backend's reason as an error.
+    fn stopExecs(self: *Server, a: std.mem.Allocator) void {
+        const f = self.backend.vt.exec_stop orelse return;
+        var i: usize = 0;
+        while (i < self.execs.items.len) {
+            const e = self.execs.items[i];
+            if (e.turn != null or e.inst.len == 0 or e.stop_len > 0) {
+                i += 1;
+                continue;
+            }
+            const why = f(self.backend.ptr, a, e.inst) orelse {
+                i += 1;
+                continue;
+            };
+            if (e.exited) {
+                // The leader already exited on its own: its exit status
+                // stands. Hand over what its pipes hold now (frozen
+                // descendants may keep them open, so no EOF is awaited).
+                self.drainExec(e);
+            } else {
+                const n = @min(why.len, e.stop_msg.len);
+                @memcpy(e.stop_msg[0..n], why[0..n]);
+                e.stop_len = n;
+                self.log("exec on {s}: {s}", .{ e.inst, e.stop_msg[0..n] });
+                if (e.pidfd >= 0) _ = linux.pidfd_send_signal(e.pidfd, .KILL, null, 0);
+            }
+            for ([_]*i32{ &e.out_fd, &e.err_fd }) |fd| if (fd.* >= 0) {
+                self.loop.remove(fd.*);
+                _ = linux.close(fd.*);
+                fd.* = -1;
+            };
+            const before = self.execs.items.len;
+            self.settleExec(e, self.conns.get(e.conn_id));
+            if (self.execs.items.len == before) i += 1;
+        }
+    }
+
+    /// Forward what an exec's pipes hold right now (bounded: at most
+    /// `max_drain_chunks` reads per pipe; never waits).
+    fn drainExec(self: *Server, e: *Exec) void {
+        for ([_]Kind{ .exec_out, .exec_err }) |kind| {
+            var k: u32 = 0;
+            while (k < max_drain_chunks) : (k += 1) {
+                const fd = if (kind == .exec_out) e.out_fd else e.err_fd;
+                if (fd < 0) break;
+                var avail: c_int = 0;
+                if (linux.errno(linux.ioctl(fd, linux.T.FIONREAD, @intFromPtr(&avail))) != .SUCCESS or avail <= 0) break;
+                self.onExec(e, kind);
+            }
+        }
+    }
+
     /// Turns past their deadline are killed; their exit then reports the
     /// timeout. A turn whose leader exited and whose grace period ended:
     /// the tree is killed, its pipes closed, and it completes now.
@@ -2055,6 +2140,7 @@ pub const Server = struct {
         if (e.turn != null) self.finishTurn(e, null, .{ .cancelled = true });
         closeFd(e.kill_fd);
         self.gpa.free(e.turn_name);
+        self.gpa.free(e.inst);
         self.gpa.free(e.turn_prompt);
         e.coalesced.deinit(self.gpa);
         closeFd(e.oom_fd);
@@ -2154,7 +2240,9 @@ pub const Server = struct {
         }
         if (e.exited and e.out_fd < 0 and e.err_fd < 0) {
             if (c) |conn| {
-                if (e.wait_errno != .SUCCESS) {
+                if (e.stop_len > 0) {
+                    self.sendError(conn, e.req_id, protocol.code.limit_reached, e.stop_msg[0..e.stop_len]);
+                } else if (e.wait_errno != .SUCCESS) {
                     var mb: [128]u8 = undefined;
                     const msg = std.fmt.bufPrint(&mb, "exec: could not collect the exit status ({s})", .{@tagName(e.wait_errno)}) catch "exec: could not collect the exit status";
                     self.sendError(conn, e.req_id, protocol.code.internal, msg);
