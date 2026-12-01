@@ -440,6 +440,37 @@ instead of running to `agents.turn_timeout`. All keys apply live
 `pelican turn --detach` returns once the turn is queued or started; follow it
 with `pelican await '<name>.*'`.
 
+### Protocol limits (`[limits]`)
+
+Every protocol limit that was a constant in v0.2 is a key under `[limits]`
+whose default is the v0.2 value. They are **ceilings**: a client asks per
+connection (`hello.limits`, docs/PROTOCOL.md) and gets `min(asked, ceiling)`;
+a client that asks nothing gets v0.2 behaviour.
+
+```toml
+[limits]
+max_execs_per_connection = 64   # let clients ask for up to 64 running execs/turns per connection (default ask stays 16)
+max_upload = "16GiB"            # one streamed upload (upload.begin)
+max_turn_timeout = "12h"        # ceiling for `pelican turn --timeout`
+on_disconnect = "detach"        # a dropped client's execs keep running (re-attach with proc.attach)
+auto_wake = true                # a turn or exec on a hibernated instance resumes it first
+```
+
+- Prompts over `max_prompt` (124 KiB, one argv element) go by upload
+  (`upload.begin {purpose: "prompt"}` then `turn {prompt_upload}`), up to
+  `max_prompt_upload` (8 MiB), and reach the agent CLI on stdin.
+- Files of any size up to `max_upload` stream into the workspace in chunks,
+  checked against the instance's storage limit as they arrive, and resume by
+  offset after a dropped connection for `upload_resume` (10 min).
+- `exec` with `detach`/`proc` starts a durable process that survives its
+  client; its last `proc_ring` bytes of output are replayed on re-attach. At
+  most `max_durable_procs` per instance; not kept across a daemon restart.
+- `turn_timeout` is the default turn timeout; `agents.turn_timeout` stays an
+  alias (used while `limits.turn_timeout` is left at "10m").
+- `pelican status --json` shows the ceilings under `limits`.
+- The CLI does not drive uploads, detach or attach yet; they are protocol
+  methods (tests/e2e/dx_limits_client.py is a small client).
+
 ### Changing settings on a running daemon
 
 ```sh
@@ -470,6 +501,7 @@ file the daemon reads and exits 1.
 | `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
 | `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` network/privileged/egress_allow/egress_max_connections, `host.network_bandwidth` | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
 | `[actions]`, `[hibernation]` | at once |
+| `[limits]` | the next request (read per request); requests in flight keep what they started with |
 | `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
 
 ### cgroup delegation

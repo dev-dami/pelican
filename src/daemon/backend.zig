@@ -4,6 +4,7 @@
 //! plug in fakes.
 const std = @import("std");
 const protocol = @import("../protocol/root.zig");
+const config = @import("../config/root.zig");
 
 pub const ErrorBody = protocol.ErrorBody;
 
@@ -122,6 +123,14 @@ pub const AgentSpec = struct {
 };
 
 /// One agent turn (`turn` request).
+/// dx-limits: `[limits]` plus the effective default turn timeout.
+pub const LiveLimits = struct {
+    l: config.Limits = .{},
+    turn_timeout_ms: u64 = 600_000,
+};
+
+pub const UploadFsOp = enum { commit, remove };
+
 pub const TurnRequest = struct {
     name: []const u8,
     prompt: []const u8,
@@ -428,7 +437,19 @@ pub const Backend = struct {
         /// Each agent instance's last turn result saved by an earlier run
         /// (asked once at server start). Optional: null = none kept.
         last_results: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const SavedResult = null,
+        /// dx-limits: the live `[limits]` and the effective default turn
+        /// timeout (read per request, so a reload applies to new requests).
+        /// null = built-in defaults.
+        limits: ?*const fn (ptr: *anyopaque) LiveLimits = null,
+        /// dx-limits: finish a streamed upload's temp file in the workspace
+        /// of `name`: rename `tmp` onto `final` (commit) or remove `tmp`.
+        upload_fs: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, op: UploadFsOp, tmp: []const u8, final: []const u8) Outcome(u64) = null,
     };
+
+    pub fn limits(b: Backend) LiveLimits {
+        const f = b.vt.limits orelse return .{};
+        return f(b.ptr);
+    }
 
     pub fn hasSeqAllocator(b: Backend) bool {
         return b.vt.take_seq != null;

@@ -2594,11 +2594,33 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
         if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
         if (@hasField(be.Backend.VTable, "turn_check")) v.turn_check = turnCheckVt;
+        v.limits = limitsVt;
+        v.upload_fs = uploadFsVt;
         break :blk v;
     };
 
     fn me(p: *anyopaque) *Modules {
         return @ptrCast(@alignCast(p));
+    }
+
+    fn limitsVt(p: *anyopaque) be.LiveLimits {
+        const self = me(p);
+        return .{ .l = self.cfg.limits, .turn_timeout_ms = config.effectiveTurnTimeoutMs(&self.cfg) };
+    }
+
+    /// dx-limits: commit (rename into place) or remove a streamed upload's
+    /// temp file in the workspace; storage is rescanned on a later tick.
+    fn uploadFsVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.UploadFsOp, tmp: []const u8, final: []const u8) be.Outcome(u64) {
+        const self = me(p);
+        _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "upload", e);
+        const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(u64, a, "instance", "upload", e);
+        defer fsx.closeFd(ws);
+        const r: be.Outcome(u64) = switch (op) {
+            .commit => if (fsx.renameIn(ws, tmp, final)) |n| .{ .ok = n } else |e| fsx.failFor(u64, a, "upload commit", final, e),
+            .remove => if (fsx.unlinkIn(ws, tmp)) .{ .ok = 0 } else |e| fsx.failFor(u64, a, "upload abort", tmp, e),
+        };
+        if (self.stor.entry(name)) |i| i.dirty = true else |_| {}
+        return r;
     }
 
     /// A turn's `<inst>.agent.result`, journaled (and its actions fired)

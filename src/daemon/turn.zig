@@ -17,6 +17,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const agents = @import("../agents/root.zig");
 const protocol = @import("../protocol/root.zig");
+const config = @import("../config/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const isolation = @import("../isolation/root.zig");
 const images = @import("../images/root.zig");
@@ -805,6 +806,17 @@ fn writeHomeFile(home_fd: i32, f: agents.File, uid: u32, gid: u32) !void {
 
 // ---- start -------------------------------------------------------------------
 
+/// A sealed-size memfd holding `prompt`, positioned at 0 (the CLI's stdin).
+fn promptMemfd(prompt: []const u8) !i32 {
+    const r = linux.memfd_create("pelican-prompt", linux.MFD.CLOEXEC);
+    if (linux.errno(r) != .SUCCESS) return error.MemfdFailed;
+    const fd: i32 = @intCast(r);
+    errdefer fsx.closeFd(fd);
+    try writeAllFd(fd, prompt);
+    if (linux.errno(linux.lseek(fd, 0, linux.SEEK.SET)) != .SUCCESS) return error.MemfdFailed;
+    return fd;
+}
+
 fn failMsg(a: std.mem.Allocator, c: []const u8, comptime fmt: []const u8, args: anytype) be.Outcome(be.TurnHandle) {
     return be.fail(be.TurnHandle, c, std.fmt.allocPrint(a, fmt, args) catch "turn refused");
 }
@@ -816,8 +828,11 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const name = req.name;
     if (req.prompt.len == 0 or std.mem.indexOfScalar(u8, req.prompt, 0) != null)
         return be.fail(H, protocol.code.bad_params, "prompt must be 1 byte or more with no NUL");
-    if (req.prompt.len > max_prompt)
-        return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (it is passed as one command-line argument, limit 128 KiB)", .{ req.prompt.len, max_prompt });
+    // dx-limits: up to max_prompt on argv; longer (an uploaded prompt, up to
+    // limits.max_prompt_upload) goes to the CLI on stdin.
+    if (req.prompt.len > m.cfg.limits.max_prompt_upload)
+        return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (limits.max_prompt_upload)", .{ req.prompt.len, m.cfg.limits.max_prompt_upload });
+    const prompt_stdin = req.prompt.len > max_prompt;
     var meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
     var am = readMeta(m, a, name) orelse
         return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
@@ -977,6 +992,26 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         error.CredsMismatch => be.fail(H, protocol.code.bad_params, "the configured credential does not fit this agent"),
         error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools or session id)"),
     };
+    // dx-limits adapter until dx-harness's PromptSource lands: a prompt
+    // over the argv limit is dropped from argv and given on stdin (claude
+    // -p with no prompt argument and `codex exec -` read stdin) [assumed
+    // for codex; claude verified by t_dx_limits.sh].
+    var argv_final = plan.argv;
+    var stdin_fd: i32 = -1;
+    defer if (stdin_fd >= 0) fsx.closeFd(stdin_fd);
+    if (prompt_stdin) {
+        if (argv_final.len < 2 or !std.mem.eql(u8, argv_final[argv_final.len - 2], "--"))
+            return be.fail(H, protocol.code.internal, "turn: cannot move the prompt to stdin (unexpected argv)");
+        const trimmed = a.dupe([]const u8, argv_final) catch return be.fail(H, protocol.code.internal, "out of memory");
+        argv_final = switch (kind) {
+            .claude => trimmed[0 .. trimmed.len - 2],
+            .codex => blk: {
+                trimmed[trimmed.len - 1] = "-";
+                break :blk trimmed;
+            },
+        };
+        stdin_fd = promptMemfd(req.prompt) catch return be.fail(H, protocol.code.internal, "turn: cannot stage the prompt for stdin (memfd)");
+    }
     for (plan.files) |f| writeHomeFile(home_fd, f, ids.uid, ids.gid) catch |e|
         return if (isDiskFull(e)) diskFullMsg(m, a, name, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home", e) else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
     // API-key (gateway) mode: an auth.json left from codex_auth_json mode
@@ -1015,7 +1050,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         extra.ro_paths = a.dupe([]const u8, &.{pkg orelse real_bin}) catch return be.fail(H, protocol.code.internal, "out of memory");
         extra.rw_paths = a.dupe([]const u8, &.{host_home}) catch return be.fail(H, protocol.code.internal, "out of memory");
     }
-    const ls: modules.LaunchSpec = .{ .argv = plan.argv, .env = env.items, .cwd = "/workspace" };
+    const ls: modules.LaunchSpec = .{ .argv = argv_final, .env = env.items, .cwd = "/workspace" };
     const oom_base = m.oomBase(name);
     // Full + network allow: the egress proxy listens in the turn's net
     // namespace before the CLI runs (as for a program launch).
@@ -1035,7 +1070,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         _ = setMarker(m, name, turn_running_file, false);
         if (g == null) m.dropPidRecord(name);
     };
-    const child = m.launchWith(a, name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, .devnull, extra) catch |e| {
+    const child = m.launchWith(a, name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, if (stdin_fd >= 0) .{ .fd = stdin_fd } else .devnull, extra) catch |e| {
         if (pg.listen_fd >= 0) fsx.closeFd(pg.listen_fd);
         if (pg.refused) |why| return modules.launchFail(H, a, "turn", why, m.launchDiag());
         return modules.launchFail(H, a, "turn", e, m.launchDiag());
@@ -1087,7 +1122,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .warning = modules.describeReduced(a, child.reduced),
         },
         .sink = undefined,
-        .timeout_ms = if (req.timeout_s) |s| @min(s, 7 * 24 * 3600) * 1000 else m.cfg.agents.turn_timeout_ms,
+        .timeout_ms = if (req.timeout_s) |s| @min(s, 7 * 24 * 3600) * 1000 else config.effectiveTurnTimeoutMs(&m.cfg),
         .kill_fd = if (g) |grp| modules.dupFd(grp.fd) else -1,
     };
     m.oomWatch(name, &h.exec, oom_base);

@@ -688,6 +688,8 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (args.len != 0) return error.BadArgs;
             return null;
         },
+        // Protocol-only methods (card dx-limits): driven by client code, not argv.
+        .upload_begin, .upload_data, .upload_raw, .upload_commit, .upload_abort, .proc_attach => return error.NotImplemented,
     }
     return o.value();
 }
