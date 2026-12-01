@@ -9,6 +9,8 @@
 const http = require('http');
 const fs = require('fs');
 let TOOL_CMD = process.env.TOOL_CMD || 'ls -la && git status --short 2>&1 | head -5';
+// Claude's Bash tool timeout in ms (GET /__set?bash_timeout=<ms>; 0 = the CLI default).
+let BASH_TIMEOUT = 0;
 const PORT = +process.env.PORT || 8787;
 let STREAM_SECS = +process.env.STREAM_SECS || 8;
 const stats = { req: 0, anth: 0, oai: 0, other: 0, open: 0, aborted: 0, done: 0 };
@@ -58,7 +60,7 @@ async function anthropic(req, res, body) {
   sse(res, 'content_block_stop', { type: 'content_block_stop', index: 0 });
   if (wantTool) {
     sse(res, 'content_block_start', { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_' + Date.now(), name: 'Bash', input: {} } });
-    sse(res, 'content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ command: TOOL_CMD, description: 'Run a command' }) } });
+    sse(res, 'content_block_delta', { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(Object.assign({ command: TOOL_CMD, description: 'Run a command' }, BASH_TIMEOUT > 0 ? { timeout: BASH_TIMEOUT } : {})) } });
     sse(res, 'content_block_stop', { type: 'content_block_stop', index: 1 });
   }
   sse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: wantTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 50 } });
@@ -112,6 +114,7 @@ http.createServer((req, res) => {
     if (req.url.startsWith('/__set?secs=')) { STREAM_SECS = +req.url.split('=')[1]; res.writeHead(200); return res.end('ok'); }
     if (req.url.startsWith('/__set?always=')) { ALWAYS = req.url.endsWith('=1'); res.writeHead(200); return res.end('ok'); }
     if (req.url === '/__stats') { res.writeHead(200); return res.end(JSON.stringify(stats)); }
+    if (req.url.startsWith('/__set?bash_timeout=')) { BASH_TIMEOUT = +req.url.split('=')[1]; res.writeHead(200); return res.end('ok'); }
     if (req.url.startsWith('/__set?cmd=')) { TOOL_CMD = decodeURIComponent(req.url.slice('/__set?cmd='.length)); res.writeHead(200); return res.end('ok'); }
     if (process.env.REQLOG && req.method === 'POST' && /\/v1\/messages(\?|$)|\/responses(\?|$)/.test(req.url)) {
       const key = req.headers['x-api-key'] || (req.headers['authorization'] || '').replace(/^Bearer /, '');

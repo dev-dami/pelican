@@ -1337,12 +1337,27 @@ pub const Turn = struct {
     /// Monotonic ms of the last incremental usage save (persistUsage).
     usage_saved_ms: i64 = 0,
     usage_saved: gateway.Gateway.Snapshot = .{},
+    /// Set by admission's stall detection (jf2-mem) before it kills the
+    /// tree: the turn fails with this message, not its exit status.
+    stall_buf: [256]u8 = undefined,
+    stall_len: usize = 0,
     /// Why the daemon stopped this turn's instance (noteStop: a governor
     /// eviction, an OOM kill it saw first); empty = unknown.
     stop_why_buf: [stop_why_max]u8 = undefined,
     stop_why_len: usize = 0,
 
     const vtable: be.TurnSink.VTable = .{ .stdout = onStdout, .stderr = onStderr, .finish = onFinish };
+
+    /// Fail this turn now with `msg` (stall detection, jf2-mem): its whole
+    /// tree is killed; the server then reports the exit through onFinish,
+    /// which answers with the message.
+    pub fn failStalled(t: *Turn, msg: []const u8) void {
+        if (t.stall_len > 0) return;
+        const n = @min(msg.len, t.stall_buf.len);
+        @memcpy(t.stall_buf[0..n], msg[0..n]);
+        t.stall_len = n;
+        t.killTree();
+    }
 
     fn create(m: *Modules, name: []const u8, kind: agents.Kind, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, gw: ?*gateway.Gateway, created_ms: i64, pidfd: i32, cg_fd: i32) !*Turn {
         const t = try m.gpa.create(Turn);
@@ -1787,6 +1802,11 @@ pub const Turn = struct {
         if (end.timed_out) {
             m.say("turn on {s}: timed out after {d} ms", .{ t.name, dur });
             return fail(t, a, &out, protocol.code.timeout, std.fmt.allocPrint(a, "turn timed out after {d}s; its whole process tree was killed{s}", .{ @divTrunc(dur, 1000), tail_msg }) catch "turn timed out");
+        }
+        if (t.stall_len > 0) {
+            const msg = t.stall_buf[0..t.stall_len];
+            m.say("turn on {s}: {s}", .{ t.name, msg });
+            return fail(t, a, &out, protocol.code.turn_failed, a.dupe(u8, msg) catch "turn stalled: out of memory headroom");
         }
         if (t.bad_session) {
             m.say("turn on {s}: invalid session id from {s}; not saved", .{ t.name, @tagName(t.kind) });

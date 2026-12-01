@@ -18,6 +18,13 @@
 # no turn started above K (turn.started live/limit, status, sampler); the queue is fair (bounded
 # max wait, round-robin across instances); the real keys reach the mock but never an
 # instance (data dir, env dumps, live /proc/<pid>/environ, daemon log).
+# Phase C (jf2-mem, the chaos judge's heavy-tool case): the daemon is
+# restarted with host.memory = A2W_HEAVY_MEMORY (1GiB), auto K and no learned
+# state (admission.json removed), then A2W_HEAVY_N agents (24, at most N,
+# half claude, half codex) each submit one turn at once whose tool touches
+# 120 MiB and sleeps 3 s. Asserts 0 failed and 0 timed-out turns, the pelican
+# cgroup's sampled memory.current <= host.memory with no OOM kill, and that
+# reservations grew. A2W_HEAVY_N=0 skips it.
 # Prints a results table and writes it to tests/e2e/results/a2wave-<date>[-rootless].txt
 # (A2W_RESULTS overrides; A2W_RESULTS=- skips the file).
 # Under tests/e2e/run.sh it runs N=20 (wave 40 s, burst 12 agents x 3 turns in
@@ -249,15 +256,18 @@ if [[ $is_root -eq 1 ]]; then
   out="$(P image create host 2>&1)" && ok "image create host" || { notok "image create host"; diag "$out"; }
 fi
 dargs=(daemon --foreground); [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg")
-if [[ -n $D ]]; then
-  # shellcheck disable=SC2016
-  (umask 022; exec bash -c 'echo $$ >"$1/cgroup.procs" && shift && exec "$@"' _ "$D/dmn" "$PELICAN" "${dargs[@]}") >"$logf" 2>&1 </dev/null &
-else
-  (umask 022; exec "$PELICAN" "${dargs[@]}") >"$logf" 2>&1 </dev/null &
-fi
-daemon_pid=$!
-up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
-if [[ $up -eq 1 ]]; then ok "daemon up"; else notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
+start_daemon() { # appends to the daemon log
+  if [[ -n $D ]]; then
+    # shellcheck disable=SC2016
+    (umask 022; exec bash -c 'echo $$ >"$1/cgroup.procs" && shift && exec "$@"' _ "$D/dmn" "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
+  else
+    (umask 022; exec "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
+  fi
+  daemon_pid=$!
+  local up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
+  [[ $up -eq 1 ]]
+}
+if start_daemon; then ok "daemon up"; else notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
 base="/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/$daemon_pid/cgroup")"; base="${base%/runtime}"
 rung="$(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
 diag "cgroup base: $base; rung: $rung"
@@ -385,6 +395,74 @@ read -r b_rr_max b_rr_windows < <(tail -n +"$((log_b0 + 1))" "$logf" | grep -aoE
 check "phase B fair: round-robin from daemon order, no instance started twice while another's next turn was ready (max ${b_rr_max}, ${b_rr_windows} windows)" \
   test "${b_rr_max:-9}" -le 1 -a "${b_rr_windows:-0}" -gt 0
 
+# --- phase C (jf2-mem): heavy tool, cold learner after a restart ----------------
+# The chaos judge's blocker: every turn's tool allocates and touches 120 MiB
+# and sleeps 3 s, 24 turns submitted at once, right after a restart with
+# nothing learned, in host.memory = 1 GiB. Before jf2-mem the turns sat at
+# memory.high = their reservation (19 of 24 timed out at 300 s). Now: each
+# live turn's reservation grows past its peak (new turns hold), live peaks
+# teach m_live, and live turns grow before idle residents.
+CN="${A2W_HEAVY_N:-24}"; CMEM="${A2W_HEAVY_MEMORY:-1GiB}"; (( CN > N )) && CN=$N
+if [[ $CN -gt 0 ]]; then
+  heavy_csv="$(printf '%s\n' "${agents[@]:0:$CN}" | paste -sd,)"
+  mockset "/__set?cmd=$(urlenc 'python3 -c "import time; b=b\"\\x01\"*(120<<20); time.sleep(3)"; echo turn >> wave.txt')"
+  kill -TERM "$daemon_pid"; for _ in $(seq 150); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+  check "phase C: daemon stopped cleanly" bash -c '! kill -0 "$1" 2>/dev/null' _ "$daemon_pid"
+  check "phase C: the learner was saved at stop ($PELICAN_DATA_DIR/admission.json)" test -s "$PELICAN_DATA_DIR/admission.json"
+  rm -f "$PELICAN_DATA_DIR/admission.json" # cold: back to the priors
+  sed -i -e "s/^memory = \"$HOSTMEM\"/memory = \"$CMEM\"/" -e 's/^max_live_turns = .*/max_live_turns = 0/' "$PELICAN_CONFIG_DIR/pelican.toml"
+  log_c0=$(wc -l <"$logf")
+  check "phase C: daemon restarted (host.memory $CMEM, auto K, nothing learned)" start_daemon || diag "$(tail -20 "$logf")"
+  diag "$(P status 2>/dev/null | grep 'turns:')"
+  oom_c0="$(sed -n 's/^oom_kill //p' "$base/memory.events" 2>/dev/null)"
+  tc=$(date +%s)
+  run_driver c burst 2 "$heavy_csv" BURST_TURNS=1
+  tc_end=$(date +%s)
+  sc="$work/sum-c.json"
+  check "phase C: driver finished" test -s "$sc" || diag "$(tail -5 "$work/driver-c.err")"
+  if [[ -s $sc ]]; then
+    nt="$(J .turns "$sc")"; nf="$(J '.failed | length' "$sc")"
+    nto="$(J '[.failed[] | select(.err | test("timed out"))] | length' "$sc")"
+    check "phase C: $CN heavy-tool turns at once after a cold restart: 0 failed, 0 timed out ($nt turns in $((tc_end - tc)) s, $nf failed, $nto timed out)" \
+      test "$nt" -eq "$CN" -a "$nf" -eq 0 -a "$(J .not_run "$sc")" -eq 0 || diag "$(J -c '.failed[:5]' "$sc")"
+    cbud="$(numfmt --from=iec "${CMEM%iB}" 2>/dev/null || echo 0)"
+    oom_c1="$(sed -n 's/^oom_kill //p' "$base/memory.events" 2>/dev/null)"
+    check "phase C: memory of the pelican cgroup <= host.memory (max memory.current sampled $(( $(J .mem_max "$sc") >> 20 )) MiB, $CMEM; oom_kill ${oom_c0:-?} -> ${oom_c1:-?})" \
+      test "$(J .mem_max "$sc")" -gt 0 -a "$(J .mem_max "$sc")" -le "$cbud" -a "${oom_c1:-1}" -eq "${oom_c0:-0}"
+    grows="$(tail -n +"$((log_c0 + 1))" "$logf" | grep -ac 'reservation grown to')"
+    stalls="$(tail -n +"$((log_c0 + 1))" "$logf" | grep -ac 'stalled for')"
+    check "phase C: live turns grew their reservations past the cold priors ($grows growths; $stalls stall reports)" test "$grows" -gt 0
+    diag "phase C: sampler max live $(J .live_max "$sc"), K $(J .limit_min "$sc")..$(J .limit_max "$sc"), memory stall per turn $(J '.mem_stall_per_turn_s*100|round/100' "$sc") s"
+    learned_c="$(P status --json 2>/dev/null | jq -c '.turns // .result.turns | {limit,k_memory,k_cpu,binding,m_live,learned_turns}')"
+    diag "phase C: learned after: $learned_c"
+  fi
+  # Phase C2 (r181): the same heavy burst after a restart WITH the learner
+  # loaded from admission.json (warm: m_live learned from phase C, clamped
+  # to what zero live turns leave, decayed for the seconds since).
+  kill -TERM "$daemon_pid"; for _ in $(seq 150); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+  check "phase C2: the learner was saved at stop" test -s "$PELICAN_DATA_DIR/admission.json"
+  log_c2=$(wc -l <"$logf")
+  check "phase C2: daemon restarted with the saved learner" start_daemon || diag "$(tail -20 "$logf")"
+  check "phase C2: learned estimates loaded from admission.json" bash -c 'tail -n +"$(($2 + 1))" "$1" | grep -aq "learned estimates loaded from admission.json"' _ "$logf" "$log_c2" \
+    || diag "$(tail -n +"$((log_c2 + 1))" "$logf" | grep -a admission | head -3)"
+  diag "$(P status 2>/dev/null | grep 'turns:')"
+  oom_c2="$(sed -n 's/^oom_kill //p' "$base/memory.events" 2>/dev/null)"
+  tc2=$(date +%s)
+  run_driver c2 burst 2 "$heavy_csv" BURST_TURNS=1
+  sc2="$work/sum-c2.json"
+  check "phase C2: driver finished" test -s "$sc2" || diag "$(tail -5 "$work/driver-c2.err")"
+  if [[ -s $sc2 ]]; then
+    nt="$(J .turns "$sc2")"; nf="$(J '.failed | length' "$sc2")"
+    check "phase C2: $CN heavy-tool turns at once after a warm restart: 0 failed ($nt turns in $(( $(date +%s) - tc2 )) s, $nf failed)" \
+      test "$nt" -eq "$CN" -a "$nf" -eq 0 -a "$(J .not_run "$sc2")" -eq 0 || diag "$(J -c '.failed[:5]' "$sc2")"
+    oom_c3="$(sed -n 's/^oom_kill //p' "$base/memory.events" 2>/dev/null)"
+    cbud="$(numfmt --from=iec "${CMEM%iB}" 2>/dev/null || echo 0)"
+    check "phase C2: memory of the pelican cgroup <= host.memory (max sampled $(( $(J .mem_max "$sc2") >> 20 )) MiB; oom_kill ${oom_c2:-?} -> ${oom_c3:-?})" \
+      test "$(J .mem_max "$sc2")" -gt 0 -a "$(J .mem_max "$sc2")" -le "$cbud" -a "${oom_c3:-1}" -eq "${oom_c2:-0}"
+    diag "phase C2: sampler max live $(J .live_max "$sc2"), K $(J .limit_min "$sc2")..$(J .limit_max "$sc2")"
+  fi
+fi
+
 # Memory and processes after the run.
 peak="$(cat "$base/memory.peak" 2>/dev/null || echo 0)"; maxb="$(cat "$base/memory.max" 2>/dev/null)"
 budget="$(numfmt --from=iec "${HOSTMEM%iB}" 2>/dev/null || echo 0)"
@@ -444,6 +522,7 @@ res="$work/results.txt"
   echo "| phase b max wait / max turns one instance started while another's next turn was ready | ${b_wait_max} ms / ${b_rr_max} (${b_rr_windows} windows, daemon order) |"
   echo "| disk per agent | $(( disk_kb / N )) KiB (data/instances total $((disk_kb >> 10)) MiB) |"
   echo "| resumed turns checked (session + mock history) | $nres |"
+  [[ -s ${sc:-} ]] && echo "| phase c (jf2-mem): $CN turns, 120 MiB tool, cold learner, host.memory $CMEM | $(J '.failed|length' "$sc") failed, $((tc_end - tc)) s, max memory.current $(( $(J .mem_max "$sc") >> 20 )) MiB, K $(J .limit_min "$sc")..$(J .limit_max "$sc"), learned $learned_c |"
 } >"$res"
 cat "$res"
 if [[ ${A2W_RESULTS:-} != - ]]; then

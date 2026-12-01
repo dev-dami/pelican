@@ -1,0 +1,26 @@
+# a2wave density run 2026-12-01T05:51:00Z (root, rung: full)
+# host: 4 CPUs, 7941 MB RAM, load 5.65 9.36 9.21 at end; kernel 6.8.0-151-generic
+# claude 2.1.333 (Claude Code), codex codex-cli 0.171.0; mock: 3 s stream + 1 Bash tool call per turn
+# N=200 agents (half claude, half codex), host.memory=1200MiB, network=deny via the credential gateway, PSI gate max default: full avg10 cpu 40 / memory 20 (0 = off)
+# phase a: wave, each agent 2-3 turns at random times over 480s, auto K; phase b: 60 agents x 3 turns (submitted together) within 45 s, max_live_turns=8
+
+| phase | turns | K | duration | turns/min | queue wait p50 / p95 | turn wall p50 / p95 | CPU-s/turn measured |
+|---|---|---|---|---|---|---|---|
+| a | 503 | 10..22 | 493 s | 61.2 | 1.1 / 19.8 s | 10.9 / 13.5 s | 1.58 |
+| b | 180 | 8..8 | 209 s | 51.7 | 73.1 / 151.1 s | 9.3 / 11.5 s | 1.47 |
+
+| metric | value |
+|---|---|
+| failed turns | 0 |
+| spawn --agent x200 | 20634 ms (103 ms each, 8 parallel clients) |
+| peak RAM, pelican cgroup (memory.peak) | 1056 MiB (max memory.current sampled: a 1052 MiB, b 808 MiB) |
+| live turns max (sampler) | a 16, b 8 |
+| auto K after phase a | {"limit":16,"k_memory":16,"k_cpu":18,"binding":"memory","c_turn_ms":1413,"m_live":74443724,"t_turn_ms":8567,"learned_turns":503} |
+| learned after phase b | {"limit":8,"c_turn_ms":1433,"m_live":69840568,"t_turn_ms":9737,"learned_turns":683} |
+| CPU-s/turn learned (c_turn) vs measured | 1.433 vs a 1.58, b 1.47 (instances' cgroups, cpu.stat) |
+| memory stall (instances' memory.pressure full) per turn | a 0.27 s, b 0 s |
+| status samples with the PSI gate held | a 9/236, b 0/103 |
+| phase b max wait / max turns one instance started while another's next turn was ready | 164208 ms / 1 (120 windows, daemon order) |
+| disk per agent | 846 KiB (data/instances total 165 MiB) |
+| resumed turns checked (session + mock history) | 483 |
+| phase c (jf2-mem): 24 turns, 120 MiB tool, cold learner, host.memory 1GiB | 0 failed, 84 s, max memory.current 742 MiB, K 5..8, learned {"limit":5,"k_memory":5,"k_cpu":15,"binding":"memory","m_live":206178644,"learned_turns":24} |

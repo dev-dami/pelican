@@ -245,7 +245,80 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
   connection with a queued turn is not idle.
 - In the elastic memory governor an instance with a live turn is `running`:
   evicted after idle and awaiting ones, never preempted while preemption is
-  off. `src/governor/sim.zig` `TurnWorld` replays 1,500 agents on the spike
+  off.
+- The reservation is a floor, never a ceiling (card jf2-mem; the chaos
+  judge saw 24 turns whose tool touched 120 MiB sit at memory.high = their
+  reservation, 19 timing out at 300 s; fix round r181). Six parts:
+  1. Live turns are demanding: before any fair share or `lend_reserve`, the
+     elastic split (`root.zig` step 6a) shares the room over the live
+     turns' floors (`Instance.live_since_ms`) in proportion to each one's
+     unmet need, `current + max(current/4, 64 MiB)` up to its max, less its
+     floor: every live turn gets its floor plus a fair slice (oldest-first
+     starved the newest turns at their floors). With room the fair share
+     then takes them to memory_max; idle residents keep only their minimum.
+  2. Live-turn invariant (step 6b), every plan: Σ live turns' memory.high
+     + Σ other residents' max(memory_min, usage) + overhead ≤ parent
+     memory.max − lend_reserve. The overhead is measured: the raw parent
+     charge minus the resident instances' raw charge (the daemon, helpers,
+     cache reparented from evicted instances). Live highs that do not fit
+     are cut, the ones hysteresis retained above their split value first
+     (even inside their cooldown: hysteresis may not spend the cushion),
+     then proportionally toward their floors; floors are never cut, what
+     they alone exceed is `Plan.live_short`. A failed raw parent read keeps
+     the last measured overhead and lands no parent shrink that tick; the
+     daemon re-reads the raw charge after writing child limits and lowers
+     the parent memory.max only if it already fits. In overcommit mode an
+     instance's memory.max may sit above its memory.high (up to the room
+     the other residents' minimums leave): the invariant binds the highs
+     only, so the residual risk is an instance running past its high
+     (memory.high throttles, it does not cap) while the others hold theirs;
+     if the parent then reaches its memory.max the kernel OOM-kills one
+     whole instance (oom.group), which the governor accounts. Strict mode
+     has no such residual (Σ memory.max ≤ pool − parent_reserve).
+  3. Growth (`admission.sample`, every tick): the turn's need is the
+     sampled max of its committed memory; past its reservation the
+     reservation grows in place to that peak plus 1/8
+     (`admit.grownReserve`, at most memory_max), which raises the
+     outstanding growth admission counts, so new turns hold. The governor
+     floor stays the admitted reservation (6a/6b give the growth).
+  4. Learning: a successful turn folds its peak, CPU and wall into the
+     learner (`observe`); a turn that ends otherwise (failed, stalled,
+     timed out) teaches memory once, with its final peak
+     (`observeLive`, raise only): never one step per growth. Estimates
+     decay toward the priors with a 6 h half-life of wall time, at load
+     and before every update. The learner is saved to
+     `<data_dir>/admission.json` (tmp + fsync + rename, at most every 5 s
+     and at stop) and loaded at start: opened O_NONBLOCK | O_NOFOLLOW
+     beneath the data dir, read only when it is a regular file owned by
+     the daemon's user and not group/other-writable, its values clamped to
+     the band `observe` allows and its counters to 2^40; a bad file is
+     ignored.
+  5. Priors are measured: memory.peak of a real CLI turn (mock LLM, one
+     tool call) on the agent image, claude 120-121 MiB and codex 29-34 MiB,
+     plus 40 MiB for tools: 160 / 72 MiB. Priors are still guesses about
+     the workload: while a kind has fewer than `cold_turns` (4) finished
+     turns its turns reserve the instance's memory_max
+     (`Learner.reserveFor`; an explicit turn_memory_estimate is trusted).
+     Any reservation, cold or learned, is then held to what zero live
+     turns would leave (`admit.zeroLiveRoom`: the floor pool less the
+     non-turn residents' floors, and the parent headroom plus what live
+     turns commit, less lend_reserve), never below the prior
+     (`admit.clampReserve`): with memory_max = host.memory a cold kind
+     could otherwise never start its first turn, nor produce the samples
+     that warm it.
+  6. Stall detection (`admit.Stall`): a turn counts as stalling while the
+     POOL blocks its growth (its memory.high under both its memory_max and
+     its applied memory.max), its user CPU is under 10% of one CPU (reclaim burns system time; that is no progress), and it
+     presses on memory.high (`memory.events high` rose since the last
+     tick, or memory.pressure full avg10 ≥ 40%). A turn waiting on the
+     model uses little CPU too but presses on nothing. 20 s publishes
+     `<instance>.turn.stalled`; at 120 s the turn's tree is killed and it
+     fails with `turn stalled: out of memory headroom (pool X MiB,
+     instance ...)`, but only once no idle resident could be evicted and
+     no older live turn holds room over its usage (the split hands that
+     over first).
+  Order under pool pressure: grow live turns → evict/park idle residents
+  (the pressure step) → hold new turns (admission) → fail a stalled turn. `src/governor/sim.zig` `TurnWorld` replays 1,500 agents on the spike
   box (2 CPUs, 1.5 GiB): CPU binds near K = 10, no thrash, bounded waits.
 
 ### Governor limit model
