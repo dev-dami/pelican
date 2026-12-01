@@ -791,7 +791,7 @@ owners = [1000, 1001]        # uids that may pick it at spawn (default: anyone a
   `max_relay_connections` (512, all relayed connections) with
   `max_relay_connections_per_owner` (128) for one owner's relays. A client of
   a token or private port forward first holds a slot of a separate small
-  pre-auth pool, `max_relay_handshakes` (64; one forward takes at most 8 of
+  pre-auth pool, `max_relay_handshakes` (64; one forward takes at most min(8, max(1, N/4)) of
   them, so one forward's silent clients cannot starve the others), for at most
   `relay_handshake_timeout_ms` (3000, the private forward's peer lookup
   included); only once authenticated does it count against the quotas above,

@@ -74,12 +74,20 @@ pub const Options = struct {
     /// Daemon-wide cap on connections still authenticating.
     preauth_max: u32 = 64,
     /// This relay's share of that pool: one forward's silent clients
-    /// cannot starve the others' handshakes (0 = no own cap).
+    /// cannot starve the others' handshakes. Never above `handshakeShare`
+    /// of `preauth_max` (so one forward cannot hold the whole pool); 0 =
+    /// just that share.
     preauth_per_relay: u32 = 8,
     /// Netns dials: token bucket of the target (not owned); null = only
     /// the daemon-wide one.
     dial_rate: ?*Rate = null,
 };
+
+/// Per-forward handshake cap for a daemon-wide pool of `global` slots:
+/// min(8, max(1, global / 4)), so one forward never holds the whole pool.
+pub fn handshakeShare(global: u32) u32 {
+    return @min(8, @max(1, global / 4));
+}
 
 /// Authenticated (or auth-less) relayed connections, all relays.
 pub var global_live: std.atomic.Value(u32) = .init(0);
@@ -373,14 +381,13 @@ pub const Relay = struct {
 
     fn admit(r: *Relay, pre: bool) bool {
         if (!pre) return quotaAcquire(&r.opts);
-        const own = r.opts.preauth_per_relay;
-        if (own > 0 and r.pre_live.fetchAdd(1, .acq_rel) >= own) {
+        if (r.pre_live.fetchAdd(1, .acq_rel) >= r.preCap()) {
             _ = r.pre_live.fetchSub(1, .acq_rel);
             return false;
         }
         if (preauth_live.fetchAdd(1, .acq_rel) >= r.opts.preauth_max) {
             _ = preauth_live.fetchSub(1, .acq_rel);
-            if (own > 0) _ = r.pre_live.fetchSub(1, .acq_rel);
+            _ = r.pre_live.fetchSub(1, .acq_rel);
             return false;
         }
         return true;
@@ -393,7 +400,14 @@ pub const Relay = struct {
     /// Leave the pre-auth pool (both the relay's share and the global).
     fn preDone(r: *Relay) void {
         _ = preauth_live.fetchSub(1, .acq_rel);
-        if (r.opts.preauth_per_relay > 0) _ = r.pre_live.fetchSub(1, .acq_rel);
+        _ = r.pre_live.fetchSub(1, .acq_rel);
+    }
+
+    /// This relay's handshake cap: its own option, never above the share
+    /// of the daemon-wide pool.
+    fn preCap(r: *const Relay) u32 {
+        const share = handshakeShare(r.opts.preauth_max);
+        return if (r.opts.preauth_per_relay == 0) share else @min(r.opts.preauth_per_relay, share);
     }
 
     fn serve(r: *Relay, slot: *proxy.Slot, cfd: fd_t, pre_in: bool) void {
@@ -896,7 +910,7 @@ test "relay: unauthenticated clients use the pre-auth pool, never the quota; own
     const l = try testListen();
     const tok = newToken();
     const g0 = global_live.load(.acquire);
-    const r = try Relay.start(testing.allocator, l.fd, .{ .target = .{ .host = .{ .host = "127.0.0.1", .port = up.port } }, .auth = .{ .token = tok }, .preauth_max = 2, .header_timeout_ms = 300, .owner_uid = 4242001, .owner_max = 1 });
+    const r = try Relay.start(testing.allocator, l.fd, .{ .target = .{ .host = .{ .host = "127.0.0.1", .port = up.port } }, .auth = .{ .token = tok }, .preauth_max = 8, .preauth_per_relay = 2, .header_timeout_ms = 300, .owner_uid = 4242001, .owner_max = 1 });
     defer r.stop();
     // Two silent clients fill the pre-auth pool; the global quota is untouched.
     const c1 = try testConnect(l.port);
@@ -979,6 +993,25 @@ test "relay: start closes the listener exactly once on failure (the caller must 
     defer test_fail_start = false;
     try testing.expectError(error.SystemResources, Relay.start(testing.allocator, l.fd, .{ .target = .{ .host = .{ .host = "127.0.0.1", .port = 1 } } }));
     try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(l.fd, linux.F.GETFD, 0)));
+}
+
+test "relay: per-forward handshake cap is min(8, max(1, global/4))" {
+    try testing.expectEqual(@as(u32, 1), handshakeShare(0));
+    try testing.expectEqual(@as(u32, 1), handshakeShare(2));
+    try testing.expectEqual(@as(u32, 1), handshakeShare(4));
+    try testing.expectEqual(@as(u32, 2), handshakeShare(8));
+    try testing.expectEqual(@as(u32, 8), handshakeShare(64));
+    try testing.expectEqual(@as(u32, 8), handshakeShare(1000));
+    // The cap is enforced even when the option asks for more (or 0).
+    for ([_]u32{ 2, 4, 64 }) |g| {
+        const l = try testListen();
+        const r = try Relay.start(testing.allocator, l.fd, .{ .target = .{ .host = .{ .host = "127.0.0.1", .port = 1 } }, .preauth_max = g, .preauth_per_relay = 100 });
+        defer r.stop();
+        try testing.expectEqual(handshakeShare(g), r.preCap());
+        try testing.expect(r.preCap() <= @max(1, g / 4));
+        r.opts.preauth_per_relay = 0;
+        try testing.expectEqual(handshakeShare(g), r.preCap());
+    }
 }
 
 test "relay: one forward's silent clients cannot take another forward's handshakes" {

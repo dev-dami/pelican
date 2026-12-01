@@ -2740,9 +2740,24 @@ pub const Modules = struct {
                 const image = self.imageFor(a, image_in);
                 if (image.len == 0) return error.NoImage;
                 var failed: []const u8 = "";
-                const l = images.openLayers(a, self.io, self.paths.data_dir, image, &failed) catch |e| {
+                // dx-net: the unix_sockets bind-source refusal comes first, so
+                // a rejected launch never opens or scans a custom image bind:
+                // the caller's binds here, the image's recorded host binds
+                // inside openLayersFor (right after its manifest is read).
+                if (spec.allow_unix) {
+                    if (net_mod.unixBindRefusal(a, x.binds, dir, net_mod.selfExeStat())) |why| {
+                        self.setLaunchDiag("instance {s}: {s}", .{ name, why });
+                        return error.UnixSocketInBind;
+                    }
+                }
+                const l = images.openLayersFor(a, self.io, self.paths.data_dir, image, &failed, spec.allow_unix) catch |e| {
                     self.say("images: {s}: {s} {s}", .{ image, @errorName(e), failed });
                     switch (e) {
+                        error.UnixHostBind => {
+                            const fake = [_]isolation.Bind{.{ .src = failed, .src_fd = -1, .dst = "x" }};
+                            self.setLaunchDiag("instance {s}: {s}", .{ name, net_mod.unixBindRefusal(a, &fake, dir, null) orelse "unix_sockets = true needs sealed images" });
+                            return error.UnixSocketInBind;
+                        },
                         error.BindSourceHasSocket => self.setLaunchDiag("image '{s}': bind source {s} now holds a socket, fifo or device node (mounts below it included); refusing to bind it", .{ image, failed }),
                         error.BindSourceTooBig => self.setLaunchDiag("image '{s}': bind source {s} is too large or deep to check for sockets (a mount such as proc below it?); refusing to bind it", .{ image, failed }),
                         error.BindSourceUnreadable => self.setLaunchDiag("image '{s}': bind source {s} cannot be read to check for sockets; refusing to bind it", .{ image, failed }),
@@ -2780,7 +2795,7 @@ pub const Modules = struct {
                 // writable by others) and the instance's own dirs; no
                 // live tree is scanned here.
                 if (spec.allow_unix) {
-                    if (net_mod.unixBindRefusal(a, all, dir)) |why| {
+                    if (net_mod.unixBindRefusal(a, all, dir, net_mod.selfExeStat())) |why| {
                         self.setLaunchDiag("instance {s}: {s}", .{ name, why });
                         return error.UnixSocketInBind;
                     }

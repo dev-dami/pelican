@@ -1028,7 +1028,7 @@ The daemon listens on `[instance.ports] bind` (token, default 127.0.0.1) or
 connection must send the 64-hex-character token and `\n` first, else it is
 answered `pelican: wrong token` and closed (within
 `[network] relay_handshake_timeout_ms`, default 3 s, from a separate pool of
-`max_relay_handshakes` unauthenticated connections, at most 8 of them per
+`max_relay_handshakes` unauthenticated connections, at most min(8, max(1, N/4)) of them per
 forward; past it:
 `pelican: too many unauthenticated connections; retry`). `private`: only
 connections whose loopback peer socket belongs to the instance owner's uid

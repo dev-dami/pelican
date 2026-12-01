@@ -220,12 +220,39 @@ pub fn unixRefusal(p: Policy, rung: ?platform.Rung) ?[]const u8 {
 /// publish, root/daemon-owned, not writable by others). Any other bind
 /// source (an operator host bind, agent binaries bound from the host)
 /// refuses the launch and names the path. No tree is walked here.
-pub fn unixBindRefusal(a: std.mem.Allocator, binds: []const isolation.Bind, own_dir: []const u8) ?[]const u8 {
+///
+/// One exemption: the daemon's own verified executable (`exe`, the stat of
+/// the /proc/self/exe pin), which every full-rung namespace anchor binds.
+/// It must be a regular file (a file cannot contain sockets) with the same
+/// dev/ino as `exe`, owned by root or the daemon's uid and not writable by
+/// group/other. Nothing else is exempt.
+pub fn unixBindRefusal(a: std.mem.Allocator, binds: []const isolation.Bind, own_dir: []const u8, exe: ?fsx.Stat) ?[]const u8 {
     for (binds) |b| {
         if (b.src.len > own_dir.len and std.mem.startsWith(u8, b.src, own_dir) and b.src[own_dir.len] == '/') continue;
+        if (isDaemonExeBind(b, exe)) continue;
         return std.fmt.allocPrint(a, "bind source {s} is a host path: unix_sockets = true needs sealed images (the instance binds only its own dirs and image layers recorded socket-free; no host binds, no host image that binds live host dirs)", .{b.src}) catch "unix_sockets = true needs sealed images: a host bind source";
     }
     return null;
+}
+
+fn isDaemonExeBind(b: isolation.Bind, exe: ?fsx.Stat) bool {
+    const e = exe orelse return false;
+    if (!b.file or b.writable or b.src_fd < 0) return false;
+    const st = fsx.fstat(b.src_fd) catch return false;
+    if (st.mode & std.os.linux.S.IFMT != std.os.linux.S.IFREG) return false;
+    if (st.ino != e.ino or st.dev_major != e.dev_major or st.dev_minor != e.dev_minor) return false;
+    if (st.uid != 0 and st.uid != std.os.linux.geteuid()) return false;
+    return st.mode & 0o022 == 0;
+}
+
+/// Stat of the daemon's own executable through a pinned /proc/self/exe fd;
+/// null when it cannot be read.
+pub fn selfExeStat() ?fsx.Stat {
+    const r = std.os.linux.open("/proc/self/exe", .{ .PATH = true, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    return fsx.fstat(fd) catch null;
 }
 
 /// The refusal for an image that is not sealed (images.OpenedLayers.unsealed).
@@ -394,6 +421,7 @@ fn relayOpts(m: *Modules, shaper: *relay.Shaper, target: relay.Target, owner: u3
         .owner_uid = owner,
         .owner_max = ops.max_relay_connections_per_owner,
         .preauth_max = ops.max_relay_handshakes,
+        .preauth_per_relay = relay.handshakeShare(ops.max_relay_handshakes),
         .header_timeout_ms = @intCast(@min(ops.relay_handshake_timeout_ms, 60_000)),
         .idle_timeout_ms = @intCast(@min(@as(u64, ops.relay_idle_timeout_s) * 1000, std.math.maxInt(i32))),
         .dial_rate = if (into) |r| &r.dials else null,
@@ -815,15 +843,76 @@ test "unixBindRefusal: only the instance's own dirs; any host bind refuses, noth
         .{ .src = own ++ "/agent", .src_fd = -1, .dst = "home/agent", .writable = true },
         .{ .src = own ++ "/hosts", .src_fd = -1, .dst = "etc/hosts", .file = true },
     };
-    try testing.expect(unixBindRefusal(a, &mine, own) == null);
+    try testing.expect(unixBindRefusal(a, &mine, own, null) == null);
     // A host tool dir (even read-only, even empty today) refuses by path.
     const with_host = [_]isolation.Bind{ mine[0], .{ .src = "/opt/tools", .src_fd = -1, .dst = "opt/tools" } };
-    const why = unixBindRefusal(a, &with_host, own) orelse return error.TestUnexpectedResult;
+    const why = unixBindRefusal(a, &with_host, own, null) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.indexOf(u8, why, "/opt/tools") != null);
     try testing.expect(std.mem.indexOf(u8, why, "sealed images") != null);
     // A sibling dir sharing the prefix is not "own".
     const sib = [_]isolation.Bind{.{ .src = own ++ "x/agent", .src_fd = -1, .dst = "home/agent" }};
-    try testing.expect(unixBindRefusal(a, &sib, own) != null);
+    try testing.expect(unixBindRefusal(a, &sib, own, null) != null);
+}
+
+test "unixBindRefusal: exempts exactly the daemon's own executable file (dx-net-r3)" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const own = "/var/lib/pelican/instances/u1";
+    const efd: i32 = blk: {
+        const r = linux.open("/proc/self/exe", .{ .PATH = true, .CLOEXEC = true }, 0);
+        if (linux.errno(r) != .SUCCESS) return error.SkipZigTest;
+        break :blk @intCast(r);
+    };
+    defer fsx.closeFd(efd);
+    const exe = selfExeStat() orelse return error.SkipZigTest;
+    const euid = linux.geteuid();
+    const exe_ok = (exe.uid == 0 or exe.uid == euid) and exe.mode & 0o022 == 0;
+    const mk = struct {
+        fn b(fd: i32, file: bool, w: bool) isolation.Bind {
+            return .{ .src = "/usr/local/bin/pelican", .src_fd = fd, .dst = "pelican-anchor", .file = file, .writable = w };
+        }
+    }.b;
+    // The verified executable binds (when this test binary itself is trusted).
+    try testing.expectEqual(exe_ok, unixBindRefusal(a, &.{mk(efd, true, false)}, own, exe) == null);
+    // No pin of the daemon exe known: refused.
+    try testing.expect(unixBindRefusal(a, &.{mk(efd, true, false)}, own, null) != null);
+    // Not flagged as a file, or writable: refused.
+    try testing.expect(unixBindRefusal(a, &.{mk(efd, false, false)}, own, exe) != null);
+    try testing.expect(unixBindRefusal(a, &.{mk(efd, true, true)}, own, exe) != null);
+    // A different file (same flags) or a directory: refused.
+    const ofd: i32 = blk: {
+        const r = linux.open("/bin/sh", .{ .PATH = true, .CLOEXEC = true }, 0);
+        if (linux.errno(r) != .SUCCESS) return error.SkipZigTest;
+        break :blk @intCast(r);
+    };
+    defer fsx.closeFd(ofd);
+    try testing.expect(unixBindRefusal(a, &.{mk(ofd, true, false)}, own, exe) != null);
+    const dfd: i32 = blk: {
+        const r = linux.open("/usr", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(r) != .SUCCESS) return error.SkipZigTest;
+        break :blk @intCast(r);
+    };
+    defer fsx.closeFd(dfd);
+    const dst = fsx.fstat(dfd) catch return error.SkipZigTest;
+    try testing.expect(unixBindRefusal(a, &.{mk(dfd, true, false)}, own, dst) != null);
+    // A world-writable stand-in for the exe: refused.
+    var pb: [64]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&pb, "/tmp/pelican-dxr3-{d}", .{linux.getpid()}) catch unreachable;
+    const cfd_r = linux.open(path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(cfd_r) == .SUCCESS) {
+        const cfd: i32 = @intCast(cfd_r);
+        defer {
+            fsx.closeFd(cfd);
+            _ = linux.unlink(path.ptr);
+        }
+        _ = linux.fchmod(cfd, 0o666);
+        const cst = fsx.fstat(cfd) catch return error.SkipZigTest;
+        try testing.expect(unixBindRefusal(a, &.{mk(cfd, true, false)}, own, cst) != null);
+        _ = linux.fchmod(cfd, 0o755);
+        const cst2 = fsx.fstat(cfd) catch return error.SkipZigTest;
+        try testing.expect(unixBindRefusal(a, &.{mk(cfd, true, false)}, own, cst2) == null);
+    }
 }
 
 test "resolveSpawn: explicit default is recorded as default; owners checked on the network resolved" {

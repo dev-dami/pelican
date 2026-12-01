@@ -144,7 +144,7 @@ owners = [0]
 network = "mine"
 
 [network]
-max_relay_handshakes = 2
+max_relay_handshakes = 8
 EOF
 (umask 0027; exec "$PELICAN" daemon --foreground --cgroup-root "$cg") >>"$logf" 2>&1 </dev/null &
 daemon_pid=$!
@@ -295,6 +295,16 @@ out="$(P proc start a1 hold2 -- sleep 3 2>&1)" || { notok "proc start a1 hold2: 
 r="$(P exec a1 -- python3 -c "$pyc" 127.78.0.1 5432 2>&1)"
 [[ "$r" == PGOK ]] && ok "anchor 2: the forward works in the new anchor's netns" || { notok "anchor 2 forward: $r"; diag "$(grep 'a1' "$logf" | tail -n 6)"; }
 [[ "$(grep -c 'instance a1: namespace anchor started' "$logf")" -ge 2 ]] && ok "a second anchor was started" || notok "anchor count: $(grep -c 'instance a1: namespace anchor started' "$logf")"
+
+# 6c. a sealed-image instance with unix_sockets = true starts a namespace
+# anchor: the only host bind it adds is the daemon's own executable (one
+# regular file), exempt from the bind-source refusal; the unix probe works.
+out="$(P spawn s1 --image minimal --network unix 2>&1)" && ok "spawn s1 (no program; network unix, sealed image minimal)" || { notok "spawn s1: $out"; diag "$(tail -n 5 "$logf")"; }
+sws="$PELICAN_DATA_DIR/instances/s1/workspace"
+cp "$work/uprobe" "$sws/uprobe.tmp" 2>/dev/null && chmod 755 "$sws/uprobe.tmp" && mv "$sws/uprobe.tmp" "$sws/uprobe"
+out="$(P proc start s1 sh1 -- /bin/sh -c 'sleep 8' 2>&1)" && ok "proc start on a sealed unix_sockets instance (anchor binds the daemon exe)" || { notok "proc start s1: $out"; diag "$(tail -n 8 "$logf")"; }
+r="$(P exec s1 -- /workspace/uprobe 2>&1)"
+[[ "$r" == UNIXOK ]] && ok "unix_sockets still works in the anchored instance s1" || notok "unix in s1: $r"
 
 # 7. deny mode: no egress at all
 r="$(P exec c1 -- python3 -c "$pyc" 127.0.0.2 5432 2>&1) $(P exec c1 -- python3 -c "$pyc" 127.0.0.1 3128 2>&1) $(P exec c1 -- /bin/sh -c 'echo ${HTTPS_PROXY:-none}' 2>&1)"
