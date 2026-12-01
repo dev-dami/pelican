@@ -781,6 +781,9 @@ pub const Turn = struct {
     /// The turn's credential gateway (a2-creds); stopped at the end, its
     /// usage added to agent.json.
     gw: ?*gateway.Gateway = null,
+    /// The turn-time settings it started with (reload.turnHashes): a
+    /// reload changing one lists this turn as drifted until it ends.
+    cfg_h: @import("reload.zig").TurnHashes = @splat(0),
 
     const vtable: be.TurnSink.VTable = .{ .stdout = onStdout, .stderr = onStderr, .finish = onFinish };
 
@@ -799,6 +802,7 @@ pub const Turn = struct {
             .started_ms = loop_mod.wallMs(),
             .created_ms = created_ms,
             .proxy = proxy,
+            .cfg_h = @import("reload.zig").turnHashes(&m.cfg),
         };
         errdefer t.arena.deinit();
         t.pidfd = modules.dupFd(pidfd);

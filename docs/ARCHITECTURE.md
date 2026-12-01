@@ -81,10 +81,19 @@ project id per instance with PROJINHERIT, quotactl block + inode limits,
 usage read back from the kernel); **soft** = an incremental scan (one
 instance at a time, an entry budget per tick, openat per level, st_blocks,
 hard links once, no symlink follow, plus unlinked-but-open files from
-/proc/<pid>/fd), failing closed when it cannot finish. Over a limit the
+/proc/<pid>/fd), failing closed when it cannot finish; between scans a
+write watch (the server's fast_tick: cgroup io.stat wbytes + memory.stat
+file_dirty, 50 ms while writing) rescans an instance at once when it has
+written a quarter of its headroom, and an instance in an agent turn counts
+as running. Both mechanisms cover every instance-writable tree
+(storage.trees: upper, work, workspace, the agent home, light tmp); hard
+mode tags missing trees at admission and re-tags existing ones at each
+daemon start. Over a limit the
 instance is frozen (cgroup.freeze, ownership recorded so only storage thaws
 it, across daemon restarts) or, with no cgroup, evicted, and exec / resume /
-launches / action execs / growing writes are refused until a scan finds it
+launches / action execs / growing writes are refused (a running exec is
+killed and answered "instance frozen: storage limit exceeded" via the
+backend's exec_stop) until a scan finds it
 under (`instance.storage_exceeded` / `instance.storage_ok`); RLIMIT_FSIZE
 = storage_max is a per-file backstop (root: soft = hard). `host.storage`
 admits spawn/resume against the measured total (reserve = current usage,

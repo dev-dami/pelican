@@ -114,6 +114,11 @@ main PID, no restart) for a few seconds, or gives up after 15 seconds and
 exits non-zero. `--start` also exits non-zero when it cannot start anything
 (no systemd, no user bus, or `--no-systemd`), except for a staged
 `--prefix` install, where it is ignored.
+Once the unit is settled, `--start` also asks the daemon itself
+(`pelican status` on the run dir's socket): no answer within 15 seconds,
+or a degraded uid range (every full-rung launch would be refused), exits
+non-zero with the reason instead of printing "done"; other degraded notes
+are printed as warnings.
 
 **Trusted paths.** A shell script cannot work relative to an open directory,
 so the installer only writes where nobody else can swap paths under it (the
@@ -197,6 +202,7 @@ into each instance (no copy). Install the CLIs on the host, then:
 claude = ""        # "" = found in the daemon's PATH; symlinks are resolved
 codex = ""         # the native binary; an npm wrapper (codex.js) is resolved
 turn_timeout = "10m"
+# max_tokens_per_day = 0    # per instance, input + output tokens per UTC day (0 = no budget)
 
 [agents.creds]
 claude_api_key_file = "/etc/pelican/claude.key"
@@ -209,8 +215,6 @@ anthropic_upstream = ""     # "" = claude_base_url, else https://api.anthropic.c
 openai_upstream = ""        # "" = codex_base_url, else https://api.openai.com/v1
 # allow_http_loopback = false   # tests only: http:// to a loopback mock
 # extra_paths = ["POST /anthropic/v1/messages/batches"]   # more calls to forward
-
-# max_tokens_per_day = 0    # [agents]: per instance, input + output tokens per UTC day
 ```
 
 **Credential gateway.** The keys never enter an instance. For each turn the
@@ -328,7 +332,8 @@ file the daemon reads and exits 1.
 | `host.memory`, `runtime.max_active_instances`, `[scheduler]` | the governor uses them from its next plan (a parent shrink waits until usage fits) |
 | `instance.pids_max`, `instance.swap_max` | written at once to every running instance, and used for new ones |
 | `instance.storage_max`, `instance.inodes_max`, `host.storage` | at once for every instance: project quota limits rewritten (a refused one fails the reload, exit code not_applied), RLIMIT_FSIZE of running processes updated, every instance re-judged on its next scan (see Storage quotas) |
-| `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value |
+| `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count |
+| `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` egress_allow/egress_max_connections | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
 | `[actions]`, `[hibernation]` | at once |
 | `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
 
@@ -521,8 +526,10 @@ batch) is dropped by itself and never gets here.
 ## Storage quotas
 
 `instance.storage_max` (bytes) and `instance.inodes_max` (files, dirs and
-links; default 1,000,000) cap what one instance can write: its `workspace/`
-and its rootfs `upper/` under `<data dir>/instances/<id>/`. `host.storage`
+links; default 1,000,000) cap what one instance can write: every tree under
+`<data dir>/instances/<id>/` it or its agent turns can write: `workspace/`,
+the rootfs `upper/` and its overlay `work/`, the agent home `agent/` (a
+turn's `$HOME`) and the light rung's `tmp/`. `host.storage`
 caps the total. At startup the daemon probes the data filesystem and picks
 the strongest mechanism it has; `pelican status` says which:
 
@@ -539,7 +546,19 @@ the strongest mechanism it has; `pelican status` says which:
   hard link once, never follows a symlink, skips other mounts, and adds
   files the instance's processes still hold open after deleting them. A
   running instance is rescanned every 2 s, others every 30 s; `pelican
-  write` counts its bytes at once and asks for a rescan. A scan that
+  write` counts its bytes at once and asks for a rescan. Between scans a
+  write watch reads each running instance's cgroup write counter
+  (`io.stat` wbytes + `memory.stat` file_dirty) every 50 ms while it
+  writes (500 ms while quiet); once it has written a quarter of what is
+  left under its limit (at least 1 MiB), it is rescanned and, if over,
+  frozen at once. The residual overshoot is about what the instance can
+  write in one watch interval plus one scan of its tree (50 ms + scan
+  time at its write rate; [observed] six parallel `dd` writers against
+  64MiB on this host: see `tests/e2e/t_jf2quota_home.sh`); no single file
+  passes the limit (RLIMIT_FSIZE). Without an instance cgroup (rootless
+  without delegation) there is no write counter and only the 2 s rescans
+  apply; `fallocate` reserves blocks without dirtying pages, so it is seen
+  only by the next rescan. A scan that
   cannot finish counts against the instance: a tree deeper than the cap at
   once, any other error after 3 failures in a row (`status` and the event
   give the reason).
@@ -549,7 +568,10 @@ or, with no instance cgroup to freeze (rootless without a delegated
 cgroup), it is evicted (processes killed, files kept).
 `instance.storage_exceeded` is published, and `exec`, `resume`, queued
 launches, action execs and growing `write`s are refused with a message
-saying how to recover. RLIMIT_FSIZE (= storage_max) stops any single file
+saying how to recover. An `exec` still running when the instance is frozen
+does not hang with it: it is killed and the client gets `exec stopped:
+instance frozen: storage limit exceeded (...)` (non-zero exit); a running
+agent turn is stopped. RLIMIT_FSIZE (= storage_max) stops any single file
 from growing past the limit between scans; on a root daemon soft = hard, so
 the instance cannot raise it.
 
@@ -652,6 +674,10 @@ comments and the header's comment are kept), no dotted or quoted `security`
 or `uid_range` keys, no multi-line strings, no CRLF. The edited file must pass
 the binary's own config check before it replaces the old one. Otherwise the
 config is left as it is and the installer prints the line to add.
+A line the installer adds to a config it did not install is recorded
+(`config_range_added` in the install record), and `--uninstall --purge`
+takes exactly that line back out (with the `[security]` header it added
+with it), leaving the admin's file as it was.
 
 Residual risk: accounts that NSS (LDAP, SSSD, ...) serves but does not
 enumerate are invisible to `getent passwd`, so the installer cannot rule out
@@ -671,6 +697,10 @@ and watches, nested user namespaces) are its own budget, never host
 root's. Each instance may nest at most 64 user namespaces. Without a
 range every instance shares `security.sandbox_user` and the daemon warns
 at startup: a process running as that user could enter every instance.
+An instance spawned before the range existed (v0.1: the shared sandbox
+uid) keeps that uid, since its files are owned by it; `pelican status
+<name>` and `pelican doctor` say "legacy shared uid: respawn to move to the
+uid pool" for it. Destroy and spawn it again to give it its own uid.
 When every slot is held, a spawn fails with `no free instance uid in range
 <start>:<count> (<n> instances hold them); widen security.uid_range`.
 Changing `security.uid_range` (or the subuid entry) needs a daemon restart.

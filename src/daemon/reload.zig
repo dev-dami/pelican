@@ -73,6 +73,29 @@ pub const launch_keys = [_][]const u8{
     // storage module (storage.zig) applies them to every instance on reload.
 };
 
+/// Settings an agent turn takes when it starts (its credential gateway and
+/// egress proxy are built from them): a running turn keeps the old value.
+pub const turn_keys = [_][]const u8{
+    "agents.max_tokens_per_day",
+    "agents.gateway.extra_paths",
+    "agents.gateway.anthropic_upstream",
+    "agents.gateway.openai_upstream",
+    "agents.gateway.allow_http_loopback",
+    "agents.claude_base_url",
+    "agents.codex_base_url",
+    "security.egress_allow",
+    "security.egress_max_connections",
+};
+
+pub const TurnHashes = [turn_keys.len]u64;
+
+/// The turn-time values of `c`, recorded with each turn when it starts.
+pub fn turnHashes(c: *const config.Config) TurnHashes {
+    var h: TurnHashes = undefined;
+    inline for (turn_keys, 0..) |k, i| h[i] = keyHash(c, k);
+    return h;
+}
+
 /// Hashes of the launch-time values (index = `launch_keys`).
 pub const LaunchHashes = [launch_keys.len]u64;
 
@@ -146,7 +169,7 @@ pub fn restartItems(arena: std.mem.Allocator, boot: Boot, old: *const config.Con
 pub const tracked_keys = [_][]const u8{
     "host.cpu", "host.pids_max", "host.swap", "host.memory",
     "instance.pids_max", "instance.swap_max",
-} ++ launch_keys ++ restart_keys;
+} ++ launch_keys ++ restart_keys ++ turn_keys;
 
 /// Did `key` change between the configs? Unknown keys count as changed.
 pub fn keyChanged(old: *const config.Config, new: *const config.Config, key: []const u8) bool {

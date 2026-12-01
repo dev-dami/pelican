@@ -3112,6 +3112,19 @@ pub const Modules = struct {
                 if (n > 5) ", ..." else "",
             }) });
         }
+        // Turn-time settings: a running turn's gateway and egress proxy keep
+        // what they started with until the turn ends.
+        const turn_h = reload_mod.turnHashes(&c);
+        inline for (reload_mod.turn_keys, 0..) |k, i| {
+            var names: std.ArrayList(u8) = .empty;
+            var n: u32 = 0;
+            var ti = self.turns.map.iterator();
+            while (ti.next()) |e| if (e.value_ptr.*.cfg_h[i] != turn_h[i]) {
+                if (n < 5) try names.print(a, "{s}{s}", .{ if (n > 0) ", " else "", e.key_ptr.* });
+                n += 1;
+            };
+            if (n > 0) try out.append(a, .{ .key = k, .kind = .pending, .reason = try std.fmt.allocPrint(a, "applies to agent turns started after the change; {d} running turn(s) keep the old value until they end: {s}{s}", .{ n, names.items, if (n > 5) ", ..." else "" }) });
+        }
         return out.items;
     }
 
@@ -3389,8 +3402,9 @@ pub const Modules = struct {
     fn storageTick(self: *Modules, a: std.mem.Allocator) void {
         const ids = self.st.reg.list(a) catch return;
         const live = a.alloc(bool, ids.len) catch return;
-        // Stopped ones too: they are rescanned often so they come back soon.
-        for (ids, live) |id, *l| l.* = self.running(id) or self.stor.blocks(id) != null;
+        // A live agent turn counts as running (agent instances have no main
+        // program). Stopped ones too: rescanned often so they come back soon.
+        for (ids, live) |id, *l| l.* = self.running(id) or self.turns.map.contains(id) or self.stor.blocks(id) != null;
         const now = loop_mod.wallMs();
         const picks = self.stor.pick(a, ids, live, now) catch return;
         for (picks) |id| {
@@ -3527,7 +3541,7 @@ pub const Modules = struct {
     fn execStopVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) ?[]const u8 {
         const self = me(p);
         const i = self.stor.get(name) orelse return null;
-        if (!storage.stops(i) or !i.applied) return null;
+        if (!storage.stops(i) or !(i.applied or i.frozen)) return null;
         const what = if (i.evicted) "instance evicted" else if (i.frozen) "instance frozen" else "instance stopped";
         if (!i.exceeded and i.host_over)
             return std.fmt.allocPrint(a, "exec stopped: {s}: host.storage exceeded (instances use {f} of {f}); see `pelican status {s}`", .{ what, storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage }, name }) catch "exec stopped: host.storage exceeded";
@@ -3640,25 +3654,34 @@ pub const Modules = struct {
     fn storageApply(self: *Modules, a: std.mem.Allocator, name: []const u8) void {
         const i = self.stor.get(name) orelse return;
         if (storage.stops(i)) {
-            // A turn is not frozen until its deadline: it is stopped.
-            if (!turn_mod.stopFor(self, name)) self.say("storage: {s}: the running agent turn could not be stopped yet; retried next tick", .{name});
+            // A turn is not frozen until its deadline: it is stopped, and
+            // the instance's gateway token is revoked (registry included:
+            // the next turn after recovery gets a fresh one). Until the
+            // turn's tree is gone the stop is not applied, so it is retried
+            // every tick even once the cgroup is frozen.
+            const has_turn = self.turns.map.contains(name);
+            const turn_gone = turn_mod.stopFor(self, name);
+            if (!turn_gone) self.say("storage: {s}: the running agent turn could not be stopped yet; retried next tick", .{name});
+            turn_mod.revokeToken(self, name);
             if (self.groupFor(name)) |g| {
-                var b: [8]u8 = undefined;
-                const cur = cgroup.fs.read(g.fd, "cgroup.freeze", &b) catch "0";
-                if (std.mem.startsWith(u8, cur, "1")) {
-                    // Frozen by someone else: refused, but not ours to thaw.
-                    i.applied = true;
-                    return;
+                if (!i.frozen) {
+                    var b: [8]u8 = undefined;
+                    const cur = cgroup.fs.read(g.fd, "cgroup.freeze", &b) catch "0";
+                    if (std.mem.startsWith(u8, cur, "1")) {
+                        // Frozen by someone else: refused, but not ours to thaw.
+                        i.applied = turn_gone;
+                        return;
+                    }
+                    cgroup.freeze(g.*, 500) catch |e| {
+                        self.say("storage: {s}: freeze failed: {s}; refused, retried next tick", .{ name, @errorName(e) });
+                        return;
+                    };
+                    i.frozen = true;
+                    self.storageMarker(name, true);
+                    self.say("storage: {s}: frozen", .{name});
                 }
-                cgroup.freeze(g.*, 500) catch |e| {
-                    self.say("storage: {s}: freeze failed: {s}; refused, retried next tick", .{ name, @errorName(e) });
-                    return;
-                };
-                i.frozen = true;
-                i.applied = true;
-                self.storageMarker(name, true);
-                self.say("storage: {s}: frozen", .{name});
-            } else if (self.procs.contains(name) or self.adopted.contains(name)) {
+                i.applied = turn_gone;
+            } else if (self.procs.contains(name) or self.adopted.contains(name) or (has_turn and !turn_gone)) {
                 // Nothing to freeze: evict (processes killed, files kept).
                 const o = self.hibernate(a, name);
                 switch (o) {
