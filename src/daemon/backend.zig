@@ -339,6 +339,15 @@ pub const Event = struct {
     durable: bool = false,
 };
 
+/// An instance's last turn result kept across restarts
+/// (Backend.last_results): the `<inst>.agent.result` payload fields.
+pub const SavedResult = struct {
+    name: []const u8,
+    payload: std.json.Value,
+    /// Wall ms it was recorded.
+    ended_ms: i64,
+};
+
 /// See `Backend.VTable.flush`.
 pub const FlushState = struct {
     /// Every event with seq <= this is durable.
@@ -410,6 +419,9 @@ pub const Backend = struct {
         /// Journal an event the server sends now (Event.durable) and fire
         /// its actions; its seq, 0 = not recorded.
         journal_event: ?*const fn (ptr: *anyopaque, topic: []const u8, source: []const u8, payload: ?std.json.Value, owner: ?u32) u64 = null,
+        /// Each agent instance's last turn result saved by an earlier run
+        /// (asked once at server start). Optional: null = none kept.
+        last_results: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const SavedResult = null,
     };
 
     pub fn hasSeqAllocator(b: Backend) bool {

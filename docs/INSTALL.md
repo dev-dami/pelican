@@ -260,10 +260,31 @@ used as the upstream when the `[agents.gateway]` key is empty. Usage
 (requests, input/output tokens read from the responses, best effort) is kept
 per instance in its `agent.json` and shown by `pelican status <inst>`. With
 `max_tokens_per_day` each request reserves an estimate before it goes
-upstream (its body size / 4 plus its `max_tokens` / `max_output_tokens`, else
-4096) and is refused with 429 (`x-should-retry: false`) when that would pass
-the day's budget; it is then charged what the response reports, or the
-reservation when it was cut off or reported no usage. The day is UTC and is
+upstream (its body size / 4 plus its top-level `max_tokens` /
+`max_output_tokens`, else 4096 for Anthropic and 128000, the provider's
+default, for OpenAI), capped at what is left of the day's budget, so one
+large request (claude asks for tens of thousands of output tokens) never
+needs the whole budget free. All in-flight reservations together never pass
+what is left. When the cap leaves less output than the request asks for,
+the forwarded body's `max_tokens` (Anthropic) / `max_output_tokens`
+(OpenAI) is rewritten down to the reservation minus the input estimate (in
+place, padded with spaces, nothing else in the body changes); an OpenAI
+request without `max_output_tokens` gets it added as the last member, so
+under a budget OpenAI bodies go upstream chunked. The upstream therefore
+cannot spend past the day's budget by more than the input estimate's error
+(body bytes / 4 against the real tokenizer; for a chunked request body, the
+bytes seen when the cap was decided). What a request costs above its
+reservation is recorded and the gateway refuses until the day's spend is
+under the budget again (the next UTC day). A request whose input estimate
+alone uses up what is left is refused. It is refused with 429 (`x-should-retry: false`) when less
+than 1024 tokens (or a tenth of the budget, if smaller) are left. It is then
+charged what the response reports, or the reservation when a complete 2xx
+reported no usage. A request cut off mid-response (turn killed, revoked)
+is charged the usage the upstream reported (input from the stream's
+start, output at least the bytes relayed / 4), else its input estimate
+plus the bytes relayed / 4, never more than the reservation. Usage is
+saved to `agent.json` every 5 s during a turn, including a long stream's
+input tokens before it ends, so a daemon killed mid-turn keeps it. The day is UTC and is
 checked per request. Revoking a token (hibernate, destroy, a storage stop)
 closes the gateway's listener and cuts its open requests at once. With
 `network = "host"` (and on `limits_only`) the gateway port is on the host's

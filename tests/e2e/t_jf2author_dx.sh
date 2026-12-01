@@ -221,7 +221,7 @@ check "await --until result printed the agent's text" test -s "$work/aw.out"
 out="$(P await --until result c1 2>&1)"; rc=$?
 check "await --until result after the turn ended: the kept last result, exit 0" has_all "rc=$rc $out" '^rc=0 ' '\[result\] ok=true \(the turn on .c1. ended [0-9]+ s before this await began\)' || diag "$out"
 out="$(P await --until result c3 2>&1)"; rc=$?
-check "await --until result, no turn ever ran: last result unknown, exit 3" has_all "rc=$rc $out" '^rc=3 ' 'last result is unknown' || diag "rc=$rc $out"
+check "await --until result, no turn ever ran: last result unknown, exit 3" has_all "rc=$rc $out" '^rc=3 ' 'has no recorded turn result' || diag "rc=$rc $out"
 out="$(P list --json 2>&1)"
 check "list --json: last_result on the agent row" grep -q '"last_result":{"ok":true' <<<"$out" || diag "${out:0:600}"
 P turn c1 "detached2-$$" --detach >/dev/null 2>&1
@@ -237,6 +237,10 @@ out="$(P list 2>&1)"
 check "list: AGENT column, idle agents" has_all "$out" 'AGENT' 'c1 +idle +claude' 'x1 +idle +codex' || diag "$out"
 out="$(P status c1 2>&1)"
 check "status: agent instance (per-turn), no 'no program'" has_all "$out" 'state: +idle' 'agent instance \(per-turn\)' || diag "$out"
+check "status: shows the last turn (jf2-chaos2)" grep -q '^last turn: ok' <<<"$out" || diag "$out"
+out="$(P status c1 --json 2>&1)"
+check "status --json says idle like the text, daemon state kept apart (jf2-chaos2)" has_all "$out" '"state":"idle"' '"instance_state":"' || diag "${out:0:400}"
+
 out="$(P turn nosuch "x" 2>&1)"
 check "a missing instance is named" grep -q "no instance named 'nosuch'" <<<"$out" || diag "$out"
 out="$(P status 2>&1)"

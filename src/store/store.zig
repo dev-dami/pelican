@@ -499,6 +499,15 @@ pub const Store = struct {
     /// `.new-<id>` and renamed into place, so a crash never leaves a
     /// half-made `instances/<id>`.
     pub fn create(self: *Store, m_in: Metadata) !*Metadata {
+        return self.createWith(m_in, &.{});
+    }
+
+    /// A file written into a new instance dir before it appears.
+    pub const NewFile = struct { name: []const u8, data: []const u8 };
+
+    /// `create`, with `files` written (mode 0600) inside the instance dir
+    /// before its atomic rename: the instance never exists without them.
+    pub fn createWith(self: *Store, m_in: Metadata, files: []const NewFile) !*Metadata {
         const io = self.io;
         const id = m_in.idSlice();
         try instance.validateId(id);
@@ -535,6 +544,12 @@ pub const Store = struct {
                 const f = try d.createFile(io, "meta.json", .{});
                 defer f.close(io);
                 try f.writeStreamingAll(io, enc);
+                if (durable) try f.sync(io);
+            }
+            for (files) |nf| {
+                const f = try d.createFile(io, nf.name, .{ .permissions = .fromMode(0o600) });
+                defer f.close(io);
+                try f.writeStreamingAll(io, nf.data);
                 if (durable) try f.sync(io);
             }
             // The instance dir holds the subdir entries and meta.json.

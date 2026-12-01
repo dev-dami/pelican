@@ -609,6 +609,7 @@ pub const Tree = struct {
         var adopted: std.ArrayList(Group) = .empty;
         errdefer for (adopted.items) |*g| g.close();
         var killed: std.ArrayList([]const u8) = .empty;
+        var emptied: std.ArrayList([]const u8) = .empty;
         var failed: std.ArrayList(Recovery.Failure) = .empty;
         var foreign: std.ArrayList([]const u8) = .empty;
         const names = try subdirNames(arena, t.base.fd);
@@ -645,6 +646,8 @@ pub const Tree = struct {
                 try adopted.append(arena, g);
                 continue;
             }
+            // Nothing ran there: a removal, not a kill (logged apart).
+            const populated = isPopulated(g) catch true;
             removeWait(g, timeout_ms) catch |e| {
                 g.close();
                 try failed.append(arena, .{ .leaf = leaf, .err = e });
@@ -652,11 +655,12 @@ pub const Tree = struct {
             };
             g.close();
             dropRecord(t.base.fd, t.mode, id, id_fd.ino);
-            try killed.append(arena, leaf);
+            try (if (populated) &killed else &emptied).append(arena, leaf);
         }
         rec.stale_records = try t.dropStaleRecords(arena);
         rec.adopted = adopted.items;
         rec.killed = killed.items;
+        rec.emptied = emptied.items;
         rec.failed = failed.items;
         rec.foreign = foreign.items;
         return rec;
@@ -710,8 +714,10 @@ pub const Recovery = struct {
     pub const Failure = struct { leaf: []const u8, err: Error };
     /// Re-adopted, owned handles (close them).
     adopted: []Group = &.{},
-    /// Leaves killed and removed.
+    /// Leaves that had processes: killed and removed.
     killed: []const []const u8 = &.{},
+    /// Leaves that were empty (no process): removed, nothing killed.
+    emptied: []const []const u8 = &.{},
     /// Provably ours, not kept, but removal failed (left in place).
     failed: []const Failure = &.{},
     /// Not provably ours: left untouched.

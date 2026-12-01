@@ -754,10 +754,14 @@ turn timeout.
   a key). Budget: per request, under one lock, the UTC day is checked (a
   new day restarts the count), an estimate is reserved before the request
   completes upstream (body / 4 plus `max_tokens` / `max_output_tokens`
-  read from the body, else 4096; 429 if day base + charged + reserved +
-  estimate passes `max_tokens_per_day`), and settled when the request
-  ends: the measured usage, or the reservation if it was cut off or a 2xx
-  reported none; nothing if it never went upstream. `revoke` marks the
+  read from the body, else 4096, capped at what is left of the day; 429
+  when less than `budget_floor` (1024, or a tenth of the budget) is left), and
+  settled when the request ends: the measured usage, or the reservation
+  if a complete 2xx reported none; cut off: the reported usage (output at
+  least relayed bytes / 4), else the input estimate + relayed bytes / 4,
+  at most the reservation; nothing if it never went upstream. Usage is
+  added to the counters as the stream reports it (`BodyOut.publish`), so
+  the 5 s save during a turn sees it before the request ends. `revoke` marks the
   gateway revoked, shuts its listener down, signals the stop eventfd that
   every wait of every connection polls, and shuts down every live
   upstream socket; `stopFor` revokes the running turn's gateway, so it
@@ -790,6 +794,22 @@ turn timeout.
   (`cgroup.kill`), the emptied group stays tracked, the instance keeps its
   state (turn-ready, no resume) and the turn is published as failed
   (`<i>.agent.result {"ok":false,"error":"daemon restarted"}`, journaled).
+  Every journaled `agent.result` is also saved as `instances/<n>/last_result`
+  (tmp + rename), loaded into the server's last results at start
+  (`Backend.last_results`). A spawn creates the instance dir with
+  `agent.json` (for `--agent`) and a `spawn.incomplete` marker inside it
+  before the store's atomic rename; the marker goes (unlink + instance dir
+  fsync) before the spawn answers success. A restart removes any instance
+  still marked (the daemon died mid-spawn; its client never got an
+  answer), unless its program was re-adopted (then only the marker goes,
+  durably; if that fails it is logged and the instance stays adopted). A
+  rollback that fails (cgroup or dir not removable) marks the instance
+  broken: every request on it but `destroy` is refused with a message
+  saying so. `last_result` is written (fsynced) before `turn.running`
+  records the seq. Test hook (compiled in only with `-Dtest-hooks`, the
+  Debug default): `PELICAN_TEST_CRASH_AT=spawn` SIGKILLs the daemon right
+  after the create. Empty instance cgroups found at start are
+  removed and logged as one count, not as killed leftovers.
   `instances/<n>/turn.running` is written before the CLI can run; the
   turn's one `<i>.agent.result` is journaled when sent
   (`Backend.journal_event`), the marker then says `result <seq>` and goes
