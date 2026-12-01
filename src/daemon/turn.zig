@@ -1152,7 +1152,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // dx-secrets: the configured providers and git / header secrets granted
     // to this instance join the gateway; a custom adapter's provider gets
     // the placeholder token and its /p/<provider> URL (never the key).
-    const who: egress.secrets.Who = .{ .owner = m.owners.get(name), .instance = name, .agent = ad.name };
+    // Grants match daemon records only: the spawner uid, the project and
+    // unique id in the launch record (never the instance's name).
+    const idn = m.idents.get(name);
+    const who: egress.secrets.Who = .{ .owner = m.owners.get(name), .instance = name, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = ad.name };
     const led = egress.secrets.ledger(m.gpa);
     var sx = egress.secrets.forTurn(a, &m.cfg, led, who) catch return be.fail(H, protocol.code.internal, "out of memory");
     defer sx.wipe();

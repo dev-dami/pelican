@@ -2979,7 +2979,7 @@ pub const Gateway = struct {
     }
 };
 
-fn fillEntropy(buf: []u8) void {
+pub fn fillEntropy(buf: []u8) void {
     var off: usize = 0;
     while (off < buf.len) {
         const rc = linux.getrandom(buf[off..].ptr, buf.len - off, 0);

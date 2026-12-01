@@ -492,6 +492,9 @@ pub const ProviderCfg = struct {
     project_requests_per_day: u64 = 0,
     instance_tokens_per_day: u64 = 0,
     instance_requests_per_day: u64 = 0,
+    /// https upstreams: allow one that resolves to a loopback, private or
+    /// link-local address (operator config; refused by default).
+    allow_private: bool = false,
 };
 
 /// One `[secrets.<name>]` table (card dx-secrets): a value the daemon reads

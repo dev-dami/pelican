@@ -106,6 +106,9 @@ pub const InstanceRow = struct {
     checkpoint_bytes: u64 = 0,
     /// dx-profiles: the profile it was spawned with ("" = none).
     profile: []const u8 = "",
+    /// dx-secrets: its unique id (instance: grants) and recorded project.
+    iid: []const u8 = "",
+    project: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -124,6 +127,9 @@ pub const SpawnSpec = struct {
     agent: ?AgentSpec = null,
     /// dx-profiles: `[profiles.<name>]` to resolve; null = instance.profile.
     profile: ?[]const u8 = null,
+    /// dx-secrets: `[projects.<name>]` to join (only a listed owner may);
+    /// recorded in the launch record, matched by `project:` grants.
+    project: ?[]const u8 = null,
 };
 
 /// What `spawn --agent` records for an instance (card a2-turn).

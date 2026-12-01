@@ -10,41 +10,57 @@ const linux = std.os.linux;
 const gateway = @import("gateway.zig");
 const config = @import("../config/root.zig");
 
-/// Who a turn runs for: matched against `grant` entries.
+/// Who a turn runs for: matched against `grant` entries. Every field
+/// comes from daemon records, never from what the caller chose to name
+/// things: `owner` is the uid that spawned the instance, `project` the
+/// operator-declared project recorded at spawn (`spawn --project`, only for
+/// a listed owner of `[projects.<name>]`), `iid` the instance's unique id
+/// (a fresh one per spawn, so a reused name never inherits a grant).
 pub const Who = struct {
     owner: ?u32 = null,
     instance: []const u8 = "",
+    /// The instance's unique id ("" = none on record: instance: grants never match).
+    iid: []const u8 = "",
+    project: []const u8 = "",
     agent: []const u8 = "",
 };
 
-/// An instance's project: the part of its name before the first '-'
-/// ("web-1" -> "web"); none without a '-'. Interim until instances carry a
-/// project field of their own.
-pub fn projectOf(instance: []const u8) []const u8 {
-    const d = std.mem.indexOfScalar(u8, instance, '-') orelse return "";
-    return instance[0..d];
-}
-
-/// `*`, `owner:<uid>`, `project:<p>`, `instance:<name>`, `agent:<adapter>`.
+/// Grant entries: `*`, `owner:<uid>`, `project:<p>`, `instance:<id>` say
+/// who; `agent:<adapter>` only narrows them (an entry list with agent:
+/// entries also requires one of them to match, and agent: alone never
+/// grants).
 pub fn granted(grant: []const []const u8, who: Who) bool {
-    const project = projectOf(who.instance);
+    var base = false;
+    var has_agent = false;
+    var agent_ok = false;
     for (grant) |g| {
-        if (std.mem.eql(u8, g, "*")) return true;
+        if (std.mem.eql(u8, g, "*")) {
+            base = true;
+            continue;
+        }
         const c = std.mem.indexOfScalar(u8, g, ':') orelse continue;
         const k = g[0..c];
         const v = g[c + 1 ..];
         if (std.mem.eql(u8, k, "owner")) {
             const uid = std.fmt.parseInt(u32, v, 10) catch continue;
-            if (who.owner != null and who.owner.? == uid) return true;
+            if (who.owner != null and who.owner.? == uid) base = true;
         } else if (std.mem.eql(u8, k, "project")) {
-            if (project.len > 0 and std.mem.eql(u8, v, project)) return true;
+            if (who.project.len > 0 and std.mem.eql(u8, v, who.project)) base = true;
         } else if (std.mem.eql(u8, k, "instance")) {
-            if (std.mem.eql(u8, v, who.instance)) return true;
+            if (who.iid.len > 0 and std.mem.eql(u8, v, who.iid)) base = true;
         } else if (std.mem.eql(u8, k, "agent")) {
-            if (std.mem.eql(u8, v, who.agent)) return true;
+            has_agent = true;
+            if (std.mem.eql(u8, v, who.agent)) agent_ok = true;
         }
     }
-    return false;
+    return base and (!has_agent or agent_ok);
+}
+
+/// An instance id: 16 lower-case hex digits (`pelican status` shows it).
+pub fn validIid(v: []const u8) bool {
+    if (v.len != 16) return false;
+    for (v) |ch| if (!(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'))) return false;
+    return true;
 }
 
 fn validGrant(g: []const u8) bool {
@@ -54,7 +70,49 @@ fn validGrant(g: []const u8) bool {
     const v = g[c + 1 ..];
     if (v.len == 0 or v.len > 64) return false;
     if (std.mem.eql(u8, k, "owner")) return if (std.fmt.parseInt(u32, v, 10)) |_| true else |_| false;
-    return std.mem.eql(u8, k, "project") or std.mem.eql(u8, k, "instance") or std.mem.eql(u8, k, "agent");
+    if (std.mem.eql(u8, k, "instance")) return validIid(v);
+    return std.mem.eql(u8, k, "project") or std.mem.eql(u8, k, "agent");
+}
+
+const grant_help = "*, owner:<uid>, project:<p> (a [projects.<p>] table), instance:<id> (the 16-hex id `pelican status <name>` shows, not the name) or agent:<adapter> (narrows the others only)";
+
+/// The grant list's problem, or null: entries well-formed, projects
+/// declared, and not agent: entries alone.
+fn grantProblem(c: *const config.Config, grant: []const []const u8) ?[]const u8 {
+    var base = false;
+    for (grant) |g| {
+        if (!validGrant(g)) return g;
+        if (std.mem.startsWith(u8, g, "project:")) {
+            const pn = g["project:".len..];
+            const known = for (c.projects) |pj| {
+                if (std.mem.eql(u8, pj.name, pn)) break true;
+            } else false;
+            if (!known) return g;
+        }
+        if (!std.mem.startsWith(u8, g, "agent:")) base = true;
+    }
+    if (grant.len > 0 and !base) return "agent: alone";
+    return null;
+}
+
+/// May `uid` (user name `uname`, "" = unknown) spawn into `project`?
+pub fn projectOwner(c: *const config.Config, project: []const u8, uid: u32, uname: []const u8) enum { ok, unknown, denied } {
+    for (c.projects) |pj| if (std.mem.eql(u8, pj.name, project)) {
+        for (pj.owners) |o| {
+            if (std.fmt.parseInt(u32, o, 10)) |u| {
+                if (u == uid) return .ok;
+            } else |_| if (uname.len > 0 and std.mem.eql(u8, o, uname)) return .ok;
+        }
+        return .denied;
+    };
+    return .unknown;
+}
+
+fn validUserName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 32) return false;
+    if (!(std.ascii.isLower(s[0]) or s[0] == '_')) return false;
+    for (s) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_' or ch == '-')) return false;
+    return true;
 }
 
 // ---- presets ------------------------------------------------------------------
@@ -173,6 +231,22 @@ fn secretByName(c: *const config.Config, name: []const u8) ?config.SecretCfg {
 
 pub fn problem(a: std.mem.Allocator, c: *const config.Config) error{OutOfMemory}!?Problem {
     const loop = c.agents.@"gateway.allow_http_loopback";
+    if (c.projects.len > 256) return .{ .key = "projects", .msg = "at most 256 [projects.<name>] tables" };
+    for (c.projects, 0..) |pj, i| {
+        if (!gateway.validName(pj.name)) return try mk(a, "projects", pj.name, "owners", "a project name is [a-z][a-z0-9-]{{0,31}}", .{});
+        for (c.projects[0..i]) |o| if (std.mem.eql(u8, o.name, pj.name)) return try mk(a, "projects", pj.name, "owners", "is defined twice", .{});
+        if (pj.owners.len == 0 or pj.owners.len > 64) return try mk(a, "projects", pj.name, "owners", "needs 1 to 64 owners (uids \"1000\" or user names \"alice\"): only they may spawn --project {s}", .{pj.name});
+        for (pj.owners) |o| {
+            const is_uid = if (std.fmt.parseInt(u32, o, 10)) |_| true else |_| false;
+            if (!is_uid and !validUserName(o)) return try mk(a, "projects", pj.name, "owners", "owner '{s}' is not a uid or a user name", .{o});
+        }
+    }
+    // a2-creds auth.json mode: codex reads the ChatGPT login itself and
+    // talks to OpenAI directly, past the gateway: no OpenAI control holds.
+    if (c.agents.@"creds.codex_auth_json_file".len > 0 and c.agents.@"creds.openai_api_key_file".len == 0) {
+        for (c.providers) |p| if (std.mem.eql(u8, p.name, "openai"))
+            return try mk(a, "providers", p.name, "grant", "grants, models and budgets cannot be enforced while codex uses agents.creds.codex_auth_json_file (auth.json mode talks to OpenAI past the gateway): switch to the gateway key mode (agents.creds.openai_api_key_file) or remove [providers.openai]", .{});
+    }
     for (c.secrets, 0..) |s, i| {
         if (!gateway.validName(s.name)) return try mk(a, "secrets", s.name, "kind", "a secret name is [a-z][a-z0-9-]{{0,31}}", .{});
         for (c.secrets[0..i]) |o| if (std.mem.eql(u8, o.name, s.name)) return try mk(a, "secrets", s.name, "kind", "is defined twice", .{});
@@ -183,8 +257,8 @@ pub fn problem(a: std.mem.Allocator, c: *const config.Config) error{OutOfMemory}
         if (!known) return try mk(a, "secrets", s.name, "kind", "kind must be \"api-key\", \"git-token\" or \"header\", got '{s}' (a secret is never placed inside an instance)", .{s.kind});
         if ((s.file.len > 0) == (s.from_env.len > 0)) return try mk(a, "secrets", s.name, "file", "needs exactly one of file (0600, owned by the daemon user) or from_env (a variable of the daemon's environment)", .{});
         if (s.file.len > 0 and s.file[0] != '/') return try mk(a, "secrets", s.name, "file", "file must be an absolute path, got '{s}'", .{s.file});
-        if (s.grant.len == 0) return try mk(a, "secrets", s.name, "grant", "needs grant (who may use it: \"*\", \"owner:<uid>\", \"project:<p>\", \"instance:<name>\", \"agent:<adapter>\")", .{});
-        for (s.grant) |g| if (!validGrant(g)) return try mk(a, "secrets", s.name, "grant", "grant entry '{s}' is not *, owner:<uid>, project:<p>, instance:<name> or agent:<adapter>", .{g});
+        if (s.grant.len == 0) return try mk(a, "secrets", s.name, "grant", "needs grant (who may use it: " ++ grant_help ++ ")", .{});
+        if (grantProblem(c, s.grant)) |g| return try mk(a, "secrets", s.name, "grant", "grant entry '{s}' is not " ++ grant_help, .{g});
         const http = std.mem.eql(u8, s.scheme, "http");
         if (!http and !std.mem.eql(u8, s.scheme, "https")) return try mk(a, "secrets", s.name, "scheme", "scheme must be \"https\" (or \"http\" to a loopback host with agents.gateway.allow_http_loopback, tests)", .{});
         if (std.mem.eql(u8, s.kind, "api-key")) {
@@ -205,7 +279,7 @@ pub fn problem(a: std.mem.Allocator, c: *const config.Config) error{OutOfMemory}
     for (c.providers, 0..) |p, i| {
         if (!gateway.validName(p.name)) return try mk(a, "providers", p.name, "upstream", "a provider name is [a-z][a-z0-9-]{{0,31}}", .{});
         for (c.providers[0..i]) |o| if (std.mem.eql(u8, o.name, p.name)) return try mk(a, "providers", p.name, "upstream", "is defined twice", .{});
-        for (p.grant) |g| if (!validGrant(g)) return try mk(a, "providers", p.name, "grant", "grant entry '{s}' is not *, owner:<uid>, project:<p>, instance:<name> or agent:<adapter>", .{g});
+        if (grantProblem(c, p.grant)) |g| return try mk(a, "providers", p.name, "grant", "grant entry '{s}' is not " ++ grant_help, .{g});
         if (isBuiltin(p.name)) {
             // The built-ins keep their v0.2 keys ([agents] creds / gateway):
             // a table only adds budgets, grants and a model allowlist.
@@ -214,6 +288,7 @@ pub fn problem(a: std.mem.Allocator, c: *const config.Config) error{OutOfMemory}
             if (p.headers.len > 0 or p.extra_calls.len > 0) return try mk(a, "providers", p.name, "headers", "the built-in provider takes only grant, models and the budget keys", .{});
         } else {
             const e = effective(p) orelse return try mk(a, "providers", p.name, "preset", "preset must be openrouter, gemini, glm or local, got '{s}'", .{p.preset});
+            if (p.allow_private and e.local) return try mk(a, "providers", p.name, "allow_private", "allow_private is for https upstreams; preset = \"local\" already names its address", .{});
             if (e.upstream.len == 0) return try mk(a, "providers", p.name, "upstream", "needs upstream (https://host[:port][/path])", .{});
             _ = gateway.parseUpstreamWith(e.upstream, loop, e.local) catch |err| return switch (err) {
                 error.PlainHttpRefused => try mk(a, "providers", p.name, "upstream", "http:// is allowed only with preset = \"local\" to an IP address you write down (\"http://10.0.0.5:11434/v1\"), or to loopback with agents.gateway.allow_http_loopback (tests); use https://", .{}),
@@ -228,6 +303,8 @@ pub fn problem(a: std.mem.Allocator, c: *const config.Config) error{OutOfMemory}
             } else if (p.secret.len > 0) return try mk(a, "providers", p.name, "secret", "auth = \"none\" sends no key: leave secret out", .{});
             _ = parseCalls(e.calls) orelse return try mk(a, "providers", p.name, "calls", "calls must be anthropic, openai, openai-chat or any, got '{s}'", .{e.calls});
             if (!std.mem.eql(u8, e.usage, "tokens") and !std.mem.eql(u8, e.usage, "none")) return try mk(a, "providers", p.name, "usage", "usage must be \"tokens\" or \"none\"", .{});
+            if (std.mem.eql(u8, e.usage, "none") and (p.budget_tokens_per_day > 0 or p.project_tokens_per_day > 0 or p.instance_tokens_per_day > 0))
+                return try mk(a, "providers", p.name, "usage", "usage = \"none\" reads no token counts, so a token budget cannot be enforced: drop the *_tokens_per_day keys (request budgets still work) or use usage = \"tokens\"", .{});
             if (e.output_field.len > 0 and !fieldName(e.output_field)) return try mk(a, "providers", p.name, "output_field", "output_field must be a JSON key of lower-case letters and '_' (or \"none\")", .{});
             if (p.output_insert.len > 0 and !std.mem.eql(u8, p.output_insert, "true") and !std.mem.eql(u8, p.output_insert, "false")) return try mk(a, "providers", p.name, "output_insert", "output_insert must be \"true\" or \"false\"", .{});
             if (p.extra_calls.len > 64) return try mk(a, "providers", p.name, "extra_calls", "more than 64 entries", .{});
@@ -348,13 +425,14 @@ pub fn scopes(a: std.mem.Allocator, l: *gateway.Ledger, c: *const config.Config,
     var out: std.ArrayList(*gateway.Ledger.Entry) = .empty;
     const pk = try std.fmt.allocPrint(a, "p:{s}", .{provider});
     try out.append(a, try l.entry(pk, try std.fmt.allocPrint(a, "provider {s}", .{provider}), pc.budget_tokens_per_day, pc.budget_requests_per_day));
-    const project = projectOf(who.instance);
+    const project = who.project;
     if (project.len > 0 and (pc.project_tokens_per_day > 0 or pc.project_requests_per_day > 0)) {
         const k = try std.fmt.allocPrint(a, "j:{s}:{s}", .{ project, provider });
         try out.append(a, try l.entry(k, try std.fmt.allocPrint(a, "project {s} on {s}", .{ project, provider }), pc.project_tokens_per_day, pc.project_requests_per_day));
     }
     if (who.instance.len > 0 and (pc.instance_tokens_per_day > 0 or pc.instance_requests_per_day > 0)) {
-        const k = try std.fmt.allocPrint(a, "i:{s}:{s}", .{ who.instance, provider });
+        // Keyed by the unique id: a reused name starts a fresh count.
+        const k = try std.fmt.allocPrint(a, "i:{s}:{s}", .{ if (who.iid.len > 0) who.iid else who.instance, provider });
         try out.append(a, try l.entry(k, try std.fmt.allocPrint(a, "instance {s} on {s}", .{ who.instance, provider }), pc.instance_tokens_per_day, pc.instance_requests_per_day));
     }
     return out.items;
@@ -476,20 +554,42 @@ pub fn gitEnv(a: std.mem.Allocator, root: []const u8, token: []const u8, gits: [
     return out.items;
 }
 
-test "grants: *, owner, project (name prefix), instance, agent" {
+test "grants: project is the recorded field, instance the unique id, agent only narrows" {
     const t = std.testing;
-    const who: Who = .{ .owner = 1000, .instance = "web-1", .agent = "aider" };
+    const who: Who = .{ .owner = 1000, .instance = "web-1", .iid = "0123456789abcdef", .project = "web", .agent = "aider" };
     try t.expect(granted(&.{"*"}, who));
     try t.expect(granted(&.{"owner:1000"}, who));
     try t.expect(!granted(&.{"owner:1001"}, who));
     try t.expect(granted(&.{"project:web"}, who));
     try t.expect(!granted(&.{"project:api"}, who));
-    try t.expect(!granted(&.{"project:web"}, .{ .instance = "web" }));
-    try t.expect(granted(&.{ "agent:claude", "instance:web-1" }, who));
-    try t.expect(granted(&.{"agent:aider"}, who));
+    // A name prefix is never a project: "web-2" spawned without --project.
+    try t.expect(!granted(&.{"project:web"}, .{ .owner = 1001, .instance = "web-2", .iid = "1111111111111111" }));
+    // instance: binds to the id, not the name; a reused name has a new id.
+    try t.expect(granted(&.{"instance:0123456789abcdef"}, who));
+    try t.expect(!granted(&.{"instance:web-1"}, who));
+    try t.expect(!granted(&.{"instance:0123456789abcdef"}, .{ .instance = "web-1", .iid = "fedcba9876543210" }));
+    // agent: alone never grants; with a who-entry it narrows.
+    try t.expect(!granted(&.{"agent:aider"}, who));
+    try t.expect(granted(&.{ "agent:aider", "owner:1000" }, who));
+    try t.expect(!granted(&.{ "agent:claude", "owner:1000" }, who));
+    try t.expect(granted(&.{ "agent:claude", "agent:aider", "*" }, who));
     try t.expect(!granted(&.{}, who));
     try t.expect(!granted(&.{"owner:x"}, who));
     try t.expect(validGrant("owner:0") and !validGrant("owner:") and !validGrant("team:x") and validGrant("*"));
+    try t.expect(validGrant("instance:0123456789abcdef") and !validGrant("instance:web-1"));
+}
+
+test "projects: only a listed owner (uid or user name) may join" {
+    const t = std.testing;
+    const c: config.Config = .{ .projects = &.{.{ .name = "web", .owners = &.{ "1000", "alice" } }} };
+    try t.expect(projectOwner(&c, "web", 1000, "") == .ok);
+    try t.expect(projectOwner(&c, "web", 1002, "alice") == .ok);
+    try t.expect(projectOwner(&c, "web", 1001, "bob") == .denied);
+    try t.expect(projectOwner(&c, "api", 1000, "") == .unknown);
+    try t.expect(grantProblem(&c, &.{"project:web"}) == null);
+    try t.expect(grantProblem(&c, &.{"project:api"}) != null);
+    try t.expect(grantProblem(&c, &.{"agent:aider"}) != null);
+    try t.expect(grantProblem(&c, &.{ "agent:aider", "owner:1" }) == null);
 }
 
 test "presets and auth schemes" {

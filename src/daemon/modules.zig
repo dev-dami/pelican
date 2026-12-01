@@ -230,6 +230,9 @@ pub const Modules = struct {
     /// session blob so a resume after a daemon restart relaunches it.
     specs: std.StringHashMapUnmanaged(LaunchSpec) = .empty,
     owners: std.StringHashMapUnmanaged(u32) = .empty,
+    /// dx-secrets: each instance's unique id and recorded project (its
+    /// launch record), for grants that never trust the instance's name.
+    idents: std.StringHashMapUnmanaged(Ident) = .empty,
     /// Host uid/gid each instance's launch record says it runs as (root:
     /// the sandbox user). No entry: a record from before the sandbox
     /// mapping, never re-adopted after a crash.
@@ -1238,7 +1241,8 @@ pub const Modules = struct {
     fn persistSpec(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec, owner: u32) !void {
         if (self.fail_persist) return error.InjectedFailure;
         const ids = try self.instanceIds(name);
-        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid, .net_fallback = if (self.net_fallback.contains(name)) true else null }, .{});
+        const idn = self.idents.get(name);
+        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid, .net_fallback = if (self.net_fallback.contains(name)) true else null, .iid = if (idn) |d| d.iid else null, .project = if (idn) |d| (if (d.project.len > 0) d.project else null) else null }, .{ .emit_null_optional_fields = false });
         _ = try self.st.checkpoint(name, blob, null);
         const ia = try self.instAlloc(name);
         if (!self.host_ids.contains(name)) try self.host_ids.put(self.gpa, try ia.dupe(u8, name), ids) else self.host_ids.getPtr(name).?.* = ids;
@@ -1326,6 +1330,7 @@ pub const Modules = struct {
             if (d.owner) |o| self.owners.put(self.gpa, key, o) catch {};
             if (d.host) |h| self.host_ids.put(self.gpa, key, h) catch {};
             if (d.net_fallback) self.net_fallback.put(self.gpa, key, {}) catch {};
+            if (d.iid.len > 0) self.idents.put(self.gpa, key, .{ .iid = d.iid, .project = d.project }) catch {};
         }
     }
 
@@ -1588,6 +1593,7 @@ pub const Modules = struct {
         if (self.pendingIndex(name)) |i| fsx.closeFd(self.pending.orderedRemove(i).stdin_fd);
         _ = self.specs.remove(name);
         _ = self.owners.remove(name);
+        _ = self.idents.remove(name);
         _ = self.host_ids.remove(name); // frees its pool slot
         _ = self.prof.remove(name);
         _ = self.net_fallback.remove(name);
@@ -1690,6 +1696,10 @@ pub const Modules = struct {
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         var r = self.rowBase(a, meta);
         if (self.profileOf(r.name)) |pr| r.profile = a.dupe(u8, pr.profile) catch "";
+        if (self.idents.get(r.name)) |d| {
+            r.iid = a.dupe(u8, d.iid) catch "";
+            r.project = a.dupe(u8, d.project) catch "";
+        }
         const ck = checkpoint_mod.countFor(self, a, r.name);
         r.checkpoints = ck.n;
         r.checkpoint_bytes = ck.bytes;
@@ -2907,6 +2917,17 @@ pub const Modules = struct {
         self.holdEvents();
         defer self.releaseEvents();
         const R = be.InstanceRow;
+        // dx-secrets: a project is joined only by a listed owner.
+        const caller_uid: u32 = if (spec.caller) |c| c.uid else linux.geteuid();
+        const project: []const u8 = spec.project orelse "";
+        if (project.len > 0) {
+            const pw = platform.paths.passwdEntry(a, caller_uid) catch null;
+            switch (egress.secrets.projectOwner(&self.cfg, project, caller_uid, if (pw) |e| e.name else "")) {
+                .ok => {},
+                .unknown => return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "unknown project '{s}'; the operator declares [projects.{s}] owners = [...] in the config", .{ project, project }) catch "unknown project"),
+                .denied => return be.fail(R, protocol.code.permission_denied, std.fmt.allocPrint(a, "uid {d} is not an owner of project '{s}' ([projects.{s}] owners)", .{ caller_uid, project, project }) catch "not a project owner"),
+            }
+        }
         // dx-profiles: the one resolve of the spawn path (ADR 0002 §4).
         const pname = profiles.pick(&self.cfg, spec.profile);
         const res = profiles.resolve(&self.cfg, pname, .{ .memory_max = spec.memory_max, .cpu_weight = spec.cpu_weight }) catch |e| switch (e) {
@@ -3046,6 +3067,14 @@ pub const Modules = struct {
         const pa = self.instAlloc(spec.name) catch return be.fail(R, protocol.code.internal, "out of memory");
         const key = pa.dupe(u8, spec.name) catch return be.fail(R, protocol.code.internal, "out of memory");
         self.owners.put(self.gpa, key, if (spec.caller) |c| c.uid else linux.geteuid()) catch return be.fail(R, protocol.code.internal, "out of memory");
+        // A fresh unique id per spawn: a destroyed-then-reused name never
+        // inherits an instance: grant or an instance budget count.
+        {
+            var raw: [8]u8 = undefined;
+            egress.gateway.fillEntropy(&raw);
+            const hex = std.fmt.bytesToHex(raw, .lower);
+            self.idents.put(self.gpa, key, .{ .iid = pa.dupe(u8, &hex) catch return be.fail(R, protocol.code.internal, "out of memory"), .project = pa.dupe(u8, project) catch return be.fail(R, protocol.code.internal, "out of memory") }) catch return be.fail(R, protocol.code.internal, "out of memory");
+        }
         // What it runs (and who owns it) is durable before it ever runs: a
         // resume after a daemon restart relaunches the same program.
         const ls = self.defaultSpec(pa, spec.name, spec.argv) catch return be.fail(R, protocol.code.internal, "out of memory");
@@ -4931,9 +4960,16 @@ const SpecJson = struct {
     /// network = "deny" launched without a net namespace (the host refused
     /// one): the no-sockets seccomp fallback, so the host netns is expected.
     net_fallback: ?bool = null,
+    /// dx-secrets: the instance's unique id and its project (absent in
+    /// older records: no instance: or project: grant matches them).
+    iid: ?[]const u8 = null,
+    project: ?[]const u8 = null,
 };
 
 const HostIds = struct { uid: u32, gid: u32 };
+
+/// dx-secrets: what grants match besides the owner (launch record).
+pub const Ident = struct { iid: []const u8, project: []const u8 = "" };
 
 /// /proc/<pid>/status: real, effective, saved and fs uid and gid all equal
 /// `want`, and no supplementary group.
@@ -4961,7 +4997,7 @@ pub fn statusIdsMatch(text: []const u8, want: HostIds) bool {
 }
 
 /// Parse a persisted launch spec into `a`; null if the blob is not one.
-pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32, host: ?HostIds = null, net_fallback: bool = false } {
+pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32, host: ?HostIds = null, net_fallback: bool = false, iid: []const u8 = "", project: []const u8 = "" } {
     if (blob.len == 0) return null;
     const v = std.json.parseFromSliceLeaky(SpecJson, a, blob, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
     if (v.pelican_launch != 1) return null;
@@ -4969,7 +5005,10 @@ pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: Launch
     for (v.env) |x| if (std.mem.indexOfScalar(u8, x, '=') == null or std.mem.indexOfScalar(u8, x, 0) != null) return null;
     if (v.cwd.len == 0 or v.cwd[0] != '/') return null;
     const host: ?HostIds = if (v.host_uid != null and v.host_gid != null) .{ .uid = v.host_uid.?, .gid = v.host_gid.? } else null;
-    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host, .net_fallback = v.net_fallback orelse false };
+    const iid = v.iid orelse "";
+    const project = v.project orelse "";
+    const iid_ok = egress.secrets.validIid(iid);
+    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host, .net_fallback = v.net_fallback orelse false, .iid = if (iid_ok) iid else "", .project = if (iid_ok and egress.gateway.validName(project)) project else "" };
 }
 
 fn dupeArgv(a: std.mem.Allocator, argv: []const []const u8) ![]const []const u8 {

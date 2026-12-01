@@ -564,7 +564,7 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
-        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions" } },
+        .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "project", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions" } },
         .turn => .{ .valued = &.{ "prompt-file", "timeout" }, .booleans = &.{ "wake", "json", "detach" } },
         .exec => .{ .valued = &.{"name"}, .booleans = &.{ "detach", "wake" } },
         .upload_begin => .{ .valued = &.{"resume"} },
@@ -604,6 +604,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.get("memory")) |v| try o.int(a, "memory_max", parseSize(v) orelse return error.BadArgs);
             if (p.get("cpu-weight")) |v| try o.int(a, "cpu_weight", std.fmt.parseInt(u32, v, 10) catch return error.BadArgs);
             if (p.get("profile")) |v| try o.str(a, "profile", v);
+            if (p.get("project")) |v| try o.str(a, "project", v);
             if (p.rest.len > 0) try o.put(a, "argv", try strArray(a, p.rest));
             if (p.get("agent")) |v| try o.str(a, "agent", v);
             if (p.get("model")) |v| try o.str(a, "model", v);
@@ -912,6 +913,8 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
     });
     try w.print("active:  {s}\n", .{fmtAgo(&b3, last, now_ms)});
     if (protocol.getStr(row, "profile")) |pf| try w.print("profile: {s}\n", .{pf});
+    if (protocol.getStr(row, "instance_id")) |v| try w.print("id:      {s}\n", .{v});
+    if (protocol.getStr(row, "project")) |v| try w.print("project: {s}\n", .{v});
     if (protocol.getStr(row, "storage_mode")) |mode| {
         var b4: [32]u8 = undefined;
         var b5: [32]u8 = undefined;
