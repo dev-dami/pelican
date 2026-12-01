@@ -517,8 +517,8 @@ test "live root: jf2-root2 exec group: cgroup.kill takes a setsid child, the ins
     const efd = try cg.createExecGroup(g, &seq);
     defer cg.fs.close(efd);
     try std.testing.expectEqual(@as(u64, 8), seq);
-    try std.testing.expect(cg.fs.exists(g.fd, "exec-7"));
-    var eg = try cg.openGroup(a, mount, try std.fmt.allocPrint(a, "{s}/exec-7", .{g.path}));
+    try std.testing.expect(cg.fs.exists(g.fd, "x-7"));
+    var eg = try cg.openGroup(a, mount, try std.fmt.allocPrint(a, "{s}/x-7", .{g.path}));
     defer eg.close();
     // An exec whose child leaves the session (setsid) and keeps writing.
     var mb: [64]u8 = undefined;
@@ -533,13 +533,13 @@ test "live root: jf2-root2 exec group: cgroup.kill takes a setsid child, the ins
     try expectNoSurvivor(mark);
     // The instance's own program is untouched.
     try std.testing.expect(countMarker(main_mark) >= 1);
-    // The next exec group sweeps the now-empty exec-7 away.
+    // The next exec group sweeps the now-empty x-7 away.
     tries = 0;
     while ((cg.isPopulated(eg) catch true) and tries < 200) : (tries += 1) cg.fs.sleepMs(10);
     const efd2 = try cg.createExecGroup(g, &seq);
     defer cg.fs.close(efd2);
-    try std.testing.expect(!cg.fs.exists(g.fd, "exec-7"));
-    try std.testing.expect(cg.fs.exists(g.fd, "exec-8"));
+    try std.testing.expect(!cg.fs.exists(g.fd, "x-7"));
+    try std.testing.expect(cg.fs.exists(g.fd, "x-8"));
     var pb: [16]linux.pid_t = undefined;
     try std.testing.expect((try cg.procsTree(g, &pb)).len >= 1);
     done("exec-group-setsid");

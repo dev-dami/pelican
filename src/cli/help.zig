@@ -19,7 +19,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -85,6 +85,9 @@ pub const commands = [_]Command{
     \\ends. Attaching from another client takes the process over (this one
     \\then stops, exit 0). A process that ended is kept 10 minutes for one
     \\last attach. Durable processes are not kept across a daemon restart.
+    \\Without a durable process of that name, attaches to the named
+    \\process <proc> (same as pelican proc attach). Destroying or
+    \\hibernating the instance ends the attach (exit 1).
     \\
     \\  --since N   start the replay at byte offset N of its output
     \\
@@ -104,7 +107,7 @@ pub const commands = [_]Command{
     \\  pelican upload helper ./dataset.tar data/dataset.tar
     \\
     },
-    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--timeout DURATION] [--wake] [--detach] [--json]", .body =
+    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--session S] [--timeout DURATION] [--wake] [--detach] [--json]", .body =
     \\Runs the instance's agent CLI (claude or codex) once, headless, on
     \\<prompt>, resuming the agent's session from the previous turn. The
     \\reply streams to stdout; tool calls and usage go to stderr. Between
@@ -127,12 +130,60 @@ pub const commands = [_]Command{
     \\                    runs on after the client exits (follow it to
     \\                    its end with pelican await --until result <name>)
     \\  --json            print every event as a JSON line
+    \\  --session S       run in agent session S (pelican session open);
+    \\                    default: `default`, or the instance's only one
     \\
     \\Example:
     \\  pelican spawn helper --agent claude
     \\  pelican turn helper "add a README with build steps"
     \\
     },
+    .{ .name = "proc start", .group = .instances, .summary = "start a named process (a service) in an instance", .usage = "proc start <name> <proc> [--restart never|on-failure|always] [--cwd DIR] [--env K=V,...] [--tty] [--rows N] [--cols N] -- <command> [args...]", .body =
+    \\Starts <command> as process <proc> inside instance <name>: it joins the
+    \\instance's namespaces (its program, or a small namespace anchor that
+    \\an agent instance starts on demand) and its own cgroup leaf p-<proc>.
+    \\It runs on after the client exits; its output is kept in a 1 MiB ring
+    \\that `proc attach` replays (a service's output also goes to a file, so
+    \\it survives a daemon restart). --cwd is relative to /workspace.
+    \\--tty gives it a terminal (a pty, --rows x --cols, default 24x80)
+    \\instead of pipes; `pelican term` attaches to one interactively.
+    \\
+    \\Example:
+    \\  pelican proc start helper web -- python3 -m http.server 8000
+    \\
+    },
+    .{ .name = "term", .group = .instances, .summary = "an interactive terminal in an instance", .usage = "term <name> [<proc>] [-- <command> [args...]]", .body =
+    \\Attaches this terminal (raw mode) to terminal process <proc> of
+    \\instance <name>; without <proc> it starts a new one, `term-<n>`,
+    \\running <command> (default: sh). Window size changes follow. The
+    \\process ends when its shell exits; closing the client detaches (the
+    \\process runs on; `pelican term <name> <proc>` reattaches).
+    \\
+    \\Example:
+    \\  pelican term helper
+    \\
+    },
+    .{ .name = "proc ls", .group = .instances, .summary = "list an instance's processes", .usage = "proc ls <name> [--json]" },
+    .{ .name = "proc attach", .group = .instances, .summary = "stream a process's output (replayed from its ring)", .usage = "proc attach <name> <proc> [--since OFFSET]", .body =
+    \\Prints the output process <proc> kept (from byte OFFSET, default the
+    \\oldest kept) and then what it writes, until it exits; exits with its
+    \\exit code. Closing the client detaches; the process runs on.
+    \\
+    },
+    .{ .name = "proc input", .group = .instances, .summary = "write to a process's stdin", .usage = "proc input <name> <proc> [<text>] [--eof]" },
+    .{ .name = "proc kill", .group = .instances, .summary = "signal a process (default TERM)", .usage = "proc kill <name> <proc> [--signal TERM|KILL|INT|HUP|STOP|CONT]" },
+    .{ .name = "session open", .group = .instances, .summary = "open another agent session in an instance", .usage = "session open <name> <session> --agent claude|codex [--model M] [--tools a,b]", .body =
+    \\An instance holds any number of agent sessions, each with its own
+    \\agent, model, harness session and usage; `turn --session S` runs in
+    \\one. Turns of one instance still run one at a time.
+    \\
+    \\Example:
+    \\  pelican session open helper review --agent codex
+    \\  pelican turn helper "review the last commit" --session review
+    \\
+    },
+    .{ .name = "session ls", .group = .instances, .summary = "list an instance's agent sessions", .usage = "session ls <name> [--json]" },
+    .{ .name = "session close", .group = .instances, .summary = "forget an agent session", .usage = "session close <name> <session>" },
     .{ .name = "read", .group = .instances, .summary = "print a file from an instance", .usage = "read <name> <path> [--offset N] [--length N]", .body =
     \\Writes the contents of <path>, relative to the instance workspace,
     \\to stdout.
