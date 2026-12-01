@@ -61,7 +61,8 @@ pub const current_version = targetVersion(sessions_layout_landed);
 /// Test hook: stop as a crash would, right after a step staged a file
 /// (backup + fsynced tmp, before the swap), or after its swaps (before
 /// FORMAT moves on).
-pub const Point = enum { staged, swapped };
+/// format_full: the FORMAT write fails with ENOSPC (not a crash).
+pub const Point = enum { staged, swapped, format_full };
 pub const Crash = struct { step: u32, point: Point };
 
 pub const Options = struct {
@@ -89,9 +90,12 @@ pub const Report = struct {
     prune_after_start: bool = false,
     /// A backup dir exists (after this run).
     backups: bool = false,
+    /// Out of space: the steps from the one that hit it on run at the next
+    /// start (the daemon starts anyway; every step is idempotent).
+    deferred: bool = false,
 };
 
-pub const Error = error{ OutOfMemory, NewerFormat, BadFormat, Locked, MigrationFailed, InjectedCrash };
+pub const Error = error{ OutOfMemory, NewerFormat, BadFormat, Locked, MigrationFailed, InjectedCrash, NoSpace };
 
 /// Why `run` failed, for the operator. Lives in the caller's arena.
 pub const Fail = struct { msg: []const u8 = "" };
@@ -132,6 +136,14 @@ const StepCtx = struct {
         return error.MigrationFailed;
     }
 
+    /// A write failed. Out of space is not fatal: `run` defers the rest of
+    /// the migration to the next start (every step is idempotent), so a
+    /// full disk never keeps the daemon down (b3: it starts on a full disk).
+    fn ioFail(c: *StepCtx, e: anyerror, comptime fmt: []const u8, args: anytype) Error {
+        _ = @errorName(c.failf(fmt, args)); // sets c.fail.msg
+        return if (e == error.NoSpaceLeft) error.NoSpace else error.MigrationFailed;
+    }
+
     fn crashAt(c: *StepCtx, p: Point) Error!void {
         const cr = c.opts.crash orelse return;
         if (cr.step == c.step.to and cr.point == p) return error.InjectedCrash;
@@ -148,8 +160,8 @@ const StepCtx = struct {
         const full = std.fs.path.join(c.a, &.{ sub, rel }) catch return error.OutOfMemory;
         if (c.data.statFile(c.io, full, .{ .follow_symlinks = false })) |_| return else |_| {}
         const parent = std.fs.path.dirname(full).?;
-        mkdirs(c.io, c.data, parent) catch |e| return c.failf("backup dir {s}/{s}: {s}", .{ c.data_path, parent, @errorName(e) });
-        writeDurable(c.io, c.data, full, bytes) catch |e| return c.failf("backup {s}/{s}: {s}", .{ c.data_path, full, @errorName(e) });
+        mkdirs(c.io, c.data, parent) catch |e| return c.ioFail(e, "backup dir {s}/{s}: {s}", .{ c.data_path, parent, @errorName(e) });
+        writeDurable(c.io, c.data, full, bytes) catch |e| return c.ioFail(e, "backup {s}/{s}: {s}", .{ c.data_path, full, @errorName(e) });
     }
 
     /// Rewrite `rel` (under the data dir) to `bytes`: backup, stage, swap.
@@ -178,7 +190,10 @@ const StepCtx = struct {
 
     fn swapData(c: *StepCtx, rel: []const u8, bytes: []const u8) Error!void {
         const tmp = std.fmt.allocPrint(c.a, "{s}{s}", .{ rel, stage_suffix }) catch return error.OutOfMemory;
-        writeFile(c.io, c.data, tmp, bytes) catch |e| return c.failf("stage {s}/{s}: {s}", .{ c.data_path, tmp, @errorName(e) });
+        writeFile(c.io, c.data, tmp, bytes) catch |e| {
+            c.data.deleteFile(c.io, tmp) catch {};
+            return c.ioFail(e, "stage {s}/{s}: {s}", .{ c.data_path, tmp, @errorName(e) });
+        };
         try c.crashAt(.staged);
         Dir.rename(c.data, tmp, c.data, rel, c.io) catch |e| return c.failf("swap {s}/{s}: {s}", .{ c.data_path, rel, @errorName(e) });
         syncParent(c.io, c.data, rel) catch |e| return c.failf("fsync dir of {s}/{s}: {s}", .{ c.data_path, rel, @errorName(e) });
@@ -272,16 +287,33 @@ pub fn run(a: std.mem.Allocator, io: Io, data_path: []const u8, opts: Options, f
         if (s.to <= rep.from or s.to > target) continue;
         var c: StepCtx = .{ .a = a, .io = io, .data = data, .data_path = data_path, .opts = &opts, .step = s, .fail = fail };
         c.say("{s}", .{s.about});
-        try s.apply(&c);
+        runStep(&c) catch |e| {
+            rep.changes += c.changes;
+            if (e != error.NoSpace) return e;
+            // FORMAT still names the last finished step: the next start
+            // redoes this one and the rest.
+            data.deleteFile(io, format_file ++ ".tmp") catch {};
+            rep.deferred = true;
+            c.say("{s}; no space left on device: the rest of the migration runs at the next start (nothing half-done: every step is redone whole)", .{fail.msg});
+            fail.msg = "";
+            break;
+        };
         rep.changes += c.changes;
         rep.steps_run += 1;
-        if (opts.dry_run) continue;
-        try c.crashAt(.swapped);
-        const text = formatText(a, s.to, opts.written_by) catch return error.OutOfMemory;
-        fsutil.atomicWrite(io, data, format_file, text) catch |e| return c.failf("write {s}/{s}: {s}", .{ data_path, format_file, @errorName(e) });
     }
     rep.backups = exists(io, data, backup_dir) or had_backups;
     return rep;
+}
+
+/// One step: apply, then (unless a dry run) move FORMAT to its version.
+fn runStep(c: *StepCtx) Error!void {
+    try c.step.apply(c);
+    if (c.opts.dry_run) return;
+    try c.crashAt(.swapped);
+    const text = formatText(c.a, c.step.to, c.opts.written_by) catch return error.OutOfMemory;
+    if (c.opts.crash) |cr| if (cr.step == c.step.to and cr.point == .format_full)
+        return c.ioFail(error.NoSpaceLeft, "write {s}/{s}: NoSpaceLeft", .{ c.data_path, format_file });
+    fsutil.atomicWrite(c.io, c.data, format_file, text) catch |e| return c.ioFail(e, "write {s}/{s}: {s}", .{ c.data_path, format_file, @errorName(e) });
 }
 
 fn takeLock(a: std.mem.Allocator, data: Dir, data_path: []const u8, fail: *Fail) Error!i32 {
@@ -436,7 +468,7 @@ fn stepSessions(c: *StepCtx) Error!void {
             const sd = std.fmt.allocPrint(c.a, "instances/{s}/sessions", .{e.name}) catch return error.OutOfMemory;
             c.data.createDir(c.io, sd, .fromMode(0o700)) catch |er| switch (er) {
                 error.PathAlreadyExists => {},
-                else => return c.failf("mkdir {s}: {s}", .{ sd, @errorName(er) }),
+                else => return c.ioFail(er, "mkdir {s}: {s}", .{ sd, @errorName(er) }),
             };
             syncParent(c.io, c.data, sd) catch |er| return c.failf("fsync {s}: {s}", .{ sd, @errorName(er) });
         }
@@ -1022,4 +1054,19 @@ test "sessionJson maps a v0.2 agent.json and rejects others" {
     try testing.expect(std.mem.indexOf(u8, s, "\"agent\":\"codex\"") != null);
     try testing.expect(std.mem.indexOf(u8, s, "\"usage_day_tokens\":0") != null);
     try testing.expectError(error.NotAgentJson, sessionJson(ar.allocator(), "[1]"));
+}
+
+test "out of space at a step defers the rest to the next start instead of refusing it" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var o = f.opts();
+    o.crash = .{ .step = 2, .point = .format_full };
+    const rep = try f.go(o);
+    try testing.expect(rep.deferred);
+    try testing.expectEqual(@as(u32, 1), parseFormat(try f.get("data/FORMAT")).?.version);
+    try testing.expect(!f.has("data/FORMAT.tmp"));
+    try testing.expectEqualStrings(legacy_cfg, try f.get("etc/pelican.toml"));
+    const r2 = try f.go(f.opts());
+    try testing.expect(!r2.deferred);
+    try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
 }
