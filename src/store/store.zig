@@ -185,8 +185,11 @@ pub const Store = struct {
         errdefer j.close();
         var root = try Dir.cwd().openDir(io, data_dir, .{ .iterate = true });
         errdefer root.close(io);
-        try root.createDirPath(io, "instances");
-        try root.createDirPath(io, "images");
+        for ([_][]const u8{ "instances", "images" }) |sub| root.createDirPath(io, sub) catch |e| {
+            if (e == error.NoSpaceLeft or e == error.DiskQuota)
+                fsutil.diagSet(opts.journal.diag, "no space left on device: cannot create {s}/ in {s} ({d} KiB free); free space there and start again", .{ sub, data_dir, (fsutil.freeBytes(root) orelse 0) / 1024 });
+            return e;
+        };
         try fsutil.fsyncDir(root);
         const abs = try root.realPathFileAlloc(io, ".", gpa);
         errdefer gpa.free(abs);

@@ -12,7 +12,9 @@
 #           slots allocated at create; open writes nothing). Emits go
 #           "not durable" and status says journal blocked; space freed: the
 #           next emit is durable and the journal ok, no restart; after
-#           kill -9 seqs keep rising.
+#           kill -9 seqs keep rising. A brand-new data dir on the full disk:
+#           start is refused with "no space left on device", the dir and
+#           the KiB it needs; space freed, it starts.
 #   kill9   20 x (3 emitters appending flat out, kill -9 the daemon at a
 #           random moment, restart): the daemon always starts, the journal
 #           is ok, every emit answered durable:true is in the journal (its
@@ -196,6 +198,21 @@ step_full() {
   if [[ -n "$seq_full" && -n "$seq_free" && -n "$seq_after" ]] && (( seq_free > seq_full && seq_after > seq_free )); then
     ok "full: seqs keep rising across the full disk and kill -9 ($seq_full < $seq_free < $seq_after)"
   else notok "full: seq reused"; diag "full=$seq_full free=$seq_free after=$seq_after"; fi
+  dstop
+  # b3-store: a brand-new data dir on the same full disk. Start fails, and
+  # says why, where, and how much space it needs; once freed it starts.
+  local fill; fill="$(dirname "$data")/fill"
+  dd if=/dev/zero of="$fill" bs=64k 2>/dev/null; dd if=/dev/zero of="$fill.2" bs=4k 2>/dev/null; sync
+  setup newfull "$(dirname "$data")/data-new"
+  if dstart; then notok "full: a brand-new data dir on a full disk started (expected a clear refusal)"
+  else
+    out="$(tail -n 5 "$work/daemon.log")"
+    if [[ "$out" == *"no space left on device"*"$PELICAN_DATA_DIR"*"KiB free"* ]]; then ok "full: a brand-new data dir on a full disk is refused naming the dir and the space needed"
+    else notok "full: refusal text for a brand-new data dir on a full disk"; fi
+    diag "$out"
+  fi
+  rm -f "$fill" "$fill.2"; sync
+  if dstart && [[ "$(jstatus)" == "journal: ok" ]]; then ok "full: the brand-new data dir starts once space is freed"; else notok "full: start after freeing space"; diag "$(tail -n 10 "$work/daemon.log")"; fi
   dstop
   if [[ -n "$mnt" ]]; then umount "$mnt" && mnt=""; fi
 }

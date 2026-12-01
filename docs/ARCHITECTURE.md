@@ -894,14 +894,21 @@ offset) in separate 4 KiB blocks; counter n goes to slot n % 2, so a crash
 can tear at most the slot being written. Recovery takes the valid slot with
 the highest counter:
 
-- Both slots valid with adjacent counters (or a never-written peer):
-  the boundary is *certain*. Everything past it in the newest segment was
+- Both slots valid with adjacent counters (or a legacy single PJC1
+  record): the boundary is *certain*. Everything past it in the newest segment was
   never acknowledged and is cut off, whatever it holds (complete frames, a
   torn tail, garbage). Never fatal, never accepted.
 - Newest slot damaged, an older one valid: the frames past the older
   boundary were fsynced before the damaged slot was written, so they are
   kept and resealed with a fresh slot. A bad frame there fails closed
   (`journal corrupt`): no crash produces it, only damage.
+- Counter 1 alone with an all-zero peer: only a v0.1.0-alpha.1 `COMMIT`
+  looks like that (it allocated slot 1 alone; every newer `COMMIT` is
+  created with both slots written, so an all-zero slot never means "never
+  written"). It cannot tell a never-written slot 0 from a lost one, so
+  complete frames past the boundary are kept, a torn tail after the last
+  complete frame is cut, and the slots are resealed. Nothing past the
+  boundary: open writes nothing.
 - Always `journal corrupt`: a bad frame inside the boundary or in an older
   segment, a segment shorter than its boundary, a boundary inside a frame.
 
