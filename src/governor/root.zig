@@ -101,6 +101,8 @@ const std = @import("std");
 pub const policy = @import("policy.zig");
 pub const sim = @import("sim.zig");
 pub const admit = @import("admit.zig");
+/// External scheduler proposals (dx-sched): store, clamp, snapshot message.
+pub const external = @import("external.zig");
 
 /// Least room over current usage the split gives a live turn before any
 /// fair share (6a, jf2-mem): a tool that allocates in one go (120 MiB in
@@ -287,6 +289,14 @@ pub const Instance = struct {
     /// budget; the daemon refuses a spawn whose pinned floors exceed the
     /// pool. An OOM kill (already dead) is still accounted.
     pinned: bool = false,
+    /// dx-lifecycle's eviction tier (0 = first … 3 = last; resident
+    /// instances are 3). Written by the lifecycle annotation of the
+    /// snapshot; schedulers only read it (0 until that lands).
+    tier: u2 = 0,
+    /// Creator uid (null = unknown) and dx-profiles profile name ("" =
+    /// none): what `reserved` matches and the external proposer sees.
+    owner: ?u32 = null,
+    profile: []const u8 = "",
 
     pub fn used(self: *const Instance) u64 {
         return self.memory_committed orelse self.memory_current;
@@ -318,6 +328,11 @@ pub const Request = struct {
     cpu_weight: u32 = 100,
     priority: i8 = 0,
     arrived_ms: i64 = 0,
+    /// dx-sched `deadline` policy: start by this (same clock as
+    /// arrived_ms); null = none.
+    deadline_ms: ?i64 = null,
+    owner: ?u32 = null,
+    profile: []const u8 = "",
 };
 
 pub const Snapshot = struct {
@@ -605,7 +620,8 @@ pub const Governor = struct {
         const memo: ?*MemoMap = if (self.gpa != null) &self.memo else null;
         if (memo != null) self.confirmTeardowns(snap);
         var elig: std.ArrayList(EligRec) = .empty;
-        const p = try planImpl(arena, snap, &self.policy, memo, &self.carry, &elig);
+        const fsnap = try applyFloors(arena, &self.policy, snap);
+        const p = try planImpl(arena, fsnap, &self.policy, memo, &self.carry, &elig);
         self.carry.last_now = snap.now_ms;
         self.oom_kills_total += p.oom_kills.len;
         if (self.gpa) |gpa| {
@@ -806,6 +822,41 @@ const Work = struct {
         return w.evict == null and !w.inflight;
     }
 };
+
+/// The snapshot with the policy's extra floors applied (Policy.floors,
+/// dx-sched `reserved`), clamped by the core: a resident's memory_min is
+/// raised to at most its memory_max and never lowered; when the raised
+/// floors of the resident set would exceed the floor pool (pool, less
+/// parent_reserve in strict mode) no floor is raised at all. Without a
+/// floors hook it returns `snap` unchanged. Turn admission reads floors
+/// through this too (daemon governorLoad), so a reservation is never lent
+/// to another owner's turn.
+pub fn applyFloors(arena: std.mem.Allocator, pol: *const Policy, snap: Snapshot) Error!Snapshot {
+    const f = pol.floors orelse return snap;
+    const n = snap.instances.len;
+    if (n == 0) return snap;
+    const extra = try arena.alloc(u64, n);
+    @memset(extra, 0);
+    f(pol.ctx, snap.instances, extra);
+    const insts = try arena.dupe(Instance, snap.instances);
+    var total: u128 = 0;
+    var changed = false;
+    for (insts, extra) |*i, x| {
+        if (!i.resident()) continue;
+        const raised = @max(i.memory_min, @min(x, i.memory_max));
+        if (raised != i.memory_min) changed = true;
+        i.memory_min = raised;
+        total += raised;
+    }
+    if (!changed) return snap;
+    const s = &snap.settings;
+    const pool = snap.budget.pool();
+    const fpool: u64 = if (s.hard_limit_mode == .strict) pool -| s.parent_reserve else pool;
+    if (total > fpool) return snap;
+    var out = snap;
+    out.instances = insts;
+    return out;
+}
 
 const Ctx = struct {
     snap: *const Snapshot,
@@ -1333,7 +1384,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             k += 1;
         }
         for (admit_bounds.items, 0..) |ab, ai| {
-            const as_inst: Instance = .{ .id = ab.r.id, .state = .running, .memory_min = ab.b.min, .memory_default = ab.b.def, .memory_max = ab.b.max, .cpu_weight = ab.r.cpu_weight, .priority = ab.r.priority };
+            const as_inst: Instance = .{ .id = ab.r.id, .state = .running, .memory_min = ab.b.min, .memory_default = ab.b.def, .memory_max = ab.b.max, .cpu_weight = ab.r.cpu_weight, .priority = ab.r.priority, .owner = ab.r.owner, .profile = ab.r.profile };
             items[k] = .{ .id = ab.r.id, .b = ab.b, .want = ab.b.def, .weight = @max(1, pol.weight(pol.ctx, &as_inst)), .busy = false, .admit = ai };
             k += 1;
         }
