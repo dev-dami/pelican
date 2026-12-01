@@ -2003,6 +2003,13 @@ pub const Turn = struct {
                     saveInstUsage(t, a, u);
                 }
             };
+            // The storage stop finished (detached) the turn before its end
+            // was read: it still says why, not just "instance stopped".
+            if (t.storage_stop and t.result == null and t.stop_why_len == 0) {
+                const msg = storageStopMsg(m, a, t.name);
+                m.say("turn on {s}: {s}", .{ t.name, msg });
+                return fail(t, a, &out, protocol.code.limit_reached, msg);
+            }
             const why = stopMessage(a, t.stop_why_buf[0..t.stop_why_len], end);
             m.say("turn on {s}: ended after its instance was stopped or destroyed ({s}); nothing saved", .{ t.name, why.msg });
             return fail(t, a, &out, why.code, why.msg);
