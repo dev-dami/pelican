@@ -1547,3 +1547,57 @@ test "jf-chaos C1: repeated evictions never wedge admission when the parent is r
     // admission (what the daemon did before it passed the base reading).
     try t.expect(try evictionCycles(false) < 32);
 }
+
+test "jf2-mem: live turns are demanding: memory.high reaches memory_max while the pool has room; when short, oldest turns grow first and idle residents keep only their minimum" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB, .runtime_reserve = 0, .high_watermark = 1, .low_watermark = 1 };
+    const st: gov.Settings = .{ .hibernation = false };
+    // Room: 3 live turns (codex reservation 72 MiB) and an idle resident.
+    const roomy = [_]gov.Instance{
+        .{ .id = "t1", .state = .running, .memory_min = 72 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB, .memory_current = 150 * MiB, .live_since_ms = 1 },
+        .{ .id = "t2", .state = .running, .memory_min = 72 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB, .memory_current = 30 * MiB, .live_since_ms = 2 },
+        .{ .id = "t3", .state = .running, .memory_min = 160 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB, .memory_current = 120 * MiB, .live_since_ms = 3 },
+        .{ .id = "idle", .state = .idle, .memory_current = 40 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .settings = st, .instances = &roomy });
+    try checkInvariants(.{ .now_ms = 0, .budget = b, .settings = st, .instances = &roomy }, p);
+    for (p.limits) |l| {
+        if (l.id[0] == 't') try t.expectEqual(@as(u64, 256 * MiB), l.high); // the reservation is not the ceiling
+    }
+    // Short: 6 live turns at 150 MiB (a 120 MiB tool each) in 1 GiB.
+    var short: [7]gov.Instance = undefined;
+    const names = [_][]const u8{ "s1", "s2", "s3", "s4", "s5", "s6" };
+    for (names, 0..) |n, i| short[i] = .{ .id = n, .state = .running, .memory_min = 72 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB, .memory_current = 150 * MiB, .live_since_ms = @intCast(10 + i) };
+    short[6] = .{ .id = "idle", .state = .idle, .memory_current = 40 * MiB, .memory_default = 256 * MiB, .memory_max = 256 * MiB };
+    var g2 = gov.Governor.init(budget6);
+    const p2 = try g2.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .settings = st, .instances = &short });
+    try checkInvariants(.{ .now_ms = 0, .budget = b, .settings = st, .instances = &short }, p2);
+    var high: [7]u64 = @splat(0);
+    for (p2.limits) |l| {
+        for (names, 0..) |n, i| if (std.mem.eql(u8, l.id, n)) {
+            high[i] = l.high;
+        };
+        if (std.mem.eql(u8, l.id, "idle")) high[6] = l.high;
+    }
+    // The oldest turns get room over their usage (150 + 64 MiB), the next
+    // what is left (464 MiB of minimums, 560 MiB to grow into) ...
+    for (high[0..3]) |h| try t.expectEqual(@as(u64, 214 * MiB), h);
+    try t.expect(high[3] > 150 * MiB);
+    // ... the newest wait at (about) their floor instead of all throttling,
+    for (high[4..6]) |h| try t.expect(h < 80 * MiB);
+    // and the idle resident is not lent anything above its minimum.
+    try t.expect(high[6] <= 40 * MiB);
+    // Without live_since (a program exec), the old fair split stands.
+    for (&short) |*i| i.live_since_ms = null;
+    var g3 = gov.Governor.init(budget6);
+    const p3 = try g3.plan(arena.allocator(), .{ .now_ms = 0, .budget = b, .settings = st, .instances = &short });
+    var lo: u64 = std.math.maxInt(u64);
+    var hi: u64 = 0;
+    for (p3.limits) |l| if (l.id[0] == 's') {
+        lo = @min(lo, l.high);
+        hi = @max(hi, l.high);
+    };
+    try t.expect(hi - lo <= 1 * MiB); // equal shares: every one throttles
+}

@@ -393,6 +393,8 @@ pub const Modules = struct {
         errdefer m.stor.deinit();
         if (m.stor.mode == .hard) m.say("storage: hard (project quota)", .{}) else m.say("storage: soft (daemon scan + freeze; {s})", .{m.stor.why});
         errdefer m.dropRuntimeMaps();
+        // Learned turn estimates from the last run (jf2-mem).
+        admission.loadLearner(m);
         // Restart policy: what each instance runs comes back from the
         // store; instances it marks running are re-adopted when their
         // cgroup is provably ours (processes live on), every other one is
@@ -1705,6 +1707,7 @@ pub const Modules = struct {
                 .cpu_weight = meta.cpu_weight,
                 .priority = meta.priority,
                 .last_active_ms = meta.last_active_ms,
+                .live_since_ms = if (in_turn) (if (self.adm.live.get(id)) |lv| lv.started_ms else 0) else null,
             };
             if (self.cg_info.get(id)) |ci| {
                 // An evicted instance (cgroup gone) reports the last count
@@ -2037,7 +2040,7 @@ pub const Modules = struct {
     /// Journal + action dispatch + queue for the server's awaiters. The
     /// event is about instance `subject`: only its owner (and admins) may
     /// await it, and actions it fires act with the owner's rights.
-    fn publish(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, subject: []const u8) void {
+    pub fn publish(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, subject: []const u8) void {
         // Owner read now: the subject may be forgotten before dispatch (a
         // rejected request), and its events stay its owner's.
         self.hold(.{ .topic = topic, .source = source, .owner = self.owners.get(subject), .payload = payload });
@@ -4199,6 +4202,7 @@ pub const Modules = struct {
 
     fn shutdown(p: *anyopaque, a: std.mem.Allocator) void {
         const self = me(p);
+        if (self.adm.dirty) admission.saveLearner(self);
         var names: std.ArrayList([]const u8) = .empty;
         var it = self.procs.keyIterator();
         while (it.next()) |k| names.append(a, a.dupe(u8, k.*) catch continue) catch {};
@@ -5526,8 +5530,8 @@ test "a2-e2e: turn floors are fixed at admission, fit the strict pool with resid
     try std.testing.expectEqual(64 * MiB, m.floorsInUse(a));
 
     // Agent instances, claude and codex alternating. Reservations from the
-    // priors, at least memory_min: claude 128 MiB, codex 64 MiB (40 raised).
-    const names = [_][]const u8{ "c0", "x0", "c1", "x1", "c2", "x2", "c3", "x3", "c4", "x4", "x5" };
+    // priors, at least memory_min: claude 160 MiB, codex 72 MiB.
+    const names = [_][]const u8{ "c0", "x0", "c1", "x1", "c2", "x2", "x3", "c3", "x4", "x5" };
     for (names) |n| {
         try std.testing.expect(b.spawn(a, .{ .name = n }) == .ok);
         try turn_mod.writeMeta(m, a, n, .{ .kind = if (n[0] == 'c') "claude" else "codex" });
@@ -5545,21 +5549,21 @@ test "a2-e2e: turn floors are fixed at admission, fit the strict pool with resid
             return true;
         }
     };
-    // 64 + 4 x (128 + 64) = 832 MiB: c0..x3 fit; c4 (128) would make 960.
-    for (names[0..8]) |n| {
+    // 64 + 3 x 160 + 4 x 72 = 832 MiB: c0..x3 fit; c3 (160) would make 992.
+    for (names[0..7]) |n| {
         token += 1;
         try std.testing.expect(try Start.go(m, a, n, token, fake));
     }
     try std.testing.expectEqual(832 * MiB, m.floorsInUse(a));
-    const refused = admission.slots(m, a, "c4");
+    const refused = admission.slots(m, a, "c3");
     try std.testing.expect(!refused.open);
     try std.testing.expect(std.mem.indexOf(u8, refused.why, "floors") != null);
     try std.testing.expect(refused.kind_bound); // a smaller head may still fit
-    // Near the boundary: a codex (64 MiB) makes 896 MiB and fits ...
+    // Near the boundary: a codex (72 MiB) makes 904 MiB and fits ...
     token += 1;
     try std.testing.expect(try Start.go(m, a, "x4", token, fake));
-    try std.testing.expectEqual(896 * MiB, m.floorsInUse(a));
-    // ... and one more (960 > 944) does not.
+    try std.testing.expectEqual(904 * MiB, m.floorsInUse(a));
+    // ... and one more (976 > 944) does not.
     try std.testing.expect(!admission.slots(m, a, "x5").open);
 
     // The plan never squeezes the resident below its minimum.
@@ -5572,19 +5576,19 @@ test "a2-e2e: turn floors are fixed at admission, fit the strict pool with resid
     const out0 = admission.inputs(m).outstanding;
     for (0..20) |_| m.adm.learner.observe(admission.config(m), .{ .kind = .claude, .cpu_usec = 2_000_000, .peak = 250 * MiB, .wall_ms = 9000, .stall_ms = 0 });
     try std.testing.expect(m.adm.learner.mLive(admission.config(m), .claude) > 200 * MiB);
-    try std.testing.expectEqual(896 * MiB, m.floorsInUse(a));
+    try std.testing.expectEqual(904 * MiB, m.floorsInUse(a));
     try std.testing.expectEqual(out0, admission.inputs(m).outstanding);
-    try std.testing.expectEqual(128 * MiB, findInstance(try m.snapshot(a, null), "c0").?.memory_min);
+    try std.testing.expectEqual(160 * MiB, findInstance(try m.snapshot(a, null), "c0").?.memory_min);
 
     // A stale end token releases nothing; the right one releases floor and
     // reservation together (failed and timed-out turns end with learn=false;
     // a storage stop goes through the same call in turn.stopFor).
     const tok_c0 = m.adm.live.get("c0").?.token;
     admission.finished(m, "c0", tok_c0 + 999, -1, false);
-    try std.testing.expectEqual(896 * MiB, m.floorsInUse(a));
+    try std.testing.expectEqual(904 * MiB, m.floorsInUse(a));
     _ = m.turns.map.remove("c0");
     admission.finished(m, "c0", tok_c0, -1, false);
-    try std.testing.expectEqual(768 * MiB, m.floorsInUse(a));
+    try std.testing.expectEqual(744 * MiB, m.floorsInUse(a));
     try std.testing.expect(m.adm.live.get("c0") == null);
     // A replacement turn on c0 (new token, admitted at the new estimate,
     // capped at memory_max 256 MiB) is not released by the old token.
@@ -5594,7 +5598,7 @@ test "a2-e2e: turn floors are fixed at admission, fit the strict pool with resid
     try m.turns.map.put(m.gpa, "c0", fake);
     admission.started(m, "c0", .claude, -1, token, res_c0);
     admission.finished(m, "c0", tok_c0, -1, false);
-    try std.testing.expectEqual(768 * MiB + res_c0, m.floorsInUse(a));
+    try std.testing.expectEqual(744 * MiB + res_c0, m.floorsInUse(a));
     // Every end releases: all turns finish, only the resident's minimum stays.
     const End = struct { n: []const u8, t: usize };
     var ends: std.ArrayList(End) = .empty;
@@ -5606,6 +5610,34 @@ test "a2-e2e: turn floors are fixed at admission, fit the strict pool with resid
     }
     try std.testing.expectEqual(64 * MiB, m.floorsInUse(a));
     try std.testing.expectEqual(@as(u64, 0), admission.inputs(m).outstanding);
+}
+
+test "jf2-mem: the learner is saved beneath the data dir and loaded at start; a corrupt file falls back to the priors" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const m = try testModules(a, "", .{ .probe_rung = false, .use_cgroup = false });
+    defer dropTestModules(m);
+    const MiB: u64 = 1 << 20;
+    const cfg = admission.config(m);
+    for (0..30) |_| m.adm.learner.observe(cfg, .{ .kind = .codex, .cpu_usec = 1_000_000, .peak = 190 * MiB, .wall_ms = 9000 });
+    m.adm.learner.observeLive(cfg, .claude, 240 * MiB, 7);
+    const want = m.adm.learner;
+    m.adm.dirty = true;
+    admission.saveLearner(m);
+    try std.testing.expect(!m.adm.dirty);
+    m.adm.learner = .{};
+    admission.loadLearner(m);
+    try std.testing.expectEqual(want.m_live, m.adm.learner.m_live);
+    try std.testing.expectEqual(want.turns, m.adm.learner.turns);
+    try std.testing.expect(m.adm.learner.mLive(cfg, .codex) > 150 * MiB); // not the 72 MiB prior
+    // A corrupt file: ignored, priors kept.
+    const fd: i32 = @intCast(linux.openat(m.data_fd, admission.state_file, .{ .ACCMODE = .WRONLY, .TRUNC = true, .CLOEXEC = true }, 0));
+    _ = linux.write(fd, "{garbage", 8);
+    _ = linux.close(fd);
+    m.adm.learner = .{};
+    admission.loadLearner(m);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, m.adm.learner.m_live);
 }
 
 test "jf2-admit2: a turn that would push residents over max_active_instances is held (active_cap), not left to evict an idle resident" {

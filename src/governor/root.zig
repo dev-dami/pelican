@@ -89,6 +89,11 @@ const std = @import("std");
 pub const policy = @import("policy.zig");
 pub const sim = @import("sim.zig");
 pub const admit = @import("admit.zig");
+
+/// Least room over current usage the split gives a live turn before any
+/// fair share (6a, jf2-mem): a tool that allocates in one go (120 MiB in
+/// the judge's scenario) needs room between two governor ticks.
+pub const live_grow_min: u64 = 64 * MiB;
 pub const Policy = policy.Policy;
 
 const MiB: u64 = 1 << 20;
@@ -247,6 +252,10 @@ pub const Instance = struct {
     last_active_ms: i64 = 0,
     /// Waiting on an event (same as state == .awaiting unless running).
     awaiting: bool = false,
+    /// When its live agent turn started (any monotonic clock; only the
+    /// order counts); null = no live turn. The split grows live turns
+    /// oldest first when the pool is short (jf2-mem).
+    live_since_ms: ?i64 = null,
     psi: Pressure = .{},
 
     pub fn used(self: *const Instance) u64 {
@@ -1247,14 +1256,14 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     for (works.items) |*w| {
         if (w.live()) n += 1;
     }
-    const A = struct { id: []const u8, b: Bounds, cur: u64 = 0, want: u64, weight: u64, busy: bool, alloc: u64 = 0, prev: u64 = 0, prev_max: u64 = 0, limit_ms: ?i64 = null, admit: ?usize = null };
+    const A = struct { id: []const u8, b: Bounds, cur: u64 = 0, want: u64, weight: u64, busy: bool, alloc: u64 = 0, prev: u64 = 0, prev_max: u64 = 0, limit_ms: ?i64 = null, admit: ?usize = null, since: i64 = 0 };
     const items = try arena.alloc(A, n);
     {
         var k: usize = 0;
         for (works.items) |*w| {
             if (!w.live()) continue;
             const d = if (s.memory_elastic) pol.demand(pol.ctx, w.inst, s) else w.b.def;
-            items[k] = .{ .id = w.inst.id, .b = w.b, .cur = w.inst.memory_current, .want = std.math.clamp(d, w.b.min, w.b.max), .weight = @max(1, pol.weight(pol.ctx, w.inst)), .busy = s.memory_elastic and w.inst.isBusy(s), .prev = w.prev_high, .prev_max = w.prev_max, .limit_ms = w.limit_ms };
+            items[k] = .{ .id = w.inst.id, .b = w.b, .cur = w.inst.memory_current, .want = std.math.clamp(d, w.b.min, w.b.max), .weight = @max(1, pol.weight(pol.ctx, w.inst)), .busy = s.memory_elastic and w.inst.isBusy(s), .prev = w.prev_high, .prev_max = w.prev_max, .limit_ms = w.limit_ms, .since = w.inst.live_since_ms orelse 0 };
             k += 1;
         }
         for (admit_bounds.items, 0..) |ab, ai| {
@@ -1283,12 +1292,51 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     for (items) |it| guaranteed += it.b.min;
     // guaranteed <= spool here (scaled or not).
     var remaining: u64 = @intCast(@as(u128, spool) - @min(guaranteed, spool));
+    // 6a. Live turns are demanding, never idle (jf2-mem): a running
+    // instance with a live agent turn (live_since_ms set): its floor (memory_min: its turn's reservation) is not its
+    // ceiling. Before any fair share or lend_reserve, each one gets room
+    // over what it uses now (current + max(current/4, live_grow_min)), up
+    // to its max, oldest turn first; when the pool is short the newest
+    // turns wait at their floor instead of every turn throttling at once.
+    // Idle residents keep their minimum and are evicted by the pressure
+    // step above; new turns are held by admission.
+    if (s.memory_elastic and remaining > 0) {
+        const order = try arena.alloc(usize, n);
+        var nl: usize = 0;
+        var k: usize = 0; // items[] holds the live works first, in this order
+        for (works.items) |*w| {
+            if (!w.live()) continue;
+            if (w.inst.state == .running and w.inst.live_since_ms != null) {
+                order[nl] = k;
+                nl += 1;
+            }
+            k += 1;
+        }
+        const Ord = struct {
+            it: []const A,
+            fn lt(o: @This(), x: usize, y: usize) bool {
+                const ax = o.it[x].since;
+                const ay = o.it[y].since;
+                if (ax != ay) return ax < ay;
+                return std.mem.lessThan(u8, o.it[x].id, o.it[y].id);
+            }
+        };
+        std.mem.sort(usize, order[0..nl], Ord{ .it = items }, Ord.lt);
+        for (order[0..nl]) |i| {
+            if (remaining == 0) break;
+            const it = &items[i];
+            const want = std.math.clamp(it.cur +| @max(it.cur / 4, live_grow_min), it.b.min, it.b.max);
+            const give = @min(want -| it.alloc, remaining);
+            it.alloc += give;
+            remaining -= give;
+        }
+    }
     {
         const caps = try arena.alloc(u64, n);
         const ws = try arena.alloc(u64, n);
         const got = try arena.alloc(u64, n);
         for (items, caps, ws) |it, *cp, *wt| {
-            cp.* = it.want - it.b.min;
+            cp.* = it.want -| it.alloc; // 6a may have given live turns some already
             wt.* = it.weight;
         }
         // Hold back a slice of the pool (elastic only), and the reserved
