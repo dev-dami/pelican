@@ -181,6 +181,15 @@ pub const Inputs = struct {
     mem_psi: f32 = 0,
     /// Turns running now.
     live: u32 = 0,
+    /// This turn's reservation (its kind's m_live capped at the instance's
+    /// memory_max), fixed at admission; 0 = use the kind's current m_live.
+    reserve: u64 = 0,
+    /// Sum of the governor's memory floors in use: every resident's
+    /// memory_min, live turns at their stored reservation (a2-e2e).
+    floors: u64 = 0,
+    /// What those floors must fit: the governor's pool for minimums (the
+    /// pool, minus parent_reserve in strict mode); maxInt = no check.
+    floor_pool: u64 = std.math.maxInt(u64),
 };
 
 pub const Binding = enum { config, memory, cpu };
@@ -227,6 +236,10 @@ pub const Verdict = enum {
     /// Not even this turn's reservation fits the parent cgroup's headroom
     /// (memory.max - memory.current); holds the first turn too.
     headroom,
+    /// The governor's floors in use plus this turn's reservation exceed
+    /// its pool for minimums: starting it would squeeze residents below
+    /// their memory_min. Holds the first turn too.
+    floors,
 
     pub fn text(v: Verdict) []const u8 {
         return switch (v) {
@@ -236,13 +249,14 @@ pub const Verdict = enum {
             .memory_pressure => "held: memory.pressure over memory_pressure_max",
             .memory => "held: memory reservation over the high watermark",
             .headroom => "held: not enough memory headroom in the pelican cgroup (memory.max - memory.current) for this turn's reservation",
+            .floors => "held: the governor's memory floors in use plus this turn's reservation exceed its pool (residents would drop below memory_min)",
         };
     }
 
     /// Whether a refusal depends on the turn's kind (memory checks): another
     /// instance's head may still fit.
     pub fn kindBound(v: Verdict) bool {
-        return v == .memory or v == .headroom;
+        return v == .memory or v == .headroom or v == .floors;
     }
 };
 
@@ -266,14 +280,17 @@ pub const Gate = struct {
     /// May one more turn of `kind` start now? Does not change state.
     pub fn decide(g: *const Gate, cfg: Config, l: *const Learner, lim: Limit, in: Inputs, kind: Kind) Verdict {
         if (in.live >= lim.k) return .full;
+        const need_turn: u64 = if (in.reserve > 0) in.reserve else l.mLive(cfg, kind);
         // The parent's real headroom binds every turn, the first included:
         // a turn that cannot fit would only be OOM-killed.
-        if (@as(u128, in.outstanding) + l.mLive(cfg, kind) > in.headroom) return .headroom;
+        if (@as(u128, in.outstanding) + need_turn > in.headroom) return .headroom;
+        // So do the governor's floors: its split never goes below them.
+        if (@as(u128, in.floors) + need_turn > in.floor_pool) return .floors;
         if (in.live == 0) return .admit; // progress guarantee (PSI only)
         if (g.cpu_held) return .cpu_pressure;
         if (g.mem_held) return .memory_pressure;
         if (in.used > 0 and in.high > 0) {
-            const need = @as(u128, in.used) + in.outstanding + l.mLive(cfg, kind);
+            const need = @as(u128, in.used) + in.outstanding + need_turn;
             if (need > in.high) return .memory;
         }
         return .admit;
@@ -383,6 +400,15 @@ pub fn Queue(comptime T: type) type {
             return e;
         }
 
+        /// Remove the entry at `i` as dispatched past a head that was
+        /// skipped (its kind did not fit memory): the cursor stays, so the
+        /// skipped head is still first in round-robin order next time,
+        /// instead of waiting a whole cycle behind the one dispatched
+        /// (a2-e2e: one memory refusal cost a claude turn ~60 s at N=200).
+        pub fn takeKeepCursor(q: *Self, i: usize) Entry {
+            return q.items.orderedRemove(i);
+        }
+
         /// Index of the oldest entry that arrived at or before `cutoff_ms`.
         pub fn expired(q: *const Self, cutoff_ms: i64) ?usize {
             for (q.items.items, 0..) |e, i| if (e.arrived_ms <= cutoff_ms) return i;
@@ -471,6 +497,21 @@ test "gate: the memory reservation counts what live turns may still grow into" {
     try testing.expectEqual(Verdict.memory, g.decide(cfg, &l, lim, in, .claude));
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex)); // 700 + 200 + 40
     in.used = 0; // unknown: no check
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+}
+
+test "gate: governor floors in use plus the stored reservation must fit the floor pool, first turn too" {
+    const cfg: Config = .{};
+    const l: Learner = .{};
+    const lim = limit(.{ .max_live_turns = 100 }, &l, .{ .pool = 8 * GiB, .cpus = 4 });
+    const g: Gate = .{};
+    var in: Inputs = .{ .pool = 1200 * MiB, .cpus = 4, .live = 0, .floors = 904 * MiB, .floor_pool = 944 * MiB };
+    try testing.expectEqual(Verdict.floors, g.decide(cfg, &l, lim, in, .claude)); // 904 + 128
+    try testing.expect(Verdict.floors.kindBound());
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex)); // 904 + 40 = 944
+    in.reserve = 41 * MiB; // a stored reservation wins over the kind's estimate
+    try testing.expectEqual(Verdict.floors, g.decide(cfg, &l, lim, in, .codex));
+    in.floor_pool = std.math.maxInt(u64); // unknown: no check
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
 }
 
@@ -611,6 +652,26 @@ test "queue: busy instance's later entries never jump its head; remove and expir
     try testing.expectEqual(@as(?u32, 2), q.position(t3));
     try testing.expectEqual(@as(?usize, 0), try q.pick(arena.allocator(), {}, notBusy));
     try testing.expect(q.remove(999) == null);
+}
+
+test "queue: a head skipped for memory keeps its round-robin turn (takeKeepCursor)" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var q: Queue(u8) = .{};
+    defer q.deinit(gpa);
+    for ([_][]const u8{ "a", "m", "x", "m", "x", "a" }, 0..) |n, i| _ = try q.push(gpa, 10, n, @intCast(i), 0);
+    _ = q.take(0); // "a" dispatched: cursor at "a"
+    // Heads after "a": m, x. "m" does not fit; "x" is dispatched past it.
+    const hs = try q.heads(arena.allocator(), {}, notBusy, 16);
+    try testing.expectEqualStrings("m", q.items.items[hs[0]].inst);
+    _ = q.takeKeepCursor(hs[1]); // x
+    // Next round "m" is still first (with take() it would wrap behind "a").
+    const hs2 = try q.heads(arena.allocator(), {}, notBusy, 16);
+    try testing.expectEqualStrings("m", q.items.items[hs2[0]].inst);
+    _ = q.take(hs2[0]);
+    const hs3 = try q.heads(arena.allocator(), {}, notBusy, 16);
+    try testing.expectEqualStrings("x", q.items.items[hs3[0]].inst); // after "m"
 }
 
 test "queue: heads lists every instance's head in round-robin order (no head-of-line blocking)" {

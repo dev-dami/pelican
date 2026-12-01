@@ -1046,7 +1046,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     going = true;
     t.notices = t.dupeAll(notices.items);
     t.pid_record = g == null;
-    admission.started(m, name, kind, t.cg_fd, @intFromPtr(t));
+    admission.started(m, name, kind, t.cg_fd, @intFromPtr(t), admission.reservation(m, name, switch (kind) {
+        .claude => .claude,
+        .codex => .codex,
+    }));
     m.say("turn on {s}: {s} started (session {s})", .{ name, @tagName(kind), am.session orelse "new" });
     return .{ .ok = h };
 }
