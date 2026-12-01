@@ -469,7 +469,11 @@ MiB)` (`turn_failed`) when the kernel OOM-killed it and the governor
 evicted it, `turn stopped: evicted by the governor: <reason> (...)`
 (`invalid_state`) for another eviction, else `turn stopped: instance
 stopped (hibernated, destroyed or evicted)` (`invalid_state`); nothing is
-saved. A session id the CLI prints that
+saved. Exception: when the CLI had already reported success (journaled as
+the turn's `agent.result` with `ok:true`) before the stop, the agent's work
+is done and the stop only killed leftover processes, so the turn succeeds:
+the reply is the usual result with `stopped_after_result` naming the cause,
+and the session is saved if the instance still exists. A session id the CLI prints that
 is not `[A-Za-z0-9._:-]{1,128}` (no leading `-`) fails the turn
 (`turn_failed`) and is never saved. A cancelled turn (client gone, daemon stopping) is
 killed. The CLI session id is saved in `agent.json` only when the CLI can
@@ -586,8 +590,9 @@ the row's `last_result` (the daemon keeps each agent instance's last
 `agent.result` / `turn.error` in memory: `ok`, `code`, `message` cut to
 512 bytes, `ended_ms` wall time; forgotten on destroy or respawn). Each
 journaled `agent.result` (also the `daemon restarted` one a restart
-records) is saved in `instances/<n>/last_result` and loaded when the daemon
-starts, so `await`, `status` (`last turn:` line) and `list` still show it
+records) is saved in `instances/<n>/last_result` (durably, before the turn
+marker records its seq; a file that is not a regular file owned by the
+daemon or is over 4 KiB is ignored) and loaded when the daemon starts, so `await`, `status` (`last turn:` line) and `list` still show it
 after a restart: exit 0 if `ok`, else 1. With no last result known it
 exits 3. A `--timeout` that runs out before the result exits 124, even
 after events were shown.

@@ -716,11 +716,17 @@ turn timeout.
   (tmp + rename), loaded into the server's last results at start
   (`Backend.last_results`). A spawn creates the instance dir with
   `agent.json` (for `--agent`) and a `spawn.incomplete` marker inside it
-  before the store's atomic rename; the marker goes once the spawn
-  answers. A restart removes any instance still marked (the daemon died
-  mid-spawn; its client never got an answer), unless its program was
-  re-adopted. Test hook: `PELICAN_TEST_CRASH_AT=spawn` SIGKILLs the daemon
-  right after the create. Empty instance cgroups found at start are
+  before the store's atomic rename; the marker goes (unlink + instance dir
+  fsync) before the spawn answers success. A restart removes any instance
+  still marked (the daemon died mid-spawn; its client never got an
+  answer), unless its program was re-adopted (then only the marker goes,
+  durably; if that fails it is logged and the instance stays adopted). A
+  rollback that fails (cgroup or dir not removable) marks the instance
+  broken: every request on it but `destroy` is refused with a message
+  saying so. `last_result` is written (fsynced) before `turn.running`
+  records the seq. Test hook (compiled in only with `-Dtest-hooks`, the
+  Debug default): `PELICAN_TEST_CRASH_AT=spawn` SIGKILLs the daemon right
+  after the create. Empty instance cgroups found at start are
   removed and logged as one count, not as killed leftovers.
   `instances/<n>/turn.running` is written before the CLI can run; the
   turn's one `<i>.agent.result` is journaled when sent
