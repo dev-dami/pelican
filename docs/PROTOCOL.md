@@ -243,6 +243,48 @@ running without them.
 %, null = unknown) and `gate` (`open` or why turns wait). The same numbers
 appear as `turns: ...` lines in `details`.
 
+### metrics
+
+Compact numbers for `pelican top` and `pelican metrics` (card c4-top). Any
+admitted peer may call it; rows are filtered like `list` (a non-admin gets
+only instances it owns, `hidden` counts the rest), while `host` and
+`counters` are host-wide. Optional param `rows` (bool, default true): false
+drops the rows (header numbers only).
+
+```
+> {"v":1,"id":5,"method":"metrics"}
+< {"v":1,"id":5,"result":{"now_ms":1764427000000,
+   "host":{"mem_total":8326909952,"mem_available":3516227584,"swap_total":8589930496,"swap_used":3410550784,
+           "budget":6442450944,"used":1032192,"psi_cpu":45.7,"psi_mem":1.9,"psi_io":25.5,
+           "live_turns":1,"turn_limit":19,"queued_turns":0,"wait_p50_ms":0,"wait_p95_ms":0,
+           "storage_used":0,"storage_limit":64424509440,"instances":2,"uptime_ms":2183,"restarts":0},
+   "counters":{"turns":[[1,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0]],"wait_buckets":[1,0,0,0,0,0,0,0,0,0,0,0],
+               "wait_sum_ms":0,"wait_count":1,"tokens":[5321,0,0],"requests":[2,0,0]},
+   "cols":["name","owner","kind","state","mem","mem_max","cpu_usec","storage","storage_max","tokens_today","tokens_in","tokens_out","requests","last_turn_ms"],
+   "rows":[["ia",0,"claude","turn",1048576,201326592,151000,0,67108864,5321,5000,321,2,1764426999000]],
+   "hidden":0,"per_instance":true}}
+```
+
+- `host`: `/proc/meminfo` (bytes), the pool (`budget` = `host.memory`,
+  `used` = the pelican cgroup's `memory.current`), host-wide PSI some avg10
+  (%, `null` = unknown), turns live / K / queued, queue wait p50/p95 (ms,
+  over the last 1024 starts and the turns still waiting), measured instance
+  storage and `host.storage`, uptime and daemon restarts.
+- `counters.turns[kind][result]`: kind order `claude, codex, other`; result
+  order `ok, failed, error, timeout, cancelled`. `wait_buckets`: turns per
+  queue-wait bucket with upper bounds 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120,
+  300, 600 s and +Inf (not cumulative). `tokens` / `requests`: gateway
+  totals per kind, destroyed instances included.
+- `rows`: arrays in `cols` order (about 120 bytes each, so 1500 instances
+  fit one line). `state`: `running turn queued parked reclaimed hibernated
+  evicted frozen-storage idle failed`. `cpu_usec` is the instance cgroup's
+  cumulative `usage_usec` (CPU % comes from two samples). A newer daemon may
+  append columns; clients ignore extra ones.
+
+The Prometheus text (`pelican metrics`, `[metrics] listen`) is rendered from
+the same snapshot (`src/protocol/metrics.zig`); docs/INSTALL.md lists the
+families.
+
 ### list
 
 ```

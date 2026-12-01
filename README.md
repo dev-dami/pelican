@@ -106,6 +106,23 @@ The reply streams to stdout, tool calls to stderr; `--json` prints every
 `helper.agent.*` event. `pelican await 'helper.agent.*'` watches turns from
 elsewhere.
 
+## Watching the host: `pelican top` and metrics
+
+```sh
+pelican top                          # live view, refreshes every second (q quit, s sort, f filter)
+pelican top --once --sort mem        # one plain snapshot (also what you get without a TTY)
+pelican top --json                   # the raw numbers
+pelican metrics                      # Prometheus text
+```
+
+The header shows pool memory and headroom, swap, host PSI, live turns / K,
+the turn queue with its p50/p95 wait, storage, and gateway req/s and tokens
+today; one row per instance (owner, agent kind, state, memory, CPU %,
+storage, tokens, last turn). A non-admin sees only their own instances. An
+optional Prometheus endpoint (`[metrics] listen = "127.0.0.1:9464"`, off by
+default) serves the same numbers; see
+[docs/INSTALL.md](docs/INSTALL.md#monitoring-pelican-top-and-metrics).
+
 ## Docs
 
 - [Install](docs/INSTALL.md): root and rootless installs, isolation rungs, uninstall
@@ -117,6 +134,6 @@ elsewhere.
 
 Pre-alpha, heading for `v0.1.0-alpha.1`. One static binary (about 1.05 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
 
-Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`, `hibernate`/`resume`, `destroy`, `list`/`status`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
+Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`, `hibernate`/`resume`, `destroy`, `list`/`status`, `top`/`metrics`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
 
 Known open issues are tracked by the maintainers; install steps are in [docs/INSTALL.md](docs/INSTALL.md). Open questions: license (alpha builds are all rights reserved) and public release hosting.

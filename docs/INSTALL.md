@@ -301,6 +301,77 @@ estimates by at most 1.41x. All keys apply live
 `pelican turn --detach` returns once the turn is queued or started; follow it
 with `pelican await '<name>.*'`.
 
+### Monitoring: `pelican top` and metrics
+
+`pelican top` is a live view over the daemon socket, refreshed every second.
+It needs no curses: raw ANSI, so it works over plain ssh. Keys: `q` quit,
+`s` / `S` next / previous sort key (instance, owner, kind, state, mem, cpu,
+storage, tokens, last), `f` filter (`state=turn`, `owner=1000`,
+`kind=codex`, or just `turn`), `F` clear the filter, space refresh now.
+
+```text
+pelican top - up 3h12m, 1500 instances, restarts 0
+Mem: pool 3.1G/6.0G headroom 2.9G; host avail 3.3G/7.8G  Swap: 1.0G/8.0G
+PSI some avg10: cpu 12.0% mem 0.4% io 1.1%  Storage: 41G/60G
+Turns: live 19/19, queued 212 (wait p50 4.1s p95 38.0s), finished 18211
+Gateway: 31.5 req/s, 410K requests, tokens today 52M
+sort mem, filter none, 1500 shown   q quit  s sort  f filter
+INSTANCE                    OWNER KIND   STATE              MEM   CPU% STORAGE TOK/DAY  TOKENS  LAST
+review-0042                  1000 claude turn             182M   61.0     12M     41K    1.2M    0s
+```
+
+States: `running` (a program runs), `turn` (an agent turn runs now),
+`queued` (waiting for a turn slot or a spawn), `hibernated` (evicted: no
+RAM, session on disk), `evicted` (stopped by storage enforcement where there
+is no cgroup to freeze), `frozen-storage` (frozen over `instance.storage_max`
+or `host.storage`), `idle`, `failed` (the launch failed). `parked` and
+`reclaimed` belong to the park ladder (v0.4) and appear once it lands.
+CPU % is one CPU = 100, from two samples. LAST is the age of the last turn
+(or last activity).
+
+Without a TTY, or with `--once`, it prints one plain snapshot (two samples
+500 ms apart, for CPU % and req/s) and exits; `--json` prints the raw
+`metrics` answer (docs/PROTOCOL.md). Root and the daemon's user see every
+instance; any other socket user sees only their own rows (the header's
+host-wide numbers still count all, and say how many rows are hidden).
+
+`pelican metrics` prints Prometheus text (format 0.0.4). The daemon can also
+serve it, off by default:
+
+```toml
+[metrics]
+listen = "127.0.0.1:9464"   # "" = off; numeric host:port, IPv6 as "[::1]:9464"
+per_instance = false        # add instance/owner labelled series
+```
+
+`GET /metrics` (or `/`) answers; other paths 404, other methods 405. There
+is no auth, so keep it on loopback and scrape through an ssh tunnel or a
+local agent: `pelican doctor` warns when `listen` is not a loopback address.
+At most 8 scrapes at once, 5 s each. The key is read at daemon start
+(restart to change it). Families: `pelican_turns_total{kind,result}`
+(result `ok`, `failed`, `error`, `timeout`, `cancelled`),
+`pelican_turn_queue_wait_seconds` (histogram), `pelican_turns_live`,
+`pelican_turns_limit`, `pelican_turn_queue_depth`,
+`pelican_instances{state}`, `pelican_memory_bytes{kind}` (budget, used,
+host_total, host_available), `pelican_swap_bytes{kind}`,
+`pelican_pressure_some_avg10{resource}`, `pelican_storage_bytes{kind}` (used,
+limit), `pelican_gateway_tokens_total{kind}`,
+`pelican_gateway_requests_total{kind}`, `pelican_gateway_tokens_today`,
+`pelican_daemon_restarts_total`, `pelican_daemon_uptime_seconds`. With
+`per_instance = true` (or `pelican metrics --per-instance`):
+`pelican_instance_memory_bytes`, `pelican_instance_cpu_seconds_total`,
+`pelican_instance_storage_bytes`, `pelican_instance_tokens_total` and
+`pelican_instance_state`, each labelled `instance` and `owner` (one series
+per instance each: mind the cardinality at 1500 instances). Gateway token
+counters keep the totals of destroyed instances the daemon saw, so they only
+go up while it runs; `pelican_daemon_restarts_total` counts starts on this
+data dir (`<data dir>/daemon.starts`).
+
+Cost: nothing runs per tick. A `metrics` request or a scrape lists every
+instance once (the same work as `pelican list`) and builds the answer; at
+1500 instances the build is about 1 ms and the JSON about 180 KB (see the
+bench test in `src/daemon/metrics.zig`).
+
 ### Changing settings on a running daemon
 
 ```sh
