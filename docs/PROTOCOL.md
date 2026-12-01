@@ -499,7 +499,10 @@ stdout.
 
 ### write
 
-There are two forms. Both accept `append: true`.
+There are two forms. Both accept `append: true`, and `home: true`: `path`
+is then in the instance's agent home (a turn's `$HOME`) instead of its
+workspace; only an empty write (a truncate, to free space in an instance
+over its storage limit) is accepted with it, anything else is `bad_params`.
 
 The base64 form fits in one line:
 

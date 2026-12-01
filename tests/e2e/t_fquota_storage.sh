@@ -126,11 +126,16 @@ diag()  { sed 's/^/# /' <<<"$*"; }
 P()     { timeout 60 "$PELICAN" "$@"; }
 
 # $1 = tag (dir under $work, cgroup suffix), $2 = data dir, $3 = storage_max, $4 = host.storage
+# The hard path names its data dir with runtime.data_dir in the config, as
+# INSTALL's hard-quota recipe says (jf2-root2), not PELICAN_DATA_DIR.
+cfg_dd=""
 start_daemon() {
   local tag="$1"
   export PELICAN_CONFIG_DIR="$work/$tag/etc" PELICAN_DATA_DIR="$2" PELICAN_RUN_DIR="$work/$tag/run"
   mkdir -p "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"
   chmod 700 "$PELICAN_RUN_DIR" "$PELICAN_DATA_DIR"
+  cfg_dd=""
+  if [[ $tag == hard ]]; then cfg_dd="$2"; unset PELICAN_DATA_DIR; fi
   write_config "$3" "$4"
   local dargs=(daemon --foreground)
   [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg_base-$tag")
@@ -151,6 +156,7 @@ write_config() {
     printf '[host]\nstorage = "%s"\n\n[instance]\nstorage_max = "%s"\n' "$2" "$1"
     [[ -n "${3:-}" ]] && printf 'inodes_max = %s\n' "$3"
     [[ $is_root -eq 1 ]] && printf '\n[security]\nsandbox_user = "%s"\n' "$sb"
+    [[ -n "$cfg_dd" ]] && printf '\n[runtime]\ndata_dir = "%s"\n' "$cfg_dd"
   } >"$PELICAN_CONFIG_DIR/pelican.toml"
 }
 
@@ -256,8 +262,13 @@ await_after instance.storage_exceeded "$work/ex2.out" P exec q1 -- dd if=/dev/ze
 arc=$?
 [[ $arc -eq 0 ]] && ok "over the limit again" || { notok "over again"; diag "$(cat "$work/ex2.out")"; }
 write_config 40MiB 64MiB
-await_after instance.storage_ok "$work/ok2.out" P config reload
-arc=$?
+P await instance.storage_ok --timeout 20s >"$work/ok2.out" 2>&1 & ap=$!
+sleep 0.3
+P config reload >/dev/null 2>&1
+# jf2-root2: the verdict follows the new limit at once, not at the next scan.
+st_now="$(P status q1 2>&1)"; ex_now="$(P exec q1 -- echo now 2>&1)"
+wait "$ap"; arc=$?
+if ! grep -q 'OVER LIMIT' <<<"$st_now" && ! grep -q 'over its storage limit' <<<"$ex_now"; then ok "right after the reload: status not over the limit, exec not refused for storage"; else notok "verdict lags the reload"; diag "$st_now"; diag "$ex_now"; fi
 revive q1
 out="$(P exec q1 -- echo alive 2>&1)"
 if [[ $arc -eq 0 && "$out" == alive ]]; then ok "reload raising storage_max: storage_ok, exec works"; else notok "recover by reload"; diag "await rc=$arc $(cat "$work/ok2.out")"; diag "$out"; fi
@@ -319,6 +330,8 @@ else
   if [[ $loop_ok -eq 1 ]]; then
     diag "hard path on a loop-mounted $loop_fs with prjquota"
     if start_daemon hard "$loop_mnt/data" 20MiB 100MiB; then ok "daemon up (prjquota data dir)"; else notok "daemon up (hard)"; fi
+    sj="$(P status --json 2>&1)"
+    grep -qF "\"data_dir\":\"$loop_mnt/data\"" <<<"$sj" && ok "runtime.data_dir in the config is the data dir (status shows it)" || { notok "runtime.data_dir honoured"; diag "$sj"; }
     P image create minimal >/dev/null 2>&1 || diag "image create minimal failed (hard)"
     st="$(P status 2>&1)"
     if grep -q '^storage: hard (project quota)' <<<"$st"; then ok "status reports the hard mechanism"; else notok "status reports hard"; diag "$st"; fi

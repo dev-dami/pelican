@@ -464,6 +464,12 @@ the prefix (`<prefix>/usr/local/share/pelican/install.sh` as root).
 A plain `--uninstall` keeps the copy next to the data and the record, so you
 can `--purge` later. `--purge` removes it last.
 
+`--purge` removes only files the installer put in the config dir
+(`/etc/pelican` as root). API key files you added there (`claude.key`,
+`openai.key`, ...) and anything else stay, and the uninstall says so:
+`kept /etc/pelican (config and API keys: claude.key ...); ... remove it by
+hand if you want them gone: rm -r /etc/pelican`.
+
 `--purge` also removes what the daemon leaves behind, which no record lists:
 `pelican.toml.lock` in the config dir, and `pelican.pid`, `pelican.sock`,
 `drift.json`, `payloads/` and finally `pelican.lock` in the run dir; then the run dir itself
@@ -637,15 +643,28 @@ cgroup), it is evicted (processes killed, files kept).
 `instance.storage_exceeded` is published, and `exec`, `resume`, queued
 launches, action execs and growing `write`s are refused with a message
 saying how to recover. An `exec` still running when the instance is frozen
-does not hang with it: it is killed and the client gets `exec stopped:
-instance frozen: storage limit exceeded (...)` (non-zero exit); a running
-agent turn is stopped. RLIMIT_FSIZE (= storage_max) stops any single file
+does not hang with it: every process of that exec's session is killed (the
+background children of `sh -c 'dd ... & ...; wait'` too, so none of them
+keeps a file open), and the client gets `exec stopped: instance frozen:
+storage limit exceeded (...)` (non-zero exit). A running agent turn is
+stopped and ends with `turn stopped: instance over its storage limit (X of
+Y)`. RLIMIT_FSIZE (= storage_max) stops any single file
 from growing past the limit between scans; on a root daemon soft = hard, so
 the instance cannot raise it.
 
-To recover, free space (`pelican write <name> <file> < /dev/null` empties a
-file; deleting under the data dir works too) or raise the limit and run
-`pelican config reload`. The next scan publishes `instance.storage_ok` and
+To recover (the refusal lists the ways that work for that instance):
+
+- empty workspace files: `pelican write <name> <file> < /dev/null`;
+- agent instances (no `exec`; their turns write into the agent home, the
+  turn's `$HOME`): `pelican write <name> --home <file> < /dev/null` empties
+  a file there (path relative to `$HOME`; `--home` takes only an empty
+  write);
+- deleting under the data dir as root works too;
+- or raise `instance.storage_max` / `instance.inodes_max` and run `pelican
+  config reload`: the verdict follows the new limit at once (from the last
+  measurement), the rescan confirms it.
+
+The next scan publishes `instance.storage_ok` and
 thaws the instance (also when its stop never completed, e.g. a turn that
 did not die in time; a failed thaw is retried every tick) (an evicted one is resumed with `pelican resume`). The
 daemon only thaws a freeze it made: it records it in the instance dir
@@ -676,7 +695,15 @@ reload` fails with the instances that keep their old limit.
 
 To get hard quotas on a dedicated data disk: `mkfs.xfs /dev/sdX` (or
 `mkfs.ext4 -O quota,project`, which needs the kernel's `quota_v2` module),
-mount it with `prjquota`, and point `runtime.data_dir` at it.
+mount it with `prjquota`, and point `runtime.data_dir` at it, then restart
+the daemon. The data dir is chosen as `--data-dir` > `PELICAN_DATA_DIR` >
+`runtime.data_dir` > the default (`/var/lib/pelican` as root), for root and
+rootless daemons, `pelican image` and `pelican doctor` alike; `pelican
+status --json` shows the one in use (`data_dir`). The daemon refuses to
+start when `runtime.data_dir` names another dir while the default one still
+holds instances (they would vanish from view): stop the daemon, move the
+old dir's contents (`mv /var/lib/pelican/* /mnt/pelican/`), then start it.
+A move between two configured dirs is not detected: move the data first.
 
 ## Disk full
 

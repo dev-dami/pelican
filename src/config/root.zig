@@ -1086,7 +1086,7 @@ pub const default_template =
     \\max_instances = 1000       # persistent instances, active or not
     \\max_active_instances = 64  # running at once; must be <= max_instances
     \\max_pending_events = 100000
-    \\data_dir = ""              # empty = platform default
+    \\data_dir = ""              # empty = platform default; --data-dir and PELICAN_DATA_DIR win; restart to apply
     \\
     \\[instance]
     \\# Per-instance limits. Need memory_min <= memory_default <= memory_max <= host.memory.

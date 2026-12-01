@@ -133,9 +133,20 @@ st="$(P status s1 2>&1)"
 if grep -q 'OVER LIMIT' <<<"$st" && grep -Eq '^storage: [0-9.]+MiB / 64MiB' <<<"$st"; then ok "soft: status s1 shows the home's usage, over the limit"; else notok "soft: status s1 over limit"; diag "$st"; fi
 used=$(grep -Eo '^storage: [0-9.]+MiB' <<<"$st" | grep -Eo '[0-9.]+')
 [[ -n $used && ${used%.*} -ge 64 && $((kib / 1024)) -ge 64 ]] && ok "soft: reported usage ($used MiB) matches the home on disk ($((kib / 1024)) MiB)" || notok "soft: usage $used MiB vs du $((kib / 1024)) MiB"
+grep -Eq 'turn stopped: instance over its storage limit \([0-9.]+MiB of 64MiB\)' "$work/s1.t1.out" \
+  && ok "soft: the stopped turn says 'turn stopped: instance over its storage limit (X of 64MiB)'" \
+  || { notok "soft: stopped turn message"; diag "$(tail -3 "$work/s1.t1.out")"; }
 out="$(P turn s1 "again" 2>&1)"; rc=$?
 [[ $rc -ne 0 ]] && grep -q 'storage limit' <<<"$out" && ok "soft: the next turn is refused with the storage reason" || { notok "soft: next turn refused"; diag "rc=$rc $out"; }
-rm -f "$PELICAN_DATA_DIR/instances/s1/agent/big1" "$PELICAN_DATA_DIR/instances/s1/agent/big2"
+grep -qF 'pelican write s1 --home <path> < /dev/null' <<<"$out" && grep -q 'config reload' <<<"$out" \
+  && ok "soft: the agent refusal lists write --home and raising the limit" || { notok "soft: agent ways out"; diag "$out"; }
+# The way out it names: empty the turn's files in the agent home.
+P await instance.storage_ok --timeout 40s >"$work/so.out" 2>&1 & ap=$!; sleep 0.3
+o1="$(P write s1 --home big1 </dev/null 2>&1)" && o2="$(P write s1 --home big2 </dev/null 2>&1)"; wrc=$?
+wait "$ap"; arc=$?
+if [[ $wrc -eq 0 && $arc -eq 0 ]] && ! grep -q 'OVER LIMIT' <<<"$(P status s1 2>&1)"; then ok "soft: write --home < /dev/null frees the agent home -> instance.storage_ok"; else notok "soft: write --home recovery (write rc=$wrc await rc=$arc)"; diag "${o1:-} ${o2:-} $(cat "$work/so.out")"; fi
+out="$(echo x | P write s1 --home big1 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && grep -q 'only empties a file' <<<"$out" && ok "soft: write --home with data is refused" || { notok "soft: write --home with data"; diag "rc=$rc $out"; }
 P destroy s1 >/dev/null 2>&1
 
 # --- overshoot: six parallel writers against 64MiB ---
@@ -150,9 +161,20 @@ peak_kib=$(du -sk "$PELICAN_DATA_DIR/instances/w1/workspace" 2>/dev/null | awk '
 diag "six writers: exec rc=$erc after $(((t1 - t0) / 1000000)) ms; workspace ${peak_kib}KiB at the freeze ($(tail -1 "$work/w1.out"))"
 if [[ $((peak_kib / 1024)) -lt 128 ]]; then ok "overshoot bounded: $((peak_kib / 1024)) MiB against 64MiB (< 2x)"; else notok "overshoot $((peak_kib / 1024)) MiB against 64MiB"; fi
 if [[ $erc -ne 0 ]] && grep -q 'instance frozen: storage limit exceeded' "$work/w1.out"; then ok "the exec running at the freeze ends with 'instance frozen: storage limit exceeded'"; else notok "frozen exec message"; diag "rc=$erc $(cat "$work/w1.out")"; fi
-# A slower writer that keeps going (fresh instance: w1's frozen writers
-# still hold their files open): it must not hang past the freeze.
-out="$(P destroy w1 2>&1)" || { notok "destroy a storage-frozen instance"; diag "$out"; }
+# jf2-root2: the whole exec session is killed, not only its leader, so the
+# background dd's no longer hold their files and emptying them recovers.
+for _ in $(seq 30); do pgrep -f 'of=/workspace/p[1-6] ' >/dev/null || break; sleep 0.1; done
+left_dd=$(pgrep -fc 'of=/workspace/p[1-6] ' 2>/dev/null || true)
+[[ ${left_dd:-0} -eq 0 ]] && ok "storage stop killed every dd of the exec session" || { notok "storage stop left $left_dd dd of the exec session"; diag "$(pgrep -af 'of=/workspace/p')"; }
+out="$(P exec w1 -- true 2>&1)"
+grep -qF 'pelican write w1 <path> < /dev/null' <<<"$out" && ok "the program instance refusal lists write and raising the limit" || { notok "program ways out"; diag "$out"; }
+P await instance.storage_ok --timeout 40s >"$work/wo.out" 2>&1 & ap=$!; sleep 0.3
+for i in 1 2 3 4 5 6; do P write w1 "p$i" </dev/null >/dev/null 2>&1; done
+wait "$ap"; arc=$?
+out="$(P exec w1 -- echo thawed 2>&1)"; rc=$?
+if [[ $arc -eq 0 && $rc -eq 0 && $out == thawed ]]; then ok "emptying the files recovers the instance (storage_ok, exec runs again)"; else notok "recovery after emptying (await rc=$arc exec rc=$rc)"; diag "$out $(cat "$work/wo.out")"; fi
+# A slower writer that keeps going: it must not hang past the freeze.
+out="$(P destroy w1 2>&1)" || { notok "destroy w1"; diag "$out"; }
 P spawn w2 --image host -- /bin/sh -c 'while :; do sleep 1; done' >/dev/null 2>&1
 sleep 2.5
 s=$(date +%s)
