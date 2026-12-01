@@ -303,8 +303,8 @@ then stream as usual. Defaults suit most hosts:
 [governor]
 max_live_turns = 0            # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn)
 turn_memory_estimate = "0"    # per-turn memory; "0" = per agent (claude 128MiB, codex 40MiB)
-cpu_pressure_max = 40.0       # cpu.pressure some avg10 (%) of the pelican cgroup that holds the queue; 0 = off
-memory_pressure_max = 30.0    # memory.pressure some avg10 (%) that holds the queue; 0 = off
+cpu_pressure_max = 40.0       # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
+memory_pressure_max = 20.0    # memory.pressure full avg10 (%) that holds the queue; 0 = off
 max_queued_turns = 10000      # past it `turn` is refused (limit_reached)
 queue_timeout = "10m"         # a turn queued this long fails; "0s" = never
 ```
@@ -314,8 +314,16 @@ finished turn's CPU time, memory peak and length from its cgroup. The CPU
 budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
 online CPUs; memory is `host.memory` minus the daemon, and each turn's
 estimate must also fit under the high watermark and in the pelican cgroup's
-real headroom (`memory.max - memory.current`, its parents included), the
-first turn too. Each turn's reservation (its kind's estimate when it is
+real headroom (`memory.max` minus committed memory, its parents included),
+the first turn too. Committed memory is `memory.current` without
+reclaimable page cache and slab (`active_file`, `inactive_file`,
+`slab_reclaimable` in memory.stat), so a busy file cache does not hold
+turns. The PSI gate reads `full` avg10, the share of time every task in the
+pelican cgroup was stalled at once, not `some`: on a shared VPS `some`
+mostly reflects the neighbours' load. A turn that would make one more
+resident instance while `runtime.max_active_instances` are already resident
+waits (`held: runtime.max_active_instances ...`) rather than evicting an
+idle one; the first turn always starts. Each turn's reservation (its kind's estimate when it is
 admitted, at least `instance.memory_min`, at most the instance's memory_max)
 is fixed for the turn and is also the governor's memory floor for its
 instance, so a running turn is never squeezed below it; a turn waits while

@@ -226,7 +226,7 @@ pub const Governor = struct {
     /// PSI some avg10 (%) of the Pelican cgroup at or above which queued
     /// turns wait (resume under 3/4 of it); 0 = gate off.
     cpu_pressure_max: f64 = 40,
-    memory_pressure_max: f64 = 30,
+    memory_pressure_max: f64 = 20,
     /// Turns waiting at once; past it `turn` is refused (limit_reached).
     max_queued_turns: u32 = 10_000,
     /// A turn queued this long fails with `timeout` (0 = never).
@@ -1126,8 +1126,8 @@ pub const default_template =
     \\# Agent turn admission: only K turns run at once, the rest queue (fair across instances).
     \\max_live_turns = 0         # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn), learned
     \\turn_memory_estimate = "0"  # per-turn memory; "0" = per agent (claude 128MiB, codex 40MiB)
-    \\cpu_pressure_max = 40.0    # cpu.pressure some avg10 (%) of the pelican cgroup that holds the queue; 0 = off
-    \\memory_pressure_max = 30.0 # memory.pressure some avg10 (%) that holds the queue; 0 = off
+    \\cpu_pressure_max = 40.0    # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
+    \\memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue; 0 = off
     \\max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
     \\queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
     \\

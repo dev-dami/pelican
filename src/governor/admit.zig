@@ -16,17 +16,50 @@
 //!
 //! A turn may start only when all of these hold (`Gate.decide`):
 //!   1. live < K;
-//!   2. cpu.pressure and memory.pressure "some avg10" of the Pelican parent
+//!   2. cpu.pressure and memory.pressure "full avg10" of the Pelican parent
 //!      cgroup are under cpu_pressure_max / memory_pressure_max. Hysteresis:
 //!      once over, the gate stays shut until both are under 3/4 of their
 //!      max. Unknown (NaN) PSI counts as pressure;
-//!   3. the memory reservation fits the governor budget: parent
-//!      memory.current + what live turns may still grow into (their m_live
-//!      minus what they use now) + this turn's m_live <= the high watermark
-//!      of host.memory.
-//! Progress guarantee: with no turn live, one turn may always start (else a
-//! host loaded by something else would park the queue until every turn
-//! timed out). That single turn is still bounded by its instance limits.
+//!   3. the memory reservation fits the governor budget: parent committed
+//!      memory + what live turns may still grow into (their reservation
+//!      minus what they commit now) + this turn's reservation <= the high
+//!      watermark of host.memory, and fits the parent's headroom
+//!      (memory.max - committed, up its ancestors) and the governor's floor
+//!      pool;
+//!   4. a turn that makes its instance a resident (an agent-only instance
+//!      with no program, or an evicted one) finds a free max_active slot:
+//!      else the governor would evict an idle resident to fit it
+//!      (`active_cap`).
+//! Progress guarantee: with no turn live, one turn may always start past
+//! PSI and the active cap (else a host loaded by something else would park
+//! the queue until every turn timed out). That single turn is still
+//! bounded by its instance limits.
+//!
+//! Why "full", not "some" (jf2-admit2; kernel Documentation/accounting/
+//! psi.rst): "some" is the share of time at least one task of the group
+//! waited, "full" the share during which all its non-idle tasks were
+//! stalled at once. On a shared VPS "some" of the Pelican cgroup is mostly
+//! the neighbours' load: one of its tasks queues behind them, and the 200-
+//! agent density test held live turns at 1 with 95 queued. For memory,
+//! "full" is real thrashing: every task stalled in reclaim or refaults.
+//! For CPU, "full" at the cgroup level is reported since 5.13 (it is
+//! undefined, and reads 0, only at the system level): the whole pool got
+//! no CPU while it wanted some, i.e. it is starved, and more turns would
+//! only queue. CPU over-commit by Pelican itself is what K bounds (its CPU
+//! term), not the gate: 8 busy threads on 4 CPUs of this busy host read
+//! some 56% / full 17% [observed]. The alternative "Pelican some minus
+//! host some (/proc/pressure/cpu)" was rejected: the host figure includes
+//! Pelican's own waiting tasks, so contention Pelican makes raises both
+//! and the difference stays near zero (4 busy threads: Pelican some 31%,
+//! host 52% [observed]); it cannot tell the two causes apart. A cgroup
+//! cpu.pressure without a "full" line (kernel < 5.13) falls back to
+//! "some" (cgroup.parse.Psi.stallAvg10).
+//!
+//! Committed memory (cgroup.parse.committed): memory.current less the file
+//! LRUs and reclaimable slab. Page cache is dropped by the kernel before
+//! anything is OOM-killed, so counting it refused claude turns under load
+//! that would have fit; shmem, kernel stacks, page tables and unreclaimable
+//! slab stay counted. The governor's snapshot uses the same definition.
 //!
 //! Queue: FIFO per instance (an instance runs one turn at a time), fair
 //! across instances by round-robin over instance names, bounded
@@ -53,10 +86,10 @@ pub const Config = struct {
     /// Live memory per turn; 0 = per agent (claude 128 MiB, codex 40 MiB).
     /// Also the learner's prior.
     turn_memory_estimate: u64 = 0,
-    /// PSI some avg10 (%) of the parent cgroup at or above which no turn
-    /// starts; 0 = this gate off.
+    /// PSI full avg10 (%) of the parent cgroup at or above which no turn
+    /// starts (see the header for why full); 0 = this gate off.
     cpu_pressure_max: f32 = 40,
-    memory_pressure_max: f32 = 30,
+    memory_pressure_max: f32 = 20,
     max_queued_turns: u32 = 10_000,
     /// A queued turn that waited this long fails (0 = never).
     queue_timeout_ms: u64 = 600_000,
@@ -166,17 +199,18 @@ pub const Inputs = struct {
     pool: u64,
     /// High watermark of host.memory (bytes); 0 = no reservation check.
     high: u64 = 0,
-    /// memory.current of the Pelican parent cgroup; 0 = unknown.
+    /// Committed memory of the Pelican parent cgroup (memory.current less
+    /// reclaimable cache, cgroup.parse.committed); 0 = unknown.
     used: u64 = 0,
     /// What the Pelican parent cgroup can still take before its memory.max
-    /// (min of memory.max - memory.current up its ancestors); maxInt =
+    /// (min of memory.max - committed up its ancestors); maxInt =
     /// no limit set or unknown.
     headroom: u64 = std.math.maxInt(u64),
     /// Bytes live turns may still grow into (sum of m_live - current).
     outstanding: u64 = 0,
     /// CPU budget: min(host.cpu, cpu.max of the parent, online CPUs).
     cpus: f64,
-    /// PSI some avg10 (%), parent cgroup; NaN = unknown.
+    /// PSI full avg10 (%), parent cgroup; NaN = unknown.
     cpu_psi: f32 = 0,
     mem_psi: f32 = 0,
     /// Turns running now.
@@ -190,6 +224,15 @@ pub const Inputs = struct {
     /// What those floors must fit: the governor's pool for minimums (the
     /// pool, minus parent_reserve in strict mode); maxInt = no check.
     floor_pool: u64 = std.math.maxInt(u64),
+    /// Residents the governor counts against max_active now (every
+    /// non-evicted instance in its snapshot, in-turn agent instances
+    /// included) and the cap (runtime.max_active_instances; 0 = no check).
+    active: u32 = 0,
+    max_active: u32 = 0,
+    /// Starting this turn makes its instance a resident it is not yet (an
+    /// agent-only instance with no program, or an evicted one): it would
+    /// count against max_active while the turn is live.
+    adds_active: bool = false,
 };
 
 pub const Binding = enum { config, memory, cpu };
@@ -240,23 +283,30 @@ pub const Verdict = enum {
     /// its pool for minimums: starting it would squeeze residents below
     /// their memory_min. Holds the first turn too.
     floors,
+    /// The turn would make its instance a resident while max_active
+    /// residents already exist: the governor would evict an idle resident
+    /// to make room (jf2-admit2). Held instead; the first turn (no turn
+    /// live) still starts (progress guarantee).
+    active_cap,
 
     pub fn text(v: Verdict) []const u8 {
         return switch (v) {
             .admit => "open",
             .full => "all slots busy",
-            .cpu_pressure => "held: cpu.pressure over cpu_pressure_max",
-            .memory_pressure => "held: memory.pressure over memory_pressure_max",
+            .cpu_pressure => "held: cpu.pressure full avg10 over cpu_pressure_max",
+            .memory_pressure => "held: memory.pressure full avg10 over memory_pressure_max",
             .memory => "held: memory reservation over the high watermark",
             .headroom => "held: not enough memory headroom in the pelican cgroup (memory.max - memory.current) for this turn's reservation",
             .floors => "held: the governor's memory floors in use plus this turn's reservation exceed its pool (residents would drop below memory_min)",
+            .active_cap => "held: runtime.max_active_instances residents already active; this turn would make one more (an idle resident would be evicted)",
         };
     }
 
-    /// Whether a refusal depends on the turn's kind (memory checks): another
-    /// instance's head may still fit.
+    /// Whether a refusal depends on the head itself (its kind for the
+    /// memory checks, whether its instance is already resident for
+    /// active_cap): another instance's head may still fit.
     pub fn kindBound(v: Verdict) bool {
-        return v == .memory or v == .headroom or v == .floors;
+        return v == .memory or v == .headroom or v == .floors or v == .active_cap;
     }
 };
 
@@ -286,7 +336,8 @@ pub const Gate = struct {
         if (@as(u128, in.outstanding) + need_turn > in.headroom) return .headroom;
         // So do the governor's floors: its split never goes below them.
         if (@as(u128, in.floors) + need_turn > in.floor_pool) return .floors;
-        if (in.live == 0) return .admit; // progress guarantee (PSI only)
+        if (in.live == 0) return .admit; // progress guarantee (PSI, active cap)
+        if (in.adds_active and in.max_active > 0 and in.active >= in.max_active) return .active_cap;
         if (g.cpu_held) return .cpu_pressure;
         if (g.mem_held) return .memory_pressure;
         if (in.used > 0 and in.high > 0) {
@@ -498,6 +549,34 @@ test "gate: the memory reservation counts what live turns may still grow into" {
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex)); // 700 + 200 + 40
     in.used = 0; // unknown: no check
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+}
+
+test "gate: a turn that would add a resident over max_active is held (active_cap); residents and the first turn are not" {
+    const cfg: Config = .{};
+    const l: Learner = .{};
+    const lim = limit(.{ .max_live_turns = 100 }, &l, .{ .pool = 8 * GiB, .cpus = 4 });
+    const g: Gate = .{};
+    // 16 residents counted (idle programs plus in-turn agent instances).
+    var in: Inputs = .{ .pool = 8 * GiB, .cpus = 4, .live = 5, .active = 16, .max_active = 16, .adds_active = true };
+    try testing.expectEqual(Verdict.active_cap, g.decide(cfg, &l, lim, in, .claude));
+    try testing.expect(Verdict.active_cap.kindBound()); // a resident head may still go
+    // An instance already resident (it has a program) adds no slot.
+    in.adds_active = false;
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+    // Under the cap, or the check off (0), it starts.
+    in.adds_active = true;
+    in.active = 15;
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+    in.active = 40;
+    in.max_active = 0;
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+    // Progress guarantee: with no turn live, one turn may start.
+    in.max_active = 16;
+    in.live = 0;
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+    // Full still reported first.
+    in.live = 100;
+    try testing.expectEqual(Verdict.full, g.decide(cfg, &l, lim, in, .claude));
 }
 
 test "gate: governor floors in use plus the stored reservation must fit the floor pool, first turn too" {

@@ -22,7 +22,7 @@
 # (A2W_RESULTS overrides; A2W_RESULTS=- skips the file).
 # Under tests/e2e/run.sh it runs N=20 (wave 40 s, burst 12 agents x 3 turns in
 # 15 s, each phase cut at window + 150 s) and writes no results file, unless PELICAN_DENSITY=1. Runtime at N=200: ~15 min.
-# Knobs: A2W_BURST_WINDOW (s, default 45), A2W_SLACK (deadline = window + slack), A2W_KEEP (dir for turns.jsonl + status traces), A2W_TURN_TIMEOUT, A2W_PSI_MAX (PSI gate, default 0 = off), A2W_N, A2W_WINDOW, A2W_BURST, A2W_K (phase B limit), A2W_MEMORY (host.memory).
+# Knobs: A2W_BURST_WINDOW (s, default 45), A2W_SLACK (deadline = window + slack), A2W_KEEP (dir for turns.jsonl + status traces), A2W_TURN_TIMEOUT, A2W_PSI_MAX (both PSI gate maxima; default = product defaults, 0 = off), A2W_N, A2W_WINDOW, A2W_BURST, A2W_K (phase B limit), A2W_MEMORY (host.memory).
 # Creates: mktemp dirs, cgroups /sys/fs/cgroup/pelican-test-a2wave-<pid>[-h]
 # (root), users ptsb<pid> (sandbox) / pta2w<pid> (--rootless); removes
 # exactly those. No real API is called (fake keys, 127.0.0.1 only).
@@ -239,12 +239,10 @@ allow_http_loopback = true
 [governor]
 max_live_turns = 0
 queue_timeout = "15m"
-# The PSI gate reads the pelican cgroup's cpu/memory "some" pressure, which on
-# a shared test host is mostly the neighbours' load: it holds the queue down
-# to ~1 live turn. Off by default here (A2W_PSI_MAX=40 / 30 for the product
-# defaults); the governor's learned K is what this run measures.
-cpu_pressure_max = ${A2W_PSI_MAX:-0}
-memory_pressure_max = ${A2W_PSI_MAX:-0}
+# The PSI gate runs at the product defaults (cpu/memory "full" avg10 40 / 20;
+# jf2-admit2: "some" was mostly the neighbours' load and held the queue at
+# ~1 live turn). A2W_PSI_MAX=<n> sets both maxima (0 = off).
+$([[ -n ${A2W_PSI_MAX:-} ]] && printf 'cpu_pressure_max = %s\nmemory_pressure_max = %s\n' "$A2W_PSI_MAX" "$A2W_PSI_MAX")
 EOF
 
 if [[ $is_root -eq 1 ]]; then
@@ -424,7 +422,7 @@ res="$work/results.txt"
   echo "# a2wave density run $(date -u +%FT%TZ) ($([[ $is_root -eq 1 ]] && echo root || echo rootless), rung: $rung)"
   echo "# host: $(nproc) CPUs, $(free -m | awk '/Mem:/{print $2}') MB RAM, load $(cut -d' ' -f1-3 /proc/loadavg) at end; kernel $(uname -r)"
   echo "# claude $("$CL" --version 2>/dev/null | head -1), codex $("$CX" --version 2>/dev/null | head -1); mock: 3 s stream + 1 Bash tool call per turn"
-  echo "# N=$N agents (half claude, half codex), host.memory=$HOSTMEM, network=${A2W_NETWORK:-deny} via the credential gateway, PSI gate max ${A2W_PSI_MAX:-0} (0 = off)"
+  echo "# N=$N agents (half claude, half codex), host.memory=$HOSTMEM, network=${A2W_NETWORK:-deny} via the credential gateway, PSI gate max ${A2W_PSI_MAX:-default: full avg10 cpu 40 / memory 20} (0 = off)"
   echo "# phase a: wave, each agent 2-3 turns at random times over ${WINDOW}s, auto K; phase b: $nb_ag agents x $BTURNS turns (submitted together) within ${BWIN} s, max_live_turns=$KB"
   echo
   echo "| phase | turns | K | duration | turns/min | queue wait p50 / p95 | turn wall p50 / p95 | CPU-s/turn measured |"

@@ -143,16 +143,50 @@ K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [gove
   moves an estimate by at most 1.41x; an instance that gave some of the last
   8 samples weighs less; T_turn is wall time minus the turn's CPU stall, so
   contention cannot inflate K), the `Gate` (cpu.pressure and memory.pressure
-  some avg10 of the pelican cgroup, hysteresis down to 3/4 of each max;
+  **full** avg10 of the pelican cgroup, hysteresis down to 3/4 of each max;
   unknown or malformed PSI counts as pressure; the memory reservation
-  `used + what live turns may still grow into + m_live <= high watermark`,
-  and `outstanding + m_live <= headroom` (min of `memory.max -
-  memory.current` up the pelican cgroup's ancestors), which binds the first
-  turn too; with no turn live one may start whatever the PSI), and the
-  `Queue` (FIFO per instance, round-robin across instance names, bounded;
-  `heads` lists the candidates in that order).
+  `committed + what live turns may still grow into + reservation <= high
+  watermark`, and `outstanding + reservation <= headroom` (min of
+  `memory.max - committed` up the pelican cgroup's ancestors), which binds
+  the first turn too; `active_cap`: a turn that would make its instance a
+  resident (agent-only, no program, or evicted) waits while
+  `max_active_instances` residents exist, since the governor would
+  otherwise evict an idle resident for it; with no turn live one may start
+  whatever the PSI and the active cap), and the `Queue` (FIFO per instance,
+  round-robin across instance names, bounded; `heads` lists the candidates
+  in that order; a head refused for its kind or for `active_cap` is skipped
+  so the next instance's head may go).
+- PSI `full`, not `some` (card jf2-admit2; kernel
+  `Documentation/accounting/psi.rst`): `some` is the share of time at least
+  one task of the group waited, `full` the share during which all its
+  non-idle tasks stalled at once. On a shared VPS the pelican cgroup's
+  `some` is mostly the neighbours' load (the 200-agent density test held
+  live turns at 1 with 95 queued and had to run with the gate off). Memory
+  `full` is real thrashing. CPU `full` at the cgroup level (reported since
+  5.13; only the system-level value is undefined) means the whole pool got
+  no CPU while it wanted some: it is starved and more turns would only
+  queue. Over-commit made by Pelican itself is bound by K's CPU term, not by
+  the gate (8 busy threads on 4 CPUs of the busy test host: some 56%, full
+  17%). "pelican `some` minus host `some` (/proc/pressure/cpu)" was
+  rejected: the host figure includes Pelican's own waiting tasks, so
+  contention Pelican makes raises both and the difference stays near zero
+  (4 busy threads: pelican some 31%, host 52%). A cgroup cpu.pressure
+  without a `full` line (kernel < 5.13) falls back to `some`.
+- Committed memory (`cgroup.parse.committed`): `memory.current` less the
+  file LRUs (`active_file + inactive_file`) and `slab_reclaimable`. Page
+  cache is dropped before the kernel OOM-kills anything under `memory.max`,
+  so counting it refused claude turns under load that would have fit.
+  shmem/tmpfs (swap-backed, on the anon LRU), kernel stacks, page tables,
+  unreclaimable slab and anything else `memory.current` charges stay
+  counted; a key missing from memory.stat is not subtracted (fail safe).
+  Turn admission (headroom, watermark, the runtime's share, each live
+  turn's use of its reservation) and the governor snapshot (each
+  instance's `memory_committed`, the base/parent readings that credit
+  evictions and land parent shrinks) use the same definition. The elastic
+  split still compares `memory.current` with `memory.high`, as the kernel
+  does.
 - `src/daemon/admission.zig` measures: the pelican cgroup's PSI,
-  `memory.current` and `cpu.max`; each turn's cgroup `cpu.stat usage_usec`,
+  committed memory and `cpu.max`; each turn's cgroup `cpu.stat usage_usec`,
   `cpu.pressure` full total and `memory.peak` (above its value at the start;
   else the sampled max of `memory.current`) at start and end.
   `turn.zig` reports each turn's start and end.
