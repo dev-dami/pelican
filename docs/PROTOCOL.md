@@ -432,7 +432,7 @@ workspace. Between turns the instance runs no process.
 | --- | --- | --- |
 | `instance` | string | required (`name` is accepted too) |
 | `prompt` | string | required unless `prompt_upload`; 1 byte .. `limits.max_prompt` (default 124 KiB = 126976 bytes: one argv element, under the kernel's 128 KiB MAX_ARG_STRLEN), no NUL |
-| `prompt_upload` | string | instead of `prompt`: a committed prompt upload (see `upload.*`), up to `limits.max_prompt_upload`; given to the agent on stdin |
+| `prompt_upload` | string | instead of `prompt`: a committed prompt upload (see `upload.*`), up to `limits.max_prompt_upload`; claude and codex get it on stdin, an `[agents.<name>]` adapter per its `prompt` mode (an argv adapter takes at most 124 KiB: `too_large`) |
 | `wake` | bool | optional; resume a hibernated instance first (see Auto-wake) |
 | `timeout_s` | int | optional, at most `limits.max_turn_timeout` (6 h; more is `bad_params`); default the connection's `hello.limits.turn_timeout_ms`, else `limits.turn_timeout` / `agents.turn_timeout` (10 min). At the deadline the turn's whole process tree is killed (`cgroup.kill` on the instance cgroup) |
 | `detach` | bool | optional (card a2-admit). The reply comes at once: `{"instance","detached":true,"state":"queued"\|"running","position"?}`; the turn runs on with no client (events still reach `await`s) |
@@ -630,7 +630,7 @@ argv element) or a workspace file larger than one `write`.
 - A prompt upload is held in daemon memory (≤ `limits.max_prompt_upload`,
   counted with queued turns against `limits.max_queued_prompts`), then used
   once by `turn {"instance": .., "prompt_upload": "<id>"}` instead of
-  `prompt`. The daemon gives such a prompt to the agent CLI on stdin.
+  `prompt`. The daemon gives such a prompt to claude or codex on stdin (to an adapter by its `prompt` mode).
 - A disconnect parks the connection's uploads (an `upload.raw` body cut
   short is discarded; the offset stays at the last whole chunk). The same
   user resumes from any connection with `upload.begin {resume}` within
