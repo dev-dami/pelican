@@ -548,6 +548,7 @@ pub const Modules = struct {
         self.st.close();
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
+        self.idents.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
@@ -1444,6 +1445,7 @@ pub const Modules = struct {
     fn dropRuntimeMaps(self: *Modules) void {
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
+        self.idents.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
