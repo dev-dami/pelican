@@ -67,7 +67,7 @@ behaviour:
 ```
 > {"v":1,"id":1,"method":"hello","params":{"version":1,"features":["uploads","durable"],"limits":{"max_execs":64,"turn_timeout_ms":3600000,"on_disconnect":"detach"}}}
 < {"v":1,"id":1,"result":{"server":"pelican 0.3.0","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216,
-   "features":["limits","uploads","durable","wake","profiles"],
+   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles"],
    "limits":{"max_execs":24,"max_execs_ceiling":24,"max_prompt":126976,"max_prompt_upload":8388608,"max_raw_write":16777216,
              "max_upload":4294967296,"max_uploads":8,"upload_resume_ms":600000,"turn_timeout_ms":3600000,
              "max_turn_timeout_ms":21600000,"on_disconnect":"detach","proc_ring":1048576,"max_durable_procs":32,"auto_wake":false}}}
@@ -197,6 +197,12 @@ gets `handshake_required`.
 > {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.2.0-alpha.1"}}
 < {"v":1,"id":1,"result":{"server":"pelican 0.2.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
 ```
+
+A v0.3 daemon adds `features` to the reply: the names of the optional
+method families it implements (ADR 0002 "protocol negotiation"). Card dx-env
+adds `proc` (named processes) and `sessions` (agent sessions). A client checks
+`features` before sending a new method or field; a v0.2 daemon has no
+`features` and ignores fields it does not read. v0.2 clients ignore the field.
 
 There are two kinds of version mismatch, and in both the daemon answers and
 then closes the connection:
@@ -529,7 +535,7 @@ and `agent`:
 | `text` | `text` (a whole assistant message; after claude's deltas it repeats them) |
 | `tool_use` | `id`, `name`, `input`: always a JSON object. Claude: the tool's input (a non-object is wrapped as `{"value":...}`). Codex: `{"command":"..."}` for a shell command, else the whole item. Over 64 KiB: `{"pelican_truncated":"<first 64 KiB>"}` |
 | `tool_result` | `id`, `output`, `is_error` |
-| `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` and `max_tokens_per_day` (when set) |
+| `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` (the instance's, all sessions), `session_day_tokens` (this session's) and `max_tokens_per_day` (when set) |
 | `result` | `ok`, `message` (the CLI's end of turn: claude's final text; codex prints none, so its last agent message is used). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)` |
 | `progress` | `data` (any JSON, at most 64 KiB serialised): a pelican-jsonl harness's `progress` line (dx-harness; never sent by claude or codex) |
 | `notice` | `message` (retries, codex errors, dropped over-long lines, a stored session dropped or a lost one retried fresh, the instance resumed for this turn, events dropped for a slow client: then also `dropped`) |
@@ -791,6 +797,80 @@ daemon or is over 4 KiB is ignored) and loaded when the daemon starts, so `await
 after a restart: exit 0 if `ok`, else 1. With no last result known it
 exits 3. A `--timeout` that runs out before the result exits 124, even
 after events were shown.
+
+### Instance environment: proc.* and session.* (features `proc`, `pty`, `sessions`; card dx-env)
+
+An instance is an environment; processes inside it are named (ADR 0002 §1).
+Every process joins the instance's namespaces: its program, or for an
+instance without one (an agent instance) a small namespace anchor
+(`pelican __anchor`, pid 1 of the instance's pid namespace, cgroup leaf
+`init`) that the first process starts and that exits as soon as nothing else
+runs in the instance. A per-turn agent instance with nothing else running
+therefore holds 0 processes between turns. Each process lives in its own
+cgroup leaf of the instance group: `p-<name>` (named processes), `x-<seq>`
+(execs), `t-<session>-<seq>` (turns), `init` (the anchor).
+
+| method | params | result |
+|---|---|---|
+| `proc.start` | `instance`, `name` (`[a-z0-9-]{1,32}`; not `main`, `init`, `x-*`, `t-*`, `a-*`), `argv`, `env?` (`["K=V"]`), `cwd?` (relative to /workspace), `restart?` (`never` \| `on-failure` \| `always`), `pty?` (`{rows, cols}`, 1..1000: a terminal; never restarted) | `{instance, proc, state:"running"}` |
+| `proc.list` | `instance` | `{procs:[{name, kind, state, pid?, started_ms?, exit_code?, signal?, attached, restarts, output_bytes, adopted?, tty?}]}`; the program (`main`) or anchor (`init`) first |
+| `proc.resize` | `instance`, `proc`, `rows`, `cols` (1..1000) | `{}`; a terminal only |
+| `proc.attach` (streamed) | `instance`, `proc`, `since?` (byte offset in the output ring) | `chunk`s (`stdout`; stdout and stderr interleaved), then `{exit_code, signal?, offset}` once the process exited and its output went out. Closing the connection detaches; the process runs on. A durable exec of that name (feature `durable`) is attached first. The attach is bound to the process it found: ownership is checked again on every output pump (`permission_denied` ends it), a process re-created under the same name is never streamed to it (`not_found` ends it), and destroying or hibernating the instance ends it with `{ended: "destroyed"\|"hibernated", offset}`. |
+| `proc.input` | `instance`, `proc`, `data` (base64, ≤ `max_data`), `eof?` | `{written}` (what the pipe or pty took now; `eof` on a terminal sends ^D) |
+| `proc.signal` | `instance`, `proc`, `signal` (`TERM`, `KILL`, `INT`, `HUP`, `STOP`, `CONT`) | `{}`; `KILL` takes the process's whole leaf; `TERM`/`KILL` cancel a restart |
+| `session.open` | `instance`, `session` (`[a-z0-9-]{1,32}`), `agent`, `model?`, `tools?` | `{instance, session}` |
+| `session.list` | `instance` | `{sessions:[{session, agent, model?, harness_session?, turn}]}` |
+| `session.close` | `instance`, `session` | `{}` (busy while a turn runs in it) |
+| `turn` | + `session?` (default `default`, or the instance's only session) | as before |
+
+```
+> {"v":1,"id":20,"method":"proc.start","params":{"instance":"helper","name":"web","argv":["python3","-m","http.server","8000"]}}
+< {"v":1,"id":20,"result":{"instance":"helper","proc":"web","state":"running"}}
+> {"v":1,"id":21,"method":"proc.attach","params":{"instance":"helper","proc":"web","since":0}}
+< {"v":1,"id":21,"chunk":{"stream":"stdout","data":"U2VydmluZyBIVFRQ..."}}
+```
+
+- Output goes to a 1 MiB ring per process; `attach` replays from `since`
+  (clamped to the oldest byte kept). At most 32 named processes per
+  instance (exited ones are kept for `list` until the slot is needed).
+- `exec` keeps its v0.2 contract and is now also allowed on agent instances
+  (it starts the anchor). A turn on an instance whose anchor or program runs
+  joins it (shared filesystem view, loopback and pid space); without one it
+  runs in its own sandbox as in v0.2.
+- A service's stdout and stderr go to `instances/<n>/procs/<name>.out`
+  (restarted at 2 MiB; the ring keeps the tail), not a pipe: it survives a
+  daemon restart. Each service has a launch record `procs/<name>.json`.
+- Daemon restart (crash, upgrade, `kill -9`): an agent instance's anchor and
+  services are re-adopted when the instance's launch record verifies (root:
+  every process runs as its recorded host uid/gid) and each service's own
+  record names the pid in its leaf (pinned by pidfd); a re-adopted service is
+  listed (`adopted: true`), signalled and attached (its output file is
+  replayed), but its stdin is gone, its exit status is unknown and it is not
+  restarted. Terminals and services without a record are killed, as is a
+  turn or exec the old daemon left (recorded as a failed turn). Until the
+  re-adopted services end, new processes (`proc.start`, `exec`) are refused
+  (their anchor cannot be joined: hibernate and resume for a fresh one) and
+  a turn runs in its own sandbox beside them (a notice says so). A clean
+  `pelican daemon stop` hibernates every instance, as before.
+- Terminals: the daemon opens a pty pair (host `/dev/ptmx`, the slave by
+  `TIOCGPTPEER`); the slave is the process's stdio and controlling tty
+  (`TERM=xterm-256color`). Inside a full-rung rootfs the slave has no
+  `/dev/pts` path (`tty` says "not a tty"; `isatty` is true).
+  `pelican term <inst> [proc] [-- cmd]` attaches the local terminal in raw
+  mode (window size followed, Ctrl-] detaches).
+- A parked instance is woken before a process starts in it.
+- `list`/`status` rows carry `procs` (live named processes), `sessions`
+  and `anchor` (bool) when nonzero.
+- `spawn` may carry `agent` and `argv` together (argv is the program, the
+  agent its first session) and `session` (that session's name, default
+  `default`).
+- Checkpoints keep every session (`sessions.json`; `agent.json` holds the
+  primary one for older daemons); restore puts each session's config and
+  harness session back (usage counters stay); fork copies every session,
+  each resuming as a fork.
+- Not yet in this daemon: concurrent turns in different sessions of one
+  instance (one turn at a time per instance, as in v0.2), per-process
+  `limits`, `durable`/`log`. See ADR 0002 §1.
 
 ### checkpoint, hibernate, resume, destroy
 

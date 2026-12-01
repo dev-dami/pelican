@@ -260,6 +260,17 @@ out="$(P turn xa "over-budget-$$" 2>&1)"; rc=$?
 check "over agents.max_tokens_per_day the gateway refuses (429, the turn fails clearly)" test $rc -ne 0 -a -n "$(grep -iE 'max_tokens_per_day|quota|429' <<<"$out")" || diag "rc=$rc ${out:0:1500}"
 st="$(P status xa 2>&1)"
 check "status shows today's tokens against the budget" grep -q 'of 1 (max_tokens_per_day)' <<<"$st" || diag "$st"
+# dx-env-r2: the budget is the instance's, not a session's. A fresh session
+# starts at 0 tokens of its own but is refused too; closing a session keeps
+# its tokens in the day's total.
+out="$(P session open xa fresh --agent codex 2>&1)"; check "session open xa fresh" test $? -eq 0 || diag "$out"
+out="$(P turn xa "fresh-over-budget-$$" --session fresh 2>&1)"; rc=$?
+check "a new session does not reset the instance's daily budget (refused too)" test $rc -ne 0 -a -n "$(grep -iE 'max_tokens_per_day|quota|429' <<<"$out")" || diag "rc=$rc ${out:0:1500}"
+check "the day's total is kept per instance (instances/xa/usage.json)" grep -q '"day_tokens":[1-9]' "$PELICAN_DATA_DIR/instances/xa/usage.json" || diag "$(cat "$PELICAN_DATA_DIR/instances/xa/usage.json" 2>&1)"
+out="$(P session close xa default 2>&1)"; check "session close xa default" test $? -eq 0 || diag "$out"
+check "closing the session that spent the tokens keeps them in the day's total" grep -q '"day_tokens":[1-9]' "$PELICAN_DATA_DIR/instances/xa/usage.json" || diag "$(cat "$PELICAN_DATA_DIR/instances/xa/usage.json" 2>&1)"
+out="$(P turn xa "after-close-$$" --session fresh 2>&1)"; rc=$?
+check "after closing it the budget still refuses" test $rc -ne 0 || diag "rc=$rc ${out:0:800}"
 
 diag "upstream paths seen: $(grep -v ' /__' "$work/urls.log" 2>/dev/null | sed 's/?.*//' | sort | uniq -c | tr '\n' ';')"
 for i in ca cb xa; do P destroy "$i" >/dev/null 2>&1; done

@@ -172,8 +172,8 @@ await_after() {
 
 freeze_state() { # $1 = instance; prints 1/0, or "none" without a cgroup
   local f
-  # The instance group itself, not one of its exec-<seq> children (jf2-root2).
-  f="$(find "$cg_base-$2" -path "*$1*" -not -path "*/exec-*" -name cgroup.freeze 2>/dev/null | head -1)"
+  # The instance group itself, not one of its x-<seq> / p- / t- / init leaves (jf2-root2).
+  f="$(find "$cg_base-$2" -path "*$1*" -not -path "*/i-*/*/*" -name cgroup.freeze 2>/dev/null | head -1)"
   [[ -n "$f" ]] && cat "$f" || echo none
 }
 
@@ -228,14 +228,27 @@ if [[ $arc -eq 0 && "$out" == alive ]]; then ok "truncating a file: storage_ok, 
 [[ $is_root -eq 1 ]] && { fz="$(freeze_state q1 soft)"; [[ "$fz" == 0 ]] && ok "thawed" || notok "thawed (cgroup.freeze=$fz)"; }
 
 # --- a deleted-but-open file still counts (b 12MiB + unlinked 12MiB) ---
+# Rootless (no freezer) the storage stop itself evicts q1, killing the
+# holder: storage_ok can come before `hibernate`, so its await starts now.
+okp=""
+if [[ $is_root -eq 0 ]]; then P await instance.storage_ok --timeout 40s >"$work/ok4.out" 2>&1 & okp=$!; sleep 0.3; fi
 P exec q1 -- /bin/sh -c "dd if=/dev/zero of=u1 bs=1M count=12 2>/dev/null; exec 3<u1; rm u1; sleep 60; : $mark" >/dev/null 2>&1 &
 bgx=$!
 P await instance.storage_exceeded --timeout 20s >"$work/ex4.out" 2>&1; arc=$?
 ls_out="$(P exec q1 -- ls 2>&1)"
 if [[ $arc -eq 0 ]] && grep -q '"q1"' "$work/ex4.out"; then ok "a file unlinked but held open is counted"; else notok "unlinked-open counted"; diag "$(cat "$work/ex4.out")"; fi
-await_after instance.storage_ok "$work/ok4.out" P hibernate q1
-arc=$?
+if [[ -n "$okp" ]]; then
+  P hibernate q1 >/dev/null 2>&1; wait "$okp"; arc=$?
+else
+  await_after instance.storage_ok "$work/ok4.out" P hibernate q1; arc=$?
+fi
 [[ $arc -eq 0 ]] && ok "stopping its holder frees it: storage_ok" || { notok "storage_ok after hibernate"; diag "$(cat "$work/ok4.out")"; }
+# Hibernate stops every process of the instance: program, exec leaves, all.
+left=""
+for _ in $(seq 20); do left="$(pgrep -f -- "$mark" || true)"; [[ -z "$left" ]] && break; sleep 0.1; done
+cgleft=""
+[[ $is_root -eq 1 ]] && cgleft="$(find "$cg_base-soft" -path '*/i-q1*' -name cgroup.procs -exec cat {} + 2>/dev/null)"
+[[ -z "$left" && -z "$cgleft" ]] && ok "after hibernate the instance has 0 processes (every leaf)" || { notok "processes left after hibernate"; diag "pgrep: $left cgroup: $cgleft"; }
 kill "$bgx" 2>/dev/null; wait "$bgx" 2>/dev/null
 revive q1
 

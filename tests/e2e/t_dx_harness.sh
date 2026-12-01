@@ -166,7 +166,7 @@ up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; slee
 if [[ $up -eq 1 ]]; then ok "daemon up"; else notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
 diag "rung: $(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
 
-meta_session() { sed -n 's/.*"session":"\([^"]*\)".*/\1/p' "$PELICAN_DATA_DIR/instances/$1/agent.json" 2>/dev/null; }
+meta_session() { local f="$PELICAN_DATA_DIR/instances/$1/sessions/default.json"; if [[ -f $f ]]; then sed -n 's/.*"harness_session":"\([^"]*\)".*/\1/p' "$f"; else sed -n 's/.*"session":"\([^"]*\)".*/\1/p' "$PELICAN_DATA_DIR/instances/$1/agent.json" 2>/dev/null; fi; }
 procs_of() {
   if [[ $is_root -eq 1 ]]; then find "$cg" -path "*$1*" -name cgroup.procs -exec cat {} + 2>/dev/null; else pgrep -f "$AG" 2>/dev/null; fi
 }

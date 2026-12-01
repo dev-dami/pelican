@@ -100,6 +100,12 @@ lifecycle. **Processes inside it are first-class and named.** A process is one o
   §3, §6). A per-turn agent instance with nothing else running therefore still has **0 processes
   between turns** (ADR 0001 holds): a turn on an instance without an anchor starts one, and it goes
   with the turn. On `limits_only` there is no namespace to join; processes start as today.
+  (dx-env-r2) The anchor makes itself non-dumpable after setup (PR_SET_DUMPABLE 0). Without a
+  pid namespace a workload process of the same uid can still signal it; the daemon sees the
+  anchor exit, stops the instance's processes and logs it; the next process starts a new anchor.
+  Without an instance cgroup a named process's session is killed when it exits (pidfd-pinned
+  /proc scan in the instance's pid namespace), and tasks outside every named process's session
+  count toward the per-instance process limit.
 - **Several agent sessions per instance.** A session is `{name, agent (adapter name), model,
   tools, harness session id, usage}`; each has its own FIFO turn queue and runs at most one turn at
   a time (a CLI session cannot run two turns concurrently). The instance-wide cap on concurrent

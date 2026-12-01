@@ -384,7 +384,7 @@ if [[ $is_root -eq 1 ]]; then
     bad=0 seen=0
     for _ in $(seq 50); do
       kill -0 "$tp" 2>/dev/null || break
-      [[ -n "$(cgread a1 cgroup.procs | head -1)" && "$(cgread a1 cgroup.procs)" != none ]] && seen=1
+      grep -q "^populated 1" <<<"$(cgread a1 cgroup.events)" && seen=1   # dx-env: the turn runs in a leaf t-<session>-<seq>
       s="$(state_of a1)"; f="$(cgread a1 cgroup.freeze)"
       [[ $s == parked || $s == reclaimed || $f == 1 ]] && bad=1
       sleep 0.1

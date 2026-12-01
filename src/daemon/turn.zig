@@ -31,6 +31,7 @@ const egress = @import("../egress/root.zig");
 const admission = @import("admission.zig");
 const storage = @import("storage.zig");
 const harness = @import("harness.zig");
+const session_mod = @import("session.zig");
 const store = @import("../store/root.zig");
 const Modules = modules.Modules;
 
@@ -156,7 +157,9 @@ pub fn checkSpawn(a: std.mem.Allocator, ag: be.AgentSpec, has_argv: bool) ?[]con
     // harness.checkAgent (the spawn path asks it first).
     if (!agents.adapter.validName(ag.kind))
         return std.fmt.allocPrint(a, "unknown agent '{s}': an agent is claude, codex or an [agents.<name>] adapter", .{ag.kind}) catch "unknown agent";
-    if (has_argv) return "an --agent instance runs no program of its own (each `pelican turn` runs the CLI); drop the `-- <command>`";
+    // dx-env: argv and agent together are allowed (argv is the program,
+    // the agent its session `default`).
+    _ = has_argv;
     if (ag.model) |m| if (m.len == 0 or m.len > 128 or !printable(m)) return "model must be 1..128 printable characters";
     if (ag.tools) |ts| {
         if (ts.len > 64) return "at most 64 tools";
@@ -232,13 +235,15 @@ fn printable(s: []const u8) bool {
     return true;
 }
 
-/// Write `agent.json` atomically (tmp + fsync + rename) beneath the data dir.
+/// Save the instance's `default` session (sessions/default.json; a v0.2
+/// agent.json is retired once it is written).
 pub fn writeMeta(m: *Modules, a: std.mem.Allocator, name: []const u8, meta: Meta) !void {
-    const blob = try metaJson(a, meta);
-    var tb: [160]u8 = undefined;
-    var fb: [160]u8 = undefined;
-    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/agent.json.tmp", .{name}) catch return error.BadPath;
-    const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/agent.json", .{name}) catch return error.BadPath;
+    return session_mod.write(m, a, name, session_mod.default_name, meta);
+}
+
+/// Write `blob` to `fin` atomically (tmp + fsync + rename) beneath the
+/// data dir, never following a symlink.
+pub fn writeFileAtomic(m: *Modules, tmp: [:0]const u8, fin: [:0]const u8, blob: []const u8) !void {
     _ = linux.unlinkat(m.data_fd, tmp, 0);
     const r = fsx.openat2(m.data_fd, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600, fsx.resolve_strict);
     if (linux.errno(r) != .SUCCESS) return ioErr(linux.errno(r), error.OpenFailed);
@@ -251,13 +256,35 @@ pub fn writeMeta(m: *Modules, a: std.mem.Allocator, name: []const u8, meta: Meta
     if (linux.errno(rn) != .SUCCESS) return ioErr(linux.errno(rn), error.IoFailed);
 }
 
-/// `agent.json`'s bytes for `meta`.
+pub fn ioErrPub(e: linux.E, other: anyerror) anyerror {
+    return ioErr(e, other);
+}
+
+/// Remove a v0.2 `agent.json` (its content now lives in
+/// sessions/default.json). true = one was removed.
+pub fn retireLegacyMeta(m: *Modules, name: []const u8) bool {
+    var fb: [160]u8 = undefined;
+    const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/agent.json", .{name}) catch return false;
+    return linux.errno(linux.unlinkat(m.data_fd, fin, 0)) == .SUCCESS;
+}
+
+/// v0.2 `agent.json`'s bytes for `meta` (spawn is born with it; it is read
+/// as session `default`).
 pub fn metaJson(a: std.mem.Allocator, meta: Meta) ![]u8 {
     return std.json.Stringify.valueAlloc(a, meta, .{ .emit_null_optional_fields = false });
 }
 
-/// Read `agent.json`; null = not an agent instance.
+/// The instance's primary session (`default`, else its first one); null
+/// = not an agent instance (no session at all).
 pub fn readMeta(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Meta {
+    if (session_mod.read(m, a, name, session_mod.default_name)) |x| return x;
+    const names = session_mod.list(m, a, name);
+    for (names) |s| if (session_mod.read(m, a, name, s)) |x| return x;
+    return null;
+}
+
+/// Read a v0.2 `agent.json`; null = none.
+pub fn readLegacyMeta(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Meta {
     var fb: [160]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/agent.json", .{name}) catch return null;
     const r = fsx.openat2(m.data_fd, fin.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
@@ -1016,13 +1043,21 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     if (req.prompt.len > m.cfg.limits.max_prompt_upload)
         return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (limits.max_prompt_upload)", .{ req.prompt.len, m.cfg.limits.max_prompt_upload });
     var meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
-    var am = readMeta(m, a, name) orelse
+    // dx-env: the session this turn runs in (default: `default`, or the
+    // instance's only session).
+    if (req.session) |s| if (!session_mod.validName(s))
+        return be.fail(H, protocol.code.bad_params, "session must be 1..32 chars of [a-z0-9-]");
+    const sess = req.session orelse session_mod.implicit(m, a, name) orelse session_mod.default_name;
+    var am = session_mod.read(m, a, name, sess) orelse {
+        if (session_mod.any(m, a, name))
+            return failMsg(a, protocol.code.not_found, "instance '{s}' has no session '{s}'; open it with: pelican session open {s} {s} --agent claude|codex (pelican session ls {s})", .{ name, sess, name, sess, name });
         return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
+    };
     // dx-harness: the adapter (built-in claude/codex, or [agents.<name>]).
     const ad = harness.adapterFor(m, am.kind) orelse
         return failMsg(a, protocol.code.bad_params, "instance '{s}' runs agent '{s}', which is no longer configured; add [agents.{s}] back to pelican.toml (pelican config reload)", .{ name, am.kind, am.kind });
     if (ad.session == .persistent)
-        return failMsg(a, protocol.code.unsupported, "agent '{s}': session = \"persistent\" needs the daemon's process manager (feature proc, card dx-env), not in this build; use session = \"per-turn\"", .{ad.name});
+        return failMsg(a, protocol.code.unsupported, "agent '{s}': session = \"persistent\" is not supported yet; use session = \"per-turn\"", .{ad.name});
     // Built-in-only steps (credentials, gateway, session files) are keyed
     // on `builtin`; `kind` names a generic adapter's admission class.
     const builtin = ad.builtin != null;
@@ -1055,8 +1090,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         notices.append(a, "the instance had been evicted by the daemon (idle or memory pressure); it was resumed for this turn") catch {};
         m.say("turn on {s}: resumed the evicted instance for this turn", .{name});
     }
-    if (m.turns.map.contains(name))
-        return failMsg(a, protocol.code.busy, "a turn is already running on '{s}' (one turn at a time per instance); retry when it ends", .{name});
+    if (m.turns.map.get(name)) |cur|
+        return failMsg(a, protocol.code.busy, "a turn is already running on '{s}' (session {s}; one turn at a time per instance); retry when it ends", .{ name, cur.sess });
     if (m.storageRefusal(a, name, "turn")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
     switch (hostexec.decide(m.rung, m.allowHostExec(), caller.uid, linux.geteuid())) {
         .refuse_unknown_rung => |d| return be.fail(H, protocol.code.unsupported, d.message()),
@@ -1067,12 +1102,32 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     if (rung == .full) if (images.agentImageProblem(a, m.io, m.paths.data_dir, meta.imageSlice())) |why|
         return be.fail(H, protocol.code.unsupported, why);
     const g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
-    if (g) |grp| {
-        // Never a turn into a frozen group: a parked one is woken first;
-        // a failed wake or a freeze by another owner refuses the turn.
-        if (park_mod.ensureLaunchable(m, a, name, "turn")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
-        // Between turns the cgroup is ours and must be empty.
-        if (cgroup.isPopulated(grp.*) catch false) {
+    // dx-env: the instance's namespace holder (its program or anchor), if
+    // one runs: the turn joins it (one filesystem view, loopback and pid
+    // space with the instance's other processes). None: the turn runs in
+    // its own sandbox, which goes with it (0 processes between turns).
+    const holder: ?isolation.Child = if (m.holderInfo(name) != null) (m.ensureHolder(a, name) catch null) else null;
+    // Never a turn into a frozen group: a parked one is woken first; a
+    // failed wake or a freeze by another owner refuses the turn.
+    if (g != null) if (park_mod.ensureLaunchable(m, a, name, "turn")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
+    var leaf_fd: i32 = -1;
+    defer fsx.closeFd(leaf_fd);
+    if (g) |grp| if (holder != null) {
+        // Leftovers of an earlier turn (one turn at a time per instance).
+        cgroup.killLeaves(grp.fd, cgroup.turn_prefix);
+        cgroup.sweepLeaves(grp.fd, cgroup.turn_prefix);
+        if (cgroup.leavesPopulated(grp.fd, cgroup.turn_prefix))
+            return failMsg(a, protocol.code.busy, "instance '{s}' still has processes from an earlier turn exiting; retry shortly", .{name});
+    } else if (m.adopted.contains(name)) {
+        // Services re-adopted after a daemon restart run on: the turn
+        // runs in its own sandbox beside them (their anchor cannot be
+        // joined), in its own leaf.
+        cgroup.killLeaves(grp.fd, cgroup.turn_prefix);
+        cgroup.sweepLeaves(grp.fd, cgroup.turn_prefix);
+        notices.append(a, "this instance's services were re-adopted after a daemon restart: this turn runs in its own sandbox beside them, not in their namespaces (pelican proc ls)") catch {};
+    } else if (cgroup.isPopulated(grp.*) catch false) {
+        // Between turns (no holder) the cgroup is ours and must be empty.
+        {
             cgroup.killAll(grp.*) catch {};
             var waited: u32 = 0;
             while (waited < 1000 and (cgroup.isPopulated(grp.*) catch false)) : (waited += 20) {
@@ -1082,8 +1137,16 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             if (cgroup.isPopulated(grp.*) catch true)
                 return failMsg(a, protocol.code.busy, "instance '{s}' still has processes from an earlier turn exiting; retry shortly", .{name});
         }
-        cgroup.setLimits(m.io, grp.*, m.withInstanceCaps(grp.*, .{ .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight })) catch |e|
+    };
+    if (g) |grp| {
+        cgroup.sweepLeaves(grp.fd, cgroup.turn_prefix);
+        if (holder == null and !m.adopted.contains(name)) cgroup.setLimits(m.io, grp.*, m.withInstanceCaps(grp.*, .{ .memory_max = meta.memory_max, .cpu_weight = meta.cpu_weight })) catch |e|
             return be.fromError(H, a, "cgroup", "set instance limits", e);
+        // The turn's own leaf t-<session>-<seq>.
+        var pb: [48]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&pb, cgroup.turn_prefix ++ "{s}-", .{sess}) catch unreachable;
+        if (m.exec_seq == 0) m.exec_seq = @intCast(@max(1, loop_mod.wallMs()));
+        leaf_fd = cgroup.createSeqLeaf(grp.fd, prefix, &m.exec_seq) catch |e| return be.fromError(H, a, "cgroup", "create the turn's cgroup leaf", e);
     } else if (rung == .limits_only) return be.fail(H, protocol.code.unsupported, "turn needs an instance cgroup on the limits_only rung");
 
     const real_bin = (if (builtin) resolveBin(m, a, kind) else harness.resolveCommand(m, a, &ad)) catch |e| return if (!builtin)
@@ -1166,7 +1229,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         m.say("turn on {s}: stored session {s} has no session file in the agent home; starting a fresh session", .{ name, sid });
         notices.append(a, std.fmt.allocPrint(a, "stored session {s} cannot be resumed ({s} has no record of it: an earlier turn ended before it was written); this turn starts a fresh session", .{ sid, @tagName(kind) }) catch "stored session cannot be resumed; starting a fresh one") catch {};
         am.session = null;
-        writeMeta(m, a, name, am) catch |e| m.say("turn on {s}: cannot clear the stale session in agent.json: {s}", .{ name, @errorName(e) });
+        session_mod.write(m, a, name, sess, am) catch |e| m.say("turn on {s}: cannot clear the stale session in session {s}: {s}", .{ name, sess, @errorName(e) });
     };
     const inst_dir = std.fmt.allocPrint(a, "{s}/instances/{s}", .{ m.st.abs_dir, name }) catch return be.fail(H, protocol.code.internal, "out of memory");
     const host_home = std.fmt.allocPrint(a, "{s}/agent", .{inst_dir}) catch return be.fail(H, protocol.code.internal, "out of memory");
@@ -1273,12 +1336,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         extra.ro_paths = a.dupe([]const u8, &.{pkg orelse real_bin}) catch return be.fail(H, protocol.code.internal, "out of memory");
         extra.rw_paths = a.dupe([]const u8, &.{host_home}) catch return be.fail(H, protocol.code.internal, "out of memory");
     }
+    if (holder != null and m.wantEgress(rung)) env.appendSlice(a, &egress.proxy_env) catch {};
     const ls: modules.LaunchSpec = .{ .argv = plan.argv, .env = env.items, .cwd = "/workspace" };
     const oom_base = m.oomBase(name);
     // Full + network allow: the egress proxy listens in the turn's net
     // namespace before the CLI runs (as for a program launch).
     // a2-creds: the gateway's listener too (own netns only).
-    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null, .egress = m.wantEgress(rung), .gateway = gw_route != null and gw_in_ns };
+    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null and holder == null, .egress = m.wantEgress(rung) and holder == null, .gateway = gw_route != null and gw_in_ns and holder == null };
     // Cgroup-less: the crash-recovery pid record is committed before the
     // CLI runs, whatever else the hook does (egress, gateway).
     if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = modules.PreGoCtx.run };
@@ -1291,9 +1355,25 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     var going = false;
     defer if (!going) {
         _ = setMarker(m, name, turn_running_file, false);
-        if (g == null) m.dropPidRecord(name);
+        if (g == null and holder == null) m.dropPidRecord(name);
     };
-    const child = m.launchWith(a, name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, stdin, extra) catch |e| {
+    const child = if (holder) |hc| blk: {
+        // Joining the holder: the gateway listens in its net namespace.
+        // Only in the namespace the holder was launched in: a pid that now
+        // names another process (holder gone, pid reused) is refused.
+        if (gw_route != null and gw_in_ns) {
+            const want = m.holderNetId(name) orelse
+                return failMsg(a, protocol.code.internal, "turn on '{s}': the namespace holder's net namespace was not recorded at launch; cannot place the credential gateway safely (hibernate and resume the instance)", .{name});
+            pg.gw_fd = m.listenInChildNs(name, hc.pid, want, gateway.default_port) catch |e|
+                return modules.launchFail(H, a, "turn (gateway listener)", e, m.launchDiag());
+        }
+        var diag: isolation.Diag = .{};
+        const rl = std.mem.concat(a, isolation.Rlimit, &.{ m.fsizeRlimitFor(a, name) orelse &.{}, &no_core }) catch return be.fail(H, protocol.code.internal, "out of memory");
+        break :blk isolation.enterWith(a, hc, .{ .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .stdin = stdin, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = rl, .cgroup_fd = if (leaf_fd >= 0) leaf_fd else null }) catch |e| {
+            if (diag.len > 0) m.setLaunchDiag("{s}", .{diag.message()});
+            return modules.launchFail(H, a, "turn (join)", e, m.launchDiag());
+        };
+    } else m.launchWith(a, name, meta.image[0..meta.image_len], if (g != null) leaf_fd else null, ls, stdin, extra) catch |e| {
         if (pg.listen_fd >= 0) fsx.closeFd(pg.listen_fd);
         if (pg.refused) |why| return modules.launchFail(H, a, "turn", why, m.launchDiag());
         return modules.launchFail(H, a, "turn", e, m.launchDiag());
@@ -1306,6 +1386,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         };
     }
     var gw: ?*gateway.Gateway = null;
+    // The daily budget is the instance's, over all its sessions (not the
+    // session's own count: switching sessions must not reset it).
+    const inst_day = utcDay();
+    const inst_day_base = session_mod.instDayTokens(m, a, name, inst_day);
     if (gw_route) |route| {
         const lfd = if (gw_in_ns) pg.gw_fd else host_lfd;
         if (gw_in_ns) pg.gw_fd = -1 else host_lfd = -1;
@@ -1318,7 +1402,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .max_request_body = m.cfg.agents.@"gateway.max_request_body",
             .max_tokens_per_day = m.cfg.agents.max_tokens_per_day,
             .instance = name,
-            .day_base = dayTokens(am, utcDay()),
+            .day_base = inst_day_base,
             .day = utcDay(),
             // Unauthenticated connections: a short head deadline and a small
             // cap of their own (on host loopback any local process can connect).
@@ -1346,17 +1430,17 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         },
         .sink = undefined,
         .timeout_ms = if (req.timeout_s) |s| @min(s, 7 * 24 * 3600) * 1000 else config.effectiveTurnTimeoutMs(&m.cfg),
-        .kill_fd = if (g) |grp| modules.dupFd(grp.fd) else -1,
+        .kill_fd = if (leaf_fd >= 0) modules.dupFd(leaf_fd) else if (g) |grp| modules.dupFd(grp.fd) else -1,
     };
     m.oomWatch(name, &h.exec, oom_base);
     isolation.release(child);
     meta.last_active_ms = loop_mod.wallMs();
 
-    const t = Turn.create(m, name, &ad, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, h.kill_fd) catch {
+    const t = Turn.create(m, name, sess, &ad, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, if (g) |grp| grp.fd else -1, leaf_fd) catch {
         if (gw) |x| x.stop();
         if (proxy) |px| px.stop();
         _ = linux.pidfd_send_signal(h.exec.pidfd, .KILL, null, 0);
-        if (g) |grp| cgroup.killAll(grp.*) catch {};
+        if (h.kill_fd >= 0) cgroup.killAll(.{ .path = "", .fd = h.kill_fd }) catch {};
         for ([_]i32{ h.exec.stdout_fd, h.exec.stderr_fd, h.exec.oom_fd, h.kill_fd }) |fd| fsx.closeFd(fd);
         // The pidfd's zombie is reaped by the kernel once closed (we are
         // not its parent waiter of record after the kill): best effort.
@@ -1364,15 +1448,71 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return be.fail(H, protocol.code.internal, "out of memory; turn killed");
     };
     h.sink = .{ .ptr = t, .vt = &Turn.vtable };
+    t.inst_day = inst_day;
+    t.inst_day_base = inst_day_base;
     going = true;
     t.notices = t.dupeAll(notices.items);
-    t.pid_record = g == null;
+    t.pid_record = g == null and holder == null;
     admission.started(m, name, kind, t.cg_fd, @intFromPtr(t), admission.reservation(m, name, switch (kind) {
         .claude => .claude,
         .codex => .codex,
     }));
-    m.say("turn on {s}: {s} started (session {s})", .{ name, ad.name, am.session orelse "new" });
+    m.say("turn on {s}: {s} started (session {s}, harness session {s}{s})", .{ name, ad.name, sess, am.session orelse "new", if (holder != null) ", joined the instance's namespaces" else "" });
     return .{ .ok = h };
+}
+
+/// What the namespace anchor of an agent instance is launched with so a
+/// turn can join it: every session's agent binary (full: bound read-only
+/// at /opt/pelican/agents/<kind>; light: a Landlock read path), the agent
+/// home (writable), and its own loopback for the credential gateway.
+pub const AnchorBinds = struct {
+    binds: std.ArrayList(images.OpenBind) = .empty,
+    home_fd: i32 = -1,
+    pub fn deinit(b: *AnchorBinds) void {
+        images.closeBinds(b.binds.items);
+        fsx.closeFd(b.home_fd);
+    }
+};
+
+pub fn anchorExtra(m: *Modules, a: std.mem.Allocator, name: []const u8, x: *modules.LaunchExtra) !AnchorBinds {
+    var out: AnchorBinds = .{};
+    errdefer out.deinit();
+    const names = session_mod.list(m, a, name);
+    if (names.len == 0) return out;
+    const rung = m.rung orelse return out;
+    if (rung == .limits_only) return out;
+    x.private_net = m.wantNetns();
+    var binds: std.ArrayList(isolation.Bind) = .empty;
+    var ro: std.ArrayList([]const u8) = .empty;
+    var seen = [_]bool{false} ** @typeInfo(agents.Kind).@"enum".fields.len;
+    for (names) |s| {
+        const sm = session_mod.read(m, a, name, s) orelse continue;
+        const kind = agents.Kind.parse(sm.kind) orelse continue;
+        if (seen[@intFromEnum(kind)]) continue;
+        seen[@intFromEnum(kind)] = true;
+        // Not resolvable now: the turn reports it with the full message.
+        const real_bin = resolveBin(m, a, kind) catch continue;
+        const pkg = packageRoot(a, kind, real_bin);
+        const root_dir = pkg orelse (std.fs.path.dirname(real_bin) orelse "/");
+        if (rung == .full) {
+            const dst = try std.fmt.allocPrint(a, "/" ++ full_bin_dir ++ "/{s}", .{@tagName(kind)});
+            var failed: []const u8 = "";
+            const ob = images.store.openBinds(a, &.{.{ .src = root_dir, .dst = dst }}, &failed) catch continue;
+            try out.binds.append(a, ob[0]);
+            try binds.append(a, .{ .src = root_dir, .src_fd = ob[0].src_fd, .dst = dst[1..] });
+        } else try ro.append(a, pkg orelse real_bin);
+    }
+    const ids = try m.instanceIds(name);
+    out.home_fd = try openHome(m, name, ids.uid, ids.gid);
+    const host_home = try std.fmt.allocPrint(a, "{s}/instances/{s}/agent", .{ m.st.abs_dir, name });
+    if (rung == .full) {
+        try binds.append(a, .{ .src = host_home, .src_fd = out.home_fd, .dst = full_home, .writable = true });
+        x.binds = binds.items;
+    } else {
+        x.ro_paths = ro.items;
+        x.rw_paths = try a.dupe([]const u8, &.{host_home});
+    }
+    return out;
 }
 
 // ---- the sink ------------------------------------------------------------------
@@ -1405,6 +1545,12 @@ pub const Turn = struct {
     /// turn never resolves the cgroup by name.
     pidfd: i32 = -1,
     cg_fd: i32 = -1,
+    /// dx-env: the turn's own cgroup leaf `t-<session>-<seq>` (dir fd, -1 =
+    /// none): kills and the end-of-tree check use it, so processes of the
+    /// environment outside the turn are never touched.
+    leaf_fd: i32 = -1,
+    /// The agent session this turn runs in (arena).
+    sess: []const u8 = session_mod.default_name,
     /// Stopped by its instance (hibernate, destroy, storage): no longer in
     /// the registry; its end touches neither cgroup nor agent.json.
     detached: bool = false,
@@ -1443,6 +1589,10 @@ pub const Turn = struct {
     /// Monotonic ms of the last incremental usage save (persistUsage).
     usage_saved_ms: i64 = 0,
     usage_saved: gateway.Gateway.Snapshot = .{},
+    /// The instance-wide day count (session.DayUsage) when the turn
+    /// started: the gateway's budget base, and what saveInstUsage adds to.
+    inst_day: u64 = 0,
+    inst_day_base: u64 = 0,
     /// Set by admission's stall detection (jf2-mem) before it kills the
     /// tree: the turn fails with this message, not its exit status.
     stall_buf: [256]u8 = undefined,
@@ -1465,7 +1615,7 @@ pub const Turn = struct {
         t.killTree();
     }
 
-    fn create(m: *Modules, name: []const u8, ad: *const agents.Adapter, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, gw: ?*gateway.Gateway, created_ms: i64, pidfd: i32, cg_fd: i32) !*Turn {
+    fn create(m: *Modules, name: []const u8, sess: []const u8, ad: *const agents.Adapter, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, gw: ?*gateway.Gateway, created_ms: i64, pidfd: i32, cg_fd: i32, leaf_fd: i32) !*Turn {
         const t = try m.gpa.create(Turn);
         errdefer m.gpa.destroy(t);
         t.* = .{
@@ -1490,9 +1640,12 @@ pub const Turn = struct {
         errdefer fsx.closeFd(t.pidfd);
         if (cg_fd >= 0) t.cg_fd = modules.dupFd(cg_fd);
         errdefer fsx.closeFd(t.cg_fd);
-        if (t.pidfd < 0 or (cg_fd >= 0 and t.cg_fd < 0)) return error.OutOfMemory;
+        if (leaf_fd >= 0) t.leaf_fd = modules.dupFd(leaf_fd);
+        errdefer fsx.closeFd(t.leaf_fd);
+        if (t.pidfd < 0 or (cg_fd >= 0 and t.cg_fd < 0) or (leaf_fd >= 0 and t.leaf_fd < 0)) return error.OutOfMemory;
         const a = t.arena.allocator();
         t.name = try a.dupe(u8, name);
+        t.sess = try a.dupe(u8, sess);
         t.agent = try a.dupe(u8, ad.name);
         t.secret = try a.dupe(u8, secret);
         // A deep copy of every field (d5-mcp added nested ones): the end of
@@ -1533,7 +1686,8 @@ pub const Turn = struct {
     /// leader's pidfd (cgroup-less: the leader is its pid namespace's
     /// init, so the namespace dies with it).
     fn killTree(t: *Turn) void {
-        if (t.cg_fd >= 0) cgroup.killAll(.{ .path = "", .fd = t.cg_fd }) catch {};
+        const fd = t.treeFd();
+        if (fd >= 0) cgroup.killAll(.{ .path = "", .fd = fd }) catch {};
         if (t.pidfd >= 0) _ = linux.pidfd_send_signal(t.pidfd, .KILL, null, 0);
     }
 
@@ -1542,8 +1696,15 @@ pub const Turn = struct {
         var pfd = [1]linux.pollfd{.{ .fd = t.pidfd, .events = linux.POLL.IN, .revents = 0 }};
         const rc = linux.poll(&pfd, 1, 0);
         if (!(linux.errno(rc) == .SUCCESS and rc > 0)) return false;
-        if (t.cg_fd >= 0) return !(cgroup.isPopulated(.{ .path = "", .fd = t.cg_fd }) catch false);
+        const fd = t.treeFd();
+        if (fd >= 0) return !(cgroup.isPopulated(.{ .path = "", .fd = fd }) catch false);
         return true;
+    }
+
+    /// The cgroup holding exactly this turn's tree: its leaf, else (an
+    /// instance without leaves) the instance group.
+    fn treeFd(t: *const Turn) i32 {
+        return if (t.leaf_fd >= 0) t.leaf_fd else t.cg_fd;
     }
 
     fn destroy(t: *Turn) void {
@@ -1558,6 +1719,8 @@ pub const Turn = struct {
         // stays until its agent.result is journaled and durable.
         if (t.m.turns.map.get(t.name) == null and t.pid_record) t.m.dropPidRecord(t.name);
         admission.finished(t.m, t.name, @intFromPtr(t), t.cg_fd, t.succeeded and !t.detached);
+        fsx.closeFd(t.leaf_fd);
+        t.leaf_fd = -1;
         fsx.closeFd(t.pidfd);
         fsx.closeFd(t.cg_fd);
         t.parser.deinit();
@@ -1611,7 +1774,7 @@ pub const Turn = struct {
 
     /// `<inst>.agent.usage` with `"source":"gateway"`: this turn's counts
     /// at the credential gateway plus the instance's totals.
-    fn gatewayUsageObj(a: std.mem.Allocator, u: gateway.Gateway.Snapshot, meta: Meta, max_day: u64) error{OutOfMemory}!protocol.Obj {
+    fn gatewayUsageObj(a: std.mem.Allocator, u: gateway.Gateway.Snapshot, meta: Meta, max_day: u64, inst_day_tokens: u64) error{OutOfMemory}!protocol.Obj {
         var o = protocol.Obj.init(a);
         try o.str(a, "source", "gateway");
         try o.int(a, "requests", u.requests);
@@ -1621,7 +1784,8 @@ pub const Turn = struct {
         try o.int(a, "total_requests", meta.usage_requests);
         try o.int(a, "total_input_tokens", meta.usage_input_tokens);
         try o.int(a, "total_output_tokens", meta.usage_output_tokens);
-        try o.int(a, "day_tokens", dayTokens(meta, utcDay()));
+        try o.int(a, "day_tokens", inst_day_tokens);
+        try o.int(a, "session_day_tokens", dayTokens(meta, utcDay()));
         if (max_day > 0) try o.int(a, "max_tokens_per_day", max_day);
         return o;
     }
@@ -1799,13 +1963,16 @@ pub const Turn = struct {
             if (doneBeforeStop(t.result_pushed, t.result)) {
                 const r = t.result.?;
                 var meta = t.meta;
-                if (gu) |u| if (u.requests > 0) addUsage(&meta, u);
+                if (gu) |u| if (u.requests > 0) {
+                    addUsage(&meta, u);
+                    saveInstUsage(t, a, u);
+                };
                 const s = t.session();
                 var saved = false;
                 if (alive) {
                     if (s) |sid| meta.session = sid;
                     saved = s != null;
-                    writeMeta(m, a, t.name, meta) catch {
+                    session_mod.write(m, a, t.name, t.sess, meta) catch {
                         saved = false;
                     };
                 }
@@ -1822,7 +1989,7 @@ pub const Turn = struct {
                 o.int(a, "tool_calls", t.tools) catch {};
                 o.str(a, "stopped_after_result", why.msg) catch {};
                 if (t.usage) |u| if (usageObj(a, u)) |uo| o.put(a, "usage", uo.value()) catch {} else |_| {};
-                if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
+                if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day, instDayNow(t, u))) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
                 // (t.succeeded stays false: admission learns nothing from a
                 // process tree the governor killed.)
                 return .{ .events = out.items, .result = .{ .ok = o.value() } };
@@ -1832,9 +1999,17 @@ pub const Turn = struct {
                 if (alive) {
                     var meta = t.meta;
                     addUsage(&meta, u);
-                    writeMeta(m, a, t.name, meta) catch {};
+                    session_mod.write(m, a, t.name, t.sess, meta) catch {};
+                    saveInstUsage(t, a, u);
                 }
             };
+            // The storage stop finished (detached) the turn before its end
+            // was read: it still says why, not just "instance stopped".
+            if (t.storage_stop and t.result == null and t.stop_why_len == 0) {
+                const msg = storageStopMsg(m, a, t.name);
+                m.say("turn on {s}: {s}", .{ t.name, msg });
+                return fail(t, a, &out, protocol.code.limit_reached, msg);
+            }
             const why = stopMessage(a, t.stop_why_buf[0..t.stop_why_len], end);
             m.say("turn on {s}: ended after its instance was stopped or destroyed ({s}); nothing saved", .{ t.name, why.msg });
             return fail(t, a, &out, why.code, why.msg);
@@ -1862,10 +2037,13 @@ pub const Turn = struct {
             (lostSession(t.tail[0..t.tail_len]) or (if (t.result) |rr| lostSession(rr.message) else false));
         if (lost and !end.cancelled and !end.timed_out) {
             var cm = t.meta;
-            if (gu) |u| addUsage(&cm, u);
+            if (gu) |u| {
+                addUsage(&cm, u);
+                saveInstUsage(t, a, u);
+            }
             cm.session = null;
             const sid = t.meta.session.?;
-            writeMeta(m, a, t.name, cm) catch |e| {
+            session_mod.write(m, a, t.name, t.sess, cm) catch |e| {
                 // Not cleared: a retry would fail the same way. Reported.
                 m.say("turn on {s}: cannot clear the lost session {s}: {s}; not retried", .{ t.name, sid, @errorName(e) });
                 const why = if (isDiskFull(e)) diskFullWhy(m, a, t.name, e) else @errorName(e);
@@ -1882,14 +2060,17 @@ pub const Turn = struct {
         const new_session = if (t.session()) |s| resumable and (t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s)) else false;
         const counted = if (gu) |u| u.requests > 0 else false;
         var meta = t.meta;
-        if (counted) addUsage(&meta, gu.?);
+        if (counted) {
+            addUsage(&meta, gu.?);
+            saveInstUsage(t, a, gu.?);
+        }
         if (new_session or counted) {
             if (m.st.get(t.name)) |_| {
                 if (new_session) {
                     meta.session = t.session();
                     meta.fork_session = false;
                 }
-                writeMeta(m, a, t.name, meta) catch |e| {
+                session_mod.write(m, a, t.name, t.sess, meta) catch |e| {
                     if (new_session) persisted = false;
                     m.say("turn on {s}: cannot save agent.json (session, usage): {s}", .{ t.name, @errorName(e) });
                     var no = protocol.Obj.init(a);
@@ -1899,7 +2080,7 @@ pub const Turn = struct {
                 };
             } else |_| {}
         }
-        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| {
+        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day, instDayNow(t, u))) |uo| {
             t.push(a, &out, "usage", uo) catch {};
         } else |_| {};
         const dur = loop_mod.wallMs() - t.started_ms;
@@ -1953,7 +2134,7 @@ pub const Turn = struct {
         o.int(a, "duration_ms", dur) catch {};
         o.int(a, "tool_calls", t.tools) catch {};
         if (t.usage) |u| if (usageObj(a, u)) |uo| o.put(a, "usage", uo.value()) catch {} else |_| {};
-        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
+        if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day, instDayNow(t, u))) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
         m.say("turn on {s}: done ok={} in {d} ms", .{ t.name, r.ok, dur });
         t.succeeded = r.ok and end.exited and end.exit_code == 0;
         return .{ .events = out.items, .result = .{ .ok = o.value() } };
@@ -2103,12 +2284,28 @@ pub fn persistUsage(m: *Modules, a: std.mem.Allocator, now_ms: i64) void {
         if (std.meta.eql(snap, t.usage_saved)) continue;
         var meta = t.meta;
         addUsage(&meta, snap);
-        writeMeta(m, a, t.name, meta) catch |e| {
+        saveInstUsage(t, a, snap);
+        session_mod.write(m, a, t.name, t.sess, meta) catch |e| {
             m.say("turn on {s}: cannot save usage so far: {s}", .{ t.name, @errorName(e) });
             continue;
         };
         t.usage_saved = snap;
     }
+}
+
+/// The instance-wide day count = its value when the turn started + this
+/// turn's gateway count so far (idempotent, like the session file; one
+/// turn at a time per instance).
+fn instDayNow(t: *const Turn, u: gateway.Gateway.Snapshot) u64 {
+    if (u.day < t.inst_day) return t.inst_day_base;
+    return if (u.day == t.inst_day) t.inst_day_base +| u.day_tokens else u.day_tokens;
+}
+
+fn saveInstUsage(t: *const Turn, a: std.mem.Allocator, u: gateway.Gateway.Snapshot) void {
+    if (u.day < t.inst_day or u.day_tokens == 0) return;
+    const tokens = instDayNow(t, u);
+    session_mod.writeInstDay(t.m, a, t.name, .{ .day = u.day, .day_tokens = tokens }) catch |e|
+        t.m.say("turn on {s}: cannot save the instance's token count: {s}", .{ t.name, @errorName(e) });
 }
 
 /// Restart (jf2-turn): an agent instance whose turn was running when the
@@ -2173,7 +2370,8 @@ test "checkSpawn" {
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, false) == null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "codex", .model = "gpt-5" }, false) == null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "Gemini!" }, false) != null);
-    try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, true) != null);
+    // dx-env: agent and argv together are allowed.
+    try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, true) == null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .model = "a\nb" }, false) != null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .tools = &.{"Bash,Edit"} }, false) != null);
 }

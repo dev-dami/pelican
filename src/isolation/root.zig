@@ -292,6 +292,9 @@ pub const Exec = struct {
     /// tree can be killed (cgroup.kill) even past setsid. Must lie inside
     /// the instance's cgroup; null = the instance's own.
     cgroup_fd: ?std.posix.fd_t = null,
+    /// dx-env terminals: stdin is a pty slave; make it the process's
+    /// controlling tty (TIOCSCTTY after setsid).
+    ctty: bool = false,
 };
 
 pub const Child = struct {

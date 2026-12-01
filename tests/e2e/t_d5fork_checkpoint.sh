@@ -171,7 +171,10 @@ rung="$(P status 2>/dev/null | awk -F': *' '/rung/{print $2; exit}')"
 diag "rung: $rung"
 
 D="$PELICAN_DATA_DIR/instances"
-session_of() { sed -n 's/.*"session":"\([^"]*\)".*/\1/p' "$D/$1/agent.json" 2>/dev/null; }
+# dx-env: the default session lives in sessions/default.json (harness_session);
+# a v0.2 data dir still has agent.json (session).
+meta_of() { if [[ -f $D/$1/sessions/default.json ]]; then echo "$D/$1/sessions/default.json"; else echo "$D/$1/agent.json"; fi; }
+session_of() { sed -n 's/.*"\(harness_\)\{0,1\}session":"\([^"]*\)".*/\2/p' "$(meta_of "$1")" 2>/dev/null; }
 # The last LLM request whose body carries marker $1 (one JSON line).
 req_with() { grep -F -- "$1" "$reqlog" | tail -1; }
 
@@ -230,7 +233,7 @@ check "cf: first turn exits 0" test $rc -eq 0 || { diag "${out:0:1500}"; diag "$
 sf="$(session_of cf)"
 check "cf: a new session id (forked), not ca's" test -n "$sf" -a "$sf" != "$s1" || diag "sf=$sf s1=$s1"
 check "cf: the fork kept ca's history" bash -c "grep -qF 'first-$$' <<<\"\$1\"" _ "$(req_with "fork-first-$$")"
-check "cf: fork_session is cleared once the fork has its own session" bash -c "! grep -q '\"fork_session\":true' '$D/cf/agent.json'"
+check "cf: fork_session is cleared once the fork has its own session" bash -c "! grep -q '\"fork_session\":true' '$(meta_of cf)'"
 out="$(P turn ca "ca-again-$$" --json 2>&1)"; rc=$?
 check "ca: still takes turns on its own session" test $rc -eq 0 -a "$(session_of ca)" = "$s1" || diag "${out:0:800}"
 check "ca: its request does not carry cf's turn" bash -c "! grep -qF 'fork-first-$$' <<<\"\$1\"" _ "$(req_with "ca-again-$$")"
@@ -246,7 +249,7 @@ fi
 out="$(P fork ca cg --from c1 2>&1)"; rc=$?
 check "fork ca cg --from c1" test $rc -eq 0 || diag "$out"
 check "cg (from c1) lacks post.txt, written after c1" bash -c "! timeout 30 '$PELICAN' read cg post.txt >/dev/null 2>&1"
-check "cg's agent.json names c1's session, to be forked" bash -c "grep -q '\"session\":\"$s1\"' '$D/cg/agent.json' && grep -q '\"fork_session\":true' '$D/cg/agent.json'"
+check "cg's session file names c1's session, to be forked" bash -c 'test "$1" = "$2" && grep -q "\"fork_session\":true" "$3"' _ "$(session_of cg)" "$s1" "$(meta_of cg)"
 P checkpoint ca >/dev/null 2>&1
 out="$(P checkpoint list ca 2>&1)"
 check "checkpoint list ca shows c1 and the automatic c2" bash -c "grep -q '^c1 ' <<<\"\$1\" && grep -q '^c2 ' <<<\"\$1\"" _ "$out" || diag "$out"
