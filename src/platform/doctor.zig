@@ -689,8 +689,8 @@ fn credsCheck(arena: std.mem.Allocator, checks: []const Check, ag: ?config.Agent
     out[checks.len] = .{
         .name = "agent creds",
         .status = .warn,
-        .detail = "agents.creds.codex_auth_json_file: the ChatGPT login is copied into every codex instance's agent home; the instance (and whoever drives it) can read it",
-        .hint = "use agents.creds.openai_api_key_file instead: API keys stay in the daemon behind the credential gateway",
+        .detail = "codex creds: auth.json mode (agents.creds.codex_auth_json_file): the ChatGPT login is copied into every codex instance's agent home; the instance (and whoever drives it) can read it, and codex reaches OpenAI past the gateway (no [providers.openai] grants, models or budgets; agents.max_tokens_per_day not enforced for codex)",
+        .hint = "switch to the gateway key mode: agents.creds.openai_api_key_file (API keys stay in the daemon behind the credential gateway)",
     };
     return out;
 }

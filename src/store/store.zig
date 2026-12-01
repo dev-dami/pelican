@@ -10,6 +10,7 @@
 //!   instances/.orphan-<id>-<ms>/  dir with no usable meta (kept for a human)
 //!   journal/{MANIFEST, seg-*.log}
 //!   store.lock    flock held by the open Store (one writer per data dir)
+//!   FORMAT, migrate-backup/   data dir format (migrate.zig; runs under store.lock)
 //!   images/
 //!
 //! Startup is lazy: the index is rebuilt by replaying the journal (one

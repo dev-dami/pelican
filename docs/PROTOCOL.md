@@ -67,7 +67,7 @@ behaviour:
 ```
 > {"v":1,"id":1,"method":"hello","params":{"version":1,"features":["uploads","durable"],"limits":{"max_execs":64,"turn_timeout_ms":3600000,"on_disconnect":"detach"}}}
 < {"v":1,"id":1,"result":{"server":"pelican 0.3.0","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216,
-   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles","lifecycle","scheduler","gc"],
+   "features":["limits","uploads","durable","wake","proc","pty","sessions","profiles","lifecycle","scheduler","ports","gc"],
    "limits":{"max_execs":24,"max_execs_ceiling":24,"max_prompt":126976,"max_prompt_upload":8388608,"max_raw_write":16777216,
              "max_upload":4294967296,"max_uploads":8,"upload_resume_ms":600000,"turn_timeout_ms":3600000,
              "max_turn_timeout_ms":21600000,"on_disconnect":"detach","proc_ring":1048576,"max_durable_procs":32,"auto_wake":false}}}
@@ -194,8 +194,8 @@ exactly one final response. Events and chunks for that request come before it.
 gets `handshake_required`.
 
 ```
-> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.4.0-alpha.1"}}
-< {"v":1,"id":1,"result":{"server":"pelican 0.4.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
+> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.5.0-alpha.1"}}
+< {"v":1,"id":1,"result":{"server":"pelican 0.5.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
 ```
 
 A v0.3 daemon adds `features` to the reply: the names of the optional
@@ -262,7 +262,7 @@ Sizes are in bytes and durations in milliseconds.
 
 ```
 > {"v":1,"id":3,"method":"status"}
-< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.4.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
+< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.5.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
    "mode":"root","rung":"full","budget":6442450944,"used":73400320,"active":1,"total":3,"data_dir":"/var/lib/pelican",
    "degraded":["store: journal unavailable (not implemented); events are not durable"],
    "launch":{"ok":true}}}
@@ -393,6 +393,10 @@ the instance's `profile` file before the reply and are its limits from then on:
 a daemon restart or re-adopt keeps them; `config reload` re-resolves them
 against the new config and applies what changed live (see INSTALL "Resource
 profiles"). `list` / `status` rows carry `"profile":"<name>"` (absent = none).
+`spawn {project}` (dx-secrets) joins a `[projects.<name>]` table: `bad_params` for an unknown
+project, `permission_denied` unless the caller's uid (or user name) is a listed owner. Rows
+carry `"instance_id"` (16 hex digits, fresh per spawn; what `instance:` grants name) and
+`"project"` (absent = none).
 
 With a lifecycle, the resolved policy (mode, idle_timeout, auto_resume,
 eviction, grace, schedule, max_lifetime, keep_workspace, spawn time) is
@@ -561,7 +565,7 @@ and `agent`:
 | `tool_use` | `id`, `name`, `input`: always a JSON object. Claude: the tool's input (a non-object is wrapped as `{"value":...}`). Codex: `{"command":"..."}` for a shell command, else the whole item. Over 64 KiB: `{"pelican_truncated":"<first 64 KiB>"}` |
 | `tool_result` | `id`, `output`, `is_error` |
 | `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` (the instance's, all sessions), `session_day_tokens` (this session's) and `max_tokens_per_day` (when set) |
-| `result` | `ok`, `message` (the CLI's end of turn: claude's final text; codex prints none, so its last agent message is used). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)` |
+| `result` | `ok`, `message` (the CLI's end of turn: claude's final text; codex prints none, so its last agent message is used). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)`. dx-secrets scope budgets answer the agent's HTTP call itself with 429 and `daily token budget for <scope> reached (N tokens per day)` or `daily request budget for <scope> reached (N requests per day)`, `<scope>` being `provider P`, `project J on P` or `instance I on P` |
 | `progress` | `data` (any JSON, at most 64 KiB serialised): a pelican-jsonl harness's `progress` line (dx-harness; never sent by claude or codex) |
 | `notice` | `message` (retries, codex errors, dropped over-long lines, a stored session dropped or a lost one retried fresh, the instance resumed for this turn, events dropped for a slow client: then also `dropped`) |
 | `error` | `reason`, `message` (the turn failed; sent before the error reply) |
@@ -1001,6 +1005,56 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
   `{instance, from, checkpoint?}`.
 - `list` rows carry `checkpoints` and `checkpoint_bytes` when an instance has
   any; `status` details have a `checkpoints: N (bytes)` line.
+
+### port.forward, port.close, port.list (feature `ports`, card dx-net)
+
+`spawn` also takes `network` (string): a `[networks.<name>]` policy for the
+instance (default: its profile's `network`, else `[instance.network]`, else
+the legacy `[security] network`; `"default"` names that default policy
+explicitly). Unknown names, a network whose `owners` list does not hold the
+caller's uid, or a network with `unix_sockets = true` on a host whose rung is
+not `full`, are refused (`bad_params`). The owners check runs on the
+network actually resolved (the spawn's or the profile's). The name is
+recorded in `instances/<id>/network` (the default policy as `default`, so a
+launch never falls back to the profile's network). With `unix_sockets =
+true` the launch needs a sealed image (see INSTALL: Networks); else the
+spawn or launch fails naming the host bind path or the unsealed layer.
+
+| Method | Params | Who |
+| --- | --- | --- |
+| `port.forward` | `instance`, `port` (1..65535), `auth` = `"token"` (default) or `"private"` | the instance's owner or an admin |
+| `port.close` | `instance`, `port` | the instance's owner or an admin |
+| `port.list` | `instance` (optional) | everyone; non-admins see their own instances' forwards |
+
+The daemon listens on `[instance.ports] bind` (token, default 127.0.0.1) or
+127.0.0.1 (private), port chosen by the kernel, and relays each connection to
+`127.0.0.1:<port>` inside the instance's own net namespace. `token`: each
+connection must send the 64-hex-character token and `\n` first, else it is
+answered `pelican: wrong token` and closed (within
+`[network] relay_handshake_timeout_ms`, default 3 s, from a separate pool of
+`max_relay_handshakes` unauthenticated connections, at most min(8, max(1, N/4)) of them per
+forward; past it:
+`pelican: too many unauthenticated connections; retry`). `private`: only
+connections whose loopback peer socket belongs to the instance owner's uid
+are relayed (exactly one matching ESTABLISHED socket, IPv4 or v4-mapped IPv6;
+an unreadable tcp or tcp6 table, a read error, the row cap or the handshake
+timeout refuses).
+An authenticated connection past `max_relay_connections` or the owner's
+`max_relay_connections_per_owner` gets `pelican: relay connection limit
+reached ...`. A token forward on a non-loopback `bind` is refused
+(`permission_denied`) unless `[instance.ports] insecure_bind = true`. The
+instance must be running (`invalid_state` otherwise); a forward stops
+listening while the instance is stopped and listens again on the same address
+when it starts. Mode `deny` refuses (`permission_denied`), mode `host` is
+`unsupported`. Caps: `[instance.ports] max` per instance, `[network]
+max_forwards` overall (`limit_reached`). All three answer
+`{"forwards":[{"instance","port","auth","address","listening","token"?}]}`;
+`token` only in the `port.forward` answer.
+
+```
+> {"v":1,"id":9,"method":"port.forward","params":{"instance":"web","port":8000,"auth":"token"}}
+< {"v":1,"id":9,"result":{"forwards":[{"instance":"web","port":8000,"auth":"token","address":"127.0.0.1:41733","token":"9f0c...","listening":true}]}}
+```
 
 ### config.reload
 

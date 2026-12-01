@@ -105,7 +105,6 @@ claude = ""                # claude binary; "" = found in the daemon's PATH (sym
 codex = ""                 # native codex binary; "" = PATH (an npm wrapper is resolved)
 claude_base_url = ""       # API base URL override (trusted: the API key is sent there)
 codex_base_url = ""
-turn_timeout = "10m"       # a turn running longer is killed (its whole process tree)
 # API keys: files owned by the daemon user, mode 0600, read at each turn.
 creds.claude_api_key_file = ""
 creds.openai_api_key_file = ""
@@ -164,7 +163,8 @@ max_raw_write = "16MiB"     # one-shot `write`; larger files by streaming upload
 max_upload = "4GiB"         # one streamed upload (upload.begin size)
 max_uploads = 8            # uploads open at once per connection
 upload_resume = "10m"      # an interrupted upload is kept this long for a resume
-turn_timeout = "10m"       # default turn timeout (agents.turn_timeout is an alias)
+turn_timeout = "10m"       # default turn timeout; a turn running longer is killed (its whole process tree)
+                           # (agents.turn_timeout is a deprecated alias: `pelican migrate --config` moves it here)
 max_turn_timeout = "6h"    # ceiling for a turn's --timeout
 on_disconnect = "cancel"   # "cancel" kills a dropped client's execs; "detach" keeps them (proc.attach)
 proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
@@ -197,6 +197,34 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # max_line = "256KiB"        # longest stdout line kept
 # Placeholders: {prompt} {prompt_file} {session} {model} {workspace} {home};
 # a token whose {session} or {model} is unset is dropped. No shell.
+# provider = "openrouter"   # a [providers.*] table: the agent gets a placeholder
+# key_env = "OPENAI_API_KEY" #   token in key_env and http://127.0.0.1:<port>/p/<provider>
+# base_url_env = "OPENAI_API_BASE" # in base_url_env; the real key stays in the daemon
+
+# Providers and secrets (the credential gateway; values never enter an instance).
+# [secrets.or-key]
+# file = "/etc/pelican/secrets/openrouter"   # 0600, owned by the daemon user; or from_env = "VAR"
+# grant = ["*"]              # * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only)
+# [providers.openrouter]
+# preset = "openrouter"      # openrouter | gemini | glm | local (defaults below)
+# secret = "or-key"
+# upstream = ""              # preset's; local: http://<IP>:<port>/v1 (an IP you write down)
+# auth = ""                  # bearer | x-api-key | header:<Name> | query:<param> | none
+# calls = ""                 # anthropic | openai | openai-chat | any; extra_calls = ["POST /x"]
+# output_field = ""          # the body's output cap ("none" = none); output_insert = "true"
+# models = []                # allowed "model" values (empty = any)
+# headers = []               # non-secret extra headers, "Name: value"
+# grant = ["*"]
+# budget_tokens_per_day = 0  # provider-wide; also budget_requests_per_day,
+#                            # project_/instance_tokens_per_day, project_/instance_requests_per_day
+# allow_private = false      # https upstream on a loopback/private address
+# [projects.web]             # `spawn --project web`: listed owners only; project:web grants match it
+# owners = ["1000", "alice"] # uids or user names
+# [secrets.github]           # git over HTTPS: the instance's git is rewritten to the gateway
+# kind = "git-token"         # api-key (default) | git-token | header
+# file = "/etc/pelican/secrets/github"
+# hosts = ["github.com"]
+# grant = ["project:web"]
 
 # Resource profiles (`pelican spawn <n> --profile <name>`; [instance] profile is
 # the default). A key left out takes the [instance] value; every value is
@@ -214,7 +242,39 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # swap_max = "0"
 # hibernate = true           # false = never evicted or parked by the governor
 # lifecycle = "reactive"     # a [lifecycle.<name>] or a built-in mode name
-# network = "default"        # a name, used by [networks.*] (later)
+# network = "dev"            # a [networks.<name>] (below)
+
+# Networks (dx-net). Named policies for `spawn --network <name>` or a profile's
+# `network`; [instance.network] (same keys) replaces [security] network /
+# egress_allow as the default. Everything is a userspace relay into the
+# instance's own net namespace; the host namespace is never offered.
+# [networks.dev]
+# mode = "isolated"          # isolated | deny (host: only [instance.network])
+# outbound = "allowlist"     # public | allowlist | none (the CONNECT proxy)
+# allow = ["github.com", "*.npmjs.org"]
+# ports = [443, 80]          # CONNECT destination ports (default [443]; [] = none)
+# forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
+# unix_sockets = false       # AF_UNIX inside (full rung only; else refused). Needs
+#                            # sealed images (minimal/agent, no host binds): the host
+#                            # image and host bind sources are refused
+# project = false            # same-owner members reach each other by name
+# expose = [8000]            # ports members offer their project peers
+# owners = [1000]            # uids allowed to pick it at spawn (default: anyone
+#                            # allowed to spawn). "default" names the default policy
+# [instance.ports]           # `pelican port <instance> <port>`
+# bind = "127.0.0.1"         # where token-authenticated listeners bind
+# max = 8                    # forwards per instance
+# enabled = true
+# insecure_bind = false      # true: allow a non-loopback bind (cleartext token)
+# [network]                  # caps over all instances
+# max_forwards = 256
+# max_project_links = 1024
+# max_relay_connections = 512
+# max_relay_connections_per_owner = 128
+# max_relay_handshakes = 64  # unauthenticated port-forward clients, apart
+# relay_handshake_timeout_ms = 3000
+# relay_idle_timeout_s = 300
+# relay_dials_per_second = 20   # per instance namespace
 
 # Lifecycle policies (`pelican spawn <n> --lifecycle <name>`; else the profile's
 # lifecycle, else [instance] lifecycle; none = persistent, the v0.2 behaviour).
@@ -238,5 +298,3 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # grace = "10s"
 # max_lifetime = "1h"        # ephemeral only
 # keep_workspace = false     # ephemeral only: hibernate instead of destroy
-
-

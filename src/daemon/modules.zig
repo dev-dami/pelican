@@ -35,6 +35,7 @@ const egress = @import("../egress/root.zig");
 const agents_mod = @import("../agents/root.zig");
 const checkpoint_mod = @import("checkpoint.zig");
 const profiles = @import("profiles.zig");
+const net_mod = @import("net.zig");
 const lifecycle_mod = @import("lifecycle.zig");
 const gc_mod = @import("gc.zig");
 const sched_mod = @import("sched.zig");
@@ -201,6 +202,8 @@ const exec_env_base = [_][]const u8{ default_path, "HOME=/workspace" };
 pub const reserved_prefixes = [_][]const u8{ "pelican.", "instance.", "host.storage" };
 
 pub const Modules = struct {
+    /// dx-net: forwards, project links, port forwards (net.zig).
+    net: net_mod.State = .{},
     /// Agent turns running now, one per instance (turn.zig).
     turns: turn_mod.Registry = .{},
     /// Named processes of each instance (proc.zig, dx-env).
@@ -249,6 +252,9 @@ pub const Modules = struct {
     /// session blob so a resume after a daemon restart relaunches it.
     specs: std.StringHashMapUnmanaged(LaunchSpec) = .empty,
     owners: std.StringHashMapUnmanaged(u32) = .empty,
+    /// dx-secrets: each instance's unique id and recorded project (its
+    /// launch record), for grants that never trust the instance's name.
+    idents: std.StringHashMapUnmanaged(Ident) = .empty,
     /// Host uid/gid each instance's launch record says it runs as (root:
     /// the sandbox user). No entry: a record from before the sandbox
     /// mapping, never re-adopted after a crash.
@@ -388,6 +394,9 @@ pub const Modules = struct {
     /// Test hook (env PELICAN_TEST_CRASH_AT=spawn): SIGKILL the daemon
     /// right after a spawn created the instance, before it completes.
     crash_at_spawn: bool = false,
+    /// d5-migrate: migration backups from an earlier start remain and this
+    /// start migrated nothing; removed once the daemon listens.
+    migrate_prune: bool = false,
 
     pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable };
 
@@ -419,7 +428,7 @@ pub const Modules = struct {
         // 1. config, through the trusted chain (as root a symlinked or
         // group-writable pelican.toml is refused).
         var cfg_why: []const u8 = "";
-        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths, pa, &cfg_why) catch |e| switch (e) {
+        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths, pa, &cfg_why, m) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 m.say("config: {s}: {s}", .{ configFile(pa, paths), cfg_why });
@@ -456,6 +465,38 @@ pub const Modules = struct {
             return error.RunDirUnsafe;
         };
         errdefer fsx.closeFd(m.run_fd);
+        // d5-migrate: the data dir is brought to the current format (or
+        // refused) before the journal or any instance tree is opened. The
+        // store lock migrate takes before its first step is handed to
+        // Store.open: one owner from the migration on, and a second daemon
+        // on this data dir refuses before it touches anything.
+        var data_lock: ?store.fsutil.Lock = null;
+        errdefer if (data_lock) |*l| l.release();
+        {
+            var mar = std.heap.ArenaAllocator.init(gpa);
+            defer mar.deinit();
+            var mf: store.migrate.Fail = .{};
+            const rep = store.migrate.run(mar.allocator(), io, paths.data_dir, .{
+                .log = log,
+                .written_by = "pelican " ++ @import("../cli/root.zig").version,
+                .hold = &data_lock,
+                .session_max = session_mod.max_bytes,
+                .session_check = session_mod.acceptsMigrated,
+            }, &mf) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Another daemon holds the data dir: as when Store.open
+                // finds it locked.
+                error.Locked => {
+                    m.say("store {s}: {s}", .{ paths.data_dir, mf.msg });
+                    return error.StoreUnavailable;
+                },
+                else => {
+                    m.say("{s}", .{mf.msg});
+                    return error.DataDirUnsafe;
+                },
+            };
+            m.migrate_prune = rep.prune_after_start;
+        }
         // rung
         if (settings.probe_rung) {
             if (platform.probe(pa)) |p| {
@@ -468,10 +509,12 @@ pub const Modules = struct {
         // In Modules, not on this stack: the journal keeps the pointer and
         // writes later reasons (disk full, read-only) into it.
         const jd = &m.jdiag;
+        const held = data_lock;
+        data_lock = null; // the journal owns it now (released on failure too)
         m.st = store.Store.open(gpa, io, paths.data_dir, .{
             .max_instances = m.cfg.runtime.max_instances,
             .host_storage_max = m.cfg.host.storage,
-            .journal = .{ .diag = jd },
+            .journal = .{ .diag = jd, .held_lock = held },
         }) catch |e| {
             m.say("store {s}: {s} {s}", .{ paths.data_dir, @errorName(e), jd.message() });
             return error.StoreUnavailable;
@@ -554,6 +597,7 @@ pub const Modules = struct {
     }
 
     pub fn deinit(self: *Modules) void {
+        net_mod.deinit(self);
         self.reasons.deinit();
         if (self.dispatcher) |*d| d.deinit(self.gpa);
         if (self.payload_dir) |*d| d.close();
@@ -575,6 +619,7 @@ pub const Modules = struct {
         self.st.close();
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
+        self.idents.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
         self.lc.deinit(self.gpa);
@@ -1032,6 +1077,16 @@ pub const Modules = struct {
         return rung != .limits_only and self.cfg.security.network == .allow;
     }
 
+    /// dx-net: `wantEgress` by the instance's own network policy.
+    pub fn wantEgressFor(self: *Modules, name: []const u8, rung: platform.Rung) bool {
+        return net_mod.wantProxy(self, name, rung);
+    }
+
+    /// dx-net: `wantNetns` by the instance's own network policy.
+    pub fn wantNetnsFor(self: *Modules, name: []const u8) bool {
+        return net_mod.ownNetns(self, name);
+    }
+
     /// A listening socket on 127.0.0.1:3128 in the net namespace of `pid`.
     /// The namespace is opened once and verified, never re-resolved by
     /// path: a pidfd pins the process while /proc/<pid>/ns/net is opened,
@@ -1109,13 +1164,16 @@ pub const Modules = struct {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         var bad: []const u8 = "";
-        const allow = egress.policy.normalize(ar.allocator(), self.cfg.security.egress_allow, &bad) catch |e| {
+        // dx-net: the instance's own policy (legacy: [security] egress_allow, any port).
+        const pol = net_mod.policyOf(self, name);
+        const allow = egress.policy.normalize(ar.allocator(), if (pol.outbound == .allowlist) pol.allow else &.{}, &bad) catch |e| {
             fsx.closeFd(lfd);
-            self.setLaunchDiag("egress proxy: security.egress_allow: {s} ({s})", .{ @errorName(e), bad });
+            self.setLaunchDiag("egress proxy: allow list: {s} ({s})", .{ @errorName(e), bad });
             return error.EgressProxyFailed;
         };
         return egress.Proxy.startOn(self.gpa, lfd, .{
             .allow = allow,
+            .ports = pol.ports,
             .rate_bps = self.cfg.host.network_bandwidth,
             .global_max = self.cfg.security.egress_max_connections,
         }) catch |e| {
@@ -1135,6 +1193,13 @@ pub const Modules = struct {
     /// refused too (killed; resume starts it fresh), never adopted without
     /// its proxy. Refusals return an error: the caller kills the group.
     fn adoptNetwork(self: *Modules, id: []const u8, g: cgroup.Group) !?*egress.Proxy {
+        return self.adoptNetworkNs(id, g, null);
+    }
+
+    /// adoptNetwork; `ns_out` (if given) receives a dup of the verified
+    /// net namespace fd (-1 = none), for dx-net to restore its relays.
+    fn adoptNetworkNs(self: *Modules, id: []const u8, g: cgroup.Group, ns_out: ?*i32) !?*egress.Proxy {
+        if (ns_out) |o| o.* = -1;
         const rung = self.rung orelse return null;
         if (rung == .limits_only) return null;
         const host = egress.proxy.NsId.ofPath("/proc/self/ns/net") orelse return error.NetnsUnverifiable;
@@ -1157,10 +1222,12 @@ pub const Modules = struct {
             defer if (close_fd) fsx.closeFd(fd);
             const ns = egress.proxy.NsId.ofFd(fd) orelse return error.NetnsUnverifiable;
             if (ns.eql(host)) {
-                if (self.cfg.security.network == .host) continue;
+                // dx-net: the instance's own policy (legacy: [security] network).
+                const pmode = net_mod.policyOf(self, id).mode;
+                if (pmode == .host) continue;
                 // Deny on a host that refused the namespace: launched with
                 // the no-sockets seccomp fallback (its launch record says so).
-                if (self.cfg.security.network == .deny and self.net_fallback.contains(id)) continue;
+                if (pmode == .deny and self.net_fallback.contains(id)) continue;
                 self.say("restart: {s}: pid {d} runs in the host network namespace but security.network = \"{s}\" requires its own; refusing to re-adopt it (it is stopped; resume starts it isolated)", .{ id, pid, @tagName(self.cfg.security.network) });
                 return error.HostNetns;
             }
@@ -1175,7 +1242,15 @@ pub const Modules = struct {
                 close_fd = false;
             }
         }
-        if (!self.wantEgress(rung)) return null;
+        if (ns_out) |o| if (kept >= 0) {
+            const d = linux.fcntl(kept, linux.F.DUPFD_CLOEXEC, 3);
+            if (linux.errno(d) == .SUCCESS) o.* = @intCast(d);
+        };
+        errdefer if (ns_out) |o| if (o.* >= 0) {
+            fsx.closeFd(o.*);
+            o.* = -1;
+        };
+        if (!self.wantEgressFor(id, rung)) return null;
         if (kept < 0) {
             self.say("restart: {s}: no live process in its own net namespace to restore the egress proxy in; refusing to re-adopt it", .{id});
             return error.NetnsUnverifiable;
@@ -1251,6 +1326,7 @@ pub const Modules = struct {
     fn dropAdopted(self: *Modules, name: []const u8) bool {
         _ = self.adopt_h.remove(name);
         const kv = self.adopted.fetchRemove(name) orelse return false;
+        net_mod.onStop(self, name);
         if (kv.value) |px| px.stop();
         return true;
     }
@@ -1277,7 +1353,8 @@ pub const Modules = struct {
     fn persistSpec(self: *Modules, a: std.mem.Allocator, name: []const u8, ls: LaunchSpec, owner: u32) !void {
         if (self.fail_persist) return error.InjectedFailure;
         const ids = try self.instanceIds(name);
-        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid, .net_fallback = if (self.net_fallback.contains(name)) true else null }, .{});
+        const idn = self.idents.get(name);
+        const blob = try std.json.Stringify.valueAlloc(a, SpecJson{ .pelican_launch = 1, .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .owner = owner, .host_uid = ids.uid, .host_gid = ids.gid, .net_fallback = if (self.net_fallback.contains(name)) true else null, .iid = if (idn) |d| d.iid else null, .project = if (idn) |d| (if (d.project.len > 0) d.project else null) else null }, .{ .emit_null_optional_fields = false });
         _ = try self.st.checkpoint(name, blob, null);
         const ia = try self.instAlloc(name);
         if (!self.host_ids.contains(name)) try self.host_ids.put(self.gpa, try ia.dupe(u8, name), ids) else self.host_ids.getPtr(name).?.* = ids;
@@ -1365,6 +1442,7 @@ pub const Modules = struct {
             if (d.owner) |o| self.owners.put(self.gpa, key, o) catch {};
             if (d.host) |h| self.host_ids.put(self.gpa, key, h) catch {};
             if (d.net_fallback) self.net_fallback.put(self.gpa, key, {}) catch {};
+            if (d.iid.len > 0) self.idents.put(self.gpa, key, .{ .iid = d.iid, .project = d.project }) catch {};
         }
     }
 
@@ -1498,12 +1576,20 @@ pub const Modules = struct {
         const meta = try self.st.get(id);
         if (!(cgroup.isPopulated(g) catch false)) return error.Empty;
         if (linux.geteuid() == 0) try self.verifyAdoptable(id, g);
-        const px = try self.adoptNetwork(id, g);
+        var ns_fd: i32 = -1;
+        defer if (ns_fd >= 0) fsx.closeFd(ns_fd);
+        const px = try self.adoptNetworkNs(id, g, &ns_fd);
         errdefer if (px) |e| e.stop();
         try self.trackGroup(id, g);
         const ia = try self.instAlloc(id);
         const key = try ia.dupe(u8, id);
         try self.adopted.put(self.gpa, key, px);
+        // dx-net: forwards, project links and port forwards come back in
+        // the verified namespace (never through a pid again).
+        if (ns_fd >= 0) {
+            net_mod.onStartFd(self, id, ns_fd);
+            ns_fd = -1; // taken over
+        }
         // What it was launched with, from its record (else this daemon's
         // start values: a launch by an older build).
         const fb = reload_mod.launchHashes(&self.cfg);
@@ -1515,6 +1601,7 @@ pub const Modules = struct {
     fn dropRuntimeMaps(self: *Modules) void {
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
+        self.idents.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
         self.lc.deinit(self.gpa);
@@ -1686,6 +1773,7 @@ pub const Modules = struct {
         if (self.pendingIndex(name)) |i| fsx.closeFd(self.pending.orderedRemove(i).stdin_fd);
         _ = self.specs.remove(name);
         _ = self.owners.remove(name);
+        _ = self.idents.remove(name);
         _ = self.host_ids.remove(name); // frees its pool slot
         _ = self.prof.remove(name);
         _ = self.net_fallback.remove(name);
@@ -1797,6 +1885,10 @@ pub const Modules = struct {
                 r.next_transition = nx.what;
                 r.next_transition_ms = nx.at_ms;
             }
+        }
+        if (self.idents.get(r.name)) |d| {
+            r.iid = a.dupe(u8, d.iid) catch "";
+            r.project = a.dupe(u8, d.project) catch "";
         }
         const ck = checkpoint_mod.countFor(self, a, r.name);
         r.checkpoints = ck.n;
@@ -2592,7 +2684,7 @@ pub const Modules = struct {
         // Allow (full and light): the proxy listener is bound in the instance's net
         // namespace before the program is released (pre_go), so it never
         // runs without it and cannot take the port first.
-        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = if (self.rung) |r| self.wantEgress(r) else false, .deny = self.cfg.security.network == .deny and self.rung != null and self.rung.? == .light, .a = a, .ls = ls };
+        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = if (self.rung) |r| self.wantEgressFor(name, r) else false, .deny = net_mod.isDeny(self, name) and self.rung != null and self.rung.? == .light, .a = a, .ls = ls };
         if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
         defer isolation.test_hooks.pre_go = null;
         // dx-env: an instance with agent sessions as well binds their
@@ -2630,6 +2722,8 @@ pub const Modules = struct {
         } else null;
         errdefer if (px) |e| e.stop();
         try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name), .net_id = launchNetId(child) });
+        // dx-net: forwards, project links and port forwards into its netns.
+        net_mod.onStart(self, name, child.pid);
         if (self.failed.fetchRemove(name)) |_| {}
         // The launch succeeded: the previous OOM end no longer describes
         // this generation (a failed launch keeps it).
@@ -2657,10 +2751,10 @@ pub const Modules = struct {
             .cgroup_fd = cg_fd,
             .workspace = ws,
             .run_dir = self.paths.run_dir,
-            .env = if (self.wantEgress(rung)) try std.mem.concat(a, []const u8, &.{ ls.env, &egress.proxy_env }) else ls.env,
+            .env = if (self.wantEgressFor(name, rung)) try std.mem.concat(a, []const u8, &.{ ls.env, &egress.proxy_env }) else ls.env,
             .cwd = ls.cwd,
-            .namespaces = .{ .net = self.wantNetns() },
-            .net_proxy = self.wantEgress(rung) or x.private_net,
+            .namespaces = .{ .net = self.wantNetnsFor(name) },
+            .net_proxy = net_mod.isolatedNet(self, name, rung) or x.private_net,
             .stdin = stdin,
             .stdout = x.stdout,
             .stderr = x.stderr,
@@ -2678,14 +2772,41 @@ pub const Modules = struct {
         defer images.store.closeLowers(lowers);
         var own_pins: [3]i32 = .{ -1, -1, -1 };
         defer for (own_pins) |fd| if (fd >= 0) fsx.closeFd(fd);
+        // dx-net: AF_UNIX only where the launch has its own mount and net
+        // namespaces (full rung); refused, never silently dropped, elsewhere.
+        {
+            const pol = net_mod.policyOf(self, name);
+            if (net_mod.unixRefusal(pol, rung)) |why| {
+                self.setLaunchDiag("instance {s}: network '{s}': {s}", .{ name, pol.name, why });
+                return error.UnixSocketsUnsupported;
+            }
+            spec.allow_unix = pol.unix_sockets;
+        }
+        var hosts_pin: i32 = -1;
+        defer if (hosts_pin >= 0) fsx.closeFd(hosts_pin);
         switch (rung) {
             .full => {
                 const image = self.imageFor(a, image_in);
                 if (image.len == 0) return error.NoImage;
                 var failed: []const u8 = "";
-                const l = images.openLayers(a, self.io, self.paths.data_dir, image, &failed) catch |e| {
+                // dx-net: the unix_sockets bind-source refusal comes first, so
+                // a rejected launch never opens or scans a custom image bind:
+                // the caller's binds here, the image's recorded host binds
+                // inside openLayersFor (right after its manifest is read).
+                if (spec.allow_unix) {
+                    if (net_mod.unixBindRefusal(a, x.binds, dir, net_mod.selfExeStat())) |why| {
+                        self.setLaunchDiag("instance {s}: {s}", .{ name, why });
+                        return error.UnixSocketInBind;
+                    }
+                }
+                const l = images.openLayersFor(a, self.io, self.paths.data_dir, image, &failed, spec.allow_unix) catch |e| {
                     self.say("images: {s}: {s} {s}", .{ image, @errorName(e), failed });
                     switch (e) {
+                        error.UnixHostBind => {
+                            const fake = [_]isolation.Bind{.{ .src = failed, .src_fd = -1, .dst = "x" }};
+                            self.setLaunchDiag("instance {s}: {s}", .{ name, net_mod.unixBindRefusal(a, &fake, dir, null) orelse "unix_sockets = true needs sealed images" });
+                            return error.UnixSocketInBind;
+                        },
                         error.BindSourceHasSocket => self.setLaunchDiag("image '{s}': bind source {s} now holds a socket, fifo or device node (mounts below it included); refusing to bind it", .{ image, failed }),
                         error.BindSourceTooBig => self.setLaunchDiag("image '{s}': bind source {s} is too large or deep to check for sockets (a mount such as proc below it?); refusing to bind it", .{ image, failed }),
                         error.BindSourceUnreadable => self.setLaunchDiag("image '{s}': bind source {s} cannot be read to check for sockets; refusing to bind it", .{ image, failed }),
@@ -2706,10 +2827,32 @@ pub const Modules = struct {
                     .work = try std.fs.path.join(a, &.{ dir, "work" }),
                 };
                 // Image host binds (zero-copy /usr etc.), then the caller's.
-                const all = try a.alloc(isolation.Bind, l.binds.len + x.binds.len);
+                // dx-net: the instance's /etc/hosts (forward names, project peers).
+                const hb = net_mod.hostsBind(self, a, name) catch |e| {
+                    self.setLaunchDiag("instance {s}: cannot write its hosts file: {s}", .{ name, @errorName(e) });
+                    return e;
+                };
+                if (hb) |h| hosts_pin = h.fd;
+                const nh: usize = if (hb != null) 1 else 0;
+                const all = try a.alloc(isolation.Bind, l.binds.len + x.binds.len + nh);
                 for (l.binds, all[0..l.binds.len]) |b, *o| o.* = .{ .src = b.src, .src_fd = b.src_fd, .dst = b.dst_rel, .file = b.file, .writable = !b.flags.readonly };
-                @memcpy(all[l.binds.len..], x.binds);
+                @memcpy(all[l.binds.len..][0..x.binds.len], x.binds);
+                if (hb) |h| all[all.len - 1] = h.bind;
                 spec.rootfs.binds = all;
+                // dx-net: with AF_UNIX allowed, only sealed image layers
+                // (socket-free at publish, root/daemon-owned, not
+                // writable by others) and the instance's own dirs; no
+                // live tree is scanned here.
+                if (spec.allow_unix) {
+                    if (net_mod.unixBindRefusal(a, all, dir, net_mod.selfExeStat())) |why| {
+                        self.setLaunchDiag("instance {s}: {s}", .{ name, why });
+                        return error.UnixSocketInBind;
+                    }
+                    if (l.unsealed) |u| {
+                        self.setLaunchDiag("instance {s}: {s}", .{ name, net_mod.unsealedMessage(a, image, u.image, u.why) });
+                        return error.UnsealedImage;
+                    }
+                }
                 // Root: the instance root is the sandbox user on the host
                 // (uid_map 0 -> sandbox), never host uid 0; it owns what
                 // it writes. No sandbox user: refused, not run as root.
@@ -2997,7 +3140,7 @@ pub const Modules = struct {
             self.gpa.destroy(pa);
         }
         try self.refreshLaunchRecord(a, name, self.specs.get(name) orelse .{});
-        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = self.wantEgress(rung), .deny = self.cfg.security.network == .deny and rung == .light and !extra.private_net, .a = a, .ls = ls };
+        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = self.wantEgressFor(name, rung), .deny = net_mod.isDeny(self, name) and rung == .light and !extra.private_net, .a = a, .ls = ls };
         if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
         defer isolation.test_hooks.pre_go = null;
         const child = self.launchWith(pa.allocator(), name, meta.image[0..meta.image_len], if (g != null) leaf_fd else null, ls, .devnull, extra) catch |e| {
@@ -3020,6 +3163,9 @@ pub const Modules = struct {
         errdefer if (px) |e| e.stop();
         try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name), .anchor = true, .net_id = launchNetId(child) });
         self.anchor_idle_since.put(self.gpa, try ia.dupe(u8, name), 0) catch {};
+        // dx-net: turns join the anchor's net namespace, so its forwards,
+        // project links and port forwards live as long as the anchor.
+        net_mod.onStart(self, name, child.pid);
         self.say("instance {s}: namespace anchor started (pid {d})", .{ name, child.pid });
     }
 
@@ -3075,6 +3221,10 @@ pub const Modules = struct {
         if (!self.killChildNs(p.child, name, p.pidns_ino)) return;
         self.dropPidRecord(name);
         const kv = self.procs.fetchRemove(name).?;
+        // dx-net: its forwards, project links and port-forward listeners
+        // dial into the namespace that just went; the next anchor starts
+        // them again in its own.
+        net_mod.onStop(self, name);
         kv.value.free(self.gpa);
         _ = self.anchor_idle_since.remove(name);
         if (self.groupFor(name)) |g| cgroup.removeLeaf(g.fd, cgroup.anchor_leaf);
@@ -3126,6 +3276,7 @@ pub const Modules = struct {
         v.turn_meta = turnMetaVt;
         v.sched_queue = schedQueueVt;
         v.snapshot = snapshotVt;
+        v.port = portVt;
         break :blk v;
     };
 
@@ -3223,7 +3374,9 @@ pub const Modules = struct {
             return be.fail(V, protocol.code.busy, "a turn is running in this session; wait for it or cancel it first");
         // c4-gc: keep the harness id so the transcript is known as a closed session's.
         const closed_id: ?[]const u8 = if (session_mod.read(self, a, instance_name, sn)) |sm| sm.session else null;
-        if (!session_mod.remove(self, instance_name, sn))
+        const removed = session_mod.remove(self, instance_name, sn) catch |e|
+            return be.fromError(V, a, "agent", "close the session", e);
+        if (!removed)
             return be.fail(V, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no session '{s}'", .{ instance_name, sn }) catch "no such session");
         gc_mod.noteClosed(self, instance_name, sn, closed_id);
         self.say("instance {s}: session {s} closed", .{ instance_name, sn });
@@ -3241,6 +3394,10 @@ pub const Modules = struct {
 
     /// dx-limits: commit (rename into place) or remove a streamed upload's
     /// temp file in the workspace; storage is rescanned on a later tick.
+    fn portVt(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, admin: bool, req: be.PortRequest) be.Outcome([]const be.PortRow) {
+        return net_mod.portOp(me(p), a, caller, admin, req);
+    }
+
     fn uploadFsVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.UploadFsOp, tmp: []const u8, final: []const u8) be.Outcome(u64) {
         const self = me(p);
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "upload", e);
@@ -3380,6 +3537,17 @@ pub const Modules = struct {
         self.holdEvents();
         defer self.releaseEvents();
         const R = be.InstanceRow;
+        // dx-secrets: a project is joined only by a listed owner.
+        const caller_uid: u32 = if (spec.caller) |c| c.uid else linux.geteuid();
+        const project: []const u8 = spec.project orelse "";
+        if (project.len > 0) {
+            const pw = platform.paths.passwdEntry(a, caller_uid) catch null;
+            switch (egress.secrets.projectOwner(&self.cfg, project, caller_uid, if (pw) |e| e.name else "")) {
+                .ok => {},
+                .unknown => return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "unknown project '{s}'; the operator declares [projects.{s}] owners = [...] in the config", .{ project, project }) catch "unknown project"),
+                .denied => return be.fail(R, protocol.code.permission_denied, std.fmt.allocPrint(a, "uid {d} is not an owner of project '{s}' ([projects.{s}] owners)", .{ caller_uid, project, project }) catch "not a project owner"),
+            }
+        }
         // dx-profiles: the one resolve of the spawn path (ADR 0002 §4).
         const pname = profiles.pick(&self.cfg, spec.profile);
         const res = profiles.resolve(&self.cfg, pname, .{ .memory_max = spec.memory_max, .cpu_weight = spec.cpu_weight }) catch |e| switch (e) {
@@ -3409,6 +3577,11 @@ pub const Modules = struct {
                     return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "profile '{s}' has hibernate = false: non-evictable instances would guarantee {f} + {f} > the pool {f}; destroy one, use an evictable profile, or raise host.memory", .{ pname, Size{ .b = pinned }, Size{ .b = res.memory_min }, Size{ .b = pool } }) catch "non-evictable floors exceed the pool");
             }
         }
+        // dx-net: the spawn's network (or the profile's) must exist and fit this rung.
+        const net_name: []const u8 = switch (net_mod.checkSpawn(self, a, spec.network, res.network, if (spec.caller) |c| c.uid else linux.geteuid())) {
+            .ok => |n| n,
+            .refuse => |why| return be.fail(R, protocol.code.bad_params, why),
+        };
         // dx-lifecycle: --lifecycle, else the profile's, else [instance].
         const lname = lifecycle_mod.pick(&self.cfg, spec.lifecycle, res.lifecycle);
         var lpol: ?lifecycle_mod.Policy = null;
@@ -3503,7 +3676,7 @@ pub const Modules = struct {
         // atomic rename): a daemon killed before the spawn answers leaves
         // an instance the next start rolls back, never a half-made one
         // (jf2-chaos2).
-        var born: [4]store.Store.NewFile = undefined;
+        var born: [6]store.Store.NewFile = undefined;
         var nborn: usize = 0;
         born[nborn] = .{ .name = spawn_incomplete_file, .data = "" };
         nborn += 1;
@@ -3511,6 +3684,10 @@ pub const Modules = struct {
         // or re-adopt reads them back; a reload re-resolves them).
         if (pname.len > 0) {
             born[nborn] = .{ .name = profiles.record_file, .data = profiles.encode(a, res) catch return be.fail(R, protocol.code.internal, "out of memory") };
+            nborn += 1;
+        }
+        if (net_name.len > 0) {
+            born[nborn] = .{ .name = net_mod.record_file, .data = net_name };
             nborn += 1;
         }
         if (lpol) |pol| {
@@ -3528,7 +3705,10 @@ pub const Modules = struct {
                 _ = self.st.destroy(spec.name, .{ .processes_stopped = true }) catch {};
                 return be.fromError(R, a, "agent", "write the session file", e);
             };
-            _ = turn_mod.retireLegacyMeta(self, spec.name);
+            _ = turn_mod.retireLegacyMetaDurable(self, spec.name) catch |e| {
+                _ = self.st.destroy(spec.name, .{ .processes_stopped = true }) catch {};
+                return be.fromError(R, a, "agent", "retire agent.json", e);
+            };
         };
         if (test_hooks and self.crash_at_spawn) {
             // Test hook (PELICAN_TEST_CRASH_AT=spawn): die like kill -9.
@@ -3552,6 +3732,14 @@ pub const Modules = struct {
         const pa = self.instAlloc(spec.name) catch return be.fail(R, protocol.code.internal, "out of memory");
         const key = pa.dupe(u8, spec.name) catch return be.fail(R, protocol.code.internal, "out of memory");
         self.owners.put(self.gpa, key, if (spec.caller) |c| c.uid else linux.geteuid()) catch return be.fail(R, protocol.code.internal, "out of memory");
+        // A fresh unique id per spawn: a destroyed-then-reused name never
+        // inherits an instance: grant or an instance budget count.
+        {
+            var raw: [8]u8 = undefined;
+            egress.gateway.fillEntropy(&raw);
+            const hex = std.fmt.bytesToHex(raw, .lower);
+            self.idents.put(self.gpa, key, .{ .iid = pa.dupe(u8, &hex) catch return be.fail(R, protocol.code.internal, "out of memory"), .project = pa.dupe(u8, project) catch return be.fail(R, protocol.code.internal, "out of memory") }) catch return be.fail(R, protocol.code.internal, "out of memory");
+        }
         // What it runs (and who owns it) is durable before it ever runs: a
         // resume after a daemon restart relaunches the same program.
         const ls = self.defaultSpec(pa, spec.name, spec.argv) catch return be.fail(R, protocol.code.internal, "out of memory");
@@ -3838,6 +4026,7 @@ pub const Modules = struct {
             self.publishFailed(name, null, "oom");
         }
         const kv = self.procs.fetchRemove(name).?;
+        net_mod.onStop(self, name);
         kv.value.free(self.gpa);
         return true;
     }
@@ -3947,6 +4136,7 @@ pub const Modules = struct {
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: the instance cgroup could not be emptied and removed; processes may remain. The instance is kept; retry destroy", .{name}) catch "destroy: cgroup not removed; retry");
                 self.st.destroy(name, .{ .processes_stopped = true }) catch |e| return be.fromError(S, a, "store", "destroy", e);
                 self.forget(name);
+                net_mod.forget(self, name);
                 return .{ .ok = "destroyed" };
             },
         }
@@ -4208,6 +4398,15 @@ pub const Modules = struct {
             det.append(a, pr(a, "journal: {s} ({s})", .{ @tagName(jh), self.jdiag.message() }) catch "") catch {};
         const avg: u64 = if (active > 0) used / active else self.cfg.instance.memory_default;
         det.append(a, capacityLine(a, self.budget().pool(), avg, self.cfg.runtime.max_active_instances)) catch {};
+        // dx-secrets r1: how codex reaches OpenAI (auth.json mode is past
+        // the gateway: no grant, model allowlist or budget holds there).
+        const ag = &self.cfg.agents;
+        det.append(a, if (ag.@"creds.openai_api_key_file".len > 0)
+            "codex creds: gateway key mode (agents.creds.openai_api_key_file; OpenAI grants, models and budgets enforced)"
+        else if (ag.@"creds.codex_auth_json_file".len > 0)
+            "codex creds: auth.json mode (agents.creds.codex_auth_json_file; the instance can read the login and reaches OpenAI past the gateway: no OpenAI grants, models or budgets)"
+        else
+            "codex creds: none") catch {};
         // The capacity line is an estimate at the average size, not the
         // admission limit: admission reserves each instance's memory_min
         // and shares the rest elastically.
@@ -4296,7 +4495,7 @@ pub const Modules = struct {
         const V = []const u8;
         var fresh = std.heap.ArenaAllocator.init(self.gpa);
         var why: []const u8 = "";
-        const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why) catch {
+        const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why, null) catch {
             // `why` lives in `a`, so freeing the parse arena first is safe.
             fresh.deinit();
             return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{why}) catch "config reload refused");
@@ -5341,6 +5540,7 @@ pub const Modules = struct {
             // Out of procs (and the cgroup emptied) before publishing, so
             // an action targeting this instance sees it stopped.
             const kv = self.procs.fetchRemove(x.name) orelse continue;
+            net_mod.onStop(self, x.name);
             self.dropPidRecord(x.name);
             if (kv.value.anchor) {
                 // The anchor went (its last process ended, or it was
@@ -5508,9 +5708,16 @@ const SpecJson = struct {
     /// network = "deny" launched without a net namespace (the host refused
     /// one): the no-sockets seccomp fallback, so the host netns is expected.
     net_fallback: ?bool = null,
+    /// dx-secrets: the instance's unique id and its project (absent in
+    /// older records: no instance: or project: grant matches them).
+    iid: ?[]const u8 = null,
+    project: ?[]const u8 = null,
 };
 
 const HostIds = struct { uid: u32, gid: u32 };
+
+/// dx-secrets: what grants match besides the owner (launch record).
+pub const Ident = struct { iid: []const u8, project: []const u8 = "" };
 
 /// /proc/<pid>/status: real, effective, saved and fs uid and gid all equal
 /// `want`, and no supplementary group.
@@ -5538,7 +5745,7 @@ pub fn statusIdsMatch(text: []const u8, want: HostIds) bool {
 }
 
 /// Parse a persisted launch spec into `a`; null if the blob is not one.
-pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32, host: ?HostIds = null, net_fallback: bool = false } {
+pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: LaunchSpec, owner: ?u32, host: ?HostIds = null, net_fallback: bool = false, iid: []const u8 = "", project: []const u8 = "" } {
     if (blob.len == 0) return null;
     const v = std.json.parseFromSliceLeaky(SpecJson, a, blob, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
     if (v.pelican_launch != 1) return null;
@@ -5546,7 +5753,10 @@ pub fn decodeSpec(a: std.mem.Allocator, blob: []const u8) ?struct { spec: Launch
     for (v.env) |x| if (std.mem.indexOfScalar(u8, x, '=') == null or std.mem.indexOfScalar(u8, x, 0) != null) return null;
     if (v.cwd.len == 0 or v.cwd[0] != '/') return null;
     const host: ?HostIds = if (v.host_uid != null and v.host_gid != null) .{ .uid = v.host_uid.?, .gid = v.host_gid.? } else null;
-    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host, .net_fallback = v.net_fallback orelse false };
+    const iid = v.iid orelse "";
+    const project = v.project orelse "";
+    const iid_ok = egress.secrets.validIid(iid);
+    return .{ .spec = .{ .argv = v.argv, .env = v.env, .cwd = v.cwd }, .owner = v.owner, .host = host, .net_fallback = v.net_fallback orelse false, .iid = if (iid_ok) iid else "", .project = if (iid_ok and egress.gateway.validName(project)) project else "" };
 }
 
 fn dupeArgv(a: std.mem.Allocator, argv: []const []const u8) ![]const []const u8 {
@@ -5585,7 +5795,7 @@ fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?ins
 /// Config through the trusted chain: every directory on the way and the
 /// file itself must be owned by root or us and not group/other-writable;
 /// as root a symlinked pelican.toml is refused. Missing file = defaults.
-pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std.mem.Allocator, why: *[]const u8) !config.Config {
+pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std.mem.Allocator, why: *[]const u8, log_to: ?*Modules) !config.Config {
     // c1's load: trusted chain as root (error.UntrustedConfig otherwise).
     // On failure `why` is built in `why_a`, never in `arena`: callers free
     // the arena on error before they report.
@@ -5600,6 +5810,10 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
             @errorName(e);
         return e;
     };
+    // d5-migrate r2: deprecated keys keep working and are named once at
+    // start; the daemon never rewrites the operator's file.
+    if (log_to) |lm| for (d.warnings) |w| if (std.mem.indexOf(u8, w, "is deprecated") != null)
+        lm.say("config: {s}:{s}", .{ file, w });
     // d5-mcp r1: the hooks file is part of the config: a reload (or start)
     // with one that a turn could not use is refused with the reason.
     if (turn_mod.checkHooksFile(why_a, cfg.agents.hooks_file)) |msg| {

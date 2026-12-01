@@ -131,6 +131,11 @@ pub const Options = struct {
     faults: fsutil.Faults = .{},
     /// Seqs reserved per write of the seq floor file.
     seq_reserve: u32 = 1024,
+    /// d5-migrate: the data dir's store lock, already taken by the caller
+    /// (the daemon takes it before migrating the data dir, so one owner
+    /// holds the dir from the first migration step on). The journal owns
+    /// it from `open` on, and releases it on close or a failed open.
+    held_lock: ?fsutil.Lock = null,
 };
 
 /// Outcome of publishing a MANIFEST (see the file comment).
@@ -432,9 +437,12 @@ pub const Journal = struct {
     /// Lock, then open or create `<data_dir>/journal`, verify it, find the
     /// next seq.
     pub fn open(gpa: std.mem.Allocator, io: Io, data_dir: []const u8, opts: Options) Error!Journal {
+        var held = opts.held_lock;
+        errdefer if (held) |*l| l.release();
         var root = try Dir.cwd().createDirPathOpen(io, data_dir, .{ .open_options = .{ .iterate = true } });
         errdefer root.close(io);
-        var lock = try fsutil.Lock.acquire(root, opts.diag);
+        var lock = if (held) |l| l else try fsutil.Lock.acquire(root, opts.diag);
+        held = null;
         errdefer lock.release();
         try root.createDirPath(io, "journal");
         try fsutil.fsyncDir(root);

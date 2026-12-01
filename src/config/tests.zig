@@ -8,7 +8,11 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     var f = Fx.init();
     defer f.deinit();
     const cfg = try f.ok("[agents]\nclaude = \"/opt/claude\"\nturn_timeout = \"90s\"\n[agents.creds]\nclaude_api_key_file = \"/etc/pelican/claude.key\"\n");
-    try t.expectEqual(@as(usize, 0), f.d.warnings.len);
+    // d5-migrate r2: the deprecated spellings load, with a warning that
+    // names the new key (the file itself is never rewritten by the daemon).
+    try t.expectEqual(@as(usize, 2), f.d.warnings.len);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "agents.claude is deprecated, use [agents.claude] command") != null);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[1], "agents.turn_timeout is deprecated, use limits.turn_timeout") != null);
     try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
     try t.expectEqual(@as(u64, 90_000), cfg.agents.turn_timeout_ms);
     try t.expectEqualStrings("/etc/pelican/claude.key", cfg.agents.@"creds.claude_api_key_file");
@@ -50,7 +54,7 @@ test "dx-harness: [agents.<name>] adapter tables, built-in command alias, valida
         \\result = "exit-code"
         \\
     );
-    try t.expectEqual(@as(usize, 0), f.d.warnings.len);
+    try t.expectEqual(@as(usize, 1), f.d.warnings.len); // agents.turn_timeout
     // [agents.claude] command is the v0.2 path key; no adapter entry.
     try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
     try t.expectEqualStrings("/k", cfg.agents.@"creds.claude_api_key_file");
@@ -79,7 +83,63 @@ test "dx-harness: [agents.<name>] adapter tables, built-in command alias, valida
     try f.bad("[agents.x]\nargs = [\"a\"]\n", 0, "needs command");
     try f.bad("[agents.Bad]\ncommand = \"/x\"\n", 0, "adapter name");
     try f.bad("[agents.x]\ncommand = \"/x\"\nsession = \"persistent\"\n", 0, "prompt = \"stdin\"");
-    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"openai\"\n", 3, "dx-secrets");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"openai\"\n", 3, "serve the claude / codex adapters only");
+}
+
+test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
+    var f = Fx.init();
+    defer f.deinit();
+    const good =
+        \\[projects.web]
+        \\owners = ["1000", "alice"]
+        \\[secrets.k]
+        \\file = "/etc/k"
+        \\grant = ["project:web"]
+        \\[providers.or]
+        \\preset = "openrouter"
+        \\secret = "k"
+        \\instance_requests_per_day = 2
+        \\models = ["a/b"]
+        \\[agents.x]
+        \\command = "/x"
+        \\provider = "or"
+        \\key_env = "K"
+        \\base_url_env = "B"
+        \\
+    ;
+    const cf = try f.ok(good);
+    try t.expectEqual(@as(usize, 1), cf.providers.len);
+    try t.expectEqualStrings("openrouter", cf.providers[0].preset);
+    try t.expectEqual(@as(u64, 2), cf.providers[0].instance_requests_per_day);
+    try t.expectEqualStrings("project:web", cf.secrets[0].grant[0]);
+    try f.bad("[providers.p]\nupstream = \"https://h\"\n", 0, "needs secret");
+    try f.bad("[secrets.s]\nfile = \"/x\"\n", 0, "needs grant");
+    try f.bad("[secrets.s]\nfile = \"/x\"\nfrom_env = \"V\"\ngrant = [\"*\"]\n", 2, "exactly one of file");
+    try f.bad("[secrets.s]\nkind = \"env\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 2, "never placed inside");
+    try f.bad("[secrets.s]\nkind = \"git-token\"\nfile = \"/x\"\ngrant = [\"*\"]\n", 0, "needs 1 to 16 hosts");
+    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"team:x\"]\n", 3, "grant entry");
+    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://ollama.lan:1/v1\"\n", 3, "IP address you write down");
+    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:11434/v1\"\n");
+    try f.bad("[providers.p]\npreset = \"nope\"\n", 2, "preset must be");
+    try f.bad("[providers.anthropic]\nupstream = \"https://h\"\n", 2, "built-in provider takes only");
+    _ = try f.ok("[providers.anthropic]\ninstance_tokens_per_day = 5\ngrant = [\"owner:1000\"]\n");
+    try f.bad("[secrets.k]\nfile = \"/k\"\ngrant = [\"*\"]\n[providers.p]\nupstream = \"https://h\"\nsecret = \"k\"\nheaders = [\"Authorization: x\"]\n", 7, "Name: value");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"nope\"\n", 3, "is not configured");
+    // r1: projects are declared; instance: takes the unique id; agent: only narrows.
+    try t.expectEqualStrings("alice", cf.projects[0].owners[1]);
+    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"project:web\"]\n", 3, "grant entry");
+    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:web-1\"]\n", 3, "16-hex id");
+    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:0123456789abcdef\"]\n");
+    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\"]\n", 3, "agent: alone");
+    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\", \"owner:1000\"]\n");
+    try f.bad("[projects.web]\nowners = []\n", 2, "needs 1 to 64 owners");
+    try f.bad("[projects.web]\nowners = [\"Bad Name\"]\n", 2, "not a uid or a user name");
+    // usage = "none" cannot carry a token budget.
+    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_tokens_per_day = 5\n", 4, "token budget cannot be enforced");
+    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_requests_per_day = 5\n");
+    // codex auth.json mode: OpenAI controls cannot hold.
+    try f.bad("[agents]\ncreds.codex_auth_json_file = \"/a\"\n[providers.openai]\nmodels = [\"gpt-5\"]\n", 0, "switch to the gateway key mode");
+    _ = try f.ok("[agents]\ncreds.codex_auth_json_file = \"/a\"\ncreds.openai_api_key_file = \"/k\"\n[providers.openai]\nmodels = [\"gpt-5\"]\n");
 }
 
 const GiB: u64 = 1 << 30;
@@ -1141,6 +1201,17 @@ test "f-net: network = host and egress_allow parse; bad entries are refused with
     try f.bad("[security]\negress_allow = [\"a.com:443\"]\n", 2, "egress_allow");
     // The shipped template parses (empty egress_allow, the new comments).
     _ = try f.ok(c.default_template);
+}
+
+test "d5-migrate: config set agents.claude on the [agents.claude] command form edits that key" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var d: c.Diag = .{};
+    const out = try c.setText(a, "[agents.claude]\ncommand = \"/old\"\n", "agents.claude", "/new", &d);
+    try t.expectEqualStrings("[agents.claude]\ncommand = \"/new\"\n", out);
+    const cfg = try c.parse(a, out);
+    try t.expectEqualStrings("/new", cfg.agents.claude);
 }
 
 test "dx-sched: [scheduler] policies, [scheduler.external], [scheduler.reserved.<name>]" {

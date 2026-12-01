@@ -14,6 +14,7 @@
 //! the launch (src/agents `plan`), and is the `TurnSink` that turns stdout
 //! into `<inst>.agent.*` events and answers when the process ends.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const agents = @import("../agents/root.zig");
 const protocol = @import("../protocol/root.zig");
@@ -266,6 +267,56 @@ pub fn retireLegacyMeta(m: *Modules, name: []const u8) bool {
     var fb: [160]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/agent.json", .{name}) catch return false;
     return linux.errno(linux.unlinkat(m.data_fd, fin, 0)) == .SUCCESS;
+}
+
+/// `retireLegacyMeta` for a caller that must know: true = removed, false =
+/// there was none (ENOENT); any other failure is returned (the session it
+/// belongs to is then not closed).
+pub fn retireLegacyMetaStrict(m: *Modules, name: []const u8) !bool {
+    var fb: [160]u8 = undefined;
+    const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/agent.json", .{name}) catch return error.BadPath;
+    const e = linux.errno(linux.unlinkat(m.data_fd, fin, 0));
+    return switch (e) {
+        .SUCCESS => true,
+        .NOENT => false,
+        else => ioErr(e, error.IoFailed),
+    };
+}
+
+/// Test hooks (unit tests only): the next `test_dir_fsync_fail` calls of
+/// fsyncDirRel fail; every call is counted.
+pub var test_dir_fsync_fail: u32 = 0;
+pub var test_dir_fsync_calls: u32 = 0;
+
+/// Retire agent.json durably: unlink (ENOENT is fine), then ALWAYS fsync
+/// the instance dir, so a retry after a failed fsync (the file already
+/// gone, its removal maybe not on disk) redoes the sync. Any error returned.
+/// true = an agent.json was unlinked now.
+pub fn retireLegacyMetaDurable(m: *Modules, name: []const u8) !bool {
+    const gone = try retireLegacyMetaStrict(m, name);
+    var ib: [200]u8 = undefined;
+    const idir = std.fmt.bufPrintZ(&ib, "instances/{s}", .{name}) catch return error.BadPath;
+    try fsyncDirRel(m, idir);
+    return gone;
+}
+
+/// fsync the directory `rel` (relative to the data dir, no symlinks on the
+/// way) so an unlink or rename in it is durable.
+pub fn fsyncDirRel(m: *Modules, rel: [:0]const u8) !void {
+    if (builtin.is_test) {
+        test_dir_fsync_calls += 1;
+        if (test_dir_fsync_fail > 0) {
+            test_dir_fsync_fail -= 1;
+            return error.IoFailed;
+        }
+    }
+    const r = fsx.openat2(m.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    const oe = linux.errno(r);
+    if (oe != .SUCCESS) return ioErr(oe, error.IoFailed);
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    const fe = linux.errno(linux.fsync(fd));
+    if (fe != .SUCCESS) return ioErr(fe, error.IoFailed);
 }
 
 /// v0.2 `agent.json`'s bytes for `meta` (spawn is born with it; it is read
@@ -1060,13 +1111,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return failMsg(a, protocol.code.unsupported, "agent '{s}': session = \"persistent\" is not supported yet; use session = \"per-turn\"", .{ad.name});
     // Built-in-only steps (credentials, gateway, session files) are keyed
     // on `builtin`; `kind` names a generic adapter's admission class.
-    const builtin = ad.builtin != null;
+    const is_builtin = ad.builtin != null;
     const kind = ad.builtin orelse .claude;
     // dx-limits + dx-harness: how the prompt (inline, or an uploaded prompt
     // up to limits.max_prompt_upload) reaches the agent. A built-in takes it
     // on argv up to max_prompt (one argv element) and on stdin past that; a
     // configured adapter uses its `prompt` mode, and argv cannot carry more.
-    const delivery: agents.PromptMode = if (builtin)
+    const delivery: agents.PromptMode = if (is_builtin)
         (if (req.prompt.len > max_prompt) .stdin else .argv)
     else
         ad.prompt;
@@ -1149,16 +1200,16 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         leaf_fd = cgroup.createSeqLeaf(grp.fd, prefix, &m.exec_seq) catch |e| return be.fromError(H, a, "cgroup", "create the turn's cgroup leaf", e);
     } else if (rung == .limits_only) return be.fail(H, protocol.code.unsupported, "turn needs an instance cgroup on the limits_only rung");
 
-    const real_bin = (if (builtin) resolveBin(m, a, kind) else harness.resolveCommand(m, a, &ad)) catch |e| return if (!builtin)
+    const real_bin = (if (is_builtin) resolveBin(m, a, kind) else harness.resolveCommand(m, a, &ad)) catch |e| return if (!is_builtin)
         failMsg(a, protocol.code.not_found, "agent '{s}': command '{s}' not found or not usable ({s}): it must be an executable regular file (as root, owned by root), an absolute path or a name on the daemon's PATH", .{ ad.name, ad.command, @errorName(e) })
     else switch (e) {
         error.WrapperNotResolved => failMsg(a, protocol.code.unsupported, "{s}: found a wrapper script, not the native binary; set [agents] {s} = \"/path/to/native/{s}\"", .{ @tagName(kind), @tagName(kind), @tagName(kind) }),
         else => failMsg(a, protocol.code.not_found, "{s} binary not found ({s}) on the daemon's PATH or at [agents] {s} (as root it must be owned by root); install it or set [agents] {s} = \"/path/to/{s}\" and run pelican config reload (`pelican doctor` shows what the daemon finds)", .{ @tagName(kind), @errorName(e), @tagName(kind), @tagName(kind), @tagName(kind) }),
     };
-    if (builtin and !credsConfigured(m, kind)) return be.fail(H, protocol.code.bad_params, noCredsMessage(kind));
+    if (is_builtin and !credsConfigured(m, kind)) return be.fail(H, protocol.code.bad_params, noCredsMessage(kind));
     var cw: CredsWhy = .{};
     // Generic adapters: provider = "none" (config refuses others for now).
-    const creds: agents.Creds = if (!builtin) .none else readCreds(m, a, kind, &cw) catch |e| {
+    const creds: agents.Creds = if (!is_builtin) .none else readCreds(m, a, kind, &cw) catch |e| {
         // The details (key, path, errno) go to the daemon log only: the
         // caller may be any instance owner, not the operator.
         switch (e) {
@@ -1182,12 +1233,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     var gw_route: ?gateway.Route = null;
     var cli_creds = creds;
     var gw_base: ?[]const u8 = null;
+    var gw_port: u16 = gateway.default_port;
     var host_lfd: i32 = -1;
     defer if (host_lfd >= 0) fsx.closeFd(host_lfd);
     // Own net namespace: the listener is 127.0.0.1:3129 inside it; shared
     // host network (network = "host", limits_only): an ephemeral port on
     // the host's loopback.
-    const gw_in_ns = rung != .limits_only and m.wantNetns();
+    const gw_in_ns = rung != .limits_only and m.wantNetnsFor(name);
     switch (creds) {
         .api_key, .oauth_token => |real| {
             const which = switch (kind) {
@@ -1202,18 +1254,63 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             token = gatewayToken(m, name) catch return be.fail(H, protocol.code.internal, "credential gateway: cannot mint a token");
             gw_route = .{ .upstream = up, .key = real, .style = if (kind == .codex or creds == .oauth_token) .bearer else .x_api_key };
             cli_creds = if (creds == .api_key) .{ .api_key = &token } else .{ .oauth_token = &token };
-            var port: u16 = gateway.default_port;
             if (!gw_in_ns) {
                 const l = gateway.listenHostLoopback() catch return be.fail(H, protocol.code.internal, "credential gateway: cannot listen on host loopback");
                 host_lfd = l.fd;
-                port = l.port;
+                gw_port = l.port;
             }
-            gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ port, if (kind == .claude) gateway.anthropic_prefix else gateway.openai_prefix }) catch return be.fail(H, protocol.code.internal, "out of memory");
+            gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ gw_port, if (kind == .claude) gateway.anthropic_prefix else gateway.openai_prefix }) catch return be.fail(H, protocol.code.internal, "out of memory");
         },
         .none, .codex_auth_json => {},
     }
+    // dx-secrets: the configured providers and git / header secrets granted
+    // to this instance join the gateway; a custom adapter's provider gets
+    // the placeholder token and its /p/<provider> URL (never the key).
+    // Grants match daemon records only: the spawner uid, the project and
+    // unique id in the launch record (never the instance's name).
+    const idn = m.idents.get(name);
+    const who: egress.secrets.Who = .{ .owner = m.owners.get(name), .instance = name, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = ad.name };
+    const led = egress.secrets.ledgerAt(m.gpa, m.data_fd);
+    var sx = egress.secrets.forTurn(a, &m.cfg, led, who) catch return be.fail(H, protocol.code.internal, "out of memory");
+    defer sx.wipe();
+    for (sx.skipped.items) |why| m.say("turn on {s}: {s}", .{ name, why });
+    var gw_routes: std.ArrayList(gateway.ProviderRoute) = .empty;
+    if (gw_route) |r| {
+        const bname: []const u8 = if (kind == .claude) "anthropic" else "openai";
+        const bg = egress.secrets.builtinGrant(&m.cfg, bname, who);
+        if (!bg.ok) return failMsg(a, protocol.code.permission_denied, "provider '{s}' is not granted to instance '{s}' ([providers.{s}] grant)", .{ bname, name, bname });
+        var pr = gateway.Gateway.builtinRoute(if (kind == .claude) .anthropic else .openai, r);
+        pr.models = bg.models;
+        pr.route.upstream.allow_private = bg.allow_private;
+        pr.scopes = egress.secrets.scopes(a, led, &m.cfg, bname, who) catch return be.fail(H, protocol.code.internal, "out of memory");
+        gw_routes.append(a, pr) catch return be.fail(H, protocol.code.internal, "out of memory");
+    }
+    gw_routes.appendSlice(a, sx.routes.items) catch return be.fail(H, protocol.code.internal, "out of memory");
+    const ad_provider = !is_builtin and !std.mem.eql(u8, ad.provider, "none");
+    if (ad_provider and !sx.has(ad.provider))
+        return failMsg(a, protocol.code.permission_denied, "agent '{s}': provider '{s}' is not granted to instance '{s}' or its key cannot be read (the daemon log says which)", .{ ad.name, ad.provider, name });
+    const need_gw = gw_routes.items.len > 0;
+    if (need_gw and gw_route == null) {
+        for (sx.routes.items) |r| if (r.route.upstream.tls) {
+            gateway.loadCa(m.gpa, m.io) catch |e|
+                return failMsg(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)});
+            break;
+        };
+        token = gatewayToken(m, name) catch return be.fail(H, protocol.code.internal, "credential gateway: cannot mint a token");
+        if (!gw_in_ns) {
+            const l = gateway.listenHostLoopback() catch return be.fail(H, protocol.code.internal, "credential gateway: cannot listen on host loopback");
+            host_lfd = l.fd;
+            gw_port = l.port;
+        }
+    }
+    if (ad_provider) {
+        cli_creds = .{ .api_key = &token };
+        gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}/p/{s}", .{ gw_port, ad.provider }) catch return be.fail(H, protocol.code.internal, "out of memory");
+    }
+    const git_env = if (need_gw) egress.secrets.gitEnv(a, std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{gw_port}) catch return be.fail(H, protocol.code.internal, "out of memory"), &token, sx.gits.items) catch
+        return be.fail(H, protocol.code.internal, "out of memory") else &.{};
     // Redacted from events: the placeholder (the real key is not there).
-    const secret: []const u8 = if (gw_route != null) &token else "";
+    const secret: []const u8 = if (need_gw) &token else "";
 
     // The ids this instance runs as (root + full: its own pool uid), on
     // record before anything is handed to them, as a launch does.
@@ -1225,7 +1322,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // A stored session the CLI has no record of (an earlier turn killed
     // after printing its id, before writing it) cannot be resumed: drop it
     // and start fresh instead of failing every turn from now on.
-    if (am.session) |sid| if (builtin and sessionPresence(home_fd, kind, sid) == .missing) {
+    if (am.session) |sid| if (is_builtin and sessionPresence(home_fd, kind, sid) == .missing) {
         m.say("turn on {s}: stored session {s} has no session file in the agent home; starting a fresh session", .{ name, sid });
         notices.append(a, std.fmt.allocPrint(a, "stored session {s} cannot be resumed ({s} has no record of it: an earlier turn ended before it was written); this turn starts a fresh session", .{ sid, @tagName(kind) }) catch "stored session cannot be resumed; starting a fresh one") catch {};
         am.session = null;
@@ -1242,14 +1339,14 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const full_bin = std.fmt.allocPrint(a, "{s}{s}", .{ full_dst, real_bin[root_dir.len..] }) catch return be.fail(H, protocol.code.internal, "out of memory");
     const host_ws = std.fmt.allocPrint(a, "{s}/workspace", .{inst_dir}) catch return be.fail(H, protocol.code.internal, "out of memory");
     const paths: agents.Paths = if (rung == .full) .{ .bin = full_bin, .home = "/" ++ full_home } else .{ .bin = real_bin, .home = host_home, .workspace = host_ws };
-    const base_url = if (!builtin) "" else switch (kind) {
+    const base_url = if (!is_builtin) "" else switch (kind) {
         .claude => m.cfg.agents.claude_base_url,
         .codex => m.cfg.agents.codex_base_url,
     };
     const sandboxed = rung == .full or rung == .light;
     var nwhy: []const u8 = "";
     // d5-mcp MCP servers, hooks and settings are the built-in CLIs' formats.
-    const nat: Native = if (!builtin) .{} else nativeFor(m, a, kind, am, sandboxed, &nwhy) catch |e| return switch (e) {
+    const nat: Native = if (!is_builtin) .{} else nativeFor(m, a, kind, am, sandboxed, &nwhy) catch |e| return switch (e) {
         error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
         error.InvalidSpec => be.fail(H, protocol.code.bad_params, nwhy),
     };
@@ -1293,7 +1390,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return if (isDiskFull(e)) diskFullMsg(m, a, name, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home", e) else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
     // d5-mcp: an MCP config or hooks file from an earlier turn that this
     // plan no longer has (server or hooks removed) must stop applying.
-    if (builtin) for (agents.optionalFiles(kind)) |opt| {
+    if (is_builtin) for (agents.optionalFiles(kind)) |opt| {
         const planned = for (plan.files) |f| {
             if (std.mem.eql(u8, f.path, opt)) break true;
         } else false;
@@ -1302,25 +1399,26 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     };
     // API-key (gateway) mode: an auth.json left from codex_auth_json mode
     // would hold a live credential the gateway no longer stands in for.
-    if (builtin and kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
+    if (is_builtin and kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
         return failMsg(a, protocol.code.internal, "agent home: cannot remove a stale {s}/auth.json ({s})", .{ agents.codex.config_dir, @errorName(e) });
 
     var env: std.ArrayList([]const u8) = .empty;
     // codex's bundled tools (rg) come first on PATH, as its npm wrapper does.
-    const path_env = if (builtin and kind == .codex and pkg != null) blk: {
+    const path_env = if (is_builtin and kind == .codex and pkg != null) blk: {
         const r = pkg.?;
         break :blk
         std.fmt.allocPrint(a, "PATH={s}/codex-path:{s}", .{ if (rung == .full) full_dst else r, modules.default_path["PATH=".len..] }) catch return be.fail(H, protocol.code.internal, "out of memory");
     } else modules.default_path;
     env.append(a, path_env) catch return be.fail(H, protocol.code.internal, "out of memory");
     for (plan.env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e.name, e.value }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
+    for (git_env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e[0], e[1] }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
     env.append(a, std.fmt.allocPrint(a, "PELICAN_INSTANCE={s}", .{name}) catch "PELICAN_INSTANCE=") catch {};
     // /etc/profile is not read (no login shell): locale and CA bundle here.
     env.appendSlice(a, &agent_env) catch {};
     if (rung != .full) env.append(a, std.fmt.allocPrint(a, "TMPDIR={s}/tmp", .{inst_dir}) catch "TMPDIR=/tmp") catch {};
 
     // No core dump of a process holding the key in its env.
-    var extra: modules.LaunchExtra = .{ .stdout = .pipe, .stderr = .pipe, .rlimits = &no_core, .private_net = gw_route != null and gw_in_ns };
+    var extra: modules.LaunchExtra = .{ .stdout = .pipe, .stderr = .pipe, .rlimits = &no_core, .private_net = need_gw and gw_in_ns };
     var bin_binds: []images.OpenBind = &.{};
     defer images.closeBinds(bin_binds);
     if (rung == .full) {
@@ -1336,13 +1434,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         extra.ro_paths = a.dupe([]const u8, &.{pkg orelse real_bin}) catch return be.fail(H, protocol.code.internal, "out of memory");
         extra.rw_paths = a.dupe([]const u8, &.{host_home}) catch return be.fail(H, protocol.code.internal, "out of memory");
     }
-    if (holder != null and m.wantEgress(rung)) env.appendSlice(a, &egress.proxy_env) catch {};
+    if (holder != null and m.wantEgressFor(name, rung)) env.appendSlice(a, &egress.proxy_env) catch {};
     const ls: modules.LaunchSpec = .{ .argv = plan.argv, .env = env.items, .cwd = "/workspace" };
     const oom_base = m.oomBase(name);
     // Full + network allow: the egress proxy listens in the turn's net
     // namespace before the CLI runs (as for a program launch).
     // a2-creds: the gateway's listener too (own netns only).
-    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null and holder == null, .egress = m.wantEgress(rung) and holder == null, .gateway = gw_route != null and gw_in_ns and holder == null };
+    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null and holder == null, .egress = m.wantEgressFor(name, rung) and holder == null, .gateway = need_gw and gw_in_ns and holder == null };
     // Cgroup-less: the crash-recovery pid record is committed before the
     // CLI runs, whatever else the hook does (egress, gateway).
     if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = modules.PreGoCtx.run };
@@ -1361,7 +1459,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         // Joining the holder: the gateway listens in its net namespace.
         // Only in the namespace the holder was launched in: a pid that now
         // names another process (holder gone, pid reused) is refused.
-        if (gw_route != null and gw_in_ns) {
+        if (need_gw and gw_in_ns) {
             const want = m.holderNetId(name) orelse
                 return failMsg(a, protocol.code.internal, "turn on '{s}': the namespace holder's net namespace was not recorded at launch; cannot place the credential gateway safely (hibernate and resume the instance)", .{name});
             pg.gw_fd = m.listenInChildNs(name, hc.pid, want, gateway.default_port) catch |e|
@@ -1390,13 +1488,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // session's own count: switching sessions must not reset it).
     const inst_day = utcDay();
     const inst_day_base = session_mod.instDayTokens(m, a, name, inst_day);
-    if (gw_route) |route| {
+    if (need_gw) {
         const lfd = if (gw_in_ns) pg.gw_fd else host_lfd;
         if (gw_in_ns) pg.gw_fd = -1 else host_lfd = -1;
         gw = gateway.Gateway.startOn(m.gpa, lfd, .{
             .token = token,
-            .anthropic = if (kind == .claude) route else null,
-            .openai = if (kind == .codex) route else null,
+            .providers = gw_routes.items,
+            .ledger = led,
             .global_max = m.cfg.security.egress_max_connections,
             .extra_paths = m.cfg.agents.@"gateway.extra_paths",
             .max_request_body = m.cfg.agents.@"gateway.max_request_body",
@@ -1939,6 +2037,8 @@ pub const Turn = struct {
             t.gw = null;
             break :blk g.stopWithUsage();
         } else null;
+        // dx-secrets r1: provider / project / instance day counters on disk.
+        if (gu != null) egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| m.say("turn on {s}: cannot save the gateway ledger: {s}", .{ t.name, @errorName(e) });
         const fail = struct {
             fn f(tt: *Turn, aa: std.mem.Allocator, o: *std.ArrayList(be.Event), code: []const u8, msg: []const u8) be.TurnFinish {
                 // Every turn ends with one journaled result.
@@ -2287,6 +2387,7 @@ pub fn persistUsage(m: *Modules, a: std.mem.Allocator, now_ms: i64) void {
         t.usage_saved_ms = now_ms;
         const snap = g.snapshot();
         if (std.meta.eql(snap, t.usage_saved)) continue;
+        egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| m.say("turn on {s}: cannot save the gateway ledger: {s}", .{ t.name, @errorName(e) });
         var meta = t.meta;
         addUsage(&meta, snap);
         saveInstUsage(t, a, snap);

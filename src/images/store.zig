@@ -195,6 +195,12 @@ pub const Manifest = struct {
     readonly: bool = true,
     size_bytes: u64 = 0,
     created_s: i64 = 0,
+    /// Sealed for `unix_sockets` (dx-net): at publish this image's own
+    /// layer held no socket, fifo or device node and no group/other-
+    /// writable dir (but the top-level tmp and workspace, which a launch
+    /// always covers with a tmpfs and the instance's own dir), and the
+    /// image binds no host dir. Older manifests lack it (false).
+    socket_free: bool = false,
 };
 
 /// What isolation needs to assemble a rootfs.
@@ -790,6 +796,79 @@ pub fn noSocketsIn(dir: fsx.Fd, budget: *u64, depth: u32) !void {
     }
 }
 
+/// Top-level layer dirs every full-rung launch covers with its own mount
+/// (a fresh tmpfs, the instance's own workspace): what another user might
+/// put there is never visible inside an instance.
+pub const covered_top_dirs = [_][]const u8{ "tmp", "workspace", "dev", "proc" };
+
+/// The publish-time seal scan of a layer (`Manifest.socket_free`): true
+/// when the tree under `dir` holds no socket, fifo or device node and no
+/// dir writable by group or other (apart from `covered_top_dirs` at the
+/// top), within `bind_scan`-style bounds. Any error or bound: false.
+pub fn sealScan(dir: fsx.Fd, budget: *u64) bool {
+    sealWalk(dir, budget, 0) catch return false;
+    return true;
+}
+
+fn sealWalk(dir: fsx.Fd, budget: *u64, depth: u32) !void {
+    if (depth > 64) return error.TooBig;
+    const rd = try fsx.reopenDir(dir);
+    defer fsx.close(rd);
+    var it = fsx.DirIter.init(rd);
+    while (try it.next()) |name| {
+        if (budget.* == 0) return error.TooBig;
+        budget.* -= 1;
+        const st = try fsx.lstatAt(rd, name);
+        switch (st.mode & std.os.linux.S.IFMT) {
+            std.os.linux.S.IFSOCK, std.os.linux.S.IFIFO, std.os.linux.S.IFCHR, std.os.linux.S.IFBLK => return error.SocketFound,
+            std.os.linux.S.IFDIR => {
+                const covered = depth == 0 and for (covered_top_dirs) |c| {
+                    if (std.mem.eql(u8, name, c)) break true;
+                } else false;
+                if (st.mode & 0o022 != 0 and !covered) return error.Writable;
+                if (covered) continue;
+                var nb: [256]u8 = undefined;
+                const n = std.fmt.bufPrint(&nb, "{s}", .{name}) catch return error.TooBig;
+                const sub = try fsx.openDirAt(rd, n);
+                defer fsx.close(sub);
+                try sealWalk(sub, budget, depth + 1);
+            },
+            else => {},
+        }
+    }
+}
+
+/// Why `fd` (a pinned dir of the image store, from the layer up to the
+/// store root) cannot back a sealed launch: not owned by root or the
+/// daemon's uid, or writable by group/other. null = fine.
+pub fn sealedDirRefusal(fd: fsx.Fd) ?[]const u8 {
+    const st = fsx.fstat(fd) catch return "cannot be checked";
+    if (st.uid != 0 and st.uid != std.os.linux.geteuid()) return "is not owned by root or the daemon's user";
+    if (st.mode & 0o022 != 0) return "is writable by group or other";
+    return null;
+}
+
+/// unix_sockets launches (dx-net): every layer of `m` must be sealed. Each
+/// layer's own manifest must record `socket_free` (scanned once, at
+/// publish), and the pinned layer dir, its image dir and the store dir
+/// must pass `sealedDirRefusal`. Returns the offending image name and why,
+/// or null when every layer is sealed.
+/// `lowers`: the pinned layer fds the launch mounts (from openLowersAt).
+pub fn unsealedLayer(arena: std.mem.Allocator, sdir: fsx.Fd, m: Manifest, lowers: []const LowerLayer) ?struct { image: []const u8, why: []const u8 } {
+    if (sealedDirRefusal(sdir)) |why| return .{ .image = m.name, .why = std.fmt.allocPrint(arena, "the image store dir {s}", .{why}) catch why };
+    if (m.binds.len > 0) return .{ .image = m.name, .why = "it binds live host dirs (a host-bind image, or one built on it)" };
+    if (lowers.len != m.layers.len) return .{ .image = m.name, .why = "its layers are not pinned" };
+    for (m.layers, lowers) |l, low| {
+        const lm = readManifestAt(arena, sdir, l) catch return .{ .image = l, .why = "its manifest cannot be read" };
+        if (!lm.socket_free) return .{ .image = l, .why = "its manifest does not record a socket-free layer (built by an older pelican, or the layer held a socket, fifo, device node or a group/other-writable dir; rebuild it)" };
+        const idir = openImageDirAt(sdir, l) catch return .{ .image = l, .why = "its image dir cannot be opened" };
+        defer fsx.close(idir);
+        if (sealedDirRefusal(idir)) |why| return .{ .image = l, .why = std.fmt.allocPrint(arena, "its image dir {s}", .{why}) catch why };
+        if (sealedDirRefusal(low.fd)) |why| return .{ .image = l, .why = std.fmt.allocPrint(arena, "its layer dir {s}", .{why}) catch why };
+    }
+    return null;
+}
+
 test "bindSourceRefusal: tool dirs yes, homes/secrets/runtime/pelican dirs no" {
     const t = std.testing;
     const deny = [_][]const u8{ "/var/lib/pelican", "/run/pelican", "/etc/pelican" };
@@ -802,4 +881,47 @@ test "bindSourceRefusal: tool dirs yes, homes/secrets/runtime/pelican dirs no" {
     for ([_][]const u8{ "/", "/root", "/home", "/home/u", "/etc", "/etc/shadow", "/etc/gshadow", "/proc", "/proc/1", "/sys", "/dev", "/run", "/run/user/0", "/var/run", "/var", "/var/lib", "/var/lib/pelican", "/var/lib/pelican/images", "/etc/pelican", "/etc/ssh", "/root/.ssh", "/home/u/.config/x", "/root/.claude" }) |bad| {
         try t.expect(bindSourceRefusal(bad, &deny) != null);
     }
+}
+
+test "sealScan: covered tmp/workspace may be world-writable; any other writable dir, socket or fifo unseals" {
+    const linux = std.os.linux;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = tmp.dir.handle;
+    const mk = struct {
+        fn dir(at: i32, p: [*:0]const u8, mode: u32) !void {
+            if (linux.errno(linux.mkdirat(at, p, mode)) != .SUCCESS) return error.Mkdir;
+            if (linux.errno(linux.fchmodat(at, p, mode)) != .SUCCESS) return error.Chmod;
+        }
+    };
+    try mk.dir(d, "tmp", 0o1777);
+    try mk.dir(d, "workspace", 0o777);
+    try mk.dir(d, "usr", 0o755);
+    try mk.dir(d, "usr/bin", 0o755);
+    var budget: u64 = 1000;
+    try std.testing.expect(sealScan(d, &budget));
+    // A fifo inside the covered tmp is not walked (a tmpfs covers it).
+    if (linux.errno(linux.mknodat(d, "tmp/f", linux.S.IFIFO | 0o600, 0)) != .SUCCESS) return error.Mknod;
+    budget = 1000;
+    try std.testing.expect(sealScan(d, &budget));
+    // A world-writable dir elsewhere: anyone could plant a socket later.
+    try mk.dir(d, "usr/share", 0o777);
+    budget = 1000;
+    try std.testing.expect(!sealScan(d, &budget));
+    _ = linux.fchmodat(d, "usr/share", 0o755);
+    budget = 1000;
+    try std.testing.expect(sealScan(d, &budget));
+    // A fifo in a sealed dir.
+    if (linux.errno(linux.mknodat(d, "usr/bin/p", linux.S.IFIFO | 0o600, 0)) != .SUCCESS) return error.Mknod;
+    budget = 1000;
+    try std.testing.expect(!sealScan(d, &budget));
+    _ = linux.unlinkat(d, "usr/bin/p", 0);
+    // The budget: too big to scan is unsealed.
+    budget = 1;
+    try std.testing.expect(!sealScan(d, &budget));
+    // A store dir writable by others refuses.
+    try mk.dir(d, "open", 0o777);
+    const ofd: i32 = @intCast(linux.openat(d, "open", .{ .DIRECTORY = true, .CLOEXEC = true }, 0));
+    defer _ = linux.close(ofd);
+    try std.testing.expect(sealedDirRefusal(ofd) != null);
 }

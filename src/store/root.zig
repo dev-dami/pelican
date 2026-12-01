@@ -4,6 +4,7 @@
 const std = @import("std");
 
 pub const journal = @import("journal.zig");
+pub const migrate = @import("migrate.zig");
 
 /// One journal record. `bytes` are opaque to the store for `.event`; the
 /// events module encodes them. Other kinds are store-internal lifecycle data.

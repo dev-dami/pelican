@@ -725,6 +725,8 @@ One project, one Zig codebase, one distributed binary that can launch its own wo
 
 **Network on the full rung:** every instance has its own net namespace (loopback up), except with the legacy `security.network = "host"`. With `"allow"` the daemon (src/egress) runs a per-instance proxy. Its listener is made in the launch's pre-start step, after the child's namespaces exist and before the program is released: a forked helper setns()es into the child's net namespace (and, when not root, its user namespace first), brings loopback up, binds `127.0.0.1:3128` and passes the listening socket back over SCM_RIGHTS, so the daemon's own threads never change namespace and the program can never run without (or ahead of) its proxy. One acceptor thread per instance and one thread per connection (at most 64 per instance and `security.egress_max_connections` per daemon, default 512; past either: 503; EMFILE/ENFILE on accept backs off 100 ms) parse an HTTP `CONNECT` head (8 KiB, 100 lines, 10 s deadline; absolute-URI `http://` is refused with 405, as forwarding it would need Host rewriting and per-request framing), check the host against `security.egress_allow`, resolve it with a small built-in resolver (/etc/hosts, then A + AAAA over UDP to the resolv.conf servers with random query ids, 5 s total, at most 16 addresses kept, no search domains, no TCP fallback; an answer counts only if it echoes exactly our question (name, type, class IN), and only records of the asked type whose owner is the name or a CNAME target reached from it count; names are decoded with 63-byte labels, 255 bytes total, compared as wire labels (a label containing '.' never matches two labels), and compression pointers that go backward and land on the start of a label already read; the resolver files are read with blocking reads outside the cancellable wait, and a partial last line of a hosts file over 64 KiB is dropped), drop special addresses (loopback, link-local/metadata, RFC 1918, CGNAT, ULA, multicast, and the host's own interface addresses from a netlink RTM_GETADDR dump cached 5 s for hits, while a "not a host address" answer always comes from a dump made for that check (a miss on the cache re-dumps); an interrupted dump (NLM_F_DUMP_INTR) or any lookup failure counts as a host address) unless an exact entry names the host, connect, and relay with a per-direction token bucket (`host.network_bandwidth`, also charged for tunnel bytes sent with the head; counted in bits, so a rate is never rounded above its cap, with the elapsed time clamped and multiplied in 128 bits (no overflow after a long idle); a rate under 8 bit/s moves one byte every 8/rate seconds). Every wait (head read, DNS, connect, write, relay, rate limit) polls one eventfd and has a deadline, so hibernate, destroy and exit stop the proxy, join its threads and close its fds in bounded time before the instance is untracked. The instance env gets `HTTPS_PROXY`/`HTTP_PROXY` (and lowercase) and `NO_PROXY`. Re-adopt after a daemon crash checks each instance's net namespace (full and light) against the config, by namespace identity (nsfs device + inode) over its complete cgroup.procs list: one process in the host namespace while `network` is not `"host"`, or processes split across namespaces, and the instance is refused (killed; resume starts it isolated). With `"allow"` the proxy is started again in exactly the verified namespace: the daemon pins a process with a pidfd, opens its `ns/net` once, checks the process is still alive and the fd's identity is the validated one (a reused pid cannot redirect the listener), takes the owning user namespace from that fd (NS_GET_USERNS), and the helper re-checks the identity on the fd it joins and after setns. If that or the proxy start fails, the instance is refused too, never adopted without its proxy. A rootless daemon restarted after a crash cannot rejoin its delegated cgroup (controllers enabled, children: EBUSY); started in the tree's own leaf `<delegated>/pelican/runtime`, it treats `<delegated>` as its delegated cgroup and re-adopts the tree, but only if the tree's deployment marker (`user.pelican.deployment` on `<delegated>/pelican`, the data dir, recorded when the tree is made) names this daemon's data dir; otherwise it refuses before moving or adopting anything, so a second deployment under the same uid cannot take over the first one's tree. The adopt scan pins each cgroup member (pidfd, membership checked on the pidfd, `ns/net` opened, still alive), skips members that exit, and binds the proxy through that pinned namespace fd. A light `deny` launch that got no net namespace (the host refused it; seccomp's no-sockets fallback) is recorded in its launch record before it runs, and re-adopt accepts its host namespace; `allow` never accepts it. An exec into a light `allow` instance without a pid namespace is refused (it could not join the instance's net namespace).
 
+**dx-net (networks, forwards, projects, port forwarding):** the policy is per instance (`src/daemon/net.zig`: spawn `network` record, profile, `[instance.network]`, legacy `[security]`), and every path is a userspace relay (`src/egress/relay.zig`) between a listener and a target, never the host network namespace for an instance, never a global seccomp change. Listeners inside an instance are made by the same forked setns helper as the proxy (`proxy.socketInNetns`, bound to 127.78.0.i for forwards, 127.77.x.y for project peers); connections into another instance are made with a socket the helper creates in that instance's namespace and hands back over SCM_RIGHTS, then connected to its 127.0.0.1:<port> by the daemon (no daemon thread changes namespace). Relays start after the program is launched (`onStart`) and stop on every stop path (`onStop`: hibernate, destroy, exit, kill), joining their threads; they share one token bucket per instance (`host.network_bandwidth`) and a daemon-wide connection cap. Daemon-side port forwards authenticate per connection: a 256-bit token as the first line (constant-time compare; a non-loopback bind needs `insecure_bind`), or the loopback peer's uid from /proc/net/tcp and tcp6 of the daemon's namespace (our row found by socket inode, exactly one ESTABLISHED row mirroring it, v4-mapped included; ambiguous = refused). Capacity: an unauthenticated client holds a slot of a separate pre-auth pool (`max_relay_handshakes`, `relay_handshake_timeout_ms`), and only authenticated or in-instance connections count against `max_relay_connections` and the per-owner share; idle relays close after `relay_idle_timeout_s`; each netns dial forks a short-lived helper, bounded by a per-target token bucket (`relay_dials_per_second`) and a daemon-wide one. Relay.start owns the listener from the call on (closes it on its own errors; callers never close it again). An agent instance's anchor runs onStart/onStop like a program (stopAnchor calls onStop; onStart replaces a run whose netns differs from the new holder's, so a fresh anchor never inherits relays of a dead netns), so turns (which join the anchor's netns) see forwards and project links; re-adopt after a restart restores them through the verified netns fd (`onStartFd`). On the full rung the instance's `/etc/hosts` is a daemon-owned file bound read-only and rewritten in place (same inode) as project members come and go. `unix_sockets = true` sets `Spec.allow_unix` (seccomp `with_unix`) only for a full-rung launch, which always has its own mount and net namespace; elsewhere the launch and the spawn are refused; with it, the launch binds only the instance's own dirs and sealed image layers: no live tree is scanned per launch (TOCTOU), instead `image create` scans the layer once and records `socket_free` in the manifest (`store.sealScan`: no socket/fifo/device, no group/other-writable dir but the covered top-level tmp and workspace), and the launch requires it on every layer plus root/daemon ownership and no group/other write on the pinned layer fd, its image dir and the store dir (`store.unsealedLayer`, `OpenedLayers.unsealed`); any other bind source (operator host binds, a `host` image) refuses naming the path (`net.unixBindRefusal`). CONNECT ports: a named network allows `ports` (default [443], `[]` = none); the legacy policy (`ports` null) any port. `network = "default"` is the default policy (recorded as `default`, never as none, so a launch never falls back to the profile's network); `owners` restricts who may select a named network at spawn (checked on the network resolved, explicit or the profile's; a policy whose owners no longer list the instance's owner resolves to deny at launch). Pre-auth: 8 handshake slots per forward within the global pool; the private lookup has the handshake deadline and the relay's stop fd; per-owner slots are reclaimed at 0.
+
 **Network on the light rung:** the instance always gets its own net namespace (inside its unmapped user namespace), except with the legacy `"host"`, which carries the same warning as on full. With `security.network = "deny"` its loopback stays down and, on Landlock ABI 4+, TCP bind and connect are denied as well. With `"allow"` (isolation `Spec.net_proxy`) Landlock leaves TCP alone, seccomp keeps inet/inet6 (unix and vsock denied), and the daemon runs the same egress proxy as on full: the rootless daemon owns the instance's user namespace, so the pre-start helper can setns() into it and then into the net namespace, bring loopback up (the instance itself holds no capabilities there on AppArmor-restricted hosts) and bind `127.0.0.1:3128`. A refused net namespace fails the launch with a message naming `network = "host"` and root mode; there is no fallback to the host network. Re-adopt restores the proxy as on full. An exec into a light instance without a pid namespace (fallback hosts only) gets a fresh net namespace without the proxy, so it has no network rather than the host's.
 
 **Unix sockets:** every rung that installs seccomp (full and light, whatever the network policy) fails `socket(AF_UNIX)` with EPERM; `socketpair(AF_UNIX)` stream/seqpacket still works because it is connected at birth and names no address. Why: Landlock ABI 4 limits file opens but does not mediate `connect()` on a pathname unix socket, and the light rung has no mount namespace, so an instance could otherwise reach the operator's systemd user bus (`/run/user/<uid>/bus`) and run commands outside the sandbox via `StartTransientUnit`; any instance in the host network namespace would also reach host abstract sockets. An AF_UNIX socket passed as stdio is refused (SCM_RIGHTS could hand in a host socket) and every other inherited fd is closed at exec. The only opt-in is the isolation `Spec.allow_unix` flag, off by default and not exposed in config. `limits_only` installs no seccomp and is not a boundary.
@@ -850,7 +852,24 @@ turn timeout.
   wait on the stop eventfd with a deadline, one ~130 KiB heap buffer set):
   read the head (16 KiB, 5 s; until the token is checked a connection
   also counts against a pre-auth cap, 16 in a netns, 8 on host loopback),
-  route by path prefix, require exactly the instance's token (`x-api-key`
+  route by path prefix (dx-secrets: `targetOf` maps `/anthropic`,
+  `/openai/v1`, `/p/<provider>/`, `/git/<secret>/<host>/` and
+  `/h/<secret>/<host>/` onto the gateway's route table, `ProviderRoute`:
+  upstream, auth scheme — x-api-key, bearer, `header:<Name>`,
+  `query:<param>`, Basic for git, none —, call preset, error shape,
+  output-cap field, model allowlist, budget scopes; built from
+  `[providers.*]` / `[secrets.*]` per turn by `egress/secrets.zig`
+  `forTurn`, keys read then and wiped when the gateway stops; the daemon's
+  `Ledger` holds requests and tokens per day for the provider, project and
+  instance scopes and is shared by every gateway; reservations and the
+  jf2-chaos2 cap use the strictest scope; its day counters are saved to
+  `<data_dir>/gateway-ledger.json` and reloaded at start; grants match the
+  spawner uid and the project and unique id in the launch record
+  (`modules.Ident`, never the instance name); each route's own wire forms
+  of its key (`wireForms`: raw, percent-encoded, base64 Basic, full header
+  value) are scrubbed from its responses, echoing headers dropped, git
+  responses failed instead of altered; https upstreams resolving to
+  non-public addresses are refused without `allow_private`), require exactly the instance's token (`x-api-key`
   or `Authorization: Bearer`; constant-time compare; two different
   credentials refused), then require a canonical path (`canonicalPath`:
   matched literally, never normalized) and a method + path on the
@@ -871,8 +890,10 @@ turn timeout.
   together hold at most `max_buffered_total`, 64 MiB, via the shared
   `global_buffered` counter, else 503 + Retry-After, nothing reserved), so an
   inserted `max_output_tokens` goes with the new Content-Length:
-  `readBody` + `capInPlace`; request bodies are never chunked upstream
-  unless the client sent them chunked), then parse the response head (ambiguous framing
+  `readBody` + `capInPlace`; with a model allowlist or a token budget the
+  whole body is buffered, a chunked one too (`readChunked`, sent with a
+  Content-Length), and parsed fully by `inspectBody`: duplicate top-level
+  keys, a missing model, an escaped or non-integer cap refused), then parse the response head (ambiguous framing
   refused), pass only allowlisted headers (`forwardedResponseHeader`,
   values scrubbed) and re-frame the body as chunks as it arrives, through
   `Scrub` (the real key replaced across read boundaries) while
@@ -1203,6 +1224,74 @@ below it), not after the journal is moved aside. After a crash, seqs jump
 by up to 1,024; after a clean stop they continue without a gap. A seq is
 only handed out below the persisted floor: if the floor cannot be moved,
 the append or emit fails.
+
+**Data dir format and migrations (d5-migrate).** `<data dir>/FORMAT` holds
+`format = N` (and `written_by`); no FORMAT is format 0, a v0.1/v0.2 dir.
+`src/store/migrate.zig` keeps an ordered list of steps, each taking the dir
+from N-1 to N. `Modules.init` runs them once the data dir is verified and
+before `Store.open` (journal replay) or checkpoint recovery touches
+anything. Ownership: FORMAT is read first and a newer or unreadable one is
+refused before anything is created; then `migrate.run` takes the data dir's
+`store.lock` (the Store's own flock), re-reads FORMAT under it, runs the
+steps and hands the held lock to `Store.open` (`journal.Options.held_lock`):
+one owner from the first step on, so a second daemon on the same data dir
+refuses (StoreUnavailable, "locked by another process") before it touches
+anything, and `pelican migrate --prune` refuses while a daemon runs. An
+existing lock file is opened without O_CREAT (a full disk does not keep the
+daemon down). A step stages the new bytes in a fresh file
+(O_CREAT|O_EXCL|O_NOFOLLOW) + fsync, installs them without replacing
+anything + fsyncs the dir, and only then FORMAT is replaced (tmp + fsync +
+rename + fsync dir). The daemon never rewrites the operator's config file
+(step 3 is a no-op, kept so a dir at format 3 or 4 reads right). The sessions step walks the instance
+tree strictly by fds (openat O_NOFOLLOW|O_DIRECTORY per component from the
+instances dir fd); `instances/`, `instances/<n>/`, `sessions/` and the
+`agent.json` it reads must be daemon-owned (the file regular with one
+link), otherwise the instance is skipped and logged; `default.json` is
+installed with renameat2(RENAME_NOREPLACE) (EINVAL/EOPNOTSUPP/ENOSYS:
+linkat + unlinkat of the stage file, still no-replace), and only when its size is
+within the session reader's cap and `session.decode` accepts it (else
+`agent.json` stays authoritative). Any staging, install or dir-fsync error for one instance is logged, its
+stage file removed, the instance skipped (agent.json stays authoritative)
+and FORMAT held below the sessions step; the daemon still starts and the
+next start retries. Closing session `default` unlinks the legacy
+`agent.json` (any error but ENOENT aborts the close, `default.json` kept),
+fsyncs the dir, then unlinks `sessions/default.json` and fsyncs, so a crash
+or failure between the two cannot bring the session back. Steps decide from what is on disk, so they are
+idempotent and a crash at any point resumes: FORMAT still names the old
+version, the step runs again, finds swapped files done, keeps the first
+backup. A FORMAT above `migrate.current_version` (or unparseable) refuses
+the start with the reason (no downgrade). Backups an earlier alpha's start kept
+(`migrate-backup/`) are removed by the next start that migrates nothing,
+once it listens.
+Steps: 1 layout (checks only), 2 journal alpha.1 (no-op: the journal reseals
+an alpha.1 COMMIT itself, under its own lock and crash rules), 3 config keys (no-op; the
+deprecated keys are rewritten only by the explicit `pelican migrate --config
+[--dry-run]`: `migrate.migrateConfig` through the trusted `safefile` writer
+under the config flock, only if the result parses to the same `config.diff`,
+a copy of the original beside the file as `<file>.pelican-bak[.N]`, the
+diff and backup path printed, `safefile.writeExpect` re-reading the live
+file right before the rename so an operator's edit meanwhile aborts it, a
+failed dir fsync after the rename reported as an error and a non-zero exit;
+residual race: an editor that ignores the lock and saves between that
+re-read and the rename is overwritten; trailing comments move with a
+rewritten key or are appended to the kept destination line; owner, group and
+mode kept; the config parser warns that the old keys are deprecated and
+names the new one), 4 sessions (`sessions/default.json` from `agent.json`, gated by
+`migrate.sessions_layout_landed`, on since dx-env: the current format is
+4). Unit tests inject a crash after every step's stage and swap and check
+the rerun ends identical to a clean run. A deferral is not fatal (b3: the
+daemon starts on a full disk): ENOSPC at the FORMAT write, or any skipped
+instance in the sessions step, stop the run there, FORMAT names the last
+finished step, the next start goes on. `--prune` (and the daemon's own
+prune) refuse while FORMAT is behind the build's format, delete a
+`migrate-backup.pruning` tombstone a crash left only after fsyncing the data
+dir, and put the backups back if the fsync after the rename fails (a failed
+rename back or fsync after it is an error that does not claim the backups are
+kept; an unreadable entry is an error, not "absent"); so a
+step must leave the dir usable by this build when it has not run (all four
+do: each only adds or renames to a form the old one is still read beside).
+`tests/e2e/t_d5_migrate.sh`
+upgrades a data dir made by the real v0.1.0-alpha.1 binary.
 
 
 ## 14. Checkpoints, restore and fork (card d5-fork)

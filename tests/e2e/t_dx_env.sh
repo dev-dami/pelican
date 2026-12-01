@@ -4,6 +4,7 @@
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_dx_env.sh             # root: full rung
 #   PELICAN=/path/to/pelican bash tests/e2e/t_dx_env.sh --rootless  # root re-runs it as temp user ptdxe<pid>: light rung
+#   DXENV_NETWORK=deny PELICAN=... bash tests/e2e/t_dx_env.sh       # gateway in the instance netns, turns join the anchor's
 #
 # One claude agent instance: turn 1 with nothing else running, then 0
 # processes in the instance between turns (no anchor); a dev server started
@@ -122,7 +123,7 @@ memory_max = "256MiB"
 storage_max = "64MiB"
 
 [security]
-network = "host"
+network = "${DXENV_NETWORK:-host}"   # DXENV_NETWORK=deny: the gateway listens inside the instance netns (turns join the anchor)
 $([[ $is_root -eq 1 ]] && echo "sandbox_user = \"$sb\"")
 
 [agents]
@@ -159,6 +160,13 @@ inst_procs() {
 }
 anchor_pid() { pgrep -f "^(/opt/pelican/init|$PELICAN) __anchor$" 2>/dev/null | head -1; }
 sess_field() { sed -n "s/.*\"$3\":\"\\([^\"]*\\)\".*/\\1/p" "$PELICAN_DATA_DIR/instances/$1/sessions/$2.json" 2>/dev/null; }
+# The dev server on 127.0.0.1:$WEB: host loopback with network = "host";
+# otherwise inside the instance netns (the anchor's; root only).
+webup() {
+  if [[ ${DXENV_NETWORK:-host} == host ]]; then (exec 3<>/dev/tcp/127.0.0.1/$WEB) 2>/dev/null; return; fi
+  local ap; ap="$(anchor_pid)"; [[ -n $ap ]] || return 1
+  nsenter -t "$ap" -n bash -c '(exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null' _ "$WEB"
+}
 wait_empty() { for _ in $(seq 40); do [[ -z "$(inst_procs "$1")" ]] && return 0; sleep 0.1; done; return 1; }
 
 i=e1
@@ -173,7 +181,7 @@ check "0 processes in the instance between turns (no anchor)" wait_empty $i || d
 
 # A dev server as a named process: the anchor starts on demand.
 out="$(P proc start $i web -- python3 -m http.server $WEB --bind 127.0.0.1 2>&1)"; check "proc start web (dev server) on the agent instance" test $? -eq 0 || { diag "$out"; diag "$(tail -15 "$logf")"; }
-up=0; for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$WEB) 2>/dev/null && { up=1; break; }; sleep 0.1; done
+up=0; for _ in $(seq 50); do webup && { up=1; break; }; sleep 0.1; done
 check "the dev server listens" test $up -eq 1 || diag "$(P proc attach $i web 2>&1 | head -5)"
 check "the process scan sees the dev server (so the 0-process checks mean something)" test -n "$(inst_procs $i)"
 out="$(P proc ls $i 2>&1)"
@@ -212,7 +220,7 @@ mockset "/__set?cmd=$(urlenc "echo t3 > t3.txt")"
 out="$(P turn $i "second-default-$$" 2>"$work/t3.err")"; check "turn in session default while the dev server runs" test $? -eq 0 || { diag "$out"; diag "$(cat "$work/t3.err")"; }
 check "session default kept its harness session" test "$(sess_field $i default harness_session)" = "$s_def"
 check "the default turn resumed its own history" bash -c 'grep -F -- "second-default-$1" "$2" | tail -1 | grep -qF -- "first-$1"' _ "$$" "$reqlog"
-check "the dev server survived both turns" bash -c '(exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null' _ "$WEB"
+check "the dev server survived both turns" webup
 out="$(P list 2>&1; P status $i 2>&1)"
 check "status counts the instance's processes and sessions" grep -Eq '^env: +1 process\(es\) \+ namespace anchor, 2 session' <<<"$out" || diag "$out"
 
@@ -283,7 +291,6 @@ check "proc attach replays the round trip and ends with the exit code" test $rc 
 
 # Park with a dev server (needs a cgroup to freeze): the idle instance is
 # frozen, and an exec wakes it and reaches the dev server.
-webup() { (exec 3<>/dev/tcp/127.0.0.1/$WEB) 2>/dev/null; }
 if [[ $is_root -eq 1 ]]; then
   cp "$PELICAN_CONFIG_DIR/pelican.toml" "$work/pelican.toml.keep"
   printf '\n[governor]\npark_after = "2s"\n' >>"$PELICAN_CONFIG_DIR/pelican.toml"
