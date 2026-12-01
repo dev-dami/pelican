@@ -144,14 +144,21 @@ out="$(P turn d1 "after-kill-$$" --json 2>&1)"; rc=$?
 check "turn after SIGKILL restart works with no resume" test $rc -eq 0 || diag "$out"
 seq3="$(max_seq <(printf '%s\n' "$out"))"
 check "seqs still increase after a SIGKILL ($seq2 -> $seq3)" test "${seq3:-0}" -gt "${seq2:-0}"
+# jf2-chaos2: idle agent instances have empty cgroups; removing them is not a kill.
+check "empty agent cgroups are not logged as killed leftovers" bash -c "! grep -q 'killed leftover.*i-d[12]' '$logf'" || diag "$(grep 'leftover' "$logf" | tail -3)"
+# jf2-chaos2: status --json says the STATE the text shows.
+check "status --json agrees with the text (idle)" test "$(P status d2 --json | jq -r .state)" = "$(P status d2 | awk '/^state:/ {print $2}')"
 
 # --- SIGKILL mid-turn: orphan killed, failed turn recorded, next turn works -----
 # ALWAYS: the mock streams slowly also in a resumed session.
 mockset "/__set?secs=8"; mockset "/__set?always=1"
 P turn d1 "orphan-$$" >"$work/orphan.out" 2>&1 &
 bg=$!
+usage_in() { sed -n 's/.*"usage_input_tokens":\([0-9]*\).*/\1/p' "$PELICAN_DATA_DIR/instances/$1/agent.json" 2>/dev/null; }
+in0="$(usage_in d1)"
 for _ in $(seq 50); do [[ -n "$(inst_procs d1)" ]] && break; sleep 0.1; done
-sleep 2
+# Past one 5 s usage save while the stream (8 s) still runs (jf2-chaos2).
+sleep 6.5
 check "a turn is running in d1's cgroup" test -n "$(inst_procs d1)"
 stop_daemon KILL
 wait $bg 2>/dev/null
@@ -162,9 +169,37 @@ check "daemon restarts after a mid-turn SIGKILL" start_daemon || diag "$(tail -2
 check "the orphan turn tree was killed at startup" test -z "$(inst_procs d1)" || diag "$(inst_procs d1 | xargs -r ps -o pid,args -p)"
 check "the orphan was not re-adopted as the instance's program" bash -c "! grep -q 're-adopted running instance d1' '$logf'"
 check "the interrupted turn is recorded as failed (journal: daemon restarted)" bash -c "grep -rqa --exclude-dir=instances 'd1.agent.result.*daemon restarted\\|daemon restarted.*d1.agent.result' '$PELICAN_DATA_DIR'" || diag "$(grep -a 'd1' "$logf" | tail -5)"
+check "usage of the turn cut short by the daemon kill was saved (input ${in0:-0} -> $(usage_in d1))" test "$(usage_in d1)" -gt "${in0:-0}"
+# jf2-chaos2: the 'daemon restarted' result is readable where the lost
+# connection message points: await --until result, status, list.
+out="$(P await --until result d1 --timeout 5s 2>&1)"; rc=$?
+check "await --until result reports the 'daemon restarted' result (rc 1, not 3)" test $rc -eq 1 -a -n "$(grep 'daemon restarted' <<<"$out")" || diag "rc=$rc $out"
+check "status shows the last turn failed: daemon restarted" bash -c "'$PELICAN' status d1 | grep -q 'last turn: failed (daemon restarted)'" || diag "$(P status d1)"
+stop_daemon TERM
+check "daemon restarts again (last result kept)" start_daemon || diag "$(tail -20 "$logf")"
+out="$(P await --until result d1 --timeout 5s 2>&1)"; rc=$?
+check "... after another restart await still reports it" test $rc -eq 1 -a -n "$(grep 'daemon restarted' <<<"$out")" || diag "rc=$rc $out"
+check "... and list --json carries it" bash -c "'$PELICAN' list --json | jq -e '.instances[] | select(.name==\"d1\") | .last_result.code == \"daemon restarted\"' >/dev/null"
 out="$(P turn d1 "after-orphan-$$" 2>&1)"; rc=$?
 check "the next turn after the orphan works" test $rc -eq 0 || diag "$out"
 check "d1 was never evicted by the restarts" test "$(state_of d1)" != "evicted"
+
+# --- jf2-chaos2: a daemon killed mid agent-spawn leaves no half-made instance ------
+stop_daemon TERM
+export PELICAN_TEST_CRASH_AT=spawn
+check "daemon starts with the spawn crash hook" start_daemon || diag "$(tail -20 "$logf")"
+unset PELICAN_TEST_CRASH_AT
+out="$(P spawn s9 --agent claude 2>&1)"; rc=$?
+check "a spawn whose daemon dies mid-way says lost connection (no raw ConnectionClosed)" test $rc -ne 0 -a -n "$(grep 'lost connection to the daemon' <<<"$out")" || diag "rc=$rc $out"
+check "... never the raw error name" bash -c "! grep -q 'ConnectionClosed' <<<\"\$1\"" _ "$out"
+stop_daemon KILL
+check "the half-spawned instance dir exists with its marker (precondition)" test -e "$PELICAN_DATA_DIR/instances/s9/spawn.incomplete"
+check "daemon restarts after the mid-spawn kill" start_daemon || diag "$(tail -20 "$logf")"
+check "the interrupted spawn is rolled back at startup" grep -q 'instance s9: its spawn was interrupted.*rolled back' "$logf" || diag "$(grep -a s9 "$logf" | tail -3)"
+out="$(P spawn s9 --agent claude 2>&1)"; check "the same name spawns again (not 'exists')" test $? -eq 0 || diag "$out"
+out="$(P turn s9 "after-spawn-crash-$$" 2>&1)"; check "... and takes a turn (an agent instance)" test $? -eq 0 || diag "${out:0:400}"
+check "a completed spawn has no marker" test ! -e "$PELICAN_DATA_DIR/instances/s9/spawn.incomplete"
+P destroy s9 >/dev/null 2>&1
 
 # --- a first turn killed right after the session line -----------------------------
 P spawn d3 --agent claude >/dev/null 2>&1

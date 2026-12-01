@@ -463,8 +463,13 @@ rose) says `killed: out of memory (memory_max <N> MiB)`; a full data dir
 children still writing); then whatever is left is killed and the turn
 completes normally. If the instance is hibernated, destroyed or stopped by
 a storage verdict during a turn, the turn's tree is killed and reaped first,
-a `result` event `{"ok":false,"error":"instance stopped"}` is sent and the
-reply is `invalid_state`; nothing is saved. A session id the CLI prints that
+a `result` event `{"ok":false,...}` is sent and the reply names the cause:
+`turn stopped: instance killed for running out of memory (memory_max <N>
+MiB)` (`turn_failed`) when the kernel OOM-killed it and the governor
+evicted it, `turn stopped: evicted by the governor: <reason> (...)`
+(`invalid_state`) for another eviction, else `turn stopped: instance
+stopped (hibernated, destroyed or evicted)` (`invalid_state`); nothing is
+saved. A session id the CLI prints that
 is not `[A-Za-z0-9._:-]{1,128}` (no leading `-`) fails the turn
 (`turn_failed`) and is never saved. A cancelled turn (client gone, daemon stopping) is
 killed. The CLI session id is saved in `agent.json` only when the CLI can
@@ -579,8 +584,11 @@ stops at `<name>.agent.result` (exit 0 if `ok`, else 1) or
 is processed before deciding. With no turn running or queued it reports
 the row's `last_result` (the daemon keeps each agent instance's last
 `agent.result` / `turn.error` in memory: `ok`, `code`, `message` cut to
-512 bytes, `ended_ms` wall time; forgotten on destroy or respawn and on a
-daemon restart): exit 0 if `ok`, else 1. With no last result known it
+512 bytes, `ended_ms` wall time; forgotten on destroy or respawn). Each
+journaled `agent.result` (also the `daemon restarted` one a restart
+records) is saved in `instances/<n>/last_result` and loaded when the daemon
+starts, so `await`, `status` (`last turn:` line) and `list` still show it
+after a restart: exit 0 if `ok`, else 1. With no last result known it
 exits 3. A `--timeout` that runs out before the result exits 124, even
 after events were shown.
 

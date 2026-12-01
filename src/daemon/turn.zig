@@ -158,7 +158,7 @@ fn printable(s: []const u8) bool {
 
 /// Write `agent.json` atomically (tmp + fsync + rename) beneath the data dir.
 pub fn writeMeta(m: *Modules, a: std.mem.Allocator, name: []const u8, meta: Meta) !void {
-    const blob = try std.json.Stringify.valueAlloc(a, meta, .{ .emit_null_optional_fields = false });
+    const blob = try metaJson(a, meta);
     var tb: [160]u8 = undefined;
     var fb: [160]u8 = undefined;
     const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/agent.json.tmp", .{name}) catch return error.BadPath;
@@ -173,6 +173,11 @@ pub fn writeMeta(m: *Modules, a: std.mem.Allocator, name: []const u8, meta: Meta
     if (linux.errno(fs) != .SUCCESS) return ioErr(linux.errno(fs), error.IoFailed);
     const rn = linux.renameat(m.data_fd, tmp, m.data_fd, fin);
     if (linux.errno(rn) != .SUCCESS) return ioErr(linux.errno(rn), error.IoFailed);
+}
+
+/// `agent.json`'s bytes for `meta`.
+pub fn metaJson(a: std.mem.Allocator, meta: Meta) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, meta, .{ .emit_null_optional_fields = false });
 }
 
 /// Read `agent.json`; null = not an agent instance.
@@ -367,7 +372,7 @@ pub fn resolveBin(m: *Modules, a: std.mem.Allocator, kind: agents.Kind) ![]const
 }
 
 /// A variable of the daemon's own environment (/proc/self/environ).
-fn procEnv(a: std.mem.Allocator, key: []const u8) ?[]const u8 {
+pub fn procEnv(a: std.mem.Allocator, key: []const u8) ?[]const u8 {
     const r = linux.open("/proc/self/environ", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(r) != .SUCCESS) return null;
     const fd: i32 = @intCast(r);
@@ -497,6 +502,60 @@ pub fn resultRecorded(m: *Modules, name: []const u8, seq: u64) void {
     if (!writeMarker(m, name, turn_running_file, c, false)) return;
     const k = m.gpa.dupe(u8, name) catch return;
     m.turn_markers.append(m.gpa, .{ .name = k, .seq = seq }) catch m.gpa.free(k);
+}
+
+/// The instance's last turn result, kept beside agent.json so `await
+/// --until result`, `status` and `list` still show it after a restart
+/// (jf2-chaos2). One small JSON object, replaced (tmp + rename) per result.
+pub const last_result_file = "last_result";
+const max_last_result_bytes = 4096;
+
+/// Save `<inst>.agent.result`'s ok/error/message as the instance's last
+/// result. Best effort (the journal holds the event either way).
+pub fn saveLastResult(m: *Modules, name: []const u8, payload: ?std.json.Value, ended_ms: i64) void {
+    const pl = payload orelse return;
+    var buf: [max_last_result_bytes]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const a = fba.allocator();
+    const Rec = struct { ok: bool, @"error": []const u8, message: []const u8, ended_ms: i64 };
+    const msg = protocol.getStr(pl, "message") orelse "";
+    const rec: Rec = .{
+        .ok = protocol.getBool(pl, "ok") orelse false,
+        .@"error" = protocol.getStr(pl, "error") orelse "",
+        .message = msg[0..@min(msg.len, 1024)],
+        .ended_ms = ended_ms,
+    };
+    const blob = std.json.Stringify.valueAlloc(a, rec, .{}) catch return;
+    var tb: [192]u8 = undefined;
+    var fb: [192]u8 = undefined;
+    const tmp = markerPath(&tb, name, last_result_file ++ ".tmp") orelse return;
+    const fin = markerPath(&fb, name, last_result_file) orelse return;
+    if (!writeMarker(m, name, last_result_file ++ ".tmp", blob, false)) return;
+    if (linux.errno(linux.renameat(m.data_fd, tmp, m.data_fd, fin)) != .SUCCESS) _ = linux.unlinkat(m.data_fd, tmp, 0);
+}
+
+/// A saved last result (saveLastResult), allocated in `a`; null = none or
+/// unreadable.
+pub const SavedResult = struct { payload: std.json.Value, ended_ms: i64 };
+pub fn loadLastResult(m: *Modules, a: std.mem.Allocator, name: []const u8) ?SavedResult {
+    var fb: [192]u8 = undefined;
+    const fin = markerPath(&fb, name, last_result_file) orelse return null;
+    const r = fsx.openat2(m.data_fd, fin.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    const buf = a.alloc(u8, max_last_result_bytes) catch return null;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        n += rc;
+    }
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, buf[0..n], .{ .allocate = .alloc_always }) catch return null;
+    if (v != .object) return null;
+    const ended: i64 = if (v.object.get("ended_ms")) |e| (if (e == .integer) e.integer else 0) else 0;
+    return .{ .payload = v, .ended_ms = ended };
 }
 
 /// Remove turn markers whose recorded result is durable now (tick).
@@ -1171,6 +1230,10 @@ pub const Turn = struct {
     /// Monotonic ms of the last incremental usage save (persistUsage).
     usage_saved_ms: i64 = 0,
     usage_saved: gateway.Gateway.Snapshot = .{},
+    /// Why the daemon stopped this turn's instance (noteStop: a governor
+    /// eviction, an OOM kill it saw first); empty = unknown.
+    stop_why_buf: [stop_why_max]u8 = undefined,
+    stop_why_len: usize = 0,
 
     const vtable: be.TurnSink.VTable = .{ .stdout = onStdout, .stderr = onStderr, .finish = onFinish };
 
@@ -1507,14 +1570,9 @@ pub const Turn = struct {
                     writeMeta(m, a, t.name, meta) catch {};
                 }
             };
-            m.say("turn on {s}: ended after its instance was stopped or destroyed; nothing saved", .{t.name});
-            if (!t.result_pushed) {
-                var ro = protocol.Obj.init(a);
-                ro.boolean(a, "ok", false) catch {};
-                ro.str(a, "error", "instance stopped") catch {};
-                t.pushResult(a, &out, ro) catch {};
-            }
-            return fail(t, a, &out, protocol.code.invalid_state, "instance stopped (hibernated, destroyed or evicted) during the turn; its process tree was killed and nothing was saved");
+            const why = stopMessage(a, t.stop_why_buf[0..t.stop_why_len], end);
+            m.say("turn on {s}: ended after its instance was stopped or destroyed ({s}); nothing saved", .{ t.name, why.msg });
+            return fail(t, a, &out, why.code, why.msg);
         }
         // The next turn resumes this session only if the CLI can: it
         // reached a result (the session is written by then), or its
@@ -1674,6 +1732,49 @@ pub fn stopStart(m: *Modules, name: []const u8) bool {
     t.detached = true;
     m.say("turn on {s}: stopped with its instance; process tree killed", .{name});
     return true;
+}
+
+/// Longest stop reason a turn keeps (noteStop).
+pub const stop_why_max = 256;
+
+/// Record why the daemon is stopping `name`'s running turn (a governor
+/// eviction; `why` is the reason text after "turn stopped: "), so its
+/// result names the real cause, not just "instance stopped". No turn = no-op.
+pub fn noteStop(m: *Modules, name: []const u8, why: []const u8) void {
+    const t = m.turns.map.get(name) orelse return;
+    const n = @min(why.len, stop_why_max);
+    @memcpy(t.stop_why_buf[0..n], why[0..n]);
+    t.stop_why_len = n;
+}
+
+/// The result of a turn whose instance was stopped under it: the recorded
+/// cause (noteStop), else an OOM kill the server saw at its end, else the
+/// generic "instance stopped".
+pub fn stopMessage(a: std.mem.Allocator, why: []const u8, end: be.TurnEnd) struct { code: []const u8, msg: []const u8 } {
+    if (why.len > 0) return .{
+        .code = if (std.mem.indexOf(u8, why, "out of memory") != null) protocol.code.turn_failed else protocol.code.invalid_state,
+        .msg = std.fmt.allocPrint(a, "turn stopped: {s}; its process tree was killed and nothing was saved", .{why}) catch "turn stopped",
+    };
+    if (end.oom) {
+        const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
+        return .{ .code = protocol.code.turn_failed, .msg = std.fmt.allocPrint(a, "turn stopped: instance killed for running out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max)", .{lim}) catch "turn stopped: out of memory" };
+    }
+    return .{ .code = protocol.code.invalid_state, .msg = "turn stopped: instance stopped (hibernated, destroyed or evicted) during the turn; its process tree was killed and nothing was saved" };
+}
+
+test "stopMessage names the recorded cause, then an OOM, then the generic stop" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const oom = stopMessage(a, "instance killed for running out of memory (memory_max 64 MiB)", .{});
+    try std.testing.expectEqualStrings(protocol.code.turn_failed, oom.code);
+    try std.testing.expect(std.mem.startsWith(u8, oom.msg, "turn stopped: instance killed for running out of memory (memory_max 64 MiB)"));
+    const ev = stopMessage(a, "evicted by the governor: pressure (host memory pressure)", .{});
+    try std.testing.expectEqualStrings(protocol.code.invalid_state, ev.code);
+    try std.testing.expect(std.mem.indexOf(u8, ev.msg, "evicted by the governor: pressure") != null);
+    const seen = stopMessage(a, "", .{ .oom = true, .memory_max = 128 << 20 });
+    try std.testing.expect(std.mem.indexOf(u8, seen.msg, "out of memory (memory_max 128 MiB)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stopMessage(a, "", .{}).msg, "hibernated, destroyed or evicted") != null);
 }
 
 /// How often a running turn's gateway usage is saved to agent.json.

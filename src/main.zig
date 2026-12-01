@@ -112,6 +112,11 @@ pub fn dispatch(ctx: *Ctx, argv: []const []const u8) u8 {
             ctx.err.print("pelican: {s}: not implemented\n", .{m.route.name}) catch {};
             return exit.not_implemented;
         },
+        // Any client path that loses the daemon mid-call says so plainly.
+        error.ConnectionClosed => {
+            ctx.err.print("pelican {s}: lost connection to the daemon (it stopped or restarted); check `pelican status`\n", .{m.route.name}) catch {};
+            return exit.failure;
+        },
         else => {
             ctx.err.print("pelican: {s}: {s}\n", .{ m.route.name, @errorName(e) }) catch {};
             return exit.failure;

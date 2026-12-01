@@ -853,6 +853,49 @@ pub const Options = struct {
     io: ?std.Io = null,
 };
 
+/// A request is let through only while at least this much of the daily
+/// budget is left (or a tenth of the budget, when that is smaller).
+pub const budget_floor: u64 = 1024;
+
+/// Tokens left of a daily budget `max` after `spent` (settled + reserved);
+/// null = less than budget_floor left (refused). max 0 = unlimited.
+pub fn budgetLeft(max: u64, spent: u64) ?u64 {
+    if (max == 0) return std.math.maxInt(u64);
+    const left = max -| spent;
+    if (left == 0 or left < @min(budget_floor, @max(max / 10, 1))) return null;
+    return left;
+}
+
+/// What a request cut off mid-response (client gone, turn killed, revoked)
+/// costs: the upstream's own usage when it reported any (input known from
+/// the stream's start; output at least what was relayed, ~4 bytes a
+/// token), else the reservation capped at the input estimate plus what was
+/// streamed. Never the full worst case for output nobody received.
+fn cutOffCharge(a: Acct) u64 {
+    const streamed_out = a.streamed / 4;
+    if (a.input > 0) return a.input +| @max(a.output, streamed_out);
+    return @min(a.est, a.in_est +| @max(a.output, streamed_out));
+}
+
+test "budget: a worst-case reservation is capped at what is left; a floor refuses" {
+    try std.testing.expectEqual(@as(?u64, 99_250), budgetLeft(100_000, 750));
+    try std.testing.expectEqual(@as(?u64, null), budgetLeft(100_000, 99_500));
+    try std.testing.expectEqual(@as(?u64, null), budgetLeft(100_000, 100_000));
+    try std.testing.expectEqual(@as(?u64, 500), budgetLeft(500, 0));
+    try std.testing.expectEqual(@as(?u64, 60), budgetLeft(500, 440));
+    try std.testing.expectEqual(@as(?u64, null), budgetLeft(500, 451));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), budgetLeft(0, 1 << 40));
+}
+
+test "budget: a cut-off request is charged its usage or what was streamed, not the worst case" {
+    // Killed before any usage: input estimate + streamed bytes / 4, capped.
+    try std.testing.expectEqual(@as(u64, 20_000 + 250), cutOffCharge(.{ .est = 140_298, .in_est = 20_000, .streamed = 1000, .reserved = true, .sent = true }));
+    // Usage known from message_start: input + output at least as streamed.
+    try std.testing.expectEqual(@as(u64, 3000 + 400), cutOffCharge(.{ .est = 140_298, .in_est = 108_000, .input = 3000, .output = 12, .streamed = 1600, .reserved = true, .sent = true }));
+    // Never more than the reservation without upstream usage.
+    try std.testing.expectEqual(@as(u64, 5000), cutOffCharge(.{ .est = 5000, .in_est = 5000, .streamed = 1 << 20, .reserved = true, .sent = true }));
+}
+
 /// Live gateway connections across every gateway in this process.
 pub var global_live: std.atomic.Value(u32) = .init(0);
 
@@ -902,6 +945,10 @@ pub fn utcDayNow() u64 {
 /// One request's budget account: the reservation, then what it cost.
 const Acct = struct {
     est: u64 = 0,
+    /// The input part of `est` (body bytes / 4).
+    in_est: u64 = 0,
+    /// Response body bytes relayed (a cut-off request's output estimate).
+    streamed: u64 = 0,
     reserved: bool = false,
     input: u64 = 0,
     output: u64 = 0,
@@ -920,11 +967,31 @@ const BodyOut = struct {
     scrub: *Scrub,
     scratch: []u8,
     failed: bool = false,
+    bytes: u64 = 0,
+    /// Usage already added to the gateway's counters (published live, so
+    /// the 5 s save during a turn sees a long stream's input tokens before
+    /// it ends, and a daemon kill mid-stream does not lose them).
+    pub_in: u64 = 0,
+    pub_out: u64 = 0,
 
     pub fn payload(o: *BodyOut, b: []const u8) void {
         if (o.failed or b.len == 0) return;
+        o.bytes +|= b.len;
         o.scan.payload(b);
+        o.publish();
         if (!o.scrub.feed(o.scratch, b, o)) o.failed = true;
+    }
+
+    /// Add usage seen since the last call to the gateway's counters.
+    pub fn publish(o: *BodyOut) void {
+        if (o.scan.input > o.pub_in) {
+            _ = o.g.usage.input_tokens.fetchAdd(o.scan.input - o.pub_in, .monotonic);
+            o.pub_in = o.scan.input;
+        }
+        if (o.scan.output > o.pub_out) {
+            _ = o.g.usage.output_tokens.fetchAdd(o.scan.output - o.pub_out, .monotonic);
+            o.pub_out = o.scan.output;
+        }
     }
 
     pub fn emit(o: *BodyOut, b: []const u8) bool {
@@ -1113,17 +1180,24 @@ pub const Gateway = struct {
         spinLock(&g.budget_lock);
         defer g.budget_lock.unlock();
         g.rollover();
-        return g.day_base + g.day_used + g.reserved < g.opts.max_tokens_per_day;
+        return budgetLeft(g.opts.max_tokens_per_day, g.day_base +| g.day_used +| g.reserved) != null;
     }
 
-    /// Reserve `est` tokens; false = over the day's budget.
-    fn reserve(g: *Gateway, a: *Acct, est: u64) bool {
+    /// Reserve `in_est + out_est` tokens, capped at what is left of the
+    /// day's budget (a request's worst case can pass the whole budget);
+    /// false = less than `budget_floor` left.
+    fn reserve(g: *Gateway, a: *Acct, in_est: u64, out_est: u64) bool {
         spinLock(&g.budget_lock);
         defer g.budget_lock.unlock();
         g.rollover();
-        if (g.opts.max_tokens_per_day > 0 and g.day_base +| g.day_used +| g.reserved +| est > g.opts.max_tokens_per_day) return false;
+        var est = in_est +| out_est;
+        if (g.opts.max_tokens_per_day > 0) {
+            const left = budgetLeft(g.opts.max_tokens_per_day, g.day_base +| g.day_used +| g.reserved) orelse return false;
+            est = @min(est, left);
+        }
         g.reserved += est;
         a.est = est;
+        a.in_est = @min(in_est, est);
         a.reserved = true;
         return true;
     }
@@ -1140,7 +1214,7 @@ pub const Gateway = struct {
         const charge = if (!a.sent)
             0
         else if (!a.complete)
-            @max(measured, a.est)
+            cutOffCharge(a.*)
         else if (measured > 0)
             measured
         else if (a.status >= 200 and a.status < 300)
@@ -1407,8 +1481,8 @@ pub const Gateway = struct {
         defer {
             acct.input = scan.input;
             acct.output = scan.output;
-            _ = g.usage.input_tokens.fetchAdd(scan.input, .monotonic);
-            _ = g.usage.output_tokens.fetchAdd(scan.output, .monotonic);
+            acct.streamed = out.bytes;
+            out.publish();
         }
         if (rh.rh.framing == .none) {
             acct.complete = true;
@@ -1453,7 +1527,7 @@ pub const Gateway = struct {
     fn reserveFor(g: *Gateway, a: *Acct, body_bytes: u64, rs: *const UsageScan) bool {
         if (a.reserved) return true;
         const out_est = if (rs.max_seen) rs.max else g.opts.default_reserve;
-        return g.reserve(a, body_bytes / 4 +| out_est);
+        return g.reserve(a, body_bytes / 4, out_est);
     }
 
     /// Forward the request body (`pre`: bytes read with the head first):

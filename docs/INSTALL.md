@@ -261,9 +261,17 @@ used as the upstream when the `[agents.gateway]` key is empty. Usage
 per instance in its `agent.json` and shown by `pelican status <inst>`. With
 `max_tokens_per_day` each request reserves an estimate before it goes
 upstream (its body size / 4 plus its `max_tokens` / `max_output_tokens`, else
-4096) and is refused with 429 (`x-should-retry: false`) when that would pass
-the day's budget; it is then charged what the response reports, or the
-reservation when it was cut off or reported no usage. The day is UTC and is
+4096), capped at what is left of the day's budget, so one large request
+(claude asks for tens of thousands of output tokens) never needs the whole
+budget free. It is refused with 429 (`x-should-retry: false`) only when less
+than 1024 tokens (or a tenth of the budget, if smaller) are left. It is then
+charged what the response reports, or the reservation when a complete 2xx
+reported no usage. A request cut off mid-response (turn killed, revoked)
+is charged the usage the upstream reported (input from the stream's
+start, output at least the bytes relayed / 4), else its input estimate
+plus the bytes relayed / 4, never more than the reservation. Usage is
+saved to `agent.json` every 5 s during a turn, including a long stream's
+input tokens before it ends, so a daemon killed mid-turn keeps it. The day is UTC and is
 checked per request. Revoking a token (hibernate, destroy, a storage stop)
 closes the gateway's listener and cuts its open requests at once. With
 `network = "host"` (and on `limits_only`) the gateway port is on the host's

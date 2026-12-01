@@ -543,21 +543,29 @@ test "gateway: the budget is reserved per request (max_tokens), settled on usage
             return out[0..readUntil(fd, out, 0, "\r\n0\r\n\r\n", 3000)];
         }
     }.f;
-    // max_tokens over what is left: refused before anything goes upstream.
+    const wait = struct {
+        fn f(gg: *gw.Gateway, min_used: u64) !void {
+            var w: u32 = 0;
+            while (gg.dayUsed() < min_used or gg.reserved != 0) : (w += 10) {
+                if (w > 3000) return error.TestTimeout;
+                const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+                _ = linux.nanosleep(&ts, null);
+            }
+        }
+    }.f;
+    // max_tokens over the whole budget (jf2-chaos2): the reservation is
+    // capped at what is left, served, settled at the measured 150.
     var r = try send(gl.port, &token, "{\"max_tokens\": 5000}", &buf);
-    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 429 "));
-    try testing.expectEqual(@as(u32, 0), mock.requests.load(.acquire));
+    try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
+    try wait(g, 150);
+    try testing.expectEqual(@as(u64, 150), g.dayUsed());
     // Within budget: served, settled at the measured 150, not the 900 reserved.
     r = try send(gl.port, &token, "{\"max_tokens\": 900}", &buf);
     try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 200 "));
-    var waited: u32 = 0;
-    while (g.dayUsed() < 150) : (waited += 10) {
-        if (waited > 3000) return error.TestTimeout;
-        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-        _ = linux.nanosleep(&ts, null);
-    }
-    try testing.expectEqual(@as(u64, 150), g.dayUsed());
-    // Client gone before any usage: the reservation (body/4 + 700) is charged.
+    try wait(g, 300);
+    try testing.expectEqual(@as(u64, 300), g.dayUsed());
+    // Client gone mid-response: charged its reported usage / what was
+    // streamed, never the 700 worst case.
     mock.auto_go.store(false, .release);
     {
         const fd = try connectLoop(gl.port);
@@ -569,15 +577,25 @@ test "gateway: the budget is reserved per request (max_tokens), settled on usage
         proxy.closeFd(fd);
     }
     mock.go_on.store(true, .release);
-    waited = 0;
-    while (g.dayUsed() < 150 + 700) : (waited += 10) {
-        if (waited > 3000) return error.TestTimeout;
-        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
-        _ = linux.nanosleep(&ts, null);
+    try wait(g, 301);
+    const cut = g.dayUsed() - 300;
+    try testing.expect(cut > 0 and cut < 700);
+    mock.auto_go.store(true, .release);
+    // Served while at least the floor is left, then refused (429) with
+    // nothing more sent upstream.
+    var refused = false;
+    var i: u32 = 0;
+    while (i < 12 and !refused) : (i += 1) {
+        r = try send(gl.port, &token, "{\"max_tokens\": 200}", &buf);
+        refused = std.mem.startsWith(u8, r, "HTTP/1.1 429 ");
+        if (!refused) try wait(g, 0);
     }
-    // 850 + 10 (default) + 0 > 1000? no: 860 fits; 850 + 200 does not.
-    r = try send(gl.port, &token, "{\"max_tokens\": 200}", &buf);
+    try testing.expect(refused);
+    try testing.expect(1000 -| g.dayUsed() < 100); // less than the floor (a tenth) left
+    const sent = mock.requests.load(.acquire);
+    r = try send(gl.port, &token, "{\"max_tokens\": 1}", &buf);
     try testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 429 "));
+    try testing.expectEqual(sent, mock.requests.load(.acquire));
 }
 
 test "gateway: revoke cuts a streaming response at once" {
