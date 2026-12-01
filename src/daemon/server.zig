@@ -1870,11 +1870,13 @@ pub const Server = struct {
                 if (std.mem.eql(u8, s, "create")) break :blk .create;
                 if (std.mem.eql(u8, s, "list")) break :blk .list;
                 if (std.mem.eql(u8, s, "rm")) break :blk .rm;
-                return self.sendError(c, req.id, protocol.code.bad_params, "params.op must be create, list or rm");
+                if (std.mem.eql(u8, s, "export")) break :blk .@"export";
+                if (std.mem.eql(u8, s, "import")) break :blk .import;
+                return self.sendError(c, req.id, protocol.code.bad_params, "params.op must be create, list, rm, export or import");
             },
         };
         const ck = protocol.getStr(p, "checkpoint");
-        if ((op == .restore or op == .rm) and ck == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.checkpoint (checkpoint name) is required");
+        if ((op == .restore or op == .rm or op == .@"export" or op == .import) and ck == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.checkpoint (checkpoint name) is required");
         const new_name = protocol.getStr(p, "new");
         if (op == .fork and new_name == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.new (the new instance's name) is required");
         // Restore stops the instance: its queued turns are dropped.

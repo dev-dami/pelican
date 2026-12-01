@@ -1859,6 +1859,13 @@ pub fn loadCa(gpa: std.mem.Allocator, io: std.Io) !void {
     ca_loaded = true;
 }
 
+/// p6-store: the system CA bundle (loaded on first use) for another
+/// daemon-side TLS client: the S3 storage backend.
+pub fn caOptions(gpa: std.mem.Allocator, io: std.Io) !@FieldType(tls.Client.Options, "ca") {
+    try loadCa(gpa, io);
+    return .{ .bundle = .{ .gpa = ca_gpa.?, .io = io, .lock = &ca_lock, .bundle = &ca_bundle } };
+}
+
 /// Free the bundle (daemon exit).
 pub fn deinitCa() void {
     caLock();

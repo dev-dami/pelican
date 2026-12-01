@@ -250,13 +250,19 @@ pub fn problem(a: std.mem.Allocator, c: *const config.Config) error{OutOfMemory}
     for (c.secrets, 0..) |s, i| {
         if (!gateway.validName(s.name)) return try mk(a, "secrets", s.name, "kind", "a secret name is [a-z][a-z0-9-]{{0,31}}", .{});
         for (c.secrets[0..i]) |o| if (std.mem.eql(u8, o.name, s.name)) return try mk(a, "secrets", s.name, "kind", "is defined twice", .{});
-        const kinds = [_][]const u8{ "api-key", "git-token", "header" };
+        const kinds = [_][]const u8{ "api-key", "git-token", "header", "aws-keys" };
         const known = for (kinds) |k| {
             if (std.mem.eql(u8, k, s.kind)) break true;
         } else false;
-        if (!known) return try mk(a, "secrets", s.name, "kind", "kind must be \"api-key\", \"git-token\" or \"header\", got '{s}' (a secret is never placed inside an instance)", .{s.kind});
+        if (!known) return try mk(a, "secrets", s.name, "kind", "kind must be \"api-key\", \"git-token\", \"header\" or \"aws-keys\", got '{s}' (a secret is never placed inside an instance)", .{s.kind});
         if ((s.file.len > 0) == (s.from_env.len > 0)) return try mk(a, "secrets", s.name, "file", "needs exactly one of file (0600, owned by the daemon user) or from_env (a variable of the daemon's environment)", .{});
         if (s.file.len > 0 and s.file[0] != '/') return try mk(a, "secrets", s.name, "file", "file must be an absolute path, got '{s}'", .{s.file});
+        // p6-store: S3 keys for [storage.s3] credentials, used by the daemon
+        // only (never routed to an instance): no grant, hosts or scheme.
+        if (std.mem.eql(u8, s.kind, "aws-keys")) {
+            if (s.hosts.len > 0 or s.grant.len > 0) return try mk(a, "secrets", s.name, "kind", "kind = \"aws-keys\" is for [storage.s3] credentials only (the daemon uses it, no instance does): no hosts or grant", .{});
+            continue;
+        }
         if (s.grant.len == 0) return try mk(a, "secrets", s.name, "grant", "needs grant (who may use it: " ++ grant_help ++ ")", .{});
         if (grantProblem(c, s.grant)) |g| return try mk(a, "secrets", s.name, "grant", "grant entry '{s}' is not " ++ grant_help, .{g});
         const http = std.mem.eql(u8, s.scheme, "http");
