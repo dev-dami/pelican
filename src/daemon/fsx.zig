@@ -6,7 +6,8 @@ const linux = std.os.linux;
 const be = @import("backend.zig");
 const protocol = @import("../protocol/root.zig");
 
-pub const Error = error{ BadPath, PathEscapes, NotRegularFile, IsDir, NotFound, AccessDenied, TooLarge, NoSpace, IoFailed, OutOfMemory, Exists, ChownFailed };
+/// NoSpace = ENOSPC, DiskQuota = EDQUOT (kept apart: jf2-root2).
+pub const Error = error{ BadPath, PathEscapes, NotRegularFile, IsDir, NotFound, AccessDenied, TooLarge, NoSpace, DiskQuota, IoFailed, OutOfMemory, Exists, ChownFailed };
 
 // ---- raw fd helpers ----
 
@@ -65,7 +66,8 @@ fn mapErrno(e: linux.E) Error {
         .ACCES, .PERM, .ROFS => error.AccessDenied,
         .ISDIR => error.IsDir,
         .NXIO, .NODEV, .TXTBSY => error.NotRegularFile,
-        .NOSPC, .DQUOT => error.NoSpace,
+        .NOSPC => error.NoSpace,
+        .DQUOT => error.DiskQuota,
         .FBIG => error.TooLarge,
         .NAMETOOLONG, .INVAL => error.BadPath,
         .NOMEM => error.OutOfMemory,
@@ -279,13 +281,13 @@ fn checkRel(rel: []const u8) Error![]const u8 {
     return be.safeRelPath(rel) orelse error.BadPath;
 }
 
-fn failFor(comptime T: type, a: std.mem.Allocator, what: []const u8, rel: []const u8, e: Error) be.Outcome(T) {
+pub fn failFor(comptime T: type, a: std.mem.Allocator, what: []const u8, rel: []const u8, e: Error) be.Outcome(T) {
     const c: []const u8 = switch (e) {
         error.PathEscapes, error.AccessDenied => protocol.code.permission_denied,
         error.NotFound => protocol.code.not_found,
         error.BadPath, error.NotRegularFile, error.IsDir => protocol.code.bad_params,
         error.TooLarge => protocol.code.too_large,
-        error.NoSpace => protocol.code.limit_reached,
+        error.NoSpace, error.DiskQuota => protocol.code.limit_reached,
         else => protocol.code.internal,
     };
     const why: []const u8 = switch (e) {
@@ -296,6 +298,7 @@ fn failFor(comptime T: type, a: std.mem.Allocator, what: []const u8, rel: []cons
         error.NotFound => "no such file",
         error.AccessDenied => "permission denied",
         error.NoSpace => "no space left",
+        error.DiskQuota => "disk quota exceeded",
         error.TooLarge => "file too large",
         error.ChownFailed => "cannot give it to the instance's owner (chown failed); nothing was written",
         else => @errorName(e),
@@ -351,6 +354,11 @@ fn handTo(fd: i32, own: Owner, mode: u32) Error!void {
 pub fn writeIn(a: std.mem.Allocator, ws: i32, rel: []const u8, data: []const u8, append: bool, owner: ?Owner) be.Outcome(u64) {
     writeInner(ws, rel, data, append, owner) catch |e| return failFor(u64, a, "write", rel, e);
     return .{ .ok = data.len };
+}
+
+/// `writeIn` with the error itself (the daemon words ENOSPC / EDQUOT).
+pub fn writeInRaw(ws: i32, rel: []const u8, data: []const u8, append: bool, owner: ?Owner) Error!void {
+    return writeInner(ws, rel, data, append, owner);
 }
 
 /// Why `truncateHomeAs` refused (exit code of its helper; 0 = emptied).

@@ -109,7 +109,30 @@ pub const Inst = struct {
     hard_prev: u64 = 0,
     hard_grew_ms: i64 = 0,
     at_wall: bool = false,
+    /// Hard mode: the limits the kernel quota holds for this project, as
+    /// last applied (null = not known yet). A reload whose quota update
+    /// failed leaves it at the old value, and the verdict keeps following
+    /// what the kernel enforces (jf2-root2).
+    kernel: ?Limits = null,
 };
+
+/// The limits `i` is judged by: for a project (hard), what its kernel
+/// quota holds; otherwise the configured ones.
+pub fn effective(i: *const Inst, l: Limits) Limits {
+    return if (i.projid != 0) (i.kernel orelse l) else l;
+}
+
+/// A kernel limit was applied to `i`'s project. XFS's `at_wall` (and the
+/// growth time behind it) was seen against the old cap and says nothing
+/// about a new one: it starts over from the next kernel read.
+pub fn rebaseLimit(i: *Inst, new: Limits) void {
+    const same = if (i.kernel) |old| old.bytes == new.bytes else false;
+    if (!same) {
+        i.at_wall = false;
+        i.hard_grew_ms = 0;
+    }
+    i.kernel = new;
+}
 
 /// Bytes the cgroup has written (recursive): io.stat wbytes summed over
 /// devices plus memory.stat file_dirty (page-cache writes not written back
@@ -798,6 +821,7 @@ pub const Storage = struct {
         }
         quota.setLimit(data_fd, id, l.bytes, l.inodes) catch return false;
         i.projid = id;
+        rebaseLimit(i, l);
         i.untagged_bytes = left.bytes;
         i.untagged_inodes = left.inodes;
         i.untagged_links = left.links;
@@ -896,6 +920,38 @@ test "judge: soft bytes/inodes over and recover; hard at cap; 0 = unlimited" {
     var idle: Inst = .{ .projid = 7, .hard_prev = 62 * M, .hard_grew_ms = 1000 };
     _ = noteHardRead(&idle, 62 * M, 64 * M, true, 1000 + wall_window_ms + 1);
     try testing.expect(!idle.at_wall); // sat there long: not the kernel's doing
+}
+
+test "jf2-root2: a re-judge after a raise rebases XFS at_wall on the new cap; a failed quota update keeps the old kernel limit" {
+    const M: u64 = 1 << 20;
+    // Stopped by XFS just under 64 MiB.
+    var y: Inst = .{ .projid = 7, .scanned_ms = 1 };
+    rebaseLimit(&y, .{ .bytes = 64 * M, .inodes = 0 });
+    _ = noteHardRead(&y, 62 * M, 64 * M, true, 1000);
+    _ = noteHardRead(&y, 62 * M, 64 * M, true, 2000);
+    try testing.expect(y.at_wall);
+    y.used = 62 * M;
+    try testing.expectEqual(Change.exceeded, judge(&y, effective(&y, .{ .bytes = 64 * M, .inodes = 0 })));
+    // Reload to 512 MiB applied: the wall was the old cap's; cleared at once.
+    const big: Limits = .{ .bytes = 512 * M, .inodes = 0 };
+    rebaseLimit(&y, big);
+    try testing.expect(!y.at_wall);
+    try testing.expectEqual(Change.recovered, judge(&y, effective(&y, big)));
+    // A stall right after the raise is not a wall (growth time restarted).
+    _ = noteHardRead(&y, 62 * M, 512 * M, true, 3000);
+    try testing.expect(!y.at_wall);
+    // Same cap again (no change): an at_wall seen against it stays.
+    var z: Inst = .{ .projid = 8, .kernel = .{ .bytes = 64 * M, .inodes = 0 }, .at_wall = true, .used = 62 * M };
+    rebaseLimit(&z, .{ .bytes = 64 * M, .inodes = 10 });
+    try testing.expect(z.at_wall);
+    // The quota update failed for this project: it is judged by the old
+    // kernel limit (64 MiB), not the 512 MiB the config now names.
+    var f: Inst = .{ .projid = 9, .kernel = .{ .bytes = 64 * M, .inodes = 0 }, .used = 70 * M };
+    try testing.expectEqual(@as(u64, 64 * M), effective(&f, big).bytes);
+    try testing.expectEqual(Change.exceeded, judge(&f, effective(&f, big)));
+    // Soft instances follow the config.
+    const s: Inst = .{ .kernel = .{ .bytes = 1, .inodes = 1 } };
+    try testing.expectEqual(@as(u64, 512 * M), effective(&s, big).bytes);
 }
 
 test "scan failures fail closed: too deep at once, others after N" {

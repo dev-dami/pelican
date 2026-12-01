@@ -720,30 +720,54 @@ fn diskFullMsg(m: *Modules, a: std.mem.Allocator, name: []const u8, what: []cons
 /// disk (jf2-root2: the turn said "no space left on device" with 432M
 /// free). The project's live usage against its limit tells them apart.
 pub fn diskFullWhy(m: *Modules, a: std.mem.Allocator, name: []const u8, e: anyerror) []const u8 {
-    const limit = m.cfg.instance.storage_max;
-    var used: ?u64 = null;
+    // Live kernel usage of the instance's project against the limits its
+    // quota holds (what the kernel enforces), bytes and inodes.
+    var live: ?Live = null;
     if (m.stor.get(name)) |i| if (i.projid != 0) {
-        if (store.quota.usage(m.data_fd, i.projid)) |u| used = u.bytes +| i.untagged_bytes else |_| {}
+        const kl = storage.effective(i, m.storageLimitsPub());
+        if (store.quota.usage(m.data_fd, i.projid)) |u| {
+            live = .{ .bytes = u.bytes, .inodes = u.inodes, .limit = kl };
+        } else |_| {}
     };
-    const at_limit = if (used) |u| limit != 0 and u +| storage.hardSlack(limit) >= limit else false;
-    if (quotaVerdict(e, used != null, at_limit))
-        return std.fmt.allocPrint(a, "instance storage limit reached ({f} of storage_max {f}); free space in the instance (`pelican status {s}` lists the ways) or raise instance.storage_max and run `pelican config reload`", .{ storage.Human{ .b = used orelse limit }, storage.Human{ .b = limit }, name }) catch "instance storage limit reached (storage_max)";
-    return std.fmt.allocPrint(a, "no space left on device (data dir {s}); free space there and retry", .{m.st.abs_dir}) catch "no space left on device";
+    return switch (fullKind(e, live)) {
+        .bytes => std.fmt.allocPrint(a, "instance storage limit reached ({f} of storage_max {f}); free space in the instance (`pelican status {s}` lists the ways) or raise instance.storage_max and run `pelican config reload`", .{ storage.Human{ .b = live.?.bytes }, storage.Human{ .b = live.?.limit.bytes }, name }) catch "instance storage limit reached (storage_max)",
+        .inodes => std.fmt.allocPrint(a, "instance file count limit reached ({d} of inodes_max {d} files and dirs; space is not the problem); delete files in the instance (`pelican status {s}` lists the ways) or raise instance.inodes_max and run `pelican config reload`", .{ live.?.inodes, live.?.limit.inodes, name }) catch "instance file count limit reached (inodes_max)",
+        .host_quota => std.fmt.allocPrint(a, "disk quota exceeded on the data dir {s}: a host quota, not instance '{s}''s own storage limit; free space or raise that quota", .{ m.st.abs_dir, name }) catch "disk quota exceeded (host quota)",
+        .disk => std.fmt.allocPrint(a, "no space left on device (data dir {s}); free space there and retry", .{m.st.abs_dir}) catch "no space left on device",
+    };
 }
 
-/// EDQUOT is always the instance's limit; ENOSPC only when its project is
-/// at its limit (else the filesystem is full).
-pub fn quotaVerdict(e: anyerror, has_project: bool, at_limit: bool) bool {
-    if (e == error.DiskQuota) return true;
-    return e == error.NoSpaceLeft and has_project and at_limit;
+/// A project's live kernel usage and the limits its quota holds.
+pub const Live = struct { bytes: u64, inodes: u64, limit: storage.Limits };
+
+pub const FullKind = enum { bytes, inodes, host_quota, disk };
+
+/// ENOSPC / EDQUOT: the instance's limit only when its live kernel usage
+/// is at an applied limit (bytes within XFS's slack of the cap, or inodes
+/// at the cap); otherwise EDQUOT is some other quota and ENOSPC a full
+/// filesystem. Never inferred from the error code alone.
+pub fn fullKind(e: anyerror, live: ?Live) FullKind {
+    if (live) |l| {
+        if (l.limit.bytes != 0 and l.bytes +| storage.hardSlack(l.limit.bytes) >= l.limit.bytes) return .bytes;
+        if (l.limit.inodes != 0 and l.inodes >= l.limit.inodes) return .inodes;
+    }
+    return if (e == error.DiskQuota) .host_quota else .disk;
 }
 
-test "jf2-root2: EDQUOT and ENOSPC at the project limit are the instance's limit, not a full disk" {
-    try std.testing.expect(quotaVerdict(error.DiskQuota, false, false));
-    try std.testing.expect(quotaVerdict(error.NoSpaceLeft, true, true));
-    try std.testing.expect(!quotaVerdict(error.NoSpaceLeft, true, false));
-    try std.testing.expect(!quotaVerdict(error.NoSpaceLeft, false, false));
-    try std.testing.expect(!quotaVerdict(error.AccessDenied, true, true));
+test "jf2-root2: ENOSPC / EDQUOT name the instance limit only from live usage vs applied limits, inodes apart" {
+    const M: u64 = 1 << 20;
+    const lim: storage.Limits = .{ .bytes = 64 * M, .inodes = 100 };
+    try std.testing.expectEqual(FullKind.bytes, fullKind(error.NoSpaceLeft, .{ .bytes = 64 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.bytes, fullKind(error.DiskQuota, .{ .bytes = 63 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.inodes, fullKind(error.DiskQuota, .{ .bytes = 1 * M, .inodes = 100, .limit = lim }));
+    try std.testing.expectEqual(FullKind.inodes, fullKind(error.NoSpaceLeft, .{ .bytes = 1 * M, .inodes = 100, .limit = lim }));
+    // EDQUOT far from both limits (or no project): someone else's quota.
+    try std.testing.expectEqual(FullKind.host_quota, fullKind(error.DiskQuota, .{ .bytes = 1 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.host_quota, fullKind(error.DiskQuota, null));
+    try std.testing.expectEqual(FullKind.disk, fullKind(error.NoSpaceLeft, .{ .bytes = 1 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.disk, fullKind(error.NoSpaceLeft, null));
+    // Unlimited inodes never match.
+    try std.testing.expectEqual(FullKind.disk, fullKind(error.NoSpaceLeft, .{ .bytes = 1 * M, .inodes = 1 << 30, .limit = .{ .bytes = 64 * M, .inodes = 0 } }));
 }
 
 // ---- agent home -------------------------------------------------------------

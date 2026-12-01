@@ -2837,11 +2837,15 @@ pub const Modules = struct {
         if (opts.home) return self.emptyHomeFile(a, name, path);
         const ws = fsx.openWorkspace(self.data_fd, name, true) catch |e| return be.fromError(u64, a, "instance", "write", e);
         defer fsx.closeFd(ws);
-        var r = fsx.writeIn(a, ws, path, data, opts.append, self.writeOwner(name));
-        // Under a project quota at its limit the kernel says ENOSPC/EDQUOT:
-        // that is the instance's limit, not a full disk (jf2-root2).
-        if (r == .fail and std.mem.eql(u8, r.fail.code, protocol.code.limit_reached))
-            r.fail.message = std.fmt.allocPrint(a, "write {s}: {s}", .{ path, turn_mod.diskFullWhy(self, a, name, error.NoSpaceLeft) }) catch r.fail.message;
+        var r: be.Outcome(u64) = .{ .ok = data.len };
+        fsx.writeInRaw(ws, path, data, opts.append, self.writeOwner(name)) catch |e| {
+            r = switch (e) {
+                // ENOSPC / EDQUOT: the instance's limit (bytes or inodes)
+                // only when its live kernel usage says so (jf2-root2).
+                error.NoSpace, error.DiskQuota => be.fail(u64, protocol.code.limit_reached, std.fmt.allocPrint(a, "write {s}: {s}", .{ path, turn_mod.diskFullWhy(self, a, name, if (e == error.DiskQuota) error.DiskQuota else error.NoSpaceLeft) }) catch "write: no space"),
+                else => fsx.failFor(u64, a, "write", path, e),
+            };
+        };
         // Rescanned on a later tick (never inline); until then the bytes
         // count against it, so back-to-back writes cannot slip past.
         if (self.stor.entry(name)) |i| {
@@ -3751,6 +3755,10 @@ pub const Modules = struct {
         return self.cfg.instance.storage_max;
     }
 
+    pub fn storageLimitsPub(self: *Modules) storage.Limits {
+        return self.storageLimits();
+    }
+
     fn storageLimits(self: *Modules) storage.Limits {
         return .{ .bytes = self.cfg.instance.storage_max, .inodes = self.cfg.instance.inodes_max };
     }
@@ -3813,9 +3821,11 @@ pub const Modules = struct {
             self.storageVerdict(id, storage.scanFailed(i, e, self.stor.fail_closed_after));
             return;
         };
-        const again = storage.noteHardRead(i, u.bytes +| i.untagged_bytes, self.storageLimit(), self.stor.xfs, loop_mod.wallMs());
+        // Judged by what the kernel enforces (a failed reload keeps the old).
+        const l = storage.effective(i, self.storageLimits());
+        const again = storage.noteHardRead(i, u.bytes +| i.untagged_bytes, l.bytes, self.stor.xfs, loop_mod.wallMs());
         // Plus what the migration could not move into the project.
-        const ch = self.stor.record(id, u.bytes +| i.untagged_bytes, u.inodes +| i.untagged_inodes, self.storageLimits(), loop_mod.wallMs()) catch return;
+        const ch = self.stor.record(id, u.bytes +| i.untagged_bytes, u.inodes +| i.untagged_inodes, l, loop_mod.wallMs()) catch return;
         if (again) i.dirty = true; // read again next tick (XFS wall check)
         self.storageVerdict(id, ch);
     }
@@ -4178,10 +4188,13 @@ pub const Modules = struct {
         while (it.next()) |e| {
             e.value_ptr.dirty = true;
             if (e.value_ptr.projid != 0) {
-                store.quota.setLimit(self.data_fd, e.value_ptr.projid, l.bytes, l.inodes) catch |er| {
+                if (store.quota.setLimit(self.data_fd, e.value_ptr.projid, l.bytes, l.inodes)) |_| {
+                    storage.rebaseLimit(e.value_ptr, l);
+                } else |er| {
+                    // The old kernel limit stays in force and in the verdict.
                     self.say("storage: {s}: project quota limit not applied: {s}", .{ e.key_ptr.*, @errorName(er) });
                     failed.print(a, "{s}{s} ({s})", .{ if (failed.items.len > 0) ", " else "", e.key_ptr.*, @errorName(er) }) catch {};
-                };
+                }
             } else if (self.groupFor(e.key_ptr.*)) |g| setFsizeAll(g.fd, l.bytes);
         }
         // The verdict follows the new limits at once from the last
@@ -4200,7 +4213,7 @@ pub const Modules = struct {
         while (it.next()) |e| {
             const i = e.value_ptr;
             if (!storage.rejudgeable(i)) continue;
-            self.storageVerdict(e.key_ptr.*, storage.judge(i, l));
+            self.storageVerdict(e.key_ptr.*, storage.judge(i, storage.effective(i, l)));
         }
         self.storageSettle(a);
     }
