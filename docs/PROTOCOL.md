@@ -34,7 +34,7 @@ order; match them by `id`. Reusing an `id` still in flight on the connection
 | Limit | Value | When exceeded |
 | --- | --- | --- |
 | Unfinished request line or raw body | 30 s from its first byte | `timeout` error, connection closed |
-| Bytes buffered across all connections (unparsed input + unsent output) | 64 MiB | input side: `busy`, connection closed; output side: slow client dropped |
+| Bytes buffered across all connections (unparsed input + unsent output) | 64 MiB | input side: `busy`, connection closed; output side: slow client dropped, except one running a turn (its droppable events are dropped/coalesced, other output skipped) |
 | Unsent output per connection (checked after encoding each message) | 8 MiB | client dropped |
 | Open `await`s per connection / in total | 64 / 4096 | `limit_reached` / `busy` |
 | Running `exec`s per connection | 16 | `limit_reached` |
