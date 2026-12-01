@@ -1,8 +1,8 @@
 # Pelican Core
 
-> Codename: **Project Sail**. Pre-alpha: working daemon and CLI, not yet tagged for release.
+> Codename: **Project Sail**. Alpha: tagged pre-releases, `v0.3.0-alpha.1` is the latest.
 
-**Pelican Core is a minimal, extensible execution runtime for AI coding agents, written in Zig.** It turns ordinary Linux servers into elastic pools of persistent, isolated coding environments, with event-driven scheduling, dynamic resource allocation and automatic hibernation. You define how your instances behave. Pelican Core decides when and where they run.
+**Pelican Core is a programmable, elastic execution runtime optimized for AI agents, written in Zig.** It turns ordinary Linux servers into elastic pools of persistent, isolated environments (an agent, a terminal, a dev server, any process you bring), with event-driven scheduling, dynamic resource allocation and automatic hibernation. You define how your instances behave. Pelican Core decides when and where they run.
 
 A server per agent is wasteful. Pelican Core takes the slice of a VPS that you give it and runs thousands of agent instances in it. Idle agents sleep and hold no RAM, so only the ones doing work use compute.
 
@@ -118,13 +118,13 @@ succeeded); `pelican await 'helper.agent.*'` stops after the first event.
 Without a key file in `[agents.creds]` turns are refused up front, and
 `pelican doctor` checks each key file the daemon will read.
 
-Getting a repo in: `exec` is refused on agent instances (no process runs
-between turns to enter). Write a tarball and let a turn unpack it, or let
-the agent clone it:
+An agent instance is an environment like any other: `exec`, named
+processes (`pelican proc`), terminals and dev servers run beside the agent
+and share its files. Getting a repo in:
 
 ```sh
 tar czf - -C ~/src/myrepo . | pelican write helper repo.tgz   # up to 16 MiB per write
-pelican turn helper "unpack repo.tgz here (tar xzf repo.tgz), then run the tests"
+pelican exec helper -- tar xzf repo.tgz                       # or let a turn unpack or clone it
 ```
 
 Each CLI's own features work per instance, written into its native config
@@ -181,7 +181,7 @@ scraper holding the `[metrics] token_file` bearer token; see
 
 ## Status
 
-Alpha, `v0.2.0-alpha.1`. One static binary (about 2 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
+Alpha, `v0.3.0-alpha.1`. One static binary (about 2.5 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
 
 Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`/`restore`/`fork`, `hibernate`/`resume`, `destroy`, `list`/`status`, `top`/`metrics`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
 

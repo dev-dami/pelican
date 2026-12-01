@@ -270,8 +270,27 @@ test "meminfo SwapFree parse" {
     try std.testing.expectEqual(@as(u64, 0), meminfoKb(t, "Nope:"));
 }
 
+/// Test helper: CAP_SYS_NICE (bit 23) in this process's effective set.
+fn hasSysNice() bool {
+    const dfd = fs.openAbsDir("/proc/self") catch return false;
+    defer fs.close(dfd);
+    const fd = fs.openFile(dfd, "status", .RDONLY, false) catch return false;
+    defer fs.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = linux.read(fd, &buf, buf.len);
+    if (linux.errno(n) != .SUCCESS) return false;
+    const s = buf[0..n];
+    const at = std.mem.indexOf(u8, s, "CapEff:\t") orelse return false;
+    const rest = s[at + "CapEff:\t".len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    const caps = std.fmt.parseInt(u64, rest[0..end], 16) catch return false;
+    return caps & (@as(u64, 1) << 23) != 0;
+}
+
 test "prefetch on self: own private mappings advised" {
-    // Own pid: process_madvise on the caller's own mm needs no CAP_SYS_NICE.
+    // Kernel 6.8 asks CAP_SYS_NICE even for the caller's own mm (the
+    // same-mm exemption is newer): as root every call succeeds; without
+    // the capability (the rootless leg of t_c2_cgroup) every call is EPERM.
     var r: Prefetch = .{};
     const pfd_r = linux.pidfd_open(linux.getpid(), 0);
     try std.testing.expect(linux.errno(pfd_r) == .SUCCESS);
@@ -279,8 +298,15 @@ test "prefetch on self: own private mappings advised" {
     advise(&r, linux.getpid(), @intCast(pfd_r), fs.nowMs() + 10_000);
     try std.testing.expectEqual(@as(u32, 1), r.procs);
     try std.testing.expect(r.calls >= 1);
-    try std.testing.expect(r.advised());
     try std.testing.expect(r.bytes > 0);
+    if (hasSysNice()) {
+        try std.testing.expect(r.advised());
+    } else if (r.first_err == .PERM) {
+        try std.testing.expectEqual(r.calls, r.errors);
+    } else {
+        // A newer kernel (same-mm exemption): advised without the capability.
+        try std.testing.expect(r.advised());
+    }
     // A deadline already past: stops inside the maps read, nothing more.
     var late: Prefetch = .{};
     advise(&late, linux.getpid(), @intCast(pfd_r), 0);

@@ -35,6 +35,8 @@ const egress = @import("../egress/root.zig");
 const agents_mod = @import("../agents/root.zig");
 const checkpoint_mod = @import("checkpoint.zig");
 const profiles = @import("profiles.zig");
+const lifecycle_mod = @import("lifecycle.zig");
+const sched_mod = @import("sched.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -228,6 +230,9 @@ pub const Modules = struct {
     groups: std.StringHashMapUnmanaged(cgroup.Group) = .empty,
     st: store.Store,
     gov: governor.Governor,
+    /// dx-sched: [scheduler] policy state (reserved table, external
+    /// proposals); gov.policy points into it.
+    sched: sched_mod.State = undefined,
     /// Storage quota state (storage.zig): mechanism, usage, verdicts.
     stor: storage.Storage = undefined,
     /// Park ladder state (park.zig): which instances park holds frozen.
@@ -250,6 +255,8 @@ pub const Modules = struct {
     /// dx-profiles: each instance's launch record (resolved profile), read
     /// once from its directory; null = no profile ([instance] values).
     prof: std.StringHashMapUnmanaged(?profiles.Resolved) = .empty,
+    /// dx-lifecycle: each instance's policy record and timers (lifecycle.zig).
+    lc: lifecycle_mod.State = .{},
     /// Instances whose launch record says network = "deny" ran without a
     /// net namespace (host refused it): seccomp's no-sockets fallback. Their
     /// host netns is expected on re-adopt.
@@ -552,7 +559,8 @@ pub const Modules = struct {
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
             try m.degrade(no_image_note ++ "; run `pelican image create agent` (agent instances) or `pelican image create minimal` (programs) before spawning");
         // 5. governor (stateful: OOM counters, cooldowns, queue aging).
-        m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), governor.policy.fair_share);
+        m.sched = sched_mod.State.init(gpa);
+        m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), m.sched.configure(&m.cfg) catch governor.policy.fair_share);
         // 6. actions + payload dir (one fresh open per child).
         const pdir = std.fs.path.join(pa, &.{ paths.run_dir, "payloads" }) catch return error.OutOfMemory;
         if (actions.PayloadDir.open(pdir)) |d| {
@@ -563,6 +571,7 @@ pub const Modules = struct {
             .err => |msg| {
                 m.say("config: {s}", .{msg});
                 m.gov.deinit();
+                m.sched.deinit();
                 if (m.payload_dir) |*d| d.close();
                 return error.InvalidConfig;
             },
@@ -596,12 +605,14 @@ pub const Modules = struct {
         self.groups.deinit(self.gpa);
         if (self.tree) |*t| t.deinit();
         self.gov.deinit();
+        self.sched.deinit();
         self.stor.deinit();
         self.st.close();
         self.specs.deinit(self.gpa);
         self.owners.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
+        self.lc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.adm.deinit(self.gpa);
@@ -1540,6 +1551,7 @@ pub const Modules = struct {
         self.owners.deinit(self.gpa);
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
+        self.lc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.stopAdoptedProxies();
@@ -1660,8 +1672,27 @@ pub const Modules = struct {
     }
 
     /// Has live processes we track: launched by us, or re-adopted.
-    fn running(self: *Modules, name: []const u8) bool {
+    pub fn running(self: *Modules, name: []const u8) bool {
         return self.procs.contains(name) or self.adopted.contains(name);
+    }
+
+    /// Its program runs (launched or re-adopted); the namespace anchor of
+    /// an instance without a program is not one.
+    pub fn programRunning(self: *Modules, name: []const u8) bool {
+        if (self.procs.get(name)) |p| return !p.anchor;
+        return self.adopted.contains(name) and self.hasProgram(name);
+    }
+
+    /// dx-lifecycle × dx-env: work that keeps an instance from being idle
+    /// besides its program: a turn, a named process (a dev server), or an
+    /// exec. The park ladder still freezes such an instance; idle
+    /// hibernation and idle eviction leave it alone.
+    pub fn envBusy(self: *Modules, name: []const u8) bool {
+        if (self.turns.map.contains(name)) return true;
+        if (proc_mod.liveCount(self, name) > 0) return true;
+        if (self.groupFor(name)) |g| return cgroup.leavesPopulated(g.fd, cgroup.exec_prefix);
+        if (self.procs.getPtr(name)) |p| if (p.anchor) return !self.anchorIdle(name, p);
+        return false;
     }
 
     pub fn groupFor(self: *Modules, name: []const u8) ?*cgroup.Group {
@@ -1791,6 +1822,15 @@ pub const Modules = struct {
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         var r = self.rowBase(a, meta);
         if (self.profileOf(r.name)) |pr| r.profile = a.dupe(u8, pr.profile) catch "";
+        if (lifecycle_mod.policyOf(self, r.name)) |pol| {
+            r.lifecycle = a.dupe(u8, pol.name) catch "";
+            r.lifecycle_mode = @tagName(pol.mode);
+            r.auto_resume = pol.autoResume(self.cfg.limits.auto_wake);
+            if (lifecycle_mod.next(self, r.name)) |nx| {
+                r.next_transition = nx.what;
+                r.next_transition_ms = nx.at_ms;
+            }
+        }
         const ck = checkpoint_mod.countFor(self, a, r.name);
         r.checkpoints = ck.n;
         r.checkpoint_bytes = ck.bytes;
@@ -2039,7 +2079,10 @@ pub const Modules = struct {
     /// whether `name` is already one, and how long the first slot victim
     /// has been idle. On error it fails closed.
     pub fn governorLoad(self: *Modules, a: std.mem.Allocator, name: []const u8) GovernorLoad {
-        const snap = self.snapshot(a, null) catch return .{ .floors = std.math.maxInt(u64), .floors_other = std.math.maxInt(u64), .active = std.math.maxInt(u32), .resident = false };
+        const fail: GovernorLoad = .{ .floors = std.math.maxInt(u64), .floors_other = std.math.maxInt(u64), .active = std.math.maxInt(u32), .resident = false };
+        const raw = self.snapshot(a, null) catch return fail;
+        // dx-sched: reserved floors count, so turns never borrow into them.
+        const snap = governor.applyFloors(a, &self.gov.policy, raw) catch return fail;
         var out: GovernorLoad = .{ .floors = 0, .active = 0, .resident = false };
         const pol = self.gov.policy;
         var victim: ?*const governor.Instance = null;
@@ -2083,7 +2126,9 @@ pub const Modules = struct {
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
                 .cpu_weight = meta.cpu_weight,
-                .priority = meta.priority,
+                .priority = if (rec) |r| profilePriority(&self.cfg, r.profile) orelse meta.priority else meta.priority,
+                .owner = self.owners.get(id),
+                .profile = if (rec) |r| r.profile else "",
                 .last_active_ms = meta.last_active_ms,
                 .live_since_ms = if (in_turn) (if (self.adm.live.get(id)) |lv| lv.started_ms else 0) else null,
             };
@@ -2114,6 +2159,8 @@ pub const Modules = struct {
             // liveView clears its own PSI).
             gi.park_grace = gi.state != .evicted and park_mod.inGrace(self, id, loop_mod.wallMs(), gi.psi.some_avg10);
             if (!in_turn and gi.state != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) park_mod.liveView(self, id, &gi);
+            // dx-lifecycle: the one writer of tier/park/idle_evict.
+            lifecycle_mod.annotate(self, &gi);
             try insts.append(a, gi);
         }
         var reqs: std.ArrayList(governor.Request) = .empty;
@@ -2438,7 +2485,7 @@ pub const Modules = struct {
         self.notify(name, "launch_failed", @errorName(e));
     }
 
-    fn pendingIndex(self: *Modules, name: []const u8) ?usize {
+    pub fn pendingIndex(self: *Modules, name: []const u8) ?usize {
         for (self.pending.items, 0..) |p, i| if (std.mem.eql(u8, p.name, name)) return i;
         return null;
     }
@@ -3107,6 +3154,9 @@ pub const Modules = struct {
         v.session_close = sessionCloseVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
+        v.turn_order = turnOrderVt;
+        v.turn_meta = turnMetaVt;
+        v.sched_queue = schedQueueVt;
         v.snapshot = snapshotVt;
         break :blk v;
     };
@@ -3274,6 +3324,9 @@ pub const Modules = struct {
     /// jf2-turn: a turn on an agent instance the daemon evicted (idle,
     /// memory pressure) resumes it first, as `pelican resume` would.
     pub fn resumeForTurn(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
+        // dx-lifecycle: manual (or auto_resume = false) waits for `resume`.
+        if (lifecycle_mod.policyOf(self, name)) |pol| if (pol.mode == .manual or pol.auto_resume == false)
+            return be.fail([]const u8, protocol.code.invalid_state, std.fmt.allocPrint(a, "lifecycle '{s}' ({s}) does not auto-resume; run `pelican resume {s}` first", .{ pol.name, @tagName(pol.mode), name }) catch "this lifecycle does not auto-resume; resume it first");
         return lifecycle(self, a, name, .@"resume");
     }
 
@@ -3293,6 +3346,29 @@ pub const Modules = struct {
 
     fn ownerOf(p: *anyopaque, name: []const u8) ?u32 {
         return me(p).owners.get(name);
+    }
+
+    // ---- scheduler (dx-sched, sched.zig) ----
+
+    fn turnOrderVt(p: *anyopaque) ?governor.policy.TurnOrder {
+        return me(p).gov.policy.turnOrder();
+    }
+
+    fn turnMetaVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) governor.policy.TurnMeta {
+        const self = me(p);
+        var t: governor.policy.TurnMeta = .{ .owner = self.owners.get(name) };
+        const meta = self.st.get(name) catch return t;
+        t.priority = meta.priority;
+        if (self.profileOf(name)) |r| {
+            t.setProfile(r.profile);
+            if (profilePriority(&self.cfg, r.profile)) |pr| t.priority = pr;
+        }
+        t.memory = admission.estimate(self, a, name);
+        return t;
+    }
+
+    fn schedQueueVt(p: *anyopaque, q: []const governor.external.QueuedTurn) void {
+        me(p).sched.setQueue(q);
     }
 
     fn drain(p: *anyopaque, a: std.mem.Allocator) []const be.Event {
@@ -3357,6 +3433,23 @@ pub const Modules = struct {
                 if (pinned +| res.memory_min > pool)
                     return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "profile '{s}' has hibernate = false: non-evictable instances would guarantee {f} + {f} > the pool {f}; destroy one, use an evictable profile, or raise host.memory", .{ pname, Size{ .b = pinned }, Size{ .b = res.memory_min }, Size{ .b = pool } }) catch "non-evictable floors exceed the pool");
             }
+        }
+        // dx-lifecycle: --lifecycle, else the profile's, else [instance].
+        const lname = lifecycle_mod.pick(&self.cfg, spec.lifecycle, res.lifecycle);
+        var lpol: ?lifecycle_mod.Policy = null;
+        if (lname.len > 0) {
+            var pol = lifecycle_mod.resolve(&self.cfg, lname) catch
+                return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "unknown lifecycle '{s}'; use ephemeral, persistent, reactive, resident, scheduled, manual or define [lifecycle.{s}] in the config", .{ lname, lname }) catch "unknown lifecycle");
+            if (pol.mode == .scheduled and spec.argv.len == 0)
+                return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "lifecycle '{s}' is scheduled: it needs a program to run on each tick (--argv / `-- cmd ...`)", .{lname}) catch "scheduled needs a program");
+            if (pol.mode == .resident and res.hibernate) {
+                const pool = self.floorPool();
+                const pinned = self.pinnedFloors(a);
+                if (pinned +| res.memory_min > pool)
+                    return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "lifecycle '{s}' is resident: non-evictable instances would guarantee {f} + {f} > the pool {f}; destroy one, pick another lifecycle, or raise host.memory", .{ lname, Size{ .b = pinned }, Size{ .b = res.memory_min }, Size{ .b = pool } }) catch "non-evictable floors exceed the pool");
+            }
+            pol.created_ms = loop_mod.wallMs();
+            lpol = pol;
         }
         if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0) orelse @import("harness.zig").checkAgent(self, a, ag.kind)) |why| return be.fail(R, protocol.code.bad_params, why);
         // Agent instance: kind, model, tools and the d5-mcp config (MCP
@@ -3435,7 +3528,7 @@ pub const Modules = struct {
         // atomic rename): a daemon killed before the spawn answers leaves
         // an instance the next start rolls back, never a half-made one
         // (jf2-chaos2).
-        var born: [3]store.Store.NewFile = undefined;
+        var born: [4]store.Store.NewFile = undefined;
         var nborn: usize = 0;
         born[nborn] = .{ .name = spawn_incomplete_file, .data = "" };
         nborn += 1;
@@ -3443,6 +3536,10 @@ pub const Modules = struct {
         // or re-adopt reads them back; a reload re-resolves them).
         if (pname.len > 0) {
             born[nborn] = .{ .name = profiles.record_file, .data = profiles.encode(a, res) catch return be.fail(R, protocol.code.internal, "out of memory") };
+            nborn += 1;
+        }
+        if (lpol) |pol| {
+            born[nborn] = .{ .name = lifecycle_mod.record_file, .data = lifecycle_mod.encode(a, pol) catch return be.fail(R, protocol.code.internal, "out of memory") };
             nborn += 1;
         }
         if (agent_meta) |am| {
@@ -4173,6 +4270,17 @@ pub const Modules = struct {
             .degraded = self.currentDegraded(a),
             .storage_used = self.stor.hostUsed(),
             .storage_limit = self.cfg.host.storage,
+            .scheduler = .{
+                .policy = @tagName(self.sched.kind),
+                .external = if (self.sched.kind == .external) self.sched.store.last.text() else "none",
+                .external_active = self.sched.store.active(),
+                .accepted = self.sched.store.accepted_total,
+                .refused = self.sched.store.refused_total,
+                .dropped = self.sched.store.dropped,
+                .clamped = self.sched.store.clamped,
+                .last_ms = self.sched.store.last_ms,
+                .reservations = @intCast(self.sched.reserved.entries.len),
+            },
         };
         if (self.pool_err.len > 0 and linux.geteuid() == 0 and self.rung == .full)
             st.launch_refused = pr(a, "uid range: {s}", .{self.pool_err}) catch self.pool_err
@@ -4230,6 +4338,8 @@ pub const Modules = struct {
         self.cfg_arena = fresh;
         self.cfg = cfg;
         self.gov.budget = self.budget();
+        // dx-sched: [scheduler] policy and reservations are live.
+        self.gov.policy = self.sched.configure(&self.cfg) catch self.gov.policy;
         const pnote = self.profilesReload(a);
         // Launch-time settings: each running instance keeps the values it
         // was launched with (Proc.launch_h); computeDrift compares them with
@@ -4913,7 +5023,7 @@ pub const Modules = struct {
 
     /// Pids of the instance (bounded): its cgroup's processes, else the
     /// tasks of its pid namespace.
-    fn instancePids(self: *Modules, a: std.mem.Allocator, name: []const u8) []const i32 {
+    pub fn instancePids(self: *Modules, a: std.mem.Allocator, name: []const u8) []const i32 {
         var out: std.ArrayList(i32) = .empty;
         const cap = 4096;
         if (self.groupFor(name)) |g| {
@@ -5181,11 +5291,15 @@ pub const Modules = struct {
         // snapshot, so eviction covers only the rest.
         park_mod.tick(self, a);
         const snap = self.snapshot(a, null) catch return;
+        // dx-sched: policy = "external" asks the proposer (bounded wait).
+        self.sched.exchange(a, &snap);
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});
             return;
         };
         _ = self.apply(a, plan, null);
+        // dx-lifecycle: timers, ends of runs, graceful stops.
+        lifecycle_mod.tick(self, a);
         const now = loop_mod.wallMs();
         if (now >= self.drift_next_ms) {
             self.drift_next_ms = now + 2000;
@@ -5459,6 +5573,14 @@ pub fn validName(s: []const u8) bool {
     if (s.len == 0 or s.len > instance.max_id_len) return false;
     for (s) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
     return true;
+}
+
+/// dx-sched: `priority` of the [profiles.<name>] an instance was launched
+/// with, read live from the current config; null = none set.
+fn profilePriority(cfg: *const config.Config, name: []const u8) ?i8 {
+    if (name.len == 0) return null;
+    for (cfg.profiles) |p| if (std.mem.eql(u8, p.name, name)) return p.priority;
+    return null;
 }
 
 fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?instance.Metadata {

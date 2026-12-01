@@ -495,4 +495,5 @@ test {
     _ = @import("session.zig");
     _ = @import("proc.zig");
     _ = @import("profiles.zig");
+    _ = @import("lifecycle.zig");
 }

@@ -84,6 +84,7 @@
 //! across instances by round-robin over instance names, bounded
 //! (max_queued_turns). The server times entries out (queue_timeout).
 const std = @import("std");
+const policy = @import("policy.zig");
 
 const MiB: u64 = 1 << 20;
 const GiB: u64 = 1 << 30;
@@ -684,7 +685,19 @@ pub const Gate = struct {
 pub fn Queue(comptime T: type) type {
     return struct {
         const Self = @This();
-        pub const Entry = struct { ticket: u64, inst: []const u8, arrived_ms: i64, payload: T };
+        pub const Entry = struct {
+            ticket: u64,
+            inst: []const u8,
+            arrived_ms: i64,
+            payload: T,
+            /// dx-sched: what a turn-order hook sees (priority, deadline,
+            /// expected memory, owner, profile).
+            meta: policy.TurnMeta = .{},
+
+            pub fn req(e: *const Entry, now_ms: i64) policy.TurnReq {
+                return .{ .inst = e.inst, .ticket = e.ticket, .arrived_ms = e.arrived_ms, .now_ms = now_ms, .priority = e.meta.priority, .deadline_ms = e.meta.deadline_ms, .memory = e.meta.memory, .owner = e.meta.owner, .profile = e.meta.profile() };
+            }
+        };
 
         items: std.ArrayList(Entry) = .empty,
         next_ticket: u64 = 1,
@@ -702,9 +715,14 @@ pub fn Queue(comptime T: type) type {
 
         /// Append; error.Full at `cap` entries.
         pub fn push(q: *Self, gpa: std.mem.Allocator, cap: u32, inst: []const u8, now_ms: i64, payload: T) error{ Full, OutOfMemory }!u64 {
+            return q.pushMeta(gpa, cap, inst, now_ms, payload, .{});
+        }
+
+        /// `push` with the turn's scheduling metadata (dx-sched).
+        pub fn pushMeta(q: *Self, gpa: std.mem.Allocator, cap: u32, inst: []const u8, now_ms: i64, payload: T, meta: policy.TurnMeta) error{ Full, OutOfMemory }!u64 {
             if (q.items.items.len >= cap) return error.Full;
             const t = q.next_ticket;
-            try q.items.append(gpa, .{ .ticket = t, .inst = inst, .arrived_ms = now_ms, .payload = payload });
+            try q.items.append(gpa, .{ .ticket = t, .inst = inst, .arrived_ms = now_ms, .payload = payload, .meta = meta });
             q.next_ticket += 1;
             return t;
         }
@@ -748,6 +766,14 @@ pub fn Queue(comptime T: type) type {
         /// fit (a memory check that depends on its kind), the caller tries
         /// the next, so one instance cannot block the others.
         pub fn heads(q: *const Self, arena: std.mem.Allocator, ctx: anytype, comptime busy: fn (@TypeOf(ctx), []const u8) bool, max: usize) error{OutOfMemory}![]usize {
+            return q.headsOrdered(arena, ctx, busy, max, null, 0);
+        }
+
+        /// `heads` in the order of a policy's turn hook (dx-sched,
+        /// Policy.turnBefore): heads it ranks first go first; ties (the
+        /// hook says false both ways) keep the round-robin order. null =
+        /// exactly `heads`. Still FIFO inside an instance.
+        pub fn headsOrdered(q: *const Self, arena: std.mem.Allocator, ctx: anytype, comptime busy: fn (@TypeOf(ctx), []const u8) bool, max: usize, order: ?policy.TurnOrder, now_ms: i64) error{OutOfMemory}![]usize {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(arena);
             var out: std.ArrayList(usize) = .empty;
@@ -759,7 +785,15 @@ pub fn Queue(comptime T: type) type {
             }
             const Ctx = struct {
                 q: *const Self,
+                order: ?policy.TurnOrder,
+                now: i64,
                 fn lt(c: @This(), a: usize, b: usize) bool {
+                    if (c.order) |o| {
+                        const ra = c.q.items.items[a].req(c.now);
+                        const rb = c.q.items.items[b].req(c.now);
+                        if (o.before(o.ctx, &ra, &rb)) return true;
+                        if (o.before(o.ctx, &rb, &ra)) return false;
+                    }
                     const an = c.q.items.items[a].inst;
                     const bn = c.q.items.items[b].inst;
                     const aa = c.q.after(an);
@@ -768,7 +802,7 @@ pub fn Queue(comptime T: type) type {
                     return std.mem.order(u8, an, bn) == .lt;
                 }
             };
-            std.mem.sort(usize, out.items, Ctx{ .q = q }, Ctx.lt);
+            std.mem.sort(usize, out.items, Ctx{ .q = q, .order = order, .now = now_ms }, Ctx.lt);
             return out.items[0..@min(max, out.items.len)];
         }
 
@@ -796,6 +830,12 @@ pub fn Queue(comptime T: type) type {
         /// dispatch them. An estimate: a busy instance's head and a head
         /// skipped for memory go later than this says. O(n log n).
         pub fn ranks(q: *const Self, arena: std.mem.Allocator) error{OutOfMemory}![]u32 {
+            return q.ranksOrdered(arena, null, 0);
+        }
+
+        /// `ranks` under a policy's turn hook (as `headsOrdered`): inside
+        /// one round, the hook's order first, then round-robin.
+        pub fn ranksOrdered(q: *const Self, arena: std.mem.Allocator, order: ?policy.TurnOrder, now_ms: i64) error{OutOfMemory}![]u32 {
             const n = q.items.items.len;
             const depth = try arena.alloc(u32, n);
             var seen: std.StringHashMapUnmanaged(u32) = .empty;
@@ -806,13 +846,21 @@ pub fn Queue(comptime T: type) type {
                 depth[i] = gop.value_ptr.*;
                 gop.value_ptr.* += 1;
             }
-            const order = try arena.alloc(usize, n);
-            for (order, 0..) |*o, i| o.* = i;
+            const order_ix = try arena.alloc(usize, n);
+            for (order_ix, 0..) |*o, i| o.* = i;
             const Ctx = struct {
                 q: *const Self,
                 depth: []const u32,
+                order: ?policy.TurnOrder,
+                now: i64,
                 fn lt(c: @This(), a: usize, b: usize) bool {
                     if (c.depth[a] != c.depth[b]) return c.depth[a] < c.depth[b];
+                    if (c.order) |o| {
+                        const ra = c.q.items.items[a].req(c.now);
+                        const rb = c.q.items.items[b].req(c.now);
+                        if (o.before(o.ctx, &ra, &rb)) return true;
+                        if (o.before(o.ctx, &rb, &ra)) return false;
+                    }
                     const an = c.q.items.items[a].inst;
                     const bn = c.q.items.items[b].inst;
                     const aa = c.q.after(an);
@@ -820,9 +868,9 @@ pub fn Queue(comptime T: type) type {
                     return std.mem.order(u8, an, bn) == .lt;
                 }
             };
-            std.mem.sort(usize, order, Ctx{ .q = q, .depth = depth }, Ctx.lt);
+            std.mem.sort(usize, order_ix, Ctx{ .q = q, .depth = depth, .order = order, .now = now_ms }, Ctx.lt);
             const out = try arena.alloc(u32, n);
-            for (order, 0..) |idx, r| out[idx] = @intCast(r + 1);
+            for (order_ix, 0..) |idx, r| out[idx] = @intCast(r + 1);
             return out;
         }
 
@@ -1462,4 +1510,30 @@ test "queue: heads lists every instance's head in round-robin order (no head-of-
     _ = q.take(2); // c (index shifted: big, big, c)
     const hs3 = try q.heads(arena.allocator(), {}, notBusy, 2);
     try testing.expectEqualSlices(usize, &.{0}, hs3);
+}
+
+test "queue: headsOrdered follows the policy's turn hook, ties stay round-robin (dx-sched)" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var q: Queue(u8) = .{};
+    defer q.deinit(gpa);
+    _ = try q.pushMeta(gpa, 10, "a", 0, 0, .{});
+    _ = try q.pushMeta(gpa, 10, "b", 1, 0, .{});
+    _ = try q.pushMeta(gpa, 10, "c", 2, 0, .{ .priority = 9 });
+    _ = try q.pushMeta(gpa, 10, "c", 3, 0, .{ .priority = 9 });
+    _ = try q.pushMeta(gpa, 10, "d", 4, 0, .{ .priority = 9 });
+    // No hook: exactly heads (a b c d).
+    const h0 = try q.headsOrdered(arena.allocator(), {}, notBusy, 16, null, 0);
+    try testing.expectEqualSlices(usize, try q.heads(arena.allocator(), {}, notBusy, 16), h0);
+    // priority: c and d (priority 9) first, round-robin between them; FIFO inside c.
+    const pr = policy.priority.turnOrder().?;
+    const h1 = try q.headsOrdered(arena.allocator(), {}, notBusy, 16, pr, 10);
+    try testing.expectEqualStrings("c", q.items.items[h1[0]].inst);
+    try testing.expectEqual(@as(u64, 3), q.items.items[h1[0]].ticket);
+    try testing.expectEqualStrings("d", q.items.items[h1[1]].inst);
+    try testing.expectEqualStrings("a", q.items.items[h1[2]].inst);
+    const r = try q.ranksOrdered(arena.allocator(), pr, 10);
+    // round 1: c d a b, round 2: c
+    try testing.expectEqualSlices(u32, &.{ 3, 4, 1, 5, 2 }, r);
 }

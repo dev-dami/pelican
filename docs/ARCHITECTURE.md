@@ -372,6 +372,41 @@ Apply order (daemon): **evict → limits → admits → parent.** `Plan.limits`
 lists `memory.max` decreases before increases, so applying it in order never
 exceeds the total, and admits land only after room was made.
 
+### Scheduler policies (card dx-sched, ADR 0002 §5, `[scheduler] policy`)
+
+`governor.Policy` (src/governor/policy.zig) decides two things and nothing
+else: **ordering** (which queued spawn/resume and which queued turn goes
+next, which resident is evicted first) and **weights** (how the elastic split
+shares discretionary memory, plus optional extra floors). The core clamps
+every output to its invariants: memory.high in [min, max], Σ floors and Σ high
+within the pool, pinned instances never victims, eviction only among what the
+core already marks evictable, every turn still passes the admission memory
+checks (`Gate.decide`). The turn queue takes the policy's `turnBefore` hook in
+`admit.Queue.headsOrdered`/`ranksOrdered`; ties keep the v0.2 round-robin.
+
+| policy | ordering | weights / floors |
+|---|---|---|
+| `fair-share` (default) | v0.2 byte for byte: spawns priority then FIFO, turns round-robin, idle LRU evicted first | cpu_weight × priority |
+| `priority` | highest profile `priority` first (turns age one step per 30 s); lowest priority evicted first | 4× per 64 priority steps |
+| `deadline` | turn/spawn `deadline_ms` earliest first; no deadline = due 5 min after queueing, and that also caps far deadlines (starvation guard) | fair-share |
+| `bin-packing` | largest request first (turns by expected reservation; the pump tries the next head when one does not fit); eviction frees the most inside a tier | fair-share |
+| `reserved` | reserved owners'/profiles' work first; their instances evicted last | `[scheduler.reserved.<name>]` memory split over the matching residents as extra floors (dropped whole if they would pass the floor pool), `cpu_weight` as least weight; turn admission counts the floors, so they are never lent to another owner's turn |
+| `external` | the last accepted proposal (`turn_order`, `admit_order`, `evict_order`) | proposal `weights` clamped to 1..10000 |
+
+`external` (src/governor/external.zig pure, src/daemon/sched.zig I/O): once
+per governor tick the daemon connects to `[scheduler.external] socket`, sends
+one JSON line `sched.snapshot` (budget, instances with owner/profile/state/
+tier/priority/memory, queued spawns, queued turns; no prompts, env or paths)
+and reads one line `sched.propose` within `timeout` (≤ 2 s, 256 KiB cap,
+≤ 4096 ids per list). Unknown ids are dropped, duplicates keep their first
+place, unranked ids follow in fair-share order, stale epochs, wrong types,
+oversized or late replies are refused whole and fair-share decides until the
+next accepted proposal. A proposal never sets limits, the budget, K or
+max_active. `status.scheduler` and the `pelican_scheduler_*` metrics show the
+policy and the last exchange. Known limits: the exchange blocks the daemon
+loop for at most `timeout` per tick; a reservation holds memory only while a
+matching instance is resident (an owner with nothing resident lends it).
+
 ### Park ladder (v0.4, `[governor]`)
 
 For instances with a live program (a dev server, an interactive session)
@@ -644,6 +679,17 @@ Benchmarks must report these separately: raw sandbox start vs full agent start, 
 When an agent is waiting on an external event and doesn't need its native processes kept, eviction is the default, because it packs the most agents onto a host. Full process hibernation comes later, since it is much harder than resuming a session.
 
 For Claude Code and Codex agents, eviction takes the form of per-turn exec: no process between turns, the CLI's own session resume on the next turn, and admission limited by CPU as well as RAM. Suspend is `cgroup.freeze` for short holds. The measurements and the reasoning are in [ADR 0001: agent density](adr/0001-agent-density.md).
+
+**Lifecycle policies (dx-lifecycle, ADR 0002 §3).** Hibernation stays the mechanism; a per-instance policy picks which rungs and timers apply. `src/daemon/lifecycle.zig` resolves `[lifecycle.<name>]` (or a built-in mode name) at spawn, records it in the instance directory (`lifecycle`), and is the only writer of `governor.Instance.tier/park/idle_evict/idle_timeout_ms` (one `annotate` call in the snapshot builder). The governor's idle step honours `idle_evict` and the per-instance timeout; the park ladder parks only persistent instances (and those without a policy). Everything a policy does on its own runs in `lifecycle.tick` after the plan each daemon tick: ephemeral destroy (run ended, idle, `max_lifetime`), reactive and graceful-persistent idle hibernation, scheduled wake (`@every` on a grid anchored at spawn, or 5-field UTC cron) and sleep when the run ends, and graceful stops (SIGTERM to the instance's processes, then hibernate or destroy after `grace`). Timers are absolute wall times derived from the record, so a restart re-arms them. Resident instances are `pinned` (never a victim, counted in the non-evictable floor check at spawn); manual instances are never hibernated by idle and never auto-resumed. Pressure evictions stay the governor's for every mode except resident.
+
+| mode | park | idle → | wakes on | run ends |
+| --- | --- | --- | --- | --- |
+| ephemeral | no | destroy | – | destroy (or hibernate with `keep_workspace`) |
+| persistent | yes | hibernate | `limits.auto_wake` / request `wake` (v0.2) | keep |
+| reactive | no | hibernate | turn, exec (`auto_resume`, default on) | keep |
+| resident | no | never | – | keep |
+| scheduled | no | – | each `schedule` tick | hibernate |
+| manual | no | never | explicit `resume` only | keep |
 
 ## 10. Repository layout (target)
 

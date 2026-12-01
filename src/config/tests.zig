@@ -1153,3 +1153,46 @@ test "d5-migrate: config set agents.claude on the [agents.claude] command form e
     const cfg = try c.parse(a, out);
     try t.expectEqualStrings("/new", cfg.agents.claude);
 }
+
+test "dx-sched: [scheduler] policies, [scheduler.external], [scheduler.reserved.<name>]" {
+    var f = Fx.init();
+    defer f.deinit();
+    try t.expectEqual(c.Policy.@"fair-share", (try f.ok("")).scheduler.policy);
+    inline for (.{ "priority", "deadline", "bin-packing", "reserved" }) |p| {
+        const cfg = try f.ok("[scheduler]\npolicy = \"" ++ p ++ "\"\n");
+        try t.expectEqualStrings(p, @tagName(cfg.scheduler.policy));
+    }
+    const ext = try f.ok("[scheduler]\npolicy = \"external\"\n[scheduler.external]\nsocket = \"/run/s.sock\"\ntimeout = \"500ms\"\n");
+    try t.expectEqualStrings("/run/s.sock", ext.scheduler.@"external.socket");
+    try t.expectEqual(@as(u64, 500), ext.scheduler.@"external.timeout_ms");
+    try f.bad("[scheduler]\npolicy = \"external\"\n", 2, "needs [scheduler.external] socket");
+    try f.bad("[scheduler.external]\nsocket = \"rel.sock\"\n", 2, "absolute unix socket path");
+    try f.bad("[scheduler.external]\ntimeout = \"5s\"\n", 2, "10ms..2s");
+    try f.bad("[scheduler]\npolicy = \"lottery\"\n", 2, "one of:");
+    const r = try f.ok(
+        \\[host]
+        \\memory = "4GiB"
+        \\[scheduler]
+        \\policy = "reserved"
+        \\[scheduler.reserved.team-a]
+        \\owner = 1001
+        \\memory = "1GiB"
+        \\cpu_weight = 400
+        \\[scheduler.reserved]
+        \\small = { memory = "512MiB" }
+        \\
+    );
+    try t.expectEqual(@as(usize, 2), r.scheduler_reserved.len);
+    try t.expectEqualStrings("team-a", r.scheduler_reserved[0].name);
+    try t.expectEqual(@as(?u32, 1001), r.scheduler_reserved[0].owner);
+    try t.expectEqual(@as(u64, 1 << 30), r.scheduler_reserved[0].memory);
+    try t.expectEqual(@as(u32, 400), r.scheduler_reserved[0].cpu_weight);
+    try t.expectEqual(@as(u64, 512 << 20), r.scheduler_reserved[1].memory);
+    // Round trip through writeToml.
+    var aw: std.Io.Writer.Allocating = .init(f.a());
+    try c.writeToml(&r, &aw.writer);
+    try t.expectEqual(@as(usize, 2), (try f.ok(aw.written())).scheduler_reserved.len);
+    try f.bad("[scheduler.reserved.x]\nmemroy = \"1GiB\"\n", 2, "unknown reservation key");
+    try f.bad("[scheduler.reserved.big]\nmemory = \"1TiB\"\n", 0, "reservations must fit the pool");
+    try f.bad("[scheduler.reserved.Bad]\nmemory = \"1MiB\"\n", 0, "a reservation name is");
+}

@@ -7,7 +7,7 @@ const exit = @import("../ctx.zig").exit;
 
 pub const help = @import("help.zig");
 
-pub const version = "0.2.0-alpha.1";
+pub const version = "0.3.0-alpha.1";
 
 /// Git commit the binary was built from, or "unknown". Filled from a
 /// `build_options` module re-exported by the root source file

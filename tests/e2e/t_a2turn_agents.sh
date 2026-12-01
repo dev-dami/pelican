@@ -263,6 +263,10 @@ check "the next turn after a timeout works" test $? -eq 0 || diag "$out"
 # --- the instance stops during a turn ------------------------------------------
 # hibernate: the turn is killed and reaped, answered "instance stopped";
 # the session saved before survives (resume + turn works).
+# always=1: the mock tells a turn's first request by its last message, not
+# the whole history; c2 resumes a session that already holds tool results,
+# which would otherwise cut the 6 s stream to 1 s and end the turn first.
+mockset "/__set?always=1"
 mockset "/__set?secs=6"
 sess_c2="$(meta_session c2)"
 P turn c2 "stopme-$$" >"$work/stop.out" 2>&1 &
@@ -273,6 +277,7 @@ wait $bg; rc=$?
 check "the running turn ends with 'instance stopped'" test $rc -ne 0 -a -n "$(grep 'instance stopped' "$work/stop.out")" || diag "rc=$rc $(cat "$work/stop.out")"
 check "no agent process left after hibernate killed the turn" test -z "$(agent_procs)" || diag "$(agent_procs)"
 mockset "/__set?secs=1"
+mockset "/__set?always=0"
 P resume c2 >/dev/null 2>&1
 out="$(P turn c2 "after-stop-$$" --json 2>&1)"
 check "after resume the next turn works and keeps the session" test $? -eq 0 -a -n "$sess_c2" -a "$(meta_session c2)" == "$sess_c2" || diag "$out"
@@ -291,10 +296,16 @@ sleep 0.5
 check "the respawned same-name instance has no session from the old turn" test -z "$(meta_session c3)" || diag "$(cat "$(meta_file c3)")"
 check "no agent process left after destroy killed the turn" test -z "$(agent_procs)" || diag "$(agent_procs)"
 
-# --- prompt cap (one argv element) ---------------------------------------------
+# --- prompt over one argv element (dx-limits) ----------------------------------
+# Inline prompts stop at limits.max_prompt (124 KiB) with the upload hint; the
+# same prompt by upload (turn --prompt-file) reaches claude on stdin. The
+# argv-only refusal for configured adapters is checked in t_dx_harness.sh.
 big="$(head -c 128000 /dev/zero | tr '\0' a)"
 out="$(P turn c3 "$big" 2>&1)"; rc=$?
-check "a prompt over the argv limit is refused clearly" test $rc -ne 0 -a -n "$(grep 'command-line argument' <<<"$out")" || diag "rc=$rc ${out:0:300}"
+check "an inline prompt over limits.max_prompt is refused with the upload hint" test $rc -ne 0 -a -n "$(grep 'limits.max_prompt' <<<"$out" | grep 'upload')" || diag "rc=$rc ${out:0:300}"
+printf '%s' "$big" >"$work/big-prompt.txt"
+out="$(P turn c3 --prompt-file "$work/big-prompt.txt" 2>&1)"; rc=$?
+check "the same prompt by upload runs (over the argv limit: claude reads it on stdin)" test $rc -eq 0 || diag "rc=$rc ${out:0:300}"
 
 # --- storage verdict refuses turns ---------------------------------------------
 dd if=/dev/zero of="$PELICAN_DATA_DIR/instances/c3/workspace/big" bs=1M count=80 status=none 2>/dev/null

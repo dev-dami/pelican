@@ -1,8 +1,10 @@
-//! Tests for native.zig (card d5-mcp): config rendering per CLI, escaping
+//! Tests for agents/native.zig (card d5-mcp): config rendering per CLI, escaping
 //! (every rendered file parses back to the exact bytes), refused keys.
 const std = @import("std");
-const agents = @import("root.zig");
-const ctoml = @import("../config/root.zig").toml;
+// Lives outside src/agents so that module stays self-contained (it imports
+// config's TOML parser; tests/e2e/a2_agent_probe.zig builds src/agents alone).
+const agents = @import("agents/root.zig");
+const ctoml = @import("config/root.zig").toml;
 const t = std.testing;
 
 fn contains(hay: []const u8, needle: []const u8) bool {
