@@ -13,6 +13,8 @@ const platform = @import("../platform/root.zig");
 pub const toml = @import("toml.zig");
 pub const units = @import("units.zig");
 pub const listen = @import("listen.zig");
+/// dx-net: [networks.<name>], [instance.network], [instance.ports], [network].
+pub const net = @import("net.zig");
 const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
@@ -435,6 +437,8 @@ pub const Config = struct {
     agent_mcp: []const AgentMcp = &.{},
     /// dx-profiles: `[profiles.<name>]` tables, in file order.
     profiles: []const Profile = &.{},
+    /// dx-net: network policies, port forwarding, operator caps (net.zig).
+    net: net.Net = .{},
 };
 
 /// UntrustedConfig: as root, the config file or a directory on its path is
@@ -640,7 +644,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "net")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -904,10 +908,26 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
         if (profileIndex(profs.items, pe.name) == null) try profs.append(arena, .{ .name = pe.name });
     };
     cfg.profiles = profs.items;
+    // dx-net: [networks.<name>] and [instance.network] tables.
+    try net.collect(arena, &cfg.net, doc);
 
     for (doc.entries) |e| {
         var want: []const u8 = "";
         const assign = TomlAssign{ .v = e.value, .want = &want };
+        if (net.owns(e.path)) {
+            net.assignPath(arena, &cfg.net, e.path, e.value, &want) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bad => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+                error.Unknown => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown network key (network tables know: {s}; [instance.ports]: bind, max, enabled; [network]: max_forwards, max_project_links, max_relay_connections)", .{ e.path, net.known_keys }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+            };
+            continue;
+        }
         // Profiles refuse unknown keys (a typo would silently widen a limit).
         if (std.mem.startsWith(u8, e.path, "profiles.")) {
             const pe = profileEntry(e.path) orelse {
@@ -1142,6 +1162,11 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         }
     };
     if (try profileProblem(arena, c)) |pp| return pp;
+    {
+        const pn = try arena.alloc([]const u8, c.profiles.len);
+        for (c.profiles, pn) |pr, *o| o.* = pr.network;
+        if (try net.problem(arena, &c.net, pn)) |np| return .{ .key = np.key, .msg = np.msg };
+    }
     const h = c.host;
     const r = c.runtime;
     const i = c.instance;
@@ -1514,7 +1539,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "net")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -1529,6 +1554,7 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
         }
     }
     try writeAdapters(cfg, w);
+    try net.writeToml(&cfg.net, w);
     for (cfg.profiles) |pr| {
         try w.writeAll("\n[profiles.");
         try writeKeySeg(w, pr.name);
@@ -1615,6 +1641,8 @@ pub const Changes = struct {
     agent_adapters: bool = false,
     agent_mcp: bool = false,
     profiles: bool = false,
+    /// dx-net: applies at each instance's next launch.
+    net: bool = false,
 
     pub fn any(c: Changes) bool {
         inline for (std.meta.fields(Changes)) |f| if (@field(c, f.name)) return true;

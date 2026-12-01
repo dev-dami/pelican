@@ -37,6 +37,9 @@ pub const Options = struct {
     dns_timeout_ms: u32 = 5000,
     /// Resolver files (tests point them elsewhere).
     dns_files: dns.Files = .{},
+    /// dx-net: destination ports CONNECT may reach; empty = any (the v0.2
+    /// legacy policy). Copied by start.
+    ports: []const u16 = &.{},
 };
 
 /// Live proxied connections across every proxy in this process.
@@ -88,7 +91,7 @@ pub fn monoNs() u64 {
 /// lifts a rate above its cap), one-second burst but at least one byte so
 /// a rate under 8 bit/s still moves a byte every 8/rate seconds. Shared by
 /// the connection threads of one instance (one bucket per direction).
-const Bucket = struct {
+pub const Bucket = struct {
     lock: std.atomic.Mutex = .unlocked,
     /// Bits per second; 0 = unlimited.
     rate: u64 = 0,
@@ -108,7 +111,7 @@ const Bucket = struct {
     }
 
     /// Up to `want` bytes now; 0 = wait (`wait_ms`).
-    fn take(b: *Bucket, want: usize) struct { n: usize, wait_ms: i32 } {
+    pub fn take(b: *Bucket, want: usize) struct { n: usize, wait_ms: i32 } {
         if (b.rate == 0) return .{ .n = want, .wait_ms = 0 };
         b.acquireLock();
         defer b.lock.unlock();
@@ -137,7 +140,7 @@ const Bucket = struct {
         return .{ .n = n, .wait_ms = 0 };
     }
 
-    fn refund(b: *Bucket, n: usize) void {
+    pub fn refund(b: *Bucket, n: usize) void {
         if (b.rate == 0 or n == 0) return;
         b.acquireLock();
         defer b.lock.unlock();
@@ -205,6 +208,7 @@ pub const Proxy = struct {
         const allow = try aa.alloc([]const u8, opts_in.allow.len);
         for (opts_in.allow, allow) |s, *d| d.* = try aa.dupe(u8, s);
         p.opts.allow = allow;
+        p.opts.ports = try aa.dupe(u16, opts_in.ports);
         p.slots = try gpa.alloc(Slot, @max(1, opts_in.max_conns));
         errdefer gpa.free(p.slots);
         for (p.slots) |*s| s.* = .{};
@@ -340,6 +344,7 @@ pub const Proxy = struct {
         const pol: policy_mod.Policy = .{ .allow = p.opts.allow };
         const m = pol.match(host);
         if (m == .none) return p.refuse(cfd, .forbidden, "host is not in security.egress_allow");
+        if (!policy_mod.portAllowed(p.opts.ports, req.port)) return p.refuse(cfd, .forbidden, "destination port is not in the network's ports (allowed_ports)");
 
         var addrs: [16]IpAddress = undefined;
         const got = dns.resolve(host, req.port, p.stop_fd, p.opts.dns_timeout_ms, p.opts.dns_files, &addrs) catch |e| switch (e) {
@@ -492,29 +497,29 @@ fn respond(fd: fd_t, s: http.Status, why: []const u8) void {
     _ = linux.sendto(fd, w.buffered().ptr, w.buffered().len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
 }
 
-const SockAddr = union(enum) {
+pub const SockAddr = union(enum) {
     in: linux.sockaddr.in,
     in6: linux.sockaddr.in6,
 
-    fn of(a: IpAddress, port_override: ?u16) SockAddr {
+    pub fn of(a: IpAddress, port_override: ?u16) SockAddr {
         return switch (a) {
             .ip4 => |x| .{ .in = .{ .port = std.mem.nativeToBig(u16, port_override orelse x.port), .addr = @bitCast(x.bytes) } },
             .ip6 => |x| .{ .in6 = .{ .port = std.mem.nativeToBig(u16, port_override orelse x.port), .flowinfo = 0, .addr = x.bytes, .scope_id = 0 } },
         };
     }
-    fn family(s: *const SockAddr) u32 {
+    pub fn family(s: *const SockAddr) u32 {
         return switch (s.*) {
             .in => linux.AF.INET,
             .in6 => linux.AF.INET6,
         };
     }
-    fn ptr(s: *const SockAddr) *const linux.sockaddr {
+    pub fn ptr(s: *const SockAddr) *const linux.sockaddr {
         return switch (s.*) {
             .in => |*x| @ptrCast(x),
             .in6 => |*x| @ptrCast(x),
         };
     }
-    fn len(s: *const SockAddr) linux.socklen_t {
+    pub fn len(s: *const SockAddr) linux.socklen_t {
         return switch (s.*) {
             .in => @sizeOf(linux.sockaddr.in),
             .in6 => @sizeOf(linux.sockaddr.in6),
@@ -567,6 +572,14 @@ pub fn connectTo(a: IpAddress, stop_fd: fd_t, timeout_ms: i32) union(enum) { fd:
 /// caller validated for `netns_fd`; the helper re-checks the fd it joins
 /// (before and after setns) and refuses on any mismatch.
 pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16, expect: ?NsId) Error!fd_t {
+    return socketInNetns(netns_fd, userns_fd, .{ 127, 0, 0, 1 }, port, expect, true);
+}
+
+/// dx-net: a TCP socket made in the net namespace of `netns_fd` (the
+/// socket keeps that namespace for its lifetime), bound to `addr`:`port`
+/// and listening when `do_listen`; else unbound, for the caller to
+/// connect (a relay into another instance's loopback).
+pub fn socketInNetns(netns_fd: fd_t, userns_fd: fd_t, addr: [4]u8, port: u16, expect: ?NsId, do_listen: bool) Error!fd_t {
     var sp: [2]i32 = undefined;
     if (!ok(linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &sp))) return error.SystemResources;
     defer closeFd(sp[0]);
@@ -578,7 +591,7 @@ pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16, expect: ?NsId) 
     if (pid_rc == 0) {
         // Child: report an errno byte or the fd, then exit.
         var code: u8 = 0;
-        const fd = childListen(userns_fd, netns_fd, port, expect, &code);
+        const fd = childListen(userns_fd, netns_fd, addr, port, expect, do_listen, &code);
         sendFd(sp[1], fd, code);
         linux.exit_group(0);
     }
@@ -596,7 +609,7 @@ pub fn listenInNetns(netns_fd: fd_t, userns_fd: fd_t, port: u16, expect: ?NsId) 
     };
 }
 
-fn childListen(userns_fd: fd_t, netns_fd: fd_t, port: u16, expect: ?NsId, code: *u8) fd_t {
+fn childListen(userns_fd: fd_t, netns_fd: fd_t, addr: [4]u8, port: u16, expect: ?NsId, do_listen: bool, code: *u8) fd_t {
     if (expect) |want| {
         const got = NsId.ofFd(netns_fd) orelse NsId{ .dev = 0, .ino = 0 };
         if (!got.eql(want)) {
@@ -631,9 +644,10 @@ fn childListen(userns_fd: fd_t, netns_fd: fd_t, port: u16, expect: ?NsId, code: 
         return -1;
     }
     const fd: fd_t = @intCast(rc);
+    if (!do_listen) return fd;
     const one: i32 = 1;
     _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one), 4);
-    const sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    const sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(addr) };
     if (!ok(linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) or !ok(linux.listen(fd, 64))) {
         code.* = 3;
         return -1;

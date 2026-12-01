@@ -422,7 +422,14 @@ const Parser = struct {
                 try items.append(p.arena, try p.basicString());
             } else if (c == '\'') {
                 try items.append(p.arena, try p.literalString());
-            } else return p.fail("only arrays of strings are supported", .{});
+            } else if (std.ascii.isDigit(c)) {
+                // Integers are kept as their decimal text (ports = [443, 80]);
+                // the consumer parses them.
+                const s0 = p.i;
+                while (p.i < p.text.len and std.ascii.isDigit(p.text[p.i])) p.i += 1;
+                if (p.i - s0 > 18) return p.fail("integer in array too long", .{});
+                try items.append(p.arena, p.text[s0..p.i]);
+            } else return p.fail("only arrays of strings (or non-negative integers) are supported", .{});
             try p.arrayGap();
             const d = p.peek() orelse return p.failAt(open_l, open_c, "unterminated array", .{});
             if (d == ',') {
@@ -708,7 +715,7 @@ test "errors carry line:col" {
     try expectFail("k = deny\n", 1, 5, "strings must be quoted");
     try expectFail("k = \"open\n", 1, 5, "unterminated string");
     try expectFail("[[x]]\n", 1, 2, "arrays of tables");
-    try expectFail("k = [1, 2]\n", 1, 6, "only arrays of strings");
+    try expectFail("k = [true]\n", 1, 6, "only arrays of strings");
     try expectFail("k = [\"a\" \"b\"]\n", 1, 10, "expected ',' or ']'");
     try expectFail("k = [\"a\"\n", 1, 5, "unterminated array");
     try expectFail("k = [\"a\",\n", 1, 5, "unterminated array");
