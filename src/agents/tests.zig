@@ -153,6 +153,26 @@ test "a prompt of exactly '-' is never read from stdin" {
     }
 }
 
+test "prompt_stdin: claude drops the prompt argument, codex reads '-'" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: agents.Paths = .{ .bin = "b", .home = "/h" };
+    const big = "secret prompt text";
+    for ([_]?[]const u8{ null, "abc" }) |sess| {
+        const c = try agents.argv(a, .{ .kind = .claude, .prompt = big, .session = sess, .prompt_stdin = true }, p);
+        for (c) |s| {
+            try t.expect(!std.mem.eql(u8, s, big));
+            try t.expect(!std.mem.eql(u8, s, "--"));
+        }
+        try t.expectEqualStrings("-p", c[1]);
+        const x = try agents.argv(a, .{ .kind = .codex, .prompt = big, .session = sess, .prompt_stdin = true }, p);
+        try t.expectEqualStrings("--", x[x.len - 2]);
+        try t.expectEqualStrings("-", x[x.len - 1]);
+        for (x) |s| try t.expect(!std.mem.eql(u8, s, big));
+    }
+}
+
 test "extra_args may not disable session persistence" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

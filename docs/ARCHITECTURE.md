@@ -1037,11 +1037,12 @@ with both is refused; any other key on a built-in table is refused).
   on light it is a Landlock read-only path.
 - Prompt delivery: `argv`; `file` (written 0600 as the instance uid to
   `<home>/.pelican/prompt`, rewritten each turn); `stdin` (that file opened
-  by the daemon as the harness's stdin). The built-in CLIs read a prompt on
-  stdin too (`claude -p` with no prompt argument and `codex exec -`, verified
-  on claude 2.1.333 and codex 0.171.0 against the mock); they still use argv
-  because the prompt limit (124 KiB) is the argv limit until dx-limits
-  raises it.
+  by the daemon as the harness's stdin, then unlinked: only the open fd
+  stays). The built-in CLIs take a prompt on argv up to 124 KiB and on stdin
+  past it (`TurnSpec.prompt_stdin`: `claude -p` with no prompt argument,
+  `codex exec ... -- -`; t_dx_limits checks both against the mock, root and
+  rootless). A prompt over 124 KiB for an argv adapter is refused
+  (`too_large`, naming `prompt = "stdin"`/`"file"`).
 - Sessions: `session_id = "event"` stores the harness's `session` id in
   `agent.json` like the built-ins' and passes it as `{session}`; `none`
   ignores session lines. A generic adapter's stored session is not checked

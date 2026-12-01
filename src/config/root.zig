@@ -319,6 +319,60 @@ pub const AgentAdapter = struct {
     idle_exit_ms: u64 = 600_000,
 };
 
+/// `[limits]` (card dx-limits, ADR 0002 §7): protocol limits as operator
+/// ceilings. Each v0.2 constant is the default of a key here, so the
+/// defaults reproduce v0.2; a client asks per connection in `hello.limits`
+/// and gets `min(asked, ceiling)`. Read live on every request (a reload
+/// applies to new requests; requests in flight keep what they started with).
+pub const Limits = struct {
+    /// Daemon connections open at once.
+    max_connections: u32 = 4096,
+    /// Ceiling of running execs/turns per connection; a client asks up to
+    /// it with hello.limits.max_execs (default 16, the v0.2 value).
+    max_execs_per_connection: u32 = 16,
+    /// A connection with no input and nothing streaming is closed after this.
+    idle_connection_ms: u64 = 60_000,
+    /// Inline `turn.prompt` on the wire (one argv element, under the kernel's
+    /// 128 KiB MAX_ARG_STRLEN). Larger prompts go by `upload.*`.
+    max_prompt: u64 = 124 * KiB,
+    /// A prompt sent by upload (delivered to the agent on stdin).
+    max_prompt_upload: u64 = 8 * MiB,
+    /// Prompt bytes the daemon holds for queued turns and prompt uploads.
+    max_queued_prompts: u64 = 64 * MiB,
+    /// One-shot `write` with raw_len (v0.2 max_raw).
+    max_raw_write: u64 = 16 * MiB,
+    /// One streamed upload (`upload.begin` size).
+    max_upload: u64 = 4 * GiB,
+    /// Uploads open at once per connection.
+    max_uploads: u32 = 8,
+    /// An upload whose connection dropped is kept this long for
+    /// `upload.begin {resume}` from a new connection, then removed.
+    upload_resume_ms: u64 = 600_000,
+    /// Default turn timeout ("10m" = agents.turn_timeout, which stays an
+    /// alias: a non-default agents.turn_timeout wins while this is "10m").
+    turn_timeout_ms: u64 = 600_000,
+    /// Ceiling for turn.timeout_s.
+    max_turn_timeout_ms: u64 = 6 * 3600_000,
+    /// What a disconnect does to the connection's attached execs: "cancel"
+    /// kills them (v0.2), "detach" keeps them running as durable processes
+    /// (re-attach with proc.attach). Turns keep their own `detach` flag.
+    on_disconnect: OnDisconnect = .cancel,
+    /// Output kept per durable process for proc.attach replay (ceiling 16MiB).
+    proc_ring: u64 = 1 * MiB,
+    /// Durable processes (exec detach) per instance, running or not re-attached.
+    max_durable_procs: u32 = 32,
+    /// A turn or exec on a hibernated instance resumes it first (v0.2:
+    /// false, explicit `pelican resume`). A request may ask per call (`wake`).
+    auto_wake: bool = false,
+};
+
+pub const OnDisconnect = enum { cancel, detach };
+
+pub fn effectiveTurnTimeoutMs(c: *const Config) u64 {
+    if (c.limits.turn_timeout_ms == 600_000) return c.agents.turn_timeout_ms;
+    return c.limits.turn_timeout_ms;
+}
+
 /// One `[actions.<name>]` table (§5).
 pub const Action = struct {
     name: []const u8,
@@ -346,6 +400,7 @@ pub const Config = struct {
     security: Security = .{},
     agents: Agents = .{},
     governor: Governor = .{},
+    limits: Limits = .{},
     metrics: Metrics = .{},
     actions: []const Action = &.{},
     /// `[agents.<name>]` tables (dx-harness), in file order.
@@ -380,7 +435,7 @@ fn kindOf(comptime field: []const u8) Kind {
     @setEvalBranchQuota(10_000);
     if (comptime std.mem.endsWith(u8, field, "_ms")) return .duration_ms;
     if (comptime std.mem.eql(u8, field, "network_bandwidth")) return .rate;
-    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate", "gateway.max_request_body", "max_line" }) |n| {
+    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate", "gateway.max_request_body", "max_prompt", "max_prompt_upload", "max_queued_prompts", "max_raw_write", "max_upload", "proc_ring", "max_line" }) |n| {
         if (comptime std.mem.eql(u8, field, n)) return .size;
     }
     return .plain;
@@ -994,6 +1049,21 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
         return P.mk(arena, "hibernation.idle_timeout", "hibernation.idle_timeout must be greater than 0 when hibernation is enabled", .{});
+    {
+        const l = c.limits;
+        if (l.max_connections == 0) return P.mk(arena, "limits.max_connections", "limits.max_connections must be at least 1", .{});
+        if (l.max_execs_per_connection == 0) return P.mk(arena, "limits.max_execs_per_connection", "limits.max_execs_per_connection must be at least 1", .{});
+        if (l.idle_connection_ms < 1000) return P.mk(arena, "limits.idle_connection", "limits.idle_connection must be at least 1s", .{});
+        if (l.max_prompt == 0 or l.max_prompt > 124 * KiB)
+            return P.mk(arena, "limits.max_prompt", "limits.max_prompt must be 1B..124KiB (an inline prompt is one argv element, under the kernel's 128 KiB MAX_ARG_STRLEN); larger prompts go by upload (limits.max_prompt_upload)", .{});
+        if (l.max_prompt_upload < l.max_prompt or l.max_prompt_upload > l.max_queued_prompts)
+            return P.mk(arena, "limits.max_prompt_upload", "need limits.max_prompt <= limits.max_prompt_upload <= limits.max_queued_prompts", .{});
+        if (l.max_raw_write == 0 or l.max_raw_write > 1 * GiB) return P.mk(arena, "limits.max_raw_write", "limits.max_raw_write must be 1B..1GiB (the body is held in memory); larger files go by streaming upload", .{});
+        if (l.max_upload == 0) return P.mk(arena, "limits.max_upload", "limits.max_upload must be at least 1B", .{});
+        if (l.turn_timeout_ms == 0 or l.max_turn_timeout_ms < l.turn_timeout_ms)
+            return P.mk(arena, "limits.max_turn_timeout", "need 0 < limits.turn_timeout <= limits.max_turn_timeout", .{});
+        if (l.proc_ring < 4 * KiB or l.proc_ring > 16 * MiB) return P.mk(arena, "limits.proc_ring", "limits.proc_ring must be 4KiB..16MiB", .{});
+    }
     const gv = c.governor;
     if (gv.reclaim_after_ms > 0 and gv.park_after_ms == 0)
         return P.mk(arena, "governor.reclaim_after", "governor.reclaim_after needs governor.park_after (an instance is reclaimed only while parked)", .{});
@@ -1386,6 +1456,8 @@ pub const Changes = struct {
     security: bool = false,
     agents: bool = false,
     governor: bool = false,
+    /// Live: read per request (server.zig).
+    limits: bool = false,
     metrics: bool = false,
     actions: bool = false,
     agent_adapters: bool = false,
@@ -1579,6 +1651,26 @@ pub const default_template =
     \\token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
     \\per_instance = false       # instance/owner series; over HTTP only with token_file
     \\host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
+    \\
+    \\[limits]
+    \\# Protocol limits are operator ceilings: a client asks per connection (hello.limits)
+    \\# and gets min(asked, ceiling). The defaults are the v0.2 values.
+    \\max_connections = 4096     # daemon connections open at once
+    \\max_execs_per_connection = 16   # ceiling of running execs/turns per connection
+    \\idle_connection = "1m"     # a silent connection with nothing streaming is closed
+    \\max_prompt = "124KiB"       # inline turn prompt (one argv element); larger ones by upload
+    \\max_prompt_upload = "8MiB"  # a prompt sent by upload (given to the agent on stdin)
+    \\max_queued_prompts = "64MiB"   # prompt bytes held for queued turns and prompt uploads
+    \\max_raw_write = "16MiB"     # one-shot `write`; larger files by streaming upload
+    \\max_upload = "4GiB"         # one streamed upload (upload.begin size)
+    \\max_uploads = 8            # uploads open at once per connection
+    \\upload_resume = "10m"      # an interrupted upload is kept this long for a resume
+    \\turn_timeout = "10m"       # default turn timeout (agents.turn_timeout is an alias)
+    \\max_turn_timeout = "6h"    # ceiling for a turn's --timeout
+    \\on_disconnect = "cancel"   # "cancel" kills a dropped client's execs; "detach" keeps them (proc.attach)
+    \\proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
+    \\max_durable_procs = 32     # durable processes (exec --detach) per instance
+    \\auto_wake = false          # true: a turn or exec on a hibernated instance resumes it first
     \\
     \\# Actions run a command in an instance when an event arrives. Example:
     \\# [actions.review]

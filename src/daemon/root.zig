@@ -22,6 +22,8 @@ pub const modules = @import("modules.zig");
 pub const fsx = @import("fsx.zig");
 pub const rundir = @import("rundir.zig");
 pub const hostexec = @import("hostexec.zig");
+pub const upload = @import("upload.zig");
+pub const durable = @import("durable.zig");
 pub const metrics = @import("metrics.zig");
 const config_listen = @import("../config/root.zig").listen;
 

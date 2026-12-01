@@ -11,6 +11,8 @@ const Loop = loop_mod.Loop;
 const isolation = @import("../isolation/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const admit = @import("../governor/root.zig").admit;
+const upload = @import("upload.zig");
+const durable_mod = @import("durable.zig");
 const metrics_mod = @import("metrics.zig");
 const so_peerpidfd: u32 = 77; // SO_PEERPIDFD, Linux >= 6.5
 
@@ -169,6 +171,9 @@ fn tagOf(kind: Kind, id: u32) u64 {
 
 const RawWrite = struct {
     req_id: u64,
+    /// dx-limits: an `upload.raw` chunk of this upload (0 = a `write`).
+    upload: u32 = 0,
+    upload_off: ?u64 = null,
     name: []u8,
     path: []u8,
     len: usize,
@@ -197,6 +202,10 @@ const Conn = struct {
     last_input_ms: i64 = 0,
     /// Monotonic ms when `closing` was first seen; 0 = not yet.
     closing_ms: i64 = 0,
+    /// dx-limits: limits negotiated in hello (0 / null = the defaults).
+    max_execs: u32 = 0,
+    turn_timeout_ms: u64 = 0,
+    on_disconnect: ?@import("../config/root.zig").OnDisconnect = null,
 };
 
 const Waiter = struct {
@@ -303,6 +312,23 @@ const Exec = struct {
     retried: bool = false,
     turn_agent: [16]u8 = undefined,
     turn_agent_len: usize = 0,
+    /// dx-limits: a durable process (output also kept in its ring for
+    /// proc.attach); survives its client's disconnect.
+    durable: ?*Durable = null,
+};
+
+/// A durable process (durable.zig adapter): its name, owner, output ring
+/// and, once it ended, its exit status. gpa.
+const Durable = struct {
+    inst: []u8,
+    name: []u8,
+    owner: u32,
+    ring: durable_mod.Ring,
+    /// The running exec; null once it ended.
+    exec: ?*Exec = null,
+    exit_code: i32 = -1,
+    signal: i32 = 0,
+    done_ms: i64 = 0,
 };
 
 /// The last terminal event of an instance's turn (`<inst>.agent.result`
@@ -437,6 +463,10 @@ pub const Server = struct {
     turnq_announce_max_us: i64 = 0,
     /// Last turn outcome per instance (keys gpa), see LastResult.
     last_results: std.StringHashMapUnmanaged(LastResult) = .empty,
+    /// dx-limits: streamed uploads, and durable processes (running or
+    /// ended and not re-attached yet).
+    uploads: upload.Table = .{},
+    durables: std.ArrayList(*Durable) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, backend: be.Backend, opts: Options) !Server {
         var l = try Loop.init();
@@ -478,6 +508,9 @@ pub const Server = struct {
         self.pending_emits.deinit(self.gpa);
         for (self.execs.items) |e| self.cancelExec(e);
         self.execs.deinit(self.gpa);
+        self.uploads.deinit(self.gpa);
+        for (self.durables.items) |d| self.freeDurable(d);
+        self.durables.deinit(self.gpa);
         // Last chance: the processes were SIGKILLed; wait for each.
         for (self.reaping.items) |e| {
             reapBlocking(e.pidfd);
@@ -560,6 +593,8 @@ pub const Server = struct {
             self.backend.tick(ar.allocator());
             self.drainBackend(ar.allocator());
             self.stopExecs(ar.allocator());
+            self.expireUploads(ar.allocator(), loop_mod.nowMs());
+            self.expireDurables(loop_mod.nowMs());
             self.turnq_sweep = true;
             self.turnq_dirty = true;
         }
@@ -660,7 +695,7 @@ pub const Server = struct {
             }
             const fd: i32 = @intCast(r);
             // The connection cap is checked before anything is allocated.
-            if (self.conns.count() >= self.opts.max_conns) {
+            if (self.conns.count() >= self.maxConns()) {
                 const line = "{\"v\":1,\"id\":0,\"error\":{\"code\":\"busy\",\"message\":\"too many connections\"}}\n";
                 _ = linux.sendto(fd, line, line.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
                 _ = linux.close(fd);
@@ -789,13 +824,21 @@ pub const Server = struct {
             }
         }
         i = 0;
+        const detach_all = (c.on_disconnect orelse self.limits().l.on_disconnect) == .detach;
         while (i < self.execs.items.len) {
             const e = self.execs.items[i];
             if (e.conn_id == c.id) {
+                if (e.durable != null or (detach_all and e.turn == null)) {
+                    // Runs on; output goes to its ring (proc.attach).
+                    e.conn_id = 0;
+                    i += 1;
+                    continue;
+                }
                 _ = self.execs.swapRemove(i);
                 self.cancelExec(e);
             } else i += 1;
         }
+        self.uploads.park(c.id, loop_mod.nowMs());
         _ = self.conns.remove(c.id);
         self.freeConn(c);
     }
@@ -1092,7 +1135,7 @@ pub const Server = struct {
         if (c.closing) return if (c.closing_ms == 0) loop_mod.nowMs() else c.closing_ms +| self.opts.close_timeout_ms;
         if (!c.hello) return c.opened_ms +| self.opts.handshake_timeout_ms;
         if (self.busyConn(c.id)) return std.math.maxInt(i64);
-        return c.last_input_ms +| self.opts.idle_timeout_ms;
+        return c.last_input_ms +| self.idleMs();
     }
 
     /// True while `conn_id` has an await or exec streaming.
@@ -1126,7 +1169,7 @@ pub const Server = struct {
                 self.log("client {d}: no hello within {d} ms; closing", .{ c.id, self.opts.handshake_timeout_ms });
                 self.sendError(c, 0, protocol.code.timeout, "handshake not completed in time; closing");
             } else {
-                self.log("client {d}: idle for {d} ms; closing", .{ c.id, self.opts.idle_timeout_ms });
+                self.log("client {d}: idle for {d} ms; closing", .{ c.id, self.idleMs() });
                 self.sendError(c, 0, protocol.code.timeout, "connection idle too long; closing");
             }
             c.closing = true;
@@ -1202,6 +1245,10 @@ pub const Server = struct {
                 var ar = std.heap.ArenaAllocator.init(self.gpa);
                 defer ar.deinit();
                 c.partial_since = 0;
+                if (raw.upload != 0) {
+                    self.uploadChunk(c, ar.allocator(), raw.req_id, raw.upload, raw.upload_off, body);
+                    continue;
+                }
                 self.finishWrite(c, ar.allocator(), raw.req_id, raw.name, raw.path, body, raw.opts);
                 continue;
             }
@@ -1343,7 +1390,7 @@ pub const Server = struct {
         // A write that announced a raw body (any raw_len) but was answered
         // without entering body mode: its body bytes would be read as
         // frames. Closed instead (the error was sent first).
-        if (req.method == .write and c.raw == null and !c.closing) {
+        if ((req.method == .write or req.method == .upload_raw) and c.raw == null and !c.closing) {
             const rl = protocol.getField(req.params, "raw_len");
             if (rl != null and rl.? != .null) {
                 self.log("client {d}: raw write {d} refused before its body; closing", .{ c.id, req.id });
@@ -1451,12 +1498,43 @@ pub const Server = struct {
                     return;
                 }
                 c.hello = true;
+                const ll = self.limits();
+                const l = ll.l;
+                // Per-connection asks (ADR 0002): min(asked, ceiling);
+                // omitted = the v0.2 value.
+                const ask = protocol.getField(p, "limits");
+                const ask_obj: ?std.json.Value = if (ask != null and ask.? == .object) ask else null;
+                c.max_execs = @intCast(upload.clamp(protocol.getU64(ask_obj, "max_execs"), 16, self.execCeiling()));
+                c.turn_timeout_ms = upload.clamp(protocol.getU64(ask_obj, "turn_timeout_ms"), ll.turn_timeout_ms, l.max_turn_timeout_ms);
+                if (protocol.getStr(ask_obj, "on_disconnect")) |od| c.on_disconnect = std.meta.stringToEnum(@import("../config/root.zig").OnDisconnect, od);
                 var o = Obj.init(a);
                 try o.str(a, "server", "pelican " ++ cli_version);
                 try o.int(a, "version", protocol.version);
                 try o.int(a, "max_line", protocol.max_line);
                 try o.int(a, "max_data", protocol.max_data);
-                try o.int(a, "max_raw", protocol.max_raw);
+                try o.int(a, "max_raw", l.max_raw_write);
+                // A v0.2 client (no features/limits in its hello) gets the
+                // v0.2 reply: its CLI parses it in a 4 KiB buffer.
+                if (protocol.getField(p, "features") == null and ask_obj == null) return self.sendResult(c, req.id, o.value());
+                var fa = std.json.Array.init(a);
+                for (protocol.features) |f| try fa.append(.{ .string = f });
+                try o.put(a, "features", .{ .array = fa });
+                var lo = Obj.init(a);
+                try lo.int(a, "max_execs", c.max_execs);
+                try lo.int(a, "max_execs_ceiling", self.execCeiling());
+                try lo.int(a, "max_prompt", l.max_prompt);
+                try lo.int(a, "max_prompt_upload", l.max_prompt_upload);
+                try lo.int(a, "max_raw_write", l.max_raw_write);
+                try lo.int(a, "max_upload", l.max_upload);
+                try lo.int(a, "max_uploads", l.max_uploads);
+                try lo.int(a, "upload_resume_ms", l.upload_resume_ms);
+                try lo.int(a, "turn_timeout_ms", c.turn_timeout_ms);
+                try lo.int(a, "max_turn_timeout_ms", l.max_turn_timeout_ms);
+                try lo.str(a, "on_disconnect", @tagName(c.on_disconnect orelse l.on_disconnect));
+                try lo.int(a, "proc_ring", l.proc_ring);
+                try lo.int(a, "max_durable_procs", l.max_durable_procs);
+                try lo.boolean(a, "auto_wake", l.auto_wake);
+                try o.put(a, "limits", lo.value());
                 self.sendResult(c, req.id, o.value());
             },
             .ping => {
@@ -1534,6 +1612,10 @@ pub const Server = struct {
                         try o.put(a, "turns", to.value());
                     }
                     try o.put(a, "details", .{ .array = det });
+                    var fa = std.json.Array.init(a);
+                    for (protocol.features) |f| try fa.append(.{ .string = f });
+                    try o.put(a, "features", .{ .array = fa });
+                    try o.put(a, "limits", try self.limitsJson(a));
                     self.sendResult(c, req.id, o.value());
                 },
             },
@@ -1661,9 +1743,10 @@ pub const Server = struct {
                 const path = protocol.getStr(p, "path") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.path is required");
                 const wopts: be.WriteOpts = .{ .append = protocol.getBool(p, "append") orelse false, .home = protocol.getBool(p, "home") orelse false };
                 if (protocol.getU64(p, "raw_len")) |n| {
-                    if (n > protocol.max_raw) {
+                    const max_raw = self.limits().l.max_raw_write;
+                    if (n > max_raw) {
                         // Cannot skip the body safely: answer and close.
-                        self.sendError(c, req.id, protocol.code.too_large, "raw_len exceeds max_raw (16 MiB)");
+                        self.sendError(c, req.id, protocol.code.too_large, try std.fmt.allocPrint(a, "raw_len {d} exceeds max_raw ({d} bytes, limits.max_raw_write); send larger files with a streamed upload (upload.begin)", .{ n, max_raw }));
                         c.closing = true;
                         return;
                     }
@@ -1754,15 +1837,39 @@ pub const Server = struct {
                 if (!self.requireOwner(c, req.id, name)) return;
                 const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
                 if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
-                if (self.countFor(c.id).execs >= self.opts.max_execs_per_conn)
-                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs on this connection (max {d})", .{self.opts.max_execs_per_conn}));
+                const detach = protocol.getBool(p, "detach") orelse false;
+                const pname = protocol.getStr(p, "proc");
+                if (!detach and self.countFor(c.id).execs >= self.maxExecs(c))
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running execs on this connection (max {d}; ask up to limits.max_execs_per_connection = {d} in hello.limits.max_execs)", .{ self.maxExecs(c), self.execCeiling() }));
+                if (pname) |n| if (!validProcName(n)) return self.sendError(c, req.id, protocol.code.bad_params, "params.proc must be 1..64 chars of [A-Za-z0-9._-], not starting with '-' or '.'");
+                if (detach or pname != null) if (try self.durableRefusal(a, name, pname)) |why| return self.sendError(c, req.id, why.code, why.message);
+                if (!try self.wakeFor(c, a, req.id, name, protocol.getBool(p, "wake"))) return;
                 switch (self.backend.exec(a, .{ .uid = c.uid, .gid = c.gid }, name, argv)) {
                     .fail => |f| self.sendFail(c, req.id, f),
                     .ok => |h| {
                         const before = self.execs.items.len;
-                        self.startExec(c, req.id, h);
-                        if (self.execs.items.len > before)
-                            self.execs.items[self.execs.items.len - 1].inst = self.gpa.dupe(u8, name) catch &.{};
+                        self.startExecFor(if (detach) 0 else c.id, c, req.id, h);
+                        if (self.execs.items.len > before) {
+                            const e = self.execs.items[self.execs.items.len - 1];
+                            e.inst = self.gpa.dupe(u8, name) catch &.{};
+                            if (detach or pname != null) {
+                                const d = self.newDurable(e, name, pname, c.uid) orelse {
+                                    if (detach) {
+                                        _ = self.execs.pop();
+                                        self.cancelExec(e);
+                                        return self.sendError(c, req.id, protocol.code.internal, "out of memory; process killed");
+                                    }
+                                    return;
+                                };
+                                if (detach) {
+                                    var o = Obj.init(a);
+                                    try o.str(a, "instance", name);
+                                    try o.str(a, "proc", d.name);
+                                    try o.str(a, "state", "running");
+                                    self.sendResult(c, req.id, o.value());
+                                }
+                            }
+                        }
                     },
                 }
             },
@@ -1770,12 +1877,28 @@ pub const Server = struct {
                 const name = protocol.getStr(p, "instance") orelse protocol.getStr(p, "name") orelse
                     return self.sendError(c, req.id, protocol.code.bad_params, "params.instance (instance name) is required");
                 if (!self.requireOwner(c, req.id, name)) return;
-                const prompt = protocol.getStr(p, "prompt") orelse
-                    return self.sendError(c, req.id, protocol.code.bad_params, "params.prompt (the user message) is required");
+                const l = self.limits().l;
+                const inline_prompt = protocol.getStr(p, "prompt");
+                const up_key = protocol.getStr(p, "prompt_upload");
+                if (inline_prompt != null and up_key != null) return self.sendError(c, req.id, protocol.code.bad_params, "give params.prompt or params.prompt_upload, not both");
+                if (inline_prompt) |ip| if (ip.len > l.max_prompt)
+                    return self.sendError(c, req.id, protocol.code.bad_params, try std.fmt.allocPrint(a, "prompt is {d} bytes; an inline prompt is at most {d} (limits.max_prompt); send a longer one by upload (upload.begin purpose \"prompt\", then turn prompt_upload), up to {d} bytes", .{ ip.len, l.max_prompt, l.max_prompt_upload }));
+                const prompt = inline_prompt orelse if (up_key) |k| blk: {
+                    const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours", .{k}));
+                    if (u.purpose != .prompt or !u.committed) return self.sendError(c, req.id, protocol.code.invalid_state, try std.fmt.allocPrint(a, "upload '{s}' is not a committed prompt upload", .{k}));
+                    const bytes = try a.dupe(u8, u.buf.items);
+                    self.uploads.remove(self.gpa, u);
+                    break :blk bytes;
+                } else return self.sendError(c, req.id, protocol.code.bad_params, "params.prompt (the user message) or params.prompt_upload is required");
                 const detach = protocol.getBool(p, "detach") orelse false;
-                if (!detach and self.countFor(c.id).execs + self.queuedFor(c.id) >= self.opts.max_execs_per_conn)
-                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running or queued execs/turns on this connection (max {d})", .{self.opts.max_execs_per_conn}));
-                const timeout_s = protocol.getU64(p, "timeout_s");
+                if (!detach and self.countFor(c.id).execs + self.queuedFor(c.id) >= self.maxExecs(c))
+                    return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many running or queued execs/turns on this connection (max {d}; ask up to limits.max_execs_per_connection = {d} in hello.limits.max_execs)", .{ self.maxExecs(c), self.execCeiling() }));
+                const max_to_s = l.max_turn_timeout_ms / 1000;
+                const timeout_s: ?u64 = if (protocol.getU64(p, "timeout_s")) |t| blk: {
+                    if (t > max_to_s) return self.sendError(c, req.id, protocol.code.bad_params, try std.fmt.allocPrint(a, "timeout_s {d} exceeds limits.max_turn_timeout ({d} s)", .{ t, max_to_s }));
+                    break :blk t;
+                } else if (c.turn_timeout_ms != 0 and c.turn_timeout_ms != self.limits().turn_timeout_ms) @max(1, c.turn_timeout_ms / 1000) else null;
+                if (!try self.wakeFor(c, a, req.id, name, protocol.getBool(p, "wake"))) return;
                 // No admission control in this backend: start at once.
                 const slots = self.backend.turnSlots(a, name) orelse {
                     if (detach) return self.sendError(c, req.id, protocol.code.unsupported, "turn --detach needs turn admission, which this backend lacks");
@@ -1788,7 +1911,361 @@ pub const Server = struct {
                 self.turnq_timeout_ms = slots.queue_timeout_ms;
                 self.enqueueTurn(c, a, req.id, name, prompt, timeout_s, detach, slots.max_queued);
             },
+            .upload_begin => try self.uploadBegin(c, a, req),
+            .upload_data => {
+                const k = protocol.getStr(p, "upload") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.upload is required");
+                const b64 = protocol.getStr(p, "data") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.data (base64) is required");
+                const data = protocol.decodeBase64(a, b64) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return self.sendError(c, req.id, protocol.code.bad_params, "params.data is not valid base64"),
+                };
+                const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours", .{k}));
+                self.uploadChunk(c, a, req.id, u.id, protocol.getU64(p, "offset"), data);
+            },
+            .upload_raw => {
+                const k = protocol.getStr(p, "upload") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.upload is required");
+                const n = protocol.getU64(p, "raw_len") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.raw_len is required");
+                const max_raw = self.limits().l.max_raw_write;
+                if (n > max_raw) return self.sendError(c, req.id, protocol.code.too_large, try std.fmt.allocPrint(a, "raw_len {d} exceeds max_raw ({d} bytes, limits.max_raw_write); send smaller chunks", .{ n, max_raw }));
+                const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours", .{k}));
+                if (u.conn_id != c.id) return self.sendError(c, req.id, protocol.code.invalid_state, try std.fmt.allocPrint(a, "upload '{s}' is not open on this connection; resume it first (upload.begin resume)", .{k}));
+                c.raw = .{ .req_id = req.id, .upload = u.id, .upload_off = protocol.getU64(p, "offset"), .name = try self.gpa.dupe(u8, ""), .path = try self.gpa.dupe(u8, ""), .len = @intCast(n), .opts = .{} };
+            },
+            .upload_commit, .upload_abort => {
+                const k = protocol.getStr(p, "upload") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.upload is required");
+                const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours", .{k}));
+                if (req.method == .upload_abort) {
+                    self.dropUpload(a, u);
+                    var o = Obj.init(a);
+                    try o.str(a, "upload", k);
+                    try o.boolean(a, "aborted", true);
+                    return self.sendResult(c, req.id, o.value());
+                }
+                if (u.offset != u.size) return self.sendError(c, req.id, protocol.code.invalid_state, try std.fmt.allocPrint(a, "upload '{s}' has {d} of {d} bytes; send the rest first", .{ k, u.offset, u.size }));
+                var o = Obj.init(a);
+                try o.str(a, "upload", k);
+                try o.int(a, "size", u.size);
+                switch (u.purpose) {
+                    .prompt => u.committed = true,
+                    .file => {
+                        const f = self.backend.vt.upload_fs orelse return self.sendError(c, req.id, protocol.code.unsupported, "this backend cannot commit uploads");
+                        switch (f(self.backend.ptr, a, u.inst, .commit, u.tmp, u.path)) {
+                            .fail => |e| {
+                                self.dropUpload(a, u);
+                                return self.sendFail(c, req.id, e);
+                            },
+                            .ok => {},
+                        }
+                        try o.str(a, "instance", try a.dupe(u8, u.inst));
+                        try o.str(a, "path", try a.dupe(u8, u.path));
+                        self.uploads.remove(self.gpa, u);
+                    },
+                }
+                self.sendResult(c, req.id, o.value());
+            },
+            .proc_attach => try self.procAttach(c, a, req),
         }
+    }
+
+    // ---- dx-limits: limits, uploads, durable processes, wake ----
+
+    fn limits(self: *Server) be.LiveLimits {
+        return self.backend.limits();
+    }
+
+    /// Daemon connection cap: limits.max_connections (Options.max_conns
+    /// stays a hard ceiling, for tests).
+    fn maxConns(self: *Server) usize {
+        if (self.backend.vt.limits == null) return self.opts.max_conns;
+        return @min(self.opts.max_conns, self.limits().l.max_connections);
+    }
+
+    fn idleMs(self: *Server) i64 {
+        if (self.backend.vt.limits == null) return self.opts.idle_timeout_ms;
+        return @intCast(@min(self.limits().l.idle_connection_ms, std.math.maxInt(i32)));
+    }
+
+    fn execCeiling(self: *Server) u64 {
+        if (self.backend.vt.limits == null) return self.opts.max_execs_per_conn;
+        return self.limits().l.max_execs_per_connection;
+    }
+
+    /// The connection's exec/turn cap: its hello ask, else 16 (v0.2), within
+    /// the ceiling (re-read: a lowered ceiling applies at once).
+    fn maxExecs(self: *Server, c: *const Conn) usize {
+        const want: u64 = if (c.max_execs != 0) c.max_execs else 16;
+        return @intCast(@min(want, self.execCeiling()));
+    }
+
+    fn limitsJson(self: *Server, a: std.mem.Allocator) !std.json.Value {
+        const ll = self.limits();
+        const l = ll.l;
+        var lo = Obj.init(a);
+        try lo.int(a, "max_connections", self.maxConns());
+        try lo.int(a, "max_execs_per_connection", self.execCeiling());
+        try lo.int(a, "idle_connection_ms", self.idleMs());
+        try lo.int(a, "max_prompt", l.max_prompt);
+        try lo.int(a, "max_prompt_upload", l.max_prompt_upload);
+        try lo.int(a, "max_queued_prompts", l.max_queued_prompts);
+        try lo.int(a, "max_raw_write", l.max_raw_write);
+        try lo.int(a, "max_upload", l.max_upload);
+        try lo.int(a, "max_uploads", l.max_uploads);
+        try lo.int(a, "upload_resume_ms", l.upload_resume_ms);
+        try lo.int(a, "turn_timeout_ms", ll.turn_timeout_ms);
+        try lo.int(a, "max_turn_timeout_ms", l.max_turn_timeout_ms);
+        try lo.str(a, "on_disconnect", @tagName(l.on_disconnect));
+        try lo.int(a, "proc_ring", l.proc_ring);
+        try lo.int(a, "max_durable_procs", l.max_durable_procs);
+        try lo.boolean(a, "auto_wake", l.auto_wake);
+        try lo.int(a, "uploads_open", self.uploads.items.items.len);
+        try lo.int(a, "durable_procs", self.durables.items.len);
+        return lo.value();
+    }
+
+    /// Auto-wake (limits.auto_wake or the request's `wake`): a hibernated
+    /// instance is resumed before the turn or exec. false = answered.
+    fn wakeFor(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, asked: ?bool) !bool {
+        if (!(asked orelse self.limits().l.auto_wake)) return true;
+        const rows = switch (self.backend.list(a)) {
+            .fail => return true,
+            .ok => |r| r,
+        };
+        const st = for (rows) |r| {
+            if (std.mem.eql(u8, r.name, name)) break r.state;
+        } else return true; // the request itself says not found
+        if (!std.mem.eql(u8, st, "evicted") and !std.mem.eql(u8, st, "hibernated")) return true;
+        switch (self.backend.lifecycle(a, name, .@"resume")) {
+            .fail => |f| {
+                self.sendError(c, id, f.code, try std.fmt.allocPrint(a, "instance '{s}' is hibernated and could not be woken: {s}", .{ name, f.message }));
+                return false;
+            },
+            .ok => {
+                self.log("woke {s} for a request (auto-wake)", .{name});
+                return true;
+            },
+        }
+    }
+
+    fn uploadBegin(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request) !void {
+        const p = req.params;
+        const l = self.limits().l;
+        if (protocol.getStr(p, "resume")) |k| {
+            const u = self.uploads.find(k, c.uid) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no upload '{s}' of yours (it expired after limits.upload_resume, was committed or aborted)", .{k}));
+            if (u.conn_id != 0 and u.conn_id != c.id) {
+                if (self.conns.get(u.conn_id) != null) return self.sendError(c, req.id, protocol.code.busy, try std.fmt.allocPrint(a, "upload '{s}' is open on another connection", .{k}));
+            }
+            u.conn_id = c.id;
+            return self.sendUploadState(c, a, req.id, u);
+        }
+        const purpose_s = protocol.getStr(p, "purpose") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.purpose (\"prompt\" or \"file\") or params.resume is required");
+        const purpose = std.meta.stringToEnum(upload.Purpose, purpose_s) orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.purpose must be \"prompt\" or \"file\"");
+        const size = protocol.getU64(p, "size") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.size (total bytes) is required");
+        if (self.uploads.countFor(c.id) >= l.max_uploads)
+            return self.sendError(c, req.id, protocol.code.limit_reached, try std.fmt.allocPrint(a, "too many open uploads on this connection (max {d}, limits.max_uploads)", .{l.max_uploads}));
+        switch (purpose) {
+            .prompt => {
+                if (size == 0 or size > l.max_prompt_upload)
+                    return self.sendError(c, req.id, protocol.code.too_large, try std.fmt.allocPrint(a, "a prompt upload is 1..{d} bytes (limits.max_prompt_upload); got {d}", .{ l.max_prompt_upload, size }));
+                if (self.turnq_bytes + self.uploads.prompt_bytes + size > l.max_queued_prompts)
+                    return self.sendError(c, req.id, protocol.code.limit_reached, "queued prompts and prompt uploads hold too much memory (limits.max_queued_prompts); retry later");
+                const u = try self.uploads.create(self.gpa, c.uid, c.id, .prompt, size);
+                self.sendUploadState(c, a, req.id, u);
+            },
+            .file => {
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required for a file upload");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const path = protocol.getStr(p, "path") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.path (workspace-relative) is required");
+                if (be.safeRelPath(path) == null) return self.sendError(c, req.id, protocol.code.bad_params, "path must be relative to the workspace, without '..'");
+                if (size > l.max_upload)
+                    return self.sendError(c, req.id, protocol.code.too_large, try std.fmt.allocPrint(a, "upload of {d} bytes exceeds limits.max_upload ({d})", .{ size, l.max_upload }));
+                const u = try self.uploads.create(self.gpa, c.uid, c.id, .file, size);
+                u.inst = self.gpa.dupe(u8, name) catch |e| {
+                    self.uploads.remove(self.gpa, u);
+                    return e;
+                };
+                u.path = self.gpa.dupe(u8, path) catch |e| {
+                    self.uploads.remove(self.gpa, u);
+                    return e;
+                };
+                u.tmp = upload.tmpPath(self.gpa, path, u.id) catch |e| {
+                    self.uploads.remove(self.gpa, u);
+                    return e;
+                };
+                // The temp file exists (and its path is checked) from the start.
+                switch (self.backend.write(a, name, u.tmp, "", .{})) {
+                    .fail => |f| {
+                        self.uploads.remove(self.gpa, u);
+                        return self.sendFail(c, req.id, f);
+                    },
+                    .ok => {},
+                }
+                self.sendUploadState(c, a, req.id, u);
+            },
+        }
+    }
+
+    fn sendUploadState(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, u: *const upload.Upload) void {
+        var o = Obj.init(a);
+        o.str(a, "upload", a.dupe(u8, u.key()) catch "") catch {};
+        o.int(a, "offset", u.offset) catch {};
+        o.int(a, "size", u.size) catch {};
+        o.str(a, "purpose", @tagName(u.purpose)) catch {};
+        self.sendResult(c, id, o.value());
+    }
+
+    /// Remove an upload and its temp file.
+    fn dropUpload(self: *Server, a: std.mem.Allocator, u: *upload.Upload) void {
+        if (u.purpose == .file and u.tmp.len > 0) if (self.backend.vt.upload_fs) |f| {
+            _ = f(self.backend.ptr, a, u.inst, .remove, u.tmp, "");
+        };
+        self.uploads.remove(self.gpa, u);
+    }
+
+    fn expireUploads(self: *Server, a: std.mem.Allocator, now: i64) void {
+        const keep = self.limits().l.upload_resume_ms;
+        while (self.uploads.expired(now, keep)) |u| {
+            self.log("upload {s}: not resumed within {d} ms; removed", .{ u.key(), keep });
+            self.dropUpload(a, u);
+        }
+    }
+
+    /// One chunk (upload.data or an upload.raw body) of upload `uid`.
+    fn uploadChunk(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, uid: u32, offset: ?u64, data: []const u8) void {
+        const u = for (self.uploads.items.items) |x| {
+            if (x.id == uid and x.owner == c.uid) break x;
+        } else return self.sendError(c, id, protocol.code.not_found, "upload not found (expired or aborted)");
+        if (u.conn_id != c.id) {
+            if (u.conn_id != 0 and self.conns.get(u.conn_id) != null) return self.sendError(c, id, protocol.code.busy, "upload is open on another connection");
+            u.conn_id = c.id;
+        }
+        if (upload.chunkRefusal(u, offset, data.len)) |why| return self.sendError(c, id, protocol.code.bad_params, switch (why) {
+            .committed => "upload already committed",
+            .wrong_offset => std.fmt.allocPrint(a, "chunk offset {d} does not follow: the daemon has {d} bytes of upload {s} (resend from there)", .{ offset.?, u.offset, u.key() }) catch "chunk offset does not follow",
+            .past_size => std.fmt.allocPrint(a, "chunk would take upload {s} past its declared size {d}", .{ u.key(), u.size }) catch "chunk past the declared size",
+        });
+        switch (u.purpose) {
+            .prompt => u.buf.appendSlice(self.gpa, data) catch return self.sendError(c, id, protocol.code.internal, "out of memory"),
+            .file => switch (self.backend.write(a, u.inst, u.tmp, data, .{ .append = true })) {
+                // Quota checked as it streams: a refused chunk ends the upload.
+                .fail => |f| {
+                    const k = a.dupe(u8, u.key()) catch "";
+                    self.dropUpload(a, u);
+                    return self.sendError(c, id, f.code, std.fmt.allocPrint(a, "upload {s} stopped and removed: {s}", .{ k, f.message }) catch f.message);
+                },
+                .ok => {},
+            },
+        }
+        u.offset += data.len;
+        self.sendUploadState(c, a, id, u);
+    }
+
+    fn validProcName(n: []const u8) bool {
+        if (n.len == 0 or n.len > 64 or n[0] == '-' or n[0] == '.') return false;
+        for (n) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-')) return false;
+        return true;
+    }
+
+    fn findDurable(self: *Server, inst: []const u8, name: []const u8) ?usize {
+        for (self.durables.items, 0..) |d, i| if (std.mem.eql(u8, d.inst, inst) and std.mem.eql(u8, d.name, name)) return i;
+        return null;
+    }
+
+    /// A durable process may start on `inst` (name free, under
+    /// limits.max_durable_procs; an ended one is dropped to make room).
+    fn durableRefusal(self: *Server, a: std.mem.Allocator, inst: []const u8, name: ?[]const u8) !?protocol.ErrorBody {
+        if (name) |n| if (self.findDurable(inst, n)) |i| {
+            const d = self.durables.items[i];
+            if (d.exec != null) return .{ .code = protocol.code.exists, .message = try std.fmt.allocPrint(a, "process '{s}' is already running on '{s}'; attach to it (proc.attach) or pick another name", .{ n, inst }) };
+            _ = self.durables.orderedRemove(i);
+            self.freeDurable(d);
+        };
+        const max = self.limits().l.max_durable_procs;
+        var n_inst: usize = 0;
+        var oldest_done: ?usize = null;
+        for (self.durables.items, 0..) |d, i| if (std.mem.eql(u8, d.inst, inst)) {
+            n_inst += 1;
+            if (d.exec == null and oldest_done == null) oldest_done = i;
+        };
+        if (n_inst < max) return null;
+        if (oldest_done) |i| {
+            self.freeDurable(self.durables.orderedRemove(i));
+            return null;
+        }
+        return .{ .code = protocol.code.limit_reached, .message = try std.fmt.allocPrint(a, "instance '{s}' has {d} durable processes running (limits.max_durable_procs)", .{ inst, max }) };
+    }
+
+    fn newDurable(self: *Server, e: *Exec, inst: []const u8, name: ?[]const u8, owner: u32) ?*Durable {
+        const d = self.gpa.create(Durable) catch return null;
+        const nm = if (name) |n| self.gpa.dupe(u8, n) catch null else std.fmt.allocPrint(self.gpa, "p{d}", .{e.id}) catch null;
+        const in = self.gpa.dupe(u8, inst) catch null;
+        if (nm == null or in == null) {
+            if (nm) |x| self.gpa.free(x);
+            if (in) |x| self.gpa.free(x);
+            self.gpa.destroy(d);
+            return null;
+        }
+        d.* = .{ .inst = in.?, .name = nm.?, .owner = owner, .ring = .{ .cap = @intCast(self.limits().l.proc_ring) }, .exec = e };
+        self.durables.append(self.gpa, d) catch {
+            self.freeDurable(d);
+            return null;
+        };
+        e.durable = d;
+        return d;
+    }
+
+    fn freeDurable(self: *Server, d: *Durable) void {
+        if (d.exec) |e| e.durable = null;
+        d.ring.deinit(self.gpa);
+        self.gpa.free(d.inst);
+        self.gpa.free(d.name);
+        self.gpa.destroy(d);
+    }
+
+    fn expireDurables(self: *Server, now: i64) void {
+        var i: usize = 0;
+        while (i < self.durables.items.len) {
+            const d = self.durables.items[i];
+            if (d.exec == null and now - d.done_ms >= durable_mod.keep_done_ms) {
+                _ = self.durables.orderedRemove(i);
+                self.freeDurable(d);
+            } else i += 1;
+        }
+    }
+
+    /// proc.attach: replay a durable process's ring from `since`, then
+    /// stream it live (or end with its exit status if it already ended).
+    fn procAttach(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request) !void {
+        const p = req.params;
+        const inst = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+        const name = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+        const idx = self.findDurable(inst, name) orelse return self.sendError(c, req.id, protocol.code.not_found, try std.fmt.allocPrint(a, "no durable process '{s}' on '{s}' (it may have ended more than 10 minutes ago, or the daemon restarted)", .{ name, inst }));
+        const d = self.durables.items[idx];
+        if (d.owner != c.uid and !self.isAdmin(c)) return self.sendError(c, req.id, protocol.code.permission_denied, "not your process");
+        if (d.exec) |e| if (e.conn_id != 0 and !(e.conn_id == c.id and e.req_id == req.id)) {
+            // Taken over: the previous client's attach ends.
+            if (self.conns.get(e.conn_id)) |old| {
+                var o = Obj.init(a);
+                try o.boolean(a, "detached", true);
+                try o.int(a, "offset", d.ring.total);
+                self.sendResult(old, e.req_id, o.value());
+            }
+            e.conn_id = 0;
+        };
+        var it = d.ring.from(protocol.getU64(p, "since") orelse 0);
+        while (it.next()) |pc| self.queue(c, .{ .chunk = .{ .id = req.id, .stream = if (pc.stream == .stdout) .stdout else .stderr, .data = pc.data } });
+        if (d.exec) |e| {
+            e.conn_id = c.id;
+            e.req_id = req.id;
+            return;
+        }
+        var o = Obj.init(a);
+        try o.int(a, "exit_code", d.exit_code);
+        if (d.signal != 0) try o.int(a, "signal", d.signal);
+        try o.int(a, "offset", d.ring.total);
+        try o.str(a, "proc", try a.dupe(u8, d.name));
+        self.sendResult(c, req.id, o.value());
+        _ = self.durables.orderedRemove(idx);
+        self.freeDurable(d);
     }
 
     /// Both write forms end here (raw bodies once fully read, so a denied
@@ -2248,11 +2725,12 @@ pub const Server = struct {
     fn enqueueTurn(self: *Server, c: *Conn, a: std.mem.Allocator, req_id: u64, name: []const u8, prompt: []const u8, timeout_s: ?u64, detach: bool, max_queued: u32) void {
         const ck = self.backend.turnCheck(a, name) orelse be.TurnCheck{};
         if (ck.err) |f| return self.sendFail(c, req_id, f);
-        if (prompt.len == 0 or prompt.len > 128 * 1024)
-            return self.sendError(c, req_id, protocol.code.bad_params, "prompt must be 1 byte to 128 KiB");
+        const lq = self.limits().l;
+        if (prompt.len == 0 or prompt.len > lq.max_prompt_upload)
+            return self.sendError(c, req_id, protocol.code.bad_params, std.fmt.allocPrint(a, "prompt must be 1 byte to {d} bytes (limits.max_prompt_upload)", .{lq.max_prompt_upload}) catch "prompt too large");
         if (self.turnq.count() >= max_queued)
             return self.sendError(c, req_id, protocol.code.limit_reached, std.fmt.allocPrint(a, "the turn queue is full ({d} waiting, governor.max_queued_turns); retry later", .{self.turnq.count()}) catch "the turn queue is full");
-        if (self.turnq_bytes + prompt.len > max_queued_prompt_bytes)
+        if (self.turnq_bytes + self.uploads.prompt_bytes + prompt.len > lq.max_queued_prompts)
             return self.sendError(c, req_id, protocol.code.limit_reached, "queued prompts hold too much memory; retry later");
         const nm = self.gpa.dupe(u8, name) catch return self.sendError(c, req_id, protocol.code.internal, "out of memory");
         const pr = self.gpa.dupe(u8, prompt) catch {
@@ -2907,8 +3385,9 @@ pub const Server = struct {
                         defer ar.deinit();
                         self.sendTurnEvents(e, c, sink.stdout(ar.allocator(), buf[0..r]));
                     } else sink.stderr(buf[0..r]);
-                } else if (c) |conn| {
-                    self.queue(conn, .{ .chunk = .{ .id = e.req_id, .stream = if (kind == .exec_out) .stdout else .stderr, .data = buf[0..r] } });
+                } else {
+                    if (e.durable) |d| d.ring.append(self.gpa, if (kind == .exec_out) .stdout else .stderr, buf[0..r]) catch {};
+                    if (c) |conn| self.queue(conn, .{ .chunk = .{ .id = e.req_id, .stream = if (kind == .exec_out) .stdout else .stderr, .data = buf[0..r] } });
                 }
             },
             .exec_pid => {
@@ -2963,6 +3442,21 @@ pub const Server = struct {
             return;
         }
         if (e.exited and e.out_fd < 0 and e.err_fd < 0) {
+            if (e.durable) |d| {
+                d.exit_code = e.exit_code;
+                d.signal = e.signal;
+                d.done_ms = loop_mod.nowMs();
+                d.exec = null;
+                e.durable = null;
+                if (c != null) {
+                    // Its client saw the end: nothing left to attach to.
+                    for (self.durables.items, 0..) |x, i| if (x == d) {
+                        _ = self.durables.orderedRemove(i);
+                        break;
+                    };
+                    self.freeDurable(d);
+                }
+            }
             if (c) |conn| {
                 if (e.stop_len > 0) {
                     self.sendError(conn, e.req_id, protocol.code.limit_reached, e.stop_msg[0..e.stop_len]);

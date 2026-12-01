@@ -17,6 +17,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const agents = @import("../agents/root.zig");
 const protocol = @import("../protocol/root.zig");
+const config = @import("../config/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const isolation = @import("../isolation/root.zig");
 const images = @import("../images/root.zig");
@@ -85,7 +86,7 @@ pub fn deinitRegistry(m: *Modules) void {
 /// Largest string carried in one event or result (bytes); longer ones are cut.
 pub const max_event_str: usize = 64 * 1024;
 /// The prompt is one argv element: under MAX_ARG_STRLEN (128 KiB) with a
-/// margin. Longer prompts would go through a file or stdin (not yet).
+/// margin. Longer prompts go on stdin (built-ins) or the adapter's mode.
 pub const max_prompt: usize = 128 * 1024 - 4096;
 /// A CLI session id: [A-Za-z0-9._:-], no leading '-', at most this long.
 pub const max_session: usize = 128;
@@ -1010,8 +1011,10 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const name = req.name;
     if (req.prompt.len == 0 or std.mem.indexOfScalar(u8, req.prompt, 0) != null)
         return be.fail(H, protocol.code.bad_params, "prompt must be 1 byte or more with no NUL");
-    if (req.prompt.len > max_prompt)
-        return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (it is passed as one command-line argument, limit 128 KiB)", .{ req.prompt.len, max_prompt });
+    // dx-limits: up to max_prompt on argv; longer (an uploaded prompt, up to
+    // limits.max_prompt_upload) goes to the CLI on stdin.
+    if (req.prompt.len > m.cfg.limits.max_prompt_upload)
+        return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (limits.max_prompt_upload)", .{ req.prompt.len, m.cfg.limits.max_prompt_upload });
     var meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
     var am = readMeta(m, a, name) orelse
         return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
@@ -1024,6 +1027,16 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // on `builtin`; `kind` names a generic adapter's admission class.
     const builtin = ad.builtin != null;
     const kind = ad.builtin orelse .claude;
+    // dx-limits + dx-harness: how the prompt (inline, or an uploaded prompt
+    // up to limits.max_prompt_upload) reaches the agent. A built-in takes it
+    // on argv up to max_prompt (one argv element) and on stdin past that; a
+    // configured adapter uses its `prompt` mode, and argv cannot carry more.
+    const delivery: agents.PromptMode = if (builtin)
+        (if (req.prompt.len > max_prompt) .stdin else .argv)
+    else
+        ad.prompt;
+    if (delivery == .argv and req.prompt.len > max_prompt)
+        return failMsg(a, protocol.code.too_large, "prompt is {d} bytes; agent '{s}' takes its prompt on argv, at most {d} bytes (one command-line argument); set prompt = \"stdin\" or \"file\" in [agents.{s}] for larger prompts", .{ req.prompt.len, ad.name, max_prompt, ad.name });
     // Notices for the turn's client, sent before the CLI's first event.
     var notices: std.ArrayList([]const u8) = .empty;
     if (meta.state == .evicted) {
@@ -1191,19 +1204,22 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .mcp = nat.mcp,
         .hooks = nat.hooks,
         .settings = nat.settings,
+        .prompt_stdin = delivery == .stdin,
     };
     // file / stdin prompts: a 0600 file in the agent home, rewritten every
     // turn (stdin: opened before the launch as the harness's stdin).
-    if (!builtin and ad.prompt != .argv) writeHomeFile(home_fd, .{ .path = agents.adapter.prompt_file_rel, .contents = req.prompt, .secret = true }, ids.uid, ids.gid) catch |e|
+    if (delivery != .argv) writeHomeFile(home_fd, .{ .path = agents.adapter.prompt_file_rel, .contents = req.prompt, .secret = true }, ids.uid, ids.gid) catch |e|
         return if (isDiskFull(e)) diskFullMsg(m, a, name, "agent home: write the prompt file", e) else failMsg(a, protocol.code.internal, "agent home: cannot write the prompt file ({s})", .{@errorName(e)});
     var stdin: isolation.Stdio = .devnull;
     var stdin_fd: i32 = -1;
     defer if (stdin_fd >= 0) fsx.closeFd(stdin_fd);
-    if (!builtin and ad.prompt == .stdin) {
-        const r = linux.openat(home_fd, agents.adapter.prompt_file_rel, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (delivery == .stdin) {
+        const r = fsx.openat2(home_fd, agents.adapter.prompt_file_rel, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
         if (linux.errno(r) != .SUCCESS) return failMsg(a, protocol.code.internal, "agent home: cannot open the prompt file ({s})", .{@tagName(linux.errno(r))});
         stdin_fd = @intCast(r);
         stdin = .{ .fd = stdin_fd };
+        // The open fd is all the CLI needs: the prompt does not stay on disk.
+        unlinkHomeFile(home_fd, agents.adapter.prompt_file_rel) catch {};
     }
     const plan = harness.planFor(a, &ad, spec, paths, cli_creds) catch |e| return switch (e) {
         error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
@@ -1329,7 +1345,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .warning = modules.describeReduced(a, child.reduced),
         },
         .sink = undefined,
-        .timeout_ms = if (req.timeout_s) |s| @min(s, 7 * 24 * 3600) * 1000 else m.cfg.agents.turn_timeout_ms,
+        .timeout_ms = if (req.timeout_s) |s| @min(s, 7 * 24 * 3600) * 1000 else config.effectiveTurnTimeoutMs(&m.cfg),
         .kill_fd = if (g) |grp| modules.dupFd(grp.fd) else -1,
     };
     m.oomWatch(name, &h.exec, oom_base);

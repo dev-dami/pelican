@@ -55,17 +55,51 @@ pub const commands = [_]Command{
     \\  pelican spawn helper --agent claude
     \\
     },
-    .{ .name = "exec", .group = .instances, .summary = "run a command inside an instance", .usage = "exec <name> -- <command> [args...]", .body =
+    .{ .name = "exec", .group = .instances, .summary = "run a command inside an instance", .usage = "exec <name> [--detach] [--name PROC] [--wake] -- <command> [args...]", .body =
     \\Runs <command> in instance <name> next to its program and streams its
     \\output. The exit code of pelican is the exit code of the command.
     \\A command killed for exceeding the memory cap exits 137 and pelican
     \\says so; raise the cap with `spawn --memory`.
     \\
+    \\  --detach      start it as a durable process and return at once; it
+    \\                runs on with its output kept (limits.proc_ring) and
+    \\                prints its name; follow it with `pelican attach`
+    \\  --name PROC   name the durable process (default p<n>); with or
+    \\                without --detach it survives this client exiting
+    \\  --wake        resume a hibernated instance first
+    \\
     \\Example:
     \\  pelican exec review-agent -- make test
+    \\  pelican exec review-agent --detach --name build -- make all
+    \\  pelican attach review-agent build
     \\
     },
-    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--timeout DURATION] [--detach] [--json]", .body =
+    .{ .name = "attach", .group = .instances, .summary = "follow a durable process started with exec --detach/--name", .usage = "attach <name> <proc> [--since N]", .body =
+    \\Replays the output a durable process kept (from byte N, default 0),
+    \\then streams the rest live. Exits with the process's exit code once it
+    \\ends. Attaching from another client takes the process over (this one
+    \\then stops, exit 0). A process that ended is kept 10 minutes for one
+    \\last attach. Durable processes are not kept across a daemon restart.
+    \\
+    \\  --since N   start the replay at byte offset N of its output
+    \\
+    },
+    .{ .name = "upload", .group = .instances, .summary = "stream a local file of any size into an instance", .usage = "upload <name> <local-file> <path> [--resume UPLOAD]", .body =
+    \\Copies <local-file> to <path> in the instance workspace in chunks, up
+    \\to limits.max_upload (4 GiB by default), checked against the
+    \\instance's storage limit as it arrives. The file appears at <path>
+    \\only once every byte arrived (it replaces a file there). The upload
+    \\id is printed first (stderr); if the transfer is cut off, run the same
+    \\command with --resume <id> within limits.upload_resume (10 min) to
+    \\send only the rest.
+    \\
+    \\  --resume UPLOAD   continue an interrupted upload at the daemon's offset
+    \\
+    \\Example:
+    \\  pelican upload helper ./dataset.tar data/dataset.tar
+    \\
+    },
+    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--timeout DURATION] [--wake] [--detach] [--json]", .body =
     \\Runs the instance's agent CLI (claude or codex) once, headless, on
     \\<prompt>, resuming the agent's session from the previous turn. The
     \\reply streams to stdout; tool calls and usage go to stderr. Between
@@ -77,8 +111,13 @@ pub const commands = [_]Command{
     \\Exit code: 0 when the agent reports success, 1 otherwise, 124 on a
     \\timeout.
     \\
+    \\  --prompt-file F   read the prompt from file F (then no <prompt>);
+    \\                    one over 124 KiB is sent by upload (up to
+    \\                    limits.max_prompt_upload, 8 MiB) and reaches the
+    \\                    agent on stdin
     \\  --timeout D       kill the turn (its whole process tree) after D,
     \\                    e.g. 90s, 10m (default: agents.turn_timeout)
+    \\  --wake            resume a hibernated instance first
     \\  --detach          return once the turn is queued or started; it
     \\                    runs on after the client exits (follow it to
     \\                    its end with pelican await --until result <name>)
