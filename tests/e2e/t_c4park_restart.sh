@@ -4,7 +4,8 @@
 #
 #   PELICAN=/path/to/pelican bash tests/e2e/t_c4park_restart.sh   # as root
 #
-#   G1 killed while parked, parking on: taken back parked; exec wakes it.
+#   G1 killed while parked, parking on: taken back parked; exec (re-adopted:
+#      refused) does not wake it, resume does.
 #   G2 marker on disk, group not frozen (killed between marker and freeze,
 #      or between thaw and unlink): marker dropped, not parked.
 #   G3 killed while parked, restarted with parking off: taken back, then
@@ -64,6 +65,9 @@ write_config() { # $1 = park_after ("" = parking off)
 [host]
 memory = "256MiB"
 
+[runtime]
+max_active_instances = 6
+
 [instance]
 memory_min = "16MiB"
 memory_default = "64MiB"
@@ -106,8 +110,12 @@ P spawn p1 --image minimal -- /bin/sh -c 'while :; do sleep 1; done' >/dev/null 
 if wait_state parked 15 && [[ -f $mk && "$(freeze_of)" == 1 ]]; then ok "parked: frozen, marker on disk"; else notok "parked (freeze=$(freeze_of))"; fi
 kill_daemon; m0="$(mark)"; start_daemon G1 || notok "restart G1"
 if since "$m0" | grep -q 'park: p1: parked before the restart; taken back' && [[ "$(freeze_of)" == 1 ]]; then ok "G1: taken back parked after restart"; else notok "G1 taken back"; diag "$(since "$m0" | grep -E 'p1' | tail -5)"; fi
+# A re-adopted program takes no exec (fresh launch needed): refused before
+# any wake, it stays parked. resume wakes it.
 out="$(P exec p1 -- /bin/true 2>&1)"; rc=$?
-if [[ $rc -eq 0 && "$(freeze_of)" == 0 && ! -f $mk ]]; then ok "G1: exec wakes it (thawed, marker gone)"; else notok "G1 exec wake (rc=$rc freeze=$(freeze_of))"; diag "$out"; fi
+if [[ $rc -ne 0 && $out == *"re-adopted"* && "$(freeze_of)" == 1 && -f $mk ]]; then ok "G1: exec into the re-adopted instance refused without waking it"; else notok "G1 exec refusal (rc=$rc freeze=$(freeze_of))"; diag "$out"; fi
+out="$(P resume p1 2>&1)"; rc=$?
+if [[ $rc -eq 0 && $out == *woken* && "$(freeze_of)" == 0 && ! -f $mk ]]; then ok "G1: resume wakes it (thawed, marker gone)"; else notok "G1 resume wake (rc=$rc freeze=$(freeze_of))"; diag "$out"; fi
 
 # ---- G2: marker, group not frozen ----
 write_config ""; P config reload >/dev/null 2>&1
@@ -133,10 +141,17 @@ kill_daemon; write_config ""
 : >"$smk"; sync
 m0="$(mark)"; start_daemon G4 || notok "restart G4"
 since "$m0" | grep -q 'storage: p1 was frozen for storage by the previous daemon' && since "$m0" | grep -q 'storage holds the freeze too' && ok "G4: both owners restored at startup" || { notok "G4 owners restored"; diag "$(since "$m0" | grep -E 'p1' | tail -6)"; }
-for _ in $(seq 100); do since "$m0" | grep -q 'storage: p1: thawed' && break; sleep 0.1; done
+# Either owner may let go first (startup scan vs park reload); the thaw
+# comes only from the second one: park first -> storage thaws it; storage
+# first -> it stays frozen (parked) until park wakes it.
+for _ in $(seq 100); do since "$m0" | grep -qE 'storage: p1: thawed|park: p1: woken' && break; sleep 0.1; done
 rel="$(since "$m0" | grep -n 'park: p1: park released' | head -1 | cut -d: -f1)"
 thw="$(since "$m0" | grep -n 'storage: p1: thawed' | head -1 | cut -d: -f1)"
-if [[ -n $rel && -n $thw && $rel -lt $thw ]] && ! since "$m0" | grep -q 'park: p1: woken'; then ok "G4: park let go first, the thaw waited for storage"; else notok "G4 order (park released line $rel, storage thawed line $thw)"; diag "$(since "$m0" | grep -E 'p1' | tail -6)"; fi
+srel="$(since "$m0" | grep -n 'storage: p1: storage released; stays frozen (parked)' | head -1 | cut -d: -f1)"
+pwk="$(since "$m0" | grep -n 'park: p1: woken' | head -1 | cut -d: -f1)"
+if [[ -n $rel && -n $thw && $rel -lt $thw && -z $pwk ]]; then ok "G4: park let go first, the thaw waited for storage"
+elif [[ -n $srel && -n $pwk && $srel -lt $pwk && -z $thw ]]; then ok "G4: storage let go first, it stayed frozen until park woke it"
+else notok "G4 order (park released $rel, storage thawed $thw, storage released $srel, park woken $pwk)"; diag "$(since "$m0" | grep -E 'p1' | tail -6)"; fi
 for _ in $(seq 30); do [[ "$(freeze_of)" == 0 ]] && break; sleep 0.1; done
 [[ "$(freeze_of)" == 0 && ! -f $mk && ! -f $smk ]] && ok "G4: thawed, both markers gone" || notok "G4 end state (freeze=$(freeze_of) park marker=$([[ -f $mk ]] && echo y) storage marker=$([[ -f $smk ]] && echo y))"
 
