@@ -100,6 +100,11 @@ pub const InstanceRow = struct {
     /// c4-park: "parked" or "reclaimed" ("" = live), bytes on swap.
     park: []const u8 = "",
     swap_bytes: u64 = 0,
+    /// dx-env: live named processes, agent sessions, and whether its
+    /// namespace anchor runs.
+    procs: u32 = 0,
+    sessions: u32 = 0,
+    anchor: bool = false,
     /// d5-fork: its checkpoints and their bytes.
     checkpoints: u64 = 0,
     checkpoint_bytes: u64 = 0,
@@ -159,6 +164,8 @@ pub const ProcRow = struct {
     attached: u32 = 0,
     restarts: u32 = 0,
     output_bytes: u64 = 0,
+    adopted: bool = false,
+    tty: bool = false,
 };
 
 /// dx-env: what `proc.start` asks for (the server parses the wire params).
@@ -168,7 +175,8 @@ pub const ProcStart = struct {
     env: []const []const u8 = &.{},
     cwd: ?[]const u8 = null,
     restart: []const u8 = "never",
-    pty: bool = false,
+    /// A terminal (feature `pty`): its window size.
+    pty: ?struct { rows: u16, cols: u16 } = null,
 };
 
 /// dx-env: a slice of a process's output ring (`proc.attach`).
@@ -523,6 +531,8 @@ pub const Backend = struct {
         proc_list: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8) Outcome([]const ProcRow) = null,
         proc_signal: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, signal: []const u8) Outcome(void) = null,
         proc_input: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, data: []const u8, eof: bool) Outcome(usize) = null,
+        /// A terminal's window size (feature `pty`).
+        proc_resize: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, rows: u16, cols: u16) Outcome(void) = null,
         /// Output of `proc` from byte offset `since` (at most `max`).
         proc_read: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize) Outcome(ProcChunk) = null,
         /// An attach began (up) or ended (down): bookkeeping only.

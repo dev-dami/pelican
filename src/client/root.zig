@@ -10,6 +10,7 @@ const help = @import("../cli/root.zig").help;
 const cfg_units = @import("../config/root.zig").units;
 
 pub const top = @import("top.zig");
+pub const term = @import("term.zig");
 
 pub const Client = struct {
     io: std.Io,
@@ -563,7 +564,7 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
         .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
         .turn => .{ .valued = &.{ "timeout", "session" }, .booleans = &.{ "json", "detach" } },
-        .proc_start => .{ .valued = &.{ "restart", "cwd", "env" } },
+        .proc_start => .{ .valued = &.{ "restart", "cwd", "env", "rows", "cols" }, .booleans = &.{"tty"} },
         .proc_list, .session_list => .{ .booleans = &.{"json"} },
         .proc_attach => .{ .valued = &.{"since"} },
         .proc_input => .{ .booleans = &.{"eof"} },
@@ -638,6 +639,12 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             try o.str(a, "name", p.pos.items[1]);
             try o.put(a, "argv", try strArray(a, p.rest));
             if (p.get("restart")) |v| try o.str(a, "restart", v);
+            if (p.get("tty") != null or p.get("rows") != null or p.get("cols") != null) {
+                var t = protocol.Obj.init(a);
+                try t.int(a, "rows", std.fmt.parseInt(u16, p.get("rows") orelse "24", 10) catch return error.BadArgs);
+                try t.int(a, "cols", std.fmt.parseInt(u16, p.get("cols") orelse "80", 10) catch return error.BadArgs);
+                try o.put(a, "pty", t.value());
+            }
             if (p.get("cwd")) |v| try o.str(a, "cwd", v);
             if (p.get("env")) |v| {
                 var list: std.ArrayList([]const u8) = .empty;
@@ -809,7 +816,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.pos.items.len == 1) try o.str(a, "name", p.pos.items[0]) else if (p.rest.len == 1) try o.str(a, "name", p.rest[0]) else return null;
             return o.value();
         },
-        .config_reload, .ping, .shutdown, .hello, .metrics => {
+        .config_reload, .ping, .shutdown, .hello, .metrics, .proc_resize => {
             if (args.len != 0) return error.BadArgs;
             return null;
         },
@@ -981,6 +988,12 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         else
             try w.writeAll("program: none (spawned without a command)\n");
     };
+    {
+        const np = protocol.getU64(row, "procs") orelse 0;
+        const ns = protocol.getU64(row, "sessions") orelse 0;
+        if (np > 0 or ns > 1 or protocol.getBool(row, "anchor") != null)
+            try w.print("env:     {d} process(es){s}, {d} session(s) (pelican proc ls / session ls {s})\n", .{ np, if (protocol.getBool(row, "anchor") orelse false) " + namespace anchor" else "", ns, protocol.getStr(row, "name") orelse "?" });
+    }
     if (protocol.getU64(row, "checkpoints")) |n| {
         var b7: [32]u8 = undefined;
         try w.print("checkpoints: {d} ({s}; pelican checkpoint list {s})\n", .{ n, fmtBytes(&b7, protocol.getU64(row, "checkpoint_bytes") orelse 0), protocol.getStr(row, "name") orelse "?" });

@@ -1860,8 +1860,15 @@ pub const Server = struct {
                 const argv = (try protocol.getStrArray(a, p, "argv")) orelse &.{};
                 if (argv.len == 0) return self.sendError(c, req.id, protocol.code.bad_params, "params.argv must be a non-empty array of strings");
                 const env = (try protocol.getStrArray(a, p, "env")) orelse &.{};
-                if (protocol.getField(p, "pty") != null) return self.sendError(c, req.id, protocol.code.unsupported, "proc.start with a pty is not supported by this daemon yet (feature pty absent)");
-                switch (f(self.backend.ptr, a, .{ .uid = c.uid, .gid = c.gid }, name, .{ .name = pname, .argv = argv, .env = env, .cwd = protocol.getStr(p, "cwd"), .restart = protocol.getStr(p, "restart") orelse "never" })) {
+                var pty: @FieldType(be.ProcStart, "pty") = null;
+                if (protocol.getField(p, "pty")) |pv| {
+                    if (pv != .object) return self.sendError(c, req.id, protocol.code.bad_params, "params.pty must be an object {rows, cols}");
+                    const rows = protocol.getU64(pv, "rows") orelse 24;
+                    const cols = protocol.getU64(pv, "cols") orelse 80;
+                    if (rows == 0 or cols == 0 or rows > 1000 or cols > 1000) return self.sendError(c, req.id, protocol.code.bad_params, "pty rows and cols must be 1..1000");
+                    pty = .{ .rows = @intCast(rows), .cols = @intCast(cols) };
+                }
+                switch (f(self.backend.ptr, a, .{ .uid = c.uid, .gid = c.gid }, name, .{ .name = pname, .argv = argv, .env = env, .cwd = protocol.getStr(p, "cwd"), .restart = protocol.getStr(p, "restart") orelse "never", .pty = pty })) {
                     .fail => |e| self.sendFail(c, req.id, e),
                     .ok => |pn| {
                         var o = Obj.init(a);
@@ -1892,6 +1899,8 @@ pub const Server = struct {
                             try o.int(a, "attached", r.attached);
                             try o.int(a, "restarts", r.restarts);
                             try o.int(a, "output_bytes", r.output_bytes);
+                            if (r.adopted) try o.boolean(a, "adopted", true);
+                            if (r.tty) try o.boolean(a, "tty", true);
                             try arr.append(o.value());
                         }
                         var o = Obj.init(a);
@@ -1942,6 +1951,19 @@ pub const Server = struct {
                         try o.int(a, "written", n);
                         self.sendResult(c, req.id, o.value());
                     },
+                }
+            },
+            .proc_resize => {
+                const f = self.backend.vt.proc_resize orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support proc.resize (feature pty)");
+                const name = protocol.getStr(p, "instance") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.instance is required");
+                if (!self.requireOwner(c, req.id, name)) return;
+                const pname = protocol.getStr(p, "proc") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.proc is required");
+                const rows = protocol.getU64(p, "rows") orelse 0;
+                const cols = protocol.getU64(p, "cols") orelse 0;
+                if (rows == 0 or cols == 0 or rows > 1000 or cols > 1000) return self.sendError(c, req.id, protocol.code.bad_params, "params.rows and params.cols must be 1..1000");
+                switch (f(self.backend.ptr, a, name, pname, @intCast(rows), @intCast(cols))) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => self.sendResult(c, req.id, Obj.init(a).value()),
                 }
             },
             .proc_signal => {
@@ -3555,6 +3577,9 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
         if (r.storage_reason.len > 0) try o.str(a, "storage_reason", r.storage_reason);
         if (r.storage_action.len > 0) try o.str(a, "storage_action", r.storage_action);
     }
+    if (r.procs > 0) try o.int(a, "procs", r.procs);
+    if (r.sessions > 0) try o.int(a, "sessions", r.sessions);
+    if (r.anchor) try o.boolean(a, "anchor", true);
     if (r.agent.len > 0) {
         try o.str(a, "agent", r.agent);
         if (r.agent_turn.len > 0) try o.str(a, "turn", r.agent_turn);

@@ -67,6 +67,8 @@ pub const Method = enum {
     proc_attach,
     proc_input,
     proc_signal,
+    /// A terminal's window size (feature `pty`).
+    proc_resize,
     /// Agent sessions of an instance (card dx-env, feature `sessions`).
     session_open,
     session_list,
@@ -80,6 +82,7 @@ pub const Method = enum {
         .{ .m = .proc_attach, .w = "proc.attach" },
         .{ .m = .proc_input, .w = "proc.input" },
         .{ .m = .proc_signal, .w = "proc.signal" },
+        .{ .m = .proc_resize, .w = "proc.resize" },
         .{ .m = .session_open, .w = "session.open" },
         .{ .m = .session_list, .w = "session.list" },
         .{ .m = .session_close, .w = "session.close" },
@@ -102,7 +105,7 @@ pub const Method = enum {
 
 /// Features of card dx-env this daemon implements (hello/status
 /// `features`; ADR 0002 "protocol negotiation").
-pub const env_features = [_][]const u8{ "proc", "sessions" };
+pub const env_features = [_][]const u8{ "proc", "pty", "sessions" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -627,6 +630,10 @@ const param_rules = [_]ParamRule{
     .{ .method = .proc_signal, .key = "instance", .kind = .string },
     .{ .method = .proc_signal, .key = "proc", .kind = .string },
     .{ .method = .proc_signal, .key = "signal", .kind = .string },
+    .{ .method = .proc_resize, .key = "instance", .kind = .string },
+    .{ .method = .proc_resize, .key = "proc", .kind = .string },
+    .{ .method = .proc_resize, .key = "rows", .kind = .uint },
+    .{ .method = .proc_resize, .key = "cols", .kind = .uint },
     .{ .method = .session_open, .key = "instance", .kind = .string },
     .{ .method = .session_open, .key = "session", .kind = .string },
     .{ .method = .session_open, .key = "agent", .kind = .string },

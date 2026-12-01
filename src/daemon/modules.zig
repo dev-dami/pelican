@@ -1734,6 +1734,10 @@ pub const Modules = struct {
         r.checkpoints = ck.n;
         r.checkpoint_bytes = ck.bytes;
         // a2-creds: agent kind + gateway usage; a codex ChatGPT login warns.
+        // dx-env: processes, sessions, anchor.
+        r.procs = @intCast(proc_mod.liveCount(self, r.name));
+        r.sessions = @intCast(session_mod.list(self, a, r.name).len);
+        if (self.holderInfo(r.name)) |h| r.anchor = h.anchor;
         if (turn_mod.readMeta(self, a, r.name)) |am| {
             r.agent = am.kind;
             r.agent_turn = turn_mod.turnState(self, r.name);
@@ -2744,6 +2748,9 @@ pub const Modules = struct {
         if (meta.state == .evicted) return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated" };
         if (self.rung == null) return .{ .code = protocol.code.unsupported, .message = "isolation rung unknown; see pelican doctor" };
         if (self.rung.? == .limits_only) return .{ .code = protocol.code.unsupported, .message = "named processes need a namespace anchor, which the limits_only rung has not; see pelican doctor" };
+        // A parked (frozen) instance is woken first: a process started into
+        // a frozen group would never run.
+        if (self.groupFor(name) != null) if (park_mod.ensureLaunchable(self, a, name, what)) |msg| return .{ .code = protocol.code.invalid_state, .message = msg };
         // A turn that runs on its own (no anchor) is the instance's only
         // namespace: a process joining it would die with the turn.
         if (self.turns.map.contains(name) and !self.procs.contains(name))
@@ -2928,6 +2935,7 @@ pub const Modules = struct {
         v.proc_list = procListVt;
         v.proc_signal = procSignalVt;
         v.proc_input = procInputVt;
+        v.proc_resize = procResizeVt;
         v.proc_read = procReadVt;
         v.proc_attached = procAttachedVt;
         v.session_open = sessionOpenVt;
@@ -2949,7 +2957,7 @@ pub const Modules = struct {
         defer self.releaseEvents();
         const restart = std.meta.stringToEnum(proc_mod.Restart, if (std.mem.eql(u8, spec.restart, "on-failure")) "on_failure" else spec.restart) orelse
             return be.fail([]const u8, protocol.code.bad_params, "restart must be never, on-failure or always");
-        return switch (proc_mod.start(self, a, caller, instance_name, .{ .name = spec.name, .argv = spec.argv, .env = spec.env, .cwd = spec.cwd, .restart = restart })) {
+        return switch (proc_mod.start(self, a, caller, instance_name, .{ .name = spec.name, .argv = spec.argv, .env = spec.env, .cwd = spec.cwd, .restart = restart, .pty = if (spec.pty) |t| .{ .rows = t.rows, .cols = t.cols } else null })) {
             .fail => |f| .{ .fail = f },
             .ok => |r| .{ .ok = r.proc },
         };
@@ -2962,7 +2970,7 @@ pub const Modules = struct {
             .ok => |r| r,
         };
         const out = a.alloc(be.ProcRow, rows.len) catch return be.fail([]const be.ProcRow, protocol.code.internal, "out of memory");
-        for (rows, out) |r, *o| o.* = .{ .name = r.name, .kind = r.kind, .state = r.state, .pid = r.pid, .started_ms = r.started_ms, .exit_code = r.exit_code, .signal = r.signal, .attached = r.attached, .restarts = r.restarts, .output_bytes = r.output_bytes };
+        for (rows, out) |r, *o| o.* = .{ .name = r.name, .kind = r.kind, .state = r.state, .pid = r.pid, .started_ms = r.started_ms, .exit_code = r.exit_code, .signal = r.signal, .attached = r.attached, .restarts = r.restarts, .output_bytes = r.output_bytes, .adopted = r.adopted, .tty = r.tty };
         return .{ .ok = out };
     }
 
@@ -2970,6 +2978,10 @@ pub const Modules = struct {
         const self = me(p);
         const s = proc_mod.parseSignal(sig) orelse return be.fail(void, protocol.code.bad_params, "signal must be TERM, KILL, INT, HUP, STOP or CONT");
         return proc_mod.signal(self, a, instance_name, proc_name, s);
+    }
+
+    fn procResizeVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, rows: u16, cols: u16) be.Outcome(void) {
+        return proc_mod.resize(me(p), a, instance_name, proc_name, rows, cols);
     }
 
     fn procInputVt(p: *anyopaque, a: std.mem.Allocator, instance_name: []const u8, proc_name: []const u8, data: []const u8, eof: bool) be.Outcome(usize) {

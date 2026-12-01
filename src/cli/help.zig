@@ -91,15 +91,29 @@ pub const commands = [_]Command{
     \\  pelican turn helper "add a README with build steps"
     \\
     },
-    .{ .name = "proc start", .group = .instances, .summary = "start a named process (a service) in an instance", .usage = "proc start <name> <proc> [--restart never|on-failure|always] [--cwd DIR] [--env K=V,...] -- <command> [args...]", .body =
+    .{ .name = "proc start", .group = .instances, .summary = "start a named process (a service) in an instance", .usage = "proc start <name> <proc> [--restart never|on-failure|always] [--cwd DIR] [--env K=V,...] [--tty] [--rows N] [--cols N] -- <command> [args...]", .body =
     \\Starts <command> as process <proc> inside instance <name>: it joins the
     \\instance's namespaces (its program, or a small namespace anchor that
     \\an agent instance starts on demand) and its own cgroup leaf p-<proc>.
     \\It runs on after the client exits; its output is kept in a 1 MiB ring
-    \\that `proc attach` replays. --cwd is relative to /workspace.
+    \\that `proc attach` replays (a service's output also goes to a file, so
+    \\it survives a daemon restart). --cwd is relative to /workspace.
+    \\--tty gives it a terminal (a pty, --rows x --cols, default 24x80)
+    \\instead of pipes; `pelican term` attaches to one interactively.
     \\
     \\Example:
     \\  pelican proc start helper web -- python3 -m http.server 8000
+    \\
+    },
+    .{ .name = "term", .group = .instances, .summary = "an interactive terminal in an instance", .usage = "term <name> [<proc>] [-- <command> [args...]]", .body =
+    \\Attaches this terminal (raw mode) to terminal process <proc> of
+    \\instance <name>; without <proc> it starts a new one, `term-<n>`,
+    \\running <command> (default: sh). Window size changes follow. The
+    \\process ends when its shell exits; closing the client detaches (the
+    \\process runs on; `pelican term <name> <proc>` reattaches).
+    \\
+    \\Example:
+    \\  pelican term helper
     \\
     },
     .{ .name = "proc ls", .group = .instances, .summary = "list an instance's processes", .usage = "proc ls <name> [--json]" },
