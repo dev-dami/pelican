@@ -91,8 +91,13 @@ const GiB: u64 = 1 << 30;
 /// Agent kinds the learner keeps apart (index = @intFromEnum).
 pub const Kind = enum(u1) { claude, codex };
 
-/// Spike priors (ADR 0001): live memory per turn, CPU-s per turn, turn wall.
-pub const default_m_live = [2]u64{ 128 * MiB, 40 * MiB };
+/// Priors: live memory per turn, CPU-s per turn, turn wall. The memory
+/// priors (jf2-mem) are the real CLIs' turn peak (memory.peak of the
+/// turn's cgroup, mock LLM turn with one tool call, this agent image):
+/// claude 120-121 MiB, codex 29-34 MiB [observed], plus 40 MiB for the
+/// tools a turn runs. The spike's 128 / 40 MiB let a cold learner admit
+/// turns that then sat at memory.high (jf2-chaos judge).
+pub const default_m_live = [2]u64{ 160 * MiB, 72 * MiB };
 pub const default_c_turn_us = [2]u64{ 2_800_000, 1_500_000 };
 pub const default_t_turn_ms: u64 = 14_000;
 /// Hard cap on K whatever the inputs say.
@@ -102,7 +107,7 @@ pub const k_cap: u32 = 4096;
 pub const Config = struct {
     /// 0 = auto (K from memory and CPU).
     max_live_turns: u32 = 0,
-    /// Live memory per turn; 0 = per agent (claude 128 MiB, codex 40 MiB).
+    /// Live memory per turn; 0 = per agent (claude 160 MiB, codex 72 MiB).
     /// Also the learner's prior.
     turn_memory_estimate: u64 = 0,
     /// PSI full avg10 (%) of the parent cgroup at or above which no turn
@@ -194,6 +199,144 @@ pub const Learner = struct {
     }
     pub fn mixCpu(l: *const Learner) u64 {
         return mix(l.claude_share, l.c_turn_us[0], l.c_turn_us[1]);
+    }
+
+    /// A live turn's memory peak so far (jf2-mem): learned before the turn
+    /// ends, so a turn that stalls, fails or times out still teaches m_live,
+    /// and a cold learner (fresh install) catches up during the first wave.
+    /// Memory only, raise only (a turn still running has not reached its
+    /// peak yet), with the same bounds as `observe`: clamped to the prior's
+    /// band, one EWMA step of 1/4 (at most 1.41x), weighed down for an
+    /// instance that gave some of the last 8 samples. The caller feeds each
+    /// turn at most a few times (on each growth past its reservation).
+    pub fn observeLive(l: *Learner, cfg: Config, kind: Kind, peak: u64, inst: u64) void {
+        const i = @intFromEnum(kind);
+        const cur = l.mLive(cfg, kind);
+        if (peak <= cur) return;
+        const pm = cfg.prior(kind);
+        var same: u32 = 0;
+        if (inst != 0) for (l.recent) |r| {
+            same += @intFromBool(r == inst);
+        };
+        const w = 0.25 / @as(f64, @floatFromInt(1 + same));
+        const x = std.math.clamp(peak, @max(pm / 4, 4 * MiB), pm *| 8);
+        l.m_live[i] = @max(cur, logStep(cur, x, w));
+    }
+
+    /// The persisted form (`encode` / `decode`): the learned estimates, so a
+    /// daemon restart does not drop back to the priors (jf2-mem).
+    pub const Saved = struct {
+        v: u32 = 1,
+        m_live: [2]u64 = .{ 0, 0 },
+        c_turn_us: [2]u64 = default_c_turn_us,
+        t_turn_ms: u64 = default_t_turn_ms,
+        turns: [2]u64 = .{ 0, 0 },
+        claude_share: f64 = 0.5,
+    };
+
+    pub fn encode(l: *const Learner, a: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        const sv: Saved = .{ .m_live = l.m_live, .c_turn_us = l.c_turn_us, .t_turn_ms = l.t_turn_ms, .turns = l.turns, .claude_share = l.claude_share };
+        return std.json.Stringify.valueAlloc(a, sv, .{});
+    }
+
+    /// A learner from a saved file, or null if it is not one (unknown
+    /// version, bad JSON). Every value is clamped to the band `observe`
+    /// allows around the current priors, so a hand-edited or stale file
+    /// (priors changed since) cannot set K to anything `observe` could not.
+    pub fn decode(cfg: Config, a: std.mem.Allocator, bytes: []const u8) ?Learner {
+        const p = std.json.parseFromSlice(Saved, a, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+        defer p.deinit();
+        const sv = p.value;
+        if (sv.v != 1) return null;
+        var l: Learner = .{};
+        for (0..2) |i| {
+            const pm = cfg.prior(@enumFromInt(i));
+            if (sv.m_live[i] > 0) l.m_live[i] = std.math.clamp(sv.m_live[i], @max(pm / 4, 4 * MiB), pm *| 8);
+            l.c_turn_us[i] = std.math.clamp(sv.c_turn_us[i], 10_000, 600_000_000);
+            l.turns[i] = sv.turns[i];
+        }
+        l.t_turn_ms = std.math.clamp(sv.t_turn_ms, 500, 3_600_000);
+        l.claude_share = if (std.math.isFinite(sv.claude_share)) std.math.clamp(sv.claude_share, 0, 1) else 0.5;
+        return l;
+    }
+};
+
+/// Margin a live turn's reservation keeps over its peak when it grows.
+pub fn growMargin(peak: u64) u64 {
+    return @max(peak / 8, 16 * MiB);
+}
+
+/// A live turn's reservation after a sample (jf2-mem: the reservation is a
+/// floor, never a ceiling). Past its reservation, a turn's reservation
+/// grows in place to its peak plus a margin, capped at the instance's
+/// memory_max (0 = none); it never shrinks while the turn runs. Admission
+/// counts it (outstanding growth, governor floors), so new turns hold
+/// while live ones grow.
+pub fn grownReserve(reserve: u64, peak: u64, memory_max: u64) u64 {
+    if (peak <= reserve) return reserve;
+    const want = peak +| growMargin(peak);
+    const capped = if (memory_max > 0) @min(want, memory_max) else want;
+    return @max(reserve, capped);
+}
+
+/// Stall detection for a live turn (jf2-mem). A turn throttled at its
+/// memory.high with no room to grow makes no progress and would only run
+/// to turn_timeout. Each tick the daemon feeds the instance cgroup's
+/// memory.events `high` count, its memory.pressure full avg10 and whether
+/// the pool has headroom left for it. A turn counts as stalling while all
+/// three hold: `high` events rise at stall_high_rate per second or more,
+/// PSI full avg10 is at or over stall_psi_full, and the pool has no
+/// headroom. Stalling for stall_report_ms reports it (`turn.stalled`);
+/// for stall_fail_ms the turn fails ("turn stalled: out of memory
+/// headroom"). One tick that does not stall resets the clock.
+pub const stall_high_rate: u64 = 50;
+pub const stall_psi_full: f32 = 40;
+pub const stall_report_ms: i64 = 20_000;
+pub const stall_fail_ms: i64 = 60_000;
+
+pub const Stall = struct {
+    since_ms: ?i64 = null,
+    last_ms: ?i64 = null,
+    last_high: u64 = 0,
+    reported: bool = false,
+
+    pub const Sample = struct {
+        now_ms: i64,
+        /// memory.events `high` (cumulative).
+        high_events: u64,
+        /// memory.pressure full avg10 (%) of the instance; NaN = unknown.
+        psi_full: f32,
+        /// The pool has no room to raise this turn's memory.high.
+        pool_tight: bool,
+    };
+    pub const Step = enum { ok, stalling, report, fail };
+
+    pub fn step(s: *Stall, x: Sample) Step {
+        const prev_ms = s.last_ms;
+        const prev_high = s.last_high;
+        s.last_ms = x.now_ms;
+        s.last_high = x.high_events;
+        const dt = if (prev_ms) |p| x.now_ms - p else 0;
+        const rising = dt > 0 and x.high_events >= prev_high and
+            (x.high_events - prev_high) * 1000 >= stall_high_rate * @as(u64, @intCast(dt));
+        // Unknown PSI does not count as a stall: failing a turn needs proof.
+        const psi = x.psi_full >= stall_psi_full;
+        if (!(rising and psi and x.pool_tight)) {
+            s.since_ms = null;
+            s.reported = false;
+            return .ok;
+        }
+        const since = s.since_ms orelse blk: {
+            s.since_ms = prev_ms orelse x.now_ms;
+            break :blk s.since_ms.?;
+        };
+        const held = x.now_ms - since;
+        if (held >= stall_fail_ms) return .fail;
+        if (held >= stall_report_ms and !s.reported) {
+            s.reported = true;
+            return .report;
+        }
+        return .stalling;
     }
 };
 
@@ -576,15 +719,15 @@ test "K from RAM vs CPU: the spike cgroup is CPU bound, a small-RAM box memory b
     const spike = limit(.{}, &l, .{ .pool = 1536 * MiB, .cpus = 2 });
     try testing.expectEqual(Binding.cpu, spike.binding);
     try testing.expectEqual(@as(u32, 13), spike.k_cpu);
-    try testing.expectEqual(@as(u32, 18), spike.k_mem);
+    try testing.expectEqual(@as(u32, 13), spike.k_mem);
     try testing.expectEqual(@as(u32, 13), spike.k);
     // 512 MiB, 8 CPUs: memory binds.
     const small = limit(.{}, &l, .{ .pool = 512 * MiB, .cpus = 8 });
     try testing.expectEqual(Binding.memory, small.binding);
-    try testing.expectEqual(@as(u32, 6), small.k);
-    // All-claude: 128 MiB each.
+    try testing.expectEqual(@as(u32, 4), small.k);
+    // All-claude: 160 MiB each.
     const cl: Learner = .{ .claude_share = 1 };
-    try testing.expectEqual(@as(u32, 12), limit(.{}, &cl, .{ .pool = 1536 * MiB, .cpus = 64 }).k_mem);
+    try testing.expectEqual(@as(u32, 9), limit(.{}, &cl, .{ .pool = 1536 * MiB, .cpus = 64 }).k_mem);
     // Config wins; estimate override changes k_mem.
     try testing.expectEqual(@as(u32, 2), limit(.{ .max_live_turns = 2 }, &l, .{ .pool = 64 * GiB, .cpus = 64 }).k);
     try testing.expectEqual(Binding.config, limit(.{ .max_live_turns = 2 }, &l, .{ .pool = 64 * GiB, .cpus = 64 }).binding);
@@ -705,10 +848,10 @@ test "gate: the memory reservation counts what live turns may still grow into" {
     const lim = limit(.{ .max_live_turns = 100 }, &l, .{ .pool = 8 * GiB, .cpus = 4 });
     const g: Gate = .{};
     var in: Inputs = .{ .pool = 1 * GiB, .high = 1000 * MiB, .used = 700 * MiB, .cpus = 4, .live = 2 };
-    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude)); // 700 + 128
-    in.outstanding = 200 * MiB; // 700 + 200 + 128 > 1000
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude)); // 700 + 160
+    in.outstanding = 200 * MiB; // 700 + 200 + 160 > 1000
     try testing.expectEqual(Verdict.memory, g.decide(cfg, &l, lim, in, .claude));
-    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex)); // 700 + 200 + 40
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex)); // 700 + 200 + 72
     in.used = 0; // unknown: no check
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
 }
@@ -756,11 +899,11 @@ test "gate: governor floors in use plus the stored reservation must fit the floo
     const l: Learner = .{};
     const lim = limit(.{ .max_live_turns = 100 }, &l, .{ .pool = 8 * GiB, .cpus = 4 });
     const g: Gate = .{};
-    var in: Inputs = .{ .pool = 1200 * MiB, .cpus = 4, .live = 0, .floors = 904 * MiB, .floor_pool = 944 * MiB };
-    try testing.expectEqual(Verdict.floors, g.decide(cfg, &l, lim, in, .claude)); // 904 + 128
+    var in: Inputs = .{ .pool = 1200 * MiB, .cpus = 4, .live = 0, .floors = 904 * MiB, .floor_pool = 976 * MiB };
+    try testing.expectEqual(Verdict.floors, g.decide(cfg, &l, lim, in, .claude)); // 904 + 160
     try testing.expect(Verdict.floors.kindBound());
-    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex)); // 904 + 40 = 944
-    in.reserve = 41 * MiB; // a stored reservation wins over the kind's estimate
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex)); // 904 + 72 = 976
+    in.reserve = 73 * MiB; // a stored reservation wins over the kind's estimate
     try testing.expectEqual(Verdict.floors, g.decide(cfg, &l, lim, in, .codex));
     in.floor_pool = std.math.maxInt(u64); // unknown: no check
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
@@ -771,7 +914,7 @@ test "learning: clamped, smoothed, converges; K follows" {
     var l: Learner = .{};
     // One absurd turn moves the estimate only within the clamp band.
     l.observe(cfg, .{ .kind = .claude, .cpu_usec = 1 << 60, .peak = 1 << 60, .wall_ms = 1 << 40 });
-    try testing.expect(l.mLive(cfg, .claude) <= 128 * MiB / 2 + 128 * MiB * 8 / 2);
+    try testing.expect(l.mLive(cfg, .claude) <= 160 * MiB * 2);
     try testing.expect(l.c_turn_us[0] <= 600_000_000);
     try testing.expect(l.t_turn_ms <= 3_600_000);
     // Then steady 200 MiB / 4 CPU-s / 20 s turns: converges.
@@ -789,7 +932,7 @@ test "learning: clamped, smoothed, converges; K follows" {
     const before = l.mLive(cfg, .claude);
     l.observe(cfg, .{ .kind = .claude, .cpu_usec = 4_000_000, .peak = 0, .wall_ms = 20_000 });
     try testing.expectEqual(before, l.mLive(cfg, .claude));
-    try testing.expectEqual(@as(u64, 40 * MiB), l.mLive(cfg, .codex));
+    try testing.expectEqual(@as(u64, 72 * MiB), l.mLive(cfg, .codex));
     // Tiny peaks are clamped up (prior / 4).
     var l2: Learner = .{};
     for (0..60) |_| l2.observe(cfg, .{ .kind = .codex, .cpu_usec = 1, .peak = 1, .wall_ms = 1 });
@@ -805,7 +948,7 @@ test "gate: the first turn bypasses PSI, never the parent's memory headroom" {
     var in: Inputs = .{ .pool = 8 * GiB, .cpus = 4, .live = 0, .cpu_psi = 99, .mem_psi = 99 };
     g.update(cfg, in);
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude)); // PSI bypassed
-    in.headroom = 100 * MiB; // claude needs 128 MiB, codex 40 MiB
+    in.headroom = 100 * MiB; // claude needs 160 MiB, codex 72 MiB
     try testing.expectEqual(Verdict.headroom, g.decide(cfg, &l, lim, in, .claude));
     try testing.expect(Verdict.headroom.kindBound());
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .codex));
@@ -814,7 +957,7 @@ test "gate: the first turn bypasses PSI, never the parent's memory headroom" {
     in.cpu_psi = 0;
     in.mem_psi = 0;
     g.update(cfg, in);
-    in.outstanding = 70 * MiB; // 70 + 40 > 100
+    in.outstanding = 70 * MiB; // 70 + 72 > 100
     try testing.expectEqual(Verdict.headroom, g.decide(cfg, &l, lim, in, .codex));
     in.headroom = std.math.maxInt(u64); // unknown / no memory.max
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
@@ -828,7 +971,7 @@ test "learning: a 600 CPU-s outlier moves K by a small factor; one instance's in
     l.observe(cfg, .{ .kind = .claude, .cpu_usec = 600_000_000, .peak = 8 * GiB, .wall_ms = 14_000, .inst = 7 });
     const k1 = limit(cfg, &l, in).k_cpu;
     try testing.expect(k1 * 3 >= k0 * 2); // under 1.5x
-    try testing.expect(l.mLive(cfg, .claude) <= 128 * MiB * 3 / 2);
+    try testing.expect(l.mLive(cfg, .claude) <= 160 * MiB * 3 / 2);
     // Eight more from the same instance move far less than eight from
     // eight different instances.
     var one: Learner = .{ .claude_share = 1 };
@@ -839,6 +982,120 @@ test "learning: a 600 CPU-s outlier moves K by a small factor; one instance's in
     }
     try testing.expect(one.c_turn_us[0] * 2 < many.c_turn_us[0]);
     try testing.expect(limit(cfg, &one, in).k_cpu * 4 >= k0); // within 4x after 8 outliers
+}
+
+test "jf2-mem: a live turn past its reservation grows it in place (peak + margin, capped at memory_max, never down)" {
+    try testing.expectEqual(@as(u64, 72 * MiB), grownReserve(72 * MiB, 60 * MiB, 256 * MiB)); // under: unchanged
+    try testing.expectEqual(@as(u64, 160 * MiB + 20 * MiB), grownReserve(72 * MiB, 160 * MiB, 256 * MiB)); // + 1/8
+    try testing.expectEqual(@as(u64, 40 * MiB + 16 * MiB), grownReserve(32 * MiB, 40 * MiB, 0)); // margin floor 16 MiB
+    try testing.expectEqual(@as(u64, 256 * MiB), grownReserve(160 * MiB, 250 * MiB, 256 * MiB)); // capped
+    try testing.expectEqual(@as(u64, 300 * MiB), grownReserve(300 * MiB, 290 * MiB, 256 * MiB)); // never down
+    // The grown reservation holds new turns: outstanding is reserve - cur.
+    const cfg: Config = .{};
+    const l: Learner = .{};
+    const lim = limit(.{ .max_live_turns = 100 }, &l, .{ .pool = 8 * GiB, .cpus = 4 });
+    const g: Gate = .{};
+    const r = grownReserve(72 * MiB, 200 * MiB, 256 * MiB);
+    var in: Inputs = .{ .pool = 1 * GiB, .headroom = 400 * MiB, .cpus = 4, .live = 1, .outstanding = 72 * MiB - 60 * MiB };
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude)); // 12 + 160 <= 400
+    in.outstanding = r - 60 * MiB; // the live turn grew: 165 + 160 <= 400 still
+    try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
+    in.headroom = 300 * MiB; // 165 + 160 > 300
+    try testing.expectEqual(Verdict.headroom, g.decide(cfg, &l, lim, in, .claude));
+}
+
+test "jf2-mem: live peaks raise m_live with bounded influence, never lower it" {
+    const cfg: Config = .{};
+    var l: Learner = .{};
+    l.observeLive(cfg, .codex, 30 * MiB, 1); // under the estimate: nothing
+    try testing.expectEqual(@as(u64, 72 * MiB), l.mLive(cfg, .codex));
+    l.observeLive(cfg, .codex, 8 * GiB, 1); // one huge sample: at most 1.41x
+    const one = l.mLive(cfg, .codex);
+    try testing.expect(one > 72 * MiB and one <= 72 * MiB * 142 / 100);
+    // Many instances at ~190 MiB: converges toward it within a wave.
+    for (0..24) |i| l.observeLive(cfg, .codex, 190 * MiB, 100 + i);
+    try testing.expect(l.mLive(cfg, .codex) > 170 * MiB and l.mLive(cfg, .codex) <= 190 * MiB);
+    // One busy instance alone moves it less than many.
+    var a: Learner = .{};
+    var b: Learner = .{};
+    for (0..8) |i| {
+        a.observe(cfg, .{ .kind = .codex, .cpu_usec = 1_000_000, .peak = 0, .wall_ms = 9000, .inst = 7 });
+        b.observe(cfg, .{ .kind = .codex, .cpu_usec = 1_000_000, .peak = 0, .wall_ms = 9000, .inst = 200 + i });
+    }
+    a.observeLive(cfg, .codex, 190 * MiB, 7);
+    b.observeLive(cfg, .codex, 190 * MiB, 7);
+    try testing.expect(a.mLive(cfg, .codex) < b.mLive(cfg, .codex));
+}
+
+test "jf2-mem: learned estimates survive a restart (encode / decode), clamped; a bad file is ignored" {
+    const gpa = testing.allocator;
+    const cfg: Config = .{};
+    var l: Learner = .{};
+    for (0..30) |_| l.observe(cfg, .{ .kind = .claude, .cpu_usec = 3_000_000, .peak = 230 * MiB, .wall_ms = 11_000 });
+    for (0..30) |_| l.observe(cfg, .{ .kind = .codex, .cpu_usec = 1_000_000, .peak = 170 * MiB, .wall_ms = 9_000 });
+    const blob = try l.encode(gpa);
+    defer gpa.free(blob);
+    const back = Learner.decode(cfg, gpa, blob).?;
+    try testing.expectEqual(l.m_live, back.m_live);
+    try testing.expectEqual(l.c_turn_us, back.c_turn_us);
+    try testing.expectEqual(l.t_turn_ms, back.t_turn_ms);
+    try testing.expectEqual(l.turns, back.turns);
+    const in: Inputs = .{ .pool = 1000 * MiB, .cpus = 4 };
+    try testing.expectEqual(limit(cfg, &l, in).k, limit(cfg, &back, in).k);
+    try testing.expect(limit(cfg, &back, in).k < limit(cfg, &Learner{}, in).k); // not the priors
+    // Out-of-band values are clamped to what observe allows.
+    const wild = Learner.decode(cfg, gpa, "{\"v\":1,\"m_live\":[1,99999999999999],\"c_turn_us\":[0,0],\"t_turn_ms\":0,\"turns\":[3,4],\"claude_share\":7}").?;
+    try testing.expectEqual(@as(u64, 40 * MiB), wild.m_live[0]);
+    try testing.expectEqual(@as(u64, 72 * MiB * 8), wild.m_live[1]);
+    try testing.expectEqual(@as(u64, 10_000), wild.c_turn_us[0]);
+    try testing.expectEqual(@as(u64, 500), wild.t_turn_ms);
+    try testing.expectEqual(@as(f64, 1), wild.claude_share);
+    try testing.expect(Learner.decode(cfg, gpa, "{\"v\":2}") == null);
+    try testing.expect(Learner.decode(cfg, gpa, "not json") == null);
+    try testing.expectEqual(@as(u64, 0), Learner.decode(cfg, gpa, "{\"v\":1}").?.m_live[0]); // none learned
+}
+
+test "jf2-mem: stall detection from a fake memory.events / PSI source: report at 20 s, fail at 60 s, reset on progress" {
+    var st: Stall = .{};
+    var t: i64 = 0;
+    var high: u64 = 0;
+    // Throttled, PSI full high, pool tight: 1 s ticks, +2000 high events/s.
+    var reported_at: ?i64 = null;
+    var failed_at: ?i64 = null;
+    while (t <= 70_000) : (t += 1000) {
+        const v = st.step(.{ .now_ms = t, .high_events = high, .psi_full = 90, .pool_tight = true });
+        if (v == .report) reported_at = t;
+        if (v == .fail and failed_at == null) failed_at = t;
+        high += 2000;
+    }
+    try testing.expectEqual(@as(?i64, stall_report_ms), reported_at);
+    try testing.expectEqual(@as(?i64, stall_fail_ms), failed_at);
+    // Any one condition missing is not a stall, and resets the clock.
+    const Case = struct { rate: u64, psi: f32, tight: bool };
+    for ([_]Case{
+        .{ .rate = 10, .psi = 90, .tight = true }, // few high events: it progresses
+        .{ .rate = 2000, .psi = 10, .tight = true }, // no stall time
+        .{ .rate = 2000, .psi = std.math.nan(f32), .tight = true }, // unknown PSI: no proof
+        .{ .rate = 2000, .psi = 90, .tight = false }, // the pool can still grow it
+    }) |c| {
+        var s2: Stall = .{};
+        var h: u64 = 0;
+        var tt: i64 = 0;
+        while (tt <= 70_000) : (tt += 1000) {
+            try testing.expectEqual(Stall.Step.ok, s2.step(.{ .now_ms = tt, .high_events = h, .psi_full = c.psi, .pool_tight = c.tight }));
+            h += c.rate;
+        }
+    }
+    var s3: Stall = .{};
+    var h3: u64 = 0;
+    var t3: i64 = 0;
+    while (t3 <= 50_000) : (t3 += 1000) {
+        const tight = t3 != 30_000; // one tick of room at 30 s
+        const v = s3.step(.{ .now_ms = t3, .high_events = h3, .psi_full = 90, .pool_tight = tight });
+        if (t3 == 30_000) try testing.expectEqual(Stall.Step.ok, v);
+        if (t3 == 50_000) try testing.expectEqual(Stall.Step.report, v); // clock restarted at 30 s
+        h3 += 2000;
+    }
 }
 
 fn notBusy(_: void, _: []const u8) bool {
