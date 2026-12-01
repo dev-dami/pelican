@@ -18,6 +18,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const proxy = @import("proxy.zig");
 const dns = @import("dns.zig");
+const policy = @import("policy.zig");
 const IpAddress = std.Io.net.IpAddress;
 const fd_t = linux.fd_t;
 const tls = std.crypto.tls;
@@ -74,6 +75,9 @@ pub const Upstream = struct {
     /// Plain http to this IP literal is allowed (a `local` provider at an
     /// address the operator wrote down; no name, so no DNS rebinding).
     plain_ok: bool = false,
+    /// https: the operator allowed a loopback / private / link-local
+    /// address (`allow_private = true`); refused otherwise (dx-secrets r1).
+    allow_private: bool = false,
 };
 
 pub const UpstreamError = error{ BadUpstream, PlainHttpRefused };
@@ -139,6 +143,9 @@ pub const max_head = 16 * 1024;
 pub const max_headers = 100;
 /// Largest real credential carried in a header.
 pub const max_key = 16 * 1024;
+/// Longest wire form of a key (percent-encoded: 3 bytes per byte, or a
+/// header value with its scheme).
+pub const max_form = 3 * max_key + 128;
 
 pub const Header = struct { name: []const u8, value: []const u8 };
 
@@ -426,6 +433,11 @@ pub const ProviderRoute = struct {
     scopes: []const *Ledger.Entry = &.{},
     /// The v0.2 built-in this is (its `[agents.gateway] extra_paths`).
     builtin: ?Provider = null,
+    /// Every wire form of this route's key the gateway itself produces (the
+    /// raw key, base64 of a Basic credential, the percent-encoded query
+    /// value, the full header value): scrubbed from its responses, set by
+    /// the gateway (`wireForms`).
+    forms: []const []const u8 = &.{},
 };
 
 /// A request target split by route: the provider (or secret) name, the
@@ -554,6 +566,105 @@ pub fn topString(field: []const u8, body: []const u8) ?[]const u8 {
         }
     }
     return null;
+}
+
+pub const BodyCheck = union(enum) {
+    /// The top-level "model" string (decoded), if any.
+    ok: ?[]const u8,
+    refuse: []const u8,
+};
+
+/// Parse a request body fully as JSON (dx-secrets r1): a model allowlist
+/// (`need_model`) needs a top-level object with no duplicate top-level key
+/// (escapes decoded, so `"m\u006fdel"` is a duplicate of `"model"`) and a
+/// "model" string; a metered route's `cap_field` must be written plainly
+/// (no escape in its name) with a plain non-negative integer value. A
+/// body that is not JSON is refused under a model allowlist and, on a
+/// metered route, when it looks like JSON (starts with '{'); other
+/// bodies (multipart uploads) pass a metered route unread.
+pub fn inspectBody(a: std.mem.Allocator, body: []const u8, cap_field: []const u8, need_model: bool) BodyCheck {
+    const trimmed = std.mem.trimStart(u8, body, " \t\r\n");
+    const looks_json = trimmed.len > 0 and trimmed[0] == '{';
+    if (!need_model and (!looks_json or cap_field.len == 0)) return .{ .ok = null };
+    if (!looks_json) return .{ .refuse = "the body must be a JSON object (a model allowlist reads its top-level \"model\")" };
+    var sc = std.json.Scanner.initCompleteInput(a, body);
+    defer sc.deinit();
+    var keys: std.StringHashMapUnmanaged(void) = .empty;
+    var model: ?[]const u8 = null;
+    const bad: BodyCheck = .{ .refuse = "the body is not valid JSON" };
+    const first = sc.nextAlloc(a, .alloc_if_needed) catch return bad;
+    if (first != .object_begin) return .{ .refuse = "the body must be a JSON object" };
+    // depth 1: inside the top-level object; want_key: next is a key.
+    var depth: usize = 1;
+    var want_key = true;
+    var cur_key: []const u8 = "";
+    while (true) {
+        const tok = sc.nextAlloc(a, .alloc_if_needed) catch return bad;
+        if (depth == 0) {
+            if (tok != .end_of_document) return bad;
+            break;
+        }
+        if (depth == 1 and want_key) {
+            const k: []const u8, const escaped = switch (tok) {
+                .object_end => {
+                    depth = 0;
+                    continue;
+                },
+                .string => |v| .{ v, false },
+                .allocated_string => |v| .{ v, true },
+                else => return bad,
+            };
+            const gop = keys.getOrPut(a, k) catch return .{ .refuse = "out of memory reading the body" };
+            if (gop.found_existing) return .{ .refuse = "the body repeats a top-level key; refused (a duplicate could carry a different model or cap)" };
+            if (cap_field.len > 0 and escaped and std.mem.eql(u8, k, cap_field)) return .{ .refuse = "the output cap's name is written with escapes; write it plainly" };
+            cur_key = k;
+            want_key = false;
+            continue;
+        }
+        if (depth == 1) {
+            // A top-level member's value.
+            const is_model = std.mem.eql(u8, cur_key, "model");
+            const is_cap = cap_field.len > 0 and std.mem.eql(u8, cur_key, cap_field);
+            switch (tok) {
+                .object_begin, .array_begin => {
+                    if (is_model) return .{ .refuse = "\"model\" must be a string" };
+                    if (is_cap) return .{ .refuse = "the output cap must be a plain non-negative integer" };
+                    depth = 2;
+                    continue;
+                },
+                .string, .allocated_string => |v| {
+                    if (is_cap) return .{ .refuse = "the output cap must be a plain non-negative integer" };
+                    if (is_model) model = v;
+                },
+                .number, .allocated_number => |v| {
+                    if (is_model) return .{ .refuse = "\"model\" must be a string" };
+                    if (is_cap) {
+                        if (v.len == 0 or v.len > 19) return .{ .refuse = "the output cap must be a plain non-negative integer" };
+                        for (v) |ch| if (!std.ascii.isDigit(ch)) return .{ .refuse = "the output cap must be a plain non-negative integer" };
+                    }
+                },
+                .true, .false, .null => {
+                    if (is_model) return .{ .refuse = "\"model\" must be a string" };
+                    if (is_cap) return .{ .refuse = "the output cap must be a plain non-negative integer" };
+                },
+                else => return bad,
+            }
+            want_key = true;
+            continue;
+        }
+        // Inside a nested value: only the nesting matters.
+        switch (tok) {
+            .object_begin, .array_begin => depth += 1,
+            .object_end, .array_end => {
+                depth -= 1;
+                if (depth == 1) want_key = true;
+            },
+            .end_of_document => return bad,
+            else => {},
+        }
+    }
+    if (need_model and model == null) return .{ .refuse = "the body needs a top-level \"model\" string (a model allowlist applies)" };
+    return .{ .ok = model };
 }
 
 /// Shared budget and metering state of the daemon (every gateway): one
@@ -707,9 +818,65 @@ pub fn queryHas(query: []const u8, param: []const u8) bool {
     var it = std.mem.splitScalar(u8, query[1..], '&');
     while (it.next()) |kv| {
         const eq = std.mem.indexOfScalar(u8, kv, '=') orelse kv.len;
-        if (std.ascii.eqlIgnoreCase(kv[0..eq], param)) return true;
+        // Compared after percent-decoding ("%6Bey" is "key"; '+' is a space).
+        var buf: [256]u8 = undefined;
+        const name = pctDecode(&buf, kv[0..eq]) orelse return true;
+        if (std.ascii.eqlIgnoreCase(name, param)) return true;
     }
     return false;
+}
+
+/// `s` percent-decoded into `buf`; null when it does not fit or holds a
+/// bad escape (the caller refuses what it cannot read exactly).
+fn pctDecode(buf: []u8, s: []const u8) ?[]const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (n += 1) {
+        if (n == buf.len) return null;
+        if (s[i] == '%') {
+            if (i + 2 >= s.len) return null;
+            const v = std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch return null;
+            buf[n] = v;
+            i += 3;
+        } else {
+            buf[n] = if (s[i] == '+') ' ' else s[i];
+            i += 1;
+        }
+    }
+    return buf[0..n];
+}
+
+/// The wire forms of `r`'s key the gateway writes upstream (see
+/// `ProviderRoute.forms`), distinct and non-empty, in `a`.
+pub fn wireForms(a: std.mem.Allocator, r: Route) error{OutOfMemory}![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (r.key.len == 0) return out.items;
+    try out.append(a, r.key);
+    var w: std.Io.Writer.Allocating = .init(a);
+    switch (r.style) {
+        .bearer => {
+            w.writer.print("Bearer {s}", .{r.key}) catch return error.OutOfMemory;
+            try out.append(a, try w.toOwnedSlice());
+        },
+        .query => {
+            writePct(&w.writer, r.key) catch return error.OutOfMemory;
+            const pct = try w.toOwnedSlice();
+            if (!std.mem.eql(u8, pct, r.key)) try out.append(a, pct);
+        },
+        .basic => |user| {
+            const plain = try std.fmt.allocPrint(a, "{s}:{s}", .{ user, r.key });
+            defer {
+                std.crypto.secureZero(u8, plain);
+                a.free(plain);
+            }
+            const enc = try a.alloc(u8, std.base64.standard.Encoder.calcSize(plain.len));
+            _ = std.base64.standard.Encoder.encode(enc, plain);
+            try out.append(a, enc);
+            try out.append(a, try std.fmt.allocPrint(a, "Basic {s}", .{enc}));
+        },
+        else => {},
+    }
+    return out.items;
 }
 
 /// Content-Length in its only accepted form: 1-19 ASCII digits.
@@ -789,7 +956,7 @@ pub fn rewriteRequestFramed(w: *std.Io.Writer, head: Head, rest: []const u8, r: 
     }
     switch (framing) {
         .length => |n| try w.print("Content-Length: {d}\r\n", .{body_len orelse n}),
-        .chunked => try w.writeAll("Transfer-Encoding: chunked\r\n"),
+        .chunked => if (body_len) |n| try w.print("Content-Length: {d}\r\n", .{n}) else try w.writeAll("Transfer-Encoding: chunked\r\n"),
         else => {},
     }
     try w.writeAll("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
@@ -847,6 +1014,15 @@ pub fn forwardedResponseHeader(name: []const u8) bool {
 
 pub const redacted = "[REDACTED]";
 
+/// Whether a response head (status line or any header) carries one of
+/// `forms` (git: such a response is failed, never altered).
+pub fn headEchoes(buf: []const u8, hs: []const Header, forms: []const []const u8) bool {
+    const first_end = std.mem.indexOf(u8, buf, "\r\n") orelse buf.len;
+    if (firstSecret(buf[0..first_end], 0, "", forms) != null) return true;
+    for (hs) |h| if (firstSecret(h.value, 0, "", forms) != null or firstSecret(h.name, 0, "", forms) != null) return true;
+    return false;
+}
+
 /// The earliest occurrence of any non-empty secret in `s` at or after
 /// `from`: position and length.
 const Hit = struct { at: usize, len: usize };
@@ -882,15 +1058,17 @@ pub fn rewriteResponse(w: *std.Io.Writer, buf: []const u8, rh: RespHead, hs: []c
 }
 
 /// `rewriteResponse`, scrubbing every secret in `more` as well (dx-secrets:
-/// every key the gateway holds).
+/// every wire form of the route's key). An allowlisted header whose value
+/// echoes any of them is dropped whole (never forwarded altered).
 pub fn rewriteResponseAll(w: *std.Io.Writer, buf: []const u8, rh: RespHead, hs: []const Header, secret: []const u8, more: []const []const u8) std.Io.Writer.Error!void {
     const first_end = std.mem.indexOf(u8, buf, "\r\n").?;
     try writeScrubbed(w, buf[0..first_end], secret, more);
     try w.writeAll("\r\n");
     for (hs) |h| {
         if (!forwardedResponseHeader(h.name)) continue;
+        if (firstSecret(h.value, 0, secret, more) != null) continue;
         try w.print("{s}: ", .{h.name});
-        try writeScrubbed(w, h.value, secret, more);
+        try w.writeAll(h.value);
         try w.writeAll("\r\n");
     }
     if (rh.framing != .none) try w.writeAll("Transfer-Encoding: chunked\r\n");
@@ -992,6 +1170,10 @@ pub const Scrub = struct {
     /// Capacity >= the longest secret.
     carry: []u8,
     carry_len: usize = 0,
+    /// git smart-HTTP (pkt-line lengths): a hit fails the stream instead
+    /// of a length-changing replacement; `hit` says so.
+    fail_on_hit: bool = false,
+    hit: bool = false,
 
     fn longest(s: *const Scrub) usize {
         var n = s.secret.len;
@@ -1008,6 +1190,10 @@ pub const Scrub = struct {
         @memcpy(win[s.carry_len..], in);
         var start: usize = 0;
         while (firstSecret(win, start, s.secret, s.more)) |f| {
+            if (s.fail_on_hit) {
+                s.hit = true;
+                return false;
+            }
             if (f.at > start and !out.emit(win[start..f.at])) return false;
             if (!out.emit(redacted)) return false;
             start = f.at + f.len;
@@ -1839,8 +2025,8 @@ const Conn = struct {
     sock_out: [tls_len]u8,
     tls_in: [tls_len]u8,
     tls_out: [tls_len]u8,
-    carry: [max_key]u8,
-    scratch: [max_key + tls_len]u8,
+    carry: [max_form]u8,
+    scratch: [max_form + tls_len]u8,
     hs: [max_headers]Header,
     rhs: [max_headers]Header,
     fdio: FdIo,
@@ -1997,6 +2183,7 @@ pub const Gateway = struct {
             try copyRoute(aa, p);
             k.* = p.route.key;
         }
+        // A built-in's upstream comes with its Route: allow_private stays.
         g.table = table.items;
         g.keys = keys;
         const xs = try aa.alloc([]const u8, opts_in.extra_paths.len);
@@ -2014,7 +2201,10 @@ pub const Gateway = struct {
     }
 
     fn wipeKeys(g: *Gateway) void {
-        for (g.table) |p| std.crypto.secureZero(u8, @constCast(p.route.key));
+        for (g.table) |p| {
+            for (p.forms[@min(1, p.forms.len)..]) |f| std.crypto.secureZero(u8, @constCast(f));
+            std.crypto.secureZero(u8, @constCast(p.route.key));
+        }
         std.crypto.secureZero(u8, &g.opts.token);
     }
 
@@ -2047,6 +2237,7 @@ pub const Gateway = struct {
         }
         p.cap_field = try aa.dupe(u8, p.cap_field);
         p.scopes = try aa.dupe(*Ledger.Entry, p.scopes);
+        p.forms = try wireForms(aa, p.route);
     }
 
     fn find(g: *Gateway, kind: RouteKind, name: []const u8) ?*ProviderRoute {
@@ -2445,6 +2636,7 @@ pub const Gateway = struct {
             const url = std.fmt.bufPrint(&url_buf, "{s}://{s}", .{ if (pe.route.upstream.tls) "https" else "http", tg.host }) catch
                 return g.refuse(cfd, .bad_request, "host too long", is_oai);
             route.upstream = parseUpstream(url, true) catch return g.refuse(cfd, .bad_request, "bad host in the request path", is_oai);
+            route.upstream.allow_private = pe.route.upstream.allow_private;
         }
         if (g.revoked.load(.acquire)) return g.refuse(cfd, .unauthorized, "the instance's gateway token was revoked", is_oai);
         const got = presented(head.headers) orelse return g.refuse(cfd, .unauthorized, "missing or invalid gateway token", is_oai);
@@ -2473,21 +2665,24 @@ pub const Gateway = struct {
             error.BadFraming => g.refuse(cfd, .bad_request, "conflicting, repeated or non-canonical Content-Length / Transfer-Encoding", is_oai),
             error.WriteFailed => g.refuse(cfd, .too_large, "request head too large", is_oai),
         };
-        // Under a budget an OpenAI Content-Length body may get
-        // max_output_tokens inserted (CapField) and grow: it is buffered
-        // whole and rewritten first, so it goes upstream with its new
-        // Content-Length, never chunked (jf2-cl).
-        // A model allowlist reads the body's "model" first: buffered too.
+        // A model allowlist, or any token budget on the route (metered),
+        // reads the whole body first: buffered (a chunked one too, sent on
+        // with a Content-Length), parsed fully as JSON (inspectBody), and
+        // the reservation sized on all of it (jf2-cl, dx-secrets r1).
         const capping = g.capsOutput(pe);
         const need_model = pe.models.len > 0;
-        if (need_model and rw.framing == .chunked)
-            return g.refuseFmt(cfd, .bad_request, is_oai, "'{s}' has a model allowlist: send the request body with a Content-Length", .{pe.name});
-        const buffered_len: u64 = if ((pe.cap_insert and capping) or need_model) switch (rw.framing) {
-            .length => |l| l,
-            else => 0,
-        } else 0;
+        const metered = g.budgeted(pe);
+        const buffering = need_model or metered;
+        if (need_model and rw.framing == .none)
+            return g.refuseFmt(cfd, .bad_request, is_oai, "'{s}' has a model allowlist: the request needs a JSON body with a top-level \"model\"", .{pe.name});
         // Never more than the daemon-wide cap can hold (else 503 forever).
         const body_max = @min(g.opts.max_request_body, g.opts.max_buffered_total -| cap_slack);
+        const chunked_in = buffering and rw.framing == .chunked;
+        var buffered_len: u64 = if (buffering) switch (rw.framing) {
+            .length => |l| l,
+            .chunked => body_max,
+            else => 0,
+        } else 0;
         if (buffered_len > body_max)
             return g.refuseFmt(cfd, .payload_too_large, is_oai, "request body of {d} bytes is over the gateway's limit of {d} ([agents.gateway] max_request_body)", .{ buffered_len, body_max });
         // Daemon-wide: all gateways together buffer at most
@@ -2511,14 +2706,23 @@ pub const Gateway = struct {
             body_len = @intCast(buffered_len);
             body_buf = g.gpa.alloc(u8, body_len + cap_slack) catch
                 return g.refuse(cfd, .unavailable, "out of memory buffering the request body", is_oai);
-            if (!g.readBody(cfd, body_buf[0..body_len], pre, is_oai)) return;
-            if (need_model) {
-                const model = topString("model", body_buf[0..body_len]) orelse
-                    return g.refuseFmt(cfd, .bad_request, is_oai, "'{s}' has a model allowlist: the body needs a top-level \"model\" string (no escapes)", .{pe.name});
-                const allowed = for (pe.models) |mm| {
-                    if (std.mem.eql(u8, mm, model)) break true;
-                } else false;
-                if (!allowed) return g.refuseFmt(cfd, .forbidden, is_oai, "model '{s}' is not allowed on '{s}' (its models list)", .{ model[0..@min(model.len, 128)], pe.name });
+            if (chunked_in) {
+                body_len = g.readChunked(cfd, body_buf[0..body_len], pre, is_oai) orelse return;
+                buffered_len = body_len;
+            } else if (!g.readBody(cfd, body_buf[0..body_len], pre, is_oai)) return;
+            var ia = std.heap.ArenaAllocator.init(g.gpa);
+            defer ia.deinit();
+            const chk = inspectBody(ia.allocator(), body_buf[0..body_len], if (metered) pe.cap_field else "", need_model);
+            switch (chk) {
+                .ok => |model| if (need_model) {
+                    const mdl = model orelse
+                        return g.refuseFmt(cfd, .bad_request, is_oai, "'{s}' has a model allowlist: the body needs a top-level \"model\" string", .{pe.name});
+                    const allowed = for (pe.models) |mm| {
+                        if (std.mem.eql(u8, mm, mdl)) break true;
+                    } else false;
+                    if (!allowed) return g.refuseFmt(cfd, .forbidden, is_oai, "model '{s}' is not allowed on '{s}' (its models list)", .{ mdl[0..@min(mdl.len, 128)], pe.name });
+                },
+                .refuse => |why| return g.refuseFmt(cfd, .bad_request, is_oai, "'{s}': {s}", .{ pe.name, why }),
             }
             const want0: ?u64 = if (pe.cap_field.len > 0) topValue(pe.cap_field, body_buf[0..body_len]) else null;
             if (!g.reserveFor(&acct, buffered_len, want0, pe))
@@ -2539,7 +2743,7 @@ pub const Gateway = struct {
                 body_len = capInPlace(&cf, body_buf, body_len, &Grant{ .g = g, .acct = &acct, .pe = pe }) orelse
                     return g.refuse(cfd, .bad_request, "max_tokens / max_output_tokens is not a number the gateway can meter", is_oai);
             }
-            if (body_len != buffered_len) {
+            if (body_len != buffered_len or chunked_in) {
                 ow = .fixed(&c.out);
                 _ = rewriteRequestFramed(&ow, head, tg.rest, route, body_len) catch
                     return g.refuse(cfd, .too_large, "request head too large", is_oai);
@@ -2562,6 +2766,7 @@ pub const Gateway = struct {
             error.Timeout => g.refuse(cfd, .gateway_timeout, "upstream connect or name resolution timed out", is_oai),
             error.Failed => g.refuse(cfd, .bad_gateway, "cannot connect to the upstream API", is_oai),
             error.NotLoopback => g.refuse(cfd, .bad_gateway, "plain-http upstream resolved to a non-loopback address; refused", is_oai),
+            error.Private => g.refuse(cfd, .bad_gateway, "https upstream resolved to a loopback, private or link-local address; refused (the operator can set allow_private = true on the provider)", is_oai),
         };
         defer proxy.closeFd(ufd);
         g.setUfd(slot_i, ufd);
@@ -2595,7 +2800,7 @@ pub const Gateway = struct {
         // before its last byte leaves (an incomplete request is never run).
         up_w.writeAll(ow.buffered()) catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         std.crypto.secureZero(u8, ow.buffered());
-        if (buffered_len > 0) {
+        if (buffered_len > 0 or chunked_in) {
             up_w.writeAll(body_buf[0..body_len]) catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         } else if (!g.sendBody(c, cfd, up_w, rw.framing, pre, &acct, pe)) return;
         up_w.flush() catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
@@ -2623,12 +2828,17 @@ pub const Gateway = struct {
         };
         acct.status = rh.rh.status;
         var rw2: std.Io.Writer = .fixed(&c.out);
-        rewriteResponseAll(&rw2, c.resp[0..rh.rh.head_len], rh.rh, rh.hs, route.key, g.keys) catch return g.refuse(cfd, .bad_gateway, "upstream response head too large", is_oai);
+        const git = pe.kind == .git;
+        if (git and headEchoes(c.resp[0..rh.rh.head_len], rh.hs, pe.forms))
+            return g.refuse(cfd, .bad_gateway, "the upstream response echoed the credential; refused (git responses are never altered)", is_oai);
+        rewriteResponseAll(&rw2, c.resp[0..rh.rh.head_len], rh.rh, rh.hs, "", pe.forms) catch return g.refuse(cfd, .bad_gateway, "upstream response head too large", is_oai);
         if (!proxy.writeAllPoll(cfd, rw2.buffered(), g.stop_fd, g.opts.idle_timeout_ms)) return;
         _ = g.usage.requests.fetchAdd(1, .monotonic);
         // 6. Response body: decoded, metered, scrubbed, re-chunked.
         var scan: UsageScan = .{};
-        var scrub: Scrub = .{ .secret = route.key, .more = g.keys, .carry = &c.carry };
+        // Only this route's own key forms: no other key can be in it, and
+        // a longer foreign key would hold back SSE bytes for nothing.
+        var scrub: Scrub = .{ .secret = "", .more = pe.forms, .carry = &c.carry, .fail_on_hit = git };
         var out: BodyOut = .{ .g = g, .cfd = cfd, .scan = &scan, .scrub = &scrub, .scratch = &c.scratch, .meter = pe.meter };
         defer {
             acct.input = scan.input;
@@ -2666,7 +2876,13 @@ pub const Gateway = struct {
                 .until_eof => out.payload(avail),
                 .none => unreachable,
             }
-            if (out.failed) return;
+            if (out.failed) {
+                // git: the body echoed the credential. The head is out, so
+                // the stream is cut (no final chunk): git reports a broken
+                // transfer instead of reading an altered pkt-line.
+                if (scrub.hit) _ = g.usage.refused.fetchAdd(1, .monotonic);
+                return;
+            }
             up_r.toss(take);
         }
         if (!scrub.finish(&out)) return;
@@ -2689,6 +2905,61 @@ pub const Gateway = struct {
     fn reserveFor(g: *Gateway, a: *Acct, body_bytes: u64, want: ?u64, pe: *const ProviderRoute) bool {
         if (a.reserved) return true;
         return g.reserve(a, body_bytes / 4, g.outWant(want, pe));
+    }
+
+    /// Read a chunked body, decoded, into `dst` (at most its length):
+    /// `pre` first, the rest from the client. Its length, or null (the
+    /// client was answered or is gone).
+    fn readChunked(g: *Gateway, cfd: fd_t, dst: []u8, pre: []const u8, is_oai: bool) ?usize {
+        const Sink = struct {
+            dst: []u8,
+            n: usize = 0,
+            over: bool = false,
+            pub fn payload(k: *@This(), b: []const u8) void {
+                if (k.n + b.len > k.dst.len) {
+                    k.over = true;
+                    return;
+                }
+                @memcpy(k.dst[k.n..][0..b.len], b);
+                k.n += b.len;
+            }
+        };
+        var sink: Sink = .{ .dst = dst };
+        var dc: Dechunk = .{};
+        _ = dc.feed(pre, &sink) catch {
+            g.refuse(cfd, .bad_request, "bad chunked request body", is_oai);
+            return null;
+        };
+        const deadline = proxy.monoNs() + (@as(u64, g.opts.body_read_floor_ms) + (dst.len >> 20) * 1000) * std.time.ns_per_ms;
+        var buf: [16 * 1024]u8 = undefined;
+        while (!dc.done()) {
+            if (sink.over) break;
+            const now = proxy.monoNs();
+            if (now >= deadline) {
+                g.refuse(cfd, .request_timeout, "request body not complete in time", is_oai);
+                return null;
+            }
+            switch (proxy.waitIo(cfd, linux.POLL.IN, g.stop_fd, @min(g.opts.idle_timeout_ms, proxy.msUntil(now, deadline)))) {
+                .ready => {},
+                .timeout => {
+                    g.refuse(cfd, .request_timeout, "request body not complete in time", is_oai);
+                    return null;
+                },
+                .stop, .err => return null,
+            }
+            const rc = linux.read(cfd, &buf, buf.len);
+            if (linux.errno(rc) == .AGAIN or linux.errno(rc) == .INTR) continue;
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return null;
+            _ = dc.feed(buf[0..rc], &sink) catch {
+                g.refuse(cfd, .bad_request, "bad chunked request body", is_oai);
+                return null;
+            };
+        }
+        if (sink.over) {
+            g.refuseFmt(cfd, .payload_too_large, is_oai, "request body is over the gateway's limit of {d} bytes ([agents.gateway] max_request_body)", .{dst.len});
+            return null;
+        }
+        return sink.n;
     }
 
     /// Read a Content-Length body whole into `dst` (its exact length):
@@ -2947,7 +3218,7 @@ pub const Gateway = struct {
         };
     }
 
-    fn connectUpstream(g: *Gateway, u: Upstream) error{ Stopped, Timeout, Failed, NotLoopback }!fd_t {
+    fn connectUpstream(g: *Gateway, u: Upstream) error{ Stopped, Timeout, Failed, NotLoopback, Private }!fd_t {
         var addrs: [16]IpAddress = undefined;
         var got: usize = 0;
         if (IpAddress.parse(u.host, u.port)) |a| {
@@ -2962,10 +3233,18 @@ pub const Gateway = struct {
         }
         var timed_out = false;
         var tried = false;
+        var private = false;
         for (addrs[0..got]) |a| {
             // Plain http is allowed to loopback only: checked on the
             // resolved address, never just the name.
             if (!u.tls and !u.plain_ok and !isLoopbackAddr(a)) continue;
+            // https: never a loopback / private / link-local / metadata
+            // address unless the operator allowed it; the address checked
+            // is the one connected to (pinned: no second resolve).
+            if (u.tls and !u.allow_private and policy.classify(a) != .public) {
+                private = true;
+                continue;
+            }
             tried = true;
             switch (proxy.connectTo(a, g.stop_fd, g.opts.connect_timeout_ms)) {
                 .fd => |f| return f,
@@ -2974,7 +3253,7 @@ pub const Gateway = struct {
                 .failed => {},
             }
         }
-        if (!tried and got > 0) return error.NotLoopback;
+        if (!tried and got > 0) return if (private) error.Private else error.NotLoopback;
         return if (timed_out) error.Timeout else error.Failed;
     }
 };

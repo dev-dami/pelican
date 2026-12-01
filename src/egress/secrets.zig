@@ -440,8 +440,8 @@ pub fn scopes(a: std.mem.Allocator, l: *gateway.Ledger, c: *const config.Config,
 
 /// Whether the built-in `provider` (anthropic / openai) may be used by
 /// `who` (no table: everyone, as in v0.2) and its model allowlist.
-pub fn builtinGrant(c: *const config.Config, provider: []const u8, who: Who) struct { ok: bool, models: []const []const u8 } {
-    for (c.providers) |p| if (std.mem.eql(u8, p.name, provider)) return .{ .ok = granted(p.grant, who), .models = p.models };
+pub fn builtinGrant(c: *const config.Config, provider: []const u8, who: Who) struct { ok: bool, models: []const []const u8, allow_private: bool = false } {
+    for (c.providers) |p| if (std.mem.eql(u8, p.name, provider)) return .{ .ok = granted(p.grant, who), .models = p.models, .allow_private = p.allow_private };
     return .{ .ok = true, .models = &.{} };
 }
 
@@ -475,7 +475,8 @@ pub fn forTurn(a: std.mem.Allocator, c: *const config.Config, l: *gateway.Ledger
     for (c.providers) |p| {
         if (isBuiltin(p.name) or !granted(p.grant, who)) continue;
         const e = effective(p) orelse continue;
-        const up = gateway.parseUpstreamWith(e.upstream, loop, e.local) catch continue;
+        var up = gateway.parseUpstreamWith(e.upstream, loop, e.local) catch continue;
+        up.allow_private = p.allow_private;
         const style = parseAuth(e.auth) orelse continue;
         var key: []const u8 = "";
         if (style != .none) {
@@ -524,7 +525,7 @@ pub fn forTurn(a: std.mem.Allocator, c: *const config.Config, l: *gateway.Ledger
         try t.routes.append(a, .{
             .name = s.name,
             .kind = if (git) .git else .header,
-            .route = .{ .upstream = .{ .tls = tls, .host = "", .port = 0, .prefix = "" }, .key = v, .style = style },
+            .route = .{ .upstream = .{ .tls = tls, .host = "", .port = 0, .prefix = "", .allow_private = s.allow_private }, .key = v, .style = style },
             .calls = if (git) .git else .any,
             .meter = false,
             .hosts = s.hosts,

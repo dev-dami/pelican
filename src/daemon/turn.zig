@@ -1167,6 +1167,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         if (!bg.ok) return failMsg(a, protocol.code.permission_denied, "provider '{s}' is not granted to instance '{s}' ([providers.{s}] grant)", .{ bname, name, bname });
         var pr = gateway.Gateway.builtinRoute(if (kind == .claude) .anthropic else .openai, r);
         pr.models = bg.models;
+        pr.route.upstream.allow_private = bg.allow_private;
         pr.scopes = egress.secrets.scopes(a, led, &m.cfg, bname, who) catch return be.fail(H, protocol.code.internal, "out of memory");
         gw_routes.append(a, pr) catch return be.fail(H, protocol.code.internal, "out of memory");
     }

@@ -86,6 +86,8 @@ test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
     var f = Fx.init();
     defer f.deinit();
     const good =
+        \\[projects.web]
+        \\owners = ["1000", "alice"]
         \\[secrets.k]
         \\file = "/etc/k"
         \\grant = ["project:web"]
@@ -119,6 +121,21 @@ test "dx-secrets: [providers.*] and [secrets.*] tables, presets, validation" {
     _ = try f.ok("[providers.anthropic]\ninstance_tokens_per_day = 5\ngrant = [\"owner:1000\"]\n");
     try f.bad("[secrets.k]\nfile = \"/k\"\ngrant = [\"*\"]\n[providers.p]\nupstream = \"https://h\"\nsecret = \"k\"\nheaders = [\"Authorization: x\"]\n", 7, "Name: value");
     try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"nope\"\n", 3, "is not configured");
+    // r1: projects are declared; instance: takes the unique id; agent: only narrows.
+    try t.expectEqualStrings("alice", cf.projects[0].owners[1]);
+    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"project:web\"]\n", 3, "grant entry");
+    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:web-1\"]\n", 3, "16-hex id");
+    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"instance:0123456789abcdef\"]\n");
+    try f.bad("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\"]\n", 3, "agent: alone");
+    _ = try f.ok("[secrets.s]\nfile = \"/x\"\ngrant = [\"agent:aider\", \"owner:1000\"]\n");
+    try f.bad("[projects.web]\nowners = []\n", 2, "needs 1 to 64 owners");
+    try f.bad("[projects.web]\nowners = [\"Bad Name\"]\n", 2, "not a uid or a user name");
+    // usage = "none" cannot carry a token budget.
+    try f.bad("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_tokens_per_day = 5\n", 4, "token budget cannot be enforced");
+    _ = try f.ok("[providers.l]\npreset = \"local\"\nupstream = \"http://10.0.0.5:1/v1\"\nusage = \"none\"\nbudget_requests_per_day = 5\n");
+    // codex auth.json mode: OpenAI controls cannot hold.
+    try f.bad("[agents]\ncreds.codex_auth_json_file = \"/a\"\n[providers.openai]\nmodels = [\"gpt-5\"]\n", 0, "switch to the gateway key mode");
+    _ = try f.ok("[agents]\ncreds.codex_auth_json_file = \"/a\"\ncreds.openai_api_key_file = \"/k\"\n[providers.openai]\nmodels = [\"gpt-5\"]\n");
 }
 
 const GiB: u64 = 1 << 30;

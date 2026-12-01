@@ -517,6 +517,9 @@ pub const SecretCfg = struct {
     auth: []const u8 = "",
     /// git-token: the Basic auth user name.
     user: []const u8 = "x-access-token",
+    /// git-token / header over https: allow a host resolving to a
+    /// loopback, private or link-local address (refused by default).
+    allow_private: bool = false,
     /// Who may use it (required): * | owner:<uid> | project:<p> | instance:<name> | agent:<adapter>.
     grant: []const []const u8 = &.{},
 };
