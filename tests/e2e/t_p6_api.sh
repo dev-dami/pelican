@@ -232,9 +232,8 @@ grep -v "^$(sha "$TR") " "$tokens" >"$work/tokens.noroot"; cp "$tokens" "$work/t
 cp "$work/tokens.noroot" "$tokens"; chmod 600 "$tokens"
 call "$TR" config.reload '{}'; check "self-revoking admin config.reload -> 200 reloaded" bash -c '[[ $1 = 200 ]] && grep -q "\"reloaded\":true" <<<"$2"' _ "$code" "$body" || diag "$code $body"
 call "$TR" list '{}'; check "and its token is 401 afterwards" test "$code" = 401 || diag "$code $body"
-check "the daemon survived (status works)" P status >/dev/null
+P status >/dev/null 2>&1; rc=$?; check "the daemon survived (status works)" test $rc -eq 0
 cp "$work/tokens.withroot" "$tokens"; chmod 600 "$tokens"
-cp "$work/tokens.keep" "$work/tokens.keep.orig"
 
 # --- a non-loopback listen is refused at config load ---
 out="$(P config set api.listen=0.0.0.0:7070 --no-reload 2>&1)"; rc=$?
