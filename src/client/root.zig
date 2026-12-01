@@ -132,27 +132,19 @@ pub const Client = struct {
     }
 
     /// Read until the response to `id`. Messages for other pending ids are
-    /// kept for their own `wait`, not dropped.
+    /// kept for their own `wait`, not dropped. Stream messages are decoded
+    /// in a scratch arena reset per message (a long turn streams for hours;
+    /// memory stays bounded); only the final response lives in `arena`.
     pub fn wait(self: *Client, arena: std.mem.Allocator, id: u64, hctx: ?*anyopaque, on: Handler) Error!protocol.Response {
+        var scratch = std.heap.ArenaAllocator.init(self.buf_gpa);
+        defer scratch.deinit();
         // Stashed lines for this id first, in arrival order.
-        var i: usize = 0;
-        while (i < self.stash.items.len) {
-            if (self.stash.items[i].id != id) {
-                i += 1;
-                continue;
-            }
-            const st = self.stash.orderedRemove(i);
-            self.stash_bytes -= st.line.len;
-            const line = arena.dupe(u8, st.line) catch |e| {
-                self.buf_gpa.free(st.line);
-                return e;
-            };
-            self.buf_gpa.free(st.line);
-            if (self.handle(try self.decodeLine(arena, line), id, hctx, on)) |r| return r;
-        }
+        if (try self.drainStashed(arena, &scratch, id, hctx, on)) |r| return r;
         while (true) {
-            const line = try arena.dupe(u8, try self.recvLine());
-            const m = try self.decodeLine(arena, line);
+            _ = scratch.reset(.{ .retain_with_limit = 256 * 1024 });
+            const raw = try self.recvLine();
+            const line = try scratch.allocator().dupe(u8, raw);
+            const m = try self.decodeLine(scratch.allocator(), line);
             const mid = msgId(m);
             if (mid != id and mid != 0 and std.mem.indexOfScalar(u64, self.pending.items, mid) != null) {
                 if (self.stash_bytes + line.len > max_stash_bytes) return error.LineTooLong;
@@ -164,8 +156,39 @@ pub const Client = struct {
                 self.stash_bytes += copy.len;
                 continue;
             }
-            if (self.handle(m, id, hctx, on)) |r| return r;
+            if (try self.handleLine(arena, line, m, id, hctx, on)) |r| return r;
         }
+    }
+
+    /// Hand the stashed lines for `id` to `on` (or return its response)
+    /// without reading the socket: messages that arrived while another
+    /// request was waited on.
+    pub fn drainStashed(self: *Client, arena: std.mem.Allocator, scratch: *std.heap.ArenaAllocator, id: u64, hctx: ?*anyopaque, on: Handler) Error!?protocol.Response {
+        var i: usize = 0;
+        while (i < self.stash.items.len) {
+            if (self.stash.items[i].id != id) {
+                i += 1;
+                continue;
+            }
+            _ = scratch.reset(.{ .retain_with_limit = 256 * 1024 });
+            const st = self.stash.orderedRemove(i);
+            self.stash_bytes -= st.line.len;
+            defer self.buf_gpa.free(st.line);
+            const line = try scratch.allocator().dupe(u8, st.line);
+            const m = try self.decodeLine(scratch.allocator(), line);
+            if (try self.handleLine(arena, line, m, id, hctx, on)) |r| return r;
+        }
+        return null;
+    }
+
+    /// `m` (decoded from `line` in scratch memory): a response that ends
+    /// the wait is decoded again into `arena` (it outlives the scratch).
+    fn handleLine(self: *Client, arena: std.mem.Allocator, line: []const u8, m: protocol.Message, id: u64, hctx: ?*anyopaque, on: Handler) Error!?protocol.Response {
+        if (m == .response and (m.response.id == id or m.response.id == 0)) {
+            const keep = try self.decodeLine(arena, try arena.dupe(u8, line));
+            return self.handle(keep, id, hctx, on);
+        }
+        return self.handle(m, id, hctx, on);
     }
 
     fn msgId(m: protocol.Message) u64 {
@@ -934,6 +957,34 @@ fn writeJson(w: *std.Io.Writer, v: std.json.Value) !void {
 // ---- command entry ----
 
 const exit_timeout: u8 = 124;
+/// `await --until result`: no turn runs or waits and the daemon keeps no
+/// last result for the instance (restarted since, or no turn ran yet).
+pub const exit_result_unknown: u8 = 3;
+
+/// `await --until result NAME` when no turn runs or waits: the result is
+/// one that already arrived for the await (stashed while `list` was
+/// asked), else the daemon's kept last result (row `last_result`), else
+/// unknown (exit_result_unknown).
+fn untilEnded(ctx: *Ctx, client: *Client, a: std.mem.Allocator, id: u64, sc: *StreamCtx, row: std.json.Value, inst: []const u8) !u8 {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    _ = try client.drainStashed(a, &scratch, id, sc, onStream);
+    if (sc.done) return if (sc.done_ok) 0 else 1;
+    const lr = protocol.getField(row, "last_result") orelse {
+        try ctx.err.print("pelican await: no turn is running or queued on '{s}', and its last result is unknown (no turn ran since the daemon started)\n", .{inst});
+        return exit_result_unknown;
+    };
+    const ok = protocol.getBool(lr, "ok") orelse false;
+    const msg = protocol.getStr(lr, "message") orelse "";
+    if (sc.json) {
+        try writeJson(ctx.out, lr);
+    } else {
+        const ago = @divTrunc(@max(0, wallMs() - (if (protocol.getField(lr, "ended_ms")) |v| (if (v == .integer) v.integer else 0) else 0)), 1000);
+        try ctx.err.print("[result] ok={} (the turn on '{s}' ended {d} s before this await began)\n", .{ ok, inst, ago });
+        if (!ok) try ctx.err.print("pelican await: the turn failed: {s}{s}{s}{s}\n", .{ msg, if (protocol.getStr(lr, "code") != null) " (" else "", protocol.getStr(lr, "code") orelse "", if (protocol.getStr(lr, "code") != null) ")" else "" });
+    }
+    return if (ok) 0 else 1;
+}
 
 fn readAllFd(a: std.mem.Allocator, fd: i32, limit: usize) ![]u8 {
     var list: std.ArrayList(u8) = .empty;
@@ -1247,13 +1298,25 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             try ctx.err.print("pelican await: '{s}' is not an agent instance; --until result follows agent turns\n", .{inst});
             return 64;
         };
-        if (std.mem.eql(u8, turn, "idle") or std.mem.eql(u8, turn, "finishing")) {
-            try ctx.err.print("pelican await: no turn is running or queued on '{s}'; nothing to follow (a turn that already ended: see `pelican status {s}`)\n", .{ inst, inst });
-            return 0;
-        }
+        if (std.mem.eql(u8, turn, "idle") or std.mem.eql(u8, turn, "finishing"))
+            return untilEnded(ctx, &client, a, id, &sc, row.?, inst);
         break :blk client.wait(a, id, &sc, onStream);
     } else client.callStream(a, method, params, &sc, onStream);
     if (sc.done) return if (sc.done_ok) 0 else 1;
+    // The follow ended without the turn's result: a timeout (even after
+    // progress was shown) or the daemon ending the await.
+    if (until) |inst| {
+        const ended_ok: ?protocol.Response = resp_or catch null;
+        if (ended_ok) |r| if (r.@"error" == null) {
+            try ctx.out.flush();
+            if (protocol.getBool(r.result orelse .null, "timed_out") orelse false) {
+                try ctx.err.print("pelican await: timed out before the turn on '{s}' ended (it may still be running: pelican status {s})\n", .{ inst, inst });
+                return exit_timeout;
+            }
+            try ctx.err.print("pelican await: the await ended before the turn on '{s}' did\n", .{inst});
+            return 1;
+        };
+    }
     const resp = resp_or catch |e| switch (e) {
         error.ConnectionClosed => {
             try ctx.out.flush();
@@ -1563,6 +1626,80 @@ test "client keeps out-of-order replies for their own wait" {
     try testing.expectEqual(@as(u64, 2), protocol.getU64(r2.result, "n").?);
     try testing.expectEqual(@as(usize, 0), c.pending.items.len);
     try testing.expectEqual(@as(usize, 0), c.stash.items.len);
+}
+
+fn writeAllTest(fd: i32, bytes: []const u8) void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const r = linux.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (linux.errno(r) != .SUCCESS) return;
+        off += r;
+    }
+}
+
+test "jf2-author r1: a long stream is decoded per event; the caller's arena keeps only the response" {
+    var sv: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
+    var c: Client = .{ .io = testing.io, .fd = sv[0], .buf_gpa = testing.allocator };
+    defer c.close();
+    // 64 KiB for the caller: 4 MB of events would never fit in it.
+    var fb: [64 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fb);
+    const id = try c.send(fba.allocator(), .await, null);
+    const Writer = struct {
+        fn run(fd: i32, rid: u64) void {
+            var lb: [1200]u8 = undefined;
+            const pad = "x" ** 1024;
+            for (0..4000) |i| {
+                const line = std.fmt.bufPrint(&lb, "{{\"v\":1,\"id\":{d},\"event\":{{\"topic\":\"n.agent.text_delta\",\"source\":\"pelican\",\"seq\":{d},\"payload\":{{\"text\":\"{s}\"}}}}}}\n", .{ rid, i + 1, pad }) catch return;
+                writeAllTest(fd, line);
+            }
+            const end = std.fmt.bufPrint(&lb, "{{\"v\":1,\"id\":{d},\"result\":{{\"events\":4000,\"timed_out\":true}}}}\n", .{rid}) catch return;
+            writeAllTest(fd, end);
+            _ = linux.close(fd);
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Writer.run, .{ sv[1], id });
+    defer th.join();
+    var seen: u32 = 0;
+    const r = try c.wait(fba.allocator(), id, &seen, struct {
+        fn f(p: ?*anyopaque, m: protocol.Message) void {
+            const n: *u32 = @ptrCast(@alignCast(p.?));
+            if (m == .event) n.* += 1;
+        }
+    }.f);
+    try testing.expectEqual(@as(u32, 4000), seen);
+    try testing.expectEqual(@as(u64, 4000), protocol.getU64(r.result, "events").?);
+}
+
+test "jf2-author r1: await --until result: a result stashed while `list` was asked ends the wait" {
+    var sv: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)));
+    var c: Client = .{ .io = testing.io, .fd = sv[0], .buf_gpa = testing.allocator };
+    defer c.close();
+    defer _ = linux.close(sv[1]);
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const aw = try c.send(a, .await, null);
+    const ls = try c.send(a, .list, null);
+    // The turn ended between the await and the list: its result comes first.
+    const lines = try std.fmt.allocPrint(a, "{{\"v\":1,\"id\":{d},\"event\":{{\"topic\":\"n.agent.result\",\"source\":\"pelican\",\"seq\":9,\"payload\":{{\"ok\":false,\"message\":\"boom\"}}}}}}\n{{\"v\":1,\"id\":{d},\"result\":{{\"instances\":[]}}}}\n", .{ aw, ls });
+    writeAllTest(sv[1], lines);
+    _ = try c.wait(a, ls, null, struct {
+        fn f(_: ?*anyopaque, _: protocol.Message) void {}
+    }.f);
+    var ob: [512]u8 = undefined;
+    var eb: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var err: std.Io.Writer = .fixed(&eb);
+    var sc: StreamCtx = .{ .out = &out, .err = &err, .until = "n" };
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    try testing.expect((try c.drainStashed(a, &scratch, aw, &sc, onStream)) == null);
+    try testing.expect(sc.done);
+    try testing.expect(!sc.done_ok);
+    try testing.expect(std.mem.indexOf(u8, err.buffered(), "[result] ok=false") != null);
 }
 
 test "client refuses a daemon that is neither root nor us" {

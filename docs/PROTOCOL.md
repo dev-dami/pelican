@@ -346,12 +346,16 @@ Admission (card a2-admit): only K turns run at once on the host
 (`[governor] max_live_turns`, auto by default). A turn that has no slot yet,
 or whose instance is already running a turn (one at a time per instance), is
 accepted and queued: the client first gets an event
-`<instance>.turn.queued` (payload `position` (1-based, arrival order),
+`<instance>.turn.queued` (payload `position` (1-based place in dispatch
+order: round-robin across instances, FIFO inside one; an estimate, since a
+busy instance or a head that does not fit memory goes later),
 `queued`, `live`, `limit`, `why`, `detached`), later
 `<instance>.turn.started` (`waited_ms`, `live`, `limit`, `detached`), then
 the agent events below as usual. While it waits and its place changes,
-it gets the `queued` event again with `"update":true` (at most once a
-second). `why` is `waiting for this instance's current turn (one turn at
+it gets the `queued` event again with `"update":true`. Updates go out in
+one batched pass over the queue at most once a second, at most 256 per
+pass (the rest in the next passes), so a long queue costs the daemon
+little. `why` is `waiting for this instance's current turn (one turn at
 a time per instance)` when the instance itself is busy. Both also go to
 matching `await`s. The
 queue is FIFO per instance and round-robin across instances. Closing the
@@ -360,10 +364,12 @@ longer than `governor.queue_timeout` fails with `timeout`. A queued turn
 belongs to the instance it was queued for: if that instance is destroyed
 (even if a new one of the same name is spawned), hibernated or stopped for
 storage while the turn waits, the turn is dropped with an error
-(`invalid_state` / `limit_reached`) and never runs. A detached turn that
-fails, times out or is dropped before starting sends
-`<instance>.turn.error` (`code`, `message`) instead, to its owner's
-`await`s only. Turns are dispatched by the daemon loop after it has read
+(`invalid_state` / `limit_reached`) and never runs. Any queued turn that
+fails, times out, is dropped or is cancelled (its client disconnected)
+before starting also sends `<instance>.turn.error` (`code`, `message`,
+`detached`) to its owner's `await`s, attached or detached, so a follower
+(`await --until result`) always sees an end; an attached client gets the
+error reply as well. Turns are dispatched by the daemon loop after it has read
 its input, never while the request is being handled; a turn that starts at
 once gets no `queued` event. `why` may also say the pelican cgroup lacks
 the memory headroom (`memory.max - memory.current`) for even one turn: then
@@ -424,7 +430,17 @@ output cap) wait unsent, its `text_delta`, `text`, `tool_use`,
 256 KiB), and when it is back under 1 MiB, or before the next `session`,
 `result`, `error` or `notice` event (never dropped), it gets the coalesced
 text as one `text_delta` with `"coalesced":true` and a `notice` with
-`dropped` (the count). `await`s are fed as before.
+`dropped` (the count). A streaming `await` (`count` 0) that falls behind
+is treated the same way instead of being disconnected: its droppable turn
+events are dropped (text deltas coalesced, up to 256 KiB), and before its
+next non-droppable event or its final reply it gets the coalesced
+`text_delta` and a `notice` ("this await fell behind ..."), each only if
+its topic pattern matches.
+
+Compatibility (jf2-author): `tool_use.input` changed from a string to a
+JSON object (codex: `{"command":"..."}`); a client that printed it as a
+string must serialise the object. `list` rows of agent instances gained
+`turn` and `last_result`.
 
 The final reply when the CLI printed a result:
 
@@ -559,8 +575,14 @@ instance's turn to its end: it awaits `<name>.*` with `count` 0, then
 checks with `list` that a turn is running or queued (`"turn"` in the row),
 prints the turn as `pelican turn` does (or JSON lines with `--json`) and
 stops at `<name>.agent.result` (exit 0 if `ok`, else 1) or
-`<name>.turn.error` (exit 1). With no turn running or queued it says so
-and exits 0 (an event that came before the await is not replayed).
+`<name>.turn.error` (exit 1). A result that arrived while `list` was asked
+is processed before deciding. With no turn running or queued it reports
+the row's `last_result` (the daemon keeps each agent instance's last
+`agent.result` / `turn.error` in memory: `ok`, `code`, `message` cut to
+512 bytes, `ended_ms` wall time; forgotten on destroy or respawn and on a
+daemon restart): exit 0 if `ok`, else 1. With no last result known it
+exits 3. A `--timeout` that runs out before the result exits 124, even
+after events were shown.
 
 ### checkpoint, hibernate, resume, destroy
 

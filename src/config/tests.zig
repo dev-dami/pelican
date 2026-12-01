@@ -12,6 +12,9 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
     try t.expectEqual(@as(u64, 90_000), cfg.agents.turn_timeout_ms);
     try t.expectEqualStrings("/etc/pelican/claude.key", cfg.agents.@"creds.claude_api_key_file");
+    // jf2-author r1: relative key paths are refused (daemon and doctor
+    // would resolve them against different working directories).
+    try f.bad("[agents]\ncreds.openai_api_key_file = \"keys/k\"\n", 2, "must be an absolute path");
     const dotted = try f.ok("[agents]\ncreds.openai_api_key_file = \"/k\"\n");
     try t.expectEqualStrings("/k", dotted.agents.@"creds.openai_api_key_file");
     var aw: std.Io.Writer.Allocating = .init(f.a());

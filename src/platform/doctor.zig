@@ -582,9 +582,14 @@ pub fn keyFileChecks(arena: std.mem.Allocator, checks: []const Check, ag_opt: ?c
             "is not readable by its owner (chmod 600)"
         else
             null;
+        // Another user sees only what its own permissions allow (a parent
+        // directory it cannot search hides the file from it, not from the
+        // daemon); say so.
+        const me = linux.geteuid();
+        const as = if (me != 0 and me != daemon_uid) try f(arena, " (checked as uid {d}: doctor sees only what this user can see; run it as root or the daemon's user)", .{me}) else "";
         if (why) |w| {
-            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "agents.creds.{s} = \"{s}\" {s}; its turns fail", .{ key, path, w }) });
-        } else try l.append(arena, .{ .name = name, .status = .ok, .detail = try f(arena, "agents.creds.{s} = \"{s}\" (readable by the daemon, uid {d})", .{ key, path, daemon_uid }) });
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "agents.creds.{s} = \"{s}\" {s}; its turns fail{s}", .{ key, path, w, as }) });
+        } else try l.append(arena, .{ .name = name, .status = .ok, .detail = try f(arena, "agents.creds.{s} = \"{s}\" (readable by the daemon, uid {d}){s}", .{ key, path, daemon_uid, as }) });
     }
     return l.items;
 }
@@ -606,7 +611,10 @@ test "keyFileChecks: none configured warns; a 0600 file of the daemon user is ok
     _ = std.os.linux.chmod(kz, 0o600);
     const ok = try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me);
     try testing.expect(ok[0].status == .ok);
-    try testing.expect(std.mem.indexOf(u8, (try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me + 1))[0].detail, "not the daemon user") != null);
+    const other = (try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me + 1))[0].detail;
+    try testing.expect(std.mem.indexOf(u8, other, "not the daemon user") != null);
+    // Checked by someone else than root or the daemon user: said so.
+    if (me != 0) try testing.expect(std.mem.indexOf(u8, other, "doctor sees only what this user can see") != null);
     _ = std.os.linux.chmod(kz, 0o644);
     try testing.expect(std.mem.indexOf(u8, (try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me))[0].detail, "chmod 600") != null);
     const gone = try keyFileChecks(a, &.{}, .{ .@"creds.openai_api_key_file" = "/nonexistent/pelican-key" }, me);

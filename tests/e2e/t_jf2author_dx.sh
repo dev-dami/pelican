@@ -219,7 +219,15 @@ P await --until result c1 >"$work/aw.out" 2>"$work/aw.err"; rc=$?
 check "await --until result follows the turn to its end (exit 0, [result] ok=true)" has_all "rc=$rc $(cat "$work/aw.err")" '^rc=0 ' '\[result\] ok=true' || diag "rc=$rc $(cat "$work/aw.err" "$work/aw.out")"
 check "await --until result printed the agent's text" test -s "$work/aw.out"
 out="$(P await --until result c1 2>&1)"; rc=$?
-check "await --until result with no turn: says so, exit 0" has_all "rc=$rc $out" '^rc=0 ' 'no turn is running or queued' || diag "$out"
+check "await --until result after the turn ended: the kept last result, exit 0" has_all "rc=$rc $out" '^rc=0 ' '\[result\] ok=true \(the turn on .c1. ended [0-9]+ s before this await began\)' || diag "$out"
+out="$(P await --until result c3 2>&1)"; rc=$?
+check "await --until result, no turn ever ran: last result unknown, exit 3" has_all "rc=$rc $out" '^rc=3 ' 'last result is unknown' || diag "rc=$rc $out"
+out="$(P list --json 2>&1)"
+check "list --json: last_result on the agent row" grep -q '"last_result":{"ok":true' <<<"$out" || diag "${out:0:600}"
+P turn c1 "detached2-$$" --detach >/dev/null 2>&1
+P await --until result c1 --timeout 1s >"$work/awt.out" 2>"$work/awt.err"; rc=$?
+check "await --until result that times out mid-turn: exit 124, says so" has_all "rc=$rc $(cat "$work/awt.err")" '^rc=124 ' 'timed out before the turn on .c1. ended' || diag "rc=$rc $(cat "$work/awt.err")"
+P await --until result c1 >/dev/null 2>&1
 mockset "/__set?secs=1"
 
 # --- 6/8. wording --------------------------------------------------------------
@@ -242,7 +250,8 @@ out="$(P turn c1 "nokey-$$" 2>&1)"; rc=$?
 check "no key configured: the turn fails up front, naming [agents.creds]" has_all "rc=$rc $out" '^rc=1 ' 'no API key configured for claude: set \[agents.creds\]' || diag "$out"
 P config set "agents.creds.claude_api_key_file=$work/etc/missing.key" "agents.claude_base_url=http://127.0.0.1:$PORT" >/dev/null 2>&1
 out="$(P turn c1 "missingkey-$$" 2>&1)"
-check "an unreadable key file names the file and the errno" has_all "$out" "$work/etc/missing.key" 'NOENT' || diag "$out"
+check "an unreadable key file: the caller gets a generic message (no path, no errno)" bash -c '[[ "$1" == *"the daemon'"'"'s API key for claude is unreadable"* && "$1" != *missing.key* && "$1" != *NOENT* ]]' _ "$out" || diag "$out"
+check "an unreadable key file: the daemon log names the file and the errno" has_all "$(cat "$logf")" "$work/etc/missing.key" 'NOENT' || diag "$(tail -5 "$logf")"
 P config set "agents.creds.claude_api_key_file=$work/etc/claude.key" >/dev/null 2>&1
 
 # --- 4. daily budget -----------------------------------------------------------

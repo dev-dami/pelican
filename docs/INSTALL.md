@@ -222,6 +222,14 @@ openai_upstream = ""        # "" = codex_base_url, else https://api.openai.com/v
 # extra_paths = ["POST /anthropic/v1/messages/batches"]   # more calls to forward
 ```
 
+Key file paths must be absolute (the daemon and `pelican doctor` run in
+different working directories). When the daemon cannot use a key file, the
+turn's caller (any instance owner) gets only "the daemon's API key for
+claude is unreadable or unsafe; ask the operator"; the path, the reason and
+the errno go to the daemon log. `pelican doctor` checks the file as the
+user running it: run it as root or as the daemon's user to see what the
+daemon sees.
+
 **Credential gateway.** The keys never enter an instance. For each turn the
 daemon gives the CLI the instance's placeholder token (`sk-pelican-gw-` + 256
 random bits; one per instance, minted by its first turn, dropped when it

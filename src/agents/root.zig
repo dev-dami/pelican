@@ -316,7 +316,11 @@ pub const Parser = struct {
             pub fn event(w: @This(), ev: Event) !void {
                 switch (ev) {
                     .text => |s| {
-                        const n = @min(s.len, w.p.last_text.len);
+                        // Cut at a UTF-8 boundary: the message is JSON text.
+                        var n = @min(s.len, w.p.last_text.len);
+                        if (n < s.len) while (n > 0 and (s[n] & 0xC0) == 0x80) {
+                            n -= 1;
+                        };
                         @memcpy(w.p.last_text[0..n], s[0..n]);
                         w.p.last_len = n;
                     },

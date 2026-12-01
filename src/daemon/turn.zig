@@ -258,6 +258,15 @@ pub fn noCredsMessage(kind: agents.Kind) []const u8 {
     };
 }
 
+/// What a turn's caller is told when the configured key file cannot be
+/// used: no path or errno (the daemon log has them).
+pub fn credsFailMessage(kind: agents.Kind) []const u8 {
+    return switch (kind) {
+        .claude => "the daemon's API key for claude is unreadable or unsafe; ask the operator (the daemon log and `pelican doctor` run as root or as the daemon's user say why)",
+        .codex => "the daemon's API key for codex is unreadable or unsafe; ask the operator (the daemon log and `pelican doctor` run as root or as the daemon's user say why)",
+    };
+}
+
 /// True when `kind` has a credential key or a legacy base URL configured.
 pub fn credsConfigured(m: *Modules, kind: agents.Kind) bool {
     const ag = m.cfg.agents;
@@ -864,11 +873,16 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     };
     if (!credsConfigured(m, kind)) return be.fail(H, protocol.code.bad_params, noCredsMessage(kind));
     var cw: CredsWhy = .{};
-    const creds = readCreds(m, a, kind, &cw) catch |e| return switch (e) {
-        error.CredsUnsafe => failMsg(a, protocol.code.permission_denied, "{s} = \"{s}\": the key file must be a regular file (not a symlink) owned by the daemon user with mode 0600", .{ cw.key, cw.path }),
-        error.CredsEmpty => failMsg(a, protocol.code.bad_params, "{s} = \"{s}\": the key file is empty or holds more than one line", .{ cw.key, cw.path }),
-        error.CredsUnreadable => failMsg(a, if (cw.errno == .NOENT) protocol.code.not_found else protocol.code.permission_denied, "{s} = \"{s}\": the daemon cannot read the key file ({s}, errno {d})", .{ cw.key, cw.path, @tagName(cw.errno), @intFromEnum(cw.errno) }),
-        error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory reading the key file"),
+    const creds = readCreds(m, a, kind, &cw) catch |e| {
+        // The details (key, path, errno) go to the daemon log only: the
+        // caller may be any instance owner, not the operator.
+        switch (e) {
+            error.CredsUnsafe => m.say("turn on {s}: {s} = \"{s}\": the key file must be a regular file (not a symlink) owned by the daemon user with mode 0600", .{ name, cw.key, cw.path }),
+            error.CredsEmpty => m.say("turn on {s}: {s} = \"{s}\": the key file is empty or holds more than one line", .{ name, cw.key, cw.path }),
+            error.CredsUnreadable => m.say("turn on {s}: {s} = \"{s}\": the daemon cannot read the key file ({s}, errno {d})", .{ name, cw.key, cw.path, @tagName(cw.errno), @intFromEnum(cw.errno) }),
+            error.OutOfMemory => return be.fail(H, protocol.code.internal, "out of memory reading the key file"),
+        }
+        return be.fail(H, protocol.code.permission_denied, credsFailMessage(kind));
     };
     // The arena copy of the credential, wiped however start ends (the
     // gateway keeps its own copy; auth.json is written before this runs).

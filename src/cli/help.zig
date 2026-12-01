@@ -114,7 +114,10 @@ pub const commands = [_]Command{
     \\                       instance's name) follow its running
     \\                       or queued turn to the end (agent output as
     \\                       `pelican turn` prints it, or JSON lines with
-    \\                       --json); exit 0 if the turn succeeded, 1 if not
+    \\                       --json); exit 0 if the turn succeeded, 1 if not.
+    \\                       A turn that already ended: its last result
+    \\                       (exit 0/1); none known: exit 3; --timeout
+    \\                       before the result: exit 124
     \\  --json               JSON lines (already the output form)
     \\
     \\Example:

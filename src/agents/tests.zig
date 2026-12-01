@@ -399,6 +399,22 @@ test "result message: an empty successful result takes the last text; errors and
     try t.expectEqualStrings("result ok=true ", n.lines.items[n.lines.items.len - 1]);
 }
 
+test "jf2-author r1: codex's result fallback is cut at a UTF-8 boundary" {
+    const a = t.allocator;
+    const fill = try a.alloc(u8, agents.max_last_text - 1);
+    defer a.free(fill);
+    @memset(fill, 'a');
+    // 'a' x (max-1) then "é" (2 bytes): a byte cut would split it.
+    const input = try std.fmt.allocPrint(a, "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{s}\\u00e9\"}}}}\n{{\"type\":\"turn.completed\"}}\n", .{fill});
+    defer a.free(input);
+    var r = try parseAll(.codex, input, 4 << 20, agents.default_max_line);
+    defer r.deinit();
+    const last = r.lines.items[r.lines.items.len - 1];
+    try t.expect(std.mem.startsWith(u8, last, "result ok=true aaa"));
+    try t.expect(std.unicode.utf8ValidateSlice(last));
+    try t.expectEqual("result ok=true ".len + agents.max_last_text - 1, last.len);
+}
+
 test "tool_use input is always a JSON object" {
     var r = try parseAll(.claude, "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"X\",\"input\":\"s\"}]}}\n", 1 << 20, agents.default_max_line);
     defer r.deinit();
