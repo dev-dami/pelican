@@ -200,7 +200,8 @@ check "endpoint: daemon restarts counter present" grep -q '^pelican_daemon_resta
 noauth="$(curl -s -i --max-time 10 "http://127.0.0.1:$MPORT/metrics")"
 check "endpoint: no bearer token -> 401, WWW-Authenticate, no instance names" bash -c 'grep -q "^HTTP/1.0 401" <<<"$1" && grep -qi "^WWW-Authenticate: Bearer" <<<"$1" && ! grep -q "instance=" <<<"$1"' _ "$noauth" || diag "${noauth:0:300}"
 check "endpoint: wrong bearer token -> 401" test "$(code -H "Authorization: Bearer ${TOK}x" "http://127.0.0.1:$MPORT/metrics")" = 401
-check "endpoint: strict request line (double space, HTTP/1.2, bare LF) -> 400" bash -c 'test "$(rawcode "GET  /metrics HTTP/1.1\r\n\r\n")" = 400 && test "$(rawcode "GET /metrics HTTP/1.2\r\n\r\n")" = 400' || diag "dbl=$(rawcode "GET  /metrics HTTP/1.1\r\n\r\n") v12=$(rawcode "GET /metrics HTTP/1.2\r\n\r\n")"
+r_dbl="$(rawcode "GET  /metrics HTTP/1.1\\r\\n\\r\\n")"; r_v12="$(rawcode "GET /metrics HTTP/1.2\\r\\n\\r\\n")"
+check "endpoint: strict request line (double space, HTTP/1.2) -> 400" test "$r_dbl $r_v12" = "400 400" || diag "dbl=$r_dbl v12=$r_v12"
 
 # --- a turn streams from the mock (STREAM_SECS=4): top shows it live --------
 P turn ia "c4top-$$" >"$work/turn.out" 2>&1 &
@@ -235,12 +236,13 @@ check "endpoint: unknown path 404, POST 405" bash -c 'test "$(curl -s -o /dev/nu
 # r1: a scrape storm is served from the 1 s cache and rate limited (429),
 # and the daemon keeps answering socket requests meanwhile.
 storm_codes="$work/storm.codes"
-for _ in $(seq 8); do (for _ in $(seq 40); do code -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT/metrics"; echo; done >>"$storm_codes") & done
+spids=()
+for _ in $(seq 8); do (for _ in $(seq 40); do code -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT/metrics"; echo; done >>"$storm_codes") & spids+=($!); done
 t0=$(date +%s%N); P status >/dev/null 2>&1; st_rc=$?; t1=$(date +%s%N)
-wait
-n200=$(grep -c '^200$' "$storm_codes"); n429=$(grep -c '^429$' "$storm_codes")
-diag "storm: 320 scrapes -> 200: $n200, 429: $n429; pelican status during it: $(( (t1 - t0) / 1000000 )) ms"
-check "endpoint: storm answered (200 or 429 only), some rate limited, status answered meanwhile" bash -c 'test $(( $1 + $2 )) -eq 320 && test "$2" -gt 0 && test "$3" -eq 0' _ "$n200" "$n429" "$st_rc"
+wait "${spids[@]}"   # not a bare wait: the daemon and the mock are children too
+n200=$(grep -c '^200$' "$storm_codes"); n429=$(grep -c '^429$' "$storm_codes"); n503=$(grep -c '^503$' "$storm_codes")
+diag "storm: 320 scrapes -> 200: $n200, 429: $n429, 503 (8 slots busy): $n503; pelican status during it: $(( (t1 - t0) / 1000000 )) ms"
+check "endpoint: storm answered (200, 429 or 503 only), some rate limited, status answered meanwhile" bash -c 'test $(( $1 + $2 + $4 )) -eq 320 && test "$2" -gt 0 && test "$3" -eq 0' _ "$n200" "$n429" "$st_rc" "$n503" || diag "$(sort "$storm_codes" | uniq -c)"
 
 # --- a non-owner sees only their own (root: socket_group member) ------------
 if [[ $is_root -eq 1 ]]; then

@@ -144,6 +144,8 @@ const MConn = struct {
 };
 /// Scrapes open at once; more are closed at accept.
 const max_mconns = 8;
+/// A slot with no request byte for this long is reclaimed when all are taken.
+const mconn_idle_ms: i64 = 250;
 /// The request head must arrive within this...
 const mconn_head_ms: i64 = 2_000;
 /// ...and the whole scrape (request in, response out) within this.
@@ -895,6 +897,12 @@ pub const Server = struct {
         return kept;
     }
 
+    /// Drop the cached collection and scrape body (state changed).
+    fn metricsDirty(self: *Server) void {
+        self.mcache.at_ms = 0;
+        self.mhttp_at = 0;
+    }
+
     /// Count one answered scrape; false = over metrics_scrapes_per_s.
     fn scrapeAllowed(self: *Server) bool {
         const now = loop_mod.nowMs();
@@ -918,10 +926,12 @@ pub const Server = struct {
             }
             const fd: i32 = @intCast(r);
             // Full: reclaim the oldest slot still waiting for its request
-            // head (an idle or slow client) before refusing a new one.
+            // head past mconn_idle_ms (an idle or slow client; a fresh one
+            // is about to send it) before refusing a new one.
             if (self.mconns.items.len >= max_mconns) {
                 var oldest: ?usize = null;
-                for (self.mconns.items, 0..) |m, i| if (m.out.len == 0) {
+                const now_ms = loop_mod.nowMs();
+                for (self.mconns.items, 0..) |m, i| if (m.out.len == 0 and m.in_len == 0 and now_ms - m.since_ms >= mconn_idle_ms) {
                     if (oldest == null or m.since_ms < self.mconns.items[oldest.?].since_ms) oldest = i;
                 };
                 if (oldest) |i| self.dropMConn(i);
@@ -1367,6 +1377,13 @@ pub const Server = struct {
         // A typed field present with the wrong type is an error, never a
         // default (a string timeout_ms would otherwise wait forever).
         if (try protocol.checkParams(a, req.method, p)) |why| return self.sendError(c, req.id, protocol.code.bad_params, why);
+        // Anything that may change the instance set or their state: the
+        // next metrics answer collects afresh (the cache is for storms of
+        // reads, never a stale answer after one's own change).
+        switch (req.method) {
+            .hello, .ping, .status, .list, .metrics, .await, .read => {},
+            else => self.metricsDirty(),
+        }
         switch (req.method) {
             .hello => {
                 const want = protocol.getU64(p, "version") orelse protocol.version;
@@ -1990,6 +2007,7 @@ pub const Server = struct {
         }
         const e = self.execs.items[self.execs.items.len - 1];
         self.metrics.turnStarted(waited_ms);
+        self.metricsDirty();
         e.turn = th.sink;
         e.kill_fd = th.kill_fd;
         e.turn_name = self.gpa.dupe(u8, name) catch &.{};
@@ -2679,6 +2697,7 @@ pub const Server = struct {
         const fin = sink.finish(ar.allocator(), end);
         const how = metrics_mod.Collector.classify(end, fin.result);
         self.metrics.turnEnded(e.turn_name, how[1], how[0], loop_mod.wallMs());
+        self.metricsDirty();
         self.sendTurnEvents(e, conn, fin.events);
         // The stored session was lost (and cleared): the same turn once
         // more, fresh, for the same client, through the admission queue

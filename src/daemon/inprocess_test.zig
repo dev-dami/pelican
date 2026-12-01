@@ -1514,6 +1514,9 @@ test "c4-top r1: scrapes share one collection per TTL, are rate limited, idle sl
     // (the oldest idle one is reclaimed).
     var idle: [8]i32 = undefined;
     for (&idle) |*fd| fd.* = try tcpConnect(l.port);
+    // Idle past mconn_idle_ms (a fresh connection is never reclaimed).
+    const ts: linux.timespec = .{ .sec = 0, .nsec = 400 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
     var codes: [5][]const u8 = undefined;
     for (&codes) |*cd| {
         const r = try httpGet(a, l.port, scrape_req);

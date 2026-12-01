@@ -7,7 +7,7 @@
 # Spawns C4S_N (default 520) program-less instances (cheap: no processes),
 # then measures `pelican status` round trips (the reactor) at rest and
 # while 16 curl loops scrape /metrics (with the bearer token, per_instance
-# on) as fast as they can. Checks: every scrape answers 200 or 429, the
+# on) as fast as they can. Checks: every scrape answers 200, 429 or 503, the
 # backend is listed at most about once per second (one cached
 # collection serves every scrape in that window), and status p95
 # during the storm stays under C4S_P95_MS (default 250).
@@ -92,17 +92,17 @@ series=$(grep -c '^pelican_instance_memory_bytes{' <<<"$body")
 check "one scrape: $N per-instance series" test "$series" -ge "$N"
 
 codes="$work/codes"; : >"$codes"
-stop="$work/stop"
+stop="$work/stop"; spids=()
 for _ in $(seq 16); do
-  ( while [[ ! -e $stop ]]; do curl -s -o /dev/null --max-time 10 -w '%{http_code}\n' -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT/metrics"; done >>"$codes" ) &
+  ( while [[ ! -e $stop ]]; do curl -s -o /dev/null --max-time 10 -w '%{http_code}\n' -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT/metrics"; done >>"$codes" ) & spids+=($!)
 done
 sleep 1
 read -r s50 s95 smax < <(lat 40)
-touch "$stop"; wait
-total=$(wc -l <"$codes"); n200=$(grep -c '^200$' "$codes"); n429=$(grep -c '^429$' "$codes"); other=$((total - n200 - n429))
-diag "storm: 16 curl loops, $total scrapes in ~4 s (200: $n200, 429: $n429, other: $other)"
+touch "$stop"; wait "${spids[@]}"   # not a bare wait: the daemon is a child too
+total=$(wc -l <"$codes"); n200=$(grep -c '^200$' "$codes"); n429=$(grep -c '^429$' "$codes"); n503=$(grep -c '^503$' "$codes"); other=$((total - n200 - n429 - n503))
+diag "storm: 16 curl loops, $total scrapes in ~4 s (200: $n200, 429: $n429, 503: $n503, other: $other)"
 diag "status during the storm: p50 ${s50} ms, p95 ${s95} ms, max ${smax} ms (at rest: p50 ${b50}, p95 ${b95}, max ${bmax})"
-check "storm: every scrape answered 200 or 429" test "$other" -eq 0
+check "storm: every scrape answered 200, 429 or 503" test "$other" -eq 0
 check "storm: rate limit engaged (some 429)" test "$n429" -gt 0
 check "status p95 during the storm under ${P95_MAX} ms" test "$s95" -lt "$P95_MAX"
 cpu=$(awk '{print ($14 + $15) / 100}' "/proc/$daemon_pid/stat" 2>/dev/null)
