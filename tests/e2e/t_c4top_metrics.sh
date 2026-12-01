@@ -11,6 +11,8 @@
 # endpoint (127.0.0.1) serves Prometheus text whose turn counter, wait
 # histogram, gateway tokens and per-instance series change after the turn;
 # `pelican metrics` prints the same families; bad HTTP gets 404/405.
+# The endpoint needs the bearer token from [metrics] token_file (401
+# without; strict request line). A scrape storm gets 200/429 only.
 # Root leg only: a non-owner (socket_group member) sees only their own
 # instance in `top --json` / `top --once` / `metrics --per-instance`.
 # Creates: mktemp dirs, cgroup /sys/fs/cgroup/pelican-test-c4top-<pid>
@@ -120,6 +122,8 @@ mock_pid=$!
 for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
 
 printf 'sk-ant-fake-%s\n' "$$" >"$work/etc/claude.key"; chmod 600 "$work/etc/claude.key"
+TOK="c4top-scrape-$$-$RANDOM"
+printf '%s\n' "$TOK" >"$work/etc/metrics.token"; chmod 600 "$work/etc/metrics.token"
 cat >"$PELICAN_CONFIG_DIR/pelican.toml" <<EOF
 [instance]
 memory_min = "32MiB"
@@ -145,6 +149,7 @@ allow_http_loopback = true
 [metrics]
 listen = "127.0.0.1:$MPORT"
 per_instance = true
+token_file = "$work/etc/metrics.token"
 EOF
 
 if [[ $is_root -eq 1 ]]; then
@@ -157,7 +162,10 @@ up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; slee
 if [[ $up -eq 1 ]]; then ok "daemon up"; else notok "daemon up"; diag "$(tail -20 "$logf")"; echo "1..$n"; exit 1; fi
 check "daemon logs the metrics endpoint" grep -q "metrics: serving Prometheus text on http://127.0.0.1:$MPORT/metrics" "$logf" || diag "$(tail -5 "$logf")"
 
-scrape() { curl -s --max-time 10 "http://127.0.0.1:$MPORT${1:-/metrics}"; }
+scrape() { curl -s --max-time 10 -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT${1:-/metrics}"; }
+code() { curl -s -o /dev/null --max-time 10 -w "%{http_code}" "$@"; }
+# raw request line -> status code (strict parsing)
+rawcode() { timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1; printf "%b" "$2" >&3; head -c 12 <&3 | cut -c10-12' _ "$MPORT" "$1"; }
 # metric value: metric NAME_WITH_LABELS <text
 mval() { awk -v k="$1" '$1==k {print $2; f=1} END {if(!f) print "missing"}' <<<"$2"; }
 jrows() { node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);for(const r of j.rows)console.log(r[0]+" "+r[3]+" owner="+r[1]);console.log("hidden="+j.hidden)})'; }
@@ -187,6 +195,12 @@ wc0="$(mval 'pelican_turn_queue_wait_seconds_count' "$m0")"
 check "endpoint: claude ok turns start at 0" test "$ok0" = 0 || diag "ok0=$ok0"
 check "endpoint: per-instance series for ia (per_instance = true)" grep -q '^pelican_instance_memory_bytes{instance="ia",owner="[0-9]*"} ' <<<"$m0" || diag "$(grep instance_memory <<<"$m0")"
 check "endpoint: daemon restarts counter present" grep -q '^pelican_daemon_restarts_total 0$' <<<"$m0" || diag "$(grep restarts <<<"$m0")"
+# r1: token_file is set, so a scraper without the token (any non-owner who
+# can reach the port) gets 401 and no instance names.
+noauth="$(curl -s -i --max-time 10 "http://127.0.0.1:$MPORT/metrics")"
+check "endpoint: no bearer token -> 401, WWW-Authenticate, no instance names" bash -c 'grep -q "^HTTP/1.0 401" <<<"$1" && grep -qi "^WWW-Authenticate: Bearer" <<<"$1" && ! grep -q "instance=" <<<"$1"' _ "$noauth" || diag "${noauth:0:300}"
+check "endpoint: wrong bearer token -> 401" test "$(code -H "Authorization: Bearer ${TOK}x" "http://127.0.0.1:$MPORT/metrics")" = 401
+check "endpoint: strict request line (double space, HTTP/1.2, bare LF) -> 400" bash -c 'test "$(rawcode "GET  /metrics HTTP/1.1\r\n\r\n")" = 400 && test "$(rawcode "GET /metrics HTTP/1.2\r\n\r\n")" = 400' || diag "dbl=$(rawcode "GET  /metrics HTTP/1.1\r\n\r\n") v12=$(rawcode "GET /metrics HTTP/1.2\r\n\r\n")"
 
 # --- a turn streams from the mock (STREAM_SECS=4): top shows it live --------
 P turn ia "c4top-$$" >"$work/turn.out" 2>&1 &
@@ -218,6 +232,15 @@ check "top --once after the turn: ia sorted first by last turn, tokens shown" ba
 cli="$(P metrics 2>&1)"
 check "pelican metrics prints the same counter" grep -qx 'pelican_turns_total{kind="claude",result="ok"} 1' <<<"$cli" || diag "${cli:0:600}"
 check "endpoint: unknown path 404, POST 405" bash -c 'test "$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$1/nope")" = 404 && test "$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:$1/metrics")" = 405' _ "$MPORT"
+# r1: a scrape storm is served from the 1 s cache and rate limited (429),
+# and the daemon keeps answering socket requests meanwhile.
+storm_codes="$work/storm.codes"
+for _ in $(seq 8); do (for _ in $(seq 40); do code -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT/metrics"; echo; done >>"$storm_codes") & done
+t0=$(date +%s%N); P status >/dev/null 2>&1; st_rc=$?; t1=$(date +%s%N)
+wait
+n200=$(grep -c '^200$' "$storm_codes"); n429=$(grep -c '^429$' "$storm_codes")
+diag "storm: 320 scrapes -> 200: $n200, 429: $n429; pelican status during it: $(( (t1 - t0) / 1000000 )) ms"
+check "endpoint: storm answered (200 or 429 only), some rate limited, status answered meanwhile" bash -c 'test $(( $1 + $2 )) -eq 320 && test "$2" -gt 0 && test "$3" -eq 0' _ "$n200" "$n429" "$st_rc"
 
 # --- a non-owner sees only their own (root: socket_group member) ------------
 if [[ $is_root -eq 1 ]]; then

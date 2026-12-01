@@ -256,8 +256,13 @@ appear as `turns: ...` lines in `details`.
 Compact numbers for `pelican top` and `pelican metrics` (card c4-top). Any
 admitted peer may call it; rows are filtered like `list` (a non-admin gets
 only instances it owns, `hidden` counts the rest), while `host` and
-`counters` are host-wide. Optional param `rows` (bool, default true): false
-drops the rows (header numbers only).
+`counters` are host-wide, unless `[metrics] host_totals_for_owners = false`
+and the peer is not an admin: then `scoped` is true, `host` keeps only
+uptime, restarts, K and the peer's own live/queued turns and instance
+count, `counters` keeps only the peer's own gateway totals, and `hidden` is
+0. Optional param `rows` (bool, default true): false drops the rows (header
+numbers only). The backend side is collected at most once a second and
+shared by every caller in that window.
 
 ```
 > {"v":1,"id":5,"method":"metrics"}
@@ -270,7 +275,7 @@ drops the rows (header numbers only).
                "wait_sum_ms":0,"wait_count":1,"tokens":[5321,0,0],"requests":[2,0,0]},
    "cols":["name","owner","kind","state","mem","mem_max","cpu_usec","storage","storage_max","tokens_today","tokens_in","tokens_out","requests","last_turn_ms"],
    "rows":[["ia",0,"claude","turn",1048576,201326592,151000,0,67108864,5321,5000,321,2,1764426999000]],
-   "hidden":0,"per_instance":true}}
+   "hidden":0,"per_instance":true,"states":[0,1,0,0,0,0,0,0,1,0],"tokens_today":5321,"scoped":false}}
 ```
 
 - `host`: `/proc/meminfo` (bytes), the pool (`budget` = `host.memory`,
@@ -288,6 +293,10 @@ drops the rows (header numbers only).
   evicted frozen-storage idle failed`. `cpu_usec` is the instance cgroup's
   cumulative `usage_usec` (CPU % comes from two samples). A newer daemon may
   append columns; clients ignore extra ones.
+- `states`: instances per state in the order above, and `tokens_today`:
+  gateway tokens today, both over every instance the totals cover (all, or
+  the caller's own when `scoped`), so counts need no rows. Absent from an
+  older daemon: count the rows.
 
 The Prometheus text (`pelican metrics`, `[metrics] listen`) is rendered from
 the same snapshot (`src/protocol/metrics.zig`); docs/INSTALL.md lists the

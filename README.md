@@ -138,7 +138,8 @@ the turn queue with its p50/p95 wait, storage, and gateway req/s and tokens
 today; one row per instance (owner, agent kind, state, memory, CPU %,
 storage, tokens, last turn). A non-admin sees only their own instances. An
 optional Prometheus endpoint (`[metrics] listen = "127.0.0.1:9464"`, off by
-default) serves the same numbers; see
+default) serves the host-wide numbers, and per-instance series only to a
+scraper holding the `[metrics] token_file` bearer token; see
 [docs/INSTALL.md](docs/INSTALL.md#monitoring-pelican-top-and-metrics).
 
 ## Docs
