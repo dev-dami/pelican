@@ -381,7 +381,22 @@ pub const Server = struct {
         try l.add(opts.listen_fd, tagOf(.listen, 0), false);
         if (opts.signal_fd >= 0) try l.add(opts.signal_fd, tagOf(.signal, 0), false);
         const now = loop_mod.nowMs();
-        return .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms };
+        var s: Server = .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms };
+        s.loadLastResults();
+        return s;
+    }
+
+    /// Last results an earlier run saved (Backend.last_results): `await
+    /// --until result`, `status` and `list` show them after a restart.
+    fn loadLastResults(self: *Server) void {
+        const f = self.backend.vt.last_results orelse return;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        var tb: [320]u8 = undefined;
+        for (f(self.backend.ptr, ar.allocator())) |r| {
+            const topic = std.fmt.bufPrint(&tb, "{s}.agent.result", .{r.name}) catch continue;
+            self.noteTerminalAt(topic, r.payload, r.ended_ms);
+        }
     }
 
     pub fn deinit(self: *Server) void {
@@ -1479,6 +1494,9 @@ pub const Server = struct {
                 self.log("events: no seq could be allocated (journal seq floor not writable); {s} not delivered", .{ev.topic});
                 continue;
             };
+            // A backend-made result (restart: "daemon restarted") is the
+            // instance's last result too.
+            self.noteTerminal(ev.topic, ev.payload);
             _ = self.deliver(ev.topic, ev.source, seq, ev.payload, ev.owner, true);
         }
     }
@@ -1795,12 +1813,16 @@ pub const Server = struct {
     /// Keep `<inst>.agent.result` / `<inst>.turn.error` as the instance's
     /// last result (LastResult).
     pub fn noteTerminal(self: *Server, topic: []const u8, payload: ?std.json.Value) void {
+        self.noteTerminalAt(topic, payload, loop_mod.wallMs());
+    }
+
+    fn noteTerminalAt(self: *Server, topic: []const u8, payload: ?std.json.Value, ended_ms: i64) void {
         const pl = payload orelse std.json.Value.null;
         const is_result = std.mem.endsWith(u8, topic, ".agent.result");
         const sfx: usize = if (is_result) ".agent.result".len else if (std.mem.endsWith(u8, topic, ".turn.error")) ".turn.error".len else return;
         const name = topic[0 .. topic.len - sfx];
         if (name.len == 0) return;
-        var r: LastResult = .{ .ok = is_result and (protocol.getBool(pl, "ok") orelse false), .ended_ms = loop_mod.wallMs() };
+        var r: LastResult = .{ .ok = is_result and (protocol.getBool(pl, "ok") orelse false), .ended_ms = ended_ms };
         const c = utf8Cut(protocol.getStr(pl, if (is_result) "error" else "code") orelse "", r.code_buf.len);
         @memcpy(r.code_buf[0..c.len], c);
         r.code_len = @intCast(c.len);
