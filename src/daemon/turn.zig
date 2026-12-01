@@ -26,6 +26,7 @@ const fsx = @import("fsx.zig");
 const hostexec = @import("hostexec.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
+const park_mod = @import("park.zig");
 const egress = @import("../egress/root.zig");
 const admission = @import("admission.zig");
 const storage = @import("storage.zig");
@@ -1014,6 +1015,9 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return be.fail(H, protocol.code.unsupported, why);
     const g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
     if (g) |grp| {
+        // Never a turn into a frozen group: a parked one is woken first;
+        // a failed wake or a freeze by another owner refuses the turn.
+        if (park_mod.ensureLaunchable(m, a, name, "turn")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
         // Between turns the cgroup is ours and must be empty.
         if (cgroup.isPopulated(grp.*) catch false) {
             cgroup.killAll(grp.*) catch {};

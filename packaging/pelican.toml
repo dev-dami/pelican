@@ -107,6 +107,12 @@ cpu_pressure_max = 40.0    # cpu.pressure full avg10 (%) of the pelican cgroup t
 memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue; 0 = off
 max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
 queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
+# Park ladder for instances with a live program (dev server, interactive session).
+park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
+reclaim_after = "0s"       # idle this long -> memory pushed to swap while frozen; "0s" = never
+                           # (needs host swap and instance.swap_max > 0)
+prefetch = true            # on wake, read swapped memory back before thaw (much faster wake)
+no_park = []               # instances never parked: names, or "prefix*"
 
 [metrics]
 # Prometheus text endpoint (GET /metrics): keep it on loopback. Read at daemon start.

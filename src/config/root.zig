@@ -236,6 +236,23 @@ pub const Governor = struct {
     max_queued_turns: u32 = 10_000,
     /// A turn queued this long fails with `timeout` (0 = never).
     queue_timeout_ms: u64 = 600_000,
+
+    // Park ladder (card c4-park, ADR 0001) for instances with a live
+    // program (a dev server, an interactive session). Per-turn agents have
+    // no process between turns and are never parked mid-turn.
+    /// No CPU or IO activity this long -> parked (cgroup.freeze; thaw in
+    /// ms). 0 = parking off. Must be shorter than hibernation.idle_timeout
+    /// (when hibernation is on), which a parked instance is then exempt from.
+    park_after_ms: u64 = 0,
+    /// Idle this long -> its memory is pushed to swap (memory.reclaim) while
+    /// parked. 0 = never. Needs swap: host swap free and instance.swap_max
+    /// above 0, else skipped. Must be 0 or at least park_after.
+    reclaim_after_ms: u64 = 0,
+    /// On wake, read a reclaimed instance's private memory back in
+    /// (process_madvise MADV_WILLNEED) while it is still frozen, then thaw.
+    prefetch: bool = true,
+    /// Instances never parked: exact names, or a prefix ending in '*'.
+    no_park: []const []const u8 = &.{},
 };
 
 /// `[metrics]` (card c4-top): the optional Prometheus text endpoint.
@@ -664,6 +681,29 @@ fn validateAt(arena: std.mem.Allocator, cfg: *const Config, doc: ?toml.Doc, diag
 }
 
 /// Check cross-field rules. On failure `diag.msg` says what and why.
+/// [governor] no_park entry: an instance name, or a prefix of one with a
+/// single trailing '*'. Nothing else of glob syntax is supported.
+pub fn validNoPark(e: []const u8) bool {
+    if (e.len == 0 or e.len > 64) return false;
+    const body = if (e[e.len - 1] == '*') e[0 .. e.len - 1] else e;
+    for (body) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
+    return body.len > 0 or e.len == 1;
+}
+
+test "no_park syntax: names and one trailing star only" {
+    try std.testing.expect(validNoPark("db"));
+    try std.testing.expect(validNoPark("web-*"));
+    try std.testing.expect(validNoPark("*"));
+    try std.testing.expect(!validNoPark(""));
+    try std.testing.expect(!validNoPark("**"));
+    try std.testing.expect(!validNoPark("*-web"));
+    try std.testing.expect(!validNoPark("we*b"));
+    try std.testing.expect(!validNoPark("web?"));
+    try std.testing.expect(!validNoPark("web[12]"));
+    try std.testing.expect(!validNoPark("Web"));
+    try std.testing.expect(!validNoPark("a" ** 65));
+}
+
 pub fn validate(arena: std.mem.Allocator, cfg: *const Config, diag: *Diag) Error!void {
     return validateAt(arena, cfg, null, diag);
 }
@@ -726,6 +766,16 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
         return P.mk(arena, "security.socket_group", "security.socket_group must be a group name (1-32 chars: a-z, 0-9, '_', '-', not starting with a digit or '-'), got \"{s}\"; leave the key out for no group access", .{g});
     if (c.hibernation.enabled and c.hibernation.idle_timeout_ms == 0)
         return P.mk(arena, "hibernation.idle_timeout", "hibernation.idle_timeout must be greater than 0 when hibernation is enabled", .{});
+    const gv = c.governor;
+    if (gv.reclaim_after_ms > 0 and gv.park_after_ms == 0)
+        return P.mk(arena, "governor.reclaim_after", "governor.reclaim_after needs governor.park_after (an instance is reclaimed only while parked)", .{});
+    if (gv.reclaim_after_ms > 0 and gv.reclaim_after_ms < gv.park_after_ms)
+        return P.mk(arena, "governor.reclaim_after", "governor.reclaim_after ({d} ms) must be 0 (never) or at least governor.park_after ({d} ms)", .{ gv.reclaim_after_ms, gv.park_after_ms });
+    if (gv.park_after_ms > 0 and c.hibernation.enabled and gv.park_after_ms >= c.hibernation.idle_timeout_ms)
+        return P.mk(arena, "governor.park_after", "governor.park_after ({d} ms) must be shorter than hibernation.idle_timeout ({d} ms): an idle instance would be hibernated before it is parked", .{ gv.park_after_ms, c.hibernation.idle_timeout_ms });
+    if (gv.no_park.len > 1024) return P.mk(arena, "governor.no_park", "governor.no_park has more than 1024 entries", .{});
+    for (gv.no_park) |e| if (!validNoPark(e))
+        return P.mk(arena, "governor.no_park", "governor.no_park: entries are an instance name (a-z, 0-9, '-'; 1-64 chars) or a name prefix followed by one trailing '*' (\"web-*\"; \"*\" = every instance); no other glob syntax (?, [ ], a '*' elsewhere), got \"{s}\"", .{e});
     for (c.actions) |a| {
         const pre = try std.fmt.allocPrint(arena, "actions.{s}.", .{a.name});
         const k = struct {
@@ -1239,6 +1289,12 @@ pub const default_template =
     \\memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue; 0 = off
     \\max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
     \\queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
+    \\# Park ladder for instances with a live program (dev server, interactive session).
+    \\park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
+    \\reclaim_after = "0s"       # idle this long -> memory pushed to swap while frozen; "0s" = never
+    \\                           # (needs host swap and instance.swap_max > 0)
+    \\prefetch = true            # on wake, read swapped memory back before thaw (much faster wake)
+    \\no_park = []               # instances never parked: names, or "prefix*"
     \\
     \\[metrics]
     \\# Prometheus text endpoint (GET /metrics): keep it on loopback. Read at daemon start.

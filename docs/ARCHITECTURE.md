@@ -372,6 +372,81 @@ Apply order (daemon): **evict → limits → admits → parent.** `Plan.limits`
 lists `memory.max` decreases before increases, so applying it in order never
 exceeds the total, and admits land only after room was made.
 
+### Park ladder (v0.4, `[governor]`)
+
+For instances with a live program (a dev server, an interactive session)
+that go idle. Per-turn agents have no process between turns and are never
+parked mid-turn (a turn starting on a parked instance wakes it first).
+Policy: `src/governor/park.zig` (pure, unit-tested). Kernel helpers:
+`src/cgroup/park.zig`. Wiring: `src/daemon/park.zig`. Numbers: ADR 0001.
+
+| rung | when | what | cost to undo |
+| --- | --- | --- | --- |
+| parked | idle ≥ `park_after` | `cgroup.freeze` | thaw, ms |
+| reclaimed | idle ≥ `reclaim_after`, swap usable | `memory.reclaim` while frozen: the heap goes to swap, resident drops to a few MB | prefetch, then thaw |
+| live | wake: `exec`, `turn`, `resume`; or parking no longer allowed (turned off, `no_park`) | reclaimed + `prefetch = true`: `process_madvise(MADV_WILLNEED)` over every private writable mapping while still frozen, wait until most of it is resident (bounded 5 s), then thaw | — |
+
+Spike: wake of a reclaimed agent 36 s → 2.6 s with prefetch. Reclaim is
+skipped when the host has no free swap or `instance.swap_max` is 0 (the
+freeze stays). Reclaim never stalls the loop: `memory.reclaim` is written in
+16 MiB chunks from the fast tick (every 50 ms while a reclaim runs), at most
+a 20 ms budget of writes per pass across all instances, each write sized to
+what is left of it at the measured rate. The budget is soft: one
+`memory.reclaim` write blocks in the kernel until done and can take 40-120 ms
+under swap contention, so a pass is bounded by the budget plus one write
+(the e2e asserts ≤ 250 ms per pass; the daemon logs the longest pass). A hard
+20 ms bound needs the writes on a worker thread the loop polls (follow-up).
+While park reclaims or wakes an instance, and for 20 s after (PSI avg10
+decay; the window restarts while the woken program still stalls reading its
+memory back, by its own memory PSI, for up to 60 s after the wake), the parent's memory PSI is largely park's own swap traffic
+(`memory.reclaim` stalls its writer, the read-back stalls on swap-in): the
+governor does not evict that instance for PSI alone (park grace); used memory
+over the high watermark or guarantees over the pool still evict it, and the
+daemon logs each eviction with its inputs (used, watermark, PSI). Only a reclaim that freed memory
+is reported `reclaimed`; a failed write or zero bytes freed leaves the
+instance `parked` (frozen) and is not retried until its next wake.
+
+- **Launch rule.** Nothing is started in a frozen group. `exec`, `turn`,
+  `resume` and actions into a running program wake a parked instance first;
+  a failed thaw refuses them ("instance could not be woken: ..."), and so
+  does a group still frozen afterwards (`cgroup.freeze` 1 or `cgroup.events`
+  frozen 1: storage, or another owner). A wake puts memory.high back at the
+  governor's live share before the prefetch: for 10 s after a wake the plan
+  sees it at its size when parked (never its shrunken resident set), without
+  its swap-in pressure.
+
+- **Before eviction.** The daemon runs the ladder each tick *before* the
+  governor plans. Under memory pressure (usage at the high watermark, or PSI
+  full at `evict_psi_full`) an instance idle for `park_after` is parked and
+  reclaimed at once, and a parked one reclaimed at once, so the plan sees
+  the freed memory and evicts only what reclaim could not cover. Parked
+  instances reach the governor as state `frozen`: exempt from
+  `idle_timeout` hibernation, and in fair-share's eviction order after idle
+  and awaiting ones (their heap is mostly on swap; evicting them frees the
+  least).
+- **Freeze ownership.** `cgroup.freeze` is one bit with two owners: storage
+  (over quota) and park. Each records its own claim; the bit goes to 0 only
+  when neither holds it. A wake never thaws a storage freeze, and a storage
+  release never thaws a parked instance; `resume` with a storage co-owner
+  reports "still frozen by storage limit". Park fsyncs its marker
+  (`park-frozen` in the instance dir) before it freezes, and parks nothing
+  when the marker cannot be written. At startup both owners' markers are
+  read back before any storage settle or wake: a frozen group with the park
+  marker is parked again (with parking off, the first tick wakes it); a
+  marker whose group is not frozen (the daemon died between marker and
+  freeze, or between thaw and unlink) is dropped. A parked program that
+  exits or is OOM-killed is parked no more (its emptied group is thawed
+  unless storage holds it). Park never claims a group frozen by anyone else.
+- **Status and events.** `list`/`status` show state `parked` or `reclaimed`
+  and the resident memory; the list row also carries `park` and
+  `swap_bytes`. Events: `instance.parked` (`stage` parked|reclaimed,
+  `resident`, `swap`) and `instance.woken` (`reason`, `wake_ms` from the
+  wake request to thawed, `reclaimed`, `prefetch`, `prefetched`,
+  `resident`).
+- **Prefetch rights.** `process_madvise` on another process needs
+  CAP_SYS_NICE: root has it; a rootless daemon gets EPERM and logs once that
+  wake pays swap-in faults.
+
 ## 4. Pi-inspired minimalism
 
 The core provides only these primitives:

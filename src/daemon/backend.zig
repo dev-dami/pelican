@@ -91,6 +91,9 @@ pub const InstanceRow = struct {
     /// c4-top: instance cgroup cpu.stat usage_usec (cumulative); 0 = no
     /// cgroup or unreadable.
     cpu_usec: u64 = 0,
+    /// c4-park: "parked" or "reclaimed" ("" = live), bytes on swap.
+    park: []const u8 = "",
+    swap_bytes: u64 = 0,
 };
 
 pub const SpawnSpec = struct {

@@ -26,6 +26,7 @@ const fsx = @import("fsx.zig");
 const turn_mod = @import("turn.zig");
 const admission = @import("admission.zig");
 const storage = @import("storage.zig");
+const park_mod = @import("park.zig");
 const uidpool = @import("uidpool.zig");
 const reload_mod = @import("reload.zig");
 const egress = @import("../egress/root.zig");
@@ -204,6 +205,8 @@ pub const Modules = struct {
     gov: governor.Governor,
     /// Storage quota state (storage.zig): mechanism, usage, verdicts.
     stor: storage.Storage = undefined,
+    /// Park ladder state (park.zig): which instances park holds frozen.
+    park: park_mod.Park = .{},
     /// Storage write watch: where the next pass starts (storage.watchPass).
     watch_cursor: usize = 0,
     dispatcher: ?actions.Dispatcher = null,
@@ -293,7 +296,7 @@ pub const Modules = struct {
     degraded: std.ArrayList([]const u8) = .empty,
     /// Child.reduced of the last light launch, described (gpa).
     reduced_note: []u8 = &.{},
-    last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false } = .{},
+    last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false, park_grace_skipped: u32 = 0 } = .{},
     sandbox: ?HostIds = null,
     /// Root, rung full: one host uid/gid per instance (see uidpool). null:
     /// no range configured (instances share `sandbox`, warned) or a range
@@ -468,6 +471,8 @@ pub const Modules = struct {
         // Storage freezes a previous daemon recorded hold from now on: no
         // turn, exec or resume is accepted before the first scan decides.
         m.restoreStorageFreezes();
+        // Then park's: both owners are known before any settle or wake.
+        park_mod.restore(m);
         // 4. images: the default image must exist for the full rung.
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
             try m.degrade(no_image_note ++ "; run `pelican image create agent` (agent instances) or `pelican image create minimal` (programs) before spawning");
@@ -534,6 +539,7 @@ pub const Modules = struct {
         }
         self.adopt_h.deinit(self.gpa);
         turn_mod.deinitRegistry(self);
+        self.park.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
         self.agent_orphans.deinit(self.gpa);
         turn_mod.deinitPending(self);
@@ -610,6 +616,7 @@ pub const Modules = struct {
             inline else => |m| @field(governor.HardLimitMode, @tagName(m)),
         };
         s.suspend_enabled = c.hibernation.suspend_enabled;
+        s.park_enabled = c.governor.park_after_ms > 0;
         return s;
     }
 
@@ -1573,6 +1580,7 @@ pub const Modules = struct {
         _ = self.failed.remove(name);
         if (self.broken.fetchRemove(name)) |kv| self.gpa.free(kv.key);
         self.stor.forget(name);
+        park_mod.drop(self, name);
         std.debug.assert(!self.procs.contains(name) and !self.groups.contains(name));
         const kv = self.inst_mem.fetchRemove(name) orelse return;
         kv.value.deinit();
@@ -1623,7 +1631,7 @@ pub const Modules = struct {
     }
 
     /// Track a new (or re-adopted) instance cgroup under a fresh generation.
-    fn trackGroup(self: *Modules, name: []const u8, g: cgroup.Group) !void {
+    pub fn trackGroup(self: *Modules, name: []const u8, g: cgroup.Group) !void {
         const ia = try self.instAlloc(name);
         const key = try ia.dupe(u8, name);
         try self.cg_info.ensureUnusedCapacity(self.gpa, 1);
@@ -1654,6 +1662,7 @@ pub const Modules = struct {
         var gv = g.*;
         _ = self.groups.remove(name);
         gv.close();
+        park_mod.drop(self, name);
         return true;
     }
 
@@ -1698,6 +1707,7 @@ pub const Modules = struct {
             state = "queued";
         };
         if (self.failed.contains(name)) state = "launch_failed";
+        if (park_mod.stateWord(self, name)) |w| state = w;
         const si = self.stor.get(name);
         const w0: []const u8 = if (self.warnings.get(name)) |w| (a.dupe(u8, w) catch "") else "";
         const warning: []const u8 = if (self.legacySharedUid(name)) |h|
@@ -1722,6 +1732,8 @@ pub const Modules = struct {
             .storage_reason = if (si) |i| (if (i.host_over and !i.exceeded) "host.storage exceeded" else if (i.exceeded) reasonText(a, i) else "") else "",
             .storage_action = if (si) |i| (if (i.evicted) "evicted" else if (i.frozen) "frozen" else if (storage.stops(i)) "refused" else "") else "",
             .cpu_usec = cpu_usec,
+            .park = park_mod.stateWord(self, name) orelse "",
+            .swap_bytes = if (self.park.holds(name)) (if (self.groupFor(name)) |g| cgroup.park.swapCurrent(g.*) else 0) else 0,
         };
     }
 
@@ -1825,7 +1837,7 @@ pub const Modules = struct {
             if (st != .evicted and !self.running(id) and !in_turn) continue;
             var gi: governor.Instance = .{
                 .id = id,
-                .state = if (in_turn) .running else st,
+                .state = if (in_turn) .running else if (st != .evicted and self.park.holds(id)) .frozen else st,
                 .memory_min = @min(self.turnFloor(id), meta.memory_max),
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
@@ -1854,6 +1866,13 @@ pub const Modules = struct {
                 gi.oom_kill = s.events_oom_kill;
                 gi.psi = .{ .some_avg10 = s.memory_pressure.some.avg10, .full_avg10 = s.memory_pressure.full.avg10 };
             } else |_| {};
+            // Just woken (park.zig): planned at its live size, not the
+            // parked one, and its swap-in pressure is not "busy" growth.
+            // Park's own reclaim/read-back drives the parent PSI: no PSI-only
+            // eviction of the instance it is parking or waking (read before
+            // liveView clears its own PSI).
+            gi.park_grace = gi.state != .evicted and park_mod.inGrace(self, id, loop_mod.wallMs(), gi.psi.some_avg10);
+            if (!in_turn and gi.state != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) park_mod.liveView(self, id, &gi);
             try insts.append(a, gi);
         }
         var reqs: std.ArrayList(governor.Request) = .empty;
@@ -1914,6 +1933,18 @@ pub const Modules = struct {
     /// Apply a plan in the safe order: evict -> limits (in the plan's list
     /// order: the governor puts decreases first) -> admits -> parent.
     /// Returns the admit for `want` (if any).
+    /// Plan and apply now (outside the tick): limits follow the current
+    /// snapshot at once. False when no plan could be made.
+    pub fn replan(self: *Modules, a: std.mem.Allocator) bool {
+        const snap = self.snapshot(a, null) catch return false;
+        const plan = self.gov.plan(a, snap) catch |e| {
+            self.say("governor plan: {s}", .{@errorName(e)});
+            return false;
+        };
+        _ = self.apply(a, plan, null);
+        return true;
+    }
+
     fn apply(self: *Modules, a: std.mem.Allocator, plan: governor.Plan, want: ?[]const u8) ?governor.Admit {
         return self.applyAs(a, plan, want, null);
     }
@@ -1923,7 +1954,8 @@ pub const Modules = struct {
     fn applyAs(self: *Modules, a: std.mem.Allocator, plan: governor.Plan, want: ?[]const u8, requester: ?u32) ?governor.Admit {
         // Said once when it starts, not every tick.
         if (plan.shrink_blocked and !self.last_plan.shrink_blocked) self.say("governor: parent shrink blocked (preemption off)", .{});
-        self.last_plan = .{ .active = plan.active, .pool = plan.pool, .slot_shortfall = plan.slot_shortfall, .shrink_blocked = plan.shrink_blocked, .overcommitted = plan.overcommitted };
+        if (plan.park_grace_skipped > 0 and self.last_plan.park_grace_skipped == 0) self.say("governor: memory psi full {d:.1}% some {d:.1}% with used {d} MiB under the high watermark {d} MiB: {d} instance(s) park is reclaiming or waking not evicted for it (park grace)", .{ plan.psi_full_avg10, plan.psi_some_avg10, plan.used_before >> 20, plan.high_watermark >> 20, plan.park_grace_skipped });
+        self.last_plan = .{ .active = plan.active, .pool = plan.pool, .slot_shortfall = plan.slot_shortfall, .shrink_blocked = plan.shrink_blocked, .overcommitted = plan.overcommitted, .park_grace_skipped = plan.park_grace_skipped };
         // A step that frees memory (evict, limit decrease) failing means
         // the memory the rest of the plan counts on is not there: increases,
         // admits and the parent write wait for the next plan, which reads
@@ -1935,7 +1967,7 @@ pub const Modules = struct {
                 held = "cross-owner preemption is off";
                 continue;
             }
-            self.say("governor: evict {s} ({s}, expected to free ~{d} MiB committed; credited only once a fresh parent reading shows it)", .{ ev.id, @tagName(ev.reason), ev.freed >> 20 });
+            self.say("governor: evict {s} ({s}, expected to free ~{d} MiB committed; credited only once a fresh parent reading shows it; inputs: used {d} MiB, high watermark {d} MiB, pool {d} MiB, memory psi full {d:.1}% some {d:.1}%)", .{ ev.id, @tagName(ev.reason), ev.freed >> 20, plan.used_before >> 20, plan.high_watermark >> 20, plan.pool >> 20, plan.psi_full_avg10, plan.psi_some_avg10 });
             // An OOM kill not yet reported by the exit path (the eviction
             // won the race): read before the cgroup goes, reported once
             // the eviction is confirmed.
@@ -2849,7 +2881,11 @@ pub const Modules = struct {
         if (self.storageRefusal(a, name, "exec")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
         if (meta.state == .evicted)
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
+        // A parked instance is woken first: an exec into a frozen group
+        // would freeze with it. A failed wake refuses. An exec refused for
+        // another reason (below) never wakes it.
         if (d == .host) {
+            if (park_mod.ensureLaunchable(self, a, name, "exec")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
             const oom_base = self.oomBase(name);
             var h = self.hostExec(a, name, argv) catch |e| return hostExecFail(a, e);
             self.oomWatch(name, &h, oom_base);
@@ -2862,6 +2898,7 @@ pub const Modules = struct {
             return be.fail(H, protocol.code.no_program, std.fmt.allocPrint(a, "instance {s} has no program; spawn it with -- <command>", .{name}) catch "instance has no program; spawn it with -- <command>");
         if (self.adopted.contains(name))
             return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was re-adopted after a daemon restart: its processes run on, but exec needs a fresh launch; hibernate and resume it", .{name}) catch "instance re-adopted; hibernate and resume it");
+        if (self.procs.contains(name)) if (park_mod.ensureLaunchable(self, a, name, "exec")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
         const proc = self.procs.get(name) orelse {
             if (self.last_oom.contains(name))
                 return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' was killed: out of memory; resume it or raise --memory", .{name}) catch "instance was killed: out of memory; resume it or raise --memory");
@@ -3110,6 +3147,12 @@ pub const Modules = struct {
 
     fn resumeInner(self: *Modules, a: std.mem.Allocator, name: []const u8, meta: anytype) be.Outcome([]const u8) {
         const S = []const u8;
+        switch (park_mod.wake(self, a, name, "resume")) {
+            .woken => |ms| return .{ .ok = std.fmt.allocPrint(a, "woken in {d} ms", .{ms}) catch "woken" },
+            .storage_holds => return be.fail(S, protocol.code.limit_reached, std.fmt.allocPrint(a, "unparked, but still frozen by storage limit; free space or raise instance.storage_max (see `pelican status {s}`)", .{name}) catch "still frozen by storage limit"),
+            .failed => |why| return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "instance could not be woken: {s}", .{why}) catch "instance could not be woken"),
+            .not_parked => {},
+        }
         if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
         if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
         if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
@@ -3274,6 +3317,11 @@ pub const Modules = struct {
             self.actionFailed(plan, topic, msg);
             return false;
         }
+        // Never a child into a frozen group: a parked target is woken first.
+        if (self.procs.contains(plan.instance)) if (park_mod.ensureLaunchable(self, a, plan.instance, "action")) |msg| {
+            self.actionFailed(plan, topic, msg);
+            return false;
+        };
         if (self.procs.get(plan.instance)) |proc| {
             const child = isolation.enterWith(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull, .rlimits = fsizeRlimit(a, self.fsizeLimit(plan.instance)) catch null }) catch |e| {
                 self.say("action {s}: exec in {s}: {s}", .{ plan.action.name, plan.instance, @errorName(e) });
@@ -3496,6 +3544,9 @@ pub const Modules = struct {
         {
             self.holdEvents();
             defer self.releaseEvents();
+            // Parking off (or opted out) now: woken before the governor
+            // plans without the park exemption.
+            park_mod.reloaded(self, a);
             if (self.snapshot(a, null)) |snap| {
                 if (self.gov.plan(a, snap)) |plan| {
                     _ = self.apply(a, plan, null);
@@ -4088,7 +4139,8 @@ pub const Modules = struct {
         const self = me(p);
         self.holdEvents();
         defer self.releaseEvents();
-        return self.storageWatch(a);
+        const w = self.storageWatch(a);
+        return @min(w, park_mod.reclaimPass(self, a));
     }
 
     /// backend exec_stop: an exec on an instance storage froze or evicted
@@ -4222,17 +4274,26 @@ pub const Modules = struct {
                     var b: [8]u8 = undefined;
                     const cur = cgroup.fs.read(g.fd, "cgroup.freeze", &b) catch "0";
                     if (std.mem.startsWith(u8, cur, "1")) {
-                        // Frozen by someone else: refused, but not ours to thaw.
-                        i.applied = turn_gone;
-                        return;
+                        // Parked (park.zig): storage co-owns the freeze, so
+                        // a wake leaves it frozen until storage releases it.
+                        if (self.park.holds(name)) {
+                            i.frozen = true;
+                            self.storageMarker(name, true);
+                            self.say("storage: {s}: frozen (already parked; storage holds the freeze too)", .{name});
+                        } else {
+                            // Frozen by someone else: refused, but not ours to thaw.
+                            i.applied = turn_gone;
+                            return;
+                        }
+                    } else {
+                        cgroup.freezeStart(g.*) catch |e| {
+                            self.say("storage: {s}: freeze failed: {s}; refused, retried next tick", .{ name, @errorName(e) });
+                            return;
+                        };
+                        i.frozen = true;
+                        self.storageMarker(name, true);
+                        self.say("storage: {s}: frozen", .{name});
                     }
-                    cgroup.freezeStart(g.*) catch |e| {
-                        self.say("storage: {s}: freeze failed: {s}; refused, retried next tick", .{ name, @errorName(e) });
-                        return;
-                    };
-                    i.frozen = true;
-                    self.storageMarker(name, true);
-                    self.say("storage: {s}: frozen", .{name});
                 }
                 i.applied = turn_gone and (cgroup.isFrozen(g.*) catch false);
             } else if (self.procs.contains(name) or self.adopted.contains(name) or (has_turn and !turn_gone)) {
@@ -4255,16 +4316,19 @@ pub const Modules = struct {
             return;
         }
         // Release: thaw only a freeze this daemon made (cgroup.freeze=0;
-        // the kernel resumes the tasks on its own). A failure keeps
+        // the kernel resumes the tasks on its own), and only when park does
+        // not hold it too (it stays parked until woken). A failure keeps
         // `frozen`, so the next tick tries again.
         if (i.frozen) {
-            if (self.groupFor(name)) |g| cgroup.thawStart(g.*) catch |e| {
+            if (self.park.holds(name)) {
+                self.say("storage: {s}: storage released; stays frozen (parked)", .{name});
+            } else if (self.groupFor(name)) |g| cgroup.thawStart(g.*) catch |e| {
                 self.say("storage: {s}: thaw failed: {s}; retried next tick", .{ name, @errorName(e) });
                 return;
             };
             i.frozen = false;
             self.storageMarker(name, false);
-            self.say("storage: {s}: thawed", .{name});
+            if (!self.park.holds(name)) self.say("storage: {s}: thawed", .{name});
         }
         i.evicted = false;
         i.applied = false;
@@ -4395,6 +4459,9 @@ pub const Modules = struct {
         admission.sample(self);
         turn_mod.persistUsage(self, a, loop_mod.nowMs());
         turn_mod.settlePending(self);
+        // Park ladder before the plan: what reclaim frees is in the
+        // snapshot, so eviction covers only the rest.
+        park_mod.tick(self, a);
         const snap = self.snapshot(a, null) catch return;
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});
@@ -4432,6 +4499,7 @@ pub const Modules = struct {
         for (done.items) |x| {
             if (self.dropAdopted(x.name)) {
                 self.st.transition(x.name, .idle) catch {};
+                park_mod.drop(self, x.name);
                 if (self.oomSince(x.name)) {
                     self.publishFailed(x.name, null, "oom");
                     continue;
@@ -4449,6 +4517,8 @@ pub const Modules = struct {
             // an action targeting this instance sees it stopped.
             const kv = self.procs.fetchRemove(x.name) orelse continue;
             self.dropPidRecord(x.name);
+            // A parked program that died (OOM, SIGKILL) is parked no more.
+            park_mod.drop(self, x.name);
             // Read before the cgroup is emptied: an OOM kill of this
             // generation since the last report ends it as failed/oom.
             const oom = !x.clean and self.oomSince(x.name);
@@ -5534,7 +5604,7 @@ test "jf-judge B1: a big invalid config fails a reload with its line, after the 
     }
 }
 
-fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
+pub fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
     const root = try tmpRoot(a);
     const paths = try testPaths(a, root);
     const cwd = std.Io.Dir.cwd();
@@ -5545,7 +5615,7 @@ fn testModules(a: std.mem.Allocator, toml: []const u8, s: Settings) !*Modules {
 }
 
 /// deinit and remove the temp root (paths live in the test's arena).
-fn dropTestModules(m: *Modules) void {
+pub fn dropTestModules(m: *Modules) void {
     const root = std.fs.path.dirname(m.paths.data_dir).?;
     m.deinit();
     std.Io.Dir.cwd().deleteTree(std.testing.io, root) catch {};
@@ -5707,7 +5777,7 @@ test "no cgroup and no pid namespace: spawn refused and the process killed" {
 
 /// A cgroup-shaped temp dir (memory/cpu files) standing in for an
 /// instance group in unit tests without cgroup access.
-fn fakeGroup(a: std.mem.Allocator, root: []const u8, leaf: []const u8, oom_kill: u64) !cgroup.Group {
+pub fn fakeGroup(a: std.mem.Allocator, root: []const u8, leaf: []const u8, oom_kill: u64) !cgroup.Group {
     const dir = try std.fs.path.join(a, &.{ root, leaf });
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(std.testing.io, dir);

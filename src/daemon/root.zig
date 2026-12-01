@@ -475,6 +475,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("inprocess_test.zig");
     _ = @import("storage.zig");
+    _ = @import("park.zig");
     _ = @import("uidpool.zig");
     _ = @import("reload.zig");
 }

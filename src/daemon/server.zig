@@ -3233,6 +3233,10 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "last_active_ms", r.last_active_ms);
     if (r.warning.len > 0) try o.str(a, "warning", r.warning);
     try o.boolean(a, "has_program", r.has_program);
+    if (r.park.len > 0) {
+        try o.str(a, "park", r.park);
+        try o.int(a, "swap_bytes", r.swap_bytes);
+    }
     if (r.storage_mode.len > 0) {
         try o.int(a, "storage_used", r.storage_used);
         try o.int(a, "storage_max", r.storage_max);
