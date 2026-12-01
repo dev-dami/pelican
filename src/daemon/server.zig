@@ -1726,6 +1726,16 @@ pub const Server = struct {
                         try o.put(a, "turns", to.value());
                     }
                     if (s.scheduler) |sc| try schedStatus(a, &o, &det, sc);
+                    if (s.gc) |g| {
+                        var go = Obj.init(a);
+                        try go.int(a, "last_ms", @as(u64, @intCast(@max(g.last_ms, 0))));
+                        try go.int(a, "last_files", g.last_files);
+                        try go.int(a, "last_bytes", g.last_bytes);
+                        try go.boolean(a, "last_dry_run", g.last_dry_run);
+                        try go.int(a, "files_total", g.files_total);
+                        try go.int(a, "bytes_total", g.bytes_total);
+                        try o.put(a, "gc", go.value());
+                    }
                     try o.put(a, "details", .{ .array = det });
                     var fa = std.json.Array.init(a);
                     for (protocol.features) |f| try fa.append(.{ .string = f });
@@ -2167,6 +2177,53 @@ pub const Server = struct {
                 switch (f(self.backend.ptr, a, name, sn)) {
                     .fail => |e| self.sendFail(c, req.id, e),
                     .ok => self.sendResult(c, req.id, Obj.init(a).value()),
+                }
+            },
+            .gc => {
+                const f = self.backend.vt.gc orelse return self.sendError(c, req.id, protocol.code.unsupported, "this daemon does not support gc (feature gc)");
+                // One instance (owner or admin), else every instance the
+                // caller may touch (an admin: all).
+                var names: std.ArrayList([]const u8) = .empty;
+                if (protocol.getStr(p, "instance")) |name| {
+                    if (!self.requireOwner(c, req.id, name)) return;
+                    try names.append(a, name);
+                } else switch (self.backend.list(a)) {
+                    .fail => |fl| return self.sendFail(c, req.id, fl),
+                    .ok => |rows| for (rows) |r| if (self.mayTouch(c, r.name)) try names.append(a, r.name),
+                }
+                switch (f(self.backend.ptr, a, .{ .instances = names.items, .dry_run = protocol.getBool(p, "dry_run") orelse false })) {
+                    .fail => |e| self.sendFail(c, req.id, e),
+                    .ok => |res| {
+                        var arr: std.json.Array = .init(a);
+                        for (res.instances) |r| {
+                            var o = Obj.init(a);
+                            try o.str(a, "instance", r.instance);
+                            try o.int(a, "files", r.files);
+                            try o.int(a, "bytes", r.bytes);
+                            try o.int(a, "live", r.live);
+                            try o.int(a, "seen", r.seen);
+                            try o.int(a, "seen_bytes", r.seen_bytes);
+                            if (r.skipped.len > 0) try o.str(a, "skipped", r.skipped);
+                            if (r.truncated) try o.boolean(a, "truncated", true);
+                            if (r.failed > 0) try o.int(a, "failed", r.failed);
+                            var rem: std.json.Array = .init(a);
+                            for (r.removed) |x| {
+                                var xo = Obj.init(a);
+                                try xo.str(a, "path", x.path);
+                                try xo.int(a, "bytes", x.bytes);
+                                try xo.str(a, "reason", x.reason);
+                                try rem.append(xo.value());
+                            }
+                            try o.put(a, "removed", .{ .array = rem });
+                            try arr.append(o.value());
+                        }
+                        var o = Obj.init(a);
+                        try o.boolean(a, "dry_run", res.dry_run);
+                        try o.int(a, "files", res.files);
+                        try o.int(a, "bytes", res.bytes);
+                        try o.put(a, "instances", .{ .array = arr });
+                        self.sendResult(c, req.id, o.value());
+                    },
                 }
             },
             .turn => {

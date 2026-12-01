@@ -78,6 +78,13 @@ compression = "lz4"        # "lz4" or "none"
 lazy_restore = true
 suspend_enabled = false    # freeze idle instances in memory before hibernating
 
+[gc]
+enabled = true                       # periodic disk GC of agent session transcripts (pelican gc runs it now)
+transcript_keep_days = 30            # transcripts of no live session older than this are deleted
+transcript_max_bytes_per_instance = "256MiB"   # over this, the oldest non-live transcripts go first
+closed_session_keep_days = 7         # transcripts of a closed session are deleted after this many days
+interval = "1h"                      # how often the periodic run starts
+
 [security]
 network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
 egress_allow = []          # network = "allow": hosts the proxy may reach; [] = any public host

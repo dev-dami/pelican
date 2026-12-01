@@ -36,6 +36,7 @@ const agents_mod = @import("../agents/root.zig");
 const checkpoint_mod = @import("checkpoint.zig");
 const profiles = @import("profiles.zig");
 const lifecycle_mod = @import("lifecycle.zig");
+const gc_mod = @import("gc.zig");
 const sched_mod = @import("sched.zig");
 
 pub const Paths = struct {
@@ -257,6 +258,8 @@ pub const Modules = struct {
     prof: std.StringHashMapUnmanaged(?profiles.Resolved) = .empty,
     /// dx-lifecycle: each instance's policy record and timers (lifecycle.zig).
     lc: lifecycle_mod.State = .{},
+    /// c4-gc: the agent-session disk GC pass and last run (gc.zig).
+    gc: gc_mod.State = .{},
     /// Instances whose launch record says network = "deny" ran without a
     /// net namespace (host refused it): seccomp's no-sockets fallback. Their
     /// host netns is expected on re-adopt.
@@ -575,6 +578,7 @@ pub const Modules = struct {
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
         self.lc.deinit(self.gpa);
+        self.gc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.adm.deinit(self.gpa);
@@ -1514,6 +1518,7 @@ pub const Modules = struct {
         self.host_ids.deinit(self.gpa);
         self.prof.deinit(self.gpa);
         self.lc.deinit(self.gpa);
+        self.gc.deinit(self.gpa);
         self.net_fallback.deinit(self.gpa);
         self.cg_info.deinit(self.gpa);
         self.stopAdoptedProxies();
@@ -3114,6 +3119,7 @@ pub const Modules = struct {
         v.session_open = sessionOpenVt;
         v.session_list = sessionListVt;
         v.session_close = sessionCloseVt;
+        v.gc = gcVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
         v.turn_order = turnOrderVt;
@@ -3215,10 +3221,17 @@ pub const Modules = struct {
         _ = self.st.get(instance_name) catch |e| return be.lookupError(V, a, instance_name, e);
         if (self.turns.map.get(instance_name)) |t| if (std.mem.eql(u8, t.sess, sn))
             return be.fail(V, protocol.code.busy, "a turn is running in this session; wait for it or cancel it first");
+        // c4-gc: keep the harness id so the transcript is known as a closed session's.
+        const closed_id: ?[]const u8 = if (session_mod.read(self, a, instance_name, sn)) |sm| sm.session else null;
         if (!session_mod.remove(self, instance_name, sn))
             return be.fail(V, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no session '{s}'", .{ instance_name, sn }) catch "no such session");
+        gc_mod.noteClosed(self, instance_name, sn, closed_id);
         self.say("instance {s}: session {s} closed", .{ instance_name, sn });
         return .{ .ok = {} };
+    }
+
+    fn gcVt(p: *anyopaque, a: std.mem.Allocator, req: be.GcRequest) be.Outcome(be.GcResult) {
+        return gc_mod.runNow(me(p), a, req);
     }
 
     fn limitsVt(p: *anyopaque) be.LiveLimits {
@@ -4217,6 +4230,7 @@ pub const Modules = struct {
         }) catch "") catch {};
         const cks = checkpoint_mod.countAll(self, a);
         det.append(a, pr(a, "checkpoints: {d} ({f}; counted against instance.storage_max and host.storage when taken)", .{ cks.n, storage.Human{ .b = cks.bytes } }) catch "") catch {};
+        det.append(a, gc_mod.statusLine(self, a)) catch {};
         // Configured but not live, as the last reload recorded it.
         for (self.computeDrift(a) catch &.{}) |it|
             det.append(a, pr(a, "{s}: {s}: {s}", .{ if (it.kind == .pending) "pending" else "not live", it.key, it.reason }) catch "") catch {};
@@ -4232,6 +4246,14 @@ pub const Modules = struct {
             .degraded = self.currentDegraded(a),
             .storage_used = self.stor.hostUsed(),
             .storage_limit = self.cfg.host.storage,
+            .gc = .{
+                .last_ms = self.gc.last.at_ms,
+                .last_files = self.gc.last.files,
+                .last_bytes = self.gc.last.bytes,
+                .last_dry_run = self.gc.last.dry_run,
+                .files_total = self.gc.files_total,
+                .bytes_total = self.gc.bytes_total,
+            },
             .scheduler = .{
                 .policy = @tagName(self.sched.kind),
                 .external = if (self.sched.kind == .external) self.sched.store.last.text() else "none",
@@ -5262,6 +5284,8 @@ pub const Modules = struct {
         _ = self.apply(a, plan, null);
         // dx-lifecycle: timers, ends of runs, graceful stops.
         lifecycle_mod.tick(self, a);
+        // c4-gc: periodic disk GC of agent session transcripts.
+        gc_mod.tick(self, a);
         const now = loop_mod.wallMs();
         if (now >= self.drift_next_ms) {
             self.drift_next_ms = now + 2000;
