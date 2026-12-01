@@ -5531,7 +5531,9 @@ test "a2-e2e: turn floors are fixed at admission, fit the strict pool with resid
     try std.testing.expectEqual(64 * MiB, m.floorsInUse(a));
 
     // Agent instances, claude and codex alternating. Reservations from the
-    // priors, at least memory_min: claude 160 MiB, codex 72 MiB.
+    // priors, at least memory_min: claude 160 MiB, codex 72 MiB (a warm
+    // learner: a cold one reserves memory_max, jf2-mem).
+    m.adm.learner.turns = .{ governor.admit.cold_turns, governor.admit.cold_turns };
     const names = [_][]const u8{ "c0", "x0", "c1", "x1", "c2", "x2", "x3", "c3", "x4", "x5" };
     for (names) |n| {
         try std.testing.expect(b.spawn(a, .{ .name = n }) == .ok);

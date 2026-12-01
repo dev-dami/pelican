@@ -193,6 +193,23 @@ pub const Learner = struct {
         return if (v == 0) cfg.prior(k) else v;
     }
 
+    /// The reservation a new turn of kind `k` takes on an instance whose
+    /// memory_max is `memory_max` (0 = none), before the memory_min floor
+    /// and the memory_max cap. Normally m_live. Cold start (jf2-mem): until
+    /// `cold_turns` turns of the kind have finished, the workload's real
+    /// size is unknown and a whole first wave would be admitted on the
+    /// priors before any of it reaches its peak (the judge's 120 MiB tool:
+    /// 8 turns admitted on ~116 MiB each needed ~1.6 GiB of 1 GiB, and the
+    /// ones that could not grow were OOM-killed). So a cold kind reserves
+    /// its memory_max: few turns start, their live peaks teach m_live
+    /// (observeLive) and the next ones are priced on what was seen. An
+    /// explicit turn_memory_estimate is trusted as is.
+    pub fn reserveFor(l: *const Learner, cfg: Config, k: Kind, memory_max: u64) u64 {
+        const m = l.mLive(cfg, k);
+        if (cfg.turn_memory_estimate == 0 and memory_max > 0 and l.turns[@intFromEnum(k)] < cold_turns) return @max(m, memory_max);
+        return m;
+    }
+
     /// Mixed per-turn memory and CPU, weighted by the recent kind share.
     pub fn mixMem(l: *const Learner, cfg: Config) u64 {
         return mix(l.claude_share, l.mLive(cfg, .claude), l.mLive(cfg, .codex));
@@ -260,6 +277,10 @@ pub const Learner = struct {
         return l;
     }
 };
+
+/// Finished turns of a kind before its reservation is m_live rather than
+/// the instance's memory_max (Learner.reserveFor, cold start).
+pub const cold_turns: u64 = 4;
 
 /// Margin a live turn's reservation keeps over its peak when it grows.
 pub fn growMargin(peak: u64) u64 {
@@ -1002,6 +1023,28 @@ test "jf2-mem: a live turn past its reservation grows it in place (peak + margin
     try testing.expectEqual(Verdict.admit, g.decide(cfg, &l, lim, in, .claude));
     in.headroom = 300 * MiB; // 165 + 160 > 300
     try testing.expectEqual(Verdict.headroom, g.decide(cfg, &l, lim, in, .claude));
+}
+
+test "jf2-mem: a cold kind reserves memory_max until cold_turns of it finished; an explicit estimate is trusted" {
+    const cfg: Config = .{};
+    var l: Learner = .{};
+    try testing.expectEqual(@as(u64, 256 * MiB), l.reserveFor(cfg, .codex, 256 * MiB));
+    try testing.expectEqual(@as(u64, 72 * MiB), l.reserveFor(cfg, .codex, 0)); // no cap known
+    try testing.expectEqual(@as(u64, 72 * MiB), l.reserveFor(.{ .turn_memory_estimate = 72 * MiB }, .codex, 256 * MiB));
+    for (0..cold_turns) |_| l.observe(cfg, .{ .kind = .codex, .cpu_usec = 1_000_000, .peak = 0, .wall_ms = 9000 });
+    try testing.expectEqual(@as(u64, 72 * MiB), l.reserveFor(cfg, .codex, 256 * MiB)); // warm: m_live
+    try testing.expectEqual(@as(u64, 256 * MiB), l.reserveFor(cfg, .claude, 256 * MiB)); // per kind
+    // In 1 GiB with an 870 MiB watermark a cold wave starts 3 turns, not 7.
+    const g: Gate = .{};
+    const lim = limit(.{ .max_live_turns = 100 }, &l, .{ .pool = 1 * GiB, .cpus = 4 });
+    var in: Inputs = .{ .pool = 1 * GiB, .high = 870 * MiB, .used = 20 * MiB, .cpus = 4, .live = 1 };
+    var started: u32 = 0;
+    while (started < 24) : (started += 1) {
+        in.reserve = (Learner{}).reserveFor(cfg, .claude, 256 * MiB);
+        if (g.decide(cfg, &l, lim, in, .claude) != .admit) break;
+        in.outstanding += in.reserve;
+    }
+    try testing.expectEqual(@as(u32, 3), started);
 }
 
 test "jf2-mem: live peaks raise m_live with bounded influence, never lower it" {

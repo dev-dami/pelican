@@ -99,8 +99,10 @@ fn group(fd: i32) cgroup.Group {
 /// guarantees less) and at most the instance's memory_max. It is also the
 /// turn's governor floor.
 pub fn reservation(m: *Modules, name: []const u8, kind: admit.Kind) u64 {
-    const r = @max(m.adm.learner.mLive(config(m), kind), m.cfg.instance.memory_min);
-    const meta = m.st.get(name) catch return r;
+    const meta = m.st.get(name) catch return @max(m.adm.learner.mLive(config(m), kind), m.cfg.instance.memory_min);
+    // Cold start (jf2-mem): a kind with too few finished turns reserves
+    // the instance's memory_max (Learner.reserveFor).
+    const r = @max(m.adm.learner.reserveFor(config(m), kind, meta.memory_max), m.cfg.instance.memory_min);
     return if (meta.memory_max > 0) @min(r, meta.memory_max) else r;
 }
 
