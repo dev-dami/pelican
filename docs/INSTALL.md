@@ -766,6 +766,14 @@ keep_workspace = false       # true: hibernate (keep the files) instead of destr
   tick publishes `<instance>.schedule.tick`.
 - **manual**: never hibernated by idle, never auto-resumed: `pelican resume`.
 
+Idle means no turn, no exec and no named process running: a dev server
+started with `pelican proc start` keeps an instance (any mode, or none) from
+idle hibernation and idle eviction, though `park_after` may still freeze it.
+An ephemeral agent instance ends when its turn has ended and nothing it
+started runs on. Hibernate and destroy stop every process of the instance
+(the program, named processes, execs, the namespace anchor); named
+processes are not restarted on resume.
+
 The resolved policy is the instance's record (`lifecycle` in its directory);
 a daemon restart reads it back and re-arms every timer from absolute times
 (spawn time, last activity, the schedule grid). `pelican status <n>` shows
