@@ -89,6 +89,9 @@ pub const Profile = struct {
     /// false: the governor never evicts it (it still counts against the
     /// budget; a spawn whose non-evictable floors exceed the pool is refused).
     hibernate: bool = true,
+    /// dx-sched: the governor priority of its instances (-128..127), read
+    /// live by the `priority` policy (and fair-share weights); null = 0.
+    priority: ?i8 = null,
     lifecycle: []const u8 = "",
     network: []const u8 = "",
 };
@@ -1004,7 +1007,7 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
                 },
             };
             if (!hit) {
-                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown profile key '{s}' (known: memory_min, memory_max, storage_max, cpu_weight, cpu_max, pids_max, swap_max, hibernate, lifecycle, network)", .{ e.path, pe.field }), .warnings = warnings.items };
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown profile key '{s}' (known: memory_min, memory_max, storage_max, cpu_weight, cpu_max, pids_max, swap_max, hibernate, priority, lifecycle, network)", .{ e.path, pe.field }), .warnings = warnings.items };
                 return error.InvalidConfig;
             }
             continue;

@@ -97,7 +97,7 @@ pub const Method = enum {
 };
 
 /// Features this daemon implements (hello/status `features`; ADR 0002).
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "profiles" };
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "profiles", "scheduler" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -591,6 +591,8 @@ const param_rules = [_]ParamRule{
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },
     .{ .method = .turn, .key = "timeout_s", .kind = .uint },
+    // dx-sched: start within this many ms (scheduler policy "deadline").
+    .{ .method = .turn, .key = "deadline_ms", .kind = .uint },
     .{ .method = .turn, .key = "detach", .kind = .boolean },
     .{ .method = .exec, .key = "argv", .kind = .str_array },
     .{ .method = .read, .key = "path", .kind = .string },

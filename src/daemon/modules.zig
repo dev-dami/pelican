@@ -33,6 +33,7 @@ const egress = @import("../egress/root.zig");
 const agents_mod = @import("../agents/root.zig");
 const checkpoint_mod = @import("checkpoint.zig");
 const profiles = @import("profiles.zig");
+const sched_mod = @import("sched.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -215,6 +216,9 @@ pub const Modules = struct {
     groups: std.StringHashMapUnmanaged(cgroup.Group) = .empty,
     st: store.Store,
     gov: governor.Governor,
+    /// dx-sched: [scheduler] policy state (reserved table, external
+    /// proposals); gov.policy points into it.
+    sched: sched_mod.State = undefined,
     /// Storage quota state (storage.zig): mechanism, usage, verdicts.
     stor: storage.Storage = undefined,
     /// Park ladder state (park.zig): which instances park holds frozen.
@@ -497,7 +501,8 @@ pub const Modules = struct {
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
             try m.degrade(no_image_note ++ "; run `pelican image create agent` (agent instances) or `pelican image create minimal` (programs) before spawning");
         // 5. governor (stateful: OOM counters, cooldowns, queue aging).
-        m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), governor.policy.fair_share);
+        m.sched = sched_mod.State.init(gpa);
+        m.gov = governor.Governor.initAlloc(gpa, m.budget(), m.govSettings(), m.sched.configure(&m.cfg) catch governor.policy.fair_share);
         // 6. actions + payload dir (one fresh open per child).
         const pdir = std.fs.path.join(pa, &.{ paths.run_dir, "payloads" }) catch return error.OutOfMemory;
         if (actions.PayloadDir.open(pdir)) |d| {
@@ -508,6 +513,7 @@ pub const Modules = struct {
             .err => |msg| {
                 m.say("config: {s}", .{msg});
                 m.gov.deinit();
+                m.sched.deinit();
                 if (m.payload_dir) |*d| d.close();
                 return error.InvalidConfig;
             },
@@ -541,6 +547,7 @@ pub const Modules = struct {
         self.groups.deinit(self.gpa);
         if (self.tree) |*t| t.deinit();
         self.gov.deinit();
+        self.sched.deinit();
         self.stor.deinit();
         self.st.close();
         self.specs.deinit(self.gpa);
@@ -1934,7 +1941,10 @@ pub const Modules = struct {
     /// whether `name` is already one, and how long the first slot victim
     /// has been idle. On error it fails closed.
     pub fn governorLoad(self: *Modules, a: std.mem.Allocator, name: []const u8) GovernorLoad {
-        const snap = self.snapshot(a, null) catch return .{ .floors = std.math.maxInt(u64), .floors_other = std.math.maxInt(u64), .active = std.math.maxInt(u32), .resident = false };
+        const fail: GovernorLoad = .{ .floors = std.math.maxInt(u64), .floors_other = std.math.maxInt(u64), .active = std.math.maxInt(u32), .resident = false };
+        const raw = self.snapshot(a, null) catch return fail;
+        // dx-sched: reserved floors count, so turns never borrow into them.
+        const snap = governor.applyFloors(a, &self.gov.policy, raw) catch return fail;
         var out: GovernorLoad = .{ .floors = 0, .active = 0, .resident = false };
         const pol = self.gov.policy;
         var victim: ?*const governor.Instance = null;
@@ -1978,7 +1988,9 @@ pub const Modules = struct {
                 .memory_default = meta.memory_max,
                 .memory_max = meta.memory_max,
                 .cpu_weight = meta.cpu_weight,
-                .priority = meta.priority,
+                .priority = if (rec) |r| profilePriority(&self.cfg, r.profile) orelse meta.priority else meta.priority,
+                .owner = self.owners.get(id),
+                .profile = if (rec) |r| r.profile else "",
                 .last_active_ms = meta.last_active_ms,
                 .live_since_ms = if (in_turn) (if (self.adm.live.get(id)) |lv| lv.started_ms else 0) else null,
             };
@@ -2779,6 +2791,9 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "turn_check")) v.turn_check = turnCheckVt;
         v.limits = limitsVt;
         v.upload_fs = uploadFsVt;
+        v.turn_order = turnOrderVt;
+        v.turn_meta = turnMetaVt;
+        v.sched_queue = schedQueueVt;
         v.snapshot = snapshotVt;
         break :blk v;
     };
@@ -2871,6 +2886,29 @@ pub const Modules = struct {
 
     fn ownerOf(p: *anyopaque, name: []const u8) ?u32 {
         return me(p).owners.get(name);
+    }
+
+    // ---- scheduler (dx-sched, sched.zig) ----
+
+    fn turnOrderVt(p: *anyopaque) ?governor.policy.TurnOrder {
+        return me(p).gov.policy.turnOrder();
+    }
+
+    fn turnMetaVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8) governor.policy.TurnMeta {
+        const self = me(p);
+        var t: governor.policy.TurnMeta = .{ .owner = self.owners.get(name) };
+        const meta = self.st.get(name) catch return t;
+        t.priority = meta.priority;
+        if (self.profileOf(name)) |r| {
+            t.setProfile(r.profile);
+            if (profilePriority(&self.cfg, r.profile)) |pr| t.priority = pr;
+        }
+        t.memory = admission.estimate(self, a, name);
+        return t;
+    }
+
+    fn schedQueueVt(p: *anyopaque, q: []const governor.external.QueuedTurn) void {
+        me(p).sched.setQueue(q);
     }
 
     fn drain(p: *anyopaque, a: std.mem.Allocator) []const be.Event {
@@ -3730,6 +3768,17 @@ pub const Modules = struct {
             .degraded = self.currentDegraded(a),
             .storage_used = self.stor.hostUsed(),
             .storage_limit = self.cfg.host.storage,
+            .scheduler = .{
+                .policy = @tagName(self.sched.kind),
+                .external = if (self.sched.kind == .external) self.sched.store.last.text() else "none",
+                .external_active = self.sched.store.active(),
+                .accepted = self.sched.store.accepted_total,
+                .refused = self.sched.store.refused_total,
+                .dropped = self.sched.store.dropped,
+                .clamped = self.sched.store.clamped,
+                .last_ms = self.sched.store.last_ms,
+                .reservations = @intCast(self.sched.reserved.entries.len),
+            },
         };
         if (self.pool_err.len > 0 and linux.geteuid() == 0 and self.rung == .full)
             st.launch_refused = pr(a, "uid range: {s}", .{self.pool_err}) catch self.pool_err
@@ -3787,6 +3836,8 @@ pub const Modules = struct {
         self.cfg_arena = fresh;
         self.cfg = cfg;
         self.gov.budget = self.budget();
+        // dx-sched: [scheduler] policy and reservations are live.
+        self.gov.policy = self.sched.configure(&self.cfg) catch self.gov.policy;
         const pnote = self.profilesReload(a);
         // Launch-time settings: each running instance keeps the values it
         // was launched with (Proc.launch_h); computeDrift compares them with
@@ -4737,6 +4788,8 @@ pub const Modules = struct {
         // snapshot, so eviction covers only the rest.
         park_mod.tick(self, a);
         const snap = self.snapshot(a, null) catch return;
+        // dx-sched: policy = "external" asks the proposer (bounded wait).
+        self.sched.exchange(a, &snap);
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});
             return;
@@ -4982,6 +5035,14 @@ pub fn validName(s: []const u8) bool {
     if (s.len == 0 or s.len > instance.max_id_len) return false;
     for (s) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
     return true;
+}
+
+/// dx-sched: `priority` of the [profiles.<name>] an instance was launched
+/// with, read live from the current config; null = none set.
+fn profilePriority(cfg: *const config.Config, name: []const u8) ?i8 {
+    if (name.len == 0) return null;
+    for (cfg.profiles) |p| if (std.mem.eql(u8, p.name, name)) return p.priority;
+    return null;
 }
 
 fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?instance.Metadata {

@@ -137,6 +137,12 @@ pub const Snapshot = struct {
     /// host-wide numbers are left out; counts cover the caller's own
     /// instances only.
     scoped: bool = false,
+    /// dx-sched: active [scheduler] policy ("" = not reported) and the
+    /// external proposer's exchanges.
+    sched_policy: []const u8 = "",
+    sched_external: []const u8 = "none",
+    sched_accepted: u64 = 0,
+    sched_refused: u64 = 0,
 };
 
 /// Column order of a compact row array.
@@ -360,6 +366,15 @@ pub fn writePrometheus(w: *std.Io.Writer, s: *const Snapshot, per_instance: bool
     try head(w, "pelican_instances", "gauge", "Instances by state.");
     for (counts, 0..) |x, i| try w.print("pelican_instances{{state=\"{s}\"}} {d}\n", .{ @as(State, @enumFromInt(i)).name(), x });
     if (!s.scoped) try writeHostResources(w, h);
+    if (!s.scoped and s.sched_policy.len > 0) {
+        try head(w, "pelican_scheduler_policy", "gauge", "The active [scheduler] policy (value 1).");
+        try w.print("pelican_scheduler_policy{{policy=\"{s}\"}} 1\n", .{s.sched_policy});
+        try head(w, "pelican_scheduler_external_status", "gauge", "Last external proposer exchange (value 1).");
+        try w.print("pelican_scheduler_external_status{{status=\"{s}\"}} 1\n", .{s.sched_external});
+        try head(w, "pelican_scheduler_external_proposals_total", "counter", "External proposals, by outcome.");
+        try w.print("pelican_scheduler_external_proposals_total{{result=\"accepted\"}} {d}\n", .{s.sched_accepted});
+        try w.print("pelican_scheduler_external_proposals_total{{result=\"refused\"}} {d}\n", .{s.sched_refused});
+    }
     try writeTail(w, s, per_instance);
 }
 
