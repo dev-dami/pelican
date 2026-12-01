@@ -1490,7 +1490,7 @@ fn schedulerProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemor
         return .{ .key = "scheduler.policy", .msg = "scheduler.policy = \"external\" needs [scheduler.external] socket = \"/path/to/proposer.sock\"" };
     const t = s.@"external.timeout_ms";
     if (t < 10 or t > 2000)
-        return .{ .key = "scheduler.external.timeout", .msg = try std.fmt.allocPrint(arena, "scheduler.external.timeout must be in 10ms..2s (the governor tick waits for it), got {d} ms", .{t}) };
+        return .{ .key = "scheduler.external.timeout", .msg = try std.fmt.allocPrint(arena, "scheduler.external.timeout must be in 10ms..2s (how long a request may stay unanswered), got {d} ms", .{t}) };
     if (c.scheduler_reserved.len > 256) return .{ .key = "scheduler.reserved", .msg = "at most 256 [scheduler.reserved.<name>] tables" };
     var total: u128 = 0;
     for (c.scheduler_reserved) |r| {

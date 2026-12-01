@@ -740,7 +740,8 @@ timeout = "200ms"                    # 10ms..2s
 Reservations must add up to at most `host.memory` (the load refuses more).
 With `external`, the daemon writes one JSON line per tick
 (`{"t":"sched.snapshot","epoch":N,...}`) to a new connection on `socket` and
-reads one line back (`{"t":"sched.propose","epoch":N,"weights":{...},
+reads one line back on a later tick (the exchange never blocks the governor;
+a reply arriving after `timeout`, or for another epoch, is dropped) (`{"t":"sched.propose","epoch":N,"weights":{...},
 "turn_order":[...],"admit_order":[...],"evict_order":[...]}`); see
 ARCHITECTURE §3 "Scheduler policies". Pelican clamps every proposal and falls
 back to fair-share on a timeout, an unreachable socket or garbage;
