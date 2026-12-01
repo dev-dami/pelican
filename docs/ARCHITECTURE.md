@@ -648,6 +648,8 @@ turn timeout.
   ADR), turns queued instead of refused, auto-resume of a hibernated
   instance, re-adopting a turn across a daemon restart.
 
+Tests (d5-mcp): `src/agents/native_test.zig` renders MCP, hooks and settings per CLI with hostile bytes (quotes, backslashes, newlines) and parses every file back (JSON, and TOML with the config parser), plus the refused keys; `tests/e2e/t_d5mcp_native.sh` (root: full, `--rootless`: light) has the mock call a stdio MCP server (`tests/e2e/d5_mcp_echo.py`, in the workspace) from both CLIs, per-instance and `[agents.mcp.*]`, checks the hooks, CLAUDE.md / AGENTS.md and settings reaching the CLI, and the refusals.
+
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and
 random input, deep nesting. `tests/e2e/t_a2_agent_live.sh` runs both CLIs with
