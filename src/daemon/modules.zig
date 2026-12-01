@@ -27,6 +27,7 @@ const storage = @import("storage.zig");
 const uidpool = @import("uidpool.zig");
 const reload_mod = @import("reload.zig");
 const egress = @import("../egress/root.zig");
+const checkpoint_mod = @import("checkpoint.zig");
 
 pub const Paths = struct {
     config_dir: []const u8,
@@ -1376,6 +1377,9 @@ pub const Modules = struct {
 
     fn row(self: *Modules, a: std.mem.Allocator, meta: *const instance.Metadata) be.InstanceRow {
         var r = self.rowBase(a, meta);
+        const ck = checkpoint_mod.countFor(self, a, r.name);
+        r.checkpoints = ck.n;
+        r.checkpoint_bytes = ck.bytes;
         // a2-creds: agent kind + gateway usage; a codex ChatGPT login warns.
         if (turn_mod.readMeta(self, a, r.name)) |am| {
             r.agent = am.kind;
@@ -1787,7 +1791,7 @@ pub const Modules = struct {
     /// Journal + action dispatch + queue for the server's awaiters. The
     /// event is about instance `subject`: only its owner (and admins) may
     /// await it, and actions it fires act with the owner's rights.
-    fn publish(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, subject: []const u8) void {
+    pub fn publish(self: *Modules, topic: []const u8, source: []const u8, payload: ?std.json.Value, subject: []const u8) void {
         // Owner read now: the subject may be forgotten before dispatch (a
         // rejected request), and its events stay its owner's.
         self.hold(.{ .topic = topic, .source = source, .owner = self.owners.get(subject), .payload = payload });
@@ -2198,11 +2202,19 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
         if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
         if (@hasField(be.Backend.VTable, "turn_check")) v.turn_check = turnCheckVt;
+        v.snapshot = snapshotVt;
         break :blk v;
     };
 
     fn me(p: *anyopaque) *Modules {
         return @ptrCast(@alignCast(p));
+    }
+
+    fn snapshotVt(p: *anyopaque, a: std.mem.Allocator, req: be.SnapshotRequest) be.Outcome(std.json.Value) {
+        const self = me(p);
+        self.holdEvents();
+        defer self.releaseEvents();
+        return checkpoint_mod.serve(self, a, req);
     }
 
     fn turnVt(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, req: be.TurnRequest) be.Outcome(be.TurnHandle) {
@@ -2545,7 +2557,7 @@ pub const Modules = struct {
     /// are confirmed is the instance evicted (and its capacity credited).
     /// On failure nothing is reported evicted: the instance stays tracked
     /// and charged, and a later hibernate or destroy retries.
-    fn hibernate(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
+    pub fn hibernate(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
         const S = []const u8;
         const meta = self.st.get(name) catch |e| return be.fromError(S, a, "instance", "lookup", e);
         // Its processes end: files they held open unlinked are freed.
@@ -2854,6 +2866,8 @@ pub const Modules = struct {
             if (self.stor.mode == .hard) "" else pr(a, "{s})", .{self.stor.why}) catch ")",
             storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage }, storage.Human{ .b = self.storageLimit() },
         }) catch "") catch {};
+        const cks = checkpoint_mod.countAll(self, a);
+        det.append(a, pr(a, "checkpoints: {d} ({f}; counted against instance.storage_max and host.storage when taken)", .{ cks.n, storage.Human{ .b = cks.bytes } }) catch "") catch {};
         // Configured but not live, as the last reload recorded it.
         for (self.computeDrift(a) catch &.{}) |it|
             det.append(a, pr(a, "{s}: {s}: {s}", .{ if (it.kind == .pending) "pending" else "not live", it.key, it.reason }) catch "") catch {};

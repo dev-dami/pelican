@@ -53,6 +53,10 @@ pub const Method = enum {
     hello,
     /// One agent turn (card a2-turn): streams `<inst>.agent.*` events.
     turn,
+    /// Roll an instance back to one of its checkpoints (card d5-fork).
+    restore,
+    /// A new instance from a checkpoint or the current state (card d5-fork).
+    fork,
 
     pub fn wireName(m: Method) []const u8 {
         return switch (m) {
@@ -508,6 +512,13 @@ const param_rules = [_]ParamRule{
     .{ .method = .read, .key = "name", .kind = .string },
     .{ .method = .write, .key = "name", .kind = .string },
     .{ .method = .checkpoint, .key = "name", .kind = .string },
+    .{ .method = .checkpoint, .key = "checkpoint", .kind = .string },
+    .{ .method = .checkpoint, .key = "op", .kind = .string },
+    .{ .method = .restore, .key = "name", .kind = .string },
+    .{ .method = .restore, .key = "checkpoint", .kind = .string },
+    .{ .method = .fork, .key = "name", .kind = .string },
+    .{ .method = .fork, .key = "new", .kind = .string },
+    .{ .method = .fork, .key = "checkpoint", .kind = .string },
     .{ .method = .hibernate, .key = "name", .kind = .string },
     .{ .method = .@"resume", .key = "name", .kind = .string },
     .{ .method = .destroy, .key = "name", .kind = .string },

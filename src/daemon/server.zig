@@ -916,6 +916,38 @@ pub const Server = struct {
         return .{ .waiters = w, .execs = e };
     }
 
+    /// `checkpoint` (create/list/rm), `restore`, `fork` (card d5-fork).
+    /// The owner check on `name` is done; a fork's new instance belongs to
+    /// the caller.
+    fn serveSnapshot(self: *Server, c: *Conn, a: std.mem.Allocator, req: protocol.Request, name: []const u8) error{OutOfMemory}!void {
+        const p = req.params;
+        const f = self.backend.vt.snapshot orelse return self.sendError(c, req.id, protocol.code.not_implemented, "checkpoints are not supported by this backend");
+        const op: be.SnapshotOp = switch (req.method) {
+            .restore => .restore,
+            .fork => .fork,
+            else => blk: {
+                const s = protocol.getStr(p, "op") orelse break :blk .create;
+                if (std.mem.eql(u8, s, "create")) break :blk .create;
+                if (std.mem.eql(u8, s, "list")) break :blk .list;
+                if (std.mem.eql(u8, s, "rm")) break :blk .rm;
+                return self.sendError(c, req.id, protocol.code.bad_params, "params.op must be create, list or rm");
+            },
+        };
+        const ck = protocol.getStr(p, "checkpoint");
+        if ((op == .restore or op == .rm) and ck == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.checkpoint (checkpoint name) is required");
+        const new_name = protocol.getStr(p, "new");
+        if (op == .fork and new_name == null) return self.sendError(c, req.id, protocol.code.bad_params, "params.new (the new instance's name) is required");
+        // Restore stops the instance: its queued turns are dropped.
+        defer if (op == .restore and self.turnq.count() > 0) {
+            self.turnq_sweep = true;
+            self.turnq_dirty = true;
+        };
+        switch (f(self.backend.ptr, a, .{ .op = op, .name = name, .checkpoint = ck, .new_name = new_name, .caller = .{ .uid = c.uid, .gid = c.gid } })) {
+            .fail => |e| self.sendFail(c, req.id, e),
+            .ok => |v| self.sendResult(c, req.id, v),
+        }
+    }
+
     fn requireName(self: *Server, c: *Conn, req: protocol.Request) ?[]const u8 {
         const n = protocol.getStr(req.params, "name") orelse {
             self.sendError(c, req.id, protocol.code.bad_params, "params.name (instance name) is required");
@@ -1063,9 +1095,15 @@ pub const Server = struct {
                     .ok => |row| self.sendResult(c, req.id, try rowJson(a, row)),
                 }
             },
+            .restore, .fork => {
+                const name = self.requireName(c, req) orelse return;
+                if (!self.requireOwner(c, req.id, name)) return;
+                return self.serveSnapshot(c, a, req, name);
+            },
             .checkpoint, .hibernate, .@"resume", .destroy => {
                 const name = self.requireName(c, req) orelse return;
                 if (!self.requireOwner(c, req.id, name)) return;
+                if (req.method == .checkpoint and self.backend.vt.snapshot != null) return self.serveSnapshot(c, a, req, name);
                 const op: be.Lifecycle = switch (req.method) {
                     .checkpoint => .checkpoint,
                     .hibernate => .hibernate,
@@ -2043,6 +2081,10 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     try o.int(a, "last_active_ms", r.last_active_ms);
     if (r.warning.len > 0) try o.str(a, "warning", r.warning);
     try o.boolean(a, "has_program", r.has_program);
+    if (r.checkpoints > 0) {
+        try o.int(a, "checkpoints", r.checkpoints);
+        try o.int(a, "checkpoint_bytes", r.checkpoint_bytes);
+    }
     if (r.storage_mode.len > 0) {
         try o.int(a, "storage_used", r.storage_used);
         try o.int(a, "storage_max", r.storage_max);

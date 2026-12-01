@@ -104,6 +104,9 @@ pub const Meta = struct {
     model: ?[]const u8 = null,
     tools: ?[]const []const u8 = null,
     session: ?[]const u8 = null,
+    /// d5-fork: the next turn resumes `session` as a fork (a new session
+    /// id: claude --fork-session, codex exec fork); cleared once it has one.
+    fork_session: bool = false,
     /// a2-creds: usage counted at the credential gateway, all turns of
     /// this instance (requests, input/output tokens), and the tokens of
     /// UTC day `usage_day` (days since the epoch) for max_tokens_per_day.
@@ -606,6 +609,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .prompt = req.prompt,
         .sandboxed = rung == .full or rung == .light,
         .session = am.session,
+        .fork_session = am.fork_session and am.session != null,
         .model = am.model,
         .allowed_tools = am.tools,
         .base_url = gw_base orelse if (base_url.len > 0) base_url else null,
@@ -1062,7 +1066,10 @@ pub const Turn = struct {
         if (counted) addUsage(&meta, gu.?);
         if (new_session or counted) {
             if (m.st.get(t.name)) |_| {
-                if (new_session) meta.session = t.session();
+                if (new_session) {
+                    meta.session = t.session();
+                    meta.fork_session = false;
+                }
                 writeMeta(m, a, t.name, meta) catch |e| {
                     if (new_session) persisted = false;
                     m.say("turn on {s}: cannot save agent.json (session, usage): {s}", .{ t.name, @errorName(e) });

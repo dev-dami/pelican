@@ -38,6 +38,9 @@ pub const TurnSpec = struct {
     sandboxed: bool = false,
     /// Session id from a previous turn's `.session` event; null starts a new session.
     session: ?[]const u8 = null,
+    /// d5-fork: resume `session` as a fork (a new session id with the old
+    /// one's history): claude `--fork-session`, codex `exec fork`.
+    fork_session: bool = false,
     /// Model name or alias; null keeps the CLI default.
     model: ?[]const u8 = null,
     /// Claude: tools allowed without a prompt (`--allowedTools`); null = `claude.default_tools`.

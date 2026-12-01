@@ -28,7 +28,10 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, bin: []const u8) error{Ou
         // One comma-joined value: a variadic flag must not swallow the next args.
         try out.appendSlice(a, &.{ "--allowedTools", try std.mem.join(a, ",", tools) });
     }
-    if (spec.session) |id| try out.appendSlice(a, &.{ "--resume", id });
+    if (spec.session) |id| {
+        try out.appendSlice(a, &.{ "--resume", id });
+        if (spec.fork_session) try out.append(a, "--fork-session");
+    }
     if (spec.model) |m| try out.appendSlice(a, &.{ "--model", m });
     if (spec.max_turns) |n| try out.appendSlice(a, &.{ "--max-turns", try std.fmt.allocPrint(a, "{d}", .{n}) });
     try out.appendSlice(a, spec.extra_args);

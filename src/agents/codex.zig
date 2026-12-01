@@ -1,5 +1,6 @@
 //! Codex (`codex-cli` 0.171) headless turn: `codex exec --json`, resumed with
-//! `codex exec resume --json <id>`.
+//! `codex exec resume --json <id>`; a forked instance's first turn uses
+//! `codex exec fork --json <id>` (same flags; a new thread id).
 //!
 //! Sandbox: with `TurnSpec.sandboxed` (instance on the full or light rung:
 //! namespaces, Landlock, seccomp) codex's own Linux sandbox would only nest
@@ -25,7 +26,7 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, bin: []const u8) error{Ou
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(a);
     try out.appendSlice(a, &.{ bin, "exec" });
-    if (spec.session != null) try out.append(a, "resume");
+    if (spec.session != null) try out.append(a, if (spec.fork_session) "fork" else "resume");
     try out.append(a, "--json");
     if (spec.sandboxed) {
         try out.append(a, "--dangerously-bypass-approvals-and-sandbox");
