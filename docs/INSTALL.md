@@ -3,13 +3,13 @@
 Pelican Core is one static binary plus a config file and a systemd unit. It
 has no runtime dependencies: no Docker, no libc, no package manager.
 Measured on x86_64 (`zig build -Doptimize=ReleaseSmall`, version
-`0.4.0-alpha.1`):
+`0.5.0-alpha.1`):
 
 | What | Size |
 | --- | --- |
-| `pelican` binary (static, musl, stripped) | 2,696,032 bytes, about 2.57 MiB |
-| release tree from `scripts/stage.sh` | 2,796,612 bytes (`du -sb`), about 2.67 MiB |
-| that tree as a `.tar.gz` | 1,281,823 bytes, about 1.22 MiB |
+| `pelican` binary (static, musl, stripped) | 2,939,776 bytes, about 2.80 MiB |
+| release tree from `scripts/stage.sh` | 3,044,161 bytes (`du -sb`), about 2.90 MiB |
+| that tree as a `.tar.gz` | 1,388,703 bytes, about 1.32 MiB |
 
 Needs Linux 6.5 or later with cgroup v2, on x86_64 or aarch64. The daemon
 checks for `SO_PEERPIDFD` (6.5) and `openat2` at startup and refuses to start
@@ -37,7 +37,7 @@ Releases are published as GitHub releases of the (private) `dev-dami/pelican`
 repository, so the download needs `gh` signed in with access to it. Set `VER`
 to the release version. `scripts/release.sh` names tarballs
 `pelican-<VER>-<arch>-linux.tar.gz`, where `<VER>` is `.version` in
-`build.zig.zon` (currently `0.4.0-alpha.1`).
+`build.zig.zon` (currently `0.5.0-alpha.1`).
 
 The steps download into a fresh temp dir, check the tarball against
 `sha256sums` before unpacking anything, and only then run the installer. Do
@@ -45,7 +45,7 @@ not pipe a download into a shell.
 
 ```sh
 set -eu
-VER=0.4.0-alpha.1
+VER=0.5.0-alpha.1
 NAME="pelican-$VER-$(uname -m)-linux"
 DIR="$(mktemp -d)"
 gh release download "v$VER" --repo dev-dami/pelican --dir "$DIR" \
