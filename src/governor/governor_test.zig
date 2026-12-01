@@ -415,6 +415,36 @@ test "global PSI full spike sheds one idle instance even below the watermarks" {
     try expectIds(&.{"i2"}, try ids(arena.allocator(), p.evict));
 }
 
+test "PSI-only spike never evicts an instance in park grace (park's own swap traffic)" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    // i2 (oldest, first victim) was just woken by park: skipped.
+    const insts = [_]gov.Instance{
+        .{ .id = "i1", .state = .idle, .last_active_ms = 5, .memory_current = 64 * MiB },
+        .{ .id = "i2", .state = .idle, .last_active_ms = 2, .memory_current = 64 * MiB, .park_grace = true },
+    };
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 6, .budget = budget6, .settings = .{ .hibernation = false, .park_enabled = true }, .instances = &insts, .psi = .{ .full_avg10 = 60 } });
+    try expectIds(&.{"i1"}, try ids(arena.allocator(), p.evict));
+    try t.expectEqual(@as(u32, 1), p.park_grace_skipped);
+    try t.expectEqual(@as(f32, 60), p.psi_full_avg10);
+    // Alone, it stays: nothing else is shed for park's own pressure.
+    const solo = [_]gov.Instance{insts[1]};
+    var g2 = gov.Governor.init(budget6);
+    const p2 = try g2.plan(arena.allocator(), .{ .now_ms = 6, .budget = budget6, .settings = .{ .hibernation = false, .park_enabled = true }, .instances = &solo, .psi = .{ .full_avg10 = 60 } });
+    try t.expectEqual(@as(usize, 0), p2.evict.len);
+}
+
+test "park grace does not shield an instance from real overcommit" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 256 * MiB };
+    const insts = [_]gov.Instance{.{ .id = "p", .state = .frozen, .memory_current = 250 * MiB, .park_grace = true }};
+    const p = try g.plan(arena.allocator(), .{ .now_ms = 6, .budget = b, .settings = .{ .hibernation = false, .park_enabled = true }, .instances = &insts, .psi = .{ .full_avg10 = 60 } });
+    try expectIds(&.{"p"}, try ids(arena.allocator(), p.evict));
+}
+
 test "base cgroup memory.current counts unattributed usage" {
     var arena: Arena = .init(t.allocator);
     defer arena.deinit();

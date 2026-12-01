@@ -1,7 +1,7 @@
 //! c4-park e2e helper: hold N MiB of private memory with a known pattern,
 //! then idle (no CPU) and answer wake probes.
 //!   memhog <MiB> <dir>
-//!   memhog <anything else>   fake agent CLI: sleeps 6 s, exits 0
+//!   memhog <anything else>   fake agent CLI: sleeps 6 s, prints a result event, exits 0
 //! Writes <dir>/ready once the memory is filled. Then polls every 50 ms for
 //! <dir>/go.<k> (k = 1, 2, ...); for each, reads every page back, checks the
 //! pattern, and writes <dir>/done.<k> = "ok <touch_ms>" or "bad <page>".
@@ -51,6 +51,9 @@ pub fn main(init: std.process.Init) !u8 {
     const mib = if (args.len >= 3) std.fmt.parseInt(usize, args[1], 10) catch null else null;
     if (mib == null) {
         sleepMs(6000);
+        // A turn needs a stream-json result event (jf2-turn).
+        const line = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"c4park fake turn\"}\n";
+        _ = linux.write(1, line, line.len);
         return 0;
     }
     const dir = args[2];

@@ -111,6 +111,8 @@ kill_cgroup_tree() {
 }
 cleanup() {
   stop_daemon
+  # C4P_KEEP_LOG=<file>: keep the daemon log (debugging).
+  [[ -n ${C4P_KEEP_LOG:-} && -n ${logf:-} && -f $logf ]] && cp "$logf" "$C4P_KEEP_LOG"
   [[ $cg_owned -eq 1 && -d "$cg_base" ]] && kill_cgroup_tree "$cg_base"
   local m
   while IFS= read -r m; do [[ -n "$m" ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
@@ -173,6 +175,11 @@ no_park = ["keep-*"]
 claude = "${fake_dir:+$fake_dir/claude}"
 turn_timeout = "30s"
 EOF
+  # A turn needs a credential file even for the fake CLI (it never calls out).
+  if [[ -n $fake_dir ]]; then
+    printf 'sk-ant-fake-%s-c4park\n' "$$" >"$PELICAN_CONFIG_DIR/claude.key"; chmod 600 "$PELICAN_CONFIG_DIR/claude.key"
+    printf '\n[agents.creds]\nclaude_api_key_file = "%s"\n' "$PELICAN_CONFIG_DIR/claude.key" >>"$PELICAN_CONFIG_DIR/pelican.toml"
+  fi
   [[ $is_root -eq 1 ]] && printf '\n[security]\nsandbox_user = "%s"\n' "$sb" >>"$PELICAN_CONFIG_DIR/pelican.toml"
   return 0
 }
@@ -417,6 +424,9 @@ if wait_state p1 parked 15 || wait_state p1 reclaimed 1; then
 else notok "parked again for the exit test"; fi
 
 # ---- events in the journal / log ----
+# Governor decisions with their inputs (PSI, watermark): the evidence when a
+# park or wake step lost its instance to a pressure eviction.
+diag "$(grep -E 'governor: (evict|memory psi)' "$logf" | head -12)"
 grep -q 'park: p1: parked' "$logf" && grep -q 'park: p1: woken' "$logf" && ok "daemon log records park and wake" || notok "daemon log park/wake lines"
 
 out="$(P destroy p1 2>&1)"; [[ $? -eq 0 ]] && ok "destroy the instance" || { notok "destroy p1"; diag "$out"; }

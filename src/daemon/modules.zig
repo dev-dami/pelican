@@ -279,7 +279,7 @@ pub const Modules = struct {
     degraded: std.ArrayList([]const u8) = .empty,
     /// Child.reduced of the last light launch, described (gpa).
     reduced_note: []u8 = &.{},
-    last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false } = .{},
+    last_plan: struct { active: u32 = 0, pool: u64 = 0, slot_shortfall: u32 = 0, shrink_blocked: bool = false, overcommitted: bool = false, park_grace_skipped: u32 = 0 } = .{},
     sandbox: ?HostIds = null,
     /// Root, rung full: one host uid/gid per instance (see uidpool). null:
     /// no range configured (instances share `sandbox`, warned) or a range
@@ -1740,6 +1740,10 @@ pub const Modules = struct {
             } else |_| {};
             // Just woken (park.zig): planned at its live size, not the
             // parked one, and its swap-in pressure is not "busy" growth.
+            // Park's own reclaim/read-back drives the parent PSI: no PSI-only
+            // eviction of the instance it is parking or waking (read before
+            // liveView clears its own PSI).
+            gi.park_grace = gi.state != .evicted and park_mod.inGrace(self, id, loop_mod.wallMs(), gi.psi.some_avg10);
             if (!in_turn and gi.state != .evicted and park_mod.justWoken(self, id, loop_mod.wallMs())) park_mod.liveView(self, id, &gi);
             try insts.append(a, gi);
         }
@@ -1819,7 +1823,8 @@ pub const Modules = struct {
     fn applyAs(self: *Modules, a: std.mem.Allocator, plan: governor.Plan, want: ?[]const u8, requester: ?u32) ?governor.Admit {
         // Said once when it starts, not every tick.
         if (plan.shrink_blocked and !self.last_plan.shrink_blocked) self.say("governor: parent shrink blocked (preemption off)", .{});
-        self.last_plan = .{ .active = plan.active, .pool = plan.pool, .slot_shortfall = plan.slot_shortfall, .shrink_blocked = plan.shrink_blocked, .overcommitted = plan.overcommitted };
+        if (plan.park_grace_skipped > 0 and self.last_plan.park_grace_skipped == 0) self.say("governor: memory psi full {d:.1}% some {d:.1}% with used {d} MiB under the high watermark {d} MiB: {d} instance(s) park is reclaiming or waking not evicted for it (park grace)", .{ plan.psi_full_avg10, plan.psi_some_avg10, plan.used_before >> 20, plan.high_watermark >> 20, plan.park_grace_skipped });
+        self.last_plan = .{ .active = plan.active, .pool = plan.pool, .slot_shortfall = plan.slot_shortfall, .shrink_blocked = plan.shrink_blocked, .overcommitted = plan.overcommitted, .park_grace_skipped = plan.park_grace_skipped };
         // A step that frees memory (evict, limit decrease) failing means
         // the memory the rest of the plan counts on is not there: increases,
         // admits and the parent write wait for the next plan, which reads
@@ -1831,7 +1836,7 @@ pub const Modules = struct {
                 held = "cross-owner preemption is off";
                 continue;
             }
-            self.say("governor: evict {s} ({s}, expected to free ~{d} MiB committed; credited only once a fresh parent reading shows it)", .{ ev.id, @tagName(ev.reason), ev.freed >> 20 });
+            self.say("governor: evict {s} ({s}, expected to free ~{d} MiB committed; credited only once a fresh parent reading shows it; inputs: used {d} MiB, high watermark {d} MiB, pool {d} MiB, memory psi full {d:.1}% some {d:.1}%)", .{ ev.id, @tagName(ev.reason), ev.freed >> 20, plan.used_before >> 20, plan.high_watermark >> 20, plan.pool >> 20, plan.psi_full_avg10, plan.psi_some_avg10 });
             // An OOM kill not yet reported by the exit path (the eviction
             // won the race): read before the cgroup goes, reported once
             // the eviction is confirmed.

@@ -308,8 +308,19 @@ Spike: wake of a reclaimed agent 36 s → 2.6 s with prefetch. Reclaim is
 skipped when the host has no free swap or `instance.swap_max` is 0 (the
 freeze stays). Reclaim never stalls the loop: `memory.reclaim` is written in
 16 MiB chunks from the fast tick (every 50 ms while a reclaim runs), at most
-20 ms of writes per pass across all instances (a pass overshoots by one chunk
-at most; the daemon logs the longest pass). Only a reclaim that freed memory
+a 20 ms budget of writes per pass across all instances, each write sized to
+what is left of it at the measured rate. The budget is soft: one
+`memory.reclaim` write blocks in the kernel until done and can take 40-120 ms
+under swap contention, so a pass is bounded by the budget plus one write
+(the e2e asserts ≤ 250 ms per pass; the daemon logs the longest pass). A hard
+20 ms bound needs the writes on a worker thread the loop polls (follow-up).
+While park reclaims or wakes an instance, and for 20 s after (PSI avg10
+decay; the window restarts while the woken program still stalls reading its
+memory back, by its own memory PSI, for up to 60 s after the wake), the parent's memory PSI is largely park's own swap traffic
+(`memory.reclaim` stalls its writer, the read-back stalls on swap-in): the
+governor does not evict that instance for PSI alone (park grace); used memory
+over the high watermark or guarantees over the pool still evict it, and the
+daemon logs each eviction with its inputs (used, watermark, PSI). Only a reclaim that freed memory
 is reported `reclaimed`; a failed write or zero bytes freed leaves the
 instance `parked` (frozen) and is not retried until its next wake.
 

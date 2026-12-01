@@ -254,6 +254,13 @@ pub const Instance = struct {
     /// Waiting on an event (same as state == .awaiting unless running).
     awaiting: bool = false,
     psi: Pressure = .{},
+    /// The park ladder reclaimed, prefetched or woke this instance within
+    /// its grace window (daemon park.zig: activity_grace_ms). Global memory
+    /// PSI then reflects park's own swap traffic (memory.reclaim stalls the
+    /// writer; the read-back stalls on swap-in), not demand: a PSI-only
+    /// pressure round never evicts it. Real overcommit (used above the high
+    /// watermark, guarantees above the pool) still does.
+    park_grace: bool = false,
 
     pub fn used(self: *const Instance) u64 {
         return self.memory_committed orelse self.memory_current;
@@ -424,6 +431,13 @@ pub const Plan = struct {
     shortfall_bytes: u128 = 0,
     /// Limits lowered inside their cooldown because the pool required it.
     forced_decreases: u32 = 0,
+    /// Inputs of the pressure decision (logged with each eviction): global
+    /// memory PSI avg10 and the high watermark in bytes.
+    psi_full_avg10: f32 = 0,
+    psi_some_avg10: f32 = 0,
+    high_watermark: u128 = 0,
+    /// Instances a PSI-only pressure round left alone (park_grace).
+    park_grace_skipped: u32 = 0,
 
     pub fn decisionCount(self: Plan) usize {
         return self.limits.len + self.admit.len + self.queue.len + self.reject.len + self.evict.len + self.freeze.len;
@@ -1047,11 +1061,15 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
     // 2. Pressure / budget. Pressure preempts only on behalf of a
     // higher-priority running exec.
     const beneficiary = top_running;
+    var park_grace_skipped: u32 = 0;
     {
         // Unknown (NaN) pressure is treated as a spike: conservative.
         const psi_spike = !(snap.psi.full_avg10 < s.evict_psi_full);
         var target: u128 = low_b;
         if (psi_spike and proj.used <= low_b) target = proj.used -| 1; // shed one
+        // Only PSI says "pressure" (no watermark or guarantee overrun): an
+        // instance park is reclaiming or waking is no victim (park_grace).
+        const psi_only = psi_spike and !(proj.used > high_b) and !(proj.guaranteed > spool);
         if (proj.used > high_b or psi_spike or proj.guaranteed > spool) {
             // Pass 0 honours cooldown protection; pass 1 only for hard limits.
             var pass: u8 = 0;
@@ -1059,11 +1077,19 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                 for (passive.items) |w| {
                     if (!(proj.used > target or proj.guaranteed > spool)) break;
                     if (!w.live() or (pass == 0 and w.protected)) continue;
+                    if (psi_only and w.inst.park_grace) {
+                        if (pass == 0) park_grace_skipped += 1;
+                        continue;
+                    }
                     try ev.f(w, if (proj.guaranteed > spool) .budget else .pressure);
                 }
                 for (running.items) |w| {
                     if (!(proj.used > target or proj.guaranteed > spool)) break;
                     if (!w.live() or (pass == 0 and w.protected)) continue;
+                    if (psi_only and w.inst.park_grace) {
+                        if (pass == 0) park_grace_skipped += 1;
+                        continue;
+                    }
                     // Sorted by priority. Guarantees above the pool are a hard
                     // limit: with preemption on, running execs go in policy
                     // order rather than being squeezed toward an OOM kill.
@@ -1499,6 +1525,10 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         .slot_shortfall = slot_shortfall,
         .overcommitted = overcommitted,
         .forced_decreases = forced,
+        .psi_full_avg10 = snap.psi.full_avg10,
+        .psi_some_avg10 = snap.psi.some_avg10,
+        .high_watermark = high_b,
+        .park_grace_skipped = park_grace_skipped,
     };
 }
 

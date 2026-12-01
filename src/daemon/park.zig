@@ -49,7 +49,13 @@ const reclaim_chunk_min: u64 = 1 * MiB;
 /// First write before any rate is known.
 const reclaim_chunk_first: u64 = 2 * MiB;
 /// memory.reclaim writes per pass, across every instance, stop once this
-/// much time went into them (a pass overshoots by at most one chunk).
+/// much time went into them. This is a soft budget, not a hard bound: a
+/// write blocks in the kernel until it is done, and one write (even 1-2
+/// MiB under swap contention) has been measured at 40-120 ms, so a pass
+/// can overshoot by one write. The loop-stall guarantee is therefore
+/// budget + one write (the e2e asserts <= 250 ms per pass). A hard 20 ms
+/// bound needs the writes off the loop thread (a reclaim worker thread
+/// the loop polls): follow-up, not done here.
 pub const reclaim_budget_ns: u64 = 20 * std.time.ns_per_ms;
 /// Fast-tick period while a reclaim is in progress.
 pub const reclaim_period_ms: i64 = 50;
@@ -60,6 +66,21 @@ const prefetch_wait_ms: u64 = 5000;
 /// After a wake the governor plans the instance at its parked size (its memory.high
 /// back at the live share, never the parked one) for this long.
 pub const woke_grace_ms: i64 = 10_000;
+/// Park's own swap traffic raises the parent's memory PSI: memory.reclaim
+/// stalls its writer (the daemon) and the read-back after a wake stalls on
+/// swap-in. avg10 decays with a 10 s time constant (100% -> under the 20%
+/// evict_psi_full in ~16 s), so for this long after the last reclaim pass
+/// or wake the instance is no PSI-only pressure victim
+/// (governor.Instance.park_grace); real overcommit still evicts it.
+pub const activity_grace_ms: i64 = 20_000;
+/// After a wake the program reads its memory back (swap-in faults: the
+/// read-back of a plain wake took 5-17 s here). While its own memory PSI
+/// shows that stall, the grace window keeps restarting, for at most this
+/// long after the wake (a program that thrashes for ever is a real
+/// pressure victim again).
+pub const readback_max_ms: i64 = 60_000;
+/// Own memory PSI some avg10 (%) at or above which it still reads back.
+const readback_psi_some: f32 = 1;
 /// Marker in the instance dir: a restarted daemon finds a group it froze.
 pub const marker: [:0]const u8 = "park-frozen";
 
@@ -76,10 +97,18 @@ pub const Rec = struct {
     reclaim_passes: u32 = 0,
     /// Longest reclaim time of one pass for this instance (ns).
     reclaim_max_ns: u64 = 0,
+    /// Longest single memory.reclaim write for this instance (ns): what a
+    /// pass can overshoot its budget by (reclaim_budget_ns).
+    reclaim_max_write_ns: u64 = 0,
     /// The reclaim failed or freed nothing: not retried until woken.
     reclaim_stop: bool = false,
     /// Charge (resident + swap) when parked: the live size a wake restores.
     parked_resident: u64 = 0,
+    /// Wall ms of the last reclaim pass on it (activity_grace_ms).
+    reclaim_ms: i64 = 0,
+    /// Wall ms it was last seen reading back after a wake (own memory PSI;
+    /// readback_max_ms).
+    readback_ms: i64 = 0,
 };
 
 pub const Park = struct {
@@ -160,6 +189,18 @@ pub fn stateWord(m: *Modules, name: []const u8) ?[]const u8 {
 pub fn justWoken(m: *Modules, name: []const u8, now: i64) bool {
     const r = m.park.recs.get(name) orelse return false;
     return r.stage == .live and r.woke_ms > 0 and now - r.woke_ms < woke_grace_ms;
+}
+
+/// Park reclaimed or woke it less than activity_grace_ms ago: global
+/// memory PSI is (at least partly) park's own swap traffic, so it is no
+/// PSI-only pressure victim (governor.Instance.park_grace).
+/// `own_some`: the instance's own memory PSI some avg10 (its read-back
+/// after a wake extends the window, readback_max_ms).
+pub fn inGrace(m: *Modules, name: []const u8, now: i64, own_some: f32) bool {
+    const r = m.park.recs.getPtr(name) orelse return false;
+    if (r.stage == .live and r.woke_ms > 0 and now - r.woke_ms < readback_max_ms and !(own_some < readback_psi_some)) r.readback_ms = now;
+    const last = @max(r.reclaim_ms, @max(r.woke_ms, r.readback_ms));
+    return last > 0 and now - last < activity_grace_ms;
 }
 
 /// Snapshot view of a just-woken instance (woke_grace_ms): its memory as
@@ -336,7 +377,9 @@ fn park(m: *Modules, a: std.mem.Allocator, name: []const u8, then_reclaim: bool,
     }
     const r = m.park.put(m.gpa, name) orelse return;
     const res = cpark.memCurrent(g.*) catch 0;
-    r.* = .{ .stage = .parked, .since_ms = loop_mod.wallMs(), .parked_resident = res +| cpark.swapCurrent(g.*) };
+    // The grace clocks carry over: PSI from the last read-back may still
+    // be decaying when it parks again (activity_grace_ms).
+    r.* = .{ .stage = .parked, .since_ms = loop_mod.wallMs(), .parked_resident = res +| cpark.swapCurrent(g.*), .woke_ms = r.woke_ms, .readback_ms = r.readback_ms, .reclaim_ms = r.reclaim_ms };
     m.say("park: {s}: parked (frozen, {d} MiB resident)", .{ name, res / MiB });
     publish(m, name, "parked", res, cpark.swapCurrent(g.*));
     if (then_reclaim) startReclaim(m, a, name, budget);
@@ -358,6 +401,7 @@ fn startReclaim(m: *Modules, a: std.mem.Allocator, name: []const u8, budget: *Bu
     r.reclaim_freed = 0;
     r.reclaim_passes = 0;
     r.reclaim_max_ns = 0;
+    r.reclaim_max_write_ns = 0;
     reclaimStep(m, a, name, budget);
 }
 
@@ -390,6 +434,7 @@ fn reclaimStep(m: *Modules, a: std.mem.Allocator, name: []const u8, budget: *Bud
     const r = m.park.recs.getPtr(name) orelse return;
     if (r.stage != .parked or !r.reclaiming) return;
     r.reclaim_passes += 1;
+    r.reclaim_ms = loop_mod.wallMs();
     var spent: u64 = 0;
     defer {
         budget.used_ns += spent;
@@ -410,6 +455,7 @@ fn reclaimStep(m: *Modules, a: std.mem.Allocator, name: []const u8, budget: *Bud
         };
         const dt = monoNs() - t0;
         spent += dt;
+        if (dt > r.reclaim_max_write_ns) r.reclaim_max_write_ns = dt;
         if (got.freed >= reclaim_chunk_min) {
             const rate = dt / (got.freed / reclaim_chunk_min);
             m.park.ns_per_mib = if (m.park.ns_per_mib == 0) rate else (m.park.ns_per_mib * 3 + rate) / 4;
@@ -430,7 +476,7 @@ fn reclaimStep(m: *Modules, a: std.mem.Allocator, name: []const u8, budget: *Bud
         return;
     }
     r.stage = .reclaimed;
-    m.say("park: {s}: reclaimed ({d} MiB resident, {d} MiB in swap; {d} MiB freed in {d} passes, longest pass {d} ms)", .{ name, left / MiB, sw / MiB, r.reclaim_freed / MiB, r.reclaim_passes, r.reclaim_max_ns / std.time.ns_per_ms });
+    m.say("park: {s}: reclaimed ({d} MiB resident, {d} MiB in swap; {d} MiB freed in {d} passes, longest pass {d} ms, longest write {d} ms)", .{ name, left / MiB, sw / MiB, r.reclaim_freed / MiB, r.reclaim_passes, r.reclaim_max_ns / std.time.ns_per_ms, r.reclaim_max_write_ns / std.time.ns_per_ms });
     publish(m, name, "reclaimed", left, sw);
 }
 
