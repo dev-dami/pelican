@@ -10,8 +10,8 @@
 # daemon's /proc/<pid>/environ to EOF (its PATH, not the default) and
 # checks the key files; claude turns stream text_delta; codex results carry
 # the last message and tool_use.input is a JSON object; await --until result
-# follows a detached turn to its end; exec on an agent instance says how to
-# get files in; list/status wording; a missing instance is named; config set
+# follows a detached turn to its end; exec on an agent instance runs in it
+# and shares its workspace (dx-env); list/status wording; a missing instance is named; config set
 # 'k=""' writes an empty string; no key configured fails up front; the daily
 # budget refusal names the instance and the limit; queued turns get position
 # updates and the own-instance reason; a killed daemon is reported as a lost
@@ -231,8 +231,13 @@ P await --until result c1 >/dev/null 2>&1
 mockset "/__set?secs=1"
 
 # --- 6/8. wording --------------------------------------------------------------
-out="$(P exec c1 -- ls 2>&1)"
-check "exec on an agent instance: explains per-turn and pelican write" has_all "$out" 'agent instance \(per-turn\)' 'pelican write c1' || diag "$out"
+# dx-env: an agent instance is an environment; exec runs in it and shares
+# its workspace both ways (pelican write in, pelican read out).
+P write c1 from-write.txt <<<"written-$$" >/dev/null 2>&1
+out="$(P exec c1 -- sh -c 'cat from-write.txt && echo exec-$PPID > from-exec.txt' 2>&1)"; rc=$?
+check "exec on an agent instance runs in its workspace (sees pelican write)" has_all "rc=$rc $out" '^rc=0 ' "written-$$" || diag "rc=$rc $out"
+out="$(P read c1 from-exec.txt 2>&1)"
+check "exec on an agent instance: its writes are in the same instance (pelican read)" has_all "$out" '^exec-' || diag "$out"
 # The result event can arrive before the CLI tree has exited (state finishing).
 for _ in $(seq 150); do P list --json 2>/dev/null | jq -e '.instances[] | select(.name=="c1") | .state=="idle"' >/dev/null && break; sleep 0.1; done
 out="$(P list 2>&1)"

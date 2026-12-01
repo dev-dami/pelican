@@ -41,8 +41,9 @@ check() { if eval "$2"; then ok "$1"; else no "$1"; fi; }
 # Probe binary (outside the cgroup: zig needs more RAM than the test cap).
 (cd "$T" && cp "$repo/tests/e2e/a2_agent_probe.zig" probe.zig && \
   zig build-exe -j2 --dep agents -Mroot=probe.zig -Magents="$repo/src/agents/root.zig" --name probe >build.log 2>&1)
-check "probe builds against src/agents" "[[ -x $T/probe ]]" || true
-[[ -x $T/probe ]] || { cat "$T/build.log"; echo "1..$n"; exit 1; }
+probe_rc=$? # a failed build can still leave a partial file behind: trust the rc, not -x
+check "probe builds against src/agents" "[[ $probe_rc -eq 0 && -x $T/probe ]]" || true
+[[ $probe_rc -eq 0 && -x $T/probe ]] || { sed 's/^/# /' "$T/build.log" | tail -20; echo "1..$n"; exit 1; }
 
 mkdir $CG && echo 768M > $CG/memory.max && echo $$ > $CG/cgroup.procs
 PORT=$((20000 + $$ % 20000))

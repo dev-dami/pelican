@@ -196,6 +196,15 @@ leg dxh h1
 leg dxh-file h2
 leg dxh-stdin h3
 
+# A prompt past one argv element (uploaded: turn --prompt-file) to an adapter
+# that takes it on argv is refused, naming the fix; prompt = "stdin" takes it.
+head -c 130000 /dev/zero | tr '\0' a >"$work/big-prompt.txt"
+refused_with() { [[ $1 -ne 0 ]] || return 1; local o=$2; shift 2; local p; for p in "$@"; do grep -qF -- "$p" <<<"$o" || return 1; done; }
+out="$(P turn h1 --prompt-file "$work/big-prompt.txt" 2>&1)"; rc=$?
+check "dxh (argv): an uploaded prompt over one argv element is refused clearly" refused_with "$rc" "$out" "takes its prompt on argv" "one command-line argument" 'prompt = "stdin"' || diag "rc=$rc ${out:0:400}"
+out="$(P turn h3 --prompt-file "$work/big-prompt.txt" 2>&1)"; rc=$?
+check "dxh-stdin: the same uploaded prompt runs" test $rc -eq 0 || diag "rc=$rc ${out:0:400}"
+
 out="$(P spawn p1 --agent plain 2>&1)"; check "plain: spawn" test $? -eq 0 || diag "$out"
 out="$(P turn p1 "hello-plain-$$" 2>&1)"; rc=$?
 okhas() { [[ $1 -eq 0 ]] || return 1; local o=$2; shift 2; local p; for p in "$@"; do grep -qF -- "$p" <<<"$o" || return 1; done; }

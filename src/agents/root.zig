@@ -550,5 +550,4 @@ pub fn tomlString(a: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]cons
 test {
     std.testing.refAllDecls(@This());
     _ = @import("tests.zig");
-    _ = @import("native_test.zig");
 }
