@@ -2834,10 +2834,8 @@ pub const Modules = struct {
         }
         if (opts.home and (data.len > 0 or opts.append))
             return be.fail(u64, protocol.code.bad_params, "write --home only empties a file in the agent home (`pelican write <name> --home <path> < /dev/null`), to free space");
-        const ws = if (opts.home)
-            turn_mod.openHomeRo(self, name) orelse return be.fail(u64, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no agent home (it is made by its first turn)", .{name}) catch "no agent home")
-        else
-            fsx.openWorkspace(self.data_fd, name, true) catch |e| return be.fromError(u64, a, "instance", "write", e);
+        if (opts.home) return self.emptyHomeFile(a, name, path);
+        const ws = fsx.openWorkspace(self.data_fd, name, true) catch |e| return be.fromError(u64, a, "instance", "write", e);
         defer fsx.closeFd(ws);
         var r = fsx.writeIn(a, ws, path, data, opts.append, self.writeOwner(name));
         // Under a project quota at its limit the kernel says ENOSPC/EDQUOT:
@@ -2851,6 +2849,35 @@ pub const Modules = struct {
             i.dirty = true;
         } else |_| {}
         return r;
+    }
+
+    /// `write --home`: empty one existing file in the agent home, as the
+    /// instance's own user (fsx.truncateHomeAs): never creates anything,
+    /// refuses symlinks, hard links, other owners and non-regular files.
+    fn emptyHomeFile(self: *Modules, a: std.mem.Allocator, name: []const u8, path: []const u8) be.Outcome(u64) {
+        const home = turn_mod.openHomeRo(self, name) orelse return be.fail(u64, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no agent home (it is made by its first turn)", .{name}) catch "no agent home");
+        defer fsx.closeFd(home);
+        // Root: the instance's recorded host ids (the turn's user). Rootless:
+        // files are ours (user namespace maps the instance to our uid).
+        const as = self.writeOwner(name);
+        if (linux.geteuid() == 0 and as == null)
+            return be.fail(u64, protocol.code.invalid_state, std.fmt.allocPrint(a, "write --home {s}: instance '{s}' has no recorded user yet; nothing was done", .{ path, name }) catch "no recorded user");
+        const owner_uid = if (as) |o| o.uid else linux.geteuid();
+        const why = fsx.truncateHomeAs(home, path, as, owner_uid) catch |e| return switch (e) {
+            error.BadPath => be.fail(u64, protocol.code.bad_params, "write --home: path must be relative to the agent home ($HOME of a turn), without '..'"),
+            else => be.fromError(u64, a, "agent", "write --home", e),
+        };
+        if (why != .ok) {
+            const code = switch (why) {
+                .not_found => protocol.code.not_found,
+                .escapes, .hard_linked, .wrong_owner, .access_denied => protocol.code.permission_denied,
+                .not_regular => protocol.code.bad_params,
+                else => protocol.code.internal,
+            };
+            return be.fail(u64, code, std.fmt.allocPrint(a, "write --home {s}: {s}", .{ path[0..@min(path.len, 200)], why.message() }) catch why.message());
+        }
+        if (self.stor.entry(name)) |i| i.dirty = true else |_| {}
+        return .{ .ok = 0 };
     }
 
     /// Who `write` hands new workspace files to: on a root daemon, the
