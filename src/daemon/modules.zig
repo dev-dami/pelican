@@ -419,7 +419,7 @@ pub const Modules = struct {
         // 1. config, through the trusted chain (as root a symlinked or
         // group-writable pelican.toml is refused).
         var cfg_why: []const u8 = "";
-        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths, pa, &cfg_why) catch |e| switch (e) {
+        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths, pa, &cfg_why, m) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 m.say("config: {s}: {s}", .{ configFile(pa, paths), cfg_why });
@@ -468,7 +468,6 @@ pub const Modules = struct {
             defer mar.deinit();
             var mf: store.migrate.Fail = .{};
             const rep = store.migrate.run(mar.allocator(), io, paths.data_dir, .{
-                .config_path = configFile(mar.allocator(), paths),
                 .log = log,
                 .written_by = "pelican " ++ @import("../cli/root.zig").version,
                 .hold = &data_lock,
@@ -3253,7 +3252,9 @@ pub const Modules = struct {
         _ = self.st.get(instance_name) catch |e| return be.lookupError(V, a, instance_name, e);
         if (self.turns.map.get(instance_name)) |t| if (std.mem.eql(u8, t.sess, sn))
             return be.fail(V, protocol.code.busy, "a turn is running in this session; wait for it or cancel it first");
-        if (!session_mod.remove(self, instance_name, sn))
+        const removed = session_mod.remove(self, instance_name, sn) catch |e|
+            return be.fromError(V, a, "agent", "close the session", e);
+        if (!removed)
             return be.fail(V, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no session '{s}'", .{ instance_name, sn }) catch "no such session");
         self.say("instance {s}: session {s} closed", .{ instance_name, sn });
         return .{ .ok = {} };
@@ -4312,7 +4313,7 @@ pub const Modules = struct {
         const V = []const u8;
         var fresh = std.heap.ArenaAllocator.init(self.gpa);
         var why: []const u8 = "";
-        const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why) catch {
+        const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why, null) catch {
             // `why` lives in `a`, so freeing the parse arena first is safe.
             fresh.deinit();
             return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{why}) catch "config reload refused");
@@ -5599,7 +5600,7 @@ fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?ins
 /// Config through the trusted chain: every directory on the way and the
 /// file itself must be owned by root or us and not group/other-writable;
 /// as root a symlinked pelican.toml is refused. Missing file = defaults.
-pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std.mem.Allocator, why: *[]const u8) !config.Config {
+pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std.mem.Allocator, why: *[]const u8, log_to: ?*Modules) !config.Config {
     // c1's load: trusted chain as root (error.UntrustedConfig otherwise).
     // On failure `why` is built in `why_a`, never in `arena`: callers free
     // the arena on error before they report.
@@ -5614,6 +5615,10 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
             @errorName(e);
         return e;
     };
+    // d5-migrate r2: deprecated keys keep working and are named once at
+    // start; the daemon never rewrites the operator's file.
+    if (log_to) |lm| for (d.warnings) |w| if (std.mem.indexOf(u8, w, "is deprecated") != null)
+        lm.say("config: {s}:{s}", .{ file, w });
     // d5-mcp r1: the hooks file is part of the config: a reload (or start)
     // with one that a turn could not use is refused with the reason.
     if (turn_mod.checkHooksFile(why_a, cfg.agents.hooks_file)) |msg| {

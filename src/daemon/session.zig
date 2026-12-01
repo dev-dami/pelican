@@ -268,16 +268,37 @@ pub fn writeInstDay(m: *Modules, a: std.mem.Allocator, inst: []const u8, u: DayU
     try turn.writeFileAtomic(m, tmp, fin, blob);
 }
 
-/// Remove session `name`. false = it did not exist.
-pub fn remove(m: *Modules, inst: []const u8, name: []const u8) bool {
+/// Remove session `name`. false = it did not exist. An unlink that fails
+/// for any reason but "not there" is returned and the session stays.
+/// `default`: the v0.2 agent.json goes first and its removal is made
+/// durable before sessions/default.json is unlinked (and that one fsynced):
+/// `read` falls back to agent.json when sessions/default.json is missing,
+/// so any other order, or an agent.json that outlives a failed unlink,
+/// would bring a closed session back.
+pub fn remove(m: *Modules, inst: []const u8, name: []const u8) !bool {
     if (!validName(name)) return false;
     var fb: [200]u8 = undefined;
+    var db: [200]u8 = undefined;
+    var ib: [200]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/sessions/{s}.json", .{ inst, name }) catch return false;
-    // `default`: the v0.2 agent.json goes first. `read` falls back to it
-    // when sessions/default.json is missing, so the other order would let
-    // a crash between the two unlinks bring a closed session back.
-    var gone = std.mem.eql(u8, name, default_name) and turn.retireLegacyMeta(m, inst);
-    if (linux.errno(linux.unlinkat(m.data_fd, fin, 0)) == .SUCCESS) gone = true;
+    var gone = false;
+    if (std.mem.eql(u8, name, default_name)) {
+        if (try turn.retireLegacyMetaStrict(m, inst)) {
+            gone = true;
+            const idir = std.fmt.bufPrintZ(&ib, "instances/{s}", .{inst}) catch return error.BadPath;
+            try turn.fsyncDirRel(m, idir);
+        }
+    }
+    const e = linux.errno(linux.unlinkat(m.data_fd, fin, 0));
+    switch (e) {
+        .SUCCESS => {
+            gone = true;
+            const sdir = std.fmt.bufPrintZ(&db, "instances/{s}/sessions", .{inst}) catch return error.BadPath;
+            try turn.fsyncDirRel(m, sdir);
+        },
+        .NOENT => {},
+        else => return turn.ioErrPub(e, error.IoFailed),
+    }
     return gone;
 }
 

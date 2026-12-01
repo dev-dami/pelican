@@ -16,19 +16,26 @@
 //! from the first migration step on and a second daemon refuses before it
 //! touches anything. A step:
 //!
-//!   1. backs up every file it will rewrite to
-//!      `<data dir>/migrate-backup/v<N>-<name>/` (copy, fsync, rename; an
-//!      existing backup is never replaced: when the live bytes differ from
-//!      it, a numbered one `<file>.1`, `.2`, ... keeps them too),
-//!   2. stages the new bytes (O_CREAT|O_EXCL, never through an existing
+//!   1. stages the new bytes (O_CREAT|O_EXCL, never through an existing
 //!      file) and fsyncs them,
-//!   3. renames them into place and fsyncs the directory (atomic swap),
-//!   4. and only then FORMAT is rewritten (tmp + fsync + rename + fsync dir)
+//!   2. installs them without replacing anything (renameat2 NOREPLACE, or
+//!      linkat + unlinkat where that is not supported) and fsyncs the
+//!      directory,
+//!   3. and only then FORMAT is rewritten (tmp + fsync + rename + fsync dir)
 //!      with the step's version.
 //!
-//! A step that cannot finish for a reason that may pass (out of space, the
-//! config edited meanwhile, a config write that failed) defers: FORMAT stays
+//! No step rewrites an existing file of the operator's, so none keeps a
+//! backup now (a `migrate-backup/` an earlier alpha left is still pruned).
+//!
+//! A step that cannot finish for a reason that may pass (out of space, one
+//! instance's session file that could not be installed) defers: FORMAT stays
 //! at the last finished step, the daemon starts, the next start retries.
+//!
+//! The daemon never rewrites the operator's config file. Step 3 (which a
+//! v0.3 alpha used for that) is kept as a no-op so a data dir already at
+//! format 3 or 4 reads correctly; deprecated config keys keep working with a
+//! warning, and `pelican migrate --config [--dry-run]` rewrites them on
+//! request (config lock, backup beside the file, diff printed).
 //!
 //! Every step is idempotent (it looks at what is on disk, not at what it
 //! meant to do), so a crash anywhere resumes cleanly: FORMAT still names the
@@ -57,7 +64,6 @@ const stage_suffix = ".migrate-tmp";
 const pruning_dir = backup_dir ++ ".pruning";
 /// Largest v0.2 agent.json the sessions step reads (turn.zig's cap).
 const max_legacy: usize = 64 * 1024;
-const max_small: usize = 1 << 20;
 
 /// dx-env (ADR 0002 §1, daemon/session.zig) keeps session state in
 /// instances/<n>/sessions/. With it the sessions step is part of the
@@ -80,8 +86,6 @@ pub const Point = enum { staged, swapped, format_full };
 pub const Crash = struct { step: u32, point: Point };
 
 pub const Options = struct {
-    /// pelican.toml to migrate ("" = none: the config step only notes it).
-    config_path: []const u8 = "",
     /// Report what would change; write nothing (no lock, no FORMAT).
     dry_run: bool = false,
     sessions_layout: bool = sessions_layout_landed,
@@ -114,9 +118,9 @@ pub const Report = struct {
     prune_after_start: bool = false,
     /// A backup dir exists (after this run).
     backups: bool = false,
-    /// A step deferred (out of space, config edited meanwhile, config write
-    /// failed): it and the steps after it run at the next start (the daemon
-    /// starts anyway; every step is idempotent).
+    /// A step deferred (out of space, a session file that could not be
+    /// installed): it and the steps after it run at the next start (the
+    /// daemon starts anyway; every step is idempotent).
     deferred: bool = false,
 };
 
@@ -136,7 +140,7 @@ const Step = struct {
 pub const steps = [_]Step{
     .{ .to = 1, .name = "layout-v02", .about = "v0.1/v0.2 data dir (no FORMAT): layout kept as is (instances/<n>/agent.json stays where v0.2 reads it)", .apply = stepLayout },
     .{ .to = 2, .name = "journal-alpha1", .about = "journal: a v0.1.0-alpha.1 single-slot COMMIT is read as is and resealed in place by the journal itself on open (b3); nothing to rewrite here", .apply = stepJournal },
-    .{ .to = 3, .name = "config-keys", .about = "pelican.toml: deprecated keys rewritten (agents.turn_timeout -> limits.turn_timeout, scalar agents.claude/agents.codex -> [agents.<name>] command), with a backup", .apply = stepConfig },
+    .{ .to = 3, .name = "config-keys", .about = "pelican.toml: not rewritten at start (the daemon never edits it); deprecated keys still work, `pelican migrate --config` rewrites them", .apply = stepConfig },
     .{ .to = 4, .name = "sessions", .about = "instances/<n>/agent.json -> instances/<n>/sessions/default.json (ADR 0002 schema v2; agent.json kept readable)", .apply = stepSessions },
 };
 
@@ -149,6 +153,9 @@ const StepCtx = struct {
     step: *const Step,
     changes: u32 = 0,
     fail: *Fail,
+    /// An item of the step was skipped for an error that may pass (the
+    /// daemon still starts): FORMAT must not move past this step.
+    incomplete: bool = false,
 
     fn say(c: *StepCtx, comptime fmt: []const u8, args: anytype) void {
         const w = c.opts.log orelse return;
@@ -169,8 +176,12 @@ const StepCtx = struct {
         return if (e == error.NoSpaceLeft or e == error.DiskQuota) error.Deferred else error.MigrationFailed;
     }
 
-    fn errnoFail(c: *StepCtx, e: linux.E, comptime fmt: []const u8, args: anytype) Error {
-        return c.ioFail(if (e == .NOSPC or e == .DQUOT) error.NoSpaceLeft else error.Unexpected, fmt, args);
+    /// One item of the step failed for a reason that may pass: log it, leave
+    /// the item as it was, and keep FORMAT behind this step (the daemon
+    /// still starts; the next start retries).
+    fn skip(c: *StepCtx, comptime fmt: []const u8, args: anytype) void {
+        c.incomplete = true;
+        c.say(fmt ++ "; skipped (agent.json stays authoritative; retried at the next start)", args);
     }
 
     /// Retry this step (and the ones after it) at the next start.
@@ -182,35 +193,6 @@ const StepCtx = struct {
     fn crashAt(c: *StepCtx, p: Point) Error!void {
         const cr = c.opts.crash orelse return;
         if (cr.step == c.step.to and cr.point == p) return error.InjectedCrash;
-    }
-
-    fn backupSub(c: *StepCtx) ![]const u8 {
-        return std.fmt.allocPrint(c.a, "{s}/v{d}-{s}", .{ backup_dir, c.step.to, c.step.name });
-    }
-
-    /// Copy `bytes` (the live original) to `<backup>/<rel>` with `mode`.
-    /// An existing backup is never replaced (a re-run after a crash keeps
-    /// the first); when it holds other bytes (the file was edited between
-    /// attempts) they go to the first free `<rel>.N` instead, unless one
-    /// already holds them. The backup dirs are fsynced on every attempt.
-    fn backup(c: *StepCtx, rel: []const u8, bytes: []const u8, mode: u32) Error!void {
-        const sub = c.backupSub() catch return error.OutOfMemory;
-        const full = std.fs.path.join(c.a, &.{ sub, rel }) catch return error.OutOfMemory;
-        const parent = std.fs.path.dirname(full).?;
-        mkdirs(c.io, c.data, parent) catch |e| return c.ioFail(e, "backup dir {s}/{s}: {s}", .{ c.data_path, parent, @errorName(e) });
-        syncChain(c.io, c.data, parent) catch |e| return c.ioFail(e, "fsync backup dir {s}/{s}: {s}", .{ c.data_path, parent, @errorName(e) });
-        var n: u32 = 0;
-        const name = while (n < 100) : (n += 1) {
-            const cand = if (n == 0) full else std.fmt.allocPrint(c.a, "{s}.{d}", .{ full, n }) catch return error.OutOfMemory;
-            const have = c.data.readFileAlloc(c.io, cand, c.a, .limited(max_small)) catch |e| switch (e) {
-                error.FileNotFound => break cand,
-                error.OutOfMemory => return error.OutOfMemory,
-                error.StreamTooLong => continue,
-                else => return c.ioFail(e, "read backup {s}/{s}: {s}", .{ c.data_path, cand, @errorName(e) }),
-            };
-            if (std.mem.eql(u8, have, bytes)) return;
-        } else return c.failf("{s}/{s}: 100 backups of one file; remove old ones", .{ c.data_path, full });
-        writeDurable(c.io, c.data, name, bytes, mode) catch |e| return c.ioFail(e, "backup {s}/{s}: {s}", .{ c.data_path, name, @errorName(e) });
     }
 };
 
@@ -344,6 +326,7 @@ fn runLocked(a: std.mem.Allocator, io: Io, data: Dir, data_path: []const u8, tar
 fn runStep(c: *StepCtx) Error!void {
     try c.step.apply(c);
     if (c.opts.dry_run) return;
+    if (c.incomplete) return c.deferf("an item was skipped (see above); agent.json stays authoritative for it", .{});
     try c.crashAt(.swapped);
     const text = formatText(c.a, c.step.to, c.opts.written_by) catch return error.OutOfMemory;
     if (c.opts.crash) |cr| if (cr.step == c.step.to and cr.point == .format_full)
@@ -393,42 +376,46 @@ pub fn pruneBackups(a: std.mem.Allocator, io: Io, data_path: []const u8, po: Pru
         return error.Pending;
     }
     var removed = false;
-    if (exists(io, data, pruning_dir)) {
-        // A crash mid-removal: the tombstone is already out of the way.
-        data.deleteTree(io, pruning_dir) catch |e| {
-            fail.msg = std.fmt.allocPrint(a, "{s}/{s}: {s}", .{ data_path, pruning_dir, @errorName(e) }) catch "";
-            return error.MigrationFailed;
-        };
+    const have_tomb = existsStrict(io, data, pruning_dir) catch |e| return pruneFail(a, fail, "{s}/{s}: {s}", .{ data_path, pruning_dir, @errorName(e) });
+    if (have_tomb) {
+        // A crash mid-removal: the tombstone is already out of the way. Its
+        // rename may never have been made durable (a crash does not say),
+        // so it is fsynced now and nothing is deleted until that worked.
+        syncPrune(data) catch |e| return pruneFail(a, fail, "{s}/{s} left by an earlier prune is not removed: fsync of {s} failed ({s}); it is retried at the next prune", .{ data_path, pruning_dir, data_path, @errorName(e) });
+        data.deleteTree(io, pruning_dir) catch |e| return pruneFail(a, fail, "{s}/{s}: {s} (removed at the next prune)", .{ data_path, pruning_dir, @errorName(e) });
         removed = true;
     }
-    if (!exists(io, data, backup_dir)) {
+    const have = existsStrict(io, data, backup_dir) catch |e| return pruneFail(a, fail, "{s}/{s}: {s}", .{ data_path, backup_dir, @errorName(e) });
+    if (!have) {
         if (removed) fsutil.fsyncDir(data) catch {};
         return removed;
     }
     // Renamed away first, so a crash mid-removal never leaves a half
-    // backup that looks whole.
-    Dir.rename(data, backup_dir, data, pruning_dir, io) catch |e| {
-        fail.msg = std.fmt.allocPrint(a, "{s}/{s}: {s}", .{ data_path, backup_dir, @errorName(e) }) catch "";
-        return error.MigrationFailed;
-    };
+    // backup that looks whole. Nothing under it is deleted until that
+    // rename is known durable.
+    Dir.rename(data, backup_dir, data, pruning_dir, io) catch |e| return pruneFail(a, fail, "{s}/{s}: {s}", .{ data_path, backup_dir, @errorName(e) });
     syncPrune(data) catch |e| {
         // Not durable: put the backups back rather than remove what a
-        // crash could still need.
-        Dir.rename(data, pruning_dir, data, backup_dir, io) catch {};
-        fsutil.fsyncDir(data) catch {};
-        fail.msg = std.fmt.allocPrint(a, "{s}: fsync failed ({s}); migration backups kept", .{ data_path, @errorName(e) }) catch "";
-        return error.MigrationFailed;
+        // crash could still need. "Kept" is said only when that worked.
+        const back: ?anyerror = if (prune_rollback_fail) error.InputOutput else if (Dir.rename(data, pruning_dir, data, backup_dir, io)) |_| null else |re| re;
+        if (back) |re| return pruneFail(a, fail, "{s}: fsync failed ({s}) and the backups could not be put back ({s}); they are in {s}/{s} and are removed by the next prune once its fsync works; rename the dir back to {s} to keep them", .{ data_path, @errorName(e), @errorName(re), data_path, pruning_dir, backup_dir });
+        fsutil.fsyncDir(data) catch |fe| return pruneFail(a, fail, "{s}: fsync failed ({s}); the backups are back in {s} but putting them back may not be durable ({s})", .{ data_path, @errorName(e), backup_dir, @errorName(fe) });
+        return pruneFail(a, fail, "{s}: fsync failed ({s}); migration backups kept", .{ data_path, @errorName(e) });
     };
-    data.deleteTree(io, pruning_dir) catch |e| {
-        fail.msg = std.fmt.allocPrint(a, "{s}/{s}: {s} (removed at the next prune)", .{ data_path, pruning_dir, @errorName(e) }) catch "";
-        return error.MigrationFailed;
-    };
+    data.deleteTree(io, pruning_dir) catch |e| return pruneFail(a, fail, "{s}/{s}: {s} (removed at the next prune)", .{ data_path, pruning_dir, @errorName(e) });
     fsutil.fsyncDir(data) catch {};
     return true;
 }
 
-/// Test hook: the fsync after the prune rename fails.
+fn pruneFail(a: std.mem.Allocator, fail: *Fail, comptime fmt: []const u8, args: anytype) Error {
+    fail.msg = std.fmt.allocPrint(a, fmt, args) catch "prune failed";
+    return error.MigrationFailed;
+}
+
+/// Test hooks: the fsync after the prune rename fails; the rename back
+/// after such a failure fails.
 var prune_fsync_fail: bool = false;
+var prune_rollback_fail: bool = false;
 
 fn syncPrune(data: Dir) !void {
     if (prune_fsync_fail) return error.InputOutput;
@@ -472,62 +459,11 @@ fn stepJournal(c: *StepCtx) Error!void {
 }
 
 fn stepConfig(c: *StepCtx) Error!void {
-    if (c.opts.config_path.len == 0) {
-        c.say("no config file given; nothing to rewrite", .{});
-        return;
-    }
-    const path = c.opts.config_path;
-    var f: config.safefile.Fail = .{};
-    var tg = config.safefile.open(c.a, path, false, &f) catch |e| {
-        c.say("{s}: {s} ({s}); left as is", .{ path, if (f.msg.len > 0) f.msg else "cannot open", @errorName(e) });
-        return;
-    };
-    defer tg.close();
-    if (!c.opts.dry_run) tg.lock(c.a, config.safefile.lock_timeout_ms, &f) catch |e| {
-        // Another config writer holds it: try again at the next start.
-        return c.deferf("{s}: {s} ({s})", .{ path, f.msg, @errorName(e) });
-    };
-    const text = (tg.read(c.a, config.max_file_bytes, &f) catch |e| {
-        c.say("{s}: {s} ({s}); left as is", .{ path, f.msg, @errorName(e) });
-        return;
-    }) orelse {
-        c.say("{s}: no file; nothing to rewrite", .{path});
-        return;
-    };
-    var notes: std.ArrayList([]const u8) = .empty;
-    const out = rewriteConfigText(c.a, text, &notes) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Unsafe => {
-            for (notes.items) |n| c.say("{s}: {s}", .{ path, n });
-            c.say("{s}: deprecated keys left as is (they still work); rewrite them by hand", .{path});
-            return;
-        },
-    } orelse {
-        c.say("{s}: no deprecated keys", .{path});
-        return;
-    };
-    c.changes += 1;
-    for (notes.items) |n| c.say("{s}: {s}{s}", .{ path, if (c.opts.dry_run) "would rewrite " else "", n });
-    if (c.opts.dry_run) return;
-    var sx: linux.Statx = undefined;
-    const mode: u32 = if (linux.errno(linux.statx(tg.dir, tg.name, linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true }, &sx)) == .SUCCESS) sx.mode & 0o777 else 0o600;
-    try c.backup(std.fs.path.join(c.a, &.{ "config", std.fs.path.basename(path) }) catch return error.OutOfMemory, text, mode);
-    try c.crashAt(.staged);
-    if (config_edit_hook) |h| h(path);
-    // Written only while the live file still holds the bytes migrated: an
-    // operator's edit meanwhile wins and the step is retried next start.
-    tg.writeExpect(c.a, out, text, &f) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The rename happened, the dir fsync did not: FORMAT stays, the
-        // next start sees the keys already rewritten and moves on.
-        else => return c.deferf("{s}: {s} ({s}); the deprecated keys still work", .{ path, if (f.msg.len > 0) f.msg else "cannot write", @errorName(e) }),
-    };
-    c.say("{s}: rewritten (backup in {s}/{s}/config/)", .{ path, c.data_path, c.backupSub() catch "" });
+    // No-op by design (d5-migrate r2): the daemon never rewrites the
+    // operator's config file. The step number stays so a dir already at
+    // format 3 or 4 is read correctly.
+    c.say("pelican.toml is not touched at start; deprecated keys still work (the daemon warns); `pelican migrate --config` rewrites them", .{});
 }
-
-/// Test hook: runs between the backup and the config rewrite (an operator
-/// editing the file at that moment).
-var config_edit_hook: ?*const fn ([]const u8) void = null;
 
 const dir_flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
 
@@ -563,7 +499,7 @@ fn stepSessions(c: *StepCtx) Error!void {
             c.say("no instances", .{});
             return;
         },
-        else => |e| return c.failf("{s}/instances: {s}", .{ c.data_path, @tagName(e) }),
+        else => |e| return c.skip("{s}/instances: {s}", .{ c.data_path, @tagName(e) }),
     }
     const ifd: i32 = @intCast(ir);
     defer closeFd(ifd);
@@ -575,7 +511,7 @@ fn stepSessions(c: *StepCtx) Error!void {
     var buf: [4096]u8 align(8) = undefined;
     while (true) {
         const n = linux.getdents64(ifd, &buf, buf.len);
-        if (linux.errno(n) != .SUCCESS) return c.failf("list instances: {s}", .{@tagName(linux.errno(n))});
+        if (linux.errno(n) != .SUCCESS) return c.skip("list instances: {s}", .{@tagName(linux.errno(n))});
         if (n == 0) break;
         var off: usize = 0;
         while (off < n) {
@@ -698,14 +634,11 @@ fn sessionOne(c: *StepCtx, ifd: i32, name: []const u8) Error!void {
     if (sfd < 0) {
         switch (linux.errno(linux.mkdirat(idir, "sessions", 0o700))) {
             .SUCCESS, .EXIST => {},
-            else => |e| return c.errnoFail(e, "mkdir {s}/sessions: {s}", .{ where, @tagName(e) }),
+            else => |e| return c.skip("mkdir {s}/sessions: {s}", .{ where, @tagName(e) }),
         }
-        fsutil.fsyncFd(idir) catch |e| return c.failf("fsync {s}: {s}", .{ where, @errorName(e) });
+        fsutil.fsyncFd(idir) catch |e| return c.skip("fsync {s}: {s}", .{ where, @errorName(e) });
         const r2 = linux.openat(idir, "sessions", dir_flags, 0);
-        if (linux.errno(r2) != .SUCCESS) {
-            c.say("{s}/sessions: {s}; skipped", .{ where, @tagName(linux.errno(r2)) });
-            return;
-        }
+        if (linux.errno(r2) != .SUCCESS) return c.skip("{s}/sessions: {s}", .{ where, @tagName(linux.errno(r2)) });
         sfd = @intCast(r2);
         if (!ownedDir(sfd)) {
             c.say("{s}/sessions: not a dir owned by uid {d}; skipped", .{ where, linux.geteuid() });
@@ -713,16 +646,16 @@ fn sessionOne(c: *StepCtx, ifd: i32, name: []const u8) Error!void {
         }
     }
     // Stage: a fresh file (O_EXCL), never written through anything there.
+    // Any staging, install or fsync error below skips this instance (the
+    // stage file is removed, agent.json stays what the daemon reads) and
+    // keeps FORMAT behind this step; the daemon still starts.
     const tmp = "default.json" ++ stage_suffix;
     switch (linux.errno(linux.unlinkat(sfd, tmp, 0))) {
         .SUCCESS, .NOENT => {},
-        else => |e| {
-            c.say("{s}/sessions/{s}: {s}; skipped", .{ where, tmp, @tagName(e) });
-            return;
-        },
+        else => |e| return c.skip("{s}/sessions/{s}: {s}", .{ where, tmp, @tagName(e) }),
     }
     const tr = linux.openat(sfd, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
-    if (linux.errno(tr) != .SUCCESS) return c.errnoFail(linux.errno(tr), "stage {s}: {s}", .{ sj, @tagName(linux.errno(tr)) });
+    if (linux.errno(tr) != .SUCCESS) return c.skip("stage {s}: {s}", .{ sj, @tagName(linux.errno(tr)) });
     const tfd: i32 = @intCast(tr);
     var staged = true;
     defer if (staged) {
@@ -730,34 +663,79 @@ fn sessionOne(c: *StepCtx, ifd: i32, name: []const u8) Error!void {
     };
     {
         defer closeFd(tfd);
+        if (inject.stage_fail) {
+            inject.stage_fail = false;
+            return c.skip("stage {s}: NOSPC", .{sj});
+        }
         var off: usize = 0;
         while (off < blob.len) {
             const w = linux.write(tfd, blob[off..].ptr, blob.len - off);
             switch (linux.errno(w)) {
                 .SUCCESS => off += w,
                 .INTR => {},
-                else => |e| return c.errnoFail(e, "stage {s}: {s}", .{ sj, @tagName(e) }),
+                else => |e| return c.skip("stage {s}: {s}", .{ sj, @tagName(e) }),
             }
         }
         const fr = linux.fsync(tfd);
-        if (linux.errno(fr) != .SUCCESS) return c.errnoFail(linux.errno(fr), "fsync {s}: {s}", .{ sj, @tagName(linux.errno(fr)) });
+        if (linux.errno(fr) != .SUCCESS) return c.skip("fsync {s}: {s}", .{ sj, @tagName(linux.errno(fr)) });
     }
     if (c.opts.crash) |cr| if (cr.step == c.step.to and cr.point == .staged) {
         staged = false; // a crash leaves it behind
         return error.InjectedCrash;
     };
-    // NOREPLACE: a default.json that appeared meanwhile (the daemon is not
-    // up yet, but nothing is ever clobbered) wins.
-    switch (linux.errno(linux.renameat2(sfd, tmp, sfd, "default.json", .{ .NOREPLACE = true }))) {
+    // Never replaces: a default.json that appeared meanwhile (the daemon is
+    // not up yet, but nothing is ever clobbered) wins.
+    switch (installNoReplace(sfd, tmp, "default.json")) {
         .SUCCESS => staged = false,
         .EXIST => {
             c.say("{s}: appeared meanwhile; kept", .{sj});
             return;
         },
-        else => |e| return c.failf("swap {s}: {s}", .{ sj, @tagName(e) }),
+        else => |e| return c.skip("install {s}: {s}", .{ sj, @tagName(e) }),
     }
-    fsutil.fsyncFd(sfd) catch |e| return c.failf("fsync dir of {s}: {s}", .{ sj, @errorName(e) });
+    var fsync_err: ?anyerror = null;
+    if (inject.dir_fsync_fail) {
+        inject.dir_fsync_fail = false;
+        fsync_err = error.InputOutput;
+    } else fsutil.fsyncFd(sfd) catch |e| {
+        fsync_err = e;
+    };
+    if (fsync_err) |e| return c.skip("fsync dir of {s}: {s} (file installed, may not be durable)", .{ sj, @errorName(e) });
     c.say("created {s}", .{sj});
+}
+
+/// Test hooks: one injected failure each, consumed when it fires.
+const Inject = struct {
+    /// What renameat2(NOREPLACE) returns instead of its real result.
+    rename_errno: ?linux.E = null,
+    /// The dir fsync after the install fails.
+    dir_fsync_fail: bool = false,
+    /// Writing the stage file fails (no space).
+    stage_fail: bool = false,
+};
+var inject: Inject = .{};
+
+/// `dst` created from `tmp` in `sfd` without ever replacing an existing
+/// file. renameat2(RENAME_NOREPLACE) first; a filesystem or kernel that
+/// does not have it (EINVAL, EOPNOTSUPP, ENOSYS) gets linkat(tmp -> dst),
+/// which fails with EEXIST when `dst` exists, then unlinkat(tmp). Returns
+/// the errno (.EXIST: `dst` was there; nothing replaced). When the link
+/// worked but the stage file could not be unlinked the unlink's errno is
+/// returned: the install itself stands, the caller's cleanup retries.
+fn installNoReplace(sfd: i32, tmp: [:0]const u8, dst: [:0]const u8) linux.E {
+    var e: linux.E = undefined;
+    if (inject.rename_errno) |ie| {
+        // Injected: the syscall is not made at all.
+        inject.rename_errno = null;
+        e = ie;
+    } else e = linux.errno(linux.renameat2(sfd, tmp, sfd, dst, .{ .NOREPLACE = true }));
+    switch (e) {
+        .INVAL, .OPNOTSUPP, .NOSYS => {},
+        else => return e,
+    }
+    const lr = linux.errno(linux.linkat(sfd, tmp, sfd, dst, 0));
+    if (lr != .SUCCESS) return lr;
+    return linux.errno(linux.unlinkat(sfd, tmp, 0));
 }
 
 /// v0.2 `agent.json` (daemon/turn.zig Meta): the fields a session keeps.
@@ -864,7 +842,7 @@ pub fn rewriteConfigText(a: std.mem.Allocator, text: []const u8, notes: *std.Arr
             out = try setKey(a, cut.text, "limits.turn_timeout", lit, cut.comment, notes) orelse return error.Unsafe;
             try notes.append(a, try std.fmt.allocPrint(a, "agents.turn_timeout = {s} -> limits.turn_timeout = {s}", .{ lit, lit }));
         } else {
-            out = cut.text;
+            out = try keepComment(a, cut.text, "limits.turn_timeout", cut.comment, notes) orelse return error.Unsafe;
             try notes.append(a, try std.fmt.allocPrint(a, "agents.turn_timeout = {s} removed (limits.turn_timeout = \"{s}\" already wins)", .{ lit, lim.?.value.string }));
         }
         changed = true;
@@ -935,107 +913,267 @@ fn removeLine(a: std.mem.Allocator, text: []const u8, e: config.toml.Entry, note
 }
 
 /// `key = lit` set in `text`; a new line carries `comment` (the removed
-/// line's), an existing one keeps its own.
+/// line's), an existing one keeps its own and gets `comment` appended (the
+/// destination that already exists takes precedence; the legacy line's
+/// comment is not lost).
 fn setKey(a: std.mem.Allocator, text: []const u8, key: []const u8, lit: []const u8, comment: []const u8, notes: *std.ArrayList([]const u8)) !?[]const u8 {
     var td: config.toml.Diag = .{};
     const doc = config.toml.parse(a, text, &td) catch {
         try notes.append(a, "intermediate file does not parse");
         return null;
     };
-    const val = if (comment.len > 0 and doc.find(key) == null) try std.fmt.allocPrint(a, "{s}   {s}", .{ lit, comment }) else lit;
-    return config.edit.setValue(a, text, doc, key, val) catch |e| switch (e) {
+    const existing = doc.find(key) != null;
+    const val = if (comment.len > 0 and !existing) try std.fmt.allocPrint(a, "{s}   {s}", .{ lit, comment }) else lit;
+    const out = config.edit.setValue(a, text, doc, key, val) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InlineTable => {
             try notes.append(a, try std.fmt.allocPrint(a, "cannot add {s}: its table is an inline table", .{key}));
             return null;
         },
     };
+    if (existing and comment.len > 0) return keepComment(a, out, key, comment, notes);
+    return out;
+}
+
+/// `comment` appended to the line that holds `key` in `text`.
+fn keepComment(a: std.mem.Allocator, text: []const u8, key: []const u8, comment: []const u8, notes: *std.ArrayList([]const u8)) !?[]const u8 {
+    if (comment.len == 0) return text;
+    var td: config.toml.Diag = .{};
+    const doc = config.toml.parse(a, text, &td) catch {
+        try notes.append(a, "intermediate file does not parse");
+        return null;
+    };
+    const e = doc.find(key) orelse {
+        try notes.append(a, try std.fmt.allocPrint(a, "internal: {s} not found to keep a comment on", .{key}));
+        return null;
+    };
+    const eol = std.mem.indexOfScalarPos(u8, text, e.value_end, '\n') orelse text.len;
+    var end = eol;
+    while (end > e.value_end and (text[end - 1] == ' ' or text[end - 1] == '\t' or text[end - 1] == '\r')) end -= 1;
+    return try std.mem.concat(a, u8, &.{ text[0..end], "   ", comment, text[end..] });
 }
 
 // ------------------------------------------------------------ fs helpers
 
-fn exists(io: Io, d: Dir, name: []const u8) bool {
-    _ = d.statFile(io, name, .{ .follow_symlinks = false }) catch return false;
+/// false only when `name` is absent (ENOENT); any other stat error is an
+/// error, not "absent": prune must not call a dir it cannot stat missing.
+fn existsStrict(io: Io, d: Dir, name: []const u8) !bool {
+    _ = d.statFile(io, name, .{ .follow_symlinks = false }) catch |e| switch (e) {
+        error.FileNotFound => return false,
+        else => return e,
+    };
     return true;
 }
 
-fn mkdirs(io: Io, d: Dir, rel: []const u8) !void {
-    // Each new component is fsynced into its parent.
-    var i: usize = 0;
-    while (i <= rel.len) : (i += 1) {
-        if (i < rel.len and rel[i] != '/') continue;
-        const part = rel[0..i];
-        if (part.len == 0) continue;
-        d.createDir(io, part, .fromMode(0o700)) catch |e| switch (e) {
-            error.PathAlreadyExists => continue,
-            else => return e,
-        };
-        try syncParent(io, d, part);
-    }
+/// Lenient form for reporting: an entry that cannot be stat'ed counts as
+/// there.
+fn exists(io: Io, d: Dir, name: []const u8) bool {
+    return existsStrict(io, d, name) catch true;
 }
 
-fn syncParent(io: Io, d: Dir, rel: []const u8) !void {
-    const parent = std.fs.path.dirname(rel) orelse {
-        try fsutil.fsyncDir(d);
+// ------------------------------------------------------------ explicit config migration
+
+pub const ConfigOutcome = enum { no_file, nothing_to_do, would_rewrite, rewritten };
+
+/// Test hook: after a successful write, report this error instead (a
+/// failed directory fsync cannot be provoked on a real fs).
+var config_write_inject: ?config.safefile.Error = null;
+
+/// Unified-diff-ish listing of the lines that differ (`- old`, `+ new`).
+fn writeLineDiff(a: std.mem.Allocator, old: []const u8, new: []const u8, w: *Io.Writer) !void {
+    var ol: std.ArrayList([]const u8) = .empty;
+    var nl: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, old, '\n');
+    while (it.next()) |l| try ol.append(a, l);
+    it = std.mem.splitScalar(u8, new, '\n');
+    while (it.next()) |l| try nl.append(a, l);
+    var pre: usize = 0;
+    while (pre < ol.items.len and pre < nl.items.len and std.mem.eql(u8, ol.items[pre], nl.items[pre])) pre += 1;
+    var suf: usize = 0;
+    while (suf < ol.items.len - pre and suf < nl.items.len - pre and std.mem.eql(u8, ol.items[ol.items.len - 1 - suf], nl.items[nl.items.len - 1 - suf])) suf += 1;
+    const o = ol.items[pre .. ol.items.len - suf];
+    const n = nl.items[pre .. nl.items.len - suf];
+    // Longest common subsequence of the differing middle (bounded: a huge
+    // middle is listed whole).
+    const cells = (o.len + 1) * (n.len + 1);
+    if (cells > (1 << 20)) {
+        for (o) |l| try w.print("- {s}\n", .{l});
+        for (n) |l| try w.print("+ {s}\n", .{l});
         return;
-    };
-    var p = try d.openDir(io, parent, .{ .iterate = true, .follow_symlinks = false });
-    defer p.close(io);
-    try fsutil.fsyncDir(p);
-}
-
-/// fsync `d` and every dir on `rel` (each entry durable in its parent).
-fn syncChain(io: Io, d: Dir, rel: []const u8) !void {
-    try fsutil.fsyncDir(d);
-    var i: usize = 0;
-    while (i <= rel.len) : (i += 1) {
-        if (i < rel.len and rel[i] != '/') continue;
-        const part = rel[0..i];
-        if (part.len == 0) continue;
-        var p = try d.openDir(io, part, .{ .iterate = true, .follow_symlinks = false });
-        defer p.close(io);
-        try fsutil.fsyncDir(p);
+    }
+    const lcs = try a.alloc(u32, cells);
+    const cols = n.len + 1;
+    @memset(lcs, 0);
+    var i: usize = o.len;
+    while (i > 0) {
+        i -= 1;
+        var j: usize = n.len;
+        while (j > 0) {
+            j -= 1;
+            lcs[i * cols + j] = if (std.mem.eql(u8, o[i], n[j])) lcs[(i + 1) * cols + j + 1] + 1 else @max(lcs[(i + 1) * cols + j], lcs[i * cols + j + 1]);
+        }
+    }
+    i = 0;
+    var j: usize = 0;
+    while (i < o.len or j < n.len) {
+        if (i < o.len and j < n.len and std.mem.eql(u8, o[i], n[j])) {
+            i += 1;
+            j += 1;
+        } else if (j >= n.len or (i < o.len and lcs[(i + 1) * cols + j] >= lcs[i * cols + j + 1])) {
+            try w.print("- {s}\n", .{o[i]});
+            i += 1;
+        } else {
+            try w.print("+ {s}\n", .{n[j]});
+            j += 1;
+        }
     }
 }
 
-/// `rel` written whole or not at all, with `mode`: a fresh tmp (an old
-/// one from a crash is removed first, never written through) + fsync +
-/// rename + fsync dir. Only for paths inside the daemon's own backup dir.
-fn writeDurable(io: Io, d: Dir, rel: []const u8, bytes: []const u8, mode: u32) !void {
-    var b: [Dir.max_path_bytes]u8 = undefined;
-    const tmp = try std.fmt.bufPrint(&b, "{s}.tmp", .{rel});
-    d.deleteFile(io, tmp) catch |e| switch (e) {
-        error.FileNotFound => {},
-        else => return e,
-    };
-    {
-        const f = try d.createFile(io, tmp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-        defer f.close(io);
-        try f.writeStreamingAll(io, bytes);
-        if (linux.errno(linux.fchmod(f.handle, mode & 0o777)) != .SUCCESS) return error.AccessDenied;
-        try f.sync(io);
+/// A new file `<path>.pelican-bak[.N]` beside the config (first free name,
+/// O_EXCL, never through anything there) holding `bytes` with the original
+/// mode and, as root, owner. Returns its path.
+fn writeConfigBackup(a: std.mem.Allocator, tg: *const config.safefile.Target, bytes: []const u8, f: *config.safefile.Fail) ![]const u8 {
+    var sx: linux.Statx = undefined;
+    const have = linux.errno(linux.statx(tg.dir, tg.name, linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true, .UID = true, .GID = true }, &sx)) == .SUCCESS;
+    var n: u32 = 0;
+    while (n < 100) : (n += 1) {
+        const suffix = if (n == 0) "" else try std.fmt.allocPrint(a, ".{d}", .{n});
+        const name = try std.fmt.allocPrintSentinel(a, "{s}.pelican-bak{s}", .{ tg.name, suffix }, 0);
+        const r = linux.openat(tg.dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+        switch (linux.errno(r)) {
+            .SUCCESS => {},
+            .EXIST => continue,
+            else => |e| {
+                f.msg = try std.fmt.allocPrint(a, "backup {s}.pelican-bak{s}: {s}; nothing was changed", .{ tg.path, suffix, @tagName(e) });
+                return error.BackupFailed;
+            },
+        }
+        const fd: i32 = @intCast(r);
+        var ok = false;
+        defer {
+            closeFd(fd);
+            if (!ok) _ = linux.unlinkat(tg.dir, name, 0);
+        }
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const w = linux.write(fd, bytes[off..].ptr, bytes.len - off);
+            switch (linux.errno(w)) {
+                .SUCCESS => off += w,
+                .INTR => {},
+                else => |e| {
+                    f.msg = try std.fmt.allocPrint(a, "backup {s}.pelican-bak{s}: write: {s}; nothing was changed", .{ tg.path, suffix, @tagName(e) });
+                    return error.BackupFailed;
+                },
+            }
+        }
+        if (have) {
+            if (linux.geteuid() == 0) _ = linux.fchown(fd, sx.uid, sx.gid);
+            _ = linux.fchmod(fd, sx.mode & 0o777);
+        }
+        if (linux.errno(linux.fsync(fd)) != .SUCCESS or linux.errno(linux.fsync(tg.dir)) != .SUCCESS) {
+            f.msg = try std.fmt.allocPrint(a, "backup {s}.pelican-bak{s}: fsync failed; nothing was changed", .{ tg.path, suffix });
+            return error.BackupFailed;
+        }
+        ok = true;
+        return std.fmt.allocPrint(a, "{s}.pelican-bak{s}", .{ tg.path, suffix });
     }
-    try Dir.rename(d, tmp, d, rel, io);
-    try syncParent(io, d, rel);
+    f.msg = try std.fmt.allocPrint(a, "{s}: 100 backups beside the config already; remove old *.pelican-bak files", .{tg.path});
+    return error.BackupFailed;
+}
+
+/// `pelican migrate --config [--dry-run]`: the deprecated keys of the
+/// config file at `path` rewritten (agents.turn_timeout ->
+/// limits.turn_timeout, scalar agents.claude / agents.codex ->
+/// [agents.<name>] command), the one place a config file is rewritten for
+/// the operator. It takes the config lock (writers cooperating through
+/// safefile wait), keeps a copy of the original beside the file
+/// (`pelican.toml.pelican-bak`), prints the diff and the backup path, and
+/// replaces the file only while it still holds the bytes it read
+/// (`writeExpect`). The residual race: an editor that does not take the
+/// lock and saves in the few syscalls between that last re-read and the
+/// rename is overwritten; its text is lost, the backup holds the bytes that
+/// were migrated. Run it while nobody edits the file.
+pub fn migrateConfig(a: std.mem.Allocator, path: []const u8, dry_run: bool, out: *Io.Writer, fail: *Fail) !ConfigOutcome {
+    var f: config.safefile.Fail = .{};
+    var tg = config.safefile.open(a, path, false, &f) catch |e| {
+        fail.msg = std.fmt.allocPrint(a, "{s}: {s}", .{ path, if (f.msg.len > 0) f.msg else "cannot open" }) catch "cannot open the config file";
+        return e;
+    };
+    defer tg.close();
+    if (!dry_run) tg.lock(a, config.safefile.lock_timeout_ms, &f) catch |e| {
+        fail.msg = std.fmt.allocPrint(a, "{s}: {s}; another config writer holds the lock, try again", .{ path, f.msg }) catch "config lock busy";
+        return e;
+    };
+    const text = (tg.read(a, config.max_file_bytes, &f) catch |e| {
+        fail.msg = std.fmt.allocPrint(a, "{s}: {s}", .{ path, f.msg }) catch "cannot read the config file";
+        return e;
+    }) orelse {
+        try out.print("{s}: no such file; nothing to migrate\n", .{path});
+        return .no_file;
+    };
+    var notes: std.ArrayList([]const u8) = .empty;
+    const new = rewriteConfigText(a, text, &notes) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unsafe => {
+            for (notes.items) |n| try out.print("{s}: {s}\n", .{ path, n });
+            fail.msg = std.fmt.allocPrint(a, "{s}: deprecated keys cannot be rewritten with certainty (they still work); edit them by hand", .{path}) catch "not rewritten";
+            return error.Unsafe;
+        },
+    } orelse {
+        try out.print("{s}: no deprecated keys; nothing to do\n", .{path});
+        return .nothing_to_do;
+    };
+    for (notes.items) |n| try out.print("{s}: {s}{s}\n", .{ path, if (dry_run) "would rewrite " else "rewrite ", n });
+    try writeLineDiff(a, text, new, out);
+    if (dry_run) {
+        try out.print("dry run: {s} not changed\n", .{path});
+        return .would_rewrite;
+    }
+    const bak = writeConfigBackup(a, &tg, text, &f) catch |e| {
+        fail.msg = if (f.msg.len > 0) f.msg else "backup failed; nothing was changed";
+        return e;
+    };
+    try out.print("backup: {s}\n", .{bak});
+    tg.writeExpect(a, new, text, &f) catch |e| {
+        fail.msg = switch (e) {
+            error.Changed => std.fmt.allocPrint(a, "{s} was edited while it was being rewritten; left as it is now (backup {s}); run the command again", .{ path, bak }) catch "config changed",
+            error.WrittenNotDurable => std.fmt.allocPrint(a, "{s} was replaced but the change may not be durable: {s} (backup {s})", .{ path, f.msg, bak }) catch "written, not durable",
+            else => std.fmt.allocPrint(a, "{s}: {s}; the file is unchanged (backup {s})", .{ path, if (f.msg.len > 0) f.msg else "cannot write", bak }) catch "cannot write",
+        };
+        return e;
+    };
+    if (config_write_inject) |ie| {
+        fail.msg = std.fmt.allocPrint(a, "{s} was replaced but the change may not be durable: injected (backup {s})", .{ path, bak }) catch "written, not durable";
+        return ie;
+    }
+    try out.print("{s}: rewritten (backup {s}); the settings mean what they did before\n", .{ path, bak });
+    return .rewritten;
 }
 
 // ------------------------------------------------------------ CLI
 
-const usage = "usage: pelican migrate [--check | --dry-run | --prune] [--data-dir DIR] [--config-dir DIR]";
+const usage = "usage: pelican migrate [--check | --dry-run | --prune] [--data-dir DIR] [--config-dir DIR]\n       pelican migrate --config [--dry-run] [--config-dir DIR]";
 
 /// `pelican migrate`: report (never apply) the data dir's format.
 /// --check: exit 0 when current, 3 when a migration is pending, 1 when the
 /// daemon would refuse the dir. --dry-run (the default): list what the next
-/// start would change. --prune: remove the migration backups.
+/// start would change. --prune: remove the migration backups. --config
+/// [--dry-run]: rewrite the deprecated keys of pelican.toml (the only way
+/// they are ever rewritten: the daemon never edits the config file).
 pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     const Mode = enum { check, dry_run, prune };
     var mode: Mode = .dry_run;
     var data_flag: ?[]const u8 = null;
     var cfg_flag: ?[]const u8 = null;
+    var config_mode = false;
+    var dry_explicit = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--check")) mode = .check else if (std.mem.eql(u8, arg, "--dry-run")) mode = .dry_run else if (std.mem.eql(u8, arg, "--prune")) mode = .prune else if (std.mem.eql(u8, arg, "--data-dir") or std.mem.eql(u8, arg, "--config-dir")) {
+        if (std.mem.eql(u8, arg, "--config")) config_mode = true else if (std.mem.eql(u8, arg, "--check")) mode = .check else if (std.mem.eql(u8, arg, "--dry-run")) {
+            mode = .dry_run;
+            dry_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--prune")) mode = .prune else if (std.mem.eql(u8, arg, "--data-dir") or std.mem.eql(u8, arg, "--config-dir")) {
             if (i + 1 >= args.len or args[i + 1].len == 0) {
                 try ctx.err.print("pelican migrate: {s} needs a directory\n{s}\n", .{ arg, usage });
                 return exit.usage;
@@ -1047,10 +1185,28 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
             return exit.usage;
         }
     }
+    if (config_mode and (mode != .dry_run or data_flag != null)) {
+        try ctx.err.print("pelican migrate: --config takes only --dry-run and --config-dir\n{s}\n", .{usage});
+        return exit.usage;
+    }
     var arena_state = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const cfg_path = if (cfg_flag) |d| try std.fs.path.join(a, &.{ d, config.file_name }) else config.resolvePath(a, ctx.env, null) catch "";
+    if (config_mode) {
+        if (cfg_path.len == 0) {
+            try ctx.err.print("pelican migrate: no config file path (use --config-dir DIR or PELICAN_CONFIG)\n", .{});
+            return exit.failure;
+        }
+        var cf: Fail = .{};
+        const outcome = migrateConfig(a, cfg_path, dry_explicit, ctx.out, &cf) catch |e| {
+            try ctx.out.flush();
+            try ctx.err.print("pelican migrate: {s} ({s})\n", .{ cf.msg, @errorName(e) });
+            return exit.failure;
+        };
+        _ = outcome;
+        return exit.ok;
+    }
     const data_path = if (data_flag) |d| d else blk: {
         if (ctx.env.get("PELICAN_DATA_DIR")) |d| if (d.len > 0) break :blk d;
         if (cfg_path.len > 0) {
@@ -1082,7 +1238,6 @@ pub fn cmd(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
         return exit.ok;
     }
     const rep = run(a, ctx.io, data_path, .{
-        .config_path = cfg_path,
         .dry_run = true,
         .log = if (mode == .dry_run) ctx.out else null,
         .written_by = by,
@@ -1145,7 +1300,8 @@ const Fixture = struct {
     }
 
     fn opts(f: *Fixture) Options {
-        return .{ .config_path = f.cfg, .sessions_layout = true, .written_by = "pelican test" };
+        _ = f;
+        return .{ .sessions_layout = true, .written_by = "pelican test" };
     }
 
     fn go(f: *Fixture, o: Options) Error!Report {
@@ -1191,7 +1347,7 @@ test "version detection: no FORMAT is 0, FORMAT parses, junk is refused" {
     try testing.expect(std.mem.indexOf(u8, fail.msg, "FORMAT") != null);
 }
 
-test "a v0.2 dir migrates to the current format: config rewritten with backup, sessions created, agent.json kept" {
+test "a v0.2 dir migrates to the current format: config untouched, sessions created, agent.json kept" {
     var f = try Fixture.init();
     defer f.deinit();
     var logb: [8192]u8 = undefined;
@@ -1202,21 +1358,14 @@ test "a v0.2 dir migrates to the current format: config rewritten with backup, s
     try testing.expectEqual(@as(u32, 0), rep.from);
     try testing.expectEqual(@as(u32, 4), rep.to);
     try testing.expectEqual(@as(u32, 4), rep.steps_run);
-    try testing.expectEqual(@as(u32, 2), rep.changes); // config + one session
+    try testing.expectEqual(@as(u32, 1), rep.changes); // one session
     try testing.expect(!rep.prune_after_start);
+    try testing.expect(!rep.deferred);
     try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
-
-    const cfg = try f.get("etc/pelican.toml");
-    try testing.expect(std.mem.indexOf(u8, cfg, "# operator comment") != null);
-    try testing.expect(std.mem.indexOf(u8, cfg, "claude = \"/opt") == null);
-    try testing.expect(std.mem.indexOf(u8, cfg, "[agents.claude]\ncommand = \"/opt/claude/bin/claude\"") != null);
-    try testing.expect(std.mem.indexOf(u8, cfg, "codex = \"\"") != null); // empty: the default either way
-    try testing.expect(std.mem.indexOf(u8, cfg, "[limits]\nmax_turn_timeout = \"6h\"\nturn_timeout = \"90s\"") != null);
-    const c2 = try config.parse(f.arena.allocator(), cfg);
-    try testing.expectEqual(@as(u64, 90_000), config.effectiveTurnTimeoutMs(&c2));
-    try testing.expectEqualStrings("/opt/claude/bin/claude", c2.agents.claude);
-    try testing.expectEqualStrings(legacy_cfg, try f.get("data/" ++ backup_dir ++ "/v3-config-keys/config/pelican.toml"));
-    try testing.expect(std.mem.indexOf(u8, log.buffered(), "agents.turn_timeout = \"90s\" -> limits.turn_timeout") != null);
+    // The daemon never rewrites the operator's config file.
+    try testing.expectEqualStrings(legacy_cfg, try f.get("etc/pelican.toml"));
+    try testing.expect(!f.has("data/" ++ backup_dir));
+    try testing.expect(std.mem.indexOf(u8, log.buffered(), "pelican migrate --config") != null);
 
     const s = try f.get("data/instances/a1/sessions/default.json");
     const v = try std.json.parseFromSliceLeaky(std.json.Value, f.arena.allocator(), s, .{});
@@ -1235,9 +1384,11 @@ test "every step is idempotent: a second run changes nothing, then prunes" {
     _ = try f.go(f.opts());
     const cfg1 = try f.get("etc/pelican.toml");
     const s1 = try f.get("data/instances/a1/sessions/default.json");
+    // Backups an earlier (alpha) start left: pruned once nothing is pending.
+    try f.tmp.dir.createDirPath(testing.io, "data/" ++ backup_dir ++ "/v3-config-keys/config");
     const rep = try f.go(f.opts());
     try testing.expectEqual(@as(u32, 0), rep.steps_run);
-    try testing.expect(rep.prune_after_start); // backups from the run before
+    try testing.expect(rep.prune_after_start);
     try testing.expectEqualStrings(cfg1, try f.get("etc/pelican.toml"));
     try testing.expectEqualStrings(s1, try f.get("data/instances/a1/sessions/default.json"));
     // Each step re-applied on its own (as after a crash before the bump).
@@ -1253,7 +1404,7 @@ test "every step is idempotent: a second run changes nothing, then prunes" {
     try testing.expect(!(try pruneBackups(f.arena.allocator(), testing.io, f.data, .{}, &fail)));
 }
 
-test "a crash after each step's stage or swap resumes to the same result, keeping the first backup" {
+test "a crash after each step's stage or swap resumes to the same result" {
     var clean = try Fixture.init();
     defer clean.deinit();
     _ = try clean.go(clean.opts());
@@ -1265,17 +1416,16 @@ test "a crash after each step's stage or swap resumes to the same result, keepin
         var o = f.opts();
         o.crash = .{ .step = s.to, .point = p };
         const r = f.go(o);
-        // Steps that stage nothing (layout, journal) never reach .staged.
-        if (p == .swapped or s.to >= 3) try testing.expectError(error.InjectedCrash, r) else _ = try r;
+        // Steps that stage nothing (all but sessions) never reach .staged.
+        if (p == .swapped or s.to == 4) try testing.expectError(error.InjectedCrash, r) else _ = try r;
         // FORMAT never names a step that did not finish.
-        if (f.has("data/FORMAT")) try testing.expect(parseFormat(try f.get("data/FORMAT")).?.version < s.to or (p == .staged and s.to < 3));
+        if (f.has("data/FORMAT")) try testing.expect(parseFormat(try f.get("data/FORMAT")).?.version < s.to or (p == .staged and s.to < 4));
         const rep = try f.go(f.opts());
         try testing.expectEqual(@as(u32, 4), rep.to);
         try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
         try testing.expectEqualStrings(want_cfg, try f.get("etc/pelican.toml"));
         try testing.expectEqualStrings(want_s, try f.get("data/instances/a1/sessions/default.json"));
         try testing.expect(!f.has("data/instances/a1/sessions/default.json" ++ stage_suffix));
-        if (s.to == 3) try testing.expectEqualStrings(legacy_cfg, try f.get("data/" ++ backup_dir ++ "/v3-config-keys/config/pelican.toml"));
     };
 }
 
@@ -1305,14 +1455,13 @@ test "dry run reports every change and writes nothing" {
     o.dry_run = true;
     o.log = &log;
     const rep = try f.go(o);
-    try testing.expectEqual(@as(u32, 2), rep.changes);
+    try testing.expectEqual(@as(u32, 1), rep.changes);
     try testing.expect(!f.has("data/FORMAT"));
     try testing.expect(!f.has("data/" ++ lock_file));
     try testing.expect(!f.has("data/" ++ backup_dir));
     try testing.expect(!f.has("data/instances/a1/sessions"));
     try testing.expectEqualStrings(legacy_cfg, try f.get("etc/pelican.toml"));
     try testing.expect(std.mem.indexOf(u8, log.buffered(), "would create instances/a1/sessions/default.json") != null);
-    try testing.expect(std.mem.indexOf(u8, log.buffered(), "would rewrite agents.claude") != null);
 }
 
 test "dx-env landed: format 4; with the gate off the sessions step is not run" {
@@ -1332,7 +1481,7 @@ test "journal step: an alpha.1 journal is kept byte for byte (b3 opens it)" {
     defer f.deinit();
     const before = try f.get("data/journal/COMMIT");
     var o = f.opts();
-    o.crash = .{ .step = 3, .point = .staged }; // stop right after journal
+    o.crash = .{ .step = 3, .point = .swapped }; // stop right after journal
     _ = f.go(o) catch {};
     try testing.expectEqual(@as(u32, 2), parseFormat(try f.get("data/FORMAT")).?.version);
     try testing.expectEqualStrings(before, try f.get("data/journal/COMMIT"));
@@ -1516,79 +1665,230 @@ test "a converted session the reader would not take is not installed; agent.json
     try testing.expect(!f2.has("data/instances/a1/sessions/default.json"));
 }
 
-var hook_edit: []const u8 = "";
-fn operatorEdits(path: []const u8) void {
-    var d = Dir.cwd();
-    d.writeFile(testing.io, .{ .sub_path = path, .data = hook_edit }) catch {};
+// ------------------------------------------------------------ r2 tests
+
+fn withSecondInstance(f: *Fixture) !void {
+    try f.tmp.dir.createDirPath(testing.io, "data/instances/b2/workspace");
+    try f.put("data/instances/b2/agent.json", "{\"pelican_agent\":1,\"kind\":\"codex\"}");
 }
 
-test "an operator's config edit during the rewrite wins: step deferred, retried next start with a new backup" {
+test "session install falls back to link+unlink where RENAME_NOREPLACE is unsupported, still never replacing" {
+    for ([_]linux.E{ .INVAL, .OPNOTSUPP, .NOSYS }) |en| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        inject = .{ .rename_errno = en };
+        defer inject = .{};
+        const rep = try f.go(f.opts());
+        try testing.expect(!rep.deferred);
+        try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
+        try testing.expect(f.has("data/instances/a1/sessions/default.json"));
+        try testing.expect(!f.has("data/instances/a1/sessions/default.json" ++ stage_suffix));
+        try testing.expect(inject.rename_errno == null); // the injection fired
+    }
+    // The fallback is still no-replace: an existing target is EEXIST and untouched.
     var f = try Fixture.init();
     defer f.deinit();
-    const edited = legacy_cfg ++ "# edited by the operator\n";
-    hook_edit = edited;
-    config_edit_hook = operatorEdits;
-    defer config_edit_hook = null;
-    const rep = try f.go(f.opts());
-    config_edit_hook = null;
-    try testing.expect(rep.deferred);
-    try testing.expectEqualStrings(edited, try f.get("etc/pelican.toml"));
-    try testing.expectEqual(@as(u32, 2), parseFormat(try f.get("data/FORMAT")).?.version);
-    try testing.expect(!f.has("data/instances/a1/sessions")); // later steps wait
-    // Next start: the operator's version is migrated; its bytes get their
-    // own numbered backup next to the first.
-    const r2 = try f.go(f.opts());
-    try testing.expect(!r2.deferred);
-    try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
-    const cfg = try f.get("etc/pelican.toml");
-    try testing.expect(std.mem.indexOf(u8, cfg, "# edited by the operator") != null);
-    try testing.expect(std.mem.indexOf(u8, cfg, "[agents.claude]\ncommand = \"/opt/claude/bin/claude\"   # pinned") != null);
-    try testing.expectEqualStrings(legacy_cfg, try f.get("data/" ++ backup_dir ++ "/v3-config-keys/config/pelican.toml"));
-    try testing.expectEqualStrings(edited, try f.get("data/" ++ backup_dir ++ "/v3-config-keys/config/pelican.toml.1"));
+    try f.tmp.dir.createDirPath(testing.io, "data/instances/a1/sessions");
+    try f.put("data/instances/a1/sessions/keep.json", "keep");
+    try f.put("data/instances/a1/sessions/new.tmp", "new");
+    var d = try f.tmp.dir.openDir(testing.io, "data/instances/a1/sessions", .{});
+    defer d.close(testing.io);
+    inject = .{ .rename_errno = .INVAL };
+    defer inject = .{};
+    try testing.expectEqual(linux.E.EXIST, installNoReplace(d.handle, "new.tmp", "keep.json"));
+    try testing.expectEqualStrings("keep", try f.get("data/instances/a1/sessions/keep.json"));
+    inject = .{ .rename_errno = .OPNOTSUPP };
+    try testing.expectEqual(linux.E.SUCCESS, installNoReplace(d.handle, "new.tmp", "fresh.json"));
+    try testing.expectEqualStrings("new", try f.get("data/instances/a1/sessions/fresh.json"));
+    try testing.expect(!f.has("data/instances/a1/sessions/new.tmp"));
 }
 
-test "config rewrite keeps trailing comments and the backup keeps the original mode" {
+test "a session that cannot be installed is skipped: stage cleaned, agent.json kept, FORMAT stays, the daemon still starts" {
+    const Case = enum { rename_io, stage_nospace, dir_fsync };
+    for ([_]Case{ .rename_io, .stage_nospace, .dir_fsync }) |cs| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        try withSecondInstance(&f);
+        switch (cs) {
+            .rename_io => inject = .{ .rename_errno = .IO },
+            .stage_nospace => inject = .{ .stage_fail = true },
+            .dir_fsync => inject = .{ .dir_fsync_fail = true },
+        }
+        defer inject = .{};
+        var logb: [8192]u8 = undefined;
+        var log: Io.Writer = .fixed(&logb);
+        var o = f.opts();
+        o.log = &log;
+        // No error: the daemon starts; the step is deferred.
+        const rep = try f.go(o);
+        try testing.expect(rep.deferred);
+        try testing.expectEqual(@as(u32, 3), parseFormat(try f.get("data/FORMAT")).?.version);
+        try testing.expect(f.has("data/instances/a1/agent.json"));
+        try testing.expect(!f.has("data/instances/a1/sessions/default.json" ++ stage_suffix));
+        try testing.expect(std.mem.indexOf(u8, log.buffered(), "retried at the next start") != null);
+        // The other instance is still converted.
+        try testing.expect(f.has("data/instances/b2/sessions/default.json"));
+        if (cs != .dir_fsync) try testing.expect(!f.has("data/instances/a1/sessions/default.json"));
+        // The next start finishes it.
+        inject = .{};
+        const r2 = try f.go(f.opts());
+        try testing.expect(!r2.deferred);
+        try testing.expectEqual(@as(u32, 4), parseFormat(try f.get("data/FORMAT")).?.version);
+        try testing.expect(f.has("data/instances/a1/sessions/default.json"));
+    }
+}
+
+test "the daemon's migration leaves the config file alone, deprecated keys and all" {
     var f = try Fixture.init();
     defer f.deinit();
-    const z = try std.fmt.allocPrintSentinel(f.arena.allocator(), "{s}", .{f.cfg}, 0);
-    _ = linux.chmod(z, 0o640);
     _ = try f.go(f.opts());
-    const cfg = try f.get("etc/pelican.toml");
-    try testing.expect(std.mem.indexOf(u8, cfg, "turn_timeout = \"90s\"   # long turns") != null);
-    var bd = try f.tmp.dir.openDir(testing.io, "data/" ++ backup_dir ++ "/v3-config-keys/config", .{});
-    defer bd.close(testing.io);
-    const st = try bd.statFile(testing.io, "pelican.toml", .{});
-    try testing.expectEqual(@as(u32, 0o640), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+    try testing.expectEqualStrings(legacy_cfg, try f.get("etc/pelican.toml"));
+    var it = try f.tmp.dir.openDir(testing.io, "etc", .{ .iterate = true });
+    defer it.close(testing.io);
+    var n: u32 = 0;
+    var iter = it.iterate();
+    while (try iter.next(testing.io)) |_| n += 1;
+    try testing.expectEqual(@as(u32, 1), n); // no backup, no lock file, no temp
+    // A format-3 dir (a v0.3 alpha counted the config step) reads as before.
+    try f.put("data/FORMAT", "format = 3\n");
+    const rep = try f.go(f.opts());
+    try testing.expectEqual(@as(u32, 3), rep.from);
 }
 
-test "prune: refused while a step is pending, finishes a leftover tombstone, keeps backups when fsync fails" {
+test "pelican migrate --config: diff, backup beside the file with the original mode, then nothing left to do" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const z = try std.fmt.allocPrintSentinel(a, "{s}", .{f.cfg}, 0);
+    _ = linux.chmod(z, 0o640);
+    var fail: Fail = .{};
+    var ob: [8192]u8 = undefined;
+    var w: Io.Writer = .fixed(&ob);
+    // Dry run: shows the change, writes nothing (not even the lock file).
+    try testing.expectEqual(ConfigOutcome.would_rewrite, try migrateConfig(a, f.cfg, true, &w, &fail));
+    try testing.expectEqualStrings(legacy_cfg, try f.get("etc/pelican.toml"));
+    try testing.expect(!f.has("etc/pelican.toml.pelican-bak"));
+    try testing.expect(!f.has("etc/pelican.toml.lock"));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "- claude = \"/opt/claude/bin/claude\"") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "+ command = \"/opt/claude/bin/claude\"") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "dry run") != null);
+    // For real.
+    w = .fixed(&ob);
+    try testing.expectEqual(ConfigOutcome.rewritten, try migrateConfig(a, f.cfg, false, &w, &fail));
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "backup: ") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "etc/pelican.toml.pelican-bak") != null);
+    try testing.expectEqualStrings(legacy_cfg, try f.get("etc/pelican.toml.pelican-bak"));
+    var ed = try f.tmp.dir.openDir(testing.io, "etc", .{});
+    defer ed.close(testing.io);
+    const st = try ed.statFile(testing.io, "pelican.toml.pelican-bak", .{});
+    try testing.expectEqual(@as(u32, 0o640), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+    const cfg = try f.get("etc/pelican.toml");
+    try testing.expect(std.mem.indexOf(u8, cfg, "# operator comment") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg, "[agents.claude]\ncommand = \"/opt/claude/bin/claude\"   # pinned") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg, "turn_timeout = \"90s\"   # long turns") != null);
+    const c2 = try config.parse(a, cfg);
+    try testing.expectEqual(@as(u64, 90_000), config.effectiveTurnTimeoutMs(&c2));
+    // Again: nothing to do, no second backup.
+    w = .fixed(&ob);
+    try testing.expectEqual(ConfigOutcome.nothing_to_do, try migrateConfig(a, f.cfg, false, &w, &fail));
+    try testing.expect(!f.has("etc/pelican.toml.pelican-bak.1"));
+    // A file that is not there.
+    const none = try std.fs.path.join(a, &.{ f.root, "etc", "none.toml" });
+    try testing.expectEqual(ConfigOutcome.no_file, try migrateConfig(a, none, false, &w, &fail));
+}
+
+test "pelican migrate --config: a replaced file whose dir fsync failed is an error that says so" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    var fail: Fail = .{};
+    var ob: [4096]u8 = undefined;
+    var w: Io.Writer = .fixed(&ob);
+    config_write_inject = error.WrittenNotDurable;
+    defer config_write_inject = null;
+    try testing.expectError(error.WrittenNotDurable, migrateConfig(a, f.cfg, false, &w, &fail));
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "replaced") != null);
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "may not be durable") != null);
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "pelican.toml.pelican-bak") != null);
+    try testing.expect(std.mem.indexOf(u8, try f.get("etc/pelican.toml"), "[agents.claude]") != null);
+}
+
+test "config rewrite keeps the legacy line's comment when the destination already exists" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const aa = ar.allocator();
+    var notes: std.ArrayList([]const u8) = .empty;
+    // limits.turn_timeout set (and winning): its line gets the legacy comment too.
+    const o1 = (try rewriteConfigText(aa, "[agents]\nturn_timeout = \"90s\"   # legacy note\n[limits]\nturn_timeout = \"30m\"   # mine\n", &notes)).?;
+    try testing.expectEqualStrings("[agents]\n[limits]\nturn_timeout = \"30m\"   # mine   # legacy note\n", o1);
+    // The kept line has no comment of its own.
+    const o2 = (try rewriteConfigText(aa, "[limits]\nturn_timeout = \"30m\"\n[agents]\nturn_timeout = \"90s\"   # legacy note\n", &notes)).?;
+    try testing.expect(std.mem.indexOf(u8, o2, "turn_timeout = \"30m\"   # legacy note\n") != null);
+    // limits.turn_timeout explicitly at its default: the value moves, comment kept.
+    const o3 = (try rewriteConfigText(aa, "[agents]\nturn_timeout = \"90s\"   # legacy note\n[limits]\nturn_timeout = \"10m\"\n", &notes)).?;
+    try testing.expectEqualStrings("[agents]\n[limits]\nturn_timeout = \"90s\"   # legacy note\n", o3);
+}
+
+test "prune: refused while a step is pending; a failed fsync rolls back and says so only when it did" {
     var f = try Fixture.init();
     defer f.deinit();
     var fail: Fail = .{};
     const a = f.arena.allocator();
-    // Deferred at the config step: FORMAT behind, backups kept.
+    const keep = "data/" ++ backup_dir ++ "/v3-config-keys/config/pelican.toml";
+    try f.tmp.dir.createDirPath(testing.io, "data/" ++ backup_dir ++ "/v3-config-keys/config");
+    try f.put(keep, "orig");
+    // Deferred at a step: FORMAT behind, backups kept.
     var o = f.opts();
     o.crash = .{ .step = 3, .point = .format_full };
     _ = try f.go(o);
-    try testing.expect(f.has("data/" ++ backup_dir));
     try testing.expectError(error.Pending, pruneBackups(a, testing.io, f.data, .{}, &fail));
     try testing.expect(std.mem.indexOf(u8, fail.msg, "pending") != null);
-    try testing.expect(f.has("data/" ++ backup_dir));
+    try testing.expect(f.has(keep));
     _ = try f.go(f.opts());
-    // fsync failure after the rename: put back.
+
+    // fsync fails, the rename back works: "kept", and they are back.
     prune_fsync_fail = true;
+    defer prune_fsync_fail = false;
     try testing.expectError(error.MigrationFailed, pruneBackups(a, testing.io, f.data, .{}, &fail));
-    prune_fsync_fail = false;
-    try testing.expect(f.has("data/" ++ backup_dir));
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "migration backups kept") != null);
+    try testing.expectEqualStrings("orig", try f.get(keep));
     try testing.expect(!f.has("data/" ++ pruning_dir));
-    // A crash mid-removal left a tombstone: the next prune finishes it.
-    try f.tmp.dir.createDirPath(testing.io, "data/" ++ pruning_dir ++ "/v3-config-keys");
+
+    // fsync fails and the rename back fails: no "kept"; nothing deleted.
+    prune_rollback_fail = true;
+    defer prune_rollback_fail = false;
+    try testing.expectError(error.MigrationFailed, pruneBackups(a, testing.io, f.data, .{}, &fail));
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "migration backups kept") == null);
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "could not be put back") != null);
+    try testing.expect(f.has("data/" ++ pruning_dir ++ "/v3-config-keys/config/pelican.toml"));
+    prune_rollback_fail = false;
+
+    // The tombstone is not deleted while its rename cannot be fsynced.
+    try testing.expectError(error.MigrationFailed, pruneBackups(a, testing.io, f.data, .{}, &fail));
+    try testing.expect(std.mem.indexOf(u8, fail.msg, "not removed") != null);
+    try testing.expect(f.has("data/" ++ pruning_dir ++ "/v3-config-keys/config/pelican.toml"));
+    // With a working fsync it is finished (and a later prune finds nothing).
+    prune_fsync_fail = false;
     try testing.expect(try pruneBackups(a, testing.io, f.data, .{}, &fail));
     try testing.expect(!f.has("data/" ++ pruning_dir));
     try testing.expect(!f.has("data/" ++ backup_dir));
+    try testing.expect(!(try pruneBackups(a, testing.io, f.data, .{}, &fail)));
+    // An empty tombstone from a crash is finished too.
     try f.tmp.dir.createDirPath(testing.io, "data/" ++ pruning_dir);
     try testing.expect(try pruneBackups(a, testing.io, f.data, .{}, &fail));
     try testing.expect(!f.has("data/" ++ pruning_dir));
+}
+
+test "prune's existence check tells absent from unreadable" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var d = try f.tmp.dir.openDir(testing.io, "data", .{});
+    defer d.close(testing.io);
+    try testing.expectEqual(false, try existsStrict(testing.io, d, "nothing"));
+    try f.put("data/afile", "x");
+    try testing.expectEqual(true, try existsStrict(testing.io, d, "afile"));
+    // A path under a regular file is ENOTDIR: an error, not "absent".
+    try testing.expect(if (existsStrict(testing.io, d, "afile/child")) |_| false else |_| true);
 }
 
 test "store lock: an existing lock file opens without O_CREAT" {

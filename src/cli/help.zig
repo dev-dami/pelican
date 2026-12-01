@@ -394,10 +394,11 @@ pub const commands = [_]Command{
     \\           platform default; refused as the daemon refuses it)
     \\
     },
-    .{ .name = "migrate", .group = .host, .summary = "report the data dir format and pending migrations", .usage = "migrate [--check | --dry-run | --prune] [--data-dir DIR] [--config-dir DIR]", .body =
+    .{ .name = "migrate", .group = .host, .summary = "report the data dir format and pending migrations; rewrite deprecated config keys", .usage = "migrate [--check | --dry-run | --prune] [--data-dir DIR] [--config-dir DIR]\n       migrate --config [--dry-run] [--config-dir DIR]", .body =
     \\The daemon migrates the data dir itself at start, before it opens
-    \\anything (FORMAT names the format; see INSTALL "Upgrading"). This
-    \\command only reports, or removes the backups a migration kept.
+    \\anything (FORMAT names the format; see INSTALL "Upgrading"). It never
+    \\rewrites your config file. This command reports, removes the backups a
+    \\migration kept, or (--config) rewrites deprecated config keys on request.
     \\
     \\  --dry-run   (default) list every step and file the next start changes
     \\  --check     exit 0 when current, 3 when a migration is pending, 1 when
@@ -405,6 +406,17 @@ pub const commands = [_]Command{
     \\  --prune     remove <data dir>/migrate-backup now (the next start that
     \\              migrates nothing removes it anyway). Needs the daemon
     \\              stopped; refused while a migration step is pending
+    \\  --config    rewrite pelican.toml: agents.turn_timeout -> limits.turn_timeout,
+    \\              agents.claude / agents.codex = "..." -> [agents.<name>] command.
+    \\              Prints the diff and the backup path (<file>.pelican-bak, beside
+    \\              the file). With --dry-run only prints the diff. Takes the config
+    \\              lock and replaces the file only while it still holds the bytes
+    \\              it read; an editor that ignores the lock and saves in the few
+    \\              microseconds before the rename is overwritten (the backup holds
+    \\              what was migrated), so run it while nobody edits the file. Exits
+    \\              non-zero if the file was replaced but the directory fsync failed
+    \\              (the change may not be durable). The old keys keep working
+    \\              until you run it; the daemon logs a deprecation warning.
     \\  --data-dir DIR, --config-dir DIR   as for `pelican daemon`
     \\
     },

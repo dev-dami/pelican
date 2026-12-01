@@ -268,6 +268,32 @@ pub fn retireLegacyMeta(m: *Modules, name: []const u8) bool {
     return linux.errno(linux.unlinkat(m.data_fd, fin, 0)) == .SUCCESS;
 }
 
+/// `retireLegacyMeta` for a caller that must know: true = removed, false =
+/// there was none (ENOENT); any other failure is returned (the session it
+/// belongs to is then not closed).
+pub fn retireLegacyMetaStrict(m: *Modules, name: []const u8) !bool {
+    var fb: [160]u8 = undefined;
+    const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/agent.json", .{name}) catch return error.BadPath;
+    const e = linux.errno(linux.unlinkat(m.data_fd, fin, 0));
+    return switch (e) {
+        .SUCCESS => true,
+        .NOENT => false,
+        else => ioErr(e, error.IoFailed),
+    };
+}
+
+/// fsync the directory `rel` (relative to the data dir, no symlinks on the
+/// way) so an unlink or rename in it is durable.
+pub fn fsyncDirRel(m: *Modules, rel: [:0]const u8) !void {
+    const r = fsx.openat2(m.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    const oe = linux.errno(r);
+    if (oe != .SUCCESS) return ioErr(oe, error.IoFailed);
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    const fe = linux.errno(linux.fsync(fd));
+    if (fe != .SUCCESS) return ioErr(fe, error.IoFailed);
+}
+
 /// v0.2 `agent.json`'s bytes for `meta` (spawn is born with it; it is read
 /// as session `default`).
 pub fn metaJson(a: std.mem.Allocator, meta: Meta) ![]u8 {

@@ -16,13 +16,18 @@
 #   old      alpha.1 daemon: spawn `keep`, write a file, emit an event, stop.
 #            Its pelican.toml uses the deprecated agents.turn_timeout and a
 #            scalar agents.claude.
-#   dryrun   on a copy: `migrate --check` exits 3, `--dry-run` lists the steps
-#            and the config keys it would rewrite, and the copy is unchanged.
+#   dryrun   on a copy: `migrate --check` exits 3, `--dry-run` lists the steps,
+#            `migrate --config --dry-run` prints the config diff, and the copy
+#            is unchanged.
 #   upgrade  the current daemon starts on it: FORMAT = current, the instance
 #            is listed and its file reads back, a new emit gets a seq above
-#            the old one (journal continued), the config is rewritten with a
-#            backup and the same meaning; `migrate --check` exits 0.
-#   prune    a second start (nothing to migrate) removes the backups.
+#            the old one (journal continued); the daemon NEVER rewrites the
+#            config (byte-identical, no backup) and warns about the
+#            deprecated keys, naming the new ones; `migrate --check` exits 0.
+#   config   `migrate --config` (explicit) rewrites it with a backup beside
+#            the file and the same meaning; a second run has nothing to do.
+#   prune    a second start (nothing to migrate) removes leftover backups
+#            (planted: an earlier alpha made them).
 #   newer    FORMAT forced to 99: the daemon refuses to start, says
 #            downgrade is not supported, and FORMAT is untouched;
 #            `migrate --check` exits 1.
@@ -141,9 +146,13 @@ cp -a "$work" "$base/copy"
 out="$(P migrate --check --data-dir "$base/copy/data" --config-dir "$base/copy/etc" 2>&1)"; rc=$?
 check "dryrun: migrate --check exits 3 (pending) on the alpha.1 dir" test "$rc" -eq 3 || diag "rc=$rc $out"
 out="$(P migrate --dry-run --data-dir "$base/copy/data" --config-dir "$base/copy/etc" 2>&1)"; rc=$?
-if [[ $rc -eq 0 && "$out" == *"format 0"*"dry run"* && "$out" == *"would rewrite agents.turn_timeout"* && "$out" == *"would rewrite agents.claude"* && "$out" == *"journal-alpha1"* ]]; then
-  ok "dryrun: --dry-run lists the steps and the config keys it would rewrite"
+if [[ $rc -eq 0 && "$out" == *"format 0"*"dry run"* && "$out" == *"journal-alpha1"* && "$out" == *"not touched at start"* ]]; then
+  ok "dryrun: --dry-run lists the steps (the config step only says the file is not touched)"
 else notok "dryrun: --dry-run report"; diag "rc=$rc $out"; fi
+out="$(P migrate --config --dry-run --config-dir "$base/copy/etc" 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$out" == *"would rewrite agents.turn_timeout"* && "$out" == *"would rewrite agents.claude"* && "$out" == *'- claude = "/opt/claude-d5m/bin/claude"'* && "$out" == *'+ command = "/opt/claude-d5m/bin/claude"'* && "$out" == *"dry run"* ]]; then
+  ok "dryrun: migrate --config --dry-run prints the diff and writes nothing"
+else notok "dryrun: --config --dry-run"; diag "rc=$rc $out"; fi
 check "dryrun: nothing was written (copy still identical)" diff -rq "$work" "$base/copy" || diag "$(diff -r "$work" "$base/copy" | head)"
 rm -rf "$base/copy"
 
@@ -168,23 +177,39 @@ if dstart "$PELICAN" "$work/new.log"; then
   fi
   st="$(P status 2>&1)"
   grep -q '^journal: ok' <<<"$st" && ok "upgrade: journal ok" || { notok "upgrade: journal status"; diag "$st"; }
-  cfg="$(cat "$work/etc/pelican.toml")"
-  agents_tbl="$(awk '/^\[/{t=$0; next} t=="[agents]"' "$work/etc/pelican.toml")"
-  limits_tbl="$(awk '/^\[/{t=$0; next} t=="[limits]"' "$work/etc/pelican.toml")"
-  if [[ "$cfg" == *$'[agents.claude]\ncommand = "/opt/claude-d5m/bin/claude"   # pinned path'* && "$limits_tbl" == *'turn_timeout = "90s"   # long turns'* && "$agents_tbl" != *turn_timeout* && "$agents_tbl" != *claude* && "$cfg" == *"# d5-migrate e2e"* ]]; then
-    ok "upgrade: pelican.toml rewritten (agents.claude -> [agents.claude] command, turn_timeout -> [limits]), comments kept (trailing ones move with their key)"
-  else notok "upgrade: config rewrite"; diag "$cfg"; fi
-  [[ "$(P config get limits.turn_timeout 2>&1)" == *90s* || "$(P config get limits.turn_timeout 2>&1)" == *1m30s* ]] && [[ "$(P config get agents.claude 2>&1)" == *claude-d5m* ]] && ok "upgrade: the rewritten config means the same (limits.turn_timeout 90s, agents.claude)" || { notok "upgrade: config meaning"; diag "$(P config get limits.turn_timeout 2>&1) / $(P config get agents.claude 2>&1)"; }
-  bk="$work/data/migrate-backup/v3-config-keys/config/pelican.toml"
-  cmp -s "$bk" "$base/orig.toml" && ok "upgrade: the original config is backed up" || { notok "upgrade: config backup"; diag "$(ls -R "$work/data/migrate-backup" 2>&1)"; }
+  cmp -s "$work/etc/pelican.toml" "$base/orig.toml" && ok "upgrade: the daemon left pelican.toml byte-identical (it never rewrites the operator's config)" || { notok "upgrade: config touched"; diag "$(cat "$work/etc/pelican.toml")"; }
+  [[ ! -e "$work/data/migrate-backup" && -z "$(ls "$work/etc" | grep -v '^pelican.toml$')" ]] && ok "upgrade: no backup dir, no extra file next to the config" || { notok "upgrade: stray files"; diag "$(ls -R "$work/etc" "$work/data/migrate-backup" 2>&1)"; }
+  if grep -q 'agents.claude is deprecated, use \[agents.claude\] command' "$work/new.log" && grep -q 'agents.turn_timeout is deprecated, use limits.turn_timeout' "$work/new.log"; then
+    ok "upgrade: the daemon warns about both deprecated keys and names the new ones"
+  else notok "upgrade: deprecation warning"; diag "$(grep -i 'deprecat\|config' "$work/new.log")"; fi
+  [[ "$(P config get agents.claude 2>&1)" == *claude-d5m* ]] && ok "upgrade: the deprecated keys still work as they did" || notok "upgrade: deprecated key lost"
   out="$(P migrate --check 2>&1)"; rc=$?
-  check "upgrade: migrate --check exits 0 (current) and mentions the backups" bash -c '[[ $1 -eq 0 && "$2" == *current*migrate-backup* ]]' _ "$rc" "$out" || diag "rc=$rc $out"
+  check "upgrade: migrate --check exits 0 (current)" bash -c '[[ $1 -eq 0 && "$2" == *current* ]]' _ "$rc" "$out" || diag "rc=$rc $out"
   dstop
 else
   notok "upgrade: the current daemon starts on the alpha.1 data dir"; diag "$(tail -n 20 "$work/new.log")"
 fi
 
+# ---------------------------------------------------------------- config
+out="$(P migrate --config 2>&1)"; rc=$?
+cfg="$(cat "$work/etc/pelican.toml")"
+agents_tbl="$(awk '/^\[/{t=$0; next} t=="[agents]"' "$work/etc/pelican.toml")"
+limits_tbl="$(awk '/^\[/{t=$0; next} t=="[limits]"' "$work/etc/pelican.toml")"
+if [[ $rc -eq 0 && "$cfg" == *$'[agents.claude]\ncommand = "/opt/claude-d5m/bin/claude"   # pinned path'* && "$limits_tbl" == *'turn_timeout = "90s"   # long turns'* && "$agents_tbl" != *turn_timeout* && "$agents_tbl" != *claude* && "$cfg" == *"# d5-migrate e2e"* ]]; then
+  ok "config: migrate --config rewrote pelican.toml (agents.claude -> [agents.claude] command, turn_timeout -> [limits]), comments kept"
+else notok "config: migrate --config rewrite"; diag "rc=$rc $out"; diag "$cfg"; fi
+[[ "$out" == *'- claude = '* && "$out" == *"backup: $work/etc/pelican.toml.pelican-bak"* ]] && ok "config: it printed the diff and the backup path" || { notok "config: diff/backup output"; diag "$out"; }
+cmp -s "$work/etc/pelican.toml.pelican-bak" "$base/orig.toml" && ok "config: the original is backed up beside the file" || { notok "config: backup"; diag "$(ls "$work/etc")"; }
+[[ "$(P config get limits.turn_timeout 2>&1)" == *90s* || "$(P config get limits.turn_timeout 2>&1)" == *1m30s* ]] && [[ "$(P config get agents.claude 2>&1)" == *claude-d5m* ]] && ok "config: the rewritten config means the same (limits.turn_timeout 90s, agents.claude)" || { notok "config: meaning"; diag "$(P config get limits.turn_timeout 2>&1) / $(P config get agents.claude 2>&1)"; }
+out="$(P migrate --config 2>&1)"; rc=$?
+[[ $rc -eq 0 && "$out" == *"no deprecated keys"* && ! -e "$work/etc/pelican.toml.pelican-bak.1" ]] && ok "config: a second run has nothing to do (no second backup)" || { notok "config: second run"; diag "rc=$rc $out"; }
+out="$(P migrate --config --check 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && ok "config: --config takes only --dry-run and --config-dir" || notok "config: --config --check accepted"
+
 # ---------------------------------------------------------------- prune
+# Backups an earlier alpha's start made (the daemon no longer makes any).
+mkdir -p "$work/data/migrate-backup/v3-config-keys/config"
+cp "$base/orig.toml" "$work/data/migrate-backup/v3-config-keys/config/pelican.toml"
 : >"$work/new2.log"
 if dstart "$PELICAN" "$work/new2.log"; then
   sleep 0.3

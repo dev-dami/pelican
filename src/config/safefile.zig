@@ -197,7 +197,11 @@ pub const Target = struct {
     /// mismatch the temp file is dropped and error.Changed returned. For
     /// writers that do not hold the editor's attention (d5-migrate): an
     /// operator's concurrent edit is never overwritten. The window between
-    /// that re-read and the rename is a few syscalls.
+    /// that re-read and the rename is a few syscalls, and no lock stops an
+    /// editor that does not take `lock`: a save landing in that window is
+    /// replaced (the caller's backup holds the bytes it read). Only an
+    /// explicit operator command (`pelican migrate --config`) uses this; the
+    /// daemon never rewrites the config file by itself.
     pub fn writeExpect(t: *const Target, arena: std.mem.Allocator, data: []const u8, expect: ?[]const u8, f: *Fail) Error!void {
         var old_fd: i32 = -1;
         defer if (old_fd >= 0) {

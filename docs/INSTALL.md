@@ -1028,12 +1028,17 @@ The data dir carries its format in `<data dir>/FORMAT` (`format = N`; none
 means a v0.1/v0.2 dir). The daemon migrates the dir itself at start, before
 it opens the journal or any instance, one numbered step at a time, and logs
 every change (`migrate: ...` in the journal of the unit, or the daemon's
-stderr). A crash or power loss mid-step is safe: each step backs up what it
-rewrites, stages the new bytes and fsyncs them, swaps them in with a rename,
-and only then moves FORMAT on; the next start redoes the step that did not
-finish. Out of disk space mid-migration is not fatal either: the daemon
-logs it, starts with FORMAT at the last finished step, and the next start
-redoes the rest (no step is needed for this release to run).
+stderr). A crash or power loss mid-step is safe: each step stages the new
+bytes and fsyncs them, installs them without replacing anything, and only
+then moves FORMAT on; the next start redoes the step that did not finish.
+Out of disk space, or any other error while converting one instance, is not
+fatal either: the daemon logs it, leaves that instance as it was, starts with
+FORMAT at the last finished step, and the next start redoes the rest (no
+step is needed for this release to run).
+
+**The daemon never rewrites your config file.** Deprecated keys keep working;
+the daemon logs `config: ... is deprecated, use <new key>` at start. To move
+to the new keys, run `pelican migrate --config` yourself (below).
 
 Procedure:
 
@@ -1055,24 +1060,37 @@ Steps today:
 | --- | --- | --- |
 | 1 | `layout-v02` | nothing: the v0.1/v0.2 layout is checked and kept (`instances/<n>/agent.json` stays where v0.2 reads it) |
 | 2 | `journal-alpha1` | nothing: the journal itself reads a v0.1.0-alpha.1 single-slot `COMMIT` and reseals it on open |
-| 3 | `config-keys` | `pelican.toml`: `agents.turn_timeout` moves to `limits.turn_timeout` (dropped if `limits.turn_timeout` is already set to something other than 10m, since that wins), a non-empty `agents.claude = "..."` / `agents.codex = "..."` becomes `[agents.claude]` / `[agents.codex]` `command = "..."`. Comments and every other line are kept; the file is rewritten only if the result loads to exactly the same settings, otherwise it is left as is (the old keys still work) and the log says why |
+| 3 | `config-keys` | nothing: kept as a no-op step so a data dir already at format 3 or 4 reads correctly. The config file is not touched at start; see `pelican migrate --config` below |
 | 4 | `sessions` | per-session state (ADR 0002, dx-env): `instances/<n>/sessions/default.json` is created from a v0.2 `agent.json` (every field kept; `agent.json` stays until the daemon next saves the session) unless it already exists |
 
-**Backups.** Every file a step rewrites is first copied to
-`<data dir>/migrate-backup/v<N>-<step>/` (the config under `config/`, with
-its original mode). If a step is retried and the file changed in between,
-the first backup stays and the newer bytes go to `pelican.toml.1`, `.2`, ...
-The backups stay until the next start that has nothing to migrate comes up
-(it removes them and logs it), or until `pelican migrate --prune`, which
-needs the daemon stopped and refuses while a step is still pending. To undo
-a config rewrite, copy the backup back.
+**Rewriting the config: `pelican migrate --config [--dry-run]`.** The only
+way deprecated keys are ever rewritten, and only when you run it:
+`agents.turn_timeout` moves to `limits.turn_timeout` (dropped if
+`limits.turn_timeout` is already set to something other than 10m, since that
+wins), a non-empty `agents.claude = "..."` / `agents.codex = "..."` becomes
+`[agents.claude]` / `[agents.codex]` `command = "..."`. Comments and every
+other line are kept (a legacy line's trailing comment moves with it, or is
+appended to the kept line); the file is rewritten only if the result loads to
+exactly the same settings, otherwise it is left as is and the output says
+why. `--dry-run` prints the diff and writes nothing. A real run takes the
+config lock, copies the original to `<config file>.pelican-bak` beside it
+(`.pelican-bak.1`, ... if one exists; same mode), prints the diff and the
+backup path, and replaces the file only while it still holds the bytes it
+read. If the file was replaced but the directory fsync failed, it says so
+and exits non-zero (the change may not survive a crash; run it again or
+`sync`). Residual race: an editor that does not take the config lock and
+saves in the few microseconds between that last re-read and the rename is
+overwritten (its text is not in the backup, which holds what was migrated),
+so run it while nobody edits the file. To undo, copy the backup back.
 
-**Editing the config during an upgrade is safe.** The config step rewrites
-`pelican.toml` only if it still holds exactly the bytes it read; if you
-saved it meanwhile, your version is kept, the step is retried at the next
-start (the daemon starts anyway; the old keys still work), and FORMAT stays
-at the step before. The same happens when the rewrite cannot be written or
-made durable, or when the disk is full.
+**Backups.** The sessions step only creates files, so a start keeps no
+backup of its own now. A data dir an earlier alpha migrated may still hold
+`<data dir>/migrate-backup/`; it stays until the next start that has nothing
+to migrate comes up (it removes it and logs it), or until `pelican migrate
+--prune`, which needs the daemon stopped and refuses while a step is still
+pending. A removal whose directory fsync fails puts the backups back (and
+says so only when that worked), and a leftover `migrate-backup.pruning` is
+deleted only after its rename has been fsynced.
 
 **One daemon per data dir.** The migration runs under the data dir's
 `store.lock`, the lock the running daemon holds: a second daemon pointed at
@@ -1081,7 +1099,12 @@ the same data dir refuses to start before it changes anything.
 **What the sessions step skips.** An instance whose `instances/<n>/`,
 `sessions/` or `agent.json` is a symlink, not owned by the daemon's user, a
 hard-linked `agent.json`, or one whose converted session the daemon would
-not read, is left as it is (logged); its `agent.json` keeps working.
+not read, is left as it is (logged); its `agent.json` keeps working. The
+session file is installed with `renameat2(RENAME_NOREPLACE)`, or, on a
+filesystem without it, `linkat` + `unlinkat` (still never replacing). An
+instance whose staging, install or directory fsync fails is skipped the same
+way, its stage file removed; the step is then retried at the next start
+(FORMAT stays below 4) and the daemon starts regardless.
 
 **Downgrade is not supported.** A daemon refuses to start on a data dir
 whose FORMAT is newer than it knows, and says so:

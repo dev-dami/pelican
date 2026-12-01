@@ -1217,44 +1217,56 @@ one owner from the first step on, so a second daemon on the same data dir
 refuses (StoreUnavailable, "locked by another process") before it touches
 anything, and `pelican migrate --prune` refuses while a daemon runs. An
 existing lock file is opened without O_CREAT (a full disk does not keep the
-daemon down). A step backs up each file it rewrites to
-`migrate-backup/v<N>-<name>/` (copy + fsync + rename with the original's
-mode, never over an existing backup: if the live bytes differ from it they
-get the next `<file>.N`; the backup dirs are fsynced on every attempt),
-stages the new bytes in a fresh file (O_CREAT|O_EXCL|O_NOFOLLOW) + fsync,
-renames them into place + fsyncs the dir, and only then FORMAT is replaced
-(tmp + fsync + rename + fsync dir). The sessions step walks the instance
+daemon down). A step stages the new bytes in a fresh file
+(O_CREAT|O_EXCL|O_NOFOLLOW) + fsync, installs them without replacing
+anything + fsyncs the dir, and only then FORMAT is replaced (tmp + fsync +
+rename + fsync dir). The daemon never rewrites the operator's config file
+(step 3 is a no-op, kept so a dir at format 3 or 4 reads right). The sessions step walks the instance
 tree strictly by fds (openat O_NOFOLLOW|O_DIRECTORY per component from the
 instances dir fd); `instances/`, `instances/<n>/`, `sessions/` and the
 `agent.json` it reads must be daemon-owned (the file regular with one
 link), otherwise the instance is skipped and logged; `default.json` is
-installed with renameat2(RENAME_NOREPLACE), and only when its size is
+installed with renameat2(RENAME_NOREPLACE) (EINVAL/EOPNOTSUPP/ENOSYS:
+linkat + unlinkat of the stage file, still no-replace), and only when its size is
 within the session reader's cap and `session.decode` accepts it (else
-`agent.json` stays authoritative). Closing session `default` unlinks the
-legacy `agent.json` before `sessions/default.json`, so a crash between the
-two cannot bring the session back. Steps decide from what is on disk, so they are
+`agent.json` stays authoritative). Any staging, install or dir-fsync error for one instance is logged, its
+stage file removed, the instance skipped (agent.json stays authoritative)
+and FORMAT held below the sessions step; the daemon still starts and the
+next start retries. Closing session `default` unlinks the legacy
+`agent.json` (any error but ENOENT aborts the close, `default.json` kept),
+fsyncs the dir, then unlinks `sessions/default.json` and fsyncs, so a crash
+or failure between the two cannot bring the session back. Steps decide from what is on disk, so they are
 idempotent and a crash at any point resumes: FORMAT still names the old
 version, the step runs again, finds swapped files done, keeps the first
 backup. A FORMAT above `migrate.current_version` (or unparseable) refuses
-the start with the reason (no downgrade). The start that migrated keeps the
-backups; the next start that migrates nothing removes them once it listens.
+the start with the reason (no downgrade). Backups an earlier alpha's start kept
+(`migrate-backup/`) are removed by the next start that migrates nothing,
+once it listens.
 Steps: 1 layout (checks only), 2 journal alpha.1 (no-op: the journal reseals
-an alpha.1 COMMIT itself, under its own lock and crash rules), 3 config keys
-(`pelican.toml` through the trusted `safefile` writer, only if the result
-parses to the same `config.diff`; on any doubt it is left alone and logged,
-never fatal; the write is `safefile.writeExpect`: the live file is re-read
-right before the rename and an operator's edit meanwhile aborts the step;
-trailing comments move with a rewritten key; owner, group and mode kept), 4 sessions (`sessions/default.json` from `agent.json`, gated by
+an alpha.1 COMMIT itself, under its own lock and crash rules), 3 config keys (no-op; the
+deprecated keys are rewritten only by the explicit `pelican migrate --config
+[--dry-run]`: `migrate.migrateConfig` through the trusted `safefile` writer
+under the config flock, only if the result parses to the same `config.diff`,
+a copy of the original beside the file as `<file>.pelican-bak[.N]`, the
+diff and backup path printed, `safefile.writeExpect` re-reading the live
+file right before the rename so an operator's edit meanwhile aborts it, a
+failed dir fsync after the rename reported as an error and a non-zero exit;
+residual race: an editor that ignores the lock and saves between that
+re-read and the rename is overwritten; trailing comments move with a
+rewritten key or are appended to the kept destination line; owner, group and
+mode kept; the config parser warns that the old keys are deprecated and
+names the new one), 4 sessions (`sessions/default.json` from `agent.json`, gated by
 `migrate.sessions_layout_landed`, on since dx-env: the current format is
 4). Unit tests inject a crash after every step's stage and swap and check
 the rerun ends identical to a clean run. A deferral is not fatal (b3: the
-daemon starts on a full disk): ENOSPC in a step or at the FORMAT write, a
-config edited during the rewrite, a config write that failed (also when
-only its dir fsync failed) or a config lock held by another writer stop
-the run there, FORMAT names the last finished step, the next start goes
-on. `--prune` (and the daemon's own prune) refuse while FORMAT is behind
-the build's format, finish a `migrate-backup.pruning` tombstone a crash
-left, and put the backups back if the fsync after the rename fails; so a
+daemon starts on a full disk): ENOSPC at the FORMAT write, or any skipped
+instance in the sessions step, stop the run there, FORMAT names the last
+finished step, the next start goes on. `--prune` (and the daemon's own
+prune) refuse while FORMAT is behind the build's format, delete a
+`migrate-backup.pruning` tombstone a crash left only after fsyncing the data
+dir, and put the backups back if the fsync after the rename fails (a failed
+rename back or fsync after it is an error that does not claim the backups are
+kept; an unreadable entry is an error, not "absent"); so a
 step must leave the dir usable by this build when it has not run (all four
 do: each only adds or renames to a form the old one is still read beside).
 `tests/e2e/t_d5_migrate.sh`

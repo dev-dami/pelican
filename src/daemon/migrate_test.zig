@@ -87,7 +87,31 @@ test "a mixed tree (sessions step deferred part way) reads correctly; daemon's c
     // unlinks cannot bring the session back (simulated: agent.json gone,
     // default.json still there reads as the live session, never the
     // legacy one; after both, nothing).
-    try std.testing.expect(session.remove(&m, "old", session.default_name));
+    try std.testing.expect(try session.remove(&m, "old", session.default_name));
     try std.testing.expect(session.read(&m, a, "old", session.default_name) == null);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data/instances/old/agent.json", .{}));
+}
+
+test "closing default: an agent.json that cannot be unlinked stops the close before default.json is touched" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "data/instances/x/sessions");
+    const blob = try store.migrate.sessionJson(a, try turn.metaJson(a, .{ .kind = "claude", .session = "keep-me" }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/x/sessions/default.json", .data = blob });
+    // agent.json is a non-empty dir: unlinkat(.., 0) fails with EISDIR (not ENOENT).
+    try tmp.dir.createDirPath(io, "data/instances/x/agent.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/instances/x/agent.json/inner", .data = "x" });
+    var m = try dataModules(&tmp);
+    defer _ = linux.close(m.data_fd);
+    try std.testing.expectError(error.IoFailed, session.remove(&m, "x", session.default_name));
+    _ = try tmp.dir.statFile(io, "data/instances/x/sessions/default.json", .{});
+    // Without a legacy agent.json: only default.json goes; closing again is "not there".
+    try tmp.dir.deleteTree(io, "data/instances/x/agent.json");
+    try std.testing.expect(try session.remove(&m, "x", session.default_name));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "data/instances/x/sessions/default.json", .{}));
+    try std.testing.expect(!(try session.remove(&m, "x", session.default_name)));
 }
