@@ -106,6 +106,17 @@ pub const Options = struct {
     /// c4-top: the `[metrics] listen` socket (non-blocking), or -1.
     metrics_fd: i32 = -1,
     metrics_per_instance: bool = false,
+    /// SHA-256 of `[metrics] token_file`; null = no token. Without one the
+    /// endpoint never serves instance rows, whatever per_instance says.
+    metrics_token: ?[32]u8 = null,
+    /// false: non-admin `metrics` callers get only their own instances'
+    /// totals (no host-wide numbers).
+    metrics_host_totals_for_owners: bool = true,
+    /// One collection (backend status + list) serves every request in
+    /// this window; the rendered scrape body is cached as long.
+    metrics_ttl_ms: i64 = 1000,
+    /// Scrapes answered 200 per second; more get 429.
+    metrics_scrapes_per_s: u32 = 20,
     /// Daemon restarts on this data dir (pelican_daemon_restarts_total).
     restarts: u64 = 0,
 };
@@ -119,7 +130,8 @@ const max_drain_chunks: u32 = 16;
 const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6, metrics_listen = 7, metrics_conn = 8 };
 
 /// One scrape on the `[metrics] listen` socket (c4-top): read the request
-/// head, answer once, close. Unauthenticated, so tightly bounded.
+/// head, answer once, close. Reachable by anyone who can connect, so
+/// tightly bounded.
 const MConn = struct {
     id: u32,
     fd: i32,
@@ -132,8 +144,22 @@ const MConn = struct {
 };
 /// Scrapes open at once; more are closed at accept.
 const max_mconns = 8;
-/// A scrape must finish (request in, response out) within this.
+/// The request head must arrive within this...
+const mconn_head_ms: i64 = 2_000;
+/// ...and the whole scrape (request in, response out) within this.
 const mconn_timeout_ms: i64 = 5_000;
+
+/// The backend side of a `metrics` answer, kept for `metrics_ttl_ms` so a
+/// scrape storm costs one collection per window (c4-top r1).
+const MCache = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Monotonic ms of the collection; 0 = empty.
+    at_ms: i64 = 0,
+    status: be.Status = undefined,
+    rows: []const be.InstanceRow = &.{},
+    owners: []const ?u32 = &.{},
+    host: protocol.metrics.Host = .{},
+};
 
 fn tagOf(kind: Kind, id: u32) u64 {
     return (@as(u64, @intFromEnum(kind)) << 32) | id;
@@ -380,6 +406,15 @@ pub const Server = struct {
     /// c4-top: counters for `metrics` / the scrape endpoint.
     metrics: metrics_mod.Collector,
     mconns: std.ArrayList(*MConn) = .empty,
+    mcache: MCache,
+    /// The last rendered scrape response (gpa) and when (monotonic ms).
+    mhttp: []u8 = &.{},
+    mhttp_at: i64 = 0,
+    /// Rate limit: the current 1 s window and scrapes answered in it.
+    mrate_start: i64 = 0,
+    mrate_n: u32 = 0,
+    /// Backend collections done for metrics (tests, bench).
+    metrics_collections: u64 = 0,
     /// Position updates: when the last pass ran (monotonic ms), where the
     /// next one starts, and what the last pass sent (tests).
     turnq_update_ms: i64 = 0,
@@ -400,7 +435,7 @@ pub const Server = struct {
         var m = metrics_mod.Collector.init(gpa);
         m.per_instance = opts.metrics_per_instance;
         m.restarts = opts.restarts;
-        return .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms, .metrics = m };
+        return .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms, .metrics = m, .mcache = .{ .arena = .init(gpa) } };
     }
 
     pub fn deinit(self: *Server) void {
@@ -426,6 +461,8 @@ pub const Server = struct {
         for (self.mconns.items) |m| self.freeMConn(m);
         self.mconns.deinit(self.gpa);
         self.metrics.deinit();
+        self.mcache.arena.deinit();
+        self.gpa.free(self.mhttp);
         self.loop.deinit();
     }
 
@@ -469,7 +506,7 @@ pub const Server = struct {
             due = @min(due, self.connDeadline(c.*));
         }
         if (self.reaping.items.len > 0) due = @min(due, now + 50);
-        for (self.mconns.items) |m| due = @min(due, m.since_ms + mconn_timeout_ms);
+        for (self.mconns.items) |m| due = @min(due, m.since_ms + (if (m.out.len == 0) mconn_head_ms else mconn_timeout_ms));
         // Held emit replies: come back soon to flush the group commit.
         if (self.pending_emits.items.len > 0) due = @min(due, now + 2);
         for (self.execs.items) |e| if (e.turn != null and !e.timed_out) {
@@ -737,23 +774,83 @@ pub const Server = struct {
 
     // ---- metrics (card c4-top) ----
 
-    /// The `metrics` answer: host-wide numbers count every instance; rows
-    /// only those `viewer` may touch (null = the scrape endpoint: all).
-    fn metricsSnapshot(self: *Server, a: std.mem.Allocator, viewer: ?*const Conn, with_rows: bool) !protocol.metrics.Snapshot {
+    /// The backend side of a snapshot: fresh within metrics_ttl_ms, else
+    /// collected once more (status, list, owners, /proc host readings).
+    fn metricsCollect(self: *Server) !*const MCache {
+        const now = loop_mod.nowMs();
+        const c = &self.mcache;
+        if (c.at_ms != 0 and now - c.at_ms < self.opts.metrics_ttl_ms) return c;
+        c.at_ms = 0;
+        _ = c.arena.reset(.retain_capacity);
+        const a = c.arena.allocator();
+        // Kept past this call: only numbers and strings copied into the
+        // cache arena (a backend may answer with slices of its own state,
+        // which can change or go away before the window ends).
         const st = switch (self.backend.status(a)) {
             .ok => |x| x,
             .fail => return error.StatusUnavailable,
         };
-        const rows = switch (self.backend.list(a)) {
+        c.status = .{ .mode = "", .rung = "", .budget = st.budget, .used = st.used, .active = st.active, .total = st.total, .storage_used = st.storage_used, .storage_limit = st.storage_limit };
+        if (st.turns) |t| {
+            var tc = t;
+            tc.binding = "";
+            c.status.turns = tc;
+        }
+        const listed = switch (self.backend.list(a)) {
             .ok => |x| x,
             .fail => return error.ListUnavailable,
         };
-        const admin = if (viewer) |v| self.isAdmin(v) else true;
-        const owners = try a.alloc(?u32, rows.len);
-        const visible = try a.alloc(bool, rows.len);
-        for (rows, 0..) |r, i| {
-            owners[i] = self.backend.owner(r.name);
-            visible[i] = with_rows and (admin or (owners[i] != null and owners[i].? == viewer.?.uid));
+        const rows = try a.alloc(be.InstanceRow, listed.len);
+        for (listed, rows) |r, *d| d.* = .{
+            .name = try a.dupe(u8, r.name),
+            .state = try a.dupe(u8, r.state),
+            .agent = try a.dupe(u8, r.agent),
+            .storage_action = try a.dupe(u8, r.storage_action),
+            .memory_current = r.memory_current,
+            .memory_max = r.memory_max,
+            .cpu_usec = r.cpu_usec,
+            .storage_used = r.storage_used,
+            .storage_max = r.storage_max,
+            .agent_input_tokens = r.agent_input_tokens,
+            .agent_output_tokens = r.agent_output_tokens,
+            .agent_requests = r.agent_requests,
+            .agent_day_tokens = r.agent_day_tokens,
+            .last_active_ms = r.last_active_ms,
+        };
+        c.rows = rows;
+        const owners = try a.alloc(?u32, c.rows.len);
+        for (c.rows, 0..) |r, i| owners[i] = self.backend.owner(r.name);
+        c.owners = owners;
+        c.host = metrics_mod.readHost();
+        c.at_ms = now;
+        self.metrics_collections += 1;
+        return c;
+    }
+
+    /// Who a snapshot is for: a unix-socket peer, or the scrape endpoint
+    /// (`authorized` = it presented the token).
+    const Viewer = union(enum) { conn: *const Conn, http: struct { authorized: bool } };
+
+    /// The `metrics` answer: host-wide numbers count every instance (unless
+    /// host_totals_for_owners = false and the peer is no admin); rows only
+    /// those the viewer may touch. The scrape endpoint gets rows only with
+    /// per_instance AND a configured token it presented.
+    fn metricsSnapshot(self: *Server, a: std.mem.Allocator, viewer: Viewer, want_rows: bool) !protocol.metrics.Snapshot {
+        const c = try self.metricsCollect();
+        const visible = try a.alloc(bool, c.rows.len);
+        var with_rows = want_rows;
+        var scoped = false;
+        switch (viewer) {
+            .conn => |v| {
+                const admin = self.isAdmin(v);
+                for (c.owners, 0..) |o, i| visible[i] = admin or (o != null and o.? == v.uid);
+                scoped = !admin and !self.opts.metrics_host_totals_for_owners;
+            },
+            .http => |h| {
+                const rows_ok = h.authorized and self.opts.metrics_token != null and self.opts.metrics_per_instance;
+                @memset(visible, rows_ok);
+                with_rows = with_rows and rows_ok;
+            },
         }
         var live: std.ArrayList([]const u8) = .empty;
         for (self.execs.items) |e| if (e.turn != null) try live.append(a, e.turn_name);
@@ -761,16 +858,53 @@ pub const Server = struct {
         const qs = try a.alloc(metrics_mod.Collector.Queued, self.turnq.count());
         for (self.turnq.items.items, 0..) |q, i| qs[i] = .{ .name = q.payload.name, .age_ms = @intCast(@max(0, now - q.payload.since_ms)) };
         return self.metrics.build(a, .{
-            .status = st,
-            .rows = rows,
-            .owners = owners,
+            .status = c.status,
+            .rows = c.rows,
+            .owners = c.owners,
             .visible = visible,
+            .with_rows = with_rows,
+            .scoped = scoped,
             .live = live.items,
             .queued = qs,
-            .host = metrics_mod.readHost(),
+            .host = c.host,
             .now_wall_ms = loop_mod.wallMs(),
             .uptime_ms = @intCast(@max(0, now - self.started_ms)),
         });
+    }
+
+    /// The 200 response for an accepted scrape: cached for metrics_ttl_ms
+    /// (every scraper in the window shares one render).
+    fn scrapeResponse(self: *Server, authorized: bool) ?[]const u8 {
+        const now = loop_mod.nowMs();
+        if (self.mhttp.len > 0 and now - self.mhttp_at < self.opts.metrics_ttl_ms) return self.mhttp;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const snap = self.metricsSnapshot(a, .{ .http = .{ .authorized = authorized } }, true) catch |e| {
+            self.log("metrics scrape: {s}", .{@errorName(e)});
+            return null;
+        };
+        var body: std.Io.Writer.Allocating = .init(a);
+        const per_instance = snap.rows.len > 0 or (authorized and self.opts.metrics_per_instance and self.opts.metrics_token != null);
+        protocol.metrics.writePrometheus(&body.writer, &snap, per_instance) catch return null;
+        const full = metrics_mod.httpResponse(a, "200 OK", "", body.written()) catch return null;
+        const kept = self.gpa.dupe(u8, full) catch return null;
+        self.gpa.free(self.mhttp);
+        self.mhttp = kept;
+        self.mhttp_at = now;
+        return kept;
+    }
+
+    /// Count one answered scrape; false = over metrics_scrapes_per_s.
+    fn scrapeAllowed(self: *Server) bool {
+        const now = loop_mod.nowMs();
+        if (now - self.mrate_start >= 1000) {
+            self.mrate_start = now;
+            self.mrate_n = 0;
+        }
+        if (self.mrate_n >= self.opts.metrics_scrapes_per_s) return false;
+        self.mrate_n += 1;
+        return true;
     }
 
     fn acceptMetrics(self: *Server) void {
@@ -783,6 +917,15 @@ pub const Server = struct {
                 else => return,
             }
             const fd: i32 = @intCast(r);
+            // Full: reclaim the oldest slot still waiting for its request
+            // head (an idle or slow client) before refusing a new one.
+            if (self.mconns.items.len >= max_mconns) {
+                var oldest: ?usize = null;
+                for (self.mconns.items, 0..) |m, i| if (m.out.len == 0) {
+                    if (oldest == null or m.since_ms < self.mconns.items[oldest.?].since_ms) oldest = i;
+                };
+                if (oldest) |i| self.dropMConn(i);
+            }
             if (self.mconns.items.len >= max_mconns) {
                 const busy = "HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 _ = linux.sendto(fd, busy, busy.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
@@ -833,19 +976,18 @@ pub const Server = struct {
             var ar = std.heap.ArenaAllocator.init(self.gpa);
             defer ar.deinit();
             const a = ar.allocator();
-            const head_only = std.mem.startsWith(u8, m.in[0..m.in_len], "HEAD ");
             const resp: []const u8 = switch (req) {
                 .partial => return,
-                .reject => |why| metrics_mod.httpResponse(a, why, "") catch return self.dropMConn(i),
-                .metrics => blk: {
-                    var body: std.Io.Writer.Allocating = .init(a);
-                    const snap = self.metricsSnapshot(a, null, true) catch |e| {
-                        self.log("metrics scrape: {s}", .{@errorName(e)});
-                        break :blk metrics_mod.httpResponse(a, "500 Internal Server Error", "") catch return self.dropMConn(i);
-                    };
-                    protocol.metrics.writePrometheus(&body.writer, &snap, self.metrics.per_instance) catch return self.dropMConn(i);
-                    const full = metrics_mod.httpResponse(a, "200 OK", body.written()) catch return self.dropMConn(i);
-                    break :blk if (head_only) full[0 .. std.mem.indexOf(u8, full, "\r\n\r\n").? + 4] else full;
+                .reject => |why| metrics_mod.httpResponse(a, why, "", "") catch return self.dropMConn(i),
+                .metrics => |q| blk: {
+                    const authorized = if (self.opts.metrics_token) |t| (q.auth != null and metrics_mod.tokenMatches(t, q.auth.?)) else false;
+                    if (self.opts.metrics_token != null and !authorized)
+                        break :blk metrics_mod.httpResponse(a, "401 Unauthorized", "WWW-Authenticate: Bearer realm=\"pelican\"\r\n", "") catch return self.dropMConn(i);
+                    if (!self.scrapeAllowed())
+                        break :blk metrics_mod.httpResponse(a, "429 Too Many Requests", "Retry-After: 1\r\n", "") catch return self.dropMConn(i);
+                    const full = self.scrapeResponse(authorized) orelse
+                        break :blk metrics_mod.httpResponse(a, "500 Internal Server Error", "", "") catch return self.dropMConn(i);
+                    break :blk if (q.head) full[0 .. std.mem.indexOf(u8, full, "\r\n\r\n").? + 4] else full;
                 },
             };
             m.out = self.gpa.dupe(u8, resp) catch return self.dropMConn(i);
@@ -866,7 +1008,9 @@ pub const Server = struct {
     fn expireMConns(self: *Server, now: i64) void {
         var i: usize = 0;
         while (i < self.mconns.items.len) {
-            if (now - self.mconns.items[i].since_ms >= mconn_timeout_ms) self.dropMConn(i) else i += 1;
+            const m = self.mconns.items[i];
+            const limit = if (m.out.len == 0) mconn_head_ms else mconn_timeout_ms;
+            if (now - m.since_ms >= limit) self.dropMConn(i) else i += 1;
         }
     }
 
@@ -1319,7 +1463,7 @@ pub const Server = struct {
                 },
             },
             .metrics => {
-                const snap = self.metricsSnapshot(a, c, protocol.getBool(p, "rows") orelse true) catch |e|
+                const snap = self.metricsSnapshot(a, .{ .conn = c }, protocol.getBool(p, "rows") orelse true) catch |e|
                     return self.sendError(c, req.id, protocol.code.internal, try std.fmt.allocPrint(a, "metrics: {s}", .{@errorName(e)}));
                 self.sendResult(c, req.id, try protocol.metrics.toJson(a, &snap));
             },

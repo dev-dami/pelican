@@ -204,16 +204,32 @@ fn runChecked(ctx: *Ctx, opts: Options) !void {
     defer if (metrics_fd >= 0) {
         _ = linux.close(metrics_fd);
     };
-    if (mods.cfg.metrics.listen.len > 0) if (config_listen.parse(mods.cfg.metrics.listen)) |addr| {
+    // A configured token that cannot be read safely turns the endpoint off
+    // (fail closed), never on without auth.
+    const mc = mods.cfg.metrics;
+    var metrics_token: ?[32]u8 = null;
+    var token_ok = true;
+    if (mc.listen.len > 0 and mc.token_file.len > 0) {
+        if (metrics.readToken(mc.token_file)) |h| metrics_token = h else |e| {
+            token_ok = false;
+            logLine(ctx.err, "metrics: metrics.token_file {s}: {s} (needs a regular file owned by the daemon user, mode 0600, one non-empty line); endpoint off", .{ mc.token_file, @errorName(e) });
+        }
+    }
+    if (mc.listen.len > 0 and token_ok) if (config_listen.parse(mc.listen)) |addr| {
         if (metrics.listenTcp(addr)) |fd| {
             metrics_fd = fd;
-            logLine(ctx.err, "metrics: serving Prometheus text on http://{s}/metrics{s}", .{ mods.cfg.metrics.listen, if (addr.loopback()) "" else " (NOT loopback: anyone who can reach it reads instance metrics; no auth)" });
-        } else |e| logLine(ctx.err, "metrics: cannot listen on {s} ({s}); endpoint off", .{ mods.cfg.metrics.listen, @errorName(e) });
+            const auth: []const u8 = if (metrics_token != null) " (bearer token required)" else if (addr.loopback()) " (no token: host totals only)" else " (NOT loopback, no token: anyone who can reach it reads host totals)";
+            logLine(ctx.err, "metrics: serving Prometheus text on http://{s}/metrics{s}", .{ mc.listen, auth });
+        } else |e| logLine(ctx.err, "metrics: cannot listen on {s} ({s}); endpoint off", .{ mc.listen, @errorName(e) });
     };
-    const restarts = metrics.bumpRestarts(paths.data_dir);
+    var starts_warn: ?[]const u8 = null;
+    const restarts = metrics.bumpRestarts(paths.data_dir, &starts_warn);
+    if (starts_warn) |w| logLine(ctx.err, "metrics: {s}", .{w});
     var srv = try server.Server.init(ctx.gpa, mods.backend(), .{
         .metrics_fd = metrics_fd,
-        .metrics_per_instance = mods.cfg.metrics.per_instance,
+        .metrics_per_instance = mc.per_instance,
+        .metrics_token = metrics_token,
+        .metrics_host_totals_for_owners = mc.host_totals_for_owners,
         .restarts = restarts,
         .listen_fd = bound.listen_fd,
         .signal_fd = sfd,

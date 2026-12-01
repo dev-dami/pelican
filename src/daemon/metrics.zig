@@ -101,6 +101,12 @@ pub const Collector = struct {
         /// caller may see the row.
         owners: []const ?u32,
         visible: []const bool,
+        /// false: no rows in the snapshot at all (counts only), e.g. the
+        /// unauthenticated scrape or `metrics` with rows=false.
+        with_rows: bool = true,
+        /// host_totals_for_owners = false and a non-admin caller: totals
+        /// over the visible rows only, host-wide numbers left out.
+        scoped: bool = false,
         /// Instances with a live turn now, and queued turns (name, age).
         live: []const []const u8,
         queued: []const Queued,
@@ -113,6 +119,39 @@ pub const Collector = struct {
     /// Build the snapshot. O(rows + live + queued + ring); allocations in
     /// `a` (the request arena) except the `seen` map.
     pub fn build(c: *Collector, a: std.mem.Allocator, in: Input) error{OutOfMemory}!pm.Snapshot {
+        var s = try c.buildAll(a, in);
+        if (in.scoped) scope(&s, in);
+        return s;
+    }
+
+    /// Keep only what the caller's own instances account for.
+    fn scope(s: *pm.Snapshot, in: Input) void {
+        var own_live: u32 = 0;
+        var own_queued: u32 = 0;
+        for (in.live) |n| own_live += @intFromBool(visibleName(in, n));
+        for (in.queued) |q| own_queued += @intFromBool(visibleName(in, q.name));
+        const keep_uptime = s.host.uptime_ms;
+        const keep_restarts = s.host.restarts;
+        const keep_limit = s.host.turn_limit;
+        s.host = .{ .uptime_ms = keep_uptime, .restarts = keep_restarts, .turn_limit = keep_limit, .live_turns = own_live, .queued_turns = own_queued };
+        var n: u32 = 0;
+        for (in.visible) |v| n += @intFromBool(v);
+        s.host.instances = n;
+        const tok = s.counters.tokens;
+        const req = s.counters.requests;
+        s.counters = .{};
+        s.counters.tokens = tok;
+        s.counters.requests = req;
+        s.hidden = 0;
+        s.scoped = true;
+    }
+
+    fn visibleName(in: Input, name: []const u8) bool {
+        for (in.rows, 0..) |r, i| if (std.mem.eql(u8, r.name, name)) return in.visible[i];
+        return false;
+    }
+
+    fn buildAll(c: *Collector, a: std.mem.Allocator, in: Input) error{OutOfMemory}!pm.Snapshot {
         var s: pm.Snapshot = .{ .now_ms = in.now_wall_ms, .per_instance = c.per_instance };
         s.host = in.host;
         s.host.budget = in.status.budget;
@@ -144,15 +183,26 @@ pub const Collector = struct {
         c.gen +%= 1;
         var live_tokens: [pm.n_kinds]u64 = @splat(0);
         var live_requests: [pm.n_kinds]u64 = @splat(0);
+        var own_tokens: [pm.n_kinds]u64 = @splat(0);
+        var own_requests: [pm.n_kinds]u64 = @splat(0);
+        var states: [pm.n_states]u64 = @splat(0);
+        var today: u64 = 0;
         var nvis: usize = 0;
         for (in.visible) |v| nvis += @intFromBool(v);
-        const rows = try a.alloc(pm.Row, nvis);
+        const rows = try a.alloc(pm.Row, if (in.with_rows) nvis else 0);
         var n: usize = 0;
         for (in.rows, 0..) |r, i| {
             const k = pm.Kind.of(r.agent);
             const tokens = r.agent_input_tokens +| r.agent_output_tokens;
             live_tokens[@intFromEnum(k)] +|= tokens;
             live_requests[@intFromEnum(k)] +|= r.agent_requests;
+            const counted = !in.scoped or in.visible[i];
+            if (counted) {
+                states[@intFromEnum(stateOf(r, busy.get(r.name)))] += 1;
+                today +|= r.agent_day_tokens;
+                own_tokens[@intFromEnum(k)] +|= tokens;
+                own_requests[@intFromEnum(k)] +|= r.agent_requests;
+            }
             var last_turn: i64 = r.last_active_ms;
             if (c.seen.getPtr(r.name)) |sn| {
                 // Same name, smaller totals: a new instance replaced it.
@@ -162,7 +212,7 @@ pub const Collector = struct {
             } else if (c.gpa.dupe(u8, r.name)) |key| {
                 c.seen.put(c.gpa, key, .{ .kind = k, .tokens = tokens, .requests = r.agent_requests, .last_turn_ms = 0, .gen = c.gen }) catch c.gpa.free(key);
             } else |_| {}
-            if (!in.visible[i]) continue;
+            if (!in.visible[i] or !in.with_rows) continue;
             rows[n] = .{
                 .name = r.name,
                 .owner = in.owners[i] orelse 0,
@@ -193,16 +243,20 @@ pub const Collector = struct {
             c.gpa.free(key);
         }
         for (0..pm.n_kinds) |k| {
-            s.counters.tokens[k] = c.retired_tokens[k] +| live_tokens[k];
-            s.counters.requests[k] = c.retired_requests[k] +| live_requests[k];
+            // Scoped: the caller's live instances only (retired totals are
+            // host-wide history).
+            s.counters.tokens[k] = if (in.scoped) own_tokens[k] else c.retired_tokens[k] +| live_tokens[k];
+            s.counters.requests[k] = if (in.scoped) own_requests[k] else c.retired_requests[k] +| live_requests[k];
         }
+        s.states = states;
+        s.tokens_today = today;
         const tok = s.counters.tokens;
         const req = s.counters.requests;
         s.counters = c.counters;
         s.counters.tokens = tok;
         s.counters.requests = req;
         s.rows = rows[0..n];
-        s.hidden = @intCast(in.rows.len - n);
+        s.hidden = @intCast(in.rows.len - nvis);
         return s;
     }
 
@@ -289,22 +343,152 @@ pub fn readHost() pm.Host {
 
 // ---- restart counter ----
 
+/// The largest daemon.starts accepted (a longer number is a bad file).
+const max_starts_digits = 20;
+
 /// Count this start in `<data_dir>/daemon.starts`; returns restarts (starts
-/// minus the first). Best effort: 0 if the file cannot be kept.
-pub fn bumpRestarts(data_dir: []const u8) u64 {
+/// minus the first). Never blocks startup: the file is opened O_NOFOLLOW |
+/// O_NONBLOCK, must be a regular file owned by the daemon user with mode
+/// 0600 holding one decimal number; anything else is reset to 1 and
+/// `warn` says why. The new count goes to a temp file, fsync, rename.
+/// Saturates at maxInt(u64). 0 if the file cannot be kept at all.
+pub fn bumpRestarts(data_dir: []const u8, warn: *?[]const u8) u64 {
+    warn.* = null;
     var pb: [4096]u8 = undefined;
     const path = std.fmt.bufPrintZ(&pb, "{s}/daemon.starts", .{data_dir}) catch return 0;
-    var b: [32]u8 = undefined;
-    var starts: u64 = 0;
-    if (readSmall(path, &b)) |t| starts = std.fmt.parseInt(u64, std.mem.trim(u8, t, " \n"), 10) catch 0;
-    starts += 1;
-    const r = linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o600);
-    if (linux.errno(r) != .SUCCESS) return starts - 1;
+    var prev: u64 = 0;
+    switch (readStarts(path)) {
+        .missing => {},
+        .ok => |n| prev = n,
+        .bad => |why| warn.* = why,
+    }
+    const starts = prev +| 1;
+    var tb: [4096]u8 = undefined;
+    const tmp = std.fmt.bufPrintZ(&tb, "{s}/.daemon.starts.tmp", .{data_dir}) catch return starts - 1;
+    if (!writeAtomic(tmp, path, starts)) {
+        if (warn.* == null) warn.* = "cannot write daemon.starts; the restart counter is not kept";
+    }
+    return starts - 1;
+}
+
+const Starts = union(enum) { missing, ok: u64, bad: []const u8 };
+
+fn readStarts(path: [*:0]const u8) Starts {
+    const r = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .NOENT => return .missing,
+        .LOOP => return .{ .bad = "daemon.starts is a symlink; reset to 1" },
+        else => return .{ .bad = "daemon.starts is unreadable; reset to 1" },
+    }
     const fd: i32 = @intCast(r);
     defer _ = linux.close(fd);
-    const s = std.fmt.bufPrint(&b, "{d}\n", .{starts}) catch return starts - 1;
-    _ = linux.write(fd, s.ptr, s.len);
-    return starts - 1;
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true }, &st)) != .SUCCESS)
+        return .{ .bad = "daemon.starts: cannot stat; reset to 1" };
+    if (!linux.S.ISREG(st.mode)) return .{ .bad = "daemon.starts is not a regular file; reset to 1" };
+    if (st.uid != linux.geteuid()) return .{ .bad = "daemon.starts is not owned by the daemon user; reset to 1" };
+    if (st.mode & 0o777 != 0o600) return .{ .bad = "daemon.starts mode is not 0600; reset to 1" };
+    if (st.size > max_starts_digits + 2) return .{ .bad = "daemon.starts is too large; reset to 1" };
+    var b: [max_starts_digits + 2]u8 = undefined;
+    var n: usize = 0;
+    while (n < b.len) {
+        const k = linux.read(fd, b[n..].ptr, b.len - n);
+        switch (linux.errno(k)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return .{ .bad = "daemon.starts: read failed; reset to 1" },
+        }
+        if (k == 0) break;
+        n += k;
+    }
+    const t = std.mem.trimEnd(u8, b[0..n], "\n");
+    if (t.len == 0 or t.len > max_starts_digits) return .{ .bad = "daemon.starts does not hold a number; reset to 1" };
+    for (t) |ch| if (!std.ascii.isDigit(ch)) return .{ .bad = "daemon.starts does not hold a number; reset to 1" };
+    // 20 digits may still overflow u64: saturate.
+    return .{ .ok = std.fmt.parseInt(u64, t, 10) catch std.math.maxInt(u64) };
+}
+
+fn writeAtomic(tmp: [*:0]const u8, path: [*:0]const u8, v: u64) bool {
+    _ = linux.unlink(tmp);
+    const r = linux.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0o600);
+    if (linux.errno(r) != .SUCCESS) return false;
+    const fd: i32 = @intCast(r);
+    var ok = false;
+    defer {
+        _ = linux.close(fd);
+        if (!ok) _ = linux.unlink(tmp);
+    }
+    // umask may have narrowed it; 0600 exactly.
+    _ = linux.fchmod(fd, 0o600);
+    var b: [32]u8 = undefined;
+    const text = std.fmt.bufPrint(&b, "{d}\n", .{v}) catch return false;
+    var off: usize = 0;
+    while (off < text.len) {
+        const k = linux.write(fd, text[off..].ptr, text.len - off);
+        switch (linux.errno(k)) {
+            .SUCCESS => off += k,
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return false;
+    if (linux.errno(linux.rename(tmp, path)) != .SUCCESS) return false;
+    ok = true;
+    return true;
+}
+
+// ---- scrape token ----
+
+/// Read `[metrics] token_file` like a credential: O_NOFOLLOW, a regular
+/// file owned by the daemon user, no group/other access, at most 4 KiB, one
+/// non-empty line. Returns its SHA-256: the daemon keeps only the hash and
+/// compares hashes in constant time.
+pub fn readToken(path: []const u8) error{ TokenUnreadable, TokenUnsafe, TokenEmpty }![32]u8 {
+    var pb: [4097]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return error.TokenUnreadable;
+    const r = linux.open(z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .LOOP => return error.TokenUnsafe,
+        else => return error.TokenUnreadable,
+    }
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true }, &st)) != .SUCCESS)
+        return error.TokenUnreadable;
+    if (!linux.S.ISREG(st.mode) or st.uid != linux.geteuid() or st.mode & 0o077 != 0) return error.TokenUnsafe;
+    var b: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &b);
+    if (st.size > b.len) return error.TokenUnsafe;
+    var n: usize = 0;
+    while (n < b.len) {
+        const k = linux.read(fd, b[n..].ptr, b.len - n);
+        switch (linux.errno(k)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.TokenUnreadable,
+        }
+        if (k == 0) break;
+        n += k;
+    }
+    const t = std.mem.trim(u8, b[0..n], " \t\r\n");
+    if (t.len == 0) return error.TokenEmpty;
+    for (t) |ch| if (ch < 0x21 or ch > 0x7e) return error.TokenEmpty;
+    return tokenHash(t);
+}
+
+pub fn tokenHash(t: []const u8) [32]u8 {
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(t, &h, .{});
+    return h;
+}
+
+/// Constant time in the token (both sides hashed to 32 bytes first, so
+/// neither content nor length leaks through timing).
+pub fn tokenMatches(want: [32]u8, got: []const u8) bool {
+    return std.crypto.timing_safe.eql([32]u8, want, tokenHash(got));
 }
 
 // ---- the [metrics] listen endpoint ----
@@ -344,31 +528,60 @@ pub const max_request = 4096;
 pub const HttpReq = union(enum) {
     /// Need more bytes.
     partial,
-    /// GET /metrics (or /): serve the exposition.
-    metrics,
+    /// GET or HEAD /metrics (or /): serve the exposition. `auth` is the
+    /// Bearer credential, if any.
+    metrics: struct { head: bool, auth: ?[]const u8 },
     /// Answer with this status line and close.
     reject: []const u8,
 };
 
-/// Parse what arrived so far of an HTTP/1.x request head.
+const bad: HttpReq = .{ .reject = "400 Bad Request" };
+
+/// Parse what arrived so far of an HTTP/1.x request head. Strict: lines
+/// end in CRLF, the request line is exactly `METHOD SP PATH SP
+/// HTTP/1.0|HTTP/1.1` (upper-case method, origin-form path of visible
+/// ASCII), every header line is `name: value` with a token name.
 pub fn parseHttp(buf: []const u8) HttpReq {
-    const end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse std.mem.indexOf(u8, buf, "\n\n") orelse
+    const end = std.mem.indexOf(u8, buf, "\r\n\r\n") orelse
         return if (buf.len >= max_request) .{ .reject = "431 Request Header Fields Too Large" } else .partial;
-    const line_end = std.mem.indexOfAny(u8, buf[0..end], "\r\n") orelse end;
-    var it = std.mem.tokenizeScalar(u8, buf[0..line_end], ' ');
-    const method = it.next() orelse return .{ .reject = "400 Bad Request" };
-    const target = it.next() orelse return .{ .reject = "400 Bad Request" };
-    const ver = it.next() orelse return .{ .reject = "400 Bad Request" };
-    if (!std.mem.startsWith(u8, ver, "HTTP/1.")) return .{ .reject = "400 Bad Request" };
-    if (!std.mem.eql(u8, method, "GET") and !std.mem.eql(u8, method, "HEAD")) return .{ .reject = "405 Method Not Allowed" };
+    var lines = std.mem.splitSequence(u8, buf[0 .. end + 2], "\r\n");
+    const line = lines.next() orelse return bad;
+    const sp1 = std.mem.indexOfScalar(u8, line, ' ') orelse return bad;
+    const method = line[0..sp1];
+    const rest = line[sp1 + 1 ..];
+    const sp2 = std.mem.indexOfScalar(u8, rest, ' ') orelse return bad;
+    const target = rest[0..sp2];
+    const ver = rest[sp2 + 1 ..];
+    if (method.len == 0 or method.len > 16) return bad;
+    for (method) |ch| if (ch < 'A' or ch > 'Z') return bad;
+    if (target.len == 0 or target[0] != '/') return bad;
+    for (target) |ch| if (ch < 0x21 or ch > 0x7e) return bad;
+    if (!std.mem.eql(u8, ver, "HTTP/1.0") and !std.mem.eql(u8, ver, "HTTP/1.1")) return bad;
+    var auth: ?[]const u8 = null;
+    while (lines.next()) |h| {
+        if (h.len == 0) continue; // the split leaves "" after the last CRLF
+        const colon = std.mem.indexOfScalar(u8, h, ':') orelse return bad;
+        const name = h[0..colon];
+        if (name.len == 0) return bad;
+        for (name) |ch| if (ch <= 0x20 or ch > 0x7e or ch == ':') return bad;
+        for (h[colon + 1 ..]) |ch| if ((ch < 0x20 and ch != '\t') or ch == 0x7f) return bad;
+        if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+            if (auth != null) return bad; // two credentials: refuse
+            const v = std.mem.trim(u8, h[colon + 1 ..], " \t");
+            auth = if (v.len > 7 and std.ascii.eqlIgnoreCase(v[0..7], "bearer ")) std.mem.trim(u8, v[7..], " \t") else "";
+        }
+    }
+    const is_head = std.mem.eql(u8, method, "HEAD");
+    if (!std.mem.eql(u8, method, "GET") and !is_head) return .{ .reject = "405 Method Not Allowed" };
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
-    if (std.mem.eql(u8, path, "/metrics") or std.mem.eql(u8, path, "/")) return .metrics;
+    if (std.mem.eql(u8, path, "/metrics") or std.mem.eql(u8, path, "/")) return .{ .metrics = .{ .head = is_head, .auth = auth } };
     return .{ .reject = "404 Not Found" };
 }
 
-/// A complete HTTP/1.0 response (Connection: close).
-pub fn httpResponse(a: std.mem.Allocator, status: []const u8, body: []const u8) ![]u8 {
-    return std.fmt.allocPrint(a, "HTTP/1.0 {s}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, body.len, body });
+/// A complete HTTP/1.0 response (Connection: close). `extra` is more
+/// header lines, each ending in CRLF.
+pub fn httpResponse(a: std.mem.Allocator, status: []const u8, extra: []const u8, body: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "HTTP/1.0 {s}\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {d}\r\n{s}Connection: close\r\n\r\n{s}", .{ status, body.len, extra, body });
 }
 
 // ---- tests ----
@@ -387,18 +600,129 @@ test "host readers parse /proc formats" {
 }
 
 test "http request parsing" {
-    try std.testing.expect(parseHttp("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n") == .metrics);
+    const m = parseHttp("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
+    try std.testing.expect(m == .metrics and !m.metrics.head and m.metrics.auth == null);
     try std.testing.expect(parseHttp("GET /metrics?x=1 HTTP/1.0\r\n\r\n") == .metrics);
+    try std.testing.expect(parseHttp("HEAD / HTTP/1.0\r\n\r\n").metrics.head);
     try std.testing.expect(parseHttp("GET /metrics HTTP/1.1\r\nHost: x\r\n") == .partial);
+    try std.testing.expectEqualStrings("s3cret", parseHttp("GET /metrics HTTP/1.1\r\nAuthorization: Bearer s3cret\r\n\r\n").metrics.auth.?);
+    try std.testing.expectEqualStrings("s3cret", parseHttp("GET /metrics HTTP/1.1\r\nauthorization:   bearer  s3cret \r\n\r\n").metrics.auth.?);
+    try std.testing.expectEqualStrings("", parseHttp("GET /metrics HTTP/1.1\r\nAuthorization: Basic eDp5\r\n\r\n").metrics.auth.?);
     try std.testing.expectEqualStrings("404 Not Found", parseHttp("GET /nope HTTP/1.1\r\n\r\n").reject);
     try std.testing.expectEqualStrings("405 Method Not Allowed", parseHttp("POST /metrics HTTP/1.1\r\n\r\n").reject);
-    try std.testing.expectEqualStrings("400 Bad Request", parseHttp("garbage\r\n\r\n").reject);
+    // Strict request line and headers.
+    for ([_][]const u8{
+        "garbage\r\n\r\n",
+        "GET  /metrics HTTP/1.1\r\n\r\n",
+        "GET /metrics  HTTP/1.1\r\n\r\n",
+        "GET /metrics HTTP/1.1 \r\n\r\n",
+        "GET /metrics HTTP/1.2\r\n\r\n",
+        "GET /metrics HTTP/2\r\n\r\n",
+        "get /metrics HTTP/1.1\r\n\r\n",
+        "GET metrics HTTP/1.1\r\n\r\n",
+        "GET /met\x01rics HTTP/1.1\r\n\r\n",
+        "GET\t/metrics HTTP/1.1\r\n\r\n",
+        "GET /metrics HTTP/1.1\r\nno colon\r\n\r\n",
+        "GET /metrics HTTP/1.1\r\nBad Name: x\r\n\r\n",
+        "GET /metrics HTTP/1.1\r\n: x\r\n\r\n",
+        "GET /metrics HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n",
+    }) |b| try std.testing.expectEqualStrings("400 Bad Request", parseHttp(b).reject);
+    // Bare LF line ends are not CRLF: never complete, refused at the cap.
+    try std.testing.expect(parseHttp("GET /metrics HTTP/1.1\n\n") == .partial);
     const big = [_]u8{'a'} ** max_request;
     try std.testing.expectEqualStrings("431 Request Header Fields Too Large", parseHttp(&big).reject);
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
-    const r = try httpResponse(ar.allocator(), "200 OK", "x 1\n");
+    const r = try httpResponse(ar.allocator(), "200 OK", "", "x 1\n");
     try std.testing.expect(std.mem.endsWith(u8, r, "Content-Length: 4\r\nConnection: close\r\n\r\nx 1\n"));
+    const r2 = try httpResponse(ar.allocator(), "401 Unauthorized", "WWW-Authenticate: Bearer\r\n", "");
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n") != null);
+}
+
+test "scrape token: file checks, hash compare" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try std.fmt.allocPrint(a, "/tmp/pelican-c4tok-{d}", .{linux.getpid()});
+    const dz = try a.dupeZ(u8, dir);
+    _ = linux.mkdir(dz, 0o700);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+    const p = try std.fmt.allocPrintSentinel(a, "{s}/tok", .{dir}, 0);
+    try writeFile(p, "  s3cret-token\n", 0o600);
+    const h = try readToken(p);
+    try std.testing.expect(tokenMatches(h, "s3cret-token"));
+    try std.testing.expect(!tokenMatches(h, "s3cret-toke"));
+    try std.testing.expect(!tokenMatches(h, ""));
+    _ = linux.chmod(p, 0o640);
+    try std.testing.expectError(error.TokenUnsafe, readToken(p));
+    _ = linux.chmod(p, 0o600);
+    const l = try std.fmt.allocPrintSentinel(a, "{s}/link", .{dir}, 0);
+    _ = linux.symlink(p, l);
+    try std.testing.expectError(error.TokenUnsafe, readToken(l));
+    try writeFile(p, "\n \n", 0o600);
+    try std.testing.expectError(error.TokenEmpty, readToken(p));
+    try std.testing.expectError(error.TokenUnreadable, readToken("/nonexistent/pelican-tok"));
+}
+
+fn writeFile(p: [*:0]const u8, text: []const u8, mode: u32) !void {
+    _ = linux.unlink(p);
+    const r = linux.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, mode);
+    if (linux.errno(r) != .SUCCESS) return error.OpenFailed;
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    _ = linux.fchmod(fd, mode);
+    _ = linux.write(fd, text.ptr, text.len);
+}
+
+test "daemon.starts: counts, saturates, resets bad files, atomic" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try std.fmt.allocPrint(a, "/tmp/pelican-c4starts-{d}", .{linux.getpid()});
+    _ = linux.mkdir(try a.dupeZ(u8, dir), 0o700);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, dir) catch {};
+    const p = try std.fmt.allocPrintSentinel(a, "{s}/daemon.starts", .{dir}, 0);
+    var warn: ?[]const u8 = null;
+    try std.testing.expectEqual(@as(u64, 0), bumpRestarts(dir, &warn));
+    try std.testing.expect(warn == null);
+    try std.testing.expectEqual(@as(u64, 1), bumpRestarts(dir, &warn));
+    try std.testing.expectEqual(@as(u64, 2), bumpRestarts(dir, &warn));
+    try std.testing.expect(warn == null);
+    var st: linux.Statx = undefined;
+    _ = linux.statx(linux.AT.FDCWD, p, 0, .{ .MODE = true }, &st);
+    try std.testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
+    // No temp file left behind.
+    const tmp = try std.fmt.allocPrintSentinel(a, "{s}/.daemon.starts.tmp", .{dir}, 0);
+    try std.testing.expect(linux.errno(linux.access(tmp, 0)) == .NOENT);
+    // Saturation: maxInt and a 20-digit overflow both stay at maxInt.
+    try writeFile(p, "18446744073709551615\n", 0o600);
+    try std.testing.expectEqual(std.math.maxInt(u64) - 1, bumpRestarts(dir, &warn));
+    try writeFile(p, "99999999999999999999\n", 0o600);
+    try std.testing.expectEqual(std.math.maxInt(u64) - 1, bumpRestarts(dir, &warn));
+    try std.testing.expect(warn == null);
+    // Bad files: reset to 1 with a warning, never an error.
+    try writeFile(p, "12\n", 0o644);
+    try std.testing.expectEqual(@as(u64, 0), bumpRestarts(dir, &warn));
+    try std.testing.expect(std.mem.indexOf(u8, warn.?, "0600") != null);
+    try writeFile(p, "1_000\n", 0o600);
+    try std.testing.expectEqual(@as(u64, 0), bumpRestarts(dir, &warn));
+    try std.testing.expect(warn != null);
+    _ = linux.unlink(p);
+    const fifo = linux.mknodat(linux.AT.FDCWD, p, linux.S.IFIFO | 0o600, 0);
+    try std.testing.expect(linux.errno(fifo) == .SUCCESS);
+    // A FIFO with no writer: O_NONBLOCK means no hang; replaced by a file.
+    try std.testing.expectEqual(@as(u64, 0), bumpRestarts(dir, &warn));
+    try std.testing.expect(std.mem.indexOf(u8, warn.?, "regular") != null);
+    try std.testing.expectEqual(@as(u64, 1), bumpRestarts(dir, &warn));
+    _ = linux.unlink(p);
+    const target = try std.fmt.allocPrintSentinel(a, "{s}/elsewhere", .{dir}, 0);
+    try writeFile(target, "5\n", 0o600);
+    _ = linux.symlink(target, p);
+    try std.testing.expectEqual(@as(u64, 0), bumpRestarts(dir, &warn));
+    try std.testing.expect(std.mem.indexOf(u8, warn.?, "symlink") != null);
+    // The symlink target was not written through.
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("5\n", readSmall(target, &b).?);
 }
 
 test "tcp listener binds loopback and refuses a taken port" {

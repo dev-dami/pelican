@@ -255,19 +255,26 @@ pub fn render(w: *std.Io.Writer, a: std.mem.Allocator, f: Frame) !void {
     try emit(w, l.text(), f.width, f.ansi);
     lines += 1;
 
-    l.init();
-    try l.w.print("Mem: pool {s}/{s} headroom {s}; host avail {s}/{s}  Swap: {s}/{s}", .{
-        fmtSize(&b1, h.used),          fmtSize(&b2, h.budget),         fmtSize(&b3, h.budget -| h.used),
-        fmtSize(&b4, h.mem_available), fmtSize(&b5, h.mem_total),      fmtSize(&b6, h.swap_used),
-        fmtSize(&b7, h.swap_total),
-    });
-    try emit(w, l.text(), f.width, f.ansi);
-    lines += 1;
+    if (s.scoped) {
+        l.init();
+        try l.w.writeAll("Host totals hidden (metrics.host_totals_for_owners = false): counts cover your instances only");
+        try emit(w, l.text(), f.width, f.ansi);
+        lines += 1;
+    } else {
+        l.init();
+        try l.w.print("Mem: pool {s}/{s} headroom {s}; host avail {s}/{s}  Swap: {s}/{s}", .{
+            fmtSize(&b1, h.used),          fmtSize(&b2, h.budget),    fmtSize(&b3, h.budget -| h.used),
+            fmtSize(&b4, h.mem_available), fmtSize(&b5, h.mem_total), fmtSize(&b6, h.swap_used),
+            fmtSize(&b7, h.swap_total),
+        });
+        try emit(w, l.text(), f.width, f.ansi);
+        lines += 1;
 
-    l.init();
-    try l.w.print("PSI some avg10: cpu {s} mem {s} io {s}  Storage: {s}/{s}", .{ fmtPct(&b1, h.psi_cpu), fmtPct(&b2, h.psi_mem), fmtPct(&b3, h.psi_io), fmtSize(&b4, h.storage_used), fmtSize(&b5, h.storage_limit) });
-    try emit(w, l.text(), f.width, f.ansi);
-    lines += 1;
+        l.init();
+        try l.w.print("PSI some avg10: cpu {s} mem {s} io {s}  Storage: {s}/{s}", .{ fmtPct(&b1, h.psi_cpu), fmtPct(&b2, h.psi_mem), fmtPct(&b3, h.psi_io), fmtSize(&b4, h.storage_used), fmtSize(&b5, h.storage_limit) });
+        try emit(w, l.text(), f.width, f.ansi);
+        lines += 1;
+    }
 
     l.init();
     try l.w.print("Turns: live {d}/{d}, queued {d} (wait p50 {s} p95 {s})", .{ h.live_turns, h.turn_limit, h.queued_turns, fmtMs(&b1, h.wait_p50_ms), fmtMs(&b2, h.wait_p95_ms) });
@@ -282,8 +289,11 @@ pub fn render(w: *std.Io.Writer, a: std.mem.Allocator, f: Frame) !void {
     l.init();
     var req_now: u64 = 0;
     for (s.counters.requests) |x| req_now += x;
-    var today: u64 = 0;
-    for (s.rows) |r| today += r.tokens_today;
+    const today: u64 = s.tokens_today orelse blk: {
+        var t: u64 = 0;
+        for (s.rows) |r| t +|= r.tokens_today;
+        break :blk t;
+    };
     try l.w.writeAll("Gateway: ");
     if (f.prev) |p| {
         var req_then: u64 = 0;

@@ -308,6 +308,12 @@ test "validation rules" {
     try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = []\n", 4, "must name a program");
     try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = [\"a\"]\nmemory_max = \"7GiB\"\n", 5, "between instance.memory_min");
     try f.bad("[actions.x]\non = \"e\"\ninstance = \"i\"\ncommand = [\"a\"]\ncpu_weight = 20000\n", 5, "1..10000");
+    // c4-top r1: per-instance series over HTTP need a token.
+    try f.bad("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\n", 3, "set metrics.token_file");
+    try f.bad("[metrics]\ntoken_file = \"rel/tok\"\n", 2, "absolute path");
+    try f.bad("[metrics]\nlisten = \"127.0.0.1:9_464\"\n", 2, "numeric host:port");
+    _ = try f.ok("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\ntoken_file = \"/etc/pelican/metrics.token\"\n");
+    _ = try f.ok("[metrics]\nper_instance = true\nhost_totals_for_owners = false\n");
     // Disabled hibernation may have a zero timeout.
     _ = try f.ok("[hibernation]\nenabled = false\nidle_timeout = \"0ms\"\n");
 }

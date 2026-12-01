@@ -127,6 +127,16 @@ pub const Snapshot = struct {
     /// `[metrics] per_instance`: the text exposition adds instance/owner
     /// labelled series.
     per_instance: bool = false,
+    /// Instances by state over every instance the totals cover (host-wide,
+    /// or the caller's own when `scoped`), so the text exposition needs no
+    /// rows. null (an older daemon): counted from `rows`.
+    states: ?[n_states]u64 = null,
+    /// Gateway tokens today over the same instances; null: from `rows`.
+    tokens_today: ?u64 = null,
+    /// `[metrics] host_totals_for_owners = false` and a non-admin caller:
+    /// host-wide numbers are left out; counts cover the caller's own
+    /// instances only.
+    scoped: bool = false,
 };
 
 /// Column order of a compact row array.
@@ -191,6 +201,9 @@ pub fn toJson(a: std.mem.Allocator, s: *const Snapshot) error{OutOfMemory}!std.j
     try o.put(a, "rows", .{ .array = rows });
     try o.put(a, "hidden", uint(s.hidden));
     try o.put(a, "per_instance", .{ .bool = s.per_instance });
+    if (s.states) |st| try o.put(a, "states", try uintArray(a, &st));
+    if (s.tokens_today) |t| try o.put(a, "tokens_today", uint(t));
+    try o.put(a, "scoped", .{ .bool = s.scoped });
     return .{ .object = o };
 }
 
@@ -291,6 +304,13 @@ pub fn fromJson(a: std.mem.Allocator, v: std.json.Value) error{ OutOfMemory, Bad
     };
     s.hidden = @intCast(@min(getU(o.get("hidden")), std.math.maxInt(u32)));
     if (o.get("per_instance")) |x| s.per_instance = x == .bool and x.bool;
+    if (o.get("states")) |x| if (x == .array) {
+        var st: [n_states]u64 = @splat(0);
+        fillU(&st, x);
+        s.states = st;
+    };
+    if (o.get("tokens_today")) |x| s.tokens_today = getU(x);
+    if (o.get("scoped")) |x| s.scoped = x == .bool and x.bool;
     return s;
 }
 
@@ -323,8 +343,27 @@ fn single(w: *std.Io.Writer, name: []const u8, typ: []const u8, help: []const u8
 
 /// Render the snapshot as Prometheus text. Instance/owner labelled series
 /// only when `per_instance` (cardinality: one series per instance each).
+/// A `scoped` snapshot leaves out the host-wide families (turn counters,
+/// queue waits, memory, swap, PSI, storage).
 pub fn writePrometheus(w: *std.Io.Writer, s: *const Snapshot, per_instance: bool) !void {
     const h = s.host;
+    if (!s.scoped) try writeHostTurns(w, s);
+    try single(w, "pelican_turns_live", "gauge", "Agent turns running now.", h.live_turns);
+    try single(w, "pelican_turns_limit", "gauge", "K: agent turns allowed at once.", h.turn_limit);
+    try single(w, "pelican_turn_queue_depth", "gauge", "Agent turns waiting for a slot.", h.queued_turns);
+
+    const counts: [n_states]u64 = s.states orelse blk: {
+        var c: [n_states]u64 = @splat(0);
+        for (s.rows) |r| c[@intFromEnum(r.state)] += 1;
+        break :blk c;
+    };
+    try head(w, "pelican_instances", "gauge", "Instances by state.");
+    for (counts, 0..) |x, i| try w.print("pelican_instances{{state=\"{s}\"}} {d}\n", .{ @as(State, @enumFromInt(i)).name(), x });
+    if (!s.scoped) try writeHostResources(w, h);
+    try writeTail(w, s, per_instance);
+}
+
+fn writeHostTurns(w: *std.Io.Writer, s: *const Snapshot) !void {
     try head(w, "pelican_turns_total", "counter", "Agent turns finished, by agent kind and result.");
     for (s.counters.turns, 0..) |row, k| for (row, 0..) |x, r| {
         try w.print("pelican_turns_total{{kind=\"{s}\",result=\"{s}\"}} {d}\n", .{ @tagName(@as(Kind, @enumFromInt(k))), @tagName(@as(TurnResult, @enumFromInt(r))), x });
@@ -340,15 +379,9 @@ pub fn writePrometheus(w: *std.Io.Writer, s: *const Snapshot, per_instance: bool
     }
     try w.print("pelican_turn_queue_wait_seconds_sum {d}.{d:0>3}\n", .{ s.counters.wait_sum_ms / 1000, s.counters.wait_sum_ms % 1000 });
     try w.print("pelican_turn_queue_wait_seconds_count {d}\n", .{s.counters.wait_count});
-    try single(w, "pelican_turns_live", "gauge", "Agent turns running now.", h.live_turns);
-    try single(w, "pelican_turns_limit", "gauge", "K: agent turns allowed at once.", h.turn_limit);
-    try single(w, "pelican_turn_queue_depth", "gauge", "Agent turns waiting for a slot.", h.queued_turns);
+}
 
-    var counts: [n_states]u64 = @splat(0);
-    for (s.rows) |r| counts[@intFromEnum(r.state)] += 1;
-    try head(w, "pelican_instances", "gauge", "Instances by state.");
-    for (counts, 0..) |x, i| try w.print("pelican_instances{{state=\"{s}\"}} {d}\n", .{ @as(State, @enumFromInt(i)).name(), x });
-
+fn writeHostResources(w: *std.Io.Writer, h: Host) !void {
     try head(w, "pelican_memory_bytes", "gauge", "Memory: Pelican pool budget (host.memory) and use, host total and available.");
     try w.print("pelican_memory_bytes{{kind=\"budget\"}} {d}\n", .{h.budget});
     try w.print("pelican_memory_bytes{{kind=\"used\"}} {d}\n", .{h.used});
@@ -366,12 +399,19 @@ pub fn writePrometheus(w: *std.Io.Writer, s: *const Snapshot, per_instance: bool
     try head(w, "pelican_storage_bytes", "gauge", "Instance storage measured in total, and host.storage.");
     try w.print("pelican_storage_bytes{{kind=\"used\"}} {d}\n", .{h.storage_used});
     try w.print("pelican_storage_bytes{{kind=\"limit\"}} {d}\n", .{h.storage_limit});
+}
+
+fn writeTail(w: *std.Io.Writer, s: *const Snapshot, per_instance: bool) !void {
+    const h = s.host;
     try head(w, "pelican_gateway_tokens_total", "counter", "Tokens (input + output) counted at the credential gateway, by agent kind.");
     for (s.counters.tokens, 0..) |x, k| try w.print("pelican_gateway_tokens_total{{kind=\"{s}\"}} {d}\n", .{ @tagName(@as(Kind, @enumFromInt(k))), x });
     try head(w, "pelican_gateway_requests_total", "counter", "Requests forwarded by the credential gateway, by agent kind.");
     for (s.counters.requests, 0..) |x, k| try w.print("pelican_gateway_requests_total{{kind=\"{s}\"}} {d}\n", .{ @tagName(@as(Kind, @enumFromInt(k))), x });
-    var today: u64 = 0;
-    for (s.rows) |r| today += r.tokens_today;
+    const today: u64 = s.tokens_today orelse blk: {
+        var t: u64 = 0;
+        for (s.rows) |r| t +|= r.tokens_today;
+        break :blk t;
+    };
     try single(w, "pelican_gateway_tokens_today", "gauge", "Tokens counted at the gateway today (UTC), over live instances.", today);
     try single(w, "pelican_daemon_restarts_total", "counter", "Daemon starts on this data dir, minus the first.", h.restarts);
     try single(w, "pelican_daemon_uptime_seconds", "gauge", "Seconds since this daemon started.", h.uptime_ms / 1000);
@@ -518,4 +558,39 @@ test "percentile" {
     try std.testing.expectEqual(@as(u64, 5), percentile(&xs, 50));
     try std.testing.expectEqual(@as(u64, 9), percentile(&xs, 95));
     try std.testing.expectEqual(@as(u64, 0), percentile(&[_]u64{}, 50));
+}
+
+test "states, tokens_today and scoped: wire round trip and exposition" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = try sample(a);
+    // Host-wide counts with no rows at all (the unauthenticated scrape).
+    s.rows = &.{};
+    var st: [n_states]u64 = @splat(0);
+    st[@intFromEnum(State.hibernated)] = 498;
+    st[@intFromEnum(State.turn)] = 2;
+    s.states = st;
+    s.tokens_today = 1234;
+    const text = try std.json.Stringify.valueAlloc(a, try toJson(a, &s), .{});
+    const b = try fromJson(a, try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}));
+    try std.testing.expectEqual(@as(u64, 498), b.states.?[@intFromEnum(State.hibernated)]);
+    try std.testing.expectEqual(@as(?u64, 1234), b.tokens_today);
+    try std.testing.expect(!b.scoped);
+    var buf: [32 * 1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writePrometheus(&w, &b, true);
+    const out = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, out, "pelican_instances{state=\"hibernated\"} 498\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "pelican_gateway_tokens_today 1234\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "instance=") == null);
+    // Scoped: no host-wide families.
+    var sc = b;
+    sc.scoped = true;
+    var w2 = std.Io.Writer.fixed(&buf);
+    try writePrometheus(&w2, &sc, false);
+    const o2 = w2.buffered();
+    for ([_][]const u8{ "pelican_turns_total", "pelican_turn_queue_wait_seconds", "pelican_memory_bytes", "pelican_swap_bytes", "pelican_pressure_some_avg10", "pelican_storage_bytes" }) |fam|
+        try std.testing.expect(std.mem.indexOf(u8, o2, fam) == null);
+    try std.testing.expect(std.mem.indexOf(u8, o2, "pelican_instances{state=\"turn\"} 2\n") != null);
 }

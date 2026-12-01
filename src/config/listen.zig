@@ -22,6 +22,9 @@ pub fn parse(s: []const u8) ?Addr {
         const close = std.mem.indexOfScalar(u8, s, ']') orelse return null;
         if (close + 1 >= s.len or s[close + 1] != ':') return null;
         const port = parsePort(s[close + 2 ..]) orelse return null;
+        // Hex digits, ':' and (for a v4-mapped tail) '.': no zone id, no
+        // signs or underscores.
+        for (s[1..close]) |ch| if (!(std.ascii.isHex(ch) or ch == ':' or ch == '.')) return null;
         const ip6 = std.Io.net.Ip6Address.parse(s[1..close], port) catch return null;
         return .{ .v6 = true, .ip = ip6.bytes, .port = port };
     }
@@ -31,15 +34,21 @@ pub fn parse(s: []const u8) ?Addr {
     var it = std.mem.splitScalar(u8, s[0..colon], '.');
     var i: usize = 0;
     while (it.next()) |part| : (i += 1) {
-        if (i >= 4 or part.len == 0 or part.len > 3) return null;
+        if (i >= 4 or part.len == 0 or part.len > 3 or !allDigits(part)) return null;
         out.ip[i] = std.fmt.parseInt(u8, part, 10) catch return null;
     }
     if (i != 4) return null;
     return out;
 }
 
+/// parseInt alone takes "+1" and "1_0": only plain decimal digits here.
+fn allDigits(s: []const u8) bool {
+    for (s) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
 fn parsePort(s: []const u8) ?u16 {
-    if (s.len == 0 or s.len > 5) return null;
+    if (s.len == 0 or s.len > 5 or !allDigits(s)) return null;
     const p = std.fmt.parseInt(u16, s, 10) catch return null;
     return if (p == 0) null else p;
 }
@@ -53,6 +62,6 @@ test "metrics listen parse and loopback" {
     const b = parse("[::1]:9464").?;
     try std.testing.expect(b.v6 and b.loopback());
     try std.testing.expect(!parse("[::]:9464").?.loopback());
-    for ([_][]const u8{ "", "localhost:9464", "127.0.0.1", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:70000", "1.2.3:4", "1.2.3.4.5:6", "256.0.0.1:1", "[::1]9464", "[zz]:1" }) |bad|
+    for ([_][]const u8{ "", "localhost:9464", "127.0.0.1", "127.0.0.1:", "127.0.0.1:0", "127.0.0.1:70000", "1.2.3:4", "1.2.3.4.5:6", "256.0.0.1:1", "[::1]9464", "[zz]:1", "127.0.0.1:9_464", "127.0.0.1:+9464", "1_2.0.0.1:1", "+1.0.0.1:1", "127.0.0.1: 9464", "[::1%lo]:9464", "[::1]:94_64", "[::1]:+1" }) |bad|
         try std.testing.expect(parse(bad) == null);
 }

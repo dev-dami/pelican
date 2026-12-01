@@ -85,7 +85,13 @@ pub const LaunchExtra = struct {
 
 const CgInfo = struct { gen: u64 = 0, oom_kill: u64 = 0, oom_reported: u64 = 0 };
 
-const Activity = struct { cpu_usec: u64 = 0, io_bytes: u64 = 0, at_ms: i64 = 0 };
+/// Per running instance, from the tick's sampling. `mem` is memory.current
+/// (cgroup only; `has_mem`), so list/metrics rows reuse the tick's reads
+/// instead of reading every cgroup again (c4-top r1).
+const Activity = struct { cpu_usec: u64 = 0, io_bytes: u64 = 0, at_ms: i64 = 0, mem: u64 = 0, has_mem: bool = false };
+/// A tick sample younger than this stands in for a fresh cgroup read in
+/// list rows.
+const activity_fresh_ms: i64 = 2_500;
 
 /// CPU use over a tick window that counts as activity: 1% of one CPU.
 const active_cpu_permille = 10;
@@ -1573,9 +1579,16 @@ pub const Modules = struct {
         var cur: u64 = 0;
         var cpu_usec: u64 = 0;
         if (self.groupFor(name)) |g| {
-            cur = cgroup.memoryCurrent(self.io, g.*) catch 0;
-            var cb: [1024]u8 = undefined;
-            if (cgroup.fs.read(g.fd, "cpu.stat", &cb)) |cs| cpu_usec = keyedU64(cs, "usage_usec") orelse 0 else |_| {}
+            // The tick sampled it moments ago: no second read per row.
+            const act = self.activity.get(name);
+            if (act != null and act.?.has_mem and loop_mod.wallMs() - act.?.at_ms <= activity_fresh_ms) {
+                cur = act.?.mem;
+                cpu_usec = act.?.cpu_usec;
+            } else {
+                cur = cgroup.memoryCurrent(self.io, g.*) catch 0;
+                var cb: [1024]u8 = undefined;
+                if (cgroup.fs.read(g.fd, "cpu.stat", &cb)) |cs| cpu_usec = keyedU64(cs, "usage_usec") orelse 0 else |_| {}
+            }
         }
         var state: []const u8 = @tagName(meta.state);
         for (self.pending.items) |p| if (std.mem.eql(u8, p.name, name)) {
@@ -3635,7 +3648,7 @@ pub const Modules = struct {
                     self.activity.removeByPtr(gop.key_ptr);
                     continue;
                 };
-                gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now };
+                gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now, .mem = cur.mem orelse 0, .has_mem = cur.mem != null };
                 continue;
             }
             const prev = gop.value_ptr.*;
@@ -3644,21 +3657,21 @@ pub const Modules = struct {
             // already "1% busy", so a sleeping loop never looked idle. Such
             // windows are judged only once they span proc_window_ms.
             if (self.groupFor(name) == null and now - prev.at_ms < proc_window_ms) continue;
-            gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now };
+            gop.value_ptr.* = .{ .cpu_usec = cur.cpu_usec, .io_bytes = cur.io_bytes, .at_ms = now, .mem = cur.mem orelse 0, .has_mem = cur.mem != null };
             if (busy(prev, cur.cpu_usec, cur.io_bytes, now)) {
                 if (self.st.get(name)) |meta| meta.last_active_ms = now else |_| {}
             }
         }
     }
 
-    fn readActivity(self: *Modules, name: []const u8) ?struct { cpu_usec: u64, io_bytes: u64 } {
+    fn readActivity(self: *Modules, name: []const u8) ?struct { cpu_usec: u64, io_bytes: u64, mem: ?u64 = null } {
         if (self.groupFor(name)) |g| {
             var b: [4096]u8 = undefined;
             const cs = cgroup.fs.read(g.fd, "cpu.stat", &b) catch return null;
             const cpu = keyedU64(cs, "usage_usec") orelse return null;
             var io: u64 = 0;
             if (cgroup.fs.read(g.fd, "io.stat", &b)) |t| io = ioBytes(t) else |_| {}
-            return .{ .cpu_usec = cpu, .io_bytes = io };
+            return .{ .cpu_usec = cpu, .io_bytes = io, .mem = cgroup.memoryCurrent(self.io, g.*) catch null };
         }
         const p = self.procs.get(name) orelse return null;
         // Every task of its pid namespace, not only the init (a busy

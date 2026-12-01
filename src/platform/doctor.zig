@@ -508,7 +508,10 @@ fn metricsCheck(arena: std.mem.Allocator, checks: []const Check, m: ?config.Metr
     out[checks.len] = .{
         .name = "metrics",
         .status = .warn,
-        .detail = try std.fmt.allocPrint(arena, "metrics.listen = \"{s}\" is not loopback: the endpoint has no auth, so anyone who can reach it reads host and instance metrics{s}", .{ mc.listen, if (mc.per_instance) " (per_instance: names and owners too)" else "" }),
+        .detail = if (mc.token_file.len > 0)
+            try std.fmt.allocPrint(arena, "metrics.listen = \"{s}\" is not loopback: the bearer token (metrics.token_file) travels in clear over plain HTTP{s}", .{ mc.listen, if (mc.per_instance) "; with it a scraper reads every owner's instance names and usage" else "" })
+        else
+            try std.fmt.allocPrint(arena, "metrics.listen = \"{s}\" is not loopback and has no metrics.token_file: anyone who can reach it reads host-wide totals (instance counts, turns, queue waits, memory)", .{mc.listen}),
         .hint = "listen on 127.0.0.1 (or ::1) and scrape through an ssh tunnel or a local agent",
     };
     return out;
@@ -710,9 +713,11 @@ test "doctor warns when metrics.listen is not loopback" {
     try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, .{})).len);
     try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, .{ .listen = "127.0.0.1:9464" })).len);
     try testing.expectEqual(@as(usize, 0), (try metricsCheck(a.allocator(), &.{}, .{ .listen = "[::1]:9464" })).len);
-    const w = try metricsCheck(a.allocator(), &.{}, .{ .listen = "0.0.0.0:9464", .per_instance = true });
+    const w = try metricsCheck(a.allocator(), &.{}, .{ .listen = "0.0.0.0:9464" });
     try testing.expectEqual(Status.warn, w[0].status);
-    try testing.expect(std.mem.indexOf(u8, w[0].detail, "no auth") != null);
+    try testing.expect(std.mem.indexOf(u8, w[0].detail, "no metrics.token_file") != null);
+    const t = try metricsCheck(a.allocator(), &.{}, .{ .listen = "0.0.0.0:9464", .per_instance = true, .token_file = "/etc/pelican/metrics.token" });
+    try testing.expect(std.mem.indexOf(u8, t[0].detail, "in clear") != null);
 }
 
 test "doctor warns when security.network = host" {
