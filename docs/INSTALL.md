@@ -817,6 +817,10 @@ what runs.
 The daemon also starts on a full data dir (startup does not rewrite the
 journal MANIFEST): `status` and `list` answer, and a spawn fails with "no
 space left on device" until space is freed, then works without a restart.
+A brand-new data dir (no journal yet) on a full disk cannot start: the
+daemon exits with `store <dir>: NoSpaceLeft no space left on device: a new
+journal in <dir> needs about 64 KiB free on that filesystem (N KiB free)`.
+Free that much and start it again.
 
 ## Isolation rungs
 

@@ -29,6 +29,17 @@ pub fn fsyncFd(fd: fd_t) SyncError!void {
     }
 }
 
+/// Bytes an unprivileged writer may still allocate on the filesystem holding
+/// `dir` (fstatfs f_bavail * f_bsize); null on error.
+pub fn freeBytes(dir: Dir) ?u64 {
+    // x86_64/aarch64 struct statfs: f_type, f_bsize, f_blocks, f_bfree,
+    // f_bavail, ... (all 8 bytes), 120 bytes in total.
+    var buf: [16]u64 = undefined;
+    const rc = linux.syscall2(.fstatfs, @bitCast(@as(isize, dir.handle)), @intFromPtr(&buf));
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return buf[4] *| buf[1];
+}
+
 // ---------------------------------------------------------------- diag
 
 /// Human-readable detail for the last error (corruption offset, lock owner).

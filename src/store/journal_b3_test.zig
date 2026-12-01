@@ -857,3 +857,78 @@ test "b3: an out-of-space cut-back keeps the journal retryable; tick pays marker
     try testing.expectEqual(jn.Health.ok, j.healthState());
     try testing.expectEqual(j.next_seq - 1, j.durable_seq);
 }
+
+// ------------------------------------------------------------------ b3-store
+
+/// Append complete frames rec-<seq> for `seqs` to `path`, then `tail` bytes;
+/// returns the end of the last complete frame.
+fn writeFrames(path: []const u8, seqs: []const u64, tail: []const u8) !u64 {
+    var off = try fileLen(path);
+    for (seqs) |s| {
+        var pb: [32]u8 = undefined;
+        const p = try std.fmt.bufPrint(&pb, "rec-{d}", .{s});
+        var h: [jn.header_len]u8 = undefined;
+        jn.encodeHeader(&h, .event, s, p);
+        try writeFileAt(path, &h, off);
+        try writeFileAt(path, p, off + h.len);
+        off += h.len + p.len;
+    }
+    try writeFileAt(path, tail, off);
+    return off;
+}
+
+test "b3-store: an all-zero COMMIT slot never authorizes cutting complete frames (alpha.1 slot 0 lost)" {
+    // alpha.1 fresh COMMIT: slot 1 = counter 1 (gen 1, offset 0), slot 0 a
+    // hole. The first commit wrote counter 2 into slot 0; that block reads
+    // zero again (lost). The frames it covered were acknowledged. A torn
+    // tail after them (the next, unacknowledged flush) is still cut.
+    for ([_][]const u8{ "", "\x2a\x00\x00\x00\xde\xad" }) |tail| {
+        var td: TestDir = .{};
+        const dd = try td.make("b3zero");
+        defer td.remove();
+        try installFixture(dd, alpha1_fresh);
+        var pb: [128]u8 = undefined;
+        const seg = pathOf(&pb, dd, "journal/seg-0000000000000001.log");
+        const end = try writeFrames(seg, &.{ 1, 2 }, tail);
+        {
+            var j = try Journal.open(gpa, testing.io, dd, .{});
+            defer j.close();
+            var r: Recs = .{};
+            defer r.deinit();
+            try j.replay(0, &r);
+            try testing.expect(!r.bad);
+            try testing.expectEqualSlices(u64, &.{ 1, 2 }, r.seqs.items);
+            try testing.expectEqual(end, try fileLen(seg));
+            try testing.expectEqual(@as(u64, 3), try j.appendDurable(.event, "rec-3"));
+        }
+        // What was kept is sealed with real slots: no slot reads all-zero.
+        var cpb: [128]u8 = undefined;
+        var cb: [jn.marker_file_max]u8 = undefined;
+        const commit = try Dir.cwd().readFile(testing.io, pathOf(&cpb, dd, "journal/COMMIT"), &cb);
+        try testing.expect(!std.mem.allEqual(u8, commit[0..32], 0));
+        try testing.expect(jn.parseMarkerState(commit).certain);
+        var j = try Journal.open(gpa, testing.io, dd, .{});
+        defer j.close();
+        var r: Recs = .{};
+        defer r.deinit();
+        try j.replay(0, &r);
+        try testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, r.seqs.items);
+    }
+}
+
+test "b3-store: a brand-new journal on a full disk fails naming the data dir and the space it needs" {
+    var td: TestDir = .{};
+    const dd = try td.make("b3full");
+    defer td.remove();
+    var diag: fsutil.Diag = .{};
+    var inj: Inject = .{ .point = .marker_write, .left = 1 };
+    try testing.expectError(error.NoSpaceLeft, Journal.open(gpa, testing.io, dd, .{ .diag = &diag, .faults = inj.faults() }));
+    const msg = diag.message();
+    try testing.expect(std.mem.indexOf(u8, msg, "no space left on device") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, dd) != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "KiB free") != null);
+    // Space freed: the same dir starts normally.
+    var j = try Journal.open(gpa, testing.io, dd, .{});
+    defer j.close();
+    try testing.expectEqual(@as(u64, 1), try j.appendDurable(.event, "rec-1"));
+}
