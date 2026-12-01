@@ -497,6 +497,54 @@ test "live root: teardown without cgroup.kill kills a forking group and removes 
     done("teardown-without-cgroup-kill");
 }
 
+test "live root: jf2-root2 exec group: cgroup.kill takes a setsid child, the instance's own process lives, empty groups are swept" {
+    var base = try rootOrSkip();
+    defer base.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var t = try cg.setup(a, base, .{});
+    defer cleanupTree(&t);
+    var g = try t.createInstance(a, "exg");
+    defer g.close();
+    // The instance's main program, in the instance group itself.
+    var mb0: [64]u8 = undefined;
+    const main_mark = marker(&mb0, "exgmain");
+    var main = try Helper.start(io, g, main_mark, "while alive; do s 1; done");
+    defer main.stop(io);
+    var seq: u64 = 7;
+    const efd = try cg.createExecGroup(g, &seq);
+    defer cg.fs.close(efd);
+    try std.testing.expectEqual(@as(u64, 8), seq);
+    try std.testing.expect(cg.fs.exists(g.fd, "exec-7"));
+    var eg = try cg.openGroup(a, mount, try std.fmt.allocPrint(a, "{s}/exec-7", .{g.path}));
+    defer eg.close();
+    // An exec whose child leaves the session (setsid) and keeps writing.
+    var mb: [64]u8 = undefined;
+    const mark = marker(&mb, "exgsetsid");
+    var h = try Helper.start(io, eg, mark, "setsid bash -c 'while :; do echo x; sleep 0.05; done' \"$0\" >/dev/null & while alive; do s 1; done");
+    defer h.stop(io);
+    var tries: u32 = 0;
+    while (countMarker(mark) < 2 and tries < 200) : (tries += 1) cg.fs.sleepMs(10);
+    try std.testing.expect(countMarker(mark) >= 2);
+    try cg.killGroupFd(efd);
+    _ = try h.wait(io);
+    try expectNoSurvivor(mark);
+    // The instance's own program is untouched.
+    try std.testing.expect(countMarker(main_mark) >= 1);
+    // The next exec group sweeps the now-empty exec-7 away.
+    tries = 0;
+    while ((cg.isPopulated(eg) catch true) and tries < 200) : (tries += 1) cg.fs.sleepMs(10);
+    const efd2 = try cg.createExecGroup(g, &seq);
+    defer cg.fs.close(efd2);
+    try std.testing.expect(!cg.fs.exists(g.fd, "exec-7"));
+    try std.testing.expect(cg.fs.exists(g.fd, "exec-8"));
+    var pb: [16]linux.pid_t = undefined;
+    try std.testing.expect((try cg.procsTree(g, &pb)).len >= 1);
+    done("exec-group-setsid");
+}
+
 test "live root: freeze timeout thaws the group and returns Timeout" {
     var base = try rootOrSkip();
     defer base.deinit();

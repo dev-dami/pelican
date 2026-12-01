@@ -243,6 +243,9 @@ pub const ExecHandle = struct {
     /// count rose was OOM-killed (result reason "oom").
     oom_fd: i32 = -1,
     oom_base: u64 = 0,
+    /// The exec's own child cgroup (`<instance>/exec-<seq>`, dir fd; -1 =
+    /// none). A storage stop writes its cgroup.kill (jf2-root2).
+    cg_fd: i32 = -1,
 };
 
 pub const ReadResult = struct {

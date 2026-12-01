@@ -224,6 +224,9 @@ pub const Modules = struct {
     /// Instances re-adopted after a daemon restart: their cgroup and
     /// processes live on, but there is no launch handle (no exec).
     adopted: std.StringHashMapUnmanaged(?*egress.Proxy) = .empty,
+    /// Next `exec-<seq>` child cgroup (jf2-root2); starts at the wall clock
+    /// so a restarted daemon does not meet its predecessor's names.
+    exec_seq: u64 = 0,
     /// Re-adopted instances: the launch policy they were launched with (their
     /// `launch-policy` record; keys shared with `adopted`).
     adopt_h: std.StringHashMapUnmanaged(reload_mod.LaunchHashes) = .empty,
@@ -1094,7 +1097,7 @@ pub const Modules = struct {
         var cap: usize = 8192;
         while (true) : (cap *= 4) {
             const buf = try self.gpa.alloc(linux.pid_t, cap);
-            const got = cgroup.procs(g, buf) catch {
+            const got = cgroup.procsTree(g, buf) catch {
                 self.gpa.free(buf);
                 return error.NetnsUnverifiable;
             };
@@ -1225,7 +1228,7 @@ pub const Modules = struct {
         }
         const buf = try self.gpa.alloc(linux.pid_t, 8192);
         defer self.gpa.free(buf);
-        const pids = cgroup.procs(g, buf) catch return error.IdentityUnverifiable;
+        const pids = cgroup.procsTree(g, buf) catch return error.IdentityUnverifiable;
         const sbuf = try self.gpa.alloc(u8, 16384);
         defer self.gpa.free(sbuf);
         for (pids) |pid| {
@@ -2710,8 +2713,13 @@ pub const Modules = struct {
         // OOM baseline before the exec exists: a kill during its start
         // counts too.
         const oom_base = self.oomBase(name);
+        // Its own child cgroup: a storage stop kills this exec's whole tree,
+        // setsid or not, and nothing else (jf2-root2).
+        const cg_fd = self.execGroup(name) catch |e| return be.fromError(H, a, "cgroup", "create the exec's cgroup", e);
+        var cg_keep = false;
+        defer if (!cg_keep) fsx.closeFd(cg_fd);
         // Enter scratch lives in the request arena, not the instance's.
-        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null }) catch |e| {
+        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
             if (diag.len > 0) return be.fail(H, protocol.code.internal, std.fmt.allocPrint(a, "exec: {s} ({s})", .{ diag.message(), @errorName(e) }) catch "exec failed");
             return be.fromError(H, a, "isolation", "exec (enter)", e);
         };
@@ -2725,11 +2733,23 @@ pub const Modules = struct {
             .stdout_fd = if (child.stdout) |fd| dupFd(fd) else -1,
             .stderr_fd = if (child.stderr) |fd| dupFd(fd) else -1,
             .warning = describeReduced(a, child.reduced),
+            .cg_fd = cg_fd,
         };
+        cg_keep = true;
         self.oomWatch(name, &h, oom_base);
         isolation.release(child);
         meta.last_active_ms = loop_mod.wallMs();
         return .{ .ok = h };
+    }
+
+    /// A fresh `exec-<seq>` child of the instance cgroup (dir fd, caller
+    /// owns), or -1 when the instance has no cgroup (rootless without
+    /// delegation: the storage stop then falls back to the exec's session,
+    /// which a setsid() escapes; see ARCHITECTURE).
+    fn execGroup(self: *Modules, name: []const u8) !i32 {
+        const g = self.groupFor(name) orelse return -1;
+        if (self.exec_seq == 0) self.exec_seq = @intCast(@max(1, loop_mod.wallMs()));
+        return cgroup.createExecGroup(g.*, &self.exec_seq);
     }
 
     /// Let the server tell an OOM-killed exec (result reason "oom"): the
@@ -2779,15 +2799,19 @@ pub const Modules = struct {
 
     /// limits_only host exec (gated by `decide`; not a security boundary).
     fn hostExec(self: *Modules, a: std.mem.Allocator, name: []const u8, argv: []const []const u8) !be.ExecHandle {
-        const g = self.groupFor(name) orelse return error.NoCgroup;
+        if (self.groupFor(name) == null) return error.NoCgroup;
         const ws = try fsx.openWorkspace(self.data_fd, name, true);
         defer fsx.closeFd(ws);
-        return hostexec.spawn(a, .{
+        const cg_fd = try self.execGroup(name);
+        errdefer fsx.closeFd(cg_fd);
+        var h = try hostexec.spawn(a, .{
             .argv = argv,
             .cwd_fd = ws,
-            .cgroup_fd = g.fd,
+            .cgroup_fd = cg_fd,
             .creds = if (linux.geteuid() == 0) .{ .uid = self.settings.exec_uid, .gid = self.settings.exec_gid } else null,
         });
+        h.cg_fd = cg_fd;
+        return h;
     }
 
     fn read(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, offset: u64, max: usize) be.Outcome(be.ReadResult) {
