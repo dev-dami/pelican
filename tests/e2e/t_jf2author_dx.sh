@@ -233,6 +233,8 @@ mockset "/__set?secs=1"
 # --- 6/8. wording --------------------------------------------------------------
 out="$(P exec c1 -- ls 2>&1)"
 check "exec on an agent instance: explains per-turn and pelican write" has_all "$out" 'agent instance \(per-turn\)' 'pelican write c1' || diag "$out"
+# The result event can arrive before the CLI tree has exited (state finishing).
+for _ in $(seq 150); do P list --json 2>/dev/null | jq -e '.instances[] | select(.name=="c1") | .state=="idle"' >/dev/null && break; sleep 0.1; done
 out="$(P list 2>&1)"
 check "list: AGENT column, idle agents" has_all "$out" 'AGENT' 'c1 +idle +claude' 'x1 +idle +codex' || diag "$out"
 out="$(P status c1 2>&1)"

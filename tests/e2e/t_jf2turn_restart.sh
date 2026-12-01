@@ -185,7 +185,9 @@ check "the next turn after the orphan works" test $rc -eq 0 || diag "$out"
 check "d1 was never evicted by the restarts" test "$(state_of d1)" != "evicted"
 
 # --- jf2-chaos2: a daemon killed mid agent-spawn leaves no half-made instance ------
-# Needs a binary with test hooks (`zig build`, Debug, or -Dtest-hooks=true).
+# Needs a binary with test hooks (`zig build`, Debug, or -Dtest-hooks=true);
+# a release binary has the hook compiled out, so this block is skipped.
+if grep -qa PELICAN_TEST_CRASH_AT "$PELICAN"; then
 stop_daemon TERM
 export PELICAN_TEST_CRASH_AT=spawn
 check "daemon starts with the spawn crash hook" start_daemon || diag "$(tail -20 "$logf")"
@@ -201,6 +203,9 @@ out="$(P spawn s9 --agent claude 2>&1)"; check "the same name spawns again (not 
 out="$(P turn s9 "after-spawn-crash-$$" 2>&1)"; check "... and takes a turn (an agent instance)" test $? -eq 0 || diag "${out:0:400}"
 check "a completed spawn has no marker" test ! -e "$PELICAN_DATA_DIR/instances/s9/spawn.incomplete"
 P destroy s9 >/dev/null 2>&1
+else
+  echo "# skip: mid-spawn crash checks (binary built without test hooks)"
+fi
 
 # --- a first turn killed right after the session line -----------------------------
 P spawn d3 --agent claude >/dev/null 2>&1
