@@ -260,10 +260,15 @@ instance can read it, and `pelican doctor` / `status` warn; an
 
 A system service's PATH does not include `~/.local/bin`: set the paths
 explicitly, e.g. `claude = "/root/.local/bin/claude"`. `pelican doctor`
-resolves claude and codex the way the daemon will: the configured path, else
-the running daemon's own PATH (read from `/proc/<pid>/environ`), else, as
-root with no daemon running, systemd's service PATH. A CLI only your shell
-finds is a warning that names the `[agents]` line to add. As root, every
+resolves claude and codex with the daemon's own resolver: the configured
+path, else the running daemon's PATH (the daemon is the process on the
+other end of its socket, SO_PEERCRED; its PATH comes from
+`/proc/<pid>/environ`), else, as root with no daemon running, systemd's
+service PATH. When the daemon's environment cannot be read, doctor says so
+(run it as root) instead of guessing. A CLI only your shell finds is a
+warning that names the `[agents]` line to add. An `agent` image built before
+it carried bash is named by doctor, `spawn --agent` and `turn`, with the
+rebuild command. As root, every
 directory on the binary's path must be root-owned and not group/other
 writable (it is bound into instances). Key files: one line, owned by the
 daemon user, `chmod 600`; read at every turn, never stored, never given to

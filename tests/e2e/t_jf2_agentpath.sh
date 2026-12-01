@@ -55,14 +55,15 @@ grp="ptgr$tag"; grp="${grp:0:31}"
 base="$(mktemp -d /var/lib/pelican-test-jf2agent-XXXXXX)"   # outside PrivateTmp
 chmod 755 "$base"
 sbase="$(basename "$base")"
-units=() sb_created=0 grp_created=0 mock_pid=""
+units=() sb_created=0 grp_created=0 mock_pid="" mounted=()
 
 cleanup() {
-  local u
+  local u mp
   for u in "${units[@]}"; do
     systemctl stop "$u" >/dev/null 2>&1 || true
     systemctl reset-failed "$u" >/dev/null 2>&1 || true
   done
+  for mp in "${mounted[@]}"; do umount -l "$mp" 2>/dev/null; done
   [[ -n $mock_pid ]] && kill "$mock_pid" 2>/dev/null
   [[ -n ${JF2_LOG_COPY:-} && -f $base/daemon.log ]] && cp "$base/daemon.log" "$JF2_LOG_COPY"
   if [[ $sb_created -eq 1 ]]; then pkill -KILL -u "$sb" 2>/dev/null || true; sleep 0.2; userdel "$sb" 2>/dev/null || echo "t_jf2_agentpath: could not delete user $sb" >&2; fi
@@ -192,6 +193,33 @@ check "spawn on the agent image under the unit" test $? -eq 0 || { diag "$out"; 
 out="$(pelican exec a1 -- /bin/bash -c 'echo "$BASH_VERSION"; command -v bash git' 2>&1)"
 check "B2b: the agent image has /bin/bash (and git)" bash -c 'grep -q "^[0-9]" <<<"$1" && grep -q git <<<"$1"' _ "$out" || diag "$out"
 pelican destroy a1 >/dev/null 2>&1
+
+# --- r163: mounts below a bind source never reach an instance ----------------
+# A custom `bind:` image; then (host side, propagated into the unit's mount
+# namespace) a tmpfs holding a unix socket, and a proc instance, below the
+# bind source: each launch is refused, naming why.
+tool="$base/tool"; mkdir -p "$tool/sub" "$tool/p"; echo hi >"$tool/readme"; chmod -R go-w "$tool"
+out="$(pelican image extend host --with "bind:$tool:/opt/tool" --name cbind 2>&1)"
+check "custom bind image builds" test $? -eq 0 || diag "$out"
+out="$(pelican spawn cb1 --image cbind -- /bin/sh -c 'while :; do sleep 1; done' 2>&1)"
+check "custom bind: a clean source launches" test $? -eq 0 || diag "$out"
+pelican destroy cb1 >/dev/null 2>&1
+mounted+=("$tool/sub")
+mount -t tmpfs -o size=1m tmpfs "$tool/sub"
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$tool/sub/agent.sock"
+out="$(pelican spawn cb2 --image cbind -- /bin/true 2>&1)"; rc=$?
+check "custom bind: a socket-holding tmpfs below the source refuses the launch" bash -c "[[ $rc -ne 0 ]] && grep -qi socket <<<\"\$1\"" _ "$out" || diag "$out"
+diag "refusal: $out"
+pelican destroy cb2 >/dev/null 2>&1
+umount -l "$tool/sub"
+mounted+=("$tool/p")
+mount -t proc proc "$tool/p"
+out="$(pelican spawn cb3 --image cbind -- /bin/true 2>&1)"; rc=$?
+check "custom bind: a proc mount below the source refuses the launch" bash -c "[[ $rc -ne 0 ]] && grep -qiE \"proc|BindSource\" <<<\"\$1\"" _ "$out" || diag "$out"
+diag "refusal: $out"
+pelican destroy cb3 >/dev/null 2>&1
+umount -l "$tool/p"
+pelican image rm cbind >/dev/null 2>&1
 
 if [[ $have_agents -eq 0 ]]; then
   for w in "README agents quickstart (claude)" "codex turn" "doctor"; do skip "$w: needs node, claude and codex"; done

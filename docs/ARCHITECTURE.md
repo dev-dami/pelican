@@ -360,12 +360,23 @@ it is a unix socket, fifo or device node. The socket walk never follows
 links and is bounded (200,000 entries, 32 levels; a bigger tree is refused).
 It runs at build time only. The path rules are checked again at every launch.
 Destinations under `/proc`, `/sys`, `/dev`, `/workspace` and `/runtime` are
-refused. The full rung mounts every image bind recursively (`MS_BIND|MS_REC`, so a
-host submount such as the one systemd's `ProtectKernelModules=yes` puts on
-`/usr/lib/modules` comes along instead of making the bind EINVAL) and then
-sets read-only, nosuid and nodev on the whole bound tree with
-`mount_setattr(AT_RECURSIVE)`, which only adds flags, so flags the kernel
-locks on a copied mount stay (isolation `Rootfs.binds`). A bind whose source cannot be opened or mounted
+refused. The full rung mounts every read-only bind (image dirs, the agent CLI dir)
+recursively (`MS_BIND|MS_REC`, so a host submount such as the one systemd's
+`ProtectKernelModules=yes` puts on `/usr/lib/modules` comes along instead of
+making the bind EINVAL) and then sets read-only, nosuid and nodev on the
+whole bound tree with `mount_setattr(AT_RECURSIVE)`, which only adds flags,
+so flags the kernel locks on a copied mount stay (isolation
+`Rootfs.binds`). The kernel locks those submounts in the instance's user
+namespace (they cannot be unmounted there), so before the launch forks the
+daemon reads its `/proc/self/mountinfo` and vets every mount below each
+bind source (`isolation/submounts.zig`): proc, sysfs, devtmpfs, devpts,
+mqueue, cgroup/cgroup2, securityfs, debugfs, tracefs, bpf, configfs,
+fusectl, efivarfs, pstore, binfmt_misc, hugetlbfs, autofs and nsfs refuse
+the launch, naming the mount, and a tmpfs or ramfs is walked (bounded) for
+a socket, fifo or device node. Writable binds (the agent home, the
+workspace) are never recursive, and any mount below their source refuses
+the launch. A custom `bind:` source is also rescanned for sockets, fifos
+and devices at every launch, mounts below it included. A bind whose source cannot be opened or mounted
 fails the launch; the instance never starts without it.
 
 Discovery of git, certs, claude and codex (with versions read from the

@@ -1993,6 +1993,12 @@ pub const Modules = struct {
                 var failed: []const u8 = "";
                 const l = images.openLayers(a, self.io, self.paths.data_dir, image, &failed) catch |e| {
                     self.say("images: {s}: {s} {s}", .{ image, @errorName(e), failed });
+                    switch (e) {
+                        error.BindSourceHasSocket => self.setLaunchDiag("image '{s}': bind source {s} now holds a socket, fifo or device node (mounts below it included); refusing to bind it", .{ image, failed }),
+                        error.BindSourceTooBig => self.setLaunchDiag("image '{s}': bind source {s} is too large or deep to check for sockets (a mount such as proc below it?); refusing to bind it", .{ image, failed }),
+                        error.BindSourceUnreadable => self.setLaunchDiag("image '{s}': bind source {s} cannot be read to check for sockets; refusing to bind it", .{ image, failed }),
+                        else => {},
+                    }
                     return e;
                 };
                 binds = l.binds;
