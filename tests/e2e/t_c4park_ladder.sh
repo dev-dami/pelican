@@ -299,8 +299,10 @@ if wait_state p1 parked 15 || wait_state p1 reclaimed 1; then
   rm -f "$ws/fill"
   P await instance.storage_ok --timeout 30s >"$work/okst.out" 2>&1 & ap=$!
   sleep 0.3; P config reload >/dev/null 2>&1; wait "$ap"
-  for _ in $(seq 30); do [[ "$(cgread p1 cgroup.freeze)" == 0 ]] && break; sleep 0.1; done
-  [[ "$(cgread p1 cgroup.freeze)" == 0 ]] && ok "storage release thaws once park no longer holds it" || { notok "thawed after storage release"; diag "$(grep -E 'storage|park' "$logf" | tail -6)"; }
+  # The thaw is in the log: the same tick may park it again (still idle
+  # past park_after), so cgroup.freeze alone can read 1 again at once.
+  for _ in $(seq 30); do grep -q 'storage: p1: thawed' "$logf" && break; sleep 0.1; done
+  grep -q 'storage: p1: thawed' "$logf" && ok "storage release thaws once park no longer holds it" || { notok "thawed after storage release"; diag "$(grep -E 'storage|park' "$logf" | tail -6)"; }
   # Parked again, then storage freezes and releases: park still holds it.
   if wait_state p1 parked 15 || wait_state p1 reclaimed 1; then
     dd if=/dev/zero of="$ws/fill" bs=1M count=24 status=none 2>/dev/null

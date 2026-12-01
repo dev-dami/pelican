@@ -3587,7 +3587,7 @@ pub const Modules = struct {
             };
             i.frozen = false;
             self.storageMarker(name, false);
-            self.say("storage: {s}: thawed", .{name});
+            if (!self.park.holds(name)) self.say("storage: {s}: thawed", .{name});
         }
         i.evicted = false;
         i.applied = false;
