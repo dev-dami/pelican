@@ -750,6 +750,55 @@ pub const Ledger = struct {
         return out;
     }
 
+    /// One entry as persisted (dx-secrets r1: day counters survive a
+    /// daemon restart; limits come from the config at the next turn).
+    pub const Saved = struct { key: []const u8, label: []const u8, day: u64 = 0, tokens: u64 = 0, requests: u64 = 0, total_requests: u64 = 0, total_tokens: u64 = 0, refused: u64 = 0 };
+
+    /// Every entry's counters as JSON (in `a`). Reservations in flight are
+    /// counted as spent (a crash mid-request never refunds them).
+    pub fn encode(l: *Ledger, a: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        spinLock(&l.lock);
+        const out = a.alloc(Saved, l.map.count()) catch |e| {
+            l.lock.unlock();
+            return e;
+        };
+        var it = l.map.iterator();
+        var i: usize = 0;
+        while (it.next()) |kv| : (i += 1) {
+            const e = kv.value_ptr.*;
+            out[i] = .{ .key = kv.key_ptr.*, .label = e.label, .day = e.day, .tokens = e.tokens +| e.reserved, .requests = e.requests, .total_requests = e.total_requests, .total_tokens = e.total_tokens, .refused = e.refused };
+        }
+        const blob = std.json.Stringify.valueAlloc(a, .{ .pelican_ledger = @as(u32, 1), .entries = out }, .{});
+        l.lock.unlock();
+        a.free(out);
+        return blob catch error.OutOfMemory;
+    }
+
+    /// Restore counters saved by `encode` (unknown or bad input ignored);
+    /// entries of an earlier day keep their totals and restart their day.
+    pub fn decode(l: *Ledger, blob: []const u8) void {
+        var arena = std.heap.ArenaAllocator.init(l.gpa);
+        defer arena.deinit();
+        const V = struct { pelican_ledger: u32, entries: []const Saved = &.{} };
+        const v = std.json.parseFromSliceLeaky(V, arena.allocator(), blob, .{ .ignore_unknown_fields = true }) catch return;
+        if (v.pelican_ledger != 1) return;
+        const today = utcDayNow();
+        for (v.entries[0..@min(v.entries.len, 100_000)]) |s| {
+            if (s.key.len == 0 or s.key.len > 256 or s.label.len > 256) continue;
+            const e = l.entry(s.key, s.label, 0, 0) catch return;
+            spinLock(&l.lock);
+            defer l.lock.unlock();
+            e.total_requests = s.total_requests;
+            e.total_tokens = s.total_tokens;
+            e.refused = s.refused;
+            if (s.day == today) {
+                e.day = today;
+                e.tokens = s.tokens;
+                e.requests = s.requests;
+            }
+        }
+    }
+
     /// Count one request on every scope; refused (nothing counted) with
     /// the first scope whose requests per day are used up.
     pub fn takeRequest(l: *Ledger, scopes: []const *Entry) ?*Entry {

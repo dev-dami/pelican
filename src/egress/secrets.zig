@@ -408,10 +408,83 @@ var ledger_lock: std.atomic.Mutex = .unlocked;
 var ledger_v: ?gateway.Ledger = null;
 
 pub fn ledger(gpa: std.mem.Allocator) *gateway.Ledger {
+    return ledgerAt(gpa, -1);
+}
+
+/// The ledger's file in the data dir (daemon-owned, 0600).
+pub const ledger_file = "gateway-ledger.json";
+
+/// `ledger`, loading the saved day counters from `data_fd` (the daemon's
+/// data dir; -1 = none) the first time: a restart does not reset a day's
+/// provider, project or instance budget.
+pub fn ledgerAt(gpa: std.mem.Allocator, data_fd: i32) *gateway.Ledger {
     while (!ledger_lock.tryLock()) std.atomic.spinLoopHint();
     defer ledger_lock.unlock();
-    if (ledger_v == null) ledger_v = gateway.Ledger.init(gpa);
+    if (ledger_v == null) {
+        ledger_v = gateway.Ledger.init(gpa);
+        if (data_fd >= 0) if (readLedgerFile(gpa, data_fd)) |blob| {
+            defer gpa.free(blob);
+            ledger_v.?.decode(blob);
+        };
+    }
     return &ledger_v.?;
+}
+
+fn readLedgerFile(gpa: std.mem.Allocator, data_fd: i32) ?[]u8 {
+    const r = linux.openat(data_fd, ledger_file, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true, .SIZE = true }, &st)) != .SUCCESS) return null;
+    // A regular file the daemon owns, not writable by others, bounded.
+    if (!linux.S.ISREG(st.mode) or st.uid != linux.geteuid() or st.mode & 0o022 != 0 or st.size > 16 << 20) return null;
+    const buf = gpa.alloc(u8, @intCast(st.size)) catch return null;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        n += rc;
+    }
+    if (n != buf.len) {
+        gpa.free(buf);
+        return null;
+    }
+    return buf;
+}
+
+/// Save the ledger's counters to `data_fd` atomically (tmp, fsync,
+/// rename; 0600). No ledger yet: nothing to save.
+pub fn saveLedger(gpa: std.mem.Allocator, data_fd: i32) !void {
+    while (!ledger_lock.tryLock()) std.atomic.spinLoopHint();
+    const l = if (ledger_v) |*v| v else {
+        ledger_lock.unlock();
+        return;
+    };
+    ledger_lock.unlock();
+    const blob = try l.encode(gpa);
+    defer gpa.free(blob);
+    const tmp = ledger_file ++ ".tmp";
+    _ = linux.unlinkat(data_fd, tmp, 0);
+    const r = linux.openat(data_fd, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(r) != .SUCCESS) return error.OpenFailed;
+    const fd: i32 = @intCast(r);
+    var ok = false;
+    defer {
+        _ = linux.close(fd);
+        if (!ok) _ = linux.unlinkat(data_fd, tmp, 0);
+    }
+    var n: usize = 0;
+    while (n < blob.len) {
+        const rc = linux.write(fd, blob[n..].ptr, blob.len - n);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+        n += rc;
+    }
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
+    if (linux.errno(linux.renameat(data_fd, tmp, data_fd, ledger_file)) != .SUCCESS) return error.IoFailed;
+    ok = true;
 }
 
 /// The scopes of `provider` for `who`: provider-wide, project, instance.
@@ -616,6 +689,34 @@ test "presets and auth schemes" {
     try t.expect(headerLine("HTTP-Referer: https://pelican.local") != null);
     try t.expect(headerLine("Host: evil") == null);
     try t.expect(headerLine("X-A: b\r\nc") == null);
+}
+
+test "ledger: day counters round-trip through the saved form; an old day keeps totals only" {
+    const t = std.testing;
+    var l = gateway.Ledger.init(t.allocator);
+    defer l.deinit();
+    const e = try l.entry("j:web:or", "project web on or", 100, 5);
+    e.tokens = 40;
+    e.requests = 3;
+    e.total_requests = 9;
+    const blob = try l.encode(t.allocator);
+    defer t.allocator.free(blob);
+    var l2 = gateway.Ledger.init(t.allocator);
+    defer l2.deinit();
+    l2.decode(blob);
+    const e2 = try l2.entry("j:web:or", "project web on or", 100, 5);
+    try t.expectEqual(@as(u64, 40), e2.tokens);
+    try t.expectEqual(@as(u64, 3), e2.requests);
+    try t.expectEqual(@as(u64, 9), e2.total_requests);
+    const old = try std.mem.replaceOwned(u8, t.allocator, blob, "\"day\":", "\"day\":1,\"x\":");
+    defer t.allocator.free(old);
+    var l3 = gateway.Ledger.init(t.allocator);
+    defer l3.deinit();
+    l3.decode(old);
+    const e3 = try l3.entry("j:web:or", "project web on or", 100, 5);
+    try t.expectEqual(@as(u64, 0), e3.tokens);
+    try t.expectEqual(@as(u64, 9), e3.total_requests);
+    l3.decode("not json");
 }
 
 test "gitEnv: insteadOf per host to the gateway, the placeholder only to the gateway" {

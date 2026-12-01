@@ -1156,7 +1156,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // unique id in the launch record (never the instance's name).
     const idn = m.idents.get(name);
     const who: egress.secrets.Who = .{ .owner = m.owners.get(name), .instance = name, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = ad.name };
-    const led = egress.secrets.ledger(m.gpa);
+    const led = egress.secrets.ledgerAt(m.gpa, m.data_fd);
     var sx = egress.secrets.forTurn(a, &m.cfg, led, who) catch return be.fail(H, protocol.code.internal, "out of memory");
     defer sx.wipe();
     for (sx.skipped.items) |why| m.say("turn on {s}: {s}", .{ name, why });
@@ -1817,6 +1817,8 @@ pub const Turn = struct {
             t.gw = null;
             break :blk g.stopWithUsage();
         } else null;
+        // dx-secrets r1: provider / project / instance day counters on disk.
+        if (gu != null) egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| m.say("turn on {s}: cannot save the gateway ledger: {s}", .{ t.name, @errorName(e) });
         const fail = struct {
             fn f(tt: *Turn, aa: std.mem.Allocator, o: *std.ArrayList(be.Event), code: []const u8, msg: []const u8) be.TurnFinish {
                 // Every turn ends with one journaled result.
@@ -2148,6 +2150,7 @@ pub fn persistUsage(m: *Modules, a: std.mem.Allocator, now_ms: i64) void {
         t.usage_saved_ms = now_ms;
         const snap = g.snapshot();
         if (std.meta.eql(snap, t.usage_saved)) continue;
+        egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| m.say("turn on {s}: cannot save the gateway ledger: {s}", .{ t.name, @errorName(e) });
         var meta = t.meta;
         addUsage(&meta, snap);
         writeMeta(m, a, t.name, meta) catch |e| {
