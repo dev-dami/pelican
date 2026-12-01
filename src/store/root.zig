@@ -164,6 +164,8 @@ pub const checkpoint = @import("checkpoint.zig");
 pub const quota = @import("quota.zig");
 /// User checkpoints (card d5-fork): full copies of an instance's writable state.
 pub const snapshot = @import("snapshot.zig");
+pub const archive = @import("archive.zig");
+pub const backend = @import("backend.zig");
 pub const store = @import("store.zig");
 pub const Store = store.Store;
 test {

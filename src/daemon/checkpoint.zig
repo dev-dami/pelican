@@ -38,6 +38,8 @@ const modules = @import("modules.zig");
 const turn_mod = @import("turn.zig");
 const session_mod = @import("session.zig");
 const loop_mod = @import("loop.zig");
+const offload = @import("offload.zig");
+const archive = store.archive;
 const Modules = modules.Modules;
 const snap = store.snapshot;
 
@@ -50,7 +52,15 @@ pub fn serve(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
     _ = m.st.get(req.name) catch |e| return be.fromError(J, a, "instance", "lookup", e);
     if (req.checkpoint) |c| if (!snap.validName(c))
         return failf(a, protocol.code.bad_params, "checkpoint name '{s}' is not valid: 1..64 of A-Z a-z 0-9 . _ - (not starting with . or -)", .{c[0..@min(c.len, 64)]});
+    // p6-store: an offloaded instance's trees are on the backend: resume first.
+    switch (req.op) {
+        .create, .restore, .fork => if (offload.isOffloaded(m, req.name))
+            return failf(a, protocol.code.invalid_state, "instance '{s}' is offloaded to the storage backend; `pelican resume {s}` brings its workspace back first", .{ req.name, req.name }),
+        else => {},
+    }
     return switch (req.op) {
+        .@"export" => exportCk(m, a, req.name, req.checkpoint.?),
+        .import => importCk(m, a, req.name, req.checkpoint.?),
         .create => create(m, a, req.name, req.checkpoint),
         .list => list(m, a, req.name),
         .rm => remove(m, a, req.name, req.checkpoint.?),
@@ -511,6 +521,118 @@ fn remove(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) R
     o.str(a, "state", "removed") catch {};
     return .{ .ok = o.value() };
 }
+
+// ---- export / import (p6-store) ---------------------------------------------------
+
+/// Archive checkpoint `ck` to the StorageBackend (it stays local too).
+fn exportCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) R {
+    const inst = openInst(m, name) catch |e| return be.fromError(J, a, "instance", "open instance dir", e);
+    defer snap.closeFd(inst);
+    const root = (openRoot(inst, false) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoints dir", e)) orelse
+        return failf(a, protocol.code.not_found, "instance '{s}' has no checkpoint '{s}'", .{ name, ck });
+    defer snap.closeFd(root);
+    const ckz = z(a, ck);
+    const man = loadManifest(a, root, ckz) orelse return failf(a, protocol.code.not_found, "instance '{s}' has no checkpoint '{s}' (pelican checkpoint list {s})", .{ name, ck, name });
+    const cfd = snap.openDir(root, ckz.ptr) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoint", e);
+    defer snap.closeFd(cfd);
+    var kb: [256]u8 = undefined;
+    const key = store.backend.checkpointKey(&kb, name, ck) orelse return failf(a, protocol.code.bad_params, "checkpoint key for '{s}' / '{s}' is not valid", .{ name, ck });
+    const b = switch (offload.backend(m, a)) {
+        .ok => |x| x,
+        .err => |e| return be.fail(J, protocol.code.internal, e),
+    };
+    const tmp = offload.tmpFile(m) catch |e| return be.fromError(J, a, "checkpoint", "export temp file", e);
+    defer snap.closeFd(tmp);
+    const ps = archive.pack(m.gpa, cfd, tmp, .{ .max_entries = entryCap(m) }) catch |e| return failf(a, protocol.code.internal, "checkpoint export: archive failed ({s})", .{@errorName(e)});
+    b.put(key, tmp, ps.archive) catch |e| return be.fail(J, protocol.code.internal, offload.plugError(a, b, "checkpoint export", e));
+    var o = protocol.Obj.init(a);
+    o.str(a, "name", name) catch {};
+    o.str(a, "checkpoint", ck) catch {};
+    o.str(a, "backend", b.name()) catch {};
+    o.str(a, "key", key) catch {};
+    o.int(a, "bytes", ps.archive) catch {};
+    o.int(a, "files", ps.files) catch {};
+    o.int(a, "checkpoint_bytes", man.bytes) catch {};
+    o.str(a, "state", "exported") catch {};
+    return .{ .ok = o.value() };
+}
+
+/// Fetch instances/<name>/checkpoints/<ck>.tar.zst from the backend into
+/// a new local checkpoint `ck` (refused when one of that name exists).
+fn importCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) R {
+    const inst = openInst(m, name) catch |e| return be.fromError(J, a, "instance", "open instance dir", e);
+    defer snap.closeFd(inst);
+    const root = (openRoot(inst, true) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoints dir", e)) orelse
+        return be.fail(J, protocol.code.internal, "checkpoint import: no checkpoints dir");
+    defer snap.closeFd(root);
+    const ckz = z(a, ck);
+    if (okRc(linux.faccessat(root, ckz.ptr, linux.F_OK, linux.AT.SYMLINK_NOFOLLOW)))
+        return failf(a, protocol.code.exists, "instance '{s}' already has a checkpoint '{s}' (pelican checkpoint rm {s} {s} first)", .{ name, ck, name, ck });
+    const existing = entries(m, a, root, true) catch &.{};
+    if (existing.len >= snap.max_per_instance)
+        return failf(a, protocol.code.limit_reached, "instance '{s}' has {d} checkpoints, the most one instance keeps; remove one first", .{ name, existing.len });
+    var kb: [256]u8 = undefined;
+    const key = store.backend.checkpointKey(&kb, name, ck) orelse return failf(a, protocol.code.bad_params, "checkpoint key for '{s}' / '{s}' is not valid", .{ name, ck });
+    const b = switch (offload.backend(m, a)) {
+        .ok => |x| x,
+        .err => |e| return be.fail(J, protocol.code.internal, e),
+    };
+    const tmp = offload.tmpFile(m) catch |e| return be.fromError(J, a, "checkpoint", "import temp file", e);
+    defer snap.closeFd(tmp);
+    _ = b.get(key, tmp) catch |e| return if (e == error.NotFound)
+        failf(a, protocol.code.not_found, "the storage backend ({s}) has no {s}", .{ b.name(), key })
+    else
+        be.fail(J, protocol.code.internal, offload.plugError(a, b, "checkpoint import", e));
+    _ = linux.lseek(tmp, 0, 0);
+    // Bounded by the storage budgets: what is left of instance.storage_max
+    // (live + checkpoints) and of host.storage.
+    var room: u64 = std.math.maxInt(u64);
+    const lim = m.cfg.instance.storage_max;
+    if (lim > 0) {
+        const live = if (m.stor.get(name)) |i| i.used else 0;
+        room = lim -| live;
+    }
+    const cap = m.cfg.host.storage;
+    if (cap > 0) {
+        const h = hostUsage(m, a);
+        room = @min(room, cap -| (h.live +| h.checkpoints));
+    }
+    const stage = std.fmt.allocPrintSentinel(a, ".tmp-import-{s}", .{ck}, 0) catch return be.fail(J, protocol.code.internal, "out of memory");
+    snap.removeTree(m.gpa, root, stage.ptr) catch {};
+    const sfd = snap.makeDir(root, stage.ptr, 0o700) catch |e| return be.fromError(J, a, "checkpoint", "import stage", e);
+    var keep = false;
+    defer {
+        snap.closeFd(sfd);
+        if (!keep) snap.removeTree(m.gpa, root, stage.ptr) catch {};
+    }
+    const us = archive.unpack(m.gpa, tmp, sfd, .{ .chown = linux.geteuid() == 0, .max_entries = entryCap(m), .max_bytes = room }) catch |e| return switch (e) {
+        error.OverBudget, error.NoSpaceLeft => failf(a, protocol.code.limit_reached, "checkpoint import refused: it does not fit the storage budget (instance.storage_max / host.storage) or the disk", .{}),
+        error.Corrupt, error.BadPath => failf(a, protocol.code.bad_params, "checkpoint import: {s} is not a valid checkpoint archive ({s})", .{ key, @errorName(e) }),
+        else => failf(a, protocol.code.internal, "checkpoint import failed: {s}", .{@errorName(e)}),
+    };
+    const text = snap.readSmall(a, sfd, "manifest.json", snap.max_manifest) orelse
+        return failf(a, protocol.code.bad_params, "checkpoint import: {s} holds no manifest.json: not a Pelican checkpoint", .{key});
+    if (snap.parseManifest(a, text, ck) == null) return failf(a, protocol.code.bad_params, "checkpoint import: {s} has an invalid manifest.json", .{key});
+    syncCopy(sfd) catch {};
+    if (!okRc(linux.renameat(root, stage.ptr, root, ckz.ptr))) return be.fail(J, protocol.code.internal, "checkpoint import: rename into place failed");
+    keep = true;
+    _ = linux.fsync(root);
+    m.stor.markDirty(name);
+    var o = protocol.Obj.init(a);
+    o.str(a, "name", name) catch {};
+    o.str(a, "checkpoint", ck) catch {};
+    o.str(a, "backend", b.name()) catch {};
+    o.str(a, "key", key) catch {};
+    o.int(a, "files", us.files) catch {};
+    o.int(a, "bytes", us.data) catch {};
+    o.str(a, "state", "imported") catch {};
+    return .{ .ok = o.value() };
+}
+
+fn okRc(r: usize) bool {
+    return linux.errno(r) == .SUCCESS;
+}
+
 
 // ---- restore ------------------------------------------------------------------
 

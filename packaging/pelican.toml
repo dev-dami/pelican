@@ -150,6 +150,19 @@ token_file = ""            # absolute path, 0600 file with a bearer token; "" = 
 per_instance = false       # instance/owner series; over HTTP only with token_file
 host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
 
+[storage]
+# Where checkpoint exports and offloaded workspaces go (not the live workspace). Read at daemon start.
+backend = "local"          # local (<data_dir>/store) | s3
+offload_after = "0s"       # evicted this long -> workspace archived to the backend, local copy freed; "0s" = never
+# [storage.s3]
+# endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, ...)
+# bucket = "pelican"
+# region = "eu-central-1"
+# prefix = "host-a/"
+# credentials = "s3-main"     # a [secrets.<name>] with kind = "aws-keys" ("<key id>:<secret key>")
+# credentials_file = ""       # or an AWS shared-credentials file (0600)
+# path_style = false          # true for MinIO-style https://endpoint/bucket/key
+# part_size = "64MiB"         # multipart upload above this size
 [api]
 # Orchestration API: the v1 protocol over HTTP (docs/PROTOCOL.md "HTTP API"). Read at daemon start.
 listen = ""                # "" = off; "127.0.0.1:7070", "[::1]:7070" or "unix:/run/pelican/api.sock"
