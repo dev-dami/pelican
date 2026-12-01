@@ -66,6 +66,32 @@ pub const Instance = struct {
     /// cgroup memory.swap.max per instance. 0 = no swap: an instance over
     /// its memory cap is OOM-killed instead of thrashing the host's swap.
     swap_max: u64 = 0,
+    /// dx-profiles: the [profiles.<name>] a spawn without --profile uses;
+    /// "" = none (the values above).
+    profile: []const u8 = "",
+};
+
+/// One `[profiles.<name>]` table (card dx-profiles, ADR 0002 §4): named
+/// per-instance resource values. A key left out takes the [instance]
+/// value; every value is clamped to the operator ceilings ([instance]
+/// maxima, host.cpu) when it is resolved (daemon/profiles.zig). Unknown
+/// keys are refused. `lifecycle` and `network` are names their owning
+/// cards validate; stored as given.
+pub const Profile = struct {
+    name: []const u8,
+    memory_min: ?u64 = null,
+    memory_max: ?u64 = null,
+    storage_max: ?u64 = null,
+    cpu_weight: ?u32 = null,
+    /// cgroup cpu.max in CPUs; 0 = none.
+    cpu_max: ?f64 = null,
+    pids_max: ?u32 = null,
+    swap_max: ?u64 = null,
+    /// false: the governor never evicts it (it still counts against the
+    /// budget; a spawn whose non-evictable floors exceed the pool is refused).
+    hibernate: bool = true,
+    lifecycle: []const u8 = "",
+    network: []const u8 = "",
 };
 
 pub const Policy = enum { @"fair-share" };
@@ -412,6 +438,20 @@ pub const Config = struct {
     providers: []const ProviderCfg = &.{},
     /// dx-secrets: `[secrets.<name>]` tables, in file order.
     secrets: []const SecretCfg = &.{},
+    /// dx-profiles: `[profiles.<name>]` tables, in file order.
+    profiles: []const Profile = &.{},
+    /// dx-secrets: `[projects.<name>]` tables (who may spawn into a project).
+    projects: []const ProjectCfg = &.{},
+};
+
+/// One `[projects.<name>]` table (dx-secrets r1): the operator-declared
+/// owners who may `spawn --project <name>`. The project is recorded in the
+/// instance's launch record and `project:<name>` grants match only that
+/// recorded field (never a name prefix).
+pub const ProjectCfg = struct {
+    name: []const u8,
+    /// uids ("1000") or user names ("alice", looked up in /etc/passwd).
+    owners: []const []const u8 = &.{},
 };
 
 /// One `[providers.<name>]` table (card dx-secrets, ADR 0002 §8): an API
@@ -681,7 +721,7 @@ fn withField(cfg: *Config, key: []const u8, visitor: anytype) FieldErr!bool {
     const sec = key[0..dot];
     const rest = key[dot + 1 ..];
     inline for (std.meta.fields(Config)) |sf| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "projects")) continue;
         if (std.mem.eql(u8, sec, sf.name)) {
             inline for (std.meta.fields(sf.type)) |ff| {
                 if (std.mem.eql(u8, rest, comptime keyName(ff.name))) {
@@ -790,6 +830,14 @@ pub fn parseDiag(arena: std.mem.Allocator, text: []const u8, diag: *Diag) Error!
     };
     const cfg = try fromDoc(arena, doc, diag);
     try validateAt(arena, &cfg, doc, diag);
+    // dx-profiles: values above the operator ceilings are clamped; say so.
+    const clamped = try @import("../daemon/profiles.zig").warnings(arena, &cfg);
+    if (clamped.len > 0) {
+        const all = try arena.alloc([]const u8, diag.warnings.len + clamped.len);
+        @memcpy(all[0..diag.warnings.len], diag.warnings);
+        @memcpy(all[diag.warnings.len..], clamped);
+        diag.warnings = all;
+    }
     return cfg;
 }
 
@@ -877,6 +925,38 @@ fn mcpField(s: *AgentMcp, field: []const u8, v: toml.Value, want: *[]const u8) F
     return false;
 }
 
+fn profileTableName(path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, "profiles.")) return null;
+    const n = path["profiles.".len..];
+    if (n.len == 0 or std.mem.indexOfScalar(u8, n, '.') != null) return null;
+    return n;
+}
+
+/// "profiles.<name>.<field>" (field may hold dots: an unknown key).
+fn profileEntry(path: []const u8) ?McpEntry {
+    if (!std.mem.startsWith(u8, path, "profiles.")) return null;
+    const rest = path["profiles.".len..];
+    const d = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    if (d == 0) return null;
+    return .{ .name = rest[0..d], .field = rest[d + 1 ..] };
+}
+
+fn profileIndex(items: []const Profile, name: []const u8) ?usize {
+    for (items, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return i;
+    return null;
+}
+
+fn profileField(pr: *Profile, field: []const u8, visitor: anytype) FieldErr!bool {
+    inline for (std.meta.fields(Profile)) |ff| {
+        if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+        if (std.mem.eql(u8, field, ff.name)) {
+            try visitor.visit(ff.type, comptime kindOf(ff.name), &@field(pr.*, ff.name));
+            return true;
+        }
+    }
+    return false;
+}
+
 fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     var cfg: Config = .{};
     var warnings: std.ArrayList([]const u8) = .empty;
@@ -930,20 +1010,52 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
     // dx-secrets: [providers.<name>] and [secrets.<name>].
     var provs: std.ArrayList(ProviderCfg) = .empty;
     var secs: std.ArrayList(SecretCfg) = .empty;
+    var projs: std.ArrayList(ProjectCfg) = .empty;
     for (doc.tables) |tb| {
+        if (namedTable("projects", tb.path)) |n| if (namedIndex(ProjectCfg, projs.items, n) == null) try projs.append(arena, .{ .name = n });
         if (namedTable("providers", tb.path)) |n| if (namedIndex(ProviderCfg, provs.items, n) == null) try provs.append(arena, .{ .name = n });
         if (namedTable("secrets", tb.path)) |n| if (namedIndex(SecretCfg, secs.items, n) == null) try secs.append(arena, .{ .name = n });
     }
     for (doc.entries) |e| {
         if (namedKey("providers", e.path)) |k| if (namedIndex(ProviderCfg, provs.items, k.name) == null) try provs.append(arena, .{ .name = k.name });
         if (namedKey("secrets", e.path)) |k| if (namedIndex(SecretCfg, secs.items, k.name) == null) try secs.append(arena, .{ .name = k.name });
+        if (namedKey("projects", e.path)) |k| if (namedIndex(ProjectCfg, projs.items, k.name) == null) try projs.append(arena, .{ .name = k.name });
     }
     cfg.providers = provs.items;
     cfg.secrets = secs.items;
+    cfg.projects = projs.items;
+    // dx-profiles: [profiles.<name>] tables (or dotted keys under them).
+    var profs: std.ArrayList(Profile) = .empty;
+    for (doc.tables) |tb| if (profileTableName(tb.path)) |n| {
+        if (profileIndex(profs.items, n) == null) try profs.append(arena, .{ .name = n });
+    };
+    for (doc.entries) |e| if (profileEntry(e.path)) |pe| {
+        if (profileIndex(profs.items, pe.name) == null) try profs.append(arena, .{ .name = pe.name });
+    };
+    cfg.profiles = profs.items;
 
     for (doc.entries) |e| {
         var want: []const u8 = "";
         const assign = TomlAssign{ .v = e.value, .want = &want };
+        // Profiles refuse unknown keys (a typo would silently widen a limit).
+        if (std.mem.startsWith(u8, e.path, "profiles.")) {
+            const pe = profileEntry(e.path) orelse {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: put profile keys in a [profiles.<name>] table", .{e.path}), .warnings = warnings.items };
+                return error.InvalidConfig;
+            };
+            const hit = profileField(&profs.items[profileIndex(profs.items, pe.name).?], pe.field, assign) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Bad => {
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: expected {s}", .{ e.path, want }), .warnings = warnings.items };
+                    return error.InvalidConfig;
+                },
+            };
+            if (!hit) {
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown profile key '{s}' (known: memory_min, memory_max, storage_max, cpu_weight, cpu_max, pids_max, swap_max, hibernate, lifecycle, network)", .{ e.path, pe.field }), .warnings = warnings.items };
+                return error.InvalidConfig;
+            }
+            continue;
+        }
         if (adapterKey(e.path)) |k| {
             const ai = ad_by.get(k.name).?;
             if (isBuiltin(k.name) and !std.mem.eql(u8, k.field, "command")) {
@@ -964,6 +1076,8 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             namedField(ProviderCfg, &provs.items[namedIndex(ProviderCfg, provs.items, k.name).?], k.field, e.value, &want)
         else if (namedKey("secrets", e.path)) |k|
             namedField(SecretCfg, &secs.items[namedIndex(SecretCfg, secs.items, k.name).?], k.field, e.value, &want)
+        else if (namedKey("projects", e.path)) |k|
+            namedField(ProjectCfg, &projs.items[namedIndex(ProjectCfg, projs.items, k.name).?], k.field, e.value, &want)
         else
             null;
         if (named) |res| {
@@ -1129,6 +1243,46 @@ fn adapterProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}
     return null;
 }
 
+/// A profile name, and the lifecycle / network names it carries:
+/// [a-z][a-z0-9-]{0,31}.
+pub fn validProfileName(n: []const u8) bool {
+    if (n.len == 0 or n.len > 32 or !std.ascii.isLower(n[0])) return false;
+    for (n) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
+    return true;
+}
+
+/// Profile syntax and ranges. Values above the operator ceilings are not
+/// an error: they are clamped when resolved (`profileWarnings` says so).
+fn profileProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Problem {
+    const P = struct {
+        n: []const u8,
+        al: std.mem.Allocator,
+        fn mk(p: @This(), comptime k: []const u8, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!?Problem {
+            return .{ .key = try std.fmt.allocPrint(p.al, "profiles.{s}." ++ k, .{p.n}), .msg = try std.fmt.allocPrint(p.al, "[profiles.{s}] " ++ fmt, .{p.n} ++ args) };
+        }
+    };
+    if (c.profiles.len > 256) return .{ .key = "profiles", .msg = "at most 256 [profiles.<name>] tables" };
+    for (c.profiles) |pr| {
+        const p: P = .{ .n = pr.name, .al = arena };
+        if (!validProfileName(pr.name))
+            return .{ .key = try std.fmt.allocPrint(arena, "profiles.{s}", .{pr.name}), .msg = try std.fmt.allocPrint(arena, "[profiles.{s}]: a profile name is [a-z][a-z0-9-]{{0,31}}", .{pr.name}) };
+        if (pr.memory_min) |v| if (v == 0) return p.mk("memory_min", "memory_min must be greater than 0", .{});
+        if (pr.memory_max) |v| if (v == 0) return p.mk("memory_max", "memory_max must be greater than 0", .{});
+        if (pr.memory_min != null and pr.memory_max != null and pr.memory_min.? > pr.memory_max.?)
+            return p.mk("memory_min", "memory_min is above memory_max", .{});
+        if (pr.cpu_weight) |w| if (w < 1 or w > 10000) return p.mk("cpu_weight", "cpu_weight must be 1..10000, got {d}", .{w});
+        if (pr.cpu_max) |x| if (!std.math.isFinite(x) or x < 0 or x > 4096) return p.mk("cpu_max", "cpu_max must be a CPU count in [0, 4096] (0 = none), got {d}", .{x});
+        if (pr.pids_max) |v| if (v == 0) return p.mk("pids_max", "pids_max must be greater than 0", .{});
+        inline for (.{ "lifecycle", "network" }) |k| if (@field(pr, k).len > 0 and !validProfileName(@field(pr, k)))
+            return p.mk(k, k ++ " must be a name ([a-z][a-z0-9-]{{0,31}}), got '{s}'", .{@field(pr, k)});
+    }
+    if (c.instance.profile.len > 0) {
+        for (c.profiles) |pr| if (std.mem.eql(u8, pr.name, c.instance.profile)) return null;
+        return .{ .key = "instance.profile", .msg = try std.fmt.allocPrint(arena, "instance.profile = \"{s}\" names no [profiles.{s}] table", .{ c.instance.profile, c.instance.profile }) };
+    }
+    return null;
+}
+
 fn envName(s: []const u8) bool {
     if (s.len == 0 or s.len > 128 or std.ascii.isDigit(s[0])) return false;
     for (s) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_')) return false;
@@ -1141,6 +1295,7 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
             return .{ .key = key, .msg = try std.fmt.allocPrint(a, fmt, args) };
         }
     };
+    if (try profileProblem(arena, c)) |pp| return pp;
     const h = c.host;
     const r = c.runtime;
     const i = c.instance;
@@ -1514,7 +1669,7 @@ pub fn setKeyDiag(arena: std.mem.Allocator, cfg: *Config, key: []const u8, value
 /// The effective config as a TOML document.
 pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
     inline for (std.meta.fields(Config), 0..) |sf, si| {
-        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets")) continue;
+        if (comptime std.mem.eql(u8, sf.name, "actions") or std.mem.eql(u8, sf.name, "agent_adapters") or std.mem.eql(u8, sf.name, "agent_mcp") or std.mem.eql(u8, sf.name, "providers") or std.mem.eql(u8, sf.name, "secrets") or std.mem.eql(u8, sf.name, "profiles") or std.mem.eql(u8, sf.name, "projects")) continue;
         if (si > 0) try w.writeByte('\n');
         try w.print("[{s}]\n", .{sf.name});
         inline for (std.meta.fields(sf.type)) |ff| {
@@ -1529,7 +1684,7 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
         }
     }
     try writeAdapters(cfg, w);
-    inline for (.{ .{ "providers", ProviderCfg }, .{ "secrets", SecretCfg } }) |sp| {
+    inline for (.{ .{ "providers", ProviderCfg }, .{ "secrets", SecretCfg }, .{ "projects", ProjectCfg } }) |sp| {
         for (@field(cfg, sp[0])) |item| {
             try w.writeAll("\n[" ++ sp[0] ++ ".");
             try writeKeySeg(w, item.name);
@@ -1538,6 +1693,21 @@ pub fn writeToml(cfg: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void
                 if (comptime std.mem.eql(u8, ff.name, "name")) continue;
                 try w.print("{s} = ", .{ff.name});
                 try writeValue(w, ff.type, .plain, @field(item, ff.name), true);
+                try w.writeByte('\n');
+            }
+        }
+    }
+    for (cfg.profiles) |pr| {
+        try w.writeAll("\n[profiles.");
+        try writeKeySeg(w, pr.name);
+        try w.writeAll("]\n");
+        inline for (std.meta.fields(Profile)) |ff| {
+            if (comptime std.mem.eql(u8, ff.name, "name")) continue;
+            const v = @field(pr, ff.name);
+            const skip = if (@typeInfo(ff.type) == .optional) v == null else if (ff.type == []const u8) v.len == 0 else false;
+            if (!skip) {
+                try w.print("{s} = ", .{ff.name});
+                try writeValue(w, ff.type, comptime kindOf(ff.name), v, true);
                 try w.writeByte('\n');
             }
         }
@@ -1614,6 +1784,8 @@ pub const Changes = struct {
     agent_mcp: bool = false,
     providers: bool = false,
     secrets: bool = false,
+    profiles: bool = false,
+    projects: bool = false,
 
     pub fn any(c: Changes) bool {
         inline for (std.meta.fields(Changes)) |f| if (@field(c, f.name)) return true;
@@ -1714,6 +1886,7 @@ pub const default_template =
     \\inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = no limit
     \\pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
     \\swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
+    \\profile = ""               # default [profiles.<name>] for spawn; "" = the values above
     \\
     \\[scheduler]
     \\policy = "fair-share"
@@ -1875,6 +2048,24 @@ pub const default_template =
     \\# file = "/etc/pelican/secrets/github"
     \\# hosts = ["github.com"]
     \\# grant = ["project:web"]
+    \\
+    \\# Resource profiles (`pelican spawn <n> --profile <name>`; [instance] profile is
+    \\# the default). A key left out takes the [instance] value; every value is
+    \\# clamped to the [instance] maxima (memory_max, storage_max, pids_max, swap_max),
+    \\# raised to instance.memory_min, and cpu_max to host.cpu. Unknown keys are refused.
+    \\# `config reload` applies a changed profile to running instances (memory, cpu,
+    \\# pids, swap, storage and hibernate live; lifecycle and network at the next launch).
+    \\# [profiles.small]
+    \\# memory_min = "64MiB"       # guaranteed floor (the governor's memory_min)
+    \\# memory_max = "512MiB"      # memory size; --memory may ask within min..max
+    \\# storage_max = "2GiB"
+    \\# cpu_weight = 50
+    \\# cpu_max = 1.0              # cgroup cpu.max in CPUs; 0 = none
+    \\# pids_max = 512
+    \\# swap_max = "0"
+    \\# hibernate = true           # false = never evicted or parked by the governor
+    \\# lifecycle = "reactive"     # a name, used by [lifecycle] (later)
+    \\# network = "default"        # a name, used by [networks.*] (later)
     \\
 ;
 

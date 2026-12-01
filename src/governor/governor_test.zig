@@ -1784,3 +1784,27 @@ test "r181 overcommit: memory.max may exceed memory.high, but the highs alone fi
     for (p.limits) |l| over = over or l.max > l.high;
     try t.expect(over); // the residual: an instance may run past its high up to its max
 }
+
+test "dx-profiles: a pinned instance is never a victim (idle, budget, pressure); the next one is" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    var g = gov.Governor.init(budget6);
+    const b: gov.Budget = .{ .memory = 1 * GiB, .max_active = 64 };
+    const insts = [_]gov.Instance{
+        .{ .id = "a", .state = .idle, .last_active_ms = 1, .memory_min = 400 * MiB, .pinned = true },
+        .{ .id = "b", .state = .idle, .last_active_ms = 2, .memory_min = 400 * MiB },
+        .{ .id = "c", .state = .idle, .last_active_ms = 3, .memory_min = 400 * MiB },
+    };
+    const snap: gov.Snapshot = .{ .now_ms = 4, .budget = b, .settings = .{ .hibernation = false }, .instances = &insts };
+    const p = try g.plan(arena.allocator(), snap);
+    try checkInvariants(snap, p);
+    try expectIds(&.{"b"}, try ids(arena.allocator(), p.evict));
+    // Idle timeout: the pinned one stays.
+    var g2 = gov.Governor.init(budget6);
+    const idle = [_]gov.Instance{
+        .{ .id = "p", .state = .idle, .last_active_ms = 0, .pinned = true },
+        .{ .id = "q", .state = .idle, .last_active_ms = 0 },
+    };
+    const s2: gov.Snapshot = .{ .now_ms = 10_000_000, .budget = budget6, .instances = &idle };
+    try expectIds(&.{"q"}, try ids(arena.allocator(), (try g2.plan(arena.allocator(), s2)).evict));
+}
