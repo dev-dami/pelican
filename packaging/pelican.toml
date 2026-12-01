@@ -118,3 +118,20 @@ queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = nev
 # cpu_weight = 200         # optional, overrides instance.cpu_weight
 # allow_unsafe_operands = false   # true: allow ${...} operands without a "--" before them
 
+# Harness adapters: any executable as an agent (`pelican spawn <n> --agent <name>`).
+# claude and codex are built in; [agents.claude] command = "..." is the same as
+# agents.claude = "..." above (keep one). Example:
+# [agents.aider]
+# command = "/opt/aider/bin/aider"   # absolute, or a name in the daemon's PATH
+# args = ["--yes-always", "--message-file", "{prompt_file}"]
+# resume_args = []           # turns that resume a session; empty = args
+# env = ["AIDER_ANALYTICS=false"]
+# protocol = "text"          # pelican-jsonl (default) | text (each stdout line is text)
+# session = "per-turn"       # per-turn (persistent needs the process manager, not yet)
+# prompt = "file"            # argv ({prompt}) | stdin | file ({prompt_file})
+# session_id = "none"        # event (a pelican-jsonl session line) | none
+# result = "exit-code"       # event (a pelican-jsonl result line) | exit-code (0 = ok)
+# max_line = "256KiB"        # longest stdout line kept
+# Placeholders: {prompt} {prompt_file} {session} {model} {workspace} {home};
+# a token whose {session} or {model} is unset is dropped. No shell.
+
