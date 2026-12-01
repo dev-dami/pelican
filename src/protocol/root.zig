@@ -97,7 +97,7 @@ pub const Method = enum {
 };
 
 /// Features this daemon implements (hello/status `features`; ADR 0002).
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "profiles" };
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "profiles", "lifecycle" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {

@@ -645,6 +645,17 @@ When an agent is waiting on an external event and doesn't need its native proces
 
 For Claude Code and Codex agents, eviction takes the form of per-turn exec: no process between turns, the CLI's own session resume on the next turn, and admission limited by CPU as well as RAM. Suspend is `cgroup.freeze` for short holds. The measurements and the reasoning are in [ADR 0001: agent density](adr/0001-agent-density.md).
 
+**Lifecycle policies (dx-lifecycle, ADR 0002 §3).** Hibernation stays the mechanism; a per-instance policy picks which rungs and timers apply. `src/daemon/lifecycle.zig` resolves `[lifecycle.<name>]` (or a built-in mode name) at spawn, records it in the instance directory (`lifecycle`), and is the only writer of `governor.Instance.tier/park/idle_evict/idle_timeout_ms` (one `annotate` call in the snapshot builder). The governor's idle step honours `idle_evict` and the per-instance timeout; the park ladder parks only persistent instances (and those without a policy). Everything a policy does on its own runs in `lifecycle.tick` after the plan each daemon tick: ephemeral destroy (run ended, idle, `max_lifetime`), reactive and graceful-persistent idle hibernation, scheduled wake (`@every` on a grid anchored at spawn, or 5-field UTC cron) and sleep when the run ends, and graceful stops (SIGTERM to the instance's processes, then hibernate or destroy after `grace`). Timers are absolute wall times derived from the record, so a restart re-arms them. Resident instances are `pinned` (never a victim, counted in the non-evictable floor check at spawn); manual instances are never hibernated by idle and never auto-resumed. Pressure evictions stay the governor's for every mode except resident.
+
+| mode | park | idle → | wakes on | run ends |
+| --- | --- | --- | --- | --- |
+| ephemeral | no | destroy | – | destroy (or hibernate with `keep_workspace`) |
+| persistent | yes | hibernate | `limits.auto_wake` / request `wake` (v0.2) | keep |
+| reactive | no | hibernate | turn, exec (`auto_resume`, default on) | keep |
+| resident | no | never | – | keep |
+| scheduled | no | – | each `schedule` tick | hibernate |
+| manual | no | never | explicit `resume` only | keep |
+
 ## 10. Repository layout (target)
 
 ```

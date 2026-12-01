@@ -554,12 +554,12 @@ fn step(m: *Modules, a: std.mem.Allocator, name: []const u8, now: i64) void {
             }
             if (queued or in_turn) return;
             // Its run ended: the program exited, or the agent's turn did.
-            const ended = if (has_program) (!prog and (meta.state == .idle or evicted)) else e.saw_turn;
-            if (ended) {
-                if (evicted and end == .hibernate) return;
-                return stop(m, a, e, name, p, end, "its run ended", false);
-            }
-            if (prog and !evicted and now - meta.last_active_ms >= @as(i64, @intCast(idleTimeout(m, p))))
+            // Evicted (a daemon stop, pressure) is not an end: max_lifetime
+            // or idle_timeout still apply.
+            const ended = if (has_program) (!prog and meta.state == .idle) else e.saw_turn;
+            if (ended) return stop(m, a, e, name, p, end, "its run ended", false);
+            if (evicted and end == .hibernate) return;
+            if (now - meta.last_active_ms >= @as(i64, @intCast(idleTimeout(m, p))))
                 return stop(m, a, e, name, p, end, "idle_timeout", prog);
         },
         .reactive => {

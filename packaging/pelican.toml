@@ -41,6 +41,7 @@ inodes_max = 1000000       # files+dirs per instance under the same quota; 0 = n
 pids_max = 4096            # cgroup pids.max: caps a fork bomb per instance
 swap_max = "0"             # cgroup memory.swap.max; "0" = no swap, OOM-kill instead
 profile = ""               # default [profiles.<name>] for spawn; "" = the values above
+lifecycle = ""             # default lifecycle policy for spawn; "" = persistent (v0.2)
 
 [scheduler]
 policy = "fair-share"
@@ -193,6 +194,30 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # pids_max = 512
 # swap_max = "0"
 # hibernate = true           # false = never evicted or parked by the governor
-# lifecycle = "reactive"     # a name, used by [lifecycle] (later)
+# lifecycle = "reactive"     # a [lifecycle.<name>] or a built-in mode name
 # network = "default"        # a name, used by [networks.*] (later)
+
+# Lifecycle policies (`pelican spawn <n> --lifecycle <name>`; else the profile's
+# lifecycle, else [instance] lifecycle; none = persistent, the v0.2 behaviour).
+# The mode names ephemeral, persistent, reactive, resident, scheduled and manual
+# are built-in policies; a table of the same name overrides one. Unknown keys
+# and unknown names are refused.
+#   ephemeral   destroyed when its program exits (or its first turn ends), at
+#               idle_timeout, or at max_lifetime (keep_workspace: hibernated)
+#   persistent  idle -> park -> hibernate after idle_timeout; pressure evicts
+#   reactive    never parked; hibernated after idle_timeout; a turn or exec
+#               resumes it (auto_resume, default true)
+#   resident    never parked, never evicted (counts in the non-evictable floor)
+#   scheduled   wakes on `schedule`, runs its program, hibernates when it exits
+#   manual      never hibernated by idle, never auto-resumed (`pelican resume`)
+# [lifecycle.nightly]
+# mode = "scheduled"
+# schedule = "0 3 * * *"     # 5-field cron (UTC) or "@every 10m"
+# idle_timeout = "5m"        # default hibernation.idle_timeout
+# auto_resume = true         # default: reactive true, manual false, else limits.auto_wake
+# eviction = "graceful"      # graceful (SIGTERM, wait grace, kill) | immediate
+# grace = "10s"
+# max_lifetime = "1h"        # ephemeral only
+# keep_workspace = false     # ephemeral only: hibernate instead of destroy
+
 
