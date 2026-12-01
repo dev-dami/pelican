@@ -611,6 +611,7 @@ pub const Tree = struct {
         var adopted: std.ArrayList(Group) = .empty;
         errdefer for (adopted.items) |*g| g.close();
         var killed: std.ArrayList([]const u8) = .empty;
+        var emptied: std.ArrayList([]const u8) = .empty;
         var failed: std.ArrayList(Recovery.Failure) = .empty;
         var foreign: std.ArrayList([]const u8) = .empty;
         const names = try subdirNames(arena, t.base.fd);
@@ -647,6 +648,8 @@ pub const Tree = struct {
                 try adopted.append(arena, g);
                 continue;
             }
+            // Nothing ran there: a removal, not a kill (logged apart).
+            const populated = isPopulated(g) catch true;
             removeWait(g, timeout_ms) catch |e| {
                 g.close();
                 try failed.append(arena, .{ .leaf = leaf, .err = e });
@@ -654,11 +657,12 @@ pub const Tree = struct {
             };
             g.close();
             dropRecord(t.base.fd, t.mode, id, id_fd.ino);
-            try killed.append(arena, leaf);
+            try (if (populated) &killed else &emptied).append(arena, leaf);
         }
         rec.stale_records = try t.dropStaleRecords(arena);
         rec.adopted = adopted.items;
         rec.killed = killed.items;
+        rec.emptied = emptied.items;
         rec.failed = failed.items;
         rec.foreign = foreign.items;
         return rec;
@@ -712,8 +716,10 @@ pub const Recovery = struct {
     pub const Failure = struct { leaf: []const u8, err: Error };
     /// Re-adopted, owned handles (close them).
     adopted: []Group = &.{},
-    /// Leaves killed and removed.
+    /// Leaves that had processes: killed and removed.
     killed: []const []const u8 = &.{},
+    /// Leaves that were empty (no process): removed, nothing killed.
+    emptied: []const []const u8 = &.{},
     /// Provably ours, not kept, but removal failed (left in place).
     failed: []const Failure = &.{},
     /// Not provably ours: left untouched.
@@ -1733,6 +1739,100 @@ pub fn isPopulated(g: Group) Error!bool {
 /// SIGKILL every process in the group and its descendants (cgroup.kill).
 pub fn killAll(g: Group) Error!void {
     try fsE(fs.write(g.fd, "cgroup.kill", "1"));
+}
+
+/// Per-exec child groups `<instance>/exec-<seq>` (jf2-root2). The daemon
+/// starts every exec's leader inside one (CLONE_INTO_CGROUP), so a storage
+/// stop can kill exactly that exec's tree with cgroup.kill: membership
+/// follows descendants across setsid/double-fork and names no pid (no reuse
+/// race). The instance's main program stays in the instance group itself.
+/// No controller is ever enabled in an instance's subtree_control, so the
+/// no-internal-process rule does not apply; the instance's limits (memory,
+/// pids, cpu, freeze, kill) are hierarchical and still cover every exec.
+pub const exec_prefix = "exec-";
+
+/// Make `<g>/exec-<seq>` (the next free seq at or after `seq.*`, which is
+/// advanced) and return its dir fd (caller closes). Empty exec groups of
+/// earlier execs are removed first, so they never pile up.
+pub fn createExecGroup(g: Group, seq: *u64) Error!i32 {
+    sweepExecGroups(g.fd);
+    var tries: u32 = 0;
+    while (tries < 16) : (tries += 1) {
+        var b: [40]u8 = undefined;
+        const leaf = std.fmt.bufPrint(&b, exec_prefix ++ "{d}", .{seq.*}) catch unreachable;
+        seq.* +%= 1;
+        // An existing dir is never reused: it may hold another exec.
+        if (!try fsE(fs.mkdirAt(g.fd, leaf))) continue;
+        return fsE(fs.openDir(g.fd, leaf)) catch |e| {
+            fs.rmdirAt(g.fd, leaf) catch {};
+            return e;
+        };
+    }
+    return error.Exists;
+}
+
+/// rmdir every unpopulated `exec-*` child of `dfd` (the kernel refuses a
+/// populated one: Busy, left alone). Best effort.
+pub fn sweepExecGroups(dfd: i32) void {
+    const C = struct {
+        fn each(d: i32, child: []const u8) fs.Error!void {
+            if (!std.mem.startsWith(u8, child, exec_prefix)) return;
+            fs.rmdirAt(d, child) catch {};
+        }
+    };
+    fs.eachSubdir(dfd, dfd, C.each) catch {};
+}
+
+/// SIGKILL every process of an exec group and its descendants: cgroup.kill,
+/// or (kernel < 5.14) each pid pinned by a pidfd and re-checked as a member
+/// before the signal.
+pub fn killGroupFd(dfd: i32) Error!void {
+    fs.write(dfd, "cgroup.kill", "1") catch |e| switch (e) {
+        error.NotFound => return killPidsTree(dfd),
+        else => return errE(e),
+    };
+}
+
+/// f(ctx, line) for every line of cgroup.procs in the group `dfd` and in
+/// every group below it (exec groups included). Best effort.
+pub fn eachProcTree(dfd: i32, ctx: anytype, comptime f: fn (@TypeOf(ctx), []const u8) void) void {
+    fs.eachLine(dfd, "cgroup.procs", ctx, f) catch {};
+    const D = struct {
+        parent: i32,
+        c: @TypeOf(ctx),
+        fn each(d: @This(), child: []const u8) fs.Error!void {
+            const cfd = fs.openDir(d.parent, child) catch return;
+            defer fs.close(cfd);
+            eachProcTree(cfd, d.c, f);
+        }
+    };
+    fs.eachSubdir(dfd, D{ .parent = dfd, .c = ctx }, D.each) catch {};
+}
+
+/// Pids in the group and every group below it (exec groups included), up
+/// to out.len.
+pub fn procsTree(g: Group, out: []linux.pid_t) Error![]linux.pid_t {
+    var n: usize = (try procs(g, out)).len;
+    const D = struct {
+        parent: i32,
+        out: []linux.pid_t,
+        n: *usize,
+        fn each(c: @This(), child: []const u8) fs.Error!void {
+            const cfd = fs.openDir(c.parent, child) catch |e| switch (e) {
+                error.NotFound => return,
+                else => return e,
+            };
+            defer fs.close(cfd);
+            const sub: Group = .{ .path = "", .fd = cfd };
+            const got = procsTree(sub, c.out[c.n.*..]) catch |e| return toFs(e);
+            c.n.* += got.len;
+        }
+    };
+    fsE(fs.eachSubdir(g.fd, D{ .parent = g.fd, .out = out, .n = &n }, D.each)) catch |e| switch (e) {
+        error.NotFound => {},
+        else => return e,
+    };
+    return out[0..n];
 }
 
 pub const RemoveOptions = struct {

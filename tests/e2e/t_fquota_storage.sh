@@ -126,11 +126,16 @@ diag()  { sed 's/^/# /' <<<"$*"; }
 P()     { timeout 60 "$PELICAN" "$@"; }
 
 # $1 = tag (dir under $work, cgroup suffix), $2 = data dir, $3 = storage_max, $4 = host.storage
+# The hard path names its data dir with runtime.data_dir in the config, as
+# INSTALL's hard-quota recipe says (jf2-root2), not PELICAN_DATA_DIR.
+cfg_dd=""
 start_daemon() {
   local tag="$1"
   export PELICAN_CONFIG_DIR="$work/$tag/etc" PELICAN_DATA_DIR="$2" PELICAN_RUN_DIR="$work/$tag/run"
   mkdir -p "$PELICAN_CONFIG_DIR" "$PELICAN_DATA_DIR" "$PELICAN_RUN_DIR"
   chmod 700 "$PELICAN_RUN_DIR" "$PELICAN_DATA_DIR"
+  cfg_dd=""
+  if [[ $tag == hard ]]; then cfg_dd="$2"; unset PELICAN_DATA_DIR; fi
   write_config "$3" "$4"
   local dargs=(daemon --foreground)
   [[ $is_root -eq 1 ]] && dargs+=(--cgroup-root "$cg_base-$tag")
@@ -151,6 +156,7 @@ write_config() {
     printf '[host]\nstorage = "%s"\n\n[instance]\nstorage_max = "%s"\n' "$2" "$1"
     [[ -n "${3:-}" ]] && printf 'inodes_max = %s\n' "$3"
     [[ $is_root -eq 1 ]] && printf '\n[security]\nsandbox_user = "%s"\n' "$sb"
+    [[ -n "$cfg_dd" ]] && printf '\n[runtime]\ndata_dir = "%s"\n' "$cfg_dd"
   } >"$PELICAN_CONFIG_DIR/pelican.toml"
 }
 
@@ -166,7 +172,8 @@ await_after() {
 
 freeze_state() { # $1 = instance; prints 1/0, or "none" without a cgroup
   local f
-  f="$(find "$cg_base-$2" -path "*$1*" -name cgroup.freeze 2>/dev/null | head -1)"
+  # The instance group itself, not one of its exec-<seq> children (jf2-root2).
+  f="$(find "$cg_base-$2" -path "*$1*" -not -path "*/exec-*" -name cgroup.freeze 2>/dev/null | head -1)"
   [[ -n "$f" ]] && cat "$f" || echo none
 }
 
@@ -201,7 +208,7 @@ else notok "instance.storage_exceeded"; diag "rc=$arc $(cat "$work/ex1.out")"; f
 st="$(P status q1 2>&1)"
 if [[ $is_root -eq 1 ]]; then
   grep -q 'OVER LIMIT: frozen, exec refused (storage_max)' <<<"$st" && ok "status q1: over limit, frozen, reason" || { notok "status q1 over limit"; diag "$st"; }
-  fz="$(freeze_state q1 soft)"; [[ "$fz" == 1 ]] && ok "instance cgroup frozen" || notok "instance cgroup frozen (cgroup.freeze=$fz)"
+  fz="$(freeze_state q1 soft)"; [[ "$fz" == 1 ]] && ok "instance cgroup frozen" || { notok "instance cgroup frozen (cgroup.freeze=$fz)"; diag "$(find "$cg_base-soft" -name cgroup.freeze -exec grep -H . {} + 2>&1)"; }
 else
   grep -q 'OVER LIMIT: evicted, exec refused (storage_max)' <<<"$st" && ok "no freezer (rootless, no cgroup): evicted instead" || { notok "rootless eviction"; diag "$st"; }
   out="$(P resume q1 2>&1)"; rc=$?
@@ -256,8 +263,13 @@ await_after instance.storage_exceeded "$work/ex2.out" P exec q1 -- dd if=/dev/ze
 arc=$?
 [[ $arc -eq 0 ]] && ok "over the limit again" || { notok "over again"; diag "$(cat "$work/ex2.out")"; }
 write_config 40MiB 64MiB
-await_after instance.storage_ok "$work/ok2.out" P config reload
-arc=$?
+P await instance.storage_ok --timeout 20s >"$work/ok2.out" 2>&1 & ap=$!
+sleep 0.3
+P config reload >/dev/null 2>&1
+# jf2-root2: the verdict follows the new limit at once, not at the next scan.
+st_now="$(P status q1 2>&1)"; ex_now="$(P exec q1 -- echo now 2>&1)"
+wait "$ap"; arc=$?
+if ! grep -q 'OVER LIMIT' <<<"$st_now" && ! grep -q 'over its storage limit' <<<"$ex_now"; then ok "right after the reload: status not over the limit, exec not refused for storage"; else notok "verdict lags the reload"; diag "$st_now"; diag "$ex_now"; fi
 revive q1
 out="$(P exec q1 -- echo alive 2>&1)"
 if [[ $arc -eq 0 && "$out" == alive ]]; then ok "reload raising storage_max: storage_ok, exec works"; else notok "recover by reload"; diag "await rc=$arc $(cat "$work/ok2.out")"; diag "$out"; fi
@@ -319,6 +331,8 @@ else
   if [[ $loop_ok -eq 1 ]]; then
     diag "hard path on a loop-mounted $loop_fs with prjquota"
     if start_daemon hard "$loop_mnt/data" 20MiB 100MiB; then ok "daemon up (prjquota data dir)"; else notok "daemon up (hard)"; fi
+    sj="$(P status --json 2>&1)"
+    grep -qF "\"data_dir\":\"$loop_mnt/data\"" <<<"$sj" && ok "runtime.data_dir in the config is the data dir (status shows it)" || { notok "runtime.data_dir honoured"; diag "$sj"; }
     P image create minimal >/dev/null 2>&1 || diag "image create minimal failed (hard)"
     st="$(P status 2>&1)"
     if grep -q '^storage: hard (project quota)' <<<"$st"; then ok "status reports the hard mechanism"; else notok "status reports hard"; diag "$st"; fi
@@ -332,6 +346,9 @@ else
     if [[ $arc -eq 0 ]] && grep -q '"mode":"hard"' "$work/hx.out"; then ok "instance.storage_exceeded (hard)"; else notok "storage_exceeded hard"; diag "$(cat "$work/hx.out")"; fi
     st="$(P status h1 2>&1)"
     grep -Eq '^storage: (19\.[0-9]|20)(\.[0-9])?MiB / 20MiB \(hard' <<<"$st" && ok "status h1: exact usage from the kernel" || { notok "status h1 hard usage"; diag "$st"; }
+    # jf2-root2: at the project limit ENOSPC/EDQUOT is the instance's limit, not a full disk.
+    out="$(head -c 4194304 /dev/zero | P write h1 wq.bin 2>&1)"; rc=$?
+    if [[ $rc -ne 0 ]] && grep -q 'storage limit' <<<"$out" && ! grep -q 'no space left on device' <<<"$out"; then ok "a write at the project limit names the instance storage limit, not a full disk"; else notok "write at the project limit message"; diag "rc=$rc $out"; fi
     write_config 64MiB 100MiB
     P config reload >/dev/null 2>&1
     out="$(P exec h1 -- dd if=/dev/zero of=b bs=1M count=30 2>&1)"; rc=$?

@@ -6,7 +6,8 @@ const linux = std.os.linux;
 const be = @import("backend.zig");
 const protocol = @import("../protocol/root.zig");
 
-pub const Error = error{ BadPath, PathEscapes, NotRegularFile, IsDir, NotFound, AccessDenied, TooLarge, NoSpace, IoFailed, OutOfMemory, Exists, ChownFailed };
+/// NoSpace = ENOSPC, DiskQuota = EDQUOT (kept apart: jf2-root2).
+pub const Error = error{ BadPath, PathEscapes, NotRegularFile, IsDir, NotFound, AccessDenied, TooLarge, NoSpace, DiskQuota, IoFailed, OutOfMemory, Exists, ChownFailed };
 
 // ---- raw fd helpers ----
 
@@ -65,7 +66,8 @@ fn mapErrno(e: linux.E) Error {
         .ACCES, .PERM, .ROFS => error.AccessDenied,
         .ISDIR => error.IsDir,
         .NXIO, .NODEV, .TXTBSY => error.NotRegularFile,
-        .NOSPC, .DQUOT => error.NoSpace,
+        .NOSPC => error.NoSpace,
+        .DQUOT => error.DiskQuota,
         .FBIG => error.TooLarge,
         .NAMETOOLONG, .INVAL => error.BadPath,
         .NOMEM => error.OutOfMemory,
@@ -279,13 +281,13 @@ fn checkRel(rel: []const u8) Error![]const u8 {
     return be.safeRelPath(rel) orelse error.BadPath;
 }
 
-fn failFor(comptime T: type, a: std.mem.Allocator, what: []const u8, rel: []const u8, e: Error) be.Outcome(T) {
+pub fn failFor(comptime T: type, a: std.mem.Allocator, what: []const u8, rel: []const u8, e: Error) be.Outcome(T) {
     const c: []const u8 = switch (e) {
         error.PathEscapes, error.AccessDenied => protocol.code.permission_denied,
         error.NotFound => protocol.code.not_found,
         error.BadPath, error.NotRegularFile, error.IsDir => protocol.code.bad_params,
         error.TooLarge => protocol.code.too_large,
-        error.NoSpace => protocol.code.limit_reached,
+        error.NoSpace, error.DiskQuota => protocol.code.limit_reached,
         else => protocol.code.internal,
     };
     const why: []const u8 = switch (e) {
@@ -296,6 +298,7 @@ fn failFor(comptime T: type, a: std.mem.Allocator, what: []const u8, rel: []cons
         error.NotFound => "no such file",
         error.AccessDenied => "permission denied",
         error.NoSpace => "no space left",
+        error.DiskQuota => "disk quota exceeded",
         error.TooLarge => "file too large",
         error.ChownFailed => "cannot give it to the instance's owner (chown failed); nothing was written",
         else => @errorName(e),
@@ -351,6 +354,93 @@ fn handTo(fd: i32, own: Owner, mode: u32) Error!void {
 pub fn writeIn(a: std.mem.Allocator, ws: i32, rel: []const u8, data: []const u8, append: bool, owner: ?Owner) be.Outcome(u64) {
     writeInner(ws, rel, data, append, owner) catch |e| return failFor(u64, a, "write", rel, e);
     return .{ .ok = data.len };
+}
+
+/// `writeIn` with the error itself (the daemon words ENOSPC / EDQUOT).
+pub fn writeInRaw(ws: i32, rel: []const u8, data: []const u8, append: bool, owner: ?Owner) Error!void {
+    return writeInner(ws, rel, data, append, owner);
+}
+
+/// Why `truncateHomeAs` refused (exit code of its helper; 0 = emptied).
+pub const TruncateRefusal = enum(u8) {
+    ok = 0,
+    not_found = 10,
+    escapes = 11,
+    not_regular = 12,
+    hard_linked = 13,
+    wrong_owner = 14,
+    access_denied = 15,
+    drop_failed = 16,
+    failed = 17,
+
+    pub fn message(r: TruncateRefusal) []const u8 {
+        return switch (r) {
+            .ok => "emptied",
+            .not_found => "no such file (write --home only empties a file that exists; it never creates one)",
+            .escapes => "path leaves the agent home or goes through a symlink; refused",
+            .not_regular => "not a regular file; refused",
+            .hard_linked => "file has more than one hard link (it may be a host file linked in); refused, left untouched",
+            .wrong_owner => "file is not owned by the instance; refused, left untouched",
+            .access_denied => "permission denied for the instance's user",
+            .drop_failed => "cannot switch to the instance's user; nothing was done",
+            .failed => "truncate failed",
+        };
+    }
+};
+
+/// Empty the existing file `rel` beneath the agent home `home` (jf2-root2,
+/// `write --home`). A forked helper drops to the instance's credentials
+/// first (`as`: setgroups(0), gid, uid; null = keep ours, rootless), then
+/// does ONE home-relative openat2(RESOLVE_BENEATH|NO_SYMLINKS|NO_MAGICLINKS)
+/// with O_WRONLY|O_NOFOLLOW (never O_CREAT: nothing is ever created), and
+/// truncates only when the opened fd is a regular file with one link owned
+/// by `owner_uid`. Path checks run as the instance, so the daemon's own
+/// privileges never reach a file the instance could not have emptied.
+pub fn truncateHomeAs(home: i32, rel_in: []const u8, as: ?Owner, owner_uid: u32) Error!TruncateRefusal {
+    const rel = try checkRel(rel_in);
+    var b: [4097]u8 = undefined;
+    const path = try toZ(&b, rel);
+    const pid = linux.fork();
+    switch (linux.errno(pid)) {
+        .SUCCESS => {},
+        else => return error.IoFailed,
+    }
+    if (pid == 0) linux.exit_group(@intFromEnum(truncateChild(home, path, as, owner_uid)));
+    var st: u32 = 0;
+    while (true) {
+        const w = linux.waitpid(@intCast(pid), &st, 0);
+        if (linux.errno(w) == .INTR) continue;
+        if (linux.errno(w) != .SUCCESS) return error.IoFailed;
+        break;
+    }
+    if (!linux.W.IFEXITED(st)) return error.IoFailed;
+    return std.enums.fromInt(TruncateRefusal, linux.W.EXITSTATUS(st)) orelse error.IoFailed;
+}
+
+/// Child side of `truncateHomeAs`: raw syscalls only, then exit.
+fn truncateChild(home: i32, path: [*:0]const u8, as: ?Owner, owner_uid: u32) TruncateRefusal {
+    if (as) |o| {
+        const no_groups = [0]linux.gid_t{};
+        if (linux.errno(linux.setgroups(0, &no_groups)) != .SUCCESS) return .drop_failed;
+        if (linux.errno(linux.setresgid(o.gid, o.gid, o.gid)) != .SUCCESS) return .drop_failed;
+        if (linux.errno(linux.setresuid(o.uid, o.uid, o.uid)) != .SUCCESS) return .drop_failed;
+    }
+    const r = openat2(home, path, .{ .ACCMODE = .WRONLY, .NOFOLLOW = true, .CLOEXEC = true, .NOCTTY = true, .NONBLOCK = true }, 0, resolve_strict);
+    switch (linux.errno(r)) {
+        .SUCCESS => {},
+        .NOENT, .NOTDIR => return .not_found,
+        .LOOP, .XDEV => return .escapes,
+        .ACCES, .PERM => return .access_denied,
+        .ISDIR, .NXIO, .TXTBSY => return .not_regular,
+        else => return .failed,
+    }
+    const fd: i32 = @intCast(r);
+    const st = fstat(fd) catch return .failed;
+    if (!linux.S.ISREG(st.mode)) return .not_regular;
+    if (st.nlink != 1) return .hard_linked;
+    if (st.uid != owner_uid) return .wrong_owner;
+    if (linux.errno(linux.ftruncate(fd, 0)) != .SUCCESS) return .failed;
+    return .ok;
 }
 
 /// Something this write created, to undo if handing it over fails. The
@@ -544,6 +634,59 @@ fn ownerOf(a: std.mem.Allocator, root: []const u8, rel: []const u8) !Stat {
     var b: [512]u8 = undefined;
     const st = try lstatAt(linux.AT.FDCWD, z(&b, try std.fs.path.join(a, &.{ root, rel })));
     return st orelse error.FileNotFound;
+}
+
+test "jf2-root2: write --home empties only an instance-owned single-link regular file, as the instance; symlink, hard link, missing file refused and untouched (real, root)" {
+    if (linux.geteuid() != 0) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const root = try tmpDir(a, "home");
+    defer cwd.deleteTree(io, root) catch {};
+    const home = try std.fs.path.join(a, &.{ root, "home" });
+    const host = try std.fs.path.join(a, &.{ root, "host-secret" });
+    try cwd.createDirPath(io, home);
+    try cwd.writeFile(io, .{ .sub_path = host, .data = "host data" });
+    const own: Owner = .{ .uid = 4261, .gid = 4262 };
+    var b: [512]u8 = undefined;
+    _ = linux.chown(z(&b, home), own.uid, own.gid);
+    const big = try std.fs.path.join(a, &.{ home, "big.log" });
+    try cwd.writeFile(io, .{ .sub_path = big, .data = "x" ** 4096 });
+    _ = linux.chown(z(&b, big), own.uid, own.gid);
+    try symlink(host, try std.fs.path.join(a, &.{ home, "lnk" }));
+    var b2: [512]u8 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.link(z(&b, host), z(&b2, try std.fs.path.join(a, &.{ home, "hl" })))));
+    // A host file chowned to the instance and hard-linked in: still refused.
+    const host2 = try std.fs.path.join(a, &.{ root, "host-owned-by-inst" });
+    try cwd.writeFile(io, .{ .sub_path = host2, .data = "keep me" });
+    _ = linux.chown(z(&b, host2), own.uid, own.gid);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.link(z(&b, host2), z(&b2, try std.fs.path.join(a, &.{ home, "hl2" })))));
+    const rootf = try std.fs.path.join(a, &.{ home, "root-file" });
+    try cwd.writeFile(io, .{ .sub_path = rootf, .data = "root" });
+    _ = linux.chmod(z(&b, rootf), 0o666);
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ home, "dir" }));
+    const hfd = try openDirNoFollow(home);
+    defer closeFd(hfd);
+    try testing.expectEqual(TruncateRefusal.escapes, try truncateHomeAs(hfd, "lnk", own, own.uid));
+    // A root-owned host file linked in: the instance cannot even open it.
+    try testing.expectEqual(TruncateRefusal.access_denied, try truncateHomeAs(hfd, "hl", own, own.uid));
+    try testing.expectEqual(TruncateRefusal.hard_linked, try truncateHomeAs(hfd, "hl2", own, own.uid));
+    try testing.expectEqual(TruncateRefusal.wrong_owner, try truncateHomeAs(hfd, "root-file", own, own.uid));
+    try testing.expectEqual(TruncateRefusal.not_found, try truncateHomeAs(hfd, "missing/new.txt", own, own.uid));
+    try testing.expectEqual(TruncateRefusal.not_found, try truncateHomeAs(hfd, "missing.txt", own, own.uid));
+    try testing.expectEqual(TruncateRefusal.not_regular, try truncateHomeAs(hfd, "dir", own, own.uid));
+    try testing.expectError(error.BadPath, truncateHomeAs(hfd, "../host-secret", own, own.uid));
+    // Nothing was created, no host file touched.
+    try testing.expect((try lstatAt(linux.AT.FDCWD, z(&b, try std.fs.path.join(a, &.{ home, "missing.txt" })))) == null);
+    try testing.expect((try lstatAt(linux.AT.FDCWD, z(&b, try std.fs.path.join(a, &.{ home, "missing" })))) == null);
+    try testing.expectEqual(@as(u64, 9), (try ownerOf(a, root, "host-secret")).size);
+    try testing.expectEqual(@as(u64, 7), (try ownerOf(a, root, "host-owned-by-inst")).size);
+    try testing.expectEqual(@as(u64, 4), (try ownerOf(a, home, "root-file")).size);
+    // The instance's own file is emptied.
+    try testing.expectEqual(TruncateRefusal.ok, try truncateHomeAs(hfd, "big.log", own, own.uid));
+    try testing.expectEqual(@as(u64, 0), (try ownerOf(a, home, "big.log")).size);
 }
 
 test "workspace write with an owner: every created file and dir is fchown'ed to it, mode set regardless of umask" {

@@ -29,6 +29,8 @@ const modules = @import("modules.zig");
 const park_mod = @import("park.zig");
 const egress = @import("../egress/root.zig");
 const admission = @import("admission.zig");
+const storage = @import("storage.zig");
+const store = @import("../store/root.zig");
 const Modules = modules.Modules;
 
 /// Instances with a turn running now (names owned by their Turn).
@@ -159,7 +161,7 @@ fn printable(s: []const u8) bool {
 
 /// Write `agent.json` atomically (tmp + fsync + rename) beneath the data dir.
 pub fn writeMeta(m: *Modules, a: std.mem.Allocator, name: []const u8, meta: Meta) !void {
-    const blob = try std.json.Stringify.valueAlloc(a, meta, .{ .emit_null_optional_fields = false });
+    const blob = try metaJson(a, meta);
     var tb: [160]u8 = undefined;
     var fb: [160]u8 = undefined;
     const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/agent.json.tmp", .{name}) catch return error.BadPath;
@@ -174,6 +176,11 @@ pub fn writeMeta(m: *Modules, a: std.mem.Allocator, name: []const u8, meta: Meta
     if (linux.errno(fs) != .SUCCESS) return ioErr(linux.errno(fs), error.IoFailed);
     const rn = linux.renameat(m.data_fd, tmp, m.data_fd, fin);
     if (linux.errno(rn) != .SUCCESS) return ioErr(linux.errno(rn), error.IoFailed);
+}
+
+/// `agent.json`'s bytes for `meta`.
+pub fn metaJson(a: std.mem.Allocator, meta: Meta) ![]u8 {
+    return std.json.Stringify.valueAlloc(a, meta, .{ .emit_null_optional_fields = false });
 }
 
 /// Read `agent.json`; null = not an agent instance.
@@ -368,7 +375,7 @@ pub fn resolveBin(m: *Modules, a: std.mem.Allocator, kind: agents.Kind) ![]const
 }
 
 /// A variable of the daemon's own environment (/proc/self/environ).
-fn procEnv(a: std.mem.Allocator, key: []const u8) ?[]const u8 {
+pub fn procEnv(a: std.mem.Allocator, key: []const u8) ?[]const u8 {
     const r = linux.open("/proc/self/environ", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(r) != .SUCCESS) return null;
     const fd: i32 = @intCast(r);
@@ -431,6 +438,18 @@ pub fn setMarker(m: *Modules, name: []const u8, file: []const u8, on: bool) bool
         .SUCCESS, .NOENT => true,
         else => false,
     };
+}
+
+/// `setMarker`, durably: after the create/unlink the instance dir is
+/// fsynced, so a crash right after cannot bring the old state back.
+pub fn setMarkerDurable(m: *Modules, name: []const u8, file: []const u8, on: bool) bool {
+    if (on) return writeMarker(m, name, file, "", true);
+    if (!setMarker(m, name, file, false)) return false;
+    var db: [160]u8 = undefined;
+    const dir = std.fmt.bufPrint(&db, "instances/{s}", .{name}) catch return false;
+    const dfd = openSubdir(m.data_fd, dir) orelse return false;
+    defer fsx.closeFd(dfd);
+    return linux.errno(linux.fsync(dfd)) == .SUCCESS;
 }
 
 /// Write a marker's content (truncating). `durable`: the file and its
@@ -498,6 +517,94 @@ pub fn resultRecorded(m: *Modules, name: []const u8, seq: u64) void {
     if (!writeMarker(m, name, turn_running_file, c, false)) return;
     const k = m.gpa.dupe(u8, name) catch return;
     m.turn_markers.append(m.gpa, .{ .name = k, .seq = seq }) catch m.gpa.free(k);
+}
+
+/// The instance's last turn result, kept beside agent.json so `await
+/// --until result`, `status` and `list` still show it after a restart
+/// (jf2-chaos2). One small JSON object, replaced (tmp + rename) per result.
+pub const last_result_file = "last_result";
+const max_last_result_bytes = 4096;
+
+/// Save `<inst>.agent.result`'s ok/error/message as the instance's last
+/// result. Best effort (the journal holds the event either way).
+pub fn saveLastResult(m: *Modules, name: []const u8, payload: ?std.json.Value, ended_ms: i64) void {
+    const pl = payload orelse return;
+    var buf: [max_last_result_bytes]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const a = fba.allocator();
+    const Rec = struct { ok: bool, @"error": []const u8, message: []const u8, ended_ms: i64 };
+    const msg = protocol.getStr(pl, "message") orelse "";
+    const rec: Rec = .{
+        .ok = protocol.getBool(pl, "ok") orelse false,
+        .@"error" = utf8Prefix(protocol.getStr(pl, "error") orelse "", 256),
+        .message = utf8Prefix(msg, 1024),
+        .ended_ms = ended_ms,
+    };
+    const blob = std.json.Stringify.valueAlloc(a, rec, .{}) catch return;
+    var tb: [192]u8 = undefined;
+    var fb: [192]u8 = undefined;
+    const tmp = markerPath(&tb, name, last_result_file ++ ".tmp") orelse return;
+    const fin = markerPath(&fb, name, last_result_file) orelse return;
+    // Durable (file + dir fsync) before the rename: it is written before
+    // turn.running records the result's seq (resultRecorded), so a
+    // restart that finds the seq recorded also finds this result.
+    if (!writeMarker(m, name, last_result_file ++ ".tmp", blob, true)) return;
+    if (linux.errno(linux.renameat(m.data_fd, tmp, m.data_fd, fin)) != .SUCCESS) _ = linux.unlinkat(m.data_fd, tmp, 0);
+}
+
+/// A saved last result (saveLastResult), allocated in `a`; null = none or
+/// unreadable.
+pub const SavedResult = struct { payload: std.json.Value, ended_ms: i64 };
+pub fn loadLastResult(m: *Modules, a: std.mem.Allocator, name: []const u8) ?SavedResult {
+    var fb: [192]u8 = undefined;
+    const fin = markerPath(&fb, name, last_result_file) orelse return null;
+    // NONBLOCK: a FIFO planted there never stalls the daemon's start.
+    const r = fsx.openat2(m.data_fd, fin.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0, fsx.resolve_strict);
+    if (linux.errno(r) != .SUCCESS) return null;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    // A regular file of the daemon's own, within the cap; anything else
+    // is not one the daemon wrote and is ignored.
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .UID = true, .SIZE = true }, &st)) != .SUCCESS) return null;
+    if (!lastResultFileOk(st.mode, st.uid, st.size, linux.geteuid())) return null;
+    // One byte over the cap is read to catch a file that grew since.
+    const buf = a.alloc(u8, max_last_result_bytes + 1) catch return null;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        n += rc;
+    }
+    if (n > max_last_result_bytes) return null;
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, buf[0..n], .{ .allocate = .alloc_always }) catch return null;
+    if (v != .object) return null;
+    const ended: i64 = if (v.object.get("ended_ms")) |e| (if (e == .integer) e.integer else 0) else 0;
+    return .{ .payload = v, .ended_ms = ended };
+}
+
+/// At most `n` bytes of `s`, never cutting a UTF-8 sequence.
+fn utf8Prefix(s: []const u8, n: usize) []const u8 {
+    if (s.len <= n) return s;
+    var k = n;
+    while (k > 0 and (s[k] & 0xC0) == 0x80) k -= 1;
+    return s[0..k];
+}
+
+/// A last_result file the daemon may trust: regular, its own, at most
+/// max_last_result_bytes.
+fn lastResultFileOk(mode: u16, uid: u32, size: u64, euid: u32) bool {
+    return linux.S.ISREG(mode) and uid == euid and size <= max_last_result_bytes;
+}
+
+test "lastResultFileOk: regular, the daemon's own, within the 4 KiB cap" {
+    try std.testing.expect(lastResultFileOk(linux.S.IFREG | 0o600, 0, 120, 0));
+    try std.testing.expect(lastResultFileOk(linux.S.IFREG | 0o600, 0, max_last_result_bytes, 0));
+    try std.testing.expect(!lastResultFileOk(linux.S.IFREG | 0o600, 0, max_last_result_bytes + 1, 0));
+    try std.testing.expect(!lastResultFileOk(linux.S.IFREG | 0o600, 1000, 120, 0));
+    try std.testing.expect(!lastResultFileOk(linux.S.IFIFO | 0o600, 0, 0, 0));
+    try std.testing.expect(!lastResultFileOk(linux.S.IFDIR | 0o700, 0, 0, 0));
 }
 
 /// Remove turn markers whose recorded result is durable now (tick).
@@ -676,7 +783,7 @@ pub fn sessionFileExists(home_fd: i32, kind: agents.Kind, id: []const u8) bool {
 }
 
 /// The agent home, read-only (null: missing or not a plain dir).
-fn openHomeRo(m: *Modules, name: []const u8) ?i32 {
+pub fn openHomeRo(m: *Modules, name: []const u8) ?i32 {
     var b: [160]u8 = undefined;
     const rel = std.fmt.bufPrint(&b, "instances/{s}/agent", .{name}) catch return null;
     return openSubdir(m.data_fd, rel);
@@ -709,9 +816,64 @@ fn isDiskFull(e: anyerror) bool {
     return e == error.NoSpaceLeft or e == error.DiskQuota;
 }
 
-/// The message for a full disk (or quota), naming the data dir.
-fn diskFullMsg(m: *Modules, a: std.mem.Allocator, what: []const u8) be.Outcome(be.TurnHandle) {
-    return failMsg(a, protocol.code.limit_reached, "turn: {s}: no space left on device (data dir {s}); free space there and retry", .{ what, m.st.abs_dir });
+/// The message for a full disk (or quota) during instance `name`'s turn.
+fn diskFullMsg(m: *Modules, a: std.mem.Allocator, name: []const u8, what: []const u8, e: anyerror) be.Outcome(be.TurnHandle) {
+    return failMsg(a, protocol.code.limit_reached, "turn: {s}: {s}", .{ what, diskFullWhy(m, a, name, e) });
+}
+
+/// EDQUOT, or ENOSPC from an instance under a project quota at its limit
+/// (XFS says ENOSPC there): the instance's own storage limit, not a full
+/// disk (jf2-root2: the turn said "no space left on device" with 432M
+/// free). The project's live usage against its limit tells them apart.
+pub fn diskFullWhy(m: *Modules, a: std.mem.Allocator, name: []const u8, e: anyerror) []const u8 {
+    // Live kernel usage of the instance's project against the limits its
+    // quota holds (what the kernel enforces), bytes and inodes.
+    var live: ?Live = null;
+    if (m.stor.get(name)) |i| if (i.projid != 0) {
+        const kl = storage.effective(i, m.storageLimitsPub());
+        if (store.quota.usage(m.data_fd, i.projid)) |u| {
+            live = .{ .bytes = u.bytes, .inodes = u.inodes, .limit = kl };
+        } else |_| {}
+    };
+    return switch (fullKind(e, live)) {
+        .bytes => std.fmt.allocPrint(a, "instance storage limit reached ({f} of storage_max {f}); free space in the instance (`pelican status {s}` lists the ways) or raise instance.storage_max and run `pelican config reload`", .{ storage.Human{ .b = live.?.bytes }, storage.Human{ .b = live.?.limit.bytes }, name }) catch "instance storage limit reached (storage_max)",
+        .inodes => std.fmt.allocPrint(a, "instance file count limit reached ({d} of inodes_max {d} files and dirs; space is not the problem); delete files in the instance (`pelican status {s}` lists the ways) or raise instance.inodes_max and run `pelican config reload`", .{ live.?.inodes, live.?.limit.inodes, name }) catch "instance file count limit reached (inodes_max)",
+        .host_quota => std.fmt.allocPrint(a, "disk quota exceeded on the data dir {s}: a host quota, not instance '{s}''s own storage limit; free space or raise that quota", .{ m.st.abs_dir, name }) catch "disk quota exceeded (host quota)",
+        .disk => std.fmt.allocPrint(a, "no space left on device (data dir {s}); free space there and retry", .{m.st.abs_dir}) catch "no space left on device",
+    };
+}
+
+/// A project's live kernel usage and the limits its quota holds.
+pub const Live = struct { bytes: u64, inodes: u64, limit: storage.Limits };
+
+pub const FullKind = enum { bytes, inodes, host_quota, disk };
+
+/// ENOSPC / EDQUOT: the instance's limit only when its live kernel usage
+/// is at an applied limit (bytes within XFS's slack of the cap, or inodes
+/// at the cap); otherwise EDQUOT is some other quota and ENOSPC a full
+/// filesystem. Never inferred from the error code alone.
+pub fn fullKind(e: anyerror, live: ?Live) FullKind {
+    if (live) |l| {
+        if (l.limit.bytes != 0 and l.bytes +| storage.hardSlack(l.limit.bytes) >= l.limit.bytes) return .bytes;
+        if (l.limit.inodes != 0 and l.inodes >= l.limit.inodes) return .inodes;
+    }
+    return if (e == error.DiskQuota) .host_quota else .disk;
+}
+
+test "jf2-root2: ENOSPC / EDQUOT name the instance limit only from live usage vs applied limits, inodes apart" {
+    const M: u64 = 1 << 20;
+    const lim: storage.Limits = .{ .bytes = 64 * M, .inodes = 100 };
+    try std.testing.expectEqual(FullKind.bytes, fullKind(error.NoSpaceLeft, .{ .bytes = 64 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.bytes, fullKind(error.DiskQuota, .{ .bytes = 63 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.inodes, fullKind(error.DiskQuota, .{ .bytes = 1 * M, .inodes = 100, .limit = lim }));
+    try std.testing.expectEqual(FullKind.inodes, fullKind(error.NoSpaceLeft, .{ .bytes = 1 * M, .inodes = 100, .limit = lim }));
+    // EDQUOT far from both limits (or no project): someone else's quota.
+    try std.testing.expectEqual(FullKind.host_quota, fullKind(error.DiskQuota, .{ .bytes = 1 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.host_quota, fullKind(error.DiskQuota, null));
+    try std.testing.expectEqual(FullKind.disk, fullKind(error.NoSpaceLeft, .{ .bytes = 1 * M, .inodes = 3, .limit = lim }));
+    try std.testing.expectEqual(FullKind.disk, fullKind(error.NoSpaceLeft, null));
+    // Unlimited inodes never match.
+    try std.testing.expectEqual(FullKind.disk, fullKind(error.NoSpaceLeft, .{ .bytes = 1 * M, .inodes = 1 << 30, .limit = .{ .bytes = 64 * M, .inodes = 0 } }));
 }
 
 // ---- agent home -------------------------------------------------------------
@@ -939,7 +1101,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     m.refreshLaunchRecord(a, name, m.specs.get(name) orelse .{}) catch |e| return be.fromError(H, a, "store", "launch record", e);
     const ids = m.instanceIds(name) catch |e| return be.fromError(H, a, "isolation", "instance ids", e);
     const home_fd = openHome(m, name, ids.uid, ids.gid) catch |e|
-        return if (isDiskFull(e)) diskFullMsg(m, a, "prepare the agent home") else be.fromError(H, a, "agent", "prepare agent home", e);
+        return if (isDiskFull(e)) diskFullMsg(m, a, name, "prepare the agent home", e) else be.fromError(H, a, "agent", "prepare agent home", e);
     defer fsx.closeFd(home_fd);
     // A stored session the CLI has no record of (an earlier turn killed
     // after printing its id, before writing it) cannot be resumed: drop it
@@ -981,7 +1143,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools or session id)"),
     };
     for (plan.files) |f| writeHomeFile(home_fd, f, ids.uid, ids.gid) catch |e|
-        return if (isDiskFull(e)) diskFullMsg(m, a, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home") else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
+        return if (isDiskFull(e)) diskFullMsg(m, a, name, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home", e) else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
     // API-key (gateway) mode: an auth.json left from codex_auth_json mode
     // would hold a live credential the gateway no longer stands in for.
     if (kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
@@ -1143,13 +1305,16 @@ pub const Turn = struct {
     /// Stopped by its instance (hibernate, destroy, storage): no longer in
     /// the registry; its end touches neither cgroup nor agent.json.
     detached: bool = false,
+    /// Killed by the storage stop (stopStart): the turn says so instead of
+    /// "exited on signal 9 without a result event" (jf2-root2).
+    storage_stop: bool = false,
     /// A stream session id that failed validation: the turn fails.
     bad_session: bool = false,
     /// Latest session id only (bounded, no arena growth).
     session_buf: [max_session]u8 = undefined,
     session_len: usize = 0,
     /// Latest result only; message in gpa, at most max_event_str bytes.
-    result: ?struct { ok: bool, message: []u8 } = null,
+    result: ?CliResult = null,
     /// The turn ended with an ok result (admission learns only from these).
     succeeded: bool = false,
     /// Its journaled `<inst>.agent.result` was handed out.
@@ -1175,6 +1340,10 @@ pub const Turn = struct {
     /// Monotonic ms of the last incremental usage save (persistUsage).
     usage_saved_ms: i64 = 0,
     usage_saved: gateway.Gateway.Snapshot = .{},
+    /// Why the daemon stopped this turn's instance (noteStop: a governor
+    /// eviction, an OOM kill it saw first); empty = unknown.
+    stop_why_buf: [stop_why_max]u8 = undefined,
+    stop_why_len: usize = 0,
 
     const vtable: be.TurnSink.VTable = .{ .stdout = onStdout, .stderr = onStderr, .finish = onFinish };
 
@@ -1502,23 +1671,54 @@ pub const Turn = struct {
         // Same instance (not stopped, not destroyed and respawned)?
         const same = !t.detached and if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
         if (!same) {
+            const alive = if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
+            // The CLI already reported success (journaled as the turn's
+            // result) before the instance was stopped: the agent's work is
+            // done and the stop only killed what was left of its process
+            // tree. The turn succeeds, so the reply agrees with the
+            // journaled result, last_result and `await` (jf2-chaos2).
+            if (doneBeforeStop(t.result_pushed, t.result)) {
+                const r = t.result.?;
+                var meta = t.meta;
+                if (gu) |u| if (u.requests > 0) addUsage(&meta, u);
+                const s = t.session();
+                var saved = false;
+                if (alive) {
+                    if (s) |sid| meta.session = sid;
+                    saved = s != null;
+                    writeMeta(m, a, t.name, meta) catch {
+                        saved = false;
+                    };
+                }
+                const why = stopMessage(a, t.stop_why_buf[0..t.stop_why_len], end);
+                m.say("turn on {s}: done ok=true; its instance was stopped right after the result ({s})", .{ t.name, why.msg });
+                var o = protocol.Obj.init(a);
+                o.str(a, "instance", a.dupe(u8, t.name) catch "") catch {};
+                o.str(a, "agent", @tagName(t.kind)) catch {};
+                o.boolean(a, "ok", true) catch {};
+                o.str(a, "message", a.dupe(u8, r.message) catch "") catch {};
+                if (s) |sid| o.str(a, "session", a.dupe(u8, sid) catch "") catch {};
+                o.boolean(a, "session_saved", saved) catch {};
+                o.int(a, "duration_ms", loop_mod.wallMs() - t.started_ms) catch {};
+                o.int(a, "tool_calls", t.tools) catch {};
+                o.str(a, "stopped_after_result", why.msg) catch {};
+                if (t.usage) |u| if (usageObj(a, u)) |uo| o.put(a, "usage", uo.value()) catch {} else |_| {};
+                if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
+                // (t.succeeded stays false: admission learns nothing from a
+                // process tree the governor killed.)
+                return .{ .events = out.items, .result = .{ .ok = o.value() } };
+            }
             // Hibernated or stopped (not destroyed): the tokens it spent still count.
             if (gu) |u| if (u.requests > 0) {
-                const alive = if (m.st.get(t.name)) |im| im.created_ms == t.created_ms else |_| false;
                 if (alive) {
                     var meta = t.meta;
                     addUsage(&meta, u);
                     writeMeta(m, a, t.name, meta) catch {};
                 }
             };
-            m.say("turn on {s}: ended after its instance was stopped or destroyed; nothing saved", .{t.name});
-            if (!t.result_pushed) {
-                var ro = protocol.Obj.init(a);
-                ro.boolean(a, "ok", false) catch {};
-                ro.str(a, "error", "instance stopped") catch {};
-                t.pushResult(a, &out, ro) catch {};
-            }
-            return fail(t, a, &out, protocol.code.invalid_state, "instance stopped (hibernated, destroyed or evicted) during the turn; its process tree was killed and nothing was saved");
+            const why = stopMessage(a, t.stop_why_buf[0..t.stop_why_len], end);
+            m.say("turn on {s}: ended after its instance was stopped or destroyed ({s}); nothing saved", .{ t.name, why.msg });
+            return fail(t, a, &out, why.code, why.msg);
         }
         // The next turn resumes this session only if the CLI can: it
         // reached a result (the session is written by then), or its
@@ -1549,7 +1749,7 @@ pub const Turn = struct {
             writeMeta(m, a, t.name, cm) catch |e| {
                 // Not cleared: a retry would fail the same way. Reported.
                 m.say("turn on {s}: cannot clear the lost session {s}: {s}; not retried", .{ t.name, sid, @errorName(e) });
-                const why = if (isDiskFull(e)) std.fmt.allocPrint(a, "no space left on device (data dir {s})", .{m.st.abs_dir}) catch "no space left on device" else @errorName(e);
+                const why = if (isDiskFull(e)) diskFullWhy(m, a, t.name, e) else @errorName(e);
                 return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} has no record of the stored session {s}, and clearing it failed ({s}); the turn was not retried", .{ @tagName(t.kind), sid, why }) catch "stored session lost; clearing it failed");
             };
             m.say("turn on {s}: {s} has no record of session {s}; cleared it, retrying once with a fresh session", .{ t.name, @tagName(t.kind), sid });
@@ -1571,7 +1771,7 @@ pub const Turn = struct {
                     if (new_session) persisted = false;
                     m.say("turn on {s}: cannot save agent.json (session, usage): {s}", .{ t.name, @errorName(e) });
                     var no = protocol.Obj.init(a);
-                    const why = if (isDiskFull(e)) std.fmt.allocPrint(a, "no space left on device (data dir {s})", .{m.st.abs_dir}) catch "no space left on device" else @errorName(e);
+                    const why = if (isDiskFull(e)) diskFullWhy(m, a, t.name, e) else @errorName(e);
                     no.str(a, "message", std.fmt.allocPrint(a, "the session and usage of this turn were not saved: {s}; the next turn resumes the previous session", .{why}) catch "the session and usage of this turn were not saved") catch {};
                     t.push(a, &out, "notice", no) catch {};
                 };
@@ -1599,6 +1799,11 @@ pub const Turn = struct {
             const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
             m.say("turn on {s}: killed: out of memory ({s})", .{ t.name, lim });
             return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} was killed: out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max){s}", .{ @tagName(t.kind), lim, tail_msg }) catch "killed: out of memory");
+        }
+        if (t.storage_stop and t.result == null) {
+            const msg = storageStopMsg(m, a, t.name);
+            m.say("turn on {s}: {s}", .{ t.name, msg });
+            return fail(t, a, &out, protocol.code.limit_reached, msg);
         }
         const r = t.result orelse {
             const how = if (!end.exited) "with an unknown status" else if (end.signal != 0) std.fmt.allocPrint(a, "on signal {d}", .{end.signal}) catch "on a signal" else std.fmt.allocPrint(a, "with code {d}", .{end.exit_code}) catch "";
@@ -1664,12 +1869,21 @@ pub fn stopFor(m: *Modules, name: []const u8) bool {
     return true;
 }
 
+/// Why a turn the storage stop killed ended: the instance's usage and limit.
+pub fn storageStopMsg(m: *Modules, a: std.mem.Allocator, name: []const u8) []const u8 {
+    const i = m.stor.get(name) orelse return "turn stopped: instance over its storage limit";
+    if (!i.exceeded and i.host_over)
+        return std.fmt.allocPrint(a, "turn stopped: host.storage exceeded (instances use {f} of {f}); see `pelican status {s}`", .{ storage.Human{ .b = m.stor.hostUsed() }, storage.Human{ .b = m.cfg.host.storage }, name }) catch "turn stopped: host.storage exceeded";
+    return std.fmt.allocPrint(a, "turn stopped: instance over its storage limit ({f} of {f}); see `pelican status {s}` for how to free space", .{ storage.Human{ .b = i.used }, storage.Human{ .b = m.cfg.instance.storage_max }, name }) catch "turn stopped: instance over its storage limit";
+}
+
 /// `stopFor` without waiting (the daemon loop's storage stop): revoke the
 /// gateway, SIGKILL the tree, and if it is already gone finish the turn.
 /// false = not gone yet; the caller calls again on a later tick (each call
 /// kills again, so a fork in flight is caught).
 pub fn stopStart(m: *Modules, name: []const u8) bool {
     const t = m.turns.map.get(name) orelse return true;
+    t.storage_stop = true;
     if (t.gw) |g| g.revoke();
     t.killTree();
     if (!t.treeGone()) return false;
@@ -1678,6 +1892,66 @@ pub fn stopStart(m: *Modules, name: []const u8) bool {
     t.detached = true;
     m.say("turn on {s}: stopped with its instance; process tree killed", .{name});
     return true;
+}
+
+/// The CLI's own result event of a turn (message gpa-owned).
+pub const CliResult = struct { ok: bool, message: []const u8 };
+
+/// A turn whose instance was stopped under it still succeeded when its
+/// CLI had already reported success as the turn's journaled result.
+fn doneBeforeStop(result_pushed: bool, result: ?CliResult) bool {
+    const r = result orelse return false;
+    return result_pushed and r.ok;
+}
+
+test "doneBeforeStop: a journaled success before the stop wins; anything else fails" {
+    try std.testing.expect(doneBeforeStop(true, .{ .ok = true, .message = "done" }));
+    try std.testing.expect(!doneBeforeStop(true, .{ .ok = false, .message = "x" }));
+    try std.testing.expect(!doneBeforeStop(false, null));
+    try std.testing.expect(!doneBeforeStop(false, .{ .ok = true, .message = "done" }));
+}
+
+/// Longest stop reason a turn keeps (noteStop).
+pub const stop_why_max = 256;
+
+/// Record why the daemon is stopping `name`'s running turn (a governor
+/// eviction; `why` is the reason text after "turn stopped: "), so its
+/// result names the real cause, not just "instance stopped". No turn = no-op.
+pub fn noteStop(m: *Modules, name: []const u8, why: []const u8) void {
+    const t = m.turns.map.get(name) orelse return;
+    const n = @min(why.len, stop_why_max);
+    @memcpy(t.stop_why_buf[0..n], why[0..n]);
+    t.stop_why_len = n;
+}
+
+/// The result of a turn whose instance was stopped under it: the recorded
+/// cause (noteStop), else an OOM kill the server saw at its end, else the
+/// generic "instance stopped".
+pub fn stopMessage(a: std.mem.Allocator, why: []const u8, end: be.TurnEnd) struct { code: []const u8, msg: []const u8 } {
+    if (why.len > 0) return .{
+        .code = if (std.mem.indexOf(u8, why, "out of memory") != null) protocol.code.turn_failed else protocol.code.invalid_state,
+        .msg = std.fmt.allocPrint(a, "turn stopped: {s}; its process tree was killed and nothing was saved", .{why}) catch "turn stopped",
+    };
+    if (end.oom) {
+        const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
+        return .{ .code = protocol.code.turn_failed, .msg = std.fmt.allocPrint(a, "turn stopped: instance killed for running out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max)", .{lim}) catch "turn stopped: out of memory" };
+    }
+    return .{ .code = protocol.code.invalid_state, .msg = "turn stopped: instance stopped (hibernated, destroyed or evicted) during the turn; its process tree was killed and nothing was saved" };
+}
+
+test "stopMessage names the recorded cause, then an OOM, then the generic stop" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const oom = stopMessage(a, "instance killed for running out of memory (memory_max 64 MiB)", .{});
+    try std.testing.expectEqualStrings(protocol.code.turn_failed, oom.code);
+    try std.testing.expect(std.mem.startsWith(u8, oom.msg, "turn stopped: instance killed for running out of memory (memory_max 64 MiB)"));
+    const ev = stopMessage(a, "evicted by the governor: pressure (host memory pressure)", .{});
+    try std.testing.expectEqualStrings(protocol.code.invalid_state, ev.code);
+    try std.testing.expect(std.mem.indexOf(u8, ev.msg, "evicted by the governor: pressure") != null);
+    const seen = stopMessage(a, "", .{ .oom = true, .memory_max = 128 << 20 });
+    try std.testing.expect(std.mem.indexOf(u8, seen.msg, "out of memory (memory_max 128 MiB)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stopMessage(a, "", .{}).msg, "hibernated, destroyed or evicted") != null);
 }
 
 /// How often a running turn's gateway usage is saved to agent.json.

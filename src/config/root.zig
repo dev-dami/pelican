@@ -913,6 +913,61 @@ pub fn resolvePath(arena: std.mem.Allocator, env: *const std.process.Environ.Map
     return std.fs.path.join(arena, &.{ paths.config_dir, file_name });
 }
 
+/// The data dir in the daemon's order (jf2-root2): `flag` (--data-dir) >
+/// $PELICAN_DATA_DIR > runtime.data_dir in the config the daemon reads >
+/// the platform default. An unreadable config counts as unset (the daemon
+/// itself refuses to start on it).
+pub fn dataDir(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, flag: ?[]const u8) ![]const u8 {
+    if (flag) |f| if (f.len > 0) return f;
+    if (env.get("PELICAN_DATA_DIR")) |d| if (d.len > 0) return d;
+    if (resolvePath(arena, env, null)) |cp| {
+        var d: Diag = .{};
+        if (loadFile(arena, io, cp, &d)) |cfg| {
+            if (cfg.runtime.data_dir.len > 0) return cfg.runtime.data_dir;
+        } else |_| {}
+    } else |_| {}
+    return (try platform.resolvePaths(arena, platform.detectMode(), env)).data_dir;
+}
+
+/// runtime.data_dir from the config file the daemon would read ("" = unset
+/// or no readable config).
+pub fn configDataDir(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) []const u8 {
+    const cp = resolvePath(arena, env, null) catch return "";
+    var d: Diag = .{};
+    const cfg = loadFile(arena, io, cp, &d) catch return "";
+    return cfg.runtime.data_dir;
+}
+
+pub const DataDirPick = union(enum) {
+    /// Flag/env given, or runtime.data_dir unset or the same dir.
+    keep,
+    use: []const u8,
+    relative,
+    /// The default dir still holds instances (moving would hide them).
+    stranded,
+};
+
+/// runtime.data_dir applies only when neither --data-dir nor
+/// PELICAN_DATA_DIR set the dir (`from_default`); `current` is the dir in
+/// force without it. Shared by the daemon and doctor (jf2-root2).
+pub fn pickDataDir(io: std.Io, current: []const u8, from_default: bool, cfg_dir: []const u8) DataDirPick {
+    if (!from_default or cfg_dir.len == 0) return .keep;
+    if (!std.fs.path.isAbsolute(cfg_dir)) return .relative;
+    if (std.mem.eql(u8, std.mem.trimEnd(u8, cfg_dir, "/"), std.mem.trimEnd(u8, current, "/"))) return .keep;
+    if (hasInstances(io, current)) return .stranded;
+    return .{ .use = cfg_dir };
+}
+
+/// `<dir>/instances` exists and holds at least one entry.
+fn hasInstances(io: std.Io, dir: []const u8) bool {
+    var b: [4096]u8 = undefined;
+    const p = std.fmt.bufPrint(&b, "{s}/instances", .{dir}) catch return false;
+    var d = std.Io.Dir.cwd().openDir(io, p, .{ .iterate = true }) catch return false;
+    defer d.close(io);
+    var it = d.iterate();
+    return (it.next(io) catch null) != null;
+}
+
 pub fn parseSize(s: []const u8) error{ NotImplemented, InvalidConfig }!u64 {
     return units.parseSize(s) catch error.InvalidConfig;
 }
@@ -1120,7 +1175,7 @@ pub const default_template =
     \\max_instances = 1000       # persistent instances, active or not
     \\max_active_instances = 64  # running at once; must be <= max_instances
     \\max_pending_events = 100000
-    \\data_dir = ""              # empty = platform default
+    \\data_dir = ""              # empty = platform default; --data-dir and PELICAN_DATA_DIR win; restart to apply
     \\
     \\[instance]
     \\# Per-instance limits. Need memory_min <= memory_default <= memory_max <= host.memory.

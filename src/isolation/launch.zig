@@ -1786,7 +1786,7 @@ fn spawn(diag: ?*root.Diag, rung: root.Rung, plan: *Plan, pol: *Policy, stdio: [
     plan.sync_rd = syncp[0];
     plan.sync_wr = syncp[1];
 
-    const cg = pol.cgroup_fd;
+    const cg = if (plan.cgroup_fd >= 0) plan.cgroup_fd else pol.cgroup_fd;
     const ns = o.want_ns;
     var pidfd: fd_t = -1;
     var flags: u64 = ns | linux.CLONE.PIDFD;
@@ -2070,6 +2070,8 @@ pub fn launch(arena: std.mem.Allocator, spec: Spec) Error!Child {
 fn enterSibling(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]root.Stdio) Error!Child {
     const mode: Mode = if (pol.rung == .light) .light else .limits;
     var plan = try preparePlan(arena, x, mode, pol);
+    // A per-exec cgroup (daemon) wins over the instance's; launch leaves -1.
+    plan.cgroup_fd = x.cgroup_fd orelse -1;
     var o: SpawnOpts = .{ .want_ns = pol.ns_flags, .want_no_net = mode == .light and pol.no_net and !pol.net_proxy, .require_netns = mode == .light and pol.net_proxy, .allow_unix = pol.allow_unix };
     if (pol.drop_uid) o.maps = .{
         .uid = try std.fmt.allocPrint(arena, "{d} {d} 1\n", .{ pol.uid, pol.uid }),
@@ -2163,7 +2165,7 @@ fn enterFull(arena: std.mem.Allocator, pol: *Policy, x: root.Exec, stdio: [3]roo
     // The launch's group policy: an exec into a root-launched full
     // instance clears its groups (setgroups 0 must succeed) before the ids.
     plan.strict_groups = !light and pol.strict_groups;
-    plan.cgroup_fd = pol.cgroup_fd;
+    plan.cgroup_fd = x.cgroup_fd orelse pol.cgroup_fd;
 
     var owned: Fds = .{};
     defer owned.closeAll();

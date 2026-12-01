@@ -559,7 +559,7 @@ pub fn flagSpec(method: protocol.Method) FlagSpec {
         .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "agent", "model", "tools" } },
         .turn => .{ .valued = &.{"timeout"}, .booleans = &.{ "json", "detach" } },
         .read => .{ .valued = &.{ "offset", "length" } },
-        .write => .{ .booleans = &.{"append"} },
+        .write => .{ .booleans = &.{ "append", "home" } },
         .emit => .{},
         .await => .{ .valued = &.{ "timeout", "count", "until" }, .booleans = &.{"json"} },
         .list, .status => .{ .booleans = &.{"json"} },
@@ -634,6 +634,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             try o.str(a, "name", p.pos.items[0]);
             try o.str(a, "path", p.pos.items[1]);
             if (p.get("append") != null) try o.boolean(a, "append", true);
+            if (p.get("home") != null) try o.boolean(a, "home", true);
         },
         .emit => {
             const p = try parseFor(a, method, args);
@@ -851,8 +852,54 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         if (max > 0) try w.print(" of {d} (max_tokens_per_day)", .{max});
         try w.writeAll("\n");
     }
+    if (protocol.getField(row, "last_result")) |lr| if (lr == .object) {
+        var b7: [32]u8 = undefined;
+        const at: i64 = if (protocol.getField(lr, "ended_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
+        const ok = protocol.getBool(lr, "ok") orelse false;
+        const code = protocol.getStr(lr, "code") orelse "";
+        const msg = protocol.getStr(lr, "message") orelse "";
+        try w.print("last turn: {s}", .{if (ok) "ok" else "failed"});
+        if (!ok and code.len > 0) try w.print(" ({s})", .{code});
+        try w.print(", {s}", .{fmtAgo(&b7, at, now_ms)});
+        if (!ok and msg.len > 0) try w.print(": {s}", .{msg});
+        try w.writeAll("\n");
+    };
     if (protocol.getStr(row, "warning")) |wr| if (wr.len > 0)
         try w.print("warning: {s}\n", .{wr});
+}
+
+/// `--json` rows say the STATE the text shows (shownState: an agent
+/// instance between turns is `idle`); the daemon's own value moves to
+/// `instance_state`. Rows are edited in place (arena-owned).
+fn agreeState(a: std.mem.Allocator, row: *std.json.Value) void {
+    if (row.* != .object) return;
+    const st = protocol.getStr(row.*, "state") orelse return;
+    const shown = shownState(row.*);
+    if (std.mem.eql(u8, st, shown)) return;
+    row.object.put(a, "instance_state", .{ .string = st }) catch return;
+    row.object.put(a, "state", .{ .string = shown }) catch return;
+}
+
+test "agreeState: --json rows say idle like the text, the daemon's state kept apart" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var v = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"instances\":[{\"name\":\"c\",\"state\":\"active\",\"agent\":\"claude\",\"turn\":\"idle\"}]}", .{});
+    agreeState(a, findRowPtr(&v, "c").?);
+    const row = findRow(v, "c").?;
+    try testing.expectEqualStrings("idle", protocol.getStr(row, "state").?);
+    try testing.expectEqualStrings("active", protocol.getStr(row, "instance_state").?);
+}
+
+/// `findRow`, for editing the row in place.
+fn findRowPtr(r: *std.json.Value, name: []const u8) ?*std.json.Value {
+    if (r.* != .object) return null;
+    const v = r.object.getPtr("instances") orelse return null;
+    if (v.* != .array) return null;
+    for (v.array.items) |*row| {
+        if (std.mem.eql(u8, protocol.getStr(row.*, "name") orelse "", name)) return row;
+    }
+    return null;
 }
 
 /// The row named `name` in a `list` result.
@@ -971,7 +1018,7 @@ fn untilEnded(ctx: *Ctx, client: *Client, a: std.mem.Allocator, id: u64, sc: *St
     _ = try client.drainStashed(a, &scratch, id, sc, onStream);
     if (sc.done) return if (sc.done_ok) 0 else 1;
     const lr = protocol.getField(row, "last_result") orelse {
-        try ctx.err.print("pelican await: no turn is running or queued on '{s}', and its last result is unknown (no turn ran since the daemon started)\n", .{inst});
+        try ctx.err.print("pelican await: no turn is running or queued on '{s}', and it has no recorded turn result\n", .{inst});
         return exit_result_unknown;
     };
     const ok = protocol.getBool(lr, "ok") orelse false;
@@ -1262,6 +1309,10 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
                 try ctx.err.print("pelican: protocol version mismatch with the daemon at {s}: this client speaks v{d}. Restart the daemon with this pelican build.\n", .{ s, protocol.version });
                 return 1;
             },
+            error.ConnectionClosed => {
+                try ctx.err.print("pelican {s}: lost connection to the daemon at {s} (it stopped or restarted)\n", .{ cmd_name, s });
+                return 1;
+            },
             else => {
                 try ctx.err.print("pelican: talking to the daemon at {s}: {s}\n", .{ s, @errorName(e) });
                 return 1;
@@ -1319,6 +1370,9 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
     }
     const resp = resp_or catch |e| switch (e) {
         error.ConnectionClosed => {
+            // Streamed text cut mid-line: end it first, so the error gets
+            // its own line (jf2-root2: daemon kill -9 during a turn).
+            endLine(&sc);
             try ctx.out.flush();
             if (method == .turn or until != null) {
                 const inst = protocol.getStr(params, "instance") orelse until orelse "?";
@@ -1357,17 +1411,23 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
         try ctx.err.print("pelican {s}: warning: reduced isolation: {s}\n", .{ cmd_name, w });
     switch (method) {
         .list => {
-            if (json_out) try writeJson(ctx.out, r) else {
-                const items = if (protocol.getField(r, "instances")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
-                try writeTable(ctx.out, items, wallMs());
-            }
+            const items = if (protocol.getField(r, "instances")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
+            if (json_out) {
+                if (protocol.getField(r, "instances")) |v| if (v == .array) for (v.array.items) |*row| agreeState(a, row);
+                try writeJson(ctx.out, r);
+            } else try writeTable(ctx.out, items, wallMs());
         },
         .status => if (status_name) |sn| {
             const row = findRow(r, sn) orelse {
                 try ctx.err.print("pelican status: no instance named '{s}' (see `pelican list`)\n", .{sn});
                 return 1;
             };
-            if (json_out) try writeJson(ctx.out, row) else try writeInstance(ctx.out, row, wallMs());
+            if (json_out) {
+                var rr = r;
+                const rp = findRowPtr(&rr, sn) orelse return 1;
+                agreeState(a, rp);
+                try writeJson(ctx.out, rp.*);
+            } else try writeInstance(ctx.out, row, wallMs());
         } else if (json_out) try writeJson(ctx.out, r) else try writeStatus(ctx.out, r),
         .exec => {
             const code = protocol.getField(r, "exit_code");

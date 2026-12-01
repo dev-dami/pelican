@@ -14,7 +14,12 @@ zig build -Dcommit=$(git rev-parse --short HEAD)   # stamp the commit into `peli
 zig build e2e                               # tests/e2e/t_*.sh against zig-out/bin/pelican
 bash tests/e2e/run.sh [filter]              # same, by hand; honours $PELICAN
 zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl   # static release, ~150 KB
+zig build -Doptimize=ReleaseSmall -Dtest-hooks=true              # release + fault-injection hooks
 ```
+
+Fault-injection hooks (`PELICAN_TEST_CRASH_AT=spawn`, used by
+`t_jf2turn_restart.sh`) are compiled in only with `-Dtest-hooks`, which
+defaults to on for Debug builds and off for every release build.
 
 Run all four before you hand work back. On this shared host build with
 `zig build -j2` to cap memory.
