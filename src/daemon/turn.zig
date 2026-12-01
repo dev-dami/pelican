@@ -31,6 +31,13 @@ const admission = @import("admission.zig");
 const Modules = modules.Modules;
 
 /// Instances with a turn running now (names owned by their Turn).
+/// `list` row `turn` of an agent instance: "running" until its result is
+/// out, "finishing" while the tree exits after it, "idle" with no turn.
+pub fn turnState(m: *Modules, name: []const u8) []const u8 {
+    const t = m.turns.map.get(name) orelse return "idle";
+    return if (t.result_pushed) "finishing" else "running";
+}
+
 pub const Registry = struct {
     map: std.StringHashMapUnmanaged(*Turn) = .empty,
     /// a2-creds: each instance's gateway placeholder token (keys owned).

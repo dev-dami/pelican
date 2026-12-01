@@ -261,8 +261,8 @@ or `hard`), `storage_scanned_ms` (wall ms of the measurement, 0 = not yet)
 `storage_inodes`, `storage_exceeded` (bool), and when over `storage_reason`
 (`storage_max`, `inodes_max`, `scan failed: ...`, `host.storage exceeded`)
 and `storage_action` (`frozen`, `evicted`, `refused`). An agent instance's
-row also has `agent` (`claude` or `codex`), `turn` (`running`, `queued` or
-`idle`; `pelican list` shows `idle`/`running`/`queued` as its STATE for an
+row also has `agent` (`claude` or `codex`), `turn` (`running`, `finishing`
+(its result is out, its process tree is exiting), `queued` or `idle`; `pelican list` shows `idle`/`running`/`queued` as its STATE for an
 agent instance whose `state` is `created` or `active`, plus an AGENT
 column) and `agent_usage`: `requests`,
 `input_tokens`, `output_tokens` counted at the credential gateway over all

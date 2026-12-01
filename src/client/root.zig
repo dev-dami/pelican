@@ -955,6 +955,9 @@ const StreamCtx = struct {
     /// The turn waited in the admission queue.
     queued: bool = false,
     streamed: bool = false,
+    /// Streamed text ended without a newline: one goes to stdout before
+    /// the next stderr line or the end, so `>log 2>&1` keeps lines apart.
+    mid_line: bool = false,
     /// `await --until result NAME`: NAME; its result (or turn error) ends
     /// the wait: the socket's read side is shut (fd) and `done` set.
     until: ?[]const u8 = null,
@@ -974,7 +977,7 @@ fn untilEnd(s: *StreamCtx, e: protocol.EventMsg) void {
     s.done_ok = is_result and (protocol.getBool(e.payload, "ok") orelse false);
     if (!s.json) {
         if (is_result) {
-            if (s.streamed) s.out.writeByte('\n') catch {};
+            endLine(s);
             s.out.flush() catch {};
             s.err.print("[result] ok={}\n", .{s.done_ok}) catch {};
             if (!s.done_ok) s.err.print("pelican await: the agent reported an error: {s}\n", .{protocol.getStr(e.payload, "message") orelse "?"}) catch {};
@@ -986,6 +989,13 @@ fn untilEnd(s: *StreamCtx, e: protocol.EventMsg) void {
 
 /// `pelican turn` without --json: the agent's text to stdout, the rest
 /// (session, tool calls, notices, usage) as short lines on stderr.
+/// End streamed text's line before a stderr line (both may be one file).
+fn endLine(s: *StreamCtx) void {
+    if (!s.mid_line) return;
+    s.out.writeByte('\n') catch {};
+    s.mid_line = false;
+}
+
 fn turnHuman(s: *StreamCtx, e: protocol.EventMsg) void {
     const topic = e.topic;
     // Admission (a2-admit): `<inst>.turn.queued` / `.started`.
@@ -1007,22 +1017,31 @@ fn turnHuman(s: *StreamCtx, e: protocol.EventMsg) void {
     const what = topic[dot + ".agent.".len ..];
     const pl = e.payload;
     if (std.mem.eql(u8, what, "text_delta")) {
-        s.out.writeAll(protocol.getStr(pl, "text") orelse "") catch {};
+        const t = protocol.getStr(pl, "text") orelse "";
+        s.out.writeAll(t) catch {};
+        if (t.len > 0) s.mid_line = t[t.len - 1] != '\n';
         s.streamed = true;
     } else if (std.mem.eql(u8, what, "text")) {
         // Whole blocks repeat what deltas already streamed.
         if (!s.streamed) s.out.print("{s}\n", .{protocol.getStr(pl, "text") orelse ""}) catch {};
+        endLine(s);
         s.streamed = false;
     } else if (std.mem.eql(u8, what, "tool_use")) {
         // input is a JSON object (PROTOCOL); first 200 bytes of it.
         var ib: [200]u8 = undefined;
         var iw: std.Io.Writer = .fixed(&ib);
         if (protocol.getField(pl, "input")) |v| std.json.Stringify.value(v, .{}, &iw) catch {};
+        endLine(s);
+        s.out.flush() catch {};
         s.err.print("[tool] {s} {s}\n", .{ protocol.getStr(pl, "name") orelse "?", iw.buffered() }) catch {};
     } else if (std.mem.eql(u8, what, "session")) {
         const resumed = protocol.getBool(pl, "resumed") orelse false;
+        endLine(s);
+        s.out.flush() catch {};
         s.err.print("[session] {s}{s}\n", .{ protocol.getStr(pl, "session") orelse "?", if (resumed) " (resumed)" else "" }) catch {};
     } else if (std.mem.eql(u8, what, "notice") or std.mem.eql(u8, what, "error")) {
+        endLine(s);
+        s.out.flush() catch {};
         s.err.print("[{s}] {s}\n", .{ what, protocol.getStr(pl, "message") orelse "" }) catch {};
     }
     s.out.flush() catch {};
@@ -1216,7 +1235,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             try ctx.err.print("pelican await: '{s}' is not an agent instance; --until result follows agent turns\n", .{inst});
             return 64;
         };
-        if (std.mem.eql(u8, turn, "idle")) {
+        if (std.mem.eql(u8, turn, "idle") or std.mem.eql(u8, turn, "finishing")) {
             try ctx.err.print("pelican await: no turn is running or queued on '{s}'; nothing to follow (a turn that already ended: see `pelican status {s}`)\n", .{ inst, inst });
             return 0;
         }
@@ -1366,7 +1385,7 @@ pub fn cmd(ctx: *Ctx, method: protocol.Method, args: []const []const u8) anyerro
             }
             const ok = protocol.getBool(r, "ok") orelse false;
             if (json_out) try writeJson(ctx.out, r) else {
-                if (sc.streamed) try ctx.out.writeByte('\n');
+                if (sc.mid_line) try ctx.out.writeByte('\n');
                 try ctx.out.flush();
                 try ctx.err.print("[result] ok={} session={s} {d} ms\n", .{ ok, protocol.getStr(r, "session") orelse "?", protocol.getU64(r, "duration_ms") orelse 0 });
                 if (!ok) try ctx.err.print("pelican turn: the agent reported an error: {s}\n", .{protocol.getStr(r, "message") orelse "?"});

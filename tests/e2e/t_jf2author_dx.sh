@@ -196,10 +196,9 @@ out="$(P doctor 2>&1)"
 check "doctor: the claude and codex key files are readable by the daemon" has_all "$out" "claude key.*readable by the daemon" "codex key.*readable by the daemon" || diag "$out"
 
 # --- 3. streaming, result message, tool_use input ---------------------------
-P spawn c1 --agent claude >/dev/null 2>&1; P spawn c2 --agent claude >/dev/null 2>&1
+for i in c1 c2 c3; do P spawn $i --agent claude >/dev/null 2>&1; done
 P spawn x1 --agent codex --model gpt-5.1-codex >/dev/null 2>&1
-{ echo HEADER; P turn c1 "redir-$$"; } >"$work/redir.log" 2>&1; rc=$?
-check "turn >log 2>&1 after a header: header kept, result and session lines all there" has_all "rc=$rc $(cat "$work/redir.log")" '^rc=0 ' '^HEADER' '\[session\]' '\[result\] ok=true' || diag "$(cat "$work/redir.log")"
+# A session's first turn calls the mock's tool.
 P turn c1 "deltas-$$" --json >"$work/c1.json" 2>"$work/c1.err"
 check "claude: text_delta events arrive" grep -q '"c1.agent.text_delta"' "$work/c1.json" || diag "$(head -c 1500 "$work/c1.json")"
 check "claude: tool_use.input is a JSON object" grep -q '"c1.agent.tool_use".*"input":{' "$work/c1.json" || diag "$(grep tool_use "$work/c1.json" | head -2)"
@@ -208,6 +207,9 @@ res="$(tail -1 "$work/x1.json")"
 check "codex: result.message carries the last agent message (not empty)" has_all "$res" '"ok":true' '"message":"[^"]+' || diag "$res"
 check "codex: tool_use.input is {\"command\": ...}" grep -q '"x1.agent.tool_use".*"input":{"command":' "$work/x1.json" || diag "$(grep tool_use "$work/x1.json" | head -2)"
 check "codex: no text_delta (exec --json has none; documented)" bash -c "! grep -q 'agent.text_delta' '$work/x1.json'"
+{ echo HEADER; P turn c2 "redir-$$"; } >"$work/redir.log" 2>&1; rc=$?
+check "turn >log 2>&1 after a header: header kept, session, tool, result lines all there" has_all "rc=$rc $(cat "$work/redir.log")" '^rc=0 ' '\[session\]' '^\[tool\]' '^\[result\] ok=true' || diag "$(cat "$work/redir.log")"
+check "turn >log 2>&1: HEADER is still the first line" test "$(head -1 "$work/redir.log")" = HEADER
 
 # --- 5. await --until result -------------------------------------------------
 mockset "/__set?secs=3"
@@ -259,9 +261,12 @@ q2=$!
 sleep 0.5
 P turn c2 "q3-$$" >"$work/q3.out" 2>"$work/q3.err" &
 q3=$!
-wait $q1 $q2 $q3
+sleep 0.5
+P turn c3 "q4-$$" >"$work/q4.out" 2>"$work/q4.err" &
+q4=$!
+wait $q1 $q2 $q3 $q4
 check "a turn behind its own busy instance says so" grep -q "waiting for this instance's current turn" "$work/q2.err" || diag "$(cat "$work/q2.err")"
-check "a queued turn gets a position update when its place changes" grep -q '\[queued\] now position 1' "$work/q3.err" || diag "$(cat "$work/q3.err")"
+check "the last queued turn got a position update when its place changed" grep -q '\[queued\] now position [12] of' "$work/q4.err" || diag "$(cat "$work/q4.err")"
 mockset "/__set?secs=1"
 
 # --- 8. a killed daemon -------------------------------------------------------

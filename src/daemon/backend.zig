@@ -75,7 +75,8 @@ pub const InstanceRow = struct {
     /// counted at the credential gateway (agent.json).
     agent: []const u8 = "",
     /// jf2-author: agent instances only: "running" (a turn is live),
-    /// "queued" (the server's queue holds one) or "idle".
+    /// "finishing" (its result is out, its tree exits), "queued" (the
+    /// server's queue holds one) or "idle".
     agent_turn: []const u8 = "",
     agent_requests: u64 = 0,
     agent_input_tokens: u64 = 0,

@@ -1486,7 +1486,7 @@ pub const Modules = struct {
         // a2-creds: agent kind + gateway usage; a codex ChatGPT login warns.
         if (turn_mod.readMeta(self, a, r.name)) |am| {
             r.agent = am.kind;
-            r.agent_turn = if (self.turns.map.contains(r.name)) "running" else "idle";
+            r.agent_turn = turn_mod.turnState(self, r.name);
             r.agent_requests = am.usage_requests;
             r.agent_input_tokens = am.usage_input_tokens;
             r.agent_output_tokens = am.usage_output_tokens;
