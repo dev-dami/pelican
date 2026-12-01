@@ -484,7 +484,7 @@ pub const ProviderCfg = struct {
     models: []const []const u8 = &.{},
     /// Non-secret request headers, "Name: value".
     headers: []const []const u8 = &.{},
-    /// Who may use it: * | owner:<uid> | project:<p> | instance:<name> | agent:<adapter>.
+    /// Who may use it: * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only).
     grant: []const []const u8 = &.{"*"},
     budget_tokens_per_day: u64 = 0,
     budget_requests_per_day: u64 = 0,
@@ -520,7 +520,7 @@ pub const SecretCfg = struct {
     /// git-token / header over https: allow a host resolving to a
     /// loopback, private or link-local address (refused by default).
     allow_private: bool = false,
-    /// Who may use it (required): * | owner:<uid> | project:<p> | instance:<name> | agent:<adapter>.
+    /// Who may use it (required): * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only).
     grant: []const []const u8 = &.{},
 };
 
@@ -2036,7 +2036,7 @@ pub const default_template =
     \\# Providers and secrets (the credential gateway; values never enter an instance).
     \\# [secrets.or-key]
     \\# file = "/etc/pelican/secrets/openrouter"   # 0600, owned by the daemon user; or from_env = "VAR"
-    \\# grant = ["*"]              # * | owner:<uid> | project:<p> | instance:<name> | agent:<adapter>
+    \\# grant = ["*"]              # * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only)
     \\# [providers.openrouter]
     \\# preset = "openrouter"      # openrouter | gemini | glm | local (defaults below)
     \\# secret = "or-key"
@@ -2049,6 +2049,9 @@ pub const default_template =
     \\# grant = ["*"]
     \\# budget_tokens_per_day = 0  # provider-wide; also budget_requests_per_day,
     \\#                            # project_/instance_tokens_per_day, project_/instance_requests_per_day
+    \\# allow_private = false      # https upstream on a loopback/private address
+    \\# [projects.web]             # `spawn --project web`: listed owners only; project:web grants match it
+    \\# owners = ["1000", "alice"] # uids or user names
     \\# [secrets.github]           # git over HTTPS: the instance's git is rewritten to the gateway
     \\# kind = "git-token"         # api-key (default) | git-token | header
     \\# file = "/etc/pelican/secrets/github"

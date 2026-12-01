@@ -814,8 +814,14 @@ turn timeout.
   `forTurn`, keys read then and wiped when the gateway stops; the daemon's
   `Ledger` holds requests and tokens per day for the provider, project and
   instance scopes and is shared by every gateway; reservations and the
-  jf2-chaos2 cap use the strictest scope; every held key is scrubbed from
-  every response), require exactly the instance's token (`x-api-key`
+  jf2-chaos2 cap use the strictest scope; its day counters are saved to
+  `<data_dir>/gateway-ledger.json` and reloaded at start; grants match the
+  spawner uid and the project and unique id in the launch record
+  (`modules.Ident`, never the instance name); each route's own wire forms
+  of its key (`wireForms`: raw, percent-encoded, base64 Basic, full header
+  value) are scrubbed from its responses, echoing headers dropped, git
+  responses failed instead of altered; https upstreams resolving to
+  non-public addresses are refused without `allow_private`), require exactly the instance's token (`x-api-key`
   or `Authorization: Bearer`; constant-time compare; two different
   credentials refused), then require a canonical path (`canonicalPath`:
   matched literally, never normalized) and a method + path on the
@@ -836,8 +842,10 @@ turn timeout.
   together hold at most `max_buffered_total`, 64 MiB, via the shared
   `global_buffered` counter, else 503 + Retry-After, nothing reserved), so an
   inserted `max_output_tokens` goes with the new Content-Length:
-  `readBody` + `capInPlace`; request bodies are never chunked upstream
-  unless the client sent them chunked), then parse the response head (ambiguous framing
+  `readBody` + `capInPlace`; with a model allowlist or a token budget the
+  whole body is buffered, a chunked one too (`readChunked`, sent with a
+  Content-Length), and parsed fully by `inspectBody`: duplicate top-level
+  keys, a missing model, an escaped or non-integer cap refused), then parse the response head (ambiguous framing
   refused), pass only allowlisted headers (`forwardedResponseHeader`,
   values scrubbed) and re-frame the body as chunks as it arrives, through
   `Scrub` (the real key replaced across read boundaries) while

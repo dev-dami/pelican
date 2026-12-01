@@ -386,6 +386,10 @@ the instance's `profile` file before the reply and are its limits from then on:
 a daemon restart or re-adopt keeps them; `config reload` re-resolves them
 against the new config and applies what changed live (see INSTALL "Resource
 profiles"). `list` / `status` rows carry `"profile":"<name>"` (absent = none).
+`spawn {project}` (dx-secrets) joins a `[projects.<name>]` table: `bad_params` for an unknown
+project, `permission_denied` unless the caller's uid (or user name) is a listed owner. Rows
+carry `"instance_id"` (16 hex digits, fresh per spawn; what `instance:` grants name) and
+`"project"` (absent = none).
 
 `agent`, `model`, `tools`, `mcp` (parsed), `hooks` (normalized) and
 `settings` are recorded in the instance's `agent.json` (daemon-owned, next
