@@ -40,6 +40,8 @@ const Fake = struct {
     stop_execs: std.atomic.Value(bool) = .init(false),
     /// turn_slots max_queued.
     max_queued: u32 = 100,
+    /// p6-fix: a scheduled turn (lifecycle `turn`) the next tick hands over.
+    sched_turn: std.atomic.Value(bool) = .init(false),
     /// p6-fix: execs the backend was told ended.
     execs_ended: std.atomic.Value(u32) = .init(0),
 
@@ -63,7 +65,12 @@ const Fake = struct {
         .fast_tick = fastTick,
         .exec_stop = execStop,
         .exec_ended = execEnded,
+        .take_sched_turns = takeSchedTurns,
     };
+    fn takeSchedTurns(p: *anyopaque, _: std.mem.Allocator) []const be.SchedTurn {
+        if (!me(p).sched_turn.swap(false, .acq_rel)) return &.{};
+        return &[_]be.SchedTurn{.{ .name = "web", .prompt = "0.2" }};
+    }
     fn execEnded(p: *anyopaque, _: []const u8) void {
         _ = me(p).execs_ended.fetchAdd(1, .acq_rel);
     }
@@ -1666,4 +1673,23 @@ test "p6-fix: the backend is told when an exec ends (the storage re-check), what
         _ = linux.nanosleep(&ts, null);
     }
     try testing.expectEqual(@as(u32, 2), hs.fake.execs_ended.load(.acquire));
+}
+
+test "p6-fix: a scheduled turn from the backend is queued and run like a detached turn" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    const a = c.arena.allocator();
+    var sp = c.obj();
+    try sp.str(a, "name", "web");
+    _ = (try c.call(.spawn, sp.value())).result.?;
+    const before = hs.fake.turns_started.load(.acquire);
+    hs.fake.sched_turn.store(true, .release);
+    var n: usize = 0;
+    while (hs.fake.turns_started.load(.acquire) == before and n < 300) : (n += 1) {
+        const ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    try testing.expectEqual(before + 1, hs.fake.turns_started.load(.acquire));
 }

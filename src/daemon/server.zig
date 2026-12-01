@@ -638,6 +638,7 @@ pub const Server = struct {
             defer ar.deinit();
             self.schedQueue(ar.allocator());
             self.backend.tick(ar.allocator());
+            for (self.backend.takeSchedTurns(ar.allocator())) |st| self.enqueueScheduled(ar.allocator(), st.name, st.prompt);
             self.drainBackend(ar.allocator());
             self.stopExecs(ar.allocator());
             self.expireUploads(ar.allocator(), loop_mod.nowMs());
@@ -3203,6 +3204,45 @@ pub const Server = struct {
             self.gpa.free(pr);
             self.gpa.free(q.session);
             return self.sendError(c, req_id, protocol.code.internal, "out of memory");
+        };
+        self.turnq_bytes += pr.len;
+        self.turnq_dirty = true;
+    }
+
+    /// p6-fix: a lifecycle schedule tick's turn: queued like a `--detach`
+    /// turn with no client (events `<inst>.turn.*` go to its owner and to
+    /// `await`), owned by the instance's owner.
+    fn enqueueScheduled(self: *Server, a: std.mem.Allocator, name: []const u8, prompt: []const u8) void {
+        const ck = self.backend.turnCheck(a, name) orelse be.TurnCheck{};
+        if (ck.err) |f| return self.log("scheduled turn on {s}: skipped: {s}: {s}", .{ name, f.code, f.message });
+        const lq = self.limits().l;
+        if (prompt.len == 0 or prompt.len > lq.max_prompt_upload or self.turnq_bytes + self.uploads.prompt_bytes + prompt.len > lq.max_queued_prompts)
+            return self.log("scheduled turn on {s}: skipped: prompt does not fit the limits", .{name});
+        for (self.turnq.items.items) |e| if (std.mem.eql(u8, e.payload.name, name))
+            return self.log("scheduled turn on {s}: skipped: a turn is already queued", .{name});
+        const nm = self.gpa.dupe(u8, name) catch return;
+        const pr = self.gpa.dupe(u8, prompt) catch {
+            self.gpa.free(nm);
+            return;
+        };
+        const owner = self.backend.owner(name);
+        const q: QueuedTurn = .{
+            .conn_id = 0,
+            .req_id = 0,
+            .name = nm,
+            .prompt = pr,
+            .timeout_s = null,
+            .uid = owner orelse linux.geteuid(),
+            .gid = linux.getegid(),
+            .since_ms = loop_mod.nowMs(),
+            .created_ms = ck.created_ms,
+            .owner = owner,
+        };
+        const meta = self.backend.turnMeta(a, name);
+        _ = self.turnq.pushMeta(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q, meta) catch {
+            self.gpa.free(nm);
+            self.gpa.free(pr);
+            return;
         };
         self.turnq_bytes += pr.len;
         self.turnq_dirty = true;

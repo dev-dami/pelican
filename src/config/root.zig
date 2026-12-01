@@ -98,6 +98,9 @@ pub const LifecyclePolicy = struct {
     grace_ms: ?u64 = null,
     /// scheduled: "@every <duration>" or a 5-field cron line (UTC).
     schedule: []const u8 = "",
+    /// scheduled, agent instances: the prompt each schedule tick runs as an
+    /// agent turn (a program instance's tick relaunches its command).
+    turn: []const u8 = "",
     /// ephemeral: destroyed this long after spawn even if still running.
     max_lifetime_ms: ?u64 = null,
     /// ephemeral: hibernate (keep the workspace) instead of destroying.
@@ -1275,7 +1278,7 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
                 },
             };
             if (!hit) {
-                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown lifecycle key '{s}' (known: mode, idle_timeout, auto_resume, eviction, grace, schedule, max_lifetime, keep_workspace)", .{ e.path, le.field }), .warnings = warnings.items };
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown lifecycle key '{s}' (known: mode, idle_timeout, auto_resume, eviction, grace, schedule, turn, max_lifetime, keep_workspace)", .{ e.path, le.field }), .warnings = warnings.items };
                 return error.InvalidConfig;
             }
             continue;

@@ -934,6 +934,7 @@ grace = "10s"
 [lifecycle.nightly]
 mode = "scheduled"
 schedule = "0 3 * * *"       # 5-field cron (UTC: minute hour day month weekday) or "@every 10m"
+turn = "review yesterday's commits"   # agent instances: the prompt each tick runs as a turn
 
 [lifecycle.oneshot]
 mode = "ephemeral"
@@ -952,9 +953,14 @@ keep_workspace = false       # true: hibernate (keep the files) instead of destr
   `hibernate = false` profile it counts in the non-evictable floor check: a
   spawn whose floor plus the other residents' floors exceeds the pool is
   refused (`limit_reached`).
-- **scheduled**: needs a program. It runs at spawn, is hibernated when the
+- **scheduled**: a program instance runs at spawn, is hibernated when the
   program exits, and on each `schedule` tick is woken (its program runs again
-  through admission); a tick while the last run still runs is skipped. Each
+  through admission); a tick while the last run still runs is skipped. An
+  agent instance (`--agent`) has no program: with `turn = "<prompt>"` each
+  tick queues that prompt as a detached agent turn (the instance is resumed
+  first if the daemon evicted it; a tick while its last turn runs or waits is
+  skipped; follow it with `pelican await --until result <name>`). The prompt
+  is read from the config at each tick, so `config reload` changes it. Each
   tick publishes `<instance>.schedule.tick`.
 - **manual**: never hibernated by idle, never auto-resumed: `pelican resume`.
 
