@@ -8,7 +8,11 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     var f = Fx.init();
     defer f.deinit();
     const cfg = try f.ok("[agents]\nclaude = \"/opt/claude\"\nturn_timeout = \"90s\"\n[agents.creds]\nclaude_api_key_file = \"/etc/pelican/claude.key\"\n");
-    try t.expectEqual(@as(usize, 0), f.d.warnings.len);
+    // d5-migrate r2: the deprecated spellings load, with a warning that
+    // names the new key (the file itself is never rewritten by the daemon).
+    try t.expectEqual(@as(usize, 2), f.d.warnings.len);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[0], "agents.claude is deprecated, use [agents.claude] command") != null);
+    try t.expect(std.mem.indexOf(u8, f.d.warnings[1], "agents.turn_timeout is deprecated, use limits.turn_timeout") != null);
     try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
     try t.expectEqual(@as(u64, 90_000), cfg.agents.turn_timeout_ms);
     try t.expectEqualStrings("/etc/pelican/claude.key", cfg.agents.@"creds.claude_api_key_file");
@@ -50,7 +54,7 @@ test "dx-harness: [agents.<name>] adapter tables, built-in command alias, valida
         \\result = "exit-code"
         \\
     );
-    try t.expectEqual(@as(usize, 0), f.d.warnings.len);
+    try t.expectEqual(@as(usize, 1), f.d.warnings.len); // agents.turn_timeout
     // [agents.claude] command is the v0.2 path key; no adapter entry.
     try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
     try t.expectEqualStrings("/k", cfg.agents.@"creds.claude_api_key_file");
@@ -1197,6 +1201,17 @@ test "f-net: network = host and egress_allow parse; bad entries are refused with
     try f.bad("[security]\negress_allow = [\"a.com:443\"]\n", 2, "egress_allow");
     // The shipped template parses (empty egress_allow, the new comments).
     _ = try f.ok(c.default_template);
+}
+
+test "d5-migrate: config set agents.claude on the [agents.claude] command form edits that key" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var d: c.Diag = .{};
+    const out = try c.setText(a, "[agents.claude]\ncommand = \"/old\"\n", "agents.claude", "/new", &d);
+    try t.expectEqualStrings("[agents.claude]\ncommand = \"/new\"\n", out);
+    const cfg = try c.parse(a, out);
+    try t.expectEqualStrings("/new", cfg.agents.claude);
 }
 
 test "dx-sched: [scheduler] policies, [scheduler.external], [scheduler.reserved.<name>]" {

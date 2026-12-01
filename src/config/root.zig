@@ -15,7 +15,7 @@ pub const units = @import("units.zig");
 pub const listen = @import("listen.zig");
 /// dx-net: [networks.<name>], [instance.network], [instance.ports], [network].
 pub const net = @import("net.zig");
-const edit = @import("edit.zig");
+pub const edit = @import("edit.zig");
 const cli_help = @import("../cli/root.zig").help;
 const egress_policy = @import("../egress/policy.zig");
 const egress_gateway = @import("../egress/gateway.zig");
@@ -1334,6 +1334,17 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
             },
         };
         if (!found) try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: unknown key '{s}' (ignored)", .{ e.line, e.col, e.path }));
+        // d5-migrate r2: the deprecated spellings keep working; the daemon
+        // never rewrites the file, `pelican migrate --config` does.
+        const new_key: ?[]const u8 = if (std.mem.eql(u8, e.path, "agents.turn_timeout"))
+            "limits.turn_timeout"
+        else if (std.mem.eql(u8, e.path, "agents.claude") and e.value == .string and e.value.string.len > 0)
+            "[agents.claude] command"
+        else if (std.mem.eql(u8, e.path, "agents.codex") and e.value == .string and e.value.string.len > 0)
+            "[agents.codex] command"
+        else
+            null;
+        if (new_key) |nk| try warnings.append(arena, try std.fmt.allocPrint(arena, "{d}:{d}: {s} is deprecated, use {s} (still works; `pelican migrate --config` rewrites the file)", .{ e.line, e.col, e.path, nk }));
     }
     diag.warnings = warnings.items;
 
@@ -2250,7 +2261,6 @@ pub const default_template =
     \\codex = ""                 # native codex binary; "" = PATH (an npm wrapper is resolved)
     \\claude_base_url = ""       # API base URL override (trusted: the API key is sent there)
     \\codex_base_url = ""
-    \\turn_timeout = "10m"       # a turn running longer is killed (its whole process tree)
     \\# API keys: files owned by the daemon user, mode 0600, read at each turn.
     \\creds.claude_api_key_file = ""
     \\creds.openai_api_key_file = ""
@@ -2309,7 +2319,8 @@ pub const default_template =
     \\max_upload = "4GiB"         # one streamed upload (upload.begin size)
     \\max_uploads = 8            # uploads open at once per connection
     \\upload_resume = "10m"      # an interrupted upload is kept this long for a resume
-    \\turn_timeout = "10m"       # default turn timeout (agents.turn_timeout is an alias)
+    \\turn_timeout = "10m"       # default turn timeout; a turn running longer is killed (its whole process tree)
+    \\                           # (agents.turn_timeout is a deprecated alias: `pelican migrate --config` moves it here)
     \\max_turn_timeout = "6h"    # ceiling for a turn's --timeout
     \\on_disconnect = "cancel"   # "cancel" kills a dropped client's execs; "detach" keeps them (proc.attach)
     \\proc_ring = "1MiB"          # output kept per durable process for re-attach (max 16MiB)
@@ -2697,7 +2708,13 @@ pub fn setTexts(arena: std.mem.Allocator, text: []const u8, pairs: []const Pair,
             return error.InvalidConfig;
         };
         const lit = try literalKey(arena, &cfg, p.key);
-        out = edit.setValue(arena, out, cur, p.key, lit) catch |e| switch (e) {
+        // d5-migrate: `agents.claude` written as [agents.claude] command
+        // (the migrated form) is set there, not as a clashing scalar.
+        const at = if ((std.mem.eql(u8, p.key, "agents.claude") or std.mem.eql(u8, p.key, "agents.codex")) and cur.tableKind(p.key) != null)
+            try std.fmt.allocPrint(arena, "{s}.command", .{p.key})
+        else
+            p.key;
+        out = edit.setValue(arena, out, cur, at, lit) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InlineTable => {
                 d.* = .{ .msg = try std.fmt.allocPrint(arena, "cannot add '{s}': its table is an inline table ({{ ... }}) in the file; edit that line by hand", .{p.key}) };

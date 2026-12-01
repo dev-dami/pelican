@@ -394,6 +394,9 @@ pub const Modules = struct {
     /// Test hook (env PELICAN_TEST_CRASH_AT=spawn): SIGKILL the daemon
     /// right after a spawn created the instance, before it completes.
     crash_at_spawn: bool = false,
+    /// d5-migrate: migration backups from an earlier start remain and this
+    /// start migrated nothing; removed once the daemon listens.
+    migrate_prune: bool = false,
 
     pub const InitError = error{ OutOfMemory, InvalidConfig, DataDirUnsafe, StoreUnavailable, CgroupNotOwned, LeftoversRemain, RunDirUnsafe, NsOwnerUnusable };
 
@@ -425,7 +428,7 @@ pub const Modules = struct {
         // 1. config, through the trusted chain (as root a symlinked or
         // group-writable pelican.toml is refused).
         var cfg_why: []const u8 = "";
-        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths, pa, &cfg_why) catch |e| switch (e) {
+        m.cfg = loadConfig(m.cfg_arena.allocator(), io, paths, pa, &cfg_why, m) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 m.say("config: {s}: {s}", .{ configFile(pa, paths), cfg_why });
@@ -462,6 +465,38 @@ pub const Modules = struct {
             return error.RunDirUnsafe;
         };
         errdefer fsx.closeFd(m.run_fd);
+        // d5-migrate: the data dir is brought to the current format (or
+        // refused) before the journal or any instance tree is opened. The
+        // store lock migrate takes before its first step is handed to
+        // Store.open: one owner from the migration on, and a second daemon
+        // on this data dir refuses before it touches anything.
+        var data_lock: ?store.fsutil.Lock = null;
+        errdefer if (data_lock) |*l| l.release();
+        {
+            var mar = std.heap.ArenaAllocator.init(gpa);
+            defer mar.deinit();
+            var mf: store.migrate.Fail = .{};
+            const rep = store.migrate.run(mar.allocator(), io, paths.data_dir, .{
+                .log = log,
+                .written_by = "pelican " ++ @import("../cli/root.zig").version,
+                .hold = &data_lock,
+                .session_max = session_mod.max_bytes,
+                .session_check = session_mod.acceptsMigrated,
+            }, &mf) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Another daemon holds the data dir: as when Store.open
+                // finds it locked.
+                error.Locked => {
+                    m.say("store {s}: {s}", .{ paths.data_dir, mf.msg });
+                    return error.StoreUnavailable;
+                },
+                else => {
+                    m.say("{s}", .{mf.msg});
+                    return error.DataDirUnsafe;
+                },
+            };
+            m.migrate_prune = rep.prune_after_start;
+        }
         // rung
         if (settings.probe_rung) {
             if (platform.probe(pa)) |p| {
@@ -474,10 +509,12 @@ pub const Modules = struct {
         // In Modules, not on this stack: the journal keeps the pointer and
         // writes later reasons (disk full, read-only) into it.
         const jd = &m.jdiag;
+        const held = data_lock;
+        data_lock = null; // the journal owns it now (released on failure too)
         m.st = store.Store.open(gpa, io, paths.data_dir, .{
             .max_instances = m.cfg.runtime.max_instances,
             .host_storage_max = m.cfg.host.storage,
-            .journal = .{ .diag = jd },
+            .journal = .{ .diag = jd, .held_lock = held },
         }) catch |e| {
             m.say("store {s}: {s} {s}", .{ paths.data_dir, @errorName(e), jd.message() });
             return error.StoreUnavailable;
@@ -3337,7 +3374,9 @@ pub const Modules = struct {
             return be.fail(V, protocol.code.busy, "a turn is running in this session; wait for it or cancel it first");
         // c4-gc: keep the harness id so the transcript is known as a closed session's.
         const closed_id: ?[]const u8 = if (session_mod.read(self, a, instance_name, sn)) |sm| sm.session else null;
-        if (!session_mod.remove(self, instance_name, sn))
+        const removed = session_mod.remove(self, instance_name, sn) catch |e|
+            return be.fromError(V, a, "agent", "close the session", e);
+        if (!removed)
             return be.fail(V, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no session '{s}'", .{ instance_name, sn }) catch "no such session");
         gc_mod.noteClosed(self, instance_name, sn, closed_id);
         self.say("instance {s}: session {s} closed", .{ instance_name, sn });
@@ -3666,7 +3705,10 @@ pub const Modules = struct {
                 _ = self.st.destroy(spec.name, .{ .processes_stopped = true }) catch {};
                 return be.fromError(R, a, "agent", "write the session file", e);
             };
-            _ = turn_mod.retireLegacyMeta(self, spec.name);
+            _ = turn_mod.retireLegacyMetaDurable(self, spec.name) catch |e| {
+                _ = self.st.destroy(spec.name, .{ .processes_stopped = true }) catch {};
+                return be.fromError(R, a, "agent", "retire agent.json", e);
+            };
         };
         if (test_hooks and self.crash_at_spawn) {
             // Test hook (PELICAN_TEST_CRASH_AT=spawn): die like kill -9.
@@ -4453,7 +4495,7 @@ pub const Modules = struct {
         const V = []const u8;
         var fresh = std.heap.ArenaAllocator.init(self.gpa);
         var why: []const u8 = "";
-        const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why) catch {
+        const cfg = loadConfig(fresh.allocator(), self.io, self.paths, a, &why, null) catch {
             // `why` lives in `a`, so freeing the parse arena first is safe.
             fresh.deinit();
             return be.fail(V, protocol.code.bad_params, std.fmt.allocPrint(a, "config reload refused, old config kept: {s}", .{why}) catch "config reload refused");
@@ -5753,7 +5795,7 @@ fn makeMeta(name: []const u8, image: []const u8, mem: u64, cpu_weight: u32) ?ins
 /// Config through the trusted chain: every directory on the way and the
 /// file itself must be owned by root or us and not group/other-writable;
 /// as root a symlinked pelican.toml is refused. Missing file = defaults.
-pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std.mem.Allocator, why: *[]const u8) !config.Config {
+pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std.mem.Allocator, why: *[]const u8, log_to: ?*Modules) !config.Config {
     // c1's load: trusted chain as root (error.UntrustedConfig otherwise).
     // On failure `why` is built in `why_a`, never in `arena`: callers free
     // the arena on error before they report.
@@ -5768,6 +5810,10 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
             @errorName(e);
         return e;
     };
+    // d5-migrate r2: deprecated keys keep working and are named once at
+    // start; the daemon never rewrites the operator's file.
+    if (log_to) |lm| for (d.warnings) |w| if (std.mem.indexOf(u8, w, "is deprecated") != null)
+        lm.say("config: {s}:{s}", .{ file, w });
     // d5-mcp r1: the hooks file is part of the config: a reload (or start)
     // with one that a turn could not use is refused with the reason.
     if (turn_mod.checkHooksFile(why_a, cfg.agents.hooks_file)) |msg| {

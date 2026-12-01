@@ -14,6 +14,7 @@
 //! the launch (src/agents `plan`), and is the `TurnSink` that turns stdout
 //! into `<inst>.agent.*` events and answers when the process ends.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const agents = @import("../agents/root.zig");
 const protocol = @import("../protocol/root.zig");
@@ -266,6 +267,56 @@ pub fn retireLegacyMeta(m: *Modules, name: []const u8) bool {
     var fb: [160]u8 = undefined;
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/agent.json", .{name}) catch return false;
     return linux.errno(linux.unlinkat(m.data_fd, fin, 0)) == .SUCCESS;
+}
+
+/// `retireLegacyMeta` for a caller that must know: true = removed, false =
+/// there was none (ENOENT); any other failure is returned (the session it
+/// belongs to is then not closed).
+pub fn retireLegacyMetaStrict(m: *Modules, name: []const u8) !bool {
+    var fb: [160]u8 = undefined;
+    const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/agent.json", .{name}) catch return error.BadPath;
+    const e = linux.errno(linux.unlinkat(m.data_fd, fin, 0));
+    return switch (e) {
+        .SUCCESS => true,
+        .NOENT => false,
+        else => ioErr(e, error.IoFailed),
+    };
+}
+
+/// Test hooks (unit tests only): the next `test_dir_fsync_fail` calls of
+/// fsyncDirRel fail; every call is counted.
+pub var test_dir_fsync_fail: u32 = 0;
+pub var test_dir_fsync_calls: u32 = 0;
+
+/// Retire agent.json durably: unlink (ENOENT is fine), then ALWAYS fsync
+/// the instance dir, so a retry after a failed fsync (the file already
+/// gone, its removal maybe not on disk) redoes the sync. Any error returned.
+/// true = an agent.json was unlinked now.
+pub fn retireLegacyMetaDurable(m: *Modules, name: []const u8) !bool {
+    const gone = try retireLegacyMetaStrict(m, name);
+    var ib: [200]u8 = undefined;
+    const idir = std.fmt.bufPrintZ(&ib, "instances/{s}", .{name}) catch return error.BadPath;
+    try fsyncDirRel(m, idir);
+    return gone;
+}
+
+/// fsync the directory `rel` (relative to the data dir, no symlinks on the
+/// way) so an unlink or rename in it is durable.
+pub fn fsyncDirRel(m: *Modules, rel: [:0]const u8) !void {
+    if (builtin.is_test) {
+        test_dir_fsync_calls += 1;
+        if (test_dir_fsync_fail > 0) {
+            test_dir_fsync_fail -= 1;
+            return error.IoFailed;
+        }
+    }
+    const r = fsx.openat2(m.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    const oe = linux.errno(r);
+    if (oe != .SUCCESS) return ioErr(oe, error.IoFailed);
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    const fe = linux.errno(linux.fsync(fd));
+    if (fe != .SUCCESS) return ioErr(fe, error.IoFailed);
 }
 
 /// v0.2 `agent.json`'s bytes for `meta` (spawn is born with it; it is read
