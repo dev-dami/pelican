@@ -373,6 +373,12 @@ pub const RewriteError = error{ WriteFailed, BadFraming, Unsupported };
 /// credential, `Accept-Encoding: identity` (usage is read from the body),
 /// the gateway's own framing (bodies are re-framed) and `Connection: close`.
 pub fn rewriteRequest(w: *std.Io.Writer, head: Head, rest: []const u8, r: Route) RewriteError!Rewrite {
+    return rewriteRequestFramed(w, head, rest, r, false);
+}
+
+/// `rewriteRequest`; `chunk_up`: a Content-Length body goes upstream
+/// chunked (its length may change: CapField inserts an output cap).
+pub fn rewriteRequestFramed(w: *std.Io.Writer, head: Head, rest: []const u8, r: Route, chunk_up: bool) RewriteError!Rewrite {
     const te = findHeader(head.headers, "transfer-encoding");
     const cl = findHeader(head.headers, "content-length");
     if (countHeader(head.headers, "transfer-encoding") > 1 or countHeader(head.headers, "content-length") > 1) return error.BadFraming;
@@ -401,7 +407,7 @@ pub fn rewriteRequest(w: *std.Io.Writer, head: Head, rest: []const u8, r: Route)
         .bearer => try w.print("Authorization: Bearer {s}\r\n", .{r.key}),
     }
     switch (framing) {
-        .length => |n| try w.print("Content-Length: {d}\r\n", .{n}),
+        .length => |n| if (chunk_up and n > 0) try w.writeAll("Transfer-Encoding: chunked\r\n") else try w.print("Content-Length: {d}\r\n", .{n}),
         .chunked => try w.writeAll("Transfer-Encoding: chunked\r\n"),
         else => {},
     }
@@ -703,6 +709,324 @@ pub const UsageScan = struct {
     }
 };
 
+/// What a CapField sink decides for the request's output cap.
+pub const CapDecision = union(enum) {
+    /// Forward the value as sent (or insert nothing).
+    keep,
+    /// Forward this smaller value (or insert it when the field is absent).
+    cap: u64,
+    /// Stop: the request is refused (the sink answers the client).
+    refuse,
+};
+
+/// Streams a JSON request body through, rewriting its top-level output cap
+/// (`max_tokens` for Anthropic, `max_output_tokens` for the OpenAI
+/// Responses API) when the daily budget has less left than it asks for
+/// (jf2-chaos2). Only that member of the top-level object is touched:
+/// keys inside nested objects and inside strings are not, and every other
+/// byte passes through unchanged. A smaller value is written in place and
+/// padded with spaces to the same length (JSON whitespace), so a
+/// Content-Length body keeps its length. When the field is absent and
+/// `insert` is set, the sink's cap is added as the object's last member
+/// (`,"max_output_tokens":N` before the closing brace; the body grows, so
+/// the caller sends it chunked). A non-integer value is left alone.
+///
+/// The sink (anytype) has `emit(bytes) void` and `decide(?u64)
+/// CapDecision`: the field's value when its number ends, or null at the
+/// end when it was absent (asked only when `insert`).
+pub const CapField = struct {
+    field: []const u8,
+    insert: bool = false,
+    depth: u32 = 0,
+    in_str: bool = false,
+    esc: bool = false,
+    started: bool = false,
+    top: enum { expect_key, in_key, colon, value_start, in_value } = .in_value,
+    key_buf: [24]u8 = undefined,
+    key_len: u8 = 0,
+    key_bad: bool = false,
+    matched: bool = false,
+    members: bool = false,
+    seen: bool = false,
+    /// Digits of the field's value, held until the number ends.
+    num: [24]u8 = undefined,
+    num_len: u8 = 0,
+    in_num: bool = false,
+    /// The top-level object's closing brace and what follows it, held so
+    /// an absent field can go before it.
+    tail: [64]u8 = undefined,
+    tail_len: u8 = 0,
+    in_tail: bool = false,
+    /// Stopped: the sink refused, or the value had too many digits.
+    stopped: bool = false,
+    /// The value had more digits than a u64 (the caller refuses: 400).
+    bad: bool = false,
+
+    pub fn feed(s: *CapField, bytes: []const u8, sink: anytype) void {
+        var from: usize = 0;
+        var i: usize = 0;
+        while (i < bytes.len) : (i += 1) {
+            if (s.stopped) return;
+            const c = bytes[i];
+            if (s.in_tail) {
+                if (s.tail_len == s.tail.len) {
+                    // More after the closing brace than whitespace: forward
+                    // as is, insert nothing.
+                    sink.emit(s.tail[0..s.tail_len]);
+                    s.tail_len = 0;
+                    s.insert = false;
+                    s.in_tail = false;
+                    from = i;
+                    continue;
+                }
+                s.tail[s.tail_len] = c;
+                s.tail_len += 1;
+                from = i + 1;
+                continue;
+            }
+            if (s.in_num and !(c >= '0' and c <= '9')) {
+                // The number ended at c: decide it, then c is read afresh.
+                if (i > from) sink.emit(bytes[from..i]);
+                from = i;
+                s.endNum(sink, c == '.' or c == 'e' or c == 'E');
+                if (s.stopped) return;
+            }
+            if (s.step(c)) {
+                if (i > from) sink.emit(bytes[from..i]);
+                from = i + 1;
+            }
+        }
+        if (s.stopped) return;
+        if (from < bytes.len and !s.in_tail) sink.emit(bytes[from..]);
+    }
+
+    /// End of the body: a pending number is decided, the absent field
+    /// inserted (when asked), the held tail written.
+    pub fn finish(s: *CapField, sink: anytype) void {
+        if (s.stopped) return;
+        if (s.in_num) s.endNum(sink, false);
+        if (s.stopped) return;
+        if (s.in_tail and s.insert and !s.seen) switch (sink.decide(null)) {
+            .keep => {},
+            .cap => |v| {
+                var b: [64]u8 = undefined;
+                const ins = std.fmt.bufPrint(&b, "{s}\"{s}\":{d}", .{ if (s.members) "," else "", s.field, v }) catch "";
+                sink.emit(ins);
+            },
+            .refuse => {
+                s.stopped = true;
+                return;
+            },
+        };
+        if (s.tail_len > 0) sink.emit(s.tail[0..s.tail_len]);
+        s.tail_len = 0;
+    }
+
+    /// One byte; true = held (not to be emitted as is).
+    fn step(s: *CapField, c: u8) bool {
+        if (s.in_num) {
+            if (s.num_len == s.num.len) {
+                s.bad = true;
+                s.stopped = true;
+                return true;
+            }
+            s.num[s.num_len] = c;
+            s.num_len += 1;
+            return true;
+        }
+        if (s.in_str) {
+            if (s.esc) {
+                s.esc = false;
+            } else if (c == '\\') {
+                s.esc = true;
+                if (s.top == .in_key) s.key_bad = true;
+            } else if (c == '"') {
+                s.in_str = false;
+                if (s.top == .in_key) {
+                    s.top = .colon;
+                    s.matched = !s.key_bad and std.mem.eql(u8, s.key_buf[0..s.key_len], s.field);
+                }
+            } else if (s.top == .in_key) {
+                if (s.key_len == s.key_buf.len) s.key_bad = true else {
+                    s.key_buf[s.key_len] = c;
+                    s.key_len += 1;
+                }
+            }
+            return false;
+        }
+        const ws = c == ' ' or c == '\t' or c == '\r' or c == '\n';
+        if (s.depth == 1 and s.top == .value_start and !ws) {
+            if (s.matched and c >= '0' and c <= '9') {
+                s.in_num = true;
+                s.seen = true;
+                s.num[0] = c;
+                s.num_len = 1;
+                return true;
+            }
+            s.top = .in_value;
+        }
+        switch (c) {
+            '"' => {
+                s.in_str = true;
+                if (s.depth == 1 and s.top == .expect_key) {
+                    s.top = .in_key;
+                    s.key_len = 0;
+                    s.key_bad = false;
+                    s.members = true;
+                }
+            },
+            '{', '[' => {
+                if (s.depth == 0 and !s.started) {
+                    s.started = true;
+                    if (c == '{') s.top = .expect_key;
+                }
+                s.depth +|= 1;
+            },
+            '}', ']' => {
+                s.depth -|= 1;
+                if (s.depth == 0 and c == '}' and s.started and s.insert) {
+                    s.in_tail = true;
+                    s.tail[0] = c;
+                    s.tail_len = 1;
+                    return true;
+                }
+            },
+            ',' => if (s.depth == 1) {
+                s.top = .expect_key;
+            },
+            ':' => if (s.depth == 1 and s.top == .colon) {
+                s.top = .value_start;
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    /// The field's number is complete: forward it, or the sink's smaller
+    /// cap padded with spaces to the same length. `raw`: not an integer
+    /// (a fraction or exponent follows), forwarded as sent.
+    fn endNum(s: *CapField, sink: anytype, raw: bool) void {
+        s.in_num = false;
+        s.top = .in_value;
+        const digits = s.num[0..s.num_len];
+        if (raw) return sink.emit(digits);
+        const v = std.fmt.parseInt(u64, digits, 10) catch {
+            s.bad = true;
+            s.stopped = true;
+            return;
+        };
+        switch (sink.decide(v)) {
+            .keep => sink.emit(digits),
+            .cap => |cap| {
+                var b: [24]u8 = undefined;
+                const nd = std.fmt.bufPrint(&b, "{d}", .{cap}) catch unreachable;
+                if (cap >= v or nd.len > digits.len) return sink.emit(digits);
+                sink.emit(nd);
+                const pad = " " ** 24;
+                sink.emit(pad[0 .. digits.len - nd.len]);
+            },
+            .refuse => s.stopped = true,
+        }
+    }
+};
+
+/// A CapField sink that only learns the field's value (nothing emitted).
+pub const ProbeSink = struct {
+    value: ?u64 = null,
+    pub fn emit(_: *ProbeSink, _: []const u8) void {}
+    pub fn decide(p: *ProbeSink, v: ?u64) CapDecision {
+        if (v) |x| p.value = x;
+        return .keep;
+    }
+};
+
+/// The top-level `field` value of a whole JSON body; null = absent.
+pub fn topValue(field: []const u8, body: []const u8) ?u64 {
+    var p: ProbeSink = .{};
+    var cf: CapField = .{ .field = field };
+    cf.feed(body, &p);
+    cf.finish(&p);
+    return p.value;
+}
+
+const CapTestSink = struct {
+    out: std.ArrayList(u8) = .empty,
+    cap: CapDecision,
+    asked: ?u64 = 0,
+    pub fn emit(k: *CapTestSink, b: []const u8) void {
+        k.out.appendSlice(std.testing.allocator, b) catch unreachable;
+    }
+    pub fn decide(k: *CapTestSink, v: ?u64) CapDecision {
+        k.asked = v;
+        return k.cap;
+    }
+};
+
+/// Run `body` through a CapField at every split point; all must agree.
+fn capRun(field: []const u8, body: []const u8, cap: CapDecision, insert: bool) ![]u8 {
+    var res: ?[]u8 = null;
+    errdefer if (res) |r| std.testing.allocator.free(r);
+    for (0..body.len + 1) |cut| {
+        var k: CapTestSink = .{ .cap = cap };
+        defer k.out.deinit(std.testing.allocator);
+        var cf: CapField = .{ .field = field, .insert = insert };
+        cf.feed(body[0..cut], &k);
+        cf.feed(body[cut..], &k);
+        cf.finish(&k);
+        if (res) |r| {
+            try std.testing.expectEqualStrings(r, k.out.items);
+        } else res = try std.testing.allocator.dupe(u8, k.out.items);
+    }
+    return res.?;
+}
+
+test "CapField: Anthropic max_tokens rewritten in place (top level only, same length, rest byte-for-byte)" {
+    const t = std.testing;
+    const body = "{\"model\":\"m\",\"tools\":[{\"input_schema\":{\"max_tokens\":{\"type\":\"integer\"}}}],\"messages\":[{\"content\":\"\\\"max_tokens\\\": 9\"}],\"max_tokens\": 64000,\"stream\":true}";
+    const want = "{\"model\":\"m\",\"tools\":[{\"input_schema\":{\"max_tokens\":{\"type\":\"integer\"}}}],\"messages\":[{\"content\":\"\\\"max_tokens\\\": 9\"}],\"max_tokens\": 900  ,\"stream\":true}";
+    const a = try capRun("max_tokens", body, .{ .cap = 900 }, false);
+    defer t.allocator.free(a);
+    try t.expectEqualStrings(want, a);
+    try t.expectEqual(body.len, a.len);
+    const b = try capRun("max_tokens", body, .keep, false);
+    defer t.allocator.free(b);
+    try t.expectEqualStrings(body, b);
+    // The value the sink was asked about is the top-level one.
+    var k: CapTestSink = .{ .cap = .keep };
+    defer k.out.deinit(t.allocator);
+    var cf: CapField = .{ .field = "max_tokens" };
+    cf.feed(body, &k);
+    cf.finish(&k);
+    try t.expectEqual(@as(?u64, 64000), k.asked);
+    // A value with more digits than a u64: refused (bad).
+    var k2: CapTestSink = .{ .cap = .keep };
+    defer k2.out.deinit(t.allocator);
+    var cf2: CapField = .{ .field = "max_tokens" };
+    cf2.feed("{\"max_tokens\":123456789012345678901234567}", &k2);
+    cf2.finish(&k2);
+    try t.expect(cf2.bad);
+}
+
+test "CapField: OpenAI max_output_tokens rewritten in place, or inserted when absent" {
+    const t = std.testing;
+    const a = try capRun("max_output_tokens", "{\"model\":\"gpt\",\"max_output_tokens\":128000,\"input\":[{\"max_output_tokens\":5}]}", .{ .cap = 2048 }, true);
+    defer t.allocator.free(a);
+    try t.expectEqualStrings("{\"model\":\"gpt\",\"max_output_tokens\":2048  ,\"input\":[{\"max_output_tokens\":5}]}", a);
+    const b = try capRun("max_output_tokens", "{\"model\":\"gpt\",\"input\":[{\"max_output_tokens\":5}]}\n", .{ .cap = 2048 }, true);
+    defer t.allocator.free(b);
+    try t.expectEqualStrings("{\"model\":\"gpt\",\"input\":[{\"max_output_tokens\":5}],\"max_output_tokens\":2048}\n", b);
+    const c = try capRun("max_output_tokens", "{}", .{ .cap = 7 }, true);
+    defer t.allocator.free(c);
+    try t.expectEqualStrings("{\"max_output_tokens\":7}", c);
+    const d = try capRun("max_output_tokens", "{\"model\":\"gpt\"}", .keep, true);
+    defer t.allocator.free(d);
+    try t.expectEqualStrings("{\"model\":\"gpt\"}", d);
+    // A non-integer value is forwarded as sent.
+    const e = try capRun("max_output_tokens", "{\"max_output_tokens\":1500.0}", .{ .cap = 7 }, true);
+    defer t.allocator.free(e);
+    try t.expectEqualStrings("{\"max_output_tokens\":1500.0}", e);
+}
+
 // ---- fd-backed std.Io reader / writer (for tls.Client) -------------------------------
 
 const FdIo = struct {
@@ -849,6 +1173,12 @@ pub const Options = struct {
     /// The output part of a reservation when the request body names no
     /// max_tokens / max_output_tokens (the input part is body bytes / 4).
     default_reserve: u64 = 4096,
+    /// What an OpenAI Responses request without max_output_tokens may
+    /// produce (the provider's default is the model's maximum). Under a
+    /// budget such a request reserves this as its output part (capped at
+    /// what is left) and, when less is left, gets max_output_tokens
+    /// inserted (jf2-chaos2).
+    implicit_output: u64 = 128_000,
     /// For the CA bundle lock (TLS upstreams).
     io: ?std.Io = null,
 };
@@ -1030,6 +1360,8 @@ pub const Gateway = struct {
     /// reservation when a response carried no usage).
     day_used: u64 = 0,
     reserved: u64 = 0,
+    /// Tokens settled above their reservations (since start; settle).
+    overshoot: u64 = 0,
 
     pub const Error = error{ OutOfMemory, SystemResources };
 
@@ -1192,7 +1524,11 @@ pub const Gateway = struct {
         g.rollover();
         var est = in_est +| out_est;
         if (g.opts.max_tokens_per_day > 0) {
+            // Every in-flight reservation counts, so together they never
+            // pass what is left of the day.
             const left = budgetLeft(g.opts.max_tokens_per_day, g.day_base +| g.day_used +| g.reserved) orelse return false;
+            // The input alone uses up what is left: no room for output.
+            if (out_est > 0 and in_est >= left) return false;
             est = @min(est, left);
         }
         g.reserved += est;
@@ -1226,6 +1562,10 @@ pub const Gateway = struct {
         g.reserved -|= a.est;
         g.rollover();
         g.day_used +|= charge;
+        // Cost more than reserved (the input estimate was low, or the
+        // upstream ignored the cap): recorded; budgetOpen refuses until
+        // the day's spend is back under the budget (the next UTC day).
+        if (charge > a.est) g.overshoot +|= charge - a.est;
     }
 
     fn setUfd(g: *Gateway, i: usize, fd: fd_t) void {
@@ -1388,7 +1728,10 @@ pub const Gateway = struct {
         if (!g.budgetOpen())
             return g.refuseBudget(cfd, is_oai);
         var ow: std.Io.Writer = .fixed(&c.out);
-        const rw = rewriteRequest(&ow, head, ro.rest, route) catch |e| return switch (e) {
+        // Under a budget an OpenAI body may get max_output_tokens inserted
+        // (CapField): it goes upstream chunked.
+        const chunk_up = is_oai and g.opts.max_tokens_per_day > 0;
+        const rw = rewriteRequestFramed(&ow, head, ro.rest, route, chunk_up) catch |e| return switch (e) {
             error.Unsupported => g.refuse(cfd, .not_implemented, "only Transfer-Encoding: chunked is supported", is_oai),
             error.BadFraming => g.refuse(cfd, .bad_request, "conflicting, repeated or non-canonical Content-Length / Transfer-Encoding", is_oai),
             error.WriteFailed => g.refuse(cfd, .too_large, "request head too large", is_oai),
@@ -1405,9 +1748,8 @@ pub const Gateway = struct {
             .none, .length => {
                 const len: u64 = if (rw.framing == .length) rw.framing.length else 0;
                 if (pre.len >= len) {
-                    var rs: UsageScan = .{};
-                    rs.payload(pre[0..@intCast(len)]);
-                    if (!g.reserveFor(&acct, len, &rs))
+                    const want = topValue(if (is_oai) "max_output_tokens" else "max_tokens", pre[0..@intCast(len)]);
+                    if (!g.reserveFor(&acct, len, want, is_oai))
                         return g.refuseBudget(cfd, is_oai);
                 }
             },
@@ -1452,7 +1794,7 @@ pub const Gateway = struct {
         // before its last byte leaves (an incomplete request is never run).
         up_w.writeAll(ow.buffered()) catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         std.crypto.secureZero(u8, ow.buffered());
-        if (!g.sendBody(c, cfd, up_w, rw.framing, pre, &acct, is_oai)) return;
+        if (!g.sendBody(c, cfd, up_w, rw.framing, chunk_up, pre, &acct, is_oai)) return;
         up_w.flush() catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         if (use_tls) c.fdio.writer.flush() catch return g.refuse(cfd, .bad_gateway, "upstream write failed", is_oai);
         acct.sent = true;
@@ -1522,50 +1864,127 @@ pub const Gateway = struct {
         acct.complete = true;
     }
 
-    /// Reserve for the request: body bytes / 4 (input) plus its
-    /// max_tokens / max_output_tokens, else `default_reserve` (output).
-    fn reserveFor(g: *Gateway, a: *Acct, body_bytes: u64, rs: *const UsageScan) bool {
+
+    /// The output part a request asks for: its top-level max_tokens /
+    /// max_output_tokens (`want`), else what the provider may produce
+    /// without one (OpenAI: `implicit_output` under a budget) or
+    /// `default_reserve`.
+    fn outWant(g: *Gateway, want: ?u64, is_oai: bool) u64 {
+        if (want) |w| return w;
+        return if (is_oai and g.opts.max_tokens_per_day > 0) @max(g.opts.implicit_output, g.opts.default_reserve) else g.opts.default_reserve;
+    }
+
+    /// Reserve for the request: body bytes / 4 (input) plus its output
+    /// want (outWant).
+    fn reserveFor(g: *Gateway, a: *Acct, body_bytes: u64, want: ?u64, is_oai: bool) bool {
         if (a.reserved) return true;
-        const out_est = if (rs.max_seen) rs.max else g.opts.default_reserve;
-        return g.reserve(a, body_bytes / 4, out_est);
+        return g.reserve(a, body_bytes / 4, g.outWant(want, is_oai));
     }
 
     /// Forward the request body (`pre`: bytes read with the head first):
-    /// Content-Length bodies as they are, chunked ones re-chunked without
-    /// trailers. The reservation is made before the last byte (or the
-    /// final chunk) is written, so a refused request never completes.
-    fn sendBody(g: *Gateway, c: *Conn, cfd: fd_t, w: *std.Io.Writer, framing: Framing, pre: []const u8, acct: *Acct, is_oai: bool) bool {
-        var rs: UsageScan = .{};
+    /// Content-Length bodies as they are (or chunked: `chunk_up`), chunked
+    /// ones re-chunked without trailers. The reservation is made before
+    /// the last byte (or the final chunk) is written, so a refused request
+    /// never completes. Under a daily budget the body's output cap is
+    /// rewritten to what the reservation left for output (CapField), so
+    /// the upstream cannot spend past the day's budget by more than the
+    /// input estimate's error (body bytes / 4; for a chunked body, the
+    /// bytes seen when the cap was decided).
+    fn sendBody(g: *Gateway, c: *Conn, cfd: fd_t, w: *std.Io.Writer, framing: Framing, chunk_up: bool, pre: []const u8, acct: *Acct, is_oai: bool) bool {
+        const capping = g.opts.max_tokens_per_day > 0;
+        const field: []const u8 = if (is_oai) "max_output_tokens" else "max_tokens";
+        const total: ?u64 = switch (framing) {
+            .length => |l| l,
+            else => null,
+        };
         const Fwd = struct {
+            g: *Gateway,
+            acct: *Acct,
             w: *std.Io.Writer,
-            rs: *UsageScan,
+            is_oai: bool,
+            chunked: bool,
+            total: ?u64,
+            capping: bool,
+            cap: CapField,
+            /// The same field found on the raw body (the value before any
+            /// rewrite), read ahead of the forwarding pass.
+            probe: CapField,
+            probe_sink: ProbeSink = .{},
             bytes: u64 = 0,
             failed: bool = false,
+            refused: bool = false,
+
             pub fn payload(f: *@This(), b: []const u8) void {
-                if (f.failed or b.len == 0) return;
-                f.rs.payload(b);
+                if (f.failed or f.refused or b.len == 0) return;
                 f.bytes += b.len;
-                f.w.print("{x}\r\n", .{b.len}) catch {
-                    f.failed = true;
-                    return;
-                };
+                if (!f.capping) return f.emit(b);
+                f.cap.feed(b, f);
+                if (f.cap.stopped) f.refused = true;
+            }
+
+            /// Body bytes as they go upstream (chunk-framed or raw).
+            pub fn emit(f: *@This(), b: []const u8) void {
+                if (f.failed or b.len == 0) return;
+                if (f.chunked) {
+                    f.w.print("{x}\r\n", .{b.len}) catch {
+                        f.failed = true;
+                        return;
+                    };
+                }
                 f.w.writeAll(b) catch {
                     f.failed = true;
                     return;
                 };
-                f.w.writeAll("\r\n") catch {
+                if (f.chunked) f.w.writeAll("\r\n") catch {
                     f.failed = true;
                 };
             }
+
+            /// CapField: reserve (if not yet) with the value seen, and
+            /// cap the forwarded value at what the reservation left for
+            /// output.
+            pub fn decide(f: *@This(), v: ?u64) CapDecision {
+                const want = f.g.outWant(v, f.is_oai);
+                if (!f.acct.reserved and !f.g.reserve(f.acct, (f.total orelse f.bytes) / 4, want)) return .refuse;
+                const granted = f.acct.est -| f.acct.in_est;
+                return if (granted < want) .{ .cap = granted } else .keep;
+            }
+
+            /// The end of the body: reserve (if not yet) with the value
+            /// the probe found; false = refused.
+            pub fn end(f: *@This()) bool {
+                if (f.capping) {
+                    f.cap.finish(f);
+                    if (f.cap.stopped) return false;
+                }
+                return f.g.reserveFor(f.acct, f.total orelse f.bytes, f.probe_sink.value, f.is_oai);
+            }
+
+            /// Raw input, before forwarding: the probe learns the value.
+            pub fn look(f: *@This(), b: []const u8) void {
+                if (f.capping) f.probe.feed(b, &f.probe_sink);
+            }
         };
-        var fwd: Fwd = .{ .w = w, .rs = &rs };
+        var fwd: Fwd = .{
+            .g = g,
+            .acct = acct,
+            .w = w,
+            .is_oai = is_oai,
+            .chunked = framing == .chunked or chunk_up,
+            .total = total,
+            .capping = capping,
+            .cap = .{ .field = field, .insert = is_oai and (framing == .chunked or chunk_up) },
+            .probe = .{ .field = field },
+        };
+        const refuseFor = struct {
+            fn f(gg: *Gateway, fw: *const Fwd, fd: fd_t, oai: bool) void {
+                if (fw.cap.bad) gg.refuse(fd, .bad_request, "max_tokens / max_output_tokens is not a number the gateway can meter", oai) else gg.refuseBudget(fd, oai);
+            }
+        }.f;
         var dc: Dechunk = .{};
-        var left: u64 = switch (framing) {
-            .length => |l| l,
-            else => 0,
-        };
+        var left: u64 = total orelse 0;
         if (framing == .none or (framing == .length and left == 0)) {
-            if (!g.reserveFor(acct, 0, &rs)) {
+            if (!g.reserveFor(acct, 0, null, is_oai)) {
                 g.refuseBudget(cfd, is_oai);
                 return false;
             }
@@ -1576,31 +1995,61 @@ pub const Gateway = struct {
             if (chunk.len > 0) {
                 switch (framing) {
                     .chunked => {
+                        // Dechunk feeds the forwarding pass; the probe sees
+                        // the same decoded bytes first (a second decoder).
+                        var dprobe = dc;
+                        const Look = struct {
+                            f: *Fwd,
+                            pub fn payload(l: *@This(), b: []const u8) void {
+                                l.f.look(b);
+                            }
+                        };
+                        var lk: Look = .{ .f = &fwd };
+                        _ = dprobe.feed(chunk, &lk) catch {};
                         _ = dc.feed(chunk, &fwd) catch {
                             g.refuse(cfd, .bad_request, "bad chunked request body (CRLF line ends only)", is_oai);
                             return false;
                         };
                         if (fwd.failed) return false;
+                        if (fwd.refused) {
+                            refuseFor(g, &fwd, cfd, is_oai);
+                            return false;
+                        }
                         if (dc.done()) {
-                            if (!g.reserveFor(acct, fwd.bytes, &rs)) {
-                                g.refuseBudget(cfd, is_oai);
+                            if (!fwd.end()) {
+                                refuseFor(g, &fwd, cfd, is_oai);
                                 return false;
                             }
+                            if (fwd.failed) return false;
                             w.writeAll("0\r\n\r\n") catch return false;
                             return true;
                         }
                     },
                     .length => {
                         const take: usize = @intCast(@min(left, chunk.len));
-                        rs.payload(chunk[0..take]);
-                        fwd.bytes += take;
+                        const piece = chunk[0..take];
                         left -= take;
-                        if (left == 0 and !g.reserveFor(acct, fwd.bytes, &rs)) {
+                        fwd.look(piece);
+                        // The last piece: reserved before any of it goes.
+                        if (left == 0 and !g.reserveFor(acct, total.?, fwd.probe_sink.value, is_oai)) {
                             g.refuseBudget(cfd, is_oai);
                             return false;
                         }
-                        w.writeAll(chunk[0..take]) catch return false;
-                        if (left == 0) return true;
+                        fwd.payload(piece);
+                        if (fwd.failed) return false;
+                        if (fwd.refused) {
+                            refuseFor(g, &fwd, cfd, is_oai);
+                            return false;
+                        }
+                        if (left == 0) {
+                            if (!fwd.end()) {
+                                refuseFor(g, &fwd, cfd, is_oai);
+                                return false;
+                            }
+                            if (fwd.failed) return false;
+                            if (fwd.chunked) w.writeAll("0\r\n\r\n") catch return false;
+                            return true;
+                        }
                     },
                     else => unreachable,
                 }
