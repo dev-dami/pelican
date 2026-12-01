@@ -934,7 +934,9 @@ every change (`migrate: ...` in the journal of the unit, or the daemon's
 stderr). A crash or power loss mid-step is safe: each step backs up what it
 rewrites, stages the new bytes and fsyncs them, swaps them in with a rename,
 and only then moves FORMAT on; the next start redoes the step that did not
-finish.
+finish. Out of disk space mid-migration is not fatal either: the daemon
+logs it, starts with FORMAT at the last finished step, and the next start
+redoes the rest (no step is needed for this release to run).
 
 Procedure:
 

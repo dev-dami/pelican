@@ -1181,7 +1181,12 @@ parses to the same `config.diff`; on any doubt it is left alone and logged,
 never fatal), 4 sessions (`sessions/default.json` from `agent.json`, gated by
 `migrate.sessions_layout_landed`, on since dx-env: the current format is
 4). Unit tests inject a crash after every step's stage and swap and check
-the rerun ends identical to a clean run; `tests/e2e/t_d5_migrate.sh`
+the rerun ends identical to a clean run. ENOSPC in a step or at the FORMAT
+write is not fatal (b3: the daemon starts on a full disk): the run stops
+there, FORMAT names the last finished step, the next start goes on; so a
+step must leave the dir usable by this build when it has not run (all four
+do: each only adds or renames to a form the old one is still read beside).
+`tests/e2e/t_d5_migrate.sh`
 upgrades a data dir made by the real v0.1.0-alpha.1 binary.
 
 
