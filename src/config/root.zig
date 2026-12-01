@@ -643,6 +643,29 @@ fn validateAt(arena: std.mem.Allocator, cfg: *const Config, doc: ?toml.Doc, diag
 }
 
 /// Check cross-field rules. On failure `diag.msg` says what and why.
+/// [governor] no_park entry: an instance name, or a prefix of one with a
+/// single trailing '*'. Nothing else of glob syntax is supported.
+pub fn validNoPark(e: []const u8) bool {
+    if (e.len == 0 or e.len > 64) return false;
+    const body = if (e[e.len - 1] == '*') e[0 .. e.len - 1] else e;
+    for (body) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '-')) return false;
+    return body.len > 0 or e.len == 1;
+}
+
+test "no_park syntax: names and one trailing star only" {
+    try std.testing.expect(validNoPark("db"));
+    try std.testing.expect(validNoPark("web-*"));
+    try std.testing.expect(validNoPark("*"));
+    try std.testing.expect(!validNoPark(""));
+    try std.testing.expect(!validNoPark("**"));
+    try std.testing.expect(!validNoPark("*-web"));
+    try std.testing.expect(!validNoPark("we*b"));
+    try std.testing.expect(!validNoPark("web?"));
+    try std.testing.expect(!validNoPark("web[12]"));
+    try std.testing.expect(!validNoPark("Web"));
+    try std.testing.expect(!validNoPark("a" ** 65));
+}
+
 pub fn validate(arena: std.mem.Allocator, cfg: *const Config, diag: *Diag) Error!void {
     return validateAt(arena, cfg, null, diag);
 }
@@ -713,8 +736,8 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     if (gv.park_after_ms > 0 and c.hibernation.enabled and gv.park_after_ms >= c.hibernation.idle_timeout_ms)
         return P.mk(arena, "governor.park_after", "governor.park_after ({d} ms) must be shorter than hibernation.idle_timeout ({d} ms): an idle instance would be hibernated before it is parked", .{ gv.park_after_ms, c.hibernation.idle_timeout_ms });
     if (gv.no_park.len > 1024) return P.mk(arena, "governor.no_park", "governor.no_park has more than 1024 entries", .{});
-    for (gv.no_park) |e| if (e.len == 0 or e.len > 64)
-        return P.mk(arena, "governor.no_park", "governor.no_park: entries are instance names or a prefix ending in '*' (1-64 chars), got \"{s}\"", .{e});
+    for (gv.no_park) |e| if (!validNoPark(e))
+        return P.mk(arena, "governor.no_park", "governor.no_park: entries are an instance name (a-z, 0-9, '-'; 1-64 chars) or a name prefix followed by one trailing '*' (\"web-*\"; \"*\" = every instance); no other glob syntax (?, [ ], a '*' elsewhere), got \"{s}\"", .{e});
     for (c.actions) |a| {
         const pre = try std.fmt.allocPrint(arena, "actions.{s}.", .{a.name});
         const k = struct {

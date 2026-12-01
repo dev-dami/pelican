@@ -798,12 +798,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .host, .isolated => {},
     }
     const rung = m.rung.?;
-    // Never a turn into a parked (frozen) group.
-    _ = park_mod.wake(m, a, name, "turn");
     if (rung == .full) if (images.agentImageProblem(a, m.io, m.paths.data_dir, meta.imageSlice())) |why|
         return be.fail(H, protocol.code.unsupported, why);
     const g = m.ensureGroup(name) catch |e| return be.fromError(H, a, "cgroup", "instance group", e);
     if (g) |grp| {
+        // Never a turn into a frozen group: a parked one is woken first;
+        // a failed wake or a freeze by another owner refuses the turn.
+        if (park_mod.ensureLaunchable(m, a, name, "turn")) |msg| return be.fail(H, protocol.code.invalid_state, msg);
         // Between turns the cgroup is ours and must be empty.
         if (cgroup.isPopulated(grp.*) catch false) {
             cgroup.killAll(grp.*) catch {};

@@ -10,20 +10,29 @@ const fs = @import("fs.zig");
 const Group = root.Group;
 const Error = root.Error;
 
+pub const Reclaimed = struct {
+    /// Bytes memory.current dropped by.
+    freed: u64 = 0,
+    /// The kernel could not find that much (EAGAIN): little more to take.
+    partial: bool = false,
+};
+
 /// Ask the kernel to reclaim up to `bytes` from the group (memory.reclaim).
-/// Returns the bytes memory.current dropped by. A partial reclaim (EAGAIN:
-/// the kernel could not find that much) is not an error.
-pub fn reclaim(g: Group, bytes: u64) Error!u64 {
-    if (bytes == 0) return 0;
+/// One write blocks until the kernel is done with it, so callers keep
+/// `bytes` small (daemon/park.zig: a few MiB per write, a time budget per
+/// pass). A partial reclaim (EAGAIN) is not an error.
+pub fn reclaim(g: Group, bytes: u64) Error!Reclaimed {
+    if (bytes == 0) return .{};
     const before = memCurrent(g) catch 0;
     var b: [24]u8 = undefined;
     const s = std.fmt.bufPrint(&b, "{d}", .{bytes}) catch unreachable;
+    var partial = false;
     fs.write(g.fd, "memory.reclaim", s) catch |e| switch (e) {
-        error.Busy => {}, // EAGAIN: reclaimed less than asked
+        error.Busy => partial = true, // EAGAIN: reclaimed less than asked
         else => return @errorCast(e),
     };
     const after = memCurrent(g) catch before;
-    return before -| after;
+    return .{ .freed = before -| after, .partial = partial };
 }
 
 pub fn memCurrent(g: Group) Error!u64 {
@@ -75,63 +84,127 @@ pub const Prefetch = struct {
     procs: u32 = 0,
     calls: u32 = 0,
     errors: u32 = 0,
+    /// Pids dropped: gone, or no longer in the group once pinned.
+    dropped: u32 = 0,
     /// Bytes of private writable mappings covered.
     bytes: u64 = 0,
     /// First failure's errno (e.g. PERM without CAP_SYS_NICE).
     first_err: linux.E = .SUCCESS,
+    /// The deadline passed before every process was advised.
+    timed_out: bool = false,
+
+    /// At least one advice call succeeded.
+    pub fn advised(p: Prefetch) bool {
+        return p.calls > p.errors;
+    }
 };
 
 const MADV_WILLNEED: usize = 3;
 const Iovec = extern struct { base: usize, len: usize };
 /// Below IOV_MAX (1024).
 const batch = 512;
+/// Processes advised per group, at most.
+pub const max_procs = 512;
 
 /// process_madvise(MADV_WILLNEED) over every private writable mapping of
-/// each process in `pids`: swapped-out anon pages are read back into the
-/// swap cache asynchronously. Meant for a frozen group, before thaw. Needs
+/// each process of `g`: swapped-out anon pages are read back into the swap
+/// cache asynchronously. Meant for a frozen group, before thaw. Needs
 /// CAP_SYS_NICE (kernel rule for another process's mm).
-pub fn prefetch(pids: []const linux.pid_t) Prefetch {
+///
+/// Every pid is pinned with a pidfd first, then cgroup.procs is read again
+/// and a pid no longer listed is dropped, so a pid recycled between the two
+/// reads is never advised. `deadline_ms` (fs.nowMs clock) is checked
+/// before each process and while its maps are read.
+pub fn prefetch(g: Group, deadline_ms: u64) Prefetch {
     var r: Prefetch = .{};
-    var iov: [batch]Iovec = undefined;
+    var listed: [max_procs]linux.pid_t = undefined;
+    const pids = root.procs(g, &listed) catch return r;
+    var pinned: [max_procs]Pinned = undefined;
+    var n: usize = 0;
     for (pids) |pid| {
         const pfd_r = linux.pidfd_open(pid, 0);
-        if (linux.errno(pfd_r) != .SUCCESS) continue;
-        const pfd: i32 = @intCast(pfd_r);
-        defer fs.close(pfd);
-        r.procs += 1;
-        var pb: [32]u8 = undefined;
-        const dir = std.fmt.bufPrint(&pb, "/proc/{d}", .{pid}) catch continue;
-        const dfd = fs.openAbsDir(dir) catch continue;
-        defer fs.close(dfd);
-        const Ctx = struct {
-            iov: *[batch]Iovec,
-            n: usize = 0,
-            pfd: i32,
-            r: *Prefetch,
-            fn flush(c: *@This()) void {
-                if (c.n == 0) return;
-                const rc = linux.syscall5(.process_madvise, @intCast(c.pfd), @intFromPtr(c.iov), c.n, MADV_WILLNEED, 0);
-                c.r.calls += 1;
-                const e = linux.errno(rc);
-                if (e != .SUCCESS) {
-                    c.r.errors += 1;
-                    if (c.r.first_err == .SUCCESS) c.r.first_err = e;
-                }
-                c.n = 0;
-            }
-            fn each(c: *@This(), line: []const u8) void {
-                const m = privateWritable(line) orelse return;
-                c.iov[c.n] = .{ .base = m.lo, .len = m.hi - m.lo };
-                c.r.bytes += m.hi - m.lo;
-                c.n += 1;
-                if (c.n == batch) c.flush();
-            }
-        };
-        var c: Ctx = .{ .iov = &iov, .pfd = pfd, .r = &r };
-        eachMapLine(dfd, &c) catch {};
-        c.flush();
+        if (linux.errno(pfd_r) != .SUCCESS) {
+            r.dropped += 1;
+            continue;
+        }
+        pinned[n] = .{ .pid = pid, .fd = @intCast(pfd_r) };
+        n += 1;
+    }
+    defer for (pinned[0..n]) |p| if (p.fd >= 0) fs.close(p.fd);
+    var again: [max_procs]linux.pid_t = undefined;
+    const now_listed = root.procs(g, &again) catch &[_]linux.pid_t{};
+    r.dropped += keepListed(pinned[0..n], now_listed);
+    for (pinned[0..n]) |p| {
+        if (p.fd < 0) continue;
+        if (fs.nowMs() >= deadline_ms) {
+            r.timed_out = true;
+            break;
+        }
+        advise(&r, p.pid, p.fd, deadline_ms);
     }
     return r;
+}
+
+pub const Pinned = struct { pid: linux.pid_t, fd: i32 };
+
+/// Close and mark (fd = -1) every pinned pid missing from `listed`.
+/// Returns how many were dropped.
+pub fn keepListed(pinned: []Pinned, listed: []const linux.pid_t) u32 {
+    var dropped: u32 = 0;
+    for (pinned) |*p| {
+        if (p.fd < 0) continue;
+        if (std.mem.indexOfScalar(linux.pid_t, listed, p.pid) != null) continue;
+        fs.close(p.fd);
+        p.fd = -1;
+        dropped += 1;
+    }
+    return dropped;
+}
+
+fn advise(r: *Prefetch, pid: linux.pid_t, pfd: i32, deadline_ms: u64) void {
+    var iov: [batch]Iovec = undefined;
+    var pb: [32]u8 = undefined;
+    const dir = std.fmt.bufPrint(&pb, "/proc/{d}", .{pid}) catch return;
+    const dfd = fs.openAbsDir(dir) catch return;
+    defer fs.close(dfd);
+    r.procs += 1;
+    const Ctx = struct {
+        iov: *[batch]Iovec,
+        n: usize = 0,
+        lines: u32 = 0,
+        stop: bool = false,
+        pfd: i32,
+        deadline: u64,
+        r: *Prefetch,
+        fn flush(c: *@This()) void {
+            if (c.n == 0) return;
+            const rc = linux.syscall5(.process_madvise, @intCast(c.pfd), @intFromPtr(c.iov), c.n, MADV_WILLNEED, 0);
+            c.r.calls += 1;
+            const e = linux.errno(rc);
+            if (e != .SUCCESS) {
+                c.r.errors += 1;
+                if (c.r.first_err == .SUCCESS) c.r.first_err = e;
+            }
+            c.n = 0;
+        }
+        fn each(c: *@This(), line: []const u8) void {
+            if (c.stop) return;
+            c.lines += 1;
+            if (c.lines % 64 == 0 and fs.nowMs() >= c.deadline) {
+                c.stop = true;
+                c.r.timed_out = true;
+                return;
+            }
+            const m = privateWritable(line) orelse return;
+            c.iov[c.n] = .{ .base = m.lo, .len = m.hi - m.lo };
+            c.r.bytes += m.hi - m.lo;
+            c.n += 1;
+            if (c.n == batch) c.flush();
+        }
+    };
+    var c: Ctx = .{ .iov = &iov, .pfd = pfd, .deadline = deadline_ms, .r = r };
+    eachMapLine(dfd, &c) catch {};
+    c.flush();
 }
 
 /// /proc/<pid>/maps lines can exceed fs.eachLine's 255-byte record cap (long
@@ -199,9 +272,35 @@ test "meminfo SwapFree parse" {
 
 test "prefetch on self: own private mappings advised" {
     // Own pid: process_madvise on the caller's own mm needs no CAP_SYS_NICE.
-    const me = [_]linux.pid_t{linux.getpid()};
-    const r = prefetch(&me);
+    var r: Prefetch = .{};
+    const pfd_r = linux.pidfd_open(linux.getpid(), 0);
+    try std.testing.expect(linux.errno(pfd_r) == .SUCCESS);
+    defer fs.close(@intCast(pfd_r));
+    advise(&r, linux.getpid(), @intCast(pfd_r), fs.nowMs() + 10_000);
     try std.testing.expectEqual(@as(u32, 1), r.procs);
     try std.testing.expect(r.calls >= 1);
+    try std.testing.expect(r.advised());
     try std.testing.expect(r.bytes > 0);
+    // A deadline already past: stops inside the maps read, nothing more.
+    var late: Prefetch = .{};
+    advise(&late, linux.getpid(), @intCast(pfd_r), 0);
+    try std.testing.expect(late.timed_out or late.bytes > 0);
+}
+
+test "prefetch: advised only when a call succeeded" {
+    try std.testing.expect(!(Prefetch{}).advised());
+    try std.testing.expect(!(Prefetch{ .calls = 2, .errors = 2 }).advised());
+    try std.testing.expect((Prefetch{ .calls = 2, .errors = 1 }).advised());
+}
+
+test "prefetch: a pinned pid no longer in the group is dropped" {
+    const a = linux.pidfd_open(linux.getpid(), 0);
+    const b = linux.pidfd_open(linux.getpid(), 0);
+    try std.testing.expect(linux.errno(a) == .SUCCESS and linux.errno(b) == .SUCCESS);
+    var pinned = [_]Pinned{ .{ .pid = 100, .fd = @intCast(a) }, .{ .pid = 200, .fd = @intCast(b) } };
+    const listed = [_]linux.pid_t{ 200, 300 };
+    try std.testing.expectEqual(@as(u32, 1), keepListed(&pinned, &listed));
+    try std.testing.expectEqual(@as(i32, -1), pinned[0].fd);
+    try std.testing.expect(pinned[1].fd >= 0);
+    fs.close(pinned[1].fd);
 }

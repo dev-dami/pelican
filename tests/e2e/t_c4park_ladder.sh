@@ -226,20 +226,35 @@ diag "resident before park: $((res0 >> 20)) MiB"
 if wait_state p1 parked 15; then ok "idle 2s: state parked"; else notok "parked"; diag "$(P status p1 2>&1)"; diag "$(grep park "$logf" | tail -5)"; fi
 [[ "$(cgread p1 cgroup.freeze)" == 1 ]] && ok "cgroup.freeze = 1 while parked" || notok "frozen (cgroup.freeze=$(cgread p1 cgroup.freeze))"
 
-reclaim_cycle() { # $1 tag: waits for reclaimed; prints resident MiB
+reclaim_cycle() { # waits for reclaimed
   wait_state p1 reclaimed 20 || return 1
   return 0
 }
-wake_cycle() { # $1 = k (go.k); echoes elapsed ms; rc 0 if done.k is ok
-  local k="$1" t0 t1
-  t0="$(now_ms)"
-  : >"$ws/go.$k"
-  P resume p1 >"$work/resume.$k" 2>&1
-  for _ in $(seq 1200); do [[ -f "$ws/done.$k" ]] && break; sleep 0.025; done
-  t1="$(now_ms)"
-  echo $((t1 - t0))
-  grep -q '^ok' "$ws/done.$k" 2>/dev/null
+K=0
+wake_cycle() { # sets WK (go index); the instance.woken event lands in $work/woken.$WK
+  K=$((K + 1)); WK=$K
+  P await instance.woken --timeout 30s >"$work/woken.$K" 2>&1 & local ap=$!
+  sleep 0.3
+  : >"$ws/go.$K"
+  P resume p1 >"$work/resume.$K" 2>&1
+  wait "$ap"
+  for _ in $(seq 1200); do [[ -f "$ws/done.$K" ]] && break; sleep 0.025; done
+  grep -q '^ok' "$ws/done.$K" 2>/dev/null
 }
+# Wake cost without CLI or poll latency: wake_ms (request -> thawed, from
+# the event) + the program's own time to touch all of its memory again.
+wake_cost() { # $1 event file, $2 go index
+  local w t
+  w="$(grep -o '"wake_ms":[0-9]*' "$1" | head -1 | cut -d: -f2)"
+  t="$(awk '/^ok/ {print $2}' "$ws/done.$2" 2>/dev/null)"
+  [[ -n $w && -n $t ]] && echo $((w + t))
+}
+median() { printf '%s\n' "$@" | sort -n | awk '{a[NR]=$1} END {print a[int((NR + 1) / 2)]}'; }
+# Prefetch (process_madvise on another process) needs CAP_SYS_NICE in the
+# daemon, not uid 0: read its effective capabilities.
+cap_eff="$(awk '/^CapEff:/ {print $2}' "/proc/$daemon_pid/status" 2>/dev/null)"
+has_nice=0; [[ -n $cap_eff ]] && (( (16#$cap_eff >> 23) & 1 )) && has_nice=1
+diag "daemon CapEff=$cap_eff CAP_SYS_NICE=$has_nice"
 
 if [[ "${swap_free_kb:-0}" -lt 400000 ]]; then
   skip "host swap free < 400 MB: reclaim and prefetch not tested"
@@ -252,37 +267,65 @@ else
     st="$(P status p1 2>&1)"; grep -q '^state: *reclaimed' <<<"$st" && ok "status shows reclaimed" || { notok "status reclaimed"; diag "$st"; }
   else notok "reclaimed"; diag "$(grep park "$logf" | tail -5)"; fi
   P list 2>&1 | grep -q 'p1 .*reclaimed' && ok "list shows reclaimed" || { notok "list reclaimed"; diag "$(P list 2>&1)"; }
+  # Reclaim runs in small chunks under a per-pass time budget (20 ms of
+  # memory.reclaim writes, overshoot at most one 16 MiB chunk): the longest
+  # pass the daemon measured stays far under the old 256 MiB single write.
+  lp="$(grep -o 'longest pass [0-9]* ms' "$logf" | awk '{print $3}' | sort -n | tail -1)"
+  if [[ -n $lp && $lp -le 100 ]]; then ok "reclaim never stalls the loop: longest pass $lp ms (<= 100)"; else notok "reclaim pass bound (longest pass: ${lp:-none} ms)"; diag "$(grep 'reclaimed' "$logf" | tail -3)"; fi
 
-  # ---- wake with prefetch ----
-  P await instance.woken --timeout 30s >"$work/woken1.out" 2>&1 & ap=$!
-  sleep 0.3
-  wp="$(wake_cycle 1)"; rc=$?
-  wait "$ap"
-  [[ $rc -eq 0 ]] && ok "woken with prefetch: memory intact ($(cat "$ws/done.1"))" || { notok "state intact after prefetch wake"; diag "$(cat "$ws/done.1" 2>&1)"; }
-  if [[ $is_root -eq 0 ]]; then
-    grep -q 'prefetch refused' "$logf" && ok "rootless: prefetch refused by the kernel (no CAP_SYS_NICE), said in the log" || { notok "rootless prefetch refusal logged"; diag "$(grep park "$logf" | tail -5)"; }
+  # ---- wake with prefetch (first run: payload checks) ----
+  wake_cycle; rc=$?; k1=$WK; ev1="$work/woken.$k1"
+  [[ $rc -eq 0 ]] && ok "woken with prefetch: memory intact ($(cat "$ws/done.$k1"))" || { notok "state intact after prefetch wake"; diag "$(cat "$ws/done.$k1" 2>&1)"; }
+  if [[ $has_nice -eq 0 ]]; then
+    grep -q 'prefetch refused' "$logf" && ok "no CAP_SYS_NICE: prefetch refused by the kernel, said in the log" || { notok "prefetch refusal logged"; diag "$(grep park "$logf" | tail -5)"; }
   fi
-  if grep -q "\"prefetch\":$([[ $is_root -eq 1 ]] && echo true || echo false)" "$work/woken1.out" && grep -q '"wake_ms":' "$work/woken1.out" && grep -q '"reclaimed":true' "$work/woken1.out"; then
-    ok "instance.woken carries wake_ms, reclaimed, prefetch"
-  else notok "instance.woken payload"; diag "$(cat "$work/woken1.out")"; fi
-  diag "resume said: $(cat "$work/resume.1")"
+  if grep -q "\"prefetch\":$([[ $has_nice -eq 1 ]] && echo true || echo false)" "$ev1" && grep -q '"wake_ms":' "$ev1" && grep -q '"reclaimed":true' "$ev1"; then
+    ok "instance.woken carries wake_ms, reclaimed, prefetch (= advice succeeded)"
+  else notok "instance.woken payload"; diag "$(cat "$ev1")"; fi
+  diag "resume said: $(cat "$work/resume.$k1")"
   [[ "$(cgread p1 cgroup.freeze)" == 0 ]] && ok "thawed after wake" || notok "thawed (cgroup.freeze=$(cgread p1 cgroup.freeze))"
+  hi="$(cgread p1 memory.high)"
+  if [[ $hi == max || $hi -ge $((res0 * 9 / 10)) ]]; then ok "memory.high back at the live share after wake ($hi)"; else notok "memory.high after wake ($hi < resident before park $res0)"; fi
 
-  # ---- wake without prefetch ----
-  PREFETCH=false; write_config
-  P config reload >/dev/null 2>&1
-  if reclaim_cycle; then
-    res2="$(cgread p1 memory.current)"
-    diag "reclaimed again: resident $((res2 >> 20)) MiB, swap $(( $(cgread p1 memory.swap.current) >> 20)) MiB"
-    wn="$(wake_cycle 2)"; rc=$?
-    [[ $rc -eq 0 ]] && ok "woken without prefetch: memory intact ($(cat "$ws/done.2"))" || { notok "state intact after plain wake"; diag "$(cat "$ws/done.2" 2>&1)"; }
-    diag "resume said: $(cat "$work/resume.2")"
-    diag "wake to all memory read back: prefetch ${wp} ms, no prefetch ${wn} ms"
-    if [[ $is_root -eq 0 ]]; then skip "prefetch vs plain wake timing: rootless has no prefetch (CAP_SYS_NICE)"
-    elif [[ $wp -lt $wn ]]; then ok "prefetch wake ($wp ms) < no-prefetch wake ($wn ms)"; else notok "prefetch wake ($wp ms) < no-prefetch wake ($wn ms)"; fi
-  else notok "reclaimed again (no prefetch)"; diag "$(grep park "$logf" | tail -5)"; fi
-  PREFETCH=true; write_config; P config reload >/dev/null 2>&1
+  # ---- prefetch vs plain wake: alternate, same reclaim state, medians ----
+  if [[ $has_nice -eq 0 ]]; then
+    skip "prefetch vs plain wake timing: the daemon has no CAP_SYS_NICE (no prefetch)"
+  else
+    costs_p=() costs_n=() intact=1 runs=0
+    for mode in false true false true false; do
+      PREFETCH=$mode; write_config; P config reload >/dev/null 2>&1
+      reclaim_cycle || { diag "not reclaimed for run $runs ($mode)"; continue; }
+      r="$(cgread p1 memory.current)"
+      [[ $r -lt $((res0 / 4)) ]] || { diag "run skipped: resident $((r >> 20)) MiB, not fully reclaimed"; continue; }
+      wake_cycle || intact=0
+      c="$(wake_cost "$work/woken.$WK" "$WK")"
+      [[ -n $c ]] || { diag "no cost for run $WK"; continue; }
+      runs=$((runs + 1))
+      if [[ $mode == true ]]; then costs_p+=("$c"); else costs_n+=("$c"); fi
+    done
+    costs_p+=("$(wake_cost "$ev1" "$k1")")
+    [[ $intact -eq 1 ]] && ok "memory intact after every timed wake" || notok "memory intact after timed wakes"
+    diag "wake cost (wake_ms + touch_ms): prefetch ${costs_p[*]}; plain ${costs_n[*]}"
+    if [[ ${#costs_p[@]} -ge 2 && ${#costs_n[@]} -ge 2 ]]; then
+      mp="$(median "${costs_p[@]}")" mn="$(median "${costs_n[@]}")"
+      if [[ $mp -lt $mn ]]; then ok "prefetch wake median $mp ms < plain wake median $mn ms"; else notok "prefetch wake median $mp ms < plain wake median $mn ms"; fi
+    else notok "not enough timed wakes (prefetch ${#costs_p[@]}, plain ${#costs_n[@]})"; fi
+    PREFETCH=true; write_config; P config reload >/dev/null 2>&1
+  fi
 fi
+
+# ---- exec into a group frozen by someone else is refused ----
+exec_frozen_check() { # $1 instance (not parked)
+  local g; g="$(grp "$1")"
+  [[ -n $g ]] || { skip "no group for $1"; return; }
+  echo 1 >"$g/cgroup.freeze"
+  for _ in $(seq 20); do grep -q '^frozen 1' "$g/cgroup.events" && break; sleep 0.05; done
+  local before; before="$(wc -l <"$g/cgroup.procs")"
+  local out; out="$(P exec "$1" -- /bin/true 2>&1)"; local rc=$?
+  local after; after="$(wc -l <"$g/cgroup.procs")"
+  echo 0 >"$g/cgroup.freeze"
+  if [[ $rc -ne 0 && $out == *"could not be woken"* && $after -eq $before ]]; then ok "exec into a group frozen by someone else refused, nothing launched"; else notok "exec into a foreign-frozen group (rc=$rc procs $before -> $after)"; diag "$out"; fi
+}
 
 # ---- separate owners: storage freeze vs park freeze ----
 # Park p1 again (a live, idle program), then simulate the storage owner via
@@ -296,6 +339,7 @@ if wait_state p1 parked 15 || wait_state p1 reclaimed 1; then
   out="$(P resume p1 2>&1)"
   sleep 0.5
   if [[ "$(cgread p1 cgroup.freeze)" == 1 ]]; then ok "wake does not thaw a storage freeze (separate owners)"; else notok "storage freeze kept after wake (cgroup.freeze=$(cgread p1 cgroup.freeze))"; diag "$out"; fi
+  if [[ $out == *"still frozen by storage limit"* && $out != *woken* ]]; then ok "resume says 'still frozen by storage limit', not woken"; else notok "resume message with a storage co-owner"; diag "$out"; fi
   rm -f "$ws/fill"
   P await instance.storage_ok --timeout 30s >"$work/okst.out" 2>&1 & ap=$!
   sleep 0.3; P config reload >/dev/null 2>&1; wait "$ap"
@@ -321,6 +365,7 @@ P spawn keep-1 --image minimal -- /bin/sh -c 'while :; do sleep 60; done' >/dev/
 sleep 4
 s="$(state_of keep-1)"
 [[ $s != parked && $s != reclaimed && "$(cgread keep-1 cgroup.freeze)" == 0 ]] && ok "no_park opt-out: keep-1 stays live ($s)" || notok "opt-out (state=$s)"
+exec_frozen_check keep-1
 
 # ---- turns are never parked mid-turn ----
 if [[ $is_root -eq 1 ]]; then
@@ -336,19 +381,43 @@ if [[ $is_root -eq 1 ]]; then
       sleep 0.1
     done
     wait "$tp"; trc=$?
-    if [[ $seen -eq 1 && $bad -eq 0 ]]; then ok "a 6 s turn (> park_after) is never parked (turn rc=$trc)"
-    elif [[ $seen -eq 0 ]]; then skip "the fake agent turn did not start ($(head -c 200 "$work/a1.turn"))"
+    if [[ $trc -ne 0 ]]; then notok "turn failed (rc=$trc)"; diag "$(head -c 400 "$work/a1.turn")"
+    elif [[ $seen -eq 1 && $bad -eq 0 ]]; then ok "a 6 s turn (> park_after) is never parked (turn rc=$trc)"
+    elif [[ $seen -eq 0 ]]; then notok "the fake agent turn never showed a process"; diag "$(head -c 200 "$work/a1.turn")"
     else notok "turn parked mid-turn"; fi
     ! grep -q 'park: a1: parked' "$logf" && ok "no park of the agent instance in the log" || notok "agent instance parked"
+    # A turn entering a group that is already frozen (here by someone else)
+    # is refused; nothing is started in it.
+    g="$(grp a1)"
+    if [[ -n $g ]]; then
+      echo 1 >"$g/cgroup.freeze"
+      out="$(P turn a1 "c4park-frozen" 2>&1)"; trc=$?
+      procs="$(wc -l <"$g/cgroup.procs")"
+      echo 0 >"$g/cgroup.freeze"
+      if [[ $trc -ne 0 && $out == *"could not be woken"* && $procs -eq 0 ]]; then ok "a turn into a frozen group is refused, nothing launched"; else notok "turn into a frozen group (rc=$trc procs=$procs)"; diag "$out"; fi
+    else skip "no a1 group between turns"; fi
   else skip "spawn --agent failed: $(head -c 200 "$work/a1.spawn")"; fi
 else
   skip "turn check runs as root (fake agent CLI must sit on a root-owned path)"
 fi
 
+# ---- a parked program that dies is parked no more ----
+if wait_state p1 parked 15 || wait_state p1 reclaimed 1; then
+  g="$(grp p1)"
+  while read -r pid; do kill -KILL "$pid" 2>/dev/null; done <"$g/cgroup.procs"
+  gone=0
+  for _ in $(seq 50); do
+    s="$(state_of p1)"
+    [[ $s != parked && $s != reclaimed && "$(cgread p1 cgroup.freeze)" != 1 ]] && { gone=1; break; }
+    sleep 0.1
+  done
+  if [[ $gone -eq 1 ]] && grep -q 'park: p1: program gone' "$logf"; then ok "killed while parked: not parked, group thawed ($s)"; else notok "parked program killed (state=$s freeze=$(cgread p1 cgroup.freeze))"; diag "$(grep -E 'p1' "$logf" | tail -4)"; fi
+else notok "parked again for the exit test"; fi
+
 # ---- events in the journal / log ----
 grep -q 'park: p1: parked' "$logf" && grep -q 'park: p1: woken' "$logf" && ok "daemon log records park and wake" || notok "daemon log park/wake lines"
 
-out="$(P destroy p1 2>&1)"; [[ $? -eq 0 ]] && ok "destroy a parked-then-woken instance" || { notok "destroy p1"; diag "$out"; }
+out="$(P destroy p1 2>&1)"; [[ $? -eq 0 ]] && ok "destroy the instance" || { notok "destroy p1"; diag "$out"; }
 P destroy keep-1 >/dev/null 2>&1; P destroy a1 >/dev/null 2>&1
 echo "1..$n"
 exit $((failed > 0))
