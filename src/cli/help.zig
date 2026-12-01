@@ -85,13 +85,20 @@ pub const commands = [_]Command{
     \\  --length N   stop after N bytes
     \\
     },
-    .{ .name = "write", .group = .instances, .summary = "write stdin to a file in an instance", .usage = "write <name> <path> [--append]", .body =
+    .{ .name = "write", .group = .instances, .summary = "write stdin to a file in an instance", .usage = "write <name> <path> [--append | --home]", .body =
     \\Replaces <path>, relative to the instance workspace, with stdin.
     \\
     \\  --append   add to the end of <path> instead of replacing it
+    \\  --home     <path> is in the agent home (a turn's $HOME) instead; only
+    \\             an empty write (< /dev/null) is allowed: it frees space
+    \\             in an agent instance over its storage limit
+    \\
+    \\An empty write is allowed while the instance is over its storage
+    \\limit: it is how space comes back.
     \\
     \\Example:
     \\  echo 'hello' | pelican write review-agent notes.txt
+    \\  pelican write review-agent --home .cache/big.log < /dev/null
     \\
     },
     .{ .name = "emit", .group = .instances, .summary = "deliver an event", .usage = "emit <topic> [<json>|@<file>]", .body =

@@ -234,7 +234,13 @@ st="$R/var/lib/pelican/.install-state"
 # A directory that existed before the install is never rmdir'd, even empty.
 mkdir -p "$R/usr/local/bin" "$R/etc/systemd/system"
 inst --prefix "$R" --no-systemd
+# An API key file the operator added: --purge keeps it and says so (jf2-root2).
+echo sk-test >"$R/etc/pelican/claude.key"
 inst --prefix "$R" --uninstall --purge
+[[ -f "$R/etc/pelican/claude.key" ]] || fail "purge removed an operator's key file"
+grep -qF "kept $R/etc/pelican (config and API keys: claude.key)" "$T/log" && grep -qF "remove it by hand" "$T/log" \
+  || fail "purge did not say it kept the config dir and why: $(cat "$T/log")"
+rm -rf "$R/etc/pelican"
 [[ -d "$R/usr/local/bin" && -d "$R/etc/systemd/system" ]] || fail "purge removed directories it did not create"
 [[ ! -e "$R/var/lib/pelican" && ! -e "$R/usr/local/bin/pelican" ]] || fail "purge left its own files: $(left "$R")"
 # The data dir is removed recursively only if the install created it: a

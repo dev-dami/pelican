@@ -676,7 +676,7 @@ pub fn sessionFileExists(home_fd: i32, kind: agents.Kind, id: []const u8) bool {
 }
 
 /// The agent home, read-only (null: missing or not a plain dir).
-fn openHomeRo(m: *Modules, name: []const u8) ?i32 {
+pub fn openHomeRo(m: *Modules, name: []const u8) ?i32 {
     var b: [160]u8 = undefined;
     const rel = std.fmt.bufPrint(&b, "instances/{s}/agent", .{name}) catch return null;
     return openSubdir(m.data_fd, rel);

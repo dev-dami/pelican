@@ -230,7 +230,10 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
             .ok => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (mode {o:0>4}, ours)", .{ p.run_dir, p.run_dir_mode orelse 0 }) },
             .bad_path => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} must be an absolute path without '..'", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR to an absolute path" },
             .unsafe_ancestor => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} has an ancestor (mode {o:0>4}) that other users could write or own; the path could be swapped", .{ p.run_dir, p.run_dir_mode orelse 0 }), .hint = "use a run dir whose parents are root-owned or yours, and not group/other-writable unless sticky (like /tmp)" },
-            .creatable => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (will be created 0700)", .{p.run_dir}) },
+            // Root: the shipped unit makes it 0750 group pelican (the
+            // socket group must reach the socket); a daemon started by hand
+            // makes it 0755 (the socket's own 0600/0660 guards it).
+            .creatable => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (will be created {s})", .{ p.run_dir, if (p.mode == .root) "0750 group pelican by the systemd unit, 0755 by a daemon started by hand" else "0700" }) },
             .parent_unwritable => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} cannot be created", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR or XDG_RUNTIME_DIR to a directory you own" },
             .not_dir => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s}: it or a component on the way is a symlink or not a directory", .{p.run_dir}), .hint = "use a path made only of real directories" },
             .not_owned => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} is owned by another user (possible squatting)", .{p.run_dir}), .hint = "remove it as root, or set PELICAN_RUN_DIR" },
@@ -894,6 +897,16 @@ test "report: root run dir 0755/0750 is usable; a group/other write bit is not; 
         p.run_dir_mode = m;
         const r = try buildReport(ar, p);
         for (r.checks) |c| if (std.mem.eql(u8, c.name, "run dir")) try testing.expect(c.status == .ok);
+    }
+    // jf2-root2: a run dir still to be made is announced with the mode the
+    // unit gives it (0750, socket group), not 0700; rootless says 0700.
+    for ([_]probe_mod.Mode{ .root, .rootless }) |md| {
+        var p = base;
+        p.mode = md;
+        p.run_dir_state = .creatable;
+        const r = try buildReport(ar, p);
+        for (r.checks) |c| if (std.mem.eql(u8, c.name, "run dir"))
+            try testing.expect(std.mem.indexOf(u8, c.detail, if (md == .root) "0750 group pelican by the systemd unit" else "(will be created 0700)") != null);
     }
     for ([_]u32{ 0o775, 0o757, 0o1777 }) |m| {
         var p = base;

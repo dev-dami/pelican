@@ -2762,7 +2762,7 @@ pub const Modules = struct {
         return fsx.readIn(a, ws, path, offset, max);
     }
 
-    fn write(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, append: bool) be.Outcome(u64) {
+    fn write(p: *anyopaque, a: std.mem.Allocator, name: []const u8, path: []const u8, data: []const u8, opts: be.WriteOpts) be.Outcome(u64) {
         const self = me(p);
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "write", e);
         // Soft quota: no growth while over, nor a write that would pass the
@@ -2772,9 +2772,14 @@ pub const Modules = struct {
             if (storage.writeWouldExceed(self.stor.get(name), data.len, self.storageLimit()))
                 return be.fail(u64, protocol.code.limit_reached, std.fmt.allocPrint(a, "write refused: {f} more would take instance '{s}' past its storage limit ({f} used of {f}, instance.storage_max)", .{ storage.Human{ .b = data.len }, name, storage.Human{ .b = self.stor.get(name).?.used }, storage.Human{ .b = self.storageLimit() } }) catch "write refused: storage limit");
         }
-        const ws = fsx.openWorkspace(self.data_fd, name, true) catch |e| return be.fromError(u64, a, "instance", "write", e);
+        if (opts.home and (data.len > 0 or opts.append))
+            return be.fail(u64, protocol.code.bad_params, "write --home only empties a file in the agent home (`pelican write <name> --home <path> < /dev/null`), to free space");
+        const ws = if (opts.home)
+            turn_mod.openHomeRo(self, name) orelse return be.fail(u64, protocol.code.not_found, std.fmt.allocPrint(a, "instance '{s}' has no agent home (it is made by its first turn)", .{name}) catch "no agent home")
+        else
+            fsx.openWorkspace(self.data_fd, name, true) catch |e| return be.fromError(u64, a, "instance", "write", e);
         defer fsx.closeFd(ws);
-        const r = fsx.writeIn(a, ws, path, data, append, self.writeOwner(name));
+        const r = fsx.writeIn(a, ws, path, data, opts.append, self.writeOwner(name));
         // Rescanned on a later tick (never inline); until then the bytes
         // count against it, so back-to-back writes cannot slip past.
         if (self.stor.entry(name)) |i| {
@@ -4042,13 +4047,24 @@ pub const Modules = struct {
         const i = self.stor.blocks(name) orelse return null;
         if (!i.exceeded and i.host_over)
             return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is stopped because host.storage is exceeded (instances use {f} of {f}) and it grew most past its reservation. Free space in it or other instances, or raise host.storage and run `pelican config reload`", .{ what, name, storage.Human{ .b = self.stor.hostUsed() }, storage.Human{ .b = self.cfg.host.storage } }) catch "refused: host.storage exceeded";
-        return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is over its storage limit ({f} used of {f}, {d} inodes of {d}; {s}) and is {s} until usage drops. Free space (`pelican write {s} <file> < /dev/null` empties a file) or raise instance.storage_max / instance.inodes_max and run `pelican config reload`", .{
+        return std.fmt.allocPrint(a, "{s} refused: instance '{s}' is over its storage limit ({f} used of {f}, {d} inodes of {d}; {s}) and is {s} until usage drops. Ways out: {s}", .{
             what,                         name,
             storage.Human{ .b = i.used }, storage.Human{ .b = self.storageLimit() },
             i.inodes,                     self.cfg.instance.inodes_max,
             reasonText(a, i),             if (i.evicted) "evicted" else if (i.frozen) "frozen" else "stopped",
-            name,
+            self.storageWaysOut(a, name),
         }) catch "refused: instance over its storage limit";
+    }
+
+    /// Every way out of a storage stop that works for this instance's type
+    /// (jf2-root2): an agent instance has no exec and its turns write into
+    /// the agent home, so `write --home` is listed first there.
+    fn storageWaysOut(self: *Modules, a: std.mem.Allocator, name: []const u8) []const u8 {
+        const agent = !self.hasProgram(name) and turn_mod.readMeta(self, a, name) != null;
+        const raise = "raise instance.storage_max / instance.inodes_max in the config and run `pelican config reload` (the verdict follows at once)";
+        if (agent)
+            return std.fmt.allocPrint(a, "(1) empty files its turns wrote in the agent home: `pelican write {s} --home <path> < /dev/null` (path relative to the turn's $HOME; `pelican status {s}` shows the usage); (2) empty workspace files: `pelican write {s} <path> < /dev/null`; (3) {s}; (4) `pelican destroy {s}` if it is disposable", .{ name, name, name, raise, name }) catch raise;
+        return std.fmt.allocPrint(a, "(1) empty workspace files: `pelican write {s} <path> < /dev/null` (a stopped exec's processes were killed, so their files are no longer held open); (2) {s}; (3) `pelican destroy {s}` if it is disposable", .{ name, raise, name }) catch raise;
     }
 
     /// host.storage admission (reserve = measured usage). `at_cap` refuses
@@ -6426,7 +6442,9 @@ test "jf2-root2: a limit raised by reload clears the storage verdict at once, a 
     defer dropTestModules(m);
     const used: u64 = 70 << 20;
     _ = try m.stor.record("q1", used, 10, m.storageLimits(), 1000);
-    try std.testing.expect(m.storageRefusal(a, "q1", "exec") != null);
+    const msg = m.storageRefusal(a, "q1", "exec").?;
+    try std.testing.expect(std.mem.indexOf(u8, msg, "`pelican write q1 <path> < /dev/null`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "pelican config reload") != null);
     // What a reload to 512MiB does (storageReload), no rescan in between.
     m.cfg.instance.storage_max = 512 << 20;
     _ = m.storageReload(a);

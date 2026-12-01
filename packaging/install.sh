@@ -1298,6 +1298,16 @@ if [ "$UNINSTALL" = 1 ]; then
 	# just made), deepest first, and only if empty.
 	printf '%s\n%s\n' "$dirs" "$NEWDIRS" | awk 'NF && !seen[$0]++ { print length($0) " " $0 }' | sort -rn | cut -d' ' -f2- >"$WORK/dirs"
 	while IFS= read -r d; do rm_dir "$d"; done <"$WORK/dirs"
+	# --purge never deletes what it did not install there (API key files,
+	# an edited config, extensions): say what stayed and why (jf2-root2).
+	if [ "$PURGE" = 1 ] && [ -d "$CONFDIR" ] && [ ! -L "$CONFDIR" ]; then
+		_left=$(cd "$CONFDIR" 2>/dev/null && ls -A 2>/dev/null | head -n 20 | tr '\n' ' ')
+		if [ -n "$_left" ]; then
+			say "kept $CONFDIR (config and API keys: ${_left% }); --purge removes only files this script installed; remove it by hand if you want them gone: rm -r $CONFDIR"
+		else
+			say "kept $CONFDIR (empty, not created by this script); remove it by hand if you want: rmdir $CONFDIR"
+		fi
+	fi
 	if [ "$RC" = 0 ]; then say "uninstalled"; else warn "uninstalled, with the errors above"; fi
 	exit "$RC"
 fi

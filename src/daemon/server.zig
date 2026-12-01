@@ -121,7 +121,7 @@ const RawWrite = struct {
     name: []u8,
     path: []u8,
     len: usize,
-    append: bool,
+    opts: be.WriteOpts,
 };
 
 const Conn = struct {
@@ -851,7 +851,7 @@ pub const Server = struct {
                 var ar = std.heap.ArenaAllocator.init(self.gpa);
                 defer ar.deinit();
                 c.partial_since = 0;
-                self.finishWrite(c, ar.allocator(), raw.req_id, raw.name, raw.path, body, raw.append);
+                self.finishWrite(c, ar.allocator(), raw.req_id, raw.name, raw.path, body, raw.opts);
                 continue;
             }
             const line = c.inbuf.nextLine() catch {
@@ -1255,7 +1255,7 @@ pub const Server = struct {
             .write => {
                 const name = self.requireName(c, req) orelse return;
                 const path = protocol.getStr(p, "path") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.path is required");
-                const append = protocol.getBool(p, "append") orelse false;
+                const wopts: be.WriteOpts = .{ .append = protocol.getBool(p, "append") orelse false, .home = protocol.getBool(p, "home") orelse false };
                 if (protocol.getU64(p, "raw_len")) |n| {
                     if (n > protocol.max_raw) {
                         // Cannot skip the body safely: answer and close.
@@ -1270,7 +1270,7 @@ pub const Server = struct {
                         .name = raw_name,
                         .path = try self.gpa.dupe(u8, path),
                         .len = @intCast(n),
-                        .append = append,
+                        .opts = wopts,
                     };
                     return;
                 }
@@ -1279,7 +1279,7 @@ pub const Server = struct {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return self.sendError(c, req.id, protocol.code.bad_params, "params.data is not valid base64"),
                 };
-                self.finishWrite(c, a, req.id, name, path, data, append);
+                self.finishWrite(c, a, req.id, name, path, data, wopts);
             },
             .emit => {
                 const topic = protocol.getStr(p, "topic") orelse return self.sendError(c, req.id, protocol.code.bad_params, "params.topic is required");
@@ -1389,9 +1389,9 @@ pub const Server = struct {
 
     /// Both write forms end here (raw bodies once fully read, so a denied
     /// raw write still consumes its body), so the owner check lives here.
-    fn finishWrite(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, path: []const u8, data: []const u8, append: bool) void {
+    fn finishWrite(self: *Server, c: *Conn, a: std.mem.Allocator, id: u64, name: []const u8, path: []const u8, data: []const u8, opts: be.WriteOpts) void {
         if (!self.requireOwner(c, id, name)) return;
-        switch (self.backend.write(a, name, path, data, append)) {
+        switch (self.backend.write(a, name, path, data, opts)) {
             .fail => |f| self.sendFail(c, id, f),
             .ok => |n| {
                 var o = Obj.init(a);
