@@ -143,7 +143,8 @@ seq3="$(max_seq <(printf '%s\n' "$out"))"
 check "seqs still increase after a SIGKILL ($seq2 -> $seq3)" test "${seq3:-0}" -gt "${seq2:-0}"
 
 # --- SIGKILL mid-turn: orphan killed, failed turn recorded, next turn works -----
-mockset "/__set?secs=8"
+# ALWAYS: the mock streams slowly also in a resumed session.
+mockset "/__set?secs=8"; mockset "/__set?always=1"
 P turn d1 "orphan-$$" >"$work/orphan.out" 2>&1 &
 bg=$!
 for _ in $(seq 50); do [[ -n "$(inst_procs d1)" ]] && break; sleep 0.1; done
@@ -153,7 +154,7 @@ stop_daemon KILL
 wait $bg 2>/dev/null
 sleep 0.3
 check "the orphan CLI outlives the killed daemon (precondition)" test -n "$(inst_procs d1)"
-mockset "/__set?secs=1"
+mockset "/__set?secs=1"; mockset "/__set?always=0"
 check "daemon restarts after a mid-turn SIGKILL" start_daemon || diag "$(tail -20 "$logf")"
 check "the orphan turn tree was killed at startup" test -z "$(inst_procs d1)" || diag "$(inst_procs d1 | xargs -r ps -o pid,args -p)"
 check "the orphan was not re-adopted as the instance's program" bash -c "! grep -q 're-adopted running instance d1' '$logf'"
@@ -211,9 +212,11 @@ mockset "/__set?cmd=true"
 # --- full data dir -----------------------------------------------------------------
 if [[ $mounted -eq 1 ]]; then
   dd if=/dev/zero of="$PELICAN_DATA_DIR/fill" bs=1M status=none 2>/dev/null
-  rm -rf "$PELICAN_DATA_DIR/instances/d1/agent/.claude/settings.json" 2>/dev/null
-  out="$(P turn d1 "nospace-$$" 2>&1)"; rc=$?
-  check "a turn on a full data dir says no space left on device (data dir ...)" test $rc -ne 0 -a -n "$(grep 'no space left on device (data dir' <<<"$out")" || diag "rc=$rc ${out:0:600}"
+  out="$(P turn d1 "nospace-$$" --json 2>&1)"; rc=$?
+  # Refused before the CLI runs, or run with its session/usage not saved:
+  # either way the message names the cause and the data dir.
+  check "a turn on a full data dir says no space left on device (data dir ...)" grep -q "no space left on device (data dir $PELICAN_DATA_DIR" <<<"$out" || diag "rc=$rc ${out:0:600}"
+  check "... never an opaque IoFailed/OpenFailed" bash -c "! grep -q 'IoFailed\|OpenFailed' <<<\"\$1\"" _ "$out"
   rm -f "$PELICAN_DATA_DIR/fill"
   sleep 1
   out="$(P turn d1 "space-again-$$" 2>&1)"; check "after freeing space the next turn works" test $? -eq 0 || diag "${out:0:400}"

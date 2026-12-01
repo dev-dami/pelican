@@ -509,7 +509,7 @@ pub fn sessionFileExists(home_fd: i32, kind: agents.Kind, id: []const u8) bool {
                 id: []const u8,
                 depth: u8,
                 fn f(c: @This(), dfd: i32, nm: []const u8, budget2: *u32) bool {
-                    if (c.depth == 3) {
+                    if (c.depth == 4) {
                         if (!std.mem.startsWith(u8, nm, "rollout-") or !std.mem.endsWith(u8, nm, ".jsonl")) return false;
                         const stem = nm[0 .. nm.len - ".jsonl".len];
                         if (stem.len <= c.id.len or !std.mem.endsWith(u8, stem, c.id) or stem[stem.len - c.id.len - 1] != '-') return false;
@@ -1335,6 +1335,10 @@ pub const Turn = struct {
                 writeMeta(m, a, t.name, meta) catch |e| {
                     if (new_session) persisted = false;
                     m.say("turn on {s}: cannot save agent.json (session, usage): {s}", .{ t.name, @errorName(e) });
+                    var no = protocol.Obj.init(a);
+                    const why = if (isDiskFull(e)) std.fmt.allocPrint(a, "no space left on device (data dir {s})", .{m.st.abs_dir}) catch "no space left on device" else @errorName(e);
+                    no.str(a, "message", std.fmt.allocPrint(a, "the session and usage of this turn were not saved: {s}; the next turn resumes the previous session", .{why}) catch "the session and usage of this turn were not saved") catch {};
+                    t.push(a, &out, "notice", no) catch {};
                 };
             } else |_| {}
         }
@@ -1471,6 +1475,31 @@ test "validSession" {
     for (bad) |s| try std.testing.expect(!validSession(s, "sk-secret"));
     try std.testing.expect(!validSession("a" ** (max_session + 1), ""));
     try std.testing.expect(validSession("a" ** max_session, ""));
+}
+
+test "jf2-turn: sessionFileExists finds only a written session file (claude and codex layouts)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".claude/projects/-workspace");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/projects/-workspace/abc-123.jsonl", .data = "{}\n" });
+    try tmp.dir.createDirPath(io, ".claude/projects/-other/dir-not-file.jsonl");
+    try tmp.dir.createDirPath(io, ".codex/sessions/2026/12/01");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".codex/sessions/2026/12/01/rollout-2026-12-01T00-30-21-01a22ecb-8a61.jsonl", .data = "{}\n" });
+    const fd = tmp.dir.handle;
+    try std.testing.expect(sessionFileExists(fd, .claude, "abc-123"));
+    try std.testing.expect(!sessionFileExists(fd, .claude, "abc-12"));
+    try std.testing.expect(!sessionFileExists(fd, .claude, "dir-not-file"));
+    try std.testing.expect(sessionFileExists(fd, .codex, "01a22ecb-8a61"));
+    try std.testing.expect(!sessionFileExists(fd, .codex, "a22ecb-8a61"));
+    try std.testing.expect(!sessionFileExists(fd, .codex, "abc-123"));
+    try std.testing.expect(!sessionFileExists(fd, .claude, ""));
+}
+
+test "jf2-turn: lostSession recognises the CLIs' missing-session messages" {
+    try std.testing.expect(lostSession("Error: No conversation found with session ID: 1234"));
+    try std.testing.expect(lostSession("No saved session found with ID 0199"));
+    try std.testing.expect(!lostSession("API Error: 500"));
 }
 
 test "max_prompt fits one argv element" {
