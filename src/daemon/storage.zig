@@ -437,7 +437,9 @@ pub const Storage = struct {
     /// Stopped and refused (see `stops`); null = allowed.
     pub fn blocks(self: *Storage, name: []const u8) ?*Inst {
         const i = self.insts.getPtr(name) orelse return null;
-        return if (stops(i)) i else null;
+        // A freeze in force (also one restored from its marker at startup,
+        // before the first scan) refuses too (jf2-turn).
+        return if (stops(i) or i.frozen) i else null;
     }
 
     pub fn hostUsed(self: *Storage) u64 {
