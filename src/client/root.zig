@@ -9,6 +9,8 @@ const cli_version = @import("../cli/root.zig").version;
 const help = @import("../cli/root.zig").help;
 const cfg_units = @import("../config/root.zig").units;
 
+pub const top = @import("top.zig");
+
 pub const Client = struct {
     io: std.Io,
     next_id: u64 = 1,
@@ -423,7 +425,7 @@ fn socketGid(a: std.mem.Allocator, sock: []const u8) ?u32 {
 }
 
 /// Why no daemon could be reached, with the advice that fits.
-fn explainNoDaemon(ctx: anytype, a: std.mem.Allocator, own: []const u8, denied: ?[]const u8) !void {
+pub fn explainNoDaemon(ctx: anytype, a: std.mem.Allocator, own: []const u8, denied: ?[]const u8) !void {
     const env = ctx.env;
     const pinned = nonEmpty(env.get("PELICAN_SOCKET")) != null or nonEmpty(env.get("PELICAN_RUN_DIR")) != null;
     const rootless = linux.geteuid() != 0;
@@ -684,7 +686,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             if (p.pos.items.len == 1) try o.str(a, "name", p.pos.items[0]) else if (p.rest.len == 1) try o.str(a, "name", p.rest[0]) else return null;
             return o.value();
         },
-        .config_reload, .ping, .shutdown, .hello => {
+        .config_reload, .ping, .shutdown, .hello, .metrics => {
             if (args.len != 0) return error.BadArgs;
             return null;
         },

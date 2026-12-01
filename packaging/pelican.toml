@@ -108,6 +108,13 @@ memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue
 max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
 queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
 
+[metrics]
+# Prometheus text endpoint (GET /metrics): keep it on loopback. Read at daemon start.
+listen = ""                # "" = off; e.g. "127.0.0.1:9464"
+token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
+per_instance = false       # instance/owner series; over HTTP only with token_file
+host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
+
 # Actions run a command in an instance when an event arrives. Example:
 # [actions.review]
 # on = "github.pull_request.opened"

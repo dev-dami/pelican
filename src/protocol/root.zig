@@ -10,6 +10,7 @@
 //!   chunk     {"v":1,"id":7,"chunk":{"stream":"stdout","data":"<base64>"}}
 //! Events and chunks are streamed before the final response of request `id`.
 const std = @import("std");
+pub const metrics = @import("metrics.zig");
 
 /// Bump on any incompatible change. Peers reject other versions.
 pub const version: u32 = 1;
@@ -53,6 +54,8 @@ pub const Method = enum {
     hello,
     /// One agent turn (card a2-turn): streams `<inst>.agent.*` events.
     turn,
+    /// Compact numbers for `pelican top` / `pelican metrics` (card c4-top).
+    metrics,
 
     pub fn wireName(m: Method) []const u8 {
         return switch (m) {
@@ -528,6 +531,7 @@ const ParamRule = struct { method: Method, key: []const u8, kind: ParamKind };
 /// await.timeout_ms must not become an indefinite wait. JSON null is
 /// absent; fields a method does not read are ignored.
 const param_rules = [_]ParamRule{
+    .{ .method = .metrics, .key = "rows", .kind = .boolean },
     .{ .method = .spawn, .key = "name", .kind = .string },
     .{ .method = .exec, .key = "name", .kind = .string },
     .{ .method = .read, .key = "name", .kind = .string },

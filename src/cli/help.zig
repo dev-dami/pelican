@@ -147,6 +147,23 @@ pub const commands = [_]Command{
     \\With <name>: state, image, memory and last activity of one instance.
     \\
     },
+    .{ .name = "top", .group = .daemon, .summary = "live view of the host and its instances", .usage = "top [--once] [--json] [--sort KEY] [--filter EXPR] [--interval 1s]", .body =
+    \\Refreshes every second over the daemon socket (raw ANSI, works over
+    \\plain ssh). Header: pool memory and headroom, swap, PSI, live turns /
+    \\K, queue depth and wait p50/p95, storage, gateway req/s and tokens.
+    \\Keys: q quit, s sort (S back), f filter, F clear filter, space refresh.
+    \\KEY: instance owner kind state mem cpu storage tokens last.
+    \\EXPR: state=turn, owner=1000, kind=codex (or just turn, 1000, codex).
+    \\Not a terminal, or --once: one plain snapshot; --json: the raw answer.
+    \\A non-admin sees only their own instances.
+    \\
+    },
+    .{ .name = "metrics", .group = .daemon, .summary = "print Prometheus metrics", .usage = "metrics [--per-instance] [--json]", .body =
+    \\The same text the optional [metrics] listen endpoint serves.
+    \\--per-instance adds instance/owner labelled series ([metrics]
+    \\per_instance turns them on for the endpoint too).
+    \\
+    },
     // Daemon.
     .{ .name = "daemon", .group = .daemon, .summary = "run the runtime daemon", .usage = "daemon [--foreground] [--config-dir DIR] [--data-dir DIR] [--run-dir DIR] [--cgroup-root PATH] | daemon stop", .body =
     \\Starts the daemon that owns the cgroup tree, the instances and the

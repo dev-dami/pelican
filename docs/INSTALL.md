@@ -430,6 +430,120 @@ instead of running to `agents.turn_timeout`. All keys apply live
 `pelican turn --detach` returns once the turn is queued or started; follow it
 with `pelican await '<name>.*'`.
 
+### Monitoring: `pelican top` and metrics
+
+`pelican top` is a live view over the daemon socket, refreshed every second.
+It needs no curses: raw ANSI, so it works over plain ssh. Keys: `q` quit,
+`s` / `S` next / previous sort key (instance, owner, kind, state, mem, cpu,
+storage, tokens, last), `f` filter (`state=turn`, `owner=1000`,
+`kind=codex`, or just `turn`), `F` clear the filter, space refresh now.
+
+```text
+pelican top - up 3h12m, 1500 instances, restarts 0
+Mem: pool 3.1G/6.0G headroom 2.9G; host avail 3.3G/7.8G  Swap: 1.0G/8.0G
+PSI some avg10: cpu 12.0% mem 0.4% io 1.1%  Storage: 41G/60G
+Turns: live 19/19, queued 212 (wait p50 4.1s p95 38.0s), finished 18211
+Gateway: 31.5 req/s, 410K requests, tokens today 52M
+sort mem, filter none, 1500 shown   q quit  s sort  f filter
+INSTANCE                    OWNER KIND   STATE              MEM   CPU% STORAGE TOK/DAY  TOKENS  LAST
+review-0042                  1000 claude turn             182M   61.0     12M     41K    1.2M    0s
+```
+
+States: `running` (a program runs), `turn` (an agent turn runs now),
+`queued` (waiting for a turn slot or a spawn), `hibernated` (evicted: no
+RAM, session on disk), `evicted` (stopped by storage enforcement where there
+is no cgroup to freeze), `frozen-storage` (frozen over `instance.storage_max`
+or `host.storage`), `idle`, `failed` (the launch failed). `parked` and
+`reclaimed` belong to the park ladder (v0.4) and appear once it lands.
+CPU % is one CPU = 100, from two samples. LAST is the age of the last turn
+(or last activity).
+
+Without a TTY, or with `--once`, it prints one plain snapshot (two samples
+500 ms apart, for CPU % and req/s) and exits; `--json` prints the raw
+`metrics` answer (docs/PROTOCOL.md). Root and the daemon's user see every
+instance; any other socket user sees only their own rows (the header's
+host-wide numbers still count all, and say how many rows are hidden).
+
+Note that those host-wide numbers tell a non-admin socket user about other
+owners' activity in aggregate: instance counts by state, how many rows are
+hidden, turns finished and their results, queue depth and wait histogram,
+gateway token totals, pool memory and PSI. Set
+`[metrics] host_totals_for_owners = false` to hide them: non-admin callers
+of `pelican top` / `pelican metrics` then get only their own instances'
+counts and tokens (`top` says "Host totals hidden"), admins still get
+everything.
+
+`pelican metrics` prints Prometheus text (format 0.0.4). The daemon can also
+serve it, off by default:
+
+```toml
+[metrics]
+listen = "127.0.0.1:9464"   # "" = off; numeric host:port, IPv6 as "[::1]:9464"
+token_file = ""             # absolute path of a 0600 file holding a bearer token
+per_instance = false        # instance/owner labelled series (needs token_file over HTTP)
+host_totals_for_owners = true
+```
+
+`GET /metrics` (or `/`) answers; other paths 404, other methods 405, a
+malformed request (anything but exactly `METHOD SP PATH SP HTTP/1.0|1.1`
+with CRLF line ends) 400.
+
+Who can read what over HTTP: the endpoint cannot tell owners apart, so it
+never serves instance names, owners, states or per-instance usage unless
+`per_instance = true` AND `token_file` is set and the scraper sends
+`Authorization: Bearer <token>` (compared in constant time). `per_instance =
+true` with `listen` and no `token_file` is refused when the config is
+loaded. Without a token the endpoint serves host-wide totals only, to anyone
+who can connect: keep it on loopback (`pelican doctor` warns otherwise) and
+scrape through an ssh tunnel or a local agent. With `token_file` set every
+scrape needs the token (401 without). The token file must be a regular file
+owned by the daemon user, mode 0600 (no group/other bits), one line; if it
+is missing or unsafe the daemon logs why and leaves the endpoint off. Plain
+HTTP: off loopback the token travels in clear. Owners always see their own
+instances over the socket (`pelican metrics --per-instance`, `pelican top`).
+
+```sh
+head -c 32 /dev/urandom | base64 >/etc/pelican/metrics.token
+chmod 600 /etc/pelican/metrics.token        # owned by the daemon user
+# prometheus.yml: authorization: { credentials_file: /etc/pelican/metrics.token }
+```
+
+Load: one collection (status, list, owners, /proc readings) serves every
+`metrics` request and scrape for 1 s, and the rendered scrape is cached as
+long; at most 20 scrapes per second are answered (then 429 with
+`Retry-After: 1`), at most 8 connections at once (an idle one is dropped to
+make room; 503 when all are busy), 2 s to send the request head and 5 s for
+the whole exchange. The `[metrics]` keys are read at daemon start (restart
+to change them). Families: `pelican_turns_total{kind,result}`
+(result `ok`, `failed`, `error`, `timeout`, `cancelled`),
+`pelican_turn_queue_wait_seconds` (histogram), `pelican_turns_live`,
+`pelican_turns_limit`, `pelican_turn_queue_depth`,
+`pelican_instances{state}`, `pelican_memory_bytes{kind}` (budget, used,
+host_total, host_available), `pelican_swap_bytes{kind}`,
+`pelican_pressure_some_avg10{resource}`, `pelican_storage_bytes{kind}` (used,
+limit), `pelican_gateway_tokens_total{kind}`,
+`pelican_gateway_requests_total{kind}`, `pelican_gateway_tokens_today`,
+`pelican_daemon_restarts_total`, `pelican_daemon_uptime_seconds`. With
+`per_instance = true` (or `pelican metrics --per-instance`):
+`pelican_instance_memory_bytes`, `pelican_instance_cpu_seconds_total`,
+`pelican_instance_storage_bytes`, `pelican_instance_tokens_total` and
+`pelican_instance_state`, each labelled `instance` and `owner` (one series
+per instance each: mind the cardinality at 1500 instances). Gateway token
+counters keep the totals of destroyed instances the daemon saw, so they only
+go up while it runs; `pelican_daemon_restarts_total` counts starts on this
+data dir (`<data dir>/daemon.starts`, a 0600 file owned by the daemon user,
+written atomically; a file that is not that, a symlink or not a number is
+reset to 1 with a warning in the log, never blocking the start).
+
+Cost: nothing extra runs per tick (list rows reuse the tick's own cgroup
+`cpu.stat` / `memory.current` sampling of running instances). A collection
+lists every instance once (the same work as `pelican list`), at most once a
+second however many clients ask. At
+1500 instances (bench test in `src/daemon/metrics.zig`, ReleaseFast, this
+4-CPU host) building the snapshot takes about 1.6 ms, encoding its 180 KB
+JSON about 9 ms, and the per-instance Prometheus text (580 KB) about 2 ms,
+on top of the `list` itself.
+
 ### Changing settings on a running daemon
 
 ```sh
