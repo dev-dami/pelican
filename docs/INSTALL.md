@@ -880,6 +880,56 @@ environment variable switches on account changes for a staged install, or any
 other test behaviour; the e2e tests use their own patched copies under their
 temp dirs.
 
+## Upgrading
+
+The data dir carries its format in `<data dir>/FORMAT` (`format = N`; none
+means a v0.1/v0.2 dir). The daemon migrates the dir itself at start, before
+it opens the journal or any instance, one numbered step at a time, and logs
+every change (`migrate: ...` in the journal of the unit, or the daemon's
+stderr). A crash or power loss mid-step is safe: each step backs up what it
+rewrites, stages the new bytes and fsyncs them, swaps them in with a rename,
+and only then moves FORMAT on; the next start redoes the step that did not
+finish.
+
+Procedure:
+
+1. Check first (optional, read-only, works while the old daemon runs):
+   `pelican migrate --dry-run` with the **new** binary lists every step and
+   every file the next start will change; `pelican migrate --check` exits 0
+   (current), 3 (a migration is pending) or 1 (the daemon would refuse the
+   dir). Both take `--data-dir` and `--config-dir` like the daemon.
+2. Stop the daemon: `systemctl stop pelican` (`--user` for rootless).
+3. Install the new binary (rerun the installer, or copy it).
+4. Start it: `systemctl start pelican`. The installer's `try-restart` does
+   steps 2 to 4 for a running service.
+5. Check: `pelican status`, `pelican list`, `pelican migrate --check`
+   (exit 0, "format N (current)").
+
+Steps today:
+
+| format | step | what it changes |
+| --- | --- | --- |
+| 1 | `layout-v02` | nothing: the v0.1/v0.2 layout is checked and kept (`instances/<n>/agent.json` stays where v0.2 reads it) |
+| 2 | `journal-alpha1` | nothing: the journal itself reads a v0.1.0-alpha.1 single-slot `COMMIT` and reseals it on open |
+| 3 | `config-keys` | `pelican.toml`: `agents.turn_timeout` moves to `limits.turn_timeout` (dropped if `limits.turn_timeout` is already set to something other than 10m, since that wins), a non-empty `agents.claude = "..."` / `agents.codex = "..."` becomes `[agents.claude]` / `[agents.codex]` `command = "..."`. Comments and every other line are kept; the file is rewritten only if the result loads to exactly the same settings, otherwise it is left as is (the old keys still work) and the log says why |
+| 4 | `sessions` | not in this release: lands with per-session state (ADR 0002); creates `instances/<n>/sessions/default.json` from `agent.json` and keeps `agent.json` |
+
+**Backups.** Every file a step rewrites is first copied to
+`<data dir>/migrate-backup/v<N>-<step>/` (the config under `config/`). The
+backups stay until the next start that has nothing to migrate comes up (it
+removes them and logs it), or until `pelican migrate --prune`. To undo a
+config rewrite, copy the backup back.
+
+**Downgrade is not supported.** A daemon refuses to start on a data dir
+whose FORMAT is newer than it knows, and says so:
+`data dir ... is in format 4 ...; this binary ... knows formats up to 3.
+Downgrade is not supported`. Nothing is touched. Run the newer binary
+again, or restore a copy of the data dir taken before the upgrade (stop the
+daemon, `cp -a` the data dir and the config). An unreadable FORMAT is
+refused too; if the dir was never run by a pelican newer than v0.2, removing
+FORMAT makes the next start treat it as v0.1/v0.2 again (every step is
+idempotent).
+
 ## Uninstall
 
 The installer keeps a copy of itself, so uninstalling needs no release tree:

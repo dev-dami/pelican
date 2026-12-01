@@ -442,25 +442,79 @@ fn stepSessions(c: *StepCtx) Error!void {
     }
 }
 
-/// ADR 0002 session record for a v0.2 agent.json (session `default`).
+/// v0.2 `agent.json` (daemon/turn.zig Meta): the fields a session keeps.
+const LegacyAgent = struct {
+    pelican_agent: u32 = 0,
+    kind: []const u8 = "",
+    model: ?[]const u8 = null,
+    tools: ?[]const []const u8 = null,
+    /// MCP server objects, carried over as they are.
+    mcp: ?std.json.Value = null,
+    hooks: ?[]const u8 = null,
+    settings: ?[]const u8 = null,
+    session: ?[]const u8 = null,
+    fork_session: bool = false,
+    usage_requests: u64 = 0,
+    usage_input_tokens: u64 = 0,
+    usage_output_tokens: u64 = 0,
+    usage_day: u64 = 0,
+    usage_day_tokens: u64 = 0,
+};
+
+/// ADR 0002 session file v2 (daemon/session.zig `File`), session `default`.
+const SessionFile = struct {
+    v: u32 = 2,
+    session: []const u8 = "default",
+    agent: []const u8,
+    model: ?[]const u8 = null,
+    tools: ?[]const []const u8 = null,
+    mcp: ?std.json.Value = null,
+    hooks: ?[]const u8 = null,
+    settings: ?[]const u8 = null,
+    harness_session: ?[]const u8 = null,
+    fork_session: bool = false,
+    usage_requests: u64 = 0,
+    usage_input_tokens: u64 = 0,
+    usage_output_tokens: u64 = 0,
+    usage_day: u64 = 0,
+    usage_day_tokens: u64 = 0,
+};
+
+/// `[a-z][a-z0-9-]{0,31}` (adapter names, as session.zig checks them).
+fn validAgent(s: []const u8) bool {
+    if (s.len == 0 or s.len > 32 or s[0] < 'a' or s[0] > 'z') return false;
+    for (s) |ch| switch (ch) {
+        'a'...'z', '0'...'9', '-' => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// The session file for a v0.2 agent.json (session `default`).
+/// error.NotAgentJson: not one the v0.2 daemon would have read either.
 pub fn sessionJson(a: std.mem.Allocator, agent_json: []const u8) ![]u8 {
-    const V = std.json.Value;
-    const parsed = try std.json.parseFromSliceLeaky(V, a, agent_json, .{});
-    if (parsed != .object) return error.NotAgentJson;
-    const o = parsed.object;
-    const kind = o.get("kind") orelse return error.NotAgentJson;
-    if (kind != .string) return error.NotAgentJson;
-    var out: std.json.ObjectMap = .empty;
-    try out.put(a, "v", .{ .integer = 2 });
-    try out.put(a, "session", .{ .string = "default" });
-    try out.put(a, "agent", kind);
-    inline for (.{ .{ "model", "model" }, .{ "tools", "tools" }, .{ "session", "harness_session" } }) |p| {
-        if (o.get(p[0])) |v| if (v != .null) try out.put(a, p[1], v);
-    }
-    inline for (.{ "usage_requests", "usage_input_tokens", "usage_output_tokens", "usage_day", "usage_day_tokens" }) |k| {
-        try out.put(a, k, o.get(k) orelse .{ .integer = 0 });
-    }
-    return std.json.Stringify.valueAlloc(a, V{ .object = out }, .{});
+    const l = std.json.parseFromSliceLeaky(LegacyAgent, a, agent_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NotAgentJson,
+    };
+    if (l.pelican_agent != 1 or !validAgent(l.kind)) return error.NotAgentJson;
+    if (l.mcp) |m| if (m != .array) return error.NotAgentJson;
+    const f: SessionFile = .{
+        .agent = l.kind,
+        .model = l.model,
+        .tools = l.tools,
+        .mcp = l.mcp,
+        .hooks = l.hooks,
+        .settings = l.settings,
+        .harness_session = l.session,
+        .fork_session = l.fork_session,
+        .usage_requests = l.usage_requests,
+        .usage_input_tokens = l.usage_input_tokens,
+        .usage_output_tokens = l.usage_output_tokens,
+        .usage_day = l.usage_day,
+        .usage_day_tokens = l.usage_day_tokens,
+    };
+    return std.json.Stringify.valueAlloc(a, f, .{ .emit_null_optional_fields = false });
 }
 
 // ------------------------------------------------------------ config rewrite

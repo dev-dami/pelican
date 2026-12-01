@@ -1122,6 +1122,32 @@ by up to 1,024; after a clean stop they continue without a gap. A seq is
 only handed out below the persisted floor: if the floor cannot be moved,
 the append or emit fails.
 
+**Data dir format and migrations (d5-migrate).** `<data dir>/FORMAT` holds
+`format = N` (and `written_by`); no FORMAT is format 0, a v0.1/v0.2 dir.
+`src/store/migrate.zig` keeps an ordered list of steps, each taking the dir
+from N-1 to N. `Modules.init` runs them once the data dir is verified and
+before `Store.open` (journal replay) or checkpoint recovery touches
+anything, under `<data dir>/migrate.lock` (flock; also taken by `pelican
+migrate --prune`). A step backs up each file it rewrites to
+`migrate-backup/v<N>-<name>/` (copy + fsync + rename, never over an existing
+backup), stages the new bytes in `<file>.migrate-tmp` + fsync, renames them
+over the file + fsyncs the dir, and only then FORMAT is replaced (tmp +
+fsync + rename + fsync dir). Steps decide from what is on disk, so they are
+idempotent and a crash at any point resumes: FORMAT still names the old
+version, the step runs again, finds swapped files done, keeps the first
+backup. A FORMAT above `migrate.current_version` (or unparseable) refuses
+the start with the reason (no downgrade). The start that migrated keeps the
+backups; the next start that migrates nothing removes them once it listens.
+Steps: 1 layout (checks only), 2 journal alpha.1 (no-op: the journal reseals
+an alpha.1 COMMIT itself, under its own lock and crash rules), 3 config keys
+(`pelican.toml` through the trusted `safefile` writer, only if the result
+parses to the same `config.diff`; on any doubt it is left alone and logged,
+never fatal), 4 sessions (`sessions/default.json` from `agent.json`, gated by
+`migrate.sessions_layout_landed` until dx-env; then the current format is
+4). Unit tests inject a crash after every step's stage and swap and check
+the rerun ends identical to a clean run; `tests/e2e/t_d5_migrate.sh`
+upgrades a data dir made by the real v0.1.0-alpha.1 binary.
+
 
 ## 14. Checkpoints, restore and fork (card d5-fork)
 
