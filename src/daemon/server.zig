@@ -1553,6 +1553,9 @@ pub const Server = struct {
                         .kind = k,
                         .model = protocol.getStr(p, "model"),
                         .tools = try protocol.getStrArray(a, p, "tools"),
+                        .mcp = try protocol.getStrArray(a, p, "mcp"),
+                        .hooks = protocol.getStr(p, "hooks"),
+                        .settings = protocol.getStr(p, "settings"),
                     } else null,
                 };
                 switch (self.backend.spawn(a, spec)) {

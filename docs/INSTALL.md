@@ -349,6 +349,115 @@ chooses its tools from what it knows about the model: name one with
 Without it codex uses its own default, and when the provider does not
 describe that model (a proxy, a mock) codex offers no shell tool at all.
 
+#### MCP servers, hooks, instructions and settings
+
+Each CLI's own features are written into its native config in the agent
+home before every turn (formats checked against the installed CLIs:
+claude 2.1.333 `--mcp-config` JSON and settings.json `"hooks"`; codex 0.171
+`[mcp_servers.<name>]` in config.toml and `$CODEX_HOME/hooks.json`).
+
+```toml
+[agents]
+hooks_file = "/etc/pelican/agent-hooks.json"   # every agent instance; a spawn's --hooks wins
+
+[agents.mcp.docs]                  # every agent instance; a spawn's --mcp docs=... wins
+command = "python3"                # stdio: runs inside the instance, cwd = the workspace
+args = ["tools/mcp_docs.py"]
+env = ["DOCS_DIR=/workspace/docs"]
+
+[agents.mcp.github]
+url = "https://api.githubcopilot.com/mcp/"     # remote, streamable HTTP
+headers = ["Authorization: Bearer <token>"]
+```
+
+Per instance: `pelican spawn <n> --agent claude|codex --mcp NAME=SPEC
+(repeatable) --hooks FILE --settings FILE --instructions FILE`.
+
+- **MCP, stdio** servers run inside the instance, as its uid, with its
+  isolation (the same as a tool's shell command). The program must exist
+  in the instance: in the image or written to the workspace. Claude gets a
+  `--mcp-config` file and `mcp__<name>` plus `ToolSearch` on its allowlist
+  (claude defers MCP tools behind ToolSearch); codex runs them with its
+  approvals off (`never`, or bypassed on full/light).
+- **limits_only**: that rung has no containment (codex launches MCP
+  servers and hooks outside its own sandbox; claude runs them as the host
+  account), so stdio MCP servers and hooks are refused there for both CLIs,
+  at spawn (`--mcp` with a command, `--hooks`) and at every turn
+  (`[agents.mcp.*]` commands, `hooks_file`): "limits_only has no
+  containment: stdio MCP servers and hooks are refused; use full or light".
+  Remote (`url`) servers stay allowed.
+- **MCP, remote** (`url`) servers are reached from inside the instance, so
+  the network policy applies: with `security.network = "deny"` they are
+  unreachable; with `"allow"` their host must be in `security.egress_allow`
+  (an empty list allows any public host). `pelican doctor` and
+  `pelican status <inst>` warn when a configured server is blocked. Headers
+  you put in the config are written into the agent home, which the
+  instance can read: use a token scoped to that server.
+- **Hooks** use the Claude Code schema (`{"SessionStart":[{"hooks":[{"type":
+  "command","command":"..."}]}]}`, bare or wrapped in `{"hooks":...}`).
+  Each handler is `{"type":"command","command":"<non-empty>"}` with optional
+  `timeout` (1..86400 s), `statusMessage`, `async`; `matcher` is an optional
+  string; anything else is refused with the reason. They run inside the
+  instance. Codex runs operator hooks only with
+  `--dangerously-bypass-hook-trust`, which Pelican passes when hooks are
+  configured. `hooks_file` must be a regular file (opened without following
+  symlinks and non-blocking, so a FIFO is refused at once) owned by root or
+  the daemon user, not group/other-writable, at most 16 KiB and a valid
+  hooks object: it is checked at daemon start and at every `config reload`,
+  and a bad one refuses the reload with the reason (old config kept).
+- **Workspace configuration never applies.** The workspace is writable by
+  the instance, so a turn could otherwise plant settings for the next one.
+  Claude runs with `--setting-sources user --strict-mcp-config`: only the
+  settings.json Pelican writes into the agent home before every turn, and
+  only the `--mcp-config` servers, load; a workspace
+  `.claude/settings.json`, `.claude/settings.local.json` (allow rules,
+  hooks, helpers) or `.mcp.json` is ignored. `CLAUDE.md` still loads:
+  `--setting-sources user` alone would drop it, so the workspace is added
+  back with `--add-dir .` and `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`
+  (that loads its CLAUDE.md, not its settings).
+  Codex reads a workspace's `.codex/config.toml` and `.codex/hooks.json`
+  only for a project marked trusted (`[projects."<path>"] trust_level`) in
+  `$CODEX_HOME/config.toml`, which Pelican rewrites every turn with no
+  `projects` table (and a fragment may not set it), so the hook-trust bypass
+  covers Pelican's own hooks file only. Verified against claude 2.1.333 and
+  codex 0.171 (`tests/e2e/t_d5mcp_native.sh`).
+- **Instructions**: both CLIs read `CLAUDE.md` / `AGENTS.md` from the
+  workspace every turn, so `pelican write <n> CLAUDE.md < file` works at any
+  time; `--instructions FILE` does that write right after the spawn.
+- **Settings** fragments (JSON objects) are merged into claude's
+  settings.json (deep; `env` merges) or rendered into codex's config.toml
+  (nested objects become tables, merged with Pelican's). Only an
+  **allowlist** of known-safe keys is accepted (both CLIs add
+  security-relevant keys every release, so a denylist would lag); anything
+  else is refused with a message naming the key and the allowlist:
+  - claude: `env`, `model`, `alwaysThinkingEnabled`, `effortLevel`,
+    `includeCoAuthoredBy`, `includeGitInstructions`, `attribution`,
+    `outputStyle`, `language`, `respectGitignore`, `spinnerTipsEnabled`.
+  - codex: `model`, `model_reasoning_effort`, `model_reasoning_summary`,
+    `model_verbosity`, `model_context_window`,
+    `model_auto_compact_token_limit`, `hide_agent_reasoning`,
+    `show_raw_agent_reasoning`, `project_doc_max_bytes`,
+    `project_doc_fallback_filenames`, `tool_output_token_limit`,
+    `personality`, `web_search`, `shell_environment_policy` (`inherit`,
+    `exclude`, `include_only`, `set`, `ignore_default_excludes` = false
+    only), `features` (entries may only be `false`).
+  - `env` / `shell_environment_policy.set` may not name the base URL,
+    credentials or provider (`ANTHROPIC_*`, `OPENAI_*`, `CODEX_*`,
+    `CLAUDE_CODE_USE_*`, `AWS_*`, ...), updater, telemetry, proxy, TLS,
+    `LD_*`, `PATH`, `HOME`, `SHELL`, `BASH_ENV`, `ENV`, nor contain `=`.
+  - Keys Pelican sets say so ("is set by pelican"): claude `permissions`,
+    `*Helper`, `hooks`, `disableAllHooks`, `enableAllProjectMcpServers`,
+    `enabledMcpjsonServers`, `enabledPlugins`, `statusLine`, `sandbox`,
+    ...; codex `projects`, `notify`, `permissions`, `default_permissions`,
+    `model_provider(s)`, `sandbox_mode`, `approval_policy`, `mcp_servers`,
+    `profile(s)`, `hooks`, ...
+- **MCP env and headers**: a name may appear once (headers compared
+  without case), and an env name may not contain `=` (nor a header name
+  `:`), so a spec reads back exactly as written.
+
+A server or hook removed from the config stops applying at the next turn
+(the old file is removed from the agent home).
+
 #### Turn admission (`[governor]`)
 
 Thousands of agent instances can share one box because only K turns run at

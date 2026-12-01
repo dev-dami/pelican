@@ -868,6 +868,47 @@ turn timeout.
   checkpoint trees (session/, workspace/, upper/).
 - `sandboxed` is true on full and light, false on limits_only (codex keeps
   its own sandbox there).
+- **Native features** (card d5-mcp, `src/agents/native.zig`): `TurnSpec`
+  carries `mcp: []McpServer` (`name`, `command`/`args`/`env` for stdio or
+  `url`/`headers` for remote), `hooks` (the hooks object as JSON) and
+  `settings` (an operator fragment). Claude: `.claude/pelican-mcp.json`
+  (`{"mcpServers":{n:{"type":"stdio"|"http",...}}}`) passed as
+  `--mcp-config=<file>`, `mcp__<name>` and `ToolSearch` added to
+  `--allowedTools`; settings.json is built as a JSON tree (pelican's keys,
+  the fragment deep-merged, then `"hooks"`). Codex: config.toml is built as
+  a tree (pelican's keys, the fragment merged, `mcp_servers`) and rendered
+  once by `native.renderToml` (plain keys before tables, so nothing
+  collides or lands in the wrong table); hooks go to `.codex/hooks.json`
+  with `--dangerously-bypass-hook-trust` on exec and resume. Not
+  `sandboxed` (limits_only, no containment): stdio servers and hooks are
+  refused for both CLIs (`agents.noContainment`, `limits_only_refusal`; at
+  spawn in `modules` and at every turn in `turn.nativeFor`); url servers
+  stay. Workspace configuration never applies (r1): claude always gets
+  `--setting-sources user --strict-mcp-config --add-dir .` plus
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` (`claude.isolation_flags`,
+  `claude_md_env`: the last two keep the workspace CLAUDE.md, which
+  `--setting-sources user` drops), so a turn-written `.claude/settings*.json`
+  or `.mcp.json` is ignored;
+  codex loads `<cwd>/.codex/` only for a project trusted in config.toml,
+  which pelican rewrites every turn without `projects`. `native.checkSettings`
+  accepts only an allowlist (`claude_allowed`, `codex_allowed`, with
+  `envDenied` for `env` / `shell_environment_policy.set`, codex `features`
+  false-only); `claude_denied` / `codex_denied` give the "set by pelican"
+  message. Checked at spawn and again at every turn. Hook handlers are
+  shape-checked (`native.normalizeHooks`); `turn.checkHooksFile` runs at
+  config load and reload (`modules.loadConfig`), so a bad
+  `agents.hooks_file` refuses the reload. The daemon (`turn.nativeFor`) merges
+  `[agents.mcp.*]` with the instance's `--mcp` (the instance wins a name)
+  and takes the instance's hooks or else `agents.hooks_file` (operator file:
+  owned by root or the daemon user, not group/other-writable, 16 KiB);
+  `agents.optionalFiles(kind)` not in the plan are removed from the home,
+  so a dropped server or hook stops applying. stdio servers and hooks are
+  child processes of the CLI: same cgroup, namespaces, Landlock, seccomp
+  and uid. Remote servers are fetched from inside the instance through its
+  network policy; `turn.remoteMcpWarning` (status) and doctor's `mcpCheck`
+  flag a server that `deny` or `egress_allow` blocks. `agent.json` keeps
+  the instance's own `mcp`, `hooks`, `settings` (capped at 60 KiB in all);
+  the turn's end rewrites it from a deep copy, so they survive.
 - Restarts and recovery (card jf2-turn): an agent instance runs no
   program, so its empty cgroup is its idle state. At startup its cgroup is
   never "re-adopted" (that path is for programs): anything in it is the tree
@@ -920,6 +961,8 @@ turn timeout.
   disconnect.
 - Not re-adopted: a turn across a daemon restart (it is killed and recorded
   failed instead; its client is gone with the old daemon).
+
+Tests (d5-mcp): `src/agents/native_test.zig` renders MCP, hooks and settings per CLI with hostile bytes (quotes, backslashes, newlines) and parses every file back (JSON, and TOML with the config parser), plus the refused keys; `tests/e2e/t_d5mcp_native.sh` (root: full, `--rootless`: light) has the mock call a stdio MCP server (`tests/e2e/d5_mcp_echo.py`, in the workspace) from both CLIs, per-instance and `[agents.mcp.*]`, checks the hooks, CLAUDE.md / AGENTS.md and settings reaching the CLI, and the refusals; r1 adds a turn that plants `.claude/settings.local.json` + `.mcp.json` (claude) and `.codex/config.toml` + `.codex/hooks.json` (codex) and checks the next turn honours none of them (hook, allow rule on a Read-only instance, MCP start, shell env), the allowlist refusals, and `config reload` refusing a FIFO or malformed `hooks_file`.
 
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and

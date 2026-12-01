@@ -70,11 +70,13 @@ test "claude argv: first turn and resume" {
     const paths: agents.Paths = .{ .bin = "/opt/claude", .home = "/home/agent" };
     try expectArgv(&.{
         "/opt/claude",       "-p",   "--output-format", "stream-json", "--verbose",
+        "--setting-sources", "user", "--strict-mcp-config", "--add-dir", ".",
         "--permission-mode", "dontAsk", "--allowedTools", "Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch",
         "--",                "-fix the tests",
     }, try agents.argv(a, .{ .kind = .claude, .prompt = "-fix the tests" }, paths));
     try expectArgv(&.{
         "/opt/claude",       "-p",      "--output-format",  "stream-json", "--verbose", "--include-partial-messages",
+        "--setting-sources", "user",    "--strict-mcp-config", "--add-dir", ".",
         "--permission-mode", "dontAsk", "--allowedTools",   "Bash",        "--resume",  "3f7a0f1f-9d06-4a2c-a1e0-46ee61418cfa",
         "--model",           "sonnet",  "--max-turns",      "8",           "--effort",  "low",
         "--",                "continue",
@@ -265,6 +267,8 @@ test "env: credentials and quiet flags per CLI" {
     try t.expectEqualStrings("http://127.0.0.1:9", envGet(c, "ANTHROPIC_BASE_URL").?);
     try t.expectEqualStrings("1", envGet(c, "DISABLE_AUTOUPDATER").?);
     try t.expectEqualStrings("1", envGet(c, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").?);
+    // d5-mcp r1: the workspace CLAUDE.md loads under --setting-sources user.
+    try t.expectEqualStrings("1", envGet(c, "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD").?);
     try t.expect(envGet(c, "PATH") == null);
     const o = try agents.env(a, .{ .kind = .claude, .prompt = "x" }, p, .{ .oauth_token = "tok" });
     try t.expectEqualStrings("tok", envGet(o, "CLAUDE_CODE_OAUTH_TOKEN").?);

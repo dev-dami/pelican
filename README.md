@@ -124,6 +124,33 @@ tar czf - -C ~/src/myrepo . | pelican write helper repo.tgz   # up to 16 MiB per
 pelican turn helper "unpack repo.tgz here (tar xzf repo.tgz), then run the tests"
 ```
 
+Each CLI's own features work per instance, written into its native config
+before every turn:
+
+```sh
+pelican spawn helper --agent claude \
+  --mcp 'docs=python3 tools/mcp_docs.py' \
+  --mcp 'gh=https://api.githubcopilot.com/mcp/' \
+  --hooks hooks.json --settings settings.json --instructions RULES.md
+```
+
+`--mcp` takes a command line (a stdio server, run inside the instance with
+the same isolation), an http(s) URL (a remote server, reached through the
+instance's network policy) or JSON (`{"command","args","env"}` /
+`{"url","headers"}`). `--hooks` is Claude Code hooks JSON (codex reads the
+same schema), `--settings` a fragment merged into the CLI's settings.json /
+config.toml, `--instructions` becomes CLAUDE.md (AGENTS.md for codex).
+
+`[agents.mcp.<name>]` tables and `agents.hooks_file` give every agent
+instance the same servers and hooks. A settings fragment may set only an
+allowlist of known-safe keys (model, presentation, a checked `env`); the
+spawn is refused otherwise and the message names the key. Configuration a
+turn writes into its workspace (`.claude/settings*.json`, `.mcp.json`,
+`.codex/`) never applies to the next turn. On the `limits_only` rung (no
+containment) stdio MCP servers and hooks are refused. `pelican write helper CLAUDE.md < file`
+works too: both CLIs read their instructions file from the workspace on
+every turn.
+
 ## Watching the host: `pelican top` and metrics
 
 ```sh
