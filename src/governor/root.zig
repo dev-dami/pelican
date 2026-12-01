@@ -282,6 +282,11 @@ pub const Instance = struct {
     /// pressure round never evicts it. Real overcommit (used above the high
     /// watermark, guarantees above the pool) still does.
     park_grace: bool = false,
+    /// dx-profiles `hibernate = false`: never a victim (idle, slot,
+    /// pressure, budget, preemption, shrink). It still counts against the
+    /// budget; the daemon refuses a spawn whose pinned floors exceed the
+    /// pool. An OOM kill (already dead) is still accounted.
+    pinned: bool = false,
 
     pub fn used(self: *const Instance) u64 {
         return self.memory_committed orelse self.memory_current;
@@ -892,7 +897,7 @@ const Victims = struct {
     fn build(arena: std.mem.Allocator, src: []const *Work, max_prio: ?i32) Error!Victims {
         var n: usize = 0;
         for (src) |w| {
-            if (!w.live() or w.protected) continue;
+            if (!w.live() or w.inst.pinned or w.protected) continue;
             if (max_prio) |mp| if (@as(i32, w.inst.priority) > mp) continue;
             n += 1;
         }
@@ -903,7 +908,7 @@ const Victims = struct {
         pm[0] = 0;
         var k: usize = 0;
         for (src) |w| {
-            if (!w.live() or w.protected) continue;
+            if (!w.live() or w.inst.pinned or w.protected) continue;
             if (max_prio) |mp| if (@as(i32, w.inst.priority) > mp) continue;
             list[k] = w;
             pc[k + 1] = pc[k] + w.inst.used();
@@ -1053,7 +1058,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
 
     // 1. Idle detection.
     if (s.hibernation) for (works.items) |*w| {
-        if (!w.live() or w.protected or w.inst.state == .running) continue;
+        if (!w.live() or w.inst.pinned or w.protected or w.inst.state == .running) continue;
         if (s.park_enabled and w.inst.state == .frozen) continue;
         if (w.inst.isAwaiting()) {
             if (s.hibernate_on_await) try ev.f(w, .awaiting);
@@ -1081,12 +1086,12 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
         while (pass < 2 and proj.active > bud.max_active) : (pass += 1) {
             for (passive.items) |w| {
                 if (proj.active <= bud.max_active) break;
-                if (!w.live() or (pass == 0 and w.protected)) continue;
+                if (!w.live() or w.inst.pinned or (pass == 0 and w.protected)) continue;
                 try ev.f(w, .slot);
             }
             if (s.preemption) for (running.items) |w| {
                 if (proj.active <= bud.max_active) break;
-                if (!w.live() or (pass == 0 and w.protected)) continue;
+                if (!w.live() or w.inst.pinned or (pass == 0 and w.protected)) continue;
                 try ev.f(w, .slot);
             };
         }
@@ -1111,7 +1116,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
             while (pass < 2) : (pass += 1) {
                 for (passive.items) |w| {
                     if (!(proj.used > target or proj.guaranteed > spool)) break;
-                    if (!w.live() or (pass == 0 and w.protected)) continue;
+                    if (!w.live() or w.inst.pinned or (pass == 0 and w.protected)) continue;
                     if (psi_only and w.inst.park_grace) {
                         if (pass == 0) park_grace_skipped += 1;
                         continue;
@@ -1120,7 +1125,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                 }
                 for (running.items) |w| {
                     if (!(proj.used > target or proj.guaranteed > spool)) break;
-                    if (!w.live() or (pass == 0 and w.protected)) continue;
+                    if (!w.live() or w.inst.pinned or (pass == 0 and w.protected)) continue;
                     if (psi_only and w.inst.park_grace) {
                         if (pass == 0) park_grace_skipped += 1;
                         continue;
@@ -1160,7 +1165,7 @@ fn planImpl(arena: std.mem.Allocator, snap: Snapshot, pol: *const Policy, memo: 
                     var charge: u128 = proj.used -| bud.runtime_reserve;
                     for ([_][]*Work{ passive.items, running.items }) |lst| for (lst) |w| {
                         if (charge <= pool) break;
-                        if (!w.live()) continue;
+                        if (!w.live() or w.inst.pinned) continue;
                         charge -= @min(charge, w.inst.used());
                         try ev.f(w, .shrink);
                     };

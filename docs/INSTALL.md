@@ -592,6 +592,55 @@ instead of running to `agents.turn_timeout`. All keys apply live
 `pelican turn --detach` returns once the turn is queued or started; follow it
 with `pelican await '<name>.*'`.
 
+### Resource profiles (`[profiles.<name>]`)
+
+A profile names per-instance limits; `pelican spawn <n> --profile <name>`
+uses one, `[instance] profile = "<name>"` makes one the default (no profile:
+the `[instance]` values, as before).
+
+```toml
+[instance]
+profile = "small"            # default for spawns without --profile
+
+[profiles.small]
+memory_min = "64MiB"         # the governor's guaranteed floor for it
+memory_max = "512MiB"        # its memory size; --memory may ask within min..max
+storage_max = "2GiB"
+cpu_weight = 50
+cpu_max = 1.0                # cgroup cpu.max in CPUs; 0 = none
+pids_max = 512
+swap_max = "0"
+
+[profiles.db]
+memory_min = "256MiB"
+memory_max = "2GiB"
+hibernate = false            # never evicted or parked by the governor
+lifecycle = "resident"       # names, validated by the lifecycle / network
+network = "default"          # features when they land; stored as given
+```
+
+- A key left out takes the `[instance]` value. Unknown keys are refused
+  (a typo must not silently widen a limit).
+- `[instance]` is the operator ceiling: every profile value is clamped to
+  `instance.memory_max`, `storage_max`, `pids_max`, `swap_max`, raised to
+  `instance.memory_min`, and `cpu_max` is clamped to `host.cpu`. The daemon
+  log and `pelican config get` print a warning when a value is clamped.
+- The governor still enforces the aggregate: a profile whose `memory_min`
+  can never fit the pool is refused at spawn. `hibernate = false` instances
+  count against the budget like any other; a spawn whose non-evictable
+  floors would exceed the pool is refused (`limit_reached`).
+- The resolved values are the instance's launch record (`profile` in its
+  directory): restart and re-adopt keep them. `pelican config reload`
+  re-resolves every recorded profile: memory (memory.max via the governor),
+  cpu.weight, cpu.max, pids.max, memory.swap.max, storage_max and hibernate
+  apply live to running instances, and the reload says which instances
+  changed (`profiles applied live to: web (memory_max, cpu_max)`);
+  lifecycle and network changes apply at the next launch. A profile removed
+  from the config leaves its instances on their recorded values.
+- `pelican list` has a PROFILE column; `pelican status <n>` prints
+  `profile: <name>`. Profiles are edited in the file (`config set` does not
+  write `profiles.*` keys), then `pelican config reload`.
+
 ### Protocol limits (`[limits]`)
 
 Every protocol limit that was a constant in v0.2 is a key under `[limits]`

@@ -19,7 +19,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -30,8 +30,12 @@ pub const commands = [_]Command{
     \\  --image NAME      rootfs image to use (default: host, else minimal;
     \\                    with --agent: agent, else host)
     \\  --memory SIZE     memory cap (memory.max), e.g. 512M, 1G, 1.5GiB;
-    \\                    within instance.memory_min..memory_max
+    \\                    within instance.memory_min..memory_max (or the
+    \\                    profile's memory_min..memory_max)
     \\  --cpu-weight N    cgroup cpu.weight, 1..10000
+    \\  --profile NAME    a [profiles.NAME] from the config: memory, cpu,
+    \\                    pids, swap and storage limits, evictable or not
+    \\                    (default: instance.profile, if set)
     \\  --agent KIND      a per-turn agent instance (claude or codex): no
     \\                    program; each `pelican turn` runs the CLI once
     \\  --model M         agent model (default: the CLI's); codex offers

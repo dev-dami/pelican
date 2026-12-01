@@ -97,7 +97,7 @@ pub const Method = enum {
 };
 
 /// Features this daemon implements (hello/status `features`; ADR 0002).
-pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake" };
+pub const features = [_][]const u8{ "limits", "uploads", "durable", "wake", "profiles" };
 
 /// Stable error codes carried in ErrorBody.code.
 pub const code = struct {
@@ -586,6 +586,7 @@ const param_rules = [_]ParamRule{
     .{ .method = .spawn, .key = "mcp", .kind = .str_array },
     .{ .method = .spawn, .key = "hooks", .kind = .string },
     .{ .method = .spawn, .key = "settings", .kind = .string },
+    .{ .method = .spawn, .key = "profile", .kind = .string },
     .{ .method = .turn, .key = "name", .kind = .string },
     .{ .method = .turn, .key = "instance", .kind = .string },
     .{ .method = .turn, .key = "prompt", .kind = .string },
