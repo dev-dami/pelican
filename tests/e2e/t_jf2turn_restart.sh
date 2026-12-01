@@ -100,8 +100,9 @@ claude_api_key_file = "$work/etc/claude.key"
 allow_http_loopback = true
 EOF
 
+CGROOT="$cg"
 start_daemon() {
-  (umask 022; exec "$PELICAN" daemon --foreground --cgroup-root "$cg") >>"$logf" 2>&1 </dev/null &
+  (umask 022; exec "$PELICAN" daemon --foreground --cgroup-root "$CGROOT") >>"$logf" 2>&1 </dev/null &
   daemon_pid=$!
   local up=0; for _ in $(seq 150); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
   [[ $up -eq 1 ]]
@@ -121,6 +122,8 @@ printf '%s\n' "$out" >"$work/seq1.json"
 seq1="$(max_seq "$work/seq1.json")"
 s1="$(meta_session d1)"
 check "turn 1 saved a session" test -n "$s1"
+gone=0; for _ in $(seq 50); do [[ -e $PELICAN_DATA_DIR/instances/d1/turn.running ]] || { gone=1; break; }; sleep 0.1; done
+check "the turn marker goes once the turn's journaled result is durable" test $gone -eq 1
 
 # --- clean SIGTERM restart: idle agent instances stay turn-ready ----------------
 stop_daemon TERM
@@ -222,7 +225,44 @@ if [[ $mounted -eq 1 ]]; then
   out="$(P turn d1 "space-again-$$" 2>&1)"; check "after freeing space the next turn works" test $? -eq 0 || diag "${out:0:400}"
 else ok "# SKIP no tmpfs for the full-disk check"; fi
 
+# --- restart dedupe and storage freezes from markers --------------------------
+stop_daemon TERM
+printf 'result 5\n' >"$PELICAN_DATA_DIR/instances/d2/turn.running"   # its result was journaled
+: >"$PELICAN_DATA_DIR/instances/d3/storage-frozen"                   # frozen by the previous daemon
+check "daemon restarts (markers left)" start_daemon || diag "$(tail -20 "$logf")"
+check "a turn whose result was recorded is not re-reported as 'daemon restarted'" bash -c "! grep -q 'agent instance d2: its interrupted turn' '$logf'"
+check "... and its marker is gone" test ! -e "$PELICAN_DATA_DIR/instances/d2/turn.running"
+out="$(P turn d3 "frozen-$$" 2>&1)"
+check "a storage freeze recorded before the restart refuses turns at once" grep -q "storage" <<<"$out" || diag "${out:0:400}"
+got=""; for _ in $(seq 60); do out="$(P turn d3 "thawed-$$" 2>&1)" && { got=1; break; }; sleep 1; done
+check "... until the first scan releases it" test -n "$got" || diag "${out:0:400}"
+
 for i in d1 d2 d3 d4; do P destroy "$i" >/dev/null 2>&1; done
+
+# --- no cgroup (the cgroup root is not a cgroup): pid record path ---------------
+stop_daemon TERM
+mkdir -p "$work/nocg"; CGROOT="$work/nocg"
+check "daemon starts without an instance cgroup tree" start_daemon || diag "$(tail -20 "$logf")"
+P spawn n1 --agent claude >/dev/null 2>&1
+mockset "/__set?secs=8"; mockset "/__set?always=1"
+P turn n1 "nocg-$$" >"$work/nocg.out" 2>&1 &
+bg=$!
+rec="$PELICAN_RUN_DIR/instance-pid-n1"
+for _ in $(seq 100); do [[ -s $rec ]] && break; sleep 0.1; done
+check "a cgroup-less turn with no egress and no gateway commits its pid record" test -s "$rec" || diag "$(cat "$work/nocg.out"; tail -5 "$logf")"
+cli_pid="$(awk '{print $3}' "$rec" 2>/dev/null)"
+sleep 1.5
+stop_daemon KILL
+wait $bg 2>/dev/null
+check "the cgroup-less CLI outlives the killed daemon (precondition)" kill -0 "${cli_pid:-0}" 2>/dev/null
+mockset "/__set?secs=1"; mockset "/__set?always=0"
+check "daemon restarts without cgroups after a mid-turn SIGKILL" start_daemon || diag "$(tail -20 "$logf")"
+gone=0; for _ in $(seq 30); do kill -0 "${cli_pid:-0}" 2>/dev/null || { gone=1; break; }; sleep 0.1; done
+check "the cgroup-less orphan turn was killed from its pid record" test $gone -eq 1
+check "... and recorded as failed" bash -c "grep -q 'agent instance n1: its interrupted turn is recorded as failed' '$logf'"
+out="$(P turn n1 "nocg-after-$$" 2>&1)"; check "the next cgroup-less turn works" test $? -eq 0 || diag "${out:0:400}"
+P destroy n1 >/dev/null 2>&1
+[[ -n ${cli_pid:-} ]] && kill -KILL "$cli_pid" 2>/dev/null
 check "no process left in any instance cgroup" test -z "$(find "$cg" -path '*/i-*' -name cgroup.procs -exec cat {} + 2>/dev/null)"
 if [[ $failed -gt 0 ]]; then diag "daemon log tail:"; diag "$(grep -av '^ ' "$logf" | tail -40)"; fi
 echo "1..$n"
