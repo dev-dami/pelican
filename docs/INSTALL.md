@@ -614,6 +614,12 @@ join them. With nothing running it is gone, so an idle agent instance still
 costs no process. On the full rung the anchor binary is bound read-only into
 the instance, so every directory on the daemon binary's path must be
 root-owned and not group/other-writable (true for /usr/local/bin).
+
+`pelican term helper` opens an interactive shell in the instance (a pty;
+Ctrl-] detaches). Services survive a daemon crash or upgrade restart: they
+are re-adopted and listed (`pelican proc ls`), their output replayed; a
+clean `pelican daemon stop` hibernates instances as before.
+
 ### Monitoring: `pelican top` and metrics
 
 `pelican top` is a live view over the daemon socket, refreshed every second.

@@ -695,7 +695,7 @@ after a restart: exit 0 if `ok`, else 1. With no last result known it
 exits 3. A `--timeout` that runs out before the result exits 124, even
 after events were shown.
 
-### Instance environment: proc.* and session.* (feature `proc`, `sessions`; card dx-env)
+### Instance environment: proc.* and session.* (features `proc`, `pty`, `sessions`; card dx-env)
 
 An instance is an environment; processes inside it are named (ADR 0002 §1).
 Every process joins the instance's namespaces: its program, or for an
@@ -709,10 +709,11 @@ cgroup leaf of the instance group: `p-<name>` (named processes), `x-<seq>`
 
 | method | params | result |
 |---|---|---|
-| `proc.start` | `instance`, `name` (`[a-z0-9-]{1,32}`; not `main`, `init`, `x-*`, `t-*`, `a-*`), `argv`, `env?` (`["K=V"]`), `cwd?` (relative to /workspace), `restart?` (`never` \| `on-failure` \| `always`) | `{instance, proc, state:"running"}` |
-| `proc.list` | `instance` | `{procs:[{name, kind, state, pid?, started_ms?, exit_code?, signal?, attached, restarts, output_bytes}]}`; the program (`main`) or anchor (`init`) first |
+| `proc.start` | `instance`, `name` (`[a-z0-9-]{1,32}`; not `main`, `init`, `x-*`, `t-*`, `a-*`), `argv`, `env?` (`["K=V"]`), `cwd?` (relative to /workspace), `restart?` (`never` \| `on-failure` \| `always`), `pty?` (`{rows, cols}`, 1..1000: a terminal; never restarted) | `{instance, proc, state:"running"}` |
+| `proc.list` | `instance` | `{procs:[{name, kind, state, pid?, started_ms?, exit_code?, signal?, attached, restarts, output_bytes, adopted?, tty?}]}`; the program (`main`) or anchor (`init`) first |
+| `proc.resize` | `instance`, `proc`, `rows`, `cols` (1..1000) | `{}`; a terminal only |
 | `proc.attach` (streamed) | `instance`, `proc`, `since?` (byte offset in the output ring) | `chunk`s (`stdout`; stdout and stderr interleaved), then `{exit_code, signal?, offset}` once the process exited and its output went out. Closing the connection detaches; the process runs on. |
-| `proc.input` | `instance`, `proc`, `data` (base64, ≤ `max_data`), `eof?` | `{written}` (what the pipe took now) |
+| `proc.input` | `instance`, `proc`, `data` (base64, ≤ `max_data`), `eof?` | `{written}` (what the pipe or pty took now; `eof` on a terminal sends ^D) |
 | `proc.signal` | `instance`, `proc`, `signal` (`TERM`, `KILL`, `INT`, `HUP`, `STOP`, `CONT`) | `{}`; `KILL` takes the process's whole leaf; `TERM`/`KILL` cancel a restart |
 | `session.open` | `instance`, `session` (`[a-z0-9-]{1,32}`), `agent`, `model?`, `tools?` | `{instance, session}` |
 | `session.list` | `instance` | `{sessions:[{session, agent, model?, harness_session?, turn}]}` |
@@ -733,13 +734,40 @@ cgroup leaf of the instance group: `p-<name>` (named processes), `x-<seq>`
   (it starts the anchor). A turn on an instance whose anchor or program runs
   joins it (shared filesystem view, loopback and pid space); without one it
   runs in its own sandbox as in v0.2.
-- Named processes are not re-adopted across a daemon restart (an agent
-  instance's leftovers are killed, as turns are); `hibernate`/`destroy` stop
-  them with the instance.
-- Not yet in this daemon: `pty` (terminals, `proc.resize`), per-process
-  `limits`, `durable`/`log`, and `spawn.session` (the first session is
-  always `default`). `spawn` may now carry `agent` and `argv` together: argv
-  is the program, the agent its session `default`. See ADR 0002 §1.
+- A service's stdout and stderr go to `instances/<n>/procs/<name>.out`
+  (restarted at 2 MiB; the ring keeps the tail), not a pipe: it survives a
+  daemon restart. Each service has a launch record `procs/<name>.json`.
+- Daemon restart (crash, upgrade, `kill -9`): an agent instance's anchor and
+  services are re-adopted when the instance's launch record verifies (root:
+  every process runs as its recorded host uid/gid) and each service's own
+  record names the pid in its leaf (pinned by pidfd); a re-adopted service is
+  listed (`adopted: true`), signalled and attached (its output file is
+  replayed), but its stdin is gone, its exit status is unknown and it is not
+  restarted. Terminals and services without a record are killed, as is a
+  turn or exec the old daemon left (recorded as a failed turn). Until the
+  re-adopted services end, new processes (`proc.start`, `exec`) are refused
+  (their anchor cannot be joined: hibernate and resume for a fresh one) and
+  a turn runs in its own sandbox beside them (a notice says so). A clean
+  `pelican daemon stop` hibernates every instance, as before.
+- Terminals: the daemon opens a pty pair (host `/dev/ptmx`, the slave by
+  `TIOCGPTPEER`); the slave is the process's stdio and controlling tty
+  (`TERM=xterm-256color`). Inside a full-rung rootfs the slave has no
+  `/dev/pts` path (`tty` says "not a tty"; `isatty` is true).
+  `pelican term <inst> [proc] [-- cmd]` attaches the local terminal in raw
+  mode (window size followed, Ctrl-] detaches).
+- A parked instance is woken before a process starts in it.
+- `list`/`status` rows carry `procs` (live named processes), `sessions`
+  and `anchor` (bool) when nonzero.
+- `spawn` may carry `agent` and `argv` together (argv is the program, the
+  agent its first session) and `session` (that session's name, default
+  `default`).
+- Checkpoints keep every session (`sessions.json`; `agent.json` holds the
+  primary one for older daemons); restore puts each session's config and
+  harness session back (usage counters stay); fork copies every session,
+  each resuming as a fork.
+- Not yet in this daemon: concurrent turns in different sessions of one
+  instance (one turn at a time per instance, as in v0.2), per-process
+  `limits`, `durable`/`log`. See ADR 0002 §1.
 
 ### checkpoint, hibernate, resume, destroy
 
