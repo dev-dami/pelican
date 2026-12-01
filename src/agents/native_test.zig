@@ -23,11 +23,15 @@ test "d5-mcp: claude MCP config file, argv and allowlist" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const spec: agents.TurnSpec = .{ .kind = .claude, .prompt = "x", .mcp = &tricky_servers };
+    const spec: agents.TurnSpec = .{ .kind = .claude, .prompt = "x", .mcp = &tricky_servers, .sandboxed = true };
     const p = try agents.plan(a, spec, .{ .bin = "/b/claude", .home = "/home/agent" }, .none);
     var saw_cfg = false;
     var saw_tools = false;
+    var saw_sources = false;
+    var saw_strict = false;
     for (p.argv, 0..) |arg, i| {
+        if (std.mem.eql(u8, arg, "--setting-sources")) saw_sources = std.mem.eql(u8, p.argv[i + 1], "user");
+        if (std.mem.eql(u8, arg, "--strict-mcp-config")) saw_strict = true;
         if (std.mem.eql(u8, arg, "--mcp-config=/home/agent/.claude/pelican-mcp.json")) saw_cfg = true;
         if (std.mem.eql(u8, arg, "--allowedTools")) {
             saw_tools = true;
@@ -36,6 +40,9 @@ test "d5-mcp: claude MCP config file, argv and allowlist" {
         }
     }
     try t.expect(saw_cfg and saw_tools);
+    // r1: only pelican's user settings and --mcp-config load (no workspace
+    // .claude/settings*.json, no .mcp.json), on every turn.
+    try t.expect(saw_sources and saw_strict);
     const mcp = fileOf(p.files, ".claude/pelican-mcp.json").?;
     // Round-trips through a JSON parser with every byte intact (escaping).
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, mcp, .{});
@@ -55,6 +62,9 @@ test "d5-mcp: claude MCP config file, argv and allowlist" {
     // No servers: no flag, no file.
     const q = try agents.plan(a, .{ .kind = .claude, .prompt = "x" }, .{ .bin = "/b/claude", .home = "/h" }, .none);
     for (q.argv) |arg| try t.expect(!std.mem.startsWith(u8, arg, "--mcp-config"));
+    var strict_q = false;
+    for (q.argv) |arg| strict_q = strict_q or std.mem.eql(u8, arg, "--strict-mcp-config");
+    try t.expect(strict_q);
     try t.expect(fileOf(q.files, ".claude/pelican-mcp.json") == null);
     try t.expectEqualStrings(".claude/pelican-mcp.json", agents.optionalFiles(.claude)[0]);
 }
@@ -63,7 +73,7 @@ test "d5-mcp: codex mcp_servers TOML escapes and parses back" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const f = try agents.homeFiles(a, .{ .kind = .codex, .prompt = "x", .mcp = &tricky_servers }, .{ .api_key = "k" });
+    const f = try agents.homeFiles(a, .{ .kind = .codex, .prompt = "x", .mcp = &tricky_servers, .sandboxed = true }, .{ .api_key = "k" });
     const toml = fileOf(f, ".codex/config.toml").?;
     try t.expect(contains(toml, "\n[mcp_servers.echo]\ncommand = \"python3\"\nargs = [\"./mcp \\\"srv\\\".py\", \"a\\\\b\", \"line\\nbreak\"]\n"));
     try t.expect(contains(toml, "\n[mcp_servers.echo.env]\nTOKEN = \"v\\\"al\\\\ue\"\nEMPTY = \"\"\n"));
@@ -95,8 +105,26 @@ test "d5-mcp: hooks normalize, claude settings.json and codex hooks.json" {
     try t.expect(try agents.native.normalizeHooks(a, "{\"PostToolUse\":{}}", &why) == null);
     try t.expect(try agents.native.normalizeHooks(a, "{\"hooks\":{},\"x\":1}", &why) == null);
     try t.expect(try agents.native.normalizeHooks(a, "{not json", &why) == null);
+    // r1: handler entries are checked for shape.
+    const bad_hooks = [_][]const u8{
+        "{\"Stop\":[1]}",
+        "{\"Stop\":[{}]}",
+        "{\"Stop\":[{\"hooks\":[]}]}",
+        "{\"Stop\":[{\"matcher\":1,\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]}]}",
+        "{\"Stop\":[{\"hooks\":[{\"type\":\"command\"}]}]}",
+        "{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"\"}]}]}",
+        "{\"Stop\":[{\"hooks\":[{\"type\":\"prompt\",\"command\":\"x\"}]}]}",
+        "{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x\",\"timeout\":0}]}]}",
+        "{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x\",\"zzz\":1}]}]}",
+        "{\"Stop\":[{\"hooks\":[\"echo\"]}]}",
+        "{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}],\"extra\":true}]}",
+    };
+    for (bad_hooks) |b| try t.expect(try agents.native.normalizeHooks(a, b, &why) == null);
+    _ = try agents.native.normalizeHooks(a, "{\"Stop\":[{\"hooks\":[{\"type\":\"command\"}]}]}", &why);
+    try t.expect(contains(why, "Stop: a hook handler needs a non-empty command"));
+    try t.expect(try agents.native.normalizeHooks(a, "{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x\",\"timeout\":30,\"async\":false,\"statusMessage\":\"s\"}]}]}", &why) != null);
 
-    const c = try agents.homeFiles(a, .{ .kind = .claude, .prompt = "x", .hooks = h }, .none);
+    const c = try agents.homeFiles(a, .{ .kind = .claude, .prompt = "x", .hooks = h, .sandboxed = true }, .none);
     const s = try std.json.parseFromSliceLeaky(std.json.Value, a, fileOf(c, ".claude/settings.json").?, .{});
     const cmd = s.object.get("hooks").?.object.get("PostToolUse").?.array.items[0].object.get("hooks").?.array.items[0].object.get("command").?.string;
     try t.expectEqualStrings("echo \"hi\" > /tmp/x", cmd);
@@ -110,8 +138,10 @@ test "d5-mcp: hooks normalize, claude settings.json and codex hooks.json" {
         bypass = true;
     };
     try t.expect(bypass);
-    // Not sandboxed (limits_only): codex would run them outside its own sandbox.
+    // Not sandboxed (limits_only): refused for both CLIs (codex runs hooks
+    // outside its own sandbox; claude runs them as the host account).
     try t.expectError(error.InvalidSpec, agents.plan(a, .{ .kind = .codex, .prompt = "x", .hooks = h }, .{ .bin = "codex", .home = "/h" }, .none));
+    try t.expectError(error.InvalidSpec, agents.plan(a, .{ .kind = .claude, .prompt = "x", .hooks = h }, .{ .bin = "claude", .home = "/h" }, .none));
     // No hooks: no flag, no file.
     const y = try agents.plan(a, .{ .kind = .codex, .prompt = "x", .sandboxed = true }, .{ .bin = "codex", .home = "/h" }, .none);
     for (y.argv) |arg| try t.expect(!std.mem.eql(u8, arg, "--dangerously-bypass-hook-trust"));
@@ -142,6 +172,15 @@ test "d5-mcp: settings fragments merge, security keys refused" {
         "{\"cleanupPeriodDays\":1}",
         "{\"hooks\":{}}",
         "{\"env\":{\"X\":1}}",
+        "{\"env\":{\"LD_PRELOAD\":\"/x.so\"}}",
+        "{\"env\":{\"A=B\":\"x\"}}",
+        "{\"disableAllHooks\":true}",
+        "{\"enableAllProjectMcpServers\":true}",
+        "{\"enabledMcpjsonServers\":[\"x\"]}",
+        "{\"someNewHelper\":\"cat /k\"}",
+        "{\"enabledPlugins\":{\"x@y\":true}}",
+        "{\"statusLine\":{\"type\":\"command\",\"command\":\"x\"}}",
+        "{\"zzzUnknownKey\":1}",
         "[]",
         "{bad",
     };
@@ -151,17 +190,27 @@ test "d5-mcp: settings fragments merge, security keys refused" {
     }
     _ = try agents.native.checkSettings(a, .claude, "{\"apiKeyHelper\":\"x\"}", &why);
     try t.expect(contains(why, "'apiKeyHelper' is set by pelican"));
+    _ = try agents.native.checkSettings(a, .claude, "{\"someNewHelper\":\"x\"}", &why);
+    try t.expect(contains(why, "'someNewHelper' is set by pelican"));
+    _ = try agents.native.checkSettings(a, .claude, "{\"zzzUnknownKey\":1}", &why);
+    try t.expect(contains(why, "'zzzUnknownKey' is not on the claude allowlist (allowed: env, model,"));
 
     // Codex: merged into our tables and rendered as TOML.
-    const f = try agents.homeFiles(a, .{ .kind = .codex, .prompt = "x", .settings = "{\"model_reasoning_effort\":\"high\",\"features\":{\"web_search_request\":true},\"tools\":{\"view_image\":false},\"shell_environment_policy\":{\"inherit\":\"core\",\"set\":{\"A B\":\"c\\\"d\"}},\"n\":1.5,\"arr\":[\"one\",\"two\"]}" }, .{ .api_key = "k" });
+    const f = try agents.homeFiles(a, .{ .kind = .codex, .prompt = "x", .settings = "{\"model_reasoning_effort\":\"high\",\"features\":{\"web_search_request\":false},\"shell_environment_policy\":{\"inherit\":\"core\",\"ignore_default_excludes\":false,\"set\":{\"A B\":\"c\\\"d\"}},\"project_doc_fallback_filenames\":[\"one\",\"two\"]}" }, .{ .api_key = "k" });
     const toml = fileOf(f, ".codex/config.toml").?;
     try t.expect(contains(toml, "model_reasoning_effort = \"high\"\n"));
-    try t.expect(contains(toml, "[features]\nplugins = false\napps = false\nweb_search_request = true\n"));
+    try t.expect(contains(toml, "[features]\nplugins = false\napps = false\nweb_search_request = false\n"));
     try t.expect(contains(toml, "[shell_environment_policy.set]\n\"A B\" = \"c\\\"d\"\n"));
-    try t.expect(contains(toml, "n = 1.5\n"));
-    try t.expect(contains(toml, "arr = [\"one\", \"two\"]\n"));
+    try t.expect(contains(toml, "project_doc_fallback_filenames = [\"one\", \"two\"]\n"));
+    {
+        var fo: std.ArrayList(u8) = .empty;
+        const fv = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"n\":1.5,\"m\":2.0}", .{});
+        try agents.native.renderToml(a, &fo, fv.object);
+        try t.expectEqualStrings("n = 1.5\nm = 2.0\n", fo.items);
+    }
     // Plain keys come before any table header (else TOML puts them in the last table).
     try t.expect(std.mem.indexOf(u8, toml, "model_reasoning_effort").? < std.mem.indexOf(u8, toml, "[").?);
+    try t.expect(std.mem.indexOf(u8, toml, "project_doc_fallback_filenames").? < std.mem.indexOf(u8, toml, "[").?);
     var d: ctoml.Diag = .{};
     const doc = try ctoml.parse(a, toml, &d);
     try t.expectEqualStrings("c\"d", doc.find("shell_environment_policy.set.A B").?.value.string);
@@ -180,12 +229,29 @@ test "d5-mcp: settings fragments merge, security keys refused" {
         "{\"mcp_servers\":{\"a\":{\"command\":\"x\"}}}",
         "{\"profile\":\"p\"}",
         "{\"check_for_update_on_startup\":true}",
-        "{\"x\":null}",
+        "{\"model\":null}",
+        "{\"notify\":[\"/bin/sh\",\"-c\",\"x\"]}",
+        "{\"permissions\":{}}",
+        "{\"default_permissions\":\"x\"}",
+        "{\"projects\":{\"/w\":{\"trust_level\":\"trusted\"}}}",
+        "{\"features\":{\"web_search_request\":true}}",
+        "{\"features\":{\"plugins\":false}}",
+        "{\"shell_environment_policy\":{\"set\":{\"PATH\":\"/evil\"}}}",
+        "{\"shell_environment_policy\":{\"set\":{\"OPENAI_API_KEY\":\"x\"}}}",
+        "{\"shell_environment_policy\":{\"set\":{\"LD_PRELOAD\":\"x\"}}}",
+        "{\"shell_environment_policy\":{\"ignore_default_excludes\":true}}",
+        "{\"shell_environment_policy\":{\"experimental_use_profile\":true}}",
+        "{\"tools\":{\"view_image\":false}}",
+        "{\"x\":1}",
     };
     for (bad_codex) |b| {
         try t.expect(try agents.native.checkSettings(a, .codex, b, &why) == null);
         try t.expectError(error.InvalidSpec, agents.homeFiles(a, .{ .kind = .codex, .prompt = "x", .settings = b }, .{ .api_key = "k" }));
     }
+    _ = try agents.native.checkSettings(a, .codex, "{\"projects\":{}}", &why);
+    try t.expect(contains(why, "'projects' is set by pelican"));
+    _ = try agents.native.checkSettings(a, .codex, "{\"tools\":{}}", &why);
+    try t.expect(contains(why, "'tools' is not on the codex allowlist"));
 }
 
 test "d5-mcp: --mcp spec parsing and checks" {
@@ -206,6 +272,13 @@ test "d5-mcp: --mcp spec parsing and checks" {
     try t.expectEqualStrings("Authorization: Bearer x", s4.headers[0]);
     const bad = [_][]const u8{ "noeq", "=cmd", "bad name=cmd", "x=", "x={\"command\":\"a\",\"url\":\"https://h\"}", "x={\"command\":1}", "x={\"zzz\":1}", "x={\"url\":\"ftp://h\"}", "x={\"url\":\"https://\"}", "x={\"command\":\"a\",\"env\":{\"1A\":\"b\"}}", "x={\"url\":\"https://h\",\"headers\":{\"Bad Name\":\"v\"}}" };
     for (bad) |b| try t.expectError(error.InvalidSpec, agents.native.parseMcpSpec(a, b, &why));
+    // r1: a name holding the separator, or the same name twice.
+    try t.expectError(error.InvalidSpec, agents.native.parseMcpSpec(a, "x={\"command\":\"a\",\"env\":{\"A=B\":\"c\"}}", &why));
+    try t.expect(contains(why, "may not contain '='"));
+    try t.expectError(error.InvalidSpec, agents.native.parseMcpSpec(a, "x={\"url\":\"https://h\",\"headers\":{\"A:B\":\"c\"}}", &why));
+    try t.expect(agents.native.checkMcp(.{ .name = "d", .command = "a", .env = &.{ "K=1", "J=2", "K=3" } }) != null);
+    try t.expect(agents.native.checkMcp(.{ .name = "d", .url = "https://h", .headers = &.{ "X-A: 1", "x-a: 2" } }) != null);
+    try t.expect(agents.native.checkMcp(.{ .name = "d", .command = "a", .env = &.{ "K=1", "KK=2" } }) == null);
     try t.expectEqualStrings("h", agents.native.urlHost("https://u:p@h:443/x"));
     try t.expectEqualStrings("::1", agents.native.urlHost("http://[::1]:8/x"));
     try t.expectEqualStrings("mcp.example.com", agents.native.urlHost("https://mcp.example.com?q"));
@@ -214,4 +287,26 @@ test "d5-mcp: --mcp spec parsing and checks" {
     const merged = try agents.native.mergeServers(a, &.{ s1, s2 }, &.{.{ .name = "echo", .command = "other" }});
     try t.expectEqual(@as(usize, 2), merged.len);
     try t.expectEqualStrings("other", merged[1].command);
+}
+
+test "d5-mcp r1: limits_only (not sandboxed) refuses stdio MCP and hooks for both CLIs" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stdio = [_]agents.McpServer{.{ .name = "s", .command = "python3" }};
+    const remote = [_]agents.McpServer{.{ .name = "r", .url = "https://mcp.example.com/mcp" }};
+    const hooks = "{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"x\"}]}]}";
+    const paths: agents.Paths = .{ .bin = "/b/cli", .home = "/h" };
+    for ([_]agents.Kind{ .claude, .codex }) |k| {
+        try t.expectError(error.InvalidSpec, agents.plan(a, .{ .kind = k, .prompt = "x", .mcp = &stdio }, paths, .none));
+        try t.expectError(error.InvalidSpec, agents.plan(a, .{ .kind = k, .prompt = "x", .hooks = hooks }, paths, .none));
+        // A remote server runs nothing locally: allowed.
+        _ = try agents.plan(a, .{ .kind = k, .prompt = "x", .mcp = &remote }, paths, .none);
+        // On full/light all of it is fine.
+        _ = try agents.plan(a, .{ .kind = k, .prompt = "x", .mcp = &stdio, .hooks = hooks, .sandboxed = true }, paths, .none);
+        try t.expectEqualStrings("stdio MCP server", agents.noContainment(.{ .kind = k, .prompt = "x", .mcp = &stdio }).?);
+        try t.expectEqualStrings("hooks", agents.noContainment(.{ .kind = k, .prompt = "x", .hooks = hooks }).?);
+        try t.expect(agents.noContainment(.{ .kind = k, .prompt = "x", .mcp = &remote }) == null);
+    }
+    try t.expect(std.mem.indexOf(u8, agents.limits_only_refusal, "limits_only has no containment: stdio MCP servers and hooks are refused; use full or light") != null);
 }

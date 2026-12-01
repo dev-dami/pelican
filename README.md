@@ -128,10 +128,12 @@ same schema), `--settings` a fragment merged into the CLI's settings.json /
 config.toml, `--instructions` becomes CLAUDE.md (AGENTS.md for codex).
 
 `[agents.mcp.<name>]` tables and `agents.hooks_file` give every agent
-instance the same servers and hooks. A settings fragment may not touch
-Pelican's security keys (permission mode, base URL and credentials,
-`apiKeyHelper`, the updater, sandbox and approvals): the spawn is refused
-and the message names the key. `pelican write helper CLAUDE.md < file`
+instance the same servers and hooks. A settings fragment may set only an
+allowlist of known-safe keys (model, presentation, a checked `env`); the
+spawn is refused otherwise and the message names the key. Configuration a
+turn writes into its workspace (`.claude/settings*.json`, `.mcp.json`,
+`.codex/`) never applies to the next turn. On the `limits_only` rung (no
+containment) stdio MCP servers and hooks are refused. `pelican write helper CLAUDE.md < file`
 works too: both CLIs read their instructions file from the workspace on
 every turn.
 

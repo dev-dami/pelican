@@ -44,8 +44,8 @@ pub const commands = [_]Command{
     \\  --hooks FILE      Claude Code hooks JSON (codex reads the same schema);
     \\                    the hooks run inside the instance
     \\  --settings FILE   settings fragment (JSON) merged into the CLI's own
-    \\                    config; security keys (permissions, base URL,
-    \\                    apiKeyHelper, updater, sandbox) are refused
+    \\                    config; only known-safe keys (model, presentation,
+    \\                    checked env) are accepted, others are refused
     \\  --instructions FILE
     \\                    written to the workspace as CLAUDE.md (claude) or
     \\                    AGENTS.md (codex), which the CLI reads every turn

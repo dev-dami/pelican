@@ -320,7 +320,7 @@ test "help --help describes help" {
 test "every routed command has help text" {
     const routes = @import("../main.zig").routes;
     for (routes) |r| {
-        var buf: [2048]u8 = undefined;
+        var buf: [4096]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try std.testing.expect(try writeCommandHelp(&w, r.name));
     }

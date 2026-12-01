@@ -2622,6 +2622,9 @@ pub const Modules = struct {
             if (spec.agent) |ag| {
                 var why: []const u8 = "";
                 const am = turn_mod.metaFor(a, ag, &why) catch |e| return if (e == error.InvalidSpec) be.fail(R, protocol.code.bad_params, why) else be.fail(R, protocol.code.internal, "out of memory");
+                // d5-mcp r1: refused at spawn too, not first at the turn.
+                if (self.rung == .limits_only) if (turn_mod.containmentNeed(am)) |what|
+                    return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "{s} (--{s})", .{ agents_mod.limits_only_refusal, what }) catch agents_mod.limits_only_refusal);
                 turn_mod.writeMeta(self, a, spec.name, am) catch |e| return be.fromError(R, a, "agent", "record agent config", e);
             }
         }
@@ -4358,6 +4361,12 @@ pub fn loadConfig(arena: std.mem.Allocator, io: std.Io, paths: Paths, why_a: std
             @errorName(e);
         return e;
     };
+    // d5-mcp r1: the hooks file is part of the config: a reload (or start)
+    // with one that a turn could not use is refused with the reason.
+    if (turn_mod.checkHooksFile(why_a, cfg.agents.hooks_file)) |msg| {
+        why.* = msg;
+        return error.InvalidConfig;
+    }
     return cfg;
 }
 

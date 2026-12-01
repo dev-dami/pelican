@@ -18,15 +18,30 @@ pub const default_tools = [_][]const u8{ "Bash", "Edit", "Write", "Read", "Noteb
 pub const config_dir = ".claude";
 
 /// d5-mcp: the `--mcp-config` file (relative to the home), written only
-/// when the turn has MCP servers. Not `.mcp.json` in the workspace: that is
-/// the user's project file (claude reads it too, as usual).
+/// when the turn has MCP servers. Not `.mcp.json` in the workspace: the
+/// instance can write that file, so claude never reads it (see `argv`).
 pub const mcp_file = config_dir ++ "/pelican-mcp.json";
+
+/// d5-mcp r1: flags on every turn so a turn cannot plant configuration for
+/// the next one. The workspace is instance-writable, and claude would load
+/// its `.claude/settings.json`, `.claude/settings.local.json` (allow rules,
+/// hooks, apiKeyHelper, enableAllProjectMcpServers) and `.mcp.json`.
+/// `--setting-sources user` loads only `$CLAUDE_CONFIG_DIR/settings.json`,
+/// which pelican rewrites before every turn (managed policy still applies);
+/// `--strict-mcp-config` loads MCP servers from `--mcp-config` only (not
+/// `.mcp.json`, not `.claude.json` user/local scopes). Both verified in
+/// 2.1.333 `--help`, and by a probe: without them a workspace
+/// settings.local.json hook fired, its Bash allow rule applied and a
+/// `.mcp.json` server started; with them none did. CLAUDE.md is memory,
+/// not a setting source: it still loads.
+pub const isolation_flags = [_][]const u8{ "--setting-sources", "user", "--strict-mcp-config" };
 
 pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, paths: root.Paths) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(a);
     try out.appendSlice(a, &.{ paths.bin, "-p", "--output-format", "stream-json", "--verbose" });
     if (spec.partial) try out.append(a, "--include-partial-messages");
+    try out.appendSlice(a, &isolation_flags);
     // `=`: --mcp-config is variadic; one attached value swallows nothing.
     if (spec.mcp.len > 0) try out.append(a, try std.fmt.allocPrint(a, "--mcp-config={s}/{s}", .{ paths.home, mcp_file }));
     try out.appendSlice(a, &.{ "--permission-mode", "dontAsk" });

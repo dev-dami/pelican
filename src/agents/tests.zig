@@ -70,11 +70,13 @@ test "claude argv: first turn and resume" {
     const paths: agents.Paths = .{ .bin = "/opt/claude", .home = "/home/agent" };
     try expectArgv(&.{
         "/opt/claude",       "-p",   "--output-format", "stream-json", "--verbose",
+        "--setting-sources", "user", "--strict-mcp-config",
         "--permission-mode", "dontAsk", "--allowedTools", "Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch",
         "--",                "-fix the tests",
     }, try agents.argv(a, .{ .kind = .claude, .prompt = "-fix the tests" }, paths));
     try expectArgv(&.{
         "/opt/claude",       "-p",      "--output-format",  "stream-json", "--verbose", "--include-partial-messages",
+        "--setting-sources", "user",    "--strict-mcp-config",
         "--permission-mode", "dontAsk", "--allowedTools",   "Bash",        "--resume",  "3f7a0f1f-9d06-4a2c-a1e0-46ee61418cfa",
         "--model",           "sonnet",  "--max-turns",      "8",           "--effort",  "low",
         "--",                "continue",

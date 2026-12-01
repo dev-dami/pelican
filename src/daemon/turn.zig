@@ -194,6 +194,14 @@ pub fn metaFor(a: std.mem.Allocator, ag: be.AgentSpec, why: *[]const u8) error{ 
     return meta;
 }
 
+/// d5-mcp r1: the instance's own option that needs a contained rung
+/// ("hooks" or "mcp" for a stdio server), or null.
+pub fn containmentNeed(am: Meta) ?[]const u8 {
+    if (am.hooks != null) return "hooks";
+    for (am.mcp orelse &.{}) |s| if (s.command.len > 0) return "mcp";
+    return null;
+}
+
 fn printable(s: []const u8) bool {
     for (s) |c| if (c < 0x20 or c == 0x7f) return false;
     return true;
@@ -316,31 +324,60 @@ fn readSecretFile(a: std.mem.Allocator, path: []const u8, one_line: bool) CredsE
 
 /// d5-mcp: an operator file (agents.hooks_file): regular, owned by root or
 /// the daemon user, not group/other-writable, at most 16 KiB. Its hooks run
-/// inside every agent instance, so nobody else may edit it.
+/// inside every agent instance, so nobody else may edit it. Opened
+/// O_NONBLOCK|O_NOFOLLOW: a FIFO at the path cannot block the daemon (the
+/// open returns at once and the type check refuses it), a symlink fails.
 fn readOperatorFile(a: std.mem.Allocator, path: []const u8, why: *[]const u8) ?[]const u8 {
     var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return null;
-    const r = linux.open(z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch {
+        why.* = "path too long";
+        return null;
+    };
+    const r = linux.open(z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true, .NOCTTY = true }, 0);
     if (linux.errno(r) != .SUCCESS) {
         why.* = "cannot open it (missing, a symlink, or not readable)";
         return null;
     }
     const fd: i32 = @intCast(r);
     defer fsx.closeFd(fd);
-    const st = fsx.fstat(fd) catch return null;
+    const st = fsx.fstat(fd) catch {
+        why.* = "cannot stat it";
+        return null;
+    };
     if (!linux.S.ISREG(st.mode) or (st.uid != 0 and st.uid != linux.geteuid()) or st.mode & 0o022 != 0 or st.size > agents.native.max_json_fragment) {
         why.* = "it must be a regular file owned by root or the daemon user, not group/other-writable, at most 16 KiB";
         return null;
     }
-    const buf = a.alloc(u8, @intCast(st.size)) catch return null;
+    const buf = a.alloc(u8, @intCast(st.size)) catch {
+        why.* = "out of memory";
+        return null;
+    };
     var n: usize = 0;
     while (n < buf.len) {
         const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
         if (linux.errno(rc) == .INTR) continue;
-        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        if (linux.errno(rc) != .SUCCESS) {
+            why.* = "read failed";
+            return null;
+        }
+        if (rc == 0) break;
         n += rc;
     }
     return buf[0..n];
+}
+
+/// d5-mcp r1: agents.hooks_file as a turn would read it (file checks, then
+/// the hooks shape). Config load and reload call it, so a bad file is
+/// refused up front with the reason instead of failing every turn.
+/// null = usable (or unset); else the reason, allocated in `a`.
+pub fn checkHooksFile(a: std.mem.Allocator, path: []const u8) ?[]const u8 {
+    if (path.len == 0) return null;
+    var why: []const u8 = "";
+    const text = readOperatorFile(a, path, &why) orelse
+        return std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ path, why }) catch "agents.hooks_file: unusable";
+    _ = (agents.native.normalizeHooks(a, text, &why) catch return "out of memory") orelse
+        return std.fmt.allocPrint(a, "agents.hooks_file {s}: {s}", .{ path, why }) catch "agents.hooks_file: unusable";
+    return null;
 }
 
 /// d5-mcp: what a turn gets besides the CLI basics: MCP servers (config
@@ -375,10 +412,10 @@ pub fn nativeFor(m: *Modules, a: std.mem.Allocator, kind: agents.Kind, am: Meta,
             return error.InvalidSpec;
         };
     }
-    if (kind == .codex and n.hooks != null and !sandboxed) {
-        why.* = "codex hooks need the full or light isolation rung: codex runs hooks outside its own sandbox, and on limits_only that sandbox is all there is";
+    if (!sandboxed) if (agents.noContainment(.{ .kind = kind, .prompt = "-", .mcp = n.mcp, .hooks = n.hooks })) |what| {
+        why.* = try std.fmt.allocPrint(a, "{s} (this turn has {s})", .{ agents.limits_only_refusal, what });
         return error.InvalidSpec;
-    }
+    };
     if (n.settings) |s| _ = try agents.native.checkSettings(a, kind, s, why) orelse return error.InvalidSpec;
     return n;
 }

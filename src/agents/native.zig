@@ -72,10 +72,12 @@ pub fn checkMcp(s: McpServer) ?[]const u8 {
         if (s.args.len > 64) return "at most 64 MCP args";
         for (s.args) |x| if (x.len > 4096 or std.mem.indexOfScalar(u8, x, 0) != null) return "each MCP arg: at most 4096 bytes, no NUL";
         if (s.env.len > 64) return "at most 64 MCP env entries";
-        for (s.env) |e| {
+        for (s.env, 0..) |e, i| {
             const eq = std.mem.indexOfScalar(u8, e, '=') orelse return "MCP env entries are KEY=value";
             if (!validEnvName(e[0..eq])) return "MCP env name must be [A-Za-z_][A-Za-z0-9_]*";
             if (e.len > 4096 or std.mem.indexOfScalar(u8, e, 0) != null) return "each MCP env entry: at most 4096 bytes, no NUL";
+            for (s.env[0..i]) |o| if (std.mem.eql(u8, o[0 .. std.mem.indexOfScalar(u8, o, '=') orelse o.len], e[0..eq]))
+                return "MCP env: the same variable twice";
         }
     } else {
         if (s.env.len > 0 or s.args.len > 0) return "args and env apply to a stdio (command) server only";
@@ -84,10 +86,12 @@ pub fn checkMcp(s: McpServer) ?[]const u8 {
         if (s.url.len > 2048 or !noCtl(s.url) or std.mem.indexOfAny(u8, s.url, " \"\\") != null) return "MCP url: at most 2048 printable characters, no space, quote or backslash";
         if (urlHost(s.url).len == 0) return "MCP url has no host";
         if (s.headers.len > 32) return "at most 32 MCP headers";
-        for (s.headers) |h| {
+        for (s.headers, 0..) |h, i| {
             const c = std.mem.indexOfScalar(u8, h, ':') orelse return "MCP headers are \"Name: value\"";
             if (!validHeaderName(h[0..c])) return "MCP header name must be [A-Za-z0-9_-]+";
             if (h.len > 4096 or !noCtl(h)) return "each MCP header: at most 4096 printable characters";
+            for (s.headers[0..i]) |o| if (std.ascii.eqlIgnoreCase(o[0 .. std.mem.indexOfScalar(u8, o, ':') orelse o.len], h[0..c]))
+                return "MCP headers: the same header twice";
         }
     }
     return null;
@@ -188,6 +192,13 @@ fn fromJson(a: std.mem.Allocator, name: []const u8, v: std.json.Value, why: *[]c
                     why.* = "--mcp JSON: env and headers are objects of strings";
                     return error.InvalidSpec;
                 }
+                // A name holding the separator would split differently
+                // when read back ("A=B": "x" is A with value "B=x").
+                const name_bad = if (k[0] == 'e') "=" else ":";
+                if (std.mem.indexOf(u8, x.key_ptr.*, name_bad) != null) {
+                    why.* = if (k[0] == 'e') "--mcp JSON: an env name may not contain '='" else "--mcp JSON: a header name may not contain ':'";
+                    return error.InvalidSpec;
+                }
                 const sep = if (k[0] == 'e') "=" else ": ";
                 out[j] = try std.mem.concat(a, u8, &.{ x.key_ptr.*, sep, x.value_ptr.string });
             }
@@ -249,26 +260,125 @@ pub fn normalizeHooks(a: std.mem.Allocator, text: []const u8, why: *[]const u8) 
             why.* = "hooks: each event maps to an array of {\"matcher\":..,\"hooks\":[{\"type\":\"command\",\"command\":..}]}";
             return null;
         }
+        for (e.value_ptr.array.items) |group| if (checkHookGroup(group)) |m| {
+            why.* = try std.fmt.allocPrint(a, "hooks: {s}: {s}", .{ e.key_ptr.*, m });
+            return null;
+        };
     }
     return try root.json.stringify(a, h);
 }
 
-// ---- settings fragments -----------------------------------------------------
+/// Why one `{"matcher":..,"hooks":[..]}` entry is malformed, or null. The
+/// shape both CLIs accept: `matcher` an optional string, `hooks` a non-empty
+/// array of `{"type":"command","command":"<non-empty>"}` with optional
+/// `timeout` (seconds, 1..86400), `statusMessage` (string), `async` (bool).
+fn checkHookGroup(g: std.json.Value) ?[]const u8 {
+    const shape = "each entry is {\"matcher\": \"...\" (optional), \"hooks\": [{\"type\": \"command\", \"command\": \"...\"}]}";
+    if (g != .object) return shape;
+    var it = g.object.iterator();
+    var handlers: ?std.json.Array = null;
+    while (it.next()) |e| {
+        const k = e.key_ptr.*;
+        if (std.mem.eql(u8, k, "matcher")) {
+            if (e.value_ptr.* != .string) return "matcher must be a string";
+        } else if (std.mem.eql(u8, k, "hooks")) {
+            if (e.value_ptr.* != .array) return shape;
+            handlers = e.value_ptr.array;
+        } else return shape;
+    }
+    const hs = handlers orelse return shape;
+    if (hs.items.len == 0 or hs.items.len > 64) return "an entry holds 1..64 hook handlers";
+    for (hs.items) |hv| {
+        if (hv != .object) return "each hook handler is {\"type\": \"command\", \"command\": \"...\"}";
+        var hi = hv.object.iterator();
+        var typ: ?[]const u8 = null;
+        var cmd: ?[]const u8 = null;
+        while (hi.next()) |x| {
+            const k = x.key_ptr.*;
+            const v = x.value_ptr.*;
+            if (std.mem.eql(u8, k, "type")) {
+                if (v != .string) return "a hook handler's type must be \"command\"";
+                typ = v.string;
+            } else if (std.mem.eql(u8, k, "command")) {
+                if (v != .string) return "a hook handler's command must be a string";
+                cmd = v.string;
+            } else if (std.mem.eql(u8, k, "timeout")) {
+                if (v != .integer or v.integer < 1 or v.integer > 86400) return "a hook handler's timeout is whole seconds, 1..86400";
+            } else if (std.mem.eql(u8, k, "statusMessage")) {
+                if (v != .string) return "a hook handler's statusMessage must be a string";
+            } else if (std.mem.eql(u8, k, "async")) {
+                if (v != .bool) return "a hook handler's async must be true or false";
+            } else return "a hook handler's keys are type, command, timeout, statusMessage, async";
+        }
+        if (typ == null or !std.mem.eql(u8, typ.?, "command")) return "a hook handler's type must be \"command\"";
+        if (cmd == null or cmd.?.len == 0 or std.mem.indexOfScalar(u8, cmd.?, 0) != null) return "a hook handler needs a non-empty command (no NUL)";
+    }
+    return null;
+}
 
-/// Claude settings keys an operator fragment may not set: permissions
-/// (permission mode, allow/deny), credentials and helpers, updater,
-/// sandbox, transcript retention (resume), and hooks (use the hooks file).
-pub const claude_denied = [_][]const u8{
-    "permissions",      "apiKeyHelper",       "awsAuthRefresh",    "awsCredentialExport",
-    "gcpAuthRefresh",   "otelHeadersHelper",  "autoUpdates",       "autoUpdatesChannel",
-    "sandbox",          "cleanupPeriodDays",  "hooks",             "forceLoginMethod",
-    "forceLoginOrgUUID", "disableBypassPermissionsMode", "mcpServers", "enableAllProjectMcpServers",
+// ---- settings fragments -----------------------------------------------------
+//
+// Policy (d5-mcp r1): an ALLOWLIST of known-safe keys per CLI. Both CLIs
+// grow security-relevant keys every release (claude: hooks toggles,
+// project MCP approval, *Helper commands, plugins; codex: notify,
+// permissions profiles, project trust, providers), so a denylist always
+// lags. The allowlist holds only presentation/model keys verified in the
+// installed CLIs (claude 2.1.333, codex 0.171). The denied lists below are
+// kept for a precise message on the keys operators reach for most.
+
+/// Claude settings keys an operator fragment may set. `env` is checked
+/// name by name (`envDenied`).
+pub const claude_allowed = [_][]const u8{
+    "env",                    "model",                  "alwaysThinkingEnabled", "effortLevel",
+    "includeCoAuthoredBy",    "includeGitInstructions", "attribution",           "outputStyle",
+    "language",               "respectGitignore",       "spinnerTipsEnabled",
 };
 
-/// Environment names a claude fragment's `env` may not set (base URL,
-/// credentials, provider switches, updater/telemetry, proxy and TLS).
-pub fn claudeEnvDenied(name: []const u8) bool {
-    const prefixes = [_][]const u8{ "ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_SKIP_", "AWS_", "GOOGLE_", "VERTEX_", "CLOUD_ML_" };
+/// Claude keys refused with "set by pelican" (permissions, credentials and
+/// helpers, updater, sandbox, retention, hooks and their switches, MCP
+/// approval, plugins, status line command). Any key ending in "Helper"
+/// (a command claude runs) is refused the same way.
+pub const claude_denied = [_][]const u8{
+    "permissions",          "apiKeyHelper",            "awsAuthRefresh",               "awsCredentialExport",
+    "gcpAuthRefresh",       "otelHeadersHelper",       "autoUpdates",                  "autoUpdatesChannel",
+    "sandbox",              "cleanupPeriodDays",       "hooks",                        "forceLoginMethod",
+    "forceLoginOrgUUID",    "disableBypassPermissionsMode", "mcpServers",              "enableAllProjectMcpServers",
+    "enabledMcpjsonServers", "disabledMcpjsonServers", "disableAllHooks",              "allowManagedHooksOnly",
+    "enabledPlugins",       "extraKnownMarketplaces",  "statusLine",                   "fileSuggestion",
+};
+
+/// Codex config.toml top-level keys an operator fragment may set.
+/// `shell_environment_policy` is checked key by key; `features` entries may
+/// only be `false` (turning a feature off).
+pub const codex_allowed = [_][]const u8{
+    "model",                          "model_reasoning_effort", "model_reasoning_summary", "model_verbosity",
+    "model_context_window",           "model_auto_compact_token_limit", "hide_agent_reasoning", "show_raw_agent_reasoning",
+    "project_doc_max_bytes",          "project_doc_fallback_filenames", "tool_output_token_limit", "personality",
+    "web_search",                     "shell_environment_policy", "features",
+};
+
+/// Codex keys (dotted paths) refused with "set by pelican": provider and
+/// base URL, sandbox and approvals, permission profiles, project trust
+/// (it would load a workspace's own .codex/config.toml and hooks), notify
+/// (a program run outside the sandbox), updater, MCP, login, profiles,
+/// hooks, plugins/apps.
+pub const codex_denied = [_][]const u8{
+    "model_provider",     "model_providers",       "sandbox_mode",     "sandbox_workspace_write",
+    "approval_policy",    "approvals_reviewer",    "check_for_update_on_startup", "mcp_servers",
+    "profile",            "profiles",              "chatgpt_base_url", "openai_base_url",
+    "forced_login_method", "forced_chatgpt_workspace_id", "cli_auth_credentials_store", "hooks",
+    "features.plugins",   "features.apps",         "features.hooks",   "experimental_use_rmcp_client",
+    "notify",             "permissions",           "default_permissions", "projects",
+};
+
+/// Keys of `shell_environment_policy` a fragment may set (codex 0.171).
+const codex_shell_env_allowed = [_][]const u8{ "inherit", "exclude", "include_only", "set", "ignore_default_excludes" };
+
+/// Environment names a fragment may not set (claude settings `env`, codex
+/// `shell_environment_policy.set`): base URLs, credentials, provider
+/// switches, updater/telemetry, proxy and TLS, loader and shell startup.
+pub fn envDenied(name: []const u8) bool {
+    const prefixes = [_][]const u8{ "ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_SKIP_", "AWS_", "GOOGLE_", "VERTEX_", "CLOUD_ML_", "OPENAI_", "CODEX_", "AZURE_", "LD_" };
     for (prefixes) |p| if (std.ascii.startsWithIgnoreCase(name, p)) return true;
     const exact = [_][]const u8{
         "CLAUDE_CODE_OAUTH_TOKEN",                  "CLAUDE_CONFIG_DIR",      "DISABLE_AUTOUPDATER",
@@ -277,21 +387,59 @@ pub fn claudeEnvDenied(name: []const u8) bool {
         "ALL_PROXY",                                "NODE_EXTRA_CA_CERTS",    "NODE_TLS_REJECT_UNAUTHORIZED",
         "SSL_CERT_FILE",                            "SSL_CERT_DIR",           "NODE_OPTIONS",
         "HOME",                                     "PATH",                   "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+        "BASH_ENV",                                 "ENV",                    "SHELL",
+        "PELICAN_INSTANCE",
     };
     for (exact) |e| if (std.ascii.eqlIgnoreCase(name, e)) return true;
     return false;
 }
 
-/// Codex config.toml keys (dotted paths) a fragment may not set: provider
-/// and base URL, sandbox and approvals, updater, MCP (use --mcp), login,
-/// profiles (they can switch all of these), hooks, plugins/apps.
-pub const codex_denied = [_][]const u8{
-    "model_provider",     "model_providers",       "sandbox_mode",     "sandbox_workspace_write",
-    "approval_policy",    "approvals_reviewer",    "check_for_update_on_startup", "mcp_servers",
-    "profile",            "profiles",              "chatgpt_base_url", "openai_base_url",
-    "forced_login_method", "forced_chatgpt_workspace_id", "cli_auth_credentials_store", "hooks",
-    "features.plugins",   "features.apps",         "features.hooks",   "experimental_use_rmcp_client",
-};
+/// Kept for callers of the r0 name.
+pub const claudeEnvDenied = envDenied;
+
+fn listed(list: []const []const u8, k: []const u8) bool {
+    for (list) |d| if (std.mem.eql(u8, k, d)) return true;
+    return false;
+}
+
+fn deniedMsg(a: std.mem.Allocator, kind: root.Kind, k: []const u8) error{OutOfMemory}![]const u8 {
+    return switch (kind) {
+        .claude => std.fmt.allocPrint(a, "settings: '{s}' is set by pelican and cannot be overridden (security-relevant: permission mode, credentials and helpers, updater, sandbox, retention, hook and MCP switches, plugins; hooks go in --hooks, MCP servers in --mcp)", .{k}),
+        .codex => std.fmt.allocPrint(a, "settings: '{s}' is set by pelican and cannot be overridden (security-relevant: provider/base URL, sandbox, approvals, permissions, project trust, notify, updater, login, profiles; hooks go in --hooks, MCP servers in --mcp)", .{k}),
+    };
+}
+
+fn notAllowedMsg(a: std.mem.Allocator, kind: root.Kind, k: []const u8) error{OutOfMemory}![]const u8 {
+    const list = switch (kind) {
+        .claude => &claude_allowed,
+        .codex => &codex_allowed,
+    };
+    return std.fmt.allocPrint(a, "settings: '{s}' is not on the {s} allowlist (allowed: {s})", .{ k, @tagName(kind), try std.mem.join(a, ", ", list) });
+}
+
+fn checkEnvObject(a: std.mem.Allocator, v: std.json.Value, what: []const u8, why: *[]const u8) error{OutOfMemory}!bool {
+    if (v != .object) {
+        why.* = try std.fmt.allocPrint(a, "settings: {s} must be an object of strings", .{what});
+        return false;
+    }
+    var ei = v.object.iterator();
+    while (ei.next()) |x| {
+        if (x.value_ptr.* != .string) {
+            why.* = try std.fmt.allocPrint(a, "settings: {s} must be an object of strings", .{what});
+            return false;
+        }
+        const n = x.key_ptr.*;
+        if (n.len == 0 or std.mem.indexOfAny(u8, n, "=\x00") != null) {
+            why.* = try std.fmt.allocPrint(a, "settings: {s}: a variable name may not be empty or hold '=' or NUL", .{what});
+            return false;
+        }
+        if (envDenied(n)) {
+            why.* = try std.fmt.allocPrint(a, "settings: {s}.{s} is set by pelican and cannot be overridden (base URL, credentials, provider, updater, telemetry, proxy, TLS, loader or shell startup)", .{ what, n });
+            return false;
+        }
+    }
+    return true;
+}
 
 /// Parses and checks an operator settings fragment (a JSON object; for
 /// codex the object is rendered into config.toml). Returns the parsed
@@ -318,33 +466,60 @@ pub fn checkSettings(a: std.mem.Allocator, kind: root.Kind, text: []const u8, wh
             var it = v.object.iterator();
             while (it.next()) |e| {
                 const k = e.key_ptr.*;
-                for (claude_denied) |d| if (std.mem.eql(u8, k, d)) {
-                    why.* = try std.fmt.allocPrint(a, "settings: '{s}' is set by pelican and cannot be overridden (security-relevant: permission mode, credentials, updater, sandbox, retention; hooks go in --hooks, MCP servers in --mcp)", .{k});
+                if (listed(&claude_denied, k) or std.mem.endsWith(u8, k, "Helper")) {
+                    why.* = try deniedMsg(a, kind, k);
                     return null;
-                };
-                if (std.mem.eql(u8, k, "env")) {
-                    if (e.value_ptr.* != .object) {
-                        why.* = "settings: env must be an object of strings";
-                        return null;
-                    }
-                    var ei = e.value_ptr.object.iterator();
-                    while (ei.next()) |x| {
-                        if (x.value_ptr.* != .string) {
-                            why.* = "settings: env must be an object of strings";
-                            return null;
-                        }
-                        if (claudeEnvDenied(x.key_ptr.*)) {
-                            why.* = try std.fmt.allocPrint(a, "settings: env.{s} is set by pelican and cannot be overridden (base URL, credentials, provider, updater, telemetry, proxy or TLS)", .{x.key_ptr.*});
-                            return null;
-                        }
-                    }
                 }
+                if (!listed(&claude_allowed, k)) {
+                    why.* = try notAllowedMsg(a, kind, k);
+                    return null;
+                }
+                if (std.mem.eql(u8, k, "env") and !try checkEnvObject(a, e.value_ptr.*, "env", why)) return null;
             }
         },
         .codex => {
             if (try codexDeniedPath(a, v.object, "")) |p| {
-                why.* = try std.fmt.allocPrint(a, "settings: '{s}' is set by pelican and cannot be overridden (security-relevant: provider/base URL, sandbox, approvals, updater, login, profiles; hooks go in --hooks, MCP servers in --mcp)", .{p});
+                why.* = try deniedMsg(a, kind, p);
                 return null;
+            }
+            var it = v.object.iterator();
+            while (it.next()) |e| {
+                const k = e.key_ptr.*;
+                if (!listed(&codex_allowed, k)) {
+                    why.* = try notAllowedMsg(a, kind, k);
+                    return null;
+                }
+                const val = e.value_ptr.*;
+                if (std.mem.eql(u8, k, "features")) {
+                    if (val != .object) {
+                        why.* = "settings: features must be a table";
+                        return null;
+                    }
+                    var fi = val.object.iterator();
+                    while (fi.next()) |f| if (!(f.value_ptr.* == .bool and !f.value_ptr.bool)) {
+                        why.* = try std.fmt.allocPrint(a, "settings: features.{s}: a fragment may only turn a feature off (false); enabling one is not on the allowlist", .{f.key_ptr.*});
+                        return null;
+                    };
+                } else if (std.mem.eql(u8, k, "shell_environment_policy")) {
+                    if (val != .object) {
+                        why.* = "settings: shell_environment_policy must be a table";
+                        return null;
+                    }
+                    var si = val.object.iterator();
+                    while (si.next()) |s| {
+                        const sk = s.key_ptr.*;
+                        if (!listed(&codex_shell_env_allowed, sk)) {
+                            why.* = try std.fmt.allocPrint(a, "settings: shell_environment_policy.{s} is not on the allowlist (allowed: {s})", .{ sk, try std.mem.join(a, ", ", &codex_shell_env_allowed) });
+                            return null;
+                        }
+                        if (std.mem.eql(u8, sk, "set") and !try checkEnvObject(a, s.value_ptr.*, "shell_environment_policy.set", why)) return null;
+                        // true would hand *KEY*/*TOKEN* variables to every shell command.
+                        if (std.mem.eql(u8, sk, "ignore_default_excludes") and !(s.value_ptr.* == .bool and !s.value_ptr.bool)) {
+                            why.* = "settings: shell_environment_policy.ignore_default_excludes may only be false (true passes *KEY*/*SECRET*/*TOKEN* variables to shell commands)";
+                            return null;
+                        }
+                    }
+                }
             }
             if (try tomlUnsupported(v)) |m| {
                 why.* = m;

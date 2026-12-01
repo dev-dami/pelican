@@ -660,10 +660,22 @@ turn timeout.
   a tree (pelican's keys, the fragment merged, `mcp_servers`) and rendered
   once by `native.renderToml` (plain keys before tables, so nothing
   collides or lands in the wrong table); hooks go to `.codex/hooks.json`
-  with `--dangerously-bypass-hook-trust` on exec and resume, refused when
-  not `sandboxed`. `native.checkSettings` refuses the security keys
-  (`claude_denied`, `claudeEnvDenied`, `codex_denied`, dotted paths) at
-  spawn and again at every turn. The daemon (`turn.nativeFor`) merges
+  with `--dangerously-bypass-hook-trust` on exec and resume. Not
+  `sandboxed` (limits_only, no containment): stdio servers and hooks are
+  refused for both CLIs (`agents.noContainment`, `limits_only_refusal`; at
+  spawn in `modules` and at every turn in `turn.nativeFor`); url servers
+  stay. Workspace configuration never applies (r1): claude always gets
+  `--setting-sources user --strict-mcp-config` (`claude.isolation_flags`),
+  so a turn-written `.claude/settings*.json` or `.mcp.json` is ignored;
+  codex loads `<cwd>/.codex/` only for a project trusted in config.toml,
+  which pelican rewrites every turn without `projects`. `native.checkSettings`
+  accepts only an allowlist (`claude_allowed`, `codex_allowed`, with
+  `envDenied` for `env` / `shell_environment_policy.set`, codex `features`
+  false-only); `claude_denied` / `codex_denied` give the "set by pelican"
+  message. Checked at spawn and again at every turn. Hook handlers are
+  shape-checked (`native.normalizeHooks`); `turn.checkHooksFile` runs at
+  config load and reload (`modules.loadConfig`), so a bad
+  `agents.hooks_file` refuses the reload. The daemon (`turn.nativeFor`) merges
   `[agents.mcp.*]` with the instance's `--mcp` (the instance wins a name)
   and takes the instance's hooks or else `agents.hooks_file` (operator file:
   owned by root or the daemon user, not group/other-writable, 16 KiB);
@@ -712,7 +724,7 @@ turn timeout.
 - Not re-adopted: a turn across a daemon restart (it is killed and recorded
   failed instead; its client is gone with the old daemon).
 
-Tests (d5-mcp): `src/agents/native_test.zig` renders MCP, hooks and settings per CLI with hostile bytes (quotes, backslashes, newlines) and parses every file back (JSON, and TOML with the config parser), plus the refused keys; `tests/e2e/t_d5mcp_native.sh` (root: full, `--rootless`: light) has the mock call a stdio MCP server (`tests/e2e/d5_mcp_echo.py`, in the workspace) from both CLIs, per-instance and `[agents.mcp.*]`, checks the hooks, CLAUDE.md / AGENTS.md and settings reaching the CLI, and the refusals.
+Tests (d5-mcp): `src/agents/native_test.zig` renders MCP, hooks and settings per CLI with hostile bytes (quotes, backslashes, newlines) and parses every file back (JSON, and TOML with the config parser), plus the refused keys; `tests/e2e/t_d5mcp_native.sh` (root: full, `--rootless`: light) has the mock call a stdio MCP server (`tests/e2e/d5_mcp_echo.py`, in the workspace) from both CLIs, per-instance and `[agents.mcp.*]`, checks the hooks, CLAUDE.md / AGENTS.md and settings reaching the CLI, and the refusals; r1 adds a turn that plants `.claude/settings.local.json` + `.mcp.json` (claude) and `.codex/config.toml` + `.codex/hooks.json` (codex) and checks the next turn honours none of them (hook, allow rule on a Read-only instance, MCP start, shell env), the allowlist refusals, and `config reload` refusing a FIFO or malformed `hooks_file`.
 
 Tests: `src/agents/tests.zig` parses real stdout recorded from both CLIs
 against a mock LLM (`src/agents/testdata/`), every chunk size, malformed and

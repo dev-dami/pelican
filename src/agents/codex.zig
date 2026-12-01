@@ -34,9 +34,18 @@ pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, bin: []const u8) error{Ou
     } else {
         try out.appendSlice(a, &.{ "-c", "sandbox_mode=\"workspace-write\"", "-c", "approval_policy=\"never\"" });
     }
-    // d5-mcp: operator hooks (hooks.json) run only with persisted trust,
-    // which a fresh agent home never has; the operator vetted them.
-    // Only on a sandboxed rung (root.validate): codex runs hooks outside its own sandbox.
+    // d5-mcp: operator hooks ($CODEX_HOME/hooks.json) run only with
+    // persisted trust, which a fresh agent home never has; the operator
+    // vetted them. The flag cannot reach a workspace's own hooks: codex
+    // 0.171 reads `<cwd>/.codex/config.toml` and `.codex/hooks.json` only
+    // for a project marked `trust_level = "trusted"` under `[projects]`
+    // in config.toml (probed: untrusted, neither the project's hooks, MCP
+    // servers nor shell env applied even with this flag; trusted, all
+    // did). Pelican rewrites config.toml every turn with no `projects`, and
+    // a settings fragment may not set it (native.codex_denied). Hooks are
+    // passed only on a sandboxed rung (root.validate): codex runs hooks
+    // outside its own sandbox. The daemon removes hooks.json when the turn
+    // has none (root.optionalFiles), so a file a turn wrote never runs.
     if (spec.hooks != null) try out.append(a, "--dangerously-bypass-hook-trust");
     try out.append(a, "--skip-git-repo-check");
     if (spec.model) |m| try out.appendSlice(a, &.{ "-m", m });
