@@ -480,4 +480,5 @@ test {
     _ = @import("park.zig");
     _ = @import("uidpool.zig");
     _ = @import("reload.zig");
+    _ = @import("profiles.zig");
 }
