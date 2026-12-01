@@ -10,10 +10,20 @@
 //! Optional per-connection auth for daemon-side listeners:
 //!   - token: the client's first line is the forward's 256-bit hex token;
 //!   - owner: a loopback peer must belong to the given uid (looked up in
-//!     /proc/net/tcp by the connection's address pair).
+//!     /proc/net/tcp and tcp6: our own row found by socket inode, exactly
+//!     one ESTABLISHED peer row mirroring it, else refused).
+//! Capacity: a connection to an authenticated relay first takes a slot of
+//! the small pre-auth pool (`preauth_max`, a handshake timeout of a few
+//! seconds), never the shared quota; only once authenticated (and for
+//! relays without auth, at accept) does it take the global quota and its
+//! owner's share (`owner_max`). Relayed connections close after
+//! `idle_timeout_ms` without traffic. Dials into a namespace fork a
+//! short-lived helper each: a per-target token bucket (`dial_rate`) and a
+//! daemon-wide one bound the fork rate.
 //! Bandwidth: a shared `Shaper` (token buckets per direction), the same
 //! cap as the instance's egress proxy (host.network_bandwidth).
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const proxy = @import("proxy.zig");
 const dns = @import("dns.zig");
@@ -49,17 +59,138 @@ pub const Options = struct {
     auth: Auth = .none,
     max_conns: u16 = 32,
     connect_timeout_ms: i32 = 10_000,
-    header_timeout_ms: i32 = 10_000,
-    idle_timeout_ms: i32 = 15 * 60_000,
+    /// Time an unauthenticated connection has to authenticate.
+    header_timeout_ms: i32 = 3000,
+    idle_timeout_ms: i32 = 5 * 60_000,
     dns_timeout_ms: u32 = 5000,
     dns_files: dns.Files = .{},
     /// Shared bandwidth cap; null = unlimited. Not owned.
     shaper: ?*Shaper = null,
     /// Daemon-wide cap on relayed connections ([network] max_relay_connections).
     global_max: u32 = 512,
+    /// Owner this relay counts against, and its cap (0 = none).
+    owner_uid: u32 = 0,
+    owner_max: u32 = 0,
+    /// Daemon-wide cap on connections still authenticating.
+    preauth_max: u32 = 64,
+    /// Netns dials: token bucket of the target (not owned); null = only
+    /// the daemon-wide one.
+    dial_rate: ?*Rate = null,
 };
 
+/// Authenticated (or auth-less) relayed connections, all relays.
 pub var global_live: std.atomic.Value(u32) = .init(0);
+/// Connections still authenticating, all relays (a pool apart).
+pub var preauth_live: std.atomic.Value(u32) = .init(0);
+
+/// A non-blocking token bucket counting whole events (forks).
+pub const Rate = struct {
+    lock: std.atomic.Mutex = .unlocked,
+    per_s: u32 = 20,
+    /// Milli-tokens; starts full (burst = per_s).
+    milli: u64 = 0,
+    last_ns: u64 = 0,
+
+    pub fn init(per_s: u32) Rate {
+        return .{ .per_s = @max(1, per_s) };
+    }
+
+    pub fn tryTake(r: *Rate) bool {
+        while (!r.lock.tryLock()) std.atomic.spinLoopHint();
+        defer r.lock.unlock();
+        const cap: u64 = @as(u64, r.per_s) * 1000;
+        const now = proxy.monoNs();
+        if (r.last_ns == 0) {
+            r.last_ns = now;
+            r.milli = cap;
+        }
+        const el: u64 = @min(now -| r.last_ns, 1000 * std.time.ns_per_s);
+        const add = el * r.per_s / std.time.ns_per_ms; // milli-tokens
+        if (add > 0) {
+            r.milli = @min(cap, r.milli + add);
+            r.last_ns = now;
+        }
+        if (r.milli < 1000) return false;
+        r.milli -= 1000;
+        return true;
+    }
+
+    /// Return a token taken by tryTake (the other bucket said no).
+    pub fn give(r: *Rate) void {
+        while (!r.lock.tryLock()) std.atomic.spinLoopHint();
+        defer r.lock.unlock();
+        r.milli = @min(@as(u64, r.per_s) * 1000, r.milli + 1000);
+    }
+};
+
+/// Daemon-wide bound on namespace-dial forks.
+pub var global_dials: Rate = .{ .per_s = 200 };
+
+/// Per-owner counts of live relayed connections (a fixed table: owners
+/// past its size share the last slot, never go uncounted).
+const OwnerSlot = struct {
+    uid: std.atomic.Value(u32) = .init(no_uid),
+    n: std.atomic.Value(u32) = .init(0),
+};
+const no_uid = std.math.maxInt(u32);
+var owner_tab: [256]OwnerSlot = [_]OwnerSlot{.{}} ** 256;
+
+fn ownerSlot(uid: u32) *OwnerSlot {
+    const u = if (uid == no_uid) no_uid - 1 else uid;
+    for (owner_tab[0 .. owner_tab.len - 1]) |*s| {
+        const cur = s.uid.load(.acquire);
+        if (cur == u) return s;
+        if (cur == no_uid) {
+            if (s.uid.cmpxchgStrong(no_uid, u, .acq_rel, .acquire)) |other| {
+                if (other == u) return s;
+                continue;
+            }
+            return s;
+        }
+    }
+    return &owner_tab[owner_tab.len - 1];
+}
+
+/// Count one owner connection; false = at `max` (0 = no cap).
+pub fn ownerAcquire(uid: u32, max: u32) bool {
+    if (max == 0) return true;
+    const s = ownerSlot(uid);
+    if (s.n.fetchAdd(1, .acq_rel) >= max) {
+        _ = s.n.fetchSub(1, .acq_rel);
+        return false;
+    }
+    return true;
+}
+
+pub fn ownerRelease(uid: u32, max: u32) void {
+    if (max == 0) return;
+    _ = ownerSlot(uid).n.fetchSub(1, .acq_rel);
+}
+
+pub fn ownerLive(uid: u32) u32 {
+    return ownerSlot(uid).n.load(.acquire);
+}
+
+/// Take the global quota and the owner's share; false = either is full.
+fn quotaAcquire(o: *const Options) bool {
+    if (global_live.fetchAdd(1, .acq_rel) >= o.global_max) {
+        _ = global_live.fetchSub(1, .acq_rel);
+        return false;
+    }
+    if (!ownerAcquire(o.owner_uid, o.owner_max)) {
+        _ = global_live.fetchSub(1, .acq_rel);
+        return false;
+    }
+    return true;
+}
+
+fn quotaRelease(o: *const Options) void {
+    ownerRelease(o.owner_uid, o.owner_max);
+    _ = global_live.fetchSub(1, .acq_rel);
+}
+
+/// Test hook: Relay.start fails after taking the listener over.
+pub var test_fail_start: bool = false;
 
 pub const Error = error{ OutOfMemory, SystemResources };
 
@@ -91,6 +222,7 @@ pub const Relay = struct {
     /// target's fds are dup'ed (the caller keeps its own).
     pub fn start(gpa: std.mem.Allocator, lfd: fd_t, opts_in: Options) Error!*Relay {
         errdefer proxy.closeFd(lfd);
+        if (builtin.is_test and test_fail_start) return error.SystemResources;
         const efd_rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
         if (!ok(efd_rc)) return error.SystemResources;
         const efd: fd_t = @intCast(efd_rc);
@@ -192,9 +324,13 @@ pub const Relay = struct {
             }
             const cfd: fd_t = @intCast(arc);
             _ = r.stats.accepted.fetchAdd(1, .monotonic);
-            if (global_live.fetchAdd(1, .acq_rel) >= r.opts.global_max) {
-                _ = global_live.fetchSub(1, .acq_rel);
+            // Authenticated relays: the pre-auth pool until the client
+            // proves itself (serve moves it to the quota). Others: the
+            // quota now.
+            const pre = r.opts.auth != .none;
+            if (!r.admit(pre)) {
                 _ = r.stats.refused.fetchAdd(1, .monotonic);
+                if (pre) say(cfd, "pelican: too many unauthenticated connections; retry\n");
                 proxy.closeFd(cfd);
                 continue;
             }
@@ -204,19 +340,34 @@ pub const Relay = struct {
             if (slot) |s| {
                 s.done.store(false, .release);
                 s.busy.store(true, .release);
-                s.thread = std.Thread.spawn(.{ .stack_size = stack_size }, serve, .{ r, s, cfd }) catch null;
+                s.thread = std.Thread.spawn(.{ .stack_size = stack_size }, serve, .{ r, s, cfd, pre }) catch null;
                 if (s.thread != null) continue;
                 s.busy.store(false, .release);
             }
-            _ = global_live.fetchSub(1, .acq_rel);
+            r.release(pre);
             _ = r.stats.refused.fetchAdd(1, .monotonic);
             proxy.closeFd(cfd);
         }
     }
 
-    fn serve(r: *Relay, slot: *proxy.Slot, cfd: fd_t) void {
+    fn admit(r: *Relay, pre: bool) bool {
+        if (!pre) return quotaAcquire(&r.opts);
+        if (preauth_live.fetchAdd(1, .acq_rel) >= r.opts.preauth_max) {
+            _ = preauth_live.fetchSub(1, .acq_rel);
+            return false;
+        }
+        return true;
+    }
+
+    fn release(r: *Relay, pre: bool) void {
+        if (pre) _ = preauth_live.fetchSub(1, .acq_rel) else quotaRelease(&r.opts);
+    }
+
+    fn serve(r: *Relay, slot: *proxy.Slot, cfd: fd_t, pre_in: bool) void {
         defer slot.done.store(true, .release);
-        defer _ = global_live.fetchSub(1, .acq_rel);
+        // Which pool this connection holds right now.
+        var pre = pre_in;
+        defer r.release(pre);
         defer proxy.closeFd(cfd);
         var head: [token_hex_len + 2]u8 = undefined;
         var extra: []const u8 = &.{};
@@ -243,6 +394,16 @@ pub const Relay = struct {
                 extra = head[got.used..got.total];
             },
         }
+        if (pre) {
+            // Authenticated: leave the handshake pool for the quota.
+            if (!quotaAcquire(&r.opts)) {
+                _ = r.stats.refused.fetchAdd(1, .monotonic);
+                say(cfd, "pelican: relay connection limit reached ([network] max_relay_connections or its per-owner share)\n");
+                return;
+            }
+            _ = preauth_live.fetchSub(1, .acq_rel);
+            pre = false;
+        }
         const ufd = r.dial() orelse {
             _ = r.stats.refused.fetchAdd(1, .monotonic);
             return;
@@ -266,6 +427,9 @@ pub const Relay = struct {
                 return null;
             },
             .netns => |n| {
+                // Each dial forks a setns helper: bounded per target and
+                // daemon-wide (waits for a token up to the connect timeout).
+                if (!r.dialToken()) return null;
                 const fd = proxy.socketInNetns(n.netns_fd, n.userns_fd, .{ 0, 0, 0, 0 }, 0, null, false) catch return null;
                 const sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, n.port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
                 const c = linux.connect(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
@@ -289,6 +453,19 @@ pub const Relay = struct {
                 }
                 return fd;
             },
+        }
+    }
+
+    fn dialToken(r: *Relay) bool {
+        const deadline = proxy.monoNs() + @as(u64, @intCast(@max(0, r.opts.connect_timeout_ms))) * std.time.ns_per_ms;
+        while (true) {
+            const mine = if (r.opts.dial_rate) |d| d.tryTake() else true;
+            if (mine) {
+                if (global_dials.tryTake()) return true;
+                if (r.opts.dial_rate) |d| d.give();
+            }
+            if (proxy.monoNs() >= deadline) return false;
+            if (proxy.waitStop(r.stop_fd, 20)) return false;
         }
     }
 
@@ -386,10 +563,13 @@ pub fn newToken() [token_hex_len]u8 {
     return std.fmt.bytesToHex(raw, .lower);
 }
 
-/// The uid owning the peer end of a loopback IPv4 TCP connection `cfd`
-/// (accepted), from /proc/net/tcp of the daemon's own namespace: the row
-/// whose local address is our peer and whose remote is our local end.
-/// null = not found (not IPv4 loopback, or gone).
+/// The uid owning the peer end of a loopback TCP connection `cfd`
+/// (accepted on an IPv4 listener), from /proc/net/tcp and /proc/net/tcp6
+/// of the daemon's own namespace. Our own row must be present, found by the
+/// accepted socket's inode (so the table is the right namespace's and the
+/// pair is ours); the peer is the ESTABLISHED row whose local/remote pair
+/// mirrors ours, in tcp or (an IPv6 socket on ::ffff:127.0.0.1) in tcp6.
+/// More than one such row, or none: null (refused, never guessed).
 pub fn peerUid(cfd: fd_t) ?u32 {
     var loc: linux.sockaddr.in = undefined;
     var rem: linux.sockaddr.in = undefined;
@@ -397,52 +577,93 @@ pub fn peerUid(cfd: fd_t) ?u32 {
     var rl: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     if (!ok(linux.getsockname(cfd, @ptrCast(&loc), &ll)) or !ok(linux.getpeername(cfd, @ptrCast(&rem), &rl))) return null;
     if (loc.family != linux.AF.INET or rem.family != linux.AF.INET) return null;
-    const fd_rc = linux.open("/proc/net/tcp", .{ .CLOEXEC = true }, 0);
-    if (!ok(fd_rc)) return null;
-    const fd: fd_t = @intCast(fd_rc);
-    defer proxy.closeFd(fd);
-    var want_l: [13]u8 = undefined;
-    var want_r: [13]u8 = undefined;
-    _ = std.fmt.bufPrint(&want_l, "{X:0>8}:{X:0>4}", .{ rem.addr, std.mem.bigToNative(u16, rem.port) }) catch return null;
-    _ = std.fmt.bufPrint(&want_r, "{X:0>8}:{X:0>4}", .{ loc.addr, std.mem.bigToNative(u16, loc.port) }) catch return null;
-    return scanTcp(fd, &want_l, &want_r);
+    var stx: linux.Statx = undefined;
+    if (!ok(linux.statx(cfd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &stx))) return null;
+    var q: PeerQuery = .{ .ino = stx.ino };
+    _ = std.fmt.bufPrint(&q.peer4, "{X:0>8}:{X:0>4}", .{ rem.addr, std.mem.bigToNative(u16, rem.port) }) catch return null;
+    _ = std.fmt.bufPrint(&q.mine4, "{X:0>8}:{X:0>4}", .{ loc.addr, std.mem.bigToNative(u16, loc.port) }) catch return null;
+    _ = std.fmt.bufPrint(&q.peer6, "0000000000000000FFFF0000{X:0>8}:{X:0>4}", .{ rem.addr, std.mem.bigToNative(u16, rem.port) }) catch return null;
+    _ = std.fmt.bufPrint(&q.mine6, "0000000000000000FFFF0000{X:0>8}:{X:0>4}", .{ loc.addr, std.mem.bigToNative(u16, loc.port) }) catch return null;
+    if (!scanFile("/proc/net/tcp", &q, false)) return null;
+    // tcp6 may be absent (ipv6.disable=1): then only tcp counts.
+    _ = scanFile("/proc/net/tcp6", &q, true);
+    return q.verdict();
 }
 
-/// Stream /proc/net/tcp-format text from `fd` (bounded buffer) for a row
-/// with local `l` and remote `r`; its uid column.
-fn scanTcp(fd: fd_t, l: []const u8, r: []const u8) ?u32 {
+pub const PeerQuery = struct {
+    ino: u64,
+    peer4: [13]u8 = undefined,
+    mine4: [13]u8 = undefined,
+    peer6: [37]u8 = undefined,
+    mine6: [37]u8 = undefined,
+    own_found: bool = false,
+    matches: u32 = 0,
+    uid: u32 = 0,
+
+    fn verdict(q: *const PeerQuery) ?u32 {
+        if (!q.own_found or q.matches != 1) return null;
+        return q.uid;
+    }
+
+    /// One table row (v6: the tcp6 format).
+    pub fn feed(q: *PeerQuery, line: []const u8, v6: bool) void {
+        const r = parseRow(line) orelse return;
+        const peer: []const u8 = if (v6) &q.peer6 else &q.peer4;
+        const mine: []const u8 = if (v6) &q.mine6 else &q.mine4;
+        if (!v6 and r.inode == q.ino and std.ascii.eqlIgnoreCase(r.local, mine) and std.ascii.eqlIgnoreCase(r.remote, peer)) q.own_found = true;
+        if (std.ascii.eqlIgnoreCase(r.local, peer) and std.ascii.eqlIgnoreCase(r.remote, mine) and std.mem.eql(u8, r.state, "01")) {
+            q.matches += 1;
+            q.uid = r.uid;
+        }
+    }
+};
+
+const Row = struct { local: []const u8, remote: []const u8, state: []const u8, uid: u32, inode: u64 };
+
+fn parseRow(line: []const u8) ?Row {
+    var it = std.mem.tokenizeAny(u8, line, " \t");
+    _ = it.next() orelse return null; // sl
+    const la = it.next() orelse return null;
+    const ra = it.next() orelse return null;
+    const st = it.next() orelse return null;
+    _ = it.next() orelse return null; // tx:rx
+    _ = it.next() orelse return null; // tr:when
+    _ = it.next() orelse return null; // retrnsmt
+    const uid = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    _ = it.next() orelse return null; // timeout
+    const ino = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+    return .{ .local = la, .remote = ra, .state = st, .uid = uid, .inode = ino };
+}
+
+/// Stream a /proc/net/tcp-format file (bounded buffer) through `q`.
+fn scanFile(path: [*:0]const u8, q: *PeerQuery, v6: bool) bool {
+    const fd_rc = linux.open(path, .{ .CLOEXEC = true }, 0);
+    if (!ok(fd_rc)) return false;
+    const fd: fd_t = @intCast(fd_rc);
+    defer proxy.closeFd(fd);
     var buf: [8192]u8 = undefined;
     var n: usize = 0;
     var rows: usize = 0;
     while (rows < 1_000_000) {
         const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
         if (linux.errno(rc) == .INTR) continue;
-        if (!ok(rc)) return null;
+        if (!ok(rc)) return false;
         n += rc;
         var start: usize = 0;
         while (std.mem.indexOfScalarPos(u8, buf[0..n], start, '\n')) |e| {
             rows += 1;
-            if (rowUid(buf[start..e], l, r)) |u| return u;
+            q.feed(buf[start..e], v6);
             start = e + 1;
         }
-        if (rc == 0) return if (start < n) rowUid(buf[start..n], l, r) else null;
+        if (rc == 0) {
+            if (start < n) q.feed(buf[start..n], v6);
+            return true;
+        }
         std.mem.copyForwards(u8, buf[0 .. n - start], buf[start..n]);
         n -= start;
         if (n == buf.len) n = 0; // an absurd line: drop it
     }
-    return null;
-}
-
-pub fn rowUid(line: []const u8, l: []const u8, r: []const u8) ?u32 {
-    var it = std.mem.tokenizeAny(u8, line, " \t");
-    _ = it.next() orelse return null; // sl
-    const la = it.next() orelse return null;
-    const ra = it.next() orelse return null;
-    if (!std.ascii.eqlIgnoreCase(la, l) or !std.ascii.eqlIgnoreCase(ra, r)) return null;
-    // st, tx:rx, tr:when, retrnsmt, uid
-    var i: usize = 0;
-    while (i < 4) : (i += 1) _ = it.next() orelse return null;
-    return std.fmt.parseInt(u32, it.next() orelse return null, 10) catch null;
+    return false;
 }
 
 // ------------------------------------------------------------------ tests
@@ -483,11 +704,21 @@ fn echoOnce(fd: fd_t) void {
     if (linux.poll(&pfd, 1, 5000) != 1) return;
     const c: fd_t = @intCast(linux.accept4(fd, null, null, linux.SOCK.CLOEXEC));
     defer proxy.closeFd(c);
+    // What arrives within 200 ms of the first byte (the relay may forward
+    // the bytes after the token line in more than one write).
     var b: [64]u8 = undefined;
-    const rc = linux.read(c, &b, b.len);
-    if (!ok(rc)) return;
+    var n: usize = 0;
+    var wait: i32 = 5000;
+    while (n < b.len) {
+        var p2 = [1]linux.pollfd{.{ .fd = c, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&p2, 1, wait) != 1) break;
+        const rc = linux.read(c, b[n..].ptr, b.len - n);
+        if (!ok(rc) or rc == 0) break;
+        n += rc;
+        wait = 200;
+    }
     _ = linux.write(c, "UP:", 3);
-    _ = linux.write(c, &b, rc);
+    _ = linux.write(c, &b, n);
 }
 
 test "relay: forward target with a token; wrong token refused and nothing reaches upstream" {
@@ -543,14 +774,144 @@ test "relay: owner auth looks the loopback peer up in /proc/net/tcp" {
     try testing.expect(std.mem.indexOf(u8, readAll(c2, &buf), "private to its owner") != null);
 }
 
-test "rowUid / tokenEql" {
-    const row = "   3: 0100007F:1F90 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1001        0 12345 1 0000000000000000 20 4 30 10 -1";
-    try testing.expectEqual(@as(?u32, 1001), rowUid(row, "0100007F:1F90", "0100007F:D431"));
-    try testing.expectEqual(@as(?u32, null), rowUid(row, "0100007F:1F91", "0100007F:D431"));
+test "PeerQuery: own row by inode, one ESTABLISHED mirror row (tcp or v4-mapped tcp6); ambiguous refused" {
+    var q: PeerQuery = .{ .ino = 777 };
+    @memcpy(&q.peer4, "0100007F:D431");
+    @memcpy(&q.mine4, "0100007F:1F90");
+    @memcpy(&q.peer6, "0000000000000000FFFF00000100007F:D431");
+    @memcpy(&q.mine6, "0000000000000000FFFF00000100007F:1F90");
+    const own = "   2: 0100007F:1F90 0100007F:D431 01 00000000:00000000 00:00000000 00000000     0        0 777 1 0000000000000000 20 4 30 10 -1";
+    const peer = "   3: 0100007F:D431 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1001        0 12345 1 0000000000000000 20 4 30 10 -1";
+    const peer_closing = "   4: 0100007F:D431 0100007F:1F90 08 00000000:00000000 00:00000000 00000000  1002        0 12346 1 0000000000000000 20 4 30 10 -1";
+    const peer6 = "   0: 0000000000000000FFFF00000100007F:D431 0000000000000000FFFF00000100007F:1F90 01 00000000:00000000 00:00000000 00000000  1003        0 999 1 0000000000000000 20 4 30 10 -1";
+    // No own row (another namespace's table): refused.
+    q.feed(peer, false);
+    try testing.expectEqual(@as(?u32, null), q.verdict());
+    q.feed(own, false);
+    try testing.expectEqual(@as(?u32, 1001), q.verdict());
+    // A non-ESTABLISHED row is not a match.
+    q.feed(peer_closing, false);
+    try testing.expectEqual(@as(?u32, 1001), q.verdict());
+    // Another row mirroring the pair (here in tcp6): ambiguous, refused.
+    q.feed(peer6, true);
+    try testing.expectEqual(@as(?u32, null), q.verdict());
+    // A v4-mapped IPv6 peer alone is found in tcp6.
+    var q6: PeerQuery = .{ .ino = 777, .peer4 = q.peer4, .mine4 = q.mine4, .peer6 = q.peer6, .mine6 = q.mine6 };
+    q6.feed(own, false);
+    q6.feed(peer6, true);
+    try testing.expectEqual(@as(?u32, 1003), q6.verdict());
+}
+
+test "tokenEql" {
     const t = newToken();
     try testing.expect(tokenEql(&t, &t));
     var bad = t;
     bad[3] ^= 1;
     try testing.expect(!tokenEql(&bad, &t));
     try testing.expect(!tokenEql(t[0..63], &t));
+}
+
+test "relay: a v4-mapped IPv6 client is matched in tcp6" {
+    const l = try testListen();
+    defer proxy.closeFd(l.fd);
+    const c: fd_t = @intCast(linux.socket(linux.AF.INET6, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    defer proxy.closeFd(c);
+    var sa6: linux.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, l.port), .flowinfo = 0, .addr = [_]u8{0} ** 10 ++ [_]u8{ 0xff, 0xff, 127, 0, 0, 1 }, .scope_id = 0 };
+    if (!ok(linux.connect(c, @ptrCast(&sa6), @sizeOf(linux.sockaddr.in6)))) return error.SkipZigTest; // no IPv6 here
+    var pfd = [1]linux.pollfd{.{ .fd = l.fd, .events = linux.POLL.IN, .revents = 0 }};
+    _ = linux.poll(&pfd, 1, 2000);
+    const s: fd_t = @intCast(linux.accept4(l.fd, null, null, linux.SOCK.CLOEXEC));
+    defer proxy.closeFd(s);
+    try testing.expectEqual(@as(?u32, linux.getuid()), peerUid(s));
+}
+
+test "relay: unauthenticated clients use the pre-auth pool, never the quota; owner cap" {
+    const up = try testListen();
+    defer proxy.closeFd(up.fd);
+    const l = try testListen();
+    const tok = newToken();
+    const g0 = global_live.load(.acquire);
+    const r = try Relay.start(testing.allocator, l.fd, .{ .target = .{ .host = .{ .host = "127.0.0.1", .port = up.port } }, .auth = .{ .token = tok }, .preauth_max = 2, .header_timeout_ms = 300, .owner_uid = 4242001, .owner_max = 1 });
+    defer r.stop();
+    // Two silent clients fill the pre-auth pool; the global quota is untouched.
+    const c1 = try testConnect(l.port);
+    defer proxy.closeFd(c1);
+    const c2 = try testConnect(l.port);
+    defer proxy.closeFd(c2);
+    var tries: usize = 0;
+    while (preauth_live.load(.acquire) < 2 and tries < 200) : (tries += 1) nap();
+    try testing.expectEqual(@as(u32, 2), preauth_live.load(.acquire));
+    try testing.expectEqual(g0, global_live.load(.acquire));
+    var buf: [256]u8 = undefined;
+    {
+        // A third is refused at once.
+        const c3 = try testConnect(l.port);
+        defer proxy.closeFd(c3);
+        try testing.expect(std.mem.indexOf(u8, readAll(c3, &buf), "unauthenticated") != null);
+    }
+    // The handshake timeout frees the pool.
+    _ = readAll(c1, &buf);
+    _ = readAll(c2, &buf);
+    tries = 0;
+    while (preauth_live.load(.acquire) != 0 and tries < 200) : (tries += 1) nap();
+    try testing.expectEqual(@as(u32, 0), preauth_live.load(.acquire));
+    // Owner cap 1: one authenticated client holds it; a second is refused
+    // after authenticating.
+    const hold = try std.Thread.spawn(.{}, acceptHold, .{up.fd});
+    const a1 = try testConnect(l.port);
+    var line: [65]u8 = undefined;
+    @memcpy(line[0..64], &tok);
+    line[64] = '\n';
+    _ = linux.write(a1, &line, 65);
+    tries = 0;
+    while (ownerLive(4242001) < 1 and tries < 200) : (tries += 1) nap();
+    try testing.expectEqual(@as(u32, 1), ownerLive(4242001));
+    {
+        const a2 = try testConnect(l.port);
+        defer proxy.closeFd(a2);
+        _ = linux.write(a2, &line, 65);
+        try testing.expect(std.mem.indexOf(u8, readAll(a2, &buf), "limit reached") != null);
+    }
+    proxy.closeFd(a1);
+    hold.join();
+}
+
+fn nap() void {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
+}
+
+/// Accept one connection and hold it until the peer closes.
+fn acceptHold(fd: fd_t) void {
+    var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    if (linux.poll(&pfd, 1, 5000) != 1) return;
+    const c: fd_t = @intCast(linux.accept4(fd, null, null, linux.SOCK.CLOEXEC));
+    defer proxy.closeFd(c);
+    var b: [64]u8 = undefined;
+    while (true) {
+        var p2 = [1]linux.pollfd{.{ .fd = c, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&p2, 1, 5000) != 1) return;
+        const rc = linux.read(c, &b, b.len);
+        if (!ok(rc) or rc == 0) return;
+    }
+}
+
+test "Rate: burst then refill" {
+    var r = Rate.init(3);
+    try testing.expect(r.tryTake());
+    try testing.expect(r.tryTake());
+    try testing.expect(r.tryTake());
+    try testing.expect(!r.tryTake());
+    r.give();
+    try testing.expect(r.tryTake());
+    r.last_ns -= std.time.ns_per_s; // a second later
+    try testing.expect(r.tryTake());
+}
+
+test "relay: start closes the listener exactly once on failure (the caller must not)" {
+    const l = try testListen();
+    test_fail_start = true;
+    defer test_fail_start = false;
+    try testing.expectError(error.SystemResources, Relay.start(testing.allocator, l.fd, .{ .target = .{ .host = .{ .host = "127.0.0.1", .port = 1 } } }));
+    try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(l.fd, linux.F.GETFD, 0)));
 }

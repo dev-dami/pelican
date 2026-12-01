@@ -951,9 +951,11 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
 
 `spawn` also takes `network` (string): a `[networks.<name>]` policy for the
 instance (default: its profile's `network`, else `[instance.network]`, else
-the legacy `[security] network`). Unknown names, or a network with
-`unix_sockets = true` on a host whose rung is not `full`, are refused
-(`bad_params`). The name is recorded in `instances/<id>/network`.
+the legacy `[security] network`; `"default"` names that default policy
+explicitly). Unknown names, a network whose `owners` list does not hold the
+caller's uid, or a network with `unix_sockets = true` on a host whose rung is
+not `full`, are refused (`bad_params`). The name is recorded in
+`instances/<id>/network`.
 
 | Method | Params | Who |
 | --- | --- | --- |
@@ -965,8 +967,16 @@ The daemon listens on `[instance.ports] bind` (token, default 127.0.0.1) or
 127.0.0.1 (private), port chosen by the kernel, and relays each connection to
 `127.0.0.1:<port>` inside the instance's own net namespace. `token`: each
 connection must send the 64-hex-character token and `\n` first, else it is
-answered `pelican: wrong token` and closed. `private`: only connections whose
-loopback peer socket belongs to the instance owner's uid are relayed. The
+answered `pelican: wrong token` and closed (within
+`[network] relay_handshake_timeout_ms`, default 3 s, from a separate pool of
+`max_relay_handshakes` unauthenticated connections; past it:
+`pelican: too many unauthenticated connections; retry`). `private`: only
+connections whose loopback peer socket belongs to the instance owner's uid
+are relayed (exactly one matching ESTABLISHED socket, IPv4 or v4-mapped IPv6).
+An authenticated connection past `max_relay_connections` or the owner's
+`max_relay_connections_per_owner` gets `pelican: relay connection limit
+reached ...`. A token forward on a non-loopback `bind` is refused
+(`permission_denied`) unless `[instance.ports] insecure_bind = true`. The
 instance must be running (`invalid_state` otherwise); a forward stops
 listening while the instance is stopped and listens again on the same address
 when it starts. Mode `deny` refuses (`permission_denied`), mode `host` is

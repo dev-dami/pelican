@@ -691,19 +691,27 @@ network = "backend"          # must name a [networks.backend] (see Networks)
 Each instance gets a network policy: `pelican spawn <n> --network <name>`,
 else its profile's `network`, else `[instance.network]` (same keys), else the
 v0.2 `[security] network` / `egress_allow` (`allow` = mode `isolated` with
-outbound `public`, or `allowlist` with the list; any CONNECT port).
+outbound `public`, or `allowlist` with the list; any CONNECT port). The name
+`default` (spawn `--network default` or a profile's `network = "default"`)
+always means that default policy and needs no table; `[networks.default]` is
+refused as a reserved name.
 
 ```toml
 [networks.backend]
 mode = "isolated"            # isolated | deny ("host" only in [instance.network])
 outbound = "allowlist"       # public | allowlist | none: the CONNECT proxy (127.0.0.1:3128)
 allow = ["github.com", "*.npmjs.org"]
-ports = [443, 22]            # CONNECT destination ports; default [443]
+ports = [443, 22]            # CONNECT destination ports; default [443]; [] = none
 forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
 unix_sockets = false         # AF_UNIX inside the instance (full rung only)
 project = true               # same-owner instances on it reach each other by name
 expose = [8000]              # ports each member offers its peers
+owners = [1000, 1001]        # uids that may pick it at spawn (default: anyone allowed to spawn)
 ```
+
+- **owners**: without it, any user allowed to spawn may select the network
+  (by `--network` or through a profile); with it, a spawn by another uid is
+  refused with a message. Only on named networks.
 
 - **forward**: for clients that ignore proxies (database drivers, ssh). On the
   full rung each endpoint listens inside the instance on `127.78.0.<i>:<port>`
@@ -725,11 +733,28 @@ expose = [8000]              # ports each member offers its peers
   launch only, and only on the full rung (own mount and net namespace: pathname
   sockets resolve inside the rootfs, abstract ones are per netns). On light
   or limits_only the spawn is refused with a message, never silently relaxed.
+  A pathname socket bound in from the host would still be reachable (connect()
+  on a socket inode crosses namespaces), so with `unix_sockets = true` every
+  bind source except the instance's own workspace and home (image `bind:`
+  dirs, the host system dirs, agent binaries) is walked at each launch,
+  bounded (200 000 entries, 32 levels); a socket, fifo or device node, or a
+  tree too big to check, refuses the launch and names the path. **Do not bind
+  host socket directories (`/run`, `/var/run`, `/tmp`, a docker or ssh-agent
+  socket dir) into an image used with `unix_sockets`.**
 - **deny**: no proxy, no forwards, no links.
 - Bandwidth: `host.network_bandwidth` caps the proxy and, separately, all of
   an instance's relays together (per direction).
-- Caps: `[network] max_forwards` (256), `max_project_links` (1024),
-  `max_relay_connections` (512).
+- Caps (`[network]`): `max_forwards` (256), `max_project_links` (1024),
+  `max_relay_connections` (512, all relayed connections) with
+  `max_relay_connections_per_owner` (128) for one owner's relays. A client of
+  a token or private port forward first holds a slot of a separate small
+  pre-auth pool, `max_relay_handshakes` (64), for at most
+  `relay_handshake_timeout_ms` (3000); only once authenticated does it count
+  against the quotas above, so unauthenticated clients cannot exhaust them.
+  `relay_idle_timeout_s` (300) closes relayed connections without traffic.
+  Every connection into an instance's namespace forks a short-lived setns
+  helper; `relay_dials_per_second` (20, per target instance; 200 daemon-wide)
+  bounds that fork rate.
 
 Port forwarding into an instance (never into the host namespace):
 
@@ -741,13 +766,22 @@ pelican port close web 8000
 ```
 
 A token forward listens on `[instance.ports] bind` (default 127.0.0.1) and
-relays a connection only after its first line equals the token. A private
-forward listens on 127.0.0.1 and relays only connections whose peer socket
-belongs to the instance owner (looked up per connection). Only the owner or an
+relays a connection only after its first line equals the token. The token
+travels in cleartext: a `bind` other than loopback is refused unless
+`[instance.ports] insecure_bind = true` (prefer 127.0.0.1 and an SSH tunnel).
+A private forward listens on 127.0.0.1 and relays only connections whose peer
+socket belongs to the instance owner: per connection, the daemon finds its
+own accepted socket by inode in `/proc/net/tcp` and exactly one ESTABLISHED
+peer row mirroring it in `/proc/net/tcp` or `/proc/net/tcp6` (an IPv6 client
+on `::ffff:127.0.0.1`); none or several: refused. Only the owner or an
 admin opens or closes one; `[instance.ports] max` (8) per instance. Forwards
 live while the daemon runs (not across a restart) and need a running program
-(agent instances have none between turns). Network changes in the config
-apply at each instance's next launch.
+or, for an agent instance, its namespace anchor (turns join the anchor's
+namespace, so forward endpoints, project links and port forwards are there
+for them). An instance re-adopted after a daemon restart gets its forward
+endpoints and project links back in its verified namespace; `pelican port`
+forwards are not persisted and must be opened again. Network changes in the
+config apply at each instance's next launch.
 
 ### Protocol limits (`[limits]`)
 

@@ -37,9 +37,9 @@ pub const Options = struct {
     dns_timeout_ms: u32 = 5000,
     /// Resolver files (tests point them elsewhere).
     dns_files: dns.Files = .{},
-    /// dx-net: destination ports CONNECT may reach; empty = any (the v0.2
-    /// legacy policy). Copied by start.
-    ports: []const u16 = &.{},
+    /// dx-net: destination ports CONNECT may reach; null = any (the v0.2
+    /// legacy policy), empty = none. Copied by start.
+    ports: ?[]const u16 = null,
 };
 
 /// Live proxied connections across every proxy in this process.
@@ -208,7 +208,7 @@ pub const Proxy = struct {
         const allow = try aa.alloc([]const u8, opts_in.allow.len);
         for (opts_in.allow, allow) |s, *d| d.* = try aa.dupe(u8, s);
         p.opts.allow = allow;
-        p.opts.ports = try aa.dupe(u16, opts_in.ports);
+        p.opts.ports = if (opts_in.ports) |ps| try aa.dupe(u16, ps) else null;
         p.slots = try gpa.alloc(Slot, @max(1, opts_in.max_conns));
         errdefer gpa.free(p.slots);
         for (p.slots) |*s| s.* = .{};

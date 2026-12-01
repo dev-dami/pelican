@@ -128,6 +128,17 @@ unix_sockets = true
 
 [networks.closed]
 mode = "deny"
+
+[networks.noports]
+outbound = "public"
+ports = []
+
+[networks.mine]
+outbound = "none"
+owners = [0]
+
+[network]
+max_relay_handshakes = 2
 EOF
 (umask 0027; exec "$PELICAN" daemon --foreground --cgroup-root "$cg") >>"$logf" 2>&1 </dev/null &
 daemon_pid=$!
@@ -143,6 +154,9 @@ P status --json 2>/dev/null | grep -q '"ports"' && ok "hello/status advertise fe
 out="$(P spawn bad --image host --network nope -- sleep 1 2>&1)"
 [[ $? -ne 0 && "$out" == *"unknown network 'nope'"* ]] && ok "spawn --network nope refused clearly" || notok "unknown network: $out"
 
+out="$(OP spawn bad --image host --network mine -- sleep 1 2>&1)"
+[[ $? -ne 0 && "$out" == *"owners"* ]] && ok "owners = [0]: another uid may not select network mine" || notok "owners: $out"
+
 idle="while :; do sleep 1; done; : $mark"
 srv="import socket,os
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1',8000)); s.listen(8)
@@ -154,6 +168,9 @@ P spawn p1 --image host --network proj -- /bin/sh -c "$idle" >/dev/null 2>&1 && 
 P spawn p2 --image host --network proj -- /usr/bin/env WHO=p2 python3 -c "$srv" >/dev/null 2>&1 && ok "spawn p2 (network proj, serves :8000)" || notok "spawn p2"
 P spawn u1 --image host --network unix -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn u1 (network unix)" || notok "spawn u1"
 P spawn c1 --image host --network closed -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn c1 (network closed = deny)" || notok "spawn c1"
+P spawn n1 --image host --network noports -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn n1 (network noports: ports = [])" || notok "spawn n1"
+P spawn m1 --image host --network mine -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn m1 (network mine, owner root on its owners list)" || notok "spawn m1"
+P spawn z1 --image host --network default -- /bin/sh -c "$idle" >/dev/null 2>&1 && ok "spawn z1 --network default (no [networks.default] table needed)" || notok "spawn --network default"
 out="$(OP spawn o1 --image host --network proj -- /usr/bin/env WHO=o1 python3 -c "$srv" 2>&1)" && ok "other owner spawns o1 on network proj" || { notok "spawn o1"; diag "$out"; }
 sleep 1
 
@@ -240,6 +257,27 @@ except OSError as e: print("denied")' 2>&1)"
 r="$(P exec c1 -- python3 -c "$pyc" 127.0.0.2 5432 2>&1) $(P exec c1 -- python3 -c "$pyc" 127.0.0.1 3128 2>&1) $(P exec c1 -- /bin/sh -c 'echo ${HTTPS_PROXY:-none}' 2>&1)"
 [[ "$r" =~ ^fail:[A-Za-z]+\ fail:[A-Za-z]+\ none$ ]] && ok "deny: no route, no proxy, no proxy env ($r)" || notok "deny mode: $r"
 
+# 7b. ports = []: CONNECT to any port is refused (not "all ports")
+ccode='import socket
+s=socket.create_connection(("127.0.0.1",3128),3); s.sendall(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n"); print(s.recv(200).decode().split("\r\n")[0])'
+r="$(P exec n1 -- python3 -c "$ccode" 2>&1)"
+[[ "$r" == *403* ]] && ok "ports = []: CONNECT 1.1.1.1:443 refused ($r)" || notok "ports = []: $r"
+
+# 7c. pre-auth pool: silent clients of a token forward never take the quota
+P port close p1 8000 >/dev/null 2>&1   # the private forward from step 5
+pf3="$(P port p1 8000 2>&1)"
+addr3="$(awk '/->/{print $3; exit}' <<<"$pf3")"
+hold='import socket,sys,time
+h,p=sys.argv[1].rsplit(":",1); ss=[socket.create_connection((h,int(p)),3) for _ in range(2)]
+time.sleep(0.5)
+s=socket.create_connection((h,int(p)),3); s.settimeout(3)
+print(s.recv(128).decode().strip() or "empty")
+t=time.time(); ss[0].settimeout(6); d=ss[0].recv(128)
+print("closed-after-%.0fs" % (time.time()-t+0.5))'
+r="$(python3 -c "$hold" "$addr3" 2>&1 | tr '\n' ' ')"
+[[ "$r" == *"too many unauthenticated"*"closed-after-"[1-4]s* ]] && ok "pre-auth pool: 3rd silent client refused, silent ones dropped after the handshake timeout ($r)" || notok "pre-auth: $r"
+P port close p1 8000 >/dev/null 2>&1
+
 # 8. relays stop with the instance; resume brings the project link back
 P hibernate p2 >/dev/null 2>&1
 r="$(P exec p1 -- python3 -c "$pyc" p2 8000 2>&1)"
@@ -248,7 +286,25 @@ P resume p2 >/dev/null 2>&1; sleep 1
 r="$(P exec p1 -- python3 -c "$pyc" p2 8000 2>&1)"
 [[ "$r" == FROM-p2 ]] && ok "p2 resumed: p1 reaches it by name again" || notok "after resume: $r"
 
-for i in d1 p1 p2 u1 c1; do P destroy "$i" >/dev/null 2>&1; done
+# 9. daemon restart (SIGKILL): re-adopted d1 gets its forward endpoint back
+kill -KILL "$daemon_pid" 2>/dev/null; wait "$daemon_pid" 2>/dev/null
+(umask 0027; exec "$PELICAN" daemon --foreground --cgroup-root "$cg") >>"$logf" 2>&1 </dev/null &
+daemon_pid=$!
+up=0
+for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+[[ $up -eq 1 ]] && ok "daemon restarted" || { notok "daemon restart"; diag "$(tail -n 20 "$logf")"; }
+sleep 1
+# exec needs a fresh launch after re-adopt: probe from d1's net namespace.
+d1pid="$(find "$cg/i-d1" -name cgroup.procs -exec cat {} + 2>/dev/null | head -n 1)"
+r="$(nsenter -t "$d1pid" -n python3 -c "$pyc" 127.78.0.1 5432 2>&1)"
+if grep -q "re-adopted running instance d1" "$logf"; then
+  [[ "$r" == PGOK ]] && ok "re-adopted d1: forward relay restored after the restart" || { notok "forward after restart: $r"; diag "$(grep -E 'net:|restart:' "$logf" | tail -n 8)"; }
+else
+  r2="$(P status d1 2>&1 | head -n 3)"
+  ok "# SKIP d1 not re-adopted on this host ($r2)"
+fi
+
+for i in d1 p1 p2 u1 c1 n1 m1 z1; do P destroy "$i" >/dev/null 2>&1; done
 OP destroy o1 >/dev/null 2>&1
 grep -q 'panic' "$logf" && notok "daemon log has a panic" || ok "no panic in the daemon log"
 echo "1..$n"

@@ -22,6 +22,7 @@ const fsx = @import("fsx.zig");
 const be = @import("backend.zig");
 const protocol = @import("../protocol/root.zig");
 const Modules = @import("modules.zig").Modules;
+const images = @import("../images/root.zig");
 
 const NetDef = config.net.NetworkDef;
 pub const Mode = config.net.Mode;
@@ -38,16 +39,18 @@ pub const Policy = struct {
     mode: Mode = .deny,
     outbound: Outbound = .none,
     allow: []const []const u8 = &.{},
-    /// CONNECT ports; empty = any (legacy only).
-    ports: []const u16 = &.{},
+    /// CONNECT ports; null = any (the legacy policy only), empty = none.
+    ports: ?[]const u16 = null,
     forward: []const []const u8 = &.{},
     unix_sockets: bool = false,
     project: bool = false,
     expose: []const u16 = &.{},
+    /// Uids that may select it at spawn; empty = anyone allowed to spawn.
+    owners: []const u32 = &.{},
 };
 
 fn fromDef(d: *const NetDef) Policy {
-    return .{ .name = d.name, .mode = d.mode, .outbound = d.outbound, .allow = d.allow, .ports = d.ports, .forward = d.forward, .unix_sockets = d.unix_sockets, .project = d.project, .expose = d.expose };
+    return .{ .name = d.name, .mode = d.mode, .outbound = d.outbound, .allow = d.allow, .ports = d.ports, .forward = d.forward, .unix_sockets = d.unix_sockets, .project = d.project, .expose = d.expose, .owners = d.owners };
 }
 
 /// The default policy: [instance.network], else the v0.2 [security] keys.
@@ -60,9 +63,10 @@ pub fn defaultPolicy(cfg: *const config.Config) Policy {
     };
 }
 
-/// Resolve a network name ("" = default). null = no such [networks.<name>].
+/// Resolve a network name ("" or "default" = the default policy). null =
+/// no such [networks.<name>].
 pub fn policyNamed(cfg: *const config.Config, name: []const u8) ?Policy {
-    if (name.len == 0) return defaultPolicy(cfg);
+    if (name.len == 0 or std.mem.eql(u8, name, config.net.default_name)) return defaultPolicy(cfg);
     const d = cfg.net.find(name) orelse return null;
     return fromDef(d);
 }
@@ -76,6 +80,8 @@ const Run = struct {
     project: bool,
     expose: []u16,
     shaper: relay.Shaper,
+    /// Dials into this namespace (each forks a setns helper).
+    dials: relay.Rate = .{},
     relays: std.ArrayList(*relay.Relay) = .empty,
 };
 
@@ -196,19 +202,57 @@ pub fn unixRefusal(p: Policy, rung: ?platform.Rung) ?[]const u8 {
     return null;
 }
 
+/// unix_sockets = true: a pathname socket reachable through any bind would
+/// let the instance connect out of its namespace (connect() on a socket
+/// inode crosses net namespaces). Every bind source except the instance's
+/// own dirs (`own_dir`: workspace, agent home, hosts file) is walked
+/// (never following links, bounded: 200k entries and 32 levels per
+/// source); a socket, fifo or device node, or a tree too big to check,
+/// refuses the launch and names the path. Operators must not bind host
+/// socket dirs (/run, /var/run, /tmp) into instances with unix_sockets.
+pub fn unixBindRefusal(a: std.mem.Allocator, binds: []const isolation.Bind, own_dir: []const u8) ?[]const u8 {
+    for (binds) |b| {
+        if (b.src.len > own_dir.len and std.mem.startsWith(u8, b.src, own_dir) and b.src[own_dir.len] == '/') continue;
+        if (b.file) {
+            const st = fsx.fstat(b.src_fd) catch return std.fmt.allocPrint(a, "bind source {s} cannot be checked for sockets; refusing (unix_sockets = true)", .{b.src}) catch "bind source unreadable";
+            const t = st.mode & linux.S.IFMT;
+            if (t == linux.S.IFSOCK or t == linux.S.IFIFO or t == linux.S.IFCHR or t == linux.S.IFBLK)
+                return std.fmt.allocPrint(a, "bind source {s} is a socket, fifo or device node; with unix_sockets = true the instance could connect through it: refusing (do not bind host socket paths)", .{b.src}) catch "bind source is a socket";
+            continue;
+        }
+        var budget: u64 = images.builder.bind_scan_max_entries;
+        images.store.noSocketsIn(b.src_fd, &budget, 0) catch |e| return switch (e) {
+            error.SocketFound => std.fmt.allocPrint(a, "bind source {s} contains a socket, fifo or device node; with unix_sockets = true the instance could connect through it: refusing (do not bind host socket dirs such as /run, /var/run or /tmp)", .{b.src}) catch "bind source contains a socket",
+            error.TooBig => std.fmt.allocPrint(a, "bind source {s} is too large or deep to check for sockets (over 200000 entries or 32 levels); refusing (unix_sockets = true)", .{b.src}) catch "bind source too big to check",
+            else => std.fmt.allocPrint(a, "bind source {s} cannot be read to check for sockets; refusing (unix_sockets = true)", .{b.src}) catch "bind source unreadable",
+        };
+    }
+    return null;
+}
+
 // ---------------------------------------------------------------- spawn
 
 /// Spawn-time check of `asked` (spawn param) or the profile's network.
 /// Returns the name to record ("" = none) or a refusal message.
-pub fn checkSpawn(m: *Modules, a: std.mem.Allocator, asked: ?[]const u8, profile_net: []const u8) union(enum) { ok: []const u8, refuse: []const u8 } {
-    const n = asked orelse profile_net;
+/// `owner`: the spawning uid (checked against the network's `owners`).
+pub fn checkSpawn(m: *Modules, a: std.mem.Allocator, asked: ?[]const u8, profile_net: []const u8, owner: u32) union(enum) { ok: []const u8, refuse: []const u8 } {
+    const n0 = asked orelse profile_net;
+    // "default" is the default policy: recorded as none.
+    const n = if (std.mem.eql(u8, n0, config.net.default_name)) "" else n0;
     if (n.len == 0) {
         if (unixRefusal(defaultPolicy(&m.cfg), m.rung)) |why| return .{ .refuse = why };
         return .{ .ok = "" };
     }
     const p = policyNamed(&m.cfg, n) orelse return .{ .refuse = std.fmt.allocPrint(a, "unknown network '{s}'; define [networks.{s}] in the config", .{ n, n }) catch "unknown network" };
+    if (!ownerMay(p, owner)) return .{ .refuse = std.fmt.allocPrint(a, "network '{s}' is restricted to its owners list ([networks.{s}] owners); uid {d} is not on it", .{ n, n, owner }) catch "network restricted to its owners" };
     if (unixRefusal(p, m.rung)) |why| return .{ .refuse = std.fmt.allocPrint(a, "network '{s}': {s}", .{ n, why }) catch why };
     return .{ .ok = n };
+}
+
+/// Whether `owner` may select network `p` (empty owners = anyone).
+pub fn ownerMay(p: Policy, owner: u32) bool {
+    if (p.owners.len == 0) return true;
+    return std.mem.indexOfScalar(u32, p.owners, owner) != null;
 }
 
 // ---------------------------------------------------------------- addresses
@@ -324,8 +368,22 @@ fn listenIn(run: *const Run, addr: [4]u8, port: u16) ?i32 {
     return egress.proxy.socketInNetns(run.netns, run.userns, addr, port, null, true) catch null;
 }
 
-fn relayOpts(m: *Modules, shaper: *relay.Shaper, target: relay.Target) relay.Options {
-    return .{ .target = target, .shaper = shaper, .global_max = m.cfg.net.ops.max_relay_connections };
+/// Relay options from [network]: `owner` is who the connections count
+/// against; `into` the run whose namespace a netns target dials (its fork
+/// bucket), null for a host target.
+fn relayOpts(m: *Modules, shaper: *relay.Shaper, target: relay.Target, owner: u32, into: ?*Run) relay.Options {
+    const ops = m.cfg.net.ops;
+    return .{
+        .target = target,
+        .shaper = shaper,
+        .global_max = ops.max_relay_connections,
+        .owner_uid = owner,
+        .owner_max = ops.max_relay_connections_per_owner,
+        .preauth_max = ops.max_relay_handshakes,
+        .header_timeout_ms = @intCast(@min(ops.relay_handshake_timeout_ms, 60_000)),
+        .idle_timeout_ms = @intCast(@min(@as(u64, ops.relay_idle_timeout_s) * 1000, std.math.maxInt(i32))),
+        .dial_rate = if (into) |r| &r.dials else null,
+    };
 }
 
 /// The program of `name` runs (pid in its netns): start its forward
@@ -334,10 +392,44 @@ fn relayOpts(m: *Modules, shaper: *relay.Shaper, target: relay.Target) relay.Opt
 pub fn onStart(m: *Modules, name: []const u8, pid: linux.pid_t) void {
     const p = policyOf(m, name);
     if (p.mode != .isolated) return;
+    if (m.net.runs.contains(name)) return; // already up (anchor and program)
     const ns = openNetns(pid) orelse {
         m.say("net: {s}: cannot open its net namespace; no forwards or project links", .{name});
         return;
     };
+    startIn(m, name, p, ns.netns, ns.userns);
+}
+
+/// onStart for a namespace already verified by the caller (re-adopt after
+/// a daemon restart): `netns_fd` is taken over.
+pub fn onStartFd(m: *Modules, name: []const u8, netns_fd: i32) void {
+    const p = policyOf(m, name);
+    if (p.mode != .isolated or m.net.runs.contains(name)) {
+        fsx.closeFd(netns_fd);
+        return;
+    }
+    const host = egress.proxy.NsId.ofPath("/proc/self/ns/net");
+    const got = egress.proxy.NsId.ofFd(netns_fd);
+    if (host == null or got == null or got.?.eql(host.?)) {
+        fsx.closeFd(netns_fd);
+        return;
+    }
+    var u: i32 = -1;
+    if (linux.geteuid() != 0) {
+        const urc = linux.ioctl(netns_fd, ns_get_userns, 0);
+        if (linux.errno(urc) != .SUCCESS) {
+            m.say("net: {s}: cannot find the user namespace of its net namespace; no forwards or project links after the restart", .{name});
+            fsx.closeFd(netns_fd);
+            return;
+        }
+        u = @intCast(urc);
+    }
+    startIn(m, name, p, netns_fd, u);
+    m.say("net: {s}: relays restored after the restart", .{name});
+}
+
+fn startIn(m: *Modules, name: []const u8, p: Policy, netns_fd: i32, userns_fd: i32) void {
+    const ns = .{ .netns = netns_fd, .userns = userns_fd };
     const run = m.gpa.create(Run) catch {
         fsx.closeFd(ns.netns);
         fsx.closeFd(ns.userns);
@@ -352,6 +444,7 @@ pub fn onStart(m: *Modules, name: []const u8, pid: linux.pid_t) void {
         .project = p.project,
         .expose = m.gpa.dupe(u16, p.expose) catch &.{},
         .shaper = relay.Shaper.init(m.cfg.host.network_bandwidth),
+        .dials = relay.Rate.init(m.cfg.net.ops.relay_dials_per_second),
     };
     const key = m.gpa.dupe(u8, name) catch return freeRun(m, run);
     m.net.runs.put(m.gpa, key, run) catch {
@@ -366,7 +459,7 @@ pub fn onStart(m: *Modules, name: []const u8, pid: linux.pid_t) void {
             m.say("net: {s}: forward {s}: cannot listen on {d}.{d}.{d}.{d}:{d} in its netns", .{ name, f, ad[0], ad[1], ad[2], ad[3], e.port });
             continue;
         };
-        const r = relay.Relay.start(m.gpa, lfd, relayOpts(m, &run.shaper, .{ .host = .{ .host = e.host, .port = e.port } })) catch continue;
+        const r = relay.Relay.start(m.gpa, lfd, relayOpts(m, &run.shaper, .{ .host = .{ .host = e.host, .port = e.port } }, run.owner, null)) catch continue;
         run.relays.append(m.gpa, r) catch r.stop();
     }
     if (p.project) {
@@ -398,7 +491,7 @@ fn linkPair(m: *Modules, member: []const u8, mrun: *Run, peer: []const u8, prun:
             return;
         }
         const lfd = listenIn(mrun, ad, port) orelse continue;
-        const r = relay.Relay.start(m.gpa, lfd, relayOpts(m, &mrun.shaper, .{ .netns = .{ .netns_fd = prun.netns, .userns_fd = prun.userns, .port = port } })) catch continue;
+        const r = relay.Relay.start(m.gpa, lfd, relayOpts(m, &mrun.shaper, .{ .netns = .{ .netns_fd = prun.netns, .userns_fd = prun.userns, .port = port } }, mrun.owner, prun)) catch continue;
         const mk = m.gpa.dupe(u8, member) catch {
             r.stop();
             continue;
@@ -486,26 +579,43 @@ pub fn deinit(m: *Modules) void {
 
 // ---------------------------------------------------------------- port forwards
 
-fn startFwd(m: *Modules, f: *PortFwd, run: *Run) !void {
+/// A listening TCP socket on `bind`:`port` (0 = kernel's choice; the
+/// chosen port is written back). The caller owns the fd.
+fn listenTcp(bind: [4]u8, port: *u16) !i32 {
     const fd_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (linux.errno(fd_rc) != .SUCCESS) return error.SystemResources;
     const fd: i32 = @intCast(fd_rc);
     errdefer fsx.closeFd(fd);
     const one: i32 = 1;
     _ = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, std.mem.asBytes(&one), 4);
-    var sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, f.lport), .addr = @bitCast(f.bind) };
+    var sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port.*), .addr = @bitCast(bind) };
     if (linux.errno(linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.BindFailed;
     if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) return error.ListenFailed;
     var sl: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     _ = linux.getsockname(fd, @ptrCast(&sa), &sl);
-    f.lport = std.mem.bigToNative(u16, sa.port);
+    port.* = std.mem.bigToNative(u16, sa.port);
+    return fd;
+}
+
+fn startFwd(m: *Modules, f: *PortFwd, run: *Run) !void {
+    // Exactly one owner of the listener at a time: listenTcp until it
+    // returns, then Relay.start, which closes it on its own errors too
+    // (no errdefer here: that would close it a second time).
+    const fd = try listenTcp(f.bind, &f.lport);
     const auth: relay.Auth = switch (f.auth) {
         .token => .{ .token = f.token },
         .private => .{ .owner = f.owner },
     };
-    var o = relayOpts(m, &run.shaper, .{ .netns = .{ .netns_fd = run.netns, .userns_fd = run.userns, .port = f.port } });
+    var o = relayOpts(m, &run.shaper, .{ .netns = .{ .netns_fd = run.netns, .userns_fd = run.userns, .port = f.port } }, f.owner, run);
     o.auth = auth;
     f.r = try relay.Relay.start(m.gpa, fd, o);
+}
+
+/// A token forward sends its token in cleartext: a bind other than
+/// loopback needs `[instance.ports] insecure_bind = true`.
+pub fn tokenBindRefusal(bind: [4]u8, insecure_ok: bool) ?[]const u8 {
+    if (bind[0] == 127 or insecure_ok) return null;
+    return "instance.ports.bind is not a loopback address: a token port forward would send its token in cleartext over the network. Use 127.0.0.1 (and an SSH tunnel), --private, or set [instance.ports] insecure_bind = true to accept that";
 }
 
 pub const PortRow = be.PortRow;
@@ -559,7 +669,7 @@ pub fn portOp(m: *Modules, a: std.mem.Allocator, caller: be.Caller, admin: bool,
             };
             if (per >= m.cfg.net.ports.max) return be.fail(R, protocol.code.limit_reached, std.fmt.allocPrint(a, "instance '{s}' has {d} port forwards ([instance.ports] max)", .{ req.instance, per }) catch "too many port forwards");
             if (m.net.fwds.items.len >= m.cfg.net.ops.max_forwards) return be.fail(R, protocol.code.limit_reached, "port forwards at [network] max_forwards");
-            const run = m.net.runs.get(req.instance) orelse return be.fail(R, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' has no running program in its own net namespace; start or resume it first (agent instances have none between turns)", .{req.instance}) catch "not running");
+            const run = m.net.runs.get(req.instance) orelse return be.fail(R, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' has no running program in its own net namespace; start or resume it first (an agent instance has one while its namespace anchor runs, e.g. during a turn or an open session)", .{req.instance}) catch "not running");
             var bind: [4]u8 = .{ 127, 0, 0, 1 };
             if (req.auth == .token) {
                 const ip = std.Io.net.IpAddress.parse(m.cfg.net.ports.bind, 0) catch return be.fail(R, protocol.code.internal, "instance.ports.bind is not an IP address");
@@ -567,6 +677,7 @@ pub fn portOp(m: *Modules, a: std.mem.Allocator, caller: be.Caller, admin: bool,
                     .ip4 => |x| bind = x.bytes,
                     .ip6 => return be.fail(R, protocol.code.unsupported, "instance.ports.bind: IPv6 is not supported yet; use an IPv4 address"),
                 }
+                if (tokenBindRefusal(bind, m.cfg.net.ports.insecure_bind)) |why| return be.fail(R, protocol.code.permission_denied, why);
             }
             var f: PortFwd = .{
                 .instance = m.gpa.dupe(u8, req.instance) catch return be.fail(R, protocol.code.internal, "out of memory"),
@@ -606,7 +717,7 @@ test "policy: legacy mapping, named networks, unknown falls back to deny" {
     try testing.expectEqual(Mode.deny, defaultPolicy(&cfg).mode);
     cfg.security.network = .allow;
     try testing.expectEqual(Outbound.public, defaultPolicy(&cfg).outbound);
-    try testing.expectEqual(@as(usize, 0), defaultPolicy(&cfg).ports.len);
+    try testing.expect(defaultPolicy(&cfg).ports == null);
     cfg.security.egress_allow = &.{"github.com"};
     try testing.expectEqual(Outbound.allowlist, defaultPolicy(&cfg).outbound);
     cfg.security.network = .host;
@@ -615,8 +726,19 @@ test "policy: legacy mapping, named networks, unknown falls back to deny" {
     cfg.net.networks = &nets;
     const p = policyNamed(&cfg, "db").?;
     try testing.expectEqual(Outbound.none, p.outbound);
-    try testing.expectEqual(@as(u16, 443), p.ports[0]);
+    try testing.expectEqual(@as(u16, 443), p.ports.?[0]);
     try testing.expect(policyNamed(&cfg, "nope") == null);
+    // "default" is the default policy with no table (legacy here: any port).
+    const dp = policyNamed(&cfg, "default").?;
+    try testing.expectEqual(Mode.host, dp.mode);
+    try testing.expect(dp.ports == null);
+    // `ports = []` stays an empty list: no CONNECT port at all.
+    const none_nets = [_]NetDef{.{ .name = "closed", .ports = &.{}, .set = true }};
+    cfg.net.networks = &none_nets;
+    const cp = policyNamed(&cfg, "closed").?;
+    try testing.expect(cp.ports != null and cp.ports.?.len == 0);
+    try testing.expect(!egress.policy.portAllowed(cp.ports, 443));
+    cfg.net.networks = &nets;
     cfg.net.default = .{ .mode = .isolated, .outbound = .public, .set = true };
     try testing.expectEqual(Mode.isolated, defaultPolicy(&cfg).mode);
 }
@@ -640,4 +762,62 @@ test "addresses: project peers on 127.77/16, forwards on 127.78/16 (full) or 127
     run_b.owner = 1000;
     run_b.net = @constCast("other");
     try testing.expect(!sameProject(&run_a, &run_b, null, "proj"));
+}
+
+test "ownerMay / tokenBindRefusal" {
+    try testing.expect(ownerMay(.{}, 1234));
+    try testing.expect(ownerMay(.{ .owners = &.{ 1000, 1001 } }, 1001));
+    try testing.expect(!ownerMay(.{ .owners = &.{1000} }, 1001));
+    try testing.expect(tokenBindRefusal(.{ 127, 0, 0, 1 }, false) == null);
+    try testing.expect(tokenBindRefusal(.{ 0, 0, 0, 0 }, false) != null);
+    try testing.expect(tokenBindRefusal(.{ 10, 0, 0, 5 }, false) != null);
+    try testing.expect(tokenBindRefusal(.{ 0, 0, 0, 0 }, true) == null);
+}
+
+test "unixBindRefusal: a socket below a bind source refuses, the instance's own dirs are skipped" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const tools = try std.fs.path.join(a, &.{ root, "tools", "deep" });
+    const own = try std.fs.path.join(a, &.{ root, "inst" });
+    for ([_][]const u8{ try std.fs.path.join(a, &.{ root, "tools" }), tools, own, try std.fs.path.join(a, &.{ own, "agent" }) }) |d| {
+        const z = try a.dupeZ(u8, d);
+        if (linux.errno(linux.mkdir(z, 0o755)) != .SUCCESS) return error.Mkdir;
+    }
+    const open = struct {
+        fn dir(p: []const u8) !i32 {
+            var zb: [512]u8 = undefined;
+            const z = try std.fmt.bufPrintZ(&zb, "{s}", .{p});
+            const rc = linux.open(z, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+            if (linux.errno(rc) != .SUCCESS) return error.Open;
+            return @intCast(rc);
+        }
+    };
+    const tfd = try open.dir(try std.fs.path.join(a, &.{ root, "tools" }));
+    defer fsx.closeFd(tfd);
+    const hfd = try open.dir(try std.fs.path.join(a, &.{ own, "agent" }));
+    defer fsx.closeFd(hfd);
+    const binds = [_]isolation.Bind{
+        .{ .src = try std.fs.path.join(a, &.{ root, "tools" }), .src_fd = tfd, .dst = "opt/tools" },
+        .{ .src = try std.fs.path.join(a, &.{ own, "agent" }), .src_fd = hfd, .dst = "home/agent", .writable = true },
+    };
+    try testing.expect(unixBindRefusal(a, &binds, own) == null);
+    // A unix socket appears deep in the tools dir (and in the home: skipped).
+    for ([_][]const u8{ try std.fs.path.join(a, &.{ tools, "s.sock" }), try std.fs.path.join(a, &.{ own, "agent", "h.sock" }) }) |sp| {
+        const fd: i32 = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+        defer fsx.closeFd(fd);
+        var sa: linux.sockaddr.un = .{ .path = undefined };
+        @memset(&sa.path, 0);
+        if (sp.len >= sa.path.len) return error.SkipZigTest;
+        @memcpy(sa.path[0..sp.len], sp);
+        if (linux.errno(linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.SkipZigTest;
+    }
+    const why = unixBindRefusal(a, &binds, own) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, why, "tools") != null);
+    try testing.expect(std.mem.indexOf(u8, why, "contains a socket") != null);
+    // The home alone (own dir) is never walked.
+    try testing.expect(unixBindRefusal(a, binds[1..], own) == null);
 }

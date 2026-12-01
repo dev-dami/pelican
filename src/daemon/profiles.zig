@@ -349,8 +349,6 @@ test "parse: profiles, defaults inherit [instance], unknown key refused" {
         \\network = "default"
         \\[profiles.big]
         \\memory_max = "2GiB"
-        \\[networks.default]
-        \\outbound = "public"
         \\
     );
     try t.expectEqual(@as(usize, 2), c.profiles.len);

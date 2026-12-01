@@ -103,6 +103,8 @@ pub const commands = [_]Command{
     \\
     \\  --auth token   (default) prints a 256-bit token; every connection must
     \\                 send it as its first line, else it is closed
+    \\                 (cleartext: a non-loopback bind needs [instance.ports]
+    \\                 insecure_bind = true)
     \\  --private      loopback only, and only connections made by the
     \\                 instance owner's uid are relayed (checked per connection)
     \\

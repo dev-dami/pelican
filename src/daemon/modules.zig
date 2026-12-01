@@ -1137,6 +1137,13 @@ pub const Modules = struct {
     /// refused too (killed; resume starts it fresh), never adopted without
     /// its proxy. Refusals return an error: the caller kills the group.
     fn adoptNetwork(self: *Modules, id: []const u8, g: cgroup.Group) !?*egress.Proxy {
+        return self.adoptNetworkNs(id, g, null);
+    }
+
+    /// adoptNetwork; `ns_out` (if given) receives a dup of the verified
+    /// net namespace fd (-1 = none), for dx-net to restore its relays.
+    fn adoptNetworkNs(self: *Modules, id: []const u8, g: cgroup.Group, ns_out: ?*i32) !?*egress.Proxy {
+        if (ns_out) |o| o.* = -1;
         const rung = self.rung orelse return null;
         if (rung == .limits_only) return null;
         const host = egress.proxy.NsId.ofPath("/proc/self/ns/net") orelse return error.NetnsUnverifiable;
@@ -1179,6 +1186,14 @@ pub const Modules = struct {
                 close_fd = false;
             }
         }
+        if (ns_out) |o| if (kept >= 0) {
+            const d = linux.fcntl(kept, linux.F.DUPFD_CLOEXEC, 3);
+            if (linux.errno(d) == .SUCCESS) o.* = @intCast(d);
+        };
+        errdefer if (ns_out) |o| if (o.* >= 0) {
+            fsx.closeFd(o.*);
+            o.* = -1;
+        };
         if (!self.wantEgressFor(id, rung)) return null;
         if (kept < 0) {
             self.say("restart: {s}: no live process in its own net namespace to restore the egress proxy in; refusing to re-adopt it", .{id});
@@ -1255,6 +1270,7 @@ pub const Modules = struct {
     fn dropAdopted(self: *Modules, name: []const u8) bool {
         _ = self.adopt_h.remove(name);
         const kv = self.adopted.fetchRemove(name) orelse return false;
+        net_mod.onStop(self, name);
         if (kv.value) |px| px.stop();
         return true;
     }
@@ -1502,12 +1518,20 @@ pub const Modules = struct {
         const meta = try self.st.get(id);
         if (!(cgroup.isPopulated(g) catch false)) return error.Empty;
         if (linux.geteuid() == 0) try self.verifyAdoptable(id, g);
-        const px = try self.adoptNetwork(id, g);
+        var ns_fd: i32 = -1;
+        defer if (ns_fd >= 0) fsx.closeFd(ns_fd);
+        const px = try self.adoptNetworkNs(id, g, &ns_fd);
         errdefer if (px) |e| e.stop();
         try self.trackGroup(id, g);
         const ia = try self.instAlloc(id);
         const key = try ia.dupe(u8, id);
         try self.adopted.put(self.gpa, key, px);
+        // dx-net: forwards, project links and port forwards come back in
+        // the verified namespace (never through a pid again).
+        if (ns_fd >= 0) {
+            net_mod.onStartFd(self, id, ns_fd);
+            ns_fd = -1; // taken over
+        }
         // What it was launched with, from its record (else this daemon's
         // start values: a launch by an older build).
         const fb = reload_mod.launchHashes(&self.cfg);
@@ -2699,6 +2723,12 @@ pub const Modules = struct {
                 @memcpy(all[l.binds.len..][0..x.binds.len], x.binds);
                 if (hb) |h| all[all.len - 1] = h.bind;
                 spec.rootfs.binds = all;
+                // dx-net: with AF_UNIX allowed, no bind source but the
+                // instance's own dirs may hold a socket (bounded scan).
+                if (spec.allow_unix) if (net_mod.unixBindRefusal(a, all, dir)) |why| {
+                    self.setLaunchDiag("instance {s}: {s}", .{ name, why });
+                    return error.UnixSocketInBind;
+                };
                 // Root: the instance root is the sandbox user on the host
                 // (uid_map 0 -> sandbox), never host uid 0; it owns what
                 // it writes. No sandbox user: refused, not run as root.
@@ -2986,7 +3016,7 @@ pub const Modules = struct {
             self.gpa.destroy(pa);
         }
         try self.refreshLaunchRecord(a, name, self.specs.get(name) orelse .{});
-        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = self.wantEgress(rung), .deny = self.cfg.security.network == .deny and rung == .light and !extra.private_net, .a = a, .ls = ls };
+        var pg: PreGoCtx = .{ .m = self, .name = name, .pid_record = g == null, .egress = self.wantEgressFor(name, rung), .deny = net_mod.isDeny(self, name) and rung == .light and !extra.private_net, .a = a, .ls = ls };
         if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = PreGoCtx.run };
         defer isolation.test_hooks.pre_go = null;
         const child = self.launchWith(pa.allocator(), name, meta.image[0..meta.image_len], if (g != null) leaf_fd else null, ls, .devnull, extra) catch |e| {
@@ -3009,6 +3039,9 @@ pub const Modules = struct {
         errdefer if (px) |e| e.stop();
         try self.procs.put(self.gpa, try ia.dupe(u8, name), .{ .child = child, .arena = pa, .pidns_ino = if (hasPidNs(child)) pidNsIno(child.pid) else 0, .egress = px, .launch_h = self.recordLaunch(name), .anchor = true, .net_id = launchNetId(child) });
         self.anchor_idle_since.put(self.gpa, try ia.dupe(u8, name), 0) catch {};
+        // dx-net: turns join the anchor's net namespace, so its forwards,
+        // project links and port forwards live as long as the anchor.
+        net_mod.onStart(self, name, child.pid);
         self.say("instance {s}: namespace anchor started (pid {d})", .{ name, child.pid });
     }
 
@@ -3367,7 +3400,7 @@ pub const Modules = struct {
             }
         }
         // dx-net: the spawn's network (or the profile's) must exist and fit this rung.
-        const net_name: []const u8 = switch (net_mod.checkSpawn(self, a, spec.network, res.network)) {
+        const net_name: []const u8 = switch (net_mod.checkSpawn(self, a, spec.network, res.network, if (spec.caller) |c| c.uid else linux.geteuid())) {
             .ok => |n| n,
             .refuse => |why| return be.fail(R, protocol.code.bad_params, why),
         };

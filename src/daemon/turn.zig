@@ -1336,7 +1336,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         extra.ro_paths = a.dupe([]const u8, &.{pkg orelse real_bin}) catch return be.fail(H, protocol.code.internal, "out of memory");
         extra.rw_paths = a.dupe([]const u8, &.{host_home}) catch return be.fail(H, protocol.code.internal, "out of memory");
     }
-    if (holder != null and m.wantEgress(rung)) env.appendSlice(a, &egress.proxy_env) catch {};
+    if (holder != null and m.wantEgressFor(name, rung)) env.appendSlice(a, &egress.proxy_env) catch {};
     const ls: modules.LaunchSpec = .{ .argv = plan.argv, .env = env.items, .cwd = "/workspace" };
     const oom_base = m.oomBase(name);
     // Full + network allow: the egress proxy listens in the turn's net

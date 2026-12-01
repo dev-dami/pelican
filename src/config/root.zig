@@ -922,7 +922,7 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
                     return error.InvalidConfig;
                 },
                 error.Unknown => {
-                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown network key (network tables know: {s}; [instance.ports]: bind, max, enabled; [network]: max_forwards, max_project_links, max_relay_connections)", .{ e.path, net.known_keys }), .warnings = warnings.items };
+                    diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown network key (network tables know: {s}; [instance.ports]: bind, max, enabled, insecure_bind; [network]: max_forwards, max_project_links, max_relay_connections, max_relay_connections_per_owner, max_relay_handshakes, relay_handshake_timeout_ms, relay_idle_timeout_s, relay_dials_per_second)", .{ e.path, net.known_keys }), .warnings = warnings.items };
                     return error.InvalidConfig;
                 },
             };
@@ -1907,19 +1907,29 @@ pub const default_template =
     \\# mode = "isolated"          # isolated | deny (host: only [instance.network])
     \\# outbound = "allowlist"     # public | allowlist | none (the CONNECT proxy)
     \\# allow = ["github.com", "*.npmjs.org"]
-    \\# ports = [443, 80]          # CONNECT destination ports (default [443])
+    \\# ports = [443, 80]          # CONNECT destination ports (default [443]; [] = none)
     \\# forward = ["db.internal:5432"]   # TCP endpoints relayed into the instance
-    \\# unix_sockets = false       # AF_UNIX inside (full rung only; else refused)
+    \\# unix_sockets = false       # AF_UNIX inside (full rung only; else refused). Never
+    \\#                            # bind host socket dirs (/run, /var/run, /tmp): a launch
+    \\#                            # with sockets in a bind source is refused
     \\# project = false            # same-owner members reach each other by name
     \\# expose = [8000]            # ports members offer their project peers
+    \\# owners = [1000]            # uids allowed to pick it at spawn (default: anyone
+    \\#                            # allowed to spawn). "default" names the default policy
     \\# [instance.ports]           # `pelican port <instance> <port>`
     \\# bind = "127.0.0.1"         # where token-authenticated listeners bind
     \\# max = 8                    # forwards per instance
     \\# enabled = true
+    \\# insecure_bind = false      # true: allow a non-loopback bind (cleartext token)
     \\# [network]                  # caps over all instances
     \\# max_forwards = 256
     \\# max_project_links = 1024
     \\# max_relay_connections = 512
+    \\# max_relay_connections_per_owner = 128
+    \\# max_relay_handshakes = 64  # unauthenticated port-forward clients, apart
+    \\# relay_handshake_timeout_ms = 3000
+    \\# relay_idle_timeout_s = 300
+    \\# relay_dials_per_second = 20   # per instance namespace
     \\
 ;
 
