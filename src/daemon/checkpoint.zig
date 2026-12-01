@@ -410,7 +410,7 @@ fn restore(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) 
         nm.session = null;
         nm.fork_session = false;
         turn_mod.writeMeta(m, a, name, nm) catch |e| return be.fromError(J, a, "agent", "write agent.json", e);
-    }
+    };
     m.stor.markDirty(name);
     var state: []const u8 = "evicted";
     if (was_running) switch (m.backend().lifecycle(a, name, .@"resume")) {
