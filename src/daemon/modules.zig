@@ -38,6 +38,7 @@ const profiles = @import("profiles.zig");
 const net_mod = @import("net.zig");
 const lifecycle_mod = @import("lifecycle.zig");
 const gc_mod = @import("gc.zig");
+const offload_mod = @import("offload.zig");
 const sched_mod = @import("sched.zig");
 
 pub const Paths = struct {
@@ -241,6 +242,10 @@ pub const Modules = struct {
     stor: storage.Storage = undefined,
     /// Park ladder state (park.zig): which instances park holds frozen.
     park: park_mod.Park = .{},
+    /// p6-store: the StorageBackend (offload.zig), opened on first use.
+    plug: ?store.backend.Backend = null,
+    /// p6-store: the next offload pass (offload.tick).
+    plug_next_ms: i64 = 0,
     /// Storage write watch: where the next pass starts (storage.watchPass).
     watch_cursor: usize = 0,
     dispatcher: ?actions.Dispatcher = null,
@@ -661,6 +666,7 @@ pub const Modules = struct {
         self.held_events.deinit(self.gpa);
         self.out_arena.deinit();
         self.degraded.deinit(self.gpa);
+        if (self.plug) |*b| b.deinit();
         fsx.closeFd(self.data_fd);
         fsx.closeFd(self.run_fd);
         self.cfg_arena.deinit();
@@ -4071,6 +4077,8 @@ pub const Modules = struct {
         if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
         if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
         if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
+        // p6-store: an offloaded workspace comes back first (admission inside).
+        if (offload_mod.restore(self, a, name)) |r| return be.fail(S, r.code, r.msg);
         if (self.storageRefusal(a, name, "resume")) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         if (self.hostStorageRefusal(a, "resume", false)) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         self.stor.reserve(name);
@@ -4134,6 +4142,7 @@ pub const Modules = struct {
                 // Stopped only once the cgroup is verifiably gone.
                 if (!self.dropGroup(name))
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: the instance cgroup could not be emptied and removed; processes may remain. The instance is kept; retry destroy", .{name}) catch "destroy: cgroup not removed; retry");
+                offload_mod.forget(self, a, name);
                 self.st.destroy(name, .{ .processes_stopped = true }) catch |e| return be.fromError(S, a, "store", "destroy", e);
                 self.forget(name);
                 net_mod.forget(self, name);
@@ -5485,6 +5494,8 @@ pub const Modules = struct {
         lifecycle_mod.tick(self, a);
         // c4-gc: periodic disk GC of agent session transcripts.
         gc_mod.tick(self, a);
+        // p6-store: [storage] offload_after.
+        offload_mod.tick(self, a);
         const now = loop_mod.wallMs();
         if (now >= self.drift_next_ms) {
             self.drift_next_ms = now + 2000;

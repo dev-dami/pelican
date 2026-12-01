@@ -1,0 +1,872 @@
+//! archive: `.tar.zst` of a directory tree, for the StorageBackend (card
+//! p6-store): checkpoint export/import and workspace offload.
+//!
+//! Writing: a POSIX tar (ustar headers, a PAX record for long paths, big
+//! sizes or ids, and `SCHILY.xattr.*` for the attributes a snapshot copy
+//! keeps: snapshot.xattrAllowed) wrapped in one zstd frame of raw blocks
+//! (zstd's stored mode: std has a decoder only, so the frame is valid zstd
+//! that `zstd -d` and `tar --zstd` read, just not compressed). Entries are
+//! opened the way snapshot.zig opens them (O_PATH first, every decision on
+//! that fd's own metadata); regular files, dirs, symlinks, overlay
+//! whiteouts (char 0:0) and fifos are kept, anything else is skipped.
+//!
+//! Reading: any zstd frames (std.compress.zstd, so archives compressed by
+//! real zstd import too) holding a tar. Every path is checked (relative,
+//! no `..`, no empty or `.` component, at most 4 KiB) and every parent is
+//! opened with O_NOFOLLOW from the target dir, so an entry can never land
+//! outside it or through a symlink the archive made. Entries and bytes are
+//! capped by the caller. Hard links become links within the target only.
+const std = @import("std");
+const linux = std.os.linux;
+const snap = @import("snapshot.zig");
+
+pub const Error = error{ OutOfMemory, TooManyEntries, TooDeep, OverBudget, NoSpaceLeft, AccessDenied, NotFound, IoFailed, Corrupt, BadPath };
+
+fn ok(r: usize) bool {
+    return linux.errno(r) == .SUCCESS;
+}
+
+fn errOf(r: usize) Error {
+    return snap.errOf(r);
+}
+
+fn writeAll(fd: i32, data: []const u8) Error!void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const r = linux.write(fd, data[off..].ptr, data.len - off);
+        if (linux.errno(r) == .INTR) continue;
+        if (!ok(r)) return errOf(r);
+        off += r;
+    }
+}
+
+// ---- zstd frame of raw blocks --------------------------------------------------------
+
+pub const zstd_magic = [4]u8{ 0x28, 0xB5, 0x2F, 0xFD };
+const block_max = 128 * 1024;
+
+/// Streams bytes into `fd` as one zstd frame of raw (stored) blocks.
+pub const ZstWriter = struct {
+    fd: i32,
+    buf: []u8,
+    len: usize = 0,
+    /// Bytes written to `fd` (the archive's size).
+    out: u64 = 0,
+    /// Uncompressed bytes fed in.
+    in: u64 = 0,
+
+    pub fn init(fd: i32, buf: []u8) Error!ZstWriter {
+        std.debug.assert(buf.len >= block_max);
+        var w: ZstWriter = .{ .fd = fd, .buf = buf[0..block_max] };
+        // Frame header: descriptor 0 (no single segment, no content size,
+        // no checksum, no dictionary), window 1 MiB (exponent 10).
+        const hdr = zstd_magic ++ [2]u8{ 0x00, 10 << 3 };
+        try writeAll(fd, &hdr);
+        w.out = hdr.len;
+        return w;
+    }
+
+    fn block(w: *ZstWriter, last: bool) Error!void {
+        const h: u32 = (@as(u32, @intCast(w.len)) << 3) | @intFromBool(last);
+        const hb = [3]u8{ @truncate(h), @truncate(h >> 8), @truncate(h >> 16) };
+        try writeAll(w.fd, &hb);
+        try writeAll(w.fd, w.buf[0..w.len]);
+        w.out += 3 + w.len;
+        w.len = 0;
+    }
+
+    pub fn write(w: *ZstWriter, data: []const u8) Error!void {
+        var d = data;
+        w.in += d.len;
+        while (d.len > 0) {
+            if (w.len == w.buf.len) try w.block(false);
+            const n = @min(d.len, w.buf.len - w.len);
+            @memcpy(w.buf[w.len..][0..n], d[0..n]);
+            w.len += n;
+            d = d[n..];
+        }
+    }
+
+    pub fn zeros(w: *ZstWriter, n: usize) Error!void {
+        const z = [_]u8{0} ** 1024;
+        var left = n;
+        while (left > 0) {
+            const k = @min(left, z.len);
+            try w.write(z[0..k]);
+            left -= k;
+        }
+    }
+
+    /// The last block (possibly empty). The frame is complete after it.
+    pub fn finish(w: *ZstWriter) Error!void {
+        try w.block(true);
+    }
+};
+
+// ---- tar writer ------------------------------------------------------------------------
+
+pub const PackOptions = struct {
+    /// Top-level names to include (absent ones are skipped); null = all.
+    only: ?[]const []const u8 = null,
+    /// Paths relative to the root that are left out (snapshot.credential_files under agent/).
+    exclude: []const []const u8 = &.{},
+    max_entries: u64 = 1 << 20,
+    max_depth: u32 = 128,
+};
+
+pub const PackStats = struct {
+    entries: u64 = 0,
+    files: u64 = 0,
+    /// File data bytes archived.
+    data: u64 = 0,
+    skipped: u64 = 0,
+    /// Archive bytes written.
+    archive: u64 = 0,
+};
+
+const Packer = struct {
+    gpa: std.mem.Allocator,
+    z: *ZstWriter,
+    o: PackOptions,
+    st: *PackStats,
+    data: []u8,
+
+    fn octal(field: []u8, v: u64) bool {
+        // field.len-1 digits + NUL.
+        const digits = field.len - 1;
+        if (digits < 22 and v >= (@as(u64, 1) << @intCast(3 * digits))) return false;
+        var x = v;
+        var i: usize = digits;
+        while (i > 0) {
+            i -= 1;
+            field[i] = '0' + @as(u8, @intCast(x & 7));
+            x >>= 3;
+        }
+        field[digits] = 0;
+        return true;
+    }
+
+    fn paxRecord(list: *std.ArrayList(u8), a: std.mem.Allocator, key: []const u8, val: []const u8) !void {
+        // "<len> <key>=<val>\n" where len counts itself.
+        const body = key.len + val.len + 3; // ' ', '=', '\n'
+        var len = body + 1;
+        while (true) {
+            var b: [24]u8 = undefined;
+            const s = std.fmt.bufPrint(&b, "{d}", .{len}) catch unreachable;
+            if (s.len + body == len) break;
+            len = s.len + body;
+        }
+        try list.print(a, "{d} {s}={s}\n", .{ len, key, val });
+    }
+
+    fn header(p: *Packer, path: []const u8, typeflag: u8, stx: linux.Statx, size: u64, link: []const u8, xattrs: []const u8) Error!void {
+        var pax: std.ArrayList(u8) = .empty;
+        defer pax.deinit(p.gpa);
+        var h = [_]u8{0} ** 512;
+        const name_ok = path.len < 100;
+        if (name_ok) @memcpy(h[0..path.len], path) else {
+            paxRecord(&pax, p.gpa, "path", path) catch return error.OutOfMemory;
+            const cut = @min(path.len, 99);
+            @memcpy(h[0..cut], path[0..cut]);
+        }
+        _ = octal(h[100..108], stx.mode & 0o7777);
+        if (!octal(h[108..116], stx.uid)) {
+            var b: [16]u8 = undefined;
+            paxRecord(&pax, p.gpa, "uid", std.fmt.bufPrint(&b, "{d}", .{stx.uid}) catch unreachable) catch return error.OutOfMemory;
+            _ = octal(h[108..116], 0);
+        }
+        if (!octal(h[116..124], stx.gid)) {
+            var b: [16]u8 = undefined;
+            paxRecord(&pax, p.gpa, "gid", std.fmt.bufPrint(&b, "{d}", .{stx.gid}) catch unreachable) catch return error.OutOfMemory;
+            _ = octal(h[116..124], 0);
+        }
+        if (!octal(h[124..136], size)) {
+            var b: [24]u8 = undefined;
+            paxRecord(&pax, p.gpa, "size", std.fmt.bufPrint(&b, "{d}", .{size}) catch unreachable) catch return error.OutOfMemory;
+            _ = octal(h[124..136], 0);
+        }
+        _ = octal(h[136..148], @intCast(@max(stx.mtime.sec, 0)));
+        h[156] = typeflag;
+        if (link.len < 100) @memcpy(h[157..][0..link.len], link) else paxRecord(&pax, p.gpa, "linkpath", link) catch return error.OutOfMemory;
+        @memcpy(h[257..263], "ustar\x00");
+        @memcpy(h[263..265], "00");
+        _ = octal(h[329..337], 0);
+        _ = octal(h[337..345], 0);
+        // xattrs: NUL-separated "name\x00value-len(u32 le)value" blobs from listXattrs.
+        var xs = xattrs;
+        while (xs.len > 0) {
+            const nz = std.mem.indexOfScalar(u8, xs, 0) orelse break;
+            const name = xs[0..nz];
+            if (xs.len < nz + 5) break;
+            const vl = std.mem.readInt(u32, xs[nz + 1 ..][0..4], .little);
+            if (xs.len < nz + 5 + vl) break;
+            const val = xs[nz + 5 ..][0..vl];
+            var kb: [300]u8 = undefined;
+            const k = std.fmt.bufPrint(&kb, "SCHILY.xattr.{s}", .{name}) catch break;
+            paxRecord(&pax, p.gpa, k, val) catch return error.OutOfMemory;
+            xs = xs[nz + 5 + vl ..];
+        }
+        if (pax.items.len > 0) {
+            var ph = [_]u8{0} ** 512;
+            const pn = "PaxHeader";
+            @memcpy(ph[0..pn.len], pn);
+            _ = octal(ph[100..108], 0o644);
+            _ = octal(ph[108..116], 0);
+            _ = octal(ph[116..124], 0);
+            _ = octal(ph[124..136], pax.items.len);
+            _ = octal(ph[136..148], 0);
+            ph[156] = 'x';
+            @memcpy(ph[257..263], "ustar\x00");
+            @memcpy(ph[263..265], "00");
+            checksum(&ph);
+            try p.z.write(&ph);
+            try p.z.write(pax.items);
+            try p.z.zeros(pad(pax.items.len));
+        }
+        checksum(&h);
+        try p.z.write(&h);
+    }
+
+    fn listXattrs(p: *Packer, fd: i32, out: *std.ArrayList(u8)) void {
+        var names: [4096]u8 = undefined;
+        const r = linux.flistxattr(fd, &names, names.len);
+        if (!ok(r) or r == 0) return;
+        var val: [4096]u8 = undefined;
+        var it = std.mem.splitScalar(u8, names[0..r], 0);
+        while (it.next()) |n| {
+            if (n.len == 0 or n.len >= 255 or !snap.xattrAllowed(n)) continue;
+            var nb: [256]u8 = undefined;
+            @memcpy(nb[0..n.len], n);
+            nb[n.len] = 0;
+            const g = linux.fgetxattr(fd, @ptrCast(&nb), &val, val.len);
+            if (!ok(g)) continue;
+            out.appendSlice(p.gpa, n) catch return;
+            out.append(p.gpa, 0) catch return;
+            var lb: [4]u8 = undefined;
+            std.mem.writeInt(u32, &lb, @intCast(g), .little);
+            out.appendSlice(p.gpa, &lb) catch return;
+            out.appendSlice(p.gpa, val[0..g]) catch return;
+        }
+    }
+
+    fn excluded(p: *Packer, rel: []const u8) bool {
+        for (p.o.exclude) |x| if (std.mem.eql(u8, x, rel)) return true;
+        return false;
+    }
+
+    fn walk(p: *Packer, dir: i32, rel: []const u8, depth: u32, top: bool) Error!void {
+        if (depth >= p.o.max_depth) return error.TooDeep;
+        const buf = try p.gpa.alloc(u8, 8192);
+        defer p.gpa.free(buf);
+        _ = linux.lseek(dir, 0, 0);
+        var it: snap.DirIter = .{ .fd = dir, .buf = buf };
+        // Names are sorted per directory: the same tree gives the same archive.
+        var names: std.ArrayList([:0]u8) = .empty;
+        defer {
+            for (names.items) |n| p.gpa.free(n);
+            names.deinit(p.gpa);
+        }
+        while (try it.next()) |name| {
+            if (top) if (p.o.only) |only| {
+                const keep = for (only) |o| {
+                    if (std.mem.eql(u8, o, name)) break true;
+                } else false;
+                if (!keep) continue;
+            };
+            try names.append(p.gpa, try p.gpa.dupeZ(u8, name));
+        }
+        std.mem.sort([:0]u8, names.items, {}, struct {
+            fn lt(_: void, x: [:0]u8, y: [:0]u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lt);
+        for (names.items) |name| {
+            const child = if (rel.len == 0) try p.gpa.dupe(u8, name) else try std.fmt.allocPrint(p.gpa, "{s}/{s}", .{ rel, name });
+            defer p.gpa.free(child);
+            if (p.excluded(child)) continue;
+            try p.entry(dir, name, child, depth);
+        }
+    }
+
+    fn entry(p: *Packer, dir: i32, name: [:0]const u8, rel: []const u8, depth: u32) Error!void {
+        const pe = try snap.openPath(dir, name.ptr);
+        defer snap.closeFd(pe.fd);
+        const stx = pe.stx;
+        p.st.entries += 1;
+        if (p.st.entries > p.o.max_entries) return error.TooManyEntries;
+        var xa: std.ArrayList(u8) = .empty;
+        defer xa.deinit(p.gpa);
+        switch (stx.mode & linux.S.IFMT) {
+            linux.S.IFDIR => {
+                const sd = try snap.reopenDir(pe.fd, stx);
+                defer snap.closeFd(sd);
+                p.listXattrs(sd, &xa);
+                const dn = try std.fmt.allocPrint(p.gpa, "{s}/", .{rel});
+                defer p.gpa.free(dn);
+                try p.header(dn, '5', stx, 0, "", xa.items);
+                try p.walk(sd, rel, depth + 1, false);
+            },
+            linux.S.IFREG => {
+                const sf = try snap.reopen(pe.fd, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true }, stx);
+                defer snap.closeFd(sf);
+                p.listXattrs(sf, &xa);
+                try p.header(rel, '0', stx, stx.size, "", xa.items);
+                var left: u64 = stx.size;
+                var off: u64 = 0;
+                while (left > 0) {
+                    const want: usize = @intCast(@min(left, p.data.len));
+                    const r = linux.pread(sf, p.data.ptr, want, @intCast(off));
+                    if (linux.errno(r) == .INTR) continue;
+                    if (!ok(r)) return errOf(r);
+                    // Shrunk while archiving: the header's size is kept, zero-filled.
+                    if (r == 0) {
+                        try p.z.zeros(@intCast(left));
+                        off += left;
+                        break;
+                    }
+                    try p.z.write(p.data[0..r]);
+                    left -= r;
+                    off += r;
+                }
+                try p.z.zeros(pad(stx.size));
+                p.st.files += 1;
+                p.st.data +|= stx.size;
+            },
+            linux.S.IFLNK => {
+                var tb: [4097]u8 = undefined;
+                const n = linux.readlinkat(pe.fd, "", &tb, tb.len - 1);
+                if (!ok(n)) return errOf(n);
+                if (n >= tb.len - 1) return error.IoFailed;
+                try p.header(rel, '2', stx, 0, tb[0..n], "");
+            },
+            linux.S.IFCHR => {
+                if (stx.rdev_major != 0 or stx.rdev_minor != 0) {
+                    p.st.skipped += 1;
+                    return;
+                }
+                try p.header(rel, '3', stx, 0, "", "");
+            },
+            linux.S.IFIFO => try p.header(rel, '6', stx, 0, "", ""),
+            else => p.st.skipped += 1,
+        }
+    }
+};
+
+fn pad(n: u64) usize {
+    return @intCast((512 - n % 512) % 512);
+}
+
+fn checksum(h: *[512]u8) void {
+    @memset(h[148..156], ' ');
+    var sum: u32 = 0;
+    for (h) |b| sum += b;
+    var b: [8]u8 = undefined;
+    _ = std.fmt.bufPrint(&b, "{o:0>6}", .{sum}) catch unreachable;
+    @memcpy(h[148..154], b[0..6]);
+    h[154] = 0;
+    h[155] = ' ';
+}
+
+/// Archive the tree under `root` (an open dir) into `out` (a file opened
+/// for writing, at its start) as `.tar.zst`.
+pub fn pack(gpa: std.mem.Allocator, root: i32, out: i32, o: PackOptions) Error!PackStats {
+    const zbuf = try gpa.alloc(u8, block_max);
+    defer gpa.free(zbuf);
+    const data = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(data);
+    var z = try ZstWriter.init(out, zbuf);
+    var st: PackStats = .{};
+    var p: Packer = .{ .gpa = gpa, .z = &z, .o = o, .st = &st, .data = data };
+    try p.walk(root, "", 0, true);
+    try z.zeros(1024);
+    try z.finish();
+    st.archive = z.out;
+    return st;
+}
+
+// ---- reader --------------------------------------------------------------------------
+
+/// A blocking std.Io.Reader over a file descriptor.
+pub const FdReader = struct {
+    fd: i32,
+    reader: std.Io.Reader,
+
+    pub fn init(fd: i32, buf: []u8) FdReader {
+        return .{ .fd = fd, .reader = .{ .vtable = &.{ .stream = stream }, .buffer = buf, .seek = 0, .end = 0 } };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *FdReader = @alignCast(@fieldParentPtr("reader", r));
+        const dest = limit.slice(try w.writableSliceGreedy(1));
+        while (true) {
+            const rc = linux.read(self.fd, dest.ptr, dest.len);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    if (rc == 0) return error.EndOfStream;
+                    w.advance(rc);
+                    return rc;
+                },
+                .INTR => {},
+                else => return error.ReadFailed,
+            }
+        }
+    }
+};
+
+pub const UnpackOptions = struct {
+    /// Set owners from the archive (root); false: the caller owns everything.
+    chown: bool = false,
+    max_entries: u64 = 1 << 20,
+    /// Data bytes the extraction may write.
+    max_bytes: u64 = std.math.maxInt(u64),
+    /// Top-level names that may appear; null = any.
+    only: ?[]const []const u8 = null,
+};
+
+pub const UnpackStats = struct {
+    entries: u64 = 0,
+    files: u64 = 0,
+    data: u64 = 0,
+    skipped: u64 = 0,
+};
+
+/// A path from an archive, checked: relative, components not empty / "." /
+/// "..", no NUL, at most 4 KiB. A trailing "/" is dropped.
+pub fn cleanPath(p: []const u8) ?[]const u8 {
+    var s = p;
+    while (s.len > 0 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
+    if (s.len == 0 or s.len > 4096 or s[0] == '/') return null;
+    if (std.mem.indexOfScalar(u8, s, 0) != null) return null;
+    var it = std.mem.splitScalar(u8, s, '/');
+    while (it.next()) |c| {
+        if (c.len == 0 or c.len > 255 or std.mem.eql(u8, c, ".") or std.mem.eql(u8, c, "..")) return null;
+    }
+    return s;
+}
+
+const DirFix = struct { path: []const u8, mode: u32, mtime: i64 };
+
+const Unpacker = struct {
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    dst: i32,
+    o: UnpackOptions,
+    st: *UnpackStats,
+    dirs: std.ArrayList(DirFix) = .empty,
+
+    /// Open (creating as needed, 0700) the parent dirs of `path`; returns
+    /// the parent fd (the caller closes it unless it is `dst`) and the leaf.
+    fn parent(u: *Unpacker, path: []const u8) Error!struct { fd: i32, leaf: [:0]const u8 } {
+        var fd = u.dst;
+        var rest = path;
+        errdefer if (fd != u.dst) snap.closeFd(fd);
+        while (std.mem.indexOfScalar(u8, rest, '/')) |i| {
+            const comp = try u.arena.dupeZ(u8, rest[0..i]);
+            const nfd = snap.makeDir(fd, comp.ptr, 0o700) catch |e| return e;
+            if (fd != u.dst) snap.closeFd(fd);
+            fd = nfd;
+            rest = rest[i + 1 ..];
+        }
+        return .{ .fd = fd, .leaf = try u.arena.dupeZ(u8, rest) };
+    }
+
+    fn allowed(u: *Unpacker, path: []const u8) bool {
+        const only = u.o.only orelse return true;
+        const top = path[0 .. std.mem.indexOfScalar(u8, path, '/') orelse path.len];
+        for (only) |o| if (std.mem.eql(u8, o, top)) return true;
+        return false;
+    }
+
+    fn owner(u: *Unpacker, dir: i32, leaf: [*:0]const u8, uid: u32, gid: u32) Error!void {
+        if (!u.o.chown) return;
+        const r = linux.fchownat(dir, leaf, uid, gid, linux.AT.SYMLINK_NOFOLLOW);
+        if (!ok(r)) return errOf(r);
+    }
+
+    fn setXattrs(fd: i32, xattrs: []const [2][]const u8) void {
+        for (xattrs) |kv| {
+            if (!snap.xattrAllowed(kv[0]) or kv[0].len >= 255) continue;
+            var nb: [256]u8 = undefined;
+            @memcpy(nb[0..kv[0].len], kv[0]);
+            nb[kv[0].len] = 0;
+            _ = linux.fsetxattr(fd, @ptrCast(&nb), kv[1].ptr, kv[1].len, 0);
+        }
+    }
+};
+
+const Hdr = struct {
+    path: []const u8,
+    link: []const u8,
+    typeflag: u8,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    mtime: i64,
+};
+
+fn parseOctal(f: []const u8) ?u64 {
+    // GNU base-256 for big values.
+    if (f.len > 0 and f[0] & 0x80 != 0) {
+        var v: u64 = f[0] & 0x7f;
+        for (f[1..]) |b| {
+            if (v > (std.math.maxInt(u64) >> 8)) return null;
+            v = (v << 8) | b;
+        }
+        return v;
+    }
+    const tr = std.mem.trim(u8, f, " \x00");
+    if (tr.len == 0) return 0;
+    return std.fmt.parseInt(u64, tr, 8) catch null;
+}
+
+fn zero(b: []const u8) bool {
+    for (b) |x| if (x != 0) return false;
+    return true;
+}
+
+/// Extract a `.tar.zst` (`in`, a file at its start) into the dir `dst`.
+pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error!UnpackStats {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ibuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(ibuf);
+    const wbuf = try gpa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
+    defer gpa.free(wbuf);
+    var fr = FdReader.init(in, ibuf);
+    var magic: [4]u8 = undefined;
+    fr.reader.readSliceAll(&magic) catch return error.Corrupt;
+    if (!std.mem.eql(u8, &magic, &zstd_magic)) return error.Corrupt;
+    // Back to the start for the decoder.
+    _ = linux.lseek(in, 0, 0);
+    fr = FdReader.init(in, ibuf);
+    var dz = std.compress.zstd.Decompress.init(&fr.reader, wbuf, .{});
+    const r = &dz.reader;
+    var st: UnpackStats = .{};
+    var u: Unpacker = .{ .gpa = gpa, .arena = a, .dst = dst, .o = o, .st = &st };
+    const data = try gpa.alloc(u8, 128 * 1024);
+    defer gpa.free(data);
+
+    var pax_path: ?[]const u8 = null;
+    var pax_link: ?[]const u8 = null;
+    var pax_size: ?u64 = null;
+    var pax_uid: ?u32 = null;
+    var pax_gid: ?u32 = null;
+    var pax_x: std.ArrayList([2][]const u8) = .empty;
+    var zeros_seen: u32 = 0;
+    while (true) {
+        var hb: [512]u8 = undefined;
+        r.readSliceAll(&hb) catch |e| switch (e) {
+            error.EndOfStream => if (zeros_seen > 0) break else return error.Corrupt,
+            else => return error.Corrupt,
+        };
+        if (zero(&hb)) {
+            zeros_seen += 1;
+            if (zeros_seen == 2) break;
+            continue;
+        }
+        zeros_seen = 0;
+        // Checksum.
+        var sum: u32 = 0;
+        for (hb, 0..) |b, i| sum += if (i >= 148 and i < 156) ' ' else b;
+        const want = parseOctal(hb[148..156]) orelse return error.Corrupt;
+        if (want != sum) return error.Corrupt;
+        const typeflag = hb[156];
+        const size = pax_size orelse (parseOctal(hb[124..136]) orelse return error.Corrupt);
+        if (typeflag == 'x' or typeflag == 'g' or typeflag == 'L' or typeflag == 'K') {
+            if (size > 1 << 20) return error.Corrupt;
+            const body = try a.alloc(u8, @intCast(size));
+            r.readSliceAll(body) catch return error.Corrupt;
+            r.discardAll(pad(size)) catch return error.Corrupt;
+            if (typeflag == 'L') {
+                pax_path = std.mem.sliceTo(body, 0);
+            } else if (typeflag == 'K') {
+                pax_link = std.mem.sliceTo(body, 0);
+            } else if (typeflag == 'x') {
+                var rest: []const u8 = body;
+                while (rest.len > 0) {
+                    const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse return error.Corrupt;
+                    const len = std.fmt.parseInt(usize, rest[0..sp], 10) catch return error.Corrupt;
+                    if (len <= sp + 1 or len > rest.len or rest[len - 1] != '\n') return error.Corrupt;
+                    const rec = rest[sp + 1 .. len - 1];
+                    rest = rest[len..];
+                    const eq = std.mem.indexOfScalar(u8, rec, '=') orelse return error.Corrupt;
+                    const k = rec[0..eq];
+                    const v = rec[eq + 1 ..];
+                    if (std.mem.eql(u8, k, "path")) pax_path = v else if (std.mem.eql(u8, k, "linkpath")) pax_link = v else if (std.mem.eql(u8, k, "size")) {
+                        pax_size = std.fmt.parseInt(u64, v, 10) catch return error.Corrupt;
+                    } else if (std.mem.eql(u8, k, "uid")) {
+                        pax_uid = std.fmt.parseInt(u32, v, 10) catch return error.Corrupt;
+                    } else if (std.mem.eql(u8, k, "gid")) {
+                        pax_gid = std.fmt.parseInt(u32, v, 10) catch return error.Corrupt;
+                    } else if (std.mem.startsWith(u8, k, "SCHILY.xattr.")) {
+                        try pax_x.append(a, .{ k["SCHILY.xattr.".len..], v });
+                    }
+                }
+            }
+            continue;
+        }
+        var name_buf: [256]u8 = undefined;
+        const raw_path = pax_path orelse blk: {
+            const nm = std.mem.sliceTo(hb[0..100], 0);
+            const prefix = if (std.mem.eql(u8, hb[257..262], "ustar")) std.mem.sliceTo(hb[345..500], 0) else "";
+            if (prefix.len == 0) break :blk nm;
+            break :blk std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ prefix, nm }) catch return error.Corrupt;
+        };
+        const h: Hdr = .{
+            .path = raw_path,
+            .link = pax_link orelse std.mem.sliceTo(hb[157..257], 0),
+            .typeflag = typeflag,
+            .mode = @intCast((parseOctal(hb[100..108]) orelse 0o600) & 0o7777),
+            .uid = pax_uid orelse @intCast(@min(parseOctal(hb[108..116]) orelse 0, std.math.maxInt(u32))),
+            .gid = pax_gid orelse @intCast(@min(parseOctal(hb[116..124]) orelse 0, std.math.maxInt(u32))),
+            .size = size,
+            .mtime = @intCast(@min(parseOctal(hb[136..148]) orelse 0, std.math.maxInt(i64))),
+        };
+        const xattrs = pax_x.items;
+        pax_path = null;
+        pax_link = null;
+        pax_size = null;
+        pax_uid = null;
+        pax_gid = null;
+        pax_x = .empty;
+        const has_data = switch (h.typeflag) {
+            '0', 0, '7' => true,
+            '1', '2', '3', '4', '5', '6' => false,
+            else => true,
+        };
+        st.entries += 1;
+        if (st.entries > o.max_entries) return error.TooManyEntries;
+        const path = cleanPath(h.path) orelse return error.BadPath;
+        if (!u.allowed(path)) return error.BadPath;
+        const pr = try u.parent(path);
+        defer if (pr.fd != dst) snap.closeFd(pr.fd);
+        switch (h.typeflag) {
+            '0', 0, '7' => {
+                if (st.data +| h.size > o.max_bytes) return error.OverBudget;
+                // An existing entry of that name is replaced (archives may repeat names).
+                _ = linux.unlinkat(pr.fd, pr.leaf.ptr, 0);
+                const fr2 = linux.openat(pr.fd, pr.leaf.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
+                if (!ok(fr2)) return errOf(fr2);
+                const fd: i32 = @intCast(fr2);
+                defer snap.closeFd(fd);
+                var left = h.size;
+                while (left > 0) {
+                    const n: usize = @intCast(@min(left, data.len));
+                    r.readSliceAll(data[0..n]) catch return error.Corrupt;
+                    try writeAll(fd, data[0..n]);
+                    left -= n;
+                }
+                r.discardAll(pad(h.size)) catch return error.Corrupt;
+                st.files += 1;
+                st.data +|= h.size;
+                Unpacker.setXattrs(fd, xattrs);
+                if (o.chown) {
+                    const c = linux.fchown(fd, h.uid, h.gid);
+                    if (!ok(c)) return errOf(c);
+                }
+                const c2 = linux.fchmod(fd, h.mode);
+                if (!ok(c2)) return errOf(c2);
+                const tm = [2]linux.timespec{ .{ .sec = h.mtime, .nsec = 0 }, .{ .sec = h.mtime, .nsec = 0 } };
+                _ = linux.futimens(fd, &tm);
+                continue;
+            },
+            '5' => {
+                const d = try snap.makeDir(pr.fd, pr.leaf.ptr, 0o700);
+                defer snap.closeFd(d);
+                Unpacker.setXattrs(d, xattrs);
+                try u.owner(pr.fd, pr.leaf.ptr, h.uid, h.gid);
+                try u.dirs.append(a, .{ .path = try a.dupe(u8, path), .mode = h.mode, .mtime = h.mtime });
+            },
+            '2' => {
+                if (h.link.len == 0 or h.link.len > 4095) return error.Corrupt;
+                const lz = try a.dupeZ(u8, h.link);
+                _ = linux.unlinkat(pr.fd, pr.leaf.ptr, 0);
+                const sr = linux.symlinkat(lz.ptr, pr.fd, pr.leaf.ptr);
+                if (!ok(sr)) return errOf(sr);
+                try u.owner(pr.fd, pr.leaf.ptr, h.uid, h.gid);
+                const tm = [2]linux.timespec{ .{ .sec = h.mtime, .nsec = 0 }, .{ .sec = h.mtime, .nsec = 0 } };
+                _ = linux.utimensat(pr.fd, pr.leaf.ptr, &tm, linux.AT.SYMLINK_NOFOLLOW);
+            },
+            '1' => {
+                // A hard link to an earlier entry, inside the target only.
+                const target = cleanPath(h.link) orelse return error.BadPath;
+                const tp = try u.parent(target);
+                defer if (tp.fd != dst) snap.closeFd(tp.fd);
+                _ = linux.unlinkat(pr.fd, pr.leaf.ptr, 0);
+                const lr = linux.linkat(tp.fd, tp.leaf.ptr, pr.fd, pr.leaf.ptr, 0);
+                if (!ok(lr)) return errOf(lr);
+            },
+            '3', '6' => {
+                const devmaj = parseOctal(hb[329..337]) orelse 0;
+                const devmin = parseOctal(hb[337..345]) orelse 0;
+                if (h.typeflag == '3' and (devmaj != 0 or devmin != 0)) {
+                    st.skipped += 1;
+                    continue;
+                }
+                const kind: u32 = if (h.typeflag == '3') linux.S.IFCHR else linux.S.IFIFO;
+                _ = linux.unlinkat(pr.fd, pr.leaf.ptr, 0);
+                const mr = linux.mknodat(pr.fd, pr.leaf.ptr, kind | 0o600, 0);
+                if (!ok(mr)) {
+                    // Rootless cannot make a whiteout (and has no overlay).
+                    if (linux.errno(mr) == .PERM) {
+                        st.skipped += 1;
+                        continue;
+                    }
+                    return errOf(mr);
+                }
+                try u.owner(pr.fd, pr.leaf.ptr, h.uid, h.gid);
+                _ = linux.fchmodat(pr.fd, pr.leaf.ptr, h.mode);
+            },
+            else => {
+                st.skipped += 1;
+                if (has_data) {
+                    var left = h.size + pad(h.size);
+                    while (left > 0) {
+                        const n: usize = @intCast(@min(left, data.len));
+                        r.readSliceAll(data[0..n]) catch return error.Corrupt;
+                        left -= n;
+                    }
+                }
+            },
+        }
+    }
+    // Dir modes and times last (deepest first: a 0500 dir got its children).
+    var i = u.dirs.items.len;
+    while (i > 0) {
+        i -= 1;
+        const dfx = u.dirs.items[i];
+        const pr = try u.parent(dfx.path);
+        defer if (pr.fd != dst) snap.closeFd(pr.fd);
+        _ = linux.fchmodat(pr.fd, pr.leaf.ptr, dfx.mode);
+        const tm = [2]linux.timespec{ .{ .sec = dfx.mtime, .nsec = 0 }, .{ .sec = dfx.mtime, .nsec = 0 } };
+        _ = linux.utimensat(pr.fd, pr.leaf.ptr, &tm, linux.AT.SYMLINK_NOFOLLOW);
+    }
+    return st;
+}
+
+// ---- tests -----------------------------------------------------------------------------
+
+const t = std.testing;
+
+fn tmpDir(buf: []u8, tag: []const u8) ![:0]u8 {
+    var rnd: [8]u8 = undefined;
+    _ = linux.getrandom(&rnd, rnd.len, 0);
+    const p = try std.fmt.bufPrintZ(buf, "/tmp/pelican-archive-{s}-{x}", .{ tag, std.mem.readInt(u64, &rnd, .little) });
+    if (!ok(linux.mkdirat(linux.AT.FDCWD, p, 0o700))) return error.IoFailed;
+    return p;
+}
+
+fn openD(p: [*:0]const u8) !i32 {
+    const r = linux.openat(linux.AT.FDCWD, p, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (!ok(r)) return error.IoFailed;
+    return @intCast(r);
+}
+
+fn putFile(dir: i32, name: [*:0]const u8, data: []const u8) !void {
+    const r = linux.openat(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o640);
+    if (!ok(r)) return error.IoFailed;
+    defer _ = linux.close(@intCast(r));
+    try writeAll(@intCast(r), data);
+}
+
+fn rmrf(p: []const u8) void {
+    const d = openD(@ptrCast(p.ptr)) catch return;
+    snap.clearTree(t.allocator, d) catch {};
+    snap.closeFd(d);
+    var b: [256]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&b, "{s}", .{p}) catch return;
+    _ = linux.unlinkat(linux.AT.FDCWD, z, linux.AT.REMOVEDIR);
+}
+
+test "archive: pack/unpack round trip (long names, symlink, modes, big file, exclude)" {
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    const src_p = try tmpDir(&b1, "src");
+    defer rmrf(src_p);
+    const dst_p = try tmpDir(&b2, "dst");
+    defer rmrf(dst_p);
+    const src = try openD(src_p);
+    defer snap.closeFd(src);
+    const ws = try snap.makeDir(src, "workspace", 0o755);
+    defer snap.closeFd(ws);
+    try putFile(ws, "a.txt", "hello\n");
+    const big = try t.allocator.alloc(u8, 300 * 1024 + 7);
+    defer t.allocator.free(big);
+    for (big, 0..) |*x, i| x.* = @truncate(i *% 31);
+    try putFile(ws, "big.bin", big);
+    const long = "d" ** 120;
+    const ld = try snap.makeDir(ws, long, 0o750);
+    try putFile(ld, "f" ** 90, "deep");
+    snap.closeFd(ld);
+    _ = linux.symlinkat("a.txt", ws, "link");
+    const ag = try snap.makeDir(src, "agent", 0o700);
+    try putFile(ag, ".netrc", "secret");
+    try putFile(ag, "keep", "k");
+    snap.closeFd(ag);
+    const other = try snap.makeDir(src, "other", 0o700);
+    snap.closeFd(other);
+
+    var ob: [160]u8 = undefined;
+    const arch = try std.fmt.bufPrintZ(&ob, "{s}.tar.zst", .{src_p});
+    const fr = linux.openat(linux.AT.FDCWD, arch, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600);
+    try t.expect(ok(fr));
+    const af: i32 = @intCast(fr);
+    defer {
+        snap.closeFd(af);
+        _ = linux.unlinkat(linux.AT.FDCWD, arch, 0);
+    }
+    const ps = try pack(t.allocator, src, af, .{ .only = &.{ "workspace", "agent" }, .exclude = &.{"agent/.netrc"} });
+    try t.expect(ps.files == 4);
+    _ = linux.lseek(af, 0, 0);
+    const dst = try openD(dst_p);
+    defer snap.closeFd(dst);
+    const us = try unpack(t.allocator, af, dst, .{ .only = &.{ "workspace", "agent" } });
+    try t.expectEqual(ps.files, us.files);
+    const got = try snap.openDir(dst, "workspace");
+    defer snap.closeFd(got);
+    var tar_ = std.heap.ArenaAllocator.init(t.allocator);
+    defer tar_.deinit();
+    const text = snap.readSmall(tar_.allocator(), got, "a.txt", 100).?;
+    try t.expectEqualStrings("hello\n", text);
+    const gb = snap.readSmall(tar_.allocator(), got, "big.bin", big.len + 10).?;
+    try t.expectEqualSlices(u8, big, gb);
+    var lb: [64]u8 = undefined;
+    const n = linux.readlinkat(got, "link", &lb, lb.len);
+    try t.expectEqualStrings("a.txt", lb[0..n]);
+    var stx: linux.Statx = undefined;
+    try t.expect(ok(linux.statx(got, long, 0, .{ .MODE = true }, &stx)));
+    try t.expectEqual(@as(u32, 0o750), stx.mode & 0o7777);
+    const agd = try snap.openDir(dst, "agent");
+    defer snap.closeFd(agd);
+    try t.expect(!ok(linux.faccessat(agd, ".netrc", linux.F_OK, 0)));
+    try t.expect(!ok(linux.faccessat(dst, "other", linux.F_OK, 0)));
+}
+
+test "archive: hostile paths are refused" {
+    try t.expect(cleanPath("../x") == null);
+    try t.expect(cleanPath("a/../../x") == null);
+    try t.expect(cleanPath("/etc/passwd") == null);
+    try t.expect(cleanPath("a//b") == null);
+    try t.expect(cleanPath("./a") == null);
+    try t.expectEqualStrings("a/b", cleanPath("a/b/").?);
+}
+
+test "archive: output is a zstd frame the reader takes back (empty tree)" {
+    var b1: [128]u8 = undefined;
+    const src_p = try tmpDir(&b1, "empty");
+    defer rmrf(src_p);
+    const src = try openD(src_p);
+    defer snap.closeFd(src);
+    const af: i32 = @intCast(linux.memfd_create("arch", 0));
+    defer snap.closeFd(af);
+    const ps = try pack(t.allocator, src, af, .{});
+    try t.expect(ps.archive > 1024);
+    var mb: [4]u8 = undefined;
+    _ = linux.pread(af, &mb, 4, 0);
+    try t.expectEqualSlices(u8, &zstd_magic, &mb);
+    _ = linux.lseek(af, 0, 0);
+    const us = try unpack(t.allocator, af, src, .{});
+    try t.expectEqual(@as(u64, 0), us.entries);
+}

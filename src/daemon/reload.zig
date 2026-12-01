@@ -56,6 +56,16 @@ pub const restart_keys = [_][]const u8{
     "metrics.per_instance",
     "metrics.token_file",
     "metrics.host_totals_for_owners",
+    // p6-store: the backend is opened once (offload_after is live).
+    "storage.backend",
+    "storage.s3.endpoint",
+    "storage.s3.bucket",
+    "storage.s3.region",
+    "storage.s3.prefix",
+    "storage.s3.credentials",
+    "storage.s3.credentials_file",
+    "storage.s3.path_style",
+    "storage.s3.part_size",
 };
 
 /// Settings an instance takes when it is launched (security) or spawned

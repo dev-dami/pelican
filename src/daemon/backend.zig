@@ -445,7 +445,9 @@ pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
 
 /// User checkpoints (card d5-fork): `checkpoint` (create, list, rm),
 /// `restore` and `fork`.
-pub const SnapshotOp = enum { create, list, rm, restore, fork };
+/// p6-store: `export` / `import` move a checkpoint to / from the
+/// StorageBackend ([storage]) as instances/<id>/checkpoints/<name>.tar.zst.
+pub const SnapshotOp = enum { create, list, rm, restore, fork, @"export", import };
 
 pub const SnapshotRequest = struct {
     op: SnapshotOp,
