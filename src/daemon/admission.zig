@@ -30,8 +30,11 @@ pub const Live = struct {
     cpu0: u64 = 0,
     stall0: u64 = 0,
     peak0: u64 = 0,
-    /// memory.current, sampled each tick.
+    /// Committed memory (memory.current less reclaimable cache, see
+    /// cgroup.parse.committed), sampled each tick: what the turn already
+    /// uses of its reservation.
     cur: u64 = 0,
+    /// memory.current max sampled (the learner's fallback peak).
     max_cur: u64 = 0,
 };
 
@@ -91,7 +94,7 @@ pub fn started(m: *Modules, name: []const u8, kind: agents.Kind, cg_fd: i32, tok
         lv.cpu0 = s.cpu_usage_usec;
         lv.stall0 = s.cpu_pressure.full.total_us;
         lv.peak0 = s.memory_peak orelse 0;
-        lv.cur = s.memory_current;
+        lv.cur = s.committed;
         lv.max_cur = s.memory_current;
     } else |_| {};
     const gop = m.adm.live.getOrPut(m.gpa, name) catch return;
@@ -160,7 +163,7 @@ pub fn sample(m: *Modules) void {
     while (it.next()) |kv| {
         const g = m.groupFor(kv.key_ptr.*) orelse continue;
         const cur = cgroup.memoryCurrent(m.io, g.*) catch continue;
-        kv.value_ptr.cur = cur;
+        kv.value_ptr.cur = cgroup.memoryCommitted(g.*) catch cur;
         kv.value_ptr.max_cur = @max(kv.value_ptr.max_cur, cur);
     }
 }
@@ -185,9 +188,12 @@ fn cpuBudget(m: *Modules) f64 {
     return @max(c, 0.01);
 }
 
-/// What the Pelican cgroup can still take: min(memory.max - memory.current)
+/// What the Pelican cgroup can still take: min(memory.max - committed)
 /// over it and its ancestors (a delegated parent's limit binds too);
-/// maxInt when no level sets a limit or none can be read.
+/// maxInt when no level sets a limit or none can be read. Committed
+/// memory (cgroup.parse.committed) leaves out reclaimable page cache: the
+/// kernel drops it before it OOM-kills anything under memory.max, so
+/// counting it refused turns that would have fit (jf2-admit2).
 fn headroom(base_fd: i32) u64 {
     var h: u64 = std.math.maxInt(u64);
     var fd = base_fd;
@@ -200,7 +206,9 @@ fn headroom(base_fd: i32) u64 {
             const cur = if (cgroup.fs.read(fd, "memory.current", &cb)) |ct|
                 std.fmt.parseInt(u64, std.mem.trim(u8, ct, " \n"), 10) catch max
             else |_| max;
-            h = @min(h, max -| cur);
+            var sb: [8192]u8 = undefined;
+            const used = if (cgroup.fs.read(fd, "memory.stat", &sb)) |st| cgroup.parse.committed(cur, st) else |_| cur;
+            h = @min(h, max -| used);
         }
         const r = linux.openat(fd, "..", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
         if (linux.errno(r) != .SUCCESS) break;
@@ -220,12 +228,23 @@ pub fn inputs(m: *Modules) admit.Inputs {
     var in: admit.Inputs = .{ .pool = b.pool(), .high = b.highBytes(), .cpus = cpuBudget(m), .live = @intCast(m.adm.live.count()) };
     if (m.tree) |t| {
         // The daemon's own share (runtime/) is not for turns.
-        in.pool -|= cgroup.memoryCurrent(m.io, t.runtime) catch 0;
-        in.used = cgroup.memoryCurrent(m.io, t.base) catch 0;
+        in.pool -|= cgroup.memoryCommitted(t.runtime) catch 0;
+        in.used = cgroup.memoryCommitted(t.base) catch 0;
         in.headroom = headroom(t.base.fd);
         const nan = std.math.nan(f32);
-        in.cpu_psi = if (cgroup.readPsi(t.base, .cpu)) |p| p.some.avg10 else |_| nan;
-        in.mem_psi = if (cgroup.readPsi(t.base, .memory)) |p| p.some.avg10 else |_| nan;
+        // "full", not "some" (jf2-admit2, see governor/admit.zig): the
+        // pelican cgroup as a whole stalled, not one of its tasks waiting
+        // behind a neighbour.
+        // One read: full (starvation gate) and some (oversubscription
+        // guard, governor/admit.zig 5.).
+        if (cgroup.readPsi(t.base, .cpu)) |p| {
+            in.cpu_psi = p.stallAvg10();
+            in.cpu_some = p.some.avg10;
+        } else |_| {
+            in.cpu_psi = nan;
+            in.cpu_some = nan;
+        }
+        in.mem_psi = if (cgroup.readPsi(t.base, .memory)) |p| p.stallAvg10() else |_| nan;
     }
     var it = m.adm.live.valueIterator();
     while (it.next()) |lv| in.outstanding +|= lv.reserve -| lv.cur;
@@ -246,7 +265,12 @@ pub fn slots(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
         .claude;
     var din = in;
     din.reserve = reservation(m, name, kind);
-    din.floors = m.floorsInUse(a);
+    const load = m.governorLoad(a, name);
+    din.floors = load.floors;
+    din.active = load.active;
+    din.max_active = m.budget().max_active;
+    din.adds_active = !load.resident;
+    din.victim_idle_ms = load.victim_idle_ms;
     const v = m.adm.gate.decide(cfg, &m.adm.learner, lim, din, kind);
     return .{ .limit = lim.k, .live = in.live, .open = v == .admit, .why = v.text(), .max_queued = cfg.max_queued_turns, .queue_timeout_ms = cfg.queue_timeout_ms, .kind_bound = v.kindBound() };
 }
@@ -256,13 +280,18 @@ pub fn slots(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnSlots {
 /// starts; turn.start checks the same once more.
 pub fn check(m: *Modules, a: std.mem.Allocator, name: []const u8) be.TurnCheck {
     const tmo = config(m).queue_timeout_ms;
-    const meta = m.st.get(name) catch |e| return .{ .queue_timeout_ms = tmo, .err = switch (be.fromError(void, a, "instance", "lookup", e)) {
+    const meta = m.st.get(name) catch |e| return .{ .queue_timeout_ms = tmo, .err = switch (be.lookupError(void, a, name, e)) {
         .fail => |f| f,
         .ok => .{ .code = protocol.code.not_found, .message = "instance not found" },
     } };
     var out: be.TurnCheck = .{ .created_ms = meta.created_ms, .queue_timeout_ms = tmo };
-    if (turn_mod.readMeta(m, a, name) == null)
+    const am = turn_mod.readMeta(m, a, name);
+    const kind: ?agents.Kind = if (am) |x| agents.Kind.parse(x.kind) else null;
+    if (am == null)
         out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name}) catch "not an agent instance" }
+    else if (kind != null and !turn_mod.credsConfigured(m, kind.?))
+        // Before queueing: the CLI would only say "Not logged in".
+        out.err = .{ .code = protocol.code.bad_params, .message = turn_mod.noCredsMessage(kind.?) }
     else if (meta.state == .evicted and turn_mod.userHibernated(m, name))
         out.err = .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' was hibernated with `pelican hibernate`; resume it first: pelican resume {s}", .{ name, name }) catch "instance is hibernated" }
     else if (m.storageRefusal(a, name, "turn")) |msg|
@@ -293,7 +322,7 @@ pub fn status(m: *Modules) be.Status.Turns {
         .mem_psi = in.mem_psi,
         .cpu_pressure_max = cfg.cpu_pressure_max,
         .memory_pressure_max = cfg.memory_pressure_max,
-        .gate = if (gin.live >= lim.k) admit.Verdict.full.text() else if (m.adm.gate.cpu_held) admit.Verdict.cpu_pressure.text() else if (m.adm.gate.mem_held) admit.Verdict.memory_pressure.text() else "open",
+        .gate = if (gin.live >= lim.k) admit.Verdict.full.text() else if (m.adm.gate.cpu_held) admit.Verdict.cpu_pressure.text() else if (m.adm.gate.mem_held) admit.Verdict.memory_pressure.text() else if (m.adm.gate.oversub_held and gin.live >= lim.k_cpu) admit.Verdict.cpu_oversubscribed.text() else "open",
         .max_queued = cfg.max_queued_turns,
     };
 }

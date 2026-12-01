@@ -222,6 +222,14 @@ openai_upstream = ""        # "" = codex_base_url, else https://api.openai.com/v
 # extra_paths = ["POST /anthropic/v1/messages/batches"]   # more calls to forward
 ```
 
+Key file paths must be absolute (the daemon and `pelican doctor` run in
+different working directories). When the daemon cannot use a key file, the
+turn's caller (any instance owner) gets only "the daemon's API key for
+claude is unreadable or unsafe; ask the operator"; the path, the reason and
+the errno go to the daemon log. `pelican doctor` checks the file as the
+user running it: run it as root or as the daemon's user to see what the
+daemon sees.
+
 **Credential gateway.** The keys never enter an instance. For each turn the
 daemon gives the CLI the instance's placeholder token (`sk-pelican-gw-` + 256
 random bits; one per instance, minted by its first turn, dropped when it
@@ -273,8 +281,18 @@ resolves claude and codex with the daemon's own resolver: the configured
 path, else the running daemon's PATH (the daemon is the process on the
 other end of its socket, SO_PEERCRED; its PATH comes from
 `/proc/<pid>/environ`), else, as root with no daemon running, systemd's
-service PATH. When the daemon's environment cannot be read, doctor says so
-(run it as root) instead of guessing. A CLI only your shell finds is a
+service PATH. `/proc/<pid>/environ` is read to its end (procfs reports
+size 0); an empty environment or one without PATH is named, with the
+built-in PATH the daemon then searches. When the daemon's environment
+cannot be read, doctor says so (path and errno; run it as root) instead of
+guessing. Doctor also checks, per agent, the `[agents.creds]` key file the
+daemon will read: present, a regular file (not a symlink), owned by the
+daemon's user, mode 0600; or warns that no key is configured, in which case
+that agent's turns are refused up front (`no API key configured for
+claude: set [agents.creds] ...`) instead of the CLI's "Not logged in". A
+turn the gateway refuses for `max_tokens_per_day` fails with `pelican:
+daily token budget for instance X reached (max_tokens_per_day=N); resets
+at 00:00 UTC`. A CLI only your shell finds is a
 warning that names the `[agents]` line to add. An `agent` image built before
 it carried bash is named by doctor, `spawn --agent` and `turn`, with the
 rebuild command. As root, every
@@ -309,8 +327,8 @@ then stream as usual. Defaults suit most hosts:
 [governor]
 max_live_turns = 0            # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn)
 turn_memory_estimate = "0"    # per-turn memory; "0" = per agent (claude 128MiB, codex 40MiB)
-cpu_pressure_max = 40.0       # cpu.pressure some avg10 (%) of the pelican cgroup that holds the queue; 0 = off
-memory_pressure_max = 30.0    # memory.pressure some avg10 (%) that holds the queue; 0 = off
+cpu_pressure_max = 40.0       # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
+memory_pressure_max = 20.0    # memory.pressure full avg10 (%) that holds the queue; 0 = off
 max_queued_turns = 10000      # past it `turn` is refused (limit_reached)
 queue_timeout = "10m"         # a turn queued this long fails; "0s" = never
 ```
@@ -320,8 +338,26 @@ finished turn's CPU time, memory peak and length from its cgroup. The CPU
 budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
 online CPUs; memory is `host.memory` minus the daemon, and each turn's
 estimate must also fit under the high watermark and in the pelican cgroup's
-real headroom (`memory.max - memory.current`, its parents included), the
-first turn too. Each turn's reservation (its kind's estimate when it is
+real headroom (`memory.max` minus committed memory, its parents included),
+the first turn too. Committed memory is `memory.current` without the
+clean page cache (`active_file + inactive_file - file_dirty -
+file_writeback` in memory.stat), so a busy file cache does not hold turns;
+dirty and writeback cache and all slab still count. The PSI gate reads
+`full` avg10, a starvation signal (every runnable task in the pelican
+cgroup waited at once), not `some`: on a shared VPS `some` mostly reflects
+the neighbours' load. `full` can stay near 0 while pelican's own turns fill
+every CPU, so with an explicit `max_live_turns` above the learned CPU bound
+new turns also wait while cpu.pressure `some` avg10 is 80% or more and live
+turns are at that bound (`held: cpu.pressure some avg10 over 80% ...`). A
+turn that would make one more resident instance while
+`runtime.max_active_instances` are already resident waits (`held:
+runtime.max_active_instances ...`) rather than evicting an idle one. With
+no turn live the first turn may still take a slot, which evicts a resident:
+a run of turns one at a time on non-resident instances would otherwise
+evict, each time, the resident the previous turn made. So the first turn
+takes a slot only from a resident idle for 60 s or more and otherwise waits
+(`held: ... none idle for 60 s ...`); raise `max_active_instances` if turns
+on many instances should not take turns being resident. Each turn's reservation (its kind's estimate when it is
 admitted, at least `instance.memory_min`, at most the instance's memory_max)
 is fixed for the turn and is also the governor's memory floor for its
 instance, so a running turn is never squeezed below it; a turn waits while

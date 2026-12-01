@@ -68,8 +68,8 @@ pub const commands = [_]Command{
     \\  --timeout D       kill the turn (its whole process tree) after D,
     \\                    e.g. 90s, 10m (default: agents.turn_timeout)
     \\  --detach          return once the turn is queued or started; it
-    \\                    runs on after the client exits (follow it with
-    \\                    pelican await '<name>.*')
+    \\                    runs on after the client exits (follow it to
+    \\                    its end with pelican await --until result <name>)
     \\  --json            print every event as a JSON line
     \\
     \\Example:
@@ -103,17 +103,26 @@ pub const commands = [_]Command{
     \\  pelican emit review.failed '{"pr": 42}'
     \\
     },
-    .{ .name = "await", .group = .instances, .summary = "wait for an event", .usage = "await <topic> [--timeout DURATION] [--count N] [--json]", .body =
+    .{ .name = "await", .group = .instances, .summary = "wait for an event", .usage = "await <topic> [--timeout DURATION] [--count N] [--until EVENT] [--json]", .body =
     \\Blocks until an event on <topic> arrives (a trailing `*` matches a
     \\prefix, e.g. `review.*`), then prints it as a JSON line. Exits 124
     \\on timeout.
     \\
     \\  --timeout DURATION   give up after this long, e.g. 30s, 5m
     \\  --count N            wait for N events (default 1)
+    \\  --until result       (EVENT is `result`; <topic> is then an agent
+    \\                       instance's name) follow its running
+    \\                       or queued turn to the end (agent output as
+    \\                       `pelican turn` prints it, or JSON lines with
+    \\                       --json); exit 0 if the turn succeeded, 1 if not.
+    \\                       A turn that already ended: its last result
+    \\                       (exit 0/1); none known: exit 3; --timeout
+    \\                       before the result: exit 124
     \\  --json               JSON lines (already the output form)
     \\
     \\Example:
     \\  pelican await review.done --timeout 10m
+    \\  pelican await --until result helper
     \\
     },
     .{ .name = "checkpoint", .group = .instances, .summary = "persist an instance's state", .usage = "checkpoint <name>" },

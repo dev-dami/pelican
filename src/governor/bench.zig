@@ -102,7 +102,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const r = try runOpts(init.gpa, init.io, ticks, opts);
     var buf: [2048]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(init.io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(init.io, &buf);
     try r.print(&fw.interface);
     try fw.interface.flush();
     return if (r.violations() == 0) 0 else 1;

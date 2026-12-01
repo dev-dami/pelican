@@ -198,7 +198,7 @@ diag "cgroup base: $base"
 
 out="$(P status 2>&1)"
 check "status shows the turn admission line (live 0/2)" grep -q "turns: live 0/2" <<<"$out" || diag "$out"
-check "status shows learned c_turn / m_live and PSI" has_all "$out" "c_turn .* m_live .* T_turn" "psi some avg10 cpu" || diag "$out"
+check "status shows learned c_turn / m_live and PSI" has_all "$out" "c_turn .* m_live .* T_turn" "psi full avg10 cpu" || diag "$out"
 
 for i in qa qb; do P spawn "$i" --agent claude >/dev/null 2>&1 || notok "spawn $i"; done
 for i in qc qd; do P spawn "$i" --agent codex --model gpt-5.1-codex >/dev/null 2>&1 || notok "spawn $i"; done
@@ -214,8 +214,11 @@ live_now() {
 sampler_pid=$!
 
 # Await the admission events (all instances' turn.* topics).
-P await 'qd.turn.*' --count 4 --timeout 170s --json >"$work/await.jsonl" 2>&1 &
+# (queued events repeat as positions change, jf2-author: one await each.)
+P await 'qd.turn.queued' --count 1 --timeout 170s --json >"$work/await.jsonl" 2>&1 &
 await_pid=$!
+P await 'qd.turn.started' --count 1 --timeout 170s --json >"$work/await2.jsonl" 2>&1 &
+await2_pid=$!
 sleep 0.5
 
 pids=()
@@ -245,9 +248,9 @@ diag "start order: $starts"
 first4="$(awk '{print $1,$2,$3,$4}' <<<"$starts" | tr ' ' '\n' | sort -u | wc -l)"
 check "fair: the first 4 starts are 4 different instances (round-robin)" test "$first4" -eq 4
 check "all 8 started" test "$(wc -w <<<"$starts")" -eq 8
-wait "$await_pid" 2>/dev/null
+wait "$await_pid" "$await2_pid" 2>/dev/null
 check "awaiters saw turn.queued events" grep -q '\.turn\.queued"' "$work/await.jsonl" || diag "$(head -5 "$work/await.jsonl")"
-check "awaiters saw turn.started events" grep -q '\.turn\.started"' "$work/await.jsonl"
+check "awaiters saw turn.started events" grep -q '\.turn\.started"' "$work/await2.jsonl"
 
 # --- disconnect cancels a queued turn; --detach survives ---------------------
 # Holds: fresh claude sessions, whose first turn runs the mock's tool call

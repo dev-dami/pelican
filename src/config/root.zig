@@ -226,7 +226,7 @@ pub const Governor = struct {
     /// PSI some avg10 (%) of the Pelican cgroup at or above which queued
     /// turns wait (resume under 3/4 of it); 0 = gate off.
     cpu_pressure_max: f64 = 40,
-    memory_pressure_max: f64 = 30,
+    memory_pressure_max: f64 = 20,
     /// Turns waiting at once; past it `turn` is refused (limit_reached).
     max_queued_turns: u32 = 10_000,
     /// A turn queued this long fails with `timeout` (0 = never).
@@ -387,6 +387,19 @@ fn fromToml(comptime T: type, comptime kind: Kind, v: toml.Value) FieldErr!Base(
     }
 }
 
+/// A string value as typed on `config set`: a TOML string literal
+/// ('""', '"a b"', "'x'") is read as TOML (so 'k=""' sets the empty
+/// string, not two quote characters); anything else is taken as is.
+fn unquoted(arena: std.mem.Allocator, s: []const u8) FieldErr![]const u8 {
+    const quoted = s.len >= 2 and (s[0] == '"' or s[0] == '\'') and s[s.len - 1] == s[0];
+    if (!quoted) return try arena.dupe(u8, s);
+    const text = try std.fmt.allocPrint(arena, "v = {s}\n", .{s});
+    var d: toml.Diag = .{};
+    const doc = toml.parse(arena, text, &d) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.Bad;
+    if (doc.entries.len != 1 or doc.entries[0].value != .string) return error.Bad;
+    return doc.entries[0].value.string;
+}
+
 fn fromString(arena: std.mem.Allocator, comptime T: type, comptime kind: Kind, s: []const u8) FieldErr!Base(T) {
     const B = Base(T);
     if (kind != .plain) return std.math.cast(B, try fromUnits(kind, s)) orelse error.Bad;
@@ -396,7 +409,7 @@ fn fromString(arena: std.mem.Allocator, comptime T: type, comptime kind: Kind, s
         .bool => return if (std.mem.eql(u8, s, "true")) true else if (std.mem.eql(u8, s, "false")) false else error.Bad,
         .@"enum" => return std.meta.stringToEnum(B, s) orelse error.Bad,
         .pointer => {
-            if (B == []const u8) return try arena.dupe(u8, s);
+            if (B == []const u8) return try unquoted(arena, s);
             // An array is given in TOML syntax: '["make", "test"]'.
             const text = try std.fmt.allocPrint(arena, "v = {s}\n", .{s});
             var d: toml.Diag = .{};
@@ -779,6 +792,12 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     const ag = c.agents;
     if (ag.@"creds.claude_api_key_file".len > 0 and ag.@"creds.claude_oauth_token_file".len > 0)
         return P.mk(arena, "agents.creds.claude_oauth_token_file", "set agents.creds.claude_api_key_file or agents.creds.claude_oauth_token_file, not both", .{});
+    // Absolute: the daemon and `pelican doctor` (another cwd) must name
+    // the same file.
+    inline for (.{ "creds.claude_api_key_file", "creds.claude_oauth_token_file", "creds.openai_api_key_file", "creds.codex_auth_json_file" }) |k| {
+        const v = @field(ag, k);
+        if (v.len > 0 and v[0] != '/') return P.mk(arena, "agents." ++ k, "agents." ++ k ++ " must be an absolute path, got '{s}'", .{v});
+    }
     inline for (.{ .{ "agents.gateway.anthropic_upstream", ag.@"gateway.anthropic_upstream" }, .{ "agents.gateway.openai_upstream", ag.@"gateway.openai_upstream" } }) |u| {
         if (u[1].len > 0) _ = egress_gateway.parseUpstream(u[1], ag.@"gateway.allow_http_loopback") catch |e| return switch (e) {
             error.PlainHttpRefused => P.mk(arena, u[0], "{s}: http:// is allowed only to a loopback host with agents.gateway.allow_http_loopback = true (tests); use https://", .{u[0]}),
@@ -1176,8 +1195,8 @@ pub const default_template =
     \\# Agent turn admission: only K turns run at once, the rest queue (fair across instances).
     \\max_live_turns = 0         # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn), learned
     \\turn_memory_estimate = "0"  # per-turn memory; "0" = per agent (claude 128MiB, codex 40MiB)
-    \\cpu_pressure_max = 40.0    # cpu.pressure some avg10 (%) of the pelican cgroup that holds the queue; 0 = off
-    \\memory_pressure_max = 30.0 # memory.pressure some avg10 (%) that holds the queue; 0 = off
+    \\cpu_pressure_max = 40.0    # cpu.pressure full avg10 (%) of the pelican cgroup that holds the queue; 0 = off
+    \\memory_pressure_max = 20.0 # memory.pressure full avg10 (%) that holds the queue; 0 = off
     \\max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
     \\queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
     \\# Park ladder for instances with a live program (dev server, interactive session).
