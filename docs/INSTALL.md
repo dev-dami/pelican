@@ -1160,7 +1160,7 @@ curl -s -H "Authorization: Bearer $tok" http://127.0.0.1:7070/v1/list -d ''
   token by deleting its line; open connections using it are dropped).
 - `GET /v1/health` needs no token and returns the version only. Bounds: 8 KiB
   head, ~1 MiB body (`413` beyond), 10 s to send a request, `max_connections`
-  (default 64) open at once.
+  (default 64) open at once, of which one token may hold a quarter (at least 1; more get `429`).
 - The unix socket form is created `0600` for the daemon user; the bearer token
   is still required.
 
@@ -1194,7 +1194,7 @@ file the daemon reads and exits 1.
 | `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
 | `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` network/privileged/egress_allow/egress_max_connections, `host.network_bandwidth` | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
 | `[actions]`, `[hibernation]` | at once |
-| `api.tokens_file` | re-read at once (a failed read keeps the old table; connections of removed tokens are dropped) |
+| `api.tokens_file` | re-read at once (a failed read fails closed: all API tokens and connections are dropped until a reload succeeds; connections of removed or changed tokens are closed once their current request is answered) |
 | `[limits]` | the next request (read per request); requests in flight keep what they started with |
 | `[governor]` park_after, reclaim_after, prefetch, no_park | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
 | `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group`, `[metrics]`, `api.listen`, `api.max_connections` | need a daemon restart (the reload says so: pending, exit 3) |

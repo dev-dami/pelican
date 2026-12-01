@@ -3249,6 +3249,7 @@ pub const Modules = struct {
         };
         if (@hasField(be.Backend.VTable, "owner")) v.owner = ownerOf;
         if (@hasField(be.Backend.VTable, "drain")) v.drain = drain;
+        v.api_tokens_file = apiTokensFile;
         v.flush = flush;
         v.fast_tick = fastTickVt;
         v.exec_stop = execStopVt;
@@ -4490,6 +4491,9 @@ pub const Modules = struct {
         return out.items;
     }
 
+    fn apiTokensFile(p: *anyopaque, a: std.mem.Allocator) []const u8 {
+        return a.dupe(u8, me(p).cfg.api.tokens_file) catch "";
+    }
     fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
         const self = me(p);
         const V = []const u8;

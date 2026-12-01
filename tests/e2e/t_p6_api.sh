@@ -11,8 +11,10 @@
 # on the first one's instance and sees none of it in list; an admin token sees
 # and reaches everything; oversized body 413; bad JSON 400; a body that nests
 # too deep 400; max_connections (503); a slow sender gets 408; a world-readable
-# tokens file is not reloaded (old table kept) and a removed token is 401 after
-# SIGHUP; a non-loopback listen is refused at config load; a unix: listen works
+# tokens file fails closed on SIGHUP (all tokens 401 until a good reload) and a
+# removed token is 401 after it; one token holds at most max_connections/4
+# connections (429); an admin's config.reload revoking its own token still gets
+# its 200; a stale unix socket file is replaced, a live one is not unlinked; a non-loopback listen is refused at config load; a unix: listen works
 # and the socket is mode 0600.
 # Creates: mktemp dir, cgroup /sys/fs/cgroup/pelican-test-p6api-<pid> (root),
 # users ptp6a<pid>, ptp6b<pid>, ptp6sb<pid> (root); removes exactly those.
@@ -45,7 +47,7 @@ kill_cgroup_tree() {
   while IFS= read -r d; do rmdir "$d" 2>/dev/null; done < <(find "$1" -depth -type d)
 }
 cleanup() {
-  exec 5>&- 6>&- 7>&- 8>&-
+  exec 5>&- 6>&- 7>&- 8>&- 9>&- 10>&- 11>&- 12>&-
   if [[ -n $daemon_pid ]] && kill -0 "$daemon_pid" 2>/dev/null; then
     kill -TERM "$daemon_pid"; for _ in $(seq 50); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
     kill -KILL "$daemon_pid" 2>/dev/null
@@ -86,7 +88,7 @@ sandbox_user = "$sb"
 [api]
 listen = "127.0.0.1:$PORT"
 tokens_file = "$tokens"
-max_connections = 4
+max_connections = 8
 EOF
 out="$(P image create host 2>&1)" && ok "image create host" || { notok "image create host"; diag "$out"; }
 dargs=(daemon --foreground --cgroup-root "$cg")
@@ -186,32 +188,53 @@ check "a chunked request body -> 501" has 'HTTP/1.1 501' "$raw" || diag "$raw"
 raw="$(printf 'POST /v1/list?x=1 HTTP/1.1\r\nAuthorization: Bearer %s\r\n\r\n' "$TA" | timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1; cat >&3; head -c 12 <&3' _ "$PORT")"
 check "a query string -> 400" has 'HTTP/1.1 400' "$raw" || diag "$raw"
 
-# --- bounded connections (max_connections = 4) and slowloris ---
-for fd in 5 6 7 8; do eval "exec $fd<>/dev/tcp/127.0.0.1/$PORT"; done
-for fd in 5 6 7 8; do printf 'POST /v1/list HTTP/1.1\r\n' >&$fd; done
+# --- bounded connections (max_connections = 8) and slowloris ---
+for fd in 5 6 7 8 9 10 11 12; do eval "exec $fd<>/dev/tcp/127.0.0.1/$PORT"; done
+for fd in 5 6 7 8 9 10 11 12; do printf 'POST /v1/list HTTP/1.1\r\n' >&$fd; done
 sleep 0.3
 raw="$(curl -s -i --max-time 10 "$BASE/v1/health")"
-check "5th concurrent connection -> 503 busy" has '^HTTP/1.1 503' "$raw" || diag "$raw"
+check "9th concurrent connection -> 503 busy" has '^HTTP/1.1 503' "$raw" || diag "$raw"
 t0=$SECONDS
 raw="$(timeout 20 cat <&5)"
 t1=$((SECONDS - t0))
 check "slow sender: 408 within the 10 s request budget" bash -c 'grep -q "^HTTP/1.1 408" <<<"$1" && [[ $2 -ge 8 && $2 -le 14 ]]' _ "$raw" "$t1" || diag "after ${t1}s: $raw"
-exec 5>&- 6>&- 7>&- 8>&-
+exec 5>&- 6>&- 7>&- 8>&- 9>&- 10>&- 11>&- 12>&-
 sleep 0.5
 raw="$(curl -s -i --max-time 10 "$BASE/v1/health")"
 check "connections free again after the slow ones close" has '^HTTP/1.1 200' "$raw" || diag "$raw"
 
-# --- tokens file: unsafe reload keeps the table; a revoked token is 401 ---
+# --- per-token connection cap (max_connections = 8 -> 2 per token) ---
+exec 5<>"/dev/tcp/127.0.0.1/$PORT"; exec 6<>"/dev/tcp/127.0.0.1/$PORT"
+printf 'POST /v1/list HTTP/1.1\r\nAuthorization: Bearer %s\r\nContent-Length: 50\r\n\r\n' "$TA" >&5
+printf 'POST /v1/list HTTP/1.1\r\nAuthorization: Bearer %s\r\nContent-Length: 50\r\n\r\n' "$TA" >&6
+sleep 0.3
+call "$TA" list '{}'; check "a third connection of the same token -> 429" test "$code" = 429 || diag "$code $body"
+call "$TB" list '{}'; check "another token is not affected by A's slot" test "$code" = 200 || diag "$code $body"
+exec 5>&- 6>&-
+sleep 0.5
+call "$TA" list '{}'; check "A's slots is free again after it closes" test "$code" = 200 || diag "$code $body"
+
+# --- tokens file: an unsafe reload fails closed; a revoked token is 401 ---
 cp "$tokens" "$work/tokens.keep"
 chmod 644 "$tokens"
 kill -HUP "$daemon_pid"; sleep 0.7
-check "SIGHUP with a 0644 tokens file: not reloaded, logged" grep -q "api: tokens not reloaded" "$logf" || diag "$(tail -5 "$logf")"
-call "$TB" list '{}'; check "the old table still serves B" test "$code" = 200 || diag "$code $body"
+check "SIGHUP with a 0644 tokens file: not reloaded, failing closed, logged" grep -q "failing closed" "$logf" || diag "$(tail -5 "$logf")"
+call "$TB" list '{}'; check "fail-closed: B is refused (401)" test "$code" = 401 || diag "$code $body"
+call "$TR" list '{}'; check "fail-closed: the admin token is refused too (401)" test "$code" = 401 || diag "$code $body"
 grep -v "^$(sha "$TB") " "$work/tokens.keep" >"$tokens"; chmod 600 "$tokens"
 kill -HUP "$daemon_pid"; sleep 0.7
 check "SIGHUP with a good file reloads the tokens" grep -q "api: 2 token(s) reloaded" "$logf" || diag "$(tail -5 "$logf")"
 call "$TB" list '{}'; check "revoked token B -> 401" test "$code" = 401 || diag "$code $body"
-call "$TA" list '{}'; check "token A still works" test "$code" = 200 || diag "$code $body"
+call "$TA" list '{}'; check "token A works again" test "$code" = 200 || diag "$code $body"
+
+# --- an admin's HTTP config.reload that revokes its own token still gets its reply ---
+grep -v "^$(sha "$TR") " "$tokens" >"$work/tokens.noroot"; cp "$tokens" "$work/tokens.withroot"
+cp "$work/tokens.noroot" "$tokens"; chmod 600 "$tokens"
+call "$TR" config.reload '{}'; check "self-revoking admin config.reload -> 200 reloaded" bash -c '[[ $1 = 200 ]] && grep -q "\"reloaded\":true" <<<"$2"' _ "$code" "$body" || diag "$code $body"
+call "$TR" list '{}'; check "and its token is 401 afterwards" test "$code" = 401 || diag "$code $body"
+check "the daemon survived (status works)" P status >/dev/null
+cp "$work/tokens.withroot" "$tokens"; chmod 600 "$tokens"
+cp "$work/tokens.keep" "$work/tokens.keep.orig"
 
 # --- a non-loopback listen is refused at config load ---
 out="$(P config set api.listen=0.0.0.0:7070 --no-reload 2>&1)"; rc=$?
@@ -224,10 +247,14 @@ check "the refused values were not written" bash -c '! grep -q "0.0.0.0\|localho
 kill -TERM "$daemon_pid"; for _ in $(seq 100); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
 sed -i "s|^listen = .*|listen = \"unix:$work/api.sock\"|" "$PELICAN_CONFIG_DIR/pelican.toml"
 cp "$work/tokens.keep" "$tokens"; chmod 600 "$tokens"
+if command -v python3 >/dev/null; then
+  # A stale socket file (bound, nobody listening) is replaced at start.
+  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$work/api.sock"
+fi
 (umask 022; exec "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
 daemon_pid=$!
 up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
-check "daemon restarted with a unix: listen" test $up -eq 1 || diag "$(tail -20 "$logf")"
+check "daemon restarted with a unix: listen (a stale socket file was replaced)" test $up -eq 1 || diag "$(tail -20 "$logf")"
 check "the API socket is mode 0600" test "$(stat -c %a "$work/api.sock")" = 600 || diag "$(stat -c %a "$work/api.sock" 2>&1)"
 raw="$(curl -s --max-time 10 --unix-socket "$work/api.sock" http://x/v1/health)"
 check "unix: health" has '^{"result":{"version"' "$raw" || diag "$raw"
@@ -237,6 +264,21 @@ raw="$(curl -s --max-time 10 --unix-socket "$work/api.sock" -d '' -w '\n%{http_c
 check "unix: no token -> 401" bash -c '[[ "$(tail -n1 <<<"$1")" == 401 ]]' _ "$raw" || diag "$raw"
 kill -TERM "$daemon_pid"; for _ in $(seq 100); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
 check "the unix API socket is removed on exit" test ! -e "$work/api.sock"
+
+# --- a live socket at the API path is never unlinked: the API stays off ---
+if command -v python3 >/dev/null; then
+  chmod 600 "$tokens"
+  python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(1); time.sleep(25)' "$work/api.sock" &
+  lpid=$!
+  sleep 0.5
+  (umask 022; exec "$PELICAN" "${dargs[@]}") >>"$logf" 2>&1 </dev/null &
+  daemon_pid=$!
+  up=0; for _ in $(seq 100); do P status >/dev/null 2>&1 && { up=1; break; }; sleep 0.1; done
+  check "daemon starts with the API off when a live socket holds the path" bash -c '[[ $1 -eq 1 ]] && grep -q "cannot listen on unix:.*AddressInUse" "$2"' _ "$up" "$logf" || diag "$(tail -5 "$logf")"
+  check "the live socket file was not unlinked" test -S "$work/api.sock"
+  kill -TERM "$daemon_pid"; for _ in $(seq 100); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+  kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null; rm -f "$work/api.sock"
+fi
 
 # --- an unsafe tokens file at start turns the API off ---
 chmod 644 "$tokens"
