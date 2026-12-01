@@ -19,6 +19,7 @@ const events = @import("../events/root.zig");
 const actions = @import("../actions/root.zig");
 const governor = @import("../governor/root.zig");
 const isolation = @import("../isolation/root.zig");
+const iso_backend = isolation.backend;
 const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
@@ -230,6 +231,8 @@ pub const Modules = struct {
     perm: std.heap.ArenaAllocator,
 
     rung: ?platform.Rung = null,
+    /// p6-iso: [isolation] backend every instance process starts through.
+    iso: iso_backend.Backend = .{},
     tree: ?cgroup.Tree = null,
     groups: std.StringHashMapUnmanaged(cgroup.Group) = .empty,
     st: store.Store,
@@ -603,7 +606,7 @@ pub const Modules = struct {
         if (self.payload_dir) |*d| d.close();
         var it = self.procs.valueIterator();
         while (it.next()) |p| {
-            isolation.release(p.child);
+            iso_backend.destroy(p.child);
             p.free(self.gpa);
         }
         self.procs.deinit(self.gpa);
@@ -1034,13 +1037,13 @@ pub const Modules = struct {
             spec.ro_paths = &.{ "/usr", "/bin", "/lib", "/lib64" };
             chownPath(ws, sb.uid, sb.gid);
         }
-        const child = isolation.launch(a, spec) catch |e| {
+        const child = self.iso.launch(a, spec) catch |e| {
             // Every setup step passed; the empty layer has nothing to run.
             if (rung == .full and std.mem.endsWith(u8, diag.message(), ": exec true: NOENT")) return "";
             return if (diag.len > 0) try a.dupe(u8, diag.message()) else @errorName(e);
         };
-        defer isolation.release(child);
-        const code = isolation.wait(child) catch |e| return @errorName(e);
+        defer iso_backend.destroy(child);
+        const code = iso_backend.wait(child) catch |e| return @errorName(e);
         if (code != 0) return try std.fmt.allocPrint(a, "the probe program exited {d}", .{code});
         return "";
     }
@@ -2911,7 +2914,7 @@ pub const Modules = struct {
             },
             .limits_only => {},
         }
-        const child = isolation.launch(a, spec) catch |e| {
+        const child = self.iso.launch(a, spec) catch |e| {
             if (diag.len > 0) {
                 self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
                 self.setLaunchDiag("{s}", .{diag.message()});
@@ -2943,7 +2946,7 @@ pub const Modules = struct {
             self.say("instance {s}: kill: InjectedFailure", .{name});
             return false;
         }
-        const killed = if (isolation.kill(child)) |_| true else |e| blk: {
+        const killed = if (iso_backend.stop(child)) |_| true else |e| blk: {
             self.say("instance {s}: kill: {s}", .{ name, @errorName(e) });
             break :blk false;
         };
@@ -2992,7 +2995,7 @@ pub const Modules = struct {
             _ = linux.nanosleep(&ts, null);
         }
         self.dropPidRecord(name);
-        isolation.release(child);
+        iso_backend.destroy(child);
         return true;
     }
 
@@ -3013,7 +3016,7 @@ pub const Modules = struct {
         _ = linux.pidfd_send_signal(child.pidfd, .KILL, null, 0);
         const fd = dupFd(child.pidfd);
         if (fd >= 0) self.bg.append(self.gpa, fd) catch fsx.closeFd(fd);
-        isolation.release(child);
+        iso_backend.destroy(child);
     }
 
 
@@ -3825,7 +3828,7 @@ pub const Modules = struct {
         var cg_keep = false;
         defer if (!cg_keep) fsx.closeFd(cg_fd);
         // Enter scratch lives in the request arena, not the instance's.
-        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
+        const child = iso_backend.join(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
             if (diag.len > 0) return be.fail(H, protocol.code.internal, std.fmt.allocPrint(a, "exec: {s} ({s})", .{ diag.message(), @errorName(e) }) catch "exec failed");
             return be.fromError(H, a, "isolation", "exec (enter)", e);
         };
@@ -3843,7 +3846,7 @@ pub const Modules = struct {
         };
         cg_keep = true;
         self.oomWatch(name, &h, oom_base);
-        isolation.release(child);
+        iso_backend.destroy(child);
         meta.last_active_ms = loop_mod.wallMs();
         return .{ .ok = h };
     }
@@ -4242,7 +4245,7 @@ pub const Modules = struct {
             // Its own exec leaf, like an exec (killable as one tree).
             const cg_fd = self.execGroup(plan.instance) catch -1;
             defer fsx.closeFd(cg_fd);
-            const child = isolation.enterWith(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull, .rlimits = fsizeRlimit(a, self.fsizeLimit(plan.instance)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
+            const child = iso_backend.join(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull, .rlimits = fsizeRlimit(a, self.fsizeLimit(plan.instance)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
                 self.say("action {s}: exec in {s}: {s}", .{ plan.action.name, plan.instance, @errorName(e) });
                 return false;
             };
@@ -4252,7 +4255,7 @@ pub const Modules = struct {
                 return false;
             }
             self.bg.append(self.gpa, dupFd(child.pidfd)) catch {};
-            isolation.release(child);
+            iso_backend.destroy(child);
             return true;
         }
         if (self.st.get(plan.instance)) |meta| {
@@ -5554,7 +5557,7 @@ pub const Modules = struct {
                 if (live > 0) self.say("instance {s}: its namespace anchor ended ({s} {d}) while {d} process(es) ran; they were stopped (start them again with pelican proc start)", .{ x.name, if (x.exited) "exit" else "signal", x.code, live });
                 proc_mod.stopInstance(self, x.name);
                 if (self.groupFor(x.name)) |g| cgroup.killAll(g.*) catch {};
-                isolation.release(kv.value.child);
+                iso_backend.destroy(kv.value.child);
                 kv.value.free(self.gpa);
                 continue;
             }
@@ -5564,7 +5567,7 @@ pub const Modules = struct {
             // generation since the last report ends it as failed/oom.
             const oom = !x.clean and self.oomSince(x.name);
             if (self.groupFor(x.name)) |g| cgroup.killAll(g.*) catch {};
-            isolation.release(kv.value.child);
+            iso_backend.destroy(kv.value.child);
             kv.value.free(self.gpa);
             self.st.transition(x.name, .idle) catch {};
             const oa = self.out_arena.allocator();

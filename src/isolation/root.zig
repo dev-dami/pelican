@@ -437,6 +437,8 @@ pub fn lowerFds(arena: std.mem.Allocator, layers: anytype) error{OutOfMemory}![]
     return out;
 }
 pub const peer = @import("peer.zig");
+/// IsolationBackend (p6-iso): the seam the daemon launches through.
+pub const backend = @import("backend.zig");
 
 pub const sys = @import("sys.zig");
 pub const seccomp = @import("seccomp.zig");
