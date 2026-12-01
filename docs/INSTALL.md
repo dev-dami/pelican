@@ -722,7 +722,7 @@ The governor's ordering and sharing are pluggable (live on `config reload`):
 [scheduler]
 policy = "fair-share"   # default, v0.2 behaviour
 # "priority":    [profiles.<name>] priority = -128..127, highest first
-# "deadline":    turn protocol param `deadline_ms`, earliest first
+# "deadline":    `pelican turn --deadline 5m|<RFC3339>` (protocol `deadline_ms`), earliest first
 # "bin-packing": largest turn/spawn that fits first
 # "reserved":    the tables below
 # "external":    your proposer process (below)

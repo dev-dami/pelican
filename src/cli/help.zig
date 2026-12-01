@@ -135,7 +135,7 @@ pub const commands = [_]Command{
     \\  pelican upload helper ./dataset.tar data/dataset.tar
     \\
     },
-    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--session S] [--timeout DURATION] [--wake] [--detach] [--json]", .body =
+    .{ .name = "turn", .group = .instances, .summary = "run one agent turn in an --agent instance", .usage = "turn <name> <prompt> [--prompt-file FILE] [--session S] [--timeout DURATION] [--deadline DURATION|RFC3339] [--wake] [--detach] [--json]", .body =
     \\Runs the instance's agent CLI (claude or codex) once, headless, on
     \\<prompt>, resuming the agent's session from the previous turn. The
     \\reply streams to stdout; tool calls and usage go to stderr. Between
@@ -153,6 +153,9 @@ pub const commands = [_]Command{
     \\                    agent on stdin
     \\  --timeout D       kill the turn (its whole process tree) after D,
     \\                    e.g. 90s, 10m (default: agents.turn_timeout)
+    \\  --deadline D|T    start the turn within D (90s, 5m) or by the RFC 3339
+    \\                    instant T (2026-12-01T10:00:00Z); only the
+    \\                    `deadline` scheduler policy orders by it
     \\  --wake            resume a hibernated instance first
     \\  --detach          return once the turn is queued or started; it
     \\                    runs on after the client exits (follow it to
