@@ -45,10 +45,12 @@ pub const lock_file = "migrate.lock";
 const stage_suffix = ".migrate-tmp";
 const max_small: usize = 1 << 20;
 
-/// dx-env (ADR 0002 §1) moves session state to instances/<n>/sessions/.
-/// Until it lands the sessions step is not part of the format: a daemon
-/// without it knows formats up to 3 and refuses a dir a newer one moved on.
-pub const sessions_layout_landed = false;
+/// dx-env (ADR 0002 §1, daemon/session.zig) keeps session state in
+/// instances/<n>/sessions/. With it the sessions step is part of the
+/// format (4); a build without it knows formats up to 3 and refuses a dir
+/// a newer one moved on. The flag stays so a branch without dx-env can
+/// turn the step off in one place.
+pub const sessions_layout_landed = true;
 
 /// Highest format this build writes.
 pub fn targetVersion(sessions_layout: bool) u32 {
@@ -966,9 +968,9 @@ test "dry run reports every change and writes nothing" {
     try testing.expect(std.mem.indexOf(u8, log.buffered(), "would rewrite agents.claude") != null);
 }
 
-test "today's build: format 3, the sessions step is not run" {
-    try testing.expect(!sessions_layout_landed);
-    try testing.expectEqual(@as(u32, 3), current_version);
+test "dx-env landed: format 4; with the gate off the sessions step is not run" {
+    try testing.expect(sessions_layout_landed);
+    try testing.expectEqual(@as(u32, 4), current_version);
     var f = try Fixture.init();
     defer f.deinit();
     var o = f.opts();

@@ -957,7 +957,7 @@ Steps today:
 | 1 | `layout-v02` | nothing: the v0.1/v0.2 layout is checked and kept (`instances/<n>/agent.json` stays where v0.2 reads it) |
 | 2 | `journal-alpha1` | nothing: the journal itself reads a v0.1.0-alpha.1 single-slot `COMMIT` and reseals it on open |
 | 3 | `config-keys` | `pelican.toml`: `agents.turn_timeout` moves to `limits.turn_timeout` (dropped if `limits.turn_timeout` is already set to something other than 10m, since that wins), a non-empty `agents.claude = "..."` / `agents.codex = "..."` becomes `[agents.claude]` / `[agents.codex]` `command = "..."`. Comments and every other line are kept; the file is rewritten only if the result loads to exactly the same settings, otherwise it is left as is (the old keys still work) and the log says why |
-| 4 | `sessions` | not in this release: lands with per-session state (ADR 0002); creates `instances/<n>/sessions/default.json` from `agent.json` and keeps `agent.json` |
+| 4 | `sessions` | per-session state (ADR 0002, dx-env): `instances/<n>/sessions/default.json` is created from a v0.2 `agent.json` (every field kept; `agent.json` stays until the daemon next saves the session) unless it already exists |
 
 **Backups.** Every file a step rewrites is first copied to
 `<data dir>/migrate-backup/v<N>-<step>/` (the config under `config/`). The
@@ -967,7 +967,7 @@ config rewrite, copy the backup back.
 
 **Downgrade is not supported.** A daemon refuses to start on a data dir
 whose FORMAT is newer than it knows, and says so:
-`data dir ... is in format 4 ...; this binary ... knows formats up to 3.
+`data dir ... is in format 5 ...; this binary ... knows formats up to 4.
 Downgrade is not supported`. Nothing is touched. Run the newer binary
 again, or restore a copy of the data dir taken before the upgrade (stop the
 daemon, `cp -a` the data dir and the config). An unreadable FORMAT is
