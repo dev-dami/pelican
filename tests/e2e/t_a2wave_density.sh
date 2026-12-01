@@ -376,7 +376,7 @@ check "the mock received the REAL key of each provider ($n_anth Anthropic, $n_oa
 # starts, no other instance may start more than one turn. A FIFO-by-arrival
 # or unfair queue lets an instance with 3 queued turns pass twice.
 read -r b_n b_wall_p50 b_wait_max < <(jq -s -r '[.[] | select(.phase=="b")] as $b
-  | ($b | map(.end - .started) | sort) as $w
+  | ($b | map(select(.started != null) | .end - .started) | sort) as $w
   | "\($b|length) \($w[(($w|length)/2|floor)]) \($b | map(.waited_ms) | max)"' "$T")
 bound=$(( b_n * b_wall_p50 / KB * 3 / 2 + 30000 ))
 check "phase B fair: max queue wait ${b_wait_max} ms <= 1.5 x drain time + 30 s (${bound} ms)" test "${b_wait_max:-999999999}" -le "$bound"
@@ -412,7 +412,7 @@ check "env dumps of a sample ($envs_ok/$envs_n): only the gateway placeholder to
 
 # --- results table ------------------------------------------------------------------
 disk_kb="$(du -sk "$PELICAN_DATA_DIR/instances" 2>/dev/null | cut -f1)"
-pct() { jq -s -r --arg ph "$1" --argjson q "$2" --arg f "$3" '[.[] | select(.phase==$ph) | (if $f=="wait" then .waited_ms else .end - .started end)] | sort | .[((length-1)*$q|floor)] / 1000 | . * 10 | round / 10' "$T"; }
+pct() { jq -s -r --arg ph "$1" --argjson q "$2" --arg f "$3" '[.[] | select(.phase==$ph and .started != null) | (if $f=="wait" then .waited_ms else .end - .started end)] | sort | .[((length-1)*$q|floor)] / 1000 | . * 10 | round / 10' "$T"; }
 row() { # phase dur cpu_us
   local ph=$1 dur=$2 cus=$3 nt; nt="$(jq -s --arg ph "$ph" '[.[] | select(.phase==$ph)] | length' "$T")"
   printf '| %s | %s | %s | %s s | %.1f | %s / %s s | %s / %s s | %s |\n' "$ph" "$nt" "$(jq -r '"\(.limit_min)..\(.limit_max)"' "$work/sum-$ph.json")" "$dur" \

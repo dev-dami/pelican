@@ -400,6 +400,15 @@ pub fn Queue(comptime T: type) type {
             return e;
         }
 
+        /// Remove the entry at `i` as dispatched past a head that was
+        /// skipped (its kind did not fit memory): the cursor stays, so the
+        /// skipped head is still first in round-robin order next time,
+        /// instead of waiting a whole cycle behind the one dispatched
+        /// (a2-e2e: one memory refusal cost a claude turn ~60 s at N=200).
+        pub fn takeKeepCursor(q: *Self, i: usize) Entry {
+            return q.items.orderedRemove(i);
+        }
+
         /// Index of the oldest entry that arrived at or before `cutoff_ms`.
         pub fn expired(q: *const Self, cutoff_ms: i64) ?usize {
             for (q.items.items, 0..) |e, i| if (e.arrived_ms <= cutoff_ms) return i;
@@ -643,6 +652,26 @@ test "queue: busy instance's later entries never jump its head; remove and expir
     try testing.expectEqual(@as(?u32, 2), q.position(t3));
     try testing.expectEqual(@as(?usize, 0), try q.pick(arena.allocator(), {}, notBusy));
     try testing.expect(q.remove(999) == null);
+}
+
+test "queue: a head skipped for memory keeps its round-robin turn (takeKeepCursor)" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var q: Queue(u8) = .{};
+    defer q.deinit(gpa);
+    for ([_][]const u8{ "a", "m", "x", "m", "x", "a" }, 0..) |n, i| _ = try q.push(gpa, 10, n, @intCast(i), 0);
+    _ = q.take(0); // "a" dispatched: cursor at "a"
+    // Heads after "a": m, x. "m" does not fit; "x" is dispatched past it.
+    const hs = try q.heads(arena.allocator(), {}, notBusy, 16);
+    try testing.expectEqualStrings("m", q.items.items[hs[0]].inst);
+    _ = q.takeKeepCursor(hs[1]); // x
+    // Next round "m" is still first (with take() it would wrap behind "a").
+    const hs2 = try q.heads(arena.allocator(), {}, notBusy, 16);
+    try testing.expectEqualStrings("m", q.items.items[hs2[0]].inst);
+    _ = q.take(hs2[0]);
+    const hs3 = try q.heads(arena.allocator(), {}, notBusy, 16);
+    try testing.expectEqualStrings("x", q.items.items[hs3[0]].inst); // after "m"
 }
 
 test "queue: heads lists every instance's head in round-robin order (no head-of-line blocking)" {
