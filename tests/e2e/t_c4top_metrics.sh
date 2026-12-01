@@ -237,7 +237,7 @@ check "endpoint: unknown path 404, POST 405" bash -c 'test "$(curl -s -o /dev/nu
 # and the daemon keeps answering socket requests meanwhile.
 storm_codes="$work/storm.codes"
 spids=()
-for _ in $(seq 8); do (for _ in $(seq 40); do code -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT/metrics"; echo; done >>"$storm_codes") & spids+=($!); done
+for _ in $(seq 8); do (for _ in $(seq 40); do curl -s -o /dev/null --max-time 10 -w "%{http_code}\n" -H "Authorization: Bearer $TOK" "http://127.0.0.1:$MPORT/metrics"; done >>"$storm_codes") & spids+=($!); done
 t0=$(date +%s%N); P status >/dev/null 2>&1; st_rc=$?; t1=$(date +%s%N)
 wait "${spids[@]}"   # not a bare wait: the daemon and the mock are children too
 n200=$(grep -c '^200$' "$storm_codes"); n429=$(grep -c '^429$' "$storm_codes"); n503=$(grep -c '^503$' "$storm_codes")
