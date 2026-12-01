@@ -41,8 +41,13 @@ const cpark = cgroup.park;
 
 const MiB: u64 = 1 << 20;
 /// One memory.reclaim write asks for at most this much (a write blocks
-/// while the kernel pushes pages out: ~1-3 ms per MiB measured).
+/// while the kernel pushes pages out: 1-6 ms per MiB measured). The size
+/// is fitted to what is left of the pass budget at the measured rate
+/// (`chunkFor`), so a pass overshoots its budget by little.
 pub const reclaim_chunk: u64 = 16 * MiB;
+const reclaim_chunk_min: u64 = 1 * MiB;
+/// First write before any rate is known.
+const reclaim_chunk_first: u64 = 2 * MiB;
 /// memory.reclaim writes per pass, across every instance, stop once this
 /// much time went into them (a pass overshoots by at most one chunk).
 pub const reclaim_budget_ns: u64 = 20 * std.time.ns_per_ms;
@@ -73,6 +78,8 @@ pub const Rec = struct {
     reclaim_max_ns: u64 = 0,
     /// The reclaim failed or freed nothing: not retried until woken.
     reclaim_stop: bool = false,
+    /// Charge (resident + swap) when parked: the live size a wake restores.
+    parked_resident: u64 = 0,
 };
 
 pub const Park = struct {
@@ -82,6 +89,8 @@ pub const Park = struct {
     /// Longest reclaim pass so far (all instances, ns): `pelican status`
     /// debug and tests read it.
     max_pass_ns: u64 = 0,
+    /// Measured memory.reclaim cost (ns per MiB freed; 0 = not yet known).
+    ns_per_mib: u64 = 0,
     /// Test hooks.
     fail_thaw: bool = false,
     fail_marker: bool = false,
@@ -151,6 +160,17 @@ pub fn stateWord(m: *Modules, name: []const u8) ?[]const u8 {
 pub fn justWoken(m: *Modules, name: []const u8, now: i64) bool {
     const r = m.park.recs.get(name) orelse return false;
     return r.stage == .live and r.woke_ms > 0 and now - r.woke_ms < woke_grace_ms;
+}
+
+/// Snapshot view of a just-woken instance (state running): its memory as
+/// it was when parked, peak no higher, and no pressure from the read-back
+/// (swap-in faults are not growth), so its memory.high goes back to the
+/// live share without a pressure eviction of the instance just woken.
+pub fn liveView(m: *Modules, name: []const u8, gi: *governor.Instance) void {
+    const r = m.park.recs.get(name) orelse return;
+    gi.memory_current = @max(gi.memory_current, r.parked_resident);
+    gi.memory_peak = @max(gi.memory_current, @min(gi.memory_peak, r.parked_resident));
+    gi.psi = .{};
 }
 
 /// One pass of the ladder over every instance with a live program. Wakes
@@ -277,6 +297,7 @@ pub fn restore(m: *Modules) void {
                 const r = m.park.put(m.gpa, id) orelse continue;
                 r.stage = if (cpark.swapCurrent(g.?.*) > 0) .reclaimed else .parked;
                 r.since_ms = loop_mod.wallMs();
+                r.parked_resident = (cpark.memCurrent(g.?.*) catch 0) +| cpark.swapCurrent(g.?.*);
                 m.say("park: {s}: parked before the restart; taken back ({s}{s})", .{ id, @tagName(r.stage), if (storageHolds(m, id)) "; storage holds the freeze too" else "" });
             },
         }
@@ -314,8 +335,8 @@ fn park(m: *Modules, a: std.mem.Allocator, name: []const u8, then_reclaim: bool,
         };
     }
     const r = m.park.put(m.gpa, name) orelse return;
-    r.* = .{ .stage = .parked, .since_ms = loop_mod.wallMs() };
     const res = cpark.memCurrent(g.*) catch 0;
+    r.* = .{ .stage = .parked, .since_ms = loop_mod.wallMs(), .parked_resident = res +| cpark.swapCurrent(g.*) };
     m.say("park: {s}: parked (frozen, {d} MiB resident)", .{ name, res / MiB });
     publish(m, name, "parked", res, cpark.swapCurrent(g.*));
     if (then_reclaim) startReclaim(m, a, name, budget);
@@ -381,12 +402,18 @@ fn reclaimStep(m: *Modules, a: std.mem.Allocator, name: []const u8, budget: *Bud
             done = true;
             break;
         }
+        const ask = @min(cur - reclaim_floor, chunkFor(m.park.ns_per_mib, budget.limit_ns -| (budget.used_ns + spent)));
         const t0 = monoNs();
-        const got = cpark.reclaim(g.*, @min(cur - reclaim_floor, reclaim_chunk)) catch |e| {
+        const got = cpark.reclaim(g.*, ask) catch |e| {
             spent += monoNs() - t0;
             return reclaimFailed(m, name, r, @errorName(e));
         };
-        spent += monoNs() - t0;
+        const dt = monoNs() - t0;
+        spent += dt;
+        if (got.freed >= reclaim_chunk_min) {
+            const rate = dt / (got.freed / reclaim_chunk_min);
+            m.park.ns_per_mib = if (m.park.ns_per_mib == 0) rate else (m.park.ns_per_mib * 3 + rate) / 4;
+        }
         r.reclaim_freed += got.freed;
         if (got.freed == 0 or got.partial) {
             done = true;
@@ -405,6 +432,14 @@ fn reclaimStep(m: *Modules, a: std.mem.Allocator, name: []const u8, budget: *Bud
     r.stage = .reclaimed;
     m.say("park: {s}: reclaimed ({d} MiB resident, {d} MiB in swap; {d} MiB freed in {d} passes, longest pass {d} ms)", .{ name, left / MiB, sw / MiB, r.reclaim_freed / MiB, r.reclaim_passes, r.reclaim_max_ns / std.time.ns_per_ms });
     publish(m, name, "reclaimed", left, sw);
+}
+
+/// The next write's size: what the rest of the pass budget buys at the
+/// measured rate, between 1 MiB and reclaim_chunk.
+pub fn chunkFor(ns_per_mib: u64, left_ns: u64) u64 {
+    if (ns_per_mib == 0) return reclaim_chunk_first;
+    const mib = std.math.clamp(left_ns / ns_per_mib, 1, reclaim_chunk / MiB);
+    return mib * MiB;
 }
 
 fn reclaimFailed(m: *Modules, name: []const u8, r: *Rec, why: []const u8) void {
@@ -484,7 +519,7 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, name: []const u8, why: []const u8
     }
     if (storageHolds(m, name)) {
         // Storage keeps it frozen: park lets go, storage's release thaws.
-        r.* = .{ .stage = .live, .woke_ms = loop_mod.wallMs() };
+        r.* = .{ .stage = .live, .woke_ms = loop_mod.wallMs(), .parked_resident = r.parked_resident };
         _ = turn_mod.setMarker(m, name, marker, false);
         m.say("park: {s}: park released ({s}), but it is still frozen by its storage limit", .{ name, why });
         return .storage_holds;
@@ -498,7 +533,7 @@ pub fn wake(m: *Modules, a: std.mem.Allocator, name: []const u8, why: []const u8
     }
     const ms = (monoNs() - t0) / std.time.ns_per_ms;
     const now = loop_mod.wallMs();
-    r.* = .{ .stage = .live, .woke_ms = now };
+    r.* = .{ .stage = .live, .woke_ms = now, .parked_resident = r.parked_resident };
     _ = turn_mod.setMarker(m, name, marker, false);
     if (m.st.get(name)) |meta| meta.last_active_ms = now else |_| {}
     m.say("park: {s}: woken ({s}) in {d} ms{s}", .{ name, why, ms, if (did_prefetch) " with prefetch" else "" });
@@ -617,6 +652,15 @@ test "restart: each gap between marker, freeze, thaw and unlink" {
     // The program did not survive the restart: stale marker.
     try std.testing.expectEqual(Restore.drop_marker, restoreDecision(false, false));
     try std.testing.expectEqual(Restore.drop_marker, restoreDecision(false, true));
+}
+
+test "reclaim chunk: fitted to the budget left at the measured rate" {
+    try std.testing.expectEqual(2 * MiB, chunkFor(0, reclaim_budget_ns));
+    // 6 ms per MiB, 20 ms left: 3 MiB.
+    try std.testing.expectEqual(3 * MiB, chunkFor(6 * std.time.ns_per_ms, 20 * std.time.ns_per_ms));
+    // Fast swap: capped at reclaim_chunk; almost no time left: 1 MiB.
+    try std.testing.expectEqual(reclaim_chunk, chunkFor(100 * std.time.ns_per_us, 20 * std.time.ns_per_ms));
+    try std.testing.expectEqual(1 * MiB, chunkFor(6 * std.time.ns_per_ms, 1));
 }
 
 test "reclaim budget: a pass stops once its time is spent" {

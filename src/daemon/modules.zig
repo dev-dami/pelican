@@ -1708,6 +1708,9 @@ pub const Modules = struct {
                 gi.oom_kill = s.events_oom_kill;
                 gi.psi = .{ .some_avg10 = s.memory_pressure.some.avg10, .full_avg10 = s.memory_pressure.full.avg10 };
             } else |_| {};
+            // Just woken (park.zig): planned at its live size, not the
+            // parked one, and its swap-in pressure is not "busy" growth.
+            if (gi.state == .running and !in_turn) park_mod.liveView(self, id, &gi);
             try insts.append(a, gi);
         }
         var reqs: std.ArrayList(governor.Request) = .empty;

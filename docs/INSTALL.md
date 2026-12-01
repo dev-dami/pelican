@@ -573,8 +573,11 @@ swap_max = "2GiB"        # reclaim needs swap: host swap free and swap_max > 0
 Rules: `park_after` must be shorter than `hibernation.idle_timeout` (a parked
 instance is then exempt from idle hibernation), and `reclaim_after` is 0 or at
 least `park_after`. Without host swap, or with `instance.swap_max = 0` (the
-default), instances are only frozen. An `exec`, `turn` or `resume` wakes a
-parked instance (`pelican resume NAME` prints the wake time). Under memory
+default), instances are only frozen. An `exec`, `turn`, `resume` or action
+wakes a parked instance first (`pelican resume NAME` prints the wake time); if
+the thaw fails it is refused with "instance could not be woken: <reason>".
+`no_park` entries are instance names or a prefix with one trailing `*`; other
+glob syntax is rejected at load. Under memory
 pressure the daemon parks and reclaims idle programs before the governor
 evicts anything. `pelican list` / `status NAME` show `parked` or `reclaimed`
 and the resident memory; await `instance.parked` / `instance.woken` for

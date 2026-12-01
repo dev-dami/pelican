@@ -267,11 +267,11 @@ else
     st="$(P status p1 2>&1)"; grep -q '^state: *reclaimed' <<<"$st" && ok "status shows reclaimed" || { notok "status reclaimed"; diag "$st"; }
   else notok "reclaimed"; diag "$(grep park "$logf" | tail -5)"; fi
   P list 2>&1 | grep -q 'p1 .*reclaimed' && ok "list shows reclaimed" || { notok "list reclaimed"; diag "$(P list 2>&1)"; }
-  # Reclaim runs in small chunks under a per-pass time budget (20 ms of
-  # memory.reclaim writes, overshoot at most one 16 MiB chunk): the longest
-  # pass the daemon measured stays far under the old 256 MiB single write.
+  # Reclaim runs in chunks fitted to a per-pass time budget (20 ms of
+  # memory.reclaim writes at the measured rate): the longest pass the daemon
+  # measured stays near the budget (the old single 256 MiB write took ~1 s).
   lp="$(grep -o 'longest pass [0-9]* ms' "$logf" | awk '{print $3}' | sort -n | tail -1)"
-  if [[ -n $lp && $lp -le 100 ]]; then ok "reclaim never stalls the loop: longest pass $lp ms (<= 100)"; else notok "reclaim pass bound (longest pass: ${lp:-none} ms)"; diag "$(grep 'reclaimed' "$logf" | tail -3)"; fi
+  if [[ -n $lp && $lp -le 60 ]]; then ok "reclaim never stalls the loop: longest pass $lp ms (<= 60)"; else notok "reclaim pass bound (longest pass: ${lp:-none} ms)"; diag "$(grep 'reclaimed' "$logf" | tail -3)"; fi
 
   # ---- wake with prefetch (first run: payload checks) ----
   wake_cycle; rc=$?; k1=$WK; ev1="$work/woken.$k1"

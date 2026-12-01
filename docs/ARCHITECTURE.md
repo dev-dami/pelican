@@ -254,8 +254,20 @@ Policy: `src/governor/park.zig` (pure, unit-tested). Kernel helpers:
 
 Spike: wake of a reclaimed agent 36 s → 2.6 s with prefetch. Reclaim is
 skipped when the host has no free swap or `instance.swap_max` is 0 (the
-freeze stays). Each tick reclaims at most 256 MiB per instance (the write
-blocks the loop while pages go out); a larger heap continues next tick.
+freeze stays). Reclaim never stalls the loop: `memory.reclaim` is written in
+16 MiB chunks from the fast tick (every 50 ms while a reclaim runs), at most
+20 ms of writes per pass across all instances (a pass overshoots by one chunk
+at most; the daemon logs the longest pass). Only a reclaim that freed memory
+is reported `reclaimed`; a failed write or zero bytes freed leaves the
+instance `parked` (frozen) and is not retried until its next wake.
+
+- **Launch rule.** Nothing is started in a frozen group. `exec`, `turn`,
+  `resume` and actions into a running program wake a parked instance first;
+  a failed thaw refuses them ("instance could not be woken: ..."), and so
+  does a group still frozen afterwards (`cgroup.freeze` 1 or `cgroup.events`
+  frozen 1: storage, or another owner). A wake puts memory.high back at the
+  governor's live share before the prefetch (the plan sees the instance
+  running for 10 s after a wake, never idle at its parked size).
 
 - **Before eviction.** The daemon runs the ladder each tick *before* the
   governor plans. Under memory pressure (usage at the high watermark, or PSI
@@ -269,8 +281,16 @@ blocks the loop while pages go out); a larger heap continues next tick.
 - **Freeze ownership.** `cgroup.freeze` is one bit with two owners: storage
   (over quota) and park. Each records its own claim; the bit goes to 0 only
   when neither holds it. A wake never thaws a storage freeze, and a storage
-  release never thaws a parked instance. A park marker (`park-frozen` in the
-  instance dir) lets a restarted daemon take its freeze back.
+  release never thaws a parked instance; `resume` with a storage co-owner
+  reports "still frozen by storage limit". Park fsyncs its marker
+  (`park-frozen` in the instance dir) before it freezes, and parks nothing
+  when the marker cannot be written. At startup both owners' markers are
+  read back before any storage settle or wake: a frozen group with the park
+  marker is parked again (with parking off, the first tick wakes it); a
+  marker whose group is not frozen (the daemon died between marker and
+  freeze, or between thaw and unlink) is dropped. A parked program that
+  exits or is OOM-killed is parked no more (its emptied group is thawed
+  unless storage holds it). Park never claims a group frozen by anyone else.
 - **Status and events.** `list`/`status` show state `parked` or `reclaimed`
   and the resident memory; the list row also carries `park` and
   `swap_bytes`. Events: `instance.parked` (`stage` parked|reclaimed,
