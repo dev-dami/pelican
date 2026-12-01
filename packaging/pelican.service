@@ -14,11 +14,17 @@ Type=simple
 ExecStart=/usr/local/bin/pelican daemon --foreground
 Restart=on-failure
 RestartSec=2s
-# KillMode stays the default (control-group): stop, restart or a daemon crash
-# signals every process in the unit's cgroup tree, so instances and extension
-# grandchildren never outlive the daemon. Do not set KillMode=mixed, process
-# or none. No Environment= lines either: PELICAN_* overrides are for tests
-# only; configure the daemon in /etc/pelican/pelican.toml.
+# KillMode=mixed: a stop sends SIGTERM to the daemon alone (it hibernates its
+# instances and exits), then SIGKILL to whatever is left in the unit's cgroup
+# tree, so instances and extension grandchildren never outlive the daemon.
+# After a crash (kill -9) the SIGKILL comes at once. With the default
+# (control-group) every process got SIGTERM and systemd waited for all of
+# them; an instance's pid-namespace init ignores SIGTERM, so each crash cost
+# the whole TimeoutStopSec (32.6 s outage measured, 2.8 s with mixed, 2 s of it RestartSec). Never
+# set KillMode=process or none: instances would outlive the daemon.
+# No Environment= lines either: PELICAN_* overrides are for tests only;
+# configure the daemon in /etc/pelican/pelican.toml.
+KillMode=mixed
 TimeoutStopSec=30s
 
 # The daemon manages the cgroup subtree below its unit: per-instance children

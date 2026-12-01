@@ -151,10 +151,14 @@ checked before anything acts on it, so a bad path stops the run before
 | Isolation | `full` | `full`, `light` or `limits_only`; see below |
 
 **Root.** The unit sets `Delegate=yes`, so the daemon owns the cgroup subtree
-below its unit and can give each instance its own limits. It keeps the
-default `KillMode=control-group`: stopping, restarting or a crash of the
-daemon kills every process in that tree, instances included. Do not override
-`KillMode`. Agent instances (`spawn --agent`) need nothing after a restart:
+below its unit and can give each instance its own limits. It sets
+`KillMode=mixed`: a stop sends SIGTERM to the daemon alone (it hibernates its
+instances and exits), then SIGKILL to every process left in that tree,
+instances included; after a crash (`kill -9`) that SIGKILL comes at once, so
+systemd restarts the daemon in about 3 s (2 s of it `RestartSec`). With the
+default `control-group` mode a crash cost the whole `TimeoutStopSec` (about
+32 s), because an instance's pid-namespace init ignores SIGTERM. Never set
+`KillMode=process` or `none`: instances would outlive the daemon. Agent instances (`spawn --agent`) need nothing after a restart:
 idle ones stay turn-ready, and a turn that was running is reported as a
 failed turn (`<name>.agent.result`, `"error":"daemon restarted"`); send it
 again. The unit sets no `Environment=`; the `PELICAN_*` environment

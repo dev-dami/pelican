@@ -158,6 +158,38 @@ P destroy u1 >/dev/null 2>&1 || true
 stop_unit "$u.service"
 if pgrep -f -- "$mark" >/dev/null; then notok "unit stop left instance processes"; else ok "unit stop leaves no instance process"; fi
 
+# --- b3-proc: kill -9 of the daemon -> back within seconds, not ~30 s --------
+# Restart/RestartSec as shipped (put back for this case only). A running
+# instance's pid-namespace init ignores SIGTERM, so a unit whose stop waits
+# for it (KillMode=control-group: SIGTERM to every process, SIGKILL only
+# after TimeoutStopSec) is out for the whole TimeoutStopSec (32.6 s measured;
+# the shipped KillMode=mixed: 2.8 s).
+restart_props=()
+while IFS= read -r line; do restart_props+=("$line"); done < <(sed -n '/^\[Service\]/,/^\[/{/^\(Restart\|RestartSec\)=/p}' "$UNIT_FILE")
+u="ptunitk9$tag"
+start_unit "$u" "${restart_props[@]}"
+if wait_up "$u.service"; then
+  P spawn k9 --image minimal -- /bin/sh -c "while :; do sleep 1; done; : $mark" >/dev/null 2>&1
+  mpid="$(systemctl show -p MainPID --value "$u.service")"
+  t0=$(date +%s%N)
+  kill -9 "$mpid" 2>/dev/null
+  back=0
+  for _ in $(seq 600); do
+    np="$(systemctl show -p MainPID --value "$u.service")"
+    if [[ "$np" != 0 && "$np" != "$mpid" ]] && P status >/dev/null 2>&1; then back=1; break; fi
+    sleep 0.1
+  done
+  ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+  diag "kill -9 outage: ${ms} ms (back=$back)"
+  if [[ $back -eq 1 && $ms -lt 10000 ]]; then ok "kill -9 of the daemon: answering again after ${ms} ms (< 10 s)"
+  else notok "kill -9 of the daemon: outage ${ms} ms (back=$back)"; diag "$(tail -n 10 "$LOG" 2>/dev/null)"; fi
+  P list 2>/dev/null | grep -q '^k9' && P destroy k9 >/dev/null 2>&1
+else
+  notok "kill -9 case: daemon up"; diag "$(tail -n 20 "$LOG" 2>/dev/null)"
+fi
+stop_unit "$u.service"
+if pgrep -f -- "$mark" >/dev/null; then notok "kill -9 case left instance processes"; else ok "kill -9 case leaves no instance process"; fi
+
 # --- B3: ProtectKernelLogs=yes -> the real step reaches the client -----------
 u="ptunitkl$tag"
 start_unit "$u" ProtectKernelLogs=yes
