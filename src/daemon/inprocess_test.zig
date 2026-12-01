@@ -32,6 +32,12 @@ const Fake = struct {
     turn_limit: u32 = 1,
     turn_live: u32 = 0,
     turns_started: std.atomic.Value(u32) = .init(0),
+    /// jf2-turn: a turn whose prompt is "flood" writes ~24 MB of text,
+    /// one text_delta event per stdout chunk.
+    flood: bool = false,
+    /// jf2-quota: set from the test thread: exec_stop answers for every
+    /// instance (a storage freeze).
+    stop_execs: std.atomic.Value(bool) = .init(false),
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -50,7 +56,15 @@ const Fake = struct {
         .turn = turn,
         .turn_slots = turnSlots,
         .turn_check = turnCheck,
+        .fast_tick = fastTick,
+        .exec_stop = execStop,
     };
+    fn fastTick(_: *anyopaque, _: std.mem.Allocator) i64 {
+        return 10;
+    }
+    fn execStop(p: *anyopaque, _: std.mem.Allocator, _: []const u8) ?[]const u8 {
+        return if (me(p).stop_execs.load(.acquire)) "exec stopped: instance frozen: storage limit exceeded" else null;
+    }
     const sink_vt: be.TurnSink.VTable = .{ .stdout = sinkOut, .stderr = sinkErr, .finish = sinkFinish };
     fn indexOf(self: *Fake, name: []const u8) ?usize {
         for (self.names.items, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
@@ -60,7 +74,11 @@ const Fake = struct {
         _ = caller;
         const self = me(p);
         if (self.indexOf(req.name) == null) return be.fail(be.TurnHandle, protocol.code.not_found, "no such instance");
-        const child = std.process.spawn(testing.io, .{ .argv = &.{ "sleep", req.prompt }, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.TurnHandle, a, "fake", "spawn", e);
+        self.flood = std.mem.eql(u8, req.prompt, "flood");
+        const flood_argv = [_][]const u8{ "/bin/sh", "-c", "head -c 24000000 /dev/zero | tr '\\0' a" };
+        const sleep_argv = [_][]const u8{ "sleep", req.prompt };
+        const argv: []const []const u8 = if (self.flood) &flood_argv else &sleep_argv;
+        const child = std.process.spawn(testing.io, .{ .argv = argv, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe }) catch |e| return be.fromError(be.TurnHandle, a, "fake", "spawn", e);
         const pfd = linux.pidfd_open(child.id.?, 0);
         self.turn_live += 1;
         _ = self.turns_started.fetchAdd(1, .acq_rel);
@@ -71,10 +89,14 @@ const Fake = struct {
         } };
     }
     fn sinkOut(p: *anyopaque, a: std.mem.Allocator, bytes: []const u8) []const be.Event {
-        _ = p;
-        _ = a;
-        _ = bytes;
-        return &.{};
+        const self = me(p);
+        if (!self.flood) return &.{};
+        var o = protocol.Obj.init(a);
+        o.str(a, "instance", "f") catch return &.{};
+        o.str(a, "text", a.dupe(u8, bytes) catch return &.{}) catch return &.{};
+        const evs = a.alloc(be.Event, 1) catch return &.{};
+        evs[0] = .{ .topic = "f.agent.text_delta", .source = "pelican", .payload = o.value() };
+        return evs;
     }
     fn sinkErr(p: *anyopaque, bytes: []const u8) void {
         _ = p;
@@ -652,6 +674,46 @@ test "in-process daemon: exec cancelled by disconnect is killed and reaped" {
     }
 }
 
+fn collectExec(c: *Conn, id: u64, out: *std.ArrayList(u8)) !protocol.Response {
+    while (true) {
+        const m = try c.recv();
+        switch (m) {
+            .chunk => |ch| if (ch.stream == .stdout) try out.appendSlice(testing.allocator, ch.data),
+            .response => |r| {
+                try testing.expectEqual(id, r.id);
+                return r;
+            },
+            else => return error.Unexpected,
+        }
+    }
+}
+
+test "jf2-quota r1: a storage stop keeps the exit status and output of a leader that already exited" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    // The leader exits 3 at once; a background child keeps the pipes open
+    // (as frozen descendants would), so the exec has not settled.
+    const id = try c.send(.exec, try execParams(&c, &.{ "/bin/sh", "-c", "echo hi; sleep 1 & exit 3" }));
+    const ts: linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
+    hs.fake.stop_execs.store(true, .release);
+    defer hs.fake.stop_execs.store(false, .release);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const r = try collectExec(&c, id, &out);
+    try testing.expect(r.@"error" == null);
+    try testing.expectEqual(@as(u64, 3), protocol.getU64(r.result, "exit_code").?);
+    try testing.expectEqualStrings("hi\n", out.items);
+    // A leader still running is killed and answered with the reason.
+    const id2 = try c.send(.exec, try execParams(&c, &.{ "/bin/sleep", "30" }));
+    var out2: std.ArrayList(u8) = .empty;
+    defer out2.deinit(testing.allocator);
+    const r2 = try collectExec(&c, id2, &out2);
+    try testing.expect(std.mem.indexOf(u8, r2.@"error".?.message, "instance frozen") != null);
+}
+
 test "in-process daemon: exec registration failure kills and reaps; wait error is an error" {
     var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() } });
     defer hs.stop();
@@ -1125,6 +1187,40 @@ test "in-process daemon: queued turns wait idle-safe, start deferred, and never 
     _ = try turnUntil(&c1, hold2);
     nap(200);
     try testing.expectEqual(before, hs.fake.turns_started.load(.acquire));
+}
+
+test "jf2-turn: a turn client that stops reading under an event flood keeps its turn; deltas are coalesced and a notice says so" {
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .tick_ms = 50 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    try spawnName(&c, "f");
+    const id = try c.send(.turn, try turnParams(&c, "f", "flood", false));
+    // Read nothing while ~24 MB of events (3x max_out) are produced.
+    nap(2500);
+    var notices: u32 = 0;
+    var coalesced: u32 = 0;
+    var deltas: u32 = 0;
+    while (true) {
+        _ = c.arena.reset(.retain_capacity);
+        switch (try c.recv()) {
+            .event => |e| if (e.id == id) {
+                if (std.mem.endsWith(u8, e.topic, ".agent.notice")) notices += 1;
+                if (std.mem.endsWith(u8, e.topic, ".agent.text_delta")) {
+                    deltas += 1;
+                    if (protocol.getBool(e.payload orelse .null, "coalesced") orelse false) coalesced += 1;
+                }
+            },
+            .response => |r| if (r.id == id) {
+                try testing.expect(r.@"error" == null);
+                break;
+            },
+            else => {},
+        }
+    }
+    try testing.expect(deltas > 0);
+    try testing.expect(notices >= 1);
+    try testing.expect(coalesced >= 1);
 }
 
 test "in-process daemon: a detached queued turn dropped by hibernate emits turn.error; a non-fitting head does not block others" {

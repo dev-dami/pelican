@@ -496,4 +496,5 @@ test "fd budget per rung" {
 test {
     std.testing.refAllDecls(@This());
     _ = impl;
+    _ = @import("submounts.zig");
 }

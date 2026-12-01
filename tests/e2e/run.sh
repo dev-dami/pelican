@@ -11,6 +11,8 @@ if [[ ! -x "$PELICAN" ]]; then
   exit 2
 fi
 export PELICAN
+# Long-running tests (t_a2wave_density) run a reduced rung under the runner.
+export PELICAN_E2E_RUNNER=1
 
 # As root the full rung maps instance root onto security.sandbox_user: one
 # temp account for the whole run, never pelican-sandbox. Tests that start a

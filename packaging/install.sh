@@ -361,6 +361,18 @@ load_state() {
 				# subuid and subgid: the one thing that lets --purge remove it.
 				if (nsub++) bad("more than one subid_created line")
 				if (val !~ /^[0-9]+:[0-9]+$/ || length(val) > 21) bad("bad subid_created " val)
+			} else if (key == "config_range_added") {
+				# The uid_range line this script added to a config it did not
+				# install: --purge removes exactly that line.
+				if (ncra++) bad("more than one config_range_added line")
+				if (val !~ /^[0-9]+:[0-9]+$/ || length(val) > 21) bad("bad config_range_added " val)
+			} else if (key == "config_range_orig") {
+				# The original uid_range line (hex) of a config this script
+				# filled in place: --purge puts it back.
+				if (ncro++) bad("more than one config_range_orig line")
+				if (val !~ /^([0-9a-f][0-9a-f])+$/ || length(val) > 2048) bad("bad config_range_orig")
+			} else if (key == "config_section_added") {
+				if (val != "1") bad("bad " key " " val)
 			} else if (key == "subuid_newfile" || key == "subgid_newfile") {
 				if (val != "1") bad("bad " key " " val)
 			} else if (key == "config_sum") {
@@ -690,6 +702,70 @@ config_uid_plan() {
 			if (!nsec) printf "\n[security]\nuid_range = \"%s\"   # set by install.sh: the pelican entry it added to /etc/subuid and /etc/subgid\n", ENVIRON["R"]
 		}' "$1"
 }
+# range_line RANGE: the uid_range line config_uid_plan adds (kept in step).
+range_line() {
+	printf 'uid_range = "%s"   # set by install.sh: the pelican entry it added to /etc/subuid and /etc/subgid' "$1"
+}
+
+# hex_enc STRING / hex_dec HEX: a config line kept in the install record
+# (one key value per line, so any byte of the line goes as hex).
+hex_enc() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+hex_dec() {
+	H="$1" LC_ALL=C awk 'BEGIN {
+		h = ENVIRON["H"]; d = "0123456789abcdef"
+		for (i = 1; i < length(h); i += 2) printf "%c", (index(d, substr(h, i, 1)) - 1) * 16 + index(d, substr(h, i + 1, 1)) - 1
+	}'
+}
+
+# no_eol FILE: FILE does not end in a newline (and is not empty).
+no_eol() { [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; }
+
+# config_range_purge: take the recorded uid_range line (and the [security]
+# header this script added with it, if nothing else went into that section)
+# back out of a config that stays, or, where this script filled the admin's
+# own `uid_range = ""` line in place, put that line back as it was. A config
+# edited since keeps any line that is no longer exactly ours. A config
+# without a final newline keeps it that way.
+range_purged=0
+config_range_purge() {
+	[ -n "$conf_range_added" ] || return 0
+	[ -f "$CONF" ] && [ ! -L "$CONF" ] || return 0
+	_orig=
+	[ -z "$conf_range_orig" ] || _orig=$(hex_dec "$conf_range_orig")
+	_prc=0
+	L=$(range_line "$conf_range_added") S=$conf_section_added O=$_orig R=$conf_range_added awk '
+		{ l[NR] = $0 }
+		END {
+			want = ENVIRON["L"]; o = ENVIRON["O"]
+			if (o != "") { want = o; sub(/"[^"\\]*"/, "\"" ENVIRON["R"] "\"", want) }
+			for (i = 1; i <= NR; i++) if (l[i] == want) { k = i; break }
+			if (!k) exit 3
+			if (o != "") l[k] = o
+			else {
+				drop[k] = 1
+				if (ENVIRON["S"] == "1" && k > 1 && l[k - 1] == "[security]" && (k == NR || l[k + 1] ~ /^[ \t]*\[/)) {
+					drop[k - 1] = 1
+					if (k > 2 && l[k - 2] == "") drop[k - 2] = 1
+				}
+			}
+			for (i = 1; i <= NR; i++) if (!drop[i]) print l[i]
+		}' "$CONF" >"$WORK/conf.purged" || _prc=$?
+	if [ "$_prc" = 3 ]; then
+		say "$CONF no longer has the uid_range line install.sh added; nothing to take out"
+		range_purged=1
+		return 0
+	fi
+	[ "$_prc" = 0 ] || { warn "could not read $CONF to remove the uid_range line install.sh added"; RC=1; return 0; }
+	if no_eol "$CONF" && [ -s "$WORK/conf.purged" ]; then truncate -s -1 "$WORK/conf.purged"; fi
+	if subid_replace "$CONF" "$WORK/conf.purged"; then
+		range_purged=1
+		if [ -n "$_orig" ]; then say "restored the uid_range line install.sh filled in $CONF"; else say "removed the uid_range line install.sh added from $CONF"; fi
+	else
+		warn "could not remove the uid_range line install.sh added from $CONF; remove it by hand: $(range_line "$conf_range_added")"
+		RC=1
+	fi
+}
+
 # config_set_range: set security.uid_range in CONF to SUBID_CREATED when the
 # config is a plain file that leaves it unset, the edit is safe, and the
 # edited file passes the binary's own config check; else say what to add.
@@ -713,7 +789,30 @@ config_set_range() {
 		return 0
 	fi
 	_was_sum=$(sum "$CONF")
+	# A line (and maybe a [security] section) this script adds is recorded,
+	# so --purge can take exactly that back out of a config it keeps.
+	_added=0 _sec=0
+	if grep -qxF "$(range_line "$SUBID_CREATED")" "$WORK/conf" && ! grep -qxF "$(range_line "$SUBID_CREATED")" "$CONF"; then
+		_added=1
+		grep -Eq '^[ 	]*\[[ 	]*security[ 	]*\]' "$CONF" || _sec=1
+	fi
+	# The admin's own `uid_range = ""` filled in place: the original line
+	# is recorded, so --purge puts it back.
+	_orig=
+	if [ "$_added" = 0 ]; then
+		_orig=$(grep -E '^[ 	]*uid_range[ 	]*=' "$CONF" | head -n 1)
+		if [ -n "$_orig" ] && grep -qxF -- "$_orig" "$WORK/conf"; then _orig=; fi
+	fi
+	# A config without a final newline keeps it that way.
+	if no_eol "$CONF"; then truncate -s -1 "$WORK/conf"; fi
 	subid_replace "$CONF" "$WORK/conf" || die "could not write $CONF"
+	if [ "$_added" = 1 ]; then
+		CONF_RANGE_ADDED=$SUBID_CREATED CONF_SECTION_ADDED=$_sec CONF_RANGE_ORIG=
+		write_state
+	elif [ -n "$_orig" ]; then
+		CONF_RANGE_ADDED=$SUBID_CREATED CONF_SECTION_ADDED=0 CONF_RANGE_ORIG=$(hex_enc "$_orig")
+		write_state
+	fi
 	# A config unchanged since install stays "unchanged" for --uninstall.
 	if [ -n "$CONFIG_SUM" ] && [ "$CONFIG_SUM" = "$_was_sum" ]; then CONFIG_SUM=$(sum "$CONF"); fi
 	say "set security.uid_range = \"$SUBID_CREATED\" in $CONF"
@@ -980,7 +1079,11 @@ if [ "$UNINSTALL" = 1 ]; then
 		subid_created=$(state_get subid_created)
 		subuid_newfile=$(state_get subuid_newfile)
 		subgid_newfile=$(state_get subgid_newfile)
+		conf_range_added=$(state_get config_range_added)
+		conf_section_added=$(state_get config_section_added)
+		conf_range_orig=$(state_get config_range_orig)
 	else
+		conf_range_added= conf_section_added= conf_range_orig=
 		# No record: remove only the known files, and only when told to.
 		files= dirs= config_sum= group_created= sandbox_created=
 		group_gid= sandbox_uid= sandbox_gid= rec_rundir= data_created=
@@ -1125,6 +1228,8 @@ if [ "$UNINSTALL" = 1 ]; then
 	elif [ -e "$CONF" ]; then
 		say "kept $CONF (not installed by this script)"
 	fi
+	# A kept config loses the uid_range line this script added to it.
+	if [ "$PURGE" = 1 ] && [ -e "$CONF" ]; then config_range_purge; fi
 	if [ "$PURGE" = 1 ]; then purge_runtime; fi
 	PURGED=0
 	if [ "$PURGE" = 1 ] && [ "$ACCT_FAIL" = 1 ]; then
@@ -1162,6 +1267,13 @@ if [ "$UNINSTALL" = 1 ]; then
 			done
 			if [ -n "$rec_rundir" ]; then printf 'rundir %s\n' "$rec_rundir"; fi
 			if [ -n "$data_created" ]; then printf 'data_created %s\n' "$data_created"; fi
+			# The uid_range line still in a kept config stays recorded, so
+			# a later --uninstall --purge can take it out.
+			if [ -n "$conf_range_added" ] && [ "$range_purged" = 0 ] && [ -e "$CONF" ]; then
+				printf 'config_range_added %s\n' "$conf_range_added"
+				if [ "$conf_section_added" = 1 ]; then printf 'config_section_added 1\n'; fi
+				if [ -n "$conf_range_orig" ]; then printf 'config_range_orig %s\n' "$conf_range_orig"; fi
+			fi
 			if [ "$self_kept" = 1 ]; then printf 'file %s\n' "$SELF"; fi
 			if [ -n "$subid_created" ]; then
 				printf 'subid_created %s\n' "$subid_created"
@@ -1232,6 +1344,9 @@ DATA_CREATED=$OLD_DATA_CREATED
 SUBID_CREATED=$(state_get subid_created)
 SUBUID_NEWFILE=$(state_get subuid_newfile)
 SUBGID_NEWFILE=$(state_get subgid_newfile)
+CONF_RANGE_ADDED=$(state_get config_range_added)
+CONF_SECTION_ADDED=$(state_get config_section_added)
+CONF_RANGE_ORIG=$(state_get config_range_orig)
 if [ -n "$OLD_RUNDIR" ] && [ "$OLD_RUNDIR" != "$RUNDIR" ]; then
 	die "the install record says the daemon's run dir is $OLD_RUNDIR, but this run resolves $RUNDIR (XDG_RUNTIME_DIR or --runtime-unit differs); re-run with the same environment and flags, or uninstall first"
 fi
@@ -1247,6 +1362,11 @@ state_body() {
 	done >"$WORK/oldfiles"
 	printf '%s' "$NEWFILES" | cat "$WORK/oldfiles" - | awk 'NF && !seen[$0]++ { print "file " $0 }'
 	[ -n "$CONFIG_SUM" ] && printf 'config_sum %s\n' "$CONFIG_SUM"
+	if [ -n "$CONF_RANGE_ADDED" ]; then
+		printf 'config_range_added %s\n' "$CONF_RANGE_ADDED"
+		if [ "$CONF_SECTION_ADDED" = 1 ]; then printf 'config_section_added 1\n'; fi
+		if [ -n "$CONF_RANGE_ORIG" ]; then printf 'config_range_orig %s\n' "$CONF_RANGE_ORIG"; fi
+	fi
 	printf 'rundir %s\n' "$RUNDIR"
 	if [ -n "$DATA_CREATED" ]; then printf 'data_created %s\n' "$DATA_CREATED"; fi
 	if [ "$GROUP_CREATED" = 1 ] && [ -n "$GROUP_GID" ]; then printf 'group_created 1\ngroup_gid %s\n' "$GROUP_GID"; fi
@@ -1466,8 +1586,10 @@ start_unit() {
 		START_RC=1
 		return 0
 	fi
+	# PELICAN_START_WAIT bounds the whole wait: settling and health check.
 	_deadline=${PELICAN_START_WAIT:-15} _settle=${PELICAN_START_SETTLE:-3}
-	_waited=0 _streak=0 _pid0= _r0=
+	START_T0=$(date +%s)
+	_streak=0 _pid0= _r0=
 	while :; do
 		_show=$(systemctl $_sc show -p ActiveState -p NRestarts -p MainPID "$SVC" 2>/dev/null) || _show=
 		_st=$(printf '%s\n' "$_show" | sed -n 's/^ActiveState=//p')
@@ -1480,6 +1602,7 @@ start_unit() {
 			if [ "$_pid" = "$_pid0" ]; then _streak=$((_streak + 1)); else _streak=1 _pid0=$_pid; fi
 			if [ "$_streak" -gt "$_settle" ]; then
 				say "$SVC is enabled and active"
+				health_check
 				return 0
 			fi
 			;;
@@ -1487,12 +1610,60 @@ start_unit() {
 		"") _why="systemctl show gave no state"; break ;;
 		*) _streak=0 ;;
 		esac
-		if [ "$_waited" -ge "$_deadline" ]; then _why="not settled active after ${_deadline}s (state: $_st)"; break; fi
+		if [ $(($(date +%s) - START_T0)) -ge "$_deadline" ]; then _why="not settled active after ${_deadline}s (state: $_st)"; break; fi
 		sleep 1
-		_waited=$((_waited + 1))
 	done
 	warn "$SVC did not stay running: $_why; see: systemctl ${_sc:+$_sc }status $SVC"
 	warn "and: journalctl ${_sc:+$_sc }-u $SVC -n 50"
+	START_RC=1
+}
+
+# health_check: a unit that stays up is not yet a working daemon. Ask it
+# (`pelican status --json` on the run dir's socket, within what is left of
+# PELICAN_START_WAIT since start_unit began): no answer, or `launch.ok`
+# false (full instance launches are refused: an unusable uid range, a
+# failed startup launch probe), fails the install with the reason. Other
+# degraded notes are passed on as warnings.
+START_T0=
+health_check() {
+	# PELICAN_START_HEALTH=0: skip (a stand-in service manager that runs no daemon).
+	if [ "${PELICAN_START_HEALTH:-1}" = 0 ]; then say "skipped the daemon health check (PELICAN_START_HEALTH=0)"; return 0; fi
+	_hend=$((${START_T0:-$(date +%s)} + ${PELICAN_START_WAIT:-15}))
+	while :; do
+		_left=$((_hend - $(date +%s)))
+		[ "$_left" -ge 1 ] || _left=1
+		[ "$_left" -le 10 ] || _left=10
+		if command -v timeout >/dev/null 2>&1; then _hto="timeout $_left"; else _hto=; fi
+		if _hout=$(PELICAN_SOCKET="$RUNDIR/pelican.sock" $_hto "$BIN" status --json 2>&1 </dev/null); then break; fi
+		if [ "$(date +%s)" -ge "$_hend" ]; then
+			warn "$SVC is running but its daemon does not answer \`pelican status\` on $RUNDIR/pelican.sock: $(printf '%s\n' "$_hout" | head -n 1)"
+			START_RC=1
+			return 0
+		fi
+		sleep 1
+	done
+	_hj=$(printf '%s' "$_hout" | tr -d '\n')
+	# Degraded notes (strings of the "degraded" array) as warnings.
+	printf '%s\n' "$_hj" | sed -n 's/.*"degraded"[ ]*:[ ]*\[\([^]]*\)\].*/\1/p' | sed 's/^[ ]*"//; s/"[ ]*$//; s/"[ ]*,[ ]*"/\n/g' |
+		while IFS= read -r _l; do [ -z "$_l" ] || warn "daemon degraded: $_l"; done
+	_hl=$(printf '%s\n' "$_hj" | sed -n 's/.*"launch"[ ]*:[ ]*{\([^}]*\)}.*/\1/p')
+	case "$_hl" in
+	*'"ok"'*true*)
+		say "pelican status: daemon healthy (full launches work)"
+		return 0
+		;;
+	"")
+		warn "$SVC answers, but \`pelican status --json\` has no launch field: $(printf '%s\n' "$_hout" | head -n 1)"
+		START_RC=1
+		return 0
+		;;
+	esac
+	_hr=$(printf '%s\n' "$_hl" | sed -n 's/.*"reason"[ ]*:[ ]*"\(.*\)"[ ]*$/\1/p')
+	warn "the daemon refuses every full-rung instance launch: ${_hr:-no reason given}"
+	case "$_hr" in
+	"uid range"*) warn "the uid range is unusable; fix security.uid_range (or the pelican entry of /etc/subuid and /etc/subgid) and restart $SVC" ;;
+	*) warn "see \`pelican doctor\` and: journalctl -u $SVC -n 50" ;;
+	esac
 	START_RC=1
 }
 
@@ -1561,6 +1732,6 @@ if [ -f "$SELF" ]; then
 fi
 [ "$START_RC" = 0 ] && say "done. Check the host with: $BIN doctor"
 if [ "$START_RC" != 0 ]; then
-	warn "installed, but the service is not running (see above)"
+	warn "installed, but the service is not running or not healthy (see above)"
 	exit 1
 fi

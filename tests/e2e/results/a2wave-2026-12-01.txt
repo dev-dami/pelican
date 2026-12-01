@@ -1,0 +1,32 @@
+# a2wave density run 2026-12-01T02:08:06Z (root, rung: full)
+# host: 4 CPUs, 7941 MB RAM, load 5.89 8.30 11.72 at end; kernel 6.8.0-151-generic
+# claude 2.1.333 (Claude Code), codex codex-cli 0.171.0; mock: 3 s stream + 1 Bash tool call per turn
+# N=200 agents (half claude, half codex), host.memory=1200MiB, network=deny via the credential gateway, PSI gate max 0 (0 = off)
+# phase a: wave, each agent 2-3 turns at random times over 480s, auto K; phase b: 60 agents x 3 turns (submitted together) within 45 s, max_live_turns=8
+
+| phase | turns | K | duration | turns/min | queue wait p50 / p95 | turn wall p50 / p95 | CPU-s/turn measured |
+|---|---|---|---|---|---|---|---|
+| a | 504 | 8..19 | 498 s | 60.7 | 1.3 / 14.8 s | 10.4 / 14.5 s | 1.94 |
+| b | 180 | 8..8 | 221 s | 48.9 | 76.3 / 160 s | 10.1 / 12.6 s | 2.05 |
+
+| metric | value |
+|---|---|
+| failed turns | 0 |
+| spawn --agent x200 | 38024 ms (190 ms each, 8 parallel clients) |
+| peak RAM, pelican cgroup (memory.peak) | 976 MiB (max memory.current sampled: a 975 MiB, b 901 MiB) |
+| live turns max (sampler) | a 14, b 8 |
+| auto K after phase a | {"limit":12,"k_memory":14,"k_cpu":12,"binding":"cpu","c_turn_ms":2265,"m_live":86774127,"t_turn_ms":9631,"learned_turns":504} |
+| learned after phase b | {"limit":8,"c_turn_ms":1855,"m_live":68186957,"t_turn_ms":9834,"learned_turns":684} |
+| CPU-s/turn learned (c_turn) vs measured | 1.855 vs a 1.94, b 2.05 (instances' cgroups, cpu.stat) |
+| memory stall (instances' memory.pressure full) per turn | a 0 s, b 0 s |
+| status samples with the PSI gate held | a 0/240, b 0/109 |
+| phase b max wait / max turns one instance started while another's next turn was ready | 171101 ms / 1 (120 windows, daemon order) |
+| disk per agent | 842 KiB (data/instances total 164 MiB) |
+| resumed turns checked (session + mock history) | 484 |
+
+# Run notes (a2-e2e fix round 1): commit cf4dabd, root, shared host. TAP 35/35, runtime 785 s.
+# Since the first published run: turn reservation fixed at admission and checked against the
+# governor's floor pool; a memory-skipped queue head keeps its round-robin place (before: one
+# skip cost a full cycle, max 2 bypasses); connection cap 128 -> 4096 (before: 24 of 180 burst
+# clients refused "busy"). Before the turn memory floor (agent/a2-admit @ d37e90d): 6/494 claude
+# turns timed out at 300 s under memory.high 67-90 MiB.
