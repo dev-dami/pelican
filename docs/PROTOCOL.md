@@ -241,7 +241,7 @@ running without them.
 `turns` (card a2-admit, when the backend runs agent turns): `live`, `limit`
 (K), `queued`, `max_queued`, `k_memory`, `k_cpu`, `binding`
 (`config`\|`memory`\|`cpu`), learned `m_live` (bytes), `c_turn_ms`,
-`t_turn_ms`, `learned_turns`, `cpus`, `cpu_psi` / `memory_psi` (some avg10
+`t_turn_ms`, `learned_turns`, `cpus`, `cpu_psi` / `memory_psi` (full avg10
 %, null = unknown) and `gate` (`open` or why turns wait). The same numbers
 appear as `turns: ...` lines in `details`.
 
