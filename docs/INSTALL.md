@@ -549,15 +549,19 @@ the strongest mechanism it has; `pelican status` says which:
   write` counts its bytes at once and asks for a rescan. Between scans a
   write watch reads each running instance's cgroup write counter
   (`io.stat` wbytes + `memory.stat` file_dirty) every 50 ms while it
-  writes (500 ms while quiet); once it has written a quarter of what is
-  left under its limit (at least 1 MiB), it is rescanned and, if over,
-  frozen at once. The residual overshoot is about what the instance can
-  write in one watch interval plus one scan of its tree (50 ms + scan
-  time at its write rate; [observed] six parallel `dd` writers against
-  64MiB on this host: see `tests/e2e/t_jf2quota_home.sh`); no single file
-  passes the limit (RLIMIT_FSIZE). Without an instance cgroup (rootless
-  without delegation) there is no write counter and only the 2 s rescans
-  apply; `fallocate` reserves blocks without dirtying pages, so it is seen
+  writes; a quiet one is checked every 100 ms by `memory.current` alone
+  (page-cache writes raise it) and in full every 500 ms. Once it has
+  written a quarter of what is left under its limit (at least 1 MiB), it
+  is rescanned and, if over, frozen at once. An instance in an agent turn
+  counts as running. The residual overshoot is what the instance writes
+  in one watch interval plus one scan of its tree, at its write rate:
+  about rate x (50 to 150 ms + scan time). Measured here (six parallel
+  `dd` writers, 256 MiB memory limit, against 64MiB): 70 to 110 MiB at the
+  freeze (it was 361 MiB with scans alone); a turn writing 80 MiB into
+  `$HOME`: 65 to 80 MiB. No single file passes the limit (RLIMIT_FSIZE).
+  Without an instance cgroup (rootless without delegation) there is no
+  write counter and only the 2 s rescans apply; `fallocate` reserves
+  blocks without dirtying pages, so it is seen
   only by the next rescan. A scan that
   cannot finish counts against the instance: a tree deeper than the cap at
   once, any other error after 3 failures in a row (`status` and the event

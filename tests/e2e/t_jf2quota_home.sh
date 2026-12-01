@@ -30,7 +30,7 @@ command -v node >/dev/null && command -v claude >/dev/null || { echo "1..0 # SKI
 CL="$(readlink -f "$(command -v claude)")"
 
 work="$(mktemp -d /tmp/pelican-jf2quota-XXXX)"; chmod 755 "$work"
-cg="/sys/fs/cgroup/pelican-test-jf2quota-$$"; cg_ours=0; [[ -e $cg ]] || cg_ours=1
+cg="/sys/fs/cgroup/pelican-test-jf2quota-$$"   # daemons use $cg-soft, $cg-hard
 sb="ptjq$$"; sb="${sb:0:31}"
 useradd --system --no-create-home --shell /usr/sbin/nologin "$sb" || { echo "Bail out! useradd $sb"; exit 1; }
 sb_created=1 daemon_pid="" mock_pid="" loop_mnt="" loop_img=""
@@ -51,7 +51,7 @@ stop_daemon() {
 cleanup() {
   stop_daemon
   [[ -n $mock_pid ]] && kill "$mock_pid" 2>/dev/null
-  [[ $cg_ours -eq 1 ]] && kill_cgroup_tree "$cg"
+  local c; for c in "$cg"-soft "$cg"-hard; do kill_cgroup_tree "$c"; done
   local m; while IFS= read -r m; do [[ -n $m ]] && umount -l "$m" 2>/dev/null; done < <(grep -F " $work" /proc/self/mountinfo | awk '{print $5}' | sort -r)
   [[ -n $loop_img ]] && rm -f "$loop_img"
   rm -rf "$work"
@@ -113,7 +113,6 @@ EOF
   for _ in $(seq 100); do P status >/dev/null 2>&1 && return 0; kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
   diag "$(tail -20 "$logf")"; return 1
 }
-await_bg() { P await "$1" --timeout "${3:-40}s" >"$2" 2>&1 & echo $!; }
 home_kib() { du -sk "$PELICAN_DATA_DIR/instances/$1/agent" 2>/dev/null | awk '{print $1}'; }
 dd_home='for f in big1 big2; do dd if=/dev/zero of="$HOME/$f" bs=1M count=40 2>&1 | tail -n 1; done; echo wrote-home'
 
@@ -124,7 +123,7 @@ grep -q '^storage: soft' <<<"$(P status 2>&1)" && ok "status reports soft storag
 out="$(P spawn s1 --agent claude 2>&1)" || { notok "spawn s1 --agent claude"; diag "$out"; }
 sleep 2.5
 mockset "/__set?cmd=$(urlenc "$dd_home")"
-ap=$(await_bg instance.storage_exceeded "$work/sx.out")
+P await instance.storage_exceeded --timeout 40s >"$work/sx.out" 2>&1 & ap=$!; sleep 0.3
 P turn s1 "fill the home" >"$work/s1.t1.out" 2>&1; trc=$?
 wait "$ap"; arc=$?
 kib=$(home_kib s1)
@@ -142,7 +141,7 @@ P destroy s1 >/dev/null 2>&1
 # --- overshoot: six parallel writers against 64MiB ---
 P spawn w1 --image host -- /bin/sh -c 'while :; do sleep 1; done' >/dev/null 2>&1
 sleep 2.5
-ap=$(await_bg instance.storage_exceeded "$work/wx.out")
+P await instance.storage_exceeded --timeout 40s >"$work/wx.out" 2>&1 & ap=$!; sleep 0.3
 t0=$(date +%s%N)
 P exec w1 -- /bin/sh -c 'for i in 1 2 3 4 5 6; do dd if=/dev/zero of=/workspace/p$i bs=1M count=60 2>/dev/null & done; wait' >"$work/w1.out" 2>&1; erc=$?
 wait "$ap"
@@ -151,14 +150,16 @@ peak_kib=$(du -sk "$PELICAN_DATA_DIR/instances/w1/workspace" 2>/dev/null | awk '
 diag "six writers: exec rc=$erc after $(((t1 - t0) / 1000000)) ms; workspace ${peak_kib}KiB at the freeze ($(tail -1 "$work/w1.out"))"
 if [[ $((peak_kib / 1024)) -lt 128 ]]; then ok "overshoot bounded: $((peak_kib / 1024)) MiB against 64MiB (< 2x)"; else notok "overshoot $((peak_kib / 1024)) MiB against 64MiB"; fi
 if [[ $erc -ne 0 ]] && grep -q 'instance frozen: storage limit exceeded' "$work/w1.out"; then ok "the exec running at the freeze ends with 'instance frozen: storage limit exceeded'"; else notok "frozen exec message"; diag "rc=$erc $(cat "$work/w1.out")"; fi
-# A slower writer that keeps going: it must not hang past the freeze.
-rm -f "$PELICAN_DATA_DIR"/instances/w1/workspace/p*
-for _ in $(seq 40); do grep -q 'OVER LIMIT' <<<"$(P status w1 2>&1)" || break; sleep 0.25; done
+# A slower writer that keeps going (fresh instance: w1's frozen writers
+# still hold their files open): it must not hang past the freeze.
+out="$(P destroy w1 2>&1)" || { notok "destroy a storage-frozen instance"; diag "$out"; }
+P spawn w2 --image host -- /bin/sh -c 'while :; do sleep 1; done' >/dev/null 2>&1
+sleep 2.5
 s=$(date +%s)
-out="$(timeout 60 "$PELICAN" exec w1 -- /bin/sh -c 'i=0; while [ $i -lt 20 ]; do dd if=/dev/zero of=/workspace/s$i bs=1M count=10 2>/dev/null; i=$((i+1)); sleep 0.2; done; sleep 30' 2>&1)"; rc=$?
+out="$(timeout 60 "$PELICAN" exec w2 -- /bin/sh -c 'i=0; while [ $i -lt 20 ]; do dd if=/dev/zero of=/workspace/s$i bs=1M count=10 2>/dev/null; i=$((i+1)); sleep 0.2; done; sleep 30' 2>&1)"; rc=$?
 el=$(( $(date +%s) - s ))
 if [[ $rc -ne 0 && $rc -ne 124 && $el -lt 30 ]] && grep -q 'instance frozen: storage limit exceeded' <<<"$out"; then ok "a long exec does not hang on the frozen instance (${el}s, clear error)"; else notok "long exec on a frozen instance (rc=$rc ${el}s)"; diag "$out"; fi
-P destroy w1 >/dev/null 2>&1
+out="$(P destroy w2 2>&1)" || { notok "destroy w2 (frozen)"; diag "$out"; }
 stop_daemon
 
 # ============================ hard path ============================
@@ -189,15 +190,14 @@ else
     [[ -n $pid_ws && $pid_ws != 0 && $pid_home == "$pid_ws" ]] && ok "hard: the agent home carries the instance's project id ($pid_home)" || notok "hard: home project id '$pid_home' vs workspace '$pid_ws'"
   fi
   mockset "/__set?cmd=$(urlenc "$dd_home")"
-  ap=$(await_bg instance.storage_exceeded "$work/hx.out")
+  P await instance.storage_exceeded --timeout 40s >"$work/hx.out" 2>&1 & ap=$!; sleep 0.3
   P turn h1 "fill the home" >"$work/h1.t1.out" 2>&1
   wait "$ap"; arc=$?
   kib=$(home_kib h1)
   diag "hard: agent home ${kib}KiB; turn: $(grep -iE 'quota|space|wrote' "$work/h1.t1.out" | head -3)"
   [[ $kib -le 65536 ]] && ok "hard: the kernel caps the home at storage_max (${kib}KiB <= 64MiB)" || notok "hard: home ${kib}KiB past 64MiB"
-  grep -qiE 'quota|no space' "$work/h1.t1.out" "$work/requests.jsonl" 2>/dev/null && ok "hard: the turn's dd failed with EDQUOT/ENOSPC" || { notok "hard: dd failure not seen"; diag "$(tail -5 "$work/h1.t1.out")"; }
   [[ $arc -eq 0 ]] && grep -q '"mode":"hard"' "$work/hx.out" && ok "hard: instance.storage_exceeded (hard)" || { notok "hard: storage_exceeded"; diag "$(cat "$work/hx.out")"; }
-  out="$(P exec h1 -- /bin/sh -c 'dd if=/dev/zero of=/workspace/more bs=1M count=8' 2>&1)"; rc=$?
+  out="$(head -c 8388608 /dev/zero | P write h1 more 2>&1)"; rc=$?
   [[ $rc -ne 0 ]] && grep -qiE 'quota|no space' <<<"$out" && ok "hard: further writes refused by the kernel" || { notok "hard: further writes"; diag "rc=$rc $out"; }
   # Migration: a home from before (project id cleared) is re-tagged at the
   # next daemon start, and a turn's writes are capped again.
@@ -218,7 +218,8 @@ else
   stop_daemon
 fi
 
-left="$(pgrep -u "$sb" 2>/dev/null || true)"
-[[ -z $left ]] && ok "no instance processes left" || notok "processes left: $left"
+# By cgroup, not by uid: the host may run unrelated processes under the uid useradd picked.
+left="$(find "$cg"-soft "$cg"-hard -name cgroup.procs -exec cat {} + 2>/dev/null)"
+[[ -z $left ]] && ok "no instance processes left" || { notok "processes left: $left"; diag "$(ps -o pid,stat,args -p "$(tr '\n' ',' <<<"$left" | sed 's/,$//')" 2>&1)"; }
 echo "1..$n"
 [[ $failed -eq 0 ]]

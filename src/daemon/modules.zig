@@ -103,7 +103,9 @@ const limit_fail_quarantine = 3;
 /// Storage write watch (storageWatch): how soon an instance that wrote
 /// since its last look, and a quiet one, are looked at again.
 const watch_hot_ms: i64 = 50;
-const watch_idle_ms: i64 = 500;
+const watch_idle_ms: i64 = 100;
+/// A quiet instance whose memory.current did not move: full counters this often.
+const watch_full_ms: i64 = 500;
 
 const Proc = struct {
     child: isolation.Child,
@@ -3496,12 +3498,26 @@ pub const Modules = struct {
                 next = @min(next, i.watch_next_ms - now);
                 continue;
             }
+            // Quiet: one cheap read (memory.current) per look; the full
+            // counters only when it moved by 1 MiB or every watch_full_ms.
+            if (!i.hot and i.w_set) {
+                const mc = cgroup.memoryCurrent(self.io, e.value_ptr.*) catch 0;
+                const moved = (if (mc > i.mem_last) mc - i.mem_last else i.mem_last - mc) >= 1 << 20;
+                i.mem_last = mc;
+                if (!moved and now < i.full_next_ms) {
+                    i.watch_next_ms = now + watch_idle_ms;
+                    next = @min(next, watch_idle_ms);
+                    continue;
+                }
+            }
             const w = self.groupWrites(name) orelse continue;
+            i.full_next_ms = now + watch_full_ms;
             if (!i.w_set) {
                 i.w_mark = w;
                 i.w_set = true;
             }
             const d = w -| i.w_mark;
+            i.hot = d > 0;
             i.watch_next_ms = now + if (d > 0) watch_hot_ms else watch_idle_ms;
             next = @min(next, i.watch_next_ms - now);
             if (!storage.watchWantsScan(i.used, limit, d)) continue;

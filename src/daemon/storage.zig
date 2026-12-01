@@ -90,6 +90,11 @@ pub const Inst = struct {
     w_mark: u64 = 0,
     w_set: bool = false,
     watch_next_ms: i64 = 0,
+    /// Quiet instances: memory.current at the last look (a cheap read;
+    /// page-cache writes raise it) and when the full counters are due.
+    mem_last: u64 = 0,
+    full_next_ms: i64 = 0,
+    hot: bool = false,
 };
 
 /// Bytes the cgroup has written (recursive): io.stat wbytes summed over
@@ -142,9 +147,17 @@ pub const Limits = struct {
 /// stops it there).
 pub fn judge(i: *Inst, l: Limits) Change {
     const hard = i.projid != 0;
-    const over_b = l.bytes != 0 and (if (hard) i.used >= l.bytes else i.used > l.bytes);
+    // Hard: the kernel refuses an allocation that would pass the cap, so a
+    // writer stops a little under it (XFS: its preallocation); within
+    // `hardSlack` of the cap counts as at it.
+    const over_b = l.bytes != 0 and (if (hard) i.used +| hardSlack(l.bytes) >= l.bytes else i.used > l.bytes);
     const over_i = l.inodes != 0 and (if (hard) i.inodes >= l.inodes else i.inodes > l.inodes);
     return setVerdict(i, over_b or over_i, if (over_b) .bytes else if (over_i) .inodes else .none);
+}
+
+/// 1/32 of the cap, at most 4 MiB.
+pub fn hardSlack(limit: u64) u64 {
+    return @min(limit / 32, 4 << 20);
 }
 
 fn setVerdict(i: *Inst, over: bool, reason: Reason) Change {
@@ -676,6 +689,12 @@ test "judge: soft bytes/inodes over and recover; hard at cap; 0 = unlimited" {
     var h: Inst = .{ .used = 20, .projid = quota.projidFor("h", 0) };
     try testing.expectEqual(Change.exceeded, judge(&h, .{ .bytes = 20, .inodes = 0 }));
     try testing.expect(!stops(&h)); // the kernel caps it; it may run and delete
+    // jf2-quota: XFS stops a writer just under the cap (preallocation).
+    const M: u64 = 1 << 20;
+    var x: Inst = .{ .used = 64 * M - 700 * 1024, .projid = 7 };
+    try testing.expectEqual(Change.exceeded, judge(&x, .{ .bytes = 64 * M, .inodes = 0 }));
+    x.used = 50 * M;
+    try testing.expectEqual(Change.recovered, judge(&x, .{ .bytes = 64 * M, .inodes = 0 }));
 }
 
 test "scan failures fail closed: too deep at once, others after N" {
