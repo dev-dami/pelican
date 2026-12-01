@@ -57,6 +57,8 @@ pub const restart_keys = [_][]const u8{
     "metrics.token_file",
     "metrics.host_totals_for_owners",
     "isolation.backend",
+    "api.listen",
+    "api.max_connections",
 };
 
 /// Settings an instance takes when it is launched (security) or spawned
