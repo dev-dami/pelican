@@ -41,6 +41,13 @@ pub const mcp_file = config_dir ++ "/pelican-mcp.json";
 pub const isolation_flags = [_][]const u8{ "--setting-sources", "user", "--strict-mcp-config", "--add-dir", "." };
 pub const claude_md_env: root.EnvVar = .{ .name = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", .value = "1" };
 
+/// `{"value": v}` for a tool input that is not an object.
+fn wrapValue(a: std.mem.Allocator, v: std.json.Value) error{OutOfMemory}![]const u8 {
+    var o: std.json.ObjectMap = .empty;
+    try o.put(a, "value", v);
+    return json.stringify(a, .{ .object = o });
+}
+
 pub fn argv(a: std.mem.Allocator, spec: root.TurnSpec, paths: root.Paths) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(a);
@@ -177,7 +184,8 @@ pub fn mapLine(a: std.mem.Allocator, o: std.json.ObjectMap, line: []const u8, si
                 try sink.event(.{ .tool_use = .{
                     .id = json.str(c.object, "id") orelse "",
                     .name = json.str(c.object, "name") orelse "",
-                    .input = if (c.object.get("input")) |in| try json.stringify(a, in) else "{}",
+                    // Always a JSON object (PROTOCOL); anything else is wrapped.
+                    .input = if (c.object.get("input")) |in| (if (in == .object) try json.stringify(a, in) else try wrapValue(a, in)) else "{}",
                 } });
             }
         }

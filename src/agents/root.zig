@@ -48,8 +48,9 @@ pub const TurnSpec = struct {
     allowed_tools: ?[]const []const u8 = null,
     /// Claude: `--max-turns` (agentic round trips). Codex has no such flag: ignored.
     max_turns: ?u32 = null,
-    /// Claude: `--include-partial-messages`, so the parser yields `.text_delta`.
-    /// Codex prints whole messages only: ignored.
+    /// Claude: `--include-partial-messages`, so the parser yields `.text_delta`
+    /// (the daemon turns it on for every turn). Codex `exec --json` (0.171)
+    /// prints whole agent messages only (item.completed), never deltas: ignored.
     partial: bool = false,
     /// API base URL override (proxy, tests). Claude: ANTHROPIC_BASE_URL. Codex: a
     /// custom model provider in config.toml. The CLI sends the API key to this
@@ -228,7 +229,9 @@ pub const ToolUse = struct {
     /// Claude: the tool name (`Bash`, `Edit`, ...). Codex: the item type
     /// (`command_execution`, `file_change`, `mcp_tool_call`, `web_search`).
     name: []const u8,
-    /// Claude: the input object as JSON. Codex: the command line, or the item as JSON.
+    /// Always a JSON object, as text. Claude: the tool's input object (a
+    /// non-object is wrapped as {"value": ...}). Codex: {"command": "..."}
+    /// for a shell command, else the whole item.
     input: []const u8,
 };
 
@@ -240,9 +243,14 @@ pub const ToolResult = struct {
 
 pub const Result = struct {
     ok: bool,
-    /// Final text on success; the error on failure.
+    /// Final text on success; the error on failure. A successful result the
+    /// CLI printed without text (codex's turn.completed) carries the turn's
+    /// last assistant message instead (at most `max_last_text` bytes).
     message: []const u8,
 };
+
+/// Bytes of the last assistant message kept for an empty result message.
+pub const max_last_text: usize = 64 * 1024;
 
 /// One parsed stdout event. Slices are valid only inside the sink callback.
 pub const Event = union(enum) {
@@ -280,17 +288,24 @@ pub const Parser = struct {
     /// Bytes dropped from the current overlong line; > 0 while skipping.
     dropping: usize = 0,
     arena: std.heap.ArenaAllocator,
+    /// The last `.text` (cut at `max_last_text`), for a result without text.
+    last_text: []u8,
+    last_len: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, kind: Kind, max_line: usize) error{OutOfMemory}!Parser {
+        const buf = try gpa.alloc(u8, @max(max_line, 1));
+        errdefer gpa.free(buf);
         return .{
             .kind = kind,
             .gpa = gpa,
-            .buf = try gpa.alloc(u8, @max(max_line, 1)),
+            .buf = buf,
             .arena = std.heap.ArenaAllocator.init(gpa),
+            .last_text = try gpa.alloc(u8, max_last_text),
         };
     }
 
     pub fn deinit(self: *Parser) void {
+        self.gpa.free(self.last_text);
         self.gpa.free(self.buf);
         self.arena.deinit();
         self.* = undefined;
@@ -335,10 +350,37 @@ pub const Parser = struct {
             .duplicate_field_behavior = .use_last,
         }) catch return sink.event(.{ .unknown = line });
         if (v != .object) return sink.event(.{ .unknown = line });
+        const w: LastText(@TypeOf(sink)) = .{ .p = self, .inner = sink };
         switch (self.kind) {
-            .claude => try claude.mapLine(a, v.object, line, sink),
-            .codex => try codex.mapLine(a, v.object, line, sink),
+            .claude => try claude.mapLine(a, v.object, line, w),
+            .codex => try codex.mapLine(a, v.object, line, w),
         }
+    }
+
+    /// Passes events on; remembers the last `.text` and puts it into a
+    /// successful `.result` whose message is empty.
+    fn LastText(comptime S: type) type {
+        return struct {
+            p: *Parser,
+            inner: S,
+            pub fn event(w: @This(), ev: Event) !void {
+                switch (ev) {
+                    .text => |s| {
+                        // Cut at a UTF-8 boundary: the message is JSON text.
+                        var n = @min(s.len, w.p.last_text.len);
+                        if (n < s.len) while (n > 0 and (s[n] & 0xC0) == 0x80) {
+                            n -= 1;
+                        };
+                        @memcpy(w.p.last_text[0..n], s[0..n]);
+                        w.p.last_len = n;
+                    },
+                    .result => |r| if (r.ok and r.message.len == 0 and w.p.last_len > 0)
+                        return w.inner.event(.{ .result = .{ .ok = true, .message = w.p.last_text[0..w.p.last_len] } }),
+                    else => {},
+                }
+                return w.inner.event(ev);
+            }
+        };
     }
 };
 

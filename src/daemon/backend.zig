@@ -42,6 +42,13 @@ pub fn fromError(comptime T: type, arena: std.mem.Allocator, module: []const u8,
     return .{ .fail = .{ .code = c, .message = msg } };
 }
 
+/// An instance lookup that failed: NotFound names the instance.
+pub fn lookupError(comptime T: type, arena: std.mem.Allocator, name: []const u8, err: anyerror) Outcome(T) {
+    if (err == error.NotFound or err == error.FileNotFound)
+        return .{ .fail = .{ .code = protocol.code.not_found, .message = std.fmt.allocPrint(arena, "no instance named '{s}' (pelican list shows them)", .{name}) catch "no such instance" } };
+    return fromError(T, arena, "instance", "lookup", err);
+}
+
 pub const InstanceRow = struct {
     name: []const u8,
     state: []const u8,
@@ -67,6 +74,10 @@ pub const InstanceRow = struct {
     /// a2-creds: agent instances only ("" = not one): kind and the usage
     /// counted at the credential gateway (agent.json).
     agent: []const u8 = "",
+    /// jf2-author: agent instances only: "running" (a turn is live),
+    /// "finishing" (its result is out, its tree exits), "queued" (the
+    /// server's queue holds one) or "idle".
+    agent_turn: []const u8 = "",
     agent_requests: u64 = 0,
     agent_input_tokens: u64 = 0,
     agent_output_tokens: u64 = 0,

@@ -379,12 +379,50 @@ test "codex fixture: turn with a command" {
     defer r.deinit();
     try t.expectEqualStrings("session 01a22db4-bbd3-7e61-a243-337582b0bb19", r.lines.items[0]);
     try t.expectEqual(@as(usize, 1), r.count("notice Model metadata"));
-    try t.expect(r.has("tool_use item_2 command_execution /usr/bin/bash -lc 'ls -la && git status --short 2>&1 | head -5'"));
+    try t.expect(r.has("tool_use item_2 command_execution {\"command\":\"/usr/bin/bash -lc 'ls -la && git status --short 2>&1 | head -5'\"}"));
     try t.expectEqual(@as(usize, 1), r.count("tool_result item_2 err=false"));
     try t.expectEqual(@as(usize, 2), r.count("text Looking"));
     try t.expect(r.has("usage in=200 out=100 cr=0 cw=0 cost=null"));
-    try t.expectEqualStrings("result ok=true ", r.lines.items[r.lines.items.len - 1]);
+    // codex's turn.completed has no text: the result carries the last message.
+    try t.expectEqualStrings("result ok=true Looking at the repository layout ", r.lines.items[r.lines.items.len - 1]);
     try t.expectEqual(@as(usize, 0), r.count("unknown"));
+}
+
+test "result message: an empty successful result takes the last text; errors and claude's text stay" {
+    var r = try parseAll(.codex, "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"first\"}}\n" ++
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"final answer\"}}\n" ++
+        "{\"type\":\"turn.completed\"}\n", 1 << 20, agents.default_max_line);
+    defer r.deinit();
+    try t.expectEqualStrings("result ok=true final answer", r.lines.items[r.lines.items.len - 1]);
+    var f = try parseAll(.codex, "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"x\"}}\n" ++
+        "{\"type\":\"turn.failed\",\"error\":{\"message\":\"boom\"}}\n", 1 << 20, agents.default_max_line);
+    defer f.deinit();
+    try t.expectEqualStrings("result ok=false boom", f.lines.items[f.lines.items.len - 1]);
+    var n = try parseAll(.codex, "{\"type\":\"turn.completed\"}\n", 1 << 20, agents.default_max_line);
+    defer n.deinit();
+    try t.expectEqualStrings("result ok=true ", n.lines.items[n.lines.items.len - 1]);
+}
+
+test "jf2-author r1: codex's result fallback is cut at a UTF-8 boundary" {
+    const a = t.allocator;
+    const fill = try a.alloc(u8, agents.max_last_text - 1);
+    defer a.free(fill);
+    @memset(fill, 'a');
+    // 'a' x (max-1) then "é" (2 bytes): a byte cut would split it.
+    const input = try std.fmt.allocPrint(a, "{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{s}\\u00e9\"}}}}\n{{\"type\":\"turn.completed\"}}\n", .{fill});
+    defer a.free(input);
+    var r = try parseAll(.codex, input, 4 << 20, agents.default_max_line);
+    defer r.deinit();
+    const last = r.lines.items[r.lines.items.len - 1];
+    try t.expect(std.mem.startsWith(u8, last, "result ok=true aaa"));
+    try t.expect(std.unicode.utf8ValidateSlice(last));
+    try t.expectEqual("result ok=true ".len + agents.max_last_text - 1, last.len);
+}
+
+test "tool_use input is always a JSON object" {
+    var r = try parseAll(.claude, "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"X\",\"input\":\"s\"}]}}\n", 1 << 20, agents.default_max_line);
+    defer r.deinit();
+    try t.expect(r.has("tool_use t X {\"value\":\"s\"}"));
 }
 
 test "codex fixture: resume and auth failure" {
