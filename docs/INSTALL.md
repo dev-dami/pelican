@@ -272,9 +272,86 @@ decides the result. On the full rung the binary's directory is bound
 read-only at `/opt/pelican/agents/<name>` (every directory on its path must
 be root-owned and not group/other-writable); a script's interpreter must
 exist in the instance image. `pelican config check` names a bad key.
-Not yet: `session = "persistent"`, `provider` other than `"none"` (no
-credential gateway for custom adapters), `session_id = "file:..."`,
-`home_template`.
+Not yet: `session = "persistent"`, `session_id = "file:..."`,
+`home_template`. A custom adapter reaches an API through the credential
+gateway with `provider = "<a [providers.*] table>"`, `key_env` and
+`base_url_env` (below).
+
+**Providers and secrets** (dx-secrets). `[secrets.<name>]` holds a value
+the daemon reads at each turn from `file` (0600, owned by the daemon user,
+one line: the v0.2 key file rules) or `from_env` (the daemon's own
+environment). `grant` is required. Every entry matches a daemon record,
+never what a caller chose to name an instance: `*`; `owner:<uid>` (the uid
+that spawned it); `project:<p>`, a `[projects.<p>]` table you declare with
+`owners = ["1000", "alice"]` (uids or user names): only a listed owner may
+`pelican spawn <n> --project <p>`, the project is recorded in the
+instance's launch record and `project:` grants match only that field (a
+name like `web-1` grants nothing by itself); `instance:<id>`, the 16-hex id
+`pelican status <name>` shows (a fresh one per spawn: a destroyed and
+re-spawned name does not inherit the grant); `agent:<adapter>` only narrows
+the others (`["owner:1000", "agent:aider"]`), and a list of `agent:`
+entries alone is refused.
+A secret's value never enters an instance (no env, no file): kinds are
+`api-key` (a provider's key), `git-token` and `header`.
+
+`[providers.<name>]` is an API the gateway serves at
+`http://127.0.0.1:<port>/p/<name>/` (port 3129 in the turn's own net
+namespace). `preset` fills the defaults: `openrouter`
+(`https://openrouter.ai/api/v1`), `gemini` (Gemini's OpenAI-compatible
+endpoint `.../v1beta/openai`), `glm` (`https://open.bigmodel.cn/api/paas/v4`),
+all bearer auth, the chat-completions call list and `max_tokens` as the
+output cap; `local` takes `upstream = "http://<IP>:<port>/v1"`: plain http
+only to an IP address you wrote down (no name, no DNS), `auth = "none"`.
+Without a preset set `upstream` (https), `auth` (`bearer`, `x-api-key`,
+`header:<Name>`, `query:<param>`, `none`), `secret`, `calls` (`anthropic`,
+`openai`, `openai-chat`, `any`; `extra_calls = ["METHOD /path"]` adds exact
+calls), `output_field` (the body's output-limit field the gateway caps
+under a token budget; `output_insert = "true"` adds it when absent, the
+body is then buffered and sent with its new Content-Length), `models` (an
+allowlist of the body's `model`), `headers` (non-secret, `"Name: value"`)
+and `grant`. An https upstream (and a `git-token` / `header` host) that
+resolves to a loopback, private, link-local or metadata address is refused
+unless the table sets `allow_private = true`; the address checked is the
+one connected to. With a model allowlist, or any token budget on the route,
+the gateway buffers the whole request body (a chunked one too, sent on
+with a Content-Length; at most `[agents.gateway] max_request_body`) and
+parses it fully: a duplicate top-level key, a missing `model` (allowlist),
+or an output cap that is not a plain non-negative integer or is written
+with escapes (budget) is refused with 400. `usage = "none"` reads no token
+counts, so it refuses the `*_tokens_per_day` keys (request budgets work).
+Budgets: `budget_tokens_per_day` / `budget_requests_per_day`
+(the provider over all instances), `project_*` and `instance_*` the same
+per project and per instance; the strictest exhausted scope answers 429
+naming it (`daily request budget for instance web-2 on or reached`). The
+v0.2 `agents.max_tokens_per_day` still caps each instance over every
+provider. The built-ins `anthropic` / `openai` keep their `[agents]` keys;
+a `[providers.anthropic]` table may add only `grant`, `models` and budgets.
+The day counters of every scope (provider, project, instance) are saved
+to `<data_dir>/gateway-ledger.json` (atomic, 0600, read back only if it is
+a regular file the daemon owns) during and after each turn and reloaded at
+start: a restart does not reset a day's budget. Codex in auth.json mode
+(`agents.creds.codex_auth_json_file` without `openai_api_key_file`) talks
+to OpenAI past the gateway, so a `[providers.openai]` table (grants,
+models, budgets) is refused while that mode is on: switch to the gateway
+key mode. `pelican status` and `pelican doctor` name the mode.
+
+A custom adapter with `provider = "openrouter"` gets the instance's
+placeholder token in `key_env` and `http://127.0.0.1:<port>/p/openrouter` in
+`base_url_env`. A `git-token` secret with `hosts = ["github.com"]` makes the
+turn's git use the gateway: `GIT_CONFIG_*` sets
+`url."http://127.0.0.1:<port>/git/<secret>/github.com/".insteadOf =
+"https://github.com/"` and sends the placeholder to the gateway only
+(`http.<gateway>/.extraHeader`); the gateway forwards git smart-HTTP (ref
+discovery, upload-pack, receive-pack) to `https://github.com/` with
+`Authorization: Basic x-access-token:<token>`. No TLS interception: the
+gateway is the client of the real host. A `header` secret serves
+`/h/<secret>/<host>/...` the same way with `auth`. Every wire form of a
+route's key the gateway itself sends (the raw key, the percent-encoded
+query value, base64 of a Basic credential, the full header value) is
+scrubbed from that route's responses; an allowlisted response header that
+echoes one is dropped whole. A git response is never altered (pkt-line
+lengths): one whose head echoes the token is answered 502, one whose body
+does is cut off, and git reports a broken transfer.
 
 Key file paths must be absolute (the daemon and `pelican doctor` run in
 different working directories). When the daemon cannot use a key file, the

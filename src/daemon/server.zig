@@ -1790,6 +1790,7 @@ pub const Server = struct {
                     .argv = argv,
                     .profile = protocol.getStr(p, "profile"),
                     .lifecycle = protocol.getStr(p, "lifecycle"),
+                    .project = protocol.getStr(p, "project"),
                     .caller = .{ .uid = c.uid, .gid = c.gid },
                     .agent = if (protocol.getStr(p, "agent")) |k| .{
                         .kind = k,
@@ -4212,6 +4213,8 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
         if (r.next_transition.len > 0) try o.str(a, "next_transition", r.next_transition);
         if (r.next_transition_ms > 0) try o.int(a, "next_transition_ms", r.next_transition_ms);
     }
+    if (r.iid.len > 0) try o.str(a, "instance_id", r.iid);
+    if (r.project.len > 0) try o.str(a, "project", r.project);
     if (r.park.len > 0) {
         try o.str(a, "park", r.park);
         try o.int(a, "swap_bytes", r.swap_bytes);

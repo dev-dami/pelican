@@ -121,6 +121,9 @@ pub const InstanceRow = struct {
     auto_resume: ?bool = null,
     next_transition: []const u8 = "",
     next_transition_ms: i64 = 0,
+    /// dx-secrets: its unique id (instance: grants) and recorded project.
+    iid: []const u8 = "",
+    project: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -144,6 +147,9 @@ pub const SpawnSpec = struct {
     /// dx-lifecycle: lifecycle policy name; null = the profile's, else
     /// instance.lifecycle.
     lifecycle: ?[]const u8 = null,
+    /// dx-secrets: `[projects.<name>]` to join (only a listed owner may);
+    /// recorded in the launch record, matched by `project:` grants.
+    project: ?[]const u8 = null,
 };
 
 /// What `spawn --agent` records for an instance (card a2-turn).

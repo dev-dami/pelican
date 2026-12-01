@@ -617,7 +617,14 @@ grant = ["owner:1000"]
   explicit operator opt-in to place the value inside (status and doctor warn, as for the codex
   login).
 - Grants are checked when a turn or process starts (owner, project, profile, adapter); `spawn
-  {secrets:[…]}` may only narrow. Budgets: requests are counted per request, tokens by the
+  {secrets:[…]}` may only narrow. As built (dx-secrets r1): grants match daemon records only. A
+  project is an operator-declared `[projects.<p>] owners = [uids or user names]`; `spawn
+  --project <p>` is accepted only for a listed owner and recorded in the launch record, and
+  `project:` grants match that field (never a name prefix). `instance:<id>` binds to the
+  per-spawn unique id (a reused name does not inherit). `agent:` only narrows an
+  owner/project/instance grant. Project budgets key on the recorded project, instance budgets on
+  the id; the ledger's day counters persist in the data dir. Codex auth.json mode refuses
+  `[providers.openai]`. Budgets: requests are counted per request, tokens by the
   provider's `usage` dialect, reserved and settled exactly as v0.2's daily budget, at three scopes
   (provider, project, instance); the strictest scope that is exhausted answers 429 naming the
   scope.

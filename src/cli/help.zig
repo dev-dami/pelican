@@ -19,7 +19,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--lifecycle NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--profile NAME] [--lifecycle NAME] [--project NAME] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [--session NAME] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -39,6 +39,8 @@ pub const commands = [_]Command{
     \\  --lifecycle NAME  a [lifecycle.NAME] or a mode: ephemeral, persistent,
     \\                    reactive, resident, scheduled, manual (default: the
     \\                    profile's lifecycle, else instance.lifecycle)
+    \\  --project NAME    join [projects.NAME] (only its listed owners may);
+    \\                    project: grants for providers and secrets match it
     \\  --agent KIND      a per-turn agent instance (claude or codex): no
     \\                    program; each `pelican turn` runs the CLI once
     \\  --model M         agent model (default: the CLI's); codex offers

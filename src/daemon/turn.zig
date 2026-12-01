@@ -1182,6 +1182,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     var gw_route: ?gateway.Route = null;
     var cli_creds = creds;
     var gw_base: ?[]const u8 = null;
+    var gw_port: u16 = gateway.default_port;
     var host_lfd: i32 = -1;
     defer if (host_lfd >= 0) fsx.closeFd(host_lfd);
     // Own net namespace: the listener is 127.0.0.1:3129 inside it; shared
@@ -1202,18 +1203,63 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             token = gatewayToken(m, name) catch return be.fail(H, protocol.code.internal, "credential gateway: cannot mint a token");
             gw_route = .{ .upstream = up, .key = real, .style = if (kind == .codex or creds == .oauth_token) .bearer else .x_api_key };
             cli_creds = if (creds == .api_key) .{ .api_key = &token } else .{ .oauth_token = &token };
-            var port: u16 = gateway.default_port;
             if (!gw_in_ns) {
                 const l = gateway.listenHostLoopback() catch return be.fail(H, protocol.code.internal, "credential gateway: cannot listen on host loopback");
                 host_lfd = l.fd;
-                port = l.port;
+                gw_port = l.port;
             }
-            gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ port, if (kind == .claude) gateway.anthropic_prefix else gateway.openai_prefix }) catch return be.fail(H, protocol.code.internal, "out of memory");
+            gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ gw_port, if (kind == .claude) gateway.anthropic_prefix else gateway.openai_prefix }) catch return be.fail(H, protocol.code.internal, "out of memory");
         },
         .none, .codex_auth_json => {},
     }
+    // dx-secrets: the configured providers and git / header secrets granted
+    // to this instance join the gateway; a custom adapter's provider gets
+    // the placeholder token and its /p/<provider> URL (never the key).
+    // Grants match daemon records only: the spawner uid, the project and
+    // unique id in the launch record (never the instance's name).
+    const idn = m.idents.get(name);
+    const who: egress.secrets.Who = .{ .owner = m.owners.get(name), .instance = name, .iid = if (idn) |d| d.iid else "", .project = if (idn) |d| d.project else "", .agent = ad.name };
+    const led = egress.secrets.ledgerAt(m.gpa, m.data_fd);
+    var sx = egress.secrets.forTurn(a, &m.cfg, led, who) catch return be.fail(H, protocol.code.internal, "out of memory");
+    defer sx.wipe();
+    for (sx.skipped.items) |why| m.say("turn on {s}: {s}", .{ name, why });
+    var gw_routes: std.ArrayList(gateway.ProviderRoute) = .empty;
+    if (gw_route) |r| {
+        const bname: []const u8 = if (kind == .claude) "anthropic" else "openai";
+        const bg = egress.secrets.builtinGrant(&m.cfg, bname, who);
+        if (!bg.ok) return failMsg(a, protocol.code.permission_denied, "provider '{s}' is not granted to instance '{s}' ([providers.{s}] grant)", .{ bname, name, bname });
+        var pr = gateway.Gateway.builtinRoute(if (kind == .claude) .anthropic else .openai, r);
+        pr.models = bg.models;
+        pr.route.upstream.allow_private = bg.allow_private;
+        pr.scopes = egress.secrets.scopes(a, led, &m.cfg, bname, who) catch return be.fail(H, protocol.code.internal, "out of memory");
+        gw_routes.append(a, pr) catch return be.fail(H, protocol.code.internal, "out of memory");
+    }
+    gw_routes.appendSlice(a, sx.routes.items) catch return be.fail(H, protocol.code.internal, "out of memory");
+    const ad_provider = !builtin and !std.mem.eql(u8, ad.provider, "none");
+    if (ad_provider and !sx.has(ad.provider))
+        return failMsg(a, protocol.code.permission_denied, "agent '{s}': provider '{s}' is not granted to instance '{s}' or its key cannot be read (the daemon log says which)", .{ ad.name, ad.provider, name });
+    const need_gw = gw_routes.items.len > 0;
+    if (need_gw and gw_route == null) {
+        for (sx.routes.items) |r| if (r.route.upstream.tls) {
+            gateway.loadCa(m.gpa, m.io) catch |e|
+                return failMsg(a, protocol.code.internal, "credential gateway: cannot load the system CA bundle ({s}); install ca-certificates", .{@errorName(e)});
+            break;
+        };
+        token = gatewayToken(m, name) catch return be.fail(H, protocol.code.internal, "credential gateway: cannot mint a token");
+        if (!gw_in_ns) {
+            const l = gateway.listenHostLoopback() catch return be.fail(H, protocol.code.internal, "credential gateway: cannot listen on host loopback");
+            host_lfd = l.fd;
+            gw_port = l.port;
+        }
+    }
+    if (ad_provider) {
+        cli_creds = .{ .api_key = &token };
+        gw_base = std.fmt.allocPrint(a, "http://127.0.0.1:{d}/p/{s}", .{ gw_port, ad.provider }) catch return be.fail(H, protocol.code.internal, "out of memory");
+    }
+    const git_env = if (need_gw) egress.secrets.gitEnv(a, std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{gw_port}) catch return be.fail(H, protocol.code.internal, "out of memory"), &token, sx.gits.items) catch
+        return be.fail(H, protocol.code.internal, "out of memory") else &.{};
     // Redacted from events: the placeholder (the real key is not there).
-    const secret: []const u8 = if (gw_route != null) &token else "";
+    const secret: []const u8 = if (need_gw) &token else "";
 
     // The ids this instance runs as (root + full: its own pool uid), on
     // record before anything is handed to them, as a launch does.
@@ -1314,13 +1360,14 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     } else modules.default_path;
     env.append(a, path_env) catch return be.fail(H, protocol.code.internal, "out of memory");
     for (plan.env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e.name, e.value }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
+    for (git_env) |e| env.append(a, std.fmt.allocPrint(a, "{s}={s}", .{ e[0], e[1] }) catch return be.fail(H, protocol.code.internal, "out of memory")) catch return be.fail(H, protocol.code.internal, "out of memory");
     env.append(a, std.fmt.allocPrint(a, "PELICAN_INSTANCE={s}", .{name}) catch "PELICAN_INSTANCE=") catch {};
     // /etc/profile is not read (no login shell): locale and CA bundle here.
     env.appendSlice(a, &agent_env) catch {};
     if (rung != .full) env.append(a, std.fmt.allocPrint(a, "TMPDIR={s}/tmp", .{inst_dir}) catch "TMPDIR=/tmp") catch {};
 
     // No core dump of a process holding the key in its env.
-    var extra: modules.LaunchExtra = .{ .stdout = .pipe, .stderr = .pipe, .rlimits = &no_core, .private_net = gw_route != null and gw_in_ns };
+    var extra: modules.LaunchExtra = .{ .stdout = .pipe, .stderr = .pipe, .rlimits = &no_core, .private_net = need_gw and gw_in_ns };
     var bin_binds: []images.OpenBind = &.{};
     defer images.closeBinds(bin_binds);
     if (rung == .full) {
@@ -1342,7 +1389,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // Full + network allow: the egress proxy listens in the turn's net
     // namespace before the CLI runs (as for a program launch).
     // a2-creds: the gateway's listener too (own netns only).
-    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null and holder == null, .egress = m.wantEgress(rung) and holder == null, .gateway = gw_route != null and gw_in_ns and holder == null };
+    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null and holder == null, .egress = m.wantEgress(rung) and holder == null, .gateway = need_gw and gw_in_ns and holder == null };
     // Cgroup-less: the crash-recovery pid record is committed before the
     // CLI runs, whatever else the hook does (egress, gateway).
     if (pg.needed()) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = modules.PreGoCtx.run };
@@ -1361,7 +1408,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         // Joining the holder: the gateway listens in its net namespace.
         // Only in the namespace the holder was launched in: a pid that now
         // names another process (holder gone, pid reused) is refused.
-        if (gw_route != null and gw_in_ns) {
+        if (need_gw and gw_in_ns) {
             const want = m.holderNetId(name) orelse
                 return failMsg(a, protocol.code.internal, "turn on '{s}': the namespace holder's net namespace was not recorded at launch; cannot place the credential gateway safely (hibernate and resume the instance)", .{name});
             pg.gw_fd = m.listenInChildNs(name, hc.pid, want, gateway.default_port) catch |e|
@@ -1390,13 +1437,13 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // session's own count: switching sessions must not reset it).
     const inst_day = utcDay();
     const inst_day_base = session_mod.instDayTokens(m, a, name, inst_day);
-    if (gw_route) |route| {
+    if (need_gw) {
         const lfd = if (gw_in_ns) pg.gw_fd else host_lfd;
         if (gw_in_ns) pg.gw_fd = -1 else host_lfd = -1;
         gw = gateway.Gateway.startOn(m.gpa, lfd, .{
             .token = token,
-            .anthropic = if (kind == .claude) route else null,
-            .openai = if (kind == .codex) route else null,
+            .providers = gw_routes.items,
+            .ledger = led,
             .global_max = m.cfg.security.egress_max_connections,
             .extra_paths = m.cfg.agents.@"gateway.extra_paths",
             .max_request_body = m.cfg.agents.@"gateway.max_request_body",
@@ -1939,6 +1986,8 @@ pub const Turn = struct {
             t.gw = null;
             break :blk g.stopWithUsage();
         } else null;
+        // dx-secrets r1: provider / project / instance day counters on disk.
+        if (gu != null) egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| m.say("turn on {s}: cannot save the gateway ledger: {s}", .{ t.name, @errorName(e) });
         const fail = struct {
             fn f(tt: *Turn, aa: std.mem.Allocator, o: *std.ArrayList(be.Event), code: []const u8, msg: []const u8) be.TurnFinish {
                 // Every turn ends with one journaled result.
@@ -2287,6 +2336,7 @@ pub fn persistUsage(m: *Modules, a: std.mem.Allocator, now_ms: i64) void {
         t.usage_saved_ms = now_ms;
         const snap = g.snapshot();
         if (std.meta.eql(snap, t.usage_saved)) continue;
+        egress.secrets.saveLedger(m.gpa, m.data_fd) catch |e| m.say("turn on {s}: cannot save the gateway ledger: {s}", .{ t.name, @errorName(e) });
         var meta = t.meta;
         addUsage(&meta, snap);
         saveInstUsage(t, a, snap);

@@ -393,6 +393,10 @@ the instance's `profile` file before the reply and are its limits from then on:
 a daemon restart or re-adopt keeps them; `config reload` re-resolves them
 against the new config and applies what changed live (see INSTALL "Resource
 profiles"). `list` / `status` rows carry `"profile":"<name>"` (absent = none).
+`spawn {project}` (dx-secrets) joins a `[projects.<name>]` table: `bad_params` for an unknown
+project, `permission_denied` unless the caller's uid (or user name) is a listed owner. Rows
+carry `"instance_id"` (16 hex digits, fresh per spawn; what `instance:` grants name) and
+`"project"` (absent = none).
 
 With a lifecycle, the resolved policy (mode, idle_timeout, auto_resume,
 eviction, grace, schedule, max_lifetime, keep_workspace, spawn time) is
@@ -561,7 +565,7 @@ and `agent`:
 | `tool_use` | `id`, `name`, `input`: always a JSON object. Claude: the tool's input (a non-object is wrapped as `{"value":...}`). Codex: `{"command":"..."}` for a shell command, else the whole item. Over 64 KiB: `{"pelican_truncated":"<first 64 KiB>"}` |
 | `tool_result` | `id`, `output`, `is_error` |
 | `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` (the instance's, all sessions), `session_day_tokens` (this session's) and `max_tokens_per_day` (when set) |
-| `result` | `ok`, `message` (the CLI's end of turn: claude's final text; codex prints none, so its last agent message is used). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)` |
+| `result` | `ok`, `message` (the CLI's end of turn: claude's final text; codex prints none, so its last agent message is used). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)`. dx-secrets scope budgets answer the agent's HTTP call itself with 429 and `daily token budget for <scope> reached (N tokens per day)` or `daily request budget for <scope> reached (N requests per day)`, `<scope>` being `provider P`, `project J on P` or `instance I on P` |
 | `progress` | `data` (any JSON, at most 64 KiB serialised): a pelican-jsonl harness's `progress` line (dx-harness; never sent by claude or codex) |
 | `notice` | `message` (retries, codex errors, dropped over-long lines, a stored session dropped or a lost one retried fresh, the instance resumed for this turn, events dropped for a slow client: then also `dropped`) |
 | `error` | `reason`, `message` (the turn failed; sent before the error reply) |

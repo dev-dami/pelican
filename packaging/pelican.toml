@@ -197,6 +197,34 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # max_line = "256KiB"        # longest stdout line kept
 # Placeholders: {prompt} {prompt_file} {session} {model} {workspace} {home};
 # a token whose {session} or {model} is unset is dropped. No shell.
+# provider = "openrouter"   # a [providers.*] table: the agent gets a placeholder
+# key_env = "OPENAI_API_KEY" #   token in key_env and http://127.0.0.1:<port>/p/<provider>
+# base_url_env = "OPENAI_API_BASE" # in base_url_env; the real key stays in the daemon
+
+# Providers and secrets (the credential gateway; values never enter an instance).
+# [secrets.or-key]
+# file = "/etc/pelican/secrets/openrouter"   # 0600, owned by the daemon user; or from_env = "VAR"
+# grant = ["*"]              # * | owner:<uid> | project:<p> | instance:<id> | agent:<adapter> (narrows only)
+# [providers.openrouter]
+# preset = "openrouter"      # openrouter | gemini | glm | local (defaults below)
+# secret = "or-key"
+# upstream = ""              # preset's; local: http://<IP>:<port>/v1 (an IP you write down)
+# auth = ""                  # bearer | x-api-key | header:<Name> | query:<param> | none
+# calls = ""                 # anthropic | openai | openai-chat | any; extra_calls = ["POST /x"]
+# output_field = ""          # the body's output cap ("none" = none); output_insert = "true"
+# models = []                # allowed "model" values (empty = any)
+# headers = []               # non-secret extra headers, "Name: value"
+# grant = ["*"]
+# budget_tokens_per_day = 0  # provider-wide; also budget_requests_per_day,
+#                            # project_/instance_tokens_per_day, project_/instance_requests_per_day
+# allow_private = false      # https upstream on a loopback/private address
+# [projects.web]             # `spawn --project web`: listed owners only; project:web grants match it
+# owners = ["1000", "alice"] # uids or user names
+# [secrets.github]           # git over HTTPS: the instance's git is rewritten to the gateway
+# kind = "git-token"         # api-key (default) | git-token | header
+# file = "/etc/pelican/secrets/github"
+# hosts = ["github.com"]
+# grant = ["project:web"]
 
 # Resource profiles (`pelican spawn <n> --profile <name>`; [instance] profile is
 # the default). A key left out takes the [instance] value; every value is
