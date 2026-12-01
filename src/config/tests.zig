@@ -12,6 +12,9 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
     try t.expectEqual(@as(u64, 90_000), cfg.agents.turn_timeout_ms);
     try t.expectEqualStrings("/etc/pelican/claude.key", cfg.agents.@"creds.claude_api_key_file");
+    // jf2-author r1: relative key paths are refused (daemon and doctor
+    // would resolve them against different working directories).
+    try f.bad("[agents]\ncreds.openai_api_key_file = \"keys/k\"\n", 2, "must be an absolute path");
     const dotted = try f.ok("[agents]\ncreds.openai_api_key_file = \"/k\"\n");
     try t.expectEqualStrings("/k", dotted.agents.@"creds.openai_api_key_file");
     var aw: std.Io.Writer.Allocating = .init(f.a());
@@ -370,6 +373,16 @@ test "setText edits one value and keeps comments" {
     try t.expectEqualStrings("# my config\n[host]\nmemory = \"8GiB\"  # budget\ncpu = 3.0\n\n[runtime]\nmax_instances = 500\n", out2);
     const out3 = try c.setText(f.a(), "", "security.network", "allow", &f.d);
     try t.expectEqualStrings("[security]\nnetwork = \"allow\"\n", out3);
+}
+
+test "jf2-author: config set of a quoted string reads it as TOML ('' and \"\" are empty)" {
+    var f = Fx.init();
+    defer f.deinit();
+    const text = "[agents]\nclaude = \"/x\"\n";
+    try t.expectEqualStrings("[agents]\nclaude = \"\"\n", try c.setText(f.a(), text, "agents.claude", "\"\"", &f.d));
+    try t.expectEqualStrings("[agents]\nclaude = \"\"\n", try c.setText(f.a(), text, "agents.claude", "''", &f.d));
+    try t.expectEqualStrings("[agents]\nclaude = \"/a b\"\n", try c.setText(f.a(), text, "agents.claude", "\"/a b\"", &f.d));
+    try t.expectEqualStrings("[agents]\nclaude = \"/plain\"\n", try c.setText(f.a(), text, "agents.claude", "/plain", &f.d));
 }
 
 test "f-reload: setTexts lowers dependent keys together, in any order" {

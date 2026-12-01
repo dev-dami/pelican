@@ -161,6 +161,20 @@ const Waiter = struct {
     /// 0 = stream until timeout or disconnect.
     remaining: u32,
     delivered: u32 = 0,
+    /// A streaming waiter that fell behind on turn events: what it missed
+    /// (gpa; null = nothing owed). Like a slow turn client, it is not
+    /// dropped: text deltas coalesce, other droppable events are counted.
+    backlog: ?*WaiterBacklog = null,
+};
+
+const WaiterBacklog = struct {
+    dropped: u64 = 0,
+    coalesced: std.ArrayList(u8) = .empty,
+    /// The instance and agent of the events missed (for the topics).
+    inst_buf: [256]u8 = undefined,
+    inst_len: usize = 0,
+    agent_buf: [16]u8 = undefined,
+    agent_len: usize = 0,
 };
 
 /// An emit reply held until its event is fsynced (group commit).
@@ -229,6 +243,40 @@ const Exec = struct {
     turn_agent_len: usize = 0,
 };
 
+/// The last terminal event of an instance's turn (`<inst>.agent.result`
+/// or `<inst>.turn.error`), kept in memory for `list` (row `last_result`):
+/// `await --until result` reports it when the turn ended before the await.
+pub const LastResult = struct {
+    ok: bool = false,
+    /// Wall ms the event was published.
+    ended_ms: i64 = 0,
+    code_buf: [32]u8 = undefined,
+    code_len: u8 = 0,
+    msg_buf: [max_last_msg]u8 = undefined,
+    msg_len: u16 = 0,
+
+    pub fn code(r: *const LastResult) []const u8 {
+        return r.code_buf[0..r.code_len];
+    }
+    pub fn message(r: *const LastResult) []const u8 {
+        return r.msg_buf[0..r.msg_len];
+    }
+};
+/// Bytes of a last result's message kept (cut at a UTF-8 boundary).
+pub const max_last_msg = 512;
+/// Instances with a kept last result at most (one per instance; the
+/// daemon's instance count is bounded well below this).
+pub const max_last_results = 16384;
+
+/// `s` cut to at most `max` bytes without splitting a UTF-8 sequence.
+pub fn utf8Cut(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var n = max;
+    // Back off continuation bytes (10xxxxxx) to the start of a sequence.
+    while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
+    return s[0..n];
+}
+
 /// After a turn's leader exits, how long its pipes may stay open (tool
 /// children still writing) before the tree is killed and the turn ends.
 pub const turn_grace_ms: i64 = 2000;
@@ -257,7 +305,17 @@ const QueuedTurn = struct {
     announced: bool = false,
     /// A lost-session retry (jf2-turn): never retried again.
     retried: bool = false,
+    /// jf2-author: the position (dispatch rank) last sent in a `queued`
+    /// event; a changed one is re-sent by the next update pass.
+    sent_pos: u32 = 0,
 };
+/// Least time between two position-update passes over the whole queue
+/// (one batched pass, however many entries moved).
+pub const queue_update_ms: i64 = 1000;
+/// Position updates sent per pass at most; the rest go in later passes
+/// (round-robin over the queue, so every entry gets its turn).
+pub const max_queue_updates_per_pass: usize = 256;
+pub const own_turn_why = "waiting for this instance's current turn (one turn at a time per instance)";
 const TurnQueue = admit.Queue(QueuedTurn);
 /// Prompt bytes held by queued turns at most (each prompt < 128 KiB).
 pub const max_queued_prompt_bytes: usize = 64 << 20;
@@ -296,6 +354,15 @@ pub const Server = struct {
     /// Re-check every queued turn's instance before the next pump (tick,
     /// lifecycle requests).
     turnq_sweep: bool = false,
+    /// Position updates: when the last pass ran (monotonic ms), where the
+    /// next one starts, and what the last pass sent (tests).
+    turnq_update_ms: i64 = 0,
+    turnq_update_cursor: usize = 0,
+    turnq_update_sent: usize = 0,
+    /// Longest announceQueued pass so far, in microseconds (tests).
+    turnq_announce_max_us: i64 = 0,
+    /// Last turn outcome per instance (keys gpa), see LastResult.
+    last_results: std.StringHashMapUnmanaged(LastResult) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, backend: be.Backend, opts: Options) !Server {
         var l = try Loop.init();
@@ -310,10 +377,11 @@ pub const Server = struct {
         var it = self.conns.valueIterator();
         while (it.next()) |c| self.freeConn(c.*);
         self.conns.deinit(self.gpa);
-        for (self.waiters.items) |w| self.gpa.free(w.pattern);
+        for (self.waiters.items) |w| self.freeWaiter(w);
         self.waiters.deinit(self.gpa);
         for (self.turnq.items.items) |q| self.freeQueued(q.payload);
         self.turnq.deinit(self.gpa);
+        self.clearLastResults();
         self.pending_emits.deinit(self.gpa);
         for (self.execs.items) |e| self.cancelExec(e);
         self.execs.deinit(self.gpa);
@@ -601,7 +669,7 @@ pub const Server = struct {
         var i: usize = 0;
         while (i < self.waiters.items.len) {
             if (self.waiters.items[i].conn_id == c.id) {
-                self.gpa.free(self.waiters.items[i].pattern);
+                self.freeWaiter(self.waiters.items[i]);
                 _ = self.waiters.swapRemove(i);
             } else i += 1;
         }
@@ -609,7 +677,7 @@ pub const Server = struct {
         while (i < self.turnq.items.items.len) {
             const q = &self.turnq.items.items[i].payload;
             if (q.conn_id == c.id) {
-                self.freeQueued(self.turnq.removeAt(i).payload);
+                self.cancelQueued(self.turnq.removeAt(i).payload);
             } else {
                 if (q.reply_conn == c.id) q.reply_conn = 0;
                 i += 1;
@@ -644,6 +712,9 @@ pub const Server = struct {
         while (it.next()) |c| n += c.*.inbuf.pending() + c.*.out.items.len;
         // Slow turn clients' coalesced text (jf2-turn) shares the budget.
         for (self.execs.items) |e| n += e.coalesced.items.len;
+        for (self.waiters.items) |w| if (w.backlog) |b| {
+            n += b.coalesced.items.len;
+        };
         return n;
     }
 
@@ -1077,7 +1148,14 @@ pub const Server = struct {
                 .ok => |rows| {
                     var arr = std.json.Array.init(a);
                     // Non-admins see only their own instances.
-                    for (rows) |r| if (self.mayTouch(c, r.name)) try arr.append(try rowJson(a, r));
+                    for (rows) |r| if (self.mayTouch(c, r.name)) {
+                        var rr = r;
+                        if (std.mem.eql(u8, rr.agent_turn, "idle") and self.turnQueuedFor(rr.name)) rr.agent_turn = "queued";
+                        var row = try rowJson(a, rr);
+                        if (rr.agent.len > 0) if (self.last_results.getPtr(rr.name)) |lr|
+                            try row.object.put(a, "last_result", try lastResultJson(a, lr));
+                        try arr.append(row);
+                    };
                     var o = Obj.init(a);
                     try o.put(a, "instances", .{ .array = arr });
                     self.sendResult(c, req.id, o.value());
@@ -1112,7 +1190,10 @@ pub const Server = struct {
                 };
                 switch (self.backend.spawn(a, spec)) {
                     .fail => |f| self.sendFail(c, req.id, f),
-                    .ok => |row| self.sendResult(c, req.id, try rowJson(a, row)),
+                    .ok => |row| {
+                        self.forgetLastResult(name);
+                        self.sendResult(c, req.id, try rowJson(a, row));
+                    },
                 }
             },
             .checkpoint, .hibernate, .@"resume", .destroy => {
@@ -1139,6 +1220,7 @@ pub const Server = struct {
                             self.dropQueuedFor(a, name, if (op == .hibernate) "hibernated" else "destroyed");
                             self.sweepQueuedTurns();
                         }
+                        if (op == .destroy) self.forgetLastResult(name);
                         var o = Obj.init(a);
                         try o.str(a, "name", name);
                         try o.str(a, "state", state);
@@ -1344,6 +1426,22 @@ pub const Server = struct {
                 i += 1;
                 continue;
             }
+            // A streaming waiter behind on turn events: coalesced/counted,
+            // never dropped (jf2-author r1, as for turn clients).
+            if (w.remaining == 0 and droppable(topic)) {
+                if (self.waiterBehind(w, c)) {
+                    self.coalesceForWaiter(w, topic, payload);
+                    i += 1;
+                    continue;
+                }
+            }
+            if (w.backlog != null) {
+                self.flushWaiterBacklog(w, c);
+                if (c.closing) {
+                    i += 1;
+                    continue;
+                }
+            }
             if (line == null) {
                 self.event_encodes += 1;
                 line = protocol.encodeAlloc(self.gpa, .{ .event = .{ .id = 0, .topic = topic, .source = source, .seq = seq, .payload = payload } }) catch {
@@ -1356,7 +1454,7 @@ pub const Server = struct {
             w.delivered += 1;
             if (w.remaining != 0 and w.delivered >= w.remaining) {
                 self.finishWaiter(c, w.*, false);
-                self.gpa.free(w.pattern);
+                self.freeWaiter(w.*);
                 _ = self.waiters.swapRemove(i);
             } else i += 1;
         }
@@ -1406,7 +1504,95 @@ pub const Server = struct {
         }
     }
 
+    fn freeWaiter(self: *Server, w: Waiter) void {
+        self.gpa.free(w.pattern);
+        if (w.backlog) |b| {
+            b.coalesced.deinit(self.gpa);
+            self.gpa.destroy(b);
+        }
+    }
+
+    /// The waiter's connection is behind: over the soft cap, still
+    /// catching up after drops, or the shared buffer budget half spent.
+    fn waiterBehind(self: *Server, w: *const Waiter, c: *const Conn) bool {
+        if (c.out.items.len > self.turnSoftOut()) return true;
+        if (w.backlog != null and c.out.items.len > self.turnResumeOut()) return true;
+        return c.out.items.len > 0 and self.buffered() > self.opts.max_buffered / 2;
+    }
+
+    fn coalesceForWaiter(self: *Server, w: *Waiter, topic: []const u8, payload: ?std.json.Value) void {
+        const b = w.backlog orelse blk: {
+            const nb = self.gpa.create(WaiterBacklog) catch return;
+            nb.* = .{};
+            w.backlog = nb;
+            break :blk nb;
+        };
+        if (std.mem.indexOf(u8, topic, ".agent.")) |k| if (k <= b.inst_buf.len) {
+            @memcpy(b.inst_buf[0..k], topic[0..k]);
+            b.inst_len = k;
+        };
+        const pl = payload orelse std.json.Value.null;
+        if (protocol.getStr(pl, "agent")) |ag| {
+            b.agent_len = @min(ag.len, b.agent_buf.len);
+            @memcpy(b.agent_buf[0..b.agent_len], ag[0..b.agent_len]);
+        }
+        const text = if (std.mem.endsWith(u8, topic, ".agent.text_delta")) protocol.getStr(pl, "text") else null;
+        if (text) |t| {
+            const room = self.buffered() + t.len <= self.opts.max_buffered;
+            if (room and b.coalesced.items.len + t.len <= max_coalesced) {
+                b.coalesced.appendSlice(self.gpa, t) catch {
+                    b.dropped += 1;
+                };
+                return;
+            }
+        }
+        b.dropped += 1;
+    }
+
+    /// What a behind waiter missed: the coalesced text as one text_delta
+    /// and a notice (each only if its pattern matches the topic).
+    fn flushWaiterBacklog(self: *Server, w: *Waiter, c: *Conn) void {
+        const b = w.backlog orelse return;
+        self.emitWaiterBacklog(w, c);
+        w.backlog = null;
+        b.coalesced.deinit(self.gpa);
+        self.gpa.destroy(b);
+    }
+
+    /// Queue what a behind waiter missed (the backlog stays allocated).
+    fn emitWaiterBacklog(self: *Server, w: *const Waiter, c: *Conn) void {
+        const b = w.backlog orelse return;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const inst = b.inst_buf[0..b.inst_len];
+        const agent = b.agent_buf[0..b.agent_len];
+        if (b.coalesced.items.len > 0) {
+            const topic = std.fmt.allocPrint(a, "{s}.agent.text_delta", .{inst}) catch "";
+            if (protocol.topicMatches(w.pattern, topic)) {
+                var o = Obj.init(a);
+                o.str(a, "instance", inst) catch {};
+                o.str(a, "agent", agent) catch {};
+                o.str(a, "text", b.coalesced.items) catch {};
+                o.boolean(a, "coalesced", true) catch {};
+                if (self.nextSeq()) |sq| self.queue(c, .{ .event = .{ .id = w.req_id, .topic = topic, .source = "pelican", .seq = sq, .payload = o.value() } });
+            }
+        }
+        const topic = std.fmt.allocPrint(a, "{s}.agent.notice", .{inst}) catch "";
+        if (protocol.topicMatches(w.pattern, topic)) {
+            var o = Obj.init(a);
+            o.str(a, "instance", inst) catch {};
+            o.str(a, "agent", agent) catch {};
+            o.str(a, "message", std.fmt.allocPrint(a, "this await fell behind: {d} events were dropped and {d} bytes of text deltas coalesced; the turn kept running", .{ b.dropped, b.coalesced.items.len }) catch "await fell behind; events dropped") catch {};
+            o.int(a, "dropped", b.dropped) catch {};
+            if (self.nextSeq()) |sq| self.queue(c, .{ .event = .{ .id = w.req_id, .topic = topic, .source = "pelican", .seq = sq, .payload = o.value() } });
+        }
+        self.log("await client {d}: fell behind; {d} events dropped, {d} text bytes coalesced", .{ c.id, b.dropped, b.coalesced.items.len });
+    }
+
     fn finishWaiter(self: *Server, c: *Conn, w: Waiter, timed_out: bool) void {
+        // What it missed goes before its answer (freed with the waiter).
+        if (!c.closing) self.emitWaiterBacklog(&w, c);
         var buf: [256]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
         const a = fba.allocator();
@@ -1422,7 +1608,7 @@ pub const Server = struct {
             const w = self.waiters.items[i];
             if (w.deadline <= now) {
                 if (self.conns.get(w.conn_id)) |c| self.finishWaiter(c, w, true);
-                self.gpa.free(w.pattern);
+                self.freeWaiter(w);
                 _ = self.waiters.swapRemove(i);
             } else i += 1;
         }
@@ -1568,6 +1754,11 @@ pub const Server = struct {
         return self.turnq.count();
     }
 
+    fn turnQueuedFor(self: *const Server, inst: []const u8) bool {
+        for (self.turnq.items.items) |e| if (std.mem.eql(u8, e.payload.name, inst)) return true;
+        return false;
+    }
+
     fn turnBusy(self: *Server, inst: []const u8) bool {
         for (self.execs.items) |e| if (e.turn != null and std.mem.eql(u8, e.turn_name, inst)) return true;
         return false;
@@ -1583,7 +1774,51 @@ pub const Server = struct {
             return;
         };
         if (conn) |cn| if (!cn.closing) self.queue(cn, .{ .event = .{ .id = req_id, .topic = topic, .source = "pelican", .seq = seq, .payload = payload } });
+        self.noteTerminal(topic, payload);
         _ = self.deliver(topic, "pelican", seq, payload, owner, true);
+    }
+
+    /// Keep `<inst>.agent.result` / `<inst>.turn.error` as the instance's
+    /// last result (LastResult).
+    pub fn noteTerminal(self: *Server, topic: []const u8, payload: ?std.json.Value) void {
+        const pl = payload orelse std.json.Value.null;
+        const is_result = std.mem.endsWith(u8, topic, ".agent.result");
+        const sfx: usize = if (is_result) ".agent.result".len else if (std.mem.endsWith(u8, topic, ".turn.error")) ".turn.error".len else return;
+        const name = topic[0 .. topic.len - sfx];
+        if (name.len == 0) return;
+        var r: LastResult = .{ .ok = is_result and (protocol.getBool(pl, "ok") orelse false), .ended_ms = loop_mod.wallMs() };
+        const c = utf8Cut(protocol.getStr(pl, if (is_result) "error" else "code") orelse "", r.code_buf.len);
+        @memcpy(r.code_buf[0..c.len], c);
+        r.code_len = @intCast(c.len);
+        const m = utf8Cut(protocol.getStr(pl, "message") orelse "", max_last_msg);
+        @memcpy(r.msg_buf[0..m.len], m);
+        r.msg_len = @intCast(m.len);
+        if (self.last_results.getPtr(name)) |old| {
+            old.* = r;
+            return;
+        }
+        if (self.last_results.count() >= max_last_results) return;
+        const k = self.gpa.dupe(u8, name) catch return;
+        self.last_results.put(self.gpa, k, r) catch self.gpa.free(k);
+    }
+
+    fn forgetLastResult(self: *Server, name: []const u8) void {
+        if (self.last_results.fetchRemove(name)) |kv| self.gpa.free(kv.key);
+    }
+
+    fn clearLastResults(self: *Server) void {
+        var it = self.last_results.keyIterator();
+        while (it.next()) |k| self.gpa.free(k.*);
+        self.last_results.deinit(self.gpa);
+    }
+
+    fn lastResultJson(a: std.mem.Allocator, r: *const LastResult) !std.json.Value {
+        var o = Obj.init(a);
+        try o.boolean(a, "ok", r.ok);
+        if (r.code_len > 0) try o.str(a, "code", try a.dupe(u8, r.code()));
+        try o.str(a, "message", try a.dupe(u8, r.message()));
+        try o.int(a, "ended_ms", r.ended_ms);
+        return o.value();
     }
 
     /// Accept a turn: checks that need no slot, then the queue (bounded).
@@ -1660,14 +1895,30 @@ pub const Server = struct {
         defer self.freeQueued(q);
         if (q.conn_id != 0) {
             if (self.conns.get(q.conn_id)) |cn| if (!cn.closing) self.sendFail(cn, q.req_id, f);
-            return;
-        }
-        if (q.reply_conn != 0) if (self.conns.get(q.reply_conn)) |cn| if (!cn.closing) return self.sendFail(cn, q.req_id, f);
-        self.log("detached turn on {s}: {s}: {s}", .{ q.name, f.code, f.message });
+        } else if (q.reply_conn != 0) {
+            if (self.conns.get(q.reply_conn)) |cn| if (!cn.closing) self.sendFail(cn, q.req_id, f);
+        } else self.log("detached turn on {s}: {s}: {s}", .{ q.name, f.code, f.message });
+        self.queuedTurnError(a, &q, f);
+    }
+
+    /// `<inst>.turn.error` for a queued turn that ends without starting
+    /// (refused, failed to start, cancelled): followers (`await --until
+    /// result`) always get a terminal event, attached or detached.
+    fn queuedTurnError(self: *Server, a: std.mem.Allocator, q: *const QueuedTurn, f: protocol.ErrorBody) void {
         var o = Obj.init(a);
         o.str(a, "code", f.code) catch {};
         o.str(a, "message", f.message) catch {};
+        o.boolean(a, "detached", q.conn_id == 0) catch {};
         self.turnEvent(null, q.req_id, q.name, "error", o.value(), q.owner);
+    }
+
+    /// A queued attached turn whose client went away: cancelled, never
+    /// started; followers get its turn.error.
+    fn cancelQueued(self: *Server, q: QueuedTurn) void {
+        defer self.freeQueued(q);
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        self.queuedTurnError(ar.allocator(), &q, .{ .code = protocol.code.shutting_down, .message = "the turn's client disconnected while it waited in the admission queue; it was cancelled and never ran" });
     }
 
     /// Drop every queued turn that may no longer run (queuedRefusal).
@@ -1718,11 +1969,11 @@ pub const Server = struct {
                     // Client gone or going: cancelled, never started.
                     if (q.conn_id != 0) if (self.conns.get(q.conn_id)) |cn| {
                         if (cn.closing) {
-                            self.freeQueued(self.turnq.removeAt(idx).payload);
+                            self.cancelQueued(self.turnq.removeAt(idx).payload);
                             continue :outer;
                         }
                     } else {
-                        self.freeQueued(self.turnq.removeAt(idx).payload);
+                        self.cancelQueued(self.turnq.removeAt(idx).payload);
                         continue :outer;
                     };
                 }
@@ -1750,13 +2001,12 @@ pub const Server = struct {
         const reply: ?*Conn = if (q.reply_conn != 0) self.conns.get(q.reply_conn) else null;
         switch (self.backend.turn(a, .{ .uid = q.uid, .gid = q.gid }, .{ .name = q.name, .prompt = q.prompt, .timeout_s = q.timeout_s })) {
             .fail => |f| {
-                if (conn) |cn| return self.sendFail(cn, q.req_id, f);
-                if (reply) |cn| if (!cn.closing) return self.sendFail(cn, q.req_id, f);
-                self.log("detached turn on {s}: {s}: {s}", .{ q.name, f.code, f.message });
-                var o = Obj.init(a);
-                o.str(a, "code", f.code) catch {};
-                o.str(a, "message", f.message) catch {};
-                self.turnEvent(null, q.req_id, q.name, "error", o.value(), q.owner);
+                if (conn) |cn| {
+                    self.sendFail(cn, q.req_id, f);
+                } else if (reply != null and !reply.?.closing) {
+                    self.sendFail(reply.?, q.req_id, f);
+                } else self.log("detached turn on {s}: {s}: {s}", .{ q.name, f.code, f.message });
+                self.queuedTurnError(a, &q, f);
             },
             .ok => |th| {
                 {
@@ -1782,40 +2032,74 @@ pub const Server = struct {
     }
 
     /// After a pump: every turn still waiting that was not announced yet
-    /// gets its `<inst>.turn.queued` event (place, live/K, why) and, for
-    /// `--detach`, its reply.
+    /// gets its `<inst>.turn.queued` event (place in dispatch order,
+    /// live/K, why) and, for `--detach`, its reply. Places that moved are
+    /// re-sent (`update: true`) in one batched pass at most every
+    /// queue_update_ms, at most max_queue_updates_per_pass per pass.
     fn announceQueued(self: *Server) void {
+        const n = self.turnq.count();
+        if (n == 0) return;
+        const t0 = loop_mod.nowUs();
+        defer self.turnq_announce_max_us = @max(self.turnq_announce_max_us, loop_mod.nowUs() - t0);
+        const ms = loop_mod.nowMs();
+        const do_update = ms - self.turnq_update_ms >= queue_update_ms;
+        const fresh = for (self.turnq.items.items) |e| {
+            if (!e.payload.announced) break true;
+        } else false;
+        if (!fresh and !do_update) return;
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         const a = ar.allocator();
+        const ranks = self.turnq.ranks(a) catch return;
         var why: ?be.TurnSlots = null;
-        const total = self.turnq.count();
-        for (self.turnq.items.items, 0..) |*e, i| {
-            const q = &e.payload;
-            if (q.announced) continue;
-            q.announced = true;
-            const now = why orelse (self.backend.turnSlots(a, q.name) orelse be.TurnSlots{ .limit = 0, .live = 0, .open = false });
-            why = now;
-            const conn: ?*Conn = if (q.conn_id != 0) self.conns.get(q.conn_id) else null;
-            var o = Obj.init(a);
-            o.int(a, "position", i + 1) catch {};
-            o.int(a, "queued", total) catch {};
-            o.int(a, "live", now.live) catch {};
-            o.int(a, "limit", now.limit) catch {};
-            o.str(a, "why", now.why) catch {};
-            o.boolean(a, "detached", q.conn_id == 0) catch {};
-            self.turnEvent(conn, q.req_id, q.name, "queued", o.value(), q.owner);
-            if (q.reply_conn != 0) {
-                if (self.conns.get(q.reply_conn)) |cn| if (!cn.closing) {
-                    var r = Obj.init(a);
-                    r.str(a, "instance", q.name) catch {};
-                    r.boolean(a, "detached", true) catch {};
-                    r.str(a, "state", "queued") catch {};
-                    r.int(a, "position", i + 1) catch {};
-                    self.sendResult(cn, q.req_id, r.value());
-                };
-                q.reply_conn = 0;
-            }
+        // New entries first (each owes its first event / detach reply).
+        if (fresh) for (self.turnq.items.items, 0..) |*e, i| {
+            if (e.payload.announced) continue;
+            self.sendQueued(a, &e.payload, ranks[i], n, false, &why);
+        };
+        if (!do_update) return;
+        self.turnq_update_ms = ms;
+        var sent: usize = 0;
+        var k: usize = 0;
+        const start = self.turnq_update_cursor % n;
+        while (k < n and sent < max_queue_updates_per_pass) : (k += 1) {
+            const i = (start + k) % n;
+            const q = &self.turnq.items.items[i].payload;
+            if (q.sent_pos == ranks[i]) continue;
+            self.sendQueued(a, q, ranks[i], n, true, &why);
+            sent += 1;
+        }
+        self.turnq_update_cursor = start + k;
+        self.turnq_update_sent = sent;
+    }
+
+    /// One `<inst>.turn.queued` event for `q` at `pos` of `total` (and its
+    /// pending `--detach` reply). `why`: turn slots, read once per pass.
+    fn sendQueued(self: *Server, a: std.mem.Allocator, q: *QueuedTurn, pos: u32, total: usize, update: bool, why: *?be.TurnSlots) void {
+        q.announced = true;
+        q.sent_pos = pos;
+        const now = why.* orelse (self.backend.turnSlots(a, q.name) orelse be.TurnSlots{ .limit = 0, .live = 0, .open = false });
+        why.* = now;
+        const conn: ?*Conn = if (q.conn_id != 0) self.conns.get(q.conn_id) else null;
+        var o = Obj.init(a);
+        o.int(a, "position", pos) catch {};
+        o.int(a, "queued", total) catch {};
+        o.int(a, "live", now.live) catch {};
+        o.int(a, "limit", now.limit) catch {};
+        o.str(a, "why", if (self.turnBusy(q.name)) own_turn_why else now.why) catch {};
+        o.boolean(a, "detached", q.conn_id == 0) catch {};
+        if (update) o.boolean(a, "update", true) catch {};
+        self.turnEvent(conn, q.req_id, q.name, "queued", o.value(), q.owner);
+        if (q.reply_conn != 0) {
+            if (self.conns.get(q.reply_conn)) |cn| if (!cn.closing) {
+                var r = Obj.init(a);
+                r.str(a, "instance", q.name) catch {};
+                r.boolean(a, "detached", true) catch {};
+                r.str(a, "state", "queued") catch {};
+                r.int(a, "position", pos) catch {};
+                self.sendResult(cn, q.req_id, r.value());
+            };
+            q.reply_conn = 0;
         }
     }
 
@@ -2038,6 +2322,7 @@ pub const Server = struct {
                 continue;
             };
             if (send_to) |cn| self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = ev.topic, .source = ev.source, .seq = seq, .payload = ev.payload } });
+            self.noteTerminal(ev.topic, ev.payload);
             _ = self.deliver(ev.topic, ev.source, seq, ev.payload, ev.owner, true);
         }
     }
@@ -2055,6 +2340,7 @@ pub const Server = struct {
     fn publishTurnEvents(self: *Server, evs: []const be.Event) void {
         for (evs) |ev| {
             const seq = self.turnSeq(ev) orelse continue;
+            self.noteTerminal(ev.topic, ev.payload);
             _ = self.deliver(ev.topic, ev.source, seq, ev.payload, ev.owner, true);
         }
     }
@@ -2280,7 +2566,7 @@ pub const Server = struct {
         self.answerEmits(true);
         for (self.waiters.items) |w| {
             if (self.conns.get(w.conn_id)) |c| self.sendError(c, w.req_id, protocol.code.shutting_down, "daemon is shutting down");
-            self.gpa.free(w.pattern);
+            self.freeWaiter(w);
         }
         self.waiters.clearRetainingCapacity();
         for (self.execs.items) |e| {
@@ -2403,6 +2689,7 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     }
     if (r.agent.len > 0) {
         try o.str(a, "agent", r.agent);
+        if (r.agent_turn.len > 0) try o.str(a, "turn", r.agent_turn);
         var u = Obj.init(a);
         try u.int(a, "requests", r.agent_requests);
         try u.int(a, "input_tokens", r.agent_input_tokens);

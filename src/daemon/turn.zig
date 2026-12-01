@@ -31,6 +31,13 @@ const admission = @import("admission.zig");
 const Modules = modules.Modules;
 
 /// Instances with a turn running now (names owned by their Turn).
+/// `list` row `turn` of an agent instance: "running" until its result is
+/// out, "finishing" while the tree exits after it, "idle" with no turn.
+pub fn turnState(m: *Modules, name: []const u8) []const u8 {
+    const t = m.turns.map.get(name) orelse return "idle";
+    return if (t.result_pushed) "finishing" else "running";
+}
+
 pub const Registry = struct {
     map: std.StringHashMapUnmanaged(*Turn) = .empty,
     /// a2-creds: each instance's gateway placeholder token (keys owned).
@@ -205,43 +212,84 @@ fn writeAllFd(fd: i32, data: []const u8) !void {
 
 pub const CredsError = error{ OutOfMemory, CredsUnreadable, CredsUnsafe, CredsEmpty };
 
+/// Which `[agents.creds]` key a credential came from, its file, and the
+/// errno of a failed open/read (for the error message).
+pub const CredsWhy = struct {
+    key: []const u8 = "",
+    path: []const u8 = "",
+    errno: linux.E = .SUCCESS,
+};
+
 /// The credential for a turn of `kind`, read now from the file named in
 /// `[agents.creds]` (regular file owned by the daemon user, no group/other
 /// bits, at most 16 KiB). Never logged, journaled or stored in meta.
-pub fn readCreds(m: *Modules, a: std.mem.Allocator, kind: agents.Kind, why: *[]const u8) CredsError!agents.Creds {
+pub fn readCreds(m: *Modules, a: std.mem.Allocator, kind: agents.Kind, why: *CredsWhy) CredsError!agents.Creds {
     const ag = m.cfg.agents;
+    const pick = struct {
+        fn f(w: *CredsWhy, key: []const u8, path: []const u8) []const u8 {
+            w.* = .{ .key = key, .path = path };
+            return path;
+        }
+    }.f;
     switch (kind) {
         .claude => {
-            if (ag.@"creds.claude_api_key_file".len > 0) {
-                why.* = "agents.creds.claude_api_key_file";
-                return .{ .api_key = try readSecretFile(a, ag.@"creds.claude_api_key_file", true) };
-            }
-            if (ag.@"creds.claude_oauth_token_file".len > 0) {
-                why.* = "agents.creds.claude_oauth_token_file";
-                return .{ .oauth_token = try readSecretFile(a, ag.@"creds.claude_oauth_token_file", true) };
-            }
+            if (ag.@"creds.claude_api_key_file".len > 0)
+                return .{ .api_key = try readSecretFile(a, pick(why, "agents.creds.claude_api_key_file", ag.@"creds.claude_api_key_file"), true, &why.errno) };
+            if (ag.@"creds.claude_oauth_token_file".len > 0)
+                return .{ .oauth_token = try readSecretFile(a, pick(why, "agents.creds.claude_oauth_token_file", ag.@"creds.claude_oauth_token_file"), true, &why.errno) };
         },
         .codex => {
-            if (ag.@"creds.openai_api_key_file".len > 0) {
-                why.* = "agents.creds.openai_api_key_file";
-                return .{ .api_key = try readSecretFile(a, ag.@"creds.openai_api_key_file", true) };
-            }
-            if (ag.@"creds.codex_auth_json_file".len > 0) {
-                why.* = "agents.creds.codex_auth_json_file";
-                return .{ .codex_auth_json = try readSecretFile(a, ag.@"creds.codex_auth_json_file", false) };
-            }
+            if (ag.@"creds.openai_api_key_file".len > 0)
+                return .{ .api_key = try readSecretFile(a, pick(why, "agents.creds.openai_api_key_file", ag.@"creds.openai_api_key_file"), true, &why.errno) };
+            if (ag.@"creds.codex_auth_json_file".len > 0)
+                return .{ .codex_auth_json = try readSecretFile(a, pick(why, "agents.creds.codex_auth_json_file", ag.@"creds.codex_auth_json_file"), false, &why.errno) };
         },
     }
     return .none;
 }
 
+/// Up-front refusal of a turn with no credential configured for `kind`
+/// (the CLI would only say "Not logged in"). A legacy `<kind>_base_url`
+/// (an operator proxy that may hold the key itself) is allowed.
+pub fn noCredsMessage(kind: agents.Kind) []const u8 {
+    return switch (kind) {
+        .claude => "no API key configured for claude: set [agents.creds] claude_api_key_file (or claude_oauth_token_file) in pelican.toml to a 0600 file owned by the daemon user, then run pelican config reload",
+        .codex => "no API key configured for codex: set [agents.creds] openai_api_key_file (or codex_auth_json_file) in pelican.toml to a 0600 file owned by the daemon user, then run pelican config reload",
+    };
+}
+
+/// What a turn's caller is told when the configured key file cannot be
+/// used: no path or errno (the daemon log has them).
+pub fn credsFailMessage(kind: agents.Kind) []const u8 {
+    return switch (kind) {
+        .claude => "the daemon's API key for claude is unreadable or unsafe; ask the operator (the daemon log and `pelican doctor` run as root or as the daemon's user say why)",
+        .codex => "the daemon's API key for codex is unreadable or unsafe; ask the operator (the daemon log and `pelican doctor` run as root or as the daemon's user say why)",
+    };
+}
+
+/// True when `kind` has a credential key or a legacy base URL configured.
+pub fn credsConfigured(m: *Modules, kind: agents.Kind) bool {
+    const ag = m.cfg.agents;
+    return switch (kind) {
+        .claude => ag.@"creds.claude_api_key_file".len > 0 or ag.@"creds.claude_oauth_token_file".len > 0 or ag.claude_base_url.len > 0,
+        .codex => ag.@"creds.openai_api_key_file".len > 0 or ag.@"creds.codex_auth_json_file".len > 0 or ag.codex_base_url.len > 0,
+    };
+}
+
 /// A credential file: regular, owned by the daemon user, no group/other
-/// bits, at most 16 KiB; `one_line`: trimmed, a single line.
-fn readSecretFile(a: std.mem.Allocator, path: []const u8, one_line: bool) CredsError![]const u8 {
+/// bits, at most 16 KiB; `one_line`: trimmed, a single line. A failed
+/// open or read leaves its errno in `err`.
+fn readSecretFile(a: std.mem.Allocator, path: []const u8, one_line: bool, err: *linux.E) CredsError![]const u8 {
     var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch return error.CredsUnreadable;
+    const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch {
+        err.* = .NAMETOOLONG;
+        return error.CredsUnreadable;
+    };
     const r = linux.open(z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
-    if (linux.errno(r) != .SUCCESS) return error.CredsUnreadable;
+    if (linux.errno(r) != .SUCCESS) {
+        err.* = linux.errno(r);
+        return if (err.* == .LOOP) error.CredsUnsafe else error.CredsUnreadable;
+    }
     const fd: i32 = @intCast(r);
     defer fsx.closeFd(fd);
     const st = fsx.fstat(fd) catch return error.CredsUnreadable;
@@ -254,7 +302,10 @@ fn readSecretFile(a: std.mem.Allocator, path: []const u8, one_line: bool) CredsE
     while (n < buf.len) {
         const rc = linux.read(fd, buf[n..].ptr, buf.len - n);
         if (linux.errno(rc) == .INTR) continue;
-        if (linux.errno(rc) != .SUCCESS) return error.CredsUnreadable;
+        if (linux.errno(rc) != .SUCCESS) {
+            err.* = linux.errno(rc);
+            return error.CredsUnreadable;
+        }
         if (rc == 0) break;
         n += rc;
     }
@@ -766,7 +817,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return be.fail(H, protocol.code.bad_params, "prompt must be 1 byte or more with no NUL");
     if (req.prompt.len > max_prompt)
         return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (it is passed as one command-line argument, limit 128 KiB)", .{ req.prompt.len, max_prompt });
-    var meta = m.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+    var meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
     var am = readMeta(m, a, name) orelse
         return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
     const kind = agents.Kind.parse(am.kind).?;
@@ -783,7 +834,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .fail => |f| return be.fail(H, f.code, std.fmt.allocPrint(a, "instance '{s}' was evicted by the daemon and could not be resumed for this turn: {s}", .{ name, f.message }) catch f.message),
             .ok => {},
         }
-        meta = m.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+        meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
         if (meta.state == .evicted) return failMsg(a, protocol.code.busy, "instance '{s}' was evicted by the daemon and its resume is queued (no capacity yet); retry shortly", .{name});
         notices.append(a, "the instance had been evicted by the daemon (idle or memory pressure); it was resumed for this turn") catch {};
         m.say("turn on {s}: resumed the evicted instance for this turn", .{name});
@@ -820,11 +871,18 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         error.WrapperNotResolved => failMsg(a, protocol.code.unsupported, "{s}: found a wrapper script, not the native binary; set [agents] {s} = \"/path/to/native/{s}\"", .{ @tagName(kind), @tagName(kind), @tagName(kind) }),
         else => failMsg(a, protocol.code.not_found, "{s} binary not found ({s}) on the daemon's PATH or at [agents] {s} (as root it must be owned by root); install it or set [agents] {s} = \"/path/to/{s}\" and run pelican config reload (`pelican doctor` shows what the daemon finds)", .{ @tagName(kind), @errorName(e), @tagName(kind), @tagName(kind), @tagName(kind) }),
     };
-    var creds_key: []const u8 = "";
-    const creds = readCreds(m, a, kind, &creds_key) catch |e| return switch (e) {
-        error.CredsUnsafe => failMsg(a, protocol.code.permission_denied, "{s}: the key file must be a regular file owned by the daemon user with mode 0600", .{creds_key}),
-        error.CredsEmpty => failMsg(a, protocol.code.bad_params, "{s}: the key file is empty or holds more than one line", .{creds_key}),
-        else => failMsg(a, protocol.code.internal, "{s}: cannot read the key file ({s})", .{ creds_key, @errorName(e) }),
+    if (!credsConfigured(m, kind)) return be.fail(H, protocol.code.bad_params, noCredsMessage(kind));
+    var cw: CredsWhy = .{};
+    const creds = readCreds(m, a, kind, &cw) catch |e| {
+        // The details (key, path, errno) go to the daemon log only: the
+        // caller may be any instance owner, not the operator.
+        switch (e) {
+            error.CredsUnsafe => m.say("turn on {s}: {s} = \"{s}\": the key file must be a regular file (not a symlink) owned by the daemon user with mode 0600", .{ name, cw.key, cw.path }),
+            error.CredsEmpty => m.say("turn on {s}: {s} = \"{s}\": the key file is empty or holds more than one line", .{ name, cw.key, cw.path }),
+            error.CredsUnreadable => m.say("turn on {s}: {s} = \"{s}\": the daemon cannot read the key file ({s}, errno {d})", .{ name, cw.key, cw.path, @tagName(cw.errno), @intFromEnum(cw.errno) }),
+            error.OutOfMemory => return be.fail(H, protocol.code.internal, "out of memory reading the key file"),
+        }
+        return be.fail(H, protocol.code.permission_denied, credsFailMessage(kind));
     };
     // The arena copy of the credential, wiped however start ends (the
     // gateway keeps its own copy; auth.json is written before this runs).
@@ -909,6 +967,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .session = am.session,
         .model = am.model,
         .allowed_tools = am.tools,
+        // text_delta events (claude); codex prints whole messages only.
+        .partial = true,
         .base_url = gw_base orelse if (base_url.len > 0) base_url else null,
     };
     const plan = agents.plan(a, spec, paths, cli_creds) catch |e| return switch (e) {
@@ -997,6 +1057,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             .global_max = m.cfg.security.egress_max_connections,
             .extra_paths = m.cfg.agents.@"gateway.extra_paths",
             .max_tokens_per_day = m.cfg.agents.max_tokens_per_day,
+            .instance = name,
             .day_base = dayTokens(am, utcDay()),
             .day = utcDay(),
             // Unauthenticated connections: a short head deadline and a small
@@ -1321,7 +1382,7 @@ pub const Turn = struct {
                 t.tools += 1;
                 try o.str(a, "id", try t.cut(a, u.id));
                 try o.str(a, "name", try t.cut(a, u.name));
-                try o.str(a, "input", try t.cut(a, u.input));
+                try o.put(a, "input", try inputObject(a, u.input, t.secret));
                 try t.push(a, out, "tool_use", o);
             },
             .tool_result => |r| {
@@ -1334,7 +1395,14 @@ pub const Turn = struct {
                 t.usage = u;
                 try t.push(a, out, "usage", try usageObj(a, u));
             },
-            .result => |r| {
+            .result => |r_cli| {
+                // A turn the gateway refused for the daily budget fails
+                // with pelican's reason, not the CLI's generic 429 text.
+                var r = r_cli;
+                if (!r.ok) if (t.gw) |g| if (g.budgetHit()) {
+                    var bb: [384]u8 = undefined;
+                    r.message = try std.fmt.allocPrint(a, "pelican: {s} (the agent said: {s})", .{ gateway.budgetMessage(&bb, t.name, t.m.cfg.agents.max_tokens_per_day), r.message });
+                };
                 const msg = try t.cut(a, r.message);
                 const keep = try t.m.gpa.dupe(u8, msg);
                 if (t.result) |old| t.m.gpa.free(old.message);
@@ -1355,6 +1423,21 @@ pub const Turn = struct {
             },
             .unknown => {},
         }
+    }
+
+    /// tool_use `input` as a JSON object (agents.ToolUse.input is object
+    /// text), redacted. Over max_event_str, or not an object after
+    /// redaction: {"pelican_truncated": <first bytes as a string>}.
+    fn inputObject(a: std.mem.Allocator, text: []const u8, secret: []const u8) error{OutOfMemory}!std.json.Value {
+        const r = redact(a, text, secret);
+        if (r.len <= max_event_str) {
+            if (std.json.parseFromSliceLeaky(std.json.Value, a, r, .{ .duplicate_field_behavior = .use_last, .allocate = .alloc_always })) |v| {
+                if (v == .object) return v;
+            } else |_| {}
+        }
+        var o = protocol.Obj.init(a);
+        try o.str(a, "pelican_truncated", try a.dupe(u8, r[0..@min(r.len, max_event_str)]));
+        return o.value();
     }
 
     fn onStdout(p: *anyopaque, a: std.mem.Allocator, bytes: []const u8) []const be.Event {

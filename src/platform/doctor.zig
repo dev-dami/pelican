@@ -338,6 +338,7 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     r.checks = try agentImageCheck(arena, ctx, r.checks);
     r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
     r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
+    r.checks = try keyFileChecks(arena, r.checks, configAgents(arena, ctx), daemonUid(arena, ctx.env) orelse std.os.linux.geteuid());
     r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
@@ -385,16 +386,21 @@ fn daemonView(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
             error.UntrustedDaemon => continue,
         };
         privileged = peer.uid == 0;
-        const environ = std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(arena, "/proc/{d}/environ", .{peer.pid}), arena, .limited(256 * 1024)) catch {
-            v.unknown = try std.fmt.allocPrint(arena, "can't read the environment of the running daemon (pid {d}); run doctor as root", .{peer.pid});
+        // procfs stats as size 0: read to EOF (readProc), never by size.
+        const env_path = try std.fmt.allocPrintSentinel(arena, "/proc/{d}/environ", .{peer.pid}, 0);
+        const env_buf = try arena.alloc(u8, 256 * 1024);
+        const environ = platform.sys.readProc(env_path, env_buf) catch |e| {
+            v.unknown = try std.fmt.allocPrint(arena, "can't read the environment of the running daemon (pid {d}, {s}: {s}); run doctor as root or as the daemon's user", .{ peer.pid, env_path, @errorName(e) });
             break;
         };
-        path = agents.daemon_default_path;
-        var it = std.mem.splitScalar(u8, environ, 0);
-        while (it.next()) |kv| if (std.mem.startsWith(u8, kv, "PATH=")) {
-            path = kv[5..];
-        };
-        v.source = try std.fmt.allocPrint(arena, "the running daemon's PATH (pid {d})", .{peer.pid});
+        const found = environPath(environ);
+        path = found orelse agents.daemon_default_path;
+        v.source = if (found != null)
+            try std.fmt.allocPrint(arena, "the running daemon's PATH (pid {d})", .{peer.pid})
+        else if (environ.len == 0)
+            try std.fmt.allocPrint(arena, "the built-in PATH {s} (the running daemon, pid {d}, has an empty environment)", .{ agents.daemon_default_path, peer.pid })
+        else
+            try std.fmt.allocPrint(arena, "the built-in PATH {s} (the running daemon, pid {d}, has no PATH in its environment)", .{ agents.daemon_default_path, peer.pid });
         break;
     }
     // A configured path does not depend on PATH: resolve it even when the
@@ -402,6 +408,23 @@ fn daemonView(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
     if (v.unknown == null or shell.claude_path.len > 0) v.claude = try agents.resolveDaemonCli(arena, io, false, shell.claude_path, path, privileged);
     if (v.unknown == null or shell.codex_path.len > 0) v.codex = try agents.resolveDaemonCli(arena, io, true, shell.codex_path, path, privileged);
     return v;
+}
+
+/// PATH from a NUL-separated /proc/<pid>/environ (the last one wins, as
+/// getenv's first match is not guaranteed); null when there is none.
+pub fn environPath(environ: []const u8) ?[]const u8 {
+    var path: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, environ, 0);
+    while (it.next()) |kv| if (std.mem.startsWith(u8, kv, "PATH=")) {
+        path = kv[5..];
+    };
+    return path;
+}
+
+test "environPath: PATH from an environ block, null when absent or empty" {
+    try std.testing.expectEqualStrings("/a:/b", environPath("HOME=/root\x00PATH=/a:/b\x00X=1\x00").?);
+    try std.testing.expect(environPath("") == null);
+    try std.testing.expect(environPath("HOME=/\x00") == null);
 }
 
 /// Replace the claude/codex lines (found from this shell) with what the
@@ -494,6 +517,108 @@ fn credsCheck(arena: std.mem.Allocator, checks: []const Check, ag: ?config.Agent
         .hint = "use agents.creds.openai_api_key_file instead: API keys stay in the daemon behind the credential gateway",
     };
     return out;
+}
+
+/// The uid of the running daemon (its socket's peer), or null.
+fn daemonUid(arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?u32 {
+    const socks = client.socketCandidates(arena, env) catch return null;
+    for (socks) |sock| {
+        const peer = client.daemonPeer(sock) catch continue;
+        return peer.uid;
+    }
+    return null;
+}
+
+/// Per agent: the `[agents.creds]` key file the daemon (uid `daemon_uid`)
+/// reads at each turn exists, is a regular file (not a symlink), is owned
+/// by the daemon user and is 0600-like; or no key is configured (turns
+/// fail up front). Nothing is read: only lstat'ed.
+pub fn keyFileChecks(arena: std.mem.Allocator, checks: []const Check, ag_opt: ?config.Agents, daemon_uid: u32) error{OutOfMemory}![]const Check {
+    const ag = ag_opt orelse return checks;
+    const f = std.fmt.allocPrint;
+    var l: std.ArrayList(Check) = .empty;
+    try l.appendSlice(arena, checks);
+    const Item = struct { agent: []const u8, keys: [2][]const u8, paths: [2][]const u8, base_url: []const u8 };
+    const items = [_]Item{
+        .{ .agent = "claude", .keys = .{ "claude_api_key_file", "claude_oauth_token_file" }, .paths = .{ ag.@"creds.claude_api_key_file", ag.@"creds.claude_oauth_token_file" }, .base_url = ag.claude_base_url },
+        .{ .agent = "codex", .keys = .{ "openai_api_key_file", "codex_auth_json_file" }, .paths = .{ ag.@"creds.openai_api_key_file", ag.@"creds.codex_auth_json_file" }, .base_url = ag.codex_base_url },
+    };
+    for (items) |it| {
+        const name = try f(arena, "{s} key", .{it.agent});
+        // The daemon reads the first one set (turn.readCreds).
+        const idx: ?usize = if (it.paths[0].len > 0) 0 else if (it.paths[1].len > 0) 1 else null;
+        const i = idx orelse {
+            if (it.base_url.len > 0) {
+                try l.append(arena, .{ .name = name, .status = .ok, .detail = try f(arena, "no key file; agents.{s}_base_url is set (the endpoint there must hold the key)", .{it.agent}) });
+            } else try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "no API key configured for {s}: its turns are refused", .{it.agent}), .hint = try f(arena, "set [agents.creds] {s} = \"/path/to/key\" (mode 0600, owned by the daemon user) in pelican.toml, then pelican config reload", .{it.keys[0]}) });
+            continue;
+        };
+        const key = it.keys[i];
+        const path = it.paths[i];
+        var pb: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const z = std.fmt.bufPrintZ(&pb, "{s}", .{path}) catch {
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "agents.creds.{s}: path too long", .{key}) });
+            continue;
+        };
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        const rc = linux.statx(linux.AT.FDCWD, z, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .MODE = true, .UID = true }, &st);
+        const e = linux.errno(rc);
+        if (e != .SUCCESS) {
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = if (e == .ACCES)
+                try f(arena, "agents.creds.{s} = \"{s}\": this user cannot check it ({s}); run doctor as the daemon's user", .{ key, path, @tagName(e) })
+            else
+                try f(arena, "agents.creds.{s} = \"{s}\": the daemon cannot read it ({s}); its turns fail", .{ key, path, @tagName(e) }), .hint = if (e == .NOENT) "create the file (one line: the key), mode 0600, owned by the daemon user" else null });
+            continue;
+        }
+        const mode: u32 = st.mode;
+        const why: ?[]const u8 = if (!linux.S.ISREG(mode))
+            "is not a regular file (a symlink is refused)"
+        else if (st.uid != daemon_uid)
+            try f(arena, "is owned by uid {d}, not the daemon user (uid {d})", .{ st.uid, daemon_uid })
+        else if (mode & 0o077 != 0)
+            try f(arena, "has mode {o}: group/other bits must be off (chmod 600)", .{mode & 0o777})
+        else if (mode & 0o400 == 0)
+            "is not readable by its owner (chmod 600)"
+        else
+            null;
+        // Another user sees only what its own permissions allow (a parent
+        // directory it cannot search hides the file from it, not from the
+        // daemon); say so.
+        const me = linux.geteuid();
+        const as = if (me != 0 and me != daemon_uid) try f(arena, " (checked as uid {d}: doctor sees only what this user can see; run it as root or the daemon's user)", .{me}) else "";
+        if (why) |w| {
+            try l.append(arena, .{ .name = name, .status = .warn, .detail = try f(arena, "agents.creds.{s} = \"{s}\" {s}; its turns fail{s}", .{ key, path, w, as }) });
+        } else try l.append(arena, .{ .name = name, .status = .ok, .detail = try f(arena, "agents.creds.{s} = \"{s}\" (readable by the daemon, uid {d}){s}", .{ key, path, daemon_uid, as }) });
+    }
+    return l.items;
+}
+
+test "keyFileChecks: none configured warns; a 0600 file of the daemon user is ok; 0644, missing or another owner warn" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const me = std.os.linux.geteuid();
+    const none = try keyFileChecks(a, &.{}, .{}, me);
+    try testing.expectEqual(@as(usize, 2), none.len);
+    try testing.expect(none[0].status == .warn and std.mem.indexOf(u8, none[0].detail, "no API key configured for claude") != null);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "k", .data = "sk-x\n" });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const k = try std.fs.path.join(a, &.{ dir, "k" });
+    const kz = try a.dupeZ(u8, k);
+    _ = std.os.linux.chmod(kz, 0o600);
+    const ok = try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me);
+    try testing.expect(ok[0].status == .ok);
+    const other = (try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me + 1))[0].detail;
+    try testing.expect(std.mem.indexOf(u8, other, "not the daemon user") != null);
+    // Checked by someone else than root or the daemon user: said so.
+    if (me != 0) try testing.expect(std.mem.indexOf(u8, other, "doctor sees only what this user can see") != null);
+    _ = std.os.linux.chmod(kz, 0o644);
+    try testing.expect(std.mem.indexOf(u8, (try keyFileChecks(a, &.{}, .{ .@"creds.claude_api_key_file" = k }, me))[0].detail, "chmod 600") != null);
+    const gone = try keyFileChecks(a, &.{}, .{ .@"creds.openai_api_key_file" = "/nonexistent/pelican-key" }, me);
+    try testing.expect(gone[1].status == .warn and std.mem.indexOf(u8, gone[1].detail, "NOENT") != null);
 }
 
 test "credsCheck: warns only for a codex ChatGPT login without an API key" {

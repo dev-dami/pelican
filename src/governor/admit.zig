@@ -409,6 +409,42 @@ pub fn Queue(comptime T: type) type {
             return q.items.orderedRemove(i);
         }
 
+        /// Each entry's 1-based place in dispatch order (out[i] for
+        /// items[i]): round k starts every instance's k-th entry, in
+        /// round-robin name order after the cursor, as `heads`/`take`
+        /// dispatch them. An estimate: a busy instance's head and a head
+        /// skipped for memory go later than this says. O(n log n).
+        pub fn ranks(q: *const Self, arena: std.mem.Allocator) error{OutOfMemory}![]u32 {
+            const n = q.items.items.len;
+            const depth = try arena.alloc(u32, n);
+            var seen: std.StringHashMapUnmanaged(u32) = .empty;
+            defer seen.deinit(arena);
+            for (q.items.items, 0..) |e, i| {
+                const gop = try seen.getOrPut(arena, e.inst);
+                if (!gop.found_existing) gop.value_ptr.* = 0;
+                depth[i] = gop.value_ptr.*;
+                gop.value_ptr.* += 1;
+            }
+            const order = try arena.alloc(usize, n);
+            for (order, 0..) |*o, i| o.* = i;
+            const Ctx = struct {
+                q: *const Self,
+                depth: []const u32,
+                fn lt(c: @This(), a: usize, b: usize) bool {
+                    if (c.depth[a] != c.depth[b]) return c.depth[a] < c.depth[b];
+                    const an = c.q.items.items[a].inst;
+                    const bn = c.q.items.items[b].inst;
+                    const aa = c.q.after(an);
+                    if (aa != c.q.after(bn)) return aa;
+                    return std.mem.order(u8, an, bn) == .lt;
+                }
+            };
+            std.mem.sort(usize, order, Ctx{ .q = q, .depth = depth }, Ctx.lt);
+            const out = try arena.alloc(u32, n);
+            for (order, 0..) |idx, r| out[idx] = @intCast(r + 1);
+            return out;
+        }
+
         /// Index of the oldest entry that arrived at or before `cutoff_ms`.
         pub fn expired(q: *const Self, cutoff_ms: i64) ?usize {
             for (q.items.items, 0..) |e, i| if (e.arrived_ms <= cutoff_ms) return i;
@@ -631,6 +667,28 @@ test "queue: FIFO per instance, round-robin across instances, bound, positions" 
     }
     // Every instance's first turn before any second turn; FIFO inside.
     try testing.expectEqualSlices(u32, &.{ 0, 2, 4, 6, 1, 3, 5, 7 }, order.items);
+}
+
+test "jf2-author r1: ranks give the dispatch order, not the arrival index" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var q: Queue(u32) = .{};
+    defer q.deinit(gpa);
+    const insts = [_][]const u8{ "a", "a", "b", "b", "c", "c", "d", "d" };
+    for (insts, 0..) |n, i| _ = try q.push(gpa, 8, n, @intCast(i), @intCast(i));
+    // Dispatch order is a1 b1 c1 d1 a2 b2 c2 d2 (the FIFO test above).
+    try testing.expectEqualSlices(u32, &.{ 1, 5, 2, 6, 3, 7, 4, 8 }, try q.ranks(arena.allocator()));
+    // After "b" was dispatched: c, d, a first.
+    _ = q.take(2);
+    const r = try q.ranks(arena.allocator());
+    // items: a a b c c d d -> c1 d1 a1 b2 c2 d2 a2
+    try testing.expectEqualSlices(u32, &.{ 3, 7, 4, 1, 5, 2, 6 }, r);
+    // Simulated dispatch agrees with the ranks.
+    var rank_of_first: u32 = 0;
+    const hs = try q.heads(arena.allocator(), {}, notBusy, 1);
+    rank_of_first = r[hs[0]];
+    try testing.expectEqual(@as(u32, 1), rank_of_first);
 }
 
 test "queue: busy instance's later entries never jump its head; remove and expiry" {
