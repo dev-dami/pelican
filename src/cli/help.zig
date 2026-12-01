@@ -169,13 +169,16 @@ pub const commands = [_]Command{
     \\  pelican turn helper "add a README with build steps"
     \\
     },
-    .{ .name = "proc start", .group = .instances, .summary = "start a named process (a service) in an instance", .usage = "proc start <name> <proc> [--restart never|on-failure|always] [--cwd DIR] [--env K=V,...] [--tty] [--rows N] [--cols N] -- <command> [args...]", .body =
+    .{ .name = "proc start", .group = .instances, .summary = "start a named process (a service) in an instance", .usage = "proc start <name> <proc> [--restart never|on-failure|on-resume|always] [--cwd DIR] [--env K=V,...] [--tty] [--rows N] [--cols N] -- <command> [args...]", .body =
     \\Starts <command> as process <proc> inside instance <name>: it joins the
     \\instance's namespaces (its program, or a small namespace anchor that
     \\an agent instance starts on demand) and its own cgroup leaf p-<proc>.
     \\It runs on after the client exits; its output is kept in a 1 MiB ring
     \\that `proc attach` replays (a service's output also goes to a file, so
     \\it survives a daemon restart). --cwd is relative to /workspace.
+    \\--restart on-resume (or always) starts it again when the hibernated
+    \\instance is resumed; a process you killed, or that exited 0 by itself,
+    \\stays down (always restarts even that).
     \\--tty gives it a terminal (a pty, --rows x --cols, default 24x80)
     \\instead of pipes; `pelican term` attaches to one interactively.
     \\

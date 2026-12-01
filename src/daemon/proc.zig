@@ -36,7 +36,9 @@ const pump_chunk: usize = 64 * 1024;
 /// A restarting service waits this long between exit and relaunch.
 const restart_delay_ms: i64 = 1000;
 
-pub const Restart = enum { never, on_failure, always };
+/// `on_resume`: not restarted when it exits, but started again when the
+/// instance is resumed after a hibernate; `always` also does that.
+pub const Restart = enum { never, on_failure, always, on_resume };
 
 pub const ProcSpec = struct {
     name: []const u8,
@@ -326,6 +328,107 @@ fn writeRecord(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) v
     ensureProcDir(m, inst) catch return;
     turn_mod.writeFileAtomic(m, tmp, fin, blob) catch |err|
         m.say("proc: {s}/{s}: launch record not saved ({s}); a daemon restart will stop it", .{ inst, e.name, @errorName(err) });
+}
+
+/// The processes to start again when a hibernated instance is resumed
+/// (`restart` = on-resume or always), kept in the instance's procs dir as
+/// `_resume.json` (an underscore can never be a process name).
+const ResumeProc = struct {
+    name: []const u8,
+    restart: Restart,
+    argv: []const []const u8,
+    env: []const []const u8 = &.{},
+    /// Relative to /workspace ("" = /workspace itself).
+    cwd: []const u8 = "",
+};
+
+const ResumeFile = struct { v: u32 = 1, procs: []const ResumeProc = &.{} };
+
+const resume_file = "_resume.json";
+const resume_file_max: usize = 256 * 1024;
+
+/// Does `e` come back when its instance is resumed? A process the user
+/// stopped (proc kill TERM/KILL) never does; one that exited 0 on its own
+/// is done unless it is `always`.
+fn comesBack(e: *const Entry) bool {
+    if (e.kind != .service or e.stopped) return false;
+    if (e.restart != .always and e.restart != .on_resume) return false;
+    if (!e.exited or e.restart_at != 0) return true;
+    // Gone already (a graceful stop SIGTERMs it before the hibernate):
+    // killed or crashed counts, a clean exit by itself does not.
+    return e.restart == .on_resume and (e.signal != null or (e.exit_code orelse 1) != 0);
+}
+
+/// Before an instance's processes are stopped for a hibernate: remember
+/// the ones that should come back. Removes the file when none should.
+pub fn saveForResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void {
+    var pb: [200]u8 = undefined;
+    var tb: [200]u8 = undefined;
+    const fin = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return;
+    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/procs/" ++ resume_file ++ ".tmp", .{inst}) catch return;
+    var keep: std.ArrayList(ResumeProc) = .empty;
+    if (instOf(m, inst)) |i| for (i.list.items) |e| if (comesBack(e)) {
+        const cwd = if (std.mem.startsWith(u8, e.cwd, "/workspace/")) e.cwd["/workspace/".len..] else "";
+        keep.append(a, .{ .name = e.name, .restart = e.restart, .argv = e.argv, .env = e.env, .cwd = cwd }) catch return;
+    };
+    if (keep.items.len == 0) {
+        _ = linux.unlinkat(m.data_fd, fin, 0);
+        return;
+    }
+    const blob = std.json.Stringify.valueAlloc(a, ResumeFile{ .procs = keep.items }, .{}) catch return;
+    ensureProcDir(m, inst) catch return;
+    turn_mod.writeFileAtomic(m, tmp, fin, blob) catch |err|
+        m.say("proc: {s}: processes to restart on resume not saved ({s}); they will not come back", .{ inst, @errorName(err) });
+}
+
+/// The hibernate did not happen: forget what saveForResume wrote.
+pub fn dropResume(m: *Modules, inst: []const u8) void {
+    var pb: [200]u8 = undefined;
+    const fin = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return;
+    _ = linux.unlinkat(m.data_fd, fin, 0);
+}
+
+/// After a successful resume: start the saved processes again. One that
+/// cannot start now stays saved for the next resume.
+pub fn restoreOnResume(m: *Modules, a: std.mem.Allocator, inst: []const u8) void {
+    var pb: [200]u8 = undefined;
+    const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/procs/" ++ resume_file, .{inst}) catch return;
+    const fd = fsx.openat2(m.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    if (linux.errno(fd) != .SUCCESS) return; // nothing saved
+    defer fsx.closeFd(@intCast(fd));
+    const buf = a.alloc(u8, resume_file_max) catch return;
+    var n: usize = 0;
+    while (n < buf.len) {
+        const r = linux.read(@intCast(fd), buf[n..].ptr, buf.len - n);
+        if (linux.errno(r) == .INTR) continue;
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        n += r;
+    }
+    const rf = std.json.parseFromSliceLeaky(ResumeFile, a, buf[0..n], .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
+        m.say("proc: {s}: unreadable {s}; dropped", .{ inst, resume_file });
+        _ = linux.unlinkat(m.data_fd, rel, 0);
+        return;
+    };
+    var failed: std.ArrayList(ResumeProc) = .empty;
+    for (rf.procs) |rp| {
+        const caller: be.Caller = .{ .uid = linux.geteuid(), .gid = linux.getegid() };
+        switch (start(m, a, caller, inst, .{ .name = rp.name, .argv = rp.argv, .env = rp.env, .cwd = if (rp.cwd.len > 0) rp.cwd else null, .restart = rp.restart })) {
+            .ok => m.say("proc: {s}/{s}: restarted on resume", .{ inst, rp.name }),
+            .fail => |f| {
+                m.say("proc: {s}/{s}: not restarted on resume: {s}", .{ inst, rp.name, f.message });
+                // A name already running is done; anything else is retried.
+                if (!std.mem.eql(u8, f.code, protocol.code.exists)) failed.append(a, rp) catch {};
+            },
+        }
+    }
+    if (failed.items.len == 0) {
+        _ = linux.unlinkat(m.data_fd, rel, 0);
+        return;
+    }
+    var tb: [200]u8 = undefined;
+    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/procs/" ++ resume_file ++ ".tmp", .{inst}) catch return;
+    const blob = std.json.Stringify.valueAlloc(a, ResumeFile{ .procs = failed.items }, .{}) catch return;
+    turn_mod.writeFileAtomic(m, tmp, rel, blob) catch {};
 }
 
 /// Remove `name`'s launch record and output file (it is gone for good).
@@ -1067,4 +1170,55 @@ pub fn anchorMain() noreturn {
             if (linux.errno(w) != .SUCCESS or w == 0) break;
         }
     }
+}
+
+test "p6-fix: which named processes come back when their instance is resumed" {
+    var e: Entry = .{ .name = undefined, .kind = .service, .argv = &.{}, .env = &.{}, .cwd = "/workspace", .restart = .never, .arena = .init(std.testing.allocator) };
+    defer e.arena.deinit();
+    // never / on-failure: not today, not now.
+    try std.testing.expect(!comesBack(&e));
+    e.restart = .on_failure;
+    try std.testing.expect(!comesBack(&e));
+    // Running: on-resume and always come back.
+    e.restart = .on_resume;
+    try std.testing.expect(comesBack(&e));
+    e.restart = .always;
+    try std.testing.expect(comesBack(&e));
+    // The user killed it: it stays down.
+    e.stopped = true;
+    try std.testing.expect(!comesBack(&e));
+    e.stopped = false;
+    // Exited by itself with 0: done for on-resume; always had a restart pending.
+    e.exited = true;
+    e.exit_code = 0;
+    e.restart = .on_resume;
+    try std.testing.expect(!comesBack(&e));
+    e.restart = .always;
+    e.restart_at = 5;
+    try std.testing.expect(comesBack(&e));
+    e.restart_at = 0;
+    // Killed by the graceful stop's SIGTERM, or crashed: on-resume brings it back.
+    e.restart = .on_resume;
+    e.exit_code = null;
+    e.signal = 15;
+    try std.testing.expect(comesBack(&e));
+    e.signal = null;
+    e.exit_code = 3;
+    try std.testing.expect(comesBack(&e));
+    // A terminal is never restarted.
+    e.kind = .terminal;
+    try std.testing.expect(!comesBack(&e));
+}
+
+test "p6-fix: the resume file round-trips and a process named _resume cannot exist" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const procs = [_]ResumeProc{.{ .name = "web", .restart = .on_resume, .argv = &.{ "python3", "-m", "http.server" }, .env = &.{"A=1"}, .cwd = "app" }};
+    const blob = try std.json.Stringify.valueAlloc(a, ResumeFile{ .procs = &procs }, .{});
+    const back = try std.json.parseFromSliceLeaky(ResumeFile, a, blob, .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqual(@as(usize, 1), back.procs.len);
+    try std.testing.expectEqual(Restart.on_resume, back.procs[0].restart);
+    try std.testing.expectEqualStrings("app", back.procs[0].cwd);
+    try std.testing.expect(!validName("_resume"));
 }

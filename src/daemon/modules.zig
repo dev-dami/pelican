@@ -3290,8 +3290,9 @@ pub const Modules = struct {
         const self = me(p);
         self.holdEvents();
         defer self.releaseEvents();
-        const restart = std.meta.stringToEnum(proc_mod.Restart, if (std.mem.eql(u8, spec.restart, "on-failure")) "on_failure" else spec.restart) orelse
-            return be.fail([]const u8, protocol.code.bad_params, "restart must be never, on-failure or always");
+        const rname = if (std.mem.eql(u8, spec.restart, "on-failure")) "on_failure" else if (std.mem.eql(u8, spec.restart, "on-resume")) "on_resume" else spec.restart;
+        const restart = std.meta.stringToEnum(proc_mod.Restart, rname) orelse
+            return be.fail([]const u8, protocol.code.bad_params, "restart must be never, on-failure, on-resume or always");
         return switch (proc_mod.start(self, a, caller, instance_name, .{ .name = spec.name, .argv = spec.argv, .env = spec.env, .cwd = spec.cwd, .restart = restart, .pty = if (spec.pty) |t| .{ .rows = t.rows, .cols = t.cols } else null })) {
             .fail => |f| .{ .fail = f },
             .ok => |r| .{ .ok = r.proc },
@@ -4041,8 +4042,12 @@ pub const Modules = struct {
         // Its processes end: files they held open unlinked are freed.
         self.stor.markDirty(name);
         if (meta.state == .evicted and !self.groups.contains(name)) return .{ .ok = "evicted" };
-        if (!self.stopProc(name))
+        // p6-fix: named processes with restart on-resume/always come back at resume.
+        proc_mod.saveForResume(self, a, name);
+        if (!self.stopProc(name)) {
+            proc_mod.dropResume(self, name);
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: its process could not be stopped; it is still tracked, retry", .{name}) catch "hibernate: process not stopped");
+        }
         if (!self.dropGroup(name))
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: the instance cgroup could not be emptied and removed; processes may remain. Still tracked; retry", .{name}) catch "hibernate: cgroup not removed");
         _ = self.dropAdopted(name);
@@ -4124,6 +4129,9 @@ pub const Modules = struct {
                 const r = self.resumeInner(a, name, meta);
                 // The user's hold goes only once the resume succeeded.
                 if (r == .ok) _ = turn_mod.setMarker(self, name, turn_mod.user_hold_file, false);
+                // p6-fix: named processes saved at the hibernate start again
+                // (not while the resume is still queued: it has no namespace yet).
+                if (r == .ok and !std.mem.eql(u8, r.ok, "queued")) proc_mod.restoreOnResume(self, a, name);
                 return r;
             },
             .destroy => {
