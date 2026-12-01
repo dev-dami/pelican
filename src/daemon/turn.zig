@@ -154,12 +154,14 @@ pub fn writeMeta(m: *Modules, a: std.mem.Allocator, name: []const u8, meta: Meta
     const fin = std.fmt.bufPrintZ(&fb, "instances/{s}/agent.json", .{name}) catch return error.BadPath;
     _ = linux.unlinkat(m.data_fd, tmp, 0);
     const r = fsx.openat2(m.data_fd, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600, fsx.resolve_strict);
-    if (linux.errno(r) != .SUCCESS) return error.OpenFailed;
+    if (linux.errno(r) != .SUCCESS) return ioErr(linux.errno(r), error.OpenFailed);
     const fd: i32 = @intCast(r);
     defer fsx.closeFd(fd);
     try writeAllFd(fd, blob);
-    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return error.IoFailed;
-    if (linux.errno(linux.renameat(m.data_fd, tmp, m.data_fd, fin)) != .SUCCESS) return error.IoFailed;
+    const fs = linux.fsync(fd);
+    if (linux.errno(fs) != .SUCCESS) return ioErr(linux.errno(fs), error.IoFailed);
+    const rn = linux.renameat(m.data_fd, tmp, m.data_fd, fin);
+    if (linux.errno(rn) != .SUCCESS) return ioErr(linux.errno(rn), error.IoFailed);
 }
 
 /// Read `agent.json`; null = not an agent instance.
@@ -190,8 +192,7 @@ fn writeAllFd(fd: i32, data: []const u8) !void {
     while (off < data.len) {
         const rc = linux.write(fd, data[off..].ptr, data.len - off);
         if (linux.errno(rc) == .INTR) continue;
-        if (linux.errno(rc) == .NOSPC) return error.NoSpaceLeft;
-        if (linux.errno(rc) != .SUCCESS) return error.IoFailed;
+        if (linux.errno(rc) != .SUCCESS) return ioErr(linux.errno(rc), error.IoFailed);
         off += rc;
     }
 }
@@ -396,6 +397,173 @@ fn isScript(path: []const u8) bool {
     return linux.errno(n) == .SUCCESS and n == 2 and b[0] == '#' and b[1] == '!';
 }
 
+// ---- markers (jf2-turn) -----------------------------------------------------
+
+/// `instances/<n>/agent.hibernated`: the user hibernated this agent
+/// instance (`pelican hibernate`). Without it, an evicted agent instance
+/// (governor: idle or memory pressure) is resumed by its next turn.
+pub const user_hold_file = "agent.hibernated";
+/// `instances/<n>/turn.running`: a turn was running. Left behind only when
+/// the daemon died mid-turn: the next start records that turn as failed.
+pub const turn_running_file = "turn.running";
+
+fn markerPath(buf: []u8, name: []const u8, file: []const u8) ?[:0]const u8 {
+    return std.fmt.bufPrintZ(buf, "instances/{s}/{s}", .{ name, file }) catch null;
+}
+
+/// Create (empty) or remove a marker beneath the data dir. Best effort:
+/// false = it could not be changed.
+pub fn setMarker(m: *Modules, name: []const u8, file: []const u8, on: bool) bool {
+    var b: [192]u8 = undefined;
+    const p = markerPath(&b, name, file) orelse return false;
+    if (!on) return switch (linux.errno(linux.unlinkat(m.data_fd, p, 0))) {
+        .SUCCESS, .NOENT => true,
+        else => false,
+    };
+    const r = fsx.openat2(m.data_fd, p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600, fsx.resolve_strict);
+    if (linux.errno(r) != .SUCCESS) return false;
+    fsx.closeFd(@intCast(r));
+    return true;
+}
+
+pub fn hasMarker(m: *Modules, name: []const u8, file: []const u8) bool {
+    var b: [192]u8 = undefined;
+    const p = markerPath(&b, name, file) orelse return false;
+    return (fsx.lstatAt(m.data_fd, p.ptr) catch return false) != null;
+}
+
+pub fn userHibernated(m: *Modules, name: []const u8) bool {
+    return hasMarker(m, name, user_hold_file);
+}
+
+// ---- CLI session files (jf2-turn) --------------------------------------------
+
+/// Directory entries scanned at most per session lookup.
+const max_scan_entries: u32 = 50_000;
+
+fn openSubdir(dfd: i32, rel: []const u8) ?i32 {
+    var b: [256]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&b, "{s}", .{rel}) catch return null;
+    const r = fsx.openat2(dfd, z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+    if (linux.errno(r) != .SUCCESS) return null;
+    return @intCast(r);
+}
+
+/// Calls `f(ctx, dfd, name)` for each entry of `dfd` but . and ..; stops
+/// (true) when f returns true or the scan budget runs out (false).
+fn scanDir(dfd: i32, budget: *u32, ctx: anytype, comptime f: fn (@TypeOf(ctx), i32, []const u8, *u32) bool) bool {
+    var buf: [8192]u8 align(@alignOf(linux.dirent64)) = undefined;
+    while (true) {
+        const n = linux.getdents64(dfd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) return false;
+        var off: usize = 0;
+        while (off < n) {
+            const ent: *align(1) const linux.dirent64 = @ptrCast(&buf[off]);
+            const nm = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[off + @offsetOf(linux.dirent64, "name")])), 0);
+            off += ent.reclen;
+            if (std.mem.eql(u8, nm, ".") or std.mem.eql(u8, nm, "..")) continue;
+            if (budget.* == 0) return false;
+            budget.* -= 1;
+            if (f(ctx, dfd, nm, budget)) return true;
+        }
+    }
+}
+
+fn isRegularAt(dfd: i32, rel: []const u8) bool {
+    var b: [320]u8 = undefined;
+    const z = std.fmt.bufPrintZ(&b, "{s}", .{rel}) catch return false;
+    const r = fsx.openat2(dfd, z.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .PATH = true }, 0, fsx.resolve_strict);
+    if (linux.errno(r) != .SUCCESS) return false;
+    const fd: i32 = @intCast(r);
+    defer fsx.closeFd(fd);
+    const st = fsx.fstat(fd) catch return false;
+    return linux.S.ISREG(st.mode);
+}
+
+/// Whether the CLI's own record of session `id` exists in the agent home
+/// (bound at its HOME): claude `.claude/projects/<cwd-key>/<id>.jsonl`,
+/// codex `.codex/sessions/<Y>/<M>/<D>/rollout-<time>-<id>.jsonl`. A
+/// session the CLI printed but never wrote cannot be resumed ("No
+/// conversation found"), so it is never kept.
+pub fn sessionFileExists(home_fd: i32, kind: agents.Kind, id: []const u8) bool {
+    if (id.len == 0 or id.len > max_session) return false;
+    var budget: u32 = max_scan_entries;
+    switch (kind) {
+        .claude => {
+            const pd = openSubdir(home_fd, ".claude/projects") orelse return false;
+            defer fsx.closeFd(pd);
+            const C = struct {
+                id: []const u8,
+                fn f(c: @This(), dfd: i32, nm: []const u8, _: *u32) bool {
+                    var b: [320]u8 = undefined;
+                    const rel = std.fmt.bufPrint(&b, "{s}/{s}.jsonl", .{ nm, c.id }) catch return false;
+                    return isRegularAt(dfd, rel);
+                }
+            };
+            return scanDir(pd, &budget, C{ .id = id }, C.f);
+        },
+        .codex => {
+            const sd = openSubdir(home_fd, agents.codex.config_dir ++ "/sessions") orelse return false;
+            defer fsx.closeFd(sd);
+            const C = struct {
+                id: []const u8,
+                depth: u8,
+                fn f(c: @This(), dfd: i32, nm: []const u8, budget2: *u32) bool {
+                    if (c.depth == 3) {
+                        if (!std.mem.startsWith(u8, nm, "rollout-") or !std.mem.endsWith(u8, nm, ".jsonl")) return false;
+                        const stem = nm[0 .. nm.len - ".jsonl".len];
+                        if (stem.len <= c.id.len or !std.mem.endsWith(u8, stem, c.id) or stem[stem.len - c.id.len - 1] != '-') return false;
+                        return isRegularAt(dfd, nm);
+                    }
+                    const sub = openSubdir(dfd, nm) orelse return false;
+                    defer fsx.closeFd(sub);
+                    return scanDir(sub, budget2, @This(){ .id = c.id, .depth = c.depth + 1 }, @This().f);
+                }
+            };
+            return scanDir(sd, &budget, C{ .id = id, .depth = 1 }, C.f);
+        },
+    }
+}
+
+/// The agent home, read-only (null: missing or not a plain dir).
+fn openHomeRo(m: *Modules, name: []const u8) ?i32 {
+    var b: [160]u8 = undefined;
+    const rel = std.fmt.bufPrint(&b, "instances/{s}/agent", .{name}) catch return null;
+    return openSubdir(m.data_fd, rel);
+}
+
+/// What a CLI prints when asked to resume a session it has no record of.
+const lost_session_markers = [_][]const u8{
+    "No conversation found", // claude --resume
+    "No saved session found", // codex exec resume
+    "Session not found",
+    "No cached session",
+    "thread not found",
+};
+
+pub fn lostSession(text: []const u8) bool {
+    for (lost_session_markers) |k| if (std.mem.indexOf(u8, text, k) != null) return true;
+    return false;
+}
+
+/// errno → error, ENOSPC/EDQUOT kept apart (they get their own message).
+fn ioErr(e: linux.E, other: anyerror) anyerror {
+    return switch (e) {
+        .NOSPC => error.NoSpaceLeft,
+        .DQUOT => error.DiskQuota,
+        else => other,
+    };
+}
+
+fn isDiskFull(e: anyerror) bool {
+    return e == error.NoSpaceLeft or e == error.DiskQuota;
+}
+
+/// The message for a full disk (or quota), naming the data dir.
+fn diskFullMsg(m: *Modules, a: std.mem.Allocator, what: []const u8) be.Outcome(be.TurnHandle) {
+    return failMsg(a, protocol.code.limit_reached, "turn: {s}: no space left on device (data dir {s}); free space there and retry", .{ what, m.st.abs_dir });
+}
+
 // ---- agent home -------------------------------------------------------------
 
 /// `instances/<n>/agent`, created if missing, pinned (no symlinks) and
@@ -404,7 +572,7 @@ fn openHome(m: *Modules, name: []const u8, uid: u32, gid: u32) !i32 {
     var b: [160]u8 = undefined;
     const rel = std.fmt.bufPrintZ(&b, "instances/{s}/agent", .{name}) catch return error.BadPath;
     const mk = linux.mkdirat(m.data_fd, rel, 0o700);
-    if (linux.errno(mk) != .SUCCESS and linux.errno(mk) != .EXIST) return error.IoFailed;
+    if (linux.errno(mk) != .SUCCESS and linux.errno(mk) != .EXIST) return ioErr(linux.errno(mk), error.IoFailed);
     const r = fsx.openat2(m.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
     if (linux.errno(r) != .SUCCESS) return error.PathEscapes;
     const fd: i32 = @intCast(r);
@@ -469,13 +637,17 @@ fn writeHomeFile(home_fd: i32, f: agents.File, uid: u32, gid: u32) !void {
     _ = linux.unlinkat(dir, tmp, 0);
     const mode: u32 = if (f.secret) 0o600 else 0o644;
     const r = fsx.openat2(dir, tmp.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, mode, fsx.resolve_strict);
-    if (linux.errno(r) != .SUCCESS) return error.OpenFailed;
+    if (linux.errno(r) != .SUCCESS) return ioErr(linux.errno(r), error.OpenFailed);
     const fd: i32 = @intCast(r);
     defer fsx.closeFd(fd);
     _ = linux.fchmod(fd, mode);
     if (root_daemon and linux.errno(linux.fchown(fd, uid, gid)) != .SUCCESS) return error.ChownFailed;
-    try writeAllFd(fd, f.contents);
-    if (linux.errno(linux.renameat(dir, tmp, dir, fin)) != .SUCCESS) return error.IoFailed;
+    writeAllFd(fd, f.contents) catch |e| {
+        _ = linux.unlinkat(dir, tmp, 0);
+        return e;
+    };
+    const rn = linux.renameat(dir, tmp, dir, fin);
+    if (linux.errno(rn) != .SUCCESS) return ioErr(linux.errno(rn), error.IoFailed);
 }
 
 // ---- start -------------------------------------------------------------------
@@ -493,12 +665,28 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return be.fail(H, protocol.code.bad_params, "prompt must be 1 byte or more with no NUL");
     if (req.prompt.len > max_prompt)
         return failMsg(a, protocol.code.bad_params, "prompt is {d} bytes; at most {d} (it is passed as one command-line argument, limit 128 KiB)", .{ req.prompt.len, max_prompt });
-    const meta = m.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
-    const am = readMeta(m, a, name) orelse
+    var meta = m.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+    var am = readMeta(m, a, name) orelse
         return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
     const kind = agents.Kind.parse(am.kind).?;
-    if (meta.state == .evicted)
-        return failMsg(a, protocol.code.invalid_state, "instance '{s}' is hibernated; resume it first: pelican resume {s}", .{ name, name });
+    // Notices for the turn's client, sent before the CLI's first event.
+    var notices: std.ArrayList([]const u8) = .empty;
+    if (meta.state == .evicted) {
+        // Hibernated by the user: stays so until `pelican resume`. Evicted
+        // by the daemon (idle, memory pressure): this turn resumes it.
+        if (userHibernated(m, name))
+            return failMsg(a, protocol.code.invalid_state, "instance '{s}' was hibernated with `pelican hibernate`; resume it first: pelican resume {s}", .{ name, name });
+        if (m.turns.map.contains(name))
+            return failMsg(a, protocol.code.busy, "a turn is already running on '{s}' (one turn at a time per instance); retry when it ends", .{name});
+        switch (m.resumeForTurn(a, name)) {
+            .fail => |f| return be.fail(H, f.code, std.fmt.allocPrint(a, "instance '{s}' was evicted by the daemon and could not be resumed for this turn: {s}", .{ name, f.message }) catch f.message),
+            .ok => {},
+        }
+        meta = m.st.get(name) catch |e| return be.fromError(H, a, "instance", "lookup", e);
+        if (meta.state == .evicted) return failMsg(a, protocol.code.busy, "instance '{s}' was evicted by the daemon and its resume is queued (no capacity yet); retry shortly", .{name});
+        notices.append(a, "the instance had been evicted by the daemon (idle or memory pressure); it was resumed for this turn") catch {};
+        m.say("turn on {s}: resumed the evicted instance for this turn", .{name});
+    }
     if (m.turns.map.contains(name))
         return failMsg(a, protocol.code.busy, "a turn is already running on '{s}' (one turn at a time per instance); retry when it ends", .{name});
     if (m.storageRefusal(a, name, "turn")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
@@ -585,8 +773,18 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // record before anything is handed to them, as a launch does.
     m.refreshLaunchRecord(a, name, m.specs.get(name) orelse .{}) catch |e| return be.fromError(H, a, "store", "launch record", e);
     const ids = m.instanceIds(name) catch |e| return be.fromError(H, a, "isolation", "instance ids", e);
-    const home_fd = openHome(m, name, ids.uid, ids.gid) catch |e| return be.fromError(H, a, "agent", "prepare agent home", e);
+    const home_fd = openHome(m, name, ids.uid, ids.gid) catch |e|
+        return if (isDiskFull(e)) diskFullMsg(m, a, "prepare the agent home") else be.fromError(H, a, "agent", "prepare agent home", e);
     defer fsx.closeFd(home_fd);
+    // A stored session the CLI has no record of (an earlier turn killed
+    // after printing its id, before writing it) cannot be resumed: drop it
+    // and start fresh instead of failing every turn from now on.
+    if (am.session) |sid| if (!sessionFileExists(home_fd, kind, sid)) {
+        m.say("turn on {s}: stored session {s} has no session file in the agent home; starting a fresh session", .{ name, sid });
+        notices.append(a, std.fmt.allocPrint(a, "stored session {s} cannot be resumed ({s} has no record of it: an earlier turn ended before it was written); this turn starts a fresh session", .{ sid, @tagName(kind) }) catch "stored session cannot be resumed; starting a fresh one") catch {};
+        am.session = null;
+        writeMeta(m, a, name, am) catch |e| m.say("turn on {s}: cannot clear the stale session in agent.json: {s}", .{ name, @errorName(e) });
+    };
     const inst_dir = std.fmt.allocPrint(a, "{s}/instances/{s}", .{ m.st.abs_dir, name }) catch return be.fail(H, protocol.code.internal, "out of memory");
     const host_home = std.fmt.allocPrint(a, "{s}/agent", .{inst_dir}) catch return be.fail(H, protocol.code.internal, "out of memory");
 
@@ -616,7 +814,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools or session id)"),
     };
     for (plan.files) |f| writeHomeFile(home_fd, f, ids.uid, ids.gid) catch |e|
-        return failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
+        return if (isDiskFull(e)) diskFullMsg(m, a, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home") else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
     // API-key (gateway) mode: an auth.json left from codex_auth_json mode
     // would hold a live credential the gateway no longer stands in for.
     if (kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
@@ -658,7 +856,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // Full + network allow: the egress proxy listens in the turn's net
     // namespace before the CLI runs (as for a program launch).
     // a2-creds: the gateway's listener too (own netns only).
-    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = false, .egress = m.wantEgress(rung), .gateway = gw_route != null and gw_in_ns };
+    var pg: modules.PreGoCtx = .{ .m = m, .name = name, .pid_record = g == null, .egress = m.wantEgress(rung), .gateway = gw_route != null and gw_in_ns };
     if (pg.egress or pg.gateway) isolation.test_hooks.pre_go = .{ .ctx = &pg, .run = modules.PreGoCtx.run };
     defer isolation.test_hooks.pre_go = null;
     defer if (pg.gw_fd >= 0) fsx.closeFd(pg.gw_fd);
@@ -719,7 +917,11 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     isolation.release(child);
     meta.last_active_ms = loop_mod.wallMs();
 
+    // Left behind only if the daemon dies mid-turn (see settleAgents).
+    _ = setMarker(m, name, turn_running_file, true);
     const t = Turn.create(m, name, kind, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, h.kill_fd) catch {
+        _ = setMarker(m, name, turn_running_file, false);
+        if (g == null) m.dropPidRecord(name);
         if (gw) |x| x.stop();
         if (proxy) |px| px.stop();
         _ = linux.pidfd_send_signal(h.exec.pidfd, .KILL, null, 0);
@@ -731,6 +933,8 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return be.fail(H, protocol.code.internal, "out of memory; turn killed");
     };
     h.sink = .{ .ptr = t, .vt = &Turn.vtable };
+    t.notices = t.dupeAll(notices.items);
+    t.pid_record = g == null;
     admission.started(m, name, kind, t.cg_fd, @intFromPtr(t));
     m.say("turn on {s}: {s} started (session {s})", .{ name, @tagName(kind), am.session orelse "new" });
     return .{ .ok = h };
@@ -778,6 +982,15 @@ pub const Turn = struct {
     /// The turn's credential gateway (a2-creds); stopped at the end, its
     /// usage added to agent.json.
     gw: ?*gateway.Gateway = null,
+    /// Notices from start (stale session dropped, instance resumed), sent
+    /// before the CLI's first event (arena).
+    notices: []const []const u8 = &.{},
+    notices_sent: bool = false,
+    /// No cgroup: the launch committed a crash-recovery pid record.
+    pid_record: bool = false,
+    /// Monotonic ms of the last incremental usage save (persistUsage).
+    usage_saved_ms: i64 = 0,
+    usage_saved: gateway.Gateway.Snapshot = .{},
 
     const vtable: be.TurnSink.VTable = .{ .stdout = onStdout, .stderr = onStderr, .finish = onFinish };
 
@@ -829,6 +1042,23 @@ pub const Turn = struct {
         return t;
     }
 
+    fn dupeAll(t: *Turn, xs: []const []const u8) []const []const u8 {
+        const a = t.arena.allocator();
+        const out = a.alloc([]const u8, xs.len) catch return &.{};
+        for (xs, out) |x, *o| o.* = a.dupe(u8, x) catch "";
+        return out;
+    }
+
+    fn pushNotices(t: *Turn, a: std.mem.Allocator, out: *std.ArrayList(be.Event)) void {
+        if (t.notices_sent) return;
+        t.notices_sent = true;
+        for (t.notices) |n| {
+            var o = protocol.Obj.init(a);
+            o.str(a, "message", n) catch continue;
+            t.push(a, out, "notice", o) catch {};
+        }
+    }
+
     fn session(t: *const Turn) ?[]const u8 {
         return if (t.session_len > 0) t.session_buf[0..t.session_len] else null;
     }
@@ -857,6 +1087,12 @@ pub const Turn = struct {
             _ = t.m.turns.map.remove(t.name);
         };
         if (t.result) |r| t.m.gpa.free(r.message);
+        // The turn is over (tree killed): its crash markers go, unless a
+        // newer turn of a same-name instance owns them now.
+        if (t.m.turns.map.get(t.name) == null) {
+            _ = setMarker(t.m, t.name, turn_running_file, false);
+            if (t.pid_record) t.m.dropPidRecord(t.name);
+        }
         admission.finished(t.m, t.name, @intFromPtr(t), t.cg_fd, t.succeeded and !t.detached);
         fsx.closeFd(t.pidfd);
         fsx.closeFd(t.cg_fd);
@@ -993,6 +1229,7 @@ pub const Turn = struct {
         const t = me(p);
         var out: std.ArrayList(be.Event) = .empty;
         var c: Collect = .{ .t = t, .a = a, .out = &out };
+        t.pushNotices(a, &out);
         t.parser.feed(bytes, &c) catch {};
         return out.items;
     }
@@ -1016,6 +1253,7 @@ pub const Turn = struct {
         const m = t.m;
         var out: std.ArrayList(be.Event) = .empty;
         var c: Collect = .{ .t = t, .a = a, .out = &out };
+        t.pushNotices(a, &out);
         t.parser.finish(&c) catch {};
         // Nothing of the turn outlives it: tool children left behind die
         // (its own cgroup fd, never a lookup by name).
@@ -1053,10 +1291,41 @@ pub const Turn = struct {
             t.push(a, &out, "result", ro) catch {};
             return fail(t, a, &out, protocol.code.invalid_state, "instance stopped (hibernated, destroyed or evicted) during the turn; its process tree was killed and nothing was saved");
         }
-        // The next turn resumes this session (kept even for a failed turn:
-        // the CLI wrote it).
+        // The next turn resumes this session only if the CLI can: it
+        // reached a result (the session is written by then), or its
+        // session file exists (a failed or killed turn that got far
+        // enough). A session id printed but never written would fail
+        // every later turn ("No conversation found").
         var persisted = true;
-        const new_session = if (t.session()) |s| t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s) else false;
+        const resumable = if (t.session()) |s| t.result != null or blk: {
+            const hfd = openHomeRo(m, t.name) orelse break :blk false;
+            defer fsx.closeFd(hfd);
+            break :blk sessionFileExists(hfd, t.kind, s);
+        } else false;
+        if (t.session() != null and !resumable) {
+            m.say("turn on {s}: session {s} not saved: the turn ended before {s} wrote it", .{ t.name, t.session().?, @tagName(t.kind) });
+            var no = protocol.Obj.init(a);
+            no.str(a, "message", std.fmt.allocPrint(a, "session {s} was not saved: the turn ended before {s} wrote it; the next turn resumes the previous session (or starts fresh)", .{ t.session().?, @tagName(t.kind) }) catch "session not saved") catch {};
+            t.push(a, &out, "notice", no) catch {};
+        }
+        // The stored session is gone on the CLI's side (it says so): clear
+        // it and have the server retry once with a fresh session.
+        const lost = t.meta.session != null and !(t.result != null and t.result.?.ok) and
+            (lostSession(t.tail[0..t.tail_len]) or (if (t.result) |rr| lostSession(rr.message) else false));
+        if (lost and !end.cancelled and !end.timed_out) {
+            var cm = t.meta;
+            if (gu) |u| addUsage(&cm, u);
+            cm.session = null;
+            writeMeta(m, a, t.name, cm) catch |e| m.say("turn on {s}: cannot clear the lost session: {s}", .{ t.name, @errorName(e) });
+            m.say("turn on {s}: {s} has no record of session {s}; cleared it, retrying once with a fresh session", .{ t.name, @tagName(t.kind), t.meta.session.? });
+            var no = protocol.Obj.init(a);
+            no.str(a, "message", std.fmt.allocPrint(a, "{s} has no record of the stored session {s}; it was cleared and the turn is retried once with a fresh session", .{ @tagName(t.kind), t.meta.session.? }) catch "stored session lost; retrying fresh") catch {};
+            t.push(a, &out, "notice", no) catch {};
+            var f = fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} has no record of the stored session {s}; it was cleared, retry the turn", .{ @tagName(t.kind), t.meta.session.? }) catch "stored session lost");
+            f.retry = true;
+            return f;
+        }
+        const new_session = if (t.session()) |s| resumable and (t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s)) else false;
         const counted = if (gu) |u| u.requests > 0 else false;
         var meta = t.meta;
         if (counted) addUsage(&meta, gu.?);
@@ -1086,6 +1355,11 @@ pub const Turn = struct {
         if (t.bad_session) {
             m.say("turn on {s}: invalid session id from {s}; not saved", .{ t.name, @tagName(t.kind) });
             return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} printed an invalid session id (allowed: [A-Za-z0-9._:-], no leading '-', at most {d} bytes); it was not saved", .{ @tagName(t.kind), max_session }) catch "invalid session id");
+        }
+        if (end.oom and t.result == null) {
+            const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
+            m.say("turn on {s}: killed: out of memory ({s})", .{ t.name, lim });
+            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} was killed: out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max){s}", .{ @tagName(t.kind), lim, tail_msg }) catch "killed: out of memory");
         }
         const r = t.result orelse {
             const how = if (!end.exited) "with an unknown status" else if (end.signal != 0) std.fmt.allocPrint(a, "on signal {d}", .{end.signal}) catch "on a signal" else std.fmt.allocPrint(a, "with code {d}", .{end.exit_code}) catch "";
@@ -1149,6 +1423,43 @@ pub fn stopFor(m: *Modules, name: []const u8) bool {
     t.detached = true;
     m.say("turn on {s}: stopped with its instance; process tree killed", .{name});
     return true;
+}
+
+/// How often a running turn's gateway usage is saved to agent.json.
+pub const usage_save_ms: i64 = 5000;
+
+/// Save each running turn's gateway usage so far (agent.json = the meta
+/// the turn started from + its counts so far, so saving again or at the
+/// end never counts twice). Called from the daemon tick: a daemon crash
+/// mid-turn loses at most usage_save_ms of spend from the daily budget.
+pub fn persistUsage(m: *Modules, a: std.mem.Allocator, now_ms: i64) void {
+    var it = m.turns.map.valueIterator();
+    while (it.next()) |tp| {
+        const t = tp.*;
+        const g = t.gw orelse continue;
+        if (now_ms - t.usage_saved_ms < usage_save_ms) continue;
+        t.usage_saved_ms = now_ms;
+        const snap = g.snapshot();
+        if (std.meta.eql(snap, t.usage_saved)) continue;
+        var meta = t.meta;
+        addUsage(&meta, snap);
+        writeMeta(m, a, t.name, meta) catch |e| {
+            m.say("turn on {s}: cannot save usage so far: {s}", .{ t.name, @errorName(e) });
+            continue;
+        };
+        t.usage_saved = snap;
+    }
+}
+
+/// Restart (jf2-turn): an agent instance whose turn was running when the
+/// daemon died. Its leftover tree is killed by the caller (cgroup.kill, or
+/// the pid record); here the turn is recorded as failed: marker removed and
+/// `<inst>.agent.result {ok:false, error:"daemon restarted"}` returned for
+/// the caller to publish (journaled).
+pub fn orphanedTurn(m: *Modules, name: []const u8) bool {
+    const had = hasMarker(m, name, turn_running_file);
+    _ = setMarker(m, name, turn_running_file, false);
+    return had;
 }
 
 // ---- tests -------------------------------------------------------------------

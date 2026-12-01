@@ -204,6 +204,17 @@ const Exec = struct {
     grace: bool = false,
     /// TurnHandle.kill_fd (owned): the instance cgroup, for cgroup.kill.
     kill_fd: i32 = -1,
+    /// A slow turn client: events not sent to it, and its text deltas
+    /// coalesced meanwhile (gpa, at most max_coalesced).
+    dropped: u64 = 0,
+    coalesced: std.ArrayList(u8) = .empty,
+    /// The turn's request, kept for one retry (TurnFinish.retry; gpa).
+    turn_prompt: []u8 = &.{},
+    turn_timeout_s: ?u64 = null,
+    turn_caller: be.Caller = .{ .uid = 0, .gid = 0 },
+    retried: bool = false,
+    turn_agent: [16]u8 = undefined,
+    turn_agent_len: usize = 0,
 };
 
 /// After a turn's leader exits, how long its pipes may stay open (tool
@@ -1080,6 +1091,10 @@ pub const Server = struct {
                 switch (self.backend.lifecycle(a, name, op)) {
                     .fail => |f| self.sendFail(c, req.id, f),
                     .ok => |state| {
+                        // Queued turns of a hibernated or destroyed instance
+                        // are refused now, before a pipelined resume (same
+                        // read) could make them look valid again.
+                        if (op == .hibernate or op == .destroy) self.sweepQueuedTurns();
                         var o = Obj.init(a);
                         try o.str(a, "name", name);
                         try o.str(a, "state", state);
@@ -1149,6 +1164,8 @@ pub const Server = struct {
                 // existing instance.
                 if (protocol.isLifecycleTopic(topic))
                     return self.sendError(c, req.id, protocol.code.permission_denied, try std.fmt.allocPrint(a, "'{s}' is a lifecycle topic; only the daemon publishes <instance>.completed/.failed", .{topic}));
+                if (protocol.isDaemonTopic(topic))
+                    return self.sendError(c, req.id, protocol.code.permission_denied, try std.fmt.allocPrint(a, "'{s}' is a daemon topic; only the daemon publishes <instance>.agent.* and <instance>.turn.*", .{topic}));
                 // The source is who sent it, not what the client claims: a
                 // client-supplied params.source is ignored (not rejected, so
                 // older clients keep working).
@@ -1157,8 +1174,7 @@ pub const Server = struct {
                 switch (self.backend.emit(a, .{ .uid = c.uid, .gid = c.gid }, topic, source, payload)) {
                     .fail => |f| self.sendFail(c, req.id, f),
                     .ok => |r| {
-                        self.emitted += 1;
-                        const seq = if (r.seq != 0) r.seq else self.emitted;
+                        const seq = if (r.seq != 0) self.noteSeq(r.seq) else self.nextSeq();
                         // A client event is visible to its emitter and admins.
                         // Scoped (another owner's instance namespace): the
                         // publisher alone, admins excluded.
@@ -1225,7 +1241,7 @@ pub const Server = struct {
                     if (detach) return self.sendError(c, req.id, protocol.code.unsupported, "turn --detach needs turn admission, which this backend lacks");
                     switch (self.backend.turn(a, .{ .uid = c.uid, .gid = c.gid }, .{ .name = name, .prompt = prompt, .timeout_s = timeout_s })) {
                         .fail => |f| self.sendFail(c, req.id, f),
-                        .ok => |th| self.startTurn(c.id, c, req.id, name, th),
+                        .ok => |th| self.startTurn(c.id, c, req.id, name, th, .{ .uid = c.uid, .gid = c.gid }, prompt, timeout_s),
                     }
                     return;
                 };
@@ -1299,8 +1315,8 @@ pub const Server = struct {
     /// Deliver the events the backend produced on its own since the last tick.
     fn drainBackend(self: *Server, a: std.mem.Allocator) void {
         for (self.backend.drain(a)) |ev| {
-            self.emitted += 1;
-            _ = self.deliver(ev.topic, ev.source, if (ev.seq != 0) ev.seq else self.emitted, ev.payload, ev.owner, true);
+            const seq = if (ev.seq != 0) self.noteSeq(ev.seq) else self.nextSeq();
+            _ = self.deliver(ev.topic, ev.source, seq, ev.payload, ev.owner, true);
         }
     }
 
@@ -1396,7 +1412,7 @@ pub const Server = struct {
 
     /// startExec for an agent turn: the sink parses stdout; a deadline
     /// and the instance cgroup kill the whole tree on timeout.
-    fn startTurn(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, name: []const u8, th: be.TurnHandle) void {
+    fn startTurn(self: *Server, conn_id: u32, c: ?*Conn, req_id: u64, name: []const u8, th: be.TurnHandle, caller: be.Caller, prompt: []const u8, timeout_s: ?u64) void {
         const before = self.execs.items.len;
         self.startExecFor(conn_id, c, req_id, th.exec);
         if (self.execs.items.len == before) {
@@ -1411,6 +1427,9 @@ pub const Server = struct {
         e.turn = th.sink;
         e.kill_fd = th.kill_fd;
         e.turn_name = self.gpa.dupe(u8, name) catch &.{};
+        e.turn_prompt = self.gpa.dupe(u8, prompt) catch &.{};
+        e.turn_caller = caller;
+        e.turn_timeout_s = timeout_s;
         const ms: i64 = @intCast(@min(th.timeout_ms, 365 * 24 * 3600 * 1000));
         e.deadline = loop_mod.nowMs() +| ms;
     }
@@ -1444,8 +1463,7 @@ pub const Server = struct {
     fn turnEvent(self: *Server, conn: ?*Conn, req_id: u64, name: []const u8, what: []const u8, payload: std.json.Value, owner: ?u32) void {
         var tb: [320]u8 = undefined;
         const topic = std.fmt.bufPrint(&tb, "{s}.turn.{s}", .{ name, what }) catch return;
-        self.emitted += 1;
-        const seq = self.emitted;
+        const seq = self.nextSeq();
         if (conn) |cn| if (!cn.closing) self.queue(cn, .{ .event = .{ .id = req_id, .topic = topic, .source = "pelican", .seq = seq, .payload = payload } });
         _ = self.deliver(topic, "pelican", seq, payload, owner, true);
     }
@@ -1631,7 +1649,7 @@ pub const Server = struct {
                     o.str(a, "state", "running") catch {};
                     self.sendResult(cn, q.req_id, o.value());
                 };
-                self.startTurn(q.conn_id, conn, q.req_id, q.name, th);
+                self.startTurn(q.conn_id, conn, q.req_id, q.name, th, .{ .uid = q.uid, .gid = q.gid }, q.prompt, q.timeout_s);
             },
         }
     }
@@ -1720,12 +1738,98 @@ pub const Server = struct {
         }
     }
 
+    /// One seq space (jf2-turn): every event the server publishes takes
+    /// its seq from the backend's journal allocator (persisted floor), so a
+    /// seq is never reused, not even across a restart.
+    fn nextSeq(self: *Server) u64 {
+        const s = self.backend.takeSeq();
+        if (s != 0) return self.noteSeq(s);
+        self.emitted += 1;
+        return self.emitted;
+    }
+
+    /// A seq the backend gave; the local fallback counter stays above it.
+    fn noteSeq(self: *Server, s: u64) u64 {
+        self.emitted = @max(self.emitted, s);
+        return s;
+    }
+
+    /// A slow turn client's backlog past this stops taking droppable turn
+    /// events (text deltas coalesce); below `turn_resume_out` they flow
+    /// again, after a notice saying what was dropped.
+    fn turnSoftOut(self: *const Server) usize {
+        return self.opts.max_out / 2;
+    }
+    fn turnResumeOut(self: *const Server) usize {
+        return self.opts.max_out / 8;
+    }
+    /// Text kept for a slow client while its deltas are coalesced.
+    const max_coalesced: usize = 256 * 1024;
+
+    fn droppable(topic: []const u8) bool {
+        const kinds = [_][]const u8{ ".agent.text_delta", ".agent.text", ".agent.tool_use", ".agent.tool_result", ".agent.usage" };
+        for (kinds) |k| if (std.mem.endsWith(u8, topic, k)) return true;
+        return false;
+    }
+
+    /// Owed to a slow turn client: the coalesced text as one text_delta
+    /// and a notice of what was dropped.
+    fn flushTurnBacklog(self: *Server, e: *Exec, cn: *Conn) void {
+        if (e.dropped == 0 and e.coalesced.items.len == 0) return;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const head = e.turn_name;
+        const inst = e.turn_name;
+        const agent = e.turn_agent[0..e.turn_agent_len];
+        if (e.coalesced.items.len > 0) {
+            var o = Obj.init(a);
+            o.str(a, "instance", inst) catch {};
+            o.str(a, "agent", agent) catch {};
+            o.str(a, "text", e.coalesced.items) catch {};
+            o.boolean(a, "coalesced", true) catch {};
+            const topic = std.fmt.allocPrint(a, "{s}.agent.text_delta", .{head}) catch "";
+            self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = topic, .source = "pelican", .seq = self.nextSeq(), .payload = o.value() } });
+        }
+        var o = Obj.init(a);
+        o.str(a, "instance", inst) catch {};
+        o.str(a, "agent", agent) catch {};
+        o.str(a, "message", std.fmt.allocPrint(a, "this client fell behind: {d} events were dropped and {d} bytes of text deltas coalesced; the turn kept running", .{ e.dropped, e.coalesced.items.len }) catch "client fell behind; events dropped") catch {};
+        o.int(a, "dropped", e.dropped) catch {};
+        const topic = std.fmt.allocPrint(a, "{s}.agent.notice", .{head}) catch "";
+        self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = topic, .source = "pelican", .seq = self.nextSeq(), .payload = o.value() } });
+        self.log("turn client {d}: fell behind; {d} events dropped, {d} text bytes coalesced", .{ cn.id, e.dropped, e.coalesced.items.len });
+        e.dropped = 0;
+        e.coalesced.clearAndFree(self.gpa);
+    }
+
     /// Stream turn events to the turn's client and to matching awaiters.
+    /// A client that falls behind never gets its turn killed: past
+    /// turnSoftOut its droppable events are dropped (text deltas
+    /// coalesced), and it gets a notice once it catches up; session,
+    /// result and error events always go through.
     fn sendTurnEvents(self: *Server, e: *Exec, conn: ?*Conn, evs: []const be.Event) void {
         for (evs) |ev| {
-            self.emitted += 1;
-            const seq = self.emitted;
-            if (conn) |cn| if (!cn.closing) self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = ev.topic, .source = ev.source, .seq = seq, .payload = ev.payload } });
+            const seq = self.nextSeq();
+            if (conn) |cn| if (!cn.closing) send: {
+                const drop_ok = droppable(ev.topic);
+                if (drop_ok and (cn.out.items.len > self.turnSoftOut() or (e.dropped > 0 or e.coalesced.items.len > 0) and cn.out.items.len > self.turnResumeOut())) {
+                    if (e.turn_agent_len == 0) if (protocol.getStr(ev.payload orelse .null, "agent")) |ag| {
+                        e.turn_agent_len = @min(ag.len, e.turn_agent.len);
+                        @memcpy(e.turn_agent[0..e.turn_agent_len], ag[0..e.turn_agent_len]);
+                    };
+                    const text = if (std.mem.endsWith(u8, ev.topic, ".agent.text_delta")) protocol.getStr(ev.payload orelse .null, "text") else null;
+                    if (text != null and e.coalesced.items.len + text.?.len <= max_coalesced) {
+                        e.coalesced.appendSlice(self.gpa, text.?) catch {
+                            e.dropped += 1;
+                        };
+                    } else e.dropped += 1;
+                    break :send;
+                }
+                self.flushTurnBacklog(e, cn);
+                if (cn.closing) break :send;
+                self.queue(cn, .{ .event = .{ .id = e.req_id, .topic = ev.topic, .source = ev.source, .seq = seq, .payload = ev.payload } });
+            };
             _ = self.deliver(ev.topic, ev.source, seq, ev.payload, ev.owner, true);
         }
     }
@@ -1738,6 +1842,26 @@ pub const Server = struct {
         defer ar.deinit();
         const fin = sink.finish(ar.allocator(), end);
         self.sendTurnEvents(e, conn, fin.events);
+        // The stored session was lost (and cleared): the same turn once
+        // more, fresh, for the same client; its answer is the retry's.
+        if (fin.retry and !e.retried and e.turn_prompt.len > 0 and (conn != null or e.conn_id == 0)) {
+            switch (self.backend.turn(ar.allocator(), e.turn_caller, .{ .name = e.turn_name, .prompt = e.turn_prompt, .timeout_s = e.turn_timeout_s })) {
+                .ok => |th| {
+                    const before = self.execs.items.len;
+                    self.startTurn(e.conn_id, conn, e.req_id, e.turn_name, th, e.turn_caller, e.turn_prompt, e.turn_timeout_s);
+                    if (self.execs.items.len > before) {
+                        self.execs.items[self.execs.items.len - 1].retried = true;
+                        return;
+                    }
+                    return; // startTurn answered the failure
+                },
+                .fail => |f| {
+                    if (conn) |cn| self.sendFail(cn, e.req_id, f);
+                    return;
+                },
+            }
+        }
+        if (conn) |cn| if (!cn.closing) self.flushTurnBacklog(e, cn);
         if (conn) |cn| switch (fin.result) {
             .ok => |v| self.sendResult(cn, e.req_id, v),
             .fail => |f| self.sendFail(cn, e.req_id, f),
@@ -1800,6 +1924,8 @@ pub const Server = struct {
         if (e.turn != null) self.finishTurn(e, null, .{ .cancelled = true });
         closeFd(e.kill_fd);
         self.gpa.free(e.turn_name);
+        self.gpa.free(e.turn_prompt);
+        e.coalesced.deinit(self.gpa);
         closeFd(e.oom_fd);
         self.gpa.free(e.warning);
         self.gpa.destroy(e);
@@ -1876,11 +2002,14 @@ pub const Server = struct {
     /// Complete an exec (or turn) once it exited and its pipes are closed.
     fn settleExec(self: *Server, e: *Exec, c: ?*Conn) void {
         if (e.exited and e.out_fd < 0 and e.err_fd < 0 and e.turn != null) {
+            const oom = execOom(e) != null;
             self.finishTurn(e, c, .{
                 .exited = e.wait_errno == .SUCCESS,
                 .exit_code = e.exit_code,
                 .signal = e.signal,
                 .timed_out = e.timed_out,
+                .oom = oom,
+                .memory_max = e.oom_max,
             });
             for (self.execs.items, 0..) |x, i| if (x == e) {
                 _ = self.execs.swapRemove(i);

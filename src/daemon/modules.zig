@@ -209,6 +209,9 @@ pub const Modules = struct {
     /// program exits they are hibernated (workspace kept) right after
     /// `<id>.completed`/`<id>.failed` is published. Keys in instAlloc.
     hib_after: std.StringHashMapUnmanaged(void) = .empty,
+    /// Restart: agent instances whose leftover turn was killed in their
+    /// cgroup (recorded as failed turns). Keys in instAlloc.
+    agent_orphans: std.StringHashMapUnmanaged(void) = .empty,
     /// Instances whose last end was an OOM kill (memory.oom.group takes the
     /// whole instance): exec says so instead of generic advice. Cleared on
     /// the next start. Keys in instAlloc.
@@ -452,6 +455,7 @@ pub const Modules = struct {
         self.adopted.deinit(self.gpa);
         turn_mod.deinitRegistry(self);
         self.hib_after.deinit(self.gpa);
+        self.agent_orphans.deinit(self.gpa);
         self.last_oom.deinit(self.gpa);
         self.activity.deinit(self.gpa);
         self.warnings.deinit(self.gpa);
@@ -586,6 +590,10 @@ pub const Modules = struct {
             stuck = rec.failed.len > 0;
             for (rec.adopted) |*g| {
                 const id = if (std.mem.startsWith(u8, g.leaf, "i-")) g.leaf[2..] else g.leaf;
+                if (self.isAgentInstance(id)) {
+                    if (!self.settleAgentGroup(tree, id, g.*)) stuck = true;
+                    continue;
+                }
                 self.adopt(id, g.*) catch |e| {
                     self.say("cgroup: re-adopt {s}: {s}; killing it", .{ id, @errorName(e) });
                     tree.removeInstance(g.*, 5000) catch {
@@ -1181,6 +1189,66 @@ pub const Modules = struct {
         return out.items;
     }
 
+    /// An `--agent` instance (agent.json present): it runs no program;
+    /// between turns its cgroup is empty, which is its normal idle state.
+    fn isAgentInstance(self: *Modules, id: []const u8) bool {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        return turn_mod.readMeta(self, ar.allocator(), id) != null;
+    }
+
+    /// Restart (jf2-turn): an agent instance's cgroup. Anything in it is a
+    /// turn that was running when the daemon died (the CLI and its tools):
+    /// killed (cgroup.kill), never adopted as the instance's program, and
+    /// recorded as a failed turn (settleAfterRestart publishes it). The
+    /// emptied group stays tracked: the instance is idle and turn-ready.
+    /// False = its leftovers could not be killed (startup refuses).
+    fn settleAgentGroup(self: *Modules, tree: cgroup.Tree, id: []const u8, g: cgroup.Group) bool {
+        if (cgroup.isPopulated(g) catch true) {
+            cgroup.killAll(g) catch {};
+            var waited: u32 = 0;
+            while (waited < 5000 and (cgroup.isPopulated(g) catch true)) : (waited += 20) {
+                const ts: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+                _ = linux.nanosleep(&ts, null);
+                if (waited % 500 == 0) cgroup.killAll(g) catch {};
+            }
+            if (cgroup.isPopulated(g) catch true) {
+                self.say("restart: agent instance {s}: the turn left running by the previous daemon could not be killed", .{id});
+                var gg = g;
+                gg.close();
+                return false;
+            }
+            self.say("restart: agent instance {s}: killed the turn left running by the previous daemon", .{id});
+            const ia = self.instAlloc(id) catch null;
+            if (ia) |x| self.agent_orphans.put(self.gpa, x.dupe(u8, id) catch id, {}) catch {};
+        }
+        self.trackGroup(id, g) catch {
+            tree.removeInstance(g, 5000) catch {
+                var gg = g;
+                gg.close();
+                return false;
+            };
+            var gg = g;
+            gg.close();
+        };
+        return true;
+    }
+
+    /// Restart: `<id>.agent.result {ok:false, error:"daemon restarted"}`
+    /// for a turn that was running when the daemon died (journaled, so a
+    /// client that reconnects can see what became of it).
+    fn publishOrphanTurn(self: *Modules, id: []const u8) void {
+        const oa = self.out_arena.allocator();
+        var o = protocol.Obj.init(oa);
+        o.str(oa, "instance", oa.dupe(u8, id) catch return) catch return;
+        o.boolean(oa, "ok", false) catch return;
+        o.str(oa, "error", "daemon restarted") catch return;
+        o.str(oa, "message", "the daemon stopped while this turn was running; its process tree was killed at the next start and nothing of the turn was saved; send the turn again") catch return;
+        const topic = std.fmt.allocPrint(oa, "{s}.agent.result", .{id}) catch return;
+        self.say("restart: agent instance {s}: its interrupted turn is recorded as failed ({s})", .{ id, topic });
+        self.publish(topic, "pelican", o.value(), id);
+    }
+
     /// Track a re-adopted instance cgroup: its processes keep running.
     fn adopt(self: *Modules, id: []const u8, g: cgroup.Group) !void {
         const meta = try self.st.get(id);
@@ -1204,6 +1272,7 @@ pub const Modules = struct {
         self.stopAdoptedProxies();
         self.adopted.deinit(self.gpa);
         self.hib_after.deinit(self.gpa);
+        self.agent_orphans.deinit(self.gpa);
         self.last_oom.deinit(self.gpa);
         var mit = self.inst_mem.valueIterator();
         while (mit.next()) |ar| {
@@ -1222,6 +1291,17 @@ pub const Modules = struct {
         for (ids) |id| {
             const meta = self.st.get(id) catch continue;
             if (self.adopted.contains(id)) continue;
+            // Agent instances run no program: idle between turns is their
+            // normal state, kept as is (turn-ready, no resume needed). A
+            // turn the previous daemon left running was killed above
+            // (cgroup.kill, or its pid record); it is recorded as failed.
+            if (self.isAgentInstance(id)) {
+                const orphan = turn_mod.orphanedTurn(self, id);
+                if (orphan or self.agent_orphans.contains(id)) self.publishOrphanTurn(id);
+                if (meta.state == .created) _ = self.st.resumeInstance(ar.allocator(), id) catch |e|
+                    self.say("restart: settle created agent instance {s}: {s}", .{ id, @errorName(e) });
+                continue;
+            }
             switch (meta.state) {
                 .active, .idle, .awaiting => _ = self.st.evict(id, null) catch |e|
                     self.say("restart: evict {s}: {s}", .{ id, @errorName(e) }),
@@ -1244,6 +1324,7 @@ pub const Modules = struct {
                 else => {},
             }
         }
+        self.agent_orphans.clearAndFree(self.gpa);
     }
 
     fn isAdmin(uid: u32) bool {
@@ -2194,6 +2275,7 @@ pub const Modules = struct {
         if (@hasField(be.Backend.VTable, "owner")) v.owner = ownerOf;
         if (@hasField(be.Backend.VTable, "drain")) v.drain = drain;
         v.flush = flush;
+        if (@hasField(be.Backend.VTable, "take_seq")) v.take_seq = takeSeqVt;
         if (@hasField(be.Backend.VTable, "has_program")) v.has_program = hasProgramVt;
         if (@hasField(be.Backend.VTable, "turn")) v.turn = turnVt;
         if (@hasField(be.Backend.VTable, "turn_slots")) v.turn_slots = turnSlotsVt;
@@ -2203,6 +2285,16 @@ pub const Modules = struct {
 
     fn me(p: *anyopaque) *Modules {
         return @ptrCast(@alignCast(p));
+    }
+
+    fn takeSeqVt(p: *anyopaque) u64 {
+        return me(p).st.j.takeSeq() catch 0;
+    }
+
+    /// jf2-turn: a turn on an agent instance the daemon evicted (idle,
+    /// memory pressure) resumes it first, as `pelican resume` would.
+    pub fn resumeForTurn(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome([]const u8) {
+        return lifecycle(self, a, name, .@"resume");
     }
 
     fn turnVt(p: *anyopaque, a: std.mem.Allocator, caller: be.Caller, req: be.TurnRequest) be.Outcome(be.TurnHandle) {
@@ -2581,8 +2673,16 @@ pub const Modules = struct {
                 const info = self.st.checkpoint(name, null, null) catch |e| return be.fromError(S, a, "store", "checkpoint", e);
                 return .{ .ok = std.fmt.allocPrint(a, "checkpointed (generation {d})", .{info.generation}) catch "checkpointed" };
             },
-            .hibernate => return self.hibernate(a, name),
+            .hibernate => {
+                const r = self.hibernate(a, name);
+                // An agent instance the user hibernated stays so until
+                // `pelican resume` (a turn does not resume it).
+                if (r == .ok and self.isAgentInstance(name) and !turn_mod.setMarker(self, name, turn_mod.user_hold_file, true))
+                    self.say("hibernate {s}: cannot record that the user hibernated it; its next turn will resume it", .{name});
+                return r;
+            },
             .@"resume" => {
+                _ = turn_mod.setMarker(self, name, turn_mod.user_hold_file, false);
                 if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
                 if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
                 if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
@@ -3175,7 +3275,7 @@ pub const Modules = struct {
         return true;
     }
 
-    fn dropPidRecord(self: *Modules, name: []const u8) void {
+    pub fn dropPidRecord(self: *Modules, name: []const u8) void {
         if (self.run_fd < 0) return;
         var nb: [128]u8 = undefined;
         const fin = pidRecordName(&nb, false, name) orelse return;
@@ -3658,6 +3758,7 @@ pub const Modules = struct {
         self.sampleActivity(a, loop_mod.wallMs());
         self.storageTick(a);
         admission.sample(self);
+        turn_mod.persistUsage(self, a, loop_mod.nowMs());
         const snap = self.snapshot(a, null) catch return;
         const plan = self.gov.plan(a, snap) catch |e| {
             self.say("governor plan: {s}", .{@errorName(e)});

@@ -153,6 +153,10 @@ pub const TurnEnd = struct {
     timed_out: bool = false,
     /// The client went away or the daemon is stopping: nobody gets the result.
     cancelled: bool = false,
+    /// The instance cgroup's oom_kill count rose during the turn, and its
+    /// memory.max then (null = "max").
+    oom: bool = false,
+    memory_max: ?u64 = null,
 };
 
 /// The final answer of a turn: events to stream before it, then the result
@@ -160,6 +164,9 @@ pub const TurnEnd = struct {
 pub const TurnFinish = struct {
     events: []const Event = &.{},
     result: Outcome(std.json.Value),
+    /// Start the same turn once more (the stored session was lost and
+    /// cleared); `result` answers if the retry cannot start.
+    retry: bool = false,
 };
 
 /// Turns the CLI's stdout into events. The backend owns it; the server
@@ -357,7 +364,17 @@ pub const Backend = struct {
         /// Group commit: flush what is due and report how far events are
         /// durable. Optional: null = every emit answers at once.
         flush: ?*const fn (ptr: *anyopaque) FlushState = null,
+        /// A fresh event seq from the same space the journal hands out
+        /// (persisted floor: never reused after a restart), for events the
+        /// server publishes without journaling (agent.*, turn.*). 0 = none
+        /// available; null = the server counts on its own.
+        take_seq: ?*const fn (ptr: *anyopaque) u64 = null,
     };
+
+    pub fn takeSeq(b: Backend) u64 {
+        const f = b.vt.take_seq orelse return 0;
+        return f(b.ptr);
+    }
 
     pub fn flush(b: Backend) ?FlushState {
         const f = b.vt.flush orelse return null;
