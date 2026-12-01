@@ -85,13 +85,20 @@ pub const commands = [_]Command{
     \\  --length N   stop after N bytes
     \\
     },
-    .{ .name = "write", .group = .instances, .summary = "write stdin to a file in an instance", .usage = "write <name> <path> [--append]", .body =
+    .{ .name = "write", .group = .instances, .summary = "write stdin to a file in an instance", .usage = "write <name> <path> [--append | --home]", .body =
     \\Replaces <path>, relative to the instance workspace, with stdin.
     \\
     \\  --append   add to the end of <path> instead of replacing it
+    \\  --home     <path> is in the agent home (a turn's $HOME) instead; only
+    \\             an empty write (< /dev/null) is allowed: it frees space
+    \\             in an agent instance over its storage limit
+    \\
+    \\An empty write is allowed while the instance is over its storage
+    \\limit: it is how space comes back.
     \\
     \\Example:
     \\  echo 'hello' | pelican write review-agent notes.txt
+    \\  pelican write review-agent --home .cache/big.log < /dev/null
     \\
     },
     .{ .name = "emit", .group = .instances, .summary = "deliver an event", .usage = "emit <topic> [<json>|@<file>]", .body =
@@ -212,7 +219,7 @@ pub const commands = [_]Command{
     \\  image rm NAME                              refuses while in use
     \\
     },
-    .{ .name = "doctor", .group = .host, .summary = "check this host and report the isolation rung", .usage = "doctor [--json]", .body =
+    .{ .name = "doctor", .group = .host, .summary = "check this host and report the isolation rung", .usage = "doctor [--json] [--data-dir <dir>]", .body =
     \\Checks cgroup v2, delegation, user namespaces, Landlock and seccomp,
     \\and prints the isolation rung this host allows:
     \\
@@ -221,6 +228,9 @@ pub const commands = [_]Command{
     \\  limits_only  resource limits only: NOT a security boundary
     \\
     \\  --json   machine-readable report
+    \\  --data-dir <dir>   check the data dir a daemon with that flag would
+    \\           use (default: PELICAN_DATA_DIR, runtime.data_dir, then the
+    \\           platform default; refused as the daemon refuses it)
     \\
     },
     // Info.

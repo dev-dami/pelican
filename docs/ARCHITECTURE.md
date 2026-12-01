@@ -100,7 +100,16 @@ instance is frozen (cgroup.freeze, ownership recorded so only storage thaws
 it, across daemon restarts) or, with no cgroup, evicted, and exec / resume /
 launches / action execs / growing writes are refused (a running exec is
 killed and answered "instance frozen: storage limit exceeded" via the
-backend's exec_stop) until a scan finds it
+backend's exec_stop: every exec starts in its own child cgroup
+`<instance>/exec-<seq>` (CLONE_INTO_CGROUP; the instance's program stays in
+the instance group, no controller is enabled below it, so its limits still
+cover every exec), and the stop writes that child's cgroup.kill, which
+reaches every process the exec started, setsid or double fork included,
+with no pid involved. Without a cgroup (rootless, no delegation) the stop
+falls back to the exec's session inside its pid namespace, each pid pinned
+by a pidfd before it is checked and signalled; a process that called
+setsid() itself escapes that fallback. Empty exec groups are removed when
+the next exec starts) until a scan finds it
 under (`instance.storage_exceeded` / `instance.storage_ok`); RLIMIT_FSIZE
 = storage_max is a per-file backstop (root: soft = hard). `host.storage`
 admits spawn/resume against the measured total (reserve = current usage,

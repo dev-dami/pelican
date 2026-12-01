@@ -1,4 +1,4 @@
-//! `pelican doctor [--json]`: host checklist, selected isolation rung with an
+//! `pelican doctor [--json] [--data-dir <dir>]`: host checklist, selected isolation rung with an
 //! honest security claim, and concrete fix hints. Exit 0 when pelican can run
 //! here, 1 when it cannot.
 const std = @import("std");
@@ -230,7 +230,10 @@ pub fn buildReport(arena: std.mem.Allocator, p: Probe) error{OutOfMemory}!Report
             .ok => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (mode {o:0>4}, ours)", .{ p.run_dir, p.run_dir_mode orelse 0 }) },
             .bad_path => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} must be an absolute path without '..'", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR to an absolute path" },
             .unsafe_ancestor => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} has an ancestor (mode {o:0>4}) that other users could write or own; the path could be swapped", .{ p.run_dir, p.run_dir_mode orelse 0 }), .hint = "use a run dir whose parents are root-owned or yours, and not group/other-writable unless sticky (like /tmp)" },
-            .creatable => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (will be created 0700)", .{p.run_dir}) },
+            // Root: the shipped unit makes it 0750 group pelican (the
+            // socket group must reach the socket); a daemon started by hand
+            // makes it 0755 (the socket's own 0600/0660 guards it).
+            .creatable => .{ .name = "run dir", .status = .ok, .detail = try f(arena, "{s} (will be created {s})", .{ p.run_dir, if (p.mode == .root) "0750 group pelican by the systemd unit, 0755 by a daemon started by hand" else "0700" }) },
             .parent_unwritable => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} cannot be created", .{p.run_dir}), .hint = "set PELICAN_RUN_DIR or XDG_RUNTIME_DIR to a directory you own" },
             .not_dir => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s}: it or a component on the way is a symlink or not a directory", .{p.run_dir}), .hint = "use a path made only of real directories" },
             .not_owned => .{ .name = "run dir", .status = .fail, .detail = try f(arena, "{s} is owned by another user (possible squatting)", .{p.run_dir}), .hint = "remove it as root, or set PELICAN_RUN_DIR" },
@@ -309,14 +312,26 @@ pub fn writeJson(w: *std.Io.Writer, r: Report) std.Io.Writer.Error!void {
 
 pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var json = false;
-    for (args) |a| {
+    var data_flag: ?[]const u8 = null;
+    var k: usize = 0;
+    while (k < args.len) : (k += 1) {
+        const a = args[k];
         if (std.mem.eql(u8, a, "--json")) {
             json = true;
+        } else if (std.mem.eql(u8, a, "--data-dir")) {
+            k += 1;
+            if (k == args.len or args[k].len == 0) {
+                try ctx.err.print("pelican doctor: --data-dir needs a directory\nusage: pelican doctor [--json] [--data-dir <dir>]\n", .{});
+                return exit.usage;
+            }
+            data_flag = args[k];
+        } else if (std.mem.startsWith(u8, a, "--data-dir=")) {
+            data_flag = a["--data-dir=".len..];
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
-            try ctx.out.print("usage: pelican doctor [--json]\nChecks what this host allows and which isolation rung pelican will use.\nExit 0 if pelican can run here, 1 if not.\n", .{});
+            try ctx.out.print("usage: pelican doctor [--json] [--data-dir <dir>]\nChecks what this host allows and which isolation rung pelican will use.\n--data-dir: check the data dir a daemon started with that flag would use.\nExit 0 if pelican can run here, 1 if not.\n", .{});
             return exit.ok;
         } else {
-            try ctx.err.print("pelican doctor: unknown argument '{s}'\nusage: pelican doctor [--json]\n", .{a});
+            try ctx.err.print("pelican doctor: unknown argument '{s}'\nusage: pelican doctor [--json] [--data-dir <dir>]\n", .{a});
             return exit.usage;
         }
     }
@@ -324,6 +339,10 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var p = try probe_mod.probeWith(arena, ctx.env);
+    // The data dir the daemon would pick (flag > env > runtime.data_dir >
+    // default), with the daemon's own refusals (jf2-root2).
+    const dd = dataDirVerdict(arena, ctx.io, ctx.env, data_flag, p.data_dir);
+    if (!std.mem.eql(u8, dd.dir, p.data_dir)) try probe_mod.setDataDir(arena, &p, dd.dir);
     // Configured [agents] paths first; as root no HOME search and only
     // files owned by root (or SUDO_UID) count.
     var lookup = agents.Lookup.forProcess(ctx.env);
@@ -335,11 +354,15 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     var r = try buildReport(arena, p);
     // The claude/codex lines say what the daemon will run, not this shell.
     r.checks = try daemonCliChecks(arena, r.checks, p.agent.?, try daemonView(arena, ctx.io, ctx.env, lookup));
-    r.checks = try agentImageCheck(arena, ctx, r.checks);
+    r.checks = try agentImageCheck(arena, ctx, r.checks, dd.dir);
     r.checks = try networkCheck(arena, r.checks, configNetwork(arena, ctx));
     r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
     r.checks = try keyFileChecks(arena, r.checks, configAgents(arena, ctx), daemonUid(arena, ctx.env) orelse std.os.linux.geteuid());
     r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
+    if (dd.problem) |c| {
+        r.checks = try std.mem.concat(arena, Check, &.{ r.checks, &.{c} });
+        r.usable = false;
+    }
     if (json) try writeJson(ctx.out, r) else try writeText(ctx.out, r);
     return if (r.usable) exit.ok else exit.failure;
 }
@@ -465,10 +488,65 @@ pub fn daemonCliChecks(arena: std.mem.Allocator, checks: []const Check, shell: a
     return l.items;
 }
 
+/// The data dir a daemon would use and, when it would refuse to start, why
+/// (the daemon's checks: an absolute path; runtime.data_dir never hides
+/// instances still under the old dir).
+pub const DataDirVerdict = struct { dir: []const u8, problem: ?Check = null };
+
+pub fn dataDirVerdict(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, flag: ?[]const u8, default_dir: []const u8) DataDirVerdict {
+    const f = std.fmt.allocPrint;
+    const env_dir: ?[]const u8 = if (env.get("PELICAN_DATA_DIR")) |d| (if (d.len > 0) d else null) else null;
+    const current = flag orelse env_dir orelse default_dir;
+    if (!std.fs.path.isAbsolute(current))
+        return .{ .dir = current, .problem = .{ .name = "data dir (config)", .status = .fail, .detail = f(arena, "{s} must be an absolute path", .{current}) catch "data dir must be an absolute path", .hint = if (flag != null) "pass --data-dir an absolute path" else "set PELICAN_DATA_DIR to an absolute path" } };
+    const cfg_dir = config.configDataDir(arena, io, env);
+    return switch (config.pickDataDir(io, current, flag == null and env_dir == null, cfg_dir)) {
+        .keep => .{ .dir = current },
+        .use => |d| .{ .dir = d },
+        .relative => .{ .dir = current, .problem = .{ .name = "data dir (config)", .status = .fail, .detail = f(arena, "runtime.data_dir = \"{s}\" must be an absolute path; the daemon refuses to start", .{cfg_dir}) catch "runtime.data_dir must be absolute", .hint = "set runtime.data_dir to an absolute path, or remove it" } },
+        .stranded => .{ .dir = current, .problem = .{ .name = "data dir (config)", .status = .fail, .detail = f(arena, "runtime.data_dir = {s}, but instances exist under the old data dir {s}/instances; the daemon refuses to start (it would not see them)", .{ cfg_dir, current }) catch "instances stranded under the old data dir", .hint = f(arena, "stop the daemon and move {s}/* to {s}/, or remove runtime.data_dir", .{ current, cfg_dir }) catch null } },
+    };
+}
+
+test "jf2-root2: doctor's data dir verdict follows the daemon (flag > env > config; relative and stranded refused)" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const io = testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const root = try std.fmt.allocPrint(a, "/tmp/pelican-jf2r2-doctor-{d}", .{std.os.linux.getpid()});
+    defer cwd.deleteTree(io, root) catch {};
+    const etc = try std.fs.path.join(a, &.{ root, "etc" });
+    const old = try std.fs.path.join(a, &.{ root, "old" });
+    const new = try std.fs.path.join(a, &.{ root, "new" });
+    try cwd.createDirPath(io, etc);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PELICAN_CONFIG_DIR", etc);
+    const cfgp = try std.fs.path.join(a, &.{ etc, "pelican.toml" });
+    try cwd.writeFile(io, .{ .sub_path = cfgp, .data = try std.fmt.allocPrint(a, "[runtime]\ndata_dir = \"{s}\"\n", .{new}) });
+    var v = dataDirVerdict(a, io, &env, null, old);
+    try testing.expectEqualStrings(new, v.dir);
+    try testing.expect(v.problem == null);
+    // An instance under the old dir: refused, as the daemon does.
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ old, "instances", "web" }));
+    v = dataDirVerdict(a, io, &env, null, old);
+    try testing.expect(v.problem != null and v.problem.?.status == .fail);
+    try testing.expect(std.mem.indexOf(u8, v.problem.?.detail, "old data dir") != null);
+    // --data-dir wins over the config (no stranded question then).
+    v = dataDirVerdict(a, io, &env, old, "/var/lib/pelican");
+    try testing.expectEqualStrings(old, v.dir);
+    try testing.expect(v.problem == null);
+    v = dataDirVerdict(a, io, &env, "rel/dir", old);
+    try testing.expect(v.problem != null);
+    // A relative runtime.data_dir is refused.
+    try cwd.writeFile(io, .{ .sub_path = cfgp, .data = "[runtime]\ndata_dir = \"rel\"\n" });
+    v = dataDirVerdict(a, io, &env, null, new);
+    try testing.expect(v.problem != null and std.mem.indexOf(u8, v.problem.?.detail, "absolute") != null);
+}
+
 /// jf2-agentpath: an `agent` image built before it carried bash.
-fn agentImageCheck(arena: std.mem.Allocator, ctx: *Ctx, checks: []const Check) ![]const Check {
-    const paths = platform.resolvePaths(arena, platform.detectMode(), ctx.env) catch return checks;
-    const why = images.agentImageProblem(arena, ctx.io, paths.data_dir, "agent") orelse return checks;
+fn agentImageCheck(arena: std.mem.Allocator, ctx: *Ctx, checks: []const Check, dd: []const u8) ![]const Check {
+    const why = images.agentImageProblem(arena, ctx.io, dd, "agent") orelse return checks;
     return try std.mem.concat(arena, Check, &.{ checks, &.{.{ .name = "agent image (built)", .status = .warn, .detail = why }} });
 }
 
@@ -890,6 +968,16 @@ test "report: root run dir 0755/0750 is usable; a group/other write bit is not; 
         p.run_dir_mode = m;
         const r = try buildReport(ar, p);
         for (r.checks) |c| if (std.mem.eql(u8, c.name, "run dir")) try testing.expect(c.status == .ok);
+    }
+    // jf2-root2: a run dir still to be made is announced with the mode the
+    // unit gives it (0750, socket group), not 0700; rootless says 0700.
+    for ([_]probe_mod.Mode{ .root, .rootless }) |md| {
+        var p = base;
+        p.mode = md;
+        p.run_dir_state = .creatable;
+        const r = try buildReport(ar, p);
+        for (r.checks) |c| if (std.mem.eql(u8, c.name, "run dir"))
+            try testing.expect(std.mem.indexOf(u8, c.detail, if (md == .root) "0750 group pelican by the systemd unit" else "(will be created 0700)") != null);
     }
     for ([_]u32{ 0o775, 0o757, 0o1777 }) |m| {
         var p = base;

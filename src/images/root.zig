@@ -350,10 +350,11 @@ pub fn cmdWith(ctx: *Ctx, args: []const []const u8, users_opt: ?Users) anyerror!
         try ctx.err.writeAll(usage);
         return exit.usage;
     }
-    const dd = data_dir orelse (platform.resolvePaths(a, platform.detectMode(), ctx.env) catch {
+    // Same order as the daemon: --data-dir > PELICAN_DATA_DIR > runtime.data_dir > default.
+    const dd = config.dataDir(a, ctx.io, ctx.env, data_dir) catch {
         try ctx.err.writeAll("pelican image: cannot find a data dir (set HOME or pass --data-dir)\n");
         return exit.failure;
-    }).data_dir;
+    };
     const sub = pos.items[0];
     const rest = pos.items[1..];
     var opts: Options = .{};
