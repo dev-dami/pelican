@@ -13,6 +13,19 @@
 const std = @import("std");
 pub const claude = @import("claude.zig");
 pub const codex = @import("codex.zig");
+pub const adapter = @import("adapter.zig");
+pub const pelican_jsonl = @import("pelican_jsonl.zig");
+pub const Adapter = adapter.Adapter;
+pub const Protocol = adapter.Protocol;
+pub const SessionMode = adapter.SessionMode;
+pub const PromptMode = adapter.PromptMode;
+pub const SessionIdFrom = adapter.SessionIdFrom;
+pub const ResultFrom = adapter.ResultFrom;
+pub const planFor = adapter.planFor;
+
+/// A turn's prompt: in memory, or a file the daemon already holds (dx-limits
+/// uploads). Built-ins and argv mode need `bytes`.
+pub const PromptSource = union(enum) { bytes: []const u8, file: []const u8 };
 /// d5-mcp: MCP servers, hooks and settings fragments in each CLI's format.
 pub const native = @import("native.zig");
 pub const McpServer = native.McpServer;
@@ -92,6 +105,9 @@ pub const Paths = struct {
     /// The CLI executable.
     bin: []const u8,
     home: []const u8,
+    /// The workspace as the harness sees it (`{workspace}`): /workspace on
+    /// the full rung, the host path on light / limits_only.
+    workspace: []const u8 = "/workspace",
 };
 
 /// Credentials for one turn. Never stored by this module.
@@ -270,6 +286,8 @@ pub const Event = union(enum) {
     result: Result,
     /// Non-fatal error or retry note (api_retry, "Reconnecting...").
     notice: []const u8,
+    /// pelican-jsonl `progress`: its `data`, re-serialised JSON (<= 64 KiB).
+    progress: []const u8,
     /// A line this parser does not map (or malformed JSON): the raw line.
     unknown: []const u8,
     /// A line longer than the cap was dropped; the number of bytes dropped.
@@ -278,13 +296,14 @@ pub const Event = union(enum) {
 
 pub const default_max_line: usize = 256 * 1024;
 
-/// Incremental JSON-lines parser for `claude -p --output-format stream-json`
-/// and `codex exec --json`. Memory is bounded: one line buffer of `max_line`
+/// Incremental parser for a harness's stdout: JSON lines of
+/// `claude -p --output-format stream-json`, `codex exec --json` or
+/// pelican-jsonl v1, or plain text (`.text`: each line a `.text_delta`). Memory is bounded: one line buffer of `max_line`
 /// bytes plus a per-line arena (retained up to 1 MiB between lines). Longer
 /// lines are skipped to their newline and reported as `.overlong`. Never panics
 /// on any input.
 pub const Parser = struct {
-    kind: Kind,
+    protocol: Protocol,
     gpa: std.mem.Allocator,
     buf: []u8,
     len: usize = 0,
@@ -294,12 +313,15 @@ pub const Parser = struct {
     /// The last `.text` (cut at `max_last_text`), for a result without text.
     last_text: []u8,
     last_len: usize = 0,
+    /// Text protocol: the last `max_last_text` bytes of stdout (in
+    /// `last_text`), for a result taken from the exit code.
+    tail_full: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, kind: Kind, max_line: usize) error{OutOfMemory}!Parser {
+    pub fn init(gpa: std.mem.Allocator, protocol: Protocol, max_line: usize) error{OutOfMemory}!Parser {
         const buf = try gpa.alloc(u8, @max(max_line, 1));
         errdefer gpa.free(buf);
         return .{
-            .kind = kind,
+            .protocol = protocol,
             .gpa = gpa,
             .buf = buf,
             .arena = std.heap.ArenaAllocator.init(gpa),
@@ -347,17 +369,55 @@ pub const Parser = struct {
         if (self.dropping > 0) return sink.event(.{ .overlong = self.dropping });
         var line = self.buf[0..self.len];
         if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-        if (std.mem.trim(u8, line, " \t").len == 0) return;
         const a = self.arena.allocator();
+        if (self.protocol == .text) return self.textLine(a, line, sink);
+        if (std.mem.trim(u8, line, " \t").len == 0) return;
         const v = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{
             .duplicate_field_behavior = .use_last,
         }) catch return sink.event(.{ .unknown = line });
         if (v != .object) return sink.event(.{ .unknown = line });
         const w: LastText(@TypeOf(sink)) = .{ .p = self, .inner = sink };
-        switch (self.kind) {
-            .claude => try claude.mapLine(a, v.object, line, w),
-            .codex => try codex.mapLine(a, v.object, line, w),
+        switch (self.protocol) {
+            .claude_stream_json => try claude.mapLine(a, v.object, line, w),
+            .codex_jsonl => try codex.mapLine(a, v.object, line, w),
+            .pelican_jsonl => try pelican_jsonl.mapLine(a, v.object, line, w),
+            .text => unreachable,
         }
+    }
+
+    /// Text protocol: the line (with its newline) is a `.text_delta`, and
+    /// joins the stdout tail.
+    fn textLine(self: *Parser, a: std.mem.Allocator, line: []const u8, sink: anytype) !void {
+        const l = try std.mem.concat(a, u8, &.{ line, "\n" });
+        self.keepTail(l);
+        return sink.event(.{ .text_delta = l });
+    }
+
+    fn keepTail(self: *Parser, s: []const u8) void {
+        const cap = self.last_text.len;
+        if (s.len >= cap) {
+            @memcpy(self.last_text, s[s.len - cap ..]);
+            self.last_len = cap;
+            return;
+        }
+        if (self.last_len + s.len > cap) {
+            const drop = self.last_len + s.len - cap;
+            std.mem.copyForwards(u8, self.last_text[0 .. self.last_len - drop], self.last_text[drop..self.last_len]);
+            self.last_len -= drop;
+        }
+        @memcpy(self.last_text[self.last_len..][0..s.len], s);
+        self.last_len += s.len;
+    }
+
+    /// `result = "exit-code"`: the turn's result from the harness's exit
+    /// (0 = ok). Text: the message is the last 64 KiB of stdout (whole
+    /// UTF-8 characters); JSON protocols: the last `.text`.
+    pub fn exitResult(self: *const Parser, exit_code: i64) Result {
+        var m = self.last_text[0..self.last_len];
+        var i: usize = 0;
+        while (i < m.len and i < 4 and (m[i] & 0xC0) == 0x80) i += 1;
+        m = m[i..];
+        return .{ .ok = exit_code == 0, .message = std.mem.trimEnd(u8, m, "\n") };
     }
 
     /// Passes events on; remembers the last `.text` and puts it into a
@@ -386,6 +446,14 @@ pub const Parser = struct {
         };
     }
 };
+
+/// The parser a built-in kind uses (v0.2).
+pub fn protocolOf(k: Kind) Protocol {
+    return switch (k) {
+        .claude => .claude_stream_json,
+        .codex => .codex_jsonl,
+    };
+}
 
 // ---- JSON helpers shared by claude.zig and codex.zig -----------------------
 

@@ -233,6 +233,49 @@ openai_upstream = ""        # "" = codex_base_url, else https://api.openai.com/v
 # max_request_body = "8MiB"    # OpenAI bodies under a budget are buffered to send their new Content-Length; larger: 413
 ```
 
+#### Custom agents (`[agents.<name>]`)
+
+Any executable can be an agent: an `[agents.<name>]` table is an adapter
+that `pelican spawn <n> --agent <name>` and `pelican turn` use like claude
+and codex (one process per turn, cwd `/workspace`, in the instance's
+cgroup and sandbox). claude and codex are built in; `[agents.claude]
+command = "/path"` is the same as `agents.claude = "/path"` (keep one).
+
+```toml
+[agents.aider]
+command = "/opt/aider/bin/aider"   # absolute, or a name in the daemon's PATH (as root: owned by root)
+args = ["--yes-always", "--no-git", "--message-file", "{prompt_file}"]
+resume_args = []                   # turns that resume a session; empty = args
+env = ["AIDER_ANALYTICS=false"]
+protocol = "text"                  # pelican-jsonl (default) | text
+prompt = "file"                    # argv | stdin | file
+session_id = "none"                # event | none
+result = "exit-code"               # event | exit-code
+
+[agents.pytest]                    # a non-LLM workload
+command = "/usr/bin/python3"
+args = ["-m", "pytest", "-q", "{prompt}"]   # the prompt is the test selector
+protocol = "text"
+result = "exit-code"
+session_id = "none"
+```
+
+Placeholders: `{prompt}` (prompt = "argv"), `{prompt_file}` (prompt =
+"file": a 0600 file in the agent home), `{session}` (the harness's session
+id from its last turn; a token holding it is dropped on a fresh session),
+`{model}` (spawn `--model`; dropped when unset), `{workspace}`, `{home}`. No
+shell and no other expansion. `command`, `args` and `env` are operator
+config: no client can set them. A harness that speaks pelican-jsonl v1
+(PROTOCOL.md, `turn`) streams sessions, text, tool calls, usage and
+progress; a `text` harness's stdout lines stream as text and its exit code
+decides the result. On the full rung the binary's directory is bound
+read-only at `/opt/pelican/agents/<name>` (every directory on its path must
+be root-owned and not group/other-writable); a script's interpreter must
+exist in the instance image. `pelican config check` names a bad key.
+Not yet: `session = "persistent"`, `provider` other than `"none"` (no
+credential gateway for custom adapters), `session_id = "file:..."`,
+`home_template`.
+
 Key file paths must be absolute (the daemon and `pelican doctor` run in
 different working directories). When the daemon cannot use a key file, the
 turn's caller (any instance owner) gets only "the daemon's API key for

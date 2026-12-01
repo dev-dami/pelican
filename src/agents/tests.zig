@@ -27,6 +27,7 @@ const Rec = struct {
             .usage => |v| try std.fmt.allocPrint(a, "usage in={d} out={d} cr={d} cw={d} cost={?d}", .{ v.input_tokens, v.output_tokens, v.cache_read_tokens, v.cache_write_tokens, v.cost_usd }),
             .result => |v| try std.fmt.allocPrint(a, "result ok={} {s}", .{ v.ok, v.message }),
             .notice => |v| try std.fmt.allocPrint(a, "notice {s}", .{v}),
+            .progress => |v| try std.fmt.allocPrint(a, "progress {s}", .{v}),
             .unknown => |v| try std.fmt.allocPrint(a, "unknown {d}B", .{v.len}),
             .overlong => |v| try std.fmt.allocPrint(a, "overlong {d}", .{v}),
         };
@@ -48,7 +49,7 @@ const Rec = struct {
 fn parseAll(kind: agents.Kind, bytes: []const u8, chunk: usize, max_line: usize) !Rec {
     var rec = Rec.init();
     errdefer rec.deinit();
-    var p = try agents.Parser.init(t.allocator, kind, max_line);
+    var p = try agents.Parser.init(t.allocator, agents.protocolOf(kind), max_line);
     defer p.deinit();
     var i: usize = 0;
     while (i < bytes.len) : (i += chunk) try p.feed(bytes[i..@min(bytes.len, i + chunk)], &rec);
@@ -506,7 +507,7 @@ test "parser: malformed and odd lines become unknown, blank lines nothing" {
 }
 
 test "parser: deep nesting and random bytes never panic, memory stays bounded" {
-    var p = try agents.Parser.init(t.allocator, .claude, 64 * 1024);
+    var p = try agents.Parser.init(t.allocator, .claude_stream_json, 64 * 1024);
     defer p.deinit();
     var rec = Rec.init();
     defer rec.deinit();
@@ -524,7 +525,7 @@ test "parser: deep nesting and random bytes never panic, memory stays bounded" {
         try p.feed(buf[0..n], &rec);
     }
     // Same for codex, with valid-looking prefixes.
-    var q = try agents.Parser.init(t.allocator, .codex, 512);
+    var q = try agents.Parser.init(t.allocator, .codex_jsonl, 512);
     defer q.deinit();
     const pre = [_][]const u8{ "{\"type\":\"item.completed\",\"item\":", "{\"type\":\"turn.completed\",\"usage\":", "{\"type\":\"turn.failed\",\"error\":", "{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":" };
     for (0..400) |i| {
@@ -549,11 +550,174 @@ test "parser: a sink error stops feeding and is returned" {
             return error.Stop;
         }
     };
-    var p = try agents.Parser.init(t.allocator, .codex, 1024);
+    var p = try agents.Parser.init(t.allocator, .codex_jsonl, 1024);
     defer p.deinit();
     var s: Stop = .{};
     try t.expectError(error.Stop, p.feed("{\"type\":\"error\",\"message\":\"a\"}\n{\"type\":\"error\",\"message\":\"b\"}\n", &s));
     try t.expectEqual(@as(usize, 1), s.n);
+}
+
+// ---- dx-harness: adapters, placeholders, pelican-jsonl, text ---------------
+
+test "adapter: placeholders expand whole-token and inside a token; unset session drops the token" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const A = agents.adapter;
+    const v: A.Vars = .{ .prompt = "fix it", .model = "m1", .home = "/home/agent" };
+    const got = try A.expand(a, &.{ "--prompt", "{prompt}", "--resume={session}", "--model={model}", "{home}/x", "{{lit}", "{workspace}" }, v);
+    try t.expectEqual(@as(usize, 6), got.len);
+    try t.expectEqualStrings("fix it", got[1]);
+    try t.expectEqualStrings("--model=m1", got[2]);
+    try t.expectEqualStrings("/home/agent/x", got[3]);
+    try t.expectEqualStrings("{lit}", got[4]);
+    try t.expectEqualStrings("/workspace", got[5]);
+    try t.expectError(error.InvalidSpec, A.expand(a, &.{"{prompt_file}"}, v));
+    try t.expectError(error.InvalidSpec, A.expand(a, &.{"{nope}"}, v));
+    try t.expectError(error.InvalidSpec, A.expand(a, &.{"{prompt"}, v));
+    try t.expect(A.badPlaceholder("{prompt}", .stdin) != null);
+    try t.expect(A.badPlaceholder("x{prompt_file}", .file) == null);
+    try t.expect(A.badPlaceholder("{{prompt}", .stdin) == null);
+    try t.expect(A.validName("aider-2") and !A.validName("creds") and !A.validName("2x") and !A.validName("A"));
+    try t.expectEqual(A.Protocol.pelican_jsonl, A.Protocol.parse("pelican-jsonl").?);
+    try t.expect(A.Protocol.parse("pelican_jsonl") == null);
+    try t.expectEqualStrings("s/id", A.SessionIdFrom.parse("file:s/id").?.file);
+    try t.expect(A.SessionIdFrom.parse("file:../x") == null);
+}
+
+test "adapter: planFor a generic adapter; built-ins are byte-identical to plan" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ad: agents.Adapter = .{
+        .name = "aider",
+        .command = "/opt/aider",
+        .args = &.{ "--message-file", "{prompt_file}" },
+        .resume_args = &.{ "--resume", "{session}", "--message-file", "{prompt_file}" },
+        .env = &.{"AIDER_ANALYTICS=false"},
+        .prompt = .file,
+        .key_env = "OPENAI_API_KEY",
+        .base_url_env = "OPENAI_API_BASE",
+    };
+    const paths: agents.Paths = .{ .bin = "/opt/pelican/agents/aider/aider", .home = "/home/agent" };
+    const p1 = try agents.planFor(a, &ad, .{ .kind = .claude, .prompt = "hi" }, paths, .none);
+    try t.expectEqual(@as(usize, 3), p1.argv.len);
+    try t.expectEqualStrings(paths.bin, p1.argv[0]);
+    try t.expectEqualStrings("/home/agent/.pelican/prompt", p1.argv[2]);
+    try t.expectEqualStrings("HOME", p1.env[0].name);
+    try t.expectEqualStrings("AIDER_ANALYTICS", p1.env[1].name);
+    try t.expectEqual(@as(usize, 0), p1.files.len);
+    const p2 = try agents.planFor(a, &ad, .{ .kind = .claude, .prompt = "hi", .session = "s-1", .base_url = "http://127.0.0.1:3129/openai/v1" }, paths, .{ .api_key = "tok" });
+    try t.expectEqualStrings("s-1", p2.argv[2]);
+    try t.expect(p2.env[2].secret and std.mem.eql(u8, p2.env[2].value, "tok"));
+    try t.expectEqualStrings("OPENAI_API_BASE", p2.env[3].name);
+    try t.expectError(error.InvalidSpec, agents.planFor(a, &ad, .{ .kind = .claude, .prompt = "hi", .session = "-x" }, paths, .none));
+    // argv mode: "-" is sent as " -", like the built-ins.
+    const ad2: agents.Adapter = .{ .name = "s", .args = &.{"{prompt}"} };
+    try t.expectEqualStrings(" -", (try agents.planFor(a, &ad2, .{ .kind = .claude, .prompt = "-" }, paths, .none)).argv[1]);
+    // Built-ins: the same argv/env/files as v0.2's plan.
+    inline for (.{ agents.Kind.claude, agents.Kind.codex }) |k| {
+        const spec: agents.TurnSpec = .{ .kind = k, .prompt = "p", .session = "abc", .model = "m", .partial = true, .base_url = "http://x" };
+        const want = try agents.plan(a, spec, paths, .{ .api_key = "k" });
+        const b = agents.adapter.builtinAdapter(k);
+        const got = try agents.planFor(a, &b, spec, paths, .{ .api_key = "k" });
+        try t.expectEqual(want.argv.len, got.argv.len);
+        for (want.argv, got.argv) |x, y| try t.expectEqualStrings(x, y);
+        try t.expectEqual(want.env.len, got.env.len);
+        for (want.env, got.env) |x, y| try t.expectEqualStrings(x.value, y.value);
+        try t.expectEqual(want.files.len, got.files.len);
+    }
+}
+
+fn parseProto(proto: agents.Protocol, bytes: []const u8, chunk: usize, max_line: usize) !Rec {
+    var rec = Rec.init();
+    errdefer rec.deinit();
+    var p = try agents.Parser.init(t.allocator, proto, max_line);
+    defer p.deinit();
+    var i: usize = 0;
+    while (i < bytes.len) : (i += chunk) try p.feed(bytes[i..@min(bytes.len, i + chunk)], &rec);
+    try p.finish(&rec);
+    return rec;
+}
+
+test "pelican-jsonl v1: every type maps; unknown and malformed lines are .unknown" {
+    const in =
+        \\{"t":"hello","pelican":1,"harness":{"name":"x"}}
+        \\{"t":"session","id":"s-1"}
+        \\{"t":"text","text":"he","delta":true}
+        \\{"t":"text","text":"hello"}
+        \\{"t":"tool_use","id":"u1","name":"Bash","input":{"command":"ls"}}
+        \\{"t":"tool_use","id":"u2","name":"x","input":"bare"}
+        \\{"t":"tool_result","id":"u1","output":"a\nb","is_error":true}
+        \\{"t":"tool_result","id":"u2","output":{"k":1}}
+        \\{"t":"usage","input_tokens":10,"output_tokens":3,"cache_read":2,"cost_usd":0.5}
+        \\{"t":"notice","message":"retrying"}
+        \\{"t":"progress","data":{"pct":50}}
+        \\{"t":"what"}
+        \\not json
+        \\{"t":"session"}
+        \\{"t":"result","ok":true,"message":"done"}
+        \\
+    ;
+    inline for (.{ 1, 7, in.len }) |chunk| {
+        var r = try parseProto(.pelican_jsonl, in, chunk, 4096);
+        defer r.deinit();
+        try t.expect(r.has("session s-1"));
+        try t.expect(r.has("delta he"));
+        try t.expect(r.has("text hello"));
+        try t.expect(r.has("tool_use u1 Bash {\"command\":\"ls\"}"));
+        try t.expect(r.has("tool_use u2 x {\"value\":\"bare\"}"));
+        try t.expect(r.has("tool_result u1 err=true 3B"));
+        try t.expect(r.has("tool_result u2 err=false 7B"));
+        try t.expect(r.has("usage in=10 out=3 cr=2 cw=0 cost=0.5"));
+        try t.expect(r.has("notice retrying"));
+        try t.expect(r.has("progress {\"pct\":50}"));
+        try t.expectEqual(@as(usize, 3), r.count("unknown"));
+        try t.expect(r.has("result ok=true done"));
+    }
+    var v2 = try parseProto(.pelican_jsonl, "{\"t\":\"hello\",\"pelican\":2}\n", 64, 4096);
+    defer v2.deinit();
+    try t.expectEqual(@as(usize, 1), v2.count("result ok=false"));
+    // An empty successful result carries the last text, as for the built-ins.
+    var e = try parseProto(.pelican_jsonl, "{\"t\":\"text\",\"text\":\"final\"}\n{\"t\":\"result\",\"ok\":true}\n", 64, 4096);
+    defer e.deinit();
+    try t.expect(e.has("result ok=true final"));
+}
+
+test "text protocol: lines are deltas; the exit result holds the stdout tail" {
+    var r = Rec.init();
+    defer r.deinit();
+    var p = try agents.Parser.init(t.allocator, .text, 64);
+    defer p.deinit();
+    try p.feed("line one\n\nline", &r);
+    try p.feed(" two", &r);
+    try p.finish(&r);
+    try t.expect(r.has("delta line one\n"));
+    try t.expect(r.has("delta \n"));
+    try t.expect(r.has("delta line two\n"));
+    const ok = p.exitResult(0);
+    try t.expect(ok.ok);
+    try t.expectEqualStrings("line one\n\nline two", ok.message);
+    try t.expect(!p.exitResult(3).ok);
+    // Bounded: only the last 64 KiB stay; overlong lines are dropped.
+    var big = Rec.init();
+    defer big.deinit();
+    var q = try agents.Parser.init(t.allocator, .text, 256 * 1024);
+    defer q.deinit();
+    const chunk = try t.allocator.alloc(u8, 40 * 1024);
+    defer t.allocator.free(chunk);
+    @memset(chunk, 'a');
+    try q.feed(chunk, &big);
+    try q.feed("\n", &big);
+    try q.feed(chunk, &big);
+    try q.feed("\nEND\n", &big);
+    const m = q.exitResult(0).message;
+    try t.expect(m.len <= agents.max_last_text);
+    try t.expect(std.mem.endsWith(u8, m, "END"));
+    var ol = try parseProto(.text, "0123456789abcdef-too-long\nok\n", 64, 8);
+    defer ol.deinit();
+    try t.expect(ol.has("overlong 25"));
+    try t.expect(ol.has("delta ok\n"));
 }
 
 test "Kind.parse" {

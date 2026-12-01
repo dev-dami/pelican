@@ -2776,7 +2776,7 @@ pub const Modules = struct {
             return be.fail(R, protocol.code.bad_params, std.fmt.allocPrint(a, "memory must be between {f} and {f} (instance.memory_min/max)", .{ Size{ .b = self.cfg.instance.memory_min }, Size{ .b = self.cfg.instance.memory_max } }) catch "memory out of range");
         var meta = makeMeta(spec.name, spec.image, mem, spec.cpu_weight orelse self.cfg.instance.cpu_weight) orelse
             return be.fail(R, protocol.code.bad_params, "instance name must be 1..63 chars of [a-z0-9-]; image name likewise");
-        if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0)) |why| return be.fail(R, protocol.code.bad_params, why);
+        if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0) orelse @import("harness.zig").checkAgent(self, a, ag.kind)) |why| return be.fail(R, protocol.code.bad_params, why);
         // Agent instance: kind, model, tools and the d5-mcp config (MCP
         // servers, hooks, settings) are recorded at birth in agent.json.
         var agent_meta: ?turn_mod.Meta = null;

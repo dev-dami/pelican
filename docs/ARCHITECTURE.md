@@ -1000,6 +1000,58 @@ overtaking), and no real key in any instance; it writes a results table to
 `tests/e2e/results/a2wave-<date>.txt`. Under `tests/e2e/run.sh` it runs a
 reduced rung (N=20) unless `PELICAN_DENSITY=1`.
 
+### Harness adapters (card dx-harness, ADR 0002 §2)
+
+Any executable can be an agent. `[agents.<name>]` tables define adapters
+(`src/config`: `Config.agent_adapters`, names `[a-z][a-z0-9-]{0,31}`,
+`creds`/`gateway`/`mcp` reserved); claude and codex are **built-in adapters**
+that exist without a table and keep the v0.2 builders above unchanged
+(`[agents.claude] command` is read as the v0.2 `agents.claude` path; a file
+with both is refused; any other key on a built-in table is refused).
+
+- `src/agents/adapter.zig`: `Adapter { name, builtin: ?Kind, command, args,
+  resume_args, env, protocol, session, prompt, session_id, result, provider,
+  key_env, base_url_env, max_line }`, placeholder expansion (`{prompt}`
+  argv mode only, `{prompt_file}` file mode only, `{session}`, `{model}`,
+  `{workspace}`, `{home}`; whole token or inside one; a token whose
+  `{session}`/`{model}` is unset is dropped; `{{` is a literal brace; no
+  shell), and `planFor(a, ad, spec, paths, creds)`: built-ins call `plan`
+  (byte-identical argv/env/files, unit-tested); a generic adapter gets
+  `[bin] ++ expand(resume_args if resuming and set, else args)`, `HOME`, its
+  `env`, and no home files.
+- Parsers: `Parser.init(gpa, Protocol, max_line)` (was `Kind`):
+  `claude_stream_json`, `codex_jsonl` (built-ins only), `pelican_jsonl`
+  (`src/agents/pelican_jsonl.zig`, the schema in ADR 0002: `hello`,
+  `session`, `text`, `tool_use`, `tool_result`, `usage`, `notice`,
+  `progress` (new `Event.progress`, topic `<i>.agent.progress`, data ≤ 64
+  KiB), `result`), and `text` (each stdout line is a `text_delta`; with
+  `result = "exit-code"` exit 0 is `ok` and the message is the last 64 KiB of
+  stdout).
+- `src/daemon/harness.zig`: adapter lookup (`adapterFor`, `checkAgent` at
+  spawn: unknown → `bad_params` naming the configured adapters), binary
+  resolution (`resolveBin`/`packageRoot` for built-ins; `resolveCommand` for
+  a generic `command`: absolute or on the daemon's PATH, a regular
+  executable, as root owned by root), creds (`readCreds`,
+  `credsConfigured`, `upstreamUrl`) and the plan. On the full rung a generic
+  adapter's binary dir is bound read-only at `/opt/pelican/agents/<name>`;
+  on light it is a Landlock read-only path.
+- Prompt delivery: `argv`; `file` (written 0600 as the instance uid to
+  `<home>/.pelican/prompt`, rewritten each turn); `stdin` (that file opened
+  by the daemon as the harness's stdin). The built-in CLIs read a prompt on
+  stdin too (`claude -p` with no prompt argument and `codex exec -`, verified
+  on claude 2.1.333 and codex 0.171.0 against the mock); they still use argv
+  because the prompt limit (124 KiB) is the argv limit until dx-limits
+  raises it.
+- Sessions: `session_id = "event"` stores the harness's `session` id in
+  `agent.json` like the built-ins' and passes it as `{session}`; `none`
+  ignores session lines. A generic adapter's stored session is not checked
+  against files in the home (the built-ins' `sessionPresence`).
+- Not yet: `session = "persistent"` (parsed and validated; a turn is refused
+  with `unsupported` until dx-env's process manager lands), `provider`
+  other than `none` (dx-secrets), `session_id = "file:..."` and
+  `home_template` (refused by config check). A generic adapter's turn is
+  admitted under the claude memory prior.
+
 ## 13. Store: journal durability
 
 The journal (`<data dir>/journal/`, `src/store/journal.zig`) is append-only:

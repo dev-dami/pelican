@@ -23,6 +23,65 @@ test "a2-turn: [agents] with an [agents.creds] table or dotted keys; dump round-
     try t.expect(!c.diff(&cfg, &again).any());
 }
 
+test "dx-harness: [agents.<name>] adapter tables, built-in command alias, validation" {
+    var f = Fx.init();
+    defer f.deinit();
+    const cfg = try f.ok(
+        \\[agents]
+        \\turn_timeout = "90s"
+        \\[agents.creds]
+        \\claude_api_key_file = "/k"
+        \\[agents.claude]
+        \\command = "/opt/claude"
+        \\[agents.aider]
+        \\command = "/opt/aider/bin/aider"
+        \\args = ["--yes-always", "--message-file", "{prompt_file}"]
+        \\resume_args = ["--restore-chat-history", "--message-file", "{prompt_file}"]
+        \\env = ["AIDER_ANALYTICS=false"]
+        \\protocol = "text"
+        \\prompt = "file"
+        \\session_id = "none"
+        \\result = "exit-code"
+        \\max_line = "64KiB"
+        \\[agents.pytest]
+        \\command = "python3"
+        \\args = ["-m", "pytest", "-q", "{prompt}"]
+        \\protocol = "text"
+        \\result = "exit-code"
+        \\
+    );
+    try t.expectEqual(@as(usize, 0), f.d.warnings.len);
+    // [agents.claude] command is the v0.2 path key; no adapter entry.
+    try t.expectEqualStrings("/opt/claude", cfg.agents.claude);
+    try t.expectEqualStrings("/k", cfg.agents.@"creds.claude_api_key_file");
+    try t.expectEqual(@as(usize, 2), cfg.agent_adapters.len);
+    const ai = cfg.agent_adapters[0];
+    try t.expectEqualStrings("aider", ai.name);
+    try t.expectEqualStrings("{prompt_file}", ai.args[2]);
+    try t.expectEqualStrings("text", ai.protocol);
+    try t.expectEqual(@as(u64, 64 * 1024), ai.max_line);
+    try t.expectEqualStrings("pelican-jsonl", (try f.ok("[agents.x]\ncommand = \"/x\"\n")).agent_adapters[0].protocol);
+    // Dump round-trips.
+    var aw: std.Io.Writer.Allocating = .init(f.a());
+    try c.writeToml(&cfg, &aw.writer);
+    const again = try f.ok(aw.written());
+    try t.expect(!c.diff(&cfg, &again).any());
+    // The legacy scalar still works alone.
+    try t.expectEqualStrings("/c", (try f.ok("[agents]\ncodex = \"/c\"\n")).agents.codex);
+    try f.bad("[agents.claude]\ncommand = \"/c\"\nargs = [\"x\"]\n", 3, "takes only 'command'");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nprotocol = \"text\"\n", 0, "result = \"exit-code\"");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nprotocol = \"claude-stream-json\"\n", 3, "built-in claude/codex parser");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nprotocol = \"pelican_jsonl\"\n", 3, "protocol must be");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nargs = [\"{prompt_file}\"]\n", 3, "'{prompt_file}' is not a placeholder");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nargs = [\"{shell}\"]\n", 3, "'{shell}'");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nenv = [\"1A=b\"]\n", 3, "NAME=value");
+    try f.bad("[agents.x]\ncommand = \"bin/x\"\n", 2, "absolute path or a bare program name");
+    try f.bad("[agents.x]\nargs = [\"a\"]\n", 0, "needs command");
+    try f.bad("[agents.Bad]\ncommand = \"/x\"\n", 0, "adapter name");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nsession = \"persistent\"\n", 0, "prompt = \"stdin\"");
+    try f.bad("[agents.x]\ncommand = \"/x\"\nprovider = \"openai\"\n", 3, "dx-secrets");
+}
+
 const GiB: u64 = 1 << 30;
 const MiB: u64 = 1 << 20;
 

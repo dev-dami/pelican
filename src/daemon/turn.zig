@@ -151,8 +151,10 @@ const max_meta_bytes = 64 * 1024;
 
 /// Why a `spawn --agent` request is invalid, or null.
 pub fn checkSpawn(a: std.mem.Allocator, ag: be.AgentSpec, has_argv: bool) ?[]const u8 {
-    if (agents.Kind.parse(ag.kind) == null)
-        return std.fmt.allocPrint(a, "unknown agent '{s}': use claude or codex", .{ag.kind}) catch "unknown agent: use claude or codex";
+    // dx-harness: any adapter name; whether it is configured is
+    // harness.checkAgent (the spawn path asks it first).
+    if (!agents.adapter.validName(ag.kind))
+        return std.fmt.allocPrint(a, "unknown agent '{s}': an agent is claude, codex or an [agents.<name>] adapter", .{ag.kind}) catch "unknown agent";
     if (has_argv) return "an --agent instance runs no program of its own (each `pelican turn` runs the CLI); drop the `-- <command>`";
     if (ag.model) |m| if (m.len == 0 or m.len > 128 or !printable(m)) return "model must be 1..128 printable characters";
     if (ag.tools) |ts| {
@@ -169,11 +171,20 @@ pub fn checkSpawn(a: std.mem.Allocator, ag: be.AgentSpec, has_argv: bool) ?[]con
 /// parsed, hooks normalized, the settings fragment checked against the
 /// denylist). error.InvalidSpec with `why` set otherwise.
 pub fn metaFor(a: std.mem.Allocator, ag: be.AgentSpec, why: *[]const u8) error{ OutOfMemory, InvalidSpec }!Meta {
-    const kind = agents.Kind.parse(ag.kind) orelse {
-        why.* = "unknown agent: use claude or codex";
-        return error.InvalidSpec;
-    };
     var meta: Meta = .{ .kind = ag.kind, .model = ag.model, .tools = ag.tools };
+    // dx-harness: any adapter name (harness.checkAgent checks it exists);
+    // --mcp, --hooks and --settings are in the built-in CLIs' formats.
+    const kind = agents.Kind.parse(ag.kind) orelse {
+        if (!agents.adapter.validName(ag.kind)) {
+            why.* = "unknown agent: an agent is claude, codex or an [agents.<name>] adapter";
+            return error.InvalidSpec;
+        }
+        if (ag.mcp != null or ag.hooks != null or ag.settings != null) {
+            why.* = "--mcp, --hooks and --settings apply to claude and codex only, not to a custom adapter";
+            return error.InvalidSpec;
+        }
+        return meta;
+    };
     if (ag.mcp) |specs| {
         if (specs.len > agents.native.max_mcp) {
             why.* = "at most 32 --mcp servers";
@@ -263,7 +274,7 @@ pub fn readMeta(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Meta {
         n += rc;
     }
     const meta = std.json.parseFromSliceLeaky(Meta, a, buf[0..n], .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
-    if (meta.pelican_agent != 1 or agents.Kind.parse(meta.kind) == null) return null;
+    if (meta.pelican_agent != 1 or !agents.adapter.validName(meta.kind)) return null;
     return meta;
 }
 
@@ -1004,7 +1015,15 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     var meta = m.st.get(name) catch |e| return be.lookupError(H, a, name, e);
     var am = readMeta(m, a, name) orelse
         return failMsg(a, protocol.code.invalid_state, "instance '{s}' is not an agent instance; spawn one with: pelican spawn <name> --agent claude|codex", .{name});
-    const kind = agents.Kind.parse(am.kind).?;
+    // dx-harness: the adapter (built-in claude/codex, or [agents.<name>]).
+    const ad = harness.adapterFor(m, am.kind) orelse
+        return failMsg(a, protocol.code.bad_params, "instance '{s}' runs agent '{s}', which is no longer configured; add [agents.{s}] back to pelican.toml (pelican config reload)", .{ name, am.kind, am.kind });
+    if (ad.session == .persistent)
+        return failMsg(a, protocol.code.unsupported, "agent '{s}': session = \"persistent\" needs the daemon's process manager (feature proc, card dx-env), not in this build; use session = \"per-turn\"", .{ad.name});
+    // Built-in-only steps (credentials, gateway, session files) are keyed
+    // on `builtin`; `kind` names a generic adapter's admission class.
+    const builtin = ad.builtin != null;
+    const kind = ad.builtin orelse .claude;
     // Notices for the turn's client, sent before the CLI's first event.
     var notices: std.ArrayList([]const u8) = .empty;
     if (meta.state == .evicted) {
@@ -1054,13 +1073,16 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
             return be.fromError(H, a, "cgroup", "set instance limits", e);
     } else if (rung == .limits_only) return be.fail(H, protocol.code.unsupported, "turn needs an instance cgroup on the limits_only rung");
 
-    const real_bin = resolveBin(m, a, kind) catch |e| return switch (e) {
+    const real_bin = (if (builtin) resolveBin(m, a, kind) else harness.resolveCommand(m, a, &ad)) catch |e| return if (!builtin)
+        failMsg(a, protocol.code.not_found, "agent '{s}': command '{s}' not found or not usable ({s}): it must be an executable regular file (as root, owned by root), an absolute path or a name on the daemon's PATH", .{ ad.name, ad.command, @errorName(e) })
+    else switch (e) {
         error.WrapperNotResolved => failMsg(a, protocol.code.unsupported, "{s}: found a wrapper script, not the native binary; set [agents] {s} = \"/path/to/native/{s}\"", .{ @tagName(kind), @tagName(kind), @tagName(kind) }),
         else => failMsg(a, protocol.code.not_found, "{s} binary not found ({s}) on the daemon's PATH or at [agents] {s} (as root it must be owned by root); install it or set [agents] {s} = \"/path/to/{s}\" and run pelican config reload (`pelican doctor` shows what the daemon finds)", .{ @tagName(kind), @errorName(e), @tagName(kind), @tagName(kind), @tagName(kind) }),
     };
-    if (!credsConfigured(m, kind)) return be.fail(H, protocol.code.bad_params, noCredsMessage(kind));
+    if (builtin and !credsConfigured(m, kind)) return be.fail(H, protocol.code.bad_params, noCredsMessage(kind));
     var cw: CredsWhy = .{};
-    const creds = readCreds(m, a, kind, &cw) catch |e| {
+    // Generic adapters: provider = "none" (config refuses others for now).
+    const creds: agents.Creds = if (!builtin) .none else readCreds(m, a, kind, &cw) catch |e| {
         // The details (key, path, errno) go to the daemon log only: the
         // caller may be any instance owner, not the operator.
         switch (e) {
@@ -1127,7 +1149,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     // A stored session the CLI has no record of (an earlier turn killed
     // after printing its id, before writing it) cannot be resumed: drop it
     // and start fresh instead of failing every turn from now on.
-    if (am.session) |sid| if (sessionPresence(home_fd, kind, sid) == .missing) {
+    if (am.session) |sid| if (builtin and sessionPresence(home_fd, kind, sid) == .missing) {
         m.say("turn on {s}: stored session {s} has no session file in the agent home; starting a fresh session", .{ name, sid });
         notices.append(a, std.fmt.allocPrint(a, "stored session {s} cannot be resumed ({s} has no record of it: an earlier turn ended before it was written); this turn starts a fresh session", .{ sid, @tagName(kind) }) catch "stored session cannot be resumed; starting a fresh one") catch {};
         am.session = null;
@@ -1136,20 +1158,22 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     const inst_dir = std.fmt.allocPrint(a, "{s}/instances/{s}", .{ m.st.abs_dir, name }) catch return be.fail(H, protocol.code.internal, "out of memory");
     const host_home = std.fmt.allocPrint(a, "{s}/agent", .{inst_dir}) catch return be.fail(H, protocol.code.internal, "out of memory");
 
-    const pkg = packageRoot(a, kind, real_bin);
+    const pkg = harness.bindRoot(a, &ad, real_bin);
     // Full rung: what is bound at /opt/pelican/agents/<kind> (the binary,
     // or codex's package dir) and the binary's path inside.
-    const full_dst = std.fmt.allocPrint(a, "/" ++ full_bin_dir ++ "/{s}", .{@tagName(kind)}) catch return be.fail(H, protocol.code.internal, "out of memory");
+    const full_dst = std.fmt.allocPrint(a, "/" ++ full_bin_dir ++ "/{s}", .{ad.name}) catch return be.fail(H, protocol.code.internal, "out of memory");
     const root_dir = pkg orelse (std.fs.path.dirname(real_bin) orelse "/");
     const full_bin = std.fmt.allocPrint(a, "{s}{s}", .{ full_dst, real_bin[root_dir.len..] }) catch return be.fail(H, protocol.code.internal, "out of memory");
-    const paths: agents.Paths = if (rung == .full) .{ .bin = full_bin, .home = "/" ++ full_home } else .{ .bin = real_bin, .home = host_home };
-    const base_url = switch (kind) {
+    const host_ws = std.fmt.allocPrint(a, "{s}/workspace", .{inst_dir}) catch return be.fail(H, protocol.code.internal, "out of memory");
+    const paths: agents.Paths = if (rung == .full) .{ .bin = full_bin, .home = "/" ++ full_home } else .{ .bin = real_bin, .home = host_home, .workspace = host_ws };
+    const base_url = if (!builtin) "" else switch (kind) {
         .claude => m.cfg.agents.claude_base_url,
         .codex => m.cfg.agents.codex_base_url,
     };
     const sandboxed = rung == .full or rung == .light;
     var nwhy: []const u8 = "";
-    const nat = nativeFor(m, a, kind, am, sandboxed, &nwhy) catch |e| return switch (e) {
+    // d5-mcp MCP servers, hooks and settings are the built-in CLIs' formats.
+    const nat: Native = if (!builtin) .{} else nativeFor(m, a, kind, am, sandboxed, &nwhy) catch |e| return switch (e) {
         error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
         error.InvalidSpec => be.fail(H, protocol.code.bad_params, nwhy),
     };
@@ -1168,7 +1192,20 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .hooks = nat.hooks,
         .settings = nat.settings,
     };
-    const plan = harness.plan(a, spec, paths, cli_creds) catch |e| return switch (e) {
+    // file / stdin prompts: a 0600 file in the agent home, rewritten every
+    // turn (stdin: opened before the launch as the harness's stdin).
+    if (!builtin and ad.prompt != .argv) writeHomeFile(home_fd, .{ .path = agents.adapter.prompt_file_rel, .contents = req.prompt, .secret = true }, ids.uid, ids.gid) catch |e|
+        return if (isDiskFull(e)) diskFullMsg(m, a, name, "agent home: write the prompt file", e) else failMsg(a, protocol.code.internal, "agent home: cannot write the prompt file ({s})", .{@errorName(e)});
+    var stdin: isolation.Stdio = .devnull;
+    var stdin_fd: i32 = -1;
+    defer if (stdin_fd >= 0) fsx.closeFd(stdin_fd);
+    if (!builtin and ad.prompt == .stdin) {
+        const r = linux.openat(home_fd, agents.adapter.prompt_file_rel, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        if (linux.errno(r) != .SUCCESS) return failMsg(a, protocol.code.internal, "agent home: cannot open the prompt file ({s})", .{@tagName(linux.errno(r))});
+        stdin_fd = @intCast(r);
+        stdin = .{ .fd = stdin_fd };
+    }
+    const plan = harness.planFor(a, &ad, spec, paths, cli_creds) catch |e| return switch (e) {
         error.OutOfMemory => be.fail(H, protocol.code.internal, "out of memory"),
         error.CredsMismatch => be.fail(H, protocol.code.bad_params, "the configured credential does not fit this agent"),
         error.InvalidSpec => be.fail(H, protocol.code.bad_params, "invalid turn (prompt, model, tools, session id, MCP servers, hooks or settings)"),
@@ -1177,21 +1214,21 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return if (isDiskFull(e)) diskFullMsg(m, a, name, std.fmt.allocPrint(a, "agent home: write {s}", .{f.path}) catch "agent home", e) else failMsg(a, protocol.code.internal, "agent home: cannot write {s} ({s})", .{ f.path, @errorName(e) });
     // d5-mcp: an MCP config or hooks file from an earlier turn that this
     // plan no longer has (server or hooks removed) must stop applying.
-    for (agents.optionalFiles(kind)) |opt| {
+    if (builtin) for (agents.optionalFiles(kind)) |opt| {
         const planned = for (plan.files) |f| {
             if (std.mem.eql(u8, f.path, opt)) break true;
         } else false;
         if (!planned) unlinkHomeFile(home_fd, opt) catch |e|
             return failMsg(a, protocol.code.internal, "agent home: cannot remove a stale {s} ({s})", .{ opt, @errorName(e) });
-    }
+    };
     // API-key (gateway) mode: an auth.json left from codex_auth_json mode
     // would hold a live credential the gateway no longer stands in for.
-    if (kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
+    if (builtin and kind == .codex and creds != .codex_auth_json) unlinkHomeFile(home_fd, agents.codex.config_dir ++ "/auth.json") catch |e|
         return failMsg(a, protocol.code.internal, "agent home: cannot remove a stale {s}/auth.json ({s})", .{ agents.codex.config_dir, @errorName(e) });
 
     var env: std.ArrayList([]const u8) = .empty;
     // codex's bundled tools (rg) come first on PATH, as its npm wrapper does.
-    const path_env = if (kind == .codex and pkg != null) blk: {
+    const path_env = if (builtin and kind == .codex and pkg != null) blk: {
         const r = pkg.?;
         break :blk
         std.fmt.allocPrint(a, "PATH={s}/codex-path:{s}", .{ if (rung == .full) full_dst else r, modules.default_path["PATH=".len..] }) catch return be.fail(H, protocol.code.internal, "out of memory");
@@ -1211,7 +1248,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         var failed: []const u8 = "";
         const src = root_dir;
         bin_binds = images.store.openBinds(a, &.{.{ .src = src, .dst = full_dst }}, &failed) catch |e|
-            return failMsg(a, protocol.code.permission_denied, "{s} binary {s}: cannot bind it read-only into the instance ({s}); every directory on its path must be root-owned and not group/other-writable", .{ @tagName(kind), src, @errorName(e) });
+            return failMsg(a, protocol.code.permission_denied, "{s} binary {s}: cannot bind it read-only into the instance ({s}); every directory on its path must be root-owned and not group/other-writable", .{ ad.name, src, @errorName(e) });
         const binds = a.alloc(isolation.Bind, 2) catch return be.fail(H, protocol.code.internal, "out of memory");
         binds[0] = .{ .src = src, .src_fd = bin_binds[0].src_fd, .dst = full_dst[1..] };
         binds[1] = .{ .src = host_home, .src_fd = home_fd, .dst = full_home, .writable = true };
@@ -1240,7 +1277,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         _ = setMarker(m, name, turn_running_file, false);
         if (g == null) m.dropPidRecord(name);
     };
-    const child = m.launchWith(a, name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, .devnull, extra) catch |e| {
+    const child = m.launchWith(a, name, meta.image[0..meta.image_len], if (g) |grp| grp.fd else null, ls, stdin, extra) catch |e| {
         if (pg.listen_fd >= 0) fsx.closeFd(pg.listen_fd);
         if (pg.refused) |why| return modules.launchFail(H, a, "turn", why, m.launchDiag());
         return modules.launchFail(H, a, "turn", e, m.launchDiag());
@@ -1299,7 +1336,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
     isolation.release(child);
     meta.last_active_ms = loop_mod.wallMs();
 
-    const t = Turn.create(m, name, kind, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, h.kill_fd) catch {
+    const t = Turn.create(m, name, &ad, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, h.kill_fd) catch {
         if (gw) |x| x.stop();
         if (proxy) |px| px.stop();
         _ = linux.pidfd_send_signal(h.exec.pidfd, .KILL, null, 0);
@@ -1318,7 +1355,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .claude => .claude,
         .codex => .codex,
     }));
-    m.say("turn on {s}: {s} started (session {s})", .{ name, @tagName(kind), am.session orelse "new" });
+    m.say("turn on {s}: {s} started (session {s})", .{ name, ad.name, am.session orelse "new" });
     return .{ .ok = h };
 }
 
@@ -1329,7 +1366,16 @@ pub const Turn = struct {
     /// Holds name, meta copy, session, result message.
     arena: std.heap.ArenaAllocator,
     name: []const u8,
+    /// The admission class (a generic adapter counts as claude).
     kind: agents.Kind,
+    /// The adapter name (`agent` in events; the v0.2 kind for built-ins).
+    agent: []const u8 = "",
+    /// A built-in (claude/codex): session files are checked in the home.
+    builtin: bool = true,
+    /// `result = "exit-code"`: no result event needed; the exit decides.
+    exit_result: bool = false,
+    /// `session_id = "none"`: session events are ignored.
+    no_session: bool = false,
     meta: Meta,
     parser: agents.Parser,
     secret: []const u8,
@@ -1403,14 +1449,17 @@ pub const Turn = struct {
         t.killTree();
     }
 
-    fn create(m: *Modules, name: []const u8, kind: agents.Kind, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, gw: ?*gateway.Gateway, created_ms: i64, pidfd: i32, cg_fd: i32) !*Turn {
+    fn create(m: *Modules, name: []const u8, ad: *const agents.Adapter, am: Meta, secret: []const u8, proxy: ?*egress.Proxy, gw: ?*gateway.Gateway, created_ms: i64, pidfd: i32, cg_fd: i32) !*Turn {
         const t = try m.gpa.create(Turn);
         errdefer m.gpa.destroy(t);
         t.* = .{
             .m = m,
             .arena = .init(m.gpa),
             .name = undefined,
-            .kind = kind,
+            .kind = ad.builtin orelse .claude,
+            .builtin = ad.builtin != null,
+            .exit_result = ad.result == .exit_code,
+            .no_session = ad.session_id != .event,
             .meta = undefined,
             .parser = undefined,
             .secret = undefined,
@@ -1428,13 +1477,14 @@ pub const Turn = struct {
         if (t.pidfd < 0 or (cg_fd >= 0 and t.cg_fd < 0)) return error.OutOfMemory;
         const a = t.arena.allocator();
         t.name = try a.dupe(u8, name);
+        t.agent = try a.dupe(u8, ad.name);
         t.secret = try a.dupe(u8, secret);
         // A deep copy of every field (d5-mcp added nested ones): the end of
         // the turn rewrites agent.json from it.
         const blob = try std.json.Stringify.valueAlloc(m.gpa, am, .{ .emit_null_optional_fields = false });
         defer m.gpa.free(blob);
         t.meta = std.json.parseFromSliceLeaky(Meta, a, blob, .{ .allocate = .alloc_always }) catch return error.OutOfMemory;
-        t.parser = try agents.Parser.init(m.gpa, kind, agents.default_max_line);
+        t.parser = try agents.Parser.init(m.gpa, ad.protocol, ad.max_line);
         errdefer t.parser.deinit();
         try m.turns.map.put(m.gpa, t.name, t);
         // Owned from here on (stopped by destroy); not on the error paths.
@@ -1533,7 +1583,7 @@ pub const Turn = struct {
     fn pushAs(t: *Turn, a: std.mem.Allocator, out: *std.ArrayList(be.Event), what: []const u8, o: protocol.Obj, durable: bool) error{OutOfMemory}!void {
         var obj = o;
         try obj.str(a, "instance", try a.dupe(u8, t.name));
-        try obj.str(a, "agent", @tagName(t.kind));
+        try obj.str(a, "agent", t.agent);
         try out.append(a, .{
             .topic = try std.fmt.allocPrint(a, "{s}.agent.{s}", .{ t.name, what }),
             .source = "pelican",
@@ -1574,6 +1624,7 @@ pub const Turn = struct {
         var o = protocol.Obj.init(a);
         switch (ev) {
             .session => |id| {
+                if (t.no_session) return;
                 if (!validSession(id, t.secret)) {
                     // Never persisted nor resumed: the turn fails.
                     t.bad_session = true;
@@ -1635,6 +1686,12 @@ pub const Turn = struct {
             .notice => |s| {
                 try o.str(a, "message", try t.cut(a, s));
                 try t.push(a, out, "notice", o);
+            },
+            .progress => |s| {
+                // Already JSON (pelican-jsonl progress.data, <= 64 KiB).
+                const v = std.json.parseFromSliceLeaky(std.json.Value, a, try a.dupe(u8, s), .{}) catch return;
+                try o.put(a, "data", v);
+                try t.push(a, out, "progress", o);
             },
             .overlong => |n| {
                 try o.str(a, "message", try std.fmt.allocPrint(a, "an output line over {d} bytes was dropped ({d} bytes)", .{ agents.default_max_line, n }));
@@ -1740,7 +1797,7 @@ pub const Turn = struct {
                 m.say("turn on {s}: done ok=true; its instance was stopped right after the result ({s})", .{ t.name, why.msg });
                 var o = protocol.Obj.init(a);
                 o.str(a, "instance", a.dupe(u8, t.name) catch "") catch {};
-                o.str(a, "agent", @tagName(t.kind)) catch {};
+                o.str(a, "agent", t.agent) catch {};
                 o.boolean(a, "ok", true) catch {};
                 o.str(a, "message", a.dupe(u8, r.message) catch "") catch {};
                 if (s) |sid| o.str(a, "session", a.dupe(u8, sid) catch "") catch {};
@@ -1775,12 +1832,12 @@ pub const Turn = struct {
         const resumable = if (t.session()) |s| t.result != null or blk: {
             const hfd = openHomeRo(m, t.name) orelse break :blk false;
             defer fsx.closeFd(hfd);
-            break :blk sessionPresence(hfd, t.kind, s) != .missing;
+            break :blk !t.builtin or sessionPresence(hfd, t.kind, s) != .missing;
         } else false;
         if (t.session() != null and !resumable) {
-            m.say("turn on {s}: session {s} not saved: the turn ended before {s} wrote it", .{ t.name, t.session().?, @tagName(t.kind) });
+            m.say("turn on {s}: session {s} not saved: the turn ended before {s} wrote it", .{ t.name, t.session().?, t.agent });
             var no = protocol.Obj.init(a);
-            no.str(a, "message", std.fmt.allocPrint(a, "session {s} was not saved: the turn ended before {s} wrote it; the next turn resumes the previous session (or starts fresh)", .{ t.session().?, @tagName(t.kind) }) catch "session not saved") catch {};
+            no.str(a, "message", std.fmt.allocPrint(a, "session {s} was not saved: the turn ended before {s} wrote it; the next turn resumes the previous session (or starts fresh)", .{ t.session().?, t.agent }) catch "session not saved") catch {};
             t.push(a, &out, "notice", no) catch {};
         }
         // The stored session is gone on the CLI's side (it says so): clear
@@ -1796,15 +1853,15 @@ pub const Turn = struct {
                 // Not cleared: a retry would fail the same way. Reported.
                 m.say("turn on {s}: cannot clear the lost session {s}: {s}; not retried", .{ t.name, sid, @errorName(e) });
                 const why = if (isDiskFull(e)) diskFullWhy(m, a, t.name, e) else @errorName(e);
-                return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} has no record of the stored session {s}, and clearing it failed ({s}); the turn was not retried", .{ @tagName(t.kind), sid, why }) catch "stored session lost; clearing it failed");
+                return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} has no record of the stored session {s}, and clearing it failed ({s}); the turn was not retried", .{ t.agent, sid, why }) catch "stored session lost; clearing it failed");
             };
-            m.say("turn on {s}: {s} has no record of session {s}; cleared it, retrying once with a fresh session", .{ t.name, @tagName(t.kind), sid });
+            m.say("turn on {s}: {s} has no record of session {s}; cleared it, retrying once with a fresh session", .{ t.name, t.agent, sid });
             var no = protocol.Obj.init(a);
-            no.str(a, "message", std.fmt.allocPrint(a, "{s} has no record of the stored session {s}; it was cleared and the turn is retried once with a fresh session (through the admission queue)", .{ @tagName(t.kind), sid }) catch "stored session lost; retrying fresh") catch {};
+            no.str(a, "message", std.fmt.allocPrint(a, "{s} has no record of the stored session {s}; it was cleared and the turn is retried once with a fresh session (through the admission queue)", .{ t.agent, sid }) catch "stored session lost; retrying fresh") catch {};
             t.push(a, &out, "notice", no) catch {};
             // No error event and no journaled result: the retry's are the
             // turn's. `result` answers only if the retry cannot be queued.
-            return .{ .events = out.items, .retry = true, .result = .{ .fail = .{ .code = protocol.code.turn_failed, .message = std.fmt.allocPrint(a, "{s} has no record of the stored session {s}; it was cleared but the retry could not be queued; send the turn again", .{ @tagName(t.kind), sid }) catch "stored session lost" } } };
+            return .{ .events = out.items, .retry = true, .result = .{ .fail = .{ .code = protocol.code.turn_failed, .message = std.fmt.allocPrint(a, "{s} has no record of the stored session {s}; it was cleared but the retry could not be queued; send the turn again", .{ t.agent, sid }) catch "stored session lost" } } };
         }
         const new_session = if (t.session()) |s| resumable and (t.meta.session == null or !std.mem.eql(u8, t.meta.session.?, s)) else false;
         const counted = if (gu) |u| u.requests > 0 else false;
@@ -1846,27 +1903,31 @@ pub const Turn = struct {
             return fail(t, a, &out, protocol.code.turn_failed, a.dupe(u8, msg) catch "turn stalled: out of memory headroom");
         }
         if (t.bad_session) {
-            m.say("turn on {s}: invalid session id from {s}; not saved", .{ t.name, @tagName(t.kind) });
-            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} printed an invalid session id (allowed: [A-Za-z0-9._:-], no leading '-', at most {d} bytes); it was not saved", .{ @tagName(t.kind), max_session }) catch "invalid session id");
+            m.say("turn on {s}: invalid session id from {s}; not saved", .{ t.name, t.agent });
+            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} printed an invalid session id (allowed: [A-Za-z0-9._:-], no leading '-', at most {d} bytes); it was not saved", .{ t.agent, max_session }) catch "invalid session id");
         }
         if (end.oom and t.result == null) {
             const lim = if (end.memory_max) |mx| std.fmt.allocPrint(a, "memory_max {d} MiB", .{mx >> 20}) catch "memory_max" else "memory_max unlimited";
             m.say("turn on {s}: killed: out of memory ({s})", .{ t.name, lim });
-            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} was killed: out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max){s}", .{ @tagName(t.kind), lim, tail_msg }) catch "killed: out of memory");
+            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} was killed: out of memory ({s}); give the instance more memory (spawn --memory, instance.memory_max){s}", .{ t.agent, lim, tail_msg }) catch "killed: out of memory");
         }
         if (t.storage_stop and t.result == null) {
             const msg = storageStopMsg(m, a, t.name);
             m.say("turn on {s}: {s}", .{ t.name, msg });
             return fail(t, a, &out, protocol.code.limit_reached, msg);
         }
-        const r = t.result orelse {
+        const exit_r: ?CliResult = if (t.result == null and t.exit_result and end.exited and end.signal == 0) blk: {
+            const er = t.parser.exitResult(end.exit_code);
+            break :blk .{ .ok = er.ok, .message = t.cut(a, er.message) catch "" };
+        } else null;
+        const r = t.result orelse exit_r orelse {
             const how = if (!end.exited) "with an unknown status" else if (end.signal != 0) std.fmt.allocPrint(a, "on signal {d}", .{end.signal}) catch "on a signal" else std.fmt.allocPrint(a, "with code {d}", .{end.exit_code}) catch "";
-            m.say("turn on {s}: {s} exited {s} without a result", .{ t.name, @tagName(t.kind), how });
-            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} exited {s} without a result event{s}", .{ @tagName(t.kind), how, tail_msg }) catch "turn failed");
+            m.say("turn on {s}: {s} exited {s} without a result", .{ t.name, t.agent, how });
+            return fail(t, a, &out, protocol.code.turn_failed, std.fmt.allocPrint(a, "{s} exited {s} without a result event{s}", .{ t.agent, how, tail_msg }) catch "turn failed");
         };
         var o = protocol.Obj.init(a);
         o.str(a, "instance", a.dupe(u8, t.name) catch "") catch {};
-        o.str(a, "agent", @tagName(t.kind)) catch {};
+        o.str(a, "agent", t.agent) catch {};
         o.boolean(a, "ok", r.ok) catch {};
         // Copied into `a`: the turn (and its buffers) is freed on return.
         o.str(a, "message", a.dupe(u8, r.message) catch "") catch {};
@@ -2095,7 +2156,7 @@ test "checkSpawn" {
     const a = ar.allocator();
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, false) == null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "codex", .model = "gpt-5" }, false) == null);
-    try std.testing.expect(checkSpawn(a, .{ .kind = "gemini" }, false) != null);
+    try std.testing.expect(checkSpawn(a, .{ .kind = "Gemini!" }, false) != null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude" }, true) != null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .model = "a\nb" }, false) != null);
     try std.testing.expect(checkSpawn(a, .{ .kind = "claude", .tools = &.{"Bash,Edit"} }, false) != null);

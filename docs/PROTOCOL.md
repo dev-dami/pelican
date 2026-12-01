@@ -347,7 +347,7 @@ non-empty `write` of a stopped instance fail with `limit_reached`; so do
 | `memory_max` | int | bytes; default `instance.memory_default`, must lie within `instance.memory_min`..`memory_max` |
 | `cpu_weight` | int | 1..10000 |
 | `argv` | string[] | optional; when given, the instance is launched and its state becomes `active` |
-| `agent` | string | optional, `claude` or `codex`: a per-turn agent instance (see `turn`); refused together with `argv` |
+| `agent` | string | optional, an adapter name: `claude`, `codex` or an `[agents.<name>]` table of the daemon's config (dx-harness); a per-turn agent instance (see `turn`); refused together with `argv`; an unknown name is `bad_params` naming the configured adapters |
 | `model` | string | with `agent`: the model passed to the CLI (default: the CLI's own) |
 | `tools` | string[] | with `agent`: claude `--allowedTools` (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`; codex ignores it) |
 | `mcp` | string[] | with `agent` (d5-mcp): MCP servers, each `<name>=<spec>`; spec = a command line (stdio, split on whitespace), an `http(s)://` URL (remote streamable HTTP), or a JSON object `{"command","args","env"}` / `{"url","headers"}`. Name `[A-Za-z0-9_-]{1,64}`, at most 32 |
@@ -496,8 +496,18 @@ and `agent`:
 | `tool_result` | `id`, `output`, `is_error` |
 | `usage` | from the CLI: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (claude). Once more at the end of a turn that used the credential gateway, with `source: "gateway"`: this turn's `requests`, `input_tokens`, `output_tokens`, `refused`, the instance's `total_requests`, `total_input_tokens`, `total_output_tokens`, today's `day_tokens` and `max_tokens_per_day` (when set) |
 | `result` | `ok`, `message` (the CLI's end of turn: claude's final text; codex prints none, so its last agent message is used). A turn the credential gateway refused for the daily budget: `ok` false and `message` `pelican: daily token budget for instance X reached (max_tokens_per_day=N); resets at 00:00 UTC (the agent said: ...)` |
+| `progress` | `data` (any JSON, at most 64 KiB serialised): a pelican-jsonl harness's `progress` line (dx-harness; never sent by claude or codex) |
 | `notice` | `message` (retries, codex errors, dropped over-long lines, a stored session dropped or a lost one retried fresh, the instance resumed for this turn, events dropped for a slow client: then also `dropped`) |
 | `error` | `reason`, `message` (the turn failed; sent before the error reply) |
+
+`agent` is the adapter name (identical to the v0.2 kind for claude and
+codex). A custom adapter's harness prints pelican-jsonl v1 (one JSON object
+per line with field `t`: `hello` (`pelican: 1`), `session` (`id`), `text`
+(`text`, `delta?`), `tool_use` (`id`, `name`, `input`), `tool_result` (`id`,
+`output`, `is_error?`), `usage`, `notice` (`message`), `progress` (`data`),
+`result` (`ok`, `message?`); see ADR 0002 §2) or plain text (each line is a
+`text_delta`; with `result = "exit-code"` the turn's `result` is `ok` when
+the process exits 0 and its `message` is the last 64 KiB of stdout).
 
 Strings are cut at 64 KiB and the instance's gateway placeholder token is
 replaced by `[REDACTED]` (the real key never reaches the instance). The CLI's stdout is parsed line by line with a 256 KiB line
