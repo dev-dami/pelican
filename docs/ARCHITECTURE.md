@@ -127,6 +127,50 @@ Host
 
 The governor splits memory using pressure signals (PSI), actual use and instance priority. cgroups v2 already provide adjustable memory limits, pressure-based throttling and hierarchical accounting. Sail puts its own policy on top.
 
+### Turn admission (card a2-admit, ADR 0001)
+
+Agent instances hold no process between turns, so their count is bound by
+turn rate, not memory. The governor admits turns: only K run at once.
+
+```
+K = min( (host.memory - daemon) / m_live , CPUs x T_turn / c_turn )   # or [governor] max_live_turns
+```
+
+- `src/governor/admit.zig` (pure): `limit` (K and which bound binds), the
+  `Learner` (m_live, c_turn per agent kind, T_turn, from successful turns
+  only; each sample clamped to a band around the spike prior, then to /4..x4
+  of the estimate, folded in as an EWMA of log values (1/4), so one outlier
+  moves an estimate by at most 1.41x; an instance that gave some of the last
+  8 samples weighs less; T_turn is wall time minus the turn's CPU stall, so
+  contention cannot inflate K), the `Gate` (cpu.pressure and memory.pressure
+  some avg10 of the pelican cgroup, hysteresis down to 3/4 of each max;
+  unknown or malformed PSI counts as pressure; the memory reservation
+  `used + what live turns may still grow into + m_live <= high watermark`,
+  and `outstanding + m_live <= headroom` (min of `memory.max -
+  memory.current` up the pelican cgroup's ancestors), which binds the first
+  turn too; with no turn live one may start whatever the PSI), and the
+  `Queue` (FIFO per instance, round-robin across instance names, bounded;
+  `heads` lists the candidates in that order).
+- `src/daemon/admission.zig` measures: the pelican cgroup's PSI,
+  `memory.current` and `cpu.max`; each turn's cgroup `cpu.stat usage_usec`,
+  `cpu.pressure` full total and `memory.peak` (above its value at the start;
+  else the sampled max of `memory.current`) at start and end.
+  `turn.zig` reports each turn's start and end.
+- The server owns the queue (connections, prompts): a `turn` is checked,
+  queued with its instance's identity (`created_ms`, owner), and started
+  when the backend reports a slot (`turn_slots`). Dispatch runs in the loop
+  after reads and EOFs (on arrival, when a turn ends, every tick), never
+  inline in a request. Each entry is re-checked first (`turn_check`):
+  destroyed, replaced, re-owned, hibernated or storage-stopped instances and
+  entries past `queue_timeout` (read live) are dropped with an error, never
+  run. When the first head is refused only for its kind's memory, the next
+  heads (up to 16) are tried. Disconnect cancels unless `--detach`; a
+  connection with a queued turn is not idle.
+- In the elastic memory governor an instance with a live turn is `running`:
+  evicted after idle and awaiting ones, never preempted while preemption is
+  off. `src/governor/sim.zig` `TurnWorld` replays 1,500 agents on the spike
+  box (2 CPUs, 1.5 GiB): CPU binds near K = 10, no thrash, bounded waits.
+
 ### Governor limit model
 
 Condensed from the doc comments in `src/governor/root.zig` (top of file,
@@ -512,9 +556,10 @@ turn timeout.
   makes a workspace-only instance (no program) and writes
   `<data>/instances/<n>/agent.json` (`kind`, `model`, `tools`, later
   `session`), daemon-owned, written tmp + fsync + rename.
-- **Turn** (`turn {instance, prompt, timeout_s?}`): refused when hibernated,
-  when not an agent instance, or when a turn already runs there (`busy`, one
-  per instance). The instance cgroup must be empty (leftovers are killed
+- **Turn** (`turn {instance, prompt, timeout_s?, detach?}`): refused when
+  hibernated or not an agent instance; otherwise admitted through the turn
+  queue (see "Turn admission" in §3: one turn per instance, K on the host).
+  `start` still refuses `busy` if a turn runs there. The instance cgroup must be empty (leftovers are killed
   first) and gets the instance's limits. Then: resolve the binary, read the
   key file, `agents.plan`, write the home files, launch through
   `Modules.launchWith` (the same `launch` path a program uses: rung, cgroup,
@@ -628,7 +673,9 @@ the module's exact argv/env/files (first turn + resume) against
 `tests/e2e/t_a2turn_agents.sh` drives `pelican spawn --agent` / `pelican turn`
 against a real daemon (root: full rung, `--rootless`: light): resume across
 turns and across hibernate/resume, a tool's shell command running in the
-instance, busy refusal, timeout killing the tree, key redaction.
+instance, a second concurrent turn queueing behind the first, timeout
+killing the tree, key redaction. `tests/e2e/t_a2admit_queue.sh` covers
+admission (K = 2, fairness, cancel, detach, queue bound and timeout).
 `src/egress/gateway_test.zig` covers token mint/verify, upstream parsing,
 the head rewrite (strict framing, Connection-nominated headers), the
 path canonicalizer and allowlist, response header filtering, chunked

@@ -33,6 +33,24 @@ fn checkInvariants(snap: gov.Snapshot, p: gov.Plan) !void {
 
 const budget6: gov.Budget = .{ .memory = 6 * GiB, .runtime_reserve = 128 * MiB, .max_active = 64 };
 
+test "c4-park: a parked (frozen) instance is exempt from idle_timeout when parking is on" {
+    var arena: Arena = .init(t.allocator);
+    defer arena.deinit();
+    const insts = [_]gov.Instance{
+        .{ .id = "parked", .state = .frozen, .last_active_ms = 0, .memory_current = 64 * MiB },
+        .{ .id = "idle", .state = .idle, .last_active_ms = 0, .memory_current = 64 * MiB },
+    };
+    var snap: gov.Snapshot = .{ .now_ms = 3_600_000, .budget = budget6, .settings = .{ .idle_timeout_ms = 60_000, .park_enabled = true }, .instances = &insts };
+    var g = gov.Governor.init(budget6);
+    const p = try g.plan(arena.allocator(), snap);
+    try expectIds(&.{"idle"}, try ids(arena.allocator(), p.evict));
+    // Parking off: a frozen instance idles out like any other.
+    snap.settings.park_enabled = false;
+    var g2 = gov.Governor.init(budget6);
+    const p2 = try g2.plan(arena.allocator(), snap);
+    try t.expectEqual(@as(usize, 2), p2.evict.len);
+}
+
 test "idle_timeout and hibernate_on_await produce evictions; running never" {
     var arena: Arena = .init(t.allocator);
     defer arena.deinit();

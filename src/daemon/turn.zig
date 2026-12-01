@@ -5,8 +5,10 @@
 //! CLI's home (sessions, settings) in `<data>/instances/<n>/agent/` (owned by
 //! the instance uid; bound at /home/agent on the full rung).
 //!
-//! One turn at a time per instance: a second `turn` is refused with `busy`
-//! (not queued), so the client decides whether to retry.
+//! One turn at a time per instance. Admission (card a2-admit) lives in the
+//! server's queue: a second `turn` on a busy instance waits there (FIFO per
+//! instance); `start` still refuses `busy` as a safety net. `start` and
+//! `Turn.destroy` / `stopFor` report each turn to admission.zig.
 //!
 //! The server owns the process (pidfd, pipes, deadline); this file builds
 //! the launch (src/agents `plan`), and is the `TurnSink` that turns stdout
@@ -25,6 +27,7 @@ const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
 const park_mod = @import("park.zig");
 const egress = @import("../egress/root.zig");
+const admission = @import("admission.zig");
 const Modules = modules.Modules;
 
 /// Instances with a turn running now (names owned by their Turn).
@@ -731,6 +734,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         return be.fail(H, protocol.code.internal, "out of memory; turn killed");
     };
     h.sink = .{ .ptr = t, .vt = &Turn.vtable };
+    admission.started(m, name, kind, t.cg_fd, @intFromPtr(t));
     m.say("turn on {s}: {s} started (session {s})", .{ name, @tagName(kind), am.session orelse "new" });
     return .{ .ok = h };
 }
@@ -766,6 +770,8 @@ pub const Turn = struct {
     session_len: usize = 0,
     /// Latest result only; message in gpa, at most max_event_str bytes.
     result: ?struct { ok: bool, message: []u8 } = null,
+    /// The turn ended with an ok result (admission learns only from these).
+    succeeded: bool = false,
     usage: ?agents.Usage = null,
     tools: u32 = 0,
     tail: [stderr_tail]u8 = undefined,
@@ -854,6 +860,7 @@ pub const Turn = struct {
             _ = t.m.turns.map.remove(t.name);
         };
         if (t.result) |r| t.m.gpa.free(r.message);
+        admission.finished(t.m, t.name, @intFromPtr(t), t.cg_fd, t.succeeded and !t.detached);
         fsx.closeFd(t.pidfd);
         fsx.closeFd(t.cg_fd);
         t.parser.deinit();
@@ -933,7 +940,9 @@ pub const Turn = struct {
                 }
                 @memcpy(t.session_buf[0..id.len], id);
                 t.session_len = id.len;
-                try o.str(a, "session", id);
+                // id points into the parser's line buffer, which the next
+                // line in this chunk may reuse or move: copy it.
+                try o.str(a, "session", try a.dupe(u8, id));
                 try o.boolean(a, "resumed", if (t.meta.session) |s| std.mem.eql(u8, s, id) else false);
                 try t.push(a, out, "session", o);
             },
@@ -1100,6 +1109,7 @@ pub const Turn = struct {
         if (t.usage) |u| if (usageObj(a, u)) |uo| o.put(a, "usage", uo.value()) catch {} else |_| {};
         if (gu) |u| if (gatewayUsageObj(a, u, meta, t.m.cfg.agents.max_tokens_per_day)) |uo| o.put(a, "gateway", uo.value()) catch {} else |_| {};
         m.say("turn on {s}: done ok={} in {d} ms", .{ t.name, r.ok, dur });
+        t.succeeded = r.ok and end.exited and end.exit_code == 0;
         return .{ .events = out.items, .result = .{ .ok = o.value() } };
     }
 };
@@ -1138,6 +1148,7 @@ pub fn stopFor(m: *Modules, name: []const u8) bool {
         t.killTree();
     }
     _ = m.turns.map.remove(name);
+    admission.finished(m, name, @intFromPtr(t), t.cg_fd, false);
     t.detached = true;
     m.say("turn on {s}: stopped with its instance; process tree killed", .{name});
     return true;

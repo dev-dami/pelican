@@ -88,6 +88,7 @@ const std = @import("std");
 
 pub const policy = @import("policy.zig");
 pub const sim = @import("sim.zig");
+pub const admit = @import("admit.zig");
 /// Park ladder policy (c4-park): freeze, reclaim to swap, prefetch on wake.
 pub const park = @import("park.zig");
 pub const Policy = policy.Policy;

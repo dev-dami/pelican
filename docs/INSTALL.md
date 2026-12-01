@@ -272,6 +272,35 @@ pelican spawn helper --agent claude
 pelican turn helper "add a README with build steps"
 ```
 
+#### Turn admission (`[governor]`)
+
+Thousands of agent instances can share one box because only K turns run at
+once; the others wait in a fair queue (`[queued] position N` on stderr) and
+then stream as usual. Defaults suit most hosts:
+
+```toml
+[governor]
+max_live_turns = 0            # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn)
+turn_memory_estimate = "0"    # per-turn memory; "0" = per agent (claude 128MiB, codex 40MiB)
+cpu_pressure_max = 40.0       # cpu.pressure some avg10 (%) of the pelican cgroup that holds the queue; 0 = off
+memory_pressure_max = 30.0    # memory.pressure some avg10 (%) that holds the queue; 0 = off
+max_queued_turns = 10000      # past it `turn` is refused (limit_reached)
+queue_timeout = "10m"         # a turn queued this long fails; "0s" = never
+```
+
+Auto K starts from the density spike's numbers (ADR 0001) and learns each
+finished turn's CPU time, memory peak and length from its cgroup. The CPU
+budget is the smallest of `host.cpu`, the pelican cgroup's `cpu.max` and the
+online CPUs; memory is `host.memory` minus the daemon, and each turn's
+estimate must also fit under the high watermark and in the pelican cgroup's
+real headroom (`memory.max - memory.current`, its parents included), the
+first turn too. Only successful turns teach it, and one odd turn moves the
+estimates by at most 1.41x. All keys apply live
+(`pelican config set governor.max_live_turns=8`). `pelican status` shows
+`turns: live L/K`, the queue, the learned numbers and the PSI gate.
+`pelican turn --detach` returns once the turn is queued or started; follow it
+with `pelican await '<name>.*'`.
+
 ### Changing settings on a running daemon
 
 ```sh
@@ -301,7 +330,7 @@ file the daemon reads and exits 1.
 | `instance.storage_max`, `instance.inodes_max`, `host.storage` | at once for every instance: project quota limits rewritten (a refused one fails the reload, exit code not_applied), RLIMIT_FSIZE of running processes updated, every instance re-judged on its next scan (see Storage quotas) |
 | `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value |
 | `[actions]`, `[hibernation]` | at once |
-| `[governor]` (park ladder) | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
+| `[governor]` park_after, reclaim_after, prefetch, no_park | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
 | `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
 
 ### cgroup delegation

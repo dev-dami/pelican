@@ -135,25 +135,6 @@ pub const Hibernation = struct {
     suspend_enabled: bool = false,
 };
 
-/// [governor]: the park ladder (c4-park, ADR 0001) for instances with a live
-/// program (a dev server, an interactive session). Per-turn agents have no
-/// process between turns and are never parked mid-turn.
-pub const Governor = struct {
-    /// No CPU or IO activity this long -> parked (cgroup.freeze; thaw in
-    /// ms). 0 = parking off. Must be shorter than hibernation.idle_timeout
-    /// (when hibernation is on), which a parked instance is then exempt from.
-    park_after_ms: u64 = 0,
-    /// Idle this long -> its memory is pushed to swap (memory.reclaim) while
-    /// parked. 0 = never. Needs swap: host swap free and instance.swap_max
-    /// above 0, else skipped. Must be 0 or at least park_after.
-    reclaim_after_ms: u64 = 0,
-    /// On wake, read a reclaimed instance's private memory back in
-    /// (process_madvise MADV_WILLNEED) while it is still frozen, then thaw.
-    prefetch: bool = true,
-    /// Instances never parked: exact names, or a prefix ending in '*'.
-    no_park: []const []const u8 = &.{},
-};
-
 /// deny: no network (own net namespace, loopback only).
 /// allow: full and light rungs keep their own net namespace and reach out
 ///   only through the daemon's egress proxy (HTTPS_PROXY), filtered by
@@ -233,6 +214,42 @@ pub const Agents = struct {
     max_tokens_per_day: u64 = 0,
 };
 
+/// `[governor]`: turn admission (card a2-admit, ADR 0001). Only K agent
+/// turns run at once; the rest wait in a fair, bounded queue.
+pub const Governor = struct {
+    /// Turns running at once; 0 = auto: min(pool / m_live, CPUs x T_turn /
+    /// c_turn), learned from finished turns.
+    max_live_turns: u32 = 0,
+    /// Live memory one turn needs (the learner's prior); 0 = per agent
+    /// (claude 128 MiB, codex 40 MiB, from the density spike).
+    turn_memory_estimate: u64 = 0,
+    /// PSI some avg10 (%) of the Pelican cgroup at or above which queued
+    /// turns wait (resume under 3/4 of it); 0 = gate off.
+    cpu_pressure_max: f64 = 40,
+    memory_pressure_max: f64 = 30,
+    /// Turns waiting at once; past it `turn` is refused (limit_reached).
+    max_queued_turns: u32 = 10_000,
+    /// A turn queued this long fails with `timeout` (0 = never).
+    queue_timeout_ms: u64 = 600_000,
+
+    // Park ladder (card c4-park, ADR 0001) for instances with a live
+    // program (a dev server, an interactive session). Per-turn agents have
+    // no process between turns and are never parked mid-turn.
+    /// No CPU or IO activity this long -> parked (cgroup.freeze; thaw in
+    /// ms). 0 = parking off. Must be shorter than hibernation.idle_timeout
+    /// (when hibernation is on), which a parked instance is then exempt from.
+    park_after_ms: u64 = 0,
+    /// Idle this long -> its memory is pushed to swap (memory.reclaim) while
+    /// parked. 0 = never. Needs swap: host swap free and instance.swap_max
+    /// above 0, else skipped. Must be 0 or at least park_after.
+    reclaim_after_ms: u64 = 0,
+    /// On wake, read a reclaimed instance's private memory back in
+    /// (process_madvise MADV_WILLNEED) while it is still frozen, then thaw.
+    prefetch: bool = true,
+    /// Instances never parked: exact names, or a prefix ending in '*'.
+    no_park: []const []const u8 = &.{},
+};
+
 /// One `[actions.<name>]` table (§5).
 pub const Action = struct {
     name: []const u8,
@@ -257,9 +274,9 @@ pub const Config = struct {
     instance: Instance = .{},
     scheduler: Scheduler = .{},
     hibernation: Hibernation = .{},
-    governor: Governor = .{},
     security: Security = .{},
     agents: Agents = .{},
+    governor: Governor = .{},
     actions: []const Action = &.{},
 };
 
@@ -289,7 +306,7 @@ fn kindOf(comptime field: []const u8) Kind {
     @setEvalBranchQuota(10_000);
     if (comptime std.mem.endsWith(u8, field, "_ms")) return .duration_ms;
     if (comptime std.mem.eql(u8, field, "network_bandwidth")) return .rate;
-    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max" }) |n| {
+    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate" }) |n| {
         if (comptime std.mem.eql(u8, field, n)) return .size;
     }
     return .plain;
@@ -718,6 +735,16 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
                 return P.mk(arena, try k(arena, pre, "cpu_weight"), "actions.{s}.cpu_weight must be in 1..10000, got {d}", .{ a.name, w });
         }
     }
+    const g = c.governor;
+    if (g.max_live_turns > 4096) return P.mk(arena, "governor.max_live_turns", "governor.max_live_turns must be 0 (auto) or 1..4096, got {d}", .{g.max_live_turns});
+    if (g.turn_memory_estimate != 0 and (g.turn_memory_estimate < 4 << 20 or g.turn_memory_estimate > h.memory))
+        return P.mk(arena, "governor.turn_memory_estimate", "governor.turn_memory_estimate must be 0 (per agent) or between 4MiB and host.memory ({s}), got {s}", .{ try sz(arena, h.memory), try sz(arena, g.turn_memory_estimate) });
+    inline for (.{ "cpu_pressure_max", "memory_pressure_max" }) |k| {
+        const v = @field(g, k);
+        if (!std.math.isFinite(v) or v < 0 or v > 100) return P.mk(arena, "governor." ++ k, "governor." ++ k ++ " must be a percentage in [0, 100] (0 = off), got {d}", .{v});
+    }
+    if (g.max_queued_turns == 0 or g.max_queued_turns > 1_000_000)
+        return P.mk(arena, "governor.max_queued_turns", "governor.max_queued_turns must be in 1..1000000, got {d}", .{g.max_queued_turns});
     if (c.security.egress_max_connections == 0 or c.security.egress_max_connections > 65536)
         return P.mk(arena, "security.egress_max_connections", "security.egress_max_connections must be in 1..65536, got {d}", .{c.security.egress_max_connections});
     var bad: []const u8 = "";
@@ -960,9 +987,9 @@ pub const Changes = struct {
     instance: bool = false,
     scheduler: bool = false,
     hibernation: bool = false,
-    governor: bool = false,
     security: bool = false,
     agents: bool = false,
+    governor: bool = false,
     actions: bool = false,
 
     pub fn any(c: Changes) bool {
@@ -1088,14 +1115,6 @@ pub const default_template =
     \\lazy_restore = true
     \\suspend_enabled = false    # freeze idle instances in memory before hibernating
     \\
-    \\[governor]
-    \\# Park ladder for instances with a live program (dev server, interactive session).
-    \\park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
-    \\reclaim_after = "0s"       # idle this long -> memory pushed to swap while frozen; "0s" = never
-    \\                           # (needs host swap and instance.swap_max > 0)
-    \\prefetch = true            # on wake, read swapped memory back before thaw (much faster wake)
-    \\no_park = []               # instances never parked: names, or "prefix*"
-    \\
     \\[security]
     \\network = "deny"           # "deny", "allow" (via the egress proxy) or "host" (legacy: NOT isolated)
     \\egress_allow = []          # network = "allow": hosts the proxy may reach; [] = any public host
@@ -1129,6 +1148,21 @@ pub const default_template =
     \\gateway.openai_upstream = ""       # "" = codex_base_url, else https://api.openai.com/v1
     \\gateway.extra_paths = []          # more calls to forward, e.g. "POST /anthropic/v1/messages/batches"; others get 403
     \\max_tokens_per_day = 0             # per instance, counted at the gateway; 0 = no budget
+    \\
+    \\[governor]
+    \\# Agent turn admission: only K turns run at once, the rest queue (fair across instances).
+    \\max_live_turns = 0         # 0 = auto: min(memory / per-turn memory, CPUs x turn time / CPU-s per turn), learned
+    \\turn_memory_estimate = "0"  # per-turn memory; "0" = per agent (claude 128MiB, codex 40MiB)
+    \\cpu_pressure_max = 40.0    # cpu.pressure some avg10 (%) of the pelican cgroup that holds the queue; 0 = off
+    \\memory_pressure_max = 30.0 # memory.pressure some avg10 (%) that holds the queue; 0 = off
+    \\max_queued_turns = 10000   # past it `turn` is refused (limit_reached)
+    \\queue_timeout = "10m"      # a turn queued this long fails (timeout); "0s" = never
+    \\# Park ladder for instances with a live program (dev server, interactive session).
+    \\park_after = "0s"          # idle this long -> frozen (cgroup.freeze); "0s" = off; < hibernation.idle_timeout
+    \\reclaim_after = "0s"       # idle this long -> memory pushed to swap while frozen; "0s" = never
+    \\                           # (needs host swap and instance.swap_max > 0)
+    \\prefetch = true            # on wake, read swapped memory back before thaw (much faster wake)
+    \\no_park = []               # instances never parked: names, or "prefix*"
     \\
     \\# Actions run a command in an instance when an event arrives. Example:
     \\# [actions.review]
