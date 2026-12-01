@@ -13,6 +13,9 @@
 const std = @import("std");
 pub const claude = @import("claude.zig");
 pub const codex = @import("codex.zig");
+/// d5-mcp: MCP servers, hooks and settings fragments in each CLI's format.
+pub const native = @import("native.zig");
+pub const McpServer = native.McpServer;
 
 pub const Kind = enum {
     claude,
@@ -38,6 +41,9 @@ pub const TurnSpec = struct {
     sandboxed: bool = false,
     /// Session id from a previous turn's `.session` event; null starts a new session.
     session: ?[]const u8 = null,
+    /// d5-fork: resume `session` as a fork (a new session id with the old
+    /// one's history): claude `--fork-session`, codex `exec fork`.
+    fork_session: bool = false,
     /// Model name or alias; null keeps the CLI default.
     model: ?[]const u8 = null,
     /// Claude: tools allowed without a prompt (`--allowedTools`); null = `claude.default_tools`.
@@ -57,6 +63,23 @@ pub const TurnSpec = struct {
     /// (it can change permissions). Flags that disable session persistence
     /// (`--ephemeral`, `--no-session-persistence`) break resume: InvalidSpec.
     extra_args: []const []const u8 = &.{},
+    /// d5-mcp: MCP servers (config + instance, merged). Claude: a
+    /// `--mcp-config` file in its config dir and `mcp__<name>` added to the
+    /// allowlist. Codex: `[mcp_servers.<name>]` in config.toml. stdio
+    /// servers run inside the instance; url servers go through its network.
+    /// stdio servers need `sandboxed` (`limits_only_refusal`), else InvalidSpec.
+    mcp: []const McpServer = &.{},
+    /// d5-mcp: the hooks object as JSON (`native.normalizeHooks`). Claude:
+    /// settings.json `"hooks"`. Codex: `hooks.json` plus
+    /// `--dangerously-bypass-hook-trust` (trust only for this file: codex
+    /// loads a workspace's own .codex/ only for a trusted project, and
+    /// pelican's config.toml trusts none). Both CLIs: only when `sandboxed`
+    /// (`limits_only_refusal`), otherwise InvalidSpec.
+    hooks: ?[]const u8 = null,
+    /// d5-mcp: an operator settings fragment (JSON object) merged into the
+    /// generated settings.json / config.toml; `native.checkSettings` must
+    /// accept it (security keys are refused), else InvalidSpec.
+    settings: ?[]const u8 = null,
 };
 
 /// The prompt as passed on argv (see `TurnSpec.prompt`).
@@ -125,7 +148,7 @@ pub fn plan(a: std.mem.Allocator, spec: TurnSpec, paths: Paths, creds: Creds) Er
 pub fn argv(a: std.mem.Allocator, spec: TurnSpec, paths: Paths) Error![]const []const u8 {
     try validate(spec);
     return switch (spec.kind) {
-        .claude => claude.argv(a, spec, paths.bin),
+        .claude => claude.argv(a, spec, paths),
         .codex => codex.argv(a, spec, paths.bin),
     };
 }
@@ -161,6 +184,36 @@ fn validate(spec: TurnSpec) Error!void {
     }
     if (spec.allowed_tools) |ts| for (ts) |s| if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidSpec;
     if (spec.session) |s| if (s.len == 0 or s[0] == '-') return error.InvalidSpec;
+    if (spec.mcp.len > native.max_mcp) return error.InvalidSpec;
+    for (spec.mcp, 0..) |m, i| {
+        if (native.checkMcp(m) != null) return error.InvalidSpec;
+        for (spec.mcp[0..i]) |o| if (std.mem.eql(u8, o.name, m.name)) return error.InvalidSpec;
+    }
+    if (!spec.sandboxed and noContainment(spec) != null) return error.InvalidSpec;
+}
+
+/// limits_only (`sandboxed` false) has no containment: codex launches MCP
+/// servers and hooks outside its own sandbox, and claude runs them as the
+/// host account. So stdio MCP servers and hooks are refused there, for both
+/// CLIs; a remote (url) server runs nothing locally and stays allowed.
+pub const limits_only_refusal = "limits_only has no containment: stdio MCP servers and hooks are refused; use full or light";
+
+/// What `spec` asks for that needs containment ("stdio MCP server '<n>'"
+/// or "hooks"), or null. Checked only when not sandboxed.
+pub fn noContainment(spec: TurnSpec) ?[]const u8 {
+    if (spec.hooks != null) return "hooks";
+    for (spec.mcp) |m| if (m.command.len > 0) return "stdio MCP server";
+    return null;
+}
+
+/// Files under the agent home an adapter writes only for some turns
+/// (d5-mcp). The daemon removes the ones a plan does not include, so a
+/// server or hook dropped from the config stops applying.
+pub fn optionalFiles(kind: Kind) []const []const u8 {
+    return switch (kind) {
+        .claude => &.{claude.mcp_file},
+        .codex => &.{codex.hooks_file},
+    };
 }
 
 // ---- stream parsing -------------------------------------------------------
@@ -382,7 +435,7 @@ pub const json = struct {
 
     /// True when `v` nests more than `budget` containers. Recursion stops at
     /// `budget` frames, so it is bounded however deep `v` is.
-    fn deeper(v: std.json.Value, budget: usize) bool {
+    pub fn deeper(v: std.json.Value, budget: usize) bool {
         switch (v) {
             .array => |items| {
                 if (budget == 0) return true;
@@ -423,4 +476,5 @@ pub fn tomlString(a: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]cons
 test {
     std.testing.refAllDecls(@This());
     _ = @import("tests.zig");
+    _ = @import("native_test.zig");
 }

@@ -19,7 +19,7 @@ pub const Command = struct {
 pub const commands = [_]Command{
     // Instances. Usage lines are checked against the client's parser
     // (client.flagSpec) by a test in client/root.zig.
-    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--agent KIND] [--model M] [--tools LIST] [-- <command> [args...]]", .body =
+    .{ .name = "spawn", .group = .instances, .summary = "create an isolated instance", .usage = "spawn <name> [--image NAME] [--memory SIZE] [--cpu-weight N] [--agent KIND] [--model M] [--tools LIST] [--mcp NAME=SPEC] [--hooks FILE] [--settings FILE] [--instructions FILE] [-- <command> [args...]]", .body =
     \\Creates instance <name> in its own cgroup with a private writable
     \\workspace on top of a read-only image. With `-- <command>`, starts
     \\that command as the instance's program. Without one the instance has
@@ -37,6 +37,18 @@ pub const commands = [_]Command{
     \\                    its shell tool only for a model it knows, e.g.
     \\                    --model gpt-5.1-codex
     \\  --tools LIST      claude tools allowed without a prompt (a,b,c)
+    \\  --mcp NAME=SPEC   an MCP server for this agent (repeatable). SPEC is a
+    \\                    command line (stdio: runs inside the instance), an
+    \\                    http(s) URL (remote: through the network policy), or
+    \\                    JSON {"command","args","env"} / {"url","headers"}
+    \\  --hooks FILE      Claude Code hooks JSON (codex reads the same schema);
+    \\                    the hooks run inside the instance
+    \\  --settings FILE   settings fragment (JSON) merged into the CLI's own
+    \\                    config; only known-safe keys (model, presentation,
+    \\                    checked env) are accepted, others are refused
+    \\  --instructions FILE
+    \\                    written to the workspace as CLAUDE.md (claude) or
+    \\                    AGENTS.md (codex), which the CLI reads every turn
     \\
     \\Example:
     \\  pelican spawn review-agent --memory 1G -- sleep infinity
@@ -132,7 +144,41 @@ pub const commands = [_]Command{
     \\  pelican await --until result helper
     \\
     },
-    .{ .name = "checkpoint", .group = .instances, .summary = "persist an instance's state", .usage = "checkpoint <name>" },
+    .{ .name = "checkpoint", .group = .instances, .summary = "snapshot an instance's writable state", .usage = "checkpoint <name> [<checkpoint>] | checkpoint create <name> [<checkpoint>] | checkpoint list <name> [--json] | checkpoint rm <name> <checkpoint>", .body =
+    \\Copies the instance's writable state (overlay upper, workspace, agent
+    \\home with the CLI session) into a named checkpoint (default c1, c2,
+    \\...), reflinked where the filesystem allows. Only between turns; a
+    \\running program is frozen for the copy. The instance's live usage plus
+    \\its checkpoints must fit instance.storage_max, and everything must fit
+    \\host.storage. `destroy` removes an instance's checkpoints.
+    \\
+    \\  create <name> [<ck>]    the explicit create form (an instance named
+    \\                          list, ls, rm or create needs it)
+    \\  list|ls <name>          the instance's checkpoints
+    \\  rm <name> <checkpoint>  remove one
+    \\  --json                  JSON output
+    \\
+    \\Example:
+    \\  pelican checkpoint helper before-refactor
+    \\  pelican restore helper before-refactor
+    \\
+    },
+    .{ .name = "restore", .group = .instances, .summary = "roll an instance back to a checkpoint", .usage = "restore <name> <checkpoint>", .body =
+    \\Stops the instance (a running turn is killed), replaces its upper,
+    \\workspace and agent home with the checkpoint's, and resumes it if it
+    \\was running. An agent's next turn resumes the checkpointed session.
+    \\
+    },
+    .{ .name = "fork", .group = .instances, .summary = "new instance from a checkpoint or the current state", .usage = "fork <name> <new> [--from CHECKPOINT]", .body =
+    \\Creates instance <new> (yours) with a copy of <name>'s state: its
+    \\current state, or checkpoint CHECKPOINT. The new instance gets its own
+    \\uid, its own gateway token, and its own CLI session: its first turn
+    \\forks the copied session (claude --fork-session, codex exec fork).
+    \\Agent and workspace-only instances can be forked.
+    \\
+    \\  --from CHECKPOINT   fork that checkpoint instead of the current state
+    \\
+    },
     .{ .name = "hibernate", .group = .instances, .summary = "release an instance's compute", .usage = "hibernate <name>", .body =
     \\Checkpoints the instance and frees its memory. In v0.1 this is
     \\eviction: the processes stop and `resume` starts them from the
@@ -145,6 +191,23 @@ pub const commands = [_]Command{
     .{ .name = "status", .group = .instances, .summary = "show daemon or instance status", .usage = "status [<name>] [--json]", .body =
     \\Without <name>: daemon status, budget use and isolation rung.
     \\With <name>: state, image, memory and last activity of one instance.
+    \\
+    },
+    .{ .name = "top", .group = .daemon, .summary = "live view of the host and its instances", .usage = "top [--once] [--json] [--sort KEY] [--filter EXPR] [--interval 1s]", .body =
+    \\Refreshes every second over the daemon socket (raw ANSI, works over
+    \\plain ssh). Header: pool memory and headroom, swap, PSI, live turns /
+    \\K, queue depth and wait p50/p95, storage, gateway req/s and tokens.
+    \\Keys: q quit, s sort (S back), f filter, F clear filter, space refresh.
+    \\KEY: instance owner kind state mem cpu storage tokens last.
+    \\EXPR: state=turn, owner=1000, kind=codex (or just turn, 1000, codex).
+    \\Not a terminal, or --once: one plain snapshot; --json: the raw answer.
+    \\A non-admin sees only their own instances.
+    \\
+    },
+    .{ .name = "metrics", .group = .daemon, .summary = "print Prometheus metrics", .usage = "metrics [--per-instance] [--json]", .body =
+    \\The same text the optional [metrics] listen endpoint serves.
+    \\--per-instance adds instance/owner labelled series ([metrics]
+    \\per_instance turns them on for the endpoint too).
     \\
     },
     // Daemon.

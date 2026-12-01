@@ -70,11 +70,13 @@ test "claude argv: first turn and resume" {
     const paths: agents.Paths = .{ .bin = "/opt/claude", .home = "/home/agent" };
     try expectArgv(&.{
         "/opt/claude",       "-p",   "--output-format", "stream-json", "--verbose",
+        "--setting-sources", "user", "--strict-mcp-config", "--add-dir", ".",
         "--permission-mode", "dontAsk", "--allowedTools", "Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch",
         "--",                "-fix the tests",
     }, try agents.argv(a, .{ .kind = .claude, .prompt = "-fix the tests" }, paths));
     try expectArgv(&.{
         "/opt/claude",       "-p",      "--output-format",  "stream-json", "--verbose", "--include-partial-messages",
+        "--setting-sources", "user",    "--strict-mcp-config", "--add-dir", ".",
         "--permission-mode", "dontAsk", "--allowedTools",   "Bash",        "--resume",  "3f7a0f1f-9d06-4a2c-a1e0-46ee61418cfa",
         "--model",           "sonnet",  "--max-turns",      "8",           "--effort",  "low",
         "--",                "continue",
@@ -265,6 +267,8 @@ test "env: credentials and quiet flags per CLI" {
     try t.expectEqualStrings("http://127.0.0.1:9", envGet(c, "ANTHROPIC_BASE_URL").?);
     try t.expectEqualStrings("1", envGet(c, "DISABLE_AUTOUPDATER").?);
     try t.expectEqualStrings("1", envGet(c, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").?);
+    // d5-mcp r1: the workspace CLAUDE.md loads under --setting-sources user.
+    try t.expectEqualStrings("1", envGet(c, "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD").?);
     try t.expect(envGet(c, "PATH") == null);
     const o = try agents.env(a, .{ .kind = .claude, .prompt = "x" }, p, .{ .oauth_token = "tok" });
     try t.expectEqualStrings("tok", envGet(o, "CLAUDE_CODE_OAUTH_TOKEN").?);
@@ -555,4 +559,22 @@ test "parser: a sink error stops feeding and is returned" {
 test "Kind.parse" {
     try t.expectEqual(agents.Kind.codex, agents.Kind.parse("codex").?);
     try t.expect(agents.Kind.parse("gemini") == null);
+}
+
+test "fork_session (d5-fork): claude --resume <id> --fork-session, codex exec fork <id>" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const paths: agents.Paths = .{ .bin = "/opt/x", .home = "/home/agent" };
+    const cl = try agents.argv(a, .{ .kind = .claude, .prompt = "go", .session = "s-1", .fork_session = true }, paths);
+    var at: ?usize = null;
+    for (cl, 0..) |x, i| if (std.mem.eql(u8, x, "--resume")) {
+        at = i;
+    };
+    try t.expectEqualStrings("s-1", cl[at.? + 1]);
+    try t.expectEqualStrings("--fork-session", cl[at.? + 2]);
+    try expectArgv(&.{ "/opt/x", "exec", "fork", "--json", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check", "t-1", "--", "go" }, try agents.argv(a, .{ .kind = .codex, .prompt = "go", .sandboxed = true, .session = "t-1", .fork_session = true }, paths));
+    // Without a session there is nothing to fork: a fresh first turn.
+    const fresh = try agents.argv(a, .{ .kind = .claude, .prompt = "go", .fork_session = true }, paths);
+    for (fresh) |x| try t.expect(!std.mem.eql(u8, x, "--fork-session"));
 }

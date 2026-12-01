@@ -90,8 +90,9 @@ Per request:
   Other admitted peers get `permission_denied`.
 - Instances are owned by the uid that spawned them. Admins may act on any
   instance; any other peer gets `permission_denied` for an instance it does
-  not own (`exec`, `read`, `write`, `checkpoint`, `hibernate`, `resume`,
-  `destroy`, `status <id>`). `list` shows a non-admin only its own instances.
+  not own (`exec`, `read`, `write`, `checkpoint`, `restore`, `fork`,
+  `hibernate`, `resume`, `destroy`, `status <id>`). A `fork`'s new instance
+  belongs to the peer that asked for it. `list` shows a non-admin only its own instances.
 - `emit`: the server assigns the event `source`; a client-supplied `source`
   is ignored. Events from a socket peer get `source: "uid:<n>"`, the peer's
   uid from `SO_PEERCRED` (`src/daemon/server.zig`). Every event the daemon
@@ -251,6 +252,57 @@ not on the wording of `degraded`.
 %, null = unknown) and `gate` (`open` or why turns wait). The same numbers
 appear as `turns: ...` lines in `details`.
 
+### metrics
+
+Compact numbers for `pelican top` and `pelican metrics` (card c4-top). Any
+admitted peer may call it; rows are filtered like `list` (a non-admin gets
+only instances it owns, `hidden` counts the rest), while `host` and
+`counters` are host-wide, unless `[metrics] host_totals_for_owners = false`
+and the peer is not an admin: then `scoped` is true, `host` keeps only
+uptime, restarts, K and the peer's own live/queued turns and instance
+count, `counters` keeps only the peer's own gateway totals, and `hidden` is
+0. Optional param `rows` (bool, default true): false drops the rows (header
+numbers only). The backend side is collected at most once a second and
+shared by every caller in that window.
+
+```
+> {"v":1,"id":5,"method":"metrics"}
+< {"v":1,"id":5,"result":{"now_ms":1764427000000,
+   "host":{"mem_total":8326909952,"mem_available":3516227584,"swap_total":8589930496,"swap_used":3410550784,
+           "budget":6442450944,"used":1032192,"psi_cpu":45.7,"psi_mem":1.9,"psi_io":25.5,
+           "live_turns":1,"turn_limit":19,"queued_turns":0,"wait_p50_ms":0,"wait_p95_ms":0,
+           "storage_used":0,"storage_limit":64424509440,"instances":2,"uptime_ms":2183,"restarts":0},
+   "counters":{"turns":[[1,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0]],"wait_buckets":[1,0,0,0,0,0,0,0,0,0,0,0],
+               "wait_sum_ms":0,"wait_count":1,"tokens":[5321,0,0],"requests":[2,0,0]},
+   "cols":["name","owner","kind","state","mem","mem_max","cpu_usec","storage","storage_max","tokens_today","tokens_in","tokens_out","requests","last_turn_ms"],
+   "rows":[["ia",0,"claude","turn",1048576,201326592,151000,0,67108864,5321,5000,321,2,1764426999000]],
+   "hidden":0,"per_instance":true,"states":[0,1,0,0,0,0,0,0,1,0],"tokens_today":5321,"scoped":false}}
+```
+
+- `host`: `/proc/meminfo` (bytes), the pool (`budget` = `host.memory`,
+  `used` = the pelican cgroup's `memory.current`), host-wide PSI some avg10
+  (%, `null` = unknown), turns live / K / queued, queue wait p50/p95 (ms,
+  over the last 1024 starts and the turns still waiting), measured instance
+  storage and `host.storage`, uptime and daemon restarts.
+- `counters.turns[kind][result]`: kind order `claude, codex, other`; result
+  order `ok, failed, error, timeout, cancelled`. `wait_buckets`: turns per
+  queue-wait bucket with upper bounds 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120,
+  300, 600 s and +Inf (not cumulative). `tokens` / `requests`: gateway
+  totals per kind, destroyed instances included.
+- `rows`: arrays in `cols` order (about 120 bytes each, so 1500 instances
+  fit one line). `state`: `running turn queued parked reclaimed hibernated
+  evicted frozen-storage idle failed`. `cpu_usec` is the instance cgroup's
+  cumulative `usage_usec` (CPU % comes from two samples). A newer daemon may
+  append columns; clients ignore extra ones.
+- `states`: instances per state in the order above, and `tokens_today`:
+  gateway tokens today, both over every instance the totals cover (all, or
+  the caller's own when `scoped`), so counts need no rows. Absent from an
+  older daemon: count the rows.
+
+The Prometheus text (`pelican metrics`, `[metrics] listen`) is rendered from
+the same snapshot (`src/protocol/metrics.zig`); docs/INSTALL.md lists the
+families.
+
 ### list
 
 ```
@@ -298,9 +350,15 @@ non-empty `write` of a stopped instance fail with `limit_reached`; so do
 | `agent` | string | optional, `claude` or `codex`: a per-turn agent instance (see `turn`); refused together with `argv` |
 | `model` | string | with `agent`: the model passed to the CLI (default: the CLI's own) |
 | `tools` | string[] | with `agent`: claude `--allowedTools` (default `Bash,Edit,Write,Read,NotebookEdit,WebFetch,WebSearch`; codex ignores it) |
+| `mcp` | string[] | with `agent` (d5-mcp): MCP servers, each `<name>=<spec>`; spec = a command line (stdio, split on whitespace), an `http(s)://` URL (remote streamable HTTP), or a JSON object `{"command","args","env"}` / `{"url","headers"}`. Name `[A-Za-z0-9_-]{1,64}`, at most 32 |
+| `hooks` | string | with `agent`: hooks JSON in the Claude Code schema, bare (`{"PostToolUse":[...]}`) or `{"hooks":{...}}`; at most 16 KiB |
+| `settings` | string | with `agent`: a settings fragment, a JSON object merged into claude's `settings.json` / rendered into codex's `config.toml`; security keys are refused (`bad_params`, the message names the key); at most 16 KiB |
 
-`agent`, `model` and `tools` are recorded in the instance's `agent.json`
-(daemon-owned, next to its workspace) before the reply.
+`agent`, `model`, `tools`, `mcp` (parsed), `hooks` (normalized) and
+`settings` are recorded in the instance's `agent.json` (daemon-owned, next
+to its workspace) before the reply; the whole record is capped at 60 KiB.
+`pelican spawn --instructions FILE` is client sugar: after the spawn it sends
+a `write` of the file to `CLAUDE.md` (claude) or `AGENTS.md` (codex).
 
 ```
 > {"v":1,"id":5,"method":"spawn","params":{"name":"web","memory_max":268435456,"argv":["sleep","600"]}}
@@ -628,10 +686,73 @@ after events were shown.
 < {"v":1,"id":12,"result":{"name":"web","state":"evicted"}}
 ```
 
-- `checkpoint` saves the session and leaves the instance running.
+- `checkpoint` saves the session and leaves the instance running; it also
+  takes a named user checkpoint (below).
 - `hibernate` checkpoints, stops the processes, evicts, and sets the state to `evicted`.
 - `resume` restores the checkpoint, relaunches, and sets the state to `active`.
 - `destroy` kills, removes the cgroup, purges the files, and unregisters.
+
+### checkpoint (create, list, rm), restore, fork
+
+User checkpoints (card d5-fork): a named copy of an instance's writable
+state (overlay upper, workspace, agent home with the CLI session files, and
+agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
+
+```
+> {"v":1,"id":20,"method":"checkpoint","params":{"name":"helper","checkpoint":"before"}}
+< {"v":1,"id":20,"result":{"name":"helper","checkpoint":"before","created_ms":1796085996938,"bytes":61440,"entries":14,"reflinked":0,"copied":9,"session":"5d0c...","agent":"claude","state":"checkpointed before (generation 4)"}}
+> {"v":1,"id":21,"method":"checkpoint","params":{"name":"helper","op":"list"}}
+< {"v":1,"id":21,"result":{"name":"helper","checkpoints":[{"name":"helper","checkpoint":"before",...}],"bytes":61440}}
+> {"v":1,"id":22,"method":"checkpoint","params":{"name":"helper","op":"rm","checkpoint":"before"}}
+< {"v":1,"id":22,"result":{"name":"helper","checkpoint":"before","bytes":61440,"state":"removed"}}
+> {"v":1,"id":23,"method":"restore","params":{"name":"helper","checkpoint":"before"}}
+< {"v":1,"id":23,"result":{"name":"helper","checkpoint":"before","state":"active","session":"5d0c..."}}
+> {"v":1,"id":24,"method":"fork","params":{"name":"helper","new":"helper2","checkpoint":"before"}}
+< {"v":1,"id":24,"result":{"name":"helper2","from":"helper","checkpoint":"before","state":"created","bytes":61440,"uid":100007,"session_fork":"claude --resume --fork-session"}}
+```
+
+- `checkpoint` params: `name`, optional `checkpoint` (1..64 of
+  `A-Za-z0-9._-`, not starting with `.` or `-`; default `c<N>`), optional
+  `op`: `create` (default), `list`, `rm` (`rm` needs `checkpoint`). A
+  checkpoint is taken only between turns (`busy` while a turn runs); a
+  running program is frozen (`cgroup.freeze`) for the copy only and thawed
+  right after (`frozen_ms` in the result says how long). Files are
+  reflinked (FICLONE) where the filesystem allows, else copied; credential
+  files of the agent home are left out, only `user.*` and
+  `trusted.overlay.*` xattrs are copied. With no `checkpoint`, past `c999999999`
+  the create is refused (`limit_reached`): give a name.
+  `bytes` counts the allocated blocks of the copied trees. Refused with
+  `limit_reached` when the instance's live usage + its checkpoints + the new
+  one would pass `instance.storage_max`, when all instances + all
+  checkpoints would pass `host.storage` (checked again after the copy with
+  its real size), past min(1,000,000, `instance.inodes_max`) entries, or
+  past 32 checkpoints per instance; `exists` for a name already taken. The create also writes the
+  store checkpoint `checkpoint` always wrote.
+- `restore` params: `name`, `checkpoint`. Stops the instance (a running turn
+  is killed), copies the checkpoint into a stage beside the live trees and
+  swaps upper, workspace and agent home in by rename (a failed copy changes
+  nothing; a crash mid-swap is finished at the next daemon start; the live
+  credential files are kept),
+  puts the checkpoint's session back in agent.json (gateway usage counters
+  stay), and resumes the instance if it was running. `state` is the state
+  after it.
+- `fork` params: `name` (source), `new`, optional `checkpoint` (default: the
+  current state; `busy` while a turn runs). Creates `new` with the source's
+  image, limits and agent config, owned by the caller, and copies the state
+  into it. Root, full rung: `new` gets its own pool uid (`uid`) and copied
+  files owned by the source's uid/gid are handed to it. Its gateway token is
+  its own (minted by its first turn). An agent's first turn resumes the
+  copied session as a fork: `claude --resume <id> --fork-session` or `codex
+  exec fork <id>`, so it gets a new session id with the old history
+  (`session_fork` names the form). Setuid/setgid bits are cleared and no
+  credential file is copied. Instances with a program are refused
+  (`unsupported`) in this build.
+- Events (daemon only, to the instance's owner and admins):
+  `instance.checkpointed` `{instance, checkpoint, bytes}`,
+  `instance.restored` `{instance, checkpoint}`, `instance.forked`
+  `{instance, from, checkpoint?}`.
+- `list` rows carry `checkpoints` and `checkpoint_bytes` when an instance has
+  any; `status` details have a `checkpoints: N (bytes)` line.
 
 ### config.reload
 
