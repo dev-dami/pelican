@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""pelican-dash: a live terminal view of agents running in Pelican.
+
+One `pelican await '*' --count 0` stream (every agent event the caller may
+see) plus `pelican top --json` once a second. Shows per agent: state, tool
+calls, speed, memory and what it is doing now; a per-second activity heatmap;
+the tool mix; host throughput and pool memory; a live feed of tool calls.
+
+  pelican-dash            (q quits)
+Env: PELICAN (binary, default `pelican`) and the usual PELICAN_* dirs.
+Stdlib only, raw ANSI with 24-bit colour.
+"""
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+from collections import defaultdict, deque
+
+PELICAN = os.environ.get("PELICAN", "pelican")
+FPS = 6
+ESC = "\x1b["
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def fg(c): return f"{ESC}38;2;{c[0]};{c[1]};{c[2]}m"
+def bg(c): return f"{ESC}48;2;{c[0]};{c[1]};{c[2]}m"
+
+
+RST = ESC + "0m"
+BOLD = ESC + "1m"
+# palette: near-black panels, one warm accent per harness, inferno-style heat
+INK = (205, 214, 224)
+DIM = (110, 120, 134)
+FAINT = (58, 64, 74)
+BORDER = (52, 60, 72)
+TITLE = (238, 241, 245)
+CLAUDE = (232, 128, 92)
+CODEX = (86, 200, 170)
+OK = (120, 210, 120)
+WARN = (240, 190, 80)
+SLEEP = (130, 150, 220)
+HEAT = [(24, 28, 36), (46, 22, 82), (98, 26, 112), (156, 42, 98), (210, 74, 64), (243, 134, 34), (251, 205, 72), (252, 248, 190)]
+HARNESS = {"claude": CLAUDE, "codex": CODEX}
+
+
+def vlen(s): return len(ANSI_RE.sub("", s))
+
+
+def fit(s, w):
+    """Cut or pad a coloured string to exactly w visible columns."""
+    out, n, i = [], 0, 0
+    while i < len(s) and n < w:
+        m = ANSI_RE.match(s, i)
+        if m:
+            out.append(m.group()); i = m.end(); continue
+        out.append(s[i]); n += 1; i += 1
+    return "".join(out) + RST + " " * (w - n)
+
+
+def heat(v):
+    if v <= 0: return HEAT[0]
+    v = min(1.0, v)
+    x = v * (len(HEAT) - 2) + 1
+    i = min(int(x), len(HEAT) - 2)
+    t = x - i
+    a, b = HEAT[i], HEAT[i + 1]
+    return tuple(int(a[k] + (b[k] - a[k]) * t) for k in range(3))
+
+
+def human(n):
+    for u in ("B", "K", "M", "G"):
+        if n < 1024 or u == "G":
+            return f"{n:.0f}{u}" if u in "BK" else f"{n:.1f}{u}" if n < 10 else f"{n:.0f}{u}"
+        n /= 1024
+
+
+EIGHTHS = " ▏▎▍▌▋▊▉█"
+
+
+def hbar(frac, w, color):
+    frac = max(0.0, min(1.0, frac))
+    full = frac * w
+    n = int(full)
+    s = "█" * n
+    if n < w:
+        s += EIGHTHS[int((full - n) * 8)]
+        s += " " * (w - n - 1)
+    return fg(color) + s + RST
+
+
+BLOCKS = " ▁▂▃▄▅▆▇█"
+
+
+def spark(vals, w, h, color):
+    """Bar chart of vals (newest last), w columns by h rows of eighth blocks."""
+    vals = ([0] * w + list(vals))[-w:]
+    top = max(max(vals), 1e-9)
+    lv = [round(v / top * h * 8) for v in vals]
+    rows = []
+    for r in range(h):
+        base = (h - 1 - r) * 8
+        line = "".join(BLOCKS[max(0, min(8, v - base))] for v in lv)
+        rows.append(fg(color) + line + RST)
+    return rows, top
+
+
+class Agent:
+    def __init__(self, name, harness):
+        self.name, self.harness = name, harness
+        self.tools = 0
+        self.tok_est = 0.0
+        self.tok_real = None
+        self.started = None
+        self.ended = None
+        self.ok = None
+        self.now = ""
+        self.now_kind = "idle"
+        self.buckets = defaultdict(float)   # second -> activity
+        self.tool_secs = defaultdict(int)   # second -> tool calls
+        self.recent = deque()               # (t, tokens)
+        self.saw_delta = False
+
+    def speed(self, t):
+        while self.recent and self.recent[0][0] < t - 4:
+            self.recent.popleft()
+        return sum(x for _, x in self.recent) / 4.0
+
+
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.t0 = time.time()
+        self.agents = {}
+        self.order = []
+        self.tool_mix = defaultdict(lambda: [0, 0])  # name -> [claude, codex]
+        self.feed = deque(maxlen=64)
+        self.top = None
+        self.tps = deque(maxlen=400)   # host tokens/s, one sample per second
+        self.mem = deque(maxlen=400)   # pool used bytes, one sample per second
+        self.sec_tokens = defaultdict(float)
+        self.err = ""
+        self.first = None  # heatmap bucket of the first agent event
+
+    def agent(self, name, harness):
+        a = self.agents.get(name)
+        if not a:
+            a = self.agents[name] = Agent(name, harness)
+            self.order.append(name)
+        return a
+
+    def on_event(self, ev):
+        topic = ev.get("topic", "")
+        pl = ev.get("payload") or {}
+        parts = topic.split(".")
+        if len(parts) < 3:
+            return
+        inst, kind = parts[0], parts[-1]
+        t = time.time()
+        sec = int(t - self.t0)
+        hb = int((t - self.t0) * 2)  # heatmap bucket: half a second
+        if self.first is None and parts[1] == "agent":
+            self.first = hb
+        with self.lock:
+            if parts[1] == "turn" and kind == "started":
+                a = self.agents.get(inst)
+                if a:
+                    a.started, a.ended, a.ok = t, None, None
+                    a.now, a.now_kind = "starting", "think"
+                return
+            if parts[1] != "agent":
+                return
+            a = self.agent(inst, pl.get("agent", "claude"))
+            if a.started is None or a.ended is not None and kind == "session":
+                a.started, a.ended, a.ok = t, None, None
+            toks = 0.0
+            if kind == "text_delta":
+                a.saw_delta = True
+                txt = pl.get("text", "")
+                toks = len(txt) / 4
+                a.now = (a.now + txt)[-60:] if a.now_kind == "think" else txt
+                a.now_kind = "think"
+            elif kind == "text":
+                if not a.saw_delta:
+                    txt = pl.get("text", "")
+                    toks = len(txt) / 4
+                    a.now, a.now_kind = txt[-60:], "think"
+            elif kind == "tool_use":
+                name, label = self.tool_name(pl)
+                a.tools += 1
+                a.tool_secs[hb] += 1
+                toks = len(json.dumps(pl.get("input", {}))) / 4
+                a.now, a.now_kind = label, "tool"
+                self.tool_mix[name][0 if a.harness == "claude" else 1] += 1
+                self.feed.append((t - self.t0, inst, a.harness, name, label))
+                a.buckets[hb] += 6
+            elif kind == "tool_result":
+                if pl.get("is_error"):
+                    self.feed.append((t - self.t0, inst, a.harness, "!", "tool error"))
+            elif kind == "usage" and pl.get("source") != "gateway":
+                a.tok_real = (a.tok_real or 0) + int(pl.get("output_tokens") or 0)
+            elif kind == "result":
+                a.ended, a.ok = t, bool(pl.get("ok"))
+                a.now, a.now_kind = f"{(a.ended - (a.started or a.ended)):.1f}s", "done"
+            if toks:
+                a.tok_est += toks
+                a.recent.append((t, toks))
+                a.buckets[hb] += toks
+                self.sec_tokens[sec] += toks
+
+    @staticmethod
+    def tool_name(pl):
+        name = pl.get("name", "?")
+        inp = pl.get("input") or {}
+        if name in ("command_execution", "exec_command", "shell", "local_shell_call"):
+            cmd = inp.get("command", "")
+            m = re.match(r"^/bin/(?:ba)?sh -lc '(.*)'$", cmd, re.S)
+            if m:
+                cmd = m.group(1)
+            word = (cmd.strip().split() or ["sh"])[0].split("/")[-1]
+            return f"exec:{word}"[:12], cmd.replace("\n", " ")
+        if name == "Bash":
+            return "Bash", inp.get("command", "").replace("\n", " ")
+        for k in ("file_path", "pattern", "path", "url", "query"):
+            if k in inp:
+                return name, f"{inp[k]}"
+        return name, json.dumps(inp)[:60]
+
+
+S = State()
+
+
+def follow_events():
+    while True:
+        try:
+            p = subprocess.Popen([PELICAN, "await", "*", "--count", "0", "--json"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for line in p.stdout:
+                try:
+                    S.on_event(json.loads(line))
+                except ValueError:
+                    pass
+            err = p.stderr.read().strip()
+            S.err = err.splitlines()[-1] if err else ""
+        except OSError as e:
+            S.err = str(e)
+        time.sleep(1)
+
+
+def poll_top():
+    last = -1
+    while True:
+        try:
+            out = subprocess.run([PELICAN, "top", "--json"], capture_output=True, text=True, timeout=5).stdout
+            j = json.loads(out)
+            with S.lock:
+                S.top = j
+                sec = int(time.time() - S.t0)
+                for s in range(last + 1, sec + 1):
+                    S.tps.append(S.sec_tokens.get(s - 1, 0.0))
+                    S.mem.append(j["host"]["used"])
+                last = max(last, sec)
+                cols = j.get("cols", [])
+                for row in j.get("rows", []):
+                    r = dict(zip(cols, row))
+                    if r.get("kind") in ("claude", "codex"):
+                        S.agent(r["name"], r["kind"])
+                live = {dict(zip(cols, row))["name"] for row in j.get("rows", [])}
+                for n in list(S.order):
+                    if n not in live:
+                        S.order.remove(n)
+                        S.agents.pop(n, None)
+        except Exception as e:
+            S.err = f"top: {e}"
+        time.sleep(1)
+
+
+def box(title, w, lines, right=""):
+    b = fg(BORDER)
+    head = f"{b}╭─ {RST}{BOLD}{fg(TITLE)}{title}{RST}{b} "
+    tail = f" {RST}{fg(DIM)}{right}{RST}{b} ─╮{RST}" if right else f"{b}─╮{RST}"
+    fill = w - vlen(head) - vlen(tail)
+    out = [head + b + "─" * max(0, fill) + RST + tail]
+    for ln in lines:
+        out.append(f"{b}│{RST} " + fit(ln, w - 4) + f" {b}│{RST}")
+    out.append(f"{b}╰" + "─" * (w - 2) + f"╯{RST}")
+    return out
+
+
+def side_by_side(a, b, gap=0):
+    h = max(len(a), len(b))
+    wa = vlen(a[0]) if a else 0
+    wb = vlen(b[0]) if b else 0
+    a = a + [" " * wa] * (h - len(a))
+    b = b + [" " * wb] * (h - len(b))
+    return [x + " " * gap + y for x, y in zip(a, b)]
+
+
+def state_of(name):
+    if not S.top:
+        return "?", 0, 0
+    cols = S.top.get("cols", [])
+    for row in S.top.get("rows", []):
+        r = dict(zip(cols, row))
+        if r["name"] == name:
+            return r.get("state", "?"), r.get("mem", 0), r.get("mem_max", 1) or 1
+    return "gone", 0, 1
+
+
+def render(W, H):
+    t = time.time()
+    el = t - S.t0
+    out = []
+    with S.lock:
+        names = list(S.order)
+        agents = [S.agents[n] for n in names]
+        host = (S.top or {}).get("host", {})
+        live = host.get("live_turns", 0)
+        # ---- header line: the fan-out, then the outcome
+        nclaude = sum(a.harness == "claude" for a in agents)
+        ncodex = len(agents) - nclaude
+        running = [a for a in agents if a.started is not None and a.ended is None]
+        ended = [a for a in agents if a.ended is not None]
+        clock = f"{int(el // 60):02d}:{int(el % 60):02d}"
+        pool = f"pool {human(host.get('used', 0))}/{human(host.get('budget', 0))}"
+        if agents and not running and ended:
+            held = sum(state_of(a.name)[1] for a in agents)
+            span = max(a.ended for a in ended) - min(a.started for a in ended if a.started)
+            nok = sum(1 for a in ended if a.ok)
+            calls = sum(a.tools for a in agents)
+            out.append(f" {BOLD}{fg(TITLE)}PELICAN{RST}  {BOLD}{fg(OK)}{nok}/{len(agents)} done · {calls} tool calls · {span:.1f}s · "
+                       f"{human(held)} RAM held{RST}{fg(DIM)}   {pool} · {clock}{RST}")
+        else:
+            out.append(f" {BOLD}{fg(TITLE)}PELICAN{RST}  {BOLD}{fg(TITLE)}1 task ▸ {len(agents)} sandboxes ▸ {RST}"
+                       f"{BOLD}{fg(CLAUDE)}{nclaude} claude{RST}{fg(DIM)} · {RST}{BOLD}{fg(CODEX)}{ncodex} codex{RST}"
+                       f"{fg(DIM)}   {live} live turns · {pool} · {clock}{RST}")
+        out.append("")
+        # ---- agents table
+        iw = W - 4
+        rows = [f"{fg(DIM)}{'AGENT':<12} {'CLI':<7}{'STATE':<11}{'TOOLS':>5} {'TOK/S':>6} {'TOKENS':>6}  {'MEM':<9} NOW{RST}"]
+        for a in agents:
+            st, mem, mmax = state_of(a.name)
+            busy = a.ended is None and a.started is not None
+            if st == "hibernated":
+                dot, label = fg(SLEEP) + "◌", fg(SLEEP) + "hibernated" 
+            elif busy:
+                dot, label = fg(WARN) + "●", fg(WARN) + "turn"
+            elif a.ok is False:
+                dot, label = fg((230, 90, 90)) + "●", fg((230, 90, 90)) + "failed"
+            elif a.ok:
+                dot, label = fg(OK) + "●", fg(OK) + "done"
+            else:
+                dot, label = fg(DIM) + "○", fg(DIM) + st
+            sp = a.speed(t)
+            tok = a.tok_real if (a.tok_real and not busy) else int(a.tok_est)
+            memtxt = f"{human(mem):>5} " + hbar(mem / mmax, 3, HARNESS[a.harness]) if mem else f"{fg(FAINT)}{'0B':>5} {'·' * 3}{RST}"
+            if a.now_kind == "tool":
+                now = f"{fg(TITLE)}▸ {a.now}{RST}"
+            elif a.now_kind == "think":
+                tail = a.now.strip()[-44:]
+                tail = tail.split(" ", 1)[-1] if len(a.now.strip()) > 44 and " " in tail else tail
+                now = f"{fg(DIM)}✎ {tail}{RST}"
+            elif a.now_kind == "done":
+                now = f"{fg(OK)}✓ done in {a.now}{RST}" if a.ok else f"{fg((230, 90, 90))}✗ failed after {a.now}{RST}"
+            else:
+                now = ""
+            if st == "hibernated":
+                now = f"{fg(SLEEP)}0 RAM · session on disk{RST}"
+            spd = f"{sp:6.0f}" if busy else f"{fg(FAINT)}{'—':>6}{RST}"
+            label = fit(label, 11)
+            rows.append(f"{dot}{RST} {fg(HARNESS[a.harness])}{a.name:<10}{RST} {fg(INK)}{a.harness:<7}{label}{RST}"
+                        f"{fg(INK)}{a.tools:>5}{RST} {fg(INK)}{spd}{RST} {fg(INK)}{tok:>6}{RST}  {memtxt}{RST}  {now}")
+        if not agents:
+            rows.append(f"{fg(DIM)}waiting for agents …{RST}")
+        out += box("agents", W, rows, "sandboxed: userns · cgroup · netns · landlock · seccomp")
+        # ---- heatmap (the hero): 1.5 rows per agent, a half-row gap between agents
+        lw = 12
+        cw = max(10, iw - lw - 1)
+        now_s = int(el * 2)
+        origin = S.first if S.first is not None else now_s
+        start = max(origin, now_s - cw + 1)
+        peak = 1.0
+        for a in agents:
+            for s_ in range(start, now_s + 1):
+                peak = max(peak, a.buckets.get(s_, 0))
+        hm = []
+        for a in agents:
+            top, bot = [], []
+            for s_ in range(start, start + cw):
+                if s_ > now_s:
+                    top.append(RST + " "); bot.append(RST + " "); continue
+                v = a.buckets.get(s_, 0)
+                c = heat(0.18 + 0.82 * (v / peak) ** 0.6) if v else HEAT[0]
+                top.append(bg(c) + fg((255, 255, 255)) + ("•" if a.tool_secs.get(s_) else " "))
+                bot.append(RST + fg(c) + "▀")
+            hm.append(f"{BOLD}{fg(HARNESS[a.harness])}{a.name:<{lw}}{RST}" + "".join(top) + RST)
+            hm.append(" " * lw + "".join(bot) + RST)
+        axis = [" "] * cw
+        for s_ in range(start, start + cw):
+            if (s_ - origin) % 20 == 0:
+                lab = f"{(s_ - origin) // 2}s"
+                k0 = s_ - start
+                for k, ch in enumerate(lab):
+                    if k0 + k < cw:
+                        axis[k0 + k] = ch
+        hm.append(" " * lw + fg(DIM) + "".join(axis) + RST)
+        legend = "".join(bg(heat(x / 7 if x else 0)) + " " for x in range(8)) + RST
+        hm.append(" " * lw + f"{fg(DIM)}idle {RST}{legend}{fg(DIM)} busy    {RST}{fg((255, 255, 255))}•{RST}{fg(DIM)} tool call    1 column = ½ s{RST}")
+        out += box("activity heatmap", W, hm, "who is busy, second by second")
+        # ---- tool mix + throughput
+        lw2 = W // 2
+        rw2 = W - lw2
+        mix = sorted(S.tool_mix.items(), key=lambda kv: -sum(kv[1]))[:6]
+        mx = max([sum(v) for _, v in mix] or [1])
+        bw = min(20, lw2 - 4 - 12 - 5)
+        ml = []
+        for name, (cl, cx) in mix:
+            n1 = round(cl / mx * bw)
+            n2 = round(cx / mx * bw)
+            bar = f"{fg(CLAUDE)}{'▄' * n1}{RST}{fg(CODEX)}{'▄' * n2}{RST}" + " " * (bw - n1 - n2)
+            ml.append(f"{fg(INK)}{name:<12}{RST}{bar} {fg(INK)}{cl + cx:>3}{RST}")
+        while len(ml) < 6:
+            ml.append("")
+        ml.append(f"{fg(CLAUDE)}▄ claude{RST}  {fg(CODEX)}▄ codex{RST}")
+        left = box("tool mix", lw2, ml, f"{sum(sum(v) for v in S.tool_mix.values())} calls")
+        gw = rw2 - 4 - 8
+        TPS = (235, 238, 242)
+        tp, tpk = spark(list(S.tps), gw, 2, TPS)
+        mp, mpk = spark(list(S.mem), gw, 2, SLEEP)
+        cur_tps = S.tps[-1] if S.tps else 0
+        rl = [f"{fg(DIM)}tok/s  {RST}" + tp[0],
+              f"{fg(INK)}{cur_tps:>5.0f}  {RST}" + tp[1],
+              f"{fg(DIM)}peak {tpk:.0f}{RST}",
+              f"{fg(DIM)}pool   {RST}" + mp[0],
+              f"{fg(INK)}{human(host.get('used', 0)):>5}  {RST}" + mp[1],
+              f"{fg(DIM)}queue {host.get('queued_turns', 0)} · wait p95 {host.get('wait_p95_ms', 0)}ms · slots {host.get('turn_limit', 0)}{RST}"]
+        right = box("throughput · memory", rw2, rl, f"last {gw} s")
+        out += side_by_side(left, right)
+        # ---- feed: newest bold, older than 3 s dimmed
+        room = min(8, H - len(out) - 2)
+        if room >= 3:
+            fl = []
+            items = list(S.feed)[-room:]
+            for n, (ts, inst, hn, name, label) in enumerate(items):
+                age = el - ts
+                newest = n == len(items) - 1
+                col = (230, 90, 90) if name == "!" else HARNESS[hn]
+                if age > 3 and not newest:
+                    col = tuple(int(c * 0.55 + 13 * 0.45) for c in col)
+                lc = TITLE if age <= 3 or newest else DIM
+                b = BOLD if newest else ""
+                fl.append(f"{fg(FAINT)}{int(ts // 60):02d}:{ts % 60:04.1f}{RST} {b}{fg(col)}{inst:<11}{RST}{fg(DIM)}▸{RST} "
+                          f"{b}{fg(lc)}{name:<11}{RST} {fg(lc if newest else DIM)}{label}{RST}")
+            while len(fl) < room:
+                fl.insert(0, "")
+            out += box("live tool calls", W, fl[-room:], S.err[:50] if S.err else "")
+    return out[:H]
+
+
+def main():
+    fd = sys.stdin.fileno()
+    tty_ok = os.isatty(fd)
+    old = termios.tcgetattr(fd) if tty_ok else None
+    threading.Thread(target=follow_events, daemon=True).start()
+    threading.Thread(target=poll_top, daemon=True).start()
+
+    def restore(*_):
+        if old:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write(f"{ESC}?25h{ESC}?1049l")
+        sys.stdout.flush()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, restore)
+    signal.signal(signal.SIGINT, restore)
+    if tty_ok:
+        tty.setcbreak(fd)
+    sys.stdout.write(f"{ESC}?1049h{ESC}?25l")
+    try:
+        while True:
+            W, H = shutil.get_terminal_size((100, 40))
+            frame = render(W, H)
+            buf = [f"{ESC}H"]
+            buf.append("\r\n".join(fit(ln, W) for ln in frame))
+            buf.append(f"{ESC}J")
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+            if tty_ok and select.select([fd], [], [], 1 / FPS)[0]:
+                if os.read(fd, 16).lower().startswith(b"q"):
+                    restore()
+            elif not tty_ok:
+                time.sleep(1 / FPS)
+    finally:
+        restore()
+
+
+if __name__ == "__main__":
+    main()
