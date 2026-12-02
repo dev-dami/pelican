@@ -966,6 +966,8 @@ fn wallMs() i64 {
 /// during a turn, `queued` while one waits; hibernated stays as it is.
 pub fn shownState(row: std.json.Value) []const u8 {
     const st = protocol.getStr(row, "state") orelse "?";
+    // p6-store: its trees are on the storage backend (or going there).
+    if (protocol.getStr(row, "offload")) |o| if (o.len > 0) return o;
     // A program killed by the kernel OOM killer is not merely idle.
     if (std.mem.eql(u8, st, "idle") and std.mem.eql(u8, protocol.getStr(row, "last_exit") orelse "", "oom")) return "oom-killed";
     const turn = protocol.getStr(row, "turn") orelse return st;
@@ -1088,6 +1090,13 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         if (np > 0 or ns > 1 or protocol.getBool(row, "anchor") != null)
             try w.print("env:     {d} process(es){s}, {d} session(s) (pelican proc ls / session ls {s})\n", .{ np, if (protocol.getBool(row, "anchor") orelse false) " + namespace anchor" else "", ns, protocol.getStr(row, "name") orelse "?" });
     }
+    if (protocol.getStr(row, "offload")) |off| if (off.len > 0) {
+        var b8: [32]u8 = undefined;
+        if (std.mem.eql(u8, off, "transferring"))
+            try w.writeAll("offload: transferring to the storage backend (exec, turns and resume wait for it)\n")
+        else
+            try w.print("offload: offloaded to the {s} backend ({s} archive); `pelican resume {s}` brings it back\n", .{ protocol.getStr(row, "offload_backend") orelse "storage", fmtBytes(&b8, protocol.getU64(row, "offload_bytes") orelse 0), protocol.getStr(row, "name") orelse "?" });
+    };
     if (protocol.getU64(row, "checkpoints")) |n| {
         var b7: [32]u8 = undefined;
         try w.print("checkpoints: {d} ({s}; pelican checkpoint list {s})\n", .{ n, fmtBytes(&b7, protocol.getU64(row, "checkpoint_bytes") orelse 0), protocol.getStr(row, "name") orelse "?" });
@@ -1142,6 +1151,17 @@ test "b3-proc: an OOM-killed idle program instance shows oom-killed" {
     try testing.expectEqualStrings("oom-killed", shownState(row));
     const hib = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"state\":\"hibernated\",\"last_exit\":\"oom\"}", .{});
     try testing.expectEqualStrings("hibernated", shownState(hib));
+}
+
+test "p6-store r1: list/status show an offloaded instance as offloaded" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"name\":\"w\",\"state\":\"evicted\",\"offload\":\"offloaded\",\"offload_bytes\":4096,\"offload_backend\":\"s3\"}", .{});
+    try testing.expectEqualStrings("offloaded", shownState(row));
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try writeTable(&aw.writer, &.{row}, 0);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "offloaded") != null);
 }
 
 test "agreeState: --json rows say idle like the text, the daemon's state kept apart" {

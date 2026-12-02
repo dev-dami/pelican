@@ -250,6 +250,8 @@ pub const Modules = struct {
     plug: ?store.backend.Backend = null,
     /// p6-store: the next offload pass (offload.tick).
     plug_next_ms: i64 = 0,
+    /// p6-store: the offload transfer running on a worker thread (offload.Job).
+    xfer: ?*offload_mod.Job = null,
     /// Storage write watch: where the next pass starts (storage.watchPass).
     watch_cursor: usize = 0,
     dispatcher: ?actions.Dispatcher = null,
@@ -671,6 +673,7 @@ pub const Modules = struct {
         self.held_events.deinit(self.gpa);
         self.out_arena.deinit();
         self.degraded.deinit(self.gpa);
+        offload_mod.shutdown(self);
         if (self.plug) |*b| b.deinit();
         fsx.closeFd(self.data_fd);
         fsx.closeFd(self.run_fd);
@@ -1799,6 +1802,8 @@ pub const Modules = struct {
     /// The refusal for a request on a broken instance (markBroken); null =
     /// not broken.
     fn brokenRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8) ?protocol.ErrorBody {
+        // p6-store: an offload transfer holds the instance's trees.
+        if (offload_mod.transferring(self, name)) return .{ .code = protocol.code.busy, .message = offload_mod.busyMessage(a, name) };
         if (!self.broken.contains(name)) return null;
         return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance {s} is broken: its spawn was interrupted (daemon killed) and could not be rolled back at startup (see the daemon log); only `pelican destroy {s}` is accepted", .{ name, name }) catch "instance is broken (interrupted spawn not rolled back); only destroy is accepted" };
     }
@@ -1854,7 +1859,7 @@ pub const Modules = struct {
         self.agent_orphans.clearAndFree(self.gpa);
     }
 
-    fn isAdmin(uid: u32) bool {
+    pub fn isAdmin(uid: u32) bool {
         return uid == 0 or uid == linux.geteuid();
     }
 
@@ -2109,6 +2114,9 @@ pub const Modules = struct {
             .storage_action = if (si) |i| (if (i.evicted) "evicted" else if (i.frozen) "frozen" else if (storage.stops(i)) "refused" else "") else "",
             .cpu_usec = cpu_usec,
             .park = park_mod.stateWord(self, name) orelse "",
+            .offload = if (offload_mod.transferring(self, name)) "transferring" else if (offload_mod.isOffloaded(self, name)) "offloaded" else "",
+            .offload_bytes = if (offload_mod.readMarker(self, a, name)) |mk| mk.archive else 0,
+            .offload_backend = if (offload_mod.readMarker(self, a, name)) |mk| mk.backend else "",
             .swap_bytes = if (self.park.holds(name)) (if (self.groupFor(name)) |g| cgroup.park.swapCurrent(g.*) else 0) else 0,
         };
     }
@@ -3196,11 +3204,18 @@ pub const Modules = struct {
     }
 
     /// Why a new process cannot start in `name` now (null = it may).
+    /// Why an evicted instance refuses exec / processes / uploads.
+    fn evictedMessage(self: *Modules, a: std.mem.Allocator, name: []const u8) []const u8 {
+        if (offload_mod.isOffloaded(self, name))
+            return std.fmt.allocPrint(a, "instance '{s}' is offloaded to the storage backend; `pelican resume {s}` brings its workspace back first", .{ name, name }) catch "instance offloaded; resume it first";
+        return std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated";
+    }
+
     pub fn envRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8, what: []const u8) ?protocol.ErrorBody {
         if (self.brokenRefusal(a, name)) |e| return e;
         const meta = self.st.get(name) catch |e| return be.lookupError(void, a, name, e).fail;
         if (self.storageRefusal(a, name, what)) |msg| return .{ .code = protocol.code.limit_reached, .message = msg };
-        if (meta.state == .evicted) return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated" };
+        if (meta.state == .evicted) return .{ .code = protocol.code.invalid_state, .message = self.evictedMessage(a, name) };
         if (self.rung == null) return .{ .code = protocol.code.unsupported, .message = "isolation rung unknown; see pelican doctor" };
         if (self.rung.? == .limits_only) return .{ .code = protocol.code.unsupported, .message = "named processes need a namespace anchor, which the limits_only rung has not; see pelican doctor" };
         // A parked (frozen) instance is woken first: a process started into
@@ -3536,6 +3551,10 @@ pub const Modules = struct {
     fn uploadFsVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.UploadFsOp, tmp: []const u8, final: []const u8) be.Outcome(u64) {
         const self = me(p);
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "upload", e);
+        // p6-store: the workspace of an offloaded instance is on the
+        // backend; a file written into the empty tree would be lost at resume.
+        if (offload_mod.transferring(self, name)) return be.fail(u64, protocol.code.busy, offload_mod.busyMessage(a, name));
+        if (offload_mod.isOffloaded(self, name)) return be.fail(u64, protocol.code.invalid_state, self.evictedMessage(a, name));
         const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(u64, a, "instance", "upload", e);
         defer fsx.closeFd(ws);
         const r: be.Outcome(u64) = switch (op) {
@@ -3926,7 +3945,7 @@ pub const Modules = struct {
         // Storage first: an instance it evicted says why, not just "hibernated".
         if (self.storageRefusal(a, name, "exec")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
         if (meta.state == .evicted)
-            return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
+            return be.fail(H, protocol.code.invalid_state, self.evictedMessage(a, name));
         // A parked instance is woken first: an exec into a frozen group
         // would freeze with it. A failed wake refuses. An exec refused for
         // another reason (below) never wakes it.
@@ -4238,7 +4257,10 @@ pub const Modules = struct {
 
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
         const self = me(p);
-        if (op != .destroy) if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
+        // Hibernating an instance an offload is archiving is harmless (it
+        // is evicted already; only its hold marker is written).
+        if (op != .destroy) if (self.brokenRefusal(a, name)) |e| if (!(op == .hibernate and offload_mod.transferring(self, name))) return .{ .fail = e };
+        if (op == .destroy and offload_mod.transferring(self, name)) return be.fail([]const u8, protocol.code.busy, offload_mod.busyMessage(a, name));
         self.holdEvents();
         defer self.releaseEvents();
         const S = []const u8;
@@ -4275,10 +4297,13 @@ pub const Modules = struct {
                 // Stopped only once the cgroup is verifiably gone.
                 if (!self.dropGroup(name))
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: the instance cgroup could not be emptied and removed; processes may remain. The instance is kept; retry destroy", .{name}) catch "destroy: cgroup not removed; retry");
-                offload_mod.forget(self, a, name);
+                // The remote copy of an offloaded workspace goes only after
+                // the local destroy committed (best effort, logged).
+                const remote = offload_mod.remoteKey(self, a, name);
                 self.st.destroy(name, .{ .processes_stopped = true }) catch |e| return be.fromError(S, a, "store", "destroy", e);
                 self.forget(name);
                 net_mod.forget(self, name);
+                if (remote) |k| offload_mod.dropRemote(self, a, name, k);
                 return .{ .ok = "destroyed" };
             },
         }

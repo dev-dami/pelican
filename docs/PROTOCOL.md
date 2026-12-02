@@ -1005,6 +1005,21 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
   `{instance, from, checkpoint?}`.
 - `list` rows carry `checkpoints` and `checkpoint_bytes` when an instance has
   any; `status` details have a `checkpoints: N (bytes)` line.
+- `checkpoint` `op: "export"` / `"import"` (card p6-store, `[storage]`):
+  the object is keyed by the instance's store identity (`instance_id`,
+  never reused), not its name. Export answers `{name, checkpoint, backend,
+  key, sha256, bytes, files, checkpoint_bytes, state: "exported"}`. Import
+  is refused with `permission_denied` when the export's recorded owner is
+  not the caller (admins excepted), `invalid_state` when the object's size
+  or sha256 differ from its integrity record, `limit_reached` when it does
+  not fit the storage budgets (checked before downloading), `bad_params`
+  for an archive with device nodes / fifos or bad paths.
+- p6-store: `list` / `status` rows carry `offload` (`"offloaded"` or
+  `"transferring"`), `offload_bytes` and `offload_backend` when the
+  instance's trees are on (or going to) the storage backend; the CLI's
+  STATE column then shows that word. Ops on a `transferring` instance
+  answer `busy`; exec, processes and uploads into an offloaded one answer
+  `invalid_state` (resume first).
 
 ### port.forward, port.close, port.list (feature `ports`, card dx-net)
 

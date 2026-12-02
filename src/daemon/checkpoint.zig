@@ -52,6 +52,8 @@ pub fn serve(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
     _ = m.st.get(req.name) catch |e| return be.fromError(J, a, "instance", "lookup", e);
     if (req.checkpoint) |c| if (!snap.validName(c))
         return failf(a, protocol.code.bad_params, "checkpoint name '{s}' is not valid: 1..64 of A-Z a-z 0-9 . _ - (not starting with . or -)", .{c[0..@min(c.len, 64)]});
+    // p6-store: an offload transfer holds the instance's trees.
+    if (offload.transferring(m, req.name)) return be.fail(J, protocol.code.busy, offload.busyMessage(a, req.name));
     // p6-store: an offloaded instance's trees are on the backend: resume first.
     switch (req.op) {
         .create, .restore, .fork => if (offload.isOffloaded(m, req.name))
@@ -59,8 +61,8 @@ pub fn serve(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
         else => {},
     }
     return switch (req.op) {
-        .@"export" => exportCk(m, a, req.name, req.checkpoint.?),
-        .import => importCk(m, a, req.name, req.checkpoint.?),
+.@"export" => exportCk(m, a, req.name, req.checkpoint.?, req.caller),
+        .import => importCk(m, a, req.name, req.checkpoint.?, req.caller),
         .create => create(m, a, req.name, req.checkpoint),
         .list => list(m, a, req.name),
         .rm => remove(m, a, req.name, req.checkpoint.?),
@@ -524,8 +526,21 @@ fn remove(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) R
 
 // ---- export / import (p6-store) ---------------------------------------------------
 
-/// Archive checkpoint `ck` to the StorageBackend (it stays local too).
-fn exportCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) R {
+/// Local integrity records of exports: instances/<name>/exports/<ck>.json
+/// (store.backend.Record). They go with the instance dir at destroy.
+const exports_dir = "exports";
+
+fn storeKeys(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8, kb: []u8, rb: []u8) union(enum) { ok: struct { iid: []const u8, key: []const u8, rec: []const u8 }, err: R } {
+    const iid = offload.storeId(m, name) orelse return .{ .err = failf(a, protocol.code.unsupported, "instance '{s}' has no store identity (spawned before v0.6); export/import needs one: fork it (pelican fork {s} <new>) and use the fork", .{ name, name }) };
+    const key = store.backend.checkpointKey(kb, iid, ck) orelse return .{ .err = failf(a, protocol.code.bad_params, "checkpoint key for '{s}' / '{s}' is not valid", .{ name, ck }) };
+    const rec = store.backend.checkpointRecordKey(rb, iid, ck) orelse return .{ .err = failf(a, protocol.code.bad_params, "checkpoint key for '{s}' / '{s}' is not valid", .{ name, ck }) };
+    return .{ .ok = .{ .iid = iid, .key = key, .rec = rec } };
+}
+
+/// Archive checkpoint `ck` to the StorageBackend (it stays local too),
+/// with its integrity record (owner uid, size, sha256) beside it and in
+/// the instance dir.
+fn exportCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8, caller: be.Caller) R {
     const inst = openInst(m, name) catch |e| return be.fromError(J, a, "instance", "open instance dir", e);
     defer snap.closeFd(inst);
     const root = (openRoot(inst, false) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoints dir", e)) orelse
@@ -536,7 +551,11 @@ fn exportCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8)
     const cfd = snap.openDir(root, ckz.ptr) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoint", e);
     defer snap.closeFd(cfd);
     var kb: [256]u8 = undefined;
-    const key = store.backend.checkpointKey(&kb, name, ck) orelse return failf(a, protocol.code.bad_params, "checkpoint key for '{s}' / '{s}' is not valid", .{ name, ck });
+    var rb: [256]u8 = undefined;
+    const ks = switch (storeKeys(m, a, name, ck, &kb, &rb)) {
+        .ok => |x| x,
+        .err => |e| return e,
+    };
     const b = switch (offload.backend(m, a)) {
         .ok => |x| x,
         .err => |e| return be.fail(J, protocol.code.internal, e),
@@ -544,12 +563,26 @@ fn exportCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8)
     const tmp = offload.tmpFile(m) catch |e| return be.fromError(J, a, "checkpoint", "export temp file", e);
     defer snap.closeFd(tmp);
     const ps = archive.pack(m.gpa, cfd, tmp, .{ .max_entries = entryCap(m) }) catch |e| return failf(a, protocol.code.internal, "checkpoint export: archive failed ({s})", .{@errorName(e)});
-    b.put(key, tmp, ps.archive) catch |e| return be.fail(J, protocol.code.internal, offload.plugError(a, b, "checkpoint export", e));
+    const sha = store.backend.fileSha256(tmp, ps.archive) catch |e| return failf(a, protocol.code.internal, "checkpoint export: checksum failed ({s})", .{@errorName(e)});
+    const owner = m.owners.get(name) orelse caller.uid;
+    const rec: store.backend.Record = .{ .iid = ks.iid, .instance = name, .checkpoint = ck, .owner_uid = owner, .size = ps.archive, .sha256 = &sha, .at_ms = loop_mod.wallMs() };
+    const text = std.json.Stringify.valueAlloc(a, rec, .{}) catch return be.fail(J, protocol.code.internal, "out of memory");
+    // The local record first: an export the host cannot verify later is not made.
+    const ed = snap.makeDir(inst, exports_dir, 0o700) catch |e| return be.fromError(J, a, "checkpoint", "exports dir", e);
+    defer snap.closeFd(ed);
+    const rname = std.fmt.allocPrint(a, "{s}.json", .{ck}) catch return be.fail(J, protocol.code.internal, "out of memory");
+    snap.writeAtomic(ed, rname, text, 0o600) catch |e| return be.fromError(J, a, "checkpoint", "export record", e);
+    b.put(ks.key, tmp, ps.archive) catch |e| return be.fail(J, protocol.code.internal, offload.plugError(a, b, "checkpoint export", e));
+    const mfd: i32 = @intCast(linux.memfd_create("pelican-record", 1));
+    defer snap.closeFd(mfd);
+    _ = linux.write(mfd, text.ptr, text.len);
+    b.put(ks.rec, mfd, text.len) catch |e| return be.fail(J, protocol.code.internal, offload.plugError(a, b, "checkpoint export (record)", e));
     var o = protocol.Obj.init(a);
     o.str(a, "name", name) catch {};
     o.str(a, "checkpoint", ck) catch {};
     o.str(a, "backend", b.name()) catch {};
-    o.str(a, "key", key) catch {};
+    o.str(a, "key", ks.key) catch {};
+    o.str(a, "sha256", &sha) catch {};
     o.int(a, "bytes", ps.archive) catch {};
     o.int(a, "files", ps.files) catch {};
     o.int(a, "checkpoint_bytes", man.bytes) catch {};
@@ -557,9 +590,38 @@ fn exportCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8)
     return .{ .ok = o.value() };
 }
 
-/// Fetch instances/<name>/checkpoints/<ck>.tar.zst from the backend into
+/// The integrity record of an export: the local copy (written by this
+/// host at export) if present, else the one beside the object. `local`
+/// says which.
+fn loadRecord(m: *Modules, a: std.mem.Allocator, b: *store.backend.Backend, inst: i32, ck: []const u8, rec_key: []const u8, local: *bool) ?store.backend.Record {
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    if (snap.openDir(inst, exports_dir)) |ed| {
+        defer snap.closeFd(ed);
+        const rname = std.fmt.allocPrintSentinel(a, "{s}.json", .{ck}, 0) catch return null;
+        if (snap.readSmall(a, ed, rname.ptr, 4096)) |text| {
+            local.* = true;
+            return std.json.parseFromSliceLeaky(store.backend.Record, a, text, opts) catch null;
+        }
+    } else |_| {}
+    local.* = false;
+    const mfd: i32 = @intCast(linux.memfd_create("pelican-record", 1));
+    defer snap.closeFd(mfd);
+    const n = b.get(rec_key, mfd, 4096) catch return null;
+    const buf = a.alloc(u8, @intCast(n)) catch return null;
+    if (linux.pread(mfd, buf.ptr, buf.len, 0) != buf.len) return null;
+    _ = m;
+    return std.json.parseFromSliceLeaky(store.backend.Record, a, buf, opts) catch null;
+}
+
+/// Fetch instances/<iid>/checkpoints/<ck>.tar.zst from the backend into
 /// a new local checkpoint `ck` (refused when one of that name exists).
-fn importCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) R {
+/// Verified before anything is written: the record's owner is the caller
+/// (or an admin asks), the object's size (stat, before the download) is
+/// the record's and fits the storage budgets, the download is capped at it
+/// and its sha256 matches. Extracted entries belong to the instance's ids,
+/// with no set-id bit, no device and only user.* xattrs (archive.zig); the
+/// manifest's accounting is recomputed from the extracted bytes.
+fn importCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8, caller: be.Caller) R {
     const inst = openInst(m, name) catch |e| return be.fromError(J, a, "instance", "open instance dir", e);
     defer snap.closeFd(inst);
     const root = (openRoot(inst, true) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoints dir", e)) orelse
@@ -572,20 +634,29 @@ fn importCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8)
     if (existing.len >= snap.max_per_instance)
         return failf(a, protocol.code.limit_reached, "instance '{s}' has {d} checkpoints, the most one instance keeps; remove one first", .{ name, existing.len });
     var kb: [256]u8 = undefined;
-    const key = store.backend.checkpointKey(&kb, name, ck) orelse return failf(a, protocol.code.bad_params, "checkpoint key for '{s}' / '{s}' is not valid", .{ name, ck });
+    var rb: [256]u8 = undefined;
+    const ks = switch (storeKeys(m, a, name, ck, &kb, &rb)) {
+        .ok => |x| x,
+        .err => |e| return e,
+    };
+    const key = ks.key;
     const b = switch (offload.backend(m, a)) {
         .ok => |x| x,
         .err => |e| return be.fail(J, protocol.code.internal, e),
     };
-    const tmp = offload.tmpFile(m) catch |e| return be.fromError(J, a, "checkpoint", "import temp file", e);
-    defer snap.closeFd(tmp);
-    _ = b.get(key, tmp) catch |e| return if (e == error.NotFound)
-        failf(a, protocol.code.not_found, "the storage backend ({s}) has no {s}", .{ b.name(), key })
-    else
-        be.fail(J, protocol.code.internal, offload.plugError(a, b, "checkpoint import", e));
-    _ = linux.lseek(tmp, 0, 0);
+    var local = false;
+    const so = b.stat(key) catch |e| return be.fail(J, protocol.code.internal, offload.plugError(a, b, "checkpoint import", e));
+    const s = so orelse return failf(a, protocol.code.not_found, "the storage backend ({s}) has no {s}", .{ b.name(), key });
+    const rec = loadRecord(m, a, b, inst, ck, ks.rec, &local) orelse
+        return failf(a, protocol.code.bad_params, "checkpoint import refused: {s} has no readable integrity record (exports/{s}.json or {s}); export it again", .{ key, ck, ks.rec });
+    if (!std.mem.eql(u8, rec.iid, ks.iid) or !std.mem.eql(u8, rec.checkpoint, ck) or rec.sha256.len != 64)
+        return failf(a, protocol.code.bad_params, "checkpoint import refused: the integrity record of {s} is for another object", .{key});
+    if (rec.owner_uid != caller.uid and !Modules.isAdmin(caller.uid))
+        return failf(a, protocol.code.permission_denied, "checkpoint import refused: {s} was exported by uid {d}, not by you (uid {d}); only its owner or an admin may import it", .{ key, rec.owner_uid, caller.uid });
+    if (s.size != rec.size)
+        return failf(a, protocol.code.invalid_state, "checkpoint import refused: {s} on the backend is {d} bytes, its record says {d} (replaced or damaged); nothing was changed", .{ key, s.size, rec.size });
     // Bounded by the storage budgets: what is left of instance.storage_max
-    // (live + checkpoints) and of host.storage.
+    // (live + checkpoints) and of host.storage; admitted before download.
     var room: u64 = std.math.maxInt(u64);
     const lim = m.cfg.instance.storage_max;
     if (lim > 0) {
@@ -597,6 +668,25 @@ fn importCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8)
         const h = hostUsage(m, a);
         room = @min(room, cap -| (h.live +| h.checkpoints));
     }
+    if (s.size > room)
+        return failf(a, protocol.code.limit_reached, "checkpoint import refused: {s} is {d} bytes, more than the {d} left of the storage budget (instance.storage_max / host.storage)", .{ key, s.size, room });
+    const tmp = offload.tmpFile(m) catch |e| return be.fromError(J, a, "checkpoint", "import temp file", e);
+    defer snap.closeFd(tmp);
+    const got = b.get(key, tmp, s.size) catch |e| return switch (e) {
+        error.NotFound => failf(a, protocol.code.not_found, "the storage backend ({s}) has no {s}", .{ b.name(), key }),
+        error.TooLarge => failf(a, protocol.code.invalid_state, "checkpoint import refused: {s} grew while downloading; nothing was changed", .{key}),
+        else => be.fail(J, protocol.code.internal, offload.plugError(a, b, "checkpoint import", e)),
+    };
+    const sha = store.backend.fileSha256(tmp, got) catch |e| return failf(a, protocol.code.internal, "checkpoint import: checksum failed ({s})", .{@errorName(e)});
+    if (got != rec.size or !std.mem.eql(u8, &sha, rec.sha256))
+        return failf(a, protocol.code.invalid_state, "checkpoint import refused: {s} does not match its integrity record (sha256 differs: replaced or damaged); nothing was changed", .{key});
+    _ = linux.lseek(tmp, 0, 0);
+    // Owners: the instance's own ids (root), whatever the archive says.
+    var owner: ?snap.Ids = null;
+    if (linux.geteuid() == 0) {
+        const ids = m.host_ids.get(name) orelse (m.instanceIds(name) catch |e| return be.fromError(J, a, "isolation", "instance ids", e));
+        owner = .{ .uid = ids.uid, .gid = ids.gid };
+    }
     const stage = std.fmt.allocPrintSentinel(a, ".tmp-import-{s}", .{ck}, 0) catch return be.fail(J, protocol.code.internal, "out of memory");
     snap.removeTree(m.gpa, root, stage.ptr) catch {};
     const sfd = snap.makeDir(root, stage.ptr, 0o700) catch |e| return be.fromError(J, a, "checkpoint", "import stage", e);
@@ -605,14 +695,26 @@ fn importCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8)
         snap.closeFd(sfd);
         if (!keep) snap.removeTree(m.gpa, root, stage.ptr) catch {};
     }
-    const us = archive.unpack(m.gpa, tmp, sfd, .{ .chown = linux.geteuid() == 0, .max_entries = entryCap(m), .max_bytes = room }) catch |e| return switch (e) {
+    const us = archive.unpack(m.gpa, tmp, sfd, .{ .chown = owner != null, .owner = owner, .overlay_xattrs = local, .max_entries = entryCap(m), .max_bytes = room }) catch |e| return switch (e) {
         error.OverBudget, error.NoSpaceLeft => failf(a, protocol.code.limit_reached, "checkpoint import refused: it does not fit the storage budget (instance.storage_max / host.storage) or the disk", .{}),
-        error.Corrupt, error.BadPath => failf(a, protocol.code.bad_params, "checkpoint import: {s} is not a valid checkpoint archive ({s})", .{ key, @errorName(e) }),
+        error.Corrupt, error.BadPath, error.Refused => failf(a, protocol.code.bad_params, "checkpoint import: {s} is not a valid checkpoint archive ({s})", .{ key, @errorName(e) }),
         else => failf(a, protocol.code.internal, "checkpoint import failed: {s}", .{@errorName(e)}),
     };
     const text = snap.readSmall(a, sfd, "manifest.json", snap.max_manifest) orelse
         return failf(a, protocol.code.bad_params, "checkpoint import: {s} holds no manifest.json: not a Pelican checkpoint", .{key});
-    if (snap.parseManifest(a, text, ck) == null) return failf(a, protocol.code.bad_params, "checkpoint import: {s} has an invalid manifest.json", .{key});
+    var man = snap.parseManifest(a, text, ck) orelse return failf(a, protocol.code.bad_params, "checkpoint import: {s} has an invalid manifest.json", .{key});
+    // Accounting from what is on disk, never from the archive's claims (r205).
+    var st: snap.Stats = .{};
+    measureParts(m, a, sfd, &st) catch |e| return failf(a, protocol.code.internal, "checkpoint import: measuring the extracted checkpoint failed ({s})", .{@errorName(e)});
+    man.bytes = st.bytes;
+    man.entries = st.entries;
+    var fixed: std.ArrayList([]const u8) = .empty;
+    for (snap.parts) |p| if (okRc(linux.faccessat(sfd, z(a, p).ptr, linux.F_OK, linux.AT.SYMLINK_NOFOLLOW))) fixed.append(a, p) catch {};
+    man.parts = fixed.items;
+    const mtext = snap.encodeManifest(a, man) catch return be.fail(J, protocol.code.internal, "out of memory");
+    snap.writeAtomic(sfd, "manifest.json", mtext, 0o600) catch |e| return be.fromError(J, a, "checkpoint", "import manifest", e);
+    if (linux.geteuid() == 0) _ = linux.fchownat(sfd, "manifest.json", 0, 0, linux.AT.SYMLINK_NOFOLLOW);
+    if (storageRefusal(m, a, "checkpoint import", name, if (m.stor.get(name)) |i| i.used else 0, 0, st.bytes)) |r| return r;
     syncCopy(sfd) catch {};
     if (!okRc(linux.renameat(root, stage.ptr, root, ckz.ptr))) return be.fail(J, protocol.code.internal, "checkpoint import: rename into place failed");
     keep = true;
@@ -625,6 +727,7 @@ fn importCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8)
     o.str(a, "key", key) catch {};
     o.int(a, "files", us.files) catch {};
     o.int(a, "bytes", us.data) catch {};
+    o.int(a, "checkpoint_bytes", st.bytes) catch {};
     o.str(a, "state", "imported") catch {};
     return .{ .ok = o.value() };
 }

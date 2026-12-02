@@ -89,7 +89,13 @@ fill() {
 }
 sums() { (cd "$1" && find . \( -type f -o -type l -o -type d \) -printf '%p %m %U:%G %l\n' | sort && find . -type f -print0 | sort -z | xargs -0 sha256sum); }
 state_of() { P status "$1" 2>/dev/null | awk -F': *' '/^ *state/{print $2; exit}'; }
-wait_marker() { for _ in $(seq 120); do [[ -f $D/$1/offloaded.json ]] && return 0; sleep 0.25; done; return 1; }
+iid_of() { P status "$1" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("instance_id",""))'; }
+noown() { awk '{ $3=""; print }' "$1"; }
+# The marker is written first, then the trees are freed: wait for both.
+wait_marker() { for _ in $(seq 160); do [[ -f $D/$1/offloaded.json && -z $(ls -A "$D/$1/workspace" 2>/dev/null) ]] && return 0; sleep 0.25; done; return 1; }
+# A restarted daemon may start offloading an evicted instance at once: get
+# it live (resume retries while a transfer runs, and restores an offload).
+resume_ready() { local o; for _ in $(seq 80); do o="$(P resume "$1" 2>&1)" && return 0; grep -q busy <<<"$o" || { diag "$o"; return 1; }; sleep 0.25; done; return 1; }
 
 # --- phase 1: local backend ------------------------------------------------------
 { base_cfg; cat <<EOF
@@ -108,8 +114,13 @@ out="$(P checkpoint w1 c1 2>&1)"; check "checkpoint w1 c1" test $? -eq 0 || diag
 sums "$D/w1/checkpoints/c1" >"$work/c1-before.sums"
 out="$(P checkpoint export w1 c1 2>&1)"; rc=$?
 check "checkpoint export w1 c1 (local)" test $rc -eq 0 || diag "$out"
-obj="$PELICAN_DATA_DIR/store/instances/w1/checkpoints/c1.tar.zst"
-check "the object is at <data_dir>/store/instances/w1/checkpoints/c1.tar.zst" test -s "$obj"
+iid1="$(iid_of w1)"
+check "w1 has a store identity (16 hex)" bash -c "[[ '$iid1' =~ ^[0-9a-f]{16}\$ ]]"
+obj="$PELICAN_DATA_DIR/store/instances/$iid1/checkpoints/c1.tar.zst"
+check "the object is keyed by the store identity: store/instances/<iid>/checkpoints/c1.tar.zst" test -s "$obj"
+check "no object is keyed by the reusable name" test ! -e "$PELICAN_DATA_DIR/store/instances/w1"
+osha="$(sha256sum "$obj" | cut -c1-64)"
+check "an integrity record (owner, size, sha256) sits beside the object and in the instance dir" bash -c "grep -q '\"sha256\":\"$osha\"' '$PELICAN_DATA_DIR/store/instances/$iid1/checkpoints/c1.json' && grep -q '\"owner_uid\":0' '$D/w1/exports/c1.json'"
 check "the object is valid zstd (zstd -t)" zstd -qt "$obj"
 list="$(tar --zstd -tf "$obj" 2>&1)"
 check "the object is a tar holding manifest.json and workspace/big.bin" bash -c "grep -qx manifest.json <<<'$list' && grep -qx workspace/big.bin <<<'$list'"
@@ -118,24 +129,79 @@ out="$(P checkpoint import w1 c1 2>&1)"; rc=$?
 check "checkpoint import w1 c1 (local)" test $rc -eq 0 || diag "$out"
 check "the imported checkpoint is listed" bash -c "P() { timeout 60 '$PELICAN' \"\$@\"; }; P checkpoint list w1 | grep -q '^c1 '"
 sums "$D/w1/checkpoints/c1" >"$work/c1.sums"
-check "imported checkpoint = the exported one, whole (paths, modes, owners, links, sha256)" cmp -s "$work/c1-before.sums" "$work/c1.sums" || diag "$(diff "$work/c1-before.sums" "$work/c1.sums" | head)"
+check "imported checkpoint = the exported one (paths, modes, links, sha256)" cmp -s <(noown "$work/c1-before.sums") <(noown "$work/c1.sums") || diag "$(diff "$work/c1-before.sums" "$work/c1.sums" | head)"
+check "imported entries belong to the instance, not to the archive's uid 12345" bash -c "! find '$D/w1/checkpoints/c1' -uid 12345 | grep -q ."
 out="$(P checkpoint import w1 c1 2>&1)"; rc=$?
 check "import over an existing checkpoint is refused" bash -c "[[ $rc -ne 0 ]] && grep -q 'already has a checkpoint' <<<'$out'" || diag "$out"
 out="$(P checkpoint import w1 nope 2>&1)"; rc=$?
-check "import of a missing object: not found" bash -c "[[ $rc -ne 0 ]] && grep -q 'has no instances/w1/checkpoints/nope.tar.zst' <<<'$out'" || diag "$out"
+check "import of a missing object: not found" bash -c "[[ $rc -ne 0 ]] && grep -q 'has no instances/$iid1/checkpoints/nope.tar.zst' <<<'$out'" || diag "$out"
 
 # offload_after
 out="$(P hibernate w1 2>&1)"; check "hibernate w1" test $? -eq 0 || diag "$out"
 if wait_marker w1; then ok "w1 offloaded within the pass (marker written)"; else notok "w1 offloaded"; diag "$(tail -5 "$work/daemon-local.log")"; fi
 check "local workspace freed" test -z "$(ls -A "$D/w1/workspace" 2>/dev/null)"
-check "archive stored at instances/w1/workspace.tar.zst" test -s "$PELICAN_DATA_DIR/store/instances/w1/workspace.tar.zst"
+wobj="$PELICAN_DATA_DIR/store/instances/$iid1/workspace.tar.zst"
+check "archive stored at instances/<iid>/workspace.tar.zst" test -s "$wobj"
+wsha="$(sha256sum "$wobj" | cut -c1-64)"
+check "the marker records the archive's sha256" grep -q "\"sha256\":\"$wsha\"" "$D/w1/offloaded.json"
+out="$(P list 2>&1)"; check "list shows w1 as offloaded" bash -c "grep -Eq '^w1 +offloaded' <<<'$out'" || diag "$out"
+out="$(P status w1 2>&1)"; check "status says offloaded and how to bring it back" bash -c "grep -q 'offload: offloaded to the local backend' <<<'$out'" || diag "$out"
+out="$(P exec w1 -- true 2>&1)"; rc=$?
+check "exec into an offloaded instance is refused (resume first)" bash -c "[[ $rc -ne 0 ]] && grep -q 'offloaded' <<<'$out'" || diag "$out"
+# r205 #2: a replaced archive is refused before anything local changes.
+cp -p "$wobj" "$work/wobj.keep"
+head -c 4096 /dev/zero | zstd -q -c >"$wobj"
+out="$(P resume w1 2>&1)"; rc=$?
+check "resume with a replaced (smaller) archive is refused" bash -c "[[ $rc -ne 0 ]] && grep -q 'does not match' <<<'$out'" || diag "$out"
+cp -p "$work/wobj.keep" "$wobj"; printf 'X' | dd of="$wobj" bs=1 seek=600 conv=notrunc status=none
+out="$(P resume w1 2>&1)"; rc=$?
+check "resume with a same-size tampered archive is refused (sha256)" bash -c "[[ $rc -ne 0 ]] && grep -q 'sha256 differs' <<<'$out'" || diag "$out"
+check "marker kept, local trees untouched, remote kept after the refusals" bash -c "test -f '$D/w1/offloaded.json' && test -z \"\$(ls -A '$D/w1/workspace')\" && test -s '$wobj'"
+cp -p "$work/wobj.keep" "$wobj"
 out="$(P checkpoint w1 c2 2>&1)"; rc=$?
 check "checkpoint of an offloaded instance is refused (resume first)" bash -c "[[ $rc -ne 0 ]] && grep -q offloaded <<<'$out'" || diag "$out"
 out="$(P resume w1 2>&1)"; check "resume w1" test $? -eq 0 || diag "$out"
 sums "$D/w1/workspace" >"$work/w1b.sums"
 check "resumed workspace = original" cmp -s "$work/w1.sums" "$work/w1b.sums" || diag "$(diff "$work/w1.sums" "$work/w1b.sums" | head)"
 check "marker removed" test ! -e "$D/w1/offloaded.json"
-check "remote workspace object deleted after the restore" test ! -e "$PELICAN_DATA_DIR/store/instances/w1/workspace.tar.zst"
+check "remote workspace object deleted after the restore" test ! -e "$wobj"
+# r205 #2: a tampered checkpoint export is refused on import.
+cp -p "$obj" "$work/obj.keep"; P checkpoint rm w1 c1 >/dev/null 2>&1
+printf 'X' | dd of="$obj" bs=1 seek=700 conv=notrunc status=none
+out="$(P checkpoint import w1 c1 2>&1)"; rc=$?
+check "import of a tampered export is refused (sha256), nothing written" bash -c "[[ $rc -ne 0 ]] && grep -q 'does not match its integrity record' <<<'$out' && test ! -e '$D/w1/checkpoints/c1'" || diag "$out"
+cp -p "$work/obj.keep" "$obj"
+# r205 #3/#6: hostile archives (setuid root file, device node, lying manifest).
+mkhostile() { # $1 = out .tar.zst, $2 = with a device node (1/0)
+  python3 -I "$repo/tests/mock/hostile_ckpt.py" "$1.tar" "$2" && zstd -q -f "$1.tar" -o "$1" && rm -f "$1.tar"
+}
+plant() { # $1 = archive, $2 = checkpoint name: as if this host had exported it
+  local key="$PELICAN_DATA_DIR/store/instances/$iid1/checkpoints/$2"
+  cp "$1" "$key.tar.zst"
+  printf '{"pelican_export":1,"iid":"%s","instance":"w1","checkpoint":"%s","owner_uid":0,"size":%d,"sha256":"%s","at_ms":1}' \
+    "$iid1" "$2" "$(stat -c %s "$1")" "$(sha256sum "$1" | cut -c1-64)" >"$key.json"
+  cp "$key.json" "$D/w1/exports/$2.json"
+}
+mkhostile "$work/hd.tar.zst" 1; plant "$work/hd.tar.zst" hd
+out="$(P checkpoint import w1 hd 2>&1)"; rc=$?
+check "import of an archive with a device node is refused" bash -c "[[ $rc -ne 0 ]] && grep -q 'Refused' <<<'$out' && test ! -e '$D/w1/checkpoints/hd'" || diag "$out"
+mkhostile "$work/h1.tar.zst" 0; plant "$work/h1.tar.zst" h1
+out="$(P checkpoint import w1 h1 2>&1)"; rc=$?
+check "import of the setuid archive succeeds" test $rc -eq 0 || diag "$out"
+hf="$D/w1/checkpoints/h1/workspace/suid"
+check "setuid stripped and the file owned by the instance (its launch ids), not the archive's uid 4242" bash -c "[[ \$(stat -c %a '$hf') == 755 && \$(stat -c %u '$hf') != 4242 ]]" || diag "$(stat -c '%a %u' "$hf" 2>&1)"
+check "no security.* xattr came in" bash -c "! getfattr -n security.capability '$hf' >/dev/null 2>&1"
+check "accounting recomputed from the extracted bytes (the manifest said 0)" python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["bytes"] >= 200000 else 1)' "$D/w1/checkpoints/h1/manifest.json"
+P checkpoint rm w1 h1 >/dev/null 2>&1
+# r205 #1: a destroyed name spawned again never reaches the old exports.
+out="$(P destroy w1 2>&1)"; check "destroy w1" test $? -eq 0 || diag "$out"
+out="$(P spawn w1 2>&1)"; check "spawn w1 again (same name, new owner)" test $? -eq 0 || diag "$out"
+iid1b="$(iid_of w1)"
+check "the reused name gets a new store identity" bash -c "[[ -n '$iid1b' && '$iid1b' != '$iid1' ]]"
+out="$(P checkpoint import w1 c1 2>&1)"; rc=$?
+check "the new w1 cannot import the old w1's export" bash -c "[[ $rc -ne 0 ]] && grep -q 'has no instances/$iid1b/' <<<'$out' && test ! -e '$D/w1/checkpoints/c1'" || diag "$out"
+fill w1; sums "$D/w1/workspace" >"$work/w1.sums"
+iid1="$iid1b"
 grep -q "storage: offloaded w1" "$work/daemon-local.log" && ok "daemon logged the offload" || notok "daemon logged the offload"
 stop_daemon
 
@@ -178,11 +244,12 @@ EOF
 }
 s3cfg 'pelican/test+secret/key'
 start_daemon s3
+check "w1 live again under the s3 daemon" resume_ready w1
 out="$(P checkpoint w1 c2 2>&1)"; check "checkpoint w1 c2" test $? -eq 0 || diag "$out"
 sums "$D/w1/checkpoints/c2" >"$work/c2-before.sums"
 out="$(P checkpoint export w1 c2 2>&1)"; rc=$?
 check "checkpoint export w1 c2 (s3)" test $rc -eq 0 || { diag "$out"; diag "$(tail -5 "$mlog")"; }
-sobj="$mdir/buckets/pelican-test/host-a/instances/w1/checkpoints/c2.tar.zst"
+sobj="$mdir/buckets/pelican-test/host-a/instances/$iid1/checkpoints/c2.tar.zst"
 check "object stored under the prefix in the bucket" test -s "$sobj"
 check "S3 object is valid zstd + tar" bash -c "zstd -qt '$sobj' && tar --zstd -tf '$sobj' | grep -qx workspace/big.bin"
 nparts="$(grep -c '"method": "PUT".*partNumber=' "$mlog")"
@@ -192,15 +259,21 @@ P checkpoint rm w1 c2 >/dev/null 2>&1
 out="$(P checkpoint import w1 c2 2>&1)"; rc=$?
 check "checkpoint import w1 c2 (s3)" test $rc -eq 0 || diag "$out"
 sums "$D/w1/checkpoints/c2" >"$work/c2.sums"
-check "imported (s3) checkpoint = the exported one, whole" cmp -s "$work/c2-before.sums" "$work/c2.sums" || diag "$(diff "$work/c2-before.sums" "$work/c2.sums" | head)"
+check "imported (s3) checkpoint = the exported one (owners mapped to the instance)" cmp -s <(noown "$work/c2-before.sums") <(noown "$work/c2.sums") || diag "$(diff "$work/c2-before.sums" "$work/c2.sums" | head)"
 out="$(P hibernate w1 2>&1)"; check "hibernate w1 (s3)" test $? -eq 0 || diag "$out"
 if wait_marker w1; then ok "w1 offloaded to s3"; else notok "w1 offloaded to s3"; diag "$(tail -5 "$work/daemon-s3.log")"; fi
-check "workspace object in the bucket" test -s "$mdir/buckets/pelican-test/host-a/instances/w1/workspace.tar.zst"
+swobj="$mdir/buckets/pelican-test/host-a/instances/$iid1/workspace.tar.zst"
+check "workspace object in the bucket" test -s "$swobj"
+cp -p "$swobj" "$work/swobj.keep"; head -c 9000000 /dev/urandom >"$swobj"
+out="$(P resume w1 2>&1)"; rc=$?
+check "resume with a replaced, larger S3 object is refused before download (size)" bash -c "[[ $rc -ne 0 ]] && grep -q 'does not match' <<<'$out' && test -f '$D/w1/offloaded.json'" || diag "$out"
+check "no GET of the replaced object was made" bash -c "! grep '\"method\": \"GET\"' '$mlog' | grep -q workspace.tar.zst"
+cp -p "$work/swobj.keep" "$swobj"
 check "local workspace freed (s3)" test -z "$(ls -A "$D/w1/workspace" 2>/dev/null)"
 out="$(P resume w1 2>&1)"; check "resume w1 (s3)" test $? -eq 0 || diag "$out"
 sums "$D/w1/workspace" >"$work/w1c.sums"
 check "resumed workspace (s3) = original" cmp -s "$work/w1.sums" "$work/w1c.sums"
-check "bucket workspace object deleted after the restore" test ! -e "$mdir/buckets/pelican-test/host-a/instances/w1/workspace.tar.zst"
+check "bucket workspace object deleted after the restore" test ! -e "$swobj"
 stop_daemon
 
 # Wrong secret key: the mock refuses; the error says why.

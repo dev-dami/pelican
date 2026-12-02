@@ -124,6 +124,12 @@ pub const InstanceRow = struct {
     /// dx-secrets: its unique id (instance: grants) and recorded project.
     iid: []const u8 = "",
     project: []const u8 = "",
+    /// p6-store: "offloaded" (its trees are on the storage backend) or
+    /// "transferring" (an offload is running); "" = local. With the
+    /// archive's size and the backend.
+    offload: []const u8 = "",
+    offload_bytes: u64 = 0,
+    offload_backend: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
