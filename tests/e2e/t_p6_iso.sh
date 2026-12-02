@@ -224,20 +224,20 @@ fi
 stop_daemon
 
 # ---- run 2b: the helper is the sandbox user with no capabilities (r213 #1) ----
-write_config "env = { ISO_REPORT = \"$W/rep\", ISO_PARENT = \"$O/base\" }"
+write_config "env = { ISO_REPORT = \"$DUMP/rep\", ISO_PARENT = \"$O/base\" }"
 if start_daemon; then
   ok "daemon starts for the helper report run"
   out="$(P spawn p1 -- /bin/sleep 1000 2>&1)"; rc=$?
   check "spawn p1 through the reporting helper" [ $rc -eq 0 ]
   [[ $rc -eq 0 ]] || echo "$out" | sed 's/^/# /'
   sleep 0.3
-  rep="$(cat "$W/rep.launch" 2>/dev/null)"; echo "$rep" | sed 's/^/# /'
+  rep="$(cat "$DUMP/rep.launch" 2>/dev/null)"; echo "$rep" | sed 's/^/# /'
   check "helper runs as the sandbox user" grep -qx "uid $(id -u "$sb")" <<<"$rep"
   check "helper holds no effective capability" grep -qx "CapEff:	0000000000000000" <<<"$rep"
   check "helper holds no permitted capability" grep -qx "CapPrm:	0000000000000000" <<<"$rep"
   check "helper cannot migrate out of its cgroup" grep -qx "migrate REFUSED" <<<"$rep"
   P exec p1 -- /bin/true >/dev/null 2>&1
-  rep="$(cat "$W/rep.join" 2>/dev/null)"
+  rep="$(cat "$DUMP/rep.join" 2>/dev/null)"
   check "join helper: sandbox user, no capabilities, no migration" bash -c 'grep -qx "uid $1" <<<"$2" && grep -qx "CapEff:	0000000000000000" <<<"$2" && grep -qx "migrate REFUSED" <<<"$2"' _ "$(id -u "$sb")" "$rep"
   # r213 #3: unix_sockets cannot be honoured: the mount boundary is unverified.
   out="$(P spawn u1 --network unix -- /bin/sleep 1000 2>&1)"; rc=$?
