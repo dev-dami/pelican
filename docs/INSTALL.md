@@ -973,7 +973,9 @@ idle hibernation and idle eviction, though `park_after` may still freeze it.
 An ephemeral agent instance ends when its turn has ended and nothing it
 started runs on. Hibernate and destroy stop every process of the instance
 (the program, named processes, execs, the namespace anchor); named
-processes are not restarted on resume.
+processes are not restarted on resume unless started with
+`pelican proc start --restart on-resume` (or `always`), which starts them
+again when the hibernated instance is resumed.
 
 The resolved policy is the instance's record (`lifecycle` in its directory);
 a daemon restart reads it back and re-arms every timer from absolute times
