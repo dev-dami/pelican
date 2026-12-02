@@ -31,7 +31,16 @@ const std = @import("std");
 const linux = std.os.linux;
 const snap = @import("snapshot.zig");
 
-pub const Error = error{ OutOfMemory, TooManyEntries, TooDeep, OverBudget, NoSpaceLeft, AccessDenied, NotFound, IoFailed, Corrupt, BadPath, Refused };
+pub const Error = error{ OutOfMemory, TooManyEntries, TooDeep, OverBudget, NoSpaceLeft, AccessDenied, NotFound, IoFailed, Corrupt, BadPath, Refused, Canceled };
+
+/// Limits the reader enforces, shared with the writer: the packer refuses
+/// (error.Refused) an entry the unpacker would reject, so an archive that
+/// was written always comes back (review r211: an offload clears the only
+/// local copy once its archive is stored).
+/// PAX / GNU long-name bytes one entry may carry.
+pub const max_meta_entry: u64 = 64 * 1024;
+/// Bytes of one entry path (and hard-link target).
+pub const max_path: usize = 4096;
 
 fn ok(r: usize) bool {
     return linux.errno(r) == .SUCCESS;
@@ -123,6 +132,8 @@ pub const PackOptions = struct {
     exclude: []const []const u8 = &.{},
     max_entries: u64 = 1 << 20,
     max_depth: u32 = 128,
+    /// Set by another thread: stop between entries (error.Canceled).
+    cancel: ?*const std.atomic.Value(bool) = null,
 };
 
 pub const PackStats = struct {
@@ -217,6 +228,10 @@ const Packer = struct {
             paxRecord(&pax, p.gpa, k, val) catch return error.OutOfMemory;
             xs = xs[nz + 5 + vl ..];
         }
+        // What the unpacker would refuse is never written (max_meta_entry,
+        // max_path): the caller keeps its local copy.
+        if (pax.items.len > max_meta_entry) return error.Refused;
+        if (std.mem.trimEnd(u8, path, "/").len > max_path) return error.Refused;
         if (pax.items.len > 0) {
             var ph = [_]u8{0} ** 512;
             const pn = "PaxHeader";
@@ -305,6 +320,7 @@ const Packer = struct {
         const stx = pe.stx;
         p.st.entries += 1;
         if (p.st.entries > p.o.max_entries) return error.TooManyEntries;
+        if (p.o.cancel) |c| if (c.load(.acquire)) return error.Canceled;
         var xa: std.ArrayList(u8) = .empty;
         defer xa.deinit(p.gpa);
         switch (stx.mode & linux.S.IFMT) {
@@ -434,7 +450,9 @@ pub const UnpackOptions = struct {
     /// dir); otherwise only `user.*`.
     overlay_xattrs: bool = false,
     /// PAX / GNU long-name bytes one entry may carry.
-    max_meta: u64 = 64 * 1024,
+    max_meta: u64 = max_meta_entry,
+    /// Set by another thread: stop between entries (error.Canceled).
+    cancel: ?*const std.atomic.Value(bool) = null,
     max_entries: u64 = 1 << 20,
     /// Data bytes the extraction may write.
     max_bytes: u64 = std.math.maxInt(u64),
@@ -456,7 +474,7 @@ pub const UnpackStats = struct {
 pub fn cleanPath(p: []const u8) ?[]const u8 {
     var s = p;
     while (s.len > 0 and s[s.len - 1] == '/') s = s[0 .. s.len - 1];
-    if (s.len == 0 or s.len > 4096 or s[0] == '/') return null;
+    if (s.len == 0 or s.len > max_path or s[0] == '/') return null;
     if (std.mem.indexOfScalar(u8, s, 0) != null) return null;
     var it = std.mem.splitScalar(u8, s, '/');
     while (it.next()) |c| {
@@ -692,6 +710,7 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
         };
         st.entries += 1;
         if (st.entries > o.max_entries) return error.TooManyEntries;
+        if (o.cancel) |c| if (c.load(.acquire)) return error.Canceled;
         const path = cleanPath(h.path) orelse return error.BadPath;
         if (!u.allowed(path)) return error.BadPath;
         const pr = try u.parent(path);
@@ -1062,4 +1081,77 @@ test "archive r205: PAX headers are capped per entry and count against the byte 
     try t.expectError(error.OverBudget, paxCase(dst, 1, 10 * 1024, .{ .max_bytes = 4096 }));
     const us = try paxCase(dst, 1, 10 * 1024, .{});
     try t.expect(us.meta > 10 * 1024 and us.files == 1);
+}
+
+fn xattrBlob(a: std.mem.Allocator, n: usize, vlen: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    const val = try a.alloc(u8, vlen);
+    defer a.free(val);
+    @memset(val, 'v');
+    for (0..n) |i| {
+        try out.print(a, "user.k{d}\x00", .{i});
+        var lb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &lb, @intCast(vlen), .little);
+        try out.appendSlice(a, &lb);
+        try out.appendSlice(a, val);
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "archive r211: the packer refuses what the unpacker would (PAX size, path length)" {
+    const af: i32 = @intCast(linux.memfd_create("arch", 0));
+    defer snap.closeFd(af);
+    const zbuf = try t.allocator.alloc(u8, block_max);
+    defer t.allocator.free(zbuf);
+    var z = try ZstWriter.init(af, zbuf);
+    var st: PackStats = .{};
+    var p: Packer = .{ .gpa = t.allocator, .z = &z, .o = .{}, .st = &st, .data = &.{} };
+    var stx = std.mem.zeroes(linux.Statx);
+    stx.mode = linux.S.IFREG | 0o644;
+    // Over the per-entry PAX cap (20 x 4000 bytes of xattrs): refused,
+    // nothing is written for it.
+    const big = try xattrBlob(t.allocator, 20, 4000);
+    defer t.allocator.free(big);
+    try t.expectError(error.Refused, p.header("big", '0', stx, 0, "", big));
+    // A path the reader refuses (> max_path).
+    const long = try t.allocator.alloc(u8, max_path + 1);
+    defer t.allocator.free(long);
+    @memset(long, 'a');
+    for (1..long.len / 200) |i| long[i * 200] = '/';
+    try t.expectError(error.Refused, p.header(long, '0', stx, 0, "", ""));
+    // Just under the cap: written, and the unpacker takes it back.
+    const fits = try xattrBlob(t.allocator, 15, 4000);
+    defer t.allocator.free(fits);
+    try p.header("fits", '0', stx, 0, "", fits);
+    try z.zeros(1024);
+    try z.finish();
+    var b1: [128]u8 = undefined;
+    const dst_p = try tmpDir(&b1, "sym");
+    defer rmrf(dst_p);
+    const dst = try openD(dst_p);
+    defer snap.closeFd(dst);
+    _ = linux.lseek(af, 0, 0);
+    const us = try unpack(t.allocator, af, dst, .{});
+    try t.expectEqual(@as(u64, 1), us.files);
+}
+
+test "archive r211: pack and unpack stop when canceled" {
+    var b1: [128]u8 = undefined;
+    const src_p = try tmpDir(&b1, "cancel");
+    defer rmrf(src_p);
+    const src = try openD(src_p);
+    defer snap.closeFd(src);
+    try putFile(src, "a", "x");
+    const af: i32 = @intCast(linux.memfd_create("arch", 0));
+    defer snap.closeFd(af);
+    var c: std.atomic.Value(bool) = .init(true);
+    try t.expectError(error.Canceled, pack(t.allocator, src, af, .{ .cancel = &c }));
+    c.store(false, .release);
+    _ = linux.ftruncate(af, 0);
+    _ = linux.lseek(af, 0, 0);
+    _ = try pack(t.allocator, src, af, .{ .cancel = &c });
+    _ = linux.lseek(af, 0, 0);
+    c.store(true, .release);
+    try t.expectError(error.Canceled, unpack(t.allocator, af, src, .{ .cancel = &c }));
 }

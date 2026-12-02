@@ -1783,10 +1783,19 @@ file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_en
 - `offload_after`: an instance evicted (hibernated, nothing running) for
   this long has its `workspace` and `upper` archived to the backend, on a
   worker thread: meanwhile `status`/`list` show it as `transferring`, and
-  resume, destroy, checkpoint ops, exec, turns and processes on it answer
-  `busy`. Once the object is stored, `instances/<name>/offloaded.json`
-  (with the archive's size, sha256 and trees) is written and the local
-  trees are emptied; `status`/`list` then show `offloaded`. The agent home
+  resume, destroy, checkpoint ops, exec, read/write, turns and processes on
+  it answer `busy`. Before the upload an intent record
+  (`instances/<name>/offload-intent.json`) is synced; once the object is
+  stored and its size checked on the backend,
+  `instances/<name>/offloaded.json` (with the archive's size, sha256 and
+  trees) is written and synced with its directory (a failed directory sync
+  fails the offload and keeps the trees), then the local trees are emptied
+  and the intent removed. An intent found without a marker when the daemon
+  starts (a crash between the upload and the marker) has its object
+  deleted. An entry the archive reader would refuse (PAX attributes over
+  64 KiB, a path over 4 KiB) fails the offload; the trees stay. A daemon
+  stop cancels a running transfer between parts (a multipart upload is
+  aborted) and keeps the local trees; `status`/`list` then show `offloaded`. The agent home
   stays local, because it holds credential files. `resume`, or a turn that
   auto-resumes, brings the archive back: its recorded size must be free
   under `host.storage` and `storage_max` (else `limit_reached`); the
@@ -1794,8 +1803,11 @@ file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_en
   replaced or damaged object refuses the resume and changes nothing local
   (the marker stays). Only after the trees are extracted and synced and the
   marker's removal is durable is the remote object deleted. `exec`,
-  processes and uploads into an offloaded instance are refused with a
-  message to resume it; `checkpoint`, `restore` and `fork` too. `destroy`
+  processes, `write`, `read` and uploads into an offloaded instance are
+  refused with a message to resume it (`write --home` is not: the agent
+  home stays local); `checkpoint`, `restore` and `fork` too. A turn or an
+  auto-wake on an offloaded instance starts the download and answers
+  `busy` until it is back. `destroy`
   deletes the remote workspace object after the local destroy committed
   (best effort, logged).
 - S3: requests are signed with AWS SigV4, and the payload hash is the
@@ -1806,9 +1818,10 @@ file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_en
   checks every signature.
 - `backend`, the `s3.*` keys and the credentials are read when the daemon
   starts (a reload reports them as pending until a restart).
-  `offload_after` applies live. Offload runs on a worker thread; export,
-  import and the download on resume still run on the daemon thread, so a
-  large archive holds the daemon for as long as that transfer takes.
+  `offload_after` applies live. Every transfer (offload, export, import,
+  the download on resume) runs on a worker thread with its own copy of the
+  backend settings: the daemon keeps serving, the request that started it
+  waits for its reply, and the instance is `transferring` meanwhile.
 
 ## Session transcript GC (`[gc]`, `pelican gc`)
 

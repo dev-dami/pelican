@@ -7,7 +7,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const snap = @import("snapshot.zig");
 
-pub const Error = error{ OutOfMemory, NotFound, IoFailed, NoSpaceLeft, AccessDenied, BadKey, TooLarge };
+pub const Error = error{ OutOfMemory, NotFound, IoFailed, NoSpaceLeft, AccessDenied, BadKey, TooLarge, Canceled };
 
 pub const Stat = struct { size: u64 };
 pub const Item = struct { key: []const u8, size: u64 };
@@ -30,10 +30,24 @@ fn mapErr(e: anyerror) Error {
 pub const Local = struct {
     gpa: std.mem.Allocator,
     root: i32,
+    /// Set by another thread to stop a put/get between chunks (Canceled).
+    cancel: ?*const std.atomic.Value(bool) = null,
 
     /// `root`: the store dir (an open dir fd, owned by the Local from now on).
     pub fn init(gpa: std.mem.Allocator, root: i32) Local {
         return .{ .gpa = gpa, .root = root };
+    }
+
+    /// A copy with its own dup of the store dir fd.
+    pub fn clone(l: *const Local, gpa: std.mem.Allocator) Error!Local {
+        const r = linux.fcntl(l.root, linux.F.DUPFD_CLOEXEC, 0);
+        if (!ok(r)) return error.IoFailed;
+        return .{ .gpa = gpa, .root = @intCast(r) };
+    }
+
+    fn canceled(l: *const Local) bool {
+        const c = l.cancel orelse return false;
+        return c.load(.acquire);
     }
 
     pub fn deinit(l: *Local) void {
@@ -81,6 +95,7 @@ pub const Local = struct {
             const n = linux.pread(fd, &buf, want, @intCast(off));
             if (linux.errno(n) == .INTR) continue;
             if (!ok(n) or n == 0) return error.IoFailed;
+            if (l.canceled()) return error.Canceled;
             var w: usize = 0;
             while (w < n) {
                 const k = linux.write(out, buf[w..].ptr, n - w);
@@ -93,7 +108,9 @@ pub const Local = struct {
         if (!ok(linux.fsync(out))) return error.IoFailed;
         if (!ok(linux.renameat(p.fd, tmp.ptr, p.fd, p.leaf.ptr))) return error.IoFailed;
         done = true;
-        _ = linux.fsync(p.fd);
+        // The rename is durable only with its dir (review r211): a failed
+        // dir fsync fails the put, so an offload never frees the trees.
+        if (!ok(snap.fsyncDir(p.fd))) return error.IoFailed;
     }
 
     /// At most `max` bytes (more: TooLarge).
@@ -112,6 +129,7 @@ pub const Local = struct {
             if (linux.errno(n) == .INTR) continue;
             if (!ok(n)) return error.IoFailed;
             if (n == 0) break;
+            if (l.canceled()) return error.Canceled;
             if (total +| n > max) return error.TooLarge;
             var w: usize = 0;
             while (w < n) {
@@ -229,4 +247,42 @@ test "local backend: put/get/stat/list/delete" {
     try l.delete("instances/a/workspace.tar.zst");
     try t.expect((try l.stat("instances/a/workspace.tar.zst")) == null);
     try t.expectError(error.NotFound, l.get("instances/zz/workspace.tar.zst", dst, 1 << 20));
+}
+
+test "local backend r211: a failed dir fsync fails the put; cancel stops it; clone owns its fd" {
+    const t = std.testing;
+    var rnd: [8]u8 = undefined;
+    _ = linux.getrandom(&rnd, rnd.len, 0);
+    var pb: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&pb, "/tmp/pelican-local-r211-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try t.expect(ok(linux.mkdirat(linux.AT.FDCWD, dir, 0o700)));
+    const root = try snap.openDir(linux.AT.FDCWD, dir.ptr);
+    var l = Local.init(t.allocator, root);
+    defer {
+        snap.clearTree(t.allocator, l.root) catch {};
+        l.deinit();
+        _ = linux.unlinkat(linux.AT.FDCWD, dir, linux.AT.REMOVEDIR);
+    }
+    const src: i32 = @intCast(linux.memfd_create("src", 0));
+    defer snap.closeFd(src);
+    _ = linux.write(src, "payload!", 8);
+    snap.test_fail_dir_fsync = true;
+    const r = l.put("instances/a/workspace.tar.zst", src, 8);
+    snap.test_fail_dir_fsync = false;
+    try t.expectError(error.IoFailed, r);
+    // writeAtomic: the same rule.
+    snap.test_fail_dir_fsync = true;
+    const w = snap.writeAtomic(l.root, "marker.json", "{}", 0o600);
+    snap.test_fail_dir_fsync = false;
+    try t.expectError(error.IoFailed, w);
+    // Canceled between chunks.
+    var c: std.atomic.Value(bool) = .init(true);
+    l.cancel = &c;
+    try t.expectError(error.Canceled, l.put("instances/a/x.tar.zst", src, 8));
+    l.cancel = null;
+    // A clone works after the original's fd is gone.
+    var cl = try l.clone(t.allocator);
+    defer cl.deinit();
+    try cl.put("instances/a/y.tar.zst", src, 8);
+    try t.expectEqual(@as(u64, 8), (try cl.stat("instances/a/y.tar.zst")).?.size);
 }

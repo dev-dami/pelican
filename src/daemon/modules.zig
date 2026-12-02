@@ -250,8 +250,18 @@ pub const Modules = struct {
     plug: ?store.backend.Backend = null,
     /// p6-store: the next offload pass (offload.tick).
     plug_next_ms: i64 = 0,
-    /// p6-store: the offload transfer running on a worker thread (offload.Job).
-    xfer: ?*offload_mod.Job = null,
+    /// p6-store: transfers running on worker threads (offload.Job): at
+    /// most one offload, plus resume downloads and checkpoint export /
+    /// import with a deferred reply. Their instances are `transferring`.
+    xfers: std.ArrayList(*offload_mod.Job) = .empty,
+    /// p6-store: eventfd a worker rings when its job is done (the server
+    /// polls it and asks for the deferred replies); -1 = not made yet.
+    xfer_efd: i32 = -1,
+    /// p6-store: the token of the client request being served whose reply
+    /// may be deferred (resume of an offloaded instance); 0 = none.
+    defer_token: u64 = 0,
+    /// p6-store: offload intents left by a crash were swept (offload.zig).
+    intents_swept: bool = false,
     /// Storage write watch: where the next pass starts (storage.watchPass).
     watch_cursor: usize = 0,
     dispatcher: ?actions.Dispatcher = null,
@@ -3426,6 +3436,9 @@ pub const Modules = struct {
         v.turn_meta = turnMetaVt;
         v.sched_queue = schedQueueVt;
         v.snapshot = snapshotVt;
+        v.deferred_fd = deferredFdVt;
+        v.deferred_take = deferredTakeVt;
+        v.resume_async = resumeAsyncVt;
         v.port = portVt;
         break :blk v;
     };
@@ -3563,6 +3576,44 @@ pub const Modules = struct {
         };
         if (self.stor.entry(name)) |i| i.dirty = true else |_| {}
         return r;
+    }
+
+    fn deferredFdVt(p: *anyopaque) i32 {
+        return offload_mod.eventFd(me(p));
+    }
+
+    fn deferredTakeVt(p: *anyopaque, a: std.mem.Allocator) []const be.DeferredDone {
+        const self = me(p);
+        self.holdEvents();
+        defer self.releaseEvents();
+        var out: std.ArrayList(be.DeferredDone) = .empty;
+        offload_mod.reap(self, a, &out);
+        return out.items;
+    }
+
+    /// p6-store: `resume` whose storage download (an offloaded instance)
+    /// runs on a worker; the reply is deferred until it is back and the
+    /// resume finished (resumeReply).
+    fn resumeAsyncVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, token: u64) be.Outcome(std.json.Value) {
+        const self = me(p);
+        self.defer_token = token;
+        defer self.defer_token = 0;
+        return self.resumeReply(a, name);
+    }
+
+    /// The reply object of a `resume`: {name, state, has_program}.
+    pub fn resumeReply(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome(std.json.Value) {
+        const r = lifecycle(self, a, name, .@"resume");
+        switch (r) {
+            .fail => |f| return .{ .fail = f },
+            .ok => |state| {
+                var o = protocol.Obj.init(a);
+                o.str(a, "name", a.dupe(u8, name) catch "") catch {};
+                o.str(a, "state", state) catch {};
+                if (self.st.get(name)) |_| o.boolean(a, "has_program", self.hasProgram(name)) catch {} else |_| {}
+                return .{ .ok = o.value() };
+            },
+        }
     }
 
     fn snapshotVt(p: *anyopaque, a: std.mem.Allocator, req: be.SnapshotRequest) be.Outcome(std.json.Value) {
@@ -4083,6 +4134,8 @@ pub const Modules = struct {
         const self = me(p);
         if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         _ = self.st.get(name) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
+        // p6-store: an offloaded workspace is on the backend (r211).
+        if (offload_mod.treeRefusal(self, a, name, "read")) |e| return .{ .fail = e };
         const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
         defer fsx.closeFd(ws);
         return fsx.readIn(a, ws, path, offset, max);
@@ -4092,6 +4145,10 @@ pub const Modules = struct {
         const self = me(p);
         if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "write", e);
+        // p6-store: a write into the empty tree of an offloaded instance
+        // would be wiped by the resume (review r211): resume first. The
+        // agent home stays local (`--home`).
+        if (!opts.home) if (offload_mod.treeRefusal(self, a, name, "write")) |e| return .{ .fail = e };
         // Soft quota: no growth while over, nor a write that would pass the
         // limit; an empty write (truncate) is how space comes back.
         if (data.len > 0) {
@@ -4229,8 +4286,14 @@ pub const Modules = struct {
         if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
         if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
         if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
-        // p6-store: an offloaded workspace comes back first (admission inside).
-        if (offload_mod.restore(self, a, name)) |r| return be.fail(S, r.code, r.msg);
+        // p6-store: an offloaded workspace comes back first (admission
+        // inside), on a worker: a client `resume` waits for it (deferred
+        // reply, then this runs again); any other caller answers busy.
+        switch (offload_mod.startRestore(self, a, name, self.defer_token)) {
+            .none => {},
+            .refused => |r| return be.fail(S, r.code, r.msg),
+            .started => return if (self.defer_token != 0) be.deferred(S) else be.fail(S, protocol.code.busy, offload_mod.restoringMessage(a, name)),
+        }
         if (self.storageRefusal(a, name, "resume")) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         if (self.hostStorageRefusal(a, "resume", false)) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         self.stor.reserve(name);

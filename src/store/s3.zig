@@ -25,7 +25,7 @@ const proxy = @import("../egress/proxy.zig");
 const gateway = @import("../egress/gateway.zig");
 const IpAddress = std.Io.net.IpAddress;
 
-pub const Error = error{ OutOfMemory, NotFound, Unreachable, Timeout, Refused, BadResponse, IoFailed, NoSpaceLeft, Tls, BadConfig, TooLarge };
+pub const Error = error{ OutOfMemory, NotFound, Unreachable, Timeout, Refused, BadResponse, IoFailed, NoSpaceLeft, Tls, BadConfig, TooLarge, Canceled };
 
 pub const Creds = struct {
     access_key: []const u8,
@@ -341,10 +341,62 @@ pub const S3 = struct {
     /// Diagnostic of the last failure (status line or S3 error code), for messages.
     last_error: [160]u8 = undefined,
     last_error_len: usize = 0,
+    /// The strings of `o` belong to this client (initOwned).
+    owned: bool = false,
+    /// Set by another thread to stop a transfer between parts (review
+    /// r211): the multipart upload is aborted and the call fails Canceled.
+    cancel: ?*const std.atomic.Value(bool) = null,
 
+    /// The client set from `o`, whose strings it borrows (the caller keeps
+    /// them alive; tests).
     pub fn init(gpa: std.mem.Allocator, o: Options) Error!S3 {
         const ep = parseEndpoint(o.endpoint) orelse return error.BadConfig;
         return .{ .gpa = gpa, .o = o, .ep = ep };
+    }
+
+    /// The client with deep copies (in `gpa`) of every string of `o`, the
+    /// credentials included: it outlives the config it was built from (a
+    /// reload frees the config arena; review r211). `deinit` frees them.
+    pub fn initOwned(gpa: std.mem.Allocator, o: Options) Error!S3 {
+        if (parseEndpoint(o.endpoint) == null) return error.BadConfig;
+        var c = o;
+        var done: usize = 0;
+        const fields = .{ "endpoint", "bucket", "region", "prefix" };
+        errdefer {
+            inline for (fields, 0..) |f, i| if (i < done) gpa.free(@field(c, f));
+        }
+        inline for (fields) |f| {
+            @field(c, f) = try gpa.dupe(u8, @field(o, f));
+            done += 1;
+        }
+        const ak = try gpa.dupe(u8, o.creds.access_key);
+        errdefer gpa.free(ak);
+        const sk = try gpa.dupe(u8, o.creds.secret_key);
+        c.creds = .{ .access_key = ak, .secret_key = sk };
+        return .{ .gpa = gpa, .o = c, .ep = parseEndpoint(c.endpoint).?, .owned = true };
+    }
+
+    /// An independent copy (its own strings and error buffer), for a worker
+    /// thread.
+    pub fn clone(s: *const S3, gpa: std.mem.Allocator) Error!S3 {
+        return initOwned(gpa, s.o);
+    }
+
+    pub fn deinit(s: *S3) void {
+        if (!s.owned) return;
+        std.crypto.secureZero(u8, @constCast(s.o.creds.secret_key));
+        s.gpa.free(s.o.creds.access_key);
+        s.gpa.free(s.o.creds.secret_key);
+        s.gpa.free(s.o.endpoint);
+        s.gpa.free(s.o.bucket);
+        s.gpa.free(s.o.region);
+        s.gpa.free(s.o.prefix);
+        s.owned = false;
+    }
+
+    fn canceled(s: *const S3) bool {
+        const c = s.cancel orelse return false;
+        return c.load(.acquire);
     }
 
     pub fn lastError(s: *const S3) []const u8 {
@@ -532,6 +584,7 @@ pub const S3 = struct {
                     const r = linux.pread(f.fd, &buf, want, @intCast(off));
                     if (linux.errno(r) == .INTR) continue;
                     if (linux.errno(r) != .SUCCESS or r == 0) return error.IoFailed;
+                    if (s.canceled()) return error.Canceled;
                     w.writeAll(buf[0..r]) catch return s.ioFail("send");
                     off += r;
                     left -= r;
@@ -634,6 +687,7 @@ pub const S3 = struct {
 
     fn sinkBytes(s: *S3, a: std.mem.Allocator, b: []const u8, to_file: ?i32, mem: *std.ArrayList(u8), cap: u64, resp: *Resp) Error!void {
         if (to_file) |fd| {
+            if (s.canceled()) return error.Canceled;
             if (resp.written +| b.len > cap) {
                 s.setError("object grew past the {d} bytes admitted", .{cap});
                 return error.TooLarge;
@@ -687,6 +741,8 @@ pub const S3 = struct {
         }
         while (off < size) : (part += 1) {
             if (part > 10_000) return error.BadConfig;
+            // Canceled (daemon stop): the errdefer aborts the upload.
+            if (s.canceled()) return error.Canceled;
             const len = @min(s.o.part_size, size - off);
             var pb: [12]u8 = undefined;
             const pn = std.fmt.bufPrint(&pb, "{d}", .{part}) catch unreachable;
@@ -1001,4 +1057,28 @@ test "s3 r205: GET is refused past the admitted size (Content-Length and streame
         _ = linux.statx(out, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stx);
         try t.expect(stx.size <= 50);
     }
+}
+
+test "s3 r211: initOwned / clone keep their own copies of every config string" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    const a = ar.allocator();
+    const o: Options = .{
+        .endpoint = try a.dupe(u8, "http://127.0.0.1:9000"),
+        .bucket = try a.dupe(u8, "bkt"),
+        .region = try a.dupe(u8, "us-east-1"),
+        .prefix = try a.dupe(u8, "pre/"),
+        .creds = .{ .access_key = try a.dupe(u8, "AK"), .secret_key = try a.dupe(u8, "SK") },
+    };
+    var s = try S3.initOwned(t.allocator, o);
+    defer s.deinit();
+    var c = try s.clone(t.allocator);
+    // The config arena goes (a reload): both clients keep working values.
+    @memset(@constCast(o.bucket), 'X');
+    ar.deinit();
+    c.deinit();
+    try t.expectEqualStrings("bkt", s.o.bucket);
+    try t.expectEqualStrings("pre/", s.o.prefix);
+    try t.expectEqualStrings("127.0.0.1", s.ep.host);
+    try t.expectEqualStrings("SK", s.o.creds.secret_key);
+    try t.expectError(error.BadConfig, S3.initOwned(t.allocator, .{ .endpoint = "ftp://x", .bucket = "b", .region = "r", .creds = .{ .access_key = "a", .secret_key = "s" } }));
 }

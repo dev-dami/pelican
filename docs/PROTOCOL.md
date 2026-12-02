@@ -1018,8 +1018,13 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
   `"transferring"`), `offload_bytes` and `offload_backend` when the
   instance's trees are on (or going to) the storage backend; the CLI's
   STATE column then shows that word. Ops on a `transferring` instance
-  answer `busy`; exec, processes and uploads into an offloaded one answer
-  `invalid_state` (resume first).
+  answer `busy`; exec, processes, `read`, `write` and uploads into an
+  offloaded one answer `invalid_state` (resume first).
+- p6-store: `resume` of an offloaded instance and `checkpoint` `export` /
+  `import` reply when their transfer is done (it runs on a daemon worker;
+  other connections are served meanwhile). The connection that asked reads
+  no further request until that reply is sent, so pipelined requests keep
+  their order.
 
 ### port.forward, port.close, port.list (feature `ports`, card dx-net)
 
