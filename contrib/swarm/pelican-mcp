@@ -42,6 +42,7 @@ CLAUDE_MODEL = os.environ.get("PELICAN_MCP_CLAUDE_MODEL", "")
 # config through --settings, so the model keeps its tools.
 CODEX_CATALOG = os.environ.get("PELICAN_MCP_CODEX_CATALOG", "")
 CATALOG_IN = ".pelican-models.json"
+LOG = os.environ.get("PELICAN_MCP_LOG") == "1"  # --http: one stderr line per request method
 out_lock = threading.Lock()
 
 
@@ -237,6 +238,11 @@ def serve_http(addr):
             except ValueError:
                 return self._send(400)
             msgs = msg if isinstance(msg, list) else [msg]
+            if LOG:
+                for m in msgs:
+                    if isinstance(m, dict) and m.get("method"):
+                        sys.stderr.write(f"{time.strftime('%H:%M:%S')} {self.client_address[0]} {m['method']}\n")
+                        sys.stderr.flush()
             out = [r for r in (reply(m) for m in msgs if isinstance(m, dict)) if r is not None]
             if not out:
                 return self._send(202)
