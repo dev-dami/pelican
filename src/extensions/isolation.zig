@@ -39,6 +39,7 @@ pub fn resolveIn(arena: std.mem.Allocator, parsed: extconfig.Parsed, name: []con
         if (!std.mem.eql(u8, e.name, name)) continue;
         if (!e.enabled) return mk(arena, "[extensions.{s}] is disabled (enabled = false)", .{name});
         if (e.command.len == 0) return mk(arena, "[extensions.{s}] has no command", .{name});
+        if (e.privileged) return mk(arena, "[extensions.{s}]: {s}", .{ name, privileged_removed });
         const exe = proc.resolveExe(arena, e.command[0], e.base_dir, path_env) catch
             return mk(arena, "[extensions.{s}] command '{s}' is not an executable file", .{ name, e.command[0] });
         const argv = arena.dupe([]const u8, e.command) catch return mk(arena, "out of memory", .{});
@@ -52,7 +53,6 @@ pub fn resolveIn(arena: std.mem.Allocator, parsed: extconfig.Parsed, name: []con
             .argv = argv,
             .env = env,
             .timeout_ms = e.timeout_ms,
-            .privileged = e.privileged,
         } };
     }
     for (parsed.skipped) |why| if (std.mem.indexOf(u8, why, name) != null)
@@ -60,7 +60,67 @@ pub fn resolveIn(arena: std.mem.Allocator, parsed: extconfig.Parsed, name: []con
     return mk(arena, "no [extensions.{s}] in pelican.toml or extensions.d", .{name});
 }
 
-/// Why an `[isolation] backend` cannot run under `euid`, or null. An
+/// Why a helper cannot be `privileged` (removed in v0.6).
+pub const privileged_removed = "privileged isolation helpers were removed in v0.6: a helper runs as the sandbox user with no capabilities";
+
+/// The load-time refusal for `[isolation] backend = "extension:<name>"`
+/// when `[extensions.<name>]` sets `privileged`, else null.
+pub fn privilegedRefusal(arena: std.mem.Allocator, io: std.Io, config_dir: []const u8, backend: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, backend, "extension:")) return null;
+    const name = backend["extension:".len..];
+    var d: extconfig.Diag = .{};
+    var file: []const u8 = "";
+    const parsed = extconfig.load(arena, io, config_dir, &d, &file) catch return null;
+    for (parsed.extensions) |e| {
+        if (std.mem.eql(u8, e.name, name) and e.privileged)
+            return std.fmt.allocPrint(arena, "[extensions.{s}]: {s}", .{ name, privileged_removed }) catch privileged_removed;
+    }
+    return null;
+}
+
+/// Whether the cgroup2 mount that holds `path` (the longest cgroup2 mount
+/// point that is a prefix of it, per /proc/self/mountinfo text) has the
+/// `nsdelegate` super option. Without it a helper's cgroup namespace does
+/// not stop it from moving itself out of its cgroup.
+pub const Nsdelegate = enum { yes, no, no_mount };
+
+pub fn cgroupNsdelegate(mountinfo: []const u8, path: []const u8) Nsdelegate {
+    var best_len: usize = 0;
+    var found = false;
+    var has = false;
+    var lines = std.mem.splitScalar(u8, mountinfo, '\n');
+    while (lines.next()) |line| {
+        // id parent maj:min root mountpoint opts [optional...] - fstype source superopts
+        const sep = std.mem.indexOf(u8, line, " - ") orelse continue;
+        var pre = std.mem.tokenizeScalar(u8, line[0..sep], ' ');
+        var i: usize = 0;
+        var mp: []const u8 = "";
+        while (pre.next()) |f| : (i += 1) if (i == 4) {
+            mp = f;
+            break;
+        };
+        if (mp.len == 0) continue;
+        var post = std.mem.tokenizeScalar(u8, line[sep + 3 ..], ' ');
+        const fstype = post.next() orelse continue;
+        if (!std.mem.eql(u8, fstype, "cgroup2")) continue;
+        _ = post.next();
+        const super = post.next() orelse "";
+        const under = std.mem.eql(u8, mp, "/") or (std.mem.startsWith(u8, path, mp) and (path.len == mp.len or path[mp.len] == '/'));
+        if (!under) continue;
+        if (found and mp.len < best_len) continue;
+        found = true;
+        best_len = mp.len;
+        has = false;
+        var opts = std.mem.splitScalar(u8, super, ',');
+        while (opts.next()) |o| if (std.mem.eql(u8, o, "nsdelegate")) {
+            has = true;
+        };
+    }
+    if (!found) return .no_mount;
+    return if (has) .yes else .no;
+}
+
+/// Why `[isolation] backend` cannot run under `euid`, or null. An
 /// extension backend needs a root daemon (p6-iso-r1): rootless, its helper
 /// and workload would run as the uid that owns the delegated cgroup tree
 /// and could move themselves out of the instance cgroup.
@@ -85,7 +145,7 @@ pub fn describeCaps(arena: std.mem.Allocator, declared: Caps, verified: Caps) []
         out.appendSlice(arena, it[0]) catch {};
         if (!it[2]) out.appendSlice(arena, " (claimed, unverified: not used)") catch {};
     }
-    if (out.items.len == 0) return "none (no namespaces of its own: network deny is enforced by seccomp, unix_sockets needs an own mount ns and is refused; the core gives a netns where one is needed)";
+    if (out.items.len == 0) return "none (no namespaces of its own: network deny is enforced by seccomp, unix_sockets is refused on extension backends)";
     return out.items;
 }
 
@@ -113,6 +173,34 @@ test "describeCaps marks unverified claims" {
     const s = describeCaps(ab.allocator(), .{ .own_netns = true, .own_pidns = true }, .{ .own_pidns = true });
     try std.testing.expectEqualStrings("own pid ns, own net ns (claimed, unverified: not used)", s);
     try std.testing.expect(std.mem.startsWith(u8, describeCaps(ab.allocator(), .{}, .{}), "none"));
+}
+
+test "cgroupNsdelegate: the cgroup2 mount that holds the path decides" {
+    const mi =
+        \\24 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
+        \\33 24 0:28 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:9 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot
+        \\40 33 0:30 / /sys/fs/cgroup/other rw,relatime - cgroup2 cgroup2 rw
+        \\
+    ;
+    try std.testing.expectEqual(Nsdelegate.yes, cgroupNsdelegate(mi, "/sys/fs/cgroup/pelican/base"));
+    try std.testing.expectEqual(Nsdelegate.no, cgroupNsdelegate(mi, "/sys/fs/cgroup/other/x"));
+    try std.testing.expectEqual(Nsdelegate.yes, cgroupNsdelegate(mi, "/sys/fs/cgroup"));
+    // "/sys/fs/cgroup/otherx" is not below ".../other".
+    try std.testing.expectEqual(Nsdelegate.yes, cgroupNsdelegate(mi, "/sys/fs/cgroup/otherx"));
+    const plain = "33 24 0:28 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw,memory_recursiveprot\n";
+    try std.testing.expectEqual(Nsdelegate.no, cgroupNsdelegate(plain, "/sys/fs/cgroup/pelican"));
+    // nsdelegate as a per-mount option is not the super option.
+    try std.testing.expectEqual(Nsdelegate.no, cgroupNsdelegate("33 24 0:28 / /sys/fs/cgroup rw,nsdelegate - cgroup2 cgroup2 rw\n", "/sys/fs/cgroup/p"));
+    try std.testing.expectEqual(Nsdelegate.no_mount, cgroupNsdelegate("24 1 8:2 / / rw - ext4 /dev/sda2 rw\n", "/sys/fs/cgroup/p"));
+}
+
+test "resolveIn: a privileged helper is refused with the v0.6 message" {
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    const exts = [_]extconfig.ExtConfig{.{ .name = "iso", .command = &.{"/bin/sh"}, .privileged = true }};
+    const r = resolveIn(a, .{ .extensions = &exts }, "iso", "/usr/bin:/bin");
+    try std.testing.expect(std.mem.indexOf(u8, r.problem, "privileged isolation helpers were removed in v0.6: a helper runs as the sandbox user with no capabilities") != null);
 }
 
 test "rootlessRefusal: extension backends need root; namespaces never refused" {

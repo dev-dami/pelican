@@ -464,6 +464,11 @@ pub const Modules = struct {
             m.say("config: {s}: {s}", .{ configFile(pa, paths), why });
             return error.InvalidConfig;
         }
+        // p6-iso-r2: no privileged helper mode.
+        if (ext_isolation.privilegedRefusal(pa, io, paths.config_dir, m.cfg.isolation.backend)) |why| {
+            m.say("config: {s}: {s}", .{ configFile(pa, paths), why });
+            return error.InvalidConfig;
+        }
         // runtime.data_dir (flag > env > config > default). Instances left
         // under the old default dir would vanish from view: refused.
         switch (pickDataDir(io, paths, m.cfg.runtime.data_dir)) {
@@ -783,6 +788,22 @@ pub const Modules = struct {
             .available => |b| b,
             .unavailable => |why| return self.degrade(try std.fmt.allocPrint(pa, "cgroup: {s}; instances run without memory limits", .{why})),
         };
+        // p6-iso-r2: an extension backend's helpers stay in their cgroup
+        // only because the cgroup2 mount has nsdelegate (their cgroup
+        // namespace is then a delegation boundary, even for root).
+        if (config.isolationExtension(self.cfg.isolation.backend) != null) {
+            // procfs files stat as size 0: read in a loop.
+            const mi_buf = try self.gpa.alloc(u8, 1 << 20);
+            defer self.gpa.free(mi_buf);
+            const mi = @import("../platform/sys.zig").readSmall("/proc/self/mountinfo", mi_buf) orelse "";
+            switch (ext_isolation.cgroupNsdelegate(mi, base.path)) {
+                .yes => {},
+                .no, .no_mount => |r| {
+                    self.say("cgroup: [isolation] backend = \"{s}\" needs the cgroup2 mount that holds {s} to have the nsdelegate option ({s}); without it a helper could move itself out of its cgroup. Mount it with nsdelegate (systemd does by default: mount -o remount,nsdelegate /sys/fs/cgroup), or use backend = \"namespaces\"; refusing to start", .{ self.cfg.isolation.backend, base.path, if (r == .no) "not set" else "no cgroup2 mount found in /proc/self/mountinfo" });
+                    return error.CgroupNotOwned;
+                },
+            }
+        }
         var b = base;
         b.deployment = self.st.abs_dir;
         const tree = cgroup.setup(pa, b, self.hostLimits(self.cfg)) catch |e| {
@@ -1034,8 +1055,8 @@ pub const Modules = struct {
                 const hp = pa.create(iso_backend.ExtHelper) catch return;
                 hp.* = h;
                 self.iso.ext = hp;
-                const drop: ?HostIds = if (linux.geteuid() == 0 and !h.privileged) self.sandbox else null;
-                if (linux.geteuid() == 0 and !h.privileged and drop == null) {
+                const drop: ?HostIds = if (linux.geteuid() == 0) self.sandbox else null;
+                if (linux.geteuid() == 0 and drop == null) {
                     self.iso.probe_error = std.fmt.allocPrint(pa, "as root the helper runs as user '{s}' (security.sandbox_user), which does not exist", .{self.sandboxName()}) catch "no sandbox user";
                 } else {
                     const pr = iso_backend.ext.probe(pa, hp, if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null);
@@ -1085,25 +1106,19 @@ pub const Modules = struct {
             self.setLaunchDiag("instance {s}: network '{s}' (mode isolated: egress proxy, forwards) is not wired into extension isolation backends (backend {s}); use a network with mode = \"deny\" or \"host\"", .{ name, pname, label });
             return error.NetworkUnsupported;
         }
-        if (pol.unix_sockets and !caps.own_mountns) {
-            self.setLaunchDiag("instance {s}: network '{s}': unix_sockets = true needs an own mount namespace, which isolation backend {s} does not give (verified caps: {s})", .{ name, pname, label, ext_isolation.describeCaps(a, self.iso.declared, caps) });
+        if (pol.unix_sockets) {
+            self.setLaunchDiag("instance {s}: network '{s}': unix_sockets = true is refused on extension isolation backends (backend {s}): the core cannot verify the helper's mount boundary before the helper runs; use backend = \"namespaces\" or a network without unix_sockets", .{ name, pname, label });
             return error.UnixSocketsUnsupported;
         }
-        // The network is the core's, decided before the helper exists
-        // (p6-iso-r1): host = the host netns (the policy); deny = the
-        // no-socket filter from the helper's first instruction, or, with
-        // unix_sockets, the instance's own netns the core makes (abstract
-        // sockets are per netns) under the unix filter. A helper's own
-        // netns claim is never relied on.
-        const own_netns = pol.mode != .host and pol.unix_sockets;
-        const filter: isolation.seccomp.NetFilter = switch (pol.mode) {
-            .host => if (pol.unix_sockets) .with_unix else .no_unix,
-            else => if (own_netns) .with_unix else .no_sockets,
-        };
+        // The network is the core's, decided before the helper exists: host
+        // = the host netns (the policy) under the no-unix filter; deny =
+        // the no-socket filter from the helper's first instruction. A
+        // helper's own netns claim is never relied on.
+        const filter: isolation.seccomp.NetFilter = if (pol.mode == .host) .no_unix else .no_sockets;
         var expect = caps;
         expect.own_netns = false;
         var drop: ?HostIds = null;
-        if (linux.geteuid() == 0 and !h.privileged) {
+        if (linux.geteuid() == 0) {
             const rec: ?HostIds = if (self.host_ids.get(name)) |hi| (if (hi.uid != 0 and hi.gid != 0) hi else null) else null;
             const ids = rec orelse self.sandbox orelse {
                 const n = self.sandboxName();
@@ -1126,7 +1141,6 @@ pub const Modules = struct {
             .workspace = ws,
             .cwd = ls.cwd,
             .cgroup_fd = fd,
-            .own_netns = own_netns,
             .drop = if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null,
             .filter = filter,
             .rlimits = try std.mem.concat(a, isolation.Rlimit, &.{ try fsizeRlimit(a, self.fsizeLimit(name)), x.rlimits }),

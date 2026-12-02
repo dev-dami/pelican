@@ -11,41 +11,45 @@
 //!     namespace is rooted there, and cgroupfs is mounted nsdelegate, so
 //!     nothing it starts can migrate out (even as root); a failed start
 //!     kills that cgroup only, never the rest of the instance;
-//!   - its network namespace is the core's decision, made before it
-//!     exists: the instance's own (created by the core, joined by every
-//!     exec, recorded by inode) or none, then the no-socket filter applies
-//!     from its first instruction;
+//!   - it has no network namespace of its own from the core: the no-socket
+//!     (or no-unix) seccomp filter applies from its first instruction;
+//!     `security.unix_sockets` is refused on extension backends (the mount
+//!     boundary cannot be verified before the helper runs);
 //!   - stdio is the process's stdio; fd 3 is a control socket;
 //!   - rlimits, RLIMIT_CORE=0, uid/gid drop to the instance's sandbox ids
-//!     (owners of nothing in cgroupfs). A `privileged` helper keeps root
-//!     but loses CAP_SYS_ADMIN (no setns back into the host's cgroup or
-//!     net namespace), CAP_SYS_PTRACE, CAP_SYS_MODULE, CAP_SYS_RAWIO and
-//!     CAP_BPF from its bounding, permitted, effective, inheritable and
-//!     ambient sets; no_new_privs and the seccomp filter the core selected;
-//!   - argv = the extension command followed by the workload argv (a
-//!     privileged helper: the command only); env = the extension's env +
-//!     PELICAN_ISOLATION_OP / PELICAN_EXT_NAME / PELICAN_PROTOCOL, never
-//!     the client's; cwd = the workspace (O_PATH|O_NOFOLLOW, the client's
-//!     subdir resolved with openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS),
-//!     or "/" for a privileged helper.
+//!     (owners of nothing in cgroupfs), so the helper holds no capability;
+//!     no_new_privs and the seccomp filter the core selected. There is no
+//!     privileged mode (removed in v0.6);
+//!   - argv = the extension command followed by the workload argv; env =
+//!     the extension's env + PELICAN_ISOLATION_OP / PELICAN_EXT_NAME /
+//!     PELICAN_PROTOCOL, never the client's; cwd = the workspace
+//!     (O_PATH|O_NOFOLLOW, the client's subdir resolved with openat2
+//!     RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS).
 //! Protocol on fd 3 (docs/EXTENSIONS.md "Capability isolation"), all of it
 //! (exec status, request, reply) under one deadline, the extension's
 //! timeout, on a non-blocking socket:
 //!   daemon -> {"pelican":1,"type":"isolation","op":"launch"|"join",...}
 //!   helper -> {"pelican":1,"type":"isolation_result","ok":true}
-//!   daemon freezes the helper's cgroup, checks every process in it (each
-//!     pinned by pidfd, its /proc dir confirmed by a signal 0 after the
-//!     reads) has the namespaces the verified caps promise and the
-//!     instance's recorded netns, thaws it, then sends
+//!   daemon freezes the helper's cgroup, checks every process in it and
+//!     every thread of each (each process pinned by pidfd, its /proc dir
+//!     confirmed by a signal 0 after the reads): the namespaces the
+//!     verified caps promise, and every thread in its process's namespaces.
+//!     The check is a snapshot taken while frozen; later forks inherit the
+//!     verified namespaces, and the seccomp filter plus the lack of any
+//!     capability keep a process from joining host namespaces. The daemon
+//!     thaws it (a failed thaw kills the leaf and refuses), then sends
 //!     {"pelican":1,"type":"go"}\n followed by the workload env as
-//!     NUL-terminated KEY=VALUE entries, and shuts its end down (EOF ends
-//!     the env; a leaked fd 3 is dead). The helper closes fd 3 and runs the
-//!     workload; its exit status is the process's.
+//!     NUL-terminated KEY=VALUE entries (at most 1 MiB and 4096 entries),
+//!     and shuts its write end down (EOF ends the env; a leaked fd 3 is
+//!     dead). The helper replies {"type":"env_ok"}\n within the deadline,
+//!     else the launch is refused and the leaf killed, then closes fd 3 and
+//!     runs the workload; its exit status is the process's.
 //! Probe (daemon start): op "probe", the helper answers a protocol v1
 //! `hello` with `"capabilities":["isolation"]` and an `isolation` object of
 //! claimed caps; each claim is kept only if the probe process's namespace
 //! inode really differs from the daemon's.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const iso = @import("root.zig");
 const sys = @import("sys.zig");
@@ -66,6 +70,12 @@ pub const tag: u64 = 1 << 63;
 pub const max_line: usize = 64 * 1024;
 /// Most processes one helper cgroup may hold at verification.
 pub const max_verify: usize = 512;
+/// Most threads verified across the helper cgroup's processes.
+pub const max_threads: usize = 4096;
+/// The workload env sent after go: at most this many bytes (each KEY=VALUE
+/// plus its NUL) and entries, in all.
+pub const max_env_bytes: usize = 1 << 20;
+pub const max_env_entries: usize = 4096;
 
 /// One `[extensions.<name>]` resolved for helper use.
 pub const Helper = struct {
@@ -78,9 +88,6 @@ pub const Helper = struct {
     /// "KEY=value" from the extension's `env`.
     env: []const []const u8 = &.{},
     timeout_ms: u32 = 2000,
-    /// Keep the daemon's uid (root, minus the capabilities above) instead
-    /// of the instance's sandbox ids.
-    privileged: bool = false,
 };
 
 pub const Op = enum { probe, launch, join };
@@ -96,10 +103,8 @@ pub const Launch = struct {
     cwd: []const u8 = "",
     /// The instance cgroup (required). Dup'ed and kept for joins.
     cgroup_fd: fd_t,
-    /// The core gives the instance a network namespace of its own,
-    /// created here before the helper exists and joined by every exec.
-    own_netns: bool = false,
-    /// Root daemon: the instance's sandbox ids (null = privileged helper).
+    /// Root daemon: the instance's sandbox ids (required as root: a helper
+    /// never runs as root).
     drop: ?struct { uid: u32, gid: u32 } = null,
     /// Selected by the core from the policy (never the helper's say-so).
     filter: seccomp.NetFilter,
@@ -117,10 +122,6 @@ const Plan = struct {
     /// The helper's own cgroup (cgroupns root, frozen for the check,
     /// killed on failure); -1 = none (probe).
     cg: fd_t = -1,
-    /// Network namespace the helper is put in before it runs; -1 = none.
-    netns_fd: fd_t = -1,
-    /// Inode every process must show for its netns (0 = no check).
-    net_ino: u64 = 0,
 };
 
 // ------------------------------------------------------------ registry
@@ -134,9 +135,6 @@ const Entry = struct {
     next: ?*Entry = null,
     helper: *const Helper,
     cgroup_fd: fd_t,
-    /// The instance's own netns (core-made), else -1.
-    netns_fd: fd_t = -1,
-    net_ino: u64 = 0,
     drop: ?struct { uid: u32, gid: u32 },
     filter: seccomp.NetFilter,
     expect: Caps,
@@ -200,7 +198,6 @@ fn unref(id: u64, closing: bool) void {
         break :blk e;
     };
     sys.close(last.cgroup_fd);
-    if (last.netns_fd >= 0) sys.close(last.netns_fd);
     std.heap.page_allocator.destroy(last);
 }
 
@@ -234,18 +231,8 @@ pub fn launch(arena: std.mem.Allocator, h: *const Helper, l: Launch) Error!Child
     e.ws_len = l.workspace.len;
     @memcpy(e.name[0..l.instance.len], l.instance);
     e.name_len = l.instance.len;
-    if (l.own_netns) {
-        e.netns_fd = newNetns() orelse {
-            diagSet(l.diag, "isolation ({s}): cannot create the instance's network namespace", .{h.label});
-            sys.close(e.cgroup_fd);
-            std.heap.page_allocator.destroy(e);
-            return error.SetupFailed;
-        };
-        e.net_ino = fdIno(e.netns_fd) orelse 0;
-    }
-    var c = run(arena, h, .launch, l, .{ .cg = l.cgroup_fd, .netns_fd = e.netns_fd, .net_ino = e.net_ino }) catch |err| {
+    var c = run(arena, h, .launch, l, .{ .cg = l.cgroup_fd }) catch |err| {
         sys.close(e.cgroup_fd);
-        if (e.netns_fd >= 0) sys.close(e.netns_fd);
         std.heap.page_allocator.destroy(e);
         return err;
     };
@@ -262,7 +249,7 @@ pub fn launch(arena: std.mem.Allocator, h: *const Helper, l: Launch) Error!Child
 
 /// `exec` into an extension-backed instance: a join helper in `x.cgroup_fd`
 /// (the exec's own leaf) or in a fresh leaf made below the instance's
-/// cgroup, under the instance's policy and in its netns.
+/// cgroup, under the instance's policy.
 pub fn join(arena: std.mem.Allocator, target: Child, x: Exec) Error!Child {
     const e = ref(target.policy_id) orelse {
         diagSet(x.diag, "isolation: enter: instance was released", .{});
@@ -294,7 +281,6 @@ pub fn join(arena: std.mem.Allocator, target: Child, x: Exec) Error!Child {
         .workspace = ws,
         .cwd = x.cwd,
         .cgroup_fd = leaf,
-        .own_netns = e.netns_fd >= 0,
         .drop = if (e.drop) |d| .{ .uid = d.uid, .gid = d.gid } else null,
         .filter = e.filter,
         .rlimits = x.rlimits orelse &.{},
@@ -303,7 +289,7 @@ pub fn join(arena: std.mem.Allocator, target: Child, x: Exec) Error!Child {
         .stdout = x.stdout,
         .stderr = x.stderr,
         .diag = x.diag,
-    }, .{ .cg = leaf, .netns_fd = e.netns_fd, .net_ino = e.net_ino });
+    }, .{ .cg = leaf });
     made.keep = true;
     keep = true;
     c.policy_id = e.id;
@@ -338,7 +324,7 @@ pub fn relCwd(ws: []const u8, cwd: []const u8) error{InvalidSpec}![]const u8 {
 pub const CwdError = error{ DotDot, Workspace, Subdir, OutOfMemory };
 
 /// The helper's starting directory as an O_PATH fd (caller closes): "/"
-/// for a privileged helper or the probe (`fixed`), else the workspace
+/// for the probe (`fixed`), else the workspace
 /// (opened O_NOFOLLOW) and the client's subdir resolved beneath it with
 /// no symlink anywhere on the way.
 pub fn openCwd(arena: std.mem.Allocator, ws: []const u8, cwd: []const u8, fixed: bool) CwdError!fd_t {
@@ -384,6 +370,11 @@ const HelloMsg = struct {
         own_mountns: bool = false,
         own_netns: bool = false,
     } = null,
+};
+
+const AckMsg = struct {
+    pelican: i64 = 1,
+    type: []const u8 = "",
 };
 
 const ResultMsg = struct {
@@ -461,7 +452,7 @@ pub fn observe(pid: linux.pid_t) Caps {
 }
 
 /// Namespace inodes of one process.
-const Ns = struct { user: u64, mnt: u64, net: u64, pid: u64, pid_children: u64 };
+const Ns = struct { user: u64, mnt: u64, net: u64, pid: u64, pid_children: u64, ipc: u64, uts: u64, cgroup: u64 };
 
 fn nsOf(dfd: fd_t) ?Ns {
     return .{
@@ -471,6 +462,9 @@ fn nsOf(dfd: fd_t) ?Ns {
         .pid = inoAt(dfd, "ns/pid") orelse return null,
         // Absent until the pid ns of a dying process is gone: same as pid.
         .pid_children = inoAt(dfd, "ns/pid_for_children") orelse inoAt(dfd, "ns/pid") orelse return null,
+        .ipc = inoAt(dfd, "ns/ipc") orelse return null,
+        .uts = inoAt(dfd, "ns/uts") orelse return null,
+        .cgroup = inoAt(dfd, "ns/cgroup") orelse return null,
     };
 }
 
@@ -496,15 +490,22 @@ fn inoAt(dfd: fd_t, path: Z) ?u64 {
     return st.ino;
 }
 
-fn fdIno(fd: fd_t) ?u64 {
-    var st: linux.Statx = undefined;
-    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .INO = true }, &st)) != .SUCCESS) return null;
-    return st.ino;
-}
-
 // ------------------------------------------------------------ one helper
 
 fn run(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p: Plan) Error!Child {
+    // The workload env is bounded before anything starts (it is sent after
+    // go, so an oversized one would otherwise stall a verified helper).
+    var env_bytes: usize = 0;
+    var env_n: usize = 0;
+    for (l.env) |kv| {
+        if (std.mem.indexOfScalar(u8, kv, 0) != null) continue;
+        env_n += 1;
+        env_bytes += kv.len + 1;
+    }
+    if (env_n > max_env_entries or env_bytes > max_env_bytes) {
+        diagSet(l.diag, "isolation ({s}): the workload env is {d} entries / {d} bytes; the most an extension backend takes is {d} entries / {d} bytes; refused", .{ h.label, env_n, env_bytes, max_env_entries, max_env_bytes });
+        return error.InvalidSpec;
+    }
     // One deadline for the exec status, the request and the reply.
     const deadline = nowMs() + h.timeout_ms;
     var sp = try spawnHelper(arena, h, op, l, p, deadline);
@@ -543,7 +544,7 @@ fn run(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p: Plan) E
     // The contract, checked by the core on every process the helper has
     // (frozen, so none can fork or change namespaces meanwhile).
     var why: [256]u8 = undefined;
-    if (verifyFrozen(p, sp.pid, l.expect, deadline + 1000, &why)) |reason| {
+    if (verifyFrozen(p, sp.pid, l.expect, deadline, &why)) |reason| {
         diagSet(l.diag, "isolation ({s}): {s}; refused", .{ h.label, reason });
         return error.SetupFailed;
     }
@@ -562,8 +563,27 @@ fn run(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p: Plan) E
             return error.SetupFailed;
         };
     }
-    // EOF ends the env; the helper's fd 3, if it leaks into the workload,
-    // is dead both ways.
+    // EOF ends the env. The helper must then ack it (it has read all of it
+    // and is about to run the workload) within the deadline; no ack, no
+    // launch (the leaf is killed).
+    _ = linux.shutdown(sp.ctl, linux.SHUT.WR);
+    const ack_line = readLine(sp.ctl, &buf, go_deadline) catch |e| {
+        diagSet(l.diag, "isolation ({s}): {s}", .{ h.label, switch (e) {
+            error.Timeout => "no env_ok from the helper within the extension's timeout after the workload env",
+            error.TooLong => "the helper's env_ok is over 64 KiB",
+            error.Closed => "the helper closed its control socket without acknowledging the workload env (env_ok)",
+        } });
+        return error.SetupFailed;
+    };
+    const ack = std.json.parseFromSliceLeaky(AckMsg, arena, ack_line, .{ .ignore_unknown_fields = true }) catch {
+        diagSet(l.diag, "isolation ({s}): the helper's env acknowledgement is not valid JSON", .{h.label});
+        return error.SetupFailed;
+    };
+    if (ack.pelican != 1 or !std.mem.eql(u8, ack.type, "env_ok")) {
+        diagSet(l.diag, "isolation ({s}): expected {{\"type\":\"env_ok\"}} from the helper after the workload env", .{h.label});
+        return error.SetupFailed;
+    }
+    // The helper's fd 3, if it leaks into the workload, is dead both ways.
     _ = linux.shutdown(sp.ctl, linux.SHUT.RDWR);
     sys.close(sp.ctl);
     sp.ctl = -1;
@@ -593,7 +613,7 @@ pub fn encodeRequest(arena: std.mem.Allocator, op: Op, l: Launch) ![]const u8 {
         if (i > 0) try w.writeByte(',');
         try std.json.Stringify.encodeJsonString(s, .{}, w);
     }
-    try w.print("],\"caps\":{{\"own_userns\":{},\"own_pidns\":{},\"own_mountns\":{},\"own_netns\":{}}}}}\n", .{ l.expect.own_userns, l.expect.own_pidns, l.expect.own_mountns, l.expect.own_netns or l.own_netns });
+    try w.print("],\"caps\":{{\"own_userns\":{},\"own_pidns\":{},\"own_mountns\":{},\"own_netns\":{}}}}}\n", .{ l.expect.own_userns, l.expect.own_pidns, l.expect.own_mountns, l.expect.own_netns });
     return aw.written();
 }
 
@@ -604,8 +624,12 @@ const PidSet = struct {
     n: usize = 0,
     over: bool = false,
     err: bool = false,
+    /// Monotonic ms after which the enumeration stops (`late`).
+    deadline: i64 = std.math.maxInt(i64),
+    late: bool = false,
 
     fn add(s: *PidSet, line: []const u8) void {
+        if (nowMs() >= s.deadline) s.late = true;
         const p = std.fmt.parseInt(linux.pid_t, line, 10) catch return;
         if (s.n == s.buf.len) {
             s.over = true;
@@ -618,6 +642,10 @@ const PidSet = struct {
 
 /// Every pid in `dfd`'s cgroup.procs and its descendants' (depth-bounded).
 fn collect(dfd: fd_t, set: *PidSet, depth: u8) void {
+    if (nowMs() >= set.deadline) {
+        set.late = true;
+        return;
+    }
     const L = struct {
         fn each(s: *PidSet, line: []const u8) void {
             s.add(line);
@@ -636,6 +664,10 @@ fn collect(dfd: fd_t, set: *PidSet, depth: u8) void {
                 c.s.over = true;
                 return;
             }
+            if (nowMs() >= c.s.deadline) {
+                c.s.late = true;
+                return;
+            }
             const cfd = cgfs.openDir(c.d, child) catch |e| switch (e) {
                 error.NotFound => return,
                 else => {
@@ -652,6 +684,14 @@ fn collect(dfd: fd_t, set: *PidSet, depth: u8) void {
     };
 }
 
+/// Tests only: make the thaw after a check fail.
+var test_thaw_fails: bool = false;
+
+fn thaw(cg: fd_t) bool {
+    if (builtin.is_test and test_thaw_fails) return false;
+    return setFreeze(cg, false);
+}
+
 fn setFreeze(cg: fd_t, on: bool) bool {
     return sys.writeFileAt(cg, "cgroup.freeze", if (on) "1" else "0") == .SUCCESS;
 }
@@ -666,65 +706,142 @@ fn waitFrozen(cg: fd_t, deadline: i64) bool {
     }
 }
 
-/// null = every process in the helper's cgroup holds; else why not (in
-/// `why`). Freezes `p.cg`, reads each process's namespaces through a
-/// pidfd-pinned /proc dir, thaws.
+/// null = every process (and thread) in the helper's cgroup holds; else why
+/// not (in `why`). Freezes `p.cg`, reads each process's and thread's
+/// namespaces through a pidfd-pinned /proc dir, thaws. Everything, the
+/// enumeration included, is bounded by `deadline` (the handshake's). The
+/// thaw's result is checked: a failed thaw is a refusal (the caller kills
+/// the leaf). The result is a snapshot taken while frozen.
 fn verifyFrozen(p: Plan, leader: linux.pid_t, expect: Caps, deadline: i64, why: []u8) ?[]const u8 {
-    const W = struct {
-        fn f(b: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-            return std.fmt.bufPrint(b, fmt, args) catch "verification failed";
-        }
-    };
     if (p.cg < 0) return "the helper has no cgroup";
-    if (!setFreeze(p.cg, true)) return "cannot freeze the helper's cgroup";
-    defer _ = setFreeze(p.cg, false);
-    if (!waitFrozen(p.cg, deadline)) return "the helper's cgroup did not freeze in time";
-    var set: PidSet = .{};
+    if (!setFreeze(p.cg, true)) {
+        _ = setFreeze(p.cg, false);
+        return "cannot freeze the helper's cgroup";
+    }
+    const bad = verifyWhileFrozen(p, leader, expect, deadline, why);
+    if (!thaw(p.cg)) return bad orelse "cannot thaw the helper's cgroup after the check";
+    return bad;
+}
+
+fn verifyWhileFrozen(p: Plan, leader: linux.pid_t, expect: Caps, deadline: i64, why: []u8) ?[]const u8 {
+    const expired = "the helper's cgroup could not be checked before the handshake deadline";
+    if (!waitFrozen(p.cg, deadline)) return if (nowMs() >= deadline) expired else "the helper's cgroup did not freeze in time";
+    var set: PidSet = .{ .deadline = deadline };
     collect(p.cg, &set, 0);
+    if (set.late) return expired;
     if (set.err) return "cannot list the helper's cgroup";
-    if (set.over) return W.f(why, "the helper's cgroup holds more than {d} processes or nests too deep", .{max_verify});
+    if (set.over) return fmtWhy(why, "the helper's cgroup holds more than {d} processes or nests too deep", .{max_verify});
     if (std.mem.indexOfScalar(linux.pid_t, set.buf[0..set.n], leader) == null) return "the helper is not in the cgroup it was started in";
     const mine = selfNs() orelse return "cannot read the daemon's namespaces";
+    var threads: usize = 0;
     for (set.buf[0..set.n]) |pid| {
-        if (verifyPid(pid, expect, p.net_ino, mine, why)) |r| return r;
+        if (verifyPid(pid, expect, mine, deadline, &threads, why)) |r| return r;
     }
     return null;
 }
 
-/// One process against the policy: pinned by pidfd first, its /proc dir
-/// opened and read, then a signal 0 through the pidfd proves the dir was
-/// that very process (not a reused pid).
-fn verifyPid(pid: linux.pid_t, expect: Caps, net_ino: u64, mine: Ns, why: []u8) ?[]const u8 {
-    const W = struct {
-        fn f(b: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-            return std.fmt.bufPrint(b, fmt, args) catch "verification failed";
+fn fmtWhy(b: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    return std.fmt.bufPrint(b, fmt, args) catch "verification failed";
+}
+
+/// Every thread of one process must be in the process's own namespaces
+/// (a thread may unshare on its own).
+const ThreadCheck = struct {
+    task_fd: fd_t,
+    want: Ns,
+    deadline: i64,
+    threads: *usize,
+    res: enum { ok, late, over, vanished, unreadable, differs } = .ok,
+    tid: [24]u8 = undefined,
+    tid_len: usize = 0,
+
+    fn each(c: *ThreadCheck, name: []const u8) cgfs.Error!void {
+        const stop = error.InvalidArgument;
+        if (nowMs() >= c.deadline) {
+            c.res = .late;
+            return stop;
         }
-    };
+        c.threads.* += 1;
+        if (c.threads.* > max_threads) {
+            c.res = .over;
+            return stop;
+        }
+        const n = @min(name.len, c.tid.len);
+        @memcpy(c.tid[0..n], name[0..n]);
+        c.tid_len = n;
+        var nb: [32]u8 = undefined;
+        const nz = std.fmt.bufPrintZ(&nb, "{s}", .{name}) catch {
+            c.res = .unreadable;
+            return stop;
+        };
+        const rc = linux.openat(c.task_fd, nz, .{ .PATH = true, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) {
+            c.res = .vanished;
+            return stop;
+        }
+        const tfd: fd_t = @intCast(rc);
+        defer sys.close(tfd);
+        const tn = nsOf(tfd) orelse {
+            c.res = .unreadable;
+            return stop;
+        };
+        if (!std.meta.eql(tn, c.want)) {
+            c.res = .differs;
+            return stop;
+        }
+    }
+};
+
+/// One process (and each of its threads) against the policy: pinned by
+/// pidfd first, its /proc dir opened and read, then a signal 0 through the
+/// pidfd proves the dir was that very process (not a reused pid).
+fn verifyPid(pid: linux.pid_t, expect: Caps, mine: Ns, deadline: i64, threads: *usize, why: []u8) ?[]const u8 {
     const pr = linux.pidfd_open(pid, 0);
-    if (linux.errno(pr) != .SUCCESS) return W.f(why, "process {d} of the helper vanished during the check", .{pid});
+    if (linux.errno(pr) != .SUCCESS) return fmtWhy(why, "process {d} of the helper vanished during the check", .{pid});
     const pfd: fd_t = @intCast(pr);
     defer sys.close(pfd);
     var b: [32]u8 = undefined;
     const path = std.fmt.bufPrintZ(&b, "/proc/{d}", .{pid}) catch return "bad pid";
     const rc = linux.open(path, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return W.f(why, "process {d} of the helper vanished during the check", .{pid});
+    if (linux.errno(rc) != .SUCCESS) return fmtWhy(why, "process {d} of the helper vanished during the check", .{pid});
     const dfd: fd_t = @intCast(rc);
     defer sys.close(dfd);
     const n = nsOf(dfd);
+    var tc: ThreadCheck = .{ .task_fd = -1, .want = undefined, .deadline = deadline, .threads = threads };
+    var task_failed = false;
+    if (n) |want| {
+        tc.want = want;
+        const trc = linux.openat(dfd, "task", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(trc) == .SUCCESS) {
+            tc.task_fd = @intCast(trc);
+            cgfs.eachSubdir(tc.task_fd, &tc, ThreadCheck.each) catch {
+                if (tc.res == .ok) task_failed = true;
+            };
+            sys.close(tc.task_fd);
+        } else task_failed = true;
+    }
     if (linux.errno(linux.pidfd_send_signal(pfd, @enumFromInt(0), null, 0)) != .SUCCESS)
-        return W.f(why, "process {d} of the helper vanished during the check", .{pid});
-    const ns = n orelse return W.f(why, "cannot read the namespaces of process {d}", .{pid});
+        return fmtWhy(why, "process {d} of the helper vanished during the check", .{pid});
+    const ns = n orelse return fmtWhy(why, "cannot read the namespaces of process {d}", .{pid});
+    if (task_failed) return fmtWhy(why, "cannot list the threads of process {d}", .{pid});
+    const tid = tc.tid[0..tc.tid_len];
+    switch (tc.res) {
+        .ok => {},
+        .late => return "the helper's threads could not be checked before the handshake deadline",
+        .over => return fmtWhy(why, "the helper's cgroup holds more than {d} threads", .{max_threads}),
+        .vanished => return fmtWhy(why, "thread {s} of process {d} vanished during the check", .{ tid, pid }),
+        .unreadable => return fmtWhy(why, "cannot read the namespaces of thread {s} of process {d}", .{ tid, pid }),
+        .differs => return fmtWhy(why, "thread {s} of process {d} is in namespaces its process is not in", .{ tid, pid }),
+    }
     const seen = differs(ns, mine);
     inline for (.{ "own_userns", "own_pidns", "own_mountns", "own_netns" }) |f| {
         if (@field(expect, f) and !@field(seen, f))
-            return W.f(why, "the helper's caps say {s} but its process {d} does not have it", .{ f, pid });
+            return fmtWhy(why, "the helper's caps say {s} but its process {d} does not have it", .{ f, pid });
     }
-    if (net_ino != 0 and ns.net != net_ino)
-        return W.f(why, "process {d} of the helper is not in the instance's network namespace", .{pid});
     return null;
 }
 
-// ------------------------------------------------------------ cgroup and netns
+// ------------------------------------------------------------ cgroup
 
 const Leaf = struct {
     fd: fd_t = -1,
@@ -772,40 +889,6 @@ fn makeLeaf(parent: fd_t) ?Leaf {
         return lf;
     }
     return null;
-}
-
-/// A fresh network namespace (only loopback, up) as an fd, made by a
-/// short-lived child so the daemon's own threads never change namespace.
-fn newNetns() ?fd_t {
-    const p = sys.pipe(true) catch return null;
-    var args: sys.CloneArgs = .{ .flags = linux.CLONE.NEWNET, .exit_signal = @intFromEnum(linux.SIG.CHLD) };
-    const r = sys.clone3(&args);
-    if (linux.errno(r) != .SUCCESS) {
-        sys.close(p[0]);
-        sys.close(p[1]);
-        return null;
-    }
-    if (r == 0) {
-        _ = sys.loopbackUp();
-        _ = linux.write(p[1], "x", 1);
-        while (true) _ = linux.pause();
-    }
-    sys.close(p[1]);
-    const pid: linux.pid_t = @intCast(r);
-    var one: [1]u8 = undefined;
-    const got = sys.readAll(p[0], &one);
-    sys.close(p[0]);
-    var fd: ?fd_t = null;
-    if (got == 1) {
-        var b: [40]u8 = undefined;
-        if (std.fmt.bufPrintZ(&b, "/proc/{d}/ns/net", .{pid})) |path| {
-            const rc = linux.open(path, .{ .CLOEXEC = true }, 0);
-            if (linux.errno(rc) == .SUCCESS) fd = @intCast(rc);
-        } else |_| {}
-    }
-    _ = linux.kill(pid, .KILL);
-    _ = sys.waitPid(pid) catch {};
-    return fd;
 }
 
 fn pidfdAlive(pidfd: fd_t) enum { running, exited } {
@@ -922,7 +1005,7 @@ const Spawned = struct {
     }
 };
 
-const steps = [_][]const u8{ "", "fd setup", "rlimit", "setgroups", "setgid", "setuid", "no_new_privs", "seccomp", "chdir", "exec", "setsid", "setns (net)", "capabilities" };
+const steps = [_][]const u8{ "", "fd setup", "rlimit", "setgroups", "setgid", "setuid", "no_new_privs", "seccomp", "chdir", "exec", "setsid" };
 
 fn stepOf(comptime n: []const u8) u8 {
     inline for (steps, 0..) |s, i| if (comptime std.mem.eql(u8, s, n)) return i;
@@ -936,36 +1019,6 @@ fn childFail(st: fd_t, comptime step: []const u8, rc: usize) noreturn {
     linux.exit_group(127);
 }
 
-/// Capabilities a privileged (root) helper never keeps: CAP_SYS_ADMIN
-/// (setns back into the host's cgroup or net namespace, mounts),
-/// CAP_SYS_PTRACE (another process's hands), CAP_SYS_MODULE, CAP_SYS_RAWIO,
-/// CAP_BPF.
-pub const dropped_caps = [_]u6{ 21, 19, 16, 17, 39 };
-
-/// Drop `dropped_caps` from the bounding set and E/P/I, clear ambient.
-/// Raw syscalls only (runs in the forked child).
-fn dropPrivCaps() usize {
-    for (dropped_caps) |c| {
-        const r = linux.prctl(@intFromEnum(linux.PR.CAPBSET_DROP), c, 0, 0, 0);
-        if (linux.errno(r) != .SUCCESS) return r;
-    }
-    const ra = linux.prctl(@intFromEnum(linux.PR.CAP_AMBIENT), linux.PR.CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-    if (linux.errno(ra) != .SUCCESS) return ra;
-    var hdr: sys.CapHeader = .{};
-    var data = [2]sys.CapData{ .{}, .{} };
-    const g = linux.syscall2(.capget, @intFromPtr(&hdr), @intFromPtr(&data));
-    if (linux.errno(g) != .SUCCESS) return g;
-    for (dropped_caps) |c| {
-        const m = ~(@as(u32, 1) << @as(u5, @intCast(c % 32)));
-        const d = &data[c / 32];
-        d.effective &= m;
-        d.permitted &= m;
-        d.inheritable &= m;
-    }
-    hdr = .{};
-    return linux.syscall2(.capset, @intFromPtr(&hdr), @intFromPtr(&data));
-}
-
 fn zlist(arena: std.mem.Allocator, items: []const []const u8) ![*:null]const ?Z {
     const out = try arena.allocSentinel(?Z, items.len, null);
     for (items, out) |s, *o| o.* = try arena.dupeZ(u8, s);
@@ -976,10 +1029,9 @@ fn zlist(arena: std.mem.Allocator, items: []const []const u8) ![*:null]const ?Z 
 /// refused by `deadline`.
 fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p: Plan, deadline: i64) Error!Spawned {
     const oom = error.OutOfMemory;
-    // argv: the extension command, then the workload argv. A privileged
-    // helper (root) gets the workload only in the request. The client's env
+    // argv: the extension command, then the workload argv. The client's env
     // reaches no helper's own environment: it follows go on fd 3.
-    const argv_s = if (h.privileged) h.argv else std.mem.concat(arena, []const u8, &.{ h.argv, l.argv }) catch return oom;
+    const argv_s = std.mem.concat(arena, []const u8, &.{ h.argv, l.argv }) catch return oom;
     var env_l: std.ArrayList([]const u8) = .empty;
     var has_path = false;
     for (h.env) |kv| {
@@ -993,7 +1045,7 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p:
     const exe_z = arena.dupeZ(u8, h.exe) catch return oom;
     const argv = zlist(arena, argv_s) catch return oom;
     const envp = zlist(arena, env_l.items) catch return oom;
-    const cwd_fd = openCwd(arena, l.workspace, l.cwd, h.privileged or op == .probe) catch |e| {
+    const cwd_fd = openCwd(arena, l.workspace, l.cwd, op == .probe) catch |e| {
         switch (e) {
             error.DotDot => diagSet(l.diag, "isolation ({s}): cwd '{s}' leaves the workspace (\"..\"); refused", .{ h.label, l.cwd }),
             error.Workspace => diagSet(l.diag, "isolation ({s}): cannot open the instance workspace {s} (a symlink is refused)", .{ h.label, l.workspace }),
@@ -1054,8 +1106,6 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p:
     const drop = l.drop;
     const filter = l.filter;
     const session = op == .probe;
-    const priv = h.privileged;
-    const netns = p.netns_fd;
 
     var pidfd: fd_t = -1;
     var args: sys.CloneArgs = .{
@@ -1081,8 +1131,8 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p:
         const st_r = linux.fcntl(xp[1], linux.F.DUPFD_CLOEXEC, 10);
         if (linux.errno(st_r) != .SUCCESS) linux.exit_group(127);
         const st: fd_t = @intCast(st_r);
-        var hi: [6]fd_t = .{ -1, -1, -1, -1, -1, -1 };
-        const src = [6]fd_t{ child_io[0], child_io[1], child_io[2], sv[1], cwd_fd, netns };
+        var hi: [5]fd_t = .{ -1, -1, -1, -1, -1 };
+        const src = [5]fd_t{ child_io[0], child_io[1], child_io[2], sv[1], cwd_fd };
         for (src, 0..) |fd, i| {
             if (fd < 0) continue;
             const d = linux.fcntl(fd, linux.F.DUPFD, 10);
@@ -1093,18 +1143,14 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p:
             const d = linux.dup2(fd, @intCast(i));
             if (linux.errno(d) != .SUCCESS) childFail(st, "fd setup", d);
         }
-        // Keep the status pipe (cloexec) past close_range at 4, the cwd at
-        // 5 and the netns at 6.
+        // Keep the status pipe (cloexec) past close_range at 4 and the cwd
+        // at 5.
         const cloexec: u32 = @bitCast(linux.O{ .CLOEXEC = true });
         const s4 = linux.dup3(st, 4, cloexec);
         if (linux.errno(s4) != .SUCCESS) childFail(st, "fd setup", s4);
         const s5 = linux.dup3(hi[4], 5, cloexec);
         if (linux.errno(s5) != .SUCCESS) childFail(4, "fd setup", s5);
-        if (hi[5] >= 0) {
-            const s6 = linux.dup3(hi[5], 6, cloexec);
-            if (linux.errno(s6) != .SUCCESS) childFail(4, "fd setup", s6);
-        }
-        _ = linux.close_range(if (hi[5] >= 0) 7 else 6, std.math.maxInt(fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
+        _ = linux.close_range(6, std.math.maxInt(fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
         sys.resetSignals();
         var empty = std.mem.zeroes(linux.sigset_t);
         _ = linux.sigprocmask(linux.SIG.SETMASK, &empty, null);
@@ -1117,14 +1163,7 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p:
             const lr = linux.setrlimit(res, v);
             if (linux.errno(lr) != .SUCCESS) childFail(4, "rlimit", lr);
         }
-        // The core's network namespace, before anything of the helper runs.
-        if (hi[5] >= 0) {
-            const sn = linux.setns(6, linux.CLONE.NEWNET);
-            if (linux.errno(sn) != .SUCCESS) childFail(4, "setns (net)", sn);
-            _ = linux.close(6);
-        }
-        // The cwd the core resolved (beneath the workspace, no symlinks;
-        // "/" for a privileged helper).
+        // The cwd the core resolved (beneath the workspace, no symlinks).
         const cd = linux.fchdir(5);
         if (linux.errno(cd) != .SUCCESS) childFail(4, "chdir", cd);
         _ = linux.close(5);
@@ -1138,9 +1177,6 @@ fn spawnHelper(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p:
                 const ui = linux.setresuid(d.uid, d.uid, d.uid);
                 if (linux.errno(ui) != .SUCCESS) childFail(4, "setuid", ui);
             }
-        } else if (priv and linux.geteuid() == 0) {
-            const dc = dropPrivCaps();
-            if (linux.errno(dc) != .SUCCESS) childFail(4, "capabilities", dc);
         }
         const nn = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
         if (linux.errno(nn) != .SUCCESS) childFail(4, "no_new_privs", nn);
@@ -1210,7 +1246,7 @@ test "request is one JSON line with the workload" {
     try std.testing.expect(std.mem.indexOf(u8, s, "A=b") == null);
 }
 
-test "openCwd: the workspace or a real subdir below it; symlinks and .. refused; privileged gets /" {
+test "openCwd: the workspace or a real subdir below it; symlinks and .. refused; the probe gets /" {
     var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ab.deinit();
     const a = ab.allocator();
@@ -1260,18 +1296,25 @@ const Fix = struct {
     const helper_body =
         \\#!/bin/sh
         \\D="$T_DIR"
+        \\if [ "$T_MODE" = forkmnt ] && [ -z "$T_REEXEC" ]; then T_REEXEC=1 exec unshare -m --propagation unchanged "$0" "$@"; fi
         \\env > "$D/pre.$PELICAN_ISOLATION_OP"
         \\IFS= read -r req <&3
         \\if [ -e "$D/refuse" ] && [ "$PELICAN_ISOLATION_OP" = join ]; then
         \\  printf '%s\n' '{"pelican":1,"type":"isolation_result","ok":false,"error":"no"}' >&3; exit 1
         \\fi
         \\case "$T_MODE" in
-        \\forknet) unshare -n sh -c ": > $D/inner; exec sleep 30" &
-        \\  while [ ! -e "$D/inner" ]; do sleep 0.05; done ;;
+        \\forkmnt) # this process in a mount ns of its own, a child back in the test's
+        \\  nsenter --mount="$T_HOSTMNT" sleep 30 &
+        \\  sleep 0.3 ;;
         \\esac
         \\printf '%s\n' '{"pelican":1,"type":"isolation_result","ok":true}' >&3
         \\IFS= read -r go <&3
         \\cat <&3 > "$D/envblock.$PELICAN_ISOLATION_OP"
+        \\case "$T_MODE" in
+        \\noack) exec 3>&- ;;
+        \\badack) printf '%s\n' '{"type":"nope"}' >&3 ;;
+        \\*) printf '%s\n' '{"type":"env_ok"}' >&3 ;;
+        \\esac
         \\exec "$@"
         \\
     ;
@@ -1372,24 +1415,134 @@ test "launch (root): env only after go, cwd beneath the workspace, cgroupns root
 }
 
 test "launch (root): every process is checked, not just the leader; refusal leaves nothing" {
-    if (linux.access("/usr/bin/unshare", 1) != 0) return error.SkipZigTest;
+    if (linux.access("/usr/bin/unshare", 1) != 0 or linux.access("/usr/bin/nsenter", 1) != 0) return error.SkipZigTest;
     var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ab.deinit();
     const a = ab.allocator();
     var f = try Fix.init(a, "all");
     defer f.deinit();
     const tdir = try std.fmt.allocPrint(a, "T_DIR={s}", .{f.dir});
-    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = f.exe, .argv = &.{f.exe}, .env = &.{ tdir, "T_MODE=forknet" }, .timeout_ms = 5000 };
+    const hostmnt = try std.fmt.allocPrint(a, "T_HOSTMNT=/proc/{d}/ns/mnt", .{linux.getpid()});
+    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = f.exe, .argv = &.{f.exe}, .env = &.{ tdir, "T_MODE=forkmnt", hostmnt }, .timeout_ms = 5000 };
     var diag: iso.Diag = .{};
-    try std.testing.expectError(error.SetupFailed, launch(a, &h, .{ .instance = "i", .argv = &.{ "/bin/sleep", "30" }, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .own_netns = true, .filter = .with_unix, .diag = &diag }));
-    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "not in the instance's network namespace") != null);
+    // The leader is in a mount ns of its own (own_mountns holds); its child
+    // went back to the daemon's: refused.
+    try std.testing.expectError(error.SetupFailed, launch(a, &h, .{ .instance = "i", .argv = &.{ "/bin/sleep", "30" }, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .expect = .{ .own_mountns = true }, .filter = .no_sockets, .diag = &diag }));
+    std.testing.expect(std.mem.indexOf(u8, diag.message(), "own_mountns but its process") != null) catch |e| {
+        std.debug.print("diag: {s}\n", .{diag.message()});
+        return e;
+    };
     var tries: u32 = 0;
     while (f.procs() > 0 and tries < 200) : (tries += 1) cgfs.sleepMs(5);
     try std.testing.expectEqual(@as(usize, 0), f.procs());
     try std.testing.expectEqual(@as(usize, 0), liveCount());
 }
 
-test "join (root): a refused join kills its own leaf only, never the instance; joins share the instance netns" {
+test "launch (root): every thread is checked: a thread that unshared its mount ns refuses the launch" {
+    if (linux.access("/usr/bin/python3", 1) != 0) return error.SkipZigTest;
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    var f = try Fix.init(a, "thr");
+    defer f.deinit();
+    const exe = try writeHelper(a, f.dir,
+        \\#!/usr/bin/python3
+        \\import ctypes, os, threading, time
+        \\def t():
+        \\    ctypes.CDLL(None).unshare(0x00020000)
+        \\    time.sleep(30)
+        \\threading.Thread(target=t, daemon=True).start()
+        \\time.sleep(0.3)
+        \\buf = b""
+        \\while not buf.endswith(b"\n"):
+        \\    buf += os.read(3, 65536)
+        \\os.write(3, b'{"pelican":1,"type":"isolation_result","ok":true}\n')
+        \\time.sleep(30)
+        \\
+    );
+    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = exe, .argv = &.{exe}, .timeout_ms = 5000 };
+    var diag: iso.Diag = .{};
+    try std.testing.expectError(error.SetupFailed, launch(a, &h, .{ .instance = "i", .argv = &.{"/bin/true"}, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "is in namespaces its process is not in") != null);
+    var tries: u32 = 0;
+    while (f.procs() > 0 and tries < 200) : (tries += 1) cgfs.sleepMs(5);
+    try std.testing.expectEqual(@as(usize, 0), f.procs());
+}
+
+test "verifyFrozen (root): enumeration is bounded by the deadline; the cgroup is thawed after a refusal" {
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    var f = try Fix.init(a, "dlv");
+    defer f.deinit();
+    var why: [256]u8 = undefined;
+    const r = verifyFrozen(.{ .cg = f.inst_fd }, 1, .{}, nowMs() - 1, &why);
+    try std.testing.expect(r != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.?, "before the handshake deadline") != null);
+    var b: [256]u8 = undefined;
+    const ev = try cgfs.read(f.inst_fd, "cgroup.events", &b);
+    try std.testing.expect(std.mem.indexOf(u8, ev, "frozen 0") != null);
+}
+
+test "launch (root): a failed thaw refuses the launch and kills the (frozen) helper" {
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    var f = try Fix.init(a, "thaw");
+    defer f.deinit();
+    const tdir = try std.fmt.allocPrint(a, "T_DIR={s}", .{f.dir});
+    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = f.exe, .argv = &.{f.exe}, .env = &.{tdir}, .timeout_ms = 5000 };
+    var diag: iso.Diag = .{};
+    test_thaw_fails = true;
+    defer test_thaw_fails = false;
+    try std.testing.expectError(error.SetupFailed, launch(a, &h, .{ .instance = "i", .argv = &.{ "/bin/sleep", "30" }, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "cannot thaw") != null);
+    var tries: u32 = 0;
+    while (f.procs() > 0 and tries < 400) : (tries += 1) cgfs.sleepMs(5);
+    try std.testing.expectEqual(@as(usize, 0), f.procs());
+    test_thaw_fails = false;
+    _ = setFreeze(f.inst_fd, false);
+}
+
+test "launch (root): the workload env is capped (4096 entries, 1 MiB) before anything starts" {
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    var f = try Fix.init(a, "envcap");
+    defer f.deinit();
+    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = f.exe, .argv = &.{f.exe}, .timeout_ms = 2000 };
+    var diag: iso.Diag = .{};
+    const many = try a.alloc([]const u8, max_env_entries + 1);
+    @memset(many, "A=1");
+    try std.testing.expectError(error.InvalidSpec, launch(a, &h, .{ .instance = "i", .argv = &.{"/bin/true"}, .env = many, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "the most an extension backend takes") != null);
+    const big = try a.alloc(u8, 200 * 1024);
+    @memset(big, 'x');
+    const fat = [_][]const u8{ big, big, big, big, big, big };
+    try std.testing.expectError(error.InvalidSpec, launch(a, &h, .{ .instance = "i", .argv = &.{"/bin/true"}, .env = &fat, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }));
+    try std.testing.expectEqual(@as(usize, 0), f.procs());
+}
+
+test "launch (root): the helper must ack the workload env (env_ok) or the launch is refused and the leaf killed" {
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    var f = try Fix.init(a, "ack");
+    defer f.deinit();
+    const tdir = try std.fmt.allocPrint(a, "T_DIR={s}", .{f.dir});
+    for ([_][]const u8{ "T_MODE=noack", "T_MODE=badack" }) |mode| {
+        const h: Helper = .{ .label = "extension:t", .name = "t", .exe = f.exe, .argv = &.{f.exe}, .env = &.{ tdir, mode }, .timeout_ms = 1500 };
+        var diag: iso.Diag = .{};
+        try std.testing.expectError(error.SetupFailed, launch(a, &h, .{ .instance = "i", .argv = &.{ "/bin/sleep", "30" }, .env = &.{"K=v"}, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }));
+        try std.testing.expect(std.mem.indexOf(u8, diag.message(), "env_ok") != null);
+        var tries: u32 = 0;
+        while (f.procs() > 0 and tries < 400) : (tries += 1) cgfs.sleepMs(5);
+        try std.testing.expectEqual(@as(usize, 0), f.procs());
+    }
+    try std.testing.expectEqual(@as(usize, 0), liveCount());
+}
+
+test "join (root): a refused join kills its own leaf only, never the instance" {
     var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ab.deinit();
     const a = ab.allocator();
@@ -1398,7 +1551,7 @@ test "join (root): a refused join kills its own leaf only, never the instance; j
     const tdir = try std.fmt.allocPrint(a, "T_DIR={s}", .{f.dir});
     const h: Helper = .{ .label = "extension:t", .name = "t", .exe = f.exe, .argv = &.{f.exe}, .env = &.{tdir}, .timeout_ms = 5000 };
     var diag: iso.Diag = .{};
-    const c = launch(a, &h, .{ .instance = "i", .argv = &.{ "/bin/sleep", "30" }, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .own_netns = true, .filter = .with_unix, .diag = &diag }) catch |e| {
+    const c = launch(a, &h, .{ .instance = "i", .argv = &.{ "/bin/sleep", "30" }, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }) catch |e| {
         std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), diag.message() });
         return e;
     };
@@ -1407,16 +1560,13 @@ test "join (root): a refused join kills its own leaf only, never the instance; j
         _ = sys.waitPid(c.pid) catch {};
         release(c);
     }
-    // A good join (no leaf given: one is made) lands in the instance netns.
-    const script = try std.fmt.allocPrint(a, "readlink /proc/self/ns/net > {0s}/joinnet; readlink /proc/{1d}/ns/net > {0s}/instnet", .{ f.dir, c.pid });
-    const j = join(a, c, .{ .argv = &.{ "/bin/sh", "-c", script }, .stdin = .devnull, .stdout = .devnull, .stderr = .devnull, .diag = &diag }) catch |e| {
+    // A good join (no leaf given: one is made).
+    const j = join(a, c, .{ .argv = &.{ "/bin/sh", "-c", "true" }, .stdin = .devnull, .stdout = .devnull, .stderr = .devnull, .diag = &diag }) catch |e| {
         std.debug.print("join: {s}: {s}\n", .{ @errorName(e), diag.message() });
         return e;
     };
     _ = sys.waitPid(j.pid) catch {};
     release(j);
-    try std.testing.expect(f.read("joinnet").len > 0);
-    try std.testing.expectEqualStrings(f.read("instnet"), f.read("joinnet"));
     // A refused one: the instance's process survives.
     f.touch("refuse");
     try std.testing.expectError(error.SetupFailed, join(a, c, .{ .argv = &.{"/bin/true"}, .diag = &diag }));
@@ -1431,51 +1581,17 @@ test "launch (root): the handshake is bounded by one deadline even when the help
     var f = try Fix.init(a, "dl");
     defer f.deinit();
     const exe = try writeHelper(a, f.dir, "#!/bin/sh\nexec sleep 30\n");
-    // Privileged: the 1 MiB workload goes only through the request.
-    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = exe, .argv = &.{exe}, .timeout_ms = 300, .privileged = true };
-    const big = try a.alloc(u8, 1 << 20);
-    @memset(big, 'x');
+    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = exe, .argv = &.{exe}, .timeout_ms = 300 };
+    // Eight 64 KiB args: a request far past the socket buffer that the
+    // helper never reads.
+    const chunk = try a.alloc(u8, 64 * 1024);
+    @memset(chunk, 'x');
+    const big = [_][]const u8{ chunk, chunk, chunk, chunk, chunk, chunk, chunk, chunk };
     var diag: iso.Diag = .{};
     const t0 = nowMs();
-    try std.testing.expectError(error.SetupFailed, launch(a, &h, .{ .instance = "i", .argv = &.{big}, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }));
+    try std.testing.expectError(error.SetupFailed, launch(a, &h, .{ .instance = "i", .argv = &big, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }));
     try std.testing.expect(nowMs() - t0 < 3000);
     try std.testing.expect(std.mem.indexOf(u8, diag.message(), "did not take the request") != null);
-}
-
-test "launch (root): a privileged helper has no CAP_SYS_ADMIN and cannot migrate out of its cgroup" {
-    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer ab.deinit();
-    const a = ab.allocator();
-    var f = try Fix.init(a, "priv");
-    defer f.deinit();
-    const body = try std.fmt.allocPrint(a,
-        \\#!/bin/sh
-        \\grep CapBnd /proc/self/status > {0s}/capbnd
-        \\pwd > {0s}/privpwd
-        \\if (echo $$ > {1s}/cgroup.procs) 2>/dev/null; then echo moved > {0s}/mig; else echo refused > {0s}/mig; fi
-        \\IFS= read -r req <&3
-        \\printf '%s\n' '{{"pelican":1,"type":"isolation_result","ok":true}}' >&3
-        \\IFS= read -r go <&3
-        \\exec 3>&-
-        \\exit 0
-        \\
-    , .{ f.dir, f.top });
-    const exe = try writeHelper(a, f.dir, body);
-    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = exe, .argv = &.{exe}, .timeout_ms = 5000, .privileged = true };
-    var diag: iso.Diag = .{};
-    const c = launch(a, &h, .{ .instance = "i", .argv = &.{"/bin/true"}, .workspace = f.ws(), .cwd = "/workspace/sub", .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }) catch |e| {
-        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), diag.message() });
-        return e;
-    };
-    _ = sys.waitPid(c.pid) catch {};
-    release(c);
-    const cb = std.mem.trim(u8, f.read("capbnd")["CapBnd:".len..], " \t\n");
-    const mask = try std.fmt.parseInt(u64, cb, 16);
-    try std.testing.expect(mask & (1 << 21) == 0); // CAP_SYS_ADMIN
-    try std.testing.expect(mask & (1 << 19) == 0); // CAP_SYS_PTRACE
-    try std.testing.expect(mask & (1 << 12) != 0); // CAP_NET_ADMIN kept
-    try std.testing.expectEqualStrings("refused\n", f.read("mig"));
-    try std.testing.expectEqualStrings("/\n", f.read("privpwd"));
 }
 
 fn writeHelper(a: std.mem.Allocator, dir: []const u8, body: []const u8) ![]const u8 {
