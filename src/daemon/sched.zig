@@ -135,19 +135,20 @@ pub const State = struct {
             return s.store.refuse(.garbage, snap.now_ms);
         }
         s.flight = .{ .fd = @intCast(rc), .epoch = s.epoch, .req = msg, .known = known, .buf = buf.?, .started_ms = nowMs(), .path = path.? };
-        // Connect and write what fits now; the rest goes on later ticks.
-        s.advance(snap.now_ms);
+        // Connect and write what fits now; the reply is read on a later tick
+        // (never on the tick that asked), the rest of the write goes on then.
+        s.advance(snap.now_ms, false);
     }
 
     fn pump(s: *State, now_wall: i64) void {
         if (s.flight == null) return;
-        s.advance(now_wall);
+        s.advance(now_wall, true);
     }
 
     /// Progress the request in flight; applies or drops it when it ends.
-    fn advance(s: *State, now_wall: i64) void {
+    fn advance(s: *State, now_wall: i64, read: bool) void {
         const f = &(s.flight.?);
-        const end: ?external.Status = step(f);
+        const end: ?external.Status = step(f, read);
         if (end == null) {
             if (nowMs() - f.started_ms >= @as(i64, @intCast(s.timeout_ms))) s.finish(.timeout, null, now_wall);
             return;
@@ -180,7 +181,7 @@ const Flight = struct {
 
 /// One non-blocking pass: connect, send, read. null = still waiting;
 /// .ok = a full reply is in buf[0..n].
-fn step(f: *Flight) ?external.Status {
+fn step(f: *Flight, read: bool) ?external.Status {
     if (!f.connected) {
         var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
         if (f.path.len == 0 or f.path.len >= addr.path.len) return .unreachable_;
@@ -200,6 +201,7 @@ fn step(f: *Flight) ?external.Status {
             else => return .unreachable_,
         }
     }
+    if (!read) return null;
     while (true) {
         if (std.mem.indexOfScalar(u8, f.buf[0..f.n], '\n')) |nl| {
             f.n = nl;
