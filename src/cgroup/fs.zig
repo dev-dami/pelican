@@ -147,8 +147,10 @@ pub fn read(dirfd: i32, name: []const u8, buf: []u8) Error![]const u8 {
 /// Stream a file of newline-terminated records of any size; `f` sees each
 /// complete record (without '\n'). A trailing partial record is dropped,
 /// so a value cut at a buffer boundary is never parsed. Records longer
-/// than 255 bytes are InvalidArgument.
-pub fn eachLine(dirfd: i32, name: []const u8, ctx: anytype, comptime f: fn (@TypeOf(ctx), []const u8) void) Error!void {
+/// than 255 bytes are InvalidArgument. `f` may return `bool` instead of
+/// void: false stops the read at once (nothing further is drained).
+pub fn eachLine(dirfd: i32, name: []const u8, ctx: anytype, comptime f: anytype) Error!void {
+    const stoppable = @typeInfo(@TypeOf(f)).@"fn".return_type.? == bool;
     const fd = try openFile(dirfd, name, .RDONLY, false);
     defer close(fd);
     var buf: [4096]u8 = undefined;
@@ -159,7 +161,9 @@ pub fn eachLine(dirfd: i32, name: []const u8, ctx: anytype, comptime f: fn (@Typ
         const end = keep + r;
         var start: usize = 0;
         while (std.mem.indexOfScalarPos(u8, buf[0..end], start, '\n')) |nl| {
-            f(ctx, buf[start..nl]);
+            if (stoppable) {
+                if (!f(ctx, buf[start..nl])) return;
+            } else f(ctx, buf[start..nl]);
             start = nl + 1;
         }
         keep = end - start;
@@ -301,6 +305,30 @@ pub fn nowMs() u64 {
 test "validName rejects anything but one plain component" {
     try std.testing.expect(validName("i-a"));
     for ([_][]const u8{ "", ".", "..", "a/b", "/a", "x" ** 256 }) |n| try std.testing.expect(!validName(n));
+}
+
+test "eachLine stops reading when a bool callback says false" {
+    var nbuf: [64]u8 = undefined;
+    const leaf = std.fmt.bufPrint(&nbuf, "pelican-r3-eachline-stop-{d}", .{linux.getpid()}) catch unreachable;
+    var pbuf: [96]u8 = undefined;
+    const p = std.fmt.bufPrintZ(&pbuf, "/tmp/{s}", .{leaf}) catch unreachable;
+    const wfd: i32 = @intCast(linux.open(p, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600));
+    const body = "1\n2\n3\n4\n";
+    _ = linux.write(wfd, body.ptr, body.len);
+    _ = linux.close(wfd);
+    defer _ = linux.unlink(p);
+    const S = struct {
+        n: *u32,
+        fn each(c: @This(), _: []const u8) bool {
+            c.n.* += 1;
+            return c.n.* < 2;
+        }
+    };
+    var n: u32 = 0;
+    const dfd = try openAbsDir("/tmp");
+    defer close(dfd);
+    try eachLine(dfd, leaf, S{ .n = &n }, S.each);
+    try std.testing.expectEqual(@as(u32, 2), n);
 }
 
 test "eachLine parses only complete records across buffer boundaries" {

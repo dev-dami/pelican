@@ -3,7 +3,8 @@
 # isolation"): runs each process with plain setsid inside the cgroup the
 # daemon started it in. No namespaces of its own, so it declares no caps.
 # The workload env arrives on fd 3 after go (NUL-terminated, until EOF); the
-# helper then acknowledges it with {"type":"env_ok"} and runs the workload.
+# helper then acknowledges it with {"type":"env_ok","bytes":N,"entries":M}
+# (what it read) and runs the workload.
 #   ISO_CLAIM_NETNS=true  claim an own net ns it does not have (the core
 #                         must not believe it)
 #   ISO_REFUSE=<reason>   refuse every launch/join with that reason
@@ -37,9 +38,12 @@ launch | join)
   IFS= read -r go <&3
   case "$go" in *'"type":"go"'*) ;; *) exit 125 ;; esac
   envs=()
-  while IFS= read -r -d '' kv <&3; do envs+=("$kv"); done
+  env_bytes=0
+  # Count what is read (bytes, not characters).
+  LC_ALL=C
+  while IFS= read -r -d '' kv <&3; do envs+=("$kv"); env_bytes=$((env_bytes + ${#kv} + 1)); done
   # EOF: the whole env is in. Acknowledge it, or the core refuses the launch.
-  [ -n "${ISO_NO_ACK:-}" ] || printf '%s\n' '{"type":"env_ok"}' >&3
+  [ -n "${ISO_NO_ACK:-}" ] || printf '{"type":"env_ok","bytes":%d,"entries":%d}\n' "$env_bytes" "${#envs[@]}" >&3
   [ -n "${ISO_KEEP_FD3:-}" ] || exec 3>&-
   setsid_bin="$(command -v setsid)"
   # Not a process group leader (the daemon does not make it one), so

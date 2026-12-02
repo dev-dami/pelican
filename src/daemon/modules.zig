@@ -780,13 +780,30 @@ pub const Modules = struct {
         return .{ .ok = d };
     }
 
+    /// p6-iso-r3: what an unavailable cgroup2 probe means. The namespaces
+    /// backend degrades (no memory limits); an extension backend's helpers
+    /// are confined by their cgroup, so without one the daemon refuses to
+    /// start.
+    const CgroupUnavailable = union(enum) { degrade: []const u8, refuse: []const u8 };
+    fn cgroupUnavailableOutcome(a: std.mem.Allocator, be_name: []const u8, why: []const u8) error{OutOfMemory}!CgroupUnavailable {
+        if (config.isolationExtension(be_name) != null)
+            return .{ .refuse = try std.fmt.allocPrint(a, "cgroup: {s}; [isolation] backend = \"{s}\" confines its helpers with a cgroup and cannot run without cgroup2; fix the cgroup setup or use backend = \"namespaces\"; refusing to start", .{ why, be_name }) };
+        return .{ .degrade = try std.fmt.allocPrint(a, "cgroup: {s}; instances run without memory limits", .{why}) };
+    }
+
     fn setupCgroup(self: *Modules, keep: []const []const u8) error{ OutOfMemory, CgroupNotOwned, LeftoversRemain }!void {
         const pa = self.perm.allocator();
         var opts: cgroup.Options = .{ .mode = self.settings.cgroup_mode };
         if (self.paths.cgroup_root) |r| opts.root_path = r;
         const base = switch (cgroup.probe(pa, opts)) {
             .available => |b| b,
-            .unavailable => |why| return self.degrade(try std.fmt.allocPrint(pa, "cgroup: {s}; instances run without memory limits", .{why})),
+            .unavailable => |why| switch (try cgroupUnavailableOutcome(pa, self.cfg.isolation.backend, why)) {
+                .degrade => |note| return self.degrade(note),
+                .refuse => |msg| {
+                    self.say("{s}", .{msg});
+                    return error.CgroupNotOwned;
+                },
+            },
         };
         // p6-iso-r2: an extension backend's helpers stay in their cgroup
         // only because the cgroup2 mount has nsdelegate (their cgroup
@@ -6719,6 +6736,23 @@ const Size = struct {
         return config.units.formatSize(w, self.b);
     }
 };
+
+test "p6-iso-r3: an unavailable cgroup2 refuses an extension isolation backend; namespaces degrades" {
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    switch (try Modules.cgroupUnavailableOutcome(a, "extension:sandbox", "no cgroup2 mount")) {
+        .refuse => |m| {
+            try std.testing.expect(std.mem.indexOf(u8, m, "no cgroup2 mount") != null);
+            try std.testing.expect(std.mem.indexOf(u8, m, "refusing to start") != null);
+        },
+        .degrade => return error.TestUnexpectedResult,
+    }
+    switch (try Modules.cgroupUnavailableOutcome(a, "namespaces", "no cgroup2 mount")) {
+        .degrade => |m| try std.testing.expect(std.mem.indexOf(u8, m, "without memory limits") != null),
+        .refuse => return error.TestUnexpectedResult,
+    }
+}
 
 test "Size formats with config units" {
     var buf: [32]u8 = undefined;
