@@ -7,9 +7,9 @@ Measured on x86_64 (`zig build -Doptimize=ReleaseSmall`, version
 
 | What | Size |
 | --- | --- |
-| `pelican` binary (static, musl, stripped) | 2,939,776 bytes, about 2.80 MiB |
-| release tree from `scripts/stage.sh` | 3,044,161 bytes (`du -sb`), about 2.90 MiB |
-| that tree as a `.tar.gz` | 1,388,703 bytes, about 1.32 MiB |
+| `pelican` binary (static, musl, stripped) | 3,267,928 bytes, about 3.12 MiB |
+| release tree from `scripts/stage.sh` | 3,395,739 bytes (`du -sb`), about 3.24 MiB |
+| that tree as a `.tar.gz` | 1,540,124 bytes, about 1.47 MiB |
 
 Needs Linux 6.5 or later with cgroup v2, on x86_64 or aarch64. The daemon
 checks for `SO_PEERPIDFD` (6.5) and `openat2` at startup and refuses to start
