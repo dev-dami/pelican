@@ -511,7 +511,11 @@ test "live root: jf2-root2 exec group: cgroup.kill takes a setsid child, the ins
     // The instance's main program, in the instance group itself.
     var mb0: [64]u8 = undefined;
     const main_mark = marker(&mb0, "exgmain");
-    var main = try Helper.start(io, g, main_mark, "while alive; do s 1; done");
+    // `s` ends in `exec`, which replaces the shell it runs in: a bare
+    // `while alive; do s 1; done` was one 1 s sleep, so under load the main
+    // program and the exec helper were already gone when the test looked
+    // (the "flake"). `(s 1)` runs it in a subshell: the loop lives until killed.
+    var main = try Helper.start(io, g, main_mark, "while alive; do (s 1); done");
     defer main.stop(io);
     var seq: u64 = 7;
     const efd = try cg.createExecGroup(g, &seq);
@@ -523,7 +527,7 @@ test "live root: jf2-root2 exec group: cgroup.kill takes a setsid child, the ins
     // An exec whose child leaves the session (setsid) and keeps writing.
     var mb: [64]u8 = undefined;
     const mark = marker(&mb, "exgsetsid");
-    var h = try Helper.start(io, eg, mark, "setsid bash -c 'while :; do echo x; sleep 0.05; done' \"$0\" >/dev/null & while alive; do s 1; done");
+    var h = try Helper.start(io, eg, mark, "setsid bash -c 'while :; do echo x; sleep 0.05; done' \"$0\" >/dev/null & while alive; do (s 1); done");
     defer h.stop(io);
     var tries: u32 = 0;
     while (countMarker(mark) < 2 and tries < 200) : (tries += 1) cg.fs.sleepMs(10);

@@ -696,7 +696,19 @@ pub fn writeAtomic(dir: i32, name: []const u8, data: []const u8, mode: u32) Erro
     if (!ok(s)) return errOf(s);
     const rn = linux.renameat(dir, tmp, dir, fin);
     if (!ok(rn)) return errOf(rn);
-    _ = linux.fsync(dir);
+    // The rename is durable only once its dir is (review r211): a failed
+    // dir fsync is an error, the caller must not act as if it were written.
+    const ds = fsyncDir(dir);
+    if (!ok(ds)) return errOf(ds);
+}
+
+/// Test seam (review r211): make the next `fsyncDir` calls fail with EIO.
+pub var test_fail_dir_fsync: bool = false;
+
+/// fsync of a directory fd (the raw syscall result).
+pub fn fsyncDir(dir: i32) usize {
+    if (@import("builtin").is_test and test_fail_dir_fsync) return @bitCast(-@as(isize, @intFromEnum(linux.E.IO)));
+    return linux.fsync(dir);
 }
 
 // ---- crash-safe restore --------------------------------------------------------

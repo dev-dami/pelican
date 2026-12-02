@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import sys
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -174,6 +175,14 @@ class Handler(BaseHTTPRequestHandler):
         return os.path.join(ARGS.dir, "buckets", bucket, key)
 
     def handle_any(self):
+        # Tests: <dir>/slow holds seconds every request waits first (a slow
+        # backend: transfers must not block the daemon thread).
+        slow = os.path.join(ARGS.dir, "slow")
+        if os.path.exists(slow):
+            try:
+                time.sleep(float(open(slow).read().strip() or "0"))
+            except ValueError:
+                pass
         tmp = None
         try:
             try:

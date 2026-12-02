@@ -661,7 +661,13 @@ fn startFwd(m: *Modules, f: *PortFwd, run: *Run) !void {
     // Exactly one owner of the listener at a time: listenTcp until it
     // returns, then Relay.start, which closes it on its own errors too
     // (no errdefer here: that would close it a second time).
-    const fd = try listenTcp(f.bind, &f.lport);
+    // A restored forward asks for its old local port; if something took it
+    // meanwhile, any free one (`port list` shows the address).
+    const fd = listenTcp(f.bind, &f.lport) catch blk: {
+        if (f.lport == 0) return error.BindFailed;
+        f.lport = 0;
+        break :blk try listenTcp(f.bind, &f.lport);
+    };
     const auth: relay.Auth = switch (f.auth) {
         .token => .{ .token = f.token },
         .private => .{ .owner = f.owner },
@@ -691,6 +697,115 @@ fn row(a: std.mem.Allocator, f: *const PortFwd, with_token: bool) PortRow {
     };
 }
 
+/// The instance's port forwards survive a daemon restart: kept beside its
+/// network record as `instances/<n>/ports` (0600: it holds the tokens), one
+/// line per forward `port auth token bind lport owner`.
+pub const ports_file = "ports";
+const ports_header = "pelican_ports=1\n";
+
+fn encodeFwds(a: std.mem.Allocator, fwds: []const PortFwd, instance: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, ports_header);
+    for (fwds) |f| if (std.mem.eql(u8, f.instance, instance)) {
+        const tok: []const u8 = if (f.auth == .token) &f.token else "-";
+        try out.print(a, "{d} {s} {s} {d}.{d}.{d}.{d} {d} {d}\n", .{ f.port, @tagName(f.auth), tok, f.bind[0], f.bind[1], f.bind[2], f.bind[3], f.lport, f.owner });
+    };
+    return out.items;
+}
+
+/// One forward line (instance name supplied by the caller); null = bad.
+fn parseFwdLine(line: []const u8, instance: []u8) ?PortFwd {
+    var it = std.mem.tokenizeScalar(u8, line, ' ');
+    const port = std.fmt.parseInt(u16, it.next() orelse return null, 10) catch return null;
+    const auth = std.meta.stringToEnum(Auth, it.next() orelse return null) orelse return null;
+    const tok = it.next() orelse return null;
+    var f: PortFwd = .{ .instance = instance, .port = port, .auth = auth, .token = @splat('0'), .owner = 0, .bind = .{ 127, 0, 0, 1 }, .lport = 0 };
+    if (port == 0) return null;
+    if (auth == .token) {
+        if (tok.len != relay.token_hex_len) return null;
+        @memcpy(&f.token, tok);
+    }
+    const ip = std.Io.net.IpAddress.parse(it.next() orelse return null, 0) catch return null;
+    switch (ip) {
+        .ip4 => |x| f.bind = x.bytes,
+        .ip6 => return null,
+    }
+    f.lport = std.fmt.parseInt(u16, it.next() orelse return null, 10) catch return null;
+    f.owner = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    if (it.next() != null) return null;
+    return f;
+}
+
+fn saveFwds(m: *Modules, instance: []const u8) void {
+    var pb: [160]u8 = undefined;
+    var tb: [170]u8 = undefined;
+    const fin = std.fmt.bufPrintZ(&pb, "instances/{s}/" ++ ports_file, .{instance}) catch return;
+    const tmp = std.fmt.bufPrintZ(&tb, "instances/{s}/" ++ ports_file ++ ".tmp", .{instance}) catch return;
+    var ar = std.heap.ArenaAllocator.init(m.gpa);
+    defer ar.deinit();
+    var any = false;
+    for (m.net.fwds.items) |f| if (std.mem.eql(u8, f.instance, instance)) {
+        any = true;
+    };
+    if (!any) {
+        _ = linux.unlinkat(m.data_fd, fin, 0);
+        return;
+    }
+    const blob = encodeFwds(ar.allocator(), m.net.fwds.items, instance) catch return;
+    @import("turn.zig").writeFileAtomic(m, tmp, fin, blob) catch |e|
+        m.say("net: {s}: port forwards not saved ({s}); they will not survive a daemon restart", .{ instance, @errorName(e) });
+}
+
+/// Daemon start: take back every instance's saved port forwards. They are
+/// listed at once and listen again when the instance's program (or anchor)
+/// runs, the same way as after a hibernate; the token and local port are
+/// the ones the client was given.
+pub fn restoreForwards(m: *Modules, a: std.mem.Allocator) void {
+    const ids = m.st.reg.list(a) catch return;
+    for (ids) |id| {
+        var pb: [160]u8 = undefined;
+        const rel = std.fmt.bufPrintZ(&pb, "instances/{s}/" ++ ports_file, .{id}) catch continue;
+        const r = fsx.openat2(m.data_fd, rel.ptr, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, 0, fsx.resolve_strict);
+        if (linux.errno(r) != .SUCCESS) continue;
+        const fd: i32 = @intCast(r);
+        defer fsx.closeFd(fd);
+        const buf = a.alloc(u8, 64 * 1024) catch return;
+        var n: usize = 0;
+        while (n < buf.len) {
+            const k = linux.read(fd, buf[n..].ptr, buf.len - n);
+            if (linux.errno(k) == .INTR) continue;
+            if (linux.errno(k) != .SUCCESS or k == 0) break;
+            n += k;
+        }
+        var lines = std.mem.splitScalar(u8, buf[0..n], '\n');
+        if (!std.mem.eql(u8, (lines.next() orelse ""), std.mem.trimEnd(u8, ports_header, "\n"))) continue;
+        var kept: u32 = 0;
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            if (m.net.fwds.items.len >= m.cfg.net.ops.max_forwards or kept >= m.cfg.net.ports.max) break;
+            const inst = m.gpa.dupe(u8, id) catch return;
+            const f = parseFwdLine(line, inst) orelse {
+                m.gpa.free(inst);
+                continue;
+            };
+            // The same forward twice (a hand-edited file) is one.
+            const dup = for (m.net.fwds.items) |x| {
+                if (std.mem.eql(u8, x.instance, id) and x.port == f.port) break true;
+            } else false;
+            if (dup) {
+                m.gpa.free(inst);
+                continue;
+            }
+            m.net.fwds.append(m.gpa, f) catch {
+                m.gpa.free(inst);
+                return;
+            };
+            kept += 1;
+        }
+        if (kept > 0) m.say("net: {s}: {d} port forward(s) restored (listening again when it runs)", .{ id, kept });
+    }
+}
+
 /// `port.forward` / `port.close` / `port.list` (server checked ownership
 /// of `req.instance` for forward and close).
 pub fn portOp(m: *Modules, a: std.mem.Allocator, caller: be.Caller, admin: bool, req: be.PortRequest) be.Outcome([]const PortRow) {
@@ -709,8 +824,10 @@ pub fn portOp(m: *Modules, a: std.mem.Allocator, caller: be.Caller, admin: bool,
         .close => {
             for (m.net.fwds.items, 0..) |*f, i| if (std.mem.eql(u8, f.instance, req.instance) and f.port == req.port) {
                 if (f.r) |r| r.stop();
+                const inst_name = a.dupe(u8, f.instance) catch "";
                 m.gpa.free(f.instance);
                 _ = m.net.fwds.swapRemove(i);
+                if (inst_name.len > 0) saveFwds(m, inst_name);
                 return .{ .ok = &.{} };
             };
             return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "no port forward to {s}:{d}", .{ req.instance, req.port }) catch "no such port forward");
@@ -757,6 +874,7 @@ pub fn portOp(m: *Modules, a: std.mem.Allocator, caller: be.Caller, admin: bool,
                 m.gpa.free(f.instance);
                 return be.fail(R, protocol.code.internal, "out of memory");
             };
+            saveFwds(m, req.instance);
             return .{ .ok = a.dupe(PortRow, &.{row(a, &m.net.fwds.items[m.net.fwds.items.len - 1], true)}) catch return be.fail(R, protocol.code.internal, "out of memory") };
         },
     }
@@ -949,4 +1067,35 @@ test "resolveSpawn: explicit default is recorded as default; owners checked on t
     try testing.expectEqual(Mode.deny, effectivePolicy(&cfg, "mine", 1000).mode);
     try testing.expectEqual(Outbound.none, effectivePolicy(&cfg, "mine", 0).outbound);
     try testing.expectEqual(Mode.isolated, effectivePolicy(&cfg, "mine", 0).mode);
+}
+
+test "p6-fix: port forwards round-trip through the ports file text" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var t1: [relay.token_hex_len]u8 = undefined;
+    @memset(&t1, 'a');
+    var n1 = "db".*;
+    var n2 = "other".*;
+    const fw = [_]PortFwd{
+        .{ .instance = &n1, .port = 5432, .auth = .token, .token = t1, .owner = 1001, .bind = .{ 127, 0, 0, 1 }, .lport = 41000 },
+        .{ .instance = &n1, .port = 8080, .auth = .private, .token = @splat('0'), .owner = 1001, .bind = .{ 127, 0, 0, 1 }, .lport = 41001 },
+        .{ .instance = &n2, .port = 22, .auth = .private, .token = @splat('0'), .owner = 0, .bind = .{ 127, 0, 0, 1 }, .lport = 1 },
+    };
+    const text = try encodeFwds(a, &fw, "db");
+    try std.testing.expect(std.mem.startsWith(u8, text, ports_header));
+    var lines = std.mem.splitScalar(u8, text[ports_header.len..], '\n');
+    var nm = "db".*;
+    const f0 = parseFwdLine(lines.next().?, &nm).?;
+    try std.testing.expectEqual(@as(u16, 5432), f0.port);
+    try std.testing.expectEqual(@as(u16, 41000), f0.lport);
+    try std.testing.expectEqualSlices(u8, &t1, &f0.token);
+    try std.testing.expectEqual(@as(u32, 1001), f0.owner);
+    const f1 = parseFwdLine(lines.next().?, &nm).?;
+    try std.testing.expect(f1.auth == .private);
+    try std.testing.expectEqualStrings("", lines.next().?); // the other instance's line is not here
+    try std.testing.expect(parseFwdLine("0 token x 127.0.0.1 1 1", &nm) == null);
+    try std.testing.expect(parseFwdLine("22 token short 127.0.0.1 1 1", &nm) == null);
+    try std.testing.expect(parseFwdLine("22 private - ::1 1 1", &nm) == null);
+    try std.testing.expect(parseFwdLine("22 private - 127.0.0.1 1 1 extra", &nm) == null);
 }

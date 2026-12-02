@@ -722,7 +722,7 @@ The governor's ordering and sharing are pluggable (live on `config reload`):
 [scheduler]
 policy = "fair-share"   # default, v0.2 behaviour
 # "priority":    [profiles.<name>] priority = -128..127, highest first
-# "deadline":    turn protocol param `deadline_ms`, earliest first
+# "deadline":    `pelican turn --deadline 5m|<RFC3339>` (protocol `deadline_ms`), earliest first
 # "bin-packing": largest turn/spawn that fits first
 # "reserved":    the tables below
 # "external":    your proposer process (below)
@@ -740,7 +740,8 @@ timeout = "200ms"                    # 10ms..2s
 Reservations must add up to at most `host.memory` (the load refuses more).
 With `external`, the daemon writes one JSON line per tick
 (`{"t":"sched.snapshot","epoch":N,...}`) to a new connection on `socket` and
-reads one line back (`{"t":"sched.propose","epoch":N,"weights":{...},
+reads one line back on a later tick (the exchange never blocks the governor;
+a reply arriving after `timeout`, or for another epoch, is dropped) (`{"t":"sched.propose","epoch":N,"weights":{...},
 "turn_order":[...],"admit_order":[...],"evict_order":[...]}`); see
 ARCHITECTURE §3 "Scheduler policies". Pelican clamps every proposal and falls
 back to fair-share on a timeout, an unreachable socket or garbage;
@@ -902,12 +903,15 @@ either table unreadable (a host booted with `ipv6.disable=1` has no tcp6, so
 private forwards are refused there: use a token forward), a read error, an
 over-long line, more than 1 000 000 rows, or the handshake timeout. Only the owner or an
 admin opens or closes one; `[instance.ports] max` (8) per instance. Forwards
-live while the daemon runs (not across a restart) and need a running program
+are saved with the instance (`instances/<n>/ports`, 0600: it holds the
+tokens) and come back after a daemon restart with the same token and local
+port (any free port if that one was taken meanwhile); they need a running program
 or, for an agent instance, its namespace anchor (turns join the anchor's
 namespace, so forward endpoints, project links and port forwards are there
 for them). An instance re-adopted after a daemon restart gets its forward
-endpoints and project links back in its verified namespace; `pelican port`
-forwards are not persisted and must be opened again. Network changes in the
+endpoints and project links back in its verified namespace; saved
+`pelican port` forwards listen again once the instance runs (`port list`
+shows them meanwhile, not listening). Network changes in the
 config apply at each instance's next launch.
 
 ### Lifecycle policies (`[lifecycle.<name>]`)
@@ -933,6 +937,7 @@ grace = "10s"
 [lifecycle.nightly]
 mode = "scheduled"
 schedule = "0 3 * * *"       # 5-field cron (UTC: minute hour day month weekday) or "@every 10m"
+turn = "review yesterday's commits"   # agent instances: the prompt each tick runs as a turn
 
 [lifecycle.oneshot]
 mode = "ephemeral"
@@ -951,9 +956,14 @@ keep_workspace = false       # true: hibernate (keep the files) instead of destr
   `hibernate = false` profile it counts in the non-evictable floor check: a
   spawn whose floor plus the other residents' floors exceeds the pool is
   refused (`limit_reached`).
-- **scheduled**: needs a program. It runs at spawn, is hibernated when the
+- **scheduled**: a program instance runs at spawn, is hibernated when the
   program exits, and on each `schedule` tick is woken (its program runs again
-  through admission); a tick while the last run still runs is skipped. Each
+  through admission); a tick while the last run still runs is skipped. An
+  agent instance (`--agent`) has no program: with `turn = "<prompt>"` each
+  tick queues that prompt as a detached agent turn (the instance is resumed
+  first if the daemon evicted it; a tick while its last turn runs or waits is
+  skipped; follow it with `pelican await --until result <name>`). The prompt
+  is read from the config at each tick, so `config reload` changes it. Each
   tick publishes `<instance>.schedule.tick`.
 - **manual**: never hibernated by idle, never auto-resumed: `pelican resume`.
 
@@ -963,7 +973,9 @@ idle hibernation and idle eviction, though `park_after` may still freeze it.
 An ephemeral agent instance ends when its turn has ended and nothing it
 started runs on. Hibernate and destroy stop every process of the instance
 (the program, named processes, execs, the namespace anchor); named
-processes are not restarted on resume.
+processes are not restarted on resume unless started with
+`pelican proc start --restart on-resume` (or `always`), which starts them
+again when the hibernated instance is resumed.
 
 The resolved policy is the instance's record (`lifecycle` in its directory);
 a daemon restart reads it back and re-arms every timer from absolute times
@@ -1783,10 +1795,19 @@ file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_en
 - `offload_after`: an instance evicted (hibernated, nothing running) for
   this long has its `workspace` and `upper` archived to the backend, on a
   worker thread: meanwhile `status`/`list` show it as `transferring`, and
-  resume, destroy, checkpoint ops, exec, turns and processes on it answer
-  `busy`. Once the object is stored, `instances/<name>/offloaded.json`
-  (with the archive's size, sha256 and trees) is written and the local
-  trees are emptied; `status`/`list` then show `offloaded`. The agent home
+  resume, destroy, checkpoint ops, exec, read/write, turns and processes on
+  it answer `busy`. Before the upload an intent record
+  (`instances/<name>/offload-intent.json`) is synced; once the object is
+  stored and its size checked on the backend,
+  `instances/<name>/offloaded.json` (with the archive's size, sha256 and
+  trees) is written and synced with its directory (a failed directory sync
+  fails the offload and keeps the trees), then the local trees are emptied
+  and the intent removed. An intent found without a marker when the daemon
+  starts (a crash between the upload and the marker) has its object
+  deleted. An entry the archive reader would refuse (PAX attributes over
+  64 KiB, a path over 4 KiB) fails the offload; the trees stay. A daemon
+  stop cancels a running transfer between parts (a multipart upload is
+  aborted) and keeps the local trees; `status`/`list` then show `offloaded`. The agent home
   stays local, because it holds credential files. `resume`, or a turn that
   auto-resumes, brings the archive back: its recorded size must be free
   under `host.storage` and `storage_max` (else `limit_reached`); the
@@ -1794,8 +1815,11 @@ file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_en
   replaced or damaged object refuses the resume and changes nothing local
   (the marker stays). Only after the trees are extracted and synced and the
   marker's removal is durable is the remote object deleted. `exec`,
-  processes and uploads into an offloaded instance are refused with a
-  message to resume it; `checkpoint`, `restore` and `fork` too. `destroy`
+  processes, `write`, `read` and uploads into an offloaded instance are
+  refused with a message to resume it (`write --home` is not: the agent
+  home stays local); `checkpoint`, `restore` and `fork` too. A turn or an
+  auto-wake on an offloaded instance starts the download and answers
+  `busy` until it is back. `destroy`
   deletes the remote workspace object after the local destroy committed
   (best effort, logged).
 - S3: requests are signed with AWS SigV4, and the payload hash is the
@@ -1806,9 +1830,10 @@ file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_en
   checks every signature.
 - `backend`, the `s3.*` keys and the credentials are read when the daemon
   starts (a reload reports them as pending until a restart).
-  `offload_after` applies live. Offload runs on a worker thread; export,
-  import and the download on resume still run on the daemon thread, so a
-  large archive holds the daemon for as long as that transfer takes.
+  `offload_after` applies live. Every transfer (offload, export, import,
+  the download on resume) runs on a worker thread with its own copy of the
+  backend settings: the daemon keeps serving, the request that started it
+  waits for its reply, and the instance is `transferring` meanwhile.
 
 ## Session transcript GC (`[gc]`, `pelican gc`)
 

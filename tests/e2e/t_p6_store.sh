@@ -148,6 +148,12 @@ out="$(P list 2>&1)"; check "list shows w1 as offloaded" bash -c "grep -Eq '^w1 
 out="$(P status w1 2>&1)"; check "status says offloaded and how to bring it back" bash -c "grep -q 'offload: offloaded to the local backend' <<<'$out'" || diag "$out"
 out="$(P exec w1 -- true 2>&1)"; rc=$?
 check "exec into an offloaded instance is refused (resume first)" bash -c "[[ $rc -ne 0 ]] && grep -q 'offloaded' <<<'$out'" || diag "$out"
+# r211 #3: a write into the emptied tree would be wiped by the resume.
+out="$(printf 'lost?' | P write w1 new.txt 2>&1)"; rc=$?
+check "write into an offloaded instance is refused (resume first; r211)" bash -c "[[ $rc -ne 0 ]] && grep -q 'offloaded' <<<'$out'" || diag "$out"
+check "nothing was written into the emptied tree" test ! -e "$D/w1/workspace/new.txt"
+out="$(P read w1 a.txt 2>&1)"; rc=$?
+check "read of an offloaded instance says offloaded (resume first), not 'no such file'" bash -c "[[ $rc -ne 0 ]] && grep -q 'offloaded' <<<'$out'" || diag "$out"
 # r205 #2: a replaced archive is refused before anything local changes.
 cp -p "$wobj" "$work/wobj.keep"
 head -c 4096 /dev/zero | zstd -q -c >"$wobj"
@@ -203,6 +209,17 @@ check "the new w1 cannot import the old w1's export" bash -c "[[ $rc -ne 0 ]] &&
 fill w1; sums "$D/w1/workspace" >"$work/w1.sums"
 iid1="$iid1b"
 grep -q "storage: offloaded w1" "$work/daemon-local.log" && ok "daemon logged the offload" || notok "daemon logged the offload"
+stop_daemon
+# r211 #6: a crash between the upload and the marker: the intent record
+# names the object; the next start deletes it (the local trees are there).
+orphan="$PELICAN_DATA_DIR/store/instances/$iid1/workspace.tar.zst"
+mkdir -p "$(dirname "$orphan")"; head -c 1000 /dev/urandom >"$orphan"
+printf '{"key":"instances/%s/workspace.tar.zst"}' "$iid1" >"$D/w1/offload-intent.json"
+start_daemon local-intent
+for _ in $(seq 40); do [[ ! -e $orphan && ! -e $D/w1/offload-intent.json ]] && break; sleep 0.25; done
+check "an offload intent without a marker: the orphan object is deleted at start and the intent dropped (r211)" bash -c "test ! -e '$orphan' && test ! -e '$D/w1/offload-intent.json'" || diag "$(grep storage: "$work/daemon-local-intent.log" | tail -3)"
+sums "$D/w1/workspace" >"$work/w1i.sums"
+check "the local workspace is untouched by the sweep" cmp -s "$work/w1.sums" "$work/w1i.sums"
 stop_daemon
 
 # --- phase 2: s3 backend against the mock ---------------------------------------------
@@ -270,10 +287,46 @@ check "resume with a replaced, larger S3 object is refused before download (size
 check "no GET of the replaced object was made" bash -c "! grep '\"method\": \"GET\"' '$mlog' | grep -q workspace.tar.zst"
 cp -p "$work/swobj.keep" "$swobj"
 check "local workspace freed (s3)" test -z "$(ls -A "$D/w1/workspace" 2>/dev/null)"
-out="$(P resume w1 2>&1)"; check "resume w1 (s3)" test $? -eq 0 || diag "$out"
+# r211 (a): the resume download runs on a worker; the daemon thread serves
+# on (the mock waits 2 s per request: stat + get = 4 s or more).
+echo 2 >"$mdir/slow"
+t0=$(date +%s%N)
+P resume w1 >"$work/resume.out" 2>&1 & rpid=$!
+sleep 0.5
+t1=$(date +%s%N); out="$(P list 2>&1)"; rc=$?; t2=$(date +%s%N)
+check "list answers at once while the resume download runs (deferred reply, $(( (t2 - t1) / 1000000 )) ms)" bash -c "[[ $rc -eq 0 && $(( (t2 - t1) / 1000000 )) -lt 1500 ]] && grep -Eq '^w1 +transferring' <<<'$out'" || diag "$out"
+out="$(printf x | P write w1 y.txt 2>&1)"; rc=$?
+check "write during the transfer is refused (busy)" bash -c "[[ $rc -ne 0 ]] && grep -q 'transferring' <<<'$out'" || diag "$out"
+wait $rpid; rc=$?; t3=$(date +%s%N); rm -f "$mdir/slow"
+check "resume w1 (s3) waited for the download and succeeded ($(( (t3 - t0) / 1000000 )) ms)" bash -c "[[ $rc -eq 0 && $(( (t3 - t0) / 1000000 )) -ge 3000 ]]" || diag "$(cat "$work/resume.out")"
 sums "$D/w1/workspace" >"$work/w1c.sums"
 check "resumed workspace (s3) = original" cmp -s "$work/w1.sums" "$work/w1c.sums"
 check "bucket workspace object deleted after the restore" test ! -e "$swobj"
+# r211 (a): export runs on a worker too.
+echo 1 >"$mdir/slow"
+P checkpoint export w1 c2 >"$work/export.out" 2>&1 & epid=$!
+sleep 0.5
+t1=$(date +%s%N); P status >/dev/null 2>&1; rc=$?; t2=$(date +%s%N)
+check "status answers at once while an export uploads ($(( (t2 - t1) / 1000000 )) ms)" bash -c "[[ $rc -eq 0 && $(( (t2 - t1) / 1000000 )) -lt 1000 ]]"
+wait $epid; rc=$?; rm -f "$mdir/slow"
+check "the deferred export succeeded" test $rc -eq 0 || diag "$(cat "$work/export.out")"
+# r211 #5: a daemon stop during an offload upload cancels it between parts
+# (multipart aborted), returns within bounds and keeps the local trees.
+echo 1 >"$mdir/slow"
+out="$(P hibernate w1 2>&1)"; check "hibernate w1 (s3, slow backend)" test $? -eq 0 || diag "$out"
+for _ in $(seq 40); do [[ -f $D/w1/offload-intent.json ]] && break; sleep 0.25; done
+check "the offload started (intent record written before the upload)" test -f "$D/w1/offload-intent.json"
+t1=$(date +%s%N); kill -TERM "$daemon_pid"
+for _ in $(seq 150); do kill -0 "$daemon_pid" 2>/dev/null || break; sleep 0.1; done
+t2=$(date +%s%N)
+check "daemon stop during an upload is bounded ($(( (t2 - t1) / 1000000 )) ms)" bash -c "! kill -0 $daemon_pid 2>/dev/null && [[ $(( (t2 - t1) / 1000000 )) -lt 12000 ]]"
+daemon_pid=""; rm -f "$mdir/slow"
+sums "$D/w1/workspace" >"$work/w1d.sums"
+check "canceled offload: no marker, local workspace untouched" bash -c "test ! -e '$D/w1/offloaded.json' && cmp -s '$work/w1.sums' '$work/w1d.sums'"
+check "canceled multipart upload was aborted (DELETE uploadId), no object left" bash -c "grep -q '\"method\": \"DELETE\".*uploadId=' '$mlog' && test ! -e '$swobj'" || diag "$(tail -4 "$mlog")"
+start_daemon s3-after-cancel
+check "w1 live again after the canceled offload" resume_ready w1
+check "the intent of the canceled offload is gone after the restart" test ! -e "$D/w1/offload-intent.json"
 stop_daemon
 
 # Wrong secret key: the mock refuses; the error says why.
