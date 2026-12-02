@@ -91,7 +91,11 @@ sums() { (cd "$1" && find . \( -type f -o -type l -o -type d \) -printf '%p %m %
 state_of() { P status "$1" 2>/dev/null | awk -F': *' '/^ *state/{print $2; exit}'; }
 iid_of() { P status "$1" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("instance_id",""))'; }
 noown() { awk '{ $3=""; print }' "$1"; }
-wait_marker() { for _ in $(seq 120); do [[ -f $D/$1/offloaded.json ]] && return 0; sleep 0.25; done; return 1; }
+# The marker is written first, then the trees are freed: wait for both.
+wait_marker() { for _ in $(seq 160); do [[ -f $D/$1/offloaded.json && -z $(ls -A "$D/$1/workspace" 2>/dev/null) ]] && return 0; sleep 0.25; done; return 1; }
+# A restarted daemon may start offloading an evicted instance at once: get
+# it live (resume retries while a transfer runs, and restores an offload).
+resume_ready() { local o; for _ in $(seq 80); do o="$(P resume "$1" 2>&1)" && return 0; grep -q busy <<<"$o" || { diag "$o"; return 1; }; sleep 0.25; done; return 1; }
 
 # --- phase 1: local backend ------------------------------------------------------
 { base_cfg; cat <<EOF
@@ -185,7 +189,7 @@ mkhostile "$work/h1.tar.zst" 0; plant "$work/h1.tar.zst" h1
 out="$(P checkpoint import w1 h1 2>&1)"; rc=$?
 check "import of the setuid archive succeeds" test $rc -eq 0 || diag "$out"
 hf="$D/w1/checkpoints/h1/workspace/suid"
-check "setuid stripped and the file owned by the instance, not root" bash -c "[[ \$(stat -c %a '$hf') == 755 && \$(stat -c %u '$hf') != 0 ]]" || diag "$(stat -c '%a %u' "$hf" 2>&1)"
+check "setuid stripped and the file owned by the instance (its launch ids), not the archive's uid 4242" bash -c "[[ \$(stat -c %a '$hf') == 755 && \$(stat -c %u '$hf') != 4242 ]]" || diag "$(stat -c '%a %u' "$hf" 2>&1)"
 check "no security.* xattr came in" bash -c "! getfattr -n security.capability '$hf' >/dev/null 2>&1"
 check "accounting recomputed from the extracted bytes (the manifest said 0)" python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["bytes"] >= 200000 else 1)' "$D/w1/checkpoints/h1/manifest.json"
 P checkpoint rm w1 h1 >/dev/null 2>&1
@@ -240,6 +244,7 @@ EOF
 }
 s3cfg 'pelican/test+secret/key'
 start_daemon s3
+check "w1 live again under the s3 daemon" resume_ready w1
 out="$(P checkpoint w1 c2 2>&1)"; check "checkpoint w1 c2" test $? -eq 0 || diag "$out"
 sums "$D/w1/checkpoints/c2" >"$work/c2-before.sums"
 out="$(P checkpoint export w1 c2 2>&1)"; rc=$?

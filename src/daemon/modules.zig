@@ -4257,7 +4257,9 @@ pub const Modules = struct {
 
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
         const self = me(p);
-        if (op != .destroy) if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
+        // Hibernating an instance an offload is archiving is harmless (it
+        // is evicted already; only its hold marker is written).
+        if (op != .destroy) if (self.brokenRefusal(a, name)) |e| if (!(op == .hibernate and offload_mod.transferring(self, name))) return .{ .fail = e };
         if (op == .destroy and offload_mod.transferring(self, name)) return be.fail([]const u8, protocol.code.busy, offload_mod.busyMessage(a, name));
         self.holdEvents();
         defer self.releaseEvents();
