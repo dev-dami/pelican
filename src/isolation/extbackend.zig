@@ -375,6 +375,9 @@ const HelloMsg = struct {
 const AckMsg = struct {
     pelican: i64 = 1,
     type: []const u8 = "",
+    /// -1 = absent (refused: the ack must count what it read).
+    bytes: i64 = -1,
+    entries: i64 = -1,
 };
 
 const ResultMsg = struct {
@@ -553,8 +556,18 @@ fn run(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p: Plan) E
         diagSet(l.diag, "isolation ({s}): the helper exited before go", .{h.label});
         return error.SetupFailed;
     };
+    // The helper has nothing to say before it has read the env: anything
+    // already readable on fd 3 is an ack (or worse) queued ahead of time.
+    if (fdReadable(sp.ctl)) {
+        diagSet(l.diag, "isolation ({s}): the helper spoke before the env was sent (an env_ok queued ahead of the env is not an acknowledgement); refused", .{h.label});
+        return error.SetupFailed;
+    }
+    var sent_bytes: i64 = 0;
+    var sent_entries: i64 = 0;
     for (l.env) |kv| {
         if (std.mem.indexOfScalar(u8, kv, 0) != null) continue;
+        sent_bytes += @intCast(kv.len + 1);
+        sent_entries += 1;
         (blk: {
             sendAll(sp.ctl, kv, go_deadline) catch |e| break :blk e;
             sendAll(sp.ctl, "\x00", go_deadline) catch |e| break :blk e;
@@ -580,7 +593,11 @@ fn run(arena: std.mem.Allocator, h: *const Helper, op: Op, l: Launch, p: Plan) E
         return error.SetupFailed;
     };
     if (ack.pelican != 1 or !std.mem.eql(u8, ack.type, "env_ok")) {
-        diagSet(l.diag, "isolation ({s}): expected {{\"type\":\"env_ok\"}} from the helper after the workload env", .{h.label});
+        diagSet(l.diag, "isolation ({s}): expected {{\"type\":\"env_ok\",\"bytes\":N,\"entries\":M}} from the helper after the workload env", .{h.label});
+        return error.SetupFailed;
+    }
+    if (ack.bytes != sent_bytes or ack.entries != sent_entries) {
+        diagSet(l.diag, "isolation ({s}): the helper's env_ok counts {d} bytes / {d} entries but the daemon sent {d} bytes / {d} entries (env_ok); refused", .{ h.label, ack.bytes, ack.entries, sent_bytes, sent_entries });
         return error.SetupFailed;
     }
     // The helper's fd 3, if it leaks into the workload, is dead both ways.
@@ -628,15 +645,21 @@ const PidSet = struct {
     deadline: i64 = std.math.maxInt(i64),
     late: bool = false,
 
-    fn add(s: *PidSet, line: []const u8) void {
-        if (nowMs() >= s.deadline) s.late = true;
-        const p = std.fmt.parseInt(linux.pid_t, line, 10) catch return;
+    /// false = stop reading now (the deadline expired: nothing further is
+    /// drained from cgroup.procs).
+    fn add(s: *PidSet, line: []const u8) bool {
+        if (s.late or nowMs() >= s.deadline) {
+            s.late = true;
+            return false;
+        }
+        const p = std.fmt.parseInt(linux.pid_t, line, 10) catch return true;
         if (s.n == s.buf.len) {
             s.over = true;
-            return;
+            return true;
         }
         s.buf[s.n] = p;
         s.n += 1;
+        return true;
     }
 };
 
@@ -647,14 +670,15 @@ fn collect(dfd: fd_t, set: *PidSet, depth: u8) void {
         return;
     }
     const L = struct {
-        fn each(s: *PidSet, line: []const u8) void {
-            s.add(line);
+        fn each(s: *PidSet, line: []const u8) bool {
+            return s.add(line);
         }
     };
     cgfs.eachLine(dfd, "cgroup.procs", set, L.each) catch {
         set.err = true;
         return;
     };
+    if (set.late) return;
     const C = struct {
         d: fd_t,
         s: *PidSet,
@@ -664,9 +688,10 @@ fn collect(dfd: fd_t, set: *PidSet, depth: u8) void {
                 c.s.over = true;
                 return;
             }
-            if (nowMs() >= c.s.deadline) {
+            if (c.s.late or nowMs() >= c.s.deadline) {
                 c.s.late = true;
-                return;
+                // Stops the sibling scan (eachSubdir returns on an error).
+                return error.InvalidArgument;
             }
             const cfd = cgfs.openDir(c.d, child) catch |e| switch (e) {
                 error.NotFound => return,
@@ -677,12 +702,16 @@ fn collect(dfd: fd_t, set: *PidSet, depth: u8) void {
             };
             defer cgfs.close(cfd);
             collect(cfd, c.s, c.depth + 1);
+            if (c.s.late) return error.InvalidArgument;
         }
     };
     cgfs.eachSubdir(dfd, C{ .d = dfd, .s = set, .depth = depth }, C.each) catch {
-        set.err = true;
+        if (!set.late) set.err = true;
     };
 }
+
+/// Tests only: stall the end of a successful verification.
+var test_verify_delay_ms: u32 = 0;
 
 /// Tests only: make the thaw after a check fail.
 var test_thaw_fails: bool = false;
@@ -737,6 +766,9 @@ fn verifyWhileFrozen(p: Plan, leader: linux.pid_t, expect: Caps, deadline: i64, 
     for (set.buf[0..set.n]) |pid| {
         if (verifyPid(pid, expect, mine, deadline, &threads, why)) |r| return r;
     }
+    if (test_verify_delay_ms > 0) cgfs.sleepMs(test_verify_delay_ms);
+    // Success is only success inside the deadline.
+    if (nowMs() >= deadline) return expired;
     return null;
 }
 
@@ -916,6 +948,13 @@ fn waitFd(fd: fd_t, events: i16, deadline: i64) error{ Timeout, Closed }!void {
     }
 }
 
+/// Data already waiting on `fd`, without waiting.
+fn fdReadable(fd: fd_t) bool {
+    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    const r = linux.poll(&pfd, 1, 0);
+    return linux.errno(r) == .SUCCESS and r > 0 and (pfd[0].revents & linux.POLL.IN) != 0;
+}
+
 /// All of `bytes` to the non-blocking socket `fd` by `deadline`.
 fn sendAll(fd: fd_t, bytes: []const u8, deadline: i64) error{ Timeout, Closed }!void {
     var off: usize = 0;
@@ -937,7 +976,9 @@ fn readLine(fd: fd_t, buf: []u8, deadline: i64) ReadErr![]const u8 {
         if (std.mem.indexOfScalar(u8, buf[0..n], '\n')) |i| return buf[0..i];
         if (n == buf.len) return error.TooLong;
         try waitFd(fd, linux.POLL.IN, deadline);
-        const r = linux.read(fd, buf[n..].ptr, buf.len - n);
+        // One byte at a time: bytes queued behind the newline stay on the
+        // socket (the "spoke before the env" check must see them).
+        const r = linux.read(fd, buf[n..].ptr, 1);
         if (linux.errno(r) == .INTR or linux.errno(r) == .AGAIN) continue;
         if (linux.errno(r) != .SUCCESS or r == 0) return error.Closed;
         n += r;
@@ -1308,12 +1349,16 @@ const Fix = struct {
         \\  sleep 0.3 ;;
         \\esac
         \\printf '%s\n' '{"pelican":1,"type":"isolation_result","ok":true}' >&3
+        \\[ "$T_MODE" = early ] && printf '{"type":"env_ok","bytes":0,"entries":0}\n' >&3
         \\IFS= read -r go <&3
         \\cat <&3 > "$D/envblock.$PELICAN_ISOLATION_OP"
         \\case "$T_MODE" in
         \\noack) exec 3>&- ;;
         \\badack) printf '%s\n' '{"type":"nope"}' >&3 ;;
-        \\*) printf '%s\n' '{"type":"env_ok"}' >&3 ;;
+        \\nocount) printf '%s\n' '{"type":"env_ok"}' >&3 ;;
+        \\wrongcount) printf '%s\n' '{"type":"env_ok","bytes":1,"entries":1}' >&3 ;;
+        \\early) ;;
+        \\*) printf '{"type":"env_ok","bytes":%s,"entries":%s}\n' "$(($(wc -c < "$D/envblock.$PELICAN_ISOLATION_OP")))" "$(tr -cd '\000' < "$D/envblock.$PELICAN_ISOLATION_OP" | wc -c)" >&3 ;;
         \\esac
         \\exec "$@"
         \\
@@ -1530,16 +1575,67 @@ test "launch (root): the helper must ack the workload env (env_ok) or the launch
     var f = try Fix.init(a, "ack");
     defer f.deinit();
     const tdir = try std.fmt.allocPrint(a, "T_DIR={s}", .{f.dir});
-    for ([_][]const u8{ "T_MODE=noack", "T_MODE=badack" }) |mode| {
+    for ([_][]const u8{ "T_MODE=noack", "T_MODE=badack", "T_MODE=nocount", "T_MODE=wrongcount", "T_MODE=early" }) |mode| {
         const h: Helper = .{ .label = "extension:t", .name = "t", .exe = f.exe, .argv = &.{f.exe}, .env = &.{ tdir, mode }, .timeout_ms = 1500 };
         var diag: iso.Diag = .{};
         try std.testing.expectError(error.SetupFailed, launch(a, &h, .{ .instance = "i", .argv = &.{ "/bin/sleep", "30" }, .env = &.{"K=v"}, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }));
         try std.testing.expect(std.mem.indexOf(u8, diag.message(), "env_ok") != null);
+        if (std.mem.eql(u8, mode, "T_MODE=early")) try std.testing.expect(std.mem.indexOf(u8, diag.message(), "spoke before the env was sent") != null);
+        if (std.mem.eql(u8, mode, "T_MODE=wrongcount")) try std.testing.expect(std.mem.indexOf(u8, diag.message(), "counts 1 bytes / 1 entries but the daemon sent 4 bytes / 1 entries") != null);
         var tries: u32 = 0;
         while (f.procs() > 0 and tries < 400) : (tries += 1) cgfs.sleepMs(5);
         try std.testing.expectEqual(@as(usize, 0), f.procs());
     }
     try std.testing.expectEqual(@as(usize, 0), liveCount());
+}
+
+test "launch (root): an env_ok that counts exactly what was sent (with entries) is accepted" {
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    var f = try Fix.init(a, "ackok");
+    defer f.deinit();
+    const tdir = try std.fmt.allocPrint(a, "T_DIR={s}", .{f.dir});
+    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = f.exe, .argv = &.{f.exe}, .env = &.{tdir}, .timeout_ms = 5000 };
+    var diag: iso.Diag = .{};
+    const c = launch(a, &h, .{ .instance = "i", .argv = &.{ "/bin/sleep", "30" }, .env = &.{ "K=v", "LONGER=value" }, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }) catch |e| {
+        std.debug.print("launch: {s}: {s}\n", .{ @errorName(e), diag.message() });
+        return e;
+    };
+    _ = linux.pidfd_send_signal(c.pidfd, .KILL, null, 0);
+    _ = sys.waitPid(c.pid) catch {};
+    release(c);
+}
+
+test "verifyWhileFrozen (root): a verification that passes only after the deadline is refused" {
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    var f = try Fix.init(a, "dlok");
+    defer f.deinit();
+    const tdir = try std.fmt.allocPrint(a, "T_DIR={s}", .{f.dir});
+    const h: Helper = .{ .label = "extension:t", .name = "t", .exe = f.exe, .argv = &.{f.exe}, .env = &.{tdir}, .timeout_ms = 1500 };
+    var diag: iso.Diag = .{};
+    test_verify_delay_ms = 1800;
+    defer test_verify_delay_ms = 0;
+    try std.testing.expectError(error.SetupFailed, launch(a, &h, .{ .instance = "i", .argv = &.{ "/bin/sleep", "30" }, .workspace = f.ws(), .cgroup_fd = f.inst_fd, .filter = .no_sockets, .diag = &diag }));
+    try std.testing.expect(std.mem.indexOf(u8, diag.message(), "before the handshake deadline") != null);
+    var tries: u32 = 0;
+    while (f.procs() > 0 and tries < 400) : (tries += 1) cgfs.sleepMs(5);
+    try std.testing.expectEqual(@as(usize, 0), f.procs());
+}
+
+test "PidSet: once the deadline has passed no further pid is taken and the read stops" {
+    var set: PidSet = .{ .deadline = nowMs() + 100000 };
+    try std.testing.expect(set.add("123"));
+    try std.testing.expectEqual(@as(usize, 1), set.n);
+    set.deadline = nowMs() - 1;
+    try std.testing.expect(!set.add("124"));
+    try std.testing.expect(set.late);
+    try std.testing.expectEqual(@as(usize, 1), set.n);
+    set.deadline = nowMs() + 100000; // late is sticky
+    try std.testing.expect(!set.add("125"));
+    try std.testing.expectEqual(@as(usize, 1), set.n);
 }
 
 test "join (root): a refused join kills its own leaf only, never the instance" {
