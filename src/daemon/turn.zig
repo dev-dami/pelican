@@ -21,6 +21,7 @@ const protocol = @import("../protocol/root.zig");
 const config = @import("../config/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const isolation = @import("../isolation/root.zig");
+const iso_backend = isolation.backend;
 const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const fsx = @import("fsx.zig");
@@ -1467,7 +1468,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         }
         var diag: isolation.Diag = .{};
         const rl = std.mem.concat(a, isolation.Rlimit, &.{ m.fsizeRlimitFor(a, name) orelse &.{}, &no_core }) catch return be.fail(H, protocol.code.internal, "out of memory");
-        break :blk isolation.enterWith(a, hc, .{ .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .stdin = stdin, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = rl, .cgroup_fd = if (leaf_fd >= 0) leaf_fd else null }) catch |e| {
+        break :blk iso_backend.join(a, hc, .{ .argv = ls.argv, .env = ls.env, .cwd = ls.cwd, .stdin = stdin, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = rl, .cgroup_fd = if (leaf_fd >= 0) leaf_fd else null }) catch |e| {
             if (diag.len > 0) m.setLaunchDiag("{s}", .{diag.message()});
             return modules.launchFail(H, a, "turn (join)", e, m.launchDiag());
         };
@@ -1531,7 +1532,7 @@ pub fn start(m: *Modules, a: std.mem.Allocator, caller: be.Caller, req: be.TurnR
         .kill_fd = if (leaf_fd >= 0) modules.dupFd(leaf_fd) else if (g) |grp| modules.dupFd(grp.fd) else -1,
     };
     m.oomWatch(name, &h.exec, oom_base);
-    isolation.release(child);
+    iso_backend.destroy(child);
     meta.last_active_ms = loop_mod.wallMs();
 
     const t = Turn.create(m, name, sess, &ad, am, secret, proxy, gw, meta.created_ms, h.exec.pidfd, if (g) |grp| grp.fd else -1, leaf_fd) catch {

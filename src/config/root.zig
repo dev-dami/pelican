@@ -381,7 +381,50 @@ pub const Governor = struct {
     no_park: []const []const u8 = &.{},
 };
 
+/// `[storage]` (card p6-store, ADR 0002 §9): the StorageBackend that
+/// checkpoint exports and offloaded workspaces go to. Read at daemon start.
+pub const Storage = struct {
+    /// local (a dir under the data dir: <data_dir>/store) | s3.
+    backend: []const u8 = "local",
+    /// An instance evicted (hibernated) this long has its workspace
+    /// archived to the backend and the local copy freed; a resume
+    /// downloads it first. 0 = never.
+    offload_after_ms: u64 = 0,
+    /// `[storage.s3]`: any S3-compatible endpoint (AWS, MinIO, R2, ...).
+    /// https://host[:port]; http:// only to a loopback address (a local MinIO, tests).
+    @"s3.endpoint": []const u8 = "",
+    @"s3.bucket": []const u8 = "",
+    @"s3.region": []const u8 = "us-east-1",
+    /// Prepended to every key ("host-a/").
+    @"s3.prefix": []const u8 = "",
+    /// A `[secrets.<name>]` with kind = "aws-keys" (value "<key id>:<secret key>").
+    @"s3.credentials": []const u8 = "",
+    /// Or: an AWS shared-credentials file ([default] aws_access_key_id /
+    /// aws_secret_access_key), absolute, 0600, owned by the daemon user.
+    @"s3.credentials_file": []const u8 = "",
+    /// true: https://endpoint/bucket/key (MinIO); false: https://bucket.endpoint/key.
+    @"s3.path_style": bool = false,
+    /// Objects larger than this go up as a multipart upload in parts of
+    /// this size (5MiB..5GiB).
+    @"s3.part_size": u64 = 64 * 1024 * 1024,
+};
+
 /// `[metrics]` (card c4-top): the optional Prometheus text endpoint.
+/// `[isolation]` (card p6-iso, ADR 0002 §9): which IsolationBackend starts
+/// every instance process. Read at daemon start.
+pub const Isolation = struct {
+    /// "namespaces" (the v0.2 rungs) or "extension:<name>" (a portable
+    /// extension in [extensions.<name>] with the capability "isolation").
+    backend: []const u8 = "namespaces",
+};
+
+/// The `[extensions.<name>]` an `[isolation] backend` names, or null for
+/// "namespaces" (or anything else, which validation refuses).
+pub fn isolationExtension(backend: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, backend, "extension:")) return null;
+    return backend["extension:".len..];
+}
+
 pub const Metrics = struct {
     /// "host:port" (numeric); "" = off. Loopback unless explicitly set
     /// otherwise (`pelican doctor` warns). Read at daemon start.
@@ -398,6 +441,20 @@ pub const Metrics = struct {
     /// own instances' totals, not the host-wide ones (other owners'
     /// instance counts, turn counters, queue waits, pool memory).
     host_totals_for_owners: bool = true,
+};
+
+/// `[api]` (card p6-api, ADR 0002 section 9): the Orchestration API, the v1
+/// protocol over HTTP/1.1 for an external control plane.
+pub const Api = struct {
+    /// "" = off; "127.0.0.1:PORT", "[::1]:PORT" or "unix:/abs/path". A
+    /// non-loopback TCP address is refused (no TLS in the daemon: put a
+    /// TLS-terminating proxy in front). Read at daemon start.
+    listen: []const u8 = "",
+    /// "<sha256 hex of token> <uid> [admin]" per line; must be a regular
+    /// file owned by the daemon user, mode 0600. Re-read on SIGHUP.
+    tokens_file: []const u8 = "/etc/pelican/api-tokens",
+    /// API connections open at once (each request is one connection).
+    max_connections: u32 = 64,
 };
 
 /// One `[agents.<name>]` table (card dx-harness, ADR 0002 §2): a harness
@@ -507,6 +564,9 @@ pub const Config = struct {
     governor: Governor = .{},
     limits: Limits = .{},
     metrics: Metrics = .{},
+    storage: Storage = .{},
+    isolation: Isolation = .{},
+    api: Api = .{},
     actions: []const Action = &.{},
     /// `[agents.<name>]` tables (dx-harness), in file order.
     agent_adapters: []const AgentAdapter = &.{},
@@ -634,7 +694,7 @@ fn kindOf(comptime field: []const u8) Kind {
     @setEvalBranchQuota(10_000);
     if (comptime std.mem.endsWith(u8, field, "_ms")) return .duration_ms;
     if (comptime std.mem.eql(u8, field, "network_bandwidth")) return .rate;
-    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate", "gateway.max_request_body", "max_prompt", "max_prompt_upload", "max_queued_prompts", "max_raw_write", "max_upload", "proc_ring", "max_line", "transcript_max_bytes_per_instance" }) |n| {
+    inline for (.{ "memory", "storage", "swap", "memory_default", "memory_min", "memory_max", "storage_max", "swap_max", "turn_memory_estimate", "gateway.max_request_body", "max_prompt", "max_prompt_upload", "max_queued_prompts", "max_raw_write", "max_upload", "proc_ring", "max_line", "transcript_max_bytes_per_instance", "s3.part_size" }) |n| {
         if (comptime std.mem.eql(u8, field, n)) return .size;
     }
     return .plain;
@@ -1423,6 +1483,45 @@ pub fn validate(arena: std.mem.Allocator, cfg: *const Config, diag: *Diag) Error
 
 const Problem = struct { key: []const u8, msg: []const u8 };
 
+/// `[storage]` checks (card p6-store).
+fn storageProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?struct { key: []const u8, msg: []const u8 } {
+    const st = c.storage;
+    const s3m = @import("../store/s3.zig");
+    if (std.mem.startsWith(u8, st.backend, "extension:"))
+        return .{ .key = "storage.backend", .msg = "storage.backend = \"extension:<name>\" is not supported by this build; use \"local\" or \"s3\"" };
+    const is_s3 = std.mem.eql(u8, st.backend, "s3");
+    if (!is_s3 and !std.mem.eql(u8, st.backend, "local"))
+        return .{ .key = "storage.backend", .msg = try std.fmt.allocPrint(arena, "storage.backend must be \"local\" or \"s3\", got '{s}'", .{st.backend}) };
+    if (!is_s3) return null;
+    const ep = s3m.parseEndpoint(st.@"s3.endpoint") orelse
+        return .{ .key = "storage.s3.endpoint", .msg = try std.fmt.allocPrint(arena, "storage.s3.endpoint must be https://host[:port] (no path), got '{s}'", .{st.@"s3.endpoint"}) };
+    if (!ep.tls and !s3m.isLoopback(ep.host))
+        return .{ .key = "storage.s3.endpoint", .msg = "storage.s3.endpoint: http:// is allowed only to a loopback address (a local MinIO, tests); use https://" };
+    if (!s3m.validBucket(st.@"s3.bucket"))
+        return .{ .key = "storage.s3.bucket", .msg = try std.fmt.allocPrint(arena, "storage.s3.bucket must be 3-63 of a-z 0-9 . -, got '{s}'", .{st.@"s3.bucket"}) };
+    if (st.@"s3.region".len == 0 or st.@"s3.region".len > 64 or std.mem.indexOfAny(u8, st.@"s3.region", "/ \t") != null)
+        return .{ .key = "storage.s3.region", .msg = "storage.s3.region must be a region name such as \"eu-central-1\"" };
+    for (st.@"s3.prefix") |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '/' or ch == '-' or ch == '_' or ch == '.'))
+        return .{ .key = "storage.s3.prefix", .msg = "storage.s3.prefix may hold only A-Z a-z 0-9 / - _ ." };
+    const has_secret = st.@"s3.credentials".len > 0;
+    const has_file = st.@"s3.credentials_file".len > 0;
+    if (has_secret == has_file)
+        return .{ .key = "storage.s3.credentials", .msg = "storage.s3 needs exactly one of credentials = \"<secret name>\" (a [secrets.<name>] with kind = \"aws-keys\") or credentials_file = \"/abs/path\"" };
+    if (has_file and st.@"s3.credentials_file"[0] != '/')
+        return .{ .key = "storage.s3.credentials_file", .msg = "storage.s3.credentials_file must be an absolute path" };
+    if (has_secret) {
+        const found = for (c.secrets) |sec| {
+            if (std.mem.eql(u8, sec.name, st.@"s3.credentials")) break sec;
+        } else null;
+        const sec = found orelse return .{ .key = "storage.s3.credentials", .msg = try std.fmt.allocPrint(arena, "storage.s3.credentials names '{s}', but there is no [secrets.{s}]", .{ st.@"s3.credentials", st.@"s3.credentials" }) };
+        if (!std.mem.eql(u8, sec.kind, "aws-keys"))
+            return .{ .key = "storage.s3.credentials", .msg = try std.fmt.allocPrint(arena, "storage.s3.credentials: secret '{s}' has kind '{s}'; it needs kind = \"aws-keys\"", .{ sec.name, sec.kind }) };
+    }
+    if (st.@"s3.part_size" < 5 * 1024 * 1024 or st.@"s3.part_size" > 5 * 1024 * 1024 * 1024)
+        return .{ .key = "storage.s3.part_size", .msg = "storage.s3.part_size must be between 5MiB and 5GiB (S3's part limits)" };
+    return null;
+}
+
 fn sz(arena: std.mem.Allocator, v: u64) error{OutOfMemory}![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     units.formatSize(&aw.writer, v) catch return error.OutOfMemory;
@@ -1662,6 +1761,24 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     }
     if (try adapterProblem(arena, c)) |p| return p;
     if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
+    if (try storageProblem(arena, c)) |sp| return P.mk(arena, sp.key, "{s}", .{sp.msg});
+    if (!std.mem.eql(u8, c.isolation.backend, "namespaces")) {
+        const n = isolationExtension(c.isolation.backend) orelse "";
+        var good = n.len > 0 and n.len <= 64;
+        for (n) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) {
+            good = false;
+        };
+        if (!good) return P.mk(arena, "isolation.backend", "isolation.backend must be \"namespaces\" or \"extension:<name>\" (an [extensions.<name>] whose hello lists the capability \"isolation\"), got \"{s}\"", .{c.isolation.backend});
+    }
+    if (c.api.listen.len > 0) switch (listen.parseApi(c.api.listen)) {
+        .ok => {},
+        .bad => return P.mk(arena, "api.listen", "api.listen must be \"\" (off), a numeric loopback host:port such as \"127.0.0.1:7070\" or \"[::1]:7070\", or \"unix:/absolute/path\", got \"{s}\"", .{c.api.listen}),
+        .not_loopback => return P.mk(arena, "api.listen", "api.listen \"{s}\" is not a loopback address: the daemon has no TLS server, so bearer tokens would cross the network in clear text. Listen on 127.0.0.1, [::1] or a unix: socket and put a TLS-terminating reverse proxy (nginx, Caddy, envoy) in front", .{c.api.listen}),
+    };
+    if (c.api.tokens_file.len == 0 or c.api.tokens_file[0] != '/')
+        return P.mk(arena, "api.tokens_file", "api.tokens_file must be an absolute path, got '{s}'", .{c.api.tokens_file});
+    if (c.api.max_connections == 0 or c.api.max_connections > 4096)
+        return P.mk(arena, "api.max_connections", "api.max_connections must be in 1..4096, got {d}", .{c.api.max_connections});
     if (c.metrics.listen.len > 0 and listen.parse(c.metrics.listen) == null)
         return P.mk(arena, "metrics.listen", "metrics.listen must be \"\" (off) or a numeric host:port such as \"127.0.0.1:9464\" or \"[::1]:9464\", got \"{s}\"", .{c.metrics.listen});
     if (c.metrics.token_file.len > 0 and c.metrics.token_file[0] != '/')
@@ -2087,6 +2204,12 @@ pub const Changes = struct {
     /// Live: read per request (server.zig).
     limits: bool = false,
     metrics: bool = false,
+    /// p6-store: offload_after live (per tick); the backend keys need a restart.
+    storage: bool = false,
+    /// p6-iso: restart-only.
+    isolation: bool = false,
+    /// p6-api: listen / max_connections need a restart; tokens_file is re-read.
+    api: bool = false,
     actions: bool = false,
     agent_adapters: bool = false,
     agent_mcp: bool = false,
@@ -2308,6 +2431,31 @@ pub const default_template =
     \\token_file = ""            # absolute path, 0600 file with a bearer token; "" = no auth
     \\per_instance = false       # instance/owner series; over HTTP only with token_file
     \\host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see only their own totals
+    \\
+    \\[storage]
+    \\# Where checkpoint exports and offloaded workspaces go (not the live workspace). Read at daemon start.
+    \\backend = "local"          # local (<data_dir>/store) | s3
+    \\offload_after = "0s"       # evicted this long -> workspace archived to the backend, local copy freed; "0s" = never
+    \\# [storage.s3]
+    \\# endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, ...)
+    \\# bucket = "pelican"
+    \\# region = "eu-central-1"
+    \\# prefix = "host-a/"
+    \\# credentials = "s3-main"     # a [secrets.<name>] with kind = "aws-keys" ("<key id>:<secret key>")
+    \\# credentials_file = ""       # or an AWS shared-credentials file (0600)
+    \\# path_style = false          # true for MinIO-style https://endpoint/bucket/key
+    \\# part_size = "64MiB"         # multipart upload above this size
+    \\
+    \\[isolation]
+    \\# How instance processes are isolated. Read at daemon start; `pelican doctor` shows the backend and its caps.
+    \\backend = "namespaces"     # namespaces (built-in rungs) | "extension:<name>" (docs/EXTENSIONS.md, capability isolation)
+    \\
+    \\[api]
+    \\# Orchestration API: the v1 protocol over HTTP (docs/PROTOCOL.md "HTTP API"). Read at daemon start.
+    \\listen = ""                # "" = off; "127.0.0.1:7070", "[::1]:7070" or "unix:/run/pelican/api.sock"
+    \\                           # (loopback or unix only: put a TLS-terminating proxy in front)
+    \\tokens_file = "/etc/pelican/api-tokens" # lines "<sha256 hex of token> <uid> [admin]"; 0600, daemon-owned; re-read on SIGHUP
+    \\max_connections = 64      # API connections open at once
     \\
     \\[limits]
     \\# Protocol limits are operator ceilings: a client asks per connection (hello.limits)

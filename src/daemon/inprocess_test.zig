@@ -45,6 +45,11 @@ const Fake = struct {
     /// p6-fix: execs the backend was told ended.
     execs_ended: std.atomic.Value(u32) = .init(0),
 
+    /// p6-api-r1: reload succeeds, and the "live config" names this
+    /// tokens file (a path the test owns; the server must copy it).
+    reload_ok: bool = false,
+    tokens_file: []const u8 = "",
+
     const vt: be.Backend.VTable = .{
         .list = list,
         .spawn = spawn,
@@ -55,6 +60,7 @@ const Fake = struct {
         .emit = emit,
         .status = status,
         .reload = reload,
+        .api_tokens_file = apiTokensFile,
         .tick = tick,
         .shutdown = shutdown,
         .owner = owner,
@@ -261,8 +267,11 @@ const Fake = struct {
         for (self.names.items, q) |n, *x| x.* = .{ .name = n, .reason = "memory" };
         return .{ .ok = .{ .mode = "rootless", .rung = "light", .budget = 1 << 30, .used = 0, .active = 0, .total = @intCast(self.names.items.len), .queued = q } };
     }
+    fn apiTokensFile(p: *anyopaque, a: std.mem.Allocator) []const u8 {
+        return a.dupe(u8, me(p).tokens_file) catch "";
+    }
     fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
-        _ = p;
+        if (me(p).reload_ok) return .{ .ok = "" };
         return be.fromError([]const u8, a, "config", "reload", error.NotImplemented);
     }
     fn tick(p: *anyopaque, a: std.mem.Allocator) void {
@@ -1692,4 +1701,246 @@ test "p6-fix: a scheduled turn from the backend is queued and run like a detache
         _ = linux.nanosleep(&ts, null);
     }
     try testing.expectEqual(before + 1, hs.fake.turns_started.load(.acquire));
+}
+
+// ---- p6-api: the HTTP front onto the same dispatch ----
+
+/// One HTTP exchange over the API unix socket: send `req`, read to EOF.
+fn httpExchange(sock: []const u8, req: []const u8) ![]u8 {
+    var c = try Conn.open(sock);
+    defer c.close();
+    c.sendRaw(req);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const r = linux.read(c.fd, &buf, buf.len);
+        if (linux.errno(r) != .SUCCESS or r == 0) break;
+        try out.appendSlice(testing.allocator, buf[0..r]);
+    }
+    return out.toOwnedSlice(testing.allocator);
+}
+
+fn httpPost(sock: []const u8, tok: ?[]const u8, method: []const u8, body: []const u8) ![]u8 {
+    const req = try std.fmt.allocPrint(testing.allocator, "POST /v1/{s} HTTP/1.1\r\nHost: x\r\n{s}{s}{s}Content-Length: {d}\r\n\r\n{s}", .{
+        method, if (tok != null) "Authorization: Bearer " else "", tok orelse "", if (tok != null) "\r\n" else "", body.len, body,
+    });
+    defer testing.allocator.free(req);
+    return httpExchange(sock, req);
+}
+
+fn contains(hay: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, hay, needle) != null;
+}
+
+test "p6-api: HTTP front: auth, owner ACL, admin token, ndjson exec, bounds" {
+    const gpa = testing.allocator;
+    const sock_path = try std.fmt.allocPrint(gpa, "/tmp/pelican-p6api-ip-{d}.sock", .{linux.getpid()});
+    defer gpa.free(sock_path);
+    const spec: @import("../config/root.zig").listen.ApiListen = .{ .unix = sock_path };
+    const api_fd = try daemon.api.listen(spec);
+    defer daemon.api.cleanup(spec);
+    defer _ = linux.close(api_fd);
+    const toks = try gpa.dupe(daemon.api.Token, &.{
+        .{ .hash = daemon.api.hashOf("tok-a"), .uid = 4242, .gid = 4242, .admin = false },
+        .{ .hash = daemon.api.hashOf("tok-b"), .uid = 4343, .gid = 4343, .admin = false },
+        .{ .hash = daemon.api.hashOf("tok-root"), .uid = 0, .gid = 0, .admin = true },
+    });
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() +% 1 }, .tick_ms = 50, .api_fd = api_fd, .api_tokens = .{ .list = toks }, .api_max_conns = 3 });
+    defer hs.stop();
+    const sock = sock_path;
+
+    // health: no token, version only.
+    const h = try httpExchange(sock, "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n");
+    defer gpa.free(h);
+    try testing.expect(contains(h, "HTTP/1.1 200 OK") and contains(h, "{\"result\":{\"version\":\""));
+    // No / wrong token: 401, nothing runs.
+    for ([_]?[]const u8{ null, "tok-x", "tok-" }) |t| {
+        const r = try httpPost(sock, t, "spawn", "{\"name\":\"nope\"}");
+        defer gpa.free(r);
+        try testing.expect(contains(r, "HTTP/1.1 401") and contains(r, "\"code\":\"unauthorized\""));
+    }
+    try testing.expectEqual(@as(usize, 0), hs.fake.names.items.len);
+    // A spawns; the owner is A's uid.
+    const sp = try httpPost(sock, "tok-a", "spawn", "{\"name\":\"ha1\"}");
+    defer gpa.free(sp);
+    try testing.expect(contains(sp, "HTTP/1.1 200 OK") and contains(sp, "{\"result\":{"));
+    try testing.expectEqual(@as(u32, 4242), hs.fake.owners.items[0]);
+    // B: refused on A's instance (the socket's owner check), list hides it.
+    const be_exec = try httpPost(sock, "tok-b", "exec", "{\"name\":\"ha1\",\"argv\":[\"/bin/true\"]}");
+    defer gpa.free(be_exec);
+    try testing.expect(contains(be_exec, "HTTP/1.1 403") and contains(be_exec, "\"code\":\"permission_denied\""));
+    const bd = try httpPost(sock, "tok-b", "destroy", "{\"name\":\"ha1\"}");
+    defer gpa.free(bd);
+    try testing.expect(contains(bd, "HTTP/1.1 403"));
+    const bl = try httpPost(sock, "tok-b", "list", "");
+    defer gpa.free(bl);
+    try testing.expect(contains(bl, "HTTP/1.1 200") and !contains(bl, "ha1"));
+    const al = try httpPost(sock, "tok-a", "list", "{}");
+    defer gpa.free(al);
+    try testing.expect(contains(al, "ha1"));
+    // B (non-admin) cannot shut the daemon down.
+    const bs = try httpPost(sock, "tok-b", "shutdown", "");
+    defer gpa.free(bs);
+    try testing.expect(contains(bs, "HTTP/1.1 403"));
+    // exec streams ndjson: chunk lines, then the result line.
+    const ex = try httpPost(sock, "tok-a", "exec", "{\"name\":\"ha1\",\"argv\":[\"/bin/sh\",\"-c\",\"echo hi\"]}");
+    defer gpa.free(ex);
+    try testing.expect(contains(ex, "HTTP/1.1 200 OK") and contains(ex, "Content-Type: application/x-ndjson") and !contains(ex, "Content-Length"));
+    try testing.expect(contains(ex, "\r\n\r\n{\"chunk\":{\"stream\":\"stdout\",\"data\":\"aGkK\"}}\n{\"result\":{\"exit_code\":0"));
+    // Unknown method / verb.
+    const um = try httpPost(sock, "tok-a", "frobnicate", "{}");
+    defer gpa.free(um);
+    try testing.expect(contains(um, "HTTP/1.1 404") and contains(um, "unknown_method"));
+    const gm = try httpExchange(sock, "GET /v1/list HTTP/1.1\r\nAuthorization: Bearer tok-a\r\n\r\n");
+    defer gpa.free(gm);
+    try testing.expect(contains(gm, "HTTP/1.1 405"));
+    // Bounds: an oversized body is refused from the head; bad JSON, a
+    // non-object and deep nesting are 400.
+    const big = try httpExchange(sock, "POST /v1/emit HTTP/1.1\r\nAuthorization: Bearer tok-a\r\nContent-Length: 2000000\r\n\r\n");
+    defer gpa.free(big);
+    try testing.expect(contains(big, "HTTP/1.1 413") and contains(big, "too_large"));
+    for ([_][]const u8{ "{\"topic\": ", "[1]", "{\"a\":" ** 40 ++ "1" ++ "}" ** 40 }) |bad| {
+        const r = try httpPost(sock, "tok-a", "emit", bad);
+        defer gpa.free(r);
+        try testing.expect(contains(r, "HTTP/1.1 400"));
+    }
+    // A raw body is a socket form.
+    const rw = try httpPost(sock, "tok-a", "write", "{\"name\":\"ha1\",\"path\":\"f\",\"raw_len\":3}");
+    defer gpa.free(rw);
+    try testing.expect(contains(rw, "HTTP/1.1 400") and contains(rw, "raw bodies"));
+    // Admin token: touches anyone's instance.
+    const ad = try httpPost(sock, "tok-root", "destroy", "{\"name\":\"ha1\"}");
+    defer gpa.free(ad);
+    try testing.expect(contains(ad, "HTTP/1.1 200 OK"));
+    try testing.expectEqual(@as(usize, 0), hs.fake.names.items.len);
+    // Bounded connections (api_max_conns = 3): three half-sent requests
+    // hold the slots, a fourth is refused with 503 and the daemon goes on.
+    var held: [3]Conn = undefined;
+    var opened: usize = 0;
+    defer for (held[0..opened]) |*c| c.close();
+    for (&held) |*c| {
+        c.* = try Conn.open(sock);
+        opened += 1;
+        c.sendRaw("POST /v1/list HTTP/1.1\r\n");
+    }
+    // Let the loop accept all three before the fourth arrives.
+    nap(200);
+    const busy = try httpExchange(sock, "GET /v1/health HTTP/1.1\r\n\r\n");
+    defer gpa.free(busy);
+    try testing.expect(contains(busy, "HTTP/1.1 503") and contains(busy, "\"code\":\"busy\""));
+}
+
+fn writeTokenFile(path: []const u8, lines: []const u8, mode: u32) !void {
+    var zb: [128]u8 = undefined;
+    const z = try std.fmt.bufPrintZ(&zb, "{s}", .{path});
+    _ = linux.unlink(z);
+    const r = linux.open(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    try testing.expect(linux.errno(r) == .SUCCESS);
+    const fd: i32 = @intCast(r);
+    defer _ = linux.close(fd);
+    try testing.expectEqual(lines.len, linux.write(fd, lines.ptr, lines.len));
+    _ = linux.fchmod(fd, mode);
+}
+
+fn tokLine(a: std.mem.Allocator, tok: []const u8, uid: u32, admin: bool) ![]u8 {
+    return std.fmt.allocPrint(a, "{s} {d}{s}\n", .{ std.fmt.bytesToHex(daemon.api.hashOf(tok), .lower), uid, if (admin) " admin" else "" });
+}
+
+test "p6-api-r1: reload owns its path, fails closed, self-revoke answers, per-token cap" {
+    const gpa = testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const pid = linux.getpid();
+    const sock_path = try std.fmt.allocPrint(a, "/tmp/pelican-p6r1-{d}.sock", .{pid});
+    const f1 = try std.fmt.allocPrint(a, "/tmp/pelican-p6r1-{d}.tok1", .{pid});
+    const f2 = try std.fmt.allocPrint(a, "/tmp/pelican-p6r1-{d}.tok2", .{pid});
+    defer {
+        var zb: [128]u8 = undefined;
+        for ([_][]const u8{ f1, f2 }) |f| _ = linux.unlink(std.fmt.bufPrintZ(&zb, "{s}", .{f}) catch unreachable);
+    }
+    const spec: @import("../config/root.zig").listen.ApiListen = .{ .unix = sock_path };
+    const api_fd = try daemon.api.listen(spec);
+    defer daemon.api.cleanup(spec);
+    defer _ = linux.close(api_fd);
+    const uid = linux.geteuid();
+    const f1_text = try std.mem.concat(a, u8, &.{ try tokLine(a, "tok-root", uid, true), try tokLine(a, "tok-a", 4242, false), try tokLine(a, "tok-b", 4343, false) });
+    try writeTokenFile(f1, f1_text, 0o600);
+    var diag: daemon.api.Diag = .{};
+    const toks = try daemon.api.loadFile(gpa, f1, &diag);
+    // The server is handed a heap copy of the path that is freed right
+    // after start: a borrowed pointer would now dangle (the config arena
+    // is freed on reload); the server must work from its own copy.
+    const borrowed = try gpa.dupe(u8, f1);
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = uid }, .tick_ms = 50, .api_fd = api_fd, .api_tokens = toks, .api_tokens_file = borrowed, .api_max_conns = 8 });
+    @memset(borrowed, 0xAA);
+    gpa.free(borrowed);
+    defer hs.stop();
+    const sock = sock_path;
+    hs.fake.reload_ok = true;
+    hs.fake.tokens_file = f1;
+
+    var uc = try hs.client();
+    defer uc.close();
+
+    // 1. Reload through the unix socket re-reads the file from the server's copy.
+    try testing.expect((try uc.call(.config_reload, null)).@"error" == null);
+    const ok_a = try httpPost(sock, "tok-a", "list", "{}");
+    defer gpa.free(ok_a);
+    try testing.expect(contains(ok_a, "HTTP/1.1 200 OK"));
+
+    // 2. An admin's HTTP reload that revokes the admin's own token still
+    // gets its answer (the conn is closed after it, never freed under the handler).
+    try writeTokenFile(f1, try std.mem.concat(a, u8, &.{ try tokLine(a, "tok-a", 4242, false), try tokLine(a, "tok-b", 4343, false) }), 0o600);
+    const me_rev = try httpPost(sock, "tok-root", "config.reload", "{}");
+    defer gpa.free(me_rev);
+    try testing.expect(contains(me_rev, "HTTP/1.1 200 OK") and contains(me_rev, "\"reloaded\":true"));
+    const after = try httpPost(sock, "tok-root", "list", "{}");
+    defer gpa.free(after);
+    try testing.expect(contains(after, "HTTP/1.1 401"));
+
+    // 3. Per-token cap (api_max_conns 8 -> 2 per token): two connections
+    // that hold their slot (body never sent), a third is refused, another
+    // token is not affected.
+    var held: [2]Conn = undefined;
+    var opened: usize = 0;
+    defer for (held[0..opened]) |*c| c.close();
+    for (&held) |*c| {
+        c.* = try Conn.open(sock);
+        opened += 1;
+        c.sendRaw("POST /v1/list HTTP/1.1\r\nAuthorization: Bearer tok-a\r\nContent-Length: 50\r\n\r\n");
+    }
+    nap(200);
+    const third = try httpPost(sock, "tok-a", "list", "{}");
+    defer gpa.free(third);
+    try testing.expect(contains(third, "HTTP/1.1 429") and contains(third, "limit_reached"));
+    const other = try httpPost(sock, "tok-b", "list", "{}");
+    defer gpa.free(other);
+    try testing.expect(contains(other, "HTTP/1.1 200 OK"));
+
+    // 4. Reload with tok-a gone: its held connections are told and closed.
+    try writeTokenFile(f1, try tokLine(a, "tok-b", 4343, false), 0o600);
+    try testing.expect((try uc.call(.config_reload, null)).@"error" == null);
+    var buf: [512]u8 = undefined;
+    const n = linux.read(held[0].fd, &buf, buf.len);
+    try testing.expect(linux.errno(n) == .SUCCESS and contains(buf[0..n], "revoked"));
+
+    // 5. A failed read fails closed: an unsafe file drops every token.
+    try writeTokenFile(f1, try tokLine(a, "tok-b", 4343, false), 0o644);
+    try testing.expect((try uc.call(.config_reload, null)).@"error" == null);
+    const closed = try httpPost(sock, "tok-b", "list", "{}");
+    defer gpa.free(closed);
+    try testing.expect(contains(closed, "HTTP/1.1 401"));
+
+    // 6. The new config names another file: reload follows it.
+    try writeTokenFile(f2, try tokLine(a, "tok-new", 4545, false), 0o600);
+    hs.fake.tokens_file = f2;
+    try testing.expect((try uc.call(.config_reload, null)).@"error" == null);
+    const nw = try httpPost(sock, "tok-new", "list", "{}");
+    defer gpa.free(nw);
+    try testing.expect(contains(nw, "HTTP/1.1 200 OK"));
+    const oldb = try httpPost(sock, "tok-b", "list", "{}");
+    defer gpa.free(oldb);
+    try testing.expect(contains(oldb, "HTTP/1.1 401"));
 }

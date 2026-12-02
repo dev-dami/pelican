@@ -1135,6 +1135,45 @@ second however many clients ask. At
 JSON about 9 ms, and the per-instance Prometheus text (580 KB) about 2 ms,
 on top of the `list` itself.
 
+### Orchestration API (`[api]`, v0.6)
+
+An external control plane (a scheduler, CI, a web backend) can drive the daemon
+over HTTP instead of the unix socket: `POST /v1/<method>` with a JSON body, the
+same methods, owner checks and error codes (full reference: PROTOCOL.md, "HTTP
+API"). It is off by default.
+
+```toml
+[api]
+listen = "127.0.0.1:7070"                # or "[::1]:7070", or "unix:/run/pelican/api.sock"
+tokens_file = "/etc/pelican/api-tokens"  # "<sha256 hex of token> <uid> [admin]" per line
+```
+
+```sh
+# one token per control plane, kept by the caller; the daemon stores only its hash
+tok=$(head -c32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')
+printf '%s 1000\n' "$(printf %s "$tok" | sha256sum | cut -d' ' -f1)" | sudo tee -a /etc/pelican/api-tokens
+sudo chmod 600 /etc/pelican/api-tokens && sudo kill -HUP "$(cat /run/pelican/pelican.pid)"
+curl -s -H "Authorization: Bearer $tok" http://127.0.0.1:7070/v1/list -d ''
+```
+
+- **No TLS in the daemon.** A non-loopback TCP `listen` is refused when the
+  config loads, with a message saying so: bind to loopback (or a unix socket)
+  and put a TLS-terminating reverse proxy (nginx, Caddy, envoy) in front, which
+  can also rate-limit and expire tokens.
+- **The token is the identity.** A line `<hash> 1000` acts as uid 1000: it owns
+  what it spawns and cannot touch other uids' instances (`403
+  permission_denied`). `<hash> 0 admin` has admin authority (every instance,
+  `config.reload`, `shutdown`); keep admin tokens few.
+- **The tokens file** must be a regular file owned by the daemon user, mode
+  `0600`, else the API stays off and the daemon log says why. A bad line refuses
+  the whole file. `SIGHUP` or `pelican config reload` re-reads it (revoke a
+  token by deleting its line; open connections using it are dropped).
+- `GET /v1/health` needs no token and returns the version only. Bounds: 8 KiB
+  head, ~1 MiB body (`413` beyond), 10 s to send a request, `max_connections`
+  (default 64) open at once, of which one token may hold a quarter (at least 1; more get `429`).
+- The unix socket form is created `0600` for the daemon user; the bearer token
+  is still required.
+
 ### Changing settings on a running daemon
 
 ```sh
@@ -1165,9 +1204,10 @@ file the daemon reads and exits 1.
 | `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
 | `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` network/privileged/egress_allow/egress_max_connections, `host.network_bandwidth` | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
 | `[actions]`, `[hibernation]` | at once |
+| `api.tokens_file` | re-read at once (a failed read fails closed: all API tokens and connections are dropped until a reload succeeds; connections of removed or changed tokens are closed once their current request is answered) |
 | `[limits]` | the next request (read per request); requests in flight keep what they started with |
 | `[governor]` park_after, reclaim_after, prefetch, no_park | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
-| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group` | need a daemon restart (the reload says so: pending, exit 3) |
+| `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group`, `[metrics]`, `api.listen`, `api.max_connections` | need a daemon restart (the reload says so: pending, exit 3) |
 
 ### cgroup delegation
 
@@ -1695,6 +1735,66 @@ pelican checkpoint create list c1           # explicit form: an instance named "
   the total. `destroy` removes an instance's checkpoints with it. Events:
   `instance.checkpointed`, `instance.restored`, `instance.forked`.
 
+## Storage backend: export, import, offload (`[storage]`)
+
+Archives that leave an instance's live trees go to a StorageBackend. The
+journal, the live workspace and cgroups never do: they stay on local disk.
+
+```toml
+[storage]
+backend = "local"          # local (<data_dir>/store) | s3
+offload_after = "0s"       # evicted this long -> workspace archived, local copy freed; "0s" = never
+
+[storage.s3]               # only with backend = "s3"
+endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, ...)
+bucket = "pelican"
+region = "eu-central-1"
+prefix = "host-a/"
+credentials = "s3-main"    # a [secrets.s3-main] with kind = "aws-keys"
+# credentials_file = "/etc/pelican/s3-credentials"   # or an AWS shared-credentials file
+path_style = false         # true for https://endpoint/bucket/key (MinIO)
+part_size = "64MiB"        # multipart upload above this size (5MiB..5GiB)
+
+[secrets.s3-main]
+kind = "aws-keys"          # value: "<access key id>:<secret access key>" on one line
+file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_env = "VAR")
+```
+
+- Keys: `instances/<id>/checkpoints/<name>.tar.zst` and
+  `instances/<id>/workspace.tar.zst` (behind `prefix` on S3). An archive is
+  a POSIX tar (owners, modes, symlinks, overlay whiteouts, `user.*` and
+  `trusted.overlay.*` xattrs) in a zstd frame. Pelican writes it with stored
+  (uncompressed) zstd blocks: std Zig has no zstd compressor yet. `zstd -d` and
+  `tar --zstd` read it, and `import` also reads archives made by real zstd.
+- `pelican checkpoint export <name> <ck>` copies a checkpoint to the
+  backend. The local copy stays. `pelican checkpoint import <name> <ck>`
+  fetches it back as a new checkpoint. It is refused if a checkpoint of
+  that name exists, and it must fit `instance.storage_max` and
+  `host.storage`. Paths in the archive are checked: nothing lands outside
+  the checkpoint dir or goes through a symlink.
+- `offload_after`: an instance evicted (hibernated, nothing running) for
+  this long has its `workspace` and `upper` archived to the backend. Once
+  the object is stored, `instances/<id>/offloaded.json` is written and the
+  local trees are emptied. The agent home stays local, because it holds
+  credential files. `resume`, or a turn that auto-resumes, downloads the
+  archive first. That needs the archive's recorded size free under
+  `host.storage` and `storage_max`, or the resume is refused with
+  `limit_reached`. Then the trees come back, the marker goes and the
+  remote object is deleted. `checkpoint`, `restore` and `fork` of an
+  offloaded instance say to resume it first. `destroy` deletes the remote
+  workspace object.
+- S3: requests are signed with AWS SigV4, and the payload hash is the
+  body's real SHA-256. https uses the system CA bundle. `http://` is
+  accepted only to a loopback endpoint (a local MinIO, tests). Each
+  request opens a new connection, and every socket wait has a 30 s limit.
+  The tests run against `tests/mock/s3_mock.py`, a stdlib-only mock that
+  checks every signature.
+- `backend`, the `s3.*` keys and the credentials are read when the daemon
+  starts (a reload reports them as pending until a restart).
+  `offload_after` applies live. Export, import, offload and the download
+  on resume run on the daemon thread, so a large archive holds the daemon
+  for as long as the transfer takes.
+
 ## Session transcript GC (`[gc]`, `pelican gc`)
 
 A long-running agent instance grows without bound: every session leaves its
@@ -1926,6 +2026,10 @@ Landlock and seccomp still apply).
 
 Instance processes in `full` and `light` start with umask `022`, whatever
 the daemon's own umask (the unit sets `UMask=0027`).
+
+### Isolation backend (`[isolation]`)
+
+The rungs above are the built-in `namespaces` backend, the default. `[isolation] backend = "extension:<name>"` hands process startup to a portable extension instead (for example a microVM or gVisor wrapper). The daemon runs that extension's command as a helper for every instance process. The helper is born inside the instance cgroup and runs under the core's seccomp filter, dropped to the sandbox user. The core trusts only the namespaces it can verify, so with a backend that has no network namespace of its own, `deny` is enforced by seccomp (no sockets at all), and an `isolated` network (egress proxy, forwards) or `unix_sockets` is refused. Agent sessions need the namespaces backend. The setting is read at daemon start. `pelican status` and `pelican doctor` show the backend and its verified caps. The protocol is in [EXTENSIONS.md](EXTENSIONS.md#capability-isolation-isolationbackend).
 
 ### Rootless on Ubuntu
 

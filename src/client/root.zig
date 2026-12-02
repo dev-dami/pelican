@@ -912,6 +912,10 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             } else if (pos.len == 2 and (std.mem.eql(u8, pos[0], "list") or std.mem.eql(u8, pos[0], "ls"))) {
                 try o.str(a, "op", "list");
                 try o.str(a, "name", pos[1]);
+            } else if (pos.len == 3 and (std.mem.eql(u8, pos[0], "export") or std.mem.eql(u8, pos[0], "import"))) {
+                try o.str(a, "op", pos[0]);
+                try o.str(a, "name", pos[1]);
+                try o.str(a, "checkpoint", pos[2]);
             } else if (pos.len == 3 and std.mem.eql(u8, pos[0], "rm")) {
                 try o.str(a, "op", "rm");
                 try o.str(a, "name", pos[1]);

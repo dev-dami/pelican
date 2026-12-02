@@ -21,6 +21,7 @@ const be = @import("backend.zig");
 const protocol = @import("../protocol/root.zig");
 const cgroup = @import("../cgroup/root.zig");
 const isolation = @import("../isolation/root.zig");
+const iso_backend = isolation.backend;
 const fsx = @import("fsx.zig");
 const loop_mod = @import("loop.zig");
 const modules = @import("modules.zig");
@@ -556,7 +557,7 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
         slave = pp.slave;
     } else try openLog(m, inst, e);
     const io: [3]isolation.Stdio = if (slave >= 0) .{ .{ .fd = slave }, .{ .fd = slave }, .{ .fd = slave } } else .{ .pipe, .{ .fd = e.log_wfd }, .{ .fd = e.log_wfd } };
-    const child = isolation.enterWith(a, holder, .{
+    const child = iso_backend.join(a, holder, .{
         .argv = e.argv,
         .env = env,
         .cwd = e.cwd,
@@ -579,7 +580,7 @@ fn launch(m: *Modules, a: std.mem.Allocator, inst: []const u8, e: *Entry) !void 
     e.pid = child.pid;
     if (e.cg_fd < 0) e.pidns_ino = modules.pidNsInoOf(child.pid);
     e.stdin_fd = if (child.stdin) |fd| modules.dupFd(fd) else -1;
-    isolation.release(child);
+    iso_backend.destroy(child);
     setNonblock(e.out_fd);
     setNonblock(e.stdin_fd);
     if (e.kind != .terminal) writeRecord(m, a, inst, e);

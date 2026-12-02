@@ -437,6 +437,16 @@ test "validation rules" {
     try f.bad("[metrics]\nlisten = \"127.0.0.1:9_464\"\n", 2, "numeric host:port");
     _ = try f.ok("[metrics]\nlisten = \"127.0.0.1:9464\"\nper_instance = true\ntoken_file = \"/etc/pelican/metrics.token\"\n");
     _ = try f.ok("[metrics]\nper_instance = true\nhost_totals_for_owners = false\n");
+    // p6-api: loopback or unix only; a TLS proxy for anything else.
+    _ = try f.ok("[api]\nlisten = \"127.0.0.1:7070\"\n");
+    _ = try f.ok("[api]\nlisten = \"[::1]:7070\"\ntokens_file = \"/etc/pelican/t\"\nmax_connections = 8\n");
+    _ = try f.ok("[api]\nlisten = \"unix:/run/pelican/api.sock\"\n");
+    try f.bad("[api]\nlisten = \"0.0.0.0:7070\"\n", 2, "TLS-terminating");
+    try f.bad("[api]\nlisten = \"10.0.0.5:7070\"\n", 2, "not a loopback address");
+    try f.bad("[api]\nlisten = \"localhost:7070\"\n", 2, "api.listen must be");
+    try f.bad("[api]\nlisten = \"unix:rel\"\n", 2, "api.listen must be");
+    try f.bad("[api]\ntokens_file = \"rel\"\n", 2, "absolute path");
+    try f.bad("[api]\nmax_connections = 0\n", 2, "1..4096");
     // Disabled hibernation may have a zero timeout.
     _ = try f.ok("[hibernation]\nenabled = false\nidle_timeout = \"0ms\"\n");
 }
@@ -1289,4 +1299,16 @@ test "c4-gc: [gc] defaults, parse, validation, round trip" {
     try f.bad("[gc]\ntranscript_keep_days = -1\n", 2, "transcript_keep_days");
     _ = try f.ok("[gc]\ncompress = true\n");
     try t.expectEqual(@as(usize, 1), f.d.warnings.len);
+}
+
+test "p6-iso: [isolation] backend is namespaces or extension:<name>" {
+    var f = Fx.init();
+    defer f.deinit();
+    const d = try f.ok("");
+    try t.expectEqualStrings("namespaces", d.isolation.backend);
+    const e = try f.ok("[isolation]\nbackend = \"extension:fc-vm\"\n");
+    try t.expectEqualStrings("fc-vm", c.isolationExtension(e.isolation.backend).?);
+    try f.bad("[isolation]\nbackend = \"gvisor\"\n", 2, "isolation.backend must be");
+    try f.bad("[isolation]\nbackend = \"extension:\"\n", 2, "isolation.backend must be");
+    try f.bad("[isolation]\nbackend = \"extension:a/b\"\n", 2, "isolation.backend must be");
 }
