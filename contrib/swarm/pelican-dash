@@ -107,6 +107,10 @@ def human(n):
         n /= 1024
 
 
+def ms(v):
+    return f"{v / 1000:.1f}s" if v >= 1000 else f"{v:.0f}ms"
+
+
 def kfmt(n):
     n = float(n)
     if n >= 1e6: return f"{n / 1e6:.2f}M"
@@ -255,7 +259,7 @@ class State:
         self.top = None
         self.first = None                  # half-second bucket of the first agent event
         self.err = ""
-        self.cpu_prev = {}                 # name -> (t, cpu_usec)
+        self.cpu_prev = {}                 # name -> deque of (t, cpu_usec)
         self.host = defaultdict(lambda: deque(maxlen=400))  # series per top sample
         self.calls_prev = 0
         self.tok_prev = 0.0
@@ -376,12 +380,15 @@ class State:
                     continue
                 a = self.agent(name, kind)
                 a.state, a.mem, a.mem_max = g("state", ""), g("mem", 0), g("mem_max", 0)
+                # cpu_usec moves in steps (the daemon refreshes it about once a
+                # second): rate over a 2 s window, not between two polls
                 cu = g("cpu_usec", 0)
-                pt = self.cpu_prev.get(name)
-                pct = 0.0
-                if pt and t > pt[0] and cu >= pt[1]:
-                    pct = (cu - pt[1]) / ((t - pt[0]) * 1e6) * 100
-                self.cpu_prev[name] = (t, cu)
+                hist = self.cpu_prev.setdefault(name, deque())
+                hist.append((t, cu))
+                while len(hist) > 2 and t - hist[1][0] >= 2.0:
+                    hist.popleft()
+                t0, c0 = hist[0]
+                pct = (cu - c0) / ((t - t0) * 1e6) * 100 if t > t0 and cu >= c0 else 0.0
                 a.cpu.append(pct)
                 a.mem_s.append(a.mem)
                 total_cpu += pct
@@ -449,15 +456,14 @@ def title_line(W, t):
     by = defaultdict(int)
     for a in subs:
         by[a.harness] += 1
-    left = BOLD + fg(TITLE) + " ◆ PELICAN" + RST + fg(DIM) + "  swarm" + RST
+    left = BOLD + fg(TITLE) + " ◆ PELICAN" + RST
     o = orchs()
     if o:
         oa = o[0]
-        left += fg(FAINT) + "  │  " + RST + fg(GOLD) + "orchestrator " + BOLD + oa.harness + RST + fg(DIM) + " · " + \
-            MODELS.get(oa.harness, "") + " · sandbox " + RST + fg(INK) + oa.name + RST
+        left += fg(FAINT) + "  │  " + RST + fg(GOLD) + "◆ " + oa.name + RST + fg(DIM) + " · " + MODELS.get(oa.harness, oa.harness) + RST
     if subs:
-        left += fg(FAINT) + "  ▸  " + RST + BOLD + fg(TITLE) + f"{len(subs)} sub-agents " + RST + fg(DIM) + "(" + \
-            " · ".join(fg(HARNESS.get(k, INK)) + f"{n}× {MODELS.get(k, k)}" + fg(DIM) for k, n in sorted(by.items())) + ")" + RST
+        left += fg(FAINT) + "  ▸  " + RST + BOLD + fg(TITLE) + f"{len(subs)} sub-agents: " + RST + \
+            fg(DIM) + " · ".join(fg(HARNESS.get(k, INK)) + f"{n}× {MODELS.get(k, k)}" + fg(DIM) for k, n in sorted(by.items())) + RST
     right = fg(DIM) + f"T+{int(el // 60):02d}:{el % 60:04.1f}  " + RST + fg(INK) + time.strftime("%H:%M:%S") + " " + RST
     return fit(left, W - vlen(right)) + right
 
@@ -485,7 +491,7 @@ def tiles(W, t):
         ("TOKENS", kfmt(toks or est), f"{kfmt((S.host['tok'] or [0])[-1])}/s", S.host["tok"], TITLE),
         ("CPU", f"{cpu:.0f}%", "total", S.host["cpu"], CODEX),
         ("POOL RAM", human(used), f"/ {human(budget)}", S.host["mem"], SLEEP),
-        ("ADMISSION", f"{h.get('wait_p95_ms', 0)}ms", "wait p95", None, GOLD),
+        ("ADMISSION", ms(h.get('wait_p95_ms', 0)), "wait p95", None, GOLD),
     ]
     n = len(specs)
     ws = [W // n + (1 if i < W % n else 0) for i in range(n)]
