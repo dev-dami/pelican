@@ -1,5 +1,12 @@
 <a id="top"></a>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/pelican-logo-white.svg">
+    <img alt="pelican" src="assets/brand/pelican-logo.svg" width="440">
+  </picture>
+</p>
+
 # Pelican: a sandbox for every coding agent
 
 **Run Claude Code, Codex and any agent in isolated sandboxes on one Linux server.**
