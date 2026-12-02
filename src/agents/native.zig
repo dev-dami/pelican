@@ -355,6 +355,9 @@ pub const codex_allowed = [_][]const u8{
     "model_context_window",           "model_auto_compact_token_limit", "hide_agent_reasoning", "show_raw_agent_reasoning",
     "project_doc_max_bytes",          "project_doc_fallback_filenames", "tool_output_token_limit", "personality",
     "web_search",                     "shell_environment_policy", "features",
+    // A model catalog file (inside the instance): a model newer than the
+    // CLI's bundled list keeps its tools (0.171 offers none otherwise).
+    "model_catalog_json",
 };
 
 /// Codex keys (dotted paths) refused with "set by pelican": provider and
