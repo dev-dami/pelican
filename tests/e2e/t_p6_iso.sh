@@ -11,6 +11,10 @@
 # leaves nothing; no own netns -> seccomp denies sockets and a network with
 # mode "isolated" is refused; a helper claiming a netns it does not have is
 # not believed; a helper refusal refuses the spawn and leaves the cgroup empty.
+# r207 (p6-iso-r1): no migration out of the helper's cgroup (sandbox user and
+# privileged root alike), privileged keeps no CAP_SYS_ADMIN and starts in /,
+# the workload env reaches only the workload, a leaked fd 3 is dead, and a
+# rootless daemon refuses the backend.
 set -uo pipefail
 
 PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/bin/pelican}"
@@ -32,7 +36,7 @@ fi
 mark="p6isomark-$$"
 O="/sys/fs/cgroup/pelican-test-p6-iso-$$"
 sb="ptp6iso$$"; sb="${sb:0:31}"
-W="" H="" DP="" sb_created=0 O_created=0
+W="" H="" DUMP="" DP="" sb_created=0 O_created=0
 
 start_daemon() {
   "$PELICAN" daemon --foreground --cgroup-root "$O/base" >>"$W/daemon.log" 2>&1 &
@@ -58,6 +62,7 @@ cleanup() {
   fi
   [[ -n "$W" ]] && rm -rf "$W"
   [[ -n "$H" ]] && rm -rf "$H"
+  [[ -n "$DUMP" ]] && rm -rf "$DUMP"
 }
 trap cleanup EXIT
 
@@ -71,6 +76,7 @@ echo 256M >"$O/memory.max" 2>/dev/null
 W="$(mktemp -d /tmp/pelican-p6iso-XXXXXX)"
 H="$(mktemp -d /tmp/pelican-p6iso-helper-XXXXXX)"
 chmod 755 "$H"
+DUMP="$(mktemp -d /tmp/pelican-p6iso-dump-XXXXXX)"; chmod 1777 "$DUMP"
 install -m 755 "$here/p6_iso_setsid.sh" "$H/iso-setsid"
 export PELICAN_CONFIG_DIR="$W/c" PELICAN_DATA_DIR="$W/d" PELICAN_RUN_DIR="$W/r"
 mkdir -p "$W/c/extensions.d" "$W/d" "$W/r"; chmod 700 "$W" "$W/d" "$W/r"; chmod 755 "$W/c" "$W/c/extensions.d"
@@ -107,7 +113,7 @@ EOF
 procs_of() { find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null; }
 
 # ---- run 1: the honest setsid backend -----------------------------------------
-write_config ""
+write_config "env = { ISO_DUMP_ENV = \"$DUMP/pre.env\", ISO_KEEP_FD3 = \"1\" }"
 if ! start_daemon; then
   nok "daemon starts with [isolation] backend = extension:setsid"
   echo "1..$n"; exit 1
@@ -141,7 +147,22 @@ out="$(P exec a1 -- id -u 2>&1)"
 check "exec a1 -- id -u runs as the sandbox user" [ "$(tr -d '\r\n' <<<"$out")" = "$uid" ]
 [[ "$(tr -d '\r\n' <<<"$out")" = "$uid" ]] || echo "$out" | sed 's/^/# /'
 out="$(P exec a1 -- cat /proc/self/cgroup 2>&1)"
-check "exec a1: the joined process is inside i-a1" grep -q "/base/i-a1" <<<"$out"
+check "exec a1: cgroup namespace rooted at the exec's own leaf (0::/)" grep -qx "0::/" <<<"$out"
+# r207 #1: nothing inside can migrate out (cgroupns + nsdelegate, sandbox uid).
+out="$(P exec a1 -- sh -c "if (echo \$\$ > $G/cgroup.procs) 2>/dev/null; then echo MOVED; else echo STAYED; fi" 2>&1)"
+check "exec a1: writing its pid to the instance's cgroup.procs fails" grep -qx STAYED <<<"$out"
+out="$(P exec a1 -- sh -c "if (echo \$\$ > $O/base/cgroup.procs) 2>/dev/null; then echo MOVED; else echo STAYED; fi" 2>&1)"
+check "exec a1: writing its pid to the base's cgroup.procs fails" grep -qx STAYED <<<"$out"
+check "the sandbox user owns nothing in cgroupfs" bash -c '[ -z "$(find "$1" -user "$2" 2>/dev/null | head -n 1)" ]' _ "$O" "$sb"
+# r207 #2: the client's env reaches the workload only (after go).
+out="$(P exec a1 -- printenv HOME 2>&1)"
+check "exec a1: the workload gets its env (HOME=/workspace) after go" grep -qx /workspace <<<"$out"
+check "the helper's own env never had the workload env (HOME=/workspace)" bash -c '[ -s "$1.join" ] && ! grep -q "^HOME=/workspace" "$1.launch" "$1.join"' _ "$DUMP/pre.env"
+# r207 #7: this helper leaks fd 3 into the workload (ISO_KEEP_FD3): it is dead.
+out="$(P exec a1 -- sh -c '[ -e /proc/self/fd/3 ] && echo has3; (echo x >&3) 2>/dev/null; echo "w=$?"; timeout 2 cat <&3; echo "r=$?"' 2>&1)"
+echo "$out" | sed 's/^/# /'
+check "a leaked fd 3 is dead: writes fail" bash -c 'grep -qx has3 <<<"$1" && ! grep -qx "w=0" <<<"$1"' _ "$out"
+check "a leaked fd 3 is dead: reads see EOF at once" grep -qx "r=0" <<<"$out"
 out="$(P exec a1 -- pwd 2>&1)"
 check "exec a1: cwd is the instance workspace" grep -q "instances/a1/workspace" <<<"$out"
 if command -v python3 >/dev/null; then
@@ -167,7 +188,7 @@ esc="$(pgrep -f "sleep 1000" | while read -r p; do grep -l "base/i-a1" "/proc/$p
 check "a setsid escapee is still in a1's cgroup tree" [ "$esc" -ge 2 ]
 
 out="$(P spawn b1 --network open -- /bin/sh -c "sleep 1000; : $mark" 2>&1)"; rc=$?
-check "network mode isolated refused: backend gives no own netns" bash -c '[ "$1" -ne 0 ] && grep -q "needs the instance.s own network namespace, which isolation backend extension:setsid does not give" <<<"$2"' _ "$rc" "$out"
+check "network mode isolated refused: not wired into extension backends" bash -c '[ "$1" -ne 0 ] && grep -q "is not wired into extension isolation backends" <<<"$2"' _ "$rc" "$out"
 echo "$out" | sed 's/^/# /'
 check "b1: refused launch leaves no process behind" bash -c '[ -z "$(find "$1" -path "*i-b1*" -name cgroup.procs -exec cat {} + 2>/dev/null)" ]' _ "$O/base"
 
@@ -186,13 +207,40 @@ if start_daemon; then
   grep "isolation backend" <<<"$st" | sed 's/^/# /'
   check "status: claimed netns shown as unverified (not used)" grep -q "own net ns (claimed, unverified: not used)" <<<"$st"
   out="$(P spawn c1 --network open -- /bin/sh -c "sleep 1000; : $mark" 2>&1)"; rc=$?
-  check "claimed-but-unverified netns: mode isolated still refused" bash -c '[ "$1" -ne 0 ] && grep -q "own network namespace" <<<"$2"' _ "$rc" "$out"
+  check "claimed-but-unverified netns: mode isolated still refused" bash -c '[ "$1" -ne 0 ] && grep -q "not wired into extension isolation backends" <<<"$2"' _ "$rc" "$out"
   out="$(P spawn c2 -- /bin/sh -c "sleep 1000; : $mark" 2>&1)"; rc=$?
   echo "$out" | sed 's/^/# /'
   check "helper refusal refuses the spawn with its reason" bash -c '[ "$1" -ne 0 ] && grep -q "the helper refused: no capacity here" <<<"$2"' _ "$rc" "$out"
   check "helper refusal leaves nothing running" bash -c '! pgrep -f "$1" >/dev/null' _ "[p]${mark:1}"
 else
   nok "daemon starts with the lying helper"
+fi
+stop_daemon
+
+# ---- run 2b: privileged helper, leaked fd 3 -----------------------------------
+# privileged is allowed only in the root-owned pelican.toml.
+write_config ""
+rm -f "$W/c/extensions.d/setsid.toml"
+printf '\n[extensions.setsid]\ncommand = ["%s"]\ntimeout = "3s"\nprivileged = true\nenv = { ISO_PRIV_REPORT = "%s", ISO_PARENT = "%s" }\n' "$H/iso-setsid" "$W/priv" "$O/base" >>"$W/c/pelican.toml"
+if start_daemon; then
+  ok "daemon starts with a privileged helper"
+  out="$(P spawn p1 -- /bin/true 2>&1)"; rc=$?
+  check "spawn p1 through the privileged helper" [ $rc -eq 0 ]
+  [[ $rc -eq 0 ]] || echo "$out" | sed 's/^/# /'
+  sleep 0.3
+  rep="$(cat "$W/priv.launch" 2>/dev/null)"; echo "$rep" | sed 's/^/# /'
+  bnd="$(awk '/^CapBnd:/{print $2}' <<<"$rep")"
+  check "privileged: CAP_SYS_ADMIN not in the bounding set" bash -c '[ -n "$1" ] && [ $(( 0x$1 & (1 << 21) )) -eq 0 ]' _ "$bnd"
+  check "privileged: still root" grep -qx "uid 0" <<<"$rep"
+  check "privileged: starts in / (never a client-chosen dir)" grep -qx "cwd /" <<<"$rep"
+  check "privileged: writing its pid to the parent's cgroup.procs fails" grep -qx "migrate REFUSED" <<<"$rep"
+  check "privileged: cannot setns back into the host cgroup namespace" grep -qx "setns-cgroup REFUSED" <<<"$rep"
+  out="$(P exec p1 -- /bin/true 2>&1)"
+  rep="$(cat "$W/priv.join" 2>/dev/null)"
+  check "privileged join: migration out of its exec leaf fails too" grep -qx "migrate REFUSED" <<<"$rep"
+  P destroy p1 >/dev/null 2>&1
+else
+  nok "daemon starts with a privileged helper"
 fi
 stop_daemon
 
@@ -207,6 +255,17 @@ else
   nok "daemon starts without the extension (degraded)"
 fi
 stop_daemon
+
+# ---- run 4: a rootless daemon refuses an extension backend (r207 #1) -------
+write_config ""
+R="$(mktemp -d /tmp/pelican-p6iso-rl-XXXXXX)"
+mkdir -p "$R/c/extensions.d" "$R/d" "$R/r"
+cp "$W/c/pelican.toml" "$R/c/"; cp "$W/c/extensions.d/setsid.toml" "$R/c/extensions.d/"
+chown -R "$sb" "$R"; chmod 700 "$R/d" "$R/r"
+out="$(cd / && timeout 20 runuser -u "$sb" -- env PELICAN_CONFIG_DIR="$R/c" PELICAN_DATA_DIR="$R/d" PELICAN_RUN_DIR="$R/r" XDG_RUNTIME_DIR="$R/r" "$PELICAN" daemon --foreground 2>&1)"; rc=$?
+echo "$out" | tail -n 3 | sed 's/^/# /'
+check "rootless daemon with an extension backend refuses to start, saying why" bash -c '[ "$1" -ne 0 ] && [ "$1" -ne 124 ] && grep -q "needs a root daemon" <<<"$2"' _ "$rc" "$out"
+rm -rf "$R"
 
 echo "1..$n"
 exit $failed
