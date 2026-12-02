@@ -154,6 +154,8 @@ host_totals_for_owners = true # false: non-admin `metrics`/`top` callers see onl
 # Where checkpoint exports and offloaded workspaces go (not the live workspace). Read at daemon start.
 backend = "local"          # local (<data_dir>/store) | s3
 offload_after = "0s"       # evicted this long -> workspace archived to the backend, local copy freed; "0s" = never
+max_transfers = 4         # storage transfers at once, daemon-wide (offload, resume download, checkpoint export/import); one more is refused (busy)
+max_transfers_per_owner = 2 # the same per instance owner; admins are exempt
 # [storage.s3]
 # endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, ...)
 # bucket = "pelican"

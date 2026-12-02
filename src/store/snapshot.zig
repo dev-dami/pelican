@@ -704,9 +704,11 @@ pub fn writeAtomic(dir: i32, name: []const u8, data: []const u8, mode: u32) Erro
 
 /// Test seam (review r211): make the next `fsyncDir` calls fail with EIO.
 pub var test_fail_dir_fsync: bool = false;
+pub var test_dir_fsyncs: u32 = 0;
 
 /// fsync of a directory fd (the raw syscall result).
 pub fn fsyncDir(dir: i32) usize {
+    if (@import("builtin").is_test) test_dir_fsyncs += 1;
     if (@import("builtin").is_test and test_fail_dir_fsync) return @bitCast(-@as(isize, @intFromEnum(linux.E.IO)));
     return linux.fsync(dir);
 }
