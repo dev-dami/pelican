@@ -704,7 +704,13 @@ fn freeXfer(j: *offload.Job) void {
 }
 
 fn startXfer(m: *Modules, a: std.mem.Allocator, kind: offload.Job.Kind, name: []const u8, key: []const u8, x: *Xfer, token: u64) R {
-    const j = switch (offload.newJob(m, a, kind, name)) {
+    // A worker thread is a counted resource: over the daemon-wide or the
+    // owner's cap the request is refused before any work (r215).
+    if (token != 0) if (offload.admit(m, a, name)) |why| {
+        x.free(m.gpa);
+        return be.fail(J, protocol.code.busy, why);
+    };
+    const j =switch (offload.newJob(m, a, kind, name)) {
         .ok => |v| v,
         .err => |e| {
             x.free(m.gpa);

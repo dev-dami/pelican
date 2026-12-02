@@ -257,6 +257,8 @@ pub const Modules = struct {
     /// p6-store: eventfd a worker rings when its job is done (the server
     /// polls it and asks for the deferred replies); -1 = not made yet.
     xfer_efd: i32 = -1,
+    /// p6-store r215: host bytes running resume downloads admitted (released at job end).
+    xfer_reserved: u64 = 0,
     /// p6-store: the token of the client request being served whose reply
     /// may be deferred (resume of an offloaded instance); 0 = none.
     defer_token: u64 = 0,

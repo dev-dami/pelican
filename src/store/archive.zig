@@ -141,6 +141,9 @@ pub const PackStats = struct {
     files: u64 = 0,
     /// File data bytes archived.
     data: u64 = 0,
+    /// PAX header bytes written (extraction charges them with `data`:
+    /// a restore needs `data + meta`, not the allocated blocks).
+    meta: u64 = 0,
     skipped: u64 = 0,
     /// Archive bytes written.
     archive: u64 = 0,
@@ -233,6 +236,7 @@ const Packer = struct {
         if (pax.items.len > max_meta_entry) return error.Refused;
         if (std.mem.trimEnd(u8, path, "/").len > max_path) return error.Refused;
         if (pax.items.len > 0) {
+            p.st.meta +|= pax.items.len;
             var ph = [_]u8{0} ** 512;
             const pn = "PaxHeader";
             @memcpy(ph[0..pn.len], pn);
@@ -341,6 +345,8 @@ const Packer = struct {
                 var left: u64 = stx.size;
                 var off: u64 = 0;
                 while (left > 0) {
+                    // Per chunk, not per file: one huge file stops too (r215).
+                    if (p.o.cancel) |c| if (c.load(.acquire)) return error.Canceled;
                     const want: usize = @intCast(@min(left, p.data.len));
                     const r = linux.pread(sf, p.data.ptr, want, @intCast(off));
                     if (linux.errno(r) == .INTR) continue;
@@ -726,6 +732,7 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
                 defer snap.closeFd(fd);
                 var left = h.size;
                 while (left > 0) {
+                    if (o.cancel) |c| if (c.load(.acquire)) return error.Canceled;
                     const n: usize = @intCast(@min(left, data.len));
                     r.readSliceAll(data[0..n]) catch return error.Corrupt;
                     try writeAll(fd, data[0..n]);
@@ -1154,4 +1161,55 @@ test "archive r211: pack and unpack stop when canceled" {
     _ = linux.lseek(af, 0, 0);
     c.store(true, .release);
     try t.expectError(error.Canceled, unpack(t.allocator, af, src, .{ .cancel = &c }));
+}
+
+fn flipLater(c: *std.atomic.Value(bool)) void {
+    var ts: linux.timespec = .{ .sec = 0, .nsec = 30_000_000 };
+    _ = linux.nanosleep(&ts, null);
+    c.store(true, .release);
+}
+
+test "archive r215: a cancel stops pack and unpack inside one large file" {
+    var b1: [128]u8 = undefined;
+    const src_p = try tmpDir(&b1, "bigcancel");
+    defer rmrf(src_p);
+    const src = try openD(src_p);
+    defer snap.closeFd(src);
+    // A 3 GiB sparse file: packing it whole takes far longer than 30 ms.
+    const fr = linux.openat(src, "big", .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+    try t.expect(ok(fr));
+    try t.expect(ok(linux.ftruncate(@intCast(fr), 3 << 30)));
+    snap.closeFd(@intCast(fr));
+    const af: i32 = @intCast(linux.memfd_create("arch", 0));
+    defer snap.closeFd(af);
+    var c: std.atomic.Value(bool) = .init(false);
+    const th = try std.Thread.spawn(.{}, flipLater, .{&c});
+    const pr = pack(t.allocator, src, af, .{ .cancel = &c });
+    th.join();
+    try t.expectError(error.Canceled, pr);
+    // Unpack: a 1 GiB sparse file packs to a small archive but extracts to
+    // a real gigabyte of writes: far longer than the 30 ms the flag waits.
+    var b2: [128]u8 = undefined;
+    const s2_p = try tmpDir(&b2, "bigcancel2");
+    defer rmrf(s2_p);
+    const s2 = try openD(s2_p);
+    defer snap.closeFd(s2);
+    const fr2 = linux.openat(s2, "f", .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+    try t.expect(ok(fr2));
+    try t.expect(ok(linux.ftruncate(@intCast(fr2), 1 << 30)));
+    snap.closeFd(@intCast(fr2));
+    const af2: i32 = @intCast(linux.memfd_create("arch2", 0));
+    defer snap.closeFd(af2);
+    _ = try pack(t.allocator, s2, af2, .{});
+    _ = linux.lseek(af2, 0, 0);
+    var b3: [128]u8 = undefined;
+    const dst_p = try tmpDir(&b3, "bigcancel3");
+    defer rmrf(dst_p);
+    const dd = try openD(dst_p);
+    defer snap.closeFd(dd);
+    var c2: std.atomic.Value(bool) = .init(false);
+    const th2 = try std.Thread.spawn(.{}, flipLater, .{&c2});
+    const ur = unpack(t.allocator, af2, dd, .{ .cancel = &c2 });
+    th2.join();
+    try t.expectError(error.Canceled, ur);
 }

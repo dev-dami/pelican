@@ -160,8 +160,12 @@ pub fn openInst(m: *Modules, name: []const u8) !i32 {
 
 pub const Marker = struct {
     key: []const u8,
-    /// Bytes the trees took on disk (what a resume needs back).
+    /// Bytes the trees took on disk (allocated blocks).
     bytes: u64,
+    /// File data + PAX header bytes in the archive: what the extraction
+    /// charges (r215). A resume needs back max(bytes, logical); 0 = a
+    /// marker from before this field (bytes is all there is).
+    logical: u64 = 0,
     /// Size and sha256 (hex) of the stored archive: a resume verifies both
     /// before it touches the local trees (review r205).
     archive: u64,
@@ -229,8 +233,17 @@ pub const Job = struct {
     trees: [parts.len][]const u8 = undefined,
     ntrees: usize = 0,
     bytes: u64 = 0,
+    /// offload: file data + PAX bytes the archive holds (pack stats).
+    logical: u64 = 0,
+    /// offload: the instance's storage_max (0 = none): an archive that
+    /// would not fit back is never uploaded.
+    cap: u64 = 0,
     archive: u64 = 0,
     sha: [64]u8 = undefined,
+    /// The instance owner (the per-owner transfer cap counts by it).
+    owner: u32 = 0,
+    /// restore: host headroom this job reserved (released when it ends).
+    reserved: u64 = 0,
     /// offload: nothing to archive; restore: the remote copy was deleted.
     skipped: bool = false,
     // restore: what the marker promises, and the extraction budget
@@ -320,6 +333,12 @@ pub const Job = struct {
         // limits): an archive that cannot come back never replaces the trees.
         const ps = archive.pack(j.gpa, j.inst, j.tmp, .{ .only = j.trees[0..j.ntrees], .cancel = &j.cancel }) catch |e| return j.fail(protocol.code.internal, "archive: {s}", .{@errorName(e)});
         j.archive = ps.archive;
+        j.logical = ps.data +| ps.meta;
+        // What the extraction would charge (data + PAX, not allocated
+        // blocks) must fit the instance cap, or the resume could never
+        // succeed: refused before anything is uploaded, local trees kept.
+        if (!fitsCap(j.cap, j.logical))
+            return j.fail(protocol.code.limit_reached, "offload refused: the workspace holds {d} bytes of data and metadata, more than the instance's storage_max ({d}); a resume could not extract it. The local workspace is kept", .{ j.logical, j.cap });
         j.sha = sb.fileSha256(j.tmp, ps.archive) catch |e| return j.fail(protocol.code.internal, "archive checksum: {s}", .{@errorName(e)});
         // The intent first: a crash between the upload and the marker
         // leaves a record of the object, swept at start (review r211).
@@ -434,7 +453,7 @@ pub fn newJob(m: *Modules, a: std.mem.Allocator, kind: Job.Kind, name: []const u
         snap.closeFd(tmp);
         return .{ .err = "out of memory" };
     };
-    j.* = .{ .gpa = m.gpa, .kind = kind, .name = nm, .inst = inst, .tmp = tmp, .b = bc, .efd = eventFd(m) };
+    j.* = .{ .gpa = m.gpa, .kind = kind, .name = nm, .inst = inst, .tmp = tmp, .b = bc, .efd = m.xfer_efd, .owner = m.owners.get(name) orelse 0 };
     j.b.setCancel(&j.cancel);
     return .{ .ok = j };
 }
@@ -442,6 +461,12 @@ pub fn newJob(m: *Modules, a: std.mem.Allocator, kind: Job.Kind, name: []const u
 /// Start `j` on a worker thread and track it (its instance is
 /// `transferring` from now on). On failure `j` is freed.
 pub fn startJob(m: *Modules, a: std.mem.Allocator, j: *Job) ?[]const u8 {
+    // A job a client waits on needs the completion eventfd the server
+    // watches (made at server init); never one made later and unwatched.
+    if (j.token != 0 and m.xfer_efd < 0) {
+        j.destroy();
+        return "deferred storage transfers are unavailable (the completion eventfd was not created at start)";
+    }
     m.xfers.ensureUnusedCapacity(m.gpa, 1) catch {
         j.destroy();
         return "out of memory";
@@ -465,13 +490,80 @@ pub fn runInline(m: *Modules, a: std.mem.Allocator, j: *Job) be.Outcome(std.json
     return r;
 }
 
-/// The eventfd workers ring (made on first use); -1 = none.
+/// The eventfd workers ring, made once when the server starts (the
+/// server watches it); -1 = it could not be made (the server then fails
+/// to start). Jobs never make one of their own (r215).
 pub fn eventFd(m: *Modules) i32 {
     if (m.xfer_efd >= 0) return m.xfer_efd;
     const r = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     if (!ok(r)) return -1;
     m.xfer_efd = @intCast(r);
     return m.xfer_efd;
+}
+
+// ---- admission (r215) ----------------------------------------------------------------
+
+/// Why a new transfer is refused (busy), or null: `total` jobs run (cap
+/// `max_total`), `of_owner` of them for the instance's owner (cap
+/// `max_owner`; an admin owner is exempt from that one).
+pub fn admitCheck(a: std.mem.Allocator, total: usize, max_total: u32, of_owner: usize, max_owner: u32, admin: bool) ?[]const u8 {
+    if (total >= max_total)
+        return std.fmt.allocPrint(a, "too many storage transfers in progress ({d}/{d}); retry shortly", .{ total, max_total }) catch "too many storage transfers in progress";
+    if (!admin and of_owner >= max_owner)
+        return std.fmt.allocPrint(a, "too many storage transfers in progress ({d}/{d}) for this instance owner; retry shortly", .{ of_owner, max_owner }) catch "too many storage transfers in progress";
+    return null;
+}
+
+/// Before any work: the busy message when the daemon-wide or per-owner cap
+/// is reached for a new transfer on `name`.
+pub fn admit(m: *Modules, a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+    const owner = m.owners.get(name) orelse 0;
+    var of_owner: usize = 0;
+    for (m.xfers.items) |j| if (j.owner == owner) {
+        of_owner += 1;
+    };
+    return admitCheck(a, m.xfers.items.len, m.cfg.storage.max_transfers, of_owner, m.cfg.storage.max_transfers_per_owner, Modules.isAdmin(owner));
+}
+
+/// Host headroom `need` fits beside what is used and what running resumes
+/// already reserved (cap 0 = unlimited).
+pub fn fitsHost(cap: u64, used: u64, reserved: u64, need: u64) bool {
+    return cap == 0 or used +| reserved +| need <= cap;
+}
+
+/// An archive that extracts to `logical` bytes fits an instance cap (0 = none).
+pub fn fitsCap(cap: u64, logical: u64) bool {
+    return cap == 0 or logical <= cap;
+}
+
+test "p6-store r215: transfer caps, owner exemption, reservation arithmetic" {
+    const t = std.testing;
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try t.expect(admitCheck(a, 1, 4, 1, 2, false) == null);
+    // Daemon-wide cap.
+    const w = admitCheck(a, 4, 4, 0, 2, false).?;
+    try t.expect(std.mem.indexOf(u8, w, "too many storage transfers in progress (4/4)") != null);
+    // Per-owner cap; an admin owner is exempt.
+    const o = admitCheck(a, 2, 4, 2, 2, false).?;
+    try t.expect(std.mem.indexOf(u8, o, "too many storage transfers in progress (2/2)") != null);
+    try t.expect(admitCheck(a, 2, 4, 2, 2, true) == null);
+    // The daemon-wide cap still binds an admin.
+    try t.expect(admitCheck(a, 4, 4, 4, 2, true) != null);
+    // Two resumes of 60 on a host with 100 free: the second does not fit
+    // beside the first one's reservation.
+    var reserved: u64 = 0;
+    try t.expect(fitsHost(100, 0, reserved, 60));
+    reserved += 60;
+    try t.expect(!fitsHost(100, 0, reserved, 60));
+    reserved -|= 60; // job ended
+    try t.expect(fitsHost(100, 0, reserved, 60));
+    try t.expect(fitsHost(0, 1 << 60, 1 << 60, 1 << 60)); // no cap
+    // The instance cap against logical (data + PAX) bytes.
+    try t.expect(fitsCap(0, 1 << 60));
+    try t.expect(fitsCap(1000, 1000));
+    try t.expect(!fitsCap(1000, 1001));
 }
 
 /// The instance has a transfer running (refuse conflicting ops: busy).
@@ -501,6 +593,7 @@ pub fn shutdown(m: *Modules) void {
     for (m.xfers.items) |j| j.destroy();
     m.xfers.deinit(m.gpa);
     m.xfers = .empty;
+    m.xfer_reserved = 0;
     if (m.xfer_efd >= 0) snap.closeFd(m.xfer_efd);
     m.xfer_efd = -1;
 }
@@ -526,6 +619,8 @@ pub fn reap(m: *Modules, a: std.mem.Allocator, out: ?*std.ArrayList(Done)) void 
         // Off the list first: the instance is no longer transferring
         // while its finisher runs (a resume continues into resumeInner).
         _ = m.xfers.orderedRemove(i);
+        m.xfer_reserved -|= j.reserved;
+        j.reserved = 0;
         if (j.thread) |th| th.join();
         j.thread = null;
         const r = finishJob(m, a, j);
@@ -580,6 +675,8 @@ pub const Start = union(enum) { started, skipped, failed: []const u8 };
 
 fn offloadJob(m: *Modules, a: std.mem.Allocator, name: []const u8) union(enum) { ok: *Job, skip, err: []const u8 } {
     if (offloadRunning(m) or transferring(m, name)) return .skip;
+    // At a cap the pass waits for a slot (not a failure).
+    if (admit(m, a, name) != null) return .skip;
     const iid = storeId(m, name) orelse return .skip;
     const j = switch (newJob(m, a, .offload, name)) {
         .ok => |x| x,
@@ -587,6 +684,7 @@ fn offloadJob(m: *Modules, a: std.mem.Allocator, name: []const u8) union(enum) {
     };
     const k = sb.workspaceKey(&j.key_buf, iid) orelse unreachable; // iid checked
     j.key_len = k.len;
+    j.cap = if (m.st.get(name)) |meta| meta.storage_max else |_| 0;
     return .{ .ok = j };
 }
 
@@ -625,7 +723,7 @@ fn finishOffload(m: *Modules, a: std.mem.Allocator, j: *Job) void {
         return;
     }
     if (j.canceled()) return; // the intent stays: swept at the next start
-    const mk: Marker = .{ .key = j.key(), .bytes = j.bytes, .archive = j.archive, .sha256 = &j.sha, .trees = j.trees[0..j.ntrees], .at_ms = loop_mod.wallMs(), .backend = j.b.name() };
+    const mk: Marker = .{ .key = j.key(), .bytes = j.bytes, .logical = j.logical, .archive = j.archive, .sha256 = &j.sha, .trees = j.trees[0..j.ntrees], .at_ms = loop_mod.wallMs(), .backend = j.b.name() };
     const text = std.json.Stringify.valueAlloc(a, mk, .{}) catch return j.dropObject();
     snap.writeAtomic(j.inst, marker, text, 0o600) catch |e| {
         // Not durable: the marker goes (the trees are kept), then the object.
@@ -738,6 +836,7 @@ pub const RestoreStart = union(enum) { none, started, refused: Refusal };
 /// dir are durable.
 pub fn startRestore(m: *Modules, a: std.mem.Allocator, name: []const u8, token: u64) RestoreStart {
     if (transferring(m, name)) return .{ .refused = .{ .code = protocol.code.busy, .msg = busyMessage(a, name) } };
+    if (isOffloaded(m, name)) if (admit(m, a, name)) |why| return .{ .refused = .{ .code = protocol.code.busy, .msg = why } };
     const mk = readMarker(m, a, name) orelse {
         if (!isOffloaded(m, name)) return .none;
         return .{ .refused = refuse(a, protocol.code.internal, "instance '{s}' is offloaded but its marker (instances/{s}/{s}) cannot be read", .{ name, name, marker }) };
@@ -745,12 +844,18 @@ pub fn startRestore(m: *Modules, a: std.mem.Allocator, name: []const u8, token: 
     if (mk.sha256.len != 64)
         return .{ .refused = refuse(a, protocol.code.internal, "resume refused: the offload marker of '{s}' has no integrity record (sha256); the archive {s} is kept on the backend", .{ name, mk.key }) };
     const meta = m.st.get(name) catch return .none;
-    if (meta.storage_max > 0 and mk.bytes > meta.storage_max)
-        return .{ .refused = refuse(a, protocol.code.limit_reached, "resume refused: the offloaded workspace of '{s}' needs {d} bytes, more than its storage_max ({d})", .{ name, mk.bytes, meta.storage_max }) };
+    // The extraction charges file data + PAX bytes, the disk holds
+    // allocated blocks: admit the larger of the two (r215).
+    const need = @max(mk.bytes, mk.logical);
+    if (meta.storage_max > 0 and need > meta.storage_max)
+        return .{ .refused = refuse(a, protocol.code.limit_reached, "resume refused: the offloaded workspace of '{s}' needs {d} bytes, more than its storage_max ({d})", .{ name, need, meta.storage_max }) };
     const cap = m.cfg.host.storage;
     const used = m.stor.hostUsed();
-    if (cap > 0 and used +| mk.bytes > cap)
-        return .{ .refused = refuse(a, protocol.code.limit_reached, "resume refused: downloading the offloaded workspace of '{s}' needs {d} bytes; host.storage has {d} of {d} free. Free space (destroy instances, remove checkpoints) or raise host.storage", .{ name, mk.bytes, cap -| used, cap }) };
+    // Resumes already running hold their admitted bytes: two resumes
+    // never count the same free space twice.
+    const held = m.xfer_reserved;
+    if (!fitsHost(cap, used, held, need))
+        return .{ .refused = refuse(a, protocol.code.limit_reached, "resume refused: downloading the offloaded workspace of '{s}' needs {d} bytes; host.storage has {d} of {d} free ({d} reserved by resumes in progress). Free space (destroy instances, remove checkpoints) or raise host.storage", .{ name, need, cap -| used -| held, cap, held }) };
     const trees: []const []const u8 = if (mk.trees.len > 0) mk.trees else &parts;
     if (trees.len > parts.len) return .{ .refused = refuse(a, protocol.code.internal, "resume refused: the offload marker of '{s}' names too many trees", .{name}) };
     for (trees) |p| if (partIndex(p) == null) return .{ .refused = refuse(a, protocol.code.internal, "resume refused: the offload marker of '{s}' names an unknown tree '{s}'", .{ name, p[0..@min(p.len, 32)] }) };
@@ -767,9 +872,14 @@ pub fn startRestore(m: *Modules, a: std.mem.Allocator, name: []const u8, token: 
     j.want_size = mk.archive;
     @memcpy(&j.want_sha, mk.sha256[0..64]);
     j.bytes = mk.bytes;
-    j.room = if (cap > 0) cap -| used else std.math.maxInt(u64);
+    j.room = if (cap > 0) cap -| used -| held else std.math.maxInt(u64);
+    if (meta.storage_max > 0) j.room = @min(j.room, meta.storage_max);
     j.token = token;
     if (startJob(m, a, j)) |e| return .{ .refused = .{ .code = protocol.code.internal, .msg = e } };
+    // Held until the job ends (reap): after startJob, so a refused start
+    // reserves nothing.
+    j.reserved = need;
+    m.xfer_reserved +|= need;
     m.say("storage: restoring the offloaded workspace of {s} ({d} bytes) on a worker", .{ name, mk.bytes });
     return .started;
 }

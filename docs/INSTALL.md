@@ -1734,6 +1734,8 @@ journal, the live workspace and cgroups never do: they stay on local disk.
 [storage]
 backend = "local"          # local (<data_dir>/store) | s3
 offload_after = "0s"       # evicted this long -> workspace archived, local copy freed; "0s" = never
+max_transfers = 4         # storage transfers at once, daemon-wide; one more is refused (busy)
+max_transfers_per_owner = 2 # the same per instance owner (admins exempt)
 
 [storage.s3]               # only with backend = "s3"
 endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, ...)
@@ -1816,6 +1818,22 @@ file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_en
   request opens a new connection, and every socket wait has a 30 s limit.
   The tests run against `tests/mock/s3_mock.py`, a stdlib-only mock that
   checks every signature.
+- Transfer caps: at most `max_transfers` transfers (offload, resume
+  download, checkpoint export / import) run at once, and at most
+  `max_transfers_per_owner` per instance owner (admins are exempt from the
+  second). One more is refused before any work with `busy` ("too many
+  storage transfers in progress (N/M)"); a transfer outlives a client that
+  disconnects, so the caps are what bounds the worker threads. Running
+  resumes reserve the bytes they were admitted for against `host.storage`
+  until they end, so two resumes never count the same free space. A resume
+  is admitted for the larger of the archive's allocated and its logical
+  size (file data plus PAX headers, recorded in the marker at pack time:
+  what the extraction charges); an offload whose logical size exceeds the
+  instance's `storage_max` is refused before the upload and keeps the
+  local trees. A cancel (daemon stop) is checked per chunk while packing,
+  unpacking, uploading and downloading, also inside one huge file. A local
+  put fsyncs every directory it creates and the parent of each. The daemon
+  does not start if its completion eventfd cannot be created.
 - `backend`, the `s3.*` keys and the credentials are read when the daemon
   starts (a reload reports them as pending until a restart).
   `offload_after` applies live. Every transfer (offload, export, import,

@@ -63,7 +63,19 @@ pub const Local = struct {
         while (std.mem.indexOfScalar(u8, rest, '/')) |i| {
             var cb: [256]u8 = undefined;
             const comp = std.fmt.bufPrintZ(&cb, "{s}", .{rest[0..i]}) catch return error.BadKey;
-            const nfd = (if (make) snap.makeDir(fd, comp.ptr, 0o700) else snap.openDir(fd, comp.ptr)) catch |e| return mapErr(e);
+            var created = false;
+            if (make) {
+                const mk = linux.mkdirat(fd, comp.ptr, 0o700);
+                created = ok(mk);
+                if (!created and linux.errno(mk) != .EXIST) return mapErr(snap.errOf(mk));
+            }
+            const nfd = snap.openDir(fd, comp.ptr) catch |e| return mapErr(e);
+            // A dir made here is durable only with its own fsync and its
+            // parent's (r215): a crash after the put must not lose the path.
+            if (created and (!ok(snap.fsyncDir(nfd)) or !ok(snap.fsyncDir(fd)))) {
+                snap.closeFd(nfd);
+                return error.IoFailed;
+            }
             if (fd != l.root) snap.closeFd(fd);
             fd = nfd;
             rest = rest[i + 1 ..];
@@ -285,4 +297,41 @@ test "local backend r211: a failed dir fsync fails the put; cancel stops it; clo
     defer cl.deinit();
     try cl.put("instances/a/y.tar.zst", src, 8);
     try t.expectEqual(@as(u64, 8), (try cl.stat("instances/a/y.tar.zst")).?.size);
+}
+
+test "local backend r215: every dir a put creates is fsynced with its parent" {
+    const t = std.testing;
+    var rnd: [8]u8 = undefined;
+    _ = linux.getrandom(&rnd, rnd.len, 0);
+    var pb: [96]u8 = undefined;
+    const dir = try std.fmt.bufPrintZ(&pb, "/tmp/pelican-local-r215-{x}", .{std.mem.readInt(u64, &rnd, .little)});
+    try t.expect(ok(linux.mkdirat(linux.AT.FDCWD, dir, 0o700)));
+    const root = try snap.openDir(linux.AT.FDCWD, dir.ptr);
+    var l = Local.init(t.allocator, root);
+    defer {
+        snap.clearTree(t.allocator, l.root) catch {};
+        l.deinit();
+        _ = linux.unlinkat(linux.AT.FDCWD, dir, linux.AT.REMOVEDIR);
+    }
+    const src: i32 = @intCast(linux.memfd_create("src", 0));
+    defer snap.closeFd(src);
+    _ = linux.write(src, "payload!", 8);
+    // Three new dirs: each fsynced, each parent fsynced, plus the leaf dir.
+    snap.test_dir_fsyncs = 0;
+    try l.put("a/b/c/obj", src, 8);
+    try t.expectEqual(@as(u32, 7), snap.test_dir_fsyncs);
+    // Existing path: only the leaf dir.
+    snap.test_dir_fsyncs = 0;
+    try l.put("a/b/c/obj2", src, 8);
+    try t.expectEqual(@as(u32, 1), snap.test_dir_fsyncs);
+    // One new dir under an existing one: its fsync, its parent's, the leaf.
+    snap.test_dir_fsyncs = 0;
+    try l.put("a/b/d/obj", src, 8);
+    try t.expectEqual(@as(u32, 3), snap.test_dir_fsyncs);
+    // A failed fsync of a created dir fails the put (no object lands).
+    snap.test_fail_dir_fsync = true;
+    const r = l.put("x/y/obj", src, 8);
+    snap.test_fail_dir_fsync = false;
+    try t.expectError(error.IoFailed, r);
+    try t.expect((try l.stat("x/y/obj")) == null);
 }

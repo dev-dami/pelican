@@ -44,6 +44,47 @@ const Fake = struct {
     /// tokens file (a path the test owns; the server must copy it).
     reload_ok: bool = false,
     tokens_file: []const u8 = "",
+    /// p6-store r215: deferred replies (vt_deferred): the eventfd, the
+    /// token of the held `resume`, and whether it may be answered.
+    d_efd: i32 = -1,
+    d_fail: bool = false,
+    d_token: std.atomic.Value(u64) = .init(0),
+    d_ready: std.atomic.Value(bool) = .init(false),
+
+    /// The server asks for the completion fd once, at init.
+    fn deferredFd(p: *anyopaque) i32 {
+        const self = me(p);
+        if (self.d_fail) return -1;
+        if (self.d_efd < 0) {
+            const r = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+            if (linux.errno(r) != .SUCCESS) return -1;
+            self.d_efd = @intCast(r);
+        }
+        return self.d_efd;
+    }
+    fn deferredTake(p: *anyopaque, a: std.mem.Allocator) []const be.DeferredDone {
+        const self = me(p);
+        var v: u64 = 0;
+        _ = linux.read(self.d_efd, std.mem.asBytes(&v), 8);
+        if (!self.d_ready.load(.acquire)) return &.{};
+        const t = self.d_token.swap(0, .acq_rel);
+        if (t == 0) return &.{};
+        const out = a.alloc(be.DeferredDone, 1) catch return &.{};
+        out[0] = .{ .token = t, .result = .{ .ok = .{ .string = "resumed" } } };
+        return out;
+    }
+    fn resumeAsync(p: *anyopaque, a: std.mem.Allocator, name: []const u8, token: u64) be.Outcome(std.json.Value) {
+        _ = a;
+        _ = name;
+        me(p).d_token.store(token, .release);
+        return be.deferred(std.json.Value);
+    }
+    /// Test thread: let the held resume answer (rings the completion fd).
+    fn releaseDeferred(self: *Fake) void {
+        self.d_ready.store(true, .release);
+        const one: u64 = 1;
+        _ = linux.write(self.d_efd, std.mem.asBytes(&one), 8);
+    }
 
     const vt: be.Backend.VTable = .{
         .list = list,
@@ -65,6 +106,14 @@ const Fake = struct {
         .turn_check = turnCheck,
         .fast_tick = fastTick,
         .exec_stop = execStop,
+    };
+    /// `vt` plus deferred replies (a `resume` is held until released).
+    const vt_deferred: be.Backend.VTable = blk: {
+        var v = vt;
+        v.deferred_fd = deferredFd;
+        v.deferred_take = deferredTake;
+        v.resume_async = resumeAsync;
+        break :blk v;
     };
     fn fastTick(_: *anyopaque, _: std.mem.Allocator) i64 {
         return 10;
@@ -330,6 +379,9 @@ fn serve(srv: *server.Server) void {
 }
 
 /// A server on a socket in a private temp run dir, running in a thread.
+/// Set by a test before Harness.start: the fake defers `resume` replies.
+var next_deferred_vt: bool = false;
+
 const Harness = struct {
     dir: []const u8,
     dfd: i32,
@@ -363,7 +415,8 @@ const Harness = struct {
         var o = opts;
         o.listen_fd = h.bound.listen_fd;
         o.socket_path = h.sock;
-        h.srv = try server.Server.init(gpa, .{ .ptr = &h.fake, .vt = &Fake.vt }, o);
+        h.srv = try server.Server.init(gpa, .{ .ptr = &h.fake, .vt = if (next_deferred_vt) &Fake.vt_deferred else &Fake.vt }, o);
+        next_deferred_vt = false;
         h.srv.test_peer_uid = uid;
         h.direct_stop = false;
         h.th = try std.Thread.spawn(.{}, serve, .{&h.srv});
@@ -389,6 +442,7 @@ const Harness = struct {
             th.join();
         }
         h.srv.deinit();
+        if (h.fake.d_efd >= 0) _ = linux.close(h.fake.d_efd);
         _ = linux.close(h.bound.listen_fd);
         _ = linux.close(h.lock_fd);
         _ = linux.close(h.dfd);
@@ -1882,4 +1936,43 @@ test "p6-api-r1: reload owns its path, fails closed, self-revoke answers, per-to
     const oldb = try httpPost(sock, "tok-b", "list", "{}");
     defer gpa.free(oldb);
     try testing.expect(contains(oldb, "HTTP/1.1 401"));
+}
+
+fn napMs(ms: i64) void {
+    var ts: linux.timespec = .{ .sec = @divTrunc(ms, 1000), .nsec = @rem(ms, 1000) * 1_000_000 };
+    _ = linux.nanosleep(&ts, null);
+}
+
+test "p6-store r215: a request buffered behind a deferred reply does not start the partial-body timer" {
+    next_deferred_vt = true;
+    var hs = try Harness.start(.{ .listen_fd = -1, .policy = .{ .euid = linux.geteuid() }, .body_timeout_ms = 200 });
+    defer hs.stop();
+    var c = try hs.client();
+    defer c.close();
+    try spawnName(&c, "a");
+    // `resume` is held (deferred); a second request arrives behind it, only
+    // half of it, in the same write.
+    var o = c.obj();
+    try o.str(c.arena.allocator(), "name", "a");
+    const rid = try c.send(.@"resume", o.value());
+    c.sendRaw("{\"v\":1,\"id\":99,\"meth");
+    // Well past body_timeout_ms: the old server closed the connection here.
+    napMs(700);
+    hs.fake.releaseDeferred();
+    const first = (try c.recv()).response;
+    try testing.expectEqual(rid, first.id);
+    try testing.expect(first.@"error" == null);
+    // The rest of the held request still completes and is answered.
+    c.sendRaw("od\":\"ping\"}\n");
+    const second = (try c.recv()).response;
+    try testing.expectEqual(@as(u64, 99), second.id);
+    try testing.expect(second.@"error" == null);
+}
+
+test "p6-store r215: server init fails clearly when the completion eventfd cannot be made" {
+    var fake: Fake = .{ .gpa = testing.allocator, .d_fail = true };
+    // Any pollable fd stands in for the listen socket.
+    const lfd: i32 = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+    defer _ = linux.close(lfd);
+    try testing.expectError(error.CompletionEventFdUnavailable, server.Server.init(testing.allocator, .{ .ptr = &fake, .vt = &Fake.vt_deferred }, .{ .listen_fd = lfd, .policy = .{ .euid = linux.geteuid() } }));
 }

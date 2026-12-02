@@ -281,6 +281,7 @@ out="$(P hibernate w1 2>&1)"; check "hibernate w1 (s3)" test $? -eq 0 || diag "$
 if wait_marker w1; then ok "w1 offloaded to s3"; else notok "w1 offloaded to s3"; diag "$(tail -5 "$work/daemon-s3.log")"; fi
 swobj="$mdir/buckets/pelican-test/host-a/instances/$iid1/workspace.tar.zst"
 check "workspace object in the bucket" test -s "$swobj"
+check "r215 #3: the marker records the logical bytes (data + metadata) the extraction will charge" bash -c "v=\$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(\"logical\",0))' '$D/w1/offloaded.json'); [[ \$v -ge 7340032 ]]"
 cp -p "$swobj" "$work/swobj.keep"; head -c 9000000 /dev/urandom >"$swobj"
 out="$(P resume w1 2>&1)"; rc=$?
 check "resume with a replaced, larger S3 object is refused before download (size)" bash -c "[[ $rc -ne 0 ]] && grep -q 'does not match' <<<'$out' && test -f '$D/w1/offloaded.json'" || diag "$out"
@@ -327,6 +328,36 @@ check "canceled multipart upload was aborted (DELETE uploadId), no object left" 
 start_daemon s3-after-cancel
 check "w1 live again after the canceled offload" resume_ready w1
 check "the intent of the canceled offload is gone after the restart" test ! -e "$D/w1/offload-intent.json"
+stop_daemon
+
+# r215 #1: one storage transfer at a time (max_transfers = 1): a second is
+# refused (busy) before any work; r215 #3: an archive whose data + metadata
+# exceed the instance cap is never uploaded (a sparse file: tiny on disk,
+# big in the archive), the local trees kept.
+s3cfg 'pelican/test+secret/key'
+sed -i 's/^offload_after = "1s"$/offload_after = "1s"\nmax_transfers = 1/' "$PELICAN_CONFIG_DIR/pelican.toml"
+start_daemon s3-cap
+check "w1 live (cap daemon)" resume_ready w1
+out="$(P spawn w2 2>&1)"; check "spawn w2" test $? -eq 0 || diag "$out"
+P checkpoint w1 c3 >/dev/null 2>&1; P checkpoint w2 c1 >/dev/null 2>&1
+iid2="$(iid_of w2)"
+echo 2 >"$mdir/slow"
+P checkpoint export w1 c3 >"$work/capx.out" 2>&1 & xpid=$!
+sleep 0.7
+out="$(P checkpoint export w2 c1 2>&1)"; rc=$?
+check "a second transfer over max_transfers is refused (busy, 1/1)" bash -c "[[ $rc -ne 0 ]] && grep -q 'too many storage transfers in progress (1/1)' <<<'$out'" || diag "$out"
+check "the refused transfer did no work (nothing for w2 reached the mock)" bash -c "! grep -q '$iid2' '$mlog'"
+wait $xpid; rc=$?; rm -f "$mdir/slow"
+check "the first transfer was not disturbed" test $rc -eq 0 || diag "$(cat "$work/capx.out")"
+out="$(P checkpoint export w2 c1 2>&1)"; check "with the slot free again the export goes through" test $? -eq 0 || diag "$out"
+out="$(P spawn w3 2>&1)"; check "spawn w3" test $? -eq 0 || diag "$out"
+echo x >"$D/w3/workspace/a.txt"; truncate -s 300M "$D/w3/workspace/sparse"
+P hibernate w3 >/dev/null 2>&1
+iid3="$(iid_of w3)"
+for _ in $(seq 80); do grep -q 'offload of w3 failed' "$work/daemon-s3-cap.log" && break; sleep 0.25; done
+check "offload refused up front: logical bytes exceed storage_max (log says so)" grep -q 'offload of w3 failed: offload refused: the workspace holds .* more than the instance.s storage_max' "$work/daemon-s3-cap.log" || diag "$(tail -5 "$work/daemon-s3-cap.log")"
+check "refused offload: no marker, local trees kept, nothing uploaded" bash -c "test ! -e '$D/w3/offloaded.json' && test -e '$D/w3/workspace/sparse' && ! grep -q '$iid3' '$mlog'"
+P destroy w2 >/dev/null 2>&1; P destroy w3 >/dev/null 2>&1
 stop_daemon
 
 # Wrong secret key: the mock refuses; the error says why.
