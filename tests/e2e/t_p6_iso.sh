@@ -11,10 +11,12 @@
 # leaves nothing; no own netns -> seccomp denies sockets and a network with
 # mode "isolated" is refused; a helper claiming a netns it does not have is
 # not believed; a helper refusal refuses the spawn and leaves the cgroup empty.
-# r207 (p6-iso-r1): no migration out of the helper's cgroup (sandbox user and
-# privileged root alike), privileged keeps no CAP_SYS_ADMIN and starts in /,
-# the workload env reaches only the workload, a leaked fd 3 is dead, and a
-# rootless daemon refuses the backend.
+# r207 (p6-iso-r1): no migration out of the helper's cgroup, the workload env
+# reaches only the workload, a leaked fd 3 is dead, and a rootless daemon
+# refuses the backend.
+# r213 (p6-iso-r2): every helper is the sandbox user with no capabilities
+# (privileged = true is refused at load), unix_sockets is refused, a helper
+# that does not ack the env with env_ok is refused and its leaf killed.
 set -uo pipefail
 
 PELICAN="${PELICAN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/zig-out/bin/pelican}"
@@ -104,6 +106,10 @@ backend = "extension:setsid"
 
 [networks.open]
 mode = "isolated"
+
+[networks.unix]
+mode = "deny"
+unix_sockets = true
 EOF
   chmod 644 "$W/c/pelican.toml"
   printf '[extensions.setsid]\ncommand = ["%s"]\ntimeout = "3s"\n%s\n' "$H/iso-setsid" "${1:-}" >"$W/c/extensions.d/setsid.toml"
@@ -217,32 +223,61 @@ else
 fi
 stop_daemon
 
-# ---- run 2b: privileged helper, leaked fd 3 -----------------------------------
-# privileged is allowed only in the root-owned pelican.toml.
-write_config ""
-rm -f "$W/c/extensions.d/setsid.toml"
-printf '\n[extensions.setsid]\ncommand = ["%s"]\ntimeout = "3s"\nprivileged = true\nenv = { ISO_PRIV_REPORT = "%s", ISO_PARENT = "%s" }\n' "$H/iso-setsid" "$W/priv" "$O/base" >>"$W/c/pelican.toml"
+# ---- run 2b: the helper is the sandbox user with no capabilities (r213 #1) ----
+write_config "env = { ISO_REPORT = \"$W/rep\", ISO_PARENT = \"$O/base\" }"
 if start_daemon; then
-  ok "daemon starts with a privileged helper"
-  out="$(P spawn p1 -- /bin/true 2>&1)"; rc=$?
-  check "spawn p1 through the privileged helper" [ $rc -eq 0 ]
+  ok "daemon starts for the helper report run"
+  out="$(P spawn p1 -- /bin/sleep 1000 2>&1)"; rc=$?
+  check "spawn p1 through the reporting helper" [ $rc -eq 0 ]
   [[ $rc -eq 0 ]] || echo "$out" | sed 's/^/# /'
   sleep 0.3
-  rep="$(cat "$W/priv.launch" 2>/dev/null)"; echo "$rep" | sed 's/^/# /'
-  bnd="$(awk '/^CapBnd:/{print $2}' <<<"$rep")"
-  check "privileged: CAP_SYS_ADMIN not in the bounding set" bash -c '[ -n "$1" ] && [ $(( 0x$1 & (1 << 21) )) -eq 0 ]' _ "$bnd"
-  check "privileged: still root" grep -qx "uid 0" <<<"$rep"
-  check "privileged: starts in / (never a client-chosen dir)" grep -qx "cwd /" <<<"$rep"
-  check "privileged: writing its pid to the parent's cgroup.procs fails" grep -qx "migrate REFUSED" <<<"$rep"
-  check "privileged: cannot setns back into the host cgroup namespace" grep -qx "setns-cgroup REFUSED" <<<"$rep"
-  out="$(P exec p1 -- /bin/true 2>&1)"
-  rep="$(cat "$W/priv.join" 2>/dev/null)"
-  check "privileged join: migration out of its exec leaf fails too" grep -qx "migrate REFUSED" <<<"$rep"
+  rep="$(cat "$W/rep.launch" 2>/dev/null)"; echo "$rep" | sed 's/^/# /'
+  check "helper runs as the sandbox user" grep -qx "uid $(id -u "$sb")" <<<"$rep"
+  check "helper holds no effective capability" grep -qx "CapEff:	0000000000000000" <<<"$rep"
+  check "helper holds no permitted capability" grep -qx "CapPrm:	0000000000000000" <<<"$rep"
+  check "helper cannot migrate out of its cgroup" grep -qx "migrate REFUSED" <<<"$rep"
+  P exec p1 -- /bin/true >/dev/null 2>&1
+  rep="$(cat "$W/rep.join" 2>/dev/null)"
+  check "join helper: sandbox user, no capabilities, no migration" bash -c 'grep -qx "uid $1" <<<"$2" && grep -qx "CapEff:	0000000000000000" <<<"$2" && grep -qx "migrate REFUSED" <<<"$2"' _ "$(id -u "$sb")" "$rep"
+  # r213 #3: unix_sockets cannot be honoured: the mount boundary is unverified.
+  out="$(P spawn u1 --network unix -- /bin/sleep 1000 2>&1)"; rc=$?
+  echo "$out" | sed 's/^/# /'
+  check "unix_sockets = true is refused on an extension backend, saying why" bash -c '[ "$1" -ne 0 ] && grep -q "unix_sockets = true is refused on extension isolation backends" <<<"$2"' _ "$rc" "$out"
   P destroy p1 >/dev/null 2>&1
 else
-  nok "daemon starts with a privileged helper"
+  nok "daemon starts for the helper report run"
 fi
 stop_daemon
+
+# ---- run 2c: a helper that never acknowledges the env (r213 #7) --------------
+write_config 'env = { ISO_NO_ACK = "1" }'
+if start_daemon; then
+  ok "daemon starts with the no-ack helper"
+  out="$(P spawn n1 -- /bin/sh -c "sleep 1000; : $mark" 2>&1)"; rc=$?
+  echo "$out" | sed 's/^/# /'
+  check "no env_ok: the launch is refused naming env_ok" bash -c '[ "$1" -ne 0 ] && grep -q "env_ok" <<<"$2"' _ "$rc" "$out"
+  sleep 0.3
+  check "no env_ok: the workload was killed with the leaf" bash -c '! pgrep -f "$1" >/dev/null' _ "[p]${mark:1}"
+else
+  nok "daemon starts with the no-ack helper"
+fi
+stop_daemon
+
+# ---- run 2d: privileged = true is refused at load (r213 #1) -------------------
+write_config ""
+rm -f "$W/c/extensions.d/setsid.toml"
+printf '\n[extensions.setsid]\ncommand = ["%s"]\ntimeout = "3s"\nprivileged = true\n' "$H/iso-setsid" >>"$W/c/pelican.toml"
+"$PELICAN" daemon --foreground --cgroup-root "$O/base" >"$W/priv.log" 2>&1 &
+PP=$!
+for _ in $(seq 60); do kill -0 "$PP" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$PP" 2>/dev/null; then
+  kill -9 "$PP" 2>/dev/null; wait "$PP" 2>/dev/null
+  nok "a privileged isolation helper refuses to start the daemon"
+else
+  wait "$PP" 2>/dev/null; prc=$?
+  tail -n 3 "$W/priv.log" | sed 's/^/# /'
+  check "a privileged isolation helper refuses to start the daemon, saying why" bash -c '[ "$1" -ne 0 ] && grep -q "privileged isolation helpers were removed in v0.6: a helper runs as the sandbox user with no capabilities" "$2"' _ "$prc" "$W/priv.log"
+fi
 
 # ---- run 3: a missing extension: every launch refused, clearly --------------
 write_config ""

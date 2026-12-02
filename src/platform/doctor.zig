@@ -685,7 +685,7 @@ fn isolationCheck(arena: std.mem.Allocator, ctx: *Ctx, checks: []const Check, cf
             },
             .helper => |h| {
                 const root = std.os.linux.geteuid() == 0;
-                const pr = iso_backend.ext.probe(arena, &h, if (root and !h.privileged) .{ .uid = 65534, .gid = 65534 } else null);
+                const pr = iso_backend.ext.probe(arena, &h, if (root) .{ .uid = 65534, .gid = 65534 } else null);
                 if (pr.err.len > 0) {
                     c.status = .fail;
                     c.detail = try std.fmt.allocPrint(arena, "{s}: probe failed: {s}", .{ backend, pr.err });
