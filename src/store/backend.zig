@@ -3,9 +3,17 @@
 //! data dir, the default) and `s3` (any S3-compatible endpoint).
 //!
 //! Five operations on whole objects: `put(key, fd, size)`, `get(key, fd)`,
-//! `stat(key)`, `list(prefix, cursor)`, `delete(key)`. Keys:
-//!   instances/<id>/checkpoints/<name>.tar.zst   (checkpoint export/import)
-//!   instances/<id>/workspace.tar.zst             (offload_after)
+//! `stat(key)`, `list(prefix, cursor)`, `delete(key)`. Key layout:
+//!   instances/<iid>/checkpoints/<name>.tar.zst   (checkpoint export/import)
+//!   instances/<iid>/checkpoints/<name>.json      (its integrity record)
+//!   instances/<iid>/workspace.tar.zst            (offload_after)
+//! <iid> is the instance's store identity: 16 hex chars drawn at spawn
+//! and never reused (the launch record keeps it), not its name. A name
+//! freed by destroy and spawned again gets a new iid, so the new owner
+//! never reaches the old owner's objects (review r205). The integrity
+//! record (`Record`) holds the owner uid, size and sha256 of the archive;
+//! a copy stays in the instance dir (exports/<name>.json, offloaded.json)
+//! and that local copy is what an import or resume verifies against.
 //! Uses are cold paths only (export/import, offload, the resume of an
 //! offloaded instance); the journal, live workspace and cgroups never go
 //! through a backend.
@@ -14,7 +22,7 @@ pub const local = @import("local.zig");
 pub const s3 = @import("s3.zig");
 pub const archive = @import("archive.zig");
 
-pub const Error = error{ OutOfMemory, NotFound, Unreachable, Timeout, Refused, BadResponse, IoFailed, NoSpaceLeft, Tls, BadConfig, BadKey, AccessDenied };
+pub const Error = error{ OutOfMemory, NotFound, Unreachable, Timeout, Refused, BadResponse, IoFailed, NoSpaceLeft, Tls, BadConfig, BadKey, AccessDenied, TooLarge };
 
 pub const Stat = struct { size: u64 };
 pub const Item = struct { key: []const u8, size: u64 };
@@ -33,14 +41,63 @@ pub fn validKey(k: []const u8) bool {
     return true;
 }
 
-pub fn checkpointKey(buf: []u8, id: []const u8, name: []const u8) ?[]const u8 {
-    const k = std.fmt.bufPrint(buf, "instances/{s}/checkpoints/{s}.tar.zst", .{ id, name }) catch return null;
+/// A store identity: exactly 16 lowercase hex chars.
+pub fn validIid(iid: []const u8) bool {
+    if (iid.len != 16) return false;
+    for (iid) |c| if (!(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'))) return false;
+    return true;
+}
+
+pub fn checkpointKey(buf: []u8, iid: []const u8, name: []const u8) ?[]const u8 {
+    if (!validIid(iid)) return null;
+    const k = std.fmt.bufPrint(buf, "instances/{s}/checkpoints/{s}.tar.zst", .{ iid, name }) catch return null;
     return if (validKey(k)) k else null;
 }
 
-pub fn workspaceKey(buf: []u8, id: []const u8) ?[]const u8 {
-    const k = std.fmt.bufPrint(buf, "instances/{s}/workspace.tar.zst", .{id}) catch return null;
+pub fn checkpointRecordKey(buf: []u8, iid: []const u8, name: []const u8) ?[]const u8 {
+    if (!validIid(iid)) return null;
+    const k = std.fmt.bufPrint(buf, "instances/{s}/checkpoints/{s}.json", .{ iid, name }) catch return null;
     return if (validKey(k)) k else null;
+}
+
+pub fn workspaceKey(buf: []u8, iid: []const u8) ?[]const u8 {
+    if (!validIid(iid)) return null;
+    const k = std.fmt.bufPrint(buf, "instances/{s}/workspace.tar.zst", .{iid}) catch return null;
+    return if (validKey(k)) k else null;
+}
+
+/// What an archive on the backend must match (exports/<name>.json, and the
+/// `.json` object beside the archive).
+pub const Record = struct {
+    pelican_export: u32 = 1,
+    iid: []const u8,
+    instance: []const u8,
+    checkpoint: []const u8,
+    /// Who exported it (uid of the caller); an import by another uid is
+    /// refused unless the caller is an admin.
+    owner_uid: u32,
+    size: u64,
+    /// sha256 of the archive bytes, lowercase hex.
+    sha256: []const u8,
+    at_ms: i64 = 0,
+};
+
+/// sha256 of the first `size` bytes of `fd` (pread; the offset is kept).
+pub fn fileSha256(fd: i32, size: u64) error{IoFailed}![64]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    var off: u64 = 0;
+    while (off < size) {
+        const want: usize = @intCast(@min(size - off, buf.len));
+        const r = std.os.linux.pread(fd, &buf, want, @intCast(off));
+        if (std.os.linux.errno(r) == .INTR) continue;
+        if (std.os.linux.errno(r) != .SUCCESS or r == 0) return error.IoFailed;
+        h.update(buf[0..r]);
+        off += r;
+    }
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    return std.fmt.bytesToHex(d, .lower);
 }
 
 pub const Backend = union(enum) {
@@ -69,12 +126,14 @@ pub const Backend = union(enum) {
         };
     }
 
-    /// Write the object into `fd`; returns its size.
-    pub fn get(b: *Backend, key: []const u8, fd: i32) Error!u64 {
+    /// Write the object into `fd`, at most `max` bytes (the size the
+    /// caller admitted after `stat`; a larger object: TooLarge, and the
+    /// stream stops there); returns its size.
+    pub fn get(b: *Backend, key: []const u8, fd: i32, max: u64) Error!u64 {
         if (!validKey(key)) return error.BadKey;
         return switch (b.*) {
-            .local => |*x| x.get(key, fd),
-            .s3 => |*x| x.get(key, fd),
+            .local => |*x| x.get(key, fd, max),
+            .s3 => |*x| x.get(key, fd, max),
         };
     }
 
@@ -119,14 +178,29 @@ pub const Backend = union(enum) {
     }
 };
 
-test "backend: keys" {
+test "backend: keys are scoped by the store identity, not the name" {
     var b: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("instances/a1/checkpoints/c-1.tar.zst", checkpointKey(&b, "a1", "c-1").?);
-    try std.testing.expectEqualStrings("instances/a1/workspace.tar.zst", workspaceKey(&b, "a1").?);
+    const iid = "0123456789abcdef";
+    try std.testing.expectEqualStrings("instances/0123456789abcdef/checkpoints/c-1.tar.zst", checkpointKey(&b, iid, "c-1").?);
+    try std.testing.expectEqualStrings("instances/0123456789abcdef/checkpoints/c-1.json", checkpointRecordKey(&b, iid, "c-1").?);
+    try std.testing.expectEqualStrings("instances/0123456789abcdef/workspace.tar.zst", workspaceKey(&b, iid).?);
+    // A name is not an identity.
+    try std.testing.expect(checkpointKey(&b, "a1", "x") == null);
+    try std.testing.expect(workspaceKey(&b, "w1") == null);
     try std.testing.expect(checkpointKey(&b, "..", "x") == null);
+    try std.testing.expect(checkpointKey(&b, iid, "../x") == null);
     try std.testing.expect(!validKey("a//b"));
     try std.testing.expect(!validKey("/a"));
     try std.testing.expect(!validKey("a/../b"));
+}
+
+test "backend: fileSha256" {
+    const fd: i32 = @intCast(std.os.linux.memfd_create("h", 0));
+    defer _ = std.os.linux.close(fd);
+    _ = std.os.linux.write(fd, "abc", 3);
+    const h = try fileSha256(fd, 3);
+    try std.testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &h);
+    try std.testing.expectError(error.IoFailed, fileSha256(fd, 4));
 }
 
 test {

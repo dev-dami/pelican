@@ -75,6 +75,22 @@ pub const Tokens = struct {
     }
 };
 
+/// Does a connection that authenticated as (hash, uid, gid, admin) still
+/// hold exactly that identity in `list`? Any difference (token gone, uid,
+/// gid or admin flag changed) means it must be dropped on reload.
+pub fn identityHeld(list: []const Token, hash: [32]u8, uid: u32, gid: u32, admin: bool) bool {
+    for (list) |t| {
+        if (std.mem.eql(u8, &t.hash, &hash) and t.uid == uid and t.gid == gid and t.admin == admin) return true;
+    }
+    return false;
+}
+
+/// Connections one token may hold open at once: a quarter of the API
+/// slots (at least one), so one ordinary token cannot starve the rest.
+pub fn perTokenCap(max_connections: usize) usize {
+    return @max(1, max_connections / 4);
+}
+
 pub const Diag = struct {
     buf: [220]u8 = undefined,
     len: usize = 0,
@@ -522,12 +538,12 @@ fn listenUnix(path: []const u8) !i32 {
     defer _ = linux.syscall1(.umask, old);
     var br = linux.bind(fd, @ptrCast(&addr), alen);
     if (linux.errno(br) == .ADDRINUSE) {
-        // A stale socket file from a dead daemon is replaced; a live one is not.
-        const probe = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-        if (linux.errno(probe) == .SUCCESS) {
-            const pfd: i32 = @intCast(probe);
-            defer _ = linux.close(pfd);
-            if (linux.errno(linux.connect(pfd, @ptrCast(&addr), alen)) == .SUCCESS) return error.AddressInUse;
+        // A stale socket file from a dead daemon is replaced; a live one is
+        // not, and neither is one whose state cannot be told (see probeUnix).
+        switch (probeUnix(&addr, alen)) {
+            .live => return error.AddressInUse,
+            .unknown => return error.StaleProbeFailed,
+            .stale => {},
         }
         var zb: [128]u8 = undefined;
         const z = std.fmt.bufPrintZ(&zb, "{s}", .{path}) catch return error.PathTooLong;
@@ -545,6 +561,31 @@ fn listenUnix(path: []const u8) !i32 {
     }
     if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) return error.ListenFailed;
     return fd;
+}
+
+pub const Probe = enum { live, stale, unknown };
+
+/// What a connect() to an existing unix socket file means. Only
+/// ECONNREFUSED (a socket file nobody listens on) and ENOENT (gone) are
+/// stale; success and EAGAIN (a full backlog: a live, busy daemon) are
+/// live; every other errno (EACCES, EPERM, ...) is unknown and must never
+/// lead to an unlink.
+pub fn classifyProbe(e: linux.E) Probe {
+    return switch (e) {
+        .SUCCESS, .AGAIN, .INPROGRESS => .live,
+        .CONNREFUSED, .NOENT => .stale,
+        else => .unknown,
+    };
+}
+
+/// Probe a unix socket path with a non-blocking connect, which never waits
+/// (a unix connect returns EAGAIN at once when the backlog is full).
+pub fn probeUnix(addr: *const linux.sockaddr.un, alen: linux.socklen_t) Probe {
+    const probe = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(probe) != .SUCCESS) return .unknown;
+    const pfd: i32 = @intCast(probe);
+    defer _ = linux.close(pfd);
+    return classifyProbe(linux.errno(linux.connect(pfd, @ptrCast(addr), alen)));
 }
 
 /// Remove the unix socket file of `spec` (daemon exit).
@@ -783,4 +824,75 @@ test "appendError: 401 carries WWW-Authenticate; the body is valid JSON" {
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("unauthorized", parsed.value.object.get("error").?.object.get("code").?.string);
+}
+
+test "probeUnix: only a refused connect is stale; EACCES-like errnos never unlink" {
+    try testing.expectEqual(Probe.stale, classifyProbe(.CONNREFUSED));
+    try testing.expectEqual(Probe.stale, classifyProbe(.NOENT));
+    try testing.expectEqual(Probe.live, classifyProbe(.SUCCESS));
+    try testing.expectEqual(Probe.live, classifyProbe(.AGAIN));
+    try testing.expectEqual(Probe.unknown, classifyProbe(.ACCES));
+    try testing.expectEqual(Probe.unknown, classifyProbe(.PERM));
+    try testing.expectEqual(Probe.unknown, classifyProbe(.TIMEDOUT));
+}
+
+fn testUnixSock(addr: *linux.sockaddr.un, name: []const u8, do_listen: ?u32) !struct { fd: i32, alen: linux.socklen_t } {
+    addr.* = .{ .path = @splat(0) };
+    @memcpy(addr.path[0..name.len], name);
+    const alen: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + name.len + 1);
+    const r = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    try testing.expect(linux.errno(r) == .SUCCESS);
+    const fd: i32 = @intCast(r);
+    try testing.expect(linux.errno(linux.bind(fd, @ptrCast(addr), alen)) == .SUCCESS);
+    if (do_listen) |b| try testing.expect(linux.errno(linux.listen(fd, b)) == .SUCCESS);
+    return .{ .fd = fd, .alen = alen };
+}
+
+test "probeUnix: live, stale and a full backlog (which must not block)" {
+    var nb: [48]u8 = undefined;
+    const base = try std.fmt.bufPrint(&nb, "/tmp/pelican-probe-{d}", .{linux.getpid()});
+    var addr: linux.sockaddr.un = undefined;
+    var zb: [64]u8 = undefined;
+    const z = try std.fmt.bufPrintZ(&zb, "{s}", .{base});
+    _ = linux.unlink(z);
+    defer _ = linux.unlink(z);
+    // Bound, never listened: nobody accepts = stale.
+    const dead = try testUnixSock(&addr, base, null);
+    try testing.expectEqual(Probe.stale, probeUnix(&addr, dead.alen));
+    _ = linux.close(dead.fd);
+    _ = linux.unlink(z);
+    // Listening with a backlog of 0: one pending connect fits, the next
+    // would block a blocking probe forever; the probe says live at once.
+    const live = try testUnixSock(&addr, base, 0);
+    defer _ = linux.close(live.fd);
+    try testing.expectEqual(Probe.live, probeUnix(&addr, live.alen));
+    var fillers: [4]i32 = undefined;
+    var n: usize = 0;
+    defer for (fillers[0..n]) |f| {
+        _ = linux.close(f);
+    };
+    while (n < fillers.len) : (n += 1) {
+        const r = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        fillers[n] = @intCast(r);
+        _ = linux.connect(fillers[n], @ptrCast(&addr), live.alen);
+    }
+    try testing.expectEqual(Probe.live, probeUnix(&addr, live.alen));
+}
+
+test "identityHeld: token, uid, gid and admin must all match" {
+    const h = hashOf("tok");
+    const list = [_]Token{.{ .hash = h, .uid = 1000, .gid = 1000, .admin = false }};
+    try testing.expect(identityHeld(&list, h, 1000, 1000, false));
+    try testing.expect(!identityHeld(&list, h, 1000, 1001, false)); // group changed
+    try testing.expect(!identityHeld(&list, h, 1001, 1000, false));
+    try testing.expect(!identityHeld(&list, h, 1000, 1000, true));
+    try testing.expect(!identityHeld(&list, hashOf("other"), 1000, 1000, false));
+    try testing.expect(!identityHeld(&.{}, h, 1000, 1000, false)); // revoked
+}
+
+test "perTokenCap: a quarter of the slots, at least one" {
+    try testing.expectEqual(@as(usize, 16), perTokenCap(64));
+    try testing.expectEqual(@as(usize, 1), perTokenCap(1));
+    try testing.expectEqual(@as(usize, 1), perTokenCap(3));
+    try testing.expectEqual(@as(usize, 2), perTokenCap(8));
 }

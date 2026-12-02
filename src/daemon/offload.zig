@@ -4,18 +4,23 @@
 //! Offload: an instance evicted (hibernated, nothing of it running) for
 //! `offload_after` has its writable trees (`workspace`, `upper`) archived
 //! (store/archive.zig) and put to the backend at
-//! `instances/<id>/workspace.tar.zst`; only once the object is stored is
-//! the marker `instances/<id>/offloaded.json` written (fsynced) and the
-//! local trees emptied. The agent home stays local (it holds the CLI's
-//! credential files, which never leave the host). One instance per pass,
-//! on the daemon thread.
+//! `instances/<iid>/workspace.tar.zst` (<iid>: the store identity drawn at
+//! spawn, backend.zig); only once the object is stored is the marker
+//! `instances/<name>/offloaded.json` written (fsynced, with the archive's
+//! size and sha256 and the trees it holds) and the local trees emptied.
+//! The agent home stays local (it holds the CLI's credential files, which
+//! never leave the host). One instance at a time; the archive and upload
+//! run on a worker thread (Job), the instance `transferring` meanwhile.
 //!
 //! Resume of an offloaded instance (resumeInner, before anything else
-//! touches its trees): admission first (the archive's recorded size must
-//! fit instance.storage_max and the free part of host.storage), then the
-//! archive is downloaded to an unnamed temp file in the data dir,
-//! the trees emptied and the archive extracted, the marker removed, and
-//! the remote object deleted. A failed download changes nothing locally.
+//! touches its trees): admission first (the recorded size must fit
+//! instance.storage_max and the free part of host.storage), then the
+//! object's size is checked (stat) against the marker, it is downloaded
+//! (capped at that size) to an unnamed temp file in the data dir and its
+//! sha256 checked; only then are the trees emptied and the archive
+//! extracted; once that, the marker's removal and the dir are durable, the
+//! remote object is deleted. A failed or mismatched download changes
+//! nothing locally and keeps the marker.
 //!
 //! Hot paths never go through here: the journal, the live workspace and
 //! cgroups stay on local disk.
@@ -143,7 +148,12 @@ pub const Marker = struct {
     key: []const u8,
     /// Bytes the trees took on disk (what a resume needs back).
     bytes: u64,
+    /// Size and sha256 (hex) of the stored archive: a resume verifies both
+    /// before it touches the local trees (review r205).
     archive: u64,
+    sha256: []const u8 = "",
+    /// The top-level trees the archive holds (a subset of `parts`).
+    trees: []const []const u8 = &.{},
     at_ms: i64,
     backend: []const u8,
 };
@@ -161,8 +171,114 @@ pub fn isOffloaded(m: *Modules, name: []const u8) bool {
     return ok(linux.faccessat(inst, marker, linux.F_OK, linux.AT.SYMLINK_NOFOLLOW));
 }
 
-/// Periodic pass (tick): offload one instance that is due.
+/// The instance's store identity (backend.zig: keys are scoped by it, never
+/// by the reusable name); null = none recorded (spawned before v0.5).
+pub fn storeId(m: *Modules, name: []const u8) ?[]const u8 {
+    const d = m.idents.get(name) orelse return null;
+    return if (sb.validIid(d.iid)) d.iid else null;
+}
+
+// ---- transfers off the daemon thread -------------------------------------------------
+
+/// An offload's archive + upload, run on a worker thread so the daemon
+/// thread keeps serving. While it runs the instance is `transferring`:
+/// resume, destroy, checkpoint ops, exec, turns and processes on it are
+/// refused (busy). The worker touches no daemon state: it owns a dup of the
+/// instance dir fd, a temp file and a by-value copy of the backend (the
+/// S3 client keeps its own error buffer; the allocator is thread-safe).
+/// The daemon thread finishes it (marker, freeing the trees) in `tick`.
+pub const Job = struct {
+    gpa: std.mem.Allocator,
+    name: []u8,
+    key_buf: [256]u8 = undefined,
+    key_len: usize = 0,
+    inst: i32,
+    tmp: i32,
+    b: sb.Backend,
+    trees: [parts.len][]const u8 = undefined,
+    ntrees: usize = 0,
+    // Results (read after `done`).
+    bytes: u64 = 0,
+    archive: u64 = 0,
+    sha: [64]u8 = undefined,
+    skipped: bool = false,
+    err: ?[]u8 = null,
+    done: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn key(j: *const Job) []const u8 {
+        return j.key_buf[0..j.key_len];
+    }
+
+    fn fail(j: *Job, comptime fmt: []const u8, args: anytype) void {
+        j.err = std.fmt.allocPrint(j.gpa, fmt, args) catch null;
+        if (j.err == null) j.err = j.gpa.dupe(u8, "out of memory") catch null;
+    }
+
+    fn run(j: *Job) void {
+        defer j.done.store(true, .release);
+        var st: snap.Stats = .{};
+        for (parts) |p| {
+            var pb: [16]u8 = undefined;
+            const pz = std.fmt.bufPrintZ(&pb, "{s}", .{p}) catch continue;
+            const d = snap.openDir(j.inst, pz.ptr) catch continue;
+            defer snap.closeFd(d);
+            j.trees[j.ntrees] = p;
+            j.ntrees += 1;
+            snap.measure(j.gpa, d, .{}, &st) catch |e| return j.fail("measure: {s}", .{@errorName(e)});
+        }
+        if (st.entries == 0) {
+            j.skipped = true;
+            return;
+        }
+        j.bytes = st.bytes;
+        const ps = archive.pack(j.gpa, j.inst, j.tmp, .{ .only = j.trees[0..j.ntrees] }) catch |e| return j.fail("archive: {s}", .{@errorName(e)});
+        j.archive = ps.archive;
+        j.sha = sb.fileSha256(j.tmp, ps.archive) catch |e| return j.fail("archive checksum: {s}", .{@errorName(e)});
+        j.b.put(j.key(), j.tmp, ps.archive) catch |e| {
+            const detail = j.b.lastError();
+            return j.fail("upload: storage backend {s}: {s}{s}{s}{s}", .{ j.b.name(), @errorName(e), if (detail.len > 0) " (" else "", detail, if (detail.len > 0) ")" else "" });
+        };
+    }
+
+    fn destroy(j: *Job) void {
+        if (j.thread) |th| th.join();
+        snap.closeFd(j.inst);
+        snap.closeFd(j.tmp);
+        if (j.err) |e| j.gpa.free(e);
+        j.gpa.free(j.name);
+        j.gpa.destroy(j);
+    }
+};
+
+/// The instance has a transfer running (refuse conflicting ops: busy).
+pub fn transferring(m: *Modules, name: []const u8) bool {
+    const j = m.xfer orelse return false;
+    return std.mem.eql(u8, j.name, name);
+}
+
+pub fn busyMessage(a: std.mem.Allocator, name: []const u8) []const u8 {
+    return std.fmt.allocPrint(a, "instance '{s}' is transferring to the storage backend (offload running); retry shortly", .{name}) catch "instance is transferring to the storage backend; retry shortly";
+}
+
+/// Daemon stop: wait for a running transfer (its upload is kept or not;
+/// no marker is written, so nothing local changed).
+pub fn shutdown(m: *Modules) void {
+    if (m.xfer) |j| {
+        j.destroy();
+        m.xfer = null;
+    }
+}
+
+/// Periodic pass (tick): finish a transfer that is done, or start the
+/// offload of one instance that is due.
 pub fn tick(m: *Modules, a: std.mem.Allocator) void {
+    if (m.xfer) |j| {
+        if (!j.done.load(.acquire)) return;
+        finish(m, a, j);
+        j.destroy();
+        m.xfer = null;
+    }
     const after = m.cfg.storage.offload_after_ms;
     if (after == 0) return;
     const now = loop_mod.wallMs();
@@ -175,11 +291,8 @@ pub fn tick(m: *Modules, a: std.mem.Allocator) void {
         if (now - meta.state_changed_ms < @as(i64, @intCast(@min(after, std.math.maxInt(i63))))) continue;
         if (m.procs.contains(id) or m.adopted.contains(id) or m.pendingIndex(id) != null) continue;
         if (isOffloaded(m, id)) continue;
-        switch (offload(m, a, id)) {
-            .done => |bytes| {
-                m.say("storage: offloaded {s} ({d} bytes) to the {s} backend", .{ id, bytes, m.cfg.storage.backend });
-                return; // one per pass
-            },
+        switch (startOffload(m, a, id)) {
+            .started => return, // one at a time
             .skipped => continue,
             .failed => |why| {
                 m.say("storage: offload of {s} failed: {s}", .{ id, why });
@@ -191,98 +304,188 @@ pub fn tick(m: *Modules, a: std.mem.Allocator) void {
     }
 }
 
-pub const Result = union(enum) { done: u64, skipped, failed: []const u8 };
+pub const Start = union(enum) { started, skipped, failed: []const u8 };
 
-/// Archive the instance's trees to the backend and free them locally.
-pub fn offload(m: *Modules, a: std.mem.Allocator, name: []const u8) Result {
+/// Start archiving the instance's trees to the backend on a worker thread.
+pub fn startOffload(m: *Modules, a: std.mem.Allocator, name: []const u8) Start {
+    if (m.xfer != null) return .skipped;
+    const iid = storeId(m, name) orelse return .skipped;
     const b = switch (backend(m, a)) {
         .ok => |x| x,
         .err => |e| return .{ .failed = e },
     };
-    var kb: [256]u8 = undefined;
-    const key = sb.workspaceKey(&kb, name) orelse return .skipped;
     const inst = openInst(m, name) catch return .skipped;
-    defer snap.closeFd(inst);
-    // What the trees take on disk (the resume's admission).
-    var st: snap.Stats = .{};
-    for (parts) |p| {
-        const pz = a.dupeZ(u8, p) catch return .{ .failed = "out of memory" };
-        const d = snap.openDir(inst, pz.ptr) catch continue;
-        defer snap.closeFd(d);
-        snap.measure(m.gpa, d, .{}, &st) catch |e| return .{ .failed = std.fmt.allocPrint(a, "measure: {s}", .{@errorName(e)}) catch "measure failed" };
+    const tmp = tmpFile(m) catch |e| {
+        snap.closeFd(inst);
+        return .{ .failed = std.fmt.allocPrint(a, "temp file in the data dir: {s}", .{@errorName(e)}) catch "temp file failed" };
+    };
+    const j = m.gpa.create(Job) catch {
+        snap.closeFd(inst);
+        snap.closeFd(tmp);
+        return .{ .failed = "out of memory" };
+    };
+    j.* = .{ .gpa = m.gpa, .name = undefined, .inst = inst, .tmp = tmp, .b = b.* };
+    j.name = m.gpa.dupe(u8, name) catch {
+        snap.closeFd(inst);
+        snap.closeFd(tmp);
+        m.gpa.destroy(j);
+        return .{ .failed = "out of memory" };
+    };
+    const k = sb.workspaceKey(&j.key_buf, iid) orelse unreachable; // iid checked
+    j.key_len = k.len;
+    j.thread = std.Thread.spawn(.{}, Job.run, .{j}) catch |e| {
+        j.thread = null;
+        j.destroy();
+        return .{ .failed = std.fmt.allocPrint(a, "worker thread: {s}", .{@errorName(e)}) catch "worker thread failed" };
+    };
+    m.xfer = j;
+    return .started;
+}
+
+/// The daemon-thread half of an offload: the object is stored, so the
+/// marker (with its integrity record) is written durably, then the local
+/// trees are freed.
+fn finish(m: *Modules, a: std.mem.Allocator, j: *Job) void {
+    if (j.skipped) return;
+    if (j.err) |e| {
+        m.say("storage: offload of {s} failed: {s}", .{ j.name, e });
+        m.plug_next_ms = loop_mod.wallMs() + 60_000;
+        return;
     }
-    if (st.entries == 0) return .skipped;
-    const tmp = tmpFile(m) catch |e| return .{ .failed = std.fmt.allocPrint(a, "temp file in the data dir: {s}", .{@errorName(e)}) catch "temp file failed" };
-    defer snap.closeFd(tmp);
-    const ps = archive.pack(m.gpa, inst, tmp, .{ .only = &parts }) catch |e| return .{ .failed = std.fmt.allocPrint(a, "archive: {s}", .{@errorName(e)}) catch "archive failed" };
-    b.put(key, tmp, ps.archive) catch |e| return .{ .failed = plugError(a, b, "upload", e) };
-    const mk: Marker = .{ .key = key, .bytes = st.bytes, .archive = ps.archive, .at_ms = loop_mod.wallMs(), .backend = b.name() };
-    const text = std.json.Stringify.valueAlloc(a, mk, .{}) catch return .{ .failed = "out of memory" };
-    snap.writeAtomic(inst, marker, text, 0o600) catch |e| {
-        b.delete(key) catch {};
-        return .{ .failed = std.fmt.allocPrint(a, "marker: {s}", .{@errorName(e)}) catch "marker failed" };
+    const b = switch (backend(m, a)) {
+        .ok => |x| x,
+        .err => |e| return m.say("storage: offload of {s}: {s}", .{ j.name, e }),
+    };
+    const mk: Marker = .{ .key = j.key(), .bytes = j.bytes, .archive = j.archive, .sha256 = &j.sha, .trees = j.trees[0..j.ntrees], .at_ms = loop_mod.wallMs(), .backend = b.name() };
+    const text = std.json.Stringify.valueAlloc(a, mk, .{}) catch return;
+    snap.writeAtomic(j.inst, marker, text, 0o600) catch |e| {
+        b.delete(j.key()) catch {};
+        m.say("storage: offload of {s} failed: marker: {s}", .{ j.name, @errorName(e) });
+        return;
     };
     // The object is stored and the marker durable: free the local copy.
-    for (parts) |p| {
+    for (j.trees[0..j.ntrees]) |p| {
         const pz = a.dupeZ(u8, p) catch continue;
-        const d = snap.openDir(inst, pz.ptr) catch continue;
+        const d = snap.openDir(j.inst, pz.ptr) catch continue;
         defer snap.closeFd(d);
-        snap.clearTree(m.gpa, d) catch |e| m.say("storage: offload {s}: {s} not fully freed ({s}); the archive holds it", .{ name, p, @errorName(e) });
+        snap.clearTree(m.gpa, d) catch |e| m.say("storage: offload {s}: {s} not fully freed ({s}); the archive holds it", .{ j.name, p, @errorName(e) });
     }
-    _ = linux.syncfs(inst);
-    m.stor.markDirty(name);
-    return .{ .done = ps.archive };
+    _ = linux.syncfs(j.inst);
+    m.stor.markDirty(j.name);
+    m.say("storage: offloaded {s} ({d} bytes) to the {s} backend", .{ j.name, j.archive, m.cfg.storage.backend });
+}
+
+/// Offload now, on the calling thread (tests and tools; the daemon uses
+/// startOffload + tick).
+pub fn offloadNow(m: *Modules, a: std.mem.Allocator, name: []const u8) Start {
+    const r = startOffload(m, a, name);
+    if (r != .started) return r;
+    const j = m.xfer.?;
+    j.thread.?.join();
+    j.thread = null;
+    finish(m, a, j);
+    j.destroy();
+    m.xfer = null;
+    return .started;
+}
+
+pub const Refusal = struct { code: []const u8, msg: []const u8 };
+
+fn refuse(a: std.mem.Allocator, code: []const u8, comptime fmt: []const u8, args: anytype) Refusal {
+    return .{ .code = code, .msg = std.fmt.allocPrint(a, fmt, args) catch "resume refused" };
 }
 
 /// Bring an offloaded instance's trees back (resume). null = nothing to do
 /// or done; otherwise why the resume is refused (code, message).
-pub fn restore(m: *Modules, a: std.mem.Allocator, name: []const u8) ?struct { code: []const u8, msg: []const u8 } {
+///
+/// Nothing local is touched until the object is verified: its size (stat,
+/// before any download) and then its sha256 must match the marker. The
+/// marker and the remote object go only after the extracted trees, the
+/// marker's removal and the dir are durable.
+pub fn restore(m: *Modules, a: std.mem.Allocator, name: []const u8) ?Refusal {
+    if (transferring(m, name)) return .{ .code = protocol.code.busy, .msg = busyMessage(a, name) };
     const mk = readMarker(m, a, name) orelse {
         if (!isOffloaded(m, name)) return null;
-        return .{ .code = protocol.code.internal, .msg = std.fmt.allocPrint(a, "instance '{s}' is offloaded but its marker (instances/{s}/{s}) cannot be read", .{ name, name, marker }) catch "offload marker unreadable" };
+        return refuse(a, protocol.code.internal, "instance '{s}' is offloaded but its marker (instances/{s}/{s}) cannot be read", .{ name, name, marker });
     };
+    if (mk.sha256.len != 64)
+        return refuse(a, protocol.code.internal, "resume refused: the offload marker of '{s}' has no integrity record (sha256); the archive {s} is kept on the backend", .{ name, mk.key });
     // Admission: the trees come back whole.
     const meta = m.st.get(name) catch return null;
     if (meta.storage_max > 0 and mk.bytes > meta.storage_max)
-        return .{ .code = protocol.code.limit_reached, .msg = std.fmt.allocPrint(a, "resume refused: the offloaded workspace of '{s}' needs {d} bytes, more than its storage_max ({d})", .{ name, mk.bytes, meta.storage_max }) catch "resume refused: storage_max" };
+        return refuse(a, protocol.code.limit_reached, "resume refused: the offloaded workspace of '{s}' needs {d} bytes, more than its storage_max ({d})", .{ name, mk.bytes, meta.storage_max });
     const cap = m.cfg.host.storage;
     const used = m.stor.hostUsed();
     if (cap > 0 and used +| mk.bytes > cap)
-        return .{ .code = protocol.code.limit_reached, .msg = std.fmt.allocPrint(a, "resume refused: downloading the offloaded workspace of '{s}' needs {d} bytes; host.storage has {d} of {d} free. Free space (destroy instances, remove checkpoints) or raise host.storage", .{ name, mk.bytes, cap -| used, cap }) catch "resume refused: host.storage" };
+        return refuse(a, protocol.code.limit_reached, "resume refused: downloading the offloaded workspace of '{s}' needs {d} bytes; host.storage has {d} of {d} free. Free space (destroy instances, remove checkpoints) or raise host.storage", .{ name, mk.bytes, cap -| used, cap });
     const b = switch (backend(m, a)) {
         .ok => |x| x,
         .err => |e| return .{ .code = protocol.code.internal, .msg = e },
     };
-    const tmp = tmpFile(m) catch |e| return .{ .code = protocol.code.internal, .msg = std.fmt.allocPrint(a, "resume: temp file in the data dir: {s}", .{@errorName(e)}) catch "resume: temp file" };
+    const replaced = "resume refused: the offloaded archive of '{s}' on the backend ({s}) does not match the one uploaded ({s}); nothing local was changed and the instance stays offloaded. Restore the original object or destroy the instance";
+    // Size first, before any byte is downloaded.
+    const so = b.stat(mk.key) catch |e| return .{ .code = protocol.code.internal, .msg = plugError(a, b, "resume: stat of the offloaded workspace", e) };
+    const s = so orelse return refuse(a, protocol.code.not_found, "resume refused: the offloaded workspace of '{s}' ({s}) is missing from the {s} backend; the instance stays offloaded", .{ name, mk.key, b.name() });
+    if (s.size != mk.archive) return refuse(a, protocol.code.invalid_state, replaced, .{ name, mk.key, std.fmt.allocPrint(a, "size {d}, expected {d}", .{ s.size, mk.archive }) catch "size differs" });
+    const tmp = tmpFile(m) catch |e| return refuse(a, protocol.code.internal, "resume: temp file in the data dir: {s}", .{@errorName(e)});
     defer snap.closeFd(tmp);
-    _ = b.get(mk.key, tmp) catch |e| return .{ .code = if (e == error.NotFound) protocol.code.not_found else protocol.code.internal, .msg = plugError(a, b, "resume: downloading the offloaded workspace", e) };
+    const got = b.get(mk.key, tmp, mk.archive) catch |e| return switch (e) {
+        error.TooLarge => refuse(a, protocol.code.invalid_state, replaced, .{ name, mk.key, "it grew while downloading" }),
+        error.NotFound => .{ .code = protocol.code.not_found, .msg = plugError(a, b, "resume: downloading the offloaded workspace", e) },
+        else => .{ .code = protocol.code.internal, .msg = plugError(a, b, "resume: downloading the offloaded workspace", e) },
+    };
+    if (got != mk.archive) return refuse(a, protocol.code.invalid_state, replaced, .{ name, mk.key, "short download" });
+    const sha = sb.fileSha256(tmp, got) catch |e| return refuse(a, protocol.code.internal, "resume: checksum of the download: {s}", .{@errorName(e)});
+    if (!std.mem.eql(u8, &sha, mk.sha256)) return refuse(a, protocol.code.invalid_state, replaced, .{ name, mk.key, "sha256 differs" });
     _ = linux.lseek(tmp, 0, 0);
-    const inst = openInst(m, name) catch |e| return .{ .code = protocol.code.internal, .msg = std.fmt.allocPrint(a, "resume: open instance dir: {s}", .{@errorName(e)}) catch "resume: open" };
+    const inst = openInst(m, name) catch |e| return refuse(a, protocol.code.internal, "resume: open instance dir: {s}", .{@errorName(e)});
     defer snap.closeFd(inst);
-    for (parts) |p| {
+    const trees: []const []const u8 = if (mk.trees.len > 0) mk.trees else &parts;
+    for (trees) |p| if (!isPart(p)) return refuse(a, protocol.code.internal, "resume refused: the offload marker of '{s}' names an unknown tree '{s}'", .{ name, p[0..@min(p.len, 32)] });
+    for (trees) |p| {
         const pz = a.dupeZ(u8, p) catch continue;
         const d = snap.makeDir(inst, pz.ptr, 0o700) catch continue;
         defer snap.closeFd(d);
         snap.clearTree(m.gpa, d) catch {};
     }
     const room: u64 = if (cap > 0) cap -| used else std.math.maxInt(u64);
-    _ = archive.unpack(m.gpa, tmp, inst, .{ .chown = linux.geteuid() == 0, .only = &parts, .max_bytes = room }) catch |e|
-        return .{ .code = if (e == error.OverBudget or e == error.NoSpaceLeft) protocol.code.limit_reached else protocol.code.internal, .msg = std.fmt.allocPrint(a, "resume: extracting the offloaded workspace failed ({s}); the archive is kept on the backend and the instance stays offloaded", .{@errorName(e)}) catch "resume: extract failed" };
-    _ = linux.syncfs(inst);
-    if (!ok(linux.unlinkat(inst, marker, 0))) return .{ .code = protocol.code.internal, .msg = "resume: cannot remove the offload marker" };
-    _ = linux.fsync(inst);
-    b.delete(mk.key) catch |e| m.say("storage: {s} restored; remote {s} not deleted ({s})", .{ name, mk.key, @errorName(e) });
+    // Verified as the archive this host uploaded: its owners and overlay
+    // attributes are kept (an upper dir needs trusted.overlay.*); set-id
+    // bits and devices never come back (archive.zig).
+    _ = archive.unpack(m.gpa, tmp, inst, .{ .chown = linux.geteuid() == 0, .overlay_xattrs = true, .only = trees, .max_bytes = room }) catch |e|
+        return refuse(a, if (e == error.OverBudget or e == error.NoSpaceLeft) protocol.code.limit_reached else protocol.code.internal, "resume: extracting the offloaded workspace failed ({s}); the archive is kept on the backend and the instance stays offloaded", .{@errorName(e)});
+    // Durable locally before the remote copy may go (r205).
+    if (!ok(linux.syncfs(inst))) return refuse(a, protocol.code.internal, "resume: syncing the restored workspace of '{s}' failed; the instance stays offloaded and the archive is kept", .{name});
+    if (!ok(linux.unlinkat(inst, marker, 0))) return .{ .code = protocol.code.internal, .msg = "resume: cannot remove the offload marker; the archive is kept on the backend" };
+    if (!ok(linux.fsync(inst))) {
+        m.say("storage: {s} restored, but the marker removal is not durable (fsync failed); remote {s} kept", .{ name, mk.key });
+    } else {
+        b.delete(mk.key) catch |e| m.say("storage: {s} restored; remote {s} not deleted ({s})", .{ name, mk.key, @errorName(e) });
+    }
     m.stor.markDirty(name);
     m.say("storage: restored the offloaded workspace of {s} ({d} bytes)", .{ name, mk.bytes });
     return null;
 }
 
-/// destroy: the remote copy of an offloaded workspace goes too (best effort).
-pub fn forget(m: *Modules, a: std.mem.Allocator, name: []const u8) void {
-    const mk = readMarker(m, a, name) orelse return;
+fn isPart(p: []const u8) bool {
+    for (parts) |x| if (std.mem.eql(u8, x, p)) return true;
+    return false;
+}
+
+/// destroy, before the local state goes: the remote key of an offloaded
+/// workspace (copied into `a`), or null.
+pub fn remoteKey(m: *Modules, a: std.mem.Allocator, name: []const u8) ?[]const u8 {
+    const mk = readMarker(m, a, name) orelse return null;
+    return mk.key;
+}
+
+/// destroy, after the local destroy committed: the remote copy goes too
+/// (best effort, logged).
+pub fn dropRemote(m: *Modules, a: std.mem.Allocator, name: []const u8, key: []const u8) void {
     const b = switch (backend(m, a)) {
         .ok => |x| x,
-        .err => return,
+        .err => |e| return m.say("storage: destroy {s}: remote {s} not deleted ({s})", .{ name, key, e }),
     };
-    b.delete(mk.key) catch |e| m.say("storage: destroy {s}: remote {s} not deleted ({s})", .{ name, mk.key, @errorName(e) });
+    b.delete(key) catch |e| return m.say("storage: destroy {s}: remote {s} not deleted ({s})", .{ name, key, @errorName(e) });
+    m.say("storage: destroy {s}: remote {s} deleted", .{ name, key });
 }

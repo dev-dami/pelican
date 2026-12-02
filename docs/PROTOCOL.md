@@ -1005,6 +1005,21 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
   `{instance, from, checkpoint?}`.
 - `list` rows carry `checkpoints` and `checkpoint_bytes` when an instance has
   any; `status` details have a `checkpoints: N (bytes)` line.
+- `checkpoint` `op: "export"` / `"import"` (card p6-store, `[storage]`):
+  the object is keyed by the instance's store identity (`instance_id`,
+  never reused), not its name. Export answers `{name, checkpoint, backend,
+  key, sha256, bytes, files, checkpoint_bytes, state: "exported"}`. Import
+  is refused with `permission_denied` when the export's recorded owner is
+  not the caller (admins excepted), `invalid_state` when the object's size
+  or sha256 differ from its integrity record, `limit_reached` when it does
+  not fit the storage budgets (checked before downloading), `bad_params`
+  for an archive with device nodes / fifos or bad paths.
+- p6-store: `list` / `status` rows carry `offload` (`"offloaded"` or
+  `"transferring"`), `offload_bytes` and `offload_backend` when the
+  instance's trees are on (or going to) the storage backend; the CLI's
+  STATE column then shows that word. Ops on a `transferring` instance
+  answer `busy`; exec, processes and uploads into an offloaded one answer
+  `invalid_state` (resume first).
 
 ### port.forward, port.close, port.list (feature `ports`, card dx-net)
 
@@ -1130,7 +1145,7 @@ max_connections = 64                      # API connections open at once
 | --- | --- |
 | `listen` | `""` (off), `127.0.0.1:PORT`, `[::1]:PORT` (any loopback address) or `unix:/absolute/path`. A unix socket is created mode `0600` |
 | Non-loopback TCP | Refused when the config loads (`pelican config` / daemon start), with a message to put a TLS-terminating reverse proxy in front (nginx, Caddy, envoy). The daemon has no TLS server, so a bearer token must never cross a network in clear text |
-| `tokens_file` | One line per token: `<sha256 hex of the token> <uid> [admin]`; `#` comments and blank lines are skipped. The file must be a regular file (no symlink) owned by the daemon user with mode `0600`; otherwise the API stays off and the daemon logs why. A malformed line refuses the whole file. Re-read on `SIGHUP` and `pelican config reload`: a failed re-read keeps the previous table, and connections whose token disappeared are dropped |
+| `tokens_file` | One line per token: `<sha256 hex of the token> <uid> [admin]`; `#` comments and blank lines are skipped. The file must be a regular file (no symlink) owned by the daemon user with mode `0600`; otherwise the API stays off and the daemon logs why. A malformed line refuses the whole file. Re-read on `SIGHUP` and `pelican config reload`: the path is taken from the live config on each reload. Fail-closed: a failed re-read (unreadable, unsafe, malformed) drops every API token and connection (logged) until a later reload succeeds, so a revocation is never undone by a broken file. Connections whose token disappeared, or whose uid, gid or `admin` flag changed, are closed after the request in flight is answered (an admin who revokes their own token still gets the reload reply). One token may hold at most a quarter of `max_connections` (min 1) connections open; more get `429` `limit_reached` |
 | Making a token | `tok=$(head -c32 /dev/urandom \| base64 \| tr '+/' '-_' \| tr -d '=\n')`, then `printf '%s 1000\n' "$(printf %s "$tok" \| sha256sum \| cut -d' ' -f1)" >> /etc/pelican/api-tokens`. The daemon keeps only hashes; the caller keeps the token |
 | `uid` | The identity the token acts as. Instances it spawns are owned by that uid; it may touch only those (and see only events for those). Tokens for the same uid are equivalent |
 | `admin` | Admin authority (the same as root or the daemon user on the socket: every instance, `config.reload`, `shutdown`, `status` of the whole host), whatever the uid. Use it sparingly |

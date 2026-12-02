@@ -7,7 +7,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const snap = @import("snapshot.zig");
 
-pub const Error = error{ OutOfMemory, NotFound, IoFailed, NoSpaceLeft, AccessDenied, BadKey };
+pub const Error = error{ OutOfMemory, NotFound, IoFailed, NoSpaceLeft, AccessDenied, BadKey, TooLarge };
 
 pub const Stat = struct { size: u64 };
 pub const Item = struct { key: []const u8, size: u64 };
@@ -96,7 +96,8 @@ pub const Local = struct {
         _ = linux.fsync(p.fd);
     }
 
-    pub fn get(l: *Local, key: []const u8, fd: i32) Error!u64 {
+    /// At most `max` bytes (more: TooLarge).
+    pub fn get(l: *Local, key: []const u8, fd: i32, max: u64) Error!u64 {
         var lb: [256]u8 = undefined;
         const p = try l.parent(key, false, &lb);
         defer if (p.fd != l.root) snap.closeFd(p.fd);
@@ -111,6 +112,7 @@ pub const Local = struct {
             if (linux.errno(n) == .INTR) continue;
             if (!ok(n)) return error.IoFailed;
             if (n == 0) break;
+            if (total +| n > max) return error.TooLarge;
             var w: usize = 0;
             while (w < n) {
                 const k = linux.write(fd, buf[w..].ptr, n - w);
@@ -216,7 +218,8 @@ test "local backend: put/get/stat/list/delete" {
     try t.expect((try l.stat("instances/b/workspace.tar.zst")) == null);
     const dst: i32 = @intCast(linux.memfd_create("dst", 0));
     defer snap.closeFd(dst);
-    try t.expectEqual(@as(u64, 8), try l.get("instances/a/checkpoints/c1.tar.zst", dst));
+    try t.expectEqual(@as(u64, 8), try l.get("instances/a/checkpoints/c1.tar.zst", dst, 1 << 20));
+    try t.expectError(error.TooLarge, l.get("instances/a/checkpoints/c1.tar.zst", dst, 7));
     var ar = std.heap.ArenaAllocator.init(t.allocator);
     defer ar.deinit();
     const pg = try l.list(ar.allocator(), "instances/a/", null);
@@ -225,5 +228,5 @@ test "local backend: put/get/stat/list/delete" {
     try l.delete("instances/a/workspace.tar.zst");
     try l.delete("instances/a/workspace.tar.zst");
     try t.expect((try l.stat("instances/a/workspace.tar.zst")) == null);
-    try t.expectError(error.NotFound, l.get("instances/zz/workspace.tar.zst", dst));
+    try t.expectError(error.NotFound, l.get("instances/zz/workspace.tar.zst", dst, 1 << 20));
 }

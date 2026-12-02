@@ -124,6 +124,12 @@ pub const InstanceRow = struct {
     /// dx-secrets: its unique id (instance: grants) and recorded project.
     iid: []const u8 = "",
     project: []const u8 = "",
+    /// p6-store: "offloaded" (its trees are on the storage backend) or
+    /// "transferring" (an offload is running); "" = local. With the
+    /// archive's size and the backend.
+    offload: []const u8 = "",
+    offload_bytes: u64 = 0,
+    offload_backend: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -657,6 +663,10 @@ pub const Backend = struct {
         /// Output of `proc` from byte offset `since` (at most `max`).
         proc_read: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize, serial: u64) Outcome(ProcChunk) = null,
         /// An attach began (up) or ended (down): bookkeeping only.
+        /// p6-api: the live `[api] tokens_file`, copied into `arena` (the
+        /// config arena is freed on reload, so the server never keeps a
+        /// borrowed path). null = no API config to ask.
+        api_tokens_file: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const u8 = null,
         proc_attached: ?*const fn (ptr: *anyopaque, instance: []const u8, proc: []const u8, serial: u64, up: bool) void = null,
         /// dx-env (feature `sessions`).
         session_open: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, spec: SessionOpen) Outcome(void) = null,

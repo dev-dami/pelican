@@ -7,20 +7,31 @@
 //! (zstd's stored mode: std has a decoder only, so the frame is valid zstd
 //! that `zstd -d` and `tar --zstd` read, just not compressed). Entries are
 //! opened the way snapshot.zig opens them (O_PATH first, every decision on
-//! that fd's own metadata); regular files, dirs, symlinks, overlay
-//! whiteouts (char 0:0) and fifos are kept, anything else is skipped.
+//! that fd's own metadata); regular files, dirs, symlinks and overlay
+//! whiteouts (char 0:0) are kept, anything else (fifos, devices, sockets)
+//! is skipped.
 //!
 //! Reading: any zstd frames (std.compress.zstd, so archives compressed by
 //! real zstd import too) holding a tar. Every path is checked (relative,
 //! no `..`, no empty or `.` component, at most 4 KiB) and every parent is
 //! opened with O_NOFOLLOW from the target dir, so an entry can never land
 //! outside it or through a symlink the archive made. Entries and bytes are
-//! capped by the caller. Hard links become links within the target only.
+//! capped by the caller; PAX / GNU long-name headers count against the
+//! byte cap and at most `max_meta` of them per entry (freed per entry).
+//! Hard links become links within the target only.
+//!
+//! What an archive cannot carry onto the host (review r205): owners come
+//! from `UnpackOptions.owner` (the target instance's ids) unless the
+//! caller verified the archive is its own; setuid/setgid bits are always
+//! cleared; only `user.*` xattrs are set (`trusted.overlay.*` too for a
+//! verified own overlay upper dir), never `security.*`; device nodes,
+//! block devices and fifos are refused (an overlay whiteout, char 0:0, is
+//! not a device and is kept).
 const std = @import("std");
 const linux = std.os.linux;
 const snap = @import("snapshot.zig");
 
-pub const Error = error{ OutOfMemory, TooManyEntries, TooDeep, OverBudget, NoSpaceLeft, AccessDenied, NotFound, IoFailed, Corrupt, BadPath };
+pub const Error = error{ OutOfMemory, TooManyEntries, TooDeep, OverBudget, NoSpaceLeft, AccessDenied, NotFound, IoFailed, Corrupt, BadPath, Refused };
 
 fn ok(r: usize) bool {
     return linux.errno(r) == .SUCCESS;
@@ -346,7 +357,6 @@ const Packer = struct {
                 }
                 try p.header(rel, '3', stx, 0, "", "");
             },
-            linux.S.IFIFO => try p.header(rel, '6', stx, 0, "", ""),
             else => p.st.skipped += 1,
         }
     }
@@ -414,8 +424,17 @@ pub const FdReader = struct {
 };
 
 pub const UnpackOptions = struct {
-    /// Set owners from the archive (root); false: the caller owns everything.
+    /// Set owners (root); false: the caller owns everything.
     chown: bool = false,
+    /// With `chown`: every entry gets these ids (the target instance's),
+    /// whatever the archive records. null = the archive's own ids, only for
+    /// an archive this host wrote and verified (an offload, sha256-checked).
+    owner: ?snap.Ids = null,
+    /// Also set `trusted.overlay.*` xattrs (a verified own overlay upper
+    /// dir); otherwise only `user.*`.
+    overlay_xattrs: bool = false,
+    /// PAX / GNU long-name bytes one entry may carry.
+    max_meta: u64 = 64 * 1024,
     max_entries: u64 = 1 << 20,
     /// Data bytes the extraction may write.
     max_bytes: u64 = std.math.maxInt(u64),
@@ -427,6 +446,8 @@ pub const UnpackStats = struct {
     entries: u64 = 0,
     files: u64 = 0,
     data: u64 = 0,
+    /// PAX / long-name header bytes read (counted against max_bytes).
+    meta: u64 = 0,
     skipped: u64 = 0,
 };
 
@@ -448,11 +469,15 @@ const DirFix = struct { path: []const u8, mode: u32, mtime: i64 };
 
 const Unpacker = struct {
     gpa: std.mem.Allocator,
+    /// Per entry (reset after each one): paths, PAX values.
     arena: std.mem.Allocator,
+    /// Whole extraction: the dir fixups (bounded by `dir_bytes`).
+    keep: std.mem.Allocator,
     dst: i32,
     o: UnpackOptions,
     st: *UnpackStats,
     dirs: std.ArrayList(DirFix) = .empty,
+    dir_bytes: u64 = 0,
 
     /// Open (creating as needed, 0700) the parent dirs of `path`; returns
     /// the parent fd (the caller closes it unless it is `dst`) and the leaf.
@@ -477,15 +502,21 @@ const Unpacker = struct {
         return false;
     }
 
+    /// The ids an entry gets: the forced owner, else the archive's.
+    fn ids(u: *const Unpacker, uid: u32, gid: u32) snap.Ids {
+        return u.o.owner orelse .{ .uid = uid, .gid = gid };
+    }
+
     fn owner(u: *Unpacker, dir: i32, leaf: [*:0]const u8, uid: u32, gid: u32) Error!void {
         if (!u.o.chown) return;
-        const r = linux.fchownat(dir, leaf, uid, gid, linux.AT.SYMLINK_NOFOLLOW);
+        const x = u.ids(uid, gid);
+        const r = linux.fchownat(dir, leaf, x.uid, x.gid, linux.AT.SYMLINK_NOFOLLOW);
         if (!ok(r)) return errOf(r);
     }
 
-    fn setXattrs(fd: i32, xattrs: []const [2][]const u8) void {
+    fn setXattrs(u: *const Unpacker, fd: i32, xattrs: []const [2][]const u8) void {
         for (xattrs) |kv| {
-            if (!snap.xattrAllowed(kv[0]) or kv[0].len >= 255) continue;
+            if (!xattrOk(kv[0], u.o.overlay_xattrs) or kv[0].len >= 255) continue;
             var nb: [256]u8 = undefined;
             @memcpy(nb[0..kv[0].len], kv[0]);
             nb[kv[0].len] = 0;
@@ -493,6 +524,13 @@ const Unpacker = struct {
         }
     }
 };
+
+/// `user.*` always; `trusted.overlay.*` only when asked (a verified own
+/// archive); never `security.*`, other `trusted.*` or `system.*`.
+pub fn xattrOk(name: []const u8, overlay: bool) bool {
+    if (std.mem.startsWith(u8, name, "user.")) return true;
+    return overlay and std.mem.startsWith(u8, name, "trusted.overlay.");
+}
 
 const Hdr = struct {
     path: []const u8,
@@ -529,7 +567,12 @@ fn zero(b: []const u8) bool {
 pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error!UnpackStats {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    const a = ar.allocator();
+    const keep = ar.allocator();
+    // Per-entry memory: PAX values, paths; reset after each entry.
+    var ear = std.heap.ArenaAllocator.init(gpa);
+    defer ear.deinit();
+    const a = ear.allocator();
+    var meta_entry: u64 = 0;
     const ibuf = try gpa.alloc(u8, 64 * 1024);
     defer gpa.free(ibuf);
     const wbuf = try gpa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
@@ -544,7 +587,7 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
     var dz = std.compress.zstd.Decompress.init(&fr.reader, wbuf, .{});
     const r = &dz.reader;
     var st: UnpackStats = .{};
-    var u: Unpacker = .{ .gpa = gpa, .arena = a, .dst = dst, .o = o, .st = &st };
+    var u: Unpacker = .{ .gpa = gpa, .arena = a, .keep = keep, .dst = dst, .o = o, .st = &st };
     const data = try gpa.alloc(u8, 128 * 1024);
     defer gpa.free(data);
 
@@ -575,7 +618,12 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
         const typeflag = hb[156];
         const size = pax_size orelse (parseOctal(hb[124..136]) orelse return error.Corrupt);
         if (typeflag == 'x' or typeflag == 'g' or typeflag == 'L' or typeflag == 'K') {
-            if (size > 1 << 20) return error.Corrupt;
+            // Bounded per entry and counted against the byte budget.
+            meta_entry +|= size;
+            if (meta_entry > o.max_meta) return error.Corrupt;
+            st.meta +|= size;
+            if (st.data +| st.meta > o.max_bytes) return error.OverBudget;
+            pax_size = null;
             const body = try a.alloc(u8, @intCast(size));
             r.readSliceAll(body) catch return error.Corrupt;
             r.discardAll(pad(size)) catch return error.Corrupt;
@@ -618,7 +666,8 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
             .path = raw_path,
             .link = pax_link orelse std.mem.sliceTo(hb[157..257], 0),
             .typeflag = typeflag,
-            .mode = @intCast((parseOctal(hb[100..108]) orelse 0o600) & 0o7777),
+            // setuid/setgid never come back from an archive.
+            .mode = @intCast((parseOctal(hb[100..108]) orelse 0o600) & 0o1777),
             .uid = pax_uid orelse @intCast(@min(parseOctal(hb[108..116]) orelse 0, std.math.maxInt(u32))),
             .gid = pax_gid orelse @intCast(@min(parseOctal(hb[116..124]) orelse 0, std.math.maxInt(u32))),
             .size = size,
@@ -631,6 +680,11 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
         pax_uid = null;
         pax_gid = null;
         pax_x = .empty;
+        // The entry's PAX values and paths go with it.
+        defer {
+            _ = ear.reset(.retain_capacity);
+            meta_entry = 0;
+        }
         const has_data = switch (h.typeflag) {
             '0', 0, '7' => true,
             '1', '2', '3', '4', '5', '6' => false,
@@ -644,7 +698,7 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
         defer if (pr.fd != dst) snap.closeFd(pr.fd);
         switch (h.typeflag) {
             '0', 0, '7' => {
-                if (st.data +| h.size > o.max_bytes) return error.OverBudget;
+                if (st.data +| st.meta +| h.size > o.max_bytes) return error.OverBudget;
                 // An existing entry of that name is replaced (archives may repeat names).
                 _ = linux.unlinkat(pr.fd, pr.leaf.ptr, 0);
                 const fr2 = linux.openat(pr.fd, pr.leaf.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o600);
@@ -661,9 +715,10 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
                 r.discardAll(pad(h.size)) catch return error.Corrupt;
                 st.files += 1;
                 st.data +|= h.size;
-                Unpacker.setXattrs(fd, xattrs);
+                u.setXattrs(fd, xattrs);
                 if (o.chown) {
-                    const c = linux.fchown(fd, h.uid, h.gid);
+                    const x = u.ids(h.uid, h.gid);
+                    const c = linux.fchown(fd, x.uid, x.gid);
                     if (!ok(c)) return errOf(c);
                 }
                 const c2 = linux.fchmod(fd, h.mode);
@@ -675,9 +730,12 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
             '5' => {
                 const d = try snap.makeDir(pr.fd, pr.leaf.ptr, 0o700);
                 defer snap.closeFd(d);
-                Unpacker.setXattrs(d, xattrs);
+                u.setXattrs(d, xattrs);
                 try u.owner(pr.fd, pr.leaf.ptr, h.uid, h.gid);
-                try u.dirs.append(a, .{ .path = try a.dupe(u8, path), .mode = h.mode, .mtime = h.mtime });
+                // The fixup list lives to the end: bounded (64 MiB of paths).
+                u.dir_bytes +|= path.len + @sizeOf(DirFix);
+                if (u.dir_bytes > 64 << 20) return error.TooManyEntries;
+                try u.dirs.append(keep, .{ .path = try keep.dupe(u8, path), .mode = h.mode, .mtime = h.mtime });
             },
             '2' => {
                 if (h.link.len == 0 or h.link.len > 4095) return error.Corrupt;
@@ -698,16 +756,14 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
                 const lr = linux.linkat(tp.fd, tp.leaf.ptr, pr.fd, pr.leaf.ptr, 0);
                 if (!ok(lr)) return errOf(lr);
             },
-            '3', '6' => {
+            '4', '6' => return error.Refused,
+            '3' => {
+                // Only an overlay whiteout (char 0:0); a device node is refused.
                 const devmaj = parseOctal(hb[329..337]) orelse 0;
                 const devmin = parseOctal(hb[337..345]) orelse 0;
-                if (h.typeflag == '3' and (devmaj != 0 or devmin != 0)) {
-                    st.skipped += 1;
-                    continue;
-                }
-                const kind: u32 = if (h.typeflag == '3') linux.S.IFCHR else linux.S.IFIFO;
+                if (devmaj != 0 or devmin != 0) return error.Refused;
                 _ = linux.unlinkat(pr.fd, pr.leaf.ptr, 0);
-                const mr = linux.mknodat(pr.fd, pr.leaf.ptr, kind | 0o600, 0);
+                const mr = linux.mknodat(pr.fd, pr.leaf.ptr, linux.S.IFCHR | 0o600, 0);
                 if (!ok(mr)) {
                     // Rootless cannot make a whiteout (and has no overlay).
                     if (linux.errno(mr) == .PERM) {
@@ -736,6 +792,7 @@ pub fn unpack(gpa: std.mem.Allocator, in: i32, dst: i32, o: UnpackOptions) Error
     var i = u.dirs.items.len;
     while (i > 0) {
         i -= 1;
+        _ = ear.reset(.retain_capacity);
         const dfx = u.dirs.items[i];
         const pr = try u.parent(dfx.path);
         defer if (pr.fd != dst) snap.closeFd(pr.fd);
@@ -869,4 +926,140 @@ test "archive: output is a zstd frame the reader takes back (empty tree)" {
     _ = linux.lseek(af, 0, 0);
     const us = try unpack(t.allocator, af, src, .{});
     try t.expectEqual(@as(u64, 0), us.entries);
+}
+
+// Hand-made (hostile) archives for the r205 regression tests.
+const TestTar = struct {
+    z: ZstWriter,
+    buf: []u8,
+
+    fn init(fd: i32) !TestTar {
+        const buf = try t.allocator.alloc(u8, block_max);
+        return .{ .z = try ZstWriter.init(fd, buf), .buf = buf };
+    }
+
+    fn entry(tt: *TestTar, name: []const u8, typeflag: u8, mode: u32, uid: u32, data: []const u8, dev: [2]u32) !void {
+        var h = [_]u8{0} ** 512;
+        @memcpy(h[0..name.len], name);
+        _ = Packer.octal(h[100..108], mode);
+        _ = Packer.octal(h[108..116], uid);
+        _ = Packer.octal(h[116..124], uid);
+        _ = Packer.octal(h[124..136], data.len);
+        _ = Packer.octal(h[136..148], 0);
+        h[156] = typeflag;
+        @memcpy(h[257..263], "ustar\x00");
+        @memcpy(h[263..265], "00");
+        _ = Packer.octal(h[329..337], dev[0]);
+        _ = Packer.octal(h[337..345], dev[1]);
+        checksum(&h);
+        try tt.z.write(&h);
+        try tt.z.write(data);
+        try tt.z.zeros(pad(data.len));
+    }
+
+    fn pax(tt: *TestTar, recs: []const [2][]const u8) !void {
+        var l: std.ArrayList(u8) = .empty;
+        defer l.deinit(t.allocator);
+        for (recs) |kv| try Packer.paxRecord(&l, t.allocator, kv[0], kv[1]);
+        try tt.entry("PaxHeader", 'x', 0o644, 0, l.items, .{ 0, 0 });
+    }
+
+    fn finish(tt: *TestTar) !void {
+        try tt.z.zeros(1024);
+        try tt.z.finish();
+        t.allocator.free(tt.buf);
+        _ = linux.lseek(tt.z.fd, 0, 0);
+    }
+};
+
+test "archive r205: setuid/setgid cleared, owners forced, only user.* xattrs" {
+    var b1: [128]u8 = undefined;
+    const dst_p = try tmpDir(&b1, "own");
+    defer rmrf(dst_p);
+    const dst = try openD(dst_p);
+    defer snap.closeFd(dst);
+    const af: i32 = @intCast(linux.memfd_create("arch", 0));
+    defer snap.closeFd(af);
+    var tt = try TestTar.init(af);
+    try tt.pax(&.{ .{ "SCHILY.xattr.security.capability", "cap" }, .{ "SCHILY.xattr.user.k", "v" }, .{ "SCHILY.xattr.trusted.overlay.opaque", "y" } });
+    try tt.entry("suid", '0', 0o6755, 0, "#!/bin/sh\n", .{ 0, 0 });
+    try tt.entry("d/", '5', 0o3777, 0, "", .{ 0, 0 });
+    try tt.finish();
+    const root = linux.geteuid() == 0;
+    _ = try unpack(t.allocator, af, dst, .{ .chown = root, .owner = .{ .uid = 54321, .gid = 54322 } });
+    var stx: linux.Statx = undefined;
+    try t.expect(ok(linux.statx(dst, "suid", linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true, .UID = true, .GID = true }, &stx)));
+    try t.expectEqual(@as(u32, 0o755), stx.mode & 0o7777);
+    if (root) {
+        try t.expectEqual(@as(u32, 54321), stx.uid);
+        try t.expectEqual(@as(u32, 54322), stx.gid);
+    }
+    try t.expect(ok(linux.statx(dst, "d", linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true, .UID = true }, &stx)));
+    try t.expectEqual(@as(u32, 0o1777), stx.mode & 0o7777);
+    if (root) try t.expectEqual(@as(u32, 54321), stx.uid);
+    const f: i32 = @intCast(linux.openat(dst, "suid", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0));
+    defer snap.closeFd(f);
+    var vb: [16]u8 = undefined;
+    const ru = linux.fgetxattr(f, "user.k", &vb, vb.len);
+    // /tmp may or may not take user.* xattrs; the others must be absent.
+    if (ok(ru)) try t.expectEqualStrings("v", vb[0..ru]);
+    try t.expect(!ok(linux.fgetxattr(f, "security.capability", &vb, vb.len)));
+    try t.expect(!ok(linux.fgetxattr(f, "trusted.overlay.opaque", &vb, vb.len)));
+    try t.expect(!xattrOk("security.capability", true));
+    try t.expect(!xattrOk("trusted.foo", true));
+    try t.expect(xattrOk("trusted.overlay.opaque", true));
+    try t.expect(!xattrOk("trusted.overlay.opaque", false));
+}
+
+test "archive r205: device nodes, block devices and fifos are refused" {
+    var b1: [128]u8 = undefined;
+    const dst_p = try tmpDir(&b1, "dev");
+    defer rmrf(dst_p);
+    const dst = try openD(dst_p);
+    defer snap.closeFd(dst);
+    const Case = struct { tf: u8, dev: [2]u32 };
+    const cases = [_]Case{ .{ .tf = '3', .dev = .{ 1, 3 } }, .{ .tf = '4', .dev = .{ 8, 0 } }, .{ .tf = '6', .dev = .{ 0, 0 } } };
+    for (cases) |c| {
+        const af: i32 = @intCast(linux.memfd_create("arch", 0));
+        defer snap.closeFd(af);
+        var tt = try TestTar.init(af);
+        try tt.entry("x", c.tf, 0o666, 0, "", c.dev);
+        try tt.finish();
+        try t.expectError(error.Refused, unpack(t.allocator, af, dst, .{}));
+        try t.expect(!ok(linux.faccessat(dst, "x", linux.F_OK, linux.AT.SYMLINK_NOFOLLOW)));
+    }
+    // A whiteout (char 0:0) is not a device: accepted (skipped rootless).
+    const af: i32 = @intCast(linux.memfd_create("arch", 0));
+    defer snap.closeFd(af);
+    var tt = try TestTar.init(af);
+    try tt.entry("wh", '3', 0o000, 0, "", .{ 0, 0 });
+    try tt.finish();
+    _ = try unpack(t.allocator, af, dst, .{});
+}
+
+fn paxCase(dst: i32, n: usize, len: usize, o: UnpackOptions) !UnpackStats {
+    const big = try t.allocator.alloc(u8, len);
+    defer t.allocator.free(big);
+    @memset(big, 'a');
+    const af: i32 = @intCast(linux.memfd_create("arch", 0));
+    defer snap.closeFd(af);
+    var tt = try TestTar.init(af);
+    for (0..n) |_| try tt.pax(&.{.{ "comment", big }});
+    try tt.entry("f", '0', 0o644, 0, "x", .{ 0, 0 });
+    try tt.finish();
+    return unpack(t.allocator, af, dst, o);
+}
+
+test "archive r205: PAX headers are capped per entry and count against the byte budget" {
+    var b1: [128]u8 = undefined;
+    const dst_p = try tmpDir(&b1, "pax");
+    defer rmrf(dst_p);
+    const dst = try openD(dst_p);
+    defer snap.closeFd(dst);
+    try t.expectError(error.Corrupt, paxCase(dst, 1, 70 * 1024, .{}));
+    // Several PAX headers on one entry add up to the same cap.
+    try t.expectError(error.Corrupt, paxCase(dst, 3, 30 * 1024, .{}));
+    try t.expectError(error.OverBudget, paxCase(dst, 1, 10 * 1024, .{ .max_bytes = 4096 }));
+    const us = try paxCase(dst, 1, 10 * 1024, .{});
+    try t.expect(us.meta > 10 * 1024 and us.files == 1);
 }

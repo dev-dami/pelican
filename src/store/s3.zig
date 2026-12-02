@@ -25,7 +25,7 @@ const proxy = @import("../egress/proxy.zig");
 const gateway = @import("../egress/gateway.zig");
 const IpAddress = std.Io.net.IpAddress;
 
-pub const Error = error{ OutOfMemory, NotFound, Unreachable, Timeout, Refused, BadResponse, IoFailed, NoSpaceLeft, Tls, BadConfig };
+pub const Error = error{ OutOfMemory, NotFound, Unreachable, Timeout, Refused, BadResponse, IoFailed, NoSpaceLeft, Tls, BadConfig, TooLarge };
 
 pub const Creds = struct {
     access_key: []const u8,
@@ -445,8 +445,9 @@ pub const S3 = struct {
     const Sink = union(enum) {
         /// Collected (XML answers), capped at 1 MiB.
         mem,
-        /// Streamed into a file (GET).
-        file: i32,
+        /// Streamed into a file (GET), at most `max` bytes (more: TooLarge,
+        /// refused from Content-Length before any body byte is read).
+        file: struct { fd: i32, max: u64 },
     };
 
     const Resp = struct {
@@ -509,8 +510,11 @@ pub const S3 = struct {
         const c = try s.gpa.create(Conn);
         defer s.gpa.destroy(c);
         c.* = .{};
+        // Closed on every path, a failed TLS handshake included (r205).
+        defer if (c.fd >= 0) {
+            _ = linux.close(c.fd);
+        };
         try s.connect(c);
-        defer _ = linux.close(c.fd);
         const w = c.w;
         const head = std.fmt.allocPrint(a, "{s} {s}{s}{s} HTTP/1.1\r\nHost: {s}\r\nx-amz-date: {s}\r\nx-amz-content-sha256: {s}\r\nAuthorization: {s}\r\nContent-Length: {d}\r\nUser-Agent: pelican\r\nConnection: close\r\n\r\n", .{
             method, uri, if (query.len > 0) "?" else "", query, hosth, date, ph, sg.authorization, blen,
@@ -570,11 +574,17 @@ pub const S3 = struct {
         if (head_only or resp.status == 204 or resp.status == 304) return resp;
         // An error answer always goes to memory (its XML says why).
         const to_file: ?i32 = if (resp.status / 100 == 2) switch (sink) {
-            .file => |f| f,
+            .file => |f| f.fd,
             .mem => null,
         } else null;
         var mem: std.ArrayList(u8) = .empty;
-        const cap: u64 = 1 << 20;
+        // A file body is capped at what the caller admitted; an answer in
+        // memory at 1 MiB.
+        const cap: u64 = if (to_file != null) sink.file.max else 1 << 20;
+        if (to_file != null) if (resp.length) |l| if (l > cap) {
+            s.setError("object is {d} bytes, more than the {d} admitted", .{ l, cap });
+            return error.TooLarge;
+        };
         var buf: [64 * 1024]u8 = undefined;
         if (chunked) {
             while (true) {
@@ -623,8 +633,11 @@ pub const S3 = struct {
     }
 
     fn sinkBytes(s: *S3, a: std.mem.Allocator, b: []const u8, to_file: ?i32, mem: *std.ArrayList(u8), cap: u64, resp: *Resp) Error!void {
-        _ = s;
         if (to_file) |fd| {
+            if (resp.written +| b.len > cap) {
+                s.setError("object grew past the {d} bytes admitted", .{cap});
+                return error.TooLarge;
+            }
             var off: usize = 0;
             while (off < b.len) {
                 const rc = linux.write(fd, b[off..].ptr, b.len - off);
@@ -696,11 +709,11 @@ pub const S3 = struct {
         }
     }
 
-    /// The object's bytes into `fd`; returns how many.
-    pub fn get(s: *S3, key: []const u8, fd: i32) Error!u64 {
+    /// The object's bytes into `fd` (at most `max`: TooLarge); returns how many.
+    pub fn get(s: *S3, key: []const u8, fd: i32, max: u64) Error!u64 {
         var ar = std.heap.ArenaAllocator.init(s.gpa);
         defer ar.deinit();
-        const resp = try s.request(ar.allocator(), "GET", key, &.{}, .none, .{ .file = fd }, false);
+        const resp = try s.request(ar.allocator(), "GET", key, &.{}, .none, .{ .file = .{ .fd = fd, .max = max } }, false);
         if (resp.status / 100 != 2) return s.statusError(resp);
         if (resp.length) |l| if (l != resp.written) return error.BadResponse;
         return resp.written;
@@ -892,4 +905,100 @@ test "s3: endpoint, credentials, dates, xml" {
     try t.expectEqualStrings("20130524T000000Z", amzDate(&db, 1369353600));
     try t.expectEqualStrings("abc", xmlTag("<a><UploadId>abc</UploadId></a>", "UploadId").?);
     try t.expect(validBucket("pelican-test") and !validBucket("Bad_Bucket"));
+}
+
+// ---- r205 regressions: a loopback listener answering one canned reply ------------------
+
+const Canned = struct {
+    fd: i32,
+    port: u16,
+    reply: []const u8,
+    th: ?std.Thread = null,
+
+    fn start(reply: []const u8) !Canned {
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.Socket;
+        const fd: i32 = @intCast(rc);
+        var addr: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+        if (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return error.Bind;
+        if (linux.errno(linux.listen(fd, 4)) != .SUCCESS) return error.Listen;
+        var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        _ = linux.getsockname(fd, @ptrCast(&addr), &len);
+        return .{ .fd = fd, .port = std.mem.bigToNative(u16, addr.port), .reply = reply };
+    }
+
+    fn serveOne(c: *Canned) void {
+        const r = linux.accept4(c.fd, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(r) != .SUCCESS) return;
+        const s: i32 = @intCast(r);
+        defer _ = linux.close(s);
+        var buf: [8192]u8 = undefined;
+        var n: usize = 0;
+        while (std.mem.indexOf(u8, buf[0..n], "\r\n\r\n") == null and n < buf.len) {
+            const k = linux.read(s, buf[n..].ptr, buf.len - n);
+            if (linux.errno(k) != .SUCCESS or k == 0) return;
+            n += k;
+        }
+        var off: usize = 0;
+        while (off < c.reply.len) {
+            const k = linux.write(s, c.reply[off..].ptr, c.reply.len - off);
+            if (linux.errno(k) != .SUCCESS) return;
+            off += k;
+        }
+    }
+
+    fn stop(c: *Canned) void {
+        if (c.th) |th| th.join();
+        _ = linux.close(c.fd);
+    }
+};
+
+fn openFds() usize {
+    const d = linux.open("/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(d) != .SUCCESS) return 0;
+    defer _ = linux.close(@intCast(d));
+    var buf: [8192]u8 align(8) = undefined;
+    var count: usize = 0;
+    while (true) {
+        const n = linux.getdents64(@intCast(d), &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS or n == 0) break;
+        var off: usize = 0;
+        while (off < n) {
+            const reclen = std.mem.readInt(u16, buf[off + 16 ..][0..2], .little);
+            count += 1;
+            off += reclen;
+        }
+    }
+    return count;
+}
+
+test "s3 r205: a failed TLS setup closes the socket" {
+    var c = try Canned.start("");
+    defer c.stop();
+    var eb: [64]u8 = undefined;
+    const ep = try std.fmt.bufPrint(&eb, "https://127.0.0.1:{d}", .{c.port});
+    // No io: TLS cannot start after the TCP connect succeeded.
+    var s = try S3.init(t.allocator, .{ .endpoint = ep, .bucket = "b", .region = "us-east-1", .path_style = true, .creds = .{ .access_key = "a", .secret_key = "s" }, .timeout_ms = 2000 });
+    const before = openFds();
+    for (0..5) |_| try t.expectError(error.Tls, s.stat("k"));
+    try t.expectEqual(before, openFds());
+}
+
+test "s3 r205: GET is refused past the admitted size (Content-Length and streamed)" {
+    const big = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" ++ ("x" ** 100);
+    const chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n" ++ ("y" ** 64) ++ "\r\n40\r\n" ++ ("y" ** 64) ++ "\r\n0\r\n\r\n";
+    for ([_][]const u8{ big, chunked }) |reply| {
+        var c = try Canned.start(reply);
+        c.th = try std.Thread.spawn(.{}, Canned.serveOne, .{&c});
+        defer c.stop();
+        var eb: [64]u8 = undefined;
+        const ep = try std.fmt.bufPrint(&eb, "http://127.0.0.1:{d}", .{c.port});
+        var s = try S3.init(t.allocator, .{ .endpoint = ep, .bucket = "b", .region = "us-east-1", .path_style = true, .creds = .{ .access_key = "a", .secret_key = "s" }, .timeout_ms = 2000 });
+        const out: i32 = @intCast(linux.memfd_create("get", 0));
+        defer _ = linux.close(out);
+        try t.expectError(error.TooLarge, s.get("k", out, 50));
+        var stx: linux.Statx = undefined;
+        _ = linux.statx(out, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &stx);
+        try t.expect(stx.size <= 50);
+    }
 }

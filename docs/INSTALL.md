@@ -1160,7 +1160,7 @@ curl -s -H "Authorization: Bearer $tok" http://127.0.0.1:7070/v1/list -d ''
   token by deleting its line; open connections using it are dropped).
 - `GET /v1/health` needs no token and returns the version only. Bounds: 8 KiB
   head, ~1 MiB body (`413` beyond), 10 s to send a request, `max_connections`
-  (default 64) open at once.
+  (default 64) open at once, of which one token may hold a quarter (at least 1; more get `429`).
 - The unix socket form is created `0600` for the daemon user; the bearer token
   is still required.
 
@@ -1194,7 +1194,7 @@ file the daemon reads and exits 1.
 | `instance.memory_*`, `instance.cpu_weight`, `host.network_bandwidth`, `[security]` network/egress_allow/egress_max_connections/privileged/allow_host_exec | instances launched after the change; the reload is pending (exit 3) and names the running instances that keep the old value; once the value is changed back to what they run with, they no longer count. An instance's size and weight (`instance.memory_default`/`memory_max`, `cpu_weight`) are those it was spawned with, also after a resume; each launch records what it ran with in `instances/<id>/launch-policy`, which a restarted daemon reads for the instances it re-adopts |
 | `[agents]` max_tokens_per_day, base URLs, `[agents.gateway]` upstreams/extra_paths/allow_http_loopback, `[security]` network/privileged/egress_allow/egress_max_connections, `host.network_bandwidth` | agent turns started after the change; a running turn's gateway and proxy keep the old value, so the reload is pending (exit 3) and names those turns until they end |
 | `[actions]`, `[hibernation]` | at once |
-| `api.tokens_file` | re-read at once (a failed read keeps the old table; connections of removed tokens are dropped) |
+| `api.tokens_file` | re-read at once (a failed read fails closed: all API tokens and connections are dropped until a reload succeeds; connections of removed or changed tokens are closed once their current request is answered) |
 | `[limits]` | the next request (read per request); requests in flight keep what they started with |
 | `[governor]` park_after, reclaim_after, prefetch, no_park | at once, from the next tick: turning parking off or adding an instance to `no_park` wakes it |
 | `runtime.data_dir`, `runtime.max_instances`, `security.sandbox_user`, `security.uid_range`, `security.socket_group`, `[metrics]`, `api.listen`, `api.max_connections` | need a daemon restart (the reload says so: pending, exit 3) |
@@ -1750,29 +1750,54 @@ kind = "aws-keys"          # value: "<access key id>:<secret access key>" on one
 file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_env = "VAR")
 ```
 
-- Keys: `instances/<id>/checkpoints/<name>.tar.zst` and
-  `instances/<id>/workspace.tar.zst` (behind `prefix` on S3). An archive is
-  a POSIX tar (owners, modes, symlinks, overlay whiteouts, `user.*` and
-  `trusted.overlay.*` xattrs) in a zstd frame. Pelican writes it with stored
-  (uncompressed) zstd blocks: std Zig has no zstd compressor yet. `zstd -d` and
-  `tar --zstd` read it, and `import` also reads archives made by real zstd.
+- Keys (behind `prefix` on S3):
+  `instances/<iid>/checkpoints/<ck>.tar.zst` (an export),
+  `instances/<iid>/checkpoints/<ck>.json` (its integrity record) and
+  `instances/<iid>/workspace.tar.zst` (an offload). `<iid>` is the
+  instance's store identity (`instance_id` in `pelican status --json`): 16
+  hex chars drawn at spawn and never reused. Keys never use the instance
+  name, so a name freed by `destroy` and spawned again (maybe by another
+  user) cannot reach the old instance's objects. An instance spawned before
+  v0.6 has no identity and cannot export or offload; fork it.
+- An archive is a POSIX tar (owners, modes, symlinks, overlay whiteouts,
+  `user.*` and `trusted.overlay.*` xattrs) in a zstd frame. Pelican writes it
+  with stored (uncompressed) zstd blocks: std Zig has no zstd compressor
+  yet. `zstd -d` and `tar --zstd` read it, and `import` also reads archives
+  made by real zstd. Fifos, sockets and device nodes are not archived.
 - `pelican checkpoint export <name> <ck>` copies a checkpoint to the
-  backend. The local copy stays. `pelican checkpoint import <name> <ck>`
-  fetches it back as a new checkpoint. It is refused if a checkpoint of
-  that name exists, and it must fit `instance.storage_max` and
-  `host.storage`. Paths in the archive are checked: nothing lands outside
-  the checkpoint dir or goes through a symlink.
+  backend. The local copy stays. The integrity record (exporting owner's
+  uid, size, sha256) is written to `instances/<name>/exports/<ck>.json` and
+  beside the object. `pelican checkpoint import <name> <ck>` fetches it
+  back as a new checkpoint, and is refused when a checkpoint of that name
+  exists, when the record's owner is not the caller (admins excepted), when
+  the object's size (checked before downloading) or sha256 differ from the
+  record, or when it does not fit `instance.storage_max` / `host.storage`
+  (admitted before the download, which is capped at that size). Extraction
+  is hardened: nothing lands outside the checkpoint dir or goes through a
+  symlink; every entry belongs to the instance's own uid/gid, whatever the
+  archive says; setuid/setgid bits are cleared; only `user.*` xattrs are
+  set (never `security.*`); device nodes, block devices and fifos refuse
+  the import; PAX headers are capped at 64 KiB per entry and count against
+  the budget. The checkpoint's size is measured from the extracted files
+  (the archive's manifest is not trusted for accounting).
 - `offload_after`: an instance evicted (hibernated, nothing running) for
-  this long has its `workspace` and `upper` archived to the backend. Once
-  the object is stored, `instances/<id>/offloaded.json` is written and the
-  local trees are emptied. The agent home stays local, because it holds
-  credential files. `resume`, or a turn that auto-resumes, downloads the
-  archive first. That needs the archive's recorded size free under
-  `host.storage` and `storage_max`, or the resume is refused with
-  `limit_reached`. Then the trees come back, the marker goes and the
-  remote object is deleted. `checkpoint`, `restore` and `fork` of an
-  offloaded instance say to resume it first. `destroy` deletes the remote
-  workspace object.
+  this long has its `workspace` and `upper` archived to the backend, on a
+  worker thread: meanwhile `status`/`list` show it as `transferring`, and
+  resume, destroy, checkpoint ops, exec, turns and processes on it answer
+  `busy`. Once the object is stored, `instances/<name>/offloaded.json`
+  (with the archive's size, sha256 and trees) is written and the local
+  trees are emptied; `status`/`list` then show `offloaded`. The agent home
+  stays local, because it holds credential files. `resume`, or a turn that
+  auto-resumes, brings the archive back: its recorded size must be free
+  under `host.storage` and `storage_max` (else `limit_reached`); the
+  object's size is checked before downloading and its sha256 after; a
+  replaced or damaged object refuses the resume and changes nothing local
+  (the marker stays). Only after the trees are extracted and synced and the
+  marker's removal is durable is the remote object deleted. `exec`,
+  processes and uploads into an offloaded instance are refused with a
+  message to resume it; `checkpoint`, `restore` and `fork` too. `destroy`
+  deletes the remote workspace object after the local destroy committed
+  (best effort, logged).
 - S3: requests are signed with AWS SigV4, and the payload hash is the
   body's real SHA-256. https uses the system CA bundle. `http://` is
   accepted only to a loopback endpoint (a local MinIO, tests). Each
@@ -1781,9 +1806,9 @@ file = "/etc/pelican/s3-main.key"   # 0600, owned by the daemon user (or from_en
   checks every signature.
 - `backend`, the `s3.*` keys and the credentials are read when the daemon
   starts (a reload reports them as pending until a restart).
-  `offload_after` applies live. Export, import, offload and the download
-  on resume run on the daemon thread, so a large archive holds the daemon
-  for as long as the transfer takes.
+  `offload_after` applies live. Offload runs on a worker thread; export,
+  import and the download on resume still run on the daemon thread, so a
+  large archive holds the daemon for as long as that transfer takes.
 
 ## Session transcript GC (`[gc]`, `pelican gc`)
 
