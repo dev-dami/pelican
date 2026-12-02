@@ -300,6 +300,9 @@ pub const TurnSlots = struct {
     kind_bound: bool = false,
 };
 
+/// A turn a lifecycle schedule tick asks for.
+pub const SchedTurn = struct { name: []const u8, prompt: []const u8 };
+
 /// Turn admission: a queued turn's instance check (Backend.turn_check).
 pub const TurnCheck = struct {
     /// Why the turn cannot run (not an agent instance, hibernated, storage
@@ -721,6 +724,12 @@ pub const Backend = struct {
         deferred_fd: ?*const fn (ptr: *anyopaque) i32 = null,
         deferred_take: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const DeferredDone = null,
         resume_async: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, token: u64) Outcome(std.json.Value) = null,
+        /// p6-fix: a plain exec on `name` ended (its writes are measured on
+        /// the next storage tick, like a turn's). null = nothing to do.
+        exec_ended: ?*const fn (ptr: *anyopaque, name: []const u8) void = null,
+        /// p6-fix: scheduled agent turns (lifecycle `turn`) due now; the
+        /// server queues each as a detached turn. null = none.
+        take_sched_turns: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const SchedTurn = null,
     };
 
     pub fn turnOrder(b: Backend) ?sched_policy.TurnOrder {
@@ -730,6 +739,14 @@ pub const Backend = struct {
     pub fn turnMeta(b: Backend, a: std.mem.Allocator, name: []const u8) sched_policy.TurnMeta {
         const f = b.vt.turn_meta orelse return .{};
         return f(b.ptr, a, name);
+    }
+    pub fn takeSchedTurns(b: Backend, a: std.mem.Allocator) []const SchedTurn {
+        const f = b.vt.take_sched_turns orelse return &.{};
+        return f(b.ptr, a);
+    }
+    pub fn execEnded(b: Backend, name: []const u8) void {
+        const f = b.vt.exec_ended orelse return;
+        f(b.ptr, name);
     }
     pub fn schedQueue(b: Backend, q: []const sched_external.QueuedTurn) void {
         const f = b.vt.sched_queue orelse return;

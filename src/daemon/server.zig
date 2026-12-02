@@ -686,6 +686,7 @@ pub const Server = struct {
             defer ar.deinit();
             self.schedQueue(ar.allocator());
             self.backend.tick(ar.allocator());
+            for (self.backend.takeSchedTurns(ar.allocator())) |st| self.enqueueScheduled(ar.allocator(), st.name, st.prompt);
             self.drainBackend(ar.allocator());
             self.stopExecs(ar.allocator());
             self.expireUploads(ar.allocator(), loop_mod.nowMs());
@@ -3657,6 +3658,45 @@ pub const Server = struct {
         self.turnq_dirty = true;
     }
 
+    /// p6-fix: a lifecycle schedule tick's turn: queued like a `--detach`
+    /// turn with no client (events `<inst>.turn.*` go to its owner and to
+    /// `await`), owned by the instance's owner.
+    fn enqueueScheduled(self: *Server, a: std.mem.Allocator, name: []const u8, prompt: []const u8) void {
+        const ck = self.backend.turnCheck(a, name) orelse be.TurnCheck{};
+        if (ck.err) |f| return self.log("scheduled turn on {s}: skipped: {s}: {s}", .{ name, f.code, f.message });
+        const lq = self.limits().l;
+        if (prompt.len == 0 or prompt.len > lq.max_prompt_upload or self.turnq_bytes + self.uploads.prompt_bytes + prompt.len > lq.max_queued_prompts)
+            return self.log("scheduled turn on {s}: skipped: prompt does not fit the limits", .{name});
+        for (self.turnq.items.items) |e| if (std.mem.eql(u8, e.payload.name, name))
+            return self.log("scheduled turn on {s}: skipped: a turn is already queued", .{name});
+        const nm = self.gpa.dupe(u8, name) catch return;
+        const pr = self.gpa.dupe(u8, prompt) catch {
+            self.gpa.free(nm);
+            return;
+        };
+        const owner = self.backend.owner(name);
+        const q: QueuedTurn = .{
+            .conn_id = 0,
+            .req_id = 0,
+            .name = nm,
+            .prompt = pr,
+            .timeout_s = null,
+            .uid = owner orelse linux.geteuid(),
+            .gid = linux.getegid(),
+            .since_ms = loop_mod.nowMs(),
+            .created_ms = ck.created_ms,
+            .owner = owner,
+        };
+        const meta = self.backend.turnMeta(a, name);
+        _ = self.turnq.pushMeta(self.gpa, std.math.maxInt(u32), nm, q.since_ms, q, meta) catch {
+            self.gpa.free(nm);
+            self.gpa.free(pr);
+            return;
+        };
+        self.turnq_bytes += pr.len;
+        self.turnq_dirty = true;
+    }
+
     /// Why queued turn `q` may not run (any more): it waited past
     /// governor.queue_timeout, or its instance was destroyed, replaced by a
     /// same-name instance, re-owned, hibernated or storage-stopped. null =
@@ -4255,6 +4295,9 @@ pub const Server = struct {
 
     fn destroyExec(self: *Server, e: *Exec) void {
         if (e.turn != null) self.finishTurn(e, null, .{ .cancelled = true });
+        // p6-fix: an exec's writes count against its instance's storage cap:
+        // re-measure on the next storage tick, not at the idle interval.
+        if (e.inst.len > 0) self.backend.execEnded(e.inst);
         closeFd(e.kill_fd);
         self.gpa.free(e.turn_name);
         self.gpa.free(e.inst);

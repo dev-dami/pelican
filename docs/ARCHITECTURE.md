@@ -394,17 +394,21 @@ checks (`Gate.decide`). The turn queue takes the policy's `turnBefore` hook in
 | `external` | the last accepted proposal (`turn_order`, `admit_order`, `evict_order`) | proposal `weights` clamped to 1..10000 |
 
 `external` (src/governor/external.zig pure, src/daemon/sched.zig I/O): once
-per governor tick the daemon connects to `[scheduler.external] socket`, sends
-one JSON line `sched.snapshot` (budget, instances with owner/profile/state/
-tier/priority/memory, queued spawns, queued turns; no prompts, env or paths)
-and reads one line `sched.propose` within `timeout` (≤ 2 s, 256 KiB cap,
+per governor tick the daemon connects (non-blocking) to `[scheduler.external]
+socket` and sends one JSON line `sched.snapshot` (budget, instances with owner/
+profile/state/tier/priority/memory, queued spawns, queued turns; no prompts,
+env or paths), then goes on: the exchange is asynchronous. A later tick reads
+the one line `sched.propose` if it has arrived and applies it (to the ids of
+the snapshot it answers); a request still unanswered after `timeout` (≤ 2 s,
+256 KiB cap,
 ≤ 4096 ids per list). Unknown ids are dropped, duplicates keep their first
 place, unranked ids follow in fair-share order, stale epochs, wrong types,
 oversized or late replies are refused whole and fair-share decides until the
 next accepted proposal. A proposal never sets limits, the budget, K or
 max_active. `status.scheduler` and the `pelican_scheduler_*` metrics show the
-policy and the last exchange. Known limits: the exchange blocks the daemon
-loop for at most `timeout` per tick; a reservation holds memory only while a
+policy and the last exchange. One request is in flight at a time; a
+reply for another epoch is stale and dropped, and a request that timed out is
+closed (its late reply is never read). Known limit: a reservation holds memory only while a
 matching instance is resident (an owner with nothing resident lends it).
 
 ### Park ladder (v0.4, `[governor]`)

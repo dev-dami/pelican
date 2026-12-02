@@ -114,6 +114,9 @@ pub fn pick(cfg: *const config.Config, asked: ?[]const u8, profile_lifecycle: []
     return cfg.instance.lifecycle;
 }
 
+/// Longest `turn` prompt in a [lifecycle.<name>] table.
+pub const max_turn_prompt: usize = 64 * 1024;
+
 pub const Problem = struct { key: []const u8, msg: []const u8 };
 
 /// Config validation: modes, eviction, schedules, and every name a profile
@@ -140,6 +143,10 @@ pub fn problem(arena: std.mem.Allocator, c: *const config.Config) error{OutOfMem
                 return .{ .key = try key(arena, lc.name, "schedule"), .msg = try std.fmt.allocPrint(arena, "[lifecycle.{s}] schedule '{s}' is not \"@every <duration>\" (at least 1s) or a 5-field cron line (minute hour day-of-month month day-of-week; *, */n, a-b, a,b)", .{ lc.name, lc.schedule }) };
         } else if (lc.schedule.len > 0)
             return .{ .key = try key(arena, lc.name, "schedule"), .msg = try std.fmt.allocPrint(arena, "[lifecycle.{s}] schedule applies only to mode = \"scheduled\"", .{lc.name}) };
+        if (lc.turn.len > 0 and p.mode != .scheduled)
+            return .{ .key = try key(arena, lc.name, "turn"), .msg = try std.fmt.allocPrint(arena, "[lifecycle.{s}] turn applies only to mode = \"scheduled\"", .{lc.name}) };
+        if (lc.turn.len > max_turn_prompt or std.mem.indexOfScalar(u8, lc.turn, 0) != null)
+            return .{ .key = try key(arena, lc.name, "turn"), .msg = try std.fmt.allocPrint(arena, "[lifecycle.{s}] turn must be 1 to {d} bytes with no NUL", .{ lc.name, max_turn_prompt }) };
         if (lc.max_lifetime_ms != null and p.mode != .ephemeral)
             return .{ .key = try key(arena, lc.name, "max_lifetime"), .msg = try std.fmt.allocPrint(arena, "[lifecycle.{s}] max_lifetime applies only to mode = \"ephemeral\"", .{lc.name}) };
         if (lc.keep_workspace and p.mode != .ephemeral)
@@ -587,7 +594,7 @@ fn step(m: *Modules, a: std.mem.Allocator, name: []const u8, now: i64) void {
             if (queued or in_turn) return;
             if (now >= e.next_tick_ms) {
                 e.next_tick_ms = if (e.sched) |s| (s.next(p.created_ms, now) orelse std.math.maxInt(i64)) else std.math.maxInt(i64);
-                fire(m, a, name, prog);
+                fire(m, a, name, prog, p.name);
                 return;
             }
             // Its run ended: sleep again until the next tick.
@@ -637,9 +644,24 @@ fn finish(m: *Modules, a: std.mem.Allocator, e: *Entry, name: []const u8, then: 
 
 /// A schedule tick: `<instance>.schedule.tick` on the bus, then the
 /// instance is woken (its program runs again through admission).
-fn fire(m: *Modules, a: std.mem.Allocator, name: []const u8, prog: bool) void {
+fn fire(m: *Modules, a: std.mem.Allocator, name: []const u8, prog: bool, policy_name: []const u8) void {
     const topic = std.fmt.allocPrint(a, "{s}.schedule.tick", .{name}) catch return;
     m.publish(topic, "pelican", null, name);
+    // p6-fix: an agent instance's tick runs `turn` (read from the config now,
+    // so a reload changes it) as a detached agent turn through the queue.
+    if (!m.hasProgram(name) and m.isAgentInstance(name)) {
+        const prompt = for (m.cfg.lifecycles) |lc| {
+            if (std.mem.eql(u8, lc.name, policy_name)) break lc.turn;
+        } else "";
+        if (prompt.len == 0) return;
+        if (m.turns.map.contains(name)) {
+            m.say("lifecycle {s}: schedule tick while its last turn still runs; skipped", .{name});
+            return;
+        }
+        m.queueScheduledTurn(name, prompt);
+        m.say("lifecycle {s}: schedule tick: turn queued", .{name});
+        return;
+    }
     if (prog) {
         m.say("lifecycle {s}: schedule tick while its last run still runs; skipped", .{name});
         return;
@@ -711,6 +733,7 @@ test "lifecycle: config problems are refused with a clear message" {
         .{ .toml = "[lifecycle.x]\neviction = \"soft\"\n", .frag = "graceful or immediate" },
         .{ .toml = "[lifecycle.x]\nmode = \"manual\"\nauto_resume = true\n", .frag = "never auto-resumes" },
         .{ .toml = "[lifecycle.x]\nmax_lifetime = \"1m\"\n", .frag = "max_lifetime applies" },
+        .{ .toml = "[lifecycle.x]\nmode = \"reactive\"\nturn = \"hi\"\n", .frag = "turn applies only to mode = \"scheduled\"" },
         .{ .toml = "[instance]\nlifecycle = \"ghost\"\n", .frag = "instance.lifecycle = \"ghost\"" },
         .{ .toml = "[profiles.p]\nlifecycle = \"ghost\"\n", .frag = "[profiles.p] lifecycle = \"ghost\"" },
         .{ .toml = "[lifecycle.x]\nidle = \"1m\"\n", .frag = "unknown lifecycle key 'idle'" },
@@ -802,4 +825,18 @@ test "lifecycle: annotate writes the governor fields per mode" {
         applyTo(&gi, .{ .name = "m", .mode = md });
         try t.expect(!gi.pinned and !gi.park and !gi.idle_evict);
     }
+}
+
+test "p6-fix: a scheduled lifecycle can carry a turn prompt" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const c = try testCfg(ar.allocator(),
+        \\[lifecycle.nightly]
+        \\mode = "scheduled"
+        \\schedule = "@every 1h"
+        \\turn = "summarise yesterday's changes"
+        \\
+    );
+    try t.expectEqualStrings("summarise yesterday's changes", c.lifecycles[0].turn);
+    try t.expect((try problem(ar.allocator(), &c)) == null);
 }

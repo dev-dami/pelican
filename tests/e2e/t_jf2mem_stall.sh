@@ -179,7 +179,12 @@ check "reservation released: status live 0 after both turns" grep -q "turns: liv
 check "turn 1's failure carries the stall reason" grep -aq 'out of memory headroom' "$work/t1.err" || diag "$(tail -2 "$work/t1.err")"
 diag "instance h1 memory.high during the stall: ${i1v:-?}"
 diag "$(grep -a 'stalled for\|reservation grown' "$logf" | head -3)"
-pg="$(pgrep -f 'mmap.mmap' | head -3)"
-check "no hog process left" test -z "$pg"
+# Only hogs in this test's own cgroup count: another user's mmap hog on the
+# shared host must not fail it (a pgrep -f over the whole host did).
+pg=""
+for hp in $(pgrep -f 'mmap.mmap'); do
+  grep -q "pelican-test-jf2mem-stall-$$" "/proc/$hp/cgroup" 2>/dev/null && pg="$pg $hp"
+done
+check "no hog process left in $cg (${pg:-none})" test -z "$pg"
 echo "1..$n"
 [[ $failed -eq 0 ]]
