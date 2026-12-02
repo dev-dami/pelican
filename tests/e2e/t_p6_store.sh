@@ -215,6 +215,10 @@ stop_daemon
 orphan="$PELICAN_DATA_DIR/store/instances/$iid1/workspace.tar.zst"
 mkdir -p "$(dirname "$orphan")"; head -c 1000 /dev/urandom >"$orphan"
 printf '{"key":"instances/%s/workspace.tar.zst"}' "$iid1" >"$D/w1/offload-intent.json"
+# w1 is evicted: with offload_after = 1s this daemon would offload it again
+# right after the sweep (a new intent, an emptied workspace). Only the sweep
+# is under test here.
+sed -i 's/^offload_after = "1s"$/offload_after = "1h"/' "$PELICAN_CONFIG_DIR/pelican.toml"
 start_daemon local-intent
 for _ in $(seq 40); do [[ ! -e $orphan && ! -e $D/w1/offload-intent.json ]] && break; sleep 0.25; done
 check "an offload intent without a marker: the orphan object is deleted at start and the intent dropped (r211)" bash -c "test ! -e '$orphan' && test ! -e '$D/w1/offload-intent.json'" || diag "$(grep storage: "$work/daemon-local-intent.log" | tail -3)"

@@ -165,7 +165,9 @@ out="$(P exec a1 -- printenv HOME 2>&1)"
 check "exec a1: the workload gets its env (HOME=/workspace) after go" grep -qx /workspace <<<"$out"
 check "the helper's own env never had the workload env (HOME=/workspace)" bash -c '[ -s "$1.join" ] && ! grep -q "^HOME=/workspace" "$1.launch" "$1.join"' _ "$DUMP/pre.env"
 # r207 #7: this helper leaks fd 3 into the workload (ISO_KEEP_FD3): it is dead.
-out="$(P exec a1 -- sh -c '[ -e /proc/self/fd/3 ] && echo has3; (echo x >&3) 2>/dev/null; echo "w=$?"; timeout 2 cat <&3; echo "r=$?"' 2>&1)"
+# The helper execs the workload right after its env_ok; the daemon shuts the
+# socket down once it has read that ack, so give it a moment before probing.
+out="$(P exec a1 -- sh -c 'sleep 1; [ -e /proc/self/fd/3 ] && echo has3; (echo x >&3) 2>/dev/null; echo "w=$?"; timeout 2 cat <&3; echo "r=$?"' 2>&1)"
 echo "$out" | sed 's/^/# /'
 check "a leaked fd 3 is dead: writes fail" bash -c 'grep -qx has3 <<<"$1" && ! grep -qx "w=0" <<<"$1"' _ "$out"
 check "a leaked fd 3 is dead: reads see EOF at once" grep -qx "r=0" <<<"$out"
