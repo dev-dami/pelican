@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pelican-mcp: an MCP server (stdio) that lets Claude Code or Codex hand
+"""pelican-mcp: an MCP server (stdio or HTTP) that lets Claude Code or Codex hand
 sub-agents to Pelican. Each sub-agent gets its own instance (user
 namespace, cgroup, netns, Landlock, seccomp) and runs one agent turn there.
 
@@ -16,12 +16,19 @@ PELICAN_DATA_DIR, PELICAN_RUN_DIR. Stdlib only.
 
   claude mcp add pelican -- /path/to/pelican-mcp
   codex: [mcp_servers.pelican] command = "/path/to/pelican-mcp"
+
+With --http [HOST:]PORT it serves MCP over streamable HTTP (POST /mcp,
+JSON replies) instead, default 127.0.0.1. That is how an orchestrator
+that itself runs in a Pelican instance reaches it: a [networks.<name>]
+forward relays the port into the instance, and the orchestrator gets
+these four tools and nothing else of the daemon.
 """
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -29,6 +36,12 @@ PELICAN = os.environ.get("PELICAN", "pelican")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 CLAUDE_TOOLS = os.environ.get("PELICAN_MCP_CLAUDE_TOOLS", "Bash,Read,Write,Edit,Grep,Glob")
 CODEX_MODEL = os.environ.get("PELICAN_MCP_CODEX_MODEL", "gpt-5.1-codex")
+CLAUDE_MODEL = os.environ.get("PELICAN_MCP_CLAUDE_MODEL", "")
+# A Codex model catalog (JSON, {"models": [...]}) for models newer than the
+# CLI's bundled list: copied into each Codex instance and named in its
+# config through --settings, so the model keeps its tools.
+CODEX_CATALOG = os.environ.get("PELICAN_MCP_CODEX_CATALOG", "")
+CATALOG_IN = ".pelican-models.json"
 out_lock = threading.Lock()
 
 
@@ -95,14 +108,27 @@ def spawn_agents(args):
         if a["name"] in have:
             continue
         cmd = ["spawn", a["name"], "--agent", a["agent"], "--image", args.get("image", "host")]
-        model = a.get("model") or (CODEX_MODEL if a["agent"] == "codex" else None)
+        model = a.get("model") or (CODEX_MODEL if a["agent"] == "codex" else CLAUDE_MODEL)
         if model:
             cmd += ["--model", model]
         if a["agent"] == "claude":
             cmd += ["--tools", CLAUDE_TOOLS]
+        settings = None
+        if a["agent"] == "codex" and CODEX_CATALOG:
+            settings = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+            json.dump({"model_catalog_json": "/workspace/" + CATALOG_IN}, settings)
+            settings.close()
+            cmd += ["--settings", settings.name]
         rc, _, err = pelican(*cmd)
+        if settings:
+            os.unlink(settings.name)
         if rc != 0:
             return f"spawn {a['name']} failed: {err.strip()}", True
+        if a["agent"] == "codex" and CODEX_CATALOG:
+            with open(CODEX_CATALOG, "rb") as f:
+                w = subprocess.run([PELICAN, "write", a["name"], CATALOG_IN], stdin=f, capture_output=True, text=True)
+            if w.returncode != 0:
+                return f"write {a['name']} {CATALOG_IN} failed: {w.stderr.strip()}", True
     res = []
     ths = [threading.Thread(target=run_turn, args=(a, res)) for a in agents]
     for t in ths:
@@ -151,31 +177,88 @@ HANDLERS = {"spawn_agents": spawn_agents, "hibernate": lambda a: each(a, "hibern
             "destroy": lambda a: each(a, "destroy"), "list_agents": list_agents}
 
 
-def handle(msg):
+def reply(msg):
+    """The JSON-RPC reply to one message, or None for a notification."""
     mid, method = msg.get("id"), msg.get("method")
     if method == "initialize":
         pv = (msg.get("params") or {}).get("protocolVersion", "2025-06-18")
-        return send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": pv,
-                     "capabilities": {"tools": {}}, "serverInfo": {"name": "pelican", "version": "0.6"}}})
+        return {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": pv,
+                     "capabilities": {"tools": {}}, "serverInfo": {"name": "pelican", "version": "0.6"}}}
     if method == "tools/list":
-        return send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
     if method == "tools/call":
         p = msg.get("params") or {}
         h = HANDLERS.get(p.get("name"))
         if not h:
-            return send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown tool"}})
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown tool"}}
         try:
             text, err = h(p.get("arguments") or {})
         except Exception as e:
             text, err = f"error: {e}", True
-        return send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": err}})
+        return {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": err}}
     if method == "ping":
-        return send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
     if mid is not None and method:
-        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}}
+    return None
+
+
+def handle(msg):
+    r = reply(msg)
+    if r is not None:
+        send(r)
+
+
+def serve_http(addr):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    host, _, port = addr.rpartition(":")
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body=b"", ctype="application/json", extra=()):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path.split("?")[0].rstrip("/") not in ("/mcp", ""):
+                return self._send(404)
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                msg = json.loads(self.rfile.read(n) or b"null")
+            except ValueError:
+                return self._send(400)
+            msgs = msg if isinstance(msg, list) else [msg]
+            out = [r for r in (reply(m) for m in msgs if isinstance(m, dict)) if r is not None]
+            if not out:
+                return self._send(202)
+            sid = [("Mcp-Session-Id", "pelican")] if any(m.get("method") == "initialize" for m in msgs if isinstance(m, dict)) else []
+            body = json.dumps(out if isinstance(msg, list) else out[0]).encode()
+            self._send(200, body, extra=sid)
+
+        def do_GET(self):
+            self._send(405, extra=[("Allow", "POST")])
+
+        def do_DELETE(self):
+            self._send(200)
+
+    srv = ThreadingHTTPServer((host or "127.0.0.1", int(port)), H)
+    srv.daemon_threads = True
+    srv.serve_forever()
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--http":
+        return serve_http(sys.argv[2])
+    live = []
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -185,7 +268,11 @@ def main():
         except ValueError:
             continue
         # tools/call blocks for the whole swarm: answer it on a thread so pings still get through
-        threading.Thread(target=handle, args=(msg,), daemon=True).start()
+        t = threading.Thread(target=handle, args=(msg,), daemon=True)
+        t.start()
+        live.append(t)
+    for t in live:  # stdin closed: finish the calls already taken
+        t.join()
 
 
 if __name__ == "__main__":
