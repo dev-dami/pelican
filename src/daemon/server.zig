@@ -1592,7 +1592,10 @@ pub const Server = struct {
             return c.last_input_ms +| self.idleMs();
         }
         if (!c.hello) return c.opened_ms +| self.opts.handshake_timeout_ms;
-        if (self.busyConn(c.id)) return std.math.maxInt(i64);
+        // An attached terminal or process follower is a live session even
+        // while nobody types and the process prints nothing (`pelican term`
+        // was dropped after idle_connection_ms of quiet, mid agent turn).
+        if (self.busyConn(c.id) or self.attachedConn(c.id)) return std.math.maxInt(i64);
         return c.last_input_ms +| self.idleMs();
     }
 
