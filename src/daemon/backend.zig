@@ -464,7 +464,26 @@ pub const SnapshotRequest = struct {
     /// fork: the new instance.
     new_name: ?[]const u8 = null,
     caller: Caller,
+    /// p6-store: the server's token for a deferred reply (export, import);
+    /// 0 = the op answers now (it may block).
+    token: u64 = 0,
 };
+
+/// p6-store: an op answered `.fail` with this code started work on a
+/// worker thread; its reply comes later from `deferred_take` with the
+/// request's token (never sent to a client as is).
+pub const deferred_code = "_deferred";
+
+pub fn deferred(comptime T: type) Outcome(T) {
+    return .{ .fail = .{ .code = deferred_code, .message = "" } };
+}
+
+pub fn isDeferred(f: ErrorBody) bool {
+    return std.mem.eql(u8, f.code, deferred_code);
+}
+
+/// p6-store: a finished deferred op: the reply to the request with `token`.
+pub const DeferredDone = struct { token: u64, result: Outcome(std.json.Value) };
 
 pub const Status = struct {
     mode: []const u8,
@@ -693,6 +712,15 @@ pub const Backend = struct {
         /// dx-sched: the queued turns, handed over before each tick (what
         /// an external proposer sees). null = not needed.
         sched_queue: ?*const fn (ptr: *anyopaque, q: []const sched_external.QueuedTurn) void = null,
+        /// p6-store: deferred replies. `deferred_fd`: an fd that turns
+        /// readable when a deferred op finished (-1 = none); the server
+        /// then calls `deferred_take` for the replies (allocated in
+        /// `arena`). `resume_async`: `resume` that may answer
+        /// `deferred(...)` (a download from the storage backend runs on a
+        /// worker); its later reply is the result object. null = none.
+        deferred_fd: ?*const fn (ptr: *anyopaque) i32 = null,
+        deferred_take: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const DeferredDone = null,
+        resume_async: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, token: u64) Outcome(std.json.Value) = null,
     };
 
     pub fn turnOrder(b: Backend) ?sched_policy.TurnOrder {

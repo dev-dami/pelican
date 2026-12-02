@@ -141,7 +141,7 @@ const read_chunk: usize = 64 * 1024;
 /// stopExecs: pipe reads per exec when its leader already exited.
 const max_drain_chunks: u32 = 16;
 
-const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6, metrics_listen = 7, metrics_conn = 8, api_listen = 9 };
+const Kind = enum(u8) { listen = 1, signal = 2, conn = 3, exec_out = 4, exec_err = 5, exec_pid = 6, metrics_listen = 7, metrics_conn = 8, api_listen = 9, deferred = 10 };
 
 /// One scrape on the `[metrics] listen` socket (c4-top): read the request
 /// head, answer once, close. Reachable by anyone who can connect, so
@@ -230,6 +230,9 @@ const Conn = struct {
 /// The uid of an API connection before its token is checked: no owner,
 /// not an admin.
 const no_uid: u32 = std.math.maxInt(u32);
+
+/// p6-store: a request answered later (backend worker; deferred_take).
+const DeferredWait = struct { token: u64, conn_id: u32, req_id: u64 };
 
 const Waiter = struct {
     conn_id: u32,
@@ -478,6 +481,11 @@ pub const Server = struct {
     conns: std.AutoHashMapUnmanaged(u32, *Conn) = .empty,
     waiters: std.ArrayList(Waiter) = .empty,
     pending_emits: std.ArrayList(PendingEmit) = .empty,
+    /// p6-store: requests whose reply is deferred (the op runs on a backend
+    /// worker; `deferred_take` hands the reply). Their connection reads no
+    /// further request until it is answered.
+    deferreds: std.ArrayList(DeferredWait) = .empty,
+    next_token: u64 = 1,
     execs: std.ArrayList(*Exec) = .empty,
     /// dx-env: streamed `proc.attach` requests (pulled from the backend's
     /// output rings each step while any is open).
@@ -545,6 +553,10 @@ pub const Server = struct {
         if (opts.signal_fd >= 0) try l.add(opts.signal_fd, tagOf(.signal, 0), false);
         if (opts.metrics_fd >= 0) try l.add(opts.metrics_fd, tagOf(.metrics_listen, 0), false);
         if (opts.api_fd >= 0) try l.add(opts.api_fd, tagOf(.api_listen, 0), false);
+        if (backend.vt.deferred_fd) |f| {
+            const dfd = f(backend.ptr);
+            if (dfd >= 0) try l.add(dfd, tagOf(.deferred, 0), false);
+        }
         const now = loop_mod.nowMs();
         var m = metrics_mod.Collector.init(gpa);
         m.per_instance = opts.metrics_per_instance;
@@ -593,6 +605,7 @@ pub const Server = struct {
             self.destroyExec(e);
         }
         self.reaping.deinit(self.gpa);
+        self.deferreds.deinit(self.gpa);
         for (self.mconns.items) |m| self.freeMConn(m);
         self.mconns.deinit(self.gpa);
         self.metrics.deinit();
@@ -706,6 +719,7 @@ pub const Server = struct {
             .signal => self.onSignal(),
             .metrics_listen => self.acceptMetrics(),
             .api_listen => self.acceptApi(),
+            .deferred => self.answerDeferred(),
             .metrics_conn => for (self.mconns.items, 0..) |m, i| if (m.id == id) {
                 self.onMConn(i, r);
                 break;
@@ -1581,6 +1595,7 @@ pub const Server = struct {
 
     /// True while `conn_id` has an await or exec streaming.
     fn busyConn(self: *Server, conn_id: u32) bool {
+        if (self.deferredConn(conn_id)) return true;
         for (self.waiters.items) |w| if (w.conn_id == conn_id) return true;
         for (self.execs.items) |e| if (e.conn_id == conn_id) return true;
         // A turn waiting for an admission slot is in progress too.
@@ -1687,6 +1702,8 @@ pub const Server = struct {
     fn processInput(self: *Server, c: *Conn) void {
         if (c.http != null) return self.processHttp(c);
         while (!c.closing) {
+            // A deferred reply pending: the next request waits (order kept).
+            if (self.deferredConn(c.id)) return;
             if (c.raw) |raw| {
                 const body = c.inbuf.takeRaw(raw.len) orelse return;
                 c.raw = null;
@@ -1936,10 +1953,58 @@ pub const Server = struct {
             self.turnq_sweep = true;
             self.turnq_dirty = true;
         };
-        switch (f(self.backend.ptr, a, .{ .op = op, .name = name, .checkpoint = ck, .new_name = new_name, .caller = .{ .uid = c.uid, .gid = c.gid } })) {
-            .fail => |e| self.sendFail(c, req.id, e),
+        const token: u64 = if (op == .@"export" or op == .import) self.newToken() else 0;
+        switch (f(self.backend.ptr, a, .{ .op = op, .name = name, .checkpoint = ck, .new_name = new_name, .caller = .{ .uid = c.uid, .gid = c.gid }, .token = token })) {
+            .fail => |e| if (be.isDeferred(e)) self.waitDeferred(c, req.id, token) else self.sendFail(c, req.id, e),
             .ok => |v| self.sendResult(c, req.id, v),
         }
+    }
+
+    // ---- p6-store: deferred replies ----
+
+    fn newToken(self: *Server) u64 {
+        const t = self.next_token;
+        self.next_token +%= 1;
+        if (self.next_token == 0) self.next_token = 1;
+        return t;
+    }
+
+    fn deferredConn(self: *const Server, conn_id: u32) bool {
+        for (self.deferreds.items) |d| if (d.conn_id == conn_id) return true;
+        return false;
+    }
+
+    /// The op runs on a backend worker: the reply goes out when it is done
+    /// (answerDeferred); the connection reads no further request meanwhile.
+    fn waitDeferred(self: *Server, c: *Conn, req_id: u64, token: u64) void {
+        self.deferreds.append(self.gpa, .{ .token = token, .conn_id = c.id, .req_id = req_id }) catch {
+            // The op still runs; this client gets an error, not its reply.
+            return self.sendError(c, req_id, protocol.code.internal, "out of memory (deferred reply); the operation goes on in the background");
+        };
+    }
+
+    /// The backend's deferred fd turned readable: send the finished replies
+    /// (to the connections still open), then serve the requests they held.
+    fn answerDeferred(self: *Server) void {
+        const f = self.backend.vt.deferred_take orelse return;
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const done = f(self.backend.ptr, a);
+        for (done) |d| {
+            const i = for (self.deferreds.items, 0..) |w, k| {
+                if (w.token == d.token) break k;
+            } else continue;
+            const w = self.deferreds.swapRemove(i);
+            self.metricsDirty();
+            const c = self.conns.get(w.conn_id) orelse continue;
+            switch (d.result) {
+                .ok => |v| self.sendResult(c, w.req_id, v),
+                .fail => |e| self.sendFail(c, w.req_id, e),
+            }
+            if (!c.closing and c.http == null and c.inbuf.pending() > 0) self.processInput(c);
+        }
+        self.drainBackend(a);
     }
 
     fn requireName(self: *Server, c: *Conn, req: protocol.Request) ?[]const u8 {
@@ -2189,6 +2254,16 @@ pub const Server = struct {
                 defer if (self.turnq.count() > 0) {
                     self.turnq_sweep = true;
                     self.turnq_dirty = true;
+                };
+                if (op == .@"resume") if (self.backend.vt.resume_async) |ra| {
+                    // p6-store: a download from the storage backend runs on a
+                    // worker; the reply waits for it (deferred).
+                    const token = self.newToken();
+                    switch (ra(self.backend.ptr, a, name, token)) {
+                        .fail => |f| if (be.isDeferred(f)) self.waitDeferred(c, req.id, token) else self.sendFail(c, req.id, f),
+                        .ok => |v| self.sendResult(c, req.id, v),
+                    }
+                    return;
                 };
                 switch (self.backend.lifecycle(a, name, op)) {
                     .fail => |f| self.sendFail(c, req.id, f),

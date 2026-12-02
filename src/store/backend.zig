@@ -22,7 +22,7 @@ pub const local = @import("local.zig");
 pub const s3 = @import("s3.zig");
 pub const archive = @import("archive.zig");
 
-pub const Error = error{ OutOfMemory, NotFound, Unreachable, Timeout, Refused, BadResponse, IoFailed, NoSpaceLeft, Tls, BadConfig, BadKey, AccessDenied, TooLarge };
+pub const Error = error{ OutOfMemory, NotFound, Unreachable, Timeout, Refused, BadResponse, IoFailed, NoSpaceLeft, Tls, BadConfig, BadKey, AccessDenied, TooLarge, Canceled };
 
 pub const Stat = struct { size: u64 };
 pub const Item = struct { key: []const u8, size: u64 };
@@ -169,11 +169,24 @@ pub const Backend = union(enum) {
     pub fn deinit(b: *Backend) void {
         switch (b.*) {
             .local => |*x| x.deinit(),
-            .s3 => |*x| {
-                std.crypto.secureZero(u8, @constCast(x.o.creds.secret_key));
-                x.gpa.free(x.o.creds.access_key);
-                x.gpa.free(x.o.creds.secret_key);
-            },
+            .s3 => |*x| x.deinit(),
+        }
+    }
+
+    /// An independent copy for a worker thread: its own strings, error
+    /// buffer and (local) dir fd; the caller deinits it. A config reload
+    /// that frees the config arena never reaches a copy (review r211).
+    pub fn clone(b: *const Backend, gpa: std.mem.Allocator) Error!Backend {
+        return switch (b.*) {
+            .local => |*x| .{ .local = try x.clone(gpa) },
+            .s3 => |*x| .{ .s3 = try x.clone(gpa) },
+        };
+    }
+
+    /// Stop a running put/get between parts when `flag` is set (Canceled).
+    pub fn setCancel(b: *Backend, flag: ?*const std.atomic.Value(bool)) void {
+        switch (b.*) {
+            inline else => |*x| x.cancel = flag,
         }
     }
 };
