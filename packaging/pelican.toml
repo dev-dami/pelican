@@ -163,6 +163,11 @@ offload_after = "0s"       # evicted this long -> workspace archived to the back
 # credentials_file = ""       # or an AWS shared-credentials file (0600)
 # path_style = false          # true for MinIO-style https://endpoint/bucket/key
 # part_size = "64MiB"         # multipart upload above this size
+
+[isolation]
+# How instance processes are isolated. Read at daemon start; `pelican doctor` shows the backend and its caps.
+backend = "namespaces"     # namespaces (built-in rungs) | "extension:<name>" (docs/EXTENSIONS.md, capability isolation)
+
 [api]
 # Orchestration API: the v1 protocol over HTTP (docs/PROTOCOL.md "HTTP API"). Read at daemon start.
 listen = ""                # "" = off; "127.0.0.1:7070", "[::1]:7070" or "unix:/run/pelican/api.sock"
@@ -318,3 +323,4 @@ auto_wake = false          # true: a turn or exec on a hibernated instance resum
 # grace = "10s"
 # max_lifetime = "1h"        # ephemeral only
 # keep_workspace = false     # ephemeral only: hibernate instead of destroy
+

@@ -407,6 +407,21 @@ pub const Storage = struct {
 };
 
 /// `[metrics]` (card c4-top): the optional Prometheus text endpoint.
+/// `[isolation]` (card p6-iso, ADR 0002 §9): which IsolationBackend starts
+/// every instance process. Read at daemon start.
+pub const Isolation = struct {
+    /// "namespaces" (the v0.2 rungs) or "extension:<name>" (a portable
+    /// extension in [extensions.<name>] with the capability "isolation").
+    backend: []const u8 = "namespaces",
+};
+
+/// The `[extensions.<name>]` an `[isolation] backend` names, or null for
+/// "namespaces" (or anything else, which validation refuses).
+pub fn isolationExtension(backend: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, backend, "extension:")) return null;
+    return backend["extension:".len..];
+}
+
 pub const Metrics = struct {
     /// "host:port" (numeric); "" = off. Loopback unless explicitly set
     /// otherwise (`pelican doctor` warns). Read at daemon start.
@@ -547,6 +562,7 @@ pub const Config = struct {
     limits: Limits = .{},
     metrics: Metrics = .{},
     storage: Storage = .{},
+    isolation: Isolation = .{},
     api: Api = .{},
     actions: []const Action = &.{},
     /// `[agents.<name>]` tables (dx-harness), in file order.
@@ -1743,6 +1759,14 @@ fn problem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}!?Probl
     if (try adapterProblem(arena, c)) |p| return p;
     if (try egress_secrets.problem(arena, c)) |p| return .{ .key = p.key, .msg = p.msg };
     if (try storageProblem(arena, c)) |sp| return P.mk(arena, sp.key, "{s}", .{sp.msg});
+    if (!std.mem.eql(u8, c.isolation.backend, "namespaces")) {
+        const n = isolationExtension(c.isolation.backend) orelse "";
+        var good = n.len > 0 and n.len <= 64;
+        for (n) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) {
+            good = false;
+        };
+        if (!good) return P.mk(arena, "isolation.backend", "isolation.backend must be \"namespaces\" or \"extension:<name>\" (an [extensions.<name>] whose hello lists the capability \"isolation\"), got \"{s}\"", .{c.isolation.backend});
+    }
     if (c.api.listen.len > 0) switch (listen.parseApi(c.api.listen)) {
         .ok => {},
         .bad => return P.mk(arena, "api.listen", "api.listen must be \"\" (off), a numeric loopback host:port such as \"127.0.0.1:7070\" or \"[::1]:7070\", or \"unix:/absolute/path\", got \"{s}\"", .{c.api.listen}),
@@ -2179,6 +2203,8 @@ pub const Changes = struct {
     metrics: bool = false,
     /// p6-store: offload_after live (per tick); the backend keys need a restart.
     storage: bool = false,
+    /// p6-iso: restart-only.
+    isolation: bool = false,
     /// p6-api: listen / max_connections need a restart; tokens_file is re-read.
     api: bool = false,
     actions: bool = false,
@@ -2416,6 +2442,11 @@ pub const default_template =
     \\# credentials_file = ""       # or an AWS shared-credentials file (0600)
     \\# path_style = false          # true for MinIO-style https://endpoint/bucket/key
     \\# part_size = "64MiB"         # multipart upload above this size
+    \\
+    \\[isolation]
+    \\# How instance processes are isolated. Read at daemon start; `pelican doctor` shows the backend and its caps.
+    \\backend = "namespaces"     # namespaces (built-in rungs) | "extension:<name>" (docs/EXTENSIONS.md, capability isolation)
+    \\
     \\[api]
     \\# Orchestration API: the v1 protocol over HTTP (docs/PROTOCOL.md "HTTP API"). Read at daemon start.
     \\listen = ""                # "" = off; "127.0.0.1:7070", "[::1]:7070" or "unix:/run/pelican/api.sock"

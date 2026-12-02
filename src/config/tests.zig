@@ -1300,3 +1300,15 @@ test "c4-gc: [gc] defaults, parse, validation, round trip" {
     _ = try f.ok("[gc]\ncompress = true\n");
     try t.expectEqual(@as(usize, 1), f.d.warnings.len);
 }
+
+test "p6-iso: [isolation] backend is namespaces or extension:<name>" {
+    var f = Fx.init();
+    defer f.deinit();
+    const d = try f.ok("");
+    try t.expectEqualStrings("namespaces", d.isolation.backend);
+    const e = try f.ok("[isolation]\nbackend = \"extension:fc-vm\"\n");
+    try t.expectEqualStrings("fc-vm", c.isolationExtension(e.isolation.backend).?);
+    try f.bad("[isolation]\nbackend = \"gvisor\"\n", 2, "isolation.backend must be");
+    try f.bad("[isolation]\nbackend = \"extension:\"\n", 2, "isolation.backend must be");
+    try f.bad("[isolation]\nbackend = \"extension:a/b\"\n", 2, "isolation.backend must be");
+}

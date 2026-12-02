@@ -40,6 +40,8 @@ pub const Diag = extconfig.Diag;
 pub const parseConfig = extconfig.parse;
 /// Read pelican.toml and extensions.d/*.toml from a config dir.
 pub const loadConfig = extconfig.load;
+/// Capability `isolation` (p6-iso): the helper an `[isolation] backend` names.
+pub const isolation = @import("isolation.zig");
 
 /// `[actions]` glue: dispatcher.match, then policies on each plan.
 pub const planEvent = declarative.planEvent;
@@ -74,4 +76,5 @@ test {
     _ = @import("declarative.zig");
     _ = @import("host.zig");
     _ = @import("host_test.zig");
+    _ = @import("isolation.zig");
 }

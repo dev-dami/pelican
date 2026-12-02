@@ -66,6 +66,7 @@ pub const restart_keys = [_][]const u8{
     "storage.s3.credentials_file",
     "storage.s3.path_style",
     "storage.s3.part_size",
+    "isolation.backend",
     "api.listen",
     "api.max_connections",
 };
