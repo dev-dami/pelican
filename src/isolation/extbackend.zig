@@ -1296,6 +1296,7 @@ const Fix = struct {
     const helper_body =
         \\#!/bin/sh
         \\D="$T_DIR"
+        \\if [ "$T_MODE" = forkmnt ] && [ -z "$T_REEXEC" ]; then T_REEXEC=1 exec unshare -m --propagation unchanged "$0" "$@"; fi
         \\env > "$D/pre.$PELICAN_ISOLATION_OP"
         \\IFS= read -r req <&3
         \\if [ -e "$D/refuse" ] && [ "$PELICAN_ISOLATION_OP" = join ]; then
@@ -1303,7 +1304,6 @@ const Fix = struct {
         \\fi
         \\case "$T_MODE" in
         \\forkmnt) # this process in a mount ns of its own, a child back in the test's
-        \\  if [ -z "$T_REEXEC" ]; then T_REEXEC=1 exec unshare -m --propagation unchanged "$0" "$@"; fi
         \\  nsenter --mount="$T_HOSTMNT" sleep 30 &
         \\  sleep 0.3 ;;
         \\esac

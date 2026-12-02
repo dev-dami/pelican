@@ -772,7 +772,10 @@ pub const Modules = struct {
         // only because the cgroup2 mount has nsdelegate (their cgroup
         // namespace is then a delegation boundary, even for root).
         if (config.isolationExtension(self.cfg.isolation.backend) != null) {
-            const mi = std.Io.Dir.cwd().readFileAlloc(self.io, "/proc/self/mountinfo", pa, .limited(1 << 22)) catch "";
+            // procfs files stat as size 0: read in a loop.
+            const mi_buf = try self.gpa.alloc(u8, 1 << 20);
+            defer self.gpa.free(mi_buf);
+            const mi = @import("../platform/sys.zig").readSmall("/proc/self/mountinfo", mi_buf) orelse "";
             switch (ext_isolation.cgroupNsdelegate(mi, base.path)) {
                 .yes => {},
                 .no, .no_mount => |r| {
