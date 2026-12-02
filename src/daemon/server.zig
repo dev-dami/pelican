@@ -4565,6 +4565,11 @@ fn rowJson(a: std.mem.Allocator, r: be.InstanceRow) !std.json.Value {
     }
     if (r.iid.len > 0) try o.str(a, "instance_id", r.iid);
     if (r.project.len > 0) try o.str(a, "project", r.project);
+    if (r.offload.len > 0) {
+        try o.str(a, "offload", r.offload);
+        try o.int(a, "offload_bytes", r.offload_bytes);
+        if (r.offload_backend.len > 0) try o.str(a, "offload_backend", r.offload_backend);
+    }
     if (r.park.len > 0) {
         try o.str(a, "park", r.park);
         try o.int(a, "swap_bytes", r.swap_bytes);
