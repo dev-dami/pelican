@@ -91,6 +91,11 @@ def fit(s, w):
     return "".join(out) + RST + " " * max(0, w - n)
 
 
+def ell(s, w):
+    """fit() with an ellipsis when the visible text is longer than w."""
+    return fit(s, w) if vlen(s) <= w else fit(s, w - 1) + fg(DIM) + "…" + RST
+
+
 def heat(v):
     if v <= 0: return HEAT[0]
     v = min(1.0, v)
@@ -141,17 +146,22 @@ def gbar(frac, w):
     out = []
     for i in range(w):
         c = OK if i < w * 0.5 else WARN if i < w * 0.8 else BAD
-        if i < int(full): out.append(fg(c) + "█")
-        elif i == int(full) and full - i > 0.05: out.append(fg(c) + EIGHTHS[max(1, int((full - i) * 8))])
+        if i < int(full) or (i == int(full) and full - i >= 0.5): out.append(fg(c) + "▆")
         else: out.append(fg(FAINT) + "·")
     return "".join(out) + RST
 
 
 def spark1(vals, w, color):
     """One-row sparkline (eighth blocks), newest last."""
-    vals = ([0] * w + list(vals))[-w:]
-    top = max(max(vals), 1e-9)
-    return fg(color) + "".join(BLOCKS[min(8, round(v / top * 8))] for v in vals) + RST
+    vals = ([None] * w + list(vals))[-w:]
+    real = [v for v in vals if v is not None]
+    if not real:
+        return fg(FAINT) + "·" * w + RST
+    top, lo = max(real), min(real)
+    if top - lo < 1e-9:
+        return fg(color) + "".join(" " if v is None else "▁" for v in vals) + RST
+    base = lo * 0.85 if lo > 0 else 0
+    return fg(color) + "".join(" " if v is None else BLOCKS[max(1, min(8, round((v - base) / (top - base) * 8)))] for v in vals) + RST
 
 
 BRAILLE_BITS = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]]
@@ -234,6 +244,7 @@ class Agent:
         self.tool_b = defaultdict(int)     # half-second bucket -> tool calls
         self.recent = deque()              # (t, tokens)
         self.saw_delta = False
+        self.last_b = None                 # half-second bucket of the last event
         self.state = ""                    # from top
         self.mem = self.mem_max = 0
         self.cpu = deque(maxlen=400)       # % per top sample
@@ -311,8 +322,14 @@ class State:
             elif kind == "text":
                 if not a.saw_delta:
                     txt = pl.get("text", "")
-                    toks = len(txt) / 4
+                    n = len(txt) / 4
                     a.now, a.now_kind = txt[-80:], "think"
+                    lb = a.last_b if a.last_b is not None else hb
+                    span = max(1, hb - lb + 1)
+                    for b in range(lb, hb + 1):
+                        a.buckets[b] += n / span
+                    a.tok_est += n
+                    a.recent.append((t, n))
             elif kind == "tool_use":
                 name, label = self.tool_name(pl)
                 a.tools += 1
@@ -341,6 +358,7 @@ class State:
             elif kind == "result":
                 a.ended, a.ok = t, bool(pl.get("ok"))
                 a.now, a.now_kind = f"done in {(a.ended - (a.started or a.ended)):.1f}s", "done"
+            a.last_b = hb
             if toks:
                 a.tok_est += toks
                 a.recent.append((t, toks))
@@ -404,6 +422,7 @@ class State:
             self.host["calls"].append(max(0, calls - self.calls_prev) / max(dt, 0.1))
             self.host["tok"].append(max(0.0, tok - self.tok_prev) / max(dt, 0.1))
             self.host["live"].append(h.get("live_turns", 0))
+            self.host["queued"].append(h.get("queued_turns", 0))
             self.host["tps_claude"].append(sum(a.speed(t) for a in self.agents.values() if a.harness == "claude"))
             self.host["tps_codex"].append(sum(a.speed(t) for a in self.agents.values() if a.harness == "codex"))
             self.host["resident"].append(sum(1 for a in self.agents.values() if a.mem > 0))
@@ -465,7 +484,7 @@ def title_line(W, t):
         left += fg(FAINT) + "  ▸  " + RST + BOLD + fg(TITLE) + f"{len(subs)} sub-agents: " + RST + \
             fg(DIM) + " · ".join(fg(HARNESS.get(k, INK)) + f"{n}× {MODELS.get(k, k)}" + fg(DIM) for k, n in sorted(by.items())) + RST
     right = fg(DIM) + f"T+{int(el // 60):02d}:{el % 60:04.1f}  " + RST + fg(INK) + time.strftime("%H:%M:%S") + " " + RST
-    return fit(left, W - vlen(right)) + right
+    return ell(left, W - vlen(right) - 2) + "  " + right
 
 
 def tiles(W, t):
@@ -499,8 +518,7 @@ def tiles(W, t):
     for (lab, val, sub, series, c), w in zip(specs, ws):
         inner = w - 2
         l1 = " " + BOLD + fg(c) + val + RST + " " + fg(DIM) + sub + RST
-        l2 = " " + (spark1(series, inner - 2, mix(PANEL, c, 0.75)) if series is not None else
-                    hbar(min(1, h.get("wait_p95_ms", 0) / 1000), inner - 2, c))
+        l2 = " " + spark1(series if series is not None else S.host["queued"], inner - 2, mix(PANEL, c, 0.75))
         blocks.append(box(lab, w, 4, [l1, l2], accent=DIM))
     return hcat(*blocks)
 
@@ -551,7 +569,8 @@ def agents_panel(W, H, t):
         dot = fg(a.color) + ("◆" if a.orch else "●") + RST
         ln = (f" {dot} " + BOLD + fg(TITLE) + f"{a.name[:11]:<11}" + RST + " " + fit(cm, 16) + " " + pill(st, sc, 8) +
               fg(INK) + f"{a.tools:>5}" + RST + " " + fit(tps, 10) + " " + fg(INK) + f"{tok:>6}" + RST + "  " + fit(cpub, 11) +
-              "  " + fit(memb, 11) + "  " + now)
+              "  " + fit(memb, 11) + "  ")
+        ln += ell(now, inner - vlen(ln))
         lines.append(ln)
     if not S.order:
         lines.append(fg(DIM) + "   waiting for agents… (" + (S.err or "no events yet") + ")" + RST)
@@ -584,8 +603,9 @@ def heat_panel(W, H, t):
         if (b - origin) % 20 == 0:
             s = f"{(b - origin) // 2}s"
             i = b - start
-            for k, ch in enumerate(s):
-                if i + k < span: axis[i + k] = ch
+            if i + len(s) <= span:
+                for k, ch in enumerate(s):
+                    axis[i + k] = ch
     lines.append(" " * (lab + 1) + fg(DIM) + "".join(axis) + RST)
     legend = " " * (lab + 1) + fg(DIM) + "quiet " + RST + "".join(bg(heat(x / 10)) + " " for x in range(1, 11)) + RST + \
         fg(DIM) + " busy   " + RST + bg(heat(0.4)) + fg((255, 255, 255)) + "│" + RST + fg(DIM) + " tool call   ½ s per cell" + RST
@@ -632,40 +652,41 @@ def cpu_panel(W, H):
     series = [(list(a.cpu), a.color) for a in S.agents.values()]
     series.sort(key=lambda s: -max(s[0] or [0]))
     pk = max([max(a.cpu or [0]) for a in S.agents.values()] + [0])
-    return chart_panel("CPU PER SANDBOX", W, H, series, "%", right=f"peak {pk:.0f}%")
+    return chart_panel("CPU PER SANDBOX", W, H, series, "%", right=f"line colour = sandbox · peak {pk:.0f}%")
 
 
 def mem_panel(W, H):
     inner = W - 2
     cw, ch = inner - 7, H - 3
     agents = [S.agents[n] for n in S.order]
-    n = max([len(a.mem_s) for a in agents] + [0])
-    totals = [sum((list(a.mem_s)[i - n + len(a.mem_s)] if i - n + len(a.mem_s) >= 0 else 0) for a in agents) for i in range(n)]
-    peak = max(totals + [1])
+    series = [list(a.mem_s) for a in agents]
+    n = max([len(x) for x in series] + [0])
+
+    def at(x, i):  # sample i of the common timeline (series end together)
+        j = i - n + len(x)
+        return x[j] if 0 <= j < len(x) else 0
+    totals = [sum(at(x, i) for x in series) for i in range(n)]
+    peak = max(totals[-cw:] + [1])
     cols = []
-    for x in range(cw):
-        i = n - cw + x
-        if i < 0:
-            cols.append([" "] * ch)
-            continue
+    for c in range(cw):
+        i = n - cw + c
         cells = [" "] * ch
-        acc = 0.0
-        for a in agents:
-            s = list(a.mem_s)
-            j = i - n + len(s)
-            v = s[j] if j >= 0 else 0
-            lo, hi = acc / peak * ch, (acc + v) / peak * ch
-            acc += v
-            for r in range(int(lo), min(ch, int(hi + 0.999))):
-                part = min(hi, r + 1) - max(lo, r)
-                if part <= 0:
-                    continue
-                if cells[r] == " " or part > 0.5:
-                    cells[r] = fg(a.color) + ("█" if part > 0.6 or r + 1 <= hi else BLOCKS[max(1, int(part * 8))]) + RST
+        if i >= 0:
+            # each row goes to the sandbox whose slice of the stack covers the row's middle
+            acc, bounds = 0, []
+            for a, x in zip(agents, series):
+                acc += at(x, i)
+                bounds.append((acc / peak * ch, a.color))
+            for r in range(ch):
+                mid = r + 0.5
+                for top, color in bounds:
+                    if mid <= top:
+                        cells[r] = fg(color) + "█" + RST
+                        break
         cols.append(cells)
     lines = []
     for r in range(ch - 1, -1, -1):
-        lab = human(peak) if r == ch - 1 else (human(peak / 2) if r == ch // 2 else "")
+        lab = human(peak) if r == ch - 1 else (human(peak / 2) if r == ch // 2 else ("0" if r == 0 else ""))
         lines.append(fg(DIM) + f"{lab:>5}" + RST + fg(FAINT) + "┤" + RST + "".join(c[r] for c in cols))
     h = (S.top or {}).get("host") or {}
     lines.append(fg(DIM) + "  mem" + RST + fg(FAINT) + "└" + "─" * cw + RST)
@@ -705,26 +726,29 @@ def latency_panel(W, H):
 
 def tokens_panel(W, H):
     inner = W - 2
-    lines = []
-    bw = inner - 12
+    bw = inner - 3
+    rows = []
     for k in ("claude", "codex"):
         ags = [a for a in S.agents.values() if a.harness == k and not a.orch]
         cache = sum(a.cache_tok for a in ags)
-        fresh = max(0, sum(a.in_tok for a in ags) - (0 if k == "claude" else cache))
-        out = sum(a.out_tok for a in ags)
+        inp = sum(a.in_tok for a in ags)
+        fresh = max(0, inp - (0 if k == "claude" else cache))
+        # output: the CLI's own count once its turn reports usage, the streamed estimate before
+        out = sum(a.out_tok if a.out_tok else a.tok_est for a in ags)
+        rows.append((k, fresh, cache, out))
+    scale = max([f + c + o for _, f, c, o in rows] + [1])
+    lines = []
+    for k, fresh, cache, out in rows:
         tot = fresh + cache + out
-        w1, w2 = (round(fresh / tot * bw), round(cache / tot * bw)) if tot else (0, 0)
-        w3 = max(0, bw - w1 - w2) if tot else 0
+        w1, w2, w3 = (round(fresh / scale * bw), round(cache / scale * bw), max(1 if out else 0, round(out / scale * bw)))
         c = HARNESS[k]
-        bar = fg(c) + "█" * w1 + fg(mix(PANEL, c, 0.45)) + "█" * w2 + fg(TITLE) + "█" * w3 + fg(FAINT) + ("·" * bw if not tot else "") + RST
+        bar = fg(c) + "█" * w1 + fg(mix(PANEL, c, 0.45)) + "█" * w2 + fg(TITLE) + "█" * w3 + fg(FAINT) + "·" * max(0, bw - w1 - w2 - w3) + RST
         lines.append(" " + BOLD + fg(c) + f"{k:<6}" + RST + fg(INK) + f"{kfmt(tot):>6}" + RST + fg(DIM) +
-                     (f"  {kfmt(cache)} cached · {kfmt(out)} out" if tot else "  at turn end") + RST)
+                     (f"  {kfmt(cache)} cached" if cache else ("  streaming" if out else "")) + RST)
         lines.append("  " + bar)
     cost = sum(a.cost for a in S.agents.values())
-    lines.append("")
     lines.append(" " + fg(CLAUDE) + "█" + fg(DIM) + " in " + fg(mix(PANEL, CLAUDE, 0.45)) + "█" + fg(DIM) + " cache " + fg(TITLE) + "█" + fg(DIM) + " out" + RST)
-    if cost:
-        lines.append(" " + fg(DIM) + "claude CLI cost estimate " + RST + fg(INK) + f"${cost:.2f}" + RST)
+    lines.append(" " + fg(DIM) + "claude cost est. " + RST + fg(INK) + f"${cost:.2f}" + RST if cost else " " + fg(DIM) + "one scale for both" + RST)
     return box("TOKENS BY CLI", W, H, lines)
 
 
@@ -775,9 +799,9 @@ def render(W, H):
     with S.lock:
         out = [title_line(W, t)]
         out += tiles(W, t)
-        n_ag = max(1, len(S.order))
+        n_ag = max(7, len(S.order))
         out += agents_panel(W, n_ag + 3, t)
-        n_sub = max(1, len(subagents()))
+        n_sub = max(6, len(subagents()))
         hh = n_sub + 4
         wl = int(W * 0.66)
         out += hcat(heat_panel(wl, hh, t), toolmix_panel(W - wl, hh))
