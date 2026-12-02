@@ -158,12 +158,16 @@ timeout = "3s"                   # bounds the probe hello and each launch reply
 privileged = false               # root daemon: true keeps root for the helper (pelican.toml only)
 ```
 
+Extension backends need a **root daemon**. A rootless daemon refuses to start with one (rootless, the helper would run as the user that owns the delegated cgroup tree and could move itself out of the instance cgroup).
+
 The daemon runs the extension's `command` as a **helper**, once per process (the instance's program, each `exec`), and once at startup as a **probe**:
 
-- The helper is born in the target cgroup with clone3 `CLONE_INTO_CGROUP`: the instance's group, or an exec's leaf below it. It and everything it starts is charged to the instance and dies with its `cgroup.kill` (destroy, stop, a refused launch). Without an instance cgroup, launches are refused.
+- The helper is born in its own cgroup with clone3 `CLONE_INTO_CGROUP | CLONE_NEWCGROUP`: the instance's group for the program, the exec's own leaf for an `exec` (a fresh `x-iso<n>` leaf below the instance when the caller has none). Its cgroup namespace is rooted there, and cgroupfs is mounted `nsdelegate`, so nothing it starts can migrate out (writing a pid to a parent's `cgroup.procs` fails, even as root). It and everything it starts is charged to the instance and dies with its `cgroup.kill`. A refused start kills that cgroup only: a failed `exec` never touches the rest of the instance. Without an instance cgroup, launches are refused.
+- Its network namespace is the core's decision, made before the helper exists (next table). The helper never starts with an inet-capable filter in a namespace the core did not choose.
 - Its stdin, stdout and stderr are the process's. fd 3 is the control socket. Every other fd is closed.
-- argv is the extension command followed by the workload argv. env is the workload env plus `PELICAN_ISOLATION_OP` (`probe`, `launch` or `join`), `PELICAN_EXT_NAME`, `PELICAN_PROTOCOL=1` and the extension's `env`. A `privileged` helper is the exception: it gets only its own command and env, and the workload only in the request on fd 3, so client-chosen argv and env (`LD_PRELOAD`, `PATH`) never reach a root process directly. The cwd is the instance workspace, entered before the uid drop. A subdirectory the request names is entered after the drop, as the sandbox ids, so a symlink cannot lead out of the workspace. A cwd containing `..` is refused.
-- A root daemon drops it to the instance's sandbox ids (`security.sandbox_user` or the uid range), with no groups, unless the extension is `privileged`. It always gets `no_new_privs`, `RLIMIT_CORE=0`, the instance's rlimits, and a seccomp filter the core picks (below). The filter also denies `mount`, `ptrace`, `bpf` and the rest of the sandbox denylist, so a helper can create namespaces with `unshare` but cannot mount.
+- argv is the extension command followed by the workload argv. env is the extension's `env` plus `PATH`, `PELICAN_ISOLATION_OP` (`probe`, `launch` or `join`), `PELICAN_EXT_NAME` and `PELICAN_PROTOCOL=1`. The workload env is **not** in it: it arrives on fd 3 after `go` (below). A `privileged` helper gets only its own command, and the workload argv only in the request.
+- The cwd: the core opens the workspace (`O_PATH|O_NOFOLLOW`), resolves the requested subdirectory below it with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` and the helper starts there (`fchdir`). A symlink anywhere on the way, a missing directory or `..` refuses the start. A `privileged` helper always starts in `/`; the request's `workspace` and `cwd` tell it where the workload goes.
+- A root daemon drops it to the instance's sandbox ids (`security.sandbox_user` or the uid range, owners of nothing in cgroupfs), with no groups. A `privileged` helper keeps root but loses `CAP_SYS_ADMIN` (no `setns` back into the host's cgroup or net namespace, no mounts), `CAP_SYS_PTRACE`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO` and `CAP_BPF` from its bounding, permitted, effective, inheritable and ambient sets. It keeps root's other capabilities, so it is still a trusted root program: only enable `privileged` for a helper you would run as root anyway. Every helper gets `no_new_privs`, `RLIMIT_CORE=0`, the instance's rlimits, and a seccomp filter the core picks (below). The filter also denies `mount`, `ptrace`, `bpf` and the rest of the sandbox denylist, so a helper can create namespaces with `unshare` but cannot mount.
 
 Probe (fd 3, at daemon start, no cgroup, own session, the strictest filter):
 
@@ -178,22 +182,22 @@ The hello must list `"isolation"` in `capabilities` and carry the `isolation` ca
 Launch and join (fd 3):
 
 ```json
-{"pelican":1,"type":"isolation","op":"launch","instance":"a1","workspace":"/var/lib/pelican/instances/a1/workspace","cwd":"...","argv":["sh","-c","..."],"env":["PATH=..."],"caps":{"own_netns":false,...}}
+{"pelican":1,"type":"isolation","op":"launch","instance":"a1","workspace":"/var/lib/pelican/instances/a1/workspace","cwd":"...","argv":["sh","-c","..."],"caps":{"own_netns":false,...}}
 {"pelican":1,"type":"isolation_result","ok":true}
 {"pelican":1,"type":"go"}
+PATH=/usr/bin:/bin\0HOME=/workspace\0...EOF
 ```
 
-After `ok`, the daemon checks that the helper is in the cgroup it was given (`cgroup.procs`) and that it has every namespace the verified caps promise. Then it sends `go` and closes fd 3. Only then may the helper run the workload. The helper's exit status is the process's exit status, so it should `exec` the workload or wait for it. `{"ok":false,"error":"..."}`, a missing reply within `timeout`, or a failed check refuses the launch with that reason, and the target cgroup is killed.
+The daemon's end is non-blocking: the exec of the helper, the request and the reply share one deadline, the extension's `timeout`. After `ok`, the daemon freezes the helper's cgroup (`cgroup.freeze=1`, waiting for `frozen 1`), lists every process in it and its sub-cgroups, and checks each one: pinned with `pidfd_open`, its `/proc/<pid>` dir opened and its namespace inodes read, then a signal 0 through the pidfd proves the dir was that very process. Every process must have each namespace the verified caps promise, and, when the core gave the instance a network namespace, be in exactly that one (recorded by inode at launch; every `exec` is put in it before its helper runs). Then the daemon thaws the cgroup and sends `go`, followed by the workload env as NUL-terminated `KEY=VALUE` entries, and shuts its end of fd 3 down both ways: EOF ends the env, and a fd 3 that leaks into the workload is dead (writes fail, reads see EOF). The helper should still close fd 3 (or set `FD_CLOEXEC`) before it runs the workload. The helper's exit status is the process's exit status, so it should `exec` the workload (with the env it was sent) or wait for it. `{"ok":false,"error":"..."}`, a missing reply within `timeout`, or a failed check refuses the start with that reason, and the helper's own cgroup is killed.
 
-What the core decides from the **verified** caps:
+The network, decided by the core from the policy (never from the helper's claims):
 
-| Instance network | Verified own net ns | Result |
-| --- | --- | --- |
-| mode `deny` | no | seccomp: no socket family at all (socketpair only) |
-| mode `deny` | yes | seccomp: inet/inet6/netlink only (`with_unix` with `unix_sockets`) |
-| mode `isolated` (egress proxy, forwards) | no | refused: "needs the instance's own network namespace" |
-| mode `isolated` | yes | refused in v0.6: proxy and forward wiring into an extension's netns is not built yet |
-| `unix_sockets = true` | needs own mount and net ns | refused otherwise |
+| Instance network | Result |
+| --- | --- |
+| mode `host` | the host network namespace (the policy asks for it); seccomp `no_unix`, or `with_unix` with `unix_sockets` |
+| mode `deny` | seccomp: no socket family at all (socketpair only), from the helper's first instruction |
+| mode `deny` with `unix_sockets = true` | the instance's own network namespace (created by the core, loopback only, joined by every exec) and seccomp `with_unix`; also needs a verified own mount namespace, refused otherwise |
+| mode `isolated` (egress proxy, forwards) | refused in v0.6: proxy and forward wiring into extension backends is not built yet |
 
 Agent sessions (`--agent`) need the namespaces backend and are refused with an extension backend. `pelican status` and `pelican doctor` show the backend and its caps, marking a claim the core could not confirm as `claimed, unverified: not used`. The example helper `tests/e2e/p6_iso_setsid.sh` (plain `setsid` in the given cgroup, no caps) is exercised by `tests/e2e/t_p6_iso.sh`.
 

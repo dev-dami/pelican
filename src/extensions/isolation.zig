@@ -60,6 +60,15 @@ pub fn resolveIn(arena: std.mem.Allocator, parsed: extconfig.Parsed, name: []con
     return mk(arena, "no [extensions.{s}] in pelican.toml or extensions.d", .{name});
 }
 
+/// Why an `[isolation] backend` cannot run under `euid`, or null. An
+/// extension backend needs a root daemon (p6-iso-r1): rootless, its helper
+/// and workload would run as the uid that owns the delegated cgroup tree
+/// and could move themselves out of the instance cgroup.
+pub fn rootlessRefusal(backend: []const u8, euid: u32) ?[]const u8 {
+    if (euid == 0 or !std.mem.startsWith(u8, backend, "extension:")) return null;
+    return "[isolation] backend = \"extension:...\" needs a root daemon: rootless, the helper and its workload would run as the user that owns the delegated cgroup tree and could move out of the instance cgroup. Run the daemon as root, or use backend = \"namespaces\"; refusing to start";
+}
+
 /// "own netns, own mount ns" style list; "none" when empty. A claim the
 /// core could not confirm is shown as "claimed, unverified".
 pub fn describeCaps(arena: std.mem.Allocator, declared: Caps, verified: Caps) []const u8 {
@@ -76,7 +85,7 @@ pub fn describeCaps(arena: std.mem.Allocator, declared: Caps, verified: Caps) []
         out.appendSlice(arena, it[0]) catch {};
         if (!it[2]) out.appendSlice(arena, " (claimed, unverified: not used)") catch {};
     }
-    if (out.items.len == 0) return "none (no namespaces of its own: network deny is enforced by seccomp, network allow/isolated and unix_sockets are refused)";
+    if (out.items.len == 0) return "none (no namespaces of its own: network deny is enforced by seccomp, unix_sockets needs an own mount ns and is refused; the core gives a netns where one is needed)";
     return out.items;
 }
 
@@ -104,4 +113,11 @@ test "describeCaps marks unverified claims" {
     const s = describeCaps(ab.allocator(), .{ .own_netns = true, .own_pidns = true }, .{ .own_pidns = true });
     try std.testing.expectEqualStrings("own pid ns, own net ns (claimed, unverified: not used)", s);
     try std.testing.expect(std.mem.startsWith(u8, describeCaps(ab.allocator(), .{}, .{}), "none"));
+}
+
+test "rootlessRefusal: extension backends need root; namespaces never refused" {
+    try std.testing.expect(rootlessRefusal("extension:x", 1000) != null);
+    try std.testing.expect(std.mem.indexOf(u8, rootlessRefusal("extension:x", 1000).?, "root daemon") != null);
+    try std.testing.expect(rootlessRefusal("extension:x", 0) == null);
+    try std.testing.expect(rootlessRefusal("namespaces", 1000) == null);
 }

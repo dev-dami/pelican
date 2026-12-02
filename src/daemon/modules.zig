@@ -444,6 +444,11 @@ pub const Modules = struct {
                 return error.InvalidConfig;
             },
         };
+        // p6-iso-r1: extension isolation backends need a root daemon.
+        if (ext_isolation.rootlessRefusal(m.cfg.isolation.backend, linux.geteuid())) |why| {
+            m.say("config: {s}: {s}", .{ configFile(pa, paths), why });
+            return error.InvalidConfig;
+        }
         // runtime.data_dir (flag > env > config > default). Instances left
         // under the old default dir would vanish from view: refused.
         switch (pickDataDir(io, paths, m.cfg.runtime.data_dir)) {
@@ -1054,23 +1059,26 @@ pub const Modules = struct {
         const pol = net_mod.policyOf(self, name);
         const pname = if (pol.name.len > 0) pol.name else "default";
         if (pol.mode == .isolated or x.private_net) {
-            if (!caps.own_netns) {
-                self.setLaunchDiag("instance {s}: network '{s}' (mode isolated: egress proxy, forwards) needs the instance's own network namespace, which isolation backend {s} does not give (verified caps: {s}); use a network with mode = \"deny\"", .{ name, pname, label, ext_isolation.describeCaps(a, self.iso.declared, caps) });
-            } else {
-                self.setLaunchDiag("instance {s}: network '{s}' (mode isolated: egress proxy, forwards) is not wired into extension backends yet; use a network with mode = \"deny\"", .{ name, pname });
-            }
+            self.setLaunchDiag("instance {s}: network '{s}' (mode isolated: egress proxy, forwards) is not wired into extension isolation backends (backend {s}); use a network with mode = \"deny\" or \"host\"", .{ name, pname, label });
             return error.NetworkUnsupported;
         }
-        if (pol.unix_sockets and !(caps.own_netns and caps.own_mountns)) {
-            self.setLaunchDiag("instance {s}: network '{s}': unix_sockets = true needs own mount and net namespaces, which isolation backend {s} does not give", .{ name, pname, label });
+        if (pol.unix_sockets and !caps.own_mountns) {
+            self.setLaunchDiag("instance {s}: network '{s}': unix_sockets = true needs an own mount namespace, which isolation backend {s} does not give (verified caps: {s})", .{ name, pname, label, ext_isolation.describeCaps(a, self.iso.declared, caps) });
             return error.UnixSocketsUnsupported;
         }
+        // The network is the core's, decided before the helper exists
+        // (p6-iso-r1): host = the host netns (the policy); deny = the
+        // no-socket filter from the helper's first instruction, or, with
+        // unix_sockets, the instance's own netns the core makes (abstract
+        // sockets are per netns) under the unix filter. A helper's own
+        // netns claim is never relied on.
+        const own_netns = pol.mode != .host and pol.unix_sockets;
         const filter: isolation.seccomp.NetFilter = switch (pol.mode) {
             .host => if (pol.unix_sockets) .with_unix else .no_unix,
-            // No verified own netns: no socket family at all (host
-            // abstract unix sockets included); socketpair still works.
-            else => if (!caps.own_netns) .no_sockets else if (pol.unix_sockets) .with_unix else .no_unix,
+            else => if (own_netns) .with_unix else .no_sockets,
         };
+        var expect = caps;
+        expect.own_netns = false;
         var drop: ?HostIds = null;
         if (linux.geteuid() == 0 and !h.privileged) {
             const rec: ?HostIds = if (self.host_ids.get(name)) |hi| (if (hi.uid != 0 and hi.gid != 0) hi else null) else null;
@@ -1095,10 +1103,11 @@ pub const Modules = struct {
             .workspace = ws,
             .cwd = ls.cwd,
             .cgroup_fd = fd,
+            .own_netns = own_netns,
             .drop = if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null,
             .filter = filter,
             .rlimits = try std.mem.concat(a, isolation.Rlimit, &.{ try fsizeRlimit(a, self.fsizeLimit(name)), x.rlimits }),
-            .expect = caps,
+            .expect = expect,
             .stdin = stdin,
             .stdout = x.stdout,
             .stderr = x.stderr,
