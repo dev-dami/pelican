@@ -242,6 +242,9 @@ pub const Modules = struct {
     /// dx-sched: [scheduler] policy state (reserved table, external
     /// proposals); gov.policy points into it.
     sched: sched_mod.State = undefined,
+    /// p6-fix: scheduled agent turns (lifecycle `turn`) waiting for the
+    /// server to queue them (gpa-owned name and prompt).
+    sched_turns: std.ArrayList(be.SchedTurn) = .empty,
     /// Storage quota state (storage.zig): mechanism, usage, verdicts.
     stor: storage.Storage = undefined,
     /// Park ladder state (park.zig): which instances park holds frozen.
@@ -589,6 +592,8 @@ pub const Modules = struct {
         m.restoreStorageFreezes();
         // Then park's: both owners are known before any settle or wake.
         park_mod.restore(m);
+        // p6-fix: port forwards come back with the daemon.
+        net_mod.restoreForwards(m, pa);
         // 4. images: the default image must exist for the full rung.
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
             try m.degrade(no_image_note ++ "; run `pelican image create agent` (agent instances) or `pelican image create minimal` (programs) before spawning");
@@ -641,6 +646,11 @@ pub const Modules = struct {
         self.groups.deinit(self.gpa);
         if (self.tree) |*t| t.deinit();
         self.gov.deinit();
+        for (self.sched_turns.items) |t| {
+            self.gpa.free(t.name);
+            self.gpa.free(t.prompt);
+        }
+        self.sched_turns.deinit(self.gpa);
         self.sched.deinit();
         self.stor.deinit();
         self.st.close();
@@ -1621,7 +1631,36 @@ pub const Modules = struct {
 
     /// An `--agent` instance (agent.json present): it runs no program;
     /// between turns its cgroup is empty, which is its normal idle state.
-    fn isAgentInstance(self: *Modules, id: []const u8) bool {
+    /// A scheduled turn for the server to queue on its next tick (bounded:
+    /// one per instance at a time, at most 256 waiting).
+    pub fn queueScheduledTurn(self: *Modules, name: []const u8, prompt: []const u8) void {
+        for (self.sched_turns.items) |t| if (std.mem.eql(u8, t.name, name)) return;
+        if (self.sched_turns.items.len >= 256) return;
+        const nm = self.gpa.dupe(u8, name) catch return;
+        const pr = self.gpa.dupe(u8, prompt) catch {
+            self.gpa.free(nm);
+            return;
+        };
+        self.sched_turns.append(self.gpa, .{ .name = nm, .prompt = pr }) catch {
+            self.gpa.free(nm);
+            self.gpa.free(pr);
+        };
+    }
+
+    fn takeSchedTurnsVt(p: *anyopaque, a: std.mem.Allocator) []const be.SchedTurn {
+        const self = me(p);
+        if (self.sched_turns.items.len == 0) return &.{};
+        const out = a.alloc(be.SchedTurn, self.sched_turns.items.len) catch return &.{};
+        for (self.sched_turns.items, out) |t, *o| {
+            o.* = .{ .name = a.dupe(u8, t.name) catch "", .prompt = a.dupe(u8, t.prompt) catch "" };
+            self.gpa.free(t.name);
+            self.gpa.free(t.prompt);
+        }
+        self.sched_turns.clearRetainingCapacity();
+        return out;
+    }
+
+    pub fn isAgentInstance(self: *Modules, id: []const u8) bool {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         return turn_mod.readMeta(self, ar.allocator(), id) != null;
@@ -3444,6 +3483,8 @@ pub const Modules = struct {
         v.turn_order = turnOrderVt;
         v.turn_meta = turnMetaVt;
         v.sched_queue = schedQueueVt;
+        v.exec_ended = execEndedVt;
+        v.take_sched_turns = takeSchedTurnsVt;
         v.snapshot = snapshotVt;
         v.deferred_fd = deferredFdVt;
         v.deferred_take = deferredTakeVt;
@@ -3462,8 +3503,9 @@ pub const Modules = struct {
         const self = me(p);
         self.holdEvents();
         defer self.releaseEvents();
-        const restart = std.meta.stringToEnum(proc_mod.Restart, if (std.mem.eql(u8, spec.restart, "on-failure")) "on_failure" else spec.restart) orelse
-            return be.fail([]const u8, protocol.code.bad_params, "restart must be never, on-failure or always");
+        const rname = if (std.mem.eql(u8, spec.restart, "on-failure")) "on_failure" else if (std.mem.eql(u8, spec.restart, "on-resume")) "on_resume" else spec.restart;
+        const restart = std.meta.stringToEnum(proc_mod.Restart, rname) orelse
+            return be.fail([]const u8, protocol.code.bad_params, "restart must be never, on-failure, on-resume or always");
         return switch (proc_mod.start(self, a, caller, instance_name, .{ .name = spec.name, .argv = spec.argv, .env = spec.env, .cwd = spec.cwd, .restart = restart, .pty = if (spec.pty) |t| .{ .rows = t.rows, .cols = t.cols } else null })) {
             .fail => |f| .{ .fail = f },
             .ok => |r| .{ .ok = r.proc },
@@ -3711,6 +3753,10 @@ pub const Modules = struct {
         }
         t.memory = admission.estimate(self, a, name);
         return t;
+    }
+
+    fn execEndedVt(p: *anyopaque, name: []const u8) void {
+        me(p).stor.markDirty(name);
     }
 
     fn schedQueueVt(p: *anyopaque, q: []const governor.external.QueuedTurn) void {
@@ -4265,8 +4311,12 @@ pub const Modules = struct {
         // Its processes end: files they held open unlinked are freed.
         self.stor.markDirty(name);
         if (meta.state == .evicted and !self.groups.contains(name)) return .{ .ok = "evicted" };
-        if (!self.stopProc(name))
+        // p6-fix: named processes with restart on-resume/always come back at resume.
+        proc_mod.saveForResume(self, a, name);
+        if (!self.stopProc(name)) {
+            proc_mod.dropResume(self, name);
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: its process could not be stopped; it is still tracked, retry", .{name}) catch "hibernate: process not stopped");
+        }
         if (!self.dropGroup(name))
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: the instance cgroup could not be emptied and removed; processes may remain. Still tracked; retry", .{name}) catch "hibernate: cgroup not removed");
         _ = self.dropAdopted(name);
@@ -4359,6 +4409,9 @@ pub const Modules = struct {
                 const r = self.resumeInner(a, name, meta);
                 // The user's hold goes only once the resume succeeded.
                 if (r == .ok) _ = turn_mod.setMarker(self, name, turn_mod.user_hold_file, false);
+                // p6-fix: named processes saved at the hibernate start again
+                // (not while the resume is still queued: it has no namespace yet).
+                if (r == .ok and !std.mem.eql(u8, r.ok, "queued")) proc_mod.restoreOnResume(self, a, name);
                 return r;
             },
             .destroy => {

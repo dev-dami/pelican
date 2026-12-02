@@ -26,12 +26,17 @@ pub const State = struct {
     /// The server's queued turns (copied each tick, bounded).
     queue: std.ArrayList(external.QueuedTurn) = .empty,
     queue_arena: std.heap.ArenaAllocator,
+    /// The request waiting for the proposer's reply (async exchange).
+    flight: ?Flight = null,
+    flight_arena: std.heap.ArenaAllocator,
 
     pub fn init(gpa: std.mem.Allocator) State {
-        return .{ .gpa = gpa, .arena = .init(gpa), .store = .init(gpa), .queue_arena = .init(gpa) };
+        return .{ .gpa = gpa, .arena = .init(gpa), .store = .init(gpa), .queue_arena = .init(gpa), .flight_arena = .init(gpa) };
     }
 
     pub fn deinit(s: *State) void {
+        s.cancel();
+        s.flight_arena.deinit();
         s.store.deinit();
         s.arena.deinit();
         s.queue.deinit(s.gpa);
@@ -41,6 +46,7 @@ pub const State = struct {
     /// Take [scheduler] (startup and every reload). The returned Policy
     /// points into `s`, which must not move.
     pub fn configure(s: *State, cfg: *const config.Config) error{OutOfMemory}!policy.Policy {
+        s.cancel(); // the socket or timeout may change
         _ = s.arena.reset(.retain_capacity);
         const a = s.arena.allocator();
         s.kind = cfg.scheduler.policy;
@@ -82,27 +88,138 @@ pub const State = struct {
         }
     }
 
-    /// policy = "external": one exchange for this tick's snapshot. On any
-    /// failure the store falls back to fair-share until the next accepted
-    /// proposal. Blocks at most timeout_ms.
+    /// policy = "external", once per governor tick, never blocking: first
+    /// the reply to an earlier tick's snapshot is applied if it has arrived
+    /// (a request unanswered for `timeout_ms` is dropped: built-in policy
+    /// until the next accepted proposal), then, if none is in flight, this
+    /// tick's snapshot is sent. A reply is applied on a later tick, to the
+    /// ids of the snapshot it answers; one for another epoch is stale and
+    /// dropped (fair-share), a late one never arrives (its connection is
+    /// closed at the timeout).
     pub fn exchange(s: *State, a: std.mem.Allocator, snap: *const governor.Snapshot) void {
-        if (s.kind != .external) return;
+        _ = a;
+        if (s.kind != .external) {
+            s.cancel();
+            return;
+        }
+        s.pump(snap.now_ms);
+        if (s.flight == null) s.begin(snap);
+    }
+
+    /// Abandon the request in flight (a reload, shutdown, or policy change).
+    pub fn cancel(s: *State) void {
+        const f = s.flight orelse return;
+        _ = linux.close(f.fd);
+        s.flight = null;
+        _ = s.flight_arena.reset(.free_all);
+    }
+
+    fn begin(s: *State, snap: *const governor.Snapshot) void {
         s.epoch += 1;
+        const fa = s.flight_arena.allocator();
         var known: external.Known = .{};
-        const msg = external.encode(a, s.epoch, snap, s.queue.items, &known) catch return s.store.refuse(.garbage, snap.now_ms);
-        const reply = roundTrip(a, s.socket, msg, s.timeout_ms) catch |e| {
-            const st: external.Status = switch (e) {
-                error.Timeout => .timeout,
-                error.TooLong => .oversized,
-                else => .unreachable_,
-            };
-            return s.store.refuse(st, snap.now_ms);
+        const msg = external.encode(fa, s.epoch, snap, s.queue.items, &known) catch {
+            _ = s.flight_arena.reset(.free_all);
+            return s.store.refuse(.garbage, snap.now_ms);
         };
-        _ = s.store.accept(reply, s.epoch, &known, snap.now_ms);
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) {
+            _ = s.flight_arena.reset(.free_all);
+            return s.store.refuse(.unreachable_, snap.now_ms);
+        }
+        const buf = fa.alloc(u8, external.max_reply + 1) catch null;
+        const path = fa.dupe(u8, s.socket) catch null;
+        if (buf == null or path == null) {
+            _ = linux.close(@intCast(rc));
+            _ = s.flight_arena.reset(.free_all);
+            return s.store.refuse(.garbage, snap.now_ms);
+        }
+        s.flight = .{ .fd = @intCast(rc), .epoch = s.epoch, .req = msg, .known = known, .buf = buf.?, .started_ms = nowMs(), .path = path.? };
+        // Connect and write what fits now; the reply is read on a later tick
+        // (never on the tick that asked), the rest of the write goes on then.
+        s.advance(snap.now_ms, false);
+    }
+
+    fn pump(s: *State, now_wall: i64) void {
+        if (s.flight == null) return;
+        s.advance(now_wall, true);
+    }
+
+    /// Progress the request in flight; applies or drops it when it ends.
+    fn advance(s: *State, now_wall: i64, read: bool) void {
+        const f = &(s.flight.?);
+        const end: ?external.Status = step(f, read);
+        if (end == null) {
+            if (nowMs() - f.started_ms >= @as(i64, @intCast(s.timeout_ms))) s.finish(.timeout, null, now_wall);
+            return;
+        }
+        if (end.? == .ok) s.finish(.ok, f.buf[0..f.n], now_wall) else s.finish(end.?, null, now_wall);
+    }
+
+    fn finish(s: *State, st: external.Status, reply: ?[]const u8, now_wall: i64) void {
+        const f = s.flight.?;
+        if (reply) |bytes| {
+            _ = s.store.accept(bytes, f.epoch, &f.known, now_wall);
+        } else s.store.refuse(st, now_wall);
+        s.cancel();
     }
 };
 
-pub const RoundTripError = error{ Timeout, TooLong, Connect, Io, OutOfMemory };
+/// One request in flight to the proposer (owned by State.flight_arena).
+const Flight = struct {
+    fd: i32,
+    epoch: u64,
+    req: []u8,
+    known: external.Known,
+    buf: []u8,
+    n: usize = 0,
+    sent: usize = 0,
+    connected: bool = false,
+    started_ms: i64,
+    path: []const u8 = "",
+};
+
+/// One non-blocking pass: connect, send, read. null = still waiting;
+/// .ok = a full reply is in buf[0..n].
+fn step(f: *Flight, read: bool) ?external.Status {
+    if (!f.connected) {
+        var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+        if (f.path.len == 0 or f.path.len >= addr.path.len) return .unreachable_;
+        @memcpy(addr.path[0..f.path.len], f.path);
+        switch (linux.errno(linux.connect(f.fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)))) {
+            .SUCCESS, .ISCONN => f.connected = true,
+            .AGAIN, .INPROGRESS, .INTR, .ALREADY => return null,
+            else => return .unreachable_,
+        }
+    }
+    while (f.sent < f.req.len) {
+        const w = linux.sendto(f.fd, f.req.ptr + f.sent, f.req.len - f.sent, linux.MSG.NOSIGNAL, null, 0);
+        switch (linux.errno(w)) {
+            .SUCCESS => f.sent += w,
+            .AGAIN => return null,
+            .INTR => {},
+            else => return .unreachable_,
+        }
+    }
+    if (!read) return null;
+    while (true) {
+        if (std.mem.indexOfScalar(u8, f.buf[0..f.n], '\n')) |nl| {
+            f.n = nl;
+            return .ok;
+        }
+        if (f.n > external.max_reply) return .oversized;
+        const r = linux.read(f.fd, f.buf.ptr + f.n, f.buf.len - f.n);
+        switch (linux.errno(r)) {
+            .SUCCESS => {
+                if (r == 0) return if (f.n == 0) .unreachable_ else .ok;
+                f.n += r;
+            },
+            .AGAIN => return null,
+            .INTR => {},
+            else => return .unreachable_,
+        }
+    }
+}
 
 fn nowMs() i64 {
     var ts: linux.timespec = undefined;
@@ -110,78 +227,12 @@ fn nowMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
 }
 
-/// Connect to `path`, write `req`, read one line (or until EOF) of at most
-/// external.max_reply bytes, all within `timeout_ms`.
-pub fn roundTrip(a: std.mem.Allocator, path: []const u8, req: []const u8, timeout_ms: u64) RoundTripError![]u8 {
-    const deadline = nowMs() + @as(i64, @intCast(timeout_ms));
-    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
-    if (linux.errno(rc) != .SUCCESS) return error.Connect;
-    const fd: i32 = @intCast(rc);
-    defer _ = linux.close(fd);
-    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
-    if (path.len == 0 or path.len >= addr.path.len) return error.Connect;
-    @memcpy(addr.path[0..path.len], path);
-    const cr = linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
-    switch (linux.errno(cr)) {
-        .SUCCESS => {},
-        .INPROGRESS, .AGAIN => try waitFd(fd, linux.POLL.OUT, deadline),
-        else => return error.Connect,
-    }
-    var off: usize = 0;
-    while (off < req.len) {
-        const w = linux.sendto(fd, req.ptr + off, req.len - off, linux.MSG.NOSIGNAL, null, 0);
-        switch (linux.errno(w)) {
-            .SUCCESS => off += w,
-            .AGAIN => try waitFd(fd, linux.POLL.OUT, deadline),
-            .INTR => {},
-            else => return error.Io,
-        }
-    }
-    var buf = try a.alloc(u8, external.max_reply + 1);
-    var n: usize = 0;
-    while (true) {
-        if (std.mem.indexOfScalar(u8, buf[0..n], '\n')) |nl| return buf[0..nl];
-        if (n > external.max_reply) return error.TooLong;
-        const r = linux.read(fd, buf.ptr + n, buf.len - n);
-        switch (linux.errno(r)) {
-            .SUCCESS => {
-                if (r == 0) {
-                    if (n == 0) return error.Io;
-                    return buf[0..n];
-                }
-                n += r;
-            },
-            .AGAIN => try waitFd(fd, linux.POLL.IN, deadline),
-            .INTR => {},
-            else => return error.Io,
-        }
-    }
-}
-
-fn waitFd(fd: i32, events: i16, deadline: i64) RoundTripError!void {
-    while (true) {
-        const left = deadline - nowMs();
-        if (left <= 0) return error.Timeout;
-        var pfd = [1]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-        const r = linux.poll(&pfd, 1, @intCast(left));
-        switch (linux.errno(r)) {
-            .SUCCESS => {
-                if (r == 0) return error.Timeout;
-                if (pfd[0].revents & (linux.POLL.ERR | linux.POLL.NVAL) != 0) return error.Io;
-                return;
-            },
-            .INTR => {},
-            else => return error.Io,
-        }
-    }
-}
-
 // ---- tests (a fake proposer on a real unix socket) ----------------------------
 
 const testing = std.testing;
 
 const Fake = struct {
-    const Mode = enum { good, slow, garbage, hostile, silent_close };
+    const Mode = enum { good, slow, garbage, hostile, silent_close, stale };
     fd: i32,
     path: [108]u8 = @splat(0),
     path_len: usize = 0,
@@ -253,6 +304,10 @@ const Fake = struct {
                 }
             },
             .silent_close => {},
+            .stale => {
+                const s = std.fmt.bufPrint(&out, "{{\"t\":\"sched.propose\",\"epoch\":{d}}}\n", .{ep + 5}) catch return;
+                writeAll(c, s);
+            },
         }
     }
 
@@ -276,7 +331,12 @@ const Fake = struct {
     }
 };
 
-test "dx-sched external proposer over a unix socket: good, slow, garbage, hostile, gone" {
+fn sleepMs(ms: u64) void {
+    var ts: linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
+    _ = linux.nanosleep(&ts, null);
+}
+
+test "dx-sched external proposer over a unix socket: good, slow, garbage, hostile, gone (async)" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -287,10 +347,11 @@ test "dx-sched external proposer over a unix socket: good, slow, garbage, hostil
     defer s.deinit();
     var cfg: config.Config = .{};
     cfg.scheduler.policy = .external;
-    cfg.scheduler.@"external.timeout_ms" = 150;
+    cfg.scheduler.@"external.timeout_ms" = 300;
     const insts = [_]governor.Instance{ .{ .id = "a" }, .{ .id = "b" } };
     const snap: governor.Snapshot = .{ .now_ms = 1, .budget = .{ .memory = 1 << 30 }, .instances = &insts };
     s.setQueue(&.{ .{ .id = 1, .instance = "a", .waited_ms = 5 }, .{ .id = 2, .instance = "b", .waited_ms = 1 } });
+    // p6-fix: `slow` answers after 400 ms, which is past the 300 ms timeout.
     const want = [_]struct { Fake.Mode, external.Status }{
         .{ .good, .ok },
         .{ .slow, .timeout },
@@ -303,26 +364,67 @@ test "dx-sched external proposer over a unix socket: good, slow, garbage, hostil
         defer f.stop();
         cfg.scheduler.@"external.socket" = f.sockPath();
         var pol = try s.configure(&cfg);
+        // Tick 1 sends and returns at once, whatever the proposer does.
+        const before = s.store.last; // the previous round's outcome stays until this one's reply
+        const accepted = s.store.accepted_total;
         const t0 = nowMs();
         s.exchange(a, &snap);
-        try testing.expect(nowMs() - t0 < 1000);
-        try testing.expectEqual(w[1], s.store.last);
+        try testing.expect(nowMs() - t0 < 250);
+        try testing.expectEqual(before, s.store.last);
+        try testing.expectEqual(accepted, s.store.accepted_total);
+        // The reply is applied on a later tick (here after 350 ms).
+        sleepMs(350);
+        const t1 = nowMs();
+        s.exchange(a, &snap);
+        try testing.expect(nowMs() - t1 < 250); // never blocks (the slow proposer takes 400 ms)
+        // A hostile reply bigger than the socket buffer cannot be classified in
+        // one pass (the rest is read on later ticks): oversized, or timed out
+        // first. Either way it is dropped for the built-in policy.
+        if (w[1] == .oversized) {
+            try testing.expect(s.store.last == .oversized or s.store.last == .timeout);
+        } else try testing.expectEqual(w[1], s.store.last);
         const ta: policy.TurnReq = .{ .inst = "a" };
         const tb: policy.TurnReq = .{ .inst = "b" };
         if (w[1] == .ok) {
             try testing.expect(pol.turnBefore.?(pol.ctx, &tb, &ta));
             try testing.expectEqual(@as(u64, 7), pol.weight(pol.ctx, &insts[1]));
         } else {
-            // Fallback: fair-share (no turn preference, fair-share weight).
+            // Fallback: built-in policy (no turn preference, fair-share weight).
             try testing.expect(!pol.turnBefore.?(pol.ctx, &tb, &ta));
             try testing.expectEqual(@as(u64, 100), pol.weight(pol.ctx, &insts[1]));
         }
         pol = s.current();
     }
-    // Nobody listening at all.
+    // Nobody listening at all: refused on the sending tick.
     cfg.scheduler.@"external.socket" = "/nonexistent/pelican-sched.sock";
     _ = try s.configure(&cfg);
     s.exchange(a, &snap);
     try testing.expectEqual(external.Status.unreachable_, s.store.last);
     try testing.expectEqual(@as(u64, 1), s.store.accepted_total);
+}
+
+test "p6-fix: a reply for another epoch is stale and dropped; a reload abandons the request" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var s = State.init(testing.allocator);
+    defer s.deinit();
+    var cfg: config.Config = .{};
+    cfg.scheduler.policy = .external;
+    cfg.scheduler.@"external.timeout_ms" = 1000;
+    const insts = [_]governor.Instance{ .{ .id = "a" }, .{ .id = "b" } };
+    const snap: governor.Snapshot = .{ .now_ms = 1, .budget = .{ .memory = 1 << 30 }, .instances = &insts };
+    const f = try Fake.start("", .stale);
+    defer f.stop();
+    cfg.scheduler.@"external.socket" = f.sockPath();
+    _ = try s.configure(&cfg);
+    s.exchange(a, &snap);
+    sleepMs(100);
+    s.exchange(a, &snap);
+    try testing.expectEqual(external.Status.stale, s.store.last);
+    try testing.expect(!s.store.active());
+    // The next tick sent a new request; a reload drops it.
+    try testing.expect(s.flight != null);
+    _ = try s.configure(&cfg);
+    try testing.expect(s.flight == null);
 }

@@ -98,6 +98,9 @@ pub const LifecyclePolicy = struct {
     grace_ms: ?u64 = null,
     /// scheduled: "@every <duration>" or a 5-field cron line (UTC).
     schedule: []const u8 = "",
+    /// scheduled, agent instances: the prompt each schedule tick runs as an
+    /// agent turn (a program instance's tick relaunches its command).
+    turn: []const u8 = "",
     /// ephemeral: destroyed this long after spawn even if still running.
     max_lifetime_ms: ?u64 = null,
     /// ephemeral: hibernate (keep the workspace) instead of destroying.
@@ -1335,7 +1338,7 @@ fn fromDoc(arena: std.mem.Allocator, doc: toml.Doc, diag: *Diag) Error!Config {
                 },
             };
             if (!hit) {
-                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown lifecycle key '{s}' (known: mode, idle_timeout, auto_resume, eviction, grace, schedule, max_lifetime, keep_workspace)", .{ e.path, le.field }), .warnings = warnings.items };
+                diag.* = .{ .line = e.line, .col = e.col, .msg = try std.fmt.allocPrint(arena, "{s}: unknown lifecycle key '{s}' (known: mode, idle_timeout, auto_resume, eviction, grace, schedule, turn, max_lifetime, keep_workspace)", .{ e.path, le.field }), .warnings = warnings.items };
                 return error.InvalidConfig;
             }
             continue;
@@ -1589,7 +1592,7 @@ fn schedulerProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemor
         return .{ .key = "scheduler.policy", .msg = "scheduler.policy = \"external\" needs [scheduler.external] socket = \"/path/to/proposer.sock\"" };
     const t = s.@"external.timeout_ms";
     if (t < 10 or t > 2000)
-        return .{ .key = "scheduler.external.timeout", .msg = try std.fmt.allocPrint(arena, "scheduler.external.timeout must be in 10ms..2s (the governor tick waits for it), got {d} ms", .{t}) };
+        return .{ .key = "scheduler.external.timeout", .msg = try std.fmt.allocPrint(arena, "scheduler.external.timeout must be in 10ms..2s (how long a request may stay unanswered), got {d} ms", .{t}) };
     if (c.scheduler_reserved.len > 256) return .{ .key = "scheduler.reserved", .msg = "at most 256 [scheduler.reserved.<name>] tables" };
     var total: u128 = 0;
     for (c.scheduler_reserved) |r| {

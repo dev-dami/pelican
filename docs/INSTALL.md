@@ -722,7 +722,7 @@ The governor's ordering and sharing are pluggable (live on `config reload`):
 [scheduler]
 policy = "fair-share"   # default, v0.2 behaviour
 # "priority":    [profiles.<name>] priority = -128..127, highest first
-# "deadline":    turn protocol param `deadline_ms`, earliest first
+# "deadline":    `pelican turn --deadline 5m|<RFC3339>` (protocol `deadline_ms`), earliest first
 # "bin-packing": largest turn/spawn that fits first
 # "reserved":    the tables below
 # "external":    your proposer process (below)
@@ -740,7 +740,8 @@ timeout = "200ms"                    # 10ms..2s
 Reservations must add up to at most `host.memory` (the load refuses more).
 With `external`, the daemon writes one JSON line per tick
 (`{"t":"sched.snapshot","epoch":N,...}`) to a new connection on `socket` and
-reads one line back (`{"t":"sched.propose","epoch":N,"weights":{...},
+reads one line back on a later tick (the exchange never blocks the governor;
+a reply arriving after `timeout`, or for another epoch, is dropped) (`{"t":"sched.propose","epoch":N,"weights":{...},
 "turn_order":[...],"admit_order":[...],"evict_order":[...]}`); see
 ARCHITECTURE §3 "Scheduler policies". Pelican clamps every proposal and falls
 back to fair-share on a timeout, an unreachable socket or garbage;
@@ -902,12 +903,15 @@ either table unreadable (a host booted with `ipv6.disable=1` has no tcp6, so
 private forwards are refused there: use a token forward), a read error, an
 over-long line, more than 1 000 000 rows, or the handshake timeout. Only the owner or an
 admin opens or closes one; `[instance.ports] max` (8) per instance. Forwards
-live while the daemon runs (not across a restart) and need a running program
+are saved with the instance (`instances/<n>/ports`, 0600: it holds the
+tokens) and come back after a daemon restart with the same token and local
+port (any free port if that one was taken meanwhile); they need a running program
 or, for an agent instance, its namespace anchor (turns join the anchor's
 namespace, so forward endpoints, project links and port forwards are there
 for them). An instance re-adopted after a daemon restart gets its forward
-endpoints and project links back in its verified namespace; `pelican port`
-forwards are not persisted and must be opened again. Network changes in the
+endpoints and project links back in its verified namespace; saved
+`pelican port` forwards listen again once the instance runs (`port list`
+shows them meanwhile, not listening). Network changes in the
 config apply at each instance's next launch.
 
 ### Lifecycle policies (`[lifecycle.<name>]`)
@@ -933,6 +937,7 @@ grace = "10s"
 [lifecycle.nightly]
 mode = "scheduled"
 schedule = "0 3 * * *"       # 5-field cron (UTC: minute hour day month weekday) or "@every 10m"
+turn = "review yesterday's commits"   # agent instances: the prompt each tick runs as a turn
 
 [lifecycle.oneshot]
 mode = "ephemeral"
@@ -951,9 +956,14 @@ keep_workspace = false       # true: hibernate (keep the files) instead of destr
   `hibernate = false` profile it counts in the non-evictable floor check: a
   spawn whose floor plus the other residents' floors exceeds the pool is
   refused (`limit_reached`).
-- **scheduled**: needs a program. It runs at spawn, is hibernated when the
+- **scheduled**: a program instance runs at spawn, is hibernated when the
   program exits, and on each `schedule` tick is woken (its program runs again
-  through admission); a tick while the last run still runs is skipped. Each
+  through admission); a tick while the last run still runs is skipped. An
+  agent instance (`--agent`) has no program: with `turn = "<prompt>"` each
+  tick queues that prompt as a detached agent turn (the instance is resumed
+  first if the daemon evicted it; a tick while its last turn runs or waits is
+  skipped; follow it with `pelican await --until result <name>`). The prompt
+  is read from the config at each tick, so `config reload` changes it. Each
   tick publishes `<instance>.schedule.tick`.
 - **manual**: never hibernated by idle, never auto-resumed: `pelican resume`.
 
@@ -963,7 +973,9 @@ idle hibernation and idle eviction, though `park_after` may still freeze it.
 An ephemeral agent instance ends when its turn has ended and nothing it
 started runs on. Hibernate and destroy stop every process of the instance
 (the program, named processes, execs, the namespace anchor); named
-processes are not restarted on resume.
+processes are not restarted on resume unless started with
+`pelican proc start --restart on-resume` (or `always`), which starts them
+again when the hibernated instance is resumed.
 
 The resolved policy is the instance's record (`lifecycle` in its directory);
 a daemon restart reads it back and re-arms every timer from absolute times
