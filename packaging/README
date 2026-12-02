@@ -1,8 +1,8 @@
 Pelican Core
 ============
 
-A minimal execution runtime for AI coding agents. One static binary, no
-dependencies.
+A programmable, elastic execution runtime optimised for AI agents. One
+static binary, no dependencies.
 
 Contents
   bin/pelican            the binary (static, musl)

@@ -2,14 +2,14 @@
 
 Pelican Core is one static binary plus a config file and a systemd unit. It
 has no runtime dependencies: no Docker, no libc, no package manager.
-Measured on x86_64 (`zig build -Doptimize=ReleaseSmall`, version
-`0.6.0-alpha.1`):
+Measured on x86_64 (`zig build -Doptimize=ReleaseSmall
+-Dtarget=x86_64-linux-musl`, version `0.1.1`):
 
 | What | Size |
 | --- | --- |
-| `pelican` binary (static, musl, stripped) | 3,267,928 bytes, about 3.12 MiB |
-| release tree from `scripts/stage.sh` | 3,395,739 bytes (`du -sb`), about 3.24 MiB |
-| that tree as a `.tar.gz` | 1,540,124 bytes, about 1.47 MiB |
+| `pelican` binary (static, musl, stripped) | 3,289,760 bytes, about 3.14 MiB |
+| release tree from `scripts/stage.sh` | 3,395,846 bytes (`du -sb`), about 3.24 MiB |
+| that tree as a `.tar.gz` | about 1.5 MiB (1,547,399 bytes with plain `tar -czf`; the release tarball may differ slightly) |
 
 Needs Linux 6.5 or later with cgroup v2, on x86_64 or aarch64. The daemon
 checks for `SO_PEERPIDFD` (6.5) and `openat2` at startup and refuses to start
@@ -37,7 +37,7 @@ Releases are published as GitHub releases of the (private) `dev-dami/pelican`
 repository, so the download needs `gh` signed in with access to it. Set `VER`
 to the release version. `scripts/release.sh` names tarballs
 `pelican-<VER>-<arch>-linux.tar.gz`, where `<VER>` is `.version` in
-`build.zig.zon` (currently `0.6.0-alpha.1`).
+`build.zig.zon` (currently `0.1.1`).
 
 The steps download into a fresh temp dir, check the tarball against
 `sha256sums` before unpacking anything, and only then run the installer. Do
@@ -45,7 +45,7 @@ not pipe a download into a shell.
 
 ```sh
 set -eu
-VER=0.6.0-alpha.1
+VER=0.1.1
 NAME="pelican-$VER-$(uname -m)-linux"
 DIR="$(mktemp -d)"
 gh release download "v$VER" --repo dev-dami/pelican --dir "$DIR" \
@@ -216,7 +216,6 @@ into each instance (no copy). Install the CLIs on the host, then:
 [agents]
 claude = ""        # "" = found in the daemon's PATH; symlinks are resolved
 codex = ""         # the native binary; an npm wrapper (codex.js) is resolved
-turn_timeout = "10m"
 # max_tokens_per_day = 0    # per instance (all its sessions together), input + output tokens per UTC day (0 = no budget)
 
 [agents.creds]
@@ -231,6 +230,9 @@ openai_upstream = ""        # "" = codex_base_url, else https://api.openai.com/v
 # allow_http_loopback = false   # tests only: http:// to a loopback mock
 # extra_paths = ["POST /anthropic/v1/messages/batches"]   # more calls to forward
 # max_request_body = "8MiB"    # OpenAI bodies under a budget are buffered to send their new Content-Length; larger: 413
+
+[limits]
+turn_timeout = "10m"          # default for `pelican turn --timeout` (older configs: agents.turn_timeout, still read)
 ```
 
 #### Custom agents (`[agents.<name>]`)
@@ -663,13 +665,13 @@ hold new turns → fail a stalled turn. A live turn the pool starves (its
 almost no CPU progress) sends `<instance>.turn.stalled` after 20 s and,
 once no idle resident or older turn can give it room, fails after 120 s
 with `turn stalled: out of memory headroom (pool X MiB, instance ...)`
-instead of running to `agents.turn_timeout`. All keys apply live
+instead of running to `limits.turn_timeout`. All keys apply live
 (`pelican config set governor.max_live_turns=8`). `pelican status` shows
 `turns: live L/K`, the queue, the learned numbers and the PSI gate.
 `pelican turn --detach` returns once the turn is queued or started; follow it
 with `pelican await '<name>.*'`.
 
-### Services, exec and several sessions in one instance (v0.3, dx-env)
+### Services, exec and several sessions in one instance
 
 An agent instance is a full environment: start a dev server next to the
 agent, exec into it, and run more than one agent session:
@@ -2163,8 +2165,8 @@ and `BUILD-INFO`, and fails if an unpacked tree is over 300 MB.
 
 ## Open questions
 
-- Public release hosting: alpha releases are GitHub releases of the private repo.
+- Public release hosting: releases (the alpha tags and v0.1.1) are GitHub releases of the private repo.
 - Signed releases: until then, `sha256sums` is only as trustworthy as the
   server it came from.
-- License: alpha builds are all rights reserved; a license is chosen before
-  the first public release.
+- License: builds, v0.1.1 included, are all rights reserved; a license is
+  chosen before the first public release.
