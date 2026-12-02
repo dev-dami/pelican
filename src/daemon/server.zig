@@ -125,7 +125,9 @@ pub const Options = struct {
     restarts: u64 = 0,
     /// p6-api: the `[api] listen` socket (non-blocking), or -1; its bearer
     /// tokens (the server owns the slice, gpa) and the file they came
-    /// from (re-read on SIGHUP / config.reload; "" = never).
+    /// from (re-read on SIGHUP / config.reload; "" = never). The server
+    /// copies the path at init and re-takes it from the live config on
+    /// every reload; it never keeps a pointer into the config arena.
     api_fd: i32 = -1,
     api_tokens: api.Tokens = .{},
     api_tokens_file: []const u8 = "",
@@ -533,6 +535,8 @@ pub const Server = struct {
     /// p6-api: bearer tokens (gpa slice) and API connections open.
     api_tokens: api.Tokens = .{},
     api_open: usize = 0,
+    /// p6-api: owned copy (gpa) of the tokens-file path.
+    api_tokens_path: []u8 = &.{},
 
     pub fn init(gpa: std.mem.Allocator, backend: be.Backend, opts: Options) !Server {
         var l = try Loop.init();
@@ -546,6 +550,7 @@ pub const Server = struct {
         m.per_instance = opts.metrics_per_instance;
         m.restarts = opts.restarts;
         var s: Server = .{ .gpa = gpa, .backend = backend, .opts = opts, .loop = l, .started_ms = now, .next_tick = now + opts.tick_ms, .metrics = m, .mcache = .{ .arena = .init(gpa) }, .api_tokens = opts.api_tokens };
+        s.api_tokens_path = try gpa.dupe(u8, opts.api_tokens_file);
         s.loadLastResults();
         return s;
     }
@@ -594,6 +599,7 @@ pub const Server = struct {
         self.mcache.arena.deinit();
         self.gpa.free(self.mhttp);
         self.api_tokens.deinit(self.gpa);
+        self.gpa.free(self.api_tokens_path);
         self.loop.deinit();
     }
 
@@ -746,7 +752,7 @@ pub const Server = struct {
                         .ok => |note| self.log("SIGHUP: config reloaded{s}{s}", .{ if (note.len > 0) "; " else "", note }),
                         .fail => |f| self.log("SIGHUP: config reload failed ({s}): {s}", .{ f.code, f.message }),
                     }
-                    self.reloadApiTokens();
+                    self.reloadApiTokens(ar.allocator(), null);
                 },
                 else => {},
             }
@@ -892,6 +898,11 @@ pub const Server = struct {
             self.httpFail(c, 413, protocol.code.too_large, "request body larger than the protocol limit (1 MiB); send large data with upload.begin/upload.data");
             return false;
         }
+        if (self.tokenConns(c, tok.?.hash) >= api.perTokenCap(self.opts.api_max_conns)) {
+            self.log("client {d}: API request refused: token already holds {d} connection(s)", .{ c.id, api.perTokenCap(self.opts.api_max_conns) });
+            self.httpFail(c, 429, protocol.code.limit_reached, "this token already holds its share of the API connections (a quarter of api.max_connections); close one or wait");
+            return false;
+        }
         c.uid = tok.?.uid;
         c.gid = tok.?.gid;
         c.admin_token = tok.?.admin;
@@ -910,6 +921,20 @@ pub const Server = struct {
             self.queued(c);
         }
         return true;
+    }
+
+    /// Open authenticated API connections (other than `except`) of the
+    /// token with this hash.
+    fn tokenConns(self: *Server, except: *const Conn, hash: [32]u8) usize {
+        var n: usize = 0;
+        var it = self.conns.valueIterator();
+        while (it.next()) |cp| {
+            const c = cp.*;
+            const h = c.http orelse continue;
+            if (c == except or c.closing or h.state == .head or h.state == .done) continue;
+            if (std.mem.eql(u8, &c.token_hash, &hash)) n += 1;
+        }
+        return n;
     }
 
     fn processHttp(self: *Server, c: *Conn) void {
@@ -964,37 +989,64 @@ pub const Server = struct {
         self.onRequest(c, a, .{ .id = 1, .method = h.method, .params = params });
     }
 
-    /// SIGHUP / config.reload: read the tokens file again. A failed read
-    /// keeps the previous table (logged); connections whose token is gone
-    /// are dropped.
-    fn reloadApiTokens(self: *Server) void {
-        if (self.opts.api_fd < 0 or self.opts.api_tokens_file.len == 0) return;
+    /// SIGHUP / config.reload: re-take the tokens-file path from the live
+    /// config, then read the file again. Fail-closed: a failed read drops
+    /// every API token (logged) and every API connection, so a revocation
+    /// is never undone by an unreadable file; the next good reload restores
+    /// service. Connections whose token is gone, or whose uid, gid or admin
+    /// flag changed, are marked for close, never freed here: `current` is
+    /// the connection whose request is being handled (the handler still
+    /// answers it), and the reaper closes it after the response is out.
+    fn reloadApiTokens(self: *Server, a: std.mem.Allocator, current: ?*Conn) void {
+        if (self.opts.api_fd < 0) return;
+        if (self.backend.vt.api_tokens_file) |f| {
+            const np = f(self.backend.ptr, a);
+            if (np.len > 0 and !std.mem.eql(u8, np, self.api_tokens_path)) {
+                if (self.gpa.dupe(u8, np)) |d| {
+                    self.gpa.free(self.api_tokens_path);
+                    self.api_tokens_path = d;
+                } else |_| {
+                    // Never fall back to the old file: it may hold tokens
+                    // the new configuration revoked. Fail closed.
+                    self.log("api: out of memory taking the new tokens_file path; failing closed: all API tokens dropped until a reload succeeds", .{});
+                    var old = self.api_tokens;
+                    self.api_tokens = .{};
+                    old.deinit(self.gpa);
+                    self.dropStaleApiConns(&.{}, current);
+                    return;
+                }
+            }
+        }
+        if (self.api_tokens_path.len == 0) return;
         var diag: api.Diag = .{};
-        const fresh = api.loadFile(self.gpa, self.opts.api_tokens_file, &diag) catch |e| {
-            self.log("api: tokens not reloaded ({s}): {s}: {s}; keeping the previous table", .{ @errorName(e), self.opts.api_tokens_file, diag.text() });
+        const fresh = api.loadFile(self.gpa, self.api_tokens_path, &diag) catch |e| {
+            self.log("api: tokens not reloaded ({s}): {s}: {s}; failing closed: all API tokens dropped until a reload succeeds", .{ @errorName(e), self.api_tokens_path, diag.text() });
+            var old = self.api_tokens;
+            self.api_tokens = .{};
+            old.deinit(self.gpa);
+            self.dropStaleApiConns(&.{}, current);
             return;
         };
         var old = self.api_tokens;
         self.api_tokens = fresh;
         old.deinit(self.gpa);
-        self.log("api: {d} token(s) reloaded from {s}", .{ fresh.list.len, self.opts.api_tokens_file });
-        var gone: std.ArrayList(u32) = .empty;
-        defer gone.deinit(self.gpa);
+        self.log("api: {d} token(s) reloaded from {s}", .{ fresh.list.len, self.api_tokens_path });
+        self.dropStaleApiConns(fresh.list, current);
+    }
+
+    fn dropStaleApiConns(self: *Server, list: []const api.Token, current: ?*Conn) void {
         var it = self.conns.valueIterator();
         while (it.next()) |cp| {
             const c = cp.*;
             const h = c.http orelse continue;
-            if (h.state == .head or h.state == .done) continue;
-            var keep = false;
-            for (fresh.list) |t| {
-                if (std.mem.eql(u8, &t.hash, &c.token_hash) and t.uid == c.uid and t.admin == c.admin_token) keep = true;
-            }
-            if (!keep) gone.append(self.gpa, c.id) catch {};
+            if (h.state == .head or h.state == .done or c.closing) continue;
+            if (api.identityHeld(list, c.token_hash, c.uid, c.gid, c.admin_token)) continue;
+            self.log("client {d}: its API token was revoked or changed; closing", .{c.id});
+            if (current == null or c != current.?)
+                self.sendError(c, 1, protocol.code.permission_denied, "the API token was revoked or changed; connection closed");
+            c.closing = true;
+            self.syncInterest(c);
         }
-        for (gone.items) |id| if (self.conns.get(id)) |c| {
-            self.log("client {d}: its API token was revoked; dropped", .{id});
-            self.drop(c);
-        };
     }
 
     const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
@@ -2077,7 +2129,7 @@ pub const Server = struct {
             .config_reload => if (self.requireAdmin(c, req.id, "config_reload")) switch (self.backend.reload(a)) {
                 .fail => |f| self.sendFail(c, req.id, f),
                 .ok => |note| {
-                    self.reloadApiTokens();
+                    self.reloadApiTokens(a, c);
                     var o = Obj.init(a);
                     try o.boolean(a, "reloaded", true);
                     if (note.len > 0) try o.str(a, "note", note);
