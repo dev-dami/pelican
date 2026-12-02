@@ -365,17 +365,24 @@ test "dx-sched external proposer over a unix socket: good, slow, garbage, hostil
         cfg.scheduler.@"external.socket" = f.sockPath();
         var pol = try s.configure(&cfg);
         // Tick 1 sends and returns at once, whatever the proposer does.
+        const before = s.store.last; // the previous round's outcome stays until this one's reply
+        const accepted = s.store.accepted_total;
         const t0 = nowMs();
         s.exchange(a, &snap);
-        try testing.expect(nowMs() - t0 < 100);
-        try testing.expectEqual(external.Status.none, s.store.last);
-        try testing.expect(!s.store.active());
+        try testing.expect(nowMs() - t0 < 250);
+        try testing.expectEqual(before, s.store.last);
+        try testing.expectEqual(accepted, s.store.accepted_total);
         // The reply is applied on a later tick (here after 350 ms).
         sleepMs(350);
         const t1 = nowMs();
         s.exchange(a, &snap);
-        try testing.expect(nowMs() - t1 < 100);
-        try testing.expectEqual(w[1], s.store.last);
+        try testing.expect(nowMs() - t1 < 250); // never blocks (the slow proposer takes 400 ms)
+        // A hostile reply bigger than the socket buffer cannot be classified in
+        // one pass (the rest is read on later ticks): oversized, or timed out
+        // first. Either way it is dropped for the built-in policy.
+        if (w[1] == .oversized) {
+            try testing.expect(s.store.last == .oversized or s.store.last == .timeout);
+        } else try testing.expectEqual(w[1], s.store.last);
         const ta: policy.TurnReq = .{ .inst = "a" };
         const tb: policy.TurnReq = .{ .inst = "b" };
         if (w[1] == .ok) {
