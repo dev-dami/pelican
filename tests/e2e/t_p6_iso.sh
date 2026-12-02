@@ -218,8 +218,10 @@ fi
 stop_daemon
 
 # ---- run 2b: privileged helper, leaked fd 3 -----------------------------------
-write_config "privileged = true
-env = { ISO_PRIV_REPORT = \"$W/priv\", ISO_PARENT = \"$O/base\" }"
+# privileged is allowed only in the root-owned pelican.toml.
+write_config ""
+rm -f "$W/c/extensions.d/setsid.toml"
+printf '\n[extensions.setsid]\ncommand = ["%s"]\ntimeout = "3s"\nprivileged = true\nenv = { ISO_PRIV_REPORT = "%s", ISO_PARENT = "%s" }\n' "$H/iso-setsid" "$W/priv" "$O/base" >>"$W/c/pelican.toml"
 if start_daemon; then
   ok "daemon starts with a privileged helper"
   out="$(P spawn p1 -- /bin/true 2>&1)"; rc=$?
