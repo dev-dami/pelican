@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""pelican-mcp: an MCP server (stdio or HTTP) that lets Claude Code or Codex hand
+sub-agents to Pelican. Each sub-agent gets its own instance (user
+namespace, cgroup, netns, Landlock, seccomp) and runs one agent turn there.
+
+Tools:
+  spawn_agents  {agents: [{name, agent: claude|codex, task, model?}]}
+                spawns every instance that does not exist yet, runs all
+                the turns at once, waits, and returns one line per agent
+  hibernate     {names: [...]}  release the instances' RAM (state stays)
+  destroy       {names: [...]}
+  list_agents   {}
+
+Env: PELICAN (binary, default `pelican`) and the usual PELICAN_CONFIG_DIR,
+PELICAN_DATA_DIR, PELICAN_RUN_DIR. Stdlib only.
+
+  claude mcp add pelican -- /path/to/pelican-mcp
+  codex: [mcp_servers.pelican] command = "/path/to/pelican-mcp"
+
+With --http [HOST:]PORT it serves MCP over streamable HTTP (POST /mcp,
+JSON replies) instead, default 127.0.0.1. That is how an orchestrator
+that itself runs in a Pelican instance reaches it: a [networks.<name>]
+forward relays the port into the instance, and the orchestrator gets
+these four tools and nothing else of the daemon.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+PELICAN = os.environ.get("PELICAN", "pelican")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+CLAUDE_TOOLS = os.environ.get("PELICAN_MCP_CLAUDE_TOOLS", "Bash,Read,Write,Edit,Grep,Glob")
+CODEX_MODEL = os.environ.get("PELICAN_MCP_CODEX_MODEL", "gpt-5.1-codex")
+CLAUDE_MODEL = os.environ.get("PELICAN_MCP_CLAUDE_MODEL", "")
+# A Codex model catalog (JSON, {"models": [...]}) for models newer than the
+# CLI's bundled list: copied into each Codex instance and named in its
+# config through --settings, so the model keeps its tools.
+CODEX_CATALOG = os.environ.get("PELICAN_MCP_CODEX_CATALOG", "")
+CATALOG_IN = ".pelican-models.json"
+LOG = os.environ.get("PELICAN_MCP_LOG") == "1"  # --http: one stderr line per request method
+out_lock = threading.Lock()
+
+
+def send(msg):
+    with out_lock:
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+
+def pelican(*args, timeout=60):
+    p = subprocess.run([PELICAN, *args], capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def existing():
+    rc, out, _ = pelican("list")
+    names = set()
+    for line in out.splitlines()[1:]:
+        if line.strip():
+            names.add(line.split()[0])
+    return names
+
+
+def run_turn(a, res):
+    t0 = time.monotonic()
+    r = {"name": a["name"], "agent": a["agent"], "ok": False, "tools": 0, "tokens": 0, "msg": ""}
+    try:
+        p = subprocess.Popen([PELICAN, "turn", a["name"], a["task"], "--json"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        for line in p.stdout:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            kind = ev.get("topic", "").rsplit(".", 1)[-1]
+            pl = ev.get("payload") or {}
+            if kind == "tool_use":
+                r["tools"] += 1
+            elif kind == "usage" and pl.get("source") != "gateway":
+                r["tokens"] += int(pl.get("output_tokens") or 0)
+            elif kind == "result":
+                r["ok"] = bool(pl.get("ok"))
+                r["msg"] = (pl.get("message") or "").strip().replace("\n", " ")[:160]
+            elif "result" in ev and isinstance(ev["result"], dict):
+                r["ok"] = bool(ev["result"].get("ok"))
+                r["tools"] = ev["result"].get("tool_calls", r["tools"])
+        p.wait()
+    except Exception as e:  # report, never crash the server
+        r["msg"] = f"error: {e}"
+    r["secs"] = round(time.monotonic() - t0, 1)
+    res.append(r)
+
+
+def spawn_agents(args):
+    agents = args.get("agents") or []
+    if not agents:
+        return "no agents given", True
+    have = existing()
+    lines = []
+    for a in agents:
+        a["agent"] = a.get("agent", "claude")
+        if not NAME_RE.match(a.get("name", "")) or a["agent"] not in ("claude", "codex") or not a.get("task"):
+            return f"bad agent spec: {json.dumps(a)}", True
+        if a["name"] in have:
+            continue
+        cmd = ["spawn", a["name"], "--agent", a["agent"], "--image", args.get("image", "host")]
+        model = a.get("model") or (CODEX_MODEL if a["agent"] == "codex" else CLAUDE_MODEL)
+        if model:
+            cmd += ["--model", model]
+        if a["agent"] == "claude":
+            cmd += ["--tools", CLAUDE_TOOLS]
+        settings = None
+        if a["agent"] == "codex" and CODEX_CATALOG:
+            settings = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+            json.dump({"model_catalog_json": "/workspace/" + CATALOG_IN}, settings)
+            settings.close()
+            cmd += ["--settings", settings.name]
+        rc, _, err = pelican(*cmd)
+        if settings:
+            os.unlink(settings.name)
+        if rc != 0:
+            return f"spawn {a['name']} failed: {err.strip()}", True
+        if a["agent"] == "codex" and CODEX_CATALOG:
+            with open(CODEX_CATALOG, "rb") as f:
+                w = subprocess.run([PELICAN, "write", a["name"], CATALOG_IN], stdin=f, capture_output=True, text=True)
+            if w.returncode != 0:
+                return f"write {a['name']} {CATALOG_IN} failed: {w.stderr.strip()}", True
+    res = []
+    ths = [threading.Thread(target=run_turn, args=(a, res)) for a in agents]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    res.sort(key=lambda r: r["name"])
+    for r in res:
+        lines.append(f"{r['name']:<12} {r['agent']:<6} {'ok' if r['ok'] else 'FAIL':<4} "
+                     f"{r['tools']:>2} tools {r['tokens']:>5} tok {r['secs']:>5}s  {r['msg']}")
+    ok = sum(r["ok"] for r in res)
+    lines.append(f"{ok}/{len(res)} sub-agents succeeded, each in its own Pelican instance")
+    return "\n".join(lines), ok != len(res)
+
+
+def each(args, verb):
+    out = []
+    for n in args.get("names") or []:
+        rc, o, e = pelican(verb, n)
+        out.append(f"{n}: {(o or e).strip() or ('ok' if rc == 0 else 'failed')}")
+    return "\n".join(out) or "no names given", False
+
+
+def list_agents(_):
+    rc, o, e = pelican("list")
+    return (o or e).strip(), rc != 0
+
+
+NAMES = {"type": "object", "properties": {"names": {"type": "array", "items": {"type": "string"}}}, "required": ["names"]}
+TOOLS = [
+    {"name": "spawn_agents",
+     "description": "Run sub-agents in parallel, each in its own isolated Pelican instance "
+                    "(claude or codex CLI, one turn each). Returns one result line per agent.",
+     "inputSchema": {"type": "object", "properties": {
+         "agents": {"type": "array", "items": {"type": "object", "properties": {
+             "name": {"type": "string", "description": "instance name, [a-z0-9-]"},
+             "agent": {"type": "string", "enum": ["claude", "codex"]},
+             "task": {"type": "string"},
+             "model": {"type": "string"}}, "required": ["name", "task"]}},
+         "image": {"type": "string"}}, "required": ["agents"]}},
+    {"name": "hibernate", "description": "Hibernate instances: free their RAM, keep files and sessions.", "inputSchema": NAMES},
+    {"name": "destroy", "description": "Destroy instances and their workspaces.", "inputSchema": NAMES},
+    {"name": "list_agents", "description": "List Pelican instances and their states.", "inputSchema": {"type": "object", "properties": {}}},
+]
+HANDLERS = {"spawn_agents": spawn_agents, "hibernate": lambda a: each(a, "hibernate"),
+            "destroy": lambda a: each(a, "destroy"), "list_agents": list_agents}
+
+
+def reply(msg):
+    """The JSON-RPC reply to one message, or None for a notification."""
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        pv = (msg.get("params") or {}).get("protocolVersion", "2025-06-18")
+        return {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": pv,
+                     "capabilities": {"tools": {}}, "serverInfo": {"name": "pelican", "version": "0.6"}}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        p = msg.get("params") or {}
+        h = HANDLERS.get(p.get("name"))
+        if not h:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown tool"}}
+        try:
+            text, err = h(p.get("arguments") or {})
+        except Exception as e:
+            text, err = f"error: {e}", True
+        return {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": err}}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if mid is not None and method:
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}}
+    return None
+
+
+def handle(msg):
+    r = reply(msg)
+    if r is not None:
+        send(r)
+
+
+def serve_http(addr):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    host, _, port = addr.rpartition(":")
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body=b"", ctype="application/json", extra=()):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in extra:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path.split("?")[0].rstrip("/") not in ("/mcp", ""):
+                return self._send(404)
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                msg = json.loads(self.rfile.read(n) or b"null")
+            except ValueError:
+                return self._send(400)
+            msgs = msg if isinstance(msg, list) else [msg]
+            if LOG:
+                for m in msgs:
+                    if isinstance(m, dict) and m.get("method"):
+                        sys.stderr.write(f"{time.strftime('%H:%M:%S')} {self.client_address[0]} {m['method']}\n")
+                        sys.stderr.flush()
+            out = [r for r in (reply(m) for m in msgs if isinstance(m, dict)) if r is not None]
+            if not out:
+                return self._send(202)
+            sid = [("Mcp-Session-Id", "pelican")] if any(m.get("method") == "initialize" for m in msgs if isinstance(m, dict)) else []
+            body = json.dumps(out if isinstance(msg, list) else out[0]).encode()
+            self._send(200, body, extra=sid)
+
+        def do_GET(self):
+            self._send(405, extra=[("Allow", "POST")])
+
+        def do_DELETE(self):
+            self._send(200)
+
+    srv = ThreadingHTTPServer((host or "127.0.0.1", int(port)), H)
+    srv.daemon_threads = True
+    srv.serve_forever()
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--http":
+        return serve_http(sys.argv[2])
+    live = []
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        # tools/call blocks for the whole swarm: answer it on a thread so pings still get through
+        t = threading.Thread(target=handle, args=(msg,), daemon=True)
+        t.start()
+        live.append(t)
+    for t in live:  # stdin closed: finish the calls already taken
+        t.join()
+
+
+if __name__ == "__main__":
+    main()

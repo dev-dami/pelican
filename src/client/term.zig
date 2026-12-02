@@ -112,9 +112,20 @@ const Input = struct {
         _ = in.c.call(a, .proc_resize, o.value()) catch {};
     }
 
+    /// Monotonic milliseconds.
+    fn nowMs() i64 {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    }
+
     fn run(in: *Input) void {
         var last = if (in.tty) winSize(0) else null;
         var buf: [4096]u8 = undefined;
+        // The input connection carries nothing while nobody types: ping it
+        // well inside the daemon's idle_connection_ms, or the daemon closes
+        // it and the session ends mid-run.
+        var last_call = nowMs();
         while (true) {
             var ar = std.heap.ArenaAllocator.init(in.gpa);
             defer ar.deinit();
@@ -125,7 +136,14 @@ const Input = struct {
             };
             var pfd = [1]linux.pollfd{.{ .fd = 0, .events = linux.POLL.IN, .revents = 0 }};
             const pr = linux.poll(&pfd, 1, 250);
-            if (linux.errno(pr) != .SUCCESS or pr == 0) continue;
+            if (linux.errno(pr) != .SUCCESS or pr == 0) {
+                if (nowMs() - last_call >= keepalive_ms) {
+                    _ = in.c.call(a, .ping, protocol.Obj.init(a).value()) catch {};
+                    last_call = nowMs();
+                }
+                continue;
+            }
+            last_call = nowMs();
             const n = linux.read(0, &buf, buf.len);
             if (linux.errno(n) == .INTR) continue;
             if (linux.errno(n) != .SUCCESS or n == 0) {
@@ -145,6 +163,9 @@ const Input = struct {
         }
     }
 };
+
+/// Below every idle_connection_ms a deployment would plausibly set (default 60 s).
+const keepalive_ms: i64 = 15_000;
 
 fn onChunk(_: ?*anyopaque, m: protocol.Message) void {
     switch (m) {
