@@ -1,6 +1,6 @@
 # Pelican Core
 
-> Codename: **Project Sail**. Alpha: tagged pre-releases, `v0.5.0-alpha.1` is the latest.
+> Codename: **Project Sail**. Alpha: tagged pre-releases, `v0.6.0-alpha.1` is the latest.
 
 **Pelican Core is a programmable, elastic execution runtime optimized for AI agents, written in Zig.** It turns ordinary Linux servers into elastic pools of persistent, isolated environments (an agent, a terminal, a dev server, any process you bring), with event-driven scheduling, dynamic resource allocation and automatic hibernation. You define how your instances behave. Pelican Core decides when and where they run.
 
@@ -181,8 +181,8 @@ scraper holding the `[metrics] token_file` bearer token; see
 
 ## Status
 
-Alpha, `v0.5.0-alpha.1`. One static binary (about 3 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
+Alpha, `v0.6.0-alpha.1`. One static binary (about 3 MiB, Zig 0.16, musl) runs the daemon and the CLI, as root under systemd or rootless in user mode.
 
-Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`/`restore`/`fork`, `hibernate`/`resume`, `destroy`, `list`/`status`, `top`/`metrics`, `config`, `image`, `doctor`. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
+Working end to end: `spawn`, `exec`, `read`/`write`, `emit`/`await`, `[actions]` rules, `checkpoint`/`restore`/`fork`, `hibernate`/`resume`, `destroy`, `list`/`status`, `top`/`metrics`, `config`, `image`, `doctor`, `turn` (Claude Code, Codex and any `[agents.<name>]` adapter), named processes and terminals (`proc`, `term`), lifecycle policies, resource profiles, scheduler policies, the secrets gateway, port forwarding and project networks, checkpoint export/import and workspace offload through a storage backend (local or S3), an HTTP orchestration API (`[api]`), and extension isolation backends. Isolation runs in three rungs (`full` as root, `light` rootless, `limits_only`) and `pelican doctor` reports which one you get and why.
 
 Known open issues are tracked by the maintainers; install steps are in [docs/INSTALL.md](docs/INSTALL.md). Open questions: license (alpha builds are all rights reserved) and public release hosting.
