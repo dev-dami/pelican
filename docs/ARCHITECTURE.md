@@ -1,6 +1,6 @@
 # Pelican Core (codename Project Sail): architecture
 
-> Status: proposal. Numbers below are stretch targets, not measurements.
+> Status: the design behind v0.1.1. Most of it is built; sections that describe later work say so. Numbers are stretch targets, not measurements, unless a section says it measured them. The current positioning (a programmable execution runtime, an instance is an environment) is [ADR 0002](adr/0002-programmable-runtime.md).
 
 Sail aims to be the **Pi of self-hosted agent execution infrastructure**: a minimal, extensible, event-driven execution runtime written entirely in Zig. It can run thousands of persistent coding-agent instances within a hardware budget the user sets.
 
@@ -695,23 +695,22 @@ For Claude Code and Codex agents, eviction takes the form of per-turn exec: no p
 | scheduled | no | – | each `schedule` tick | hibernate |
 | manual | no | never | explicit `resume` only | keep |
 
-## 10. Repository layout (target)
+## 10. Repository layout
+
+The first design sketched a deeper tree (`core/`, `memory/`, `resources/`,
+`networking/`, ...). The code that shipped is flatter: one directory per
+module under `src/`, each with a `root.zig` as its only public entry point.
 
 ```
 src/
-  core/ runtime/
-  instance/{execution,isolation,lifecycle,capabilities}/
-  memory/{pool,governor,accounting,borrowing,pressure}/
-  resources/{cpu,storage,network,limits}/
-  scheduler/
-  events/{loop,queue,journal,dispatch}/
-  actions/
-  checkpoint/{snapshot,restore,compression,eviction}/
-  filesystem/ images/ extensions/ networking/ security/
-  configuration/ telemetry/ protocol/ api/ cli/
-system/{kernel,init,rootfs,toolchains}/
-extensions/ examples/ benchmarks/ tests/ docs/
+  main.zig ctx.zig
+  platform/ config/ cgroup/ isolation/ instance/ store/ events/ actions/
+  governor/ protocol/ daemon/ client/ extensions/ images/ agents/ egress/ cli/
+packaging/ scripts/ examples/ tests/{e2e,mock,soak}/ contrib/swarm/ docs/
 ```
+
+[DEV.md](DEV.md) has the module map: what each directory owns and the seam
+rules between them.
 
 One project, one Zig codebase, one distributed binary that can launch its own worker processes.
 

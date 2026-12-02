@@ -13,7 +13,7 @@ zig build test -Dtest-filter=governor       # only tests whose name contains the
 zig build -Dcommit=$(git rev-parse --short HEAD)   # stamp the commit into `pelican version -v`
 zig build e2e                               # tests/e2e/t_*.sh against zig-out/bin/pelican
 bash tests/e2e/run.sh [filter]              # same, by hand; honours $PELICAN
-zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl   # static release, ~150 KB
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl   # static release, about 3 MiB
 zig build -Doptimize=ReleaseSmall -Dtest-hooks=true              # release + fault-injection hooks
 ```
 
@@ -21,7 +21,7 @@ Fault-injection hooks (`PELICAN_TEST_CRASH_AT=spawn`, used by
 `t_jf2turn_restart.sh`) are compiled in only with `-Dtest-hooks`, which
 defaults to on for Debug builds and off for every release build.
 
-Run all four before you hand work back. On this shared host build with
+Run all four before you hand work back. On a small shared host, build with
 `zig build -j2` to cap memory.
 
 Running a daemon by hand (never against the real `/sys/fs/cgroup/pelican`):
@@ -49,14 +49,17 @@ those succeeded) increases, admits, parent. A cgroup that cannot be removed
 keeps its instance recorded so destroy can be retried. Per-instance memory
 lives in an arena freed on destroy.
 
-## Reference notes (gitignored, on this host only)
+## Reference notes
 
-- `/root/sail.work/.bench/notes/zig016.md`: Zig 0.16 std cheatsheet. Every snippet compiled here.
-- `/root/sail.work/.bench/notes/isolation.md`: isolation recipe for root and rootless, proven on this host, and the rung ladder `full | light | limits_only`.
+The maintainers keep a Zig 0.16 std cheatsheet and the isolation recipe
+(root and rootless, and the rung ladder `full | light | limits_only`) in
+local, gitignored notes under `.bench/notes/`. They are not part of the
+repository; the rung ladder itself is documented in
+[INSTALL.md](INSTALL.md#isolation-rungs).
 
 ## Module map and ownership
 
-One future worker per directory. A worker edits only its own directory.
+Each directory is one module with one owner. A change stays inside the module it belongs to; the integrator files below join them.
 
 | Dir | Owns | CLI it serves |
 | --- | --- | --- |
@@ -74,6 +77,7 @@ One future worker per directory. A worker edits only its own directory.
 | `src/client/` | socket client, argv to params | spawn exec turn read write emit await checkpoint hibernate resume destroy list status, `config reload` |
 | `src/extensions/` | extension host (portable, declarative); `isolation.zig` resolves an `[isolation] backend` extension | |
 | `src/images/` | rootfs layers | `image` |
+| `src/egress/` | egress proxy and its destination policy, credential and secrets gateway, port and forward relays | `port` |
 | `src/agents/` | per-turn argv/env/home files for Claude Code and Codex, bounded stdout parser (pure: no spawning) | `turn` (via src/daemon/turn.zig) |
 | `src/cli/` | usage, version, flag parsing | `version`, `help` |
 

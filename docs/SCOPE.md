@@ -15,7 +15,7 @@ Problem: a server per agent is wasteful. Idle agents should hold no RAM, and Sai
 - M0: read `[host]`, create the `sail` cgroup with a 6GiB limit, run spawn/exec/destroy. Bench: raw start warm <25ms, cold <100ms; overhead <10MiB.
 - M1: read/write/checkpoint, and register 1,000 dormant instances. Bench: register <1ms, metadata <16KiB.
 - M2: emit/await, journal, `[actions]` (§5). Bench: in-memory dispatch <100µs and 100k ev/s; durable throughput reported separately (20k/s [assumed]).
-- M3: governor plus evict/resume. Demo: 1,000 instances in 6GiB, about 23 active (§3). Bench: session resume <50ms; process restore N/A.
+- M3: governor plus evict/resume. Target: 1,000 instances in 6GiB, about 23 active (§3). Bench: session resume <50ms; process restore N/A.
 - M4: Portable and Declarative extensions; review→fix→test chain runs end to end. Bench: env ready <500ms; agent start vs raw start.
 
 ## (d) Isolation [assumed choice]
