@@ -194,8 +194,8 @@ exactly one final response. Events and chunks for that request come before it.
 gets `handshake_required`.
 
 ```
-> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.5.0-alpha.1"}}
-< {"v":1,"id":1,"result":{"server":"pelican 0.5.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
+> {"v":1,"id":1,"method":"hello","params":{"version":1,"client":"pelican 0.6.0-alpha.1"}}
+< {"v":1,"id":1,"result":{"server":"pelican 0.6.0-alpha.1","version":1,"max_line":1048576,"max_data":524288,"max_raw":16777216}}
 ```
 
 A v0.3 daemon adds `features` to the reply: the names of the optional
@@ -262,7 +262,7 @@ Sizes are in bytes and durations in milliseconds.
 
 ```
 > {"v":1,"id":3,"method":"status"}
-< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.5.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
+< {"v":1,"id":3,"result":{"daemon":{"pid":4242,"version":"0.6.0-alpha.1","uptime_ms":812,"socket":"/run/pelican/pelican.sock","connections":1,"waiters":0},
    "mode":"root","rung":"full","budget":6442450944,"used":73400320,"active":1,"total":3,"data_dir":"/var/lib/pelican",
    "degraded":["store: journal unavailable (not implemented); events are not durable"],
    "launch":{"ok":true}}}
@@ -841,7 +841,7 @@ cgroup leaf of the instance group: `p-<name>` (named processes), `x-<seq>`
 
 | method | params | result |
 |---|---|---|
-| `proc.start` | `instance`, `name` (`[a-z0-9-]{1,32}`; not `main`, `init`, `x-*`, `t-*`, `a-*`), `argv`, `env?` (`["K=V"]`), `cwd?` (relative to /workspace), `restart?` (`never` \| `on-failure` \| `always`), `pty?` (`{rows, cols}`, 1..1000: a terminal; never restarted) | `{instance, proc, state:"running"}` |
+| `proc.start` | `instance`, `name` (`[a-z0-9-]{1,32}`; not `main`, `init`, `x-*`, `t-*`, `a-*`), `argv`, `env?` (`["K=V"]`), `cwd?` (relative to /workspace), `restart?` (`never` \| `on-failure` \| `on-resume` \| `always`; `on-resume` and `always` also start it again when a hibernated instance is resumed, unless it was stopped with `proc.signal` TERM/KILL or exited 0 by itself (`always` restarts even that)), `pty?` (`{rows, cols}`, 1..1000: a terminal; never restarted) | `{instance, proc, state:"running"}` |
 | `proc.list` | `instance` | `{procs:[{name, kind, state, pid?, started_ms?, exit_code?, signal?, attached, restarts, output_bytes, adopted?, tty?}]}`; the program (`main`) or anchor (`init`) first |
 | `proc.resize` | `instance`, `proc`, `rows`, `cols` (1..1000) | `{}`; a terminal only |
 | `proc.attach` (streamed) | `instance`, `proc`, `since?` (byte offset in the output ring) | `chunk`s (`stdout`; stdout and stderr interleaved), then `{exit_code, signal?, offset}` once the process exited and its output went out. Closing the connection detaches; the process runs on. A durable exec of that name (feature `durable`) is attached first. The attach is bound to the process it found: ownership is checked again on every output pump (`permission_denied` ends it), a process re-created under the same name is never streamed to it (`not_found` ends it), and destroying or hibernating the instance ends it with `{ended: "destroyed"\|"hibernated", offset}`. |
@@ -1005,6 +1005,26 @@ agent.json) under `<data>/instances/<name>/checkpoints/<checkpoint>/`.
   `{instance, from, checkpoint?}`.
 - `list` rows carry `checkpoints` and `checkpoint_bytes` when an instance has
   any; `status` details have a `checkpoints: N (bytes)` line.
+- `checkpoint` `op: "export"` / `"import"` (card p6-store, `[storage]`):
+  the object is keyed by the instance's store identity (`instance_id`,
+  never reused), not its name. Export answers `{name, checkpoint, backend,
+  key, sha256, bytes, files, checkpoint_bytes, state: "exported"}`. Import
+  is refused with `permission_denied` when the export's recorded owner is
+  not the caller (admins excepted), `invalid_state` when the object's size
+  or sha256 differ from its integrity record, `limit_reached` when it does
+  not fit the storage budgets (checked before downloading), `bad_params`
+  for an archive with device nodes / fifos or bad paths.
+- p6-store: `list` / `status` rows carry `offload` (`"offloaded"` or
+  `"transferring"`), `offload_bytes` and `offload_backend` when the
+  instance's trees are on (or going to) the storage backend; the CLI's
+  STATE column then shows that word. Ops on a `transferring` instance
+  answer `busy`; exec, processes, `read`, `write` and uploads into an
+  offloaded one answer `invalid_state` (resume first).
+- p6-store: `resume` of an offloaded instance and `checkpoint` `export` /
+  `import` reply when their transfer is done (it runs on a daemon worker;
+  other connections are served meanwhile). The connection that asked reads
+  no further request until that reply is sent, so pipelined requests keep
+  their order.
 
 ### port.forward, port.close, port.list (feature `ports`, card dx-net)
 
@@ -1105,6 +1125,110 @@ running daemon".
 Admin-only (root or the daemon's euid). This is a graceful stop, the same as `SIGTERM`: every instance is
 checkpointed and stopped, pending awaits and execs end with `shutting_down`,
 and the socket and PID file are removed.
+
+## HTTP API (card p6-api)
+
+The same v1 protocol over HTTP/1.1, for an external control plane (a
+scheduler, a CI system, a web backend). It is a front onto the daemon's
+request dispatch, not a second implementation: a bearer token maps to a uid
+and the caller has exactly the authority of a socket peer with that uid. The
+owner checks (`permission_denied` on someone else's instance), the admin-only
+methods, limits, admission and error codes are the socket's own. Source:
+`src/daemon/api.zig` (parser, tokens, framing) and the connection handling in
+`src/daemon/server.zig`.
+
+Off by default. Turn it on in `pelican.toml` (read at daemon start):
+
+```toml
+[api]
+listen = "127.0.0.1:7070"                 # or "[::1]:7070" or "unix:/run/pelican/api.sock"
+tokens_file = "/etc/pelican/api-tokens"   # default
+max_connections = 64                      # API connections open at once
+```
+
+| Item | Value |
+| --- | --- |
+| `listen` | `""` (off), `127.0.0.1:PORT`, `[::1]:PORT` (any loopback address) or `unix:/absolute/path`. A unix socket is created mode `0600` |
+| Non-loopback TCP | Refused when the config loads (`pelican config` / daemon start), with a message to put a TLS-terminating reverse proxy in front (nginx, Caddy, envoy). The daemon has no TLS server, so a bearer token must never cross a network in clear text |
+| `tokens_file` | One line per token: `<sha256 hex of the token> <uid> [admin]`; `#` comments and blank lines are skipped. The file must be a regular file (no symlink) owned by the daemon user with mode `0600`; otherwise the API stays off and the daemon logs why. A malformed line refuses the whole file. Re-read on `SIGHUP` and `pelican config reload`: the path is taken from the live config on each reload. Fail-closed: a failed re-read (unreadable, unsafe, malformed) drops every API token and connection (logged) until a later reload succeeds, so a revocation is never undone by a broken file. Connections whose token disappeared, or whose uid, gid or `admin` flag changed, are closed after the request in flight is answered (an admin who revokes their own token still gets the reload reply). One token may hold at most a quarter of `max_connections` (min 1) connections open; more get `429` `limit_reached` |
+| Making a token | `tok=$(head -c32 /dev/urandom \| base64 \| tr '+/' '-_' \| tr -d '=\n')`, then `printf '%s 1000\n' "$(printf %s "$tok" \| sha256sum \| cut -d' ' -f1)" >> /etc/pelican/api-tokens`. The daemon keeps only hashes; the caller keeps the token |
+| `uid` | The identity the token acts as. Instances it spawns are owned by that uid; it may touch only those (and see only events for those). Tokens for the same uid are equivalent |
+| `admin` | Admin authority (the same as root or the daemon user on the socket: every instance, `config.reload`, `shutdown`, `status` of the whole host), whatever the uid. Use it sparingly |
+| Token check | The presented token is hashed and compared in constant time against every entry |
+| Peer checks | The socket's `SO_PEERCRED` and sandbox checks do not apply: the token is the identity. Keep the tokens file private; an instance never sees it |
+
+### Requests
+
+```
+POST /v1/<method>          JSON object body = the request's params
+GET  /v1/health            no token; {"result":{"version":"0.6.0-alpha.1"}}
+```
+
+`<method>` is the wire name: `spawn`, `exec`, `list`, `proc.attach`,
+`config.reload`, `upload.data`, ... (every method in [Methods](#methods)
+except `upload.raw`; `write` takes its bytes as base64 `data`, not
+`raw_len`). Send `Authorization: Bearer <token>`. An empty body means no
+params. One request per connection (`Connection: close`).
+
+```sh
+curl -s -H "Authorization: Bearer $TOK" -d '{"name":"w1"}' http://127.0.0.1:7070/v1/spawn
+# {"result":{"name":"w1", ...}}
+curl -s -H "Authorization: Bearer $TOK" -d '{"name":"w1","argv":["echo","hi"]}' http://127.0.0.1:7070/v1/exec
+# {"chunk":{"stream":"stdout","data":"aGkK"}}
+# {"result":{"exit_code":0}}
+curl -s --unix-socket /run/pelican/api.sock -H "Authorization: Bearer $TOK" http://x/v1/list -d ''
+```
+
+### Responses
+
+- A method with one answer: `200 {"result":...}`, or an error status with
+  `{"error":{"code":"...","message":"..."}}`. The `code` is the socket's
+  ([Errors](#errors)); the HTTP status is derived from it:
+
+  | Status | Codes |
+  | --- | --- |
+  | 400 | `bad_request`, `bad_params`, `version_mismatch`, `handshake_required` |
+  | 403 | `permission_denied`, `peer_rejected` |
+  | 404 | `not_found`, `unknown_method` |
+  | 409 | `exists`, `invalid_state`, `no_program`, `not_applied`, `apply_pending` |
+  | 413 | `too_large`, `line_too_long` |
+  | 422 | `unsupported` |
+  | 429 | `limit_reached` |
+  | 500 | `internal` |
+  | 501 | `not_implemented` |
+  | 502 | `turn_failed` |
+  | 503 | `busy`, `shutting_down` |
+  | 504 | `timeout` |
+
+  HTTP-only errors, with the same body shape: `401 unauthorized` (no or
+  unknown token; `WWW-Authenticate: Bearer`), `405 method_not_allowed`,
+  `408 timeout` (request not complete in 10 s), `431 head_too_large`,
+  `501 not_implemented` (a request `Transfer-Encoding`).
+- A streamed method (`turn`, `await`, `exec`, `proc.attach`, anything that
+  sends events or chunks before its result): `200` with
+  `Content-Type: application/x-ndjson`, no `Content-Length`, body closed at
+  the end. Each line is the socket's message without `v` and `id`:
+  `{"event":{"topic":...,"source":...,"seq":...,"payload":...}}`,
+  `{"chunk":{"stream":"stdout","data":"<base64>"}}`, and a last
+  `{"result":...}` or `{"error":...}` line. Once streaming has started the
+  status is already 200, so a failure arrives as that final `error` line.
+  Hanging up cancels the request as a socket disconnect would (the
+  connection's `on_disconnect` default applies).
+
+### Limits
+
+| Item | Value |
+| --- | --- |
+| Request head | 8 KiB; strict parsing (CRLF, no query string, one `Content-Length`, no chunked request bodies) |
+| Request body | 1 MiB less the envelope (the protocol's `max_line`); larger gets `413` before the body is read. Send big data with `upload.begin` / `upload.data` |
+| Whole request | 10 s from connect (head and body); a slow sender gets `408` |
+| Connections | `[api] max_connections` (default 64); more get `503 busy`. Counted in the daemon's `limits.max_connections` too |
+| Body nesting | The same depth bound as a socket line's params |
+| `Expect: 100-continue` | Answered, so `curl` with a big body does not stall |
+
+A token does not expire and there is no rate limit per token: put those in
+the proxy. Failed attempts are logged (`API request refused`) without the
+token.
 
 ## Daemon lifecycle
 

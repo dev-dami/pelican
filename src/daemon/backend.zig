@@ -124,6 +124,12 @@ pub const InstanceRow = struct {
     /// dx-secrets: its unique id (instance: grants) and recorded project.
     iid: []const u8 = "",
     project: []const u8 = "",
+    /// p6-store: "offloaded" (its trees are on the storage backend) or
+    /// "transferring" (an offload is running); "" = local. With the
+    /// archive's size and the backend.
+    offload: []const u8 = "",
+    offload_bytes: u64 = 0,
+    offload_backend: []const u8 = "",
 };
 
 pub const SpawnSpec = struct {
@@ -294,6 +300,9 @@ pub const TurnSlots = struct {
     kind_bound: bool = false,
 };
 
+/// A turn a lifecycle schedule tick asks for.
+pub const SchedTurn = struct { name: []const u8, prompt: []const u8 };
+
 /// Turn admission: a queued turn's instance check (Backend.turn_check).
 pub const TurnCheck = struct {
     /// Why the turn cannot run (not an agent instance, hibernated, storage
@@ -445,7 +454,9 @@ pub const Lifecycle = enum { checkpoint, hibernate, @"resume", destroy };
 
 /// User checkpoints (card d5-fork): `checkpoint` (create, list, rm),
 /// `restore` and `fork`.
-pub const SnapshotOp = enum { create, list, rm, restore, fork };
+/// p6-store: `export` / `import` move a checkpoint to / from the
+/// StorageBackend ([storage]) as instances/<id>/checkpoints/<name>.tar.zst.
+pub const SnapshotOp = enum { create, list, rm, restore, fork, @"export", import };
 
 pub const SnapshotRequest = struct {
     op: SnapshotOp,
@@ -456,7 +467,26 @@ pub const SnapshotRequest = struct {
     /// fork: the new instance.
     new_name: ?[]const u8 = null,
     caller: Caller,
+    /// p6-store: the server's token for a deferred reply (export, import);
+    /// 0 = the op answers now (it may block).
+    token: u64 = 0,
 };
+
+/// p6-store: an op answered `.fail` with this code started work on a
+/// worker thread; its reply comes later from `deferred_take` with the
+/// request's token (never sent to a client as is).
+pub const deferred_code = "_deferred";
+
+pub fn deferred(comptime T: type) Outcome(T) {
+    return .{ .fail = .{ .code = deferred_code, .message = "" } };
+}
+
+pub fn isDeferred(f: ErrorBody) bool {
+    return std.mem.eql(u8, f.code, deferred_code);
+}
+
+/// p6-store: a finished deferred op: the reply to the request with `token`.
+pub const DeferredDone = struct { token: u64, result: Outcome(std.json.Value) };
 
 pub const Status = struct {
     mode: []const u8,
@@ -655,6 +685,10 @@ pub const Backend = struct {
         /// Output of `proc` from byte offset `since` (at most `max`).
         proc_read: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, proc: []const u8, since: u64, max: usize, serial: u64) Outcome(ProcChunk) = null,
         /// An attach began (up) or ended (down): bookkeeping only.
+        /// p6-api: the live `[api] tokens_file`, copied into `arena` (the
+        /// config arena is freed on reload, so the server never keeps a
+        /// borrowed path). null = no API config to ask.
+        api_tokens_file: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const u8 = null,
         proc_attached: ?*const fn (ptr: *anyopaque, instance: []const u8, proc: []const u8, serial: u64, up: bool) void = null,
         /// dx-env (feature `sessions`).
         session_open: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, instance: []const u8, spec: SessionOpen) Outcome(void) = null,
@@ -681,6 +715,21 @@ pub const Backend = struct {
         /// dx-sched: the queued turns, handed over before each tick (what
         /// an external proposer sees). null = not needed.
         sched_queue: ?*const fn (ptr: *anyopaque, q: []const sched_external.QueuedTurn) void = null,
+        /// p6-store: deferred replies. `deferred_fd`: an fd that turns
+        /// readable when a deferred op finished (-1 = none); the server
+        /// then calls `deferred_take` for the replies (allocated in
+        /// `arena`). `resume_async`: `resume` that may answer
+        /// `deferred(...)` (a download from the storage backend runs on a
+        /// worker); its later reply is the result object. null = none.
+        deferred_fd: ?*const fn (ptr: *anyopaque) i32 = null,
+        deferred_take: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const DeferredDone = null,
+        resume_async: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator, name: []const u8, token: u64) Outcome(std.json.Value) = null,
+        /// p6-fix: a plain exec on `name` ended (its writes are measured on
+        /// the next storage tick, like a turn's). null = nothing to do.
+        exec_ended: ?*const fn (ptr: *anyopaque, name: []const u8) void = null,
+        /// p6-fix: scheduled agent turns (lifecycle `turn`) due now; the
+        /// server queues each as a detached turn. null = none.
+        take_sched_turns: ?*const fn (ptr: *anyopaque, arena: std.mem.Allocator) []const SchedTurn = null,
     };
 
     pub fn turnOrder(b: Backend) ?sched_policy.TurnOrder {
@@ -690,6 +739,14 @@ pub const Backend = struct {
     pub fn turnMeta(b: Backend, a: std.mem.Allocator, name: []const u8) sched_policy.TurnMeta {
         const f = b.vt.turn_meta orelse return .{};
         return f(b.ptr, a, name);
+    }
+    pub fn takeSchedTurns(b: Backend, a: std.mem.Allocator) []const SchedTurn {
+        const f = b.vt.take_sched_turns orelse return &.{};
+        return f(b.ptr, a);
+    }
+    pub fn execEnded(b: Backend, name: []const u8) void {
+        const f = b.vt.exec_ended orelse return;
+        f(b.ptr, name);
     }
     pub fn schedQueue(b: Backend, q: []const sched_external.QueuedTurn) void {
         const f = b.vt.sched_queue orelse return;

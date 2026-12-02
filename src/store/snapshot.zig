@@ -117,7 +117,7 @@ pub const Error = error{ OutOfMemory, TooManyEntries, TooDeep, OverBudget, NoSpa
 const FICLONE: u32 = 0x40049409; // _IOW(0x94, 9, int)
 const dir_flags: linux.O = .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
 
-fn errOf(r: usize) Error {
+pub fn errOf(r: usize) Error {
     return switch (linux.errno(r)) {
         .NOSPC, .DQUOT => error.NoSpaceLeft,
         .ACCES, .PERM => error.AccessDenied,
@@ -152,13 +152,13 @@ pub fn makeDir(parent: i32, name: [*:0]const u8, mode: u32) Error!i32 {
 const Dirent = extern struct { ino: u64, off: i64, reclen: u16, type: u8 };
 
 /// Iterates the names of an open dir (getdents64); skips "." and "..".
-const DirIter = struct {
+pub const DirIter = struct {
     fd: i32,
     buf: []u8,
     n: usize = 0,
     pos: usize = 0,
 
-    fn next(it: *DirIter) Error!?[:0]const u8 {
+    pub fn next(it: *DirIter) Error!?[:0]const u8 {
         while (true) {
             if (it.pos >= it.n) {
                 const r = linux.getdents64(it.fd, it.buf.ptr, it.buf.len);
@@ -204,7 +204,7 @@ const path_flags: linux.O = .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }
 
 /// Open `name` beneath `dir` as O_PATH (no symlink followed, no device
 /// driver opened, no fifo blocked on) and return the fd + its metadata.
-fn openPath(dir: i32, name: [*:0]const u8) Error!struct { fd: i32, stx: linux.Statx } {
+pub fn openPath(dir: i32, name: [*:0]const u8) Error!struct { fd: i32, stx: linux.Statx } {
     const r = linux.openat(dir, name, path_flags, 0);
     if (!ok(r)) return errOf(r);
     const fd: i32 = @intCast(r);
@@ -218,7 +218,7 @@ fn openPath(dir: i32, name: [*:0]const u8) Error!struct { fd: i32, stx: linux.St
 /// Reopen the inode an O_PATH fd holds (/proc/self/fd/N: the same inode,
 /// whatever the name points at by now) with `flags`, and check it is still
 /// the inode `want` describes. Only ever called for regular files.
-fn reopen(pfd: i32, flags: linux.O, want: linux.Statx) Error!i32 {
+pub fn reopen(pfd: i32, flags: linux.O, want: linux.Statx) Error!i32 {
     var b: [40]u8 = undefined;
     const p = std.fmt.bufPrintZ(&b, "/proc/self/fd/{d}", .{pfd}) catch return error.IoFailed;
     const r = linux.openat(linux.AT.FDCWD, p, flags, 0);
@@ -236,7 +236,7 @@ fn reopen(pfd: i32, flags: linux.O, want: linux.Statx) Error!i32 {
 }
 
 /// Open the directory an O_PATH fd holds (`openat(pfd, ".")`), checked.
-fn reopenDir(pfd: i32, want: linux.Statx) Error!i32 {
+pub fn reopenDir(pfd: i32, want: linux.Statx) Error!i32 {
     const fd = try openDir(pfd, ".");
     const got = fstatx(fd) catch |e| {
         closeFd(fd);
@@ -696,7 +696,21 @@ pub fn writeAtomic(dir: i32, name: []const u8, data: []const u8, mode: u32) Erro
     if (!ok(s)) return errOf(s);
     const rn = linux.renameat(dir, tmp, dir, fin);
     if (!ok(rn)) return errOf(rn);
-    _ = linux.fsync(dir);
+    // The rename is durable only once its dir is (review r211): a failed
+    // dir fsync is an error, the caller must not act as if it were written.
+    const ds = fsyncDir(dir);
+    if (!ok(ds)) return errOf(ds);
+}
+
+/// Test seam (review r211): make the next `fsyncDir` calls fail with EIO.
+pub var test_fail_dir_fsync: bool = false;
+pub var test_dir_fsyncs: u32 = 0;
+
+/// fsync of a directory fd (the raw syscall result).
+pub fn fsyncDir(dir: i32) usize {
+    if (@import("builtin").is_test) test_dir_fsyncs += 1;
+    if (@import("builtin").is_test and test_fail_dir_fsync) return @bitCast(-@as(isize, @intFromEnum(linux.E.IO)));
+    return linux.fsync(dir);
 }
 
 // ---- crash-safe restore --------------------------------------------------------

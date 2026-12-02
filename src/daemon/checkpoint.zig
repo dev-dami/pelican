@@ -38,6 +38,8 @@ const modules = @import("modules.zig");
 const turn_mod = @import("turn.zig");
 const session_mod = @import("session.zig");
 const loop_mod = @import("loop.zig");
+const offload = @import("offload.zig");
+const archive = store.archive;
 const Modules = modules.Modules;
 const snap = store.snapshot;
 
@@ -50,7 +52,17 @@ pub fn serve(m: *Modules, a: std.mem.Allocator, req: be.SnapshotRequest) R {
     _ = m.st.get(req.name) catch |e| return be.fromError(J, a, "instance", "lookup", e);
     if (req.checkpoint) |c| if (!snap.validName(c))
         return failf(a, protocol.code.bad_params, "checkpoint name '{s}' is not valid: 1..64 of A-Z a-z 0-9 . _ - (not starting with . or -)", .{c[0..@min(c.len, 64)]});
+    // p6-store: an offload transfer holds the instance's trees.
+    if (offload.transferring(m, req.name)) return be.fail(J, protocol.code.busy, offload.busyMessage(a, req.name));
+    // p6-store: an offloaded instance's trees are on the backend: resume first.
+    switch (req.op) {
+        .create, .restore, .fork => if (offload.isOffloaded(m, req.name))
+            return failf(a, protocol.code.invalid_state, "instance '{s}' is offloaded to the storage backend; `pelican resume {s}` brings its workspace back first", .{ req.name, req.name }),
+        else => {},
+    }
     return switch (req.op) {
+        .@"export" => exportCk(m, a, req.name, req.checkpoint.?, req.caller, req.token),
+        .import => importCk(m, a, req.name, req.checkpoint.?, req.caller, req.token),
         .create => create(m, a, req.name, req.checkpoint),
         .list => list(m, a, req.name),
         .rm => remove(m, a, req.name, req.checkpoint.?),
@@ -511,6 +523,366 @@ fn remove(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8) R
     o.str(a, "state", "removed") catch {};
     return .{ .ok = o.value() };
 }
+
+// ---- export / import (p6-store) ---------------------------------------------------
+
+/// Local integrity records of exports: instances/<name>/exports/<ck>.json
+/// (store.backend.Record). They go with the instance dir at destroy.
+const exports_dir = "exports";
+
+fn storeKeys(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8, kb: []u8, rb: []u8) union(enum) { ok: struct { iid: []const u8, key: []const u8, rec: []const u8 }, err: R } {
+    const iid = offload.storeId(m, name) orelse return .{ .err = failf(a, protocol.code.unsupported, "instance '{s}' has no store identity (spawned before v0.6); export/import needs one: fork it (pelican fork {s} <new>) and use the fork", .{ name, name }) };
+    const key = store.backend.checkpointKey(kb, iid, ck) orelse return .{ .err = failf(a, protocol.code.bad_params, "checkpoint key for '{s}' / '{s}' is not valid", .{ name, ck }) };
+    const rec = store.backend.checkpointRecordKey(rb, iid, ck) orelse return .{ .err = failf(a, protocol.code.bad_params, "checkpoint key for '{s}' / '{s}' is not valid", .{ name, ck }) };
+    return .{ .ok = .{ .iid = iid, .key = key, .rec = rec } };
+}
+
+/// Archive checkpoint `ck` to the StorageBackend (it stays local too),
+/// with its integrity record (owner uid, size, sha256) beside it and in
+/// the instance dir. The checks run here; the archive, checksum, record
+/// and uploads run on a worker (offload.Job): with `token` the reply is
+/// deferred and the daemon thread serves on (review r211).
+fn exportCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8, caller: be.Caller, token: u64) R {
+    const inst = openInst(m, name) catch |e| return be.fromError(J, a, "instance", "open instance dir", e);
+    defer snap.closeFd(inst);
+    const root = (openRoot(inst, false) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoints dir", e)) orelse
+        return failf(a, protocol.code.not_found, "instance '{s}' has no checkpoint '{s}'", .{ name, ck });
+    defer snap.closeFd(root);
+    const ckz = z(a, ck);
+    const man = loadManifest(a, root, ckz) orelse return failf(a, protocol.code.not_found, "instance '{s}' has no checkpoint '{s}' (pelican checkpoint list {s})", .{ name, ck, name });
+    var kb: [256]u8 = undefined;
+    var rb: [256]u8 = undefined;
+    const ks = switch (storeKeys(m, a, name, ck, &kb, &rb)) {
+        .ok => |x| x,
+        .err => |e| return e,
+    };
+    const cfd = snap.openDir(root, ckz.ptr) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoint", e);
+    const ed = snap.makeDir(inst, exports_dir, 0o700) catch |e| {
+        snap.closeFd(cfd);
+        return be.fromError(J, a, "checkpoint", "exports dir", e);
+    };
+    const x = m.gpa.create(Xfer) catch {
+        snap.closeFd(cfd);
+        snap.closeFd(ed);
+        return be.fail(J, protocol.code.internal, "out of memory");
+    };
+    x.* = .{ .fd = cfd, .aux = ed, .owner = m.owners.get(name) orelse caller.uid, .entry_cap = entryCap(m), .ck_bytes = man.bytes };
+    x.init(m.gpa, ks.iid, ck, ks.rec) catch {
+        x.free(m.gpa);
+        return be.fail(J, protocol.code.internal, "out of memory");
+    };
+    return startXfer(m, a, .export_ck, name, ks.key, x, token);
+}
+
+/// Fetch instances/<iid>/checkpoints/<ck>.tar.zst from the backend into
+/// a new local checkpoint `ck` (refused when one of that name exists).
+/// Verified before anything is written: the record's owner is the caller
+/// (or an admin asks), the object's size (stat, before the download) is
+/// the record's and fits the storage budgets, the download is capped at it
+/// and its sha256 matches. Extracted entries belong to the instance's ids,
+/// with no set-id bit, no device and only user.* xattrs (archive.zig); the
+/// manifest's accounting is recomputed from the extracted bytes. The
+/// network part, the verification and the extraction into a stage dir run
+/// on a worker (deferred reply with `token`); the stage is checked and
+/// renamed into place on the daemon thread.
+fn importCk(m: *Modules, a: std.mem.Allocator, name: []const u8, ck: []const u8, caller: be.Caller, token: u64) R {
+    const inst = openInst(m, name) catch |e| return be.fromError(J, a, "instance", "open instance dir", e);
+    defer snap.closeFd(inst);
+    const root = (openRoot(inst, true) catch |e| return be.fromError(J, a, "checkpoint", "open checkpoints dir", e)) orelse
+        return be.fail(J, protocol.code.internal, "checkpoint import: no checkpoints dir");
+    const ckz = z(a, ck);
+    if (okRc(linux.faccessat(root, ckz.ptr, linux.F_OK, linux.AT.SYMLINK_NOFOLLOW))) {
+        snap.closeFd(root);
+        return failf(a, protocol.code.exists, "instance '{s}' already has a checkpoint '{s}' (pelican checkpoint rm {s} {s} first)", .{ name, ck, name, ck });
+    }
+    const existing = entries(m, a, root, true) catch &.{};
+    if (existing.len >= snap.max_per_instance) {
+        snap.closeFd(root);
+        return failf(a, protocol.code.limit_reached, "instance '{s}' has {d} checkpoints, the most one instance keeps; remove one first", .{ name, existing.len });
+    }
+    var kb: [256]u8 = undefined;
+    var rb: [256]u8 = undefined;
+    const ks = switch (storeKeys(m, a, name, ck, &kb, &rb)) {
+        .ok => |x| x,
+        .err => |e| {
+            snap.closeFd(root);
+            return e;
+        },
+    };
+    // Bounded by the storage budgets: what is left of instance.storage_max
+    // (live + checkpoints) and of host.storage; admitted before download.
+    var room: u64 = std.math.maxInt(u64);
+    const lim = m.cfg.instance.storage_max;
+    if (lim > 0) {
+        const live = if (m.stor.get(name)) |i| i.used else 0;
+        room = lim -| live;
+    }
+    const cap = m.cfg.host.storage;
+    if (cap > 0) {
+        const h = hostUsage(m, a);
+        room = @min(room, cap -| (h.live +| h.checkpoints));
+    }
+    // Owners: the instance's own ids (root), whatever the archive says.
+    var owner: ?snap.Ids = null;
+    if (linux.geteuid() == 0) {
+        const ids = m.host_ids.get(name) orelse (m.instanceIds(name) catch |e| {
+            snap.closeFd(root);
+            return be.fromError(J, a, "isolation", "instance ids", e);
+        });
+        owner = .{ .uid = ids.uid, .gid = ids.gid };
+    }
+    const x = m.gpa.create(Xfer) catch {
+        snap.closeFd(root);
+        return be.fail(J, protocol.code.internal, "out of memory");
+    };
+    x.* = .{ .fd = root, .aux = -1, .owner = caller.uid, .admin = Modules.isAdmin(caller.uid), .entry_cap = entryCap(m), .room = room, .ids = owner };
+    x.init(m.gpa, ks.iid, ck, ks.rec) catch {
+        x.free(m.gpa);
+        return be.fail(J, protocol.code.internal, "out of memory");
+    };
+    return startXfer(m, a, .import_ck, name, ks.key, x, token);
+}
+
+/// The state of an export / import job (offload.Job.ctx).
+const Xfer = struct {
+    /// export: the checkpoint dir; import: the checkpoints dir.
+    fd: i32,
+    /// export: the instance's exports dir.
+    aux: i32,
+    iid: []u8 = &.{},
+    ck: []u8 = &.{},
+    rec_key: []u8 = &.{},
+    /// export: the record's owner; import: the caller.
+    owner: u32,
+    admin: bool = false,
+    entry_cap: u64,
+    ck_bytes: u64 = 0,
+    room: u64 = std.math.maxInt(u64),
+    ids: ?snap.Ids = null,
+    // results
+    files: u64 = 0,
+    data: u64 = 0,
+    /// import: the stage dir was made and holds the extraction.
+    staged: bool = false,
+    /// import: the integrity record came from this host (exports/).
+    local: bool = false,
+
+    fn init(x: *Xfer, gpa: std.mem.Allocator, iid: []const u8, ck: []const u8, rec_key: []const u8) !void {
+        x.iid = try gpa.dupe(u8, iid);
+        x.ck = try gpa.dupe(u8, ck);
+        x.rec_key = try gpa.dupe(u8, rec_key);
+    }
+
+    fn free(x: *Xfer, gpa: std.mem.Allocator) void {
+        snap.closeFd(x.fd);
+        if (x.aux >= 0) snap.closeFd(x.aux);
+        gpa.free(x.iid);
+        gpa.free(x.ck);
+        gpa.free(x.rec_key);
+        gpa.destroy(x);
+    }
+
+    fn of(j: *offload.Job) *Xfer {
+        return @ptrCast(@alignCast(j.ctx.?));
+    }
+
+    fn stageName(x: *const Xfer, buf: []u8) [:0]const u8 {
+        return std.fmt.bufPrintZ(buf, ".tmp-import-{s}", .{x.ck}) catch unreachable; // ck <= 64
+    }
+};
+
+const xfer_ext: offload.Job.Ext = .{ .run = runXfer, .finish = finishXfer, .free = freeXfer };
+
+fn freeXfer(j: *offload.Job) void {
+    const x = Xfer.of(j);
+    if (j.kind == .import_ck and x.staged) {
+        var sb_: [96]u8 = undefined;
+        snap.removeTree(j.gpa, x.fd, x.stageName(&sb_).ptr) catch {};
+    }
+    x.free(j.gpa);
+    j.ctx = null;
+}
+
+fn startXfer(m: *Modules, a: std.mem.Allocator, kind: offload.Job.Kind, name: []const u8, key: []const u8, x: *Xfer, token: u64) R {
+    // A worker thread is a counted resource: over the daemon-wide or the
+    // owner's cap the request is refused before any work (r215).
+    if (token != 0) if (offload.admit(m, a, name)) |why| {
+        x.free(m.gpa);
+        return be.fail(J, protocol.code.busy, why);
+    };
+    const j =switch (offload.newJob(m, a, kind, name)) {
+        .ok => |v| v,
+        .err => |e| {
+            x.free(m.gpa);
+            return be.fail(J, protocol.code.internal, e);
+        },
+    };
+    j.ctx = x;
+    j.ext = &xfer_ext;
+    j.setKey(key);
+    j.token = token;
+    if (token == 0) return offload.runInline(m, a, j);
+    if (offload.startJob(m, a, j)) |e| return be.fail(J, protocol.code.internal, e);
+    return be.deferred(J);
+}
+
+fn runXfer(j: *offload.Job) void {
+    switch (j.kind) {
+        .export_ck => runExport(j),
+        .import_ck => runImport(j),
+        else => unreachable,
+    }
+}
+
+/// Worker: archive, checksum, the local record (first: an export the host
+/// cannot verify later is not made), the archive and its record uploaded.
+fn runExport(j: *offload.Job) void {
+    const x = Xfer.of(j);
+    const ps = archive.pack(j.gpa, x.fd, j.tmp, .{ .max_entries = x.entry_cap, .cancel = &j.cancel }) catch |e| return j.fail(protocol.code.internal, "checkpoint export: archive failed ({s})", .{@errorName(e)});
+    j.archive = ps.archive;
+    x.files = ps.files;
+    j.sha = store.backend.fileSha256(j.tmp, ps.archive) catch |e| return j.fail(protocol.code.internal, "checkpoint export: checksum failed ({s})", .{@errorName(e)});
+    const rec: store.backend.Record = .{ .iid = x.iid, .instance = j.name, .checkpoint = x.ck, .owner_uid = x.owner, .size = ps.archive, .sha256 = &j.sha, .at_ms = loop_mod.wallMs() };
+    const text = std.json.Stringify.valueAlloc(j.gpa, rec, .{}) catch return j.fail(protocol.code.internal, "out of memory", .{});
+    defer j.gpa.free(text);
+    var nb: [96]u8 = undefined;
+    const rname = std.fmt.bufPrint(&nb, "{s}.json", .{x.ck}) catch unreachable;
+    snap.writeAtomic(x.aux, rname, text, 0o600) catch |e| return j.fail(protocol.code.internal, "checkpoint export: export record: {s}", .{@errorName(e)});
+    j.b.put(j.key(), j.tmp, ps.archive) catch |e| return j.failPlug(protocol.code.internal, "checkpoint export", e);
+    const mfd: i32 = @intCast(linux.memfd_create("pelican-record", 1));
+    defer snap.closeFd(mfd);
+    _ = linux.write(mfd, text.ptr, text.len);
+    j.b.put(x.rec_key, mfd, text.len) catch |e| return j.failPlug(protocol.code.internal, "checkpoint export (record)", e);
+}
+
+/// The integrity record of an export: the local copy (written by this
+/// host at export) if present, else the one beside the object. `x.local`
+/// says which. Worker thread.
+fn loadRecord(j: *offload.Job, a: std.mem.Allocator) ?store.backend.Record {
+    const x = Xfer.of(j);
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    if (snap.openDir(j.inst, exports_dir)) |ed| {
+        defer snap.closeFd(ed);
+        const rname = std.fmt.allocPrintSentinel(a, "{s}.json", .{x.ck}, 0) catch return null;
+        if (snap.readSmall(a, ed, rname.ptr, 4096)) |text| {
+            x.local = true;
+            return std.json.parseFromSliceLeaky(store.backend.Record, a, text, opts) catch null;
+        }
+    } else |_| {}
+    x.local = false;
+    const mfd: i32 = @intCast(linux.memfd_create("pelican-record", 1));
+    defer snap.closeFd(mfd);
+    const n = j.b.get(x.rec_key, mfd, 4096) catch return null;
+    const buf = a.alloc(u8, @intCast(n)) catch return null;
+    if (linux.pread(mfd, buf.ptr, buf.len, 0) != buf.len) return null;
+    return std.json.parseFromSliceLeaky(store.backend.Record, a, buf, opts) catch null;
+}
+
+/// Worker: stat, record, verification, download, checksum, extraction
+/// into the stage dir (nothing else local is touched).
+fn runImport(j: *offload.Job) void {
+    const x = Xfer.of(j);
+    var ar = std.heap.ArenaAllocator.init(j.gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const key = j.key();
+    const so = j.b.stat(key) catch |e| return j.failPlug(protocol.code.internal, "checkpoint import", e);
+    const s = so orelse return j.fail(protocol.code.not_found, "the storage backend ({s}) has no {s}", .{ j.b.name(), key });
+    const rec = loadRecord(j, a) orelse
+        return j.fail(protocol.code.bad_params, "checkpoint import refused: {s} has no readable integrity record (exports/{s}.json or {s}); export it again", .{ key, x.ck, x.rec_key });
+    if (!std.mem.eql(u8, rec.iid, x.iid) or !std.mem.eql(u8, rec.checkpoint, x.ck) or rec.sha256.len != 64)
+        return j.fail(protocol.code.bad_params, "checkpoint import refused: the integrity record of {s} is for another object", .{key});
+    if (rec.owner_uid != x.owner and !x.admin)
+        return j.fail(protocol.code.permission_denied, "checkpoint import refused: {s} was exported by uid {d}, not by you (uid {d}); only its owner or an admin may import it", .{ key, rec.owner_uid, x.owner });
+    if (s.size != rec.size)
+        return j.fail(protocol.code.invalid_state, "checkpoint import refused: {s} on the backend is {d} bytes, its record says {d} (replaced or damaged); nothing was changed", .{ key, s.size, rec.size });
+    if (s.size > x.room)
+        return j.fail(protocol.code.limit_reached, "checkpoint import refused: {s} is {d} bytes, more than the {d} left of the storage budget (instance.storage_max / host.storage)", .{ key, s.size, x.room });
+    const got = j.b.get(key, j.tmp, s.size) catch |e| return switch (e) {
+        error.NotFound => j.fail(protocol.code.not_found, "the storage backend ({s}) has no {s}", .{ j.b.name(), key }),
+        error.TooLarge => j.fail(protocol.code.invalid_state, "checkpoint import refused: {s} grew while downloading; nothing was changed", .{key}),
+        else => j.failPlug(protocol.code.internal, "checkpoint import", e),
+    };
+    const sha = store.backend.fileSha256(j.tmp, got) catch |e| return j.fail(protocol.code.internal, "checkpoint import: checksum failed ({s})", .{@errorName(e)});
+    if (got != rec.size or !std.mem.eql(u8, &sha, rec.sha256))
+        return j.fail(protocol.code.invalid_state, "checkpoint import refused: {s} does not match its integrity record (sha256 differs: replaced or damaged); nothing was changed", .{key});
+    _ = linux.lseek(j.tmp, 0, 0);
+    var sbuf: [96]u8 = undefined;
+    const stage = x.stageName(&sbuf);
+    snap.removeTree(j.gpa, x.fd, stage.ptr) catch {};
+    const sfd = snap.makeDir(x.fd, stage.ptr, 0o700) catch |e| return j.fail(protocol.code.internal, "checkpoint import: stage dir: {s}", .{@errorName(e)});
+    defer snap.closeFd(sfd);
+    x.staged = true;
+    const us = archive.unpack(j.gpa, j.tmp, sfd, .{ .chown = x.ids != null, .owner = x.ids, .overlay_xattrs = x.local, .max_entries = x.entry_cap, .max_bytes = x.room, .cancel = &j.cancel }) catch |e| return switch (e) {
+        error.OverBudget, error.NoSpaceLeft => j.fail(protocol.code.limit_reached, "checkpoint import refused: it does not fit the storage budget (instance.storage_max / host.storage) or the disk", .{}),
+        error.Corrupt, error.BadPath, error.Refused => j.fail(protocol.code.bad_params, "checkpoint import: {s} is not a valid checkpoint archive ({s})", .{ key, @errorName(e) }),
+        else => j.fail(protocol.code.internal, "checkpoint import failed: {s}", .{@errorName(e)}),
+    };
+    x.files = us.files;
+    x.data = us.data;
+}
+
+/// Daemon thread: the reply (export), or the stage checked and renamed
+/// into place (import).
+fn finishXfer(j: *offload.Job, m: *Modules, a: std.mem.Allocator) R {
+    const x = Xfer.of(j);
+    if (j.err) |e| return be.fail(J, j.err_code, a.dupe(u8, e) catch "checkpoint transfer failed");
+    if (j.canceled()) return be.fail(J, protocol.code.internal, "checkpoint transfer canceled (daemon stopping)");
+    var o = protocol.Obj.init(a);
+    o.str(a, "name", a.dupe(u8, j.name) catch "") catch {};
+    o.str(a, "checkpoint", a.dupe(u8, x.ck) catch "") catch {};
+    o.str(a, "backend", j.b.name()) catch {};
+    o.str(a, "key", a.dupe(u8, j.key()) catch "") catch {};
+    if (j.kind == .export_ck) {
+        o.str(a, "sha256", a.dupe(u8, &j.sha) catch "") catch {};
+        o.int(a, "bytes", j.archive) catch {};
+        o.int(a, "files", x.files) catch {};
+        o.int(a, "checkpoint_bytes", x.ck_bytes) catch {};
+        o.str(a, "state", "exported") catch {};
+        return .{ .ok = o.value() };
+    }
+    const key = j.key();
+    var sbuf: [96]u8 = undefined;
+    const stage = x.stageName(&sbuf);
+    const sfd = snap.openDir(x.fd, stage.ptr) catch |e| return be.fromError(J, a, "checkpoint", "import stage", e);
+    defer snap.closeFd(sfd);
+    const name = j.name;
+    const ck = x.ck;
+    const ckz = z(a, ck);
+    // Another import (or a create) of the same name may have landed meanwhile.
+    if (okRc(linux.faccessat(x.fd, ckz.ptr, linux.F_OK, linux.AT.SYMLINK_NOFOLLOW)))
+        return failf(a, protocol.code.exists, "instance '{s}' already has a checkpoint '{s}' (pelican checkpoint rm {s} {s} first)", .{ name, ck, name, ck });
+    const text = snap.readSmall(a, sfd, "manifest.json", snap.max_manifest) orelse
+        return failf(a, protocol.code.bad_params, "checkpoint import: {s} holds no manifest.json: not a Pelican checkpoint", .{key});
+    var man = snap.parseManifest(a, text, ck) orelse return failf(a, protocol.code.bad_params, "checkpoint import: {s} has an invalid manifest.json", .{key});
+    // Accounting from what is on disk, never from the archive's claims (r205).
+    var st: snap.Stats = .{};
+    measureParts(m, a, sfd, &st) catch |e| return failf(a, protocol.code.internal, "checkpoint import: measuring the extracted checkpoint failed ({s})", .{@errorName(e)});
+    man.bytes = st.bytes;
+    man.entries = st.entries;
+    var fixed: std.ArrayList([]const u8) = .empty;
+    for (snap.parts) |p| if (okRc(linux.faccessat(sfd, z(a, p).ptr, linux.F_OK, linux.AT.SYMLINK_NOFOLLOW))) fixed.append(a, p) catch {};
+    man.parts = fixed.items;
+    const mtext = snap.encodeManifest(a, man) catch return be.fail(J, protocol.code.internal, "out of memory");
+    snap.writeAtomic(sfd, "manifest.json", mtext, 0o600) catch |e| return be.fromError(J, a, "checkpoint", "import manifest", e);
+    if (linux.geteuid() == 0) _ = linux.fchownat(sfd, "manifest.json", 0, 0, linux.AT.SYMLINK_NOFOLLOW);
+    if (storageRefusal(m, a, "checkpoint import", name, if (m.stor.get(name)) |i| i.used else 0, 0, st.bytes)) |r| return r;
+    syncCopy(sfd) catch {};
+    if (!okRc(linux.renameat(x.fd, stage.ptr, x.fd, ckz.ptr))) return be.fail(J, protocol.code.internal, "checkpoint import: rename into place failed");
+    x.staged = false;
+    _ = snap.fsyncDir(x.fd);
+    m.stor.markDirty(name);
+    o.int(a, "files", x.files) catch {};
+    o.int(a, "bytes", x.data) catch {};
+    o.int(a, "checkpoint_bytes", st.bytes) catch {};
+    o.str(a, "state", "imported") catch {};
+    return .{ .ok = o.value() };
+}
+
+fn okRc(r: usize) bool {
+    return linux.errno(r) == .SUCCESS;
+}
+
 
 // ---- restore ------------------------------------------------------------------
 

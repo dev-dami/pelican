@@ -496,6 +496,68 @@ pub fn parseDuration(s: []const u8) ?u64 {
     return std.math.mul(u64, n, mult) catch null;
 }
 
+/// `turn --deadline`: start within a duration ("90s", "5m") or by an RFC 3339
+/// instant ("2026-12-01T10:00:00Z", "...+02:00", optional fraction), as the
+/// protocol's relative `deadline_ms`. An instant already past is 0 (due now).
+pub fn deadlineMs(s: []const u8, now_ms: i64) ?u64 {
+    if (parseDuration(s)) |d| return d;
+    const at = parseRfc3339Ms(s) orelse return null;
+    return @intCast(@max(0, at - now_ms));
+}
+
+/// RFC 3339 `date-time` to unix milliseconds (UTC); null if malformed.
+pub fn parseRfc3339Ms(s: []const u8) ?i64 {
+    if (s.len < 20) return null;
+    const num = struct {
+        fn f(t: []const u8) ?i64 {
+            if (t.len == 0) return null;
+            for (t) |ch| if (!std.ascii.isDigit(ch)) return null;
+            return std.fmt.parseInt(i64, t, 10) catch null;
+        }
+    }.f;
+    if (s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != 't') or s[13] != ':' or s[16] != ':') return null;
+    const y = num(s[0..4]) orelse return null;
+    const mo = num(s[5..7]) orelse return null;
+    const d = num(s[8..10]) orelse return null;
+    const hh = num(s[11..13]) orelse return null;
+    const mi = num(s[14..16]) orelse return null;
+    const ss = num(s[17..19]) orelse return null;
+    if (mo < 1 or mo > 12 or d < 1 or d > 31 or hh > 23 or mi > 59 or ss > 60) return null;
+    var i: usize = 19;
+    var frac_ms: i64 = 0;
+    if (s[i] == '.') {
+        i += 1;
+        const st = i;
+        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+        if (i == st) return null;
+        var scale: i64 = 100;
+        for (s[st..@min(i, st + 3)]) |ch| {
+            frac_ms += @as(i64, ch - '0') * scale;
+            scale = @divTrunc(scale, 10);
+        }
+    }
+    if (i >= s.len) return null;
+    var off_min: i64 = 0;
+    if (s[i] == 'Z' or s[i] == 'z') {
+        if (i + 1 != s.len) return null;
+    } else if (s[i] == '+' or s[i] == '-') {
+        if (s.len != i + 6 or s[i + 3] != ':') return null;
+        const oh = num(s[i + 1 .. i + 3]) orelse return null;
+        const om = num(s[i + 4 .. i + 6]) orelse return null;
+        if (oh > 23 or om > 59) return null;
+        off_min = (oh * 60 + om) * (if (s[i] == '-') @as(i64, -1) else 1);
+    } else return null;
+    // days from civil (Howard Hinnant)
+    const yy = if (mo <= 2) y - 1 else y;
+    const era = @divFloor(yy, 400);
+    const yoe = yy - era * 400;
+    const mp = @mod(mo + 9, 12);
+    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days = era * 146097 + doe - 719468;
+    return ((days * 24 + hh) * 60 + mi - off_min) * 60_000 + ss * 1000 + frac_ms;
+}
+
 /// Splits `args` into positionals, `--flag value` pairs (for names in
 /// `valued`), boolean flags, and everything after `--`.
 const Parsed = struct {
@@ -566,7 +628,7 @@ pub const FlagSpec = struct { valued: []const []const u8 = &.{}, booleans: []con
 pub fn flagSpec(method: protocol.Method) FlagSpec {
     return switch (method) {
         .spawn => .{ .valued = &.{ "image", "memory", "cpu-weight", "profile", "network", "lifecycle", "project", "agent", "model", "tools", "mcp", "hooks", "settings", "instructions", "session" } },
-        .turn => .{ .valued = &.{ "prompt-file", "timeout", "session" }, .booleans = &.{ "wake", "json", "detach" } },
+        .turn => .{ .valued = &.{ "prompt-file", "timeout", "session", "deadline" }, .booleans = &.{ "wake", "json", "detach" } },
         .exec => .{ .valued = &.{"name"}, .booleans = &.{ "detach", "wake" } },
         .upload_begin => .{ .valued = &.{"resume"} },
         .proc_start => .{ .valued = &.{ "restart", "cwd", "env", "rows", "cols" }, .booleans = &.{"tty"} },
@@ -670,6 +732,7 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
                 try o.str(a, "prompt", p.pos.items[1]);
             }
             if (p.get("timeout")) |v| try o.int(a, "timeout_s", @max(1, (parseDuration(v) orelse return error.BadArgs) / 1000));
+            if (p.get("deadline")) |v| try o.int(a, "deadline_ms", deadlineMs(v, wallMs()) orelse return error.BadArgs);
             if (p.get("wake") != null) try o.boolean(a, "wake", true);
             if (p.get("detach") != null) try o.boolean(a, "detach", true);
             if (p.get("session")) |v| try o.str(a, "session", v);
@@ -849,6 +912,10 @@ pub fn paramsFromArgs(arena: std.mem.Allocator, method: protocol.Method, args: [
             } else if (pos.len == 2 and (std.mem.eql(u8, pos[0], "list") or std.mem.eql(u8, pos[0], "ls"))) {
                 try o.str(a, "op", "list");
                 try o.str(a, "name", pos[1]);
+            } else if (pos.len == 3 and (std.mem.eql(u8, pos[0], "export") or std.mem.eql(u8, pos[0], "import"))) {
+                try o.str(a, "op", pos[0]);
+                try o.str(a, "name", pos[1]);
+                try o.str(a, "checkpoint", pos[2]);
             } else if (pos.len == 3 and std.mem.eql(u8, pos[0], "rm")) {
                 try o.str(a, "op", "rm");
                 try o.str(a, "name", pos[1]);
@@ -962,6 +1029,8 @@ fn wallMs() i64 {
 /// during a turn, `queued` while one waits; hibernated stays as it is.
 pub fn shownState(row: std.json.Value) []const u8 {
     const st = protocol.getStr(row, "state") orelse "?";
+    // p6-store: its trees are on the storage backend (or going there).
+    if (protocol.getStr(row, "offload")) |o| if (o.len > 0) return o;
     // A program killed by the kernel OOM killer is not merely idle.
     if (std.mem.eql(u8, st, "idle") and std.mem.eql(u8, protocol.getStr(row, "last_exit") orelse "", "oom")) return "oom-killed";
     const turn = protocol.getStr(row, "turn") orelse return st;
@@ -1084,6 +1153,13 @@ pub fn writeInstance(w: *std.Io.Writer, row: std.json.Value, now_ms: i64) !void 
         if (np > 0 or ns > 1 or protocol.getBool(row, "anchor") != null)
             try w.print("env:     {d} process(es){s}, {d} session(s) (pelican proc ls / session ls {s})\n", .{ np, if (protocol.getBool(row, "anchor") orelse false) " + namespace anchor" else "", ns, protocol.getStr(row, "name") orelse "?" });
     }
+    if (protocol.getStr(row, "offload")) |off| if (off.len > 0) {
+        var b8: [32]u8 = undefined;
+        if (std.mem.eql(u8, off, "transferring"))
+            try w.writeAll("offload: transferring to the storage backend (exec, turns and resume wait for it)\n")
+        else
+            try w.print("offload: offloaded to the {s} backend ({s} archive); `pelican resume {s}` brings it back\n", .{ protocol.getStr(row, "offload_backend") orelse "storage", fmtBytes(&b8, protocol.getU64(row, "offload_bytes") orelse 0), protocol.getStr(row, "name") orelse "?" });
+    };
     if (protocol.getU64(row, "checkpoints")) |n| {
         var b7: [32]u8 = undefined;
         try w.print("checkpoints: {d} ({s}; pelican checkpoint list {s})\n", .{ n, fmtBytes(&b7, protocol.getU64(row, "checkpoint_bytes") orelse 0), protocol.getStr(row, "name") orelse "?" });
@@ -1138,6 +1214,17 @@ test "b3-proc: an OOM-killed idle program instance shows oom-killed" {
     try testing.expectEqualStrings("oom-killed", shownState(row));
     const hib = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"state\":\"hibernated\",\"last_exit\":\"oom\"}", .{});
     try testing.expectEqualStrings("hibernated", shownState(hib));
+}
+
+test "p6-store r1: list/status show an offloaded instance as offloaded" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const row = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"name\":\"w\",\"state\":\"evicted\",\"offload\":\"offloaded\",\"offload_bytes\":4096,\"offload_backend\":\"s3\"}", .{});
+    try testing.expectEqualStrings("offloaded", shownState(row));
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try writeTable(&aw.writer, &.{row}, 0);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "offloaded") != null);
 }
 
 test "agreeState: --json rows say idle like the text, the daemon's state kept apart" {
@@ -2513,6 +2600,29 @@ test "dx-limits CLI: upload, attach, exec --detach/--name/--wake, turn --prompt-
     try testing.expect(protocol.getBool(t1, "wake").?);
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .turn, &.{ "c1", "hi", "--prompt-file", "p.txt" }));
     try testing.expectError(error.BadArgs, paramsFromArgs(a, .turn, &.{"c1"}));
+}
+
+test "p6-fix: turn --deadline takes a duration or an RFC 3339 instant" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    // 2026-12-01T10:00:00Z = 1796119200 s
+    try testing.expectEqual(@as(i64, 1796119200_000), parseRfc3339Ms("2026-12-01T10:00:00Z").?);
+    try testing.expectEqual(@as(i64, 1796119200_500), parseRfc3339Ms("2026-12-01T12:00:00.5+02:00").?);
+    try testing.expectEqual(@as(i64, 0), parseRfc3339Ms("1970-01-01T00:00:00Z").?);
+    try testing.expectEqual(@as(i64, 951782400_000), parseRfc3339Ms("2000-02-29T00:00:00Z").?);
+    try testing.expect(parseRfc3339Ms("2026-12-01 10:00:00Z") == null);
+    try testing.expect(parseRfc3339Ms("2026-13-01T10:00:00Z") == null);
+    try testing.expect(parseRfc3339Ms("2026-12-01T10:00:00") == null);
+    try testing.expectEqual(@as(u64, 90_000), deadlineMs("90s", 5).?);
+    try testing.expectEqual(@as(u64, 60_000), deadlineMs("2026-12-01T10:01:00Z", 1796119200_000).?);
+    try testing.expectEqual(@as(u64, 0), deadlineMs("2026-12-01T09:00:00Z", 1796119200_000).?);
+    try testing.expect(deadlineMs("soon", 0) == null);
+    const t = (try paramsFromArgs(a, .turn, &.{ "c1", "hi", "--deadline", "5m" })).?;
+    try testing.expectEqual(@as(u64, 300_000), protocol.getU64(t, "deadline_ms").?);
+    try testing.expectError(error.BadArgs, paramsFromArgs(a, .turn, &.{ "c1", "hi", "--deadline", "later" }));
+    const far = (try paramsFromArgs(a, .turn, &.{ "c1", "hi", "--deadline", "2999-01-01T00:00:00Z" })).?;
+    try testing.expect(protocol.getU64(far, "deadline_ms").? > 1_000_000_000);
 }
 
 test "every help usage line names exactly the flags the parser takes" {

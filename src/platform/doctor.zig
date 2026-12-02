@@ -359,6 +359,7 @@ pub fn cmdDoctor(ctx: *Ctx, args: []const []const u8) anyerror!u8 {
     r.checks = try credsCheck(arena, r.checks, configAgents(arena, ctx));
     r.checks = try metricsCheck(arena, r.checks, configMetrics(arena, ctx));
     r.checks = try mcpCheck(arena, r.checks, configFull(arena, ctx));
+    r.checks = try isolationCheck(arena, ctx, r.checks, configFull(arena, ctx), r.rung);
     r.checks = try keyFileChecks(arena, r.checks, configAgents(arena, ctx), daemonUid(arena, ctx.env) orelse std.os.linux.geteuid());
     r.checks = try withDrift(arena, ctx.io, ctx.env, r.checks);
     if (dd.problem) |c| {
@@ -662,6 +663,43 @@ fn metricsCheck(arena: std.mem.Allocator, checks: []const Check, m: ?config.Metr
         .hint = "listen on 127.0.0.1 (or ::1) and scrape through an ssh tunnel or a local agent",
     };
     return out;
+}
+
+/// p6-iso: which IsolationBackend the daemon would use and its caps. For
+/// `extension:<name>` the helper is resolved and probed here too (as root:
+/// dropped to uid/gid 65534; the daemon probes as security.sandbox_user and
+/// `pelican status` shows its own result).
+fn isolationCheck(arena: std.mem.Allocator, ctx: *Ctx, checks: []const Check, cfg: ?config.Config, rung: Rung) error{OutOfMemory}![]const Check {
+    const backend = if (cfg) |c| c.isolation.backend else "namespaces";
+    const ext_iso = @import("../extensions/isolation.zig");
+    const iso_backend = @import("../isolation/backend.zig");
+    var c: Check = .{ .name = "isolation backend", .status = .ok, .detail = "" };
+    if (config.isolationExtension(backend)) |ename| {
+        const path = config.resolvePath(arena, ctx.env, null) catch "";
+        const dir = std.fs.path.dirname(path) orelse ".";
+        switch (ext_iso.resolve(arena, ctx.io, dir, ename)) {
+            .problem => |why| {
+                c.status = .fail;
+                c.detail = try std.fmt.allocPrint(arena, "{s}: unavailable: {s}", .{ backend, why });
+                c.hint = "define [extensions.<name>] (pelican.toml or extensions.d) with a command whose hello lists the capability \"isolation\" (docs/EXTENSIONS.md), or set isolation.backend = \"namespaces\"";
+            },
+            .helper => |h| {
+                const root = std.os.linux.geteuid() == 0;
+                const pr = iso_backend.ext.probe(arena, &h, if (root) .{ .uid = 65534, .gid = 65534 } else null);
+                if (pr.err.len > 0) {
+                    c.status = .fail;
+                    c.detail = try std.fmt.allocPrint(arena, "{s}: probe failed: {s}", .{ backend, pr.err });
+                } else {
+                    c.detail = try std.fmt.allocPrint(arena, "{s}: caps {s}", .{ backend, ext_iso.describeCaps(arena, pr.declared, pr.verified) });
+                }
+            },
+        }
+    } else {
+        const b: iso_backend.Backend = .{};
+        const caps = b.probe(rung);
+        c.detail = try std.fmt.allocPrint(arena, "namespaces (rung {s}): {s}", .{ @tagName(rung), ext_iso.describeCaps(arena, caps, caps) });
+    }
+    return std.mem.concat(arena, Check, &.{ checks, &.{c} });
 }
 
 /// `checks` plus a warning when the config shares the host network.

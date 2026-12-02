@@ -19,6 +19,8 @@ const events = @import("../events/root.zig");
 const actions = @import("../actions/root.zig");
 const governor = @import("../governor/root.zig");
 const isolation = @import("../isolation/root.zig");
+const iso_backend = isolation.backend;
+const ext_isolation = @import("../extensions/isolation.zig");
 const images = @import("../images/root.zig");
 const be = @import("backend.zig");
 const loop_mod = @import("loop.zig");
@@ -38,6 +40,7 @@ const profiles = @import("profiles.zig");
 const net_mod = @import("net.zig");
 const lifecycle_mod = @import("lifecycle.zig");
 const gc_mod = @import("gc.zig");
+const offload_mod = @import("offload.zig");
 const sched_mod = @import("sched.zig");
 
 pub const Paths = struct {
@@ -230,6 +233,8 @@ pub const Modules = struct {
     perm: std.heap.ArenaAllocator,
 
     rung: ?platform.Rung = null,
+    /// p6-iso: [isolation] backend every instance process starts through.
+    iso: iso_backend.Backend = .{},
     tree: ?cgroup.Tree = null,
     groups: std.StringHashMapUnmanaged(cgroup.Group) = .empty,
     st: store.Store,
@@ -237,10 +242,31 @@ pub const Modules = struct {
     /// dx-sched: [scheduler] policy state (reserved table, external
     /// proposals); gov.policy points into it.
     sched: sched_mod.State = undefined,
+    /// p6-fix: scheduled agent turns (lifecycle `turn`) waiting for the
+    /// server to queue them (gpa-owned name and prompt).
+    sched_turns: std.ArrayList(be.SchedTurn) = .empty,
     /// Storage quota state (storage.zig): mechanism, usage, verdicts.
     stor: storage.Storage = undefined,
     /// Park ladder state (park.zig): which instances park holds frozen.
     park: park_mod.Park = .{},
+    /// p6-store: the StorageBackend (offload.zig), opened on first use.
+    plug: ?store.backend.Backend = null,
+    /// p6-store: the next offload pass (offload.tick).
+    plug_next_ms: i64 = 0,
+    /// p6-store: transfers running on worker threads (offload.Job): at
+    /// most one offload, plus resume downloads and checkpoint export /
+    /// import with a deferred reply. Their instances are `transferring`.
+    xfers: std.ArrayList(*offload_mod.Job) = .empty,
+    /// p6-store: eventfd a worker rings when its job is done (the server
+    /// polls it and asks for the deferred replies); -1 = not made yet.
+    xfer_efd: i32 = -1,
+    /// p6-store r215: host bytes running resume downloads admitted (released at job end).
+    xfer_reserved: u64 = 0,
+    /// p6-store: the token of the client request being served whose reply
+    /// may be deferred (resume of an offloaded instance); 0 = none.
+    defer_token: u64 = 0,
+    /// p6-store: offload intents left by a crash were swept (offload.zig).
+    intents_swept: bool = false,
     /// Storage write watch: where the next pass starts (storage.watchPass).
     watch_cursor: usize = 0,
     dispatcher: ?actions.Dispatcher = null,
@@ -435,6 +461,16 @@ pub const Modules = struct {
                 return error.InvalidConfig;
             },
         };
+        // p6-iso-r1: extension isolation backends need a root daemon.
+        if (ext_isolation.rootlessRefusal(m.cfg.isolation.backend, linux.geteuid())) |why| {
+            m.say("config: {s}: {s}", .{ configFile(pa, paths), why });
+            return error.InvalidConfig;
+        }
+        // p6-iso-r2: no privileged helper mode.
+        if (ext_isolation.privilegedRefusal(pa, io, paths.config_dir, m.cfg.isolation.backend)) |why| {
+            m.say("config: {s}: {s}", .{ configFile(pa, paths), why });
+            return error.InvalidConfig;
+        }
         // runtime.data_dir (flag > env > config > default). Instances left
         // under the old default dir would vanish from view: refused.
         switch (pickDataDir(io, paths, m.cfg.runtime.data_dir)) {
@@ -563,6 +599,8 @@ pub const Modules = struct {
         m.restoreStorageFreezes();
         // Then park's: both owners are known before any settle or wake.
         park_mod.restore(m);
+        // p6-fix: port forwards come back with the daemon.
+        net_mod.restoreForwards(m, pa);
         // 4. images: the default image must exist for the full rung.
         if (m.rung == .full and images.defaultImage(pa, io, paths.data_dir) == null)
             try m.degrade(no_image_note ++ "; run `pelican image create agent` (agent instances) or `pelican image create minimal` (programs) before spawning");
@@ -592,6 +630,7 @@ pub const Modules = struct {
             if (m.rung == .full) try m.checkNsOwner();
         }
         if (settings.probe_rung) m.probeLaunch();
+        m.setupIsolationBackend();
         if (m.networkNote().len > 0) m.say("WARNING: {s}", .{m.networkNote()});
         return m;
     }
@@ -603,7 +642,7 @@ pub const Modules = struct {
         if (self.payload_dir) |*d| d.close();
         var it = self.procs.valueIterator();
         while (it.next()) |p| {
-            isolation.release(p.child);
+            iso_backend.destroy(p.child);
             p.free(self.gpa);
         }
         self.procs.deinit(self.gpa);
@@ -614,6 +653,11 @@ pub const Modules = struct {
         self.groups.deinit(self.gpa);
         if (self.tree) |*t| t.deinit();
         self.gov.deinit();
+        for (self.sched_turns.items) |t| {
+            self.gpa.free(t.name);
+            self.gpa.free(t.prompt);
+        }
+        self.sched_turns.deinit(self.gpa);
         self.sched.deinit();
         self.stor.deinit();
         self.st.close();
@@ -661,6 +705,8 @@ pub const Modules = struct {
         self.held_events.deinit(self.gpa);
         self.out_arena.deinit();
         self.degraded.deinit(self.gpa);
+        offload_mod.shutdown(self);
+        if (self.plug) |*b| b.deinit();
         fsx.closeFd(self.data_fd);
         fsx.closeFd(self.run_fd);
         self.cfg_arena.deinit();
@@ -736,14 +782,47 @@ pub const Modules = struct {
         return .{ .ok = d };
     }
 
+    /// p6-iso-r3: what an unavailable cgroup2 probe means. The namespaces
+    /// backend degrades (no memory limits); an extension backend's helpers
+    /// are confined by their cgroup, so without one the daemon refuses to
+    /// start.
+    const CgroupUnavailable = union(enum) { degrade: []const u8, refuse: []const u8 };
+    fn cgroupUnavailableOutcome(a: std.mem.Allocator, be_name: []const u8, why: []const u8) error{OutOfMemory}!CgroupUnavailable {
+        if (config.isolationExtension(be_name) != null)
+            return .{ .refuse = try std.fmt.allocPrint(a, "cgroup: {s}; [isolation] backend = \"{s}\" confines its helpers with a cgroup and cannot run without cgroup2; fix the cgroup setup or use backend = \"namespaces\"; refusing to start", .{ why, be_name }) };
+        return .{ .degrade = try std.fmt.allocPrint(a, "cgroup: {s}; instances run without memory limits", .{why}) };
+    }
+
     fn setupCgroup(self: *Modules, keep: []const []const u8) error{ OutOfMemory, CgroupNotOwned, LeftoversRemain }!void {
         const pa = self.perm.allocator();
         var opts: cgroup.Options = .{ .mode = self.settings.cgroup_mode };
         if (self.paths.cgroup_root) |r| opts.root_path = r;
         const base = switch (cgroup.probe(pa, opts)) {
             .available => |b| b,
-            .unavailable => |why| return self.degrade(try std.fmt.allocPrint(pa, "cgroup: {s}; instances run without memory limits", .{why})),
+            .unavailable => |why| switch (try cgroupUnavailableOutcome(pa, self.cfg.isolation.backend, why)) {
+                .degrade => |note| return self.degrade(note),
+                .refuse => |msg| {
+                    self.say("{s}", .{msg});
+                    return error.CgroupNotOwned;
+                },
+            },
         };
+        // p6-iso-r2: an extension backend's helpers stay in their cgroup
+        // only because the cgroup2 mount has nsdelegate (their cgroup
+        // namespace is then a delegation boundary, even for root).
+        if (config.isolationExtension(self.cfg.isolation.backend) != null) {
+            // procfs files stat as size 0: read in a loop.
+            const mi_buf = try self.gpa.alloc(u8, 1 << 20);
+            defer self.gpa.free(mi_buf);
+            const mi = @import("../platform/sys.zig").readSmall("/proc/self/mountinfo", mi_buf) orelse "";
+            switch (ext_isolation.cgroupNsdelegate(mi, base.path)) {
+                .yes => {},
+                .no, .no_mount => |r| {
+                    self.say("cgroup: [isolation] backend = \"{s}\" needs the cgroup2 mount that holds {s} to have the nsdelegate option ({s}); without it a helper could move itself out of its cgroup. Mount it with nsdelegate (systemd does by default: mount -o remount,nsdelegate /sys/fs/cgroup), or use backend = \"namespaces\"; refusing to start", .{ self.cfg.isolation.backend, base.path, if (r == .no) "not set" else "no cgroup2 mount found in /proc/self/mountinfo" });
+                    return error.CgroupNotOwned;
+                },
+            }
+        }
         var b = base;
         b.deployment = self.st.abs_dir;
         const tree = cgroup.setup(pa, b, self.hostLimits(self.cfg)) catch |e| {
@@ -981,6 +1060,123 @@ pub const Modules = struct {
         }
     }
 
+    /// p6-iso: `[isolation] backend = "extension:<name>"`: resolve the
+    /// helper and probe its caps (as the instance sandbox ids, under the
+    /// core's strictest filter). Any problem refuses every launch with it.
+    fn setupIsolationBackend(self: *Modules) void {
+        const ename = config.isolationExtension(self.cfg.isolation.backend) orelse return;
+        const pa = self.perm.allocator();
+        self.iso = .{ .kind = .extension };
+        if (linux.geteuid() == 0 and self.sandbox == null) self.sandbox = self.sandboxUser();
+        switch (ext_isolation.resolve(pa, self.io, self.paths.config_dir, ename)) {
+            .problem => |why| self.iso.probe_error = why,
+            .helper => |h| {
+                const hp = pa.create(iso_backend.ExtHelper) catch return;
+                hp.* = h;
+                self.iso.ext = hp;
+                const drop: ?HostIds = if (linux.geteuid() == 0) self.sandbox else null;
+                if (linux.geteuid() == 0 and drop == null) {
+                    self.iso.probe_error = std.fmt.allocPrint(pa, "as root the helper runs as user '{s}' (security.sandbox_user), which does not exist", .{self.sandboxName()}) catch "no sandbox user";
+                } else {
+                    const pr = iso_backend.ext.probe(pa, hp, if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null);
+                    self.iso.probe_error = pr.err;
+                    self.iso.declared = pr.declared;
+                    self.iso.verified = pr.verified;
+                }
+            },
+        }
+        if (self.iso.probe_error.len > 0) {
+            self.degrade(std.fmt.allocPrint(pa, "isolation: backend {s}: {s}; every launch is refused", .{ self.cfg.isolation.backend, self.iso.probe_error }) catch "isolation: backend unavailable") catch {};
+        } else {
+            self.say("isolation: backend {s}: caps {s}", .{ self.iso.name(), ext_isolation.describeCaps(pa, self.iso.declared, self.iso.verified) });
+        }
+    }
+
+    /// p6-iso: one status line for the isolation backend.
+    pub fn isolationLine(self: *Modules, a: std.mem.Allocator) []const u8 {
+        if (self.iso.kind == .namespaces) {
+            const c = self.iso.probe(self.rung);
+            return std.fmt.allocPrint(a, "isolation backend: namespaces (rung {s}): {s}", .{ if (self.rung) |r| @tagName(r) else "unknown", ext_isolation.describeCaps(a, c, c) }) catch "";
+        }
+        if (self.iso.probe_error.len > 0) return std.fmt.allocPrint(a, "isolation backend: {s}: unavailable: {s}", .{ self.cfg.isolation.backend, self.iso.probe_error }) catch "";
+        return std.fmt.allocPrint(a, "isolation backend: {s}: caps {s}", .{ self.iso.name(), ext_isolation.describeCaps(a, self.iso.declared, self.iso.verified) }) catch "";
+    }
+
+    /// p6-iso: launch through an extension backend. The core decides from
+    /// the caps it verified (never the helper's say-so): which seccomp
+    /// filter the helper and everything it starts run under, and which
+    /// network policies can be honoured at all.
+    fn launchExt(self: *Modules, a: std.mem.Allocator, name: []const u8, cg_fd: ?i32, ls: LaunchSpec, stdin: isolation.Stdio, x: LaunchExtra) !isolation.Child {
+        const label = self.cfg.isolation.backend;
+        self.launch_diag_len = 0;
+        if (self.iso.probe_error.len > 0 or self.iso.ext == null) {
+            self.setLaunchDiag("isolation backend {s} is unavailable: {s}", .{ label, self.iso.probe_error });
+            return error.IsolationBackendUnavailable;
+        }
+        const h = self.iso.ext.?;
+        const caps = self.iso.verified;
+        const fd = cg_fd orelse {
+            self.setLaunchDiag("isolation backend {s} needs the instance cgroup (every process it starts is charged to it and killed with it); this daemon has none", .{label});
+            return error.IsolationNoCgroup;
+        };
+        const pol = net_mod.policyOf(self, name);
+        const pname = if (pol.name.len > 0) pol.name else "default";
+        if (pol.mode == .isolated or x.private_net) {
+            self.setLaunchDiag("instance {s}: network '{s}' (mode isolated: egress proxy, forwards) is not wired into extension isolation backends (backend {s}); use a network with mode = \"deny\" or \"host\"", .{ name, pname, label });
+            return error.NetworkUnsupported;
+        }
+        if (pol.unix_sockets) {
+            self.setLaunchDiag("instance {s}: network '{s}': unix_sockets = true is refused on extension isolation backends (backend {s}): the core cannot verify the helper's mount boundary before the helper runs; use backend = \"namespaces\" or a network without unix_sockets", .{ name, pname, label });
+            return error.UnixSocketsUnsupported;
+        }
+        // The network is the core's, decided before the helper exists: host
+        // = the host netns (the policy) under the no-unix filter; deny =
+        // the no-socket filter from the helper's first instruction. A
+        // helper's own netns claim is never relied on.
+        const filter: isolation.seccomp.NetFilter = if (pol.mode == .host) .no_unix else .no_sockets;
+        var expect = caps;
+        expect.own_netns = false;
+        var drop: ?HostIds = null;
+        if (linux.geteuid() == 0) {
+            const rec: ?HostIds = if (self.host_ids.get(name)) |hi| (if (hi.uid != 0 and hi.gid != 0) hi else null) else null;
+            const ids = rec orelse self.sandbox orelse {
+                const n = self.sandboxName();
+                self.setLaunchDiag("isolation ({s}): as root the helper runs as user '{s}' (security.sandbox_user), which does not exist; create it: useradd --system --no-create-home --shell /usr/sbin/nologin {s}, then restart the daemon", .{ label, n, n });
+                return error.NoSandboxUser;
+            };
+            drop = ids;
+            const wfd = self.ownInstanceDir(name, "workspace", ids.uid, ids.gid) catch |e| {
+                self.setLaunchDiag("isolation ({s}): instance dir {s}/workspace: cannot give it to the sandbox user: {s}", .{ label, name, @errorName(e) });
+                return e;
+            };
+            fsx.closeFd(wfd);
+        }
+        const ws = try std.fs.path.join(a, &.{ self.st.abs_dir, "instances", name, "workspace" });
+        var diag: isolation.Diag = .{};
+        return iso_backend.ext.launch(a, h, .{
+            .instance = name,
+            .argv = ls.argv,
+            .env = ls.env,
+            .workspace = ws,
+            .cwd = ls.cwd,
+            .cgroup_fd = fd,
+            .drop = if (drop) |d| .{ .uid = d.uid, .gid = d.gid } else null,
+            .filter = filter,
+            .rlimits = try std.mem.concat(a, isolation.Rlimit, &.{ try fsizeRlimit(a, self.fsizeLimit(name)), x.rlimits }),
+            .expect = expect,
+            .stdin = stdin,
+            .stdout = x.stdout,
+            .stderr = x.stderr,
+            .diag = &diag,
+        }) catch |e| {
+            if (diag.len > 0) {
+                self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
+                self.setLaunchDiag("{s}", .{diag.message()});
+            }
+            return e;
+        };
+    }
+
     /// "" = the probe program ran and exited 0; else why not (arena `a`).
     fn probeLaunchRun(self: *Modules, a: std.mem.Allocator, rung: platform.Rung) ![]const u8 {
         if (linux.geteuid() == 0 and rung == .full and self.pool_err.len > 0) return self.pool_err;
@@ -1034,13 +1230,15 @@ pub const Modules = struct {
             spec.ro_paths = &.{ "/usr", "/bin", "/lib", "/lib64" };
             chownPath(ws, sb.uid, sb.gid);
         }
-        const child = isolation.launch(a, spec) catch |e| {
+        // The rung probe is the namespaces backend's, whatever [isolation] says.
+        const ns_backend: iso_backend.Backend = .{};
+        const child = ns_backend.launch(a, spec) catch |e| {
             // Every setup step passed; the empty layer has nothing to run.
             if (rung == .full and std.mem.endsWith(u8, diag.message(), ": exec true: NOENT")) return "";
             return if (diag.len > 0) try a.dupe(u8, diag.message()) else @errorName(e);
         };
-        defer isolation.release(child);
-        const code = isolation.wait(child) catch |e| return @errorName(e);
+        defer iso_backend.destroy(child);
+        const code = iso_backend.wait(child) catch |e| return @errorName(e);
         if (code != 0) return try std.fmt.allocPrint(a, "the probe program exited {d}", .{code});
         return "";
     }
@@ -1466,7 +1664,36 @@ pub const Modules = struct {
 
     /// An `--agent` instance (agent.json present): it runs no program;
     /// between turns its cgroup is empty, which is its normal idle state.
-    fn isAgentInstance(self: *Modules, id: []const u8) bool {
+    /// A scheduled turn for the server to queue on its next tick (bounded:
+    /// one per instance at a time, at most 256 waiting).
+    pub fn queueScheduledTurn(self: *Modules, name: []const u8, prompt: []const u8) void {
+        for (self.sched_turns.items) |t| if (std.mem.eql(u8, t.name, name)) return;
+        if (self.sched_turns.items.len >= 256) return;
+        const nm = self.gpa.dupe(u8, name) catch return;
+        const pr = self.gpa.dupe(u8, prompt) catch {
+            self.gpa.free(nm);
+            return;
+        };
+        self.sched_turns.append(self.gpa, .{ .name = nm, .prompt = pr }) catch {
+            self.gpa.free(nm);
+            self.gpa.free(pr);
+        };
+    }
+
+    fn takeSchedTurnsVt(p: *anyopaque, a: std.mem.Allocator) []const be.SchedTurn {
+        const self = me(p);
+        if (self.sched_turns.items.len == 0) return &.{};
+        const out = a.alloc(be.SchedTurn, self.sched_turns.items.len) catch return &.{};
+        for (self.sched_turns.items, out) |t, *o| {
+            o.* = .{ .name = a.dupe(u8, t.name) catch "", .prompt = a.dupe(u8, t.prompt) catch "" };
+            self.gpa.free(t.name);
+            self.gpa.free(t.prompt);
+        }
+        self.sched_turns.clearRetainingCapacity();
+        return out;
+    }
+
+    pub fn isAgentInstance(self: *Modules, id: []const u8) bool {
         var ar = std.heap.ArenaAllocator.init(self.gpa);
         defer ar.deinit();
         return turn_mod.readMeta(self, ar.allocator(), id) != null;
@@ -1666,6 +1893,8 @@ pub const Modules = struct {
     /// The refusal for a request on a broken instance (markBroken); null =
     /// not broken.
     fn brokenRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8) ?protocol.ErrorBody {
+        // p6-store: an offload transfer holds the instance's trees.
+        if (offload_mod.transferring(self, name)) return .{ .code = protocol.code.busy, .message = offload_mod.busyMessage(a, name) };
         if (!self.broken.contains(name)) return null;
         return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance {s} is broken: its spawn was interrupted (daemon killed) and could not be rolled back at startup (see the daemon log); only `pelican destroy {s}` is accepted", .{ name, name }) catch "instance is broken (interrupted spawn not rolled back); only destroy is accepted" };
     }
@@ -1721,7 +1950,7 @@ pub const Modules = struct {
         self.agent_orphans.clearAndFree(self.gpa);
     }
 
-    fn isAdmin(uid: u32) bool {
+    pub fn isAdmin(uid: u32) bool {
         return uid == 0 or uid == linux.geteuid();
     }
 
@@ -1976,6 +2205,9 @@ pub const Modules = struct {
             .storage_action = if (si) |i| (if (i.evicted) "evicted" else if (i.frozen) "frozen" else if (storage.stops(i)) "refused" else "") else "",
             .cpu_usec = cpu_usec,
             .park = park_mod.stateWord(self, name) orelse "",
+            .offload = if (offload_mod.transferring(self, name)) "transferring" else if (offload_mod.isOffloaded(self, name)) "offloaded" else "",
+            .offload_bytes = if (offload_mod.readMarker(self, a, name)) |mk| mk.archive else 0,
+            .offload_backend = if (offload_mod.readMarker(self, a, name)) |mk| mk.backend else "",
             .swap_bytes = if (self.park.holds(name)) (if (self.groupFor(name)) |g| cgroup.park.swapCurrent(g.*) else 0) else 0,
         };
     }
@@ -2741,6 +2973,7 @@ pub const Modules = struct {
     }
 
     pub fn launchWith(self: *Modules, a: std.mem.Allocator, name: []const u8, image_in: []const u8, cg_fd: ?i32, ls: LaunchSpec, stdin: isolation.Stdio, x: LaunchExtra) !isolation.Child {
+        if (self.iso.kind == .extension) return self.launchExt(a, name, cg_fd, ls, stdin, x);
         const rung = self.rung orelse return error.RungUnknown;
         if (rung == .limits_only and !self.allowHostExec()) return error.HostExecOff;
         const dir = try std.fs.path.join(a, &.{ self.st.abs_dir, "instances", name });
@@ -2911,7 +3144,7 @@ pub const Modules = struct {
             },
             .limits_only => {},
         }
-        const child = isolation.launch(a, spec) catch |e| {
+        const child = self.iso.launch(a, spec) catch |e| {
             if (diag.len > 0) {
                 self.say("isolation: launch {s}: {s}", .{ name, diag.message() });
                 self.setLaunchDiag("{s}", .{diag.message()});
@@ -2943,7 +3176,7 @@ pub const Modules = struct {
             self.say("instance {s}: kill: InjectedFailure", .{name});
             return false;
         }
-        const killed = if (isolation.kill(child)) |_| true else |e| blk: {
+        const killed = if (iso_backend.stop(child)) |_| true else |e| blk: {
             self.say("instance {s}: kill: {s}", .{ name, @errorName(e) });
             break :blk false;
         };
@@ -2992,7 +3225,7 @@ pub const Modules = struct {
             _ = linux.nanosleep(&ts, null);
         }
         self.dropPidRecord(name);
-        isolation.release(child);
+        iso_backend.destroy(child);
         return true;
     }
 
@@ -3013,7 +3246,7 @@ pub const Modules = struct {
         _ = linux.pidfd_send_signal(child.pidfd, .KILL, null, 0);
         const fd = dupFd(child.pidfd);
         if (fd >= 0) self.bg.append(self.gpa, fd) catch fsx.closeFd(fd);
-        isolation.release(child);
+        iso_backend.destroy(child);
     }
 
 
@@ -3062,11 +3295,18 @@ pub const Modules = struct {
     }
 
     /// Why a new process cannot start in `name` now (null = it may).
+    /// Why an evicted instance refuses exec / processes / uploads.
+    fn evictedMessage(self: *Modules, a: std.mem.Allocator, name: []const u8) []const u8 {
+        if (offload_mod.isOffloaded(self, name))
+            return std.fmt.allocPrint(a, "instance '{s}' is offloaded to the storage backend; `pelican resume {s}` brings its workspace back first", .{ name, name }) catch "instance offloaded; resume it first";
+        return std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated";
+    }
+
     pub fn envRefusal(self: *Modules, a: std.mem.Allocator, name: []const u8, what: []const u8) ?protocol.ErrorBody {
         if (self.brokenRefusal(a, name)) |e| return e;
         const meta = self.st.get(name) catch |e| return be.lookupError(void, a, name, e).fail;
         if (self.storageRefusal(a, name, what)) |msg| return .{ .code = protocol.code.limit_reached, .message = msg };
-        if (meta.state == .evicted) return .{ .code = protocol.code.invalid_state, .message = std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated" };
+        if (meta.state == .evicted) return .{ .code = protocol.code.invalid_state, .message = self.evictedMessage(a, name) };
         if (self.rung == null) return .{ .code = protocol.code.unsupported, .message = "isolation rung unknown; see pelican doctor" };
         if (self.rung.? == .limits_only) return .{ .code = protocol.code.unsupported, .message = "named processes need a namespace anchor, which the limits_only rung has not; see pelican doctor" };
         // A parked (frozen) instance is woken first: a process started into
@@ -3249,6 +3489,7 @@ pub const Modules = struct {
         };
         if (@hasField(be.Backend.VTable, "owner")) v.owner = ownerOf;
         if (@hasField(be.Backend.VTable, "drain")) v.drain = drain;
+        v.api_tokens_file = apiTokensFile;
         v.flush = flush;
         v.fast_tick = fastTickVt;
         v.exec_stop = execStopVt;
@@ -3275,7 +3516,12 @@ pub const Modules = struct {
         v.turn_order = turnOrderVt;
         v.turn_meta = turnMetaVt;
         v.sched_queue = schedQueueVt;
+        v.exec_ended = execEndedVt;
+        v.take_sched_turns = takeSchedTurnsVt;
         v.snapshot = snapshotVt;
+        v.deferred_fd = deferredFdVt;
+        v.deferred_take = deferredTakeVt;
+        v.resume_async = resumeAsyncVt;
         v.port = portVt;
         break :blk v;
     };
@@ -3290,8 +3536,9 @@ pub const Modules = struct {
         const self = me(p);
         self.holdEvents();
         defer self.releaseEvents();
-        const restart = std.meta.stringToEnum(proc_mod.Restart, if (std.mem.eql(u8, spec.restart, "on-failure")) "on_failure" else spec.restart) orelse
-            return be.fail([]const u8, protocol.code.bad_params, "restart must be never, on-failure or always");
+        const rname = if (std.mem.eql(u8, spec.restart, "on-failure")) "on_failure" else if (std.mem.eql(u8, spec.restart, "on-resume")) "on_resume" else spec.restart;
+        const restart = std.meta.stringToEnum(proc_mod.Restart, rname) orelse
+            return be.fail([]const u8, protocol.code.bad_params, "restart must be never, on-failure, on-resume or always");
         return switch (proc_mod.start(self, a, caller, instance_name, .{ .name = spec.name, .argv = spec.argv, .env = spec.env, .cwd = spec.cwd, .restart = restart, .pty = if (spec.pty) |t| .{ .rows = t.rows, .cols = t.cols } else null })) {
             .fail => |f| .{ .fail = f },
             .ok => |r| .{ .ok = r.proc },
@@ -3401,6 +3648,10 @@ pub const Modules = struct {
     fn uploadFsVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.UploadFsOp, tmp: []const u8, final: []const u8) be.Outcome(u64) {
         const self = me(p);
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "upload", e);
+        // p6-store: the workspace of an offloaded instance is on the
+        // backend; a file written into the empty tree would be lost at resume.
+        if (offload_mod.transferring(self, name)) return be.fail(u64, protocol.code.busy, offload_mod.busyMessage(a, name));
+        if (offload_mod.isOffloaded(self, name)) return be.fail(u64, protocol.code.invalid_state, self.evictedMessage(a, name));
         const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(u64, a, "instance", "upload", e);
         defer fsx.closeFd(ws);
         const r: be.Outcome(u64) = switch (op) {
@@ -3409,6 +3660,44 @@ pub const Modules = struct {
         };
         if (self.stor.entry(name)) |i| i.dirty = true else |_| {}
         return r;
+    }
+
+    fn deferredFdVt(p: *anyopaque) i32 {
+        return offload_mod.eventFd(me(p));
+    }
+
+    fn deferredTakeVt(p: *anyopaque, a: std.mem.Allocator) []const be.DeferredDone {
+        const self = me(p);
+        self.holdEvents();
+        defer self.releaseEvents();
+        var out: std.ArrayList(be.DeferredDone) = .empty;
+        offload_mod.reap(self, a, &out);
+        return out.items;
+    }
+
+    /// p6-store: `resume` whose storage download (an offloaded instance)
+    /// runs on a worker; the reply is deferred until it is back and the
+    /// resume finished (resumeReply).
+    fn resumeAsyncVt(p: *anyopaque, a: std.mem.Allocator, name: []const u8, token: u64) be.Outcome(std.json.Value) {
+        const self = me(p);
+        self.defer_token = token;
+        defer self.defer_token = 0;
+        return self.resumeReply(a, name);
+    }
+
+    /// The reply object of a `resume`: {name, state, has_program}.
+    pub fn resumeReply(self: *Modules, a: std.mem.Allocator, name: []const u8) be.Outcome(std.json.Value) {
+        const r = lifecycle(self, a, name, .@"resume");
+        switch (r) {
+            .fail => |f| return .{ .fail = f },
+            .ok => |state| {
+                var o = protocol.Obj.init(a);
+                o.str(a, "name", a.dupe(u8, name) catch "") catch {};
+                o.str(a, "state", state) catch {};
+                if (self.st.get(name)) |_| o.boolean(a, "has_program", self.hasProgram(name)) catch {} else |_| {}
+                return .{ .ok = o.value() };
+            },
+        }
     }
 
     fn snapshotVt(p: *anyopaque, a: std.mem.Allocator, req: be.SnapshotRequest) be.Outcome(std.json.Value) {
@@ -3497,6 +3786,10 @@ pub const Modules = struct {
         }
         t.memory = admission.estimate(self, a, name);
         return t;
+    }
+
+    fn execEndedVt(p: *anyopaque, name: []const u8) void {
+        me(p).stor.markDirty(name);
     }
 
     fn schedQueueVt(p: *anyopaque, q: []const governor.external.QueuedTurn) void {
@@ -3599,6 +3892,10 @@ pub const Modules = struct {
             pol.created_ms = loop_mod.wallMs();
             lpol = pol;
         }
+        // p6-iso: agent sessions bind their CLI and home into a namespaces
+        // sandbox; an extension backend runs workloads on its own terms.
+        if (spec.agent != null and self.iso.kind == .extension)
+            return be.fail(R, protocol.code.unsupported, std.fmt.allocPrint(a, "agent sessions need [isolation] backend = \"namespaces\"; this daemon uses {s} (spawn a program instance instead)", .{self.cfg.isolation.backend}) catch "agent sessions need the namespaces isolation backend");
         if (spec.agent) |ag| if (turn_mod.checkSpawn(a, ag, spec.argv.len > 0) orelse @import("harness.zig").checkAgent(self, a, ag.kind)) |why| return be.fail(R, protocol.code.bad_params, why);
         // Agent instance: kind, model, tools and the d5-mcp config (MCP
         // servers, hooks, settings) are recorded at birth in agent.json.
@@ -3631,7 +3928,7 @@ pub const Modules = struct {
         if (spec.image.len > 0) {
             ref = images.acquireRef(a, self.io, self.paths.data_dir, spec.image) catch
                 return be.fail(R, protocol.code.not_found, std.fmt.allocPrint(a, "image '{s}' not found; `pelican image ls` lists built images", .{spec.image}) catch "image not found");
-        } else if ((spec.argv.len > 0 or spec.agent != null) and self.rung == .full) {
+        } else if ((spec.argv.len > 0 or spec.agent != null) and self.rung == .full and self.iso.kind == .namespaces) {
             const img = if (spec.agent != null) images.defaultAgentImage(a, self.io, self.paths.data_dir) orelse "" else self.imageFor(a, "");
             if (img.len == 0) return be.fail(R, protocol.code.not_found, if (spec.agent != null)
                 "no agent image built; run `pelican image create agent` first (or pass --image)"
@@ -3787,7 +4084,7 @@ pub const Modules = struct {
         // Storage first: an instance it evicted says why, not just "hibernated".
         if (self.storageRefusal(a, name, "exec")) |msg| return be.fail(H, protocol.code.limit_reached, msg);
         if (meta.state == .evicted)
-            return be.fail(H, protocol.code.invalid_state, std.fmt.allocPrint(a, "instance '{s}' is hibernated; resume it first", .{name}) catch "instance hibernated");
+            return be.fail(H, protocol.code.invalid_state, self.evictedMessage(a, name));
         // A parked instance is woken first: an exec into a frozen group
         // would freeze with it. A failed wake refuses. An exec refused for
         // another reason (below) never wakes it.
@@ -3825,7 +4122,7 @@ pub const Modules = struct {
         var cg_keep = false;
         defer if (!cg_keep) fsx.closeFd(cg_fd);
         // Enter scratch lives in the request arena, not the instance's.
-        const child = isolation.enterWith(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
+        const child = iso_backend.join(a, proc.child, .{ .argv = argv, .env = execEnv(a, &proc), .stdin = .devnull, .stdout = .pipe, .stderr = .pipe, .diag = &diag, .rlimits = fsizeRlimit(a, self.fsizeLimit(name)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
             if (diag.len > 0) return be.fail(H, protocol.code.internal, std.fmt.allocPrint(a, "exec: {s} ({s})", .{ diag.message(), @errorName(e) }) catch "exec failed");
             return be.fromError(H, a, "isolation", "exec (enter)", e);
         };
@@ -3843,7 +4140,7 @@ pub const Modules = struct {
         };
         cg_keep = true;
         self.oomWatch(name, &h, oom_base);
-        isolation.release(child);
+        iso_backend.destroy(child);
         meta.last_active_ms = loop_mod.wallMs();
         return .{ .ok = h };
     }
@@ -3925,6 +4222,8 @@ pub const Modules = struct {
         const self = me(p);
         if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         _ = self.st.get(name) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
+        // p6-store: an offloaded workspace is on the backend (r211).
+        if (offload_mod.treeRefusal(self, a, name, "read")) |e| return .{ .fail = e };
         const ws = fsx.openWorkspace(self.data_fd, name, false) catch |e| return be.fromError(be.ReadResult, a, "instance", "read", e);
         defer fsx.closeFd(ws);
         return fsx.readIn(a, ws, path, offset, max);
@@ -3934,6 +4233,10 @@ pub const Modules = struct {
         const self = me(p);
         if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
         _ = self.st.get(name) catch |e| return be.fromError(u64, a, "instance", "write", e);
+        // p6-store: a write into the empty tree of an offloaded instance
+        // would be wiped by the resume (review r211): resume first. The
+        // agent home stays local (`--home`).
+        if (!opts.home) if (offload_mod.treeRefusal(self, a, name, "write")) |e| return .{ .fail = e };
         // Soft quota: no growth while over, nor a write that would pass the
         // limit; an empty write (truncate) is how space comes back.
         if (data.len > 0) {
@@ -4041,8 +4344,12 @@ pub const Modules = struct {
         // Its processes end: files they held open unlinked are freed.
         self.stor.markDirty(name);
         if (meta.state == .evicted and !self.groups.contains(name)) return .{ .ok = "evicted" };
-        if (!self.stopProc(name))
+        // p6-fix: named processes with restart on-resume/always come back at resume.
+        proc_mod.saveForResume(self, a, name);
+        if (!self.stopProc(name)) {
+            proc_mod.dropResume(self, name);
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: its process could not be stopped; it is still tracked, retry", .{name}) catch "hibernate: process not stopped");
+        }
         if (!self.dropGroup(name))
             return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "hibernate {s}: the instance cgroup could not be emptied and removed; processes may remain. Still tracked; retry", .{name}) catch "hibernate: cgroup not removed");
         _ = self.dropAdopted(name);
@@ -4071,6 +4378,14 @@ pub const Modules = struct {
         if (self.procs.contains(name)) return .{ .ok = @tagName(meta.state) };
         if (self.pendingIndex(name) != null) return .{ .ok = "queued" };
         if (self.adopted.contains(name)) return .{ .ok = @tagName(meta.state) };
+        // p6-store: an offloaded workspace comes back first (admission
+        // inside), on a worker: a client `resume` waits for it (deferred
+        // reply, then this runs again); any other caller answers busy.
+        switch (offload_mod.startRestore(self, a, name, self.defer_token)) {
+            .none => {},
+            .refused => |r| return be.fail(S, r.code, r.msg),
+            .started => return if (self.defer_token != 0) be.deferred(S) else be.fail(S, protocol.code.busy, offload_mod.restoringMessage(a, name)),
+        }
         if (self.storageRefusal(a, name, "resume")) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         if (self.hostStorageRefusal(a, "resume", false)) |msg| return be.fail(S, protocol.code.limit_reached, msg);
         self.stor.reserve(name);
@@ -4097,7 +4412,10 @@ pub const Modules = struct {
 
     fn lifecycle(p: *anyopaque, a: std.mem.Allocator, name: []const u8, op: be.Lifecycle) be.Outcome([]const u8) {
         const self = me(p);
-        if (op != .destroy) if (self.brokenRefusal(a, name)) |e| return .{ .fail = e };
+        // Hibernating an instance an offload is archiving is harmless (it
+        // is evicted already; only its hold marker is written).
+        if (op != .destroy) if (self.brokenRefusal(a, name)) |e| if (!(op == .hibernate and offload_mod.transferring(self, name))) return .{ .fail = e };
+        if (op == .destroy and offload_mod.transferring(self, name)) return be.fail([]const u8, protocol.code.busy, offload_mod.busyMessage(a, name));
         self.holdEvents();
         defer self.releaseEvents();
         const S = []const u8;
@@ -4124,6 +4442,9 @@ pub const Modules = struct {
                 const r = self.resumeInner(a, name, meta);
                 // The user's hold goes only once the resume succeeded.
                 if (r == .ok) _ = turn_mod.setMarker(self, name, turn_mod.user_hold_file, false);
+                // p6-fix: named processes saved at the hibernate start again
+                // (not while the resume is still queued: it has no namespace yet).
+                if (r == .ok and !std.mem.eql(u8, r.ok, "queued")) proc_mod.restoreOnResume(self, a, name);
                 return r;
             },
             .destroy => {
@@ -4134,9 +4455,13 @@ pub const Modules = struct {
                 // Stopped only once the cgroup is verifiably gone.
                 if (!self.dropGroup(name))
                     return be.fail(S, protocol.code.internal, std.fmt.allocPrint(a, "destroy {s}: the instance cgroup could not be emptied and removed; processes may remain. The instance is kept; retry destroy", .{name}) catch "destroy: cgroup not removed; retry");
+                // The remote copy of an offloaded workspace goes only after
+                // the local destroy committed (best effort, logged).
+                const remote = offload_mod.remoteKey(self, a, name);
                 self.st.destroy(name, .{ .processes_stopped = true }) catch |e| return be.fromError(S, a, "store", "destroy", e);
                 self.forget(name);
                 net_mod.forget(self, name);
+                if (remote) |k| offload_mod.dropRemote(self, a, name, k);
                 return .{ .ok = "destroyed" };
             },
         }
@@ -4242,7 +4567,7 @@ pub const Modules = struct {
             // Its own exec leaf, like an exec (killable as one tree).
             const cg_fd = self.execGroup(plan.instance) catch -1;
             defer fsx.closeFd(cg_fd);
-            const child = isolation.enterWith(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull, .rlimits = fsizeRlimit(a, self.fsizeLimit(plan.instance)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
+            const child = iso_backend.join(a, proc.child, .{ .argv = plan.command, .env = execEnv(a, &proc), .stdin = stdin, .stdout = .devnull, .stderr = .devnull, .rlimits = fsizeRlimit(a, self.fsizeLimit(plan.instance)) catch null, .cgroup_fd = if (cg_fd >= 0) cg_fd else null }) catch |e| {
                 self.say("action {s}: exec in {s}: {s}", .{ plan.action.name, plan.instance, @errorName(e) });
                 return false;
             };
@@ -4252,7 +4577,7 @@ pub const Modules = struct {
                 return false;
             }
             self.bg.append(self.gpa, dupFd(child.pidfd)) catch {};
-            isolation.release(child);
+            iso_backend.destroy(child);
             return true;
         }
         if (self.st.get(plan.instance)) |meta| {
@@ -4420,6 +4745,7 @@ pub const Modules = struct {
         if (self.reduced_note.len > 0) det.append(a, pr(a, "rung warning: {s}", .{self.reduced_note}) catch "") catch {};
         det.append(a, self.networkLine(a)) catch {};
         if (self.rung_probe.len > 0) det.append(a, pr(a, "rung probe: {s}", .{self.rung_probe}) catch "") catch {};
+        det.append(a, self.isolationLine(a)) catch {};
         if (self.tree) |t| det.append(a, pr(a, "cgroup: {s} ({s})", .{ t.base.path, @tagName(t.mode) }) catch "") catch {};
         det.append(a, pr(a, "storage: {s}{s}{s}; instances use {f} of {f} (host.storage), {f} each (instance.storage_max)", .{
             if (self.stor.mode == .hard) "hard (project quota)" else "soft (daemon scan, freeze on overrun",
@@ -4490,6 +4816,9 @@ pub const Modules = struct {
         return out.items;
     }
 
+    fn apiTokensFile(p: *anyopaque, a: std.mem.Allocator) []const u8 {
+        return a.dupe(u8, me(p).cfg.api.tokens_file) catch "";
+    }
     fn reload(p: *anyopaque, a: std.mem.Allocator) be.Outcome([]const u8) {
         const self = me(p);
         const V = []const u8;
@@ -5485,6 +5814,8 @@ pub const Modules = struct {
         lifecycle_mod.tick(self, a);
         // c4-gc: periodic disk GC of agent session transcripts.
         gc_mod.tick(self, a);
+        // p6-store: [storage] offload_after.
+        offload_mod.tick(self, a);
         const now = loop_mod.wallMs();
         if (now >= self.drift_next_ms) {
             self.drift_next_ms = now + 2000;
@@ -5554,7 +5885,7 @@ pub const Modules = struct {
                 if (live > 0) self.say("instance {s}: its namespace anchor ended ({s} {d}) while {d} process(es) ran; they were stopped (start them again with pelican proc start)", .{ x.name, if (x.exited) "exit" else "signal", x.code, live });
                 proc_mod.stopInstance(self, x.name);
                 if (self.groupFor(x.name)) |g| cgroup.killAll(g.*) catch {};
-                isolation.release(kv.value.child);
+                iso_backend.destroy(kv.value.child);
                 kv.value.free(self.gpa);
                 continue;
             }
@@ -5564,7 +5895,7 @@ pub const Modules = struct {
             // generation since the last report ends it as failed/oom.
             const oom = !x.clean and self.oomSince(x.name);
             if (self.groupFor(x.name)) |g| cgroup.killAll(g.*) catch {};
-            isolation.release(kv.value.child);
+            iso_backend.destroy(kv.value.child);
             kv.value.free(self.gpa);
             self.st.transition(x.name, .idle) catch {};
             const oa = self.out_arena.allocator();
@@ -5670,6 +6001,7 @@ pub fn launchFail(comptime T: type, a: std.mem.Allocator, what: []const u8, e: a
         o.fail.message = a.dupe(u8, detail) catch detail;
         if (e == error.NoSandboxUser) o.fail.code = protocol.code.unsupported;
         if (e == error.UidRangeFull) o.fail.code = protocol.code.limit_reached;
+        if (e == error.NetworkUnsupported or e == error.IsolationBackendUnavailable or e == error.IsolationNoCgroup) o.fail.code = protocol.code.unsupported;
         return o;
     }
     return switch (e) {
@@ -6406,6 +6738,23 @@ const Size = struct {
         return config.units.formatSize(w, self.b);
     }
 };
+
+test "p6-iso-r3: an unavailable cgroup2 refuses an extension isolation backend; namespaces degrades" {
+    var ab = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ab.deinit();
+    const a = ab.allocator();
+    switch (try Modules.cgroupUnavailableOutcome(a, "extension:sandbox", "no cgroup2 mount")) {
+        .refuse => |m| {
+            try std.testing.expect(std.mem.indexOf(u8, m, "no cgroup2 mount") != null);
+            try std.testing.expect(std.mem.indexOf(u8, m, "refusing to start") != null);
+        },
+        .degrade => return error.TestUnexpectedResult,
+    }
+    switch (try Modules.cgroupUnavailableOutcome(a, "namespaces", "no cgroup2 mount")) {
+        .degrade => |m| try std.testing.expect(std.mem.indexOf(u8, m, "without memory limits") != null),
+        .refuse => return error.TestUnexpectedResult,
+    }
+}
 
 test "Size formats with config units" {
     var buf: [32]u8 = undefined;

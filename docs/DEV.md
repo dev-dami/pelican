@@ -63,7 +63,7 @@ One future worker per directory. A worker edits only its own directory.
 | `src/platform/` | syscalls, mode detect (root/rootless), paths, host probe, isolation `Rung` | `doctor` |
 | `src/config/` | `pelican.toml` schema (§2, §5), parse, get/set | `config get`, `config set` |
 | `src/cgroup/` | cgroup v2 tree `pelican/{runtime,i-<id>}` (root: `/sys/fs/cgroup/pelican`, or `--cgroup-root DIR`), limits, PSI | |
-| `src/isolation/` | namespaces, overlay rootfs, Landlock, seccomp, launch/enter | |
+| `src/isolation/` | namespaces, overlay rootfs, Landlock, seccomp, launch/enter; `backend.zig` the IsolationBackend seam (namespaces, `extbackend.zig` extension helpers) | |
 | `src/instance/` | registry, metadata (<16 KiB), lifecycle states | |
 | `src/store/` | journal, checkpoints, evict/purge | |
 | `src/events/` | event loop, bounded queue, `Event` | |
@@ -72,7 +72,7 @@ One future worker per directory. A worker edits only its own directory.
 | `src/protocol/` | JSON-lines wire types, `version`, encode/decode | |
 | `src/daemon/` | daemon wiring, socket server, request handling; `turn.zig`: agent turns | `daemon` |
 | `src/client/` | socket client, argv to params | spawn exec turn read write emit await checkpoint hibernate resume destroy list status, `config reload` |
-| `src/extensions/` | extension host (portable, declarative) | |
+| `src/extensions/` | extension host (portable, declarative); `isolation.zig` resolves an `[isolation] backend` extension | |
 | `src/images/` | rootfs layers | `image` |
 | `src/agents/` | per-turn argv/env/home files for Claude Code and Codex, bounded stdout parser (pure: no spawning) | `turn` (via src/daemon/turn.zig) |
 | `src/cli/` | usage, version, flag parsing | `version`, `help` |
