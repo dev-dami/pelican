@@ -555,7 +555,11 @@ pub const Server = struct {
         if (opts.api_fd >= 0) try l.add(opts.api_fd, tagOf(.api_listen, 0), false);
         if (backend.vt.deferred_fd) |f| {
             const dfd = f(backend.ptr);
-            if (dfd >= 0) try l.add(dfd, tagOf(.deferred, 0), false);
+            // A backend that defers replies must give a completion fd the
+            // loop watches; without one a deferred reply could never be
+            // sent (r215): start fails clearly.
+            if (dfd < 0) return error.CompletionEventFdUnavailable;
+            try l.add(dfd, tagOf(.deferred, 0), false);
         }
         const now = loop_mod.nowMs();
         var m = metrics_mod.Collector.init(gpa);
@@ -652,7 +656,7 @@ pub const Server = struct {
         for (self.waiters.items) |w| due = @min(due, w.deadline);
         var cit = self.conns.valueIterator();
         while (cit.next()) |c| {
-            if (c.*.partial_since != 0) due = @min(due, c.*.partial_since + self.opts.body_timeout_ms);
+            if (c.*.partial_since != 0 and !self.deferredConn(c.*.id)) due = @min(due, c.*.partial_since + self.opts.body_timeout_ms);
             due = @min(due, self.connDeadline(c.*));
         }
         if (self.reaping.items.len > 0) due = @min(due, now + 50);
@@ -1565,6 +1569,9 @@ pub const Server = struct {
         while (it.next()) |cp| {
             const c = cp.*;
             if (c.partial_since == 0 or c.closing or now - c.partial_since < self.opts.body_timeout_ms) continue;
+            // A request buffered behind a deferred reply is not "partial":
+            // it waits its turn, not the client (r215).
+            if (self.deferredConn(c.id)) continue;
             const id: u64 = if (c.raw) |r| r.req_id else 0;
             self.log("client {d}: request not completed in {d} ms; closing", .{ c.id, self.opts.body_timeout_ms });
             self.sendError(c, id, protocol.code.timeout, "request line or raw body not completed in time; closing");
@@ -1688,7 +1695,7 @@ pub const Server = struct {
                 c.inbuf.deinit(self.gpa);
                 c.inbuf = .{};
             }
-        } else if (c.partial_since == 0) c.partial_since = loop_mod.nowMs();
+        } else if (c.partial_since == 0 and !self.deferredConn(c.id)) c.partial_since = loop_mod.nowMs();
         if (eof) {
             // Keep the conn while it has streaming requests or output pending.
             c.closing = true;
@@ -1982,6 +1989,9 @@ pub const Server = struct {
             // The op still runs; this client gets an error, not its reply.
             return self.sendError(c, req_id, protocol.code.internal, "out of memory (deferred reply); the operation goes on in the background");
         };
+        // No partial-body timer while the reply is pending: whatever is
+        // buffered behind it waits for its turn (r215).
+        c.partial_since = 0;
     }
 
     /// The backend's deferred fd turned readable: send the finished replies
@@ -2003,7 +2013,12 @@ pub const Server = struct {
                 .ok => |v| self.sendResult(c, w.req_id, v),
                 .fail => |e| self.sendFail(c, w.req_id, e),
             }
-            if (!c.closing and c.http == null and c.inbuf.pending() > 0) self.processInput(c);
+            if (!c.closing and c.http == null and c.inbuf.pending() > 0) {
+                self.processInput(c);
+                // What is still unparsed now starts its timer (a new
+                // deferred reply, if any, keeps it stopped).
+                if (c.inbuf.pending() == 0 and c.raw == null) c.partial_since = 0 else if (c.partial_since == 0 and !self.deferredConn(c.id)) c.partial_since = loop_mod.nowMs();
+            }
         }
         self.drainBackend(a);
     }

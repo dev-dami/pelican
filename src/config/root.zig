@@ -390,6 +390,12 @@ pub const Storage = struct {
     /// archived to the backend and the local copy freed; a resume
     /// downloads it first. 0 = never.
     offload_after_ms: u64 = 0,
+    /// Storage transfers (offload, resume download, checkpoint export /
+    /// import) running at once, daemon-wide; one more is refused (busy)
+    /// before any work. Read at daemon start.
+    max_transfers: u32 = 4,
+    /// The same per instance owner (uid); admins are exempt.
+    max_transfers_per_owner: u32 = 2,
     /// `[storage.s3]`: any S3-compatible endpoint (AWS, MinIO, R2, ...).
     /// https://host[:port]; http:// only to a loopback address (a local MinIO, tests).
     @"s3.endpoint": []const u8 = "",
@@ -1489,6 +1495,10 @@ fn storageProblem(arena: std.mem.Allocator, c: *const Config) error{OutOfMemory}
     const s3m = @import("../store/s3.zig");
     if (std.mem.startsWith(u8, st.backend, "extension:"))
         return .{ .key = "storage.backend", .msg = "storage.backend = \"extension:<name>\" is not supported by this build; use \"local\" or \"s3\"" };
+    if (st.max_transfers == 0 or st.max_transfers > 1024)
+        return .{ .key = "storage.max_transfers", .msg = "storage.max_transfers must be between 1 and 1024" };
+    if (st.max_transfers_per_owner == 0 or st.max_transfers_per_owner > 1024)
+        return .{ .key = "storage.max_transfers_per_owner", .msg = "storage.max_transfers_per_owner must be between 1 and 1024" };
     const is_s3 = std.mem.eql(u8, st.backend, "s3");
     if (!is_s3 and !std.mem.eql(u8, st.backend, "local"))
         return .{ .key = "storage.backend", .msg = try std.fmt.allocPrint(arena, "storage.backend must be \"local\" or \"s3\", got '{s}'", .{st.backend}) };
@@ -2436,6 +2446,8 @@ pub const default_template =
     \\# Where checkpoint exports and offloaded workspaces go (not the live workspace). Read at daemon start.
     \\backend = "local"          # local (<data_dir>/store) | s3
     \\offload_after = "0s"       # evicted this long -> workspace archived to the backend, local copy freed; "0s" = never
+    \\max_transfers = 4         # storage transfers at once, daemon-wide (offload, resume download, checkpoint export/import); one more is refused (busy)
+    \\max_transfers_per_owner = 2 # the same per instance owner; admins are exempt
     \\# [storage.s3]
     \\# endpoint = "https://s3.eu-central-1.amazonaws.com"   # any S3-compatible endpoint (MinIO, R2, ...)
     \\# bucket = "pelican"
