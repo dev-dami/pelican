@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pelican Live Show</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#07090b; --panel:#0c1014; --rule:#1d252d; --ink:#d7dee4; --dim:#6c7a86; --faint:#36424c;
+  --tally:#ff2d2d; --coder:#ffb547; --op:#4fd1ff; --judge:#b6ff5c; --warn:#ff6b6b;
+  --mono:'JetBrains Mono',ui-monospace,Menlo,monospace; --disp:'Big Shoulders Display',Impact,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.45 var(--mono)}
+body{min-height:100vh;display:grid;grid-template-rows:auto 1fr auto;
+  background-image:repeating-linear-gradient(0deg,rgba(255,255,255,.018) 0 1px,transparent 1px 3px)}
+/* ---------- top bar ---------- */
+header{display:flex;align-items:center;gap:22px;padding:12px 20px;border-bottom:1px solid var(--rule)}
+.tally{display:flex;align-items:center;gap:8px;font:800 15px var(--disp);letter-spacing:.18em;color:#fff;
+  background:var(--tally);padding:4px 12px 3px;border-radius:2px}
+.tally i{width:9px;height:9px;border-radius:50%;background:#fff;animation:blink 1.2s steps(2) infinite}
+.tally.off{background:#2a3138;color:var(--dim)} .tally.off i{animation:none;background:var(--dim)}
+@keyframes blink{50%{opacity:.15}}
+h1{margin:0;font:800 26px/1 var(--disp);letter-spacing:.06em;text-transform:uppercase}
+h1 small{display:block;font:400 11px var(--mono);letter-spacing:.02em;color:var(--dim);text-transform:none;margin-top:4px}
+.spacer{flex:1}
+.meter{text-align:right}
+.meter b{display:block;font:800 30px/1 var(--disp);letter-spacing:.04em}
+.meter span{font-size:10px;letter-spacing:.2em;color:var(--dim);text-transform:uppercase}
+.tc{font:600 22px var(--mono);color:var(--dim);font-variant-numeric:tabular-nums}
+/* ---------- lanes ---------- */
+main{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-rows:auto minmax(260px,1fr);min-height:0}
+.stagecam{grid-column:1/-1;border-right:0;border-bottom:1px solid var(--rule);align-items:center;padding-bottom:6px}
+.stagecam .monitor{width:min(100% - 32px,calc((100vh - 330px) * 1.6));min-width:min(100% - 32px,720px)}
+.halves{display:flex;width:min(100% - 32px,calc((100vh - 330px) * 1.6));min-width:min(100% - 32px,720px);font-size:11px;letter-spacing:.12em;text-transform:uppercase}
+.halves span{flex:1;padding:2px 0} .halves .l{color:var(--coder)} .halves .r{color:var(--op);text-align:right}
+section{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--rule)}
+section:last-child{border-right:0}
+.cam{display:flex;align-items:baseline;gap:10px;padding:10px 16px 8px;border-bottom:1px solid var(--rule)}
+.cam .n{white-space:nowrap;font:800 13px var(--disp);letter-spacing:.2em;color:var(--bg);padding:2px 7px 1px;border-radius:2px}
+.cam h2{white-space:nowrap;margin:0;font:800 20px var(--disp);letter-spacing:.12em;text-transform:uppercase}
+.cam .who{margin-left:auto;font-size:10px;color:var(--dim);text-align:right;max-width:55%}
+.coder .n{background:var(--coder)} .coder h2{color:var(--coder)}
+.op .n{background:var(--op)} .op h2{color:var(--op)}
+.judge .n{background:var(--judge)} .judge h2{color:var(--judge)}
+section.live .cam{box-shadow:inset 0 -2px 0 var(--tally)}
+section.live .cam h2::after{content:" ● LIVE";color:var(--tally);font-size:12px;letter-spacing:.15em;animation:blink 1.2s steps(2) infinite}
+.log{flex:1;overflow:auto;padding:8px 16px 16px;min-height:0;scrollbar-color:var(--faint) transparent}
+.log div{padding:3px 0;border-bottom:1px dashed #141b21;white-space:pre-wrap;word-break:break-word}
+.log .ts{color:var(--faint);margin-right:6px}
+.log .k{color:var(--dim);margin-right:6px;text-transform:uppercase;font-size:10px;letter-spacing:.1em}
+.log .tool{color:#8796a3} .log .say{color:var(--ink)} .log .err{color:var(--warn)}
+.log .prompt{color:var(--coder);border-left:2px solid var(--coder);padding-left:8px}
+.log .rnd{color:#fff;font:800 13px var(--disp);letter-spacing:.2em;border:0;padding-top:12px}
+.tests{display:flex;gap:10px;padding:8px 16px;border-bottom:1px solid var(--rule);font-size:12px}
+.tests b{font:800 22px/1 var(--disp)}
+.pass{color:var(--judge)} .fail{color:var(--warn)}
+/* operator monitor */
+.monitor{position:relative;margin:12px 16px 8px;border:1px solid var(--rule);background:#000;aspect-ratio:16/10}
+.monitor img{display:block;width:100%;height:100%;object-fit:contain}
+.monitor .x{position:absolute;width:34px;height:34px;margin:-17px 0 0 -17px;pointer-events:none;
+  border:2px solid var(--op);border-radius:50%;box-shadow:0 0 0 4px rgba(79,209,255,.18);transition:left .35s,top .35s}
+.monitor .x::before,.monitor .x::after{content:"";position:absolute;background:var(--op)}
+.monitor .x::before{left:50%;top:-10px;bottom:-10px;width:1px}
+.monitor .x::after{top:50%;left:-10px;right:-10px;height:1px}
+.monitor .osd{position:absolute;left:10px;top:8px;font-size:11px;color:#fff;background:rgba(0,0,0,.6);padding:2px 6px}
+.monitor .osd2{position:absolute;right:10px;top:8px;font-size:11px;color:var(--op);background:rgba(0,0,0,.6);padding:2px 6px}
+.monitor [hidden]{display:none!important}
+.monitor .empty{position:absolute;inset:0;display:grid;place-items:center;color:var(--faint);font:800 28px var(--disp);letter-spacing:.3em}
+.op .log{flex:1;max-height:none}
+.op .log .action{color:var(--op)} .op .log .think{color:#9fb2c0}
+/* judge */
+.scorebox{padding:12px 16px;border-bottom:1px solid var(--rule)}
+.big{display:flex;align-items:flex-end;gap:12px}
+.big b{font:800 64px/0.85 var(--disp);color:var(--judge)}
+.big span{color:var(--dim);font-size:11px}
+svg.spark{width:100%;height:70px;margin-top:10px;overflow:visible}
+.verdict{margin-top:8px;color:#c9d4dc;font-size:12px}
+.fixes{list-style:none;margin:0;padding:8px 16px;counter-reset:f;border-bottom:1px solid var(--rule)}
+.fixes li{counter-increment:f;padding:5px 0 5px 26px;position:relative;font-size:12px}
+.fixes li::before{content:counter(f,decimal-leading-zero);position:absolute;left:0;color:var(--judge);font-weight:600}
+/* ticker */
+footer{display:flex;align-items:center;border-top:1px solid var(--rule);background:#0a0d10;overflow:hidden}
+footer .lbl{font:800 14px var(--disp);letter-spacing:.2em;background:var(--ink);color:var(--bg);padding:9px 14px 8px;white-space:nowrap}
+footer .msg{padding:0 16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+footer .phase{margin-left:auto;padding:0 16px;color:var(--dim);font-size:11px;letter-spacing:.15em;text-transform:uppercase;white-space:nowrap}
+@media (max-width:1000px){
+  main{grid-template-columns:1fr} section{border-right:0;border-bottom:1px solid var(--rule)}
+  .log{max-height:300px} .op{order:-1} header{flex-wrap:wrap;gap:12px;padding:10px 16px}
+  .cam,.log,.tests,.scorebox,.fixes{padding-left:16px;padding-right:16px} .monitor{margin:10px 16px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="tally" id="tally"><i></i><span id="tallyTxt">ON AIR</span></div>
+  <h1>Pelican Live Show<small>One sandboxed desktop. Left: the real Claude Code TUI edits the app. Right: an operator drives Firefox. A Codex judge types its fixes back in.</small></h1>
+  <div class="spacer"></div>
+  <div class="meter"><b id="round">R0/0</b><span>round</span></div>
+  <div class="meter"><b id="best">--</b><span>best score</span></div>
+  <div class="tc" id="tc">00:00:00</div>
+</header>
+<div id="final" style="padding:10px 16px;background:#10161a;border-bottom:1px solid #2a3540;font:14px system-ui;color:#d7dee4">Final: scores 6 / 8 / 7 after 3 rounds (target 9 not reached). <a style="color:#b6ff5c" href="show.gif">GIF</a> &middot; <a style="color:#b6ff5c" href="summary.md">summary</a></div>
+<main>
+  <section class="stagecam">
+    <div class="monitor"><img id="frame" alt="Live frame of the sandboxed desktop: Claude Code TUI left, Firefox right"><div class="empty" id="noframe">NO SIGNAL</div>
+      <div class="x" id="cursor" hidden></div><div class="osd" id="osd">sandbox stage · 1280×800 · live</div><div class="osd2" id="osd2"></div></div>
+    <div class="halves"><span class="l">◀ Claude Code TUI, typing &amp; testing in the sandbox</span><span class="r">Firefox in the same sandbox, driven by the operator ▶</span></div>
+  </section>
+  <section class="coder" id="s-coder">
+    <div class="cam"><span class="n">CAM 1</span><h2>Coder</h2><span class="who" id="who-coder"></span></div>
+    <div class="tests" id="tests"><span>tests</span></div>
+    <div class="log" id="log-coder"></div>
+  </section>
+  <section class="op" id="s-operator">
+    <div class="cam"><span class="n">CAM 2</span><h2>Operator</h2><span class="who" id="who-operator"></span></div>
+    <div class="log" id="log-operator"></div>
+  </section>
+  <section class="judge" id="s-judge">
+    <div class="cam"><span class="n">CAM 3</span><h2>Judge</h2><span class="who" id="who-judge"></span></div>
+    <div class="scorebox"><div class="big"><b id="score">--</b><span>/10 latest<br><span id="target">stop at ≥ 9</span></span></div>
+      <svg class="spark" id="spark" viewBox="0 0 300 70" preserveAspectRatio="none"></svg>
+      <div class="verdict" id="verdict"></div></div>
+    <ul class="fixes" id="fixes"></ul>
+    <div class="log" id="log-judge"></div>
+  </section>
+</main>
+<footer><span class="lbl">STATUS</span><span class="msg" id="status">waiting for the showrunner…</span><span class="phase" id="phase"></span></footer>
+<script>
+const $ = (id) => document.getElementById(id);
+let seen = 0, started = null, lastFrame = -1, done = false;
+const esc = (s) => String(s ?? '').replace(/[&<>]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const hhmmss = (t) => new Date(t * 1000).toISOString().slice(11, 19);
+
+function addLine(lane, ev) {
+  const log = $('log-' + lane); if (!log) return;
+  const stick = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+  const d = document.createElement('div');
+  let cls = ev.kind, k = ev.kind, txt = ev.text;
+  if (ev.kind === 'action' && ev.x != null) txt = `${ev.text}  ⌖(${ev.x},${ev.y})`;
+  if (ev.kind === 'action' && ev.label) txt = `SHOT [${ev.label}]`;
+  if (ev.kind === 'error') cls = 'err';
+  d.className = cls;
+  d.innerHTML = `<span class="ts">${hhmmss(ev.t)}</span><span class="k">${esc(k)}</span>${esc(txt)}`;
+  log.appendChild(d);
+  while (log.children.length > 400) log.firstChild.remove();
+  if (stick) log.scrollTop = log.scrollHeight;
+}
+
+function roundMarker(r) {
+  for (const l of ['coder', 'operator', 'judge']) {
+    const d = document.createElement('div'); d.className = 'rnd'; d.textContent = `— ROUND ${r} —`; $('log-' + l).appendChild(d);
+  }
+}
+
+let curRound = 0;
+async function pollEvents() {
+  const r = await fetch('events.jsonl?ts=' + Date.now(), {cache: 'no-store'});
+  if (!r.ok) return;
+  const lines = (await r.text()).split('\n').filter(Boolean);
+  if (lines.length < seen) { seen = 0; for (const l of ['coder','operator','judge']) $('log-' + l).innerHTML = ''; }
+  for (const raw of lines.slice(seen)) {
+    let ev; try { ev = JSON.parse(raw); } catch { continue; }
+    if (ev.round && ev.round !== curRound) { curRound = ev.round; roundMarker(curRound); }
+    if (ev.lane === 'show') continue;
+    if (ev.lane === 'operator' && ev.kind === 'action' && /^wait|^shot$/.test(ev.text) && !ev.label) continue;
+    addLine(ev.lane, ev);
+  }
+  seen = lines.length;
+}
+
+function spark(scores) {
+  const W = 300, H = 70, n = Math.max(scores.length, 3);
+  const x = (i) => n === 1 ? W / 2 : 8 + i * (W - 16) / (n - 1), y = (s) => H - 6 - (s / 10) * (H - 14);
+  let g = `<line x1="0" x2="${W}" y1="${y(9)}" y2="${y(9)}" stroke="#3d4a2a" stroke-dasharray="3 4"/>` +
+          `<text x="${W}" y="${y(9) - 3}" fill="#6c7a86" font-size="9" text-anchor="end">target 9</text>`;
+  if (scores.length) {
+    g += `<polyline fill="none" stroke="#b6ff5c" stroke-width="2" points="${scores.map((s, i) => x(i) + ',' + y(s)).join(' ')}"/>`;
+    scores.forEach((s, i) => g += `<circle cx="${x(i)}" cy="${y(s)}" r="3.5" fill="#07090b" stroke="#b6ff5c" stroke-width="2"/>` +
+      `<text x="${x(i)}" y="${y(s) - 8}" fill="#d7dee4" font-size="10" text-anchor="middle">R${i + 1}·${s}</text>`);
+  }
+  $('spark').innerHTML = g;
+}
+
+async function pollState() {
+  const r = await fetch('state.json?ts=' + Date.now(), {cache: 'no-store'});
+  if (!r.ok) return;
+  const s = await r.json();
+  started = s.started || started; done = !!s.done;
+  $('round').textContent = `R${s.round || 0}/${s.of || 0}`;
+  const sc = s.scores || [];
+  $('best').textContent = sc.length ? Math.max(...sc) : '--';
+  $('score').textContent = sc.length ? sc[sc.length - 1] : '--';
+  spark(sc);
+  $('verdict').textContent = s.verdict || '';
+  $('fixes').innerHTML = (s.fixes || []).map((f) => `<li>${esc(f)}</li>`).join('');
+  $('status').textContent = s.status || '';
+  $('phase').textContent = s.phase || '';
+  for (const l of ['coder', 'operator', 'judge']) {
+    $('who-' + l).textContent = (s.lanes || {})[l] || '';
+    $('s-' + l).classList.toggle('live', s.phase === l);
+  }
+  const t = s.tests || {};
+  $('tests').innerHTML = t.pass == null ? '<span>tests: not run yet</span>' :
+    `<b class="pass">${t.pass}</b><span>pass</span><b class="${t.fail ? 'fail' : 'pass'}">${t.fail}</b><span>fail · re-run in stage sandbox</span>`;
+  $('tally').classList.toggle('off', done); $('tallyTxt').textContent = done ? 'WRAPPED' : 'ON AIR';
+  if (s.frame_t) $('osd2').textContent = `frame ${hhmmss(s.frame_t)} UTC`;
+  {
+    const c = $('cursor');
+    if (s.phase === 'operator' && s.cursor && s.cursor.x != null) { c.hidden = false; c.style.left = (s.cursor.x / 12.8) + '%'; c.style.top = (s.cursor.y / 8) + '%'; }
+    else c.hidden = true;
+  }
+}
+let busy = false;
+function frame() {
+  if (busy) return; busy = true;
+  const img = new Image();
+  img.onload = () => { $('frame').src = img.src; $('noframe').hidden = true; busy = false; };
+  img.onerror = () => { busy = false; };
+  img.src = 'frame.jpg?t=' + Date.now();
+}
+setInterval(frame, 800); frame();
+
+function tick() { if (started && !done) $('tc').textContent = hhmmss((Date.now() / 1000) - started); }
+async function loop() { try { await pollState(); await pollEvents(); } catch (e) {} }
+loop(); setInterval(loop, 2000); setInterval(tick, 1000);
+</script>
+</body>
+</html>

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f6e9d7">
+<title>Stable Hearts — find your hay-fellow-well-met</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E🐴%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <h1 class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-8-5.2-8-11a4.6 4.6 0 0 1 8-3 4.6 4.6 0 0 1 8 3c0 5.800-8 11-8 11z"/></svg>Stable Hearts</h1>
+    <nav class="tabs" role="tablist">
+      <button role="tab" id="tab-discover" aria-selected="true">Discover</button>
+      <button role="tab" id="tab-matches" aria-selected="false">Matches <span id="badge" class="badge" hidden>0</span></button>
+    </nav>
+  </header>
+
+  <main>
+    <section id="view-discover" class="view">
+      <div class="deck" id="deck" aria-live="polite"></div>
+      <div class="actions" id="actions">
+        <button class="act pass" id="btn-pass" aria-label="Pass (left arrow)"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <button class="act like" id="btn-like" aria-label="Like (right arrow)"><svg viewBox="0 0 24 24"><path d="M12 21s-8-5.200-8-11a4.600 4.600 0 0 1 8-3 4.600 4.600 0 0 1 8 3c0 5.800-8 11-8 11z"/></svg></button>
+      </div>
+      <p class="hint">Drag the card, tap the buttons, or use <kbd>←</kbd> <kbd>→</kbd></p>
+    </section>
+
+    <section id="view-matches" class="view" hidden>
+      <div id="match-list" class="match-list"></div>
+    </section>
+
+    <section id="view-chat" class="view chat" hidden>
+      <div class="chat-placeholder">Pick a match on the left to start chatting. 🐴</div>
+      <div class="chat-head">
+        <button id="chat-back" class="back" aria-label="Back to matches">‹</button>
+        <div class="avatar" id="chat-avatar"></div>
+        <div><strong id="chat-name"></strong><small id="chat-sub"></small></div>
+      </div>
+      <div class="msgs" id="msgs"></div>
+      <form id="chat-form" class="chat-form" autocomplete="off">
+        <input id="chat-input" placeholder="Say something sweet…" maxlength="300" aria-label="Message">
+        <button type="submit">Send</button>
+      </form>
+    </section>
+  </main>
+</div>
+
+<div class="overlay" id="match-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="match-title">
+  <div class="confetti" id="confetti"></div>
+  <div class="match-box">
+    <p class="kicker">You two</p>
+    <h2 id="match-title">It’s a Match!</h2>
+    <div class="pair"><div class="avatar big you">🫵</div><div class="heartbeat">♥</div><div class="avatar big" id="match-avatar"></div></div>
+    <p id="match-text"></p>
+    <button class="primary" id="match-chat">Say hello</button>
+    <button class="ghost" id="match-close">Keep swiping</button>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
