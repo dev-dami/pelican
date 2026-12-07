@@ -53,16 +53,19 @@ Options:
   --sequential        run the steps one after another (no overlap; for comparing)
   --from-source       build pelican from source even if a release could be
                       downloaded
+  --prerelease        take a pelican pre-release if that is all there is. Every
+                      alpha tag is older than the current release, so this is
+                      only for trying one out
   -h, --help          show this help
 
 Environment: FLOCK_KEY (the AI key), PELICAN_SRC (a pelican source tree),
 FLOCK_HOST_IP, PELICAN (a pelican binary to use), PELICAN_VERSION (the release
-to download; default: the version in PELICAN_SRC/build.zig.zon, else 0.1.1).
+to download; default: the newest release that is not a pre-release, else 0.1.1).
 EOF
 }
 
 # ---- arguments --------------------------------------------------------------
-DRY=0 DESKTOP=0 SSH=0 SKIP_KEY=0 TIMINGS=0 SEQ=0 FROM_SOURCE=0
+DRY=0 DESKTOP=0 SSH=0 SKIP_KEY=0 TIMINGS=0 SEQ=0 FROM_SOURCE=0 PRERELEASE=0
 HELPER_USER=helper
 SSH_KEY= KEY_FILE= PROVIDER=claude HOST_IP=
 PELICAN_SRC=${PELICAN_SRC:-}
@@ -77,6 +80,7 @@ while [ $# -gt 0 ]; do
 	--timings) TIMINGS=1 ;;
 	--sequential) SEQ=1 ;;
 	--from-source) FROM_SOURCE=1 ;;
+	--prerelease) PRERELEASE=1 ;;
 	--user) need_val "$@"; HELPER_USER=$2; shift ;;
 	--user=*) HELPER_USER=${1#--user=} ;;
 	--ssh-key) need_val "$@"; SSH_KEY=$2; shift ;;
@@ -268,14 +272,50 @@ read_binary() { [ -f "$WORK/binary.env" ] && . "$WORK/binary.env"; return 0; }
 # in it is unpacked (the recipe in pelican's docs/INSTALL.md, "Quick install").
 # Returns 1 for any reason it cannot, and the caller falls back to a source build.
 PELICAN_REPO=${PELICAN_REPO:-dev-dami/pelican}
+# The release this script knows to be the current one, for when GitHub has
+# nothing newer to say. pelican's pre-release tags (v0.1.0-alpha.1 through
+# v0.6.0-alpha.1) are all older than v0.1.1, the first release not marked
+# pre-release (pelican's docs/ROADMAP.md, "Version numbers"), so "the newest
+# tag" is not "the newest release": a pre-release is taken only for --prerelease.
+PELICAN_STABLE=${PELICAN_STABLE:-0.1.1}
+
+# release_version: which release to download, without its leading "v". An
+# explicit PELICAN_VERSION wins, otherwise GitHub's /releases/latest, which is
+# the newest release that is not a pre-release (and not a draft). With
+# --prerelease the newest tag wins instead, whatever it is.
+release_version() {
+	if [ -n "${PELICAN_VERSION:-}" ]; then
+		printf '%s\n' "$PELICAN_VERSION"
+	elif [ "$PRERELEASE" = 1 ]; then
+		gh release list --repo "$PELICAN_REPO" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null
+	else
+		gh release view --repo "$PELICAN_REPO" --json tagName --jq '.tagName' 2>/dev/null
+	fi | sed 's/^v//'
+}
+
 fetch_release() {
 	command -v gh >/dev/null 2>&1 || { note "no gh here, so no release download"; return 1; }
 	gh auth status >/dev/null 2>&1 || { note "gh is not signed in, so no release download (the repository is private)"; return 1; }
-	ver=${PELICAN_VERSION:-}
-	if [ -z "$ver" ]; then
-		ver=$(gh release list --repo "$PELICAN_REPO" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null | sed 's/^v//')
-	fi
-	case $ver in '' | *[!A-Za-z0-9._-]*) note "could not tell which release to download"; return 1 ;; esac
+	ver=$(release_version)
+	case $ver in
+	'' | *[!A-Za-z0-9._-]*)
+		# Nothing on GitHub answered. A PELICAN_VERSION that makes no sense is a
+		# mistake worth stopping for; otherwise fall back to the known release.
+		[ -z "${PELICAN_VERSION:-}" ] ||
+			{ note "PELICAN_VERSION=$PELICAN_VERSION is not a version: letters, digits, . _ - only"; return 1; }
+		note "no release of $PELICAN_REPO answered: trying v$PELICAN_STABLE"
+		ver=$PELICAN_STABLE
+		;;
+	*-*)
+		# A pre-release is older than the current release here, so it is taken
+		# only when asked for: by --prerelease, or by naming it in PELICAN_VERSION.
+		[ "$PRERELEASE" = 1 ] || [ -n "${PELICAN_VERSION:-}" ] ||
+			{
+				note "v$ver is a pre-release, older than v$PELICAN_STABLE; not using it (--prerelease would)"
+				ver=$PELICAN_STABLE
+			}
+		;;
+	esac
 	name=pelican-$ver-$(uname -m)-linux
 	if [ "$DRY" = 1 ]; then
 		note "would download release v$ver ($name.tar.gz, about 1.5 MiB) and check it against sha256sums"

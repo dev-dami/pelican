@@ -431,6 +431,7 @@ cat >"$GH/gh" <<'STUB'
 case "$1 $2" in
 "auth status") exit 0 ;;
 "release list") echo v9.9.9 ;;
+"release view") echo v9.9.9 ;;
 "release download")
 	while [ $# -gt 0 ]; do [ "$1" = --dir ] && d=$2; shift; done
 	cp "$GH_REL/$GH_NAME.tar.gz" "$GH_REL/sha256sums" "$d/"
@@ -447,6 +448,58 @@ env $rel_env GH_TAMPER=1 sh -c 'FLOCK_SOURCE_ONLY=1; export FLOCK_SOURCE_ONLY; f
 check "release: a tampered tarball is refused" contains "$OUT" "does not match its checksum"
 check "release: and the caller is told no" contains "$OUT" "rc=1"
 check "release: --from-source is a known option" sh -c "sh '$SETUP' --help | grep -q -- --from-source"
+
+# The repository's newest tag was a pre-release (v0.6.0-alpha.1) while the newest
+# release that is not one is the older v0.1.1, so "newest tag" is the wrong
+# question: /releases/latest has to answer it.
+GH2=$WORK/gh2bin
+mkdir -p "$GH2"
+cat >"$GH2/gh" <<'STUB'
+#!/bin/sh
+case "$1 $2" in
+"auth status") exit 0 ;;
+"release list") printf 'v0.6.0-alpha.1\n' ;;
+"release view") printf 'v0.1.1\n' ;;
+esac
+exit 0
+STUB
+chmod +x "$GH2/gh"
+env PATH=$GH2:$PATH sh -c 'FLOCK_SOURCE_ONLY=1; export FLOCK_SOURCE_ONLY; f=$1; set --; . "$f"; release_version' _ "$SETUP" >"$OUT" 2>"$ERR"
+check "release: the newest release is asked for by name" contains "$OUT" "0.1.1"
+check "release: a pre-release tag listed first is not chosen" missing "$OUT" "alpha"
+env PATH=$GH2:$PATH sh -c 'FLOCK_SOURCE_ONLY=1; export FLOCK_SOURCE_ONLY; f=$1; set --; . "$f"; PRERELEASE=1; release_version' _ "$SETUP" >"$OUT" 2>"$ERR"
+check "release: --prerelease does take the pre-release tag" contains "$OUT" "0.6.0-alpha.1"
+check "release: --prerelease is a known option" sh -c "sh '$SETUP' --help | grep -q -- --prerelease"
+
+# A registry that has nothing but pre-releases: the loader says so and takes the
+# release it knows (0.1.1) instead, checksum check and all.
+REL2=$WORK/rel2
+NAME2=pelican-0.1.1-$(uname -m)-linux
+mkdir -p "$REL2/$NAME2/bin"
+printf '#!/bin/sh\necho "pelican 0.1.1"\n' >"$REL2/$NAME2/bin/pelican"
+chmod +x "$REL2/$NAME2/bin/pelican"
+printf '#!/bin/sh\n' >"$REL2/$NAME2/install.sh"
+tar -C "$REL2" -czf "$REL2/$NAME2.tar.gz" "$NAME2"
+( cd "$REL2" && sha256sum "$NAME2.tar.gz" >sha256sums )
+GH3=$WORK/gh3bin
+mkdir -p "$GH3"
+cat >"$GH3/gh" <<'STUB'
+#!/bin/sh
+case "$1 $2" in
+"auth status") exit 0 ;;
+"release view") printf 'v0.6.0-alpha.1\n' ;;
+"release download")
+	while [ $# -gt 0 ]; do [ "$1" = --dir ] && d=$2; shift; done
+	cp "$GH_REL/$GH_NAME.tar.gz" "$GH_REL/sha256sums" "$d/"
+	;;
+esac
+exit 0
+STUB
+chmod +x "$GH3/gh"
+env PATH=$GH3:$PATH GH_REL=$REL2 GH_NAME=$NAME2 sh -c 'FLOCK_SOURCE_ONLY=1; export FLOCK_SOURCE_ONLY; f=$1; set --; . "$f"; DRY=0; fetch_release && "$BIN" version' _ "$SETUP" >"$OUT" 2>"$ERR"
+check "release: a release that is only a pre-release is named as one" contains "$OUT" "is a pre-release"
+check "release: and 0.1.1 is downloaded and checked instead" contains "$OUT" "downloaded and checked"
+check "release: the binary in that tarball reports 0.1.1" contains "$OUT" "pelican 0.1.1"
 
 # ---- 18. Ctrl-C and Ctrl-Z leave the menu standing -------------------------
 # The menu has to run as a foreground child here: a non-interactive shell gives
