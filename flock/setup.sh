@@ -106,7 +106,35 @@ esac
 T_START=$(now)
 # Where background jobs leave their logs, results and timings. Always removed.
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/flock-setup.XXXXXX") || die "cannot make a work directory"
-trap 'rm -rf "$WORK"' EXIT
+# kill_tree <pid>: the process and everything it started (a background step runs
+# commands of its own, and they would carry on after a plain kill of the step).
+kill_tree() {
+	for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+	kill -TERM "$1" 2>/dev/null || true
+}
+# stop_jobs: steps still running when setup ends early are stopped and waited for
+# before anything they use is removed, so none keeps changing the host, and the
+# next run cannot overlap with one.
+stop_jobs() {
+	for pf in "$WORK"/*.pid; do
+		[ -f "$pf" ] || continue
+		jp=$(cat "$pf" 2>/dev/null) || continue
+		[ -n "$jp" ] || continue
+		kill_tree "$jp"
+		i=0
+		while [ "$i" -lt 50 ] && kill -0 "$jp" 2>/dev/null; do
+			i=$((i + 1))
+			sleep 0.1
+		done
+		if kill -0 "$jp" 2>/dev/null; then
+			kill -KILL "$jp" 2>/dev/null || true
+		fi
+		wait "$jp" 2>/dev/null || true
+		rm -f "$pf"
+	done
+}
+cleanup() { stop_jobs; rm -rf "$WORK"; }
+trap cleanup EXIT
 trap 'exit 130' INT TERM
 TIMES_FILE=$WORK/times
 JOBS=
@@ -441,9 +469,15 @@ install_daemon() {
 SOCK=/run/pelican/pelican.sock
 
 # A socket the pelican group can use: srw-rw---- (or wider).
+# The mode alone is not enough: a socket the old group still owns can be 0660
+# too. Its numeric group has to be the pelican group's.
 socket_group_ok() {
 	[ -S "$SOCK" ] || return 1
-	case $(stat -c %A "$SOCK" 2>/dev/null || echo '') in
+	want=$(getent group pelican 2>/dev/null | cut -d: -f3)
+	[ -n "$want" ] || return 1
+	set -- $(stat -c '%A %g' "$SOCK" 2>/dev/null || echo '')
+	[ "$#" = 2 ] && [ "$2" = "$want" ] || return 1
+	case $1 in
 	srw-rw---- | srwxrwx---) return 0 ;;
 	*) return 1 ;;
 	esac
@@ -551,7 +585,7 @@ key_paths() {
 # src/egress/secrets.zig: the openrouter preset's defaults are auth = bearer,
 # calls = openai-chat, usage = tokens, output_field = max_tokens).
 write_block() {
-	cfg=/etc/pelican/pelican.toml
+	cfg=$PELICAN_TOML
 	block_start='# >>> flock: the AI provider below is written by setup.sh'
 	block_end='# <<< flock: end of the AI provider block'
 	if [ "$DRY" = 1 ]; then
@@ -563,18 +597,32 @@ write_block() {
 		return 0
 	fi
 	[ -f "$cfg" ] || die "no $cfg yet; run this after the pelican install step"
-	tmp=$cfg.flock-tmp
+	tmp=$(mktemp "$cfg.flock-tmp.XXXXXX") || die "could not make a temporary file next to $cfg"
+	bak=$WORK/pelican.toml.before
+	cp -p "$cfg" "$bak" || die "could not keep a copy of $cfg"
 	# Drop our old block, keep everything else, then append the fresh one.
 	awk -v s="$block_start" -v e="$block_end" '
 		index($0, s) { skip = 1; next }
 		index($0, e) { skip = 0; next }
 		!skip { print }
-	' "$cfg" >"$tmp" || die "could not rewrite $cfg"
+	' "$cfg" >"$tmp" || { rm -f "$tmp"; die "could not rewrite $cfg"; }
+	# A table of the same name outside our block would be a duplicate pelican rejects.
+	if grep -Eq '^[[:space:]]*\[(secrets|providers)\.deepseek\]' "$tmp"; then
+		rm -f "$tmp"
+		die "$cfg already has its own [secrets.deepseek] or [providers.deepseek]; left it alone. Remove or rename it, then run setup again."
+	fi
 	write_block_text >>"$tmp"
 	chmod 644 "$tmp"
-	mv "$tmp" "$cfg" || die "could not replace $cfg"
+	mv "$tmp" "$cfg" || { rm -f "$tmp"; die "could not replace $cfg"; }
 	ok "wrote the $PROVIDER provider into $cfg"
-	pelican config reload || die "pelican does not accept the new config (see the message above; the file is $cfg)"
+	if ! pelican config reload; then
+		# Put the file back as it was, so a restart of the daemon still comes up.
+		if cp -p "$bak" "$cfg"; then
+			pelican config reload >/dev/null 2>&1 || true
+			die "pelican does not accept the new config (see the message above); $cfg is back as it was"
+		fi
+		die "pelican does not accept the new config and $cfg could not be put back; the old copy is $bak"
+	fi
 	ok "pelican reloaded it"
 }
 
@@ -594,6 +642,21 @@ calls = "openai-chat"
 grant = ["*"]
 $block_end
 EOF
+}
+
+# register_key: make pelican use the stored key file.
+register_key() {
+	if [ -n "$CREDS_KEY" ]; then
+		if [ "$(pelican config get "$CREDS_KEY" 2>/dev/null || true)" = "$KEY_PATH" ]; then
+			ok "pelican already uses it ($CREDS_KEY)"
+			return 0
+		fi
+		pelican config set "$CREDS_KEY=$KEY_PATH" || die "pelican refused the key setting (see the message above; if another login for this AI is already set up, remove that first)"
+		ok "told pelican where it is ($CREDS_KEY)"
+		warn "check it with: pelican doctor   (it reads the key file as the daemon does)"
+	else
+		write_block
+	fi
 }
 
 read_key() {
@@ -627,6 +690,12 @@ store_key() {
 	key=
 	if [ -s "$KEY_PATH" ] && [ -z "$KEY_FILE" ] && [ -z "${FLOCK_KEY:-}" ]; then
 		ok "a key is already stored in $KEY_PATH (delete that file to give me a new one)"
+		# A stored file proves nothing about pelican using it: check, and register it if not.
+		if [ "$DRY" = 1 ]; then
+			note "would check that pelican uses it, and register it if not"
+		else
+			register_key
+		fi
 		took
 		return 0
 	fi
@@ -668,13 +737,7 @@ store_key() {
 	chown root:root "$KEY_PATH"
 	unset key
 	ok "stored it in $KEY_PATH (0600, root only: it never enters a sandbox)"
-	if [ -n "$CREDS_KEY" ]; then
-		pelican config set "$CREDS_KEY=$KEY_PATH" || die "pelican refused the key setting (see the message above)"
-		ok "told pelican where it is ($CREDS_KEY)"
-		warn "check it with: pelican doctor   (it reads the key file as the daemon does)"
-	else
-		write_block
-	fi
+	register_key
 	took
 }
 
@@ -692,9 +755,28 @@ install_menu() {
 			die "could not install /usr/local/bin/flock-menu"
 		ok "installed /usr/local/bin/flock-menu"
 	fi
+	menu_agent
 	desktop_wrapper
 	if [ "$DESKTOP" = 1 ]; then lazy_screen; fi
 	took
+}
+
+# The menu starts every helper with one agent. Which one follows --provider, and
+# the menu reads it from this file (an unreadable or odd file means claude).
+AGENT_FILE=${FLOCK_AGENT_FILE:-/etc/flock/agent}
+menu_agent() {
+	case $PROVIDER in openai) agent=codex ;; *) agent=claude ;; esac
+	if [ "$DRY" = 1 ]; then
+		note "would write '$agent' to $AGENT_FILE, the agent the menu starts helpers with"
+		return 0
+	fi
+	if [ -f "$AGENT_FILE" ] && [ ! -L "$AGENT_FILE" ] && [ "$(cat "$AGENT_FILE" 2>/dev/null)" = "$agent" ]; then
+		return 0
+	fi
+	mkdir -p "$(dirname "$AGENT_FILE")" || die "could not make $(dirname "$AGENT_FILE")"
+	rm -f "$AGENT_FILE"
+	( umask 022; printf '%s\n' "$agent" >"$AGENT_FILE" ) || die "could not write $AGENT_FILE"
+	ok "helpers are started with the $agent agent ($AGENT_FILE)"
 }
 
 # The screen image is built the first time somebody asks for a screen, not
@@ -729,6 +811,41 @@ UNIT
 		printf 'd %s 0755 root root -\n' "$SCREEN_BUILD_DIR"
 	} >"$1/flock-screen.tmpfiles"
 }
+# desktop_tables: add [networks.desktop] and [profiles.desktop] to pelican.toml, each only if missing.
+desktop_tables() {
+	# Each table is looked for on its own: one may exist without the other, and a
+	# second copy of either makes pelican reject the whole file.
+	if [ -f "$PELICAN_TOML" ]; then
+		added=
+		if ! grep -Eq '^[[:space:]]*\[networks\.desktop\]' "$PELICAN_TOML"; then
+			cat >>"$PELICAN_TOML" <<'TOML'
+
+# flock: a screen needs a network that lets the compositor make AF_UNIX sockets.
+[networks.desktop]
+mode = "isolated"
+outbound = "none"
+ports = []
+unix_sockets = true
+TOML
+			added="network"
+		fi
+		if ! grep -Eq '^[[:space:]]*\[profiles\.desktop\]' "$PELICAN_TOML"; then
+			cat >>"$PELICAN_TOML" <<'TOML'
+
+# flock: a profile that keeps the helper from being parked in the middle of a click.
+[profiles.desktop]
+memory_min = "256MiB"
+memory_max = "2GiB"
+hibernate = false
+TOML
+			added="${added:+$added and }profile"
+		fi
+		if [ -n "$added" ]; then
+			pelican config reload >/dev/null 2>&1 || warn "could not reload pelican's settings: systemctl restart pelican"
+			ok "added the screen $added to $PELICAN_TOML"
+		fi
+	fi
+}
 lazy_screen() {
 	src=$SELF_DIR/flock-screen-build
 	[ -f "$src" ] || die "flock-screen-build is missing next to setup.sh (expected $src)"
@@ -744,25 +861,7 @@ lazy_screen() {
 			die "could not install $DESKTOP_SHARE/flock-screen-build"
 	fi
 	ok "the screen image will be built on first use (about 6 seconds, once)"
-	if [ -f "$PELICAN_TOML" ] && ! grep -q '^\[networks\.desktop\]' "$PELICAN_TOML"; then
-		cat >>"$PELICAN_TOML" <<'TOML'
-
-# flock: a screen needs a network that lets the compositor make AF_UNIX sockets,
-# and a profile that keeps the helper from being parked in the middle of a click.
-[networks.desktop]
-mode = "isolated"
-outbound = "none"
-ports = []
-unix_sockets = true
-
-[profiles.desktop]
-memory_min = "256MiB"
-memory_max = "2GiB"
-hibernate = false
-TOML
-		pelican config reload >/dev/null 2>&1 || warn "could not reload pelican's settings: systemctl restart pelican"
-		ok "added the screen network and profile to $PELICAN_TOML"
-	fi
+	desktop_tables
 	if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
 		ud=$WORK/units
 		mkdir -p "$ud"
@@ -849,8 +948,16 @@ desktop_wrapper() {
 
 create_user() {
 	step "Adding the login '$HELPER_USER'"
+	# Only pelican's own installer makes this group, and it is skipped when the
+	# service is already installed: so a host that lost the group never gets it
+	# back, and useradd --gid pelican would stop setup on every rerun.
 	if ! getent group pelican >/dev/null 2>&1; then
-		warn "there is no 'pelican' group on this machine yet; the menu will not reach the service until there is (run this again after the pelican install step)"
+		if [ "$DRY" = 1 ]; then
+			note "would run: groupadd --system pelican   (the group is missing)"
+		else
+			groupadd --system pelican || die "could not create the 'pelican' group"
+			ok "created the 'pelican' group (it was missing)"
+		fi
 	fi
 	if getent passwd "$HELPER_USER" >/dev/null 2>&1; then
 		note "'$HELPER_USER' already exists; making sure it is set up right"
@@ -937,7 +1044,8 @@ authorize_key() {
 }
 
 # ---- 9. the SSH front door --------------------------------------------------
-SSHD_CONF=/etc/ssh/sshd_config.d/60-flock-helper.conf
+# One file per login: a second --user must not replace the first one's restrictions.
+sshd_conf_path() { printf '%s' "${FLOCK_SSHD_CONF:-/etc/ssh/sshd_config.d/60-flock-helper-$HELPER_USER.conf}"; }
 
 ssh_front_door() {
 	if [ "$SSH" != 1 ]; then
@@ -945,65 +1053,84 @@ ssh_front_door() {
 		return 0
 	fi
 	step "Opening the SSH front door for '$HELPER_USER'"
-	if [ ! -d /etc/ssh/sshd_config.d ]; then
-		warn "/etc/ssh/sshd_config.d does not exist; skipping the drop-in (add the Match block to /etc/ssh/sshd_config by hand)"
+	SSHD_CONF=$(sshd_conf_path)
+	if [ ! -d "$(dirname "$SSHD_CONF")" ]; then
+		warn "$(dirname "$SSHD_CONF") does not exist; skipping the drop-in (add the Match block to /etc/ssh/sshd_config by hand)"
 		return 0
 	fi
 	want=$WORK/flock-sshd-want
 	sshd_conf_text >"$want"
-	if [ -f "$SSHD_CONF" ] && cmp -s "$want" "$SSHD_CONF"; then
-		ok "already in place ($SSHD_CONF)"
-		rm -f "$want"
-		took
-		return 0
-	fi
+	same=0
+	if [ -f "$SSHD_CONF" ] && cmp -s "$want" "$SSHD_CONF"; then same=1; fi
 	if [ "$DRY" = 1 ]; then
-		note "would write $SSHD_CONF:"
-		sed 's/^/      /' "$want"
-		say ""
-		note "would check it with: sshd -t   (rolled back if that fails)"
-		note "would then reload sshd"
+		if [ "$same" = 1 ]; then
+			note "$SSHD_CONF is already in place; would check that sshd applies it and reload sshd again"
+		else
+			note "would write $SSHD_CONF:"
+			sed 's/^/      /' "$want"
+			say ""
+			note "would check it with: sshd -t, and that the match applies   (rolled back if either fails)"
+			note "would then reload sshd"
+		fi
 		rm -f "$want"
 		took
 		return 0
 	fi
 	backup=
-	if [ -f "$SSHD_CONF" ]; then
-		backup=$SSHD_CONF.flock-backup
-		cp "$SSHD_CONF" "$backup" || die "could not back up the existing $SSHD_CONF"
+	if [ "$same" = 1 ]; then
+		# The file matching proves nothing about the daemon: an earlier run may have
+		# failed at the reload. So the checks and the reload run again.
+		ok "already in place ($SSHD_CONF); checking it is applied"
+		rm -f "$want"
+	else
+		if [ -f "$SSHD_CONF" ]; then
+			backup=$SSHD_CONF.flock-backup
+			cp -p "$SSHD_CONF" "$backup" || die "could not back up the existing $SSHD_CONF"
+		fi
+		install -m 0644 -o root -g root "$want" "$SSHD_CONF" || die "could not write $SSHD_CONF"
+		rm -f "$want"
 	fi
-	install -m 0644 -o root -g root "$want" "$SSHD_CONF" || die "could not write $SSHD_CONF"
-	rm -f "$want"
 	if ! out=$(sshd -t 2>&1); then
 		printf '%s\n' "$out" >&2
-		if [ -n "$backup" ]; then
-			mv "$backup" "$SSHD_CONF"
-			warn "sshd rejected the config, so I put the previous $SSHD_CONF back"
-		else
-			rm -f "$SSHD_CONF"
-			warn "sshd rejected the config, so I removed $SSHD_CONF again"
-		fi
+		sshd_undo "sshd rejected the config"
 		die "sshd -t failed: the front door is NOT in place (everything else above is done)"
 	fi
 	ok "sshd accepts it (sshd -t)"
-	# sshd -t only checks syntax; this shows whether the drop-in is reached.
-	eff=$(sshd -T -C "user=$HELPER_USER,host=localhost,addr=127.0.0.1" 2>/dev/null |
-		sed -n 's/^forcecommand //p' | sed -n '1p')
-	case $eff in
-	*flock-menu)
-		ok "the match applies: the login lands in the menu"
+	# sshd -t only checks syntax; sshd -T shows what applies to this login. If the
+	# drop-in is not reached the restrictions are not in force, so this fails.
+	eff=$(sshd -T -C "user=$HELPER_USER,host=localhost,addr=127.0.0.1" 2>/dev/null)
+	eff_fc=$(printf '%s\n' "$eff" | sed -n 's/^forcecommand //p' | sed -n '1p')
+	eff_tcp=$(printf '%s\n' "$eff" | sed -n 's/^allowtcpforwarding //p' | sed -n '1p')
+	case $eff_fc:$eff_tcp in
+	/usr/local/bin/flock-menu:no)
+		ok "the match applies: the login lands in the menu, and cannot forward ports"
 		;;
 	*)
-		warn "sshd -t passed but the drop-in is not reached (is the Include line in /etc/ssh/sshd_config?)"
+		sshd_undo "sshd does not apply it to $HELPER_USER (is the Include line in /etc/ssh/sshd_config?)"
+		die "the SSH restrictions are not in force for $HELPER_USER, so the front door was not opened (everything else above is done)"
 		;;
 	esac
 	if systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; then
 		ok "reloaded sshd"
 	else
-		warn "could not reload sshd; do it by hand: systemctl reload ssh"
+		die "could not reload sshd, so the restrictions may not be live yet: run 'systemctl reload ssh', or run setup again"
 	fi
 	[ -n "$backup" ] && rm -f "$backup"
 	took
+}
+
+# sshd_undo <why>: put the previous drop-in back, or remove the one just written.
+# A file that was already identical and is simply not applied is left for the operator.
+sshd_undo() {
+	if [ -n "$backup" ]; then
+		mv -f "$backup" "$SSHD_CONF"
+		warn "$1, so I put the previous $SSHD_CONF back"
+	elif [ "$same" = 0 ]; then
+		rm -f "$SSHD_CONF"
+		warn "$1, so I removed $SSHD_CONF again"
+	else
+		warn "$1"
+	fi
 }
 
 sshd_conf_text() {

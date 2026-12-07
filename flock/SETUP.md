@@ -175,7 +175,7 @@ and checks the state before it changes anything, so running it twice is boring:
 | Your AI key | Reads it from `--key-file FILE` or `$FLOCK_KEY`, else asks once (not echoed), else with `--skip-key` leaves it for later. Written to `/etc/pelican/secrets/<provider>.key`, mode 0600, root only: it never enters a sandbox. Then `pelican config set agents.creds.claude_api_key_file=…`. Skipped when a key file is already there. |
 | The menu | Installs `flock-menu` as `/usr/local/bin/flock-menu`, and — when `$PELICAN_SRC/contrib/desktop` is there (the pelican tree containing this directory is found by itself) — the screen tools: the real script and the settings it reads go to `/usr/local/share/flock/`, and `/usr/local/bin/flock-desktop` is a two-line front door that runs the copy there. |
 | The login | `useradd --create-home --gid pelican --shell /usr/local/bin/flock-menu helper`, `--ssh-key FILE` goes into `/home/helper/.ssh/authorized_keys`. `--user NAME` picks another login. |
-| The front door | Only with `--ssh`: writes `/etc/ssh/sshd_config.d/60-flock-helper.conf` (`Match User helper`, `ForceCommand /usr/local/bin/flock-menu`, no TCP/agent/stream/X11 forwarding, `PermitTunnel no`, `PermitOpen none`), then validates it with `sshd -t` and `sshd -T -C user=…`. If either objects, the file is removed (or the previous one restored) and the step fails loudly. |
+| The front door | Only with `--ssh`: writes `/etc/ssh/sshd_config.d/60-flock-helper-helper.conf` (`Match User helper`, `ForceCommand /usr/local/bin/flock-menu`, no TCP/agent/stream/X11 forwarding, `PermitTunnel no`, `PermitOpen none`), then validates it with `sshd -t` and `sshd -T -C user=…`. If either objects, the file is removed (or the previous one restored) and the step fails loudly. |
 
 Options: `--dry-run`, `--desktop`, `--ssh`, `--user NAME`, `--ssh-key FILE`,
 `--key-file FILE`, `--skip-key`, `--provider claude|openai|deepseek`,
@@ -267,7 +267,7 @@ Pointing an agent at that provider needs its own `[agents.<name>]` adapter with
 ## Uninstall
 
 ```sh
-sudo rm -f /etc/ssh/sshd_config.d/60-flock-helper.conf && sudo systemctl reload ssh
+sudo rm -f /etc/ssh/sshd_config.d/60-flock-helper-helper.conf && sudo systemctl reload ssh
 sudo rm -f /usr/local/bin/flock-menu /usr/local/bin/flock-desktop
 sudo rm -rf /usr/local/share/flock
 sudo userdel -r helper

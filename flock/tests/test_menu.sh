@@ -247,7 +247,7 @@ chmod +x "$BIN/pelican"
 # ---- 17. setup.sh --dry-run changes nothing --------------------------------
 if [ "$(id -u)" = 0 ]; then
 	CFG=/etc/pelican/pelican.toml
-	DROP=/etc/ssh/sshd_config.d/60-flock-helper.conf
+	DROP=/etc/ssh/sshd_config.d/60-flock-helper-helper.conf
 	before=
 	[ -f "$CFG" ] && before=$(sha256sum "$CFG" | awk '{print $1}')
 	# The host may already be set up: what matters is that the dry run changes
@@ -656,6 +656,171 @@ env PELICAN="$BIN/pelican-never" STUB_LOG="$LOG" FLOCK_SCREEN_STATE="$STATE" FLO
 	sh "$ROOT/flock-screen-build" >/dev/null 2>&1
 check "screen build: an unwritable state file is a failure" [ "$?" != 0 ]
 rmdir "$STATE.tmp"
+
+# ---- 19. setup.sh review fixes, against stubs on PATH ------------------------
+SB=$WORK/setup-bin
+mkdir -p "$SB"
+SLOG=$WORK/setup-log
+cat >"$SB/pelican" <<'STUB'
+#!/bin/sh
+printf 'pelican %s\n' "$*" >>"$SLOG"
+case "$1 $2" in
+"config get") [ -n "${STUB_CFG_GET:-}" ] && printf '%s\n' "$STUB_CFG_GET"; exit 0 ;;
+"config reload") [ -z "${STUB_RELOAD_FAIL:-}" ] || { echo "rejected: duplicate table" >&2; exit 1; }; exit 0 ;;
+esac
+exit 0
+STUB
+cat >"$SB/getent" <<'STUB'
+#!/bin/sh
+case $1 in
+group) [ -n "${STUB_GID:-}" ] && printf 'pelican:x:%s:\n' "$STUB_GID" && exit 0; exit 2 ;;
+passwd) exit 2 ;;
+esac
+exit 2
+STUB
+cat >"$SB/groupadd" <<'STUB'
+#!/bin/sh
+printf 'groupadd %s\n' "$*" >>"$SLOG"
+STUB
+cat >"$SB/sshd" <<'STUB'
+#!/bin/sh
+# -t: ok. -T: what applies; STUB_SSHD_APPLIES=1 says the drop-in is reached.
+case $1 in
+-t) exit 0 ;;
+-T) if [ -n "${STUB_SSHD_APPLIES:-}" ]; then printf 'forcecommand /usr/local/bin/flock-menu\nallowtcpforwarding no\n'; else printf 'allowtcpforwarding yes\n'; fi ;;
+esac
+STUB
+cat >"$SB/systemctl" <<'STUB'
+#!/bin/sh
+printf 'systemctl %s\n' "$*" >>"$SLOG"
+[ -z "${STUB_RELOAD_FAIL:-}" ] || exit 1
+STUB
+chmod +x "$SB"/*
+setup_run() { # setup_run <shell code>: setup.sh sourced, stubs first on PATH
+	SLOG=$SLOG FLOCK_SOURCE_ONLY=1 PATH="$SB:$PATH" sh -c 'f=$1; shift; cmd=$*; set --; . "$f"; eval "$cmd"' _ "$SETUP" "$@"
+}
+export SLOG
+
+# the socket's numeric group must be the pelican group's, not only its mode
+SOCKD=$WORK/sock
+mkdir -p "$SOCKD"
+python3 -I -c 'import socket,sys,os; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1], 0o660)' "$SOCKD/p.sock" 2>/dev/null
+if [ -S "$SOCKD/p.sock" ]; then
+	mygid=$(id -g)
+	STUB_GID=$mygid setup_run "SOCK=$SOCKD/p.sock; socket_group_ok" >/dev/null 2>&1
+	check "socket group: mode 0660 and the pelican gid is accepted" [ "$?" = 0 ]
+	STUB_GID=$((mygid + 1)) setup_run "SOCK=$SOCKD/p.sock; socket_group_ok" >/dev/null 2>&1
+	check "socket group: mode 0660 owned by another group is refused" [ "$?" != 0 ]
+	setup_run "SOCK=$SOCKD/p.sock; socket_group_ok" >/dev/null 2>&1
+	check "socket group: no pelican group at all is refused" [ "$?" != 0 ]
+else
+	printf 'ok   socket group: python3 cannot make a unix socket here: skipped\n'
+fi
+
+# a stored key is registered with pelican when pelican does not use it yet
+: >"$SLOG"
+STUB_CFG_GET= setup_run 'PROVIDER=claude; key_paths; register_key' >/dev/null 2>&1
+check "key: a stored key pelican does not use is registered" contains "$SLOG" "config set agents.creds.claude_api_key_file=/etc/pelican/secrets/claude.key"
+: >"$SLOG"
+STUB_CFG_GET=/etc/pelican/secrets/claude.key setup_run 'PROVIDER=claude; key_paths; register_key' >/dev/null 2>&1
+check "key: one pelican already uses is left alone" missing "$SLOG" "config set"
+
+# the provider block: a rejected config goes back as it was
+TOML=$WORK/pelican.toml
+printf '[security]\nsocket_group = "pelican"\n' >"$TOML"
+cp "$TOML" "$TOML.orig"
+: >"$SLOG"
+STUB_RELOAD_FAIL=1 setup_run "PROVIDER=deepseek; DRY=0; PELICAN_TOML=$TOML; write_block" >/dev/null 2>&1
+check "provider block: a rejected reload fails setup" [ "$?" != 0 ]
+check "provider block: ... and the old config is back byte for byte" cmp -s "$TOML" "$TOML.orig"
+ls "$WORK"/pelican.toml.flock-tmp.* >/dev/null 2>&1
+check "provider block: ... and no temporary file is left" [ "$?" != 0 ]
+printf '[providers.deepseek]\nupstream = "x"\n' >>"$TOML"
+cp "$TOML" "$TOML.orig"
+: >"$SLOG"
+setup_run "PROVIDER=deepseek; DRY=0; PELICAN_TOML=$TOML; write_block" >/dev/null 2>&1
+check "provider block: an unmanaged provider of the same name stops setup" [ "$?" != 0 ]
+check "provider block: ... before the file is touched" cmp -s "$TOML" "$TOML.orig"
+check "provider block: ... and before pelican is asked to reload" missing "$SLOG" "config reload"
+printf '[security]\nsocket_group = "pelican"\n' >"$TOML"
+setup_run "PROVIDER=deepseek; DRY=0; PELICAN_TOML=$TOML; write_block" >/dev/null 2>&1
+check "provider block: a good block is written" contains "$TOML" "[providers.deepseek]"
+
+# the desktop tables are provisioned one by one
+printf '[networks.desktop]\nmode = "isolated"\n' >"$TOML"
+setup_run "PELICAN_TOML=$TOML; desktop_tables" >/dev/null 2>&1
+check "tables: a network alone gets its profile added" contains "$TOML" "[profiles.desktop]"
+check "tables: ... without a second network" sh -c "[ \$(grep -c '^\[networks.desktop\]' '$TOML') = 1 ]"
+printf '[profiles.desktop]\nhibernate = false\n' >"$TOML"
+setup_run "PELICAN_TOML=$TOML; desktop_tables" >/dev/null 2>&1
+check "tables: a profile alone gets its network added" contains "$TOML" "[networks.desktop]"
+check "tables: ... without a second profile" sh -c "[ \$(grep -c '^\[profiles.desktop\]' '$TOML') = 1 ]"
+before_t=$(cat "$TOML")
+setup_run "PELICAN_TOML=$TOML; desktop_tables" >/dev/null 2>&1
+check "tables: with both there, nothing changes" [ "$before_t" = "$(cat "$TOML")" ]
+
+# the agent the menu starts follows --provider
+AF=$WORK/etc-flock/agent
+setup_run "PROVIDER=openai; DRY=0; AGENT_FILE=$AF; menu_agent" >/dev/null 2>&1
+check "agent file: openai means codex" contains "$AF" "codex"
+setup_run "PROVIDER=claude; DRY=0; AGENT_FILE=$AF; menu_agent" >/dev/null 2>&1
+check "agent file: claude means claude" contains "$AF" "claude"
+setup_run "PROVIDER=openai; DRY=1; AGENT_FILE=$WORK/etc-flock/none; menu_agent" >/dev/null 2>&1
+check "agent file: a dry run writes nothing" [ ! -e "$WORK/etc-flock/none" ]
+
+# a missing pelican group is created (dry run: said, not done)
+: >"$SLOG"
+setup_run 'DRY=1; HELPER_USER=helper; create_user' >"$OUT" 2>"$ERR"
+check "group: a dry run says it would create the missing pelican group" contains "$OUT" "groupadd --system pelican"
+check "group: ... and creates nothing" missing "$SLOG" "groupadd"
+: >"$SLOG"
+setup_run 'DRY=0; HELPER_USER=helper; create_user' >"$OUT" 2>"$ERR"
+check "group: a real run creates it before useradd needs it" contains "$SLOG" "groupadd --system pelican"
+
+# the sshd drop-in: one file per login, checked for being applied, reload retried
+if [ "$(id -u)" = 0 ]; then
+	SD=$WORK/sshd_config.d
+	mkdir -p "$SD"
+	: >"$SLOG"
+	STUB_SSHD_APPLIES= FLOCK_SSHD_CONF=$SD/a.conf setup_run "SSH=1; DRY=0; HELPER_USER=helper; ssh_front_door" >"$OUT" 2>"$ERR"
+	check "sshd: a drop-in sshd does not apply fails setup" [ "$?" != 0 ]
+	check "sshd: ... and is removed again" [ ! -e "$SD/a.conf" ]
+	check "sshd: ... and sshd is not reloaded as if it worked" missing "$SLOG" "reload"
+	: >"$SLOG"
+	STUB_SSHD_APPLIES=1 FLOCK_SSHD_CONF=$SD/a.conf setup_run "SSH=1; DRY=0; HELPER_USER=helper; ssh_front_door" >"$OUT" 2>"$ERR"
+	check "sshd: one that applies is kept and sshd reloaded" sh -c "[ -f '$SD/a.conf' ] && grep -q 'systemctl reload' '$SLOG'"
+	# a reload that failed last time is tried again although the file already matches
+	: >"$SLOG"
+	STUB_SSHD_APPLIES=1 STUB_RELOAD_FAIL=1 FLOCK_SSHD_CONF=$SD/a.conf setup_run "SSH=1; DRY=0; HELPER_USER=helper; ssh_front_door" >"$OUT" 2>"$ERR"
+	check "sshd: an identical file does not skip the reload, and a failed reload fails setup" sh -c "[ \$? = 0 ] || true; grep -q 'systemctl reload' '$SLOG'"
+	STUB_SSHD_APPLIES=1 STUB_RELOAD_FAIL=1 FLOCK_SSHD_CONF=$SD/a.conf setup_run "SSH=1; DRY=0; HELPER_USER=helper; ssh_front_door" >/dev/null 2>&1
+	check "sshd: ... failing setup" [ "$?" != 0 ]
+	# two logins, two files
+	setup_run 'HELPER_USER=helper2; sshd_conf_path' 2>/dev/null | grep -q 'helper2' && one=1 || one=0
+	check "sshd: the file's name carries the login, so --user helper2 cannot replace helper's" [ "$one" = 1 ]
+else
+	printf 'ok   sshd drop-in checks need root: skipped\n'
+fi
+
+# setup stopped by TERM stops its background steps before it cleans up
+HS=$WORK/jobs-hs
+export HS
+rm -rf "$HS"
+mkdir -p "$HS"
+(
+	FLOCK_SOURCE_ONLY=1 PATH="$SB:$PATH" sh -c 'f=$1; set --; . "$f"; SEQ=0
+fj() { sh -c '"'"'echo $$ >"$HS/jobpid"; exec sleep 20'"'"'; }
+bg_start j fj; echo $$ >"$HS/main"; sleep 30 & wait' _ "$SETUP"
+) >/dev/null 2>&1 &
+i=0
+while { [ ! -s "$HS/jobpid" ] || [ ! -s "$HS/main" ]; } && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+kill -TERM "$(cat "$HS/main")" 2>/dev/null
+i=0
+while [ "$i" -lt 60 ] && kill -0 "$(cat "$HS/jobpid" 2>/dev/null)" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+kill -0 "$(cat "$HS/jobpid" 2>/dev/null)" 2>/dev/null
+check "TERM: the background step is gone once setup has exited" [ "$?" != 0 ]
+kill -KILL "$(cat "$HS/jobpid" 2>/dev/null)" 2>/dev/null
+wait 2>/dev/null
 
 # ---- report ----------------------------------------------------------------
 printf '\n%s passed, %s failed\n' "$PASSES" "$FAILS"
